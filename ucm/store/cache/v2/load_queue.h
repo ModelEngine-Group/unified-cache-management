@@ -90,6 +90,7 @@ class LoadQ {
     bool sdmaDirect_{false};
     bool ioAggregation_{false};
     bool useGdr_{false};
+    bool loadBackendOnly_{false};
     size_t localRankSize_{1};
     size_t nShardPerBlock_{0};
     size_t shardSize_{0};
@@ -118,6 +119,7 @@ public:
         sdmaDirect_ = config.sdmaDirect;
         ioAggregation_ = config.ioAggregation;
         useGdr_ = config.useGdr;
+        loadBackendOnly_ = config.loadBackendOnly;
         localRankSize_ = config.localRankSize;
         nShardPerBlock_ = config.blockSize / config.shardSize;
         shardSize_ = config.shardSize;
@@ -194,7 +196,8 @@ private:
             }
         }
         std::vector<size_t> indexes(nShard);
-        if (task->desc.distributeBackendLoad) {
+        const bool distribute = task->desc.distributeBackendLoad && !loadBackendOnly_;
+        if (distribute) {
             indexes = RearrangeIndex(nShard, deviceId_, localRankSize_);
         } else {
             std::iota(indexes.begin(), indexes.end(), 0);
@@ -207,10 +210,10 @@ private:
             const auto remaining = RemainingTimeout(waiter);
             ShardTask shardTask;
             auto handleRes =
-                task->desc.distributeBackendLoad
+                distribute
                     ? buffer_->Get(shard.owner, shard.index, true, originalIndex % localRankSize_,
                                    remaining)
-                    : buffer_->Get(shard.owner, shard.index, true, kInvalid, remaining);
+                    : buffer_->Get(shard.owner, shard.index, true, kInvalid, remaining, loadBackendOnly_);
             if (!handleRes) [[unlikely]] {
                 UC_ERROR(
                     "Failed({}) to acquire cache buffer slot for load task({}) shard({}, "
@@ -251,7 +254,7 @@ private:
         Metrics::UpdateStats(NAME_TO_METRIC_ID("cache_load_backend_shards_total"),
                              static_cast<double>(backendSubmitCount));
         RecordLoadSourceShards(nShard, waitShardCount);
-        PreallocNextShards(task, indexes);
+        if (!loadBackendOnly_) { PreallocNextShards(task, indexes); }
     }
     Expected<Detail::TaskHandle> SubmitBackendLoad(const TaskPtr& task, const Detail::Shard& shard,
                                                    Handle& handle)
