@@ -319,11 +319,9 @@ bool ApplyTransportRetryConfigField(TransportConfig& config, const std::string& 
 {
     if (key == "retry.busyRetryCount" || key == "retry.busy_retry_count") {
         config.retry.busyRetryCount = ParseStrictUint32(value);
-    } else if (key == "retry.busyRetryBackoffBaseMs" ||
-               key == "retry.busy_retry_backoff_base_ms") {
+    } else if (key == "retry.busyRetryBackoffBaseMs" || key == "retry.busy_retry_backoff_base_ms") {
         config.retry.busyRetryBackoffBaseMs = ParseStrictUint32(value);
-    } else if (key == "retry.busyRetryBackoffMaxMs" ||
-               key == "retry.busy_retry_backoff_max_ms") {
+    } else if (key == "retry.busyRetryBackoffMaxMs" || key == "retry.busy_retry_backoff_max_ms") {
         config.retry.busyRetryBackoffMaxMs = ParseStrictUint32(value);
     } else if (key == "retry.failoverRetryCount" || key == "retry.failover_retry_count") {
         config.retry.failoverRetryCount = ParseStrictUint32(value);

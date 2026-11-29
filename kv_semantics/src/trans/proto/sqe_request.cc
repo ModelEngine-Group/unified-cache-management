@@ -82,8 +82,8 @@ std::size_t GetFlagBufferSize(KvOpcode opcode, std::size_t batchNum)
 }
 
 Status AllocateSubBatchFlagBufferImpl(KvOpcode opcode, std::size_t batchNum,
-                                  BufferManager& flagBufferManager,
-                                  TransportSubBatchContext& subBatchContext)
+                                      BufferManager& flagBufferManager,
+                                      TransportSubBatchContext& subBatchContext)
 {
     const auto flagBufferSize = GetFlagBufferSize(opcode, batchNum);
     auto status = flagBufferManager.Allocate(flagBufferSize, subBatchContext.flagBuffer);
@@ -129,8 +129,8 @@ Status PrepareSubBatchRequest(AsuOpType opType, KvOpcode opcode, std::uint16_t c
 {
     subBatchContext.opType = opType;
     subBatchContext.cid = cid;
-    auto status = AllocateSubBatchFlagBufferImpl(opcode, batchNum, flagBufferManager,
-                                              subBatchContext);
+    auto status =
+        AllocateSubBatchFlagBufferImpl(opcode, batchNum, flagBufferManager, subBatchContext);
     if (!status.ok()) {
         SetSubBatchBuildFailed(subBatchContext, status);
         return status;
@@ -382,7 +382,8 @@ Status TransportTaskExecutor::BuildEntrySubBatchRequest(
     auto request =
         BuildSqeRequest(opcode, source, config_.attrs, subBatchContext.cid,
                         subBatchContext.flagBuffer, subBatchContext, subBatchContext.namespaceId);
-    subBatchContext.request = request;    return PackSubBatchRequest(protocolManager_, sendBufferManager_, opcode, *request,
+    subBatchContext.request = request;
+    return PackSubBatchRequest(protocolManager_, sendBufferManager_, opcode, *request,
                                subBatchContext);
 }
 
@@ -401,7 +402,8 @@ Status TransportTaskExecutor::SubmitKeySubBatchRequest(
     auto request =
         BuildSqeRequest(opcode, source, config_.attrs, subBatchContext.cid,
                         subBatchContext.flagBuffer, subBatchContext, subBatchContext.namespaceId);
-    subBatchContext.request = request;    return PackSubBatchRequest(protocolManager_, sendBufferManager_, opcode, *request,
+    subBatchContext.request = request;
+    return PackSubBatchRequest(protocolManager_, sendBufferManager_, opcode, *request,
                                subBatchContext);
 }
 
@@ -419,7 +421,8 @@ Status TransportTaskExecutor::SubmitKeepAliveRequest(TransportSubBatchContext& s
     auto request =
         BuildSqeRequest(opcode, source, config_.attrs, subBatchContext.cid,
                         subBatchContext.flagBuffer, subBatchContext, subBatchContext.namespaceId);
-    subBatchContext.request = request;    return PackSubBatchRequest(protocolManager_, sendBufferManager_, opcode, *request,
+    subBatchContext.request = request;
+    return PackSubBatchRequest(protocolManager_, sendBufferManager_, opcode, *request,
                                subBatchContext);
 }
 

@@ -68,7 +68,7 @@ bool ApplyTransportDeviceConfigField(TransportConfig& config, const std::string&
                                      const std::string& value);
 
 // Connection reliability config sections (retry). Keys are section prefixed, e.g.
-// "retry.busy_retry_count". Unparseable numeric values are stored as marker
+// "retry.busy_retry_count". Unparsable numeric values are stored as marker
 // values that the matching Validate() call rejects with INVALID_ARGUMENT
 // (no silent fallback to defaults).
 bool ApplyTransportRetryConfigField(TransportConfig& config, const std::string& key,

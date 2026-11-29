@@ -116,7 +116,6 @@ private:
     std::shared_ptr<ConnectionChannel> SelectByLeastLoaded();
     std::shared_ptr<ConnectionChannel> SelectByPolicyLocked(
         const std::vector<std::shared_ptr<ConnectionChannel>>& candidates);
-
 };
 
 }  // namespace kv

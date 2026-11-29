@@ -38,9 +38,9 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <gtest/gtest.h>
 #include <memory>
 #include <vector>
-#include <gtest/gtest.h>
 #define private public
 #include "task/trans_task_executor.h"
 #undef private
@@ -68,8 +68,8 @@ public:
         const auto sequence = createCount.fetch_add(1) + 1;
         handles.clear();
         for (std::uint32_t i = 0; i < qpNum; ++i) {
-            handles.push_back(reinterpret_cast<ConnectionHandle>(
-                static_cast<uintptr_t>(sequence * 100 + i + 1)));
+            handles.push_back(
+                reinterpret_cast<ConnectionHandle>(static_cast<uintptr_t>(sequence * 100 + i + 1)));
         }
         return Status::OK();
     }
@@ -152,7 +152,7 @@ protected:
         }
         executor_ = std::make_unique<TransportTaskExecutor>(config_, provider_, connManager_);
         auto status = executor_->sendBufferManager_.Init("test send buffer", MemoryType::HOST,
-                                                          kTestBufferSlotSize, kTestBufferSlotNum);
+                                                         kTestBufferSlotSize, kTestBufferSlotNum);
         ASSERT_TRUE(status.ok()) << status.message;
         status = executor_->flagBufferManager_.Init("test flag buffer", MemoryType::HOST,
                                                     kTestBufferSlotSize, kTestBufferSlotNum);
@@ -173,7 +173,7 @@ protected:
 
     // 构造 INFLIGHT 任务：subBatch 已在 channel 上发送（flag buffer 已分配）。
     TransportTaskPtr MakeInFlightTask(std::size_t subBatchCount = 1,
-                                       AsuOpType opType = AsuOpType::BATCH_STORE)
+                                      AsuOpType opType = AsuOpType::BATCH_STORE)
     {
         auto task = std::make_shared<TransportTask>();
         task->state.store(TransportTaskState::INFLIGHT, std::memory_order_release);
@@ -236,7 +236,7 @@ TEST_F(TransportTaskExecutorRetryTest, BusyRetriesOnSameChannelThenKeepsOriginal
     EXPECT_EQ(sb.pendingRetryCategory, RetryCategory::BUSY);
     EXPECT_EQ(sb.busyRetries, 1u);
     EXPECT_EQ(sb.channel.get(), channel.get());  // 原链不换
-    EXPECT_EQ(channel->GetErrorCount(), 0u);      // busy 不记失败
+    EXPECT_EQ(channel->GetErrorCount(), 0u);     // busy 不记失败
     EXPECT_EQ(channel->GetState(), ChannelState::ACTIVE);
     EXPECT_EQ(sb.status.code, StatusCode::CQE_RESOURCE_BUSY);
     // 失败 attempt 的资源已释放（等待退避，不占 Slot）。
@@ -250,7 +250,7 @@ TEST_F(TransportTaskExecutorRetryTest, BusyRetriesOnSameChannelThenKeepsOriginal
     const auto firstCid = sb.cid;
     executor_->ExecuteRetry(task);
     EXPECT_EQ(sb.pendingRetryCategory, RetryCategory::NONE);  // 发送前复位
-    EXPECT_NE(sb.cid, firstCid);                             // 新 CID
+    EXPECT_NE(sb.cid, firstCid);                              // 新 CID
     EXPECT_EQ(sb.channel.get(), channel.get());               // 仍是原链
     EXPECT_EQ(channel->GetInflightCount(), 1u);
     ASSERT_NE(sb.flagBuffer.slot_index, UINT32_MAX);
@@ -330,8 +330,8 @@ TEST_F(TransportTaskExecutorRetryTest, RetryAdvisedFailoversImmediatelyWithoutAc
     executor_->Poll(task);
     EXPECT_EQ(sb.entryStatus[0].code, StatusCode::ENTRY_RETRY_ADVISED);
     EXPECT_EQ(sb.pendingRetryCategory, RetryCategory::LINK_FAILURE);
-    EXPECT_TRUE(executor_->HasRetryWork(task));  // 无退避
-    EXPECT_EQ(firstChannel->GetErrorCount(), 0u);  // RA 不记失败
+    EXPECT_TRUE(executor_->HasRetryWork(task));                 // 无退避
+    EXPECT_EQ(firstChannel->GetErrorCount(), 0u);               // RA 不记失败
     EXPECT_EQ(firstChannel->GetState(), ChannelState::ACTIVE);  // 不排空不降载
 
     const auto oldCid = sb.cid;
@@ -371,7 +371,7 @@ TEST_F(TransportTaskExecutorRetryTest, LateCqeOnDrainedChannelIsIsolated)
     ASSERT_NE(task, nullptr);
     auto& sb = (*task->subBatchContexts)[0];
     auto firstChannel = sb.channel;
-    WriteCqe(sb, 0x00);  // 响应已写好（看似成功）
+    WriteCqe(sb, 0x00);            // 响应已写好（看似成功）
     firstChannel->MarkForDrain();  // 链路已被排空（迟到场景）
 
     executor_->Poll(task);
@@ -450,7 +450,7 @@ TEST_F(TransportTaskExecutorRetryTest, PrepareRetryRequestSyncsCidAndResponseBuf
 
     EXPECT_NE(sb.cid, oldCid);
     ASSERT_NE(sb.flagBuffer.slot_index, UINT32_MAX);
-    EXPECT_EQ(request->cid, sb.cid);  // SQE 中的 CID 已同步
+    EXPECT_EQ(request->cid, sb.cid);                                      // SQE 中的 CID 已同步
     EXPECT_EQ(request->response_buffer_addr, sb.flagBuffer.device_addr);  // 响应 Buffer 同步
     EXPECT_EQ(request->response_mr_key, sb.flagBuffer.tokenId);
     EXPECT_NE(request->response_buffer_addr, oldResponseAddr);
@@ -545,7 +545,6 @@ TEST_F(TransportTaskExecutorRetryTest, MixedCategoryErrorsDrainIndependentBudget
     // 总尝试数 = 1 初始 + M(2) 原链 + N(2) 换链 = 5：重试发送恰 4 次。
     EXPECT_EQ(static_cast<ScriptedSendProvider*>(provider_.get())->sendCallCount.load(), 4);
 }
-
 
 // 事实驱动（entry 表达契约）：服务端为 BATCH 返回确认缓冲（umbrella 状态）
 // 且逐条目 bit 全 0（全成功）时必须正常完成——不误判失败、不触发重试、

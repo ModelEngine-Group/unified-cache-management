@@ -76,7 +76,7 @@ Status AsuTransportImpl::Init(const TransportConfig& config,
     }
     if (config_.completionPollSpinLimit == 0) {
         return Status::Error(StatusCode::INVALID_ARGUMENT,
-                              "completionPollSpinLimit must be greater than 0");
+                             "completionPollSpinLimit must be greater than 0");
     }
     // Structured connection-reliability sections: illegal values are rejected
     // with INVALID_ARGUMENT instead of silent fallback.

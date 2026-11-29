@@ -170,8 +170,7 @@ void TransportTaskExecutor::SendSubBatchBuffers(
         subBatchContext.status = subBatchStatus;
         std::fill(subBatchContext.entryStatus.begin(), subBatchContext.entryStatus.end(),
                   subBatchStatus);
-        const auto decision =
-            ErrorClassifier::ClassifySubBatch(subBatchContext, subBatchStatus);
+        const auto decision = ErrorClassifier::ClassifySubBatch(subBatchContext, subBatchStatus);
         if (connManager_ && decision.healthAction == ChannelHealthAction::RECORD_FAILURE) {
             connManager_->ReportFailure(subBatchContext.channel);
         }

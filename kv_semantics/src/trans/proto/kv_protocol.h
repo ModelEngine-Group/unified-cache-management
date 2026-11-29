@@ -96,10 +96,8 @@ public:
     std::uint32_t length{0};
     BinaryKey key{};
 
-    void ApplyRetry(std::uint16_t newCid, std::uint64_t, std::uint32_t) override
-    {
-        cid = newCid;
-    }};
+    void ApplyRetry(std::uint16_t newCid, std::uint64_t, std::uint32_t) override { cid = newCid; }
+};
 
 class KvRetrieveRequest : public SqeRequest {
 public:
@@ -113,10 +111,8 @@ public:
     std::uint32_t length{0};
     BinaryKey key{};
 
-    void ApplyRetry(std::uint16_t newCid, std::uint64_t, std::uint32_t) override
-    {
-        cid = newCid;
-    }};
+    void ApplyRetry(std::uint16_t newCid, std::uint64_t, std::uint32_t) override { cid = newCid; }
+};
 
 class KvBatchStoreEntry {
 public:
@@ -194,7 +190,8 @@ public:
         cid = newCid;
         response_buffer_addr = responseBufferAddr;
         response_mr_key = responseMrKey;
-    }};
+    }
+};
 
 class KvExistRequest : public SqeRequest {
 public:
@@ -213,7 +210,8 @@ public:
         cid = newCid;
         response_buffer_addr = responseBufferAddr;
         response_mr_key = responseMrKey;
-    }};
+    }
+};
 
 class KvKeepAliveRequest : public SqeRequest {
 public:

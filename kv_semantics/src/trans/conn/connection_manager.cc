@@ -129,7 +129,7 @@ std::shared_ptr<ConnectionChannel> ConnectionManager::SelectConnection(
     std::vector<std::shared_ptr<ConnectionChannel>> candidates;
     if (excludedChannels.empty()) {
         auto channel = routingPolicy_ == RoutingPolicy::LEAST_LOADED ? SelectByLeastLoaded()
-                                                                      : SelectByRoundRobin();
+                                                                     : SelectByRoundRobin();
         if (channel) {
             KV_DEBUG("ConnectionManager::SelectConnection ch_id={} group_id={} inflight={}",
                      channel->GetChannelId(), channel->GetGroup()->GetGroupId(),
@@ -158,8 +158,9 @@ std::shared_ptr<ConnectionChannel> ConnectionManager::SelectConnection(
                 excludedChannels.end()) {
                 continue;
             }
-            const bool groupExcluded = std::find(excludedGroups.begin(), excludedGroups.end(),
-                                                 channel->GetGroup()->GetGroupId()) != excludedGroups.end();
+            const bool groupExcluded =
+                std::find(excludedGroups.begin(), excludedGroups.end(),
+                          channel->GetGroup()->GetGroupId()) != excludedGroups.end();
             if (groupExcluded) {
                 sameGroup.push_back(channel);
             } else {
@@ -168,18 +169,20 @@ std::shared_ptr<ConnectionChannel> ConnectionManager::SelectConnection(
         }
         candidates = std::move(crossGroup);
         candidates.insert(candidates.end(), std::make_move_iterator(sameGroup.begin()),
-                         std::make_move_iterator(sameGroup.end()));
+                          std::make_move_iterator(sameGroup.end()));
     }
 
     auto selected = SelectByPolicyLocked(candidates);
     if (selected) {
-        KV_DEBUG("ConnectionManager::SelectConnection failover ch_id={} group_id={} "
-                 "excluded={}",
-                 selected->GetChannelId(), selected->GetGroup()->GetGroupId(), excludedChannels.size());
+        KV_DEBUG(
+            "ConnectionManager::SelectConnection failover ch_id={} group_id={} "
+            "excluded={}",
+            selected->GetChannelId(), selected->GetGroup()->GetGroupId(), excludedChannels.size());
     } else {
-        KV_DEBUG("ConnectionManager::SelectConnection failover NO available channel "
-                 "excluded={}",
-                 excludedChannels.size());
+        KV_DEBUG(
+            "ConnectionManager::SelectConnection failover NO available channel "
+            "excluded={}",
+            excludedChannels.size());
     }
     return selected;
 }
@@ -377,9 +380,10 @@ std::shared_ptr<ConnectionChannel> ConnectionManager::SelectByPolicyLocked(
             return channel;
         }
     }
-    KV_DEBUG("ConnectionManager no available channel: all candidates reached maximum "
-             "inflight limit, max_inflight_per_channel={}",
-             maxInflightPerChannel_);
+    KV_DEBUG(
+        "ConnectionManager no available channel: all candidates reached maximum "
+        "inflight limit, max_inflight_per_channel={}",
+        maxInflightPerChannel_);
     return nullptr;
 }
 

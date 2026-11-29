@@ -32,12 +32,12 @@
 // 断言面：Validate 返回码（非法值 INVALID_ARGUMENT，禁止静默回退）、
 //         默认值快照、文件解析字段落位、legacy 键同步、派生上限。
 
+#include "utils/trans_config_utils.h"
 #include <cstdio>
 #include <fstream>
 #include <gtest/gtest.h>
 #include <string>
 #include "kv_types.h"
-#include "utils/trans_config_utils.h"
 
 namespace kv::test {
 namespace {
@@ -64,7 +64,6 @@ TEST(TransConfigUtilsTest, StructuredConfigDefaultsMatchDesign)
     EXPECT_EQ(config.retry.failoverRetryCount, std::uint32_t{2});
     EXPECT_EQ(config.retry.taskTimeoutMs, std::uint64_t{100});
     EXPECT_EQ(config.retry.attemptTimeoutMs, std::uint32_t{100});
-
 }
 
 // ─── RetryConfig 边界值分析（0..16 与 >0 字段） ───

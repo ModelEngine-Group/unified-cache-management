@@ -246,11 +246,11 @@ void TransportTaskExecutor::AbortSubBatchesBeforeSend(
                 hasFailedSubBatch = true;
                 // 部分中止：首个失败 subBatch 的未发送 Entry 保留 IN_PROGRESS，
                 // 其后 subBatch 标为 CANCELED，不整批全弃。
-                std::fill(subBatchContext.entryStatus.begin(),
-                          subBatchContext.entryStatus.end(), unsentStatus);
+                std::fill(subBatchContext.entryStatus.begin(), subBatchContext.entryStatus.end(),
+                          unsentStatus);
             } else {
-                std::fill(subBatchContext.entryStatus.begin(),
-                          subBatchContext.entryStatus.end(), canceledStatus);
+                std::fill(subBatchContext.entryStatus.begin(), subBatchContext.entryStatus.end(),
+                          canceledStatus);
                 subBatchContext.status = canceledStatus;
             }
         } else if (hasFailedSubBatch) {
@@ -417,14 +417,12 @@ bool TransportTaskExecutor::Poll(const TransportTaskPtr& task)
             // READY（未发送）：无在途 attempt 可裁决。
             if (!subBatchContext.InFlight()) { continue; }
 
-            const auto completeWithSynthetic = [this, &task,
-                                                &subBatchContext](const Status& synthetic,
-                                                                  bool recordFailure) {
+            const auto completeWithSynthetic = [this, &task, &subBatchContext](
+                                                   const Status& synthetic, bool recordFailure) {
                 subBatchContext.status = synthetic;
                 std::fill(subBatchContext.entryStatus.begin(), subBatchContext.entryStatus.end(),
                           synthetic);
-                const auto decision =
-                    ErrorClassifier::ClassifySubBatch(subBatchContext, synthetic);
+                const auto decision = ErrorClassifier::ClassifySubBatch(subBatchContext, synthetic);
                 if (connManager_ && recordFailure &&
                     decision.healthAction == ChannelHealthAction::RECORD_FAILURE) {
                     connManager_->ReportFailure(subBatchContext.channel);
@@ -441,8 +439,7 @@ bool TransportTaskExecutor::Poll(const TransportTaskPtr& task)
             // 迟到响应防线：Channel 已排空/已替换后到达的响应合成
             // CQE_IO_TIMEOUT（不以旧对象裁决新对象），且不记账迟到响应。
             const bool channelDrained = subBatchContext.channel != nullptr &&
-                                        subBatchContext.channel->GetState() !=
-                                            ChannelState::ACTIVE;
+                                        subBatchContext.channel->GetState() != ChannelState::ACTIVE;
             bool haveResponse = false;
             if (!channelDrained &&
                 protocolManager_.PollResponseCid(responseData, completedCid).ok() &&
@@ -484,8 +481,7 @@ bool TransportTaskExecutor::Poll(const TransportTaskPtr& task)
                     task->taskId, subBatchContext.cid, static_cast<int>(subBatchContext.opType),
                     static_cast<int>(decision.category), static_cast<int>(decision.retryAction),
                     decision.fallback, decision.hasMultipleErrorCodes);
-                if (connManager_ &&
-                    decision.healthAction == ChannelHealthAction::RECORD_FAILURE) {
+                if (connManager_ && decision.healthAction == ChannelHealthAction::RECORD_FAILURE) {
                     connManager_->ReportFailure(subBatchContext.channel);
                 }
                 if (!RouteSubBatchFailure(*task, subBatchContext, decision)) {
@@ -496,9 +492,9 @@ bool TransportTaskExecutor::Poll(const TransportTaskPtr& task)
 
             if (channelDrained) {
                 metrics::UpdateStats(KV_METRIC("kv_transport_task_io_timeouts_total"), 1.0);
-                completeWithSynthetic(Status::Error(StatusCode::CQE_IO_TIMEOUT,
-                                                    "late CQE on drained channel"),
-                                      false);
+                completeWithSynthetic(
+                    Status::Error(StatusCode::CQE_IO_TIMEOUT, "late CQE on drained channel"),
+                    false);
                 continue;
             }
 
@@ -506,9 +502,9 @@ bool TransportTaskExecutor::Poll(const TransportTaskPtr& task)
             // 按 CQE_IO_TIMEOUT 处理（换链并记链路失败）。
             if (now >= subBatchContext.attemptDeadline) {
                 metrics::UpdateStats(KV_METRIC("kv_transport_task_io_timeouts_total"), 1.0);
-                completeWithSynthetic(Status::Error(StatusCode::CQE_IO_TIMEOUT,
-                                                    "attempt timed out waiting for CQE"),
-                                      true);
+                completeWithSynthetic(
+                    Status::Error(StatusCode::CQE_IO_TIMEOUT, "attempt timed out waiting for CQE"),
+                    true);
                 continue;
             }
         }
@@ -528,12 +524,11 @@ std::chrono::steady_clock::time_point TransportTaskExecutor::ComputeAttemptDeadl
 {
     const auto now = std::chrono::steady_clock::now();
     // per-attempt deadline = min(attemptTimeoutMs, 剩余总时间)。
-    const auto remainingMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                 task.deadline - now)
-                                 .count();
-    const auto attemptMs = std::min<std::int64_t>(
-        static_cast<std::int64_t>(config_.retry.attemptTimeoutMs),
-        std::max<std::int64_t>(remainingMs, 0));
+    const auto remainingMs =
+        std::chrono::duration_cast<std::chrono::milliseconds>(task.deadline - now).count();
+    const auto attemptMs =
+        std::min<std::int64_t>(static_cast<std::int64_t>(config_.retry.attemptTimeoutMs),
+                               std::max<std::int64_t>(remainingMs, 0));
     return now + std::chrono::milliseconds(attemptMs);
 }
 
@@ -564,15 +559,15 @@ void TransportTaskExecutor::ReleaseAttemptResources(TransportSubBatchContext& su
 }
 
 void TransportTaskExecutor::CompleteFailedSubBatch(TransportTask& task,
-                                                  TransportSubBatchContext& subBatchContext)
+                                                   TransportSubBatchContext& subBatchContext)
 {
     // 耗尽保留原始错误：status/entryStatus 保持分类前的原始值。
     CompleteSubBatch(task, subBatchContext, subBatchContext.status);
 }
 
 bool TransportTaskExecutor::RouteSubBatchFailure(TransportTask& task,
-                                                TransportSubBatchContext& subBatchContext,
-                                                const ErrorDecision& decision)
+                                                 TransportSubBatchContext& subBatchContext,
+                                                 const ErrorDecision& decision)
 {
     const auto now = std::chrono::steady_clock::now();
     // 总Deadline到期：不再启动新 attempt。
@@ -585,15 +580,15 @@ bool TransportTaskExecutor::RouteSubBatchFailure(TransportTask& task,
             subBatchContext.busyRetries += 1;
             subBatchContext.pendingRetryCategory = RetryCategory::BUSY;
             // 增长型退避：min(busyRetryBackoffMaxMs, busyRetryBackoffBaseMs*2^(k-1))。
-            const auto exponent =
-                std::min<std::uint32_t>(subBatchContext.busyRetries - 1, 20u);
+            const auto exponent = std::min<std::uint32_t>(subBatchContext.busyRetries - 1, 20u);
             const auto backoffMs = std::min<std::uint64_t>(
                 config_.retry.busyRetryBackoffMaxMs,
                 static_cast<std::uint64_t>(config_.retry.busyRetryBackoffBaseMs) << exponent);
             subBatchContext.retryAt = now + std::chrono::milliseconds(backoffMs);
-            KV_DEBUG("TransportTaskExecutor BUSY retry scheduled task_id={} cid={} "
-                     "busy_retries={} backoff_ms={}",
-                     task.taskId, subBatchContext.cid, subBatchContext.busyRetries, backoffMs);
+            KV_DEBUG(
+                "TransportTaskExecutor BUSY retry scheduled task_id={} cid={} "
+                "busy_retries={} backoff_ms={}",
+                task.taskId, subBatchContext.cid, subBatchContext.busyRetries, backoffMs);
             break;
         }
         case RetryAction::FAILOVER: {
@@ -605,10 +600,10 @@ bool TransportTaskExecutor::RouteSubBatchFailure(TransportTask& task,
             }
             subBatchContext.pendingRetryCategory = RetryCategory::LINK_FAILURE;
             subBatchContext.retryAt = now;
-            KV_DEBUG("TransportTaskExecutor FAILOVER scheduled task_id={} cid={} "
-                     "attempted_channels={}",
-                     task.taskId, subBatchContext.cid,
-                     subBatchContext.attemptedChannels.size());
+            KV_DEBUG(
+                "TransportTaskExecutor FAILOVER scheduled task_id={} cid={} "
+                "attempted_channels={}",
+                task.taskId, subBatchContext.cid, subBatchContext.attemptedChannels.size());
             break;
         }
         default:
@@ -669,8 +664,8 @@ Status TransportTaskExecutor::PrepareRetryRequest(TransportSubBatchContext& subB
     const auto batchNumber = static_cast<std::size_t>(subBatchContext.entryStatus.size());
 
     // 新的响应 flag buffer。
-    auto status = AllocateSubBatchFlagBuffer(opcode, batchNumber, flagBufferManager_,
-                                             subBatchContext);
+    auto status =
+        AllocateSubBatchFlagBuffer(opcode, batchNumber, flagBufferManager_, subBatchContext);
     if (!status.ok()) { return status; }
 
     // 新 CID + SQE/响应 Buffer/MR 同步更新（不得只改 context.cid）。
@@ -687,9 +682,9 @@ Status TransportTaskExecutor::PrepareRetryRequest(TransportSubBatchContext& subB
                  cid, packedSize, static_cast<int>(status.code));
         return status;
     }
-    status = protocolManager_.PackRequest(
-        reinterpret_cast<void*>(subBatchContext.sendSge.local_addr), opcode,
-        *subBatchContext.request);
+    status =
+        protocolManager_.PackRequest(reinterpret_cast<void*>(subBatchContext.sendSge.local_addr),
+                                     opcode, *subBatchContext.request);
     if (!status.ok()) {
         auto freeStatus = sendBufferManager_.Free(subBatchContext.sendSge.slot_index);
         if (!freeStatus.ok()) {
@@ -779,9 +774,7 @@ void TransportTaskExecutor::ExecuteOneRetry(TransportTask& task,
         if (!channel) {
             // 原链不可用（已排空/达上限）：排除已试链路后兜底换链。
             auto excluded = attempted;
-            if (subBatchContext.channel) {
-                excluded.push_back(subBatchContext.channel.get());
-            }
+            if (subBatchContext.channel) { excluded.push_back(subBatchContext.channel.get()); }
             channel = connManager_->SelectConnection(excluded);
         }
     } else {
@@ -816,16 +809,17 @@ void TransportTaskExecutor::ExecuteOneRetry(TransportTask& task,
     const auto quietCount = GetRetrySendCountAttr(config_.attrs, "quiet_count");
     const auto sendStartedAt = std::chrono::steady_clock::now();
     const auto sendStatuses = transProvider_->Send(
-        {TransProvider::SendIoBatch{
-            channel->GetConnection(),
-            reinterpret_cast<void*>(subBatchContext.sendSge.device_addr),
-            reinterpret_cast<void*>(subBatchContext.flagBuffer.device_addr),
-            subBatchContext.sendSge.length}},
+        {
+            TransProvider::SendIoBatch{
+                                       channel->GetConnection(),
+                                       reinterpret_cast<void*>(subBatchContext.sendSge.device_addr),
+                                       reinterpret_cast<void*>(subBatchContext.flagBuffer.device_addr),
+                                       subBatchContext.sendSge.length}
+    },
         kernelCount, quietCount);
-    metrics::UpdateStats(KV_METRIC("kv_transport_task_retry_send_duration_seconds"),
-                         std::chrono::duration<double>(std::chrono::steady_clock::now() -
-                                                       sendStartedAt)
-                             .count());
+    metrics::UpdateStats(
+        KV_METRIC("kv_transport_task_retry_send_duration_seconds"),
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - sendStartedAt).count());
 
     if (sendStatuses.size() != 1) {
         KV_ERROR("Transport retry send returned unexpected status count expected=1 actual={}",
@@ -834,8 +828,7 @@ void TransportTaskExecutor::ExecuteOneRetry(TransportTask& task,
                                            "transport send returned unexpected status count");
         std::lock_guard<std::mutex> lock(task.mutex);
         subBatchContext.status = failure;
-        std::fill(subBatchContext.entryStatus.begin(), subBatchContext.entryStatus.end(),
-                  failure);
+        std::fill(subBatchContext.entryStatus.begin(), subBatchContext.entryStatus.end(), failure);
         CompleteFailedSubBatch(task, subBatchContext);  // 本地执行错误：直接终结
         return;
     }
@@ -843,14 +836,12 @@ void TransportTaskExecutor::ExecuteOneRetry(TransportTask& task,
 
     // Send 同步失败：按链路故障分类路由（CONNECTION_ERROR -> 换链）。
     KV_ERROR("Retry send failed task_id={} cid={} code={} message={}", task.taskId,
-             subBatchContext.cid, static_cast<int>(sendStatuses[0].code),
-             sendStatuses[0].message);
+             subBatchContext.cid, static_cast<int>(sendStatuses[0].code), sendStatuses[0].message);
     std::lock_guard<std::mutex> lock(task.mutex);
     subBatchContext.status = sendStatuses[0];
     std::fill(subBatchContext.entryStatus.begin(), subBatchContext.entryStatus.end(),
               sendStatuses[0]);
-    const auto decision =
-        ErrorClassifier::ClassifySubBatch(subBatchContext, sendStatuses[0]);
+    const auto decision = ErrorClassifier::ClassifySubBatch(subBatchContext, sendStatuses[0]);
     if (decision.healthAction == ChannelHealthAction::RECORD_FAILURE) {
         connManager_->ReportFailure(channel);
     }
