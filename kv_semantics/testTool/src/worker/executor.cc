@@ -88,18 +88,6 @@ void BuildAggKeyFields(const Request &request, std::string &rawKeys, std::string
 
 }  // namespace
 
-Executor::Executor()
-{
-    // 分接口原子桶清零（atomic 数组不能就地默认初始化）；样本环形按容量展开
-    for (std::size_t i = 0; i < kOpTypeCount; ++i) {
-        opCountByOp_[i].store(0, std::memory_order_relaxed);
-        ioBytesByOp_[i].store(0, std::memory_order_relaxed);
-        latencyNsTotalByOp_[i].store(0, std::memory_order_relaxed);
-        taskCountByOp_[i].store(0, std::memory_order_relaxed);
-        latencySamples_[i].resize(kLatencySampleCapacityPerOp);
-    }
-}
-
 void Executor::SetClient(KvClientUtil *client) { client_ = client; }
 
 void Executor::SetAllocator(DeviceAllocator *allocator) { allocator_ = allocator; }
@@ -124,46 +112,6 @@ bool Executor::Execute(OpType op, const Request &request, std::string &err)
     return false;
 }
 
-ExecutorMetrics Executor::GetMetrics() const
-{
-    ExecutorMetrics metrics;
-    metrics.opCount = opCount_.load(std::memory_order_relaxed);
-    metrics.errorCount = errorCount_.load(std::memory_order_relaxed);
-    metrics.notFoundCount = notFoundCount_.load(std::memory_order_relaxed);
-    metrics.ioBytes = ioBytes_.load(std::memory_order_relaxed);
-    metrics.taskCount = taskCount_.load(std::memory_order_relaxed);
-    metrics.latencyNsTotal = latencyNsTotal_.load(std::memory_order_relaxed);
-    for (std::size_t i = 0; i < kOpTypeCount; ++i) {
-        metrics.opCountByOp[i] = opCountByOp_[i].load(std::memory_order_relaxed);
-        metrics.ioBytesByOp[i] = ioBytesByOp_[i].load(std::memory_order_relaxed);
-        metrics.latencyNsTotalByOp[i] = latencyNsTotalByOp_[i].load(std::memory_order_relaxed);
-        metrics.taskCountByOp[i] = taskCountByOp_[i].load(std::memory_order_relaxed);
-    }
-    return metrics;
-}
-
-void Executor::AppendLatencySamplesUs(std::vector<std::uint32_t> (&out)[kOpTypeCount]) const
-{
-    const std::lock_guard<std::mutex> lock(samplesMutex_);
-    for (std::size_t op = 0; op < kOpTypeCount; ++op) {
-        const std::vector<std::uint32_t> &buf = latencySamples_[op];
-        const std::size_t count = latencySampleCount_[op];
-        if (count == 0) { continue; }
-        // 未回绕：有效段 [0, count)（写游标恰在 count）；回绕后：[pos, cap) + [0, pos)（pos
-        // 为最老样本）
-        if (count < buf.size()) {
-            out[op].insert(out[op].end(), buf.begin(),
-                           buf.begin() + static_cast<std::ptrdiff_t>(count));
-        } else {
-            const std::size_t pos = latencySamplePos_[op];
-            out[op].insert(out[op].end(), buf.begin() + static_cast<std::ptrdiff_t>(pos),
-                           buf.end());
-            out[op].insert(out[op].end(), buf.begin(),
-                           buf.begin() + static_cast<std::ptrdiff_t>(pos));
-        }
-    }
-}
-
 bool Executor::QueryAndRecord(const Request &request, std::string &err)
 {
     const std::vector<kv::CacheKey> &keys = request.keys;
@@ -171,23 +119,23 @@ bool Executor::QueryAndRecord(const Request &request, std::string &err)
     const std::int64_t startNs = CurrentNs();
     if (!client_->QueryAsync(keys, taskId, MakeIoOptions(request), err)) {
         LOG_ERROR("Executor: query submit failed: {}", err);
-        RecordTask(OpType::QUERY, keys.size(), 0, false, 0);
+        metrics_.RecordTask(OpType::QUERY, keys.size(), 0, false, 0);
         return false;
     }
     kv::TaskResult result;
     if (!client_->Wait(taskId, 0, result, err)) {
         LOG_ERROR("Executor: query wait failed: {}", err);
-        RecordTask(OpType::QUERY, keys.size(), 0, false, 0);
+        metrics_.RecordTask(OpType::QUERY, keys.size(), 0, false, 0);
         return false;
     }
-    RecordTask(OpType::QUERY, keys.size(), 0, true, CurrentNs() - startNs);
+    metrics_.RecordTask(OpType::QUERY, keys.size(), 0, true, CurrentNs() - startNs);
 
     // 任务级失败或结果缺失：观察记录，不算工具链失败（无可信逐 key 数据，不写明细）
     if (!result.status.ok() || !result.queryResult.has_value() ||
         result.queryResult->exists.size() != keys.size()) {
         LOG_ERROR("Executor: query result invalid, task status code={}",
                   static_cast<int>(result.status.code));
-        errorCount_.fetch_add(keys.size(), std::memory_order_relaxed);
+        metrics_.RecordOutcome(keys.size(), 0);
         return true;
     }
 
@@ -196,15 +144,16 @@ bool Executor::QueryAndRecord(const Request &request, std::string &err)
     for (std::size_t i = 0; i < keys.size(); ++i) {
         if (result.queryResult->exists[i] != 0) { ++found; }
     }
-    notFoundCount_.fetch_add(keys.size() - found, std::memory_order_relaxed);
+    metrics_.RecordOutcome(0, keys.size() - found);
 
     // 输出 exist 任务明细日志（每任务一行聚合）
     WriteExistLog(request, result);
     const std::uint64_t notFound = keys.size() - found;
-    // 未命中打 ERROR 仅为醒目提示（notfound 是观察指标，不算工具链失败）
+    // 未命中打 ERROR 仅为醒目提示（notfound 是观察指标，不算工具链失败）；
+    // perf 模式全命中批次不打 INFO 汇总（与明细日志同款过滤）
     if (notFound != 0) {
         LOG_ERROR("Executor: query {} keys, {} found, {} not found", keys.size(), found, notFound);
-    } else {
+    } else if (!perf_) {
         LOG_INFO("Executor: query {} keys, {} found, {} not found", keys.size(), found, notFound);
     }
     return true;
@@ -217,26 +166,28 @@ bool Executor::StoreAndRecord(const Request &request, std::string &err)
     const std::int64_t startNs = CurrentNs();
     if (!client_->StoreAsync(entries, taskId, MakeIoOptions(request), err)) {
         LOG_ERROR("Executor: store submit failed: {}", err);
-        RecordTask(OpType::STORE, entries.size(), 0, false, 0);
+        metrics_.RecordTask(OpType::STORE, entries.size(), 0, false, 0);
         return false;
     }
     kv::TaskResult result;
     if (!client_->Wait(taskId, 0, result, err)) {
         LOG_ERROR("Executor: store wait failed: {}", err);
-        RecordTask(OpType::STORE, entries.size(), 0, false, 0);
+        metrics_.RecordTask(OpType::STORE, entries.size(), 0, false, 0);
         return false;
     }
 
     // entry 级失败计数（观察）；流量为成功 entry 口径（失败 entry 计 0 字节）
     const std::size_t failed = CountFailed(result, entries.size());
     const std::uint64_t successBytes = SumOkBytes(result, entries);
-    RecordTask(OpType::STORE, entries.size(), successBytes, true, CurrentNs() - startNs);
+    metrics_.RecordTask(OpType::STORE, entries.size(), successBytes, true, CurrentNs() - startNs);
     if (failed != 0) { LogTaskResult(result, "store"); }
-    errorCount_.fetch_add(failed, std::memory_order_relaxed);
+    metrics_.RecordOutcome(failed, 0);
 
     // 输出 put 任务明细日志（写入后读回缓冲内容）；读回失败视为工具链失败
     if (!WritePutGetLog(request, result, "put", err)) { return false; }
-    LOG_INFO("Executor: stored {} entries, {} failed", entries.size(), failed);
+    if (!perf_ || failed != 0) {
+        LOG_INFO("Executor: stored {} entries, {} failed", entries.size(), failed);
+    }
     return true;
 }
 
@@ -247,13 +198,13 @@ bool Executor::LoadAndRecord(const Request &request, std::string &err)
     const std::int64_t startNs = CurrentNs();
     if (!client_->LoadAsync(entries, taskId, MakeIoOptions(request), err)) {
         LOG_ERROR("Executor: load submit failed: {}", err);
-        RecordTask(OpType::LOAD, entries.size(), 0, false, 0);
+        metrics_.RecordTask(OpType::LOAD, entries.size(), 0, false, 0);
         return false;
     }
     kv::TaskResult result;
     if (!client_->Wait(taskId, 0, result, err)) {
         LOG_ERROR("Executor: load wait failed: {}", err);
-        RecordTask(OpType::LOAD, entries.size(), 0, false, 0);
+        metrics_.RecordTask(OpType::LOAD, entries.size(), 0, false, 0);
         return false;
     }
 
@@ -292,19 +243,19 @@ bool Executor::LoadAndRecord(const Request &request, std::string &err)
         // entryStatus 为空且任务级成功：全部 entry 视为成功
         successBytes = SumBytes(entries);
     }
-    RecordTask(OpType::LOAD, entries.size(), successBytes, true, CurrentNs() - startNs);
-    notFoundCount_.fetch_add(notFound, std::memory_order_relaxed);
-    errorCount_.fetch_add(failed, std::memory_order_relaxed);
+    metrics_.RecordTask(OpType::LOAD, entries.size(), successBytes, true, CurrentNs() - startNs);
+    metrics_.RecordOutcome(failed, notFound);
     if (failed != 0) { LogTaskResult(result, "load"); }
 
     // 输出 get 任务明细日志（读回缓冲实际内容）；读回失败视为工具链失败
     if (!WritePutGetLog(request, result, "get", err)) { return false; }
 
-    // 未命中打 ERROR 仅为醒目提示（notfound 是观察指标，不算工具链失败）
+    // 未命中打 ERROR 仅为醒目提示（notfound 是观察指标，不算工具链失败）；
+    // perf 模式无未命中且无失败的批次不打 INFO 汇总（与明细日志同款过滤）
     if (notFound != 0) {
         LOG_ERROR("Executor: load {} entries, {} not found, {} failed", entries.size(), notFound,
                   failed);
-    } else {
+    } else if (!perf_ || failed != 0) {
         LOG_INFO("Executor: load {} entries, {} not found, {} failed", entries.size(), notFound,
                  failed);
     }
@@ -454,16 +405,16 @@ bool Executor::DeleteAndRecord(const Request &request, std::string &err)
     const std::int64_t startNs = CurrentNs();
     if (!client_->DeleteAsync(keys, taskId, MakeIoOptions(request), err)) {
         LOG_ERROR("Executor: delete submit failed: {}", err);
-        RecordTask(OpType::DELETE, keys.size(), 0, false, 0);
+        metrics_.RecordTask(OpType::DELETE, keys.size(), 0, false, 0);
         return false;
     }
     kv::TaskResult result;
     if (!client_->Wait(taskId, 0, result, err)) {
         LOG_ERROR("Executor: delete wait failed: {}", err);
-        RecordTask(OpType::DELETE, keys.size(), 0, false, 0);
+        metrics_.RecordTask(OpType::DELETE, keys.size(), 0, false, 0);
         return false;
     }
-    RecordTask(OpType::DELETE, keys.size(), 0, true, CurrentNs() - startNs);
+    metrics_.RecordTask(OpType::DELETE, keys.size(), 0, true, CurrentNs() - startNs);
 
     // entry 级分类优先：未命中系计 notFound，其他计 error；entryStatus 为空时按任务级整体归类
     std::uint64_t notFound = 0;
@@ -487,42 +438,16 @@ bool Executor::DeleteAndRecord(const Request &request, std::string &err)
             failed = keys.size();
         }
     }
-    notFoundCount_.fetch_add(notFound, std::memory_order_relaxed);
-    errorCount_.fetch_add(failed, std::memory_order_relaxed);
+    metrics_.RecordOutcome(failed, notFound);
     if (failed != 0) { LogTaskResult(result, "delete"); }
 
-    // 请求明细日志（每任务一行聚合）
+    // 请求明细日志（每任务一行聚合）；perf 模式全部成功的批次不打 INFO 汇总（同款过滤）
     WriteDeleteLog(request, notFound, failed);
-    LOG_INFO("Executor: delete {} keys, {} not found, {} failed", keys.size(), notFound, failed);
-    return true;
-}
-
-void Executor::RecordTask(OpType op, std::size_t entryCount, std::uint64_t bytes,
-                          bool taskCompleted, std::int64_t latencyNs)
-{
-    // 全量口径（请求发出即计，含未命中与失败）
-    opCount_.fetch_add(entryCount, std::memory_order_relaxed);
-    // 流量为成功 entry 口径
-    ioBytes_.fetch_add(bytes, std::memory_order_relaxed);
-    // 分接口桶同款口径
-    const std::size_t bucket = static_cast<std::size_t>(op);
-    opCountByOp_[bucket].fetch_add(entryCount, std::memory_order_relaxed);
-    ioBytesByOp_[bucket].fetch_add(bytes, std::memory_order_relaxed);
-    if (taskCompleted) {
-        taskCount_.fetch_add(1, std::memory_order_relaxed);
-        latencyNsTotal_.fetch_add(static_cast<std::uint64_t>(latencyNs), std::memory_order_relaxed);
-        latencyNsTotalByOp_[bucket].fetch_add(static_cast<std::uint64_t>(latencyNs),
-                                              std::memory_order_relaxed);
-        taskCountByOp_[bucket].fetch_add(1, std::memory_order_relaxed);
-        // 完成样本入环形（微秒），分位统计用；零时延样本跳过
-        if (latencyNs > 0) {
-            const std::lock_guard<std::mutex> lock(samplesMutex_);
-            std::vector<std::uint32_t> &buf = latencySamples_[bucket];
-            buf[latencySamplePos_[bucket]] = static_cast<std::uint32_t>(latencyNs / 1000);
-            latencySamplePos_[bucket] = (latencySamplePos_[bucket] + 1) % buf.size();
-            if (latencySampleCount_[bucket] < buf.size()) { ++latencySampleCount_[bucket]; }
-        }
+    if (!perf_ || notFound != 0 || failed != 0) {
+        LOG_INFO("Executor: delete {} keys, {} not found, {} failed", keys.size(), notFound,
+                 failed);
     }
+    return true;
 }
 
 bool Executor::IsNotFound(const kv::Status &status)
