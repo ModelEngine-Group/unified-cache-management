@@ -86,8 +86,9 @@ public:
     // Legacy constructor kept for direct users/tests; the default X stays at
     // the baseline 2 (the config-driven path carries the X=1 design default
     // via ConnectionConfig.maxErrorCount).
-    ConnectionManager(TransProvider& provider, const std::string& localIp, std::uint32_t timeout = 5000,
-                      std::uint32_t maxErrorCount = 2, std::int32_t deviceId = -1);
+    ConnectionManager(TransProvider& provider, const std::string& localIp,
+                      std::uint32_t timeout = 5000, std::uint32_t maxErrorCount = 2,
+                      std::int32_t deviceId = -1);
     ~ConnectionManager();
 
     Status AddGroup(const NodeEndpoint& endpoint, std::uint32_t qp_num);
@@ -218,8 +219,8 @@ private:
     std::shared_ptr<ConnectionChannel> SelectByLeastLoaded();
     std::shared_ptr<ConnectionGroup> FindGroupByEndpointLocked(const NodeEndpoint& endpoint);
     Status CreateGroupConnections(const NodeEndpoint& endpoint, std::uint32_t qpNum,
-                                   std::vector<TransProvider::ConnectionHandle>& handles,
-                                   ServerKvCapabilities& capabilities);
+                                  std::vector<TransProvider::ConnectionHandle>& handles,
+                                  ServerKvCapabilities& capabilities);
     Status RemoveGroup(const NodeEndpoint& endpoint, bool& removed);
     void EraseRecoverState(std::uint32_t groupId);
 };

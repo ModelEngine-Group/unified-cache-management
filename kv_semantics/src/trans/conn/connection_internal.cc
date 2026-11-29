@@ -74,8 +74,8 @@ void ConnectionChannel::ReleaseInflight()
             // zero completes the DRAINING -> FAILED transition.
             if (current - 1 == 0 && GetState() == ChannelState::DRAINING) {
                 if (MarkFailed()) {
-                    KV_DEBUG("ConnectionChannel drained to FAILED ch_id={} group_id={}",
-                             channelId, groupId);
+                    KV_DEBUG("ConnectionChannel drained to FAILED ch_id={} group_id={}", channelId,
+                             groupId);
                 }
             }
             return;

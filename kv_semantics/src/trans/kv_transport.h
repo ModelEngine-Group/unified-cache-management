@@ -74,8 +74,7 @@ public:
     // Incremental dynamic endpoint update (remove first, then add). Default
     // UNSUPPORTED: stubs need no implementation.
     virtual Status UpdateEndpoints(const std::vector<NodeEndpoint>& toAdd,
-                                    const std::vector<NodeEndpoint>& toRemove,
-                                    UpdateResult& result)
+                                   const std::vector<NodeEndpoint>& toRemove, UpdateResult& result)
     {
         (void)toAdd;
         (void)toRemove;
@@ -97,8 +96,8 @@ public:
         (void)toRemove;
         std::promise<UpdateResult> completion;
         UpdateResult result;
-        result.status = Status::Error(
-            StatusCode::UNSUPPORTED, "UpdateEndpointsAsync is not supported by this transport");
+        result.status = Status::Error(StatusCode::UNSUPPORTED,
+                                      "UpdateEndpointsAsync is not supported by this transport");
         completion.set_value(std::move(result));
         return completion.get_future();
     }

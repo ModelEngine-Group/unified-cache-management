@@ -94,17 +94,18 @@ Status ConnectionManager::CreateGroupConnections(
     for (std::uint32_t attempt = 0; attempt < attempts; ++attempt) {
         if (shuttingDown_.load(std::memory_order_acquire)) { break; }
         lastStatus = provider_.CreateConnection(localIp_, endpoint.ip, endpoint.port, qpNum,
-                                                 connectTimeoutMs_, handles);
+                                                connectTimeoutMs_, handles);
         if (lastStatus.ok() && !handles.empty()) { break; }
         if (lastStatus.ok()) {
             lastStatus = Status::Error(StatusCode::INTERNAL_ERROR,
                                        "provider returned no connection handles");
         }
         handles.clear();
-        KV_WARN("ConnectionManager create connection failed endpoint_ip={} port={} "
-                "attempt={} code={} message={}",
-                endpoint.ip, endpoint.port, attempt + 1, static_cast<int>(lastStatus.code),
-                lastStatus.message);
+        KV_WARN(
+            "ConnectionManager create connection failed endpoint_ip={} port={} "
+            "attempt={} code={} message={}",
+            endpoint.ip, endpoint.port, attempt + 1, static_cast<int>(lastStatus.code),
+            lastStatus.message);
     }
     if (handles.empty()) { return lastStatus; }
 
@@ -113,9 +114,10 @@ Status ConnectionManager::CreateGroupConnections(
         const auto deleteStatuses = provider_.DeleteConnections(handles);
         for (const auto& deleteStatus : deleteStatuses) {
             if (!deleteStatus.ok()) {
-                KV_WARN("ConnectionManager::CreateGroupConnections cleanup failed: code={} "
-                        "message={}",
-                        static_cast<int>(deleteStatus.code), deleteStatus.message);
+                KV_WARN(
+                    "ConnectionManager::CreateGroupConnections cleanup failed: code={} "
+                    "message={}",
+                    static_cast<int>(deleteStatus.code), deleteStatus.message);
             }
         }
         handles.clear();
@@ -162,8 +164,8 @@ Status ConnectionManager::AddGroup(const NodeEndpoint& endpoint, std::uint32_t q
         }
     }
     cacheDirty_.store(false, std::memory_order_release);
-    KV_INFO("ConnectionManager::AddGroup OK endpoint={} qp_num={} group_id={}", endpoint.ip,
-            qp_num, static_cast<int>(groups_.size()) - 1);
+    KV_INFO("ConnectionManager::AddGroup OK endpoint={} qp_num={} group_id={}", endpoint.ip, qp_num,
+            static_cast<int>(groups_.size()) - 1);
     return Status::OK();
 }
 
@@ -242,8 +244,9 @@ void ConnectionManager::ReportFailure(const std::shared_ptr<ConnectionChannel>& 
     }
 
     if (!channel->MarkForDrain()) {
-        KV_DEBUG("ConnectionManager::ReportFailure MarkForDrain CAS failed "
-                 "(already draining/failed)");
+        KV_DEBUG(
+            "ConnectionManager::ReportFailure MarkForDrain CAS failed "
+            "(already draining/failed)");
         return;
     }
 
@@ -320,12 +323,10 @@ void ConnectionManager::RecoverLoop()
                 // Sleep becomes an interruptible wait: a pending patch wakes
                 // the worker immediately, otherwise it ticks at
                 // recoverCheckIntervalMs.
-                patchCv_.wait_for(lock,
-                                  std::chrono::milliseconds(recoverCheckIntervalMs_),
-                                  [this] {
-                                      return stopRecover_.load(std::memory_order_acquire) ||
-                                             HasPendingUpdateWorkLocked();
-                                  });
+                patchCv_.wait_for(lock, std::chrono::milliseconds(recoverCheckIntervalMs_), [this] {
+                    return stopRecover_.load(std::memory_order_acquire) ||
+                           HasPendingUpdateWorkLocked();
+                });
             }
         }
         if (stopRecover_.load(std::memory_order_acquire)) { break; }
@@ -374,9 +375,10 @@ void ConnectionManager::RunRecoverySweep()
             fresh.nextRetryAt = std::chrono::steady_clock::now();
             fresh.windowStartedAt = fresh.nextRetryAt;
             recoverStates_[gid] = fresh;
-            KV_INFO("ConnectionManager recovery window OPEN group_id={} endpoint_ip={} "
-                    "channels={}",
-                    gid, group->GetEndpoint().ip, group->GetChannels().size());
+            KV_INFO(
+                "ConnectionManager recovery window OPEN group_id={} endpoint_ip={} "
+                "channels={}",
+                gid, group->GetEndpoint().ip, group->GetChannels().size());
             continue;
         }
 
@@ -403,9 +405,8 @@ bool ConnectionManager::RecoverGroup(const std::shared_ptr<ConnectionGroup>& gro
     // teardown forces the disconnect anyway (in-flight attempts finish through
     // their own CQE_IO_TIMEOUT adjudication).
     const auto drainUntil =
-        state.windowStartedAt +
-        std::chrono::milliseconds(std::max<std::uint64_t>(taskTimeoutMs_,
-                                                          recoverInitialBackoffMs_));
+        state.windowStartedAt + std::chrono::milliseconds(std::max<std::uint64_t>(
+                                    taskTimeoutMs_, recoverInitialBackoffMs_));
     if (group->GetInflightCount() > 0 && now < drainUntil) { return false; }
 
     const auto gid = group->GetGroupId();
@@ -426,8 +427,7 @@ bool ConnectionManager::RecoverGroup(const std::shared_ptr<ConnectionGroup>& gro
             oldHandles.push_back(channel->DetachHandle());
         }
     }
-    oldHandles.erase(std::remove(oldHandles.begin(), oldHandles.end(), nullptr),
-                     oldHandles.end());
+    oldHandles.erase(std::remove(oldHandles.begin(), oldHandles.end(), nullptr), oldHandles.end());
     if (!oldHandles.empty()) {
         const auto statuses = provider_.DeleteConnections(oldHandles);
         for (const auto& status : statuses) {
@@ -448,14 +448,14 @@ bool ConnectionManager::RecoverGroup(const std::shared_ptr<ConnectionGroup>& gro
     if (!createStatus.ok()) {
         // backoff x2 capped at recoverMaxBackoffMs; retry next round.
         state.backoffMs =
-            std::min(recoverMaxBackoffMs_, state.backoffMs == 0 ? recoverInitialBackoffMs_
-                                                                 : state.backoffMs * 2);
-        state.nextRetryAt = std::chrono::steady_clock::now() +
-                            std::chrono::milliseconds(state.backoffMs);
-        KV_WARN("ConnectionManager::RecoverGroup rebuild FAILED group_id={} backoff_ms={} "
-                 "code={} message={}",
-                gid, state.backoffMs, static_cast<int>(createStatus.code),
-                createStatus.message);
+            std::min(recoverMaxBackoffMs_,
+                     state.backoffMs == 0 ? recoverInitialBackoffMs_ : state.backoffMs * 2);
+        state.nextRetryAt =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(state.backoffMs);
+        KV_WARN(
+            "ConnectionManager::RecoverGroup rebuild FAILED group_id={} backoff_ms={} "
+            "code={} message={}",
+            gid, state.backoffMs, static_cast<int>(createStatus.code), createStatus.message);
         return false;
     }
 
@@ -477,17 +477,19 @@ bool ConnectionManager::RecoverGroup(const std::shared_ptr<ConnectionGroup>& gro
         }
     }
     if (published) {
-        KV_INFO("ConnectionManager::RecoverGroup rebuilt group_id={} new_channels={} "
-                "backoff_reset_ms={}",
-                gid, newHandles.size(), recoverInitialBackoffMs_);
+        KV_INFO(
+            "ConnectionManager::RecoverGroup rebuilt group_id={} new_channels={} "
+            "backoff_reset_ms={}",
+            gid, newHandles.size(), recoverInitialBackoffMs_);
         return true;
     }
 
     // Discard the rebuilt result (group was摘表-removed meanwhile).
     provider_.DeleteConnections(newHandles);
-    KV_WARN("ConnectionManager::RecoverGroup group_id={} removed during recovery; rebuilt "
-            "handles discarded",
-            gid);
+    KV_WARN(
+        "ConnectionManager::RecoverGroup group_id={} removed during recovery; rebuilt "
+        "handles discarded",
+        gid);
     EraseRecoverState(gid);
     return false;
 }
@@ -605,16 +607,18 @@ Status ConnectionManager::RemoveGroup(const NodeEndpoint& endpoint, bool& remove
         const auto statuses = provider_.DeleteConnections(handles);
         for (const auto& status : statuses) {
             if (!status.ok()) {
-                KV_WARN("ConnectionManager::RemoveGroup disconnect failed endpoint_ip={} "
-                        "code={} message={}",
-                        endpoint.ip, static_cast<int>(status.code), status.message);
+                KV_WARN(
+                    "ConnectionManager::RemoveGroup disconnect failed endpoint_ip={} "
+                    "code={} message={}",
+                    endpoint.ip, static_cast<int>(status.code), status.message);
             }
         }
     }
     removed = true;
-    KV_INFO("ConnectionManager::RemoveGroup removed endpoint_ip={} port={} group_id={} "
-            "handles={}",
-            endpoint.ip, endpoint.port, victim->GetGroupId(), handles.size());
+    KV_INFO(
+        "ConnectionManager::RemoveGroup removed endpoint_ip={} port={} group_id={} "
+        "handles={}",
+        endpoint.ip, endpoint.port, victim->GetGroupId(), handles.size());
     return Status::OK();
 }
 
@@ -650,9 +654,8 @@ std::future<UpdateResult> ConnectionManager::UpdateGroupsAsync(
     // Fail-fast atomic rejection: nothing is modified (and nothing enqueued)
     // when the patch is empty or any endpoint is invalid.
     if (toAdd.empty() && toRemove.empty()) {
-        return ReadyUpdateFuture(
-            Status::Error(StatusCode::INVALID_ARGUMENT,
-                          "UpdateEndpoints requires a non-empty patch"));
+        return ReadyUpdateFuture(Status::Error(StatusCode::INVALID_ARGUMENT,
+                                               "UpdateEndpoints requires a non-empty patch"));
     }
     for (const auto& endpoint : toAdd) {
         if (!IsValidUpdateEndpoint(endpoint)) {
@@ -692,9 +695,10 @@ std::future<UpdateResult> ConnectionManager::UpdateGroupsAsync(
         }
     }
     if (enqueue) {
-        KV_INFO("ConnectionManager::UpdateGroupsAsync enqueued to_add={} to_remove={} "
-                "queued={}",
-                toAdd.size(), toRemove.size(), patchQueue_.size());
+        KV_INFO(
+            "ConnectionManager::UpdateGroupsAsync enqueued to_add={} to_remove={} "
+            "queued={}",
+            toAdd.size(), toRemove.size(), patchQueue_.size());
         patchCv_.notify_one();
         return patch->completion.get_future();
     }
@@ -821,8 +825,7 @@ void ConnectionManager::ApplySingleAdd(const NodeEndpoint& endpoint, PendingPatc
                                    "endpoint appeared concurrently during update");
         } else {
             auto gid = nextGroupId_.fetch_add(1, std::memory_order_relaxed);
-            auto group =
-                std::make_shared<ConnectionGroup>(gid, endpoint, capabilities, qpNum_);
+            auto group = std::make_shared<ConnectionGroup>(gid, endpoint, capabilities, qpNum_);
             for (auto handle : handles) { group->AddChannel(handle, &provider_); }
             groups_.push_back(std::move(group));
             cacheDirty_.store(true, std::memory_order_release);
@@ -857,11 +860,15 @@ void ConnectionManager::FinalizePatch(const std::shared_ptr<PendingPatch>& patch
     result.failedEndpoints = std::move(patch->failedEndpoints);
     result.updating = false;
     KV_INFO("ConnectionManager::UpdateGroups window CLOSED failed={}", failedCount);
+    {
+        // Settle every observable window state BEFORE completing the future:
+        // a caller that wins the wake-up race must not observe updating ==
+        // true after future.get() already returned the closed-window result.
+        std::lock_guard<std::mutex> lock(patchMu_);
+        if (activePatch_ == patch) { activePatch_.reset(); }
+        if (patchQueue_.empty()) { updating_.store(false, std::memory_order_release); }
+    }
     patch->completion.set_value(std::move(result));
-
-    std::lock_guard<std::mutex> lock(patchMu_);
-    if (activePatch_ == patch) { activePatch_.reset(); }
-    if (patchQueue_.empty()) { updating_.store(false, std::memory_order_release); }
 }
 
 void ConnectionManager::CancelRemainingPatches()
@@ -880,9 +887,10 @@ void ConnectionManager::CancelRemainingPatches()
         if (!victims.empty()) { updating_.store(false, std::memory_order_release); }
     }
     for (auto& patch : victims) {
-        KV_INFO("ConnectionManager::CancelRemainingPatches canceled patch to_add={} "
-                "to_remove={}",
-                patch->toAdd.size(), patch->toRemove.size());
+        KV_INFO(
+            "ConnectionManager::CancelRemainingPatches canceled patch to_add={} "
+            "to_remove={}",
+            patch->toAdd.size(), patch->toRemove.size());
         UpdateResult canceled;
         canceled.status =
             Status::Error(StatusCode::CANCELED, "endpoint update canceled during shutdown");
@@ -940,9 +948,10 @@ std::shared_ptr<ConnectionChannel> ConnectionManager::SelectByPolicyLocked(
             return channel;
         }
     }
-    KV_DEBUG("ConnectionManager no available channel: all candidates reached maximum "
-             "inflight limit, max_inflight_per_channel={}",
-             maxInflightPerChannel_);
+    KV_DEBUG(
+        "ConnectionManager no available channel: all candidates reached maximum "
+        "inflight limit, max_inflight_per_channel={}",
+        maxInflightPerChannel_);
     return nullptr;
 }
 

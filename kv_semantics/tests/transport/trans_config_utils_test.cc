@@ -32,12 +32,12 @@
 // 断言面：Validate 返回码（非法值 INVALID_ARGUMENT，禁止静默回退）、
 //         默认值快照、文件解析字段落位、legacy 键同步。
 
+#include "utils/trans_config_utils.h"
 #include <cstdio>
 #include <fstream>
 #include <gtest/gtest.h>
 #include <string>
 #include "kv_types.h"
-#include "utils/trans_config_utils.h"
 
 namespace kv::test {
 namespace {
