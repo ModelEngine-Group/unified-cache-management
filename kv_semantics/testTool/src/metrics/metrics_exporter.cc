@@ -21,7 +21,7 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  * SOFTWARE. */
 
-#include "utils/metrics_exporter.h"
+#include "metrics/metrics_exporter.h"
 #include <algorithm>
 #include <cerrno>
 #include <cmath>
@@ -36,9 +36,6 @@
 #include <fmt/format.h>
 
 namespace {
-
-/** 指标接口名（下标与 worker/executor.h OpType 枚举值对齐） */
-const char *const kMetricsOpNames[kMetricsOpCount] = {"exist", "put", "get", "delete"};
 
 /** summary 输出的分位点序列（与 HELP 说明保持一致） */
 constexpr double kSummaryQuantiles[] = {0.5, 0.9, 0.99};
@@ -96,51 +93,51 @@ std::string RenderPrometheusText(const MetricsSnapshot &snapshot)
         "# HELP testtool_io_duration_seconds Task-level IO latency (submit to completion) by "
         "operation.\n";
     text += "# TYPE testtool_io_duration_seconds summary\n";
-    for (std::size_t op = 0; op < kMetricsOpCount; ++op) {
-        const char *const name = kMetricsOpNames[op];
+    for (std::size_t op = 0; op < kOpTypeCount; ++op) {
+        const char *const name = kOpNames[op];
         // 样本副本排序（快照入参只读），滚动最近样本的分位近似
         std::vector<std::uint32_t> samples = snapshot.latencySamplesUs[op];
         for (const double q : kSummaryQuantiles) {
             const std::uint64_t us = LatencyQuantileUs(samples, q);
-            if (snapshot.tasksByOp[op] == 0) { continue; }  // 无样本接口不输出分位行
+            if (snapshot.totals.tasksByOp[op] == 0) { continue; }  // 无样本接口不输出分位行
             text += fmt::format(
                 "testtool_io_duration_seconds{{op=\"{}\",quantile=\"{}\"}} "
                 "{:.9}\n",
                 name, q, static_cast<double>(us) / 1e6);
         }
         text += fmt::format("testtool_io_duration_seconds_sum{{op=\"{}\"}} {:.9}\n", name,
-                            static_cast<double>(snapshot.latencyNsByOp[op]) / 1e9);
+                            static_cast<double>(snapshot.totals.latencyNsByOp[op]) / 1e9);
         text += fmt::format("testtool_io_duration_seconds_count{{op=\"{}\"}} {}\n", name,
-                            snapshot.tasksByOp[op]);
+                            snapshot.totals.tasksByOp[op]);
     }
     // ---- counter 族：分接口操作数与流量 ----
     text +=
         "# HELP testtool_ops_total Key-level operations by operation type (including "
         "not-found entries).\n";
     text += "# TYPE testtool_ops_total counter\n";
-    for (std::size_t op = 0; op < kMetricsOpCount; ++op) {
-        text += fmt::format("testtool_ops_total{{op=\"{}\"}} {}\n", kMetricsOpNames[op],
-                            snapshot.opsByOp[op]);
+    for (std::size_t op = 0; op < kOpTypeCount; ++op) {
+        text += fmt::format("testtool_ops_total{{op=\"{}\"}} {}\n", kOpNames[op],
+                            snapshot.totals.opsByOp[op]);
     }
     text +=
         "# HELP testtool_io_bytes_total Value payload bytes by operation type (successful "
         "entries).\n";
     text += "# TYPE testtool_io_bytes_total counter\n";
-    for (std::size_t op = 0; op < kMetricsOpCount; ++op) {
-        text += fmt::format("testtool_io_bytes_total{{op=\"{}\"}} {}\n", kMetricsOpNames[op],
-                            snapshot.bytesByOp[op]);
+    for (std::size_t op = 0; op < kOpTypeCount; ++op) {
+        text += fmt::format("testtool_io_bytes_total{{op=\"{}\"}} {}\n", kOpNames[op],
+                            snapshot.totals.bytesByOp[op]);
     }
     // ---- counter / gauge：全局观察计数与运行时长 ----
     text +=
         "# HELP testtool_errors_total Failed operations (submit/wait failures and entry "
         "errors, not-found observations excluded).\n";
     text += "# TYPE testtool_errors_total counter\n";
-    text += fmt::format("testtool_errors_total {}\n", snapshot.errorsTotal);
+    text += fmt::format("testtool_errors_total {}\n", snapshot.totals.errors);
     text +=
         "# HELP testtool_notfound_total NOT_FOUND observations (get/delete on absent "
         "keys).\n";
     text += "# TYPE testtool_notfound_total counter\n";
-    text += fmt::format("testtool_notfound_total {}\n", snapshot.notFoundTotal);
+    text += fmt::format("testtool_notfound_total {}\n", snapshot.totals.notFound);
     text += "# HELP testtool_uptime_seconds Seconds since the scheduler run started.\n";
     text += "# TYPE testtool_uptime_seconds gauge\n";
     text += fmt::format("testtool_uptime_seconds {:.3}\n", snapshot.uptimeSecs);
