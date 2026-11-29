@@ -162,6 +162,15 @@ Status AsuTransportImpl::Init(const TransportConfig& config,
     stopCompletionWorker_.store(false, std::memory_order_release);
     worker_ = std::thread(&AsuTransportImpl::WorkerLoop, this);
     completionWorker_ = std::thread(&AsuTransportImpl::CompletionLoop, this);
+    auto rwit = config_.attrs.find("link_ready_wait_ms");
+    if (rwit != config_.attrs.end()) {
+        const auto linkReadyWaitMs = static_cast<std::uint64_t>(std::stoul(rwit->second));
+        if (linkReadyWaitMs > 0) {
+            KV_INFO("AsuTransportImpl::Init link established, waiting {} ms before accepting IO",
+                    linkReadyWaitMs);
+            std::this_thread::sleep_for(std::chrono::milliseconds(linkReadyWaitMs));
+        }
+    }
     KV_DEBUG("AsuTransportImpl::Init OK: queueDepth={}", queueDepth);
     return Status::OK();
 }
