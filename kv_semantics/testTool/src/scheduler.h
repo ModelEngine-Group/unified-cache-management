@@ -108,6 +108,14 @@ public:
      */
     bool StartMetricsExporter(int port, std::string &err);
 
+    // ---- 进程级中断（SIGINT）：信号处理器置位，任务边界感知优雅退出 ----
+
+    /** 请求中断（SIGINT 处理器调用；仅原子置标志，worker 在任务边界感知退出） */
+    static void RequestInterrupt();
+
+    /** 查询中断是否已请求 */
+    static bool IsInterrupted();
+
 private:
     /**
      * 组装单个执行任务的数据包：entry 绑定领用块、值块经分配器写入缓冲、KVBuffer 组装
@@ -120,8 +128,9 @@ private:
      * 按任务 IO 字节量申请秒级限速配额（多 worker 共享窗口预算）：窗口内提交字节达
      * 上限后等待到下一秒窗口再发；单任务字节量超整秒预算时直接放行（否则永远凑不齐）
      * @param bytes 本任务 IO 字节量（entry length 总和）
+     * @return false 中断放弃等待，调用方应退出
      */
-    void WaitForRateLimit(std::uint64_t bytes);
+    bool WaitForRateLimit(std::uint64_t bytes);
 
     /**
      * worker 线程主循环：绑核并命名后进入领任务循环——锁内查退出标志与当前段末，
@@ -136,17 +145,26 @@ private:
      */
     void EnterBarrier();
 
-    /** 领取 count 块独占值缓冲（owned 输出块下标；空闲不足时阻塞等待） */
-    void AcquireBuffers(std::size_t count, std::vector<std::size_t> &owned);
+    /**
+     * 领取 count 块独占值缓冲（owned 输出块下标；空闲不足时等待）
+     * @return false 中断放弃等待（块未领走，调用方应退出）
+     */
+    bool AcquireBuffers(std::size_t count, std::vector<std::size_t> &owned);
 
     /** 归还值缓冲块到空闲池并唤醒等待领用的 worker */
     void ReleaseBuffers(const std::vector<std::size_t> &owned);
+
+    /** 置 exiting_ 并广播 barrier 等待者（中断退出路径；已置位时本调用无操作） */
+    void BroadcastExit();
 
     /** 绑定当前线程到指定 CPU 核（Linux 平台）；失败抛异常，调用方 fail-fast */
     void BindThreadToCore(int core);
 
     /** 记录工具链失败并打错误日志（保留首次失败描述，线程安全） */
     void RecordFail(const std::string &message);
+
+    /** 进程级中断标志（静态：信号处理器在实例外置位） */
+    static std::atomic<bool> sInterrupted_;
 
     /** input 侧操作到执行侧操作的映射（GET→LOAD、PUT→STORE、EXISTS→QUERY、DELETE→DELETE） */
     static OpType MapOp(OrcOp op);
