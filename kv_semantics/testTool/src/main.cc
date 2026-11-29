@@ -22,7 +22,6 @@
  * SOFTWARE.
  * */
 
-#include <atomic>
 #include <chrono>
 #include <csignal>
 #include <cstdint>
@@ -37,11 +36,8 @@
 #include "scheduler.h"
 #include "utils/config_util.h"
 
-/** SIGINT 到达标志（信号处理器与主线程共享；lock-free 原子 store 为 async-signal-safe） */
-static std::atomic<bool> gInterrupted{false};
-
-/** SIGINT 处理器：仅置标志位，不做任何非 async-signal-safe 操作 */
-static void OnSigint(int) { gInterrupted.store(true); }
+/** SIGINT 处理器：仅置调度器中断标志（async-signal-safe 原子 store），任务边界感知退出 */
+static void OnSigint(int) { Scheduler::RequestInterrupt(); }
 
 /**
  * 统一收尾：按初始化逆序回收各组件，main 的全部退出路径统一经此出口；未初始化的
@@ -116,6 +112,10 @@ int main(int argc, char *argv[])
             return 1;
         }
 
+        // SIGINT 统一注册（两模式共用）：须晚于建链——kv client 库 Logger 单例在建链
+        // 期间会注册吞信号的 handler（只刷日志不退出），此处覆盖之，中断才会生效
+        std::signal(SIGINT, OnSigint);
+
         // ---- 只建链模式：建链完成后挂起；autodisconnect>0 时计时 n 秒自动断链，
         //      断链后不退出，继续挂起等 Ctrl+C ----
         if (config.GetOnlyConnect()) {
@@ -128,16 +128,15 @@ int main(int argc, char *argv[])
             } else {
                 LOG_INFO("onlyconnect=on: connection established, waiting for Ctrl+C to exit...");
             }
-            std::signal(SIGINT, OnSigint);
             // 100ms 轮询等待 SIGINT / 计满 n 秒
             int waitedMs = 0;
-            while (!gInterrupted.load()) {
+            while (!Scheduler::IsInterrupted()) {
                 if (autoDisconnectS > 0 && waitedMs >= autoDisconnectS * 1000) { break; }
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
                 waitedMs += 100;
             }
             bool disconnected = false;
-            if (!gInterrupted.load() && autoDisconnectS > 0) {
+            if (!Scheduler::IsInterrupted() && autoDisconnectS > 0) {
                 // 计时到：仅断链（发送断链协议帧、销毁 QP），不退出
                 LOG_INFO(
                     "onlyconnect=on: auto disconnect after {}s, disconnected (waiting for "
@@ -149,7 +148,7 @@ int main(int argc, char *argv[])
                 LOG_INFO("onlyconnect=on: Ctrl+C received, exiting");
             }
             // 断链后观察期等待 SIGINT 再退出（Scheduler::Shutdown 幂等，重复调用安全）
-            while (!gInterrupted.load()) {
+            while (!Scheduler::IsInterrupted()) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
             }
             if (disconnected) { LOG_INFO("onlyconnect=on: Ctrl+C received, exiting"); }
