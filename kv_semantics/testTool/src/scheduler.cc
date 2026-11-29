@@ -50,6 +50,12 @@ Scheduler::~Scheduler()
     Shutdown();
 }
 
+std::atomic<bool> Scheduler::sInterrupted_{false};
+
+void Scheduler::RequestInterrupt() { sInterrupted_.store(true); }
+
+bool Scheduler::IsInterrupted() { return sInterrupted_.load(); }
+
 bool Scheduler::initializeAndRegister(const std::string &confPath, const ConfigUtil &config,
                                       std::string &err)
 {
@@ -210,6 +216,10 @@ bool Scheduler::Run(const RequestManager &requestManager, int testmode, int runt
         workers.emplace_back(&Scheduler::WorkerLoop, this, i, testmode);
     }
     for (std::thread &worker : workers) { worker.join(); }
+    // SIGINT 提前终止：在飞任务已收口、总计指标照常输出（非失败路径）
+    if (sInterrupted_.load()) {
+        LOG_WARN("Scheduler: interrupted by signal, {} rounds executed", rounds_);
+    }
     LOG_INFO("Scheduler: {} rounds executed", rounds_);
 
     // 停止指标线程并输出运行总计；失败时返回首次失败描述（worker 已全部回收）
@@ -248,7 +258,13 @@ void Scheduler::WorkerLoop(int workerId, int testmode)
         std::size_t segEnd = 0;
         {
             std::lock_guard<std::mutex> lock(barrierMutex_);
-            if (exiting_) { return; }
+            // 中断（SIGINT）与失败退出同路：置 exiting_ 广播 barrier 等待者（重复执行无害）
+            if (exiting_ || sInterrupted_.load()) {
+                exiting_ = true;
+                ++barrierGen_;
+                barrierCv_.notify_all();
+                return;
+            }
             segEnd = segments_[segIndex_].end;
         }
         const std::size_t idx = cursor_.fetch_add(1);
@@ -267,13 +283,19 @@ void Scheduler::WorkerLoop(int workerId, int testmode)
                        std::to_string(bufferAddrs_.size()));
             continue;
         }
-        // 秒级限速：按任务 IO 字节量申请配额，额度不足时阻塞等到下一窗口（不占缓冲块，
-        // 等待期间其他 worker 可继续领任务执行）
+        // 秒级限速：按任务 IO 字节量申请配额，额度不足时等待到下一窗口（不占缓冲块，
+        // 等待期间其他 worker 可继续领任务执行）；中断放弃等待（任务未提交，跳过）
         std::uint64_t taskBytes = 0;
         for (const auto &orc : task.entries) { taskBytes += orc.length; }
-        WaitForRateLimit(taskBytes);
+        if (!WaitForRateLimit(taskBytes)) {
+            BroadcastExit();
+            continue;
+        }
         std::vector<std::size_t> owned;
-        AcquireBuffers(bufferNeed, owned);
+        if (!AcquireBuffers(bufferNeed, owned)) {
+            BroadcastExit();
+            continue;
+        }
 
         Request request;
         std::string buildErr;
@@ -304,7 +326,16 @@ void Scheduler::EnterBarrier()
     const FlowSegment &segment = segments_[segIndex_];
     if (segment.pauseSec > 0) {
         LOG_INFO("Scheduler: all workers pause {}s (pulse)", segment.pauseSec);
-        std::this_thread::sleep_for(std::chrono::seconds(segment.pauseSec));
+        // 切片等待：中断可提前结束停顿（置 exiting_，开闸后全员在循环顶退出）
+        const auto wakeAt =
+            std::chrono::steady_clock::now() + std::chrono::seconds(segment.pauseSec);
+        while (std::chrono::steady_clock::now() < wakeAt) {
+            if (sInterrupted_.load()) {
+                exiting_ = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
     }
     ++segIndex_;
     if (segIndex_ >= segments_.size()) {
@@ -326,11 +357,11 @@ void Scheduler::EnterBarrier()
     barrierCv_.notify_all();
 }
 
-void Scheduler::WaitForRateLimit(std::uint64_t bytes)
+bool Scheduler::WaitForRateLimit(std::uint64_t bytes)
 {
-    if (rateLimitBytesPerSec_ == 0 || bytes == 0) { return; }  // 不限速 / 无流量直接放行
+    if (rateLimitBytesPerSec_ == 0 || bytes == 0) { return true; }  // 不限速 / 无流量直接放行
     // 单任务超整秒预算：直接放行（否则本任务永远凑不齐配额）
-    if (bytes >= rateLimitBytesPerSec_) { return; }
+    if (bytes >= rateLimitBytesPerSec_) { return true; }
     while (true) {
         std::chrono::steady_clock::time_point wakeAt{};
         {
@@ -343,22 +374,39 @@ void Scheduler::WaitForRateLimit(std::uint64_t bytes)
             }
             if (rateWindowUsed_ + bytes <= rateLimitBytesPerSec_) {
                 rateWindowUsed_ += bytes;
-                return;
+                return true;
             }
             // 本窗口额度不足：等到本窗口起点 +1 秒（解锁后再睡，不持锁等待）
             wakeAt = rateWindowStart_ + std::chrono::seconds(1);
         }
-        std::this_thread::sleep_until(wakeAt);
+        // 切片等待窗口滚动：中断提前放弃（调用方退出，任务未提交）
+        while (std::chrono::steady_clock::now() < wakeAt) {
+            if (sInterrupted_.load()) { return false; }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
     }
 }
 
-void Scheduler::AcquireBuffers(std::size_t count, std::vector<std::size_t> &owned)
+bool Scheduler::AcquireBuffers(std::size_t count, std::vector<std::size_t> &owned)
 {
-    // 调用方已保证 count 不超池总量，等待空闲块凑齐后从表尾取走
+    // 调用方已保证 count 不超池总量，等待空闲块凑齐后从表尾取走；中断放弃等待
     std::unique_lock<std::mutex> lock(bufferMutex_);
-    bufferCv_.wait(lock, [&] { return freeBuffers_.size() >= count; });
+    while (!bufferCv_.wait_for(lock, std::chrono::milliseconds(100),
+                               [&] { return freeBuffers_.size() >= count; })) {
+        if (sInterrupted_.load()) { return false; }
+    }
     owned.assign(freeBuffers_.end() - static_cast<std::ptrdiff_t>(count), freeBuffers_.end());
     freeBuffers_.resize(freeBuffers_.size() - count);
+    return true;
+}
+
+void Scheduler::BroadcastExit()
+{
+    std::lock_guard<std::mutex> lock(barrierMutex_);
+    if (exiting_) { return; }
+    exiting_ = true;
+    ++barrierGen_;
+    barrierCv_.notify_all();
 }
 
 void Scheduler::ReleaseBuffers(const std::vector<std::size_t> &owned)
