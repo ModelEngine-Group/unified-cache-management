@@ -42,40 +42,6 @@
 #include "log/logger_manager.h"
 #include "request/request_orc.h"
 
-namespace {
-
-/** 指标汇总周期（毫秒） */
-constexpr int kMetricsIntervalMs = 1000;
-/** 指标线程睡眠分片（毫秒），保证停止请求在分片时间内响应 */
-constexpr int kMetricsSleepSliceMs = 50;
-
-/** OpType 枚举值对应的接口名（指标分接口输出用；下标即枚举值，与 kOpTypeCount 对齐） */
-const char *const kOpNames[kOpTypeCount] = {"exist", "put", "get", "delete"};
-
-/** 字节数转人类可读单位（B/KB/MB/GB，保留 1 位小数） */
-std::string FormatBytes(double bytes)
-{
-    static const char *kUnits[] = {"B", "KB", "MB", "GB"};
-    double value = bytes;
-    int unit = 0;
-    while (value >= 1024.0 && unit < 3) {
-        value /= 1024.0;
-        ++unit;
-    }
-    return fmt::format("{:.1f}{}", value, kUnits[unit]);
-}
-
-/** 纳秒时延转人类可读单位（自动选 ns/us/ms/s，保留 3 位小数） */
-std::string FormatLatency(double ns)
-{
-    if (ns < 1000.0) { return fmt::format("{:.3f}ns", ns); }
-    if (ns < 1000000.0) { return fmt::format("{:.3f}us", ns / 1000.0); }
-    if (ns < 1000000000.0) { return fmt::format("{:.3f}ms", ns / 1000000.0); }
-    return fmt::format("{:.3f}s", ns / 1000000000.0);
-}
-
-}  // namespace
-
 Scheduler::Scheduler() = default;
 
 Scheduler::~Scheduler()
@@ -177,7 +143,6 @@ bool Scheduler::PrepareExecutors(const ConfigUtil &config, std::string &err)
     }
     LOG_INFO("Scheduler: {} executors prepared (startcoreid={})", executors_.size(), startCoreId_);
     p99IntervalSecs_ = config.GetP99IntervalSecs();
-    p99ElapsedSecs_ = 0;
     return true;
 }
 
@@ -193,9 +158,11 @@ bool Scheduler::Run(const RequestManager &requestManager, int testmode, int runt
         return false;
     }
 
-    // 启动指标汇总线程（秒级周期输出窗口指标）
-    metricsRunning_.store(true);
-    metricsThread_ = std::thread(&Scheduler::MetricsLoop, this);
+    // 注册执行器采集器并启动指标线程（秒级周期输出窗口指标，P99 行按 conf 间隔）
+    for (const auto &executor : executors_) {
+        metricsManager_.AddCollector(&executor->GetMetricsCollector());
+    }
+    metricsManager_.Start(p99IntervalSecs_);
 
     // 任务流按 sleep 步骤切段（段 = 两次脉冲之间的任务区间），构建段表；执行期只读。
     // 任务流不以 sleep 结尾时补一个收尾段；全 sleep 流自然形成多个空段（仍逐段停顿）
@@ -246,9 +213,8 @@ bool Scheduler::Run(const RequestManager &requestManager, int testmode, int runt
     LOG_INFO("Scheduler: {} rounds executed", rounds_);
 
     // 停止指标线程并输出运行总计；失败时返回首次失败描述（worker 已全部回收）
-    metricsRunning_.store(false);
-    if (metricsThread_.joinable()) { metricsThread_.join(); }
-    OutputMetricsTotal();
+    metricsManager_.Stop();
+    metricsManager_.OutputTotal();
     if (anyFail_) {
         err = firstErr_;
         return false;
@@ -432,9 +398,9 @@ void Scheduler::RecordFail(const std::string &message)
 
 void Scheduler::Shutdown()
 {
-    // 停止并回收指标线程
-    metricsRunning_.store(false);
-    if (metricsThread_.joinable()) { metricsThread_.join(); }
+    // 停止并回收抓取端点与指标线程（先端点后线程，与原收尾顺序一致）
+    metricsManager_.StopExporter();
+    metricsManager_.Stop();
 
     // 注销请求内存（全部任务均已等待完成）后关闭 kv client
     if (client_ != nullptr) {
@@ -472,7 +438,6 @@ bool Scheduler::buildTaskRequest(const OrcTask &task, int testmode,
     request.keys.reserve(task.entries.size());
     request.keyHighs.reserve(task.entries.size());
     request.rawKeys.reserve(task.entries.size());
-    request.prefixLens.reserve(task.entries.size());
     request.entries.reserve(task.entries.size());
 
     // mode1 种子串时间戳 batch 内共用，for 外生成一次
@@ -530,14 +495,6 @@ bool Scheduler::buildTaskRequest(const OrcTask &task, int testmode,
         request.keys.emplace_back(key);
         request.keyHighs.emplace_back(orc.keyHigh16);
         request.rawKeys.emplace_back(orc.rawKey);
-        // 明细日志 value 读回长度：mode1 为 keyLow/keyHigh/offset 三数十进制位数加
-        // 两个空格分隔，mode2 为完整块长度
-        const std::string keyLowStr = std::to_string(orc.keyLow64);
-        const std::string keyHighStr = std::to_string(orc.keyHigh16);
-        const std::string offsetStr = std::to_string(orc.offset);
-        request.prefixLens.emplace_back(testmode == 2 ? static_cast<std::size_t>(orc.length)
-                                                      : keyLowStr.size() + keyHighStr.size() +
-                                                            offsetStr.size() + 2);
         request.entries.emplace_back(entry);
     }
     return true;
@@ -555,169 +512,7 @@ OpType Scheduler::MapOp(OrcOp op)
     return OpType::LOAD;
 }
 
-void Scheduler::MetricsLoop()
+bool Scheduler::StartMetricsExporter(int port, std::string &err)
 {
-    // 指标线程命名（上限 15 字符）
-    pthread_setname_np(pthread_self(), "test_metrics");
-
-    // 基线取启动时刻累计值，首个窗口覆盖启动以来的全部增量
-    std::vector<ExecutorMetrics> last = SnapshotExecutors();
-    while (metricsRunning_.load(std::memory_order_relaxed)) {
-        // 分片睡眠到下一个汇总点，停止请求在分片时间内响应
-        for (int slept = 0; slept < kMetricsIntervalMs; slept += kMetricsSleepSliceMs) {
-            if (!metricsRunning_.load(std::memory_order_relaxed)) { return; }
-            std::this_thread::sleep_for(std::chrono::milliseconds(kMetricsSleepSliceMs));
-        }
-        const std::vector<ExecutorMetrics> current = SnapshotExecutors();
-        OutputMetricsWindow(last, current);
-        last = current;
-        // P99 分位行按独立周期打印（p99_interval_s，0 禁用；与 1s 窗口行互不影响）
-        if (p99IntervalSecs_ > 0) {
-            ++p99ElapsedSecs_;
-            if (p99ElapsedSecs_ >= p99IntervalSecs_) {
-                p99ElapsedSecs_ = 0;
-                OutputLatencyP99();
-            }
-        }
-    }
-}
-
-std::vector<ExecutorMetrics> Scheduler::SnapshotExecutors() const
-{
-    std::vector<ExecutorMetrics> snapshots;
-    snapshots.reserve(executors_.size());
-    for (const auto &executor : executors_) { snapshots.push_back(executor->GetMetrics()); }
-    return snapshots;
-}
-
-void Scheduler::OutputMetricsWindow(const std::vector<ExecutorMetrics> &last,
-                                    const std::vector<ExecutorMetrics> &current) const
-{
-    // 汇总全部执行器的窗口增量（两序列长度一致时逐项求差累加）；分接口桶同步累加
-    std::uint64_t ops = 0;
-    std::uint64_t errors = 0;
-    std::uint64_t notFound = 0;
-    std::uint64_t bytes = 0;
-    std::uint64_t tasks = 0;
-    std::uint64_t latencyNs = 0;
-    std::uint64_t opsByOp[kOpTypeCount] = {0};
-    std::uint64_t bytesByOp[kOpTypeCount] = {0};
-    const std::size_t count = std::min(last.size(), current.size());
-    for (std::size_t i = 0; i < count; ++i) {
-        ops += current[i].opCount - last[i].opCount;
-        errors += current[i].errorCount - last[i].errorCount;
-        notFound += current[i].notFoundCount - last[i].notFoundCount;
-        bytes += current[i].ioBytes - last[i].ioBytes;
-        tasks += current[i].taskCount - last[i].taskCount;
-        latencyNs += current[i].latencyNsTotal - last[i].latencyNsTotal;
-        for (std::size_t op = 0; op < kOpTypeCount; ++op) {
-            opsByOp[op] += current[i].opCountByOp[op] - last[i].opCountByOp[op];
-            bytesByOp[op] += current[i].ioBytesByOp[op] - last[i].ioBytesByOp[op];
-        }
-    }
-
-    // 窗口速率：IOPS 与流量按名义周期秒折算；TTFT 与错误率按窗口内样本计算，无样本时占位 "-"
-    const double seconds = static_cast<double>(kMetricsIntervalMs) / 1000.0;
-    const std::string ttft =
-        (tasks > 0) ? FormatLatency(static_cast<double>(latencyNs) / tasks) : std::string("-");
-    const std::string errorRate =
-        (ops > 0) ? fmt::format("{:.2f}%", static_cast<double>(errors) / ops * 100.0)
-                  : std::string("-");
-    LOG_INFO("Scheduler metrics [{}s]: IOPS={:.0f} traffic={}/s TTFT={} error rate={} notfound={}",
-             kMetricsIntervalMs / 1000, static_cast<double>(ops) / seconds,
-             FormatBytes(static_cast<double>(bytes) / seconds), ttft, errorRate, notFound);
-    // 分接口行（窗口内有增量的接口才输出；exist/delete 无载荷仅 IOPS 有意义，流量恒 0）
-    for (std::size_t op = 0; op < kOpTypeCount; ++op) {
-        if (opsByOp[op] == 0) { continue; }
-        LOG_INFO("Scheduler metrics [{}s]: {} IOPS={:.0f} traffic={}/s", kMetricsIntervalMs / 1000,
-                 kOpNames[op], static_cast<double>(opsByOp[op]) / seconds,
-                 FormatBytes(static_cast<double>(bytesByOp[op]) / seconds));
-    }
-}
-
-MetricsSnapshot Scheduler::CollectMetricsSnapshot() const
-{
-    MetricsSnapshot snapshot;
-    for (const auto &executor : executors_) {
-        const ExecutorMetrics metrics = executor->GetMetrics();
-        for (std::size_t op = 0; op < kOpTypeCount; ++op) {
-            snapshot.opsByOp[op] += metrics.opCountByOp[op];
-            snapshot.bytesByOp[op] += metrics.ioBytesByOp[op];
-            snapshot.latencyNsByOp[op] += metrics.latencyNsTotalByOp[op];
-            snapshot.tasksByOp[op] += metrics.taskCountByOp[op];
-        }
-        snapshot.errorsTotal += metrics.errorCount;
-        snapshot.notFoundTotal += metrics.notFoundCount;
-        executor->AppendLatencySamplesUs(snapshot.latencySamplesUs);
-    }
-    snapshot.uptimeSecs =
-        std::chrono::duration<double>(std::chrono::steady_clock::now() - startTime_).count();
-    return snapshot;
-}
-
-void Scheduler::OutputLatencyP99() const
-{
-    const MetricsSnapshot snapshot = CollectMetricsSnapshot();
-    std::vector<std::uint32_t> all;
-    std::string parts[kOpTypeCount];
-    for (std::size_t op = 0; op < kOpTypeCount; ++op) {
-        // 样本副本参与排序（快照只读），总口径合并用副本内容
-        std::vector<std::uint32_t> samples = snapshot.latencySamplesUs[op];
-        std::uint64_t p99 = 0;
-        if (!samples.empty()) { p99 = LatencyQuantileUs(samples, 0.99); }
-        parts[op] =
-            samples.empty() ? std::string("-") : FormatLatency(static_cast<double>(p99) * 1000.0);
-        all.insert(all.end(), samples.begin(), samples.end());
-    }
-    std::uint64_t totalP99 = 0;
-    if (!all.empty()) { totalP99 = LatencyQuantileUs(all, 0.99); }
-    LOG_INFO("Scheduler latency P99 [{}s]: total={} exist={} put={} get={} delete={}",
-             p99IntervalSecs_,
-             all.empty() ? std::string("-") : FormatLatency(static_cast<double>(totalP99) * 1000.0),
-             parts[static_cast<std::size_t>(OpType::QUERY)],
-             parts[static_cast<std::size_t>(OpType::STORE)],
-             parts[static_cast<std::size_t>(OpType::LOAD)],
-             parts[static_cast<std::size_t>(OpType::DELETE)]);
-}
-
-void Scheduler::OutputMetricsTotal() const
-{
-    // 汇总全部执行器的累计指标，作为本轮运行的总计输出；分接口桶同步累加
-    std::uint64_t ops = 0;
-    std::uint64_t errors = 0;
-    std::uint64_t notFound = 0;
-    std::uint64_t bytes = 0;
-    std::uint64_t tasks = 0;
-    std::uint64_t latencyNs = 0;
-    std::uint64_t opsByOp[kOpTypeCount] = {0};
-    std::uint64_t bytesByOp[kOpTypeCount] = {0};
-    for (const auto &executor : executors_) {
-        const ExecutorMetrics metrics = executor->GetMetrics();
-        ops += metrics.opCount;
-        errors += metrics.errorCount;
-        notFound += metrics.notFoundCount;
-        bytes += metrics.ioBytes;
-        tasks += metrics.taskCount;
-        latencyNs += metrics.latencyNsTotal;
-        for (std::size_t op = 0; op < kOpTypeCount; ++op) {
-            opsByOp[op] += metrics.opCountByOp[op];
-            bytesByOp[op] += metrics.ioBytesByOp[op];
-        }
-    }
-
-    const std::string ttft =
-        (tasks > 0) ? FormatLatency(static_cast<double>(latencyNs) / tasks) : std::string("-");
-    const std::string errorRate =
-        (ops > 0) ? fmt::format("{:.2f}%", static_cast<double>(errors) / ops * 100.0)
-                  : std::string("-");
-    LOG_INFO(
-        "Scheduler metrics total: ops={} traffic={} tasks={} avg TTFT={} error rate={} "
-        "notfound={}",
-        ops, FormatBytes(static_cast<double>(bytes)), tasks, ttft, errorRate, notFound);
-    // 分接口行（全程有操作的接口才输出；exist/delete 无载荷，流量恒 0）
-    for (std::size_t op = 0; op < kOpTypeCount; ++op) {
-        if (opsByOp[op] == 0) { continue; }
-        LOG_INFO("Scheduler metrics total: {} ops={} traffic={}", kOpNames[op], opsByOp[op],
-                 FormatBytes(static_cast<double>(bytesByOp[op])));
-    }
+    return metricsManager_.StartExporter(port, err);
 }
