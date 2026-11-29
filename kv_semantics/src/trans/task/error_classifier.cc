@@ -76,6 +76,11 @@ CodeClass ClassOfExplicitCode(StatusCode code, AsuOpType opType)
         // application result returned to the caller.
         case StatusCode::CQE_KEY_NOT_EXIST:
             return CodeClass::APPLICATION;
+        // The umbrella code reaches this mapping only through the
+        // empty-result-buffer parse path (every entry inherits the umbrella
+        // code) - a protocol anomaly; conservative fallback failover.
+        case StatusCode::CQE_CHECK_RESULT_BUFFER:
+            return CodeClass::FALLBACK;
 
         default:
             // Unknown/protocol-mismatch/count-mismatch/IO_ERROR without clear
@@ -162,27 +167,30 @@ bool ErrorClassifier::IsNormalResult(const TransportSubBatchContext& subBatch)
     if (subBatch.status.ok()) { return true; }
 
     switch (subBatch.status.code) {
-        // Query result buffer: the flag buffer carries per-key exist/miss
-        // results, this is the normal query expression, not an error. Every
-        // decoded entry must stay within the query expression codes.
+        // Entry codes only appear for batch store/retrieve (0x0100), delete
+        // (0x0200) and the query-exist protocol (0x0300). The umbrella
+        // resolves to a normal result when every entry is a normal outcome
+        // of its family: plain OK entries (an all-success batch/delete whose
+        // CQE carries the confirmation buffer), or the query exist/miss
+        // answers.
         case StatusCode::CQE_CHECK_RESULT_BUFFER: {
-            if (subBatch.opType != AsuOpType::QUERY) { return false; }
+            if (subBatch.entryStatus.empty()) { return false; }
             for (const auto& entry : subBatch.entryStatus) {
                 if (entry.ok()) { continue; }
-                if (entry.code != StatusCode::ENTRY_KEY_EXIST &&
-                    entry.code != StatusCode::ENTRY_KEY_NOT_EXIST) {
-                    return false;
+                if (subBatch.opType == AsuOpType::QUERY &&
+                    (entry.code == StatusCode::ENTRY_KEY_EXIST ||
+                     entry.code == StatusCode::ENTRY_KEY_NOT_EXIST)) {
+                    continue;
                 }
+                return false;
             }
             return true;
         }
-        // Query miss for the whole sub-batch (opType+status driven).
+        // Query miss for the whole sub-batch (opType+status driven; the
+        // entry-expression contract keeps ENTRY_* codes out of sub-batch
+        // status, so they never reach this switch on valid traffic).
         case StatusCode::CQE_KEY_NOT_EXIST:
-        case StatusCode::ENTRY_KEY_NOT_EXIST:
             return subBatch.opType == AsuOpType::QUERY;
-        // Key-exists is a normal business result in any expression.
-        case StatusCode::ENTRY_KEY_EXIST:
-            return true;
         default:
             return false;
     }

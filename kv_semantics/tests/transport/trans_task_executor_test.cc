@@ -546,4 +546,31 @@ TEST_F(TransportTaskExecutorRetryTest, MixedCategoryErrorsDrainIndependentBudget
     EXPECT_EQ(static_cast<ScriptedSendProvider*>(provider_.get())->sendCallCount.load(), 4);
 }
 
+
+// 事实驱动（entry 表达契约）：服务端为 BATCH 返回确认缓冲（umbrella 状态）
+// 且逐条目 bit 全 0（全成功）时必须正常完成——不误判失败、不触发重试、
+// 不记链路失败。
+TEST_F(TransportTaskExecutorRetryTest, FullySuccessfulBatchWithResultBufferCompletesWithoutRetry)
+{
+    SetupEnvironment(1, 1, 1, 1);
+    auto task = MakeInFlightTask(1, AsuOpType::BATCH_STORE);
+    ASSERT_NE(task, nullptr);
+    auto& sb = (*task->subBatchContexts)[0];
+    auto channel = sb.channel;
+    WriteCqe(sb, 0x732);  // CQE_CHECK_RESULT_BUFFER
+    auto* cqe = reinterpret_cast<std::uint32_t*>(sb.flagBuffer.local_addr);
+    cqe[4] = 0;  // 4-bit 条目结果全 0：全部 OK
+
+    executor_->Poll(task);
+
+    EXPECT_EQ(sb.state, TransportSubBatchState::COMPLETED);
+    EXPECT_TRUE(sb.status.ok());
+    ASSERT_EQ(sb.entryStatus.size(), std::size_t{1});
+    EXPECT_TRUE(sb.entryStatus[0].ok());
+    EXPECT_EQ(sb.pendingRetryCategory, RetryCategory::NONE);
+    EXPECT_EQ(channel->GetErrorCount(), 0u);
+    EXPECT_EQ(channel->GetState(), ChannelState::ACTIVE);
+    EXPECT_TRUE(task->Done());
+}
+
 }  // namespace kv::test

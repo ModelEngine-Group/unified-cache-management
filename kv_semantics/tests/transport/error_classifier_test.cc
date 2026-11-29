@@ -279,7 +279,9 @@ TEST(ErrorClassifierTest, IsNormalResultTreatsQueryMissAsNormal)
 {
     EXPECT_TRUE(ErrorClassifier::IsNormalResult(
         MakeSubBatch(AsuOpType::QUERY, StatusCode::CQE_KEY_NOT_EXIST)));
-    EXPECT_TRUE(ErrorClassifier::IsNormalResult(
+    // 按 entry 表达契约，ENTRY_* 码不出现于 subBatch 级状态；协议违规出现
+    // （0x0300 码占位状态位）时不再静默当正常。
+    EXPECT_FALSE(ErrorClassifier::IsNormalResult(
         MakeSubBatch(AsuOpType::QUERY, StatusCode::ENTRY_KEY_NOT_EXIST)));
 }
 
@@ -320,13 +322,19 @@ TEST(ErrorClassifierTest, IsNormalResultRejectsNonQueryResultBuffer)
     EXPECT_FALSE(ErrorClassifier::IsNormalResult(subBatch));
 }
 
-// ENTRY_KEY_EXIST 是正常业务结果。
-TEST(ErrorClassifierTest, IsNormalResultAcceptsKeyExist)
+// 按 entry 表达契约，ENTRY_KEY_EXIST 只出现在 QUERY 的 entryStatus（正常答案）；
+// subBatch 级出现该码属协议违规：判非正常，分类保守兜底。
+TEST(ErrorClassifierTest, SubBatchLevelEntryKeyExistIsRejected)
 {
-    EXPECT_TRUE(ErrorClassifier::IsNormalResult(
+    EXPECT_FALSE(ErrorClassifier::IsNormalResult(
         MakeSubBatch(AsuOpType::QUERY, StatusCode::ENTRY_KEY_EXIST)));
-    EXPECT_TRUE(ErrorClassifier::IsNormalResult(
+    EXPECT_FALSE(ErrorClassifier::IsNormalResult(
         MakeSubBatch(AsuOpType::DELETE, StatusCode::ENTRY_KEY_EXIST)));
+    const auto decision = ErrorClassifier::ClassifySubBatch(
+        MakeSubBatch(AsuOpType::DELETE, StatusCode::ENTRY_KEY_EXIST),
+        Status::Error(StatusCode::ENTRY_KEY_EXIST, "protocol violation"));
+    EXPECT_EQ(decision.category, ErrorCategory::LINK_FAILURE);
+    EXPECT_TRUE(decision.fallback);
 }
 
 // ─── ClassifyCode 直查（单码映射，无 entry 分析） ───
@@ -346,6 +354,69 @@ TEST(ErrorClassifierTest, ClassifyCodeMapsSingleCodes)
     const auto fallback = ErrorClassifier::ClassifyCode(StatusCode::IO_ERROR, AsuOpType::LOAD);
     EXPECT_EQ(fallback.category, ErrorCategory::LINK_FAILURE);
     EXPECT_TRUE(fallback.fallback);
+}
+
+
+// ─── EC7: umbrella 正常解析（entry 表达契约驱动） ───
+
+// 全 OK 条目的确认缓冲批（batch/delete）是正常结果——服务端带确认语义
+// 返回结果缓冲时，成功批不得被误判为 APPLICATION 失败。
+TEST(ErrorClassifierTest, UmbrellaWithAllOkEntriesIsNormalForBatchAndDelete)
+{
+    const auto batch =
+        MakeSubBatch(AsuOpType::BATCH_STORE, StatusCode::CQE_CHECK_RESULT_BUFFER,
+                     std::vector<Status>(3, Status::OK()));
+    EXPECT_TRUE(ErrorClassifier::IsNormalResult(batch));
+
+    const auto del =
+        MakeSubBatch(AsuOpType::DELETE, StatusCode::CQE_CHECK_RESULT_BUFFER,
+                     std::vector<Status>(2, Status::OK()));
+    EXPECT_TRUE(ErrorClassifier::IsNormalResult(del));
+}
+
+// 条目族交叉（按契约不可能的防御对偶）：他族码不得被当作正常答案。
+TEST(ErrorClassifierTest, ForeignEntryCodeUnderUmbrellaIsNotNormal)
+{
+    // QUERY 的 umbrella 下出现 0x0100 族码：非正常，按 APPLICATION 归还调用方。
+    const auto queryForeign =
+        MakeSubBatch(AsuOpType::QUERY, StatusCode::CQE_CHECK_RESULT_BUFFER,
+                     {MakeStatus(StatusCode::ENTRY_KEY_NOT_FOUND)});
+    EXPECT_FALSE(ErrorClassifier::IsNormalResult(queryForeign));
+    EXPECT_EQ(ErrorClassifier::ClassifySubBatch(queryForeign, queryForeign.status).category,
+              ErrorCategory::APPLICATION);
+
+    // 非 QUERY 的 umbrella 下出现 0x0300 族码：非正常，保守兜底换链。
+    const auto batchForeign =
+        MakeSubBatch(AsuOpType::BATCH_STORE, StatusCode::CQE_CHECK_RESULT_BUFFER,
+                     {MakeStatus(StatusCode::ENTRY_KEY_EXIST)});
+    EXPECT_FALSE(ErrorClassifier::IsNormalResult(batchForeign));
+    const auto decision = ErrorClassifier::ClassifySubBatch(batchForeign, batchForeign.status);
+    EXPECT_EQ(decision.category, ErrorCategory::LINK_FAILURE);
+    EXPECT_TRUE(decision.fallback);
+}
+
+// 退化情形：umbrella 且无条目——不是正常结果，禁止静默吞掉。
+TEST(ErrorClassifierTest, UmbrellaWithNoEntriesIsNotNormal)
+{
+    const auto subBatch =
+        MakeSubBatch(AsuOpType::BATCH_STORE, StatusCode::CQE_CHECK_RESULT_BUFFER);
+    EXPECT_FALSE(ErrorClassifier::IsNormalResult(subBatch));
+    EXPECT_EQ(ErrorClassifier::ClassifySubBatch(subBatch, subBatch.status).retryAction,
+              RetryAction::RETURN_RESULT);
+}
+
+// 空 result_buffer 解析路径：条目继承 umbrella 码 → 显式 FALLBACK 兜底换链。
+TEST(ErrorClassifierTest, UmbrellaEntriesFallBackExplicitly)
+{
+    const auto subBatch =
+        MakeSubBatch(AsuOpType::BATCH_LOAD, StatusCode::CQE_CHECK_RESULT_BUFFER,
+                     {MakeStatus(StatusCode::CQE_CHECK_RESULT_BUFFER),
+                      MakeStatus(StatusCode::CQE_CHECK_RESULT_BUFFER)});
+    EXPECT_FALSE(ErrorClassifier::IsNormalResult(subBatch));
+    const auto decision = ErrorClassifier::ClassifySubBatch(subBatch, subBatch.status);
+    EXPECT_EQ(decision.category, ErrorCategory::LINK_FAILURE);
+    EXPECT_TRUE(decision.fallback);
+    EXPECT_EQ(decision.healthAction, ChannelHealthAction::RECORD_FAILURE);
 }
 
 }  // namespace kv::test
