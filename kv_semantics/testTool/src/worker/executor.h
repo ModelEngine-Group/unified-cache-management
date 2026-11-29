@@ -49,7 +49,7 @@ public:
      */
     void SetAllocator(DeviceAllocator *allocator);
 
-    /** 设置 perf 压测模式（on 时全部操作仅记失败请求明细，成功不记） */
+    /** 设置 perf 压测模式（on 时仅记失败请求的明细与主日志每 batch 汇总行，成功批次不记） */
     void SetPerfMode(bool perf);
 
     /** 设置请求明细 value 字段显示上限（字节；0 不截断全量显示） */
@@ -122,7 +122,7 @@ private:
     /** 绑定的值缓冲内存分配器（不拥有；明细日志读回缓冲用） */
     DeviceAllocator *allocator_{nullptr};
 
-    /** perf 压测模式（on 时仅记失败请求明细） */
+    /** perf 压测模式（on 时仅记失败请求的明细与主日志汇总行） */
     bool perf_{false};
 
     /** 请求明细 value 字段显示上限（字节；0 不截断） */

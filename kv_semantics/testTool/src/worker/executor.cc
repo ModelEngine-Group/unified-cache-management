@@ -149,10 +149,11 @@ bool Executor::QueryAndRecord(const Request &request, std::string &err)
     // 输出 exist 任务明细日志（每任务一行聚合）
     WriteExistLog(request, result);
     const std::uint64_t notFound = keys.size() - found;
-    // 未命中打 ERROR 仅为醒目提示（notfound 是观察指标，不算工具链失败）
+    // 未命中打 ERROR 仅为醒目提示（notfound 是观察指标，不算工具链失败）；
+    // perf 模式全命中批次不打 INFO 汇总（与明细日志同款过滤）
     if (notFound != 0) {
         LOG_ERROR("Executor: query {} keys, {} found, {} not found", keys.size(), found, notFound);
-    } else {
+    } else if (!perf_) {
         LOG_INFO("Executor: query {} keys, {} found, {} not found", keys.size(), found, notFound);
     }
     return true;
@@ -184,7 +185,9 @@ bool Executor::StoreAndRecord(const Request &request, std::string &err)
 
     // 输出 put 任务明细日志（写入后读回缓冲内容）；读回失败视为工具链失败
     if (!WritePutGetLog(request, result, "put", err)) { return false; }
-    LOG_INFO("Executor: stored {} entries, {} failed", entries.size(), failed);
+    if (!perf_ || failed != 0) {
+        LOG_INFO("Executor: stored {} entries, {} failed", entries.size(), failed);
+    }
     return true;
 }
 
@@ -247,11 +250,12 @@ bool Executor::LoadAndRecord(const Request &request, std::string &err)
     // 输出 get 任务明细日志（读回缓冲实际内容）；读回失败视为工具链失败
     if (!WritePutGetLog(request, result, "get", err)) { return false; }
 
-    // 未命中打 ERROR 仅为醒目提示（notfound 是观察指标，不算工具链失败）
+    // 未命中打 ERROR 仅为醒目提示（notfound 是观察指标，不算工具链失败）；
+    // perf 模式无未命中且无失败的批次不打 INFO 汇总（与明细日志同款过滤）
     if (notFound != 0) {
         LOG_ERROR("Executor: load {} entries, {} not found, {} failed", entries.size(), notFound,
                   failed);
-    } else {
+    } else if (!perf_ || failed != 0) {
         LOG_INFO("Executor: load {} entries, {} not found, {} failed", entries.size(), notFound,
                  failed);
     }
@@ -437,9 +441,12 @@ bool Executor::DeleteAndRecord(const Request &request, std::string &err)
     metrics_.RecordOutcome(failed, notFound);
     if (failed != 0) { LogTaskResult(result, "delete"); }
 
-    // 请求明细日志（每任务一行聚合）
+    // 请求明细日志（每任务一行聚合）；perf 模式全部成功的批次不打 INFO 汇总（同款过滤）
     WriteDeleteLog(request, notFound, failed);
-    LOG_INFO("Executor: delete {} keys, {} not found, {} failed", keys.size(), notFound, failed);
+    if (!perf_ || notFound != 0 || failed != 0) {
+        LOG_INFO("Executor: delete {} keys, {} not found, {} failed", keys.size(), notFound,
+                 failed);
+    }
     return true;
 }
 
