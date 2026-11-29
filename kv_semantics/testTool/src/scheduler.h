@@ -35,11 +35,11 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
+#include "metrics/metrics_manager.h"
 #include "request/request.h"
 #include "request/request_manager.h"
 #include "request/request_orc.h"
 #include "utils/config_util.h"
-#include "utils/metrics_exporter.h"
 #include "worker/device_allocator.h"
 #include "worker/executor.h"
 #include "worker/kv_client_util.h"
@@ -100,8 +100,13 @@ public:
     /** 停止指标线程、注销请求内存、释放值缓冲池、关闭 kv client 并释放执行器；可重复调用 */
     void Shutdown();
 
-    /** 聚合全部执行器指标快照（累计值 + 时延样本合并），Prometheus 渲染输入；线程安全 */
-    MetricsSnapshot CollectMetricsSnapshot() const;
+    /**
+     * 启动 Prometheus 抓取端点（转发给指标管理器；渲染回调现拉聚合快照）
+     * @param port 监听端口
+     * @param err 失败时的错误描述
+     * @return false 端口占用 / 创建失败 / 平台不支持
+     */
+    bool StartMetricsExporter(int port, std::string &err);
 
 private:
     /**
@@ -146,22 +151,6 @@ private:
     /** input 侧操作到执行侧操作的映射（GET→LOAD、PUT→STORE、EXISTS→QUERY、DELETE→DELETE） */
     static OpType MapOp(OrcOp op);
 
-    /** 指标汇总线程主循环：每秒采样全部执行器累计指标，输出窗口速率 */
-    void MetricsLoop();
-
-    /** 采集全部执行器当前指标快照 */
-    std::vector<ExecutorMetrics> SnapshotExecutors() const;
-
-    /** 输出一个汇总窗口的指标（窗口增量速率：IOPS / 流量 / TTFT / 错误率 / 未命中 / 比对不一致） */
-    void OutputMetricsWindow(const std::vector<ExecutorMetrics> &last,
-                             const std::vector<ExecutorMetrics> &current) const;
-
-    /** 输出时延分位行：总 P99 与分接口 P99（滚动最近样本口径，p99_interval_s 秒打印一次） */
-    void OutputLatencyP99() const;
-
-    /** 输出运行结束时的指标总计（全部执行器累计值汇总） */
-    void OutputMetricsTotal() const;
-
     /** kv client 工具封装（生命周期归本类） */
     std::unique_ptr<KvClientUtil> client_;
     /** 全部执行器（当前单个，多线程并发时按 numjobs 创建多个） */
@@ -198,9 +187,8 @@ private:
     int runtimeSecs_{0};
     int loopLimit_{0};
     std::chrono::steady_clock::time_point startTime_{};
-    /** P99 打印间隔与累计计时（秒；0 禁用，PrepareExecutors 读 conf p99_interval_s） */
+    /** P99 打印间隔（秒；0 禁用，PrepareExecutors 读 conf p99_interval_s） */
     int p99IntervalSecs_{0};
-    int p99ElapsedSecs_{0};
     /** 秒级带宽限速窗口（ratelimit_mb>0 时生效）：每秒预算字节与窗口状态（rateMutex_ 保护） */
     std::uint64_t rateLimitBytesPerSec_{0};
     std::mutex rateMutex_;
@@ -214,8 +202,6 @@ private:
     std::mutex failMutex_;
     bool anyFail_{false};
     std::string firstErr_;
-    /** 指标汇总线程 */
-    std::thread metricsThread_;
-    /** 指标线程运行标志（false 时线程退出） */
-    std::atomic<bool> metricsRunning_{false};
+    /** 指标管理器（采集器聚合、窗口/总计/分位输出与 Prometheus 端点） */
+    MetricsManager metricsManager_;
 };

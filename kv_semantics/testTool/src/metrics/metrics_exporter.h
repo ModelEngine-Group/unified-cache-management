@@ -30,9 +30,7 @@
 #include <string>
 #include <thread>
 #include <vector>
-
-/** 指标分桶的操作接口数（与 worker/executor.h 的 OpType 对齐：exist / put / get / delete） */
-constexpr std::size_t kMetricsOpCount = 4;
+#include "metrics/metrics_types.h"
 
 /**
  * 升序排序后取分位时延（nearest-rank 法：rank = ceil(quantile * n)，取第 rank 个样本）。
@@ -45,20 +43,10 @@ std::uint64_t LatencyQuantileUs(std::vector<std::uint32_t> &samples, double quan
 
 /** 聚合指标快照（调度器启动以来的累计口径，Prometheus 文本渲染输入） */
 struct MetricsSnapshot {
-    /** 分接口操作数（entry 级全量口径） */
-    std::uint64_t opsByOp[kMetricsOpCount] = {0, 0, 0, 0};
-    /** 分接口流量字节（成功 entry 口径） */
-    std::uint64_t bytesByOp[kMetricsOpCount] = {0, 0, 0, 0};
-    /** 分接口任务时延累计（纳秒；任务提交到完成的往返） */
-    std::uint64_t latencyNsByOp[kMetricsOpCount] = {0, 0, 0, 0};
-    /** 分接口完成任务数（时延样本数） */
-    std::uint64_t tasksByOp[kMetricsOpCount] = {0, 0, 0, 0};
+    /** 累计口径（全局标量 + 分接口桶） */
+    MetricsTotals totals;
     /** 分接口时延样本聚合（微秒；滚动最近样本，P50/P90/P99 由渲染侧计算） */
-    std::vector<std::uint32_t> latencySamplesUs[kMetricsOpCount];
-    /** 全局失败操作数（提交/等待失败与 entry 级错误，不含 NOT_FOUND 观察） */
-    std::uint64_t errorsTotal = 0;
-    /** 全局 NOT_FOUND 观察计数 */
-    std::uint64_t notFoundTotal = 0;
+    std::vector<std::uint32_t> latencySamplesUs[kOpTypeCount];
     /** 运行时长（秒，调度器启动起） */
     double uptimeSecs = 0.0;
 };
