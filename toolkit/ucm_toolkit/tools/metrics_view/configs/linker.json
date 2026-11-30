@@ -99,6 +99,72 @@
       "aggregate": "sum"
     },
     {
+      "name": "UCM Linker lookup errors",
+      "type": "promql",
+      "expr": "sum by (url, model_name, worker_id) (rate(ucm:linker_lookup_errors_total[$__rate_interval]))",
+      "group_by": [
+        "url",
+        "model_name",
+        "worker_id"
+      ],
+      "unit": "errors/s",
+      "aggregate": "sum"
+    },
+    {
+      "name": "UCM Linker load errors",
+      "type": "promql",
+      "expr": "sum by (url, model_name, worker_id) (rate(ucm:linker_load_errors_total[$__rate_interval]))",
+      "group_by": [
+        "url",
+        "model_name",
+        "worker_id"
+      ],
+      "unit": "errors/s",
+      "aggregate": "sum"
+    },
+    {
+      "name": "UCM Linker prefetch errors",
+      "type": "promql",
+      "expr": "sum by (url, model_name, worker_id) (rate(ucm:linker_prefetch_errors_total[$__rate_interval]))",
+      "group_by": [
+        "url",
+        "model_name",
+        "worker_id"
+      ],
+      "unit": "errors/s",
+      "aggregate": "sum"
+    },
+    {
+      "name": "UCM Linker offload errors",
+      "type": "promql",
+      "expr": "sum by (url, model_name, worker_id) (rate(ucm:linker_offload_errors_total[$__rate_interval]))",
+      "group_by": [
+        "url",
+        "model_name",
+        "worker_id"
+      ],
+      "unit": "errors/s",
+      "aggregate": "sum"
+    },
+    {
+      "name": "Load worker latency from enqueue to completion",
+      "source": "ucm:linker_load_duration_ms",
+      "type": "histogram",
+      "avg": true,
+      "quantiles": [
+        0.5,
+        0.9,
+        0.99
+      ],
+      "group_by": [
+        "url",
+        "model_name",
+        "worker_id"
+      ],
+      "unit": "ms",
+      "aggregate": "avg"
+    },
+    {
       "name": "Load queue",
       "source": "ucm:linker_load_queue_duration_ms",
       "type": "histogram",
