@@ -35,9 +35,9 @@
         {
           "tags": [
             "9.0.0-310p-manylinux_2_28-py3.12",
-            "9.0.1-910b-manylinux_2_34-py3.12",
-            "9.0.1-a3-manylinux_2_34-py3.12",
-            "9.0.1-950-manylinux_2_34-py3.12"
+            "9.1.0-910b-manylinux_2_34-py3.12",
+            "9.1.0-a3-manylinux_2_34-py3.12",
+            "9.1.0-950-manylinux_2_34-py3.12"
           ]
         }
       ]
@@ -50,13 +50,13 @@
     "docker.io/pytorch/manylinuxaarch64-builder:cuda12.9": {
       "arm64": "sha256:2222222222222222222222222222222222222222222222222222222222222222"
     },
-    "quay.io/ascend/manylinux:9.0.1-910b-manylinux_2_34-py3.12": {
+    "quay.io/ascend/manylinux:9.1.0-910b-manylinux_2_34-py3.12": {
       "amd64": "sha256:3333333333333333333333333333333333333333333333333333333333333333"
     },
-    "quay.io/ascend/manylinux:9.0.1-a3-manylinux_2_34-py3.12": {
+    "quay.io/ascend/manylinux:9.1.0-a3-manylinux_2_34-py3.12": {
       "arm64": "sha256:4444444444444444444444444444444444444444444444444444444444444444"
     },
-    "quay.io/ascend/manylinux:9.0.1-950-manylinux_2_34-py3.12": {
+    "quay.io/ascend/manylinux:9.1.0-950-manylinux_2_34-py3.12": {
       "amd64": "sha256:5555555555555555555555555555555555555555555555555555555555555555",
       "arm64": "sha256:6666666666666666666666666666666666666666666666666666666666666666"
     }

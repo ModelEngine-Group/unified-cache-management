@@ -83,7 +83,7 @@ function refreshPythonAssets(manifest) {
   return manifest;
 }
 
-function fixture({ pypi = true } = {}) {
+function fixture({ pypi = true, ascendExtra = "cann901-a2" } = {}) {
   const manifest = {
     kind: "ucm-release-manifest",
     schema_version: 10,
@@ -118,7 +118,7 @@ function fixture({ pypi = true } = {}) {
       wheel({
         id: "wheel-cann-arm64",
         product: "vllm-ascend",
-        extra: "cann901-a2",
+        extra: ascendExtra,
         runtime: "cann-9.0.1",
         variant: "a2",
         soc: "ascend910b1",
@@ -218,30 +218,22 @@ test("Quickstart installs Toolkit together with the selected backend when publis
     'pip install "' + manifest.wheels[0].url + '"');
 });
 
-test("a shared Wheel is selectable for every declared Runtime capability", () => {
-  const manifest = fixture({pypi: false});
-  const sharedWheel = manifest.wheels[0];
-  const secondCapability = {
-    product: "vllm",
-    accelerator: {
-      runtime: "cuda-13.1",
-      variant: "default",
-      soc_version: "na",
-    },
-  };
-  sharedWheel.capabilities.push(secondCapability);
-  manifest.images.push(image({
-    id: "vllm-cuda-131",
-    product: "vllm",
-    runtime: "cuda-13.1",
-    variant: "default",
-    soc: "na",
-    architectures: ["amd64"],
-  }));
+test("both CANN images select the same chip wheel and install command", () => {
+  const manifest = fixture({ascendExtra: "cann-a2"});
+  const original = manifest.images.find(item => item.product === "vllm-ascend");
+  const shared = manifest.wheels.find(item => item.extra === "cann-a2");
+  const newer = structuredClone(original);
+  newer.id += "-newer";
+  newer.accelerator.runtime = "cann-9.2.1";
+  manifest.images.push(newer);
+  shared.capabilities.push({product: newer.product, accelerator: newer.accelerator});
 
-  const result = select(manifest, {engine: "vllm", runtime: "cuda-13.1"});
-  assert.equal(result.wheel, sharedWheel);
-  assert.equal(result.image, manifest.images[2]);
+  for (const target of [original, newer]) {
+    const result = select(manifest, {engine: target.product, runtime: target.accelerator.runtime});
+    assert.equal(result.image, target);
+    assert.equal(result.wheel, shared);
+    assert.equal(result.pipCommand, 'pip install "uc-manager[cann-a2]==0.9.3"');
+  }
 });
 
 function ascendFixture() {
