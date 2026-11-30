@@ -128,33 +128,6 @@
         "hide": 0,
         "skipUrlSync": false,
         "regex": ""
-      },
-      {
-        "current": {
-          "selected": true,
-          "text": "Aggregated",
-          "value": "model_name"
-        },
-        "hide": 0,
-        "label": "View",
-        "multi": false,
-        "name": "perWorker",
-        "options": [
-          {
-            "selected": true,
-            "text": "Aggregated",
-            "value": "model_name"
-          },
-          {
-            "selected": false,
-            "text": "Per Instance",
-            "value": "model_name, instance"
-          }
-        ],
-        "query": "Aggregated : model_name,Per Instance : model_name\\, instance",
-        "queryValue": "",
-        "skipUrlSync": false,
-        "type": "custom"
       }
     ]
   },
@@ -283,7 +256,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "各缓存来源的复用 token 速率除以同一筛选范围内的输入 token 速率。total 来源表示未细分来源的贡献，Overall 是所有来源的命中率。 UCM Linker Local Lookup Hit Rate 使用 owner 上报的本地命中页数除以查询页数，统计发生在跨 rank 归并前。",
+      "description": "Share of prompt tokens reused from cache. Cache combines SGLang Host reuse with the estimated UCM Cache contribution. Cache and POSIX contributions to Storage reuse use successful Store shard shares. Storage is shown directly when the Store split has no samples. Total uses SGLang's reported cached tokens.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -373,9 +346,9 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum by (cache_source) (rate(sglang:cached_tokens_total{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) / scalar(sum(rate(sglang:prompt_tokens_total{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
+          "expr": "sum (rate(sglang:cached_tokens_total{cache_source=\"device\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) / scalar(sum(rate(sglang:prompt_tokens_total{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
           "instant": false,
-          "legendFormat": "{{cache_source}}",
+          "legendFormat": "HBM",
           "range": true,
           "refId": "A"
         },
@@ -385,9 +358,9 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum(rate(sglang:cached_tokens_total{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) / (sum(rate(sglang:prompt_tokens_total{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
+          "expr": "(((sum (rate(sglang:cached_tokens_total{cache_source=\"host\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) / scalar(sum(rate(sglang:prompt_tokens_total{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)) or vector(0)) + (((sum (rate(sglang:cached_tokens_total{cache_source=\"storage\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) / scalar(sum(rate(sglang:prompt_tokens_total{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)) * (sum(rate(ucm:cache_load_success_shards_total{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) or vector(0)) / (((sum(rate(ucm:cache_load_success_shards_total{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) or vector(0)) + (sum(rate(ucm:cache_posix_load_success_shards_total{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) or vector(0))) > 0)) or vector(0))) and on() ((sum (rate(sglang:cached_tokens_total{cache_source=\"host\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) / scalar(sum(rate(sglang:prompt_tokens_total{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)) or ((sum (rate(sglang:cached_tokens_total{cache_source=\"storage\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) / scalar(sum(rate(sglang:prompt_tokens_total{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)) * (sum(rate(ucm:cache_load_success_shards_total{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) or vector(0)) / (((sum(rate(ucm:cache_load_success_shards_total{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) or vector(0)) + (sum(rate(ucm:cache_posix_load_success_shards_total{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) or vector(0))) > 0)))",
           "instant": false,
-          "legendFormat": "Overall",
+          "legendFormat": "Cache",
           "range": true,
           "refId": "B"
         },
@@ -397,11 +370,35 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum(rate(ucm:linker_lookup_hit_pages_total{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) / (sum(rate(ucm:linker_lookup_query_pages_total{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
+          "expr": "(sum (rate(sglang:cached_tokens_total{cache_source=\"storage\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) / scalar(sum(rate(sglang:prompt_tokens_total{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)) * (sum(rate(ucm:cache_posix_load_success_shards_total{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) or vector(0)) / (((sum(rate(ucm:cache_load_success_shards_total{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) or vector(0)) + (sum(rate(ucm:cache_posix_load_success_shards_total{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) or vector(0))) > 0)",
           "instant": false,
-          "legendFormat": "UCM Linker Local Lookup Hit Rate",
+          "legendFormat": "POSIX",
           "range": true,
           "refId": "C"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "(sum (rate(sglang:cached_tokens_total{cache_source=\"storage\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) / scalar(sum(rate(sglang:prompt_tokens_total{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)) unless on() (((sum(rate(ucm:cache_load_success_shards_total{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) or vector(0)) + (sum(rate(ucm:cache_posix_load_success_shards_total{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) or vector(0))) > 0)",
+          "instant": false,
+          "legendFormat": "Storage",
+          "range": true,
+          "refId": "D"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "sum(rate(sglang:cached_tokens_total{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) / (sum(rate(sglang:prompt_tokens_total{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
+          "instant": false,
+          "legendFormat": "Total",
+          "range": true,
+          "refId": "E"
         }
       ],
       "title": "KV Cache Hit Rate Breakdown",
@@ -496,8 +493,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum by (${perWorker:raw}) (rate(sglang:e2e_request_latency_seconds_sum{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])) / sum by (${perWorker:raw}) (rate(sglang:e2e_request_latency_seconds_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval]))",
-          "legendFormat": "avg {{model_name}} {{instance}}",
+          "expr": "sum by (model_name) (rate(sglang:e2e_request_latency_seconds_sum{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])) / sum by (model_name) (rate(sglang:e2e_request_latency_seconds_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval]))",
+          "legendFormat": "avg",
           "range": true,
           "refId": "A"
         },
@@ -507,8 +504,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.5, sum by (le, ${perWorker:raw}) (rate(sglang:e2e_request_latency_seconds_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])))",
-          "legendFormat": "p50 {{model_name}} {{instance}}",
+          "expr": "histogram_quantile(0.5, sum by (le, model_name) (rate(sglang:e2e_request_latency_seconds_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])))",
+          "legendFormat": "p50",
           "range": true,
           "refId": "B"
         },
@@ -518,8 +515,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.9, sum by (le, ${perWorker:raw}) (rate(sglang:e2e_request_latency_seconds_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])))",
-          "legendFormat": "p90 {{model_name}} {{instance}}",
+          "expr": "histogram_quantile(0.9, sum by (le, model_name) (rate(sglang:e2e_request_latency_seconds_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])))",
+          "legendFormat": "p90",
           "range": true,
           "refId": "C"
         },
@@ -529,8 +526,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.95, sum by (le, ${perWorker:raw}) (rate(sglang:e2e_request_latency_seconds_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])))",
-          "legendFormat": "p95 {{model_name}} {{instance}}",
+          "expr": "histogram_quantile(0.95, sum by (le, model_name) (rate(sglang:e2e_request_latency_seconds_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])))",
+          "legendFormat": "p95",
           "range": true,
           "refId": "E"
         },
@@ -540,8 +537,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.99, sum by (le, ${perWorker:raw}) (rate(sglang:e2e_request_latency_seconds_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])))",
-          "legendFormat": "p99 {{model_name}} {{instance}}",
+          "expr": "histogram_quantile(0.99, sum by (le, model_name) (rate(sglang:e2e_request_latency_seconds_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])))",
+          "legendFormat": "p99",
           "range": true,
           "refId": "D"
         }
@@ -638,8 +635,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum by (${perWorker:raw}) (rate(sglang:prompt_tokens_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval]))",
-          "legendFormat": "prompt {{model_name}} {{instance}}",
+          "expr": "sum by (model_name) (rate(sglang:prompt_tokens_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval]))",
+          "legendFormat": "prompt",
           "range": true,
           "refId": "A"
         },
@@ -649,8 +646,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum by (${perWorker:raw}) (rate(sglang:generation_tokens_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval]))",
-          "legendFormat": "generation {{model_name}} {{instance}}",
+          "expr": "sum by (model_name) (rate(sglang:generation_tokens_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval]))",
+          "legendFormat": "generation",
           "range": true,
           "refId": "B"
         }
@@ -747,8 +744,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum by (${perWorker:raw}) (rate(sglang:inter_token_latency_seconds_sum{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])) / sum by (${perWorker:raw}) (rate(sglang:inter_token_latency_seconds_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval]))",
-          "legendFormat": "avg {{model_name}} {{instance}}",
+          "expr": "sum by (model_name) (rate(sglang:inter_token_latency_seconds_sum{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])) / sum by (model_name) (rate(sglang:inter_token_latency_seconds_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval]))",
+          "legendFormat": "avg",
           "range": true,
           "refId": "A"
         },
@@ -758,8 +755,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.5, sum by (le, ${perWorker:raw}) (rate(sglang:inter_token_latency_seconds_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])))",
-          "legendFormat": "p50 {{model_name}} {{instance}}",
+          "expr": "histogram_quantile(0.5, sum by (le, model_name) (rate(sglang:inter_token_latency_seconds_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])))",
+          "legendFormat": "p50",
           "range": true,
           "refId": "B"
         },
@@ -769,8 +766,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.9, sum by (le, ${perWorker:raw}) (rate(sglang:inter_token_latency_seconds_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])))",
-          "legendFormat": "p90 {{model_name}} {{instance}}",
+          "expr": "histogram_quantile(0.9, sum by (le, model_name) (rate(sglang:inter_token_latency_seconds_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])))",
+          "legendFormat": "p90",
           "range": true,
           "refId": "C"
         },
@@ -780,8 +777,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.95, sum by (le, ${perWorker:raw}) (rate(sglang:inter_token_latency_seconds_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])))",
-          "legendFormat": "p95 {{model_name}} {{instance}}",
+          "expr": "histogram_quantile(0.95, sum by (le, model_name) (rate(sglang:inter_token_latency_seconds_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])))",
+          "legendFormat": "p95",
           "range": true,
           "refId": "E"
         },
@@ -791,8 +788,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.99, sum by (le, ${perWorker:raw}) (rate(sglang:inter_token_latency_seconds_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])))",
-          "legendFormat": "p99 {{model_name}} {{instance}}",
+          "expr": "histogram_quantile(0.99, sum by (le, model_name) (rate(sglang:inter_token_latency_seconds_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])))",
+          "legendFormat": "p99",
           "range": true,
           "refId": "D"
         }
@@ -890,7 +887,7 @@
           },
           "editorMode": "code",
           "expr": "sglang:num_running_reqs{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}",
-          "legendFormat": "num_running_reqs {{instance}} tp={{tp_rank}} dp={{dp_rank}} pp={{pp_rank}}",
+          "legendFormat": "num_running_reqs tp={{tp_rank}} dp={{dp_rank}} pp={{pp_rank}}",
           "range": true,
           "refId": "A"
         },
@@ -901,7 +898,7 @@
           },
           "editorMode": "code",
           "expr": "sglang:num_queue_reqs{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}",
-          "legendFormat": "num_queue_reqs {{instance}} tp={{tp_rank}} dp={{dp_rank}} pp={{pp_rank}}",
+          "legendFormat": "num_queue_reqs tp={{tp_rank}} dp={{dp_rank}} pp={{pp_rank}}",
           "range": true,
           "refId": "B"
         },
@@ -912,7 +909,7 @@
           },
           "editorMode": "code",
           "expr": "sglang:linker_prefetch_waiting_requests{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}",
-          "legendFormat": "Waiting for Linker Prefetch {{instance}} tp={{tp_rank}} dp={{dp_rank}} pp={{pp_rank}}",
+          "legendFormat": "Waiting for Linker Prefetch tp={{tp_rank}} dp={{dp_rank}} pp={{pp_rank}}",
           "range": true,
           "refId": "C"
         }
@@ -1009,8 +1006,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum by (${perWorker:raw}) (rate(sglang:time_to_first_token_seconds_sum{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])) / sum by (${perWorker:raw}) (rate(sglang:time_to_first_token_seconds_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval]))",
-          "legendFormat": "avg {{model_name}} {{instance}}",
+          "expr": "sum by (model_name) (rate(sglang:time_to_first_token_seconds_sum{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])) / sum by (model_name) (rate(sglang:time_to_first_token_seconds_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval]))",
+          "legendFormat": "avg",
           "range": true,
           "refId": "A"
         },
@@ -1020,8 +1017,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.5, sum by (le, ${perWorker:raw}) (rate(sglang:time_to_first_token_seconds_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])))",
-          "legendFormat": "p50 {{model_name}} {{instance}}",
+          "expr": "histogram_quantile(0.5, sum by (le, model_name) (rate(sglang:time_to_first_token_seconds_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])))",
+          "legendFormat": "p50",
           "range": true,
           "refId": "B"
         },
@@ -1031,8 +1028,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.9, sum by (le, ${perWorker:raw}) (rate(sglang:time_to_first_token_seconds_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])))",
-          "legendFormat": "p90 {{model_name}} {{instance}}",
+          "expr": "histogram_quantile(0.9, sum by (le, model_name) (rate(sglang:time_to_first_token_seconds_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])))",
+          "legendFormat": "p90",
           "range": true,
           "refId": "C"
         },
@@ -1042,8 +1039,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.95, sum by (le, ${perWorker:raw}) (rate(sglang:time_to_first_token_seconds_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])))",
-          "legendFormat": "p95 {{model_name}} {{instance}}",
+          "expr": "histogram_quantile(0.95, sum by (le, model_name) (rate(sglang:time_to_first_token_seconds_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])))",
+          "legendFormat": "p95",
           "range": true,
           "refId": "E"
         },
@@ -1053,8 +1050,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.99, sum by (le, ${perWorker:raw}) (rate(sglang:time_to_first_token_seconds_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])))",
-          "legendFormat": "p99 {{model_name}} {{instance}}",
+          "expr": "histogram_quantile(0.99, sum by (le, model_name) (rate(sglang:time_to_first_token_seconds_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])))",
+          "legendFormat": "p99",
           "range": true,
           "refId": "D"
         }
@@ -1152,7 +1149,7 @@
           },
           "editorMode": "code",
           "expr": "sglang:token_usage{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}",
-          "legendFormat": "token_usage {{instance}} tp={{tp_rank}} dp={{dp_rank}} pp={{pp_rank}}",
+          "legendFormat": "token_usage tp={{tp_rank}} dp={{dp_rank}} pp={{pp_rank}}",
           "range": true,
           "refId": "A"
         }
@@ -1433,8 +1430,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum by (${perWorker:raw}) (rate(sglang:queue_time_seconds_sum{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])) / sum by (${perWorker:raw}) (rate(sglang:queue_time_seconds_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval]))",
-          "legendFormat": "avg {{model_name}} {{instance}}",
+          "expr": "sum by (model_name) (rate(sglang:queue_time_seconds_sum{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])) / sum by (model_name) (rate(sglang:queue_time_seconds_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval]))",
+          "legendFormat": "avg",
           "range": true,
           "refId": "A"
         },
@@ -1444,8 +1441,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.5, sum by (le, ${perWorker:raw}) (rate(sglang:queue_time_seconds_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])))",
-          "legendFormat": "p50 {{model_name}} {{instance}}",
+          "expr": "histogram_quantile(0.5, sum by (le, model_name) (rate(sglang:queue_time_seconds_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])))",
+          "legendFormat": "p50",
           "range": true,
           "refId": "B"
         },
@@ -1455,8 +1452,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.9, sum by (le, ${perWorker:raw}) (rate(sglang:queue_time_seconds_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])))",
-          "legendFormat": "p90 {{model_name}} {{instance}}",
+          "expr": "histogram_quantile(0.9, sum by (le, model_name) (rate(sglang:queue_time_seconds_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])))",
+          "legendFormat": "p90",
           "range": true,
           "refId": "C"
         },
@@ -1466,8 +1463,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.95, sum by (le, ${perWorker:raw}) (rate(sglang:queue_time_seconds_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])))",
-          "legendFormat": "p95 {{model_name}} {{instance}}",
+          "expr": "histogram_quantile(0.95, sum by (le, model_name) (rate(sglang:queue_time_seconds_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])))",
+          "legendFormat": "p95",
           "range": true,
           "refId": "E"
         },
@@ -1477,8 +1474,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.99, sum by (le, ${perWorker:raw}) (rate(sglang:queue_time_seconds_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])))",
-          "legendFormat": "p99 {{model_name}} {{instance}}",
+          "expr": "histogram_quantile(0.99, sum by (le, model_name) (rate(sglang:queue_time_seconds_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])))",
+          "legendFormat": "p99",
           "range": true,
           "refId": "D"
         }

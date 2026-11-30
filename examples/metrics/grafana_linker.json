@@ -335,7 +335,7 @@
           },
           "editorMode": "code",
           "expr": "sum by (${perWorker:raw}) (rate(ucm:linker_adapter_load_bytes_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__rate_interval])) / 1e9",
-          "legendFormat": "Load {{instance}} {{worker_id}}",
+          "legendFormat": "Load {{worker_id}}",
           "range": true,
           "refId": "A"
         },
@@ -346,7 +346,7 @@
           },
           "editorMode": "code",
           "expr": "sum by (${perWorker:raw}) (rate(ucm:linker_adapter_dump_bytes_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__rate_interval])) / 1e9",
-          "legendFormat": "Offload {{instance}} {{worker_id}}",
+          "legendFormat": "Offload {{worker_id}}",
           "range": true,
           "refId": "B"
         }
@@ -444,7 +444,7 @@
           },
           "editorMode": "code",
           "expr": "sum by (${perWorker:raw}) (rate(ucm:linker_interface_lookup_duration_ms_sum{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__rate_interval])) / sum by (${perWorker:raw}) (rate(ucm:linker_interface_lookup_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__rate_interval]))",
-          "legendFormat": "avg {{instance}} {{worker_id}}",
+          "legendFormat": "avg {{worker_id}}",
           "range": true,
           "refId": "A"
         },
@@ -455,7 +455,7 @@
           },
           "editorMode": "code",
           "expr": "histogram_quantile(0.5, sum by (le, ${perWorker:raw}) (rate(ucm:linker_interface_lookup_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__rate_interval])))",
-          "legendFormat": "p50 {{instance}} {{worker_id}}",
+          "legendFormat": "p50 {{worker_id}}",
           "range": true,
           "refId": "B"
         },
@@ -466,7 +466,7 @@
           },
           "editorMode": "code",
           "expr": "histogram_quantile(0.9, sum by (le, ${perWorker:raw}) (rate(ucm:linker_interface_lookup_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__rate_interval])))",
-          "legendFormat": "p90 {{instance}} {{worker_id}}",
+          "legendFormat": "p90 {{worker_id}}",
           "range": true,
           "refId": "C"
         },
@@ -477,7 +477,7 @@
           },
           "editorMode": "code",
           "expr": "histogram_quantile(0.99, sum by (le, ${perWorker:raw}) (rate(ucm:linker_interface_lookup_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__rate_interval])))",
-          "legendFormat": "p99 {{instance}} {{worker_id}}",
+          "legendFormat": "p99 {{worker_id}}",
           "range": true,
           "refId": "D"
         }
@@ -575,7 +575,7 @@
           },
           "editorMode": "code",
           "expr": "sum by (${perWorker:raw}) (rate(ucm:linker_interface_load_duration_ms_sum{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__rate_interval])) / sum by (${perWorker:raw}) (rate(ucm:linker_interface_load_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__rate_interval]))",
-          "legendFormat": "avg {{instance}} {{worker_id}}",
+          "legendFormat": "avg {{worker_id}}",
           "range": true,
           "refId": "A"
         },
@@ -586,7 +586,7 @@
           },
           "editorMode": "code",
           "expr": "histogram_quantile(0.5, sum by (le, ${perWorker:raw}) (rate(ucm:linker_interface_load_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__rate_interval])))",
-          "legendFormat": "p50 {{instance}} {{worker_id}}",
+          "legendFormat": "p50 {{worker_id}}",
           "range": true,
           "refId": "B"
         },
@@ -597,7 +597,7 @@
           },
           "editorMode": "code",
           "expr": "histogram_quantile(0.9, sum by (le, ${perWorker:raw}) (rate(ucm:linker_interface_load_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__rate_interval])))",
-          "legendFormat": "p90 {{instance}} {{worker_id}}",
+          "legendFormat": "p90 {{worker_id}}",
           "range": true,
           "refId": "C"
         },
@@ -608,7 +608,7 @@
           },
           "editorMode": "code",
           "expr": "histogram_quantile(0.99, sum by (le, ${perWorker:raw}) (rate(ucm:linker_interface_load_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__rate_interval])))",
-          "legendFormat": "p99 {{instance}} {{worker_id}}",
+          "legendFormat": "p99 {{worker_id}}",
           "range": true,
           "refId": "D"
         }
@@ -706,7 +706,7 @@
           },
           "editorMode": "code",
           "expr": "sum by (${perWorker:raw}) (rate(ucm:linker_interface_start_layer_wise_loading_duration_ms_sum{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__rate_interval])) / sum by (${perWorker:raw}) (rate(ucm:linker_interface_start_layer_wise_loading_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__rate_interval]))",
-          "legendFormat": "avg {{instance}} {{worker_id}}",
+          "legendFormat": "avg {{worker_id}}",
           "range": true,
           "refId": "A"
         },
@@ -717,7 +717,7 @@
           },
           "editorMode": "code",
           "expr": "histogram_quantile(0.5, sum by (le, ${perWorker:raw}) (rate(ucm:linker_interface_start_layer_wise_loading_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__rate_interval])))",
-          "legendFormat": "p50 {{instance}} {{worker_id}}",
+          "legendFormat": "p50 {{worker_id}}",
           "range": true,
           "refId": "B"
         },
@@ -728,7 +728,7 @@
           },
           "editorMode": "code",
           "expr": "histogram_quantile(0.9, sum by (le, ${perWorker:raw}) (rate(ucm:linker_interface_start_layer_wise_loading_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__rate_interval])))",
-          "legendFormat": "p90 {{instance}} {{worker_id}}",
+          "legendFormat": "p90 {{worker_id}}",
           "range": true,
           "refId": "C"
         },
@@ -739,7 +739,7 @@
           },
           "editorMode": "code",
           "expr": "histogram_quantile(0.99, sum by (le, ${perWorker:raw}) (rate(ucm:linker_interface_start_layer_wise_loading_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__rate_interval])))",
-          "legendFormat": "p99 {{instance}} {{worker_id}}",
+          "legendFormat": "p99 {{worker_id}}",
           "range": true,
           "refId": "D"
         }
@@ -837,7 +837,7 @@
           },
           "editorMode": "code",
           "expr": "sum by (${perWorker:raw}) (rate(ucm:linker_interface_finish_layer_wise_loading_duration_ms_sum{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__rate_interval])) / sum by (${perWorker:raw}) (rate(ucm:linker_interface_finish_layer_wise_loading_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__rate_interval]))",
-          "legendFormat": "avg {{instance}} {{worker_id}}",
+          "legendFormat": "avg {{worker_id}}",
           "range": true,
           "refId": "A"
         },
@@ -848,7 +848,7 @@
           },
           "editorMode": "code",
           "expr": "histogram_quantile(0.5, sum by (le, ${perWorker:raw}) (rate(ucm:linker_interface_finish_layer_wise_loading_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__rate_interval])))",
-          "legendFormat": "p50 {{instance}} {{worker_id}}",
+          "legendFormat": "p50 {{worker_id}}",
           "range": true,
           "refId": "B"
         },
@@ -859,7 +859,7 @@
           },
           "editorMode": "code",
           "expr": "histogram_quantile(0.9, sum by (le, ${perWorker:raw}) (rate(ucm:linker_interface_finish_layer_wise_loading_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__rate_interval])))",
-          "legendFormat": "p90 {{instance}} {{worker_id}}",
+          "legendFormat": "p90 {{worker_id}}",
           "range": true,
           "refId": "C"
         },
@@ -870,7 +870,7 @@
           },
           "editorMode": "code",
           "expr": "histogram_quantile(0.99, sum by (le, ${perWorker:raw}) (rate(ucm:linker_interface_finish_layer_wise_loading_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__rate_interval])))",
-          "legendFormat": "p99 {{instance}} {{worker_id}}",
+          "legendFormat": "p99 {{worker_id}}",
           "range": true,
           "refId": "D"
         }
@@ -968,7 +968,7 @@
           },
           "editorMode": "code",
           "expr": "sum by (${perWorker:raw}, layer) (rate(ucm:linker_load_layer_duration_ms_sum{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\",layer=~\"$layer\"}[$__rate_interval])) / sum by (${perWorker:raw}, layer) (rate(ucm:linker_load_layer_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\",layer=~\"$layer\"}[$__rate_interval]))",
-          "legendFormat": "avg {{model_name}} {{instance}} {{worker_id}} layer={{layer}}",
+          "legendFormat": "avg {{worker_id}} layer={{layer}}",
           "range": true,
           "refId": "A"
         },
@@ -979,7 +979,7 @@
           },
           "editorMode": "code",
           "expr": "histogram_quantile(0.5, sum by (le, ${perWorker:raw}, layer) (rate(ucm:linker_load_layer_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\",layer=~\"$layer\"}[$__rate_interval])))",
-          "legendFormat": "p50 {{model_name}} {{instance}} {{worker_id}} layer={{layer}}",
+          "legendFormat": "p50 {{worker_id}} layer={{layer}}",
           "range": true,
           "refId": "B"
         },
@@ -990,7 +990,7 @@
           },
           "editorMode": "code",
           "expr": "histogram_quantile(0.9, sum by (le, ${perWorker:raw}, layer) (rate(ucm:linker_load_layer_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\",layer=~\"$layer\"}[$__rate_interval])))",
-          "legendFormat": "p90 {{model_name}} {{instance}} {{worker_id}} layer={{layer}}",
+          "legendFormat": "p90 {{worker_id}} layer={{layer}}",
           "range": true,
           "refId": "C"
         },
@@ -1001,7 +1001,7 @@
           },
           "editorMode": "code",
           "expr": "histogram_quantile(0.99, sum by (le, ${perWorker:raw}, layer) (rate(ucm:linker_load_layer_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\",layer=~\"$layer\"}[$__rate_interval])))",
-          "legendFormat": "p99 {{model_name}} {{instance}} {{worker_id}} layer={{layer}}",
+          "legendFormat": "p99 {{worker_id}} layer={{layer}}",
           "range": true,
           "refId": "D"
         }
@@ -1099,7 +1099,7 @@
           },
           "editorMode": "code",
           "expr": "sum by (${perWorker:raw}) (rate(ucm:linker_interface_offload_duration_ms_sum{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__rate_interval])) / sum by (${perWorker:raw}) (rate(ucm:linker_interface_offload_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__rate_interval]))",
-          "legendFormat": "avg {{instance}} {{worker_id}}",
+          "legendFormat": "avg {{worker_id}}",
           "range": true,
           "refId": "A"
         },
@@ -1110,7 +1110,7 @@
           },
           "editorMode": "code",
           "expr": "histogram_quantile(0.5, sum by (le, ${perWorker:raw}) (rate(ucm:linker_interface_offload_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__rate_interval])))",
-          "legendFormat": "p50 {{instance}} {{worker_id}}",
+          "legendFormat": "p50 {{worker_id}}",
           "range": true,
           "refId": "B"
         },
@@ -1121,7 +1121,7 @@
           },
           "editorMode": "code",
           "expr": "histogram_quantile(0.9, sum by (le, ${perWorker:raw}) (rate(ucm:linker_interface_offload_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__rate_interval])))",
-          "legendFormat": "p90 {{instance}} {{worker_id}}",
+          "legendFormat": "p90 {{worker_id}}",
           "range": true,
           "refId": "C"
         },
@@ -1132,7 +1132,7 @@
           },
           "editorMode": "code",
           "expr": "histogram_quantile(0.99, sum by (le, ${perWorker:raw}) (rate(ucm:linker_interface_offload_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__rate_interval])))",
-          "legendFormat": "p99 {{instance}} {{worker_id}}",
+          "legendFormat": "p99 {{worker_id}}",
           "range": true,
           "refId": "D"
         }
@@ -1145,7 +1145,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "以最近 5 分钟为滚动窗口，展示排队和准备的平均耗时，以及总耗时的 Avg、P50、P90 和 P99（ms）。总耗时从入队计到 UCM worker 完成，包含排队和准备。悬浮提示中的 Completed Batches 是同一窗口内的完成样本数，包含失败批次。",
+      "description": "按 Grafana 动态窗口（$__rate_interval）统计，展示排队和准备的平均耗时，以及总耗时的 Avg、P50、P90 和 P99（ms）。总耗时从入队计到 UCM worker 完成，包含排队和准备。悬浮提示中的 Worker Completion Samples 是同一窗口内的完成样本数，包含失败批次。",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -1201,7 +1201,7 @@
           {
             "matcher": {
               "id": "byRegexp",
-              "options": "^Completed Batches"
+              "options": "^Worker Completion Samples"
             },
             "properties": [
               {
@@ -1250,8 +1250,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum by (${perWorker:raw}) (rate(ucm:linker_load_queue_duration_ms_sum{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[5m])) / (sum by (${perWorker:raw}) (rate(ucm:linker_load_queue_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[5m])) > 0)",
-          "legendFormat": "Queue {{model_name}} {{instance}} {{worker_id}}",
+          "expr": "sum by (${perWorker:raw}) (rate(ucm:linker_load_queue_duration_ms_sum{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__rate_interval])) / (sum by (${perWorker:raw}) (rate(ucm:linker_load_queue_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__rate_interval])) > 0)",
+          "legendFormat": "Queue {{worker_id}}",
           "range": true,
           "refId": "A"
         },
@@ -1261,8 +1261,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum by (${perWorker:raw}) (rate(ucm:linker_load_prepare_duration_ms_sum{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[5m])) / (sum by (${perWorker:raw}) (rate(ucm:linker_load_prepare_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[5m])) > 0)",
-          "legendFormat": "Preparation {{model_name}} {{instance}} {{worker_id}}",
+          "expr": "sum by (${perWorker:raw}) (rate(ucm:linker_load_prepare_duration_ms_sum{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__rate_interval])) / (sum by (${perWorker:raw}) (rate(ucm:linker_load_prepare_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__rate_interval])) > 0)",
+          "legendFormat": "Preparation {{worker_id}}",
           "range": true,
           "refId": "B"
         },
@@ -1272,8 +1272,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum by (${perWorker:raw}) (rate(ucm:linker_load_duration_ms_sum{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[5m])) / (sum by (${perWorker:raw}) (rate(ucm:linker_load_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[5m])) > 0)",
-          "legendFormat": "Enqueue to Worker Completion (Avg) {{model_name}} {{instance}} {{worker_id}}",
+          "expr": "sum by (${perWorker:raw}) (rate(ucm:linker_load_duration_ms_sum{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__rate_interval])) / (sum by (${perWorker:raw}) (rate(ucm:linker_load_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__rate_interval])) > 0)",
+          "legendFormat": "Enqueue to Worker Completion (Avg) {{worker_id}}",
           "range": true,
           "refId": "C"
         },
@@ -1283,8 +1283,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.5, sum by (le, ${perWorker:raw}) (rate(ucm:linker_load_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[5m]))) and (sum by (${perWorker:raw}) (increase(ucm:linker_load_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[5m])) > 0)",
-          "legendFormat": "Enqueue to Worker Completion (P50) {{model_name}} {{instance}} {{worker_id}}",
+          "expr": "histogram_quantile(0.5, sum by (le, ${perWorker:raw}) (rate(ucm:linker_load_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__rate_interval]))) and (sum by (${perWorker:raw}) (increase(ucm:linker_load_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__rate_interval])) > 0)",
+          "legendFormat": "Enqueue to Worker Completion (P50) {{worker_id}}",
           "range": true,
           "refId": "D"
         },
@@ -1294,8 +1294,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.9, sum by (le, ${perWorker:raw}) (rate(ucm:linker_load_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[5m]))) and (sum by (${perWorker:raw}) (increase(ucm:linker_load_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[5m])) > 0)",
-          "legendFormat": "Enqueue to Worker Completion (P90) {{model_name}} {{instance}} {{worker_id}}",
+          "expr": "histogram_quantile(0.9, sum by (le, ${perWorker:raw}) (rate(ucm:linker_load_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__rate_interval]))) and (sum by (${perWorker:raw}) (increase(ucm:linker_load_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__rate_interval])) > 0)",
+          "legendFormat": "Enqueue to Worker Completion (P90) {{worker_id}}",
           "range": true,
           "refId": "E"
         },
@@ -1305,8 +1305,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.99, sum by (le, ${perWorker:raw}) (rate(ucm:linker_load_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[5m]))) and (sum by (${perWorker:raw}) (increase(ucm:linker_load_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[5m])) > 0)",
-          "legendFormat": "Enqueue to Worker Completion (P99) {{model_name}} {{instance}} {{worker_id}}",
+          "expr": "histogram_quantile(0.99, sum by (le, ${perWorker:raw}) (rate(ucm:linker_load_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__rate_interval]))) and (sum by (${perWorker:raw}) (increase(ucm:linker_load_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__rate_interval])) > 0)",
+          "legendFormat": "Enqueue to Worker Completion (P99) {{worker_id}}",
           "range": true,
           "refId": "F"
         },
@@ -1316,8 +1316,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum by (${perWorker:raw}) (increase(ucm:linker_load_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[5m]))",
-          "legendFormat": "Completed Batches {{model_name}} {{instance}} {{worker_id}}",
+          "expr": "sum by (${perWorker:raw}) (increase(ucm:linker_load_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__rate_interval]))",
+          "legendFormat": "Worker Completion Samples {{worker_id}}",
           "range": true,
           "refId": "G"
         }
@@ -1330,7 +1330,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "以最近 5 分钟为滚动窗口，展示排队和准备的平均耗时，以及总耗时的 Avg、P50、P90 和 P99（ms）。总耗时从入队计到 UCM worker 完成，包含排队和准备。悬浮提示中的 Completed Batches 是同一窗口内的完成样本数，包含失败批次。",
+      "description": "按 Grafana 动态窗口（$__rate_interval）统计，展示排队和准备的平均耗时，以及总耗时的 Avg、P50、P90 和 P99（ms）。总耗时从入队计到 UCM worker 完成，包含排队和准备。悬浮提示中的 Worker Completion Samples 是同一窗口内的完成样本数，包含失败批次。",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -1386,7 +1386,7 @@
           {
             "matcher": {
               "id": "byRegexp",
-              "options": "^Completed Batches"
+              "options": "^Worker Completion Samples"
             },
             "properties": [
               {
@@ -1435,8 +1435,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum by (${perWorker:raw}) (rate(ucm:linker_offload_queue_duration_ms_sum{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[5m])) / (sum by (${perWorker:raw}) (rate(ucm:linker_offload_queue_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[5m])) > 0)",
-          "legendFormat": "Queue {{model_name}} {{instance}} {{worker_id}}",
+          "expr": "sum by (${perWorker:raw}) (rate(ucm:linker_offload_queue_duration_ms_sum{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__rate_interval])) / (sum by (${perWorker:raw}) (rate(ucm:linker_offload_queue_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__rate_interval])) > 0)",
+          "legendFormat": "Queue {{worker_id}}",
           "range": true,
           "refId": "A"
         },
@@ -1446,8 +1446,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum by (${perWorker:raw}) (rate(ucm:linker_offload_prepare_duration_ms_sum{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[5m])) / (sum by (${perWorker:raw}) (rate(ucm:linker_offload_prepare_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[5m])) > 0)",
-          "legendFormat": "Preparation {{model_name}} {{instance}} {{worker_id}}",
+          "expr": "sum by (${perWorker:raw}) (rate(ucm:linker_offload_prepare_duration_ms_sum{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__rate_interval])) / (sum by (${perWorker:raw}) (rate(ucm:linker_offload_prepare_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__rate_interval])) > 0)",
+          "legendFormat": "Preparation {{worker_id}}",
           "range": true,
           "refId": "B"
         },
@@ -1457,8 +1457,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum by (${perWorker:raw}) (rate(ucm:linker_offload_duration_ms_sum{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[5m])) / (sum by (${perWorker:raw}) (rate(ucm:linker_offload_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[5m])) > 0)",
-          "legendFormat": "Enqueue to Worker Completion (Avg) {{model_name}} {{instance}} {{worker_id}}",
+          "expr": "sum by (${perWorker:raw}) (rate(ucm:linker_offload_duration_ms_sum{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__rate_interval])) / (sum by (${perWorker:raw}) (rate(ucm:linker_offload_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__rate_interval])) > 0)",
+          "legendFormat": "Enqueue to Worker Completion (Avg) {{worker_id}}",
           "range": true,
           "refId": "C"
         },
@@ -1468,8 +1468,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.5, sum by (le, ${perWorker:raw}) (rate(ucm:linker_offload_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[5m]))) and (sum by (${perWorker:raw}) (increase(ucm:linker_offload_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[5m])) > 0)",
-          "legendFormat": "Enqueue to Worker Completion (P50) {{model_name}} {{instance}} {{worker_id}}",
+          "expr": "histogram_quantile(0.5, sum by (le, ${perWorker:raw}) (rate(ucm:linker_offload_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__rate_interval]))) and (sum by (${perWorker:raw}) (increase(ucm:linker_offload_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__rate_interval])) > 0)",
+          "legendFormat": "Enqueue to Worker Completion (P50) {{worker_id}}",
           "range": true,
           "refId": "D"
         },
@@ -1479,8 +1479,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.9, sum by (le, ${perWorker:raw}) (rate(ucm:linker_offload_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[5m]))) and (sum by (${perWorker:raw}) (increase(ucm:linker_offload_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[5m])) > 0)",
-          "legendFormat": "Enqueue to Worker Completion (P90) {{model_name}} {{instance}} {{worker_id}}",
+          "expr": "histogram_quantile(0.9, sum by (le, ${perWorker:raw}) (rate(ucm:linker_offload_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__rate_interval]))) and (sum by (${perWorker:raw}) (increase(ucm:linker_offload_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__rate_interval])) > 0)",
+          "legendFormat": "Enqueue to Worker Completion (P90) {{worker_id}}",
           "range": true,
           "refId": "E"
         },
@@ -1490,8 +1490,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.99, sum by (le, ${perWorker:raw}) (rate(ucm:linker_offload_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[5m]))) and (sum by (${perWorker:raw}) (increase(ucm:linker_offload_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[5m])) > 0)",
-          "legendFormat": "Enqueue to Worker Completion (P99) {{model_name}} {{instance}} {{worker_id}}",
+          "expr": "histogram_quantile(0.99, sum by (le, ${perWorker:raw}) (rate(ucm:linker_offload_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__rate_interval]))) and (sum by (${perWorker:raw}) (increase(ucm:linker_offload_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__rate_interval])) > 0)",
+          "legendFormat": "Enqueue to Worker Completion (P99) {{worker_id}}",
           "range": true,
           "refId": "F"
         },
@@ -1501,8 +1501,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum by (${perWorker:raw}) (increase(ucm:linker_offload_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[5m]))",
-          "legendFormat": "Completed Batches {{model_name}} {{instance}} {{worker_id}}",
+          "expr": "sum by (${perWorker:raw}) (increase(ucm:linker_offload_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__rate_interval]))",
+          "legendFormat": "Worker Completion Samples {{worker_id}}",
           "range": true,
           "refId": "G"
         }
@@ -1515,7 +1515,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "SGLang 原生指标。按 batch 统计 forward 等待尚未就绪的 KV 层所花的累计时间。 展示最近 5 分钟的平均值和 P95（秒），按模型和实例统计。",
+      "description": "SGLang 原生指标。按 batch 统计 forward 等待尚未就绪的 KV 层所花的累计时间。 展示动态窗口（$__rate_interval）内的平均值和 P95（秒），按模型和实例统计。",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -1599,8 +1599,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum by (model_name, instance) (rate(sglang:linker_forward_wait_seconds_sum{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[5m])) / (sum by (model_name, instance) (rate(sglang:linker_forward_wait_seconds_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[5m])) > 0)",
-          "legendFormat": "Avg {{model_name}} {{instance}}",
+          "expr": "sum by (model_name, instance) (rate(sglang:linker_forward_wait_seconds_sum{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])) / (sum by (model_name, instance) (rate(sglang:linker_forward_wait_seconds_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])) > 0)",
+          "legendFormat": "Avg",
           "range": true,
           "refId": "A"
         },
@@ -1610,8 +1610,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.95, sum by (le, model_name, instance) (rate(sglang:linker_forward_wait_seconds_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[5m]))) and (sum by (model_name, instance) (rate(sglang:linker_forward_wait_seconds_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[5m])) > 0)",
-          "legendFormat": "P95 {{model_name}} {{instance}}",
+          "expr": "histogram_quantile(0.95, sum by (le, model_name, instance) (rate(sglang:linker_forward_wait_seconds_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval]))) and (sum by (model_name, instance) (rate(sglang:linker_forward_wait_seconds_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])) > 0)",
+          "legendFormat": "P95",
           "range": true,
           "refId": "B"
         }
@@ -1624,7 +1624,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "SGLang 原生指标。从写回入队计到 SGLang 缓存侧消费完成结果。 展示最近 5 分钟的平均值和 P95（秒），按模型和实例统计。",
+      "description": "SGLang 原生指标。从写回入队计到 SGLang 缓存侧消费完成结果。 展示动态窗口（$__rate_interval）内的平均值和 P95（秒），按模型和实例统计。",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -1708,8 +1708,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum by (model_name, instance) (rate(sglang:linker_offload_duration_seconds_sum{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[5m])) / (sum by (model_name, instance) (rate(sglang:linker_offload_duration_seconds_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[5m])) > 0)",
-          "legendFormat": "Avg {{model_name}} {{instance}}",
+          "expr": "sum by (model_name, instance) (rate(sglang:linker_offload_duration_seconds_sum{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])) / (sum by (model_name, instance) (rate(sglang:linker_offload_duration_seconds_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])) > 0)",
+          "legendFormat": "Avg",
           "range": true,
           "refId": "A"
         },
@@ -1719,8 +1719,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.95, sum by (le, model_name, instance) (rate(sglang:linker_offload_duration_seconds_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[5m]))) and (sum by (model_name, instance) (rate(sglang:linker_offload_duration_seconds_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[5m])) > 0)",
-          "legendFormat": "P95 {{model_name}} {{instance}}",
+          "expr": "histogram_quantile(0.95, sum by (le, model_name, instance) (rate(sglang:linker_offload_duration_seconds_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval]))) and (sum by (model_name, instance) (rate(sglang:linker_offload_duration_seconds_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])) > 0)",
+          "legendFormat": "P95",
           "range": true,
           "refId": "B"
         }
@@ -1733,7 +1733,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "Time per batch spent after forward waiting for layer-wise KV loads to stop writing device memory. Avg and P95 use a 5-minute window.",
+      "description": "Time per batch spent after forward waiting for layer-wise KV loads to stop writing device memory. Avg and P95 use Grafana's dynamic window ($__rate_interval).",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -1817,8 +1817,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum by (model_name, instance) (rate(sglang:linker_finish_wait_seconds_sum{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[5m])) / (sum by (model_name, instance) (rate(sglang:linker_finish_wait_seconds_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[5m])) > 0)",
-          "legendFormat": "Avg {{model_name}} {{instance}}",
+          "expr": "sum by (model_name, instance) (rate(sglang:linker_finish_wait_seconds_sum{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])) / (sum by (model_name, instance) (rate(sglang:linker_finish_wait_seconds_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])) > 0)",
+          "legendFormat": "Avg",
           "range": true,
           "refId": "A"
         },
@@ -1828,8 +1828,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.95, sum by (le, model_name, instance) (rate(sglang:linker_finish_wait_seconds_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[5m]))) and (sum by (model_name, instance) (rate(sglang:linker_finish_wait_seconds_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[5m])) > 0)",
-          "legendFormat": "P95 {{model_name}} {{instance}}",
+          "expr": "histogram_quantile(0.95, sum by (le, model_name, instance) (rate(sglang:linker_finish_wait_seconds_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval]))) and (sum by (model_name, instance) (rate(sglang:linker_finish_wait_seconds_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])) > 0)",
+          "legendFormat": "P95",
           "range": true,
           "refId": "B"
         }
@@ -1928,7 +1928,7 @@
           },
           "editorMode": "code",
           "expr": "max by (model_name, instance) (sglang:linker_offloads_in_flight{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"})",
-          "legendFormat": "{{model_name}} {{instance}}",
+          "legendFormat": "Offloads in Flight",
           "range": true,
           "refId": "A"
         }
@@ -2005,7 +2005,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sort_desc(label_replace(sum by (__name__) (increase({__name__=~\"ucm:.*(errors|failure_events)_total\",job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__range])), \"failure_type\", \"$1\", \"__name__\", \"ucm:(.*)\"))",
+          "expr": "sort_desc(label_replace(sum(increase(ucm:linker_lookup_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__range])), \"failure_type\", \"Lookup operation\", \"\", \"\") or label_replace(sum(increase(ucm:linker_load_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__range])), \"failure_type\", \"Load batch\", \"\", \"\") or label_replace(sum(increase(ucm:linker_prefetch_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__range])), \"failure_type\", \"Prefetch batch\", \"\", \"\") or label_replace(sum(increase(ucm:linker_offload_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__range])), \"failure_type\", \"Offload operation\", \"\", \"\") or label_replace(sum(increase(ucm:linker_adapter_load_submit_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__range])), \"failure_type\", \"Store load submit\", \"\", \"\") or label_replace(sum(increase(ucm:linker_load_check_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__range])), \"failure_type\", \"Store load check\", \"\", \"\") or label_replace(sum(increase(ucm:linker_adapter_load_wait_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__range])), \"failure_type\", \"Store load wait\", \"\", \"\") or label_replace(sum(increase(ucm:linker_adapter_dump_submit_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__range])), \"failure_type\", \"Store dump submit\", \"\", \"\") or label_replace(sum(increase(ucm:linker_dump_check_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__range])), \"failure_type\", \"Store dump check\", \"\", \"\") or label_replace(sum(increase(ucm:linker_adapter_dump_wait_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__range])), \"failure_type\", \"Store dump wait\", \"\", \"\"))",
           "legendFormat": "{{failure_type}}",
           "range": false,
           "refId": "A",
@@ -2031,7 +2031,7 @@
         }
       ],
       "type": "table",
-      "description": "所选时间范围内，按指标统计 UCM Linker 和 Store 错误事件次数，按次数降序排列。"
+      "description": "Counts of Linker operation and Store stage error events by type over the selected time range."
     },
     {
       "datasource": {
@@ -2107,7 +2107,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sort_desc(label_replace(sum by (__name__) (increase({__name__=~\"ucm:.*(errors|failure_events)_total\",job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__range])), \"failure_type\", \"$1\", \"__name__\", \"ucm:(.*)\"))",
+          "expr": "sort_desc(label_replace(sum(increase(ucm:linker_lookup_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__range])), \"failure_type\", \"Lookup operation\", \"\", \"\") or label_replace(sum(increase(ucm:linker_load_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__range])), \"failure_type\", \"Load batch\", \"\", \"\") or label_replace(sum(increase(ucm:linker_prefetch_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__range])), \"failure_type\", \"Prefetch batch\", \"\", \"\") or label_replace(sum(increase(ucm:linker_offload_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__range])), \"failure_type\", \"Offload operation\", \"\", \"\") or label_replace(sum(increase(ucm:linker_adapter_load_submit_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__range])), \"failure_type\", \"Store load submit\", \"\", \"\") or label_replace(sum(increase(ucm:linker_load_check_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__range])), \"failure_type\", \"Store load check\", \"\", \"\") or label_replace(sum(increase(ucm:linker_adapter_load_wait_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__range])), \"failure_type\", \"Store load wait\", \"\", \"\") or label_replace(sum(increase(ucm:linker_adapter_dump_submit_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__range])), \"failure_type\", \"Store dump submit\", \"\", \"\") or label_replace(sum(increase(ucm:linker_dump_check_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__range])), \"failure_type\", \"Store dump check\", \"\", \"\") or label_replace(sum(increase(ucm:linker_adapter_dump_wait_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__range])), \"failure_type\", \"Store dump wait\", \"\", \"\"))",
           "legendFormat": "{{failure_type}}",
           "range": false,
           "refId": "A",
@@ -2116,7 +2116,7 @@
       ],
       "title": "Failure Ratio by Type",
       "type": "piechart",
-      "description": "所选时间范围内，各类 UCM 错误占错误事件总数的比例。同一故障可能在 Linker 和 Store 各记一次。"
+      "description": "Share of all recorded Linker operation and Store stage error events over the selected time range."
     },
     {
       "datasource": {
@@ -2206,15 +2206,15 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum(increase({__name__=~\"ucm:.*(errors|failure_events)_total\",job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__rate_interval]))",
-          "legendFormat": "failures",
+          "expr": "sum(label_replace(sum(increase(ucm:linker_lookup_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__rate_interval])), \"failure_type\", \"Lookup operation\", \"\", \"\") or label_replace(sum(increase(ucm:linker_load_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__rate_interval])), \"failure_type\", \"Load batch\", \"\", \"\") or label_replace(sum(increase(ucm:linker_prefetch_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__rate_interval])), \"failure_type\", \"Prefetch batch\", \"\", \"\") or label_replace(sum(increase(ucm:linker_offload_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__rate_interval])), \"failure_type\", \"Offload operation\", \"\", \"\") or label_replace(sum(increase(ucm:linker_adapter_load_submit_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__rate_interval])), \"failure_type\", \"Store load submit\", \"\", \"\") or label_replace(sum(increase(ucm:linker_load_check_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__rate_interval])), \"failure_type\", \"Store load check\", \"\", \"\") or label_replace(sum(increase(ucm:linker_adapter_load_wait_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__rate_interval])), \"failure_type\", \"Store load wait\", \"\", \"\") or label_replace(sum(increase(ucm:linker_adapter_dump_submit_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__rate_interval])), \"failure_type\", \"Store dump submit\", \"\", \"\") or label_replace(sum(increase(ucm:linker_dump_check_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__rate_interval])), \"failure_type\", \"Store dump check\", \"\", \"\") or label_replace(sum(increase(ucm:linker_adapter_dump_wait_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",worker_id=~\"$worker_id\"}[$__rate_interval])), \"failure_type\", \"Store dump wait\", \"\", \"\"))",
+          "legendFormat": "error events",
           "range": true,
           "refId": "A"
         }
       ],
-      "title": "Failure Count Over Time",
+      "title": "Failure Events Over Time",
       "type": "timeseries",
-      "description": "每个 Grafana 查询窗口内，所选 Job、模型、实例和 worker 上报的 UCM 错误事件合计。"
+      "description": "Recorded error events per Grafana rate interval. One failure can emit both a Linker operation error and a Store stage error."
     }
   ]
 }
