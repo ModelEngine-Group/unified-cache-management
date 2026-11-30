@@ -26,6 +26,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <utility>
+#include "logger.h"
 #include "roce_io_wire.h"
 
 namespace kv {
@@ -415,6 +416,11 @@ Status CpuKvOverRoceTransProvider::SendFrame(const Link& link,
                                              const std::vector<std::uint8_t>& frame,
                                              std::string& error, std::uint32_t timeoutMs) const
 {
+    if (kv::logger::isEnabledFor(kv::logger::Level::DEBUG)) {
+        KV_DEBUG("CpuKvOverRoceTransProvider::SendFrame command={} bytes={} timeout_ms={} frame=[{:02x}]",
+                 static_cast<unsigned>(frame[kWireCmdOffset]), frame.size(), timeoutMs,
+                 fmt::join(frame, " "));
+    }
     Status status = link.channel.SendAll(frame.data(), frame.size(), timeoutMs, error);
     if (!status.ok()) {
         error = "send of command " + std::to_string(frame[kWireCmdOffset]) + " failed: " + error;
