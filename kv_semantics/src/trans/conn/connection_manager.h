@@ -61,9 +61,11 @@ public:
 
     // Two-level failover selection: candidates in groups other than the
     // excluded channels' groups are preferred; same-group non-excluded
-    // channels are the fallback. Exclusion uses channel object identity.
+    // channels are the fallback. Exclusion uses channel object identity;
+    // shared_ptr keeps the identity alive even after the recover loop
+    // rebuilt (and destroyed) the recorded channels.
     std::shared_ptr<ConnectionChannel> SelectConnection(
-        const std::vector<ConnectionChannel*>& excludedChannels = {});
+        const std::vector<std::shared_ptr<ConnectionChannel>>& excludedChannels = {});
     // Original-channel retry acquisition: succeeds only while the preferred
     // channel is still ACTIVE and under its inflight limit; does not reset
     // the caller's channel field.

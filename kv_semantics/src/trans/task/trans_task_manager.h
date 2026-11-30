@@ -39,9 +39,9 @@ namespace kv {
 
 // Pending retry category of a sub-batch. NONE doubles as the "no pending
 // retry" flag (no separate retryPending boolean); the derived attempt states
-// are READY (no in-flight slots, NONE), SENDING (inside the Send call),
-// WAITING_RESPONSE (slots allocated, NONE, awaiting adjudication), and
-// RETRY_BACKOFF (!= NONE).
+// are READY (no in-flight slots, NONE), SENDING (inside the retry Send call,
+// flagged by retrySending), WAITING_RESPONSE (slots allocated, NONE, awaiting
+// adjudication), and RETRY_BACKOFF (!= NONE).
 enum class RetryCategory : std::uint8_t {
     NONE = 0,
     BUSY = 1,
@@ -70,7 +70,19 @@ struct TransportSubBatchContext {
     RetryCategory pendingRetryCategory{RetryCategory::NONE};
     // Channels already attempted; object identity, used for failover
     // exclusion and the failover budget (failoverAttempts = size()).
-    std::vector<ConnectionChannel*> attemptedChannels;
+    // shared_ptr keeps the identity usable after the connection manager
+    // rebuilds a drained group (raw pointers would dangle on the object
+    // the recover loop destroys).
+    std::vector<std::shared_ptr<ConnectionChannel>> attemptedChannels;
+    // Preferred (original) channel identity for same-channel BUSY retries.
+    // Kept separately from `channel`, which is ownership-coupled to exactly
+    // one in-flight attempt (nulled when the attempt's inflight is released)
+    // so terminal paths cannot double-release it.
+    std::shared_ptr<ConnectionChannel> retryChannel;
+    // True while the retry worker is inside the provider Send call for this
+    // sub-batch. Guarded by task.mutex; Poll must not adjudicate an attempt
+    // whose Send has not returned yet (the retry worker handles its result).
+    bool retrySending{false};
     // Earliest time a new attempt may start (BUSY backoff; failover is now).
     std::chrono::steady_clock::time_point retryAt{};
     // Retained request object so PrepareRetryRequest can re-pack the SQE with

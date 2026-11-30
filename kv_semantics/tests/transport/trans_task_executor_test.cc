@@ -186,17 +186,25 @@ protected:
             subBatchContext.entryStatus.assign(1, Status::OK());
             subBatchContext.channel = connManager_->SelectConnection();
             if (subBatchContext.channel == nullptr) { return nullptr; }
-            // 保留可重打包的合法原始请求（batch_number 与 entries 一致）。
-            auto request = std::make_shared<KvBatchStoreRequest>();
-            request->batch_number = 1;
-            request->rflag = true;
-            KvBatchStoreEntry requestEntry;
-            requestEntry.key = BinaryKey{std::byte{1}};
-            requestEntry.buffer_addr = 0x1000;
-            requestEntry.mr_key = 1;
-            requestEntry.length = 512;  // 协议要求 512B 对齐
-            request->entries.push_back(requestEntry);
-            subBatchContext.request = std::move(request);
+            // 保留可重打包的合法原始请求（类型与 opType 匹配，字段满足协议校验）。
+            if (opType == AsuOpType::KEEP_ALIVE) {
+                auto request = std::make_shared<KvKeepAliveRequest>();
+                request->rflag = true;
+                request->response_buffer_addr = 0x1000;
+                request->response_mr_key = 1;
+                subBatchContext.request = std::move(request);
+            } else {
+                auto request = std::make_shared<KvBatchStoreRequest>();
+                request->batch_number = 1;
+                request->rflag = true;
+                KvBatchStoreEntry requestEntry;
+                requestEntry.key = BinaryKey{std::byte{1}};
+                requestEntry.buffer_addr = 0x1000;
+                requestEntry.mr_key = 1;
+                requestEntry.length = 512;  // 协议要求 512B 对齐
+                request->entries.push_back(requestEntry);
+                subBatchContext.request = std::move(request);
+            }
             const auto bufferStatus =
                 executor_->flagBufferManager_.Allocate(64, subBatchContext.flagBuffer);
             if (!bufferStatus.ok()) { return nullptr; }
@@ -235,8 +243,11 @@ TEST_F(TransportTaskExecutorRetryTest, BusyRetriesOnSameChannelThenKeepsOriginal
     executor_->Poll(task);
     EXPECT_EQ(sb.pendingRetryCategory, RetryCategory::BUSY);
     EXPECT_EQ(sb.busyRetries, 1u);
-    EXPECT_EQ(sb.channel.get(), channel.get());  // 原链不换
-    EXPECT_EQ(channel->GetErrorCount(), 0u);     // busy 不记失败
+    // 原链身份由 retryChannel 承载；channel 随 attempt 释放置空
+    // （一次 attempt 恰好配对一次 acquire/release，终态路径不得二次释放）。
+    EXPECT_EQ(sb.retryChannel.get(), channel.get());
+    EXPECT_EQ(sb.channel.get(), nullptr);
+    EXPECT_EQ(channel->GetErrorCount(), 0u);  // busy 不记失败
     EXPECT_EQ(channel->GetState(), ChannelState::ACTIVE);
     EXPECT_EQ(sb.status.code, StatusCode::CQE_RESOURCE_BUSY);
     // 失败 attempt 的资源已释放（等待退避，不占 Slot）。
@@ -287,7 +298,7 @@ TEST_F(TransportTaskExecutorRetryTest, LinkFailureFailoversExcludingAttemptedCha
     EXPECT_EQ(sb.pendingRetryCategory, RetryCategory::LINK_FAILURE);
     EXPECT_TRUE(executor_->HasRetryWork(task));  // 换链无退避
     ASSERT_EQ(sb.attemptedChannels.size(), std::size_t{1});
-    EXPECT_EQ(sb.attemptedChannels[0], firstChannel.get());
+    EXPECT_EQ(sb.attemptedChannels[0].get(), firstChannel.get());
     // X=1：故障链路已记账排空（基线状态机：排空后停 DRAINING）。
     EXPECT_EQ(firstChannel->GetState(), ChannelState::DRAINING);
 
@@ -300,7 +311,7 @@ TEST_F(TransportTaskExecutorRetryTest, LinkFailureFailoversExcludingAttemptedCha
     WriteCqe(sb, 0x280);
     executor_->Poll(task);
     ASSERT_EQ(sb.attemptedChannels.size(), std::size_t{2});
-    EXPECT_EQ(sb.attemptedChannels[1], secondChannel.get());
+    EXPECT_EQ(sb.attemptedChannels[1].get(), secondChannel.get());
 
     executor_->ExecuteRetry(task);
     WriteCqe(sb, 0x280);
@@ -572,7 +583,6 @@ TEST_F(TransportTaskExecutorRetryTest, FullySuccessfulBatchWithResultBufferCompl
     EXPECT_TRUE(task->Done());
 }
 
-
 // rflag=0（RDMA Send 回复）的批量写在链路故障换链重传时：
 // 重打包必须通过协议校验（SQE 保留字段保持零），响应缓冲复用不重新分配，
 // 新 CID 隔离旧响应；第二链上 IO 成功对外（E2E 断链场景复刻）。
@@ -612,6 +622,90 @@ TEST_F(TransportTaskExecutorRetryTest, RetryRepackRespectsSendReplyMode)
     EXPECT_TRUE(task->Done());
 }
 
+// Keep-alive 重试重打包：KvKeepAliveRequest.ApplyRetry 与 Delete/Exist 一致——
+// 新 CID 与新响应缓冲/MR 必须同步进 SQE（缺失时重试响应永远匹配不上新 CID，
+// 且旧地址可能被其他 subBatch 复用导致越权写入）。经 attempt 超时合成
+// CQE_IO_TIMEOUT 触发换链（keep-alive CQE 解包为既有 UNSUPPORTED 行为，
+// 不经响应解包路径）。
+TEST_F(TransportTaskExecutorRetryTest, KeepAliveRetryRepackSyncsCidAndResponseBuffer)
+{
+    SetupEnvironment(2, 1, 0, 1);
+    auto task = MakeInFlightTask(1, AsuOpType::KEEP_ALIVE);
+    ASSERT_NE(task, nullptr);
+    auto& sb = (*task->subBatchContexts)[0];
+
+    sb.attemptDeadline = std::chrono::steady_clock::now();  // attempt 已到期，无 CQE
+    executor_->Poll(task);
+    ASSERT_EQ(sb.pendingRetryCategory, RetryCategory::LINK_FAILURE);
+
+    const auto oldCid = sb.cid;
+    auto* request = static_cast<KvKeepAliveRequest*>(sb.request.get());
+    const auto oldResponseAddr = request->response_buffer_addr;
+
+    executor_->ExecuteRetry(task);
+
+    EXPECT_NE(sb.cid, oldCid);
+    ASSERT_NE(sb.flagBuffer.slot_index, UINT32_MAX);
+    EXPECT_EQ(request->cid, sb.cid);                                      // SQE CID 同步
+    EXPECT_EQ(request->response_buffer_addr, sb.flagBuffer.device_addr);  // 响应缓冲同步
+    EXPECT_EQ(request->response_mr_key, sb.flagBuffer.tokenId);
+    EXPECT_NE(request->response_buffer_addr, oldResponseAddr);
+    ASSERT_NE(sb.sendSge.slot_index, UINT32_MAX);  // SQE 已重打包进新 Slot
+}
+
+// 挂起重试 + 总 Deadline 到期：已释放 attempt 的 channel 不被终态路径二次
+// ReleaseInflight（channel 置空配对保护），同链在途 attempt 的 inflight 计数
+// 不被"偷走"。
+TEST_F(TransportTaskExecutorRetryTest, FinalizeUnsentOnDeadlineDoesNotStealInflight)
+{
+    SetupEnvironment(1, 1, 1, 1);
+    auto task = MakeInFlightTask(2);  // 两条 subBatch 共用同一 channel
+    ASSERT_NE(task, nullptr);
+    auto& sb0 = (*task->subBatchContexts)[0];
+    auto& sb1 = (*task->subBatchContexts)[1];
+    ASSERT_EQ(sb0.channel.get(), sb1.channel.get());
+    auto channel = sb0.channel;
+    EXPECT_EQ(channel->GetInflightCount(), 2u);
+
+    WriteCqe(sb0, 0x731);  // sb0 busy 挂起：释放自己的 inflight（2->1）
+    executor_->Poll(task);
+    ASSERT_EQ(sb0.pendingRetryCategory, RetryCategory::BUSY);
+    EXPECT_EQ(sb0.channel.get(), nullptr);
+    EXPECT_EQ(channel->GetInflightCount(), 1u);  // 仅 sb1 在途
+
+    task->deadline = std::chrono::steady_clock::now();  // 总 Deadline 到期
+    executor_->Poll(task);
+
+    // sb0 以 TIMEOUT 终态，但不得二次释放已置空的 channel：sb1 的 inflight 完好。
+    EXPECT_EQ(sb0.state, TransportSubBatchState::COMPLETED);
+    EXPECT_EQ(sb0.status.code, StatusCode::TIMEOUT);
+    EXPECT_EQ(channel->GetInflightCount(), 1u);
+    EXPECT_FALSE(task->Done());  // sb1 仍在途
+}
+
+// Cancel 落在挂起重试期间：已释放的 channel 不被二次释放（置空保护），
+// 子批全部终态、任务可达 Done。
+TEST_F(TransportTaskExecutorRetryTest, CancelDuringPendingRetryKeepsInflightBalanced)
+{
+    SetupEnvironment(1, 1, 1, 1);
+    auto task = MakeInFlightTask();
+    ASSERT_NE(task, nullptr);
+    auto& sb = (*task->subBatchContexts)[0];
+    auto channel = sb.channel;
+    WriteCqe(sb, 0x731);  // busy 挂起
+
+    executor_->Poll(task);
+    ASSERT_EQ(sb.pendingRetryCategory, RetryCategory::BUSY);
+    EXPECT_EQ(sb.channel.get(), nullptr);
+    EXPECT_EQ(channel->GetInflightCount(), 0u);
+
+    EXPECT_TRUE(executor_->Cancel(task));
+    EXPECT_TRUE(task->Done());
+    EXPECT_EQ(sb.state, TransportSubBatchState::COMPLETED);
+    // 取消路径不得对已置空的 channel 再次 ReleaseInflight。
+    EXPECT_EQ(channel->GetInflightCount(), 0u);
+    EXPECT_EQ(sb.pendingRetryCategory, RetryCategory::BUSY);  // Cancel 不动重试路由字段
+}
 
 // PrepareRetryRequest 失败（打包校验拒绝）时：任务必须可达 Done（终态正确终结），
 // 新链路不被过度递减 inflight（channel 置空防护）。
@@ -651,7 +745,6 @@ TEST_F(TransportTaskExecutorRetryTest, PackValidationFailureFinalizesTaskAndGuar
     EXPECT_EQ(sb.state, TransportSubBatchState::COMPLETED);
     EXPECT_EQ(sb.status.code, StatusCode::INVALID_ARGUMENT);
 }
-
 
 // 剩余时间不足以完成一次完整 attempt 时：RouteSubBatchFailure 不再启动重试，
 // 子批以原始错误直接终态——不白白对健康链路误记 errorCount。

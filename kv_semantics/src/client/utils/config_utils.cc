@@ -265,8 +265,8 @@ Status KvClientConfig::LoadFromFile(const std::string& configPath, KvClientConfi
                 continue;
             }
             if (field.first == "maxErrorCount" || field.first == "max_error_count") {
-                const auto parsed = static_cast<std::uint32_t>(ParseConfigUint64(field.second));
-                transportConfig.maxErrorCount = parsed;
+                transportConfig.maxErrorCount =
+                    static_cast<std::uint32_t>(ParseConfigUint64(field.second));
                 continue;
             }
             if (field.first == "maxInflightTasks" || field.first == "max_inflight_tasks") {

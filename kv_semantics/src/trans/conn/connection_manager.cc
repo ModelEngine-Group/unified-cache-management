@@ -122,18 +122,25 @@ Status ConnectionManager::Shutdown()
 }
 
 std::shared_ptr<ConnectionChannel> ConnectionManager::SelectConnection(
-    const std::vector<ConnectionChannel*>& excludedChannels)
+    const std::vector<std::shared_ptr<ConnectionChannel>>& excludedChannels)
 {
     if (shuttingDown_.load(std::memory_order_acquire)) { return nullptr; }
+    const auto policy = routingPolicy_;
+    const auto policyName = policy == RoutingPolicy::LEAST_LOADED ? "LEAST_LOADED" : "ROUND_ROBIN";
 
     std::vector<std::shared_ptr<ConnectionChannel>> candidates;
     if (excludedChannels.empty()) {
-        auto channel = routingPolicy_ == RoutingPolicy::LEAST_LOADED ? SelectByLeastLoaded()
-                                                                     : SelectByRoundRobin();
+        auto channel =
+            policy == RoutingPolicy::LEAST_LOADED ? SelectByLeastLoaded() : SelectByRoundRobin();
         if (channel) {
-            KV_DEBUG("ConnectionManager::SelectConnection ch_id={} group_id={} inflight={}",
-                     channel->GetChannelId(), channel->GetGroup()->GetGroupId(),
-                     channel->GetInflightCount());
+            KV_DEBUG(
+                "ConnectionManager::SelectConnection policy={} ch_id={} group_id={} "
+                "inflight={}",
+                policyName, channel->GetChannelId(), channel->GetGroup()->GetGroupId(),
+                channel->GetInflightCount());
+        } else {
+            KV_DEBUG("ConnectionManager::SelectConnection policy={} NO available channel",
+                     policyName);
         }
         return channel;
     }
@@ -142,7 +149,7 @@ std::shared_ptr<ConnectionChannel> ConnectionManager::SelectConnection(
     // channels' groups first, then same-group non-excluded channels as the
     // fallback. Exclusion itself uses channel object identity.
     std::vector<std::uint32_t> excludedGroups;
-    for (const auto* channel : excludedChannels) {
+    for (const auto& channel : excludedChannels) {
         if (channel == nullptr) { continue; }
         excludedGroups.push_back(channel->GetGroup()->GetGroupId());
     }
@@ -154,7 +161,7 @@ std::shared_ptr<ConnectionChannel> ConnectionManager::SelectConnection(
         std::vector<std::shared_ptr<ConnectionChannel>> sameGroup;
         for (const auto& channel : channelCache_) {
             if (channel->GetState() != ChannelState::ACTIVE) { continue; }
-            if (std::find(excludedChannels.begin(), excludedChannels.end(), channel.get()) !=
+            if (std::find(excludedChannels.begin(), excludedChannels.end(), channel) !=
                 excludedChannels.end()) {
                 continue;
             }
@@ -175,14 +182,15 @@ std::shared_ptr<ConnectionChannel> ConnectionManager::SelectConnection(
     auto selected = SelectByPolicyLocked(candidates);
     if (selected) {
         KV_DEBUG(
-            "ConnectionManager::SelectConnection failover ch_id={} group_id={} "
+            "ConnectionManager::SelectConnection policy={} failover ch_id={} group_id={} "
             "excluded={}",
-            selected->GetChannelId(), selected->GetGroup()->GetGroupId(), excludedChannels.size());
+            policyName, selected->GetChannelId(), selected->GetGroup()->GetGroupId(),
+            excludedChannels.size());
     } else {
         KV_DEBUG(
-            "ConnectionManager::SelectConnection failover NO available channel "
+            "ConnectionManager::SelectConnection policy={} failover NO available channel "
             "excluded={}",
-            excludedChannels.size());
+            policyName, excludedChannels.size());
     }
     return selected;
 }
@@ -365,6 +373,10 @@ std::shared_ptr<ConnectionChannel> ConnectionManager::SelectByPolicyLocked(
             selected->IncrementInflight();
             return selected;
         }
+        KV_DEBUG(
+            "ConnectionManager least-loaded selection found no channel: all candidates reached "
+            "maximum inflight limit, max_inflight_per_channel={}",
+            maxInflightPerChannel_);
         return nullptr;
     }
 

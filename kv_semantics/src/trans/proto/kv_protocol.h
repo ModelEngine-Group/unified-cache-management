@@ -241,6 +241,19 @@ public:
     std::uint64_t response_buffer_addr{0};
     std::uint32_t response_mr_key{0};
     bool rflag{false};
+
+    void ApplyRetry(std::uint16_t newCid, std::uint64_t responseBufferAddr,
+                    std::uint32_t responseMrKey) override
+    {
+        cid = newCid;
+        // rflag=1（RDMA Write 回复）：响应按 SQE 内地址直写，地址必须与缓冲一致；
+        // rflag=0（RDMA Send 回复）：响应经投递时的接收缓冲返回，
+        // SQE 保留字段必须保持零（协议校验：非零即拒）。
+        if (rflag) {
+            response_buffer_addr = responseBufferAddr;
+            response_mr_key = responseMrKey;
+        }
+    }
 };
 
 class KvResponse {

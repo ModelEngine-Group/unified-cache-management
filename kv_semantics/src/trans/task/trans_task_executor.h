@@ -114,6 +114,11 @@ private:
     // Terminal completion for a failed attempt that will not be retried;
     // preserves the original error.
     void CompleteFailedSubBatch(TransportTask& task, TransportSubBatchContext& subBatchContext);
+    // Pre-publish terminal marking for the unlocked send phase: settles the
+    // sub-batch's status/resources without touching task-level shared state
+    // (remainingSubBatchCount is initialized later, under task.mutex, by
+    // InitializeRemainingSubBatchCount once the sub-batches are published).
+    void MarkSubBatchTerminatedBeforePublish(TransportSubBatchContext& subBatchContext);
     // Unsent total-deadline closure: unfinished non-in-flight sub-batches are
     // terminated with TIMEOUT without recording channel failures.
     void FinalizeUnsentOnTaskDeadline(TransportTask& task);

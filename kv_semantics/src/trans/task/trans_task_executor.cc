@@ -236,7 +236,6 @@ void TransportTaskExecutor::AbortSubBatchesBeforeSend(
 {
     const auto canceledStatus =
         Status::Error(StatusCode::CANCELED, "sub-batch canceled after pre-send failure");
-    const auto unsentStatus = Status::Error(StatusCode::IN_PROGRESS, "sub-batch unsent");
 
     bool hasFailedSubBatch = false;
     for (auto& subBatchContext : subBatchContexts) {
@@ -244,10 +243,10 @@ void TransportTaskExecutor::AbortSubBatchesBeforeSend(
         if (!subBatchContext.status.ok()) {
             if (!hasFailedSubBatch) {
                 hasFailedSubBatch = true;
-                // 部分中止：首个失败 subBatch 的未发送 Entry 保留 IN_PROGRESS，
-                // 其后 subBatch 标为 CANCELED，不整批全弃。
-                std::fill(subBatchContext.entryStatus.begin(), subBatchContext.entryStatus.end(),
-                          unsentStatus);
+                // 部分中止：首个失败 subBatch 保留其原始构建错误（entryStatus 已由
+                // 构建阶段填充真实错误，透出诊断信息），其后 subBatch 标为
+                // CANCELED，不整批全弃。不再以 IN_PROGRESS（进行中语义）充当
+                // 已完成任务的终态 entry 结果。
             } else {
                 std::fill(subBatchContext.entryStatus.begin(), subBatchContext.entryStatus.end(),
                           canceledStatus);
@@ -414,6 +413,9 @@ bool TransportTaskExecutor::Poll(const TransportTaskPtr& task)
             // RETRY_BACKOFF：挂起重试的 subBatch 不在此处轮询响应，
             // 由 HasRetryWork/ExecuteRetry 非阻塞驱动。
             if (subBatchContext.pendingRetryCategory != RetryCategory::NONE) { continue; }
+            // SENDING：重试 Send 仍在 provider 内，其结果由重试 worker 在
+            // Send 返回后自行裁决，此处不裁决未完成的 attempt。
+            if (subBatchContext.retrySending) { continue; }
             // READY（未发送）：无在途 attempt 可裁决。
             if (!subBatchContext.InFlight()) { continue; }
 
@@ -554,8 +556,16 @@ void TransportTaskExecutor::ReleaseAttemptResources(TransportSubBatchContext& su
         subBatchContext.flagBuffer = {};
     }
 
-    // 释放旧 attempt 的链路 inflight；channel 字段保留给原链/换链重试。
-    if (subBatchContext.channel != nullptr) { subBatchContext.channel->ReleaseInflight(); }
+    // 释放旧 attempt 的链路 inflight 并把 channel 字段置空：一次 attempt 恰好
+    // 配对一次 acquire/release，后续终态路径（FinalizeUnsentOnTaskDeadline/
+    // Cancel/CompleteSubBatch 等）不会再对同一 channel 重复 ReleaseInflight，
+    // 也不会"偷走"同 channel 其他在途 attempt 的计数。原链身份由 retryChannel
+    // 承载（BUSY 原链重试用），换链排除身份由 attemptedChannels 承载。
+    if (subBatchContext.channel != nullptr) {
+        subBatchContext.channel->ReleaseInflight();
+        subBatchContext.retryChannel = subBatchContext.channel;
+        subBatchContext.channel = nullptr;
+    }
 }
 
 void TransportTaskExecutor::CompleteFailedSubBatch(TransportTask& task,
@@ -577,12 +587,13 @@ bool TransportTaskExecutor::RouteSubBatchFailure(TransportTask& task,
     // ComputeAttemptDeadline 会把 attemptDeadline 压到剩余时间（短于正常
     // attemptTimeout），启动了也等不到响应就超时——白白对健康链路误记
     // errorCount / 误触排空，且错误码仍是合成的 CQE_IO_TIMEOUT。
-    const auto remainingMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                  task.deadline - now).count();
+    const auto remainingMs =
+        std::chrono::duration_cast<std::chrono::milliseconds>(task.deadline - now).count();
     if (remainingMs < static_cast<std::int64_t>(config_.retry.attemptTimeoutMs)) {
-        KV_DEBUG("TransportTaskExecutor remaining({}ms) < attemptTimeout({}ms): "
-                 "terminal, no new attempt (budget too short for a fair retry)",
-                 remainingMs, config_.retry.attemptTimeoutMs);
+        KV_DEBUG(
+            "TransportTaskExecutor remaining({}ms) < attemptTimeout({}ms): "
+            "terminal, no new attempt (budget too short for a fair retry)",
+            remainingMs, config_.retry.attemptTimeoutMs);
         return false;
     }
 
@@ -606,8 +617,9 @@ bool TransportTaskExecutor::RouteSubBatchFailure(TransportTask& task,
         }
         case RetryAction::FAILOVER: {
             // RA 与链路故障共用 FAILOVER 力学（无独立计数），排除已试 Channel，
-            // 无退避立即换链；耗尽保留原始错误。
-            subBatchContext.attemptedChannels.push_back(subBatchContext.channel.get());
+            // 无退避立即换链；耗尽保留原始错误。shared_ptr 记录身份：链路重建
+            // 销毁旧 Channel 后裸指针会悬垂。
+            subBatchContext.attemptedChannels.push_back(subBatchContext.channel);
             if (subBatchContext.attemptedChannels.size() > config_.retry.failoverRetryCount) {
                 return false;
             }
@@ -763,7 +775,8 @@ void TransportTaskExecutor::ExecuteOneRetry(TransportTask& task,
                                             TransportSubBatchContext& subBatchContext)
 {
     RetryCategory category = RetryCategory::NONE;
-    std::vector<ConnectionChannel*> attempted;
+    std::vector<std::shared_ptr<ConnectionChannel>> attempted;
+    std::shared_ptr<ConnectionChannel> preferred;
     {
         std::lock_guard<std::mutex> lock(task.mutex);
         if (task.Done()) { return; }
@@ -772,23 +785,25 @@ void TransportTaskExecutor::ExecuteOneRetry(TransportTask& task,
         // 不依赖 lastError 反查（退避期间可能被迟到响应覆盖）。
         subBatchContext.pendingRetryCategory = RetryCategory::NONE;
         attempted = subBatchContext.attemptedChannels;
+        preferred = subBatchContext.retryChannel;
     }
 
     std::shared_ptr<ConnectionChannel> channel;
     if (!connManager_) {
         // 无连接管理器（仅测试构造场景）：保留原始错误终结。
         std::lock_guard<std::mutex> lock(task.mutex);
+        if (task.Done()) { return; }
         CompleteFailedSubBatch(task, subBatchContext);
         task.TryFinalizeFromSubBatches();
         return;
     }
     if (category == RetryCategory::BUSY) {
-        // 原链重试：不重置 channel 字段。
-        channel = connManager_->AcquireChannel(subBatchContext.channel);
+        // 原链重试：retryChannel 承载原链身份（channel 已随 attempt 释放置空）。
+        channel = connManager_->AcquireChannel(preferred);
         if (!channel) {
             // 原链不可用（已排空/达上限）：排除已试链路后兜底换链。
-            auto excluded = attempted;
-            if (subBatchContext.channel) { excluded.push_back(subBatchContext.channel.get()); }
+            auto excluded = std::move(attempted);
+            if (preferred) { excluded.push_back(preferred); }
             channel = connManager_->SelectConnection(excluded);
         }
     } else {
@@ -796,73 +811,91 @@ void TransportTaskExecutor::ExecuteOneRetry(TransportTask& task,
         channel = connManager_->SelectConnection(attempted);
     }
 
-    if (!channel) {
-        // 满载无候选 fail-fast：保留原始错误。
+    TransProvider::SendIoBatch ioBatch{};
+    {
         std::lock_guard<std::mutex> lock(task.mutex);
-        CompleteFailedSubBatch(task, subBatchContext);
-        task.TryFinalizeFromSubBatches();
-        return;
+        if (task.Done()) {
+            // 通道选择期间任务被取消：归还本次刚取得的 inflight 后退出
+            // （Cancel 看不到尚未挂到 subBatch 上的这次计数；无候选则无计数）。
+            if (channel) { channel->ReleaseInflight(); }
+            return;
+        }
+
+        if (!channel) {
+            // 满载无候选 fail-fast：保留原始错误。
+            CompleteFailedSubBatch(task, subBatchContext);
+            task.TryFinalizeFromSubBatches();
+            return;
+        }
+
+        // subBatchContext 的字段变更（channel/槽位/cid/attemptDeadline）收敛在
+        // task.mutex 临界区内：与 Cancel() 的锁内遍历/资源释放互斥，Send 期间
+        // 不会出现槽位被并发释放或重复 CompleteSubBatch。
+        subBatchContext.channel = channel;
+        auto status = PrepareRetryRequest(subBatchContext);
+        if (!status.ok()) {
+            KV_ERROR("PrepareRetryRequest failed task_id={} cid={} code={}", task.taskId,
+                     subBatchContext.cid, static_cast<int>(status.code));
+            subBatchContext.status = status;
+            std::fill(subBatchContext.entryStatus.begin(), subBatchContext.entryStatus.end(),
+                      status);
+            CompleteFailedSubBatch(task, subBatchContext);
+            task.TryFinalizeFromSubBatches();
+            return;
+        }
+        subBatchContext.attemptDeadline = ComputeAttemptDeadline(task);
+        // SENDING：Send 返回前 Poll 不得按 attemptDeadline 裁决本 attempt
+        // （deadline 与 slots 在同一临界区就位，锁外无中间态可见）。
+        subBatchContext.retrySending = true;
+        ioBatch = TransProvider::SendIoBatch{
+            channel->GetConnection(), reinterpret_cast<void*>(subBatchContext.sendSge.device_addr),
+            reinterpret_cast<void*>(subBatchContext.flagBuffer.device_addr),
+            subBatchContext.sendSge.length};
     }
 
-    subBatchContext.channel = channel;
-
-    auto status = PrepareRetryRequest(subBatchContext);
-    if (!status.ok()) {
-        KV_ERROR("PrepareRetryRequest failed task_id={} cid={} code={}", task.taskId,
-                 subBatchContext.cid, static_cast<int>(status.code));
-        std::lock_guard<std::mutex> lock(task.mutex);
-        subBatchContext.status = status;
-        std::fill(subBatchContext.entryStatus.begin(), subBatchContext.entryStatus.end(), status);
-        CompleteFailedSubBatch(task, subBatchContext);
-        task.TryFinalizeFromSubBatches();
-        return;
-    }
-
-    subBatchContext.attemptDeadline = ComputeAttemptDeadline(task);
-
-    // Provider 调用锁外执行（禁止持有 task->mutex 或结构锁）。
+    // Provider 调用锁外执行（禁止持有 task.mutex 或结构锁）。
     const auto kernelCount = GetRetrySendCountAttr(config_.attrs, "kernel_count");
     const auto quietCount = GetRetrySendCountAttr(config_.attrs, "quiet_count");
     const auto sendStartedAt = std::chrono::steady_clock::now();
-    const auto sendStatuses = transProvider_->Send(
-        {
-            TransProvider::SendIoBatch{
-                                       channel->GetConnection(),
-                                       reinterpret_cast<void*>(subBatchContext.sendSge.device_addr),
-                                       reinterpret_cast<void*>(subBatchContext.flagBuffer.device_addr),
-                                       subBatchContext.sendSge.length}
-    },
-        kernelCount, quietCount);
+    const auto sendStatuses = transProvider_->Send({ioBatch}, kernelCount, quietCount);
     metrics::UpdateStats(
         KV_METRIC("kv_transport_task_retry_send_duration_seconds"),
         std::chrono::duration<double>(std::chrono::steady_clock::now() - sendStartedAt).count());
 
-    if (sendStatuses.size() != 1) {
-        KV_ERROR("Transport retry send returned unexpected status count expected=1 actual={}",
-                 sendStatuses.size());
-        const auto failure = Status::Error(StatusCode::INTERNAL_ERROR,
-                                           "transport send returned unexpected status count");
+    {
         std::lock_guard<std::mutex> lock(task.mutex);
-        subBatchContext.status = failure;
-        std::fill(subBatchContext.entryStatus.begin(), subBatchContext.entryStatus.end(), failure);
-        CompleteFailedSubBatch(task, subBatchContext);  // 本地执行错误：直接终结
-        return;
-    }
-    if (sendStatuses[0].ok()) { return; }
+        // Send 返回后重新校验：取消发生在 Send 期间时，Cancel 已释放 slots 与
+        // channel，这里不得再触碰子批资源或重复扣减任务计数。
+        if (task.Done()) { return; }
+        subBatchContext.retrySending = false;
 
-    // Send 同步失败：按链路故障分类路由（CONNECTION_ERROR -> 换链）。
-    KV_ERROR("Retry send failed task_id={} cid={} code={} message={}", task.taskId,
-             subBatchContext.cid, static_cast<int>(sendStatuses[0].code), sendStatuses[0].message);
-    std::lock_guard<std::mutex> lock(task.mutex);
-    subBatchContext.status = sendStatuses[0];
-    std::fill(subBatchContext.entryStatus.begin(), subBatchContext.entryStatus.end(),
-              sendStatuses[0]);
-    const auto decision = ErrorClassifier::ClassifySubBatch(subBatchContext, sendStatuses[0]);
-    if (decision.healthAction == ChannelHealthAction::RECORD_FAILURE) {
-        connManager_->ReportFailure(channel);
-    }
-    if (!RouteSubBatchFailure(task, subBatchContext, decision)) {
-        CompleteFailedSubBatch(task, subBatchContext);
+        if (sendStatuses.size() != 1) {
+            KV_ERROR("Transport retry send returned unexpected status count expected=1 actual={}",
+                     sendStatuses.size());
+            const auto failure = Status::Error(StatusCode::INTERNAL_ERROR,
+                                               "transport send returned unexpected status count");
+            subBatchContext.status = failure;
+            std::fill(subBatchContext.entryStatus.begin(), subBatchContext.entryStatus.end(),
+                      failure);
+            CompleteFailedSubBatch(task, subBatchContext);  // 本地执行错误：直接终结
+            return;
+        }
+        if (sendStatuses[0].ok()) { return; }
+
+        // Send 同步失败：按链路故障分类路由（CONNECTION_ERROR -> 换链）。
+        KV_ERROR("Retry send failed task_id={} cid={} code={} message={}", task.taskId,
+                 subBatchContext.cid, static_cast<int>(sendStatuses[0].code),
+                 sendStatuses[0].message);
+        subBatchContext.status = sendStatuses[0];
+        std::fill(subBatchContext.entryStatus.begin(), subBatchContext.entryStatus.end(),
+                  sendStatuses[0]);
+        const auto decision = ErrorClassifier::ClassifySubBatch(subBatchContext, sendStatuses[0]);
+        if (decision.healthAction == ChannelHealthAction::RECORD_FAILURE) {
+            connManager_->ReportFailure(channel);
+        }
+        if (!RouteSubBatchFailure(task, subBatchContext, decision)) {
+            CompleteFailedSubBatch(task, subBatchContext);
+        }
     }
 }
 

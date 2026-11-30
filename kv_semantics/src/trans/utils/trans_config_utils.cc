@@ -139,8 +139,7 @@ Status LoadTransportConfig(const std::string& configPath, TransportConfig& confi
         } else if (key == "timeoutMs" || key == "timeout_ms") {
             config.timeoutMs = ParseConfigUint64(value);
         } else if (key == "maxErrorCount" || key == "max_error_count") {
-            const auto parsed = static_cast<std::uint32_t>(ParseConfigUint64(value));
-            config.maxErrorCount = parsed;
+            config.maxErrorCount = static_cast<std::uint32_t>(ParseConfigUint64(value));
         } else if (key == "maxInflightTasks" || key == "max_inflight_tasks") {
             config.maxInflightTasks = static_cast<std::uint32_t>(ParseConfigUint64(value));
         } else if (key == "maxInflightBytes" || key == "max_inflight_bytes") {
@@ -167,8 +166,6 @@ Status LoadTransportConfig(const std::string& configPath, TransportConfig& confi
     // Connection reliability sections are validated here so that an illegal
     // value surfaces as INVALID_ARGUMENT from Init instead of being silently
     // accepted by a later consumer.
-    status = config.retry.Validate();
-    if (!status.ok()) { return status; }
     return config.retry.Validate();
 }
 

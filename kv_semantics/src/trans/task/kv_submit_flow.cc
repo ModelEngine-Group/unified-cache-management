@@ -129,6 +129,18 @@ void TransportTaskExecutor::BuildSubBatchSendBuffers(
     }
 }
 
+void TransportTaskExecutor::MarkSubBatchTerminatedBeforePublish(
+    TransportSubBatchContext& subBatchContext)
+{
+    // 发送阶段（锁外、subBatchContexts 尚未发布进任务）的终态标记：只落
+    // subBatch 的状态与资源，不触碰 task 级共享计数——remainingSubBatchCount
+    // 属于共享 TransportTask 状态（非原子），统一由发布阶段的
+    // InitializeRemainingSubBatchCount() 在持 task.mutex 下初始化，
+    // 本阶段无锁写会被其后的重置掩盖且构成数据竞争。
+    ReleaseSubBatchResources(subBatchContext);
+    subBatchContext.state = TransportSubBatchState::COMPLETED;
+}
+
 void TransportTaskExecutor::SendSubBatchBuffers(
     std::vector<TransportSubBatchContext>& subBatchContexts,
     const std::vector<TransProvider::SendIoBatch>& ioBatches, TransportTask& task)
@@ -175,7 +187,9 @@ void TransportTaskExecutor::SendSubBatchBuffers(
             connManager_->ReportFailure(subBatchContext.channel);
         }
         if (!RouteSubBatchFailure(task, subBatchContext, decision)) {
-            CompleteFailedSubBatch(task, subBatchContext);
+            // 终态但计数不动：此阶段在锁外且早于 InitializeRemainingSubBatchCount，
+            // 只做发布前终态标记。
+            MarkSubBatchTerminatedBeforePublish(subBatchContext);
         }
     }
 }

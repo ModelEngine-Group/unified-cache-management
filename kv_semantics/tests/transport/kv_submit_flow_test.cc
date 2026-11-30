@@ -378,8 +378,9 @@ TEST(AsuSubmitFlowTest, AbortBeforeSendPreservesStatusesBeforeFailureAndCancelsF
     EXPECT_TRUE(subBatchContexts[0].status.ok());
     EXPECT_TRUE(subBatchContexts[0].entryStatus[0].ok());
     EXPECT_EQ(subBatchContexts[1].status.code, StatusCode::INTERNAL_ERROR);
-    // 部分中止：首个失败 subBatch 的未发送 Entry 保留 IN_PROGRESS，不整批全弃。
-    EXPECT_EQ(subBatchContexts[1].entryStatus[0].code, StatusCode::IN_PROGRESS);
+    // 部分中止：首个失败 subBatch 保留原始构建错误（透出诊断信息，
+    // 不以进行中语义的 IN_PROGRESS 充当终态结果），其后 subBatch 标为 CANCELED。
+    EXPECT_EQ(subBatchContexts[1].entryStatus[0].code, StatusCode::INTERNAL_ERROR);
     EXPECT_EQ(subBatchContexts[2].status.code, StatusCode::CANCELED);
     EXPECT_EQ(subBatchContexts[2].entryStatus[0].code, StatusCode::CANCELED);
     for (const auto& subBatchContext : subBatchContexts) {
@@ -431,7 +432,7 @@ TEST(AsuSubmitFlowTest, SendSubBatchBuffersReportsSendFailures)
     EXPECT_EQ(subBatchContexts[0].state, TransportSubBatchState::PENDING);
     EXPECT_EQ(subBatchContexts[0].pendingRetryCategory, RetryCategory::LINK_FAILURE);
     ASSERT_EQ(subBatchContexts[0].attemptedChannels.size(), std::size_t{1});
-    EXPECT_EQ(subBatchContexts[0].attemptedChannels[0], channel0.get());
+    EXPECT_EQ(subBatchContexts[0].attemptedChannels[0].get(), channel0.get());
     // X 阈值达限排空：释放后 inflight 归零，停在 DRAINING（基线状态机）。
     EXPECT_EQ(channel0->GetState(), ChannelState::DRAINING);
     EXPECT_EQ(subBatchContexts[1].state, TransportSubBatchState::PENDING);
