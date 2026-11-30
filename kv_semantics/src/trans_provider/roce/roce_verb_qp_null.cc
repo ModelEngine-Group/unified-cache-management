@@ -54,6 +54,8 @@ std::uint16_t VerbDevice::Lid() const noexcept { return 0; }
 std::uint8_t VerbDevice::MtuCode() const noexcept { return 5; }
 std::uint8_t VerbDevice::MaxQpRdAtom() const noexcept { return 1; }
 std::uint32_t VerbDevice::GidIndex() const noexcept { return 0; }
+
+std::uint32_t VerbDevice::Port() const noexcept { return 1; }
 const std::uint8_t* VerbDevice::Gid() const noexcept
 {
     static const std::uint8_t zero[16] = {};
@@ -101,6 +103,17 @@ Status VerbQp::Connect(VerbDevice& device, const VerbQpConfig& config, const QpI
 }
 void VerbQp::Reset() noexcept {}
 std::uint32_t VerbQp::Qpn() const noexcept { return 0; }
+Status EnumeratePeerCandidates(const std::string& deviceFilter, std::uint32_t portFilter,
+                               std::vector<PeerCandidate>& candidates, std::string& error)
+{
+    // Without libibverbs there is nothing to enumerate; the message is the same
+    // one the rest of the stub reports so a mis-built deployment is obvious.
+    static_cast<void>(deviceFilter);
+    static_cast<void>(portFilter);
+    candidates.clear();
+    error = kNotBuilt;
+    return Status::Error(StatusCode::UNSUPPORTED, error);
+}
 std::uint32_t NextPsn() noexcept { return 0; }
 }  // namespace roce
 }  // namespace kv

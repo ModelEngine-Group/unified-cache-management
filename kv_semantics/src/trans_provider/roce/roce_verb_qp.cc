@@ -23,6 +23,7 @@
  * */
 #include "roce_verb_qp.h"
 #include <infiniband/verbs.h>
+#include "roce_gid.h"
 
 static_assert(static_cast<int>(kv::roce::kMemoryAccessLocalWrite) ==
                   static_cast<int>(IBV_ACCESS_LOCAL_WRITE),
@@ -51,12 +52,58 @@ std::string VerbsError(const std::string& operation)
     return operation + " failed: " + std::strerror(errno);
 }
 
-bool IsZeroGid(const ibv_gid& gid)
+// Picks the GID of a port: the configured index when there is one, otherwise
+// the first RoCEv2 entry, which is what a RoCEv2 fabric uses, and only then the
+// first non zero entry of any kind.
+Status PickGid(ibv_context* context, std::uint8_t port, int gidTableLength, int requestedIndex,
+               int& chosenIndex, ibv_gid& gid, std::string& error)
 {
-    for (std::uint8_t byte : gid.raw) {
-        if (byte != 0U) { return false; }
+    if (requestedIndex >= 0) {
+        if (requestedIndex >= gidTableLength) {
+            error = "gid_index " + std::to_string(requestedIndex) + " is outside the " +
+                    std::to_string(gidTableLength) + " entries of port " + std::to_string(port);
+            return Fail(StatusCode::INVALID_ARGUMENT, error);
+        }
+        ibv_gid configured{};
+        if (ibv_query_gid(context, port, requestedIndex, &configured) != 0) {
+            error = "configured gid_index " + std::to_string(requestedIndex) + " is not usable";
+            return Fail(StatusCode::INVALID_ARGUMENT, error);
+        }
+        if (IsZeroGid(configured.raw)) {
+            error = "gid_index " + std::to_string(requestedIndex) + " of port " +
+                    std::to_string(port) + " is the all zero GID; check the IP configuration";
+            return Fail(StatusCode::INVALID_ARGUMENT, error);
+        }
+        chosenIndex = requestedIndex;
+        gid = configured;
+        return Status::OK();
     }
-    return true;
+
+    int fallback = -1;
+    for (int index = 0; index < gidTableLength; ++index) {
+        ibv_gid candidate{};
+        if (ibv_query_gid(context, port, index, &candidate) != 0) { continue; }
+        if (IsZeroGid(candidate.raw)) { continue; }
+        if (IsIpv4MappedGid(candidate.raw)) {
+            chosenIndex = index;
+            gid = candidate;
+            return Status::OK();
+        }
+        if (fallback < 0) { fallback = index; }
+    }
+    if (fallback >= 0) {
+        ibv_gid candidate{};
+        if (ibv_query_gid(context, port, fallback, &candidate) != 0) {
+            error = "port " + std::to_string(port) + " has no usable GID";
+            return Fail(StatusCode::INVALID_ARGUMENT, error);
+        }
+        chosenIndex = fallback;
+        gid = candidate;
+        return Status::OK();
+    }
+    error = "port " + std::to_string(port) +
+            " has no usable GID; configure the IP address of the RDMA interface";
+    return Fail(StatusCode::INVALID_ARGUMENT, error);
 }
 
 ibv_mtu ToVerbsMtu(std::uint8_t code)
@@ -77,6 +124,83 @@ std::uint32_t NextPsn() noexcept
     static std::atomic<std::uint32_t> counter{0};
     const std::uint32_t step = 0x1000U;
     return (counter.fetch_add(step) + step) & 0xFFFFFFU;
+}
+
+Status EnumeratePeerCandidates(const std::string& deviceFilter, std::uint32_t portFilter,
+                               std::vector<PeerCandidate>& candidates, std::string& error)
+{
+    candidates.clear();
+    error.clear();
+
+    // GIDs that cannot carry an IPv4 address are collected too: a host whose
+    // ports only publish RoCEv1 GIDs must not look like one without RDMA.
+    std::string seen;
+
+    ibv_device** devices = ibv_get_device_list(nullptr);
+    if (devices == nullptr) {
+        error = VerbsError("ibv_get_device_list");
+        return Fail(StatusCode::IO_ERROR, error);
+    }
+
+    for (int deviceIndex = 0; devices[deviceIndex] != nullptr; ++deviceIndex) {
+        const char* name = ibv_get_device_name(devices[deviceIndex]);
+        if (name == nullptr) { continue; }
+        if (!deviceFilter.empty() && deviceFilter != name) { continue; }
+
+        ibv_context* context = ibv_open_device(devices[deviceIndex]);
+        if (context == nullptr) { continue; }
+
+        std::uint32_t firstPort = 1;
+        std::uint32_t lastPort = 1;
+        if (portFilter != 0) {
+            firstPort = portFilter;
+            lastPort = portFilter;
+        } else {
+            ibv_device_attr attributes{};
+            if (ibv_query_device(context, &attributes) == 0 && attributes.phys_port_cnt > 0) {
+                lastPort = attributes.phys_port_cnt;
+            }
+        }
+
+        for (std::uint32_t port = firstPort; port <= lastPort && port <= 0xFFU; ++port) {
+            ibv_port_attr portAttributes{};
+            if (ibv_query_port(context, static_cast<std::uint8_t>(port), &portAttributes) != 0) {
+                continue;
+            }
+            if (portAttributes.state != IBV_PORT_ACTIVE) { continue; }
+            for (int index = 0; index < portAttributes.gid_tbl_len; ++index) {
+                ibv_gid gid{};
+                if (ibv_query_gid(context, static_cast<std::uint8_t>(port), index, &gid) != 0) {
+                    continue;
+                }
+                if (IsZeroGid(gid.raw)) { continue; }
+                if (!IsIpv4MappedGid(gid.raw)) {
+                    if (!seen.empty()) { seen += ", "; }
+                    seen += std::string(name) + "/" + std::to_string(port) + "@" +
+                            std::to_string(index) + "=" + GidText(gid.raw) +
+                            (ClassifyGid(gid.raw) == GidKind::RoceV2 ? " (RoCEv2)" : " (RoCEv1)");
+                    continue;
+                }
+                PeerCandidate candidate;
+                candidate.device = name;
+                candidate.port = port;
+                candidate.gidIndex = static_cast<std::uint32_t>(index);
+                candidate.address = Ipv4Text(gid.raw);
+                candidates.push_back(std::move(candidate));
+            }
+        }
+        ibv_close_device(context);
+    }
+    ibv_free_device_list(devices);
+
+    if (candidates.empty()) {
+        error = "no RoCEv2 GID with an IPv4 address was found" +
+                (deviceFilter.empty() ? std::string() : " on adapter '" + deviceFilter + "'") +
+                "; check that the RDMA interfaces have IP addresses and that their ports are up";
+        if (!seen.empty()) { error += "; GIDs on this host: " + seen; }
+        return Fail(StatusCode::INVALID_ARGUMENT, error);
+    }
+    return Status::OK();
 }
 
 VerbDevice::VerbDevice(VerbDevice&& other) noexcept
@@ -104,6 +228,7 @@ VerbDevice& VerbDevice::operator=(VerbDevice&& other) noexcept
         mtuCode_ = other.mtuCode_;
         maxQpRdAtom_ = other.maxQpRdAtom_;
         gidIndex_ = other.gidIndex_;
+        port_ = other.port_;
         name_ = std::move(other.name_);
         std::memcpy(gid_, other.gid_, sizeof(gid_));
         other.context_ = nullptr;
@@ -177,29 +302,16 @@ Status VerbDevice::Open(const VerbQpConfig& config, VerbDevice& device, std::str
     opened.lid_ = portAttributes.lid;
     opened.mtuCode_ = static_cast<std::uint8_t>(portAttributes.active_mtu);
 
-    // The index is configured, never guessed: which entry of the GID table
-    // carries a usable address depends on the fabric configuration of the host.
-    if (config.gidIndex < 0) {
-        error = "roce_gid_index is required (the provider does not choose a GID automatically)";
-        return Fail(StatusCode::INVALID_ARGUMENT, error);
-    }
-    if (config.gidIndex >= portAttributes.gid_tbl_len) {
-        error = "gid_index " + std::to_string(config.gidIndex) + " is outside the " +
-                std::to_string(portAttributes.gid_tbl_len) + " entries of port " +
-                std::to_string(config.port);
-        return Fail(StatusCode::INVALID_ARGUMENT, error);
-    }
+    // The index is resolved by SelectPeerCandidate when the store address is
+    // known, so an unset index here means "take the first RoCEv2 entry of this
+    // port"; only a fully pinned adapter and port can reach that branch.
+    int chosenIndex = -1;
     ibv_gid gid{};
-    if (ibv_query_gid(opened.context_, config.port, config.gidIndex, &gid) != 0) {
-        error = "configured gid_index " + std::to_string(config.gidIndex) + " is not usable";
-        return Fail(StatusCode::INVALID_ARGUMENT, error);
-    }
-    if (IsZeroGid(gid)) {
-        error = "gid_index " + std::to_string(config.gidIndex) + " of port " +
-                std::to_string(config.port) + " is the all zero GID; check the IP configuration";
-        return Fail(StatusCode::INVALID_ARGUMENT, error);
-    }
-    opened.gidIndex_ = static_cast<std::uint32_t>(config.gidIndex);
+    Status picked = PickGid(opened.context_, config.port, portAttributes.gid_tbl_len,
+                            config.gidIndex, chosenIndex, gid, error);
+    if (!picked.ok()) { return picked; }
+    opened.gidIndex_ = static_cast<std::uint32_t>(chosenIndex);
+    opened.port_ = config.port;
     std::memcpy(opened.gid_, gid.raw, sizeof(opened.gid_));
     opened.name_ = std::move(selectedName);
 
@@ -238,6 +350,8 @@ std::uint8_t VerbDevice::MtuCode() const noexcept { return mtuCode_; }
 std::uint8_t VerbDevice::MaxQpRdAtom() const noexcept { return maxQpRdAtom_; }
 
 std::uint32_t VerbDevice::GidIndex() const noexcept { return gidIndex_; }
+
+std::uint32_t VerbDevice::Port() const noexcept { return port_; }
 
 const std::uint8_t* VerbDevice::Gid() const noexcept { return gid_; }
 

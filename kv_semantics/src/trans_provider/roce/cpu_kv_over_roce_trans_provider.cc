@@ -26,6 +26,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <utility>
+#include "roce_route.h"
 
 namespace kv {
 namespace roce {
@@ -222,6 +223,11 @@ std::string CpuKvOverRoceTransProvider::Attr(const std::string& key) const
     return found == config_.attrs.end() ? std::string() : found->second;
 }
 
+bool CpuKvOverRoceTransProvider::HasAttr(const char* key) const
+{
+    return config_.attrs.find(key) != config_.attrs.end();
+}
+
 std::uint32_t CpuKvOverRoceTransProvider::ResolveTimeout(std::uint32_t timeout) const
 {
     if (timeout != 0) { return timeout; }
@@ -337,12 +343,15 @@ Status CpuKvOverRoceTransProvider::BuildVerbConfig(const std::string& localIp, V
     // The limits are the widths the verbs attributes and the protocol table give
     // these fields: 8 bits for sl/traffic class, 5 for the timeout and the RNR
     // timer, 3 for the retry counters, 8 for the queue pair atomicity.
-    if (config_.attrs.find("roce_gid_index") == config_.attrs.end()) {
-        error = "roce_gid_index is required (the provider does not choose a GID automatically)";
+    //
+    // The GID index is optional: without it the adapter and the GID are picked
+    // from the route to the store (see ResolvePeerDevice), and with it the
+    // deployment stays pinned exactly as configured.
+    if (HasAttr("roce_gid_index") &&
+        !ApplyUnsigned(config_.attrs, "roce_gid_index", config.gidIndex, 0xFFU, error)) {
         return Failure(StatusCode::INVALID_ARGUMENT, error);
     }
-    if (!ApplyUnsigned(config_.attrs, "roce_gid_index", config.gidIndex, 0xFFU, error) ||
-        !ApplyUnsigned(config_.attrs, "roce_sq_depth", config.sendDepth, 0x7FFFU, error) ||
+    if (!ApplyUnsigned(config_.attrs, "roce_sq_depth", config.sendDepth, 0x7FFFU, error) ||
         !ApplyUnsigned(config_.attrs, "roce_rq_depth", config.recvDepth, 0x7FFFU, error) ||
         !ApplyUnsigned(config_.attrs, "roce_cq_depth", config.cqDepth, 0xFFFFU, error) ||
         !ApplyUnsigned(config_.attrs, "roce_inline_threshold", config.inlineThreshold, 0x1000U,
@@ -362,13 +371,38 @@ Status CpuKvOverRoceTransProvider::BuildVerbConfig(const std::string& localIp, V
 Status CpuKvOverRoceTransProvider::OpenDevice(std::string& error)
 {
     if (device_.load(std::memory_order_acquire) != nullptr) {
-        // The device was fixed by the first thing that needed it, either this
-        // provider's own configuration or a registration it bound.
+        // The device was fixed by the first thing that needed it: this provider's
+        // own configuration, a registration it bound, or the route to the store.
         return Status::OK();
     }
+
+    // Memory has to be registered on the protection domain the queue pairs use.
+    // A provider that only registers memory has no link to learn the store from,
+    // but its configuration still carries the store address the client was built
+    // with, which is enough for the same route-and-GID choice a link makes.
+    Status ensured = EnsureIdentity(std::string(), std::string(), 0, error);
+    if (!ensured.ok()) { return ensured; }
+    if (device_.load(std::memory_order_acquire) != nullptr) { return Status::OK(); }
+
     VerbQpConfig verbConfig;
-    Status built = BuildVerbConfig(std::string(), verbConfig, error);
+    Status built = EffectiveConfig(std::string(), verbConfig, error);
     if (!built.ok()) { return built; }
+    if (verbConfig.gidIndex < 0) {
+        error =
+            "no RDMA device has been resolved yet and no other provider in this process "
+            "opened one";
+        return Failure(StatusCode::NOT_INITIALIZED, error);
+    }
+    return OpenDeviceWith(verbConfig, error);
+}
+
+Status CpuKvOverRoceTransProvider::OpenDeviceWith(const VerbQpConfig& config, std::string& error)
+{
+    // Deciding the identity, opening the device and publishing both is one step:
+    // two concurrent first connections must not end up with device_ pointing at
+    // one adapter and resolvedConfig_ at another.
+    std::lock_guard<std::mutex> identityGuard(identityMutex_);
+    if (device_.load(std::memory_order_acquire) != nullptr) { return Status::OK(); }
 
     // The GID is only known once the port has been queried, and it is part of the
     // identity: two providers on the same adapter and port but with different
@@ -377,11 +411,15 @@ Status CpuKvOverRoceTransProvider::OpenDevice(std::string& error)
     // header.  So open first and let the resolved identity decide the bucket; a
     // candidate that turns out to be a duplicate is simply closed again.
     auto candidate = std::make_unique<DeviceEntry>();
-    Status opened = VerbDevice::Open(verbConfig, candidate->device, error);
+    Status opened = VerbDevice::Open(config, candidate->device, error);
     if (!opened.ok()) { return opened; }
     candidate->name = candidate->device.Name();
-    candidate->port = verbConfig.port;
+    candidate->port = config.port;
     const DeviceKey key{candidate->name, candidate->port, candidate->device.GidIndex()};
+
+    // Remember the identity that was actually opened, which is what later calls
+    // (queue pairs, registrations, further links) have to reuse.
+    RecordIdentity(candidate->device, config.localIp);
 
     ProcessState& state = ProcessState::Instance();
     std::lock_guard<std::mutex> guard(state.deviceMutex);
@@ -392,6 +430,166 @@ Status CpuKvOverRoceTransProvider::OpenDevice(std::string& error)
     }
     device_.store(&candidate->device, std::memory_order_release);
     state.devices.emplace(key, std::move(candidate));
+    return Status::OK();
+}
+
+void CpuKvOverRoceTransProvider::RecordIdentity(const VerbDevice& device,
+                                                const std::string& localIp)
+{
+    std::lock_guard<std::mutex> guard(configMutex_);
+    if (deviceResolved_) { return; }
+    resolvedConfig_ = VerbQpConfig{};
+    resolvedConfig_.hcaName = device.Name();
+    resolvedConfig_.port = static_cast<std::uint8_t>(device.Port());
+    resolvedConfig_.gidIndex = static_cast<int>(device.GidIndex());
+    resolvedConfig_.localIp = localIp;
+    deviceResolved_ = true;
+}
+
+Status CpuKvOverRoceTransProvider::ResolvePeerDevice(const std::string& remoteIp,
+                                                     std::uint16_t port, VerbQpConfig& config,
+                                                     std::string& error) const
+{
+    if (!UseVerbsBackend()) {
+        // The simulated backend never reaches a NIC, so there is nothing to pick.
+        return Status::OK();
+    }
+    if (config.gidIndex >= 0 && !config.hcaName.empty()) {
+        // Adapter and GID were configured by hand; a pinned deployment is left
+        // exactly as it is.
+        return Status::OK();
+    }
+
+    // The route decides which local address faces the store, and the adapter
+    // carrying that address is the one whose queue pairs can reach it.
+    std::string localAddress = config.localIp;
+    if (localAddress.empty() && IsIpv4Literal(remoteIp)) {
+        std::string routed;
+        std::string routeError;
+        const Status routeStatus = ResolveRouteSourceIpv4(remoteIp, port, routed, routeError);
+        if (!routeStatus.ok()) {
+            // Without a route the link cannot reach the store whatever adapter is
+            // picked, so say that instead of falling through to an ambiguity report
+            // that blames the store address the operator has no reason to change.
+            error = "no route to the store address " + remoteIp + ": " + routeError;
+            return Failure(StatusCode::CONNECTION_ERROR, error);
+        }
+        localAddress = routed;
+    }
+
+    const std::uint32_t portFilter = HasAttr("roce_hca_port") ? config.port : 0;
+    std::vector<PeerCandidate> candidates;
+    Status listed = EnumeratePeerCandidates(config.hcaName, portFilter, candidates, error);
+    if (!listed.ok()) { return listed; }
+
+    PeerCandidate chosen;
+    Status selected = SelectPeerCandidate(candidates, config.hcaName, portFilter, config.gidIndex,
+                                          localAddress, chosen, error);
+    if (!selected.ok()) { return selected; }
+
+    config.hcaName = chosen.device;
+    config.port = static_cast<std::uint8_t>(chosen.port);
+    config.gidIndex = static_cast<int>(chosen.gidIndex);
+    if (config.localIp.empty()) { config.localIp = chosen.address; }
+    return Status::OK();
+}
+
+Status CpuKvOverRoceTransProvider::EffectiveConfig(const std::string& localIp, VerbQpConfig& config,
+                                                   std::string& error) const
+{
+    Status built = BuildVerbConfig(localIp, config, error);
+    if (!built.ok()) { return built; }
+
+    std::lock_guard<std::mutex> guard(configMutex_);
+    if (deviceResolved_) {
+        config.hcaName = resolvedConfig_.hcaName;
+        config.port = resolvedConfig_.port;
+        config.gidIndex = resolvedConfig_.gidIndex;
+        if (config.localIp.empty()) { config.localIp = resolvedConfig_.localIp; }
+        return Status::OK();
+    }
+    // A device that BindMemory adopted from a registration is enough for the queue
+    // pairs: the adapter, the port and the GID index are the identity, and all
+    // three are on the device itself.
+    const VerbDevice* open = device_.load(std::memory_order_acquire);
+    if (open != nullptr) {
+        config.hcaName = open->Name();
+        config.port = static_cast<std::uint8_t>(open->Port());
+        config.gidIndex = static_cast<int>(open->GidIndex());
+    }
+    return Status::OK();
+}
+
+Status CpuKvOverRoceTransProvider::EnsureIdentity(const std::string& peerIp,
+                                                  const std::string& localIp, std::uint16_t port,
+                                                  std::string& error)
+{
+    if (device_.load(std::memory_order_acquire) != nullptr) { return Status::OK(); }
+    if (!UseVerbsBackend()) {
+        // The simulated backend never reaches a NIC, so there is nothing to pick.
+        return Status::OK();
+    }
+
+    VerbQpConfig config;
+    const std::string matchAddress = localIp.empty() ? Attr("roce_local_ip") : localIp;
+    Status built = EffectiveConfig(matchAddress, config, error);
+    if (!built.ok()) { return built; }
+
+    // An adapter and a GID configured by hand need no route: a pinned deployment
+    // is left exactly as it is.
+    if (config.gidIndex >= 0 && !config.hcaName.empty()) { return OpenDeviceWith(config, error); }
+
+    std::vector<std::string> endpoints;
+    endpoints.reserve(config_.endpoints.size());
+    for (const NodeEndpoint& endpoint : config_.endpoints) {
+        if (!endpoint.ip.empty()) { endpoints.push_back(endpoint.ip); }
+    }
+    const std::string peer = SelectResolutionTarget(peerIp, endpoints);
+    Status resolved = ResolvePeerDevice(peer, port, config, error);
+    if (resolved.ok()) { return OpenDeviceWith(config, error); }
+
+    // The route could not decide: the store is unreachable from this host, or
+    // every candidate is ambiguous.  A registration-only provider is exactly the
+    // case where another instance in this process already connected, so adopt the
+    // device that produced the registrations it is about to bind.
+    const std::string resolveError = error;
+    Status adopted = AdoptOpenDevice(error);
+    if (adopted.ok()) { return adopted; }
+    error = resolveError + "; " + error;
+    return Failure(resolved.code, error);
+}
+
+Status CpuKvOverRoceTransProvider::AdoptOpenDevice(std::string& error)
+{
+    std::lock_guard<std::mutex> identityGuard(identityMutex_);
+    ProcessState& state = ProcessState::Instance();
+    DeviceEntry* chosen = nullptr;
+    std::string listing;
+    {
+        std::lock_guard<std::mutex> guard(state.deviceMutex);
+        for (const auto& entry : state.devices) {
+            if (!listing.empty()) { listing += ", "; }
+            listing += entry.second->name + "@" + std::to_string(entry.second->device.GidIndex());
+            if (chosen == nullptr) { chosen = entry.second.get(); }
+        }
+        if (state.devices.size() == 1U) {
+            // The entries outlive this provider, so the pointer stays valid.
+            device_.store(&chosen->device, std::memory_order_release);
+        }
+    }
+    if (state.devices.empty()) {
+        error =
+            "no RDMA device is open in this process yet, and none could be resolved from the "
+            "configured store address";
+        return Failure(StatusCode::NOT_INITIALIZED, error);
+    }
+    if (device_.load(std::memory_order_acquire) == nullptr) {
+        error = "several RDMA devices are in use (" + listing +
+                "); set roce_hca_name and roce_gid_index to pick one for this provider, or set "
+                "asu_shared_provider=1 so links and registrations share a provider";
+        return Failure(StatusCode::INVALID_ARGUMENT, error);
+    }
+    RecordIdentity(chosen->device, std::string());
     return Status::OK();
 }
 
@@ -624,7 +822,7 @@ Status CpuKvOverRoceTransProvider::CreateQueuePairs(Link& link, std::uint32_t qp
     Status opened = OpenDevice(error);
     if (!opened.ok()) { return opened; }
     VerbQpConfig verbConfig;
-    Status built = BuildVerbConfig(localIp, verbConfig, error);
+    Status built = EffectiveConfig(localIp, verbConfig, error);
     if (!built.ok()) { return built; }
     link.linkPsn = NextPsn();
     link.localQpInfo.startPsn = link.linkPsn;
@@ -682,7 +880,7 @@ Status CpuKvOverRoceTransProvider::ConnectQueuePairs(Link& link, std::string& er
 {
     if (!UseVerbsBackend()) { return Status::OK(); }
     VerbQpConfig verbConfig;
-    Status built = BuildVerbConfig(std::string(), verbConfig, error);
+    Status built = EffectiveConfig(std::string(), verbConfig, error);
     if (!built.ok()) { return built; }
     for (std::size_t index = 0; index < link.queuePairs.size(); ++index) {
         Status connected = link.queuePairs[index]->Connect(
@@ -804,14 +1002,22 @@ Status CpuKvOverRoceTransProvider::CreateConnection(
     Status timeouts = ValidateTimeoutAttrs(timeoutError);
     if (!timeouts.ok()) { return Failure(timeouts.code, timeoutError); }
 
-    // Validate the queue pair knobs before a TCP connection is opened: a bad
-    // value would otherwise only surface on the first real problem, and on the
-    // simulated backend never at all.
+    // Validate the queue pair knobs and settle the adapter, port and GID before
+    // a TCP connection is opened: a bad value would otherwise only surface on
+    // the first real problem, and on the simulated backend never at all.  The
+    // store address is what lets the route pick the adapter when none was pinned.
     {
         VerbQpConfig checked;
         std::string configError;
         Status built = BuildVerbConfig(localIp, checked, configError);
         if (!built.ok()) { return Failure(built.code, configError); }
+        if (UseVerbsBackend()) {
+            // The first thing that needs the identity settles it: a link, or the
+            // registration that came before it.  Every later call reuses it.
+            Status identity =
+                EnsureIdentity(remoteIp, localIp, static_cast<std::uint16_t>(port), configError);
+            if (!identity.ok()) { return Failure(identity.code, configError); }
+        }
     }
 
     TcpChannel channel;
@@ -1069,9 +1275,14 @@ Status CpuKvOverRoceTransProvider::BindMemory(const std::vector<BindMemoryDesc>&
             // The token of a real registration is its rkey, and an rkey is only
             // valid on the device that produced it.
             if (deviceMismatch) {
+                const VerbDevice* mine = device_.load(std::memory_order_acquire);
+                const std::string used =
+                    mine == nullptr ? std::string("no device has been opened for this provider yet")
+                                    : "this provider uses " + mine->Name() + "@" +
+                                          std::to_string(mine->GidIndex());
                 return Failure(StatusCode::UNSUPPORTED,
-                               "the covering registration belongs to another (adapter, port) "
-                               "pair");
+                               "the covering registration belongs to another adapter (" + used +
+                                   "); a token is only valid on the device that produced it");
             }
             return Failure(StatusCode::UNSUPPORTED,
                            "binding memory that this provider did not register is not supported");
@@ -1087,6 +1298,7 @@ Status CpuKvOverRoceTransProvider::BindMemory(const std::vector<BindMemoryDesc>&
 
     // Commit the adopted device only now that every descriptor passed.
     if (seeded != nullptr && device_.load(std::memory_order_acquire) == nullptr) {
+        std::lock_guard<std::mutex> identityGuard(identityMutex_);
         VerbDevice* expected = nullptr;
         if (!device_.compare_exchange_strong(expected, seeded, std::memory_order_acq_rel)) {
             if (expected != seeded) {
@@ -1094,6 +1306,9 @@ Status CpuKvOverRoceTransProvider::BindMemory(const std::vector<BindMemoryDesc>&
                                "the covering registrations belong to another (adapter, port) pair");
             }
         }
+        // Adopting the device also fixes the identity: the registrations this
+        // provider binds only produce tokens on that one adapter.
+        RecordIdentity(*seeded, std::string());
     }
 
     // The token travels through untouched, so GetMemTokenId() on the returned
