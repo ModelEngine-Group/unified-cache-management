@@ -40,6 +40,7 @@ from ucm.integration.vllm.ucm_connector import (
     UCMConnectorMetadata,
     UCMDirectConnector,
     UCMLiteConnector,
+    UCMWorkerMetadata,
     _get_store_gc_block_size,
     _get_store_io_sizes,
     _record_counter,
@@ -87,6 +88,36 @@ class HLARequestDispatchMeta(RequestDispatchMeta):
     dump_full_attn_count: int = 0
     load_group_ids: list[int] = field(default_factory=list)
     dump_group_ids: list[int] = field(default_factory=list)
+
+
+@dataclass
+class HLAWorkerMetadata(UCMWorkerMetadata):
+    """Worker metadata of stages that share one store and differ by key.
+
+    The stages dump disjoint key namespaces, so non-MLA dump success is the
+    intersection inside a stage, unioned across stages.
+    """
+
+    def aggregate(self, other: Any) -> Any:
+        assert isinstance(other, HLAWorkerMetadata)
+        assert self.is_mla == other.is_mla
+
+        self.load_failed_reqs.update(other.load_failed_reqs)
+        self.missing_reqs.update(other.missing_reqs)
+        self.missing_blocks.update(other.missing_blocks)
+        # Stage keys are disjoint, so the MLA union already spans stages.
+        if self.is_mla:
+            self.dump_succeeded_blocks.update(other.dump_succeeded_blocks)
+            return self
+        by_stage = self.dump_succeeded_by_stage
+        if not by_stage:
+            by_stage[self.pp_rank] = set(self.dump_succeeded_blocks)
+        if other.pp_rank in by_stage:
+            by_stage[other.pp_rank].intersection_update(other.dump_succeeded_blocks)
+        else:
+            by_stage[other.pp_rank] = set(other.dump_succeeded_blocks)
+        self.dump_succeeded_blocks = set().union(*by_stage.values())
+        return self
 
 
 @dataclass
@@ -2126,6 +2157,9 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                     f"(got store_pipeline={pipeline!r}, "
                     f"storage_backends={backends!r})."
                 )
+        if role == KVConnectorRole.WORKER:
+            # Dump success aggregates per stage here; see HLAWorkerMetadata.
+            self._connector_worker_meta = HLAWorkerMetadata(is_mla=self.is_mla)
         self._skip_null_vllm_blocks = True
         self._stage_hasher = None
         self._stage_hashers: dict[int, Optional[RequestHasher]] = {}

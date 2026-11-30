@@ -1613,8 +1613,7 @@ class UCMWorkerMetadata(KVConnectorWorkerMetadata):
     missing_reqs: set[str] = field(default_factory=set)
     missing_blocks: set[bytes] = field(default_factory=set)
     dump_succeeded_blocks: set[bytes] = field(default_factory=set)
-    # Per-stage dump success while aggregating: one fold cannot express
-    # "intersect inside a stage, union across stages" with a flat set.
+    # Per-stage dump success while aggregating: a flat set cannot fold per stage.
     dump_succeeded_by_stage: dict[int, set[bytes]] = field(default_factory=dict)
 
     def mark_failed(self, req_id: str) -> None:
@@ -1632,22 +1631,20 @@ class UCMWorkerMetadata(KVConnectorWorkerMetadata):
         self.load_failed_reqs.update(other.load_failed_reqs)
         self.missing_reqs.update(other.missing_reqs)
         self.missing_blocks.update(other.missing_blocks)
-        # for mla, blocks can only be dumped by 1 rank, for FAWA, the dump is distributed across ranks
-        # for non-mla, blocks should be dumped by all ranks
-        # so for mla, aggregation logic is union, for non-mla, aggregation is intersection
-        if self.is_mla:
-            self.dump_succeeded_blocks.update(other.dump_succeeded_blocks)
+        # Every PP stage reports the same keys (data is isolated by directory),
+        # so each rule below spans all stages. Stages that dump disjoint keys
+        # aggregate in their own subclass (HLAWorkerMetadata).
+        if not self.is_mla:
+            # blocks should be dumped by all ranks
+            self.dump_succeeded_blocks.intersection_update(other.dump_succeeded_blocks)
             return self
-        # That intersection is per PP stage — each stage dumps a disjoint key
-        # namespace — so the per-stage results are unioned.
+        # Each rank dumps a slice of the blocks, so a stage is the union of its
+        # ranks, while every stage holds its own layers of a block: intersect.
         by_stage = self.dump_succeeded_by_stage
         if not by_stage:
             by_stage[self.pp_rank] = set(self.dump_succeeded_blocks)
-        if other.pp_rank in by_stage:
-            by_stage[other.pp_rank].intersection_update(other.dump_succeeded_blocks)
-        else:
-            by_stage[other.pp_rank] = set(other.dump_succeeded_blocks)
-        self.dump_succeeded_blocks = set().union(*by_stage.values())
+        by_stage.setdefault(other.pp_rank, set()).update(other.dump_succeeded_blocks)
+        self.dump_succeeded_blocks = set.intersection(*by_stage.values())
         return self
 
 
@@ -2855,7 +2852,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
             return None
         self._rank_consistency.update_worker_meta(self._connector_worker_meta)
         meta = self._connector_worker_meta
-        self._connector_worker_meta = UCMWorkerMetadata(is_mla=meta.is_mla)
+        self._connector_worker_meta = type(meta)(is_mla=meta.is_mla)
         meta.pp_rank = get_pp_group().rank_in_group
         return meta
 
