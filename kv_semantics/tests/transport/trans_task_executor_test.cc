@@ -652,4 +652,34 @@ TEST_F(TransportTaskExecutorRetryTest, PackValidationFailureFinalizesTaskAndGuar
     EXPECT_EQ(sb.status.code, StatusCode::INVALID_ARGUMENT);
 }
 
+
+// 剩余时间不足以完成一次完整 attempt 时：RouteSubBatchFailure 不再启动重试，
+// 子批以原始错误直接终态——不白白对健康链路误记 errorCount。
+TEST_F(TransportTaskExecutorRetryTest, InsufficientRemainingTimeSkipsRetry)
+{
+    SetupEnvironment(2, 1, 1, 1);
+    auto task = MakeInFlightTask(1, AsuOpType::BATCH_STORE);
+    ASSERT_NE(task, nullptr);
+    auto& sb = (*task->subBatchContexts)[0];
+    auto secondChannel = connManager_->SelectConnection();
+    secondChannel->ReleaseInflight();  // DT 引用退还
+    auto secondErrorCountBefore = secondChannel->GetErrorCount();
+
+    // 把任务 deadline 压到只剩 < attemptTimeoutMs（config 里 attemptTimeoutMs=100）。
+    task->deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+
+    WriteCqe(sb, 0x716);  // CQE_IO_TIMEOUT -> LINK_FAILURE
+    executor_->Poll(task);
+
+    // 剩余 50ms < attemptTimeout 100ms -> RouteSubBatchFailure 返回 false，
+    // 子批直接终态，不挂起重试。
+    EXPECT_EQ(sb.state, TransportSubBatchState::COMPLETED);
+    EXPECT_EQ(sb.status.code, StatusCode::CQE_IO_TIMEOUT);
+    EXPECT_EQ(sb.pendingRetryCategory, RetryCategory::NONE);
+    EXPECT_FALSE(executor_->HasRetryWork(task));
+
+    // 健康链路未被误记 errorCount（重试未启动）。
+    EXPECT_EQ(secondChannel->GetErrorCount(), secondErrorCountBefore);
+}
+
 }  // namespace kv::test

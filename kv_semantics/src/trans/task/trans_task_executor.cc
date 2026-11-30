@@ -573,6 +573,19 @@ bool TransportTaskExecutor::RouteSubBatchFailure(TransportTask& task,
     // 总Deadline到期：不再启动新 attempt。
     if (now >= task.deadline) { return false; }
 
+    // 剩余时间不足以完成一次完整 attempt：不再启动注定超时的重试。
+    // ComputeAttemptDeadline 会把 attemptDeadline 压到剩余时间（短于正常
+    // attemptTimeout），启动了也等不到响应就超时——白白对健康链路误记
+    // errorCount / 误触排空，且错误码仍是合成的 CQE_IO_TIMEOUT。
+    const auto remainingMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  task.deadline - now).count();
+    if (remainingMs < static_cast<std::int64_t>(config_.retry.attemptTimeoutMs)) {
+        KV_DEBUG("TransportTaskExecutor remaining({}ms) < attemptTimeout({}ms): "
+                 "terminal, no new attempt (budget too short for a fair retry)",
+                 remainingMs, config_.retry.attemptTimeoutMs);
+        return false;
+    }
+
     switch (decision.retryAction) {
         case RetryAction::RETRY_SAME_CHANNEL: {
             // 原链 BUSY 重试 <= M 次；最终 Busy 不换链。
