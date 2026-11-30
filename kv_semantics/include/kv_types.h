@@ -62,7 +62,7 @@ private:
     std::variant<BinaryKey, std::string> value_{BinaryKey{}};
 };
 
-// KV protocol requires 512B alignment for device buffers and offsets.
+// Alignment used by callers that allocate padded device buffers.
 constexpr std::uint32_t kAlignmentBytes = 512;
 
 constexpr TaskId kInvalidTaskId = 0;
@@ -130,6 +130,9 @@ struct IoOptions {
 struct QueryResult {
     std::vector<std::uint8_t> exists;
     std::uint32_t prefixHitKeys{0};
+    // Logical bytes in input order. Read only for successful hits.
+    // Zero for an unconfigured namespace. Empty when no sizes are configured.
+    std::vector<std::size_t> valueSizes{};
 };
 
 enum class MemoryType {
@@ -260,6 +263,7 @@ struct KvClientConfig {
     bool useBatchIoForSingleKey{true};
     SharedProviderMode sharedProviderMode{SharedProviderMode::INDEPENDENT};
     std::unordered_map<std::string, std::string> attrs;
+    std::unordered_map<std::string, std::size_t> namespaceValueSizes;
 };
 
 }  // namespace kv
