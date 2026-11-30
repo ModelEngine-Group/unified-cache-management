@@ -62,7 +62,7 @@ private:
     std::variant<BinaryKey, std::string> value_{BinaryKey{}};
 };
 
-// KV protocol requires 512B alignment for device buffers and offsets.
+// Alignment used by callers that allocate padded device buffers.
 constexpr std::uint32_t kAlignmentBytes = 512;
 
 constexpr TaskId kInvalidTaskId = 0;
