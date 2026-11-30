@@ -23,6 +23,7 @@
  * */
 #include "roce_verb_qp.h"
 #include <infiniband/verbs.h>
+#include "logger.h"
 
 static_assert(static_cast<int>(kv::roce::kMemoryAccessLocalWrite) ==
                   static_cast<int>(IBV_ACCESS_LOCAL_WRITE),
@@ -553,6 +554,12 @@ std::size_t VerbQp::Poll(Completion* completions, std::size_t maxCompletions) no
         completion.result = workCompletion.status == IBV_WC_SUCCESS ? CompletionResult::Success
                                                                     : CompletionResult::Failed;
         completion.byteLength = workCompletion.byte_len;
+        if (workCompletion.status != IBV_WC_SUCCESS) {
+            KV_ERROR("VerbQp::Poll failed completion wr_id={:#x} wc_opcode={} wc_status={} ({}) vendor_err={:#x}",
+                     workCompletion.wr_id, static_cast<unsigned>(workCompletion.opcode),
+                     static_cast<unsigned>(workCompletion.status), ibv_wc_status_str(workCompletion.status),
+                     workCompletion.vendor_err);
+        }
     }
     return static_cast<std::size_t>(count);
 }

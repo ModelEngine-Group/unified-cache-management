@@ -260,6 +260,9 @@ void VerbsConnection::PollCompletion()
             const Completion& completion = completions[index];
             if (completion.type == CompletionType::Send) {
                 if (completion.result != CompletionResult::Success) {
+                    KV_ERROR("VerbsConnection::PollCompletion send completion wr_id={:#x} failed, "
+                             "marking the connection failed",
+                             completion.wrId);
                     Fail();
                     return;
                 }
@@ -268,11 +271,17 @@ void VerbsConnection::PollCompletion()
 
             const std::uint32_t slot = SlotFromReceiveWrId(completion.wrId);
             if (slot >= receiveSlots_.size()) {
+                KV_ERROR("VerbsConnection::PollCompletion receive completion wr_id={:#x} maps to "
+                         "slot {} beyond the ring size {}, marking the connection failed",
+                         completion.wrId, slot, receiveSlots_.size());
                 Fail();
                 return;
             }
             receiveSlots_[slot].posted = false;
             if (completion.result != CompletionResult::Success) {
+                KV_ERROR("VerbsConnection::PollCompletion receive completion wr_id={:#x} slot={} failed, "
+                         "marking the connection failed",
+                         completion.wrId, slot);
                 Fail();
                 return;
             }
@@ -303,20 +312,36 @@ void VerbsConnection::PollCompletion()
                                                  ? found->second.responseBytes
                                                  : kResponseHeaderBytes;
                 if (received < required) {
+                    KV_ERROR("VerbsConnection::PollCompletion answer cid={} byte_length={} is shorter "
+                             "than the required {}, marking the connection failed",
+                             cid, received, required);
                     Fail();
                     return;
                 }
                 const Status published = PublishResponse(
                     response, received, found->second.flagBuffer, found->second.responseBytes);
                 if (!published.ok()) {
+                    KV_ERROR("VerbsConnection::PollCompletion publishing the answer cid={} failed: {}, "
+                             "marking the connection failed",
+                             cid, published.message);
                     Fail();
                     return;
                 }
                 inflight_.erase(found);
+            } else if (kv::logger::isEnabledFor(kv::logger::Level::DEBUG)) {
+                const std::size_t received =
+                    std::min<std::size_t>(completion.byteLength, kResponseRecordBytes);
+                KV_DEBUG("VerbsConnection::PollCompletion dropping an unmatched receive cid={} "
+                         "cqe_status={} byte_length={} inflight={} record=[{}]",
+                         cid, cqeStatus, completion.byteLength, inflight_.size(),
+                         HexDump(response, received));
             }
 
             const Status reposted = PostReceiveSlot(slot);
             if (!reposted.ok()) {
+                KV_ERROR("VerbsConnection::PollCompletion reposting receive slot {} failed: {}, marking "
+                         "the connection failed",
+                         slot, reposted.message);
                 Fail();
                 return;
             }
