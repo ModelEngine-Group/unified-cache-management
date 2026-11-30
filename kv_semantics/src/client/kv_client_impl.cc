@@ -130,8 +130,9 @@ Status KvClientImpl::Init(const KvClientConfig& config)
     for (const auto& [namespaceName, bytes] : config.namespaceValueSizes) {
         auto [it, inserted] = valueSizesByGnsid_.emplace(HashNamespace(namespaceName), bytes);
         if (!inserted && it->second != bytes) {
-            return Status::Error(StatusCode::INVALID_ARGUMENT,
-                                 "namespace hash collision with conflicting sizes: " + namespaceName);
+            return Status::Error(
+                StatusCode::INVALID_ARGUMENT,
+                "namespace hash collision with conflicting sizes: " + namespaceName);
         }
     }
     config_ = config;
