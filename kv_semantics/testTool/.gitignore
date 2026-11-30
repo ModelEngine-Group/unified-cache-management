@@ -1,7 +1,9 @@
 build/
 build-arm/
+build-flame/
 logs/
 log/
+demo/
 .vscode/
 asu-fake-backend-store/
 gcc85-repos/

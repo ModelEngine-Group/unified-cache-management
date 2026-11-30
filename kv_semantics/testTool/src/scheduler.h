@@ -35,6 +35,7 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
+#include "metrics/metrics_manager.h"
 #include "request/request.h"
 #include "request/request_manager.h"
 #include "request/request_orc.h"
@@ -56,12 +57,10 @@ struct FlowSegment {
 };
 
 /**
- * 调度器：统一管理 kv client 与全部执行器的生命周期——
- * 初始化（kv client 建链 + 值缓冲池一次性分配注册，尺寸与内存类型来自 conf，与 input 无关；
- * 参考 kv_test 用法：region 注册仅发生在建链阶段，执行期只复用）、
- * 多 worker 并发执行任务流（numjobs 个线程共享任务流按步骤下标原子领取，每任务仅执行一次；
- * sleep 步骤为段边界，全员到齐后统一停顿——脉冲语义）、
- * 秒级周期汇总各执行器埋点指标并输出、停止时注销请求内存并关闭 client。
+ * 调度器：管理 kv client 与执行器的生命周期——初始化（建链 + 值缓冲池分配注册）、
+ * 多 worker 并发执行任务流（numjobs 线程共享任务流按原子游标领取，每任务仅执行一次；
+ * sleep 步骤为段边界，全员到齐后统一停顿——脉冲语义）、秒级周期汇总输出指标、
+ * 停止时注销请求内存并关闭 client。
  */
 class Scheduler {
 public:
@@ -70,79 +69,105 @@ public:
     ~Scheduler();
 
     /**
-     * 初始化：kv client 建链、值缓冲池分配（buffercount 块 × buffersize 字节，内存类型按
-     * buffertype：cpu 主机内存 / gpu CUDA 显存 / npu ACL NPU 内存）并完成内存注册、创建执行器
+     * 初始化：kv client 建链、值缓冲池分配（buffercount 块 × buffersize 字节，内存
+     * 类型按 buffertype）并完成内存注册；IO 执行器不在此创建，执行模式经
+     * PrepareExecutors 单独准备
      * @param config 测试配置（取 buffersize / buffercount / buffertype / deviceid）
      */
     bool initializeAndRegister(const std::string &confPath, const ConfigUtil &config,
                                std::string &err);
 
     /**
-     * 执行 input 任务流：numjobs 个 worker 线程并发执行——任务流按 sleep 步骤切段，段内任务经
-     * 原子游标领取（每任务仅执行一次），段末全员到齐后统一停顿（脉冲）再放下一段；任务组装时
-     * 从共享缓冲池领用独占块；重复执行语义，false 仅当工具链失败（err 说明首次失败）
+     * IO 执行准备：创建执行器并绑定 client 与分配器（每 worker 一个）；须在
+     * initializeAndRegister 成功后调用，只建链模式不调用
+     * @param config 测试配置（取 numjobs / startcoreid）
+     */
+    bool PrepareExecutors(const ConfigUtil &config, std::string &err);
+
+    /**
+     * 执行 input 任务流：numjobs 个 worker 线程并发执行——任务流按 sleep 步骤切段，
+     * 段内任务经原子游标领取，段末全员停顿（脉冲）再放下一段；重复执行语义，
+     * false 仅当工具链失败（err 说明首次失败）
      * @param requestManager 已解析的任务流
      * @param testmode 值生成模式（1 系统生成，2 行尾 value 字段）
-     * @param runtime 运行时长秒；>0 限时模式，跑满即停（时间到不开新圈，当前圈跑完）；
-     *               =0 圈数模式（以 loop 为准）
-     * @param loop 循环执行圈数（整个任务流重复 loop 遍），仅 runtime=0 时生效（Check 已保证 >0）
+     * @param runtime 运行时长秒；>0 限时模式，跑满即停；=0 圈数模式（以 loop 为准）
+     * @param loop 循环执行圈数，仅 runtime=0 时生效（Check 已保证 >0）
+     * @param rateLimitMb 带宽限速（MB/s）；>0 时秒级时间窗控制任务提交速率，=0 不限速
      */
     bool Run(const RequestManager &requestManager, int testmode, int runtime, int loop,
-             std::string &err);
+             int rateLimitMb, std::string &err);
 
     /** 停止指标线程、注销请求内存、释放值缓冲池、关闭 kv client 并释放执行器；可重复调用 */
     void Shutdown();
 
+    /**
+     * 启动 Prometheus 抓取端点（转发给指标管理器；渲染回调现拉聚合快照）
+     * @param port 监听端口
+     * @param err 失败时的错误描述
+     * @return false 端口占用 / 创建失败 / 平台不支持
+     */
+    bool StartMetricsExporter(int port, std::string &err);
+
+    // ---- 进程级中断（SIGINT）：信号处理器置位，任务边界感知优雅退出 ----
+
+    /** 请求中断（SIGINT 处理器调用；仅原子置标志，worker 在任务边界感知退出） */
+    static void RequestInterrupt();
+
+    /** 查询中断是否已请求 */
+    static bool IsInterrupted();
+
 private:
     /**
-     * 组装单个执行任务的数据包：任务第 i 条 entry 绑定领用块 owned[i]（条数超池的检查在领用前
-     * 由调用方完成）、值块生成经分配器写入缓冲（device 语义为 H2D）、KVBuffer 组装（region.size
-     * 为本次 IO 长度）、基准表更新与查询（加锁，多 worker 并发安全）
+     * 组装单个执行任务的数据包：entry 绑定领用块、值块经分配器写入缓冲、KVBuffer 组装
+     * （region.size 为本次 IO 长度）、基准表更新与查询（加锁）
      */
     bool buildTaskRequest(const OrcTask &task, int testmode, const std::vector<std::size_t> &owned,
                           Request &request, std::string &err);
 
     /**
-     * worker 线程主循环：绑核并命名后进入领任务循环——锁内查退出标志与当前段末，段内经原子
-     * 游标领取任务（每任务仅执行一次）并发执行，本段领完进 barrier 全员同步；持续执行语义，
-     * 单任务工具链失败记录后继续
+     * 按任务 IO 字节量申请秒级限速配额（多 worker 共享窗口预算）：窗口内提交字节达
+     * 上限后等待到下一秒窗口再发；单任务字节量超整秒预算时直接放行（否则永远凑不齐）
+     * @param bytes 本任务 IO 字节量（entry length 总和）
+     * @return false 中断放弃等待，调用方应退出
+     */
+    bool WaitForRateLimit(std::uint64_t bytes);
+
+    /**
+     * worker 线程主循环：绑核并命名后进入领任务循环——锁内查退出标志与当前段末，
+     * 段内经原子游标领取任务并发执行，本段领完进 barrier 全员同步；单任务工具链
+     * 失败记录后继续；绑核失败唤醒全员退出（fail-fast）
      */
     void WorkerLoop(int workerId, int testmode);
 
     /**
-     * 段末全员 barrier：全员到齐（本段任务全部完成）后由最后到者统一停顿（脉冲，秒数取段边界
-     * sleep 步骤）并推进段、判定圈末退出（限时跑满不开新圈、圈数跑满退出），再开闸放下一段
+     * 段末全员 barrier：全员到齐后由最后到者统一停顿（脉冲）并推进段、判定圈末退出，
+     * 再开闸放下一段
      */
     void EnterBarrier();
 
-    /** 领取 count 块独占值缓冲（owned 输出块下标；空闲不足时阻塞等待其他任务归还，调用方已保证
-     * count 不超池总量） */
-    void AcquireBuffers(std::size_t count, std::vector<std::size_t> &owned);
+    /**
+     * 领取 count 块独占值缓冲（owned 输出块下标；空闲不足时等待）
+     * @return false 中断放弃等待（块未领走，调用方应退出）
+     */
+    bool AcquireBuffers(std::size_t count, std::vector<std::size_t> &owned);
 
     /** 归还值缓冲块到空闲池并唤醒等待领用的 worker */
     void ReleaseBuffers(const std::vector<std::size_t> &owned);
 
-    /** 绑定当前线程到指定 CPU 核（Linux 平台直调；失败仅告警不绑，不影响执行） */
+    /** 置 exiting_ 并广播 barrier 等待者（中断退出路径；已置位时本调用无操作） */
+    void BroadcastExit();
+
+    /** 绑定当前线程到指定 CPU 核（Linux 平台）；失败抛异常，调用方 fail-fast */
     void BindThreadToCore(int core);
 
     /** 记录工具链失败并打错误日志（保留首次失败描述，线程安全） */
     void RecordFail(const std::string &message);
 
+    /** 进程级中断标志（静态：信号处理器在实例外置位） */
+    static std::atomic<bool> sInterrupted_;
+
     /** input 侧操作到执行侧操作的映射（GET→LOAD、PUT→STORE、EXISTS→QUERY、DELETE→DELETE） */
     static OpType MapOp(OrcOp op);
-
-    /** 指标汇总线程主循环：每秒采样全部执行器累计指标，输出窗口速率 */
-    void MetricsLoop();
-
-    /** 采集全部执行器当前指标快照 */
-    std::vector<ExecutorMetrics> SnapshotExecutors() const;
-
-    /** 输出一个汇总窗口的指标（窗口增量速率：IOPS / 流量 / TTFT / 错误率 / 未命中 / 比对不一致） */
-    void OutputMetricsWindow(const std::vector<ExecutorMetrics> &last,
-                             const std::vector<ExecutorMetrics> &current) const;
-
-    /** 输出运行结束时的指标总计（全部执行器累计值汇总） */
-    void OutputMetricsTotal() const;
 
     /** kv client 工具封装（生命周期归本类） */
     std::unique_ptr<KvClientUtil> client_;
@@ -156,8 +181,6 @@ private:
     std::size_t bufferSize_{0};
     /** 已注册内存区域凭证（与值缓冲块逐项对应，注销时使用） */
     std::vector<kv::RegisteredMemory> registered_;
-    /** put 基准表：keyLow64 → 最近一次写入块内容（get 回读比对基准；多 worker 并发访问加锁） */
-    std::unordered_map<std::uint64_t, std::vector<std::uint8_t>> keyBaseline_;
 
     // ---- 多 worker 并发执行状态（Run 期间有效，worker 全部 join 后失效） ----
     /** worker 数与起始绑核编号（conf：numjobs / startcoreid；worker i 绑 startcoreid+i） */
@@ -182,18 +205,21 @@ private:
     int runtimeSecs_{0};
     int loopLimit_{0};
     std::chrono::steady_clock::time_point startTime_{};
+    /** P99 打印间隔（秒；0 禁用，PrepareExecutors 读 conf p99_interval_s） */
+    int p99IntervalSecs_{0};
+    /** 秒级带宽限速窗口（ratelimit_mb>0 时生效）：每秒预算字节与窗口状态（rateMutex_ 保护） */
+    std::uint64_t rateLimitBytesPerSec_{0};
+    std::mutex rateMutex_;
+    std::chrono::steady_clock::time_point rateWindowStart_{};
+    std::uint64_t rateWindowUsed_{0};
     /** 共享值缓冲池空闲块下标（在飞任务独占领用，不足阻塞等待；bufferMutex_ 保护） */
     std::vector<std::size_t> freeBuffers_;
     std::mutex bufferMutex_;
     std::condition_variable bufferCv_;
-    /** put 基准表并发保护（PUT 写 / GET 读两触点加锁） */
-    std::mutex baselineMutex_;
     /** 工具链失败聚合（anyFail_ / firstErr_ 由 failMutex_ 保护；保留首次失败描述） */
     std::mutex failMutex_;
     bool anyFail_{false};
     std::string firstErr_;
-    /** 指标汇总线程 */
-    std::thread metricsThread_;
-    /** 指标线程运行标志（false 时线程退出） */
-    std::atomic<bool> metricsRunning_{false};
+    /** 指标管理器（采集器聚合、窗口/总计/分位输出与 Prometheus 端点） */
+    MetricsManager metricsManager_;
 };

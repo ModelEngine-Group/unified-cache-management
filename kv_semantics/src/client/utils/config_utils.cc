@@ -223,11 +223,16 @@ Status KvClientConfig::LoadFromFile(const std::string& configPath, KvClientConfi
             config.attrs["batch_topk_affinity.dynamic_adjust_enabled"] = value;
         } else if (key == "transport.asuIds" || key == "transport.asu_ids" || key == "asuIds" ||
                    key == "asu_ids") {
+            std::string asuIdList;
             for (const auto& asuIdText : SplitConfigValue(value, ',')) {
                 TransportConfig transportConfig;
                 transportConfig.nodeId = ParseConfigUint64(asuIdText);
+                if (!asuIdList.empty()) { asuIdList += ','; }
+                asuIdList += std::to_string(transportConfig.nodeId);
                 config.transportConfigs.emplace_back(std::move(transportConfig));
             }
+            KV_INFO("KV client config: asu_ids=[{}] -> {} transport config(s)", asuIdList,
+                    config.transportConfigs.size());
         } else {
             NodeId nodeId{0};
             std::string attrKey;
@@ -241,6 +246,10 @@ Status KvClientConfig::LoadFromFile(const std::string& configPath, KvClientConfi
 
     for (auto& transportConfig : config.transportConfigs) {
         transportConfig.timeoutMs = config.timeoutMs;
+        // The structured task deadline defaults to the client wait timeout for
+        // backward compatibility; an explicit transport.retry.task_timeout_ms
+        // (applied below) overrides it. Zero keeps the RetryConfig default.
+        if (config.timeoutMs > 0) { transportConfig.retry.taskTimeoutMs = config.timeoutMs; }
         for (const auto& field : transportFields) {
             if (ApplyTransportCompletionConfigField(transportConfig, field.first, field.second)) {
                 continue;
@@ -257,10 +266,19 @@ Status KvClientConfig::LoadFromFile(const std::string& configPath, KvClientConfi
             if (ApplyTransportDeviceConfigField(transportConfig, field.first, field.second)) {
                 continue;
             }
-            if (field.first == "maxErrorCount" || field.first == "max_error_count") {
-                transportConfig.maxErrorCount =
-                    static_cast<std::uint32_t>(ParseConfigUint64(field.second));
+            if (ApplyTransportRetryConfigField(transportConfig, field.first, field.second)) {
                 continue;
+            }
+            if (ApplyTransportRecoveryConfigField(transportConfig, field.first, field.second)) {
+                continue;
+            }
+            if (ApplyTransportConnectionConfigField(transportConfig, field.first,
+                                                    field.second)) {                continue;
+            }
+            if (field.first == "maxErrorCount" || field.first == "max_error_count") {
+                const auto parsed = static_cast<std::uint32_t>(ParseConfigUint64(field.second));
+                transportConfig.maxErrorCount = parsed;
+                transportConfig.connection.maxErrorCount = parsed;                continue;
             }
             if (field.first == "maxInflightTasks" || field.first == "max_inflight_tasks") {
                 transportConfig.maxInflightTasks =
@@ -271,7 +289,13 @@ Status KvClientConfig::LoadFromFile(const std::string& configPath, KvClientConfi
         }
 
         auto iter = asuInfos.find(transportConfig.nodeId);
-        if (iter == asuInfos.end()) { continue; }
+        if (iter == asuInfos.end()) {
+            KV_WARN(
+                "asu_info.{} not configured for asu_id {} (from asu_ids); "
+                "transport for this node will have no endpoints",
+                transportConfig.nodeId, transportConfig.nodeId);
+            continue;
+        }
         ApplyAsuInfoToTransportConfig(iter->second, transportConfig);
     }
     return Status::OK();

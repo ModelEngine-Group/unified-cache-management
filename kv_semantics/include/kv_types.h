@@ -196,7 +196,50 @@ enum class Protocol {
     TCP = 2,
 };
 
-enum class TransProviderType { AICPU, FAKE, AIV, CPU, HCCP_KV_OVER_ROCE, UNSUPPORTED };
+enum class TransProviderType { AICPU, FAKE, AIV, CPU, HCCP_KV_OVER_ROCE, UNSUPPORTED, CPU_ROCE };
+
+// Channel selection policy used by the connection manager.
+enum class SelectionPolicy : std::uint8_t {
+    ROUND_ROBIN = 0,
+    LEAST_LOADED = 1,
+};
+
+// Endpoint-level connection recovery knobs shared by Init and runtime
+// recovery. Each round tries 1+K connection attempts with connectTimeoutMs;
+// failures double the backoff capped at recoverMaxBackoffMs and a successful
+// round resets the backoff to the initial value.
+struct RecoveryConfig {
+    std::uint32_t connectTimeoutMs{5000};
+    std::uint32_t connectRetryPerRound{2};  // K, valid range 0..16
+    std::uint32_t recoverInitialBackoffMs{100};
+    std::uint32_t recoverMaxBackoffMs{5000};
+    std::uint32_t recoverCheckIntervalMs{100};
+    Status Validate() const;
+};
+
+// Connection state machine knobs. X=1 means a single consecutive link failure
+// drains the channel; a valid response resets the consecutive failure count.
+struct ConnectionConfig {
+    SelectionPolicy selectionPolicy{SelectionPolicy::ROUND_ROBIN};
+    std::uint32_t maxErrorCount{1};  // X >= 1, consecutive failure threshold
+    Status Validate() const;
+};
+
+// Per-attempt retry routing knobs. busyRetryCount (M) bounds same-channel busy
+// retries and failoverRetryCount (N) bounds link-failure failovers. The k-th
+// busy backoff is min(busyRetryBackoffMaxMs, busyRetryBackoffBaseMs * 2^(k-1));
+// failover and ENTRY_RETRY_ADVISED retries switch channels immediately without
+// backoff and without jitter.
+struct RetryConfig {
+    std::uint32_t busyRetryCount{2};  // M, valid range 0..16
+    std::uint32_t busyRetryBackoffBaseMs{1};
+    std::uint32_t busyRetryBackoffMaxMs{100};
+    std::uint32_t failoverRetryCount{2};  // N, valid range 0..16
+    std::uint64_t taskTimeoutMs{100};     // > 0, task total deadline
+    std::uint32_t attemptTimeoutMs{100};  // > 0, per-attempt deadline is
+                                          // min(attemptTimeoutMs, remaining)
+    Status Validate() const;
+};
 
 struct NodeEndpoint {
     std::string ip;
@@ -232,6 +275,11 @@ struct TransportConfig {
     std::uint32_t maxErrorCount{2};
     std::size_t completionPollSpinLimit{16};
 
+    // Connection reliability configuration sections (validated at Init;
+    // illegal values return INVALID_ARGUMENT instead of silent fallback).
+    RecoveryConfig recovery;
+    ConnectionConfig connection;
+    RetryConfig retry;
     bool enableDeviceDirect{true};
     bool enableHostFallback{false};
     bool preconnect{true};

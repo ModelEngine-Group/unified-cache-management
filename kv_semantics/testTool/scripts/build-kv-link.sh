@@ -199,7 +199,7 @@ if [ "${MODE}" = "cpu" ]; then
         -DRUNTIME_ENVIRONMENT=simu -DCMAKE_BUILD_TYPE=${BUILD_TYPE} \
         -DBUILD_KV_CLIENT_PROVIDER_ROCE=ON -DBUILD_KV_CLIENT_PROVIDER_FAKE=ON \
         -DBUILD_KV_CLIENT_PROVIDER_HCCP_KV_OVER_ROCE=OFF
-    cmake --build "${KV_SEMANTICS_ROOT}/build-kv" --target kv_client -j "$(nproc)"
+    cmake --build "${KV_SEMANTICS_ROOT}/build-kv" --target kv_client -j6
 else
     echo "===== [1/2] 构建 kv client（HCCP KV-over-RoCE + RoCE + FAKE 三 provider：RUNTIME_ENVIRONMENT=ascend，BUILD_KV_CLIENT_PROVIDER_HCCP_KV_OVER_ROCE=ON，BUILD_KV_CLIENT_PROVIDER_ROCE=ON，BUILD_KV_CLIENT_PROVIDER_FAKE=ON，build-type=${BUILD_TYPE}）====="
     cmake -S "${KV_SEMANTICS_ROOT}" -B "${KV_SEMANTICS_ROOT}/build-kv" \
@@ -207,7 +207,7 @@ else
         -DBUILD_KV_CLIENT_PROVIDER_HCCP_KV_OVER_ROCE=ON \
         -DBUILD_KV_CLIENT_PROVIDER_ROCE=ON -DBUILD_KV_CLIENT_PROVIDER_FAKE=ON \
         -DKV_CLIENT_CANN_ROOT="${ASCEND_HOME_PATH}"
-    cmake --build "${KV_SEMANTICS_ROOT}/build-kv" --target kv_client -j "$(nproc)"
+    cmake --build "${KV_SEMANTICS_ROOT}/build-kv" --target kv_client -j6
 fi
 
 # ---- 步骤 2/2：构建 testTool（链接 build-kv 预构建产物；首次配置需联网拉取 fmt/spdlog）。
@@ -219,12 +219,12 @@ if [ "${MODE}" = "cpu" ]; then
     echo "===== [2/2] 构建 testTool（build-type=${BUILD_TYPE}）====="
     cmake -S "${TESTTOOL_ROOT}" -B "${TESTTOOL_ROOT}/build" -DCMAKE_BUILD_TYPE=${BUILD_TYPE} \
         -DTESTTOOL_ENABLE_ASCEND=OFF
-    cmake --build "${TESTTOOL_ROOT}/build" -j "$(nproc)"
+    cmake --build "${TESTTOOL_ROOT}/build" -j6
 else
     echo "===== [2/2] 构建 testTool（TESTTOOL_ENABLE_ASCEND：真 NPU 内存分配，build-type=${BUILD_TYPE}）====="
     cmake -S "${TESTTOOL_ROOT}" -B "${TESTTOOL_ROOT}/build" -DCMAKE_BUILD_TYPE=${BUILD_TYPE} \
         -DTESTTOOL_ENABLE_ASCEND=ON -DTESTTOOL_ASCEND_ROOT="${ASCEND_HOME_PATH}"
-    cmake --build "${TESTTOOL_ROOT}/build" -j "$(nproc)"
+    cmake --build "${TESTTOOL_ROOT}/build" -j6
 fi
 
 # ---- 结果提示：产物路径与下一步运行引导 ----
@@ -234,7 +234,7 @@ echo "testTool    ：${TESTTOOL_ROOT}/build/testTool"
 echo
 if [ "${MODE}" = "cpu" ]; then
     echo "下一步（CPU 建链断链验证；FAKE 模拟与 RoCE 真链路均已编入，conf 改 provider_type 即切换）："
-    echo "  1. 复制 conf/kv_client.conf 与 conf/kv_client_view.conf 为副本：transport.provider_type 改 CPU；"
+    echo "  1. 复制 conf/kv_client.conf 为副本：transport.provider_type 改 CPU（建链端点即副本 asu_info.N，无需独立 view 文件）；"
     echo "     RoCE 旋钮键名 transport.roce_*（模板段已内置，取消注释按环境改值即可，"
     echo "     必填 roce_gid_index；对端 KV store 侧同名键前缀为 asu_roce_*），"
     echo "     参考 ${KV_SEMANTICS_ROOT}/docs/guide/roce-provider.md；对端 KV store 需先就绪"
