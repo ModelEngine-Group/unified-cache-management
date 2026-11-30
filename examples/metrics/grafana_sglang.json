@@ -128,6 +128,72 @@
         "hide": 0,
         "skipUrlSync": false,
         "regex": ""
+      },
+      {
+        "name": "dp_rank",
+        "label": "dp_rank",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${DS_PROMETHEUS}"
+        },
+        "query": {
+          "query": "label_values({__name__=~\"(sglang|ucm):linker_.*\",job=~\"$job\",instance=~\"$instance\"}, dp_rank)",
+          "refId": "StandardVariableQuery"
+        },
+        "definition": "label_values({__name__=~\"(sglang|ucm):linker_.*\",job=~\"$job\",instance=~\"$instance\"}, dp_rank)",
+        "refresh": 2,
+        "includeAll": true,
+        "allValue": ".*",
+        "multi": true,
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        }
+      },
+      {
+        "name": "pp_rank",
+        "label": "pp_rank",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${DS_PROMETHEUS}"
+        },
+        "query": {
+          "query": "label_values({__name__=~\"(sglang|ucm):linker_.*\",job=~\"$job\",instance=~\"$instance\"}, pp_rank)",
+          "refId": "StandardVariableQuery"
+        },
+        "definition": "label_values({__name__=~\"(sglang|ucm):linker_.*\",job=~\"$job\",instance=~\"$instance\"}, pp_rank)",
+        "refresh": 2,
+        "includeAll": true,
+        "allValue": ".*",
+        "multi": true,
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        }
+      },
+      {
+        "name": "tp_rank",
+        "label": "tp_rank",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${DS_PROMETHEUS}"
+        },
+        "query": {
+          "query": "label_values({__name__=~\"(sglang|ucm):linker_.*\",job=~\"$job\",instance=~\"$instance\"}, tp_rank)",
+          "refId": "StandardVariableQuery"
+        },
+        "definition": "label_values({__name__=~\"(sglang|ucm):linker_.*\",job=~\"$job\",instance=~\"$instance\"}, tp_rank)",
+        "refresh": 2,
+        "includeAll": true,
+        "allValue": ".*",
+        "multi": true,
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        }
       }
     ]
   },
@@ -908,8 +974,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sglang:linker_prefetch_waiting_requests{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}",
-          "legendFormat": "Waiting for Linker Prefetch tp={{tp_rank}} dp={{dp_rank}} pp={{pp_rank}}",
+          "expr": "sglang:linker_prefetch_waiting_requests{job=~\"$job\",instance=~\"$instance\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}",
+          "legendFormat": "Waiting for Linker Prefetch tp={{tp_rank}} dp={{dp_rank}} pp={{pp_rank}} {{instance}}",
           "range": true,
           "refId": "C"
         }

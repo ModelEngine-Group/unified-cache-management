@@ -19,7 +19,7 @@ logger = logging.getLogger(__name__)
 _active_metrics_logger = None
 
 
-def create_metrics_logger(*, enabled, model_name, ranks, launch_config):
+def create_metrics_logger(*, enabled, model_name, ranks, launch_config, rank_labels=None):
     """Register once per worker, before Store construction, using SGLang's dir."""
     global _active_metrics_logger
     if not enabled:
@@ -72,7 +72,9 @@ def create_metrics_logger(*, enabled, model_name, ranks, launch_config):
         f"{name}{ranks.get(name + '_rank', 0)}"
         for name in ("dp", "tp", "pp", "attn_cp")
     )
-    metrics_logger = PrometheusStatsLogger(model_name or "", worker_id, config=config)
+    metrics_logger = PrometheusStatsLogger(
+        model_name or "", worker_id, config=config, rank_labels=rank_labels
+    )
     _active_metrics_logger = metrics_logger
     return metrics_logger
 

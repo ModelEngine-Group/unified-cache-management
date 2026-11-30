@@ -242,6 +242,8 @@ class UcmDirectLinker(UnifiedCacheLinker):
         for key in ("enable_metrics", "metrics_config_path"):
             if key in (extra_config or {}):
                 launch_config[key] = extra_config[key]
+        parallel = get_parallel()
+        dp_attention = getattr(parallel, "enable_dp_attention", False)
         self._metrics_logger = create_metrics_logger(
             enabled=getattr(params, "enable_metrics", False),
             model_name=getattr(get_model(), "model_path", ""),
@@ -254,6 +256,11 @@ class UcmDirectLinker(UnifiedCacheLinker):
                 "tp_rank": self._tp_rank,
                 "pp_rank": params.pp_rank,
                 "attn_cp_rank": params.attn_cp_rank,
+            },
+            rank_labels={
+                "dp_rank": parallel.attn_dp_rank if dp_attention else 0,
+                "tp_rank": parallel.attn_tp_rank if dp_attention else parallel.tp_rank,
+                "pp_rank": parallel.pp_rank,
             },
             launch_config=launch_config,
         )
