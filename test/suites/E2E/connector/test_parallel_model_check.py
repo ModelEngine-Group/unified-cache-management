@@ -239,6 +239,94 @@ PARALLEL_CASES = [
         1,
         ["--block-size", "1536", "--no-use-layerwise"],
     ),
+    # ---- Layerwise parity: whole-block async for every PP=1 layerwise case --
+    # PP>1 whole-block async is a known product gap (async must support PP>1).
+    # Until support lands, those topologies are pinned as expected-reject cases
+    # in V1_REJECT_CASES instead of being left as silent gaps.
+    (
+        "glm53-pcp2-tp2-async",
+        "glm-5.3",
+        2,
+        1,
+        2,
+        1,
+        ["--block-size", "128", "--no-use-layerwise"],
+    ),
+    (
+        "glm53-dcp2-tp2-async",
+        "glm-5.3",
+        2,
+        1,
+        1,
+        2,
+        [
+            "--block-size",
+            "128",
+            "--cp-kv-cache-interleave-size",
+            "128",
+            "--no-use-layerwise",
+        ],
+    ),
+    (
+        "minimax-m3-tp2-async",
+        "minimax-m3",
+        2,
+        1,
+        1,
+        1,
+        ["--block-size", "128", "--no-use-layerwise"],
+    ),
+    (
+        "minimax-m3-dcp2-tp8-async",
+        "minimax-m3",
+        8,
+        1,
+        1,
+        2,
+        [
+            "--block-size",
+            "128",
+            "--cp-kv-cache-interleave-size",
+            "128",
+            "--no-use-layerwise",
+        ],
+    ),
+    (
+        "glm53-flash-tp8-pcp2-async",
+        "glm-5.3-flash",
+        8,
+        1,
+        2,
+        1,
+        ["--block-size", "128", "--no-use-layerwise"],
+    ),
+    (
+        "kimi-k3-tp8-async",
+        "kimi-k3",
+        8,
+        1,
+        1,
+        1,
+        ["--block-size", "128", "--no-use-layerwise"],
+    ),
+    (
+        "kimi-k3-tp8-pcp2-async",
+        "kimi-k3",
+        8,
+        1,
+        2,
+        1,
+        ["--block-size", "128", "--no-use-layerwise"],
+    ),
+    (
+        "qwen27b-tp2-pcp2-async",
+        "qwen3.8-27b",
+        2,
+        1,
+        2,
+        1,
+        ["--block-size", "128", "--no-use-layerwise"],
+    ),
 ]
 
 V1_PARTIAL_MISS_CASES = {
@@ -254,6 +342,14 @@ V1_LOAD_DELAY_CASES = {
     "qwen27b-tp2-async": 4,
     "glm53-flash-tp8-async": 4,
     "qwen-fn-tp4-async": 4,
+    "glm53-pcp2-tp2-async": 4,
+    "glm53-dcp2-tp2-async": 4,
+    "minimax-m3-tp2-async": 4,
+    "minimax-m3-dcp2-tp8-async": 4,
+    "glm53-flash-tp8-pcp2-async": 4,
+    "kimi-k3-tp8-async": 4,
+    "kimi-k3-tp8-pcp2-async": 4,
+    "qwen27b-tp2-pcp2-async": 4,
 }
 
 # Startup-rejection cases verifying unsupported v1 parallel configs fail fast
@@ -283,6 +379,25 @@ V1_REJECT_CASES = [
         [],
         "PP=DCP=1|Pipeline parallelism",
     ),
+    # Known product gap: whole-block async must support PP>1. Today the outer
+    # UCM connector rejects PP>1 without layerwise before selecting the direct
+    # or CP child, so every PP topology (including PP+CP and MultiConnector)
+    # reports the direct-connector message. These cases pin the current
+    # rejection so a silent behavior change is visible; convert them to
+    # roundtrip cases (drop `-reject` and the error regex) once PP>1 async
+    # support lands.
+    ("glm53-pp2-tp2-async-reject", "glm-5.3", 2, 2, 1, 1,
+     ["--block-size", "128", "--no-use-layerwise"],
+     "Pipeline parallelism is not supported"),
+    ("glm53-pp2-pcp2-dcp2-tp2-async-reject", "glm-5.3", 2, 2, 2, 2,
+     ["--block-size", "128", "--cp-kv-cache-interleave-size", "128", "--no-use-layerwise"],
+     "Pipeline parallelism is not supported"),
+    ("glm53-pp2-tp2-multi-pd-first-async-reject", "glm-5.3", 2, 2, 1, 1,
+     ["--block-size", "128", "--multi-connector", "pd-first", "--no-use-layerwise"],
+     "Pipeline parallelism is not supported|use_layerwise=True"),
+    ("minimax-m3-pp2-tp2-async-reject", "minimax-m3", 2, 2, 1, 1,
+     ["--block-size", "128", "--no-use-layerwise"],
+     "Pipeline parallelism is not supported"),
 ]
 
 
