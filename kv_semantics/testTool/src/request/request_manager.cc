@@ -23,9 +23,11 @@
  * */
 
 #include "request/request_manager.h"
+#include <algorithm>
 #include <cerrno>
 #include <cstdint>
 #include <cstdlib>
+#include <random>
 #include <string>
 #include <vector>
 #include "kv_types.h"
@@ -283,6 +285,7 @@ bool RequestManager::Load(const std::string &inputPath, std::string &err)
 
     steps_.clear();
     inBatch_ = false;
+    batchGenerated_ = false;
     batchTask_ = OrcTask{};
 
     for (std::size_t lineNo = 1; lineNo <= lines.size(); ++lineNo) {
@@ -319,6 +322,12 @@ bool RequestManager::HandleBatchBody(std::size_t lineNo, const std::string &line
         CloseBatch(lineNo);
         return true;
     }
+    // 生成式批的 key 已由头行参数生成，批内不允许手工 entry 行
+    if (batchGenerated_) {
+        err = LineErr(lineNo, "generated batch takes no entry lines (keys come from the header)",
+                      line);
+        return false;
+    }
     RequestOrc entry;
     if (!ParseBatchEntry(batchTask_.op, tokens, line, entry)) {
         err = LineErr(lineNo, "invalid batch entry", line);
@@ -340,6 +349,7 @@ void RequestManager::CloseBatch(std::size_t lineNo)
         steps_.emplace_back(std::move(batchTask_));
     }
     batchTask_ = OrcTask{};
+    batchGenerated_ = false;
     inBatch_ = false;
 }
 
@@ -374,6 +384,12 @@ bool RequestManager::HandleTopLevel(std::size_t lineNo, const std::string &line,
 bool RequestManager::BeginBatch(OrcOp op, const std::vector<std::string> &fields,
                                 std::size_t lineNo, const std::string &line, std::string &err)
 {
+    // 生成式批特征：字段含 num= 或 key_random_id= 键（手工批头仅 ns 形态，二者无交集）
+    const bool generated = std::any_of(fields.begin() + 1, fields.end(), [](const std::string &f) {
+        return f.rfind("num=", 0) == 0 || f.rfind("key_random_id=", 0) == 0;
+    });
+    if (generated) { return BeginGeneratedBatch(op, fields, lineNo, line, err); }
+
     std::string ns;
     if (!ParseBatchHeader(fields, ns)) {
         err = LineErr(lineNo,
@@ -385,6 +401,113 @@ bool RequestManager::BeginBatch(OrcOp op, const std::vector<std::string> &fields
     batchTask_ = OrcTask{};
     batchTask_.op = op;
     batchTask_.ns = ns;
+    batchGenerated_ = false;
+    inBatch_ = true;
+    return true;
+}
+
+bool RequestManager::BeginGeneratedBatch(OrcOp op, const std::vector<std::string> &fields,
+                                         std::size_t lineNo, const std::string &line,
+                                         std::string &err)
+{
+    std::string ns;
+    std::uint64_t num = 0;
+    std::uint32_t offset = 0;
+    std::uint32_t length = 0;
+    std::uint64_t randomId = 0;
+    bool hasNs = false;
+    bool hasNum = false;
+    bool hasOffset = false;
+    bool hasLength = false;
+    bool hasRandomId = false;
+    for (const std::string &field : fields) {
+        if (field == "batch") { continue; }
+        const auto reportKey = [&](const char *what) {
+            err = LineErr(lineNo, std::string(what) + " (field: " + field + ")", line);
+        };
+        if (field.rfind("ns=", 0) == 0) {
+            ns = field.substr(3);
+            if (ns.empty() || hasNs) {
+                reportKey("invalid or duplicate ns in generated batch");
+                return false;
+            }
+            hasNs = true;
+        } else if (field.rfind("num=", 0) == 0) {
+            if (hasNum || !ParseUint64(field.substr(4), num) || num == 0) {
+                reportKey("invalid or duplicate num in generated batch (expect >= 1)");
+                return false;
+            }
+            hasNum = true;
+        } else if (field.rfind("offset=", 0) == 0) {
+            if (hasOffset || !ParseUint32(field.substr(7), offset)) {
+                reportKey("invalid or duplicate offset in generated batch");
+                return false;
+            }
+            hasOffset = true;
+        } else if (field.rfind("length=", 0) == 0) {
+            if (hasLength || !ParseUint32(field.substr(7), length)) {
+                reportKey("invalid or duplicate length in generated batch");
+                return false;
+            }
+            hasLength = true;
+        } else if (field.rfind("key_random_id=", 0) == 0) {
+            if (hasRandomId || !ParseUint64(field.substr(14), randomId)) {
+                reportKey("invalid or duplicate key_random_id in generated batch");
+                return false;
+            }
+            hasRandomId = true;
+        } else {
+            reportKey("unknown key in generated batch");
+            return false;
+        }
+    }
+
+    // 必填与禁填检查：ns/num/key_random_id 全操作必填；offset/length 仅 get/put
+    const bool dataOp = !IsKeyOnlyOp(op);
+    const bool formatOk = hasNs && hasNum && hasRandomId &&
+                          (dataOp ? (hasOffset && hasLength) : (!hasOffset && !hasLength));
+    if (!formatOk) {
+        err = LineErr(lineNo,
+                      dataOp ? "invalid generated batch header (expect: op batch ns=<name> num=<N> "
+                               "offset=<o> length=<l> key_random_id=<seed>, all keys required)"
+                             : "invalid generated batch header (expect: op batch ns=<name> num=<N> "
+                               "key_random_id=<seed>, exist/delete takes no offset/length)",
+                      line);
+        return false;
+    }
+
+    // offset/length 过协议约束前置校验（与单条 entry 同规则；key 由生成保证非 0）
+    RequestOrc probe;
+    probe.op = op;
+    probe.offset = offset;
+    probe.length = length;
+    probe.keyLow64 = 1;
+    std::string reason;
+    if (!ValidateEntry(op, probe, reason)) {
+        err = LineErr(lineNo, "violates kv protocol constraint (" + reason + ")", line);
+        return false;
+    }
+
+    // key 生成：seed 初始化 mt19937_64 连续取值（同 seed 同序列、跨平台结果一致、天然非连续）
+    batchTask_ = OrcTask{};
+    batchTask_.op = op;
+    batchTask_.ns = ns;
+    batchTask_.entries.reserve(static_cast<std::size_t>(num));
+    std::mt19937_64 gen(randomId);
+    for (std::uint64_t i = 0; i < num; ++i) {
+        RequestOrc entry;
+        entry.op = op;
+        entry.ns = ns;
+        entry.offset = offset;
+        entry.length = length;
+        std::uint64_t key = gen();
+        while (key == 0) { key = gen(); }  // 低 64 位非全 0（协议约束）
+        entry.keyLow64 = key;
+        entry.keyHigh16 = 0;
+        entry.rawKey = std::to_string(key);
+        batchTask_.entries.emplace_back(entry);
+    }
+    batchGenerated_ = true;
     inBatch_ = true;
     return true;
 }
