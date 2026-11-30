@@ -80,7 +80,8 @@ class LoadQ {
         double enqueueTp{0};
     };
 
-    alignas(64) std::atomic_bool stop_{false};
+    alignas(64) std::atomic_bool stopDispatch_{false};
+    alignas(64) std::atomic_bool stopTransfer_{false};
     TaskIdSet* failureSet_{nullptr};
     BufferT* buffer_{nullptr};
     StoreV1* backend_{nullptr};
@@ -148,9 +149,10 @@ public:
     }
     void Close()
     {
-        if (stop_.exchange(true)) { return; }
+        if (stopDispatch_.exchange(true)) { return; }
         if (dispatcher_.joinable()) { dispatcher_.join(); }
         DrainWaiting();
+        stopTransfer_.store(true, std::memory_order_release);
         if (transfer_.joinable()) { transfer_.join(); }
         DrainRunning();
     }
@@ -163,7 +165,7 @@ private:
             UC_WARN("Failed({}) to set load dispatch thread name.", nameStatus);
         }
         BindCpuAffinity();
-        waiting_.ConsumerLoop(stop_, &LoadQ::DispatchOneTask, this);
+        waiting_.ConsumerLoop(stopDispatch_, &LoadQ::DispatchOneTask, this);
     }
     void DispatchOneTask(TaskPair&& pair)
     {
@@ -320,7 +322,14 @@ private:
         started.set_value(s);
         if (s.Failure()) [[unlikely]] { return; }
         BindCpuAffinity();
-        running_.ConsumerLoop(stop_, &LoadQ::TransferOneTask, this, stream);
+        running_.ConsumerLoop(stopTransfer_, &LoadQ::TransferOneTask, this, stream);
+        (void)stopTransfer_.load(std::memory_order_acquire);
+        ShardTask remaining;
+        while (running_.TryPop(remaining)) {
+            failureSet_->Insert(remaining.task->id);
+            TransferOneTask(stream, std::move(remaining));
+        }
+        ReleaseHolder(stream);
     }
     Status ValidateTokenFilter(const TaskPtr& task) const
     {

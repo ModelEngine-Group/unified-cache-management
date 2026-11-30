@@ -29,6 +29,7 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <future>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <map>
@@ -1257,6 +1258,61 @@ TEST_F(UCCache2LoadQueueTest, LoadMidTaskBufferGetTimeoutSyncsAndReleasesHolder)
     EXPECT_TRUE(AwaitTrue([this] { return buffer_.LiveHandles() == 0; }));
     auto stats = UC::Metrics::GetAllStatsAndClear();
     EXPECT_EQ(std::get<0>(stats).at("cache_load_failed_shards_total"), 2);
+}
+
+TEST_F(UCCache2LoadQueueTest, CloseCompletesWhenRunningQueueFullAndMidTaskBufferGetTimesOut)
+{
+    TestedQueue loadQ;
+    auto config = config_;
+    config.runningQueueDepth = 2;
+    config.timeoutMs = 2000;
+    ASSERT_TRUE(loadQ.Setup(config, &failureSet_, &buffer_).Success());
+
+    const auto blockBlocker = TypesHelper::MakeBlockIdRandomly();
+    const auto blockA = TypesHelper::MakeBlockIdRandomly();
+    const auto blockB = TypesHelper::MakeBlockIdRandomly();
+    buffer_.SetExisting(blockA, SlotState::Ready);
+    UC::Latch blockerInWait;
+    UC::Latch allowBlockerFinish;
+    blockerInWait.Up();
+    allowBlockerFinish.Up();
+
+    EXPECT_CALL(backend_, Load).WillOnce(testing::Invoke([](UC::Detail::TaskDesc) {
+        return UC::Expected<UC::Detail::TaskHandle>(NextBackendHandle());
+    }));
+    EXPECT_CALL(backend_, Wait).WillOnce(testing::Invoke([&](UC::Detail::TaskHandle) {
+        blockerInWait.Done();
+        EXPECT_TRUE(allowBlockerFinish.WaitFor(kWaitMs));
+        return UC::Status::OK();
+    }));
+    buffer_.onGet = [&](const FakeBuffer::GetCall& call) {
+        if (call.block == blockB) { return UC::Status::Timeout(); }
+        return UC::Status::OK();
+    };
+
+    auto blockerTask = std::make_shared<Task>(Task::Type::LOAD, MakeDesc(blockBlocker));
+    auto blockerWaiter = std::make_shared<UC::Latch>();
+    loadQ.Submit(blockerTask, blockerWaiter);
+    ASSERT_TRUE(blockerInWait.WaitFor(kWaitMs));
+
+    UC::Detail::TaskDesc desc;
+    desc.push_back({blockA, 0, {reinterpret_cast<void*>(0x1000)}});
+    desc.push_back({blockB, 0, {reinterpret_cast<void*>(0x2000)}});
+    auto task = std::make_shared<Task>(Task::Type::LOAD, std::move(desc));
+    auto waiter = std::make_shared<UC::Latch>();
+    loadQ.Submit(task, waiter);
+    ASSERT_TRUE(AwaitTrue([this, &task] { return failureSet_.Contains(task->id); }));
+
+    auto closeDone = std::async(std::launch::async, [&loadQ] { loadQ.Close(); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    allowBlockerFinish.Done();
+
+    ASSERT_EQ(closeDone.wait_for(std::chrono::milliseconds(kWaitMs)), std::future_status::ready);
+    ASSERT_TRUE(blockerWaiter->WaitFor(kWaitMs));
+    ASSERT_TRUE(waiter->WaitFor(kWaitMs));
+    EXPECT_TRUE(failureSet_.Contains(task->id));
+    EXPECT_EQ(task->FailureStatus(), UC::Status::Timeout());
+    EXPECT_TRUE(AwaitTrue([this] { return buffer_.LiveHandles() == 0; }));
 }
 
 }  // namespace
