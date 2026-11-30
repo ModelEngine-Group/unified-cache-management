@@ -2243,14 +2243,24 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         hotness-refresh hashers: the TP rank shards plus, under PP, every
         other stage's tp0 hash with the rank shards chained after it
         exactly as the workers compute their keys.
+
+        The PP suffix also names the layers of the stage, as vLLM's
+        ``get_pp_indices`` splits them, so a re-partition cannot read the KV
+        of layers the stage no longer holds.
         """
         from ucm.integration.vllm.ucm_connector import build_kv_hash_meta
+
+        def stage_suffix(pp_rank: int) -> str:
+            from vllm.distributed.utils import get_pp_indices
+
+            num_layers = vllm_config.model_config.hf_text_config.num_hidden_layers
+            start, end = get_pp_indices(num_layers, pp_rank, self.pp_size)
+            return f":pp={pp_rank}/{self.pp_size}:l{start}-{end - start}"
 
         if self._role == KVConnectorRole.WORKER:
             if self._is_pp and self.pp_rank != 0:
                 self._stage_hasher = RequestHasher(
-                    build_kv_hash_meta(vllm_config, 0)
-                    + f":pp={self.pp_rank}/{self.pp_size}"
+                    build_kv_hash_meta(vllm_config, 0) + stage_suffix(self.pp_rank)
                 )
             return
 
@@ -2263,7 +2273,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             return
 
         self.request_hasher = RequestHasher(
-            self.request_hasher.meta_bytes.decode() + f":pp=0/{self.pp_size}"
+            self.request_hasher.meta_bytes.decode() + stage_suffix(0)
         )
         self._seed = self.request_hasher.seed
         self._stage_hashers = {
@@ -2271,7 +2281,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 None
                 if pp_rank == 0
                 else RequestHasher(
-                    build_kv_hash_meta(vllm_config, 0) + f":pp={pp_rank}/{self.pp_size}"
+                    build_kv_hash_meta(vllm_config, 0) + stage_suffix(pp_rank)
                 )
             )
             for pp_rank in range(self.pp_size)
