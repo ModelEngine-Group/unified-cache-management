@@ -26,6 +26,7 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.request import RequestStatus
 
+from ucm.integration.vllm.cache_config import configure_cache_capacity
 from ucm.integration.vllm.device import create_device
 from ucm.integration.vllm.request_hasher import RequestHasher
 from ucm.integration.vllm.ucm_connector import (
@@ -3129,12 +3130,15 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         config = copy.deepcopy(self.connector_configs[0]["ucm_connector_config"])
         config.setdefault("share_buffer_enable", self.is_mla)
         config["local_rank_size"] = self._get_world_size()
+        config["unique_id"] = f"{self.unique_id}{unique_id_suffix}"
         self._configure_numa_placement(config)
-        self._set_default_shm_buffer_capacity(config)
+        if self._role == KVConnectorRole.WORKER and getattr(self, "_is_pp", False):
+            self._configure_host_cache_for_stage(config)
+        else:
+            self._set_default_shm_buffer_capacity(config)
         if "storage_backends" in config:
             backends = [path for path in config["storage_backends"].split(":")]
             config["storage_backends"] = backends
-        config["unique_id"] = f"{self.unique_id}{unique_id_suffix}"
         if self._role == KVConnectorRole.WORKER:
             config["device_id"] = self.device_id
             tensor_size_list = _normalize_tensor_size_list(
@@ -3167,9 +3171,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                     config["block_size"],
                 )
             self._store_block_size = gc_block_size
-            if getattr(self, "_is_pp", False):
-                self._configure_host_cache_for_stage(config)
-            else:
+            if not getattr(self, "_is_pp", False):
                 self._publish_block_size(gc_block_size)
             buffer_addrs = kv_cache_layout.base_ptrs.reshape(-1).tolist()
             buffer_sizes = kv_cache_layout.buffer_sizes.reshape(-1).tolist()
@@ -3222,9 +3224,10 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         local_ranks = self._get_world_size()
         config["unique_id"] = f"{self.unique_id}_pp{self.pp_rank}"
         config["local_rank_size"] = min(stage_width, local_ranks)
-        local_stages = max(1, math.ceil(local_ranks / stage_width))
-        config["cache_buffer_capacity_gb"] = (
-            int(config["cache_buffer_capacity_gb"]) // local_stages
+        configure_cache_capacity(
+            config,
+            self._vllm_config.parallel_config,
+            stores_per_dp=math.ceil(local_ranks / stage_width),
         )
 
     def _register_common(
