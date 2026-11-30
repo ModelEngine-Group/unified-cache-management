@@ -65,8 +65,10 @@ public:
     virtual ~SqeRequest() = default;
 
     // Retry repack hook: overridden by concrete requests so the re-packed SQE
-    // carries the fresh CID and the new response buffer/MR. The default is a
-    // no-op for requests without response fields.
+    // carries the fresh CID and the response buffer/MR consistent with the
+    // reply mode: rflag=1 (RDMA Write reply) refreshes the SQE-carried write
+    // target; rflag=0 (RDMA Send reply) keeps the reserved fields zero. The
+    // default is a no-op for requests without response fields.
     virtual void ApplyRetry(std::uint16_t newCid, std::uint64_t responseBufferAddr,
                             std::uint32_t responseMrKey)
     {
@@ -140,8 +142,13 @@ public:
                     std::uint32_t responseMrKey) override
     {
         cid = newCid;
-        response_buffer_addr = responseBufferAddr;
-        response_mr_key = responseMrKey;
+        // rflag=1（RDMA Write 回复）：响应按 SQE 内地址直写，地址必须与缓冲一致；
+        // rflag=0（RDMA Send 回复）：响应经投递时的接收缓冲返回，
+        // SQE 保留字段必须保持零（协议校验：非零即拒）。
+        if (rflag) {
+            response_buffer_addr = responseBufferAddr;
+            response_mr_key = responseMrKey;
+        }
     }
 };
 
@@ -169,8 +176,13 @@ public:
                     std::uint32_t responseMrKey) override
     {
         cid = newCid;
-        response_buffer_addr = responseBufferAddr;
-        response_mr_key = responseMrKey;
+        // rflag=1（RDMA Write 回复）：响应按 SQE 内地址直写，地址必须与缓冲一致；
+        // rflag=0（RDMA Send 回复）：响应经投递时的接收缓冲返回，
+        // SQE 保留字段必须保持零（协议校验：非零即拒）。
+        if (rflag) {
+            response_buffer_addr = responseBufferAddr;
+            response_mr_key = responseMrKey;
+        }
     }
 };
 
@@ -188,8 +200,13 @@ public:
                     std::uint32_t responseMrKey) override
     {
         cid = newCid;
-        response_buffer_addr = responseBufferAddr;
-        response_mr_key = responseMrKey;
+        // rflag=1（RDMA Write 回复）：响应按 SQE 内地址直写，地址必须与缓冲一致；
+        // rflag=0（RDMA Send 回复）：响应经投递时的接收缓冲返回，
+        // SQE 保留字段必须保持零（协议校验：非零即拒）。
+        if (rflag) {
+            response_buffer_addr = responseBufferAddr;
+            response_mr_key = responseMrKey;
+        }
     }
 };
 
@@ -208,8 +225,13 @@ public:
                     std::uint32_t responseMrKey) override
     {
         cid = newCid;
-        response_buffer_addr = responseBufferAddr;
-        response_mr_key = responseMrKey;
+        // rflag=1（RDMA Write 回复）：响应按 SQE 内地址直写，地址必须与缓冲一致；
+        // rflag=0（RDMA Send 回复）：响应经投递时的接收缓冲返回，
+        // SQE 保留字段必须保持零（协议校验：非零即拒）。
+        if (rflag) {
+            response_buffer_addr = responseBufferAddr;
+            response_mr_key = responseMrKey;
+        }
     }
 };
 

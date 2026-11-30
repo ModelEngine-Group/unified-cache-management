@@ -572,4 +572,44 @@ TEST_F(TransportTaskExecutorRetryTest, FullySuccessfulBatchWithResultBufferCompl
     EXPECT_TRUE(task->Done());
 }
 
+
+// rflag=0（RDMA Send 回复）的批量写在链路故障换链重传时：
+// 重打包必须通过协议校验（SQE 保留字段保持零），响应缓冲复用不重新分配，
+// 新 CID 隔离旧响应；第二链上 IO 成功对外（E2E 断链场景复刻）。
+TEST_F(TransportTaskExecutorRetryTest, RetryRepackRespectsSendReplyMode)
+{
+    SetupEnvironment(2, 1, 1, 1);  // 两组各一条链：同 ASU 双链路
+    auto task = MakeInFlightTask(1, AsuOpType::BATCH_STORE);
+    ASSERT_NE(task, nullptr);
+    auto& sb = (*task->subBatchContexts)[0];
+    auto firstChannel = sb.channel;
+
+    // 构造 rflag=0 的 fire-and-forget 批量写（合法协议形态）。
+    auto batchRequest = std::static_pointer_cast<KvBatchStoreRequest>(sb.request);
+    ASSERT_NE(batchRequest, nullptr);
+    batchRequest->rflag = false;
+    batchRequest->response_buffer_addr = 0;
+    batchRequest->response_mr_key = 0;
+
+    WriteCqe(sb, 0x716);  // CQE_IO_TIMEOUT：已发尝试超时 -> 链路故障换链
+    executor_->Poll(task);
+    EXPECT_EQ(sb.pendingRetryCategory, RetryCategory::LINK_FAILURE);
+    EXPECT_TRUE(executor_->HasRetryWork(task));
+
+    executor_->ExecuteRetry(task);  // 重打包 + 换链发送（修复前在此报
+                                    // "response_buffer_addr must be zero ..."）
+
+    // SQE 保留字段保持零（rflag=0 时 ApplyRetry 不盖地址）。
+    EXPECT_EQ(batchRequest->response_buffer_addr, std::uint64_t{0});
+    EXPECT_EQ(batchRequest->response_mr_key, std::uint32_t{0});
+    EXPECT_NE(sb.channel.get(), firstChannel.get());  // 已换到第二链
+
+    WriteCqe(sb, 0x0);  // 第二链成功响应
+    executor_->Poll(task);
+    EXPECT_EQ(sb.state, TransportSubBatchState::COMPLETED);
+    EXPECT_TRUE(sb.status.ok());
+    EXPECT_EQ(sb.pendingRetryCategory, RetryCategory::NONE);
+    EXPECT_TRUE(task->Done());
+}
+
 }  // namespace kv::test
