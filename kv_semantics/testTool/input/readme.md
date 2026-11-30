@@ -10,6 +10,13 @@ get / put 批内行: key offset length value
 exist / delete 批内行: key
 /batch
 
+生成式batch（批量随机 key，key 由参数生成、批内不写 entry 行）:
+get / put: optype batch ns=x num=N offset=o length=l key_random_id=seed
+/batch
+exist / delete: optype batch ns=x num=N key_random_id=seed（不带 offset/length，多写启动报错）
+/batch
+key 生成规则：以 key_random_id 为种子初始化 mt19937_64（C++ 标准随机数引擎，跨平台结果一致），连续取 N 个 64 位随机数作为 N 条 key 的低 64 位（高 16 位为 0）——同 seed 必得同一 key 序列（可复现），key 天然非连续。num 为正整数、不设上限，规模由使用者自行权衡（put/get 每条 entry 独占一块 value 缓冲，条数超过 buffercount 的任务按 build failed 跳过）；offset/length 为本批全部 entry 共用值（须满足 512 字节对齐等协议约束）；value 走缺省规则（同上：testmode=1 系统生成种子串）。生成式 batch 头与手工 batch 头不可混用：头行出现 num= / key_random_id= 即按生成式解析（未知键、重复键、缺必填键均启动报错），批内出现任何手工 entry 行启动报错。
+
 其中value可省略：
 value是固定字段（op ns key offset length）之后的剩余全部内容，允许包含空格。
 当testmode=1时，由系统生成，用户写了也不生效。 生成规则：key 转成128位整数，选低64位，拼接高16位，拼接offset，拼接length，拼接当前时间（%Y-%m-%d %H:%M:%S），中间用空格隔开。 种子串只写一次不补齐（超length截断），后面是'A'或上次残留；同一个batch共用同一时间戳
