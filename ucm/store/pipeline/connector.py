@@ -161,10 +161,19 @@ class UcmPipelineStore(UcmKVStoreBaseV1):
             return
         pending = []
         for task_id in self._pending_prefetch_tasks:
-            if self.store_.Check(task_id):
-                self.store_.Wait(task_id)
-            else:
-                pending.append(task_id)
+            try:
+                if self.store_.Check(task_id):
+                    self.store_.Wait(task_id)
+                else:
+                    pending.append(task_id)
+            except Exception as exc:  # best-effort: drop finished handles
+                # Native Wait() removes the handle before reporting the IO
+                # result, and a missing key can also fail Check(). Either way
+                # the handle is dead: keeping it pending would make every
+                # later Check() report NotFound and block new prefetches, and
+                # a POSIX GC between lookup() and the actual read can trigger
+                # this path long after the prefetch was submitted.
+                logger.warning("Failed to reap prefetch task %s: %s", task_id, exc)
         self._pending_prefetch_tasks = pending
 
     def close(self) -> None:
