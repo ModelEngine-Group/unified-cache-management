@@ -64,6 +64,7 @@
 #include "messages/MOSDMap.h"
 #include "messages/MOSDPGCreate2.h"
 #include "messages/MOSDPGCreated.h"
+#include "messages/MMonGetOSDMap.h"
 #include "mon/MonClient.h"
 #include "msg/Messenger.h"
 #include "osd/OSDMap.h"
@@ -83,6 +84,7 @@ constexpr int INIT_RETRY_INTERVAL_SEC = 60;
 constexpr int KV_OSD_AGENT_DEFAULT_PORT = 6800;
 // 创建 kv 命名空间 pool 时使用的 pg_num 固定值
 constexpr int KV_OSD_AGENT_PG_NUM = 4;
+constexpr int OSDMAP_CHECK_INTERVAL_SEC = 30;
 
 std::string make_crush_root_name(std::string_view kv_pool)
 {
@@ -195,6 +197,12 @@ public:
                           "received unsupported message type=" + std::to_string(m->get_type()));
                 return false;
         }
+    }
+
+    epoch_t get_osdmap_epoch() const
+    {
+        std::lock_guard l(lock);
+        return osdmap.get_epoch();
     }
 
     epoch_t get_last_pg_create_epoch() const
@@ -311,6 +319,10 @@ private:
         // will be ignored by monitor. This down OSD MUST resend BOOT message so can it
         // be marked up. This process should be finished in DFX story.
         notify_osdmap(osdmap.get_epoch(), osdmap.exists(osd_id) && osdmap.is_up(osd_id));
+        if (osdmap.get_epoch() != 0) {
+            // Record the applied epoch so MonClient can resume subscriptions after reconnect.
+            monc->sub_got("osdmap", osdmap.get_epoch());
+        }
         msg->put();
         return true;
     }
@@ -599,6 +611,7 @@ public:
         // 独立于心跳定时器的 MON 连接监控定时器: 无论状态机处于何种状态,
         // 都周期检查 monc->is_connected(), 一旦发现断链立即触发 DPU IP 切换.
         mon_watch_timer = std::make_unique<boost::asio::steady_timer>(poolctx->get_io_context());
+        osdmap_check_timer = std::make_unique<boost::asio::steady_timer>(poolctx->get_io_context());
 
         monc = std::make_shared<MonClient>(cct.get(), *poolctx);
         AGENT_LOG(logger, ::agent::LogLevel::INFO, "building initial monitor map");
@@ -712,6 +725,7 @@ public:
         monc->sub_want("osdmap", 0, 0);
         monc->sub_want("osd_pg_creates", dispatcher->get_last_pg_create_epoch(), 0);
         monc->renew_subs();
+        check_osdmap_version({});  // Recover immediately if the initial map is missing.
 
         boot_beacon_delay = std::chrono::seconds(config.boot_beacon_delay);
         // 退避参数为编译期宏常量 BOOT_RETRY_DELAY/BOOT_RETRY_MAX_DELAY, 不从 config 读取
@@ -1564,6 +1578,60 @@ private:
     }
 
 private:
+    // Periodically query the MON epoch without blocking the io_context.
+    void check_osdmap_version(const boost::system::error_code& ec)
+    {
+        if (ec == boost::asio::error::operation_aborted) { return; }
+        std::lock_guard l(state_lock);
+        if (stopping) { return; }
+        if (ec) {
+            AGENT_LOG(logger, ::agent::LogLevel::WARNING,
+                      "OSDMap version check timer failed: " + ec.message());
+        } else {
+            monc->get_version("osdmap", [this](boost::system::error_code error,
+                                                version_t newest, version_t oldest) {
+                handle_osdmap_version(error, newest, oldest);
+            });
+        }
+        osdmap_check_timer->expires_after(std::chrono::seconds(OSDMAP_CHECK_INTERVAL_SEC));
+        osdmap_check_timer->async_wait([this](const boost::system::error_code& error) {
+            check_osdmap_version(error);
+        });
+    }
+
+    void handle_osdmap_version(const boost::system::error_code& ec, version_t newest,
+                               version_t oldest)
+    {
+        {
+            std::lock_guard l(state_lock);
+            if (stopping) { return; }
+        }
+        if (ec) {
+            AGENT_LOG(logger, ::agent::LogLevel::WARNING,
+                      "Failed to query MON OSDMap version: " + ec.message());
+            return;
+        }
+
+        // Read the latest applied epoch; normal MON pushes may race with this reply.
+        const auto local = dispatcher->get_osdmap_epoch();
+        if (newest <= local) { return; }
+
+        AGENT_LOG(logger, ::agent::LogLevel::WARNING,
+                  "OSDMap is behind MON: local=" + std::to_string(local) + " newest=" +
+                      std::to_string(newest) + "; requesting missing maps");
+        auto request = ceph::make_message<MMonGetOSDMap>();
+        // A fresh request each cycle also retries maps lost in transit.
+        // oldest is MON's oldest available map. Without a usable local base,
+        // incremental updates cannot be applied, so restart from the newest full map.
+        if (local == 0 || local + 1 < oldest) {
+            request->request_full(newest, newest);
+        } else {
+            // Request [local + 1, newest]; only contiguous updates can be applied.
+            request->request_inc(local + 1, newest);
+        }
+        monc->send_mon_message(std::move(request));
+    }
+
     // ---- DPU IP 切换: MON 连接监控 ----
     // 独立于状态机的定时器, 周期检查 monc->is_connected().
     // 一旦从 connected 变为 disconnected, 说明当前 DPU 心跳 IP (myaddrs 第一
@@ -2105,6 +2173,7 @@ private:
         std::lock_guard l(state_lock);
         stopping = true;
         if (heartbeat_timer) { heartbeat_timer->cancel(); }
+        if (osdmap_check_timer) { osdmap_check_timer->cancel(); }
     }
 
     int fail_init(int r, const char* message)
@@ -2122,8 +2191,8 @@ private:
     void shutdown()
     {
         AGENT_LOG(logger, ::agent::LogLevel::INFO, "stopping OSD agent");
-        request_stop();
         std::lock_guard shutdown_guard(shutdown_lock);
+        request_stop();
 
         if (mon_watch_timer) { mon_watch_timer->cancel(); }
         if (dispatcher) { dispatcher->quiesce(); }
@@ -2143,6 +2212,7 @@ private:
 
         heartbeat_timer.reset();
         mon_watch_timer.reset();
+        osdmap_check_timer.reset();
         dispatcher.reset();
         messenger.reset();
 
@@ -2635,6 +2705,7 @@ private:
     KVAgentConfig saved_config_;                                 // init时保存的完整配置副本
     std::string current_addrs_;                                  // 当前 addrs 字符串 (可被 rotate)
     std::unique_ptr<boost::asio::steady_timer> mon_watch_timer;  // MON断链监控定时器
+    std::unique_ptr<boost::asio::steady_timer> osdmap_check_timer;
     bool mon_was_connected_ = false;                             // 上一次 monc->is_connected() 结果
     std::chrono::steady_clock::time_point mon_disconnect_since_{};
     bool reinitializing_ = false;  // 是否处于重新 init 流程 (保留 current_addrs_)
