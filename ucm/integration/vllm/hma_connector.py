@@ -2983,13 +2983,41 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         FA groups load every matched block, while WA groups only load the
         final matched boundary (``load_keys[-1:]``). Warming only the FA store
         would leave the WA tail on the slow backend.
+
+        ``block_ids`` is the raw hash handle and is not truncated to the
+        reusable prefix. WA rows are window-boundary snapshots and need not
+        form a prefix, so the load path first keeps the contiguous FA hit
+        prefix and then picks the latest WA boundary inside it. Warm that
+        boundary instead of assuming the final hash is it: the store drops
+        keys it no longer holds, so warming a key beyond the real boundary
+        silently warms nothing and leaves the boundary row cold.
         """
         if not block_ids:
             return
         if self.fa_store is not None:
             self.fa_store.prefetch_data(block_ids)
         if self.window_group_ids and self.wa_store is not None:
-            self.wa_store.prefetch_data(block_ids[-1:])
+            if self.fa_store is None:
+                return
+            try:
+                fa_hit = self._rank_consistency.lookup_on_prefix(
+                    self.fa_store, block_ids
+                )
+                if fa_hit < 0:
+                    return
+                boundary = self._rank_consistency.lookup_on_reverse(
+                    self.wa_store, block_ids[: fa_hit + 1]
+                )
+            except Exception as e:
+                # Prefetch is best effort; a failed boundary lookup must not
+                # break the prefetch endpoint.
+                logger.warning(
+                    f"FAWA WA prefetch boundary lookup failed. "
+                    f"{type(e).__name__}: {e}"
+                )
+                return
+            if boundary >= 0:
+                self.wa_store.prefetch_data(block_ids[boundary : boundary + 1])
 
     def request_finished_all_groups(
         self,
