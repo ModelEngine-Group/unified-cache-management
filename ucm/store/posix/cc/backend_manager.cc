@@ -57,6 +57,84 @@ static Status CheckPathHealth(const std::string& path, bool ioDirect)
     return status.Failure() ? status : cleanup;
 }
 
+static Status VerifySharedFilesystem(const SpaceLayout& layout,
+                                     const std::vector<std::string>& backends,
+                                     const Detail::BlockId& probeId, bool ioDirect)
+{
+    constexpr size_t kProbeSize = 4096;
+    alignas(kProbeSize) std::array<uint8_t, kProbeSize> expected{};
+    for (size_t i = 0; i < expected.size(); ++i) {
+        expected[i] = static_cast<uint8_t>(probeId[i % probeId.size()]);
+    }
+
+    const auto primaryProbe = layout.ArchivedFilePath(backends[0], probeId) + ".same_fs_probe";
+    PosixFile primaryFile{primaryProbe};
+    auto writeFlags = PosixFile::OpenFlag::CREATE | PosixFile::OpenFlag::WRITE_ONLY |
+                      PosixFile::OpenFlag::EXCL;
+    if (ioDirect) { writeFlags |= PosixFile::OpenFlag::DIRECT; }
+    auto status = primaryFile.Open(writeFlags);
+    if (status.Failure()) {
+        auto message = fmt::format(
+            "Failed to create shared-filesystem probe '{}' on primary backend '{}': {}.",
+            primaryProbe, backends[0], status);
+        UC_ERROR("{}", message);
+        return Status{status.Underlying(), std::move(message)};
+    }
+    status = primaryFile.Write(expected.data(), expected.size(), 0);
+    if (status.Success() && !ioDirect) { status = primaryFile.Sync(); }
+    auto closed = primaryFile.Close();
+    if (status.Success()) { status = closed; }
+    if (status.Failure()) {
+        auto message = fmt::format(
+            "Failed to write shared-filesystem probe '{}' on primary backend '{}': {} "
+            "(probe file kept for diagnosis).",
+            primaryProbe, backends[0], status);
+        UC_ERROR("{}", message);
+        return Status{status.Underlying(), std::move(message)};
+    }
+
+    alignas(kProbeSize) std::array<uint8_t, kProbeSize> actual{};
+    auto readFlags = PosixFile::OpenFlag::READ_ONLY;
+    if (ioDirect) { readFlags |= PosixFile::OpenFlag::DIRECT; }
+    for (size_t i = 1; i < backends.size(); ++i) {
+        const auto peerProbe = layout.ArchivedFilePath(backends[i], probeId) + ".same_fs_probe";
+        PosixFile peerFile{peerProbe};
+        status = peerFile.Open(readFlags);
+        if (status.Failure()) {
+            auto message = fmt::format(
+                "Storage backend '{}' does not share the same filesystem/directory with primary "
+                "backend '{}': failed to open probe '{}' ({}); probe file '{}' is kept for "
+                "diagnosis.",
+                backends[i], backends[0], peerProbe, status, primaryProbe);
+            UC_ERROR("{}", message);
+            return Status::InvalidParam(std::move(message));
+        }
+        actual.fill(0);
+        status = peerFile.Read(actual.data(), actual.size(), 0);
+        auto peerClosed = peerFile.Close();
+        if (status.Success()) { status = peerClosed; }
+        if (status.Failure()) {
+            auto message = fmt::format(
+                "Storage backend '{}' failed to read shared-filesystem probe '{}' written via "
+                "primary backend '{}': {}; probe file '{}' is kept for diagnosis.",
+                backends[i], peerProbe, backends[0], status, primaryProbe);
+            UC_ERROR("{}", message);
+            return Status::InvalidParam(std::move(message));
+        }
+        if (actual != expected) {
+            auto message = fmt::format(
+                "Storage backend '{}' does not share the same filesystem/directory with primary "
+                "backend '{}': probe content mismatch on '{}'; probe file '{}' is kept for "
+                "diagnosis.",
+                backends[i], backends[0], peerProbe, primaryProbe);
+            UC_ERROR("{}", message);
+            return Status::InvalidParam(std::move(message));
+        }
+    }
+
+    return primaryFile.Remove();
+}
+
 static Status RunStartupCheck(std::function<Status()> check, size_t timeoutMs)
 {
     auto result = std::make_shared<std::promise<Status>>();
@@ -123,6 +201,24 @@ Status BackendManager::Setup(const Config& config, const SpaceLayout* layout)
         backendHealth_.emplace_back(
             "PosixBackend", fmt::format("device({}) {}:{}", config.deviceId, index, normalizedPath),
             config.backendHealth);
+    }
+    if (storageBackends_.size() > 1) {
+        const auto probeId = Detail::RandomBlockId();
+        status = RunStartupCheck(
+            [layout = *layout_, backends = storageBackends_, probeId, ioDirect = ioDirect_] {
+                return VerifySharedFilesystem(layout, backends, probeId, ioDirect);
+            },
+            config.timeoutMs);
+        if (status.Failure()) {
+            if (status == Status::Timeout()) {
+                auto message = fmt::format(
+                    "Shared-filesystem check across {} storage backends timed out: {}",
+                    storageBackends_.size(), status);
+                UC_ERROR("{}", message);
+                return Status{status.Underlying(), std::move(message)};
+            }
+            return status;
+        }
     }
     // The thread pool checks for stuck workers once a second, so it may take up to 1s more to
     // notice a timed-out worker and finish its task. Leave that 1s out of each backend's share,

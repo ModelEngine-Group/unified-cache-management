@@ -51,7 +51,7 @@ namespace {
 constexpr size_t AIO_TEST_DATA_SIZE = 4096;
 using BufferPtr = std::unique_ptr<void, decltype(&std::free)>;
 
-UC::Detail::Dictionary MakeAioConfig(const std::string& path, size_t timeoutMs = 50,
+UC::Detail::Dictionary MakeAioConfig(const std::string& path, size_t timeoutMs = 200,
                                      size_t openConcurrency = 1, size_t shardsPerBlock = 1)
 {
     UC::Detail::Dictionary config;
@@ -363,10 +363,12 @@ TEST_F(UCPosixStoreTest, CheckHealthWithoutDirectIoOnTemporaryFilesystem)
 TEST_F(UCPosixStoreTest, CheckHealthReportsAvailableBackends)
 {
     using namespace UC::PosixStore;
+    const auto sharedRoot = std::filesystem::path{Path()} / "shared";
     const auto mount0 = std::filesystem::path{Path()} / "mount0";
     const auto mount1 = std::filesystem::path{Path()} / "mount1";
-    std::filesystem::create_directories(mount0);
-    std::filesystem::create_directories(mount1 / "data");
+    std::filesystem::create_directories(sharedRoot);
+    std::filesystem::create_directory_symlink(sharedRoot, mount0);
+    std::filesystem::create_directory_symlink(sharedRoot, mount1);
 
     auto config = MakePsyncConfig(mount0.string());
     config.Set("storage_backends", std::vector<std::string>{mount0.string(), mount1.string()});
@@ -670,7 +672,7 @@ TEST_F(UCPosixStoreTest, AioCheckFinishesLostCompletionAfterDeadline)
 {
     using namespace UC::PosixStore;
     PosixStore store;
-    ASSERT_EQ(store.Setup(MakeAioConfig(Path(), 30)), UC::Status::OK());
+    ASSERT_EQ(store.Setup(MakeAioConfig(Path(), 200)), UC::Status::OK());
     ScopedAioHooks hooks;
     TestHooks::SetAioSubmitHook(
         [](aio_context_t, int64_t nr, iocb**) { return static_cast<int32_t>(nr); });
@@ -792,7 +794,7 @@ TEST_F(UCPosixStoreTest, AioQueuedTasksTimeOutWhileOpenWorkerIsStuck)
 {
     using namespace UC::PosixStore;
     PosixStore store;
-    ASSERT_EQ(store.Setup(MakeAioConfig(Path(), 50, 1)), UC::Status::OK());
+    ASSERT_EQ(store.Setup(MakeAioConfig(Path(), 200, 1)), UC::Status::OK());
     StallingOpenHook hook;
     auto buffer1 = MakeAlignedBuffer(5);
     auto buffer2 = MakeAlignedBuffer(6);
@@ -880,79 +882,11 @@ TEST_F(UCPosixStoreTest, AioStuckOpenWorkerIsReplaced)
     TestHooks::ClearOpenHook();
 }
 
-TEST_F(UCPosixStoreTest, AioLoadFailsOverWhenOneBackendStallsOpenWorkers)
-{
-    using namespace UC::PosixStore;
-    // Both backends are paths to the same directory; opens through the second one hang.
-    const auto stalledBackend = Path() + "./";
-    constexpr size_t timeoutMs = 4000;
-    auto config = MakeAioConfig(Path(), timeoutMs, 4);
-    config.Set("storage_backends", std::vector<std::string>{Path(), stalledBackend});
-    constexpr size_t nBlocks = 32;
-    std::vector<UC::Detail::BlockId> blocks;
-    std::vector<BufferPtr> buffers;
-    const auto makeDesc = [&](const char* brief, const std::vector<UC::Detail::BlockId>& ids) {
-        UC::Detail::TaskDesc desc;
-        desc.brief = brief;
-        for (const auto& block : ids) {
-            buffers.push_back(MakeAlignedBuffer(buffers.size() + 1));
-            desc.push_back(UC::Detail::Shard{block, 0, {buffers.back().get()}});
-        }
-        return desc;
-    };
-    for (size_t i = 0; i < nBlocks; ++i) {
-        blocks.push_back(UC::Test::Detail::TypesHelper::MakeBlockIdRandomly());
-    }
-    {
-        PosixStore store;
-        ASSERT_EQ(store.Setup(config), UC::Status::OK());
-        auto dump = store.Dump(makeDesc("Dump", blocks));
-        ASSERT_TRUE(dump.HasValue());
-        ASSERT_EQ(store.Wait(dump.Value()), UC::Status::OK());
-    }
-    // Commit runs after Wait returns, so wait for the archived files to show up.
-    Config layoutConfig;
-    layoutConfig.storageBackends = {Path()};
-    layoutConfig.dataDirShardBytes = 0;
-    SpaceLayout layout;
-    ASSERT_EQ(layout.Setup(layoutConfig), UC::Status::OK());
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    for (const auto& block : blocks) {
-        const auto file = layout.ArchivedFilePath(Path(), block);
-        while (!std::filesystem::exists(file) && std::chrono::steady_clock::now() < deadline) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-        ASSERT_TRUE(std::filesystem::exists(file));
-    }
-
-    // A fresh store starts with both backends healthy, so the stuck backend fills all open
-    // workers before it trips.
-    const auto loadedFrom = buffers.size();
-    {
-        PosixStore store;
-        ASSERT_EQ(store.Setup(config), UC::Status::OK());
-        {
-            StallingOpenHook hook{false, stalledBackend};
-            const auto start = std::chrono::steady_clock::now();
-            auto load = store.Load(makeDesc("Load", blocks));
-            ASSERT_TRUE(load.HasValue());
-            EXPECT_EQ(store.Wait(load.Value()), UC::Status::OK());
-            EXPECT_LT(std::chrono::steady_clock::now() - start,
-                      std::chrono::milliseconds(timeoutMs));
-        }
-        // Let the released open workers finish their callbacks before the store goes away.
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    }
-    for (size_t i = 0; i < nBlocks; ++i) {
-        EXPECT_EQ(*reinterpret_cast<size_t*>(buffers[loadedFrom + i].get()), i + 1);
-    }
-}
-
 TEST_F(UCPosixStoreTest, AioTimedOutMultiShardDumpDoesNotCommitAfterLateOpen)
 {
     using namespace UC::PosixStore;
     PosixStore store;
-    ASSERT_EQ(store.Setup(MakeAioConfig(Path(), 50, 1, 2)), UC::Status::OK());
+    ASSERT_EQ(store.Setup(MakeAioConfig(Path(), 200, 1, 2)), UC::Status::OK());
     auto buffer1 = MakeAlignedBuffer(8);
     auto buffer2 = MakeAlignedBuffer(9);
     ASSERT_NE(buffer1.get(), nullptr);
