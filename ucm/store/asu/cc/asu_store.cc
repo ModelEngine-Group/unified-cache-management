@@ -961,8 +961,8 @@ private:
             return Status::InvalidParam("asu_transport_max_inflight_tasks exceeds uint32 range");
         }
         if (config.transportQpNum > kMaxQpNumPerLink) {
-            return Status::InvalidParam(
-                "asu_qp_num must be at most {} queue pairs per link", kMaxQpNumPerLink);
+            return Status::InvalidParam("asu_qp_num must be at most {} queue pairs per link",
+                                        kMaxQpNumPerLink);
         }
         if (config.completionPollSpinLimit == 0 ||
             config.completionPollSpinLimit > std::numeric_limits<std::size_t>::max()) {
