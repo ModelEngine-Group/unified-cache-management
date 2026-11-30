@@ -262,9 +262,10 @@ private:
     // published atomically instead of under one of two different locks.
     std::atomic<VerbDevice*> device_{nullptr};
 
-    // Identity the first connection resolved from its store address.  Every
-    // later call reads it back so that queue pairs, registrations and links all
-    // end up on the same adapter and GID.
+    // Identity the first call that needed it resolved, from its store address
+    // or from the store endpoints the configuration carries.  Every later call
+    // reads it back so that queue pairs, registrations and links all end up on
+    // the same adapter and GID.
     mutable std::mutex configMutex_;
 
     VerbQpConfig resolvedConfig_{};

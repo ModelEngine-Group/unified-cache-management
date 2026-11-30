@@ -144,8 +144,9 @@ The rules, in order:
 
 `asu_roce_local_ip` still wins when it is set: that address is the one the GID
 has to carry, and the route lookup is skipped. Memory registration needs the
-identity, so it has to happen after the first connection; the store already does
-that, it connects and then registers its KV buffers.
+identity too, so it settles it the same way when nothing has settled it yet: a
+provider that only registers memory uses the first su_ips entry of its own
+configuration, and adopts the only open device when that route leads nowhere.
 
 Numeric values are range checked against the field widths of the verbs
 attributes and of the protocol tables. A value that is not a number, or that
