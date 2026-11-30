@@ -128,15 +128,20 @@ Status AsuTransportImpl::Init(const TransportConfig& config,
             capabilities.singleValueMaxBytes, capabilities.batchValueMaxBytes,
             capabilities.batchStoreKeys, capabilities.batchLoadKeys, capabilities.deleteKeys,
             capabilities.queryKeys, capabilities.keyLength, capabilities.kvCapabilities);
-        auto applyCapLimit = [](auto& cfgField, auto capValue) {
-            if (capValue != 0) {
-                cfgField = std::min(cfgField, static_cast<std::size_t>(capValue));
-            }
+        auto applyCapLimit = [](const char* name, auto& cfgField, auto capValue) {
+            if (capValue == 0) { return; }
+            const auto limit = static_cast<std::size_t>(capValue);
+            if (limit >= cfgField) { return; }
+            KV_WARN_UNLIMITED(
+                "AsuTransportImpl::Init {} lowered to {} from the configured {} by the store "
+                "capability",
+                name, limit, cfgField);
+            cfgField = limit;
         };
-        applyCapLimit(config_.batchStoreIoNum, capabilities.batchStoreKeys);
-        applyCapLimit(config_.batchLoadIoNum, capabilities.batchLoadKeys);
-        applyCapLimit(config_.deleteIoNum, capabilities.deleteKeys);
-        applyCapLimit(config_.queryIoNum, capabilities.queryKeys);
+        applyCapLimit("batchStoreIoNum", config_.batchStoreIoNum, capabilities.batchStoreKeys);
+        applyCapLimit("batchLoadIoNum", config_.batchLoadIoNum, capabilities.batchLoadKeys);
+        applyCapLimit("deleteIoNum", config_.deleteIoNum, capabilities.deleteKeys);
+        applyCapLimit("queryIoNum", config_.queryIoNum, capabilities.queryKeys);
     }
     KV_INFO("AsuTransportImpl::Init effective batch limits: store={} load={} delete={} query={}",
             config_.batchStoreIoNum, config_.batchLoadIoNum, config_.deleteIoNum,
