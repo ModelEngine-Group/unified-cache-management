@@ -35,6 +35,8 @@ namespace kv::runtime {
 class Device {
 public:
     Status Init();
+    // Returns -1 if the calling thread has no current device.
+    int32_t CurrentDeviceId() const;
     Status Setup(int32_t deviceId);
     Status Reset(int32_t deviceId);
     Status Finalize();

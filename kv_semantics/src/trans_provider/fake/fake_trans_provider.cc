@@ -338,16 +338,22 @@ FakeTransProvider::FakeTransProvider(FakeTransProviderConfig config)
             "Fake provider immediate completion is enabled; requests bypass fake-backend "
             "execution and Exist requests report all keys as missing");
     }
-    if (SetupDeviceRuntime().ok()) { trans_ = device_.MakeTrans(); }
+    const auto configuredDevice = config_.deviceId;
+    const auto callerDevice = device_.CurrentDeviceId();
+    config_.deviceId = callerDevice >= 0 ? callerDevice : std::max(configuredDevice, int32_t{0});
+    if (callerDevice >= 0 || SetupDeviceRuntime().ok()) {
+        trans_ = device_.MakeTrans();
+        KV_INFO("Fake provider uses device_id={} configured_device_id={}", config_.deviceId,
+                configuredDevice);
+    }
 }
 
 FakeTransProvider::~FakeTransProvider() = default;
 
 Status FakeTransProvider::SetupDeviceRuntime()
 {
-    const auto deviceId = config_.deviceId < 0 ? 0 : config_.deviceId;
-    thread_local std::int32_t readyDeviceId = -1;
-    if (readyDeviceId == deviceId) { return Status::OK(); }
+    const auto deviceId = config_.deviceId;
+    if (device_.CurrentDeviceId() == deviceId) { return Status::OK(); }
 
     const auto initStatus = device_.Init();
     if (!initStatus.ok()) {
@@ -361,7 +367,6 @@ Status FakeTransProvider::SetupDeviceRuntime()
                              "ASU fake backend Device::Setup failed: device_id=" +
                                  std::to_string(deviceId) + " message=" + setupStatus.message);
     }
-    readyDeviceId = deviceId;
     return Status::OK();
 }
 
