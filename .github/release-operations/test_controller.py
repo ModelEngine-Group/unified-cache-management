@@ -214,6 +214,16 @@ class ParserContracts(unittest.TestCase):
         self.assertEqual(len(entries), 2)
         self.assertEqual(entries[0]["requested_prs"], [123, 456])
         self.assertEqual(entries[1]["number"], 789)
+        self.assertEqual(entries[1]["developer"], "username")
+        self.assertEqual(entries[1]["requested_prs"], [123, 456])
+        minimal = example.replace(
+            "- #789\n  assignee: @username\n  prs: #123, #456", "- #789"
+        )
+        parsed = parse_release(minimal, REPOSITORY, read_pr_requests=True)
+        existing = parsed["entries"][1]
+        self.assertEqual(existing["number"], 789)
+        self.assertIsNone(existing["developer"])
+        self.assertEqual(existing["requested_prs"], [])
         self.assertNotIn("label: Pull Requests", template)
         self.assertFalse((root.parent / "ISSUE_TEMPLATE/010-release-plan.yml").exists())
 

@@ -26,6 +26,7 @@ REQUIREMENT_TEMPLATE = """<!-- ucm-requirement-template
 Copy the example outside this comment. Only the title or Issue reference is required.
 Use two spaces for fields and four for continuation lines.
 Separate same-repository PR numbers or URLs with commas.
+To reuse an existing Issue, `- #789` alone is enough. The assignee and prs fields are optional.
 
 - Requirement title
   assignee: @username
@@ -34,6 +35,8 @@ Separate same-repository PR numbers or URLs with commas.
   prs: #123, #456
 
 - #789
+  assignee: @username
+  prs: #123, #456
 -->"""
 
 
