@@ -1,0 +1,30 @@
+# change_conf.txt —— scripts/change_conf.sh 的变更描述文件（固定读取本文件，无需传参）
+# 目标文件路径相对执行脚本时的工作目录（如在 testTool 根目录执行，写 conf/ 前缀；
+# 也可 cd 到 conf/ 后写裸文件名）。编辑下方内容后执行 bash scripts/change_conf.sh。
+
+# 基本用法：test_config_0/1/2/3.conf 的 deviceid 分别改 0/1/2/3
+file:conf/test_config_x.conf 0-3
+item:deviceid
+0
+1
+2
+3
+
+# 一个 file 块写多个 item：每个 item 段的值行数都须等于编号个数
+# （四进程各绑一组核，startcoreid 0/4/8/12）
+file:conf/test_config_x.conf 0-3
+item:startcoreid
+0
+4
+8
+12
+item:numjobs
+4
+4
+4
+4
+
+# 只改单个文件写 a-a 形式（此处只改 2 号实例）
+file:conf/test_config_x.conf 2-2
+item:metrics_exporter_port
+9452
