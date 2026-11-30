@@ -16,8 +16,10 @@ from presentation import (
     release_body,
 )
 from syntax import (
+    REQUIREMENT_TEMPLATE,
     OperationError,
     bind_entries,
+    clear_pending_requirements,
     field,
     issue_reference,
     parse_release,
@@ -64,6 +66,17 @@ release_date: TBD
 
 reason: Initial scope.
 """
+
+PENDING_PLAN = (
+    PLAN.split("### Requirements", 1)[0]
+    + "### Pending Requirements\n\n"
+    + REQUIREMENT_TEMPLATE
+    + "\n\n- Connector v2 initial integration\n"
+    "  assignee: @harrisonyhq\n"
+    "  description: Implement the connector.\n"
+    "    Verify the native link.\n\n"
+    "### Change Log\n\nreason: Initial scope.\n"
+)
 
 
 class ParserContracts(unittest.TestCase):
@@ -181,22 +194,39 @@ class ParserContracts(unittest.TestCase):
             root.parent / "ISSUE_TEMPLATE/900-release-checklist.yml"
         ).read_text()
         self.assertTrue(template.isascii())
+        comment = re.search(
+            r"(?ms)^        <!-- ucm-requirement-template\n.*?^        -->", template
+        )[0]
+        self.assertEqual(
+            "\n".join(line[8:] for line in comment.splitlines()), REQUIREMENT_TEMPLATE
+        )
         block = re.search(
-            r"(?ms)^        - \[ \] Requirement title\n.*?(?=^        -->)", template
+            r"(?ms)^        - Requirement title\n.*?(?=^        -->)", template
         )[0]
         requirement = "\n".join(line[8:] for line in block.splitlines())
         example = (
             PLAN.split("### Requirements", 1)[0]
-            + "### Requirements\n\n"
+            + "### Pending Requirements\n\n"
             + requirement
             + "\n### Change Log\n\nreason: Initial scope.\n"
         )
-        self.assertIn("  pull_requests:\n    -\n", requirement)
         entries = parse_release(example, REPOSITORY, read_pr_requests=True)["entries"]
-        self.assertEqual(len(entries), 1)
-        self.assertEqual(entries[0]["requested_prs"], [])
+        self.assertEqual(len(entries), 2)
+        self.assertEqual(entries[0]["requested_prs"], [123, 456])
+        self.assertEqual(entries[1]["number"], 789)
         self.assertNotIn("label: Pull Requests", template)
         self.assertFalse((root.parent / "ISSUE_TEMPLATE/010-release-plan.yml").exists())
+
+    def test_pending_cleanup_restores_the_template_and_preserves_managed_regions(self):
+        compact = PENDING_PLAN.replace(REQUIREMENT_TEMPLATE + "\n\n", "")
+        overview = f"\n{OVERVIEW_START}\n### Release Overview\nPreserve this.\n{OVERVIEW_END}\n"
+        compact, notes = compact.split("### Change Log", 1)
+        body = "### Change Log" + notes + compact + overview
+        cleared = clear_pending_requirements(body)
+        self.assertEqual(parse_release(cleared, REPOSITORY)["entries"], [])
+        self.assertEqual(cleared.count(REQUIREMENT_TEMPLATE), 1)
+        self.assertIn(overview, cleared)
+        self.assertEqual(clear_pending_requirements(cleared), cleared)
 
     def test_only_requirements_section_is_parsed(self):
         value = PLAN.replace(
@@ -838,6 +868,70 @@ class MemoryGitHub:
 
 
 class RepositoryOperations(unittest.TestCase):
+    def test_pending_commands_clear_input_keep_template_and_refresh_overview(self):
+        self.api.items[1]["body"] = PENDING_PLAN
+        self.api.add_pr(10, "")
+        self.api.add_pr(11, "")
+        self.api.items[1]["body"] = PENDING_PLAN.replace(
+            "    Verify the native link.\n",
+            f"    Verify the native link.\n"
+            f"  prs: #10,\n    https://github.com/{REPOSITORY}/pull/11, #10\n",
+        )
+        original = self.api.items[1]["body"]
+        self.controller.initialize_or_update(1, "release_init", dry_run=True)
+        self.assertEqual(self.api.items[1]["body"], original)
+        state = self.initialize()
+        number = state["prs"]["10"]["requirements"][0]
+        self.assertEqual(
+            self.api.native_links[number], [(10, REPOSITORY), (11, REPOSITORY)]
+        )
+        self.assertIn(
+            "Implement the connector.\nVerify the native link.",
+            self.api.items[number]["body"],
+        )
+        body = self.api.items[1]["body"]
+        self.assertEqual(parse_release(body, REPOSITORY)["entries"], [])
+        self.assertEqual(body.count(REQUIREMENT_TEMPLATE), 1)
+        self.api.items[1]["body"] = body.replace(
+            "### Change Log", "- New feature\n\n### Change Log"
+        )
+        pages = self.api.pages
+
+        def lagging_milestone(path):
+            results = pages(path)
+            if path == "issues?state=all&milestone=1":
+                return [r for r in results if r["title"] != "New feature"]
+            return results
+
+        with patch.object(self.api, "pages", side_effect=lagging_milestone):
+            self.controller.initialize_or_update(1, "update")
+        feature = next(
+            i for i in self.api.items.values() if i["title"] == "New feature"
+        )
+        body = self.api.items[1]["body"]
+        self.assertIn(
+            f"- [ ] #{feature['number']}\n", checklist_region(body, "overview")[1]
+        )
+        self.assertEqual(parse_release(body, REPOSITORY)["entries"], [])
+        self.assertEqual(body.count(REQUIREMENT_TEMPLATE), 1)
+
+    def test_pending_batch_is_kept_when_existing_issue_has_another_milestone(self):
+        self.api.items[1]["body"] = PENDING_PLAN
+        self.initialize()
+        issue = self.api.items[3]
+        issue["milestone"] = {"number": 2, "title": "0.13.0"}
+        body = self.api.items[1]["body"].replace(
+            "### Change Log", "- #3\n\n### Change Log"
+        )
+        self.api.items[1]["body"] = body
+        _, check = self.controller.release_check(1)
+        self.assertEqual(check["pending_requirements"], ["Issue #3"])
+        before = self.api.items[1]["body"]
+        with self.assertRaisesRegex(OperationError, "已关联其他 Milestone"):
+            self.controller.initialize_or_update(1, "update")
+        self.assertEqual(self.api.items[1]["body"], before)
+        self.assertIn(REQUIREMENT_TEMPLATE, before)
+
     def test_initialize_links_pr_numbers_and_urls_to_new_requirement(self):
         merged = self.api.add_pr(10, "")
         merged.update(state="closed", merged_at="2026-01-02")
@@ -889,7 +983,9 @@ class RepositoryOperations(unittest.TestCase):
         self.assertEqual(self.api.native_links[requirement], [(10, REPOSITORY)])
         _, overview = checklist_region(self.api.items[1]["body"], "overview")
         self.assertIn(f"- [ ] #{requirement}\n", overview)
-        self.assertIn(f"[#10](https://github.com/{REPOSITORY}/pull/10) (open)", overview)
+        self.assertIn(
+            f"[#10](https://github.com/{REPOSITORY}/pull/10) (open)", overview
+        )
         self.assertIn("P_TEST", self.api.projects[pr["node_id"]])
 
         del self.api.native_links[requirement]

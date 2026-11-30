@@ -36,6 +36,7 @@ from presentation import (
 from syntax import (
     OperationError,
     bind_entries,
+    clear_pending_requirements,
     parse_release,
     patch_pull_requests,
     patch_references,
@@ -357,6 +358,7 @@ class Controller(
             raise OperationError("版本入口需要 release 标签")
         parsed = parse_release(source["body"], self.repository, read_pr_requests=True)
         entries = parsed["entries"]
+        pending_intake = parsed.get("pending_intake", False)
         target = milestone_number(source)
         archive = self.archive(release)
         initialized = (
@@ -475,6 +477,7 @@ class Controller(
         self._archives[release] = archive
 
         objects = {}
+        applied = []
         for entry in entries:
             number = entry["number"]
             if number is None:
@@ -494,8 +497,10 @@ class Controller(
             fields = {"milestone": target}
             if entry["developer"]:
                 fields["assignees"] = [entry["developer"]]
-            self.patch_issue(item, fields)
+            item = self.patch_issue(item, fields)
             objects[entry["key"]] = item["number"]
+            if pending_intake:
+                applied.append(item)
 
         latest = self.issue(release)
         expected = dict(parsed, entries=bind_entries(entries, objects))
@@ -507,19 +512,44 @@ class Controller(
             raise OperationError(
                 "Release body changed while applying the plan; retry the command"
             )
-        patched = patch_references(latest["body"], objects, self.repository)
-        latest = self.patch_issue(latest, {"body": patched})
+        if not pending_intake:
+            patched = patch_references(latest["body"], objects, self.repository)
+            latest = self.patch_issue(latest, {"body": patched})
         self.link_requested_pull_requests(expected["entries"])
         pin_warning = self.release_pin(release) if not initialized else None
+        if applied:
+            # GitHub's Milestone listing can lag an Issue write in this same run.
+            items = self.milestone_items(target)
+            listed = {item["number"] for item in items}
+            items.extend(
+                item
+                for item in applied
+                if item["number"] not in listed and milestone_number(item) == target
+            )
         state = self.reconcile(release, source=latest)
         latest = self.issue(release)
-        updated = save_plan_baseline(latest["body"], expected)
+        updated = latest["body"]
+        if pending_intake:
+            if parse_release(updated, self.repository, read_pr_requests=True) != parsed:
+                raise OperationError(
+                    "Pending Requirements changed while applying the plan; retry the command"
+                )
+            if any(str(number) not in state["observed"] for number in objects.values()):
+                raise OperationError(
+                    "Applied requirements are not visible in the Milestone yet; retry the command"
+                )
+            updated = clear_pending_requirements(updated)
+            expected = dict(expected, entries=[])
+        updated = save_plan_baseline(
+            updated, expected, reset_check=pending_intake and bool(entries)
+        )
         if pin_warning:
             updated = update_attention(updated, pin_warning=pin_warning)
         self.patch_issue(latest, {"body": updated})
-        report_result(
-            "Release plan applied", {"checklist": release, "milestone": version}
-        )
+        result = {"checklist": release, "milestone": version}
+        if pending_intake:
+            result["processed_requirements"] = list(objects.values())
+        report_result("Release plan applied", result)
         return state
 
     def refresh_release_body(self, source, state, rows):
@@ -530,8 +560,10 @@ class Controller(
             if pr["conflict"]
         ]
         try:
-            parse_release(original, self.repository, read_pr_requests=True)
-            body = patch_pull_requests(original, rows, self.repository)
+            plan = parse_release(original, self.repository, read_pr_requests=True)
+            body = original
+            if not plan.get("pending_intake"):
+                body = patch_pull_requests(original, rows, self.repository)
         except OperationError as error:
             print(f"Cannot refresh PR references for #{source['number']}: {error}")
             warnings.append(f"Checklist requires attention · {error}")

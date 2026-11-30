@@ -21,6 +21,20 @@ PR_URL_RE = re.compile(
 )
 PR_REFERENCE_RE = re.compile(r"(?:(?:([\w.-]+/[\w.-]+))?#)?([1-9]\d*)\Z")
 SYNCED_PR_ROW_RE = re.compile(r"- #[1-9]\d* \| (?:open|draft|closed|merged)\Z")
+PENDING_REQUIREMENTS = "Pending Requirements"
+REQUIREMENT_TEMPLATE = """<!-- ucm-requirement-template
+Copy the example outside this comment. Only the title or Issue reference is required.
+Use two spaces for fields and four for continuation lines.
+Separate same-repository PR numbers or URLs with commas.
+
+- Requirement title
+  assignee: @username
+  description: Describe the requirement.
+    Add more details if needed.
+  prs: #123, #456
+
+- #789
+-->"""
 
 
 class OperationError(ValueError):
@@ -177,13 +191,13 @@ def person(value, location):
     return value[1:]
 
 
-def blocks(body):
+def blocks(body, section="Requirements"):
     lines, found = sections(body)
-    if "Requirements" not in found:
+    if section not in found:
         raise OperationError(
             "Missing '### Requirements'; use the Release Checklist template"
         )
-    start, end = found["Requirements"]
+    start, end = found[section]
     visible = mask_bot_regions(body).splitlines()
     starts = [i for i in range(start, end) if visible[i].startswith("- ")]
     if any(visible[i].strip() for i in range(start, starts[0] if starts else end)):
@@ -195,10 +209,105 @@ def blocks(body):
     return lines, result
 
 
+def parse_pending_requirements(body, repository, read_pr_requests):
+    lines, ranges = blocks(body, PENDING_REQUIREMENTS)
+    entries, keys = [], set()
+    for first, last in ranges:
+        location = f"Pending requirement at line {first + 1}"
+        fields = {}
+        current = None
+        for line in lines[first + 1 : last]:
+            if not line.strip():
+                if current == "description":
+                    fields[current].append("")
+                continue
+            match = re.fullmatch(r"  (assignee|description|prs):[ ]*(.*)", line)
+            if match:
+                current = match[1]
+                if current in fields:
+                    raise OperationError(f"{location}: duplicate {current} field")
+                fields[current] = [match[2].strip()]
+            elif line.startswith("    ") and current in ("description", "prs"):
+                fields[current].append(line[4:])
+            else:
+                raise OperationError(
+                    f"{location}: use two spaces for fields and four for continuation lines"
+                )
+
+        source_title = lines[first][2:].strip()
+        if re.match(r"^\[[ xX]\](?:\s|$)", source_title):
+            raise OperationError(f"{location}: start with '- Title' or '- #Issue'")
+        prefix, number, label, _ = split_requirement_reference(source_title, repository)
+        title = prefix or label or (f"Issue #{number}" if number else "")
+        if not title or len(title) > 256:
+            raise OperationError(f"{location}: provide a title of up to 256 characters")
+        key = (
+            f"issue-{number}"
+            if number
+            else "new-" + hashlib.sha256(title.encode()).hexdigest()[:20]
+        )
+        if key in keys:
+            raise OperationError(f"{location}: duplicate Issue reference or title")
+        keys.add(key)
+        description = "\n".join(fields.get("description", [])).strip("\n")
+        if number is not None and description:
+            raise OperationError(
+                f"{location}: edit the existing Issue's description directly"
+            )
+        entry = {
+            "key": key,
+            "number": number,
+            "title": title,
+            "title_text": title,
+            "description": description,
+            "developer": person(fields.get("assignee", [""])[0], location),
+        }
+        if read_pr_requests:
+            requested = set()
+            value = " ".join(fields.get("prs", [])).strip()
+            for reference in value.split(",") if value else ():
+                pr = pull_request_reference(reference, repository)
+                if pr is None or reference.strip().isdigit():
+                    raise OperationError(
+                        f"{location}: separate same-repository PR numbers or URLs with commas"
+                    )
+                requested.add(pr)
+            entry["requested_prs"] = sorted(requested)
+        entries.append(entry)
+    return entries
+
+
+def clear_pending_requirements(body):
+    _, found = sections(body)
+    start, end = found[PENDING_REQUIREMENTS]
+    lines = body.splitlines(keepends=True)
+    visible = mask_bot_regions(body).splitlines()
+    active = [i for i in range(start, end) if visible[i].strip()]
+    pending = lines[start:end]
+    if active:
+        pending = lines[start : active[0]]
+        for left, right in zip(active, active[1:]):
+            gap = lines[left + 1 : right]
+            if any(line.strip() for line in gap):
+                pending.extend(gap)
+        pending.extend(lines[active[-1] + 1 : end])
+    if not any("<!-- ucm-requirement-template" in line for line in pending):
+        newline = "\r\n" if lines[start - 1].endswith("\r\n") else "\n"
+        if not lines[start - 1].endswith(("\r", "\n")):
+            lines[start - 1] += newline
+        pending.insert(
+            0, newline + REQUIREMENT_TEMPLATE.replace("\n", newline) + newline * 2
+        )
+    return "".join(lines[:start] + pending + lines[end:])
+
+
 def parse_release(body, repository, *, read_pr_requests=False):
     from folding import unfold_requirements
 
-    body = unfold_requirements(body)
+    _, headings = sections(body)
+    compact = PENDING_REQUIREMENTS in headings
+    if not compact:
+        body = unfold_requirements(body)
     body = mask_bot_regions(body)
     lines, found = sections(body)
     if "Release Information" not in found:
@@ -234,6 +343,15 @@ def parse_release(body, repository, *, read_pr_requests=False):
             date.fromisoformat(info["release_date"])
         except ValueError:
             raise OperationError("release_date: use YYYY-MM-DD or TBD") from None
+    if compact:
+        change_start, change_end = found.get("Change Log", (0, 0))
+        return {
+            "version": info["version"],
+            "metadata": info,
+            "entries": parse_pending_requirements(body, repository, read_pr_requests),
+            "change_note": field("\n".join(lines[change_start:change_end]), "reason"),
+            "pending_intake": True,
+        }
     entries, keys = [], set()
     _, ranges = blocks(body)
     for first, last in ranges:
