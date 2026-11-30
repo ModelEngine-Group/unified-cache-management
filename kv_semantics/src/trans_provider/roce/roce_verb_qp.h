@@ -26,7 +26,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 #include "kv_types.h"
+#include "roce_select.h"
 #include "roce_wire.h"
 
 // The verbs types are only used through pointers here, so this header stays
@@ -151,6 +153,16 @@ private:
     ibv_cq* cq_{nullptr};
     ibv_qp* qp_{nullptr};
 };
+
+// Lists the (adapter, port, GID) triples the host could reach a store through,
+// so that neither the adapter nor the GID table index has to be configured by
+// hand.  Only active ports and RoCEv2 GIDs carrying an IPv4 address are listed;
+// the caller picks one out of the candidates with SelectPeerCandidate.
+//
+//   deviceFilter  empty means every adapter
+//   portFilter    0 means every port
+Status EnumeratePeerCandidates(const std::string& deviceFilter, std::uint32_t portFilter,
+                               std::vector<PeerCandidate>& candidates, std::string& error);
 
 // Next pseudo random PSN in the range used by the handshake.
 std::uint32_t NextPsn() noexcept;

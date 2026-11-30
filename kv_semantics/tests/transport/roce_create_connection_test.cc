@@ -129,20 +129,22 @@ TEST(CpuKvOverRoceCreateConnectionTest, AdoptsTheQueuePairCountOfTheStore)
     EXPECT_EQ(0U, server.ConnectionCount());
 }
 
-TEST(CpuKvOverRoceCreateConnectionTest, RejectsAMissingGidIndex)
+TEST(CpuKvOverRoceCreateConnectionTest, WorksWithoutAGidIndexOnTheSimulatedBackend)
 {
+    // The adapter and the GID are resolved from the store address on the verbs
+    // path; the simulated backend never opens an adapter, so it must not need
+    // them.  Port 1 refuses immediately, which keeps the case free of any
+    // listener and of the timing a real handshake would bring.
     TransportConfig config = MakeClientConfig();
     config.attrs.erase("roce_gid_index");
     roce::CpuKvOverRoceTransProvider provider(config);
 
     ConnectionHandles handles;
-    const Status status =
-        provider.CreateConnection("127.0.0.1", "127.0.0.1", 19001, 1, 500, handles);
-    EXPECT_EQ(StatusCode::INVALID_ARGUMENT, status.code);
-    EXPECT_NE(std::string::npos, status.message.find("roce_gid_index is required"));
+    const Status status = provider.CreateConnection("127.0.0.1", "127.0.0.1", 1, 1, 300, handles);
+    EXPECT_EQ(StatusCode::CONNECTION_ERROR, status.code) << status.message;
+    EXPECT_EQ(std::string::npos, status.message.find("roce_gid_index"));
     EXPECT_TRUE(handles.empty());
 }
-
 TEST(CpuKvOverRoceCreateConnectionTest, RejectsInvalidArguments)
 {
     roce::CpuKvOverRoceTransProvider provider(MakeClientConfig());

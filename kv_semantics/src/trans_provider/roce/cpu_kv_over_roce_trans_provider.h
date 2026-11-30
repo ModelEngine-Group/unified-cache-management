@@ -137,6 +137,8 @@ private:
 
     std::string Attr(const std::string& key) const;
 
+    bool HasAttr(const char* key) const;
+
     std::uint32_t ResolveTimeout(std::uint32_t timeout) const;
 
     std::uint32_t HandshakeTimeout() const;
@@ -150,6 +152,21 @@ private:
                     std::uint32_t timeout, TcpChannel& channel) const;
 
     Status OpenDevice(std::string& error);
+
+    // Opens the device the configuration asks for, or joins the process wide
+    // entry that already exists for the same (adapter, port, GID).
+    Status OpenDeviceWith(const VerbQpConfig& config, std::string& error);
+
+    // Fills adapter, port and GID from the host when they were not configured by
+    // hand: the route to remoteIp picks the local address, and the GID of the
+    // adapter that carries it is the one a link to that store has to use.
+    Status ResolvePeerDevice(const std::string& remoteIp, std::uint16_t port, VerbQpConfig& config,
+                             std::string& error) const;
+
+    // Reads the asu_roce_* knobs and overlays the identity that was resolved for
+    // the first store the provider connected to.
+    Status EffectiveConfig(const std::string& localIp, VerbQpConfig& config,
+                           std::string& error) const;
 
     // Capability block this provider advertises for a link that asked for qpNum
     // queue pairs.
@@ -232,6 +249,15 @@ private:
     // them can adopt a device while another registers memory, so the pointer is
     // published atomically instead of under one of two different locks.
     std::atomic<VerbDevice*> device_{nullptr};
+
+    // Identity the first connection resolved from its store address.  Every
+    // later call reads it back so that queue pairs, registrations and links all
+    // end up on the same adapter and GID.
+    mutable std::mutex configMutex_;
+
+    VerbQpConfig resolvedConfig_{};
+
+    bool deviceResolved_{false};
 };
 
 // Factory used by CreateTransProvider() once the ROCE provider type is wired in.

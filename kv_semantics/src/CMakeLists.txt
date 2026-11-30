@@ -48,7 +48,10 @@ target_link_libraries(kv_transport
 # <infiniband/verbs.h>.
 target_sources(kv_transport PRIVATE
     trans_provider/roce/cpu_kv_over_roce_trans_provider.cc
+    trans_provider/roce/roce_gid.cc
     trans_provider/roce/roce_process_state.cc
+    trans_provider/roce/roce_route.cc
+    trans_provider/roce/roce_select.cc
     trans_provider/roce/roce_tcp_channel.cc
 )
 if(BUILD_KV_CLIENT_PROVIDER_ROCE)

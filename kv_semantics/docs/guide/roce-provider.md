@@ -109,14 +109,43 @@ them into `TransportConfig::attrs` as `roce_*`.
 | `asu_roce_oob_bind_ip` | local IP | address the server binds |
 | `asu_roce_oob_connect_timeout_ms` | `3000` | TCP connect/accept timeout |
 | `asu_roce_handshake_timeout_ms` | `5000` | timeout of every message exchange |
-| `asu_roce_hca_name` | first device | HCA to open, for example `mlx5_0` |
-| `asu_roce_hca_port` | `1` | port of the HCA |
-| `asu_roce_gid_index` | required | GID table index to use; there is no automatic selection. Ask the fabric owner for the index whose GID carries the store address. |
+| `asu_roce_hca_name` | from the route | adapter to open, for example `mlx5_0`; empty means the adapter that carries the local address the route to the store picks |
+| `asu_roce_hca_port` | `1` | port of the adapter; when the adapter is resolved automatically, the first active port whose GID carries that local address wins |
+| `asu_roce_gid_index` | from the route | GID table index to use; empty means "the GID that carries the local address the route to the store picks" |
 | `asu_roce_sq_depth` / `asu_roce_rq_depth` / `asu_roce_cq_depth` | `256` / `64` / `512` | queue sizes |
 | `asu_roce_inline_threshold` | `0` | inline data size per send |
 | `asu_roce_sl`, `asu_roce_traffic_class` | `3`, `104` | service level and traffic class |
 | `asu_roce_qp_timeout`, `asu_roce_retry_cnt`, `asu_roce_rnr_retry`, `asu_roce_min_rnr_timer` | `17`, `7`, `7`, `12` | retransmission timers |
 | `asu_roce_qp_rd_atom` | `16` | outstanding read/atomic limit this end posts; the responder side accepts what the peer advertises, capped by the adapter |
+
+## Choosing the adapter and the GID
+
+Neither the adapter nor the GID table index has to be configured. Before the
+out-of-band TCP connection is opened, the provider asks the kernel which local
+IPv4 address it would source a connection to the store from (a UDP socket is
+connected, so the routing table answers without a packet leaving the host), then
+lists every active RoCEv2 GID of the host and picks the one that carries that
+address. The chosen `(adapter, port, GID)` becomes the identity of the provider:
+the queue pairs, the registrations and every later link reuse it.
+
+The rules, in order:
+
+1. A configured `asu_roce_hca_name` and `asu_roce_gid_index` are used as they
+   are; the automatic pass only runs when one of them is missing.
+2. `asu_roce_hca_port`, when set, restricts the search to that port. Without it,
+   every active port of every adapter is a candidate.
+3. The local address the route picked has to be carried by the GID. When nothing
+   matches, the connection fails with the candidates it saw, for example
+   `no RoCEv2 GID carries the local address 10.0.0.1; available: mlx5_0/1@3 (10.0.0.9)`.
+4. Without an address to match on - a store address that is not an IPv4 literal,
+   or a route the host cannot resolve - a single candidate is accepted, and more
+   than one is reported as ambiguous instead of guessed: a wrong adapter only
+   surfaces much later as a queue pair that never reaches the store.
+
+`asu_roce_local_ip` still wins when it is set: that address is the one the GID
+has to carry, and the route lookup is skipped. Memory registration needs the
+identity, so it has to happen after the first connection; the store already does
+that, it connects and then registers its KV buffers.
 
 Numeric values are range checked against the field widths of the verbs
 attributes and of the protocol tables. A value that is not a number, or that
@@ -193,11 +222,12 @@ one protection domain, while a deployment that drives several adapters - one per
 NUMA node, say - gets one device per triple instead of fighting over a single
 one. The GID belongs to the identity because the index of the local address ends
 up in the global route header of every queue pair, so two providers that only
-differ by `asu_local_ip` must not share a port. When the configuration
-leaves `asu_roce_hca_name` empty the driver picks the adapter and the resolved
-name goes into the key, so two providers that both asked for "any adapter" still
-share one. A candidate that turns out to duplicate an open device is closed
-again, since the GID can only be read once the port has been queried.
+differ by `asu_local_ip` must not share a port. When the configuration leaves
+`asu_roce_hca_name` empty, the adapter the route resolves to is opened and its
+resolved name goes into the key, so two providers that both asked for "any
+adapter" and reach the stores through the same adapter still share one. A
+candidate that turns out to duplicate an open device is closed again, since the
+GID can only be read once the port has been queried.
 A region registered through one provider stays visible to the others: a second
 provider can bind an address the first one registered, and `GetMemTokenId`
 resolves the handle from either. The handle space is shared as well, so handles
@@ -257,7 +287,10 @@ Verified:
 - clean failures when the peer is missing or the request exceeds the 32
   queue pair table;
 - memory registration and release bookkeeping (`CpuKvOverRoceMemoryTest`), with
-  and without a usable handle.
+  and without a usable handle;
+- the adapter and GID selection (`RoceSelectTest`, `RoceRouteTest`): the route
+  source lookup of a loopback peer, the address match, the adapter and port
+  filters, and the refusal to guess between several candidates.
 
 Not verified yet (needs two nodes with RoCE NICs):
 
