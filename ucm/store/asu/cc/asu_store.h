@@ -35,6 +35,10 @@ struct Config {
     std::uint64_t transportMaxInflightTasks{1024};
     std::uint64_t completionPollSpinLimit{16};
     std::uint64_t maxInflightBytes{1ULL << 30};
+    // Configuration key: asu_qp_num. Queue pairs to request per link; 0 keeps the
+    // transport default. The provider keeps the smaller of this and what the store
+    // accepts, and never more than its protocol maximum.
+    std::uint64_t transportQpNum{0};
     std::vector<std::size_t> tensorSizes;
     std::vector<std::uintptr_t> gpuKvBufferAddrs;
     std::vector<std::size_t> gpuKvBufferSizes;

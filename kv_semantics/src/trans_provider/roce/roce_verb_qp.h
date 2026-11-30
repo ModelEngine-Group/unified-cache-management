@@ -26,7 +26,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 #include "kv_types.h"
+#include "roce_select.h"
 #include "roce_wire.h"
 
 // The verbs types are only used through pointers here, so this header stays
@@ -103,6 +105,9 @@ public:
     std::uint8_t MaxQpRdAtom() const noexcept;
 
     std::uint32_t GidIndex() const noexcept;
+
+    // Port the GIDs were read from; 1 until Open succeeds.
+    std::uint32_t Port() const noexcept;
     const std::uint8_t* Gid() const noexcept;
     // Registers a memory region for the queue pairs of this device.  The
     // returned region is opaque to callers and rkey is what a peer needs to
@@ -118,6 +123,7 @@ private:
     std::uint8_t mtuCode_{5};
     std::uint8_t maxQpRdAtom_{1};
     std::uint32_t gidIndex_{0};
+    std::uint32_t port_{1};
     std::uint8_t gid_[16]{};
     std::string name_;
 };
@@ -151,6 +157,16 @@ private:
     ibv_cq* cq_{nullptr};
     ibv_qp* qp_{nullptr};
 };
+
+// Lists the (adapter, port, GID) triples the host could reach a store through,
+// so that neither the adapter nor the GID table index has to be configured by
+// hand.  Only active ports and RoCEv2 GIDs carrying an IPv4 address are listed;
+// the caller picks one out of the candidates with SelectPeerCandidate.
+//
+//   deviceFilter  empty means every adapter
+//   portFilter    0 means every port
+Status EnumeratePeerCandidates(const std::string& deviceFilter, std::uint32_t portFilter,
+                               std::vector<PeerCandidate>& candidates, std::string& error);
 
 // Next pseudo random PSN in the range used by the handshake.
 std::uint32_t NextPsn() noexcept;

@@ -1061,6 +1061,7 @@ TEST(KvClientImplTest, Config_LoadFromFileProvidesClientInitConfig)
         configFile << "transport.batch_store_io_num=12\n";
         configFile << "transport.delete_io_num=13\n";
         configFile << "transport.query_io_num=14\n";
+        configFile << "transport.qp_num=3\n";
         configFile << "transport.device_id=6\n";
         configFile << "transport.provider_type=fake\n";
         configFile << "transport.max_error_count=5\n";
@@ -1098,6 +1099,7 @@ TEST(KvClientImplTest, Config_LoadFromFileProvidesClientInitConfig)
         EXPECT_EQ(state->initConfigs[nodeId].batchStoreIoNum, std::size_t{12});
         EXPECT_EQ(state->initConfigs[nodeId].deleteIoNum, std::size_t{13});
         EXPECT_EQ(state->initConfigs[nodeId].queryIoNum, std::size_t{14});
+        EXPECT_EQ(state->initConfigs[nodeId].qpNum, std::uint32_t{3});
         EXPECT_EQ(state->initConfigs[nodeId].maxErrorCount, std::uint32_t{5});
         EXPECT_EQ(state->initConfigs[nodeId].completionPollSpinLimit, std::size_t{23});
     }

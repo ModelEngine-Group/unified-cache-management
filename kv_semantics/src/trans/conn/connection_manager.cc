@@ -78,8 +78,12 @@ Status ConnectionManager::AddGroup(const NodeEndpoint& endpoint, std::uint32_t q
             "ConnectionManager::AddGroup server capability query is not supported. Use default "
             "configurations instead");
     }
-    if (capabilities.ioQueueDepth != 0) {
-        maxInflightPerChannel_ = std::min(maxInflightPerChannel_, capabilities.ioQueueDepth);
+    if (capabilities.ioQueueDepth != 0 && capabilities.ioQueueDepth < maxInflightPerChannel_) {
+        KV_WARN_UNLIMITED(
+            "ConnectionManager::AddGroup max inflight per channel lowered to {} from {} by the "
+            "store ioQueueDepth",
+            capabilities.ioQueueDepth, maxInflightPerChannel_);
+        maxInflightPerChannel_ = capabilities.ioQueueDepth;
     }
 
     {
@@ -245,10 +249,13 @@ void ConnectionManager::RecoverLoop()
             std::uint32_t gid = grp->GetGroupId();
 
             std::vector<TransProvider::ConnectionHandle> new_handles;
+            // One queue pair per rebuilt channel: the group's other channels keep their own
+            // queue pairs, so replacing the drained channel one to one restores exactly the
+            // capacity that was lost.
             auto createStatus =
                 provider_.CreateConnection(localIp_, ep.ip, ep.port, 1, timeout_, new_handles);
 
-            if (!createStatus.ok()) {
+            if (!createStatus.ok() || new_handles.empty()) {
                 KV_DEBUG(
                     "ConnectionManager::RecoverLoop RebuildChannel FAILED, keep in drain_list for "
                     "retry group_id={}",
