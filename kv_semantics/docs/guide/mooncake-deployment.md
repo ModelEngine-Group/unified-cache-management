@@ -1,6 +1,8 @@
 <!-- Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved. -->
 # 在 Mooncake 中部署 KVClient FAKE 后端
 
+[English](./mooncake-deployment_en.md)
+
 已有的推理服务通过 Mooncake Store 读写 KV Cache。启用外部存储后端（`kvclient`）后，推理引擎继续使用原有的 Mooncake connector，由每个 Mooncake Client 在进程内加载 KVClient SDK：
 
 - **写入（Put）**：同时向 Mooncake 原生存储和 KVClient 提交写入，逐 key 合并结果；任一路完整写入成功即返回成功。
