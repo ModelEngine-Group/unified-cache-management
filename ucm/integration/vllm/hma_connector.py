@@ -2940,21 +2940,11 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         self._drain_best_effort_dump_tasks(finished_dumps)
         self._rank_consistency.finish_dump(finished_dumps)
         self._async_dump_req_ids.difference_update(finished_dumps)
-        # The scheduler delays freeing HBM blocks for every FAWA request
-        # (request_finished_all_groups always returns delay_free=True) and
-        # relies on this hook to release them.  Requests that never had a dump
-        # plan (e.g. fully served from the external cache, dump blocks: 0) are
-        # not in _async_dump_req_ids, so they must still be reported here;
-        # otherwise their blocks are never returned and the KV pool leaks one
-        # request worth of blocks per finished request until it deadlocks.
-        # Requests whose dump is still in flight stay in _async_dump_req_ids
-        # (just difference-updated above) and are intentionally excluded.
-        finished_sending = (
-            finished_req_ids
-            - self._async_dump_req_ids
-            - pending_async_loads
-            - finished_recving
-        )
+        # Only tracked dumps are reported here. Also reporting requests that
+        # had no dump plan would collide with the scheduler: a cancellation
+        # arriving in the same round as its async load completion frees the
+        # request first, and the next round's report trips its assertion.
+        finished_sending = finished_dumps - pending_async_loads - finished_recving
         return finished_sending or None, finished_recving or None
 
     def get_transfer_results(self, finished_req_ids: set[str]):
@@ -3025,11 +3015,15 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         block_ids: tuple[list[int], ...],
     ) -> tuple[bool, dict[str, object] | None]:
         # Scheduler side method.
-        # Return this request's block hashes (prefetch handle) with the response
-        # so the upper layer can prefetch on demand. Short requests that were not
-        # dumped have no requests_meta entry and yield None.
-        req_meta = self.requests_meta.get(request.request_id)
-        return True, build_kv_block_info(req_meta, enabled=self.enable_prefetch)
+        # Reuse UCMDirectConnector's completion rule: delay freeing this
+        # request's blocks only while an async dump is still tracked. Requests
+        # that were never dumped must not be delayed, otherwise the worker has
+        # nothing to report as finished_sending and their blocks leak.
+        # The returned handle still carries this request's block hashes
+        # (prefetch handle); requests without a requests_meta entry yield None.
+        if block_ids:
+            return self.request_finished(request, block_ids[0])
+        return self.request_finished(request, [])
 
 
 class UCMFAWALiteConnector(UCMLiteConnector):
