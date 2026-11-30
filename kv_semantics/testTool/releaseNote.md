@@ -7,6 +7,8 @@
 ## 2026-11-30
 
 - 变更：生成式批量 num 取消 65536 上限，批规模由使用者自定（仍要求正整数）；put/get 批条数超过 buffercount 时该任务按 build failed 跳过，进程以失败码退出。
+- 新增：多进程同名配置批量修改脚本 `scripts/change_conf.sh`——按固定描述文件 `scripts/change_conf.txt`（`file:<含 x 占位符的文件名> <编号范围>` + `item:<配置项>` + 顺序值行）一次改完 test_config_0/1/2/3... 这类多进程 conf，每个实例同一配置项可取不同值（绑核 / deviceid / 端口错开）；支持一个 file 块多 item、多 file 块、`-n` dry-run 预览、`-b` 修改前备份。
+- 新增：全部 kv client 类 conf（kv_client.conf、demo_cpuio/demo_npuio_kv_client.conf）尾部内嵌 M800 view service 配置模板（纯注释段，副本中取消注释启用）——master 角色 7 个必填 key（view.provider / view.role / view.listen_addr / view.ceph.mon_host / client_name / keyring / agent_lib）、worker 角色 3 个 key（view.provider / view.role / view.master_addrs）、通用可选参数（刷新间隔 / HTTP 超时 / 端点协议与端口）与 asu_ids 覆盖语义说明。
 
 ## 2026-11-29
 
