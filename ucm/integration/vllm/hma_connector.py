@@ -871,6 +871,13 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         role: KVConnectorRole,
         kv_cache_config: "KVCacheConfig",
     ):
+        # The FA and WA stores are not partitioned by stage: every stage would
+        # write the same keys into one namespace and overwrite the others.
+        if vllm_config.parallel_config.pipeline_parallel_size > 1:
+            raise ValueError(
+                "Pipeline parallelism is not supported for the current "
+                "model. Set pipeline_parallel_size=1."
+            )
         self._defer_scheduler_store = True
         super().__init__(vllm_config, role, kv_cache_config)
         self.hash_block_size = self.DEFAULT_HASH_BLOCK_SIZE

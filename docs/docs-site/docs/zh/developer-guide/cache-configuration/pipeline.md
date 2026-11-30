@@ -53,7 +53,7 @@ vLLM Connector 根据模型是否使用 MLA 决定 `share_buffer_enable` 的默�
 
 ## 流水线并行
 
-当 `pipeline_parallel_size > 1` 时，分层 connector 会为每个 PP stage 分配独立的
+当 `pipeline_parallel_size > 1` 时，connector 会为每个 PP stage 分配独立的
 store，而不是共用一个命名空间：
 
 | | 示例（PP=2，后端 `/data/ucm`，engine id `3f9c1a`，共 8 层） |
@@ -102,9 +102,8 @@ stage；其余 stage 再由一个 connector 自有的线程池并发查询，线
 为部分复用。stage 级加载错误仍会通过 `get_block_ids_with_load_errors()` 上报，作为
 兜底。
 
-**适用范围。** 该能力仅覆盖分层 connector + 各 stage 均可访问的共享 Posix 后端。
-非 Posix 后端与直连（非分层）connector 不在支持范围内，上下文并行与 PP 组合会在
-启动时被拒绝。
+**适用范围。** PP 要求各 stage 均可访问的共享 Posix 后端，非 Posix 后端不在支持
+范围内。上下文并行与 PP 组合需要使用分层模式。
 
 **从平铺布局升级。** 旧版本写入的数据直接位于配置的根目录下，而不是 stage 子目录；
 最早一版 PP 则写在 `pp_<rank>`（不带层后缀）下。升级后这两种布局都不会被命中，

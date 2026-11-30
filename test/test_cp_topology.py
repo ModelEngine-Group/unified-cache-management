@@ -212,7 +212,7 @@ class PPCombinationTests(unittest.TestCase):
         connector = next(
             n
             for n in tree.body
-            if isinstance(n, ast.ClassDef) and n.name == "UCMLayerWiseConnector"
+            if isinstance(n, ast.ClassDef) and n.name == "UCMDirectConnector"
         )
         methods = [
             n
