@@ -157,6 +157,10 @@ private:
     // entry that already exists for the same (adapter, port, GID).
     Status OpenDeviceWith(const VerbQpConfig& config, std::string& error);
 
+    // Remembers the identity a device was opened with.  Callers hold
+    // identityMutex_ so that device_ and resolvedConfig_ move together.
+    void RecordIdentity(const VerbDevice& device, const std::string& localIp);
+
     // Fills adapter, port and GID from the host when they were not configured by
     // hand: the route to remoteIp picks the local address, and the GID of the
     // adapter that carries it is the one a link to that store has to use.
@@ -266,6 +270,10 @@ private:
     // or from the store endpoints the configuration carries.  Every later call
     // reads it back so that queue pairs, registrations and links all end up on
     // the same adapter and GID.
+    // Serialises "decide the identity, open the device, publish both": without
+    // it two concurrent first connections can publish device_ and
+    // resolvedConfig_ from different (adapter, port, GID) triples.
+    mutable std::mutex identityMutex_;
     mutable std::mutex configMutex_;
 
     VerbQpConfig resolvedConfig_{};

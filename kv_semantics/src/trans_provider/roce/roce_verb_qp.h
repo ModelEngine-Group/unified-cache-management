@@ -105,6 +105,9 @@ public:
     std::uint8_t MaxQpRdAtom() const noexcept;
 
     std::uint32_t GidIndex() const noexcept;
+
+    // Port the GIDs were read from; 1 until Open succeeds.
+    std::uint32_t Port() const noexcept;
     const std::uint8_t* Gid() const noexcept;
     // Registers a memory region for the queue pairs of this device.  The
     // returned region is opaque to callers and rkey is what a peer needs to
@@ -120,6 +123,7 @@ private:
     std::uint8_t mtuCode_{5};
     std::uint8_t maxQpRdAtom_{1};
     std::uint32_t gidIndex_{0};
+    std::uint32_t port_{1};
     std::uint8_t gid_[16]{};
     std::string name_;
 };

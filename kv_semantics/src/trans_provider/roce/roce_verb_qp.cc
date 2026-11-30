@@ -132,6 +132,10 @@ Status EnumeratePeerCandidates(const std::string& deviceFilter, std::uint32_t po
     candidates.clear();
     error.clear();
 
+    // GIDs that cannot carry an IPv4 address are collected too: a host whose
+    // ports only publish RoCEv1 GIDs must not look like one without RDMA.
+    std::string seen;
+
     ibv_device** devices = ibv_get_device_list(nullptr);
     if (devices == nullptr) {
         error = VerbsError("ibv_get_device_list");
@@ -170,7 +174,13 @@ Status EnumeratePeerCandidates(const std::string& deviceFilter, std::uint32_t po
                     continue;
                 }
                 if (IsZeroGid(gid.raw)) { continue; }
-                if (!IsIpv4MappedGid(gid.raw)) { continue; }
+                if (!IsIpv4MappedGid(gid.raw)) {
+                    if (!seen.empty()) { seen += ", "; }
+                    seen += std::string(name) + "/" + std::to_string(port) + "@" +
+                            std::to_string(index) + "=" + GidText(gid.raw) +
+                            (ClassifyGid(gid.raw) == GidKind::RoceV2 ? " (RoCEv2)" : " (RoCEv1)");
+                    continue;
+                }
                 PeerCandidate candidate;
                 candidate.device = name;
                 candidate.port = port;
@@ -187,6 +197,7 @@ Status EnumeratePeerCandidates(const std::string& deviceFilter, std::uint32_t po
         error = "no RoCEv2 GID with an IPv4 address was found" +
                 (deviceFilter.empty() ? std::string() : " on adapter '" + deviceFilter + "'") +
                 "; check that the RDMA interfaces have IP addresses and that their ports are up";
+        if (!seen.empty()) { error += "; GIDs on this host: " + seen; }
         return Fail(StatusCode::INVALID_ARGUMENT, error);
     }
     return Status::OK();
@@ -217,6 +228,7 @@ VerbDevice& VerbDevice::operator=(VerbDevice&& other) noexcept
         mtuCode_ = other.mtuCode_;
         maxQpRdAtom_ = other.maxQpRdAtom_;
         gidIndex_ = other.gidIndex_;
+        port_ = other.port_;
         name_ = std::move(other.name_);
         std::memcpy(gid_, other.gid_, sizeof(gid_));
         other.context_ = nullptr;
@@ -299,6 +311,7 @@ Status VerbDevice::Open(const VerbQpConfig& config, VerbDevice& device, std::str
                             config.gidIndex, chosenIndex, gid, error);
     if (!picked.ok()) { return picked; }
     opened.gidIndex_ = static_cast<std::uint32_t>(chosenIndex);
+    opened.port_ = config.port;
     std::memcpy(opened.gid_, gid.raw, sizeof(opened.gid_));
     opened.name_ = std::move(selectedName);
 
@@ -337,6 +350,8 @@ std::uint8_t VerbDevice::MtuCode() const noexcept { return mtuCode_; }
 std::uint8_t VerbDevice::MaxQpRdAtom() const noexcept { return maxQpRdAtom_; }
 
 std::uint32_t VerbDevice::GidIndex() const noexcept { return gidIndex_; }
+
+std::uint32_t VerbDevice::Port() const noexcept { return port_; }
 
 const std::uint8_t* VerbDevice::Gid() const noexcept { return gid_; }
 

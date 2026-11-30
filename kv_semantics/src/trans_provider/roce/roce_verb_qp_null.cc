@@ -54,6 +54,8 @@ std::uint16_t VerbDevice::Lid() const noexcept { return 0; }
 std::uint8_t VerbDevice::MtuCode() const noexcept { return 5; }
 std::uint8_t VerbDevice::MaxQpRdAtom() const noexcept { return 1; }
 std::uint32_t VerbDevice::GidIndex() const noexcept { return 0; }
+
+std::uint32_t VerbDevice::Port() const noexcept { return 1; }
 const std::uint8_t* VerbDevice::Gid() const noexcept
 {
     static const std::uint8_t zero[16] = {};

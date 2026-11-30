@@ -398,6 +398,10 @@ Status CpuKvOverRoceTransProvider::OpenDevice(std::string& error)
 
 Status CpuKvOverRoceTransProvider::OpenDeviceWith(const VerbQpConfig& config, std::string& error)
 {
+    // Deciding the identity, opening the device and publishing both is one step:
+    // two concurrent first connections must not end up with device_ pointing at
+    // one adapter and resolvedConfig_ at another.
+    std::lock_guard<std::mutex> identityGuard(identityMutex_);
     if (device_.load(std::memory_order_acquire) != nullptr) { return Status::OK(); }
 
     // The GID is only known once the port has been queried, and it is part of the
@@ -413,18 +417,9 @@ Status CpuKvOverRoceTransProvider::OpenDeviceWith(const VerbQpConfig& config, st
     candidate->port = config.port;
     const DeviceKey key{candidate->name, candidate->port, candidate->device.GidIndex()};
 
-    {
-        std::lock_guard<std::mutex> configGuard(configMutex_);
-        if (!deviceResolved_) {
-            // Remember the identity that was actually opened, which is what later
-            // calls (queue pairs, registrations, further links) have to reuse.
-            resolvedConfig_ = config;
-            resolvedConfig_.hcaName = candidate->name;
-            resolvedConfig_.port = config.port;
-            resolvedConfig_.gidIndex = static_cast<int>(candidate->device.GidIndex());
-            deviceResolved_ = true;
-        }
-    }
+    // Remember the identity that was actually opened, which is what later calls
+    // (queue pairs, registrations, further links) have to reuse.
+    RecordIdentity(candidate->device, config.localIp);
 
     ProcessState& state = ProcessState::Instance();
     std::lock_guard<std::mutex> guard(state.deviceMutex);
@@ -436,6 +431,19 @@ Status CpuKvOverRoceTransProvider::OpenDeviceWith(const VerbQpConfig& config, st
     device_.store(&candidate->device, std::memory_order_release);
     state.devices.emplace(key, std::move(candidate));
     return Status::OK();
+}
+
+void CpuKvOverRoceTransProvider::RecordIdentity(const VerbDevice& device,
+                                                const std::string& localIp)
+{
+    std::lock_guard<std::mutex> guard(configMutex_);
+    if (deviceResolved_) { return; }
+    resolvedConfig_ = VerbQpConfig{};
+    resolvedConfig_.hcaName = device.Name();
+    resolvedConfig_.port = static_cast<std::uint8_t>(device.Port());
+    resolvedConfig_.gidIndex = static_cast<int>(device.GidIndex());
+    resolvedConfig_.localIp = localIp;
+    deviceResolved_ = true;
 }
 
 Status CpuKvOverRoceTransProvider::ResolvePeerDevice(const std::string& remoteIp,
@@ -458,9 +466,15 @@ Status CpuKvOverRoceTransProvider::ResolvePeerDevice(const std::string& remoteIp
     if (localAddress.empty() && IsIpv4Literal(remoteIp)) {
         std::string routed;
         std::string routeError;
-        if (ResolveRouteSourceIpv4(remoteIp, port, routed, routeError).ok()) {
-            localAddress = routed;
+        const Status routeStatus = ResolveRouteSourceIpv4(remoteIp, port, routed, routeError);
+        if (!routeStatus.ok()) {
+            // Without a route the link cannot reach the store whatever adapter is
+            // picked, so say that instead of falling through to an ambiguity report
+            // that blames the store address the operator has no reason to change.
+            error = "no route to the store address " + remoteIp + ": " + routeError;
+            return Failure(StatusCode::CONNECTION_ERROR, error);
         }
+        localAddress = routed;
     }
 
     const std::uint32_t portFilter = HasAttr("roce_hca_port") ? config.port : 0;
@@ -469,8 +483,8 @@ Status CpuKvOverRoceTransProvider::ResolvePeerDevice(const std::string& remoteIp
     if (!listed.ok()) { return listed; }
 
     PeerCandidate chosen;
-    Status selected =
-        SelectPeerCandidate(candidates, config.hcaName, portFilter, localAddress, chosen, error);
+    Status selected = SelectPeerCandidate(candidates, config.hcaName, portFilter, config.gidIndex,
+                                          localAddress, chosen, error);
     if (!selected.ok()) { return selected; }
 
     config.hcaName = chosen.device;
@@ -495,11 +509,12 @@ Status CpuKvOverRoceTransProvider::EffectiveConfig(const std::string& localIp, V
         return Status::OK();
     }
     // A device that BindMemory adopted from a registration is enough for the queue
-    // pairs: the adapter name and the GID index are the identity, and both are on
-    // the device itself.
+    // pairs: the adapter, the port and the GID index are the identity, and all
+    // three are on the device itself.
     const VerbDevice* open = device_.load(std::memory_order_acquire);
     if (open != nullptr) {
         config.hcaName = open->Name();
+        config.port = static_cast<std::uint8_t>(open->Port());
         config.gidIndex = static_cast<int>(open->GidIndex());
     }
     return Status::OK();
@@ -546,6 +561,7 @@ Status CpuKvOverRoceTransProvider::EnsureIdentity(const std::string& peerIp,
 
 Status CpuKvOverRoceTransProvider::AdoptOpenDevice(std::string& error)
 {
+    std::lock_guard<std::mutex> identityGuard(identityMutex_);
     ProcessState& state = ProcessState::Instance();
     DeviceEntry* chosen = nullptr;
     std::string listing;
@@ -573,16 +589,7 @@ Status CpuKvOverRoceTransProvider::AdoptOpenDevice(std::string& error)
                 "asu_shared_provider=1 so links and registrations share a provider";
         return Failure(StatusCode::INVALID_ARGUMENT, error);
     }
-    {
-        std::lock_guard<std::mutex> configGuard(configMutex_);
-        if (!deviceResolved_) {
-            resolvedConfig_ = VerbQpConfig{};
-            resolvedConfig_.hcaName = chosen->name;
-            resolvedConfig_.port = chosen->port;
-            resolvedConfig_.gidIndex = static_cast<int>(chosen->device.GidIndex());
-            deviceResolved_ = true;
-        }
-    }
+    RecordIdentity(chosen->device, std::string());
     return Status::OK();
 }
 
@@ -1291,6 +1298,7 @@ Status CpuKvOverRoceTransProvider::BindMemory(const std::vector<BindMemoryDesc>&
 
     // Commit the adopted device only now that every descriptor passed.
     if (seeded != nullptr && device_.load(std::memory_order_acquire) == nullptr) {
+        std::lock_guard<std::mutex> identityGuard(identityMutex_);
         VerbDevice* expected = nullptr;
         if (!device_.compare_exchange_strong(expected, seeded, std::memory_order_acq_rel)) {
             if (expected != seeded) {
@@ -1298,6 +1306,9 @@ Status CpuKvOverRoceTransProvider::BindMemory(const std::vector<BindMemoryDesc>&
                                "the covering registrations belong to another (adapter, port) pair");
             }
         }
+        // Adopting the device also fixes the identity: the registrations this
+        // provider binds only produce tokens on that one adapter.
+        RecordIdentity(*seeded, std::string());
     }
 
     // The token travels through untouched, so GetMemTokenId() on the returned

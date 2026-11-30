@@ -52,7 +52,7 @@ TEST(RoceSelectTest, SelectsTheOnlyCandidate)
     };
     PeerCandidate chosen;
     std::string error;
-    ASSERT_TRUE(roce::SelectPeerCandidate(candidates, "", 0, "", chosen, error).ok()) << error;
+    ASSERT_TRUE(roce::SelectPeerCandidate(candidates, "", 0, -1, "", chosen, error).ok()) << error;
     EXPECT_EQ("mlx5_0", chosen.device);
     EXPECT_EQ(1U, chosen.port);
     EXPECT_EQ(3U, chosen.gidIndex);
@@ -62,7 +62,7 @@ TEST(RoceSelectTest, MatchesTheLocalAddressTheRoutePicked)
 {
     PeerCandidate chosen;
     std::string error;
-    ASSERT_TRUE(roce::SelectPeerCandidate(TwoAdapters(), "", 0, "10.0.1.1", chosen, error).ok())
+    ASSERT_TRUE(roce::SelectPeerCandidate(TwoAdapters(), "", 0, -1, "10.0.1.1", chosen, error).ok())
         << error;
     EXPECT_EQ("mlx5_1", chosen.device);
     EXPECT_EQ(5U, chosen.gidIndex);
@@ -76,7 +76,7 @@ TEST(RoceSelectTest, FiltersByAdapterAndPort)
 
     PeerCandidate chosen;
     std::string error;
-    ASSERT_TRUE(roce::SelectPeerCandidate(candidates, "mlx5_0", 2, "", chosen, error).ok())
+    ASSERT_TRUE(roce::SelectPeerCandidate(candidates, "mlx5_0", 2, -1, "", chosen, error).ok())
         << error;
     EXPECT_EQ("mlx5_0", chosen.device);
     EXPECT_EQ(2U, chosen.port);
@@ -88,7 +88,7 @@ TEST(RoceSelectTest, ReportsTheCandidatesItCouldNotMatch)
     PeerCandidate chosen;
     std::string error;
     const Status status =
-        roce::SelectPeerCandidate(TwoAdapters(), "", 0, "192.0.2.1", chosen, error);
+        roce::SelectPeerCandidate(TwoAdapters(), "", 0, -1, "192.0.2.1", chosen, error);
     EXPECT_EQ(StatusCode::INVALID_ARGUMENT, status.code);
     EXPECT_NE(std::string::npos, error.find("192.0.2.1"));
     EXPECT_NE(std::string::npos, error.find("mlx5_0/1@3 (10.0.0.1)"));
@@ -99,9 +99,29 @@ TEST(RoceSelectTest, RejectsAmbiguityInsteadOfGuessing)
 {
     PeerCandidate chosen;
     std::string error;
-    const Status status = roce::SelectPeerCandidate(TwoAdapters(), "", 0, "", chosen, error);
+    const Status status = roce::SelectPeerCandidate(TwoAdapters(), "", 0, -1, "", chosen, error);
     EXPECT_EQ(StatusCode::INVALID_ARGUMENT, status.code);
     EXPECT_NE(std::string::npos, error.find("asu_roce_gid_index"));
+}
+
+TEST(RoceSelectTest, KeepsTheGidIndexTheOperatorConfigured)
+{
+    PeerCandidate chosen;
+    std::string error;
+    ASSERT_TRUE(roce::SelectPeerCandidate(TwoAdapters(), "", 0, 5, "", chosen, error).ok())
+        << error;
+    EXPECT_EQ("mlx5_1", chosen.device);
+    EXPECT_EQ(5U, chosen.gidIndex);
+}
+
+TEST(RoceSelectTest, ReportsAGidIndexNoCandidateCarries)
+{
+    PeerCandidate chosen;
+    std::string error;
+    const Status status = roce::SelectPeerCandidate(TwoAdapters(), "", 0, 7, "", chosen, error);
+    EXPECT_EQ(StatusCode::INVALID_ARGUMENT, status.code);
+    EXPECT_NE(std::string::npos, error.find("gid_index 7"));
+    EXPECT_NE(std::string::npos, error.find("mlx5_0/1@3 (10.0.0.1)"));
 }
 
 TEST(RoceSelectTest, RejectsAnEmptyCandidateList)
@@ -109,7 +129,7 @@ TEST(RoceSelectTest, RejectsAnEmptyCandidateList)
     PeerCandidate chosen;
     std::string error;
     const Status status =
-        roce::SelectPeerCandidate(std::vector<PeerCandidate>(), "", 0, "", chosen, error);
+        roce::SelectPeerCandidate(std::vector<PeerCandidate>(), "", 0, -1, "", chosen, error);
     EXPECT_EQ(StatusCode::INVALID_ARGUMENT, status.code);
     EXPECT_NE(std::string::npos, error.find("available: none"));
 }

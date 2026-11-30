@@ -134,13 +134,19 @@ The rules, in order:
    are; the automatic pass only runs when one of them is missing.
 2. `asu_roce_hca_port`, when set, restricts the search to that port. Without it,
    every active port of every adapter is a candidate.
-3. The local address the route picked has to be carried by the GID. When nothing
+3. `asu_roce_gid_index` narrows the search instead of being overwritten: only a
+   GID with that table index is a candidate, even when the adapter is left
+   open. A value that no active port carries fails the connection with the
+   candidates that were seen, rather than silently using another GID.
+4. The local address the route picked has to be carried by the GID. When nothing
    matches, the connection fails with the candidates it saw, for example
    `no RoCEv2 GID carries the local address 10.0.0.1; available: mlx5_0/1@3 (10.0.0.9)`.
-4. Without an address to match on - a store address that is not an IPv4 literal,
+5. Without an address to match on - a store address that is not an IPv4 literal,
    or a route the host cannot resolve - a single candidate is accepted, and more
    than one is reported as ambiguous instead of guessed: a wrong adapter only
-   surfaces much later as a queue pair that never reaches the store.
+   surfaces much later as a queue pair that never reaches the store. An IPv4
+   store address the host has no route to fails with `no route to the store
+   address ...` and the OS error, because no choice of adapter would help.
 
 `asu_roce_local_ip` still wins when it is set: that address is the one the GID
 has to carry, and the route lookup is skipped. Memory registration needs the

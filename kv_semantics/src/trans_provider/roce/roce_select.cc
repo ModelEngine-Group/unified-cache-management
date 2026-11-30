@@ -31,16 +31,32 @@ Status Fail(StatusCode code, const std::string& message) { return Status::Error(
 
 std::vector<PeerCandidate> FilterCandidates(const std::vector<PeerCandidate>& candidates,
                                             const std::string& requestedDevice,
-                                            std::uint32_t requestedPort)
+                                            std::uint32_t requestedPort, int requestedGidIndex)
 {
     std::vector<PeerCandidate> filtered;
     filtered.reserve(candidates.size());
     for (const auto& candidate : candidates) {
         if (!requestedDevice.empty() && candidate.device != requestedDevice) { continue; }
         if (requestedPort != 0 && candidate.port != requestedPort) { continue; }
+        if (requestedGidIndex >= 0 &&
+            candidate.gidIndex != static_cast<std::uint32_t>(requestedGidIndex)) {
+            continue;
+        }
         filtered.push_back(candidate);
     }
     return filtered;
+}
+
+// Spells out the filters that were applied, so a failure names the setting to
+// look at instead of blaming the address the operator cannot change.
+std::string DescribeFilters(const std::string& requestedDevice, std::uint32_t requestedPort,
+                            int requestedGidIndex)
+{
+    std::string text =
+        "adapter '" + (requestedDevice.empty() ? std::string("any") : requestedDevice) +
+        "', port " + (requestedPort == 0 ? std::string("any") : std::to_string(requestedPort));
+    if (requestedGidIndex >= 0) { text += ", gid_index " + std::to_string(requestedGidIndex); }
+    return text;
 }
 
 }  // namespace
@@ -60,16 +76,15 @@ std::string DescribeCandidates(const std::vector<PeerCandidate>& candidates)
 
 Status SelectPeerCandidate(const std::vector<PeerCandidate>& candidates,
                            const std::string& requestedDevice, std::uint32_t requestedPort,
-                           const std::string& localAddress, PeerCandidate& chosen,
-                           std::string& error)
+                           int requestedGidIndex, const std::string& localAddress,
+                           PeerCandidate& chosen, std::string& error)
 {
     error.clear();
     const std::vector<PeerCandidate> filtered =
-        FilterCandidates(candidates, requestedDevice, requestedPort);
+        FilterCandidates(candidates, requestedDevice, requestedPort, requestedGidIndex);
     if (filtered.empty()) {
-        error = "no RoCEv2 GID with an IPv4 address matches adapter '" +
-                (requestedDevice.empty() ? std::string("any") : requestedDevice) + "' and port " +
-                (requestedPort == 0 ? std::string("any") : std::to_string(requestedPort)) +
+        error = "no RoCEv2 GID with an IPv4 address matches " +
+                DescribeFilters(requestedDevice, requestedPort, requestedGidIndex) +
                 "; available: " + DescribeCandidates(candidates);
         return Fail(StatusCode::INVALID_ARGUMENT, error);
     }
@@ -94,8 +109,8 @@ Status SelectPeerCandidate(const std::vector<PeerCandidate>& candidates,
     // Without an address to match on, guessing among several adapters or ports
     // would only surface much later as a queue pair that cannot reach the store.
     error = "several RoCEv2 GIDs could reach the store (" + DescribeCandidates(filtered) +
-            "); set asu_roce_hca_name and asu_roce_gid_index to pick one, or use an IPv4 "
-            "store address so the route can choose";
+            "); set asu_roce_hca_name (and asu_roce_hca_port or asu_roce_gid_index) to "
+            "pick one, or use an IPv4 store address so the route can choose";
     return Fail(StatusCode::INVALID_ARGUMENT, error);
 }
 

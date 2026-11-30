@@ -46,18 +46,19 @@ std::string DescribeCandidates(const std::vector<PeerCandidate>& candidates);
 
 // Picks the candidate a link to localAddress should use.
 //
-//   requestedDevice  empty means any adapter
-//   requestedPort    0 means any port
-//   localAddress     the address the kernel would source from, empty when the
-//                    peer address is not an IPv4 one
+//   requestedDevice   empty means any adapter
+//   requestedPort     0 means any port
+//   requestedGidIndex the GID table index the operator pinned, -1 means any
+//   localAddress      the address the kernel would source from, empty when the
+//                     peer address is not an IPv4 one
 //
 // An address match wins; without one a single candidate is accepted, and more
 // than one is reported as ambiguous instead of guessed, because picking the
 // wrong adapter shows up much later as an unreachable queue pair.
 Status SelectPeerCandidate(const std::vector<PeerCandidate>& candidates,
                            const std::string& requestedDevice, std::uint32_t requestedPort,
-                           const std::string& localAddress, PeerCandidate& chosen,
-                           std::string& error);
+                           int requestedGidIndex, const std::string& localAddress,
+                           PeerCandidate& chosen, std::string& error);
 
 // Picks the address whose route decides the adapter and the GID.  A link being
 // created knows its peer, so that address wins; a provider that only registers
