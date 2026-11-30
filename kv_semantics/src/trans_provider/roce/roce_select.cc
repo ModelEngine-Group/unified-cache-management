@@ -99,5 +99,15 @@ Status SelectPeerCandidate(const std::vector<PeerCandidate>& candidates,
     return Fail(StatusCode::INVALID_ARGUMENT, error);
 }
 
+std::string SelectResolutionTarget(const std::string& remoteIp,
+                                   const std::vector<std::string>& endpoints)
+{
+    if (!remoteIp.empty()) { return remoteIp; }
+    for (const std::string& endpoint : endpoints) {
+        if (!endpoint.empty()) { return endpoint; }
+    }
+    return std::string();
+}
+
 }  // namespace roce
 }  // namespace kv

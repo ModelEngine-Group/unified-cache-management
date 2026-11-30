@@ -130,6 +130,26 @@ TEST(RoceRouteTest, AcceptsOnlyIpv4Literals)
     EXPECT_FALSE(IsIpv4Literal("10.0.0"));
 }
 
+TEST(RoceSelectTest, ResolvesThePeerOfTheLinkBeingCreated)
+{
+    EXPECT_EQ("10.0.0.9", roce::SelectResolutionTarget("10.0.0.9", {"10.0.0.1"}));
+}
+
+TEST(RoceSelectTest, FallsBackToTheFirstConfiguredEndpoint)
+{
+    EXPECT_EQ("10.0.0.2", roce::SelectResolutionTarget("", {"", "10.0.0.2", "10.0.0.3"}));
+}
+
+TEST(RoceSelectTest, HasNoTargetWithoutAPeerOrAnEndpoint)
+{
+    EXPECT_TRUE(roce::SelectResolutionTarget("", {}).empty());
+}
+
+TEST(RoceSelectTest, IgnoresEmptyEndpoints)
+{
+    EXPECT_TRUE(roce::SelectResolutionTarget("", {"", ""}).empty());
+}
+
 TEST(RoceRouteTest, LoopbackRoutesToLoopback)
 {
     std::string source;

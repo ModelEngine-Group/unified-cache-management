@@ -371,20 +371,26 @@ Status CpuKvOverRoceTransProvider::BuildVerbConfig(const std::string& localIp, V
 Status CpuKvOverRoceTransProvider::OpenDevice(std::string& error)
 {
     if (device_.load(std::memory_order_acquire) != nullptr) {
-        // The device was fixed by the first thing that needed it, either this
-        // provider's own configuration or a registration it bound.
+        // The device was fixed by the first thing that needed it: this provider's
+        // own configuration, a registration it bound, or the route to the store.
         return Status::OK();
     }
+
+    // Memory has to be registered on the protection domain the queue pairs use.
+    // A provider that only registers memory has no link to learn the store from,
+    // but its configuration still carries the store address the client was built
+    // with, which is enough for the same route-and-GID choice a link makes.
+    Status ensured = EnsureIdentity(std::string(), std::string(), 0, error);
+    if (!ensured.ok()) { return ensured; }
+    if (device_.load(std::memory_order_acquire) != nullptr) { return Status::OK(); }
+
     VerbQpConfig verbConfig;
     Status built = EffectiveConfig(std::string(), verbConfig, error);
     if (!built.ok()) { return built; }
     if (verbConfig.gidIndex < 0) {
-        // Memory has to be registered on the protection domain the queue pairs
-        // use, so the adapter has to be known first.  The store connects before
-        // it registers, which is what makes that order safe to require.
         error =
-            "no RDMA device has been resolved yet; the provider picks one from the first "
-            "store address it connects to, so register memory after the first connection";
+            "no RDMA device has been resolved yet and no other provider in this process "
+            "opened one";
         return Failure(StatusCode::NOT_INITIALIZED, error);
     }
     return OpenDeviceWith(verbConfig, error);
@@ -486,6 +492,87 @@ Status CpuKvOverRoceTransProvider::EffectiveConfig(const std::string& localIp, V
     config.port = resolvedConfig_.port;
     config.gidIndex = resolvedConfig_.gidIndex;
     if (config.localIp.empty()) { config.localIp = resolvedConfig_.localIp; }
+    return Status::OK();
+}
+
+Status CpuKvOverRoceTransProvider::EnsureIdentity(const std::string& peerIp,
+                                                  const std::string& localIp, std::uint16_t port,
+                                                  std::string& error)
+{
+    if (device_.load(std::memory_order_acquire) != nullptr) { return Status::OK(); }
+    if (!UseVerbsBackend()) {
+        // The simulated backend never reaches a NIC, so there is nothing to pick.
+        return Status::OK();
+    }
+
+    VerbQpConfig config;
+    const std::string matchAddress = localIp.empty() ? Attr("roce_local_ip") : localIp;
+    Status built = EffectiveConfig(matchAddress, config, error);
+    if (!built.ok()) { return built; }
+
+    // An adapter and a GID configured by hand need no route: a pinned deployment
+    // is left exactly as it is.
+    if (config.gidIndex >= 0 && !config.hcaName.empty()) { return OpenDeviceWith(config, error); }
+
+    std::vector<std::string> endpoints;
+    endpoints.reserve(config_.endpoints.size());
+    for (const NodeEndpoint& endpoint : config_.endpoints) {
+        if (!endpoint.ip.empty()) { endpoints.push_back(endpoint.ip); }
+    }
+    const std::string peer = SelectResolutionTarget(peerIp, endpoints);
+    Status resolved = ResolvePeerDevice(peer, port, config, error);
+    if (resolved.ok()) { return OpenDeviceWith(config, error); }
+
+    // The route could not decide: the store is unreachable from this host, or
+    // every candidate is ambiguous.  A registration-only provider is exactly the
+    // case where another instance in this process already connected, so adopt the
+    // device that produced the registrations it is about to bind.
+    const std::string resolveError = error;
+    Status adopted = AdoptOpenDevice(error);
+    if (adopted.ok()) { return adopted; }
+    error = resolveError + "; " + error;
+    return Failure(resolved.code, error);
+}
+
+Status CpuKvOverRoceTransProvider::AdoptOpenDevice(std::string& error)
+{
+    ProcessState& state = ProcessState::Instance();
+    DeviceEntry* chosen = nullptr;
+    std::string listing;
+    {
+        std::lock_guard<std::mutex> guard(state.deviceMutex);
+        for (const auto& entry : state.devices) {
+            if (!listing.empty()) { listing += ", "; }
+            listing += entry.second->name + "@" + std::to_string(entry.second->device.GidIndex());
+            if (chosen == nullptr) { chosen = entry.second.get(); }
+        }
+        if (state.devices.size() == 1U) {
+            // The entries outlive this provider, so the pointer stays valid.
+            device_.store(&chosen->device, std::memory_order_release);
+        }
+    }
+    if (state.devices.empty()) {
+        error =
+            "no RDMA device is open in this process yet, and none could be resolved from the "
+            "configured store address";
+        return Failure(StatusCode::NOT_INITIALIZED, error);
+    }
+    if (device_.load(std::memory_order_acquire) == nullptr) {
+        error = "several RDMA devices are in use (" + listing +
+                "); set roce_hca_name and roce_gid_index to pick one for this provider, or set "
+                "asu_shared_provider=1 so links and registrations share a provider";
+        return Failure(StatusCode::INVALID_ARGUMENT, error);
+    }
+    {
+        std::lock_guard<std::mutex> configGuard(configMutex_);
+        if (!deviceResolved_) {
+            resolvedConfig_ = VerbQpConfig{};
+            resolvedConfig_.hcaName = chosen->name;
+            resolvedConfig_.port = chosen->port;
+            resolvedConfig_.gidIndex = static_cast<int>(chosen->device.GidIndex());
+            deviceResolved_ = true;
+        }
+    }
     return Status::OK();
 }
 
@@ -908,11 +995,11 @@ Status CpuKvOverRoceTransProvider::CreateConnection(
         Status built = BuildVerbConfig(localIp, checked, configError);
         if (!built.ok()) { return Failure(built.code, configError); }
         if (UseVerbsBackend()) {
-            Status resolved =
-                ResolvePeerDevice(remoteIp, static_cast<std::uint16_t>(port), checked, configError);
-            if (!resolved.ok()) { return Failure(resolved.code, configError); }
-            Status device = OpenDeviceWith(checked, configError);
-            if (!device.ok()) { return Failure(device.code, configError); }
+            // The first thing that needs the identity settles it: a link, or the
+            // registration that came before it.  Every later call reuses it.
+            Status identity =
+                EnsureIdentity(remoteIp, localIp, static_cast<std::uint16_t>(port), configError);
+            if (!identity.ok()) { return Failure(identity.code, configError); }
         }
     }
 
@@ -1171,9 +1258,14 @@ Status CpuKvOverRoceTransProvider::BindMemory(const std::vector<BindMemoryDesc>&
             // The token of a real registration is its rkey, and an rkey is only
             // valid on the device that produced it.
             if (deviceMismatch) {
+                const VerbDevice* mine = device_.load(std::memory_order_acquire);
+                const std::string used =
+                    mine == nullptr ? std::string("no device has been opened for this provider yet")
+                                    : "this provider uses " + mine->Name() + "@" +
+                                          std::to_string(mine->GidIndex());
                 return Failure(StatusCode::UNSUPPORTED,
-                               "the covering registration belongs to another (adapter, port) "
-                               "pair");
+                               "the covering registration belongs to another adapter (" + used +
+                                   "); a token is only valid on the device that produced it");
             }
             return Failure(StatusCode::UNSUPPORTED,
                            "binding memory that this provider did not register is not supported");

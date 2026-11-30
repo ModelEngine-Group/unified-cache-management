@@ -59,5 +59,13 @@ Status SelectPeerCandidate(const std::vector<PeerCandidate>& candidates,
                            const std::string& localAddress, PeerCandidate& chosen,
                            std::string& error);
 
+// Picks the address whose route decides the adapter and the GID.  A link being
+// created knows its peer, so that address wins; a provider that only registers
+// memory has no link and uses the first store endpoint it was configured with.
+// An empty result means no store address is known, and the match then falls back
+// to the configured local address.
+std::string SelectResolutionTarget(const std::string& remoteIp,
+                                   const std::vector<std::string>& endpoints);
+
 }  // namespace roce
 }  // namespace kv

@@ -163,6 +163,18 @@ private:
     Status ResolvePeerDevice(const std::string& remoteIp, std::uint16_t port, VerbQpConfig& config,
                              std::string& error) const;
 
+    // Settles the (adapter, port, GID) this provider registers memory on and
+    // connects with.  peerIp is the store of the link being created and is empty
+    // for a provider that only registers memory; localIp is the address to match
+    // when the route cannot be asked.  The first caller fixes the identity.
+    Status EnsureIdentity(const std::string& peerIp, const std::string& localIp, std::uint16_t port,
+                          std::string& error);
+
+    // Last resort when the route cannot pick a device: adopt the only adapter a
+    // provider in this process already opened.  More than one is reported with
+    // the triples and with the knobs that would settle it.
+    Status AdoptOpenDevice(std::string& error);
+
     // Reads the asu_roce_* knobs and overlays the identity that was resolved for
     // the first store the provider connected to.
     Status EffectiveConfig(const std::string& localIp, VerbQpConfig& config,

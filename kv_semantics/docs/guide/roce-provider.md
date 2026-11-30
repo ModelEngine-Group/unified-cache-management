@@ -251,6 +251,20 @@ record for a `verbs` provider to address, and a real region must not have its
 `rkey` replaced by a synthetic token, so a mismatch is refused with
 `UNSUPPORTED` as well.
 
+The identity does not have to come from a link. A provider settles it the first
+time anything needs it, so a client that keeps registration on one provider and
+links on another still gets a usable protection domain: a link asks the route of
+its peer address, while a provider that only registers memory uses the first
+su_ips entry its configuration was built with. When that route leads nowhere,
+the provider adopts the only device another provider in the process already
+opened; more than one is reported with the triples and with the knobs that settle
+it (su_roce_hca_name, su_roce_gid_index), because guessing would register
+memory on an adapter the links do not use. The invariant stays the same: one
+provider instance is one (adapter, port, GID), and the memory it registers has to
+live on the adapter its links use. Store addresses spread over two adapters
+cannot be served by one registration, which needs one provider - or one token per
+adapter - per adapter.
+
 ## Server side concurrency
 
 A link listens on `asu_roce_oob_bind_ip` (or `asu_local_ip`) and the control
