@@ -2114,6 +2114,18 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         super().__init__(
             vllm_config=vllm_config, role=role, kv_cache_config=kv_cache_config
         )
+        if self._is_pp:
+            store_config = self.connector_configs[0]["ucm_connector_config"]
+            pipeline = store_config.get("store_pipeline")
+            backends = store_config.get("storage_backends")
+            if pipeline not in ("Cache|Posix", "Posix") or not backends:
+                raise ValueError(
+                    "The current model with pipeline parallelism (PP) cannot use "
+                    "a memory-only cache: set store_pipeline to 'Cache|Posix' and "
+                    "configure a storage_backends shared by all PP stages "
+                    f"(got store_pipeline={pipeline!r}, "
+                    f"storage_backends={backends!r})."
+                )
         self._skip_null_vllm_blocks = True
         self._stage_hasher = None
         self._stage_hashers: dict[int, Optional[RequestHasher]] = {}
