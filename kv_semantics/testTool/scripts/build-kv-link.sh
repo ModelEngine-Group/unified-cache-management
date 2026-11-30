@@ -199,7 +199,7 @@ if [ "${MODE}" = "cpu" ]; then
         -DRUNTIME_ENVIRONMENT=simu -DCMAKE_BUILD_TYPE=${BUILD_TYPE} \
         -DBUILD_KV_CLIENT_PROVIDER_ROCE=ON -DBUILD_KV_CLIENT_PROVIDER_FAKE=ON \
         -DBUILD_KV_CLIENT_PROVIDER_HCCP_KV_OVER_ROCE=OFF
-    cmake --build "${KV_SEMANTICS_ROOT}/build-kv" --target kv_client -j "$(nproc)"
+    cmake --build "${KV_SEMANTICS_ROOT}/build-kv" --target kv_client -j6
 else
     echo "===== [1/2] 构建 kv client（HCCP KV-over-RoCE + RoCE + FAKE 三 provider：RUNTIME_ENVIRONMENT=ascend，BUILD_KV_CLIENT_PROVIDER_HCCP_KV_OVER_ROCE=ON，BUILD_KV_CLIENT_PROVIDER_ROCE=ON，BUILD_KV_CLIENT_PROVIDER_FAKE=ON，build-type=${BUILD_TYPE}）====="
     cmake -S "${KV_SEMANTICS_ROOT}" -B "${KV_SEMANTICS_ROOT}/build-kv" \
@@ -207,7 +207,7 @@ else
         -DBUILD_KV_CLIENT_PROVIDER_HCCP_KV_OVER_ROCE=ON \
         -DBUILD_KV_CLIENT_PROVIDER_ROCE=ON -DBUILD_KV_CLIENT_PROVIDER_FAKE=ON \
         -DKV_CLIENT_CANN_ROOT="${ASCEND_HOME_PATH}"
-    cmake --build "${KV_SEMANTICS_ROOT}/build-kv" --target kv_client -j "$(nproc)"
+    cmake --build "${KV_SEMANTICS_ROOT}/build-kv" --target kv_client -j6
 fi
 
 # ---- 步骤 2/2：构建 testTool（链接 build-kv 预构建产物；首次配置需联网拉取 fmt/spdlog）。
@@ -219,12 +219,12 @@ if [ "${MODE}" = "cpu" ]; then
     echo "===== [2/2] 构建 testTool（build-type=${BUILD_TYPE}）====="
     cmake -S "${TESTTOOL_ROOT}" -B "${TESTTOOL_ROOT}/build" -DCMAKE_BUILD_TYPE=${BUILD_TYPE} \
         -DTESTTOOL_ENABLE_ASCEND=OFF
-    cmake --build "${TESTTOOL_ROOT}/build" -j "$(nproc)"
+    cmake --build "${TESTTOOL_ROOT}/build" -j6
 else
     echo "===== [2/2] 构建 testTool（TESTTOOL_ENABLE_ASCEND：真 NPU 内存分配，build-type=${BUILD_TYPE}）====="
     cmake -S "${TESTTOOL_ROOT}" -B "${TESTTOOL_ROOT}/build" -DCMAKE_BUILD_TYPE=${BUILD_TYPE} \
         -DTESTTOOL_ENABLE_ASCEND=ON -DTESTTOOL_ASCEND_ROOT="${ASCEND_HOME_PATH}"
-    cmake --build "${TESTTOOL_ROOT}/build" -j "$(nproc)"
+    cmake --build "${TESTTOOL_ROOT}/build" -j6
 fi
 
 # ---- 结果提示：产物路径与下一步运行引导 ----
