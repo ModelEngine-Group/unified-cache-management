@@ -61,6 +61,9 @@ using FlowStep = std::variant<OrcTask, SleepStep>;
  * 名字符串）；entry 字段须满足 kv 协议约束
  * （key 低 64 位非全 0、offset/length 512 字节对齐、length 非 0 且不超 24 位上限），
  * 违规启动即报错；
+ * 生成式 batch 头（op batch ns=x num=N [offset=o length=l] key_random_id=seed）：
+ * 以 seed 初始化 mt19937_64 连续生成 N 条随机 key（同 seed 可复现、key 非连续），
+ * 批内不允许再出现手工 entry 行；
  * 任何非法输入数据（未知 op、字段解析失败等）不跳过不静默继续，直接返回启动错误提示管理员修正。
  */
 class RequestManager {
@@ -94,6 +97,10 @@ private:
     bool BeginBatch(OrcOp op, const std::vector<std::string> &fields, std::size_t lineNo,
                     const std::string &line, std::string &err);
 
+    /** 生成式 batch 头（含 num=/key_random_id= 键）：按 seed 生成 N 条随机 key 的 entry */
+    bool BeginGeneratedBatch(OrcOp op, const std::vector<std::string> &fields, std::size_t lineNo,
+                             const std::string &line, std::string &err);
+
     /** 单 key 行组装为独立任务入步骤序列 */
     bool AppendSingleTask(OrcOp op, const std::vector<std::string> &fields, const std::string &line,
                           std::size_t lineNo, std::string &err);
@@ -107,5 +114,7 @@ private:
 
     /** 批聚合状态：batch 头置位开始收集批内行，/batch 闭合复位 */
     bool inBatch_{false};
+    /** 生成式批标志：key 已由头行参数生成，批内出现手工 entry 行报错 */
+    bool batchGenerated_{false};
     OrcTask batchTask_;
 };
