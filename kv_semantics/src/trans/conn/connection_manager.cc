@@ -79,7 +79,7 @@ Status ConnectionManager::AddGroup(const NodeEndpoint& endpoint, std::uint32_t q
             "configurations instead");
     }
     if (capabilities.ioQueueDepth != 0 && capabilities.ioQueueDepth < maxInflightPerChannel_) {
-        KV_WARN(
+        KV_WARN_UNLIMITED(
             "ConnectionManager::AddGroup max inflight per channel lowered to {} from {} by the "
             "store ioQueueDepth",
             capabilities.ioQueueDepth, maxInflightPerChannel_);

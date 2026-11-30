@@ -489,7 +489,7 @@ Status VerbQp::Connect(VerbDevice& device, const VerbQpConfig& config, const QpI
     const std::uint8_t peerMtu = peer.mtu == 0U ? localMtu : peer.mtu;
     const std::uint8_t negotiatedMtu = peerMtu < localMtu ? peerMtu : localMtu;
     if (negotiatedMtu < localMtu) {
-        KV_WARN(
+        KV_WARN_UNLIMITED(
             "VerbQp: path MTU lowered to {} bytes from the local {} bytes because the peer "
             "announced {} bytes",
             MtuBytes(negotiatedMtu), MtuBytes(localMtu), MtuBytes(peer.mtu));
@@ -505,7 +505,7 @@ Status VerbQp::Connect(VerbDevice& device, const VerbQpConfig& config, const QpI
     const std::uint8_t responderCapacity = device.MaxQpRdAtom() == 0U ? 1U : device.MaxQpRdAtom();
     rtr.max_dest_rd_atomic = peerDepth < responderCapacity ? peerDepth : responderCapacity;
     if (rtr.max_dest_rd_atomic < responderCapacity) {
-        KV_WARN(
+        KV_WARN_UNLIMITED(
             "VerbQp: max_dest_rd_atomic lowered to {} from the local {} because the peer "
             "announced {}",
             rtr.max_dest_rd_atomic, responderCapacity, peerDepth);

@@ -28,6 +28,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <utility>
+#include "logger.h"
 
 namespace kv {
 namespace {
@@ -212,7 +213,18 @@ bool ApplyTransportQpNumConfigField(TransportConfig& config, const std::string& 
                                     const std::string& value)
 {
     if (key != "qpNum" && key != "qp_num") { return false; }
-    config.qpNum = static_cast<std::uint32_t>(ParseConfigUint64(value));
+    const auto requested = ParseConfigUint64(value);
+    if (requested == 0) {
+        // Zero keeps the transport default, the same way the store key reads it.
+        return true;
+    }
+    if (requested > std::numeric_limits<std::uint32_t>::max()) {
+        KV_WARN_UNLIMITED(
+            "transport {} value {} does not fit in 32 bits; the default of {} queue pairs is kept",
+            key, value, config.qpNum);
+        return true;
+    }
+    config.qpNum = static_cast<std::uint32_t>(requested);
     return true;
 }
 

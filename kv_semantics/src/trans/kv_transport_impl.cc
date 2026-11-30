@@ -132,7 +132,7 @@ Status AsuTransportImpl::Init(const TransportConfig& config,
             if (capValue == 0) { return; }
             const auto limit = static_cast<std::size_t>(capValue);
             if (limit >= cfgField) { return; }
-            KV_WARN(
+            KV_WARN_UNLIMITED(
                 "AsuTransportImpl::Init {} lowered to {} from the configured {} by the store "
                 "capability",
                 name, limit, cfgField);

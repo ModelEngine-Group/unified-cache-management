@@ -96,8 +96,6 @@ public:
 
 private:
     std::uint32_t groupId{0};
-    // Queue pair count the group was created with, so a rebuilt channel asks the
-    // provider for the same number again.
     NodeEndpoint endpoint;
     ServerKvCapabilities serverCapabilities;
     std::vector<std::shared_ptr<ConnectionChannel>> channels;
