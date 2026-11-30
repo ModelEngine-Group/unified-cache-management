@@ -26,6 +26,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <utility>
+#include "logger.h"
 #include "roce_route.h"
 
 namespace kv {
@@ -870,6 +871,10 @@ Status CpuKvOverRoceTransProvider::ExchangeConnectRequests(Link& link, std::stri
     link.peerQpInfo = message.qp;
     link.linkQpCount = effective;
     if (effective < local) {
+        KV_WARN_UNLIMITED(
+            "CpuKvOverRoceTransProvider: link queue pair count lowered to {} from the local {} "
+            "because the peer accepted {}",
+            effective, local, remote);
         TrimQueuePairs(link, effective);
         link.localQpInfo.totalQpNum = static_cast<std::uint8_t>(effective);
     }
@@ -926,6 +931,12 @@ Capabilities CpuKvOverRoceTransProvider::AdoptCapabilities(const Capabilities& l
     // The contract hands back at most the requested number of handles, so a
     // store that offers more queue pairs than we asked for is pulled down to
     // the request instead of widening the connection.
+    if (peer.queueNum != 0U && peer.queueNum < local.queueNum) {
+        KV_WARN_UNLIMITED(
+            "CpuKvOverRoceTransProvider: negotiated queue pair count lowered to {} from the "
+            "configured {} because the peer advertised {}",
+            adopted.queueNum, local.queueNum, peer.queueNum);
+    }
     if (adopted.queueNum > local.queueNum) { adopted.queueNum = local.queueNum; }
     PreferAdvertised(adopted.adminqDepth, local.adminqDepth);
     PreferAdvertised(adopted.ioqDepth, local.ioqDepth);
@@ -941,6 +952,10 @@ Capabilities CpuKvOverRoceTransProvider::AdoptCapabilities(const Capabilities& l
 
     // A single link carries at most this many queue pairs on the wire.
     if (adopted.queueNum > kMaxQpPerLink) {
+        KV_WARN_UNLIMITED(
+            "CpuKvOverRoceTransProvider: negotiated queue pair count lowered to the protocol "
+            "maximum {} from {}",
+            kMaxQpPerLink, adopted.queueNum);
         adopted.queueNum = static_cast<std::uint16_t>(kMaxQpPerLink);
     }
     return adopted;

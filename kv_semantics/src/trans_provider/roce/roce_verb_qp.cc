@@ -23,6 +23,7 @@
  * */
 #include "roce_verb_qp.h"
 #include <infiniband/verbs.h>
+#include "logger.h"
 #include "roce_gid.h"
 
 static_assert(static_cast<int>(kv::roce::kMemoryAccessLocalWrite) ==
@@ -104,6 +105,13 @@ Status PickGid(ibv_context* context, std::uint8_t port, int gidTableLength, int 
     error = "port " + std::to_string(port) +
             " has no usable GID; configure the IP address of the RDMA interface";
     return Fail(StatusCode::INVALID_ARGUMENT, error);
+}
+
+std::uint32_t MtuBytes(std::uint8_t code)
+{
+    // The wire and the verbs attribute share the IBV_MTU_* codes 1..5, where each step
+    // doubles the payload size starting at 256 bytes.
+    return code == 0U ? 0U : (256U << (code - 1U));
 }
 
 ibv_mtu ToVerbsMtu(std::uint8_t code)
@@ -477,8 +485,16 @@ Status VerbQp::Connect(VerbDevice& device, const VerbQpConfig& config, const QpI
     rtr.qp_state = IBV_QPS_RTR;
     // The peer's path MTU is an upper bound, not a promise this port can carry:
     // modifying the queue pair with a value above the local active MTU fails.
-    const std::uint8_t peerMtu = peer.mtu == 0U ? device.MtuCode() : peer.mtu;
-    rtr.path_mtu = ToVerbsMtu(peerMtu < device.MtuCode() ? peerMtu : device.MtuCode());
+    const std::uint8_t localMtu = device.MtuCode();
+    const std::uint8_t peerMtu = peer.mtu == 0U ? localMtu : peer.mtu;
+    const std::uint8_t negotiatedMtu = peerMtu < localMtu ? peerMtu : localMtu;
+    if (negotiatedMtu < localMtu) {
+        KV_WARN_UNLIMITED(
+            "VerbQp: path MTU lowered to {} bytes from the local {} bytes because the peer "
+            "announced {} bytes",
+            MtuBytes(negotiatedMtu), MtuBytes(localMtu), MtuBytes(peer.mtu));
+    }
+    rtr.path_mtu = ToVerbsMtu(negotiatedMtu);
     rtr.dest_qp_num = peerQpn;
     // The receive sequence number is the one the peer announced for its sends.
     rtr.rq_psn = peer.startPsn;
@@ -488,6 +504,12 @@ Status VerbQp::Connect(VerbDevice& device, const VerbQpConfig& config, const QpI
     const std::uint8_t peerDepth = peer.qpRdAtom == 0U ? 1U : peer.qpRdAtom;
     const std::uint8_t responderCapacity = device.MaxQpRdAtom() == 0U ? 1U : device.MaxQpRdAtom();
     rtr.max_dest_rd_atomic = peerDepth < responderCapacity ? peerDepth : responderCapacity;
+    if (rtr.max_dest_rd_atomic < responderCapacity) {
+        KV_WARN_UNLIMITED(
+            "VerbQp: max_dest_rd_atomic lowered to {} from the local {} because the peer "
+            "announced {}",
+            rtr.max_dest_rd_atomic, responderCapacity, peerDepth);
+    }
     rtr.min_rnr_timer = peer.rnrTimer;
     rtr.ah_attr.is_global = 1;
     // RoCEv2 routes through the GRH and reports a zero LID; some drivers still
