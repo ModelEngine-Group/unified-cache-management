@@ -766,6 +766,7 @@ void TransportTaskExecutor::ExecuteOneRetry(TransportTask& task,
         // 无连接管理器（仅测试构造场景）：保留原始错误终结。
         std::lock_guard<std::mutex> lock(task.mutex);
         CompleteFailedSubBatch(task, subBatchContext);
+        task.TryFinalizeFromSubBatches();
         return;
     }
     if (category == RetryCategory::BUSY) {
@@ -786,6 +787,7 @@ void TransportTaskExecutor::ExecuteOneRetry(TransportTask& task,
         // 满载无候选 fail-fast：保留原始错误。
         std::lock_guard<std::mutex> lock(task.mutex);
         CompleteFailedSubBatch(task, subBatchContext);
+        task.TryFinalizeFromSubBatches();
         return;
     }
 
@@ -799,6 +801,7 @@ void TransportTaskExecutor::ExecuteOneRetry(TransportTask& task,
         subBatchContext.status = status;
         std::fill(subBatchContext.entryStatus.begin(), subBatchContext.entryStatus.end(), status);
         CompleteFailedSubBatch(task, subBatchContext);
+        task.TryFinalizeFromSubBatches();
         return;
     }
 

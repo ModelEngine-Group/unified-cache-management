@@ -612,4 +612,44 @@ TEST_F(TransportTaskExecutorRetryTest, RetryRepackRespectsSendReplyMode)
     EXPECT_TRUE(task->Done());
 }
 
+
+// PrepareRetryRequest 失败（打包校验拒绝）时：任务必须可达 Done（终态正确终结），
+// 新链路不被过度递减 inflight（channel 置空防护）。
+TEST_F(TransportTaskExecutorRetryTest, PackValidationFailureFinalizesTaskAndGuardsInflight)
+{
+    SetupEnvironment(2, 1, 1, 1);
+    auto task = MakeInFlightTask(1, AsuOpType::BATCH_STORE);
+    ASSERT_NE(task, nullptr);
+    auto& sb = (*task->subBatchContexts)[0];
+    auto secondChannelGroup = connManager_->SelectConnection();
+    ASSERT_NE(secondChannelGroup, nullptr);
+    if (secondChannelGroup.get() == sb.channel.get()) {
+        secondChannelGroup = connManager_->SelectConnection();
+    }
+    secondChannelGroup->ReleaseInflight();  // DT 直接获取引用也增 inflight，还回
+
+    // 破坏请求一致性：batch_number=0 触发 ValidateRequest 打包拒绝。
+    auto batchRequest = std::static_pointer_cast<KvBatchStoreRequest>(sb.request);
+    ASSERT_NE(batchRequest, nullptr);
+    batchRequest->batch_number = 0;
+
+    WriteCqe(sb, 0x716);  // CQE_IO_TIMEOUT -> 换链
+    executor_->Poll(task);
+    EXPECT_EQ(sb.pendingRetryCategory, RetryCategory::LINK_FAILURE);
+
+    executor_->ExecuteRetry(task);  // PrepareRetryRequest 打包失败 -> 终态终结
+
+    // 任务可达 Done（TryFinalizeFromSubBatches 被调用）。
+    EXPECT_TRUE(task->Done());
+    EXPECT_EQ(task->finalStatus.code, StatusCode::PARTIAL_FAILED);
+
+    // SelectConnection 的 IncrementInflight 与 ReleaseSubBatchResources 的
+    // ReleaseInflight 配对——inflight 平衡不因错误路径打破。
+    EXPECT_EQ(secondChannelGroup->GetInflightCount(), 0u);
+
+    // 子批以打包错误终态。
+    EXPECT_EQ(sb.state, TransportSubBatchState::COMPLETED);
+    EXPECT_EQ(sb.status.code, StatusCode::INVALID_ARGUMENT);
+}
+
 }  // namespace kv::test
