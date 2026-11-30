@@ -58,6 +58,8 @@ bool GetBoolAttr(const std::unordered_map<std::string, std::string>& attrs, cons
 
 bool ApplyTransportBufferConfigField(TransportConfig& config, const std::string& key,
                                      const std::string& value);
+bool ApplyTransportQpNumConfigField(TransportConfig& config, const std::string& key,
+                                    const std::string& value);
 bool ApplyTransportIoNumConfigField(TransportConfig& config, const std::string& key,
                                     const std::string& value);
 bool ApplyTransportCompletionConfigField(TransportConfig& config, const std::string& key,

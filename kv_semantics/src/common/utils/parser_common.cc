@@ -208,6 +208,14 @@ bool ApplyTransportIoNumConfigField(TransportConfig& config, const std::string& 
     return true;
 }
 
+bool ApplyTransportQpNumConfigField(TransportConfig& config, const std::string& key,
+                                    const std::string& value)
+{
+    if (key != "qpNum" && key != "qp_num") { return false; }
+    config.qpNum = static_cast<std::uint32_t>(ParseConfigUint64(value));
+    return true;
+}
+
 bool ApplyTransportCompletionConfigField(TransportConfig& config, const std::string& key,
                                          const std::string& value)
 {

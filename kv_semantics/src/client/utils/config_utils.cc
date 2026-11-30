@@ -251,6 +251,9 @@ Status KvClientConfig::LoadFromFile(const std::string& configPath, KvClientConfi
             if (ApplyTransportIoNumConfigField(transportConfig, field.first, field.second)) {
                 continue;
             }
+            if (ApplyTransportQpNumConfigField(transportConfig, field.first, field.second)) {
+                continue;
+            }
             if (ApplyTransportProviderConfigField(transportConfig, field.first, field.second)) {
                 continue;
             }

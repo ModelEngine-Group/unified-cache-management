@@ -268,6 +268,10 @@ constexpr std::string_view kRoceTransportKeys[] = {
 // value reaches the transport provider.
 constexpr std::size_t kAsuKeyPrefixLength = std::string_view("asu_").size();
 
+// The RoCE protocol lists the queue pairs of a link in a u8 count with 32 entries, so
+// asu_qp_num above this value can never be honoured; the provider rejects it as well.
+constexpr std::uint64_t kMaxQpNumPerLink = 32;
+
 void ReadClientAttr(const Detail::Dictionary& inConfig, const std::string& yamlKey,
                     const std::string& attrKey, Config& config)
 {
@@ -289,6 +293,9 @@ kv::TransportConfig BuildTransportConfig(const Config& config, std::size_t index
     transportConfig.completionPollSpinLimit =
         static_cast<std::size_t>(config.completionPollSpinLimit);
     transportConfig.maxInflightBytes = config.maxInflightBytes;
+    if (config.transportQpNum > 0) {
+        transportConfig.qpNum = static_cast<std::uint32_t>(config.transportQpNum);
+    }
     transportConfig.providerType = config.transProviderType;
 
     // Set for all backends including fake
@@ -699,6 +706,7 @@ private:
         inConfig.GetNumber("asu_client_max_inflight_tasks", config.clientMaxInflightTasks);
         inConfig.Get("asu_use_batch_io_for_single_key", config.useBatchIoForSingleKey);
         inConfig.GetNumber("asu_transport_max_inflight_tasks", config.transportMaxInflightTasks);
+        inConfig.GetNumber("asu_qp_num", config.transportQpNum);
         inConfig.GetNumber("asu_completion_poll_spin_limit", config.completionPollSpinLimit);
         inConfig.GetNumber("asu_max_inflight_bytes", config.maxInflightBytes);
         inConfig.GetNumbers("gpu_kv_buffer_addrs", config.gpuKvBufferAddrs);
@@ -952,6 +960,10 @@ private:
         if (config.transportMaxInflightTasks > std::numeric_limits<std::uint32_t>::max()) {
             return Status::InvalidParam("asu_transport_max_inflight_tasks exceeds uint32 range");
         }
+        if (config.transportQpNum > kMaxQpNumPerLink) {
+            return Status::InvalidParam(
+                "asu_qp_num must be at most {} queue pairs per link", kMaxQpNumPerLink);
+        }
         if (config.completionPollSpinLimit == 0 ||
             config.completionPollSpinLimit > std::numeric_limits<std::size_t>::max()) {
             return Status::InvalidParam(
@@ -1157,6 +1169,7 @@ private:
         UC_INFO("Set AsuStore::DeviceId to {}.", config.deviceId);
         UC_INFO("Set AsuStore::TransProviderBackend to {}.",
                 TransProviderBackendName(config.transProviderType));
+        UC_INFO("Set AsuStore::QpNum to {}.", config.transportQpNum);
         for (const auto& [key, value] : config.roceAttrs) {
             UC_INFO("Set AsuStore::TransportAttr {} to {}.", key, value);
         }

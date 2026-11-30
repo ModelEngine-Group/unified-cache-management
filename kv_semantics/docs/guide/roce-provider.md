@@ -111,12 +111,19 @@ them into `TransportConfig::attrs` as `roce_*`.
 | `asu_roce_handshake_timeout_ms` | `5000` | timeout of every message exchange |
 | `asu_roce_hca_name` | from the route | adapter to open, for example `mlx5_0`; empty means the adapter that carries the local address the route to the store picks |
 | `asu_roce_hca_port` | `1` | port of the adapter; when the adapter is resolved automatically, the first active port whose GID carries that local address wins |
+| `asu_qp_num` | `1` | queue pairs to request per link; the handshake keeps the smaller of this and what the store accepts, and never more than 32 |
 | `asu_roce_gid_index` | from the route | GID table index to use; empty means "the GID that carries the local address the route to the store picks" |
 | `asu_roce_sq_depth` / `asu_roce_rq_depth` / `asu_roce_cq_depth` | `256` / `64` / `512` | queue sizes |
 | `asu_roce_inline_threshold` | `0` | inline data size per send |
 | `asu_roce_sl`, `asu_roce_traffic_class` | `3`, `104` | service level and traffic class |
 | `asu_roce_qp_timeout`, `asu_roce_retry_cnt`, `asu_roce_rnr_retry`, `asu_roce_min_rnr_timer` | `17`, `7`, `7`, `12` | retransmission timers |
 | `asu_roce_qp_rd_atom` | `16` | outstanding read/atomic limit this end posts; the responder side accepts what the peer advertises, capped by the adapter |
+
+The store always has the last word on capacity. When it accepts fewer queue
+pairs, a smaller batch depth, a lower inflight limit or a smaller MTU and read
+/atomic depth than configured, the effective value is the smaller of the two and
+the code logs a `WARN` naming the key, the configured value and the value the
+store allowed. The connection itself still succeeds.
 
 ## Choosing the adapter and the GID
 

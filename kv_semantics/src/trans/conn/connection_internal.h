@@ -86,6 +86,7 @@ public:
                     const ServerKvCapabilities& capabilities = {});
 
     std::uint32_t GetGroupId() const { return groupId; }
+    std::uint32_t GetQpNum() const { return qpNum; }
     const NodeEndpoint& GetEndpoint() const { return endpoint; }
     const ServerKvCapabilities& GetServerCapabilities() const { return serverCapabilities; }
     const std::vector<std::shared_ptr<ConnectionChannel>>& GetChannels() const { return channels; }
@@ -96,6 +97,9 @@ public:
 
 private:
     std::uint32_t groupId{0};
+    // Queue pair count the group was created with, so a rebuilt channel asks the
+    // provider for the same number again.
+    std::uint32_t qpNum{1};
     NodeEndpoint endpoint;
     ServerKvCapabilities serverCapabilities;
     std::vector<std::shared_ptr<ConnectionChannel>> channels;
