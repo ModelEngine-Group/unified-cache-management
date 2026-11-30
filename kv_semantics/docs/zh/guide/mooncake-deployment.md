@@ -1,15 +1,14 @@
 <!-- Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved. -->
-# 在 Mooncake 中部署 KVClient FAKE 后端
+# Mooncake 使用 KVClient 作为 ExternalStore 部署指南
 
-[English](./mooncake-deployment_en.md)
+[English](../../en/guide/mooncake-deployment.md)
 
 已有的推理服务通过 Mooncake Store 读写 KV Cache。启用外部存储后端（`kvclient`）后，推理引擎继续使用原有的 Mooncake connector，由每个 Mooncake Client 在进程内加载 KVClient SDK：
 
 - **写入（Put）**：同时向 Mooncake 原生存储和 KVClient 提交写入，逐 key 合并结果；任一路完整写入成功即返回成功。
 - **查询与读取（Exist / Get）**：优先查询 Mooncake Master，对象缺失或副本未就绪时自动转向 KVClient 查询与读取。
-- **FAKE Provider**：将对象落盘到指定目录（无需启动真实 ASU 服务），用于端到端验证 KV Cache 卸载与读回链路。
 
-模型、缓存布局和逐层传输的支持范围以 [Mooncake 推理引擎集成文档](https://github.com/nrj868/Mooncake/tree/develop/docs/source/deployment/integrations)及对应引擎版本为准。硬件、运行时和 Provider 的约束见 [KVClient 构建环境](kv-test.md#build-and-environment)与 [FAKE Provider 说明](kv-test.md#fake-provider)。下文以 Ascend 环境为例给出构建与部署步骤。
+模型、缓存布局和逐层传输的支持范围以 [Mooncake 推理引擎集成文档](https://github.com/nrj868/Mooncake/tree/develop/docs/source/deployment/integrations)及对应引擎版本为准。KVClient 支持多种传输 Provider（如 `AICPU`、`AIV` 及用于无 ASU 环境验证的 `FAKE`），其硬件、运行时与 Provider 约束见 [KVClient 构建环境](../../en/guide/kv-test.md#build-and-environment)。下文以 Ascend 环境为例给出通用构建与部署步骤，并在第 4 节以 `FAKE` Provider 为例演示配置。
 
 ## 1. 准备构建环境并下载源码
 
@@ -78,7 +77,7 @@ CMake 配置阶段默认会联网拉取第三方依赖（KVClient 的 `fmt`/`spd
 
 ## 2. 编译 KVClient 和 Mooncake
 
-先编译 KVClient SDK，Mooncake 在配置和链接阶段需要其头文件与 `libkv_client.so`：
+先编译 KVClient SDK，Mooncake 在配置和链接阶段需要其头文件与 `libkv_client.so`。KVClient 的传输 Provider 在编译期通过 `-DBUILD_KV_CLIENT_PROVIDER_*` 选择（下文示例开启 `FAKE`；使用 `AICPU` 或 `AIV` 时的编译参数与附加依赖见 [KVClient 构建环境](../../en/guide/kv-test.md#build-and-environment)）：
 
 ```bash
 cmake -S "$SDK_SRC" -B "$SDK_BUILD" -G Ninja \
@@ -110,11 +109,9 @@ cmake -S "$MC_SRC" -B "$MC_BUILD" -G Ninja \
 cmake --build "$MC_BUILD" --target mooncake_master store engine --parallel 8
 ```
 
-## 3. 更新推理引擎 Python 环境中的 Mooncake 包
+## 3. 更新 Python 环境中的 Mooncake 包
 
-以下步骤用于**原地更新已安装 `mooncake-transfer-engine` 的 Python 环境**。
-
-脚本会将本次编译的 Python 扩展、Mooncake 动态库、`mooncake_master` 以及三个 KVClient SDK 动态库安装到同一目录，并通过 `patchelf` 将 `RPATH` 设为 `$ORIGIN`。若构建选项与上节示例不同，请按实际产出增删 `artifacts` 列表：未启用 `USE_ASCEND_DIRECT` 或 `USE_UBSHMEM` 时移除 `ascend_transport.so`；启用 `USE_ETCD=ON`（非 legacy）时加入 `"$MC_BUILD/mooncake-common/etcd/libetcd_wrapper.so"`；启用 `USE_TENT=ON` 时加入 `"$MC_BUILD/mooncake-transfer-engine/tent/src/metrics/libtent_metrics.so"`。
+以下步骤用于**原地更新已安装 `mooncake-transfer-engine` 的 Python 环境**，将本次编译的 Python 扩展、Mooncake 动态库、`mooncake_master` 以及三个 KVClient SDK 动态库安装到同一目录，并通过 `patchelf` 将 `RPATH` 设为 `$ORIGIN`。若第 2 节调整了 Mooncake 构建选项，请参考 Mooncake 文档并按实际编译产物调整下方 `artifacts` 中的 Mooncake 库列表：
 
 ```bash
 MC_PY_DIR="$("$PYTHON" -c 'import sysconfig; print(sysconfig.get_path("platlib") + "/mooncake")')"
@@ -166,11 +163,13 @@ PY
 
 输出的 `_store`、`engine`、`libmooncake_store.so` 以及三个 `libkv_*.so` 均应位于 `$MC_PY_DIR` 目录下。
 
-## 4. 配置 KVClient FAKE 后端
+## 4. 配置 KVClient
 
-在独立的运行目录（`$RUN_DIR`）下生成视图文件 `kv_client_view.conf` 和客户端配置 `kvclient.conf`，不修改源码树中的 `kv_test.conf`。worker 运行时须能读取这两份配置文件，且 `FAKE_STORE_DIR` 须可读写；多节点复用 KV Cache 时，将 `FAKE_STORE_DIR` 指向各 worker 挂载的同一共享目录（各节点同名的本地目录只会保存各自写入的对象）。
+建议在独立的运行目录（`$RUN_DIR`）下维护部署配置，避免直接修改源码树中的 `kv_test.conf`，并确保各推理 worker 可读取配置文件。
 
-以下配置以 **vLLM Ascend** 为例（重复执行可直接覆盖更新）：
+### 4.1 生成配置文件（以 FAKE 为例）
+
+下面**以 FAKE 为例**（无需启动真实 ASU 服务，直接将对象落盘到指定目录，详见 [FAKE Provider 说明](../../en/guide/kv-test.md#fake-provider)），生成 **vLLM Ascend** 的客户端配置 `kvclient.conf` 与视图文件 `kv_client_view.conf`。`FAKE_STORE_DIR` 须可读写；多节点复用 KV Cache 时，须将 `FAKE_STORE_DIR` 指向各 worker 挂载的同一共享目录（各节点同名的本地目录只会保存各自写入的对象）。若部署真实 ASU 环境（如 `AICPU` 或 `AIV`），将 `transport.provider_type`、视图及 `asu_info.<id>` 替换为实际集群配置即可。
 
 ```bash
 export RUN_DIR="$CODE_ROOT/run"
@@ -205,14 +204,17 @@ transport.fake_backend.complete_immediately=false
 EOF
 ```
 
+### 4.2 关键配置项说明
+
 | 配置项 | 设置依据 |
 | --- | --- |
-| `client.client_id` | 客户端标识。FAKE 模式下多个 worker 可共用同一值，也可按节点或实例名区分。 |
-| `wait_timeout_ms` | SDK 默认等待与传输任务超时时间（毫秒）。未配置时代码默认值为 `100` ms，大块 KV Cache 文件读写建议显式设为 `5000` 或更高。 |
-| `inference.engine` | 按产生 key 的推理引擎选择 key 与 namespace 解析规则（详见 [ASU Client 字段说明](kv-test.md#asu-client-fields)）：vLLM Ascend 使用 `vllm_ascend`，SGLang 使用 `sglang`，不做引擎特定解析时使用 `generic`。 |
-| `view.config_path`、`transport.asu_ids`、`asu_info.1` | 客户端与视图文件中的 `asu_ids=1` 和占位 TCP 端点保持一致，仅用于构造 FAKE 视图通道；Mooncake 自身的传输协议仍由原 Mooncake 配置决定。 |
-| `transport.fake_backend.*` | SDK 直接加载配置时只将带 `transport.` 前缀的字段传给 Provider。`complete_immediately=false` 会在 `path` 下按 `asu-<gnsid>/<key-hash>.bin`（`<gnsid>` 为解析后 namespace 的 `XXH32` 十进制哈希值）实际读写文件，`latency_us` 为模拟延迟微秒数，`worker_threads` 为后台文件 I/O 线程数；设为 `true` 则跳过文件 I/O 且查询始终返回未命中。 |
-| `transport.device_id` | FAKE 优先沿用初始化线程当前绑定的 ACL 逻辑卡号；仅当线程尚未绑定设备时才回退到该配置值。多卡部署时，worker 应在完成本地 NPU 绑定后再初始化 Mooncake Client。 |
+| `client.client_id` | 客户端标识。可按节点或 worker 实例区分；FAKE 模式下多个 worker 也可共用同一值。 |
+| `wait_timeout_ms` | SDK 默认等待与传输任务超时时间（毫秒）。未配置时代码默认值为 `100` ms，大块 KV Cache 读写建议显式设为 `5000` 或更高。 |
+| `inference.engine` | 按产生 key 的推理引擎选择 key 与 namespace 解析规则：vLLM Ascend 使用 `vllm_ascend`，SGLang 使用 `sglang`，不做引擎特定解析时使用 `generic`。 |
+| `transport.provider_type` | 选择已编译启用的传输 Provider（`FAKE`、`AICPU` 或 `AIV`）。 |
+| `view.config_path`、`transport.asu_ids`、`asu_info.<id>` | 配置 ASU 节点列表与通信端点，客户端与视图文件中的节点 ID 须一致。FAKE 示例中使用 ID `1` 和占位 TCP 端点构造视图；Mooncake 自身的传输协议仍由原 Mooncake 配置决定。 |
+| `transport.device_id` | 本地 ACL 逻辑卡号（如 AICPU 和 FAKE 均优先沿用调用线程已绑定的设备，未绑定时回退到该配置值）。多卡部署时，worker 应在完成本地 NPU 绑定后再初始化 Mooncake Client。 |
+| `transport.fake_backend.*` | 仅 `FAKE` Provider 使用（SDK 直接加载配置时须带 `transport.` 前缀）。`complete_immediately=false` 会在 `path` 下按 `asu-<gnsid>/<key-hash>.bin`（`<gnsid>` 为解析后 namespace 的 `XXH32` 十进制哈希值）实际读写文件，`latency_us` 为模拟延迟微秒数，`worker_threads` 为后台文件 I/O 线程数；设为 `true` 则跳过文件 I/O 且查询始终返回未命中。 |
 | `client.namespace_value_sizes` | 可选项，格式为 `namespace:bytes`（多项用逗号分隔），为需要自动分配接收缓冲区的单对象读取提供固定字节数。推理引擎常规 KV Cache 读写均已指定目标长度，无需配置此项。 |
 
 使用 **SGLang** 时，将 `$SDK_CONFIG` 中的 `inference.engine` 改为 `sglang`。部分 SGLang 版本在启动阶段会写入并读回一个 4096 字节的预热对象；若关闭了 Mooncake 内存池（如 `global_segment_size=0`），需同时补充租户默认 namespace 的对象长度（默认租户为 `default`，自定义租户请替换为 Mooncake 配置中的 `tenant_id`）：
@@ -222,7 +224,7 @@ inference.engine=sglang
 client.namespace_value_sizes=default:4096
 ```
 
-## 5. 启用外部后端并启动服务
+## 5. 启用 ExternalStore 并启动服务
 
 ### 5.1 配置环境变量并启动
 
@@ -255,6 +257,6 @@ fi
    ```text
    External store backend initialized successfully: kvclient
    ```
-2. **检查落盘文件与缓存读回**：
-   - 发送推理请求触发 KV Cache 写入后，执行 `find "$FAKE_STORE_DIR" -type f -name '*.bin'`，确认在 `asu-<gnsid>/` 子目录下生成了以 `<16位十六进制哈希>.bin` 命名的缓存对象文件。
+2. **验证缓存卸载与读回**：
+   - 发送推理请求触发 KV Cache 写入；若采用第 4 节的 `FAKE` 示例，可执行 `find "$FAKE_STORE_DIR" -type f -name '*.bin'`，确认在 `asu-<gnsid>/` 子目录下生成了以 `<16位十六进制哈希>.bin` 命名的缓存对象文件。
    - 在 `global_segment_size=0` 配置下使用相同前缀再次发起请求，确认引擎记录了外部缓存加载、推理结果正常，且日志中无 `KVClient load`、`KVClient store` 或 `KVClient entry failed` 告警。
