@@ -151,10 +151,11 @@ Status ConnectionManager::AddGroup(const NodeEndpoint& endpoint, std::uint32_t q
         maxInflightPerChannel_ = std::min(maxInflightPerChannel_, capabilities.ioQueueDepth);
     }
 
+    std::uint32_t gid = 0;
     {
         std::lock_guard<std::mutex> cacheLock(channelCacheMu_);
         std::unique_lock<std::shared_mutex> lock(structureMu_);
-        auto gid = nextGroupId_.fetch_add(1, std::memory_order_relaxed);
+        gid = nextGroupId_.fetch_add(1, std::memory_order_relaxed);
         auto group = std::make_shared<ConnectionGroup>(gid, endpoint, capabilities, qp_num);
         for (auto handle : handles) { group->AddChannel(handle, &provider_); }
         groups_.push_back(std::move(group));
@@ -164,8 +165,10 @@ Status ConnectionManager::AddGroup(const NodeEndpoint& endpoint, std::uint32_t q
         }
     }
     cacheDirty_.store(false, std::memory_order_release);
+    // Log the real gid (RemoveGroup can remove groups from the middle, so
+    // groups_.size()-1 no longer matches the allocated id).
     KV_INFO("ConnectionManager::AddGroup OK endpoint={} qp_num={} group_id={}", endpoint.ip, qp_num,
-            static_cast<int>(groups_.size()) - 1);
+            gid);
     return Status::OK();
 }
 
@@ -446,10 +449,14 @@ bool ConnectionManager::RecoverGroup(const std::shared_ptr<ConnectionGroup>& gro
     const auto createStatus =
         CreateGroupConnections(group->GetEndpoint(), group->GetQpNum(), newHandles, capabilities);
     if (!createStatus.ok()) {
-        // backoff x2 capped at recoverMaxBackoffMs; retry next round.
-        state.backoffMs =
-            std::min(recoverMaxBackoffMs_,
-                     state.backoffMs == 0 ? recoverInitialBackoffMs_ : state.backoffMs * 2);
+        // backoff x2 capped at recoverMaxBackoffMs; retry next round. The
+        // doubling runs in uint64 first: backoffMs is uint32 and Validate
+        // allows values up to 4294967294, where a uint32 x2 would wrap.
+        const auto nextBackoffMs = state.backoffMs == 0
+                                       ? std::uint64_t{recoverInitialBackoffMs_}
+                                       : static_cast<std::uint64_t>(state.backoffMs) * 2u;
+        state.backoffMs = static_cast<std::uint32_t>(
+            std::min<std::uint64_t>(recoverMaxBackoffMs_, nextBackoffMs));
         state.nextRetryAt =
             std::chrono::steady_clock::now() + std::chrono::milliseconds(state.backoffMs);
         KV_WARN(
@@ -568,6 +575,9 @@ std::shared_ptr<ConnectionGroup> ConnectionManager::FindGroupByEndpointLocked(
 Status ConnectionManager::RemoveGroup(const NodeEndpoint& endpoint, bool& removed)
 {
     removed = false;
+    // Shutdown re-check: a manager already cleared by Shutdown treats removal
+    // as an idempotent no-op instead of racing the teardown.
+    if (shuttingDown_.load(std::memory_order_acquire)) { return Status::OK(); }
     std::shared_ptr<ConnectionGroup> victim;
     {
         std::unique_lock<std::shared_mutex> lock(structureMu_);
@@ -677,6 +687,7 @@ std::future<UpdateResult> ConnectionManager::UpdateGroupsAsync(
     // Path decision under patchMu_: enqueue only while the worker will live
     // long enough to consume the patch.
     bool enqueue = false;
+    std::size_t queued = 0;
     auto patch = std::make_shared<PendingPatch>();
     {
         std::lock_guard<std::mutex> lock(patchMu_);
@@ -685,6 +696,10 @@ std::future<UpdateResult> ConnectionManager::UpdateGroupsAsync(
             patch->toAdd = toAdd;
             patch->toRemove = toRemove;
             patchQueue_.push_back(patch);
+            // Read the length inside the lock: a concurrent submit (push_back)
+            // or the recover worker (pop_front) on the same deque makes an
+            // unlocked read a data race.
+            queued = patchQueue_.size();
             updating_.store(true, std::memory_order_release);
             enqueue = true;
         } else if (running) {
@@ -698,7 +713,7 @@ std::future<UpdateResult> ConnectionManager::UpdateGroupsAsync(
         KV_INFO(
             "ConnectionManager::UpdateGroupsAsync enqueued to_add={} to_remove={} "
             "queued={}",
-            toAdd.size(), toRemove.size(), patchQueue_.size());
+            toAdd.size(), toRemove.size(), queued);
         patchCv_.notify_one();
         return patch->completion.get_future();
     }
@@ -820,7 +835,13 @@ void ConnectionManager::ApplySingleAdd(const NodeEndpoint& endpoint, PendingPatc
         std::lock_guard<std::mutex> cacheLock(channelCacheMu_);
         std::unique_lock<std::shared_mutex> lock(structureMu_);
         auto shadow = FindGroupByEndpointLocked(endpoint);
-        if (shadow != nullptr) {
+        if (shuttingDown_.load(std::memory_order_acquire)) {
+            // Shutdown raced this patch (recover worker / inline path):
+            // never re-publish a group into a manager that already cleared
+            // groups_; the freshly created handles are discarded instead.
+            status =
+                Status::Error(StatusCode::NOT_INITIALIZED, "connection manager is shutting down");
+        } else if (shadow != nullptr) {
             status = Status::Error(StatusCode::INTERNAL_ERROR,
                                    "endpoint appeared concurrently during update");
         } else {

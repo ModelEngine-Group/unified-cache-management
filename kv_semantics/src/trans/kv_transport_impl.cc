@@ -71,6 +71,17 @@ Status AsuTransportImpl::Init(const TransportConfig& config,
     }
     config_ = config;
     transProvider_ = std::move(transProvider);
+    // Legacy→structured sync, mirroring the two config-file loaders
+    // (LoadTransportConfig / KvClientConfig::LoadFromFile): a programmatically
+    // set TransportConfig.maxErrorCount stays effective for the config-driven
+    // ConnectionManager, which reads connection.maxErrorCount. When the legacy
+    // field was not explicitly set (still at its own default), the structured
+    // field mirrors back so the checks below stay coherent.
+    if (config_.maxErrorCount != TransportConfig{}.maxErrorCount) {
+        config_.connection.maxErrorCount = config_.maxErrorCount;
+    } else {
+        config_.maxErrorCount = config_.connection.maxErrorCount;
+    }
     if (config_.maxErrorCount == 0) {
         return Status::Error(StatusCode::INVALID_ARGUMENT, "maxErrorCount must be greater than 0");
     }

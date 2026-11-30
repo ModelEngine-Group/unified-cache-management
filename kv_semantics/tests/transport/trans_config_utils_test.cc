@@ -120,6 +120,12 @@ TEST(TransConfigUtilsTest, ConnectionConfigMaxErrorCountBoundaries)
         cfg.maxErrorCount = 3;
         EXPECT_TRUE(cfg.Validate().ok());
     }
+    {
+        // 未识别取值的解析标记：Validate 拒绝而非静默回退。
+        ConnectionConfig cfg;
+        cfg.selectionPolicy = SelectionPolicy::INVALID;
+        EXPECT_EQ(cfg.Validate().code, StatusCode::INVALID_ARGUMENT);
+    }
 }
 
 // ─── LoadTransportConfig 文件解析（结构化 section 键） ───
@@ -170,6 +176,20 @@ TEST(TransConfigUtilsTest, LoadTransportConfigRejectsGarbageValues)
 {
     constexpr const char* kConfigPath = "trans_config_garbage_test.conf";
     WriteTempConfig(kConfigPath, "recovery.recover_check_interval_ms=not-a-number\n");
+
+    TransportConfig config;
+    const auto status = LoadTransportConfig(kConfigPath, config);
+    std::remove(kConfigPath);
+
+    EXPECT_EQ(status.code, StatusCode::INVALID_ARGUMENT);
+}
+
+// selection_policy 未知取值（如拼写错误 least-loaded）经文件入口同样拒绝，
+// 不静默回退 ROUND_ROBIN。
+TEST(TransConfigUtilsTest, LoadTransportConfigRejectsUnknownSelectionPolicy)
+{
+    constexpr const char* kConfigPath = "trans_config_bad_policy_test.conf";
+    WriteTempConfig(kConfigPath, "connection.selection_policy=least-loaded\n");
 
     TransportConfig config;
     const auto status = LoadTransportConfig(kConfigPath, config);

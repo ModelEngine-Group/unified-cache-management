@@ -307,6 +307,10 @@ Status RecoveryConfig::Validate() const
 
 Status ConnectionConfig::Validate() const
 {
+    if (selectionPolicy == SelectionPolicy::INVALID) {
+        return Status::Error(StatusCode::INVALID_ARGUMENT,
+                             "connection.selection_policy must be round_robin or least_loaded");
+    }
     if (maxErrorCount == 0 || maxErrorCount == kInvalidConfigMarker) {
         return Status::Error(StatusCode::INVALID_ARGUMENT,
                              "connection.max_error_count (X) must be greater than 0");
@@ -340,10 +344,16 @@ bool ApplyTransportConnectionConfigField(TransportConfig& config, const std::str
                                          const std::string& value)
 {
     if (key == "connection.selectionPolicy" || key == "connection.selection_policy") {
+        // Unknown values are marked INVALID and rejected by Validate() with
+        // INVALID_ARGUMENT; no silent fallback to ROUND_ROBIN.
         const auto normalized = ToLower(value);
-        config.connection.selectionPolicy = normalized == "least_loaded"
-                                                ? SelectionPolicy::LEAST_LOADED
-                                                : SelectionPolicy::ROUND_ROBIN;
+        if (normalized == "round_robin") {
+            config.connection.selectionPolicy = SelectionPolicy::ROUND_ROBIN;
+        } else if (normalized == "least_loaded") {
+            config.connection.selectionPolicy = SelectionPolicy::LEAST_LOADED;
+        } else {
+            config.connection.selectionPolicy = SelectionPolicy::INVALID;
+        }
     } else if (key == "connection.maxErrorCount" || key == "connection.max_error_count") {
         config.connection.maxErrorCount = ParseStrictUint32(value);
         // Keep the legacy mirror field in sync for compatibility consumers.

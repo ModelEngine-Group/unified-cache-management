@@ -202,6 +202,11 @@ enum class TransProviderType { AICPU, FAKE, AIV, CPU, HCCP_KV_OVER_ROCE, UNSUPPO
 enum class SelectionPolicy : std::uint8_t {
     ROUND_ROBIN = 0,
     LEAST_LOADED = 1,
+    // Parse marker for unrecognized textual values: ConnectionConfig::Validate()
+    // rejects it with INVALID_ARGUMENT instead of silently falling back to
+    // ROUND_ROBIN (consistent with the marker+Validate handling of the other
+    // structured fields).
+    INVALID = 0xFF,
 };
 
 // Endpoint-level connection recovery knobs shared by Init and runtime
