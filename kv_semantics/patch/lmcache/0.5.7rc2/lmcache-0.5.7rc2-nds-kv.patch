@@ -535,10 +535,10 @@ index 46e46b28eabe63363677e5063da8fd7580a32191..5fc3612f549ea4d66c80a484dfd7531b
  
 diff --git a/lmcache/v1/distributed/l2_adapters/nds_l2_adapter.py b/lmcache/v1/distributed/l2_adapters/nds_l2_adapter.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..4cfa7c482779d59444c0ee4b68d8f61c21b27be3
+index 0000000000000000000000000000000000000000..df13e6ee98651823924977dd9376080d270f068a
 --- /dev/null
 +++ b/lmcache/v1/distributed/l2_adapters/nds_l2_adapter.py
-@@ -0,0 +1,1538 @@
+@@ -0,0 +1,1608 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""
 +NDS (KV disk frame) L2 adapter for the LMCache MP server.
@@ -593,7 +593,7 @@ index 0000000000000000000000000000000000000000..4cfa7c482779d59444c0ee4b68d8f61c
 +
 +    Fields:
 +        nsid: NDS namespace ID (required, positive int).
-+        nds_config_path: Path to nds_wrapper.conf (required, non-empty str).
++        nds_config_path: Path to nds_config.conf (required, non-empty str).
 +        max_size_gb: NDS capacity in GB for eviction reporting.
 +            0 means no global eviction (default).
 +        num_workers: Thread pool size for asyncio.to_thread calls (default 4).
@@ -601,7 +601,8 @@ index 0000000000000000000000000000000000000000..4cfa7c482779d59444c0ee4b68d8f61c
 +        warmup_on_init: Run warmup write smoke test after init (default
 +            True; write-only, no read-back -- the box does not support
 +            overwrite).
-+        warmup_keys: Number of warmup keys, 1 MiB each (default 16).
++        warmup_keys: Number of warmup keys per namespace (default 16). Each
++            write uses the configured valueSize, falling back to 1 MiB.
 +        eager_init_on_start: Run NDS init (+warmup) eagerly in a daemon
 +            thread when the adapter is created, instead of waiting for the
 +            first IO task (default True).  Server startup is never blocked;
@@ -797,7 +798,7 @@ index 0000000000000000000000000000000000000000..4cfa7c482779d59444c0ee4b68d8f61c
 +        return (
 +            "NDS L2 adapter config fields:\n"
 +            "- nsid (int): NDS namespace ID (required, >0)\n"
-+            "- nds_config_path (str): path to nds_wrapper.conf "
++            "- nds_config_path (str): path to nds_config.conf "
 +            "(required)\n"
 +            "- max_size_gb (float): NDS capacity in GB for "
 +            "eviction reporting; 0 = no global eviction "
@@ -809,8 +810,9 @@ index 0000000000000000000000000000000000000000..4cfa7c482779d59444c0ee4b68d8f61c
 +            "- warmup_on_init (bool): run warmup write "
 +            "smoke test after init (optional, default True; "
 +            "write-only, no read-back)\n"
-+            "- warmup_keys (int): number of warmup keys, "
-+            "1 MiB each (optional, default 16)\n"
++            "- warmup_keys (int): number of warmup keys per namespace; "
++            "each write uses the configured valueSize, falling back "
++            "to 1 MiB (optional, default 16)\n"
 +            "- eager_init_on_start (bool): run NDS init "
 +            "(+warmup) eagerly in a daemon thread at adapter "
 +            "creation instead of on first IO (optional, "
@@ -974,6 +976,72 @@ index 0000000000000000000000000000000000000000..4cfa7c482779d59444c0ee4b68d8f61c
 +    def _configured_nsids(self) -> list[int]:
 +        """Return every namespace that requires warmup and health checks."""
 +        return sorted({self._config.nsid, *self._config.object_group_nsid.values()})
++
++    def _warmup_size_for_nsid(self, nsid: int) -> int:
++        """Return the warmup length matching the namespace's configured valueSize.
++
++        Reuse the global and per-nsid value sizes already read by pynds_kv from
++        nds_wrapper.conf. Missing files and invalid entries preserve the legacy
++        1 MiB warmup length, matching the wrapper's fallback behavior.
++        """
++        default_size = 1024 * 1024
++        wrapper_path = os.path.join(
++            os.path.dirname(self._config.nds_config_path), "nds_wrapper.conf"
++        )
++        try:
++            with open(wrapper_path, encoding="utf-8") as f:
++                lines = f.readlines()
++        except FileNotFoundError:
++            return default_size
++        except OSError:
++            logger.warning(
++                "Cannot read %s; using %d-byte warmup for nsid=%d",
++                wrapper_path,
++                default_size,
++                nsid,
++            )
++            return default_size
++
++        global_value_size: int | None = None
++        nsid_value_size: int | None = None
++        per_nsid_key = f"value_size_kb_nsid{nsid}"
++        for line in lines:
++            line = line.strip()
++            if not line or line.startswith("#"):
++                continue
++            key, separator, value = line.partition("=")
++            if not separator or not value.split():
++                continue
++            key = key.strip()
++            value = value.split()[0]
++            try:
++                if key == per_nsid_key:
++                    value_size_kb = int(value)
++                    if value_size_kb > 0:
++                        nsid_value_size = value_size_kb * 1024
++                elif key in ("value_size_kb", "value_size_mb"):
++                    if key == "value_size_kb":
++                        value_size_kb = int(value)
++                        parsed_size = (
++                            value_size_kb * 1024 if value_size_kb > 0 else None
++                        )
++                    else:
++                        value_size_bytes = float(value) * 1024 * 1024
++                        parsed_size = (
++                            int(value_size_bytes + 0.5)
++                            if 0 < value_size_bytes < 2**53
++                            else None
++                        )
++                    if parsed_size is not None:
++                        global_value_size = parsed_size
++            except ValueError:
++                # pynds_kv rejects the invalid entry and retains its prior value.
++                continue
++
++        value_size = (
++            nsid_value_size if nsid_value_size is not None else global_value_size
++        )
++        return default_size if value_size is None else value_size
 +
 +    @staticmethod
 +    def _encode_block_id(key: "ObjectKey") -> int:
@@ -1300,9 +1368,11 @@ index 0000000000000000000000000000000000000000..4cfa7c482779d59444c0ee4b68d8f61c
 +        """Run warmup write self-test for one namespace.
 +
 +        Uses reserved key_high=0xFFFF domain to avoid collision with
-+        business keys. Writes warmup_keys x 1 MiB through the registered
-+        staging MR (plain Python bytes are NOT registered with the IB
-+        driver and would make the RDMA data path hang).
++        business keys. Writes warmup_keys values of the namespace's configured
++        valueSize through the registered staging MR (plain Python bytes are
++        NOT registered with the IB driver and would make the RDMA data path
++        hang). This keeps warmup IO aligned with each namespace's configuration
++        instead of assuming every valueSize is 1 MiB.
 +
 +        No read-back verification: the KV box does not support overwrite
 +        writes, so on restart the fixed warmup keys already exist and the
@@ -1321,7 +1391,7 @@ index 0000000000000000000000000000000000000000..4cfa7c482779d59444c0ee4b68d8f61c
 +
 +        import pynds_kv
 +
-+        warmup_size = 1024 * 1024  # 1 MiB
++        warmup_size = self._warmup_size_for_nsid(nsid)
 +        num_keys = self._config.warmup_keys
 +        total = warmup_size * num_keys
 +
