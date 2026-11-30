@@ -487,11 +487,21 @@ Status CpuKvOverRoceTransProvider::EffectiveConfig(const std::string& localIp, V
     if (!built.ok()) { return built; }
 
     std::lock_guard<std::mutex> guard(configMutex_);
-    if (!deviceResolved_) { return Status::OK(); }
-    config.hcaName = resolvedConfig_.hcaName;
-    config.port = resolvedConfig_.port;
-    config.gidIndex = resolvedConfig_.gidIndex;
-    if (config.localIp.empty()) { config.localIp = resolvedConfig_.localIp; }
+    if (deviceResolved_) {
+        config.hcaName = resolvedConfig_.hcaName;
+        config.port = resolvedConfig_.port;
+        config.gidIndex = resolvedConfig_.gidIndex;
+        if (config.localIp.empty()) { config.localIp = resolvedConfig_.localIp; }
+        return Status::OK();
+    }
+    // A device that BindMemory adopted from a registration is enough for the queue
+    // pairs: the adapter name and the GID index are the identity, and both are on
+    // the device itself.
+    const VerbDevice* open = device_.load(std::memory_order_acquire);
+    if (open != nullptr) {
+        config.hcaName = open->Name();
+        config.gidIndex = static_cast<int>(open->GidIndex());
+    }
     return Status::OK();
 }
 
