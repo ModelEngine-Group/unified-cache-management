@@ -102,7 +102,7 @@ void HixlInstance::WorkerMain(std::map<std::string, std::string> options,
                               std::promise<Status> initialize_result)
 {
     const auto set_device_status = aclrtSetDevice(device_id_);
-    if (set_device_status != ACL_ERROR_NONE) {
+    if (set_device_status != ACL_SUCCESS) {
         initialize_result.set_value(Status::Error(fmt::format(
             "aclrtSetDevice({}) returned {}", device_id_, static_cast<int>(set_device_status))));
         return;
@@ -110,7 +110,7 @@ void HixlInstance::WorkerMain(std::map<std::string, std::string> options,
 
     const auto get_physical_device_status =
         aclrtGetPhyDevIdByLogicDevId(device_id_, &physical_device_id_);
-    if (get_physical_device_status != ACL_ERROR_NONE) {
+    if (get_physical_device_status != ACL_SUCCESS) {
         initialize_result.set_value(
             Status::Error(fmt::format("aclrtGetPhyDevIdByLogicDevId({}) returned {}", device_id_,
                                       static_cast<int>(get_physical_device_status))));
@@ -151,7 +151,7 @@ void HixlInstance::WorkerMain(std::map<std::string, std::string> options,
         initialized_ = false;
     }
     const auto reset_device_status = aclrtResetDevice(device_id_);
-    if (reset_device_status != ACL_ERROR_NONE) {
+    if (reset_device_status != ACL_SUCCESS) {
         UC_WARN("[Transport][HIXL] reset device failed: aclrtResetDevice({}) returned {}",
                 device_id_, static_cast<int>(reset_device_status));
     }

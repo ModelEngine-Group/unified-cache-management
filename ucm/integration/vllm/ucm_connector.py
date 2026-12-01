@@ -4185,6 +4185,7 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
         from ucm.integration.vllm.hla_connector import (
             UCMHybridLinearAttentionConnector,
             UCMHybridLinearAttentionLayerWiseConnector,
+            uses_packed_hla_layout,
         )
         from ucm.integration.vllm.hma_connector import UCMFAWAConnector
 
@@ -4205,6 +4206,14 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
             and use_layerwise
             and self.launch_config.get("hybrid_linear_attention_layerwise", True)
         )
+        if use_hybrid_linear_attention and uses_packed_hla_layout(kv_cache_config):
+            if pp_enabled:
+                raise RuntimeError(
+                    "Packed block-first HLA requires pipeline_parallel_size=1."
+                )
+            if use_hybrid_linear_attention_layerwise:
+                logger.warning("Packed block-first HLA uses whole-block transfers.")
+                use_hybrid_linear_attention_layerwise = False
         if use_hybrid_linear_attention_layerwise:
             layerwise_fallback_log = UCMHybridLinearAttentionLayerWiseConnector.layerwise_engine_config_error(
                 vllm_config
