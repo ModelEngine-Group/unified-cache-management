@@ -189,13 +189,11 @@ Status BackendManager::Setup(const Config& config, const SpaceLayout* layout)
             UC_ERROR("{}", message);
             return Status{error.Underlying(), std::move(message)};
         };
+        status = layout_->InitBackend(normalizedPath, index == 0);
+        if (status.Failure()) { return startupError(status); }
         status = RunStartupCheck(
-            [layout = *layout_, backend = normalizedPath, create = index == 0,
-             probe = layout_->ArchivedFilePath(normalizedPath, healthBlockId_) + ".health_probe",
-             ioDirect = ioDirect_] {
-                auto s = layout.InitBackend(backend, create);
-                return s.Success() ? CheckPathHealth(probe, ioDirect) : s;
-            },
+            [probe = layout_->ArchivedFilePath(normalizedPath, healthBlockId_) + ".health_probe",
+             ioDirect = ioDirect_] { return CheckPathHealth(probe, ioDirect); },
             config.timeoutMs);
         if (status.Failure()) { return startupError(status); }
         backendHealth_.emplace_back(
