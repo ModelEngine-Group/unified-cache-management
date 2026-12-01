@@ -235,8 +235,9 @@ echo
 if [ "${MODE}" = "cpu" ]; then
     echo "下一步（CPU 建链断链验证；FAKE 模拟与 RoCE 真链路均已编入，conf 改 provider_type 即切换）："
     echo "  1. 复制 conf/kv_client.conf 为副本：transport.provider_type 改 CPU（建链端点即副本 asu_info.N，无需独立 view 文件）；"
-    echo "     RoCE 旋钮键名 transport.roce_*（模板段已内置，取消注释按环境改值即可，"
-    echo "     必填 roce_gid_index；对端 KV store 侧同名键前缀为 asu_roce_*），"
+    echo "     RoCE 旋钮键名 transport.roce_*（模板段已内置，按环境取消注释改值即可；"
+    echo "     roce_hca_name / roce_gid_index 缺省从到对端地址的路由自动解析，无需配置；"
+    echo "     对端 KV store 侧同名键前缀为 asu_roce_*，QP 数量键两侧为 transport.qp_num / asu_qp_num），"
     echo "     参考 ${KV_SEMANTICS_ROOT}/docs/guide/roce-provider.md；对端 KV store 需先就绪"
     echo "  2. 复制 conf/test_config.conf 为副本改 onlyconnect=on，建链验证（在 ${TESTTOOL_ROOT} 目录下执行）："
     echo "     ./build/testTool <test conf 副本> <kv client 副本>"
