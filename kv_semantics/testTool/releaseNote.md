@@ -9,6 +9,7 @@
 - 变更：生成式批量 num 取消 65536 上限，批规模由使用者自定（仍要求正整数）；put/get 批条数超过 buffercount 时该任务按 build failed 跳过，进程以失败码退出。
 - 新增：多进程同名配置批量修改脚本 `scripts/change_conf.sh`——按固定描述文件 `scripts/change_conf.txt`（`file:<含 x 占位符的文件名> <编号范围>` + `item:<配置项>` + 顺序值行）一次改完 test_config_0/1/2/3... 这类多进程 conf，每个实例同一配置项可取不同值（绑核 / deviceid / 端口错开）；支持一个 file 块多 item、多 file 块、`-n` dry-run 预览、`-b` 修改前备份。
 - 新增：全部 kv client 类 conf（kv_client.conf、demo_cpuio/demo_npuio_kv_client.conf）尾部内嵌 M800 view service 配置模板（纯注释段，副本中取消注释启用）——master 角色 7 个必填 key（view.provider / view.role / view.listen_addr / view.ceph.mon_host / client_name / keyring / agent_lib）、worker 角色 3 个 key（view.provider / view.role / view.master_addrs）、通用可选参数（刷新间隔 / HTTP 超时 / 端点协议与端口）与 asu_ids 覆盖语义说明。
+- 变更：同步 upstream RoCE 链路新语义后的文案修正——`transport.roce_gid_index` 不再必填（缺省从到对端 KV store 地址的路由自动解析出适配器与 GID，显式指定时作为过滤条件，无匹配建链失败并列出候选），`transport.roce_hca_name` 缺省同样自动解析（不再取设备列表第一个）；`conf/demo_cpuio_kv_client.conf` 使用前必改项由两处收敛为对端 IP / port 一处（hca_name / gid_index 两行默认注释掉走自动解析）。RoCE 模板段与 SOP 补充新键 `transport.qp_num` 说明（每链 QP 数量，缺省 1、上限 32，握手取双方较小者，对端收窄打 WARN 且建链仍成功）与自动解析新报错读法（`no RoCEv2 GID carries the local address` / `no route to the store address` / 多候选 ambiguous）。
 
 ## 2026-11-29
 
