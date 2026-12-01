@@ -592,9 +592,9 @@
           "options": [
             {
               "id": "08afe404",
-              "name": "Ready",
+              "name": "New",
               "color": "BLUE",
-              "description": "This is ready to be picked up"
+              "description": "Newly reported bug awaiting triage."
             },
             {
               "id": "47fc9ee4",

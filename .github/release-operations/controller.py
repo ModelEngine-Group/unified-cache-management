@@ -58,7 +58,7 @@ def bug_progress(
         return "status:verification", "In review"
     if has_pr or already_fixing:
         return "status:fixing", "In progress"
-    return "status:triage", "Ready"
+    return "status:triage", "New"
 
 
 class GitHub:
