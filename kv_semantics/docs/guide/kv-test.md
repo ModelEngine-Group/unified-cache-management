@@ -259,7 +259,7 @@ standalone file keys. Compatibility aliases are omitted.
 | `transport.hccp_kv_roce_lib_path` | Path of the external HCCP KV-over-RoCE library; defaults to `UCM_HCCP_KV_ROCE_LIB_PATH` and then `libhccp_kv_over_roce.so`. |
 | `transport.hccp_kv_roce_max_connections` | HBM connection-slot capacity for HCCP_KV_OVER_ROCE; 3072 slots of 512 bytes (1.5 MiB) by default. |
 | `transport.max_inflight_tasks` | Per-transport task capacity. |
-| `transport.max_error_count` | Consecutive channel failure threshold before draining. |
+| `transport.max_error_count` | Consecutive channel failure threshold before draining; legacy mirror of `transport.connection.max_error_count` (when only one is set, both loaders and programmatic Init keep them in sync). |
 | `transport.completion_poll_spin_limit` | Empty completion polling rounds before yielding the CPU. |
 | `transport.batch_load_io_num` | Configured maximum entries per batch-load sub-batch; server capabilities may lower it. |
 | `transport.batch_store_io_num` | Configured maximum entries per batch-store sub-batch; server capabilities may lower it. |
@@ -269,6 +269,19 @@ standalone file keys. Compatibility aliases are omitted.
 | `transport.send_buffer_slot_num` | Number of send-buffer slots. |
 | `transport.flag_buffer_slot_size` | Bytes per response/flag-buffer slot. |
 | `transport.flag_buffer_slot_num` | Number of response/flag-buffer slots. |
+| `transport.retry.busy_retry_count` | Same-channel BUSY retry budget (M) per sub-batch, 0..16, default 2; 0 disables same-channel retries. |
+| `transport.retry.busy_retry_backoff_base_ms` | Base of the exponential BUSY backoff; the k-th wait is min(busy_retry_backoff_max_ms, base * 2^(k-1)). |
+| `transport.retry.busy_retry_backoff_max_ms` | Cap of the BUSY backoff in milliseconds. |
+| `transport.retry.failover_retry_count` | Link-failure failover budget (N) per sub-batch, 0..16, default 2; exhausted budgets keep the original error. |
+| `transport.retry.task_timeout_ms` | Transport task total deadline in milliseconds; defaults to `wait_timeout_ms` for backward compatibility and stops new attempts once expired. |
+| `transport.retry.attempt_timeout_ms` | Per-attempt deadline in milliseconds; each attempt uses min(attempt_timeout_ms, remaining task time) and is adjudicated as an IO timeout when no CQE arrives in time. |
+| `transport.recovery.connect_timeout_ms` | Connection-establishment timeout per attempt, in milliseconds; also bounds endpoint rebuild rounds at Init and during recovery. |
+| `transport.recovery.connect_retry_per_round` | Extra connection attempts per round (K, 0..16); each round tries 1+K fresh connection objects. |
+| `transport.recovery.recover_initial_backoff_ms` | Initial backoff after a failed endpoint rebuild round; failures double it, capped by `recover_max_backoff_ms`. |
+| `transport.recovery.recover_max_backoff_ms` | Cap of the recovery backoff in milliseconds. |
+| `transport.recovery.recover_check_interval_ms` | Recovery sweep cadence in milliseconds; pending endpoint patches also wake the worker immediately. |
+| `transport.connection.selection_policy` | Channel selection policy: `round_robin` or `least_loaded` (case-insensitive); unrecognized values are rejected with INVALID_ARGUMENT instead of falling back silently. |
+| `transport.connection.max_error_count` | Structured consecutive-failure threshold (X >= 1) before a channel is drained; X=1 drains on a single link failure and a valid response resets the count. |
 | `asu_info.<id>` | Endpoint configuration for one ASU; multiple endpoints are separated by semicolons. |
 | `inference.engine` | Key and namespace resolution rules; defaults to `generic`. Recognized values are `generic`, `vllm_ascend`, and `sglang` (case-sensitive). Other values log a warning and use generic handling. |
 
@@ -318,7 +331,7 @@ mean a consumer exists. The following fields have explicit consumers.
 | `transport.sc` | Query seek-control flag; true requests per-key results. |
 | `transport.kernel_count` | Send kernel-count argument passed to the provider; kv-test supplies 1 if absent. AICPU currently ignores this argument. |
 | `transport.quiet_count` | Send quiet-count argument passed to the provider; kv-test supplies 1 if absent. AICPU currently ignores this argument. |
-| `transport.timeout` | Legacy AICPU send-timeout fallback in milliseconds; not TransportConfig.timeoutMs. Use wait_timeout_ms for Client/transport task timeout. |
+| `transport.timeout` | Legacy AICPU send-timeout fallback in milliseconds; not TransportConfig.timeoutMs. Its former connection-establishment role moved to `transport.recovery.connect_timeout_ms`. Use wait_timeout_ms for Client/transport task timeout. |
 
 ### AICPU fields not all shown in the sample
 
