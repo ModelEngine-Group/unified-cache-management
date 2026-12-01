@@ -467,7 +467,7 @@ TEST_F(KvProtocolPackTest, StoreValidateRequestRejectsZeroBufferLength)
     EXPECT_NE(status.message.find("buffer_length is zero"), std::string::npos);
 }
 
-TEST_F(KvProtocolPackTest, StoreValidateRequestRejectsUnalignedBufferLength)
+TEST_F(KvProtocolPackTest, StoreValidateRequestAcceptsUnalignedBufferLength)
 {
     KvStoreRequest req;
     req.buffer_addr = 0x1000;
@@ -479,8 +479,7 @@ TEST_F(KvProtocolPackTest, StoreValidateRequestRejectsUnalignedBufferLength)
     KvStoreProtocol proto;
     std::vector<std::uint32_t> target(16, 0);
     auto status = proto.PackSqe(req, target.data());
-    EXPECT_FALSE(status.ok());
-    EXPECT_NE(status.message.find("512B aligned"), std::string::npos);
+    EXPECT_TRUE(status.ok()) << status.message;
 }
 
 TEST_F(KvProtocolPackTest, StoreValidateRequestRejectsAllZeroKey)
@@ -581,7 +580,7 @@ TEST_F(KvProtocolPackTest, BatchStoreValidateRequestRejectsRflagWithZeroResponse
     EXPECT_NE(status.message.find("response_buffer_addr is zero"), std::string::npos);
 }
 
-TEST_F(KvProtocolPackTest, BatchStoreValidateRequestRejectsUnalignedLength)
+TEST_F(KvProtocolPackTest, BatchStoreValidateRequestAcceptsUnalignedLength)
 {
     KvBatchStoreRequest req;
     req.batch_number = 1;
@@ -594,8 +593,7 @@ TEST_F(KvProtocolPackTest, BatchStoreValidateRequestRejectsUnalignedLength)
     KvBatchStoreProtocol proto;
     std::vector<std::uint32_t> target(64, 0);
     auto status = proto.PackSqe(req, target.data());
-    EXPECT_FALSE(status.ok());
-    EXPECT_NE(status.message.find("512B aligned"), std::string::npos);
+    EXPECT_TRUE(status.ok()) << status.message;
 }
 
 TEST_F(KvProtocolPackTest, BatchStoreValidateRequestRejectsAllZeroKey)
@@ -773,7 +771,7 @@ TEST_F(KvProtocolPackTest, RetrieveValidateRequestRejectsZeroBufferAddr)
     EXPECT_NE(status.message.find("buffer_addr is zero"), std::string::npos);
 }
 
-TEST_F(KvProtocolPackTest, RetrieveValidateRequestRejectsUnalignedBufferLength)
+TEST_F(KvProtocolPackTest, RetrieveValidateRequestAcceptsUnalignedBufferLength)
 {
     KvRetrieveRequest req;
     req.buffer_addr = 0x2000;
@@ -785,8 +783,7 @@ TEST_F(KvProtocolPackTest, RetrieveValidateRequestRejectsUnalignedBufferLength)
     KvRetrieveProtocol proto;
     std::vector<std::uint32_t> target(16, 0);
     auto status = proto.PackSqe(req, target.data());
-    EXPECT_FALSE(status.ok());
-    EXPECT_NE(status.message.find("512B aligned"), std::string::npos);
+    EXPECT_TRUE(status.ok()) << status.message;
 }
 
 TEST_F(KvProtocolPackTest, RetrieveValidateRequestRejectsAllZeroKey)
@@ -838,7 +835,7 @@ TEST_F(KvProtocolPackTest, BatchRetrieveValidateRequestRejectsMismatch)
     EXPECT_NE(status.message.find("must equal entries.size()"), std::string::npos);
 }
 
-TEST_F(KvProtocolPackTest, BatchRetrieveValidateRequestRejectsUnalignedLength)
+TEST_F(KvProtocolPackTest, BatchRetrieveValidateRequestAcceptsUnalignedLength)
 {
     KvBatchRetrieveRequest req;
     req.batch_number = 1;
@@ -851,8 +848,7 @@ TEST_F(KvProtocolPackTest, BatchRetrieveValidateRequestRejectsUnalignedLength)
     KvBatchRetrieveProtocol proto;
     std::vector<std::uint32_t> target(64, 0);
     auto status = proto.PackSqe(req, target.data());
-    EXPECT_FALSE(status.ok());
-    EXPECT_NE(status.message.find("512B aligned"), std::string::npos);
+    EXPECT_TRUE(status.ok()) << status.message;
 }
 
 TEST_F(KvProtocolPackTest, BatchRetrieveValidateRequestRejectsAllZeroKey)
@@ -951,7 +947,7 @@ TEST_F(KvProtocolPackTest, StoreValidateRequestRejectsZeroLength)
     EXPECT_NE(status.message.find("must be non-zero"), std::string::npos);
 }
 
-TEST_F(KvProtocolPackTest, StoreValidateRequestRejectsUnalignedOffset)
+TEST_F(KvProtocolPackTest, StoreValidateRequestAcceptsUnalignedOffset)
 {
     KvStoreRequest req;
     req.buffer_addr = 0x1000;
@@ -963,8 +959,7 @@ TEST_F(KvProtocolPackTest, StoreValidateRequestRejectsUnalignedOffset)
     KvStoreProtocol proto;
     std::vector<std::uint32_t> target(16, 0);
     auto status = proto.PackSqe(req, target.data());
-    EXPECT_FALSE(status.ok());
-    EXPECT_NE(status.message.find("512B aligned"), std::string::npos);
+    EXPECT_TRUE(status.ok()) << status.message;
 }
 
 class ProtocolManagerTest : public ::testing::Test {
@@ -1534,13 +1529,12 @@ TEST_F(KvProtocolVerifyTest, StoreRejectsZeroBufferLength)
 
 // ── Store: buffer_length not aligned ──
 
-TEST_F(KvProtocolVerifyTest, StoreRejectsUnalignedBufferLength)
+TEST_F(KvProtocolVerifyTest, StoreAcceptsUnalignedBufferLength)
 {
     auto buf = PackStore();
     buf[8] = (buf[8] & 0xFF000000U) | 0x100;
     auto s = mgr_->VerifyPackedBuffer(buf.data(), buf.size() * sizeof(std::uint32_t));
-    EXPECT_FALSE(s.ok());
-    EXPECT_NE(s.message.find("512B aligned"), std::string::npos);
+    EXPECT_TRUE(s.ok()) << s.message;
 }
 
 // ── Store: DptrType mismatch ──
@@ -1556,13 +1550,12 @@ TEST_F(KvProtocolVerifyTest, StoreRejectsBadDptrType)
 
 // ── Store: offset not aligned ──
 
-TEST_F(KvProtocolVerifyTest, StoreRejectsUnalignedOffset)
+TEST_F(KvProtocolVerifyTest, StoreAcceptsUnalignedOffset)
 {
     auto buf = PackStore();
     buf[10] = 0x100;
     auto s = mgr_->VerifyPackedBuffer(buf.data(), buf.size() * sizeof(std::uint32_t));
-    EXPECT_FALSE(s.ok());
-    EXPECT_NE(s.message.find("offset"), std::string::npos);
+    EXPECT_TRUE(s.ok()) << s.message;
 }
 
 // ── Store: length zero ──
@@ -1785,14 +1778,13 @@ TEST_F(KvProtocolVerifyTest, BatchRetrieveRejectsData8Mismatch)
 
 // ── BatchRetrieve: entry offset not aligned ──
 
-TEST_F(KvProtocolVerifyTest, BatchRetrieveRejectsEntryUnalignedOffset)
+TEST_F(KvProtocolVerifyTest, BatchRetrieveAcceptsEntryUnalignedOffset)
 {
     auto buf = PackBatchRetrieve(2);
     std::uint32_t* entry0 = buf.data() + 16;
     entry0[0] = 0x100;
     auto s = mgr_->VerifyPackedBuffer(buf.data(), buf.size() * sizeof(std::uint32_t));
-    EXPECT_FALSE(s.ok());
-    EXPECT_NE(s.message.find("offset"), std::string::npos);
+    EXPECT_TRUE(s.ok()) << s.message;
 }
 
 // ── Delete: data[8] mismatch ──
@@ -2037,22 +2029,20 @@ TEST_F(KvProtocolVerifyTest, RetrieveRejectsZeroBufferLength)
     EXPECT_NE(s.message.find("buffer_length"), std::string::npos);
 }
 
-TEST_F(KvProtocolVerifyTest, RetrieveRejectsUnalignedBufferLength)
+TEST_F(KvProtocolVerifyTest, RetrieveAcceptsUnalignedBufferLength)
 {
     auto buf = PackRetrieve();
     buf[8] = (buf[8] & 0xFF000000U) | 0x100;
     auto s = mgr_->VerifyPackedBuffer(buf.data(), buf.size() * sizeof(std::uint32_t));
-    EXPECT_FALSE(s.ok());
-    EXPECT_NE(s.message.find("512B aligned"), std::string::npos);
+    EXPECT_TRUE(s.ok()) << s.message;
 }
 
-TEST_F(KvProtocolVerifyTest, RetrieveRejectsUnalignedOffset)
+TEST_F(KvProtocolVerifyTest, RetrieveAcceptsUnalignedOffset)
 {
     auto buf = PackRetrieve();
     buf[10] = 0x100;
     auto s = mgr_->VerifyPackedBuffer(buf.data(), buf.size() * sizeof(std::uint32_t));
-    EXPECT_FALSE(s.ok());
-    EXPECT_NE(s.message.find("offset"), std::string::npos);
+    EXPECT_TRUE(s.ok()) << s.message;
 }
 
 TEST_F(KvProtocolVerifyTest, RetrieveRejectsZeroLength)
@@ -2155,24 +2145,22 @@ TEST_F(KvProtocolVerifyTest, BatchStoreRejectsRflagFalseWithResponseMrKey)
     EXPECT_NE(s.message.find("rflag"), std::string::npos);
 }
 
-TEST_F(KvProtocolVerifyTest, BatchStoreRejectsEntryUnalignedOffset)
+TEST_F(KvProtocolVerifyTest, BatchStoreAcceptsEntryUnalignedOffset)
 {
     auto buf = PackBatchStore(2);
     std::uint32_t* entry0 = buf.data() + 16;
     entry0[0] = 0x100;
     auto s = mgr_->VerifyPackedBuffer(buf.data(), buf.size() * sizeof(std::uint32_t));
-    EXPECT_FALSE(s.ok());
-    EXPECT_NE(s.message.find("offset"), std::string::npos);
+    EXPECT_TRUE(s.ok()) << s.message;
 }
 
-TEST_F(KvProtocolVerifyTest, BatchStoreRejectsEntryUnalignedLength)
+TEST_F(KvProtocolVerifyTest, BatchStoreAcceptsEntryUnalignedLength)
 {
     auto buf = PackBatchStore(2);
     std::uint32_t* entry0 = buf.data() + 16;
     entry0[7] = (entry0[7] & 0xFF000000U) | 0x100;
     auto s = mgr_->VerifyPackedBuffer(buf.data(), buf.size() * sizeof(std::uint32_t));
-    EXPECT_FALSE(s.ok());
-    EXPECT_NE(s.message.find("512B aligned"), std::string::npos);
+    EXPECT_TRUE(s.ok()) << s.message;
 }
 
 // ── BatchRetrieve: missing branches ──
@@ -2323,14 +2311,13 @@ TEST_F(KvProtocolVerifyTest, BatchRetrieveRejectsEntryZeroLength)
     EXPECT_NE(s.message.find("length"), std::string::npos);
 }
 
-TEST_F(KvProtocolVerifyTest, BatchRetrieveRejectsEntryUnalignedLength)
+TEST_F(KvProtocolVerifyTest, BatchRetrieveAcceptsEntryUnalignedLength)
 {
     auto buf = PackBatchRetrieve(2);
     std::uint32_t* entry0 = buf.data() + 16;
     entry0[7] = (entry0[7] & 0xFF000000U) | 0x100;
     auto s = mgr_->VerifyPackedBuffer(buf.data(), buf.size() * sizeof(std::uint32_t));
-    EXPECT_FALSE(s.ok());
-    EXPECT_NE(s.message.find("512B aligned"), std::string::npos);
+    EXPECT_TRUE(s.ok()) << s.message;
 }
 
 TEST_F(KvProtocolVerifyTest, BatchRetrieveRejectsEntryBadDptrType)

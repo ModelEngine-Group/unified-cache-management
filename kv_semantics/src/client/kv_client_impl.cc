@@ -126,6 +126,15 @@ Status KvClientImpl::Init(const KvClientConfig& config)
                                            ? 0U
                                            : ParseConfigUint32(namespaceAttr->second, 0);
 
+    valueSizesByGnsid_.clear();
+    for (const auto& [namespaceName, bytes] : config.namespaceValueSizes) {
+        auto [it, inserted] = valueSizesByGnsid_.emplace(HashNamespace(namespaceName), bytes);
+        if (!inserted && it->second != bytes) {
+            return Status::Error(
+                StatusCode::INVALID_ARGUMENT,
+                "namespace hash collision with conflicting sizes: " + namespaceName);
+        }
+    }
     config_ = config;
     keyResolver_ = CreateDefaultKeyResolver(config.keyResolution, configuredNamespaceId);
     viewServer_ = viewServerFactory_(config);
@@ -202,6 +211,7 @@ Status KvClientImpl::Shutdown()
         snapshot = std::move(snapshot_);
         retiredTransports = std::move(retiredTransports_);
         config_ = KvClientConfig{};
+        valueSizesByGnsid_.clear();
         viewServer_.reset();
         transportConfigs_.clear();
     }
@@ -513,7 +523,19 @@ Status KvClientImpl::SubmitAsync(AsuOpType opType, const std::vector<CacheKey>& 
         ctx->keys.push_back(std::move(resolvedKey));
     }
     ctx->entryStatus.assign(keys.size(), Status::OK());
-    ctx->queryResult.exists.assign(opType == AsuOpType::QUERY ? keys.size() : 0, 0);
+    if (opType == AsuOpType::QUERY) {
+        ctx->queryResult.exists.assign(keys.size(), 0);
+        std::lock_guard<std::mutex> lock{mutex_};
+        const auto& sizes = valueSizesByGnsid_;
+        if (!sizes.empty()) {
+            auto& valueSizes = ctx->queryResult.valueSizes;
+            valueSizes.reserve(keys.size());
+            for (const auto& key : ctx->keys) {
+                auto it = sizes.find(key.gnsid);
+                valueSizes.push_back(it == sizes.end() ? 0 : it->second);
+            }
+        }
+    }
 
     auto status = taskManager_.Submit(std::move(ctx), taskId);
     if (!status.ok()) { return status; }

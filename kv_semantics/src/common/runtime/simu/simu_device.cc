@@ -38,6 +38,8 @@ Status SynchronizeEvent(std::uintptr_t eventHandle)
 
 Status Device::Init() { return Status::OK(); }
 
+int32_t Device::CurrentDeviceId() const { return -1; }
+
 Status Device::Setup(int32_t deviceId)
 {
     if (deviceId < 0) {

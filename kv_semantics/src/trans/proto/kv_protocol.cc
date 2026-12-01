@@ -122,12 +122,6 @@ static bool IsCacheKeyAllZero(const BinaryKey& key)
 static Status VerifyBatchEntry(const std::uint32_t* base, const std::string& log_prefix,
                                std::uint16_t i)
 {
-    if (base[0] % kAlignmentBytes != 0) {
-        return Status::Error(
-            StatusCode::INVALID_ARGUMENT,
-            log_prefix + ": entry[" + std::to_string(i) + "] offset not 512B aligned");
-    }
-
     auto key_status =
         VerifyCacheKeyEntry(&base[1], log_prefix + ": entry[" + std::to_string(i) + "]");
     if (!key_status.ok()) { return key_status; }
@@ -143,11 +137,6 @@ static Status VerifyBatchEntry(const std::uint32_t* base, const std::string& log
     if (entry_length == 0) {
         return Status::Error(StatusCode::INVALID_ARGUMENT,
                              log_prefix + ": entry[" + std::to_string(i) + "] length is zero");
-    }
-    if (entry_length % kAlignmentBytes != 0) {
-        return Status::Error(
-            StatusCode::INVALID_ARGUMENT,
-            log_prefix + ": entry[" + std::to_string(i) + "] length not 512B aligned");
     }
 
     if ((base[8] >> 24) != static_cast<std::uint32_t>(DptrType::Standard)) {
@@ -189,20 +178,10 @@ Status KvStoreProtocol::ValidateRequest(const KvStoreRequest& r) const
         return Status::Error(StatusCode::INVALID_ARGUMENT,
                              "buffer_length is zero in Store request");
     }
-    if (r.buffer_length % kAlignmentBytes != 0) [[unlikely]] {
-        return Status::Error(StatusCode::INVALID_ARGUMENT,
-                             "buffer_length(" + std::to_string(r.buffer_length) +
-                                 ") must be 512B aligned in Store request");
-    }
     if (r.buffer_length > 0xFFFFFF) [[unlikely]] {
         return Status::Error(StatusCode::INVALID_ARGUMENT,
                              "buffer_length(" + std::to_string(r.buffer_length) +
                                  ") exceeds 24-bit limit in Store request");
-    }
-    if (r.offset % kAlignmentBytes != 0) [[unlikely]] {
-        return Status::Error(
-            StatusCode::INVALID_ARGUMENT,
-            "offset(" + std::to_string(r.offset) + ") must be 512B aligned in Store request");
     }
     if (r.length == 0) [[unlikely]] {
         return Status::Error(StatusCode::INVALID_ARGUMENT,
@@ -271,17 +250,9 @@ Status KvStoreProtocol::VerifyPackedBuffer(const std::uint32_t* data, std::size_
     if (buffer_length == 0) {
         return Status::Error(StatusCode::INVALID_ARGUMENT, "Store: buffer_length is zero");
     }
-    if (buffer_length % kAlignmentBytes != 0) {
-        return Status::Error(StatusCode::INVALID_ARGUMENT, "Store: buffer_length not 512B aligned");
-    }
 
     if ((data[9] >> 24) != static_cast<std::uint32_t>(DptrType::Standard)) {
         return Status::Error(StatusCode::INVALID_ARGUMENT, "Store: DptrType != Standard");
-    }
-
-    std::uint32_t offset = data[10];
-    if (offset % kAlignmentBytes != 0) {
-        return Status::Error(StatusCode::INVALID_ARGUMENT, "Store: offset not 512B aligned");
     }
 
     std::uint32_t kv_length = data[11] & 0xFFFFFF;
@@ -329,20 +300,10 @@ Status KvRetrieveProtocol::ValidateRequest(const KvRetrieveRequest& r) const
         return Status::Error(StatusCode::INVALID_ARGUMENT,
                              "buffer_length is zero in Retrieve request");
     }
-    if (r.buffer_length % kAlignmentBytes != 0) [[unlikely]] {
-        return Status::Error(StatusCode::INVALID_ARGUMENT,
-                             "buffer_length(" + std::to_string(r.buffer_length) +
-                                 ") must be 512B aligned in Retrieve request");
-    }
     if (r.buffer_length > 0xFFFFFF) [[unlikely]] {
         return Status::Error(StatusCode::INVALID_ARGUMENT,
                              "buffer_length(" + std::to_string(r.buffer_length) +
                                  ") exceeds 24-bit limit in Retrieve request");
-    }
-    if (r.offset % kAlignmentBytes != 0) [[unlikely]] {
-        return Status::Error(
-            StatusCode::INVALID_ARGUMENT,
-            "offset(" + std::to_string(r.offset) + ") must be 512B aligned in Retrieve request");
     }
     if (r.length == 0) [[unlikely]] {
         return Status::Error(StatusCode::INVALID_ARGUMENT,
@@ -402,18 +363,9 @@ Status KvRetrieveProtocol::VerifyPackedBuffer(const std::uint32_t* data, std::si
     if (buffer_length == 0) {
         return Status::Error(StatusCode::INVALID_ARGUMENT, "Retrieve: buffer_length is zero");
     }
-    if (buffer_length % kAlignmentBytes != 0) {
-        return Status::Error(StatusCode::INVALID_ARGUMENT,
-                             "Retrieve: buffer_length not 512B aligned");
-    }
 
     if ((data[9] >> 24) != static_cast<std::uint32_t>(DptrType::Standard)) {
         return Status::Error(StatusCode::INVALID_ARGUMENT, "Retrieve: DptrType != Standard");
-    }
-
-    std::uint32_t offset = data[10];
-    if (offset % kAlignmentBytes != 0) {
-        return Status::Error(StatusCode::INVALID_ARGUMENT, "Retrieve: offset not 512B aligned");
     }
 
     std::uint32_t kv_length = data[11] & 0xFFFFFF;
@@ -508,12 +460,6 @@ Status KvBatchStoreProtocol::ValidateRequest(const KvBatchStoreRequest& r) const
     }
     for (std::size_t i = 0; i < r.batch_number; ++i) {
         const auto& entry = r.entries[i];
-        if (entry.offset % kAlignmentBytes != 0) [[unlikely]] {
-            return Status::Error(StatusCode::INVALID_ARGUMENT,
-                                 "entry[" + std::to_string(i) + "] offset(" +
-                                     std::to_string(entry.offset) +
-                                     ") must be 512B aligned in BatchStore request");
-        }
         if (IsCacheKeyAllZero(entry.key)) [[unlikely]] {
             return Status::Error(
                 StatusCode::INVALID_ARGUMENT,
@@ -528,12 +474,6 @@ Status KvBatchStoreProtocol::ValidateRequest(const KvBatchStoreRequest& r) const
             return Status::Error(
                 StatusCode::INVALID_ARGUMENT,
                 "entry[" + std::to_string(i) + "] length is zero in BatchStore request");
-        }
-        if (entry.length % kAlignmentBytes != 0) [[unlikely]] {
-            return Status::Error(StatusCode::INVALID_ARGUMENT,
-                                 "entry[" + std::to_string(i) + "] length(" +
-                                     std::to_string(entry.length) +
-                                     ") must be 512B aligned in BatchStore request");
         }
         if (entry.length > 0xFFFFFF) [[unlikely]] {
             return Status::Error(StatusCode::INVALID_ARGUMENT,
@@ -698,12 +638,6 @@ Status KvBatchRetrieveProtocol::ValidateRequest(const KvBatchRetrieveRequest& r)
     }
     for (std::size_t i = 0; i < r.batch_number; ++i) {
         const auto& entry = r.entries[i];
-        if (entry.offset % kAlignmentBytes != 0) [[unlikely]] {
-            return Status::Error(StatusCode::INVALID_ARGUMENT,
-                                 "entry[" + std::to_string(i) + "] offset(" +
-                                     std::to_string(entry.offset) +
-                                     ") must be 512B aligned in BatchRetrieve request");
-        }
         if (IsCacheKeyAllZero(entry.key)) [[unlikely]] {
             return Status::Error(
                 StatusCode::INVALID_ARGUMENT,
@@ -718,12 +652,6 @@ Status KvBatchRetrieveProtocol::ValidateRequest(const KvBatchRetrieveRequest& r)
             return Status::Error(
                 StatusCode::INVALID_ARGUMENT,
                 "entry[" + std::to_string(i) + "] length is zero in BatchRetrieve request");
-        }
-        if (entry.length % kAlignmentBytes != 0) [[unlikely]] {
-            return Status::Error(StatusCode::INVALID_ARGUMENT,
-                                 "entry[" + std::to_string(i) + "] length(" +
-                                     std::to_string(entry.length) +
-                                     ") must be 512B aligned in BatchRetrieve request");
         }
         if (entry.length > 0xFFFFFF) [[unlikely]] {
             return Status::Error(StatusCode::INVALID_ARGUMENT,

@@ -15,9 +15,12 @@ from presentation import (
     checklist_region,
     release_body,
 )
+from requirements_project import sync_requirements_project
 from syntax import (
+    REQUIREMENT_TEMPLATE,
     OperationError,
     bind_entries,
+    clear_pending_requirements,
     field,
     issue_reference,
     parse_release,
@@ -65,14 +68,70 @@ release_date: TBD
 reason: Initial scope.
 """
 
+PENDING_PLAN = (
+    PLAN.split("### Requirements", 1)[0]
+    + "### Pending Requirements\n\n"
+    + REQUIREMENT_TEMPLATE
+    + "\n\n- Connector v2 initial integration\n"
+    "  assignee: @harrisonyhq\n"
+    "  description: Implement the connector.\n"
+    "    Verify the native link.\n\n"
+    "### Change Log\n\nreason: Initial scope.\n"
+)
+
 
 class ParserContracts(unittest.TestCase):
+    def test_project_adds_moves_and_clears_a_requirement_version(self):
+        project = {"id": "PROJECT", "version_field_id": "VERSION"}
+        options = [{"name": "0.12.0", "id": "v12"}, {"name": "0.13.0", "id": "v13"}]
+        rows, writes = {}, []
+
+        class ProjectAPI:
+            def graphql(self, query, **args):
+                if "board:node" in query:
+                    return {
+                        "board": {
+                            "items": {
+                                "nodes": list(rows.values()),
+                                "pageInfo": {"hasNextPage": False},
+                            }
+                        },
+                        "field": {"options": options},
+                    }
+                if "addProjectV2ItemById" in query:
+                    rows[args["content"]] = {
+                        "id": "CARD",
+                        "content": {"id": args["content"]},
+                        "version": None,
+                    }
+                    return {"addProjectV2ItemById": {"item": {"id": "CARD"}}}
+                if "updateProjectV2ItemFieldValue" in query:
+                    option = args["input"]["value"]["singleSelectOptionId"]
+                    rows["ISSUE"]["version"] = {"optionId": option}
+                    writes.append(option)
+                elif "clearProjectV2ItemFieldValue" in query:
+                    rows["ISSUE"]["version"] = None
+                    writes.append(None)
+                else:
+                    raise AssertionError(query)
+
+        api = ProjectAPI()
+        issue = {"node_id": "ISSUE", "milestone": {"title": "0.12.0"}}
+        sync_requirements_project(api, project, [issue])
+        sync_requirements_project(api, project, [issue])
+        issue["milestone"]["title"] = "0.13.0"
+        sync_requirements_project(api, project, [issue])
+        issue["milestone"] = None
+        sync_requirements_project(api, project, [issue])
+        self.assertEqual(writes, ["v12", "v13", None])
+
     def test_historical_release_keeps_text_and_gets_the_moved_overview(self):
         original = "## Version information\n\nLegacy release notes.\n"
-        updated = release_body(original, {"scope": {}, "bugs": {}})
+        state = {"scope": {}, "bugs": {}}
+        updated = release_body(original, state, REPOSITORY)
         self.assertTrue(updated.startswith(original))
         self.assertIn("### Release Overview", updated)
-        self.assertEqual(release_body(updated, {"scope": {}, "bugs": {}}), updated)
+        self.assertEqual(release_body(updated, state, REPOSITORY), updated)
 
     def test_managed_regions_are_idempotent_and_do_not_change_scope(self):
         state = {
@@ -82,33 +141,85 @@ class ParserContracts(unittest.TestCase):
             "version": "0.12.0",
             "archive": 8,
         }
-        updated = release_body(PLAN, state)
+        updated = release_body(PLAN, state, REPOSITORY)
         self.assertEqual(
             parse_release(updated, REPOSITORY), parse_release(PLAN, REPOSITORY)
         )
-        self.assertEqual(release_body(updated, state), updated)
+        self.assertEqual(release_body(updated, state, REPOSITORY), updated)
         self.assertLess(updated.index(NAV_START), updated.index("version:"))
         self.assertTrue(updated.rstrip().endswith(OVERVIEW_END))
         self.assertEqual(updated.count(OVERVIEW_START), 1)
 
     def test_overview_unifies_requirement_and_bug_prs(self):
         state = {
-            "scope": {"issue-14": {"number": 14, "developer": "owner"}},
+            "scope": {
+                "issue-14": {"number": 14, "developer": "owner"},
+                "issue-12": {"number": 12},
+            },
             "bugs": {"8": {}},
             "prs": {"20": {"requirements": [14], "bugs": [8], "merged": True}},
             "observed": {"8": {"state": "closed", "assignees": ["fixer"]}},
         }
-        body = release_body(PLAN, state)
-        self.assertIn("| Issue | Pull requests | Assignee | State |", body)
-        self.assertIn("| #14 | #20 (merged) | @owner |", body)
-        self.assertIn("| #8 | #20 (merged) | @fixer | closed", body)
-        self.assertNotIn("| Item |", body)
-        self.assertNotIn("缺陷与修复", body)
+        body = release_body(PLAN, state, REPOSITORY)
+        _, overview = checklist_region(body, "overview")
+        link = f"[#20](https://github.com/{REPOSITORY}/pull/20) (merged)"
+        self.assertIn(
+            f"| #14 | {link} | @owner | open |\n"
+            "| #12 | - | - | open |\n"
+            f"| #8 | {link} | @fixer | closed |",
+            overview,
+        )
+
+    def test_requirements_project_link_preserves_pending_intake(self):
+        state = {"scope": {}, "bugs": {}, "version": "0.12.0"}
+        view = "https://github.com/users/harrisonyhq/projects/9/views/3"
+        updated = release_body(PENDING_PLAN, state, REPOSITORY, requirements_view=view)
+        self.assertIn(f"Requirements for 0.12.0 →]({view})", updated)
+        self.assertIn(
+            "<!-- ucm-release-requirements-project:end -->\n\n### Pending Requirements",
+            updated,
+        )
+        self.assertEqual(
+            parse_release(updated, REPOSITORY), parse_release(PENDING_PLAN, REPOSITORY)
+        )
+        self.assertEqual(
+            release_body(updated, state, REPOSITORY, requirements_view=view), updated
+        )
+        self.assertIn(view, clear_pending_requirements(updated))
 
     def test_malformed_managed_markers_preserve_source(self):
         body = PLAN + OVERVIEW_START + "Human text"
         with self.assertRaises(OperationError):
-            release_body(body, {"scope": {}, "bugs": {}})
+            release_body(body, {"scope": {}, "bugs": {}}, REPOSITORY)
+
+    def test_overview_replaces_only_the_table_in_an_existing_checklist(self):
+        table = (
+            "| Issue | Pull requests | Assignee | State |\n"
+            "| --- | --- | --- | --- |\n"
+            "| #14 | - | @owner | closed |"
+        )
+        body = (
+            "Human-authored release notes.\n\n"
+            f"{OVERVIEW_START}\n"
+            "### Release Overview\n\nAutomatically maintained by the release bot.\n\n"
+            f"{table}\n{OVERVIEW_END}\n\n"
+            "<!-- ucm-release-check:start -->\n"
+            "### Release Check\n\nRun `/release_check` to check the current plan.\n"
+            "<!-- ucm-release-check:end -->\n\n"
+            f"{COMMAND_START}\n"
+            "### Latest Release Command\n\nCommand feedback.\n"
+            f"{COMMAND_END}\n"
+        )
+        state = {
+            "scope": {"issue-14": {"number": 14, "developer": "owner"}},
+            "bugs": {},
+        }
+        expected = body.replace(
+            "| #14 | - | @owner | closed |",
+            "| #14 | - | @owner | open |",
+            1,
+        )
+        self.assertEqual(release_body(body, state, REPOSITORY), expected)
 
     def test_native_pr_display_keeps_issue_identity(self):
         body = PLAN.replace(
@@ -144,22 +255,50 @@ class ParserContracts(unittest.TestCase):
             root.parent / "ISSUE_TEMPLATE/900-release-checklist.yml"
         ).read_text()
         self.assertTrue(template.isascii())
+        comment = re.search(
+            r"(?ms)^        <!-- ucm-requirement-template\n.*?^        -->", template
+        )[0]
+        self.assertEqual(
+            "\n".join(line[8:] for line in comment.splitlines()), REQUIREMENT_TEMPLATE
+        )
         block = re.search(
-            r"(?ms)^        - \[ \] Requirement title\n.*?(?=^        -->)", template
+            r"(?ms)^        - Requirement title\n.*?(?=^        -->)", template
         )[0]
         requirement = "\n".join(line[8:] for line in block.splitlines())
         example = (
             PLAN.split("### Requirements", 1)[0]
-            + "### Requirements\n\n"
+            + "### Pending Requirements\n\n"
             + requirement
             + "\n### Change Log\n\nreason: Initial scope.\n"
         )
-        self.assertIn("  pull_requests:\n    -\n", requirement)
         entries = parse_release(example, REPOSITORY, read_pr_requests=True)["entries"]
-        self.assertEqual(len(entries), 1)
-        self.assertEqual(entries[0]["requested_prs"], [])
+        self.assertEqual(len(entries), 2)
+        self.assertEqual(entries[0]["requested_prs"], [123, 456])
+        self.assertEqual(entries[1]["number"], 789)
+        self.assertEqual(entries[1]["developer"], "username")
+        self.assertEqual(entries[1]["requested_prs"], [123, 456])
+        minimal = example.replace(
+            "- #789\n  assignee: @username\n  prs: #123, #456", "- #789"
+        )
+        existing = parse_release(minimal, REPOSITORY, read_pr_requests=True)["entries"][
+            1
+        ]
+        self.assertEqual(existing["number"], 789)
+        self.assertIsNone(existing["developer"])
+        self.assertEqual(existing["requested_prs"], [])
         self.assertNotIn("label: Pull Requests", template)
         self.assertFalse((root.parent / "ISSUE_TEMPLATE/010-release-plan.yml").exists())
+
+    def test_pending_cleanup_restores_the_template_and_preserves_managed_regions(self):
+        compact = PENDING_PLAN.replace(REQUIREMENT_TEMPLATE + "\n\n", "")
+        overview = f"\n{OVERVIEW_START}\n### Release Overview\nPreserve this.\n{OVERVIEW_END}\n"
+        compact, notes = compact.split("### Change Log", 1)
+        body = "### Change Log" + notes + compact + overview
+        cleared = clear_pending_requirements(body)
+        self.assertEqual(parse_release(cleared, REPOSITORY)["entries"], [])
+        self.assertEqual(cleared.count(REQUIREMENT_TEMPLATE), 1)
+        self.assertIn(overview, cleared)
+        self.assertEqual(clear_pending_requirements(cleared), cleared)
 
     def test_only_requirements_section_is_parsed(self):
         value = PLAN.replace(
@@ -402,6 +541,12 @@ class MemoryGitHub:
         self.native_links = {}
         self.native_failure = False
         self.internal_items = {}
+        self.repository_labels = {
+            "bug:triage",
+            "bug:fixing",
+            "bug:verification",
+            "bug:verified",
+        }
         self.page_size = 100
 
     @staticmethod
@@ -552,6 +697,8 @@ class MemoryGitHub:
         return {"login": path.split("/")[-1]}
 
     def pages(self, path):
+        if path == "labels":
+            return [{"name": name} for name in self.repository_labels]
         if path == "milestones?state=open":
             return copy.deepcopy(
                 [item for item in self.milestones if item["state"] == "open"]
@@ -801,6 +948,73 @@ class MemoryGitHub:
 
 
 class RepositoryOperations(unittest.TestCase):
+    def test_pending_commands_clear_input_keep_template_and_refresh_overview(self):
+        self.api.items[1]["body"] = PENDING_PLAN
+        self.api.add_pr(10, "")
+        self.api.add_pr(11, "")
+        self.api.items[1]["body"] = PENDING_PLAN.replace(
+            "    Verify the native link.\n",
+            f"    Verify the native link.\n"
+            f"  prs: #10,\n    https://github.com/{REPOSITORY}/pull/11, #10\n",
+        )
+        original = self.api.items[1]["body"]
+        self.controller.initialize_or_update(1, "release_init", dry_run=True)
+        self.assertEqual(self.api.items[1]["body"], original)
+        state = self.initialize()
+        number = state["prs"]["10"]["requirements"][0]
+        self.assertEqual(
+            self.api.native_links[number], [(10, REPOSITORY), (11, REPOSITORY)]
+        )
+        self.assertIn(
+            "Implement the connector.\nVerify the native link.",
+            self.api.items[number]["body"],
+        )
+        body = self.api.items[1]["body"]
+        self.assertEqual(parse_release(body, REPOSITORY)["entries"], [])
+        self.assertEqual(body.count(REQUIREMENT_TEMPLATE), 1)
+        self.api.items[1]["body"] = body.replace(
+            "### Change Log", "- New feature\n\n### Change Log"
+        )
+        pages = self.api.pages
+
+        def lagging_milestone(path):
+            results = pages(path)
+            if path == "issues?state=all&milestone=1":
+                return [r for r in results if r["title"] != "New feature"]
+            return results
+
+        with patch.object(self.api, "pages", side_effect=lagging_milestone):
+            self.controller.initialize_or_update(1, "update")
+        feature = next(
+            i for i in self.api.items.values() if i["title"] == "New feature"
+        )
+        self.assertEqual(
+            feature["labels"], [{"name": "requirement"}, {"name": "req:new"}]
+        )
+        body = self.api.items[1]["body"]
+        self.assertIn(
+            f"| #{feature['number']} |", checklist_region(body, "overview")[1]
+        )
+        self.assertEqual(parse_release(body, REPOSITORY)["entries"], [])
+        self.assertEqual(body.count(REQUIREMENT_TEMPLATE), 1)
+
+    def test_pending_batch_is_kept_when_existing_issue_has_another_milestone(self):
+        self.api.items[1]["body"] = PENDING_PLAN
+        self.initialize()
+        issue = self.api.items[3]
+        issue["milestone"] = {"number": 2, "title": "0.13.0"}
+        body = self.api.items[1]["body"].replace(
+            "### Change Log", "- #3\n\n### Change Log"
+        )
+        self.api.items[1]["body"] = body
+        _, check = self.controller.release_check(1)
+        self.assertEqual(check["pending_requirements"], ["Issue #3"])
+        before = self.api.items[1]["body"]
+        with self.assertRaisesRegex(OperationError, "已关联其他 Milestone"):
+            self.controller.initialize_or_update(1, "update")
+        self.assertEqual(self.api.items[1]["body"], before)
+        self.assertIn(REQUIREMENT_TEMPLATE, before)
+
     def test_initialize_links_pr_numbers_and_urls_to_new_requirement(self):
         merged = self.api.add_pr(10, "")
         merged.update(state="closed", merged_at="2026-01-02")
@@ -823,7 +1037,13 @@ class RepositoryOperations(unittest.TestCase):
         self.assertEqual(self.api.prs[10]["milestone"]["number"], 1)
         body = self.api.items[1]["body"]
         self.assertIn("    - #10 | merged\n    - #11 | open", body)
-        self.assertIn(f"| #{requirement} | #10 (merged), #11 (open) |", body)
+        _, overview = checklist_region(body, "overview")
+        self.assertIn(f"| #{requirement} |", overview)
+        self.assertIn(
+            f"| #{requirement} | [#10](https://github.com/{REPOSITORY}/pull/10) (merged), "
+            f"[#11](https://github.com/{REPOSITORY}/pull/11) (open)",
+            overview,
+        )
         self.assertNotIn("Same PR", body)
 
     def test_update_imports_pending_prs_and_clears_rendered_rows_after_unlink(self):
@@ -844,7 +1064,11 @@ class RepositoryOperations(unittest.TestCase):
         self.controller.initialize_or_update(1, "update")
         self.controller.initialize_or_update(1, "update")
         self.assertEqual(self.api.native_links[requirement], [(10, REPOSITORY)])
-        self.assertIn(f"| #{requirement} | #10 (open) |", self.api.items[1]["body"])
+        _, overview = checklist_region(self.api.items[1]["body"], "overview")
+        self.assertIn(f"| #{requirement} |", overview)
+        self.assertIn(
+            f"[#10](https://github.com/{REPOSITORY}/pull/10) (open)", overview
+        )
         self.assertIn("P_TEST", self.api.projects[pr["node_id"]])
 
         del self.api.native_links[requirement]
@@ -937,7 +1161,7 @@ class RepositoryOperations(unittest.TestCase):
         self.assertEqual(report["open_issues"], [1, 2, 3, 4, 8])
         self.assertEqual(report["issues_without_pr"], [3, 4, 8])
         self.assertEqual(report["status"], "blocked")
-        self.assertIn("| #8 |", self.api.items[1]["body"])
+        self.assertIn("| #8 | - | - | open |", self.api.items[1]["body"])
         self.assertNotIn('"status": "stale"', self.api.items[1]["body"])
 
     def test_release_check_distinguishes_open_and_closed_unmerged_prs(self):
@@ -1169,7 +1393,10 @@ class RepositoryOperations(unittest.TestCase):
         self.assertEqual(state["prs"]["10"]["requirements"], [3])
         self.assertEqual(self.api.prs[10]["milestone"]["number"], 1)
         self.assertIn("P_NATIVE", self.api.projects["I_10"])
-        self.assertIn("| #3 | #10 (open)", self.api.items[1]["body"])
+        self.assertIn(
+            f"| #3 | [#10](https://github.com/{REPOSITORY}/pull/10) (open)",
+            self.api.items[1]["body"],
+        )
         self.api.native_links[3] = []
         self.controller.reconcile(1)
         self.assertEqual(self.api.prs[10]["milestone"]["number"], 1)
@@ -1192,7 +1419,10 @@ class RepositoryOperations(unittest.TestCase):
         pr.update(state="closed", merged_at="2026-11-19T00:00:00Z")
         self.controller.reconcile(1)
         self.assertTrue(self.api.native_include_closed)
-        self.assertIn("| #3 | #10 (merged)", self.api.items[1]["body"])
+        self.assertIn(
+            f"| #3 | [#10](https://github.com/{REPOSITORY}/pull/10) (merged)",
+            self.api.items[1]["body"],
+        )
 
     def test_native_link_pagination_and_repository_filter(self):
         self.api.native_links[3] = [
@@ -1221,7 +1451,7 @@ class RepositoryOperations(unittest.TestCase):
         self.assertFalse(self.api.comments)
         self.assertFalse(self.api.internal_items)
         self.assertIn("**Bug Archive:** #2", original)
-        self.assertIn("| #3 |", original)
+        self.assertIn("| #3 | - | @harrisonyhq | open |", original)
         self.assertEqual(self.api.items[1]["body"], original)
 
     def test_human_checklist_edits_survive_display_refresh(self):
@@ -1370,7 +1600,7 @@ class RepositoryOperations(unittest.TestCase):
                                 "options": [
                                     {"name": n, "id": n}
                                     for n in [
-                                        "Ready",
+                                        "New",
                                         "In progress",
                                         "In review",
                                         "Done",
@@ -1405,6 +1635,10 @@ class RepositoryOperations(unittest.TestCase):
         self.assertFalse(self.api.comments)
         self.assertEqual(self.api.parents, {state["archive"]: 1})
         self.assertIn("Acceptance criteria:", self.api.items[3]["body"])
+        for issue in (self.api.items[3], self.api.items[4]):
+            self.assertEqual(
+                issue["labels"], [{"name": "requirement"}, {"name": "req:new"}]
+            )
         self.assertEqual(len(self.api.items), 4)
 
     def test_recovery_after_lost_create_response(self):
@@ -1458,15 +1692,22 @@ class RepositoryOperations(unittest.TestCase):
         self.assertEqual(self.api.milestones[0]["due_on"], "2026-12-01T23:59:59Z")
         self.assertEqual(self.api.items[1]["assignees"], [{"login": "harrisonyhq"}])
 
-    def test_existing_issue_description_is_preserved(self):
+    def test_existing_requirement_description_and_stage_are_preserved(self):
         self.initialize()
         self.api.items[3]["body"] = "Existing discussion."
+        labels = [{"name": "requirement"}, {"name": "req:in-development"}]
+        self.api.items[3]["labels"] = labels
         self.controller.initialize_or_update(1, "update")
         self.assertEqual(self.api.items[3]["body"], "Existing discussion.")
+        self.assertEqual(self.api.items[3]["labels"], labels)
 
     def test_native_links_union_projects_and_unlink_preserves_milestone(self):
         self.initialize()
-        self.api.projects["I_3"] = {"P_CONNECTOR": "M_REQ"}
+        self.controller.config["requirements_project"] = {"id": "P_REQUIREMENTS"}
+        self.api.projects["I_3"] = {
+            "P_CONNECTOR": "M_REQ",
+            "P_REQUIREMENTS": "M_REQUIREMENTS",
+        }
         self.api.projects["I_4"] = {"P_STORE": "M_REQ2"}
         self.api.add_pr(10, "")
         self.api.native_links.update({3: [(10, REPOSITORY)], 4: [(10, REPOSITORY)]})
@@ -1474,7 +1715,9 @@ class RepositoryOperations(unittest.TestCase):
         self.assertEqual(
             self.controller.reconcile(1)["prs"]["10"]["requirements"], [3, 4]
         )
-        self.assertEqual(set(self.api.projects["I_10"]), {"P_CONNECTOR", "P_STORE"})
+        self.assertEqual(
+            set(self.api.projects["I_10"]), {"P_CONNECTOR", "P_REQUIREMENTS", "P_STORE"}
+        )
         self.api.native_links.clear()
         self.controller.reconcile(1)
         self.assertEqual(self.api.prs[10]["milestone"]["number"], 1)
@@ -1575,26 +1818,43 @@ class RepositoryOperations(unittest.TestCase):
     def test_bug_keeps_fixing_without_a_pull_request(self):
         state = self.initialize()
         self.api.items[8] = self.api.make_issue(
-            8, "Bug", "Observed failure.", ["bug", "status:triage", "status:fixing"]
+            8,
+            "Bug",
+            "Observed failure.",
+            ["bug", "bug:triage", "status:fixing", "status:unrelated"],
         )
         self.api.parents[8] = state["archive"]
+        self.api.repository_labels.remove("bug:fixing")
+        self.api.repository_labels.add("status:fixing")
 
         self.controller.reconcile(1)
-
         self.assertEqual(
-            self.api.items[8]["labels"], [{"name": "bug"}, {"name": "status:fixing"}]
+            {label["name"] for label in self.api.items[8]["labels"]},
+            {"bug", "status:unrelated", "status:fixing"},
+        )
+
+        self.api.repository_labels.remove("status:fixing")
+        self.api.repository_labels.add("bug:fixing")
+        self.controller.reconcile(1)
+        self.assertEqual(
+            {label["name"] for label in self.api.items[8]["labels"]},
+            {"bug", "status:unrelated", "bug:fixing"},
         )
         project_item = self.api.projects["I_8"]["P_BUG"]
         self.assertEqual(self.api.project_statuses[project_item]["name"], "In progress")
 
     def test_bug_status_matches_merge_and_issue_state(self):
         self.assertEqual(
+            bug_progress(False, set(), False, already_fixing=False),
+            ("bug:triage", "New"),
+        )
+        self.assertEqual(
             bug_progress(False, {"9"}, True, already_fixing=True),
-            ("status:verification", "In review"),
+            ("bug:verification", "In review"),
         )
         self.assertEqual(
             bug_progress(True, {"9"}, True, already_fixing=True),
-            ("status:verified", "Done"),
+            ("bug:verified", "Done"),
         )
 
 

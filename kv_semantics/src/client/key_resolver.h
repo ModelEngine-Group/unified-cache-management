@@ -31,6 +31,8 @@
 
 namespace kv {
 
+std::uint32_t HashNamespace(std::string_view kvns);
+
 // Internal storage identity, normalized before routing.
 struct ResolvedCacheKey {
     BinaryKey keyBytes{};
