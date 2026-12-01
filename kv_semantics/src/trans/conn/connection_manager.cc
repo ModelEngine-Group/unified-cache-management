@@ -125,22 +125,92 @@ Status ConnectionManager::Shutdown()
     return Status::OK();
 }
 
-std::shared_ptr<ConnectionChannel> ConnectionManager::SelectConnection()
+std::shared_ptr<ConnectionChannel> ConnectionManager::SelectConnection(
+    const std::vector<std::shared_ptr<ConnectionChannel>>& excludedChannels)
 {
     if (shuttingDown_.load(std::memory_order_acquire)) { return nullptr; }
-    auto policy = routingPolicy_;
-    auto channel =
-        policy == RoutingPolicy::LEAST_LOADED ? SelectByLeastLoaded() : SelectByRoundRobin();
-    if (channel) {
-        KV_DEBUG("ConnectionManager::SelectConnection policy={} ch_id={} group_id={} inflight={}",
-                 policy == RoutingPolicy::LEAST_LOADED ? "LEAST_LOADED" : "ROUND_ROBIN",
-                 channel->GetChannelId(), channel->GetGroup()->GetGroupId(),
-                 channel->GetInflightCount());
-    } else {
-        KV_DEBUG("ConnectionManager::SelectConnection policy={} NO available channel",
-                 policy == RoutingPolicy::LEAST_LOADED ? "LEAST_LOADED" : "ROUND_ROBIN");
+    const auto policy = routingPolicy_;
+    const auto policyName = policy == RoutingPolicy::LEAST_LOADED ? "LEAST_LOADED" : "ROUND_ROBIN";
+
+    if (excludedChannels.empty()) {
+        auto channel =
+            policy == RoutingPolicy::LEAST_LOADED ? SelectByLeastLoaded() : SelectByRoundRobin();
+        if (channel) {
+            KV_DEBUG(
+                "ConnectionManager::SelectConnection policy={} ch_id={} group_id={} "
+                "inflight={}",
+                policyName, channel->GetChannelId(), channel->GetGroup()->GetGroupId(),
+                channel->GetInflightCount());
+        } else {
+            KV_DEBUG("ConnectionManager::SelectConnection policy={} NO available channel",
+                     policyName);
+        }
+        return channel;
     }
-    return channel;
+
+    // Two-level failover preference (see the tier selection below): channels
+    // in groups outside the excluded channels' groups first, then same-group
+    // non-excluded channels as the fallback.
+    std::vector<std::uint32_t> excludedGroups;
+    for (const auto& channel : excludedChannels) {
+        if (channel == nullptr) { continue; }
+        excludedGroups.push_back(channel->GetGroup()->GetGroupId());
+    }
+
+    std::vector<std::shared_ptr<ConnectionChannel>> crossGroup;
+    std::vector<std::shared_ptr<ConnectionChannel>> sameGroup;
+    {
+        std::lock_guard<std::mutex> cacheLock(channelCacheMu_);
+        if (cacheDirty_.load(std::memory_order_acquire)) { RebuildChannelCache(); }
+        for (const auto& channel : channelCache_) {
+            if (channel->GetState() != ChannelState::ACTIVE) { continue; }
+            if (std::find(excludedChannels.begin(), excludedChannels.end(), channel) !=
+                excludedChannels.end()) {
+                continue;
+            }
+            const bool groupExcluded =
+                std::find(excludedGroups.begin(), excludedGroups.end(),
+                          channel->GetGroup()->GetGroupId()) != excludedGroups.end();
+            if (groupExcluded) {
+                sameGroup.push_back(channel);
+            } else {
+                crossGroup.push_back(channel);
+            }
+        }
+    }
+
+    // Two-level failover preference, applied tier by tier: the routing policy
+    // runs over the cross-group candidates first; the same-group non-excluded
+    // channels are consulted only when the first tier yields nothing (empty,
+    // all non-ACTIVE, or all at the inflight limit). A flat concatenated
+    // list would not express this preference: round-robin starts at a global
+    // index unrelated to the tier boundary, and least-loaded picks the
+    // minimum-inflight channel regardless of tier.
+    auto selected = SelectByPolicyLocked(crossGroup);
+    if (!selected) { selected = SelectByPolicyLocked(sameGroup); }
+    if (selected) {
+        KV_DEBUG(
+            "ConnectionManager::SelectConnection policy={} failover ch_id={} group_id={} "
+            "excluded={}",
+            policyName, selected->GetChannelId(), selected->GetGroup()->GetGroupId(),
+            excludedChannels.size());
+    } else {
+        KV_DEBUG(
+            "ConnectionManager::SelectConnection policy={} failover NO available channel "
+            "excluded={}",
+            policyName, excludedChannels.size());
+    }
+    return selected;
+}
+
+std::shared_ptr<ConnectionChannel> ConnectionManager::AcquireChannel(
+    const std::shared_ptr<ConnectionChannel>& preferred)
+{
+    if (shuttingDown_.load(std::memory_order_acquire)) { return nullptr; }
+    if (!preferred || preferred->GetState() != ChannelState::ACTIVE) { return nullptr; }
+    if (preferred->GetInflightCount() >= maxInflightPerChannel_) { return nullptr; }
+    preferred->IncrementInflight();
+    return preferred;
 }
 
 std::shared_ptr<ConnectionChannel> ConnectionManager::GetActiveConnection()
@@ -293,64 +363,67 @@ void ConnectionManager::RebuildChannelCache()
     cacheDirty_.store(false, std::memory_order_release);
 }
 
-std::shared_ptr<ConnectionChannel> ConnectionManager::SelectByRoundRobin()
+std::shared_ptr<ConnectionChannel> ConnectionManager::SelectByPolicyLocked(
+    const std::vector<std::shared_ptr<ConnectionChannel>>& candidates)
 {
-    std::lock_guard<std::mutex> cacheLock(channelCacheMu_);
-    if (cacheDirty_.load(std::memory_order_acquire)) { RebuildChannelCache(); }
+    if (candidates.empty()) { return nullptr; }
 
-    if (channelCache_.empty()) { return nullptr; }
+    if (routingPolicy_ == RoutingPolicy::LEAST_LOADED) {
+        std::shared_ptr<ConnectionChannel> selected;
+        std::uint32_t minInflight = std::numeric_limits<std::uint32_t>::max();
+        for (const auto& channel : candidates) {
+            if (channel->GetState() != ChannelState::ACTIVE) { continue; }
+            const auto inflight = channel->GetInflightCount();
+            if (inflight < maxInflightPerChannel_ && inflight < minInflight) {
+                minInflight = inflight;
+                selected = channel;
+                if (minInflight == 0) { break; }
+            }
+        }
+        if (selected) {
+            selected->IncrementInflight();
+            return selected;
+        }
+        KV_DEBUG(
+            "ConnectionManager least-loaded selection found no channel: all candidates reached "
+            "maximum inflight limit, max_inflight_per_channel={}",
+            maxInflightPerChannel_);
+        return nullptr;
+    }
 
+    // Round robin over the candidate list.
     auto idx = rrIndex_.fetch_add(1, std::memory_order_relaxed);
-    std::size_t total = channelCache_.size();
-    std::size_t start = idx % total;
-    const auto maxInflightPerChannel = maxInflightPerChannel_;
-
+    const std::size_t total = candidates.size();
+    const std::size_t start = idx % total;
     for (std::size_t i = 0; i < total; ++i) {
-        std::size_t pos = (start + i) % total;
-        const auto& channel = channelCache_[pos];
+        const auto& channel = candidates[(start + i) % total];
         if (channel->GetState() != ChannelState::ACTIVE) { continue; }
-        if (channel->GetInflightCount() < maxInflightPerChannel) {
+        if (channel->GetInflightCount() < maxInflightPerChannel_) {
             channel->IncrementInflight();
             return channel;
         }
     }
     KV_DEBUG(
-        "ConnectionManager::SelectByRoundRobin no available channel: all ACTIVE channels "
-        "reached maximum inflight limit, max_inflight_per_channel={}",
-        maxInflightPerChannel);
+        "ConnectionManager no available channel: all candidates reached maximum "
+        "inflight limit, max_inflight_per_channel={}",
+        maxInflightPerChannel_);
     return nullptr;
+}
+
+std::shared_ptr<ConnectionChannel> ConnectionManager::SelectByRoundRobin()
+{
+    std::lock_guard<std::mutex> cacheLock(channelCacheMu_);
+    if (cacheDirty_.load(std::memory_order_acquire)) { RebuildChannelCache(); }
+    if (channelCache_.empty()) { return nullptr; }
+    return SelectByPolicyLocked(channelCache_);
 }
 
 std::shared_ptr<ConnectionChannel> ConnectionManager::SelectByLeastLoaded()
 {
     std::lock_guard<std::mutex> cacheLock(channelCacheMu_);
     if (cacheDirty_.load(std::memory_order_acquire)) { RebuildChannelCache(); }
-
     if (channelCache_.empty()) { return nullptr; }
-
-    std::shared_ptr<ConnectionChannel> selected;
-    std::uint32_t min_inflight = std::numeric_limits<std::uint32_t>::max();
-    const auto maxInflightPerChannel = maxInflightPerChannel_;
-
-    for (const auto& channel : channelCache_) {
-        auto inflight = channel->GetInflightCount();
-        if (channel->GetState() == ChannelState::ACTIVE && inflight < maxInflightPerChannel &&
-            inflight < min_inflight) {
-            min_inflight = inflight;
-            selected = channel;
-            if (min_inflight == 0) break;
-        }
-    }
-
-    if (selected) {
-        selected->IncrementInflight();
-        return selected;
-    }
-    KV_DEBUG(
-        "ConnectionManager::SelectByLeastLoaded no available channel: all ACTIVE channels "
-        "reached maximum inflight limit, max_inflight_per_channel={}",
-        maxInflightPerChannel);
-    return nullptr;
+    return SelectByPolicyLocked(channelCache_);
 }
 
 std::int64_t ConnectionManager::TotalInflightCount()

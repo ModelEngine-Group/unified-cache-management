@@ -269,6 +269,12 @@ standalone file keys. Compatibility aliases are omitted.
 | `transport.send_buffer_slot_num` | Number of send-buffer slots. |
 | `transport.flag_buffer_slot_size` | Bytes per response/flag-buffer slot. |
 | `transport.flag_buffer_slot_num` | Number of response/flag-buffer slots. |
+| `transport.retry.busy_retry_count` | Same-channel BUSY retry budget (M) per sub-batch, 0..16, default 2; 0 disables same-channel retries. |
+| `transport.retry.busy_retry_backoff_base_ms` | Base of the exponential BUSY backoff; the k-th wait is min(busy_retry_backoff_max_ms, base * 2^(k-1)). |
+| `transport.retry.busy_retry_backoff_max_ms` | Cap of the BUSY backoff in milliseconds. |
+| `transport.retry.failover_retry_count` | Link-failure failover budget (N) per sub-batch, 0..16, default 2; exhausted budgets keep the original error. |
+| `transport.retry.task_timeout_ms` | Transport task total deadline in milliseconds; defaults to `wait_timeout_ms` for backward compatibility and stops new attempts once expired. |
+| `transport.retry.attempt_timeout_ms` | Per-attempt deadline in milliseconds; each attempt uses min(attempt_timeout_ms, remaining task time) and is adjudicated as an IO timeout when no CQE arrives in time. |
 | `asu_info.<id>` | Endpoint configuration for one ASU; multiple endpoints are separated by semicolons. |
 | `inference.engine` | Key and namespace resolution rules; defaults to `generic`. Recognized values are `generic`, `vllm_ascend`, and `sglang` (case-sensitive). Other values log a warning and use generic handling. |
 

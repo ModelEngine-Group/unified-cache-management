@@ -78,6 +78,9 @@ Status AsuTransportImpl::Init(const TransportConfig& config,
         return Status::Error(StatusCode::INVALID_ARGUMENT,
                              "completionPollSpinLimit must be greater than 0");
     }
+    // Structured connection-reliability sections: illegal values are rejected
+    // with INVALID_ARGUMENT instead of silent fallback.
+    if (auto status = config_.retry.Validate(); !status.ok()) { return status; }
 
     if (!transProvider_) {
         KV_ERROR("AsuTransportImpl::Init: TransProvider is null");
@@ -97,7 +100,6 @@ Status AsuTransportImpl::Init(const TransportConfig& config,
     connManager_.reset();
     connManager_ = std::make_unique<ConnectionManager>(*transProvider_, localIp, timeout,
                                                        config_.maxErrorCount, config_.deviceId);
-
     const std::uint32_t qp_num = config_.qpNum;
     KV_DEBUG("AsuTransportImpl::Init endpoints={} qp_num={}", config_.endpoints.size(), qp_num);
     for (const auto& ep : config_.endpoints) {
@@ -163,10 +165,13 @@ Status AsuTransportImpl::Init(const TransportConfig& config,
     }
     auto queueDepth = std::max<std::size_t>(2, static_cast<std::size_t>(config_.maxInflightTasks));
     executeQueue_.Setup(queueDepth + 1);
+    retryQueue_.Setup(queueDepth + 1);
     stopWorker_.store(false, std::memory_order_release);
     stopCompletionWorker_.store(false, std::memory_order_release);
+    stopRetryWorker_.store(false, std::memory_order_release);
     worker_ = std::thread(&AsuTransportImpl::WorkerLoop, this);
     completionWorker_ = std::thread(&AsuTransportImpl::CompletionLoop, this);
+    retryWorker_ = std::thread(&AsuTransportImpl::RetryWorkerLoop, this);
     KV_DEBUG("AsuTransportImpl::Init OK: queueDepth={}", queueDepth);
     return Status::OK();
 }
@@ -198,6 +203,12 @@ Status AsuTransportImpl::Shutdown()
 
     stopCompletionWorker_.store(true, std::memory_order_release);
     if (completionWorker_.joinable()) { completionWorker_.join(); }
+
+    // The completion loop is the only retry producer; stop it before draining
+    // the retry worker. Tasks still queued for retry are canceled below like
+    // every other unfinished task.
+    stopRetryWorker_.store(true, std::memory_order_release);
+    if (retryWorker_.joinable()) { retryWorker_.join(); }
 
     for (const auto& ctx : taskManager_.GetAll()) {
         if (ctx == nullptr) { continue; }
@@ -239,7 +250,9 @@ Status AsuTransportImpl::Submit(const TransportTaskPtr& task)
     if (!task) { return Status::Error(StatusCode::INVALID_ARGUMENT, "transport task is null"); }
     const auto entryCount = IsEntryBatchOp(task->opType) ? task->entries.size() : task->keys.size();
     task->entryStatus.assign(entryCount, Status::OK());
-    task->deadline = TaskDeadline(config_.timeoutMs);
+    // The task total deadline comes from the structured RetryConfig section;
+    // the client Wait timeout is a separate concept.
+    task->deadline = TaskDeadline(config_.retry.taskTimeoutMs);
     return SubmitTask(task);
 }
 
@@ -317,6 +330,12 @@ void AsuTransportImpl::CompletionLoop()
 
         bool completedTask = false;
         for (const auto& ctx : tasks) {
+            // RETRY_BACKOFF 驱动：只做到期检测与派发，重试的 provider Send 在
+            // 专用 retry worker 上执行（非阻塞，禁止在共享线程内 sleep 退避或
+            // 直接跑 Send——Send 慢路径会队头阻塞所有任务的 CQE 轮询）。
+            if (taskExecutor_->HasRetryWork(ctx)) {
+                (void)retryQueue_.TryPush(TransportTaskPtr{ctx});
+            }
             if (taskExecutor_->Poll(ctx)) {
                 taskManager_.NotifyCompletion(ctx);
                 completedTask = true;
@@ -330,6 +349,30 @@ void AsuTransportImpl::CompletionLoop()
             std::this_thread::yield();
         }
     }
+}
+
+void AsuTransportImpl::RetryWorkerLoop()
+{
+    // Retry execution calls into the provider (Send) on this thread, so bind
+    // the configured device here like WorkerLoop does; otherwise a provider
+    // whose API needs the caller's device/context fails on this thread.
+    if (config_.deviceId >= 0) {
+        runtime::Device device;
+        const auto setupStatus = device.Setup(config_.deviceId);
+        if (!setupStatus.ok()) {
+            KV_WARN(
+                "AsuTransportImpl::RetryWorkerLoop device binding failed: device_id={} code={} "
+                "message={}",
+                config_.deviceId, static_cast<int>(setupStatus.code), setupStatus.message);
+        }
+    }
+
+    // TryPush failure (queue full) is benign: the completion loop re-detects
+    // the due retry on its next round and enqueues it again.
+    retryQueue_.ConsumerLoop(stopRetryWorker_, [this](TransportTaskPtr task) {
+        if (!task) { return; }
+        taskExecutor_->ExecuteRetry(task);
+    });
 }
 
 void AsuTransportImpl::SetTransProvider(std::shared_ptr<TransProvider> provider)

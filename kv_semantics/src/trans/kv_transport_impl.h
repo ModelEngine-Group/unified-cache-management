@@ -61,6 +61,7 @@ private:
     Status SubmitTask(const TransportTaskPtr& task);
     void WorkerLoop();
     void CompletionLoop();
+    void RetryWorkerLoop();
 
     void SetTransProvider(std::shared_ptr<TransProvider> provider);
 
@@ -74,10 +75,19 @@ private:
     std::mutex producerMu_;
     std::condition_variable workerCv_;
 
+    // Retry dispatch: the completion loop only detects due retries and hands
+    // them to this queue; the dedicated retry worker performs the provider
+    // Send so a slow Send path cannot head-of-line block CQE polling and
+    // timeout adjudication of every task on the shared completion thread
+    // (the first send already runs on its own worker thread).
+    kv::SpscRingQueue<TransportTaskPtr> retryQueue_;
+
     std::thread worker_;
     std::thread completionWorker_;
+    std::thread retryWorker_;
     std::atomic_bool stopWorker_{false};
     std::atomic_bool stopCompletionWorker_{false};
+    std::atomic_bool stopRetryWorker_{false};
 };
 
 }  // namespace kv

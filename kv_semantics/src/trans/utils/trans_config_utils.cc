@@ -156,11 +156,19 @@ Status LoadTransportConfig(const std::string& configPath, TransportConfig& confi
             continue;
         } else if (ApplyTransportDeviceConfigField(config, key, value)) {
             continue;
+        } else if (ApplyTransportRetryConfigField(config, key, value)) {
+            continue;
         } else {
             config.attrs[key] = value;
         }
     }
-    return ValidateSqeRequestAttrs(config.attrs);
+
+    auto status = ValidateSqeRequestAttrs(config.attrs);
+    if (!status.ok()) { return status; }
+    // Connection reliability sections are validated here so that an illegal
+    // value surfaces as INVALID_ARGUMENT from Init instead of being silently
+    // accepted by a later consumer.
+    return config.retry.Validate();
 }
 
 }  // namespace kv

@@ -57,10 +57,32 @@ constexpr std::size_t kMaxDeleteBatchNumber = 254;
 constexpr std::size_t kMaxExistBatchNumber = 256;
 constexpr std::size_t kCqeDwordCount = 4;
 
+class BufferManager;
+struct TransportSubBatchContext;
+
 class SqeRequest {
 public:
     virtual ~SqeRequest() = default;
+
+    // Retry repack hook: overridden by concrete requests so the re-packed SQE
+    // carries the fresh CID and the response buffer/MR consistent with the
+    // reply mode: rflag=1 (RDMA Write reply) refreshes the SQE-carried write
+    // target; rflag=0 (RDMA Send reply) keeps the reserved fields zero. The
+    // default is a no-op for requests without response fields.
+    virtual void ApplyRetry(std::uint16_t newCid, std::uint64_t responseBufferAddr,
+                            std::uint32_t responseMrKey)
+    {
+        (void)newCid;
+        (void)responseBufferAddr;
+        (void)responseMrKey;
+    }
 };
+
+// Shared flag-buffer sizing/allocation for sub-batches (used by both initial
+// submission and retry repacking).
+Status AllocateSubBatchFlagBuffer(KvOpcode opcode, std::size_t batchNum,
+                                  BufferManager& flagBufferManager,
+                                  TransportSubBatchContext& subBatchContext);
 
 class KvStoreRequest : public SqeRequest {
 public:
@@ -75,6 +97,8 @@ public:
     bool lr{false};
     std::uint32_t length{0};
     BinaryKey key{};
+
+    void ApplyRetry(std::uint16_t newCid, std::uint64_t, std::uint32_t) override { cid = newCid; }
 };
 
 class KvRetrieveRequest : public SqeRequest {
@@ -88,6 +112,8 @@ public:
     bool lr{false};
     std::uint32_t length{0};
     BinaryKey key{};
+
+    void ApplyRetry(std::uint16_t newCid, std::uint64_t, std::uint32_t) override { cid = newCid; }
 };
 
 class KvBatchStoreEntry {
@@ -111,6 +137,19 @@ public:
     bool rflag{false};
     std::uint16_t batch_number{0};
     std::vector<KvBatchStoreEntry> entries;
+
+    void ApplyRetry(std::uint16_t newCid, std::uint64_t responseBufferAddr,
+                    std::uint32_t responseMrKey) override
+    {
+        cid = newCid;
+        // rflag=1（RDMA Write 回复）：响应按 SQE 内地址直写，地址必须与缓冲一致；
+        // rflag=0（RDMA Send 回复）：响应经投递时的接收缓冲返回，
+        // SQE 保留字段必须保持零（协议校验：非零即拒）。
+        if (rflag) {
+            response_buffer_addr = responseBufferAddr;
+            response_mr_key = responseMrKey;
+        }
+    }
 };
 
 class KvBatchRetrieveEntry {
@@ -132,6 +171,19 @@ public:
     bool rflag{false};
     std::uint16_t batch_number{0};
     std::vector<KvBatchRetrieveEntry> entries;
+
+    void ApplyRetry(std::uint16_t newCid, std::uint64_t responseBufferAddr,
+                    std::uint32_t responseMrKey) override
+    {
+        cid = newCid;
+        // rflag=1（RDMA Write 回复）：响应按 SQE 内地址直写，地址必须与缓冲一致；
+        // rflag=0（RDMA Send 回复）：响应经投递时的接收缓冲返回，
+        // SQE 保留字段必须保持零（协议校验：非零即拒）。
+        if (rflag) {
+            response_buffer_addr = responseBufferAddr;
+            response_mr_key = responseMrKey;
+        }
+    }
 };
 
 class KvDeleteRequest : public SqeRequest {
@@ -143,6 +195,19 @@ public:
     bool rflag{false};
     std::uint16_t batch_number{0};
     std::vector<BinaryKey> keys;
+
+    void ApplyRetry(std::uint16_t newCid, std::uint64_t responseBufferAddr,
+                    std::uint32_t responseMrKey) override
+    {
+        cid = newCid;
+        // rflag=1（RDMA Write 回复）：响应按 SQE 内地址直写，地址必须与缓冲一致；
+        // rflag=0（RDMA Send 回复）：响应经投递时的接收缓冲返回，
+        // SQE 保留字段必须保持零（协议校验：非零即拒）。
+        if (rflag) {
+            response_buffer_addr = responseBufferAddr;
+            response_mr_key = responseMrKey;
+        }
+    }
 };
 
 class KvExistRequest : public SqeRequest {
@@ -155,6 +220,19 @@ public:
     bool sc{true};
     std::uint16_t batch_number{0};
     std::vector<BinaryKey> keys;
+
+    void ApplyRetry(std::uint16_t newCid, std::uint64_t responseBufferAddr,
+                    std::uint32_t responseMrKey) override
+    {
+        cid = newCid;
+        // rflag=1（RDMA Write 回复）：响应按 SQE 内地址直写，地址必须与缓冲一致；
+        // rflag=0（RDMA Send 回复）：响应经投递时的接收缓冲返回，
+        // SQE 保留字段必须保持零（协议校验：非零即拒）。
+        if (rflag) {
+            response_buffer_addr = responseBufferAddr;
+            response_mr_key = responseMrKey;
+        }
+    }
 };
 
 class KvKeepAliveRequest : public SqeRequest {
@@ -163,6 +241,19 @@ public:
     std::uint64_t response_buffer_addr{0};
     std::uint32_t response_mr_key{0};
     bool rflag{false};
+
+    void ApplyRetry(std::uint16_t newCid, std::uint64_t responseBufferAddr,
+                    std::uint32_t responseMrKey) override
+    {
+        cid = newCid;
+        // rflag=1（RDMA Write 回复）：响应按 SQE 内地址直写，地址必须与缓冲一致；
+        // rflag=0（RDMA Send 回复）：响应经投递时的接收缓冲返回，
+        // SQE 保留字段必须保持零（协议校验：非零即拒）。
+        if (rflag) {
+            response_buffer_addr = responseBufferAddr;
+            response_mr_key = responseMrKey;
+        }
+    }
 };
 
 class KvResponse {

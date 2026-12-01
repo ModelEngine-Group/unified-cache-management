@@ -418,6 +418,78 @@ TEST(ConnectionManagerTest, SelectConnectionReturnsNullptrAfterShutdown)
     EXPECT_EQ(ch, nullptr);
 }
 
+// ─── 换链两级优先：跨组可用时绝不落回排除组（ROUND_ROBIN） ───
+// 回归防线上界：平铺候选列表下，轮转起点来自全局计数器，与层级边界无关，
+// 一次换链就可能选中同组通道；分层实现下无论相位如何都只在跨组轮转。
+TEST(ConnectionManagerTest, SelectConnectionFailoverPrefersCrossGroupChannels)
+{
+    g_createCount = 0;
+    StubTransProvider provider;
+    ConnectionManager mgr(provider, "", 5000);
+    mgr.AddGroup(MakeEndpoint("10.0.0.1"), 2);
+    mgr.AddGroup(MakeEndpoint("10.0.0.2"), 2);
+    mgr.SetRoutingPolicy(RoutingPolicy::ROUND_ROBIN);
+
+    auto excluded = mgr.SelectConnection();
+    ASSERT_NE(excluded, nullptr);
+    const auto excludedGroupId = excluded->GetGroup()->GetGroupId();
+
+    for (int i = 0; i < 8; ++i) {
+        const auto channel = mgr.SelectConnection({excluded});
+        ASSERT_NE(channel, nullptr);
+        EXPECT_NE(channel->GetGroup()->GetGroupId(), excludedGroupId);
+    }
+}
+
+// ─── 换链两级兜底：无跨组候选时回退同组非排除通道 ───
+TEST(ConnectionManagerTest, SelectConnectionFailoverFallsBackToSameGroupWhenNoCrossGroup)
+{
+    g_createCount = 0;
+    StubTransProvider provider;
+    ConnectionManager mgr(provider, "", 5000);
+    mgr.AddGroup(MakeEndpoint(), 2);  // 单组两条通道：跨组层恒空
+    mgr.SetRoutingPolicy(RoutingPolicy::ROUND_ROBIN);
+
+    auto excluded = mgr.SelectConnection();
+    ASSERT_NE(excluded, nullptr);
+
+    auto fallback = mgr.SelectConnection({excluded});
+
+    ASSERT_NE(fallback, nullptr);
+    EXPECT_NE(fallback->GetChannelId(), excluded->GetChannelId());  // 排除对象本身
+    EXPECT_EQ(fallback->GetGroup(), excluded->GetGroup());          // 同组兜底
+}
+
+// ─── LEAST_LOADED 下层级优先于负载：跨组通道 inflight 更高仍必选跨组 ───
+// 平铺实现会选同组 0 负载通道（min-inflight 与层级无关）；分层实现先在
+// 跨组层内执行策略，层级命中即返回。
+TEST(ConnectionManagerTest, SelectConnectionFailoverLeastLoadedHonorsTierOverLoad)
+{
+    g_createCount = 0;
+    StubTransProvider provider;
+    ConnectionManager mgr(provider, "", 5000);
+    mgr.AddGroup(MakeEndpoint("10.0.0.1"), 2);
+    mgr.AddGroup(MakeEndpoint("10.0.0.2"), 1);
+    mgr.SetRoutingPolicy(RoutingPolicy::LEAST_LOADED);
+
+    auto excluded = mgr.SelectConnection();  // -> 组0 第一条（首个 0 负载）
+    auto sameTier = mgr.SelectConnection();  // -> 组0 第二条（下一个 0 负载）
+    // 排除组0 全部通道，确定性取得组1 唯一通道。
+    auto crossTier = mgr.SelectConnection({excluded, sameTier});
+    ASSERT_NE(excluded, nullptr);
+    ASSERT_NE(sameTier, nullptr);
+    ASSERT_NE(crossTier, nullptr);
+    ASSERT_EQ(sameTier->GetGroup(), excluded->GetGroup());
+    ASSERT_NE(crossTier->GetGroup(), excluded->GetGroup());
+
+    crossTier->IncrementInflight();  // 跨组通道负载高于同组通道
+    ASSERT_GT(crossTier->GetInflightCount(), sameTier->GetInflightCount());
+
+    const auto selected = mgr.SelectConnection({excluded});
+    ASSERT_NE(selected, nullptr);
+    EXPECT_EQ(selected, crossTier);  // 层级优先：不因负载更低落回排除组
+}
+
 TEST(ConnectionManagerTest, ReportFailureBelowThresholdDoesNotDrain)
 {
     g_createCount = 0;
