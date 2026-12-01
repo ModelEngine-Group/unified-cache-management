@@ -99,9 +99,7 @@ def _has_layer_component(layer_name: str, components: set[str]) -> bool:
     return not components.isdisjoint(layer_name.lower().split("."))
 
 
-def _apply_cuda_indexer_io_config(
-    launch_config: dict, kv_cache_config, pipeline_parallel_size: int = 1
-) -> None:
+def _apply_cuda_indexer_io_config(launch_config: dict, kv_cache_config) -> None:
     """Resolve IO mode before connector selection and cache layout creation."""
     if not current_platform.is_cuda() or kv_cache_config is None:
         return
@@ -114,13 +112,6 @@ def _apply_cuda_indexer_io_config(
         for name in layer_names:
             if not _has_layer_component(name, {"indexer", "index_cache"}):
                 continue
-            if pipeline_parallel_size > 1:
-                raise RuntimeError(
-                    "UCM does not support CUDA indexer models with pipeline "
-                    "parallelism: whole-block loading requires "
-                    "pipeline_parallel_size=1. Set pipeline_parallel_size=1 "
-                    "to use this configuration."
-                )
             launch_config["use_layerwise"] = False
             logger.warning(
                 "CUDA indexer KV cache requires whole-block loading; "
@@ -4169,11 +4160,7 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
             )
 
         if not use_hybrid_linear_attention:
-            _apply_cuda_indexer_io_config(
-                self.launch_config,
-                kv_cache_config,
-                vllm_config.parallel_config.pipeline_parallel_size,
-            )
+            _apply_cuda_indexer_io_config(self.launch_config, kv_cache_config)
         vllm_config.kv_transfer_config.kv_connector_extra_config = self.launch_config
 
         use_layerwise = (

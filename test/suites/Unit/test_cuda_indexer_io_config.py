@@ -121,17 +121,6 @@ def test_layer_names_need_no_spec_metadata(policy):
     assert config["use_layerwise"] is False
 
 
-@pytest.mark.parametrize("layout", ["new", "wrapped", "merged"])
-@pytest.mark.parametrize("layerwise", [False, True])
-def test_cuda_indexer_pp_rejected_before_config_mutation(policy, layout, layerwise):
-    apply, _ = policy
-    config = {"use_layerwise": layerwise}
-    before = config.copy()
-    with pytest.raises(RuntimeError, match="pipeline_parallel_size=1"):
-        apply(config, cache_config(layout), pipeline_parallel_size=2)
-    assert config == before
-
-
 @pytest.mark.parametrize(
     "cuda,name",
     [
@@ -139,11 +128,11 @@ def test_cuda_indexer_pp_rejected_before_config_mutation(policy, layout, layerwi
         (True, "model.layers.0.self_attn.attn"),
     ],
 )
-def test_other_pp_models_preserve_config(policy, cuda, name):
+def test_other_models_preserve_config(policy, cuda, name):
     apply, platform = policy
     platform.is_cuda.return_value = cuda
     config = {"use_layerwise": True}
-    apply(config, cache_config("new", name), pipeline_parallel_size=2)
+    apply(config, cache_config("new", name))
     assert config == {"use_layerwise": True}
 
 
@@ -175,6 +164,7 @@ def connector_selection(policy, monkeypatch):
     hla.UCMHybridLinearAttentionConnector.supports_kv_cache_layout.return_value = False
     hla.UCMHybridLinearAttentionLayerWiseConnector = Mock()
     hla.is_cuda_blnhc_layout = Mock(return_value=False)
+    hla.uses_packed_hla_layout = Mock(return_value=False)
     hma = ModuleType("ucm.integration.vllm.hma_connector")
     hma.UCMFAWAConnector = Mock()
     hma.UCMFAWAConnector.can_handle_kv_cache_config.return_value = False
@@ -211,9 +201,10 @@ def connector_selection(policy, monkeypatch):
 @pytest.mark.parametrize("role", ["scheduler", "worker"])
 @pytest.mark.parametrize("layout", ["new", "wrapped"])
 @pytest.mark.parametrize("pp,indexer", [(2, True), (1, True), (2, False)])
-def test_connector_initialization_selects_pp_path(
+def test_connector_initialization_selects_path_under_pp(
     connector_selection, role, layout, pp, indexer
 ):
+    """PP does not change the selection: indexer models stay whole-block."""
     connector, direct, layerwise = connector_selection
     config = {"use_layerwise": True}
     vllm_config = SimpleNamespace(
@@ -227,21 +218,12 @@ def test_connector_initialization_selects_pp_path(
         else "model.layers.0.self_attn.attn"
     )
     cache = cache_config(layout, name)
-    if pp == 2 and indexer:
-        before = config.copy()
-        with pytest.raises(RuntimeError, match="pipeline_parallel_size=1") as exc:
-            connector(vllm_config, role, cache)
-        assert "please set use_layerwise=True" not in str(exc.value)
-        assert config == before
-        direct.assert_not_called()
-        layerwise.assert_not_called()
-    else:
-        instance = connector(vllm_config, role, cache)
-        selected, other = (direct, layerwise) if indexer else (layerwise, direct)
-        selected.assert_called_once_with(vllm_config, role, cache)
-        other.assert_not_called()
-        assert instance.connector is selected.return_value
-        assert config == {"use_layerwise": not indexer}
+    instance = connector(vllm_config, role, cache)
+    selected, other = (direct, layerwise) if indexer else (layerwise, direct)
+    selected.assert_called_once_with(vllm_config, role, cache)
+    other.assert_not_called()
+    assert instance.connector is selected.return_value
+    assert config == {"use_layerwise": not indexer}
 
 
 @pytest.mark.parametrize(
