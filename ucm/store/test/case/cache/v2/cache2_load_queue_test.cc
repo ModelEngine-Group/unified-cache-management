@@ -179,10 +179,10 @@ public:
         hostAccessibleOverrides_[std::make_pair(block, offset)] = accessible;
     }
     size_t SetExisting(const UC::Detail::BlockId& block, SlotState state = SlotState::Ready,
-                       size_t offset = 0, size_t segment = 0, const UC::Detail::LoadId& loadId = {})
+                       size_t offset = 0, size_t segment = 0)
     {
         const auto slotIdx = nextSlotIdx_++;
-        slots_.emplace(std::make_tuple(block, offset, loadId), slotIdx);
+        slots_.emplace(std::make_tuple(block, offset, UC::Detail::LoadId{}), slotIdx);
         slotStates_[slotIdx].store(state, std::memory_order_relaxed);
         slotSegments_[slotIdx] = segment;
         return slotIdx;
@@ -619,42 +619,6 @@ TEST_F(UCCache2LoadQueueTest, LoadNonOwnerWaitsForSlotReady)
     EXPECT_EQ(FakeStream::scatters[0].src, gSlotBase + slotIdx * kShardSize);
     EXPECT_EQ(buffer_.MarkedReady(), 0);
     EXPECT_EQ(buffer_.MarkedFailed(), 0);
-}
-
-TEST_F(UCCache2LoadQueueTest, BackendOnlyPeerWaitTimesOutWithoutChangingSharedSlot)
-{
-    auto config = config_;
-    config.loadBackendOnly = true;
-    config.timeoutMs = 20;
-    config.deviceId = 1;
-    config.localRankSize = 2;
-    TestedQueue queue;
-    ASSERT_TRUE(queue.Setup(config, &failureSet_, &buffer_).Success());
-
-    const auto block = TypesHelper::MakeBlockIdRandomly();
-    auto loadId = UC::Detail::LoadId{};
-    loadId[0] = std::byte{41};
-    const auto slot = buffer_.SetExisting(block, SlotState::Loading, 0, 0, loadId);
-    auto desc = MakeDesc(block);
-    desc.distributeBackendLoad = true;
-    auto task = std::make_shared<Task>(Task::Type::LOAD, std::move(desc), loadId);
-    auto waiter = std::make_shared<UC::Latch>();
-    EXPECT_CALL(backend_, Load).Times(0);
-    EXPECT_CALL(backend_, Wait).Times(0);
-    queue.Submit(task, waiter);
-
-    const auto finished = waiter->WaitForDuration(kWaitMs);
-    // Unblock the consumer if the regression ever returns, so Close can join it.
-    if (!finished) { buffer_.SetSlotStateByIdx(slot, SlotState::Failed); }
-    queue.Close();
-    ASSERT_TRUE(finished);
-    EXPECT_TRUE(failureSet_.Contains(task->id));
-    EXPECT_EQ(task->FailureStatus(), UC::Status::Timeout());
-    EXPECT_TRUE(FakeStream::scatters.empty());
-    EXPECT_EQ(buffer_.LiveHandles(), 0);
-    auto pinned = buffer_.Get(block, 0, true, 0, std::nullopt, loadId);
-    ASSERT_TRUE(pinned);
-    EXPECT_EQ(pinned.Value().GetState(), SlotState::Loading);
 }
 
 TEST_F(UCCache2LoadQueueTest, LoadHostInaccessibleHitUsesD2d)

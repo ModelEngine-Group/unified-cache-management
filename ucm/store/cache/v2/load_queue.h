@@ -504,21 +504,12 @@ private:
             return Status::OK();
         }
         const auto readyWaitStartTp = NowTime::Now();
-        const bool limitPeerWait = loadBackendOnly_ && timeoutMs_ != 0;
-        const auto peerWaitSeconds =
-            std::chrono::duration<double>(std::chrono::milliseconds(timeoutMs_)).count();
         auto s = Status::OK();
         for (;;) {
             auto state = task.bufferHandle->GetState();
             if (state == SlotState::Ready) { break; }
             if (state == SlotState::Failed || failureSet_->Contains(task.task->id)) {
                 s = Status::Error();
-                break;
-            }
-            if (limitPeerWait && NowTime::Now() - readyWaitStartTp >= peerWaitSeconds) {
-                UC_ERROR("Timed out after {}ms waiting for peer to fill load task({}) shard({}).",
-                         timeoutMs_, task.task->id, task.shard->index);
-                s = Status::Timeout();
                 break;
             }
             std::this_thread::yield();
