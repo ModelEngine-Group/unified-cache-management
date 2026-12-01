@@ -299,8 +299,9 @@ TEST_F(TransportTaskExecutorRetryTest, LinkFailureFailoversExcludingAttemptedCha
     EXPECT_TRUE(executor_->HasRetryWork(task));  // 换链无退避
     ASSERT_EQ(sb.attemptedChannels.size(), std::size_t{1});
     EXPECT_EQ(sb.attemptedChannels[0].get(), firstChannel.get());
-    // X=1：故障链路已记账排空（基线状态机：排空后停 DRAINING）。
-    EXPECT_EQ(firstChannel->GetState(), ChannelState::DRAINING);
+    // X=1：故障链路已记账排空；挂起重试释放 inflight 归零后按恢复状态机
+    // DRAINING -> FAILED（整组恢复由恢复循环接管）。
+    EXPECT_EQ(firstChannel->GetState(), ChannelState::FAILED);
 
     executor_->ExecuteRetry(task);
     ASSERT_NE(sb.channel.get(), firstChannel.get());  // 排除已试 Channel
@@ -366,7 +367,7 @@ TEST_F(TransportTaskExecutorRetryTest, AttemptTimeoutSynthesizesIoTimeoutAndFail
     EXPECT_EQ(sb.pendingRetryCategory, RetryCategory::LINK_FAILURE);
     EXPECT_EQ(sb.status.code, StatusCode::CQE_IO_TIMEOUT);
     EXPECT_EQ(sb.entryStatus[0].code, StatusCode::CQE_IO_TIMEOUT);
-    EXPECT_EQ(firstChannel->GetState(), ChannelState::DRAINING);  // X=1 记账排空
+    EXPECT_EQ(firstChannel->GetState(), ChannelState::FAILED);  // X=1 排空，归零后迁移
 
     executor_->ExecuteRetry(task);
     EXPECT_NE(sb.channel.get(), firstChannel.get());

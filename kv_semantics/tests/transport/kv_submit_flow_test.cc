@@ -433,8 +433,9 @@ TEST(AsuSubmitFlowTest, SendSubBatchBuffersReportsSendFailures)
     EXPECT_EQ(subBatchContexts[0].pendingRetryCategory, RetryCategory::LINK_FAILURE);
     ASSERT_EQ(subBatchContexts[0].attemptedChannels.size(), std::size_t{1});
     EXPECT_EQ(subBatchContexts[0].attemptedChannels[0].get(), channel0.get());
-    // X 阈值达限排空：释放后 inflight 归零，停在 DRAINING（基线状态机）。
-    EXPECT_EQ(channel0->GetState(), ChannelState::DRAINING);
+    // 两次失败达 X=2 阈值排空：两个 subBatch 的 inflight 释放归零后
+    // DRAINING -> FAILED（整组恢复由恢复循环接管）。
+    EXPECT_EQ(channel0->GetState(), ChannelState::FAILED);
     EXPECT_EQ(subBatchContexts[1].state, TransportSubBatchState::PENDING);
     EXPECT_EQ(subBatchContexts[1].pendingRetryCategory, RetryCategory::LINK_FAILURE);
     g_sendStatuses.clear();

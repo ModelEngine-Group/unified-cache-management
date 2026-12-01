@@ -334,6 +334,44 @@ Status RetryConfig::Validate() const
     return Status::OK();
 }
 
+Status RecoveryConfig::Validate() const
+{
+    if (connectTimeoutMs == 0 || connectTimeoutMs == kInvalidConfigMarker) {
+        return Status::Error(StatusCode::INVALID_ARGUMENT,
+                             "recovery.connect_timeout_ms must be greater than 0");
+    }
+    if (connectRetryPerRound > 16) {
+        return Status::Error(StatusCode::INVALID_ARGUMENT,
+                             "recovery.connect_retry_per_round must be in 0..16");
+    }
+    if (recoverInitialBackoffMs == 0 || recoverInitialBackoffMs == kInvalidConfigMarker) {
+        return Status::Error(StatusCode::INVALID_ARGUMENT,
+                             "recovery.recover_initial_backoff_ms must be greater than 0");
+    }
+    if (recoverMaxBackoffMs == 0 || recoverMaxBackoffMs == kInvalidConfigMarker) {
+        return Status::Error(StatusCode::INVALID_ARGUMENT,
+                             "recovery.recover_max_backoff_ms must be greater than 0");
+    }
+    if (recoverCheckIntervalMs == 0 || recoverCheckIntervalMs == kInvalidConfigMarker) {
+        return Status::Error(StatusCode::INVALID_ARGUMENT,
+                             "recovery.recover_check_interval_ms must be greater than 0");
+    }
+    return Status::OK();
+}
+
+Status ConnectionConfig::Validate() const
+{
+    if (selectionPolicy == SelectionPolicy::INVALID) {
+        return Status::Error(StatusCode::INVALID_ARGUMENT,
+                             "connection.selection_policy must be round_robin or least_loaded");
+    }
+    if (maxErrorCount == 0 || maxErrorCount == kInvalidConfigMarker) {
+        return Status::Error(StatusCode::INVALID_ARGUMENT,
+                             "connection.max_error_count (X) must be greater than 0");
+    }
+    return Status::OK();
+}
+
 bool ApplyTransportRetryConfigField(TransportConfig& config, const std::string& key,
                                     const std::string& value)
 {
@@ -349,6 +387,54 @@ bool ApplyTransportRetryConfigField(TransportConfig& config, const std::string& 
         config.retry.taskTimeoutMs = ParseStrictUint64(value);
     } else if (key == "retry.attemptTimeoutMs" || key == "retry.attempt_timeout_ms") {
         config.retry.attemptTimeoutMs = ParseStrictUint32(value);
+    } else {
+        return false;
+    }
+    return true;
+}
+
+bool ApplyTransportRecoveryConfigField(TransportConfig& config, const std::string& key,
+                                       const std::string& value)
+{
+    if (key == "recovery.connectTimeoutMs" || key == "recovery.connect_timeout_ms") {
+        config.recovery.connectTimeoutMs = ParseStrictUint32(value);
+    } else if (key == "recovery.connectRetryPerRound" ||
+               key == "recovery.connect_retry_per_round") {
+        config.recovery.connectRetryPerRound = ParseStrictUint32(value);
+    } else if (key == "recovery.recoverInitialBackoffMs" ||
+               key == "recovery.recover_initial_backoff_ms") {
+        config.recovery.recoverInitialBackoffMs = ParseStrictUint32(value);
+    } else if (key == "recovery.recoverMaxBackoffMs" || key == "recovery.recover_max_backoff_ms") {
+        config.recovery.recoverMaxBackoffMs = ParseStrictUint32(value);
+    } else if (key == "recovery.recoverCheckIntervalMs" ||
+               key == "recovery.recover_check_interval_ms") {
+        config.recovery.recoverCheckIntervalMs = ParseStrictUint32(value);
+    } else {
+        return false;
+    }
+    return true;
+}
+
+bool ApplyTransportConnectionConfigField(TransportConfig& config, const std::string& key,
+                                         const std::string& value)
+{
+    if (key == "connection.selectionPolicy" || key == "connection.selection_policy") {
+        // Unknown values are marked INVALID and rejected by Validate() with
+        // INVALID_ARGUMENT; no silent fallback to ROUND_ROBIN.
+        const auto normalized = ToLower(value);
+        if (normalized == "round_robin") {
+            config.connection.selectionPolicy = SelectionPolicy::ROUND_ROBIN;
+        } else if (normalized == "least_loaded") {
+            config.connection.selectionPolicy = SelectionPolicy::LEAST_LOADED;
+        } else {
+            config.connection.selectionPolicy = SelectionPolicy::INVALID;
+        }
+    } else if (key == "connection.maxErrorCount" || key == "connection.max_error_count") {
+        config.connection.maxErrorCount = ParseStrictUint32(value);
+        // Keep the legacy mirror field in sync for compatibility consumers.
+        if (config.connection.maxErrorCount != kInvalidConfigMarker) {
+            config.maxErrorCount = config.connection.maxErrorCount;
+        }
     } else {
         return false;
     }

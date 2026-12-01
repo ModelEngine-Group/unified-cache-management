@@ -123,6 +123,35 @@ TEST_F(TransportTaskCompletionTest, InitRejectsZeroMaxErrorCount)
     EXPECT_EQ(status.code, StatusCode::INVALID_ARGUMENT);
 }
 
+// 程序化 Init 的 legacy→structured 同步：仅设置 TransportConfig.maxErrorCount
+// 时，config 驱动的 ConnectionManager（读取 connection.maxErrorCount）不得
+// 静默忽略该值（与 LoadTransportConfig / KvClientConfig::LoadFromFile 一致）。
+TEST_F(TransportTaskCompletionTest, InitSyncsLegacyMaxErrorCountIntoConnectionConfig)
+{
+    TransportConfig config;
+    config.maxErrorCount = 3;  // 仅设置 legacy 字段
+
+    const auto status = transport_->Init(config, transport_->transProvider_);
+
+    ASSERT_TRUE(status.ok()) << status.message;
+    EXPECT_EQ(transport_->config_.connection.maxErrorCount, std::uint32_t{3});
+    (void)transport_->Shutdown();
+}
+
+// 结构化字段显式设置时优先：legacy 字段未被显式设置时由结构化值镜像回填。
+TEST_F(TransportTaskCompletionTest, InitMirrorsStructuredMaxErrorCountToLegacy)
+{
+    TransportConfig config;
+    config.connection.maxErrorCount = 5;
+
+    const auto status = transport_->Init(config, transport_->transProvider_);
+
+    ASSERT_TRUE(status.ok()) << status.message;
+    EXPECT_EQ(transport_->config_.connection.maxErrorCount, std::uint32_t{5});
+    EXPECT_EQ(transport_->config_.maxErrorCount, std::uint32_t{5});
+    (void)transport_->Shutdown();
+}
+
 TEST_F(TransportTaskCompletionTest, TaskExecutorSupportsExplicitLifecycle)
 {
     AsuTransportImpl transport;
