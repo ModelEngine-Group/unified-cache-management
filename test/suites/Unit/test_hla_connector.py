@@ -93,7 +93,8 @@ def hla():
         "state_group_ids",
         "blnhc_layer_role",
         "blnhc_group_role",
-        "blhnc_store_format",
+        "_packed_descriptor_ranges",
+        "packed_hla_store_format",
         "_is_embedded_mtp_layer",
     }
     methods = {
@@ -109,7 +110,6 @@ def hla():
             "_has_glm53_layout",
             "_build_layout",
             "_build_packed_block_first_layout",
-            "_packed_descriptor_ranges",
             "_iter_kv_tensors",
             "_column_base",
             "direct_store_config",
@@ -2523,7 +2523,12 @@ def test_npu_blnhc_aliases_use_group_block_ids_and_skip_tail(hla):
     tail_spec.prefix_cacheable = False
     layer_specs = {
         "mla.0": MLAAttentionSpec(block_size=1152, page_size_bytes=slot_stride),
-        "kda.1": MambaSpec(block_size=1152, page_size_bytes=slot_stride),
+        "kda.1": MambaSpec(
+            block_size=1152,
+            page_size_bytes=slot_stride,
+            mamba_cache_mode="align",
+            dtypes=("bfloat16", "float32"),
+        ),
         "indexer.0": MLAAttentionSpec(block_size=1152, page_size_bytes=indexer_stride),
         "tail.0": tail_spec(block_size=4, page_size_bytes=indexer_stride),
     }
@@ -2581,6 +2586,32 @@ def test_npu_blnhc_aliases_use_group_block_ids_and_skip_tail(hla):
         [0, 0, 0],
     ]
     assert "tail.0" not in layout.layer_anchors
+
+    hasher_type = runpy.run_path(str(ROOT / "ucm/integration/vllm/request_hasher.py"))[
+        "RequestHasher"
+    ]
+    hasher = hasher_type("test-model")
+    request = SimpleNamespace(all_token_ids=list(range(1152)))
+
+    def keys(config):
+        manager = hla.KVCacheGroupManager(config, hasher, hasher.seed)
+        block_ids = manager.compute_all_group_block_ids(request)
+        state_key = manager.compute_mamba_align_state_hash(
+            manager.state_groups[0], 1152, block_ids
+        )
+        assert state_key is not None
+        return block_ids[0][0], state_key
+
+    original = keys(layout.kv_cache_config)
+    changed = copy.deepcopy(layout.kv_cache_config)
+    assert keys(changed) == original
+    tail = changed.kv_cache_groups[2].kv_cache_spec.kv_cache_specs["tail.0"]
+    tail.dtype = "float32"
+    assert keys(changed) == original
+    state = changed.kv_cache_groups[1].kv_cache_spec.kv_cache_specs["kda.1"]
+    state.dtypes = ("bfloat16", "bfloat16")
+    assert state.page_size_bytes == slot_stride
+    assert set(keys(changed)).isdisjoint(original)
 
 
 def test_cuda_blhnc_rejects_overlapping_group_ranges(cuda_blhnc_layout):

@@ -403,7 +403,28 @@ class GroupInfo:
         )
 
 
-def blhnc_store_format(kv_cache_config: "KVCacheConfig") -> tuple:
+def _packed_descriptor_ranges(kv_cache_config, layer_to_group, allow_aliases):
+    """Yield one entry per persisted copy column, in Store order."""
+    for raw in kv_cache_config.kv_cache_tensors:
+        names = _kv_cache_tensor_layers(raw)
+        group_ids = {layer_to_group.get(name) for name in names}
+        if not group_ids or group_ids == {None}:
+            continue
+        if allow_aliases and raw.layer_stride == 0 and not raw.host_resident:
+            for name in names:
+                if name in layer_to_group:
+                    yield raw, [name], layer_to_group[name], True
+            continue
+        if len(group_ids) != 1 or None in group_ids or raw.host_resident:
+            raise ValueError(
+                "Packed KV descriptor must belong to one device cache group."
+            )
+        yield raw, names, next(iter(group_ids)), False
+
+
+def packed_hla_store_format(
+    kv_cache_config: "KVCacheConfig", allow_aliases: bool = False
+) -> tuple:
     """Describe the shared shard format using scheduler-visible cache metadata."""
     layers = {}
     group_order = []
@@ -430,17 +451,17 @@ def blhnc_store_format(kv_cache_config: "KVCacheConfig") -> tuple:
                 str(getattr(layer_spec, "kv_quant_mode", None)),
             )
 
-    columns = []
-    for raw in kv_cache_config.kv_cache_tensors:
-        names = _kv_cache_tensor_layers(raw)
-        if any(name in layers for name in names):
-            columns.append(
-                (
-                    raw.layer_stride * len(names),
-                    tuple((name, layers[name]) for name in names),
-                )
-            )
-    return tuple(group_order), tuple(columns)
+    layer_to_group = {name: metadata[0] for name, metadata in layers.items()}
+    columns = tuple(
+        (
+            layers[names[0]][2] if aliased else raw.layer_stride * len(names),
+            tuple((name, layers[name]) for name in names),
+        )
+        for raw, names, _, aliased in _packed_descriptor_ranges(
+            kv_cache_config, layer_to_group, allow_aliases
+        )
+    )
+    return tuple(group_order), columns
 
 
 class KVCacheGroupManager:
@@ -459,11 +480,16 @@ class KVCacheGroupManager:
         self.non_prefix_groups: list[GroupInfo] = []
         layout_name = kv_cache_layout_name(kv_cache_config)
         group_namespace = b"UCM_GROUP_SEED"
-        if layout_name == "BLHNC":
-            group_namespace = b"UCM_HLA_BLHNC_GROUP_V2"
-            base_seed = request_hasher((base_seed, blhnc_store_format(kv_cache_config)))
-        elif layout_name == "BLNHC" and uses_packed_hla_layout(kv_cache_config):
-            group_namespace = b"UCM_HLA_NPU_BLNHC_GROUP_V1"
+        npu_packed = layout_name == "BLNHC" and uses_packed_hla_layout(kv_cache_config)
+        if layout_name == "BLHNC" or npu_packed:
+            group_namespace = (
+                b"UCM_HLA_NPU_BLNHC_GROUP_V2"
+                if npu_packed
+                else b"UCM_HLA_BLHNC_GROUP_V2"
+            )
+            base_seed = request_hasher(
+                (base_seed, packed_hla_store_format(kv_cache_config, npu_packed))
+            )
 
         for group_id, group in enumerate(kv_cache_config.kv_cache_groups):
             spec = group.kv_cache_spec
@@ -778,27 +804,6 @@ class HybridLinearAttentionLayout(KVCacheLayout):
             )
         return min(origins)
 
-    def _packed_descriptor_ranges(self):
-        """Yield copy ranges, splitting Ascend's aliased slots by cache group."""
-        is_npu = current_platform.device_type == "npu"
-        for raw in self.kv_cache_config.kv_cache_tensors:
-            names = _kv_cache_tensor_layers(raw)
-            group_ids = {self.layer_name_to_group.get(name) for name in names}
-            if not group_ids or group_ids == {None}:
-                continue
-            if is_npu and raw.layer_stride == 0 and not raw.host_resident:
-                # Each logical owner gets its own column and uses its group's
-                # block IDs, even when owners share the same storage and offset.
-                for name in names:
-                    if name in self.layer_name_to_group:
-                        yield raw, [name], self.layer_name_to_group[name], True
-                continue
-            if len(group_ids) != 1 or None in group_ids or raw.host_resident:
-                raise ValueError(
-                    "Packed KV descriptor must belong to one device cache group."
-                )
-            yield raw, names, next(iter(group_ids)), False
-
     def _build_packed_block_first_layout(self, kvcaches) -> None:
         """Build direct-transfer columns from each group's packed page ranges."""
         if self.use_layerwise or self.num_blocks <= 0:
@@ -828,7 +833,11 @@ class HybridLinearAttentionLayout(KVCacheLayout):
         self.layer_name_to_slot = {}
         self.layer_column_bytes = {}
 
-        for raw, names, gid, aliased in self._packed_descriptor_ranges():
+        for raw, names, gid, aliased in _packed_descriptor_ranges(
+            cache_config,
+            self.layer_name_to_group,
+            current_platform.device_type == "npu",
+        ):
             page = int(raw.layer_stride)
             if aliased:
                 (spec,) = specs[names[0]]
