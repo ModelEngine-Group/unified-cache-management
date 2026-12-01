@@ -10,6 +10,7 @@ import torch
 import yaml
 from sglang.srt.distributed.parallel_state import get_world_group
 
+from ucm.integration.sglang.metrics import measure_io
 from ucm.store.factory_v1 import UcmConnectorFactoryV1
 
 if TYPE_CHECKING:
@@ -152,6 +153,7 @@ class SglangUcmConnector:
         storage_backends: List[str],
     ):
         self.store = store
+        self.metrics_enabled = False
         self.mem_pool_host = mem_pool_host
         self.storage_backends = storage_backends
 
@@ -371,17 +373,21 @@ class SglangUcmConnector:
                 page_results = self._batch_io_flattened_pool(transfer, is_set)
                 results[transfer.name] = page_results
                 continue
-            keys, page_ptrs, _ = self._transfer_meta(transfer)
+            keys, page_ptrs, page_sizes = self._transfer_meta(transfer)
             page_results = [True] * len(keys)
             store, _ = self.pool_components[transfer.name][0]
             encoded = [self._component_key(key, transfer.name, 0) for key in keys]
             try:
-                task = (
-                    store.dump_data(encoded, [0] * len(keys), page_ptrs)
-                    if is_set
-                    else store.load_data(encoded, [0] * len(keys), page_ptrs)
-                )
-                store.wait(task)
+                with measure_io(
+                    self.metrics_enabled, is_set, len(keys), lambda: sum(sum(page) for page in page_sizes)
+                ) as io:
+                    task = (
+                        store.dump_data(encoded, [0] * len(keys), page_ptrs)
+                        if is_set
+                        else store.load_data(encoded, [0] * len(keys), page_ptrs)
+                    )
+                    io.submitted = True
+                    store.wait(task)
             except RuntimeError as exc:
                 logger.error(
                     "UnifiedCache %s failed for pool %s: %s",
@@ -430,12 +436,16 @@ class SglangUcmConnector:
         encoded = [self._component_key(key, transfer.name, 0) for key in keys]
         pointers = [[page.data_ptr()] for page in staging_pages]
         try:
-            task = (
-                store.dump_data(encoded, [0] * len(keys), pointers)
-                if is_set
-                else store.load_data(encoded, [0] * len(keys), pointers)
-            )
-            store.wait(task)
+            with measure_io(
+                self.metrics_enabled, is_set, len(keys), lambda: sum(actual_sizes)
+            ) as io:
+                task = (
+                    store.dump_data(encoded, [0] * len(keys), pointers)
+                    if is_set
+                    else store.load_data(encoded, [0] * len(keys), pointers)
+                )
+                io.submitted = True
+                store.wait(task)
         except RuntimeError as exc:
             logger.error(
                 "UnifiedCache %s failed for flattened pool %s: %s",
@@ -595,12 +605,22 @@ class SglangUcmConnector:
         )
 
         store = self._require_primary_store()
-        task = store.load_data(key_list, shard_index_list, ptr_list)
-        try:
-            store.wait(task)
-        except RuntimeError as e:
-            logger.error(f"UnifiedCache load KVCache failed: {e}")
-            return [False] * len(keys)
+        with measure_io(
+            self.metrics_enabled,
+            False,
+            len(key_list),
+            lambda: len(key_list)
+            * self.mem_pool_host.page_size
+            * self.mem_pool_host.get_size_per_token(),
+        ) as io:
+            task = store.load_data(key_list, shard_index_list, ptr_list)
+            io.submitted = True
+            try:
+                store.wait(task)
+            except RuntimeError as e:
+                io.failed = True
+                logger.error(f"UnifiedCache load KVCache failed: {e}")
+                return [False] * len(keys)
 
         return [True] * len(keys)
 
@@ -623,12 +643,22 @@ class SglangUcmConnector:
         )
 
         store = self._require_primary_store()
-        task = store.dump_data(key_list, shard_index_list, ptr_list)
-        try:
-            store.wait(task)
-        except RuntimeError as e:
-            logger.error(f"UnifiedCache dump KVCache failed: {e}")
-            return [False] * len(keys)
+        with measure_io(
+            self.metrics_enabled,
+            True,
+            len(key_list),
+            lambda: len(key_list)
+            * self.mem_pool_host.page_size
+            * self.mem_pool_host.get_size_per_token(),
+        ) as io:
+            task = store.dump_data(key_list, shard_index_list, ptr_list)
+            io.submitted = True
+            try:
+                store.wait(task)
+            except RuntimeError as e:
+                io.failed = True
+                logger.error(f"UnifiedCache dump KVCache failed: {e}")
+                return [False] * len(keys)
 
         return [True] * len(keys)
 

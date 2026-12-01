@@ -13,7 +13,9 @@
       ],
       "group_by": [
         "url",
-        "model_name"
+        "dp_rank",
+        "pp_rank",
+        "tp_rank"
       ],
       "unit": "s",
       "aggregate": "avg"
@@ -30,7 +32,9 @@
       ],
       "group_by": [
         "url",
-        "model_name"
+        "dp_rank",
+        "pp_rank",
+        "tp_rank"
       ],
       "unit": "s",
       "aggregate": "avg"
@@ -47,7 +51,9 @@
       ],
       "group_by": [
         "url",
-        "model_name"
+        "dp_rank",
+        "pp_rank",
+        "tp_rank"
       ],
       "unit": "s",
       "aggregate": "avg"
@@ -64,7 +70,9 @@
       ],
       "group_by": [
         "url",
-        "model_name"
+        "dp_rank",
+        "pp_rank",
+        "tp_rank"
       ],
       "unit": "pages",
       "aggregate": "avg"
@@ -81,7 +89,9 @@
       ],
       "group_by": [
         "url",
-        "model_name"
+        "dp_rank",
+        "pp_rank",
+        "tp_rank"
       ],
       "unit": "pages",
       "aggregate": "avg"
@@ -98,7 +108,9 @@
       ],
       "group_by": [
         "url",
-        "model_name"
+        "dp_rank",
+        "pp_rank",
+        "tp_rank"
       ],
       "unit": "GB/s",
       "aggregate": "avg"
@@ -115,7 +127,9 @@
       ],
       "group_by": [
         "url",
-        "model_name"
+        "dp_rank",
+        "pp_rank",
+        "tp_rank"
       ],
       "unit": "GB/s",
       "aggregate": "avg"
@@ -123,10 +137,12 @@
     {
       "name": "L3 prefetch hit tokens",
       "type": "promql",
-      "expr": "sum by (url, model_name) (rate(sglang:storage_prefetch_hit_tokens_total[$__rate_interval]))",
+      "expr": "sum by (url, dp_rank, pp_rank, tp_rank) (rate(sglang:storage_prefetch_hit_tokens_total[$__rate_interval]))",
       "group_by": [
         "url",
-        "model_name"
+        "dp_rank",
+        "pp_rank",
+        "tp_rank"
       ],
       "unit": "tokens/s",
       "aggregate": "sum"
@@ -134,10 +150,166 @@
     {
       "name": "L3 backup failed tokens",
       "type": "promql",
-      "expr": "sum by (url, model_name) (rate(sglang:hicache_storage_backup_failed_tokens_total[$__rate_interval]))",
+      "expr": "sum by (url, dp_rank, pp_rank, tp_rank) (rate(sglang:hicache_storage_backup_failed_tokens_total[$__rate_interval]))",
       "group_by": [
         "url",
+        "dp_rank",
+        "pp_rank",
+        "tp_rank"
+      ],
+      "unit": "tokens/s",
+      "aggregate": "sum"
+    },
+    {
+      "name": "HiCache batch_get_v1 duration",
+      "source": "ucm:hicache_interface_batch_get_v1_duration_ms",
+      "type": "histogram",
+      "avg": true,
+      "quantiles": [
+        0.5,
+        0.9,
+        0.99
+      ],
+      "group_by": [
+        "url",
+        "dp_rank",
+        "pp_rank",
+        "tp_rank",
         "model_name"
+      ],
+      "unit": "ms",
+      "aggregate": "avg"
+    },
+    {
+      "name": "HiCache batch_set_v1 duration",
+      "source": "ucm:hicache_interface_batch_set_v1_duration_ms",
+      "type": "histogram",
+      "avg": true,
+      "quantiles": [
+        0.5,
+        0.9,
+        0.99
+      ],
+      "group_by": [
+        "url",
+        "dp_rank",
+        "pp_rank",
+        "tp_rank",
+        "model_name"
+      ],
+      "unit": "ms",
+      "aggregate": "avg"
+    },
+    {
+      "name": "HiCache batch_get_v2 duration",
+      "source": "ucm:hicache_interface_batch_get_v2_duration_ms",
+      "type": "histogram",
+      "avg": true,
+      "quantiles": [
+        0.5,
+        0.9,
+        0.99
+      ],
+      "group_by": [
+        "url",
+        "dp_rank",
+        "pp_rank",
+        "tp_rank",
+        "model_name"
+      ],
+      "unit": "ms",
+      "aggregate": "avg"
+    },
+    {
+      "name": "HiCache batch_set_v2 duration",
+      "source": "ucm:hicache_interface_batch_set_v2_duration_ms",
+      "type": "histogram",
+      "avg": true,
+      "quantiles": [
+        0.5,
+        0.9,
+        0.99
+      ],
+      "group_by": [
+        "url",
+        "dp_rank",
+        "pp_rank",
+        "tp_rank",
+        "model_name"
+      ],
+      "unit": "ms",
+      "aggregate": "avg"
+    },
+    {
+      "name": "HiCache batch_exists_v2 duration",
+      "source": "ucm:hicache_interface_batch_exists_v2_duration_ms",
+      "type": "histogram",
+      "avg": true,
+      "quantiles": [
+        0.5,
+        0.9,
+        0.99
+      ],
+      "group_by": [
+        "url",
+        "dp_rank",
+        "pp_rank",
+        "tp_rank",
+        "model_name"
+      ],
+      "unit": "ms",
+      "aggregate": "avg"
+    },
+    {
+      "name": "HiCache batch_exists duration",
+      "source": "ucm:hicache_interface_batch_exists_duration_ms",
+      "type": "histogram",
+      "avg": true,
+      "quantiles": [
+        0.5,
+        0.9,
+        0.99
+      ],
+      "group_by": [
+        "url",
+        "dp_rank",
+        "pp_rank",
+        "tp_rank",
+        "model_name"
+      ],
+      "unit": "ms",
+      "aggregate": "avg"
+    },
+    {
+      "name": "L3 storage prefetch wait",
+      "source": "ucm:hicache_storage_prefetch_wait_seconds",
+      "type": "histogram",
+      "avg": true,
+      "quantiles": [
+        0.5,
+        0.9,
+        0.99
+      ],
+      "group_by": [
+        "url",
+        "dp_rank",
+        "pp_rank",
+        "tp_rank",
+        "model_name"
+      ],
+      "unit": "s",
+      "aggregate": "avg"
+    },
+    {
+      "name": "L3 prefetch unfulfilled by reason",
+      "type": "promql",
+      "expr": "sum by (url, dp_rank, pp_rank, tp_rank, reason) (rate(sglang:storage_prefetch_unfulfilled_tokens_total[$__rate_interval]))",
+      "group_by": [
+        "url",
+        "dp_rank",
+        "pp_rank",
+        "tp_rank",
+        "reason"
       ],
       "unit": "tokens/s",
       "aggregate": "sum"

@@ -96,6 +96,7 @@ def get_default_sglang_metrics_config() -> dict:
         },
         {
             "name": "sglang_connector_load_requests_total",
+            "prometheus_name": "hicache_load_requests_total",
             "documentation": "SGLang connector load: Physical storage transfer calls attempted, per worker and pool or layer",
         },
         {
@@ -104,6 +105,7 @@ def get_default_sglang_metrics_config() -> dict:
         },
         {
             "name": "sglang_connector_load_bytes_total",
+            "prometheus_name": "hicache_load_bytes_total",
             "documentation": "SGLang connector load: Bytes transferred by successful storage calls, local to this worker",
         },
         {
@@ -112,6 +114,7 @@ def get_default_sglang_metrics_config() -> dict:
         },
         {
             "name": "sglang_connector_load_submit_errors_total",
+            "prometheus_name": "hicache_load_submit_errors_total",
             "documentation": "SGLang connector load: Storage submission failures",
         },
         {
@@ -120,6 +123,7 @@ def get_default_sglang_metrics_config() -> dict:
         },
         {
             "name": "sglang_connector_load_wait_errors_total",
+            "prometheus_name": "hicache_load_wait_errors_total",
             "documentation": "SGLang connector load: Storage completion wait failures",
         },
         {
@@ -128,6 +132,7 @@ def get_default_sglang_metrics_config() -> dict:
         },
         {
             "name": "sglang_connector_dump_requests_total",
+            "prometheus_name": "hicache_dump_requests_total",
             "documentation": "SGLang connector dump: Physical storage transfer calls attempted, per worker and pool or layer",
         },
         {
@@ -136,6 +141,7 @@ def get_default_sglang_metrics_config() -> dict:
         },
         {
             "name": "sglang_connector_dump_bytes_total",
+            "prometheus_name": "hicache_dump_bytes_total",
             "documentation": "SGLang connector dump: Bytes transferred by successful storage calls, local to this worker",
         },
         {
@@ -144,6 +150,7 @@ def get_default_sglang_metrics_config() -> dict:
         },
         {
             "name": "sglang_connector_dump_submit_errors_total",
+            "prometheus_name": "hicache_dump_submit_errors_total",
             "documentation": "SGLang connector dump: Storage submission failures",
         },
         {
@@ -152,6 +159,7 @@ def get_default_sglang_metrics_config() -> dict:
         },
         {
             "name": "sglang_connector_dump_wait_errors_total",
+            "prometheus_name": "hicache_dump_wait_errors_total",
             "documentation": "SGLang connector dump: Storage completion wait failures",
         },
     ] + config["counter"]
@@ -163,16 +171,19 @@ def get_default_sglang_metrics_config() -> dict:
         },
         {
             "name": "sglang_connector_load_pages",
+            "prometheus_name": "hicache_load_pages",
             "documentation": "SGLang connector load: Successful storage batch size in pool pages; not deduplicated across TP/PP, pools or layers",
             "buckets": [1, 5, 10, 50, 100, 128, 256, 512],
         },
         {
             "name": "sglang_connector_load_duration_ms",
+            "prometheus_name": "hicache_load_duration_ms",
             "documentation": "SGLang connector load: Storage submission-to-completion duration including failed attempts (ms); excludes buffer preparation and restoration",
             "buckets": [0.01, 0.1, 0.5, 1, 5, 10, 50, 100, 500, 1000, 5000, 10000],
         },
         {
             "name": "sglang_connector_load_bandwidth_gbps",
+            "prometheus_name": "hicache_load_bandwidth_gbps",
             "documentation": "SGLang connector load: Successful call bytes divided by storage submission-to-completion time (GB/s, decimal bytes); not device-to-storage end-to-end bandwidth",
             "buckets": [0.1, 0.5, 1, 5, 10, 20, 50, 100],
         },
@@ -183,16 +194,19 @@ def get_default_sglang_metrics_config() -> dict:
         },
         {
             "name": "sglang_connector_dump_pages",
+            "prometheus_name": "hicache_dump_pages",
             "documentation": "SGLang connector dump: Successful storage batch size in pool pages; not deduplicated across TP/PP, pools or layers",
             "buckets": [1, 5, 10, 50, 100, 128, 256, 512],
         },
         {
             "name": "sglang_connector_dump_duration_ms",
+            "prometheus_name": "hicache_dump_duration_ms",
             "documentation": "SGLang connector dump: Storage submission-to-completion duration including failed attempts (ms); excludes buffer preparation and restoration",
             "buckets": [0.01, 0.1, 0.5, 1, 5, 10, 50, 100, 500, 1000, 5000, 10000],
         },
         {
             "name": "sglang_connector_dump_bandwidth_gbps",
+            "prometheus_name": "hicache_dump_bandwidth_gbps",
             "documentation": "SGLang connector dump: Successful call bytes divided by storage submission-to-completion time (GB/s, decimal bytes); not device-to-storage end-to-end bandwidth",
             "buckets": [0.1, 0.5, 1, 5, 10, 20, 50, 100],
         },
@@ -213,6 +227,31 @@ def get_default_sglang_metrics_config() -> dict:
         )
     for kind, definitions in get_linker_metric_definitions().items():
         config[kind].extend(definitions)
+
+    for method in (
+        "batch_get_v1",
+        "batch_set_v1",
+        "batch_get_v2",
+        "batch_set_v2",
+        "batch_exists_v2",
+        "batch_exists",
+        "exists",
+    ):
+        config["histogram"].append(
+            {
+                "name": f"hicache_interface_{method}_duration_ms",
+                "documentation": f"HiCache {method} synchronous call duration including failures (ms)",
+                "buckets": [0.01, 0.1, 0.5, 1, 5, 10, 50, 100, 500, 1000, 5000, 10000],
+            }
+        )
+
+    config["histogram"].append(
+        {
+            "name": "hicache_storage_prefetch_wait_seconds",
+            "documentation": "Completed scheduler-observed L3 prefetch wait before first forward, for requests that waited (seconds)",
+            "buckets": [0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10],
+        }
+    )
 
     # Nested interface samples overlap; do not sum them into end-to-end time.
     for name, documentation in (

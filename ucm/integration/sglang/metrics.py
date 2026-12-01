@@ -79,6 +79,37 @@ def create_metrics_logger(*, enabled, model_name, ranks, launch_config, rank_lab
     return metrics_logger
 
 
+def enable_hicache_prefetch_wait_metrics(metrics_logger):
+    """Sample completed scheduler prefetch waits before the first forward."""
+    try:
+        from sglang.srt.observability.req_time_stats import SchedulerReqTimeStats
+
+        original = SchedulerReqTimeStats.set_forward_entry_time
+    except (ImportError, AttributeError):
+        logger.debug("SGLang request prefetch timing unavailable")
+        return
+
+    metrics_logger.hicache_prefetch_wait_enabled = True
+    if getattr(original, "_ucm_hicache_prefetch_wait", False):
+        return
+
+    @wraps(original)
+    def record_first_forward(stats, *args, **kwargs):
+        first_forward = stats.forward_entry_time == 0.0
+        result = original(stats, *args, **kwargs)
+        if first_forward and getattr(
+            _active_metrics_logger, "hicache_prefetch_wait_enabled", False
+        ):
+            wait = getattr(stats, "storage_prefetch_wait_s", None)
+            timer = getattr(stats, "_storage_prefetch_wait", None)
+            if wait is not None and wait > 0 and not getattr(timer, "running", False):
+                record_metrics({"hicache_storage_prefetch_wait_seconds": wait})
+        return result
+
+    record_first_forward._ucm_hicache_prefetch_wait = True
+    SchedulerReqTimeStats.set_forward_entry_time = record_first_forward
+
+
 def shutdown_metrics_logger(metrics_logger):
     """Stop polling, then export the last deltas after all Store work has drained."""
     global _active_metrics_logger
@@ -207,7 +238,10 @@ def measure_io(enabled: bool, is_set: bool, pages: int, byte_count: Callable[[],
 def _record_interface_duration(func):
     """Measure synchronous call time only, including exceptional returns."""
     owner, method = func.__qualname__.split(".")[-2:]
-    scope = "linker_adapter" if owner == "UcmDirectStoreAdapter" else "linker"
+    scope = {
+        "UcmDirectStoreAdapter": "linker_adapter",
+        "UnifiedCacheStore": "hicache",
+    }.get(owner, "linker")
     name = f"{scope}_interface_{method.lstrip('_')}_duration_ms"
 
     @wraps(func)

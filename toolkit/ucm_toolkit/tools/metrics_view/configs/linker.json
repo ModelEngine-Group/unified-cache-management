@@ -13,7 +13,9 @@
       ],
       "group_by": [
         "url",
-        "model_name"
+        "dp_rank",
+        "pp_rank",
+        "tp_rank"
       ],
       "unit": "s",
       "aggregate": "avg"
@@ -30,7 +32,9 @@
       ],
       "group_by": [
         "url",
-        "model_name"
+        "dp_rank",
+        "pp_rank",
+        "tp_rank"
       ],
       "unit": "s",
       "aggregate": "avg"
@@ -47,7 +51,9 @@
       ],
       "group_by": [
         "url",
-        "model_name"
+        "dp_rank",
+        "pp_rank",
+        "tp_rank"
       ],
       "unit": "s",
       "aggregate": "avg"
@@ -58,17 +64,21 @@
       "type": "gauge",
       "group_by": [
         "url",
-        "model_name"
+        "dp_rank",
+        "pp_rank",
+        "tp_rank"
       ],
       "aggregate": "sum"
     },
     {
       "name": "Load tokens",
       "type": "promql",
-      "expr": "sum by (url, model_name, mode) (rate(sglang:linker_load_tokens_total[$__rate_interval]))",
+      "expr": "sum by (url, dp_rank, pp_rank, tp_rank, mode) (rate(sglang:linker_load_tokens_total[$__rate_interval]))",
       "group_by": [
         "url",
-        "model_name",
+        "dp_rank",
+        "pp_rank",
+        "tp_rank",
         "mode"
       ],
       "unit": "tokens/s",
@@ -77,10 +87,12 @@
     {
       "name": "Prefetch requests",
       "type": "promql",
-      "expr": "sum by (url, model_name, outcome) (rate(sglang:linker_prefetch_requests_total[$__rate_interval]))",
+      "expr": "sum by (url, dp_rank, pp_rank, tp_rank, outcome) (rate(sglang:linker_prefetch_requests_total[$__rate_interval]))",
       "group_by": [
         "url",
-        "model_name",
+        "dp_rank",
+        "pp_rank",
+        "tp_rank",
         "outcome"
       ],
       "unit": "requests/s",
@@ -89,10 +101,12 @@
     {
       "name": "Linker failures",
       "type": "promql",
-      "expr": "sum by (url, model_name, stage) (rate(sglang:linker_failures_total[$__rate_interval]))",
+      "expr": "sum by (url, dp_rank, pp_rank, tp_rank, stage) (rate(sglang:linker_failures_total[$__rate_interval]))",
       "group_by": [
         "url",
-        "model_name",
+        "dp_rank",
+        "pp_rank",
+        "tp_rank",
         "stage"
       ],
       "unit": "failures/s",
@@ -101,11 +115,13 @@
     {
       "name": "UCM Linker lookup errors",
       "type": "promql",
-      "expr": "sum by (url, model_name, worker_id) (rate(ucm:linker_lookup_errors_total[$__rate_interval]))",
+      "expr": "sum by (url, dp_rank, pp_rank, tp_rank, model_name) (rate(ucm:linker_lookup_errors_total[$__rate_interval]))",
       "group_by": [
         "url",
-        "model_name",
-        "worker_id"
+        "dp_rank",
+        "pp_rank",
+        "tp_rank",
+        "model_name"
       ],
       "unit": "errors/s",
       "aggregate": "sum"
@@ -113,11 +129,13 @@
     {
       "name": "UCM Linker load errors",
       "type": "promql",
-      "expr": "sum by (url, model_name, worker_id) (rate(ucm:linker_load_errors_total[$__rate_interval]))",
+      "expr": "sum by (url, dp_rank, pp_rank, tp_rank, model_name) (rate(ucm:linker_load_errors_total[$__rate_interval]))",
       "group_by": [
         "url",
-        "model_name",
-        "worker_id"
+        "dp_rank",
+        "pp_rank",
+        "tp_rank",
+        "model_name"
       ],
       "unit": "errors/s",
       "aggregate": "sum"
@@ -125,11 +143,13 @@
     {
       "name": "UCM Linker prefetch errors",
       "type": "promql",
-      "expr": "sum by (url, model_name, worker_id) (rate(ucm:linker_prefetch_errors_total[$__rate_interval]))",
+      "expr": "sum by (url, dp_rank, pp_rank, tp_rank, model_name) (rate(ucm:linker_prefetch_errors_total[$__rate_interval]))",
       "group_by": [
         "url",
-        "model_name",
-        "worker_id"
+        "dp_rank",
+        "pp_rank",
+        "tp_rank",
+        "model_name"
       ],
       "unit": "errors/s",
       "aggregate": "sum"
@@ -137,11 +157,13 @@
     {
       "name": "UCM Linker offload errors",
       "type": "promql",
-      "expr": "sum by (url, model_name, worker_id) (rate(ucm:linker_offload_errors_total[$__rate_interval]))",
+      "expr": "sum by (url, dp_rank, pp_rank, tp_rank, model_name) (rate(ucm:linker_offload_errors_total[$__rate_interval]))",
       "group_by": [
         "url",
-        "model_name",
-        "worker_id"
+        "dp_rank",
+        "pp_rank",
+        "tp_rank",
+        "model_name"
       ],
       "unit": "errors/s",
       "aggregate": "sum"
@@ -158,8 +180,10 @@
       ],
       "group_by": [
         "url",
-        "model_name",
-        "worker_id"
+        "dp_rank",
+        "pp_rank",
+        "tp_rank",
+        "model_name"
       ],
       "unit": "ms",
       "aggregate": "avg"
@@ -176,8 +200,10 @@
       ],
       "group_by": [
         "url",
-        "model_name",
-        "worker_id"
+        "dp_rank",
+        "pp_rank",
+        "tp_rank",
+        "model_name"
       ],
       "unit": "ms",
       "aggregate": "avg"
@@ -194,8 +220,10 @@
       ],
       "group_by": [
         "url",
-        "model_name",
-        "worker_id"
+        "dp_rank",
+        "pp_rank",
+        "tp_rank",
+        "model_name"
       ],
       "unit": "ms",
       "aggregate": "avg"
@@ -212,8 +240,10 @@
       ],
       "group_by": [
         "url",
-        "model_name",
-        "worker_id"
+        "dp_rank",
+        "pp_rank",
+        "tp_rank",
+        "model_name"
       ],
       "unit": "ms",
       "aggregate": "avg"
@@ -230,8 +260,10 @@
       ],
       "group_by": [
         "url",
-        "model_name",
-        "worker_id"
+        "dp_rank",
+        "pp_rank",
+        "tp_rank",
+        "model_name"
       ],
       "unit": "ms",
       "aggregate": "avg"
@@ -248,8 +280,10 @@
       ],
       "group_by": [
         "url",
-        "model_name",
-        "worker_id"
+        "dp_rank",
+        "pp_rank",
+        "tp_rank",
+        "model_name"
       ],
       "unit": "ms",
       "aggregate": "avg"
@@ -266,8 +300,10 @@
       ],
       "group_by": [
         "url",
+        "dp_rank",
+        "pp_rank",
+        "tp_rank",
         "model_name",
-        "worker_id",
         "layer"
       ],
       "unit": "ms",
@@ -285,8 +321,10 @@
       ],
       "group_by": [
         "url",
-        "model_name",
-        "worker_id"
+        "dp_rank",
+        "pp_rank",
+        "tp_rank",
+        "model_name"
       ],
       "unit": "ms",
       "aggregate": "avg"
@@ -303,8 +341,10 @@
       ],
       "group_by": [
         "url",
-        "model_name",
-        "worker_id"
+        "dp_rank",
+        "pp_rank",
+        "tp_rank",
+        "model_name"
       ],
       "unit": "ms",
       "aggregate": "avg"
@@ -321,8 +361,10 @@
       ],
       "group_by": [
         "url",
-        "model_name",
-        "worker_id"
+        "dp_rank",
+        "pp_rank",
+        "tp_rank",
+        "model_name"
       ],
       "unit": "ms",
       "aggregate": "avg"
@@ -330,11 +372,13 @@
     {
       "name": "Adapter load throughput",
       "type": "promql",
-      "expr": "sum by (url, model_name, worker_id) (rate(ucm:linker_adapter_load_bytes_total[$__rate_interval])) / 1e9",
+      "expr": "sum by (url, dp_rank, pp_rank, tp_rank, model_name) (rate(ucm:linker_adapter_load_bytes_total[$__rate_interval])) / 1e9",
       "group_by": [
         "url",
-        "model_name",
-        "worker_id"
+        "dp_rank",
+        "pp_rank",
+        "tp_rank",
+        "model_name"
       ],
       "unit": "GB/s",
       "aggregate": "sum"
@@ -342,11 +386,13 @@
     {
       "name": "Adapter load submit errors",
       "type": "promql",
-      "expr": "sum by (url, model_name, worker_id) (rate(ucm:linker_adapter_load_submit_errors_total[$__rate_interval]))",
+      "expr": "sum by (url, dp_rank, pp_rank, tp_rank, model_name) (rate(ucm:linker_adapter_load_submit_errors_total[$__rate_interval]))",
       "group_by": [
         "url",
-        "model_name",
-        "worker_id"
+        "dp_rank",
+        "pp_rank",
+        "tp_rank",
+        "model_name"
       ],
       "unit": "errors/s",
       "aggregate": "sum"
@@ -354,11 +400,13 @@
     {
       "name": "Adapter load wait errors",
       "type": "promql",
-      "expr": "sum by (url, model_name, worker_id) (rate(ucm:linker_adapter_load_wait_errors_total[$__rate_interval]))",
+      "expr": "sum by (url, dp_rank, pp_rank, tp_rank, model_name) (rate(ucm:linker_adapter_load_wait_errors_total[$__rate_interval]))",
       "group_by": [
         "url",
-        "model_name",
-        "worker_id"
+        "dp_rank",
+        "pp_rank",
+        "tp_rank",
+        "model_name"
       ],
       "unit": "errors/s",
       "aggregate": "sum"
@@ -366,11 +414,13 @@
     {
       "name": "Adapter dump throughput",
       "type": "promql",
-      "expr": "sum by (url, model_name, worker_id) (rate(ucm:linker_adapter_dump_bytes_total[$__rate_interval])) / 1e9",
+      "expr": "sum by (url, dp_rank, pp_rank, tp_rank, model_name) (rate(ucm:linker_adapter_dump_bytes_total[$__rate_interval])) / 1e9",
       "group_by": [
         "url",
-        "model_name",
-        "worker_id"
+        "dp_rank",
+        "pp_rank",
+        "tp_rank",
+        "model_name"
       ],
       "unit": "GB/s",
       "aggregate": "sum"
@@ -378,11 +428,13 @@
     {
       "name": "Adapter dump submit errors",
       "type": "promql",
-      "expr": "sum by (url, model_name, worker_id) (rate(ucm:linker_adapter_dump_submit_errors_total[$__rate_interval]))",
+      "expr": "sum by (url, dp_rank, pp_rank, tp_rank, model_name) (rate(ucm:linker_adapter_dump_submit_errors_total[$__rate_interval]))",
       "group_by": [
         "url",
-        "model_name",
-        "worker_id"
+        "dp_rank",
+        "pp_rank",
+        "tp_rank",
+        "model_name"
       ],
       "unit": "errors/s",
       "aggregate": "sum"
@@ -390,11 +442,13 @@
     {
       "name": "Adapter dump wait errors",
       "type": "promql",
-      "expr": "sum by (url, model_name, worker_id) (rate(ucm:linker_adapter_dump_wait_errors_total[$__rate_interval]))",
+      "expr": "sum by (url, dp_rank, pp_rank, tp_rank, model_name) (rate(ucm:linker_adapter_dump_wait_errors_total[$__rate_interval]))",
       "group_by": [
         "url",
-        "model_name",
-        "worker_id"
+        "dp_rank",
+        "pp_rank",
+        "tp_rank",
+        "model_name"
       ],
       "unit": "errors/s",
       "aggregate": "sum"

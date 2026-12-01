@@ -64,7 +64,7 @@ class MetricsViewToolkitTest(unittest.TestCase):
 
     def test_linker_window_preserves_node_and_layer_and_omits_missing_series(self):
         config = load_config(resolve_config_path("linker"))
-        worker = 'model_name="test",worker_id="tp0",layer="2"'
+        worker = 'model_name="test",dp_rank="0",pp_rank="0",tp_rank="0",layer="2"'
         metric = "ucm:linker_load_layer_duration_ms"
         urls = ("http://node-a:30000/metrics", "http://node-b:30000/metrics")
         with TemporaryDirectory() as directory:
@@ -81,7 +81,8 @@ class MetricsViewToolkitTest(unittest.TestCase):
 
         self.assertEqual(len(rows), 2)
         self.assertEqual({row.group["layer"] for row in rows}, {"2"})
-        self.assertEqual({row.group["worker_id"] for row in rows}, {"tp0"})
+        for rank in ("dp_rank", "pp_rank", "tp_rank"):
+            self.assertEqual({row.group[rank] for row in rows}, {"0"})
         self.assertEqual(
             {row.group["url"]: row.values["avg"] for row in rows},
             dict(zip(urls, (0, 8))),
