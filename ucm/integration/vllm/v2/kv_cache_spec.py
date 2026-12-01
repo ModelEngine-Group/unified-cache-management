@@ -281,19 +281,23 @@ class UCMKVCacheSpec:
 
     @property
     def state_groups(self) -> tuple[UCMKVCacheGroupSpec, ...]:
-        return tuple(group for group in self.groups if group.is_state_snapshot)
+        return tuple(
+            group
+            for group in self.groups
+            if group.restore_policy is RestorePolicy.STATE
+        )
 
     @property
     def fa_groups(self) -> tuple[UCMKVCacheGroupSpec, ...]:
         return tuple(
-            group
-            for group in self.groups
-            if group.is_attention and not group.is_sliding_window
+            group for group in self.groups if group.restore_policy is RestorePolicy.FA
         )
 
     @property
     def wa_groups(self) -> tuple[UCMKVCacheGroupSpec, ...]:
-        return tuple(group for group in self.groups if group.is_sliding_window)
+        return tuple(
+            group for group in self.groups if group.restore_policy is RestorePolicy.WA
+        )
 
 
 def _group_blocks_per_chunk(group: UCMKVCacheGroupSpec, chunk_size: int) -> int:

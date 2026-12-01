@@ -6,16 +6,17 @@ from dataclasses import dataclass, field
 from itertools import chain
 from typing import TYPE_CHECKING, Any
 
-import numpy as np
-from vllm.distributed.kv_transfer.kv_connector.v1.base import (
-    KVConnectorWorkerMetadata,
-)
-
 from ucm.integration.vllm.device import create_device
 from ucm.logger import init_logger
 
-from .connector_scheduler import RequestMetadata, UCMConnectorMetadata, UCMDispatchPlan
 from .kv_cache_layout import UCMKVCacheLayout
+from .protocol import (
+    JobResult,
+    RequestMetadata,
+    UCMConnectorMetadata,
+    UCMDispatchPlan,
+    UCMWorkerMetadata,
+)
 from .runtime import ParallelRank, UCMStorageHandshake
 from .store_client import (
     PreparedJob,
@@ -34,26 +35,6 @@ if TYPE_CHECKING:
     from .runtime import UCMRuntimeContext
 
 logger = init_logger(__name__)
-
-
-@dataclass(frozen=True)
-class JobResult:
-    """This rank's terminal result for a Scheduler-assigned parent job."""
-
-    job_id: int
-    rank: ParallelRank
-    success: bool
-
-
-@dataclass
-class UCMWorkerMetadata(KVConnectorWorkerMetadata):
-    failed_load_request_ids: set[str] = field(default_factory=set)
-    job_results: set[JobResult] = field(default_factory=set)
-
-    def aggregate(self, other: KVConnectorWorkerMetadata) -> "UCMWorkerMetadata":
-        self.failed_load_request_ids.update(other.failed_load_request_ids)
-        self.job_results.update(other.job_results)
-        return self
 
 
 @dataclass
@@ -96,7 +77,7 @@ class UCMConnectorWorker:
         self._failed_dump_jobs: set[int] = set()
         self.layout: UCMKVCacheLayout
         self._completion_metadata = UCMWorkerMetadata()
-        self._invalid_vllm_block_ids = set()
+        self._invalid_vllm_block_ids: set[int] = set()
 
     def _record_transfer_event(self) -> int:
         if self._device is None:
@@ -256,7 +237,8 @@ class UCMConnectorWorker:
         if not transfer_batches:
             return
         load_job = load_plan.prepared_job
-        assert load_job is not None
+        if load_job is None:
+            raise RuntimeError("Load plan is missing its prepared Get job")
         # MRV2 may still be zeroing blocks or copying Mamba state on the
         # compute stream. Get must wait before writing those device ranges.
         event_handle = self._record_transfer_event()
@@ -314,16 +296,18 @@ class UCMConnectorWorker:
                 else:
                     self._mark_load_failed(request_metadata)
         if self.use_layerwise:
-            state_layer_ids = {
-                layer_spec.layer_index
-                for state_group in self.spec.state_groups
-                if state_group.group_id in self.layout.group_layouts
-                for layer_spec in self.layout.group_layouts[
-                    state_group.group_id
-                ].layer_specs
-            }
-            for layer_id in state_layer_ids:
+            for layer_id in self._state_layer_ids():
                 self._wait_layer_load(layer_id)
+
+    def _state_layer_ids(self) -> set[int]:
+        return {
+            layer_spec.layer_index
+            for state_group in self.spec.state_groups
+            if state_group.group_id in self.layout.group_layouts
+            for layer_spec in self.layout.group_layouts[
+                state_group.group_id
+            ].layer_specs
+        }
 
     def _wait_layer_load(self, layer_id: int | None) -> None:
         unfinished_tasks = []
@@ -555,11 +539,6 @@ class UCMConnectorWorker:
                     dispatch_plan.token_starts,
                     segment_mask=segment_mask,
                 )
-            )
-            store_offsets = np.broadcast_to(
-                store_offsets[0]
-                + np.uint64(self.layout.store_offsets_by_group[group_id]),
-                store_offsets.shape,
             )
             transfer_batches.append(
                 TransferBatch(
