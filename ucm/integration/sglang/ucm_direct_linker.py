@@ -954,7 +954,7 @@ class UcmDirectLinker(UnifiedCacheLinker):
                             active_layer = layer
                             start_timing(
                                 timings,
-                                f"load_layer_duration_ms_{layer}",
+                                layer,
                                 self._metrics_enabled,
                             )
                             in_flight[layer] = self.adapter.submit_prepared_load_layer(
@@ -969,7 +969,9 @@ class UcmDirectLinker(UnifiedCacheLinker):
                                     break
                                 self.adapter.wait(in_flight.pop(next_complete))
                                 finish_timing(
-                                    timings, f"load_layer_duration_ms_{next_complete}"
+                                    timings,
+                                    "load_layer_duration_ms",
+                                    timing_key=next_complete,
                                 )
                                 if not prefetch:
                                     self.layer_done_counter.complete(
@@ -982,7 +984,9 @@ class UcmDirectLinker(UnifiedCacheLinker):
                             active_layer = next_complete
                             self.adapter.wait(in_flight.pop(next_complete))
                             finish_timing(
-                                timings, f"load_layer_duration_ms_{next_complete}"
+                                timings,
+                                "load_layer_duration_ms",
+                                timing_key=next_complete,
                             )
                             if not prefetch:
                                 self.layer_done_counter.complete(
@@ -995,7 +999,9 @@ class UcmDirectLinker(UnifiedCacheLinker):
                         # tasks writing into device slots after this batch ends.
                         if active_layer not in in_flight:
                             finish_timing(
-                                timings, f"load_layer_duration_ms_{active_layer}"
+                                timings,
+                                "load_layer_duration_ms",
+                                timing_key=active_layer,
                             )
                         for drain_layer, tasks in in_flight.items():
                             try:
@@ -1014,7 +1020,9 @@ class UcmDirectLinker(UnifiedCacheLinker):
                                 )
                             finally:
                                 finish_timing(
-                                    timings, f"load_layer_duration_ms_{drain_layer}"
+                                    timings,
+                                    "load_layer_duration_ms",
+                                    timing_key=drain_layer,
                                 )
                 except BaseException as error:
                     landed = False

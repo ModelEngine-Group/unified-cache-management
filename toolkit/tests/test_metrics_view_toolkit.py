@@ -62,9 +62,9 @@ class MetricsViewToolkitTest(unittest.TestCase):
                 config = load_config(resolve_config_path(preset))
                 self.assertIn(series, metric_names_for_scrape(config))
 
-    def test_linker_window_preserves_node_and_layer_and_omits_missing_series(self):
+    def test_linker_window_preserves_node_and_rank_and_omits_missing_series(self):
         config = load_config(resolve_config_path("linker"))
-        worker = 'model_name="test",dp_rank="0",pp_rank="0",tp_rank="0",layer="2"'
+        worker = 'model_name="test",dp_rank="0",pp_rank="0",tp_rank="0"'
         metric = "ucm:linker_load_layer_duration_ms"
         urls = ("http://node-a:30000/metrics", "http://node-b:30000/metrics")
         with TemporaryDirectory() as directory:
@@ -80,7 +80,7 @@ class MetricsViewToolkitTest(unittest.TestCase):
                 rows = QueryEngine(store).query_config(config, 1, end_ms=2000)
 
         self.assertEqual(len(rows), 2)
-        self.assertEqual({row.group["layer"] for row in rows}, {"2"})
+        self.assertTrue(all("layer" not in row.group for row in rows))
         for rank in ("dp_rank", "pp_rank", "tp_rank"):
             self.assertEqual({row.group[rank] for row in rows}, {"0"})
         self.assertEqual(

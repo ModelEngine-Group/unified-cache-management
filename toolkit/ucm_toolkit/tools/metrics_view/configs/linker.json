@@ -303,8 +303,7 @@
         "dp_rank",
         "pp_rank",
         "tp_rank",
-        "model_name",
-        "layer"
+        "model_name"
       ],
       "unit": "ms",
       "aggregate": "avg"

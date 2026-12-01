@@ -118,8 +118,7 @@ def update(values):
     with lock:
         observations.append(dict(values))
         for name, v in values.items():
-            base = name.rsplit("_", 1)[0]
-            typ, definition = defs[name] if name in defs else defs[base]
+            typ, definition = defs[name]
             if typ == "counter":
                 snapshot[0][name] = snapshot[0].get(name, 0) + v
             elif typ == "histogram":
@@ -172,7 +171,7 @@ operation.start()
 tasks = adapter.submit_offload([transfer])
 adapter.wait(tasks)
 operation.finish(True)
-io_metrics.record_metrics({"linker_load_layer_duration_ms_3": 12.5})
+io_metrics.record_metrics({"linker_load_layer_duration_ms": 12.5})
 io_metrics.shutdown_metrics_logger(metrics_logger)
 assert not metrics_logger.thread.is_alive()
 labels = {"model_name": "linker-model", "worker_id": "dp1_tp2_pp3_attn_cp0"}
@@ -182,7 +181,7 @@ assert value("ucm:linker_offload_completed_total", **labels) == 1
 assert value("ucm:linker_offload_duration_ms_count", **labels) == 1
 assert value("ucm:linker_adapter_interface_submit_offload_duration_ms_count", **labels) == 1
 assert "ucm:linker_adapter_interface_wait_duration_ms_count" not in scrape()
-assert value("ucm:linker_load_layer_duration_ms_sum", layer="3", **labels) == 12.5
+assert value("ucm:linker_load_layer_duration_ms_sum", **labels) == 12.5
 assert "sglang:prefetch_pgs" not in scrape()
 """,
     )

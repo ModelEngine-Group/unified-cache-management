@@ -1675,7 +1675,6 @@ _LINKER_METRIC_DEFINITIONS: dict[str, list[dict[str, Any]]] = {
             "linker_load_layer_duration_ms",
             "Per logical layer submission through worker wait and cleanup, including failures and ordered-reaping delay (ms)",
             [0.01, 0.1, 0.5, 1, 5, 10, 50, 100, 500, 1000, 5000, 10000],
-            dynamic_labels=['layer'],
         ),
         _histogram_metric(
             "linker_load_queue_duration_ms",

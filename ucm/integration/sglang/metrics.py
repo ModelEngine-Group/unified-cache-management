@@ -283,8 +283,8 @@ def start_timing(timings, name, enabled):
         timings[name] = time.perf_counter()
 
 
-def finish_timing(timings, name):
-    started = timings.pop(name, None)
+def finish_timing(timings, name, *, timing_key=None):
+    started = timings.pop(name if timing_key is None else timing_key, None)
     if started is not None:
         ended = time.perf_counter()
         record_metrics({f"linker_{name}": max(0.0, ended - started) * 1000})

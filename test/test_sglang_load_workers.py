@@ -179,9 +179,8 @@ class LoadWorkerTest(unittest.TestCase):
                     name
                     for sample in samples
                     for name in sample
-                    if name.startswith("linker_load_layer_duration_ms_")
+                    if name == "linker_load_layer_duration_ms"
                 ]
-                self.assertEqual(len(names), len(set(names)))
                 expected = (
                     3
                     if "fail_submit" in failure
