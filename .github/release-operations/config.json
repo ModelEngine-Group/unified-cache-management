@@ -6,6 +6,14 @@
     "max_api_calls": 300
   },
   "reference_project": "https://github.com/orgs/vllm-project/projects/31",
+  "requirements_project": {
+    "id": "PVT_kwDOC-4-A84BuCTw",
+    "version_field_id": "PVTSSF_lADOC-4-A84BuCTwzhsIrJY",
+    "views": {
+      "0.10.0": "https://github.com/orgs/ModelEngine-Group/projects/33/views/2",
+      "0.11.0": "https://github.com/orgs/ModelEngine-Group/projects/33/views/3"
+    }
+  },
   "projects": {
     "模型适配": {
       "id": "PVT_kwDOC-4-A84Bsc7A",
@@ -592,9 +600,9 @@
           "options": [
             {
               "id": "08afe404",
-              "name": "Ready",
+              "name": "New",
               "color": "BLUE",
-              "description": "This is ready to be picked up"
+              "description": "Newly reported bug awaiting triage."
             },
             {
               "id": "47fc9ee4",
@@ -753,16 +761,16 @@
     "performance",
     "blocked",
     "release-blocker",
-    "status:needs-refinement",
-    "status:ready",
-    "status:developing",
-    "status:review",
-    "status:validation",
-    "status:accepted",
-    "status:triage",
-    "status:fixing",
-    "status:verification",
-    "status:verified",
+    "req:new",
+    "req:in-development",
+    "req:ready-for-test",
+    "req:test-failed",
+    "req:in-regression",
+    "req:test-passed",
+    "bug:triage",
+    "bug:fixing",
+    "bug:verification",
+    "bug:verified",
     "bug"
   ]
 }
