@@ -21,16 +21,17 @@
 namespace UC::Cache2 {
 
 struct BufferTestAccess {
-    static size_t TotalSize(size_t bucketCount, size_t lockCount, size_t slotCount)
+    static size_t TotalSize(size_t bucketCount, size_t lockCount, size_t slotCount,
+                            bool backendOnly = false)
     {
-        return CtrlLayout::TotalSize(bucketCount, lockCount, slotCount);
+        return CtrlLayout::TotalSize(bucketCount, lockCount, slotCount, backendOnly);
     }
 
     static void Init(Buffer& buffer, void* memory, size_t rankCount, size_t slotsPerRank,
-                     size_t bucketCount, size_t lockCount)
+                     size_t bucketCount, size_t lockCount, bool backendOnly = false)
     {
         auto& layout = buffer.ctrl_.Layout();
-        layout.Bind(memory, rankCount, slotsPerRank, bucketCount, lockCount);
+        layout.Bind(memory, rankCount, slotsPerRank, bucketCount, lockCount, backendOnly);
         layout.InitHeader(4096);
         layout.InitSlotRange(0);
         buffer.myRank_ = 0;
@@ -59,10 +60,10 @@ struct BufferTestAccess {
     }
 
     static void Attach(Buffer& buffer, void* memory, size_t rankCount, size_t slotsPerRank,
-                       size_t bucketCount, size_t lockCount, size_t rank)
+                       size_t bucketCount, size_t lockCount, size_t rank, bool backendOnly = false)
     {
         auto& layout = buffer.ctrl_.Layout();
-        layout.Bind(memory, rankCount, slotsPerRank, bucketCount, lockCount);
+        layout.Bind(memory, rankCount, slotsPerRank, bucketCount, lockCount, backendOnly);
         if (rank != kInvalid) { layout.InitSlotRange(rank); }
         buffer.myRank_ = rank;
         buffer.rankCount_ = rankCount;
@@ -74,11 +75,9 @@ struct BufferTestAccess {
     }
 
     static size_t TryAcquireSlot(Buffer& buffer, const Detail::BlockId& blockId, size_t offset,
-                                 size_t attempts, bool& owner, size_t preferredRank = kInvalid,
-                                 bool reload = false)
+                                 size_t attempts, bool& owner, size_t preferredRank = kInvalid)
     {
-        return buffer.TryAcquireSlot(blockId, offset, false, attempts, owner, preferredRank,
-                                     reload);
+        return buffer.TryAcquireSlot(blockId, offset, false, attempts, owner, preferredRank);
     }
 
     static void Release(Buffer& buffer, size_t slot) { buffer.Release(slot); }
@@ -145,115 +144,105 @@ protected:
     void TearDown() override { ::operator delete(memory_, std::align_val_t{64}); }
 };
 
-TEST_F(Cache2BufferTest, ReloadRefillsIdleReadySlotInPlaceAndPreservesNormalHits)
+class Cache2BackendOnlyBufferTest : public testing::Test {
+protected:
+    static constexpr size_t kRanks{2};
+    static constexpr size_t kSlots{8};
+    static constexpr size_t kBuckets{16};
+    static constexpr size_t kLocks{8};
+    using State = CtrlLayout::SlotMeta::State;
+    static constexpr auto kNoWait = std::chrono::milliseconds{0};
+
+    size_t bytes_{BufferTestAccess::TotalSize(kBuckets, kLocks, kRanks* kSlots, true)};
+    void* memory_{::operator new(bytes_, std::align_val_t{64})};
+    Buffer rank0_;
+    Buffer rank1_;
+
+    void SetUp() override
+    {
+        BufferTestAccess::Init(rank0_, memory_, kRanks, kSlots, kBuckets, kLocks, true);
+        BufferTestAccess::Attach(rank1_, memory_, kRanks, kSlots, kBuckets, kLocks, 1, true);
+    }
+
+    void TearDown() override { ::operator delete(memory_, std::align_val_t{64}); }
+};
+
+TEST_F(Cache2BackendOnlyBufferTest, SkipsOldReadyAndSharesResultWithLateRank)
 {
     const auto block = MakeBlockId(900);
+    const auto load = MakeBlockId(41);
+    const auto nextLoad = MakeBlockId(42);
+    auto old = AcquireHandle(rank0_, block, 0);
+    old.MarkReady();
+    const auto early = rank1_.Get(block, 0, true, 0, kNoWait, load);
+    ASSERT_FALSE(early);
+    EXPECT_EQ(early.Error(), Status::Timeout());
+
     size_t slot;
     {
-        auto fill = buffer_.Get(block, 0);
-        slot = fill.SlotIndex();
-        fill.MarkReady();
+        auto fill = rank0_.Get(block, 0, true, 0, kNoWait, load);
+        ASSERT_TRUE(fill);
+        EXPECT_TRUE(fill.Value().Owner());
+        EXPECT_EQ(fill.Value().Segment(), 0);
+        slot = fill.Value().SlotIndex();
+        EXPECT_NE(slot, old.SlotIndex());
+        EXPECT_EQ(fill.Value().GetState(), State::Loading);
+        fill.Value().MarkReady();
     }
-    {
-        auto reload = buffer_.Get(block, 0, true, kInvalid, true);
-        EXPECT_TRUE(reload.Owner());
-        EXPECT_EQ(reload.SlotIndex(), slot);
-        EXPECT_EQ(reload.GetState(), CtrlLayout::SlotMeta::State::Loading);
-        reload.MarkReady();
-    }
-    auto hit = buffer_.Get(block, 0);
-    EXPECT_FALSE(hit.Owner());
-    EXPECT_EQ(hit.GetState(), CtrlLayout::SlotMeta::State::Ready);
+
+    auto peer = rank1_.Get(block, 0, true, 0, kNoWait, load);
+    ASSERT_TRUE(peer);
+    EXPECT_FALSE(peer.Value().Owner());
+    EXPECT_EQ(peer.Value().SlotIndex(), slot);
+    EXPECT_EQ(peer.Value().GetState(), State::Ready);
+
+    auto next = rank0_.Get(block, 0, true, 0, kNoWait, nextLoad);
+    ASSERT_TRUE(next);
+    EXPECT_TRUE(next.Value().Owner());
+    EXPECT_EQ(next.Value().GetState(), State::Loading);
+    EXPECT_NE(next.Value().SlotIndex(), slot);
+    EXPECT_EQ(old.GetState(), State::Ready);
 }
 
-TEST_F(Cache2BufferTest, ReloadSharesPinnedReadyDataAndRefillsAfterRelease)
+TEST_F(Cache2BackendOnlyBufferTest, DistinctLoadCanJoinSubmittedBackendRead)
 {
     const auto block = MakeBlockId(901);
-    size_t slot;
-    {
-        auto reader = buffer_.Get(block, 0);
-        slot = reader.SlotIndex();
-        reader.MarkReady();
-        auto reload = buffer_.Get(block, 0, true, kInvalid, true);
-        EXPECT_FALSE(reload.Owner());
-        EXPECT_EQ(reload.SlotIndex(), slot);
-        EXPECT_EQ(reload.GetState(), CtrlLayout::SlotMeta::State::Ready);
-        EXPECT_EQ(reader.GetState(), CtrlLayout::SlotMeta::State::Ready);
-        EXPECT_EQ(BufferTestAccess::ReferenceCount(buffer_, block, 0), 2);
-    }
-    auto reload = buffer_.Get(block, 0, true, kInvalid, true);
-    EXPECT_TRUE(reload.Owner());
-    EXPECT_EQ(reload.SlotIndex(), slot);
-    EXPECT_EQ(reload.GetState(), CtrlLayout::SlotMeta::State::Loading);
+    const auto load = MakeBlockId(41);
+    const auto otherLoad = MakeBlockId(42);
+    auto fill = rank0_.Get(block, 0, true, 0, kNoWait, load);
+    ASSERT_TRUE(fill);
+    fill.Value().MarkBackendReadSubmitted();
+
+    auto joined = rank1_.Get(block, 0, true, 1, kNoWait, otherLoad);
+    ASSERT_TRUE(joined);
+    EXPECT_FALSE(joined.Value().Owner());
+    EXPECT_EQ(joined.Value().SlotIndex(), fill.Value().SlotIndex());
+    fill.Value().MarkReady();
+
+    auto late = rank0_.Get(block, 0, true, 1, kNoWait, otherLoad);
+    ASSERT_TRUE(late);
+    EXPECT_FALSE(late.Value().Owner());
+    EXPECT_EQ(late.Value().SlotIndex(), fill.Value().SlotIndex());
+    EXPECT_EQ(late.Value().GetState(), State::Ready);
 }
 
-TEST_F(Cache2BufferTest, ReloadSharesAnInFlightFill)
+TEST_F(Cache2BackendOnlyBufferTest, PreallocationRespectsPreferredRankAndLoad)
 {
     const auto block = MakeBlockId(902);
-    auto fill = buffer_.Get(block, 0, true, kInvalid, true);
-    auto follower = buffer_.Get(block, 0, true, kInvalid, true);
-    EXPECT_TRUE(fill.Owner());
-    EXPECT_FALSE(follower.Owner());
-    EXPECT_EQ(follower.GetState(), CtrlLayout::SlotMeta::State::Loading);
-    fill.MarkReady();
-    EXPECT_EQ(follower.GetState(), CtrlLayout::SlotMeta::State::Ready);
-}
+    const auto load = MakeBlockId(41);
+    rank1_.Prealloc(block, 1, true, 1, load);
+    auto early = rank0_.Get(block, 1, true, 1, kNoWait, load);
+    ASSERT_FALSE(early);
+    EXPECT_EQ(early.Error(), Status::Timeout());
 
-TEST_F(Cache2BufferTest, ReloadClaimsReadySlotWhileBucketStripeIsLocked)
-{
-    const auto block = MakeBlockId(903);
-    size_t slot;
-    {
-        auto fill = buffer_.Get(block, 0);
-        slot = fill.SlotIndex();
-        fill.MarkReady();
-    }
-    auto& layout = BufferTestAccess::Layout(buffer_);
-    auto* lock = layout.LockOf(BufferTestAccess::BucketOf(buffer_, block));
-    lock->Lock();
-    bool owner = false;
-    const auto acquired =
-        BufferTestAccess::TryAcquireSlot(buffer_, block, 0, 1, owner, kInvalid, true);
-    lock->Unlock();
-    ASSERT_NE(acquired, kInvalid);
-    EXPECT_TRUE(owner);
-    EXPECT_EQ(acquired, slot);
-    EXPECT_EQ(layout.SlotMetaArr()[slot].state.load(), CtrlLayout::SlotMeta::State::Loading);
-    BufferTestAccess::MarkReady(buffer_, acquired);
-    BufferTestAccess::Release(buffer_, acquired);
-}
-
-TEST_F(Cache2BufferTest, ConcurrentReloadsElectOneOwnerAndShareTheSameSlot)
-{
-    constexpr size_t kThreads{16};
-    const auto block = MakeBlockId(904);
-    size_t slot;
-    {
-        auto fill = buffer_.Get(block, 0);
-        slot = fill.SlotIndex();
-        fill.MarkReady();
-    }
-    for (size_t round = 0; round < 32; ++round) {
-        std::atomic<bool> start{false};
-        std::atomic<size_t> acquired{0}, owners{0}, wrongSlots{0};
-        std::vector<std::thread> loads;
-        for (size_t i = 0; i < kThreads; ++i) {
-            loads.emplace_back([&] {
-                while (!start.load(std::memory_order_acquire)) { std::this_thread::yield(); }
-                auto handle = buffer_.Get(block, 0, true, kInvalid, true);
-                if (handle.Owner()) { owners.fetch_add(1); }
-                if (handle.SlotIndex() != slot) { wrongSlots.fetch_add(1); }
-                acquired.fetch_add(1);
-                while (acquired.load() != kThreads) { std::this_thread::yield(); }
-                if (handle.Owner()) { handle.MarkReady(); }
-            });
-        }
-        start.store(true, std::memory_order_release);
-        for (auto& load : loads) { load.join(); }
-        EXPECT_EQ(owners.load(), 1) << "round " << round;
-        EXPECT_EQ(wrongSlots.load(), 0) << "round " << round;
-        EXPECT_EQ(BufferTestAccess::ReferenceCount(buffer_, block, 0), 0);
-    }
+    auto fill = rank1_.Get(block, 1, true, 1, kNoWait, load);
+    ASSERT_TRUE(fill);
+    EXPECT_TRUE(fill.Value().Owner());
+    EXPECT_EQ(fill.Value().Segment(), 1);
+    auto peer = rank0_.Get(block, 1, true, 1, kNoWait, load);
+    ASSERT_TRUE(peer);
+    EXPECT_FALSE(peer.Value().Owner());
+    EXPECT_EQ(peer.Value().SlotIndex(), fill.Value().SlotIndex());
 }
 
 TEST_F(Cache2BufferTest, LayerOffsetsUseDevelopHashMixAndSeparateBuckets)
@@ -879,8 +868,8 @@ TEST_F(Cache2BufferTest, ResetUnlinksReadySlotsUntilTheyAreRefilled)
 TEST_F(Cache2BufferTest, ResetPreservesPinnedSlotsAndTheirCompletion)
 {
     const auto block = MakeBlockId(0x52u);
-    auto owner = buffer_.Get(block, 0);
-    auto reader = buffer_.Get(block, 0);
+    auto owner = AcquireHandle(buffer_, block, 0);
+    auto reader = AcquireHandle(buffer_, block, 0);
     const auto slot = owner.SlotIndex();
     auto& meta = BufferTestAccess::Layout(buffer_).SlotMetaArr()[slot];
     ASSERT_EQ(meta.reference.load(), 2);
@@ -895,7 +884,7 @@ TEST_F(Cache2BufferTest, ResetPreservesPinnedSlotsAndTheirCompletion)
     EXPECT_EQ(reader.GetState(), CtrlLayout::SlotMeta::State::Ready);
     EXPECT_FALSE(buffer_.Exist(block, 0));
 
-    auto replacement = buffer_.Get(block, 0);
+    auto replacement = AcquireHandle(buffer_, block, 0);
     EXPECT_TRUE(replacement.Owner());
     EXPECT_NE(replacement.SlotIndex(), slot);
     replacement.MarkReady();
@@ -915,7 +904,7 @@ TEST_F(Cache2BufferTest, RepeatedResetAndRefillLeaveNoStaleBucketLinks)
     auto& layout = BufferTestAccess::Layout(buffer_);
     for (size_t round = 0; round < 64; ++round) {
         for (const auto& block : blocks) {
-            auto handle = buffer_.Get(block, 0);
+            auto handle = AcquireHandle(buffer_, block, 0);
             ASSERT_TRUE(handle.Owner());
             handle.MarkReady();
         }
@@ -950,8 +939,8 @@ TEST(Cache2BufferResetTest, SchedulerObserverClearsEveryRankPartition)
         const auto block0 = MakeBlockId(0x53u);
         const auto block1 = MakeBlockId(0x54u);
         {
-            auto first = rank0.Get(block0, 0);
-            auto second = rank1.Get(block1, 0);
+            auto first = AcquireHandle(rank0, block0, 0);
+            auto second = AcquireHandle(rank1, block1, 0);
             first.MarkReady();
             second.MarkReady();
             EXPECT_EQ(first.Segment(), 0);
@@ -978,7 +967,7 @@ TEST_F(Cache2BufferTest, ConcurrentResetAndRefillPreserveBucketLinks)
     std::thread writer([&] {
         while (!start.load(std::memory_order_acquire)) { std::this_thread::yield(); }
         for (uint32_t round = 0; round < 2048; ++round) {
-            auto handle = buffer_.Get(MakeBlockId(round % 32), 0);
+            auto handle = AcquireHandle(buffer_, MakeBlockId(round % 32), 0);
             handle.MarkReady();
         }
     });

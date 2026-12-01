@@ -1844,6 +1844,59 @@ def test_request_async_alloc_dispatches_load_without_scheduled_forward(layerwise
     assert connector._async_load_req_ids == {"req-async"}
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_backend_only_load_id_reaches_store_only_when_enabled(enabled):
+    from ucm.integration.vllm.rank_consistency import RankConsistencyManager
+
+    scheduler = object.__new__(UCMDirectConnector)
+    scheduler.cache_load_backend_only = enabled
+    keys = [b"key"]
+    plans = {
+        req_id: RequestDispatchMeta((keys, [10]), ([], []), load_async=True)
+        for req_id in ("a", "b")
+    }
+    scheduler._async_dump_req_ids = set()
+    scheduler._pending_async_load_dispatches = plans
+    metadata = scheduler.build_connector_meta(
+        SimpleNamespace(
+            scheduled_new_reqs=[],
+            scheduled_cached_reqs=[],
+            num_scheduled_tokens={},
+            finished_req_ids=set(),
+            preempted_req_ids=None,
+        )
+    )
+
+    for _ in range(2):
+        worker = object.__new__(UCMDirectConnector)
+        worker.cache_load_backend_only = enabled
+        worker._rank_consistency = RankConsistencyManager(is_scheduler=False)
+        worker._needs_async_load_event = lambda _: False
+        worker.bind_connector_metadata(metadata)
+        store = SimpleNamespace(
+            supports_distributed_backend_load=True,
+            supports_backend_load_id=True,
+            load_data=Mock(return_value=object()),
+        )
+        worker._rank_consistency.submit_load(
+            store, {"a": keys}, keys, [0], [[10]], distribute_backend_load=True
+        )
+        expected = {"distribute_backend_load": True}
+        if enabled:
+            expected["load_id"] = metadata.request_meta["a"].load_id
+        assert store.load_data.call_args.kwargs == expected
+        worker.clear_connector_metadata()
+        assert worker._rank_consistency.backend_load_ids == {}
+
+    if enabled:
+        assert len(metadata.request_meta["a"].load_id) == 16
+        assert metadata.request_meta["a"].load_id != metadata.request_meta["b"].load_id
+    else:
+        assert all(
+            "load_id" not in vars(plan) for plan in metadata.request_meta.values()
+        )
+
+
 def test_request_dispatch_async_flag_preserves_subclass_positional_fields():
     @dataclass
     class SpecializedRequestDispatchMeta(RequestDispatchMeta):

@@ -73,7 +73,7 @@ For Posix-hit benchmarks with PP or cross-host TP, start the service with `cache
 
 | Parameter | Required | Type | Value Range | Description |
 | --- | --- | --- | --- | --- |
-| `cache_load_backend_only` | Optional | bool | Default: `false` | Test mode: query the backend and reload unused Cache2 slots in place. As in legacy Cache, referenced Ready slots and in-flight fills may be shared. Requires a backend store; configure it on every worker. |
+| `cache_load_backend_only` | Optional | bool | Default: `false` | Test mode. Queries the backend and loads from it using the usual Cache2 rank assignment. Ranks in the same Load share its result, and concurrent Loads can share a backend read in flight. A new Load skips completed Cache2 entries. Requires a backend and consistent settings within each Cache2 domain. |
 
 ## Posix capacity reclamation
 

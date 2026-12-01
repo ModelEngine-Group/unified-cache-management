@@ -23,6 +23,7 @@
  * */
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <chrono>
@@ -110,6 +111,7 @@ public:
         // CPU access.
         void* HostMappedData() { return buf_->data_.HostMappedDeviceDataAt(slotIdx_); }
         CtrlLayout::SlotMeta::State GetState() const { return buf_->GetState(slotIdx_); }
+        void MarkBackendReadSubmitted() { buf_->MarkBackendReadSubmitted(slotIdx_); }
         void MarkReady()
         {
             if (Owner()) { buf_->MarkReady(slotIdx_); }
@@ -193,11 +195,12 @@ public:
     // Waits for a slot reference until acquired or timeout expires.
     Expected<Handle> Get(const Detail::BlockId& blockId, size_t offset, bool allowReserved = false,
                          size_t preferredRank = kInvalid,
-                         std::optional<std::chrono::milliseconds> timeout = std::nullopt, bool reload = false)
+                         std::optional<std::chrono::milliseconds> timeout = std::nullopt,
+                         const Detail::LoadId& loadId = {})
     {
         assert(myRank_ < rankCount_);
         assert(preferredRank == kInvalid || preferredRank < rankCount_);
-        assert(!reload || preferredRank == kInvalid);
+        assert(loadId == Detail::LoadId{} || ctrl_.Layout().BackendLoadSlots());
         assert(reservedSlots_ < slotsPerRank_);
         auto usable = slotsPerRank_ - (allowReserved ? 0 : reservedSlots_);
         auto attempts = usable > std::numeric_limits<size_t>::max() / 2
@@ -207,8 +210,11 @@ public:
         std::optional<Clock::time_point> deadline;
         for (;;) {
             bool owner = false;
-            auto slot = TryAcquireSlot(blockId, offset, allowReserved, attempts, owner,
-                                       preferredRank, reload);
+            auto slot =
+                loadId == Detail::LoadId{}
+                    ? TryAcquireSlot(blockId, offset, allowReserved, attempts, owner, preferredRank)
+                    : TryAcquireBackendSlot(blockId, offset, allowReserved, attempts, owner,
+                                            preferredRank, loadId);
             if (slot != kInvalid) { return Handle{this, slot, owner}; }
             if (timeout.has_value()) {
                 const auto now = Clock::now();
@@ -233,7 +239,7 @@ public:
     }
 
     void Prealloc(const Detail::BlockId& blockId, size_t offset, bool allowReserved = false,
-                  size_t preferredRank = kInvalid)
+                  size_t preferredRank = kInvalid, const Detail::LoadId& loadId = {})
     {
         if (myRank_ == kInvalid) { return; }
         assert(preferredRank == kInvalid || preferredRank < rankCount_);
@@ -243,7 +249,7 @@ public:
         auto attempts = usable > std::numeric_limits<size_t>::max() / 2
                             ? std::numeric_limits<size_t>::max()
                             : 2 * usable;
-        TryPrealloc(blockId, offset, allowReserved, attempts);
+        TryPrealloc(blockId, offset, allowReserved, attempts, loadId);
     }
 
     bool Exist(const Detail::BlockId& blockId, size_t offset)
@@ -359,16 +365,14 @@ private:
     // On success, the caller owns one reference and must transfer it into a Handle.
     // kInvalid means retry; owner is only meaningful on success.
     size_t TryAcquireSlot(const Detail::BlockId& blockId, size_t offset, bool allowReserved,
-                          size_t attempts, bool& owner, size_t preferredRank = kInvalid,
-                          bool reload = false)
+                          size_t attempts, bool& owner, size_t preferredRank = kInvalid)
     {
         auto iBucket = HashKey(blockId, offset);
         auto& layout = ctrl_.Layout();
         const bool mayOwn = preferredRank == kInvalid || myRank_ == preferredRank;
         auto iNode = LookupOptimistic(layout, iBucket, blockId, offset);
         if (iNode != kInvalid) {
-            if (PinHit(layout, iNode, iBucket, blockId, offset, kPinSpinFast, owner, mayOwn,
-                       reload)) {
+            if (PinHit(layout, iNode, iBucket, blockId, offset, kPinSpinFast, owner, mayOwn)) {
                 return iNode;
             }
         }
@@ -381,8 +385,7 @@ private:
         if (!targetLock->TryLock()) { return kInvalid; }
         iNode = Lookup(layout, iBucket, blockId, offset);
         if (iNode != kInvalid) {
-            auto pinned =
-                PinHit(layout, iNode, iBucket, blockId, offset, kPinSpinFast, owner, true, reload);
+            auto pinned = PinHit(layout, iNode, iBucket, blockId, offset, kPinSpinFast, owner);
             targetLock->Unlock();
             return pinned ? iNode : kInvalid;
         }
@@ -392,27 +395,76 @@ private:
         return iNode;
     }
 
+    size_t TryAcquireBackendSlot(const Detail::BlockId& blockId, size_t offset, bool allowReserved,
+                                 size_t attempts, bool& owner, size_t preferredRank,
+                                 const Detail::LoadId& loadId)
+    {
+        auto iBucket = HashKey(blockId, offset);
+        auto& layout = ctrl_.Layout();
+        auto* lock = layout.LockOf(iBucket);
+        if (!lock->TryLock()) { return kInvalid; }
+
+        const bool mayOwn = preferredRank == kInvalid || myRank_ == preferredRank;
+        auto slot = Lookup(layout, iBucket, blockId, offset, loadId);
+        if (slot != kInvalid) {
+            const auto pinned =
+                PinHit(layout, slot, iBucket, blockId, offset, kPinSpinFast, owner, mayOwn);
+            lock->Unlock();
+            return pinned ? slot : kInvalid;
+        }
+
+        // A distinct Load may share a submitted backend read while it is still active.
+        // Retain the association for its other ranks even after the read becomes Ready.
+        for (auto candidate = layout.Buckets()[iBucket].load(std::memory_order_relaxed);
+             candidate != kInvalid;
+             candidate = layout.SlotMetaArr()[candidate].next.load(std::memory_order_relaxed)) {
+            auto& read = layout.BackendLoadSlots()[candidate];
+            if (!read.submitted.load(std::memory_order_acquire) ||
+                GetState(candidate) != State::Loading ||
+                !MatchKey(layout.SlotMetaArr()[candidate], iBucket, blockId, offset)) {
+                continue;
+            }
+            auto free = std::find(read.loads.begin(), read.loads.end(), Detail::LoadId{});
+            if (free == read.loads.end() ||
+                !PinHit(layout, candidate, iBucket, blockId, offset, kPinSpinFast, owner, false)) {
+                continue;
+            }
+            if (GetState(candidate) == State::Loading) {
+                *free = loadId;
+                lock->Unlock();
+                return candidate;
+            }
+            Release(candidate);
+        }
+
+        if (mayOwn) {
+            slot = Alloc(layout, blockId, offset, iBucket, allowReserved, attempts, 1, loadId);
+            owner = slot != kInvalid;
+        }
+        lock->Unlock();
+        return slot;
+    }
+
     bool TryPrealloc(const Detail::BlockId& blockId, size_t offset, bool allowReserved,
-                     size_t attempts)
+                     size_t attempts, const Detail::LoadId& loadId)
     {
         auto iBucket = HashKey(blockId, offset);
         auto& layout = ctrl_.Layout();
         auto* targetLock = layout.LockOf(iBucket);
         if (!targetLock->TryLock()) { return false; }
-        auto iNode = Lookup(layout, iBucket, blockId, offset);
+        auto iNode = Lookup(layout, iBucket, blockId, offset, loadId);
         if (iNode != kInvalid) {
             layout.SlotMetaArr()[iNode].accessed.store(1, std::memory_order_relaxed);
             targetLock->Unlock();
             return true;
         }
-        iNode = Alloc(layout, blockId, offset, iBucket, allowReserved, attempts, 0);
+        iNode = Alloc(layout, blockId, offset, iBucket, allowReserved, attempts, 0, loadId);
         targetLock->Unlock();
         return iNode != kInvalid;
     }
 
     bool PinHit(CtrlLayout& layout, size_t iNode, size_t iBucket, const Detail::BlockId& blockId,
-                size_t offset, size_t spinBudget, bool& owner, bool takeOwnership = true,
-                bool reload = false)
+                size_t offset, size_t spinBudget, bool& owner, bool takeOwnership = true)
     {
         auto* meta = &layout.SlotMetaArr()[iNode];
         for (size_t spin = 0; spin < spinBudget;) {
@@ -424,23 +476,6 @@ private:
                 continue;
             }
             if (reference == kSlotClaimed - 1) { return false; }
-            if (reload && takeOwnership && reference == 0) {
-                // Block optimistic readers while restarting an idle slot in place.
-                if (!meta->reference.compare_exchange_weak(reference, kSlotClaimed,
-                                                           std::memory_order_acq_rel)) {
-                    ++spin;
-                    continue;
-                }
-                if (!MatchKey(*meta, iBucket, blockId, offset)) {
-                    meta->reference.store(0, std::memory_order_release);
-                    return false;
-                }
-                meta->state.store(State::Loading, std::memory_order_relaxed);
-                meta->accessed.store(1, std::memory_order_relaxed);
-                meta->reference.store(1, std::memory_order_release);
-                owner = true;
-                return true;
-            }
             auto state = meta->state.load(std::memory_order_acquire);
             /* A non-owner may observe Ready or Failed. Loading with no
              * reference is a preallocated slot that still needs its selected
@@ -458,6 +493,9 @@ private:
             state = meta->state.load(std::memory_order_acquire);
             owner = takeOwnership && reference == 0 && state != State::Ready;
             if (owner && state == State::Failed) {
+                if (auto* reads = layout.BackendLoadSlots()) {
+                    reads[iNode].submitted.store(false, std::memory_order_relaxed);
+                }
                 meta->state.store(State::Loading, std::memory_order_release);
             }
             meta->accessed.store(1, std::memory_order_relaxed);
@@ -468,31 +506,44 @@ private:
 
     template <std::memory_order Order>
     size_t LookupT(CtrlLayout& layout, size_t iBucket, const Detail::BlockId& blockId,
-                   size_t offset)
+                   size_t offset, const Detail::LoadId& loadId = {})
     {
+        auto* reads = layout.BackendLoadSlots();
         auto iNode = layout.Buckets()[iBucket].load(Order);
         size_t walked = 0;
         while (iNode != kInvalid && iNode < layout.SlotCount() && walked++ < layout.SlotCount()) {
             auto* meta = &layout.SlotMetaArr()[iNode];
-            if (MatchKey(*meta, iBucket, blockId, offset)) { return iNode; }
+            if (MatchKey(*meta, iBucket, blockId, offset)) {
+                if (reads == nullptr) { return iNode; }
+                const auto& ids = reads[iNode].loads;
+                if (loadId == Detail::LoadId{}
+                        ? ids.front() == Detail::LoadId{}
+                        : std::find(ids.begin(), ids.end(), loadId) != ids.end()) {
+                    return iNode;
+                }
+            }
             iNode = meta->next.load(Order);
         }
         return kInvalid;
     }
 
-    size_t Lookup(CtrlLayout& layout, size_t iBucket, const Detail::BlockId& blockId, size_t offset)
+    size_t Lookup(CtrlLayout& layout, size_t iBucket, const Detail::BlockId& blockId, size_t offset,
+                  const Detail::LoadId& loadId = {})
     {
-        return LookupT<std::memory_order_relaxed>(layout, iBucket, blockId, offset);
+        return LookupT<std::memory_order_relaxed>(layout, iBucket, blockId, offset, loadId);
     }
 
     size_t LookupOptimistic(CtrlLayout& layout, size_t iBucket, const Detail::BlockId& blockId,
                             size_t offset)
     {
+        // Backend-only associations are read with the bucket lock held.
+        if (layout.BackendLoadSlots() != nullptr) { return kInvalid; }
         return LookupT<std::memory_order_acquire>(layout, iBucket, blockId, offset);
     }
 
     size_t Alloc(CtrlLayout& layout, const Detail::BlockId& blockId, size_t offset, size_t iBucket,
-                 bool allowReserved, size_t attempts, size_t initialReference)
+                 bool allowReserved, size_t attempts, size_t initialReference,
+                 const Detail::LoadId& loadId = {})
     {
         for (size_t scan = 0; scan < attempts; ++scan) {
             auto iNode = FetchNode(layout, allowReserved);
@@ -529,6 +580,10 @@ private:
                 meta->state.store(State::Loading, std::memory_order_relaxed);
             }
             meta->accessed.store(1, std::memory_order_relaxed);
+            if (auto* reads = layout.BackendLoadSlots()) {
+                reads[iNode].loads = {loadId};
+                reads[iNode].submitted.store(false, std::memory_order_relaxed);
+            }
             meta->reference.store(initialReference, std::memory_order_release);
             return iNode;
         }
@@ -587,6 +642,11 @@ private:
     State GetState(size_t slotIdx) const
     {
         return ctrl_.Layout().SlotMetaArr()[slotIdx].state.load(std::memory_order_acquire);
+    }
+
+    void MarkBackendReadSubmitted(size_t slotIdx)
+    {
+        ctrl_.Layout().BackendLoadSlots()[slotIdx].submitted.store(true, std::memory_order_release);
     }
 
     void MarkReady(size_t slotIdx)

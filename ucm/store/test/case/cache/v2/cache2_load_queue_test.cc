@@ -110,6 +110,7 @@ public:
             buf_->SetSlotStateByIdx(slotIdx_, SlotState::Ready);
             buf_->markedReady_.fetch_add(1, std::memory_order_relaxed);
         }
+        void MarkBackendReadSubmitted() {}
         void MarkFailed()
         {
             if (!owner_) { return; }
@@ -129,12 +130,14 @@ public:
         bool allowReserved;
         size_t preferredRank;
         std::optional<std::chrono::milliseconds> timeout;
+        UC::Detail::LoadId loadId;
     };
     struct PreallocCall {
         UC::Detail::BlockId block;
         size_t offset;
         bool allowReserved;
         size_t preferredRank;
+        UC::Detail::LoadId loadId;
     };
 
     FakeBuffer()
@@ -147,28 +150,29 @@ public:
     UC::Expected<Handle> Get(const UC::Detail::BlockId& blockId, size_t offset,
                              bool allowReserved = false,
                              size_t preferredRank = UC::Cache2::kInvalid,
-                             std::optional<std::chrono::milliseconds> timeout = std::nullopt, bool reload = false)
+                             std::optional<std::chrono::milliseconds> timeout = std::nullopt,
+                             const UC::Detail::LoadId& loadId = {})
     {
-        getCalls_.push_back(GetCall{blockId, offset, allowReserved, preferredRank, timeout});
+        getCalls_.push_back(
+            GetCall{blockId, offset, allowReserved, preferredRank, timeout, loadId});
         if (onGet) {
             auto s = onGet(getCalls_.back());
             if (s.Failure()) { return s; }
         }
         const auto key = std::make_pair(blockId, offset);
-        auto it = slots_.find(key);
-        if (it != slots_.end()) {
-            const bool owner = reload && SlotStateOf(it->second) == SlotState::Ready;
-            if (owner) { SetSlotStateByIdx(it->second, SlotState::Loading); }
-            return Handle{this, it->second, owner, HostAccessibleOf(key)};
-        }
+        const auto lookupKey = std::make_tuple(blockId, offset, loadId);
+        auto it = slots_.find(lookupKey);
+        if (it != slots_.end()) { return Handle{this, it->second, false, HostAccessibleOf(key)}; }
         const auto slotIdx = nextSlotIdx_++;
-        slots_.emplace(key, slotIdx);
+        slots_.emplace(lookupKey, slotIdx);
         return Handle{this, slotIdx, true, HostAccessibleOf(key)};
     }
     void Prealloc(const UC::Detail::BlockId& blockId, size_t offset, bool allowReserved = false,
-                  size_t preferredRank = UC::Cache2::kInvalid)
+                  size_t preferredRank = UC::Cache2::kInvalid,
+                  const UC::Detail::LoadId& loadId = {})
     {
-        preallocCalls_.push_back(PreallocCall{blockId, offset, allowReserved, preferredRank});
+        preallocCalls_.push_back(
+            PreallocCall{blockId, offset, allowReserved, preferredRank, loadId});
     }
     void SetHostAccessible(bool accessible) { defaultHostAccessible_ = accessible; }
     void SetHostAccessible(const UC::Detail::BlockId& block, bool accessible, size_t offset = 0)
@@ -179,7 +183,7 @@ public:
                        size_t offset = 0, size_t segment = 0)
     {
         const auto slotIdx = nextSlotIdx_++;
-        slots_.emplace(std::make_pair(block, offset), slotIdx);
+        slots_.emplace(std::make_tuple(block, offset, UC::Detail::LoadId{}), slotIdx);
         slotStates_[slotIdx].store(state, std::memory_order_relaxed);
         slotSegments_[slotIdx] = segment;
         return slotIdx;
@@ -208,7 +212,7 @@ private:
         auto it = hostAccessibleOverrides_.find(key);
         return it != hostAccessibleOverrides_.end() ? it->second : defaultHostAccessible_;
     }
-    std::map<std::pair<UC::Detail::BlockId, size_t>, size_t> slots_{};
+    std::map<std::tuple<UC::Detail::BlockId, size_t, UC::Detail::LoadId>, size_t> slots_{};
     std::map<std::pair<UC::Detail::BlockId, size_t>, bool> hostAccessibleOverrides_{};
     bool defaultHostAccessible_{true};
     std::array<std::atomic<SlotState>, 64> slotStates_{};
@@ -507,6 +511,7 @@ TEST_F(UCCache2LoadQueueTest, BackendOnlyReloadsReadyDataOnRepeatedLoads)
 {
     auto config = config_;
     config.loadBackendOnly = true;
+    config.blockSize = 2 * config.shardSize;
     TestedQueue queue;
     ASSERT_TRUE(queue.Setup(config, &failureSet_, &buffer_).Success());
     const auto block = TypesHelper::MakeBlockIdRandomly();
@@ -516,7 +521,9 @@ TEST_F(UCCache2LoadQueueTest, BackendOnlyReloadsReadyDataOnRepeatedLoads)
     for (size_t i = 0; i < 2; ++i) {
         auto desc = MakeDesc(block);
         desc.distributeBackendLoad = true;
-        auto task = std::make_shared<Task>(Task::Type::LOAD, std::move(desc));
+        auto loadId = UC::Detail::LoadId{};
+        loadId[0] = static_cast<std::byte>(i + 1);
+        auto task = std::make_shared<Task>(Task::Type::LOAD, std::move(desc), loadId);
         auto waiter = std::make_shared<UC::Latch>();
         queue.Submit(task, waiter);
         ASSERT_TRUE(waiter->WaitFor(kWaitMs));
@@ -525,9 +532,13 @@ TEST_F(UCCache2LoadQueueTest, BackendOnlyReloadsReadyDataOnRepeatedLoads)
     }
     queue.Close();
     EXPECT_EQ(buffer_.MarkedReady(), 2);
-    EXPECT_TRUE(buffer_.PreallocCalls().empty());
-    for (const auto& call : buffer_.GetCalls()) {
-        EXPECT_EQ(call.preferredRank, UC::Cache2::kInvalid);
+    ASSERT_EQ(buffer_.PreallocCalls().size(), 2);
+    ASSERT_EQ(buffer_.GetCalls().size(), 2);
+    for (size_t i = 0; i < 2; ++i) {
+        EXPECT_EQ(buffer_.GetCalls()[i].preferredRank, 0);
+        EXPECT_EQ(buffer_.GetCalls()[i].loadId[0], static_cast<std::byte>(i + 1));
+        EXPECT_EQ(buffer_.PreallocCalls()[i].preferredRank, 0);
+        EXPECT_EQ(buffer_.PreallocCalls()[i].loadId, buffer_.GetCalls()[i].loadId);
     }
     const auto counters = std::get<0>(UC::Metrics::GetAllStatsAndClear());
     EXPECT_EQ(counters.at("cache_load_backend_shards_total"), 2);
@@ -1142,8 +1153,8 @@ TEST_F(UCCache2LoadQueueTest, DdrLoadHostInaccessibleHitFails)
     ASSERT_TRUE(waiter->WaitFor(kWaitMs));
     EXPECT_TRUE(failureSet_.Contains(task->id));
     EXPECT_EQ(task->FailureStatus(), UC::Status::Error());
-    EXPECT_TRUE(std::all_of(caller.begin(), caller.end(),
-                            [](std::byte b) { return b == std::byte{0}; }));
+    EXPECT_TRUE(
+        std::all_of(caller.begin(), caller.end(), [](std::byte b) { return b == std::byte{0}; }));
     EXPECT_EQ(buffer_.MarkedFailed(), 0);
     EXPECT_TRUE(FakeStream::d2dScatters.empty());
 }

@@ -196,7 +196,24 @@ private:
             }
         }
         std::vector<size_t> indexes(nShard);
-        const bool distribute = task->desc.distributeBackendLoad && !loadBackendOnly_;
+        const bool distribute = task->desc.distributeBackendLoad;
+        auto loadId = Detail::LoadId{};
+        if (loadBackendOnly_) {
+            loadId = task->loadId;
+            if (loadId == Detail::LoadId{}) {
+                if (distribute && localRankSize_ > 1) {
+                    RecordFailedShards(nShard);
+                    AbortDispatchedTask(
+                        task, waiter, 0,
+                        Status::InvalidParam("distributed backend-only load needs a load ID"));
+                    return;
+                }
+                // Native calls without a scheduler use a rank-local ID. Bytes 6–7 are zero,
+                // so these IDs cannot collide with the connector's UUIDv4 IDs.
+                std::memcpy(loadId.data(), &deviceId_, sizeof(deviceId_));
+                std::memcpy(loadId.data() + 8, &task->id, sizeof(task->id));
+            }
+        }
         if (distribute) {
             indexes = RearrangeIndex(nShard, deviceId_, localRankSize_);
         } else {
@@ -209,11 +226,9 @@ private:
             auto& shard = task->desc[originalIndex];
             const auto remaining = RemainingTimeout(waiter);
             ShardTask shardTask;
+            const auto preferredRank = distribute ? originalIndex % localRankSize_ : kInvalid;
             auto handleRes =
-                distribute
-                    ? buffer_->Get(shard.owner, shard.index, true, originalIndex % localRankSize_,
-                                   remaining)
-                    : buffer_->Get(shard.owner, shard.index, true, kInvalid, remaining, loadBackendOnly_);
+                buffer_->Get(shard.owner, shard.index, true, preferredRank, remaining, loadId);
             if (!handleRes) [[unlikely]] {
                 UC_ERROR(
                     "Failed({}) to acquire cache buffer slot for load task({}) shard({}, "
@@ -225,9 +240,10 @@ private:
                 return;
             }
             auto handle = std::move(handleRes).Value();
-            shardTask.fromCache = handle.GetState() == SlotState::Ready;
-            if (!shardTask.fromCache) { ++waitShardCount; }
-            if (handle.Owner() && !shardTask.fromCache) {
+            const bool ready = handle.GetState() == SlotState::Ready;
+            shardTask.fromCache = ready && !loadBackendOnly_;
+            if (!ready) { ++waitShardCount; }
+            if (handle.Owner() && !ready) {
                 auto res = SubmitBackendLoad(task, shard, handle);
                 if (!res) [[unlikely]] {
                     handle.MarkFailed();
@@ -236,6 +252,7 @@ private:
                     AbortDispatchedTask(task, waiter, i, res.Error());
                     return;
                 }
+                if (loadBackendOnly_) { handle.MarkBackendReadSubmitted(); }
                 shardTask.backendTaskHandle = res.Value();
                 ++backendSubmitCount;
             }
@@ -254,7 +271,10 @@ private:
         Metrics::UpdateStats(NAME_TO_METRIC_ID("cache_load_backend_shards_total"),
                              static_cast<double>(backendSubmitCount));
         RecordLoadSourceShards(nShard, waitShardCount);
-        if (!loadBackendOnly_) { PreallocNextShards(task, indexes); }
+        // Layerwise preallocation needs an ID that the next native task also carries.
+        if (!loadBackendOnly_ || task->loadId != Detail::LoadId{}) {
+            PreallocNextShards(task, indexes, loadId);
+        }
     }
     Expected<Detail::TaskHandle> SubmitBackendLoad(const TaskPtr& task, const Detail::Shard& shard,
                                                    Handle& handle)
@@ -277,17 +297,16 @@ private:
         }
         return res;
     }
-    void PreallocNextShards(const TaskPtr& task, const std::vector<size_t>& indexes)
+    void PreallocNextShards(const TaskPtr& task, const std::vector<size_t>& indexes,
+                            const Detail::LoadId& loadId)
     {
         const auto startTp = NowTime::Now();
         for (const auto i : indexes) {
             auto& shard = task->desc[i];
             if (shard.index + 1 != nShardPerBlock_) {
-                if (task->desc.distributeBackendLoad) {
-                    buffer_->Prealloc(shard.owner, shard.index + 1, true, i % localRankSize_);
-                } else {
-                    buffer_->Prealloc(shard.owner, shard.index + 1, true);
-                }
+                const auto preferredRank =
+                    task->desc.distributeBackendLoad ? i % localRankSize_ : kInvalid;
+                buffer_->Prealloc(shard.owner, shard.index + 1, true, preferredRank, loadId);
             }
         }
         Metrics::UpdateStats(NAME_TO_METRIC_ID("cache_load_prealloc_duration_ms"),

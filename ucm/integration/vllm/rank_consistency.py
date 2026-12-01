@@ -103,6 +103,7 @@ class RankConsistencyManager:
         self._missing_reqs: set[str] = set()
         self._missing_blocks: set[bytes] = set()
         self._dump_succeeded_blocks: set[bytes] = set()
+        self.backend_load_ids: dict[str, bytes] = {}
         self._load_task_contexts: dict[
             int, tuple[UcmKVStoreBaseV1, dict[str, list[bytes]]]
         ] = {}
@@ -173,6 +174,10 @@ class RankConsistencyManager:
         load_options: dict[str, Any] = {}
         if getattr(store, "supports_distributed_backend_load", False):
             load_options["distribute_backend_load"] = distribute_backend_load
+        if self.backend_load_ids and getattr(store, "supports_backend_load_id", False):
+            load_id = self.backend_load_ids.get(next(iter(block_ids_by_request), ""))
+            if load_id is not None:
+                load_options["load_id"] = load_id
         if event_handle:
             load_options["prerequisite_handle"] = event_handle
         try:

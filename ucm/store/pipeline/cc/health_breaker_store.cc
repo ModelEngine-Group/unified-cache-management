@@ -153,8 +153,7 @@ Status HealthBreakerStore::CheckHealth()
 
 Expected<Detail::TaskHandle> HealthBreakerStore::Load(Detail::TaskDesc task)
 {
-    if (!Enabled()) { return Status::StoreUnhealthy(storeId_); }
-    return store_->Load(std::move(task));
+    return SubmitLoad([&](StoreV1* store) { return store->Load(std::move(task)); });
 }
 
 Expected<Detail::TaskHandle> HealthBreakerStore::LoadOnToken(

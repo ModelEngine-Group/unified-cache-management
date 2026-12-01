@@ -762,6 +762,7 @@ class FAWARequestDispatchMeta:
     dump_hash_end: int = 0
     dump_vllm_block_ids: tuple[list[int], ...] = field(default_factory=tuple)
     load_async: bool = field(default=False, kw_only=True)
+    load_id: bytes | None = field(default=None, init=False)
 
 
 @dataclass
@@ -2306,6 +2307,10 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             for request_id, dispatch in requests_dispatch_meta.items()
             if dispatch.dump_keys
         )
+        if getattr(self, "cache_load_backend_only", False):
+            self._assign_backend_load_ids(
+                plan for plan in requests_dispatch_meta.values() if plan.load_keys
+            )
         return UCMFAWAConnectorMetadata(requests_dispatch_meta, preempted_req_ids)
 
     def _submit_load_task(
