@@ -892,14 +892,19 @@ private:
         if (config.transProviderType == kv::TransProviderType::UNSUPPORTED) {
             return Status::Unsupported();
         }
-        // The provider refuses to guess a GID table entry, so a cpu backend
-        // without the index would only fail on the first connection attempt.
-        if ((config.transProviderType == kv::TransProviderType::CPU ||
-             config.transProviderType == kv::TransProviderType::CPU_ROCE) &&
-            config.roceAttrs.find("roce_gid_index") == config.roceAttrs.end()) {
-            return Status::InvalidParam(
-                "asu_roce_gid_index is required when asu_trans_provider_backend is cpu (the "
-                "provider does not choose a GID automatically)");
+        // The store configuration keeps an explicit GID entry for the cpu
+        // backends.  The short documentation alias reaches roceAttrs under its
+        // own name, so both spellings have to satisfy the check.
+        if (config.transProviderType == kv::TransProviderType::CPU ||
+            config.transProviderType == kv::TransProviderType::CPU_ROCE) {
+            const bool hasGid = config.roceAttrs.find("roce_gid_index") != config.roceAttrs.end() ||
+                                config.roceAttrs.find("gid_index") != config.roceAttrs.end();
+            if (!hasGid) {
+                return Status::InvalidParam(
+                    "asu_roce_gid_index (or asu_gid_index) is required when "
+                    "asu_trans_provider_backend is cpu/cpu_roce (the provider does not choose a "
+                    "GID automatically)");
+            }
         }
         if (config.transProviderType == kv::TransProviderType::AICPU && config.configPath.empty()) {
             const auto& protocol = config.aicpuHcommProtocol;
