@@ -363,7 +363,7 @@ TEST_F(UCPosixStoreTest, CheckHealthWithoutDirectIoOnTemporaryFilesystem)
 TEST_F(UCPosixStoreTest, CheckHealthReportsAvailableBackends)
 {
     using namespace UC::PosixStore;
-    const auto sharedRoot = std::filesystem::path{Path()} / "shared";
+    const auto sharedRoot = std::filesystem::absolute(std::filesystem::path{Path()} / "shared");
     const auto mount0 = std::filesystem::path{Path()} / "mount0";
     const auto mount1 = std::filesystem::path{Path()} / "mount1";
     std::filesystem::create_directories(sharedRoot);

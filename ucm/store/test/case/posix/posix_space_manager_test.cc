@@ -234,7 +234,7 @@ TEST_F(UCPosixSpaceManagerTest, RejectsBackendsOnDifferentDirectoriesAndKeepsPro
 TEST_F(UCPosixSpaceManagerTest, AllowsBackendsSharingSameDirectoryAndRemovesProbeFile)
 {
     using namespace UC::PosixStore;
-    const auto shared = std::filesystem::path{Path()} / "shared";
+    const auto shared = std::filesystem::absolute(std::filesystem::path{Path()} / "shared");
     const auto mount0 = std::filesystem::path{Path()} / "mount0";
     const auto mount1 = std::filesystem::path{Path()} / "mount1";
     std::filesystem::create_directories(shared);
