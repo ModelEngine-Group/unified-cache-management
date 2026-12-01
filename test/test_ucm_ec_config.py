@@ -17,6 +17,7 @@ import uuid
 import weakref
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock, call, patch
 
 import numpy as np
@@ -26,6 +27,12 @@ from vllm.multimodal.inputs import PlaceholderRange
 from vllm.v1.core.encoder_cache_manager import EncoderCacheManager
 
 from ucm.integration.vllm import ucm_ec_connector as ec
+from ucm.integration.vllm.ec import common as ec_common
+from ucm.integration.vllm.ec import scheduler as ec_scheduler
+from ucm.integration.vllm.ec import store_adapter as ec_store
+from ucm.integration.vllm.ec import worker as ec_worker
+from ucm.integration.vllm.request_hasher import RequestHasher
+from ucm.store.ucmstore_v1 import UcmKVStoreBaseV1
 from ucm.utils import Config
 
 
@@ -71,14 +78,18 @@ class ECConfigTest(unittest.TestCase):
 
     def create_store(self, role=ec.ECConnectorRole.SCHEDULER):
         with (
-            patch.object(ec.UcmConnectorFactoryV1, "create_connector") as factory,
+            patch.object(ec_store.UcmConnectorFactoryV1, "create_connector") as factory,
             patch.object(
-                ec,
+                ec_store,
                 "create_device",
                 return_value=SimpleNamespace(get_numa_node=lambda _: 0),
             ),
-            patch.object(ec, "_scheduler_read_unique_id", return_value="uid-scheduler"),
-            patch.object(ec, "_worker_generate_unique_id", return_value="uid-worker"),
+            patch.object(
+                ec_store, "_scheduler_read_unique_id", return_value="uid-scheduler"
+            ),
+            patch.object(
+                ec_store, "_worker_generate_unique_id", return_value="uid-worker"
+            ),
         ):
             result = ec.create_ucm_ec_store(
                 vllm_config=self.vllm_config,
@@ -217,7 +228,7 @@ class ECConfigTest(unittest.TestCase):
         explicit = self.hash_connector(
             encoder_config={"enable_epd_disaggregate": False}
         )
-        self.assertFalse(explicit.enable_epd_disaggregate)
+        self.assertFalse(explicit.config.enable_epd_disaggregate)
         self.assertEqual(self.chunk_keys(implicit), self.chunk_keys(explicit))
 
     def test_epd_options_validate_types_before_opening_store(self):
@@ -234,7 +245,7 @@ class ECConfigTest(unittest.TestCase):
                 with (
                     self.subTest(name=name, value=value),
                     patch.object(Config, "load_ec_config", return_value=config),
-                    patch.object(ec, "create_ucm_ec_store") as create_store,
+                    patch.object(ec_store, "create_ucm_ec_store") as create_store,
                     self.assertRaisesRegex(ValueError, name),
                 ):
                     ec.UCMECConnector(self.vllm_config, ec.ECConnectorRole.SCHEDULER)
@@ -246,16 +257,17 @@ class ECConfigTest(unittest.TestCase):
                     "epd_timeout_ms": 50,
                 }
             )
-            self.assertEqual(connector.enable_epd_disaggregate, enabled)
-            self.assertEqual(connector.epd_timeout_ms, 50)
+            self.assertEqual(connector.config.enable_epd_disaggregate, enabled)
+            self.assertEqual(connector.config.epd_timeout_ms, 50)
 
     def test_pruning_is_rejected_without_an_enable_switch(self):
         self.vllm_config.model_config.multimodal_config = SimpleNamespace(
             is_multimodal_pruning_enabled=lambda: True,
         )
+        self.vllm_config.ec_transfer_config.is_ec_producer = False
+        self.vllm_config.ec_transfer_config.is_ec_consumer = True
         with (
-            patch.object(ec.ECConnectorBase, "__init__", return_value=None),
-            patch.object(ec, "create_ucm_ec_store") as create_store,
+            patch.object(ec_store, "create_ucm_ec_store") as create_store,
             self.assertRaises(ec.EncoderCacheLayoutError),
         ):
             ec.UCMECConnector(self.vllm_config, ec.ECConnectorRole.SCHEDULER)
@@ -274,7 +286,7 @@ class ECConfigTest(unittest.TestCase):
                         producer=producer, consumer=consumer, pipeline=pipeline
                     ),
                     patch.object(Config, "load_ec_config", return_value=self.config),
-                    patch.object(ec, "create_ucm_ec_store") as create_store,
+                    patch.object(ec_store, "create_ucm_ec_store") as create_store,
                 ):
                     connector = ec.UCMECConnector(
                         self.vllm_config, ec.ECConnectorRole.SCHEDULER
@@ -319,7 +331,9 @@ class ECConfigTest(unittest.TestCase):
             ["ucm:ec:v2", "shared", []],
         )
 
-    def hash_connector(self, config=None, encoder_config=None):
+    def hash_connector(
+        self, config=None, encoder_config=None, role=ec.ECConnectorRole.SCHEDULER
+    ):
         config = copy.deepcopy(self.vllm_config if config is None else config)
         config.ec_transfer_config.is_ec_producer = True
         config.ec_transfer_config.is_ec_consumer = True
@@ -330,17 +344,20 @@ class ECConfigTest(unittest.TestCase):
             ec_config["encoder_cache_config"].update(encoder_config)
         with (
             patch.object(Config, "load_ec_config", return_value=ec_config),
-            patch.object(ec, "create_ucm_ec_store", return_value=Mock()),
+            patch.object(ec_store, "create_ucm_ec_store", return_value=Mock()),
+            patch.object(ec_store, "get_current_device_id", return_value=0),
+            patch.object(
+                ec_store,
+                "get_ucm_worker_torch_device",
+                return_value=torch.device("cpu"),
+            ),
+            patch.object(ec_store, "create_device", return_value=Mock()),
+            patch.object(ec, "_is_ec_save_rank", return_value=True),
         ):
-            return ec.UCMECConnector(config, ec.ECConnectorRole.SCHEDULER)
+            return ec.UCMECConnector(config, role)
 
     def chunk_keys(self, connector, identifier="image", num_embeds=7):
-        return ec.make_chunk_ids(
-            identifier=identifier,
-            num_embeds=num_embeds,
-            layout=connector.layout,
-            hasher=connector._block_hasher,
-        )
+        return connector._store.make_item_key(identifier, num_embeds).chunk_ids
 
     def test_producer_requires_queued_event_waits_before_opening_store(self):
         for name, pipeline, supported in (
@@ -366,7 +383,9 @@ class ECConfigTest(unittest.TestCase):
                         patch.object(
                             Config, "load_ec_config", return_value=self.config
                         ),
-                        patch.object(ec, "create_ucm_ec_store") as create_store,
+                        patch.object(
+                            ec_store, "create_ucm_ec_store"
+                        ) as create_store,
                     ):
                         if producer and not supported:
                             with self.assertRaisesRegex(
@@ -398,7 +417,8 @@ class ECConfigTest(unittest.TestCase):
                         overrides["chunk_size"] = 4
                     other = self.hash_connector(config, overrides)
                     self.assertEqual(
-                        base._block_hasher.meta_bytes, other._block_hasher.meta_bytes
+                        base._store._hasher.meta_bytes,
+                        other._store._hasher.meta_bytes,
                     )
                     self.assertNotEqual(self.chunk_keys(base), self.chunk_keys(other))
 
@@ -467,14 +487,11 @@ class ECConfigTest(unittest.TestCase):
         )
 
     def test_scheduler_keys_match_saved_chunks_and_load_round_trip(self):
-        scheduler = self.hash_connector()
+        scheduler = self.hash_connector(role=ec.ECConnectorRole.SCHEDULER)
         scheduler.ensure_cache_available(FakeRequest("request", ("image", 7)), 0)
-        state = scheduler.identifier_to_blocks["image"]
-        worker = self.hash_connector()
-        worker.is_save_rank = True
-        worker.device = torch.device("cpu")
-        worker._save_device = Mock()
-        worker._save_device.get_event_handle.return_value = 11
+        entry = scheduler._scheduler._active_items["image"]
+        worker = self.hash_connector(role=ec.ECConnectorRole.WORKER)
+        worker._store._transfer_device.get_event_handle.return_value = 11
         stored = {}
 
         def dump(block_ids, shard_indices, addresses, **kwargs):
@@ -482,12 +499,12 @@ class ECConfigTest(unittest.TestCase):
                 stored[block_id] = cpu_chunk(address, worker.layout).clone()
             return Mock()
 
-        worker.store.dump_data.side_effect = dump
+        worker._store._store.dump_data.side_effect = dump
         tensor = torch.ones((7, worker.layout.width), dtype=worker.layout.dtype)
         worker.save_caches({"image": tensor}, "image")
         worker.get_finished(set())
-        ids, _, _ = worker.store.dump_data.call_args.args
-        self.assertEqual(ids, list(state.chunk_ids))
+        ids, _, _ = worker._store._store.dump_data.call_args.args
+        self.assertEqual(ids, list(entry.key.chunk_ids))
 
         def load(block_ids, shard_indices, destinations, prerequisite_handle=0):
             self.assertEqual(prerequisite_handle, 11)
@@ -496,9 +513,11 @@ class ECConfigTest(unittest.TestCase):
                 cpu_chunk(address, worker.layout).copy_(stored[block_id])
             return Mock()
 
-        worker.store.load_data.side_effect = load
-        worker._connector_metadata = ec.UCMECConnectorMetadata(
-            loads={"image": ec.ECLoadSpec(7, state.chunk_ids)}
+        worker._store._store.load_data.side_effect = load
+        worker.bind_connector_metadata(
+            ec.UCMECConnectorMetadata(
+                loads={"image": ec.ECLoadSpec(7, entry.key.chunk_ids)}
+            )
         )
         cache = {}
         worker.start_load_caches(cache)
@@ -530,14 +549,14 @@ class ECConfigTest(unittest.TestCase):
         self.assertEqual(config["cache_buffer_capacity_gb"], 32)
 
     def test_gdr_is_disabled_and_warns_only_when_configured(self):
-        with patch.object(ec.logger, "warning") as warning:
+        with patch.object(ec_store.logger, "warning") as warning:
             self.assertFalse(self.create_store()["use_gdr"])
             warning.assert_not_called()
         for value in (True, False):
             self.config["ucm_connector_config"]["use_gdr"] = value
             with (
                 self.subTest(value=value),
-                patch.object(ec.logger, "warning") as warning,
+                patch.object(ec_store.logger, "warning") as warning,
             ):
                 self.assertFalse(self.create_store()["use_gdr"])
                 warning.assert_called_once()
@@ -574,17 +593,23 @@ class ECConfigTest(unittest.TestCase):
             if explicit_id is not None:
                 ec_config["encoder_cache_config"]["store_unique_id"] = explicit_id
             with (
-                patch.object(ec.UcmConnectorFactoryV1, "create_connector") as factory,
                 patch.object(
-                    ec,
+                    ec_store.UcmConnectorFactoryV1, "create_connector"
+                ) as factory,
+                patch.object(
+                    ec_store,
                     "create_device",
                     return_value=SimpleNamespace(get_numa_node=lambda _: 0),
                 ),
                 patch.object(
-                    ec, "_scheduler_read_unique_id", return_value="uid-scheduler"
+                    ec_store,
+                    "_scheduler_read_unique_id",
+                    return_value="uid-scheduler",
                 ) as scheduler_uid,
                 patch.object(
-                    ec, "_worker_generate_unique_id", return_value="uid-worker"
+                    ec_store,
+                    "_worker_generate_unique_id",
+                    return_value="uid-worker",
                 ) as worker_uid,
             ):
                 config = ec.create_ucm_ec_store(
@@ -642,37 +667,156 @@ class FakeRequest:
         return self.mm_features[index].rows
 
 
+def _make_test_config(
+    *,
+    layout: ec.EncoderCacheLayout | None = None,
+    enable_epd: bool = False,
+    epd_timeout_ms: int = 1000,
+    enable_event_sync: bool = True,
+) -> ec.UCMECConfig:
+    resolved_layout = layout or ec.EncoderCacheLayout(
+        width=2, dtype=torch.float32, rows_per_chunk=3, chunk_bytes=24
+    )
+    return ec.UCMECConfig(
+        raw_ec_config={
+            "ucm_connector_name": "UcmPipelineStore",
+            "ucm_connector_config": {"store_pipeline": "Cache|Posix"},
+            "encoder_cache_config": {
+                "chunk_size": resolved_layout.rows_per_chunk,
+                "enable_epd_disaggregate": enable_epd,
+                "epd_timeout_ms": epd_timeout_ms,
+                "enable_event_sync": enable_event_sync,
+            },
+        },
+        store_connector_name="UcmPipelineStore",
+        store_connector_config={"store_pipeline": "Cache|Posix"},
+        layout=resolved_layout,
+        hash_meta="test",
+        enable_epd_disaggregate=enable_epd,
+        epd_timeout_ms=epd_timeout_ms,
+        enable_event_sync=enable_event_sync,
+    )
+
+
+def _make_worker_connector(
+    *,
+    config: ec.UCMECConfig | None = None,
+    store: Any = None,
+    transfer_device: Any = None,
+    is_producer: bool = False,
+    is_consumer: bool = True,
+    is_save_rank: bool = True,
+) -> ec.UCMECConnector:
+    cfg = config or _make_test_config()
+    vllm_config = SimpleNamespace(
+        ec_transfer_config=SimpleNamespace(
+            is_ec_producer=is_producer,
+            is_ec_consumer=is_consumer,
+        )
+    )
+    adapter = ec.UCMStoreV1Adapter(
+        cfg,
+        vllm_config,
+        ec.ECConnectorRole.WORKER,
+        store=store if store is not None else Mock(spec=UcmKVStoreBaseV1),
+        device=torch.device("cpu"),
+        transfer_device=transfer_device if transfer_device is not None else Mock(),
+    )
+    connector = ec.UCMECConnector.__new__(ec.UCMECConnector)
+    ec.ECConnectorBase.__init__(connector, vllm_config, ec.ECConnectorRole.WORKER)
+    connector.config = cfg
+    connector.layout = cfg.layout
+    connector._store = adapter
+    connector._scheduler = None
+    connector._worker = ec_worker.ECWorker(
+        cfg,
+        adapter,
+        is_producer=is_producer,
+        is_consumer=is_consumer,
+        is_save_rank=is_save_rank,
+    )
+    return connector
+
+
+def _make_scheduler_connector(
+    *,
+    config: ec.UCMECConfig | None = None,
+    store: Any = None,
+    resolver: Any = None,
+    is_producer: bool = False,
+    is_consumer: bool = True,
+) -> ec.UCMECConnector:
+    cfg = config or _make_test_config()
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(),
+        ec_transfer_config=SimpleNamespace(
+            is_ec_producer=is_producer,
+            is_ec_consumer=is_consumer,
+        ),
+    )
+    adapter = ec.UCMStoreV1Adapter(
+        cfg,
+        vllm_config,
+        ec.ECConnectorRole.SCHEDULER,
+        store=store if store is not None else Mock(),
+    )
+    connector = ec.UCMECConnector.__new__(ec.UCMECConnector)
+    ec.ECConnectorBase.__init__(connector, vllm_config, ec.ECConnectorRole.SCHEDULER)
+    connector.config = cfg
+    connector.layout = cfg.layout
+    connector._store = adapter
+    connector._worker = None
+    connector._scheduler = ec_scheduler.ECScheduler(
+        cfg,
+        vllm_config,
+        adapter,
+        is_producer=is_producer,
+        is_consumer=is_consumer,
+        resolver=resolver,
+    )
+    return connector
+
+
 class ECConnectorLoadTest(unittest.TestCase):
-    def setUp(self):
-        self.connector = ec.UCMECConnector.__new__(ec.UCMECConnector)
-        self.connector.enable_epd_disaggregate = False
-        self.connector._is_producer = False
-        self.connector.device = torch.device("cpu")
-        self.connector.enable_event_sync = True
-        self.connector._save_device = Mock()
+    def _build_connector(
+        self, *, enable_epd: bool = False, enable_event_sync: bool = True
+    ) -> None:
+        self.transfer_device = Mock()
         self.recorded_events = []
         self.load_events = {}
-        self.connector._save_device.get_event_handle.side_effect = self.record_event
+        self.transfer_device.get_event_handle.side_effect = self.record_event
         self.expected_event = 0
-        self.connector.layout = ec.EncoderCacheLayout(
-            width=2, dtype=torch.float32, rows_per_chunk=3, chunk_bytes=24
+        self.mock_store = Mock()
+        self.mock_store.load_data.side_effect = self.load
+        self.mock_store.wait.side_effect = self.wait
+        self.connector = _make_worker_connector(
+            config=_make_test_config(
+                enable_epd=enable_epd,
+                enable_event_sync=enable_event_sync,
+            ),
+            store=self.mock_store,
+            transfer_device=self.transfer_device,
+            is_producer=False,
+            is_consumer=True,
         )
-        self.connector._connector_metadata = ec.UCMECConnectorMetadata(
-            loads={
-                "A": ec.ECLoadSpec(num_embeds=4, chunk_ids=(b"A0", b"A1")),
-                "B": ec.ECLoadSpec(num_embeds=3, chunk_ids=(b"B0",)),
-                "C": ec.ECLoadSpec(num_embeds=2, chunk_ids=(b"C0",)),
-            }
+        self.connector.bind_connector_metadata(
+            ec.UCMECConnectorMetadata(
+                loads={
+                    "A": ec.ECLoadSpec(num_embeds=4, chunk_ids=(b"A0", b"A1")),
+                    "B": ec.ECLoadSpec(num_embeds=3, chunk_ids=(b"B0",)),
+                    "C": ec.ECLoadSpec(num_embeds=2, chunk_ids=(b"C0",)),
+                }
+            )
         )
+
+    def setUp(self):
         self.cache = {}
         self.events = []
         self.destinations = {}
         self.submit_failure = None
         self.wait_failures = set()
         self.failure = RuntimeError("injected Store failure")
-        self.connector.store = Mock()
-        self.connector.store.load_data.side_effect = self.load
-        self.connector.store.wait.side_effect = self.wait
+        self._build_connector()
 
     def record_event(self):
         handle = 71 + len(self.recorded_events)
@@ -706,7 +850,7 @@ class ECConnectorLoadTest(unittest.TestCase):
         if handle:
             self.assertNotIn(
                 unittest.mock.call(handle),
-                self.connector._save_device.destroy_event_handle.call_args_list,
+                self.transfer_device.destroy_event_handle.call_args_list,
             )
         if identifier in self.wait_failures:
             raise self.failure
@@ -714,7 +858,7 @@ class ECConnectorLoadTest(unittest.TestCase):
             cpu_chunk(address, self.connector.layout).fill_(ord(identifier) + index)
 
     def test_submits_batch_before_waiting_and_publishes_unpadded_tensors(self):
-        self.connector.enable_epd_disaggregate = True
+        self._build_connector(enable_epd=True)
         resident = torch.ones(1, 2)
         self.cache["B"] = resident
         self.connector.start_load_caches(self.cache)
@@ -727,6 +871,7 @@ class ECConnectorLoadTest(unittest.TestCase):
             self.cache["A"], torch.tensor([[65.0, 65.0]] * 3 + [[66.0, 66.0]])
         )
         torch.testing.assert_close(self.cache["C"], torch.full((2, 2), 67.0))
+        self.assertIsNone(self.connector.build_connector_worker_meta())
 
     def test_submission_errors_drain_earlier_tasks_and_preserve_original_error(self):
         for failure_kind in ("submit", "metadata", "allocation", "submit_and_wait"):
@@ -756,7 +901,7 @@ class ECConnectorLoadTest(unittest.TestCase):
                         raise MemoryError("injected allocation failure")
                     return allocate(shape, **kwargs)
 
-                with patch.object(ec.torch, "empty", side_effect=allocate_or_fail):
+                with patch.object(ec_store.torch, "empty", side_effect=allocate_or_fail):
                     with self.assertRaises(expected_type) as caught:
                         self.connector.start_load_caches(self.cache)
 
@@ -771,12 +916,18 @@ class ECConnectorLoadTest(unittest.TestCase):
                     [72, 71] if failure_kind in {"submit", "submit_and_wait"} else [71]
                 )
                 self.assertEqual(
-                    self.connector._save_device.destroy_event_handle.call_args_list,
+                    self.transfer_device.destroy_event_handle.call_args_list,
                     [unittest.mock.call(handle) for handle in expected_destroyed],
                 )
                 if expected_type is ec.UCMEncoderCacheError:
                     self.assertEqual(caught.exception.identifier, "B")
                     self.assertIs(caught.exception.__cause__, self.failure)
+                    worker_meta = self.connector.build_connector_worker_meta()
+                    self.assertIsNotNone(worker_meta)
+                    expected_failed = (
+                        {"A", "B"} if failure_kind == "submit_and_wait" else {"B"}
+                    )
+                    self.assertEqual(worker_meta.failed_load_ids, expected_failed)
 
     def test_wait_errors_drain_all_tasks_and_only_publish_successful_items(self):
         self.wait_failures = {"A", "B"}
@@ -791,9 +942,13 @@ class ECConnectorLoadTest(unittest.TestCase):
         self.assertEqual(set(self.cache), {"C"})
         torch.testing.assert_close(self.cache["C"], torch.full((2, 2), 67.0))
         self.assertEqual(
-            self.connector._save_device.destroy_event_handle.call_args_list,
+            self.transfer_device.destroy_event_handle.call_args_list,
             [unittest.mock.call(handle) for handle in (71, 72, 73)],
         )
+        worker_meta = self.connector.build_connector_worker_meta()
+        self.assertIsNotNone(worker_meta)
+        self.assertEqual(worker_meta.failed_load_ids, {"A", "B"})
+        self.assertIsNone(self.connector.build_connector_worker_meta())
 
     def test_each_allocation_records_and_submits_its_own_event(self):
         timeline = []
@@ -815,19 +970,19 @@ class ECConnectorLoadTest(unittest.TestCase):
             timeline.append("wait")
             return self.wait(task)
 
-        self.connector._save_device.get_event_handle.side_effect = record
-        self.connector._save_device.destroy_event_handle.side_effect = (
+        self.transfer_device.get_event_handle.side_effect = record
+        self.transfer_device.destroy_event_handle.side_effect = (
             lambda handle: timeline.append("destroy")
         )
-        self.connector.store.load_data.side_effect = submit
-        self.connector.store.wait.side_effect = wait
-        with patch.object(ec.torch, "empty", side_effect=allocate_and_record):
+        self.mock_store.load_data.side_effect = submit
+        self.mock_store.wait.side_effect = wait
+        with patch.object(ec_store.torch, "empty", side_effect=allocate_and_record):
             self.connector.start_load_caches(self.cache)
         self.assertEqual(
             timeline,
             ["allocate", "record", "submit"] * 3 + ["wait", "destroy"] * 3,
         )
-        self.connector._save_device.synchronize.assert_not_called()
+        self.transfer_device.synchronize.assert_not_called()
 
     def test_event_record_error_drains_prior_submissions(self):
         def record_or_fail():
@@ -835,47 +990,47 @@ class ECConnectorLoadTest(unittest.TestCase):
                 raise self.failure
             return self.record_event()
 
-        self.connector._save_device.get_event_handle.side_effect = record_or_fail
+        self.transfer_device.get_event_handle.side_effect = record_or_fail
         with self.assertRaises(RuntimeError) as caught:
             self.connector.start_load_caches(self.cache)
         self.assertIs(caught.exception, self.failure)
         self.assertEqual(self.events, [("load", "A"), ("wait", "A")])
-        self.connector._save_device.destroy_event_handle.assert_called_once_with(71)
+        self.transfer_device.destroy_event_handle.assert_called_once_with(71)
 
     def test_event_failure_or_disabled_mode_synchronizes_before_submission(self):
         for disabled in (False, True):
             with self.subTest(disabled=disabled):
                 self.setUp()
+                self._build_connector(enable_event_sync=not disabled)
                 self.expected_event = 0
-                self.connector.enable_event_sync = not disabled
-                self.connector._save_device.get_event_handle.side_effect = None
-                self.connector._save_device.get_event_handle.return_value = 0
+                self.transfer_device.get_event_handle.side_effect = None
+                self.transfer_device.get_event_handle.return_value = 0
                 submit = self.load
 
                 def load_after_sync(*args, **kwargs):
                     self.assertEqual(
-                        self.connector._save_device.synchronize.call_count,
+                        self.transfer_device.synchronize.call_count,
                         len(self.destinations) + 1,
                     )
                     return submit(*args, **kwargs)
 
-                self.connector.store.load_data.side_effect = load_after_sync
+                self.mock_store.load_data.side_effect = load_after_sync
                 self.connector.start_load_caches(self.cache)
-                self.connector._save_device.destroy_event_handle.assert_not_called()
+                self.transfer_device.destroy_event_handle.assert_not_called()
                 if disabled:
-                    self.connector._save_device.get_event_handle.assert_not_called()
+                    self.transfer_device.get_event_handle.assert_not_called()
 
     def test_resident_items_do_not_create_or_synchronize_event(self):
         self.cache.update({key: torch.ones(1, 2) for key in "ABC"})
         self.connector.start_load_caches(self.cache)
-        self.connector.store.load_data.assert_not_called()
-        self.connector._save_device.get_event_handle.assert_not_called()
-        self.connector._save_device.synchronize.assert_not_called()
-        self.connector._save_device.destroy_event_handle.assert_not_called()
+        self.mock_store.load_data.assert_not_called()
+        self.transfer_device.get_event_handle.assert_not_called()
+        self.transfer_device.synchronize.assert_not_called()
+        self.transfer_device.destroy_event_handle.assert_not_called()
 
     def test_load_debug_logs_item_and_step_summaries(self):
         self.cache["B"] = torch.ones(1, 2)
-        with self.assertLogs(ec.logger, level="DEBUG") as captured:
+        with self.assertLogs(ec_store.logger, level="DEBUG") as captured:
             self.connector.start_load_caches(self.cache)
 
         messages = [record.getMessage() for record in captured.records]
@@ -903,7 +1058,7 @@ class ECConnectorLoadTest(unittest.TestCase):
         self.cache["B"] = torch.ones(1, 2)
         self.wait_failures.add("A")
         with (
-            self.assertLogs(ec.logger, level="DEBUG") as captured,
+            self.assertLogs(ec_store.logger, level="DEBUG") as captured,
             self.assertRaises(ec.UCMEncoderCacheError),
         ):
             self.connector.start_load_caches(self.cache)
@@ -919,32 +1074,34 @@ class ECConnectorLoadTest(unittest.TestCase):
 
 
 class ECConnectorSaveTest(unittest.TestCase):
-    def setUp(self):
-        self.connector = ec.UCMECConnector.__new__(ec.UCMECConnector)
-        self.connector.enable_epd_disaggregate = False
-        self.connector.layout = ec.EncoderCacheLayout(
-            width=2, dtype=torch.float32, rows_per_chunk=3, chunk_bytes=24
+    def _build_connector(
+        self,
+        *,
+        enable_epd: bool = False,
+        is_producer: bool = True,
+        is_save_rank: bool = True,
+    ) -> None:
+        self.transfer_device = Mock()
+        self.transfer_device.get_event_handle.side_effect = [11, 12, 13]
+        self.mock_store = Mock(spec=UcmKVStoreBaseV1)
+        self.mock_store.dump_data.side_effect = self.dump
+        self.mock_store.wait.side_effect = self.wait
+        self.connector = _make_worker_connector(
+            config=_make_test_config(enable_epd=enable_epd),
+            store=self.mock_store,
+            transfer_device=self.transfer_device,
+            is_producer=is_producer,
+            is_consumer=False,
+            is_save_rank=is_save_rank,
         )
-        self.connector._is_producer = True
-        self.connector.is_save_rank = True
-        self.connector._pending_saves = []
-        self.connector._save_device = Mock()
-        self.connector._step_saved_ids = set()
-        self.connector._local_encoder_ids = set()
-        self.connector._save_device.get_event_handle.side_effect = [11, 12, 13]
-        self.connector._block_hasher = ec.RequestHasher(meta="test")
-        self.connector.pending_loads = {}
-        self.connector.step_verified_hits = set()
-        self.connector.req_to_state = {}
-        self.connector.identifier_to_blocks = {}
-        self.connector._connector_metadata = ec.UCMECConnectorMetadata()
-        self.connector.store = Mock(spec=ec.UcmKVStoreBaseV1)
+        self.connector.bind_connector_metadata(ec.UCMECConnectorMetadata())
+
+    def setUp(self):
         self.calls = []
         self.transfers = []
         self.completed = []
         self.wait_failures = set()
-        self.connector.store.dump_data.side_effect = self.dump
-        self.connector.store.wait.side_effect = self.wait
+        self._build_connector()
 
     def dump(self, ids, shards, addresses, prerequisite_handle=0):
         self.assertEqual(addresses.dtype, np.dtype(np.uint64))
@@ -962,7 +1119,7 @@ class ECConnectorSaveTest(unittest.TestCase):
         # Event and raw-pointer owners must survive through completion.
         self.assertNotIn(
             ((event,), {}),
-            self.connector._save_device.destroy_event_handle.call_args_list,
+            self.transfer_device.destroy_event_handle.call_args_list,
         )
         if task in self.wait_failures:
             raise RuntimeError("injected wait failure")
@@ -976,21 +1133,21 @@ class ECConnectorSaveTest(unittest.TestCase):
         )
 
     def test_epd_cached_and_new_outputs_share_step_dedup(self):
-        self.connector.enable_epd_disaggregate = True
+        self._build_connector(enable_epd=True)
         metadata = ec.UCMECConnectorMetadata(save_identifiers=("A", "B", "A"))
         self.connector.bind_connector_metadata(metadata)
         cache = {"A": torch.ones(4, 2), "unrelated": torch.ones(3, 2)}
         self.connector.start_save_caches(cache)
         self.assertEqual(self.calls, [("dump", 0)])
-        self.assertIs(self.connector._pending_saves[0].tensor, cache["A"])
+        self.assertIs(self.connector._worker._pending_saves[0].pinned_tensors[0], cache["A"])
 
         cache["B"] = torch.full((3, 2), 2.0)
         self.connector.save_caches(cache, "B")
         self.connector.save_caches(cache, "A")
         self.assertEqual(self.calls, [("dump", 0), ("dump", 1)])
-        self.assertEqual(self.connector._step_saved_ids, {"A", "B"})
+        self.assertEqual(self.connector._worker._step_saved_ids, {"A", "B"})
         self.connector.get_finished(set())
-        self.assertFalse(self.connector._step_saved_ids)
+        self.assertFalse(self.connector._worker._step_saved_ids)
         torch.testing.assert_close(self.completed[0][:4], cache["A"])
         torch.testing.assert_close(self.completed[1], cache["B"])
 
@@ -1003,20 +1160,23 @@ class ECConnectorSaveTest(unittest.TestCase):
         self.connector.get_finished(set())
 
     def test_epd_cached_save_submission_failure_can_retry(self):
-        self.connector.enable_epd_disaggregate = True
+        self._build_connector(enable_epd=True)
         self.connector.bind_connector_metadata(
             ec.UCMECConnectorMetadata(save_identifiers=("A",))
         )
         cache = {"A": torch.ones(4, 2)}
-        self.connector.store.dump_data.side_effect = RuntimeError("submit failed")
-        with patch.object(ec.logger, "exception") as logged:
+        self.mock_store.dump_data.side_effect = RuntimeError("submit failed")
+        with patch.object(ec_store.logger, "exception") as logged:
             self.connector.start_save_caches(cache)
         logged.assert_called_once()
-        self.assertNotIn("A", self.connector._step_saved_ids)
-        self.connector._save_device.destroy_event_handle.assert_called_once_with(11)
-        self.connector.store.dump_data.side_effect = self.dump
+        self.assertNotIn("A", self.connector._worker._step_saved_ids)
+        self.transfer_device.destroy_event_handle.assert_called_once_with(11)
+        worker_meta = self.connector.build_connector_worker_meta()
+        self.assertIsNotNone(worker_meta)
+        self.assertEqual(worker_meta.failed_save_ids, {"A"})
+        self.mock_store.dump_data.side_effect = self.dump
         self.connector.save_caches(cache, "A")
-        self.assertEqual(self.connector._step_saved_ids, {"A"})
+        self.assertEqual(self.connector._worker._step_saved_ids, {"A"})
         self.connector.get_finished(set())
 
     def test_cached_save_hook_respects_mode_role_rank_and_metadata(self):
@@ -1027,16 +1187,16 @@ class ECConnectorSaveTest(unittest.TestCase):
         ):
             with self.subTest(epd=epd, producer=producer, writer=writer):
                 self.setUp()
-                self.connector.enable_epd_disaggregate = epd
-                self.connector._is_producer = producer
-                self.connector.is_save_rank = writer
+                self._build_connector(
+                    enable_epd=epd, is_producer=producer, is_save_rank=writer
+                )
                 self.connector.bind_connector_metadata(
                     ec.UCMECConnectorMetadata(save_identifiers=("A",))
                 )
                 self.connector.start_save_caches({"A": torch.ones(3, 2)})
                 self.assertFalse(self.calls)
         self.setUp()
-        self.connector.enable_epd_disaggregate = True
+        self._build_connector(enable_epd=True, is_producer=True, is_save_rank=True)
         self.connector.bind_connector_metadata(object())
         with self.assertRaisesRegex(TypeError, "UCMECConnectorMetadata"):
             self.connector.start_save_caches({})
@@ -1048,7 +1208,7 @@ class ECConnectorSaveTest(unittest.TestCase):
         for index, tensor in enumerate(inputs):
             self.connector.save_caches({str(index): tensor}, str(index))
         self.assertEqual(self.calls, [("dump", i) for i in range(3)])
-        self.connector._save_device.destroy_event_handle.assert_not_called()
+        self.transfer_device.destroy_event_handle.assert_not_called()
         # Full chunks point directly into each input; only a tail is allocated.
         for tensor, (addresses, _) in zip(inputs, self.transfers):
             for index in range(tensor.shape[0] // 3):
@@ -1063,17 +1223,19 @@ class ECConnectorSaveTest(unittest.TestCase):
         for tensor, saved in zip(inputs, self.completed):
             torch.testing.assert_close(saved[: len(tensor)], tensor)
             self.assertEqual(torch.count_nonzero(saved[len(tensor) :]).item(), 0)
-        self.assertFalse(self.connector._pending_saves)
-        self.assertEqual(self.connector._save_device.destroy_event_handle.call_count, 3)
+        self.assertFalse(self.connector._worker._pending_saves)
+        self.assertEqual(self.transfer_device.destroy_event_handle.call_count, 3)
         self.connector.get_finished(set())
-        self.assertEqual(self.connector.store.wait.call_count, 3)
+        self.assertEqual(self.mock_store.wait.call_count, 3)
 
     def test_owners_survive_cache_eviction_and_are_released_after_wait(self):
         tensor = torch.ones(4, 2)
         reference = weakref.ref(tensor)
         cache = {"image": tensor}
         self.connector.save_caches(cache, "image")
-        tail_reference = weakref.ref(self.connector._pending_saves[0].tail)
+        tail_reference = weakref.ref(
+            self.connector._worker._pending_saves[0].pinned_tensors[1]
+        )
         cache.clear()
         del tensor
         self.assertIsNotNone(reference())
@@ -1091,14 +1253,17 @@ class ECConnectorSaveTest(unittest.TestCase):
         self.assertEqual(
             self.calls, [("dump", 0), ("dump", 1), ("wait", 0), ("wait", 1)]
         )
-        self.assertEqual(self.connector._save_device.destroy_event_handle.call_count, 2)
-        self.assertFalse(self.connector._pending_saves)
+        self.assertEqual(self.transfer_device.destroy_event_handle.call_count, 2)
+        self.assertFalse(self.connector._worker._pending_saves)
+        worker_meta = self.connector.build_connector_worker_meta()
+        self.assertIsNotNone(worker_meta)
+        self.assertEqual(worker_meta.failed_save_ids, {"A"})
 
     def test_submission_failure_releases_its_event_and_keeps_earlier_task(self):
         self.connector.save_caches({"A": torch.ones(3, 2)}, "A")
-        self.connector.store.dump_data.side_effect = RuntimeError("submission failed")
+        self.mock_store.dump_data.side_effect = RuntimeError("submission failed")
         self.connector.save_caches({"B": torch.ones(4, 2)}, "B")
-        self.connector._save_device.destroy_event_handle.assert_called_once_with(12)
+        self.transfer_device.destroy_event_handle.assert_called_once_with(12)
         self.connector.get_finished(set())
         self.assertEqual(self.calls, [("dump", 0), ("wait", 0)])
 
@@ -1107,7 +1272,9 @@ class ECConnectorSaveTest(unittest.TestCase):
         cache = {"A": tensor}
         self.connector.save_caches(cache, "A")
         tensor_reference = weakref.ref(tensor)
-        tail_reference = weakref.ref(self.connector._pending_saves[0].tail)
+        tail_reference = weakref.ref(
+            self.connector._worker._pending_saves[0].pinned_tensors[1]
+        )
         cache.clear()
         del tensor
 
@@ -1115,10 +1282,10 @@ class ECConnectorSaveTest(unittest.TestCase):
 
         self.assertIsNone(self.connector._connector_metadata)
         self.assertEqual(self.calls, [("dump", 0)])
-        self.assertEqual(len(self.connector._pending_saves), 1)
+        self.assertEqual(len(self.connector._worker._pending_saves), 1)
         self.assertIsNotNone(tensor_reference())
         self.assertIsNotNone(tail_reference())
-        self.connector._save_device.destroy_event_handle.assert_not_called()
+        self.transfer_device.destroy_event_handle.assert_not_called()
         self.connector.get_finished(set())
         self.assertEqual(self.calls, [("dump", 0), ("wait", 0)])
         self.assertIsNone(tensor_reference())
@@ -1129,13 +1296,11 @@ class ECConnectorSaveTest(unittest.TestCase):
             with self.subTest(wait_fails=wait_fails):
                 self.setUp()
                 self.connector.save_caches({"A": torch.ones(4, 2)}, "A")
-                store = self.connector.store
-                self.connector.pending_loads["A"] = Mock()
+                store = self.mock_store
                 if wait_fails:
                     self.wait_failures.add(0)
 
                 def wait(task):
-                    self.assertIn("A", self.connector.pending_loads)
                     self.assertIsNotNone(self.connector._connector_metadata)
                     self.wait(task)
 
@@ -1145,15 +1310,35 @@ class ECConnectorSaveTest(unittest.TestCase):
                 self.connector.shutdown()
                 self.assertEqual(self.calls, [("dump", 0), ("wait", 0), ("close", 0)])
                 self.assertIsNone(self.connector._connector_metadata)
-                self.assertFalse(self.connector.pending_loads)
-                self.assertFalse(self.connector._pending_saves)
-                self.assertIsNone(self.connector.store)
-                self.connector._save_device.destroy_event_handle.assert_called_once_with(
-                    11
-                )
+                self.assertFalse(self.connector._worker._pending_saves)
+                self.assertIsNone(self.connector._store._store)
+                self.transfer_device.destroy_event_handle.assert_called_once_with(11)
                 self.connector.shutdown()
                 store.wait.assert_called_once_with(0)
                 store.close.assert_called_once()
+
+    def test_worker_reset_drains_saves_and_clears_step_state(self):
+        self._build_connector(enable_epd=True)
+        self.connector.save_caches({"A": torch.ones(3, 2)}, "A")
+        self.assertEqual(self.connector._worker._step_saved_ids, {"A"})
+        self.connector.reset()
+        self.assertEqual(self.calls, [("dump", 0), ("wait", 0)])
+        self.assertFalse(self.connector._worker._pending_saves)
+        self.assertFalse(self.connector._worker._step_saved_ids)
+        self.assertIsNone(self.connector.build_connector_worker_meta())
+
+    def test_poll_saves_reaps_only_finished_handles(self):
+        self.connector.save_caches({"A": torch.ones(3, 2)}, "A")
+        self.connector.save_caches({"B": torch.ones(3, 2)}, "B")
+        self.mock_store.check.side_effect = lambda task: task == 0
+        handles = list(self.connector._worker._pending_saves)
+        remaining, failed = self.connector._store.poll_saves(handles)
+        self.assertEqual([h.identifier for h in remaining], ["B"])
+        self.assertFalse(failed)
+        self.transfer_device.destroy_event_handle.assert_called_once_with(11)
+        self.connector._worker._pending_saves = remaining
+        self.connector.get_finished(set())
+        self.assertEqual(self.transfer_device.destroy_event_handle.call_count, 2)
 
     def test_event_is_recorded_after_padding_before_submission(self):
         def record():
@@ -1171,18 +1356,18 @@ class ECConnectorSaveTest(unittest.TestCase):
             tails.append(tail)
             return tail
 
-        self.connector._save_device.get_event_handle.side_effect = record
-        with patch.object(ec.torch, "zeros", side_effect=allocate):
+        self.transfer_device.get_event_handle.side_effect = record
+        with patch.object(ec_store.torch, "zeros", side_effect=allocate):
             self.connector.save_caches({"A": torch.ones(4, 2)}, "A")
         self.assertEqual(self.transfers[0][1], 11)
-        self.connector._save_device.synchronize.assert_not_called()
+        self.transfer_device.synchronize.assert_not_called()
         self.connector.get_finished(set())
 
     def test_save_records_event_without_waiting_with_or_without_tail(self):
         for num_rows in (3, 4):
             with self.subTest(num_rows=num_rows):
                 self.setUp()
-                device = self.connector._save_device
+                device = self.transfer_device
 
                 def record():
                     self.calls.append(("record", 11))
@@ -1193,8 +1378,8 @@ class ECConnectorSaveTest(unittest.TestCase):
                 # Device owns platform operations; EC must not create or wait
                 # on its own CUDA/NPU events or streams.
                 with (
-                    patch.object(ec.torch, "cuda") as cuda,
-                    patch.object(ec.torch, "npu", create=True) as npu,
+                    patch.object(ec_store.torch, "cuda") as cuda,
+                    patch.object(ec_store.torch, "npu", create=True) as npu,
                 ):
                     self.connector.save_caches({"A": tensor}, "A")
                 self.assertEqual(self.calls, [("record", 11), ("dump", 0)])
@@ -1202,12 +1387,12 @@ class ECConnectorSaveTest(unittest.TestCase):
                 self.assertEqual(cuda.mock_calls, [])
                 self.assertEqual(npu.mock_calls, [])
                 self.assertEqual(self.transfers[0][1], 11)
-                self.connector.store.wait.assert_not_called()
+                self.mock_store.wait.assert_not_called()
                 self.connector.get_finished(set())
                 device.destroy_event_handle.assert_called_once_with(11)
 
     def test_dump_debug_logs_shape_and_padded_size(self):
-        with self.assertLogs(ec.logger, level="DEBUG") as captured:
+        with self.assertLogs(ec_store.logger, level="DEBUG") as captured:
             self.connector.save_caches({"A": torch.ones(7, 2)}, "A")
         message = captured.records[0].getMessage()
         self.assertIn(
@@ -1216,7 +1401,7 @@ class ECConnectorSaveTest(unittest.TestCase):
         )
         self.assertIn("submit_ms=", message)
 
-        with self.assertLogs(ec.logger, level="DEBUG") as captured:
+        with self.assertLogs(ec_store.logger, level="DEBUG") as captured:
             self.connector.save_caches({"B": torch.ones(6, 2)}, "B")
         self.assertIn(
             "EC dump item B: shape=[6, 2], chunks=2, tail_rows=0, bytes=48",
@@ -1227,28 +1412,25 @@ class ECConnectorSaveTest(unittest.TestCase):
         for failure in (0, RuntimeError("injected event failure")):
             with self.subTest(failure=failure):
                 self.setUp()
-                self.connector._save_device.get_event_handle.side_effect = [11, failure]
+                self.transfer_device.get_event_handle.side_effect = [11, failure]
                 self.connector.save_caches({"A": torch.ones(3, 2)}, "A")
-                with patch.object(ec.logger, "exception") as log_error:
+                with patch.object(ec_store.logger, "exception") as log_error:
                     self.connector.save_caches({"B": torch.ones(4, 2)}, "B")
                 log_error.assert_called_once()
                 self.assertEqual(self.calls, [("dump", 0)])
-                self.assertEqual(len(self.connector._pending_saves), 1)
-                self.connector._save_device.synchronize.assert_not_called()
-                self.connector._save_device.destroy_event_handle.assert_not_called()
+                self.assertEqual(len(self.connector._worker._pending_saves), 1)
+                self.transfer_device.synchronize.assert_not_called()
+                self.transfer_device.destroy_event_handle.assert_not_called()
                 self.connector.get_finished(set())
                 self.assertEqual(self.calls, [("dump", 0), ("wait", 0)])
-                self.connector._save_device.destroy_event_handle.assert_called_once_with(
-                    11
-                )
+                self.transfer_device.destroy_event_handle.assert_called_once_with(11)
 
     def test_producer_and_rank_gates_prevent_submission(self):
         for producer, rank in ((False, True), (True, False)):
-            self.connector._is_producer = producer
-            self.connector.is_save_rank = rank
+            self._build_connector(is_producer=producer, is_save_rank=rank)
             self.connector.save_caches({}, "absent")
         self.assertFalse(self.calls)
-        self.connector._save_device.get_event_handle.assert_not_called()
+        self.transfer_device.get_event_handle.assert_not_called()
 
     def test_invalid_layout_never_submits_and_prior_work_can_be_drained(self):
         self.connector.save_caches({"A": torch.ones(3, 2)}, "A")
@@ -1259,7 +1441,7 @@ class ECConnectorSaveTest(unittest.TestCase):
         self.assertEqual(self.calls, [("dump", 0), ("wait", 0)])
 
     def test_address_arithmetic_handles_unsigned_high_bit_and_storage_offset(self):
-        addresses = self.connector._chunk_addresses(
+        addresses = self.connector._store._chunk_addresses(
             Mock(data_ptr=lambda: 2**63 + 128), 3
         )
         self.assertEqual(
@@ -1271,31 +1453,72 @@ class ECConnectorSaveTest(unittest.TestCase):
         torch.testing.assert_close(self.completed[0], tensor)
 
 
-class ECConnectorStateTest(unittest.TestCase):
-    def setUp(self):
-        self.connector = ec.UCMECConnector.__new__(ec.UCMECConnector)
-        self.connector.enable_epd_disaggregate = False
-        self.connector._is_producer = False
-        self.connector.req_to_state = {}
-        self.connector.identifier_to_blocks = {}
-        self.connector.step_verified_hits = set()
-        self.connector.pending_loads = {}
-        self.connector._pending_saves = []
-        self.connector._local_encoder_ids = set()
-        self.connector._step_saved_ids = set()
-        self.connector._is_consumer = True
-        self.connector._connector_metadata = None
-        self.connector._epd_scheduling_state = None
-        self.connector._metadata_resolver = Mock()
-        self.connector._metadata_resolver.fields_for.return_value = {"image_grid_thw"}
-        self.connector.layout = ec.EncoderCacheLayout(
-            width=2, dtype=torch.float32, rows_per_chunk=3, chunk_bytes=24
+class _FakeResolver:
+    def __init__(self, metadata_fields: set[str] | None = None):
+        self._fields = (
+            set(metadata_fields)
+            if metadata_fields is not None
+            else {"image_grid_thw"}
         )
-        self.connector._block_hasher = Mock(
+
+    def fields_for(self, modality: str) -> set[str]:
+        del modality
+        return set(self._fields)
+
+    def has_encoder_input(self, feature: Any) -> bool:
+        data = feature.data
+        if not data:
+            return False
+        metadata = self.fields_for(feature.modality)
+        return any(
+            value.data is not None
+            for key, value in data.items()
+            if key not in metadata
+        )
+
+
+class ECConnectorStateTest(unittest.TestCase):
+    def _build_connector(
+        self,
+        *,
+        enable_epd: bool = False,
+        epd_timeout_ms: int = 1000,
+        is_producer: bool = False,
+        is_consumer: bool = True,
+        resolver: Any = None,
+        local_cache: dict[str, int] | None = None,
+    ) -> None:
+        self.mock_store = Mock()
+        self.mock_store.lookup_on_prefix.side_effect = lambda ids: len(ids) - 1
+        self.resolver = resolver if resolver is not None else _FakeResolver()
+        self.connector = _make_scheduler_connector(
+            config=_make_test_config(
+                enable_epd=enable_epd,
+                epd_timeout_ms=epd_timeout_ms,
+            ),
+            store=self.mock_store,
+            resolver=self.resolver,
+            is_producer=is_producer,
+            is_consumer=is_consumer,
+        )
+        self.hash_mock = Mock(
             side_effect=lambda value: hashlib.sha256(repr(value).encode()).digest()
         )
-        self.connector.store = Mock()
-        self.connector.store.lookup_on_prefix.side_effect = lambda ids: len(ids) - 1
+        self.connector._store._hasher = self.hash_mock
+        self.local_cache = {} if local_cache is None else local_cache
+        self.connector.bind_encoder_cache_query(
+            lambda request, idx: self.local_cache.get(
+                request.mm_features[idx].identifier
+            )
+        )
+
+    def setUp(self):
+        self._build_connector()
+
+    @property
+    def sched(self) -> ec_scheduler.ECScheduler:
+        assert self.connector._scheduler is not None
+        return self.connector._scheduler
 
     def ensure(self, request):
         self.assertTrue(self.connector.ensure_cache_available(request, 0))
@@ -1319,24 +1542,24 @@ class ECConnectorStateTest(unittest.TestCase):
         other = FakeRequest("other", ("Y", 7))
         self.ensure(first)
         self.ensure(other)
-        shared = self.connector.identifier_to_blocks["Y"]
-        hash_calls = self.connector._block_hasher.call_count
+        shared = self.sched._active_items["Y"]
+        hash_calls = self.hash_mock.call_count
         first.append(("X", 4), ("Y", 7), ("Y", 7), ("Z", 2))
         self.ensure(first)
         self.ensure(first)
 
-        states = self.connector.identifier_to_blocks
+        states = self.sched._active_items
         self.assertIs(states["Y"], shared)
         self.assertIs(
-            self.connector.req_to_state["first"].identifier_states["Y"], shared
+            self.sched._req_records["first"].item_keys["Y"], shared.key
         )
         self.assertIs(
-            self.connector.req_to_state["other"].identifier_states["Y"], shared
+            self.sched._req_records["other"].item_keys["Y"], shared.key
         )
         # Only Z is new to the connector, and its two rows fit in one chunk.
-        self.assertEqual(self.connector._block_hasher.call_count, hash_calls + 1)
+        self.assertEqual(self.hash_mock.call_count, hash_calls + 1)
         self.assertEqual(
-            {key: state.request_ref_count for key, state in states.items()},
+            {key: entry.ref_count for key, entry in states.items()},
             {"X": 1, "Y": 2, "Z": 1},
         )
         self.select_load(first, 3)
@@ -1346,10 +1569,19 @@ class ECConnectorStateTest(unittest.TestCase):
         self.connector.request_finished(first)
         self.connector.request_finished(first)
         self.assertEqual(set(states), {"Y"})
-        self.assertEqual(shared.request_ref_count, 1)
+        self.assertEqual(shared.ref_count, 1)
         self.connector.request_finished(other)
         self.assertFalse(states)
-        self.assertFalse(self.connector.req_to_state)
+        self.assertFalse(self.sched._req_records)
+
+    def test_on_new_request_preregisters_items_without_recomputing_hashes(self):
+        request = FakeRequest("req", ("X", 4), ("Y", 2))
+        self.connector.on_new_request(request)
+        hash_calls = self.hash_mock.call_count
+        self.ensure(request)
+        self.assertEqual(self.hash_mock.call_count, hash_calls)
+        self.assertTrue(self.connector.has_cache_item("X"))
+        self.assertTrue(self.connector.has_cache_item("Y"))
 
     def test_unchanged_features_are_not_revalidated(self):
         request = FakeRequest("request", ("X", 4))
@@ -1371,16 +1603,16 @@ class ECConnectorStateTest(unittest.TestCase):
         request.append(("Y", 5), ("X", 8))
         with self.assertRaisesRegex(ec.EncoderCacheLayoutError, "within request"):
             self.connector.ensure_cache_available(request, 0)
-        self.assertEqual(set(self.connector.identifier_to_blocks), {"X"})
+        self.assertEqual(set(self.sched._active_items), {"X"})
         self.assertEqual(
-            self.connector.req_to_state["request"].processed_feature_count, 1
+            self.sched._req_records["request"].processed_feature_count, 1
         )
 
         # A corrected uncommitted batch must still be visited on the next call.
         request.mm_features[-1].rows = 4
         self.ensure(request)
-        self.assertEqual(self.connector.identifier_to_blocks["Y"].request_ref_count, 1)
-        self.assertEqual(self.connector.identifier_to_blocks["X"].request_ref_count, 1)
+        self.assertEqual(self.sched._active_items["Y"].ref_count, 1)
+        self.assertEqual(self.sched._active_items["X"].ref_count, 1)
 
     def test_duplicate_in_new_batch_with_different_rows_is_rejected(self):
         request = FakeRequest("request", ("X", 4))
@@ -1388,7 +1620,7 @@ class ECConnectorStateTest(unittest.TestCase):
         request.append(("Y", 5), ("Y", 8))
         with self.assertRaisesRegex(ec.EncoderCacheLayoutError, "within request"):
             self.connector.ensure_cache_available(request, 0)
-        self.assertEqual(set(self.connector.identifier_to_blocks), {"X"})
+        self.assertEqual(set(self.sched._active_items), {"X"})
 
     def test_cross_request_append_conflict_does_not_change_existing_refs(self):
         request = FakeRequest("request", ("X", 4))
@@ -1400,9 +1632,9 @@ class ECConnectorStateTest(unittest.TestCase):
             ec.EncoderCacheLayoutError, "across active requests"
         ):
             self.connector.ensure_cache_available(request, 0)
-        self.assertEqual(set(self.connector.identifier_to_blocks), {"X", "Y"})
+        self.assertEqual(set(self.sched._active_items), {"X", "Y"})
         self.connector.request_finished(request)
-        self.assertEqual(self.connector.identifier_to_blocks["Y"].request_ref_count, 1)
+        self.assertEqual(self.sched._active_items["Y"].ref_count, 1)
 
     def test_removed_features_are_rejected_without_losing_refs(self):
         request = FakeRequest("request", ("X", 4))
@@ -1411,7 +1643,7 @@ class ECConnectorStateTest(unittest.TestCase):
         with self.assertRaisesRegex(ec.EncoderCacheLayoutError, "cannot be removed"):
             self.connector.ensure_cache_available(request, 0)
         self.connector.request_finished(request)
-        self.assertFalse(self.connector.identifier_to_blocks)
+        self.assertFalse(self.sched._active_items)
 
     def test_cancelled_request_loads_are_filtered_using_final_schedule(self):
         cancelled = FakeRequest("cancelled", ("X", 4))
@@ -1422,11 +1654,11 @@ class ECConnectorStateTest(unittest.TestCase):
         self.select_load(surviving)
         metadata = self.metadata(surviving=2, cancelled=0)
         self.assertEqual(set(metadata.loads), {"Y"})
-        self.assertFalse(self.connector.pending_loads)
-        self.assertFalse(self.connector.step_verified_hits)
+        self.assertFalse(self.sched._pending_loads)
+        self.assertFalse(self.sched._step_verified_hits)
         # Step rollback must not end the preempted request's registration.
         self.ensure(cancelled)
-        self.assertEqual(self.connector.identifier_to_blocks["X"].request_ref_count, 1)
+        self.assertEqual(self.sched._active_items["X"].ref_count, 1)
         self.assertFalse(self.metadata(surviving=1).loads)
         self.assertEqual(set(metadata.loads), {"Y"})
 
@@ -1462,8 +1694,8 @@ class ECConnectorStateTest(unittest.TestCase):
         self.assertEqual(freed, ["X"])
         metadata = self.metadata(freed_mm_hashes=freed, B=4, C=4)
         self.assertNotIn("X", metadata.loads)
-        self.assertFalse(self.connector.pending_loads)
-        self.assertFalse(self.connector.step_verified_hits)
+        self.assertFalse(self.sched._pending_loads)
+        self.assertFalse(self.sched._step_verified_hits)
 
     def test_referenced_shared_load_survives_preemption(self):
         manager = EncoderCacheManager(cache_size=4)
@@ -1523,11 +1755,11 @@ class ECConnectorStateTest(unittest.TestCase):
         self.select_load(request, 0)
         self.select_load(request, 1)
         # Steps never log; hits accumulate silently until the request ends.
-        with self.assertNoLogs(ec.logger, level="INFO"):
+        with self.assertNoLogs(ec_scheduler.logger, level="INFO"):
             metadata = self.metadata(request=1)
         self.assertEqual(set(metadata.loads), {"X", "Y"})
 
-        with self.assertLogs(ec.logger, level="INFO") as captured:
+        with self.assertLogs(ec_scheduler.logger, level="INFO") as captured:
             self.connector.request_finished(request)
         self.assertEqual(len(captured.records), 1)
         message = captured.records[0].getMessage()
@@ -1536,17 +1768,17 @@ class ECConnectorStateTest(unittest.TestCase):
         self.assertIn("hits_total=2", message)
 
         # Finishing again is a no-op and logs nothing.
-        with self.assertNoLogs(ec.logger, level="INFO"):
+        with self.assertNoLogs(ec_scheduler.logger, level="INFO"):
             self.connector.request_finished(request)
 
     def test_all_miss_request_gets_zero_hit_summary_at_finish(self):
         request = FakeRequest("request", ("X", 4))
         self.ensure(request)
         # No alloc callback ever verifies a hit, so steps stay silent...
-        with self.assertNoLogs(ec.logger, level="INFO"):
+        with self.assertNoLogs(ec_scheduler.logger, level="INFO"):
             self.metadata(request=1)
         # ...and the request's single summary line reports the zero.
-        with self.assertLogs(ec.logger, level="INFO") as captured:
+        with self.assertLogs(ec_scheduler.logger, level="INFO") as captured:
             self.connector.request_finished(request)
         message = captured.records[0].getMessage()
         self.assertIn("req=request", message)
@@ -1554,21 +1786,16 @@ class ECConnectorStateTest(unittest.TestCase):
         self.assertIn("hits_total=0", message)
 
     def test_lookup_boundary_returns_drive_the_full_hit_predicate(self):
-        # {-1, len-2, len-1} are the three boundary returns of the store's
-        # prefix lookup; only len-1 may count as a hit (doc §8.2 matrix).
-        # A partial prefix must never be scheduled as an external load: the
-        # item is dropped from the encoder compute plan on a hit, so loading
-        # a truncated tensor would be unrecoverable.
         request = FakeRequest("request", ("X", 4))
         self.ensure(request)
-        chunks = len(self.connector.identifier_to_blocks["X"].chunk_ids)
+        chunks = len(self.sched._active_items["X"].key.chunk_ids)
         self.assertGreaterEqual(chunks, 2)
         for last, expect_hit in ((-1, False), (chunks - 2, False), (chunks - 1, True)):
             with self.subTest(last=last, expect_hit=expect_hit):
                 self.setUp()
                 request = FakeRequest("request", ("X", 4))
                 self.ensure(request)
-                self.connector.store.lookup_on_prefix.side_effect = (
+                self.mock_store.lookup_on_prefix.side_effect = (
                     lambda ids, last=last: last
                 )
                 self.assertEqual(self.connector.has_cache_item("X"), expect_hit)
@@ -1577,12 +1804,25 @@ class ECConnectorStateTest(unittest.TestCase):
                     set(self.metadata(request=1).loads),
                     {"X"} if expect_hit else set(),
                 )
-                with self.assertLogs(ec.logger, level="INFO") as captured:
+                with self.assertLogs(ec_scheduler.logger, level="INFO") as captured:
                     self.connector.request_finished(request)
                 self.assertIn(
                     f"hits_total={1 if expect_hit else 0}",
                     captured.records[0].getMessage(),
                 )
+
+    def test_store_adapter_batch_lookup_and_prefetch(self):
+        k1 = self.connector._store.make_item_key("A", 4)  # 2 chunks
+        k2 = self.connector._store.make_item_key("B", 2)  # 1 chunk
+        self.mock_store.lookup.return_value = [True, False, True]
+        self.assertEqual(self.connector._store.lookup_items([k1, k2]), [False, True])
+        self.mock_store.lookup.assert_called_once_with(
+            list(k1.chunk_ids) + list(k2.chunk_ids)
+        )
+        self.connector._store.prefetch_items([k1, k2])
+        self.mock_store.prefetch.assert_called_once_with(
+            list(k1.chunk_ids) + list(k2.chunk_ids)
+        )
 
     def test_shutdown_clears_streaming_and_step_state(self):
         request = FakeRequest("request", ("X", 4))
@@ -1590,96 +1830,118 @@ class ECConnectorStateTest(unittest.TestCase):
         request.append(("Y", 5))
         self.ensure(request)
         self.select_load(request, 1)
-        store = self.connector.store
-        self.connector._local_encoder_ids.add("old")
-        self.connector._step_saved_ids.add("old")
+        store = self.mock_store
         self.connector.shutdown()
-        self.assertFalse(self.connector.req_to_state)
-        self.assertFalse(self.connector.identifier_to_blocks)
-        self.assertFalse(self.connector.pending_loads)
-        self.assertFalse(self.connector.step_verified_hits)
-        self.assertFalse(self.connector._local_encoder_ids)
-        self.assertFalse(self.connector._step_saved_ids)
+        self.assertFalse(self.sched._req_records)
+        self.assertFalse(self.sched._active_items)
+        self.assertFalse(self.sched._pending_loads)
+        self.assertFalse(self.sched._step_verified_hits)
         store.close.assert_called_once()
 
-    def test_epd_local_reuse_survives_request_finish_until_actual_eviction(self):
-        self.connector.enable_epd_disaggregate = True
-        self.connector.epd_timeout_ms = 1000
+    def test_scheduler_reset_clears_transient_and_epd_state(self):
+        self._build_connector(enable_epd=True, epd_timeout_ms=100)
+        request = FakeRequest("waiting", ("X", 4))
+        self.mock_store.lookup_on_prefix.side_effect = None
+        self.mock_store.lookup_on_prefix.return_value = -1
+        with patch.object(ec_scheduler.time, "monotonic", return_value=10.0) as now:
+            self.assertFalse(self.connector.ensure_cache_available(request, 0))
+            now.return_value = 10.2
+            self.assertFalse(self.connector.ensure_cache_available(request, 0))
+        self.assertEqual(self.connector.take_unavailable_requests(), {"waiting"})
+        self.connector.reset()
+        self.assertFalse(self.sched._pending_loads)
+        self.assertFalse(self.sched._step_verified_hits)
+        self.assertFalse(self.sched._policy._req_states)
+        self.assertFalse(self.sched._policy._failed_reqs)
+        # After reset, the request can be re-evaluated cleanly.
+        self.mock_store.lookup_on_prefix.side_effect = lambda ids: len(ids) - 1
+        self.assertTrue(self.connector.ensure_cache_available(request, 0))
+
+    def test_worker_metadata_aggregate_and_scheduler_update_output(self):
+        m1 = ec.UCMECWorkerMetadata(
+            failed_load_ids={"A"}, failed_save_ids={"S1"}
+        )
+        m2 = ec.UCMECWorkerMetadata(
+            failed_load_ids={"B"}, failed_save_ids={"S2"}
+        )
+        merged = m1.aggregate(m2)
+        self.assertEqual(merged.failed_load_ids, {"A", "B"})
+        self.assertEqual(merged.failed_save_ids, {"S1", "S2"})
+        with self.assertLogs(ec_scheduler.logger, level="WARNING") as captured:
+            self.connector.update_connector_output(
+                SimpleNamespace(ec_connector_worker_meta=merged)
+            )
+        self.assertEqual(len(captured.records), 2)
+
+    def test_epd_local_reuse_uses_bound_encoder_cache_query_until_eviction(self):
+        self._build_connector(enable_epd=True, epd_timeout_ms=1000)
+        manager = EncoderCacheManager(cache_size=8)
+        self.connector.bind_encoder_cache_query(
+            manager.get_cached_num_encoder_embeds
+        )
         first = FakeRequest("first", ("X", 4))
         self.ensure(first)
+        self.assertTrue(manager.can_allocate(first, 0, 8, 0))
+        manager.allocate(first, 0)
         self.select_load(first)
-        self.assertNotIn("X", self.connector._local_encoder_ids)
         self.assertEqual(set(self.metadata(first=4).loads), {"X"})
-        self.assertEqual(self.connector._local_encoder_ids, {"X"})
         self.connector.update_state_after_free(first, 0)
         self.connector.request_finished(first)
-        self.assertEqual(self.connector._local_encoder_ids, {"X"})
+        manager.free(first)
 
-        lookup = self.connector.store.lookup_on_prefix
+        # Still resident in EncoderCacheManager until evicted by another item.
+        lookup = self.mock_store.lookup_on_prefix
         lookup.reset_mock()
         lookup.side_effect = lambda ids: -1
         second = FakeRequest("second", ("X", 4))
-        with self.assertLogs(ec.logger, level="DEBUG") as logs:
+        with self.assertLogs(ec_scheduler.logger, level="DEBUG") as logs:
             self.ensure(second)
         self.assertTrue(any("EC local cache reuse" in line for line in logs.output))
         lookup.assert_not_called()
-        state = self.connector.req_to_state[second.request_id]
-        self.assertFalse(state.store_visible_identifiers)
+        state = self.sched._policy._req_states[second.request_id]
+        self.assertFalse(state.store_visible_ids)
 
-        self.metadata(freed_mm_hashes=("X",))
-        self.assertFalse(self.connector._local_encoder_ids)
+        # Evict X from EncoderCacheManager; EPD must now probe Store again.
+        evictor = FakeRequest("evictor", ("Y", 8))
+        self.assertTrue(manager.can_allocate(evictor, 0, 8, 0))
+        manager.allocate(evictor, 0)
+        self.assertEqual(manager.get_freed_mm_hashes(), ["X"])
         self.assertFalse(self.connector.ensure_cache_available(second, 0))
         lookup.assert_called_once()
 
-    def test_epd_only_final_loads_enter_local_records(self):
-        self.connector.enable_epd_disaggregate = True
-        self.connector.epd_timeout_ms = 1000
-        cancelled = FakeRequest("cancelled", ("X", 4))
-        survivor = FakeRequest("survivor", ("Y", 4))
-        evicted = FakeRequest("evicted", ("Z", 4))
-        for request in (cancelled, survivor, evicted):
-            self.ensure(request)
-            self.select_load(request)
-        metadata = self.metadata(
-            freed_mm_hashes=("Z",), cancelled=0, survivor=4, evicted=4
-        )
-        self.assertEqual(set(metadata.loads), {"Y"})
-        self.assertEqual(self.connector._local_encoder_ids, {"Y"})
-        self.assertFalse(metadata.save_identifiers)
-
     def test_epd_local_and_store_hits_remain_separate_while_waiting(self):
-        self.connector.enable_epd_disaggregate = True
-        self.connector.epd_timeout_ms = 1000
-        self.connector._local_encoder_ids.add("local")
+        self._build_connector(
+            enable_epd=True, epd_timeout_ms=1000, local_cache={"local": 4}
+        )
         request = FakeRequest("mixed", ("local", 4), ("stored", 4), ("missing", 4))
         self.ensure(request)
-        state = self.connector.req_to_state[request.request_id]
-        # Start a fresh visibility observation after computing chunk IDs.
-        state.store_visible_identifiers.clear()
+        state = self.sched._policy._req_states[request.request_id]
+        state.store_visible_ids.clear()
         ids = {
-            key: list(item.chunk_ids) for key, item in state.identifier_states.items()
+            key: list(item.chunk_ids)
+            for key, item in self.sched._req_records[request.request_id].item_keys.items()
         }
-        lookup = self.connector.store.lookup_on_prefix
+        lookup = self.mock_store.lookup_on_prefix
         lookup.reset_mock()
         lookup.side_effect = lambda blocks: (
             len(blocks) - 1 if blocks == ids["stored"] else -1
         )
-        with patch.object(ec.time, "monotonic", return_value=100.0):
+        with patch.object(ec_scheduler.time, "monotonic", return_value=100.0):
             self.assertFalse(self.connector.ensure_cache_available(request, 0))
         self.assertEqual(
             lookup.call_args_list, [call(ids["stored"]), call(ids["missing"])]
         )
-        self.assertEqual(state.store_visible_identifiers, {"stored"})
-        self.assertEqual(state.store_wait_started_at, 100.0)
-        with patch.object(ec.time, "monotonic", return_value=100.02):
+        self.assertEqual(state.store_visible_ids, {"stored"})
+        self.assertEqual(state.wait_started_at, 100.0)
+        with patch.object(ec_scheduler.time, "monotonic", return_value=100.02):
             self.assertFalse(self.connector.ensure_cache_available(request, 0))
         self.assertEqual(lookup.call_args_list[-1], call(ids["missing"]))
-        self.assertEqual(state.store_wait_started_at, 100.0)
+        self.assertEqual(state.wait_started_at, 100.0)
 
     def test_epd_producer_save_candidates_include_cached_and_shared_media(self):
-        self.connector.enable_epd_disaggregate = True
-        self.connector._is_producer = True
-        self.connector._is_consumer = False
+        self._build_connector(
+            enable_epd=True, is_producer=True, is_consumer=False
+        )
         active = FakeRequest("active", ("cached", 4), ("new", 4), ("cached", 4))
         shared = FakeRequest("shared", ("cached", 4))
         cancelled = FakeRequest("cancelled", ("other", 4))
@@ -1689,103 +1951,121 @@ class ECConnectorStateTest(unittest.TestCase):
         metadata = self.metadata(active=4, shared=4, cancelled=0)
         self.assertEqual(metadata.save_identifiers, ("cached", "new"))
         self.assertFalse(metadata.loads)
-        self.assertFalse(self.connector._local_encoder_ids)
         self.assertEqual(
             self.metadata(freed_mm_hashes=("cached",), active=4).save_identifiers,
             ("new",),
         )
         self.assertFalse(self.metadata().save_identifiers)
-        self.connector.enable_epd_disaggregate = False
-        self.assertFalse(self.metadata(active=4).save_identifiers)
 
     def test_epd_visibility_defers_only_missing_requests_and_never_preloads(self):
-        self.connector.enable_epd_disaggregate = True
-        self.connector.epd_timeout_ms = 1000
+        self._build_connector(enable_epd=True, epd_timeout_ms=1000)
         waiting = FakeRequest("waiting", ("X", 4))
         ready = FakeRequest("ready", ("Y", 3))
-        self.connector._register_encoder_inputs(waiting)
-        missing_ids = list(self.connector.identifier_to_blocks["X"].chunk_ids)
-        self.connector.store.lookup_on_prefix.side_effect = lambda ids: (
+        self.connector.on_new_request(waiting)
+        missing_ids = list(self.sched._active_items["X"].key.chunk_ids)
+        self.mock_store.lookup_on_prefix.side_effect = lambda ids: (
             -1 if ids == missing_ids else len(ids) - 1
         )
-        with patch.object(ec.time, "monotonic", return_value=100.0) as now:
+        with patch.object(ec_scheduler.time, "monotonic", return_value=100.0) as now:
             self.assertFalse(self.connector.ensure_cache_available(waiting, 0))
-            queries = self.connector.store.lookup_on_prefix.call_count
+            queries = self.mock_store.lookup_on_prefix.call_count
             self.assertFalse(self.connector.ensure_cache_available(waiting, 0))
-            self.assertEqual(self.connector.store.lookup_on_prefix.call_count, queries)
+            self.assertEqual(self.mock_store.lookup_on_prefix.call_count, queries)
             self.assertTrue(self.connector.ensure_cache_available(ready, 0))
-            self.assertFalse(self.connector.pending_loads)
+            self.assertFalse(self.sched._pending_loads)
 
             # Even if Store changes after the gate, EPD must select external load.
-            self.connector.store.lookup_on_prefix.reset_mock()
+            self.mock_store.lookup_on_prefix.reset_mock()
             self.select_load(ready)
-            self.connector.store.lookup_on_prefix.assert_not_called()
+            self.mock_store.lookup_on_prefix.assert_not_called()
             self.assertEqual(set(self.metadata(ready=3).loads), {"Y"})
 
             now.return_value = 100.02
-            self.connector.store.lookup_on_prefix.side_effect = lambda ids: len(ids) - 1
+            self.mock_store.lookup_on_prefix.side_effect = lambda ids: len(ids) - 1
             self.assertTrue(self.connector.ensure_cache_available(waiting, 0))
-            self.connector.store.lookup_on_prefix.reset_mock()
+            self.mock_store.lookup_on_prefix.reset_mock()
             self.assertTrue(self.connector.ensure_cache_available(waiting, 2))
-            self.connector.store.lookup_on_prefix.assert_not_called()
+            self.mock_store.lookup_on_prefix.assert_not_called()
 
-    def test_epd_visibility_timeout_does_not_renew_and_append_rechecks(self):
-        self.connector.enable_epd_disaggregate = True
-        self.connector.epd_timeout_ms = 100
+    def test_epd_visibility_timeout_fails_single_request_gracefully_and_append_rechecks(
+        self,
+    ):
+        self._build_connector(enable_epd=True, epd_timeout_ms=100)
         request = FakeRequest("request", ("X", 4))
-        self.connector.store.lookup_on_prefix.return_value = -1
-        self.connector.store.lookup_on_prefix.side_effect = None
-        with patch.object(ec.time, "monotonic", return_value=10.0) as now:
+        healthy = FakeRequest("healthy", ("H", 3))
+        self.connector.on_new_request(request)
+        x_ids = list(self.sched._active_items["X"].key.chunk_ids)
+        self.mock_store.lookup_on_prefix.side_effect = lambda ids: (
+            -1 if ids == x_ids else len(ids) - 1
+        )
+        with patch.object(ec_scheduler.time, "monotonic", return_value=10.0) as now:
             self.assertFalse(self.connector.ensure_cache_available(request, 0))
             now.return_value = 10.02
             self.assertFalse(self.connector.ensure_cache_available(request, 0))
             now.return_value = 10.101
-            with self.assertRaisesRegex(TimeoutError, "request"):
-                self.connector.ensure_cache_available(request, 0)
+            with self.assertLogs(ec_scheduler.logger, level="ERROR") as logs:
+                self.assertFalse(self.connector.ensure_cache_available(request, 0))
+            self.assertTrue(
+                any(
+                    "Timed out waiting for encoder cache visibility" in line
+                    for line in logs.output
+                )
+            )
+            # Healthy request is unaffected; timed-out request is reported via
+            # take_unavailable_requests() without crashing the scheduler.
+            self.assertTrue(self.connector.ensure_cache_available(healthy, 0))
+            self.assertEqual(self.connector.take_unavailable_requests(), {"request"})
+            self.assertEqual(self.connector.take_unavailable_requests(), set())
+            # Repeated checks before request_finished do not re-query store.
+            calls_before = self.mock_store.lookup_on_prefix.call_count
+            self.assertFalse(self.connector.ensure_cache_available(request, 0))
+            self.assertEqual(
+                self.mock_store.lookup_on_prefix.call_count, calls_before
+            )
         self.connector.request_finished(request)
-        self.assertFalse(self.connector.req_to_state)
-        self.assertFalse(self.connector.identifier_to_blocks)
+        self.connector.request_finished(healthy)
+        self.assertFalse(self.sched._req_records)
+        self.assertFalse(self.sched._active_items)
 
         request = FakeRequest("append", ("X", 4))
-        self.connector.store.lookup_on_prefix.side_effect = lambda ids: len(ids) - 1
-        with patch.object(ec.time, "monotonic", return_value=20.0) as now:
+        self.mock_store.lookup_on_prefix.side_effect = lambda ids: len(ids) - 1
+        with patch.object(ec_scheduler.time, "monotonic", return_value=20.0) as now:
             self.assertTrue(self.connector.ensure_cache_available(request, 0))
             request.append(("Y", 7))
-            self.connector.store.lookup_on_prefix.side_effect = None
-            self.connector.store.lookup_on_prefix.return_value = -1
+            self.mock_store.lookup_on_prefix.side_effect = None
+            self.mock_store.lookup_on_prefix.return_value = -1
             self.assertFalse(self.connector.ensure_cache_available(request, 0))
-            state = self.connector.req_to_state["append"]
-            self.assertEqual(state.store_visible_identifiers, {"X"})
-            self.assertEqual(state.store_wait_started_at, 20.0)
+            state = self.sched._policy._req_states["append"]
+            self.assertEqual(state.store_visible_ids, {"X"})
+            self.assertEqual(state.wait_started_at, 20.0)
             now.return_value = 20.02
-            self.connector.store.lookup_on_prefix.side_effect = lambda ids: len(ids) - 1
+            self.mock_store.lookup_on_prefix.side_effect = lambda ids: len(ids) - 1
             self.assertTrue(self.connector.ensure_cache_available(request, 0))
-            self.assertEqual(state.store_visible_identifiers, {"X", "Y"})
-            self.assertIsNone(state.store_wait_started_at)
+            self.assertEqual(state.store_visible_ids, {"X", "Y"})
+            self.assertIsNone(state.wait_started_at)
 
-            self.connector.store.lookup_on_prefix.reset_mock()
+            self.mock_store.lookup_on_prefix.reset_mock()
             request.append(("Y", 7))
             self.assertTrue(self.connector.ensure_cache_available(request, 0))
-            self.connector.store.lookup_on_prefix.assert_not_called()
+            self.mock_store.lookup_on_prefix.assert_not_called()
 
     def test_epd_visibility_kv_coverage_and_rollback(self):
-        self.connector.enable_epd_disaggregate = True
-        self.connector.epd_timeout_ms = 100
-        lookup = self.connector.store.lookup_on_prefix
+        self._build_connector(enable_epd=True, epd_timeout_ms=100)
+        lookup = self.mock_store.lookup_on_prefix
         for elapsed in (0.001, 0.101):
             with self.subTest(elapsed=elapsed):
                 request = FakeRequest(f"coverage-{elapsed}", ("X", 4), ("Y", 3))
-                self.connector._register_encoder_inputs(request)
-                x_ids = list(self.connector.identifier_to_blocks["X"].chunk_ids)
-                y_ids = list(self.connector.identifier_to_blocks["Y"].chunk_ids)
+                self.connector.on_new_request(request)
+                x_ids = list(self.sched._active_items["X"].key.chunk_ids)
+                y_ids = list(self.sched._active_items["Y"].key.chunk_ids)
                 lookup.reset_mock()
                 lookup.side_effect = lambda ids: len(ids) - 1
-                with patch.object(ec.time, "monotonic", return_value=10.0) as now:
+                with patch.object(ec_scheduler.time, "monotonic", return_value=10.0) as now:
                     # The [0, 4) item is fully covered; the future item is not.
                     self.assertTrue(self.connector.ensure_cache_available(request, 4))
                     lookup.assert_called_once_with(y_ids)
-                    state = self.connector.req_to_state[request.request_id]
-                    self.assertEqual(state.store_visible_identifiers, {"Y"})
+                    state = self.sched._policy._req_states[request.request_id]
+                    self.assertEqual(state.store_visible_ids, {"Y"})
 
                     # A rollback into X needs its entire item, even if Y vanished.
                     lookup.reset_mock()
@@ -1793,40 +2073,39 @@ class ECConnectorStateTest(unittest.TestCase):
                     lookup.return_value = -1
                     self.assertFalse(self.connector.ensure_cache_available(request, 3))
                     lookup.assert_called_once_with(x_ids)
-                    self.assertEqual(state.store_wait_started_at, 10.0)
+                    self.assertEqual(state.wait_started_at, 10.0)
 
                     # Coverage wins over both the throttle and an expired wait.
                     now.return_value = 10.0 + elapsed
                     self.assertTrue(self.connector.ensure_cache_available(request, 7))
                     lookup.assert_called_once_with(x_ids)
-                    self.assertIsNone(state.store_wait_started_at)
+                    self.assertIsNone(state.wait_started_at)
                     self.assertEqual(state.next_lookup_at, 0.0)
-                    self.assertEqual(state.store_visible_identifiers, {"Y"})
+                    self.assertEqual(state.store_visible_ids, {"Y"})
 
                     # Skipping X for KV coverage never marks it as a lookup hit.
                     self.assertFalse(self.connector.ensure_cache_available(request, 3))
                     self.assertEqual(lookup.call_args_list, [call(x_ids), call(x_ids)])
-                    self.assertEqual(state.store_wait_started_at, now.return_value)
+                    self.assertEqual(state.wait_started_at, now.return_value)
                 self.connector.request_finished(request)
 
     def test_epd_visibility_keeps_full_hits_while_other_items_wait(self):
-        self.connector.enable_epd_disaggregate = True
-        self.connector.epd_timeout_ms = 1000
+        self._build_connector(enable_epd=True, epd_timeout_ms=1000)
         request = FakeRequest("waiting", ("A", 4), ("A", 4), ("B", 7), ("C", 2))
-        self.connector._register_encoder_inputs(request)
+        self.connector.on_new_request(request)
         ids = {
-            key: list(value.chunk_ids)
-            for key, value in self.connector.identifier_to_blocks.items()
+            key: list(value.key.chunk_ids)
+            for key, value in self.sched._active_items.items()
         }
-        lookup = self.connector.store.lookup_on_prefix
+        lookup = self.mock_store.lookup_on_prefix
         lookup.side_effect = lambda blocks: (
             len(blocks) - 2 if blocks == ids["B"] else len(blocks) - 1
         )
-        with patch.object(ec.time, "monotonic", return_value=100.0) as now:
+        with patch.object(ec_scheduler.time, "monotonic", return_value=100.0) as now:
             # First A is covered, but its second occurrence still requires EC.
             self.assertFalse(self.connector.ensure_cache_available(request, 4))
-            state = self.connector.req_to_state[request.request_id]
-            self.assertEqual(state.store_visible_identifiers, {"A"})
+            state = self.sched._policy._req_states[request.request_id]
+            self.assertEqual(state.store_visible_ids, {"A"})
             self.assertEqual(lookup.call_args_list, [call(ids["A"]), call(ids["B"])])
             self.assertFalse(self.connector.ensure_cache_available(request, 4))
             self.assertEqual(lookup.call_count, 2)
@@ -1837,8 +2116,8 @@ class ECConnectorStateTest(unittest.TestCase):
             )
             now.return_value = 100.02
             self.assertFalse(self.connector.ensure_cache_available(request, 4))
-            self.assertEqual(state.store_visible_identifiers, {"A"})
-            self.assertEqual(state.store_wait_started_at, 100.0)
+            self.assertEqual(state.store_visible_ids, {"A"})
+            self.assertEqual(state.wait_started_at, 100.0)
             self.assertEqual(lookup.call_args_list[-1], call(ids["B"]))
 
             now.return_value = 100.04
@@ -1846,14 +2125,14 @@ class ECConnectorStateTest(unittest.TestCase):
                 len(blocks) - 2 if blocks == ids["C"] else len(blocks) - 1
             )
             self.assertFalse(self.connector.ensure_cache_available(request, 4))
-            self.assertEqual(state.store_visible_identifiers, {"A", "B"})
-            self.assertEqual(state.store_wait_started_at, 100.0)
+            self.assertEqual(state.store_visible_ids, {"A", "B"})
+            self.assertEqual(state.wait_started_at, 100.0)
 
             now.return_value = 100.06
             lookup.side_effect = lambda blocks: len(blocks) - 1
             self.assertTrue(self.connector.ensure_cache_available(request, 4))
-            self.assertEqual(state.store_visible_identifiers, {"A", "B", "C"})
-            self.assertIsNone(state.store_wait_started_at)
+            self.assertEqual(state.store_visible_ids, {"A", "B", "C"})
+            self.assertIsNone(state.wait_started_at)
             self.assertEqual(
                 lookup.call_args_list,
                 [
@@ -1874,49 +2153,52 @@ class ECConnectorStateTest(unittest.TestCase):
             self.assertFalse(self.connector.ensure_cache_available(other, 0))
             lookup.assert_called_once_with(ids["A"])
         self.connector.request_finished(request)
-        self.assertNotIn(request.request_id, self.connector.req_to_state)
+        self.assertNotIn(request.request_id, self.sched._req_records)
 
     def test_epd_raw_input_timeout_uses_native_encoder_scheduling(self):
         from vllm.v1.core.sched.scheduler import Scheduler
 
-        self.connector.enable_epd_disaggregate = True
-        self.connector.epd_timeout_ms = 100
+        self._build_connector(enable_epd=True, epd_timeout_ms=100)
+        manager = EncoderCacheManager(16)
+        self.connector.bind_encoder_cache_query(
+            manager.get_cached_num_encoder_embeds
+        )
         request = FakeRequest("raw", ("X", 4))
         request.has_encoder_inputs = True
         request.ec_transfer_params = {"X": {"metadata": {}}}
         request.mm_features[0].data = {
             "pixel_values": SimpleNamespace(data=torch.ones(2))
         }
-        self.connector.store.lookup_on_prefix.side_effect = lambda ids: -1
-        with patch.object(ec.time, "monotonic", return_value=10.0) as now:
+        self.mock_store.lookup_on_prefix.side_effect = lambda ids: -1
+        with patch.object(ec_scheduler.time, "monotonic", return_value=10.0) as now:
             self.assertFalse(self.connector.ensure_cache_available(request, 0))
             now.return_value = 10.101
             self.assertTrue(self.connector.ensure_cache_available(request, 0))
         scheduler = Scheduler.__new__(Scheduler)
         scheduler.is_encoder_decoder = False
+        scheduler.vllm_config = SimpleNamespace(
+            model_config=SimpleNamespace(multimodal_config=None)
+        )
         scheduler.scheduler_config = SimpleNamespace(disable_chunked_mm_input=False)
-        scheduler.encoder_cache_manager = EncoderCacheManager(16)
+        scheduler.encoder_cache_manager = manager
         scheduler.ec_connector = self.connector
         compute, tokens, budget, external, *duplicates = (
             scheduler._try_schedule_encoder_inputs(request, 0, 4, 16)
         )
         self.assertEqual((compute, tokens, budget, external), ([0], 4, 12, []))
-        # v0.30 builds may additionally report duplicate feature indices.
         self.assertIn(duplicates, ([], [[]]))
+        manager.allocate(request, 0)
         self.connector.update_state_after_alloc(request, 0)
-        self.assertFalse(self.connector.pending_loads)
+        self.assertFalse(self.sched._pending_loads)
         self.assertFalse(self.metadata(raw=4, encoder_inputs={"raw": [0]}).loads)
-        self.assertIn("X", self.connector._local_encoder_ids)
         self.connector.request_finished(request)
-        self.connector.store.lookup_on_prefix.reset_mock()
+        manager.free(request)
+        self.mock_store.lookup_on_prefix.reset_mock()
         self.ensure(FakeRequest("reuse", ("X", 4)))
-        self.connector.store.lookup_on_prefix.assert_not_called()
-        self.metadata(freed_mm_hashes=("X",))
-        self.assertFalse(self.connector._local_encoder_ids)
+        self.mock_store.lookup_on_prefix.assert_not_called()
 
     def test_epd_metadata_fields_and_missing_payload_cannot_fallback(self):
-        self.connector.enable_epd_disaggregate = True
-        self.connector.epd_timeout_ms = 100
+        self._build_connector(enable_epd=True, epd_timeout_ms=100)
         for data in (
             None,
             {},
@@ -1925,110 +2207,118 @@ class ECConnectorStateTest(unittest.TestCase):
         ):
             request = FakeRequest(str(id(data)), ("X", 4))
             request.mm_features[0].data = data
-            self.connector.store.lookup_on_prefix.side_effect = lambda ids: -1
-            with patch.object(ec.time, "monotonic", return_value=10.0) as now:
+            self.mock_store.lookup_on_prefix.side_effect = lambda ids: -1
+            with patch.object(ec_scheduler.time, "monotonic", return_value=10.0) as now:
                 self.assertFalse(self.connector.ensure_cache_available(request, 0))
                 now.return_value = 10.101
-                with self.assertRaises(TimeoutError):
-                    self.connector.ensure_cache_available(request, 0)
+                self.assertFalse(self.connector.ensure_cache_available(request, 0))
+            self.assertEqual(
+                self.connector.take_unavailable_requests(), {request.request_id}
+            )
             self.assertFalse(
-                self.connector.req_to_state[request.request_id].local_fallback_inputs
+                self.sched._policy._req_states[
+                    request.request_id
+                ].local_fallback_inputs
             )
             self.connector.request_finished(request)
 
     def test_epd_raw_input_uses_store_when_visible_before_deadline(self):
-        self.connector.enable_epd_disaggregate = True
-        self.connector.epd_timeout_ms = 100
+        self._build_connector(enable_epd=True, epd_timeout_ms=100)
         request = FakeRequest("raw", ("X", 4))
         request.mm_features[0].data = {
             "pixel_values": SimpleNamespace(data=torch.ones(2))
         }
-        lookup = self.connector.store.lookup_on_prefix
+        lookup = self.mock_store.lookup_on_prefix
         lookup.side_effect = lambda ids: -1
-        with patch.object(ec.time, "monotonic", return_value=10.0) as now:
+        with patch.object(ec_scheduler.time, "monotonic", return_value=10.0) as now:
             self.assertFalse(self.connector.ensure_cache_available(request, 0))
             now.return_value = 10.02
             lookup.side_effect = lambda ids: len(ids) - 1
             self.ensure(request)
         self.select_load(request)
-        self.assertFalse(self.connector.req_to_state["raw"].local_fallback_inputs)
+        self.assertFalse(
+            self.sched._policy._req_states["raw"].local_fallback_inputs
+        )
         self.assertEqual(set(self.metadata(raw=4).loads), {"X"})
 
     def test_epd_lookup_error_falls_back_only_with_local_input(self):
-        self.connector.enable_epd_disaggregate = True
-        self.connector.epd_timeout_ms = 100
+        self._build_connector(enable_epd=True, epd_timeout_ms=100)
         request = FakeRequest("mixed", ("raw", 4), ("stored", 4))
         request.mm_features[0].data = {
             "image_embeds": SimpleNamespace(data=torch.ones(4, 2))
         }
-        self.connector._register_encoder_inputs(request)
-        raw_ids = list(self.connector.identifier_to_blocks["raw"].chunk_ids)
+        self.connector.on_new_request(request)
+        raw_ids = list(self.sched._active_items["raw"].key.chunk_ids)
 
         def lookup(ids):
             if ids == raw_ids:
                 raise OSError("injected lookup failure")
             return len(ids) - 1
 
-        self.connector.store.lookup_on_prefix.side_effect = lookup
+        self.mock_store.lookup_on_prefix.side_effect = lookup
         self.ensure(request)
         self.assertFalse(self.connector.has_cache_item("raw"))
         self.select_load(request, 1)
         self.assertEqual(set(self.metadata(mixed=8).loads), {"stored"})
-        self.assertNotIn("raw", self.connector._local_encoder_ids)
         self.ensure(request)
         self.assertFalse(self.connector.has_cache_item("raw"))
-        self.connector.store.lookup_on_prefix.side_effect = OSError(
+        self.mock_store.lookup_on_prefix.side_effect = OSError(
             "injected lookup failure"
         )
-        with self.assertRaises(OSError):
-            self.connector.ensure_cache_available(FakeRequest("metadata", ("X", 4)), 0)
+        metadata_req = FakeRequest("metadata", ("X", 4))
+        self.assertFalse(self.connector.ensure_cache_available(metadata_req, 0))
+        self.assertEqual(
+            self.connector.take_unavailable_requests(), {"metadata"}
+        )
 
     def test_epd_fallback_is_request_local_and_keeps_allocation_separate(self):
-        self.connector.enable_epd_disaggregate = True
-        self.connector.epd_timeout_ms = 100
+        self._build_connector(enable_epd=True, epd_timeout_ms=100)
         raw = FakeRequest("raw", ("X", 4))
         raw.mm_features[0].data = {"pixel_values": SimpleNamespace(data=torch.ones(2))}
         metadata = FakeRequest("metadata", ("X", 4))
-        self.connector.store.lookup_on_prefix.side_effect = OSError("unavailable")
+        self.mock_store.lookup_on_prefix.side_effect = OSError("unavailable")
         self.ensure(raw)
         self.assertFalse(self.connector.has_cache_item("X"))
-        self.connector.store.lookup_on_prefix.side_effect = lambda ids: len(ids) - 1
+        self.mock_store.lookup_on_prefix.side_effect = lambda ids: len(ids) - 1
         self.ensure(metadata)
         self.select_load(metadata)
         self.ensure(raw)
         self.assertFalse(self.connector.has_cache_item("X"))
         self.connector.update_state_after_alloc(raw, 0)
-        self.assertFalse(self.connector.req_to_state["raw"].hit_identifiers)
+        self.assertFalse(self.sched._req_records["raw"].hit_identifiers)
         self.assertEqual(set(self.metadata(metadata=4, raw=4).loads), {"X"})
 
     def test_epd_fallback_rechecks_uncovered_metadata_occurrences(self):
-        self.connector.enable_epd_disaggregate = True
-        self.connector.epd_timeout_ms = 100
+        self._build_connector(enable_epd=True, epd_timeout_ms=100)
         request = FakeRequest("rollback", ("X", 4), ("X", 4))
         request.mm_features[1].data = {
             "pixel_values": SimpleNamespace(data=torch.ones(2))
         }
-        self.connector.store.lookup_on_prefix.side_effect = OSError("unavailable")
+        self.mock_store.lookup_on_prefix.side_effect = OSError("unavailable")
         self.assertTrue(self.connector.ensure_cache_available(request, 4))
         self.assertFalse(self.connector.has_cache_item("X"))
-        with self.assertRaises(OSError):
-            self.connector.ensure_cache_available(request, 0)
-        self.assertFalse(self.connector.req_to_state["rollback"].local_fallback_inputs)
+        self.assertFalse(self.connector.ensure_cache_available(request, 0))
+        self.assertEqual(
+            self.connector.take_unavailable_requests(), {"rollback"}
+        )
+        self.assertFalse(
+            self.sched._policy._req_states["rollback"].local_fallback_inputs
+        )
 
     def test_epd_producer_returns_native_metadata_without_consumer_state(self):
-        self.connector.enable_epd_disaggregate = True
-        self.connector._is_producer = True
-        self.connector._is_consumer = False
-        resolver = Mock()
-        resolver.fields_for.return_value = {"image_grid_thw"}
-        self.connector._metadata_resolver = resolver
+        self._build_connector(
+            enable_epd=True,
+            is_producer=True,
+            is_consumer=False,
+            resolver=_FakeResolver({"image_grid_thw"}),
+        )
         request = FakeRequest("encoder", ("image", 4), ("image", 4))
         for feature in request.mm_features:
             feature.modality = "image"
             feature.data = SimpleNamespace(
                 get_data=lambda: {"image_grid_thw": torch.tensor([[1, 2, 2]])}
             )
-        self.assertFalse(self.connector.req_to_state)
+        self.assertFalse(self.sched._req_records)
         delayed, params = self.connector.request_finished(request)
         self.assertFalse(delayed)
         self.assertEqual(
