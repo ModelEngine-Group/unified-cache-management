@@ -39,6 +39,7 @@
 #include "trans_types.h"
 #include "transport/asu_transport_pool.h"
 #include "utils/config_utils.h"
+#include "view/m800_view_common.h"
 #include "view/m800_view_master_server.h"
 #include "view/m800_view_service_factory.h"
 #include "view/m800_view_slave_server.h"
@@ -338,9 +339,9 @@ Status KvClientImpl::Init(const KvClientConfig& config)
             snapshots_ = std::move(nextSnapshots);
             // kDefaultKvNsId is reserved for the legacy single-view path. M800
             // namespace ids are derived from Ceph pool names, so they normally
-            // do not collide with the default namespace. Legacy snapshot APIs
-            // therefore remain unavailable in M800 mode until namespace-aware
-            // IO integration is delivered; use GetSnapshotByKvnsId() instead.
+            // do not collide with the default namespace. Foreground IO resolves
+            // its request namespace before selecting a snapshot; registration
+            // uses the provider-wide readiness check instead of snapshot_.
             snapshot_ = multiNamespaceView_ ? (snapshots_.find(kDefaultKvNsId) == snapshots_.end()
                                                    ? nullptr
                                                    : snapshots_.at(kDefaultKvNsId))
@@ -503,11 +504,12 @@ Status KvClientImpl::RegisterRegionsOnce(const std::vector<MemoryRegion>& region
                                          std::vector<RegisteredMemory>& registeredRegions,
                                          bool& needRefresh)
 {
-    auto snapshot = GetSnapshot();
-    if (!snapshot) { return NotInitialized(); }
+    bool hasTransports = false;
+    const auto readiness = CheckRegistrationReadiness(hasTransports);
+    if (!readiness.ok()) { return readiness; }
 
     registeredRegions.clear();
-    if (snapshot->transports.empty()) { return Status::OK(); }
+    if (!hasTransports) { return Status::OK(); }
     if (regions.empty()) { return Status::OK(); }
 
     std::lock_guard<std::mutex> memoryLock{memoryMu_};
@@ -601,10 +603,16 @@ Status KvClientImpl::SubmitAsync(AsuOpType opType, const std::vector<KVBuffer>& 
                                  TaskId& taskId, const IoOptions& options)
 {
     const auto taskStart = std::chrono::steady_clock::now();
-    auto snapshot = GetSnapshot();
-    if (!snapshot || !snapshot->router || snapshot->transports.empty()) {
-        taskId = kInvalidTaskId;
-        return Status::Error(StatusCode::NOT_INITIALIZED, "client has no ASU transports");
+    const bool multiNamespaceView = IsMultiNamespaceView();
+    std::shared_ptr<ViewSnapshot> snapshot;
+    if (!multiNamespaceView) {
+        // Legacy callers must fail before touching keyResolver_, which is only
+        // created by Init. M800 resolves the request namespace below instead.
+        snapshot = GetSnapshot();
+        if (!snapshot || !snapshot->router || snapshot->transports.empty()) {
+            taskId = kInvalidTaskId;
+            return Status::Error(StatusCode::NOT_INITIALIZED, "client has no ASU transports");
+        }
     }
 
     if (opType != AsuOpType::LOAD && opType != AsuOpType::STORE &&
@@ -618,7 +626,6 @@ Status KvClientImpl::SubmitAsync(AsuOpType opType, const std::vector<KVBuffer>& 
     ctx->submittedAt = taskStart;
     ctx->opType = opType;
     ctx->prerequisite = options.prerequisite;
-    ctx->viewSnapshot = snapshot;
     ctx->entries.reserve(entries.size());
     for (const auto& entry : entries) {
         ResolvedKVBuffer resolvedKVBuffer;
@@ -631,6 +638,27 @@ Status KvClientImpl::SubmitAsync(AsuOpType opType, const std::vector<KVBuffer>& 
         resolvedKVBuffer.offset = entry.offset;
         ctx->entries.push_back(std::move(resolvedKVBuffer));
     }
+
+    KvNsId requestNs = kDefaultKvNsId;
+    if (multiNamespaceView) {
+        requestNs = ctx->entries.empty() ? M800PoolNameToKvNsId(options.kvns)
+                                         : ctx->entries.front().key.gnsid;
+        for (const auto& entry : ctx->entries) {
+            if (entry.key.gnsid == requestNs) { continue; }
+            taskId = kInvalidTaskId;
+            return Status::Error(
+                StatusCode::INVALID_ARGUMENT,
+                "M800 request spans multiple namespaces: firstNs=" + std::to_string(requestNs) +
+                    ", otherNs=" + std::to_string(entry.key.gnsid));
+        }
+    }
+    const auto snapshotStatus = GetSnapshotForRequest(requestNs, snapshot);
+    if (!snapshotStatus.ok()) {
+        taskId = kInvalidTaskId;
+        return snapshotStatus;
+    }
+    ctx->viewSnapshot = snapshot;
+
     {
         std::lock_guard<std::mutex> memoryLock{memoryMu_};
         for (auto& entry : ctx->entries) {
@@ -677,10 +705,16 @@ Status KvClientImpl::SubmitAsync(AsuOpType opType, const std::vector<CacheKey>& 
                                  TaskId& taskId, const IoOptions& options)
 {
     const auto taskStart = std::chrono::steady_clock::now();
-    auto snapshot = GetSnapshot();
-    if (!snapshot || !snapshot->router || snapshot->transports.empty()) {
-        taskId = kInvalidTaskId;
-        return Status::Error(StatusCode::NOT_INITIALIZED, "client has no ASU transports");
+    const bool multiNamespaceView = IsMultiNamespaceView();
+    std::shared_ptr<ViewSnapshot> snapshot;
+    if (!multiNamespaceView) {
+        // Legacy callers must fail before touching keyResolver_, which is only
+        // created by Init. M800 resolves the request namespace below instead.
+        snapshot = GetSnapshot();
+        if (!snapshot || !snapshot->router || snapshot->transports.empty()) {
+            taskId = kInvalidTaskId;
+            return Status::Error(StatusCode::NOT_INITIALIZED, "client has no ASU transports");
+        }
     }
 
     if (opType != AsuOpType::QUERY && opType != AsuOpType::DELETE) {
@@ -692,7 +726,6 @@ Status KvClientImpl::SubmitAsync(AsuOpType opType, const std::vector<CacheKey>& 
     auto ctx = std::make_unique<ClientTask>();
     ctx->submittedAt = taskStart;
     ctx->opType = opType;
-    ctx->viewSnapshot = snapshot;
     ctx->prerequisite = options.prerequisite;
     ctx->keys.reserve(keys.size());
     for (const auto& key : keys) {
@@ -704,6 +737,26 @@ Status KvClientImpl::SubmitAsync(AsuOpType opType, const std::vector<CacheKey>& 
         }
         ctx->keys.push_back(std::move(resolvedKey));
     }
+
+    KvNsId requestNs = kDefaultKvNsId;
+    if (multiNamespaceView) {
+        requestNs =
+            ctx->keys.empty() ? M800PoolNameToKvNsId(options.kvns) : ctx->keys.front().gnsid;
+        for (const auto& key : ctx->keys) {
+            if (key.gnsid == requestNs) { continue; }
+            taskId = kInvalidTaskId;
+            return Status::Error(
+                StatusCode::INVALID_ARGUMENT,
+                "M800 request spans multiple namespaces: firstNs=" + std::to_string(requestNs) +
+                    ", otherNs=" + std::to_string(key.gnsid));
+        }
+    }
+    const auto snapshotStatus = GetSnapshotForRequest(requestNs, snapshot);
+    if (!snapshotStatus.ok()) {
+        taskId = kInvalidTaskId;
+        return snapshotStatus;
+    }
+    ctx->viewSnapshot = snapshot;
     ctx->entryStatus.assign(keys.size(), Status::OK());
     ctx->queryResult.exists.assign(opType == AsuOpType::QUERY ? keys.size() : 0, 0);
 
@@ -1179,6 +1232,60 @@ std::shared_ptr<ViewSnapshot> KvClientImpl::GetSnapshotByKvnsId(KvNsId nsId) con
     if (!initialized_) { return nullptr; }
     const auto iter = snapshots_.find(nsId);
     return iter == snapshots_.end() ? nullptr : iter->second;
+}
+
+Status KvClientImpl::CheckRegistrationReadiness(bool& hasTransports) const
+{
+    hasTransports = false;
+    std::lock_guard<std::mutex> lock{mutex_};
+    if (!initialized_) { return NotInitialized(); }
+
+    if (multiNamespaceView_) {
+        // Registration is provider-wide, not a namespace-routed operation. Any
+        // usable namespace snapshot proves that the M800 view is available.
+        for (const auto& item : snapshots_) {
+            const auto& snapshot = item.second;
+            if (snapshot != nullptr && !snapshot->transports.empty()) {
+                hasTransports = true;
+                break;
+            }
+        }
+        return Status::OK();
+    }
+
+    if (!snapshot_) { return NotInitialized(); }
+    hasTransports = !snapshot_->transports.empty();
+    return Status::OK();
+}
+
+bool KvClientImpl::IsMultiNamespaceView() const
+{
+    std::lock_guard<std::mutex> lock{mutex_};
+    return multiNamespaceView_;
+}
+
+Status KvClientImpl::GetSnapshotForRequest(KvNsId nsId,
+                                           std::shared_ptr<ViewSnapshot>& snapshot) const
+{
+    snapshot.reset();
+    std::lock_guard<std::mutex> lock{mutex_};
+    if (!initialized_) { return NotInitialized(); }
+
+    if (multiNamespaceView_) {
+        const auto iter = snapshots_.find(nsId);
+        if (iter == snapshots_.end()) {
+            return Status::Error(StatusCode::NOT_FOUND,
+                                 "M800 view snapshot not found, nsId=" + std::to_string(nsId));
+        }
+        snapshot = iter->second;
+    } else {
+        snapshot = snapshot_;
+    }
+
+    if (!snapshot || !snapshot->router || snapshot->transports.empty()) {
+        return Status::Error(StatusCode::NOT_INITIALIZED, "client has no ASU transports");
+    }
+    return Status::OK();
 }
 
 Status KvClientImpl::ShutdownTransportPool()
