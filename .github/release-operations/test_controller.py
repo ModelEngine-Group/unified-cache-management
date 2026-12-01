@@ -479,6 +479,12 @@ class MemoryGitHub:
         self.native_links = {}
         self.native_failure = False
         self.internal_items = {}
+        self.repository_labels = {
+            "bug:triage",
+            "bug:fixing",
+            "bug:verification",
+            "bug:verified",
+        }
         self.page_size = 100
 
     @staticmethod
@@ -629,6 +635,8 @@ class MemoryGitHub:
         return {"login": path.split("/")[-1]}
 
     def pages(self, path):
+        if path == "labels":
+            return [{"name": name} for name in self.repository_labels]
         if path == "milestones?state=open":
             return copy.deepcopy(
                 [item for item in self.milestones if item["state"] == "open"]
@@ -1562,6 +1570,10 @@ class RepositoryOperations(unittest.TestCase):
         self.assertFalse(self.api.comments)
         self.assertEqual(self.api.parents, {state["archive"]: 1})
         self.assertIn("Acceptance criteria:", self.api.items[3]["body"])
+        for issue in (self.api.items[3], self.api.items[4]):
+            self.assertEqual(
+                issue["labels"], [{"name": "requirement"}, {"name": "req:new"}]
+            )
         self.assertEqual(len(self.api.items), 4)
 
     def test_recovery_after_lost_create_response(self):
@@ -1615,11 +1627,14 @@ class RepositoryOperations(unittest.TestCase):
         self.assertEqual(self.api.milestones[0]["due_on"], "2026-12-01T23:59:59Z")
         self.assertEqual(self.api.items[1]["assignees"], [{"login": "harrisonyhq"}])
 
-    def test_existing_issue_description_is_preserved(self):
+    def test_existing_requirement_description_and_stage_are_preserved(self):
         self.initialize()
         self.api.items[3]["body"] = "Existing discussion."
+        labels = [{"name": "requirement"}, {"name": "req:in-development"}]
+        self.api.items[3]["labels"] = labels
         self.controller.initialize_or_update(1, "update")
         self.assertEqual(self.api.items[3]["body"], "Existing discussion.")
+        self.assertEqual(self.api.items[3]["labels"], labels)
 
     def test_native_links_union_projects_and_unlink_preserves_milestone(self):
         self.initialize()
@@ -1732,14 +1747,27 @@ class RepositoryOperations(unittest.TestCase):
     def test_bug_keeps_fixing_without_a_pull_request(self):
         state = self.initialize()
         self.api.items[8] = self.api.make_issue(
-            8, "Bug", "Observed failure.", ["bug", "status:triage", "status:fixing"]
+            8,
+            "Bug",
+            "Observed failure.",
+            ["bug", "bug:triage", "status:fixing", "status:unrelated"],
         )
         self.api.parents[8] = state["archive"]
+        self.api.repository_labels.remove("bug:fixing")
+        self.api.repository_labels.add("status:fixing")
 
         self.controller.reconcile(1)
-
         self.assertEqual(
-            self.api.items[8]["labels"], [{"name": "bug"}, {"name": "status:fixing"}]
+            {label["name"] for label in self.api.items[8]["labels"]},
+            {"bug", "status:unrelated", "status:fixing"},
+        )
+
+        self.api.repository_labels.remove("status:fixing")
+        self.api.repository_labels.add("bug:fixing")
+        self.controller.reconcile(1)
+        self.assertEqual(
+            {label["name"] for label in self.api.items[8]["labels"]},
+            {"bug", "status:unrelated", "bug:fixing"},
         )
         project_item = self.api.projects["I_8"]["P_BUG"]
         self.assertEqual(self.api.project_statuses[project_item]["name"], "In progress")
@@ -1747,15 +1775,15 @@ class RepositoryOperations(unittest.TestCase):
     def test_bug_status_matches_merge_and_issue_state(self):
         self.assertEqual(
             bug_progress(False, set(), False, already_fixing=False),
-            ("status:triage", "New"),
+            ("bug:triage", "New"),
         )
         self.assertEqual(
             bug_progress(False, {"9"}, True, already_fixing=True),
-            ("status:verification", "In review"),
+            ("bug:verification", "In review"),
         )
         self.assertEqual(
             bug_progress(True, {"9"}, True, already_fixing=True),
-            ("status:verified", "Done"),
+            ("bug:verified", "Done"),
         )
 
 

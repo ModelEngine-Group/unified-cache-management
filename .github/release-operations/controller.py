@@ -44,6 +44,10 @@ from syntax import (
 
 ORIGIN = "<!-- ucm-origin:{release}:{key} -->"
 ARCHIVE_LABEL = "release-bug-archive"
+BUG_STATUS_LABELS = {"bug:triage", "bug:fixing", "bug:verification", "bug:verified"}
+LEGACY_BUG_STATUS_LABELS = {
+    label.replace("bug:", "status:", 1) for label in BUG_STATUS_LABELS
+}
 
 
 def has_label(issue, label):
@@ -54,12 +58,12 @@ def bug_progress(
     closed: bool, merged: set[str], has_pr: bool, *, already_fixing: bool
 ) -> tuple[str, str]:
     if closed:
-        return "status:verified", "Done"
+        return "bug:verified", "Done"
     if merged:
-        return "status:verification", "In review"
+        return "bug:verification", "In review"
     if has_pr or already_fixing:
-        return "status:fixing", "In progress"
-    return "status:triage", "New"
+        return "bug:fixing", "In progress"
+    return "bug:triage", "New"
 
 
 class GitHub:
@@ -175,6 +179,7 @@ class Controller(
         self._native_issue_snapshot = {}
         self._project_memberships = None
         self._creation_snapshot = {}
+        self._repository_labels = None
         self._checklists = {}
         self._milestone_items = {}
         self._archives = {}
@@ -219,7 +224,9 @@ class Controller(
             self._archives[release] = next(iter(archives), None)
         return self._archives[release]
 
-    def create_or_recover(self, release, milestone, key, title, body, label):
+    def create_or_recover(
+        self, release, milestone, key, title, body, label, *, initial_labels=()
+    ):
         marker = ORIGIN.format(release=release, key=key)
         cache_key = (milestone, label)
         if cache_key not in self._creation_snapshot:
@@ -242,7 +249,7 @@ class Controller(
             {
                 "title": title,
                 "body": marker + "\n\n" + body,
-                "labels": [label],
+                "labels": [label, *initial_labels],
                 "milestone": milestone,
             },
         )
@@ -491,6 +498,7 @@ class Controller(
                     entry["title"],
                     description,
                     "requirement",
+                    initial_labels=("req:new",),
                 )
             else:
                 item = existing[number]
@@ -634,16 +642,27 @@ class Controller(
         rows = self.sync_pull_requests(state, set(items) - containers)
         if "Bugfix" in self.config["projects"]:
             self.prefetch_memberships(state["bugs"].values())
+        if state["bugs"] and self._repository_labels is None:
+            self._repository_labels = {
+                label["name"] for label in self.api.pages("labels")
+            }
         for number, bug in state["bugs"].items():
             related = rows.get(int(number), [])
             labels = [entry["name"] for entry in bug["labels"]]
-            status_labels = {entry for entry in labels if entry.startswith("status:")}
+            status_labels = set(labels) & (BUG_STATUS_LABELS | LEGACY_BUG_STATUS_LABELS)
             label, project_status = bug_progress(
                 bug["state"] == "closed",
                 {pr["number"] for pr in related if pr["merged_at"]},
                 bool(related),
-                already_fixing="status:fixing" in status_labels,
+                already_fixing=bool({"bug:fixing", "status:fixing"} & status_labels),
             )
+            # Keep the old label usable until its repository label is renamed.
+            legacy = label.replace("bug:", "status:", 1)
+            if (
+                label not in self._repository_labels
+                and legacy in self._repository_labels
+            ):
+                label = legacy
             if status_labels != {label} or "bug" not in labels:
                 desired = [entry for entry in labels if entry not in status_labels]
                 if "bug" not in desired:
