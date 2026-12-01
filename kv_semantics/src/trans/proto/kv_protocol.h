@@ -90,6 +90,9 @@ public:
     std::uint32_t kv_ns_id{0};
     std::uint8_t dtype{0};
     std::uint8_t dspec{0};
+    std::uint64_t response_buffer_addr{0};
+    std::uint32_t response_mr_key{0};
+    bool rflag{false};
     std::uint64_t buffer_addr{0};
     std::uint32_t buffer_length{0};
     std::uint32_t mr_key{0};
@@ -105,6 +108,9 @@ class KvRetrieveRequest : public SqeRequest {
 public:
     std::uint16_t cid{0};
     std::uint32_t kv_ns_id{0};
+    std::uint64_t response_buffer_addr{0};
+    std::uint32_t response_mr_key{0};
+    bool rflag{false};
     std::uint64_t buffer_addr{0};
     std::uint32_t buffer_length{0};
     std::uint32_t mr_key{0};
@@ -376,7 +382,18 @@ private:
     Status ValidateRequest(const KvKeepAliveRequest& r) const;
 };
 
-class ProtocolManager {
+class IProtocolManager {
+public:
+    virtual ~IProtocolManager() = default;
+
+    virtual std::size_t GetPackedSize(KvOpcode opcode, const SqeRequest& req) const = 0;
+    virtual Status PackRequest(void* data_ptr, KvOpcode opcode, const SqeRequest& req) = 0;
+    virtual Status UnpackResponse(const void* data_ptr, KvOpcode opcode, std::uint16_t batch_number,
+                                  KvResponse& out) = 0;
+    virtual Status PollResponseCid(const void* data_ptr, std::uint16_t& cid) const = 0;
+};
+
+class ProtocolManager : public IProtocolManager {
 public:
     ProtocolManager();
     ~ProtocolManager() = default;
@@ -384,11 +401,11 @@ public:
     ProtocolManager(const ProtocolManager&) = delete;
     ProtocolManager& operator=(const ProtocolManager&) = delete;
 
-    std::size_t GetPackedSize(KvOpcode opcode, const SqeRequest& req) const;
-    Status PackRequest(void* data_ptr, KvOpcode opcode, const SqeRequest& req);
+    std::size_t GetPackedSize(KvOpcode opcode, const SqeRequest& req) const override;
+    Status PackRequest(void* data_ptr, KvOpcode opcode, const SqeRequest& req) override;
     Status UnpackResponse(const void* data_ptr, KvOpcode opcode, std::uint16_t batch_number,
-                          KvResponse& out);
-    Status PollResponseCid(const void* data_ptr, std::uint16_t& cid) const;
+                          KvResponse& out) override;
+    Status PollResponseCid(const void* data_ptr, std::uint16_t& cid) const override;
     Status VerifyPackedBuffer(const void* data_ptr, std::size_t length);
 
 private:

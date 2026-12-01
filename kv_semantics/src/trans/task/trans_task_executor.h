@@ -138,7 +138,7 @@ private:
     BufferManager flagBufferManager_;
     MRHandle sendBufferMrHandle_{kInvalidMRHandle};
     MRHandle flagBufferMrHandle_{kInvalidMRHandle};
-    ProtocolManager protocolManager_;
+    std::unique_ptr<IProtocolManager> protocolManager_;
     const std::unique_ptr<ConnectionManager>& connManager_;
     std::atomic<std::uint16_t> nextRequestCid_{1};
     metrics::CachedMetric asuSendMetric_;
