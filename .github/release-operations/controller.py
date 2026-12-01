@@ -33,6 +33,7 @@ from presentation import (
     report_result,
     update_attention,
 )
+from requirements_project import sync_requirements_project
 from syntax import (
     OperationError,
     bind_entries,
@@ -507,8 +508,7 @@ class Controller(
                 fields["assignees"] = [entry["developer"]]
             item = self.patch_issue(item, fields)
             objects[entry["key"]] = item["number"]
-            if pending_intake:
-                applied.append(item)
+            applied.append(item)
 
         latest = self.issue(release)
         expected = dict(parsed, entries=bind_entries(entries, objects))
@@ -525,7 +525,7 @@ class Controller(
             latest = self.patch_issue(latest, {"body": patched})
         self.link_requested_pull_requests(expected["entries"])
         pin_warning = self.release_pin(release) if not initialized else None
-        if applied:
+        if pending_intake and applied:
             # GitHub's Milestone listing can lag an Issue write in this same run.
             items = self.milestone_items(target)
             listed = {item["number"] for item in items}
@@ -554,6 +554,7 @@ class Controller(
         if pin_warning:
             updated = update_attention(updated, pin_warning=pin_warning)
         self.patch_issue(latest, {"body": updated})
+        self.refresh_requirements_project(applied)
         result = {"checklist": release, "milestone": version}
         if pending_intake:
             result["processed_requirements"] = list(objects.values())
@@ -576,7 +577,10 @@ class Controller(
             print(f"Cannot refresh PR references for #{source['number']}: {error}")
             warnings.append(f"Checklist requires attention · {error}")
             body = original
-        patched = release_body(body, state, self.repository)
+        view = self.config.get("requirements_project", {}).get("views", {})
+        patched = release_body(
+            body, state, self.repository, requirements_view=view.get(state["version"])
+        )
         _, attention = checklist_region(original, "attention")
         pin_warning = None
         if any(line.startswith(PIN_WARNING_PREFIX) for line in attention.splitlines()):
@@ -682,13 +686,39 @@ class Controller(
         if permission not in ("admin", "maintain", "write"):
             raise OperationError("此操作需要仓库 write、maintain 或 admin 权限")
 
+    def refresh_requirements_project(self, issues=None):
+        project = self.config.get("requirements_project")
+        if not project:
+            return
+        try:
+            if issues is None:
+                issues = self.api.pages("issues?state=all&labels=requirement")
+            sync_requirements_project(
+                self.api,
+                project,
+                [
+                    issue
+                    for issue in issues
+                    if "pull_request" not in issue and has_label(issue, "requirement")
+                ],
+            )
+        except (OperationError, subprocess.TimeoutExpired) as error:
+            print(f"Requirements Project synchronization failed: {error}")
+
     def handle(self, event, event_name):
         with self.snapshots():
             if event_name == "issue_comment":
                 self.handle_command(event)
             elif event_name in ("schedule", "workflow_dispatch"):
+                self.refresh_requirements_project()
                 self.reconcile_all()
             else:
+                if event_name == "issues" and has_label(
+                    event.get("issue") or {}, "requirement"
+                ):
+                    self.refresh_requirements_project(
+                        [self.issue(event["issue"]["number"])]
+                    )
                 self.reconcile_all(event)
 
     def handle_command(self, event):

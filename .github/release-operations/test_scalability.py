@@ -108,7 +108,7 @@ class NativeStateContracts(unittest.TestCase):
         self.api.add_pr(10, "Fixes #3")
         self.controller.handle({"schedule": "*/15 * * * *"}, "schedule")
         self.assertIn(
-            f"**Pull requests** [#10](https://github.com/{REPOSITORY}/pull/10) (open)",
+            f"| #3 | [#10](https://github.com/{REPOSITORY}/pull/10) (open)",
             self.api.items[1]["body"],
         )
         self.assertLess(len(self.api.calls), 18)
@@ -225,7 +225,7 @@ class NativeStateContracts(unittest.TestCase):
             ):
                 self.controller.handle({}, "schedule")
         self.assertIn(
-            "- [x] #52\n\n  > **Assignee** @harrisonyhq · **Pull requests** -",
+            "| #52 | - | @harrisonyhq | closed |",
             self.api.items[50]["body"],
         )
         self.assertIn(

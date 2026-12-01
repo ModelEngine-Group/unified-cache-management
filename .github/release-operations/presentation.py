@@ -4,7 +4,7 @@ import json
 import os
 from html import escape
 
-from syntax import OperationError
+from syntax import PENDING_REQUIREMENTS, OperationError, sections
 
 NAV_START = "<!-- ucm-release-navigation:start -->"
 NAV_END = "<!-- ucm-release-navigation:end -->"
@@ -83,7 +83,23 @@ def update_attention(body, *, warnings=None, pin_warning=None):
     return set_checklist_region(body, "attention", content)
 
 
-def release_body(body, state, repository):
+def release_body(body, state, repository, *, requirements_view=None):
+    if requirements_view:
+        _, headings = sections(body)
+        if pending := headings.get(PENDING_REQUIREMENTS):
+            _, old = checklist_region(body, "requirements-project")
+            _, link = checklist_region(
+                "",
+                "requirements-project",
+                f"### [📋 Requirements for {state['version']} →]({requirements_view})",
+            )
+            if old:
+                body = body.replace(old, link, 1)
+            else:
+                lines = body.splitlines(keepends=True)
+                lines.insert(pending[0] - 1, link + "\n\n")
+                body = "".join(lines)
+
     if "### Release Information" in body:
         navigation = []
         if state.get("milestone"):
@@ -118,26 +134,21 @@ def release_body(body, state, repository):
 
     rows = []
     entries = {str(e["number"]): e for e in state["scope"].values()}
-    bugs = state.get("bugs", {})
-    entries.update({n: entries.get(n, {}) for n in bugs})
-    first_bug = next(iter(bugs), None)
+    entries.update({n: entries.get(n, {}) for n in state.get("bugs", {})})
     for number, entry in entries.items():
-        if number == first_bug and rows:
-            rows.append("---")
         observed = state.get("observed", {}).get(number, {})
         owners = observed.get(
             "assignees", ([entry["developer"]] if entry.get("developer") else [])
         )
         assignee = ", ".join("@" + owner for owner in owners) or "-"
         pull_requests = ", ".join(requests.get(int(number), [])) or "-"
-        checked = "x" if observed.get("state") == "closed" else " "
         rows.append(
-            f"- [{checked}] #{number}\n\n"
-            f"  > **Assignee** {assignee} · **Pull requests** {pull_requests}"
+            f"| #{number} | {pull_requests} | {assignee} | {observed.get('state', 'open')} |"
         )
     overview = (
         "### Release Overview\n\nAutomatically maintained by the release bot.\n\n"
-        + "\n\n".join(rows)
+        "| Issue | Pull requests | Assignee | State |\n| --- | --- | --- | --- |\n"
+        + "\n".join(rows)
     )
     return set_checklist_region(body, "overview", overview)
 
