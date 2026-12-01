@@ -1527,7 +1527,7 @@ class RepositoryOperations(unittest.TestCase):
                                 "options": [
                                     {"name": n, "id": n}
                                     for n in [
-                                        "Ready",
+                                        "New",
                                         "In progress",
                                         "In review",
                                         "Done",
@@ -1745,6 +1745,10 @@ class RepositoryOperations(unittest.TestCase):
         self.assertEqual(self.api.project_statuses[project_item]["name"], "In progress")
 
     def test_bug_status_matches_merge_and_issue_state(self):
+        self.assertEqual(
+            bug_progress(False, set(), False, already_fixing=False),
+            ("status:triage", "New"),
+        )
         self.assertEqual(
             bug_progress(False, {"9"}, True, already_fixing=True),
             ("status:verification", "In review"),
