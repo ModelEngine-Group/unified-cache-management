@@ -128,7 +128,6 @@ std::shared_ptr<ConnectionChannel> ConnectionManager::SelectConnection(
     const auto policy = routingPolicy_;
     const auto policyName = policy == RoutingPolicy::LEAST_LOADED ? "LEAST_LOADED" : "ROUND_ROBIN";
 
-    std::vector<std::shared_ptr<ConnectionChannel>> candidates;
     if (excludedChannels.empty()) {
         auto channel =
             policy == RoutingPolicy::LEAST_LOADED ? SelectByLeastLoaded() : SelectByRoundRobin();
@@ -145,20 +144,20 @@ std::shared_ptr<ConnectionChannel> ConnectionManager::SelectConnection(
         return channel;
     }
 
-    // Two-level failover preference: channels in groups outside the excluded
-    // channels' groups first, then same-group non-excluded channels as the
-    // fallback. Exclusion itself uses channel object identity.
+    // Two-level failover preference (see the tier selection below): channels
+    // in groups outside the excluded channels' groups first, then same-group
+    // non-excluded channels as the fallback.
     std::vector<std::uint32_t> excludedGroups;
     for (const auto& channel : excludedChannels) {
         if (channel == nullptr) { continue; }
         excludedGroups.push_back(channel->GetGroup()->GetGroupId());
     }
 
+    std::vector<std::shared_ptr<ConnectionChannel>> crossGroup;
+    std::vector<std::shared_ptr<ConnectionChannel>> sameGroup;
     {
         std::lock_guard<std::mutex> cacheLock(channelCacheMu_);
         if (cacheDirty_.load(std::memory_order_acquire)) { RebuildChannelCache(); }
-        std::vector<std::shared_ptr<ConnectionChannel>> crossGroup;
-        std::vector<std::shared_ptr<ConnectionChannel>> sameGroup;
         for (const auto& channel : channelCache_) {
             if (channel->GetState() != ChannelState::ACTIVE) { continue; }
             if (std::find(excludedChannels.begin(), excludedChannels.end(), channel) !=
@@ -174,12 +173,17 @@ std::shared_ptr<ConnectionChannel> ConnectionManager::SelectConnection(
                 crossGroup.push_back(channel);
             }
         }
-        candidates = std::move(crossGroup);
-        candidates.insert(candidates.end(), std::make_move_iterator(sameGroup.begin()),
-                          std::make_move_iterator(sameGroup.end()));
     }
 
-    auto selected = SelectByPolicyLocked(candidates);
+    // Two-level failover preference, applied tier by tier: the routing policy
+    // runs over the cross-group candidates first; the same-group non-excluded
+    // channels are consulted only when the first tier yields nothing (empty,
+    // all non-ACTIVE, or all at the inflight limit). A flat concatenated
+    // list would not express this preference: round-robin starts at a global
+    // index unrelated to the tier boundary, and least-loaded picks the
+    // minimum-inflight channel regardless of tier.
+    auto selected = SelectByPolicyLocked(crossGroup);
+    if (!selected) { selected = SelectByPolicyLocked(sameGroup); }
     if (selected) {
         KV_DEBUG(
             "ConnectionManager::SelectConnection policy={} failover ch_id={} group_id={} "
