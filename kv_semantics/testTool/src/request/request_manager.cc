@@ -242,10 +242,10 @@ bool ParseBatchEntry(OrcOp op, const std::vector<std::string> &fields, const std
 }
 
 /**
- * entry 级 kv 协议约束前置校验（对齐协议层 BatchStore/BatchRetrieve 的 INVALID_ARGUMENT
- * 校验，让非法输入在启动期报错而非运行期以任务失败暴露）：key 低 64 位非全 0（CacheKey
- * 全 0 协议拒绝）；offset 与 length 512 字节对齐、length 非 0 且不超 24 位上限仅对
- * get/put 校验（exist/delete 无数据面字段）；违规返回 false 并经 reason 带回具体原因
+ * entry 级 kv 协议约束前置校验（key 低 64 位非全 0（CacheKey 全 0 协议拒绝）；offset
+ * 512 字节对齐、length 非 0 且不超 24 位上限仅对 get/put 校验（exist/delete 无数据面
+ * 字段）；违规返回 false 并经 reason 带回具体原因。length 不做 512 对齐校验——支持
+ * 非 512 整数倍数据下发，对端是否接受由协议层按其版本裁决）
  */
 bool ValidateEntry(OrcOp op, const RequestOrc &entry, std::string &reason)
 {
@@ -260,10 +260,6 @@ bool ValidateEntry(OrcOp op, const RequestOrc &entry, std::string &reason)
     }
     if (entry.length == 0) {
         reason = "length is zero";
-        return false;
-    }
-    if (entry.length % kv::kAlignmentBytes != 0) {
-        reason = "length " + std::to_string(entry.length) + " not 512B aligned";
         return false;
     }
     if (entry.length > 0xFFFFFF) {
