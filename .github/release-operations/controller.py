@@ -33,9 +33,11 @@ from presentation import (
     report_result,
     update_attention,
 )
+from requirements_project import sync_requirements_project
 from syntax import (
     OperationError,
     bind_entries,
+    clear_pending_requirements,
     parse_release,
     patch_pull_requests,
     patch_references,
@@ -43,6 +45,10 @@ from syntax import (
 
 ORIGIN = "<!-- ucm-origin:{release}:{key} -->"
 ARCHIVE_LABEL = "release-bug-archive"
+BUG_STATUS_LABELS = {"bug:triage", "bug:fixing", "bug:verification", "bug:verified"}
+LEGACY_BUG_STATUS_LABELS = {
+    label.replace("bug:", "status:", 1) for label in BUG_STATUS_LABELS
+}
 
 
 def has_label(issue, label):
@@ -53,12 +59,12 @@ def bug_progress(
     closed: bool, merged: set[str], has_pr: bool, *, already_fixing: bool
 ) -> tuple[str, str]:
     if closed:
-        return "status:verified", "Done"
+        return "bug:verified", "Done"
     if merged:
-        return "status:verification", "In review"
+        return "bug:verification", "In review"
     if has_pr or already_fixing:
-        return "status:fixing", "In progress"
-    return "status:triage", "Ready"
+        return "bug:fixing", "In progress"
+    return "bug:triage", "New"
 
 
 class GitHub:
@@ -174,6 +180,7 @@ class Controller(
         self._native_issue_snapshot = {}
         self._project_memberships = None
         self._creation_snapshot = {}
+        self._repository_labels = None
         self._checklists = {}
         self._milestone_items = {}
         self._archives = {}
@@ -218,7 +225,9 @@ class Controller(
             self._archives[release] = next(iter(archives), None)
         return self._archives[release]
 
-    def create_or_recover(self, release, milestone, key, title, body, label):
+    def create_or_recover(
+        self, release, milestone, key, title, body, label, *, initial_labels=()
+    ):
         marker = ORIGIN.format(release=release, key=key)
         cache_key = (milestone, label)
         if cache_key not in self._creation_snapshot:
@@ -241,7 +250,7 @@ class Controller(
             {
                 "title": title,
                 "body": marker + "\n\n" + body,
-                "labels": [label],
+                "labels": [label, *initial_labels],
                 "milestone": milestone,
             },
         )
@@ -357,6 +366,7 @@ class Controller(
             raise OperationError("版本入口需要 release 标签")
         parsed = parse_release(source["body"], self.repository, read_pr_requests=True)
         entries = parsed["entries"]
+        pending_intake = parsed.get("pending_intake", False)
         target = milestone_number(source)
         archive = self.archive(release)
         initialized = (
@@ -475,6 +485,7 @@ class Controller(
         self._archives[release] = archive
 
         objects = {}
+        applied = []
         for entry in entries:
             number = entry["number"]
             if number is None:
@@ -488,14 +499,16 @@ class Controller(
                     entry["title"],
                     description,
                     "requirement",
+                    initial_labels=("req:new",),
                 )
             else:
                 item = existing[number]
             fields = {"milestone": target}
             if entry["developer"]:
                 fields["assignees"] = [entry["developer"]]
-            self.patch_issue(item, fields)
+            item = self.patch_issue(item, fields)
             objects[entry["key"]] = item["number"]
+            applied.append(item)
 
         latest = self.issue(release)
         expected = dict(parsed, entries=bind_entries(entries, objects))
@@ -507,19 +520,45 @@ class Controller(
             raise OperationError(
                 "Release body changed while applying the plan; retry the command"
             )
-        patched = patch_references(latest["body"], objects, self.repository)
-        latest = self.patch_issue(latest, {"body": patched})
+        if not pending_intake:
+            patched = patch_references(latest["body"], objects, self.repository)
+            latest = self.patch_issue(latest, {"body": patched})
         self.link_requested_pull_requests(expected["entries"])
         pin_warning = self.release_pin(release) if not initialized else None
+        if pending_intake and applied:
+            # GitHub's Milestone listing can lag an Issue write in this same run.
+            items = self.milestone_items(target)
+            listed = {item["number"] for item in items}
+            items.extend(
+                item
+                for item in applied
+                if item["number"] not in listed and milestone_number(item) == target
+            )
         state = self.reconcile(release, source=latest)
         latest = self.issue(release)
-        updated = save_plan_baseline(latest["body"], expected)
+        updated = latest["body"]
+        if pending_intake:
+            if parse_release(updated, self.repository, read_pr_requests=True) != parsed:
+                raise OperationError(
+                    "Pending Requirements changed while applying the plan; retry the command"
+                )
+            if any(str(number) not in state["observed"] for number in objects.values()):
+                raise OperationError(
+                    "Applied requirements are not visible in the Milestone yet; retry the command"
+                )
+            updated = clear_pending_requirements(updated)
+            expected = dict(expected, entries=[])
+        updated = save_plan_baseline(
+            updated, expected, reset_check=pending_intake and bool(entries)
+        )
         if pin_warning:
             updated = update_attention(updated, pin_warning=pin_warning)
         self.patch_issue(latest, {"body": updated})
-        report_result(
-            "Release plan applied", {"checklist": release, "milestone": version}
-        )
+        self.refresh_requirements_project(applied)
+        result = {"checklist": release, "milestone": version}
+        if pending_intake:
+            result["processed_requirements"] = list(objects.values())
+        report_result("Release plan applied", result)
         return state
 
     def refresh_release_body(self, source, state, rows):
@@ -530,13 +569,18 @@ class Controller(
             if pr["conflict"]
         ]
         try:
-            parse_release(original, self.repository, read_pr_requests=True)
-            body = patch_pull_requests(original, rows, self.repository)
+            plan = parse_release(original, self.repository, read_pr_requests=True)
+            body = original
+            if not plan.get("pending_intake"):
+                body = patch_pull_requests(original, rows, self.repository)
         except OperationError as error:
             print(f"Cannot refresh PR references for #{source['number']}: {error}")
             warnings.append(f"Checklist requires attention · {error}")
             body = original
-        patched = release_body(body, state)
+        view = self.config.get("requirements_project", {}).get("views", {})
+        patched = release_body(
+            body, state, self.repository, requirements_view=view.get(state["version"])
+        )
         _, attention = checklist_region(original, "attention")
         pin_warning = None
         if any(line.startswith(PIN_WARNING_PREFIX) for line in attention.splitlines()):
@@ -602,16 +646,27 @@ class Controller(
         rows = self.sync_pull_requests(state, set(items) - containers)
         if "Bugfix" in self.config["projects"]:
             self.prefetch_memberships(state["bugs"].values())
+        if state["bugs"] and self._repository_labels is None:
+            self._repository_labels = {
+                label["name"] for label in self.api.pages("labels")
+            }
         for number, bug in state["bugs"].items():
             related = rows.get(int(number), [])
             labels = [entry["name"] for entry in bug["labels"]]
-            status_labels = {entry for entry in labels if entry.startswith("status:")}
+            status_labels = set(labels) & (BUG_STATUS_LABELS | LEGACY_BUG_STATUS_LABELS)
             label, project_status = bug_progress(
                 bug["state"] == "closed",
                 {pr["number"] for pr in related if pr["merged_at"]},
                 bool(related),
-                already_fixing="status:fixing" in status_labels,
+                already_fixing=bool({"bug:fixing", "status:fixing"} & status_labels),
             )
+            # Keep the old label usable until its repository label is renamed.
+            legacy = label.replace("bug:", "status:", 1)
+            if (
+                label not in self._repository_labels
+                and legacy in self._repository_labels
+            ):
+                label = legacy
             if status_labels != {label} or "bug" not in labels:
                 desired = [entry for entry in labels if entry not in status_labels]
                 if "bug" not in desired:
@@ -631,13 +686,39 @@ class Controller(
         if permission not in ("admin", "maintain", "write"):
             raise OperationError("此操作需要仓库 write、maintain 或 admin 权限")
 
+    def refresh_requirements_project(self, issues=None):
+        project = self.config.get("requirements_project")
+        if not project:
+            return
+        try:
+            if issues is None:
+                issues = self.api.pages("issues?state=all&labels=requirement")
+            sync_requirements_project(
+                self.api,
+                project,
+                [
+                    issue
+                    for issue in issues
+                    if "pull_request" not in issue and has_label(issue, "requirement")
+                ],
+            )
+        except (OperationError, subprocess.TimeoutExpired) as error:
+            print(f"Requirements Project synchronization failed: {error}")
+
     def handle(self, event, event_name):
         with self.snapshots():
             if event_name == "issue_comment":
                 self.handle_command(event)
             elif event_name in ("schedule", "workflow_dispatch"):
+                self.refresh_requirements_project()
                 self.reconcile_all()
             else:
+                if event_name == "issues" and has_label(
+                    event.get("issue") or {}, "requirement"
+                ):
+                    self.refresh_requirements_project(
+                        [self.issue(event["issue"]["number"])]
+                    )
                 self.reconcile_all(event)
 
     def handle_command(self, event):
