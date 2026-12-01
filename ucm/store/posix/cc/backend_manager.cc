@@ -69,8 +69,8 @@ static Status VerifySharedFilesystem(const SpaceLayout& layout,
 
     const auto primaryProbe = layout.ArchivedFilePath(backends[0], probeId) + ".same_fs_probe";
     PosixFile primaryFile{primaryProbe};
-    auto writeFlags = PosixFile::OpenFlag::CREATE | PosixFile::OpenFlag::WRITE_ONLY |
-                      PosixFile::OpenFlag::EXCL;
+    auto writeFlags =
+        PosixFile::OpenFlag::CREATE | PosixFile::OpenFlag::WRITE_ONLY | PosixFile::OpenFlag::EXCL;
     if (ioDirect) { writeFlags |= PosixFile::OpenFlag::DIRECT; }
     auto status = primaryFile.Open(writeFlags);
     if (status.Failure()) {
@@ -209,9 +209,9 @@ Status BackendManager::Setup(const Config& config, const SpaceLayout* layout)
             config.timeoutMs);
         if (status.Failure()) {
             if (status == Status::Timeout()) {
-                auto message = fmt::format(
-                    "Shared-filesystem check across {} storage backends timed out: {}",
-                    storageBackends_.size(), status);
+                auto message =
+                    fmt::format("Shared-filesystem check across {} storage backends timed out: {}",
+                                storageBackends_.size(), status);
                 UC_ERROR("{}", message);
                 return Status{status.Underlying(), std::move(message)};
             }
