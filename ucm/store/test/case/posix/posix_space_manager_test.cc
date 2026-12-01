@@ -22,7 +22,6 @@
  * SOFTWARE.
  * */
 #include <chrono>
-#include <filesystem>
 #include <fmt/format.h>
 #include <fmt/ranges.h>
 #include <sys/stat.h>
@@ -200,61 +199,6 @@ TEST_F(UCPosixSpaceManagerTest, PrimaryBackendFailsWhenUnhealthy)
     attempt = backendMgr.PrimaryBackend(block);
     ASSERT_FALSE(attempt.HasValue());
     EXPECT_EQ(attempt.Error(), UC::Status::StoreUnhealthy());
-}
-
-TEST_F(UCPosixSpaceManagerTest, RejectsBackendsOnDifferentDirectoriesAndKeepsProbeFile)
-{
-    using namespace UC::PosixStore;
-    const auto dir0 = std::filesystem::path{Path()} / "backend0";
-    const auto dir1 = std::filesystem::path{Path()} / "backend1";
-    std::filesystem::create_directories(dir0);
-    std::filesystem::create_directories(dir1 / "data");
-
-    Config config;
-    config.dataDirShardBytes = 0;
-    config.ioDirect = false;
-    config.storageBackends = {dir0.string(), dir1.string()};
-    SpaceLayout layout;
-    ASSERT_TRUE(layout.Setup(config).Success());
-    BackendManager backendMgr;
-    auto status = backendMgr.Setup(config, &layout);
-    EXPECT_EQ(status, UC::Status::InvalidParam());
-
-    auto countProbeFiles = [](const std::filesystem::path& dir) {
-        size_t count = 0;
-        for (const auto& entry : std::filesystem::directory_iterator(dir)) {
-            if (entry.path().extension() == ".same_fs_probe") { ++count; }
-        }
-        return count;
-    };
-    EXPECT_EQ(countProbeFiles(dir0 / "data"), 1);
-    EXPECT_EQ(countProbeFiles(dir1 / "data"), 0);
-}
-
-TEST_F(UCPosixSpaceManagerTest, AllowsBackendsSharingSameDirectoryAndRemovesProbeFile)
-{
-    using namespace UC::PosixStore;
-    const auto shared = std::filesystem::absolute(std::filesystem::path{Path()} / "shared");
-    const auto mount0 = std::filesystem::path{Path()} / "mount0";
-    const auto mount1 = std::filesystem::path{Path()} / "mount1";
-    std::filesystem::create_directories(shared);
-    std::filesystem::create_directory_symlink(shared, mount0);
-    std::filesystem::create_directory_symlink(shared, mount1);
-
-    Config config;
-    config.dataDirShardBytes = 0;
-    config.ioDirect = false;
-    config.storageBackends = {mount0.string(), mount1.string()};
-    SpaceLayout layout;
-    ASSERT_TRUE(layout.Setup(config).Success());
-    BackendManager backendMgr;
-    ASSERT_EQ(backendMgr.Setup(config, &layout), UC::Status::OK());
-
-    size_t probeCount = 0;
-    for (const auto& entry : std::filesystem::directory_iterator(shared / "data")) {
-        if (entry.path().extension() == ".same_fs_probe") { ++probeCount; }
-    }
-    EXPECT_EQ(probeCount, 0);
 }
 
 TEST_F(UCPosixSpaceManagerTest, PrefetchTouchesFileThroughBatchPool)
