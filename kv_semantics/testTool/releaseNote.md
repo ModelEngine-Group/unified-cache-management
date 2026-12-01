@@ -4,6 +4,10 @@
 
 更新约定：每个工作日中午 / 晚 24 点汇总当日变化更新本文件。语法与配置的完整说明以 `input/readme.md`、`conf/test_config.conf` 行内注释与 `sop/` 目录为准。
 
+## 2026-12-01
+
+- 变更：input 的 get/put length 取消 512 字节对齐启动期校验，支持非 512 整数倍数据下发；key 低 64 位非全 0、offset 512 对齐、length 非 0 且不超 0xFFFFFF（24 位）的启动期校验保留。注意：当前版本协议层编码校验（BatchStore/BatchRetrieve）仍按 512 对齐拒绝非对齐 length，真实链路下非对齐值以运行期错误码暴露，协议侧放开后即可全链路生效。
+
 ## 2026-11-30
 
 - 变更：生成式批量 num 取消 65536 上限，批规模由使用者自定（仍要求正整数）；put/get 批条数超过 buffercount 时该任务按 build failed 跳过，进程以失败码退出。

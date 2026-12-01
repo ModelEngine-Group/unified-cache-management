@@ -59,8 +59,8 @@ using FlowStep = std::variant<OrcTask, SleepStep>;
  * batch 头（必带非空 ns=x / ns x）开始至 /batch 结束聚合（文件结束时未闭合的 batch
  * 属非法输入，报错退出）、单行四字段（ns key offset length，ns 为必填非空的 namespace
  * 名字符串）；entry 字段须满足 kv 协议约束
- * （key 低 64 位非全 0、offset/length 512 字节对齐、length 非 0 且不超 24 位上限），
- * 违规启动即报错；
+ * （key 低 64 位非全 0、offset 512 字节对齐、length 非 0 且不超 24 位上限——length
+ * 不校验 512 对齐，支持非 512 整数倍数据下发），违规启动即报错；
  * 生成式 batch 头（op batch ns=x num=N [offset=o length=l] key_random_id=seed）：
  * 以 seed 初始化 mt19937_64 连续生成 N 条随机 key（同 seed 可复现、key 非连续），
  * 批内不允许再出现手工 entry 行；

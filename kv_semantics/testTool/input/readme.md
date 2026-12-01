@@ -15,7 +15,7 @@ get / put: optype batch ns=x num=N offset=o length=l key_random_id=seed
 /batch
 exist / delete: optype batch ns=x num=N key_random_id=seed（不带 offset/length，多写启动报错）
 /batch
-key 生成规则：以 key_random_id 为种子初始化 mt19937_64（C++ 标准随机数引擎，跨平台结果一致），连续取 N 个 64 位随机数作为 N 条 key 的低 64 位（高 16 位为 0）——同 seed 必得同一 key 序列（可复现），key 天然非连续。num 为正整数、不设上限，规模由使用者自行权衡（put/get 每条 entry 独占一块 value 缓冲，条数超过 buffercount 的任务按 build failed 跳过）；offset/length 为本批全部 entry 共用值（须满足 512 字节对齐等协议约束）；value 走缺省规则（同上：testmode=1 系统生成种子串）。生成式 batch 头与手工 batch 头不可混用：头行出现 num= / key_random_id= 即按生成式解析（未知键、重复键、缺必填键均启动报错），批内出现任何手工 entry 行启动报错。
+key 生成规则：以 key_random_id 为种子初始化 mt19937_64（C++ 标准随机数引擎，跨平台结果一致），连续取 N 个 64 位随机数作为 N 条 key 的低 64 位（高 16 位为 0）——同 seed 必得同一 key 序列（可复现），key 天然非连续。num 为正整数、不设上限，规模由使用者自行权衡（put/get 每条 entry 独占一块 value 缓冲，条数超过 buffercount 的任务按 build failed 跳过）；offset/length 为本批全部 entry 共用值（offset 须 512 字节对齐；length 须非 0 且不超 0xFFFFFF，不再要求 512 对齐）；value 走缺省规则（同上：testmode=1 系统生成种子串）。生成式 batch 头与手工 batch 头不可混用：头行出现 num= / key_random_id= 即按生成式解析（未知键、重复键、缺必填键均启动报错），批内出现任何手工 entry 行启动报错。
 
 其中value可省略：
 value是固定字段（op ns key offset length）之后的剩余全部内容，允许包含空格。
@@ -33,7 +33,7 @@ ns 是请求级 namespace 名（字符串，可与数字形式的名字）：经
 
 其他规则：
 get/put 单 key 行必须四字段（ns key offset length），缺 ns（仅三字段 key offset length）启动报错退出；exist/delete 单 key 行必须两字段（ns key），多写 offset/length/value 启动报错退出（exist/delete 无数据面，这些字段没有语义）
-字段须满足 kv 协议约束（协议层 BatchStore/BatchRetrieve 的校验规则）：key 低 64 位不能为全 0（key=0 非法，对全部操作生效）、offset 与 length 均须 512 字节对齐、length 不能为 0、length 上限 0xFFFFFF（24 位）——后三条仅对 get/put 校验（exist/delete 无这些字段）。违反任一约束在程序启动时报错退出（fail-fast），不会等到运行期以任务失败暴露
+字段须满足 kv 协议约束：key 低 64 位不能为全 0（key=0 非法，对全部操作生效）、offset 须 512 字节对齐、length 不能为 0 且上限 0xFFFFFF（24 位）——后两条仅对 get/put 校验（exist/delete 无这些字段）。length 不再要求 512 字节对齐（支持非 512 整数倍数据下发）：非对齐 length 启动期放行；注意当前版本协议层编码校验（BatchStore/BatchRetrieve）仍按 512 对齐拒绝非对齐值，真实链路下会以运行期错误码暴露，协议侧放开后即可全链路生效。违反前置校验的约束在程序启动时报错退出（fail-fast），不会等到运行期以任务失败暴露
 对文件逐行读取，去掉尾部\n，如果最后一个字符是\r去掉，行首尾trim，trim字符集是空格和\t
 trim后为空，跳过该行。trim后以sleep开头，按sleep处理
 提取行首操作符，提取失败则启动报错退出
