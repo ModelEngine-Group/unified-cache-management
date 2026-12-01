@@ -58,6 +58,10 @@ def coalesce_ranges(ranges):
     """Compare byte coverage independently of contiguous DMA segment merging."""
     merged = []
     for offset, pointer, size in sorted(ranges, key=lambda item: (item[1], item[0])):
+        if merged and pointer < merged[-1][1] + merged[-1][2]:
+            raise AssertionError(
+                f"Overlapping device range: {merged[-1]} and {(offset, pointer, size)}"
+            )
         if merged and (
             merged[-1][0] + merged[-1][2] == offset
             and merged[-1][1] + merged[-1][2] == pointer

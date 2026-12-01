@@ -155,12 +155,12 @@ def _dump_raw_kv_cache_config(kv_cache_config: KVCacheConfig, rank: int | None) 
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8") as config_file:
         json.dump(payload, config_file, indent=2, ensure_ascii=False, default=str)
-    print(
-        f"[ucm-v2] raw KVCacheConfig dumped to {path} "
-        f"(num_blocks={payload['num_blocks']}, "
-        f"tensors={len(kv_cache_config.kv_cache_tensors)}, "
-        f"groups={len(kv_cache_config.kv_cache_groups)})",
-        flush=True,
+    logger.info(
+        "[ucm-v2] raw KVCacheConfig dumped to %s (num_blocks=%s, tensors=%d, groups=%d)",
+        path,
+        payload["num_blocks"],
+        len(kv_cache_config.kv_cache_tensors),
+        len(kv_cache_config.kv_cache_groups),
     )
 
 
@@ -206,6 +206,92 @@ def _resolve_state_shard_ranks(
             )
         state_shard_ranks[group.group_id] = tuple(shard.shard_rank for shard in shards)
     return state_shard_ranks
+
+
+def _normalize_hf_overrides(hf_overrides: Any) -> Any:
+    """Convert ModelConfig.hf_overrides into a deterministic JSON-safe value."""
+    if not hf_overrides:
+        return None
+    if callable(hf_overrides):
+        return f"{hf_overrides.__module__}.{hf_overrides.__qualname__}"
+    return dict(hf_overrides)
+
+
+def _compute_fingerprint(
+    vllm_config: VllmConfig,
+    kv_cache_config: KVCacheConfig,
+    spec: UCMKVCacheSpec,
+    parallel_topology: ParallelTopology,
+    *,
+    device_type: str,
+    model_dtype: str,
+    requested_chunk_size: int | None,
+    use_layerwise: bool,
+) -> str:
+    """Hash all model, parallel and layout settings that affect stored bytes."""
+    model_config = vllm_config.model_config
+    speculative_config = vllm_config.speculative_config
+    additional_config = vllm_config.additional_config or {}
+    attention_config = getattr(vllm_config, "attention_config", None)
+    fingerprint_schema = {
+        "device_type": device_type,
+        "model_dtype": model_dtype,
+        "chunk_size": (
+            requested_chunk_size if parallel_topology.pp_size > 1 else spec.chunk_size
+        ),
+        "parallel_topology": asdict(parallel_topology),
+        "format_version": UCM_CHUNK_ID_VERSION,
+        "use_layerwise": use_layerwise,
+        "model_identity": {
+            "model": Path(model_config.model.rstrip("/")).name,
+            "revision": model_config.revision,
+            "code_revision": model_config.code_revision,
+            "hf_overrides": _normalize_hf_overrides(
+                getattr(model_config, "hf_overrides", None)
+            ),
+        },
+        "quantization": getattr(model_config, "quantization", None),
+        "speculative": (
+            {
+                "method": speculative_config.method,
+                "num_speculative_tokens": speculative_config.num_speculative_tokens,
+            }
+            if speculative_config is not None
+            else None
+        ),
+        "sparse": {
+            "enable_sparse_sfa_c8": bool(
+                additional_config.get("enable_sparse_sfa_c8", False)
+            ),
+            "enable_sparse_li_c8": bool(
+                additional_config.get("enable_sparse_li_c8", False)
+            ),
+            "indexer_kv_dtype": getattr(attention_config, "indexer_kv_dtype", None),
+        },
+        "kv_dtype": vllm_config.cache_config.cache_dtype,
+        "mamba_dtype": vllm_config.cache_config.mamba_cache_dtype,
+        "mamba_ssm_dtype": vllm_config.cache_config.mamba_ssm_cache_dtype,
+        "kv_cache_layout": kv_cache_config.kv_cache_layout,
+        # vLLM decides which groups are stored; a change makes new records.
+        "stored_groups": [
+            (group.group_id, group.block_size)
+            for group in spec.groups
+            if group.is_persistent
+        ],
+        "ascend_gqa_head_first": (
+            envs.VLLM_KV_CACHE_LAYOUT in ("LBHNC", "HND")
+            if device_type == "npu"
+            else None
+        ),
+    }
+    if is_block_first_layout(kv_cache_config, device_type):
+        # Group spans include page padding but exclude the unused slot tail.
+        fingerprint_schema["block_first_store_format"] = 2
+    return hashlib.sha256(
+        json.dumps(
+            fingerprint_schema, sort_keys=True, separators=(",", ":"), default=str
+        ).encode()
+    ).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -274,7 +360,7 @@ class UCMRuntimeContext:
             chunk_size = int(chunk_size)
         parallel_topology = ParallelTopology.from_config(vllm_config)
         rank = (
-            ParallelRank(*_worker_parallel_ranks(parallel_topology))
+            _worker_parallel_ranks(parallel_topology)
             if role == KVConnectorRole.WORKER
             else None
         )
@@ -310,8 +396,6 @@ class UCMRuntimeContext:
                 vllm_config, kv_cache_config, spec, parallel_topology
             )
         model_dtype = str(vllm_config.model_config.dtype).rsplit(".", 1)[-1]
-        speculative_config = vllm_config.speculative_config
-        additional_config = vllm_config.additional_config or {}
         use_layerwise = bool(launch_config.get("use_layerwise", device_type != "cuda"))
         if device_type == "cuda" and use_layerwise:
             logger.warning(
@@ -319,61 +403,16 @@ class UCMRuntimeContext:
                 "Overriding use_layerwise=True with False."
             )
             use_layerwise = False
-        fingerprint_schema = {
-            "device_type": device_type,
-            "model_dtype": model_dtype,
-            "chunk_size": (
-                chunk_size if parallel_topology.pp_size > 1 else spec.chunk_size
-            ),
-            "parallel_topology": asdict(parallel_topology),
-            "format_version": UCM_CHUNK_ID_VERSION,
-            "use_layerwise": use_layerwise,
-            "model_identity": {
-                "model": vllm_config.model_config.model.rstrip("/"),
-                "revision": vllm_config.model_config.revision,
-                "code_revision": vllm_config.model_config.code_revision,
-            },
-            "speculative": (
-                {
-                    "method": speculative_config.method,
-                    "num_speculative_tokens": speculative_config.num_speculative_tokens,
-                }
-                if speculative_config is not None
-                else None
-            ),
-            "sparse": {
-                "enable_sparse_sfa_c8": bool(
-                    additional_config.get("enable_sparse_sfa_c8", False)
-                ),
-                "enable_sparse_li_c8": bool(
-                    additional_config.get("enable_sparse_li_c8", False)
-                ),
-            },
-            "model": vllm_config.model_config.hf_text_config.to_dict(),
-            "kv_dtype": vllm_config.cache_config.cache_dtype,
-            "mamba_dtype": vllm_config.cache_config.mamba_cache_dtype,
-            "mamba_ssm_dtype": vllm_config.cache_config.mamba_ssm_cache_dtype,
-            "kv_cache_layout": kv_cache_config.kv_cache_layout,
-            # vLLM decides which groups are stored; a change makes new records.
-            "stored_groups": [
-                (group.group_id, group.block_size)
-                for group in spec.groups
-                if group.is_persistent
-            ],
-            "ascend_gqa_head_first": (
-                envs.VLLM_KV_CACHE_LAYOUT in ("LBHNC", "HND")
-                if device_type == "npu"
-                else None
-            ),
-        }
-        if is_block_first_layout(kv_cache_config, device_type):
-            # Group spans include page padding but exclude the unused slot tail.
-            fingerprint_schema["block_first_store_format"] = 2
-        fingerprint = hashlib.sha256(
-            json.dumps(
-                fingerprint_schema, sort_keys=True, separators=(",", ":")
-            ).encode()
-        ).hexdigest()
+        fingerprint = _compute_fingerprint(
+            vllm_config,
+            kv_cache_config,
+            spec,
+            parallel_topology,
+            device_type=device_type,
+            model_dtype=model_dtype,
+            requested_chunk_size=chunk_size,
+            use_layerwise=use_layerwise,
+        )
         logger.info(
             "UCM fingerprint=%s model=%s device=%s dtype=%s chunk_size=%d "
             "topology=%s layerwise=%s",

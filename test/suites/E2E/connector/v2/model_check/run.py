@@ -349,9 +349,10 @@ def run(args, cleanup, scratch, kv_device):
         loads = checkpoints = {}
         if not prefix_loaded and hit:
             loads = expected_records(*geometry, 0, hit, state_load_target=end)
-            checkpoints = expected_records(
-                *geometry, 0, hit, state_load_target=hit, only_state=True
-            )
+            if end > hit:
+                checkpoints = expected_records(
+                    *geometry, 0, hit, state_load_target=hit, only_state=True
+                )
         check_batches(
             worker.connector_worker,
             meta.load_plans,

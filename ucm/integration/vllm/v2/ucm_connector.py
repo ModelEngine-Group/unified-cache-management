@@ -11,11 +11,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     SupportsHMA,
 )
 
-from .connector_scheduler import (
-    UCMConnectorMetadata,
-    UCMConnectorScheduler,
-)
-from .connector_worker import UCMConnectorWorker, UCMWorkerMetadata
+from .connector_scheduler import UCMConnectorScheduler
+from .connector_worker import UCMConnectorWorker
+from .protocol import UCMConnectorMetadata, UCMWorkerMetadata
 from .runtime import UCMRuntimeContext
 
 if TYPE_CHECKING:

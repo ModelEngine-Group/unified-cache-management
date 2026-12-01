@@ -158,6 +158,7 @@ class UCMKVCacheLayout:
                     topology,
                     rank,
                     groups_by_id[group_id],
+                    group_store_offset=store_size,
                 )
                 self.store_offsets_by_group[group_id] = store_size
                 store_size += layout.whole_chunk_nbytes

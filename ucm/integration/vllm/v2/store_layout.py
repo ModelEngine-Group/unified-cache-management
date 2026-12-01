@@ -37,12 +37,8 @@ def shard_replicas(
         for tp_rank in range(topology.tp_size):
             dcp_shard = 0
             if dcp_sharded and topology.dcp_size > 1:
-                if topology.pcp_size == 1:
-                    dcp_shard = tp_rank % topology.dcp_size
-                elif topology.dcp_size == topology.pcp_size:
-                    dcp_shard = pcp_rank
-                else:
-                    dcp_shard = tp_rank * topology.pcp_size + pcp_rank
+                # vLLM constructs DCP groups over (PP, TP, PCP) order.
+                dcp_shard = (tp_rank * topology.pcp_size + pcp_rank) % topology.dcp_size
             head_shard = tp_rank * tp_shards // topology.tp_size
             if state_shard_ranks is not None:
                 head_shard = state_shard_ranks[pcp_rank * topology.tp_size + tp_rank]
@@ -67,7 +63,7 @@ class GroupStoreLayout:
     # HBM offsets are relative to each segment's local block base.
     segment_byte_offsets_in_block: np.ndarray
     chunk_segment_bytes: np.ndarray
-    # Store offsets are relative to this native group's payload in the object.
+    # Store offsets within the complete policy object.
     chunk_segment_offsets: np.ndarray
     # Local segments' positions in one complete distributed block (1-D).
     block_segment_offsets: np.ndarray
@@ -87,6 +83,8 @@ class GroupStoreLayout:
         parallel_topology: ParallelTopology,
         parallel_rank: ParallelRank,
         metadata_by_stage: Mapping[int, GroupLayoutMetadata],
+        *,
+        group_store_offset: int = 0,
     ) -> GroupStoreLayout:
         """Assemble a full block, expand to a chunk, then create the final layout."""
         group_spec = kv_cache_spec.groups[group_id]
@@ -174,7 +172,10 @@ class GroupStoreLayout:
             * block_segment_bytes[local_segment_slice][None, :]
             // np.uint64(block_token_span),
             chunk_segment_bytes=chunk_segment_bytes[:, local_segment_slice].copy(),
-            chunk_segment_offsets=chunk_segment_offsets[:, local_segment_slice].copy(),
+            chunk_segment_offsets=(
+                chunk_segment_offsets[:, local_segment_slice]
+                + np.uint64(group_store_offset)
+            ),
             block_segment_offsets=block_segment_offsets[local_segment_slice].copy(),
             whole_block_nbytes=int(block_segment_bytes.sum()),
             whole_chunk_nbytes=int(chunk_segment_bytes.sum()),
@@ -188,10 +189,13 @@ class GroupStoreLayout:
         segment_mask: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Final [chunk,entry] offsets, ptrs, sizes; layout compilation is over."""
-        assert self.group_layout is not None
+        if self.group_layout is None:
+            raise RuntimeError(
+                f"KV cache group {self.group_id} has no local layout on this rank"
+            )
         chunk_count = len(token_starts)
         segment_columns = slice(None) if segment_mask is None else segment_mask
-        segment_byte_sizes = self.chunk_segment_bytes[:, segment_columns].copy()
+        segment_byte_sizes = self.chunk_segment_bytes[:, segment_columns]
         blocks_per_chunk = max(self.spec.blocks_per_chunk[self.group_id], 1)
         device_ptrs = self.group_layout.resolve_ptrs(
             vllm_block_ids, segment_mask=segment_mask
@@ -207,7 +211,7 @@ class GroupStoreLayout:
         transfer_shape = (chunk_count, segment_byte_sizes.size)
         return (
             np.broadcast_to(
-                self.chunk_segment_offsets[:, segment_columns].copy().reshape(-1),
+                self.chunk_segment_offsets[:, segment_columns].reshape(-1),
                 transfer_shape,
             ),
             device_ptrs.reshape(transfer_shape),
