@@ -204,26 +204,35 @@ TEST_F(Cache2BackendOnlyBufferTest, SkipsOldReadyAndSharesResultWithLateRank)
     EXPECT_EQ(old.GetState(), State::Ready);
 }
 
-TEST_F(Cache2BackendOnlyBufferTest, DistinctLoadCanJoinSubmittedBackendRead)
+TEST_F(Cache2BackendOnlyBufferTest, DistinctLoadsGetSeparateSlotsForTheSameShard)
 {
     const auto block = MakeBlockId(901);
-    const auto load = MakeBlockId(41);
-    const auto otherLoad = MakeBlockId(42);
-    auto fill = rank0_.Get(block, 0, true, 0, kNoWait, load);
-    ASSERT_TRUE(fill);
-    fill.Value().MarkBackendReadSubmitted();
+    const auto loadA = MakeBlockId(41);
+    const auto loadB = MakeBlockId(42);
+    auto fillA = rank0_.Get(block, 0, true, 0, kNoWait, loadA);
+    ASSERT_TRUE(fillA);
+    ASSERT_TRUE(fillA.Value().Owner());
+    const auto earlyB = rank0_.Get(block, 0, true, 1, kNoWait, loadB);
+    ASSERT_FALSE(earlyB);
+    EXPECT_EQ(earlyB.Error(), Status::Timeout());
 
-    auto joined = rank1_.Get(block, 0, true, 1, kNoWait, otherLoad);
-    ASSERT_TRUE(joined);
-    EXPECT_FALSE(joined.Value().Owner());
-    EXPECT_EQ(joined.Value().SlotIndex(), fill.Value().SlotIndex());
-    fill.Value().MarkReady();
+    auto fillB = rank1_.Get(block, 0, true, 1, kNoWait, loadB);
+    ASSERT_TRUE(fillB);
+    ASSERT_TRUE(fillB.Value().Owner());
+    EXPECT_NE(fillA.Value().SlotIndex(), fillB.Value().SlotIndex());
+    EXPECT_EQ(fillA.Value().GetState(), State::Loading);
+    EXPECT_EQ(fillB.Value().GetState(), State::Loading);
 
-    auto late = rank0_.Get(block, 0, true, 1, kNoWait, otherLoad);
-    ASSERT_TRUE(late);
-    EXPECT_FALSE(late.Value().Owner());
-    EXPECT_EQ(late.Value().SlotIndex(), fill.Value().SlotIndex());
-    EXPECT_EQ(late.Value().GetState(), State::Ready);
+    auto peerA = rank1_.Get(block, 0, true, 0, kNoWait, loadA);
+    auto peerB = rank0_.Get(block, 0, true, 1, kNoWait, loadB);
+    ASSERT_TRUE(peerA);
+    ASSERT_TRUE(peerB);
+    EXPECT_FALSE(peerA.Value().Owner());
+    EXPECT_FALSE(peerB.Value().Owner());
+    EXPECT_EQ(peerA.Value().SlotIndex(), fillA.Value().SlotIndex());
+    EXPECT_EQ(peerB.Value().SlotIndex(), fillB.Value().SlotIndex());
+    fillA.Value().MarkReady();
+    fillB.Value().MarkReady();
 }
 
 TEST_F(Cache2BackendOnlyBufferTest, PreallocationRespectsPreferredRankAndLoad)

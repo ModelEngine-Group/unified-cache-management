@@ -47,7 +47,7 @@ inline constexpr size_t kMaxBuckets{1ULL << 24};
 inline constexpr uint32_t kCtrlMagic{0x55433201U};  // "UC2" + layout version 1.
 
 class CtrlLayout {
-    static constexpr uint32_t kBackendOnlyMagic{0x55434201U};
+    static constexpr uint32_t kBackendOnlyMagic{0x55434202U};
 
 public:
     using BucketLock = SharedMutex;
@@ -77,11 +77,6 @@ public:
             state.store(State::Loading, std::memory_order_relaxed);
             accessed.store(0, std::memory_order_relaxed);
         }
-    };
-    // When all associations are in use, another load takes the miss path.
-    struct BackendLoadSlot {
-        std::array<Detail::LoadId, 4> loads{};
-        std::atomic_bool submitted{false};
     };
     struct RankDataDesc {
         std::atomic<size_t> handle{kInvalid};
@@ -166,7 +161,7 @@ private:
                             bool backendOnly = false)
     {
         auto size = SlotMetaOffset(bucketCount, lockStripeCount) + sizeof(SlotMeta) * slotCount;
-        return backendOnly ? size + sizeof(BackendLoadSlot) * slotCount : size;
+        return backendOnly ? size + sizeof(Detail::LoadId) * slotCount : size;
     }
 
     void Bind(void* base, size_t rankCount, size_t slotsPerRank, size_t bucketCount,
@@ -218,7 +213,7 @@ public:
         for (size_t i = begin; i < end; ++i) {
             ::new (&slots[i]) SlotMeta();
             slots[i].Init();
-            if (backendOnly_) { ::new (&BackendLoadSlots()[i]) BackendLoadSlot(); }
+            if (backendOnly_) { ::new (&BackendLoadIds()[i]) Detail::LoadId{}; }
         }
     }
 
@@ -297,9 +292,9 @@ public:
                                            SlotMetaOffset(bucketCount_, lockStripeCount_));
     }
 
-    BackendLoadSlot* BackendLoadSlots() const
+    Detail::LoadId* BackendLoadIds() const
     {
-        return backendOnly_ ? reinterpret_cast<BackendLoadSlot*>(SlotMetaArr() + slotCount_)
+        return backendOnly_ ? reinterpret_cast<Detail::LoadId*>(SlotMetaArr() + slotCount_)
                             : nullptr;
     }
 

@@ -73,7 +73,7 @@ PP 或跨机 TP 场景需要测试 Posix 命中时，请在启动服务时，为
 
 | 配置项 | 是否必填 | 取值类型 | 取值范围 | 配置说明 |
 | --- | --- | --- | --- | --- |
-| `cache_load_backend_only` | 选填 | bool | 默认 `false` | 测试模式。查询 backend，按 Cache2 原有的 rank 分工读盘。同一次 Load 的各 rank 共享本次结果，并发 Load 可以合并进行中的后端读取。新 Load 跳过已完成的 Cache2 数据。需要配置 backend，并在同一个 Cache2 域内使用一致的设置。 |
+| `cache_load_backend_only` | 选填 | bool | 默认 `false` | 测试模式。查询 backend，按 Cache2 原有的 rank 分工读盘。同一次 Load 的各 rank 共享本次读盘结果。各次独立 Load 分别读盘，即使加载同一个 shard。需要配置 backend，并在同一个 Cache2 域内使用一致的设置。 |
 
 ## Posix 容量回收
 

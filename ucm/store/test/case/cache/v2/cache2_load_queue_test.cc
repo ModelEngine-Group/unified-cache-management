@@ -110,7 +110,6 @@ public:
             buf_->SetSlotStateByIdx(slotIdx_, SlotState::Ready);
             buf_->markedReady_.fetch_add(1, std::memory_order_relaxed);
         }
-        void MarkBackendReadSubmitted() {}
         void MarkFailed()
         {
             if (!owner_) { return; }

@@ -252,7 +252,6 @@ private:
                     AbortDispatchedTask(task, waiter, i, res.Error());
                     return;
                 }
-                if (loadBackendOnly_) { handle.MarkBackendReadSubmitted(); }
                 shardTask.backendTaskHandle = res.Value();
                 ++backendSubmitCount;
             }

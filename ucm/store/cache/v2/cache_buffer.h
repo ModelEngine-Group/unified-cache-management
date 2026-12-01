@@ -23,7 +23,6 @@
  * */
 #pragma once
 
-#include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <chrono>
@@ -111,7 +110,6 @@ public:
         // CPU access.
         void* HostMappedData() { return buf_->data_.HostMappedDeviceDataAt(slotIdx_); }
         CtrlLayout::SlotMeta::State GetState() const { return buf_->GetState(slotIdx_); }
-        void MarkBackendReadSubmitted() { buf_->MarkBackendReadSubmitted(slotIdx_); }
         void MarkReady()
         {
             if (Owner()) { buf_->MarkReady(slotIdx_); }
@@ -200,7 +198,7 @@ public:
     {
         assert(myRank_ < rankCount_);
         assert(preferredRank == kInvalid || preferredRank < rankCount_);
-        assert(loadId == Detail::LoadId{} || ctrl_.Layout().BackendLoadSlots());
+        assert(loadId == Detail::LoadId{} || ctrl_.Layout().BackendLoadIds());
         assert(reservedSlots_ < slotsPerRank_);
         auto usable = slotsPerRank_ - (allowReserved ? 0 : reservedSlots_);
         auto attempts = usable > std::numeric_limits<size_t>::max() / 2
@@ -413,30 +411,6 @@ private:
             return pinned ? slot : kInvalid;
         }
 
-        // A distinct Load may share a submitted backend read while it is still active.
-        // Retain the association for its other ranks even after the read becomes Ready.
-        for (auto candidate = layout.Buckets()[iBucket].load(std::memory_order_relaxed);
-             candidate != kInvalid;
-             candidate = layout.SlotMetaArr()[candidate].next.load(std::memory_order_relaxed)) {
-            auto& read = layout.BackendLoadSlots()[candidate];
-            if (!read.submitted.load(std::memory_order_acquire) ||
-                GetState(candidate) != State::Loading ||
-                !MatchKey(layout.SlotMetaArr()[candidate], iBucket, blockId, offset)) {
-                continue;
-            }
-            auto free = std::find(read.loads.begin(), read.loads.end(), Detail::LoadId{});
-            if (free == read.loads.end() ||
-                !PinHit(layout, candidate, iBucket, blockId, offset, kPinSpinFast, owner, false)) {
-                continue;
-            }
-            if (GetState(candidate) == State::Loading) {
-                *free = loadId;
-                lock->Unlock();
-                return candidate;
-            }
-            Release(candidate);
-        }
-
         if (mayOwn) {
             slot = Alloc(layout, blockId, offset, iBucket, allowReserved, attempts, 1, loadId);
             owner = slot != kInvalid;
@@ -493,9 +467,6 @@ private:
             state = meta->state.load(std::memory_order_acquire);
             owner = takeOwnership && reference == 0 && state != State::Ready;
             if (owner && state == State::Failed) {
-                if (auto* reads = layout.BackendLoadSlots()) {
-                    reads[iNode].submitted.store(false, std::memory_order_relaxed);
-                }
                 meta->state.store(State::Loading, std::memory_order_release);
             }
             meta->accessed.store(1, std::memory_order_relaxed);
@@ -508,19 +479,14 @@ private:
     size_t LookupT(CtrlLayout& layout, size_t iBucket, const Detail::BlockId& blockId,
                    size_t offset, const Detail::LoadId& loadId = {})
     {
-        auto* reads = layout.BackendLoadSlots();
+        const auto* ids = layout.BackendLoadIds();
         auto iNode = layout.Buckets()[iBucket].load(Order);
         size_t walked = 0;
         while (iNode != kInvalid && iNode < layout.SlotCount() && walked++ < layout.SlotCount()) {
             auto* meta = &layout.SlotMetaArr()[iNode];
-            if (MatchKey(*meta, iBucket, blockId, offset)) {
-                if (reads == nullptr) { return iNode; }
-                const auto& ids = reads[iNode].loads;
-                if (loadId == Detail::LoadId{}
-                        ? ids.front() == Detail::LoadId{}
-                        : std::find(ids.begin(), ids.end(), loadId) != ids.end()) {
-                    return iNode;
-                }
+            if (MatchKey(*meta, iBucket, blockId, offset) &&
+                (ids == nullptr || ids[iNode] == loadId)) {
+                return iNode;
             }
             iNode = meta->next.load(Order);
         }
@@ -536,8 +502,8 @@ private:
     size_t LookupOptimistic(CtrlLayout& layout, size_t iBucket, const Detail::BlockId& blockId,
                             size_t offset)
     {
-        // Backend-only associations are read with the bucket lock held.
-        if (layout.BackendLoadSlots() != nullptr) { return kInvalid; }
+        // Backend-only load IDs are read with the bucket lock held.
+        if (layout.BackendLoadIds() != nullptr) { return kInvalid; }
         return LookupT<std::memory_order_acquire>(layout, iBucket, blockId, offset);
     }
 
@@ -580,10 +546,7 @@ private:
                 meta->state.store(State::Loading, std::memory_order_relaxed);
             }
             meta->accessed.store(1, std::memory_order_relaxed);
-            if (auto* reads = layout.BackendLoadSlots()) {
-                reads[iNode].loads = {loadId};
-                reads[iNode].submitted.store(false, std::memory_order_relaxed);
-            }
+            if (auto* ids = layout.BackendLoadIds()) { ids[iNode] = loadId; }
             meta->reference.store(initialReference, std::memory_order_release);
             return iNode;
         }
@@ -642,11 +605,6 @@ private:
     State GetState(size_t slotIdx) const
     {
         return ctrl_.Layout().SlotMetaArr()[slotIdx].state.load(std::memory_order_acquire);
-    }
-
-    void MarkBackendReadSubmitted(size_t slotIdx)
-    {
-        ctrl_.Layout().BackendLoadSlots()[slotIdx].submitted.store(true, std::memory_order_release);
     }
 
     void MarkReady(size_t slotIdx)
