@@ -246,6 +246,7 @@ class UcmDirectLinker(UnifiedCacheLinker):
         dp_attention = getattr(parallel, "enable_dp_attention", False)
         self._metrics_logger = create_metrics_logger(
             enabled=getattr(params, "enable_metrics", False),
+            integration="linker",
             model_name=getattr(get_model(), "model_path", ""),
             ranks={
                 "dp_rank": (
@@ -273,7 +274,7 @@ class UcmDirectLinker(UnifiedCacheLinker):
                 {
                     item["name"]: 0
                     for item in self._metrics_logger.config.get("counter", [])
-                    if item["name"].startswith("sglang_")
+                    if item["name"].startswith("linker_")
                 }
             )
 

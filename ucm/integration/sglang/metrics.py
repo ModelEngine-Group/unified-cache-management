@@ -19,7 +19,9 @@ logger = logging.getLogger(__name__)
 _active_metrics_logger = None
 
 
-def create_metrics_logger(*, enabled, model_name, ranks, launch_config, rank_labels=None):
+def create_metrics_logger(
+    *, enabled, model_name, ranks, launch_config, integration="linker", rank_labels=None
+):
     """Register once per worker, before Store construction, using SGLang's dir."""
     global _active_metrics_logger
     if not enabled:
@@ -37,11 +39,9 @@ def create_metrics_logger(*, enabled, model_name, ranks, launch_config, rank_lab
     if config_path:
         config = load_metrics_config(config_path)
     else:
-        from ucm.integration.sglang.default_metrics_config import (
-            get_default_sglang_metrics_config,
-        )
+        from ucm.default_metrics_config import get_default_sglang_metrics_config
 
-        config = get_default_sglang_metrics_config()
+        config = get_default_sglang_metrics_config(integration)
     if not get_metric_definitions(config):
         raise ValueError(f"No UCM metrics defined in {config_path}")
     if not consumer_enabled(config, "multiproc") or consumer_enabled(
@@ -208,7 +208,7 @@ def measure_io(enabled: bool, is_set: bool, pages: int, byte_count: Callable[[],
         raise
     finally:
         elapsed = max(time.perf_counter() - started, 0.0)
-        prefix = "sglang_connector_dump" if is_set else "sglang_connector_load"
+        prefix = "hicache_dump" if is_set else "hicache_load"
         values = {
             f"{prefix}_requests_total": 1,
             f"{prefix}_duration_ms": elapsed * 1000,
@@ -231,7 +231,7 @@ def measure_io(enabled: bool, is_set: bool, pages: int, byte_count: Callable[[],
             ucmmetrics.update_stats(values)
         except Exception:
             logger.warning(
-                "Failed to record SGLang connector I/O metrics", exc_info=True
+                "Failed to record HiCache Store I/O metrics", exc_info=True
             )
 
 

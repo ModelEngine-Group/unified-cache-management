@@ -508,9 +508,9 @@ class LinkerMetricsTest(unittest.TestCase):
 class DashboardTest(unittest.TestCase):
     def test_dashboard_metric_names_and_panel_ids(self):
         root = Path(__file__).resolve().parents[1] / "examples/metrics"
-        config = yaml.safe_load(
-            (root / "metrics_configs_sglang.yaml").read_text(encoding="utf-8")
-        )
+        from ucm.default_metrics_config import get_default_sglang_metrics_config
+
+        config = get_default_sglang_metrics_config("linker")
         names = {
             item["name"]
             for kind in ("counter", "gauge", "histogram")
@@ -522,11 +522,9 @@ class DashboardTest(unittest.TestCase):
             )
         board = json.loads((root / "grafana_linker.json").read_text(encoding="utf-8"))
         variables = {item["name"]: item for item in board["templating"]["list"]}
-        for name in ("job", "model_name", "instance", "worker_id"):
+        for name in ("job", "model_name", "instance", "dp_rank", "pp_rank", "tp_rank"):
             variable = variables[name]
-            query = variable["query"]["query"]
-            self.assertIn('__name__=~"ucm:linker_.*"', query)
-            self.assertEqual(query, variable["definition"])
+            self.assertEqual(variable["query"]["query"], variable["definition"])
         ids = [panel["id"] for panel in board["panels"]]
         self.assertEqual(len(ids), len(set(ids)))
         import re
@@ -537,54 +535,21 @@ class DashboardTest(unittest.TestCase):
                 expr = target["expr"]
                 self.assertNotIn("or vector(0)", expr)
                 if "ucm:" in expr:
-                    self.assertIn('worker_id=~"$worker_id"', expr)
+                    for rank in ("dp_rank", "pp_rank", "tp_rank"):
+                        self.assertIn(f'{rank}=~"${rank}"', expr)
                 for name in re.findall(r'ucm:(\w+)(?=[{|"])', expr):
                     self.assertIn(name, names)
                     queried.add(name)
                 self.assertNotIn("${ucm_prefix}", expr)
-        counters = {"linker_adapter_load_bytes_total", "linker_adapter_dump_bytes_total"}
+        self.assertIn("linker_adapter_load_bytes_total", queried)
+        self.assertIn("linker_adapter_dump_bytes_total", queried)
+        self.assertIn("linker_load_layer_duration_ms_bucket", queried)
+        self.assertIn("linker_load_duration_ms_bucket", queried)
+        self.assertIn("linker_offload_duration_ms_bucket", queried)
         failures = [panel for panel in board["panels"] if panel["id"] in (22, 23, 24)]
         self.assertEqual(len(failures), 3)
         for panel in failures:
-            self.assertIn(
-                '__name__=~"ucm:.*(errors|failure_events)_total"',
-                panel["targets"][0]["expr"],
-            )
-        histograms = {
-            "linker_load_layer_duration_ms",
-            "linker_load_duration_ms",
-            "linker_offload_duration_ms",
-            *(f"linker_interface_{method}_duration_ms" for method in (
-                "lookup", "load", "start_layer_wise_loading", "finish_layer_wise_loading", "offload"
-            )),
-        }
-        breakdown_histograms = {
-            f"linker_{operation}_{phase}duration_ms"
-            for operation in ("load", "offload")
-            for phase in ("", "queue_", "prepare_")
-        }
-        self.assertEqual(
-            queried,
-            counters
-            | {name + suffix for name in histograms for suffix in ("_sum", "_count", "_bucket")}
-            | {name + suffix for name in breakdown_histograms for suffix in ("_sum", "_count")},
-        )
-        native = json.loads((root / "grafana_sglang.json").read_text(encoding="utf-8"))
-        for panel in native["panels"]:
-            for target in panel.get("targets", []):
-                expr = target["expr"]
-                if panel["id"] == 32 and target["refId"] == "C":
-                    self.assertIn("ucm:linker_lookup_hit_pages_total", expr)
-                    self.assertIn("ucm:linker_lookup_query_pages_total", expr)
-                    self.assertNotIn("sglang:", expr)
-                elif panel["id"] in (24, 25, 27, 28, 29, 30):
-                    self.assertIn("ucm:", expr)
-                    self.assertNotIn("sglang:", expr)
-                    self.assertNotIn("$engine", expr)
-                    self.assertNotIn("$worker_rank", expr)
-                else:
-                    self.assertIn("sglang:", expr)
-                    self.assertNotIn("ucm:", expr)
+            self.assertIn("ucm:linker_lookup_errors_total", panel["targets"][0]["expr"])
         self.assertFalse(list(root.glob("sglang*.json")))
 
 

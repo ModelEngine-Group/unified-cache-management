@@ -14,7 +14,7 @@ from copy import deepcopy
 from typing import Any
 
 # fmt: off
-_COUNTER_METRICS = [
+_STORE_COUNTER_METRICS = [
     ("asu_lookup_requests_total", "AsuStore Lookup, prefix lookup and reverse lookup calls"),
     ("asu_lookup_errors_total", "Failed AsuStore lookup calls; excludes timeout fallback to misses"),
     ("asu_lookup_query_blocks_total", "Blocks queried by normally returned Lookup calls, including timeout fallback"),
@@ -397,68 +397,6 @@ _COUNTER_METRICS = [
         "Total Mooncake bytes copied from device to host",
     ),
     (
-        "load_bytes_total",
-        (
-            "Total bytes loaded through the UCM connector (summed across all "
-            "start_load_kv calls)"
-        ),
-    ),
-    (
-        "save_bytes_total",
-        (
-            "Total bytes saved through the UCM connector (summed across all "
-            "wait_for_save calls)"
-        ),
-    ),
-    (
-        "total_prefix_query_tokens_total",
-        "Total prefix cache query tokens observed by the UCM connector",
-    ),
-    (
-        "gpu_hbm_hit_tokens_total",
-        "Prefix cache tokens already hit in GPU or HBM before UCM lookup",
-    ),
-    (
-        "ucm_hit_tokens_total",
-        "Prefix cache tokens hit by the UCM connector",
-    ),
-    (
-        "total_prefix_query_blocks_total",
-        "Total full prefix blocks queried through the UCM connector",
-    ),
-    (
-        "gpu_hbm_hit_blocks_total",
-        "Full prefix blocks already hit in GPU or HBM before UCM lookup",
-    ),
-    (
-        "connector_lookup_errors_total",
-        "Number of connector lookup errors treated as cache misses",
-    ),
-    (
-        "connector_load_submit_errors_total",
-        "Number of connector load submit failures",
-    ),
-    (
-        "connector_load_wait_errors_total",
-        "Number of connector load wait failures",
-    ),
-    (
-        "connector_load_invalid_requests_total",
-        "Number of connector load failure events that invalidated request blocks",
-    ),
-    (
-        "connector_load_invalid_blocks_total",
-        "Number of newly invalidated vLLM block ids caused by connector load failures",
-    ),
-    (
-        "connector_dump_submit_errors_total",
-        "Number of connector dump submit failures",
-    ),
-    (
-        "connector_dump_wait_errors_total",
-        "Number of connector dump wait failures",
-    ),
-    (
         "dramstore_lookup_tasks_submitted_total",
         "DramStore lookup: tasks submitted",
     ),
@@ -640,7 +578,72 @@ _COUNTER_METRICS = [
         "Number of failures opening, reading, or parsing the DramPool resource log",
     ),
 ]
-_GAUGE_METRICS = [
+
+_CONNECTOR_COUNTER_METRICS = [
+    (
+        "load_bytes_total",
+        (
+            "Total bytes loaded through the UCM connector (summed across all "
+            "start_load_kv calls)"
+        ),
+    ),
+    (
+        "save_bytes_total",
+        (
+            "Total bytes saved through the UCM connector (summed across all "
+            "wait_for_save calls)"
+        ),
+    ),
+    (
+        "total_prefix_query_tokens_total",
+        "Total prefix cache query tokens observed by the UCM connector",
+    ),
+    (
+        "gpu_hbm_hit_tokens_total",
+        "Prefix cache tokens already hit in GPU or HBM before UCM lookup",
+    ),
+    (
+        "ucm_hit_tokens_total",
+        "Prefix cache tokens hit by the UCM connector",
+    ),
+    (
+        "total_prefix_query_blocks_total",
+        "Total full prefix blocks queried through the UCM connector",
+    ),
+    (
+        "gpu_hbm_hit_blocks_total",
+        "Full prefix blocks already hit in GPU or HBM before UCM lookup",
+    ),
+    (
+        "connector_lookup_errors_total",
+        "Number of connector lookup errors treated as cache misses",
+    ),
+    (
+        "connector_load_submit_errors_total",
+        "Number of connector load submit failures",
+    ),
+    (
+        "connector_load_wait_errors_total",
+        "Number of connector load wait failures",
+    ),
+    (
+        "connector_load_invalid_requests_total",
+        "Number of connector load failure events that invalidated request blocks",
+    ),
+    (
+        "connector_load_invalid_blocks_total",
+        "Number of newly invalidated vLLM block ids caused by connector load failures",
+    ),
+    (
+        "connector_dump_submit_errors_total",
+        "Number of connector dump submit failures",
+    ),
+    (
+        "connector_dump_wait_errors_total",
+        "Number of connector dump wait failures",
+    ),
+]
+_STORE_GAUGE_METRICS = [
     (
         "yuanrong_dram_used_bytes",
         "YuanRong physical shared-memory usage in bytes",
@@ -865,7 +868,7 @@ _DURATION_MS_BUCKETS = [
 _BANDWIDTH_GBPS_BUCKETS = [
     0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000,
 ]
-_HISTOGRAM_METRICS = [
+_STORE_HISTOGRAM_METRICS = [
     ("asu_lookup_duration_ms", "AsuStore lookup call duration including key conversion, query wait and result processing (ms)", [0.01, 0.05, 0.1, 0.5, 1, 5, 10, 50, 100, 500, 1000, 5000, 10000, 30000, 60000]),
     ("asu_load_submit_duration_ms", "AsuStore Load submission duration including buffer conversion and failed submissions (ms)", [0.01, 0.05, 0.1, 0.5, 1, 5, 10, 50, 100, 500, 1000, 5000, 10000, 30000, 60000]),
     ("asu_dump_submit_duration_ms", "AsuStore Dump submission duration including buffer conversion and failed submissions (ms)", [0.01, 0.05, 0.1, 0.5, 1, 5, 10, 50, 100, 500, 1000, 5000, 10000, 30000, 60000]),
@@ -886,16 +889,6 @@ _HISTOGRAM_METRICS = [
     ("kv_transport_node_task_completion_duration_seconds", "KV transport completion duration by node", [0.00001, 0.00005, 0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0, 2.0, 5.0], {"prometheus_name": "kv:kv_transport_node_task_completion_duration_seconds"}),
     ("kv_transport_task_e2e_duration_seconds", "KV transport task end-to-end duration from submit to completion", [0.00001, 0.00005, 0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0, 2.0, 5.0], {"prometheus_name": "kv:kv_transport_task_e2e_duration_seconds"}),
     # END GENERATED KV histogram
-    (
-        "save_duration",
-        "Time from UCM connector wait_for_save entry to async dump task completion (ms)",
-        [0, 50, 100, 150, 200, 250, 300, 350, 400, 550, 600, 750, 800, 850, 900, 950, 1000],
-    ),
-    (
-        "save_completion_wait_duration",
-        "Time spent blocked while confirming async UCM connector dump completion (ms)",
-        [0, 1, 2, 5, 10, 20, 50, 100, 150, 200, 250, 300, 350, 400, 550, 600, 750, 800, 850, 900, 950, 1000],
-    ),
     (
         "cache_lookup_duration_ms",
         "Cache buffer lookup wall-clock time per `Lookup` / `LookupOnPrefix` call (ms)",
@@ -1182,24 +1175,6 @@ _HISTOGRAM_METRICS = [
         "Mooncake dump time waiting for backend archive completion (ms)",
         [0.1, 0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000],
     ),
-    *[
-        (
-            f"connector_{method}_duration_ms",
-            f"Wall-clock duration of UCMConnector.{method} invoked by vLLM (ms)",
-            _DURATION_MS_BUCKETS,
-        )
-        for method in _CONNECTOR_INTERFACE_METHODS
-    ],
-    (
-        "layerwise_batch_load_duration_sum_ms",
-        "Sum of per-layer load durations within one Layerwise batch (ms)",
-        _DURATION_MS_BUCKETS,
-    ),
-    (
-        "layerwise_batch_load_wait_duration_sum_ms",
-        "Sum of per-layer blocking wait_for_layer_load durations within one Layerwise batch (ms)",
-        _DURATION_MS_BUCKETS,
-    ),
     (
         "dramstore_lookup_duration_ms",
         "End-to-end DramStore lookup duration (ms)",
@@ -1458,6 +1433,47 @@ _HISTOGRAM_METRICS = [
     ),
 ]
 
+_CONNECTOR_HISTOGRAM_METRICS = [
+    (
+        "save_duration",
+        "Time from UCM connector wait_for_save entry to async dump task completion (ms)",
+        [0, 50, 100, 150, 200, 250, 300, 350, 400, 550, 600, 750, 800, 850, 900, 950, 1000],
+    ),
+    (
+        "save_completion_wait_duration",
+        "Time spent blocked while confirming async UCM connector dump completion (ms)",
+        [0, 1, 2, 5, 10, 20, 50, 100, 150, 200, 250, 300, 350, 400, 550, 600, 750, 800, 850, 900, 950, 1000],
+    ),
+    (
+        "interval_lookup_hit_rates",
+        "Hit rates of ucm lookup requests",
+        [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0],
+    ),
+    *[
+        (
+            f"connector_{method}_duration_ms",
+            f"Wall-clock duration of UCMConnector.{method} invoked by vLLM (ms)",
+            _CONNECTOR_INTERFACE_DURATION_BUCKETS,
+        )
+        for method in _CONNECTOR_INTERFACE_METHODS
+    ],
+    (
+        "layerwise_layer_load_duration_ms",
+        "Layerwise per-layer wall-clock time from layer load start to wait_for_layer_load return (ms)",
+        [0.1, 0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000],
+    ),
+    (
+        "layerwise_batch_load_duration_sum_ms",
+        "Sum of per-layer load durations within one Layerwise batch (ms)",
+        [0.1, 0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000],
+    ),
+    (
+        "layerwise_batch_load_wait_duration_sum_ms",
+        "Sum of per-layer blocking wait_for_layer_load durations within one Layerwise batch (ms)",
+        _DURATION_MS_BUCKETS,
+    ),
+]
+
 
 def _metric(name: str, documentation: str, **extra: Any) -> dict[str, Any]:
     return {"name": name, "documentation": documentation, **extra}
@@ -1469,24 +1485,452 @@ def _histogram_metric(
     return _metric(name, documentation, buckets=buckets, **extra)
 
 
+_STORE_METRIC_DEFINITIONS: dict[str, Any] = {
+    "counter": [
+        _metric(name, documentation, **(extra[0] if extra else {}))
+        for name, documentation, *extra in _STORE_COUNTER_METRICS
+    ],
+    "gauge": [
+        _metric(name, documentation, **extra)
+        for name, documentation, extra in _STORE_GAUGE_METRICS
+    ],
+    "histogram": [
+        _histogram_metric(name, documentation, buckets, **(extra[0] if extra else {}))
+        for name, documentation, buckets, *extra in _STORE_HISTOGRAM_METRICS
+    ],
+}
+
+
+_CONNECTOR_METRIC_DEFINITIONS: dict[str, Any] = {
+    "counter": [
+        _metric(name, documentation, **(extra[0] if extra else {}))
+        for name, documentation, *extra in _CONNECTOR_COUNTER_METRICS
+    ],
+    "gauge": [],
+    "histogram": [
+        _histogram_metric(name, documentation, buckets, **(extra[0] if extra else {}))
+        for name, documentation, buckets, *extra in _CONNECTOR_HISTOGRAM_METRICS
+    ],
+}
+
+
 DEFAULT_METRICS_CONFIG: dict[str, Any] = {
     "log_interval": 5,
     "vllm_connector_prefix": "ucm:",
     "consumers": {"vllm_connector": True},
+    **{
+        kind: store_metrics + _CONNECTOR_METRIC_DEFINITIONS[kind]
+        for kind, store_metrics in _STORE_METRIC_DEFINITIONS.items()
+    },
+}
+
+
+_LINKER_METRIC_DEFINITIONS: dict[str, list[dict[str, Any]]] = {
     "counter": [
-        _metric(name, documentation, **(extra[0] if extra else {}))
-        for name, documentation, *extra in _COUNTER_METRICS
-    ],
-    "gauge": [
-        _metric(name, documentation, **extra)
-        for name, documentation, extra in _GAUGE_METRICS
+        _metric(
+            "linker_adapter_load_requests_total",
+            "Direct Linker Store read attempts, including submission failures",
+        ),
+        _metric(
+            "linker_adapter_load_bytes_total",
+            "Direct Linker Store read bytes in successfully completed tasks",
+        ),
+        _metric(
+            "linker_adapter_load_submit_errors_total",
+            "Direct Linker Store read submission failures",
+        ),
+        _metric(
+            "linker_adapter_load_wait_errors_total",
+            "Direct Linker Store read completion wait failures",
+        ),
+        _metric(
+            "linker_adapter_dump_requests_total",
+            "Direct Linker Store write attempts, including submission failures",
+        ),
+        _metric(
+            "linker_adapter_dump_bytes_total",
+            "Direct Linker Store write bytes in successfully completed tasks",
+        ),
+        _metric(
+            "linker_adapter_dump_submit_errors_total",
+            "Direct Linker Store write submission failures",
+        ),
+        _metric(
+            "linker_adapter_dump_wait_errors_total",
+            "Direct Linker Store write completion wait failures",
+        ),
+        _metric(
+            "linker_lookup_requests_total",
+            "SGLang linker: Owner lookup attempts; excludes neutral non-owner responses",
+        ),
+        _metric(
+            "linker_lookup_errors_total",
+            "SGLang linker: Failed owner lookup attempts",
+        ),
+        _metric(
+            "linker_lookup_query_pages_total",
+            "SGLang linker: Full requested KV pages on successful owner lookups, including resumed prefixes; repeated lookups count again",
+        ),
+        _metric(
+            "linker_lookup_hit_pages_total",
+            "SGLang linker: Maximum locally restorable KV page boundary on successful owner lookups; before cross-rank intersection, not final token reuse",
+        ),
+        _metric(
+            "linker_lookup_resumed_total",
+            "SGLang linker: Owner lookup attempts with a previous hit boundary",
+        ),
+        _metric(
+            "linker_lookup_fallback_total",
+            "SGLang linker: Per-group prefix probes restarted at page zero after the cached boundary disappeared",
+        ),
+        _metric(
+            "linker_lookup_skipped_total",
+            "SGLang linker: Neutral lookup responses on non-owner ranks; not actual storage hits",
+        ),
+        _metric(
+            "linker_load_requests_total",
+            "SGLang linker: Requests accepted into the scheduler's pending load set",
+        ),
+        _metric(
+            "linker_load_cancelled_requests_total",
+            "SGLang linker: Pending requests removed by cancellation or reset before batching",
+        ),
+        _metric(
+            "linker_load_ready_layers_total",
+            "SGLang linker: Logical layers published ready across load batches; not physical Store tasks",
+        ),
+        _metric(
+            "linker_offload_skipped_total",
+            "SGLang linker: Offload calls acknowledged on non-owner ranks without storage I/O",
+        ),
+        _metric(
+            "linker_load_check_errors_total",
+            "SGLang linker: Physical load tasks with a Check failure; counted separately from Wait failures",
+        ),
+        _metric(
+            "linker_dump_check_errors_total",
+            "SGLang linker: Physical dump tasks with a Check failure; counted separately from Wait failures",
+        ),
+        _metric(
+            "linker_load_operations_total",
+            "SGLang linker: Enqueued load batches",
+        ),
+        _metric(
+            "linker_load_started_total",
+            "SGLang linker: Dequeued load batches, before event synchronization and preparation",
+        ),
+        _metric(
+            "linker_load_completed_total",
+            "SGLang linker: Finished load batches, including failures; before ordered publication",
+        ),
+        _metric(
+            "linker_load_errors_total",
+            "SGLang linker: Failed load batches, including preparation, submission and completion errors",
+        ),
+        _metric(
+            "linker_prefetch_operations_total",
+            "SGLang linker: Enqueued prefetch batches",
+        ),
+        _metric(
+            "linker_prefetch_started_total",
+            "SGLang linker: Dequeued prefetch batches, before event synchronization and preparation",
+        ),
+        _metric(
+            "linker_prefetch_completed_total",
+            "SGLang linker: Finished prefetch batches, including failures; before ordered publication",
+        ),
+        _metric(
+            "linker_prefetch_errors_total",
+            "SGLang linker: Failed prefetch batches, including preparation, submission and completion errors",
+        ),
+        _metric(
+            "linker_offload_operations_total",
+            "SGLang linker: Enqueued owner offload nodes",
+        ),
+        _metric(
+            "linker_offload_started_total",
+            "SGLang linker: Dequeued owner offload nodes, before event synchronization and preparation",
+        ),
+        _metric(
+            "linker_offload_completed_total",
+            "SGLang linker: Finished owner offload nodes, including failures; before ordered publication",
+        ),
+        _metric(
+            "linker_offload_errors_total",
+            "SGLang linker: Failed owner offload nodes, including preparation, submission and completion errors",
+        ),
     ],
     "histogram": [
-        _histogram_metric(name, documentation, buckets, **(extra[0] if extra else {}))
-        for name, documentation, buckets, *extra in _HISTOGRAM_METRICS
+        _histogram_metric(
+            "linker_adapter_load_pages",
+            "Direct Linker Store read pages in successful tasks, per submitted layer or pool task",
+            [1, 5, 10, 50, 100, 128, 256, 512],
+        ),
+        _histogram_metric(
+            "linker_adapter_dump_pages",
+            "Direct Linker Store write pages in successful tasks, per submitted layer or pool task",
+            [1, 5, 10, 50, 100, 128, 256, 512],
+        ),
+        _histogram_metric(
+            "linker_load_layer_duration_ms",
+            "Per logical layer submission through worker wait and cleanup, including failures and ordered-reaping delay (ms)",
+            [0.01, 0.1, 0.5, 1, 5, 10, 50, 100, 500, 1000, 5000, 10000],
+            dynamic_labels=['layer'],
+        ),
+        _histogram_metric(
+            "linker_load_queue_duration_ms",
+            "SGLang linker load: Enqueue to worker dequeue time; excludes scheduler pending-load residence (ms)",
+            [0.01, 0.1, 0.5, 1, 5, 10, 50, 100, 500, 1000, 5000, 10000],
+        ),
+        _histogram_metric(
+            "linker_load_duration_ms",
+            "SGLang linker load: Enqueue to worker completion time including queueing, preparation and failures; excludes ordered-publication delay and downstream background persistence (ms)",
+            [0.01, 0.1, 0.5, 1, 5, 10, 50, 100, 500, 1000, 5000, 10000],
+        ),
+        _histogram_metric(
+            "linker_prefetch_queue_duration_ms",
+            "SGLang linker prefetch: Enqueue to worker dequeue time; excludes scheduler pending-load residence (ms)",
+            [0.01, 0.1, 0.5, 1, 5, 10, 50, 100, 500, 1000, 5000, 10000],
+        ),
+        _histogram_metric(
+            "linker_prefetch_duration_ms",
+            "SGLang linker prefetch: Enqueue to worker completion time including queueing, preparation and failures; excludes ordered-publication delay and downstream background persistence (ms)",
+            [0.01, 0.1, 0.5, 1, 5, 10, 50, 100, 500, 1000, 5000, 10000],
+        ),
+        _histogram_metric(
+            "linker_offload_queue_duration_ms",
+            "SGLang linker offload: Enqueue to worker dequeue time; excludes scheduler pending-load residence (ms)",
+            [0.01, 0.1, 0.5, 1, 5, 10, 50, 100, 500, 1000, 5000, 10000],
+        ),
+        _histogram_metric(
+            "linker_offload_duration_ms",
+            "SGLang linker offload: Enqueue to worker completion time including queueing, preparation and failures; excludes ordered-publication delay and downstream background persistence (ms)",
+            [0.01, 0.1, 0.5, 1, 5, 10, 50, 100, 500, 1000, 5000, 10000],
+        ),
+        _histogram_metric(
+            "linker_interface_finish_layer_wise_loading_duration_ms",
+            "Synchronous linker.finish_layer_wise_loading call duration including failures; not asynchronous I/O latency (ms)",
+            [0.01, 0.1, 0.5, 1, 5, 10, 50, 100, 500, 1000, 5000, 10000],
+        ),
+        _histogram_metric(
+            "linker_interface_load_duration_ms",
+            "Synchronous linker.load call duration including failures; not asynchronous I/O latency (ms)",
+            [0.01, 0.1, 0.5, 1, 5, 10, 50, 100, 500, 1000, 5000, 10000],
+        ),
+        _histogram_metric(
+            "linker_interface_lookup_duration_ms",
+            "Synchronous linker.lookup call duration including failures; not asynchronous I/O latency (ms)",
+            [0.01, 0.1, 0.5, 1, 5, 10, 50, 100, 500, 1000, 5000, 10000],
+        ),
+        _histogram_metric(
+            "linker_interface_offload_duration_ms",
+            "Synchronous linker.offload call duration including failures; not asynchronous I/O latency (ms)",
+            [0.01, 0.1, 0.5, 1, 5, 10, 50, 100, 500, 1000, 5000, 10000],
+        ),
+        _histogram_metric(
+            "linker_interface_start_layer_wise_loading_duration_ms",
+            "Synchronous linker.start_layer_wise_loading call duration including failures; not asynchronous I/O latency (ms)",
+            [0.01, 0.1, 0.5, 1, 5, 10, 50, 100, 500, 1000, 5000, 10000],
+        ),
+        _histogram_metric(
+            "linker_adapter_interface_prepare_load_duration_ms",
+            "Synchronous adapter.prepare_load call duration including failures; not asynchronous I/O latency (ms)",
+            [0.01, 0.1, 0.5, 1, 5, 10, 50, 100, 500, 1000, 5000, 10000],
+        ),
+        _histogram_metric(
+            "linker_adapter_interface_register_device_pools_duration_ms",
+            "Synchronous adapter.register_device_pools call duration including failures; not asynchronous I/O latency (ms)",
+            [0.01, 0.1, 0.5, 1, 5, 10, 50, 100, 500, 1000, 5000, 10000],
+        ),
+        _histogram_metric(
+            "linker_adapter_interface_submit_offload_duration_ms",
+            "Synchronous adapter.submit_offload call duration including failures; not asynchronous I/O latency (ms)",
+            [0.01, 0.1, 0.5, 1, 5, 10, 50, 100, 500, 1000, 5000, 10000],
+        ),
+        _histogram_metric(
+            "linker_adapter_interface_submit_prepared_load_layer_duration_ms",
+            "Synchronous adapter.submit_prepared_load_layer call duration including failures; not asynchronous I/O latency (ms)",
+            [0.01, 0.1, 0.5, 1, 5, 10, 50, 100, 500, 1000, 5000, 10000],
+        ),
+        _histogram_metric(
+            "linker_load_indices_sync_duration_ms",
+            "Load worker wall time waiting for indices readiness, including failures (ms)",
+            [0.01, 0.1, 0.5, 1, 5, 10, 50, 100, 500, 1000, 5000, 10000],
+        ),
+        _histogram_metric(
+            "linker_prefetch_prepare_duration_ms",
+            "Prefetch worker preparation wall-clock duration including failures (ms)",
+            [0.01, 0.1, 0.5, 1, 5, 10, 50, 100, 500, 1000, 5000, 10000],
+        ),
+        _histogram_metric(
+            "linker_load_prepare_duration_ms",
+            "Linker load worker preparation time, including failures (ms)",
+            [0.01, 0.1, 0.5, 1, 5, 10, 50, 100, 500, 1000, 5000, 10000],
+        ),
+        _histogram_metric(
+            "linker_offload_prepare_duration_ms",
+            "Linker offload worker preparation time, including failures (ms)",
+            [0.01, 0.1, 0.5, 1, 5, 10, 50, 100, 500, 1000, 5000, 10000],
+        ),
+        _histogram_metric(
+            "linker_offload_io_duration_ms",
+            "Linker offload worker time from Store submission to completion handling, including failures (ms)",
+            [0.01, 0.1, 0.5, 1, 5, 10, 50, 100, 500, 1000, 5000, 10000],
+        ),
     ],
+}
+
+
+_HICACHE_METRIC_DEFINITIONS: dict[str, list[dict[str, Any]]] = {
+    "counter": [
+        _metric(
+            "hicache_load_requests_total",
+            "HiCache Store read attempts, including submission failures",
+        ),
+        _metric(
+            "hicache_load_bytes_total",
+            "HiCache Store read bytes in successfully completed tasks",
+        ),
+        _metric(
+            "hicache_load_submit_errors_total",
+            "HiCache Store read submission failures",
+        ),
+        _metric(
+            "hicache_load_wait_errors_total",
+            "HiCache Store read completion wait failures",
+        ),
+        _metric(
+            "hicache_dump_requests_total",
+            "HiCache Store write attempts, including submission failures",
+        ),
+        _metric(
+            "hicache_dump_bytes_total",
+            "HiCache Store write bytes in successfully completed tasks",
+        ),
+        _metric(
+            "hicache_dump_submit_errors_total",
+            "HiCache Store write submission failures",
+        ),
+        _metric(
+            "hicache_dump_wait_errors_total",
+            "HiCache Store write completion wait failures",
+        ),
+    ],
+    "histogram": [
+        _histogram_metric(
+            "hicache_load_pages",
+            "HiCache Store read pages in successful tasks, per submitted v1 batch or v2 pool task",
+            [1, 5, 10, 50, 100, 128, 256, 512],
+        ),
+        _histogram_metric(
+            "hicache_load_duration_ms",
+            "HiCache Store read duration from submission through wait, including failures (ms)",
+            [0.01, 0.1, 0.5, 1, 5, 10, 50, 100, 500, 1000, 5000, 10000],
+        ),
+        _histogram_metric(
+            "hicache_load_bandwidth_gbps",
+            "HiCache Store read bandwidth per successful task (decimal GB/s)",
+            [0.1, 0.5, 1, 5, 10, 20, 50, 100],
+        ),
+        _histogram_metric(
+            "hicache_dump_pages",
+            "HiCache Store write pages in successful tasks, per submitted v1 batch or v2 pool task",
+            [1, 5, 10, 50, 100, 128, 256, 512],
+        ),
+        _histogram_metric(
+            "hicache_dump_duration_ms",
+            "HiCache Store write duration from submission through wait, including failures (ms)",
+            [0.01, 0.1, 0.5, 1, 5, 10, 50, 100, 500, 1000, 5000, 10000],
+        ),
+        _histogram_metric(
+            "hicache_dump_bandwidth_gbps",
+            "HiCache Store write bandwidth per successful task (decimal GB/s)",
+            [0.1, 0.5, 1, 5, 10, 20, 50, 100],
+        ),
+        _histogram_metric(
+            "hicache_interface_batch_get_v1_duration_ms",
+            "HiCache batch_get_v1 synchronous call duration including failures (ms)",
+            [0.01, 0.1, 0.5, 1, 5, 10, 50, 100, 500, 1000, 5000, 10000],
+        ),
+        _histogram_metric(
+            "hicache_interface_batch_set_v1_duration_ms",
+            "HiCache batch_set_v1 synchronous call duration including failures (ms)",
+            [0.01, 0.1, 0.5, 1, 5, 10, 50, 100, 500, 1000, 5000, 10000],
+        ),
+        _histogram_metric(
+            "hicache_interface_batch_get_v2_duration_ms",
+            "HiCache batch_get_v2 synchronous call duration including failures (ms)",
+            [0.01, 0.1, 0.5, 1, 5, 10, 50, 100, 500, 1000, 5000, 10000],
+        ),
+        _histogram_metric(
+            "hicache_interface_batch_set_v2_duration_ms",
+            "HiCache batch_set_v2 synchronous call duration including failures (ms)",
+            [0.01, 0.1, 0.5, 1, 5, 10, 50, 100, 500, 1000, 5000, 10000],
+        ),
+        _histogram_metric(
+            "hicache_interface_batch_exists_v2_duration_ms",
+            "HiCache batch_exists_v2 synchronous call duration including failures (ms)",
+            [0.01, 0.1, 0.5, 1, 5, 10, 50, 100, 500, 1000, 5000, 10000],
+        ),
+        _histogram_metric(
+            "hicache_interface_batch_exists_duration_ms",
+            "HiCache batch_exists synchronous call duration including failures (ms)",
+            [0.01, 0.1, 0.5, 1, 5, 10, 50, 100, 500, 1000, 5000, 10000],
+        ),
+        _histogram_metric(
+            "hicache_interface_exists_duration_ms",
+            "HiCache exists synchronous call duration including failures (ms)",
+            [0.01, 0.1, 0.5, 1, 5, 10, 50, 100, 500, 1000, 5000, 10000],
+        ),
+        _histogram_metric(
+            "hicache_storage_prefetch_wait_seconds",
+            "Completed scheduler-observed L3 prefetch wait before first forward, for requests that waited (seconds)",
+            [0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10],
+        ),
+    ],
+}
+
+
+# Preserve the SGLang multiprocess export names for shared KV metrics.
+_SGLANG_STORE_METRIC_DEFINITIONS = deepcopy(_STORE_METRIC_DEFINITIONS)
+for definitions in _SGLANG_STORE_METRIC_DEFINITIONS.values():
+    for definition in definitions:
+        if str(definition.get("prometheus_name", "")).startswith("kv:"):
+            definition.pop("prometheus_name")
+
+DEFAULT_SGLANG_LINKER_METRICS_CONFIG: dict[str, Any] = {
+    "log_interval": 5,
+    "multiproc_prefix": "ucm:",
+    "consumers": {"multiproc": True, "vllm_connector": False},
+    **{
+        kind: store_metrics + _LINKER_METRIC_DEFINITIONS.get(kind, [])
+        for kind, store_metrics in _SGLANG_STORE_METRIC_DEFINITIONS.items()
+    },
+}
+
+DEFAULT_SGLANG_HICACHE_METRICS_CONFIG: dict[str, Any] = {
+    "log_interval": 5,
+    "multiproc_prefix": "ucm:",
+    "consumers": {"multiproc": True, "vllm_connector": False},
+    **{
+        kind: store_metrics + _HICACHE_METRIC_DEFINITIONS.get(kind, [])
+        for kind, store_metrics in _SGLANG_STORE_METRIC_DEFINITIONS.items()
+    },
+}
+
+_DEFAULT_SGLANG_METRICS_CONFIGS = {
+    "linker": DEFAULT_SGLANG_LINKER_METRICS_CONFIG,
+    "hicache": DEFAULT_SGLANG_HICACHE_METRICS_CONFIG,
 }
 
 
 def get_default_metrics_config() -> dict[str, Any]:
     return deepcopy(DEFAULT_METRICS_CONFIG)
+
+
+def get_default_sglang_metrics_config(integration: str) -> dict[str, Any]:
+    try:
+        config = _DEFAULT_SGLANG_METRICS_CONFIGS[integration]
+    except KeyError:
+        raise ValueError(f"Unknown SGLang metrics integration: {integration}") from None
+    return deepcopy(config)

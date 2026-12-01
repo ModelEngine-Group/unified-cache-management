@@ -105,7 +105,9 @@ import bisect, threading
 from ucm.integration.sglang import metrics as io_metrics
 from ucm.shared.metrics import ucmmetrics
 
-config = yaml.safe_load(Path("examples/metrics/metrics_configs_sglang.yaml").read_text(encoding="utf-8"))
+from ucm.default_metrics_config import get_default_sglang_metrics_config
+
+config = get_default_sglang_metrics_config("linker")
 assert config["consumers"] == {"multiproc": True, "vllm_connector": False}
 config["log_interval"] = 0.01
 write_config()

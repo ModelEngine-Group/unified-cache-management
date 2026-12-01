@@ -85,6 +85,7 @@ class UnifiedCacheStore(HiCacheStorage):
                 }
                 self._metrics_logger = create_metrics_logger(
                     enabled=True,
+                    integration="hicache",
                     model_name=config.model_name,
                     ranks={**ranks, "attn_cp_rank": getattr(config, "attn_cp_rank", 0)},
                     rank_labels=ranks,
@@ -97,7 +98,7 @@ class UnifiedCacheStore(HiCacheStorage):
                     record_metrics({
                         item["name"]: 0
                         for item in self._metrics_logger.config.get("counter", [])
-                        if item["name"].startswith("sglang_connector_")
+                        if item["name"].startswith(("hicache_load_", "hicache_dump_"))
                     })
         else:
             self.connector.mem_pool_host = storage_host_pool

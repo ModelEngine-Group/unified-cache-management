@@ -233,7 +233,138 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "UCM Store and GPU/Host curves show aggregate payload bytes per second over wall-clock time. L3 prefetch and backup curves show per-operation wire bandwidth Avg and percentiles, converted from GB/s to B/s.",
+      "description": "Successful transfer in GB/s (1 GB = 1e9 bytes) for UCM Store reads and writes and SGLang Host/GPU transfers.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "barWidthFactor": 0.6,
+            "drawStyle": "line",
+            "fillOpacity": 0,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "auto",
+            "spanNulls": 60000,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "unit": "suffix: GB/s",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "id": 2,
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "displayMode": "table",
+          "maxHeight": "50%",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "sum by (model_name, instance) (rate(ucm:hicache_load_bytes_total{dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) / 1e9",
+          "legendFormat": "UCM Store Read {{model_name}} {{instance}}",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "sum by (model_name, instance) (rate(ucm:hicache_dump_bytes_total{dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) / 1e9",
+          "legendFormat": "UCM Store Write {{model_name}} {{instance}}",
+          "range": true,
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "sum by (instance) (rate(sglang:hicache_backup_bytes_total{job=~\"$job\",instance=~\"$instance\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) / 1e9",
+          "legendFormat": "SGLang GPU to Host {{instance}}",
+          "range": true,
+          "refId": "C"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "sum by (instance) (rate(sglang:load_back_bytes_total{job=~\"$job\",instance=~\"$instance\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) / 1e9",
+          "legendFormat": "SGLang Host to GPU {{instance}}",
+          "range": true,
+          "refId": "D"
+        }
+      ],
+      "title": "HiCache Aggregate Bandwidth",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "description": "SGLang native per-operation L3 prefetch and backup bandwidth. Shows Avg, P50, P90 and P99 over the Grafana rate interval.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -288,12 +419,12 @@
         "overrides": []
       },
       "gridPos": {
-        "x": 0,
+        "x": 12,
         "y": 0,
-        "w": 24,
+        "w": 12,
         "h": 8
       },
-      "id": 2,
+      "id": 35,
       "options": {
         "legend": {
           "calcs": [
@@ -311,50 +442,6 @@
         }
       },
       "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${DS_PROMETHEUS}"
-          },
-          "editorMode": "code",
-          "expr": "sum by (model_name, instance) (rate(ucm:hicache_load_bytes_total{dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval]))",
-          "legendFormat": "UCM Store Read {{model_name}} {{instance}}",
-          "range": true,
-          "refId": "A"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${DS_PROMETHEUS}"
-          },
-          "editorMode": "code",
-          "expr": "sum by (model_name, instance) (rate(ucm:hicache_dump_bytes_total{dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval]))",
-          "legendFormat": "UCM Store Write {{model_name}} {{instance}}",
-          "range": true,
-          "refId": "B"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${DS_PROMETHEUS}"
-          },
-          "editorMode": "code",
-          "expr": "sum by (instance) (rate(sglang:hicache_backup_bytes_total{job=~\"$job\",instance=~\"$instance\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval]))",
-          "legendFormat": "SGLang GPU to Host {{instance}}",
-          "range": true,
-          "refId": "C"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${DS_PROMETHEUS}"
-          },
-          "editorMode": "code",
-          "expr": "sum by (instance) (rate(sglang:load_back_bytes_total{job=~\"$job\",instance=~\"$instance\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval]))",
-          "legendFormat": "SGLang Host to GPU {{instance}}",
-          "range": true,
-          "refId": "D"
-        },
         {
           "datasource": {
             "type": "prometheus",
@@ -444,7 +531,7 @@
           "refId": "L"
         }
       ],
-      "title": "HiCache Bandwidth",
+      "title": "L3 Bandwidth per Operation",
       "type": "timeseries"
     },
     {
