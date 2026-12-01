@@ -49,6 +49,12 @@ Status Device::Init()
     return Status::Error(StatusCode::INTERNAL_ERROR, std::to_string(ret));
 }
 
+int32_t Device::CurrentDeviceId() const
+{
+    int32_t deviceId = -1;
+    return aclrtGetDevice(&deviceId) == ACL_SUCCESS ? deviceId : -1;
+}
+
 Status Device::Setup(int32_t deviceId)
 {
     if (deviceId < 0) {

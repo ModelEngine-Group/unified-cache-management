@@ -29,12 +29,13 @@
 #define HASH_SEED_VALUE (5381)
 
 namespace kv {
-namespace {
 
 std::uint32_t HashNamespace(std::string_view kvns)
 {
     return XXH32(kvns.data(), kvns.size(), HASH_SEED_VALUE);
 }
+
+namespace {
 
 Status ParseRank(std::string_view value, std::uint32_t& rank)
 {
