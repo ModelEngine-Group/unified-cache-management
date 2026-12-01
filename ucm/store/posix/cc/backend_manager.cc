@@ -189,7 +189,10 @@ Status BackendManager::Setup(const Config& config, const SpaceLayout* layout)
             UC_ERROR("{}", message);
             return Status{error.Underlying(), std::move(message)};
         };
-        status = layout_->InitBackend(normalizedPath, index == 0);
+        const auto create = index == 0;
+        UC_INFO("Initializing storage backend '{}': {} shard directories.", normalizedPath,
+                create ? "creating" : "checking");
+        status = layout_->InitBackend(normalizedPath, create);
         if (status.Failure()) { return startupError(status); }
         status = RunStartupCheck(
             [probe = layout_->ArchivedFilePath(normalizedPath, healthBlockId_) + ".health_probe",
