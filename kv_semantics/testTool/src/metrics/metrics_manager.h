@@ -39,7 +39,7 @@
  */
 class MetricsManager {
 public:
-    /** 注册执行器的采集器（不拥有；须在 Start 前完成注册，生命周期由执行器保证） */
+    /** 注册执行器的采集器（不拥有；须先于 Start/StartExporter 完成，生命周期由执行器保证） */
     void AddCollector(MetricsCollector *collector);
 
     /**

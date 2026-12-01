@@ -36,16 +36,14 @@
 #include "scheduler.h"
 #include "utils/config_util.h"
 
-/** SIGINT 处理器：仅置调度器中断标志（async-signal-safe 原子 store），任务边界感知退出 */
+/** SIGINT/SIGTERM 处理器：仅置调度器中断标志（async-signal-safe 原子 store），任务边界感知退出 */
 static void OnSigint(int) { Scheduler::RequestInterrupt(); }
 
 /**
- * 统一收尾：按初始化逆序回收各组件，main 的全部退出路径统一经此出口；未初始化的
- * 组件在其 Shutdown 内安全跳过，可重复调用。kv client 库线程存在退出期不终止的
- * 缺陷，调 spdlog::shutdown 优雅收尾会永久阻塞——日志 flush 落盘后以 _Exit 直接
- * 终止进程（跳过静态析构，资源由操作系统回收）。
+ * 统一收尾：初始化逆序回收组件（Shutdown 幂等可重入），日志 flush 落盘后 _Exit
+ * 终止——库线程存在退出期不终止缺陷，spdlog::shutdown 会永久阻塞（跳过静态析构）。
  * @param scheduler 调度器（生命周期由 main 栈保证）
- * @param exitCode 进程退出码（正常退出 0，各失败分支 1）
+ * @param exitCode 进程退出码（正常 0，失败分支 1）
  */
 static void CloseAll(Scheduler &scheduler, int exitCode)
 {
@@ -58,13 +56,12 @@ static void CloseAll(Scheduler &scheduler, int exitCode)
 }
 
 /**
- * 程序入口：加载配置、初始化日志与调度器（kv client 建链 + 值缓冲池分配注册），
- * 之后按 onlyconnect 分流——on 建链验证完成后挂起等 Ctrl+C（autodisconnect>0 时
- * 计满 n 秒自动断链但不退出）；off 为执行模式，解析 input 流量文件驱动测试（圈数/
- * 时长由 runtime/loop 控制）、输出指标与完成标记；配置 getter 抛出的异常（缺 key/
- * 坏值）统一 catch 报错退出；全部路径经 CloseAll 统一收尾
- * @param argv[1] 测试配置文件路径（test_config.conf）
- * @param argv[2] kv client 配置文件路径（kv_client.conf）
+ * 程序入口：初始化日志与调度器（kv client 建链 + 值缓冲池注册）后按 onlyconnect 分流
+ * ——on 建链后挂起等 Ctrl+C（autodisconnect>0 计满 n 秒自动断链但不退出）；off 解析
+ * input 流量文件驱动测试（runtime/loop 控制）、输出指标与结束标记；配置 getter 抛出
+ * 的异常统一 catch 报错退出，全部路径经 CloseAll 统一收尾。
+ * @param argv[1] 测试配置文件路径
+ * @param argv[2] kv client 配置文件路径
  * @param argv[3] 流量模型输入文件路径（可缺省，缺省取启动目录下 input.txt）
  */
 int main(int argc, char *argv[])
@@ -112,9 +109,10 @@ int main(int argc, char *argv[])
             return 1;
         }
 
-        // SIGINT 统一注册（两模式共用）：须晚于建链——kv client 库 Logger 单例在建链
-        // 期间会注册吞信号的 handler（只刷日志不退出），此处覆盖之，中断才会生效
+        // 信号注册须晚于建链：库 Logger 在建链期给 SIGINT 注册吞信号 handler（只刷日志
+        // 不退出），此处覆盖之；SIGTERM 一并接入中断路径（外部 kill 同 Ctrl+C 优雅退出）
         std::signal(SIGINT, OnSigint);
+        std::signal(SIGTERM, OnSigint);
 
         // ---- 只建链模式：建链完成后挂起；autodisconnect>0 时计时 n 秒自动断链，
         //      断链后不退出，继续挂起等 Ctrl+C ----
@@ -194,8 +192,12 @@ int main(int argc, char *argv[])
                                          config.GetLoop(), config.GetRateLimitMb(), err);
         if (!runOk) { LOG_ERROR("test flow failed: {}", err); }
 
-        // 完成标记行（仅成功时输出，与启动标记对称）
-        if (runOk) { LOG_WARN("======Test Completed Successfully======="); }
+        // 结束标记：正常完成与中断区分（中断非失败，退出码 0 但不打完成标记）
+        if (runOk && Scheduler::IsInterrupted()) {
+            LOG_WARN("======Test Interrupted (signal)=======");
+        } else if (runOk) {
+            LOG_WARN("======Test Completed Successfully=======");
+        }
 
         // ---- 统一收尾 ----
         CloseAll(scheduler, runOk ? 0 : 1);

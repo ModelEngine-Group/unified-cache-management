@@ -83,8 +83,7 @@ bool Scheduler::initializeAndRegister(const std::string &confPath, const ConfigU
         return false;
     }
 
-    // 值缓冲池一次性分配（bufferCount 块 × bufferSize 字节）：每块整块写 'A' 底色
-    // （value 只写前缀不补齐，前缀之后保持底色或残留）并组装 MemoryRegion 注册；
+    // 值缓冲池一次性分配，每块整块写 'A' 底色（value 只写前缀不补齐）后组装 MR 注册；
     // 任一失败统一清理
     std::vector<kv::MemoryRegion> regions;
     regions.reserve(bufferCount);
@@ -149,6 +148,10 @@ bool Scheduler::PrepareExecutors(const ConfigUtil &config, std::string &err)
     }
     LOG_INFO("Scheduler: {} executors prepared (startcoreid={})", executors_.size(), startCoreId_);
     p99IntervalSecs_ = config.GetP99IntervalSecs();
+    // 采集器注册须先于 StartExporter/Start：两线程均无锁遍历 collectors_
+    for (const auto &executor : executors_) {
+        metricsManager_.AddCollector(&executor->GetMetricsCollector());
+    }
     return true;
 }
 
@@ -164,10 +167,7 @@ bool Scheduler::Run(const RequestManager &requestManager, int testmode, int runt
         return false;
     }
 
-    // 注册执行器采集器并启动指标线程（秒级周期输出窗口指标，P99 行按 conf 间隔）
-    for (const auto &executor : executors_) {
-        metricsManager_.AddCollector(&executor->GetMetricsCollector());
-    }
+    // 指标线程（秒级窗口行，P99 行按 conf 间隔；采集器已在 PrepareExecutors 注册）
     metricsManager_.Start(p99IntervalSecs_);
 
     // 任务流按 sleep 步骤切段（段 = 两次脉冲之间的任务区间），构建段表；执行期只读。
@@ -206,9 +206,8 @@ bool Scheduler::Run(const RequestManager &requestManager, int testmode, int runt
     freeBuffers_.clear();
     for (std::size_t i = 0; i < bufferAddrs_.size(); ++i) { freeBuffers_.push_back(i); }
 
-    // 启动 worker 并等待全部回收。runtime>0 限时模式，跑满即停（不开新圈）；
-    // runtime=0 圈数模式（Check 已保证 loop>0）；单任务工具链失败记录后继续执行，
-    // err 保留首次失败描述
+    // 启动 worker 并等待全部回收；runtime>0 限时（跑满即停），runtime=0 跑满 loop 圈。
+    // 单任务工具链失败记录后继续执行，err 保留首次失败描述
     LOG_INFO("Scheduler: starting {} workers", numJobs_);
     std::vector<std::thread> workers;
     workers.reserve(static_cast<std::size_t>(numJobs_));
@@ -216,7 +215,7 @@ bool Scheduler::Run(const RequestManager &requestManager, int testmode, int runt
         workers.emplace_back(&Scheduler::WorkerLoop, this, i, testmode);
     }
     for (std::thread &worker : workers) { worker.join(); }
-    // SIGINT 提前终止：在飞任务已收口、总计指标照常输出（非失败路径）
+    // 中断信号（SIGINT/SIGTERM）提前终止：在飞任务已收口、总计指标照常输出（非失败路径）
     if (sInterrupted_.load()) {
         LOG_WARN("Scheduler: interrupted by signal, {} rounds executed", rounds_);
     }
@@ -494,9 +493,8 @@ bool Scheduler::buildTaskRequest(const OrcTask &task, int testmode,
     for (std::size_t index = 0; index < task.entries.size(); ++index) {
         const RequestOrc &orc = task.entries[index];
 
-        // key 低 64 位十进制串构造 string key：走 KeyResolver 字符串分支，请求级 namespace
-        // （IoOptions.kvns）才能生效（binary key 不消费 kvns；generic 引擎下整串身份
-        // XXH64 派生 8 字节路由 key，同 key 同哈希、读写删功能等价）
+        // key 低 64 位转十进制串构造 string key（走 KeyResolver 字符串分支，请求级
+        // ns 才生效；generic 引擎整串 XXH64 派生 8 字节路由 key）
         kv::CacheKey key = kv::CacheKey::FromString(std::to_string(orc.keyLow64));
 
         // exist/delete 走 keys-only 接口：只组装 key 三项，不占数据缓冲块、无基准与读回
