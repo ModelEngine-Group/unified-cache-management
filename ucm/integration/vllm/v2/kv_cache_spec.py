@@ -13,7 +13,6 @@ from enum import Enum
 from math import lcm
 from typing import TYPE_CHECKING, Any, Literal
 
-from vllm.model_executor.models.utils import extract_layer_index
 from vllm.v1.kv_cache_interface import (
     KVCacheSpecKind,
     UniformTypeKVCacheSpecs,
@@ -21,6 +20,14 @@ from vllm.v1.kv_cache_interface import (
 )
 
 from ucm.logger import init_logger
+
+from .engine_compat import (
+    attention_view_order,
+    group_dcp_world_size,
+    resolve_layer_index,
+    sliding_tail_tokens,
+    storage_block_size,
+)
 
 logger = init_logger(__name__)
 
@@ -113,44 +120,6 @@ def _parse_descriptors(
     return descriptor_by_layer_name
 
 
-def _storage_block_size(spec: "KVCacheSpec", device_type: str) -> int:
-    """Physical attention entries per block, including native DCP replicas."""
-    storage_block_size = int(spec.block_size // spec.tokens_per_state)
-    if device_type == "npu":
-        from vllm_ascend.core.kv_cache_interface import (
-            AscendSFAIndexerCacheSpec,
-            AscendSlidingWindowMLASpec,
-        )
-
-        if isinstance(spec, AscendSlidingWindowMLASpec):
-            storage_block_size = spec.storage_block_size
-        elif isinstance(spec, AscendSFAIndexerCacheSpec):
-            storage_block_size *= spec.sfa_dcp_replicated_indexer_size
-    return storage_block_size
-
-
-def _attention_view_order(
-    spec: "KVCacheSpec", device_type: str, layer_name: str
-) -> Literal["BHNC", "BNHC"]:
-    """Match the native worker's view ABI; physical ordering remains in strides."""
-    if device_type != "npu":
-        return "BHNC"
-    from vllm import envs
-    from vllm.v1.kv_cache_interface import (
-        HiddenStateCacheSpec,
-        MLAAttentionSpec,
-        SlidingWindowMLASpec,
-    )
-
-    # Ascend cache-only views keep upstream BHNC. MLA/SFA backends publish
-    # BNHC independently of the ordinary GQA backend's layout setting.
-    if isinstance(spec, HiddenStateCacheSpec) or "cache_only_layers" in layer_name:
-        return "BHNC"
-    if isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec)):
-        return "BNHC"
-    return "BHNC" if envs.VLLM_KV_CACHE_LAYOUT in ("LBHNC", "HND") else "BNHC"
-
-
 def is_block_first_layout(kv_cache_config: "KVCacheConfig", device_type: str) -> bool:
     """Interpret the native allocation layout, before binding actual tensors."""
     if device_type not in ("cuda", "cpu"):
@@ -175,10 +144,10 @@ def parse_layer_specs(
         if group.is_persistent and native_group.layer_names:
             layer_specs = []
             for layer_name, native_spec in _concrete_specs(native_group):
-                storage_block_size = (
+                layer_storage_block_size = (
                     1  # State is one indivisible checkpoint, not a token-row array.
                     if group.is_state_snapshot
-                    else _storage_block_size(native_spec, spec.device_type)
+                    else storage_block_size(native_spec, spec.device_type)
                 )
                 descriptor, position = descriptor_by_layer_name.get(
                     layer_name, (None, 0)
@@ -186,18 +155,18 @@ def parse_layer_specs(
                 layer_specs.append(
                     UCMLayerSpec(
                         layer_name=layer_name,
-                        layer_index=_layer_index(
+                        layer_index=resolve_layer_index(
                             layer_name,
                             spec.device_type,
                             num_hidden_layers,
                             spec.num_attn_module,
                         ),
                         kv_cache_spec=native_spec,
-                        storage_block_size=storage_block_size,
+                        storage_block_size=layer_storage_block_size,
                         num_blocks=kv_cache_config.num_blocks,
                         descriptor=descriptor,
                         descriptor_position=position,
-                        attention_view_order=_attention_view_order(
+                        attention_view_order=attention_view_order(
                             native_spec, spec.device_type, layer_name
                         ),
                     )
@@ -342,17 +311,6 @@ def _concrete_specs(
         return tuple((layer_name, group_spec) for layer_name in group.layer_names)
 
 
-def _layer_index(
-    layer_name: str, device_type: str, num_hidden_layers: int, num_attn_module: int = 1
-) -> int:
-    """Ascend MTP uses local IDs; upstream uses global IDs."""
-    layer_index = extract_layer_index(layer_name, num_attn_module)
-    if device_type.lower() == "npu" and "mtp" in layer_name.split("."):
-        if layer_index < num_hidden_layers:
-            layer_index += num_hidden_layers
-    return layer_index
-
-
 def _member_specs(group_spec: "KVCacheSpec") -> tuple["KVCacheSpec", ...]:
     """Declared members remain available even on an empty PP worker group."""
     if isinstance(group_spec, UniformTypeKVCacheSpecs):
@@ -389,34 +347,24 @@ def _classify(specs: Sequence["KVCacheSpec"]) -> frozenset[KVCacheSpecKind]:
     return kinds
 
 
-def _sliding_tail_tokens(
+def _group_sliding_tail_tokens(
     group: "KVCacheGroupSpec",
     hf_text_config: Any,
     device_type: str,
     num_attn_module: int,
 ) -> int | None:
-    """Resolve logical history retention; only legacy compressors subtract a pool."""
+    """Resolve consistent logical history retention across a sliding group."""
     layer_specs = _concrete_specs(group)
     if not layer_specs:
         # An empty projection can lose the layer names needed to distinguish
         # compressor caches. Its owning PP stage supplies the tail at handshake.
         return None
-    tail_sizes = set()
-    for layer_name, spec in layer_specs:
-        tail_tokens = spec.sliding_window
-        if layer_name.endswith(".compressor.state_cache"):
-            # DSV4: a restore boundary closes every compression group, so only
-            # the overlap of the next group (window - ratio) is read again.
-            layer_index = _layer_index(
-                layer_name,
-                device_type,
-                hf_text_config.num_hidden_layers,
-                num_attn_module,
-            )
-            tail_tokens -= max(1, int(hf_text_config.compress_ratios[layer_index]))
-        if tail_tokens < 0:
-            raise ValueError(f"Negative sliding tail for {layer_name}: {tail_tokens}")
-        tail_sizes.add(tail_tokens)
+    tail_sizes = {
+        sliding_tail_tokens(
+            layer_name, spec, hf_text_config, device_type, num_attn_module
+        )
+        for layer_name, spec in layer_specs
+    }
     if len(tail_sizes) != 1:
         raise ValueError(f"Group has inconsistent tail sizes {sorted(tail_sizes)}")
     return tail_sizes.pop()
@@ -522,19 +470,12 @@ def parse_kv_cache_config(
             raise ValueError("connector v2 requires mamba_cache_mode='align'")
         is_sliding_window = not spec_kinds.isdisjoint(_SLIDING_KINDS)
         if is_sliding_window:
-            tail_tokens = _sliding_tail_tokens(
+            tail_tokens = _group_sliding_tail_tokens(
                 native_group, hf_text_config, device_type, num_attn_module
             )
         else:
             tail_tokens = None
-        native_spec = native_group.kv_cache_spec
-        if hasattr(native_spec, "dcp_sharded"):
-            group_dcp_size = dcp_size if native_spec.dcp_sharded else 1
-        else:
-            # Older MRV2 versions declare DCP ownership through a helper.
-            from vllm.v1.core.kv_cache_utils import dcp_world_size_for_kv_cache_spec
-
-            group_dcp_size = dcp_world_size_for_kv_cache_spec(native_spec, dcp_size)
+        group_dcp_size = group_dcp_world_size(native_group.kv_cache_spec, dcp_size)
         group_specs.append(
             UCMKVCacheGroupSpec(
                 group_id=group_id,
