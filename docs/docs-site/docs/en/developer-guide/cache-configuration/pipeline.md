@@ -148,8 +148,7 @@ to partial reuse. A stage load error is still reported through
 `get_block_ids_with_load_errors()` as the safety net.
 
 **Scope.** PP requires a shared Posix backend reachable from every stage;
-non-Posix backends are out of scope. Context parallelism combined with PP
-requires the layer-wise mode.
+non-Posix backends are out of scope.
 
 **Upgrading from a flat layout.** Data written by an earlier version sits
 directly under the configured root rather than under a stage directory. Data

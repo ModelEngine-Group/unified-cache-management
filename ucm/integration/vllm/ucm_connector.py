@@ -3609,8 +3609,6 @@ class UCMCPConnector(UCMLayerWiseConnector):
     ):
         super().__init__(vllm_config, role, kv_cache_config)
         self.use_layerwise = self.launch_config.get("use_layerwise", True)
-        if self._is_pp and not self.use_layerwise:
-            raise ValueError("UCM PP+CP requires use_layerwise=True")
 
         try:
             from vllm.distributed import get_dcp_group, get_pcp_group

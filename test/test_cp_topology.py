@@ -402,6 +402,29 @@ class PPCombinationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "expected"):
             worker.set_xfer_handshake_metadata_pp_aware({(0, 1, 0): {}})
 
+    def test_pp_whole_block_mode_is_accepted(self):
+        """PP + CP used to require the layer-wise mode because only the
+        layer-wise connector isolated PP stages. The base connector now does,
+        so whole-block loads and dumps use the same per-stage stores."""
+        connector = next(
+            n
+            for n in tree.body
+            if isinstance(n, ast.ClassDef) and n.name == "UCMCPConnector"
+        )
+        init = next(
+            n
+            for n in connector.body
+            if isinstance(n, ast.FunctionDef) and n.name == "__init__"
+        )
+        guards = [
+            node
+            for node in ast.walk(init)
+            if isinstance(node, ast.If)
+            and "use_layerwise" in ast.unparse(node.test)
+            and any(isinstance(n, ast.Raise) for n in ast.walk(node))
+        ]
+        self.assertEqual(guards, [])
+
 
 class ObjectOwnerTests(unittest.TestCase):
     @classmethod
