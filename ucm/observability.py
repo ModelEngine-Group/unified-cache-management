@@ -53,7 +53,9 @@ _metric_mappings: dict[str, Union[Counter, Gauge, Histogram]] = {}
 
 class PrometheusStatsLogger:
 
-    def __init__(self, model_name, worker_id, config_path=None, *, config=None, rank_labels=None):
+    def __init__(
+        self, model_name, worker_id, config_path=None, *, config=None, rank_labels=None
+    ):
         """
         Use an in-memory config, or load a YAML file (config_path),
         register metrics using prometheus_client, and start a thread to get updated metrics.

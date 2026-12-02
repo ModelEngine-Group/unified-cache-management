@@ -129,9 +129,7 @@ class LinkerMetricsTest(unittest.TestCase):
                     self.assertEqual(
                         self.total("linker_adapter_load_requests_total"), 1
                     )
-                    self.assertEqual(
-                        self.total("linker_adapter_load_bytes_total"), 16
-                    )
+                    self.assertEqual(self.total("linker_adapter_load_bytes_total"), 16)
 
     def test_distributed_load_submit_failure_drains_and_records_metrics(self):
         self.store.supports_distributed_backend_load = True

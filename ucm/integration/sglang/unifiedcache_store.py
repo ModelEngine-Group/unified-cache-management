@@ -89,7 +89,8 @@ class UnifiedCacheStore(HiCacheStorage):
                     integration="hicache",
                     store_pipeline=(
                         store_config.config.get("store_pipeline")
-                        if store_config.name == "UcmPipelineStore" and not store_config.module_path
+                        if store_config.name == "UcmPipelineStore"
+                        and not store_config.module_path
                         else None
                     ),
                     model_name=config.model_name,
@@ -101,11 +102,15 @@ class UnifiedCacheStore(HiCacheStorage):
                 self.connector.metrics_enabled = self._metrics_enabled
                 if self._metrics_enabled:
                     enable_hicache_prefetch_wait_metrics(self._metrics_logger)
-                    record_metrics({
-                        item["name"]: 0
-                        for item in self._metrics_logger.config.get("counter", [])
-                        if item["name"].startswith(("hicache_load_", "hicache_dump_"))
-                    })
+                    record_metrics(
+                        {
+                            item["name"]: 0
+                            for item in self._metrics_logger.config.get("counter", [])
+                            if item["name"].startswith(
+                                ("hicache_load_", "hicache_dump_")
+                            )
+                        }
+                    )
         else:
             self.connector.mem_pool_host = storage_host_pool
 

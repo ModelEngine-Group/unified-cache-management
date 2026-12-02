@@ -5,6 +5,7 @@ from __future__ import annotations
 import threading
 from concurrent.futures import Future
 
+
 class LayerWiseLoadCounter:
     """Completion counter compatible with SGLang's KV-pool layer hooks."""
 

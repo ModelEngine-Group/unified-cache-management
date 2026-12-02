@@ -20,7 +20,13 @@ _active_metrics_logger = None
 
 
 def create_metrics_logger(
-    *, enabled, model_name, ranks, launch_config, integration="linker", rank_labels=None,
+    *,
+    enabled,
+    model_name,
+    ranks,
+    launch_config,
+    integration="linker",
+    rank_labels=None,
     store_pipeline=None,
 ):
     """Register once per worker, before Store construction, using SGLang's dir."""
@@ -241,9 +247,7 @@ def measure_io(enabled: bool, is_set: bool, pages: int, byte_count: Callable[[],
 
             ucmmetrics.update_stats(values)
         except Exception:
-            logger.warning(
-                "Failed to record HiCache Store I/O metrics", exc_info=True
-            )
+            logger.warning("Failed to record HiCache Store I/O metrics", exc_info=True)
 
 
 def _record_interface_duration(func):
@@ -284,9 +288,7 @@ def measure_phase(enabled, name, timings=None):
         ended = time.perf_counter()
         if timings is not None:
             timings[name] = {"started": started, "ended": ended}
-        record_metrics(
-            {f"linker_{name}_duration_ms": max(0.0, ended - started) * 1000}
-        )
+        record_metrics({f"linker_{name}_duration_ms": max(0.0, ended - started) * 1000})
 
 
 def start_timing(timings, name, enabled):

@@ -281,9 +281,7 @@ class UcmDirectLinker(UnifiedCacheLinker):
 
     def _record_metrics(self, **values):
         if self._metrics_enabled:
-            record_metrics(
-                {f"linker_{key}": value for key, value in values.items()}
-            )
+            record_metrics({f"linker_{key}": value for key, value in values.items()})
 
     def _select_store_ranks(self, tp_group: Any, attn_cp_size: int) -> None:
         """Find shared-Cache peers for lookup deduplication and dump partitioning."""

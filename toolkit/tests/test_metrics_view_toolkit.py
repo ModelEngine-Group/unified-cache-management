@@ -18,7 +18,9 @@ from ucm_toolkit.tools.metrics_view.terminal_view_metrics.config import (
     metric_names_for_scrape,
     resolve_config_path,
 )
-from ucm_toolkit.tools.metrics_view.terminal_view_metrics.parser import parse_prometheus_text
+from ucm_toolkit.tools.metrics_view.terminal_view_metrics.parser import (
+    parse_prometheus_text,
+)
 from ucm_toolkit.tools.metrics_view.terminal_view_metrics.query import QueryEngine
 from ucm_toolkit.tools.metrics_view.terminal_view_metrics.storage import MetricsStore
 

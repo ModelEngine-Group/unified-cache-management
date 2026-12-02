@@ -114,9 +114,7 @@ class OffloadWorkerTest(unittest.TestCase):
         self.assertEqual(
             sum(s.get("linker_offload_completed_total", 0) for s in samples), 1
         )
-        self.assertEqual(
-            sum("linker_offload_io_duration_ms" in s for s in samples), 1
-        )
+        self.assertEqual(sum("linker_offload_io_duration_ms" in s for s in samples), 1)
         self.complete["A"].set()
         self.assertTrue(self.obj._offload_results.get(timeout=2))
         self.assertTrue(self.obj._offload_results.get(timeout=2))
@@ -172,9 +170,7 @@ class OffloadWorkerTest(unittest.TestCase):
         self.assertEqual(
             sum("linker_offload_prepare_duration_ms" in s for s in samples), 1
         )
-        self.assertFalse(
-            any("linker_offload_io_duration_ms" in s for s in samples)
-        )
+        self.assertFalse(any("linker_offload_io_duration_ms" in s for s in samples))
 
     def test_pending_tasks_do_not_block_new_submissions(self):
         self.enqueue("A")

@@ -103,7 +103,9 @@ class LoadWorkerTest(unittest.TestCase):
                 future.cancel()
             obj._load_queue.put(
                 linker_module._PrefetchLoad(
-                    [object()], ready_events, future,
+                    [object()],
+                    ready_events,
+                    future,
                     metrics_module.LinkerOperation.begin(metrics, "prefetch"),
                 )
             )

@@ -5,17 +5,9 @@ interpreter because Prometheus selects its storage mode at import time.
 """
 
 import os
-
-
 import subprocess
-
-
 import sys
-
-
 import textwrap
-
-
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -149,7 +141,8 @@ store = IoStore()
 def test_linker_async_adapter_exports_through_shared_multiprocess_registry(tmp_path):
     run_child(
         tmp_path,
-        IO_BOOTSTRAP + r"""
+        IO_BOOTSTRAP
+        + r"""
 import numpy as np
 module("ucm.store.ucmstore_v1", Task=object, UcmKVStoreBaseV1=object)
 from ucm.integration.sglang.ucm_direct_store_adapter import UcmDirectStoreAdapter, UcmLayerTransfer

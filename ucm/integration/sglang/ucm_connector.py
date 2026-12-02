@@ -379,7 +379,10 @@ class SglangUcmConnector:
             encoded = [self._component_key(key, transfer.name, 0) for key in keys]
             try:
                 with measure_io(
-                    self.metrics_enabled, is_set, len(keys), lambda: sum(sum(page) for page in page_sizes)
+                    self.metrics_enabled,
+                    is_set,
+                    len(keys),
+                    lambda: sum(sum(page) for page in page_sizes),
                 ) as io:
                     task = (
                         store.dump_data(encoded, [0] * len(keys), page_ptrs)
