@@ -105,6 +105,17 @@ std::string BuildSignature(const Config& cfg)
     return cfg.dir + "|" + cfg.fileName + "|" + cfg.instanceId;
 }
 
+// 重复初始化去重指纹：全部配置字段（含 level/限流——比 ownership 指纹宽）。
+// 已初始化且此指纹相同 → ApplyConfig 不再重建（Load→Init 同 conf 的第二遍
+// 为纯 no-op）；字段真实变更（如运行期切 level）时指纹随之变化，照常重建。
+std::string BuildFullSignature(const Config& cfg)
+{
+    return BuildSignature(cfg) + "|" + cfg.level + "|" + (cfg.console ? "1" : "0") + "|" +
+           std::to_string(cfg.maxFiles) + "|" + std::to_string(cfg.maxFileSizeMb) + "|" +
+           (cfg.rateLimitEnabled ? "1" : "0") + "|" + std::to_string(cfg.rateLimitWindowMs) + "|" +
+           std::to_string(cfg.rateLimitMaxLogs);
+}
+
 // 纯构造：按 cfg 组装 async_logger（不注册、不碰 Logger 状态，由调用方在
 // 锁内调用并 catch 异常）。失败途径：目录创建/sink 构造抛异常。
 std::shared_ptr<spdlog::logger> BuildSpdLogger(const Config& cfg)
@@ -398,6 +409,7 @@ Status Logger::Rebuild(const Config& cfg)
     std::atomic_store(&this->logger_, logger);
     activeSignature_ = BuildSignature(cfg);
     activeOwnerId_ = cfg.instanceId;
+    lastAppliedFull_ = BuildFullSignature(cfg);  // 去重指纹：成功生效后记录
     return Status::OK();
 }
 
@@ -415,10 +427,12 @@ Status Logger::ApplyConfig(const std::unordered_map<std::string, std::string>& a
     // 径，警告尽力而为）。
     std::string oldSignature;
     std::string oldOwner;
+    std::string lastAppliedFull;
     {
         std::lock_guard<std::mutex> lg(inst.mutex_);
         oldSignature = inst.activeSignature_;
         oldOwner = inst.activeOwnerId_;
+        lastAppliedFull = inst.lastAppliedFull_;
     }
     const auto newSignature = BuildSignature(cfg);
     if (!oldSignature.empty() && oldSignature != newSignature) {
@@ -428,9 +442,16 @@ Status Logger::ApplyConfig(const std::unordered_map<std::string, std::string>& a
             oldOwner);
         return Status::OK();
     }
+    // 重复初始化校验：已初始化且完整配置指纹相同（Load→Init 同 conf 的
+    // 第二遍）→ 不再初始化，跳过 Rebuild 与限流参数重存（零重建开销）。
+    // 指纹含全部字段，配置真实变更（运行期切 level/调限流）时不同、
+    // 照常走重建生效路径。
+    if (!lastAppliedFull.empty() && lastAppliedFull == BuildFullSignature(cfg)) {
+        return Status::OK();
+    }
     // 指纹通过且重建成功才生效限流参数（重建失败时整份配置一致不生效）；
-    // 同指纹重复 Init 走 Rebuild 路径，限流参数随之更新。限流三键不参与
-    // 指纹比对（指纹管文件归属冲突），被拒时随整份配置一并忽略。
+    // 同指纹配置变更走 Rebuild 路径，限流参数随之更新。限流三键不参与
+    // ownership 指纹比对（指纹管文件归属冲突），被拒时随整份配置一并忽略。
     const auto status = inst.Rebuild(cfg);
     if (!status.ok()) { return status; }
     inst.StoreRateLimitParams(cfg);

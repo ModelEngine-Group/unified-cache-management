@@ -153,10 +153,16 @@ private:
 
     // first-writer-wins 状态（mutex_ 保护；仅 Rebuild 成功后写入）：
     // activeSignature_ = "dir|fileName|instanceId" 指纹，非空即已有实例
-    // 占用进程级日志；activeOwnerId_ 供警告文本引用。MakeDefault 的隐式
-    // 默认不占用（Init 前/无配置场景不设指纹，ApplyConfig 可正常接管）。
+    // 占用进程级日志；activeOwnerId_ 供警告文本引用。MakePlaceholder 的
+    // 占位不占用（Init 前/无配置场景不设指纹，ApplyConfig 可正常接管）。
     std::string activeSignature_;
     std::string activeOwnerId_;
+
+    // 重复初始化去重指纹（mutex_ 保护；仅 Rebuild 成功后写入）＝
+    // BuildFullSignature(cfg) 全字段指纹。非空且与本次相同 → 已初始化
+    // 不再初始化（跳过 Rebuild/限流参数重存）；配置真实变更时不同、
+    // 照常重建（level 运行期切换等语义依赖此路径）。
+    std::string lastAppliedFull_;
 
     // 限流参数写入（ApplyConfig 在 Rebuild 成功路径调用：重建失败时整份
     // 配置一致不生效，旧限流参数一并保留）。

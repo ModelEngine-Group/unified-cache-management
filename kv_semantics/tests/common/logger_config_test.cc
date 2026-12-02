@@ -338,6 +338,36 @@ TEST(LoggerConfigTest, FirstWriterWinsKeepsFirstConfig)
     EXPECT_FALSE(std::filesystem::exists(dirB.path() / "kvc_idB_info.log"));
 }
 
+// F4：重复同配置 Apply = 已初始化不再初始化（完整配置指纹去重，跳过
+// Rebuild）。去重本身外部不可观测（跳过与重建的可观测行为等价），本用例
+// 锁定跳过路径的功能不回归：第二遍后日志照常写入；同 ownership 指纹但
+// level 变化的真实重建语义（ApplyConfigLevelRebuildTakesEffect 覆盖）
+// 与去重共存。
+TEST(LoggerConfigTest, RepeatApplySameConfigKeepsLogging)
+{
+    TempLogDir dir;
+    ASSERT_TRUE(ApplyConfig(
+                    {
+                        {"log.dir", dir.str()}
+    },
+                    "idR")
+                    .ok());
+    KV_INFO_UNLIMITED("first marker for idR");
+    kv::logger::Flush();
+    EXPECT_TRUE(WaitForFileContent(dir.path() / "kvc_idR_info.log", "first marker"));
+
+    // 第二遍同配置（Load→Init 同 conf 场景）：应被去重跳过且日志功能不变。
+    EXPECT_TRUE(ApplyConfig(
+                    {
+                        {"log.dir", dir.str()}
+    },
+                    "idR")
+                    .ok());
+    KV_INFO_UNLIMITED("second marker after dedup repeat apply");
+    kv::logger::Flush();
+    EXPECT_TRUE(WaitForFileContent(dir.path() / "kvc_idR_info.log", "second marker after dedup"));
+}
+
 // F4：LOG 初始化（ApplyConfig）之前不打印日志——占位 logger 为 null sink
 // （级别 off），打日志既不建文件也不建目录。执行前提见文件头注释：本用例
 // 必须是进程内首次日志。
