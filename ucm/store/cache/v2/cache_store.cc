@@ -27,6 +27,7 @@
 #include <sys/types.h>
 #include <vector>
 #include "buffer_manager.h"
+#include "delete_coordinator.h"
 #include "global_config.h"
 #include "logger/logger.h"
 #include "trans/cuda/gdr/gdr_config.h"
@@ -39,6 +40,7 @@ namespace UC::Cache2 {
 class Store : public StoreV1 {
     BufferManager<> bufferMgr_;
     std::unique_ptr<Trans::GdrKVBufferConfig> gpuKvBufferRegistrations_;
+    DeleteCoordinator deleter_;
     TransManager<> transMgr_;
     bool transEnable_{false};
 
@@ -61,8 +63,12 @@ public:
             if (s.Failure()) { return s; }
         }
         if (s = bufferMgr_.Setup(config); s.Failure()) { return s; }
+        deleter_.Start(bufferMgr_.GetTransBuffer(), config.storeBackend);
         if (config.deviceId >= 0) {
-            if (s = transMgr_.Setup(config, bufferMgr_.GetTransBuffer()); s.Failure()) { return s; }
+            if (s = transMgr_.Setup(config, bufferMgr_.GetTransBuffer(), &deleter_);
+                s.Failure()) {
+                return s;
+            }
             transEnable_ = true;
         }
         return Status::OK();
@@ -83,6 +89,14 @@ public:
     void Prefetch(const Detail::BlockId* blocks, size_t num) override
     {
         bufferMgr_.Prefetch(blocks, num);
+    }
+    void Delete(const Detail::BlockId* blocks, size_t num) override
+    {
+        deleter_.Delete(blocks, num);
+    }
+    void CancelDelete(const Detail::BlockId* blocks, size_t num) override
+    {
+        deleter_.Cancel(blocks, num);
     }
     Expected<Detail::TaskHandle> Load(Detail::TaskDesc task) override
     {

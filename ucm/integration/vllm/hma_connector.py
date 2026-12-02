@@ -836,6 +836,7 @@ class FAWARequestMeta:
     num_token_ids: int = 0
     vllm_block_ids: tuple[list[int], ...] = field(default_factory=tuple)
     token_processed: int = 0
+    dumped_block_ids: list[bytes] = field(default_factory=list)
 
 
 @dataclass
@@ -860,6 +861,7 @@ class UCMFAWAConnectorMetadata(KVConnectorMetadata):
     request_meta: dict[str, FAWARequestDispatchMeta] = field(default_factory=dict)
     # Preempted requests whose old dump notification can be retired.
     preempted_req_ids: set[str] = field(default_factory=set)
+    delete_block_ids: list[bytes] = field(default_factory=list)
 
 
 @dataclass
@@ -2278,6 +2280,8 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                     )
                 )
         req_meta.token_processed = computed_end_token
+        if dump_block_keys:
+            req_meta.dumped_block_ids.extend(dump_block_keys)
 
         return FAWARequestDispatchMeta(
             load_keys=load_block_keys,
@@ -2384,7 +2388,11 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             for request_id, dispatch in requests_dispatch_meta.items()
             if dispatch.dump_keys
         )
-        return UCMFAWAConnectorMetadata(requests_dispatch_meta, preempted_req_ids)
+        return UCMFAWAConnectorMetadata(
+            requests_dispatch_meta,
+            preempted_req_ids,
+            delete_block_ids=self._pop_worker_delete_ids(),
+        )
 
     def _submit_load_task(
         self,
