@@ -36,6 +36,7 @@
 #include "spsc_ring_queue.h"
 #include "task/trans_task_executor.h"
 #include "task/trans_task_manager.h"
+#include "trans_manager.h"
 #include "trans_provider.h"
 
 namespace kv {
@@ -50,6 +51,13 @@ public:
     Status Init(const std::string& configPath,
                 std::shared_ptr<TransProvider> transProvider) override;
     Status Shutdown() override;
+
+    // 视图退役（v5）：新 transport 已在 AsuTransportPool::Replace 中接管
+    // 本 transport 的流量后调用——从全局 TransManager 注销恢复驱动，
+    // 此后断链不再重连（放弃修复，不放弃服务：在途任务继续走既有连接
+    // 或超时/fail-fast 终态）。幂等；忘调仅退化为现状行为（恢复持续到
+    // 析构）。见 kv_transport.h 的接口契约。
+    void Retire() override;
 
     Status CheckHealth() override;
 
@@ -97,6 +105,15 @@ private:
     std::atomic_bool stopWorker_{false};
     std::atomic_bool stopCompletionWorker_{false};
     std::atomic_bool stopRetryWorker_{false};
+
+    // Registration in the process-wide TransManager: the connection recover
+    // tick runs on the global driver thread instead of a per-transport
+    // recover thread (thousands of ASUs would otherwise spawn thousands of
+    // extra recover threads). Shutdown drains the slot (the equivalent of
+    // the former per-thread join) before touching or destroying the
+    // connection manager; Retire (view retirement) releases it early so a
+    // replaced transport stops reconnecting.
+    std::shared_ptr<TransportSlot> recoverySlot_;
 };
 
 }  // namespace kv
