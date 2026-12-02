@@ -1433,6 +1433,11 @@ _STORE_HISTOGRAM_METRICS = [
     ),
 ]
 
+_CONNECTOR_INTERFACE_DURATION_BUCKETS = [
+    0.01, 0.05, 0.1, 0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000,
+    2000, 5000, 10000,
+]
+
 _CONNECTOR_HISTOGRAM_METRICS = [
     (
         "save_duration",
