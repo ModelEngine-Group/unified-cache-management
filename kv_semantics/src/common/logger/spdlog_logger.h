@@ -41,6 +41,8 @@ namespace kv::logger {
 
 constexpr size_t HASH_SLOT_NUM = 512;
 constexpr size_t HASH_CHAIN_LEN = 4;
+// 限流窗口默认（log.rate_limit_window_ms 缺省值；Config 与 Logger 共用）。
+constexpr uint64_t kDefaultRateLimitWindowMs = 60000;
 enum class Level { DEBUG, INFO, WARN, ERROR, CRITICAL };
 struct SourceLocation {
     const char* file = "";
@@ -61,10 +63,13 @@ struct Config {
                                      // stdout，需要时 log.console=on 打开；文件侧恒开）
     std::uint64_t maxFiles{3};       // 单实例保留的轮转文件个数（含压缩件）
     std::uint64_t maxFileSizeMb{5};  // 单文件大小上限（MB），超出轮转
-    std::string instanceId;          // 文件名实例段：clientId 或 pid 回退（已 sanitize）
+    bool rateLimitEnabled{true};     // 调用点限流开关（KV_*_UNLIMITED 宏不受限流）
+    std::uint64_t rateLimitWindowMs{kDefaultRateLimitWindowMs};  // 限流窗口（毫秒）
+    std::uint32_t rateLimitMaxLogs{3};  // 窗口内单调用点条数上限（状态槽 count 2bits 硬上限 3）
+    std::string instanceId;             // 文件名实例段：clientId 或 pid 回退（已 sanitize）
 };
 
-// log.* 六键解析（logger 落盘配置的独立解析器，ApplyConfig 的第一步；
+// log.* 九键解析（logger 落盘与限流配置的独立解析器，ApplyConfig 的第一步；
 // 单测可直接调用）：缺 key 用默认值；非法值 KV_WARN 警告并回落默认（库
 // 语义：不能要求宿主必配日志键）。警告在本函数（无锁）发出，KV_ 宏可用。
 // @param attrs 配置键值（仅消费 log.* 前缀键，其余忽略）
@@ -74,25 +79,23 @@ Config ParseLogConfig(const std::unordered_map<std::string, std::string>& attrs,
                       const std::string& clientId);
 
 class Logger {
-    static constexpr uint64_t kDefaultRateLimitWindowMs = 60000;
     std::mutex mutex_;
     // 并发契约：Log() 的快路径无锁读、Rebuild() 锁内置换，两者可能并发；
     // C++17 无 atomic<shared_ptr>，全部访问必须经 std::atomic_load/atomic_store
     // 自由函数（libstdc++ 提供），禁止裸读写。
     std::shared_ptr<spdlog::logger> logger_;
-    bool rate_limit_enabled_{true};
-    uint64_t rate_limit_window_ms_{kDefaultRateLimitWindowMs};
-    uint32_t rate_limit_max_logs_{3};
+    // 限流参数（log.rate_limit_*）：FilterCallSite 热路径 relaxed 读、
+    // ApplyConfig 运行期 relaxed 写——参数值自身无跨字段顺序依赖，relaxed 足够。
+    std::atomic<bool> rate_limit_enabled_{true};
+    std::atomic<uint64_t> rate_limit_window_ms_{kDefaultRateLimitWindowMs};
+    std::atomic<uint32_t> rate_limit_max_logs_{3};
 
 public:
     Logger()
     {
         logger_ = nullptr;
         register_crash_flush();
-        LoadRateLimitConfig();
     }
-
-    void LoadRateLimitConfig();
 
     // 崩溃 flush 信号注册：SIGSEGV/SIGABRT/SIGFPE/SIGILL 的 handler 仅
     // Flush 后返回。刻意不注册 SIGINT——替换宿主 Ctrl+C 的默认终止行为
@@ -149,6 +152,10 @@ private:
     // 默认不占用（Init 前/无配置场景不设指纹，ApplyConfig 可正常接管）。
     std::string activeSignature_;
     std::string activeOwnerId_;
+
+    // 限流参数写入（ApplyConfig 在 Rebuild 成功路径调用：重建失败时整份
+    // 配置一致不生效，旧限流参数一并保留）。
+    void StoreRateLimitParams(const Config& cfg);
 
     // 无配置时的默认构建（Init 前日志走默认参数：kvc_p{pid}_info.log）。
     std::shared_ptr<spdlog::logger> MakeDefault();

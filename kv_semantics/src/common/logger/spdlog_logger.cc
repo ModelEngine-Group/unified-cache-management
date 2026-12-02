@@ -30,7 +30,6 @@
 #include <memory>
 #include <mutex>
 #include <spdlog/async.h>
-#include <spdlog/details/os.h>
 #include <spdlog/sinks/stdout_color_sinks.h>
 #include <spdlog/spdlog.h>
 #include <unistd.h>
@@ -133,7 +132,7 @@ std::shared_ptr<spdlog::logger> BuildSpdLogger(const Config& cfg)
 
 }  // namespace
 
-// log.* 六键解析：契约见 spdlog_logger.h 的函数注释。
+// log.* 九键解析：契约见 spdlog_logger.h 的函数注释。
 Config ParseLogConfig(const std::unordered_map<std::string, std::string>& attrs,
                       const std::string& clientId)
 {
@@ -214,6 +213,57 @@ Config ParseLogConfig(const std::unordered_map<std::string, std::string>& attrs,
                               *maxFileSizeValue, cfg.maxFileSizeMb);
         }
     }
+
+    // 限流三键（环境变量通道已退役，log.* 是唯一配置面）。开关与落盘键同款
+    // 宽容 bool 解析；窗口 0 拒绝（每条都开新窗口 = 事实关闭限流，语义歧义）；
+    // 条数域 [1, 3]——限流状态槽 count 字段 2 bits，超出即拒绝（取代旧
+    // 环境变量的 clamp 行为，非法显式化）。
+    const auto* rateLimitEnabledValue = find("log.rate_limit_enabled");
+    if (rateLimitEnabledValue != nullptr && !rateLimitEnabledValue->empty()) {
+        const int parsed = ParseBoolValue(*rateLimitEnabledValue);
+        if (parsed < 0) {
+            KV_WARN_UNLIMITED(
+                "invalid log.rate_limit_enabled '{}' ignored, falling back to on (expected "
+                "on/off/true/false/1/0)",
+                *rateLimitEnabledValue);
+        } else {
+            cfg.rateLimitEnabled = (parsed == 1);
+        }
+    }
+
+    const auto* rateLimitWindowValue = find("log.rate_limit_window_ms");
+    if (rateLimitWindowValue != nullptr && !rateLimitWindowValue->empty()) {
+        try {
+            const auto parsed = std::stoull(*rateLimitWindowValue);
+            if (parsed < 1) {
+                KV_WARN_UNLIMITED(
+                    "log.rate_limit_window_ms '{}' out of range [1, inf), falling back to {}",
+                    *rateLimitWindowValue, cfg.rateLimitWindowMs);
+            } else {
+                cfg.rateLimitWindowMs = parsed;
+            }
+        } catch (...) {
+            KV_WARN_UNLIMITED("invalid log.rate_limit_window_ms '{}' ignored, falling back to {}",
+                              *rateLimitWindowValue, cfg.rateLimitWindowMs);
+        }
+    }
+
+    const auto* rateLimitMaxLogsValue = find("log.rate_limit_max_logs");
+    if (rateLimitMaxLogsValue != nullptr && !rateLimitMaxLogsValue->empty()) {
+        try {
+            const auto parsed = std::stoul(*rateLimitMaxLogsValue);
+            if (parsed < 1 || parsed > kRateLimitCountMask) {
+                KV_WARN_UNLIMITED(
+                    "log.rate_limit_max_logs '{}' out of range [1, {}], falling back to {}",
+                    *rateLimitMaxLogsValue, kRateLimitCountMask, cfg.rateLimitMaxLogs);
+            } else {
+                cfg.rateLimitMaxLogs = static_cast<std::uint32_t>(parsed);
+            }
+        } catch (...) {
+            KV_WARN_UNLIMITED("invalid log.rate_limit_max_logs '{}' ignored, falling back to {}",
+                              *rateLimitMaxLogsValue, cfg.rateLimitMaxLogs);
+        }
+    }
     return cfg;
 }
 
@@ -243,7 +293,7 @@ inline uint64_t GetCurrentTimeMs()
 
 bool Logger::FilterCallSite(const char* file, int line)
 {
-    if (!rate_limit_enabled_) { return true; }
+    if (!rate_limit_enabled_.load(std::memory_order_relaxed)) { return true; }
 
     uint64_t now = GetCurrentTimeMs();
     const std::string_view fv(file);
@@ -292,7 +342,7 @@ bool Logger::FilterCallSite(const char* file, int line)
     const uint64_t window_start = s >> kRateLimitCountBits;
     const uint32_t count = static_cast<uint32_t>(s & kRateLimitCountMask);
 
-    if (s == 0 || now - window_start > rate_limit_window_ms_) {
+    if (s == 0 || now - window_start > rate_limit_window_ms_.load(std::memory_order_relaxed)) {
         const uint64_t desired = (now << kRateLimitCountBits) | 1u;
         if (rate_state->compare_exchange_strong(s, desired, std::memory_order_relaxed,
                                                 std::memory_order_relaxed)) {
@@ -301,7 +351,7 @@ bool Logger::FilterCallSite(const char* file, int line)
         return false;
     }
 
-    if (count >= rate_limit_max_logs_) { return false; }
+    if (count >= rate_limit_max_logs_.load(std::memory_order_relaxed)) { return false; }
     const uint64_t desired =
         (window_start << kRateLimitCountBits) | static_cast<uint64_t>(count + 1u);
     if (rate_state->compare_exchange_strong(s, desired, std::memory_order_relaxed,
@@ -392,7 +442,12 @@ Status Logger::ApplyConfig(const std::unordered_map<std::string, std::string>& a
             oldOwner);
         return Status::OK();
     }
-    return inst.Rebuild(cfg);
+    // 指纹通过且重建成功才生效限流参数（重建失败时整份配置一致不生效）；
+    // 同指纹重复 Init 走 Rebuild 路径，限流参数随之更新。限流三键不参与
+    // 指纹比对（指纹管文件归属冲突），被拒时随整份配置一并忽略。
+    const auto status = inst.Rebuild(cfg);
+    if (status.ok()) { inst.StoreRateLimitParams(cfg); }
+    return status;
 }
 
 void Logger::Flush()
@@ -408,34 +463,11 @@ bool Logger::IsEnabledFor(Level lv)
     return cur != nullptr && cur->should_log(level);
 }
 
-void Logger::LoadRateLimitConfig()
+void Logger::StoreRateLimitParams(const Config& cfg)
 {
-    auto enable_str = spdlog::details::os::getenv("KV_LOG_RATE_LIMIT_ENABLE");
-    if (!enable_str.empty()) {
-        std::string lower = enable_str;
-        std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
-        rate_limit_enabled_ = (lower != "false" && lower != "0" && lower != "off");
-    }
-
-    auto window_str = spdlog::details::os::getenv("KV_LOG_RATE_LIMIT_WINDOW_MS");
-    if (!window_str.empty()) {
-        try {
-            rate_limit_window_ms_ = std::stoull(window_str);
-        } catch (...) {
-            rate_limit_window_ms_ = kDefaultRateLimitWindowMs;
-        }
-    }
-
-    auto max_logs_str = spdlog::details::os::getenv("KV_LOG_RATE_LIMIT_MAX_LOGS");
-    if (!max_logs_str.empty()) {
-        try {
-            auto val = std::stoul(max_logs_str);
-            rate_limit_max_logs_ = static_cast<uint32_t>(
-                std::min(val, static_cast<unsigned long>(kRateLimitCountMask)));
-        } catch (...) {
-            rate_limit_max_logs_ = 3;
-        }
-    }
+    rate_limit_enabled_.store(cfg.rateLimitEnabled, std::memory_order_relaxed);
+    rate_limit_window_ms_.store(cfg.rateLimitWindowMs, std::memory_order_relaxed);
+    rate_limit_max_logs_.store(cfg.rateLimitMaxLogs, std::memory_order_relaxed);
 }
 
 }  // namespace kv::logger

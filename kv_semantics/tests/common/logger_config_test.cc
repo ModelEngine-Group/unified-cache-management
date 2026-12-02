@@ -22,10 +22,10 @@
  * SOFTWARE.
  * */
 
-// logger 落盘配置（log.* 键族）单测。
+// logger 落盘与限流配置（log.* 键族）单测。
 //
 // 测试因子分解：
-//   F1 六键解析     {默认值 / 全键覆盖 / 非法值回落 / 合法边界}
+//   F1 九键解析     {默认值 / 全键覆盖 / 非法值回落 / 合法边界 / 限流三键域校验}
 //   F2 实例段       {clientId 直用 / 空回退 pid 段 / 路径非法字符 sanitize}
 //   F3 落盘行为     {自动文件名 / 显式文件名 / 级别过滤随重建生效}
 //   F4 共享语义     {first-writer-wins / Init 前默认构建}
@@ -144,19 +144,26 @@ TEST(LoggerConfigTest, ParseLogConfigDefaults)
     EXPECT_FALSE(cfg.console);  // 默认关：库不占宿主 stdout
     EXPECT_EQ(cfg.maxFiles, 3u);
     EXPECT_EQ(cfg.maxFileSizeMb, 5u);
+    // 限流默认与退役前环境变量缺省一致（开/60s/3 条）。
+    EXPECT_TRUE(cfg.rateLimitEnabled);
+    EXPECT_EQ(cfg.rateLimitWindowMs, 60000u);
+    EXPECT_EQ(cfg.rateLimitMaxLogs, 3u);
     EXPECT_EQ(cfg.instanceId, "p" + std::to_string(getpid()));
 }
 
-// F1：六键全量覆盖 + 大小写不敏感 + 合法边界值（max_files/max_size 下界）。
+// F1：九键全量覆盖 + 大小写不敏感 + 合法边界值（max_files/max_size 下界）。
 TEST(LoggerConfigTest, ParseLogConfigOverridesAllKeys)
 {
     const std::unordered_map<std::string, std::string> attrs{
-        {"log.dir",              "/var/tmp/kvc"},
-        {"log.file_name",        "my.log"      },
-        {"log.level",            "WARN"        },
-        {"log.console",          "on"          },
-        {"log.max_files",        "10"          },
-        {"log.max_file_size_mb", "42"          },
+        {"log.dir",                  "/var/tmp/kvc"},
+        {"log.file_name",            "my.log"      },
+        {"log.level",                "WARN"        },
+        {"log.console",              "on"          },
+        {"log.max_files",            "10"          },
+        {"log.max_file_size_mb",     "42"          },
+        {"log.rate_limit_enabled",   "false"       },
+        {"log.rate_limit_window_ms", "120000"      },
+        {"log.rate_limit_max_logs",  "1"           },
     };
     const auto cfg = ParseLogConfig(attrs, "inst42");
     EXPECT_EQ(cfg.dir, "/var/tmp/kvc");
@@ -165,6 +172,9 @@ TEST(LoggerConfigTest, ParseLogConfigOverridesAllKeys)
     EXPECT_TRUE(cfg.console);      // 显式配置打开（默认关，覆盖路径测开）
     EXPECT_EQ(cfg.maxFiles, 10u);
     EXPECT_EQ(cfg.maxFileSizeMb, 42u);
+    EXPECT_FALSE(cfg.rateLimitEnabled);
+    EXPECT_EQ(cfg.rateLimitWindowMs, 120000u);
+    EXPECT_EQ(cfg.rateLimitMaxLogs, 1u);
     EXPECT_EQ(cfg.instanceId, "inst42");
 
     const auto minCfg = ParseLogConfig(
@@ -202,6 +212,39 @@ TEST(LoggerConfigTest, ParseLogConfigInvalidValuesFallBack)
         EXPECT_EQ(cfg.maxFiles, 3u) << "case: log.max_files fallback";
         EXPECT_EQ(cfg.maxFileSizeMb, 5u) << "case: log.max_file_size_mb fallback";
     }
+}
+
+// F1：限流三键（v1.2 迁入 log.*）：域拒绝语义——窗口 0（事实关闭限流）与
+// 条数超状态槽 2bits 硬上限均显式拒绝回落，取代旧环境变量的 clamp 静默截断。
+TEST(LoggerConfigTest, ParseLogConfigRateLimitDomainChecks)
+{
+    TempLogDir dir;
+    RedirectLoggerToTempDir(dir);  // 拒绝提示 KV_WARN 落盘隔离
+
+    const std::vector<std::unordered_map<std::string, std::string>> badCases{
+        {{"log.rate_limit_enabled", "maybe"}},
+        {{"log.rate_limit_window_ms", "0"}},  // 0 = 每条开新窗口，语义歧义拒绝
+        {{"log.rate_limit_window_ms", "nan"}},
+        {{"log.rate_limit_max_logs", "0"}},
+        {{"log.rate_limit_max_logs", "4"}},  // 状态槽 count 2bits 硬上限 3
+        {{"log.rate_limit_max_logs", "big"}},
+    };
+    for (const auto& attrs : badCases) {
+        const auto cfg = ParseLogConfig(attrs, "rl");
+        EXPECT_TRUE(cfg.rateLimitEnabled) << "case: rate_limit_enabled fallback";
+        EXPECT_EQ(cfg.rateLimitWindowMs, 60000u) << "case: rate_limit_window_ms fallback";
+        EXPECT_EQ(cfg.rateLimitMaxLogs, 3u) << "case: rate_limit_max_logs fallback";
+    }
+
+    // 合法边界：窗口下界 1、条数上下界 [1,3]。
+    const auto edgeCfg = ParseLogConfig(
+        {
+            {"log.rate_limit_window_ms", "1"},
+            {"log.rate_limit_max_logs",  "3"},
+    },
+        "rl");
+    EXPECT_EQ(edgeCfg.rateLimitWindowMs, 1u);
+    EXPECT_EQ(edgeCfg.rateLimitMaxLogs, 3u);
 }
 
 // F2：clientId 携带路径分隔符等文件名非法字符时 sanitize 为白名单字符。
