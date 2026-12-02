@@ -163,6 +163,10 @@ Status KvClientConfig::LoadFromFile(const std::string& configPath, KvClientConfi
             // View provider and scheduler settings are consumed through the
             // generic attrs map, including the M800 role-specific keys.
             config.attrs[key] = value;
+        } else if (key.rfind("log.", 0) == 0) {
+            // Logger settings are consumed through the generic attrs map
+            // (KvClientImpl::Init -> logger::ApplyConfig).
+            config.attrs[key] = value;
         } else if (key == "waitTimeoutMs" || key == "wait_timeout_ms") {
             const auto waitTimeoutMs = ParseConfigUint64(value);
             config.defaultWaitTimeoutMs = waitTimeoutMs;

@@ -198,6 +198,15 @@ Status KvClientImpl::Init(const KvClientConfig& config)
         return Status::Error(StatusCode::INVALID_ARGUMENT,
                              "at least one transport config is required");
     }
+
+    // 日志落盘配置接线（log.* 键族经 attrs 直通）：失败不阻断初始化——
+    // 日志属可降级附属设施，键值回落提示已在 ApplyConfig 内部发出，
+    // 此处仅记录重建失败的返回码（详见 logger::ApplyConfig 契约）。
+    if (const auto status = logger::ApplyConfig(config.attrs, config.clientId); !status.ok()) {
+        KV_WARN_UNLIMITED("kv client logger rebuild failed, keeping the previous logger: {}",
+                          status.message);
+    }
+
     const auto namespaceAttr = config.transportConfigs.front().attrs.find("kv_ns_id");
     const auto configuredNamespaceId = namespaceAttr == config.transportConfigs.front().attrs.end()
                                            ? 0U

@@ -27,12 +27,16 @@
 #include <atomic>
 #include <chrono>
 #include <csignal>
+#include <cstdint>
 #include <cstdlib>
+#include <memory>
 #include <mutex>
 #include <spdlog/spdlog.h>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <unordered_set>
+#include "kv_types.h"
 namespace kv::logger {
 
 constexpr size_t HASH_SLOT_NUM = 512;
@@ -46,11 +50,35 @@ struct SourceLocation {
 
 const char* InternSourceString(std::string&& s);
 
+// Logger 落盘配置：log.* 键族（KvClientConfig::attrs 承载）的解析结果。
+// 全部字段带默认值，默认行为与历史现状一致——不配置即零行为变更。
+// 单文件承载全部达标级别日志（文件名固定带 _info 段，不按级别分文件）。
+struct Config {
+    std::string dir{"kv_log"};    // 日志目录（不存在则创建；相对路径相对宿主 CWD）
+    std::string fileName;         // 空 = 自动生成 kvc_{instanceId}_info.log
+    std::string level{"info"};    // debug/info/warn/error/critical/off（已校验）
+    bool console{true};           // 控制台 sink 开关（文件侧恒开）
+    std::uint64_t maxFiles{3};    // 单实例保留的轮转文件个数（含压缩件）
+    std::uint64_t maxFileSizeMb{5};  // 单文件大小上限（MB），超出轮转
+    std::string instanceId;       // 文件名实例段：clientId 或 pid 回退（已 sanitize）
+};
+
+// log.* 六键解析（logger 落盘配置的独立解析器，ApplyConfig 的第一步；
+// 单测可直接调用）：缺 key 用默认值；非法值 KV_WARN 警告并回落默认（库
+// 语义：不能要求宿主必配日志键）。警告在本函数（无锁）发出，KV_ 宏可用。
+// @param attrs 配置键值（仅消费 log.* 前缀键，其余忽略）
+// @param clientId 实例标识（instanceId 段来源；空则回退 pid 段）
+// @return 解析结果（level 恒为合法级别名）
+Config ParseLogConfig(const std::unordered_map<std::string, std::string>& attrs,
+                      const std::string& clientId);
+
 class Logger {
     static constexpr uint64_t kDefaultRateLimitWindowMs = 60000;
-    std::shared_ptr<spdlog::logger> logger_;
-    std::shared_ptr<spdlog::logger> file_logger_;
     std::mutex mutex_;
+    // 并发契约：Log() 的快路径无锁读、Rebuild() 锁内置换，两者可能并发；
+    // C++17 无 atomic<shared_ptr>，全部访问必须经 std::atomic_load/atomic_store
+    // 自由函数（libstdc++ 提供），禁止裸读写。
+    std::shared_ptr<spdlog::logger> logger_;
     bool rate_limit_enabled_{true};
     uint64_t rate_limit_window_ms_{kDefaultRateLimitWindowMs};
     uint32_t rate_limit_max_logs_{3};
@@ -59,25 +87,25 @@ public:
     Logger()
     {
         logger_ = nullptr;
-        register_at_exit();
+        register_crash_flush();
         LoadRateLimitConfig();
     }
 
     void LoadRateLimitConfig();
 
-    void register_at_exit()
+    // 崩溃 flush 信号注册：SIGSEGV/SIGABRT/SIGFPE/SIGILL 的 handler 仅
+    // Flush 后返回。刻意不注册 SIGINT——替换宿主 Ctrl+C 的默认终止行为
+    //（自定义 handler 返回后进程继续运行）对 dlopen 宿主是行为侵入。
+    void register_crash_flush()
     {
         std::signal(SIGSEGV, &_signal_handler);
         std::signal(SIGABRT, &_signal_handler);
         std::signal(SIGFPE, &_signal_handler);
         std::signal(SIGILL, &_signal_handler);
-        std::signal(SIGINT, &_signal_handler);
     }
     static void _signal_handler(int signum) { Logger::GetInstance().Flush(); }
 
     void Log(Level&& lv, SourceLocation&& loc, std::string&& msg);
-    void LogFileOnly(Level&& lv, SourceLocation&& loc, std::string&& msg);
-    void Setup(const std::string& path, int max_files, int max_size);
     void Flush();
 
     static Logger& GetInstance()
@@ -89,6 +117,18 @@ public:
     bool IsEnabledFor(Level lv);
 
     bool FilterCallSite(const char* file, int line);
+
+    // 显式落盘配置入口（KvClientImpl::Init 接线）：解析 log.* 键族并强制
+    // 重建 logger。键值非法时 KV_WARN 并回落默认值，不报错不抛异常（库
+    // 语义：不能要求宿主必配日志键）；重建彻底失败（文件系统异常等）返回
+    // 非 OK 且保留旧 logger。first-writer-wins（同进程多实例的如实边界）：
+    // 首个生效配置的 dir/file_name/instanceId 指纹不同时，后续实例仅
+    // KV_WARN 提示并维持现状（返回 OK，不阻断 Init）。
+    // @param attrs 配置键值（log.* 前缀键被消费，其余忽略）
+    // @param clientId 实例标识（文件名实例段来源；空则回退 pid）
+    // @return 重建结果；调用方不应对失败阻断初始化（日志属可降级附属设施）
+    static Status ApplyConfig(const std::unordered_map<std::string, std::string>& attrs,
+                              const std::string& clientId);
 
 private:
     struct ChainEntryData {
@@ -102,12 +142,20 @@ private:
 
     std::array<SlotData, HASH_SLOT_NUM> hash_slots_;
 
-    std::shared_ptr<spdlog::logger> Make();
-    std::shared_ptr<spdlog::logger> MakeCapture();
-    bool file_enabled_{true};
-    std::string path_{"kv_log"};
-    int max_files_{3};
-    int max_size_{5 * 1048576};  // 5MB
+    // first-writer-wins 状态（mutex_ 保护；仅 Rebuild 成功后写入）：
+    // activeSignature_ = "dir|fileName|instanceId" 指纹，非空即已有实例
+    // 占用进程级日志；activeOwnerId_ 供警告文本引用。MakeDefault 的隐式
+    // 默认不占用（Init 前/无配置场景不设指纹，ApplyConfig 可正常接管）。
+    std::string activeSignature_;
+    std::string activeOwnerId_;
+
+    // 无配置时的默认构建（Init 前日志走默认参数：kvc_p{pid}_info.log）。
+    std::shared_ptr<spdlog::logger> MakeDefault();
+
+    // 按解析后的配置重建（锁内：构造新 sinks 成功后才 Flush+drop 旧的并
+    // 置换，失败保留现状）。锁内禁止 KV_ 宏（Log 路径会再取 mutex_ 死锁），
+    // 失败告警走 stderr。
+    Status Rebuild(const Config& cfg);
 };
 
 }  // namespace kv::logger

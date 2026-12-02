@@ -1,0 +1,277 @@
+/**
+ * MIT License
+ *
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd. All rights reserved.
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files ("the Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ * */
+
+// logger 落盘配置（log.* 键族）单测。
+//
+// 测试因子分解：
+//   F1 六键解析     {默认值 / 全键覆盖 / 非法值回落 / 合法边界}
+//   F2 实例段       {clientId 直用 / 空回退 pid 段 / 路径非法字符 sanitize}
+//   F3 落盘行为     {自动文件名 / 显式文件名 / 级别过滤随重建生效}
+//   F4 共享语义     {first-writer-wins / Init 前默认构建}
+// 断言面：ParseLogConfig 纯解析 + ApplyConfig 落盘产物（filesystem）。
+//
+// 执行前提：gtest_discover_tests 按用例独立进程运行（tests/CMakeLists.txt
+// 现状），进程级 Logger 单例在每个用例中全新——用例间无状态依赖。若将来
+// 切换为同进程批跑，F4 的默认构建用例需重排（首个 ApplyConfig 前置）。
+// console 条件 sink 仅覆盖配置解析断言（stdout 捕获不值当，如实声明）。
+
+#include <atomic>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <gtest/gtest.h>
+#include <iterator>
+#include <string>
+#include <thread>
+#include <unistd.h>
+#include <unordered_map>
+#include <vector>
+#include "logger/logger.h"
+#include "logger/spdlog_logger.h"
+
+namespace kv::test {
+namespace {
+
+using kv::logger::ApplyConfig;
+using kv::logger::Level;
+using kv::logger::ParseLogConfig;
+
+// async logger 的 Flush() 仅向写线程队列投递 flush 消息后立即返回，主线程
+// 无法同步等待落盘——落盘类断言的时序收敛只能靠带 deadline 的轮询。
+bool WaitForFile(const std::filesystem::path& file,
+                 std::chrono::milliseconds limit = std::chrono::milliseconds(2000))
+{
+    const auto deadline = std::chrono::steady_clock::now() + limit;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (std::filesystem::exists(file)) { return true; }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return std::filesystem::exists(file);
+}
+
+// 轮询等待文件内容出现指定串（写线程已处理完该条消息的确凿信号，随后
+// 的「另一个文件不出现」断言才有时序依据）。
+bool WaitForFileContent(const std::filesystem::path& file, const std::string& needle,
+                        std::chrono::milliseconds limit = std::chrono::milliseconds(2000))
+{
+    const auto deadline = std::chrono::steady_clock::now() + limit;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (std::filesystem::exists(file)) {
+            std::ifstream in{file, std::ios::binary};
+            std::string content{std::istreambuf_iterator<char>{in},
+                                std::istreambuf_iterator<char>{}};
+            if (content.find(needle) != std::string::npos) { return true; }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return false;
+}
+
+// 唯一临时日志目录（RAII：构造创建、析构递归清理；pid + 进程内计数保证
+// 同进程多实例不冲突，跨用例进程靠 pid 区分）。
+class TempLogDir {
+public:
+    TempLogDir()
+        : path_(std::filesystem::temp_directory_path() /
+                ("kv_log_cfg_test_" + std::to_string(getpid()) + "_" +
+                 std::to_string(NextCounter())))
+    {
+        std::filesystem::create_directories(path_);
+    }
+    ~TempLogDir()
+    {
+        std::error_code ec;
+        std::filesystem::remove_all(path_, ec);
+    }
+    TempLogDir(const TempLogDir&) = delete;
+    TempLogDir& operator=(const TempLogDir&) = delete;
+
+    const std::string& str() const { return pathStr_; }
+    std::filesystem::path path() const { return path_; }
+
+private:
+    static int NextCounter()
+    {
+        static std::atomic<int> counter{0};
+        return counter.fetch_add(1) + 1;
+    }
+
+    std::filesystem::path path_;
+    std::string pathStr_{path_.string()};
+};
+
+// 把进程级 logger 指向独立临时目录（隔离 KV_WARN 回落提示的落盘副作用，
+// 随 RAII 清理）。
+void RedirectLoggerToTempDir(const TempLogDir& dir)
+{
+    (void)ApplyConfig({{"log.dir", dir.str()}}, "logcfg");
+}
+
+}  // namespace
+
+// F1：空 attrs 全默认（与历史现状一致——不配置即零行为变更）+ F2 pid 回退段。
+TEST(LoggerConfigTest, ParseLogConfigDefaults)
+{
+    const auto cfg = ParseLogConfig({}, "");
+    EXPECT_EQ(cfg.dir, "kv_log");
+    EXPECT_TRUE(cfg.fileName.empty());
+    EXPECT_EQ(cfg.level, "info");
+    EXPECT_TRUE(cfg.console);
+    EXPECT_EQ(cfg.maxFiles, 3u);
+    EXPECT_EQ(cfg.maxFileSizeMb, 5u);
+    EXPECT_EQ(cfg.instanceId, "p" + std::to_string(getpid()));
+}
+
+// F1：六键全量覆盖 + 大小写不敏感 + 合法边界值（max_files/max_size 下界）。
+TEST(LoggerConfigTest, ParseLogConfigOverridesAllKeys)
+{
+    const std::unordered_map<std::string, std::string> attrs{
+        {"log.dir", "/var/tmp/kvc"},  {"log.file_name", "my.log"},
+        {"log.level", "WARN"},        {"log.console", "off"},
+        {"log.max_files", "10"},      {"log.max_file_size_mb", "42"},
+    };
+    const auto cfg = ParseLogConfig(attrs, "inst42");
+    EXPECT_EQ(cfg.dir, "/var/tmp/kvc");
+    EXPECT_EQ(cfg.fileName, "my.log");
+    EXPECT_EQ(cfg.level, "warn");  // 大小写不敏感，统一小写存储
+    EXPECT_FALSE(cfg.console);
+    EXPECT_EQ(cfg.maxFiles, 10u);
+    EXPECT_EQ(cfg.maxFileSizeMb, 42u);
+    EXPECT_EQ(cfg.instanceId, "inst42");
+
+    const auto minCfg = ParseLogConfig(
+        {
+            {"log.max_files", "1"},
+            {"log.max_file_size_mb", "1"},
+            {"log.level", "off"},  // 显式 off 合法（全静默）
+        },
+        "m");
+    EXPECT_EQ(minCfg.maxFiles, 1u);
+    EXPECT_EQ(minCfg.maxFileSizeMb, 1u);
+    EXPECT_EQ(minCfg.level, "off");
+}
+
+// F1：非法值全部回落默认（不报错不抛异常——库语义）。
+TEST(LoggerConfigTest, ParseLogConfigInvalidValuesFallBack)
+{
+    TempLogDir dir;
+    RedirectLoggerToTempDir(dir);  // 回落提示 KV_WARN 落盘隔离
+
+    const std::vector<std::unordered_map<std::string, std::string>> badCases{
+        {{"log.level", "verbose"}},
+        {{"log.level", ""}},
+        {{"log.console", "maybe"}},
+        {{"log.max_files", "0"}},        // 0 会触发 sink rotate_ 死循环
+        {{"log.max_files", "200001"}},   // 超出 sink 构造上限
+        {{"log.max_files", "nan"}},
+        {{"log.max_file_size_mb", "0"}},  // 0 令 sink 构造抛异常
+        {{"log.max_file_size_mb", "big"}},
+    };
+    for (const auto& attrs : badCases) {
+        const auto cfg = ParseLogConfig(attrs, "fb");
+        EXPECT_EQ(cfg.level, "info") << "case: log.level fallback";
+        EXPECT_TRUE(cfg.console) << "case: log.console fallback";
+        EXPECT_EQ(cfg.maxFiles, 3u) << "case: log.max_files fallback";
+        EXPECT_EQ(cfg.maxFileSizeMb, 5u) << "case: log.max_file_size_mb fallback";
+    }
+}
+
+// F2：clientId 携带路径分隔符等文件名非法字符时 sanitize 为白名单字符。
+TEST(LoggerConfigTest, ParseLogConfigSanitizesInstanceId)
+{
+    const auto cfg = ParseLogConfig({}, "a/b:c d*e?");
+    EXPECT_EQ(cfg.instanceId, "a_b_c_d_e_");
+}
+
+// F3：自动文件名 kvc_{instanceId}_info.log 落盘（compress 特化首写才开
+// 文件——断言前必须实际写一条日志并轮询等待写线程落盘）。
+TEST(LoggerConfigTest, ApplyConfigCreatesInstanceFile)
+{
+    TempLogDir dir;
+    ASSERT_TRUE(ApplyConfig({{"log.dir", dir.str()}}, "id1").ok());
+    KV_INFO_UNLIMITED("logger config test marker for id1");
+    kv::logger::Flush();
+    EXPECT_TRUE(WaitForFile(dir.path() / "kvc_id1_info.log"));
+}
+
+// F3：显式 log.file_name 原样使用（不再拼实例段）。
+TEST(LoggerConfigTest, ApplyConfigExplicitFileName)
+{
+    TempLogDir dir;
+    ASSERT_TRUE(ApplyConfig({{"log.dir", dir.str()}, {"log.file_name", "custom_instance.log"}},
+                            "ignored")
+                    .ok());
+    KV_INFO_UNLIMITED("logger config test marker for explicit file name");
+    kv::logger::Flush();
+    EXPECT_TRUE(WaitForFile(dir.path() / "custom_instance.log"));
+}
+
+// F3：同签名重配（level 不进 first-writer-wins 指纹）强制重建，级别过滤
+// 随重建即时生效。
+TEST(LoggerConfigTest, ApplyConfigLevelRebuildTakesEffect)
+{
+    TempLogDir dir;
+    ASSERT_TRUE(ApplyConfig({{"log.dir", dir.str()}, {"log.level", "debug"}}, "idL").ok());
+    EXPECT_TRUE(kv::logger::isEnabledFor(Level::DEBUG));
+
+    ASSERT_TRUE(ApplyConfig({{"log.dir", dir.str()}, {"log.level", "error"}}, "idL").ok());
+    EXPECT_FALSE(kv::logger::isEnabledFor(Level::DEBUG));
+    EXPECT_FALSE(kv::logger::isEnabledFor(Level::WARN));
+    EXPECT_TRUE(kv::logger::isEnabledFor(Level::ERROR));
+}
+
+// F4：first-writer-wins——后续实例的不同配置指纹（dir/instanceId）仅警告
+// 并维持现状（返回 OK 不阻断 Init，B 配置完全不落盘）。B 文件只在 B 配置
+// 被接受后的首条日志才出现，故「B 不存在」断言以 second marker 已写盘为
+// 时序依据。
+TEST(LoggerConfigTest, FirstWriterWinsKeepsFirstConfig)
+{
+    TempLogDir dirA;
+    TempLogDir dirB;
+    ASSERT_TRUE(ApplyConfig({{"log.dir", dirA.str()}}, "idA").ok());
+    KV_INFO_UNLIMITED("first writer marker");
+    kv::logger::Flush();
+    EXPECT_TRUE(WaitForFile(dirA.path() / "kvc_idA_info.log"));
+
+    EXPECT_TRUE(ApplyConfig({{"log.dir", dirB.str()}}, "idB").ok());
+    KV_INFO_UNLIMITED("second writer marker");
+    kv::logger::Flush();
+    EXPECT_TRUE(WaitForFileContent(dirA.path() / "kvc_idA_info.log", "second writer marker"));
+    EXPECT_FALSE(std::filesystem::exists(dirB.path() / "kvc_idB_info.log"));
+}
+
+// F4：Init（ApplyConfig）之前的日志走内置默认 kvc_p{pid}_info.log（相对
+// CWD 的 kv_log/）。执行前提见文件头注释：本用例必须是进程内首次日志。
+TEST(LoggerConfigTest, DefaultLoggerBeforeApplyConfig)
+{
+    KV_INFO_UNLIMITED("default logger before any ApplyConfig");
+    kv::logger::Flush();
+    const auto expected = std::filesystem::path("kv_log") /
+                          ("kvc_p" + std::to_string(getpid()) + "_info.log");
+    EXPECT_TRUE(WaitForFile(expected));
+    std::error_code ec;
+    std::filesystem::remove_all("kv_log", ec);
+}
+
+}  // namespace kv::test

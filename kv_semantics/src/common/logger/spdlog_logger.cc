@@ -4,7 +4,7 @@
  * Copyright (c) 2026 Huawei Technologies Co., Ltd. All rights reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
- * of this software and associated documentation files (the "Software"), to deal
+ * of this software and associated documentation files ("the Software"), to deal
  * in the Software without restriction, including without limitation the rights
  * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
  * copies of the Software, and to permit persons to whom the Software is
@@ -23,25 +23,202 @@
  * */
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
+#include <cstdio>
+#include <filesystem>
+#include <memory>
 #include <mutex>
 #include <spdlog/async.h>
-#include <spdlog/cfg/helpers.h>
 #include <spdlog/details/os.h>
 #include <spdlog/sinks/stdout_color_sinks.h>
 #include <spdlog/spdlog.h>
 #include <unistd.h>
+#include <vector>
+// 压缩轮转 sink 是 spdlog rotating_file_sink<std::mutex>（即 rotating_file_sink_mt）
+// 的模板特化：必须先于本翻译单元内任何 rotating_file_sink_mt 的使用包含，
+// 且特化仅在本翻译单元可见（全仓唯一使用点，勿改为经由其他头间接引入）。
 #include "compress_rotate_file_sink.h"
 #include "logger.h"
 namespace kv::logger {
+namespace {
+
+// spdlog 注册名（pattern 中 %n 引用；drop/register 按此名操作）
+constexpr const char* kLoggerName = "client";
+
 constexpr uint32_t kRateLimitCountBits = 2;
 constexpr uint64_t kRateLimitCountMask = (1u << kRateLimitCountBits) - 1u;
 constexpr size_t kHashMixMagic = 0x9e3779b97f4a7c15ULL;
 constexpr size_t kHashShiftLeft = 12;
 constexpr size_t kHashShiftRight = 4;
-static spdlog::level::level_enum SpdLevels[] = {spdlog::level::debug, spdlog::level::info,
-                                                spdlog::level::warn, spdlog::level::err,
-                                                spdlog::level::critical};
+
+// compress 特化 sink 的合法参数域：max_files 超过 200000 构造抛异常，为 0
+// 会触发其 rotate_ 死循环；max_size 为 0 构造抛异常。解析层前置校验。
+constexpr std::uint64_t kMaxFilesUpperBound = 200000;
+// maxFileSizeMb 上限：防 MB 到字节的换算溢出（1000000 MB = 1TB，足够任何日志文件）。
+constexpr std::uint64_t kMaxFileSizeMbUpperBound = 1000000;
+
+spdlog::level::level_enum SpdLevels[] = {spdlog::level::debug, spdlog::level::info,
+                                         spdlog::level::warn, spdlog::level::err,
+                                         spdlog::level::critical};
+
+// instanceId 段字符白名单：字母/数字/点/下划线/连字符。
+bool IsSafeInstanceChar(char c)
+{
+    return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '.' || c == '_' || c == '-';
+}
+
+// instanceId 段 sanitize：clientId 可能来自宿主任意配置，替换路径分隔符等
+// 文件名非法字符，防止其注入文件路径。
+std::string SanitizeInstanceId(const std::string& raw)
+{
+    std::string out = raw;
+    for (char& c : out) {
+        if (!IsSafeInstanceChar(c)) { c = '_'; }
+    }
+    return out;
+}
+
+// pid 回退段："p" 前缀防与配置 clientId 混淆。
+std::string FallbackInstanceId()
+{
+    return "p" + std::to_string(getpid());
+}
+
+std::string ToLowerValue(std::string value)
+{
+    std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    return value;
+}
+
+// 宽容 bool 解析：on/off/true/false/1/0（大小写不敏感）。
+// @return 1=true 0=false -1=无法识别
+int ParseBoolValue(const std::string& value)
+{
+    const std::string lower = ToLowerValue(value);
+    if (lower == "on" || lower == "true" || lower == "1") { return 1; }
+    if (lower == "off" || lower == "false" || lower == "0") { return 0; }
+    return -1;
+}
+
+// first-writer-wins 比对指纹：dir|fileName|instanceId 三元组。
+std::string BuildSignature(const Config& cfg)
+{
+    return cfg.dir + "|" + cfg.fileName + "|" + cfg.instanceId;
+}
+
+// 纯构造：按 cfg 组装 async_logger（不注册、不碰 Logger 状态，由调用方在
+// 锁内调用并 catch 异常）。失败途径：目录创建/sink 构造抛异常。
+std::shared_ptr<spdlog::logger> BuildSpdLogger(const Config& cfg)
+{
+    const std::string fileName =
+        cfg.fileName.empty() ? "kvc_" + cfg.instanceId + "_info.log" : cfg.fileName;
+    const std::string logPath = (std::filesystem::path(cfg.dir) / fileName).string();
+    std::filesystem::create_directories(cfg.dir);  // 幂等；失败抛 filesystem_error
+
+    if (!spdlog::thread_pool()) { spdlog::init_thread_pool(8192, 1); }
+    std::vector<spdlog::sink_ptr> sinks;
+    // 文件 sink 恒开（compress 特化：首写才打开，无日志进程不留空文件）。
+    sinks.push_back(std::make_shared<spdlog::sinks::rotating_file_sink_mt>(
+        logPath, cfg.maxFileSizeMb * 1024 * 1024, cfg.maxFiles));
+    if (cfg.console) { sinks.push_back(std::make_shared<spdlog::sinks::stdout_color_sink_mt>()); }
+
+    auto logger = std::make_shared<spdlog::async_logger>(
+        kLoggerName, sinks.begin(), sinks.end(), spdlog::thread_pool(),
+        spdlog::async_overflow_policy::overrun_oldest);
+    logger->set_pattern("%Y-%m-%d %H:%M:%S.%f KV_%n [%^%L%$] %P,%t [%s:%#,%!]  %v");
+    // 级别同时作用于文件与控制台；from_str 认可 "warn" 别名。
+    logger->set_level(spdlog::level::from_str(cfg.level));
+    logger->flush_on(spdlog::level::warn);
+    return logger;
+}
+
+}  // namespace
+
+// log.* 六键解析：契约见 spdlog_logger.h 的函数注释。
+Config ParseLogConfig(const std::unordered_map<std::string, std::string>& attrs,
+                      const std::string& clientId)
+{
+    Config cfg;
+    // instanceId：clientId 非空用之（sanitize 防路径注入），空回退 pid 段。
+    cfg.instanceId = clientId.empty() ? FallbackInstanceId() : SanitizeInstanceId(clientId);
+
+    auto find = [&attrs](const char* key) -> const std::string* {
+        const auto it = attrs.find(key);
+        return it == attrs.end() ? nullptr : &it->second;
+    };
+
+    // 空 value 视同未配置（保持默认）。
+    const auto* dirValue = find("log.dir");
+    if (dirValue != nullptr && !dirValue->empty()) { cfg.dir = *dirValue; }
+
+    // 空 file_name = 自动生成；显式配置则原样使用（实例隔离责任随之转移给配置者）。
+    const auto* fileNameValue = find("log.file_name");
+    if (fileNameValue != nullptr) { cfg.fileName = *fileNameValue; }
+
+    const auto* levelValue = find("log.level");
+    if (levelValue != nullptr && !levelValue->empty()) {
+        const std::string level = ToLowerValue(*levelValue);
+        // from_str 对未知名返回 off；显式 off 合法（全静默）。
+        const auto parsed = spdlog::level::from_str(level);
+        if (parsed == spdlog::level::off && level != "off") {
+            KV_WARN_UNLIMITED(
+                "invalid log.level '{}' ignored, falling back to 'info' (expected "
+                "debug/info/warn/error/critical/off)",
+                *levelValue);
+        } else {
+            cfg.level = level;
+        }
+    }
+
+    const auto* consoleValue = find("log.console");
+    if (consoleValue != nullptr && !consoleValue->empty()) {
+        const int parsed = ParseBoolValue(*consoleValue);
+        if (parsed < 0) {
+            KV_WARN_UNLIMITED(
+                "invalid log.console '{}' ignored, falling back to on (expected "
+                "on/off/true/false/1/0)",
+                *consoleValue);
+        } else {
+            cfg.console = (parsed == 1);
+        }
+    }
+
+    const auto* maxFilesValue = find("log.max_files");
+    if (maxFilesValue != nullptr && !maxFilesValue->empty()) {
+        try {
+            const auto parsed = std::stoull(*maxFilesValue);
+            if (parsed < 1 || parsed > kMaxFilesUpperBound) {
+                KV_WARN_UNLIMITED("log.max_files '{}' out of range [1, {}], falling back to {}",
+                                  *maxFilesValue, kMaxFilesUpperBound, cfg.maxFiles);
+            } else {
+                cfg.maxFiles = parsed;
+            }
+        } catch (...) {
+            KV_WARN_UNLIMITED("invalid log.max_files '{}' ignored, falling back to {}",
+                              *maxFilesValue, cfg.maxFiles);
+        }
+    }
+
+    const auto* maxFileSizeValue = find("log.max_file_size_mb");
+    if (maxFileSizeValue != nullptr && !maxFileSizeValue->empty()) {
+        try {
+            const auto parsed = std::stoull(*maxFileSizeValue);
+            if (parsed < 1 || parsed > kMaxFileSizeMbUpperBound) {
+                KV_WARN_UNLIMITED("log.max_file_size_mb '{}' out of range [1, {}], falling back to {}",
+                                  *maxFileSizeValue, kMaxFileSizeMbUpperBound, cfg.maxFileSizeMb);
+            } else {
+                cfg.maxFileSizeMb = parsed;
+            }
+        } catch (...) {
+            KV_WARN_UNLIMITED("invalid log.max_file_size_mb '{}' ignored, falling back to {}",
+                              *maxFileSizeValue, cfg.maxFileSizeMb);
+        }
+    }
+    return cfg;
+}
 
 const char* InternSourceString(std::string&& s)
 {
@@ -56,15 +233,7 @@ const char* InternSourceString(std::string&& s)
 void Logger::Log(Level&& lv, SourceLocation&& loc, std::string&& msg)
 {
     auto level = SpdLevels[fmt::underlying(lv)];
-    auto logger = this->Make();
-    logger->log(spdlog::source_loc{loc.file, loc.line, loc.func}, level, std::move(msg));
-}
-
-void Logger::LogFileOnly(Level&& lv, SourceLocation&& loc, std::string&& msg)
-{
-    auto level = SpdLevels[fmt::underlying(lv)];
-    auto logger = this->MakeCapture();
-    if (!logger) { return; }
+    auto logger = this->MakeDefault();
     logger->log(spdlog::source_loc{loc.file, loc.line, loc.func}, level, std::move(msg));
 }
 
@@ -145,104 +314,100 @@ bool Logger::FilterCallSite(const char* file, int line)
     return false;
 }
 
-static bool EnvFlag(const char* name, bool defaultValue)
+std::shared_ptr<spdlog::logger> Logger::MakeDefault()
 {
-    auto value = spdlog::details::os::getenv(name);
-    if (value.empty()) { return defaultValue; }
-    std::transform(value.begin(), value.end(), value.begin(), ::tolower);
-    return value != "false" && value != "0" && value != "off";
-}
-
-std::shared_ptr<spdlog::logger> Logger::Make()
-{
-    if (this->logger_) { return this->logger_; }
+    // 无锁快路径（每条日志必经）：与 Rebuild 的置换并发，须原子读。
+    if (auto cur = std::atomic_load(&this->logger_)) { return cur; }
     std::lock_guard<std::mutex> lg(this->mutex_);
-    if (this->logger_) { return this->logger_; }
-    std::string pid = std::to_string(getpid());
-    std::string log_path = this->path_ + "/kv-" + pid + ".log";
-    const std::string name = "client";
+    if (auto cur = std::atomic_load(&this->logger_)) { return cur; }
+
+    // 无配置默认（Init 前日志）：kv_log/kvc_p{pid}_info.log/3 个文件/5MB。
+    // 不写 activeSignature_——隐式默认不占用 first-writer-wins 指纹，
+    // ApplyConfig 可正常接管。
+    Config cfg;
+    cfg.instanceId = FallbackInstanceId();
     try {
-        if (!spdlog::thread_pool()) { spdlog::init_thread_pool(8192, 1); }
-        auto tp = spdlog::thread_pool();
-
-        auto console_sink = std::make_shared<spdlog::sinks::stdout_color_sink_mt>();
-        std::vector<spdlog::sink_ptr> sinks;
-        sinks.push_back(console_sink);
-
-        this->file_enabled_ = EnvFlag("KV_LOG_TO_FILE", true);
-        if (this->file_enabled_) {
-            auto file_sink = std::make_shared<spdlog::sinks::rotating_file_sink_mt>(
-                log_path, this->max_size_, this->max_files_);
-            sinks.push_back(file_sink);
-        }
-
-        auto logger = std::make_shared<spdlog::async_logger>(
-            name, sinks.begin(), sinks.end(), tp, spdlog::async_overflow_policy::overrun_oldest);
-        logger->set_pattern("%Y-%m-%d %H:%M:%S.%f KV_%n [%^%L%$] %P,%t [%s:%#,%!]  %v");
-
-        auto level_str = spdlog::details::os::getenv("KV_LOG_LEVEL");
-        if (level_str.empty()) { level_str = spdlog::details::os::getenv("KV_LOGGER_LEVEL"); }
-        if (!level_str.empty()) {
-            auto level = spdlog::level::from_str(level_str);
-            if (level != spdlog::level::off || level_str == "off") { logger->set_level(level); }
-        }
-        logger->flush_on(spdlog::level::warn);
+        auto logger = BuildSpdLogger(cfg);
+        spdlog::drop(kLoggerName);  // 防御：register_logger 同名重复会 throw
         spdlog::register_logger(logger);
-
         spdlog::flush_every(std::chrono::seconds(1));
-        this->logger_ = logger;
-        return this->logger_;
+        std::atomic_store(&this->logger_, logger);
+        return logger;
     } catch (...) {
+        // 文件系统异常时仍有 console 输出（spdlog 全局默认 logger）。
         return spdlog::default_logger();
     }
 }
 
-std::shared_ptr<spdlog::logger> Logger::MakeCapture()
+Status Logger::Rebuild(const Config& cfg)
 {
-    if (this->file_logger_) { return this->file_logger_; }
-    auto main_logger = this->Make();
-    if (!this->file_enabled_) { return nullptr; }
     std::lock_guard<std::mutex> lg(this->mutex_);
-    if (this->file_logger_) { return this->file_logger_; }
-    std::string pid = std::to_string(getpid());
-    std::string log_path = this->path_ + "/vllm-" + pid + ".log";
+    std::shared_ptr<spdlog::logger> logger;
     try {
-        auto file_sink = std::make_shared<spdlog::sinks::rotating_file_sink_mt>(
-            log_path, this->max_size_, this->max_files_);
-        auto logger =
-            std::make_shared<spdlog::async_logger>("capture", file_sink, spdlog::thread_pool(),
-                                                   spdlog::async_overflow_policy::overrun_oldest);
-        logger->set_pattern("%Y-%m-%d %H:%M:%S.%f KV_%n [%^%L%$] %P,%t [%s:%#,%!]  %v");
-        if (main_logger) { logger->set_level(main_logger->level()); }
-        logger->flush_on(spdlog::level::warn);
-        spdlog::register_logger(logger);
-        this->file_logger_ = logger;
-        return this->file_logger_;
+        logger = BuildSpdLogger(cfg);
+    } catch (const std::exception& e) {
+        // 锁内禁用 KV_ 宏：Log 路径会再次获取 mutex_ 造成死锁；失败告警走 stderr。
+        std::fprintf(stderr, "kv client logger rebuild failed: %s (keeping the previous logger)\n",
+                     e.what());
+        return Status::Error(StatusCode::INTERNAL_ERROR,
+                             std::string("logger rebuild failed: ") + e.what());
     } catch (...) {
-        return nullptr;
+        std::fprintf(stderr,
+                     "kv client logger rebuild failed: unknown error (keeping the previous logger)\n");
+        return Status::Error(StatusCode::INTERNAL_ERROR, "logger rebuild failed: unknown error");
     }
+
+    // 构造全部成功才退役旧 logger：Flush 排空旧异步队列（已产生日志不丢，
+    // 可能留下默认文件与配置文件两份），drop 撤注册后再注册新者。
+    if (auto old = std::atomic_load(&this->logger_)) { old->flush(); }
+    spdlog::drop(kLoggerName);  // 未注册时为 no-op
+    spdlog::register_logger(logger);
+    spdlog::flush_every(std::chrono::seconds(1));
+    std::atomic_store(&this->logger_, logger);
+    activeSignature_ = BuildSignature(cfg);
+    activeOwnerId_ = cfg.instanceId;
+    return Status::OK();
 }
 
-void Logger::Setup(const std::string& path, int max_files, int max_size)
+Status Logger::ApplyConfig(const std::unordered_map<std::string, std::string>& attrs,
+                           const std::string& clientId)
 {
-    this->path_ = path;
-    this->max_files_ = max_files;
-    this->max_size_ = max_size * 1048576;
-    this->logger_ = this->Make();
+    // 解析与回落警告在锁外发出（KV_ 宏可用）。
+    const Config cfg = ParseLogConfig(attrs, clientId);
+    auto& inst = GetInstance();
+
+    // first-writer-wins（进程级单例的如实边界）：后续实例的配置指纹与首个
+    // 生效实例不同时警告并维持现状。并发 Init 下退化为后写者胜（低频路
+    // 径，警告尽力而为）。
+    std::string oldSignature;
+    std::string oldOwner;
+    {
+        std::lock_guard<std::mutex> lg(inst.mutex_);
+        oldSignature = inst.activeSignature_;
+        oldOwner = inst.activeOwnerId_;
+    }
+    const auto newSignature = BuildSignature(cfg);
+    if (!oldSignature.empty() && oldSignature != newSignature) {
+        KV_WARN_UNLIMITED(
+            "kv client log config differs from instance '{}' which already owns the "
+            "process-level logger; the first writer wins and the new log.* settings are ignored",
+            oldOwner);
+        return Status::OK();
+    }
+    return inst.Rebuild(cfg);
 }
 
 void Logger::Flush()
 {
     std::lock_guard<std::mutex> lg(this->mutex_);
-    if (this->logger_) { this->logger_->flush(); }
-    if (this->file_logger_) { this->file_logger_->flush(); }
+    if (auto cur = std::atomic_load(&this->logger_)) { cur->flush(); }
 }
 
 bool Logger::IsEnabledFor(Level lv)
 {
     auto level = SpdLevels[fmt::underlying(lv)];
-    if (this->logger_) { return this->logger_->should_log(level); }
-    return false;
+    auto cur = std::atomic_load(&this->logger_);
+    return cur != nullptr && cur->should_log(level);
 }
 
 void Logger::LoadRateLimitConfig()

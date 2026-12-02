@@ -32,7 +32,6 @@
 namespace kv::logger {
 
 void Log(Level lv, std::string file, std::string func, int line, std::string msg);
-void LogFileOnly(Level lv, std::string file, std::string func, int line, std::string msg);
 void LogRateLimit(Level lv, std::string file, std::string func, int line, std::string msg);
 
 template <typename... Args>
@@ -50,7 +49,13 @@ void LogRateLimit(Level lv, const SourceLocation& loc, fmt::format_string<Args..
     LogRateLimit(lv, std::string(loc.file), std::string(loc.func), loc.line, std::move(msg));
 }
 
-void Setup(const std::string& path, int max_files, int max_size);
+// 显式落盘配置入口（KvClientImpl::Init 接线转发）：log.* 键族解析与
+// logger 重建细节见 spdlog_logger.h 的 Logger::ApplyConfig 契约。
+// @param attrs 配置键值（log.* 前缀键被消费，其余忽略）
+// @param clientId 实例标识（文件名实例段来源；空则回退 pid）
+// @return 重建结果；调用方不应对失败阻断初始化（日志属可降级附属设施）
+Status ApplyConfig(const std::unordered_map<std::string, std::string>& attrs,
+                   const std::string& clientId);
 void Flush();
 bool isEnabledFor(Level lv);
 
