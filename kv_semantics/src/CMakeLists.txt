@@ -53,8 +53,9 @@ target_sources(kv_transport PRIVATE
     trans_provider/roce/roce_route.cc
     trans_provider/roce/roce_select.cc
     trans_provider/roce/roce_tcp_channel.cc
+    trans_provider/roce/verbs_connection.cc
 )
-if(BUILD_KV_CLIENT_PROVIDER_ROCE)
+if(BUILD_KV_CLIENT_PROVIDER_ROCE OR BUILD_KV_CLIENT_PROVIDER_CPU_ROCE)
     target_sources(kv_transport PRIVATE trans_provider/roce/roce_verb_qp.cc)
 
     find_path(ASU_ROCE_VERBS_INCLUDE_DIR infiniband/verbs.h)
