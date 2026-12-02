@@ -2961,11 +2961,6 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         if self._pending_fawa_loads:
             self._poll_pending_fawa_loads(wait_all=True)
         self._release_bound_async_load_event()
-        if self._load_wait_executor is not None:
-            # Do not cancel queued waits: each submitted Store task needs its
-            # timeout/cancel/drain path to run before HBM can be reclaimed.
-            self._load_wait_executor.shutdown(wait=True)
-            self._load_wait_executor = None
 
     def prefetch_data(self, block_ids: list[bytes]) -> None:
         """Warm FA and WA stores with the same keys as the load path.
