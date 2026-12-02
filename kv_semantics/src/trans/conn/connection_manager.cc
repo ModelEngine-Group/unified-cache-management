@@ -78,7 +78,18 @@ ConnectionManager::ConnectionManager(TransProvider& provider, const std::string&
 {
 }
 
-ConnectionManager::~ConnectionManager() { Shutdown(); }
+ConnectionManager::~ConnectionManager()
+{
+    // 兜底可观测性：外部驱动登记后宿主未走 Shutdown（未 Detach）即析构
+    // ——在途 tick 的排空责任已无人保证，与现状「忘记 StopRecoverLoop
+    // 直接析构」的 UB 等价，此处仅打日志不引入新机制。
+    if (recoverRunning_.load(std::memory_order_acquire) && !recoverWorker_.joinable()) {
+        KV_ERROR(
+            "ConnectionManager destroyed while an external recover driver is still registered; "
+            "in-flight recover ticks are no longer drained");
+    }
+    Shutdown();
+}
 
 Status ConnectionManager::CreateGroupConnections(
     const NodeEndpoint& endpoint, std::uint32_t qpNum,
@@ -408,15 +419,43 @@ void ConnectionManager::RecoverLoop()
             }
         }
         if (stopRecover_.load(std::memory_order_acquire)) { break; }
-        // Dynamic-endpoint patches first (bounded: at most one add per tick),
-        // then the recovery sweep keeps its per-tick cadence.
-        ProcessPendingUpdateTick();
-        RunRecoverySweep();
-        SweepDrainList();
+        RunRecoverTick();
     }
     // Un-settled patches (active or queued) are canceled so no future hangs.
     CancelRemainingPatches();
     KV_DEBUG("ConnectionManager::RecoverLoop stopped");
+}
+
+void ConnectionManager::RunRecoverTick()
+{
+    // 一次迭代的全部恢复动作（standalone RecoverLoop 与外部全局驱动线程
+    // 共用，主体逻辑不变）。线程无关，但同一 manager 必须恰有一个驱动者。
+    ProcessPendingUpdateTick();
+    RunRecoverySweep();
+    SweepDrainList();
+}
+
+void ConnectionManager::AttachExternalRecoverDriver()
+{
+    // 互斥护栏：自建线程活着时拒绝外部驱动。AsuTransportImpl::Init 的
+    // 单一路径（只走外部登记，从不 StartRecoverLoop）保证不会冲突；
+    // 断言兜底编码错误。
+    assert(!recoverWorker_.joinable());
+    // 外部驱动模式下 stopRecover_ 保持 false：它只属于自建线程的停止
+    // 语义；stopRecoverLoop 在外部模式下退化为置 recoverRunning_=false
+    // 的空操作，与 Detach 职责重叠、幂等无害。
+    recoverRunning_.store(true, std::memory_order_release);
+}
+
+void ConnectionManager::DetachExternalRecoverDriver()
+{
+    recoverRunning_.store(false, std::memory_order_release);
+    // 外部驱动模式下收尾已在队列、无人再消费的 pending patch（其 future
+    // 需要被完成而非永挂）。与 standalone 模式 RecoverLoop 退出尾部的
+    // CancelRemainingPatches() 行为对齐。调用序保证：Detach 前已
+    // ReleaseSlot 排空（Retire/Shutdown 均如此编排），此时无在途 tick，
+    // 取消安全；CancelRemainingPatches 本身幂等可重入。
+    CancelRemainingPatches();
 }
 
 void ConnectionManager::RunRecoverySweep()
