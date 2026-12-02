@@ -166,6 +166,11 @@ Status AsuTransportPool::Replace(const TransportConfig& config,
         KV_WARN("Transport endpoints changed, connection rebuilt: nodeId={}, old=[{}], new=[{}]",
                 config.nodeId, FormatEndpoints(replacedEndpoints),
                 FormatEndpoints(config.endpoints));
+        // 视图退役（锁外调用——ReleaseSlot 的 drain 最坏 ~15s，绝不可在
+        // pool mutex_ 内执行，与本函数上方 "destroyed after unlocking" 同
+        // 一理由）：新 transport 已接管流量，旧者从全局恢复驱动注销，断链
+        // 不再重连。replacedTransport 局部引用保证 Retire 期间对象存活。
+        replacedTransport->Retire();
     }
     return status;
 }
