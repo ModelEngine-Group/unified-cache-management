@@ -1503,6 +1503,42 @@ class MiniMaxM3KVCacheLayout(KVCacheLayout):
         for layer_id, (attention, _) in zip(layer_ids, layers):
             sizes = [segment.copy_size for segment in attention]
             if sizes != attention_sizes:
+                attention_names = {
+                    self.layer_name_to_id[name]: name
+                    for name in kvcaches
+                    if not self._is_indexer(name)
+                }
+                for label, diagnostic_id, copy_sizes in (
+                    ("baseline", layer_ids[0], attention_sizes),
+                    ("mismatch", layer_id, sizes),
+                ):
+                    name = attention_names[diagnostic_id]
+                    value = kvcaches[name]
+                    tensors = value if isinstance(value, tuple) else (value,)
+                    spec = None
+                    for group in self.kv_cache_config.kv_cache_groups:
+                        if name in group.layer_names:
+                            spec = group.kv_cache_spec
+                            layer_specs = getattr(spec, "kv_cache_specs", None)
+                            if layer_specs is not None:
+                                spec = layer_specs.get(name)
+                            break
+                    logger.error(
+                        "MiniMax M3 Attention KV diagnostic: %s layer_id=%s "
+                        "layer_name=%s copy_sizes=%s tensors(shape, dtype, stride)=%s "
+                        "spec_type=%s spec_dtype=%s is_draft=%s",
+                        label,
+                        diagnostic_id,
+                        name,
+                        copy_sizes,
+                        [
+                            (tuple(t.shape), str(t.dtype), tuple(t.stride()))
+                            for t in tensors
+                        ],
+                        type(spec).__name__ if spec is not None else None,
+                        getattr(spec, "dtype", None),
+                        getattr(spec, "is_draft", None),
+                    )
                 raise ValueError(
                     "MiniMax M3 layers use incompatible Attention layouts: "
                     f"expected={attention_sizes}, layer={layer_id}, actual={sizes}."
