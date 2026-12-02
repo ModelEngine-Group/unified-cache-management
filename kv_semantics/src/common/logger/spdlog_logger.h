@@ -54,14 +54,14 @@ const char* InternSourceString(std::string&& s);
 // 全部字段带默认值，默认行为与历史现状一致——不配置即零行为变更。
 // 单文件承载全部达标级别日志（文件名固定带 _info 段，不按级别分文件）。
 struct Config {
-    std::string dir{"kv_log"};    // 日志目录（不存在则创建；相对路径相对宿主 CWD）
-    std::string fileName;         // 空 = 自动生成 kvc_{instanceId}_info.log
-    std::string level{"info"};    // debug/info/warn/error/critical/off（已校验）
-    bool console{false};          // 控制台 sink 开关（默认关：嵌入推理框架的库不占宿主
-                                  // stdout，需要时 log.console=on 打开；文件侧恒开）
-    std::uint64_t maxFiles{3};    // 单实例保留的轮转文件个数（含压缩件）
+    std::string dir{"kv_log"};       // 日志目录（不存在则创建；相对路径相对宿主 CWD）
+    std::string fileName;            // 空 = 自动生成 kvc_{instanceId}_info.log
+    std::string level{"info"};       // debug/info/warn/error/critical/off（已校验）
+    bool console{false};             // 控制台 sink 开关（默认关：嵌入推理框架的库不占宿主
+                                     // stdout，需要时 log.console=on 打开；文件侧恒开）
+    std::uint64_t maxFiles{3};       // 单实例保留的轮转文件个数（含压缩件）
     std::uint64_t maxFileSizeMb{5};  // 单文件大小上限（MB），超出轮转
-    std::string instanceId;       // 文件名实例段：clientId 或 pid 回退（已 sanitize）
+    std::string instanceId;          // 文件名实例段：clientId 或 pid 回退（已 sanitize）
 };
 
 // log.* 六键解析（logger 落盘配置的独立解析器，ApplyConfig 的第一步；
@@ -96,7 +96,7 @@ public:
 
     // 崩溃 flush 信号注册：SIGSEGV/SIGABRT/SIGFPE/SIGILL 的 handler 仅
     // Flush 后返回。刻意不注册 SIGINT——替换宿主 Ctrl+C 的默认终止行为
-    //（自定义 handler 返回后进程继续运行）对 dlopen 宿主是行为侵入。
+    // （自定义 handler 返回后进程继续运行）对 dlopen 宿主是行为侵入。
     void register_crash_flush()
     {
         std::signal(SIGSEGV, &_signal_handler);

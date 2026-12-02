@@ -93,9 +93,9 @@ bool WaitForFileContent(const std::filesystem::path& file, const std::string& ne
 class TempLogDir {
 public:
     TempLogDir()
-        : path_(std::filesystem::temp_directory_path() /
-                ("kv_log_cfg_test_" + std::to_string(getpid()) + "_" +
-                 std::to_string(NextCounter())))
+        : path_(
+              std::filesystem::temp_directory_path() /
+              ("kv_log_cfg_test_" + std::to_string(getpid()) + "_" + std::to_string(NextCounter())))
     {
         std::filesystem::create_directories(path_);
     }
@@ -125,7 +125,11 @@ private:
 // 随 RAII 清理）。
 void RedirectLoggerToTempDir(const TempLogDir& dir)
 {
-    (void)ApplyConfig({{"log.dir", dir.str()}}, "logcfg");
+    (void)ApplyConfig(
+        {
+            {"log.dir", dir.str()}
+    },
+        "logcfg");
 }
 
 }  // namespace
@@ -147,25 +151,28 @@ TEST(LoggerConfigTest, ParseLogConfigDefaults)
 TEST(LoggerConfigTest, ParseLogConfigOverridesAllKeys)
 {
     const std::unordered_map<std::string, std::string> attrs{
-        {"log.dir", "/var/tmp/kvc"},  {"log.file_name", "my.log"},
-        {"log.level", "WARN"},        {"log.console", "on"},
-        {"log.max_files", "10"},     {"log.max_file_size_mb", "42"},
+        {"log.dir",              "/var/tmp/kvc"},
+        {"log.file_name",        "my.log"      },
+        {"log.level",            "WARN"        },
+        {"log.console",          "on"          },
+        {"log.max_files",        "10"          },
+        {"log.max_file_size_mb", "42"          },
     };
     const auto cfg = ParseLogConfig(attrs, "inst42");
     EXPECT_EQ(cfg.dir, "/var/tmp/kvc");
     EXPECT_EQ(cfg.fileName, "my.log");
     EXPECT_EQ(cfg.level, "warn");  // 大小写不敏感，统一小写存储
-    EXPECT_TRUE(cfg.console);     // 显式配置打开（默认关，覆盖路径测开）
+    EXPECT_TRUE(cfg.console);      // 显式配置打开（默认关，覆盖路径测开）
     EXPECT_EQ(cfg.maxFiles, 10u);
     EXPECT_EQ(cfg.maxFileSizeMb, 42u);
     EXPECT_EQ(cfg.instanceId, "inst42");
 
     const auto minCfg = ParseLogConfig(
         {
-            {"log.max_files", "1"},
-            {"log.max_file_size_mb", "1"},
-            {"log.level", "off"},  // 显式 off 合法（全静默）
-        },
+            {"log.max_files",        "1"  },
+            {"log.max_file_size_mb", "1"  },
+            {"log.level",            "off"}, // 显式 off 合法（全静默）
+    },
         "m");
     EXPECT_EQ(minCfg.maxFiles, 1u);
     EXPECT_EQ(minCfg.maxFileSizeMb, 1u);
@@ -182,8 +189,8 @@ TEST(LoggerConfigTest, ParseLogConfigInvalidValuesFallBack)
         {{"log.level", "verbose"}},
         {{"log.level", ""}},
         {{"log.console", "maybe"}},
-        {{"log.max_files", "0"}},        // 0 会触发 sink rotate_ 死循环
-        {{"log.max_files", "200001"}},   // 超出 sink 构造上限
+        {{"log.max_files", "0"}},       // 0 会触发 sink rotate_ 死循环
+        {{"log.max_files", "200001"}},  // 超出 sink 构造上限
         {{"log.max_files", "nan"}},
         {{"log.max_file_size_mb", "0"}},  // 0 令 sink 构造抛异常
         {{"log.max_file_size_mb", "big"}},
@@ -209,7 +216,12 @@ TEST(LoggerConfigTest, ParseLogConfigSanitizesInstanceId)
 TEST(LoggerConfigTest, ApplyConfigCreatesInstanceFile)
 {
     TempLogDir dir;
-    ASSERT_TRUE(ApplyConfig({{"log.dir", dir.str()}}, "id1").ok());
+    ASSERT_TRUE(ApplyConfig(
+                    {
+                        {"log.dir", dir.str()}
+    },
+                    "id1")
+                    .ok());
     KV_INFO_UNLIMITED("logger config test marker for id1");
     kv::logger::Flush();
     EXPECT_TRUE(WaitForFile(dir.path() / "kvc_id1_info.log"));
@@ -219,8 +231,12 @@ TEST(LoggerConfigTest, ApplyConfigCreatesInstanceFile)
 TEST(LoggerConfigTest, ApplyConfigExplicitFileName)
 {
     TempLogDir dir;
-    ASSERT_TRUE(ApplyConfig({{"log.dir", dir.str()}, {"log.file_name", "custom_instance.log"}},
-                            "ignored")
+    ASSERT_TRUE(ApplyConfig(
+                    {
+                        {"log.dir",       dir.str()            },
+                        {"log.file_name", "custom_instance.log"}
+    },
+                    "ignored")
                     .ok());
     KV_INFO_UNLIMITED("logger config test marker for explicit file name");
     kv::logger::Flush();
@@ -232,10 +248,22 @@ TEST(LoggerConfigTest, ApplyConfigExplicitFileName)
 TEST(LoggerConfigTest, ApplyConfigLevelRebuildTakesEffect)
 {
     TempLogDir dir;
-    ASSERT_TRUE(ApplyConfig({{"log.dir", dir.str()}, {"log.level", "debug"}}, "idL").ok());
+    ASSERT_TRUE(ApplyConfig(
+                    {
+                        {"log.dir",   dir.str()},
+                        {"log.level", "debug"  }
+    },
+                    "idL")
+                    .ok());
     EXPECT_TRUE(kv::logger::isEnabledFor(Level::DEBUG));
 
-    ASSERT_TRUE(ApplyConfig({{"log.dir", dir.str()}, {"log.level", "error"}}, "idL").ok());
+    ASSERT_TRUE(ApplyConfig(
+                    {
+                        {"log.dir",   dir.str()},
+                        {"log.level", "error"  }
+    },
+                    "idL")
+                    .ok());
     EXPECT_FALSE(kv::logger::isEnabledFor(Level::DEBUG));
     EXPECT_FALSE(kv::logger::isEnabledFor(Level::WARN));
     EXPECT_TRUE(kv::logger::isEnabledFor(Level::ERROR));
@@ -249,12 +277,22 @@ TEST(LoggerConfigTest, FirstWriterWinsKeepsFirstConfig)
 {
     TempLogDir dirA;
     TempLogDir dirB;
-    ASSERT_TRUE(ApplyConfig({{"log.dir", dirA.str()}}, "idA").ok());
+    ASSERT_TRUE(ApplyConfig(
+                    {
+                        {"log.dir", dirA.str()}
+    },
+                    "idA")
+                    .ok());
     KV_INFO_UNLIMITED("first writer marker");
     kv::logger::Flush();
     EXPECT_TRUE(WaitForFile(dirA.path() / "kvc_idA_info.log"));
 
-    EXPECT_TRUE(ApplyConfig({{"log.dir", dirB.str()}}, "idB").ok());
+    EXPECT_TRUE(ApplyConfig(
+                    {
+                        {"log.dir", dirB.str()}
+    },
+                    "idB")
+                    .ok());
     KV_INFO_UNLIMITED("second writer marker");
     kv::logger::Flush();
     EXPECT_TRUE(WaitForFileContent(dirA.path() / "kvc_idA_info.log", "second writer marker"));
@@ -267,8 +305,8 @@ TEST(LoggerConfigTest, DefaultLoggerBeforeApplyConfig)
 {
     KV_INFO_UNLIMITED("default logger before any ApplyConfig");
     kv::logger::Flush();
-    const auto expected = std::filesystem::path("kv_log") /
-                          ("kvc_p" + std::to_string(getpid()) + "_info.log");
+    const auto expected =
+        std::filesystem::path("kv_log") / ("kvc_p" + std::to_string(getpid()) + "_info.log");
     EXPECT_TRUE(WaitForFile(expected));
     std::error_code ec;
     std::filesystem::remove_all("kv_log", ec);

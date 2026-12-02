@@ -80,16 +80,12 @@ std::string SanitizeInstanceId(const std::string& raw)
 }
 
 // pid 回退段："p" 前缀防与配置 clientId 混淆。
-std::string FallbackInstanceId()
-{
-    return "p" + std::to_string(getpid());
-}
+std::string FallbackInstanceId() { return "p" + std::to_string(getpid()); }
 
 std::string ToLowerValue(std::string value)
 {
-    std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) {
-        return static_cast<char>(std::tolower(c));
-    });
+    std::transform(value.begin(), value.end(), value.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     return value;
 }
 
@@ -207,8 +203,9 @@ Config ParseLogConfig(const std::unordered_map<std::string, std::string>& attrs,
         try {
             const auto parsed = std::stoull(*maxFileSizeValue);
             if (parsed < 1 || parsed > kMaxFileSizeMbUpperBound) {
-                KV_WARN_UNLIMITED("log.max_file_size_mb '{}' out of range [1, {}], falling back to {}",
-                                  *maxFileSizeValue, kMaxFileSizeMbUpperBound, cfg.maxFileSizeMb);
+                KV_WARN_UNLIMITED(
+                    "log.max_file_size_mb '{}' out of range [1, {}], falling back to {}",
+                    *maxFileSizeValue, kMaxFileSizeMbUpperBound, cfg.maxFileSizeMb);
             } else {
                 cfg.maxFileSizeMb = parsed;
             }
@@ -352,8 +349,9 @@ Status Logger::Rebuild(const Config& cfg)
         return Status::Error(StatusCode::INTERNAL_ERROR,
                              std::string("logger rebuild failed: ") + e.what());
     } catch (...) {
-        std::fprintf(stderr,
-                     "kv client logger rebuild failed: unknown error (keeping the previous logger)\n");
+        std::fprintf(
+            stderr,
+            "kv client logger rebuild failed: unknown error (keeping the previous logger)\n");
         return Status::Error(StatusCode::INTERNAL_ERROR, "logger rebuild failed: unknown error");
     }
 
