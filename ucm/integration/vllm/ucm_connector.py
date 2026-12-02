@@ -1870,6 +1870,11 @@ class UCMDirectConnector(KVConnectorBase_V1):
             keys, blocks = _drop_null_vllm_blocks(keys, blocks, "UCM rank dump")
         return keys, blocks
 
+    def _rank_store_block_ids(self, ucm_block_ids: list[bytes]) -> list[bytes]:
+        if self.is_mla or self.tp_rank % self.tp_size == 0:
+            return ucm_block_ids
+        return [self.request_hasher(block_id) for block_id in ucm_block_ids]
+
     def _create_store(
         self,
         kv_cache_layout: Optional[KVCacheLayout],
@@ -2701,11 +2706,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
                     num_loaded_block -= len(request.load_block_ids[0]) - len(
                         ucm_block_ids
                     )
-            store_block_ids = ucm_block_ids
-            if self.tp_rank != 0 and not self.is_mla:
-                store_block_ids = [
-                    self.request_hasher(block_id) for block_id in ucm_block_ids
-                ]
+            store_block_ids = self._rank_store_block_ids(ucm_block_ids)
             if request.load_async and request_id in self._pending_load_tasks:
                 logger.warning(
                     "Ignore duplicate async load metadata for request %s.", request_id
@@ -2930,7 +2931,6 @@ class UCMDirectConnector(KVConnectorBase_V1):
             self._async_dump_req_ids.difference_update(preempted_req_ids)
 
     def wait_for_save(self) -> None:
-        # TODO support PP
         wait_for_save_start_ms = time.perf_counter() * 1000
         self._poll_pending_dump_tasks()
 
@@ -2959,11 +2959,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
             dump_request_ids.add(request_id)
             block_ids_by_request[request_id] = set(ucm_block_ids)
             num_saved_block += len(ucm_block_ids)
-            store_block_ids = ucm_block_ids
-            if self.tp_rank != 0 and not self.is_mla:
-                store_block_ids = [
-                    self.request_hasher(block_id) for block_id in ucm_block_ids
-                ]
+            store_block_ids = self._rank_store_block_ids(ucm_block_ids)
             total_ucm_block_ids.extend(store_block_ids)
             total_vllm_block_ids.extend(vllm_block_ids)
 
