@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from itertools import chain
 from typing import TYPE_CHECKING, Any
@@ -78,6 +80,9 @@ class UCMConnectorWorker:
         self.layout: UCMKVCacheLayout
         self._completion_metadata = UCMWorkerMetadata()
         self._invalid_vllm_block_ids: set[int] = set()
+        self._event_refcounts: dict[int, int] = {}
+        self._sharing_transfer_event = False
+        self._active_transfer_event: int | None = None
 
     def _record_transfer_event(self) -> int:
         if self._device is None:
@@ -88,10 +93,62 @@ class UCMConnectorWorker:
             self._device.synchronize()
         return event_handle
 
+    @contextmanager
+    def _shared_transfer_event(self) -> Iterator[None]:
+        """Share one lazily recorded stream event across all submissions in a scope."""
+        if getattr(self, "_sharing_transfer_event", False):
+            yield
+            return
+        self._sharing_transfer_event = True
+        self._active_transfer_event = None
+        try:
+            yield
+        finally:
+            event_handle = self._active_transfer_event
+            self._sharing_transfer_event = False
+            self._active_transfer_event = None
+            if event_handle:
+                self._release_event_handle(event_handle)
+
+    def _acquire_transfer_event(self) -> int:
+        """Return the active scope's shared event, recording it lazily on first use."""
+        active = getattr(self, "_active_transfer_event", None)
+        if active is not None:
+            if active:
+                refcounts = self.__dict__.setdefault("_event_refcounts", {})
+                refcounts[active] = refcounts.get(active, 0) + 1
+            return active
+        event_handle = self._record_transfer_event()
+        sharing = getattr(self, "_sharing_transfer_event", False)
+        if sharing:
+            self._active_transfer_event = event_handle
+        if event_handle:
+            refcounts = self.__dict__.setdefault("_event_refcounts", {})
+            # Hold one extra ref for the active scope so an early failed submit
+            # cannot recycle the handle while later submits still use it.
+            refcounts[event_handle] = refcounts.get(event_handle, 0) + (
+                2 if sharing else 1
+            )
+        return event_handle
+
+    def _release_event_handle(self, event_handle: int) -> None:
+        if not event_handle:
+            return
+        refcounts = self.__dict__.get("_event_refcounts")
+        if refcounts is not None and event_handle in refcounts:
+            remaining = refcounts[event_handle] - 1
+            if remaining > 0:
+                refcounts[event_handle] = remaining
+                return
+            del refcounts[event_handle]
+        if self._device is not None:
+            self._device.destroy_event_handle(event_handle)
+
     def _release_transfer_event(self, task: TransferTask) -> None:
         if task.success is not None and task.prerequisite_handle:
-            self._device.destroy_event_handle(task.prerequisite_handle)
+            event_handle = task.prerequisite_handle
             task.prerequisite_handle = 0
+            self._release_event_handle(event_handle)
 
     def _wait_transfer(self, task: TransferTask) -> None:
         try:
@@ -125,6 +182,10 @@ class UCMConnectorWorker:
         finally:
             for task in device_tasks:
                 self._release_transfer_event(task)
+            if self._device is not None and not getattr(
+                self, "_event_refcounts", None
+            ):
+                self._device.destroy_event_handles()
         if first_error is not None:
             raise first_error
 
@@ -241,7 +302,7 @@ class UCMConnectorWorker:
             raise RuntimeError("Load plan is missing its prepared Get job")
         # MRV2 may still be zeroing blocks or copying Mamba state on the
         # compute stream. Get must wait before writing those device ranges.
-        event_handle = self._record_transfer_event()
+        event_handle = self._acquire_transfer_event()
         try:
             load_task = self._store_worker.submit_get(
                 load_job,
@@ -251,8 +312,7 @@ class UCMConnectorWorker:
             )
         except Exception:
             # A rejected submission starts no IO and has no event consumer.
-            if event_handle:
-                self._device.destroy_event_handle(event_handle)
+            self._release_event_handle(event_handle)
             raise
         if request_metadata.load_async:
             self._async_loads[request_metadata.request_id].tasks.append(load_task)
@@ -260,8 +320,6 @@ class UCMConnectorWorker:
             self._layer_load_tasks.setdefault(layer_id, []).append(
                 (request_metadata, load_task)
             )
-            if layer_id is None:
-                self._wait_layer_load(None)
 
     def start_load_kv(
         self,
@@ -272,32 +330,37 @@ class UCMConnectorWorker:
         for job in connector_metadata.offload_jobs:
             self._execute_offload(job)
         failed_loads = self._completion_metadata.failed_load_request_ids
-        for request_metadata in connector_metadata.requests.values():
-            if request_metadata.prefetch_job is not None:
-                self._execute_prefetch(request_metadata.prefetch_job)
-            if request_metadata.load_async:
-                self._async_loads[request_metadata.request_id] = AsyncLoad(
-                    request_metadata, failed=request_metadata.prepare_get_failed
-                )
-                if request_metadata.prepare_get_failed:
-                    continue
-            if request_metadata.request_id in failed_loads:
-                continue
-            try:
-                for load_plan in request_metadata.load_plans:
-                    if self.use_layerwise:
-                        for layer_id in self.layout.layer_ids:
-                            self._submit_load(request_metadata, load_plan, layer_id)
-                    else:
-                        self._submit_load(request_metadata, load_plan)
-            except StoreIOError:
+        with self._shared_transfer_event():
+            for request_metadata in connector_metadata.requests.values():
+                if request_metadata.prefetch_job is not None:
+                    self._execute_prefetch(request_metadata.prefetch_job)
                 if request_metadata.load_async:
-                    self._async_loads[request_metadata.request_id].failed = True
-                else:
-                    self._mark_load_failed(request_metadata)
+                    self._async_loads[request_metadata.request_id] = AsyncLoad(
+                        request_metadata, failed=request_metadata.prepare_get_failed
+                    )
+                    if request_metadata.prepare_get_failed:
+                        continue
+                if request_metadata.request_id in failed_loads:
+                    continue
+                try:
+                    for load_plan in request_metadata.load_plans:
+                        if self.use_layerwise:
+                            for layer_id in self.layout.layer_ids:
+                                self._submit_load(
+                                    request_metadata, load_plan, layer_id
+                                )
+                        else:
+                            self._submit_load(request_metadata, load_plan)
+                except StoreIOError:
+                    if request_metadata.load_async:
+                        self._async_loads[request_metadata.request_id].failed = True
+                    else:
+                        self._mark_load_failed(request_metadata)
         if self.use_layerwise:
             for layer_id in self._state_layer_ids():
                 self._wait_layer_load(layer_id)
+        elif None in self._layer_load_tasks:
+            self._wait_layer_load(None)
 
     def _state_layer_ids(self) -> set[int]:
         return {
@@ -358,8 +421,9 @@ class UCMConnectorWorker:
         # the first visit submits the Scheduler's dump plans for that layer.
         if layer_id in self._dump_submitted_layer_ids:
             return
-        for request_metadata in connector_metadata.requests.values():
-            self._submit_request_dumps(request_metadata, layer_id)
+        with self._shared_transfer_event():
+            for request_metadata in connector_metadata.requests.values():
+                self._submit_request_dumps(request_metadata, layer_id)
         self._dump_submitted_layer_ids.add(layer_id)
 
     def _submit_request_dumps(
@@ -401,7 +465,7 @@ class UCMConnectorWorker:
     ) -> None:
         # Record after the compute stream has submitted the KV/state writes.
         # Store waits for this event before reading the dump source.
-        event_handle = self._record_transfer_event()
+        event_handle = self._acquire_transfer_event()
         try:
             dump_task = self._store_worker.submit_put(
                 dump_job,
@@ -410,8 +474,7 @@ class UCMConnectorWorker:
                 prerequisite_handle=event_handle,
             )
         except Exception:
-            if event_handle:
-                self._device.destroy_event_handle(event_handle)
+            self._release_event_handle(event_handle)
             raise
         self._dump_tasks.append(dump_task)
 
@@ -433,13 +496,17 @@ class UCMConnectorWorker:
         self._drain_load_tasks()
         if self.use_layerwise:
             try:
-                for layer_id in self.layout.layer_ids:
-                    self._dump_layer(connector_metadata, layer_id)
+                with self._shared_transfer_event():
+                    for layer_id in self.layout.layer_ids:
+                        self._dump_layer(connector_metadata, layer_id)
             finally:
                 self._drain_dump_tasks()
         else:
-            for request_metadata in connector_metadata.requests.values():
-                self._submit_request_dumps(request_metadata)
+            try:
+                with self._shared_transfer_event():
+                    for request_metadata in connector_metadata.requests.values():
+                        self._submit_request_dumps(request_metadata)
+            finally:
                 self._drain_dump_tasks()
         failed_loads = self._completion_metadata.failed_load_request_ids
         for request_metadata in connector_metadata.requests.values():

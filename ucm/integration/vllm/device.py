@@ -11,6 +11,7 @@ import os
 import re
 import subprocess
 from abc import ABC, abstractmethod
+from collections import deque
 from dataclasses import dataclass
 from itertools import accumulate
 from typing import Any, Dict, List, Optional, Tuple, Union
@@ -22,10 +23,13 @@ from ucm.logger import init_logger
 
 logger = init_logger(__name__)
 
+_MAX_EVENT_POOL_SIZE = 256
+
 
 class Device(ABC):
     def __init__(self):
         self.events = {}
+        self._event_pool: deque = deque()
 
     @abstractmethod
     def get_event_handle(self) -> int:
@@ -118,7 +122,11 @@ class CudaDevice(Device):
 
     def get_event_handle(self) -> int:
         try:
-            cuda_event = torch.cuda.Event(enable_timing=False)
+            cuda_event = (
+                self._event_pool.popleft()
+                if self._event_pool
+                else torch.cuda.Event(enable_timing=False)
+            )
             stream = torch.cuda.current_stream()
             cuda_event.record(stream)
             handle = int(cuda_event.cuda_event)
@@ -141,9 +149,12 @@ class CudaDevice(Device):
 
     def destroy_event_handles(self):
         self.events.clear()
+        self._event_pool.clear()
 
     def destroy_event_handle(self, event_handle: int):
-        self.events.pop(event_handle, None)
+        event = self.events.pop(event_handle, None)
+        if event is not None and len(self._event_pool) < _MAX_EVENT_POOL_SIZE:
+            self._event_pool.append(event)
 
     def get_numa_node(self, device_ordinal: int) -> Optional[int]:
         """
@@ -278,10 +289,13 @@ class NpuDevice(Device):
 
         try:
             stream = torch_npu.npu.current_stream().npu_stream
-            event, ret = acl.rt.create_event()
-            if ret != 0:
-                logger.error(f"acl create_event failed: {ret}")
-                return 0
+            if self._event_pool:
+                event = self._event_pool.popleft()
+            else:
+                event, ret = acl.rt.create_event()
+                if ret != 0:
+                    logger.error(f"acl create_event failed: {ret}")
+                    return 0
             ret = acl.rt.record_event(event, stream)
             if ret != 0:
                 logger.error(f"acl record_event failed: {ret}")
@@ -308,22 +322,26 @@ class NpuDevice(Device):
     def destroy_event_handles(self):
         import acl
 
-        for event in self.events.values():
+        for event in (*self.events.values(), *self._event_pool):
             try:
                 acl.rt.destroy_event(event)
             except Exception as e:
                 logger.error(f"destroy npu event failed. {e}")
         self.events.clear()
+        self._event_pool.clear()
 
     def destroy_event_handle(self, event_handle: int):
         import acl
 
         event = self.events.pop(event_handle, None)
         if event is not None:
-            try:
-                acl.rt.destroy_event(event)
-            except Exception as e:
-                logger.error(f"destroy npu event failed. {e}")
+            if len(self._event_pool) < _MAX_EVENT_POOL_SIZE:
+                self._event_pool.append(event)
+            else:
+                try:
+                    acl.rt.destroy_event(event)
+                except Exception as e:
+                    logger.error(f"destroy npu event failed. {e}")
 
     def _execute_command(self, cmd_list: List[str]) -> str:
         try:
