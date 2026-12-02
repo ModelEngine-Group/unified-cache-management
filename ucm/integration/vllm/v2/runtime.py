@@ -19,10 +19,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 from ucm.logger import init_logger
 from ucm.utils import Config
 
+from .engine_compat import num_attn_modules, resolve_state_shard_ranks
 from .kv_cache_spec import (
     RestorePolicy,
     UCMKVCacheSpec,
-    _member_specs,
     is_block_first_layout,
     parse_kv_cache_config,
 )
@@ -162,50 +162,6 @@ def _dump_raw_kv_cache_config(kv_cache_config: KVCacheConfig, rank: int | None) 
         len(kv_cache_config.kv_cache_tensors),
         len(kv_cache_config.kv_cache_groups),
     )
-
-
-def _resolve_state_shard_ranks(
-    vllm_config: VllmConfig,
-    kv_cache_config: KVCacheConfig,
-    spec: UCMKVCacheSpec,
-    topology: ParallelTopology,
-) -> dict[int, tuple[int, ...]]:
-    """Read the model's State shard rank for each PCP/TP position."""
-    from vllm.model_executor.model_loader.utils import get_model_cls
-
-    model_cls = get_model_cls(vllm_config.model_config)
-    get_sharding = getattr(model_cls, "get_mamba_state_sharding", None)
-    if get_sharding is None:
-        return {}
-
-    declarations = tuple(
-        get_sharding(vllm_config.parallel_config, tp_rank, pcp_rank)
-        for pcp_rank in range(topology.pcp_size)
-        for tp_rank in range(topology.tp_size)
-    )
-    state_shard_ranks = {}
-    for group in spec.groups:
-        if not group.is_state_snapshot:
-            continue
-        native_spec = kv_cache_config.kv_cache_groups[group.group_id].kv_cache_spec
-        mamba_types = {member.mamba_type for member in _member_specs(native_spec)}
-        shardings = {
-            tuple(declaration.get(mamba_type) for declaration in declarations)
-            for mamba_type in mamba_types
-        }
-        if len(shardings) != 1:
-            raise ValueError(
-                f"Mamba cache group {group.group_id} has inconsistent state sharding"
-            )
-        (shards,) = shardings
-        if all(shard is None for shard in shards):
-            continue
-        if any(shard is None for shard in shards):
-            raise ValueError(
-                f"Mamba cache group {group.group_id} has incomplete state sharding"
-            )
-        state_shard_ranks[group.group_id] = tuple(shard.shard_rank for shard in shards)
-    return state_shard_ranks
 
 
 def _normalize_hf_overrides(hf_overrides: Any) -> Any:
@@ -378,23 +334,19 @@ class UCMRuntimeContext:
             dcp_size=parallel_topology.dcp_size,
             device_type=device_type,
             defer_chunk_size=parallel_topology.pp_size > 1,
-            # Longcat has two attention modules per decoder layer.
-            num_attn_module=(
-                2
-                if vllm_config.model_config.hf_config.model_type == "longcat_flash"
-                else 1
-            ),
+            num_attn_module=num_attn_modules(vllm_config.model_config.hf_config),
         )
-        state_shard_ranks = {}
-        if (
-            role == KVConnectorRole.WORKER
-            and device_type == "npu"
-            and parallel_topology.pcp_size > 1
-            and any(group.is_state_snapshot for group in spec.groups)
-        ):
-            state_shard_ranks = _resolve_state_shard_ranks(
-                vllm_config, kv_cache_config, spec, parallel_topology
+        state_shard_ranks = (
+            resolve_state_shard_ranks(
+                vllm_config,
+                kv_cache_config,
+                spec,
+                parallel_topology,
+                device_type=device_type,
             )
+            if role == KVConnectorRole.WORKER
+            else {}
+        )
         model_dtype = str(vllm_config.model_config.dtype).rsplit(".", 1)[-1]
         use_layerwise = bool(launch_config.get("use_layerwise", device_type != "cuda"))
         if device_type == "cuda" and use_layerwise:

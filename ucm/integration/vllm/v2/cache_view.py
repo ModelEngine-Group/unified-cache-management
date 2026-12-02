@@ -215,11 +215,12 @@ def _build_bhnc_view(
     element_size = int(tensor.element_size())
     base_ptr = int(tensor.data_ptr())
     storage_base_ptr = int(tensor.untyped_storage().data_ptr())
-    token_contiguous = strides[2] == heads * channels and (
+    token_contiguous = (states == 1 or strides[2] == heads * channels) and (
         heads == 1 or strides[1] == channels
     )
     if not token_contiguous and (
-        strides[2] != channels or strides[1] < states * channels
+        (states > 1 and strides[2] != channels)
+        or (heads > 1 and strides[1] < states * channels)
     ):
         raise ValueError("Unsupported BHNC state/head strides")
     # Physical NHC or compact HNC occupies one span for a complete block.
