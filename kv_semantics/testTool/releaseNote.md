@@ -4,6 +4,14 @@
 
 更新约定：每个工作日中午 / 晚 24 点汇总当日变化更新本文件。语法与配置的完整说明以 `input/readme.md`、`conf/test_config.conf` 行内注释与 `sop/` 目录为准。
 
+## 2026-12-02
+
+- 变更：适配 kv client 日志配置化（log.* 键族为日志配置唯一入口）——kv_client.conf 与两个 demo kv client conf 尾部新增 log.* 模板段（目录/级别/控制台/轮转，含缺省与取值注释），显式 `log.console=on`（SDK 缺省 off，测试场景默认开便于测试人员直接看日志）；SOP 0-4 与一键构建脚本清除已失效的 `KV_LOG_TO_FILE` / `KV_LOG_LEVEL` 环境变量前缀。
+- 变更：适配 kv client 日志配置 v1.2——按调用点限流旋钮迁入 conf 键（`log.rate_limit_enabled` / `log.rate_limit_window_ms` / `log.rate_limit_max_logs`，后两者值域 [1,+∞) / [1,3]、超界启动显式拒绝），`KV_LOG_RATE_LIMIT_ENABLE` 环境变量删除，SOP/README/脚本启动命令同步清除；模板段显式 `log.rate_limit_enabled=off`（SDK 缺省 on：同一调用点 60s 窗口内最多 3 条、超出静默丢弃，testTool 多节点建链场景要完整 Init 日志故显式关闭）。
+- 新增：RoCE 模板段注明对端 KV store 配套要求（PR #1829 后语义）——backend 取 cpu / cpu_roce（别名）自动携带 send_response（store 侧无需配）；cpu backend 必须显式配 `asu_roce_gid_index`（本端可自动解析、对端必配，两侧不对称）；收侧 `roce_rq_depth` 封顶每 QP 在飞请求数（高并发 IO 间歇 RESOURCE_BUSY 的排障入口），对端 `asu_max_inflight_kv_per_qp` 与其广播的 ioq_depth 进一步封顶；client 侧键别名一并注明（`gid_index` / `roce_port` / `ioq_depth`）。另补漏列的 `transport.sc` 键行（exist 查询 seek 控制：true 逐 key 结果为缺省、false 聚合模式；对端键 `asu_sc`）。
+- 新增：kv_client.conf 系统梳理补齐既有但漏列的配置键——FAKE 后端五键模板段（`transport.fake_backend.path / latency_us / complete_immediately / worker_threads / device_id`，**缺省 1ms 注入延迟**是 FAKE 时延指标底噪，纯净链路开销配 0；键须带 transport. 前缀，裸写会被解析层静默丢弃）；client 提交队列容量 `client.max_inflight_tasks` 与共享 provider 开关 `client.asu_shared_provider`；路由类型 MAGLEV 选项（`client.maglev.table_size`）；SQE 字段键族（`kv_ns_id` / `dtype` / `dspec` / `lr` / `kernel_count` / `quiet_count` / 遗留 `timeout` 警示勿配）；视图入口顶层键 `view_service_addrs`；AICPU 专属 13 键以指引形式注明（见 kv-test.md 表）。附带甄别：kv-test.md 示例中的 `asu.client_library_path / asu.transport_library_path` 为 kv-test 工具运行时代理的专属键（testTool 无此消费链，配置无效）。
+- 重构：kv_client.conf 与两个 demo kv client conf（demo_cpuio / demo_npuio）注释体例规范化——统一编号段头（客户端 / 日志 / 键解析与路由 / 传输 / 端点 / 传输专属 / M800 视图），单键单行注释，机制性叙述删除（细节由 guide 文档承载）、坑点保留最短形式，demo 的 M800 模板段压缩为指引 + 键行（语义引至主文件段 9.1）；键与值零变更（主文件活跃键 17 行逐字一致、模板键行仅新增 `kv_ns_id`，两 demo 活跃键与模板键行集合零变更），主文件 226→172 行、demo_cpuio 111→95 行、demo_npuio 93→77 行；test 侧三个 conf 维持原体例不动（行内注释为 testTool 自有 parser 合法形态）。
+
 ## 2026-12-01
 
 - 变更：input 的 get/put length 取消 512 字节对齐启动期校验（key / offset / 24 位上限等其余校验保留）。注意：当前版本协议层编码校验仍按 512 对齐拒绝非对齐 length，真实链路以运行期错误码暴露，协议侧放开后全链路生效。

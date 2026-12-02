@@ -252,5 +252,5 @@ else
     echo "     + librdma_kv_wait_kernel.so（算子库主体在同目录加载两个内核，分目录放置无法找到）"
     echo "  3. 建链验证（在 ${TESTTOOL_ROOT} 目录下执行）：复制 conf/test_config.conf 为副本，"
     echo "     onlyconnect=on 且 buffertype 设 npu，然后执行"
-    echo "     KV_LOG_LEVEL=debug ./build/testTool <test conf 副本> <kv client 副本>"
+    echo "     ./build/testTool <test conf 副本> <kv client 副本>"
 fi
