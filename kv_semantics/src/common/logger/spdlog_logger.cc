@@ -178,7 +178,7 @@ Config ParseLogConfig(const std::unordered_map<std::string, std::string>& attrs,
         const int parsed = ParseBoolValue(*consoleValue);
         if (parsed < 0) {
             KV_WARN_UNLIMITED(
-                "invalid log.console '{}' ignored, falling back to on (expected "
+                "invalid log.console '{}' ignored, falling back to off (expected "
                 "on/off/true/false/1/0)",
                 *consoleValue);
         } else {

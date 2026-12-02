@@ -137,7 +137,7 @@ TEST(LoggerConfigTest, ParseLogConfigDefaults)
     EXPECT_EQ(cfg.dir, "kv_log");
     EXPECT_TRUE(cfg.fileName.empty());
     EXPECT_EQ(cfg.level, "info");
-    EXPECT_TRUE(cfg.console);
+    EXPECT_FALSE(cfg.console);  // 默认关：库不占宿主 stdout
     EXPECT_EQ(cfg.maxFiles, 3u);
     EXPECT_EQ(cfg.maxFileSizeMb, 5u);
     EXPECT_EQ(cfg.instanceId, "p" + std::to_string(getpid()));
@@ -148,14 +148,14 @@ TEST(LoggerConfigTest, ParseLogConfigOverridesAllKeys)
 {
     const std::unordered_map<std::string, std::string> attrs{
         {"log.dir", "/var/tmp/kvc"},  {"log.file_name", "my.log"},
-        {"log.level", "WARN"},        {"log.console", "off"},
-        {"log.max_files", "10"},      {"log.max_file_size_mb", "42"},
+        {"log.level", "WARN"},        {"log.console", "on"},
+        {"log.max_files", "10"},     {"log.max_file_size_mb", "42"},
     };
     const auto cfg = ParseLogConfig(attrs, "inst42");
     EXPECT_EQ(cfg.dir, "/var/tmp/kvc");
     EXPECT_EQ(cfg.fileName, "my.log");
     EXPECT_EQ(cfg.level, "warn");  // 大小写不敏感，统一小写存储
-    EXPECT_FALSE(cfg.console);
+    EXPECT_TRUE(cfg.console);     // 显式配置打开（默认关，覆盖路径测开）
     EXPECT_EQ(cfg.maxFiles, 10u);
     EXPECT_EQ(cfg.maxFileSizeMb, 42u);
     EXPECT_EQ(cfg.instanceId, "inst42");
@@ -191,7 +191,7 @@ TEST(LoggerConfigTest, ParseLogConfigInvalidValuesFallBack)
     for (const auto& attrs : badCases) {
         const auto cfg = ParseLogConfig(attrs, "fb");
         EXPECT_EQ(cfg.level, "info") << "case: log.level fallback";
-        EXPECT_TRUE(cfg.console) << "case: log.console fallback";
+        EXPECT_FALSE(cfg.console) << "case: log.console fallback";
         EXPECT_EQ(cfg.maxFiles, 3u) << "case: log.max_files fallback";
         EXPECT_EQ(cfg.maxFileSizeMb, 5u) << "case: log.max_file_size_mb fallback";
     }

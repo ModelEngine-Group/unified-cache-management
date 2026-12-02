@@ -57,7 +57,8 @@ struct Config {
     std::string dir{"kv_log"};    // 日志目录（不存在则创建；相对路径相对宿主 CWD）
     std::string fileName;         // 空 = 自动生成 kvc_{instanceId}_info.log
     std::string level{"info"};    // debug/info/warn/error/critical/off（已校验）
-    bool console{true};           // 控制台 sink 开关（文件侧恒开）
+    bool console{false};          // 控制台 sink 开关（默认关：嵌入推理框架的库不占宿主
+                                  // stdout，需要时 log.console=on 打开；文件侧恒开）
     std::uint64_t maxFiles{3};    // 单实例保留的轮转文件个数（含压缩件）
     std::uint64_t maxFileSizeMb{5};  // 单文件大小上限（MB），超出轮转
     std::string instanceId;       // 文件名实例段：clientId 或 pid 回退（已 sanitize）
