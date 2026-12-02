@@ -24,7 +24,9 @@
 #ifndef UNIFIEDCACHE_POSIX_STORE_CC_SPACE_LAYOUT_H
 #define UNIFIEDCACHE_POSIX_STORE_CC_SPACE_LAYOUT_H
 
+#include <array>
 #include <ctime>
+#include <mutex>
 #include "global_config.h"
 #include "status/status.h"
 #include "type/types.h"
@@ -53,6 +55,12 @@ public:
     Status CommitFile(const std::string& backend, const Detail::BlockId& blockId,
                       bool success) const;
     Status RemoveFile(const std::string& backend, const Detail::BlockId& blockId) const;
+    template <typename Fn>
+    void WithFileLock(const Detail::BlockId& blockId, Fn&& fn) const
+    {
+        std::lock_guard<std::recursive_mutex> lock(FileLock(blockId));
+        fn();
+    }
     std::vector<std::string> SampleShards(double sampleRatio) const;
     size_t CountFilesInShard(const std::string& backend, const std::string& shard) const;
     std::vector<Detail::BlockId> GetOldestFiles(const std::string& backend,
@@ -64,6 +72,8 @@ public:
     std::string ShardOf(const Detail::BlockId& blockId) const;
 
 private:
+    mutable std::array<std::recursive_mutex, 64> fileOps_{};
+    std::recursive_mutex& FileLock(const Detail::BlockId& blockId) const;
     std::vector<std::string> RelativeRoots() const;
     std::string FileShardName(const std::string& fileName) const
     {

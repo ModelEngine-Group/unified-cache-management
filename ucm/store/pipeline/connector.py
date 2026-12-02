@@ -122,6 +122,17 @@ class UcmPipelineStore(UcmKVStoreBaseV1):
         flat = np.frombuffer(b"".join(block_ids), dtype=np.uint8)
         self.store_.Prefetch(flat)
 
+    def _flat_block_ids(self, block_ids: List[bytes]) -> np.ndarray:
+        if not block_ids:
+            return np.empty(0, dtype=np.uint8)
+        return np.frombuffer(b"".join(block_ids), dtype=np.uint8)
+
+    def delete(self, block_ids: List[bytes]) -> None:
+        self.store_.Delete(self._flat_block_ids(block_ids))
+
+    def cancel_delete(self, block_ids: List[bytes]) -> None:
+        self.store_.CancelDelete(self._flat_block_ids(block_ids))
+
     def _tensor_normalize(self, tensors: List[List[torch.Tensor]]) -> np.ndarray:
         n_rows = len(tensors)
         n_cols = len(tensors[0])

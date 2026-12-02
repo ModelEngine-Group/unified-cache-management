@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <fmt/ranges.h>
+#include "block_deleter.h"
 #include "logger/logger.h"
 #include "metrics_api.h"
 #include "posix_file.h"
@@ -35,10 +36,12 @@ namespace UC::PosixStore {
 
 class PosixStore : public StoreV1 {
     SpaceManager spaceMgr_;
+    BlockDeleter deleter_;
     TransManager transMgr_;
     bool transEnable_{false};
 
 public:
+    ~PosixStore() override { deleter_.Stop(); }
     Status Setup(const Detail::Dictionary& inConfig) override
     {
         auto config = ParseConfig(inConfig);
@@ -58,6 +61,7 @@ public:
         UC_INFO("Set PosixStore::BackendIoTimeout to {}ms across {} backends.",
                 spaceMgr_.GetBackendManager()->IoTimeoutMs(),
                 spaceMgr_.GetBackendManager()->BackendCount());
+        deleter_.Start(spaceMgr_.GetLayout(), spaceMgr_.GetBackendManager());
         return Status::OK();
     }
     std::string Readme() const override { return "PosixStore"; }
@@ -99,6 +103,14 @@ public:
     void Prefetch(const Detail::BlockId* blocks, size_t num) override
     {
         spaceMgr_.Prefetch(blocks, num);
+    }
+    void Delete(const Detail::BlockId* blocks, size_t num) override
+    {
+        deleter_.Delete(blocks, num);
+    }
+    void CancelDelete(const Detail::BlockId* blocks, size_t num) override
+    {
+        deleter_.Cancel(blocks, num);
     }
     Status CheckHealth() override { return spaceMgr_.GetBackendManager()->CheckHealth(); }
     Expected<Detail::TaskHandle> Load(Detail::TaskDesc task) override

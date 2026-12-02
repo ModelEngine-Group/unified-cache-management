@@ -48,6 +48,11 @@ from ucm.integration.vllm.cache_config import (
     configure_cache_capacity,
     configure_cache_numa,
 )
+from ucm.integration.vllm.load_failure_delete import (
+    LoadFailureDeletes,
+    dumps_after_failure,
+    is_rank0_delete_worker,
+)
 from ucm.integration.vllm.device import (
     create_device,
     get_current_device_id,
@@ -431,6 +436,8 @@ class RequestMeta:
     num_token_ids: int = 0
     vllm_block_ids: list[int] = field(default_factory=list)
     token_processed: int = 0
+    # Rank0 block ids this request has already been asked to dump.
+    dumped_block_ids: list[bytes] = field(default_factory=list)
 
 
 @dataclass
@@ -1583,6 +1590,8 @@ class MiniMaxM3KVCacheLayout(KVCacheLayout):
 class UCMConnectorMetadata(KVConnectorMetadata):
     request_meta: dict[str, RequestDispatchMeta] = field(default_factory=dict)
     preempted_req_ids: set[str] = field(default_factory=set)
+    # Rank0 block ids the PP0/rank0 worker should delete after its dump settles.
+    delete_block_ids: list[bytes] = field(default_factory=list)
 
 
 @dataclass
@@ -1760,6 +1769,8 @@ class UCMDirectConnector(KVConnectorBase_V1):
 
         # invalid block ids due to load errors
         self._invalid_block_ids: set[int] = set()
+        self._load_failure_deletes = LoadFailureDeletes()
+        self._pending_worker_deletes: list[bytes] = []
         self._async_dump_req_ids: set[str] = set()
         self._pending_dump_tasks: list[PendingDumpTask] = []
         # Scheduler-side plans waiting to be included in connector metadata.
@@ -2370,6 +2381,9 @@ class UCMDirectConnector(KVConnectorBase_V1):
                 )
                 dump_vllm_block_ids = dump_vllm_block_ids[: len(dump_ucm_block_ids)]
 
+        if dump_ucm_block_ids:
+            req_meta.dumped_block_ids.extend(dump_ucm_block_ids)
+
         return RequestDispatchMeta(
             (load_ucm_block_ids, load_vllm_block_ids),
             (dump_ucm_block_ids, dump_vllm_block_ids),
@@ -2475,6 +2489,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
         return UCMConnectorMetadata(
             requests_dispatch_meta,
             scheduler_output.preempted_req_ids or set(),
+            delete_block_ids=self._pop_worker_delete_ids(),
         )
 
     def _track_async_dump_requests(
@@ -2625,6 +2640,9 @@ class UCMDirectConnector(KVConnectorBase_V1):
     def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:
         self._release_bound_async_load_event()
         super().bind_connector_metadata(connector_metadata)
+        self._delete_failed_load_blocks(
+            getattr(connector_metadata, "delete_block_ids", ())
+        )
         if self._needs_async_load_event(connector_metadata) and self.enable_event_sync:
             # Record after KV block initialization, before MRV2 enqueues forward.
             # If recording fails, leave the synchronization fallback at submission.
@@ -2856,6 +2874,93 @@ class UCMDirectConnector(KVConnectorBase_V1):
         meta.pp_rank = get_pp_group().rank_in_group
         return meta
 
+    def _append_store(self, stores: list, store) -> None:
+        if store is None or any(store is item for item in stores):
+            return
+        stores.append(store)
+
+    def _rank0_delete_stores(self) -> list:
+        """Rank0 lookup stores. PP uses stage 0. FAWA also has a window store."""
+        stores: list = []
+        pp_stores = getattr(self, "_pp_stores", None)
+        if pp_stores:
+            self._append_store(stores, pp_stores[0])
+        else:
+            self._append_store(stores, getattr(self, "store", None))
+        self._append_store(stores, getattr(self, "fa_store", None))
+        self._append_store(stores, getattr(self, "wa_store", None))
+        return stores
+
+    def _local_delete_stores(self) -> list:
+        stores: list = []
+        self._append_store(stores, getattr(self, "store", None))
+        self._append_store(stores, getattr(self, "fa_store", None))
+        self._append_store(stores, getattr(self, "wa_store", None))
+        return stores
+
+    def _call_store_deletes(self, stores, block_ids, method: str, action: str) -> None:
+        ids = list(block_ids)
+        for store in stores:
+            delete = getattr(store, method, None)
+            if delete is None:
+                continue
+            try:
+                delete(ids)
+            except Exception as exc:
+                logger.error(
+                    "Failed to %s %d blocks. %s: %s",
+                    action,
+                    len(ids),
+                    type(exc).__name__,
+                    exc,
+                )
+
+    def _pop_worker_delete_ids(self) -> list[bytes]:
+        pending = getattr(self, "_pending_worker_deletes", [])
+        self._pending_worker_deletes = []
+        return list(pending)
+
+    def _schedule_load_failure_delete(self, block_ids: list[bytes]) -> None:
+        """Enqueue a delete and return. The store thread does the removal."""
+        if not block_ids:
+            return
+        delete_ids = self._load_failure_deletes.on_failure(block_ids)
+        self._pending_worker_deletes.extend(delete_ids)
+        self._call_store_deletes(
+            self._rank0_delete_stores(), delete_ids, "delete", "queue deletion of"
+        )
+
+    def _cancel_load_failure_delete(self, block_ids: list[bytes]) -> None:
+        if not block_ids:
+            return
+        cancel_set = set(block_ids)
+        self._pending_worker_deletes = [
+            block_id
+            for block_id in self._pending_worker_deletes
+            if block_id not in cancel_set
+        ]
+        self._call_store_deletes(
+            self._rank0_delete_stores(), block_ids, "cancel_delete", "cancel deletion of"
+        )
+
+    def _delete_failed_load_blocks(self, block_ids) -> None:
+        """PP0 TP rank0 (or TP rank0 when PP is off) deletes after local dumps."""
+        if not block_ids or self._role != KVConnectorRole.WORKER:
+            return
+        physical_tp_rank = getattr(self, "_dump_tp_rank", None)
+        if physical_tp_rank is None:
+            physical_tp_rank = self.tp_rank % self.tp_size
+        pp_size = 1
+        pp_rank = 0
+        if getattr(self, "_is_pp", False):
+            pp_size = self._vllm_config.parallel_config.pipeline_parallel_size
+            pp_rank = get_pp_group().rank_in_group
+        if not is_rank0_delete_worker(physical_tp_rank, pp_rank, pp_size):
+            return
+        self._call_store_deletes(
+            self._local_delete_stores(), block_ids, "delete", "queue rank0 deletion of"
+        )
+
     def update_connector_output(self, connector_output: KVConnectorOutput):
         meta = getattr(connector_output, "kv_connector_worker_meta", None)
         if meta is None:
@@ -2863,6 +2968,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
         if not isinstance(meta, UCMWorkerMetadata):
             return
         self._rank_consistency.apply_worker_meta(meta)
+        failed_block_ids: list[bytes] = []
         for req_id in meta.load_failed_reqs:
             req_meta = self.requests_meta.get(req_id)
             if req_id in meta.missing_reqs and req_meta is not None:
@@ -2878,7 +2984,17 @@ class UCMDirectConnector(KVConnectorBase_V1):
             else:
                 # for other failure, pop metadata so won't dump for the request
                 logger.info(f"Request {req_id} failed to load, skip caching.")
+                if req_meta is not None:
+                    failed_block_ids.extend(
+                        getattr(req_meta, "dumped_block_ids", ())
+                    )
                 self.requests_meta.pop(req_id, None)
+        self._schedule_load_failure_delete(failed_block_ids)
+        self._cancel_load_failure_delete(
+            self._load_failure_deletes.on_dump_success(
+                dumps_after_failure(failed_block_ids, meta.dump_succeeded_blocks)
+            )
+        )
 
     def request_finished(
         self,

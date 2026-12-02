@@ -23,6 +23,7 @@
  * */
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <future>
@@ -33,6 +34,7 @@
 #include <vector>
 #include "cache_buffer.h"
 #include "copy_stream.h"
+#include "delete_lifecycle.h"
 #include "ctrl_layout.h"
 #include "global_config.h"
 #include "logger/logger.h"
@@ -66,12 +68,14 @@ class DumpQ {
         Detail::TaskHandle taskHandle{};
         Detail::TaskHandle backendTaskHandle{};
         std::vector<Handle> bufferHandles{};
+        std::vector<Detail::BlockId> blockIds{};
     };
 
     alignas(64) std::atomic_bool stop_{false};
     TaskIdSet* failureSet_{nullptr};
     BufferT* buffer_{nullptr};
     StoreV1* backend_{nullptr};
+    DumpLifecycle* lifecycle_{nullptr};
     int32_t deviceId_{-1};
     size_t streamNumber_{1};
     bool sdmaDirect_{false};
@@ -92,10 +96,12 @@ public:
     DumpQ(const DumpQ&) = delete;
     DumpQ& operator=(const DumpQ&) = delete;
 
-    Status Setup(const Config& config, TaskIdSet* failureSet, BufferT* buffer)
+    Status Setup(const Config& config, TaskIdSet* failureSet, BufferT* buffer,
+                 DumpLifecycle* lifecycle = nullptr)
     {
         failureSet_ = failureSet;
         buffer_ = buffer;
+        lifecycle_ = lifecycle;
         backend_ = config.storeBackend;
         deviceId_ = config.deviceId;
         streamNumber_ = config.EffectiveStreamNumber();
@@ -120,6 +126,9 @@ public:
     {
         waiter->Up();
         if (waiting_.TryPush({task, waiter})) {
+            /* Count the dump as soon as it is queued. A delete that arrives
+             * before the D2H thread starts still waits for this commit. */
+            NoteDumpSubmitted(UniqueOwners(task));
             Metrics::UpdateStats(NAME_TO_METRIC_ID("cache_dump_waiting_enqueue_total"), 1.0);
             Metrics::UpdateStats(NAME_TO_METRIC_ID("cache_dump_waiting_bytes_total"),
                                  static_cast<double>(shardBytes_ * task->desc.size()));
@@ -172,16 +181,51 @@ private:
                 task->Fail(s);
                 failureSet_->Insert(task->id);
             }
+        } else {
+            NoteDumpSettled(UniqueOwners(task));
         }
         waiter->Done();
     }
+    static std::vector<Detail::BlockId> UniqueOwners(const TaskPtr& task)
+    {
+        std::vector<Detail::BlockId> blockIds;
+        for (const auto& shard : task->desc) {
+            if (std::find(blockIds.begin(), blockIds.end(), shard.owner) == blockIds.end()) {
+                blockIds.push_back(shard.owner);
+            }
+        }
+        return blockIds;
+    }
+    void NoteDumpSubmitted(const std::vector<Detail::BlockId>& blockIds)
+    {
+        if (lifecycle_ == nullptr) { return; }
+        for (const auto& blockId : blockIds) { lifecycle_->OnDumpSubmitted(blockId); }
+    }
+    void NoteDumpSettled(const std::vector<Detail::BlockId>& blockIds)
+    {
+        if (lifecycle_ == nullptr) { return; }
+        for (const auto& blockId : blockIds) { lifecycle_->OnDumpSettled(blockId); }
+    }
     Status DumpOneTask(StreamT& stream, const TaskPtr& task, const WaiterPtr& waiter)
     {
+        auto blockIds = UniqueOwners(task);
+        auto handedToBackend = false;
+        struct SettleUnlessHanded {
+            DumpQ* self;
+            std::vector<Detail::BlockId> blockIds;
+            bool* handed{nullptr};
+            ~SettleUnlessHanded()
+            {
+                if (handed != nullptr && !*handed) { self->NoteDumpSettled(blockIds); }
+            }
+        } settle{this, blockIds, &handedToBackend};
+
         auto s = WaitPrerequisite(stream, task);
         if (s.Failure()) [[unlikely]] { return s; }
         DumpCtx ctx;
         ctx.taskHandle = task->id;
         ctx.bufferHandles.reserve(task->desc.size());
+        ctx.blockIds = blockIds;
         Detail::TaskDesc backendDesc;
         backendDesc.brief = "Cache2Backend";
         size_t copiedShards = 0;
@@ -191,7 +235,12 @@ private:
         s = CompleteD2h(stream, task, ctx, copiedShards);
         if (s.Failure()) [[unlikely]] { return s; }
         if (backend_ == nullptr || backendDesc.empty()) { return Status::OK(); }
-        return SubmitBackendDump(task, ctx, std::move(backendDesc));
+        /* Set this before the backend queue can run, so the wait thread and
+         * this guard do not both settle the same dump. */
+        handedToBackend = true;
+        s = SubmitBackendDump(task, ctx, std::move(backendDesc));
+        if (s.Failure()) { handedToBackend = false; }
+        return s;
     }
     Status WaitPrerequisite(StreamT& stream, const TaskPtr& task)
     {
@@ -311,20 +360,21 @@ private:
         BindCpuAffinity();
         dumping_.ConsumerLoop(stop_, [this](DumpCtx&& ctx) {
             Metrics::UpdateStats(NAME_TO_METRIC_ID("cache_dump_backend_wait_dequeue_total"), 1.0);
-            if (ctx.backendTaskHandle == 0) { return; }
-            const auto startTp = NowTime::Now();
-            auto s = backend_->Wait(ctx.backendTaskHandle);
-            Metrics::UpdateStats(NAME_TO_METRIC_ID("cache_dump_backend_wait_duration_ms"),
-                                 (NowTime::Now() - startTp) * 1e3);
-            if (s.Failure()) [[unlikely]] {
-                if (s != Status::StoreUnhealthy()) {
-                    UC_ERROR("Failed({}) to wait backend({}) for dump task({}).", s,
-                             ctx.backendTaskHandle, ctx.taskHandle);
+            if (ctx.backendTaskHandle != 0) {
+                const auto startTp = NowTime::Now();
+                auto s = backend_->Wait(ctx.backendTaskHandle);
+                Metrics::UpdateStats(NAME_TO_METRIC_ID("cache_dump_backend_wait_duration_ms"),
+                                     (NowTime::Now() - startTp) * 1e3);
+                if (s.Failure()) [[unlikely]] {
+                    if (s != Status::StoreUnhealthy()) {
+                        UC_ERROR("Failed({}) to wait backend({}) for dump task({}).", s,
+                                 ctx.backendTaskHandle, ctx.taskHandle);
+                    }
+                    Metrics::UpdateStats(NAME_TO_METRIC_ID("cache_backend_dump_wait_errors_total"),
+                                         1.0);
                 }
-                Metrics::UpdateStats(NAME_TO_METRIC_ID("cache_backend_dump_wait_errors_total"),
-                                     1.0);
-                return;
             }
+            NoteDumpSettled(ctx.blockIds);
         });
     }
     void DrainWaiting()
@@ -333,6 +383,7 @@ private:
         while (waiting_.TryPop(pair)) {
             UC_WARN("Cache2 dump task({}) discarded on close.", pair.first->id);
             failureSet_->Insert(pair.first->id);
+            NoteDumpSettled(UniqueOwners(pair.first));
             pair.second->Done();
         }
     }
@@ -347,12 +398,14 @@ private:
         if (backend_ == nullptr) { return; }
         DumpCtx ctx;
         while (dumping_.TryPop(ctx)) {
-            if (ctx.backendTaskHandle == 0) { continue; }
-            auto s = backend_->Wait(ctx.backendTaskHandle);
-            if (s.Failure()) [[unlikely]] {
-                UC_ERROR("Failed({}) to wait backend({}) for dump task({}).", s,
-                         ctx.backendTaskHandle, ctx.taskHandle);
+            if (ctx.backendTaskHandle != 0) {
+                auto s = backend_->Wait(ctx.backendTaskHandle);
+                if (s.Failure()) [[unlikely]] {
+                    UC_ERROR("Failed({}) to wait backend({}) for dump task({}).", s,
+                             ctx.backendTaskHandle, ctx.taskHandle);
+                }
             }
+            NoteDumpSettled(ctx.blockIds);
         }
     }
 };
