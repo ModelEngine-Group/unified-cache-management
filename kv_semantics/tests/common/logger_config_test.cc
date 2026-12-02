@@ -193,11 +193,15 @@ TEST(LoggerConfigTest, ParseLogConfigOverridesAllKeys)
 TEST(LoggerConfigTest, ParseLogConfigInvalidValuesRejected)
 {
     const std::vector<std::unordered_map<std::string, std::string>> badCases{
-        {{"log.level", "verbose"}},        {{"log.console", "maybe"}},
+        {{"log.level", "verbose"}},
+        {{"log.console", "maybe"}},
         {{"log.max_files", "0"}},       // 0 会触发 sink rotate_ 死循环
         {{"log.max_files", "200001"}},  // 超出 sink 构造上限
-        {{"log.max_files", "nan"}},        {{"log.max_file_size_mb", "0"}},  // 0 令 sink 构造抛异常
+        {{"log.max_files", "nan"}},
+        {{"log.max_file_size_mb", "0"}},  // 0 令 sink 构造抛异常
         {{"log.max_file_size_mb", "big"}},
+        {{"log.max_files", "10abc"}},       // 末尾残留字符（stoull 静默取 10）
+        {{"log.max_file_size_mb", " 42"}},  // 前导空白（stoull 跳过，from_chars 拒绝）
     };
     for (const auto& attrs : badCases) {
         kv::logger::Config cfg;
@@ -217,9 +221,12 @@ TEST(LoggerConfigTest, ParseLogConfigRateLimitDomainChecks)
         {{"log.rate_limit_enabled", "maybe"}},
         {{"log.rate_limit_window_ms", "0"}},  // 0 = 每条开新窗口，语义歧义拒绝
         {{"log.rate_limit_window_ms", "nan"}},
+        {{"log.rate_limit_window_ms", "-1"}},  // PR review 修复：stoull 回绕 UINT64_MAX
+                                               // 混过 [1, inf) 域检查（~58 万年窗口=关闭限流）
         {{"log.rate_limit_max_logs", "0"}},
         {{"log.rate_limit_max_logs", "4"}},  // 状态槽 count 2bits 硬上限 3
         {{"log.rate_limit_max_logs", "big"}},
+        {{"log.rate_limit_max_logs", "-1"}},  // stoul 回绕 ULONG_MAX（严格解析直接拒绝）
     };
     for (const auto& attrs : badCases) {
         kv::logger::Config cfg;

@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
@@ -81,6 +82,25 @@ std::string SanitizeInstanceId(const std::string& raw)
 
 // pid 回退段："p" 前缀防与配置 clientId 混淆。
 std::string FallbackInstanceId() { return "p" + std::to_string(getpid()); }
+
+// 严格无符号整数解析（PR review：stoull 对 "-1" 不报错而是回绕为
+// UINT64_MAX——无上界域 [1, inf) 的 log.rate_limit_window_ms 会漏进合法
+// 范围，窗口回绕成 ~58 万年 = 事实关闭限流）。from_chars 天然拒绝负号
+// （无符号类型不接受 '-'）、末尾残留字符（"100abc"）、前导空白与溢出，
+// 且无异常路径。全串消费成功才置 out。
+// @return true=解析成功；false=任何非法形态（负号/残留/溢出/空串）
+template <typename T>
+bool ParseStrictUnsigned(const std::string& text, T& out)
+{
+    if (text.empty() || text.front() == '-') { return false; }
+    const char* first = text.data();
+    const char* last = first + text.size();
+    T value{};
+    const auto result = std::from_chars(first, last, value);
+    if (result.ec != std::errc{} || result.ptr != last) { return false; }
+    out = value;
+    return true;
+}
 
 std::string ToLowerValue(std::string value)
 {
@@ -195,32 +215,32 @@ Status ParseLogConfig(const std::unordered_map<std::string, std::string>& attrs,
 
     const auto* maxFilesValue = find("log.max_files");
     if (maxFilesValue != nullptr && !maxFilesValue->empty()) {
-        try {
-            const auto parsed = std::stoull(*maxFilesValue);
-            if (parsed < 1 || parsed > kMaxFilesUpperBound) {
-                return invalid(fmt::format("log.max_files '{}' out of range [1, {}]",
-                                           *maxFilesValue, kMaxFilesUpperBound));
-            }
-            cfg.maxFiles = parsed;
-        } catch (...) {
-            return invalid(
-                fmt::format("invalid log.max_files '{}' (expected integer)", *maxFilesValue));
+        std::uint64_t parsed{0};
+        if (!ParseStrictUnsigned(*maxFilesValue, parsed)) {
+            return invalid(fmt::format("invalid log.max_files '{}' (expected non-negative integer)",
+                                       *maxFilesValue));
         }
+        if (parsed < 1 || parsed > kMaxFilesUpperBound) {
+            return invalid(fmt::format("log.max_files '{}' out of range [1, {}]", *maxFilesValue,
+                                       kMaxFilesUpperBound));
+        }
+        cfg.maxFiles = parsed;
     }
 
     const auto* maxFileSizeValue = find("log.max_file_size_mb");
     if (maxFileSizeValue != nullptr && !maxFileSizeValue->empty()) {
-        try {
-            const auto parsed = std::stoull(*maxFileSizeValue);
-            if (parsed < 1 || parsed > kMaxFileSizeMbUpperBound) {
-                return invalid(fmt::format("log.max_file_size_mb '{}' out of range [1, {}]",
-                                           *maxFileSizeValue, kMaxFileSizeMbUpperBound));
-            }
-            cfg.maxFileSizeMb = parsed;
-        } catch (...) {
-            return invalid(fmt::format("invalid log.max_file_size_mb '{}' (expected integer)",
-                                       *maxFileSizeValue));
+        std::uint64_t parsed{0};
+        if (!ParseStrictUnsigned(*maxFileSizeValue, parsed)) {
+            return invalid(
+                fmt::format("invalid log.max_file_size_mb '{}' (expected non-negative "
+                            "integer)",
+                            *maxFileSizeValue));
         }
+        if (parsed < 1 || parsed > kMaxFileSizeMbUpperBound) {
+            return invalid(fmt::format("log.max_file_size_mb '{}' out of range [1, {}]",
+                                       *maxFileSizeValue, kMaxFileSizeMbUpperBound));
+        }
+        cfg.maxFileSizeMb = parsed;
     }
 
     // 限流三键（环境变量通道已退役，log.* 是唯一配置面）。开关与落盘键同款
@@ -240,32 +260,36 @@ Status ParseLogConfig(const std::unordered_map<std::string, std::string>& attrs,
 
     const auto* rateLimitWindowValue = find("log.rate_limit_window_ms");
     if (rateLimitWindowValue != nullptr && !rateLimitWindowValue->empty()) {
-        try {
-            const auto parsed = std::stoull(*rateLimitWindowValue);
-            if (parsed < 1) {
-                return invalid(fmt::format("log.rate_limit_window_ms '{}' out of range [1, inf)",
-                                           *rateLimitWindowValue));
-            }
-            cfg.rateLimitWindowMs = parsed;
-        } catch (...) {
-            return invalid(fmt::format("invalid log.rate_limit_window_ms '{}' (expected integer)",
+        // 严格解析（PR review 修复点）："-1" 经 stoull 回绕 UINT64_MAX 会
+        // 混过 [1, inf) 域检查——from_chars 直接拒绝负号，不再有回绕路径。
+        std::uint64_t parsed{0};
+        if (!ParseStrictUnsigned(*rateLimitWindowValue, parsed)) {
+            return invalid(
+                fmt::format("invalid log.rate_limit_window_ms '{}' (expected "
+                            "non-negative integer)",
+                            *rateLimitWindowValue));
+        }
+        if (parsed < 1) {
+            return invalid(fmt::format("log.rate_limit_window_ms '{}' out of range [1, inf)",
                                        *rateLimitWindowValue));
         }
+        cfg.rateLimitWindowMs = parsed;
     }
 
     const auto* rateLimitMaxLogsValue = find("log.rate_limit_max_logs");
     if (rateLimitMaxLogsValue != nullptr && !rateLimitMaxLogsValue->empty()) {
-        try {
-            const auto parsed = std::stoul(*rateLimitMaxLogsValue);
-            if (parsed < 1 || parsed > kRateLimitCountMask) {
-                return invalid(fmt::format("log.rate_limit_max_logs '{}' out of range [1, {}]",
-                                           *rateLimitMaxLogsValue, kRateLimitCountMask));
-            }
-            cfg.rateLimitMaxLogs = static_cast<std::uint32_t>(parsed);
-        } catch (...) {
-            return invalid(fmt::format("invalid log.rate_limit_max_logs '{}' (expected integer)",
-                                       *rateLimitMaxLogsValue));
+        std::uint64_t parsed{0};
+        if (!ParseStrictUnsigned(*rateLimitMaxLogsValue, parsed)) {
+            return invalid(
+                fmt::format("invalid log.rate_limit_max_logs '{}' (expected "
+                            "non-negative integer)",
+                            *rateLimitMaxLogsValue));
         }
+        if (parsed < 1 || parsed > kRateLimitCountMask) {
+            return invalid(fmt::format("log.rate_limit_max_logs '{}' out of range [1, {}]",
+                                       *rateLimitMaxLogsValue, kRateLimitCountMask));
+        }
+        cfg.rateLimitMaxLogs = static_cast<std::uint32_t>(parsed);
     }
     return Status::OK();
 }
