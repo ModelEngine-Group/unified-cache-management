@@ -138,8 +138,13 @@ Status KvClientConfig::LoadFromFile(const std::string& configPath, KvClientConfi
     }
 
     config = KvClientConfig{};
+
     std::unordered_map<NodeId, NodeInfo> asuInfos;
     std::vector<std::pair<std::string, std::string>> transportFields;
+    // 解析期日志的攒槽（inference.engine 未识别值，重复键取最后一次）：
+    // 日志输出统一后移到主循环结束、logger 初始化之后（见循环后），避免
+    // 在 LOG 就绪前打印。
+    std::string unrecognizedEngine;
     std::string line;
     while (std::getline(configFile, line)) {
         line = TrimConfigValue(line);
@@ -178,12 +183,8 @@ Status KvClientConfig::LoadFromFile(const std::string& configPath, KvClientConfi
                 config.keyResolution.engine = InferenceEngine::SGLANG;
             } else {
                 config.keyResolution.engine = InferenceEngine::GENERIC;
-                if (value != "generic") {
-                    KV_WARN(
-                        "Unrecognized inference.engine='{}'; using generic key handling "
-                        "without namespace field extraction",
-                        value);
-                }
+                // 警告后移（logger 初始化后统一输出，见主循环后）。
+                if (value != "generic") { unrecognizedEngine = value; }
             }
         } else if (key == "client.useBatchIoForSingleKey" ||
                    key == "client.use_batch_io_for_single_key") {
@@ -227,16 +228,11 @@ Status KvClientConfig::LoadFromFile(const std::string& configPath, KvClientConfi
             config.attrs["batch_topk_affinity.dynamic_adjust_enabled"] = value;
         } else if (key == "transport.asuIds" || key == "transport.asu_ids" || key == "asuIds" ||
                    key == "asu_ids") {
-            std::string asuIdList;
             for (const auto& asuIdText : SplitConfigValue(value, ',')) {
                 TransportConfig transportConfig;
                 transportConfig.nodeId = ParseConfigUint64(asuIdText);
-                if (!asuIdList.empty()) { asuIdList += ','; }
-                asuIdList += std::to_string(transportConfig.nodeId);
                 config.transportConfigs.emplace_back(std::move(transportConfig));
             }
-            KV_INFO("KV client config: asu_ids=[{}] -> {} transport config(s)", asuIdList,
-                    config.transportConfigs.size());
         } else {
             NodeId nodeId{0};
             std::string attrKey;
@@ -246,6 +242,34 @@ Status KvClientConfig::LoadFromFile(const std::string& configPath, KvClientConfi
                 transportFields.emplace_back(attrKey, value);
             }
         }
+    }
+
+    // 日志初始化（解析完即初始化，LOG 先于一切解析期日志输出）：主循环
+    // 已把 log.* 键与 client.clientId 填进 config，此处按其初始化 logger
+    // ——随后本函数与 Init 侧的日志输出均有落点，不再产生「LOG 就绪前写
+    // 默认 pid 文件」的双文件问题。非法 log.* 值与目录/文件创建失败直接
+    // 上抛（fail-fast，消息含键名）；同 conf 的后续 Init 轮 ApplyConfig
+    // 幂等（同指纹 Rebuild 置换，无感）。
+    if (const auto status = logger::ApplyConfig(config.attrs, config.clientId); !status.ok()) {
+        return status;
+    }
+
+    // 解析期日志（后移至此，logger 已就绪）：未识别引擎警告与 asu_ids
+    // 汇总（汇总行由解析结果重算，多条 asuIds 键合并为一条总数）。
+    if (!unrecognizedEngine.empty()) {
+        KV_WARN(
+            "Unrecognized inference.engine='{}'; using generic key handling "
+            "without namespace field extraction",
+            unrecognizedEngine);
+    }
+    if (!config.transportConfigs.empty()) {
+        std::string asuIdList;
+        for (const auto& transportConfig : config.transportConfigs) {
+            if (!asuIdList.empty()) { asuIdList += ','; }
+            asuIdList += std::to_string(transportConfig.nodeId);
+        }
+        KV_INFO("KV client config: asu_ids=[{}] -> {} transport config(s)", asuIdList,
+                config.transportConfigs.size());
     }
 
     for (auto& transportConfig : config.transportConfigs) {

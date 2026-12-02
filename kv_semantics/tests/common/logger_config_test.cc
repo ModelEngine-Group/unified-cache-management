@@ -25,15 +25,17 @@
 // logger 落盘与限流配置（log.* 键族）单测。
 //
 // 测试因子分解：
-//   F1 九键解析     {默认值 / 全键覆盖 / 非法值回落 / 合法边界 / 限流三键域校验}
+//   F1 九键解析     {默认值 / 全键覆盖 / 非法值 INVALID_ARGUMENT / 合法边界 / 限流三键域校验}
 //   F2 实例段       {clientId 直用 / 空回退 pid 段 / 路径非法字符 sanitize}
 //   F3 落盘行为     {自动文件名 / 显式文件名 / 级别过滤随重建生效}
-//   F4 共享语义     {first-writer-wins / Init 前默认构建}
-// 断言面：ParseLogConfig 纯解析 + ApplyConfig 落盘产物（filesystem）。
+//   F4 共享语义     {first-writer-wins / Init 前占位静默（无文件无目录）}
+// 断言面：ParseLogConfig 纯解析（出参 + Status）+ ApplyConfig 落盘产物
+// （filesystem）。非法配置走 Status 通道断言（错误消息自包含），不依赖
+// 日志系统就绪。
 //
 // 执行前提：gtest_discover_tests 按用例独立进程运行（tests/CMakeLists.txt
 // 现状），进程级 Logger 单例在每个用例中全新——用例间无状态依赖。若将来
-// 切换为同进程批跑，F4 的默认构建用例需重排（首个 ApplyConfig 前置）。
+// 切换为同进程批跑，F4 的占位静默用例需重排（首个 ApplyConfig 前置）。
 // console 条件 sink 仅覆盖配置解析断言（stdout 捕获不值当，如实声明）。
 
 #include <atomic>
@@ -121,23 +123,14 @@ private:
     std::string pathStr_{path_.string()};
 };
 
-// 把进程级 logger 指向独立临时目录（隔离 KV_WARN 回落提示的落盘副作用，
-// 随 RAII 清理）。
-void RedirectLoggerToTempDir(const TempLogDir& dir)
-{
-    (void)ApplyConfig(
-        {
-            {"log.dir", dir.str()}
-    },
-        "logcfg");
-}
-
 }  // namespace
 
 // F1：空 attrs 全默认（与历史现状一致——不配置即零行为变更）+ F2 pid 回退段。
 TEST(LoggerConfigTest, ParseLogConfigDefaults)
 {
-    const auto cfg = ParseLogConfig({}, "");
+    kv::logger::Config cfg;
+    const auto status = ParseLogConfig({}, "", cfg);
+    EXPECT_TRUE(status.ok()) << status.message;
     EXPECT_EQ(cfg.dir, "kv_log");
     EXPECT_TRUE(cfg.fileName.empty());
     EXPECT_EQ(cfg.level, "info");
@@ -165,7 +158,8 @@ TEST(LoggerConfigTest, ParseLogConfigOverridesAllKeys)
         {"log.rate_limit_window_ms", "120000"      },
         {"log.rate_limit_max_logs",  "1"           },
     };
-    const auto cfg = ParseLogConfig(attrs, "inst42");
+    kv::logger::Config cfg;
+    ASSERT_TRUE(ParseLogConfig(attrs, "inst42", cfg).ok());
     EXPECT_EQ(cfg.dir, "/var/tmp/kvc");
     EXPECT_EQ(cfg.fileName, "my.log");
     EXPECT_EQ(cfg.level, "warn");  // 大小写不敏感，统一小写存储
@@ -177,50 +171,48 @@ TEST(LoggerConfigTest, ParseLogConfigOverridesAllKeys)
     EXPECT_EQ(cfg.rateLimitMaxLogs, 1u);
     EXPECT_EQ(cfg.instanceId, "inst42");
 
-    const auto minCfg = ParseLogConfig(
-        {
-            {"log.max_files",        "1"  },
-            {"log.max_file_size_mb", "1"  },
-            {"log.level",            "off"}, // 显式 off 合法（全静默）
+    kv::logger::Config minCfg;
+    ASSERT_TRUE(ParseLogConfig(
+                    {
+                        {"log.max_files",        "1"  },
+                        {"log.max_file_size_mb", "1"  },
+                        {"log.level",            "off"}, // 显式 off 合法（全静默）
+                        // 空 value 视同未配置（保持默认，合法）。
+                        {"log.dir",              ""   },
     },
-        "m");
+                    "m", minCfg)
+                    .ok());
     EXPECT_EQ(minCfg.maxFiles, 1u);
     EXPECT_EQ(minCfg.maxFileSizeMb, 1u);
     EXPECT_EQ(minCfg.level, "off");
+    EXPECT_EQ(minCfg.dir, "kv_log");
 }
 
-// F1：非法值全部回落默认（不报错不抛异常——库语义）。
-TEST(LoggerConfigTest, ParseLogConfigInvalidValuesFallBack)
+// F1：非法值返回 INVALID_ARGUMENT（fail-fast：配了但写错在 Load/Init 阶段
+// 即暴露，消息自包含含键名；错误走 Status 通道，与日志系统就绪与否无关）。
+TEST(LoggerConfigTest, ParseLogConfigInvalidValuesRejected)
 {
-    TempLogDir dir;
-    RedirectLoggerToTempDir(dir);  // 回落提示 KV_WARN 落盘隔离
-
     const std::vector<std::unordered_map<std::string, std::string>> badCases{
-        {{"log.level", "verbose"}},
-        {{"log.level", ""}},
-        {{"log.console", "maybe"}},
+        {{"log.level", "verbose"}},        {{"log.console", "maybe"}},
         {{"log.max_files", "0"}},       // 0 会触发 sink rotate_ 死循环
         {{"log.max_files", "200001"}},  // 超出 sink 构造上限
-        {{"log.max_files", "nan"}},
-        {{"log.max_file_size_mb", "0"}},  // 0 令 sink 构造抛异常
+        {{"log.max_files", "nan"}},        {{"log.max_file_size_mb", "0"}},  // 0 令 sink 构造抛异常
         {{"log.max_file_size_mb", "big"}},
     };
     for (const auto& attrs : badCases) {
-        const auto cfg = ParseLogConfig(attrs, "fb");
-        EXPECT_EQ(cfg.level, "info") << "case: log.level fallback";
-        EXPECT_FALSE(cfg.console) << "case: log.console fallback";
-        EXPECT_EQ(cfg.maxFiles, 3u) << "case: log.max_files fallback";
-        EXPECT_EQ(cfg.maxFileSizeMb, 5u) << "case: log.max_file_size_mb fallback";
+        kv::logger::Config cfg;
+        const auto status = ParseLogConfig(attrs, "fb", cfg);
+        EXPECT_EQ(status.code, StatusCode::INVALID_ARGUMENT) << "case: " << status.message;
+        EXPECT_NE(status.message.find("log."), std::string::npos)
+            << "case: message must name the offending key";
     }
 }
 
 // F1：限流三键（v1.2 迁入 log.*）：域拒绝语义——窗口 0（事实关闭限流）与
-// 条数超状态槽 2bits 硬上限均显式拒绝回落，取代旧环境变量的 clamp 静默截断。
+// 条数超状态槽 2bits 硬上限均返回 INVALID_ARGUMENT，取代旧环境变量的
+// clamp 静默截断。
 TEST(LoggerConfigTest, ParseLogConfigRateLimitDomainChecks)
 {
-    TempLogDir dir;
-    RedirectLoggerToTempDir(dir);  // 拒绝提示 KV_WARN 落盘隔离
-
     const std::vector<std::unordered_map<std::string, std::string>> badCases{
         {{"log.rate_limit_enabled", "maybe"}},
         {{"log.rate_limit_window_ms", "0"}},  // 0 = 每条开新窗口，语义歧义拒绝
@@ -230,19 +222,22 @@ TEST(LoggerConfigTest, ParseLogConfigRateLimitDomainChecks)
         {{"log.rate_limit_max_logs", "big"}},
     };
     for (const auto& attrs : badCases) {
-        const auto cfg = ParseLogConfig(attrs, "rl");
-        EXPECT_TRUE(cfg.rateLimitEnabled) << "case: rate_limit_enabled fallback";
-        EXPECT_EQ(cfg.rateLimitWindowMs, 60000u) << "case: rate_limit_window_ms fallback";
-        EXPECT_EQ(cfg.rateLimitMaxLogs, 3u) << "case: rate_limit_max_logs fallback";
+        kv::logger::Config cfg;
+        const auto status = ParseLogConfig(attrs, "rl", cfg);
+        EXPECT_EQ(status.code, StatusCode::INVALID_ARGUMENT) << "case: " << status.message;
+        EXPECT_NE(status.message.find("log.rate_limit"), std::string::npos)
+            << "case: message must name the offending key";
     }
 
     // 合法边界：窗口下界 1、条数上下界 [1,3]。
-    const auto edgeCfg = ParseLogConfig(
-        {
-            {"log.rate_limit_window_ms", "1"},
-            {"log.rate_limit_max_logs",  "3"},
+    kv::logger::Config edgeCfg;
+    ASSERT_TRUE(ParseLogConfig(
+                    {
+                        {"log.rate_limit_window_ms", "1"},
+                        {"log.rate_limit_max_logs",  "3"},
     },
-        "rl");
+                    "rl", edgeCfg)
+                    .ok());
     EXPECT_EQ(edgeCfg.rateLimitWindowMs, 1u);
     EXPECT_EQ(edgeCfg.rateLimitMaxLogs, 3u);
 }
@@ -250,7 +245,8 @@ TEST(LoggerConfigTest, ParseLogConfigRateLimitDomainChecks)
 // F2：clientId 携带路径分隔符等文件名非法字符时 sanitize 为白名单字符。
 TEST(LoggerConfigTest, ParseLogConfigSanitizesInstanceId)
 {
-    const auto cfg = ParseLogConfig({}, "a/b:c d*e?");
+    kv::logger::Config cfg;
+    ASSERT_TRUE(ParseLogConfig({}, "a/b:c d*e?", cfg).ok());
     EXPECT_EQ(cfg.instanceId, "a_b_c_d_e_");
 }
 
@@ -342,17 +338,17 @@ TEST(LoggerConfigTest, FirstWriterWinsKeepsFirstConfig)
     EXPECT_FALSE(std::filesystem::exists(dirB.path() / "kvc_idB_info.log"));
 }
 
-// F4：Init（ApplyConfig）之前的日志走内置默认 kvc_p{pid}_info.log（相对
-// CWD 的 kv_log/）。执行前提见文件头注释：本用例必须是进程内首次日志。
-TEST(LoggerConfigTest, DefaultLoggerBeforeApplyConfig)
+// F4：LOG 初始化（ApplyConfig）之前不打印日志——占位 logger 为 null sink
+// （级别 off），打日志既不建文件也不建目录。执行前提见文件头注释：本用例
+// 必须是进程内首次日志。
+TEST(LoggerConfigTest, PlaceholderSilentBeforeApplyConfig)
 {
-    KV_INFO_UNLIMITED("default logger before any ApplyConfig");
-    kv::logger::Flush();
-    const auto expected =
-        std::filesystem::path("kv_log") / ("kvc_p" + std::to_string(getpid()) + "_info.log");
-    EXPECT_TRUE(WaitForFile(expected));
+    // 防御：清掉 CWD 可能的历史残留，保证「不存在」断言归因于占位静默。
     std::error_code ec;
     std::filesystem::remove_all("kv_log", ec);
+    KV_INFO_UNLIMITED("placeholder silence marker before any ApplyConfig");
+    kv::logger::Flush();
+    EXPECT_FALSE(std::filesystem::exists("kv_log"));
 }
 
 }  // namespace kv::test

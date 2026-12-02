@@ -70,13 +70,18 @@ struct Config {
 };
 
 // log.* 九键解析（logger 落盘与限流配置的独立解析器，ApplyConfig 的第一步；
-// 单测可直接调用）：缺 key 用默认值；非法值 KV_WARN 警告并回落默认（库
-// 语义：不能要求宿主必配日志键）。警告在本函数（无锁）发出，KV_ 宏可用。
+// 单测可直接调用）：缺 key 用默认值（不配置=零行为变更）；**配了但非法**
+// （未知名/越界/非数字）返回 INVALID_ARGUMENT——错误消息含键名、实际值
+// 与期望域，随 Status 上抛给宿主（fail-fast：日志配置写错在 Load/Init
+// 阶段即暴露，不静默回落运行）。解析期不打日志（错误走 Status 通道，
+// 与日志系统自身是否就绪无关）。
 // @param attrs 配置键值（仅消费 log.* 前缀键，其余忽略）
 // @param clientId 实例标识（instanceId 段来源；空则回退 pid 段）
-// @return 解析结果（level 恒为合法级别名）
-Config ParseLogConfig(const std::unordered_map<std::string, std::string>& attrs,
-                      const std::string& clientId);
+// @param cfg 解析结果出参：函数入口即复位为默认值；成功时填全部字段，
+//            失败时内容为默认或部分填充（不可使用）
+// @return Status::OK 或 INVALID_ARGUMENT（消息自包含）
+Status ParseLogConfig(const std::unordered_map<std::string, std::string>& attrs,
+                      const std::string& clientId, Config& cfg);
 
 class Logger {
     std::mutex mutex_;
@@ -157,8 +162,9 @@ private:
     // 配置一致不生效，旧限流参数一并保留）。
     void StoreRateLimitParams(const Config& cfg);
 
-    // 无配置时的默认构建（Init 前日志走默认参数：kvc_p{pid}_info.log）。
-    std::shared_ptr<spdlog::logger> MakeDefault();
+    // Init 前占位 logger：null sink + 级别 off——LOG 初始化前不打印日志、
+    // 不建文件与目录（ApplyConfig 的 Rebuild 成功后置换为真实 logger）。
+    std::shared_ptr<spdlog::logger> MakePlaceholder();
 
     // 按解析后的配置重建（锁内：构造新 sinks 成功后才 Flush+drop 旧的并
     // 置换，失败保留现状）。锁内禁止 KV_ 宏（Log 路径会再取 mutex_ 死锁），

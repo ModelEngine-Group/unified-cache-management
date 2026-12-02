@@ -30,6 +30,7 @@
 #include <memory>
 #include <mutex>
 #include <spdlog/async.h>
+#include <spdlog/sinks/null_sink.h>
 #include <spdlog/sinks/stdout_color_sinks.h>
 #include <spdlog/spdlog.h>
 #include <unistd.h>
@@ -133,16 +134,21 @@ std::shared_ptr<spdlog::logger> BuildSpdLogger(const Config& cfg)
 }  // namespace
 
 // log.* 九键解析：契约见 spdlog_logger.h 的函数注释。
-Config ParseLogConfig(const std::unordered_map<std::string, std::string>& attrs,
-                      const std::string& clientId)
+Status ParseLogConfig(const std::unordered_map<std::string, std::string>& attrs,
+                      const std::string& clientId, Config& cfg)
 {
-    Config cfg;
+    cfg = Config{};
     // instanceId：clientId 非空用之（sanitize 防路径注入），空回退 pid 段。
     cfg.instanceId = clientId.empty() ? FallbackInstanceId() : SanitizeInstanceId(clientId);
 
     auto find = [&attrs](const char* key) -> const std::string* {
         const auto it = attrs.find(key);
         return it == attrs.end() ? nullptr : &it->second;
+    };
+    // 非法配置的错误返回：INVALID_ARGUMENT + 自包含消息（键名/实际值/期望域），
+    // 随 Status 上抛给宿主——不依赖日志系统自身就绪与否。
+    auto invalid = [](const std::string& message) {
+        return Status::Error(StatusCode::INVALID_ARGUMENT, message);
     };
 
     // 空 value 视同未配置（保持默认）。
@@ -159,26 +165,21 @@ Config ParseLogConfig(const std::unordered_map<std::string, std::string>& attrs,
         // from_str 对未知名返回 off；显式 off 合法（全静默）。
         const auto parsed = spdlog::level::from_str(level);
         if (parsed == spdlog::level::off && level != "off") {
-            KV_WARN_UNLIMITED(
-                "invalid log.level '{}' ignored, falling back to 'info' (expected "
-                "debug/info/warn/error/critical/off)",
-                *levelValue);
-        } else {
-            cfg.level = level;
+            return invalid(
+                fmt::format("invalid log.level '{}' (expected debug/info/warn/error/critical/off)",
+                            *levelValue));
         }
+        cfg.level = level;
     }
 
     const auto* consoleValue = find("log.console");
     if (consoleValue != nullptr && !consoleValue->empty()) {
         const int parsed = ParseBoolValue(*consoleValue);
         if (parsed < 0) {
-            KV_WARN_UNLIMITED(
-                "invalid log.console '{}' ignored, falling back to off (expected "
-                "on/off/true/false/1/0)",
-                *consoleValue);
-        } else {
-            cfg.console = (parsed == 1);
+            return invalid(fmt::format("invalid log.console '{}' (expected on/off/true/false/1/0)",
+                                       *consoleValue));
         }
+        cfg.console = (parsed == 1);
     }
 
     const auto* maxFilesValue = find("log.max_files");
@@ -186,14 +187,13 @@ Config ParseLogConfig(const std::unordered_map<std::string, std::string>& attrs,
         try {
             const auto parsed = std::stoull(*maxFilesValue);
             if (parsed < 1 || parsed > kMaxFilesUpperBound) {
-                KV_WARN_UNLIMITED("log.max_files '{}' out of range [1, {}], falling back to {}",
-                                  *maxFilesValue, kMaxFilesUpperBound, cfg.maxFiles);
-            } else {
-                cfg.maxFiles = parsed;
+                return invalid(fmt::format("log.max_files '{}' out of range [1, {}]",
+                                           *maxFilesValue, kMaxFilesUpperBound));
             }
+            cfg.maxFiles = parsed;
         } catch (...) {
-            KV_WARN_UNLIMITED("invalid log.max_files '{}' ignored, falling back to {}",
-                              *maxFilesValue, cfg.maxFiles);
+            return invalid(
+                fmt::format("invalid log.max_files '{}' (expected integer)", *maxFilesValue));
         }
     }
 
@@ -202,15 +202,13 @@ Config ParseLogConfig(const std::unordered_map<std::string, std::string>& attrs,
         try {
             const auto parsed = std::stoull(*maxFileSizeValue);
             if (parsed < 1 || parsed > kMaxFileSizeMbUpperBound) {
-                KV_WARN_UNLIMITED(
-                    "log.max_file_size_mb '{}' out of range [1, {}], falling back to {}",
-                    *maxFileSizeValue, kMaxFileSizeMbUpperBound, cfg.maxFileSizeMb);
-            } else {
-                cfg.maxFileSizeMb = parsed;
+                return invalid(fmt::format("log.max_file_size_mb '{}' out of range [1, {}]",
+                                           *maxFileSizeValue, kMaxFileSizeMbUpperBound));
             }
+            cfg.maxFileSizeMb = parsed;
         } catch (...) {
-            KV_WARN_UNLIMITED("invalid log.max_file_size_mb '{}' ignored, falling back to {}",
-                              *maxFileSizeValue, cfg.maxFileSizeMb);
+            return invalid(fmt::format("invalid log.max_file_size_mb '{}' (expected integer)",
+                                       *maxFileSizeValue));
         }
     }
 
@@ -222,13 +220,11 @@ Config ParseLogConfig(const std::unordered_map<std::string, std::string>& attrs,
     if (rateLimitEnabledValue != nullptr && !rateLimitEnabledValue->empty()) {
         const int parsed = ParseBoolValue(*rateLimitEnabledValue);
         if (parsed < 0) {
-            KV_WARN_UNLIMITED(
-                "invalid log.rate_limit_enabled '{}' ignored, falling back to on (expected "
-                "on/off/true/false/1/0)",
-                *rateLimitEnabledValue);
-        } else {
-            cfg.rateLimitEnabled = (parsed == 1);
+            return invalid(
+                fmt::format("invalid log.rate_limit_enabled '{}' (expected on/off/true/false/1/0)",
+                            *rateLimitEnabledValue));
         }
+        cfg.rateLimitEnabled = (parsed == 1);
     }
 
     const auto* rateLimitWindowValue = find("log.rate_limit_window_ms");
@@ -236,15 +232,13 @@ Config ParseLogConfig(const std::unordered_map<std::string, std::string>& attrs,
         try {
             const auto parsed = std::stoull(*rateLimitWindowValue);
             if (parsed < 1) {
-                KV_WARN_UNLIMITED(
-                    "log.rate_limit_window_ms '{}' out of range [1, inf), falling back to {}",
-                    *rateLimitWindowValue, cfg.rateLimitWindowMs);
-            } else {
-                cfg.rateLimitWindowMs = parsed;
+                return invalid(fmt::format("log.rate_limit_window_ms '{}' out of range [1, inf)",
+                                           *rateLimitWindowValue));
             }
+            cfg.rateLimitWindowMs = parsed;
         } catch (...) {
-            KV_WARN_UNLIMITED("invalid log.rate_limit_window_ms '{}' ignored, falling back to {}",
-                              *rateLimitWindowValue, cfg.rateLimitWindowMs);
+            return invalid(fmt::format("invalid log.rate_limit_window_ms '{}' (expected integer)",
+                                       *rateLimitWindowValue));
         }
     }
 
@@ -253,18 +247,16 @@ Config ParseLogConfig(const std::unordered_map<std::string, std::string>& attrs,
         try {
             const auto parsed = std::stoul(*rateLimitMaxLogsValue);
             if (parsed < 1 || parsed > kRateLimitCountMask) {
-                KV_WARN_UNLIMITED(
-                    "log.rate_limit_max_logs '{}' out of range [1, {}], falling back to {}",
-                    *rateLimitMaxLogsValue, kRateLimitCountMask, cfg.rateLimitMaxLogs);
-            } else {
-                cfg.rateLimitMaxLogs = static_cast<std::uint32_t>(parsed);
+                return invalid(fmt::format("log.rate_limit_max_logs '{}' out of range [1, {}]",
+                                           *rateLimitMaxLogsValue, kRateLimitCountMask));
             }
+            cfg.rateLimitMaxLogs = static_cast<std::uint32_t>(parsed);
         } catch (...) {
-            KV_WARN_UNLIMITED("invalid log.rate_limit_max_logs '{}' ignored, falling back to {}",
-                              *rateLimitMaxLogsValue, cfg.rateLimitMaxLogs);
+            return invalid(fmt::format("invalid log.rate_limit_max_logs '{}' (expected integer)",
+                                       *rateLimitMaxLogsValue));
         }
     }
-    return cfg;
+    return Status::OK();
 }
 
 const char* InternSourceString(std::string&& s)
@@ -280,7 +272,7 @@ const char* InternSourceString(std::string&& s)
 void Logger::Log(Level&& lv, SourceLocation&& loc, std::string&& msg)
 {
     auto level = SpdLevels[fmt::underlying(lv)];
-    auto logger = this->MakeDefault();
+    auto logger = this->MakePlaceholder();
     logger->log(spdlog::source_loc{loc.file, loc.line, loc.func}, level, std::move(msg));
 }
 
@@ -361,29 +353,21 @@ bool Logger::FilterCallSite(const char* file, int line)
     return false;
 }
 
-std::shared_ptr<spdlog::logger> Logger::MakeDefault()
+std::shared_ptr<spdlog::logger> Logger::MakePlaceholder()
 {
     // 无锁快路径（每条日志必经）：与 Rebuild 的置换并发，须原子读。
     if (auto cur = std::atomic_load(&this->logger_)) { return cur; }
     std::lock_guard<std::mutex> lg(this->mutex_);
     if (auto cur = std::atomic_load(&this->logger_)) { return cur; }
 
-    // 无配置默认（Init 前日志）：kv_log/kvc_p{pid}_info.log/3 个文件/5MB。
-    // 不写 activeSignature_——隐式默认不占用 first-writer-wins 指纹，
-    // ApplyConfig 可正常接管。
-    Config cfg;
-    cfg.instanceId = FallbackInstanceId();
-    try {
-        auto logger = BuildSpdLogger(cfg);
-        spdlog::drop(kLoggerName);  // 防御：register_logger 同名重复会 throw
-        spdlog::register_logger(logger);
-        spdlog::flush_every(std::chrono::seconds(1));
-        std::atomic_store(&this->logger_, logger);
-        return logger;
-    } catch (...) {
-        // 文件系统异常时仍有 console 输出（spdlog 全局默认 logger）。
-        return spdlog::default_logger();
-    }
+    // LOG 初始化前不打印日志：null sink 丢弃一切、级别 off（IsEnabledFor
+    // 为 false，上游可跳过昂贵格式化），不建文件与目录、不占
+    // first-writer-wins 指纹。ApplyConfig 的 Rebuild 成功后置换为真实
+    // logger；此处建的占位随后 Flush（no-op）与 drop 置换，无残留。
+    auto placeholder = spdlog::null_logger_mt(kLoggerName);
+    placeholder->set_level(spdlog::level::off);
+    std::atomic_store(&this->logger_, placeholder);
+    return placeholder;
 }
 
 Status Logger::Rebuild(const Config& cfg)
@@ -405,8 +389,8 @@ Status Logger::Rebuild(const Config& cfg)
         return Status::Error(StatusCode::INTERNAL_ERROR, "logger rebuild failed: unknown error");
     }
 
-    // 构造全部成功才退役旧 logger：Flush 排空旧异步队列（已产生日志不丢，
-    // 可能留下默认文件与配置文件两份），drop 撤注册后再注册新者。
+    // 构造全部成功才退役旧 logger：Flush 排空旧异步队列（占位 logger 为
+    // null sink，no-op）、drop 撤注册后再注册新者。
     if (auto old = std::atomic_load(&this->logger_)) { old->flush(); }
     spdlog::drop(kLoggerName);  // 未注册时为 no-op
     spdlog::register_logger(logger);
@@ -420,8 +404,10 @@ Status Logger::Rebuild(const Config& cfg)
 Status Logger::ApplyConfig(const std::unordered_map<std::string, std::string>& attrs,
                            const std::string& clientId)
 {
-    // 解析与回落警告在锁外发出（KV_ 宏可用）。
-    const Config cfg = ParseLogConfig(attrs, clientId);
+    // 解析在锁外进行；非法配置以 INVALID_ARGUMENT 上抛（消息自包含，
+    // 不依赖日志系统是否就绪），由调用方（LoadFromFile/Init）决定阻断。
+    Config cfg;
+    if (const auto status = ParseLogConfig(attrs, clientId, cfg); !status.ok()) { return status; }
     auto& inst = GetInstance();
 
     // first-writer-wins（进程级单例的如实边界）：后续实例的配置指纹与首个
@@ -446,7 +432,8 @@ Status Logger::ApplyConfig(const std::unordered_map<std::string, std::string>& a
     // 同指纹重复 Init 走 Rebuild 路径，限流参数随之更新。限流三键不参与
     // 指纹比对（指纹管文件归属冲突），被拒时随整份配置一并忽略。
     const auto status = inst.Rebuild(cfg);
-    if (status.ok()) { inst.StoreRateLimitParams(cfg); }
+    if (!status.ok()) { return status; }
+    inst.StoreRateLimitParams(cfg);
     return status;
 }
 

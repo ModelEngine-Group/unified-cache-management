@@ -49,11 +49,14 @@ void LogRateLimit(Level lv, const SourceLocation& loc, fmt::format_string<Args..
     LogRateLimit(lv, std::string(loc.file), std::string(loc.func), loc.line, std::move(msg));
 }
 
-// 显式落盘配置入口（KvClientImpl::Init 接线转发）：log.* 键族解析与
-// logger 重建细节见 spdlog_logger.h 的 Logger::ApplyConfig 契约。
+// 显式落盘配置入口（LoadFromFile 预扫描与 KvClientImpl::Init 接线转发）：
+// log.* 键族解析与 logger 重建细节见 spdlog_logger.h 的 Logger::ApplyConfig
+// 契约。
 // @param attrs 配置键值（log.* 前缀键被消费，其余忽略）
 // @param clientId 实例标识（文件名实例段来源；空则回退 pid）
-// @return 重建结果；调用方不应对失败阻断初始化（日志属可降级附属设施）
+// @return 非法配置返回 INVALID_ARGUMENT（消息含键名/实际值/期望域），
+//         重建失败返回 INTERNAL_ERROR——调用方（Load/Init）直接上抛
+//         （fail-fast：日志配置错误不应静默运行）
 Status ApplyConfig(const std::unordered_map<std::string, std::string>& attrs,
                    const std::string& clientId);
 void Flush();

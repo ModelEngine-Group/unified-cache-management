@@ -199,12 +199,12 @@ Status KvClientImpl::Init(const KvClientConfig& config)
                              "at least one transport config is required");
     }
 
-    // 日志落盘配置接线（log.* 键族经 attrs 直通）：失败不阻断初始化——
-    // 日志属可降级附属设施，键值回落提示已在 ApplyConfig 内部发出，
-    // 此处仅记录重建失败的返回码（详见 logger::ApplyConfig 契约）。
+    // 日志落盘配置接线（log.* 键族经 attrs 直通）——LOG 初始化先行：
+    // 失败直接上抛（fail-fast）。两类错误：非法配置 INVALID_ARGUMENT
+    // （消息含键名/实际值/期望域，宿主修 conf 即解）；重建失败
+    // INTERNAL_ERROR（目录/sink 环境问题）。日志配置错误不应静默运行。
     if (const auto status = logger::ApplyConfig(config.attrs, config.clientId); !status.ok()) {
-        KV_WARN_UNLIMITED("kv client logger rebuild failed, keeping the previous logger: {}",
-                          status.message);
+        return status;
     }
 
     const auto namespaceAttr = config.transportConfigs.front().attrs.find("kv_ns_id");
