@@ -19,7 +19,7 @@ enable_metrics: true
 
 以下字段写在 YAML 根级，模型或引擎特定限制在说明中标出。
 
-UCM、HLA 和 HMA 的整存整取模式使用请求级异步加载外部 KV。Worker 轮询 Store 任务，达到 `ucm_connector_config.timeout_ms` 后仍未完成时，会阻塞等待该任务的 I/O 排空。轮询阈值默认为 30 秒，设为 `0` 可关闭超时触发的等待。在 CUDA 环境下，带有 indexer 缓存的模型自动使用整存整取模式（`use_layerwise=false`），并要求 vLLM 设置 `pipeline_parallel_size=1`。启用流水线并行时初始化会报错。
+UCM、HLA 和 HMA 的整存整取模式使用请求级异步加载外部 KV。Worker 轮询 Store 任务，达到 `ucm_connector_config.timeout_ms` 后仍未完成时，会阻塞等待该任务的 I/O 排空。轮询阈值默认为 30 秒，设为 `0` 可关闭超时触发的等待。
 
 | 配置项 | 是否必填 | 取值类型 | 取值范围 | 配置说明 |
 | --- | --- | --- | --- | --- |
@@ -27,7 +27,7 @@ UCM、HLA 和 HMA 的整存整取模式使用请求级异步加载外部 KV。Wo
 | `enable_event_sync` | 选填 | bool | 默认 `true` | 性能优化开关，推荐开启。 |
 | `persist_token_threshold` | 选填 | int | `0` | 当请求长度小于 `persist_token_threshold` 时，UCM 软件不对该请求进行处理。 |
 | `wa_dump_block_wise` | 选填 | bool | `true` | 仅在 FAWA connector 中使用。`true`: 每个 block 的 WA cache 都会被 dump（高频 dump）；`false`: 只 dump 每个 chunk prefill 最后 block 的 WA cache（低频 dump）。 |
-| `load_tokens_threshold` | 选填 | int | `0` | 设置触发 KV cache 加载的最小 token 阈值，仅在 DeepSeek V4 系列模型生效。当外部命中 tokens 数 > `load_tokens_threshold` 时触发 KV Cache 加载。 |
+| `load_tokens_threshold` | 选填 | int | `2048` | 设置触发 KV cache 加载的最小 token 阈值，仅在 DeepSeek V4 系列模型生效。当外部命中 tokens 数 > `load_tokens_threshold` 时触发 KV Cache 加载。 |
 | `enable_record_traces` | 选填 | bool | `false` | 用来记录请求信息（时间戳，输入长度，输出长度等信息）。 |
 | `enable_prefetch` | 选填 | bool | `false` | 在响应的 `kv_transfer_params.hash_keys` 中返回请求的 UCM block hash，供外部 prefetch 服务预热 DDR。仅在实际部署了该服务时开启；关闭时响应不会暴露内部缓存键。支持 MLA、GQA（含 TP > 1 的各 rank）与 FAWA 布局；FAWA 会用全部 key 预热 FA store，并用最终匹配边界预热 WA store，与 load 路径一致。 |
 | `enable_metrics` | 选填 | bool | 默认 `true` | 是否开启 metrics 收集。 |

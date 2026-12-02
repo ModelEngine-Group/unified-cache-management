@@ -19,7 +19,7 @@ Root fields configure engine integration; fields inside `ucm_connector_config` c
 
 These fields belong at the YAML root. Descriptions identify model- or engine-specific restrictions.
 
-Whole-block UCM, HLA, and HMA connectors load external KV asynchronously at the request level. Workers poll the Store and block to drain a task that's still pending after `ucm_connector_config.timeout_ms`. The polling threshold defaults to 30 seconds, and `0` disables the timeout-triggered wait. On CUDA, models with indexer caches automatically use whole-block load/save (`use_layerwise=false`) and require vLLM `pipeline_parallel_size=1`. Initialization fails when pipeline parallelism is enabled.
+Whole-block UCM, HLA, and HMA connectors load external KV asynchronously at the request level. Workers poll the Store and block to drain a task that's still pending after `ucm_connector_config.timeout_ms`. The polling threshold defaults to 30 seconds, and `0` disables the timeout-triggered wait.
 
 | Parameter | Required | Type | Value Range | Description |
 | --- | --- | --- | --- | --- |
@@ -27,7 +27,7 @@ Whole-block UCM, HLA, and HMA connectors load external KV asynchronously at the 
 | `enable_event_sync` | Optional | bool | Default: `true` | Performance optimization switch. Recommended to enable. |
 | `persist_token_threshold` | Optional | int | `0` | When request length < `persist_token_threshold`, UCM does not process the request. |
 | `wa_dump_block_wise` | Optional | bool | `true` | Only used in FAWA connector. `true`: every block's WA cache is dumped (high frequency); `false`: only dump last block's WA cache of each chunk prefill (low frequency). |
-| `load_tokens_threshold` | Optional | int | `0` | Minimum token threshold for triggering KV cache loading. Only effective for DeepSeek V4 series. When external hit tokens > `load_tokens_threshold`, triggers KV Cache loading. |
+| `load_tokens_threshold` | Optional | int | `2048` | Minimum token threshold for triggering KV cache loading. Only effective for DeepSeek V4 series. When external hit tokens > `load_tokens_threshold`, triggers KV Cache loading. |
 | `enable_record_traces` | Optional | bool | `false` | Record request information (timestamps, input length, output length, etc.). |
 | `enable_prefetch` | Optional | bool | `false` | Return each request's UCM block hashes as `kv_transfer_params.hash_keys` for the external prefetch service. Enable only when that service is deployed; otherwise responses omit internal cache keys. Supported by MLA, GQA (all TP ranks) and FAWA layouts; FAWA warms the FA store with all keys and the WA store with the final matched boundary, matching the load path. |
 | `enable_metrics` | Optional | bool | Default: `true` | Whether to enable metrics collection. |

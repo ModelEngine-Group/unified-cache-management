@@ -33,10 +33,10 @@ def plan_baseline(plan):
     }
 
 
-def save_plan_baseline(body, plan):
+def save_plan_baseline(body, plan, *, reset_check=False):
     baseline = json.dumps(plan_baseline(plan), separators=(",", ":"), sort_keys=True)
     updated = set_checklist_region(body, "plan", f"<!-- {baseline} -->")
-    if updated != body:
+    if updated != body or reset_check:
         updated = set_checklist_region(
             updated,
             "check",
@@ -110,7 +110,8 @@ class ReleaseChecks:
             pending = [
                 entry["title"]
                 for entry in plan["entries"]
-                if entry["number"] is None
+                if plan.get("pending_intake")
+                or entry["number"] is None
                 or (entry["number"] in tracked_issues and entry["requested_prs"])
             ]
             issues_with_pr = {
