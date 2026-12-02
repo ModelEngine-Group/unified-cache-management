@@ -2135,7 +2135,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sort_desc(label_replace(sum(increase(ucm:hicache_load_submit_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__range])), \"failure_type\", \"load submit\", \"\", \"\") or label_replace(sum(increase(ucm:hicache_load_wait_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__range])), \"failure_type\", \"load wait\", \"\", \"\") or label_replace(sum(increase(ucm:hicache_dump_submit_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__range])), \"failure_type\", \"dump submit\", \"\", \"\") or label_replace(sum(increase(ucm:hicache_dump_wait_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__range])), \"failure_type\", \"dump wait\", \"\", \"\"))",
+          "expr": "sort_desc(label_replace(sum by (__name__) (increase({__name__=~\"ucm:hicache_(load_submit_errors_total|load_wait_errors_total|dump_submit_errors_total|dump_wait_errors_total)\",job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__range])), \"failure_type\", \"$1\", \"__name__\", \"ucm:(.*)\"))",
           "legendFormat": "{{failure_type}}",
           "range": false,
           "refId": "A",
@@ -2237,7 +2237,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sort_desc(label_replace(sum(increase(ucm:hicache_load_submit_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__range])), \"failure_type\", \"load submit\", \"\", \"\") or label_replace(sum(increase(ucm:hicache_load_wait_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__range])), \"failure_type\", \"load wait\", \"\", \"\") or label_replace(sum(increase(ucm:hicache_dump_submit_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__range])), \"failure_type\", \"dump submit\", \"\", \"\") or label_replace(sum(increase(ucm:hicache_dump_wait_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__range])), \"failure_type\", \"dump wait\", \"\", \"\"))",
+          "expr": "sort_desc(label_replace(sum by (__name__) (increase({__name__=~\"ucm:hicache_(load_submit_errors_total|load_wait_errors_total|dump_submit_errors_total|dump_wait_errors_total)\",job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__range])), \"failure_type\", \"$1\", \"__name__\", \"ucm:(.*)\"))",
           "legendFormat": "{{failure_type}}",
           "range": false,
           "refId": "A",
@@ -2336,7 +2336,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum(label_replace(sum(increase(ucm:hicache_load_submit_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])), \"failure_type\", \"load submit\", \"\", \"\") or label_replace(sum(increase(ucm:hicache_load_wait_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])), \"failure_type\", \"load wait\", \"\", \"\") or label_replace(sum(increase(ucm:hicache_dump_submit_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])), \"failure_type\", \"dump submit\", \"\", \"\") or label_replace(sum(increase(ucm:hicache_dump_wait_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])), \"failure_type\", \"dump wait\", \"\", \"\")) or vector(0)",
+          "expr": "sum(increase({__name__=~\"ucm:hicache_(load_submit_errors_total|load_wait_errors_total|dump_submit_errors_total|dump_wait_errors_total)\",job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) or vector(0)",
           "legendFormat": "failures",
           "range": true,
           "refId": "A"

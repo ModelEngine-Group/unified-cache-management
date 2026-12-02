@@ -83,9 +83,15 @@ class UnifiedCacheStore(HiCacheStorage):
                     "pp_rank": config.pp_rank,
                     "dp_rank": getattr(config, "dp_rank", 0),
                 }
+                store_config = self.connector.ucm_store_config
                 self._metrics_logger = create_metrics_logger(
                     enabled=True,
                     integration="hicache",
+                    store_pipeline=(
+                        store_config.config.get("store_pipeline")
+                        if store_config.name == "UcmPipelineStore" and not store_config.module_path
+                        else None
+                    ),
                     model_name=config.model_name,
                     ranks={**ranks, "attn_cp_rank": getattr(config, "attn_cp_rank", 0)},
                     rank_labels=ranks,

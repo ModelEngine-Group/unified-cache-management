@@ -247,6 +247,7 @@ class UcmDirectLinker(UnifiedCacheLinker):
         self._metrics_logger = create_metrics_logger(
             enabled=getattr(params, "enable_metrics", False),
             integration="linker",
+            store_pipeline=getattr(self.adapter, "store_pipeline", None),
             model_name=getattr(get_model(), "model_path", ""),
             ranks={
                 "dp_rank": (

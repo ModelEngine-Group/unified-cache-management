@@ -20,7 +20,8 @@ _active_metrics_logger = None
 
 
 def create_metrics_logger(
-    *, enabled, model_name, ranks, launch_config, integration="linker", rank_labels=None
+    *, enabled, model_name, ranks, launch_config, integration="linker", rank_labels=None,
+    store_pipeline=None,
 ):
     """Register once per worker, before Store construction, using SGLang's dir."""
     global _active_metrics_logger
@@ -75,6 +76,16 @@ def create_metrics_logger(
     metrics_logger = PrometheusStatsLogger(
         model_name or "", worker_id, config=config, rank_labels=rank_labels
     )
+    if store_pipeline:
+        from prometheus_client import Gauge
+
+        Gauge(
+            "ucm:sglang_store_info",
+            "Configured UCM Store pipeline for this SGLang integration",
+            ("integration", "pipeline", "model_name"),
+            multiprocess_mode="livemax",
+            registry=None,
+        ).labels(integration, store_pipeline, model_name or "").set(1)
     _active_metrics_logger = metrics_logger
     return metrics_logger
 

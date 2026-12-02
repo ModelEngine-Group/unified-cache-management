@@ -233,7 +233,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "按所选时段统计请求的缓存复用和未命中输入 token。仅启用 UCM Direct Linker 时，device 对应 HBM 命中，host 对应逐层加载后纳入请求前缀的 UCM KV，storage 对应已归因的 UCM prefetch 复用。在 HiCache 场景中，host 和 storage 分别表示对应的缓存层。total 表示来源未细分的缓存命中。Missed 表示未复用的输入 token。",
+      "description": "Prompt tokens over the selected time range. For identified UCM Direct Linker instances, GPU/HBM Prefix Hit Tokens counts device reuse and UCM Prefix Hit Tokens counts storage reuse. HiCache and unidentified instances retain the native SGLang cache_source breakdown. Missed counts uncached prompt tokens across all selected instances. Keep the time range within a single integration configuration per target.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -295,11 +295,35 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum by (cache_source) (increase(sglang:cached_tokens_total{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__range]))",
+          "expr": "sum by (cache_source) (increase(sglang:cached_tokens_total{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__range]) unless on (job, instance) (ucm:sglang_store_info{integration=\"linker\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"} or on (job, instance) ucm:linker_load_operations_total{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}))",
           "instant": true,
           "legendFormat": "{{cache_source}}",
           "range": false,
           "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "sum(increase(sglang:cached_tokens_total{cache_source=\"device\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__range]) and on (job, instance) (ucm:sglang_store_info{integration=\"linker\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"} or on (job, instance) ucm:linker_load_operations_total{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}))",
+          "instant": true,
+          "legendFormat": "GPU/HBM Prefix Hit Tokens",
+          "range": false,
+          "refId": "C"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "sum(increase(sglang:cached_tokens_total{cache_source=\"storage\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__range]) and on (job, instance) (ucm:sglang_store_info{integration=\"linker\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"} or on (job, instance) ucm:linker_load_operations_total{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}))",
+          "instant": true,
+          "legendFormat": "UCM Prefix Hit Tokens",
+          "range": false,
+          "refId": "D"
         },
         {
           "datasource": {
@@ -322,7 +346,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "Share of prompt tokens reused from cache. Cache combines SGLang Host reuse with the estimated UCM Cache contribution. Cache and POSIX contributions to Storage reuse use successful Store shard shares. Storage is shown directly when the Store split has no samples. Total uses SGLang's reported cached tokens.",
+      "description": "HBM counts device reuse. For a UCM HiCache Posix pipeline, Cache counts host reuse and POSIX counts storage reuse. Otherwise, successful UCM shard rates estimate the Cache and POSIX shares of storage reuse per instance. Total includes all SGLang reuse even when the split is unavailable.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -424,7 +448,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "(((sum (rate(sglang:cached_tokens_total{cache_source=\"host\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) / scalar(sum(rate(sglang:prompt_tokens_total{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)) or vector(0)) + (((sum (rate(sglang:cached_tokens_total{cache_source=\"storage\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) / scalar(sum(rate(sglang:prompt_tokens_total{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)) * (sum(rate(ucm:cache_load_success_shards_total{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) or vector(0)) / (((sum(rate(ucm:cache_load_success_shards_total{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) or vector(0)) + (sum(rate(ucm:cache_posix_load_success_shards_total{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) or vector(0))) > 0)) or vector(0))) and on() ((sum (rate(sglang:cached_tokens_total{cache_source=\"host\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) / scalar(sum(rate(sglang:prompt_tokens_total{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)) or ((sum (rate(sglang:cached_tokens_total{cache_source=\"storage\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) / scalar(sum(rate(sglang:prompt_tokens_total{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)) * (sum(rate(ucm:cache_load_success_shards_total{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) or vector(0)) / (((sum(rate(ucm:cache_load_success_shards_total{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) or vector(0)) + (sum(rate(ucm:cache_posix_load_success_shards_total{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) or vector(0))) > 0)))",
+          "expr": "sum(label_replace(sum by (job, instance) (rate(sglang:cached_tokens_total{cache_source=\"host\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])), \"tier\", \"host\", \"\", \"\") or label_replace(((sum by (job, instance) (rate(sglang:cached_tokens_total{cache_source=\"storage\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) unless on (job, instance) max by (job, instance) (ucm:sglang_store_info{integration=\"hicache\",pipeline=\"Posix\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"} == 1)) * (sum by (job, instance) (rate(ucm:cache_load_success_shards_total{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) or (0 * ((sum by (job, instance) (rate(ucm:cache_load_success_shards_total{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) or (0 * sum by (job, instance) (rate(ucm:cache_posix_load_success_shards_total{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])))) + (sum by (job, instance) (rate(ucm:cache_posix_load_success_shards_total{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) or (0 * sum by (job, instance) (rate(ucm:cache_load_success_shards_total{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval]))))))) / (((sum by (job, instance) (rate(ucm:cache_load_success_shards_total{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) or (0 * sum by (job, instance) (rate(ucm:cache_posix_load_success_shards_total{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])))) + (sum by (job, instance) (rate(ucm:cache_posix_load_success_shards_total{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) or (0 * sum by (job, instance) (rate(ucm:cache_load_success_shards_total{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval]))))) > 0)), \"tier\", \"storage\", \"\", \"\")) / scalar(sum(sum by (job, instance) (rate(sglang:prompt_tokens_total{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval]))) > 0)",
           "instant": false,
           "legendFormat": "Cache",
           "range": true,
@@ -436,23 +460,11 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "(sum (rate(sglang:cached_tokens_total{cache_source=\"storage\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) / scalar(sum(rate(sglang:prompt_tokens_total{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)) * (sum(rate(ucm:cache_posix_load_success_shards_total{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) or vector(0)) / (((sum(rate(ucm:cache_load_success_shards_total{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) or vector(0)) + (sum(rate(ucm:cache_posix_load_success_shards_total{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) or vector(0))) > 0)",
+          "expr": "sum(((sum by (job, instance) (rate(sglang:cached_tokens_total{cache_source=\"storage\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) and on (job, instance) max by (job, instance) (ucm:sglang_store_info{integration=\"hicache\",pipeline=\"Posix\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"} == 1)) or ((sum by (job, instance) (rate(sglang:cached_tokens_total{cache_source=\"storage\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) unless on (job, instance) max by (job, instance) (ucm:sglang_store_info{integration=\"hicache\",pipeline=\"Posix\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"} == 1)) * (sum by (job, instance) (rate(ucm:cache_posix_load_success_shards_total{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) or (0 * ((sum by (job, instance) (rate(ucm:cache_load_success_shards_total{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) or (0 * sum by (job, instance) (rate(ucm:cache_posix_load_success_shards_total{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])))) + (sum by (job, instance) (rate(ucm:cache_posix_load_success_shards_total{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) or (0 * sum by (job, instance) (rate(ucm:cache_load_success_shards_total{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval]))))))) / (((sum by (job, instance) (rate(ucm:cache_load_success_shards_total{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) or (0 * sum by (job, instance) (rate(ucm:cache_posix_load_success_shards_total{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])))) + (sum by (job, instance) (rate(ucm:cache_posix_load_success_shards_total{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) or (0 * sum by (job, instance) (rate(ucm:cache_load_success_shards_total{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval]))))) > 0)))) / scalar(sum(sum by (job, instance) (rate(sglang:prompt_tokens_total{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval]))) > 0)",
           "instant": false,
           "legendFormat": "POSIX",
           "range": true,
           "refId": "C"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${DS_PROMETHEUS}"
-          },
-          "editorMode": "code",
-          "expr": "(sum (rate(sglang:cached_tokens_total{cache_source=\"storage\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) / scalar(sum(rate(sglang:prompt_tokens_total{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)) unless on() (((sum(rate(ucm:cache_load_success_shards_total{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) or vector(0)) + (sum(rate(ucm:cache_posix_load_success_shards_total{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) or vector(0))) > 0)",
-          "instant": false,
-          "legendFormat": "Storage",
-          "range": true,
-          "refId": "D"
         },
         {
           "datasource": {

@@ -146,6 +146,11 @@ class UcmDirectStoreAdapter:
         self._identity = dict(identity)
         self._block_identity_prefix = self._identity_suffix()
         self._store_config = copy.deepcopy(store_config)
+        self.store_pipeline = (
+            store_config.get("store_pipeline")
+            if connector_name == "UcmPipelineStore" and not module_path
+            else None
+        )
         # Forward GPU events only for the stock Cache|Posix pipeline. Custom
         # Stores and other pipelines use the CPU-wait fallback.
         self.supports_transfer_prerequisite = (

@@ -533,7 +533,8 @@ class DashboardTest(unittest.TestCase):
         for panel in board["panels"]:
             for target in panel.get("targets", []):
                 expr = target["expr"]
-                self.assertNotIn("or vector(0)", expr)
+                if panel["id"] != 24:
+                    self.assertNotIn("or vector(0)", expr)
                 if "ucm:" in expr:
                     for rank in ("dp_rank", "pp_rank", "tp_rank"):
                         self.assertIn(f'{rank}=~"${rank}"', expr)
@@ -549,7 +550,13 @@ class DashboardTest(unittest.TestCase):
         failures = [panel for panel in board["panels"] if panel["id"] in (22, 23, 24)]
         self.assertEqual(len(failures), 3)
         for panel in failures:
-            self.assertIn("ucm:linker_lookup_errors_total", panel["targets"][0]["expr"])
+            expr = panel["targets"][0]["expr"]
+            self.assertIn('__name__=~"ucm:linker_(', expr)
+            self.assertIn("lookup_errors_total", expr)
+            if panel["id"] == 24:
+                self.assertTrue(expr.endswith("or vector(0)"))
+            else:
+                self.assertIn("sum by (__name__)", expr)
         self.assertFalse(list(root.glob("sglang*.json")))
 
 
