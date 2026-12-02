@@ -6,7 +6,7 @@ import unittest
 from concurrent.futures import Future
 from unittest.mock import patch
 
-from common.sglang_utils import linker_module
+from common.sglang_utils import linker_module, metrics_module
 
 
 class LoadWorkerTest(unittest.TestCase):
@@ -21,14 +21,15 @@ class LoadWorkerTest(unittest.TestCase):
         handle=42,
         prefetch=False,
         cancelled=False,
+        metrics=False,
     ):
         events = []
         submitted = []
         reaped = set()
         obj = object.__new__(linker_module.UcmDirectLinker)
+        obj._metrics_enabled = metrics
         obj.num_layers = 4
-        obj._tp_rank = 0
-        obj._dp_rank = obj._attn_dp_rank = 0
+        obj._dp_rank = obj._attn_dp_rank = obj._tp_rank = 0
         obj._requires_load_finish = True
         obj._load_queue = queue.Queue()
         obj._load_results = {
@@ -101,15 +102,29 @@ class LoadWorkerTest(unittest.TestCase):
             if cancelled:
                 future.cancel()
             obj._load_queue.put(
-                linker_module._PrefetchLoad([object()], ready_events, future)
+                linker_module._PrefetchLoad(
+                    [object()],
+                    ready_events,
+                    future,
+                    metrics_module.LinkerOperation.begin(metrics, "prefetch"),
+                )
             )
         else:
-            obj._load_queue.put((0, {"req": [object()]}, ready_events))
+            obj._load_queue.put((0, {"req": [object()]}, ready_events, None))
         obj._load_queue.put(None)
         obj._load_worker()
         self.assertEqual(obj._load_queue.unfinished_tasks, 0)
         self.assertEqual(reaped, set(submitted))
         return events
+
+    def test_prefetch_records_its_queue_and_prepare_times(self):
+        with patch.object(metrics_module, "record_metrics") as record:
+            self.run_worker(prefetch=True, metrics=True)
+        keys = {key for call in record.call_args_list for key in call.args[0]}
+        self.assertIn("linker_prefetch_queue_duration_ms", keys)
+        self.assertIn("linker_prefetch_prepare_duration_ms", keys)
+        self.assertIn("linker_load_indices_sync_duration_ms", keys)
+        self.assertNotIn("linker_load_prepare_duration_ms", keys)
 
     def test_prefetch_completes_after_all_layers_without_layer_notifications(self):
         with patch.object(linker_module, "Future", Future, create=True):
@@ -133,6 +148,7 @@ class LoadWorkerTest(unittest.TestCase):
         obj = object.__new__(linker_module.UcmDirectLinker)
         obj.num_layers = 4
         obj._closed = False
+        obj._metrics_enabled = False
         obj._load_thread = types.SimpleNamespace(is_alive=lambda: True)
         obj._load_queue = queue.Queue()
         obj._expand = lambda transfers, **kwargs: transfers
@@ -154,6 +170,25 @@ class LoadWorkerTest(unittest.TestCase):
             obj._load_thread = types.SimpleNamespace(is_alive=lambda: False)
             self.assertIsNone(obj.prefetch(transfers))
         self.assertTrue(obj._load_queue.empty())
+
+    def test_worker_emits_one_sample_per_layer_including_failure_cleanup(self):
+        for failure in ({}, {"fail_submit": 2}, {"fail_wait": 1}, {"fail_check": 0}):
+            with self.subTest(failure=failure):
+                samples = []
+                with patch.object(metrics_module, "record_metrics", samples.append):
+                    self.run_worker(metrics=True, **failure)
+                names = [
+                    name
+                    for sample in samples
+                    for name in sample
+                    if name == "linker_load_layer_duration_ms"
+                ]
+                expected = (
+                    3
+                    if "fail_submit" in failure
+                    else (1 if "fail_check" in failure else 4)
+                )
+                self.assertEqual(len(names), expected)
 
     def test_submission_continues_and_ready_layers_publish_early(self):
         events = self.run_worker()
@@ -203,6 +238,7 @@ class LoadWorkerTest(unittest.TestCase):
             )
 
         obj = object.__new__(linker_module.UcmDirectLinker)
+        obj._metrics_enabled = False
         obj._pending_loads = {"req": [object()]}
         obj.forward_stream = forward_stream
         obj._requires_load_finish = False
@@ -218,6 +254,7 @@ class LoadWorkerTest(unittest.TestCase):
 
     def test_native_transfer_ready_is_reused_for_load_and_dump(self):
         obj = object.__new__(linker_module.UcmDirectLinker)
+        obj._metrics_enabled = False
         ready_events = [object(), object()]
         obj.forward_stream = object()
         obj._pending_loads = {"req": [object()]}
@@ -227,7 +264,7 @@ class LoadWorkerTest(unittest.TestCase):
         obj._load_queue = queue.Queue()
         obj._offload_queue = queue.Queue()
         obj._dump_ranks = (0,)
-        obj._tp_rank = 0
+        obj._dp_rank = obj._attn_dp_rank = obj._tp_rank = 0
         obj._expand = lambda transfers, **kwargs: transfers
         streams = []
 
@@ -249,6 +286,7 @@ class LoadWorkerTest(unittest.TestCase):
 
     def test_legacy_transfer_ready_without_forward_stream(self):
         obj = object.__new__(linker_module.UcmDirectLinker)
+        obj._metrics_enabled = False
         obj.forward_stream = None
         recorded = []
         event = types.SimpleNamespace(record=lambda: recorded.append(True))

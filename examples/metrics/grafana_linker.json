@@ -1,0 +1,2520 @@
+{
+  "annotations": {
+    "list": [
+      {
+        "builtIn": 1,
+        "datasource": {
+          "type": "grafana",
+          "uid": "-- Grafana --"
+        },
+        "enable": true,
+        "hide": true,
+        "iconColor": "rgba(0, 211, 255, 1)",
+        "name": "Annotations & Alerts",
+        "target": {
+          "limit": 100,
+          "matchAny": false,
+          "tags": [],
+          "type": "dashboard"
+        },
+        "type": "dashboard"
+      }
+    ]
+  },
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 0,
+  "liveNow": false,
+  "schemaVersion": 39,
+  "templating": {
+    "list": [
+      {
+        "current": {
+          "selected": false,
+          "text": "prometheus",
+          "value": "prometheus"
+        },
+        "hide": 0,
+        "includeAll": false,
+        "label": "datasource",
+        "multi": false,
+        "name": "DS_PROMETHEUS",
+        "options": [],
+        "query": "prometheus",
+        "queryValue": "",
+        "refresh": 1,
+        "regex": "",
+        "skipUrlSync": false,
+        "type": "datasource"
+      },
+      {
+        "name": "job",
+        "label": "job",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${DS_PROMETHEUS}"
+        },
+        "query": {
+          "query": "label_values({__name__=~\"(ucm|sglang):linker_.*\"}, job)",
+          "refId": "StandardVariableQuery"
+        },
+        "definition": "label_values({__name__=~\"(ucm|sglang):linker_.*\"}, job)",
+        "current": {
+          "selected": true,
+          "text": "All",
+          "value": "$__all"
+        },
+        "includeAll": true,
+        "allValue": ".*",
+        "multi": false,
+        "options": [],
+        "refresh": 1,
+        "sort": 1,
+        "hide": 0,
+        "skipUrlSync": false,
+        "regex": ""
+      },
+      {
+        "name": "model_name",
+        "label": "model_name",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${DS_PROMETHEUS}"
+        },
+        "query": {
+          "query": "label_values({__name__=~\"(ucm|sglang):linker_.*\",job=~\"$job\"}, model_name)",
+          "refId": "StandardVariableQuery"
+        },
+        "definition": "label_values({__name__=~\"(ucm|sglang):linker_.*\",job=~\"$job\"}, model_name)",
+        "current": {
+          "selected": false,
+          "text": "",
+          "value": ""
+        },
+        "includeAll": false,
+        "multi": false,
+        "options": [],
+        "refresh": 1,
+        "sort": 1,
+        "hide": 0,
+        "skipUrlSync": false,
+        "regex": ""
+      },
+      {
+        "name": "instance",
+        "label": "instance",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${DS_PROMETHEUS}"
+        },
+        "query": {
+          "query": "label_values({__name__=~\"(ucm|sglang):linker_.*\",job=~\"$job\",model_name=~\"$model_name\"}, instance)",
+          "refId": "StandardVariableQuery"
+        },
+        "definition": "label_values({__name__=~\"(ucm|sglang):linker_.*\",job=~\"$job\",model_name=~\"$model_name\"}, instance)",
+        "current": {
+          "selected": false,
+          "text": "",
+          "value": ""
+        },
+        "includeAll": false,
+        "multi": false,
+        "options": [],
+        "refresh": 1,
+        "sort": 1,
+        "hide": 0,
+        "skipUrlSync": false,
+        "regex": ""
+      },
+      {
+        "name": "dp_rank",
+        "label": "dp_rank",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${DS_PROMETHEUS}"
+        },
+        "query": {
+          "query": "label_values({__name__=~\"(sglang|ucm):linker_.*\",job=~\"$job\",instance=~\"$instance\"}, dp_rank)",
+          "refId": "StandardVariableQuery"
+        },
+        "definition": "label_values({__name__=~\"(sglang|ucm):linker_.*\",job=~\"$job\",instance=~\"$instance\"}, dp_rank)",
+        "refresh": 2,
+        "includeAll": true,
+        "allValue": ".*",
+        "multi": true,
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        }
+      },
+      {
+        "name": "pp_rank",
+        "label": "pp_rank",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${DS_PROMETHEUS}"
+        },
+        "query": {
+          "query": "label_values({__name__=~\"(sglang|ucm):linker_.*\",job=~\"$job\",instance=~\"$instance\"}, pp_rank)",
+          "refId": "StandardVariableQuery"
+        },
+        "definition": "label_values({__name__=~\"(sglang|ucm):linker_.*\",job=~\"$job\",instance=~\"$instance\"}, pp_rank)",
+        "refresh": 2,
+        "includeAll": true,
+        "allValue": ".*",
+        "multi": true,
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        }
+      },
+      {
+        "name": "tp_rank",
+        "label": "tp_rank",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${DS_PROMETHEUS}"
+        },
+        "query": {
+          "query": "label_values({__name__=~\"(sglang|ucm):linker_.*\",job=~\"$job\",instance=~\"$instance\"}, tp_rank)",
+          "refId": "StandardVariableQuery"
+        },
+        "definition": "label_values({__name__=~\"(sglang|ucm):linker_.*\",job=~\"$job\",instance=~\"$instance\"}, tp_rank)",
+        "refresh": 2,
+        "includeAll": true,
+        "allValue": ".*",
+        "multi": true,
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        }
+      },
+      {
+        "current": {
+          "selected": true,
+          "text": "Aggregated",
+          "value": "model_name"
+        },
+        "hide": 0,
+        "label": "View",
+        "multi": false,
+        "name": "perWorker",
+        "options": [
+          {
+            "selected": true,
+            "text": "Aggregated",
+            "value": "model_name"
+          },
+          {
+            "selected": false,
+            "text": "Per Worker",
+            "value": "model_name, instance, worker_id"
+          }
+        ],
+        "query": "Aggregated : model_name,Per Worker : model_name\\, instance\\, worker_id",
+        "queryValue": "",
+        "skipUrlSync": false,
+        "type": "custom"
+      },
+      {
+        "name": "load_statistic",
+        "type": "custom",
+        "query": "Avg,P50,P90,P99,All",
+        "hide": 2,
+        "current": {
+          "text": "Avg",
+          "value": "Avg"
+        },
+        "options": [
+          {
+            "text": "Avg",
+            "value": "Avg",
+            "selected": true
+          },
+          {
+            "text": "P50",
+            "value": "P50",
+            "selected": false
+          },
+          {
+            "text": "P90",
+            "value": "P90",
+            "selected": false
+          },
+          {
+            "text": "P99",
+            "value": "P99",
+            "selected": false
+          },
+          {
+            "text": "All",
+            "value": "All",
+            "selected": false
+          }
+        ]
+      },
+      {
+        "name": "offload_statistic",
+        "type": "custom",
+        "query": "Avg,P50,P90,P99,All",
+        "hide": 2,
+        "current": {
+          "text": "Avg",
+          "value": "Avg"
+        },
+        "options": [
+          {
+            "text": "Avg",
+            "value": "Avg",
+            "selected": true
+          },
+          {
+            "text": "P50",
+            "value": "P50",
+            "selected": false
+          },
+          {
+            "text": "P90",
+            "value": "P90",
+            "selected": false
+          },
+          {
+            "text": "P99",
+            "value": "P99",
+            "selected": false
+          },
+          {
+            "text": "All",
+            "value": "All",
+            "selected": false
+          }
+        ]
+      }
+    ]
+  },
+  "time": {
+    "from": "now-30m",
+    "to": "now"
+  },
+  "timepicker": {},
+  "timezone": "",
+  "weekStart": "",
+  "refresh": "10s",
+  "title": "SGLang - UCM Linker",
+  "uid": "ucm-sglang-linker",
+  "version": 1,
+  "id": null,
+  "tags": [
+    "ucm-sglang-metrics"
+  ],
+  "description": "UCM Linker 成功传输带宽、接口耗时、逐层加载和传输失败。扩展指标及用途见 grafana_linker_metrics.md。",
+  "links": [
+    {
+      "type": "dashboards",
+      "title": "Other UCM SGLang metrics dashboards",
+      "tags": [
+        "ucm-sglang-metrics"
+      ],
+      "asDropdown": true,
+      "includeVars": false,
+      "keepTime": true,
+      "icon": "external link",
+      "targetBlank": false
+    }
+  ],
+  "panels": [
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "description": "Load 和 Offload 的成功传输带宽，单位 GB/s。按 UCM Store Adapter 成功传输字节计数的速率计算，物理传输会按 worker 筛选。",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "barWidthFactor": 0.6,
+            "drawStyle": "line",
+            "fillOpacity": 0,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "auto",
+            "spanNulls": 60000,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "unit": "suffix: GB/s",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 24,
+        "h": 8
+      },
+      "id": 28,
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "displayMode": "table",
+          "maxHeight": "50%",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "sum by (${perWorker:raw}) (rate(ucm:linker_adapter_load_bytes_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) / 1e9",
+          "legendFormat": "Load {{worker_id}}",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "sum by (${perWorker:raw}) (rate(ucm:linker_adapter_dump_bytes_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) / 1e9",
+          "legendFormat": "Offload {{worker_id}}",
+          "range": true,
+          "refId": "B"
+        }
+      ],
+      "title": "Linker Aggregate Bandwidth",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "description": "指标 `ucm:linker_interface_lookup_duration_ms`。从 SGLang 调用 Linker 查询可恢复前缀，到返回本 rank 的查询结果。 展示 avg、p50、p90 和 p99，单位 ms，包含异常退出的调用。",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "barWidthFactor": 0.6,
+            "drawStyle": "line",
+            "fillOpacity": 0,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "auto",
+            "spanNulls": 60000,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "unit": "ms",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "id": 33,
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "displayMode": "table",
+          "maxHeight": "50%",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "sum by (${perWorker:raw}) (rate(ucm:linker_interface_lookup_duration_ms_sum{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) / sum by (${perWorker:raw}) (rate(ucm:linker_interface_lookup_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval]))",
+          "legendFormat": "avg {{worker_id}}",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.5, sum by (le, ${perWorker:raw}) (rate(ucm:linker_interface_lookup_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])))",
+          "legendFormat": "p50 {{worker_id}}",
+          "range": true,
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.9, sum by (le, ${perWorker:raw}) (rate(ucm:linker_interface_lookup_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])))",
+          "legendFormat": "p90 {{worker_id}}",
+          "range": true,
+          "refId": "C"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.99, sum by (le, ${perWorker:raw}) (rate(ucm:linker_interface_lookup_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])))",
+          "legendFormat": "p99 {{worker_id}}",
+          "range": true,
+          "refId": "D"
+        }
+      ],
+      "title": "Linker method duration: lookup",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "description": "指标 `ucm:linker_interface_load_duration_ms`。从调用 Linker 登记待加载请求，到返回是否接受。后台传输在启动逐层加载后执行。 展示 avg、p50、p90 和 p99，单位 ms，包含异常退出的调用。",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "barWidthFactor": 0.6,
+            "drawStyle": "line",
+            "fillOpacity": 0,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "auto",
+            "spanNulls": 60000,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "unit": "ms",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "id": 34,
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "displayMode": "table",
+          "maxHeight": "50%",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "sum by (${perWorker:raw}) (rate(ucm:linker_interface_load_duration_ms_sum{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) / sum by (${perWorker:raw}) (rate(ucm:linker_interface_load_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval]))",
+          "legendFormat": "avg {{worker_id}}",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.5, sum by (le, ${perWorker:raw}) (rate(ucm:linker_interface_load_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])))",
+          "legendFormat": "p50 {{worker_id}}",
+          "range": true,
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.9, sum by (le, ${perWorker:raw}) (rate(ucm:linker_interface_load_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])))",
+          "legendFormat": "p90 {{worker_id}}",
+          "range": true,
+          "refId": "C"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.99, sum by (le, ${perWorker:raw}) (rate(ucm:linker_interface_load_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])))",
+          "legendFormat": "p99 {{worker_id}}",
+          "range": true,
+          "refId": "D"
+        }
+      ],
+      "title": "Linker method duration: load",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "description": "指标 `ucm:linker_interface_start_layer_wise_loading_duration_ms`。从调用 Linker 提交已登记的加载批次，到返回逐层完成计数器的索引。 展示 avg、p50、p90 和 p99，单位 ms，包含异常退出的调用。",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "barWidthFactor": 0.6,
+            "drawStyle": "line",
+            "fillOpacity": 0,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "auto",
+            "spanNulls": 60000,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "unit": "ms",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      },
+      "id": 35,
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "displayMode": "table",
+          "maxHeight": "50%",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "sum by (${perWorker:raw}) (rate(ucm:linker_interface_start_layer_wise_loading_duration_ms_sum{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) / sum by (${perWorker:raw}) (rate(ucm:linker_interface_start_layer_wise_loading_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval]))",
+          "legendFormat": "avg {{worker_id}}",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.5, sum by (le, ${perWorker:raw}) (rate(ucm:linker_interface_start_layer_wise_loading_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])))",
+          "legendFormat": "p50 {{worker_id}}",
+          "range": true,
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.9, sum by (le, ${perWorker:raw}) (rate(ucm:linker_interface_start_layer_wise_loading_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])))",
+          "legendFormat": "p90 {{worker_id}}",
+          "range": true,
+          "refId": "C"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.99, sum by (le, ${perWorker:raw}) (rate(ucm:linker_interface_start_layer_wise_loading_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])))",
+          "legendFormat": "p99 {{worker_id}}",
+          "range": true,
+          "refId": "D"
+        }
+      ],
+      "title": "Linker method duration: start_layer_wise_loading",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "description": "指标 `ucm:linker_interface_finish_layer_wise_loading_duration_ms`。从调用 Linker 确认批次完成，到返回加载结果。包含后台批次收尾等待，可与 SGLang 原生收尾指标对照。 展示 avg、p50、p90 和 p99，单位 ms，包含异常退出的调用。",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "barWidthFactor": 0.6,
+            "drawStyle": "line",
+            "fillOpacity": 0,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "auto",
+            "spanNulls": 60000,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "unit": "ms",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      },
+      "id": 36,
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "displayMode": "table",
+          "maxHeight": "50%",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "sum by (${perWorker:raw}) (rate(ucm:linker_interface_finish_layer_wise_loading_duration_ms_sum{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) / sum by (${perWorker:raw}) (rate(ucm:linker_interface_finish_layer_wise_loading_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval]))",
+          "legendFormat": "avg {{worker_id}}",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.5, sum by (le, ${perWorker:raw}) (rate(ucm:linker_interface_finish_layer_wise_loading_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])))",
+          "legendFormat": "p50 {{worker_id}}",
+          "range": true,
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.9, sum by (le, ${perWorker:raw}) (rate(ucm:linker_interface_finish_layer_wise_loading_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])))",
+          "legendFormat": "p90 {{worker_id}}",
+          "range": true,
+          "refId": "C"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.99, sum by (le, ${perWorker:raw}) (rate(ucm:linker_interface_finish_layer_wise_loading_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])))",
+          "legendFormat": "p99 {{worker_id}}",
+          "range": true,
+          "refId": "D"
+        }
+      ],
+      "title": "Linker method duration: finish_layer_wise_loading",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "description": "Layer load latency in milliseconds, from submission to worker completion. Samples are combined across layers before calculating averages and percentiles.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "barWidthFactor": 0.6,
+            "drawStyle": "line",
+            "fillOpacity": 0,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "auto",
+            "spanNulls": 60000,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "unit": "ms",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 24,
+        "w": 12,
+        "h": 8
+      },
+      "id": 2,
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "displayMode": "table",
+          "maxHeight": "50%",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "sum by (${perWorker:raw}) (rate(ucm:linker_load_layer_duration_ms_sum{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) / sum by (${perWorker:raw}) (rate(ucm:linker_load_layer_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval]))",
+          "legendFormat": "avg {{worker_id}}",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.5, sum by (le, ${perWorker:raw}) (rate(ucm:linker_load_layer_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])))",
+          "legendFormat": "p50 {{worker_id}}",
+          "range": true,
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.9, sum by (le, ${perWorker:raw}) (rate(ucm:linker_load_layer_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])))",
+          "legendFormat": "p90 {{worker_id}}",
+          "range": true,
+          "refId": "C"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.99, sum by (le, ${perWorker:raw}) (rate(ucm:linker_load_layer_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])))",
+          "legendFormat": "p99 {{worker_id}}",
+          "range": true,
+          "refId": "D"
+        }
+      ],
+      "title": "Layer Load: Submit to Worker Completion",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "description": "指标 `ucm:linker_interface_offload_duration_ms`。从调用 Linker 提交写回，到返回是否接受。后台写回的耗时见 Offload 面板。 展示 avg、p50、p90 和 p99，单位 ms，包含异常退出的调用。",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "barWidthFactor": 0.6,
+            "drawStyle": "line",
+            "fillOpacity": 0,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "auto",
+            "spanNulls": 60000,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "unit": "ms",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 24,
+        "w": 12,
+        "h": 8
+      },
+      "id": 48,
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "displayMode": "table",
+          "maxHeight": "50%",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "sum by (${perWorker:raw}) (rate(ucm:linker_interface_offload_duration_ms_sum{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) / sum by (${perWorker:raw}) (rate(ucm:linker_interface_offload_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval]))",
+          "legendFormat": "avg {{worker_id}}",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.5, sum by (le, ${perWorker:raw}) (rate(ucm:linker_interface_offload_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])))",
+          "legendFormat": "p50 {{worker_id}}",
+          "range": true,
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.9, sum by (le, ${perWorker:raw}) (rate(ucm:linker_interface_offload_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])))",
+          "legendFormat": "p90 {{worker_id}}",
+          "range": true,
+          "refId": "C"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.99, sum by (le, ${perWorker:raw}) (rate(ucm:linker_interface_offload_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])))",
+          "legendFormat": "p99 {{worker_id}}",
+          "range": true,
+          "refId": "D"
+        }
+      ],
+      "title": "Linker method duration: offload",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "description": "Queue, preparation and enqueue-to-completion latency (ms) over the Grafana rate interval. Completion includes queue and preparation. In All mode, use Series visibility by statistic or series name.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "barWidthFactor": 0.6,
+            "drawStyle": "line",
+            "fillOpacity": 0,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "auto",
+            "spanNulls": 60000,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "unit": "ms",
+          "min": 0
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "^Queue"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "blue"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "^Preparation"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "orange"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "^Enqueue to Worker Completion"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "green"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 32,
+        "w": 12,
+        "h": 9
+      },
+      "id": 61,
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "displayMode": "table",
+          "maxHeight": "50%",
+          "placement": "bottom",
+          "showLegend": true,
+          "enableFacetedFilter": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "label_replace((sum by (${perWorker:raw}) (rate(ucm:linker_load_queue_duration_ms_sum{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) / (sum by (${perWorker:raw}) (rate(ucm:linker_load_queue_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) > 0)), \"statistic\", \"Avg\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${load_statistic}\", \"\", \"\"), \"statistic\", \"Avg\", \"selection\", \"^(Avg|All)$\")",
+          "legendFormat": "Queue (Avg) {{worker_id}}",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "label_replace((sum by (${perWorker:raw}) (rate(ucm:linker_load_prepare_duration_ms_sum{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) / (sum by (${perWorker:raw}) (rate(ucm:linker_load_prepare_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) > 0)), \"statistic\", \"Avg\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${load_statistic}\", \"\", \"\"), \"statistic\", \"Avg\", \"selection\", \"^(Avg|All)$\")",
+          "legendFormat": "Preparation (Avg) {{worker_id}}",
+          "range": true,
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "label_replace((sum by (${perWorker:raw}) (rate(ucm:linker_load_duration_ms_sum{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) / (sum by (${perWorker:raw}) (rate(ucm:linker_load_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) > 0)), \"statistic\", \"Avg\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${load_statistic}\", \"\", \"\"), \"statistic\", \"Avg\", \"selection\", \"^(Avg|All)$\")",
+          "legendFormat": "Enqueue to Worker Completion (Avg) {{worker_id}}",
+          "range": true,
+          "refId": "C"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "label_replace((histogram_quantile(0.5, sum by (le, ${perWorker:raw}) (rate(ucm:linker_load_queue_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval]))) and (sum by (${perWorker:raw}) (increase(ucm:linker_load_queue_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) > 0)), \"statistic\", \"P50\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${load_statistic}\", \"\", \"\"), \"statistic\", \"P50\", \"selection\", \"^(P50|All)$\")",
+          "legendFormat": "Queue (P50) {{worker_id}}",
+          "range": true,
+          "refId": "D"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "label_replace((histogram_quantile(0.5, sum by (le, ${perWorker:raw}) (rate(ucm:linker_load_prepare_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval]))) and (sum by (${perWorker:raw}) (increase(ucm:linker_load_prepare_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) > 0)), \"statistic\", \"P50\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${load_statistic}\", \"\", \"\"), \"statistic\", \"P50\", \"selection\", \"^(P50|All)$\")",
+          "legendFormat": "Preparation (P50) {{worker_id}}",
+          "range": true,
+          "refId": "E"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "label_replace((histogram_quantile(0.5, sum by (le, ${perWorker:raw}) (rate(ucm:linker_load_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval]))) and (sum by (${perWorker:raw}) (increase(ucm:linker_load_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) > 0)), \"statistic\", \"P50\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${load_statistic}\", \"\", \"\"), \"statistic\", \"P50\", \"selection\", \"^(P50|All)$\")",
+          "legendFormat": "Enqueue to Worker Completion (P50) {{worker_id}}",
+          "range": true,
+          "refId": "F"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "label_replace((histogram_quantile(0.9, sum by (le, ${perWorker:raw}) (rate(ucm:linker_load_queue_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval]))) and (sum by (${perWorker:raw}) (increase(ucm:linker_load_queue_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) > 0)), \"statistic\", \"P90\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${load_statistic}\", \"\", \"\"), \"statistic\", \"P90\", \"selection\", \"^(P90|All)$\")",
+          "legendFormat": "Queue (P90) {{worker_id}}",
+          "range": true,
+          "refId": "G"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "label_replace((histogram_quantile(0.9, sum by (le, ${perWorker:raw}) (rate(ucm:linker_load_prepare_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval]))) and (sum by (${perWorker:raw}) (increase(ucm:linker_load_prepare_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) > 0)), \"statistic\", \"P90\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${load_statistic}\", \"\", \"\"), \"statistic\", \"P90\", \"selection\", \"^(P90|All)$\")",
+          "legendFormat": "Preparation (P90) {{worker_id}}",
+          "range": true,
+          "refId": "H"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "label_replace((histogram_quantile(0.9, sum by (le, ${perWorker:raw}) (rate(ucm:linker_load_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval]))) and (sum by (${perWorker:raw}) (increase(ucm:linker_load_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) > 0)), \"statistic\", \"P90\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${load_statistic}\", \"\", \"\"), \"statistic\", \"P90\", \"selection\", \"^(P90|All)$\")",
+          "legendFormat": "Enqueue to Worker Completion (P90) {{worker_id}}",
+          "range": true,
+          "refId": "I"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "label_replace((histogram_quantile(0.99, sum by (le, ${perWorker:raw}) (rate(ucm:linker_load_queue_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval]))) and (sum by (${perWorker:raw}) (increase(ucm:linker_load_queue_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) > 0)), \"statistic\", \"P99\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${load_statistic}\", \"\", \"\"), \"statistic\", \"P99\", \"selection\", \"^(P99|All)$\")",
+          "legendFormat": "Queue (P99) {{worker_id}}",
+          "range": true,
+          "refId": "J"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "label_replace((histogram_quantile(0.99, sum by (le, ${perWorker:raw}) (rate(ucm:linker_load_prepare_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval]))) and (sum by (${perWorker:raw}) (increase(ucm:linker_load_prepare_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) > 0)), \"statistic\", \"P99\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${load_statistic}\", \"\", \"\"), \"statistic\", \"P99\", \"selection\", \"^(P99|All)$\")",
+          "legendFormat": "Preparation (P99) {{worker_id}}",
+          "range": true,
+          "refId": "K"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "label_replace((histogram_quantile(0.99, sum by (le, ${perWorker:raw}) (rate(ucm:linker_load_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval]))) and (sum by (${perWorker:raw}) (increase(ucm:linker_load_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) > 0)), \"statistic\", \"P99\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${load_statistic}\", \"\", \"\"), \"statistic\", \"P99\", \"selection\", \"^(P99|All)$\")",
+          "legendFormat": "Enqueue to Worker Completion (P99) {{worker_id}}",
+          "range": true,
+          "refId": "L"
+        }
+      ],
+      "title": "Load Worker Latency (${load_statistic})",
+      "type": "timeseries",
+      "links": [
+        {
+          "title": "Avg",
+          "url": "/d/ucm-sglang-linker/sglang-ucm-linker?${__url_time_range}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${model_name:queryparam}&${instance:queryparam}&${dp_rank:queryparam}&${pp_rank:queryparam}&${tp_rank:queryparam}&${perWorker:queryparam}&${offload_statistic:queryparam}&var-load_statistic=Avg",
+          "targetBlank": false
+        },
+        {
+          "title": "P50",
+          "url": "/d/ucm-sglang-linker/sglang-ucm-linker?${__url_time_range}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${model_name:queryparam}&${instance:queryparam}&${dp_rank:queryparam}&${pp_rank:queryparam}&${tp_rank:queryparam}&${perWorker:queryparam}&${offload_statistic:queryparam}&var-load_statistic=P50",
+          "targetBlank": false
+        },
+        {
+          "title": "P90",
+          "url": "/d/ucm-sglang-linker/sglang-ucm-linker?${__url_time_range}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${model_name:queryparam}&${instance:queryparam}&${dp_rank:queryparam}&${pp_rank:queryparam}&${tp_rank:queryparam}&${perWorker:queryparam}&${offload_statistic:queryparam}&var-load_statistic=P90",
+          "targetBlank": false
+        },
+        {
+          "title": "P99",
+          "url": "/d/ucm-sglang-linker/sglang-ucm-linker?${__url_time_range}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${model_name:queryparam}&${instance:queryparam}&${dp_rank:queryparam}&${pp_rank:queryparam}&${tp_rank:queryparam}&${perWorker:queryparam}&${offload_statistic:queryparam}&var-load_statistic=P99",
+          "targetBlank": false
+        },
+        {
+          "title": "All",
+          "url": "/d/ucm-sglang-linker/sglang-ucm-linker?${__url_time_range}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${model_name:queryparam}&${instance:queryparam}&${dp_rank:queryparam}&${pp_rank:queryparam}&${tp_rank:queryparam}&${perWorker:queryparam}&${offload_statistic:queryparam}&var-load_statistic=All",
+          "targetBlank": false
+        }
+      ]
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "description": "Queue, preparation and enqueue-to-completion latency (ms) over the Grafana rate interval. Completion includes queue and preparation. In All mode, use Series visibility by statistic or series name.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "barWidthFactor": 0.6,
+            "drawStyle": "line",
+            "fillOpacity": 0,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "auto",
+            "spanNulls": 60000,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "unit": "ms",
+          "min": 0
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "^Queue"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "blue"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "^Preparation"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "orange"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "^Enqueue to Worker Completion"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "green"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 32,
+        "w": 12,
+        "h": 9
+      },
+      "id": 62,
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "displayMode": "table",
+          "maxHeight": "50%",
+          "placement": "bottom",
+          "showLegend": true,
+          "enableFacetedFilter": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "label_replace((sum by (${perWorker:raw}) (rate(ucm:linker_offload_queue_duration_ms_sum{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) / (sum by (${perWorker:raw}) (rate(ucm:linker_offload_queue_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) > 0)), \"statistic\", \"Avg\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${offload_statistic}\", \"\", \"\"), \"statistic\", \"Avg\", \"selection\", \"^(Avg|All)$\")",
+          "legendFormat": "Queue (Avg) {{worker_id}}",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "label_replace((sum by (${perWorker:raw}) (rate(ucm:linker_offload_prepare_duration_ms_sum{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) / (sum by (${perWorker:raw}) (rate(ucm:linker_offload_prepare_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) > 0)), \"statistic\", \"Avg\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${offload_statistic}\", \"\", \"\"), \"statistic\", \"Avg\", \"selection\", \"^(Avg|All)$\")",
+          "legendFormat": "Preparation (Avg) {{worker_id}}",
+          "range": true,
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "label_replace((sum by (${perWorker:raw}) (rate(ucm:linker_offload_duration_ms_sum{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) / (sum by (${perWorker:raw}) (rate(ucm:linker_offload_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) > 0)), \"statistic\", \"Avg\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${offload_statistic}\", \"\", \"\"), \"statistic\", \"Avg\", \"selection\", \"^(Avg|All)$\")",
+          "legendFormat": "Enqueue to Worker Completion (Avg) {{worker_id}}",
+          "range": true,
+          "refId": "C"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "label_replace((histogram_quantile(0.5, sum by (le, ${perWorker:raw}) (rate(ucm:linker_offload_queue_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval]))) and (sum by (${perWorker:raw}) (increase(ucm:linker_offload_queue_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) > 0)), \"statistic\", \"P50\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${offload_statistic}\", \"\", \"\"), \"statistic\", \"P50\", \"selection\", \"^(P50|All)$\")",
+          "legendFormat": "Queue (P50) {{worker_id}}",
+          "range": true,
+          "refId": "D"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "label_replace((histogram_quantile(0.5, sum by (le, ${perWorker:raw}) (rate(ucm:linker_offload_prepare_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval]))) and (sum by (${perWorker:raw}) (increase(ucm:linker_offload_prepare_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) > 0)), \"statistic\", \"P50\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${offload_statistic}\", \"\", \"\"), \"statistic\", \"P50\", \"selection\", \"^(P50|All)$\")",
+          "legendFormat": "Preparation (P50) {{worker_id}}",
+          "range": true,
+          "refId": "E"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "label_replace((histogram_quantile(0.5, sum by (le, ${perWorker:raw}) (rate(ucm:linker_offload_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval]))) and (sum by (${perWorker:raw}) (increase(ucm:linker_offload_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) > 0)), \"statistic\", \"P50\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${offload_statistic}\", \"\", \"\"), \"statistic\", \"P50\", \"selection\", \"^(P50|All)$\")",
+          "legendFormat": "Enqueue to Worker Completion (P50) {{worker_id}}",
+          "range": true,
+          "refId": "F"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "label_replace((histogram_quantile(0.9, sum by (le, ${perWorker:raw}) (rate(ucm:linker_offload_queue_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval]))) and (sum by (${perWorker:raw}) (increase(ucm:linker_offload_queue_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) > 0)), \"statistic\", \"P90\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${offload_statistic}\", \"\", \"\"), \"statistic\", \"P90\", \"selection\", \"^(P90|All)$\")",
+          "legendFormat": "Queue (P90) {{worker_id}}",
+          "range": true,
+          "refId": "G"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "label_replace((histogram_quantile(0.9, sum by (le, ${perWorker:raw}) (rate(ucm:linker_offload_prepare_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval]))) and (sum by (${perWorker:raw}) (increase(ucm:linker_offload_prepare_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) > 0)), \"statistic\", \"P90\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${offload_statistic}\", \"\", \"\"), \"statistic\", \"P90\", \"selection\", \"^(P90|All)$\")",
+          "legendFormat": "Preparation (P90) {{worker_id}}",
+          "range": true,
+          "refId": "H"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "label_replace((histogram_quantile(0.9, sum by (le, ${perWorker:raw}) (rate(ucm:linker_offload_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval]))) and (sum by (${perWorker:raw}) (increase(ucm:linker_offload_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) > 0)), \"statistic\", \"P90\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${offload_statistic}\", \"\", \"\"), \"statistic\", \"P90\", \"selection\", \"^(P90|All)$\")",
+          "legendFormat": "Enqueue to Worker Completion (P90) {{worker_id}}",
+          "range": true,
+          "refId": "I"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "label_replace((histogram_quantile(0.99, sum by (le, ${perWorker:raw}) (rate(ucm:linker_offload_queue_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval]))) and (sum by (${perWorker:raw}) (increase(ucm:linker_offload_queue_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) > 0)), \"statistic\", \"P99\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${offload_statistic}\", \"\", \"\"), \"statistic\", \"P99\", \"selection\", \"^(P99|All)$\")",
+          "legendFormat": "Queue (P99) {{worker_id}}",
+          "range": true,
+          "refId": "J"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "label_replace((histogram_quantile(0.99, sum by (le, ${perWorker:raw}) (rate(ucm:linker_offload_prepare_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval]))) and (sum by (${perWorker:raw}) (increase(ucm:linker_offload_prepare_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) > 0)), \"statistic\", \"P99\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${offload_statistic}\", \"\", \"\"), \"statistic\", \"P99\", \"selection\", \"^(P99|All)$\")",
+          "legendFormat": "Preparation (P99) {{worker_id}}",
+          "range": true,
+          "refId": "K"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "label_replace((histogram_quantile(0.99, sum by (le, ${perWorker:raw}) (rate(ucm:linker_offload_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval]))) and (sum by (${perWorker:raw}) (increase(ucm:linker_offload_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) > 0)), \"statistic\", \"P99\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${offload_statistic}\", \"\", \"\"), \"statistic\", \"P99\", \"selection\", \"^(P99|All)$\")",
+          "legendFormat": "Enqueue to Worker Completion (P99) {{worker_id}}",
+          "range": true,
+          "refId": "L"
+        }
+      ],
+      "title": "Offload Worker Latency (${offload_statistic})",
+      "type": "timeseries",
+      "links": [
+        {
+          "title": "Avg",
+          "url": "/d/ucm-sglang-linker/sglang-ucm-linker?${__url_time_range}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${model_name:queryparam}&${instance:queryparam}&${dp_rank:queryparam}&${pp_rank:queryparam}&${tp_rank:queryparam}&${perWorker:queryparam}&${load_statistic:queryparam}&var-offload_statistic=Avg",
+          "targetBlank": false
+        },
+        {
+          "title": "P50",
+          "url": "/d/ucm-sglang-linker/sglang-ucm-linker?${__url_time_range}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${model_name:queryparam}&${instance:queryparam}&${dp_rank:queryparam}&${pp_rank:queryparam}&${tp_rank:queryparam}&${perWorker:queryparam}&${load_statistic:queryparam}&var-offload_statistic=P50",
+          "targetBlank": false
+        },
+        {
+          "title": "P90",
+          "url": "/d/ucm-sglang-linker/sglang-ucm-linker?${__url_time_range}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${model_name:queryparam}&${instance:queryparam}&${dp_rank:queryparam}&${pp_rank:queryparam}&${tp_rank:queryparam}&${perWorker:queryparam}&${load_statistic:queryparam}&var-offload_statistic=P90",
+          "targetBlank": false
+        },
+        {
+          "title": "P99",
+          "url": "/d/ucm-sglang-linker/sglang-ucm-linker?${__url_time_range}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${model_name:queryparam}&${instance:queryparam}&${dp_rank:queryparam}&${pp_rank:queryparam}&${tp_rank:queryparam}&${perWorker:queryparam}&${load_statistic:queryparam}&var-offload_statistic=P99",
+          "targetBlank": false
+        },
+        {
+          "title": "All",
+          "url": "/d/ucm-sglang-linker/sglang-ucm-linker?${__url_time_range}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${model_name:queryparam}&${instance:queryparam}&${dp_rank:queryparam}&${pp_rank:queryparam}&${tp_rank:queryparam}&${perWorker:queryparam}&${load_statistic:queryparam}&var-offload_statistic=All",
+          "targetBlank": false
+        }
+      ]
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "description": "SGLang 原生指标。按 batch 统计 forward 等待尚未就绪的 KV 层所花的累计时间。 展示动态窗口（$__rate_interval）内的平均值和 P95（秒），按模型和实例统计。",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "barWidthFactor": 0.6,
+            "drawStyle": "line",
+            "fillOpacity": 0,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "auto",
+            "spanNulls": 60000,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "unit": "s",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 41,
+        "w": 12,
+        "h": 8
+      },
+      "id": 63,
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "displayMode": "table",
+          "maxHeight": "50%",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "sum by (instance) (rate(sglang:linker_forward_wait_seconds_sum{job=~\"$job\",instance=~\"$instance\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) / (sum by (instance) (rate(sglang:linker_forward_wait_seconds_count{job=~\"$job\",instance=~\"$instance\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) > 0)",
+          "legendFormat": "Avg {{instance}}",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.95, sum by (le, instance) (rate(sglang:linker_forward_wait_seconds_bucket{job=~\"$job\",instance=~\"$instance\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval]))) and on (instance) (sum by (instance) (rate(sglang:linker_forward_wait_seconds_count{job=~\"$job\",instance=~\"$instance\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) > 0)",
+          "legendFormat": "P95 {{instance}}",
+          "range": true,
+          "refId": "B"
+        }
+      ],
+      "title": "SGLang Forward Wait",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "description": "SGLang 原生指标。从写回入队计到 SGLang 缓存侧消费完成结果。 展示动态窗口（$__rate_interval）内的平均值和 P95（秒），按模型和实例统计。",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "barWidthFactor": 0.6,
+            "drawStyle": "line",
+            "fillOpacity": 0,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "auto",
+            "spanNulls": 60000,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "unit": "s",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 41,
+        "w": 12,
+        "h": 8
+      },
+      "id": 64,
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "displayMode": "table",
+          "maxHeight": "50%",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "sum by (instance) (rate(sglang:linker_offload_duration_seconds_sum{job=~\"$job\",instance=~\"$instance\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) / (sum by (instance) (rate(sglang:linker_offload_duration_seconds_count{job=~\"$job\",instance=~\"$instance\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) > 0)",
+          "legendFormat": "Avg {{instance}}",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.95, sum by (le, instance) (rate(sglang:linker_offload_duration_seconds_bucket{job=~\"$job\",instance=~\"$instance\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval]))) and on (instance) (sum by (instance) (rate(sglang:linker_offload_duration_seconds_count{job=~\"$job\",instance=~\"$instance\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) > 0)",
+          "legendFormat": "P95 {{instance}}",
+          "range": true,
+          "refId": "B"
+        }
+      ],
+      "title": "SGLang Offload Completion Latency",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "description": "Time per batch spent after forward waiting for layer-wise KV loads to stop writing device memory. Avg and P95 use Grafana's dynamic window ($__rate_interval).",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "barWidthFactor": 0.6,
+            "drawStyle": "line",
+            "fillOpacity": 0,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "auto",
+            "spanNulls": 60000,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "unit": "s",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 49,
+        "w": 12,
+        "h": 8
+      },
+      "id": 65,
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "displayMode": "table",
+          "maxHeight": "50%",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "sum by (instance) (rate(sglang:linker_finish_wait_seconds_sum{job=~\"$job\",instance=~\"$instance\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) / (sum by (instance) (rate(sglang:linker_finish_wait_seconds_count{job=~\"$job\",instance=~\"$instance\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) > 0)",
+          "legendFormat": "Avg {{instance}}",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.95, sum by (le, instance) (rate(sglang:linker_finish_wait_seconds_bucket{job=~\"$job\",instance=~\"$instance\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval]))) and on (instance) (sum by (instance) (rate(sglang:linker_finish_wait_seconds_count{job=~\"$job\",instance=~\"$instance\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) > 0)",
+          "legendFormat": "P95 {{instance}}",
+          "range": true,
+          "refId": "B"
+        }
+      ],
+      "title": "SGLang Post-forward Load Wait",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "description": "Maximum current number of queued, unfinished external-store writes across the exported series for each model and instance.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "barWidthFactor": 0.6,
+            "drawStyle": "line",
+            "fillOpacity": 0,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "auto",
+            "spanNulls": 60000,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "unit": "short",
+          "min": 0,
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 49,
+        "w": 12,
+        "h": 8
+      },
+      "id": 66,
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "displayMode": "table",
+          "maxHeight": "50%",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "max by (instance) (sglang:linker_offloads_in_flight{job=~\"$job\",instance=~\"$instance\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"})",
+          "legendFormat": "Offloads in Flight {{instance}}",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "SGLang Offloads in Flight",
+      "type": "timeseries"
+    },
+    {
+      "id": 60,
+      "type": "row",
+      "title": "Failures",
+      "collapsed": false,
+      "panels": [],
+      "gridPos": {
+        "x": 0,
+        "y": 57,
+        "w": 24,
+        "h": 1
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "cellOptions": {
+              "type": "auto"
+            },
+            "inspect": false
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 0,
+        "y": 58
+      },
+      "id": 22,
+      "options": {
+        "cellHeight": "sm",
+        "footer": {
+          "countRows": false,
+          "enablePagination": false,
+          "fields": "",
+          "reducer": [
+            "sum"
+          ],
+          "show": false
+        },
+        "showHeader": true
+      },
+      "pluginVersion": null,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "sort_desc(label_replace(sum by (__name__) (increase({__name__=~\"ucm:linker_(lookup_errors_total|load_errors_total|prefetch_errors_total|offload_errors_total|adapter_load_submit_errors_total|load_check_errors_total|adapter_load_wait_errors_total|adapter_dump_submit_errors_total|dump_check_errors_total|adapter_dump_wait_errors_total)\",job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__range])), \"failure_type\", \"$1\", \"__name__\", \"ucm:(.*)\"))",
+          "legendFormat": "{{failure_type}}",
+          "range": false,
+          "refId": "A",
+          "instant": true,
+          "format": "table"
+        }
+      ],
+      "title": "Failure Counts by Type",
+      "transformations": [
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true,
+              "__name__": true
+            },
+            "indexByName": {},
+            "renameByName": {
+              "Value": "Count",
+              "failure_type": "Failure Type"
+            }
+          }
+        }
+      ],
+      "type": "table",
+      "description": "Counts of Linker operation and Store stage error events by type over the selected time range."
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            }
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 12,
+        "y": 58
+      },
+      "id": 23,
+      "options": {
+        "displayLabels": [
+          "name",
+          "percent",
+          "value"
+        ],
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "showLegend": true,
+          "values": [
+            "value",
+            "percent"
+          ]
+        },
+        "pieType": "pie",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "tooltip": {
+          "mode": "single",
+          "sort": "desc"
+        }
+      },
+      "pluginVersion": null,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "sort_desc(label_replace(sum by (__name__) (increase({__name__=~\"ucm:linker_(lookup_errors_total|load_errors_total|prefetch_errors_total|offload_errors_total|adapter_load_submit_errors_total|load_check_errors_total|adapter_load_wait_errors_total|adapter_dump_submit_errors_total|dump_check_errors_total|adapter_dump_wait_errors_total)\",job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__range])), \"failure_type\", \"$1\", \"__name__\", \"ucm:(.*)\"))",
+          "legendFormat": "{{failure_type}}",
+          "range": false,
+          "refId": "A",
+          "instant": true
+        }
+      ],
+      "title": "Failure Ratio by Type",
+      "type": "piechart",
+      "description": "Share of all recorded Linker operation and Store stage error events over the selected time range."
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "barWidthFactor": 0.6,
+            "drawStyle": "line",
+            "fillOpacity": 0,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "auto",
+            "spanNulls": 60000,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 67
+      },
+      "id": 24,
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "displayMode": "table",
+          "maxHeight": "50%",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "single",
+          "sort": "none"
+        }
+      },
+      "pluginVersion": null,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "sum(increase({__name__=~\"ucm:linker_(lookup_errors_total|load_errors_total|prefetch_errors_total|offload_errors_total|adapter_load_submit_errors_total|load_check_errors_total|adapter_load_wait_errors_total|adapter_dump_submit_errors_total|dump_check_errors_total|adapter_dump_wait_errors_total)\",job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) or vector(0)",
+          "legendFormat": "error events",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "Failure Events Over Time",
+      "type": "timeseries",
+      "description": "Recorded error events per Grafana rate interval. One failure can emit both a Linker operation error and a Store stage error."
+    }
+  ]
+}
