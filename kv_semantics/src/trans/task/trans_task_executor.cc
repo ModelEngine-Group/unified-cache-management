@@ -401,7 +401,10 @@ bool TransportTaskExecutor::Poll(const TransportTaskPtr& task)
     {
         std::lock_guard<std::mutex> lock(task->mutex);
         if (task->state.load(std::memory_order_acquire) != TransportTaskState::INFLIGHT) {
-            return false;
+            // 非 INFLIGHT（COMPLETED / PENDING）：已终结的任务返回 Done()
+            // 使 CompletionLoop 触发 NotifyCompletion；否则 retry/cancel 路径
+            // 完成的任务永远无法通知客户端（表现为 wait_timeout 挂死）。
+            return task->Done();
         }
         if (task->subBatchContexts->empty()) { return false; }
 

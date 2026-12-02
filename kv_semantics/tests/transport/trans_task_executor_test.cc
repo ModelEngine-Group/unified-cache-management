@@ -776,4 +776,54 @@ TEST_F(TransportTaskExecutorRetryTest, InsufficientRemainingTimeSkipsRetry)
     EXPECT_EQ(secondChannel->GetErrorCount(), secondErrorCountBefore);
 }
 
+// ─── Poll 非 INFLIGHT 返回值：外部完成的任务必须返回 Done ───
+
+// Regression：Poll 对非 INFLIGHT（COMPLETED）任务返回 false 导致 CompletionLoop
+// 不触发 NotifyCompletion，客户端挂死到 wait_timeout（5 秒）。
+// 修复：return task->Done() 替代 return false。
+TEST_F(TransportTaskExecutorRetryTest, PollReturnsTrueForCompletedTask)
+{
+    SetupEnvironment(1, 1, 0, 0);
+    auto task = MakeInFlightTask();
+    ASSERT_NE(task, nullptr);
+
+    // 模拟外部完成（ExecuteRetry 的 CompleteFailedSubBatch 路径）：
+    // 任务状态直接变为 COMPLETED，不经过 Poll 内部终态。
+    task->state.store(TransportTaskState::COMPLETED, std::memory_order_release);
+
+    // Poll 必须返回 true（Done），使 CompletionLoop 触发 NotifyCompletion。
+    EXPECT_TRUE(executor_->Poll(task));
+}
+
+// 对照：PENDING（未提交）任务 Poll 返回 false（Done 为 false）。
+TEST_F(TransportTaskExecutorRetryTest, PollReturnsFalseForPendingTask)
+{
+    SetupEnvironment(1, 1, 0, 0);
+    auto task = std::make_shared<TransportTask>();
+    task->state.store(TransportTaskState::PENDING, std::memory_order_release);
+
+    EXPECT_FALSE(executor_->Poll(task));
+}
+
+// 端到端回归：LINK_FAILURE 耗尽预算 → Poll 终态 → 再次 Poll 应返回 true。
+// 模拟 CompletionLoop 在 ExecuteRetry 完成任务后的下一轮迭代。
+TEST_F(TransportTaskExecutorRetryTest, PollReturnsTrueAfterRetryExhaustion)
+{
+    SetupEnvironment(1, 1, 0, 0);  // failoverRetryCount=0：首次失败即耗尽
+    auto task = MakeInFlightTask();
+    ASSERT_NE(task, nullptr);
+
+    WriteCqe((*task->subBatchContexts)[0], 0x280);  // CQE_WRITE_FAULT
+    bool done = executor_->Poll(task);
+
+    // 首次 Poll：内部终态路径（任务刚完成，done=true）。
+    EXPECT_TRUE(done);
+    EXPECT_TRUE(task->Done());
+    EXPECT_EQ((*task->subBatchContexts)[0].state, TransportSubBatchState::COMPLETED);
+
+    // 再次 Poll：非 INFLIGHT 路径（模拟 CompletionLoop 下一轮迭代）。
+    // 修复前返回 false（bug）；修复后返回 Done()=true。
+    EXPECT_TRUE(executor_->Poll(task));
+}
+
 }  // namespace kv::test
