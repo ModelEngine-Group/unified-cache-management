@@ -303,18 +303,15 @@ std::uint64_t HistogramCount(const UC::Metrics::HistogramStat& histogram)
                            std::uint64_t{0});
 }
 
-TEST(UCCache2ConfigTest, ReadsFallbackNumaWorkerGeometry)
+TEST(UCCache2ConfigTest, ReadsFallbackNumaRank)
 {
     UC::Detail::Dictionary dict;
     dict.SetNumber("cache_fallback_numa_rank", 11);
-    dict.SetNumber("cache_fallback_numa_rank_count", 16);
 
     const auto config = UC::Cache2::Config::From(dict);
 
     ASSERT_TRUE(config.fallbackNumaRank.has_value());
     EXPECT_EQ(*config.fallbackNumaRank, 11);
-    ASSERT_TRUE(config.fallbackNumaRankCount.has_value());
-    EXPECT_EQ(*config.fallbackNumaRankCount, 16);
 }
 
 class UCCache2LoadQueueTest : public testing::Test {

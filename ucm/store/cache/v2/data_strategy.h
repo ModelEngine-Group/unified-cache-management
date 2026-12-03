@@ -54,9 +54,8 @@ struct DataOptions {
     size_t slotsPerRank{0};
     size_t setupTimeoutMs{600000};                 /* whole-Setup budget; 0 means no wait */
     bool requireHostDeviceAddress{false};          /* derived from the copy mode, not a switch */
-    std::optional<int32_t> deviceNumaNode{};       /* device-layer probe; empty when unknown */
-    std::optional<size_t> fallbackNumaRank{};      /* worker index for rank slicing */
-    std::optional<size_t> fallbackNumaRankCount{}; /* worker count for rank slicing */
+    std::optional<int32_t> deviceNumaNode{};  /* device-layer probe; empty when unknown */
+    std::optional<size_t> fallbackNumaRank{}; /* worker/device index for round-robin fallback */
 };
 
 class DataStrategy {
@@ -188,9 +187,7 @@ public:
         backendOptions.rankBytes = slotSize * nSlotsPerRank;
         backendOptions.requireHostDeviceAddress = options.requireHostDeviceAddress;
         backendOptions.deadline = deadline;
-        const size_t numaRankCount = options.fallbackNumaRankCount.value_or(nRanks);
-        auto placement =
-            Numa::Resolve(options.deviceNumaNode, options.fallbackNumaRank, numaRankCount);
+        auto placement = Numa::Resolve(options.deviceNumaNode, options.fallbackNumaRank);
         if (!placement) {
             UC_ERROR("cache2 numa placement failed: owner={} device={} status={}", myRank,
                      options.deviceId, placement.Error());

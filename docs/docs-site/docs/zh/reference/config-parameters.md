@@ -60,7 +60,7 @@ enable_metrics: true
 
 仅适用于包含 Cache 的流水线。Cache2 按 Cache 域规划容量，并在域内本机 worker 间分摊。
 
-Cache2 优先选择 worker 可用的设备亲和 NUMA 节点。单机 vLLM 部署有本地 DP 编号时，如果设备亲和节点未知或不可用，每个 DP 组各自对可用 NUMA 节点做 rank-slice。
+Cache2 优先选择 worker 可用的设备亲和 NUMA 节点。如果设备亲和节点未知或不可用，Cache2 按设备编号对 worker 可用的 NUMA 节点做轮询（round-robin）打散分配。
 
 | 配置项 | 是否必填 | 取值类型 | 取值范围 | 配置说明 |
 | --- | --- | --- | --- | --- |

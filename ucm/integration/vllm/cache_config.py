@@ -71,80 +71,43 @@ def cache_rank_count(parallel: Any) -> int:
     return count
 
 
-def _fallback_numa_geometry(parallel: Any, local_rank: int) -> tuple[int, int]:
-    local_dp_rank = getattr(parallel, "data_parallel_rank_local", None)
-    local_dp_size = int(getattr(parallel, "data_parallel_size_local", 0))
-    if local_dp_rank is not None and local_dp_size > 0:
-        local_dp_rank = int(local_dp_rank)
-        if not 0 <= local_dp_rank < local_dp_size:
-            raise ValueError(
-                f"Invalid local DP rank for NUMA fallback: local_dp_rank={local_dp_rank}, "
-                f"local_dp_size={local_dp_size}."
-            )
-        local_workers = cache_rank_count(parallel)
-        dp_offset = local_dp_rank * local_workers
-        if getattr(parallel, "distributed_executor_backend", None) == "mp":
-            # The executor rank is assigned before device binding adds a DP offset.
-            local_rank = parallel.rank - parallel.node_rank_within_dp * local_workers
-        elif dp_offset <= local_rank < dp_offset + local_workers:
-            local_rank -= dp_offset
-        if not 0 <= local_rank < local_workers:
-            raise ValueError(
-                f"Invalid worker local rank for NUMA fallback: local_rank={local_rank}, "
-                f"local_dp_rank={local_dp_rank}, workers_per_dp={local_workers}."
-            )
-        if getattr(parallel, "nnodes", 1) == 1:
-            return local_rank, local_workers
-        rank = dp_offset + local_rank
-        count = local_dp_size * local_workers
-    elif (
-        getattr(parallel, "data_parallel_size", None) == 1
-        and getattr(parallel, "local_world_size", parallel.world_size)
-        < parallel.world_size
-    ):
-        # Each host slices its own NUMA nodes when a single DP group spans hosts.
-        rank = local_rank
-        count = cache_rank_count(parallel)
-    else:
-        model_size = (
-            parallel.pipeline_parallel_size
-            * parallel.tensor_parallel_size
-            * getattr(parallel, "prefill_context_parallel_size", 1)
-        )
-        if model_size <= 0:
-            raise ValueError(
-                f"Invalid fallback NUMA model parallel size: {model_size}."
-            )
-        rank = (
-            int(parallel.data_parallel_index) * model_size + parallel.rank % model_size
-        )
-        count = int(parallel.world_size)
-    if not 0 <= rank < count:
-        raise ValueError(
-            f"Invalid fallback NUMA worker geometry: rank={rank}, count={count}."
-        )
-    return rank, count
+def _fallback_numa_rank(device_id: int) -> int:
+    """Resolve the device index used for round-robin NUMA fallback.
+
+    Prefer the physical device ID when the platform exposes it so fallback
+    placement spreads across all usable NUMA nodes even when an external
+    launcher or Ray isolates visible devices per process, without depending on
+    vLLM's DP/TP/PP/PCP metadata.
+    """
+    rank = int(device_id)
+    try:
+        from vllm.platforms import current_platform
+
+        physical_id = current_platform.visible_device_id_to_physical_device_id(rank)
+        if physical_id is not None:
+            rank = int(physical_id)
+    except Exception:
+        pass
+    if rank < 0:
+        raise ValueError(f"Invalid fallback NUMA device id: {rank}.")
+    return rank
 
 
 def configure_cache_numa(
-    config: dict[str, Any], device: Any, device_id: int, parallel: Any, local_rank: int
+    config: dict[str, Any], device: Any, device_id: int
 ) -> None:
-    """Pass device affinity and the geometry needed if that node is unavailable."""
+    """Pass device affinity and the device index used if that node is unavailable."""
     node = device.get_numa_node(device_id)
     if node is not None:
         config["cache_detected_numa_node"] = node
     try:
-        rank, count = _fallback_numa_geometry(parallel, local_rank)
-    except (AttributeError, TypeError, ValueError) as error:
-        # Without worker hints, CacheStore can rank-slice within its own domain.
+        rank = _fallback_numa_rank(device_id)
+    except (TypeError, ValueError) as error:
         config.pop("cache_fallback_numa_rank", None)
-        config.pop("cache_fallback_numa_rank_count", None)
         logger.warning(
-            "NUMA worker geometry unavailable for device %s, "
-            "using Cache-domain rank when needed: %s",
+            "NUMA fallback device index unavailable for device %s: %s",
             device_id,
             error,
         )
         return
     config["cache_fallback_numa_rank"] = rank
-    config["cache_fallback_numa_rank_count"] = count

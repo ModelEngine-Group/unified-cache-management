@@ -169,14 +169,13 @@ public:
         /* Derived from the transfer mode: only a path that puts the host
          * segment into a device descriptor needs its device-visible alias. */
         dataOptions.requireHostDeviceAddress = cfg.sdmaDirect;
-        // Older standalone callers know only their local Cache domain.
-        dataOptions.fallbackNumaRank = static_cast<size_t>(cfg.fallbackNumaRank.value_or(myRank_));
+        // Standalone callers that omit fallbackNumaRank fall back to deviceId,
+        // spreading round-robin across usable NUMA nodes.
+        dataOptions.fallbackNumaRank =
+            static_cast<size_t>(cfg.fallbackNumaRank.value_or(cfg.deviceId));
         if (!cfg.detectedNumaNode.has_value() && !cfg.fallbackNumaRank.has_value()) {
-            UC_WARN("cache2 NUMA hints absent; using cache-domain rank={} ranks={}", myRank_,
-                    rankCount_);
-        }
-        if (cfg.fallbackNumaRankCount.has_value()) {
-            dataOptions.fallbackNumaRankCount = static_cast<size_t>(*cfg.fallbackNumaRankCount);
+            UC_WARN("cache2 NUMA hints absent; using device_id={} for round-robin placement",
+                    cfg.deviceId);
         }
         return data_.Setup(layout, dataOptions);
     }

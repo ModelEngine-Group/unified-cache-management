@@ -32,7 +32,7 @@ protected:
             if (errno == EPERM) { GTEST_SKIP() << "NUMA policy syscalls are restricted"; }
             FAIL() << "get_mempolicy failed: errno=" << errno;
         }
-        auto plan = Resolve(std::nullopt, 0, 1);
+        auto plan = Resolve(std::nullopt, 0);
         ASSERT_TRUE(plan) << plan.Error().ToString();
         plan_ = plan.Value();
     }
@@ -123,89 +123,66 @@ TEST_F(ThreadPolicyTest, PreferredMemfdPolicyLeavesThreadPolicyUnchanged)
     ExpectPolicy(originalMode_, originalMask_);
 }
 
-TEST(NumaPolicyTest, UsesRankSliceWhenAffinityIsUnavailable)
+TEST(NumaPolicyTest, UsesRoundRobinWhenAffinityIsUnavailable)
 {
-    auto slice = Resolve(std::nullopt, 0, 1);
-    ASSERT_TRUE(slice) << slice.Error().ToString();
-    auto affinity = Resolve(slice.Value().node, 0, 1);
+    auto roundRobin = Resolve(std::nullopt, 0);
+    ASSERT_TRUE(roundRobin) << roundRobin.Error().ToString();
+    auto affinity = Resolve(roundRobin.Value().node, 0);
     ASSERT_TRUE(affinity) << affinity.Error().ToString();
     EXPECT_EQ(Placement::Affinity, affinity.Value().placement);
-    EXPECT_EQ(slice.Value().node, affinity.Value().node);
+    EXPECT_EQ(roundRobin.Value().node, affinity.Value().node);
 
     constexpr int32_t unavailable = std::numeric_limits<int32_t>::max();
-    auto fallback = Resolve(unavailable, 0, 1);
+    auto fallback = Resolve(unavailable, 0);
     ASSERT_TRUE(fallback) << fallback.Error().ToString();
-    EXPECT_EQ(Placement::RankSlice, fallback.Value().placement);
-    EXPECT_EQ(slice.Value().node, fallback.Value().node);
-    EXPECT_FALSE(Resolve(unavailable, std::nullopt, 1));
-    EXPECT_FALSE(Resolve(-1, 0, 1));
+    EXPECT_EQ(Placement::RoundRobin, fallback.Value().placement);
+    EXPECT_EQ(roundRobin.Value().node, fallback.Value().node);
+    EXPECT_FALSE(Resolve(unavailable, std::nullopt));
+    EXPECT_FALSE(Resolve(-1, 0));
 }
 
-TEST(NumaPolicyTest, SlicesSixteenRanksAcrossEightNodes)
+TEST(NumaPolicyTest, SpreadsSixteenDevicesRoundRobinAcrossFourAndEightNodes)
 {
-    const std::vector<size_t> expected{0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7};
-    for (size_t rank = 0; rank < expected.size(); ++rank) {
-        auto index = RankSliceIndex(rank, 16, 8);
-        ASSERT_TRUE(index) << index.Error().ToString();
-        EXPECT_EQ(expected[rank], index.Value()) << "rank=" << rank;
+    for (size_t rank = 0; rank < 16; ++rank) {
+        auto index4 = RoundRobinIndex(rank, 4);
+        ASSERT_TRUE(index4) << index4.Error().ToString();
+        EXPECT_EQ(rank % 4, index4.Value()) << "rank=" << rank;
+
+        auto index8 = RoundRobinIndex(rank, 8);
+        ASSERT_TRUE(index8) << index8.Error().ToString();
+        EXPECT_EQ(rank % 8, index8.Value()) << "rank=" << rank;
     }
 }
 
-TEST(NumaPolicyTest, MapsDp2Tp8WhenPlacementCountCoversAllLocalWorkers)
+TEST(NumaPolicyTest, SpreadsDp8Tp2AcrossAllNodesWithoutRankCount)
 {
-    constexpr size_t dpSize = 2;
-    constexpr size_t tpSize = 8;
-    constexpr size_t nodeCount = 8;
-    constexpr size_t localWorkerCount = dpSize * tpSize;
+    constexpr size_t dpSize = 8;
+    constexpr size_t tpSize = 2;
+    constexpr size_t nodeCount = 4;
+    std::vector<size_t> nodeLoads(nodeCount, 0);
 
     for (size_t dpRank = 0; dpRank < dpSize; ++dpRank) {
+        size_t firstNode = nodeCount;
         for (size_t tpRank = 0; tpRank < tpSize; ++tpRank) {
-            const size_t fallbackRank = dpRank * tpSize + tpRank;
-            const size_t expectedNode = dpRank * (nodeCount / dpSize) + tpRank / 2;
-            auto index = RankSliceIndex(fallbackRank, localWorkerCount, nodeCount);
+            const size_t deviceId = dpRank * tpSize + tpRank;
+            auto index = RoundRobinIndex(deviceId, nodeCount);
             ASSERT_TRUE(index) << "dp=" << dpRank << " tp=" << tpRank << " "
                                << index.Error().ToString();
-            EXPECT_EQ(expectedNode, index.Value()) << "dp=" << dpRank << " tp=" << tpRank;
+            if (tpRank == 0) {
+                firstNode = index.Value();
+            } else {
+                EXPECT_NE(firstNode, index.Value()) << "dp=" << dpRank;
+            }
+            ++nodeLoads[index.Value()];
         }
     }
+    EXPECT_EQ(nodeLoads, (std::vector<size_t>{4, 4, 4, 4}));
 }
 
-TEST(NumaPolicyTest, SeparateTp8DomainsCannotUseGlobalDpFallbackRank)
+TEST(NumaPolicyTest, RejectsZeroNodeCount)
 {
-    constexpr size_t tpSize = 8;
-    constexpr size_t nodeCount = 8;
-
-    /* DP0's global fallback ranks happen to fit an eight-rank Cache domain,
-     * but they spread one worker per node rather than two workers per node. */
-    for (size_t tpRank = 0; tpRank < tpSize; ++tpRank) {
-        auto index = RankSliceIndex(tpRank, tpSize, nodeCount);
-        ASSERT_TRUE(index) << index.Error().ToString();
-        EXPECT_EQ(tpRank, index.Value()) << "tp=" << tpRank;
-    }
-
-    /* DP1 carries machine-global fallback ranks 8..15.  Those ranks are out
-     * of range when the Cache domain itself advertises only eight ranks. */
-    for (size_t tpRank = 0; tpRank < tpSize; ++tpRank) {
-        const size_t fallbackRank = tpSize + tpRank;
-        EXPECT_FALSE(RankSliceIndex(fallbackRank, tpSize, nodeCount)) << "tp=" << tpRank;
-    }
-}
-
-TEST(NumaPolicyTest, DistributesUnevenRankCountContiguously)
-{
-    const std::vector<size_t> expected{0, 0, 0, 0, 1, 1, 1, 2, 2, 2};
-    for (size_t rank = 0; rank < expected.size(); ++rank) {
-        auto index = RankSliceIndex(rank, 10, 3);
-        ASSERT_TRUE(index) << index.Error().ToString();
-        EXPECT_EQ(expected[rank], index.Value()) << "rank=" << rank;
-    }
-}
-
-TEST(NumaPolicyTest, RejectsInvalidGeometry)
-{
-    EXPECT_FALSE(RankSliceIndex(0, 0, 8));
-    EXPECT_FALSE(RankSliceIndex(0, 16, 0));
-    EXPECT_FALSE(RankSliceIndex(16, 16, 8));
+    EXPECT_FALSE(RoundRobinIndex(0, 0));
+    EXPECT_FALSE(RoundRobinIndex(15, 0));
 }
 
 }  // namespace

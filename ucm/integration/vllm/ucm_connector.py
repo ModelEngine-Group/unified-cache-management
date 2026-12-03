@@ -1851,13 +1851,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
 
     def _configure_numa_placement(self, config: dict[str, Any]) -> None:
         if self._role == KVConnectorRole.WORKER:
-            configure_cache_numa(
-                config,
-                self.device,
-                self.device_id,
-                self._vllm_config.parallel_config,
-                self.local_rank,
-            )
+            configure_cache_numa(config, self.device, self.device_id)
 
     def _get_mla_dump_slice(self, dump_block_start: int = 0) -> slice:
         """Select this TP rank's MLA records by absolute block position (#1551)."""
