@@ -166,6 +166,14 @@ class UCMECConnector(ECConnectorBase):
             request, num_computed_tokens
         )
 
+    def requires_encoder_cache_readmission(
+        self, request: Request, input_id: int
+    ) -> bool:
+        assert self._scheduler is not None
+        return self._scheduler.requires_encoder_cache_readmission(
+            request, input_id
+        )
+
     def has_cache_item(self, identifier: str) -> bool:
         assert self._scheduler is not None
         return self._scheduler.has_cache_item(identifier)

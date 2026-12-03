@@ -347,7 +347,7 @@ def test_dp_isolation_does_not_restart_numa_slices():
 @pytest.mark.parametrize("worker", [False, True])
 @pytest.mark.parametrize("local_dp_size", [1, 2])
 def test_ec_store_configures_capacity_and_local_geometry(worker, local_dp_size):
-    path = ROOT / "ucm/integration/vllm/ucm_ec_connector.py"
+    path = ROOT / "ucm/integration/vllm/ec/store_adapter.py"
     method = next(
         node
         for node in ast.parse(path.read_text(encoding="utf-8")).body
@@ -360,6 +360,7 @@ def test_ec_store_configures_capacity_and_local_geometry(worker, local_dp_size):
         "Any": object,
         "VllmConfig": object,
         "EncoderCacheLayout": object,
+        "UCMECConfig": type("UCMECConfig", (), {}),
         "UcmKVStoreBaseV1": object,
         "ECConnectorRole": roles,
         "UcmConnectorFactoryV1": NS(create_connector=factory),

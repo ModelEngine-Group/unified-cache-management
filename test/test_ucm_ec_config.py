@@ -486,6 +486,26 @@ class ECConfigTest(unittest.TestCase):
             ),
         )
 
+    def test_real_multimodal_config_generates_identical_chunk_keys_for_e_and_pd(
+        self,
+    ):
+        from vllm.config.multimodal import MultiModalConfig
+
+        e_config = copy.deepcopy(self.vllm_config)
+        e_config.model_config.multimodal_config = MultiModalConfig(
+            mm_encoder_only=True,
+            mm_shm_cache_buffer_name="e_shm_buf",
+        )
+        pd_config = copy.deepcopy(self.vllm_config)
+        pd_config.model_config.multimodal_config = MultiModalConfig(
+            mm_encoder_only=False,
+            allow_missing_mm_embeddings=True,
+            mm_shm_cache_buffer_name="pd_shm_buf",
+        )
+        e_keys = self.chunk_keys(self.hash_connector(e_config))
+        pd_keys = self.chunk_keys(self.hash_connector(pd_config))
+        self.assertEqual(e_keys, pd_keys)
+
     def test_scheduler_keys_match_saved_chunks_and_load_round_trip(self):
         scheduler = self.hash_connector(role=ec.ECConnectorRole.SCHEDULER)
         scheduler.ensure_cache_available(FakeRequest("request", ("image", 7)), 0)
@@ -678,16 +698,6 @@ def _make_test_config(
         width=2, dtype=torch.float32, rows_per_chunk=3, chunk_bytes=24
     )
     return ec.UCMECConfig(
-        raw_ec_config={
-            "ucm_connector_name": "UcmPipelineStore",
-            "ucm_connector_config": {"store_pipeline": "Cache|Posix"},
-            "encoder_cache_config": {
-                "chunk_size": resolved_layout.rows_per_chunk,
-                "enable_epd_disaggregate": enable_epd,
-                "epd_timeout_ms": epd_timeout_ms,
-                "enable_event_sync": enable_event_sync,
-            },
-        },
         store_connector_name="UcmPipelineStore",
         store_connector_config={"store_pipeline": "Cache|Posix"},
         layout=resolved_layout,
@@ -1490,6 +1500,7 @@ class ECConnectorStateTest(unittest.TestCase):
     ) -> None:
         self.mock_store = Mock()
         self.mock_store.lookup_on_prefix.side_effect = lambda ids: len(ids) - 1
+        self.mock_store.lookup.side_effect = lambda ids: [True] * len(ids)
         self.resolver = resolver if resolver is not None else _FakeResolver()
         self.connector = _make_scheduler_connector(
             config=_make_test_config(
@@ -1601,26 +1612,29 @@ class ECConnectorStateTest(unittest.TestCase):
         request = FakeRequest("request", ("X", 4))
         self.ensure(request)
         request.append(("Y", 5), ("X", 8))
-        with self.assertRaisesRegex(ec.EncoderCacheLayoutError, "within request"):
-            self.connector.ensure_cache_available(request, 0)
+        with self.assertLogs(ec_scheduler.logger, level="ERROR") as logs:
+            self.assertFalse(self.connector.ensure_cache_available(request, 0))
+        self.assertTrue(any("within request" in line for line in logs.output))
+        self.assertEqual(self.connector.take_unavailable_requests(), {"request"})
+        self.assertEqual(self.connector.take_unavailable_requests(), set())
         self.assertEqual(set(self.sched._active_items), {"X"})
         self.assertEqual(
             self.sched._req_records["request"].processed_feature_count, 1
         )
-
-        # A corrected uncommitted batch must still be visited on the next call.
-        request.mm_features[-1].rows = 4
-        self.ensure(request)
-        self.assertEqual(self.sched._active_items["Y"].ref_count, 1)
-        self.assertEqual(self.sched._active_items["X"].ref_count, 1)
+        self.connector.request_finished(request)
+        self.assertFalse(self.sched._active_items)
 
     def test_duplicate_in_new_batch_with_different_rows_is_rejected(self):
         request = FakeRequest("request", ("X", 4))
         self.ensure(request)
         request.append(("Y", 5), ("Y", 8))
-        with self.assertRaisesRegex(ec.EncoderCacheLayoutError, "within request"):
-            self.connector.ensure_cache_available(request, 0)
+        with self.assertLogs(ec_scheduler.logger, level="ERROR") as logs:
+            self.assertFalse(self.connector.ensure_cache_available(request, 0))
+        self.assertTrue(any("within request" in line for line in logs.output))
+        self.assertEqual(self.connector.take_unavailable_requests(), {"request"})
         self.assertEqual(set(self.sched._active_items), {"X"})
+        self.connector.request_finished(request)
+        self.assertFalse(self.sched._active_items)
 
     def test_cross_request_append_conflict_does_not_change_existing_refs(self):
         request = FakeRequest("request", ("X", 4))
@@ -1628,20 +1642,60 @@ class ECConnectorStateTest(unittest.TestCase):
         self.ensure(request)
         self.ensure(other)
         request.append(("Z", 2), ("Y", 8))
-        with self.assertRaisesRegex(
-            ec.EncoderCacheLayoutError, "across active requests"
-        ):
-            self.connector.ensure_cache_available(request, 0)
+        with self.assertLogs(ec_scheduler.logger, level="ERROR") as logs:
+            self.assertFalse(self.connector.ensure_cache_available(request, 0))
+        self.assertTrue(
+            any("across active requests" in line for line in logs.output)
+        )
+        self.assertEqual(self.connector.take_unavailable_requests(), {"request"})
         self.assertEqual(set(self.sched._active_items), {"X", "Y"})
         self.connector.request_finished(request)
         self.assertEqual(self.sched._active_items["Y"].ref_count, 1)
+        # Healthy request still schedules normally after the conflicting request fails.
+        self.ensure(other)
+        self.select_load(other)
+        self.assertEqual(set(self.metadata(other=5).loads), {"Y"})
+
+    def test_on_new_request_row_conflict_fails_single_request_without_breaking_healthy(
+        self,
+    ):
+        active = FakeRequest("active", ("A", 4))
+        conflict = FakeRequest("conflict", ("A", 6))
+        healthy = FakeRequest("healthy", ("B", 5))
+        self.connector.on_new_request(active)
+        with self.assertLogs(ec_scheduler.logger, level="ERROR") as logs:
+            self.connector.on_new_request(conflict)
+        self.assertTrue(
+            any("across active requests" in line for line in logs.output)
+        )
+        # Conflict never escapes on_new_request and does not corrupt active refs.
+        self.assertFalse(self.connector.ensure_cache_available(conflict, 0))
+        self.assertEqual(
+            self.connector.take_unavailable_requests(), {"conflict"}
+        )
+        self.assertEqual(self.connector.take_unavailable_requests(), set())
+        self.assertEqual(set(self.sched._active_items), {"A"})
+        self.assertEqual(self.sched._active_items["A"].ref_count, 1)
+        self.connector.request_finished(conflict)
+
+        # Both the original active request and a subsequent healthy request work.
+        self.connector.on_new_request(healthy)
+        self.ensure(active)
+        self.ensure(healthy)
+        self.select_load(active)
+        self.select_load(healthy)
+        self.assertEqual(
+            set(self.metadata(active=4, healthy=5).loads), {"A", "B"}
+        )
 
     def test_removed_features_are_rejected_without_losing_refs(self):
         request = FakeRequest("request", ("X", 4))
         self.ensure(request)
         request.mm_features.clear()
-        with self.assertRaisesRegex(ec.EncoderCacheLayoutError, "cannot be removed"):
-            self.connector.ensure_cache_available(request, 0)
+        with self.assertLogs(ec_scheduler.logger, level="ERROR") as logs:
+            self.assertFalse(self.connector.ensure_cache_available(request, 0))
+        self.assertTrue(any("cannot be removed" in line for line in logs.output))
+        self.assertEqual(self.connector.take_unavailable_requests(), {"request"})
         self.connector.request_finished(request)
         self.assertFalse(self.sched._active_items)
 
@@ -1814,6 +1868,7 @@ class ECConnectorStateTest(unittest.TestCase):
     def test_store_adapter_batch_lookup_and_prefetch(self):
         k1 = self.connector._store.make_item_key("A", 4)  # 2 chunks
         k2 = self.connector._store.make_item_key("B", 2)  # 1 chunk
+        self.mock_store.lookup.side_effect = None
         self.mock_store.lookup.return_value = [True, False, True]
         self.assertEqual(self.connector._store.lookup_items([k1, k2]), [False, True])
         self.mock_store.lookup.assert_called_once_with(
@@ -1841,8 +1896,7 @@ class ECConnectorStateTest(unittest.TestCase):
     def test_scheduler_reset_clears_transient_and_epd_state(self):
         self._build_connector(enable_epd=True, epd_timeout_ms=100)
         request = FakeRequest("waiting", ("X", 4))
-        self.mock_store.lookup_on_prefix.side_effect = None
-        self.mock_store.lookup_on_prefix.return_value = -1
+        self.mock_store.lookup.side_effect = lambda ids: [False] * len(ids)
         with patch.object(ec_scheduler.time, "monotonic", return_value=10.0) as now:
             self.assertFalse(self.connector.ensure_cache_available(request, 0))
             now.return_value = 10.2
@@ -1851,10 +1905,10 @@ class ECConnectorStateTest(unittest.TestCase):
         self.connector.reset()
         self.assertFalse(self.sched._pending_loads)
         self.assertFalse(self.sched._step_verified_hits)
-        self.assertFalse(self.sched._policy._req_states)
-        self.assertFalse(self.sched._policy._failed_reqs)
+        self.assertFalse(self.sched._epd._req_states)
+        self.assertFalse(self.sched._epd._failed_reqs)
         # After reset, the request can be re-evaluated cleanly.
-        self.mock_store.lookup_on_prefix.side_effect = lambda ids: len(ids) - 1
+        self.mock_store.lookup.side_effect = lambda ids: [True] * len(ids)
         self.assertTrue(self.connector.ensure_cache_available(request, 0))
 
     def test_worker_metadata_aggregate_and_scheduler_update_output(self):
@@ -1890,16 +1944,15 @@ class ECConnectorStateTest(unittest.TestCase):
         manager.free(first)
 
         # Still resident in EncoderCacheManager until evicted by another item.
-        lookup = self.mock_store.lookup_on_prefix
+        lookup = self.mock_store.lookup
         lookup.reset_mock()
-        lookup.side_effect = lambda ids: -1
+        lookup.side_effect = lambda ids: [False] * len(ids)
         second = FakeRequest("second", ("X", 4))
         with self.assertLogs(ec_scheduler.logger, level="DEBUG") as logs:
             self.ensure(second)
         self.assertTrue(any("EC local cache reuse" in line for line in logs.output))
         lookup.assert_not_called()
-        state = self.sched._policy._req_states[second.request_id]
-        self.assertFalse(state.store_visible_ids)
+        self.assertFalse(self.sched._epd._active_verified_ids)
 
         # Evict X from EncoderCacheManager; EPD must now probe Store again.
         evictor = FakeRequest("evictor", ("Y", 8))
@@ -1914,28 +1967,28 @@ class ECConnectorStateTest(unittest.TestCase):
             enable_epd=True, epd_timeout_ms=1000, local_cache={"local": 4}
         )
         request = FakeRequest("mixed", ("local", 4), ("stored", 4), ("missing", 4))
-        self.ensure(request)
-        state = self.sched._policy._req_states[request.request_id]
-        state.store_visible_ids.clear()
+        self.connector.on_new_request(request)
         ids = {
             key: list(item.chunk_ids)
-            for key, item in self.sched._req_records[request.request_id].item_keys.items()
+            for key, item in self.sched._req_records[
+                request.request_id
+            ].item_keys.items()
         }
-        lookup = self.mock_store.lookup_on_prefix
+        stored_set = set(ids["stored"])
+        lookup = self.mock_store.lookup
         lookup.reset_mock()
-        lookup.side_effect = lambda blocks: (
-            len(blocks) - 1 if blocks == ids["stored"] else -1
-        )
+        lookup.side_effect = lambda blocks: [b in stored_set for b in blocks]
         with patch.object(ec_scheduler.time, "monotonic", return_value=100.0):
             self.assertFalse(self.connector.ensure_cache_available(request, 0))
-        self.assertEqual(
-            lookup.call_args_list, [call(ids["stored"]), call(ids["missing"])]
-        )
-        self.assertEqual(state.store_visible_ids, {"stored"})
+        # Local item is never queried; stored + missing are batch-looked up once.
+        lookup.assert_called_once_with(ids["stored"] + ids["missing"])
+        state = self.sched._epd._req_states[request.request_id]
         self.assertEqual(state.wait_started_at, 100.0)
         with patch.object(ec_scheduler.time, "monotonic", return_value=100.02):
             self.assertFalse(self.connector.ensure_cache_available(request, 0))
-        self.assertEqual(lookup.call_args_list[-1], call(ids["missing"]))
+        self.assertEqual(
+            lookup.call_args_list[-1], call(ids["stored"] + ids["missing"])
+        )
         self.assertEqual(state.wait_started_at, 100.0)
 
     def test_epd_producer_save_candidates_include_cached_and_shared_media(self):
@@ -1962,30 +2015,31 @@ class ECConnectorStateTest(unittest.TestCase):
         waiting = FakeRequest("waiting", ("X", 4))
         ready = FakeRequest("ready", ("Y", 3))
         self.connector.on_new_request(waiting)
-        missing_ids = list(self.sched._active_items["X"].key.chunk_ids)
-        self.mock_store.lookup_on_prefix.side_effect = lambda ids: (
-            -1 if ids == missing_ids else len(ids) - 1
-        )
+        missing_set = set(self.sched._active_items["X"].key.chunk_ids)
+        self.mock_store.lookup.side_effect = lambda ids: [
+            b not in missing_set for b in ids
+        ]
         with patch.object(ec_scheduler.time, "monotonic", return_value=100.0) as now:
             self.assertFalse(self.connector.ensure_cache_available(waiting, 0))
-            queries = self.mock_store.lookup_on_prefix.call_count
+            queries = self.mock_store.lookup.call_count
             self.assertFalse(self.connector.ensure_cache_available(waiting, 0))
-            self.assertEqual(self.mock_store.lookup_on_prefix.call_count, queries)
+            self.assertEqual(self.mock_store.lookup.call_count, queries)
             self.assertTrue(self.connector.ensure_cache_available(ready, 0))
             self.assertFalse(self.sched._pending_loads)
 
-            # Even if Store changes after the gate, EPD must select external load.
-            self.mock_store.lookup_on_prefix.reset_mock()
+            # Same-step selection uses the fresh step-verified batch lookup.
+            self.mock_store.lookup.reset_mock()
             self.select_load(ready)
-            self.mock_store.lookup_on_prefix.assert_not_called()
+            self.mock_store.lookup.assert_not_called()
             self.assertEqual(set(self.metadata(ready=3).loads), {"Y"})
 
             now.return_value = 100.02
-            self.mock_store.lookup_on_prefix.side_effect = lambda ids: len(ids) - 1
+            self.mock_store.lookup.side_effect = lambda ids: [True] * len(ids)
             self.assertTrue(self.connector.ensure_cache_available(waiting, 0))
-            self.mock_store.lookup_on_prefix.reset_mock()
-            self.assertTrue(self.connector.ensure_cache_available(waiting, 2))
-            self.mock_store.lookup_on_prefix.assert_not_called()
+            # KV fully covering [0, 4) skips Store lookup entirely.
+            self.mock_store.lookup.reset_mock()
+            self.assertTrue(self.connector.ensure_cache_available(waiting, 4))
+            self.mock_store.lookup.assert_not_called()
 
     def test_epd_visibility_timeout_fails_single_request_gracefully_and_append_rechecks(
         self,
@@ -1994,10 +2048,10 @@ class ECConnectorStateTest(unittest.TestCase):
         request = FakeRequest("request", ("X", 4))
         healthy = FakeRequest("healthy", ("H", 3))
         self.connector.on_new_request(request)
-        x_ids = list(self.sched._active_items["X"].key.chunk_ids)
-        self.mock_store.lookup_on_prefix.side_effect = lambda ids: (
-            -1 if ids == x_ids else len(ids) - 1
-        )
+        x_set = set(self.sched._active_items["X"].key.chunk_ids)
+        self.mock_store.lookup.side_effect = lambda ids: [
+            b not in x_set for b in ids
+        ]
         with patch.object(ec_scheduler.time, "monotonic", return_value=10.0) as now:
             self.assertFalse(self.connector.ensure_cache_available(request, 0))
             now.return_value = 10.02
@@ -2017,41 +2071,32 @@ class ECConnectorStateTest(unittest.TestCase):
             self.assertEqual(self.connector.take_unavailable_requests(), {"request"})
             self.assertEqual(self.connector.take_unavailable_requests(), set())
             # Repeated checks before request_finished do not re-query store.
-            calls_before = self.mock_store.lookup_on_prefix.call_count
+            calls_before = self.mock_store.lookup.call_count
             self.assertFalse(self.connector.ensure_cache_available(request, 0))
-            self.assertEqual(
-                self.mock_store.lookup_on_prefix.call_count, calls_before
-            )
+            self.assertEqual(self.mock_store.lookup.call_count, calls_before)
         self.connector.request_finished(request)
         self.connector.request_finished(healthy)
         self.assertFalse(self.sched._req_records)
         self.assertFalse(self.sched._active_items)
 
         request = FakeRequest("append", ("X", 4))
-        self.mock_store.lookup_on_prefix.side_effect = lambda ids: len(ids) - 1
+        self.mock_store.lookup.side_effect = lambda ids: [True] * len(ids)
         with patch.object(ec_scheduler.time, "monotonic", return_value=20.0) as now:
             self.assertTrue(self.connector.ensure_cache_available(request, 0))
             request.append(("Y", 7))
-            self.mock_store.lookup_on_prefix.side_effect = None
-            self.mock_store.lookup_on_prefix.return_value = -1
+            self.mock_store.lookup.side_effect = lambda ids: [False] * len(ids)
             self.assertFalse(self.connector.ensure_cache_available(request, 0))
-            state = self.sched._policy._req_states["append"]
-            self.assertEqual(state.store_visible_ids, {"X"})
+            state = self.sched._epd._req_states["append"]
             self.assertEqual(state.wait_started_at, 20.0)
             now.return_value = 20.02
-            self.mock_store.lookup_on_prefix.side_effect = lambda ids: len(ids) - 1
+            self.mock_store.lookup.side_effect = lambda ids: [True] * len(ids)
             self.assertTrue(self.connector.ensure_cache_available(request, 0))
-            self.assertEqual(state.store_visible_ids, {"X", "Y"})
             self.assertIsNone(state.wait_started_at)
-
-            self.mock_store.lookup_on_prefix.reset_mock()
-            request.append(("Y", 7))
-            self.assertTrue(self.connector.ensure_cache_available(request, 0))
-            self.mock_store.lookup_on_prefix.assert_not_called()
+            self.assertEqual(self.sched._epd._active_verified_ids, {"X", "Y"})
 
     def test_epd_visibility_kv_coverage_and_rollback(self):
         self._build_connector(enable_epd=True, epd_timeout_ms=100)
-        lookup = self.mock_store.lookup_on_prefix
+        lookup = self.mock_store.lookup
         for elapsed in (0.001, 0.101):
             with self.subTest(elapsed=elapsed):
                 request = FakeRequest(f"coverage-{elapsed}", ("X", 4), ("Y", 3))
@@ -2059,37 +2104,40 @@ class ECConnectorStateTest(unittest.TestCase):
                 x_ids = list(self.sched._active_items["X"].key.chunk_ids)
                 y_ids = list(self.sched._active_items["Y"].key.chunk_ids)
                 lookup.reset_mock()
-                lookup.side_effect = lambda ids: len(ids) - 1
-                with patch.object(ec_scheduler.time, "monotonic", return_value=10.0) as now:
+                lookup.side_effect = lambda ids: [True] * len(ids)
+                with patch.object(
+                    ec_scheduler.time, "monotonic", return_value=10.0
+                ) as now:
                     # The [0, 4) item is fully covered; the future item is not.
                     self.assertTrue(self.connector.ensure_cache_available(request, 4))
                     lookup.assert_called_once_with(y_ids)
-                    state = self.sched._policy._req_states[request.request_id]
-                    self.assertEqual(state.store_visible_ids, {"Y"})
+                    self.assertEqual(self.sched._epd._active_verified_ids, {"Y"})
 
-                    # A rollback into X needs its entire item, even if Y vanished.
+                    # A rollback into X re-verifies both uncovered items in one batch.
                     lookup.reset_mock()
-                    lookup.side_effect = None
-                    lookup.return_value = -1
+                    lookup.side_effect = lambda ids: [False] * len(ids)
                     self.assertFalse(self.connector.ensure_cache_available(request, 3))
-                    lookup.assert_called_once_with(x_ids)
+                    lookup.assert_called_once_with(x_ids + y_ids)
+                    state = self.sched._epd._req_states[request.request_id]
                     self.assertEqual(state.wait_started_at, 10.0)
 
                     # Coverage wins over both the throttle and an expired wait.
                     now.return_value = 10.0 + elapsed
                     self.assertTrue(self.connector.ensure_cache_available(request, 7))
-                    lookup.assert_called_once_with(x_ids)
+                    lookup.assert_called_once_with(x_ids + y_ids)
                     self.assertIsNone(state.wait_started_at)
                     self.assertEqual(state.next_lookup_at, 0.0)
-                    self.assertEqual(state.store_visible_ids, {"Y"})
 
                     # Skipping X for KV coverage never marks it as a lookup hit.
                     self.assertFalse(self.connector.ensure_cache_available(request, 3))
-                    self.assertEqual(lookup.call_args_list, [call(x_ids), call(x_ids)])
+                    self.assertEqual(
+                        lookup.call_args_list,
+                        [call(x_ids + y_ids), call(x_ids + y_ids)],
+                    )
                     self.assertEqual(state.wait_started_at, now.return_value)
                 self.connector.request_finished(request)
 
-    def test_epd_visibility_keeps_full_hits_while_other_items_wait(self):
+    def test_epd_visibility_batch_rechecks_all_items_while_waiting(self):
         self._build_connector(enable_epd=True, epd_timeout_ms=1000)
         request = FakeRequest("waiting", ("A", 4), ("A", 4), ("B", 7), ("C", 2))
         self.connector.on_new_request(request)
@@ -2097,63 +2145,203 @@ class ECConnectorStateTest(unittest.TestCase):
             key: list(value.key.chunk_ids)
             for key, value in self.sched._active_items.items()
         }
-        lookup = self.mock_store.lookup_on_prefix
-        lookup.side_effect = lambda blocks: (
-            len(blocks) - 2 if blocks == ids["B"] else len(blocks) - 1
-        )
+        all_uncovered = ids["A"] + ids["B"] + ids["C"]
+        missing: set[bytes] = {ids["B"][-1]}
+        lookup = self.mock_store.lookup
+        lookup.side_effect = lambda blocks: [b not in missing for b in blocks]
         with patch.object(ec_scheduler.time, "monotonic", return_value=100.0) as now:
             # First A is covered, but its second occurrence still requires EC.
             self.assertFalse(self.connector.ensure_cache_available(request, 4))
-            state = self.sched._policy._req_states[request.request_id]
-            self.assertEqual(state.store_visible_ids, {"A"})
-            self.assertEqual(lookup.call_args_list, [call(ids["A"]), call(ids["B"])])
+            state = self.sched._epd._req_states[request.request_id]
+            self.assertEqual(lookup.call_args_list, [call(all_uncovered)])
+            # Throttled call does not hit Store again.
             self.assertFalse(self.connector.ensure_cache_available(request, 4))
-            self.assertEqual(lookup.call_count, 2)
+            self.assertEqual(lookup.call_count, 1)
 
-            # A may disappear; the request-local positive snapshot is retained.
-            lookup.side_effect = lambda blocks: (
-                -1 if blocks == ids["A"] else len(blocks) - 2
-            )
+            # Even if B becomes visible, A disappearing must keep request waiting.
+            missing.clear()
+            missing.update(ids["A"])
             now.return_value = 100.02
             self.assertFalse(self.connector.ensure_cache_available(request, 4))
-            self.assertEqual(state.store_visible_ids, {"A"})
             self.assertEqual(state.wait_started_at, 100.0)
-            self.assertEqual(lookup.call_args_list[-1], call(ids["B"]))
+            self.assertEqual(lookup.call_count, 2)
 
+            # Once all items are simultaneously present, request is admitted.
+            missing.clear()
             now.return_value = 100.04
-            lookup.side_effect = lambda blocks: (
-                len(blocks) - 2 if blocks == ids["C"] else len(blocks) - 1
-            )
-            self.assertFalse(self.connector.ensure_cache_available(request, 4))
-            self.assertEqual(state.store_visible_ids, {"A", "B"})
-            self.assertEqual(state.wait_started_at, 100.0)
-
-            now.return_value = 100.06
-            lookup.side_effect = lambda blocks: len(blocks) - 1
             self.assertTrue(self.connector.ensure_cache_available(request, 4))
-            self.assertEqual(state.store_visible_ids, {"A", "B", "C"})
             self.assertIsNone(state.wait_started_at)
             self.assertEqual(
+                self.sched._epd._active_verified_ids, {"A", "B", "C"}
+            )
+            self.assertEqual(
                 lookup.call_args_list,
-                [
-                    call(ids["A"]),
-                    call(ids["B"]),
-                    call(ids["B"]),
-                    call(ids["B"]),
-                    call(ids["C"]),
-                    call(ids["C"]),
-                ],
+                [call(all_uncovered), call(all_uncovered), call(all_uncovered)],
             )
 
-            # An identical item in another request must perform its own lookup.
+            # An identical item in another request performs its own lookup.
             lookup.reset_mock()
-            lookup.side_effect = None
-            lookup.return_value = -1
+            lookup.side_effect = lambda blocks: [False] * len(blocks)
             other = FakeRequest("other", ("A", 4))
             self.assertFalse(self.connector.ensure_cache_available(other, 0))
             lookup.assert_called_once_with(ids["A"])
         self.connector.request_finished(request)
         self.assertNotIn(request.request_id, self.sched._req_records)
+
+    def test_epd_eviction_during_wait_rechecks_and_never_schedules_stale_load(
+        self,
+    ):
+        self._build_connector(enable_epd=True, epd_timeout_ms=100)
+        # 1. Metadata-only request: X hits first, Y misses; X evicted while Y arrives.
+        meta_req = FakeRequest("meta_evict", ("X", 4), ("Y", 3))
+        self.connector.on_new_request(meta_req)
+        x_ids = set(self.sched._active_items["X"].key.chunk_ids)
+        y_ids = set(self.sched._active_items["Y"].key.chunk_ids)
+        present = set(x_ids)
+        self.mock_store.lookup.side_effect = lambda blocks: [
+            b in present for b in blocks
+        ]
+        with patch.object(ec_scheduler.time, "monotonic", return_value=10.0) as now:
+            # Step 1: X present, Y missing -> deferred.
+            self.assertFalse(self.connector.ensure_cache_available(meta_req, 0))
+            # During wait: X is evicted from Store and Y becomes visible.
+            present.clear()
+            present.update(y_ids)
+            now.return_value = 10.02
+            # Must NOT admit with stale X!
+            self.assertFalse(self.connector.ensure_cache_available(meta_req, 0))
+            self.assertFalse(self.connector.has_cache_item("X"))
+            # Past timeout -> gracefully fails single request without crashing.
+            now.return_value = 10.101
+            self.assertFalse(self.connector.ensure_cache_available(meta_req, 0))
+            self.assertEqual(
+                self.connector.take_unavailable_requests(), {"meta_evict"}
+            )
+            self.assertFalse(self.metadata(meta_evict=0).loads)
+        self.connector.request_finished(meta_req)
+
+        # 2. Raw-input request: evicted X falls back locally while Y loads from Store.
+        raw_req = FakeRequest("raw_evict", ("X", 4), ("Y", 3))
+        raw_req.mm_features[0].data = {
+            "pixel_values": SimpleNamespace(data=torch.ones(2))
+        }
+        present.clear()
+        present.update(x_ids)
+        with patch.object(ec_scheduler.time, "monotonic", return_value=20.0) as now:
+            self.assertFalse(self.connector.ensure_cache_available(raw_req, 0))
+            present.clear()
+            present.update(y_ids)
+            now.return_value = 20.101
+            self.assertTrue(self.connector.ensure_cache_available(raw_req, 0))
+            self.assertFalse(self.connector.has_cache_item("X"))
+            self.assertTrue(self.connector.has_cache_item("Y"))
+            self.select_load(raw_req, 1)
+            self.assertEqual(set(self.metadata(raw_evict=7).loads), {"Y"})
+        self.connector.request_finished(raw_req)
+
+    def test_epd_same_step_eviction_of_local_ec_rechecks_store_and_readmits(self):
+        from vllm.v1.core.sched.scheduler import Scheduler
+
+        def _make_scheduler(manager):
+            scheduler = Scheduler.__new__(Scheduler)
+            scheduler.is_encoder_decoder = False
+            scheduler.vllm_config = SimpleNamespace(
+                model_config=SimpleNamespace(multimodal_config=None)
+            )
+            scheduler.scheduler_config = SimpleNamespace(
+                disable_chunked_mm_input=False
+            )
+            scheduler.encoder_cache_manager = manager
+            scheduler.encoder_cache_mismatch_reqs = set()
+            scheduler.ec_connector = self.connector
+            return scheduler
+
+        def _seed_local_b_and_c(manager):
+            seed_b = FakeRequest("seed_b", ("B", 4))
+            seed_c = FakeRequest("seed_c", ("C", 3))
+            self.assertTrue(manager.can_allocate(seed_b, 0, 16, 0))
+            manager.allocate(seed_b, 0)
+            self.assertTrue(manager.can_allocate(seed_c, 0, 16, 0))
+            manager.allocate(seed_c, 0)
+            manager.free(seed_b)
+            manager.free(seed_c)
+
+        # Case 1 & 2: B is evicted by A's same-step allocation while B is in Store.
+        # Both without ec_transfer_params (has_cache_item fallback) and with
+        # ec_transfer_params (requires_encoder_cache_readmission + has_cache_item).
+        for transfer_params in (None, {"A": {"metadata": {}}, "B": {"metadata": {}}}):
+            with self.subTest(ec_transfer_params=transfer_params is not None):
+                self._build_connector(enable_epd=True, epd_timeout_ms=100)
+                manager = EncoderCacheManager(cache_size=10)
+                self.connector.bind_encoder_cache_query(
+                    manager.get_cached_num_encoder_embeds
+                )
+                _seed_local_b_and_c(manager)
+
+                req = FakeRequest("meta_req", ("A", 5), ("B", 4))
+                req.has_encoder_inputs = True
+                req.ec_transfer_params = transfer_params
+                self.mock_store.lookup.reset_mock()
+                self.mock_store.lookup_on_prefix.reset_mock()
+                self.assertTrue(self.connector.ensure_cache_available(req, 0))
+                # Admission probed only A (B was resident locally).
+                a_ids = list(self.sched._active_items["A"].key.chunk_ids)
+                b_ids = list(self.sched._active_items["B"].key.chunk_ids)
+                self.mock_store.lookup.assert_called_once_with(a_ids)
+                self.mock_store.lookup_on_prefix.assert_not_called()
+
+                scheduler = _make_scheduler(manager)
+                compute, tokens, _budget, external, *_ = (
+                    scheduler._try_schedule_encoder_inputs(req, 0, 9, 16)
+                )
+                self.assertEqual(compute, [])
+                self.assertEqual(tokens, 9)
+                self.assertEqual(external, [0, 1])
+                self.assertFalse(scheduler.encoder_cache_mismatch_reqs)
+                # Evicted B was re-probed once in Store and scheduled for load.
+                self.mock_store.lookup_on_prefix.assert_called_once_with(b_ids)
+                for idx in external:
+                    manager.allocate(req, idx)
+                    self.connector.update_state_after_alloc(req, idx)
+                self.assertEqual(
+                    set(self.metadata(meta_req=9).loads), {"A", "B"}
+                )
+                self.connector.request_finished(req)
+
+        # Case 3: With ec_transfer_params and B missing in Store, readmission
+        # defers B to the next step on vLLM builds supporting the hook (vLLM #65079+).
+        self._build_connector(enable_epd=True, epd_timeout_ms=100)
+        manager = EncoderCacheManager(cache_size=10)
+        self.connector.bind_encoder_cache_query(
+            manager.get_cached_num_encoder_embeds
+        )
+        _seed_local_b_and_c(manager)
+
+        req = FakeRequest("readmit_req", ("A", 5), ("B", 4))
+        req.has_encoder_inputs = True
+        req.ec_transfer_params = {"A": {"metadata": {}}, "B": {"metadata": {}}}
+        self.assertTrue(self.connector.ensure_cache_available(req, 0))
+        b_ids = list(self.sched._active_items["B"].key.chunk_ids)
+        self.mock_store.lookup_on_prefix.reset_mock()
+        self.mock_store.lookup_on_prefix.side_effect = lambda ids: -1
+
+        if hasattr(ec.ECConnectorBase, "requires_encoder_cache_readmission"):
+            scheduler = _make_scheduler(manager)
+            compute, tokens, _budget, external, *_ = (
+                scheduler._try_schedule_encoder_inputs(req, 0, 9, 16)
+            )
+            self.assertEqual(compute, [])
+            self.assertEqual(external, [0])
+            self.assertEqual(tokens, 5)
+            self.assertFalse(scheduler.encoder_cache_mismatch_reqs)
+        else:
+            # Older v0.34.0 / v0.34.1rc0 Scheduler does not invoke the hook yet;
+            # verify the connector method itself requests readmission on miss.
+            self.assertTrue(
+                self.connector.requires_encoder_cache_readmission(req, 1)
+            )
+        self.mock_store.lookup_on_prefix.assert_called_once_with(b_ids)
+        self.connector.request_finished(req)
 
     def test_epd_raw_input_timeout_uses_native_encoder_scheduling(self):
         from vllm.v1.core.sched.scheduler import Scheduler
@@ -2169,7 +2357,7 @@ class ECConnectorStateTest(unittest.TestCase):
         request.mm_features[0].data = {
             "pixel_values": SimpleNamespace(data=torch.ones(2))
         }
-        self.mock_store.lookup_on_prefix.side_effect = lambda ids: -1
+        self.mock_store.lookup.side_effect = lambda ids: [False] * len(ids)
         with patch.object(ec_scheduler.time, "monotonic", return_value=10.0) as now:
             self.assertFalse(self.connector.ensure_cache_available(request, 0))
             now.return_value = 10.101
@@ -2193,9 +2381,9 @@ class ECConnectorStateTest(unittest.TestCase):
         self.assertFalse(self.metadata(raw=4, encoder_inputs={"raw": [0]}).loads)
         self.connector.request_finished(request)
         manager.free(request)
-        self.mock_store.lookup_on_prefix.reset_mock()
+        self.mock_store.lookup.reset_mock()
         self.ensure(FakeRequest("reuse", ("X", 4)))
-        self.mock_store.lookup_on_prefix.assert_not_called()
+        self.mock_store.lookup.assert_not_called()
 
     def test_epd_metadata_fields_and_missing_payload_cannot_fallback(self):
         self._build_connector(enable_epd=True, epd_timeout_ms=100)
@@ -2207,7 +2395,7 @@ class ECConnectorStateTest(unittest.TestCase):
         ):
             request = FakeRequest(str(id(data)), ("X", 4))
             request.mm_features[0].data = data
-            self.mock_store.lookup_on_prefix.side_effect = lambda ids: -1
+            self.mock_store.lookup.side_effect = lambda ids: [False] * len(ids)
             with patch.object(ec_scheduler.time, "monotonic", return_value=10.0) as now:
                 self.assertFalse(self.connector.ensure_cache_available(request, 0))
                 now.return_value = 10.101
@@ -2216,7 +2404,7 @@ class ECConnectorStateTest(unittest.TestCase):
                 self.connector.take_unavailable_requests(), {request.request_id}
             )
             self.assertFalse(
-                self.sched._policy._req_states[
+                self.sched._epd._req_states[
                     request.request_id
                 ].local_fallback_inputs
             )
@@ -2228,43 +2416,33 @@ class ECConnectorStateTest(unittest.TestCase):
         request.mm_features[0].data = {
             "pixel_values": SimpleNamespace(data=torch.ones(2))
         }
-        lookup = self.mock_store.lookup_on_prefix
-        lookup.side_effect = lambda ids: -1
+        lookup = self.mock_store.lookup
+        lookup.side_effect = lambda ids: [False] * len(ids)
         with patch.object(ec_scheduler.time, "monotonic", return_value=10.0) as now:
             self.assertFalse(self.connector.ensure_cache_available(request, 0))
             now.return_value = 10.02
-            lookup.side_effect = lambda ids: len(ids) - 1
+            lookup.side_effect = lambda ids: [True] * len(ids)
             self.ensure(request)
         self.select_load(request)
         self.assertFalse(
-            self.sched._policy._req_states["raw"].local_fallback_inputs
+            self.sched._epd._req_states["raw"].local_fallback_inputs
         )
         self.assertEqual(set(self.metadata(raw=4).loads), {"X"})
 
     def test_epd_lookup_error_falls_back_only_with_local_input(self):
         self._build_connector(enable_epd=True, epd_timeout_ms=100)
-        request = FakeRequest("mixed", ("raw", 4), ("stored", 4))
-        request.mm_features[0].data = {
+        raw_req = FakeRequest("raw_only", ("raw", 4))
+        raw_req.mm_features[0].data = {
             "image_embeds": SimpleNamespace(data=torch.ones(4, 2))
         }
-        self.connector.on_new_request(request)
-        raw_ids = list(self.sched._active_items["raw"].key.chunk_ids)
-
-        def lookup(ids):
-            if ids == raw_ids:
-                raise OSError("injected lookup failure")
-            return len(ids) - 1
-
-        self.mock_store.lookup_on_prefix.side_effect = lookup
-        self.ensure(request)
+        self.mock_store.lookup.side_effect = OSError("injected lookup failure")
+        self.ensure(raw_req)
         self.assertFalse(self.connector.has_cache_item("raw"))
-        self.select_load(request, 1)
-        self.assertEqual(set(self.metadata(mixed=8).loads), {"stored"})
-        self.ensure(request)
+        self.assertFalse(self.metadata(raw_only=4).loads)
+        # Subsequent checks keep local fallback without hitting Store again.
+        self.ensure(raw_req)
         self.assertFalse(self.connector.has_cache_item("raw"))
-        self.mock_store.lookup_on_prefix.side_effect = OSError(
-            "injected lookup failure"
-        )
+
         metadata_req = FakeRequest("metadata", ("X", 4))
         self.assertFalse(self.connector.ensure_cache_available(metadata_req, 0))
         self.assertEqual(
@@ -2276,10 +2454,10 @@ class ECConnectorStateTest(unittest.TestCase):
         raw = FakeRequest("raw", ("X", 4))
         raw.mm_features[0].data = {"pixel_values": SimpleNamespace(data=torch.ones(2))}
         metadata = FakeRequest("metadata", ("X", 4))
-        self.mock_store.lookup_on_prefix.side_effect = OSError("unavailable")
+        self.mock_store.lookup.side_effect = OSError("unavailable")
         self.ensure(raw)
         self.assertFalse(self.connector.has_cache_item("X"))
-        self.mock_store.lookup_on_prefix.side_effect = lambda ids: len(ids) - 1
+        self.mock_store.lookup.side_effect = lambda ids: [True] * len(ids)
         self.ensure(metadata)
         self.select_load(metadata)
         self.ensure(raw)
@@ -2294,7 +2472,7 @@ class ECConnectorStateTest(unittest.TestCase):
         request.mm_features[1].data = {
             "pixel_values": SimpleNamespace(data=torch.ones(2))
         }
-        self.mock_store.lookup_on_prefix.side_effect = OSError("unavailable")
+        self.mock_store.lookup.side_effect = OSError("unavailable")
         self.assertTrue(self.connector.ensure_cache_available(request, 4))
         self.assertFalse(self.connector.has_cache_item("X"))
         self.assertFalse(self.connector.ensure_cache_available(request, 0))
@@ -2302,7 +2480,7 @@ class ECConnectorStateTest(unittest.TestCase):
             self.connector.take_unavailable_requests(), {"rollback"}
         )
         self.assertFalse(
-            self.sched._policy._req_states["rollback"].local_fallback_inputs
+            self.sched._epd._req_states["rollback"].local_fallback_inputs
         )
 
     def test_epd_producer_returns_native_metadata_without_consumer_state(self):

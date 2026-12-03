@@ -76,13 +76,18 @@ def create_ucm_ec_store(
     vllm_config: VllmConfig,
     role: ECConnectorRole,
     layout: EncoderCacheLayout,
-    ec_config: dict[str, Any],
+    ec_config: UCMECConfig | dict[str, Any],
     device_id: int,
 ) -> UcmKVStoreBaseV1:
     """Create a UCM StoreV1 instance configured for fixed-chunk EC I/O."""
-    name = ec_config["ucm_connector_name"]
-    store_config = dict(ec_config["ucm_connector_config"])
-    encoder_config = ec_config["encoder_cache_config"]
+    if isinstance(ec_config, UCMECConfig):
+        name = ec_config.store_connector_name
+        store_config = dict(ec_config.store_connector_config)
+        unique_id = ec_config.store_unique_id
+    else:
+        name = ec_config["ucm_connector_name"]
+        store_config = dict(ec_config["ucm_connector_config"])
+        unique_id = ec_config["encoder_cache_config"].get("store_unique_id")
     if "use_gdr" in store_config:
         logger.warning("UCM EC ignores configured use_gdr; GDR is disabled.")
 
@@ -108,7 +113,6 @@ def create_ucm_ec_store(
 
     parallel_config = vllm_config.parallel_config
     dp_rank = parallel_config.data_parallel_rank
-    unique_id = encoder_config.get("store_unique_id")
     if unique_id is None:
         if role == ECConnectorRole.WORKER:
             unique_id = _worker_generate_unique_id(prefix="ucm_ec")
@@ -202,7 +206,7 @@ class UCMStoreV1Adapter:
                 vllm_config=vllm_config,
                 role=role,
                 layout=self._layout,
-                ec_config=config.raw_ec_config,
+                ec_config=config,
                 device_id=self._device_id,
             )
         )
@@ -251,7 +255,7 @@ class UCMStoreV1Adapter:
         offset = 0
         for key in keys:
             count = len(key.chunk_ids)
-            results.append(all(chunk_hits[offset : offset + count]))
+            results.append(bool(all(chunk_hits[offset : offset + count])))
             offset += count
         return results
 
