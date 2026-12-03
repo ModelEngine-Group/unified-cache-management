@@ -164,11 +164,15 @@ def build_kv_hash_meta(vllm_config: "VllmConfig", rank_id: int) -> str:
     if dcp_size > 1:
         dcp_info += ":logical_block_v1"
     layout_info = f":layout={request_hasher_module._layout_source_digest()}"
+    transfer_config = getattr(vllm_config, "kv_transfer_config", None)
+    extra_config = getattr(transfer_config, "kv_connector_extra_config", None) or {}
+    use_layerwise = extra_config.get("use_layerwise", True)
+    transfer_info = "" if use_layerwise else ":use_layerwise=0"
     return (
         f"{model_name}:"
         f"{vllm_config.parallel_config.tensor_parallel_size}:"
         f"{vllm_config.model_config.dtype}:{rank_id}"
-        f"{spec_info}{sparse_c8_info}{dcp_info}{layout_info}"
+        f"{spec_info}{sparse_c8_info}{dcp_info}{layout_info}{transfer_info}"
     )
 
 
