@@ -2941,9 +2941,32 @@ class UCMLayerWiseConnector(UCMDirectConnector):
         self._layerwise_layer_load_wait_duration_sum_ms = 0.0
         self._layerwise_load_bytes = 0
         self._layerwise_save_bytes = 0
-        self.layerwise_prefetch_depth = max(1, int(self.launch_config.get("layerwise_prefetch_depth", 1) or 1))
+        self.layerwise_prefetch_depth = self._resolve_prefetch_depth(self.launch_config)
         self._submitted_layer_ids: set[int] = set()
-        logger.info(f"Init UCMLayerWiseConnector. prefetch_depth={self.layerwise_prefetch_depth}")
+        logger.info(
+            f"Init UCMLayerWiseConnector. prefetch_depth={self.layerwise_prefetch_depth}"
+        )
+
+    @staticmethod
+    def _resolve_prefetch_depth(launch_config: dict) -> int:
+        raw = launch_config.get("layerwise_prefetch_depth", 1)
+        if raw is None or raw == "":
+            return 1
+        try:
+            depth = int(raw)
+        except (TypeError, ValueError):
+            logger.warning(
+                "Invalid layerwise_prefetch_depth=%r, expected an integer >= 1; falling back to 1.",
+                raw,
+            )
+            return 1
+        if depth < 1:
+            logger.warning(
+                "layerwise_prefetch_depth=%d is below the minimum of 1; falling back to 1.",
+                depth,
+            )
+            return 1
+        return depth
 
     @staticmethod
     def _pp_stage_name(pp_rank: int, layer_start: int, layer_count: int) -> str:

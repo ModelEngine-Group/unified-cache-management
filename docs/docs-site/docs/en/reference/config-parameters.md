@@ -24,6 +24,7 @@ On CUDA, models with indexer caches automatically use whole-block load/save (`us
 | Parameter | Required | Type | Value Range | Description |
 | --- | --- | --- | --- | --- |
 | `use_layerwise` | Optional | bool | Default: `true` | Enable layer-wise (per-layer) load/save mode. Recommended `true`; DeepSeek V4 series recommends `false`. |
+| `layerwise_prefetch_depth` | Optional | int | Default: `1`; integer >= `1`, values below `1` are clamped to `1`; values that cannot be converted to an integer fall back to `1` with a warning | Number of layers whose KV loads are submitted ahead while the current layer is loading. Only effective when `use_layerwise: true`. Default `1` preserves the original one-layer-ahead behavior. Values `2`-`4` only help large-KV GQA/MHA models (for example Qwen3.8-27B) within HBM KV capacity at moderate concurrency; beyond HBM KV capacity or at high concurrency a larger depth increases retrieval volume and can worsen tail latency (measured P90 +25%). Keep `1` for MLA models (for example DeepSeek V4 series). |
 | `enable_event_sync` | Optional | bool | Default: `true` | Performance optimization switch. Recommended to enable. |
 | `persist_token_threshold` | Optional | int | `0` | When request length < `persist_token_threshold`, UCM does not process the request. |
 | `wa_dump_block_wise` | Optional | bool | `true` | Only used in FAWA connector. `true`: every block's WA cache is dumped (high frequency); `false`: only dump last block's WA cache of each chunk prefill (low frequency). |

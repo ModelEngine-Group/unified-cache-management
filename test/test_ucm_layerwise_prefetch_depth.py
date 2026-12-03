@@ -51,6 +51,7 @@ def _make_connector(layer_count, depth):
     connector._failure_req_ids = set()
     connector._layerwise_load_start_by_layer = {}
     connector._layerwise_layer_load_duration_sum_ms = 0.0
+    connector._layerwise_layer_load_wait_duration_sum_ms = 0.0
     connector._layerwise_load_bytes = 0
     connector.layerwise_prefetch_depth = depth
     connector._submitted_layer_ids = set()
@@ -138,9 +139,23 @@ def test_load_duration_stats_recorded_on_last_layer_only():
 
     _wait(connector, 2)  # last layer -> batch stats flushed once
     # 4096 accumulated earlier + layer 2's wait adds 2 blocks x 64B shard size
-    assert fake_ucmmetrics.updated == [
-        {
-            "layerwise_batch_load_duration_sum_ms": 12.5,
-            "load_bytes_total": 4352,
-        }
-    ]
+    assert len(fake_ucmmetrics.updated) == 1
+    stats = fake_ucmmetrics.updated[0]
+    assert stats["layerwise_batch_load_duration_sum_ms"] == 12.5
+    assert stats["layerwise_batch_load_wait_duration_sum_ms"] >= 0
+    assert stats["load_bytes_total"] == 4352
+
+
+@pytest.mark.parametrize(
+    "raw, expected",
+    [(1, 1), (4, 4), ("4", 4), (0, 1), (-3, 1), (None, 1), ("", 1), ("four", 1)],
+)
+def test_prefetch_depth_config_parsing(raw, expected):
+    assert (
+        UCMLayerWiseConnector._resolve_prefetch_depth({"layerwise_prefetch_depth": raw})
+        == expected
+    )
+
+
+def test_prefetch_depth_defaults_to_one_when_absent():
+    assert UCMLayerWiseConnector._resolve_prefetch_depth({}) == 1
