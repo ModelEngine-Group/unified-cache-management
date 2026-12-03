@@ -67,7 +67,8 @@ static Status VerifySharedFilesystem(const SpaceLayout& layout,
         expected[i] = static_cast<uint8_t>(probeId[i % probeId.size()]);
     }
 
-    const auto primaryProbe = layout.ArchivedFilePath(backends[0], probeId) + ".same_fs_probe";
+    const auto primaryProbe =
+        layout.ArchivedFilePath(backends[0], probeId) + SHARED_FS_PROBE_EXTENSION;
     PosixFile primaryFile{primaryProbe};
     auto writeFlags =
         PosixFile::OpenFlag::CREATE | PosixFile::OpenFlag::WRITE_ONLY | PosixFile::OpenFlag::EXCL;
@@ -97,7 +98,8 @@ static Status VerifySharedFilesystem(const SpaceLayout& layout,
     auto readFlags = PosixFile::OpenFlag::READ_ONLY;
     if (ioDirect) { readFlags |= PosixFile::OpenFlag::DIRECT; }
     for (size_t i = 1; i < backends.size(); ++i) {
-        const auto peerProbe = layout.ArchivedFilePath(backends[i], probeId) + ".same_fs_probe";
+        const auto peerProbe =
+            layout.ArchivedFilePath(backends[i], probeId) + SHARED_FS_PROBE_EXTENSION;
         PosixFile peerFile{peerProbe};
         status = peerFile.Open(readFlags);
         if (status.Failure()) {

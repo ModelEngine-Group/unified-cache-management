@@ -31,6 +31,9 @@
 
 namespace UC::PosixStore {
 
+// A failed shared-filesystem check leaves this probe behind, so it is not a cache block.
+constexpr const char* SHARED_FS_PROBE_EXTENSION = ".same_fs_probe";
+
 struct FileInfo {
     Detail::BlockId blockId;
     time_t mtime;
