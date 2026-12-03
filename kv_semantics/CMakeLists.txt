@@ -8,7 +8,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     set(CMAKE_CXX_EXTENSIONS OFF)
     set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-    set(RUNTIME_ENVIRONMENT "ascend" CACHE STRING "runtime: simu or ascend.")
+    set(RUNTIME_ENVIRONMENT "ascend" CACHE STRING "runtime: simu, ascend, or cuda.")
     option(BUILD_UNIT_TESTS "build kv_semantics unit tests." OFF)
     option(DOWNLOAD_DEPENDENCE "download deps via FetchContent." ON)
 
@@ -32,14 +32,16 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     endif()
 endif()
 
-if(NOT (RUNTIME_ENVIRONMENT STREQUAL "ascend" OR RUNTIME_ENVIRONMENT STREQUAL "simu"))
-    message(FATAL_ERROR
-        "kv client requires RUNTIME_ENVIRONMENT=ascend or simu. Current value: ${RUNTIME_ENVIRONMENT}")
-endif()
-
 option(BUILD_KV_CLIENT_PROVIDER_AICPU "Build KV AICPU trans provider" OFF)
 option(BUILD_KV_CLIENT_PROVIDER_FAKE "Build KV fake trans provider" ON)
 option(BUILD_KV_CLIENT_PROVIDER_AIV "Build KV AIV trans provider (requires external libumc.a)" OFF)
+
+if(RUNTIME_ENVIRONMENT STREQUAL "cuda" AND
+   (NOT BUILD_KV_CLIENT_PROVIDER_FAKE OR BUILD_KV_CLIENT_PROVIDER_AICPU OR
+    BUILD_KV_CLIENT_PROVIDER_AIV))
+    message(FATAL_ERROR
+        "KvClient CUDA runtime requires the fake provider with AICPU and AIV disabled.")
+endif()
 
 add_subdirectory(metrics)
 add_subdirectory(src)
