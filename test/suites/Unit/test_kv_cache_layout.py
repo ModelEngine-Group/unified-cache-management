@@ -791,6 +791,40 @@ class KVCacheLayoutTest(unittest.TestCase):
         self.assertTrue(np.all(layout.block_stride_lists[3:, 2] == 32768))
         self.assertTrue(np.all(layout.buffer_sizes[3:, 2] == 65536))
 
+    def test_minimax_m3_ascend_dense_interleaved_kv_uses_physical_stride(self):
+        dense = "model.layers.0.self_attn.attn"
+        sparse = "model.layers.1.self_attn.attn"
+        page = 65536
+        k, v = (
+            FakeTensor(
+                0x100000 + offset,
+                page,
+                element_size=2,
+                shape=(70, 128, 2, 128),
+                strides=(65536, 256, 128, 1),
+            )
+            for offset in (0, page)
+        )
+        layout = _create_minimax_layout(
+            {
+                dense: (k, v),
+                sparse: (
+                    FakeTensor(0x1000000, page, num_blocks=70),
+                    FakeTensor(0x2000000, page, num_blocks=70),
+                ),
+                f"{sparse}.index_cache": (FakeTensor(0x3000000, 16384, num_blocks=70),),
+            },
+            num_blocks=70,
+            platform="npu",
+        )
+
+        self.assertEqual(layout.tensor_size_list, [page, page, 16384])
+        self.assertEqual(layout.buffer_sizes[0].tolist(), [9109504, 9109504, 0])
+        self.assertEqual(
+            layout.extract_block_addrs([65], layer_first=True)[0, 0].tolist(),
+            [k[65].data_ptr(), v[65].data_ptr(), 0],
+        )
+
     def test_minimax_m3_ascend_mixed_draft_pages_use_physical_stride(self):
         target = "model.language_model.model.layers.30.self_attn.attn"
         draft = "model.layers.60.self_attn.attn"

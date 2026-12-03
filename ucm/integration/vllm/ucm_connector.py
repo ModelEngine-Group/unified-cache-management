@@ -1344,7 +1344,8 @@ class MiniMaxM3KVCacheLayout(KVCacheLayout):
     flattens only real segments and therefore drops those ghost entries.
 
     Pages are dense internally, but their physical stride can exceed their
-    copy length, for example when Ascend exposes a padded draft KV view.
+    copy length, for example when Ascend interleaves Dense Attention K/V
+    pages or exposes a padded draft KV view.
     """
 
     @classmethod
