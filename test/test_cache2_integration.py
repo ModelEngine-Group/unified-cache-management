@@ -571,7 +571,7 @@ def test_invalid_device_id_warns_and_clears_fallback_rank(affinity):
 def test_ec_store_configures_capacity_and_local_geometry(
     worker, is_moe, local_dp_size, expected, dp_index
 ):
-    path = ROOT / "ucm/integration/vllm/ucm_ec_connector.py"
+    path = ROOT / "ucm/integration/vllm/ec/store_adapter.py"
     method = next(
         node
         for node in ast.parse(path.read_text(encoding="utf-8")).body
@@ -584,6 +584,7 @@ def test_ec_store_configures_capacity_and_local_geometry(
         "Any": object,
         "VllmConfig": object,
         "EncoderCacheLayout": object,
+        "UCMECConfig": type("UCMECConfig", (), {}),
         "UcmKVStoreBaseV1": object,
         "ECConnectorRole": roles,
         "UcmConnectorFactoryV1": NS(create_connector=factory),

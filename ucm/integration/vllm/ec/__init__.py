@@ -40,7 +40,6 @@ from ucm.integration.vllm.ec.common import (
     resolve_encoder_cache_width,
 )
 from ucm.integration.vllm.ec.scheduler import (
-    DirectCachePolicy,
     ECScheduler,
     EPDPolicy,
 )
@@ -51,7 +50,6 @@ from ucm.integration.vllm.ec.store_adapter import (
 from ucm.integration.vllm.ec.worker import ECWorker
 
 __all__ = [
-    "DirectCachePolicy",
     "ECItemKey",
     "ECLoadSpec",
     "ECScheduler",

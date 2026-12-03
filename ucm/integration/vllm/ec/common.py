@@ -203,6 +203,16 @@ def resolve_encoder_cache_layout(
     )
 
 
+def _hash_multimodal_config(mm_config: Any) -> str | None:
+    if mm_config is None:
+        return None
+    if hasattr(mm_config, "compile_factors"):
+        from vllm.config.utils import hash_config
+
+        return hash_config(mm_config)
+    return mm_config.compute_hash()
+
+
 def build_ec_hash_meta(
     vllm_config: VllmConfig,
     encoder_config: dict[str, Any],
@@ -214,8 +224,7 @@ def build_ec_hash_meta(
     if explicit is not None:
         namespace_source: str | tuple[Any, ...] = str(explicit)
     else:
-        mm_config = model_config.multimodal_config
-        mm_hash = mm_config.compute_hash() if mm_config is not None else None
+        mm_hash = _hash_multimodal_config(model_config.multimodal_config)
         namespace_source = (
             model_config.model,
             model_config.revision,
@@ -273,7 +282,6 @@ def make_chunk_ids(
 class UCMECConfig:
     """Validated, immutable configuration for UCM EC connector components."""
 
-    raw_ec_config: dict[str, Any]
     store_connector_name: str
     store_connector_config: dict[str, Any]
     layout: EncoderCacheLayout
@@ -334,7 +342,6 @@ class UCMECConfig:
             )
 
         return cls(
-            raw_ec_config=ec_config,
             store_connector_name=store_name,
             store_connector_config=store_config,
             layout=layout,
