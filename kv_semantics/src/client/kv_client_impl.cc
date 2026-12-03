@@ -198,6 +198,11 @@ Status KvClientImpl::Init(const KvClientConfig& config)
         return Status::Error(StatusCode::INVALID_ARGUMENT,
                              "at least one transport config is required");
     }
+
+    if (const auto status = logger::ApplyConfig(config.attrs, config.clientId); !status.ok()) {
+        return status;
+    }
+
     const auto namespaceAttr = config.transportConfigs.front().attrs.find("kv_ns_id");
     const auto configuredNamespaceId = namespaceAttr == config.transportConfigs.front().attrs.end()
                                            ? 0U
