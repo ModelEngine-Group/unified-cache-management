@@ -98,8 +98,8 @@ int main(int argc, char *argv[])
         }
         // 启动标记行（与完成标记对称）
         LOG_WARN("======Test Starting=======");
-        LOG_INFO("kvcTestTool v{} starting, test config: {}, kv client config: {}, input: {}", "0.1.0",
-                 configPath, kvClientConfPath, inputPath);
+        LOG_INFO("kvcTestTool v{} starting, test config: {}, kv client config: {}, input: {}",
+                 "0.1.0", configPath, kvClientConfPath, inputPath);
         config.Print();
 
         // ---- 调度器初始化：建链 + 值缓冲池分配注册（两模式共用）----
