@@ -42,7 +42,6 @@ void LogRateLimit(Level lv, std::string file, std::string func, int line, std::s
     }
 }
 
-// 显式落盘配置入口（转发至 Logger::ApplyConfig，契约见 spdlog_logger.h）。
 Status ApplyConfig(const std::unordered_map<std::string, std::string>& attrs,
                    const std::string& clientId)
 {

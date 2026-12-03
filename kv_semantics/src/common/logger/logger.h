@@ -49,15 +49,17 @@ void LogRateLimit(Level lv, const SourceLocation& loc, fmt::format_string<Args..
     LogRateLimit(lv, std::string(loc.file), std::string(loc.func), loc.line, std::move(msg));
 }
 
-// 显式落盘配置入口（LoadFromFile 解析后与 KvClientImpl::Init 接线转发）：
-// log.* 键族解析与 logger 重建细节见 spdlog_logger.h 的 Logger::ApplyConfig
-// 契约。
-// @param attrs 配置键值（log.* 前缀键被消费，其余忽略）
-// @param clientId 实例标识（文件名实例段来源；空则回退 pid）
-// @return 非法配置返回 INVALID_ARGUMENT（消息含键名/实际值/期望域），
-//         重建失败返回 INTERNAL_ERROR——调用方（Load/Init）直接上抛
-//         （fail-fast：日志配置错误不应静默运行）；已初始化且完整配置
-//         相同时为纯 no-op（Load→Init 同 conf 的第二遍零开销）
+// Entry point for log persistence config (wired from LoadFromFile and
+// KvClientImpl::Init); the full contract lives on Logger::ApplyConfig in
+// spdlog_logger.h.
+// @param attrs config key/values (log.* keys are consumed, the rest ignored)
+// @param clientId instance id for the file-name segment; empty falls back
+//        to the pid
+// @return INVALID_ARGUMENT for a configured-but-invalid value (message
+//         names the key) and INTERNAL_ERROR if the rebuild fails -- callers
+//         propagate both (fail-fast: bad log config must not run
+//         silently); a no-op when already initialized with the identical
+//         full config
 Status ApplyConfig(const std::unordered_map<std::string, std::string>& attrs,
                    const std::string& clientId);
 void Flush();

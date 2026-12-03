@@ -141,9 +141,9 @@ Status KvClientConfig::LoadFromFile(const std::string& configPath, KvClientConfi
 
     std::unordered_map<NodeId, NodeInfo> asuInfos;
     std::vector<std::pair<std::string, std::string>> transportFields;
-    // 解析期日志的攒槽（inference.engine 未识别值，重复键取最后一次）：
-    // 日志输出统一后移到主循环结束、logger 初始化之后（见循环后），避免
-    // 在 LOG 就绪前打印。
+    // Parse-time diagnostics buffered here (last occurrence wins) and
+    // emitted after the main loop, once the logger is initialized --
+    // nothing is printed before LOG is ready.
     std::string unrecognizedEngine;
     std::string line;
     while (std::getline(configFile, line)) {
@@ -183,7 +183,6 @@ Status KvClientConfig::LoadFromFile(const std::string& configPath, KvClientConfi
                 config.keyResolution.engine = InferenceEngine::SGLANG;
             } else {
                 config.keyResolution.engine = InferenceEngine::GENERIC;
-                // 警告后移（logger 初始化后统一输出，见主循环后）。
                 if (value != "generic") { unrecognizedEngine = value; }
             }
         } else if (key == "client.useBatchIoForSingleKey" ||
@@ -244,18 +243,18 @@ Status KvClientConfig::LoadFromFile(const std::string& configPath, KvClientConfi
         }
     }
 
-    // 日志初始化（解析完即初始化，LOG 先于一切解析期日志输出）：主循环
-    // 已把 log.* 键与 client.clientId 填进 config，此处按其初始化 logger
-    // ——随后本函数与 Init 侧的日志输出均有落点，不再产生「LOG 就绪前写
-    // 默认 pid 文件」的双文件问题。非法 log.* 值与目录/文件创建失败直接
-    // 上抛（fail-fast，消息含键名）；同 conf 的后续 Init 轮 ApplyConfig
-    // 幂等（同指纹 Rebuild 置换，无感）。
+    // Initialize the logger right after parsing: the loop above has filled
+    // config.attrs with the log.* keys and config.clientId, so every log
+    // below -- here and on the Init side -- lands in the configured file
+    // instead of a pre-init pid fallback file. Invalid values and
+    // directory/file failures propagate (fail-fast, the message names the
+    // key); a later Init with the same conf hits the dedup path and does
+    // not rebuild.
     if (const auto status = logger::ApplyConfig(config.attrs, config.clientId); !status.ok()) {
         return status;
     }
 
-    // 解析期日志（后移至此，logger 已就绪）：未识别引擎警告与 asu_ids
-    // 汇总（汇总行由解析结果重算，多条 asuIds 键合并为一条总数）。
+    // Parse-time diagnostics, deferred until here (the logger is ready).
     if (!unrecognizedEngine.empty()) {
         KV_WARN(
             "Unrecognized inference.engine='{}'; using generic key handling "

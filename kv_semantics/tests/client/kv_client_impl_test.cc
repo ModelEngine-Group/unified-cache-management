@@ -1108,14 +1108,16 @@ TEST(KvClientImplTest, Config_LoadFromFileProvidesClientInitConfig)
     }
 }
 
-// LoadFromFile 日志初始化接线（解析完即初始化，LOG 先于解析期日志输出）：
-// 主循环把 log.* 键与 client.clientId 填进 config，解析完成后按其初始化
-// logger——解析期日志（asu_ids 汇总行）落配置文件而非 LOG 就绪前的占位
-// 静默；非法 log.* 值在 Load 阶段直接返回 INVALID_ARGUMENT（fail-fast，
-// 消息含键名）。
+// LoadFromFile logger wiring (initialize right after parsing, LOG before
+// any parse-time log output): the main loop fills config.attrs with the
+// log.* keys and config.clientId, then the logger is initialized from them
+// -- the parse-time asu_ids summary lands in the configured file instead
+// of the pre-init placeholder silence. An invalid log.* value fails Load
+// with INVALID_ARGUMENT (fail-fast, message names the key).
 TEST(KvClientImplTest, Config_LoadFromFileInitializesLoggerAfterParse)
 {
-    // 场景一：合法 log.* 段——解析期日志落预扫描建好的配置文件。
+    // Scenario 1: a valid log.* section -- parse-time logs land in the
+    // configured file.
     {
         constexpr const char* kConfigPath = "kv_client_impl_prescan_log_ok_test.conf";
         const auto logDir =
@@ -1137,7 +1139,8 @@ TEST(KvClientImplTest, Config_LoadFromFileInitializesLoggerAfterParse)
         ASSERT_TRUE(status.ok()) << status.message;
         EXPECT_EQ(config.clientId, "prescan-ok");
         EXPECT_EQ(config.attrs.at("log.dir"), logDir.string());
-        // asu_ids 汇总行落配置文件（async logger：带 deadline 轮询内容出现）。
+        // The asu_ids summary line lands in the configured file (async
+        // logger: poll with a deadline).
         const auto logFile = logDir / "kvc_prescan-ok_info.log";
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
         bool found = false;
@@ -1156,7 +1159,8 @@ TEST(KvClientImplTest, Config_LoadFromFileInitializesLoggerAfterParse)
         std::filesystem::remove_all(logDir, ec);
     }
 
-    // 场景二：非法 log.level——Load 直接拒绝（INVALID_ARGUMENT + 键名）。
+    // Scenario 2: an invalid log.level -- Load rejects it outright
+    // (INVALID_ARGUMENT + key name).
     {
         constexpr const char* kConfigPath = "kv_client_impl_prescan_log_bad_test.conf";
         {

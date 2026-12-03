@@ -41,7 +41,6 @@ namespace kv::logger {
 
 constexpr size_t HASH_SLOT_NUM = 512;
 constexpr size_t HASH_CHAIN_LEN = 4;
-// 限流窗口默认（log.rate_limit_window_ms 缺省值；Config 与 Logger 共用）。
 constexpr uint64_t kDefaultRateLimitWindowMs = 60000;
 enum class Level { DEBUG, INFO, WARN, ERROR, CRITICAL };
 struct SourceLocation {
@@ -52,45 +51,47 @@ struct SourceLocation {
 
 const char* InternSourceString(std::string&& s);
 
-// Logger 落盘配置：log.* 键族（KvClientConfig::attrs 承载）的解析结果。
-// 全部字段带默认值，默认行为与历史现状一致——不配置即零行为变更。
-// 单文件承载全部达标级别日志（文件名固定带 _info 段，不按级别分文件）。
+// Parsed log.* config. Every field defaults to the pre-refactor behavior:
+// configuring nothing changes nothing. One file carries all passing levels
+// (the name keeps the _info segment; levels are not split across files).
 struct Config {
-    std::string dir{"kv_log"};       // 日志目录（不存在则创建；相对路径相对宿主 CWD）
-    std::string fileName;            // 空 = 自动生成 kvc_{instanceId}_info.log
-    std::string level{"info"};       // debug/info/warn/error/critical/off（已校验）
-    bool console{false};             // 控制台 sink 开关（默认关：嵌入推理框架的库不占宿主
-                                     // stdout，需要时 log.console=on 打开；文件侧恒开）
-    std::uint64_t maxFiles{3};       // 单实例保留的轮转文件个数（含压缩件）
-    std::uint64_t maxFileSizeMb{5};  // 单文件大小上限（MB），超出轮转
-    bool rateLimitEnabled{true};     // 调用点限流开关（KV_*_UNLIMITED 宏不受限流）
-    std::uint64_t rateLimitWindowMs{kDefaultRateLimitWindowMs};  // 限流窗口（毫秒）
-    std::uint32_t rateLimitMaxLogs{3};  // 窗口内单调用点条数上限（状态槽 count 2bits 硬上限 3）
-    std::string instanceId;             // 文件名实例段：clientId 或 pid 回退（已 sanitize）
+    std::string dir{"kv_log"};  // created if missing; relative to host CWD
+    std::string fileName;       // empty = auto kvc_{instanceId}_info.log
+    std::string level{"info"};  // validated spdlog level name
+    bool console{false};        // off by default: an embedded library must
+                                // not claim the host's stdout; file sink is
+                                // always on. log.console=on opts in.
+    std::uint64_t maxFiles{3};
+    std::uint64_t maxFileSizeMb{5};
+    bool rateLimitEnabled{true};  // KV_*_UNLIMITED macros bypass rate limiting
+    std::uint64_t rateLimitWindowMs{kDefaultRateLimitWindowMs};
+    std::uint32_t rateLimitMaxLogs{3};  // hard cap 3: the state slot packs count
+                                        // into 2 bits
+    std::string instanceId;             // file-name segment: clientId, or pid
+                                        // fallback (sanitized)
 };
 
-// log.* 九键解析（logger 落盘与限流配置的独立解析器，ApplyConfig 的第一步；
-// 单测可直接调用）：缺 key 用默认值（不配置=零行为变更）；**配了但非法**
-// （未知名/越界/非数字）返回 INVALID_ARGUMENT——错误消息含键名、实际值
-// 与期望域，随 Status 上抛给宿主（fail-fast：日志配置写错在 Load/Init
-// 阶段即暴露，不静默回落运行）。解析期不打日志（错误走 Status 通道，
-// 与日志系统自身是否就绪无关）。
-// @param attrs 配置键值（仅消费 log.* 前缀键，其余忽略）
-// @param clientId 实例标识（instanceId 段来源；空则回退 pid 段）
-// @param cfg 解析结果出参：函数入口即复位为默认值；成功时填全部字段，
-//            失败时内容为默认或部分填充（不可使用）
-// @return Status::OK 或 INVALID_ARGUMENT（消息自包含）
+// Parses the nine log.* keys. Missing keys keep defaults (zero behavior
+// change); a configured-but-invalid value returns INVALID_ARGUMENT with a
+// self-contained message (key name, actual value, expected domain) so the
+// host fails fast at Load/Init instead of silently running degraded. The
+// parser emits no logs itself -- errors ride the Status channel, independent
+// of logger readiness.
+// @param cfg out param, reset to defaults on entry; on failure it holds
+//            defaults/partial values and must not be used
 Status ParseLogConfig(const std::unordered_map<std::string, std::string>& attrs,
                       const std::string& clientId, Config& cfg);
 
 class Logger {
     std::mutex mutex_;
-    // 并发契约：Log() 的快路径无锁读、Rebuild() 锁内置换，两者可能并发；
-    // C++17 无 atomic<shared_ptr>，全部访问必须经 std::atomic_load/atomic_store
-    // 自由函数（libstdc++ 提供），禁止裸读写。
+    // Concurrency contract: Log() reads lock-free on the fast path while
+    // Rebuild() swaps under the mutex. C++17 has no atomic<shared_ptr>, so all
+    // access must go through the std::atomic_load/atomic_store free functions;
+    // raw reads/writes are forbidden.
     std::shared_ptr<spdlog::logger> logger_;
-    // 限流参数（log.rate_limit_*）：FilterCallSite 热路径 relaxed 读、
-    // ApplyConfig 运行期 relaxed 写——参数值自身无跨字段顺序依赖，relaxed 足够。
+    // Rate-limit knobs: FilterCallSite reads relaxed on the hot path, and
+    // ApplyConfig writes relaxed at runtime -- the values carry no cross-field
+    // ordering dependencies, so relaxed suffices.
     std::atomic<bool> rate_limit_enabled_{true};
     std::atomic<uint64_t> rate_limit_window_ms_{kDefaultRateLimitWindowMs};
     std::atomic<uint32_t> rate_limit_max_logs_{3};
@@ -102,9 +103,10 @@ public:
         register_crash_flush();
     }
 
-    // 崩溃 flush 信号注册：SIGSEGV/SIGABRT/SIGFPE/SIGILL 的 handler 仅
-    // Flush 后返回。刻意不注册 SIGINT——替换宿主 Ctrl+C 的默认终止行为
-    // （自定义 handler 返回后进程继续运行）对 dlopen 宿主是行为侵入。
+    // Crash flush: handlers for SIGSEGV/SIGABRT/SIGFPE/SIGILL only Flush and
+    // return. SIGINT is deliberately NOT hooked -- overriding the host's
+    // Ctrl+C default termination (a custom handler returning resumes the
+    // process) would intrude on dlopen hosts.
     void register_crash_flush()
     {
         std::signal(SIGSEGV, &_signal_handler);
@@ -127,15 +129,13 @@ public:
 
     bool FilterCallSite(const char* file, int line);
 
-    // 显式落盘配置入口（KvClientImpl::Init 接线）：解析 log.* 键族并强制
-    // 重建 logger。键值非法时 KV_WARN 并回落默认值，不报错不抛异常（库
-    // 语义：不能要求宿主必配日志键）；重建彻底失败（文件系统异常等）返回
-    // 非 OK 且保留旧 logger。first-writer-wins（同进程多实例的如实边界）：
-    // 首个生效配置的 dir/file_name/instanceId 指纹不同时，后续实例仅
-    // KV_WARN 提示并维持现状（返回 OK，不阻断 Init）。
-    // @param attrs 配置键值（log.* 前缀键被消费，其余忽略）
-    // @param clientId 实例标识（文件名实例段来源；空则回退 pid）
-    // @return 重建结果；调用方不应对失败阻断初始化（日志属可降级附属设施）
+    // Entry point for log persistence config (wired from LoadFromFile and
+    // KvClientImpl::Init). Invalid values return INVALID_ARGUMENT and a failed
+    // rebuild returns INTERNAL_ERROR -- callers propagate (fail fast: bad log
+    // config must not run silently). An already-initialized logger with an
+    // identical full config is a no-op. first-writer-wins: a later instance
+    // whose ownership signature (dir|fileName|instanceId) differs only gets a
+    // KV_WARN and the current config stays (returns OK).
     static Status ApplyConfig(const std::unordered_map<std::string, std::string>& attrs,
                               const std::string& clientId);
 
@@ -151,30 +151,35 @@ private:
 
     std::array<SlotData, HASH_SLOT_NUM> hash_slots_;
 
-    // first-writer-wins 状态（mutex_ 保护；仅 Rebuild 成功后写入）：
-    // activeSignature_ = "dir|fileName|instanceId" 指纹，非空即已有实例
-    // 占用进程级日志；activeOwnerId_ 供警告文本引用。MakePlaceholder 的
-    // 占位不占用（Init 前/无配置场景不设指纹，ApplyConfig 可正常接管）。
+    // first-writer-wins state (guarded by mutex_, written only after a
+    // successful Rebuild): activeSignature_ = "dir|fileName|instanceId";
+    // non-empty means some instance owns the process-level logger.
+    // activeOwnerId_ feeds the warning text. The MakePlaceholder placeholder
+    // does not claim ownership, so a later ApplyConfig can still take over.
     std::string activeSignature_;
     std::string activeOwnerId_;
 
-    // 重复初始化去重指纹（mutex_ 保护；仅 Rebuild 成功后写入）＝
-    // BuildFullSignature(cfg) 全字段指纹。非空且与本次相同 → 已初始化
-    // 不再初始化（跳过 Rebuild/限流参数重存）；配置真实变更时不同、
-    // 照常重建（level 运行期切换等语义依赖此路径）。
+    // Dedup signature (guarded by mutex_, written only after a successful
+    // Rebuild) = BuildFullSignature(cfg), covering every field. Equal to the
+    // current one -> already initialized with the same config: skip the
+    // rebuild and the rate-limit param rewrite. A real change (e.g. a runtime
+    // level switch) differs and still rebuilds.
     std::string lastAppliedFull_;
 
-    // 限流参数写入（ApplyConfig 在 Rebuild 成功路径调用：重建失败时整份
-    // 配置一致不生效，旧限流参数一并保留）。
+    // Called by ApplyConfig only on the successful Rebuild path: a failed
+    // rebuild keeps the whole config -- old rate-limit params included --
+    // consistently inactive.
     void StoreRateLimitParams(const Config& cfg);
 
-    // Init 前占位 logger：null sink + 级别 off——LOG 初始化前不打印日志、
-    // 不建文件与目录（ApplyConfig 的 Rebuild 成功后置换为真实 logger）。
+    // Pre-init placeholder: null sink + level off -- nothing is logged and no
+    // file/directory is created before LOG initialization; Rebuild swaps in
+    // the real logger.
     std::shared_ptr<spdlog::logger> MakePlaceholder();
 
-    // 按解析后的配置重建（锁内：构造新 sinks 成功后才 Flush+drop 旧的并
-    // 置换，失败保留现状）。锁内禁止 KV_ 宏（Log 路径会再取 mutex_ 死锁），
-    // 失败告警走 stderr。
+    // Rebuilds from a parsed config (under the mutex): swaps in the new
+    // logger only after the new sinks build, keeping the old one on failure.
+    // KV_ macros are forbidden here (Log re-enters mutex_ -> deadlock);
+    // failure alerts go to stderr.
     Status Rebuild(const Config& cfg);
 };
 

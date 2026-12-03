@@ -199,10 +199,9 @@ Status KvClientImpl::Init(const KvClientConfig& config)
                              "at least one transport config is required");
     }
 
-    // 日志落盘配置接线（log.* 键族经 attrs 直通）——LOG 初始化先行：
-    // 失败直接上抛（fail-fast）。两类错误：非法配置 INVALID_ARGUMENT
-    // （消息含键名/实际值/期望域，宿主修 conf 即解）；重建失败
-    // INTERNAL_ERROR（目录/sink 环境问题）。日志配置错误不应静默运行。
+    // Log persistence wiring: log.* keys ride config.attrs. Initialize the
+    // logger before anything else and propagate failures -- a broken log
+    // config must not run silently (contract on logger::ApplyConfig).
     if (const auto status = logger::ApplyConfig(config.attrs, config.clientId); !status.ok()) {
         return status;
     }

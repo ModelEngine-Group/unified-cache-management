@@ -36,15 +36,15 @@
 #include <spdlog/spdlog.h>
 #include <unistd.h>
 #include <vector>
-// 压缩轮转 sink 是 spdlog rotating_file_sink<std::mutex>（即 rotating_file_sink_mt）
-// 的模板特化：必须先于本翻译单元内任何 rotating_file_sink_mt 的使用包含，
-// 且特化仅在本翻译单元可见（全仓唯一使用点，勿改为经由其他头间接引入）。
+// compress_rotate_file_sink.h is a TU-local specialization of spdlog's
+// rotating_file_sink_mt: it must be included before any rotating_file_sink_mt
+// use below, and it must stay TU-local (this TU is the repo's only user --
+// do not pull it in through another header).
 #include "compress_rotate_file_sink.h"
 #include "logger.h"
 namespace kv::logger {
 namespace {
 
-// spdlog 注册名（pattern 中 %n 引用；drop/register 按此名操作）
 constexpr const char* kLoggerName = "client";
 
 constexpr uint32_t kRateLimitCountBits = 2;
@@ -53,24 +53,24 @@ constexpr size_t kHashMixMagic = 0x9e3779b97f4a7c15ULL;
 constexpr size_t kHashShiftLeft = 12;
 constexpr size_t kHashShiftRight = 4;
 
-// compress 特化 sink 的合法参数域：max_files 超过 200000 构造抛异常，为 0
-// 会触发其 rotate_ 死循环；max_size 为 0 构造抛异常。解析层前置校验。
+// Valid domain of the compress-rotating sink: max_files > 200000 throws in
+// its constructor and max_files == 0 spins forever in rotate_; enforced at
+// parse time so Rebuild never feeds the sink an invalid value.
 constexpr std::uint64_t kMaxFilesUpperBound = 200000;
-// maxFileSizeMb 上限：防 MB 到字节的换算溢出（1000000 MB = 1TB，足够任何日志文件）。
+// 1 TB is enough for any log file and keeps the MB-to-byte shift overflow-free.
 constexpr std::uint64_t kMaxFileSizeMbUpperBound = 1000000;
 
 spdlog::level::level_enum SpdLevels[] = {spdlog::level::debug, spdlog::level::info,
                                          spdlog::level::warn, spdlog::level::err,
                                          spdlog::level::critical};
 
-// instanceId 段字符白名单：字母/数字/点/下划线/连字符。
 bool IsSafeInstanceChar(char c)
 {
     return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '.' || c == '_' || c == '-';
 }
 
-// instanceId 段 sanitize：clientId 可能来自宿主任意配置，替换路径分隔符等
-// 文件名非法字符，防止其注入文件路径。
+// clientId is arbitrary host config: replace path separators and other
+// unsafe characters so it cannot inject into the file path.
 std::string SanitizeInstanceId(const std::string& raw)
 {
     std::string out = raw;
@@ -80,15 +80,14 @@ std::string SanitizeInstanceId(const std::string& raw)
     return out;
 }
 
-// pid 回退段："p" 前缀防与配置 clientId 混淆。
 std::string FallbackInstanceId() { return "p" + std::to_string(getpid()); }
 
-// 严格无符号整数解析（PR review：stoull 对 "-1" 不报错而是回绕为
-// UINT64_MAX——无上界域 [1, inf) 的 log.rate_limit_window_ms 会漏进合法
-// 范围，窗口回绕成 ~58 万年 = 事实关闭限流）。from_chars 天然拒绝负号
-// （无符号类型不接受 '-'）、末尾残留字符（"100abc"）、前导空白与溢出，
-// 且无异常路径。全串消费成功才置 out。
-// @return true=解析成功；false=任何非法形态（负号/残留/溢出/空串）
+// Strict unsigned parsing: std::stoull silently wraps "-1" to UINT64_MAX,
+// which would pass the unbounded [1, inf) check of log.rate_limit_window_ms
+// and turn the window into ~584k years. std::from_chars rejects a leading
+// '-', trailing garbage, leading whitespace, and overflow, with no exception
+// path; the whole string must be consumed.
+// @return true on success; false on any invalid form
 template <typename T>
 bool ParseStrictUnsigned(const std::string& text, T& out)
 {
@@ -109,8 +108,8 @@ std::string ToLowerValue(std::string value)
     return value;
 }
 
-// 宽容 bool 解析：on/off/true/false/1/0（大小写不敏感）。
-// @return 1=true 0=false -1=无法识别
+// Lenient bool parsing: on/off/true/false/1/0 (case-insensitive).
+// @return 1=true 0=false -1=unrecognized
 int ParseBoolValue(const std::string& value)
 {
     const std::string lower = ToLowerValue(value);
@@ -119,15 +118,16 @@ int ParseBoolValue(const std::string& value)
     return -1;
 }
 
-// first-writer-wins 比对指纹：dir|fileName|instanceId 三元组。
+// Ownership signature for first-writer-wins (dir|fileName|instanceId only).
 std::string BuildSignature(const Config& cfg)
 {
     return cfg.dir + "|" + cfg.fileName + "|" + cfg.instanceId;
 }
 
-// 重复初始化去重指纹：全部配置字段（含 level/限流——比 ownership 指纹宽）。
-// 已初始化且此指纹相同 → ApplyConfig 不再重建（Load→Init 同 conf 的第二遍
-// 为纯 no-op）；字段真实变更（如运行期切 level）时指纹随之变化，照常重建。
+// Full-config dedup signature -- deliberately wider than the ownership
+// signature above: equal to the last applied one, ApplyConfig is a no-op
+// (the LoadFromFile -> Init repeat with the same conf initializes once);
+// a real change (e.g. a runtime level switch) differs and still rebuilds.
 std::string BuildFullSignature(const Config& cfg)
 {
     return BuildSignature(cfg) + "|" + cfg.level + "|" + (cfg.console ? "1" : "0") + "|" +
@@ -136,18 +136,20 @@ std::string BuildFullSignature(const Config& cfg)
            std::to_string(cfg.rateLimitMaxLogs);
 }
 
-// 纯构造：按 cfg 组装 async_logger（不注册、不碰 Logger 状态，由调用方在
-// 锁内调用并 catch 异常）。失败途径：目录创建/sink 构造抛异常。
+// Pure construction: assembles the async_logger from cfg without registering
+// it or touching Logger state -- the caller runs this under the mutex and
+// catches the exceptions (dir creation / sink constructors).
 std::shared_ptr<spdlog::logger> BuildSpdLogger(const Config& cfg)
 {
     const std::string fileName =
         cfg.fileName.empty() ? "kvc_" + cfg.instanceId + "_info.log" : cfg.fileName;
     const std::string logPath = (std::filesystem::path(cfg.dir) / fileName).string();
-    std::filesystem::create_directories(cfg.dir);  // 幂等；失败抛 filesystem_error
+    std::filesystem::create_directories(cfg.dir);
 
     if (!spdlog::thread_pool()) { spdlog::init_thread_pool(8192, 1); }
     std::vector<spdlog::sink_ptr> sinks;
-    // 文件 sink 恒开（compress 特化：首写才打开，无日志进程不留空文件）。
+    // The file sink is always on; the compress specialization opens the file
+    // on first write, so a process that logs nothing leaves no empty file.
     sinks.push_back(std::make_shared<spdlog::sinks::rotating_file_sink_mt>(
         logPath, cfg.maxFileSizeMb * 1024 * 1024, cfg.maxFiles));
     if (cfg.console) { sinks.push_back(std::make_shared<spdlog::sinks::stdout_color_sink_mt>()); }
@@ -156,7 +158,6 @@ std::shared_ptr<spdlog::logger> BuildSpdLogger(const Config& cfg)
         kLoggerName, sinks.begin(), sinks.end(), spdlog::thread_pool(),
         spdlog::async_overflow_policy::overrun_oldest);
     logger->set_pattern("%Y-%m-%d %H:%M:%S.%f KV_%n [%^%L%$] %P,%t [%s:%#,%!]  %v");
-    // 级别同时作用于文件与控制台；from_str 认可 "warn" 别名。
     logger->set_level(spdlog::level::from_str(cfg.level));
     logger->flush_on(spdlog::level::warn);
     return logger;
@@ -164,36 +165,34 @@ std::shared_ptr<spdlog::logger> BuildSpdLogger(const Config& cfg)
 
 }  // namespace
 
-// log.* 九键解析：契约见 spdlog_logger.h 的函数注释。
 Status ParseLogConfig(const std::unordered_map<std::string, std::string>& attrs,
                       const std::string& clientId, Config& cfg)
 {
     cfg = Config{};
-    // instanceId：clientId 非空用之（sanitize 防路径注入），空回退 pid 段。
     cfg.instanceId = clientId.empty() ? FallbackInstanceId() : SanitizeInstanceId(clientId);
 
     auto find = [&attrs](const char* key) -> const std::string* {
         const auto it = attrs.find(key);
         return it == attrs.end() ? nullptr : &it->second;
     };
-    // 非法配置的错误返回：INVALID_ARGUMENT + 自包含消息（键名/实际值/期望域），
-    // 随 Status 上抛给宿主——不依赖日志系统自身就绪与否。
     auto invalid = [](const std::string& message) {
         return Status::Error(StatusCode::INVALID_ARGUMENT, message);
     };
 
-    // 空 value 视同未配置（保持默认）。
     const auto* dirValue = find("log.dir");
     if (dirValue != nullptr && !dirValue->empty()) { cfg.dir = *dirValue; }
 
-    // 空 file_name = 自动生成；显式配置则原样使用（实例隔离责任随之转移给配置者）。
+    // Unlike the keys above, no empty check: an empty file_name means
+    // auto-generate, and an explicit name is used verbatim (instance
+    // isolation is then the configurer's responsibility).
     const auto* fileNameValue = find("log.file_name");
     if (fileNameValue != nullptr) { cfg.fileName = *fileNameValue; }
 
     const auto* levelValue = find("log.level");
     if (levelValue != nullptr && !levelValue->empty()) {
         const std::string level = ToLowerValue(*levelValue);
-        // from_str 对未知名返回 off；显式 off 合法（全静默）。
+        // from_str returns off for unknown names (it never fails), so an
+        // explicit off must be told apart from an invalid value.
         const auto parsed = spdlog::level::from_str(level);
         if (parsed == spdlog::level::off && level != "off") {
             return invalid(
@@ -243,10 +242,11 @@ Status ParseLogConfig(const std::unordered_map<std::string, std::string>& attrs,
         cfg.maxFileSizeMb = parsed;
     }
 
-    // 限流三键（环境变量通道已退役，log.* 是唯一配置面）。开关与落盘键同款
-    // 宽容 bool 解析；窗口 0 拒绝（每条都开新窗口 = 事实关闭限流，语义歧义）；
-    // 条数域 [1, 3]——限流状态槽 count 字段 2 bits，超出即拒绝（取代旧
-    // 环境变量的 clamp 行为，非法显式化）。
+    // Rate-limit keys (the env-var channel is retired; log.* is the only
+    // surface). window_ms = 0 is rejected -- every entry opening a new window
+    // is rate limiting disabled under another name. max_logs is capped at 3
+    // by the 2-bit count field of the state slot; invalid values are rejected
+    // outright instead of the old env-var clamping.
     const auto* rateLimitEnabledValue = find("log.rate_limit_enabled");
     if (rateLimitEnabledValue != nullptr && !rateLimitEnabledValue->empty()) {
         const int parsed = ParseBoolValue(*rateLimitEnabledValue);
@@ -260,8 +260,6 @@ Status ParseLogConfig(const std::unordered_map<std::string, std::string>& attrs,
 
     const auto* rateLimitWindowValue = find("log.rate_limit_window_ms");
     if (rateLimitWindowValue != nullptr && !rateLimitWindowValue->empty()) {
-        // 严格解析（PR review 修复点）："-1" 经 stoull 回绕 UINT64_MAX 会
-        // 混过 [1, inf) 域检查——from_chars 直接拒绝负号，不再有回绕路径。
         std::uint64_t parsed{0};
         if (!ParseStrictUnsigned(*rateLimitWindowValue, parsed)) {
             return invalid(
@@ -390,15 +388,10 @@ bool Logger::FilterCallSite(const char* file, int line)
 
 std::shared_ptr<spdlog::logger> Logger::MakePlaceholder()
 {
-    // 无锁快路径（每条日志必经）：与 Rebuild 的置换并发，须原子读。
     if (auto cur = std::atomic_load(&this->logger_)) { return cur; }
     std::lock_guard<std::mutex> lg(this->mutex_);
     if (auto cur = std::atomic_load(&this->logger_)) { return cur; }
 
-    // LOG 初始化前不打印日志：null sink 丢弃一切、级别 off（IsEnabledFor
-    // 为 false，上游可跳过昂贵格式化），不建文件与目录、不占
-    // first-writer-wins 指纹。ApplyConfig 的 Rebuild 成功后置换为真实
-    // logger；此处建的占位随后 Flush（no-op）与 drop 置换，无残留。
     auto placeholder = spdlog::null_logger_mt(kLoggerName);
     placeholder->set_level(spdlog::level::off);
     std::atomic_store(&this->logger_, placeholder);
@@ -412,7 +405,8 @@ Status Logger::Rebuild(const Config& cfg)
     try {
         logger = BuildSpdLogger(cfg);
     } catch (const std::exception& e) {
-        // 锁内禁用 KV_ 宏：Log 路径会再次获取 mutex_ 造成死锁；失败告警走 stderr。
+        // No KV_ macros here: the Log path re-enters mutex_ (deadlock);
+        // stderr only.
         std::fprintf(stderr, "kv client logger rebuild failed: %s (keeping the previous logger)\n",
                      e.what());
         return Status::Error(StatusCode::INTERNAL_ERROR,
@@ -424,31 +418,28 @@ Status Logger::Rebuild(const Config& cfg)
         return Status::Error(StatusCode::INTERNAL_ERROR, "logger rebuild failed: unknown error");
     }
 
-    // 构造全部成功才退役旧 logger：Flush 排空旧异步队列（占位 logger 为
-    // null sink，no-op）、drop 撤注册后再注册新者。
     if (auto old = std::atomic_load(&this->logger_)) { old->flush(); }
-    spdlog::drop(kLoggerName);  // 未注册时为 no-op
+    spdlog::drop(kLoggerName);
     spdlog::register_logger(logger);
     spdlog::flush_every(std::chrono::seconds(1));
     std::atomic_store(&this->logger_, logger);
     activeSignature_ = BuildSignature(cfg);
     activeOwnerId_ = cfg.instanceId;
-    lastAppliedFull_ = BuildFullSignature(cfg);  // 去重指纹：成功生效后记录
+    lastAppliedFull_ = BuildFullSignature(cfg);
     return Status::OK();
 }
 
 Status Logger::ApplyConfig(const std::unordered_map<std::string, std::string>& attrs,
                            const std::string& clientId)
 {
-    // 解析在锁外进行；非法配置以 INVALID_ARGUMENT 上抛（消息自包含，
-    // 不依赖日志系统是否就绪），由调用方（LoadFromFile/Init）决定阻断。
     Config cfg;
     if (const auto status = ParseLogConfig(attrs, clientId, cfg); !status.ok()) { return status; }
     auto& inst = GetInstance();
 
-    // first-writer-wins（进程级单例的如实边界）：后续实例的配置指纹与首个
-    // 生效实例不同时警告并维持现状。并发 Init 下退化为后写者胜（低频路
-    // 径，警告尽力而为）。
+    // first-writer-wins: a later instance whose ownership signature differs
+    // only gets a warning and the current config stays. Degrades to
+    // last-writer-wins under concurrent Init (rare; the warning is
+    // best-effort).
     std::string oldSignature;
     std::string oldOwner;
     std::string lastAppliedFull;
@@ -466,16 +457,11 @@ Status Logger::ApplyConfig(const std::unordered_map<std::string, std::string>& a
             oldOwner);
         return Status::OK();
     }
-    // 重复初始化校验：已初始化且完整配置指纹相同（Load→Init 同 conf 的
-    // 第二遍）→ 不再初始化，跳过 Rebuild 与限流参数重存（零重建开销）。
-    // 指纹含全部字段，配置真实变更（运行期切 level/调限流）时不同、
-    // 照常走重建生效路径。
+    // Already initialized with an identical full config: a no-op (skips the
+    // rebuild and the rate-limit rewrite).
     if (!lastAppliedFull.empty() && lastAppliedFull == BuildFullSignature(cfg)) {
         return Status::OK();
     }
-    // 指纹通过且重建成功才生效限流参数（重建失败时整份配置一致不生效）；
-    // 同指纹配置变更走 Rebuild 路径，限流参数随之更新。限流三键不参与
-    // ownership 指纹比对（指纹管文件归属冲突），被拒时随整份配置一并忽略。
     const auto status = inst.Rebuild(cfg);
     if (!status.ok()) { return status; }
     inst.StoreRateLimitParams(cfg);
