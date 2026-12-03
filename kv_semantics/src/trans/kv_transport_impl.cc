@@ -33,7 +33,7 @@
 #include "kv_transport.h"
 #include "logger.h"
 #include "runtime/device.h"
-#include "trans_manager.h"
+#include "transport_manager.h"
 #include "trans_provider.h"
 #include "utils/trans_config_utils.h"
 
@@ -157,10 +157,10 @@ Status AsuTransportImpl::Init(const TransportConfig& config,
             config_.batchStoreIoNum, config_.batchLoadIoNum, config_.deleteIoNum,
             config_.queryIoNum);
 
-    // 连接恢复改由进程级全局 TransManager 驱动线程 tick（recoverySlot_
+    // 连接恢复改由进程级全局 TransportManager 驱动线程 tick（recoverySlot_
     // 注册）：此刻 connManager_ 已就绪，回调可安全执行；重试路径
     //（retryQueue_/retryWorker_）保持 per-transport 不变（v5 范围裁决）。
-    recoverySlot_ = TransManager::Instance().AcquireSlot(
+    recoverySlot_ = TransportManager::Instance().AcquireSlot(
         [this]() { connManager_->RunRecoverTick(); });
     connManager_->AttachExternalRecoverDriver();
 
@@ -228,7 +228,7 @@ Status AsuTransportImpl::Shutdown()
     // Cancel 任务与销毁之前——RunRecoverTick 的 RecoverGroup 会
     // CreateConnection 并挂载 MR，排空完成后才可触碰任务或销毁
     // connManager（与原 Shutdown 全序的相对顺序语义等价）。
-    TransManager::Instance().ReleaseSlot(recoverySlot_);
+    TransportManager::Instance().ReleaseSlot(recoverySlot_);
     recoverySlot_.reset();
     if (connManager_) { connManager_->DetachExternalRecoverDriver(); }
 
@@ -269,7 +269,7 @@ void AsuTransportImpl::Retire()
     // drain 在途 recover tick 后注销——此后不再被 tick = 断链不再重连
     //（放弃修复，不放弃服务：worker/completion/retry 线程与在途任务全
     // 部不动，终局清理由引用归零后的 Shutdown 全序完成）。
-    TransManager::Instance().ReleaseSlot(recoverySlot_);
+    TransportManager::Instance().ReleaseSlot(recoverySlot_);
     recoverySlot_ = nullptr;
     if (connManager_ != nullptr) {
         // 停止 patch 消费并收尾 pending（future 以 CANCELED 完成）。

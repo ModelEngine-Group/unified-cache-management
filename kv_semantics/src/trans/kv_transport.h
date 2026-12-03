@@ -103,7 +103,7 @@ public:
     }
 
     // Marks this transport as retired from active view service: the global
-    // TransManager stops scheduling connection recovery for it - no new
+    // TransportManager stops scheduling connection recovery for it - no new
     // traffic will be routed here, so broken links are NOT reconnected
     // anymore. In-flight tasks keep being served through whatever
     // connections remain: unsent sub-batches fail fast when no ACTIVE

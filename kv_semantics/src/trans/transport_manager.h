@@ -21,8 +21,8 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  * SOFTWARE.
  * */
-#ifndef UNIFIEDCACHE_TRANS_TRANS_MANAGER_H
-#define UNIFIEDCACHE_TRANS_TRANS_MANAGER_H
+#ifndef UNIFIEDCACHE_TRANS_TRANSPORT_MANAGER_H
+#define UNIFIEDCACHE_TRANS_TRANSPORT_MANAGER_H
 
 #include <atomic>
 #include <chrono>
@@ -36,7 +36,7 @@
 
 namespace kv {
 
-// 单个 transport 在全局 TransManager 的注册凭证，同时承载关停排空握手：
+// 单个 transport 在全局 TransportManager 的注册凭证，同时承载关停排空握手：
 // ReleaseSlot() 置位 stopping 并等待 active（该 transport 在途的 recover
 // tick 数）归零后才返回——调用方此后才可触碰或销毁 connManager。这是对
 // 现状「join 自身 per-transport recover 线程」的等价替代（全局线程不可被
@@ -76,10 +76,10 @@ struct TransportSlot {
 // 引用计数驱动（注册数 0→1 起、1→0 停）。刻意 leak（new 后永不 delete）
 // 以规避静态析构顺序与 dlclose 卸载顺序问题——最后一个 slot Release 后
 // 线程 join 退出，此后 dlclose 卸载映像安全。
-class TransManager {
+class TransportManager {
 public:
     // 进程级惰性单例（C++11 magic static 线程安全创建）。
-    static TransManager& Instance();
+    static TransportManager& Instance();
 
     // 注册一个 transport 的 recover tick 回调。注册数 0→1 时启动驱动
     // 线程。回调闭包必须存活到对应 ReleaseSlot 返回（排空握手保证）。
@@ -92,10 +92,10 @@ public:
     void ReleaseSlot(const std::shared_ptr<TransportSlot>& slot);
 
 private:
-    TransManager();
-    ~TransManager() = default;  // leaky 单例，析构实际不会执行
-    TransManager(const TransManager&) = delete;
-    TransManager& operator=(const TransManager&) = delete;
+    TransportManager();
+    ~TransportManager() = default;  // leaky 单例，析构实际不会执行
+    TransportManager(const TransportManager&) = delete;
+    TransportManager& operator=(const TransportManager&) = delete;
 
     // 线程状态机：kIdle（未启动）→ kRunning → kStopping（join 中）→
     // kIdle。全部状态迁移在 groupMu_ 内决策；join 一律在锁外执行

@@ -22,7 +22,7 @@
  * SOFTWARE.
  * */
 
-// TransManager 单测：全局连接恢复驱动的核心契约。
+// TransportManager 单测：全局连接恢复驱动的核心契约。
 //
 // 测试因子分解：
 //   F1 drain 握手    {慢回调在途时 Release 阻塞至回调返回}
@@ -39,13 +39,13 @@
 #include <memory>
 #include <thread>
 #include <utility>
-#include "trans_manager.h"
+#include "transport_manager.h"
 
 namespace kv::test {
 namespace {
 
 using kv::TransportSlot;
-using kv::TransManager;
+using kv::TransportManager;
 
 constexpr auto kTickGrace = std::chrono::milliseconds(600);   // tick 间隔的等待余量
 constexpr auto kStopGrace = std::chrono::milliseconds(250);   // 停止判定的静默窗口
@@ -65,17 +65,17 @@ bool WaitFor(std::chrono::milliseconds limit, const std::function<bool()>& predi
 }  // namespace
 
 // F2/F4：注册后驱动线程以 100ms 节奏 tick；Release 后停止；幂等重入安全。
-TEST(TransManagerTest, TicksThenStopsAndReleaseIsIdempotent)
+TEST(TransportManagerTest, TicksThenStopsAndReleaseIsIdempotent)
 {
     std::atomic<int> ticks{0};
-    auto slot = TransManager::Instance().AcquireSlot([&ticks] { ++ticks; });
+    auto slot = TransportManager::Instance().AcquireSlot([&ticks] { ++ticks; });
 
     EXPECT_TRUE(WaitFor(kTickGrace, [&ticks] { return ticks.load() >= 1; }))
         << "driver thread must tick a registered slot within the grace window";
 
-    TransManager::Instance().ReleaseSlot(slot);
-    TransManager::Instance().ReleaseSlot(slot);  // 二次注销：幂等，不得崩溃
-    TransManager::Instance().ReleaseSlot(nullptr);
+    TransportManager::Instance().ReleaseSlot(slot);
+    TransportManager::Instance().ReleaseSlot(slot);  // 二次注销：幂等，不得崩溃
+    TransportManager::Instance().ReleaseSlot(nullptr);
 
     const int ticksAtStop = ticks.load();
     std::this_thread::sleep_for(kStopGrace);
@@ -84,11 +84,11 @@ TEST(TransManagerTest, TicksThenStopsAndReleaseIsIdempotent)
 
 // F1：在途慢回调期间 ReleaseSlot 阻塞，直至回调返回（drain 握手）——
 // 释放方此后才可安全触碰回调捕获的资源。
-TEST(TransManagerTest, ReleaseSlotDrainsInFlightCallback)
+TEST(TransportManagerTest, ReleaseSlotDrainsInFlightCallback)
 {
     std::atomic<bool> entered{false};
     std::atomic<int> finished{0};
-    auto slot = TransManager::Instance().AcquireSlot([&] {
+    auto slot = TransportManager::Instance().AcquireSlot([&] {
         entered.store(true);
         std::this_thread::sleep_for(kSlowCallbackMs);
         finished.fetch_add(1);
@@ -98,7 +98,7 @@ TEST(TransManagerTest, ReleaseSlotDrainsInFlightCallback)
 
     // Release 在慢回调在途时发起：必须阻塞至回调返回（active 归零）。
     auto releaseFuture = std::async(std::launch::async, [&slot] {
-        TransManager::Instance().ReleaseSlot(slot);
+        TransportManager::Instance().ReleaseSlot(slot);
     });
     ASSERT_EQ(releaseFuture.wait_for(std::chrono::seconds(5)), std::future_status::ready)
         << "ReleaseSlot must not hang, but must not return before the in-flight tick";
@@ -107,31 +107,31 @@ TEST(TransManagerTest, ReleaseSlotDrainsInFlightCallback)
 
 // F3：多轮 Acquire/Release 走 0→1→0→1 循环，线程重启后 tick 恢复
 //（tests 中多 client 先后创建/销毁场景，设计 R5）。
-TEST(TransManagerTest, DriverRestartsAcrossAcquireReleaseCycles)
+TEST(TransportManagerTest, DriverRestartsAcrossAcquireReleaseCycles)
 {
     for (int round = 0; round < 3; ++round) {
         std::atomic<int> ticks{0};
-        auto slot = TransManager::Instance().AcquireSlot([&ticks] { ++ticks; });
+        auto slot = TransportManager::Instance().AcquireSlot([&ticks] { ++ticks; });
         EXPECT_TRUE(WaitFor(kTickGrace, [&ticks] { return ticks.load() >= 1; }))
             << "round " << round << ": restarted driver must tick a newly registered slot";
-        TransManager::Instance().ReleaseSlot(slot);
+        TransportManager::Instance().ReleaseSlot(slot);
     }
 }
 
 // F4（Retire 语义的 slot 层等价）：Release 后再注册同语义新 slot，
 // 单例状态未被破坏，新 slot 正常被 tick。
-TEST(TransManagerTest, SlotUsableAfterPriorRelease)
+TEST(TransportManagerTest, SlotUsableAfterPriorRelease)
 {
     std::atomic<int> firstTicks{0};
-    auto first = TransManager::Instance().AcquireSlot([&firstTicks] { ++firstTicks; });
+    auto first = TransportManager::Instance().AcquireSlot([&firstTicks] { ++firstTicks; });
     EXPECT_TRUE(WaitFor(kTickGrace, [&firstTicks] { return firstTicks.load() >= 1; }));
-    TransManager::Instance().ReleaseSlot(first);
+    TransportManager::Instance().ReleaseSlot(first);
 
     std::atomic<int> secondTicks{0};
-    auto second = TransManager::Instance().AcquireSlot([&secondTicks] { ++secondTicks; });
+    auto second = TransportManager::Instance().AcquireSlot([&secondTicks] { ++secondTicks; });
     EXPECT_TRUE(WaitFor(kTickGrace, [&secondTicks] { return secondTicks.load() >= 1; }))
         << "a fresh slot must be ticked after a previous slot was released";
-    TransManager::Instance().ReleaseSlot(second);
+    TransportManager::Instance().ReleaseSlot(second);
 }
 
 }  // namespace kv::test
