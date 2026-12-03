@@ -87,6 +87,7 @@ def make_engine(args, store_root: Path):
 
         adapt_patch(is_global_patch=True)
 
+    from vllm import __version_tuple__ as vllm_version_tuple
     from vllm.config import AttentionConfig
     from vllm.engine.arg_utils import EngineArgs
 
@@ -153,15 +154,15 @@ def make_engine(args, store_root: Path):
         engine_kwargs["cp_kv_cache_interleave_size"] = args.cp_kv_cache_interleave_size
 
     engine = EngineArgs(**engine_kwargs).create_engine_config()
-    if not engine.use_v2_model_runner:
+    # vLLM 0.34 removed Model Runner V1 and the runner selector.
+    if vllm_version_tuple[:2] < (0, 34) and not engine.use_v2_model_runner:
         raise ValueError("This model-check requires the platform's MRV2 path")
     return engine
 
 
 def install_ascend_worker(engine) -> None:
+    from vllm import __version_tuple__ as vllm_version_tuple
     from vllm_ascend.ascend_config import init_ascend_config
-    from vllm_ascend.ascend_forward_context import sync_v2_extra_kwargs
-    from vllm_ascend.mrv2_utils import apply_v2_model_runner_config_patch
     from vllm_ascend.utils import (
         adapt_patch,
         register_ascend_customop,
@@ -169,8 +170,12 @@ def install_ascend_worker(engine) -> None:
     )
 
     set_potential_max_tokens(engine)
-    apply_v2_model_runner_config_patch()
-    sync_v2_extra_kwargs(engine)
+    if vllm_version_tuple[:2] < (0, 34):
+        from vllm_ascend.ascend_forward_context import sync_v2_extra_kwargs
+        from vllm_ascend.mrv2_utils import apply_v2_model_runner_config_patch
+
+        apply_v2_model_runner_config_patch()
+        sync_v2_extra_kwargs(engine)
     adapt_patch()
     from vllm_ascend import ops
     from vllm_ascend.patch.worker.patch_kda_recoverssm import patch_kda_recoverssm
@@ -427,23 +432,44 @@ def allocate(
     from vllm.v1.worker.gpu import attn_utils, model_runner
     from vllm.v1.worker.utils import AttentionGroup
 
+    # KV cache planning moved out of kv_cache_utils on newer vLLM releases.
+    if hasattr(kv_cache_utils, "get_kv_cache_configs"):
+        kv_cache_planning = kv_cache_utils
+    else:
+        from vllm.v1.core import kv_cache_planning
+
     is_ascend = engine.device_config.device_type == "npu"
     cleanup.enter_context(set_current_vllm_config(engine))
     if is_ascend:
         install_ascend_worker(engine)
+
+    cache_builder = None
+    if hasattr(kv_cache_planning, "get_global_kv_cache_groups"):
+        from vllm.v1.core.kv_cache_config_builder import get_kv_cache_config_builder
+
+        cache_builder = get_kv_cache_config_builder(engine)
+
+    if is_ascend:
         live = (
             model_runner.get_kv_cache_spec,
             model_runner.init_kv_cache.__globals__["allocate_kv_cache"],
             model_runner.init_kv_cache.__globals__["bind_kv_cache_to_layers"],
             attn_utils.prepare_kernel_block_sizes,
-            kv_cache_utils.get_kv_cache_configs.__globals__[
-                "get_kv_cache_config_from_groups"
-            ],
-            kv_cache_utils.resolve_kv_cache_block_sizes,
         )
+        if cache_builder is None:
+            live += (
+                kv_cache_planning.get_kv_cache_configs.__globals__[
+                    "get_kv_cache_config_from_groups"
+                ],
+                kv_cache_utils.resolve_kv_cache_block_sizes,
+            )
+        else:
+            live += (cache_builder.get_kv_cache_config_from_groups,)
         for fn in live:
             if not fn.__module__.startswith("vllm_ascend."):
-                raise RuntimeError(f"Ascend MRV2 patch missing at {fn.__name__}")
+                raise RuntimeError(
+                    f"Expected Ascend MRV2 implementation at {fn.__name__}"
+                )
 
     parallel = engine.parallel_config
     rank = int(os.environ.get("RANK", "0"))
@@ -517,20 +543,46 @@ def allocate(
     )
 
     def _plan_kv_configs():
+        if cache_builder is not None:
+            # Match EngineCore's grouping and interleave before sizing each PP rank.
+            all_specs = gather(specs)
+            global_groups = kv_cache_planning.get_global_kv_cache_groups(
+                engine, all_specs
+            )
+            engine.adjust_dcp_kv_cache_interleave_size(global_groups)
+
         if kv_mib is None:
-            groups = kv_cache_utils.get_kv_cache_groups(engine, dict(specs))
+            if cache_builder is None:
+                groups = kv_cache_planning.get_kv_cache_groups(engine, dict(specs))
+                per_req = kv_cache_planning._max_memory_usage_bytes_from_groups(
+                    engine, groups
+                )
+                one_block = kv_cache_planning._pool_bytes_per_block(engine, groups)
+            else:
+                groups = kv_cache_planning._project_kv_cache_groups_to_worker(
+                    global_groups, specs
+                )
+                per_req = kv_cache_planning._max_memory_usage_bytes_from_groups(
+                    cache_builder, engine, groups
+                )
+                one_block = kv_cache_planning._pool_bytes_per_block_from_builder(
+                    cache_builder, engine, groups
+                )
             # Reserve enough blocks for two requests (cold write + hot reload).
-            per_req = kv_cache_utils._max_memory_usage_bytes_from_groups(engine, groups)
-            one_block = kv_cache_utils._pool_bytes_per_block(engine, groups)
             kv_bytes = per_req * 2 + one_block * 4
         else:
             kv_bytes = kv_mib << 20
 
-        all_inputs = gather((specs, kv_bytes))
-        all_specs, budgets = zip(*all_inputs)
-        configs = kv_cache_utils.get_kv_cache_configs(
-            engine, list(all_specs), list(budgets)
-        )
+        if cache_builder is None:
+            all_specs, budgets = zip(*gather((specs, kv_bytes)))
+            configs = kv_cache_planning.get_kv_cache_configs(
+                engine, list(all_specs), list(budgets)
+            )
+        else:
+            budgets = gather(kv_bytes)
+            configs = kv_cache_planning.get_kv_cache_configs(
+                engine, all_specs, budgets, global_groups
+            )
         for cfg in configs:
             cfg.kv_cache_layout = packing.name
         w_cfg = configs[rank]
@@ -544,7 +596,8 @@ def allocate(
             group.kv_cache_spec.block_size for group in active_groups
         )
         kv_cache_utils.update_kv_cache_capacity(engine, s_cfg)
-        engine.adjust_dcp_kv_cache_interleave_size(w_cfg)
+        if cache_builder is None:
+            engine.adjust_dcp_kv_cache_interleave_size(w_cfg)
         if (
             auto_dcp_interleave
             and engine.parallel_config.decode_context_parallel_size > 1
