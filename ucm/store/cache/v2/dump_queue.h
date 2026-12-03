@@ -125,18 +125,23 @@ public:
     void Submit(TaskPtr task, WaiterPtr waiter)
     {
         waiter->Up();
+        /* Count before the task is visible. Otherwise the consumer can finish
+         * and settle before this thread records the dump, leaving inflight stuck. */
+        const auto taskId = task->id;
+        const auto shardCount = task->desc.size();
+        auto blockIds = UniqueOwners(task);
+        NoteDumpReserved(blockIds);
         if (waiting_.TryPush({task, waiter})) {
-            /* Count the dump as soon as it is queued. A delete that arrives
-             * before the D2H thread starts still waits for this commit. */
-            NoteDumpSubmitted(UniqueOwners(task));
+            NoteDumpPublished(blockIds);
             Metrics::UpdateStats(NAME_TO_METRIC_ID("cache_dump_waiting_enqueue_total"), 1.0);
             Metrics::UpdateStats(NAME_TO_METRIC_ID("cache_dump_waiting_bytes_total"),
-                                 static_cast<double>(shardBytes_ * task->desc.size()));
+                                 static_cast<double>(shardBytes_ * shardCount));
             return;
         }
-        UC_ERROR("Waiting queue full, submit dump task({}) failed.", task->id);
+        NoteDumpWithdrawn(blockIds);
+        UC_ERROR("Waiting queue full, submit dump task({}) failed.", taskId);
         Metrics::UpdateStats(NAME_TO_METRIC_ID("cache_dump_queue_full_total"), 1.0);
-        failureSet_->Insert(task->id);
+        failureSet_->Insert(taskId);
         waiter->Done();
     }
     void Close()
@@ -196,10 +201,20 @@ private:
         }
         return blockIds;
     }
-    void NoteDumpSubmitted(const std::vector<Detail::BlockId>& blockIds)
+    void NoteDumpReserved(const std::vector<Detail::BlockId>& blockIds)
     {
         if (lifecycle_ == nullptr) { return; }
-        for (const auto& blockId : blockIds) { lifecycle_->OnDumpSubmitted(blockId); }
+        for (const auto& blockId : blockIds) { lifecycle_->OnDumpReserved(blockId); }
+    }
+    void NoteDumpPublished(const std::vector<Detail::BlockId>& blockIds)
+    {
+        if (lifecycle_ == nullptr) { return; }
+        for (const auto& blockId : blockIds) { lifecycle_->OnDumpPublished(blockId); }
+    }
+    void NoteDumpWithdrawn(const std::vector<Detail::BlockId>& blockIds)
+    {
+        if (lifecycle_ == nullptr) { return; }
+        for (const auto& blockId : blockIds) { lifecycle_->OnDumpWithdrawn(blockId); }
     }
     void NoteDumpSettled(const std::vector<Detail::BlockId>& blockIds)
     {

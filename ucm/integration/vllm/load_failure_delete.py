@@ -25,7 +25,7 @@
 """Decide which rank deletes blocks after a load failure.
 
 The scheduler enqueues the delete and returns. A dump that is reported after
-that request is a newer write, so its blocks are removed from the pending set
+that request is a newer write, so its blocks are removed from the deleting set
 and the queued delete is cancelled.
 """
 
@@ -53,22 +53,35 @@ class LoadFailureDeletes:
     """Track block ids whose bad dump should be removed."""
 
     def __init__(self) -> None:
-        self._armed: set[bytes] = set()
+        self._deleting_block_ids: set[bytes] = set()
 
     def on_failure(self, block_ids: list[bytes]) -> list[bytes]:
-        """Arm these blocks and return the ids to delete."""
+        """Record these blocks and return the ids to delete."""
         delete_ids: list[bytes] = []
         seen: set[bytes] = set()
         for block_id in block_ids:
             if block_id in seen:
                 continue
             seen.add(block_id)
-            self._armed.add(block_id)
+            self._deleting_block_ids.add(block_id)
             delete_ids.append(block_id)
         return delete_ids
 
     def on_dump_success(self, block_ids: list[bytes]) -> list[bytes]:
-        """Cancel armed blocks that a later dump has rewritten."""
-        cancel_ids = [block_id for block_id in block_ids if block_id in self._armed]
-        self._armed.difference_update(cancel_ids)
+        """Cancel blocks in the deleting set that a later dump has rewritten."""
+        cancel_ids = [
+            block_id for block_id in block_ids if block_id in self._deleting_block_ids
+        ]
+        self._deleting_block_ids.difference_update(cancel_ids)
         return cancel_ids
+
+    def prefix_before_deleting(self, block_ids: list[bytes]) -> list[bytes]:
+        """Return the leading ids that lookup may still hit.
+
+        The first id in the deleting set ends the prefix. A later good dump
+        removes that id, so the following lookup can see the rewritten block.
+        """
+        for index, block_id in enumerate(block_ids):
+            if block_id in self._deleting_block_ids:
+                return block_ids[:index]
+        return block_ids

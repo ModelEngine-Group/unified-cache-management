@@ -28,11 +28,17 @@
 namespace UC::Cache2 {
 
 /* Dump start/finish signals so a queued block delete can wait out the write
- * that was already in flight, and skip a write that started later. */
+ * that was already in flight, and skip a write that started later.
+ *
+ * Reserve before the task is visible to the consumer. Publish only after the
+ * queue accepts it; that is what may cancel a delete. Withdraw a reservation
+ * when the queue rejects the task, without cancelling a delete. */
 class DumpLifecycle {
 public:
     virtual ~DumpLifecycle() = default;
-    virtual void OnDumpSubmitted(const Detail::BlockId& blockId) = 0;
+    virtual void OnDumpReserved(const Detail::BlockId& blockId) = 0;
+    virtual void OnDumpPublished(const Detail::BlockId& blockId) = 0;
+    virtual void OnDumpWithdrawn(const Detail::BlockId& blockId) = 0;
     virtual void OnDumpSettled(const Detail::BlockId& blockId) = 0;
 };
 

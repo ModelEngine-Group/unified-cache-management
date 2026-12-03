@@ -28,12 +28,12 @@ class RankGateTests(unittest.TestCase):
 
 
 class LoadFailureDeletesTests(unittest.TestCase):
-    def test_failure_arms_each_block_once(self):
+    def test_failure_records_each_block_once(self):
         tracker = LoadFailureDeletes()
         self.assertEqual(tracker.on_failure([b"a", b"a", b"b"]), [b"a", b"b"])
         self.assertEqual(tracker.on_failure([]), [])
 
-    def test_same_step_dump_of_the_failed_blocks_stays_armed(self):
+    def test_same_step_dump_of_the_failed_blocks_stays_deleting(self):
         """The dump reported with the failure is the bad copy and must be removed."""
         tracker = LoadFailureDeletes()
         failed = tracker.on_failure([b"bad", b"other"])
@@ -43,11 +43,24 @@ class LoadFailureDeletesTests(unittest.TestCase):
         self.assertEqual(tracker.on_dump_success([b"bad"]), [b"bad"])
         self.assertEqual(tracker.on_dump_success([b"bad"]), [])
 
-    def test_later_dump_cancels_only_armed_blocks(self):
+    def test_later_dump_cancels_only_deleting_blocks(self):
         tracker = LoadFailureDeletes()
         tracker.on_failure([b"bad"])
         self.assertEqual(tracker.on_dump_success([b"fresh", b"bad"]), [b"bad"])
         self.assertEqual(tracker.on_dump_success([b"fresh"]), [])
+
+    def test_lookup_prefix_stops_at_deleting_block(self):
+        tracker = LoadFailureDeletes()
+        tracker.on_failure([b"bad"])
+        self.assertEqual(
+            tracker.prefix_before_deleting([b"ok", b"bad", b"tail"]), [b"ok"]
+        )
+        self.assertEqual(tracker.prefix_before_deleting([b"bad", b"tail"]), [])
+        self.assertEqual(tracker.prefix_before_deleting([b"ok"]), [b"ok"])
+        tracker.on_dump_success([b"bad"])
+        self.assertEqual(
+            tracker.prefix_before_deleting([b"ok", b"bad"]), [b"ok", b"bad"]
+        )
 
 
 if __name__ == "__main__":
