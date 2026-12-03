@@ -36,10 +36,8 @@
 #include <spdlog/spdlog.h>
 #include <unistd.h>
 #include <vector>
-// compress_rotate_file_sink.h is a TU-local specialization of spdlog's
-// rotating_file_sink_mt: it must be included before any rotating_file_sink_mt
-// use below, and it must stay TU-local (this TU is the repo's only user --
-// do not pull it in through another header).
+// TU-local specialization of spdlog's rotating_file_sink_mt: include it
+// before any use below, and keep it TU-local (only user in the repo).
 #include "compress_rotate_file_sink.h"
 #include "logger.h"
 namespace kv::logger {
@@ -53,11 +51,9 @@ constexpr size_t kHashMixMagic = 0x9e3779b97f4a7c15ULL;
 constexpr size_t kHashShiftLeft = 12;
 constexpr size_t kHashShiftRight = 4;
 
-// Valid domain of the compress-rotating sink: max_files > 200000 throws in
-// its constructor and max_files == 0 spins forever in rotate_; enforced at
-// parse time so Rebuild never feeds the sink an invalid value.
+// Sink domain: max_files > 200000 throws in its constructor, == 0 spins in
+// rotate_ forever.
 constexpr std::uint64_t kMaxFilesUpperBound = 200000;
-// 1 TB is enough for any log file and keeps the MB-to-byte shift overflow-free.
 constexpr std::uint64_t kMaxFileSizeMbUpperBound = 1000000;
 
 spdlog::level::level_enum SpdLevels[] = {spdlog::level::debug, spdlog::level::info,
@@ -69,8 +65,6 @@ bool IsSafeInstanceChar(char c)
     return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '.' || c == '_' || c == '-';
 }
 
-// clientId is arbitrary host config: replace path separators and other
-// unsafe characters so it cannot inject into the file path.
 std::string SanitizeInstanceId(const std::string& raw)
 {
     std::string out = raw;
@@ -82,12 +76,8 @@ std::string SanitizeInstanceId(const std::string& raw)
 
 std::string FallbackInstanceId() { return "p" + std::to_string(getpid()); }
 
-// Strict unsigned parsing: std::stoull silently wraps "-1" to UINT64_MAX,
-// which would pass the unbounded [1, inf) check of log.rate_limit_window_ms
-// and turn the window into ~584k years. std::from_chars rejects a leading
-// '-', trailing garbage, leading whitespace, and overflow, with no exception
-// path; the whole string must be consumed.
-// @return true on success; false on any invalid form
+// Strict parsing: stoull silently wraps "-1" to UINT64_MAX, which would
+// pass the unbounded [1, inf) window check. from_chars rejects it.
 template <typename T>
 bool ParseStrictUnsigned(const std::string& text, T& out)
 {
@@ -108,8 +98,6 @@ std::string ToLowerValue(std::string value)
     return value;
 }
 
-// Lenient bool parsing: on/off/true/false/1/0 (case-insensitive).
-// @return 1=true 0=false -1=unrecognized
 int ParseBoolValue(const std::string& value)
 {
     const std::string lower = ToLowerValue(value);
@@ -118,16 +106,13 @@ int ParseBoolValue(const std::string& value)
     return -1;
 }
 
-// Ownership signature for first-writer-wins (dir|fileName|instanceId only).
 std::string BuildSignature(const Config& cfg)
 {
     return cfg.dir + "|" + cfg.fileName + "|" + cfg.instanceId;
 }
 
-// Full-config dedup signature -- deliberately wider than the ownership
-// signature above: equal to the last applied one, ApplyConfig is a no-op
-// (the LoadFromFile -> Init repeat with the same conf initializes once);
-// a real change (e.g. a runtime level switch) differs and still rebuilds.
+// Full-config dedup signature, wider than the ownership signature above:
+// equal -> no-op; a real change (e.g. level switch) differs -> rebuild.
 std::string BuildFullSignature(const Config& cfg)
 {
     return BuildSignature(cfg) + "|" + cfg.level + "|" + (cfg.console ? "1" : "0") + "|" +
@@ -136,9 +121,6 @@ std::string BuildFullSignature(const Config& cfg)
            std::to_string(cfg.rateLimitMaxLogs);
 }
 
-// Pure construction: assembles the async_logger from cfg without registering
-// it or touching Logger state -- the caller runs this under the mutex and
-// catches the exceptions (dir creation / sink constructors).
 std::shared_ptr<spdlog::logger> BuildSpdLogger(const Config& cfg)
 {
     const std::string fileName =
@@ -148,8 +130,6 @@ std::shared_ptr<spdlog::logger> BuildSpdLogger(const Config& cfg)
 
     if (!spdlog::thread_pool()) { spdlog::init_thread_pool(8192, 1); }
     std::vector<spdlog::sink_ptr> sinks;
-    // The file sink is always on; the compress specialization opens the file
-    // on first write, so a process that logs nothing leaves no empty file.
     sinks.push_back(std::make_shared<spdlog::sinks::rotating_file_sink_mt>(
         logPath, cfg.maxFileSizeMb * 1024 * 1024, cfg.maxFiles));
     if (cfg.console) { sinks.push_back(std::make_shared<spdlog::sinks::stdout_color_sink_mt>()); }
@@ -182,17 +162,15 @@ Status ParseLogConfig(const std::unordered_map<std::string, std::string>& attrs,
     const auto* dirValue = find("log.dir");
     if (dirValue != nullptr && !dirValue->empty()) { cfg.dir = *dirValue; }
 
-    // Unlike the keys above, no empty check: an empty file_name means
-    // auto-generate, and an explicit name is used verbatim (instance
-    // isolation is then the configurer's responsibility).
+    // Unlike other keys, an empty file_name means auto-generate.
     const auto* fileNameValue = find("log.file_name");
     if (fileNameValue != nullptr) { cfg.fileName = *fileNameValue; }
 
     const auto* levelValue = find("log.level");
     if (levelValue != nullptr && !levelValue->empty()) {
         const std::string level = ToLowerValue(*levelValue);
-        // from_str returns off for unknown names (it never fails), so an
-        // explicit off must be told apart from an invalid value.
+        // from_str returns off for unknown names, so off must be told apart
+        // from invalid.
         const auto parsed = spdlog::level::from_str(level);
         if (parsed == spdlog::level::off && level != "off") {
             return invalid(
@@ -242,11 +220,8 @@ Status ParseLogConfig(const std::unordered_map<std::string, std::string>& attrs,
         cfg.maxFileSizeMb = parsed;
     }
 
-    // Rate-limit keys (the env-var channel is retired; log.* is the only
-    // surface). window_ms = 0 is rejected -- every entry opening a new window
-    // is rate limiting disabled under another name. max_logs is capped at 3
-    // by the 2-bit count field of the state slot; invalid values are rejected
-    // outright instead of the old env-var clamping.
+    // window_ms=0 rejected (rate limiting off by another name); max_logs
+    // capped at 3 by the 2-bit count field of the state slot.
     const auto* rateLimitEnabledValue = find("log.rate_limit_enabled");
     if (rateLimitEnabledValue != nullptr && !rateLimitEnabledValue->empty()) {
         const int parsed = ParseBoolValue(*rateLimitEnabledValue);
@@ -405,8 +380,6 @@ Status Logger::Rebuild(const Config& cfg)
     try {
         logger = BuildSpdLogger(cfg);
     } catch (const std::exception& e) {
-        // No KV_ macros here: the Log path re-enters mutex_ (deadlock);
-        // stderr only.
         std::fprintf(stderr, "kv client logger rebuild failed: %s (keeping the previous logger)\n",
                      e.what());
         return Status::Error(StatusCode::INTERNAL_ERROR,
@@ -436,10 +409,7 @@ Status Logger::ApplyConfig(const std::unordered_map<std::string, std::string>& a
     if (const auto status = ParseLogConfig(attrs, clientId, cfg); !status.ok()) { return status; }
     auto& inst = GetInstance();
 
-    // first-writer-wins: a later instance whose ownership signature differs
-    // only gets a warning and the current config stays. Degrades to
-    // last-writer-wins under concurrent Init (rare; the warning is
-    // best-effort).
+    // first-writer-wins: a differing later config only gets a warning.
     std::string oldSignature;
     std::string oldOwner;
     std::string lastAppliedFull;
@@ -457,8 +427,6 @@ Status Logger::ApplyConfig(const std::unordered_map<std::string, std::string>& a
             oldOwner);
         return Status::OK();
     }
-    // Already initialized with an identical full config: a no-op (skips the
-    // rebuild and the rate-limit rewrite).
     if (!lastAppliedFull.empty() && lastAppliedFull == BuildFullSignature(cfg)) {
         return Status::OK();
     }

@@ -199,9 +199,6 @@ Status KvClientImpl::Init(const KvClientConfig& config)
                              "at least one transport config is required");
     }
 
-    // Log persistence wiring: log.* keys ride config.attrs. Initialize the
-    // logger before anything else and propagate failures -- a broken log
-    // config must not run silently (contract on logger::ApplyConfig).
     if (const auto status = logger::ApplyConfig(config.attrs, config.clientId); !status.ok()) {
         return status;
     }

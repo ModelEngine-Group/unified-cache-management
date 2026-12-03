@@ -1108,16 +1108,10 @@ TEST(KvClientImplTest, Config_LoadFromFileProvidesClientInitConfig)
     }
 }
 
-// LoadFromFile logger wiring (initialize right after parsing, LOG before
-// any parse-time log output): the main loop fills config.attrs with the
-// log.* keys and config.clientId, then the logger is initialized from them
-// -- the parse-time asu_ids summary lands in the configured file instead
-// of the pre-init placeholder silence. An invalid log.* value fails Load
-// with INVALID_ARGUMENT (fail-fast, message names the key).
+// Load initializes the logger from the parsed log.* keys; invalid values
+// fail Load.
 TEST(KvClientImplTest, Config_LoadFromFileInitializesLoggerAfterParse)
 {
-    // Scenario 1: a valid log.* section -- parse-time logs land in the
-    // configured file.
     {
         constexpr const char* kConfigPath = "kv_client_impl_prescan_log_ok_test.conf";
         const auto logDir =
@@ -1139,8 +1133,6 @@ TEST(KvClientImplTest, Config_LoadFromFileInitializesLoggerAfterParse)
         ASSERT_TRUE(status.ok()) << status.message;
         EXPECT_EQ(config.clientId, "prescan-ok");
         EXPECT_EQ(config.attrs.at("log.dir"), logDir.string());
-        // The asu_ids summary line lands in the configured file (async
-        // logger: poll with a deadline).
         const auto logFile = logDir / "kvc_prescan-ok_info.log";
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
         bool found = false;
@@ -1159,8 +1151,6 @@ TEST(KvClientImplTest, Config_LoadFromFileInitializesLoggerAfterParse)
         std::filesystem::remove_all(logDir, ec);
     }
 
-    // Scenario 2: an invalid log.level -- Load rejects it outright
-    // (INVALID_ARGUMENT + key name).
     {
         constexpr const char* kConfigPath = "kv_client_impl_prescan_log_bad_test.conf";
         {

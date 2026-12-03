@@ -49,17 +49,8 @@ void LogRateLimit(Level lv, const SourceLocation& loc, fmt::format_string<Args..
     LogRateLimit(lv, std::string(loc.file), std::string(loc.func), loc.line, std::move(msg));
 }
 
-// Entry point for log persistence config (wired from LoadFromFile and
-// KvClientImpl::Init); the full contract lives on Logger::ApplyConfig in
-// spdlog_logger.h.
-// @param attrs config key/values (log.* keys are consumed, the rest ignored)
-// @param clientId instance id for the file-name segment; empty falls back
-//        to the pid
-// @return INVALID_ARGUMENT for a configured-but-invalid value (message
-//         names the key) and INTERNAL_ERROR if the rebuild fails -- callers
-//         propagate both (fail-fast: bad log config must not run
-//         silently); a no-op when already initialized with the identical
-//         full config
+// Invalid log.* values return INVALID_ARGUMENT (fail-fast); see
+// Logger::ApplyConfig in spdlog_logger.h for the full contract.
 Status ApplyConfig(const std::unordered_map<std::string, std::string>& attrs,
                    const std::string& clientId);
 void Flush();

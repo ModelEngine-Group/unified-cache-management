@@ -141,9 +141,7 @@ Status KvClientConfig::LoadFromFile(const std::string& configPath, KvClientConfi
 
     std::unordered_map<NodeId, NodeInfo> asuInfos;
     std::vector<std::pair<std::string, std::string>> transportFields;
-    // Parse-time diagnostics buffered here (last occurrence wins) and
-    // emitted after the main loop, once the logger is initialized --
-    // nothing is printed before LOG is ready.
+    // Buffered; warned after the logger is initialized below.
     std::string unrecognizedEngine;
     std::string line;
     while (std::getline(configFile, line)) {
@@ -243,18 +241,11 @@ Status KvClientConfig::LoadFromFile(const std::string& configPath, KvClientConfi
         }
     }
 
-    // Initialize the logger right after parsing: the loop above has filled
-    // config.attrs with the log.* keys and config.clientId, so every log
-    // below -- here and on the Init side -- lands in the configured file
-    // instead of a pre-init pid fallback file. Invalid values and
-    // directory/file failures propagate (fail-fast, the message names the
-    // key); a later Init with the same conf hits the dedup path and does
-    // not rebuild.
+    // Initialize the logger from the parsed log.* keys before any log output.
     if (const auto status = logger::ApplyConfig(config.attrs, config.clientId); !status.ok()) {
         return status;
     }
 
-    // Parse-time diagnostics, deferred until here (the logger is ready).
     if (!unrecognizedEngine.empty()) {
         KV_WARN(
             "Unrecognized inference.engine='{}'; using generic key handling "

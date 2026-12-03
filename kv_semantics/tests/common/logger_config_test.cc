@@ -22,24 +22,9 @@
  * SOFTWARE.
  * */
 
-// Unit tests for log persistence and rate-limit config (log.* keys).
-//
-// Factor decomposition:
-//   F1 parsing       { defaults / all-key overrides / invalid values /
-//                      boundaries / rate-limit domain checks }
-//   F2 instance id   { clientId passthrough / pid fallback / sanitization }
-//   F3 persistence   { auto file name / explicit file name / level rebuild }
-//   F4 shared state  { first-writer-wins / pre-init placeholder silence }
-// Assertions target ParseLogConfig (out param + Status) and ApplyConfig's
-// on-disk artifacts (filesystem). Invalid-config errors are asserted via
-// the Status channel -- no dependency on logger readiness.
-//
-// Execution precondition: gtest_discover_tests runs each case in its own
-// process (current tests/CMakeLists.txt), so the process-level Logger
-// singleton is fresh in every case and cases share no state. If cases ever
-// run in one process, the placeholder-silence case must run before the
-// first ApplyConfig. The console sink is only covered through parse
-// assertions (capturing stdout is not worth it).
+// gtest_discover_tests runs each case in its own process, so the Logger
+// singleton is fresh per case. If cases ever batch in one process, the
+// placeholder-silence case must run before the first ApplyConfig.
 
 #include <atomic>
 #include <chrono>
@@ -62,9 +47,7 @@ using kv::logger::ApplyConfig;
 using kv::logger::Level;
 using kv::logger::ParseLogConfig;
 
-// Flush() on an async logger only posts a flush message to the writer
-// thread and returns immediately -- the main thread cannot wait for the
-// write, so file-based assertions converge via deadline polling.
+// Flush() is async: file-based assertions converge via deadline polling.
 bool WaitForFile(const std::filesystem::path& file,
                  std::chrono::milliseconds limit = std::chrono::milliseconds(2000))
 {
@@ -76,9 +59,6 @@ bool WaitForFile(const std::filesystem::path& file,
     return std::filesystem::exists(file);
 }
 
-// Poll until the needle appears (proof the writer thread has processed that
-// message); only then do "the other file never appeared" assertions have a
-// timing basis.
 bool WaitForFileContent(const std::filesystem::path& file, const std::string& needle,
                         std::chrono::milliseconds limit = std::chrono::milliseconds(2000))
 {
@@ -95,8 +75,6 @@ bool WaitForFileContent(const std::filesystem::path& file, const std::string& ne
     return false;
 }
 
-// Unique temp log dir (RAII: created on construction, removed recursively
-// on destruction; pid + in-process counter keeps instances unique).
 class TempLogDir {
 public:
     TempLogDir()
@@ -130,8 +108,6 @@ private:
 
 }  // namespace
 
-// F1: empty attrs keep every default (configuring nothing changes nothing)
-// + F2: pid fallback segment.
 TEST(LoggerConfigTest, ParseLogConfigDefaults)
 {
     kv::logger::Config cfg;
@@ -140,17 +116,15 @@ TEST(LoggerConfigTest, ParseLogConfigDefaults)
     EXPECT_EQ(cfg.dir, "kv_log");
     EXPECT_TRUE(cfg.fileName.empty());
     EXPECT_EQ(cfg.level, "info");
-    EXPECT_FALSE(cfg.console);  // off by default: a library must not claim the host's stdout
+    EXPECT_FALSE(cfg.console);
     EXPECT_EQ(cfg.maxFiles, 3u);
     EXPECT_EQ(cfg.maxFileSizeMb, 5u);
-    // Rate-limit defaults match the retired env-var defaults (on / 60s / 3).
     EXPECT_TRUE(cfg.rateLimitEnabled);
     EXPECT_EQ(cfg.rateLimitWindowMs, 60000u);
     EXPECT_EQ(cfg.rateLimitMaxLogs, 3u);
     EXPECT_EQ(cfg.instanceId, "p" + std::to_string(getpid()));
 }
 
-// F1: all nine keys overridden + case-insensitivity + legal boundary values.
 TEST(LoggerConfigTest, ParseLogConfigOverridesAllKeys)
 {
     const std::unordered_map<std::string, std::string> attrs{
@@ -168,7 +142,7 @@ TEST(LoggerConfigTest, ParseLogConfigOverridesAllKeys)
     ASSERT_TRUE(ParseLogConfig(attrs, "inst42", cfg).ok());
     EXPECT_EQ(cfg.dir, "/var/tmp/kvc");
     EXPECT_EQ(cfg.fileName, "my.log");
-    EXPECT_EQ(cfg.level, "warn");  // case-insensitive, stored lowercased
+    EXPECT_EQ(cfg.level, "warn");
     EXPECT_TRUE(cfg.console);
     EXPECT_EQ(cfg.maxFiles, 10u);
     EXPECT_EQ(cfg.maxFileSizeMb, 42u);
@@ -182,8 +156,7 @@ TEST(LoggerConfigTest, ParseLogConfigOverridesAllKeys)
                     {
                         {"log.max_files",        "1"  },
                         {"log.max_file_size_mb", "1"  },
-                        {"log.level",            "off"}, // explicit off is legal (full silence)
-                        // an empty value counts as unset (legal)
+                        {"log.level",            "off"},
                         {"log.dir",              ""   },
     },
                     "m", minCfg)
@@ -194,21 +167,14 @@ TEST(LoggerConfigTest, ParseLogConfigOverridesAllKeys)
     EXPECT_EQ(minCfg.dir, "kv_log");
 }
 
-// F1: configured-but-invalid values return INVALID_ARGUMENT (fail-fast --
-// surfaced at Load/Init with a self-contained message naming the key).
 TEST(LoggerConfigTest, ParseLogConfigInvalidValuesRejected)
 {
     const std::vector<std::unordered_map<std::string, std::string>> badCases{
-        {{"log.level", "verbose"}},
-        {{"log.console", "maybe"}},
-        {{"log.max_files", "0"}},       // 0 spins rotate_ forever
-        {{"log.max_files", "200001"}},  // above the sink constructor limit
-        {{"log.max_files", "nan"}},
-        {{"log.max_file_size_mb", "0"}},  // 0 throws in the sink constructor
-        {{"log.max_file_size_mb", "big"}},
-        {{"log.max_files", "10abc"}},  // trailing garbage (stoull silently took 10)
-        {{"log.max_file_size_mb",
-          " 42"}},  // leading whitespace (stoull skipped it, from_chars rejects)
+        {{"log.level", "verbose"}},      {{"log.console", "maybe"}},
+        {{"log.max_files", "0"}},  // 0 spins rotate_ forever
+        {{"log.max_files", "200001"}},   {{"log.max_files", "nan"}},
+        {{"log.max_file_size_mb", "0"}}, {{"log.max_file_size_mb", "big"}},
+        {{"log.max_files", "10abc"}},    {{"log.max_file_size_mb", " 42"}},
     };
     for (const auto& attrs : badCases) {
         kv::logger::Config cfg;
@@ -219,22 +185,17 @@ TEST(LoggerConfigTest, ParseLogConfigInvalidValuesRejected)
     }
 }
 
-// F1: rate-limit domain checks (v1.2 moved these keys into log.*): window 0
-// (rate limiting disabled under another name) and a count above the 2-bit
-// state-slot cap both return INVALID_ARGUMENT -- outright rejection
-// replaces the old env-var silent clamping.
 TEST(LoggerConfigTest, ParseLogConfigRateLimitDomainChecks)
 {
     const std::vector<std::unordered_map<std::string, std::string>> badCases{
         {{"log.rate_limit_enabled", "maybe"}},
-        {{"log.rate_limit_window_ms", "0"}},  // 0 = every entry opens a new window: rejected
+        {{"log.rate_limit_window_ms", "0"}},
         {{"log.rate_limit_window_ms", "nan"}},
-        {{"log.rate_limit_window_ms", "-1"}},  // PR review fix: stoull wraps to UINT64_MAX
-                                               // and slips past the [1, inf) check
+        {{"log.rate_limit_window_ms", "-1"}},  // stoull would wrap this to UINT64_MAX
         {{"log.rate_limit_max_logs", "0"}},
         {{"log.rate_limit_max_logs", "4"}},  // 2-bit count field caps at 3
         {{"log.rate_limit_max_logs", "big"}},
-        {{"log.rate_limit_max_logs", "-1"}},  // stoul wraps to ULONG_MAX (strict parsing rejects)
+        {{"log.rate_limit_max_logs", "-1"}},
     };
     for (const auto& attrs : badCases) {
         kv::logger::Config cfg;
@@ -244,7 +205,6 @@ TEST(LoggerConfigTest, ParseLogConfigRateLimitDomainChecks)
             << "case: message must name the offending key";
     }
 
-    // Legal boundaries: window lower bound 1, count bounds [1, 3].
     kv::logger::Config edgeCfg;
     ASSERT_TRUE(ParseLogConfig(
                     {
@@ -257,8 +217,6 @@ TEST(LoggerConfigTest, ParseLogConfigRateLimitDomainChecks)
     EXPECT_EQ(edgeCfg.rateLimitMaxLogs, 3u);
 }
 
-// F2: path separators and other unsafe filename characters in clientId are
-// sanitized to the whitelist.
 TEST(LoggerConfigTest, ParseLogConfigSanitizesInstanceId)
 {
     kv::logger::Config cfg;
@@ -266,9 +224,7 @@ TEST(LoggerConfigTest, ParseLogConfigSanitizesInstanceId)
     EXPECT_EQ(cfg.instanceId, "a_b_c_d_e_");
 }
 
-// F3: the auto file name kvc_{instanceId}_info.log lands on disk (the
-// compress specialization opens on first write -- an entry must actually be
-// logged before the file can be asserted).
+// The compress sink opens on first write: log before asserting the file.
 TEST(LoggerConfigTest, ApplyConfigCreatesInstanceFile)
 {
     TempLogDir dir;
@@ -283,7 +239,6 @@ TEST(LoggerConfigTest, ApplyConfigCreatesInstanceFile)
     EXPECT_TRUE(WaitForFile(dir.path() / "kvc_id1_info.log"));
 }
 
-// F3: an explicit file_name is used verbatim (no instance segment).
 TEST(LoggerConfigTest, ApplyConfigExplicitFileName)
 {
     TempLogDir dir;
@@ -299,8 +254,7 @@ TEST(LoggerConfigTest, ApplyConfigExplicitFileName)
     EXPECT_TRUE(WaitForFile(dir.path() / "custom_instance.log"));
 }
 
-// F3: reconfiguring under the same ownership signature (level is excluded
-// from it) forces a rebuild, and the new level filter takes effect at once.
+// level stays out of the ownership signature: same-signature reconfig rebuilds.
 TEST(LoggerConfigTest, ApplyConfigLevelRebuildTakesEffect)
 {
     TempLogDir dir;
@@ -325,11 +279,7 @@ TEST(LoggerConfigTest, ApplyConfigLevelRebuildTakesEffect)
     EXPECT_TRUE(kv::logger::isEnabledFor(Level::ERROR));
 }
 
-// F4: first-writer-wins -- a later instance with a different signature only
-// gets a warning and the first config stays (returns OK, Init not blocked,
-// B never lands on disk). B's file would only appear once B's config was
-// accepted, so the "B does not exist" assertion leans on the second marker
-// having been written first.
+// "B never appears" is only sound once the second marker is on disk.
 TEST(LoggerConfigTest, FirstWriterWinsKeepsFirstConfig)
 {
     TempLogDir dirA;
@@ -356,12 +306,7 @@ TEST(LoggerConfigTest, FirstWriterWinsKeepsFirstConfig)
     EXPECT_FALSE(std::filesystem::exists(dirB.path() / "kvc_idB_info.log"));
 }
 
-// F4: applying the identical config again is a no-op (full-config
-// signature dedup, skipping the rebuild). The skip itself is not externally
-// observable -- it is equivalent to rebuilding -- so this case locks the
-// skip path's behavior: logging continues after the second apply, while a
-// real change under the same ownership signature still rebuilds (covered by
-// ApplyConfigLevelRebuildTakesEffect).
+// Dedup itself is unobservable; this locks that logging still works after it.
 TEST(LoggerConfigTest, RepeatApplySameConfigKeepsLogging)
 {
     TempLogDir dir;
@@ -375,8 +320,6 @@ TEST(LoggerConfigTest, RepeatApplySameConfigKeepsLogging)
     kv::logger::Flush();
     EXPECT_TRUE(WaitForFileContent(dir.path() / "kvc_idR_info.log", "first marker"));
 
-    // Second apply with the same config (the LoadFromFile -> Init repeat):
-    // deduped away, logging keeps working.
     EXPECT_TRUE(ApplyConfig(
                     {
                         {"log.dir", dir.str()}
@@ -388,14 +331,9 @@ TEST(LoggerConfigTest, RepeatApplySameConfigKeepsLogging)
     EXPECT_TRUE(WaitForFileContent(dir.path() / "kvc_idR_info.log", "second marker after dedup"));
 }
 
-// F4: nothing is printed before LOG initialization (ApplyConfig) -- the
-// placeholder logger is a null sink (level off): logging creates neither a
-// file nor a directory. Precondition in the file header: this must be the
-// first log use in the process.
+// Must be the first log use in the process (fresh singleton per case).
 TEST(LoggerConfigTest, PlaceholderSilentBeforeApplyConfig)
 {
-    // Defensive: clear any stale kv_log in CWD so the "does not exist"
-    // assertion attributes to placeholder silence.
     std::error_code ec;
     std::filesystem::remove_all("kv_log", ec);
     KV_INFO_UNLIMITED("placeholder silence marker before any ApplyConfig");
