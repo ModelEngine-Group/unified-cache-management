@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <future>
 #include <gtest/gtest.h>
@@ -17,11 +18,13 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 #include "kv_metrics/metrics.h"
+#include "logger/logger.h"
 #include "router/router.h"
 #include "transport/asu_transport_pool.h"
 #include "utils/config_utils.h"
@@ -1102,6 +1105,68 @@ TEST(KvClientImplTest, Config_LoadFromFileProvidesClientInitConfig)
         EXPECT_EQ(state->initConfigs[nodeId].qpNum, std::uint32_t{3});
         EXPECT_EQ(state->initConfigs[nodeId].maxErrorCount, std::uint32_t{5});
         EXPECT_EQ(state->initConfigs[nodeId].completionPollSpinLimit, std::size_t{23});
+    }
+}
+
+// Load initializes the logger from the parsed log.* keys; invalid values
+// fail Load.
+TEST(KvClientImplTest, Config_LoadFromFileInitializesLoggerAfterParse)
+{
+    {
+        constexpr const char* kConfigPath = "kv_client_impl_prescan_log_ok_test.conf";
+        const auto logDir =
+            std::filesystem::temp_directory_path() / ("kv_prescan_ok_" + std::to_string(getpid()));
+        std::filesystem::create_directories(logDir);
+        {
+            std::ofstream configFile{kConfigPath};
+            ASSERT_TRUE(configFile.is_open());
+            configFile << "client.client_id=prescan-ok\n";
+            configFile << "log.dir=" << logDir.string() << "\n";
+            configFile << "transport.asuIds=10,20\n";
+        }
+
+        KvClientConfig config;
+        const auto status = KvClientConfig::LoadFromFile(kConfigPath, config);
+        std::remove(kConfigPath);
+        kv::logger::Flush();
+
+        ASSERT_TRUE(status.ok()) << status.message;
+        EXPECT_EQ(config.clientId, "prescan-ok");
+        EXPECT_EQ(config.attrs.at("log.dir"), logDir.string());
+        const auto logFile = logDir / "kvc_prescan-ok_info.log";
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        bool found = false;
+        while (std::chrono::steady_clock::now() < deadline && !found) {
+            if (std::filesystem::exists(logFile)) {
+                std::ifstream in{logFile, std::ios::binary};
+                const std::string content{std::istreambuf_iterator<char>{in},
+                                          std::istreambuf_iterator<char>{}};
+                found = content.find("asu_ids") != std::string::npos;
+            }
+            if (!found) { std::this_thread::sleep_for(std::chrono::milliseconds(5)); }
+        }
+        EXPECT_TRUE(found) << "prescan-built log file must contain parse-time asu_ids line";
+
+        std::error_code ec;
+        std::filesystem::remove_all(logDir, ec);
+    }
+
+    {
+        constexpr const char* kConfigPath = "kv_client_impl_prescan_log_bad_test.conf";
+        {
+            std::ofstream configFile{kConfigPath};
+            ASSERT_TRUE(configFile.is_open());
+            configFile << "client.client_id=prescan-bad\n";
+            configFile << "log.level=verbose\n";
+            configFile << "transport.asuIds=10\n";
+        }
+
+        KvClientConfig config;
+        const auto status = KvClientConfig::LoadFromFile(kConfigPath, config);
+        std::remove(kConfigPath);
+
+        EXPECT_EQ(status.code, StatusCode::INVALID_ARGUMENT);
+        EXPECT_NE(status.message.find("log.level"), std::string::npos);
     }
 }
 

@@ -4,7 +4,7 @@
  * Copyright (c) 2026 Huawei Technologies Co., Ltd. All rights reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
- * of this software and associated documentation files (the "Software"), to deal
+ * of this software and associated documentation files ("the Software"), to deal
  * in the Software without restriction, including without limitation the rights
  * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
  * copies of the Software, and to permit persons to whom the Software is
@@ -23,25 +23,249 @@
  * */
 
 #include <algorithm>
+#include <cctype>
+#include <charconv>
 #include <chrono>
+#include <cstdio>
+#include <filesystem>
+#include <memory>
 #include <mutex>
 #include <spdlog/async.h>
-#include <spdlog/cfg/helpers.h>
-#include <spdlog/details/os.h>
+#include <spdlog/sinks/null_sink.h>
 #include <spdlog/sinks/stdout_color_sinks.h>
 #include <spdlog/spdlog.h>
 #include <unistd.h>
+#include <vector>
+// TU-local specialization of spdlog's rotating_file_sink_mt: include it
+// before any use below, and keep it TU-local (only user in the repo).
 #include "compress_rotate_file_sink.h"
 #include "logger.h"
 namespace kv::logger {
+namespace {
+
+constexpr const char* kLoggerName = "client";
+
 constexpr uint32_t kRateLimitCountBits = 2;
 constexpr uint64_t kRateLimitCountMask = (1u << kRateLimitCountBits) - 1u;
 constexpr size_t kHashMixMagic = 0x9e3779b97f4a7c15ULL;
 constexpr size_t kHashShiftLeft = 12;
 constexpr size_t kHashShiftRight = 4;
-static spdlog::level::level_enum SpdLevels[] = {spdlog::level::debug, spdlog::level::info,
-                                                spdlog::level::warn, spdlog::level::err,
-                                                spdlog::level::critical};
+
+// Sink domain: max_files > 200000 throws in its constructor, == 0 spins in
+// rotate_ forever.
+constexpr std::uint64_t kMaxFilesUpperBound = 200000;
+constexpr std::uint64_t kMaxFileSizeMbUpperBound = 1000000;
+
+spdlog::level::level_enum SpdLevels[] = {spdlog::level::debug, spdlog::level::info,
+                                         spdlog::level::warn, spdlog::level::err,
+                                         spdlog::level::critical};
+
+bool IsSafeInstanceChar(char c)
+{
+    return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '.' || c == '_' || c == '-';
+}
+
+std::string SanitizeInstanceId(const std::string& raw)
+{
+    std::string out = raw;
+    for (char& c : out) {
+        if (!IsSafeInstanceChar(c)) { c = '_'; }
+    }
+    return out;
+}
+
+std::string FallbackInstanceId() { return "p" + std::to_string(getpid()); }
+
+// Strict parsing: stoull silently wraps "-1" to UINT64_MAX, which would
+// pass the unbounded [1, inf) window check. from_chars rejects it.
+template <typename T>
+bool ParseStrictUnsigned(const std::string& text, T& out)
+{
+    if (text.empty() || text.front() == '-') { return false; }
+    const char* first = text.data();
+    const char* last = first + text.size();
+    T value{};
+    const auto result = std::from_chars(first, last, value);
+    if (result.ec != std::errc{} || result.ptr != last) { return false; }
+    out = value;
+    return true;
+}
+
+std::string ToLowerValue(std::string value)
+{
+    std::transform(value.begin(), value.end(), value.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return value;
+}
+
+int ParseBoolValue(const std::string& value)
+{
+    const std::string lower = ToLowerValue(value);
+    if (lower == "on" || lower == "true" || lower == "1") { return 1; }
+    if (lower == "off" || lower == "false" || lower == "0") { return 0; }
+    return -1;
+}
+
+std::string BuildSignature(const Config& cfg)
+{
+    return cfg.dir + "|" + cfg.fileName + "|" + cfg.instanceId;
+}
+
+// Full-config dedup signature, wider than the ownership signature above:
+// equal -> no-op; a real change (e.g. level switch) differs -> rebuild.
+std::string BuildFullSignature(const Config& cfg)
+{
+    return BuildSignature(cfg) + "|" + cfg.level + "|" + (cfg.console ? "1" : "0") + "|" +
+           std::to_string(cfg.maxFiles) + "|" + std::to_string(cfg.maxFileSizeMb) + "|" +
+           (cfg.rateLimitEnabled ? "1" : "0") + "|" + std::to_string(cfg.rateLimitWindowMs) + "|" +
+           std::to_string(cfg.rateLimitMaxLogs);
+}
+
+std::shared_ptr<spdlog::logger> BuildSpdLogger(const Config& cfg)
+{
+    const std::string fileName =
+        cfg.fileName.empty() ? "kvc_" + cfg.instanceId + "_info.log" : cfg.fileName;
+    const std::string logPath = (std::filesystem::path(cfg.dir) / fileName).string();
+    std::filesystem::create_directories(cfg.dir);
+
+    if (!spdlog::thread_pool()) { spdlog::init_thread_pool(8192, 1); }
+    std::vector<spdlog::sink_ptr> sinks;
+    sinks.push_back(std::make_shared<spdlog::sinks::rotating_file_sink_mt>(
+        logPath, cfg.maxFileSizeMb * 1024 * 1024, cfg.maxFiles));
+    if (cfg.console) { sinks.push_back(std::make_shared<spdlog::sinks::stdout_color_sink_mt>()); }
+
+    auto logger = std::make_shared<spdlog::async_logger>(
+        kLoggerName, sinks.begin(), sinks.end(), spdlog::thread_pool(),
+        spdlog::async_overflow_policy::overrun_oldest);
+    logger->set_pattern("%Y-%m-%d %H:%M:%S.%f KV_%n [%^%L%$] %P,%t [%s:%#,%!]  %v");
+    logger->set_level(spdlog::level::from_str(cfg.level));
+    logger->flush_on(spdlog::level::warn);
+    return logger;
+}
+
+}  // namespace
+
+Status ParseLogConfig(const std::unordered_map<std::string, std::string>& attrs,
+                      const std::string& clientId, Config& cfg)
+{
+    cfg = Config{};
+    cfg.instanceId = clientId.empty() ? FallbackInstanceId() : SanitizeInstanceId(clientId);
+
+    auto find = [&attrs](const char* key) -> const std::string* {
+        const auto it = attrs.find(key);
+        return it == attrs.end() ? nullptr : &it->second;
+    };
+    auto invalid = [](const std::string& message) {
+        return Status::Error(StatusCode::INVALID_ARGUMENT, message);
+    };
+
+    const auto* dirValue = find("log.dir");
+    if (dirValue != nullptr && !dirValue->empty()) { cfg.dir = *dirValue; }
+
+    // Unlike other keys, an empty file_name means auto-generate.
+    const auto* fileNameValue = find("log.file_name");
+    if (fileNameValue != nullptr) { cfg.fileName = *fileNameValue; }
+
+    const auto* levelValue = find("log.level");
+    if (levelValue != nullptr && !levelValue->empty()) {
+        const std::string level = ToLowerValue(*levelValue);
+        // from_str returns off for unknown names, so off must be told apart
+        // from invalid.
+        const auto parsed = spdlog::level::from_str(level);
+        if (parsed == spdlog::level::off && level != "off") {
+            return invalid(
+                fmt::format("invalid log.level '{}' (expected debug/info/warn/error/critical/off)",
+                            *levelValue));
+        }
+        cfg.level = level;
+    }
+
+    const auto* consoleValue = find("log.console");
+    if (consoleValue != nullptr && !consoleValue->empty()) {
+        const int parsed = ParseBoolValue(*consoleValue);
+        if (parsed < 0) {
+            return invalid(fmt::format("invalid log.console '{}' (expected on/off/true/false/1/0)",
+                                       *consoleValue));
+        }
+        cfg.console = (parsed == 1);
+    }
+
+    const auto* maxFilesValue = find("log.max_files");
+    if (maxFilesValue != nullptr && !maxFilesValue->empty()) {
+        std::uint64_t parsed{0};
+        if (!ParseStrictUnsigned(*maxFilesValue, parsed)) {
+            return invalid(fmt::format("invalid log.max_files '{}' (expected non-negative integer)",
+                                       *maxFilesValue));
+        }
+        if (parsed < 1 || parsed > kMaxFilesUpperBound) {
+            return invalid(fmt::format("log.max_files '{}' out of range [1, {}]", *maxFilesValue,
+                                       kMaxFilesUpperBound));
+        }
+        cfg.maxFiles = parsed;
+    }
+
+    const auto* maxFileSizeValue = find("log.max_file_size_mb");
+    if (maxFileSizeValue != nullptr && !maxFileSizeValue->empty()) {
+        std::uint64_t parsed{0};
+        if (!ParseStrictUnsigned(*maxFileSizeValue, parsed)) {
+            return invalid(
+                fmt::format("invalid log.max_file_size_mb '{}' (expected non-negative "
+                            "integer)",
+                            *maxFileSizeValue));
+        }
+        if (parsed < 1 || parsed > kMaxFileSizeMbUpperBound) {
+            return invalid(fmt::format("log.max_file_size_mb '{}' out of range [1, {}]",
+                                       *maxFileSizeValue, kMaxFileSizeMbUpperBound));
+        }
+        cfg.maxFileSizeMb = parsed;
+    }
+
+    // window_ms=0 rejected (rate limiting off by another name); max_logs
+    // capped at 3 by the 2-bit count field of the state slot.
+    const auto* rateLimitEnabledValue = find("log.rate_limit_enabled");
+    if (rateLimitEnabledValue != nullptr && !rateLimitEnabledValue->empty()) {
+        const int parsed = ParseBoolValue(*rateLimitEnabledValue);
+        if (parsed < 0) {
+            return invalid(
+                fmt::format("invalid log.rate_limit_enabled '{}' (expected on/off/true/false/1/0)",
+                            *rateLimitEnabledValue));
+        }
+        cfg.rateLimitEnabled = (parsed == 1);
+    }
+
+    const auto* rateLimitWindowValue = find("log.rate_limit_window_ms");
+    if (rateLimitWindowValue != nullptr && !rateLimitWindowValue->empty()) {
+        std::uint64_t parsed{0};
+        if (!ParseStrictUnsigned(*rateLimitWindowValue, parsed)) {
+            return invalid(
+                fmt::format("invalid log.rate_limit_window_ms '{}' (expected "
+                            "non-negative integer)",
+                            *rateLimitWindowValue));
+        }
+        if (parsed < 1) {
+            return invalid(fmt::format("log.rate_limit_window_ms '{}' out of range [1, inf)",
+                                       *rateLimitWindowValue));
+        }
+        cfg.rateLimitWindowMs = parsed;
+    }
+
+    const auto* rateLimitMaxLogsValue = find("log.rate_limit_max_logs");
+    if (rateLimitMaxLogsValue != nullptr && !rateLimitMaxLogsValue->empty()) {
+        std::uint64_t parsed{0};
+        if (!ParseStrictUnsigned(*rateLimitMaxLogsValue, parsed)) {
+            return invalid(
+                fmt::format("invalid log.rate_limit_max_logs '{}' (expected "
+                            "non-negative integer)",
+                            *rateLimitMaxLogsValue));
+        }
+        if (parsed < 1 || parsed > kRateLimitCountMask) {
+            return invalid(fmt::format("log.rate_limit_max_logs '{}' out of range [1, {}]",
+                                       *rateLimitMaxLogsValue, kRateLimitCountMask));
+        }
+        cfg.rateLimitMaxLogs = static_cast<std::uint32_t>(parsed);
+    }
+    return Status::OK();
+}
 
 const char* InternSourceString(std::string&& s)
 {
@@ -56,15 +280,7 @@ const char* InternSourceString(std::string&& s)
 void Logger::Log(Level&& lv, SourceLocation&& loc, std::string&& msg)
 {
     auto level = SpdLevels[fmt::underlying(lv)];
-    auto logger = this->Make();
-    logger->log(spdlog::source_loc{loc.file, loc.line, loc.func}, level, std::move(msg));
-}
-
-void Logger::LogFileOnly(Level&& lv, SourceLocation&& loc, std::string&& msg)
-{
-    auto level = SpdLevels[fmt::underlying(lv)];
-    auto logger = this->MakeCapture();
-    if (!logger) { return; }
+    auto logger = this->MakePlaceholder();
     logger->log(spdlog::source_loc{loc.file, loc.line, loc.func}, level, std::move(msg));
 }
 
@@ -77,7 +293,7 @@ inline uint64_t GetCurrentTimeMs()
 
 bool Logger::FilterCallSite(const char* file, int line)
 {
-    if (!rate_limit_enabled_) { return true; }
+    if (!rate_limit_enabled_.load(std::memory_order_relaxed)) { return true; }
 
     uint64_t now = GetCurrentTimeMs();
     const std::string_view fv(file);
@@ -126,7 +342,7 @@ bool Logger::FilterCallSite(const char* file, int line)
     const uint64_t window_start = s >> kRateLimitCountBits;
     const uint32_t count = static_cast<uint32_t>(s & kRateLimitCountMask);
 
-    if (s == 0 || now - window_start > rate_limit_window_ms_) {
+    if (s == 0 || now - window_start > rate_limit_window_ms_.load(std::memory_order_relaxed)) {
         const uint64_t desired = (now << kRateLimitCountBits) | 1u;
         if (rate_state->compare_exchange_strong(s, desired, std::memory_order_relaxed,
                                                 std::memory_order_relaxed)) {
@@ -135,7 +351,7 @@ bool Logger::FilterCallSite(const char* file, int line)
         return false;
     }
 
-    if (count >= rate_limit_max_logs_) { return false; }
+    if (count >= rate_limit_max_logs_.load(std::memory_order_relaxed)) { return false; }
     const uint64_t desired =
         (window_start << kRateLimitCountBits) | static_cast<uint64_t>(count + 1u);
     if (rate_state->compare_exchange_strong(s, desired, std::memory_order_relaxed,
@@ -145,134 +361,99 @@ bool Logger::FilterCallSite(const char* file, int line)
     return false;
 }
 
-static bool EnvFlag(const char* name, bool defaultValue)
+std::shared_ptr<spdlog::logger> Logger::MakePlaceholder()
 {
-    auto value = spdlog::details::os::getenv(name);
-    if (value.empty()) { return defaultValue; }
-    std::transform(value.begin(), value.end(), value.begin(), ::tolower);
-    return value != "false" && value != "0" && value != "off";
-}
-
-std::shared_ptr<spdlog::logger> Logger::Make()
-{
-    if (this->logger_) { return this->logger_; }
+    if (auto cur = std::atomic_load(&this->logger_)) { return cur; }
     std::lock_guard<std::mutex> lg(this->mutex_);
-    if (this->logger_) { return this->logger_; }
-    std::string pid = std::to_string(getpid());
-    std::string log_path = this->path_ + "/kv-" + pid + ".log";
-    const std::string name = "client";
-    try {
-        if (!spdlog::thread_pool()) { spdlog::init_thread_pool(8192, 1); }
-        auto tp = spdlog::thread_pool();
+    if (auto cur = std::atomic_load(&this->logger_)) { return cur; }
 
-        auto console_sink = std::make_shared<spdlog::sinks::stdout_color_sink_mt>();
-        std::vector<spdlog::sink_ptr> sinks;
-        sinks.push_back(console_sink);
-
-        this->file_enabled_ = EnvFlag("KV_LOG_TO_FILE", true);
-        if (this->file_enabled_) {
-            auto file_sink = std::make_shared<spdlog::sinks::rotating_file_sink_mt>(
-                log_path, this->max_size_, this->max_files_);
-            sinks.push_back(file_sink);
-        }
-
-        auto logger = std::make_shared<spdlog::async_logger>(
-            name, sinks.begin(), sinks.end(), tp, spdlog::async_overflow_policy::overrun_oldest);
-        logger->set_pattern("%Y-%m-%d %H:%M:%S.%f KV_%n [%^%L%$] %P,%t [%s:%#,%!]  %v");
-
-        auto level_str = spdlog::details::os::getenv("KV_LOG_LEVEL");
-        if (level_str.empty()) { level_str = spdlog::details::os::getenv("KV_LOGGER_LEVEL"); }
-        if (!level_str.empty()) {
-            auto level = spdlog::level::from_str(level_str);
-            if (level != spdlog::level::off || level_str == "off") { logger->set_level(level); }
-        }
-        logger->flush_on(spdlog::level::warn);
-        spdlog::register_logger(logger);
-
-        spdlog::flush_every(std::chrono::seconds(1));
-        this->logger_ = logger;
-        return this->logger_;
-    } catch (...) {
-        return spdlog::default_logger();
-    }
+    auto placeholder = spdlog::null_logger_mt(kLoggerName);
+    placeholder->set_level(spdlog::level::off);
+    std::atomic_store(&this->logger_, placeholder);
+    return placeholder;
 }
 
-std::shared_ptr<spdlog::logger> Logger::MakeCapture()
+Status Logger::Rebuild(const Config& cfg)
 {
-    if (this->file_logger_) { return this->file_logger_; }
-    auto main_logger = this->Make();
-    if (!this->file_enabled_) { return nullptr; }
     std::lock_guard<std::mutex> lg(this->mutex_);
-    if (this->file_logger_) { return this->file_logger_; }
-    std::string pid = std::to_string(getpid());
-    std::string log_path = this->path_ + "/vllm-" + pid + ".log";
+    std::shared_ptr<spdlog::logger> logger;
     try {
-        auto file_sink = std::make_shared<spdlog::sinks::rotating_file_sink_mt>(
-            log_path, this->max_size_, this->max_files_);
-        auto logger =
-            std::make_shared<spdlog::async_logger>("capture", file_sink, spdlog::thread_pool(),
-                                                   spdlog::async_overflow_policy::overrun_oldest);
-        logger->set_pattern("%Y-%m-%d %H:%M:%S.%f KV_%n [%^%L%$] %P,%t [%s:%#,%!]  %v");
-        if (main_logger) { logger->set_level(main_logger->level()); }
-        logger->flush_on(spdlog::level::warn);
-        spdlog::register_logger(logger);
-        this->file_logger_ = logger;
-        return this->file_logger_;
+        logger = BuildSpdLogger(cfg);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "kv client logger rebuild failed: %s (keeping the previous logger)\n",
+                     e.what());
+        return Status::Error(StatusCode::INTERNAL_ERROR,
+                             std::string("logger rebuild failed: ") + e.what());
     } catch (...) {
-        return nullptr;
+        std::fprintf(
+            stderr,
+            "kv client logger rebuild failed: unknown error (keeping the previous logger)\n");
+        return Status::Error(StatusCode::INTERNAL_ERROR, "logger rebuild failed: unknown error");
     }
+
+    if (auto old = std::atomic_load(&this->logger_)) { old->flush(); }
+    spdlog::drop(kLoggerName);
+    spdlog::register_logger(logger);
+    spdlog::flush_every(std::chrono::seconds(1));
+    std::atomic_store(&this->logger_, logger);
+    activeSignature_ = BuildSignature(cfg);
+    activeOwnerId_ = cfg.instanceId;
+    lastAppliedFull_ = BuildFullSignature(cfg);
+    return Status::OK();
 }
 
-void Logger::Setup(const std::string& path, int max_files, int max_size)
+Status Logger::ApplyConfig(const std::unordered_map<std::string, std::string>& attrs,
+                           const std::string& clientId)
 {
-    this->path_ = path;
-    this->max_files_ = max_files;
-    this->max_size_ = max_size * 1048576;
-    this->logger_ = this->Make();
+    Config cfg;
+    if (const auto status = ParseLogConfig(attrs, clientId, cfg); !status.ok()) { return status; }
+    auto& inst = GetInstance();
+
+    // first-writer-wins: a differing later config only gets a warning.
+    std::string oldSignature;
+    std::string oldOwner;
+    std::string lastAppliedFull;
+    {
+        std::lock_guard<std::mutex> lg(inst.mutex_);
+        oldSignature = inst.activeSignature_;
+        oldOwner = inst.activeOwnerId_;
+        lastAppliedFull = inst.lastAppliedFull_;
+    }
+    const auto newSignature = BuildSignature(cfg);
+    if (!oldSignature.empty() && oldSignature != newSignature) {
+        KV_WARN_UNLIMITED(
+            "kv client log config differs from instance '{}' which already owns the "
+            "process-level logger; the first writer wins and the new log.* settings are ignored",
+            oldOwner);
+        return Status::OK();
+    }
+    if (!lastAppliedFull.empty() && lastAppliedFull == BuildFullSignature(cfg)) {
+        return Status::OK();
+    }
+    const auto status = inst.Rebuild(cfg);
+    if (!status.ok()) { return status; }
+    inst.StoreRateLimitParams(cfg);
+    return status;
 }
 
 void Logger::Flush()
 {
     std::lock_guard<std::mutex> lg(this->mutex_);
-    if (this->logger_) { this->logger_->flush(); }
-    if (this->file_logger_) { this->file_logger_->flush(); }
+    if (auto cur = std::atomic_load(&this->logger_)) { cur->flush(); }
 }
 
 bool Logger::IsEnabledFor(Level lv)
 {
     auto level = SpdLevels[fmt::underlying(lv)];
-    if (this->logger_) { return this->logger_->should_log(level); }
-    return false;
+    auto cur = std::atomic_load(&this->logger_);
+    return cur != nullptr && cur->should_log(level);
 }
 
-void Logger::LoadRateLimitConfig()
+void Logger::StoreRateLimitParams(const Config& cfg)
 {
-    auto enable_str = spdlog::details::os::getenv("KV_LOG_RATE_LIMIT_ENABLE");
-    if (!enable_str.empty()) {
-        std::string lower = enable_str;
-        std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
-        rate_limit_enabled_ = (lower != "false" && lower != "0" && lower != "off");
-    }
-
-    auto window_str = spdlog::details::os::getenv("KV_LOG_RATE_LIMIT_WINDOW_MS");
-    if (!window_str.empty()) {
-        try {
-            rate_limit_window_ms_ = std::stoull(window_str);
-        } catch (...) {
-            rate_limit_window_ms_ = kDefaultRateLimitWindowMs;
-        }
-    }
-
-    auto max_logs_str = spdlog::details::os::getenv("KV_LOG_RATE_LIMIT_MAX_LOGS");
-    if (!max_logs_str.empty()) {
-        try {
-            auto val = std::stoul(max_logs_str);
-            rate_limit_max_logs_ = static_cast<uint32_t>(
-                std::min(val, static_cast<unsigned long>(kRateLimitCountMask)));
-        } catch (...) {
-            rate_limit_max_logs_ = 3;
-        }
-    }
+    rate_limit_enabled_.store(cfg.rateLimitEnabled, std::memory_order_relaxed);
+    rate_limit_window_ms_.store(cfg.rateLimitWindowMs, std::memory_order_relaxed);
+    rate_limit_max_logs_.store(cfg.rateLimitMaxLogs, std::memory_order_relaxed);
 }
 
 }  // namespace kv::logger
