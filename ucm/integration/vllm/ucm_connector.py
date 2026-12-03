@@ -2080,9 +2080,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
             return
         store_block_ids = block_ids
         if self.tp_rank != 0 and not self.is_mla:
-            store_block_ids = [
-                self.request_hasher(block_id) for block_id in block_ids
-            ]
+            store_block_ids = [self.request_hasher(block_id) for block_id in block_ids]
         for store in getattr(self, "_pp_stores", [self.store]):
             store.prefetch_data(store_block_ids)
 
@@ -2921,9 +2919,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
         block_ids: list[int],
     ) -> tuple[bool, dict[str, Any] | None]:
         req_meta = self.requests_meta.get(request.request_id)
-        kv_transfer_params = build_kv_block_info(
-            req_meta, enabled=self.enable_prefetch
-        )
+        kv_transfer_params = build_kv_block_info(req_meta, enabled=self.enable_prefetch)
         if request.request_id in self._async_dump_req_ids:
             self._async_dump_req_ids.discard(request.request_id)
             return True, kv_transfer_params

@@ -137,9 +137,7 @@ class UcmPipelineStore(UcmKVStoreBaseV1):
         # the dump). A single missing key aborts the whole async load batch, so
         # warm only the keys the backend still holds.
         block_ids = [
-            block_id
-            for block_id, hit in zip(block_ids, self.lookup(block_ids))
-            if hit
+            block_id for block_id, hit in zip(block_ids, self.lookup(block_ids)) if hit
         ]
         if not block_ids:
             return
