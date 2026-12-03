@@ -36,9 +36,6 @@
 
 namespace {
 
-// ---- token 级原子解析 ----
-
-/** 十进制字符串解析为无符号 64 位整数；含非数字字符或溢出时返回 false */
 bool ParseUint64(const std::string &text, std::uint64_t &value)
 {
     if (text.empty() || text.size() > 20) { return false; }
@@ -53,9 +50,7 @@ bool ParseUint64(const std::string &text, std::uint64_t &value)
     return true;
 }
 
-/** 十进制字符串解析为无符号 32 位整数（0 合法，offset 等字段可为 0）；含非数字字符或越界时返回
- * false */
-bool ParseUint32(const std::string &text, std::uint32_t &value)
+bool ParseUint32(const std::string &text, std::uint32_t &value)  // 0 合法（offset 等字段可为 0）
 {
     std::uint64_t parsed = 0;
     if (!ParseUint64(text, parsed) || parsed > 0xFFFFFFFFULL) { return false; }
@@ -63,10 +58,7 @@ bool ParseUint32(const std::string &text, std::uint32_t &value)
     return true;
 }
 
-/**
- * key 十进制字符串解析为 128 位无符号整数（GCC 内建类型，OS 层 Linux 编译豁免范围内）；
- * 含非数字字符、超过 39 位十进制或溢出时返回 false
- */
+/** key 解析为 unsigned __int128（GCC 内建类型，OS 层 Linux 编译豁免范围内） */
 bool ParseKey128(const std::string &text, unsigned __int128 &value)
 {
     if (text.empty() || text.size() > 39) { return false; }
@@ -74,7 +66,6 @@ bool ParseKey128(const std::string &text, unsigned __int128 &value)
     for (char c : text) {
         if (c < '0' || c > '9') { return false; }
         const unsigned digit = static_cast<unsigned>(c - '0');
-        // 溢出判定：result * 10 + digit 会超出 128 位上限
         if (result > (~static_cast<unsigned __int128>(0) - digit) / 10) { return false; }
         result = result * 10 + digit;
     }
@@ -82,7 +73,6 @@ bool ParseKey128(const std::string &text, unsigned __int128 &value)
     return true;
 }
 
-/** optype 文本到枚举（大小写敏感，get/put/exist/delete）；不识别返回 false */
 bool ParseOrcOp(const std::string &text, OrcOp &op)
 {
     if (text == "get") {
@@ -99,9 +89,6 @@ bool ParseOrcOp(const std::string &text, OrcOp &op)
     return true;
 }
 
-// ---- 行工具 ----
-
-/** 行首尾 trim（字符集为空格与 \t，readme 规则） */
 std::string TrimLine(const std::string &line)
 {
     const std::size_t begin = line.find_first_not_of(" \t");
@@ -110,7 +97,6 @@ std::string TrimLine(const std::string &line)
     return line.substr(begin, end - begin + 1);
 }
 
-/** 空白分词（空格与 \t） */
 std::vector<std::string> Tokenize(const std::string &line)
 {
     std::vector<std::string> tokens;
@@ -129,10 +115,7 @@ std::vector<std::string> Tokenize(const std::string &line)
     return tokens;
 }
 
-/**
- * 跳过 text 行首 tokenCount 个空白分隔 token，返回剩余原文（左侧空白已去）；
- * token 不足时返回空串。用于取"固定字段后的全部剩余内容"型字段（value 允许含空格）
- */
+/** 跳过 tokenCount 个空白分隔 token 后返回剩余原文：用于 value 等允许含空格的字段 */
 std::string TextAfterTokens(const std::string &text, std::size_t tokenCount)
 {
     std::size_t pos = 0;
@@ -147,24 +130,18 @@ std::string TextAfterTokens(const std::string &text, std::size_t tokenCount)
     return (rest == std::string::npos) ? std::string() : text.substr(rest);
 }
 
-/** key 128 位整数的低 64 位分量 */
 std::uint64_t KeyLow(const unsigned __int128 key) { return static_cast<std::uint64_t>(key); }
 
-/** key 128 位整数右移 64 位后的低 16 位分量（bit64-79；testmode=1 的 value 生成规则使用） */
-std::uint16_t KeyHigh16(const unsigned __int128 key)
+std::uint16_t KeyHigh16(const unsigned __int128 key)  // bit64-79，testmode=1 的 value 生成用
 {
     return static_cast<std::uint16_t>(key >> 64);
 }
 
-/** 组装行级错误信息：input line <N> <what>: <line> */
 std::string LineErr(std::size_t lineNo, const std::string &what, const std::string &line)
 {
     return "input line " + std::to_string(lineNo) + " " + what + ": " + line;
 }
 
-// ---- entry 组装与校验 ----
-
-/** 解析 key token 并填充 entry 的 key 分量与 rawKey；失败返回 false */
 bool FillKey(const std::string &keyToken, RequestOrc &out)
 {
     unsigned __int128 key = 0;
@@ -175,11 +152,6 @@ bool FillKey(const std::string &keyToken, RequestOrc &out)
     return true;
 }
 
-/**
- * 解析 key offset length 三 token 并填充 entry 的 key 分量 / offset / length 与
- * value：value 取 textAfter 跳过 fixedCount 个 token 后的剩余原文（允许含空格，不足时置空）；
- * 失败返回 false
- */
 bool FillEntry(const std::string &keyToken, const std::string &offsetToken,
                const std::string &lengthToken, const std::string &textAfter, std::size_t fixedCount,
                RequestOrc &out)
@@ -196,12 +168,6 @@ bool FillEntry(const std::string &keyToken, const std::string &offsetToken,
     return true;
 }
 
-/**
- * 解析单 key 行（fields 为 op 之后 token，textAfterOp 为 op 之后原文）：
- * get/put 四字段格式 ns key offset length [value...]，exist/delete 只到 key（两字段
- * ns key）；ns 为必填非空的 namespace 名字符串（可为数字形式的名字），字段不足即
- * 非法（无三字段回退）
- */
 bool ParseSingleEntry(OrcOp op, const std::vector<std::string> &fields,
                       const std::string &textAfterOp, RequestOrc &out)
 {
@@ -216,8 +182,6 @@ bool ParseSingleEntry(OrcOp op, const std::vector<std::string> &fields,
     return true;
 }
 
-/** 解析 batch 头字段（fields[0] 为 "batch"）：batch ns=x 或 batch ns x 两种形态，ns 为
- * 必填非空的 namespace 名字符串（裸 batch 即非法） */
 bool ParseBatchHeader(const std::vector<std::string> &fields, std::string &ns)
 {
     if (fields.size() == 2 && fields[1].rfind("ns=", 0) == 0 && fields[1].size() > 3) {
@@ -231,8 +195,6 @@ bool ParseBatchHeader(const std::vector<std::string> &fields, std::string &ns)
     return false;
 }
 
-/** 解析 batch 内行（fields 为行 token，line 为行原文）：get/put 为 key offset length
- * [value...]，exist/delete 只到 key（单 token；ns 与 op 由批头继承） */
 bool ParseBatchEntry(OrcOp op, const std::vector<std::string> &fields, const std::string &line,
                      RequestOrc &out)
 {
@@ -242,10 +204,9 @@ bool ParseBatchEntry(OrcOp op, const std::vector<std::string> &fields, const std
 }
 
 /**
- * entry 级 kv 协议约束前置校验（key 低 64 位非全 0（CacheKey 全 0 协议拒绝）；offset
- * 512 字节对齐、length 非 0 且不超 24 位上限仅对 get/put 校验（exist/delete 无数据面
- * 字段）；违规返回 false 并经 reason 带回具体原因。length 不做 512 对齐校验——支持
- * 非 512 整数倍数据下发，对端是否接受由协议层按其版本裁决）
+ * kv 协议约束前置校验：key 低 64 位非全 0（协议拒绝全 0 CacheKey）；offset 512 对齐、
+ * length 非 0 且不超 24 位仅对 get/put 校验。length 有意不校验 512 对齐——支持
+ * 非 512 整数倍下发，是否接受由对端协议层按其版本裁决
  */
 bool ValidateEntry(OrcOp op, const RequestOrc &entry, std::string &reason)
 {
@@ -290,7 +251,7 @@ bool RequestManager::Load(const std::string &inputPath, std::string &err)
         if (!ProcessLine(lineNo, line, err)) { return false; }
     }
 
-    // 文件结束批未闭合（缺 /batch）：批结构不完整属非法输入，报错退出提示管理员补全
+    // 文件结束批未闭合属非法输入
     if (inBatch_) {
         err = "input batch not closed: missing /batch before end of file, " +
               std::to_string(batchTask_.entries.size()) + " entries pending";
@@ -318,7 +279,6 @@ bool RequestManager::HandleBatchBody(std::size_t lineNo, const std::string &line
         CloseBatch(lineNo);
         return true;
     }
-    // 生成式批的 key 已由头行参数生成，批内不允许手工 entry 行
     if (batchGenerated_) {
         err = LineErr(lineNo, "generated batch takes no entry lines (keys come from the header)",
                       line);
@@ -352,7 +312,6 @@ void RequestManager::CloseBatch(std::size_t lineNo)
 bool RequestManager::HandleTopLevel(std::size_t lineNo, const std::string &line,
                                     const std::vector<std::string> &tokens, std::string &err)
 {
-    // sleep 行：独立暂停步骤（非 kv 任务）
     if (tokens[0] == "sleep") {
         std::uint32_t seconds = 0;
         if (tokens.size() != 2 || !ParseUint32(tokens[1], seconds)) {
@@ -369,7 +328,6 @@ bool RequestManager::HandleTopLevel(std::size_t lineNo, const std::string &line,
         return false;
     }
 
-    // op 之后 token（batch 头判断与单 key 行解析共用）
     std::vector<std::string> fields(tokens.begin() + 1, tokens.end());
     if (!fields.empty() && fields[0] == "batch") {
         return BeginBatch(op, fields, lineNo, line, err);
@@ -458,7 +416,7 @@ bool RequestManager::BeginGeneratedBatch(OrcOp op, const std::vector<std::string
         }
     }
 
-    // 必填与禁填检查：ns/num/key_random_id 全操作必填；offset/length 仅 get/put
+    // 必填与禁填：ns/num/key_random_id 全操作必填；offset/length 仅 get/put
     const bool dataOp = !IsKeyOnlyOp(op);
     const bool formatOk = hasNs && hasNum && hasRandomId &&
                           (dataOp ? (hasOffset && hasLength) : (!hasOffset && !hasLength));
@@ -472,7 +430,7 @@ bool RequestManager::BeginGeneratedBatch(OrcOp op, const std::vector<std::string
         return false;
     }
 
-    // offset/length 过协议约束前置校验（与单条 entry 同规则；key 由生成保证非 0）
+    // offset/length 过与单条 entry 同规则的前置校验（key 由生成保证非 0，此处置 1 占位）
     RequestOrc probe;
     probe.op = op;
     probe.offset = offset;
@@ -484,7 +442,7 @@ bool RequestManager::BeginGeneratedBatch(OrcOp op, const std::vector<std::string
         return false;
     }
 
-    // key 生成：seed 初始化 mt19937_64 连续取值（同 seed 同序列、跨平台结果一致、天然非连续）
+    // seed 初始化 mt19937_64 连续取值：同 seed 同序列、跨平台结果一致、天然非连续
     batchTask_ = OrcTask{};
     batchTask_.op = op;
     batchTask_.ns = ns;
@@ -511,7 +469,6 @@ bool RequestManager::BeginGeneratedBatch(OrcOp op, const std::vector<std::string
 bool RequestManager::AppendSingleTask(OrcOp op, const std::vector<std::string> &fields,
                                       const std::string &line, std::size_t lineNo, std::string &err)
 {
-    // value 取 op 之后固定字段外的剩余原文（传入原文供含空格 value 解析）
     RequestOrc entry;
     entry.op = op;
     if (!ParseSingleEntry(op, fields, TextAfterTokens(line, 1), entry)) {

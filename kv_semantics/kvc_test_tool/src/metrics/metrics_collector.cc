@@ -26,14 +26,12 @@
 
 namespace {
 
-/** 单接口时延样本环形容量（任务级样本滚动保留最近 N 个，超容量覆盖最老样本；分位统计用） */
 constexpr std::size_t kLatencySampleCapacityPerOp = 8192;
 
 }  // namespace
 
 MetricsCollector::MetricsCollector()
 {
-    // 分接口原子桶清零（atomic 数组不能就地默认初始化）；样本环形按容量展开
     for (std::size_t i = 0; i < kOpTypeCount; ++i) {
         opsByOp_[i].store(0, std::memory_order_relaxed);
         bytesByOp_[i].store(0, std::memory_order_relaxed);
@@ -46,7 +44,6 @@ MetricsCollector::MetricsCollector()
 void MetricsCollector::RecordTask(OpType op, std::size_t entryCount, std::uint64_t bytes,
                                   bool taskCompleted, std::int64_t latencyNs)
 {
-    // 全量口径（请求发出即计，含未命中与失败）；流量为成功 entry 口径；分接口桶同款口径
     const std::size_t bucket = static_cast<std::size_t>(op);
     ops_.fetch_add(entryCount, std::memory_order_relaxed);
     bytes_.fetch_add(bytes, std::memory_order_relaxed);
@@ -58,7 +55,7 @@ void MetricsCollector::RecordTask(OpType op, std::size_t entryCount, std::uint64
         latencyNsByOp_[bucket].fetch_add(static_cast<std::uint64_t>(latencyNs),
                                          std::memory_order_relaxed);
         tasksByOp_[bucket].fetch_add(1, std::memory_order_relaxed);
-        // 完成样本入环形（微秒），分位统计用；零时延样本跳过
+        // 零时延样本不入环形
         if (latencyNs > 0) {
             const std::lock_guard<std::mutex> lock(samplesMutex_);
             std::vector<std::uint32_t> &buf = latencySamples_[bucket];
@@ -100,8 +97,8 @@ void MetricsCollector::AppendLatencySamplesUs(std::vector<std::uint32_t> (&out)[
         const std::vector<std::uint32_t> &buf = latencySamples_[op];
         const std::size_t count = latencySampleCount_[op];
         if (count == 0) { continue; }
-        // 未回绕：有效段 [0, count)（写游标恰在 count）；回绕后：[pos, cap) + [0, pos)（pos
-        // 为最老样本）
+        // 未回绕：有效段 [0, count)（写游标恰在 count）；回绕后：[pos, cap) + [0, pos)，pos
+        // 为最老样本
         if (count < buf.size()) {
             out[op].insert(out[op].end(), buf.begin(),
                            buf.begin() + static_cast<std::ptrdiff_t>(count));

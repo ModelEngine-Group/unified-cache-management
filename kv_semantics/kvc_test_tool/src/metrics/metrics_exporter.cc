@@ -37,15 +37,8 @@
 
 namespace {
 
-/** summary 输出的分位点序列（与 HELP 说明保持一致） */
 constexpr double kSummaryQuantiles[] = {0.5, 0.9, 0.99};
 
-/**
- * 组装 HTTP/1.1 响应报文：状态行 + 头 + 正文
- * @param status 状态描述（如 "200 OK" / "500 Internal Server Error"）
- * @param contentType Content-Type 头值
- * @param body 响应正文
- */
 std::string BuildHttpResponse(const std::string &status, const std::string &contentType,
                               const std::string &body)
 {
@@ -56,10 +49,7 @@ std::string BuildHttpResponse(const std::string &status, const std::string &cont
 }
 
 #if !defined(_WIN32)
-/**
- * 循环发送直到完成或失败（处理 partial send）
- * @return true 全部发送成功
- */
+// 循环发送直到完成或失败（处理 partial send）
 bool SendAll(int fd, const char *data, std::size_t size)
 {
     std::size_t sent = 0;
@@ -95,11 +85,11 @@ std::string RenderPrometheusText(const MetricsSnapshot &snapshot)
     text += "# TYPE kvc_tt_io_duration_seconds summary\n";
     for (std::size_t op = 0; op < kOpTypeCount; ++op) {
         const char *const name = kOpNames[op];
-        // 样本副本排序（快照入参只读），滚动最近样本的分位近似
+        // 样本副本排序（快照入参只读）；滚动最近样本的分位近似
         std::vector<std::uint32_t> samples = snapshot.latencySamplesUs[op];
         for (const double q : kSummaryQuantiles) {
             const std::uint64_t us = LatencyQuantileUs(samples, q);
-            if (snapshot.totals.tasksByOp[op] == 0) { continue; }  // 无样本接口不输出分位行
+            if (snapshot.totals.tasksByOp[op] == 0) { continue; }
             text += fmt::format(
                 "kvc_tt_io_duration_seconds{{op=\"{}\",quantile=\"{}\"}} "
                 "{:.9}\n",

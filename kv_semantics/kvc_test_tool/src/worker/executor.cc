@@ -37,7 +37,6 @@
 
 namespace {
 
-/** 当前时刻的纳秒数（steady_clock 单调时钟，埋点时延用） */
 std::int64_t CurrentNs()
 {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -45,8 +44,8 @@ std::int64_t CurrentNs()
         .count();
 }
 
-/** 构造 IO 提交的请求级选项：input 的 ns（namespace 名）直接填 IoOptions.kvns，
- *  由 kv client 哈希派生协议帧 namespace id（与对端 view 从 namespace 名派生同口径） */
+/** input 的 ns 直接填 IoOptions.kvns：协议帧 namespace id 由 kv client 哈希派生（与对端 view
+ * 同口径） */
 kv::IoOptions MakeIoOptions(const Request &request)
 {
     kv::IoOptions options;
@@ -54,7 +53,6 @@ kv::IoOptions MakeIoOptions(const Request &request)
     return options;
 }
 
-/** 打印任务结果的异常明细：任务级与逐 entry 非 OK 项逐条告警 */
 void LogTaskResult(const kv::TaskResult &result, const char *opName)
 {
     if (!result.status.ok()) {
@@ -69,8 +67,7 @@ void LogTaskResult(const kv::TaskResult &result, const char *opName)
     }
 }
 
-/** 组装 exist/delete 聚合明细行的两个 key 字段：input 原文 key 逗号拼接与
- *  逐 key“input 原文 key 高16位”拼接 */
+/** 组装 exist/delete 聚合明细行的两个 key 字段 */
 void BuildAggKeyFields(const Request &request, std::string &rawKeys, std::string &highs)
 {
     for (std::size_t i = 0; i < request.keys.size(); ++i) {
@@ -139,18 +136,15 @@ bool Executor::QueryAndRecord(const Request &request, std::string &err)
         return true;
     }
 
-    // 逐 entry 记录 found / not found 分布（观察结果）
     std::uint64_t found = 0;
     for (std::size_t i = 0; i < keys.size(); ++i) {
         if (result.queryResult->exists[i] != 0) { ++found; }
     }
     metrics_.RecordOutcome(0, keys.size() - found);
 
-    // 输出 exist 任务明细日志（每任务一行聚合）
     WriteExistLog(request, result);
     const std::uint64_t notFound = keys.size() - found;
-    // 未命中打 ERROR 仅为醒目提示（notfound 是观察指标，不算工具链失败）；
-    // perf 模式全命中批次不打 INFO 汇总（与明细日志同款过滤）
+    // notfound 是观察指标：ERROR 仅为醒目；perf 模式全命中批次不打 INFO
     if (notFound != 0) {
         LOG_ERROR("Executor: query {} keys, {} found, {} not found", keys.size(), found, notFound);
     } else if (!perf_) {
@@ -176,15 +170,14 @@ bool Executor::StoreAndRecord(const Request &request, std::string &err)
         return false;
     }
 
-    // entry 级失败计数（观察）；流量为成功 entry 口径（失败 entry 计 0 字节）
+    // entry 级失败计数为观察口径；流量只计成功 entry 字节
     const std::size_t failed = CountFailed(result, entries.size());
     const std::uint64_t successBytes = SumOkBytes(result, entries);
     metrics_.RecordTask(OpType::STORE, entries.size(), successBytes, true, CurrentNs() - startNs);
     if (failed != 0) { LogTaskResult(result, "store"); }
     metrics_.RecordOutcome(failed, 0);
 
-    // 输出 put 任务明细日志（写入后读回缓冲内容）；读回失败视为工具链失败
-    if (!WritePutGetLog(request, result, "put", err)) { return false; }
+    if (!WritePutGetLog(request, result, "put", err)) { return false; }  // 读回失败=工具链失败
     if (!perf_ || failed != 0) {
         LOG_INFO("Executor: stored {} entries, {} failed", entries.size(), failed);
     }
@@ -209,8 +202,7 @@ bool Executor::LoadAndRecord(const Request &request, std::string &err)
     }
 
     // entry 级分类优先（任务级 PARTIAL_FAILED 时 entryStatus 仍带逐项详情）：
-    // 未命中计 notFound、其他计 error；流量为成功 entry 口径；读回内容不做自动
-    // 比对，由明细日志人工核对
+    // 未命中计 notFound、其他计 error；读回内容不做自动比对，由明细日志人工核对
     std::uint64_t notFound = 0;
     std::uint64_t failed = 0;
     std::uint64_t successBytes = 0;
@@ -227,8 +219,7 @@ bool Executor::LoadAndRecord(const Request &request, std::string &err)
                 ++failed;
             }
         }
-        // entryStatus 数量不足的异常场景，缺失部分按失败计
-        if (result.entryStatus.size() < entries.size()) {
+        if (result.entryStatus.size() < entries.size()) {  // 缺失差额按失败计
             failed += entries.size() - result.entryStatus.size();
         }
     } else if (!result.status.ok()) {
@@ -240,18 +231,15 @@ bool Executor::LoadAndRecord(const Request &request, std::string &err)
             LogTaskResult(result, "load");
         }
     } else {
-        // entryStatus 为空且任务级成功：全部 entry 视为成功
         successBytes = SumBytes(entries);
     }
     metrics_.RecordTask(OpType::LOAD, entries.size(), successBytes, true, CurrentNs() - startNs);
     metrics_.RecordOutcome(failed, notFound);
     if (failed != 0) { LogTaskResult(result, "load"); }
 
-    // 输出 get 任务明细日志（读回缓冲实际内容）；读回失败视为工具链失败
     if (!WritePutGetLog(request, result, "get", err)) { return false; }
 
-    // 未命中打 ERROR 仅为醒目提示（notfound 是观察指标，不算工具链失败）；
-    // perf 模式无未命中且无失败的批次不打 INFO 汇总（与明细日志同款过滤）
+    // notfound 是观察指标：ERROR 仅为醒目；perf 模式无未命中无失败的批次不打 INFO
     if (notFound != 0) {
         LOG_ERROR("Executor: load {} entries, {} not found, {} failed", entries.size(), notFound,
                   failed);
@@ -266,12 +254,11 @@ bool Executor::WritePutGetLog(const Request &request, const kv::TaskResult &resu
                               const char *opcode, std::string &err)
 {
     const bool isGet = std::string(opcode) == "get";
-    // 任务级返回码（entryStatus 缺失时代表整批）
-    const int batchCode = static_cast<int>(result.status.code);
+    const int batchCode = static_cast<int>(result.status.code);  // entryStatus 缺失时代表整批
 
     const std::vector<kv::KVBuffer> &entries = request.entries;
 
-    // 整批返回码串：全部 entry 状态码逗号拼接（任务内逐行重复，保持行自包含）
+    // 全部 entry 状态码逗号拼接（任务内逐行重复，保持行自包含）
     std::string batchCodes;
     if (result.entryStatus.empty()) {
         batchCodes = std::to_string(batchCode);
@@ -283,15 +270,12 @@ bool Executor::WritePutGetLog(const Request &request, const kv::TaskResult &resu
         }
     }
 
-    // 每 entry 一行，字段名(值) 形式，字段间 ", " 分隔；inputkey 为 input 原文 key，
-    // key+offset 为 key 低 64 位 / 高 16 位 / 块内 offset 三数十进制
     for (std::size_t i = 0; i < entries.size(); ++i) {
-        // 该 entry 自身返回码（entryStatus 缺失时以任务级代表）
         const int entryCode = (i < result.entryStatus.size())
                                   ? static_cast<int>(result.entryStatus[i].code)
                                   : batchCode;
 
-        // perf 模式仅打印失败请求（任务级或该 entry 返回码非 0，含未命中），成功跳过
+        // perf 模式仅打印失败请求（含未命中），成功跳过
         if (perf_ && batchCode == 0 && entryCode == 0) { continue; }
 
         const std::uint16_t keyHigh = (i < request.keyHighs.size()) ? request.keyHighs[i] : 0;
@@ -299,17 +283,12 @@ bool Executor::WritePutGetLog(const Request &request, const kv::TaskResult &resu
             (i < request.rawKeys.size()) ? request.rawKeys[i] : std::string("-");
         const std::string keyHighStr = std::to_string(keyHigh);
         const std::string offsetStr = std::to_string(entries[i].offset);
-        // len：key 与 offset 两个十进制串的位数和（纯显示用途）
-        const std::size_t len = rawKey.size() + offsetStr.size();
+        const std::size_t len = rawKey.size() + offsetStr.size();  // 两十进制串位数和，纯显示用途
 
-        // entry 完成状态（entryStatus 缺失时以任务级代表）
         const bool entryOk =
             (i < result.entryStatus.size()) ? result.entryStatus[i].ok() : result.status.ok();
 
-        // 读回组装：get 无论 entry 状态总是读回缓冲（预填哨兵串即“没读到数据”标记），
-        // put 仅成功 entry 读回、失败以 "-" 占位；value 为接口返回的缓冲实际内容
-        // （长度为读回块长，超过 detail_value_bytes 时截断，尾部标记 ...+未显示字节数）、
-        // 尾段固定 8 字节，均经分配器 D2H 读回
+        // get 总是读回缓冲（哨兵串即"没读到数据"），put 仅成功 entry 读回；均经分配器 D2H
         std::string value = "-";
         std::string tail = "-";
         const kv::MemoryRegion &region = entries[i].buffer.region;
@@ -337,13 +316,14 @@ bool Executor::WritePutGetLog(const Request &request, const kv::TaskResult &resu
             }
             if (headLen != 0) {
                 value.assign(head.begin(), head.end());
-                // 截断标记：...+N（N 为未显示字节数），避免误认完整读回内容
-                if (valueBytes > headLen) { value += fmt::format("...+{}", valueBytes - headLen); }
+                if (valueBytes > headLen) {
+                    value += fmt::format("...+{}", valueBytes - headLen);
+                }  // 截断标记
             }
             if (tailLen != 0) { tail.assign(tailBuf.begin(), tailBuf.end()); }
         }
 
-        // value/tail 为二进制转字符串，可能含 '{' '}' 字节，经 "{}" 作参数而非格式串
+        // value/tail 为二进制转字符串，可能含 '{' '}' 字节，必须作参数而非格式串
         const std::string line = "(" + std::string(opcode) + "), ns (" + request.ns +
                                  "), return batch code (" + batchCodes + "), key code (" +
                                  std::to_string(entryCode) + "), inputkey (" + rawKey +
@@ -361,7 +341,7 @@ bool Executor::WritePutGetLog(const Request &request, const kv::TaskResult &resu
 
 void Executor::WriteExistLog(const Request &request, const kv::TaskResult &result)
 {
-    // perf 模式仅打印失败请求（任一 key 未存在），全部命中跳过
+    // perf 模式仅打印失败请求（任一 key 未存在）
     if (perf_) {
         bool allHit = true;
         for (const auto hit : result.queryResult->exists) {
@@ -373,8 +353,6 @@ void Executor::WriteExistLog(const Request &request, const kv::TaskResult &resul
         if (allHit) { return; }
     }
 
-    // 每任务一行聚合：ns 为请求 namespace，all_block_ids 为 input 原文 key 逗号拼接，
-    // key_high 为逐 key “原文key 高16位”拼接，prefix_hit_len 为 kv client 返回的前缀命中 key 数
     std::string rawKeys;
     std::string highs;
     BuildAggKeyFields(request, rawKeys, highs);
@@ -386,10 +364,9 @@ void Executor::WriteExistLog(const Request &request, const kv::TaskResult &resul
 
 void Executor::WriteDeleteLog(const Request &request, std::uint64_t notFound, std::uint64_t failed)
 {
-    // perf 模式仅打印失败请求（任一 key 未命中或失败），全部成功跳过
+    // perf 模式仅打印失败请求
     if (perf_ && notFound == 0 && failed == 0) { return; }
 
-    // 每任务一行聚合：字段同 exist；delete 无前缀命中信息，prefix_hit_len 以 "-" 占位
     std::string rawKeys;
     std::string highs;
     BuildAggKeyFields(request, rawKeys, highs);
@@ -416,7 +393,7 @@ bool Executor::DeleteAndRecord(const Request &request, std::string &err)
     }
     metrics_.RecordTask(OpType::DELETE, keys.size(), 0, true, CurrentNs() - startNs);
 
-    // entry 级分类优先：未命中系计 notFound，其他计 error；entryStatus 为空时按任务级整体归类
+    // entry 级分类优先；entryStatus 为空（任务未到 entry 层）时按任务级整体归类
     std::uint64_t notFound = 0;
     std::uint64_t failed = 0;
     if (!result.entryStatus.empty()) {
@@ -441,7 +418,6 @@ bool Executor::DeleteAndRecord(const Request &request, std::string &err)
     metrics_.RecordOutcome(failed, notFound);
     if (failed != 0) { LogTaskResult(result, "delete"); }
 
-    // 请求明细日志（每任务一行聚合）；perf 模式全部成功的批次不打 INFO 汇总（同款过滤）
     WriteDeleteLog(request, notFound, failed);
     if (!perf_ || notFound != 0 || failed != 0) {
         LOG_INFO("Executor: delete {} keys, {} not found, {} failed", keys.size(), notFound,
@@ -452,7 +428,7 @@ bool Executor::DeleteAndRecord(const Request &request, std::string &err)
 
 bool Executor::IsNotFound(const kv::Status &status)
 {
-    // 全部“目标 key 无数据”语义的状态码统一归未命中观察
+    // 全部"目标 key 无数据"语义的状态码统一归未命中观察
     switch (status.code) {
         case kv::StatusCode::NOT_FOUND:
         case kv::StatusCode::ENTRY_KEY_NOT_FOUND:
@@ -465,7 +441,7 @@ bool Executor::IsNotFound(const kv::Status &status)
 
 std::size_t Executor::CountFailed(const kv::TaskResult &result, std::size_t entryCount)
 {
-    // entry 级分类优先；entryStatus 为空（任务未到 entry 层）时按任务级状态整体归类
+    // entry 级优先；entryStatus 为空时按任务级状态整体归类
     if (!result.entryStatus.empty()) {
         std::size_t failed = 0;
         const std::size_t count = std::min(result.entryStatus.size(), entryCount);

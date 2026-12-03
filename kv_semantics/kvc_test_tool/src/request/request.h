@@ -31,33 +31,16 @@
 #include "kv_client.h"
 #include "request/request_orc.h"
 
-/**
- * 单个测试任务的执行数据包：由 input.txt 的单 key 行或一个 batch 组装而成
- * （key 转换、value 块生成写 buffer、注册凭证绑定与 offset 组装由 Scheduler 完成）。
- */
+/** 单个测试任务的执行数据包（由单 key 行或一个 batch 组装，组装在 Scheduler） */
 struct Request {
-    /** 请求级 namespace 名（batch 头或单 key 行的 ns；经 IoOptions.kvns 传给 kv client，
-     *  哈希派生协议帧 namespace——须与对端 namespace 名一致） */
-    std::string ns;
-    /** key 列表（key128 低 64 位） */
-    std::vector<kv::CacheKey> keys;
-    /** key 128 位整数的高 16 位列表（与 keys 逐项对应；请求明细日志分开显示 key 分量用） */
-    std::vector<std::uint16_t> keyHighs;
-    /** input 原文 key token 列表（与 keys 逐项对应；请求明细日志显示原始 key 用） */
-    std::vector<std::string> rawKeys;
-    /** 组装好的 kv client 请求项（绑定已注册 buffer 与 offset） */
-    std::vector<kv::KVBuffer> entries;
+    std::string ns;                       // 经 IoOptions.kvns 传递，须与对端 namespace 名一致
+    std::vector<kv::CacheKey> keys;       // key128 低 64 位
+    std::vector<std::uint16_t> keyHighs;  // key128 高 16 位，与 keys 逐项对应
+    std::vector<std::string> rawKeys;     // input 原文 key，与 keys 逐项对应
+    std::vector<kv::KVBuffer> entries;    // 绑定已注册 buffer 与 offset
 };
 
-/**
- * 按 testmode 生成待写入缓冲的 value 前缀（不补齐，尺寸 ≤ entry.length）：
- * mode1 系统生成（key128 低 64 位、高 16 位、offset、length、时间戳以空格拼接为
- * 种子串，只写一次不重复填充），mode2 用行尾 value 字段作前缀（超 length 截断；
- * value 为空时不写，整块保持底色）。
- * @param entry 单条原始输入（length 与 value 的来源）
- * @param testmode 值生成模式（1 或 2）
- * @param seedTime mode1 种子串的时间戳（batch 级共用一次）
- * @return 前缀字节（可能为空）
- */
+/** 按 testmode 生成待写入的 value 前缀（不补齐，尺寸 ≤ entry.length）：mode1 以 key 分量
+ *  offset/length/时间戳拼种子串只写一次；mode2 用行尾 value 字段（超长截断，空则不写保持底色） */
 std::vector<std::uint8_t> BuildValueBlock(const RequestOrc &entry, int testmode,
                                           std::time_t seedTime);

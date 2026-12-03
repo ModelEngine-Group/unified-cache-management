@@ -29,12 +29,9 @@
 
 namespace {
 
-/** 指标汇总周期（毫秒） */
 constexpr int kMetricsIntervalMs = 1000;
-/** 指标线程睡眠分片（毫秒），保证停止请求在分片时间内响应 */
-constexpr int kMetricsSleepSliceMs = 50;
+constexpr int kMetricsSleepSliceMs = 50;  // 睡眠分片：停止请求在分片时间内响应
 
-/** 字节数转人类可读单位（B/KB/MB/GB，保留 1 位小数） */
 std::string FormatBytes(double bytes)
 {
     static const char *kUnits[] = {"B", "KB", "MB", "GB"};
@@ -47,7 +44,6 @@ std::string FormatBytes(double bytes)
     return fmt::format("{:.1f}{}", value, kUnits[unit]);
 }
 
-/** 纳秒时延转人类可读单位（自动选 ns/us/ms/s，保留 3 位小数） */
 std::string FormatLatency(double ns)
 {
     if (ns < 1000.0) { return fmt::format("{:.3f}ns", ns); }
@@ -83,14 +79,12 @@ void MetricsManager::StopExporter() { exporter_.Stop(); }
 
 void MetricsManager::Loop()
 {
-    // 指标线程命名（上限 15 字符）
     pthread_setname_np(pthread_self(), "test_metrics");
 
-    // 基线取启动时刻累计值，首个窗口覆盖启动以来的全部增量
+    // 基线取启动时刻累计值：首个窗口覆盖启动以来的全部增量
     MetricsTotals last = AggregateTotals();
     int p99ElapsedSecs = 0;
     while (running_.load(std::memory_order_relaxed)) {
-        // 分片睡眠到下一个汇总点，停止请求在分片时间内响应
         for (int slept = 0; slept < kMetricsIntervalMs; slept += kMetricsSleepSliceMs) {
             if (!running_.load(std::memory_order_relaxed)) { return; }
             std::this_thread::sleep_for(std::chrono::milliseconds(kMetricsSleepSliceMs));
@@ -98,7 +92,7 @@ void MetricsManager::Loop()
         const MetricsTotals current = AggregateTotals();
         OutputWindow(last, current);
         last = current;
-        // P99 分位行按独立周期打印（p99_interval_s，0 禁用；与 1s 窗口行互不影响）
+        // P99 分位行按独立周期打印（0 禁用；与 1s 窗口行互不影响）
         if (p99IntervalSecs_ > 0) {
             ++p99ElapsedSecs;
             if (p99ElapsedSecs >= p99IntervalSecs_) {
@@ -130,11 +124,10 @@ MetricsSnapshot MetricsManager::CollectSnapshot() const
 
 void MetricsManager::OutputWindow(const MetricsTotals &last, const MetricsTotals &current) const
 {
-    // 窗口增量（先聚合后差分，与逐执行器差分再聚合等价）
     MetricsTotals window = current;
     window -= last;
 
-    // 窗口速率：IOPS 与流量按名义周期秒折算；TTFT 与错误率按窗口内样本计算，无样本时占位 "-"
+    // IOPS/流量按名义周期秒折算；TTFT 与错误率按窗口内样本计算，无样本时占位 "-"
     const double seconds = static_cast<double>(kMetricsIntervalMs) / 1000.0;
     const std::string ttft =
         (window.tasks > 0) ? FormatLatency(static_cast<double>(window.latencyNs) / window.tasks)
@@ -147,7 +140,7 @@ void MetricsManager::OutputWindow(const MetricsTotals &last, const MetricsTotals
              kMetricsIntervalMs / 1000, static_cast<double>(window.ops) / seconds,
              FormatBytes(static_cast<double>(window.bytes) / seconds), ttft, errorRate,
              window.notFound);
-    // 分接口行（窗口内有增量的接口才输出；exist/delete 无载荷仅 IOPS 有意义，流量恒 0）
+    // 分接口行：窗口内有增量的接口才输出（exist/delete 无载荷，流量恒 0）
     for (std::size_t op = 0; op < kOpTypeCount; ++op) {
         if (window.opsByOp[op] == 0) { continue; }
         LOG_INFO("Scheduler metrics [{}s]: {} IOPS={:.0f} traffic={}/s", kMetricsIntervalMs / 1000,
@@ -162,7 +155,7 @@ void MetricsManager::OutputP99() const
     std::vector<std::uint32_t> all;
     std::string parts[kOpTypeCount];
     for (std::size_t op = 0; op < kOpTypeCount; ++op) {
-        // 样本副本参与排序（快照只读），总口径合并用副本内容
+        // 样本副本参与排序（快照只读）
         std::vector<std::uint32_t> samples = snapshot.latencySamplesUs[op];
         std::uint64_t p99 = 0;
         if (!samples.empty()) { p99 = LatencyQuantileUs(samples, 0.99); }
@@ -196,7 +189,7 @@ void MetricsManager::OutputTotal() const
         "notfound={}",
         totals.ops, FormatBytes(static_cast<double>(totals.bytes)), totals.tasks, ttft, errorRate,
         totals.notFound);
-    // 分接口行（全程有操作的接口才输出；exist/delete 无载荷，流量恒 0）
+    // 分接口行：全程有操作的接口才输出
     for (std::size_t op = 0; op < kOpTypeCount; ++op) {
         if (totals.opsByOp[op] == 0) { continue; }
         LOG_INFO("Scheduler metrics total: {} ops={} traffic={}", kOpNames[op], totals.opsByOp[op],

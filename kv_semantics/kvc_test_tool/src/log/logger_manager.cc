@@ -36,13 +36,12 @@
 
 bool LoggerManager::Init(const LogConfigUtil &logConfig, std::string &err)
 {
-    // 重复初始化直接报错拒绝
     if (logger_ != nullptr) {
         err = "logger already initialized";
         return false;
     }
 
-    // 级别名转枚举（from_str 对未知名返回 off，显式 off 合法）
+    // from_str 对未知名返回 off（显式 off 合法），须单独甄别坏级别名
     const std::string levelName = logConfig.GetLevel();
     const spdlog::level::level_enum level = spdlog::level::from_str(levelName);
     if (level == spdlog::level::off && levelName != "off") {
@@ -61,7 +60,7 @@ bool LoggerManager::Init(const LogConfigUtil &logConfig, std::string &err)
     const std::string otherName = spdlog::sinks::daily_filename_format_calculator::calc_filename(
         logConfig.GetOtherFileName(), tmNow);
 
-    // 各创建环节失败统一抛异常，此处一次收口：填 err 并自清理
+    // 创建环节失败统一抛异常，此处一次收口：填 err 并自清理
     try {
         threadPool_ =
             std::make_shared<spdlog::details::thread_pool>(logConfig.GetAsyncQueueSize(), 1);
@@ -86,11 +85,10 @@ void LoggerManager::CreateLogger(const LogConfigUtil &logConfig, spdlog::level::
         throw std::runtime_error("log dir '" + dir + "': " + dirErr);
     }
     std::vector<spdlog::sink_ptr> sinks;
-    // rotating 文件 sink：单文件超限滚动清理
     sinks.push_back(std::make_shared<spdlog::sinks::rotating_file_sink_mt>(
         (std::filesystem::path(dir) / fileName).string(), logConfig.GetMaxFileSize(),
         logConfig.GetMaxFiles()));
-    // 控制台 sink（级别彩色；输出重定向到非终端时自动禁色，文件 sink 不受影响）
+    // 输出重定向到非终端时自动禁色（文件 sink 不受影响）
     if (logConfig.GetConsole()) {
         sinks.push_back(std::make_shared<spdlog::sinks::stdout_color_sink_mt>());
     }
@@ -117,8 +115,7 @@ void LoggerManager::Shutdown()
 
 void LoggerManager::ShutdownForExit()
 {
-    // 进程退出专用（见头文件注释）：只回收自有资源，spdlog::shutdown 会 join 库侧
-    // 不退出的线程导致挂死
+    // 专用收尾（语义见头文件）：不调 spdlog::shutdown，避免 join 库侧不退出线程挂死
     if (logger_ != nullptr) { logger_->flush(); }
     if (getLogger_ != nullptr) { getLogger_->flush(); }
     if (otherLogger_ != nullptr) { otherLogger_->flush(); }

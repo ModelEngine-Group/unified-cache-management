@@ -32,7 +32,6 @@
 
 namespace {
 
-/** 去除首尾空白 */
 std::string Trim(const std::string &s)
 {
     const char *kWhitespace = " \t\r\n\v\f";
@@ -55,7 +54,7 @@ bool ConfigUtil::Load(const std::string &path, std::string &err)
     std::vector<std::string> lines;
     if (!FileUtil::ReadLines(path, lines, err)) { return false; }
 
-    // 逐行解析为键值表；'#' 起整行或行内注释作用；log.* 前缀键分流给日志配置模块
+    // '#' 起整行或行内注释；log.* 前缀键分流给日志配置模块
     std::unordered_map<std::string, std::string> values;
     std::unordered_map<std::string, std::string> logItems;
     for (size_t lineNo = 1; lineNo <= lines.size(); ++lineNo) {
@@ -89,10 +88,9 @@ bool ConfigUtil::Load(const std::string &path, std::string &err)
     }
     values_ = std::move(values);
 
-    // 日志项经 LogConfigUtil 解析
     if (!logConfig_.Parse(logItems, err)) { return false; }
 
-    // Check 的异常转为 err，保持 bool 契约
+    // Check 抛出的异常转为 err，保持 bool 契约
     try {
         if (!Check(err)) { return false; }
     } catch (const std::exception &e) {
@@ -104,7 +102,6 @@ bool ConfigUtil::Load(const std::string &path, std::string &err)
 
 bool ConfigUtil::Check(std::string &err)
 {
-    // runtime=0（循环模式）时 loop 必须大于 0
     const int rt = config_parse::RequireInt(values_, "runtime");
     const int lp = config_parse::RequireInt(values_, "loop");
     if (rt == 0 && lp == 0) {
@@ -112,7 +109,6 @@ bool ConfigUtil::Check(std::string &err)
         return false;
     }
 
-    // 多线程参数：至少 1 个 worker；起始绑核编号非负（worker i 绑 startcoreid+i）
     const int numJobs = config_parse::RequireInt(values_, "numjobs");
     const int startCoreId = config_parse::RequireInt(values_, "startcoreid");
     if (numJobs <= 0 || startCoreId < 0) {
@@ -121,7 +117,6 @@ bool ConfigUtil::Check(std::string &err)
         return false;
     }
 
-    // 值缓冲池参数必须非零（负值已由 RequireSize 拦截）
     const std::size_t bufferSize = config_parse::RequireSize(values_, "buffersize");
     const std::size_t bufferCount = config_parse::RequireSize(values_, "buffercount");
     if (bufferSize == 0 || bufferCount == 0) {
@@ -130,7 +125,6 @@ bool ConfigUtil::Check(std::string &err)
         return false;
     }
 
-    // autodisconnect 负值拦截
     const int autoDisconnect = GetAutoDisconnect();
     if (autoDisconnect < 0) {
         err = "invalid autodisconnect: " + std::to_string(autoDisconnect) +
@@ -138,7 +132,6 @@ bool ConfigUtil::Check(std::string &err)
         return false;
     }
 
-    // ratelimit_mb 负值拦截（0 不限速）
     const int rateLimitMb = GetRateLimitMb();
     if (rateLimitMb < 0) {
         err = "invalid ratelimit_mb: " + std::to_string(rateLimitMb) +
@@ -146,7 +139,6 @@ bool ConfigUtil::Check(std::string &err)
         return false;
     }
 
-    // p99_interval_s 负值拦截（0 禁用打印）
     const int p99Interval = GetP99IntervalSecs();
     if (p99Interval < 0) {
         err = "invalid p99_interval_s: " + std::to_string(p99Interval) +
@@ -154,7 +146,6 @@ bool ConfigUtil::Check(std::string &err)
         return false;
     }
 
-    // metrics_exporter_port 合法性拦截（1-65535；exporter 开启与否都先校验值域）
     const int exporterPort = GetMetricsExporterPort();
     if (exporterPort <= 0 || exporterPort > 65535) {
         err = "invalid metrics_exporter_port: " + std::to_string(exporterPort) +

@@ -61,19 +61,15 @@ bool Scheduler::initializeAndRegister(const std::string &confPath, const ConfigU
 {
     const std::size_t bufferCount = config.GetBufferCount();
     const int deviceId = config.GetDeviceId();
-    // 池参数已由 ConfigUtil::Check 前置校验
-    bufferSize_ = config.GetBufferSize();
+    bufferSize_ = config.GetBufferSize();  // 池参数已由 ConfigUtil::Check 前置校验
 
-    // kv client 初始化与建链
     client_ = std::make_unique<KvClientUtil>();
     if (!client_->Init(confPath, err)) {
-        // 失败不留半成品
         client_.reset();
         bufferSize_ = 0;
         return false;
     }
 
-    // 创建值缓冲内存分配器（buffertype：cpu 主机内存 / gpu CUDA 显存 / npu ACL NPU 内存）
     allocator_ = CreateDeviceAllocator(config.GetBufferType(), deviceId, err);
     if (allocator_ == nullptr) {
         LOG_ERROR("Scheduler: create value buffer allocator failed: {}", err);
@@ -83,12 +79,11 @@ bool Scheduler::initializeAndRegister(const std::string &confPath, const ConfigU
         return false;
     }
 
-    // 值缓冲池一次性分配，每块整块写 'A' 底色（value 只写前缀不补齐）后组装 MR 注册；
-    // 任一失败统一清理
+    // 每块整块写 'A' 底色（value 只写前缀不补齐）后组装 MR 注册
     std::vector<kv::MemoryRegion> regions;
     regions.reserve(bufferCount);
     bool ok = true;
-    std::vector<std::uint8_t> initBlock(bufferSize_, 0x41);  // 'A' 底色块，循环外构造一次
+    std::vector<std::uint8_t> initBlock(bufferSize_, 0x41);  // 循环外构造一次
     for (std::size_t i = 0; i < bufferCount; ++i) {
         std::uint64_t addr = 0;
         if (!allocator_->Allocate(bufferSize_, addr, err)) {
@@ -135,7 +130,6 @@ bool Scheduler::PrepareExecutors(const ConfigUtil &config, std::string &err)
         return false;
     }
 
-    // 创建执行器并绑定 client 与分配器（每 worker 一个，指标汇总时求和）
     numJobs_ = config.GetNumJobs();
     startCoreId_ = config.GetStartCoreId();
     executors_.clear();
@@ -167,11 +161,9 @@ bool Scheduler::Run(const RequestManager &requestManager, int testmode, int runt
         return false;
     }
 
-    // 指标线程（秒级窗口行，P99 行按 conf 间隔；采集器已在 PrepareExecutors 注册）
     metricsManager_.Start(p99IntervalSecs_);
 
-    // 任务流按 sleep 步骤切段（段 = 两次脉冲之间的任务区间），构建段表；执行期只读。
-    // 任务流不以 sleep 结尾时补一个收尾段；全 sleep 流自然形成多个空段（仍逐段停顿）
+    // 任务流按 sleep 步骤切段；不以 sleep 结尾时补收尾段，全 sleep 流形成多个空段（仍逐段停顿）
     segments_.clear();
     std::size_t segStart = 0;
     const std::size_t stepCount = requestManager.StepCount();
@@ -183,7 +175,6 @@ bool Scheduler::Run(const RequestManager &requestManager, int testmode, int runt
     }
     if (segStart < stepCount) { segments_.push_back(FlowSegment{segStart, stepCount, 0}); }
 
-    // 并发执行状态初始化：段游标、barrier 计数、缓冲空闲表（全部块空闲）、失败聚合、限时/圈数
     flow_ = &requestManager;
     segIndex_ = 0;
     cursor_.store(segments_.front().start);
@@ -206,8 +197,6 @@ bool Scheduler::Run(const RequestManager &requestManager, int testmode, int runt
     freeBuffers_.clear();
     for (std::size_t i = 0; i < bufferAddrs_.size(); ++i) { freeBuffers_.push_back(i); }
 
-    // 启动 worker 并等待全部回收；runtime>0 限时（跑满即停），runtime=0 跑满 loop 圈。
-    // 单任务工具链失败记录后继续执行，err 保留首次失败描述
     LOG_INFO("Scheduler: starting {} workers", numJobs_);
     std::vector<std::thread> workers;
     workers.reserve(static_cast<std::size_t>(numJobs_));
@@ -215,13 +204,11 @@ bool Scheduler::Run(const RequestManager &requestManager, int testmode, int runt
         workers.emplace_back(&Scheduler::WorkerLoop, this, i, testmode);
     }
     for (std::thread &worker : workers) { worker.join(); }
-    // 中断信号（SIGINT/SIGTERM）提前终止：在飞任务已收口、总计指标照常输出（非失败路径）
-    if (sInterrupted_.load()) {
+    if (sInterrupted_.load()) {  // 中断非失败路径：在飞任务已收口，总计指标照常输出
         LOG_WARN("Scheduler: interrupted by signal, {} rounds executed", rounds_);
     }
     LOG_INFO("Scheduler: {} rounds executed", rounds_);
 
-    // 停止指标线程并输出运行总计；失败时返回首次失败描述（worker 已全部回收）
     metricsManager_.Stop();
     metricsManager_.OutputTotal();
     if (anyFail_) {
@@ -233,12 +220,11 @@ bool Scheduler::Run(const RequestManager &requestManager, int testmode, int runt
 
 void Scheduler::WorkerLoop(int workerId, int testmode)
 {
-    // 绑核（worker i 绑 startcoreid+i）与线程命名（上限 15 字符）
     try {
         BindThreadToCore(startCoreId_ + workerId);
     } catch (const std::exception &e) {
-        // 绑核失败不继续执行：记录失败并唤醒全部 worker 退出
-        RecordFail("worker " + std::to_string(workerId) + ": " + e.what());
+        RecordFail("worker " + std::to_string(workerId) + ": " +
+                   e.what());  // fail-fast 并唤醒全员退出
         {
             std::lock_guard<std::mutex> lock(barrierMutex_);
             exiting_ = true;
@@ -247,18 +233,16 @@ void Scheduler::WorkerLoop(int workerId, int testmode)
         }
         return;
     }
-    pthread_setname_np(pthread_self(), ("test_worker-" + std::to_string(workerId)).c_str());
+    pthread_setname_np(pthread_self(),
+                       ("test_worker-" + std::to_string(workerId)).c_str());  // 名上限 15 字符
 
     Executor *executor = executors_[workerId].get();
 
-    // 主循环：锁内查退出标志与当前段末，段内经原子游标领任务（每任务仅执行一次），
-    // 领完本段进 barrier 全员同步
     while (true) {
         std::size_t segEnd = 0;
         {
             std::lock_guard<std::mutex> lock(barrierMutex_);
-            // 中断（SIGINT）与失败退出同路：置 exiting_ 广播 barrier 等待者（重复执行无害）
-            if (exiting_ || sInterrupted_.load()) {
+            if (exiting_ || sInterrupted_.load()) {  // 中断与失败退出同路（重复广播无害）
                 exiting_ = true;
                 ++barrierGen_;
                 barrierCv_.notify_all();
@@ -273,17 +257,16 @@ void Scheduler::WorkerLoop(int workerId, int testmode)
         }
 
         const OrcTask &task = std::get<OrcTask>(flow_->GetStep(idx));
-        // exist/delete 只按 key 提交（无数据面），不占用 value 缓冲块
+        // exist/delete 只按 key 提交，不占 value 缓冲块
         const std::size_t bufferNeed = IsKeyOnlyOp(task.op) ? 0 : task.entries.size();
-        // 条数超池：永远凑不齐独占块，直接失败（仅 get/put 领块）
+        // 条数超池：永远凑不齐独占块，直接失败
         if (bufferNeed > bufferAddrs_.size()) {
             RecordFail("task " + std::to_string(idx) + " entry count " +
                        std::to_string(task.entries.size()) + " exceeds value buffer count " +
                        std::to_string(bufferAddrs_.size()));
             continue;
         }
-        // 秒级限速：按任务 IO 字节量申请配额，额度不足时等待到下一窗口（不占缓冲块，
-        // 等待期间其他 worker 可继续领任务执行）；中断放弃等待（任务未提交，跳过）
+        // 限速等待不占缓冲块（等待期间其他 worker 可继续执行）；false=中断放弃（任务未提交）
         std::uint64_t taskBytes = 0;
         for (const auto &orc : task.entries) { taskBytes += orc.length; }
         if (!WaitForRateLimit(taskBytes)) {
@@ -316,20 +299,18 @@ void Scheduler::EnterBarrier()
     std::unique_lock<std::mutex> lock(barrierMutex_);
     const int gen = barrierGen_;
     if (++barrierArrived_ < numJobs_) {
-        // 先到者等待开闸（gen 变化）
         barrierCv_.wait(lock, [&] { return barrierGen_ != gen; });
         return;
     }
 
-    // 最后到者：先统一停顿（脉冲），再推进段并开闸
+    // 最后到者：统一停顿（脉冲）后推进段并开闸
     const FlowSegment &segment = segments_[segIndex_];
     if (segment.pauseSec > 0) {
         LOG_INFO("Scheduler: all workers pause {}s (pulse)", segment.pauseSec);
-        // 切片等待：中断可提前结束停顿（置 exiting_，开闸后全员在循环顶退出）
         const auto wakeAt =
             std::chrono::steady_clock::now() + std::chrono::seconds(segment.pauseSec);
         while (std::chrono::steady_clock::now() < wakeAt) {
-            if (sInterrupted_.load()) {
+            if (sInterrupted_.load()) {  // 中断可提前结束停顿
                 exiting_ = true;
                 break;
             }
@@ -338,7 +319,7 @@ void Scheduler::EnterBarrier()
     }
     ++segIndex_;
     if (segIndex_ >= segments_.size()) {
-        // 圈末：限时模式跑满 runtime 秒不再开新圈，圈数模式跑满 loop 圈退出
+        // 圈末：限时跑满 runtime 秒不开新圈，圈数模式跑满 loop 圈退出
         ++rounds_;
         const bool limitReached = (runtimeSecs_ > 0)
                                       ? (std::chrono::steady_clock::now() - startTime_ >=
@@ -358,15 +339,14 @@ void Scheduler::EnterBarrier()
 
 bool Scheduler::WaitForRateLimit(std::uint64_t bytes)
 {
-    if (rateLimitBytesPerSec_ == 0 || bytes == 0) { return true; }  // 不限速 / 无流量直接放行
-    // 单任务超整秒预算：直接放行（否则本任务永远凑不齐配额）
+    if (rateLimitBytesPerSec_ == 0 || bytes == 0) { return true; }
+    // 单任务超整秒预算直接放行，否则本任务永远凑不齐配额
     if (bytes >= rateLimitBytesPerSec_) { return true; }
     while (true) {
         std::chrono::steady_clock::time_point wakeAt{};
         {
             std::lock_guard<std::mutex> lock(rateMutex_);
             const auto now = std::chrono::steady_clock::now();
-            // 跨秒滚动窗口：窗口起点推进到当前时刻，已用字节清零
             if (now >= rateWindowStart_ + std::chrono::seconds(1)) {
                 rateWindowStart_ = now;
                 rateWindowUsed_ = 0;
@@ -375,12 +355,10 @@ bool Scheduler::WaitForRateLimit(std::uint64_t bytes)
                 rateWindowUsed_ += bytes;
                 return true;
             }
-            // 本窗口额度不足：等到本窗口起点 +1 秒（解锁后再睡，不持锁等待）
             wakeAt = rateWindowStart_ + std::chrono::seconds(1);
         }
-        // 切片等待窗口滚动：中断提前放弃（调用方退出，任务未提交）
         while (std::chrono::steady_clock::now() < wakeAt) {
-            if (sInterrupted_.load()) { return false; }
+            if (sInterrupted_.load()) { return false; }  // 中断放弃（任务未提交）
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
     }
@@ -388,7 +366,7 @@ bool Scheduler::WaitForRateLimit(std::uint64_t bytes)
 
 bool Scheduler::AcquireBuffers(std::size_t count, std::vector<std::size_t> &owned)
 {
-    // 调用方已保证 count 不超池总量，等待空闲块凑齐后从表尾取走；中断放弃等待
+    // 调用方已保证 count 不超池总量；从表尾取走凑齐的空闲块
     std::unique_lock<std::mutex> lock(bufferMutex_);
     while (!bufferCv_.wait_for(lock, std::chrono::milliseconds(100),
                                [&] { return freeBuffers_.size() >= count; })) {
@@ -414,18 +392,16 @@ void Scheduler::ReleaseBuffers(const std::vector<std::size_t> &owned)
         std::lock_guard<std::mutex> lock(bufferMutex_);
         freeBuffers_.insert(freeBuffers_.end(), owned.begin(), owned.end());
     }
-    // 等待者可能各等不同块数，统一唤醒由各自重查谓词
-    bufferCv_.notify_all();
+    bufferCv_.notify_all();  // 等待者各等不同块数，统一唤醒由各自重查谓词
 }
 
 void Scheduler::BindThreadToCore(int core)
 {
-    // Linux 平台绑核；失败抛异常（核数不匹配属配置错误，fail-fast 不静默降级）
     cpu_set_t set;
     CPU_ZERO(&set);
     CPU_SET(core, &set);
-    // pthread 系函数惯例：返回值即错误码
-    const int bindErr = pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+    const int bindErr =
+        pthread_setaffinity_np(pthread_self(), sizeof(set), &set);  // 返回值即错误码
     if (bindErr != 0) {
         throw std::runtime_error("bind worker to core " + std::to_string(core) +
                                  " failed: " + std::strerror(bindErr));
@@ -434,7 +410,6 @@ void Scheduler::BindThreadToCore(int core)
 
 void Scheduler::RecordFail(const std::string &message)
 {
-    // 打错误日志并保留首次失败描述（Run 返回时经 err 报告）
     LOG_ERROR("Scheduler: {}", message);
     std::lock_guard<std::mutex> lock(failMutex_);
     if (!anyFail_) {
@@ -445,11 +420,11 @@ void Scheduler::RecordFail(const std::string &message)
 
 void Scheduler::Shutdown()
 {
-    // 停止并回收抓取端点与指标线程（先端点后线程，与原收尾顺序一致）
+    // 先停抓取端点再停指标线程
     metricsManager_.StopExporter();
     metricsManager_.Stop();
 
-    // 注销请求内存（全部任务均已等待完成）后关闭 kv client
+    // 全部任务已等待完成，先注销请求内存再关闭 kv client
     if (client_ != nullptr) {
         std::string err;
         std::vector<kv::MRHandle> handles;
@@ -458,14 +433,13 @@ void Scheduler::Shutdown()
         if (!client_->UnregisterRegions(handles, err)) {
             LOG_WARN("Scheduler: request memory unregister failed: {}", err);
         } else {
-            // 凭证已失效，清空防止误用
-            registered_.clear();
+            registered_.clear();  // 凭证已失效，清空防误用
         }
         client_->Shutdown();
         client_.reset();
     }
 
-    // 释放值缓冲池内存（已注销，地址不再被设备侧引用）
+    // 已注销，地址不再被设备侧引用，方可释放
     if (allocator_ != nullptr) {
         for (std::uint64_t addr : bufferAddrs_) { allocator_->Deallocate(addr); }
         bufferAddrs_.clear();
@@ -473,7 +447,6 @@ void Scheduler::Shutdown()
         allocator_.reset();
     }
 
-    // 释放执行器（其持有的 client/allocator 指针随之一并失效）
     executors_.clear();
 }
 
@@ -493,11 +466,10 @@ bool Scheduler::buildTaskRequest(const OrcTask &task, int testmode,
     for (std::size_t index = 0; index < task.entries.size(); ++index) {
         const RequestOrc &orc = task.entries[index];
 
-        // key 低 64 位转十进制串构造 string key（走 KeyResolver 字符串分支，请求级
-        // ns 才生效；generic 引擎整串 XXH64 派生 8 字节路由 key）
+        // key 低 64 位十进制串走 KeyResolver 字符串分支（请求级 ns 才生效）
         kv::CacheKey key = kv::CacheKey::FromString(std::to_string(orc.keyLow64));
 
-        // exist/delete 走 keys-only 接口：只组装 key 三项，不占数据缓冲块、无基准与读回
+        // exist/delete 走 keys-only 接口：不占数据缓冲块、无基准与读回
         if (IsKeyOnlyOp(task.op)) {
             request.keys.emplace_back(key);
             request.keyHighs.emplace_back(orc.keyHigh16);
@@ -505,8 +477,7 @@ bool Scheduler::buildTaskRequest(const OrcTask &task, int testmode,
             continue;
         }
 
-        // value 前缀（只写前缀不补齐）写入领用块起始（device 语义经分配器 H2D 拷贝）；
-        // GET 例外——预填哨兵串（见下）
+        // value 只写前缀不补齐（device 语义经分配器 H2D 拷贝）；GET 预填哨兵串（见下）
         const std::vector<std::uint8_t> block = BuildValueBlock(orc, testmode, seedTime);
         if (orc.length > bufferSize_) {
             err = "entry length " + std::to_string(orc.length) + " exceeds value buffer size " +
@@ -514,8 +485,7 @@ bool Scheduler::buildTaskRequest(const OrcTask &task, int testmode,
             return false;
         }
         if (task.op == OrcOp::GET) {
-            // GET：块起始预填哨兵串——命中时被读回数据覆盖，未命中时明细日志显示
-            // 哨兵串即为“没读到数据”标记
+            // 块起始预填哨兵串：命中被读回数据覆盖，未命中时显示哨兵串即"没读到数据"
             constexpr char kGetSentinel[] = "unknownvaluebeforegetrequest,,,";
             const std::size_t sentinelLen = std::min(bufferSize_, sizeof(kGetSentinel) - 1);
             if (!allocator_->Write(bufferAddrs_[owned[index]], kGetSentinel, sentinelLen, err)) {
@@ -524,13 +494,11 @@ bool Scheduler::buildTaskRequest(const OrcTask &task, int testmode,
             }
         } else if (!block.empty() && !allocator_->Write(bufferAddrs_[owned[index]], block.data(),
                                                         block.size(), err)) {
-            // 空前缀不写缓冲，非空前缀才落缓冲
             err = "value block write failed: " + err;
             return false;
         }
 
-        // 组装请求项：绑定领用块的注册凭证；region.size 为本次 IO 长度（orc.length）、
-        // offset 为 KV 块内偏移（存储侧，须 512 对齐，由 kv client 校验）
+        // region.size 改写为本次 IO 长度（orc.length）；offset 为存储侧块内偏移，须 512 对齐
         kv::KVBuffer entry;
         entry.key = key;
         entry.buffer.region = registered_[owned[index]].region;

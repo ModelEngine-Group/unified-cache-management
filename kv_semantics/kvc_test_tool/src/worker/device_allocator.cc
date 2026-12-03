@@ -49,12 +49,10 @@ std::size_t AlignUp(std::size_t value, std::size_t alignment)
 
 #ifdef KVC_TT_ENABLE_CUDA
 
-// ---- CUDA 显存分配器（宏隔离）：cudaMalloc/cudaMemcpy/cudaFree，进程内单 device ----
-// cudaMalloc 只保证 256 字节对齐，协议要求 512（kv::kAlignmentBytes）——超额分配一截
-// 后手动对齐，Deallocate 按记录的原始指针释放。
+// ---- CUDA 显存分配器（宏隔离）：cudaMalloc 只保证 256B 对齐，协议要求 512——超额分配一截手动
+// 对齐，Deallocate 按记录的原始指针 cudaFree ----
 class CudaAllocator final : public DeviceAllocator {
 public:
-    /** @param deviceId CUDA device 编号（第 deviceId 块卡） */
     explicit CudaAllocator(std::int32_t deviceId) : deviceId_(deviceId) {}
 
     ~CudaAllocator() override
@@ -72,7 +70,6 @@ public:
             return false;
         }
         if (!EnsureThreadDevice(err)) { return false; }
-        // 超额分配：对齐粒度额外加一截，保证 [raw, raw+size) 内有 512 对齐的起点
         const std::size_t allocSize = AlignUp(size, kv::kAlignmentBytes) + kv::kAlignmentBytes;
         void *raw = nullptr;
         const cudaError_t malloc = ::cudaMalloc(&raw, allocSize);
@@ -137,17 +134,10 @@ public:
 
     bool IsDeviceMemory() const override { return true; }
 
-    /**
-     * @brief 确保当前线程绑定的 CUDA device 指向本分配器的设备
-     * @param err 绑定失败时填充错误信息
-     * @return 绑定成功返回 true；cudaSetDevice 失败返回 false
-     */
     bool EnsureThreadDevice(std::string &err)
     {
-        // cudaSetDevice 为线程级绑定：首次 Allocate 的绑定只作用于调用线程，worker 线程
-        // 执行 H2D/D2H 前须自行绑定（未绑线程默认 device 0，deviceId 非 0 时会静默拷错
-        // 卡）；同进程其他组件（kv client NPU 通路）可能切换过 current device，故每次
-        // 调用前校验、不一致才重绑
+        // cudaSetDevice 为线程级绑定：worker 线程 H2D/D2H 前须自行绑定（未绑线程默认 device 0，
+        // deviceId 非 0 时会静默拷错卡）；同进程其他组件可能切换过 current device，故每次调用前校验
         int current = -1;
         if (::cudaGetDevice(&current) == cudaSuccess && current == deviceId_) { return true; }
         const cudaError_t set = ::cudaSetDevice(deviceId_);
@@ -160,22 +150,18 @@ public:
     }
 
 private:
-    /** CUDA device 编号（各线程使用前经 EnsureThreadDevice 校验绑定；本进程固定该卡） */
     const std::int32_t deviceId_;
-    /** 对齐地址 → cudaMalloc 原始指针（Deallocate 需按原始指针 cudaFree） */
-    std::unordered_map<std::uint64_t, void *> rawPtrs_;
+    std::unordered_map<std::uint64_t, void *> rawPtrs_;  // 对齐地址 → cudaMalloc 原始指针
 };
 
 #endif  // KVC_TT_ENABLE_CUDA
 
 #ifdef KVC_TT_ENABLE_ASCEND
 
-// ---- ACL NPU 内存分配器（宏隔离）：aclrtMalloc/aclrtMemcpy/aclrtFree ----
-// aclrtMalloc 的对齐保证（大页 2MB / 普通页 64B）不保证协议要求的 512 字节，与 CUDA 同款
-// 超额分配 + 手动对齐 + 原始指针记录。
+// ---- ACL NPU 内存分配器（宏隔离）：aclrtMalloc 对齐保证（大页 2MB / 普通页 64B）不保证 512，
+// 与 CUDA 同款超额分配 + 手动对齐 + 原始指针记录 ----
 class AclAllocator final : public DeviceAllocator {
 public:
-    /** @param deviceId ACL device 编号（第 deviceId 块卡） */
     explicit AclAllocator(std::int32_t deviceId) : deviceId_(deviceId) {}
 
     ~AclAllocator() override
@@ -257,17 +243,10 @@ public:
 
     bool IsDeviceMemory() const override { return true; }
 
-    /**
-     * @brief 确保当前线程绑定的 ACL 设备上下文指向本分配器的设备
-     * @param err 绑定失败时填充错误信息
-     * @return 绑定成功返回 true；aclrtSetDevice 失败返回 false
-     */
     bool EnsureThreadDevice(std::string &err)
     {
-        // ACL 设备上下文为线程级绑定：首次 Allocate 的 aclrtSetDevice 只作用于调用线程
-        // （Scheduler::Init 的主线程），worker 线程执行 H2D/D2H 前须自行绑定，否则报
-        // 107002（ACL_ERROR_RT_CONTEXT_NULL）；同进程 kv client（AICPU 通路）可能切换过
-        // current device，故每次调用前校验、不一致才重绑
+        // ACL 设备上下文为线程级绑定：worker 线程 H2D/D2H 前须自行绑定，否则报 107002
+        // (CONTEXT_NULL)；同进程 kv client 可能切换过 current device，故每次调用前校验
         std::int32_t current = -1;
         if (::aclrtGetDevice(&current) == ACL_SUCCESS && current == deviceId_) { return true; }
         const aclError set = ::aclrtSetDevice(deviceId_);
@@ -280,10 +259,8 @@ public:
     }
 
 private:
-    /** ACL device 编号（各线程使用前经 EnsureThreadDevice 校验绑定；本进程固定该卡） */
     const std::int32_t deviceId_;
-    /** 对齐地址 → aclrtMalloc 原始指针（Deallocate 需按原始指针 aclrtFree） */
-    std::unordered_map<std::uint64_t, void *> rawPtrs_;
+    std::unordered_map<std::uint64_t, void *> rawPtrs_;  // 对齐地址 → aclrtMalloc 原始指针
 };
 
 #endif  // KVC_TT_ENABLE_ASCEND
@@ -351,8 +328,7 @@ std::unique_ptr<DeviceAllocator> CreateDeviceAllocator(const std::string &buffer
 #ifdef KVC_TT_ENABLE_CUDA
         return std::make_unique<CudaAllocator>(deviceId);
 #else
-        // 未编入 CUDA SDK：直接报错退出，不做主机内存模拟——模拟会让测试者误以为
-        // GPU 链路已测通（注册类型仍为 DEVICE，实际无真实设备内存），假阳性结果
+        // 不做主机内存模拟（防假阳性，策略见 device_allocator.h）
         err =
             "buffertype=gpu requires KVC_TT_ENABLE_CUDA build "
             "(rebuild with -DKVC_TT_ENABLE_CUDA=ON); host-memory simulation is removed, "
@@ -368,8 +344,7 @@ std::unique_ptr<DeviceAllocator> CreateDeviceAllocator(const std::string &buffer
 #ifdef KVC_TT_ENABLE_ASCEND
         return std::make_unique<AclAllocator>(deviceId);
 #else
-        // 未编入 ACL SDK：直接报错退出，不做主机内存模拟——模拟会让测试者误以为
-        // NPU 链路已测通（注册类型仍为 DEVICE，实际无真实设备内存），假阳性结果
+        // 不做主机内存模拟（防假阳性，策略见 device_allocator.h）
         err =
             "buffertype=npu requires KVC_TT_ENABLE_ASCEND build "
             "(rebuild with -DKVC_TT_ENABLE_ASCEND=ON -DKVC_TT_ASCEND_ROOT=<CANN dir>, "

@@ -30,29 +30,17 @@
 #include <string>
 #include "utils/log_config_util.h"
 
-/**
- * 日志管理器：三个行为一致的异步 logger 的初始化 / 获取 / 关闭入口——主日志
- * （LOG_xxx 宏）、get 明细日志（LOG_INFO_GET 宏）与其余操作明细日志
- * （LOG_INFO_OTHER 宏）；pattern / 级别 / 控制台 / 滚动清理统一配置（对三个
- * logger 同款生效），目录与文件名独立配置（见 LogConfigUtil），共用同一异步
- * 线程池。
- */
+/** 日志管理器：主日志（LOG_xxx）、get 明细（LOG_INFO_GET）与其余操作明细（LOG_INFO_OTHER）
+ *  三个异步 logger；pattern/级别/滚动清理统一配置，目录与文件名独立配置，共用一个线程池 */
 class LoggerManager {
 public:
     static bool Init(const LogConfigUtil &logConfig, std::string &err);
-    /** 冲刷并释放全部日志资源；队列残留消息全部落盘后线程池才退出，可重复调用 */
-    static void Shutdown();
-    /**
-     * 进程退出专用收尾：flush 日志并停自有线程池，不调 spdlog::shutdown()——
-     * kv client 库线程退出期不终止，优雅关闭会永久阻塞；调用方随后以 std::_Exit
-     * 终止进程
-     */
+    static void Shutdown();  // 队列残留消息全部落盘后线程池才退出，可重复调用
+    /** 进程退出专用：flush 并停线程池，不调 spdlog::shutdown()——库线程退出期不终止，
+     *  优雅关闭会永久阻塞；调用方随后以 std::_Exit 终止进程 */
     static void ShutdownForExit();
-    /** 获取主日志 logger */
     static std::shared_ptr<spdlog::logger> GetLogger() { return logger_; }
-    /** 获取 get 明细日志 logger */
     static std::shared_ptr<spdlog::logger> GetGetLogger() { return getLogger_; }
-    /** 获取其余操作明细日志 logger（put/exist/delete） */
     static std::shared_ptr<spdlog::logger> GetOtherLogger() { return otherLogger_; }
 
     LoggerManager() = delete;  // 静态工具类，禁止实例化
@@ -62,8 +50,8 @@ private:
                              const char *name, const std::string &dir, const std::string &fileName,
                              std::shared_ptr<spdlog::logger> &out);
 
-    /** 异步日志线程池（单写线程保证各文件内写入顺序） */
-    inline static std::shared_ptr<spdlog::details::thread_pool> threadPool_;
+    inline static std::shared_ptr<spdlog::details::thread_pool>
+        threadPool_;  // 单写线程保证各文件内写入顺序
     inline static std::shared_ptr<spdlog::logger> logger_;
     inline static std::shared_ptr<spdlog::logger> getLogger_;
     inline static std::shared_ptr<spdlog::logger> otherLogger_;

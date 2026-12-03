@@ -29,11 +29,8 @@
 #include <unordered_map>
 #include "utils/config_parse.h"
 
-/**
- * 日志配置模块：从配置文件提取 log.* 键并做类型转换，与日志库解耦——
- * 级别名转枚举与文件名时间标记展开由 LoggerManager 处理；getter 缺 key /
- * 坏值抛异常（由 main 统一 catch），Parse 保持 bool + err 契约。
- */
+/** 日志配置（log.* 键提取与类型转换，与日志库解耦）；getter 缺 key/坏值抛异常，Parse 为 bool + err
+ * 契约 */
 class LogConfigUtil {
 public:
     bool Parse(const std::unordered_map<std::string, std::string> &items, std::string &err);
