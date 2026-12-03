@@ -3449,8 +3449,15 @@ def test_fawa_records_submitted_save_bytes():
     connector._rank_consistency = SimpleNamespace(wait_dump=lambda task: None)
     connector.device = SimpleNamespace(destroy_event_handle=lambda event_handle: None)
 
+    connector._async_dump_req_ids = set()
+    connector.dump_owner_size = 1
+    connector._local_dump_jobs = set()
+    metadata.pinned_dump = True
+    metadata.dump_job_id = 3
     connector.wait_for_save()
 
+    connector.handle_preemptions(metadata)
+    assert [task.job_id for task in connector.tp_dump_tasks[("req-1",)]] == [3, 3]
     assert fake_ucmmetrics.updated == [{"save_bytes_total": 140}]
 
 

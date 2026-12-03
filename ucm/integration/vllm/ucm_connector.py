@@ -1624,6 +1624,7 @@ class MiniMaxM3KVCacheLayout(KVCacheLayout):
 class UCMConnectorMetadata(KVConnectorMetadata):
     request_meta: dict[str, RequestDispatchMeta] = field(default_factory=dict)
     preempted_req_ids: set[str] = field(default_factory=set)
+    dump_job_id: int | None = field(default=None, kw_only=True)
 
 
 @dataclass
@@ -1654,6 +1655,7 @@ class UCMWorkerMetadata(KVConnectorWorkerMetadata):
     missing_reqs: set[str] = field(default_factory=set)
     missing_blocks: set[bytes] = field(default_factory=set)
     dump_succeeded_blocks: set[bytes] = field(default_factory=set)
+    completed_dump_jobs: dict[int, int] = field(default_factory=dict)
     # Per-stage dump success while aggregating: a flat set cannot fold per stage.
     dump_succeeded_by_stage: dict[int, set[bytes]] = field(default_factory=dict)
 
@@ -1665,10 +1667,15 @@ class UCMWorkerMetadata(KVConnectorWorkerMetadata):
         self.missing_reqs.add(req_id)
         self.missing_blocks.update(rank0_block_ids)
 
+    def _merge_dump_completions(self, other: "UCMWorkerMetadata") -> None:
+        for job, count in other.completed_dump_jobs.items():
+            self.completed_dump_jobs[job] = self.completed_dump_jobs.get(job, 0) + count
+
     def aggregate(self, other: Any) -> Any:
         assert isinstance(other, UCMWorkerMetadata)
         assert self.is_mla == other.is_mla
 
+        self._merge_dump_completions(other)
         self.load_failed_reqs.update(other.load_failed_reqs)
         self.missing_reqs.update(other.missing_reqs)
         self.missing_blocks.update(other.missing_blocks)
@@ -3085,6 +3092,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
         """Return worker events accumulated since the last call."""
         if (
             not self._rank_consistency.enabled
+            and not self._connector_worker_meta.completed_dump_jobs
             and not self._connector_worker_meta.load_failed_reqs
         ):
             return None
@@ -3094,12 +3102,50 @@ class UCMDirectConnector(KVConnectorBase_V1):
         meta.pp_rank = get_pp_group().rank_in_group
         return meta
 
+    def _bind_dump_pool(self, pool) -> None:
+        self._dump_pool = pool
+        self._pinned_jobs = {}
+        self._next_dump_job = 0
+
+    def _pin_dump_blocks(self, block_ids) -> int | None:
+        pool = self._dump_pool
+        blocks = [
+            pool.blocks[bid]
+            for bid in dict.fromkeys(block_ids)
+            if bid != pool.null_block.block_id
+        ]
+        if not blocks:
+            return None
+        pool.touch(blocks)
+        job = self._next_dump_job
+        self._next_dump_job += 1
+        self._pinned_jobs[job] = (
+            blocks,
+            self._vllm_config.parallel_config.world_size,
+        )
+        return job
+
+    def has_pending_push_work(self) -> bool:
+        return bool(getattr(self, "_pinned_jobs", None))
+
+    def _release_completed_dump_blocks(self, meta: UCMWorkerMetadata) -> None:
+        for job, count in meta.completed_dump_jobs.items():
+            blocks, remaining = self._pinned_jobs[job]
+            if count > remaining:
+                raise RuntimeError(f"Too many completions for dump job {job}")
+            if count == remaining:
+                self._dump_pool.free_blocks(reversed(blocks))
+                del self._pinned_jobs[job]
+            else:
+                self._pinned_jobs[job] = (blocks, remaining - count)
+
     def update_connector_output(self, connector_output: KVConnectorOutput):
         meta = getattr(connector_output, "kv_connector_worker_meta", None)
         if meta is None:
             return
         if not isinstance(meta, UCMWorkerMetadata):
             return
+        self._release_completed_dump_blocks(meta)
         self._rank_consistency.apply_worker_meta(meta)
         for req_id in meta.load_failed_reqs:
             req_meta = self.requests_meta.get(req_id)
@@ -4591,6 +4637,15 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
 
     def get_transfer_results(self, finished_req_ids: set[str]):
         return self.connector.get_transfer_results(finished_req_ids)
+
+    def bind_gpu_block_pool(self, pool):
+        bind = getattr(self.connector, "bind_gpu_block_pool", None)
+        if bind is not None and hasattr(KVConnectorBase_V1, "has_pending_push_work"):
+            bind(pool)
+
+    def has_pending_push_work(self):
+        pending = getattr(self.connector, "has_pending_push_work", None)
+        return bool(pending and pending())
 
     def shutdown(self) -> None:
         shutdown = getattr(self.connector, "shutdown", None)

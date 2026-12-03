@@ -104,6 +104,7 @@ class HLAWorkerMetadata(UCMWorkerMetadata):
         assert isinstance(other, HLAWorkerMetadata)
         assert self.is_mla == other.is_mla
 
+        self._merge_dump_completions(other)
         self.load_failed_reqs.update(other.load_failed_reqs)
         self.missing_reqs.update(other.missing_reqs)
         self.missing_blocks.update(other.missing_blocks)
@@ -2990,10 +2991,89 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 dump_blocks.append(block_id)
                 dispatch.dump_group_ids.append(gid)
 
-        return UCMConnectorMetadata(
+        metadata = UCMConnectorMetadata(
             requests_dispatch_meta,
             scheduler_output.preempted_req_ids or set(),
         )
+        pool = getattr(self, "_dump_pool", None)
+        if pool is None or block_state is None:
+            return metadata
+
+        sources = set()
+        can_pin = True
+        for req_id, dispatch in requests_dispatch_meta.items():
+            keys, block_ids = dispatch.dump_block_ids
+            if not block_ids:
+                continue
+            current = block_state.get_block_ids(req_id)
+            live_by_group = {}
+            checkpoints = {
+                (gid, bid) for gid, bid, _ in (boundary_offloads or {}).get(req_id, ())
+            }
+            kept_keys, kept_blocks, kept_groups = [], [], []
+            full_count = 0
+            for idx, (key, bid, gid) in enumerate(
+                zip(keys, block_ids, dispatch.dump_group_ids, strict=True)
+            ):
+                if bid == pool.null_block.block_id:
+                    continue
+                group = self.group_manager.groups_by_id[gid]
+                checkpoint = group.is_mamba_align and (gid, bid) in checkpoints
+                if not checkpoint:
+                    if current is None:
+                        continue
+                    if gid not in live_by_group:
+                        live_by_group[gid] = set(current[gid])
+                    if bid not in live_by_group[gid]:
+                        continue
+                    if not group.is_full_attention:
+                        # Live mutable state must finish copying in this step.
+                        can_pin = False
+                kept_keys.append(key)
+                kept_blocks.append(bid)
+                kept_groups.append(gid)
+                full_count += idx < dispatch.dump_full_attn_count
+                sources.add(bid)
+            dispatch.dump_block_ids = (kept_keys, kept_blocks)
+            dispatch.dump_group_ids = kept_groups
+            dispatch.dump_full_attn_count = full_count
+        if can_pin:
+            metadata.dump_job_id = self._pin_dump_blocks(sorted(sources))
+        return metadata
+
+    def bind_gpu_block_pool(self, pool) -> None:
+        self._bind_dump_pool(pool)
+
+    def _poll_hla_dumps(self, *, wait_all: bool = False) -> None:
+        pending = getattr(self, "_pending_hla_dumps", {})
+        for job, (task, event, contexts, started, size) in list(pending.items()):
+            if not wait_all:
+                try:
+                    if not self.store.check(task):
+                        continue
+                except Exception:
+                    # Resolve the task through wait_dump before releasing pins.
+                    logger.warning("HLA dump poll failed for job %s; waiting", job)
+            try:
+                self._rank_consistency.wait_dump(task)
+                ucmmetrics.update_stats(
+                    {
+                        "save_duration": time.perf_counter() * 1000 - started,
+                        "save_bytes_total": size,
+                    }
+                )
+            except Exception as e:
+                logger.error_limit(f"wait for HLA dump failed: {e}")
+            finally:
+                if event:
+                    self.device.destroy_event_handle(event)
+            self._rank_consistency.finish_dump(contexts)
+            del pending[job]
+            self._connector_worker_meta.completed_dump_jobs[job] = 1
+
+    def build_connector_worker_meta(self):
+        self._poll_hla_dumps()
+        return super().build_connector_worker_meta()
 
     def _scope_blocks(self, ucm_ids, vllm_ids, group_ids, full_attn_count, is_dump):
         """Rank-scope block IDs for dump or load, after the PP stage mapping.
@@ -3534,6 +3614,13 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             scoped_ucm_ids.extend(s_ucm)
             scoped_vllm_ids.extend(s_vllm)
             scoped_group_ids.extend(s_groups)
+        job = getattr(metadata, "dump_job_id", None)
+        if job is not None:
+            # finish_dump is keyed by request. Separate overlapping steps.
+            block_ids_by_request = {
+                f"hla-dump:{job}:{req}": keys for req, keys in block_ids_by_request.items()
+            }
+            dump_request_ids = set(block_ids_by_request)
         self._dump_plan = (
             scoped_ucm_ids,
             scoped_vllm_ids,
@@ -3830,7 +3917,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         """No-op in direct mode: dumps happen in wait_for_save."""
 
     def wait_for_save(self) -> None:
-        """Direct dump: ONE whole-block task for the whole batch, then finish.
+        """Submit one whole-block dump and wait only without scheduler pins.
 
         Every block file has a single shard, so the commit fires when this
         task's writes land — no deferred commit layers, no per-layer catch-up.
@@ -3838,6 +3925,8 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         if not self._connector_metadata:
             self._dump_plan = None
             return
+        job = getattr(self._connector_metadata, "dump_job_id", None)
+        deferred = False
         try:
             plan = self._ensure_dump_plan()
             (
@@ -3875,6 +3964,19 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 self._rank_consistency.finish_dump(set(block_ids_by_request))
                 return
 
+            if job is not None:
+                if not hasattr(self, "_pending_hla_dumps"):
+                    self._pending_hla_dumps = {}
+                self._pending_hla_dumps[job] = (
+                    task,
+                    event_handle,
+                    set(block_ids_by_request),
+                    save_start_time,
+                    save_bytes,
+                )
+                deferred = True
+                return
+
             try:
                 self._rank_consistency.wait_dump(task)
                 save_end_time = time.perf_counter() * 1000
@@ -3896,6 +3998,8 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 }
             )
         finally:
+            if job is not None and not deferred:
+                self._connector_worker_meta.completed_dump_jobs[job] = 1
             self._dump_tasks.clear()
             self._dump_plan = None
             self._dumped_layers.clear()
@@ -3912,6 +4016,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         return False, None
 
     def shutdown(self) -> None:
+        self._poll_hla_dumps(wait_all=True)
         if self._pending_hla_loads:
             self._poll_pending_hla_loads(wait_all=True)
         self._release_bound_async_load_event()
@@ -3927,6 +4032,20 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
     linear-attention layers, whose empty save-hook names are not needed.
     ``wait_for_save`` backfills the tail and handles the max-pair commit.
     """
+
+    def _poll_hla_dumps(self, *, wait_all: bool = False) -> None:
+        pending = getattr(self, "_pending_layer_dumps", {})
+        for job, (tasks, contexts) in list(pending.items()):
+            if not wait_all:
+                try:
+                    if not all(self.store.check(item.task) for item in tasks):
+                        continue
+                except Exception:
+                    logger.warning("HLA layer dump poll failed for job %s; waiting", job)
+            self._finish_layer_dump_tasks(tasks)
+            self._rank_consistency.finish_dump(contexts)
+            del pending[job]
+            self._connector_worker_meta.completed_dump_jobs[job] = 1
 
     @classmethod
     def layerwise_engine_config_error(cls, vllm_config) -> Optional[str]:
@@ -4208,6 +4327,7 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
         sel_vllm = [scoped_vllm_ids[i] for i in selected]
         sel_ucm = [scoped_ucm_ids[i] for i in selected]
         slot = self.layer_to_slot[layer_name]
+        event_handle = 0
         try:
             if layer_name == getattr(layout, "ple_layer_name", None):
                 layout.pack_ple_blocks(sel_vllm)
@@ -4228,12 +4348,15 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
                     event_handle=event_handle,
                 )
             )
+            event_handle = 0
             self._save_bytes_total += (
                 len(sel_ucm) * layout.layer_column_bytes[layer_name]
             )
             self.is_save = True
             self._dumped_group_slots.add(pair_key)
         except Exception as e:
+            if event_handle:
+                self.device.destroy_event_handle(event_handle)
             logger.error(
                 f"submit layer dump task for {layer_name} failed. "
                 f"{type(e).__name__}: {e}"
@@ -4281,6 +4404,7 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
         if not hole_ids:
             return
         addrs = np.zeros((len(hole_ids), layout.width), dtype=np.uint64)
+        event_handle = 0
         try:
             event_handle = self._get_event_handle()
             task = self._rank_consistency.submit_dump(
@@ -4298,8 +4422,11 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
                     event_handle=event_handle,
                 )
             )
+            event_handle = 0
             self.is_save = True
         except Exception as e:
+            if event_handle:
+                self.device.destroy_event_handle(event_handle)
             logger.error(
                 f"submit unowned slot dump task failed. {type(e).__name__}: {e}"
             )
@@ -4337,6 +4464,7 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
             sel_vllm = [scoped_vllm_ids[i] for i in selected]
             addrs[selected] = layout.extract_layer_addrs(commit_layer, sel_vllm)
             save_bytes += len(selected) * layout.layer_column_bytes[commit_layer]
+        event_handle = 0
         try:
             event_handle = self._get_event_handle()
             task = self._rank_consistency.submit_dump(
@@ -4354,21 +4482,26 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
                     event_handle=event_handle,
                 )
             )
+            event_handle = 0
             self._save_bytes_total += save_bytes
             self.is_save = True
         except Exception as e:
+            if event_handle:
+                self.device.destroy_event_handle(event_handle)
             logger.error(f"submit commit dump task failed. {type(e).__name__}: {e}")
 
-    def _wait_dump_tasks(self) -> None:
+    def _finish_layer_dump_tasks(self, tasks) -> None:
         """Wait and consume every pending dump task (each task waits once)."""
-        while self._dump_tasks:
-            pending_dump_task = self._dump_tasks.pop(0)
+        for pending_dump_task in tasks:
             try:
                 self._rank_consistency.wait_dump(pending_dump_task.task)
             except Exception as e:
                 logger.error_limit(
                     f"wait for dump kv cache failed. {type(e).__name__}: {e}"
                 )
+            finally:
+                if pending_dump_task.event_handle:
+                    self.device.destroy_event_handle(pending_dump_task.event_handle)
 
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
         metadata = self._get_connector_metadata()
@@ -4508,20 +4641,20 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
         if self._dump_plan is not None:
             self._submit_unowned_slot_dumps()
             self._submit_commit_dump()
-        self._wait_dump_tasks()
+        job = getattr(self._connector_metadata, "dump_job_id", None)
+        contexts = self._dump_plan[3] if self._dump_plan else set()
+        if job is not None and self._dump_tasks:
+            if not hasattr(self, "_pending_layer_dumps"):
+                self._pending_layer_dumps = {}
+            self._pending_layer_dumps[job] = (self._dump_tasks, contexts)
+            self._dump_tasks = []
+        else:
+            self._finish_layer_dump_tasks(self._dump_tasks)
+            self._rank_consistency.finish_dump(contexts)
+            if job is not None:
+                self._connector_worker_meta.completed_dump_jobs[job] = 1
 
         self._record_load_bytes()
-        if not self.is_save:
-            self._dump_tasks.clear()
-            self._dump_plan = None
-            self._dumped_layers.clear()
-            self._dumped_group_slots.clear()
-            self._submitted_group_slots.clear()
-            self._waited_group_slots.clear()
-            return
-
-        dump_request_ids = self._dump_plan[3] if self._dump_plan is not None else set()
-        self._rank_consistency.finish_dump(dump_request_ids)
         if self._save_bytes_total > 0:
             ucmmetrics.update_stats({"save_bytes_total": self._save_bytes_total})
             self._save_bytes_total = 0
@@ -4535,8 +4668,6 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
         self._submitted_group_slots.clear()
         self._waited_group_slots.clear()
         self.is_save = False
-        if self.enable_event_sync:
-            self.device.destroy_event_handles()
 
 
 class UCMHLALiteConnector(UCMLiteConnector, SupportsHMA):
