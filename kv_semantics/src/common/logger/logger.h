@@ -32,7 +32,6 @@
 namespace kv::logger {
 
 void Log(Level lv, std::string file, std::string func, int line, std::string msg);
-void LogFileOnly(Level lv, std::string file, std::string func, int line, std::string msg);
 void LogRateLimit(Level lv, std::string file, std::string func, int line, std::string msg);
 
 template <typename... Args>
@@ -50,7 +49,10 @@ void LogRateLimit(Level lv, const SourceLocation& loc, fmt::format_string<Args..
     LogRateLimit(lv, std::string(loc.file), std::string(loc.func), loc.line, std::move(msg));
 }
 
-void Setup(const std::string& path, int max_files, int max_size);
+// Invalid log.* values return INVALID_ARGUMENT (fail-fast); see
+// Logger::ApplyConfig in spdlog_logger.h for the full contract.
+Status ApplyConfig(const std::unordered_map<std::string, std::string>& attrs,
+                   const std::string& clientId);
 void Flush();
 bool isEnabledFor(Level lv);
 
