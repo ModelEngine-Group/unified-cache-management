@@ -791,6 +791,40 @@ class KVCacheLayoutTest(unittest.TestCase):
         self.assertTrue(np.all(layout.block_stride_lists[3:, 2] == 32768))
         self.assertTrue(np.all(layout.buffer_sizes[3:, 2] == 65536))
 
+    def test_minimax_m3_ascend_mixed_draft_pages_use_physical_stride(self):
+        target = "model.language_model.model.layers.30.self_attn.attn"
+        draft = "model.layers.60.self_attn.attn"
+        draft_k = 0x400000
+        draft_v = 0x500000
+        draft_views = tuple(
+            FakeTensor(
+                ptr,
+                32768,
+                element_size=2,
+                shape=(2, 128, 1, 128),
+                strides=(32768, 128, 128, 1),
+            )
+            for ptr in (draft_k, draft_v)
+        )
+        layout = _create_minimax_layout(
+            {
+                target: (FakeTensor(0x100000, 16384), FakeTensor(0x200000, 16384)),
+                f"{target}.index_cache": (FakeTensor(0x300000, 16384),),
+                draft: draft_views,
+            },
+            num_blocks=2,
+            platform="npu",
+        )
+
+        self.assertEqual(layout.tensor_size_list, [16384] * 5)
+        self.assertEqual(
+            layout.base_ptrs[0].tolist(), [0x100000, 0, 0x200000, 0, 0x300000]
+        )
+        self.assertEqual(
+            layout.extract_block_addrs([1], layer_first=True)[1, 0].tolist(),
+            [draft_k + 65536, draft_k + 81920, draft_v + 65536, draft_v + 81920, 0],
+        )
+
     def test_minimax_m3_1_cuda_layout_handles_four_dimensional_index_cache(self):
         # M3.1: every layer is sparse and the Indexer keeps a head axis,
         # e.g. [num_blocks, 1, 128, 128].

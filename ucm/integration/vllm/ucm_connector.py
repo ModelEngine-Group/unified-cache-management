@@ -156,6 +156,9 @@ def build_kv_hash_meta(vllm_config: "VllmConfig", rank_id: int) -> str:
         spec_method = getattr(speculative_config, "method", "") or ""
         spec_tokens = getattr(speculative_config, "num_speculative_tokens", 0)
         spec_info = f":{spec_method}:{spec_tokens}"
+        draft_kv_dtype = getattr(speculative_config, "kv_cache_dtype", None)
+        if draft_kv_dtype is not None:
+            spec_info += f":draft_kv_dtype={draft_kv_dtype}"
     sparse_sfa_c8, sparse_li_c8 = _get_sparse_c8_flags(vllm_config)
     sparse_c8_info = f":sfa_c8={int(sparse_sfa_c8)}:li_c8={int(sparse_li_c8)}"
     model_name = vllm_config.model_config.model.rstrip("/").split("/")[-1]
@@ -1340,13 +1343,8 @@ class MiniMaxM3KVCacheLayout(KVCacheLayout):
     but the same logical copy size as a real sparse-layer Indexer. Direct mode
     flattens only real segments and therefore drops those ghost entries.
 
-    All released M3 implementations allocate each exposed tensor as tightly
-    packed pages. CUDA creates a contiguous raw buffer and changes only the
-    page-internal dimension order; Ascend may align the allocation's base
-    address, but then slices it to the exact byte count before applying a
-    contiguous view. Consequently one page's byte size is also the distance
-    to the next page. This layout intentionally does not implement the padded
-    page mechanisms used by unrelated hybrid-cache models.
+    Pages are dense internally, but their physical stride can exceed their
+    copy length, for example when Ascend exposes a padded draft KV view.
     """
 
     @classmethod
@@ -1378,14 +1376,27 @@ class MiniMaxM3KVCacheLayout(KVCacheLayout):
         # HND/NHD order does not change this product, so no backend-specific
         # shape decoding is needed to obtain the bytes UCM should copy.
         copy_size = math.prod(int(value) for value in tensor.shape[1:]) * element_size
+        block_stride = int(tensor.stride(0)) * element_size
+        inner_dims = sorted(
+            (int(tensor.stride(dim)), int(size))
+            for dim, size in enumerate(tensor.shape[1:], start=1)
+            if size > 1
+        )
+        packed_stride = 1
+        for stride, size in inner_dims:
+            if stride != packed_stride:
+                raise ValueError(f"MiniMax M3 KV page is not dense: {layer_name}.")
+            packed_stride *= size
+        if copy_size <= 0 or block_stride < copy_size:
+            raise ValueError(f"MiniMax M3 KV block stride is invalid: {layer_name}.")
         # Use the physical block count here rather than kv_cache_config.num_blocks.
         # vLLM may expose an allocation with spare pages; UCM must keep the whole
         # addressable span valid even if the current cache configuration uses less.
         return KVCacheSegment(
             ptr=int(tensor.data_ptr()),
             copy_size=copy_size,
-            block_stride=copy_size,
-            buffer_size=num_blocks * copy_size,
+            block_stride=block_stride,
+            buffer_size=(num_blocks - 1) * block_stride + copy_size,
         )
 
     @staticmethod
@@ -1496,53 +1507,12 @@ class MiniMaxM3KVCacheLayout(KVCacheLayout):
             indexer = collected[layer_id]["indexer"]
             layers.append((attention, indexer[0] if indexer else None))
 
-        attention_sizes = [segment.copy_size for segment in layers[0][0]]
-        # UCM uses the first row's slot sizes as the layerwise schema. Requiring
-        # identical Attention slot counts and sizes prevents later layers from
-        # being interpreted using metadata belonging to a different shape.
-        for layer_id, (attention, _) in zip(layer_ids, layers):
-            sizes = [segment.copy_size for segment in attention]
-            if sizes != attention_sizes:
-                attention_names = {
-                    self.layer_name_to_id[name]: name
-                    for name in kvcaches
-                    if not self._is_indexer(name)
-                }
-                for label, diagnostic_id, copy_sizes in (
-                    ("baseline", layer_ids[0], attention_sizes),
-                    ("mismatch", layer_id, sizes),
-                ):
-                    name = attention_names[diagnostic_id]
-                    value = kvcaches[name]
-                    tensors = value if isinstance(value, tuple) else (value,)
-                    spec = None
-                    for group in self.kv_cache_config.kv_cache_groups:
-                        if name in group.layer_names:
-                            spec = group.kv_cache_spec
-                            layer_specs = getattr(spec, "kv_cache_specs", None)
-                            if layer_specs is not None:
-                                spec = layer_specs.get(name)
-                            break
-                    logger.error(
-                        "MiniMax M3 Attention KV diagnostic: %s layer_id=%s "
-                        "layer_name=%s copy_sizes=%s tensors(shape, dtype, stride)=%s "
-                        "spec_type=%s spec_dtype=%s is_draft=%s",
-                        label,
-                        diagnostic_id,
-                        name,
-                        copy_sizes,
-                        [
-                            (tuple(t.shape), str(t.dtype), tuple(t.stride()))
-                            for t in tensors
-                        ],
-                        type(spec).__name__ if spec is not None else None,
-                        getattr(spec, "dtype", None),
-                        getattr(spec, "is_draft", None),
-                    )
-                raise ValueError(
-                    "MiniMax M3 layers use incompatible Attention layouts: "
-                    f"expected={attention_sizes}, layer={layer_id}, actual={sizes}."
-                )
+        # Every shard uses the same column widths. Split a wider page at
+        # smaller page boundaries and leave absent segments as null columns.
+        attention_columns = []
+        for slot in range(len(layers[0][0])):
+            ends = sorted({attention[slot].copy_size for attention, _ in layers})
+            attention_columns.append(list(zip([0, *ends[:-1]], ends)))
 
         indexers = [indexer for _, indexer in layers if indexer is not None]
         if not indexers:
@@ -1565,6 +1535,23 @@ class MiniMaxM3KVCacheLayout(KVCacheLayout):
         rows = []
         for attention, indexer in layers:
             row = list(attention)
+            if self.use_layerwise:
+                row = []
+                for segment, columns in zip(attention, attention_columns):
+                    for start, end in columns:
+                        size = end - start
+                        row.append(
+                            KVCacheSegment(
+                                ptr=segment.ptr + start,
+                                copy_size=size,
+                                block_stride=segment.block_stride,
+                                buffer_size=segment.buffer_size
+                                - segment.copy_size
+                                + size,
+                            )
+                            if end <= segment.copy_size
+                            else self._ghost(size)
+                        )
             if indexer_size is not None:
                 # Sparse layers contribute their real Indexer; dense layers get
                 # a same-sized ghost so every row has the same slot positions.
@@ -1609,7 +1596,7 @@ class MiniMaxM3KVCacheLayout(KVCacheLayout):
             "MiniMax M3 KV cache layout: device=%s, slot_sizes=%s, "
             "indexer_layers=%s/%s",
             getattr(current_platform, "device_type", None),
-            attention_sizes + ([indexer_size] if indexer_size is not None else []),
+            self.tensor_size_list,
             len(indexers),
             len(layers),
         )
