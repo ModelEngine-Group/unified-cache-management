@@ -22,25 +22,23 @@ def policy():
     )
     platform = SimpleNamespace(is_cuda=Mock(return_value=True))
     namespace = {"current_platform": platform, "logger": Mock()}
+    helpers = [
+        next(n for n in tree.body if getattr(n, "name", None) == "_has_layer_component")
+    ]
     exec(
         compile(
-            ast.Module(
-                body=[
-                    next(
-                        n
-                        for n in tree.body
-                        if getattr(n, "name", None) == "_has_layer_component"
-                    ),
-                    function,
-                ],
-                type_ignores=[],
-            ),
+            ast.Module(body=[*helpers, function], type_ignores=[]),
             str(source),
             "exec",
         ),
         namespace,
     )
     return namespace[function.name], platform
+
+
+def model_config(fields):
+    """``fields`` is what the model's HF config exposes to every process."""
+    return SimpleNamespace(hf_text_config=SimpleNamespace(to_dict=lambda: dict(fields)))
 
 
 def cache_config(layout, name="model.layers.0.self_attn.indexer.k_cache"):
@@ -136,6 +134,42 @@ def test_other_models_preserve_config(policy, cuda, name):
     assert config == {"use_layerwise": True}
 
 
+@pytest.mark.parametrize("layout", ["new", "wrapped", "merged"])
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"sparse_attention_config": {"sparse_topk_blocks": 64}},
+        {"index_topk": 2048, "index_head_dim": 128},
+        {"indexer_types": ["shared"]},
+    ],
+    ids=["sparse_attention_config", "index_", "indexer_"],
+)
+def test_model_config_covers_stages_without_indexer_layers(policy, layout, fields):
+    """A stage holding no indexer layer must pick the mode of the whole model."""
+    apply, _ = policy
+    config = {"use_layerwise": True}
+    apply(
+        config,
+        cache_config(layout, "model.layers.0.self_attn.attn"),
+        SimpleNamespace(model_config=model_config(fields)),
+    )
+    assert config == {"use_layerwise": False}
+
+
+@pytest.mark.parametrize(
+    "fields", [{}, {"hidden_size": 1024}, {"layer_types": ["attention"]}]
+)
+def test_plain_model_keeps_the_stage_local_decision(policy, fields):
+    apply, _ = policy
+    config = {"use_layerwise": True}
+    apply(
+        config,
+        cache_config("new", "model.layers.0.self_attn.attn"),
+        SimpleNamespace(model_config=model_config(fields)),
+    )
+    assert config == {"use_layerwise": True}
+
+
 @pytest.fixture
 def connector_selection(policy, monkeypatch):
     import os
@@ -200,9 +234,20 @@ def connector_selection(policy, monkeypatch):
 
 @pytest.mark.parametrize("role", ["scheduler", "worker"])
 @pytest.mark.parametrize("layout", ["new", "wrapped"])
-@pytest.mark.parametrize("pp,indexer", [(2, True), (1, True), (2, False)])
+@pytest.mark.parametrize(
+    "pp,indexer,model_fields",
+    [
+        (2, True, None),
+        (1, True, None),
+        (2, False, None),
+        # A stage holding only dense layers has no local indexer layer; the
+        # model config must still select whole-block under PP.
+        (2, False, {"sparse_attention_config": {"sparse_topk_blocks": 64}}),
+    ],
+    ids=["indexer-stage-pp", "indexer-stage", "plain-stage-pp", "dense-stage-pp"],
+)
 def test_connector_initialization_selects_path_under_pp(
-    connector_selection, role, layout, pp, indexer
+    connector_selection, role, layout, pp, indexer, model_fields
 ):
     """PP does not change the selection: indexer models stay whole-block."""
     connector, direct, layerwise = connector_selection
@@ -211,6 +256,7 @@ def test_connector_initialization_selects_path_under_pp(
         parallel_config=SimpleNamespace(pipeline_parallel_size=pp),
         scheduler_config=SimpleNamespace(),
         kv_transfer_config=SimpleNamespace(engine_id="test", config=config),
+        model_config=(model_config(model_fields) if model_fields is not None else None),
     )
     name = (
         "model.layers.0.self_attn.indexer.k_cache"
@@ -218,12 +264,13 @@ def test_connector_initialization_selects_path_under_pp(
         else "model.layers.0.self_attn.attn"
     )
     cache = cache_config(layout, name)
+    whole_block = indexer or model_fields is not None
     instance = connector(vllm_config, role, cache)
-    selected, other = (direct, layerwise) if indexer else (layerwise, direct)
+    selected, other = (direct, layerwise) if whole_block else (layerwise, direct)
     selected.assert_called_once_with(vllm_config, role, cache)
     other.assert_not_called()
     assert instance.connector is selected.return_value
-    assert config == {"use_layerwise": not indexer}
+    assert config == {"use_layerwise": not whole_block}
 
 
 @pytest.mark.parametrize(

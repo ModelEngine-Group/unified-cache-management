@@ -99,25 +99,37 @@ def _has_layer_component(layer_name: str, components: set[str]) -> bool:
     return not components.isdisjoint(layer_name.lower().split("."))
 
 
-def _apply_cuda_indexer_io_config(launch_config: dict, kv_cache_config) -> None:
+def _apply_cuda_indexer_io_config(
+    launch_config: dict, kv_cache_config, vllm_config=None
+) -> None:
     """Resolve IO mode before connector selection and cache layout creation."""
     if not current_platform.is_cuda() or kv_cache_config is None:
         return
-    for group in kv_cache_config.kv_cache_groups:
-        layer_names = (
+    stage_has_indexer = any(
+        _has_layer_component(name, {"indexer", "index_cache"})
+        for group in kv_cache_config.kv_cache_groups
+        for name in (
             getattr(group, "layer_names", None)
             or getattr(group, "kv_cache_specs", None)
             or {}
         )
-        for name in layer_names:
-            if not _has_layer_component(name, {"indexer", "index_cache"}):
-                continue
-            launch_config["use_layerwise"] = False
-            logger.warning(
-                "CUDA indexer KV cache requires whole-block loading; "
-                "disabling use_layerwise."
-            )
-            return
+    )
+    model_config = getattr(vllm_config, "model_config", None)
+    hf_config = getattr(model_config, "hf_text_config", None) or getattr(
+        model_config, "hf_config", None
+    )
+    fields = getattr(hf_config, "to_dict", None)
+    model_has_indexer = callable(fields) and any(
+        key.startswith(("index_", "indexer_")) or key == "sparse_attention_config"
+        for key in fields()
+    )
+    if not (stage_has_indexer or model_has_indexer):
+        return
+    launch_config["use_layerwise"] = False
+    logger.warning(
+        "CUDA indexer KV cache requires whole-block loading; "
+        "disabling use_layerwise."
+    )
 
 
 def _get_sparse_c8_flags(vllm_config: "VllmConfig") -> tuple[bool, bool]:
@@ -4158,7 +4170,9 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
             )
 
         if not use_hybrid_linear_attention:
-            _apply_cuda_indexer_io_config(self.launch_config, kv_cache_config)
+            _apply_cuda_indexer_io_config(
+                self.launch_config, kv_cache_config, vllm_config
+            )
         vllm_config.kv_transfer_config.kv_connector_extra_config = self.launch_config
 
         use_layerwise = (
