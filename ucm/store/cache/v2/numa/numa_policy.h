@@ -35,8 +35,8 @@ namespace UC::Cache2::Numa {
  * result, never a user-facing policy: there is no config switch and no node
  * list. */
 enum class Placement {
-    Affinity,  /* available device-affinity node */
-    RankSlice, /* contiguous worker-rank slices across available nodes */
+    Affinity,   /* available device-affinity node */
+    RoundRobin, /* round-robin across available nodes by worker/device index */
 };
 
 /* Selected NUMA node for one local data segment. */
@@ -46,11 +46,10 @@ struct Plan {
 };
 
 /* Picks the node before BindLocal. If device affinity is unavailable, use
- * the worker's fallback rank and count to slice the usable NUMA nodes. */
-Expected<size_t> RankSliceIndex(size_t rank, size_t rankCount, size_t nodeCount);
+ * the worker's fallback rank to spread round-robin across usable NUMA nodes. */
+Expected<size_t> RoundRobinIndex(size_t rank, size_t nodeCount);
 
-Expected<Plan> Resolve(std::optional<int32_t> deviceNode, std::optional<size_t> fallbackNumaRank,
-                       size_t rankCount);
+Expected<Plan> Resolve(std::optional<int32_t> deviceNode, std::optional<size_t> fallbackNumaRank);
 
 enum class MemoryPolicy { Bind, Preferred };
 

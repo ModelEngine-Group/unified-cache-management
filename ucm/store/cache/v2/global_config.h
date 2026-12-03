@@ -77,14 +77,13 @@ struct Config {
     /* Aggregation uses one stream for its batched copies. */
     bool ioAggregation{false};
     size_t localRankSize{8};
-    /* Connector-derived hints, never user configuration. deviceNumaNode is the
+    /* Connector-derived hints, never user configuration. detectedNumaNode is the
      * accelerator's real NUMA affinity, absent when topology does not expose
-     * one. When affinity is absent or unavailable, fallbackNumaRank and
-     * fallbackNumaRankCount supply the worker numbering used for rank slicing.
-     * The connector chooses the scope independently of the Cache domain layout. */
+     * one. When affinity is absent or unavailable, fallbackNumaRank supplies the
+     * non-negative worker/device index used for round-robin placement across
+     * usable NUMA nodes. */
     std::optional<int32_t> detectedNumaNode{};
     std::optional<int64_t> fallbackNumaRank{};
-    std::optional<int64_t> fallbackNumaRankCount{};
 
     /* SDMA Direct needs one descriptor per stream, so its unconfigured default
      * is higher than the plain path's; an explicit cache_stream_number wins. */
@@ -138,11 +137,6 @@ struct Config {
             int64_t numaRank = 0;
             dict.GetNumber("cache_fallback_numa_rank", numaRank);
             config.fallbackNumaRank = numaRank;
-        }
-        if (dict.Contains("cache_fallback_numa_rank_count")) {
-            int64_t numaRankCount = 0;
-            dict.GetNumber("cache_fallback_numa_rank_count", numaRankCount);
-            config.fallbackNumaRankCount = numaRankCount;
         }
         return config;
     }
@@ -201,15 +195,6 @@ struct Config {
         if (fallbackNumaRank.has_value() && *fallbackNumaRank < 0) {
             return Status::InvalidParam("invalid fallback numa rank({})", *fallbackNumaRank);
         }
-        if (fallbackNumaRankCount.has_value() && *fallbackNumaRankCount <= 0) {
-            return Status::InvalidParam("invalid fallback numa rank count({})",
-                                        *fallbackNumaRankCount);
-        }
-        if (fallbackNumaRank.has_value() && fallbackNumaRankCount.has_value() &&
-            *fallbackNumaRank >= *fallbackNumaRankCount) {
-            return Status::InvalidParam("fallback numa rank({}) is outside rank count({})",
-                                        *fallbackNumaRank, *fallbackNumaRankCount);
-        }
         return Status::OK();
     }
     void Show() const
@@ -249,9 +234,6 @@ struct Config {
         }
         if (fallbackNumaRank.has_value()) {
             UC_INFO("Set {}::FallbackNumaRank to {}.", ns, *fallbackNumaRank);
-        }
-        if (fallbackNumaRankCount.has_value()) {
-            UC_INFO("Set {}::FallbackNumaRankCount to {}.", ns, *fallbackNumaRankCount);
         }
     }
 };
