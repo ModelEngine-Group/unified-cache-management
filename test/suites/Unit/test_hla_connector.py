@@ -2669,6 +2669,7 @@ def test_cuda_blhnc_rejects_overlapping_group_ranges(cuda_blhnc_layout):
     with pytest.raises(ValueError, match="Overlapping"):
         layout._build_layout(tensors)
 
+
 def test_layerwise_pinned_dump_waits_for_last_shard(hla):
     worker = object.__new__(hla.UCMHybridLinearAttentionLayerWiseConnector)
     worker.need_load = False
@@ -2679,12 +2680,14 @@ def test_layerwise_pinned_dump_waits_for_last_shard(hla):
     worker._submit_unowned_slot_dumps = MagicMock()
     worker._submit_commit_dump = MagicMock()
     worker._record_load_bytes = MagicMock()
-    worker._dump_tasks = [
-        SimpleNamespace(task=i, event_handle=i) for i in (1, 2)
-    ]
+    worker._dump_tasks = [SimpleNamespace(task=i, event_handle=i) for i in (1, 2)]
     worker._save_bytes_total = 0
-    for attr in ("_dumped_layers", "_dumped_group_slots", "_submitted_group_slots",
-                 "_waited_group_slots"):
+    for attr in (
+        "_dumped_layers",
+        "_dumped_group_slots",
+        "_submitted_group_slots",
+        "_waited_group_slots",
+    ):
         setattr(worker, attr, set())
     worker._rank_consistency = MagicMock()
     worker.device = MagicMock()

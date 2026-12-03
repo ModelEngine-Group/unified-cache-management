@@ -3618,7 +3618,8 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         if job is not None:
             # finish_dump is keyed by request. Separate overlapping steps.
             block_ids_by_request = {
-                f"hla-dump:{job}:{req}": keys for req, keys in block_ids_by_request.items()
+                f"hla-dump:{job}:{req}": keys
+                for req, keys in block_ids_by_request.items()
             }
             dump_request_ids = set(block_ids_by_request)
         self._dump_plan = (
@@ -4041,7 +4042,9 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
                     if not all(self.store.check(item.task) for item in tasks):
                         continue
                 except Exception:
-                    logger.warning("HLA layer dump poll failed for job %s; waiting", job)
+                    logger.warning(
+                        "HLA layer dump poll failed for job %s; waiting", job
+                    )
             self._finish_layer_dump_tasks(tasks)
             self._rank_consistency.finish_dump(contexts)
             del pending[job]
