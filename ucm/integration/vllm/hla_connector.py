@@ -2988,6 +2988,12 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 dump_blocks.append(block_id)
                 dispatch.dump_group_ids.append(gid)
 
+        if getattr(self, "cache_load_backend_only", False):
+            self._assign_backend_load_ids(
+                plan
+                for plan in requests_dispatch_meta.values()
+                if plan.load_block_ids[0]
+            )
         return UCMConnectorMetadata(
             requests_dispatch_meta,
             scheduler_output.preempted_req_ids or set(),

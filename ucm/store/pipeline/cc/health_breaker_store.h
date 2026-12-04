@@ -57,6 +57,12 @@ public:
     void Prefetch(const Detail::BlockId* blocks, size_t num) override;
     Status CheckHealth() override;
     Expected<Detail::TaskHandle> Load(Detail::TaskDesc task) override;
+    template <typename Submit>
+    Expected<Detail::TaskHandle> SubmitLoad(Submit submit)
+    {
+        if (!Enabled()) { return Status::StoreUnhealthy(storeId_); }
+        return submit(store_);
+    }
     Expected<Detail::TaskHandle> LoadOnToken(
         Detail::TaskDesc task, const std::vector<Detail::TokenFilter>& filter) override;
     Expected<Detail::TaskHandle> Dump(Detail::TaskDesc task) override;

@@ -506,6 +506,12 @@ class UCMBlendConnector(UCMDirectConnector):
         for request_id in scheduler_output.finished_req_ids:
             self.requests_meta.pop(request_id, None)
 
+        if getattr(self, "cache_load_backend_only", False):
+            self._assign_backend_load_ids(
+                plan
+                for plan in requests_dispatch_meta.values()
+                if plan.load_block_ids[0]
+            )
         return UCMBlendConnectorMetadata(requests_dispatch_meta)
 
     def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:

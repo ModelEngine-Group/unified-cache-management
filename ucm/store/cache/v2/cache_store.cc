@@ -41,6 +41,7 @@ class Store : public StoreV1 {
     std::unique_ptr<Trans::GdrKVBufferConfig> gpuKvBufferRegistrations_;
     TransManager<> transMgr_;
     bool transEnable_{false};
+    bool loadBackendOnly_{false};
 
 public:
     Status Setup(const Detail::Dictionary& inConfig) override
@@ -52,6 +53,7 @@ public:
             return s;
         }
         config.Show();
+        loadBackendOnly_ = config.loadBackendOnly;
         s = Trans::GdrKVBufferConfig::Validate(config.gpuKvBufferAddrs, config.gpuKvBufferSizes);
         if (s.Failure()) { return s; }
         if (config.deviceId >= 0 && !config.gpuKvBufferAddrs.empty()) {
@@ -86,6 +88,13 @@ public:
     }
     Expected<Detail::TaskHandle> Load(Detail::TaskDesc task) override
     {
+        return LoadWithId(std::move(task), {});
+    }
+    Expected<Detail::TaskHandle> LoadWithId(Detail::TaskDesc task, const Detail::LoadId& loadId)
+    {
+        if (!loadBackendOnly_ && loadId != Detail::LoadId{}) {
+            return Status::InvalidParam("load ID requires cache_load_backend_only");
+        }
         if (!transEnable_) { return Status::Error("transfer is not enabled"); }
         if (task.memoryType == Detail::TaskDesc::MemoryType::DDR) {
             for (const auto& shard : task) {
@@ -95,7 +104,7 @@ public:
                 }
             }
         }
-        return transMgr_.Submit({Task::Type::LOAD, std::move(task)});
+        return transMgr_.Submit({Task::Type::LOAD, std::move(task), loadId});
     }
     Expected<Detail::TaskHandle> LoadOnToken(
         Detail::TaskDesc task, const std::vector<Detail::TokenFilter>& filter) override
@@ -126,9 +135,26 @@ public:
     }
     Expected<bool> Check(Detail::TaskHandle taskId) override { return transMgr_.Check(taskId); }
     Status Wait(Detail::TaskHandle taskId) override { return transMgr_.Wait(taskId); }
+    Status ResetCache()
+    {
+        // The control region exists on every participant, including the
+        // scheduler side that never maps slot data.
+        bufferMgr_.Reset();
+        return Status::OK();
+    }
 };
 
 }  // namespace UC::Cache2
 
 /* Platforms using Cache2, including simu, share this entry point. */
 extern "C" UC::StoreV1* MakeCacheStore() { return new UC::Cache2::Store(); }
+extern "C" UC::Status ResetCacheStore(UC::StoreV1* store)
+{
+    if (store == nullptr) { return UC::Status::InvalidParam("Cache store is null"); }
+    return static_cast<UC::Cache2::Store*>(store)->ResetCache();
+}
+extern "C" UC::Expected<UC::Detail::TaskHandle> LoadCacheStoreWithId(
+    UC::StoreV1* store, UC::Detail::TaskDesc&& task, const UC::Detail::LoadId& loadId)
+{
+    return static_cast<UC::Cache2::Store*>(store)->LoadWithId(std::move(task), loadId);
+}
