@@ -1624,7 +1624,7 @@ class MiniMaxM3KVCacheLayout(KVCacheLayout):
 class UCMConnectorMetadata(KVConnectorMetadata):
     request_meta: dict[str, RequestDispatchMeta] = field(default_factory=dict)
     preempted_req_ids: set[str] = field(default_factory=set)
-    dump_job_id: int | None = field(default=None, kw_only=True)
+    dump_job_ids: dict[str, int] = field(default_factory=dict, kw_only=True)
 
 
 @dataclass

@@ -154,6 +154,7 @@ def hla():
             "_wait_layer_load_pair",
             "_wait_ple_on_same_layer",
             "_submit_layer_dump",
+            "_submit_layer_dump_job",
             "_drain_unwaited_loads",
             "wait_for_layer_load",
             "save_kv_layer",
@@ -2039,20 +2040,20 @@ def test_wait_for_save_submits_tail_without_checkpoint(hla):
     connector._dumped_group_slots = set()
     connector._submitted_group_slots = set()
     connector._waited_group_slots = set()
-    connector._dump_tasks = []
+    connector._dump_tasks = {}
+    connector._save_bytes_total = 0
     connector.is_save = False
     connector._ensure_dump_plan = MagicMock()
     dumped = []
     connector._submit_layer_dump = lambda name: dumped.append(name)
     connector._submit_unowned_slot_dumps = MagicMock()
     connector._submit_commit_dump = MagicMock()
-    connector._wait_dump_tasks = MagicMock()
     connector._record_load_bytes = MagicMock()
 
     connector.wait_for_save()
 
     assert dumped == ["tail0", "tail1"]
-    connector._wait_dump_tasks.assert_called_once_with()
+    assert connector._dump_tasks == {}
 
 
 def test_checkpoint_save_batches_window_and_defers_commit_layers(hla):
@@ -2673,14 +2674,20 @@ def test_cuda_blhnc_rejects_overlapping_group_ranges(cuda_blhnc_layout):
 def test_layerwise_pinned_dump_waits_for_last_shard(hla):
     worker = object.__new__(hla.UCMHybridLinearAttentionLayerWiseConnector)
     worker.need_load = False
-    worker._connector_metadata = SimpleNamespace(dump_job_id=3)
+    worker._connector_metadata = SimpleNamespace(dump_job_ids={"req": 3, "other": 4})
     worker.layer_order = []
-    worker._dump_plan = ([], [], [], {"job3:req"}, {})
+    worker._dump_plan = {
+        3: ([], [], [], {"job3:req"}, {}),
+        4: ([], [], [], {"job4:other"}, {}),
+    }
     worker._ensure_dump_plan = MagicMock()
     worker._submit_unowned_slot_dumps = MagicMock()
     worker._submit_commit_dump = MagicMock()
     worker._record_load_bytes = MagicMock()
-    worker._dump_tasks = [SimpleNamespace(task=i, event_handle=i) for i in (1, 2)]
+    worker._dump_tasks = {
+        3: [SimpleNamespace(task=i, event_handle=i) for i in (1, 2)],
+        4: [SimpleNamespace(task=4, event_handle=4)],
+    }
     worker._save_bytes_total = 0
     for attr in (
         "_dumped_layers",
@@ -2697,11 +2704,12 @@ def test_layerwise_pinned_dump_waits_for_last_shard(hla):
     worker.wait_for_save()
     worker.store.check.side_effect = [True, False, True, True]
     worker._poll_hla_dumps()
-    worker._rank_consistency.wait_dump.assert_not_called()
-    worker.device.destroy_event_handle.assert_not_called()
-    assert not worker._connector_worker_meta.completed_dump_jobs
+    worker._rank_consistency.wait_dump.assert_called_once_with(4)
+    worker.device.destroy_event_handle.assert_called_once_with(4)
+    assert worker._connector_worker_meta.completed_dump_jobs == {4: 1}
     worker._poll_hla_dumps()
-    assert worker._rank_consistency.wait_dump.call_count == 2
-    assert worker.device.destroy_event_handle.call_count == 2
-    worker._rank_consistency.finish_dump.assert_called_once_with({"job3:req"})
-    assert worker._connector_worker_meta.completed_dump_jobs == {3: 1}
+    assert worker._rank_consistency.wait_dump.call_count == 3
+    assert worker.device.destroy_event_handle.call_count == 3
+    worker._rank_consistency.finish_dump.assert_called_with({"job3:req"})
+    assert [call.args[0] for call in worker.store.check.call_args_list] == [1, 2, 4, 2]
+    assert worker._connector_worker_meta.completed_dump_jobs == {3: 1, 4: 1}
