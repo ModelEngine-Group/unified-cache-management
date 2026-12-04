@@ -9,6 +9,7 @@ import os
 import shlex
 import subprocess
 import sys
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import pytest
@@ -55,12 +56,12 @@ def offline_env() -> dict[str, str]:
     }
 
 
-def platform_flags(platform: str) -> list[str]:
+def platform_flags(platform: str, *, default_soc: str = "A2") -> list[str]:
     if platform == "cuda":
         cap = os.environ.get("UCM_MODEL_CHECK_CUDA_CAPABILITY", "9.0")
         return ["--platform", "cuda-sim", "--cuda-capability", cap]
     if platform == "ascend":
-        soc = os.environ.get("UCM_MODEL_CHECK_ASCEND_SOC", "A2")
+        soc = os.environ.get("UCM_MODEL_CHECK_ASCEND_SOC", default_soc)
         return ["--platform", "ascend-sim", "--ascend-soc", soc]
     raise ValueError(f"Unsupported platform: {platform}")
 
@@ -79,6 +80,135 @@ def selected_platform() -> str:
     if platform not in ("ascend", "cuda"):
         raise ValueError(f"Unsupported UCM_MODEL_CHECK_PLATFORM={platform!r}")
     return platform
+
+
+def ascend_prefill_profile() -> str:
+    profile = os.environ.get("UCM_MODEL_CHECK_ASCEND_PROFILE", "a3")
+    if profile not in ("a3", "950dt", "smoke"):
+        raise ValueError(
+            f"UCM_MODEL_CHECK_ASCEND_PROFILE must be a3, 950dt or smoke, got {profile!r}"
+        )
+    return profile
+
+
+def selected_smoke_platform(*, dcp: int) -> str:
+    platform = selected_platform()
+    if platform == "ascend" and (ascend_prefill_profile() != "smoke" or dcp > 1):
+        pytest.skip("Select the Ascend smoke profile for the DCP1 reduced matrix")
+    return platform
+
+
+@dataclass(frozen=True)
+class AscendPrefillCase:
+    model_id: str
+    tp: int
+    spec_method: str
+    spec_tokens: int
+    pp: int = 1
+    pcp: int = 1
+    pp_partition: str | None = None
+    kv_layout: str | None = None
+    draft_model: str | None = None
+    spec_options: dict[str, bool | int | str] = field(default_factory=dict)
+    flags: tuple[str, ...] = ()
+    layerwise: bool = False
+    expected_reject: str | None = None
+
+
+# vllm-ascend/docs/source/tutorials/models: Prefill in the KV Cache Pool
+# examples, and ordinary PD for Qwen3.8-27B. One DP replica; basic DCP1 profiles.
+# Keep TP/PCP on hybrid models because changing them changes the state per rank.
+ASCEND_PREFILL_CASES = {
+    "a3": (
+        AscendPrefillCase(
+            "glm-5.3", 1, "mtp", 1, pp=2, pcp=16, pp_partition="41,37", kv_layout="HND",
+            flags=("--quantization", "ascend", "--kv-cache-dtype", "int8",
+                   "--indexer-kv-dtype", "int8"),
+            spec_options={"enforce_eager": True}, layerwise=True,
+        ),
+        AscendPrefillCase(
+            "glm-5.3-flash", 1, "deepseek_mtp", 3, pcp=16,
+            flags=("--quantization", "ascend", "--kv-cache-dtype", "int8",
+                   "--mamba-cache-mode", "align", "--mamba-ssm-cache-dtype", "bfloat16"),
+            spec_options={"enforce_eager": True},
+        ),
+        AscendPrefillCase(
+            "minimax-m3", 4, "eagle3", 3, pp=4, pp_partition="16,15,15,14",
+            flags=("--quantization", "ascend"), draft_model="minimax-m3-eagle3-gqa",
+            expected_reject="Pipeline parallelism is not supported",
+        ),
+        AscendPrefillCase(
+            "deepseek-v4-flash", 1, "dspark", 5, pcp=8,
+            flags=("--quantization", "ascend", "--block-size", "32",
+                   "--indexer-kv-dtype", "int8"),
+            spec_options={"enforce_eager": True},
+        ),
+        AscendPrefillCase(
+            "deepseek-v4.1-flash-w4a8", 1, "dspark", 5, pcp=4,
+            flags=("--quantization", "ascend", "--block-size", "128"), layerwise=True,
+        ),
+        AscendPrefillCase(
+            "kimi-k3", 16, "dspark", 7, pp=4, pp_partition="25,25,24,19",
+            draft_model="kimi-k3-dspark-mla",
+            spec_options={"draft_tensor_parallel_size": 16, "draft_sample_method": "greedy",
+                          "enforce_eager": True},
+        ),
+        AscendPrefillCase(
+            "qwen3.8-27b", 2, "qwen3_5_mtp", 3, flags=("--quantization", "ascend"),
+        ),
+        AscendPrefillCase(
+            "qwen3.8-flash-next", 2, "qwen3_5_mtp", 3, pp=2,
+            flags=("--quantization", "ascend", "--mamba-cache-mode", "align",
+                   "--mamba-ssm-cache-dtype", "bfloat16"),
+            spec_options={"enforce_eager": True},
+        ),
+    ),
+    "950dt": (
+        AscendPrefillCase(
+            "glm-5.3-950dt", 1, "deepseek_mtp", 1, pp=2, pcp=8,
+            pp_partition="42,36", kv_layout="HND",
+            flags=("--quantization", "ascend", "--kv-cache-dtype", "fp8",
+                   "--indexer-kv-dtype", "fp8"),
+            spec_options={"enforce_eager": True}, layerwise=True,
+        ),
+        AscendPrefillCase(
+            "glm-5.3-flash-950dt", 1, "deepseek_mtp", 5, pcp=8,
+            flags=("--quantization", "ascend", "--kv-cache-dtype", "fp8",
+                   "--indexer-kv-dtype", "fp8", "--mamba-cache-mode", "align", "--use-replayssm"),
+            layerwise=True,
+        ),
+        AscendPrefillCase(
+            "minimax-m3-950dt", 4, "eagle3", 3, draft_model="minimax-m3-eagle3-gqa",
+            flags=("--quantization", "mxfp8", "--kv-cache-dtype", "fp8", "--dtype", "bfloat16"),
+            spec_options={"kv_cache_dtype": "bfloat16"},
+        ),
+        AscendPrefillCase(
+            "deepseek-v4-flash-950dt", 1, "dspark", 5, pcp=4,
+            flags=("--block-size", "32", "--kv-cache-dtype", "fp8", "--indexer-kv-dtype", "fp8"),
+            spec_options={"enforce_eager": True}, layerwise=True,
+        ),
+        AscendPrefillCase(
+            "deepseek-v4.1-flash-950dt", 1, "dspark", 5,
+            flags=("--block-size", "128", "--quantization", "deepseek_v4_fp8"),
+            spec_options={"enforce_eager": True},
+        ),
+        AscendPrefillCase(
+            "kimi-k3-950dt", 8, "dspark", 7, pp=4, pp_partition="24,24,24,21",
+            draft_model="kimi-k3-dspark-950dt",
+            spec_options={"draft_tensor_parallel_size": 8, "draft_sample_method": "greedy",
+                          "enforce_eager": True},
+        ),
+        AscendPrefillCase(
+            "qwen3.8-27b-950dt", 1, "qwen3_5_mtp", 3,
+            flags=("--quantization", "ascend", "--kv-cache-dtype", "mxfp8"),
+        ),
+        AscendPrefillCase(
+            "qwen3.8-flash-next-950dt", 2, "qwen3_5_mtp", 3,
+            flags=("--quantization", "ascend", "--mamba-cache-mode", "align",
+                   "--mamba-ssm-cache-dtype", "bfloat16"),
+        ),
+    ),
+}
 
 
 # Parallel topologies for Connector v1 verification across UCMDirect/CP, FAWA
@@ -397,6 +527,8 @@ def _model_defaults(platform: str, model_id: str, model_dir: Path) -> list[str]:
             defaults.extend(["--quantization", "ascend"])
         if model_id in ("glm-5.3", "glm-5.3-flash"):
             defaults.extend(["--kv-cache-dtype", "int8", "--indexer-kv-dtype", "int8"])
+        if model_id == "deepseek-v4-flash":
+            defaults.extend(["--block-size", "32", "--indexer-kv-dtype", "int8"])
         return defaults
 
     defaults = ["--trust-remote-code"]
@@ -431,6 +563,62 @@ def test_custom_parallel_model_check():
 @pytest.mark.stage(2)
 @pytest.mark.feature("connector")
 @pytest.mark.parametrize(
+    ("profile", "case"),
+    [
+        pytest.param(profile, case, id=f"{profile}-{case.model_id.removesuffix('-950dt')}")
+        for profile, cases in ASCEND_PREFILL_CASES.items()
+        for case in cases
+    ],
+)
+def test_ascend_prefill_model_check(profile, case):
+    if selected_platform() != "ascend" or ascend_prefill_profile() != profile:
+        pytest.skip(f"Select the Ascend {profile} profile to run this Prefill case")
+    if selected_connector() != "v1":
+        pytest.skip("Official Ascend Prefill matrix covers Connector v1")
+    model_dir = resolve_local_model("ascend", case.model_id)
+    speculative = {
+        "method": case.spec_method,
+        "num_speculative_tokens": case.spec_tokens,
+        **case.spec_options,
+    }
+    if case.draft_model is not None:
+        speculative["model"] = str(resolve_local_model("ascend", case.draft_model))
+
+    env = offline_env()
+    env.pop("VLLM_PP_LAYER_PARTITION", None)
+    if case.pp_partition is not None:
+        env["VLLM_PP_LAYER_PARTITION"] = case.pp_partition
+    if case.kv_layout is not None:
+        env["VLLM_KV_CACHE_LAYOUT"] = case.kv_layout
+
+    cmd = [
+        sys.executable,
+        str(RUNNER),
+        *platform_flags("ascend", default_soc="A3" if profile == "a3" else "A5"),
+        "--connector", "v1",
+        "--kv-role", "kv_producer",
+        "--multi-connector", "pd-first",
+        "--trust-remote-code",
+        "--model", str(model_dir),
+        "--tp", str(case.tp),
+        "--pp", str(case.pp),
+        "--pcp", str(case.pcp),
+        "--dcp", "1",
+        "--tokens", os.environ.get("UCM_MODEL_CHECK_TOKENS", "4096"),
+        "--max-num-batched-tokens", os.environ.get("UCM_MODEL_CHECK_BATCH_TOKENS", "2048"),
+        "--auto-align-chunks", os.environ.get("UCM_MODEL_CHECK_AUTO_ALIGN_CHUNKS", "4"),
+        "--speculative-config", json.dumps(speculative),
+        "--use-layerwise" if case.layerwise else "--no-use-layerwise",
+        *case.flags,
+    ]
+    if case.expected_reject is not None:
+        cmd.extend(["--expect-reject", case.expected_reject])
+    subprocess.run(cmd, check=True, env=env)
+
+
+@pytest.mark.stage(2)
+@pytest.mark.feature("connector")
+@pytest.mark.parametrize(
     ("case_id", "model_id", "tp", "pp", "pcp", "dcp", "extra_args"),
     PARALLEL_CASES,
     ids=[case[0] for case in PARALLEL_CASES],
@@ -438,7 +626,7 @@ def test_custom_parallel_model_check():
 def test_parallel_roundtrip_matrix(
     case_id, model_id, tp, pp, pcp, dcp, extra_args
 ):
-    platform = selected_platform()
+    platform = selected_smoke_platform(dcp=dcp)
     connector = selected_connector()
     model_dir = resolve_local_model(platform, model_id)
     cmd = [
@@ -466,6 +654,15 @@ def test_parallel_roundtrip_matrix(
         os.environ.get("UCM_MODEL_CHECK_AUTO_ALIGN_CHUNKS", "4"),
         *extra_args,
     ]
+    if (
+        platform == "ascend"
+        and connector == "v1"
+        and model_id == "kimi-k3"
+        and pcp > 1
+    ):
+        # With sparse state retention, the last replay boundary can fall inside
+        # a nominal prefill chunk as PCP changes the native Mamba block size.
+        cmd.append("--prefix-at-replay-boundary")
     if connector == "v1" and case_id in V1_PARTIAL_MISS_CASES:
         cmd.extend(
             ["--partial-miss", V1_PARTIAL_MISS_CASES[case_id], "--verify-load-guards"]
@@ -487,7 +684,9 @@ def test_v1_unsupported_parallel_rejection(
 ):
     if selected_connector() != "v1":
         pytest.skip("Startup-rejection matrix applies to v1 connector")
-    platform = selected_platform()
+    platform = selected_smoke_platform(dcp=dcp)
+    if platform == "ascend" and case_id in ("hla-pp2-reject", "fawa-v4-pp2-reject"):
+        pytest.skip("Use the official Ascend topology to check HLA and FAWA support")
     model_dir = resolve_local_model(platform, model_id)
     cmd = [
         sys.executable,

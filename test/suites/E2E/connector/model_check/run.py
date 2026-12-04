@@ -45,7 +45,7 @@ def resolve_schedule_plan(
     requested_tokens: int,
     requested_batch: int,
     hit_alignment: int,
-    prefix_percent: int,
+    prefix_percent: int | None,
     auto_align_chunks: int,
     max_model_len: int,
 ) -> tuple[int, int, int, int]:
@@ -53,9 +53,11 @@ def resolve_schedule_plan(
 
     When auto_align_chunks > 0, size the prompt to an exact multiple of
     (auto_align_chunks * hit_alignment) and set the per-step batch budget to
-    one chunk so cold prefill lands on exact hit_alignment boundaries and
-    writes a real Mamba/KDA State checkpoint at prefix_len.
+    one chunk. A null prefix_percent selects the last aligned replay boundary
+    before the final prompt token, as used by non-speculative Mamba prefill.
     """
+    effective_tokens = requested_tokens
+    effective_batch = requested_batch
     if auto_align_chunks > 0:
         unit = auto_align_chunks * hit_alignment
         if requested_tokens >= unit:
@@ -70,20 +72,21 @@ def resolve_schedule_plan(
                 "increase --tokens or reduce --auto-align-chunks"
             )
         effective_batch = effective_tokens // auto_align_chunks
-        hit_chunks = max(
-            1,
-            min(
-                auto_align_chunks - 1,
-                round(auto_align_chunks * prefix_percent / 100),
-            ),
-        )
-        prefix_len = hit_chunks * effective_batch
-        expected_hit = prefix_len
-        return effective_tokens, effective_batch, prefix_len, expected_hit
+        if prefix_percent is not None:
+            hit_chunks = max(
+                1,
+                min(
+                    auto_align_chunks - 1,
+                    round(auto_align_chunks * prefix_percent / 100),
+                ),
+            )
+            prefix_len = hit_chunks * effective_batch
+            return effective_tokens, effective_batch, prefix_len, prefix_len
 
-    effective_tokens = requested_tokens
-    effective_batch = requested_batch
-    prefix_len = max(hit_alignment, effective_tokens * prefix_percent // 100)
+    if prefix_percent is None:
+        prefix_len = (effective_tokens - 1) // hit_alignment * hit_alignment
+    else:
+        prefix_len = max(hit_alignment, effective_tokens * prefix_percent // 100)
     expected_hit = (
         min(prefix_len, effective_tokens - 1) // hit_alignment
     ) * hit_alignment
@@ -94,6 +97,43 @@ def resolve_schedule_plan(
             "--auto-align-chunks 4"
         )
     return effective_tokens, effective_batch, prefix_len, expected_hit
+
+
+def verify_aligned_prefill_steps(
+    step_ends: list[int],
+    *,
+    total_tokens: int,
+    batch_tokens: int,
+    prefix_tokens: int,
+    has_mamba_layers: bool,
+    has_state_checkpoint: bool,
+) -> None:
+    if not has_mamba_layers:
+        expected = list(range(batch_tokens, total_tokens + 1, batch_tokens))
+        if step_ends != expected:
+            raise AssertionError(
+                f"Cold prefill step boundaries drifted from auto-aligned chunks: "
+                f"expected={expected}, actual={step_ends}"
+            )
+        return
+
+    # The native scheduler can split a batch to save a reusable state.
+    if (
+        not step_ends
+        or step_ends[-1] != total_tokens
+        or any(
+            not 0 < end - start <= batch_tokens
+            for start, end in zip([0, *step_ends], step_ends)
+        )
+    ):
+        raise AssertionError(
+            f"Cold prefill did not advance to {total_tokens} tokens in steps of "
+            f"at most {batch_tokens}: {step_ends}"
+        )
+    if prefix_tokens not in step_ends and not has_state_checkpoint:
+        raise AssertionError(
+            f"Cold prefill missed checkpoint {prefix_tokens}: {step_ends}"
+        )
 
 
 def parse_args(argv: list[str] | None = None):
@@ -144,12 +184,20 @@ def parse_args(argv: list[str] | None = None):
         default=2048,
         help="scheduler token budget per step (default: 2048)",
     )
-    parser.add_argument(
+    prefix = parser.add_mutually_exclusive_group()
+    prefix.add_argument(
         "--prefix-percent",
         type=int,
         default=75,
         metavar="1..99",
         help="shared prefix percentage for hot-load verification (default: 75)",
+    )
+    prefix.add_argument(
+        "--prefix-at-replay-boundary",
+        dest="prefix_percent",
+        action="store_const",
+        const=None,
+        help="share the last aligned prefix before the final prompt token",
     )
     parser.add_argument(
         "--auto-align-chunks",
@@ -185,11 +233,14 @@ def parse_args(argv: list[str] | None = None):
     )
     parser.add_argument("--chunk-size", type=int, help="optional v2 UCM chunk size")
     parser.add_argument("--ucm-config", type=Path, help="optional custom UCM YAML")
+    parser.add_argument("--kv-role", choices=("kv_both", "kv_producer"), default="kv_both")
     parser.add_argument("--dtype", default="auto")
     parser.add_argument("--quantization", help="model weight quantization")
     parser.add_argument("--kv-cache-dtype", default="auto")
     parser.add_argument("--indexer-kv-dtype", default="auto")
     parser.add_argument("--mamba-ssm-cache-dtype", default="auto")
+    parser.add_argument("--mamba-cache-mode", choices=("align", "all", "none"))
+    parser.add_argument("--use-replayssm", action="store_true")
     parser.add_argument("--speculative-config", type=json.loads)
     parser.add_argument("--trust-remote-code", action="store_true")
     parser.add_argument(
@@ -223,7 +274,8 @@ def parse_args(argv: list[str] | None = None):
         default=None,
         help=(
             "enable or disable UCM runtime monkey-patches (ENABLE_UCM_PATCH) "
-            "before importing vLLM; default follows the ENABLE_UCM_PATCH env var"
+            "before importing vLLM; enabled by default unless overridden by "
+            "ENABLE_UCM_PATCH or this option"
         ),
     )
     parser.add_argument(
@@ -242,7 +294,7 @@ def parse_args(argv: list[str] | None = None):
         args.model = args.model.parent
     if not (args.model / "config.json").is_file():
         parser.error("--model must point to a local model directory with config.json")
-    if not 1 <= args.prefix_percent <= 99:
+    if args.prefix_percent is not None and not 1 <= args.prefix_percent <= 99:
         parser.error("--prefix-percent must be in [1, 99]")
     if args.auto_align_chunks != 0 and args.auto_align_chunks < 2:
         parser.error("--auto-align-chunks must be 0 (disabled) or >= 2")
@@ -843,6 +895,15 @@ def run(args, cleanup, scratch_dir: str, kv_device):
                 hash_block_size=hash_size,
             )
             cleanup.callback(scheduler.shutdown)
+            if getattr(scheduler, "need_mamba_block_aligned_split", False):
+                splitter = scheduler._mamba_block_aligned_split
+                ucm_patched = getattr(splitter, "_ucm_prefill_alignment_patched", False)
+                print(
+                    f"[rank 0] Mamba prefill splitter: {splitter.__code__.co_filename} "
+                    f"(kv_role={scheduler.vllm_config.kv_transfer_config.kv_role}, "
+                    f"block_size={engine.cache_config.block_size}, ucm_patched={ucm_patched})",
+                    flush=True,
+                )
             if handshakes:
                 scheduler.connector.set_xfer_handshake_metadata_pp_aware(handshakes)
             if native_v1 and not args.expect_reject and args.multi_connector != "none":
@@ -1002,14 +1063,14 @@ def run(args, cleanup, scratch_dir: str, kv_device):
                 f"Cold request unexpectedly hit cache: local={local_a}, external={ext_a}"
             )
         if args.auto_align_chunks > 0:
-            expected_step_ends = [
-                effective_batch * idx for idx in range(1, args.auto_align_chunks + 1)
-            ]
-            if step_ends_a != expected_step_ends:
-                raise AssertionError(
-                    f"Cold prefill step boundaries drifted from auto-aligned chunks: "
-                    f"expected={expected_step_ends}, actual={step_ends_a}"
-                )
+            verify_aligned_prefill_steps(
+                step_ends_a,
+                total_tokens=effective_tokens,
+                batch_tokens=effective_batch,
+                prefix_tokens=expected_hit,
+                has_mamba_layers=sched_config.has_mamba_layers,
+                has_state_checkpoint=bool(cold_reference.get("state_blocks")),
+            )
         elif effective_tokens > effective_batch and steps_a < 2:
             raise AssertionError(
                 f"Expected multi-step chunked prefill for tokens={effective_tokens}, "
@@ -1417,6 +1478,8 @@ def main(argv: list[str] | None = None) -> None:
         os.environ["ENABLE_UCM_PATCH"] = "1"
     elif args.enable_ucm_patch is False:
         os.environ["ENABLE_UCM_PATCH"] = "0"
+    else:
+        os.environ.setdefault("ENABLE_UCM_PATCH", "1")
 
     from parallel import launch
 
