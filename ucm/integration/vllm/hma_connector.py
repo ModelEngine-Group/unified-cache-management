@@ -3009,7 +3009,17 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             ucmmetrics.update_stats({"save_bytes_total": save_bytes})
 
     def _poll_completed_dump_tasks(self) -> None:
-        """Reap completed dumps, falling back to a blocking wait if polling fails."""
+        """Reap completed dumps, draining unsettled tasks before retiring them.
+
+        A failed poll does not tell us whether the device read finished, so the
+        task is drained through the owning Store before it is retired. That
+        drain is terminal: every backend blocks until completion and consumes
+        the task handle before reporting a failed wait, so a failed wait means
+        the transfer already ended and the source blocks are safe to unpin.
+        Every path therefore retires the task and frees its event handle; a
+        Store error only downgrades the dump to a best-effort miss instead of
+        escaping the worker hook and leaking pinned blocks.
+        """
 
         for request_ids, dump_tasks in list(self.tp_dump_tasks.items()):
             in_flight_tasks = []
@@ -3024,17 +3034,19 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                     logger.warning(
                         f"Check FAWA dump failed; waiting for {dump_task.label}: {e}"
                     )
+                try:
                     self._rank_consistency.wait_dump(dump_task.task)
-                else:
-                    try:
-                        self._rank_consistency.wait_dump(dump_task.task)
-                    except Exception as e:
-                        logger.error(
-                            "Best-effort FAWA dump task failed; external cache may miss. "
-                            f"label={dump_task.label}, keys={dump_task.key_count}, "
-                            f"{type(e).__name__}: {e}"
-                        )
-                self.device.destroy_event_handle(dump_task.event_handle)
+                except Exception as e:
+                    # ``wait_dump`` consumes the task context before it waits, so
+                    # this failure cannot be retried; settle it once as a miss.
+                    logger.error(
+                        "Best-effort FAWA dump task failed; external cache may miss. "
+                        f"label={dump_task.label}, keys={dump_task.key_count}, "
+                        f"{type(e).__name__}: {e}"
+                    )
+                    self._record_counter("connector_dump_wait_errors_total")
+                finally:
+                    self.device.destroy_event_handle(dump_task.event_handle)
 
             if in_flight_tasks:
                 self.tp_dump_tasks[request_ids] = in_flight_tasks

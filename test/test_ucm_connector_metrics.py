@@ -3455,27 +3455,49 @@ def test_request_dump_jobs_release_shared_blocks_after_last_rank():
 def test_fawa_failed_dump_poll_drains_before_retiring(wait_fails):
     _reset_fakes()
     from ucm.integration.vllm.hma_connector import FAWADumpTask, UCMFAWAConnector
+    from ucm.integration.vllm.rank_consistency import RankConsistencyManager
 
     worker = object.__new__(UCMFAWAConnector)
+    worker.device = Mock()
+    worker._rank_consistency = RankConsistencyManager(is_scheduler=False)
+
     store = Mock()
     store.check.side_effect = RuntimeError("poll unavailable")
-    dump = FAWADumpTask("WA", store, object(), 1, 7)
-    worker.tp_dump_tasks = {("req",): [dump]}
-    worker.device = Mock()
-    worker._rank_consistency = Mock()
     if wait_fails:
-        worker._rank_consistency.wait_dump.side_effect = RuntimeError("wait failed")
-        with pytest.raises(RuntimeError, match="wait failed"):
-            worker._poll_completed_dump_tasks()
-        assert worker.tp_dump_tasks == {("req",): [dump]}
-        worker.device.destroy_event_handle.assert_not_called()
-    else:
-        worker._poll_completed_dump_tasks()
-        worker._poll_completed_dump_tasks()
-        assert not worker.tp_dump_tasks
-        worker.device.destroy_event_handle.assert_called_once_with(7)
-    store.check.assert_called_once_with(dump.task)
-    worker._rank_consistency.wait_dump.assert_called_once_with(dump.task)
+        store.wait.side_effect = RuntimeError("wait failed")
+    task = worker._rank_consistency.submit_dump(
+        store, {"req": {b"key"}}, [b"key"], [0], [[0]], 7
+    )
+    dump = FAWADumpTask("WA", store, task, 1, 7)
+    worker.tp_dump_tasks = {("req",): [dump]}
+
+    # A failed poll is drained through the Store before the task is retired.
+    # The drain is terminal even when its wait fails, so the task must not be
+    # left pinned: that would leak the event handle and the source blocks.
+    worker._poll_completed_dump_tasks()
+
+    assert not worker.tp_dump_tasks
+    store.check.assert_called_once_with(task)
+    store.wait.assert_called_once_with(task)
+    worker.device.destroy_event_handle.assert_called_once_with(7)
+    # The real manager consumed the task context exactly once and, when the
+    # drain failed, recorded the covered blocks as a best-effort miss.
+    assert worker._rank_consistency._dump_task_contexts == {}
+    expected_failed = {"req": {b"key"}} if wait_fails else {}
+    assert worker._rank_consistency._dump_failed_blocks_by_request == expected_failed
+    # A failed drain is observable through the same counter used by the
+    # best-effort drain path.
+    wait_errors = [
+        update
+        for update in fake_ucmmetrics.updated
+        if "connector_dump_wait_errors_total" in update
+    ]
+    assert bool(wait_errors) == wait_fails
+
+    # A later step must not wait the retired task again.
+    worker._poll_completed_dump_tasks()
+    assert store.wait.call_count == 1
+    worker.device.destroy_event_handle.assert_called_once_with(7)
 
 
 def test_fawa_records_submitted_save_bytes():
