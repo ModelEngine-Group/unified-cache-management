@@ -22,10 +22,10 @@
  * SOFTWARE.
  * */
 #include <list>
-#include <vector>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 #include <stdexcept>
+#include <vector>
 #include "config_parser.h"
 #include "detail/store_health_config.h"
 #include "health_breaker_store.h"

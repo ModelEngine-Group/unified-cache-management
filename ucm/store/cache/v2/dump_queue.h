@@ -34,8 +34,8 @@
 #include <vector>
 #include "cache_buffer.h"
 #include "copy_stream.h"
-#include "delete_lifecycle.h"
 #include "ctrl_layout.h"
+#include "delete_lifecycle.h"
 #include "global_config.h"
 #include "logger/logger.h"
 #include "metrics_api.h"

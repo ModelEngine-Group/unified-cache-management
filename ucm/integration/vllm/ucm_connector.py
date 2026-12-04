@@ -48,15 +48,15 @@ from ucm.integration.vllm.cache_config import (
     configure_cache_capacity,
     configure_cache_numa,
 )
-from ucm.integration.vllm.load_failure_delete import (
-    LoadFailureDeletes,
-    dumps_after_failure,
-    is_rank0_delete_worker,
-)
 from ucm.integration.vllm.device import (
     create_device,
     get_current_device_id,
     get_ucm_worker_torch_device,
+)
+from ucm.integration.vllm.load_failure_delete import (
+    LoadFailureDeletes,
+    dumps_after_failure,
+    is_rank0_delete_worker,
 )
 from ucm.integration.vllm.metrics import (
     UCM_HAS_PROM_METRICS,
@@ -3143,7 +3143,10 @@ class UCMDirectConnector(KVConnectorBase_V1):
             if block_id not in cancel_set
         ]
         self._call_store_deletes(
-            self._rank0_delete_stores(), block_ids, "cancel_delete", "cancel deletion of"
+            self._rank0_delete_stores(),
+            block_ids,
+            "cancel_delete",
+            "cancel deletion of",
         )
 
     def _is_rank0_delete_worker(self) -> bool:
@@ -3238,9 +3241,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
                 # for other failure, pop metadata so won't dump for the request
                 logger.info(f"Request {req_id} failed to load, skip caching.")
                 if req_meta is not None:
-                    failed_block_ids.extend(
-                        getattr(req_meta, "dumped_block_ids", ())
-                    )
+                    failed_block_ids.extend(getattr(req_meta, "dumped_block_ids", ()))
                 self.requests_meta.pop(req_id, None)
         self._schedule_load_failure_delete(failed_block_ids)
         self._cancel_load_failure_delete(

@@ -5,8 +5,7 @@ import unittest
 from pathlib import Path
 
 _MODULE_PATH = (
-    Path(__file__).resolve().parents[1]
-    / "ucm/integration/vllm/load_failure_delete.py"
+    Path(__file__).resolve().parents[1] / "ucm/integration/vllm/load_failure_delete.py"
 )
 _spec = importlib.util.spec_from_file_location("load_failure_delete", _MODULE_PATH)
 _module = importlib.util.module_from_spec(_spec)
