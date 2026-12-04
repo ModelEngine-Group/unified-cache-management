@@ -442,6 +442,161 @@ TEST_F(Cache2BufferTest, GetTimesOutWhenAllSlotsArePinned)
     EXPECT_EQ(res.Error(), Status::Timeout());
 }
 
+TEST_F(Cache2BufferTest, OverwriteReadyClaimsUnpinnedReadySlotAndTransitionsToLoading)
+{
+    const auto block = MakeBlockId(2100);
+    size_t slot;
+    {
+        auto initial = AcquireHandle(buffer_, block, 0);
+        ASSERT_TRUE(initial.Owner());
+        initial.MarkReady();
+        slot = initial.SlotIndex();
+    }
+    ASSERT_TRUE(buffer_.Exist(block, 0));
+    ASSERT_EQ(BufferTestAccess::ReferenceCount(buffer_, block, 0), 0);
+
+    {
+        auto res = buffer_.Get(block, 0, false, kInvalid, std::nullopt, true);
+        ASSERT_TRUE(res.HasValue());
+        auto overwrite = std::move(res).Value();
+        EXPECT_EQ(overwrite.SlotIndex(), slot);
+        EXPECT_TRUE(overwrite.Owner());
+        EXPECT_EQ(overwrite.GetState(), CtrlLayout::SlotMeta::State::Loading);
+        EXPECT_EQ(BufferTestAccess::ReferenceCount(buffer_, block, 0), 1);
+        EXPECT_FALSE(buffer_.Exist(block, 0));
+
+        auto reader = AcquireHandle(buffer_, block, 0);
+        EXPECT_EQ(reader.SlotIndex(), slot);
+        EXPECT_FALSE(reader.Owner());
+        EXPECT_EQ(reader.GetState(), CtrlLayout::SlotMeta::State::Loading);
+
+        overwrite.MarkReady();
+        EXPECT_EQ(reader.GetState(), CtrlLayout::SlotMeta::State::Ready);
+    }
+    EXPECT_TRUE(buffer_.Exist(block, 0));
+    EXPECT_EQ(BufferTestAccess::ReferenceCount(buffer_, block, 0), 0);
+}
+
+TEST_F(Cache2BufferTest, OverwriteReadySkipsPinnedReadySlot)
+{
+    const auto block = MakeBlockId(2101);
+    size_t slot;
+    {
+        auto initial = AcquireHandle(buffer_, block, 0);
+        initial.MarkReady();
+        slot = initial.SlotIndex();
+    }
+
+    auto reader = AcquireHandle(buffer_, block, 0);
+    ASSERT_FALSE(reader.Owner());
+    ASSERT_EQ(reader.GetState(), CtrlLayout::SlotMeta::State::Ready);
+    ASSERT_EQ(BufferTestAccess::ReferenceCount(buffer_, block, 0), 1);
+
+    {
+        auto res = buffer_.Get(block, 0, false, kInvalid, std::nullopt, true);
+        ASSERT_TRUE(res.HasValue());
+        auto skipped = std::move(res).Value();
+        EXPECT_EQ(skipped.SlotIndex(), slot);
+        EXPECT_FALSE(skipped.Owner());
+        EXPECT_EQ(skipped.GetState(), CtrlLayout::SlotMeta::State::Ready);
+        EXPECT_EQ(BufferTestAccess::ReferenceCount(buffer_, block, 0), 2);
+    }
+    EXPECT_EQ(reader.GetState(), CtrlLayout::SlotMeta::State::Ready);
+    EXPECT_EQ(BufferTestAccess::ReferenceCount(buffer_, block, 0), 1);
+}
+
+TEST_F(Cache2BufferTest, ConcurrentOverwriteReadyAndReadersNeverOverlapWrite)
+{
+    const auto block = MakeBlockId(2102);
+    {
+        auto initial = AcquireHandle(buffer_, block, 0);
+        initial.MarkReady();
+    }
+
+    constexpr size_t kWriterThreads{4};
+    constexpr size_t kReaderThreads{4};
+    constexpr size_t kTotalThreads{kWriterThreads + kReaderThreads};
+    constexpr size_t kRounds{200};
+    std::atomic<size_t> currentRound{0};
+    std::atomic<size_t> roundDone{0};
+    std::atomic<int> activeWriters{0};
+    std::atomic<int> activeReaders{0};
+    std::atomic<size_t> overwriteCount{0};
+    std::atomic<bool> raceDetected{false};
+
+    std::vector<std::thread> threads;
+    threads.reserve(kTotalThreads);
+    for (size_t w = 0; w < kWriterThreads; ++w) {
+        threads.emplace_back([&] {
+            for (size_t r = 1; r <= kRounds; ++r) {
+                while (currentRound.load(std::memory_order_acquire) < r) {
+                    std::this_thread::yield();
+                }
+                {
+                    auto res = buffer_.Get(block, 0, false, kInvalid, std::nullopt, true);
+                    ASSERT_TRUE(res.HasValue());
+                    auto handle = std::move(res).Value();
+                    if (handle.Owner()) {
+                        if (handle.GetState() != CtrlLayout::SlotMeta::State::Loading) {
+                            raceDetected.store(true, std::memory_order_relaxed);
+                        }
+                        if (activeWriters.fetch_add(1, std::memory_order_acq_rel) != 0 ||
+                            activeReaders.load(std::memory_order_acquire) != 0) {
+                            raceDetected.store(true, std::memory_order_relaxed);
+                        }
+                        std::this_thread::yield();
+                        if (activeReaders.load(std::memory_order_acquire) != 0) {
+                            raceDetected.store(true, std::memory_order_relaxed);
+                        }
+                        activeWriters.fetch_sub(1, std::memory_order_acq_rel);
+                        overwriteCount.fetch_add(1, std::memory_order_relaxed);
+                        handle.MarkReady();
+                    }
+                }
+                roundDone.fetch_add(1, std::memory_order_release);
+            }
+        });
+    }
+    for (size_t i = 0; i < kReaderThreads; ++i) {
+        threads.emplace_back([&] {
+            for (size_t r = 1; r <= kRounds; ++r) {
+                while (currentRound.load(std::memory_order_acquire) < r) {
+                    std::this_thread::yield();
+                }
+                {
+                    auto res = buffer_.Get(block, 0);
+                    ASSERT_TRUE(res.HasValue());
+                    auto handle = std::move(res).Value();
+                    ASSERT_FALSE(handle.Owner());
+                    while (handle.GetState() == CtrlLayout::SlotMeta::State::Loading) {
+                        std::this_thread::yield();
+                    }
+                    activeReaders.fetch_add(1, std::memory_order_acq_rel);
+                    if (activeWriters.load(std::memory_order_acquire) != 0) {
+                        raceDetected.store(true, std::memory_order_relaxed);
+                    }
+                    std::this_thread::yield();
+                    activeReaders.fetch_sub(1, std::memory_order_acq_rel);
+                }
+                roundDone.fetch_add(1, std::memory_order_release);
+            }
+        });
+    }
+
+    for (size_t r = 1; r <= kRounds; ++r) {
+        roundDone.store(0, std::memory_order_relaxed);
+        currentRound.store(r, std::memory_order_release);
+        while (roundDone.load(std::memory_order_acquire) < kTotalThreads) {
+            std::this_thread::yield();
+        }
+    }
+    for (auto& t : threads) { t.join(); }
+    EXPECT_FALSE(raceDetected.load(std::memory_order_relaxed));
+    EXPECT_GT(overwriteCount.load(std::memory_order_relaxed), 0);
+    EXPECT_TRUE(buffer_.Exist(block, 0));
+    EXPECT_EQ(BufferTestAccess::ReferenceCount(buffer_, block, 0), 0);
+}
+
 TEST(Cache2BufferPartitionTest, ClockEvictsOnlyInsideLocalRankAndHonorsSecondChanceAndPins)
 {
     constexpr size_t kRanks{2};
