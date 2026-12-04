@@ -75,6 +75,10 @@ class LoadFailureDeletes:
         self._deleting_block_ids.difference_update(cancel_ids)
         return cancel_ids
 
+    def is_deleting(self, block_id: bytes) -> bool:
+        """Return whether lookup must treat this id as absent."""
+        return block_id in self._deleting_block_ids
+
     def prefix_before_deleting(self, block_ids: list[bytes]) -> list[bytes]:
         """Return the leading ids that lookup may still hit.
 
