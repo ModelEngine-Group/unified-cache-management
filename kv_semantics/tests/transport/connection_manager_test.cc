@@ -283,7 +283,7 @@ TEST(ConnectionManagerTest, AddGroupCreatesGroupWithChannels)
     g_createCount = 0;
     g_deleteCount = 0;
     StubTransProvider provider;
-    ConnectionManager mgr(provider, "", 5000);
+    ConnectionManager mgr(provider, "", 5000, 1);
 
     auto status = mgr.AddGroup(MakeEndpoint(), 3);
     EXPECT_TRUE(status.ok()) << status.message;
@@ -297,7 +297,7 @@ TEST(ConnectionManagerTest, AddGroupQueriesCapabilitiesOnceUsingFirstHandle)
     g_capabilityQueryCount = 0;
     StubTransProvider provider;
     provider.serverCapabilities.batchStoreKeys = 77;
-    ConnectionManager mgr(provider, "", 5000);
+    ConnectionManager mgr(provider, "", 5000, 1);
 
     const auto status = mgr.AddGroup(MakeEndpoint(), 3);
 
@@ -320,7 +320,7 @@ TEST(ConnectionManagerTest, AddGroupRollsBackConnectionsWhenCapabilityQueryFails
     g_capabilityQueryCount = 0;
     StubTransProvider provider;
     provider.capabilityStatus = Status::Error(StatusCode::IO_ERROR, "capability query failure");
-    ConnectionManager mgr(provider, "", 5000);
+    ConnectionManager mgr(provider, "", 5000, 1);
 
     const auto status = mgr.AddGroup(MakeEndpoint(), 3);
 
@@ -335,7 +335,7 @@ TEST(ConnectionManagerTest, AddGroupReturnsProviderCreateError)
 {
     StubTransProvider provider;
     provider.createStatus = Status::Error(StatusCode::IO_ERROR, "provider create failure");
-    ConnectionManager mgr(provider, "", 5000);
+    ConnectionManager mgr(provider, "", 5000, 1);
 
     const auto status = mgr.AddGroup(MakeEndpoint(), 3);
 
@@ -346,7 +346,7 @@ TEST(ConnectionManagerTest, AddGroupReturnsProviderCreateError)
 TEST(ConnectionManagerTest, AddGroupFailsAfterShutdown)
 {
     StubTransProvider provider;
-    ConnectionManager mgr(provider, "", 5000);
+    ConnectionManager mgr(provider, "", 5000, 1);
     mgr.Shutdown();
 
     auto status = mgr.AddGroup(MakeEndpoint(), 1);
@@ -358,7 +358,7 @@ TEST(ConnectionManagerTest, SelectConnectionRoundRobinCyclesThroughChannels)
 {
     g_createCount = 0;
     StubTransProvider provider;
-    ConnectionManager mgr(provider, "", 5000);
+    ConnectionManager mgr(provider, "", 5000, 1);
     mgr.AddGroup(MakeEndpoint(), 3);
     mgr.SetRoutingPolicy(RoutingPolicy::ROUND_ROBIN);
 
@@ -381,7 +381,7 @@ TEST(ConnectionManagerTest, SelectConnectionLeastLoadedPicksLowestInflight)
 {
     g_createCount = 0;
     StubTransProvider provider;
-    ConnectionManager mgr(provider, "", 5000);
+    ConnectionManager mgr(provider, "", 5000, 1);
     mgr.AddGroup(MakeEndpoint(), 3);
     mgr.SetRoutingPolicy(RoutingPolicy::LEAST_LOADED);
 
@@ -401,7 +401,7 @@ TEST(ConnectionManagerTest, SelectConnectionLeastLoadedPicksLowestInflight)
 TEST(ConnectionManagerTest, SelectConnectionReturnsNullptrWhenNoChannels)
 {
     StubTransProvider provider;
-    ConnectionManager mgr(provider, "", 5000);
+    ConnectionManager mgr(provider, "", 5000, 1);
 
     auto ch = mgr.SelectConnection();
     EXPECT_EQ(ch, nullptr);
@@ -410,7 +410,7 @@ TEST(ConnectionManagerTest, SelectConnectionReturnsNullptrWhenNoChannels)
 TEST(ConnectionManagerTest, SelectConnectionReturnsNullptrAfterShutdown)
 {
     StubTransProvider provider;
-    ConnectionManager mgr(provider, "", 5000);
+    ConnectionManager mgr(provider, "", 5000, 1);
     mgr.AddGroup(MakeEndpoint(), 3);
     mgr.Shutdown();
 
@@ -418,25 +418,104 @@ TEST(ConnectionManagerTest, SelectConnectionReturnsNullptrAfterShutdown)
     EXPECT_EQ(ch, nullptr);
 }
 
-TEST(ConnectionManagerTest, ReportFailureBelowThresholdDoesNotDrain)
+// ─── 换链两级优先：跨组可用时绝不落回排除组（ROUND_ROBIN） ───
+// 回归防线上界：平铺候选列表下，轮转起点来自全局计数器，与层级边界无关，
+// 一次换链就可能选中同组通道；分层实现下无论相位如何都只在跨组轮转。
+TEST(ConnectionManagerTest, SelectConnectionFailoverPrefersCrossGroupChannels)
 {
     g_createCount = 0;
     StubTransProvider provider;
     ConnectionManager mgr(provider, "", 5000);
+    mgr.AddGroup(MakeEndpoint("10.0.0.1"), 2);
+    mgr.AddGroup(MakeEndpoint("10.0.0.2"), 2);
+    mgr.SetRoutingPolicy(RoutingPolicy::ROUND_ROBIN);
+
+    auto excluded = mgr.SelectConnection();
+    ASSERT_NE(excluded, nullptr);
+    const auto excludedGroupId = excluded->GetGroup()->GetGroupId();
+
+    for (int i = 0; i < 8; ++i) {
+        const auto channel = mgr.SelectConnection({excluded});
+        ASSERT_NE(channel, nullptr);
+        EXPECT_NE(channel->GetGroup()->GetGroupId(), excludedGroupId);
+    }
+}
+
+// ─── 换链两级兜底：无跨组候选时回退同组非排除通道 ───
+TEST(ConnectionManagerTest, SelectConnectionFailoverFallsBackToSameGroupWhenNoCrossGroup)
+{
+    g_createCount = 0;
+    StubTransProvider provider;
+    ConnectionManager mgr(provider, "", 5000);
+    mgr.AddGroup(MakeEndpoint(), 2);  // 单组两条通道：跨组层恒空
+    mgr.SetRoutingPolicy(RoutingPolicy::ROUND_ROBIN);
+
+    auto excluded = mgr.SelectConnection();
+    ASSERT_NE(excluded, nullptr);
+
+    auto fallback = mgr.SelectConnection({excluded});
+
+    ASSERT_NE(fallback, nullptr);
+    EXPECT_NE(fallback->GetChannelId(), excluded->GetChannelId());  // 排除对象本身
+    EXPECT_EQ(fallback->GetGroup(), excluded->GetGroup());          // 同组兜底
+}
+
+// ─── LEAST_LOADED 下层级优先于负载：跨组通道 inflight 更高仍必选跨组 ───
+// 平铺实现会选同组 0 负载通道（min-inflight 与层级无关）；分层实现先在
+// 跨组层内执行策略，层级命中即返回。
+TEST(ConnectionManagerTest, SelectConnectionFailoverLeastLoadedHonorsTierOverLoad)
+{
+    g_createCount = 0;
+    StubTransProvider provider;
+    ConnectionManager mgr(provider, "", 5000);
+    mgr.AddGroup(MakeEndpoint("10.0.0.1"), 2);
+    mgr.AddGroup(MakeEndpoint("10.0.0.2"), 1);
+    mgr.SetRoutingPolicy(RoutingPolicy::LEAST_LOADED);
+
+    auto excluded = mgr.SelectConnection();  // -> 组0 第一条（首个 0 负载）
+    auto sameTier = mgr.SelectConnection();  // -> 组0 第二条（下一个 0 负载）
+    // 排除组0 全部通道，确定性取得组1 唯一通道。
+    auto crossTier = mgr.SelectConnection({excluded, sameTier});
+    ASSERT_NE(excluded, nullptr);
+    ASSERT_NE(sameTier, nullptr);
+    ASSERT_NE(crossTier, nullptr);
+    ASSERT_EQ(sameTier->GetGroup(), excluded->GetGroup());
+    ASSERT_NE(crossTier->GetGroup(), excluded->GetGroup());
+
+    crossTier->IncrementInflight();  // 跨组通道负载高于同组通道
+    ASSERT_GT(crossTier->GetInflightCount(), sameTier->GetInflightCount());
+
+    const auto selected = mgr.SelectConnection({excluded});
+    ASSERT_NE(selected, nullptr);
+    EXPECT_EQ(selected, crossTier);  // 层级优先：不因负载更低落回排除组
+}
+
+// 统一 X=1：默认阈值下一次连续链路失败即排空（迁移测试必须覆盖 X=1 路径）。
+TEST(ConnectionManagerTest, ReportFailureDefaultThresholdIsOne)
+{
+    g_createCount = 0;
+    StubTransProvider provider;
+    ConnectionManager mgr(provider, "", 5000, 1);
     mgr.AddGroup(MakeEndpoint(), 1);
 
     auto ch = mgr.SelectConnection();
     ASSERT_NE(ch, nullptr);
+    // 请求在途时排空：DRAINING，等待排空后转 FAILED。
+    EXPECT_EQ(ch->GetInflightCount(), 1u);
 
     mgr.ReportFailure(ch);
-    EXPECT_EQ(ch->GetState(), ChannelState::ACTIVE);
+    EXPECT_EQ(ch->GetState(), ChannelState::DRAINING);
+
+    // 排空（inflight 归零）后 DRAINING -> FAILED。
+    ch->ReleaseInflight();
+    EXPECT_EQ(ch->GetState(), ChannelState::FAILED);
 }
 
 TEST(ConnectionManagerTest, ReportFailureAtThresholdMarksForDrain)
 {
     g_createCount = 0;
     StubTransProvider provider;
-    ConnectionManager mgr(provider, "", 5000);
+    ConnectionManager mgr(provider, "", 5000, 1);
     mgr.AddGroup(MakeEndpoint(), 1);
 
     auto ch = mgr.SelectConnection();
@@ -517,7 +596,7 @@ TEST(ConnectionManagerTest, ShutdownClearsAllResources)
 {
     g_deleteCount = 0;
     StubTransProvider provider;
-    ConnectionManager mgr(provider, "", 5000);
+    ConnectionManager mgr(provider, "", 5000, 1);
     mgr.AddGroup(MakeEndpoint(), 3);
 
     auto status = mgr.Shutdown();
@@ -530,7 +609,7 @@ TEST(ConnectionManagerTest, TotalInflightCountSumsCorrectly)
 {
     g_createCount = 0;
     StubTransProvider provider;
-    ConnectionManager mgr(provider, "", 5000);
+    ConnectionManager mgr(provider, "", 5000, 1);
     mgr.AddGroup(MakeEndpoint(), 3);
 
     auto ch0 = mgr.SelectConnection();
@@ -546,7 +625,7 @@ TEST(ConnectionManagerTest, LeastLoadedAlwaysPicksLowestWhileRoundRobinCycles)
 {
     g_createCount = 0;
     StubTransProvider provider;
-    ConnectionManager mgr(provider, "", 5000);
+    ConnectionManager mgr(provider, "", 5000, 1);
     mgr.AddGroup(MakeEndpoint(), 2);
 
     mgr.SetRoutingPolicy(RoutingPolicy::ROUND_ROBIN);
@@ -573,7 +652,7 @@ TEST(ConnectionManagerTest, SelectConnectionRoundRobinAcrossMultipleGroups)
 {
     g_createCount = 0;
     StubTransProvider provider;
-    ConnectionManager mgr(provider, "", 5000);
+    ConnectionManager mgr(provider, "", 5000, 1);
     mgr.AddGroup(MakeEndpoint("10.0.0.1"), 2);
     mgr.AddGroup(MakeEndpoint("10.0.0.2"), 2);
 
@@ -596,7 +675,7 @@ TEST(ConnectionManagerTest, SelectConnectionReturnsNullptrWhenAllChannelsAtMaxIn
     g_createCount = 0;
     StubTransProvider provider;
     provider.serverCapabilities.ioQueueDepth = 3;
-    ConnectionManager mgr(provider, "", 5000);
+    ConnectionManager mgr(provider, "", 5000, 1);
     mgr.AddGroup(MakeEndpoint(), 2);
     mgr.SetRoutingPolicy(RoutingPolicy::ROUND_ROBIN);
 
@@ -616,7 +695,7 @@ TEST(ConnectionManagerTest, ShutdownIsIdempotent)
 {
     g_deleteCount = 0;
     StubTransProvider provider;
-    ConnectionManager mgr(provider, "", 5000);
+    ConnectionManager mgr(provider, "", 5000, 1);
     mgr.AddGroup(MakeEndpoint(), 3);
 
     auto status1 = mgr.Shutdown();
@@ -633,7 +712,7 @@ TEST(ConnectionManagerTest, ReportFailureMultipleTimesDoesNotDuplicateInDrainLis
     g_createCount = 0;
     g_deleteCount = 0;
     StubTransProvider provider;
-    ConnectionManager mgr(provider, "", 5000);
+    ConnectionManager mgr(provider, "", 5000, 1);
     mgr.AddGroup(MakeEndpoint(), 1);
 
     {
