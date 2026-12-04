@@ -30,6 +30,7 @@
 #include <cstdint>
 #include <cstring>
 #include <ctime>
+#include <deque>
 #include <fmt/format.h>
 #include <mutex>
 #include <pthread.h>
@@ -69,6 +70,9 @@ bool Scheduler::initializeAndRegister(const std::string &confPath, const ConfigU
         bufferSize_ = 0;
         return false;
     }
+    const std::string kvClientId = ReadKvClientId(confPath);
+    metricsManager_.SetClientId(kvClientId);
+    LOG_INFO("Scheduler: metrics client_id=\"{}\"", kvClientId.empty() ? "(unset)" : kvClientId);
 
     allocator_ = CreateDeviceAllocator(config.GetBufferType(), deviceId, err);
     if (allocator_ == nullptr) {
@@ -142,6 +146,10 @@ bool Scheduler::PrepareExecutors(const ConfigUtil &config, std::string &err)
     }
     LOG_INFO("Scheduler: {} executors prepared (startcoreid={})", executors_.size(), startCoreId_);
     p99IntervalSecs_ = config.GetP99IntervalSecs();
+    rdmaDevice_ = config.GetMetricsRdmaDevice();
+    rdmaDevicePort_ = config.GetMetricsRdmaDevicePort();
+    inflightCount_ = config.GetInflightCount();
+    LOG_INFO("Scheduler: inflight tasks per worker = {}", inflightCount_);
     // 采集器注册须先于 StartExporter/Start：两线程均无锁遍历 collectors_
     for (const auto &executor : executors_) {
         metricsManager_.AddCollector(&executor->GetMetricsCollector());
@@ -161,7 +169,7 @@ bool Scheduler::Run(const RequestManager &requestManager, int testmode, int runt
         return false;
     }
 
-    metricsManager_.Start(p99IntervalSecs_);
+    metricsManager_.Start(p99IntervalSecs_, rdmaDevice_, rdmaDevicePort_);
 
     // 任务流按 sleep 步骤切段；不以 sleep 结尾时补收尾段，全 sleep 流形成多个空段（仍逐段停顿）
     segments_.clear();
@@ -237,8 +245,32 @@ void Scheduler::WorkerLoop(int workerId, int testmode)
                        ("test_worker-" + std::to_string(workerId)).c_str());  // 名上限 15 字符
 
     Executor *executor = executors_[workerId].get();
+    const std::size_t maxInflight = static_cast<std::size_t>(inflightCount_);  // ≥1；1 即同步形态
+
+    // 在飞槽：任务已提交未收割，request 引用的 value 缓冲块由 owned 持有到 Complete 返回
+    struct InflightSlot {
+        kv::TaskId taskId;
+        OpType op;
+        std::int64_t startNs;
+        std::size_t taskIdx;
+        Request request;
+        std::vector<std::size_t> owned;
+    };
+    std::deque<InflightSlot> inflight;
+
+    // FIFO 队头收割（kv client 无 WaitAny，队头为最早提交、稳态下最早完成）
+    const auto reapFront = [&]() {
+        InflightSlot slot = std::move(inflight.front());
+        inflight.pop_front();
+        std::string execErr;
+        if (!executor->Complete(slot.op, slot.request, slot.taskId, slot.startNs, execErr)) {
+            RecordFail("task " + std::to_string(slot.taskIdx) + " execute failed: " + execErr);
+        }
+        ReleaseBuffers(slot.owned);
+    };
 
     while (true) {
+        bool shouldExit = false;
         std::size_t segEnd = 0;
         {
             std::lock_guard<std::mutex> lock(barrierMutex_);
@@ -246,12 +278,23 @@ void Scheduler::WorkerLoop(int workerId, int testmode)
                 exiting_ = true;
                 ++barrierGen_;
                 barrierCv_.notify_all();
-                return;
+                shouldExit = true;
+            } else {
+                segEnd = segments_[segIndex_].end;
             }
-            segEnd = segments_[segIndex_].end;
+        }
+        if (shouldExit) {
+            while (!inflight.empty()) { reapFront(); }  // 在飞结果计入总计、缓冲归还后再退出
+            return;
+        }
+        if (inflight.size() >= maxInflight) {
+            reapFront();  // 在飞已满：收割队头腾槽
+            continue;
         }
         const std::size_t idx = cursor_.fetch_add(1);
         if (idx >= segEnd) {
+            // 段耗尽：先收割本 worker 全部在飞再进 barrier（段完成=段内任务全部完成）
+            while (!inflight.empty()) { reapFront(); }
             EnterBarrier();
             continue;
         }
@@ -273,8 +316,23 @@ void Scheduler::WorkerLoop(int workerId, int testmode)
             BroadcastExit();
             continue;
         }
+        // 池不足时不能干等：持有块的 worker 若在飞未满同样在等块，将无人收割、无人释放（死锁）。
+        // 故先非阻塞试探，不足且自己在飞非空则收割队头腾块后重试；自己无在飞时才阻塞等他方释放
+        // （持有方此时必然也走本路径收割释放，或段耗尽 drain 释放，均有界）。
         std::vector<std::size_t> owned;
-        if (!AcquireBuffers(bufferNeed, owned)) {
+        bool acquired = false;
+        while (true) {
+            if (TryAcquireBuffers(bufferNeed, owned)) {
+                acquired = true;
+                break;
+            }
+            if (inflight.empty()) {
+                acquired = AcquireBuffers(bufferNeed, owned);  // false=中断放弃
+                break;
+            }
+            reapFront();
+        }
+        if (!acquired) {
             BroadcastExit();
             continue;
         }
@@ -286,11 +344,19 @@ void Scheduler::WorkerLoop(int workerId, int testmode)
             ReleaseBuffers(owned);
             continue;
         }
-        std::string execErr;
-        if (!executor->Execute(MapOp(task.op), request, execErr)) {
-            RecordFail("task " + std::to_string(idx) + " execute failed: " + execErr);
+        const OpType op = MapOp(task.op);
+        const std::int64_t startNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                         std::chrono::steady_clock::now().time_since_epoch())
+                                         .count();
+        std::string submitErr;
+        kv::TaskId taskId = kv::kInvalidTaskId;
+        if (!executor->Submit(op, request, taskId, submitErr)) {
+            RecordFail("task " + std::to_string(idx) + " submit failed: " + submitErr);
+            ReleaseBuffers(owned);
+            continue;
         }
-        ReleaseBuffers(owned);
+        InflightSlot slot{taskId, op, startNs, idx, std::move(request), std::move(owned)};
+        inflight.push_back(std::move(slot));
     }
 }
 
@@ -372,6 +438,15 @@ bool Scheduler::AcquireBuffers(std::size_t count, std::vector<std::size_t> &owne
                                [&] { return freeBuffers_.size() >= count; })) {
         if (sInterrupted_.load()) { return false; }
     }
+    owned.assign(freeBuffers_.end() - static_cast<std::ptrdiff_t>(count), freeBuffers_.end());
+    freeBuffers_.resize(freeBuffers_.size() - count);
+    return true;
+}
+
+bool Scheduler::TryAcquireBuffers(std::size_t count, std::vector<std::size_t> &owned)
+{
+    std::lock_guard<std::mutex> lock(bufferMutex_);
+    if (freeBuffers_.size() < count) { return false; }
     owned.assign(freeBuffers_.end() - static_cast<std::ptrdiff_t>(count), freeBuffers_.end());
     freeBuffers_.resize(freeBuffers_.size() - count);
     return true;

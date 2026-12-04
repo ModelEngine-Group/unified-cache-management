@@ -65,6 +65,10 @@ public:
     {
         return config_parse::OptionalInt(values_, "p99_interval_s", 10);
     }
+    int GetInflightCount() const  // 单 worker 同时在飞任务数；1 即同步执行形态
+    {
+        return config_parse::OptionalInt(values_, "inflightcount", 1);
+    }
     bool GetMetricsExporter() const  // on 启动 /metrics HTTP 端点
     {
         return config_parse::OptionalValue(values_, "metrics_exporter", "off") == "on";
@@ -72,6 +76,14 @@ public:
     int GetMetricsExporterPort() const
     {
         return config_parse::OptionalInt(values_, "metrics_exporter_port", 9450);
+    }
+    std::string GetMetricsRdmaDevice() const  // 空串自动探测首个设备
+    {
+        return config_parse::OptionalValue(values_, "metrics_rdma_device", "");
+    }
+    int GetMetricsRdmaDevicePort() const
+    {
+        return config_parse::OptionalInt(values_, "metrics_rdma_device_port", 1);
     }
     int GetStartCoreId() const { return config_parse::RequireInt(values_, "startcoreid"); }
     int GetNumJobs() const { return config_parse::RequireInt(values_, "numjobs"); }
@@ -94,3 +106,7 @@ private:
     std::unordered_map<std::string, std::string> values_;  // 原始键值（全 string，不含日志键）
     LogConfigUtil logConfig_;                              // log.* 键解析结果
 };
+
+/** 从 kv client conf 提取 client.clientId（兼容 client.client_id 写法）；文件缺失或未配置返回空串
+ */
+std::string ReadKvClientId(const std::string &confPath);

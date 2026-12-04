@@ -28,9 +28,11 @@
 | `runtime` | 0 | 运行时长（秒）。0：循环模式，以 loop 为准，跑完 loop 圈即停；>0：限时模式，到达时间后退出（长稳测试用大秒值：86400=24h、604800=7d；任务流跑完一圈而时间未到则从头循环再跑，跑满即停） |
 | `loop` | 1 | 请求循环执行次数。runtime = 0 时生效，此时 loop 需大于 0 |
 | `ratelimit_mb` | 0（可配键） | 带宽限速（MB/s）。0：不限速；>0：秒级时间窗控制——窗口内提交字节（任务 entry length 总和）达上限后阻塞等到下一秒再发；适配长稳测试的注入速率控制 |
-| `p99_interval_s` | 10（可配键） | 接口时延 P99 打印间隔（秒）。0：禁用；>0：每 n 秒打印一行总 P99 与分接口（exist/put/get/delete）P99；口径为滚动最近样本（每执行器每接口保留最近 8192 个任务级样本） |
-| `metrics_exporter` | off（可配键） | Prometheus 抓取端点开关。on：启动 HTTP /metrics 端点（Prometheus 文本协议，端口 metrics_exporter_port）供 pull 抓取，Grafana 可接数据源 |
-| `metrics_exporter_port` | 9450（可配键） | Prometheus 抓取端点监听端口（metrics_exporter = on 时生效） |
+| `p99_interval_s` | 10（可配键） | 时延分位行打印间隔（秒）。0：禁用；>0：每 n 秒打印 total 与分接口（exist/put/get/delete）的 avg 与 P50/P90/P95/P99/P99.9/P99.99/P99.999（口径为滚动最近样本，每执行器每接口保留最近 8192 个任务级样本；测试结束的 Run summary 另发全程精确分位） |
+| `metrics_exporter` | off（可配键） | Prometheus 抓取端点开关。on：启动 HTTP /metrics 端点（Prometheus 文本协议，端口 metrics_exporter_port）供 pull 抓取，Grafana 可接数据源；指标含分位 summary、全程精确 histogram、RDMA 网卡流量 counter（配套大盘模板见 metrics/grafana/kvc_tt_dashboard.json，导入 Grafana 即用） |
+| `metrics_exporter_port` | 9450（可配键） | Prometheus 抓取端点监听端口（metrics_exporter = on 时生效）。同机多实例须各配不同端口，Prometheus 同 job 多 target 抓取后即可在同一 Grafana 大盘按实例过滤或聚合 |
+| `metrics_rdma_device` | 空=自动探测（可配键） | RDMA 流量统计的网卡设备名（如 mlx5_0；取 /sys/class/infiniband 下设备）。空：自动取首个设备；无 RDMA 环境自动降级（跳过全部 RDMA 输出，不影响测试）。多实例共用同机时各实例报各自配置设备的整卡流量，由人工判断口径 |
+| `metrics_rdma_device_port` | 1（可配键） | RDMA 设备端口号（从 1 起） |
 | `perf` | off | on：压测模式，仅记失败请求（明细与主日志每 batch 汇总行，成功批次不记，未命中属失败）；off：输出全量日志与请求明细（get 读回内容靠明细 value 字段人工核对，需全量明细；长稳大流量压测改 on 减刷盘量） |
 | `detail_value_bytes` | 1024（可配键） | 请求明细日志 value 字段显示上限（字节）。0：不截断（全量显示，大块日志量大）；>0：首段最多显示该字节数，截断时尾部标记 ...+未显示字节数 |
 | `onlyconnect` | off | on：只建链不下 IO（建链 + region 注册后挂起等 Ctrl+C，不解析 input——真机建链链路单独验证用）；off：建链、下 IO |
@@ -42,6 +44,7 @@
 |---|---|---|
 | `startcoreid` | 0 | 工具绑的起始核；worker i 绑 startcoreid+i（绑核失败整测退出——startcoreid+numjobs 不得超过环境核数） |
 | `numjobs` | 4 | 并发 worker 线程数；共享任务流（每任务仅执行一次），段内并发执行，sleep 段末全员同步停顿 |
+| `inflightcount` | 1 | 单 worker 同时在飞（已提交未收割）任务数；1 即逐任务同步形态，N>1 时提交后不等待、队头 FIFO 收割腾槽再补位，任务时延口径含在飞排队。配 N>1 时建议 inflightcount × numjobs 不超过 kv client conf 的 `client.maxInflightTasks`（超限提交会因客户端队列满而失败），且 `buffercount` 需容纳多任务并行占块 |
 
 ### buffer module
 
@@ -62,7 +65,7 @@
 | `log.get_file_name` | get_%Y%m%d_%H.log | get 明细日志文件名 |
 | `log.other_dir` | log/demo_*/request/ | put/exist/delete 明细日志目录 |
 | `log.other_file_name` | other_%Y%m%d_%H.log | put/exist/delete 明细日志文件名 |
-| `log.level` | info | 日志最低级别：trace\|debug\|info\|warn\|error\|critical |
+| `log.level` | info | 日志最低级别：trace\|debug\|info\|warn\|error\|critical\|off（off 全关） |
 | `log.console` | on | 是否打印到控制台（主日志与 get/other 明细同款生效）：on 打印 / off 仅落盘 |
 | `log.pattern` | （见文件） | 日志格式（值不能以空白接 `#`；TT_ 为 kvcTestTool 标识前缀，%n 为 logger 名 main/get/other，%L 缩写级别、%^ %$ 包裹彩色范围——仅终端生效，%P 进程号 %t 线程号 %s:%#,%! 调用点文件名:行号,函数名；语法同 spdlog pattern） |
 | `log.max_file_size` | 10485760 | 单文件大小上限（字节），写满滚动 |
@@ -80,7 +83,7 @@ kvclient内置参数
 
 | 键 | demo 值 / 缺省 | 含义 |
 |---|---|---|
-| `client.client_id` | kvctt-demo-cpuio / kvctt-demo-npuio | 客户端标识（日志文件名缺省取此值） |
+| `client.client_id` | kvctt-demo-cpuio / kvctt-demo-npuio | 客户端标识（日志文件名缺省取此值；metrics_exporter = on 时同时作为全部 Prometheus 指标的 client_id 标签，Grafana 大盘实例区分即靠此值） |
 | `wait_timeout_ms` | 5000 | 任务等待超时（毫秒） |
 | `client.use_batch_io_for_single_key` | true | 单 key 请求走批量 IO 通路 |
 | `client.max_inflight_tasks` | 缺省 1024（可配键） | 提交队列容量（在飞提交上限）；高并发压测提交阻塞时调大 |
@@ -96,8 +99,8 @@ kvclient内置参数
 | `log.level` | info | 最低输出级别：debug\|info\|warn\|error\|critical\|off（文件与控制台同款；非法值启动即报错退出，消息含键名与期望域） |
 | `log.console` | on | 控制台输出：on 打印 / off 仅落盘 |
 | `log.max_files` | 3 | 轮转保留文件数（含压缩件 .gz，超出删最旧；值域 [1,200000]） |
-| `log.max_file_size_mb` | 5 | 单文件大小上限（MB），写满轮转 |
-| `log.rate_limit_enabled` | off | 按调用点限流开关 |
+| `log.max_file_size_mb` | 5 | 单文件大小上限（MB），写满轮转；值域 [1,1000000]，超界启动显式拒绝 |
+| `log.rate_limit_enabled` | off | 按调用点限流开关；缺省 on（每调用点每窗口限 max_logs 条），demo 显式关闭 |
 | `log.rate_limit_window_ms` | 60000 | 限流窗口（毫秒），值域 [1,+∞)，超界启动显式拒绝 |
 | `log.rate_limit_max_logs` | 3 | 同一调用点窗口内最多条数，值域 [1,3]，超界启动显式拒绝；超出条目静默丢弃 |
 
@@ -106,7 +109,7 @@ kvclient内置参数
 | 键 | demo 值 / 缺省 | 含义 |
 |---|---|---|
 | `inference.engine` | generic（可配键） | string key 的 ns 字段解析方式：generic（缺省）/ vllm_ascend / sglang；8 字节二进制 key 直通 |
-| `client.hash_table.type` | RING_HASH | 哈希表类型：RING_HASH（环哈希，缺省）/ MAGLEV（槽数 client.maglev.table_size） |
+| `client.hash_table.type` | RING_HASH | 哈希表类型（大小写不敏感）：RING_HASH（环哈希，缺省）/ MAGLEV（别名 MAGLEV_FULL_SPREAD，槽数 client.maglev.table_size）/ CONTIGUOUS_BLOCK_AFFINITY / BATCH_TOPK_AFFINITY；未知值静默回退 RING_HASH（无告警无报错） |
 | `client.ring_hash.virtual_node_count` | 128 | 环哈希虚拟节点数 |
 
 ### transport module
