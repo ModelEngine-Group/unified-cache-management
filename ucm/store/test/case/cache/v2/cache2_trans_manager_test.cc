@@ -50,7 +50,8 @@ public:
     static inline std::vector<std::pair<TaskPtr, WaiterPtr>> submitted;
     static inline std::function<void(const TaskPtr&, const WaiterPtr&)> action;
 
-    UC::Status Setup(const UC::Cache2::Config&, TaskIdSet* failureSet, UC::Cache2::Buffer* buffer)
+    UC::Status Setup(const UC::Cache2::Config&, TaskIdSet* failureSet, UC::Cache2::Buffer* buffer,
+                     UC::Cache2::DumpLifecycle* = nullptr)
     {
         lastFailureSet = failureSet;
         lastBuffer = buffer;
