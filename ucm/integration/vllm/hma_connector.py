@@ -903,10 +903,10 @@ class BlockGeometry:
 
 @lru_cache(maxsize=None)
 def _ascend_block_size_is_logical() -> bool:
-    """Detect once whether Ascend specs report logical block sizes.
+    """Detect the logical-block convention in older Ascend releases.
 
-    vLLM-Ascend introduced get_storage_block_size together with the runner
-    switch to logical block sizes (block_size = physical * compress_ratio).
+    Ascend releases before the native num_states API exposed
+    get_storage_block_size when their runner used logical block sizes.
     """
     try:
         from vllm_ascend.core.kv_cache_interface import (  # noqa: F401
@@ -916,11 +916,7 @@ def _ascend_block_size_is_logical() -> bool:
         is_logical = False
     else:
         is_logical = True
-    logger.info(
-        "Ascend KV cache block_size convention: "
-        f"{'logical' if is_logical else 'physical'} "
-        f"(block_size_is_logical={is_logical})."
-    )
+    logger.info(f"Legacy Ascend get_storage_block_size helper available: {is_logical}.")
     return is_logical
 
 
@@ -1105,18 +1101,12 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
     def ascend_block_geometry(
         cls, spec, *, block_size_is_logical: bool | None = None
     ) -> BlockGeometry:
-        """Follow Ascend's block convention, not the inherited storage property.
+        """Resolve the token span and stored rows of an Ascend KV cache block.
 
-        Old v1 runners allocate block_size rows even if vLLM exposes an inherited
-        storage_block_size = block_size // compress_ratio property. The newer
-        logical-block implementation exposes get_storage_block_size in Ascend.
-        Detection assumes that helper and the runner's logical-block convention
-        are introduced together; partial cherry-picks must explicitly provide
-        block_size_is_logical to match their runner.
+        Current runners use num_states with tokens_per_state. Older runners
+        use the Ascend storage-block helper for logical specs or report the
+        physical row count directly. An explicit convention takes precedence.
         """
-        if block_size_is_logical is None:
-            block_size_is_logical = _ascend_block_size_is_logical()
-
         nested = getattr(spec, "kv_cache_specs", None)
         if nested:
             layers_by_geometry: dict[BlockGeometry, list[str]] = {}
@@ -1143,6 +1133,18 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         ratio = cls.ascend_compression_ratio(spec)
         if min(size, ratio) <= 0:
             raise ValueError("Ascend block size and compress ratio must be positive.")
+        if block_size_is_logical is None:
+            if getattr(spec, "tokens_per_state", None) is not None:
+                num_states = getattr(spec, "num_states", None)
+                if num_states is not None:
+                    if num_states <= 0 or num_states * ratio != size:
+                        raise ValueError(
+                            f"Inconsistent Ascend block geometry for "
+                            f"{type(spec).__name__}: block_size={size}, "
+                            f"tokens_per_state={ratio}, num_states={num_states}."
+                        )
+                    return BlockGeometry(size, int(num_states))
+            block_size_is_logical = _ascend_block_size_is_logical()
         if block_size_is_logical:
             if size % ratio:
                 raise ValueError(
