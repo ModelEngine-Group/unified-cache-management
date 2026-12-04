@@ -29,7 +29,7 @@
 | `loop` | 1 | 请求循环执行次数。runtime = 0 时生效，此时 loop 需大于 0 |
 | `ratelimit_mb` | 0（可配键） | 带宽限速（MB/s）。0：不限速；>0：秒级时间窗控制——窗口内提交字节（任务 entry length 总和）达上限后阻塞等到下一秒再发；适配长稳测试的注入速率控制 |
 | `p99_interval_s` | 10（可配键） | 时延分位行打印间隔（秒）。0：禁用；>0：每 n 秒打印 total 与分接口（exist/put/get/delete）的 avg 与 P50/P90/P95/P99/P99.9/P99.99/P99.999（口径为滚动最近样本，每执行器每接口保留最近 8192 个任务级样本；测试结束的 Run summary 另发全程精确分位） |
-| `metrics_exporter` | off（可配键） | Prometheus 抓取端点开关。on：启动 HTTP /metrics 端点（Prometheus 文本协议，端口 metrics_exporter_port）供 pull 抓取，Grafana 可接数据源；指标含分位 summary、全程精确 histogram、RDMA 网卡流量 counter（配套大盘模板见 conf/grafana/kvc_tt_dashboard.json，导入 Grafana 即用） |
+| `metrics_exporter` | off（可配键） | Prometheus 抓取端点开关。on：启动 HTTP /metrics 端点（Prometheus 文本协议，端口 metrics_exporter_port）供 pull 抓取，Grafana 可接数据源；指标含分位 summary、全程精确 histogram、RDMA 网卡流量 counter（配套大盘模板见 metrics/grafana/kvc_tt_dashboard.json，导入 Grafana 即用） |
 | `metrics_exporter_port` | 9450（可配键） | Prometheus 抓取端点监听端口（metrics_exporter = on 时生效）。同机多实例须各配不同端口，Prometheus 同 job 多 target 抓取后即可在同一 Grafana 大盘按实例过滤或聚合 |
 | `metrics_rdma_device` | 空=自动探测（可配键） | RDMA 流量统计的网卡设备名（如 mlx5_0；取 /sys/class/infiniband 下设备）。空：自动取首个设备；无 RDMA 环境自动降级（跳过全部 RDMA 输出，不影响测试）。多实例共用同机时各实例报各自配置设备的整卡流量，由人工判断口径 |
 | `metrics_rdma_device_port` | 1（可配键） | RDMA 设备端口号（从 1 起） |
