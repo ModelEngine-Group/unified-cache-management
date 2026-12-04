@@ -1,0 +1,532 @@
+/**
+ * MIT License
+ *
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd. All rights reserved.
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ * */
+
+#include "scheduler.h"
+#include <algorithm>
+#include <chrono>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <ctime>
+#include <fmt/format.h>
+#include <mutex>
+#include <pthread.h>
+#include <sched.h>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <variant>
+#include <vector>
+#include "log/logger_manager.h"
+#include "request/request_orc.h"
+
+Scheduler::Scheduler() = default;
+
+Scheduler::~Scheduler()
+{
+    // 兜底清理：未显式 Shutdown 时回收指标线程并释放资源
+    Shutdown();
+}
+
+std::atomic<bool> Scheduler::sInterrupted_{false};
+
+void Scheduler::RequestInterrupt() { sInterrupted_.store(true); }
+
+bool Scheduler::IsInterrupted() { return sInterrupted_.load(); }
+
+bool Scheduler::initializeAndRegister(const std::string &confPath, const ConfigUtil &config,
+                                      std::string &err)
+{
+    const std::size_t bufferCount = config.GetBufferCount();
+    const int deviceId = config.GetDeviceId();
+    bufferSize_ = config.GetBufferSize();  // 池参数已由 ConfigUtil::Check 前置校验
+
+    client_ = std::make_unique<KvClientUtil>();
+    if (!client_->Init(confPath, err)) {
+        client_.reset();
+        bufferSize_ = 0;
+        return false;
+    }
+
+    allocator_ = CreateDeviceAllocator(config.GetBufferType(), deviceId, err);
+    if (allocator_ == nullptr) {
+        LOG_ERROR("Scheduler: create value buffer allocator failed: {}", err);
+        client_->Shutdown();
+        client_.reset();
+        bufferSize_ = 0;
+        return false;
+    }
+
+    // 每块整块写 'A' 底色（value 只写前缀不补齐）后组装 MR 注册
+    std::vector<kv::MemoryRegion> regions;
+    regions.reserve(bufferCount);
+    bool ok = true;
+    std::vector<std::uint8_t> initBlock(bufferSize_, 0x41);  // 循环外构造一次
+    for (std::size_t i = 0; i < bufferCount; ++i) {
+        std::uint64_t addr = 0;
+        if (!allocator_->Allocate(bufferSize_, addr, err)) {
+            err = "value buffer " + std::to_string(i) + " allocate failed: " + err;
+            ok = false;
+            break;
+        }
+        bufferAddrs_.emplace_back(addr);
+        if (!allocator_->Write(addr, initBlock.data(), initBlock.size(), err)) {
+            err = "value buffer " + std::to_string(i) + " init 'A' failed: " + err;
+            ok = false;
+            break;
+        }
+        kv::MemoryRegion region;
+        region.memoryType =
+            allocator_->IsDeviceMemory() ? kv::MemoryType::DEVICE : kv::MemoryType::HOST;
+        region.addr = addr;
+        region.size = bufferSize_;
+        region.deviceId = allocator_->IsDeviceMemory() ? deviceId : -1;
+        regions.emplace_back(region);
+    }
+    if (ok && !client_->RegisterRegions(regions, registered_, err)) { ok = false; }
+    if (!ok) {
+        LOG_ERROR("Scheduler: value buffer pool setup failed: {}", err);
+        for (std::uint64_t addr : bufferAddrs_) { allocator_->Deallocate(addr); }
+        bufferAddrs_.clear();
+        allocator_.reset();
+        client_->Shutdown();
+        client_.reset();
+        bufferSize_ = 0;
+        return false;
+    }
+    LOG_INFO("Scheduler: {} value buffers registered ({} bytes each, type={})", registered_.size(),
+             bufferSize_, allocator_->IsDeviceMemory() ? "device" : "host");
+
+    return true;
+}
+
+bool Scheduler::PrepareExecutors(const ConfigUtil &config, std::string &err)
+{
+    // 调用序防御：执行器依赖 initializeAndRegister 建立的 client 与分配器
+    if (client_ == nullptr || allocator_ == nullptr) {
+        err = "executors require a successful initializeAndRegister first";
+        return false;
+    }
+
+    numJobs_ = config.GetNumJobs();
+    startCoreId_ = config.GetStartCoreId();
+    executors_.clear();
+    for (int i = 0; i < numJobs_; ++i) {
+        executors_.push_back(std::make_unique<Executor>());
+        executors_.back()->SetClient(client_.get());
+        executors_.back()->SetAllocator(allocator_.get());
+        executors_.back()->SetPerfMode(config.GetPerf());
+        executors_.back()->SetDetailValueLimit(config.GetDetailValueBytes());
+    }
+    LOG_INFO("Scheduler: {} executors prepared (startcoreid={})", executors_.size(), startCoreId_);
+    p99IntervalSecs_ = config.GetP99IntervalSecs();
+    // 采集器注册须先于 StartExporter/Start：两线程均无锁遍历 collectors_
+    for (const auto &executor : executors_) {
+        metricsManager_.AddCollector(&executor->GetMetricsCollector());
+    }
+    return true;
+}
+
+bool Scheduler::Run(const RequestManager &requestManager, int testmode, int runtime, int loop,
+                    int rateLimitMb, std::string &err)
+{
+    if (client_ == nullptr) {
+        err = "scheduler not initialized";
+        return false;
+    }
+    if (executors_.empty()) {
+        err = "scheduler has no executor";
+        return false;
+    }
+
+    metricsManager_.Start(p99IntervalSecs_);
+
+    // 任务流按 sleep 步骤切段；不以 sleep 结尾时补收尾段，全 sleep 流形成多个空段（仍逐段停顿）
+    segments_.clear();
+    std::size_t segStart = 0;
+    const std::size_t stepCount = requestManager.StepCount();
+    for (std::size_t i = 0; i < stepCount; ++i) {
+        if (const auto *sleepStep = std::get_if<SleepStep>(&requestManager.GetStep(i))) {
+            segments_.push_back(FlowSegment{segStart, i, sleepStep->seconds});
+            segStart = i + 1;
+        }
+    }
+    if (segStart < stepCount) { segments_.push_back(FlowSegment{segStart, stepCount, 0}); }
+
+    flow_ = &requestManager;
+    segIndex_ = 0;
+    cursor_.store(segments_.front().start);
+    barrierArrived_ = 0;
+    barrierGen_ = 0;
+    exiting_ = false;
+    rounds_ = 0;
+    runtimeSecs_ = runtime;
+    loopLimit_ = loop;
+    startTime_ = std::chrono::steady_clock::now();
+    rateLimitBytesPerSec_ = static_cast<std::uint64_t>(rateLimitMb) * 1024ULL * 1024ULL;
+    rateWindowStart_ = startTime_;
+    rateWindowUsed_ = 0;
+    if (rateLimitMb > 0) {
+        LOG_INFO("Scheduler: rate limit {} MB/s ({} bytes/s per 1s window)", rateLimitMb,
+                 rateLimitBytesPerSec_);
+    }
+    anyFail_ = false;
+    firstErr_.clear();
+    freeBuffers_.clear();
+    for (std::size_t i = 0; i < bufferAddrs_.size(); ++i) { freeBuffers_.push_back(i); }
+
+    LOG_INFO("Scheduler: starting {} workers", numJobs_);
+    std::vector<std::thread> workers;
+    workers.reserve(static_cast<std::size_t>(numJobs_));
+    for (int i = 0; i < numJobs_; ++i) {
+        workers.emplace_back(&Scheduler::WorkerLoop, this, i, testmode);
+    }
+    for (std::thread &worker : workers) { worker.join(); }
+    if (sInterrupted_.load()) {  // 中断非失败路径：在飞任务已收口，总计指标照常输出
+        LOG_WARN("Scheduler: interrupted by signal, {} rounds executed", rounds_);
+    }
+    LOG_INFO("Scheduler: {} rounds executed", rounds_);
+
+    metricsManager_.Stop();
+    metricsManager_.OutputTotal();
+    if (anyFail_) {
+        err = firstErr_;
+        return false;
+    }
+    return true;
+}
+
+void Scheduler::WorkerLoop(int workerId, int testmode)
+{
+    try {
+        BindThreadToCore(startCoreId_ + workerId);
+    } catch (const std::exception &e) {
+        RecordFail("worker " + std::to_string(workerId) + ": " +
+                   e.what());  // fail-fast 并唤醒全员退出
+        {
+            std::lock_guard<std::mutex> lock(barrierMutex_);
+            exiting_ = true;
+            ++barrierGen_;
+            barrierCv_.notify_all();
+        }
+        return;
+    }
+    pthread_setname_np(pthread_self(),
+                       ("test_worker-" + std::to_string(workerId)).c_str());  // 名上限 15 字符
+
+    Executor *executor = executors_[workerId].get();
+
+    while (true) {
+        std::size_t segEnd = 0;
+        {
+            std::lock_guard<std::mutex> lock(barrierMutex_);
+            if (exiting_ || sInterrupted_.load()) {  // 中断与失败退出同路（重复广播无害）
+                exiting_ = true;
+                ++barrierGen_;
+                barrierCv_.notify_all();
+                return;
+            }
+            segEnd = segments_[segIndex_].end;
+        }
+        const std::size_t idx = cursor_.fetch_add(1);
+        if (idx >= segEnd) {
+            EnterBarrier();
+            continue;
+        }
+
+        const OrcTask &task = std::get<OrcTask>(flow_->GetStep(idx));
+        // exist/delete 只按 key 提交，不占 value 缓冲块
+        const std::size_t bufferNeed = IsKeyOnlyOp(task.op) ? 0 : task.entries.size();
+        // 条数超池：永远凑不齐独占块，直接失败
+        if (bufferNeed > bufferAddrs_.size()) {
+            RecordFail("task " + std::to_string(idx) + " entry count " +
+                       std::to_string(task.entries.size()) + " exceeds value buffer count " +
+                       std::to_string(bufferAddrs_.size()));
+            continue;
+        }
+        // 限速等待不占缓冲块（等待期间其他 worker 可继续执行）；false=中断放弃（任务未提交）
+        std::uint64_t taskBytes = 0;
+        for (const auto &orc : task.entries) { taskBytes += orc.length; }
+        if (!WaitForRateLimit(taskBytes)) {
+            BroadcastExit();
+            continue;
+        }
+        std::vector<std::size_t> owned;
+        if (!AcquireBuffers(bufferNeed, owned)) {
+            BroadcastExit();
+            continue;
+        }
+
+        Request request;
+        std::string buildErr;
+        if (!buildTaskRequest(task, testmode, owned, request, buildErr)) {
+            RecordFail("task " + std::to_string(idx) + " build failed: " + buildErr);
+            ReleaseBuffers(owned);
+            continue;
+        }
+        std::string execErr;
+        if (!executor->Execute(MapOp(task.op), request, execErr)) {
+            RecordFail("task " + std::to_string(idx) + " execute failed: " + execErr);
+        }
+        ReleaseBuffers(owned);
+    }
+}
+
+void Scheduler::EnterBarrier()
+{
+    std::unique_lock<std::mutex> lock(barrierMutex_);
+    const int gen = barrierGen_;
+    if (++barrierArrived_ < numJobs_) {
+        barrierCv_.wait(lock, [&] { return barrierGen_ != gen; });
+        return;
+    }
+
+    // 最后到者：统一停顿（脉冲）后推进段并开闸
+    const FlowSegment &segment = segments_[segIndex_];
+    if (segment.pauseSec > 0) {
+        LOG_INFO("Scheduler: all workers pause {}s (pulse)", segment.pauseSec);
+        const auto wakeAt =
+            std::chrono::steady_clock::now() + std::chrono::seconds(segment.pauseSec);
+        while (std::chrono::steady_clock::now() < wakeAt) {
+            if (sInterrupted_.load()) {  // 中断可提前结束停顿
+                exiting_ = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+    }
+    ++segIndex_;
+    if (segIndex_ >= segments_.size()) {
+        // 圈末：限时跑满 runtime 秒不开新圈，圈数模式跑满 loop 圈退出
+        ++rounds_;
+        const bool limitReached = (runtimeSecs_ > 0)
+                                      ? (std::chrono::steady_clock::now() - startTime_ >=
+                                         std::chrono::seconds(runtimeSecs_))
+                                      : (rounds_ >= loopLimit_);
+        if (limitReached) {
+            exiting_ = true;
+        } else {
+            segIndex_ = 0;
+        }
+    }
+    if (!exiting_) { cursor_.store(segments_[segIndex_].start); }
+    barrierArrived_ = 0;
+    ++barrierGen_;
+    barrierCv_.notify_all();
+}
+
+bool Scheduler::WaitForRateLimit(std::uint64_t bytes)
+{
+    if (rateLimitBytesPerSec_ == 0 || bytes == 0) { return true; }
+    // 单任务超整秒预算直接放行，否则本任务永远凑不齐配额
+    if (bytes >= rateLimitBytesPerSec_) { return true; }
+    while (true) {
+        std::chrono::steady_clock::time_point wakeAt{};
+        {
+            std::lock_guard<std::mutex> lock(rateMutex_);
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= rateWindowStart_ + std::chrono::seconds(1)) {
+                rateWindowStart_ = now;
+                rateWindowUsed_ = 0;
+            }
+            if (rateWindowUsed_ + bytes <= rateLimitBytesPerSec_) {
+                rateWindowUsed_ += bytes;
+                return true;
+            }
+            wakeAt = rateWindowStart_ + std::chrono::seconds(1);
+        }
+        while (std::chrono::steady_clock::now() < wakeAt) {
+            if (sInterrupted_.load()) { return false; }  // 中断放弃（任务未提交）
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+    }
+}
+
+bool Scheduler::AcquireBuffers(std::size_t count, std::vector<std::size_t> &owned)
+{
+    // 调用方已保证 count 不超池总量；从表尾取走凑齐的空闲块
+    std::unique_lock<std::mutex> lock(bufferMutex_);
+    while (!bufferCv_.wait_for(lock, std::chrono::milliseconds(100),
+                               [&] { return freeBuffers_.size() >= count; })) {
+        if (sInterrupted_.load()) { return false; }
+    }
+    owned.assign(freeBuffers_.end() - static_cast<std::ptrdiff_t>(count), freeBuffers_.end());
+    freeBuffers_.resize(freeBuffers_.size() - count);
+    return true;
+}
+
+void Scheduler::BroadcastExit()
+{
+    std::lock_guard<std::mutex> lock(barrierMutex_);
+    if (exiting_) { return; }
+    exiting_ = true;
+    ++barrierGen_;
+    barrierCv_.notify_all();
+}
+
+void Scheduler::ReleaseBuffers(const std::vector<std::size_t> &owned)
+{
+    {
+        std::lock_guard<std::mutex> lock(bufferMutex_);
+        freeBuffers_.insert(freeBuffers_.end(), owned.begin(), owned.end());
+    }
+    bufferCv_.notify_all();  // 等待者各等不同块数，统一唤醒由各自重查谓词
+}
+
+void Scheduler::BindThreadToCore(int core)
+{
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    CPU_SET(core, &set);
+    const int bindErr =
+        pthread_setaffinity_np(pthread_self(), sizeof(set), &set);  // 返回值即错误码
+    if (bindErr != 0) {
+        throw std::runtime_error("bind worker to core " + std::to_string(core) +
+                                 " failed: " + std::strerror(bindErr));
+    }
+}
+
+void Scheduler::RecordFail(const std::string &message)
+{
+    LOG_ERROR("Scheduler: {}", message);
+    std::lock_guard<std::mutex> lock(failMutex_);
+    if (!anyFail_) {
+        anyFail_ = true;
+        firstErr_ = message;
+    }
+}
+
+void Scheduler::Shutdown()
+{
+    // 先停抓取端点再停指标线程
+    metricsManager_.StopExporter();
+    metricsManager_.Stop();
+
+    // 全部任务已等待完成，先注销请求内存再关闭 kv client
+    if (client_ != nullptr) {
+        std::string err;
+        std::vector<kv::MRHandle> handles;
+        handles.reserve(registered_.size());
+        for (const auto &item : registered_) { handles.emplace_back(item.handle); }
+        if (!client_->UnregisterRegions(handles, err)) {
+            LOG_WARN("Scheduler: request memory unregister failed: {}", err);
+        } else {
+            registered_.clear();  // 凭证已失效，清空防误用
+        }
+        client_->Shutdown();
+        client_.reset();
+    }
+
+    // 已注销，地址不再被设备侧引用，方可释放
+    if (allocator_ != nullptr) {
+        for (std::uint64_t addr : bufferAddrs_) { allocator_->Deallocate(addr); }
+        bufferAddrs_.clear();
+        bufferSize_ = 0;
+        allocator_.reset();
+    }
+
+    executors_.clear();
+}
+
+bool Scheduler::buildTaskRequest(const OrcTask &task, int testmode,
+                                 const std::vector<std::size_t> &owned, Request &request,
+                                 std::string &err)
+{
+    request.ns = task.ns;
+    request.keys.reserve(task.entries.size());
+    request.keyHighs.reserve(task.entries.size());
+    request.rawKeys.reserve(task.entries.size());
+    request.entries.reserve(task.entries.size());
+
+    // mode1 种子串时间戳 batch 内共用，for 外生成一次
+    const std::time_t seedTime = std::time(nullptr);
+
+    for (std::size_t index = 0; index < task.entries.size(); ++index) {
+        const RequestOrc &orc = task.entries[index];
+
+        // key 低 64 位十进制串走 KeyResolver 字符串分支（请求级 ns 才生效）
+        kv::CacheKey key = kv::CacheKey::FromString(std::to_string(orc.keyLow64));
+
+        // exist/delete 走 keys-only 接口：不占数据缓冲块、无基准与读回
+        if (IsKeyOnlyOp(task.op)) {
+            request.keys.emplace_back(key);
+            request.keyHighs.emplace_back(orc.keyHigh16);
+            request.rawKeys.emplace_back(orc.rawKey);
+            continue;
+        }
+
+        // value 只写前缀不补齐（device 语义经分配器 H2D 拷贝）；GET 预填哨兵串（见下）
+        const std::vector<std::uint8_t> block = BuildValueBlock(orc, testmode, seedTime);
+        if (orc.length > bufferSize_) {
+            err = "entry length " + std::to_string(orc.length) + " exceeds value buffer size " +
+                  std::to_string(bufferSize_);
+            return false;
+        }
+        if (task.op == OrcOp::GET) {
+            // 块起始预填哨兵串：命中被读回数据覆盖，未命中时显示哨兵串即"没读到数据"
+            constexpr char kGetSentinel[] = "unknownvaluebeforegetrequest,,,";
+            const std::size_t sentinelLen = std::min(bufferSize_, sizeof(kGetSentinel) - 1);
+            if (!allocator_->Write(bufferAddrs_[owned[index]], kGetSentinel, sentinelLen, err)) {
+                err = "get sentinel prefill failed: " + err;
+                return false;
+            }
+        } else if (!block.empty() && !allocator_->Write(bufferAddrs_[owned[index]], block.data(),
+                                                        block.size(), err)) {
+            err = "value block write failed: " + err;
+            return false;
+        }
+
+        // region.size 改写为本次 IO 长度（orc.length）；offset 为存储侧块内偏移，须 512 对齐
+        kv::KVBuffer entry;
+        entry.key = key;
+        entry.buffer.region = registered_[owned[index]].region;
+        entry.buffer.region.size = orc.length;
+        entry.buffer.handle = registered_[owned[index]].handle;
+        entry.offset = orc.offset;
+
+        request.keys.emplace_back(key);
+        request.keyHighs.emplace_back(orc.keyHigh16);
+        request.rawKeys.emplace_back(orc.rawKey);
+        request.entries.emplace_back(entry);
+    }
+    return true;
+}
+
+OpType Scheduler::MapOp(OrcOp op)
+{
+    switch (op) {
+        case OrcOp::GET: return OpType::LOAD;
+        case OrcOp::PUT: return OpType::STORE;
+        case OrcOp::EXIST: return OpType::QUERY;
+        case OrcOp::DELETE: return OpType::DELETE;
+    }
+    // 枚举已穷尽，此行为不可达占位（-Wreturn-type 要求函数末尾有 return）
+    return OpType::LOAD;
+}
+
+bool Scheduler::StartMetricsExporter(int port, std::string &err)
+{
+    return metricsManager_.StartExporter(port, err);
+}
