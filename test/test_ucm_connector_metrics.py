@@ -3402,6 +3402,96 @@ def test_fawa_records_only_successful_load_task_bytes():
     assert failed_requests == ["req-2"]
 
 
+def test_request_dump_jobs_release_shared_blocks_after_last_rank():
+    _reset_fakes()
+    from ucm.integration.vllm.ucm_connector import UCMDirectConnector
+
+    refs = [0] * 4
+
+    def touch(blocks):
+        for block in blocks:
+            refs[block] += 1
+
+    def free(blocks):
+        for block in blocks:
+            refs[block] -= 1
+
+    connector = object.__new__(UCMDirectConnector)
+    connector._vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(world_size=2)
+    )
+    connector._bind_dump_pool(
+        SimpleNamespace(
+            blocks=list(range(4)),
+            null_block=SimpleNamespace(block_id=0),
+            touch=touch,
+            free_blocks=free,
+        )
+    )
+    a = connector._pin_dump_blocks([1, 2, 1])
+    b = connector._pin_dump_blocks([1, 3])
+    assert refs == [0, 2, 1, 1]
+    connector._release_completed_dump_blocks(
+        SimpleNamespace(completed_dump_jobs={a: 1, b: 2})
+    )
+    assert refs == [0, 1, 1, 0]
+    assert connector.has_pending_push_work()
+    connector._release_completed_dump_blocks(
+        SimpleNamespace(completed_dump_jobs={a: 1})
+    )
+    assert refs == [0] * 4
+    assert not connector.has_pending_push_work()
+
+
+@pytest.mark.parametrize("wait_fails", [False, True])
+def test_fawa_failed_dump_poll_drains_before_retiring(wait_fails):
+    _reset_fakes()
+    from ucm.integration.vllm.hma_connector import FAWADumpTask, UCMFAWAConnector
+    from ucm.integration.vllm.rank_consistency import RankConsistencyManager
+
+    worker = object.__new__(UCMFAWAConnector)
+    worker.device = Mock()
+    worker._rank_consistency = RankConsistencyManager(is_scheduler=False)
+
+    store = Mock()
+    store.check.side_effect = RuntimeError("poll unavailable")
+    if wait_fails:
+        store.wait.side_effect = RuntimeError("wait failed")
+    task = worker._rank_consistency.submit_dump(
+        store, {"req": {b"key"}}, [b"key"], [0], [[0]], 7
+    )
+    dump = FAWADumpTask("WA", store, task, 1, 7)
+    worker.tp_dump_tasks = {("req",): [dump]}
+
+    # A failed poll is drained through the Store before the task is retired.
+    # The drain is terminal even when its wait fails, so the task must not be
+    # left pinned: that would leak the event handle and the source blocks.
+    worker._poll_completed_dump_tasks()
+
+    assert not worker.tp_dump_tasks
+    store.check.assert_called_once_with(task)
+    store.wait.assert_called_once_with(task)
+    worker.device.destroy_event_handle.assert_called_once_with(7)
+    # The real manager consumed the task context exactly once and, when the
+    # drain failed, recorded the covered blocks as a best-effort miss.
+    assert worker._rank_consistency._dump_task_contexts == {}
+    expected_failed = {"req": {b"key"}} if wait_fails else {}
+    assert worker._rank_consistency._dump_failed_blocks_by_request == expected_failed
+    # A failed drain is observable through the same counter used by the
+    # best-effort drain path.
+    wait_errors = [
+        update
+        for update in fake_ucmmetrics.updated
+        if "connector_dump_wait_errors_total" in update
+    ]
+    assert bool(wait_errors) == wait_fails
+
+    # A later step must not wait the retired task again.
+    worker._poll_completed_dump_tasks()
+    assert store.wait.call_count == 1
+    worker.device.destroy_event_handle.assert_called_once_with(7)
+
+
 def test_fawa_records_submitted_save_bytes():
     _reset_fakes()
     import numpy as np
@@ -3421,10 +3511,14 @@ def test_fawa_records_submitted_save_bytes():
     )
     metadata = UCMFAWAConnectorMetadata(request_meta={"req-1": request})
     connector._get_connector_metadata = lambda: metadata
-    connector.fa_store = object()
-    connector.wa_store = object()
+    from ucm.integration.vllm.ucm_connector import UCMWorkerMetadata
+
+    connector._connector_worker_meta = UCMWorkerMetadata()
+    connector.fa_store = Mock()
+    connector.fa_store.check.return_value = True
+    connector.wa_store = Mock()
+    connector.wa_store.check.return_value = False
     connector.window_group_ids = [1]
-    connector._poll_completed_dump_tasks = lambda: None
     connector.tp_size = 1
     connector.tp_rank = 0
     connector.wa_dump_block_wise = False
@@ -3438,12 +3532,26 @@ def test_fawa_records_submitted_save_bytes():
             FAWADumpTask(label, store, object(), len(keys), event_handle)
         )
     )
-    connector._rank_consistency = SimpleNamespace(wait_dump=lambda task: None)
+    connector._rank_consistency = Mock(enabled=False)
     connector.device = SimpleNamespace(destroy_event_handle=lambda event_handle: None)
 
+    connector._async_dump_req_ids = set()
+    connector.dump_owner_size = 1
+    connector._local_dump_jobs = set()
+    metadata.pinned_dump = True
+    metadata.dump_job_ids = {"req-1": (3, 4), "req-2": (5, 6)}
+    metadata.request_meta["req-2"] = request
     connector.wait_for_save()
 
-    assert fake_ucmmetrics.updated == [{"save_bytes_total": 140}]
+    connector.handle_preemptions(metadata)
+    assert [task.job_id for task in connector.tp_dump_tasks[("req-1",)]] == [3, 4]
+    assert [task.job_id for task in connector.tp_dump_tasks[("req-2",)]] == [5, 6]
+    assert sum(row["save_bytes_total"] for row in fake_ucmmetrics.updated) == 280
+
+    assert connector.build_connector_worker_meta().completed_dump_jobs == {3: 1, 5: 1}
+    assert connector._local_dump_jobs == {4, 6}
+    connector.wa_store.check.return_value = True
+    assert connector.build_connector_worker_meta().completed_dump_jobs == {4: 1, 6: 1}
 
 
 def test_cache_load_h2d_duration_records_stream_synchronize_only():

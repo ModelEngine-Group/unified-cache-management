@@ -860,6 +860,8 @@ class UCMFAWAConnectorMetadata(KVConnectorMetadata):
     request_meta: dict[str, FAWARequestDispatchMeta] = field(default_factory=dict)
     # Preempted requests whose old dump notification can be retired.
     preempted_req_ids: set[str] = field(default_factory=set)
+    pinned_dump: bool = False
+    dump_job_ids: dict[str, tuple[int | None, int | None]] = field(default_factory=dict)
 
 
 @dataclass
@@ -893,6 +895,7 @@ class FAWADumpTask:
     task: Task
     key_count: int
     event_handle: int
+    job_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -962,6 +965,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         self._bind_request_block_hasher()
         self.fa_store: Optional[UcmKVStoreBaseV1] = None
         self.wa_store: Optional[UcmKVStoreBaseV1] = None
+        self._local_dump_jobs = set()
         self.requests_meta: dict[str, FAWARequestMeta] = {}
         self.tp_dump_tasks: dict[tuple, list[FAWADumpTask]] = {}
         self.wa_dump_block_wise = self.launch_config.get("wa_dump_block_wise", True)
@@ -2325,6 +2329,8 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                     ),
                 )
 
+        block_state = getattr(scheduler_output, "kv_connector_block_state", None)
+        pool = getattr(self, "_dump_pool", None)
         scheduled_cached_reqs = scheduler_output.scheduled_cached_reqs
         # 0.34+ carries no resume field: a resumed request is re-admitted
         # through scheduled_new_reqs and handled above. Honour the field when
@@ -2348,7 +2354,17 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                     new_block_ids = tuple([] for _ in self.group_metas)
                 else:
                     new_block_ids = tuple(new_block_ids)
-                if resumed_from_preemption:
+                if pool is not None and block_state is not None:
+                    # Sliding-window retirement replaces old rows without an
+                    # append delta. Use the allocator's current table.
+                    current = block_state.get_block_ids(request_id)
+                    if current is None:
+                        raise RuntimeError(
+                            f"Missing current FAWA block table for {request_id}"
+                        )
+                    new_block_ids = current
+                    req_meta.vllm_block_ids = tuple([] for _ in self.group_metas)
+                elif resumed_from_preemption:
                     req_meta.vllm_block_ids = tuple([] for _ in self.group_metas)
                 requests_dispatch_meta[request_id] = self._generate_dispatch_meta(
                     req_meta,
@@ -2372,12 +2388,47 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         requests_dispatch_meta.update(self._pending_async_load_dispatches)
         self._pending_async_load_dispatches = {}
 
+        meta = UCMFAWAConnectorMetadata(requests_dispatch_meta, preempted_req_ids)
+        if pool is not None and block_state is not None:
+            meta.pinned_dump = True
+            for req_id, dispatch in requests_dispatch_meta.items():
+                if dispatch.dump_keys and any(
+                    pool.null_block.block_id in group
+                    for group in dispatch.dump_vllm_block_ids
+                ):
+                    # A retired window cannot provide a complete snapshot.
+                    dispatch.dump_keys = []
+                if dispatch.dump_keys:
+                    groups = dispatch.dump_vllm_block_ids
+                    fa_job = self._pin_dump_blocks(
+                        bid for gid in self.fa_group_ids for bid in groups[gid]
+                    )
+                    wa_job = self._pin_dump_blocks(
+                        bid for gid in self.window_group_ids for bid in groups[gid]
+                    )
+                    meta.dump_job_ids[req_id] = (fa_job, wa_job)
         self._async_dump_req_ids.update(
             request_id
             for request_id, dispatch in requests_dispatch_meta.items()
             if dispatch.dump_keys
         )
-        return UCMFAWAConnectorMetadata(requests_dispatch_meta, preempted_req_ids)
+        return meta
+
+    def bind_gpu_block_pool(self, pool) -> None:
+        self._bind_dump_pool(pool)
+
+    def build_connector_worker_meta(self):
+        if getattr(self, "_local_dump_jobs", None):
+            self._poll_completed_dump_tasks()
+            active = {
+                task.job_id for tasks in self.tp_dump_tasks.values() for task in tasks
+            }
+            done = self._local_dump_jobs - active
+            self._connector_worker_meta.completed_dump_jobs.update(
+                dict.fromkeys(done, 1)
+            )
+            self._local_dump_jobs.difference_update(done)
+        return super().build_connector_worker_meta()
 
     def _submit_load_task(
         self,
@@ -2760,6 +2811,16 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         # Completion is aggregated across workers, including ranks that own
         # no keys for a given request.
         self._async_dump_req_ids.update(dump_plans)
+        if metadata.pinned_dump:
+            for index, (req_id, plan) in enumerate(dump_plans.items()):
+                self._submit_dump_plans(
+                    {req_id: plan}, metadata.dump_job_ids[req_id], index
+                )
+        else:
+            self._submit_dump_plans(dump_plans, (None, None), 0)
+
+    def _submit_dump_plans(self, dump_plans, jobs, wa_dump_ring_idx):
+        fa_job, wa_job = jobs
         dump_request_ids = tuple(dump_plans)
         fa_dump_keys: list[bytes] = []
         wa_dump_keys: list[bytes] = []
@@ -2772,7 +2833,6 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             # Split FA rows by canonical block index. Block-wise WA follows the same
             # owner key slice (TP*PCP dedup domain); chunk-wise WA assigns one final
             # boundary per request.
-            wa_dump_ring_idx = 0
             for request_id, request in dump_plans.items():
                 key_slice = self._get_mla_dump_slice(request.dump_hash_start)
                 tp_dump_keys = request.dump_keys[key_slice]
@@ -2885,6 +2945,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                     event_handle,
                     fa_dump_blocks_by_request,
                 )
+                fa_dump_task.job_id = fa_job
                 self.tp_dump_tasks.setdefault(dump_request_ids, []).append(fa_dump_task)
                 save_bytes += fa_dump_task.key_count * self.file_size["FA"]
             except Exception as e:
@@ -2903,47 +2964,56 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                     event_handle,
                     wa_dump_blocks_by_request,
                 )
+                wa_dump_task.job_id = wa_job
                 self.tp_dump_tasks.setdefault(dump_request_ids, []).append(wa_dump_task)
                 save_bytes += wa_dump_task.key_count * self.file_size["WA"]
             except Exception as e:
                 self.device.destroy_event_handle(event_handle)
                 logger.error(f"dump FAWA WA kv cache failed. {type(e).__name__}: {e}")
                 self._record_counter("connector_dump_submit_errors_total")
+        self._local_dump_jobs.update(job for job in jobs if job is not None)
         if fa_dump_keys or wa_dump_keys:
             ucmmetrics.update_stats({"save_bytes_total": save_bytes})
 
     def _poll_completed_dump_tasks(self) -> None:
-        """Reap completed FAWA dump tasks without waiting for in-flight tasks."""
+        """Reap completed dumps, draining unsettled tasks before retiring them.
+
+        A failed poll does not tell us whether the device read finished, so the
+        task is drained through the owning Store before it is retired. That
+        drain is terminal: every backend blocks until completion and consumes
+        the task handle before reporting a failed wait, so a failed wait means
+        the transfer already ended and the source blocks are safe to unpin.
+        Every path therefore retires the task and frees its event handle; a
+        Store error only downgrades the dump to a best-effort miss instead of
+        escaping the worker hook and leaking pinned blocks.
+        """
 
         for request_ids, dump_tasks in list(self.tp_dump_tasks.items()):
             in_flight_tasks = []
             for dump_task in dump_tasks:
-                task_finished = False
-
                 try:
-                    task_finished = dump_task.store.check(dump_task.task)
+                    if not dump_task.store.check(dump_task.task):
+                        in_flight_tasks.append(dump_task)
+                        continue
                 except Exception as e:
+                    # A failed poll says nothing about outstanding device reads.
+                    # Drain through the owning Store before retiring the task.
+                    logger.warning(
+                        f"Check FAWA dump failed; waiting for {dump_task.label}: {e}"
+                    )
+                try:
+                    self._rank_consistency.wait_dump(dump_task.task)
+                except Exception as e:
+                    # ``wait_dump`` consumes the task context before it waits, so
+                    # this failure cannot be retried; settle it once as a miss.
                     logger.error(
-                        "Check FAWA dump task failed; external cache may miss. "
+                        "Best-effort FAWA dump task failed; external cache may miss. "
                         f"label={dump_task.label}, keys={dump_task.key_count}, "
                         f"{type(e).__name__}: {e}"
                     )
-                    in_flight_tasks.append(dump_task)
-                    continue
-
-                if task_finished:
-                    try:
-                        self._rank_consistency.wait_dump(dump_task.task)
-                    except Exception as e:
-                        logger.error(
-                            "Best-effort FAWA dump task failed; external cache may miss. "
-                            f"label={dump_task.label}, keys={dump_task.key_count}, "
-                            f"{type(e).__name__}: {e}"
-                        )
-                    finally:
-                        self.device.destroy_event_handle(dump_task.event_handle)
-                else:
-                    in_flight_tasks.append(dump_task)
+                    self._record_counter("connector_dump_wait_errors_total")
+                finally:
+                    self.device.destroy_event_handle(dump_task.event_handle)
 
             if in_flight_tasks:
                 self.tp_dump_tasks[request_ids] = in_flight_tasks
@@ -2991,13 +3061,15 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         # Drain all previous-step dumps, not only explicitly preempted requests:
         # a running request's sliding-window blocks may also be recycled by the
         # next allocate_slots() call.
-        self._drain_best_effort_dump_tasks()
+        if not getattr(kv_connector_metadata, "pinned_dump", False):
+            self._drain_best_effort_dump_tasks()
         preempted_req_ids = (
             kv_connector_metadata
             if isinstance(kv_connector_metadata, set)
             else kv_connector_metadata.preempted_req_ids
         )
         if preempted_req_ids:
+            self._drain_best_effort_dump_tasks(preempted_req_ids)
             self._rank_consistency.finish_dump(preempted_req_ids)
             self._async_dump_req_ids.difference_update(preempted_req_ids)
 
