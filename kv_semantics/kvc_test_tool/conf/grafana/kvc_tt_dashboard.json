@@ -12,7 +12,7 @@
   "title": "kvc_test_tool",
   "uid": "kvc-tt-metrics",
   "schemaVersion": 39,
-  "version": 1,
+  "version": 2,
   "refresh": "10s",
   "time": { "from": "now-30m", "to": "now" },
   "templating": {
@@ -54,15 +54,15 @@
       "targets": [
         {
           "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-          "expr": "sum by (op) (rate(kvc_tt_ops_total{instance=~\"$instance\"}[$__rate_interval]))",
-          "legendFormat": "{{op}}",
+          "expr": "sum by (op, instance) (rate(kvc_tt_ops_total{instance=~\"$instance\", op=~\"$op\"}[$__rate_interval]))",
+          "legendFormat": "{{op}} [{{instance}}]",
           "refId": "A"
         }
       ]
     },
     {
       "id": 2,
-      "title": "Total IOPS (aggregated over selected instances)",
+      "title": "Total IOPS per instance",
       "type": "timeseries",
       "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
       "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
@@ -74,18 +74,98 @@
       "targets": [
         {
           "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-          "expr": "sum(rate(kvc_tt_ops_total{instance=~\"$instance\"}[$__rate_interval]))",
-          "legendFormat": "total",
+          "expr": "sum by (instance) (rate(kvc_tt_ops_total{instance=~\"$instance\", op=~\"$op\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "title": "IOPS — put",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 7, "w": 6, "x": 0, "y": 8 },
+      "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] },
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"] },
+        "tooltip": { "mode": "multi" }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "expr": "sum by (instance) (rate(kvc_tt_ops_total{op=\"put\", instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 11,
+      "title": "IOPS — get",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 7, "w": 6, "x": 6, "y": 8 },
+      "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] },
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"] },
+        "tooltip": { "mode": "multi" }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "expr": "sum by (instance) (rate(kvc_tt_ops_total{op=\"get\", instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 12,
+      "title": "IOPS — delete",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 7, "w": 6, "x": 12, "y": 8 },
+      "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] },
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"] },
+        "tooltip": { "mode": "multi" }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "expr": "sum by (instance) (rate(kvc_tt_ops_total{op=\"delete\", instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 13,
+      "title": "IOPS — exist",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 7, "w": 6, "x": 18, "y": 8 },
+      "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] },
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"] },
+        "tooltip": { "mode": "multi" }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "expr": "sum by (instance) (rate(kvc_tt_ops_total{op=\"exist\", instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}}",
           "refId": "A"
         }
       ]
     },
     {
       "id": 3,
-      "title": "Latency quantiles, rolling samples (P50…P99.999, per op)",
+      "title": "Latency quantiles + avg, rolling window (P50…P99.999, per op)",
       "type": "timeseries",
       "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 15 },
       "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
       "options": {
         "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"] },
@@ -95,17 +175,23 @@
         {
           "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
           "expr": "kvc_tt_io_duration_seconds{instance=~\"$instance\", op=~\"$op\"}",
-          "legendFormat": "{{op}} q{{quantile}}",
+          "legendFormat": "{{op}} q{{quantile}} [{{instance}}]",
           "refId": "A"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "expr": "sum by (op, instance) (rate(kvc_tt_io_duration_seconds_sum{instance=~\"$instance\", op=~\"$op\"}[$__rate_interval])) / sum by (op, instance) (rate(kvc_tt_io_duration_seconds_count{instance=~\"$instance\", op=~\"$op\"}[$__rate_interval]))",
+          "legendFormat": "{{op}} avg [{{instance}}]",
+          "refId": "B"
         }
       ]
     },
     {
       "id": 4,
-      "title": "Latency quantiles, full-run exact (aggregable across instances)",
+      "title": "Latency quantiles + avg, full-run exact (per instance)",
       "type": "timeseries",
       "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 15 },
       "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
       "options": {
         "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"] },
@@ -114,65 +200,51 @@
       "targets": [
         {
           "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-          "expr": "histogram_quantile(0.50, sum by (le) (rate(kvc_tt_io_duration_full_seconds_bucket{instance=~\"$instance\"}[$__rate_interval])))",
-          "legendFormat": "P50 total",
+          "expr": "histogram_quantile(0.50, sum by (le, instance) (rate(kvc_tt_io_duration_full_seconds_bucket{instance=~\"$instance\"}[$__rate_interval])))",
+          "legendFormat": "P50 [{{instance}}]",
           "refId": "A"
         },
         {
           "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-          "expr": "histogram_quantile(0.90, sum by (le) (rate(kvc_tt_io_duration_full_seconds_bucket{instance=~\"$instance\"}[$__rate_interval])))",
-          "legendFormat": "P90 total",
+          "expr": "histogram_quantile(0.90, sum by (le, instance) (rate(kvc_tt_io_duration_full_seconds_bucket{instance=~\"$instance\"}[$__rate_interval])))",
+          "legendFormat": "P90 [{{instance}}]",
           "refId": "B"
         },
         {
           "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-          "expr": "histogram_quantile(0.95, sum by (le) (rate(kvc_tt_io_duration_full_seconds_bucket{instance=~\"$instance\"}[$__rate_interval])))",
-          "legendFormat": "P95 total",
+          "expr": "histogram_quantile(0.95, sum by (le, instance) (rate(kvc_tt_io_duration_full_seconds_bucket{instance=~\"$instance\"}[$__rate_interval])))",
+          "legendFormat": "P95 [{{instance}}]",
           "refId": "C"
         },
         {
           "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-          "expr": "histogram_quantile(0.99, sum by (le) (rate(kvc_tt_io_duration_full_seconds_bucket{instance=~\"$instance\"}[$__rate_interval])))",
-          "legendFormat": "P99 total",
+          "expr": "histogram_quantile(0.99, sum by (le, instance) (rate(kvc_tt_io_duration_full_seconds_bucket{instance=~\"$instance\"}[$__rate_interval])))",
+          "legendFormat": "P99 [{{instance}}]",
           "refId": "D"
         },
         {
           "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-          "expr": "histogram_quantile(0.999, sum by (le) (rate(kvc_tt_io_duration_full_seconds_bucket{instance=~\"$instance\"}[$__rate_interval])))",
-          "legendFormat": "P99.9 total",
+          "expr": "histogram_quantile(0.999, sum by (le, instance) (rate(kvc_tt_io_duration_full_seconds_bucket{instance=~\"$instance\"}[$__rate_interval])))",
+          "legendFormat": "P99.9 [{{instance}}]",
           "refId": "E"
         },
         {
           "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-          "expr": "histogram_quantile(0.9999, sum by (le) (rate(kvc_tt_io_duration_full_seconds_bucket{instance=~\"$instance\"}[$__rate_interval])))",
-          "legendFormat": "P99.99 total",
+          "expr": "histogram_quantile(0.9999, sum by (le, instance) (rate(kvc_tt_io_duration_full_seconds_bucket{instance=~\"$instance\"}[$__rate_interval])))",
+          "legendFormat": "P99.99 [{{instance}}]",
           "refId": "F"
         },
         {
           "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-          "expr": "histogram_quantile(0.99999, sum by (le) (rate(kvc_tt_io_duration_full_seconds_bucket{instance=~\"$instance\"}[$__rate_interval])))",
-          "legendFormat": "P99.999 total",
+          "expr": "histogram_quantile(0.99999, sum by (le, instance) (rate(kvc_tt_io_duration_full_seconds_bucket{instance=~\"$instance\"}[$__rate_interval])))",
+          "legendFormat": "P99.999 [{{instance}}]",
           "refId": "G"
-        }
-      ]
-    },
-    {
-      "id": 5,
-      "title": "Avg latency since start (per op, task level)",
-      "type": "timeseries",
-      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 16 },
-      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
-      "options": {
-        "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"] },
-        "tooltip": { "mode": "multi" }
-      },
-      "targets": [
+        },
         {
           "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-          "expr": "sum by (op) (kvc_tt_io_duration_seconds_sum{instance=~\"$instance\", op=~\"$op\"}) / sum by (op) (kvc_tt_io_duration_seconds_count{instance=~\"$instance\", op=~\"$op\"})",
-          "legendFormat": "{{op}} avg",
-          "refId": "A"
+          "expr": "sum by (instance) (kvc_tt_io_duration_full_seconds_sum{instance=~\"$instance\"}) / sum by (instance) (kvc_tt_io_duration_full_seconds_count{instance=~\"$instance\"})",
+          "legendFormat": "avg [{{instance}}]",
+          "refId": "H"
         }
       ]
     },
@@ -181,7 +253,7 @@
       "title": "Value payload traffic (successful entries)",
       "type": "timeseries",
       "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 16 },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 23 },
       "fieldConfig": { "defaults": { "unit": "Bps" }, "overrides": [] },
       "options": {
         "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"] },
@@ -190,8 +262,8 @@
       "targets": [
         {
           "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-          "expr": "sum by (op) (rate(kvc_tt_io_bytes_total{instance=~\"$instance\"}[$__rate_interval]))",
-          "legendFormat": "{{op}}",
+          "expr": "sum by (op, instance) (rate(kvc_tt_io_bytes_total{instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{op}} [{{instance}}]",
           "refId": "A"
         }
       ]
@@ -201,7 +273,7 @@
       "title": "RDMA NIC bandwidth (machine-level, per configured device)",
       "type": "timeseries",
       "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 24 },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 23 },
       "fieldConfig": { "defaults": { "unit": "Bps" }, "overrides": [] },
       "options": {
         "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"] },
@@ -211,23 +283,23 @@
         {
           "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
           "expr": "rate(kvc_tt_rdma_xmit_bytes_total{instance=~\"$instance\"}[$__rate_interval])",
-          "legendFormat": "xmit {{device}}",
+          "legendFormat": "xmit {{device}} [{{instance}}]",
           "refId": "A"
         },
         {
           "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
           "expr": "rate(kvc_tt_rdma_rcv_bytes_total{instance=~\"$instance\"}[$__rate_interval])",
-          "legendFormat": "rcv {{device}}",
+          "legendFormat": "rcv {{device}} [{{instance}}]",
           "refId": "B"
         }
       ]
     },
     {
       "id": 8,
-      "title": "Error / not-found rate",
+      "title": "Error / not-found rate per instance",
       "type": "timeseries",
       "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 24 },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 31 },
       "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] },
       "options": {
         "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"] },
@@ -236,14 +308,14 @@
       "targets": [
         {
           "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-          "expr": "sum(rate(kvc_tt_errors_total{instance=~\"$instance\"}[$__rate_interval]))",
-          "legendFormat": "errors/s",
+          "expr": "sum by (instance) (rate(kvc_tt_errors_total{instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "errors [{{instance}}]",
           "refId": "A"
         },
         {
           "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-          "expr": "sum(rate(kvc_tt_notfound_total{instance=~\"$instance\"}[$__rate_interval]))",
-          "legendFormat": "notfound/s",
+          "expr": "sum by (instance) (rate(kvc_tt_notfound_total{instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "notfound [{{instance}}]",
           "refId": "B"
         }
       ]
@@ -253,7 +325,7 @@
       "title": "Run uptime per instance",
       "type": "stat",
       "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 32 },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 31 },
       "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
       "options": { "colorMode": "value", "graphMode": "none", "justifyMode": "auto", "textMode": "auto" },
       "targets": [
