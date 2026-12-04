@@ -65,8 +65,7 @@ public:
         if (s = bufferMgr_.Setup(config); s.Failure()) { return s; }
         deleter_.Start(bufferMgr_.GetTransBuffer(), config.storeBackend);
         if (config.deviceId >= 0) {
-            if (s = transMgr_.Setup(config, bufferMgr_.GetTransBuffer(), &deleter_);
-                s.Failure()) {
+            if (s = transMgr_.Setup(config, bufferMgr_.GetTransBuffer(), &deleter_); s.Failure()) {
                 return s;
             }
             transEnable_ = true;

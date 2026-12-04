@@ -104,8 +104,7 @@ void DeleteCoordinator::OnDumpPublished(const Detail::BlockId& blockId)
         if (it == states_.end()) { return; }
         /* A dump that is actually queued after Delete was asked for is the copy
          * to keep. Reservation alone must not cancel: the queue may still reject it. */
-        if (it->second.serial > it->second.baseline &&
-            (it->second.pending || it->second.issued)) {
+        if (it->second.serial > it->second.baseline && (it->second.pending || it->second.issued)) {
             it->second.pending = false;
             it->second.issued = false;
             cancel = true;
