@@ -39,6 +39,16 @@ from ucm.integration.vllm.ec.common import (
     resolve_encoder_cache_layout,
     resolve_encoder_cache_width,
 )
+from ucm.integration.vllm.ec.metrics import (
+    EC_METRIC_NAMES,
+    UCM_EC_HAS_PROM_METRICS,
+    ECMetricsRecorder,
+    UCMECConnectorStats,
+    UCMECPromMetrics,
+    build_ec_prom_metrics,
+    get_ec_metric_definitions,
+    has_ucm_kv_connector,
+)
 from ucm.integration.vllm.ec.scheduler import (
     ECScheduler,
     EPDPolicy,
@@ -50,8 +60,10 @@ from ucm.integration.vllm.ec.store_adapter import (
 from ucm.integration.vllm.ec.worker import ECWorker
 
 __all__ = [
+    "EC_METRIC_NAMES",
     "ECItemKey",
     "ECLoadSpec",
+    "ECMetricsRecorder",
     "ECScheduler",
     "ECWorker",
     "EPDPolicy",
@@ -60,11 +72,17 @@ __all__ = [
     "PendingSaveHandle",
     "UCMECConfig",
     "UCMECConnectorMetadata",
+    "UCMECConnectorStats",
+    "UCMECPromMetrics",
     "UCMECWorkerMetadata",
     "UCMEncoderCacheError",
     "UCMStoreV1Adapter",
+    "UCM_EC_HAS_PROM_METRICS",
     "build_ec_hash_meta",
+    "build_ec_prom_metrics",
     "create_ucm_ec_store",
+    "get_ec_metric_definitions",
+    "has_ucm_kv_connector",
     "make_chunk_ids",
     "resolve_encoder_cache_layout",
     "resolve_encoder_cache_width",

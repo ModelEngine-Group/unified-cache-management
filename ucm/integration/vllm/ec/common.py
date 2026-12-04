@@ -124,6 +124,9 @@ class PendingSaveHandle:
     task: Task
     pinned_tensors: tuple[torch.Tensor, ...]
     event_handle: int = 0
+    num_chunks: int = 0
+    payload_bytes: int = 0
+    submitted_at: float = 0.0
 
 
 def _positive_int(name: str, value: Any) -> int:
@@ -291,6 +294,7 @@ class UCMECConfig:
     epd_poll_interval_s: float = DEFAULT_EPD_POLL_INTERVAL_S
     enable_event_sync: bool = True
     store_unique_id: str | None = None
+    metrics_launch_config: dict[str, Any] = field(default_factory=dict)
 
     @property
     def epd_timeout_s(self) -> float:
@@ -341,6 +345,13 @@ class UCMECConfig:
                 "prerequisite event waits."
             )
 
+        metrics_launch_config: dict[str, Any] = {}
+        for key in ("enable_metrics", "metrics_config_path", "metrics_config"):
+            if key in ec_config:
+                metrics_launch_config[key] = ec_config[key]
+            elif key in encoder_config:
+                metrics_launch_config[key] = encoder_config[key]
+
         return cls(
             store_connector_name=store_name,
             store_connector_config=store_config,
@@ -350,4 +361,5 @@ class UCMECConfig:
             epd_timeout_ms=epd_timeout_ms,
             enable_event_sync=enable_event_sync,
             store_unique_id=encoder_config.get("store_unique_id"),
+            metrics_launch_config=metrics_launch_config,
         )

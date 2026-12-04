@@ -26,6 +26,7 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -53,6 +54,8 @@ if TYPE_CHECKING:
     from vllm.v1.outputs import ECConnectorOutput
     from vllm.v1.request import Request
 
+    from ucm.integration.vllm.ec.metrics import ECMetricsRecorder
+
 logger = init_logger(__name__)
 
 EncoderCacheQuery = Callable[["Request", int], int | None]
@@ -67,8 +70,15 @@ class _SharedItemEntry:
 @dataclass(slots=True)
 class _RequestRecord:
     processed_feature_count: int = 0
+    feature_identifiers: list[str] = field(default_factory=list)
     item_keys: dict[str, ECItemKey] = field(default_factory=dict)
     hit_identifiers: set[str] = field(default_factory=set)
+    computed_identifiers: set[str] = field(default_factory=set)
+    kv_prefix_covered_ids: set[str] = field(default_factory=set)
+    hbm_hit_ids: set[str] = field(default_factory=set)
+    accounted_admission_ids: set[str] = field(default_factory=set)
+    hbm_query_available: bool = False
+    admission_tracked_count: int = 0
 
 
 @dataclass(slots=True)
@@ -91,12 +101,14 @@ class EPDPolicy:
         timeout_s: float,
         poll_interval_s: float,
         is_consumer: bool,
+        metrics: ECMetricsRecorder | None = None,
     ) -> None:
         self._store = store
         self._resolver = resolver
         self._timeout_s = timeout_s
         self._poll_interval_s = poll_interval_s
         self._is_consumer = is_consumer
+        self._metrics = metrics
         self._req_states: dict[str, _EPDRequestState] = {}
         self._active_req_id: str | None = None
         self._active_verified_ids: set[str] = set()
@@ -130,12 +142,24 @@ class EPDPolicy:
         ):
             return False
         state.local_fallback_inputs[identifier] = tuple(indices)
-        logger.warning(
-            "EC local input fallback: request=%s, identifier=%s",
+        if self._metrics is not None:
+            self._metrics.inc("ec_epd_fallback_items_total")
+        logger.warning_limit(
+            "EC local input fallback: stage=epd_fallback, req=%s, "
+            "identifier=%s",
             request.request_id,
             identifier,
         )
         return True
+
+    def _record_wait_duration(
+        self, state: _EPDRequestState, now: float
+    ) -> None:
+        if self._metrics is not None and state.wait_started_at is not None:
+            self._metrics.observe(
+                "ec_epd_wait_duration_ms",
+                max(0.0, (now - state.wait_started_at) * 1e3),
+            )
 
     def _mark_unavailable(
         self, req_id: str, state: _EPDRequestState
@@ -202,6 +226,8 @@ class EPDPolicy:
             )
 
         if not needed_ids:
+            if state.wait_started_at is not None:
+                self._record_wait_duration(state, time.monotonic())
             state.wait_started_at = None
             state.next_lookup_at = 0.0
             self._active_req_id = req_id
@@ -217,23 +243,37 @@ class EPDPolicy:
             return False
 
         ordered_ids = list(needed_ids)
+        if self._metrics is not None:
+            self._metrics.inc("ec_epd_poll_rounds_total")
         try:
             hits = self._store.lookup_items(
                 [item_keys[identifier] for identifier in ordered_ids]
             )
-        except Exception:
+        except Exception as exc:
+            if self._metrics is not None:
+                self._metrics.inc("ec_lookup_errors_total")
             for identifier, indices in needed_ids.items():
                 if not self._try_local_fallback(
                     request, state, identifier, indices
                 ):
-                    logger.exception(
-                        "Store lookup failed for request %r (identifier=%s) "
+                    self._record_wait_duration(state, now)
+                    logger.error_limit(
+                        "Store lookup failed for request %r "
+                        "(stage=epd_lookup, identifier=%s, error=%s) "
                         "without local encoder input; marking unavailable.",
                         req_id,
                         identifier,
+                        exc,
                     )
+                    if logger.isEnabledFor(logging.DEBUG):
+                        logger.debug(
+                            "EPD lookup traceback for request %r",
+                            req_id,
+                            exc_info=exc,
+                        )
                     self._mark_unavailable(req_id, state)
                     return False
+            self._record_wait_duration(state, now)
             state.wait_started_at = None
             state.next_lookup_at = 0.0
             self._active_req_id = req_id
@@ -249,6 +289,7 @@ class EPDPolicy:
                 missing_ids.append(identifier)
 
         if not missing_ids:
+            self._record_wait_duration(state, now)
             state.wait_started_at = None
             state.next_lookup_at = 0.0
             self._active_req_id = req_id
@@ -257,13 +298,17 @@ class EPDPolicy:
             return True
 
         if timed_out:
+            self._record_wait_duration(state, now)
             for identifier in missing_ids:
                 if not self._try_local_fallback(
                     request, state, identifier, needed_ids[identifier]
                 ):
-                    logger.error(
+                    if self._metrics is not None:
+                        self._metrics.inc("ec_epd_timeout_requests_total")
+                    logger.error_limit(
                         "Timed out waiting for encoder cache visibility for "
-                        "request %r (identifier=%s); marking unavailable.",
+                        "request %r (stage=epd_timeout, identifier=%s); "
+                        "marking unavailable.",
                         req_id,
                         identifier,
                     )
@@ -285,13 +330,25 @@ class EPDPolicy:
         if identifier not in self._active_local_ids:
             return False
         self._active_local_ids.discard(identifier)
+        if self._metrics is not None:
+            self._metrics.inc("ec_local_evict_relookups_total")
         try:
             found = self._store.has_item(key)
-        except Exception:
-            logger.exception(
-                "Store re-lookup failed for evicted local EC item %s",
+        except Exception as exc:
+            if self._metrics is not None:
+                self._metrics.inc("ec_lookup_errors_total")
+            logger.error_limit(
+                "Store re-lookup failed for evicted local EC item "
+                "(stage=evicted_local_relookup, identifier=%s, error=%s)",
                 identifier,
+                exc,
             )
+            if logger.isEnabledFor(logging.DEBUG):
+                logger.debug(
+                    "Evicted local EC re-lookup traceback for %s",
+                    identifier,
+                    exc_info=exc,
+                )
             return False
         if found:
             self._active_verified_ids.add(identifier)
@@ -361,11 +418,13 @@ class ECScheduler:
         is_producer: bool,
         is_consumer: bool,
         resolver: PlaceholderMetadataResolver | None = None,
+        metrics: ECMetricsRecorder | None = None,
     ) -> None:
         self._config = config
         self._store = store
         self._is_producer = is_producer
         self._is_consumer = is_consumer
+        self._metrics = metrics
         self._encoder_cache_query: EncoderCacheQuery | None = None
 
         self._resolver: PlaceholderMetadataResolver | None = None
@@ -382,6 +441,7 @@ class ECScheduler:
                 timeout_s=config.epd_timeout_s,
                 poll_interval_s=config.epd_poll_interval_s,
                 is_consumer=is_consumer,
+                metrics=metrics,
             )
 
         self._req_records: dict[str, _RequestRecord] = {}
@@ -418,6 +478,7 @@ class ECScheduler:
             return record
 
         new_keys: dict[str, ECItemKey] = {}
+        new_feature_ids: list[str] = []
         for index in range(record.processed_feature_count, num_features):
             feature = request.mm_features[index]
             identifier = feature.identifier
@@ -447,7 +508,11 @@ class ECScheduler:
 
             if not seen_in_request:
                 new_keys[identifier] = existing
+            new_feature_ids.append(identifier)
 
+        row_bytes = self._config.layout.width * int(
+            self._config.layout.dtype.itemsize
+        )
         for identifier, key in new_keys.items():
             entry = self._active_items.get(identifier)
             if entry is None:
@@ -455,10 +520,66 @@ class ECScheduler:
                 self._active_items[identifier] = entry
             entry.ref_count += 1
             record.item_keys[identifier] = key
+            if self._metrics is not None:
+                self._metrics.observe("ec_item_bytes", key.num_embeds * row_bytes)
+                self._metrics.observe("ec_item_chunks", len(key.chunk_ids))
 
+        record.feature_identifiers.extend(new_feature_ids)
         record.processed_feature_count = num_features
         self._req_records[req_id] = record
         return record
+
+    def _record_admission_hits(
+        self,
+        request: Request,
+        record: _RequestRecord,
+        num_computed_tokens: int,
+    ) -> None:
+        if not self._is_consumer or not request.mm_features:
+            return
+        num_features = len(request.mm_features)
+        if num_features <= record.admission_tracked_count:
+            return
+
+        new_indices_by_id: dict[str, list[int]] = {}
+        for index in range(record.admission_tracked_count, num_features):
+            identifier = request.mm_features[index].identifier
+            new_indices_by_id.setdefault(identifier, []).append(index)
+
+        has_query = self._encoder_cache_query is not None
+        if has_query:
+            record.hbm_query_available = True
+
+        for identifier, indices in new_indices_by_id.items():
+            if identifier in record.accounted_admission_ids:
+                continue
+            uncovered = [
+                idx
+                for idx in indices
+                if (
+                    request.mm_features[idx].mm_position.offset
+                    + request.mm_features[idx].mm_position.length
+                    > num_computed_tokens
+                )
+            ]
+            if not uncovered:
+                record.kv_prefix_covered_ids.add(identifier)
+                record.accounted_admission_ids.add(identifier)
+                if self._metrics is not None:
+                    self._metrics.inc("ec_kv_prefix_hit_items_total")
+                    self._metrics.inc("ec_lookup_items_total")
+                continue
+
+            if has_query and any(
+                self._is_locally_cached(request, idx) for idx in uncovered
+            ):
+                record.hbm_hit_ids.add(identifier)
+                record.accounted_admission_ids.add(identifier)
+                if self._metrics is not None:
+                    self._metrics.inc("ec_hbm_hit_items_total")
+                    self._metrics.inc("ec_lookup_items_total")
+
+        record.admission_tracked_count = num_features
 
     def _mark_unavailable(self, req_id: str) -> None:
         self._pending_unavailable.add(req_id)
@@ -470,12 +591,21 @@ class ECScheduler:
             return
         try:
             self._register_request(request)
-        except EncoderCacheLayoutError:
-            logger.exception(
-                "Invalid encoder cache layout for request %r; "
-                "marking unavailable.",
+        except EncoderCacheLayoutError as exc:
+            if self._metrics is not None:
+                self._metrics.inc("ec_layout_error_requests_total")
+            logger.error_limit(
+                "Invalid encoder cache layout: stage=on_new_request, "
+                "req=%r, error=%s; marking unavailable.",
                 req_id,
+                exc,
             )
+            if logger.isEnabledFor(logging.DEBUG):
+                logger.debug(
+                    "Layout error traceback for request %r",
+                    req_id,
+                    exc_info=exc,
+                )
             self._mark_unavailable(req_id)
 
     def ensure_cache_available(
@@ -486,22 +616,35 @@ class ECScheduler:
             return False
         try:
             record = self._register_request(request)
-        except EncoderCacheLayoutError:
-            logger.exception(
-                "Invalid encoder cache layout for request %r; "
-                "marking unavailable.",
+        except EncoderCacheLayoutError as exc:
+            if self._metrics is not None:
+                self._metrics.inc("ec_layout_error_requests_total")
+            logger.error_limit(
+                "Invalid encoder cache layout: stage=ensure_cache_available, "
+                "req=%r, error=%s; marking unavailable.",
                 req_id,
+                exc,
             )
+            if logger.isEnabledFor(logging.DEBUG):
+                logger.debug(
+                    "Layout error traceback for request %r",
+                    req_id,
+                    exc_info=exc,
+                )
             self._mark_unavailable(req_id)
             return False
         if self._epd is None:
+            self._record_admission_hits(request, record, num_computed_tokens)
             return True
-        return self._epd.ensure_available(
+        ready = self._epd.ensure_available(
             request,
             num_computed_tokens,
             record.item_keys,
             lambda idx: self._is_locally_cached(request, idx),
         )
+        if ready:
+            self._record_admission_hits(request, record, num_computed_tokens)
+        return ready
 
     def requires_encoder_cache_readmission(
         self, request: Request, input_id: int
@@ -525,7 +668,18 @@ class ECScheduler:
         if self._epd is not None:
             hit = self._epd.has_cache_item(identifier, entry.key)
         else:
-            hit = self._store.has_item(entry.key)
+            try:
+                hit = self._store.has_item(entry.key)
+            except Exception:
+                if self._metrics is not None:
+                    self._metrics.inc("ec_lookup_errors_total")
+                raise
+        if self._metrics is not None:
+            self._metrics.inc("ec_lookup_items_total")
+            if hit:
+                self._metrics.inc("ec_ucm_hit_items_total")
+            else:
+                self._metrics.inc("ec_miss_items_total")
         if hit:
             self._step_verified_hits.add(identifier)
         return hit
@@ -565,6 +719,19 @@ class ECScheduler:
             ) is not None:
                 needed_identifiers.update(record.item_keys)
 
+        scheduled_encoder_inputs = (
+            getattr(scheduler_output, "scheduled_encoder_inputs", None) or {}
+        )
+        for req_id, input_indices in scheduled_encoder_inputs.items():
+            record = self._req_records.get(req_id)
+            if record is None:
+                continue
+            for idx in input_indices:
+                if 0 <= idx < len(record.feature_identifiers):
+                    record.computed_identifiers.add(
+                        record.feature_identifiers[idx]
+                    )
+
         freed_identifiers = set(scheduler_output.free_encoder_mm_hashes)
         loads = {
             identifier: spec
@@ -595,12 +762,12 @@ class ECScheduler:
         if not isinstance(worker_meta, UCMECWorkerMetadata):
             return
         if worker_meta.failed_load_ids:
-            logger.warning(
+            logger.warning_limit(
                 "Worker reported EC load failures: %s",
                 sorted(worker_meta.failed_load_ids),
             )
         if worker_meta.failed_save_ids:
-            logger.warning(
+            logger.warning_limit(
                 "Worker reported EC save failures: %s",
                 sorted(worker_meta.failed_save_ids),
             )
@@ -632,18 +799,29 @@ class ECScheduler:
         if record is None:
             return False, transfer_params
 
-        if self._is_consumer:
-            message = (
-                "EC request external load selections: req=%s, mm_items=%d, "
-                "selected_total=%d"
-                if self._config.enable_epd_disaggregate
-                else "EC request cache hits: req=%s, mm_items=%d, hits_total=%d"
-            )
+        if self._is_consumer and record.item_keys:
+            total_items = len(record.item_keys)
+            kv_prefix_hits = len(record.kv_prefix_covered_ids)
+            ucm_hits = len(record.hit_identifiers)
+            computed_val = len(record.computed_identifiers)
+            if record.hbm_query_available:
+                hbm_hits_val = len(
+                    record.hbm_hit_ids
+                    - record.hit_identifiers
+                    - record.kv_prefix_covered_ids
+                )
+                hbm_hits_str = str(hbm_hits_val)
+            else:
+                hbm_hits_str = "n/a"
             logger.info(
-                message,
+                "EC request summary: req=%s, total_items=%d, "
+                "kv_prefix_hits=%d, hbm_hits=%s, ucm_hits=%d, computed=%d",
                 req_id,
-                len(record.item_keys),
-                len(record.hit_identifiers),
+                total_items,
+                kv_prefix_hits,
+                hbm_hits_str,
+                ucm_hits,
+                computed_val,
             )
 
         for identifier in record.item_keys:

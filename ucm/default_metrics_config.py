@@ -639,6 +639,119 @@ _COUNTER_METRICS = [
         "drampool_resource_log_read_errors_total",
         "Number of failures opening, reading, or parsing the DramPool resource log",
     ),
+    # -- Multimodal Encoder Cache (EC) connector observability ----------------
+    # Exported exclusively by UCMECPromMetrics to avoid duplicate registration
+    # when UCMConnector (KV) and UCMECConnector (EC) coexist in one process.
+    (
+        "ec_lookup_items_total",
+        "Total encoder-cache items evaluated by the UCM EC scheduler",
+        {"vllm_connector_enabled": False},
+    ),
+    (
+        "ec_kv_prefix_hit_items_total",
+        "Encoder-cache items skipped because KV prefix caching already covered their token range",
+        {"vllm_connector_enabled": False},
+    ),
+    (
+        "ec_hbm_hit_items_total",
+        "Encoder-cache items already resident in vLLM local HBM encoder cache",
+        {"vllm_connector_enabled": False},
+    ),
+    (
+        "ec_ucm_hit_items_total",
+        "Encoder-cache items hit in the external UCM store and scheduled for loading",
+        {"vllm_connector_enabled": False},
+    ),
+    (
+        "ec_miss_items_total",
+        "Encoder-cache items missing from both local HBM and external UCM store",
+        {"vllm_connector_enabled": False},
+    ),
+    (
+        "ec_lookup_errors_total",
+        "Number of UCM EC scheduler store lookup or re-lookup errors",
+        {"vllm_connector_enabled": False},
+    ),
+    (
+        "ec_local_evict_relookups_total",
+        "Number of on-demand store re-lookups after same-step local HBM EC eviction",
+        {"vllm_connector_enabled": False},
+    ),
+    (
+        "ec_epd_poll_rounds_total",
+        "Number of EPD consumer store lookup polling rounds issued while waiting for visibility",
+        {"vllm_connector_enabled": False},
+    ),
+    (
+        "ec_epd_fallback_items_total",
+        "Number of EPD encoder-cache items that fell back to local encoder computation",
+        {"vllm_connector_enabled": False},
+    ),
+    (
+        "ec_epd_timeout_requests_total",
+        "Number of metadata-only EPD requests failed due to encoder-cache visibility timeout",
+        {"vllm_connector_enabled": False},
+    ),
+    (
+        "ec_layout_error_requests_total",
+        "Number of requests rejected individually due to encoder-cache layout conflicts",
+        {"vllm_connector_enabled": False},
+    ),
+    (
+        "ec_load_items_total",
+        "Number of encoder-cache items successfully loaded into worker HBM",
+        {"vllm_connector_enabled": False},
+    ),
+    (
+        "ec_load_chunks_total",
+        "Number of fixed-size chunks successfully loaded by the UCM EC worker",
+        {"vllm_connector_enabled": False},
+    ),
+    (
+        "ec_load_bytes_total",
+        "Effective tensor payload bytes successfully loaded by the UCM EC worker",
+        {"vllm_connector_enabled": False},
+    ),
+    (
+        "ec_load_submit_errors_total",
+        "Number of UCM EC worker load_data submission failures",
+        {"vllm_connector_enabled": False},
+    ),
+    (
+        "ec_load_wait_errors_total",
+        "Number of UCM EC worker load wait failures",
+        {"vllm_connector_enabled": False},
+    ),
+    (
+        "ec_save_items_total",
+        "Number of encoder-cache items successfully saved by the UCM EC worker",
+        {"vllm_connector_enabled": False},
+    ),
+    (
+        "ec_save_chunks_total",
+        "Number of fixed-size chunks successfully saved by the UCM EC worker",
+        {"vllm_connector_enabled": False},
+    ),
+    (
+        "ec_save_bytes_total",
+        "Effective tensor payload bytes successfully saved by the UCM EC worker",
+        {"vllm_connector_enabled": False},
+    ),
+    (
+        "ec_save_submit_errors_total",
+        "Number of UCM EC worker dump_data submission failures",
+        {"vllm_connector_enabled": False},
+    ),
+    (
+        "ec_save_wait_errors_total",
+        "Number of UCM EC worker save wait or poll failures",
+        {"vllm_connector_enabled": False},
+    ),
+    (
+        "ec_save_dedup_skipped_total",
+        "Number of duplicate encoder-cache saves skipped on the worker",
+        {"vllm_connector_enabled": False},
+    ),
 ]
 _GAUGE_METRICS = [
     (
@@ -830,6 +943,15 @@ _GAUGE_METRICS = [
         "Configured completionQueue depth (records)",
         {"multiprocess_mode": "livemostrecent"},
     ),
+    # -- Multimodal Encoder Cache (EC) connector observability ----------------
+    (
+        "ec_inflight_saves",
+        "Peak number of in-flight asynchronous EC save tasks observed in a worker step",
+        {
+            "multiprocess_mode": "livemostrecent",
+            "vllm_connector_enabled": False,
+        },
+    ),
 ]
 _CONNECTOR_INTERFACE_METHODS = [
     "get_block_size",
@@ -865,6 +987,13 @@ _DURATION_MS_BUCKETS = [
 _BANDWIDTH_GBPS_BUCKETS = [
     0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000,
 ]
+# Bucket layouts for multimodal EC item payload bytes (64 KiB .. 128 MiB) and
+# chunk counts per item.
+_EC_ITEM_BYTES_BUCKETS = [
+    65536, 262144, 524288, 1048576, 2097152, 4194304,
+    8388608, 16777216, 33554432, 67108864, 134217728,
+]
+_EC_ITEM_CHUNKS_BUCKETS = [1, 2, 4, 8, 16, 32, 64, 128, 256]
 _HISTOGRAM_METRICS = [
     ("asu_lookup_duration_ms", "AsuStore lookup call duration including key conversion, query wait and result processing (ms)", [0.01, 0.05, 0.1, 0.5, 1, 5, 10, 50, 100, 500, 1000, 5000, 10000, 30000, 60000]),
     ("asu_load_submit_duration_ms", "AsuStore Load submission duration including buffer conversion and failed submissions (ms)", [0.01, 0.05, 0.1, 0.5, 1, 5, 10, 50, 100, 500, 1000, 5000, 10000, 30000, 60000]),
@@ -1455,6 +1584,43 @@ _HISTOGRAM_METRICS = [
         "drampool_lookup_batch_total_duration_ms",
         "End-to-end LOOKUP batch duration across the full server-side request lifecycle: from requestQueue push to response-transfer terminal state, or the record leaving the Poller on a permanent response failure (ms)",
         [0.1, 0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000],
+    ),
+    # -- Multimodal Encoder Cache (EC) connector observability ----------------
+    (
+        "ec_lookup_duration_ms",
+        "UCM EC scheduler store lookup wall-clock duration (ms)",
+        _DURATION_MS_BUCKETS,
+        {"vllm_connector_enabled": False},
+    ),
+    (
+        "ec_epd_wait_duration_ms",
+        "EPD consumer per-request wait duration from first store miss until ready, fallback, or timeout (ms)",
+        _DURATION_MS_BUCKETS,
+        {"vllm_connector_enabled": False},
+    ),
+    (
+        "ec_item_bytes",
+        "Effective tensor payload byte size distribution per registered encoder-cache item",
+        _EC_ITEM_BYTES_BUCKETS,
+        {"vllm_connector_enabled": False},
+    ),
+    (
+        "ec_item_chunks",
+        "Fixed-size chunk count distribution per registered encoder-cache item",
+        _EC_ITEM_CHUNKS_BUCKETS,
+        {"vllm_connector_enabled": False},
+    ),
+    (
+        "ec_load_duration_ms",
+        "UCM EC worker per-step start_load_caches end-to-end duration (ms)",
+        _DURATION_MS_BUCKETS,
+        {"vllm_connector_enabled": False},
+    ),
+    (
+        "ec_save_duration_ms",
+        "UCM EC worker per-item save duration from submit_save to wait/poll completion (ms)",
+        _DURATION_MS_BUCKETS,
+        {"vllm_connector_enabled": False},
     ),
 ]
 

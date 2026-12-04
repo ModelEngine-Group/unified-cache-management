@@ -38,6 +38,7 @@ from vllm.distributed.parallel_state import (
     get_pcp_group,
     get_pp_group,
     get_tensor_model_parallel_rank,
+    get_world_group,
 )
 
 from ucm.integration.vllm.ec.common import (
@@ -55,6 +56,16 @@ from ucm.integration.vllm.ec.common import (
     resolve_encoder_cache_layout,
     resolve_encoder_cache_width,
 )
+from ucm.integration.vllm.ec.metrics import (
+    EC_METRIC_NAMES,
+    UCM_EC_HAS_PROM_METRICS,
+    ECMetricsRecorder,
+    UCMECConnectorStats,
+    UCMECPromMetrics,
+    build_ec_prom_metrics,
+    get_ec_metric_definitions,
+    has_ucm_kv_connector,
+)
 from ucm.integration.vllm.ec.scheduler import ECScheduler
 from ucm.integration.vllm.ec.store_adapter import (
     UCMStoreV1Adapter,
@@ -62,9 +73,25 @@ from ucm.integration.vllm.ec.store_adapter import (
 )
 from ucm.integration.vllm.ec.worker import ECWorker
 from ucm.logger import init_logger
+from ucm.metrics_config import (
+    MULTIPROC_CONSUMER,
+    VLLM_CONNECTOR_CONSUMER,
+    MetricDefinition,
+    consumer_enabled,
+    load_launch_metrics_config,
+    setup_ucm_metrics,
+)
+from ucm.metrics_dispatcher import MetricsDispatcher, get_metrics_dispatcher
+from ucm.observability import PrometheusStatsLogger
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.distributed.ec_transfer.ec_connector.metrics import (
+        ECConnectorPromMetrics,
+        ECConnectorStats,
+        PromMetric,
+        PromMetricT,
+    )
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.outputs import ECConnectorOutput
     from vllm.v1.request import Request
@@ -80,6 +107,15 @@ def _is_ec_save_rank() -> bool:
     )
 
 
+def _resolve_worker_rank(role: ECConnectorRole) -> str:
+    if role == ECConnectorRole.SCHEDULER:
+        return "scheduler"
+    try:
+        return str(get_world_group().rank)
+    except Exception:
+        return str(get_tensor_model_parallel_rank())
+
+
 class UCMECConnector(ECConnectorBase):
     """Thin role-routed ECConnectorBase facade for UCM encoder caching."""
 
@@ -93,7 +129,11 @@ class UCMECConnector(ECConnectorBase):
             vllm_config, is_producer=self.is_producer
         )
         self.layout = self.config.layout
-        self._store = UCMStoreV1Adapter(self.config, vllm_config, role)
+        self._worker_rank = _resolve_worker_rank(role)
+        self._setup_ec_metrics(vllm_config, role)
+        self._store = UCMStoreV1Adapter(
+            self.config, vllm_config, role, metrics=self._metrics
+        )
         self._scheduler: ECScheduler | None = None
         self._worker: ECWorker | None = None
 
@@ -105,6 +145,7 @@ class UCMECConnector(ECConnectorBase):
                 self._store,
                 is_producer=self.is_producer,
                 is_consumer=self.is_consumer,
+                metrics=self._metrics,
             )
         elif role == ECConnectorRole.WORKER:
             save_rank = _is_ec_save_rank()
@@ -114,6 +155,7 @@ class UCMECConnector(ECConnectorBase):
                 is_producer=self.is_producer,
                 is_consumer=self.is_consumer,
                 is_save_rank=save_rank,
+                metrics=self._metrics,
             )
         else:
             raise ValueError(f"Unknown ECConnectorRole: {role!r}")
@@ -121,7 +163,7 @@ class UCMECConnector(ECConnectorBase):
         logger.info(
             "Initialized UCMECConnector: role=%s, producer=%s, consumer=%s, "
             "epd=%s, width=%d, dtype=%s, rows_per_chunk=%d, chunk_bytes=%d, "
-            "save_rank=%s",
+            "save_rank=%s, metrics=%s, store_metrics_owner=%s",
             role.name,
             self.is_producer,
             self.is_consumer,
@@ -131,7 +173,74 @@ class UCMECConnector(ECConnectorBase):
             self.layout.rows_per_chunk,
             self.layout.chunk_bytes,
             save_rank,
+            self._metrics.enabled,
+            "ec" if self._include_store_metrics else "kv",
         )
+
+    def _setup_ec_metrics(
+        self, vllm_config: VllmConfig, role: ECConnectorRole
+    ) -> None:
+        self._vllm_metrics_enabled = False
+        self._include_store_metrics = not has_ucm_kv_connector(vllm_config)
+        self._store_metric_definitions: list[MetricDefinition] = []
+        self._metrics_dispatcher: MetricsDispatcher | None = None
+        self._stats_logger: PrometheusStatsLogger | None = None
+
+        launch_cfg = self.config.metrics_launch_config
+        self._metrics_config = load_launch_metrics_config(launch_cfg)
+        vllm_on = bool(self._metrics_config) and consumer_enabled(
+            self._metrics_config, VLLM_CONNECTOR_CONSUMER
+        )
+        multiproc_on = bool(self._metrics_config) and consumer_enabled(
+            self._metrics_config, MULTIPROC_CONSUMER
+        )
+        ec_defs = get_ec_metric_definitions(
+            self._metrics_config,
+            include_store_metrics=self._include_store_metrics,
+        )
+        self._metrics = ECMetricsRecorder(
+            rank=self._worker_rank,
+            enabled=bool(ec_defs) and (vllm_on or multiproc_on),
+            buffer_local=vllm_on,
+            mirror_to_ucmmetrics=multiproc_on,
+        )
+        self._vllm_metrics_enabled = bool(ec_defs) and vllm_on
+
+        if not (vllm_on or multiproc_on):
+            return
+
+        if self._include_store_metrics:
+            self._store_metric_definitions = [
+                d for d in ec_defs if d.name not in EC_METRIC_NAMES
+            ]
+            setup_ucm_metrics(self._metrics_config)
+            self._metrics_dispatcher = get_metrics_dispatcher(
+                self._metrics_config
+            )
+        elif multiproc_on:
+            # UCM KV connector owns the process-wide PrometheusStatsLogger
+            # lifecycle when coexisting; EC only ensures its stats exist in
+            # ucmmetrics and mirrors updates into it.
+            setup_ucm_metrics(self._metrics_config)
+            return
+
+        if multiproc_on:
+            engine_id = str(
+                getattr(vllm_config.ec_transfer_config, "engine_id", "ec")
+            )
+            worker_id = (
+                f"{engine_id}_{self._worker_rank}"
+                if role == ECConnectorRole.WORKER
+                else engine_id
+            )
+            served_model = getattr(
+                vllm_config.model_config,
+                "served_model_name",
+                getattr(vllm_config.model_config, "model", "unknown"),
+            )
+            self._stats_logger = PrometheusStatsLogger(
+                served_model, worker_id, self._metrics_config
+            )
 
     def _require_metadata(self) -> UCMECConnectorMetadata:
         metadata = self._get_connector_metadata()
@@ -254,6 +363,67 @@ class UCMECConnector(ECConnectorBase):
         return self._worker.build_connector_worker_meta()
 
     # ==============================
+    # Metrics & observability
+    # ==============================
+
+    def get_ec_connector_stats(self) -> ECConnectorStats | None:
+        if not self._vllm_metrics_enabled:
+            return None
+        stats = self._metrics.snapshot_and_reset()
+        if (
+            self._include_store_metrics
+            and self._metrics_dispatcher is not None
+            and self._store_metric_definitions
+        ):
+            self._metrics_dispatcher.drain_to_consumers()
+            counter_stats, gauge_stats, histogram_stats = (
+                self._metrics_dispatcher.get_stats_and_clear(
+                    VLLM_CONNECTOR_CONSUMER
+                )
+            )
+            store_stats = UCMECConnectorStats.from_ucm_snapshot(
+                counter_stats,
+                gauge_stats,
+                histogram_stats,
+                worker_rank=self._worker_rank,
+                metric_definitions=self._store_metric_definitions,
+            )
+            if not store_stats.is_empty():
+                stats = (
+                    store_stats
+                    if stats is None
+                    else stats.aggregate(store_stats)
+                )
+        if stats is None or stats.is_empty():
+            return None
+        return stats
+
+    @classmethod
+    def build_ec_connector_stats(
+        cls, data: dict[str, Any] | None = None
+    ) -> ECConnectorStats | None:
+        return (
+            UCMECConnectorStats(data=data)
+            if data is not None
+            else UCMECConnectorStats()
+        )
+
+    @classmethod
+    def build_prom_metrics(
+        cls,
+        vllm_config: VllmConfig,
+        metric_types: dict[type[PromMetric], type[PromMetricT]],
+        labelnames: list[str],
+        per_engine_labelvalues: dict[int, list[object]],
+    ) -> ECConnectorPromMetrics | None:
+        return build_ec_prom_metrics(
+            vllm_config,
+            metric_types,
+            labelnames,
+            per_engine_labelvalues,
+        )
+
+    # ==============================
     # Shared lifecycle
     # ==============================
 
@@ -268,23 +438,35 @@ class UCMECConnector(ECConnectorBase):
             self._scheduler.shutdown()
         if self._worker is not None:
             self._worker.shutdown()
+        stats_logger = getattr(self, "_stats_logger", None)
+        if stats_logger is not None:
+            stats_logger.shutdown()
+            self._stats_logger = None
         self.clear_connector_metadata()
 
 
 __all__ = [
+    "EC_METRIC_NAMES",
     "ECItemKey",
     "ECLoadSpec",
+    "ECMetricsRecorder",
     "EncoderCacheLayout",
     "EncoderCacheLayoutError",
     "PendingSaveHandle",
     "UCMECConfig",
     "UCMECConnector",
     "UCMECConnectorMetadata",
+    "UCMECConnectorStats",
+    "UCMECPromMetrics",
     "UCMECWorkerMetadata",
     "UCMEncoderCacheError",
     "UCMStoreV1Adapter",
+    "UCM_EC_HAS_PROM_METRICS",
     "build_ec_hash_meta",
+    "build_ec_prom_metrics",
     "create_ucm_ec_store",
+    "get_ec_metric_definitions",
+    "has_ucm_kv_connector",
     "make_chunk_ids",
     "resolve_encoder_cache_layout",
     "resolve_encoder_cache_width",

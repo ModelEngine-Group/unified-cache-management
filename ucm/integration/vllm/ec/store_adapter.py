@@ -26,6 +26,7 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
@@ -67,6 +68,8 @@ from ucm.store.ucmstore_v1 import Task, UcmKVStoreBaseV1
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+
+    from ucm.integration.vllm.ec.metrics import ECMetricsRecorder
 
 logger = init_logger(__name__)
 
@@ -175,10 +178,12 @@ class UCMStoreV1Adapter:
         store: UcmKVStoreBaseV1 | None = None,
         device: torch.device | None = None,
         transfer_device: Any | None = None,
+        metrics: ECMetricsRecorder | None = None,
     ) -> None:
         self._config = config
         self._layout = config.layout
         self._hasher = RequestHasher(meta=config.hash_meta)
+        self._metrics = metrics
 
         if role == ECConnectorRole.SCHEDULER:
             self._device_id = -1
@@ -240,8 +245,16 @@ class UCMStoreV1Adapter:
 
     def has_item(self, key: ECItemKey) -> bool:
         assert self._store is not None
-        last = self._store.lookup_on_prefix(list(key.chunk_ids))
-        return last == len(key.chunk_ids) - 1
+        start = time.perf_counter()
+        try:
+            last = self._store.lookup_on_prefix(list(key.chunk_ids))
+            return last == len(key.chunk_ids) - 1
+        finally:
+            if self._metrics is not None:
+                self._metrics.observe(
+                    "ec_lookup_duration_ms",
+                    (time.perf_counter() - start) * 1e3,
+                )
 
     def lookup_items(self, keys: Sequence[ECItemKey]) -> list[bool]:
         if not keys:
@@ -250,7 +263,15 @@ class UCMStoreV1Adapter:
         flat_ids: list[bytes] = []
         for key in keys:
             flat_ids.extend(key.chunk_ids)
-        chunk_hits = self._store.lookup(flat_ids)
+        start = time.perf_counter()
+        try:
+            chunk_hits = self._store.lookup(flat_ids)
+        finally:
+            if self._metrics is not None:
+                self._metrics.observe(
+                    "ec_lookup_duration_ms",
+                    (time.perf_counter() - start) * 1e3,
+                )
         results: list[bool] = []
         offset = 0
         for key in keys:
@@ -288,7 +309,7 @@ class UCMStoreV1Adapter:
             return 0
         event_handle = self._transfer_device.get_event_handle()
         if event_handle == 0:
-            logger.warning(
+            logger.warning_once(
                 "Failed to record EC load event; synchronizing before load."
             )
             self._transfer_device.synchronize()
@@ -324,7 +345,15 @@ class UCMStoreV1Adapter:
         *,
         failed_ids: set[str] | None = None,
     ) -> tuple[str, Exception] | None:
-        """Submit all non-resident loads, then drain every submitted task."""
+        """Submit all non-resident loads, then drain every submitted task.
+
+        Note: In vLLM's ``ActiveECConnector.maybe_get_output``, ``start_load_caches``
+        executes before the ``try/finally`` block that collects
+        ``get_ec_connector_stats()``. Therefore ``ec_load_submit_errors_total`` and
+        ``ec_load_wait_errors_total`` recorded before fail-fast raises are only
+        exported via ``multiproc`` mirroring (or once upstream moves
+        ``start_load_caches`` inside ``try/finally``).
+        """
         assert self._store is not None
         assert self._device is not None
         assert self._transfer_device is not None
@@ -373,6 +402,21 @@ class UCMStoreV1Adapter:
                         self._transfer_device.destroy_event_handle(event_handle)
                     if failed_ids is not None:
                         failed_ids.add(identifier)
+                    if self._metrics is not None:
+                        self._metrics.inc("ec_load_submit_errors_total")
+                    logger.error_limit(
+                        "Failed to submit EC load: stage=load_submit, "
+                        "identifier=%s, chunks=%d, error=%s",
+                        identifier,
+                        expected_chunks,
+                        exc,
+                    )
+                    if logger.isEnabledFor(logging.DEBUG):
+                        logger.debug(
+                            "EC load submit traceback for %s",
+                            identifier,
+                            exc_info=exc,
+                        )
                     raise UCMEncoderCacheError(
                         identifier, "Failed to load encoder cache item"
                     ) from exc
@@ -383,6 +427,8 @@ class UCMStoreV1Adapter:
             loaded_items = 0
             total_chunks = 0
             total_bytes = 0
+            total_payload_bytes = 0
+            itemsize = int(self._layout.dtype.itemsize)
             for identifier, spec, storage, task, event_handle in pending:
                 item_start = time.perf_counter()
                 try:
@@ -393,8 +439,10 @@ class UCMStoreV1Adapter:
                     loaded_items += 1
                     item_chunks = len(spec.chunk_ids)
                     item_bytes = item_chunks * self._layout.chunk_bytes
+                    payload_bytes = spec.num_embeds * width * itemsize
                     total_chunks += item_chunks
                     total_bytes += item_bytes
+                    total_payload_bytes += payload_bytes
                     logger.debug(
                         "EC load item %s: shape=[%d, %d], chunks=%d, bytes=%d, "
                         "wait_ms=%.2f",
@@ -410,7 +458,21 @@ class UCMStoreV1Adapter:
                     step_failed.add(identifier)
                     if failed_ids is not None:
                         failed_ids.add(identifier)
-                    logger.exception("Failed to load EC item %s", identifier)
+                    if self._metrics is not None:
+                        self._metrics.inc("ec_load_wait_errors_total")
+                    logger.error_limit(
+                        "Failed to load EC item: stage=load_wait, "
+                        "identifier=%s, chunks=%d, error=%s",
+                        identifier,
+                        len(spec.chunk_ids),
+                        exc,
+                    )
+                    if logger.isEnabledFor(logging.DEBUG):
+                        logger.debug(
+                            "EC load wait traceback for %s",
+                            identifier,
+                            exc_info=exc,
+                        )
                     if wait_error is None:
                         wait_error = (identifier, exc)
                 finally:
@@ -418,6 +480,17 @@ class UCMStoreV1Adapter:
                         self._transfer_device.destroy_event_handle(event_handle)
 
             if pending:
+                wait_ms = (time.perf_counter() - wait_start) * 1e3
+                if self._metrics is not None:
+                    if loaded_items > 0:
+                        self._metrics.inc("ec_load_items_total", loaded_items)
+                        self._metrics.inc("ec_load_chunks_total", total_chunks)
+                        self._metrics.inc(
+                            "ec_load_bytes_total", total_payload_bytes
+                        )
+                    self._metrics.observe(
+                        "ec_load_duration_ms", submit_ms + wait_ms
+                    )
                 logger.debug(
                     "EC loads: submitted=%d, loaded=%d, failed=%d, skipped=%d, "
                     "chunks=%d, bytes=%d, submit_ms=%.2f, wait_ms=%.2f",
@@ -428,7 +501,7 @@ class UCMStoreV1Adapter:
                     total_chunks,
                     total_bytes,
                     submit_ms,
-                    (time.perf_counter() - wait_start) * 1e3,
+                    wait_ms,
                 )
 
         return wait_error
@@ -481,6 +554,7 @@ class UCMStoreV1Adapter:
                 src_addrs,
                 prerequisite_handle=event_handle,
             )
+            payload_bytes = num_embeds * width * int(tensor.dtype.itemsize)
             logger.debug(
                 "EC dump item %s: shape=[%d, %d], chunks=%d, tail_rows=%d, "
                 "bytes=%d, submit_ms=%.2f",
@@ -497,12 +571,41 @@ class UCMStoreV1Adapter:
                 task=task,
                 pinned_tensors=pinned,
                 event_handle=event_handle,
+                num_chunks=len(chunk_ids),
+                payload_bytes=payload_bytes,
+                submitted_at=save_start,
             )
-        except Exception:
+        except Exception as exc:
             if event_handle:
                 self._transfer_device.destroy_event_handle(event_handle)
-            logger.exception("Failed to dump EC item %s", identifier)
+            if self._metrics is not None:
+                self._metrics.inc("ec_save_submit_errors_total")
+            logger.error_limit(
+                "Failed to dump EC item: stage=save_submit, identifier=%s, "
+                "chunks=%d, error=%s",
+                identifier,
+                len(chunk_ids),
+                exc,
+            )
+            if logger.isEnabledFor(logging.DEBUG):
+                logger.debug(
+                    "EC save submit traceback for %s", identifier, exc_info=exc
+                )
             return None
+
+    def _record_save_completed(self, handle: PendingSaveHandle) -> None:
+        if self._metrics is None:
+            return
+        self._metrics.inc("ec_save_items_total")
+        if handle.num_chunks > 0:
+            self._metrics.inc("ec_save_chunks_total", handle.num_chunks)
+        if handle.payload_bytes > 0:
+            self._metrics.inc("ec_save_bytes_total", handle.payload_bytes)
+        if handle.submitted_at > 0.0:
+            self._metrics.observe(
+                "ec_save_duration_ms",
+                (time.perf_counter() - handle.submitted_at) * 1e3,
+            )
 
     def wait_saves(self, handles: Sequence[PendingSaveHandle]) -> set[str]:
         """Block until all submitted saves finish and release their events."""
@@ -515,9 +618,24 @@ class UCMStoreV1Adapter:
         for handle in handles:
             try:
                 self._store.wait(handle.task)
-            except Exception:
+                self._record_save_completed(handle)
+            except Exception as exc:
                 failed_ids.add(handle.identifier)
-                logger.exception("Failed to dump EC item %s", handle.identifier)
+                if self._metrics is not None:
+                    self._metrics.inc("ec_save_wait_errors_total")
+                logger.error_limit(
+                    "Failed to dump EC item: stage=save_wait, identifier=%s, "
+                    "chunks=%d, error=%s",
+                    handle.identifier,
+                    handle.num_chunks,
+                    exc,
+                )
+                if logger.isEnabledFor(logging.DEBUG):
+                    logger.debug(
+                        "EC save wait traceback for %s",
+                        handle.identifier,
+                        exc_info=exc,
+                    )
             finally:
                 if handle.event_handle:
                     self._transfer_device.destroy_event_handle(
@@ -539,18 +657,47 @@ class UCMStoreV1Adapter:
         for handle in handles:
             try:
                 done = self._store.check(handle.task)
-            except Exception:
+            except Exception as exc:
                 remaining.append(handle)
-                logger.exception("Failed to check EC dump %s", handle.identifier)
+                if self._metrics is not None:
+                    self._metrics.inc("ec_save_wait_errors_total")
+                logger.error_limit(
+                    "Failed to check EC dump: stage=save_poll, identifier=%s, "
+                    "chunks=%d, error=%s",
+                    handle.identifier,
+                    handle.num_chunks,
+                    exc,
+                )
+                if logger.isEnabledFor(logging.DEBUG):
+                    logger.debug(
+                        "EC save poll traceback for %s",
+                        handle.identifier,
+                        exc_info=exc,
+                    )
                 continue
             if not done:
                 remaining.append(handle)
                 continue
             try:
                 self._store.wait(handle.task)
-            except Exception:
+                self._record_save_completed(handle)
+            except Exception as exc:
                 failed_ids.add(handle.identifier)
-                logger.exception("Failed to dump EC item %s", handle.identifier)
+                if self._metrics is not None:
+                    self._metrics.inc("ec_save_wait_errors_total")
+                logger.error_limit(
+                    "Failed to dump EC item: stage=save_wait, identifier=%s, "
+                    "chunks=%d, error=%s",
+                    handle.identifier,
+                    handle.num_chunks,
+                    exc,
+                )
+                if logger.isEnabledFor(logging.DEBUG):
+                    logger.debug(
+                        "EC save wait traceback for %s",
+                        handle.identifier,
+                        exc_info=exc,
+                    )
             finally:
                 if handle.event_handle:
                     self._transfer_device.destroy_event_handle(
