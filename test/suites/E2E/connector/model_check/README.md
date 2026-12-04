@@ -36,20 +36,73 @@ connectors without circularly depending on UCM's internal layout logic.
    Direct MLA DCP cases check each Store key's writer against its Scheduler
    shard position and the writer's native DCP rank.
 
-## Examples (Ascend A2/A3 server)
+## Ascend Prefill profiles
 
-### 1. Provision official A2/A3 ModelScope quantized metadata (no weights)
+Set `UCM_MODEL_CHECK_PLATFORM=ascend` and select an
+`UCM_MODEL_CHECK_ASCEND_PROFILE`. The `a3` (default) and `950dt` profiles
+take one Prefill DP replica from the basic model tutorials in
+`vllm-ascend/docs/source/tutorials/models/`. They use the KV Cache Pool recipes,
+with ordinary PD Prefill for Qwen3.8-27B. All cases use DCP1. The GLM-5.3 A3
+1M-context deployment with DCP16 is a separate recipe.
+
+| Model | A3 TP × PP × PCP | 950DT TP × PP × PCP |
+| --- | --- | --- |
+| GLM-5.3 | 1 × 2 × 16 | 1 × 2 × 8 |
+| GLM-5.3-Flash | 1 × 1 × 16 | 1 × 1 × 8 |
+| MiniMax-M3 | 4 × 4 × 1 | 4 × 1 × 1 |
+| DeepSeek-V4-Flash | 1 × 1 × 8 | 1 × 1 × 4 |
+| DeepSeek-V4.1-Flash | 1 × 1 × 4 | 1 × 1 × 1 |
+| Kimi-K3 | 16 × 4 × 1 | 8 × 4 × 1 |
+| Qwen3.8-27B | 2 × 1 × 1 | 1 × 1 × 1 |
+| Qwen3.8-Flash-Next | 2 × 2 × 1 | 2 × 1 × 1 |
+
+The profiles preserve Prefill `kv_producer`, stage partitions, KV dtype and
+speculative model configuration where specified, including ReplaySSM on 950DT
+GLM-5.3-Flash. The A3 MiniMax-M3 case checks that Connector v1 rejects PP4
+whole-block IO. Report that as a startup rejection. The runner uses local Gloo
+ranks, CPU tensors, a mock P/D handshake connector and UCM's mock byte store.
+It checks one Prefill replica's native layout and external-cache roundtrip.
+It leaves Decode, multi-host communication, NPU forward execution, and
+AscendStoreConnector-specific behavior outside this run.
+
+The runner applies Ascend platform and worker patches, plus the default UCM
+patches. Rank 0 logs the alignment hook and its resolved KV and Mamba block
+sizes before spec collection. When aligned splitting is active, it logs the
+actual scheduler method's file, KV role and UCM patch marker. The cold oracle
+accepts scheduler-inserted Mamba/KDA stops and still requires the shared-prefix
+checkpoint used for the byte-for-byte reload. The input block size follows
+the recipe when explicit.
+
+The `smoke` profile uses the reduced parallel matrix and defaults to the A2
+runtime. It includes TP2 MLA cases, which do not require a production-size TP
+group for replicated MLA KV. The `a3` and `950dt` profiles default to A3 and A5
+respectively. `UCM_MODEL_CHECK_ASCEND_SOC` selects the simulated runtime SoC
+and must match the installed Ascend software stack and `TRITON_ASCEND_ARCH`.
+Check the rank count before launch. Kimi-K3 A3 uses 64 local processes.
+
+### 1. Provision metadata (no weights)
 
 ```bash
+export UCM_V2_MODEL_ROOT=/home/qyh/ucm-a2-quant-models
 python test/suites/E2E/connector/model_check/fetch_models.py \
-  --out /home/qyh/ucm-a2-quant-models
+  --out "$UCM_V2_MODEL_ROOT"
 ```
 
-This fetches only lightweight metadata (`config.json`, `quant_model_description.json`,
-tokenizer/processor configs, and custom `*.py` modeling files) for the official
-`Eco-Tech/*` A2/A3 checkpoints documented in `vllm-ascend/docs/source/tutorials/models/`,
-and writes `<out>/manifest.json`. `test_parallel_model_check.py` automatically adds
-`--quantization ascend` whenever `quant_model_description.json` is present.
+This fetches the existing A2/A3 metadata set and writes `<out>/manifest.json`.
+Use `--models` with the following extra aliases for each Prefill profile. Reuse
+the same output directory to add them to the existing manifest.
+
+```bash
+# Additional aliases for A3
+python test/suites/E2E/connector/model_check/fetch_models.py --out "$UCM_V2_MODEL_ROOT" \
+  --models deepseek-v4.1-flash-w4a8 minimax-m3-eagle3-gqa kimi-k3-dspark-mla
+
+# Aliases for 950DT
+python test/suites/E2E/connector/model_check/fetch_models.py --out "$UCM_V2_MODEL_ROOT" \
+  --models glm-5.3-950dt glm-5.3-flash-950dt minimax-m3-950dt minimax-m3-eagle3-gqa \
+  deepseek-v4-flash-950dt deepseek-v4.1-flash-950dt kimi-k3-950dt kimi-k3-dspark-950dt \
+  qwen3.8-27b-950dt qwen3.8-flash-next-950dt
+```
 
 ### 2. Run checks
 
@@ -57,31 +110,36 @@ and writes `<out>/manifest.json`. `test_parallel_model_check.py` automatically a
 export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
 export TRITON_ASCEND_ARCH=Ascend910B3
 
-# Single custom parallel check (v1, PP2 x TP2 x PCP2 x DCP2)
+# Single custom parallel check (v1, PP2 x TP2 x PCP2)
 python test/suites/E2E/connector/model_check/run.py \
   --connector v1 \
   --platform ascend-sim --ascend-soc A2 \
   --quantization ascend --kv-cache-dtype int8 --indexer-kv-dtype int8 \
   --trust-remote-code \
   --model /home/qyh/ucm-a2-quant-models/ascend/glm-5.3 \
-  --tp 2 --pp 2 --pcp 2 --dcp 2 \
-  --block-size 128 --cp-kv-cache-interleave-size 128 \
+  --tp 2 --pp 2 --pcp 2 \
+  --block-size 128 \
   --tokens 4096 --max-num-batched-tokens 2048
 
-# Run pytest parallel matrix (default: Connector v1, 28 roundtrip + 2 v1 reject,
-# covering layerwise, whole-block request-async with --load-delay-polls,
-# and MultiConnector [MockPDHandshakeConnector, UCMConnector] PP=1/PP=2).
-# Set ENABLE_UCM_PATCH=1 to also activate UCM runtime monkey-patches (e.g. the
-# MultiConnector PP handshake routing patch) when running directly from source.
-# Each roundtrip case uses --auto-align-chunks 4 so padded Mamba/KDA/FAWA block
-# sizes automatically size prompt length and per-step batch budget to 4 aligned
-# chunks (guaranteeing a real State checkpoint at 75%).
+# Run the Connector v1 reduced matrix on an A2 stack.
 export UCM_V2_MODEL_ROOT=/home/qyh/ucm-a2-quant-models
 export UCM_MODEL_CHECK_PLATFORM=ascend
 export UCM_MODEL_CHECK_CONNECTOR=v1
+export UCM_MODEL_CHECK_ASCEND_PROFILE=smoke
 python -m pytest -c test/pytest.ini --confcutdir=test/suites/E2E/connector -o addopts= -vs \
   test/suites/E2E/connector/test_parallel_model_check.py
 ```
+
+On the corresponding A3 or 950DT stack, select `a3` or `950dt`, set
+`TRITON_ASCEND_ARCH` for that stack, and add `-k test_ascend_prefill_model_check`
+to the pytest command. Each profile sizes its prompt and chunk budget from
+the runtime's cache alignment (`--auto-align-chunks 4`).
+
+The Ascend Connector v1 Kimi-K3 PCP2 smoke cases share the last replay
+boundary (`--prefix-at-replay-boundary`). A 3072-token prompt with a native
+384-token block shares 2688 tokens, which is the checkpoint retained by the
+scheduler's default sparse policy. Both cases keep the same cold-prefill
+budget and verify the loaded KV and state byte-for-byte.
 
 For an asynchronous v1 Dump path, add `--dump-delay-polls 64` to a GLM-5.3
 `run.py` command. The harness requires a pending Dump when it schedules a
@@ -98,6 +156,6 @@ overlapping prefill request executes, and simulates MRV2's align-mode Mamba
 state pre-copy (`checkpoint -> running`) on the promotion step before running
 the byte-for-byte oracle.
 
-To enable UCM runtime monkey-patches on demand when running from a source
-checkout without `ucm_patch.pth`, pass `--enable-ucm-patch` to `run.py` or set
-`ENABLE_UCM_PATCH=1` in the environment.
+For a run with UCM runtime patches disabled, pass `--no-enable-ucm-patch` to
+`run.py` or set `ENABLE_UCM_PATCH=0` in the environment. The command-line
+option takes precedence over the environment variable.

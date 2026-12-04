@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Provision offline metadata-only snapshots for Ascend A2/A3 ModelScope checkpoints.
+"""Provision offline metadata-only snapshots for Ascend ModelScope checkpoints.
 
 Downloads only lightweight metadata files (config.json, quant_model_description.json,
 tokenizer/processor configs, and custom modeling *.py files) -- never weight shards --
@@ -53,6 +53,58 @@ ASCEND_A2_MODELSCOPE_CATALOG: dict[str, dict[str, str]] = {
     "minimax-m3.1-flash": {
         "repo_id": "Eco-Tech/Minimax-M3.1-Flash-w8a8",
         "quant_note": "A2/A3 W8A8 (ModelSlim)",
+    },
+}
+
+ASCEND_MODELSCOPE_CATALOG = {
+    **ASCEND_A2_MODELSCOPE_CATALOG,
+    "deepseek-v4.1-flash-w4a8": {
+        "repo_id": "Eco-Tech/DeepSeek-V4.1-Flash-1017-w4a8",
+        "quant_note": "A3 Prefill W4A8 (ModelSlim)",
+    },
+    "minimax-m3-eagle3-gqa": {
+        "repo_id": "Inferact/MiniMax-M3-EAGLE3-GQA",
+        "quant_note": "MiniMax-M3 EAGLE3 draft",
+    },
+    "kimi-k3-dspark-mla": {
+        "repo_id": "Eco-Tech/Kimi-K3-DSpark-MLA-NPU",
+        "quant_note": "A3 Kimi-K3 DSpark draft",
+    },
+    "glm-5.3-950dt": {
+        "repo_id": "Eco-Tech/GLM-5.3-W8A8C8-mxfp8",
+        "quant_note": "950DT Prefill W8A8C8 MXFP8",
+    },
+    "glm-5.3-flash-950dt": {
+        "repo_id": "Eco-Tech/GLM-5.3-Flash-w8a8-mxfp8",
+        "quant_note": "950DT Prefill W8A8 MXFP8, FP8 KV",
+    },
+    "minimax-m3-950dt": {
+        "repo_id": "MiniMax/MiniMax-M3-MXFP8",
+        "quant_note": "950DT Prefill MXFP8, FP8 KV",
+    },
+    "deepseek-v4-flash-950dt": {
+        "repo_id": "deepseek-ai/DeepSeek-V4-Flash-0731",
+        "quant_note": "950DT Prefill, FP8 KV",
+    },
+    "deepseek-v4.1-flash-950dt": {
+        "repo_id": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+        "quant_note": "950DT Prefill, DeepSeek V4 FP8",
+    },
+    "kimi-k3-950dt": {
+        "repo_id": "Eco-Tech/Kimi-K3-w4a8-mxfp-QuaRot",
+        "quant_note": "950DT Prefill W4A8 MXFP QuaRot",
+    },
+    "kimi-k3-dspark-950dt": {
+        "repo_id": "Inferact/Kimi-K3-DSpark-Block5",
+        "quant_note": "950DT Kimi-K3 DSpark draft",
+    },
+    "qwen3.8-27b-950dt": {
+        "repo_id": "Eco-Tech/Qwen3.8-27B-w8a8c8-mxfp8",
+        "quant_note": "950DT Prefill W8A8C8 MXFP8",
+    },
+    "qwen3.8-flash-next-950dt": {
+        "repo_id": "Eco-Tech/Qwen3.8-Flash-Next-w4a8-mxfp",
+        "quant_note": "950DT Prefill W4A8 MXFP",
     },
 }
 
@@ -184,13 +236,6 @@ def fetch_one(
 
     if "config.json" not in files_sha256:
         raise RuntimeError(f"{repo_id} did not provide config.json in {target_dir}")
-    if "quant_model_description.json" not in files_sha256:
-        print(
-            f"[WARN] {model_id} ({repo_id}) has no quant_model_description.json; "
-            "test_parallel_model_check will not force --quantization ascend.",
-            flush=True,
-        )
-
     return {
         "path": str(target_dir.resolve()),
         "resolved_path": str(target_dir.resolve()),
@@ -212,9 +257,9 @@ def parse_args(argv: list[str] | None = None):
     parser.add_argument(
         "--models",
         nargs="+",
-        choices=sorted(ASCEND_A2_MODELSCOPE_CATALOG),
+        choices=sorted(ASCEND_MODELSCOPE_CATALOG),
         default=sorted(ASCEND_A2_MODELSCOPE_CATALOG),
-        help="subset of Ascend A2/A3 ModelScope quantized models to fetch",
+        help="metadata aliases to fetch (defaults to the A2/A3 smoke set)",
     )
     parser.add_argument("--revision", default="master", help="ModelScope revision")
     parser.add_argument(
@@ -238,7 +283,7 @@ def main(argv: list[str] | None = None) -> None:
 
     failures: list[tuple[str, str]] = []
     for model_id in args.models:
-        entry = ASCEND_A2_MODELSCOPE_CATALOG[model_id]
+        entry = ASCEND_MODELSCOPE_CATALOG[model_id]
         repo_id = entry["repo_id"]
         print(f"Fetching ascend/{model_id} <- {repo_id} ({entry['quant_note']})...", flush=True)
         try:

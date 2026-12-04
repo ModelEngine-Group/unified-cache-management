@@ -10,6 +10,7 @@ import os
 from contextlib import ExitStack
 from copy import deepcopy
 from datetime import timedelta
+from inspect import signature
 from pathlib import Path
 from unittest.mock import patch
 
@@ -17,6 +18,7 @@ from unittest.mock import patch
 def build_kv_transfer_config(args, store_root: Path):
     from vllm.config import KVTransferConfig
 
+    kv_role = getattr(args, "kv_role", "kv_both")
     if args.connector == "v1":
         module_path = "ucm.integration.vllm.ucm_connector"
         if args.ucm_config:
@@ -51,7 +53,7 @@ def build_kv_transfer_config(args, store_root: Path):
     ucm_child = dict(
         kv_connector="UCMConnector",
         kv_connector_module_path=module_path,
-        kv_role="kv_both",
+        kv_role=kv_role,
         kv_load_failure_policy="fail",
         kv_connector_extra_config=extra,
     )
@@ -62,7 +64,7 @@ def build_kv_transfer_config(args, store_root: Path):
     pd_child = dict(
         kv_connector="MockPDHandshakeConnector",
         kv_connector_module_path="mock_pd_connector",
-        kv_role="kv_both",
+        kv_role=kv_role,
         kv_load_failure_policy="fail",
         kv_connector_extra_config={},
     )
@@ -75,7 +77,7 @@ def build_kv_transfer_config(args, store_root: Path):
 
     return KVTransferConfig(
         kv_connector="MultiConnector",
-        kv_role="kv_both",
+        kv_role=kv_role,
         kv_load_failure_policy="fail",
         kv_connector_extra_config={"connectors": children},
     )
@@ -106,10 +108,14 @@ def make_engine(args, store_root: Path):
             or model_config.get("text_config", {}).get("max_position_embeddings")
             or 24576
         )
-        # Reserve enough max_model_len headroom for padded Mamba/KDA or FAWA
-        # alignments (e.g. 4 x 4096 = 16384 or 4 x 4224 = 16896) without
-        # exceeding the model's position limit.
-        max_model_len = min(int(model_max_pos), max(args.tokens + 16, 24576 + 16))
+        # Leave room for aligned chunks before the native planner resolves their size.
+        prompt_headroom = 24576
+        if args.platform in ("ascend-sim", "ascend") and (
+            "DeepseekV4ForCausalLM" in architectures
+        ):
+            # Ascend FAWA can resolve an 8192-token scheduler alignment.
+            prompt_headroom = max(prompt_headroom, args.auto_align_chunks * 8192)
+        max_model_len = min(int(model_max_pos), max(args.tokens, prompt_headroom) + 16)
     else:
         max_model_len = args.tokens + 16
     max_num_batched_tokens = min(args.max_num_batched_tokens, max_model_len)
@@ -140,6 +146,10 @@ def make_engine(args, store_root: Path):
         block_size=args.block_size,
         kv_transfer_config=build_kv_transfer_config(args, store_root),
     )
+    if getattr(args, "mamba_cache_mode", None) is not None:
+        engine_kwargs["mamba_cache_mode"] = args.mamba_cache_mode
+    if getattr(args, "use_replayssm", False):
+        engine_kwargs["use_replayssm"] = True
     if args.cp_kv_cache_interleave_size == "auto":
         if args.dcp > 1:
             # Probe the platform-resolved block_size without kv_transfer_config
@@ -283,6 +293,25 @@ def make_model(engine, *, allow_kpool_host_stub: bool = False):
         if engine.device_config.device_type == "npu":
             from vllm_ascend.distributed import parallel_state as ascend_ps
 
+            if any(name.startswith("Qwen4Exp") for name in architectures):
+                from vllm_ascend.models.qwen4_exp.ple_embedding import (
+                    AscendPLEHostEmbedding,
+                )
+
+                # CANN host allocations bypass the torch meta placement mode.
+                def meta_ple_weight(self, num_embeddings, embedding_dim, dtype):
+                    return torch.empty(
+                        (num_embeddings, embedding_dim), dtype=dtype, device="meta"
+                    )
+
+                model_patches.enter_context(
+                    patch.object(
+                        AscendPLEHostEmbedding,
+                        "allocate_embedding_weight",
+                        meta_ple_weight,
+                    )
+                )
+
             if ascend_ps._MC2 is not None:
                 # ModelSlim W8A8/W4A8 MoE reads get_mc2_group().device_group to
                 # query HCCL comm names and falls back on AttributeError. Host
@@ -422,6 +451,7 @@ def allocate(
     from vllm.distributed.kv_transfer.kv_connector.utils import (
         get_current_attn_backends,
     )
+    from vllm.platforms import current_platform
     from vllm.v1.attention.backends.utils import (
         get_supported_kv_cache_layouts,
         resolve_kv_cache_layout,
@@ -526,6 +556,19 @@ def allocate(
 
     register_all_kvcache_specs(engine)
     model = make_model(engine, allow_kpool_host_stub=(kv_device.type == "cpu"))
+    # The executor aligns cache geometry after loading the model and before
+    # collecting KV cache specs. The model-check constructs the model directly.
+    block_size_before_alignment = engine.cache_config.block_size
+    current_platform.update_block_size_for_backend(engine)
+    if rank == 0:
+        print(
+            f"[rank 0] KV cache alignment: "
+            f"{current_platform.update_block_size_for_backend.__code__.co_filename}, "
+            f"block_size={block_size_before_alignment} -> {engine.cache_config.block_size}, "
+            f"mamba_block_size={engine.cache_config.mamba_block_size}, "
+            f"mamba_cache_mode={engine.cache_config.mamba_cache_mode}",
+            flush=True,
+        )
     specs = model_runner.get_kv_cache_spec(engine)
     if not specs:
         raise ValueError(f"{type(model).__name__} registered no KV cache specs")
@@ -670,7 +713,18 @@ def allocate(
             apply_layerwise_kv_cache_plan,
         )
 
-        apply_layerwise_kv_cache_plan(physical, engine)
+        if "reuse_layout" in signature(apply_layerwise_kv_cache_plan).parameters:
+            from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
+                plan_layerwise_cache_reuse,
+            )
+
+            reuse_layout = plan_layerwise_cache_reuse(physical, engine)
+            if reuse_layout is not None:
+                physical = apply_layerwise_kv_cache_plan(
+                    physical, engine.kv_transfer_config, reuse_layout
+                )
+        else:
+            apply_layerwise_kv_cache_plan(physical, engine)
     attn_utils.add_kv_sharing_layers_to_kv_cache_groups(
         attn_utils.get_shared_kv_cache_layers(engine), physical.kv_cache_groups
     )
