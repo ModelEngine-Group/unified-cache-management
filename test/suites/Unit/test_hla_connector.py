@@ -123,6 +123,7 @@ def hla():
             "_extract_group_addrs",
         },
         "UCMHybridLinearAttentionConnector": {
+            "_supports_decode_offload",
             "_scope_blocks",
             "_scope_blocks_pcp",
             "_setup_cp_scoping",
@@ -283,6 +284,14 @@ def hla():
     namespace["UCMHybridLinearAttentionLayerWiseConnector"]._mark_load_failed = (
         namespace["UCMHybridLinearAttentionConnector"]._mark_load_failed
     )
+    namespace["UCMHybridLinearAttentionLayerWiseConnector"]._supports_decode_offload = (
+        classmethod(
+            namespace[
+                "UCMHybridLinearAttentionConnector"
+            ]._supports_decode_offload.__func__
+        )
+    )
+    namespace["UCMHybridLinearAttentionConnector"].use_decode_offload = False
     return SimpleNamespace(**namespace)
 
 
@@ -2622,3 +2631,221 @@ def test_cuda_blhnc_rejects_overlapping_group_ranges(cuda_blhnc_layout):
             tensor.ptr -= 1
     with pytest.raises(ValueError, match="Overlapping"):
         layout._build_layout(tensors)
+
+
+def test_hla_decode_offload_capability_and_incremental_group_hashes(hla):
+    assert hla.UCMHybridLinearAttentionConnector._supports_decode_offload() is True
+    assert (
+        hla.UCMHybridLinearAttentionLayerWiseConnector._supports_decode_offload()
+        is True
+    )
+    other = type("OtherHLAConnector", (hla.UCMHybridLinearAttentionConnector,), {})
+    assert other._supports_decode_offload() is False
+
+    hasher_type = runpy.run_path(str(ROOT / "ucm/integration/vllm/request_hasher.py"))[
+        "RequestHasher"
+    ]
+    hasher = hasher_type("test-model")
+    manager = hla.KVCacheGroupManager.__new__(hla.KVCacheGroupManager)
+    manager.request_hasher = hasher
+    fa_seed = hasher((b"UCM_GROUP_SEED", hasher.seed, 0))
+    state_seed = hasher((b"UCM_GROUP_SEED", hasher.seed, 1))
+    fa_group = hla.GroupInfo(
+        group_id=0,
+        block_size=4,
+        layer_names=("fa.0",),
+        seed=fa_seed,
+        block_hasher=hasher.make_request_block_hasher(4, fa_seed),
+    )
+    state_group = hla.GroupInfo(
+        group_id=1,
+        block_size=8,
+        layer_names=("mamba.0",),
+        seed=state_seed,
+        is_mamba_align=True,
+    )
+    manager.groups_by_id = [fa_group, state_group]
+    manager.full_attn_groups = [fa_group]
+    manager.state_groups = [state_group]
+    manager.lcm_block_size = 8
+
+    req = SimpleNamespace(all_token_ids=list(range(10)))
+    prefix = manager.compute_all_group_block_ids(req)
+    req.all_token_ids.extend(range(10, 18))
+    delta = manager.compute_all_group_block_ids(req, prefix)
+    full = manager.compute_all_group_block_ids(req)
+
+    assert [prefix[gid] + delta[gid] for gid in range(2)] == full
+    assert manager.compute_all_group_block_ids(req, full) == [[], []]
+
+
+@pytest.mark.parametrize("use_decode_offload", [True, False])
+def test_hla_decode_offload_dumps_full_attn_and_mamba_state_with_async_lag(
+    hla, state_connector, use_decode_offload
+):
+    state_connector.use_decode_offload = use_decode_offload
+    fa_group, state_group = state_connector.group_manager.groups_by_id
+    fa_group.group_id = 0
+    fa_group.block_size = 16
+    state_group.group_id = 1
+    state_group.block_size = 16
+    state_connector.group_manager.lcm_block_size = 16
+    state_connector.group_manager.full_attn_groups = [fa_group]
+    state_connector.group_manager.compute_all_group_block_ids = lambda req, prev=None: [
+        [
+            b"fa%d" % blk
+            for blk in range(len(prev[0]) if prev else 0, len(req.all_token_ids) // 16)
+        ],
+        [b""]
+        * max(
+            len(req.all_token_ids) // 16 - (len(prev[1]) if prev else 0),
+            0,
+        ),
+    ]
+    state_connector.group_manager.compute_mamba_align_state_hash = (
+        lambda group, seq_len, group_block_ids: b"st%d" % seq_len
+    )
+
+    request = SimpleNamespace(request_id="req", all_token_ids=list(range(24)))
+    req_meta = hla.HLARequestMeta(
+        ucm_block_ids=[b"fa0"],
+        num_token_ids=24,
+        token_processed=0,
+        request=request if use_decode_offload else None,
+        group_ucm_block_ids=[[b"fa0"], [b""]],
+        group_vllm_block_ids=[[], []],
+        group_next_dump_block=[0, 0],
+    )
+    state_connector.requests_meta = {"req": req_meta}
+
+    # Prefill 24 tokens (crosses 16): dumps fa0 only, no mamba state at 16.
+    prefill = state_connector.build_connector_meta(
+        SimpleNamespace(
+            scheduled_new_reqs=[
+                SimpleNamespace(req_id="req", block_ids=([10, 11], [0, 21]))
+            ],
+            scheduled_cached_reqs=[],
+            num_scheduled_tokens={"req": 24},
+            finished_req_ids=set(),
+            preempted_req_ids=set(),
+        )
+    ).request_meta["req"]
+    assert prefill.dump_block_ids == ([b"fa0"], [10])
+
+    # Async scheduling: steps 0..7 compute tokens 24..31 (landing on 32 at step 7),
+    # and token 31 becomes visible for hashing on step 8 while block 21 is intact.
+    dumps = []
+    for step in range(10):
+        # Step 8 allocates the next blocks; also exercise null-block append on step 9.
+        new_blocks = ([12], [22]) if step == 8 else (([], [0]) if step == 9 else None)
+        dispatch = state_connector.build_connector_meta(
+            SimpleNamespace(
+                scheduled_new_reqs=[],
+                scheduled_cached_reqs=SimpleNamespace(
+                    req_ids=["req"],
+                    new_block_ids=[new_blocks],
+                    resumed_from_preemption=[False],
+                ),
+                num_scheduled_tokens={"req": 1},
+                finished_req_ids=set(),
+                preempted_req_ids=set(),
+            )
+        ).request_meta["req"]
+        dumps.append((dispatch.dump_block_ids, dispatch.dump_group_ids))
+        request.all_token_ids.append(24 + step)
+
+    expected = [(([], []), [])] * 10
+    if use_decode_offload:
+        expected[8] = (([b"fa1", b"st32"], [11, 21]), [0, 1])
+    assert dumps == expected
+    # Trailing null block [0] added on step 9 is preserved (not swallowed by suffix dedup).
+    assert req_meta.group_vllm_block_ids[1] == [0, 21, 22, 0]
+
+
+def test_hla_decode_offload_skips_state_when_multi_token_step_crosses_boundary(
+    hla, state_connector
+):
+    state_connector.use_decode_offload = True
+    fa_group, state_group = state_connector.group_manager.groups_by_id
+    fa_group.group_id = 0
+    fa_group.block_size = 16
+    state_group.group_id = 1
+    state_group.block_size = 16
+    state_connector.group_manager.lcm_block_size = 16
+    state_connector.group_manager.full_attn_groups = [fa_group]
+    state_connector.group_manager.compute_all_group_block_ids = lambda req, prev=None: [
+        [
+            b"fa%d" % blk
+            for blk in range(len(prev[0]) if prev else 0, len(req.all_token_ids) // 16)
+        ],
+        [b""]
+        * max(
+            len(req.all_token_ids) // 16 - (len(prev[1]) if prev else 0),
+            0,
+        ),
+    ]
+    state_connector.group_manager.compute_mamba_align_state_hash = MagicMock(
+        return_value=b"st32"
+    )
+
+    request = SimpleNamespace(request_id="req", all_token_ids=list(range(34)))
+    req_meta = hla.HLARequestMeta(
+        ucm_block_ids=[b"fa0"],
+        num_token_ids=24,
+        token_processed=30,
+        request=request,
+        group_ucm_block_ids=[[b"fa0"], [b""]],
+        group_vllm_block_ids=[[10, 11], [0, 21]],
+        group_next_dump_block=[1, 0],
+    )
+    # A multi-token decode step (30 -> 34) crosses 32 without landing on it.
+    dispatch = state_connector._generate_hla_dispatch_meta(
+        req_meta, 4, ([12], [22]), need_load=False, request_id="req"
+    )
+    assert dispatch.dump_block_ids == ([b"fa1"], [11])
+    assert dispatch.dump_group_ids == [0]
+    state_connector.group_manager.compute_mamba_align_state_hash.assert_not_called()
+
+
+@pytest.mark.parametrize("use_decode_offload", [True, False])
+def test_hla_decode_offload_boundary_state_offloads_past_prompt(
+    hla, state_connector, use_decode_offload
+):
+    state_connector.use_decode_offload = use_decode_offload
+    fa_group, _ = state_connector.group_manager.groups_by_id
+    fa_group.group_id = 0
+    state_connector.group_manager.full_attn_groups = [fa_group]
+    state_connector.group_manager.compute_all_group_block_ids = lambda req, prev=None: (
+        [[b"fa2"], [b""]] if len(prev[0]) < 3 else [[], []]
+    )
+
+    request = SimpleNamespace(request_id="req", all_token_ids=list(range(12)))
+    req_meta = hla.HLARequestMeta(
+        ucm_block_ids=[b"fa0", b"fa1"],
+        num_token_ids=8,
+        token_processed=11,
+        request=request if use_decode_offload else None,
+        group_ucm_block_ids=[[b"fa0", b"fa1"], [b"", b""]],
+        group_vllm_block_ids=[[10, 11, 12], [20, 21, 22]],
+        group_next_dump_block=[2, 0],
+    )
+    state_connector.requests_meta = {"req": req_meta}
+
+    output = SimpleNamespace(
+        scheduled_new_reqs=[],
+        scheduled_cached_reqs=SimpleNamespace(
+            req_ids=["req"], new_block_ids=[None], resumed_from_preemption=[False]
+        ),
+        num_scheduled_tokens={"req": 1},
+        finished_req_ids=set(),
+        preempted_req_ids=set(),
+        kv_connector_block_state=SimpleNamespace(
+            boundary_state_offloads={"req": [(1, 99, 12)]}
+        ),
+    )
+    dispatch = state_connector.build_connector_meta(output).request_meta["req"]
+    if use_decode_offload:
+        assert dispatch.dump_block_ids == ([b"fa2", b"checkpoint"], [12, 99])
+        assert dispatch.dump_group_ids == [0, 1]
+    else:
+        assert dispatch.dump_block_ids == ([], [])

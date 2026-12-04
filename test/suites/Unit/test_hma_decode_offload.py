@@ -1,0 +1,236 @@
+"""CPU unit tests for decode-stage KV offload in UCMFAWAConnector (HMA)."""
+
+import ast
+import runpy
+from dataclasses import dataclass, field
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Optional
+from unittest.mock import MagicMock
+
+import numpy as np
+import pytest
+
+ROOT = Path(__file__).resolve().parents[3]
+HMA_PATH = ROOT / "ucm/integration/vllm/hma_connector.py"
+
+
+@pytest.fixture
+def hma():
+    method_names = {
+        "_supports_decode_offload",
+        "_slice_group_block_ids",
+        "_generate_dispatch_meta",
+        "get_num_new_matched_tokens",
+        "update_state_after_alloc",
+        "build_connector_meta",
+    }
+    tree = ast.parse(HMA_PATH.read_text(encoding="utf-8-sig"))
+    nodes = []
+    for node in tree.body:
+        if getattr(node, "name", None) in {
+            "KVCacheGroupMeta",
+            "FAWARequestMeta",
+            "FAWARequestDispatchMeta",
+            "UCMFAWAConnectorMetadata",
+        }:
+            if getattr(node, "name", None) == "UCMFAWAConnectorMetadata":
+                node.bases = []
+            nodes.append(node)
+        elif isinstance(node, ast.ClassDef) and node.name == "UCMFAWAConnector":
+            node.bases = []
+            node.body = [
+                item
+                for item in node.body
+                if getattr(item, "name", None) in method_names
+            ]
+            nodes.append(node)
+
+    future = ast.ImportFrom(
+        module="__future__", names=[ast.alias(name="annotations")], level=0
+    )
+    module = ast.fix_missing_locations(
+        ast.Module(body=[future, *nodes], type_ignores=[])
+    )
+    namespace = {
+        "__name__": __name__,
+        "dataclass": dataclass,
+        "field": field,
+        "Optional": Optional,
+        "np": np,
+        "logger": MagicMock(),
+        "RequestStatus": SimpleNamespace(PREEMPTED="PREEMPTED"),
+    }
+    exec(compile(module, str(HMA_PATH), "exec"), namespace)
+    return SimpleNamespace(**namespace)
+
+
+def _make_fawa_connector(hma, *, use_decode_offload: bool, with_window: bool = True):
+    connector = hma.UCMFAWAConnector.__new__(hma.UCMFAWAConnector)
+    connector.use_decode_offload = use_decode_offload
+    connector.hash_block_size = 16
+    connector.persist_token_threshold = 0
+    connector.load_tokens_threshold = 16
+    connector.is_v41_layout = False
+    if with_window:
+        connector.group_metas = {
+            0: hma.KVCacheGroupMeta(
+                group_id=0, token_block_size=16, tail_blocks=1, tail_tokens=16
+            ),
+            1: hma.KVCacheGroupMeta(
+                group_id=1, token_block_size=16, tail_blocks=2, tail_tokens=32
+            ),
+        }
+        connector.fa_group_ids = [0]
+        connector.window_group_ids = [1]
+    else:
+        connector.group_metas = {
+            0: hma.KVCacheGroupMeta(
+                group_id=0, token_block_size=16, tail_blocks=1, tail_tokens=16
+            ),
+        }
+        connector.fa_group_ids = [0]
+        connector.window_group_ids = []
+    connector.transient_group_ids = set()
+    connector.wa_dump_block_wise = False
+    connector.prefix_replay_tokens = 0
+    connector.requests_meta = {}
+    connector._pending_async_load_dispatches = {}
+    connector._async_load_req_ids = set()
+    connector._async_dump_req_ids = set()
+    connector._prefetch_hit_key_hotness = MagicMock()
+    connector._lookup_external_hit_blocks = MagicMock(return_value=0)
+    hasher_cls = runpy.run_path(str(ROOT / "ucm/integration/vllm/request_hasher.py"))[
+        "RequestHasher"
+    ]
+    hasher = hasher_cls("test-fawa-model")
+    connector.request_block_hasher = hasher.make_request_block_hasher(16)
+    return connector
+
+
+def test_fawa_decode_offload_capability(hma):
+    assert hma.UCMFAWAConnector._supports_decode_offload() is True
+    other = type("OtherFAWAConnector", (hma.UCMFAWAConnector,), {})
+    assert other._supports_decode_offload() is False
+
+
+@pytest.mark.parametrize("use_decode_offload", [True, False])
+def test_fawa_decode_offload_dumps_fa_and_wa_blocks_filled_by_output_tokens(
+    hma, use_decode_offload
+):
+    connector = _make_fawa_connector(hma, use_decode_offload=use_decode_offload)
+    request = SimpleNamespace(
+        request_id="req", status=None, all_token_ids=list(range(24)), num_tokens=24
+    )
+    expected_hashes = connector.request_block_hasher(
+        SimpleNamespace(all_token_ids=list(range(34)))
+    )
+    assert len(expected_hashes) == 2
+
+    assert connector.get_num_new_matched_tokens(request, 0) == (0, False)
+    prefill = connector.build_connector_meta(
+        SimpleNamespace(
+            scheduled_new_reqs=[
+                SimpleNamespace(req_id="req", block_ids=([10, 11], [20, 21]))
+            ],
+            scheduled_cached_reqs=SimpleNamespace(
+                req_ids=[], new_block_ids=[], resumed_from_preemption=[]
+            ),
+            num_scheduled_tokens={"req": 24},
+            finished_req_ids=set(),
+            preempted_req_ids=None,
+        )
+    ).request_meta["req"]
+    assert prefill.dump_keys == [expected_hashes[0]]
+    assert prefill.dump_vllm_block_ids == ([10], [20, 20])
+    connector._async_dump_req_ids.clear()
+
+    decode_dumps = []
+    # Async scheduling appends each sampled token after build_connector_meta,
+    # so block 1 (tokens 16..31) is computed on step 7 and hashed on step 8.
+    for step in range(10):
+        new_blocks = ([12], [22]) if step == 8 else None
+        meta = connector.build_connector_meta(
+            SimpleNamespace(
+                scheduled_new_reqs=[],
+                scheduled_cached_reqs=SimpleNamespace(
+                    req_ids=["req"],
+                    new_block_ids=[new_blocks],
+                    resumed_from_preemption=[False],
+                ),
+                num_scheduled_tokens={"req": 1},
+                finished_req_ids=set(),
+                preempted_req_ids=None,
+            )
+        ).request_meta["req"]
+        decode_dumps.append((meta.dump_keys, meta.dump_vllm_block_ids))
+        request.all_token_ids.append(24 + step)
+
+    expected = [([], ())] * 10
+    if use_decode_offload:
+        expected[8] = ([expected_hashes[1]], ([11], [20, 21]))
+        assert "req" in connector._async_dump_req_ids
+    else:
+        assert "req" not in connector._async_dump_req_ids
+    assert decode_dumps == expected
+
+
+def test_fawa_decode_offload_tracks_short_prompt_and_resets_on_rejected_alloc(hma):
+    connector = _make_fawa_connector(hma, use_decode_offload=True, with_window=False)
+
+    # Prompt shorter than one hash block still registers RequestMeta for decode dump.
+    short_req = SimpleNamespace(
+        request_id="short", status=None, all_token_ids=list(range(10)), num_tokens=10
+    )
+    assert connector.get_num_new_matched_tokens(short_req, 4) == (0, False)
+    assert connector.requests_meta["short"].token_processed == 4
+
+    connector.build_connector_meta(
+        SimpleNamespace(
+            scheduled_new_reqs=[SimpleNamespace(req_id="short", block_ids=([10],))],
+            scheduled_cached_reqs=SimpleNamespace(
+                req_ids=[], new_block_ids=[], resumed_from_preemption=[]
+            ),
+            num_scheduled_tokens={"short": 6},
+            finished_req_ids=set(),
+            preempted_req_ids=None,
+        )
+    )
+    short_req.all_token_ids.extend(range(10, 17))
+    expected_block0 = connector.request_block_hasher(short_req)[0]
+    dumps = []
+    for step in range(7):
+        dispatch = connector.build_connector_meta(
+            SimpleNamespace(
+                scheduled_new_reqs=[],
+                scheduled_cached_reqs=SimpleNamespace(
+                    req_ids=["short"],
+                    new_block_ids=[([11],) if step == 6 else None],
+                    resumed_from_preemption=[False],
+                ),
+                num_scheduled_tokens={"short": 1},
+                finished_req_ids=set(),
+                preempted_req_ids=None,
+            )
+        ).request_meta["short"]
+        dumps.append((dispatch.dump_keys, dispatch.dump_vllm_block_ids))
+    assert dumps == [([], ())] * 5 + [([expected_block0], ([10],))] + [([], ())]
+
+    # Rejected external load resets next_dump_block back to hbm_hit_block_num.
+    rejected_meta = hma.FAWARequestMeta(
+        ucm_block_ids=[b"f0", b"f1"],
+        hbm_hit_block_num=1,
+        total_hit_block_num=2,
+        num_token_ids=32,
+        token_processed=32,
+        request=SimpleNamespace(request_id="rej", all_token_ids=list(range(32))),
+        next_dump_block=2,
+    )
+    connector.requests_meta["rej"] = rejected_meta
+    connector.update_state_after_alloc(
+        SimpleNamespace(request_id="rej"),
+        SimpleNamespace(get_block_ids=lambda: ([10, 11],)),
+        num_external_tokens=0,
+    )
+    assert rejected_meta.next_dump_block == 1
+    assert rejected_meta.token_processed == 16

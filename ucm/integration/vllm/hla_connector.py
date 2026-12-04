@@ -78,6 +78,11 @@ class HLARequestMeta(RequestMeta):
 
     group_ucm_block_ids: list[list[bytes]] = field(default_factory=list)
     group_vllm_block_ids: list[list[int]] = field(default_factory=list)
+    # Decode offload only: next undumped full-attention block per group.
+    group_next_dump_block: list[int] = field(default_factory=list)
+    # Decode offload only: an LCM boundary just landed on whose state block is
+    # still intact in MambaManager for at most one async-scheduling lag step.
+    pending_state_boundary: int = 0
 
 
 @dataclass
@@ -659,20 +664,42 @@ class KVCacheGroupManager:
     def num_groups(self) -> int:
         return len(self.groups_by_id)
 
-    def compute_block_hashes(self, group: GroupInfo, request: "Request") -> list[bytes]:
+    def compute_block_hashes(
+        self,
+        group: GroupInfo,
+        request: "Request",
+        prev_block_hashes: Optional[list[bytes]] = None,
+    ) -> list[bytes]:
         """Hash a request at one group's block boundaries and chain seed."""
         if not group.participates_in_prefix_caching:
             return []
         if group.is_state_hash:
             # mamba-align and PLE pad the block table with null blocks; no per-block hash.
-            return [b""] * (len(request.all_token_ids) // group.block_size)
+            prev_count = len(prev_block_hashes) if prev_block_hashes else 0
+            total = len(request.all_token_ids) // group.block_size
+            return [b""] * max(total - prev_count, 0)
 
         assert group.block_hasher is not None
-        return group.block_hasher(request)
+        if prev_block_hashes is None:
+            return group.block_hasher(request)
+        return group.block_hasher(request, prev_block_hashes)
 
-    def compute_all_group_block_ids(self, request: "Request") -> list[list[bytes]]:
-        """Compute full block hashes for every group, indexed by group_id."""
-        return [self.compute_block_hashes(g, request) for g in self.groups_by_id]
+    def compute_all_group_block_ids(
+        self,
+        request: "Request",
+        prev_group_block_ids: Optional[list[list[bytes]]] = None,
+    ) -> list[list[bytes]]:
+        """Compute full block hashes for every group, indexed by group_id.
+
+        With ``prev_group_block_ids``, continue each group's chain and return
+        only the newly completed blocks for each group.
+        """
+        if prev_group_block_ids is None:
+            return [self.compute_block_hashes(g, request) for g in self.groups_by_id]
+        return [
+            self.compute_block_hashes(g, request, prev_group_block_ids[gid])
+            for gid, g in enumerate(self.groups_by_id)
+        ]
 
     def compute_mamba_align_state_hash(
         self,
@@ -2100,6 +2127,13 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
     """
 
     @classmethod
+    def _supports_decode_offload(cls) -> bool:
+        return cls in (
+            UCMHybridLinearAttentionConnector,
+            UCMHybridLinearAttentionLayerWiseConnector,
+        )
+
+    @classmethod
     def supports_kv_cache_layout(cls, kv_cache_config) -> bool:
         if kv_cache_config is None:
             return False
@@ -2596,8 +2630,14 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             total_hit_block_num=total_hit_block_num,
             num_token_ids=len(request.all_token_ids),
             token_processed=num_total_hit_tokens,
+            request=request if self.use_decode_offload else None,
+            next_dump_block=total_hit_block_num,
             group_ucm_block_ids=group_ucm_block_ids,
             group_vllm_block_ids=[[] for _ in range(self.group_manager.num_groups)],
+            group_next_dump_block=[
+                num_total_hit_tokens // group.block_size
+                for group in self.group_manager.groups_by_id
+            ],
         )
 
         return external_hit_tokens, not self.use_layerwise and external_hit_tokens > 0
@@ -2625,9 +2665,14 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             )
             if req_meta.total_hit_block_num > accepted_blocks:
                 req_meta.total_hit_block_num = accepted_blocks
-                req_meta.token_processed = (
-                    accepted_blocks * self.group_manager.lcm_block_size
-                )
+                accepted_tokens = accepted_blocks * self.group_manager.lcm_block_size
+                req_meta.token_processed = accepted_tokens
+                req_meta.next_dump_block = accepted_blocks
+                req_meta.group_next_dump_block = [
+                    accepted_tokens // group.block_size
+                    for group in self.group_manager.groups_by_id
+                ]
+                req_meta.pending_state_boundary = 0
         if self.use_layerwise or num_external_tokens <= 0:
             return
 
@@ -2740,7 +2785,10 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 req_meta.group_vllm_block_ids[gid] = incoming_vllm_block_ids
             elif incoming_vllm_block_ids:
                 suffix_len = len(incoming_vllm_block_ids)
-                if existing_vllm_block_ids[-suffix_len:] != incoming_vllm_block_ids:
+                if (
+                    all(block_id == 0 for block_id in incoming_vllm_block_ids)
+                    or existing_vllm_block_ids[-suffix_len:] != incoming_vllm_block_ids
+                ):
                     existing_vllm_block_ids.extend(incoming_vllm_block_ids)
 
         load_ucm_block_ids: list[bytes] = []
@@ -2794,7 +2842,88 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         else:
             load_full_attn_count = 0
 
-        if req_meta.token_processed < req_meta.num_token_ids:
+        if self.use_decode_offload and req_meta.request is not None:
+            try:
+                new_group_hashes = self.group_manager.compute_all_group_block_ids(
+                    req_meta.request, req_meta.group_ucm_block_ids
+                )
+                for gid, new_hashes in enumerate(new_group_hashes):
+                    req_meta.group_ucm_block_ids[gid].extend(new_hashes)
+            except Exception as e:
+                logger.error(
+                    f"request {req_meta.request.request_id} hash error, stop "
+                    f"offloading its decode blocks. {type(e).__name__}: {e}"
+                )
+                req_meta.request = None
+
+            prev_processed = req_meta.token_processed
+            new_processed = prev_processed + new_tokens
+            if len(req_meta.group_next_dump_block) != num_groups:
+                req_meta.group_next_dump_block = [
+                    prev_processed // group.block_size for group in groups_by_id
+                ]
+
+            # Pass 1: full-attention blocks first. A block is dumped once it is
+            # both computed and hashed (async scheduling may lag hashing by one step).
+            for gid, group in enumerate(groups_by_id):
+                if not group.is_full_attention:
+                    continue
+                start_blk = min(
+                    req_meta.group_next_dump_block[gid],
+                    prev_processed // group.block_size,
+                )
+                end_blk = min(
+                    new_processed // group.block_size,
+                    len(req_meta.group_ucm_block_ids[gid]),
+                )
+                if start_blk >= end_blk:
+                    continue
+                extend_non_null(
+                    dump_ucm_block_ids,
+                    dump_vllm_block_ids,
+                    dump_group_ids,
+                    req_meta.group_ucm_block_ids[gid][start_blk:end_blk],
+                    req_meta.group_vllm_block_ids[gid][start_blk:end_blk],
+                    gid,
+                )
+                req_meta.group_next_dump_block[gid] = end_blk
+            dump_full_attn_count = len(dump_ucm_block_ids) if self.is_mla else 0
+
+            # Pass 2: legacy Mamba and PLE state at an LCM boundary. A step
+            # landing exactly on the boundary owns the state; with async
+            # scheduling the token hash arrives on the next step, while
+            # MambaManager still keeps that checkpoint block intact and unfreed.
+            if new_processed > prev_processed and new_processed % lcm_block_size == 0:
+                req_meta.pending_state_boundary = new_processed
+            state_boundary = req_meta.pending_state_boundary
+            if state_boundary > 0:
+                if state_boundary not in (prev_processed, new_processed):
+                    req_meta.pending_state_boundary = 0
+                else:
+                    primary = self.group_manager.full_attn_groups[0]
+                    hashed_tokens = (
+                        len(req_meta.group_ucm_block_ids[primary.group_id])
+                        * primary.block_size
+                    )
+                    if hashed_tokens >= state_boundary:
+                        for gid, group in enumerate(groups_by_id):
+                            if not group.is_state_hash:
+                                continue
+                            if use_boundary_state_offloads and group.is_mamba_align:
+                                continue
+                            self._append_mamba_align_state_block(
+                                dump_ucm_block_ids,
+                                dump_vllm_block_ids,
+                                dump_group_ids,
+                                req_meta,
+                                request_id,
+                                gid,
+                                state_boundary,
+                                "dump",
+                            )
+                        req_meta.next_dump_block = state_boundary // lcm_block_size
+                        req_meta.pending_state_boundary = 0
+        elif req_meta.token_processed < req_meta.num_token_ids:
             dump_tok_start = req_meta.token_processed
             dump_tok_end = min(
                 req_meta.token_processed + new_tokens, req_meta.num_token_ids
@@ -2971,7 +3100,9 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             }
             for (gid, boundary), block_id in checkpoints.items():
                 group = self.group_manager.groups_by_id[gid]
-                if not group.is_mamba_align or boundary > req_meta.num_token_ids:
+                if not group.is_mamba_align or (
+                    not self.use_decode_offload and boundary > req_meta.num_token_ids
+                ):
                     continue
                 key = self.group_manager.compute_mamba_align_state_hash(
                     group, boundary, req_meta.group_ucm_block_ids
