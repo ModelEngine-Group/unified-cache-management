@@ -62,7 +62,7 @@
 | `log.get_file_name` | get_%Y%m%d_%H.log | get 明细日志文件名 |
 | `log.other_dir` | log/demo_*/request/ | put/exist/delete 明细日志目录 |
 | `log.other_file_name` | other_%Y%m%d_%H.log | put/exist/delete 明细日志文件名 |
-| `log.level` | info | 日志最低级别：trace\|debug\|info\|warn\|error\|critical |
+| `log.level` | info | 日志最低级别：trace\|debug\|info\|warn\|error\|critical\|off（off 全关） |
 | `log.console` | on | 是否打印到控制台（主日志与 get/other 明细同款生效）：on 打印 / off 仅落盘 |
 | `log.pattern` | （见文件） | 日志格式（值不能以空白接 `#`；TT_ 为 kvcTestTool 标识前缀，%n 为 logger 名 main/get/other，%L 缩写级别、%^ %$ 包裹彩色范围——仅终端生效，%P 进程号 %t 线程号 %s:%#,%! 调用点文件名:行号,函数名；语法同 spdlog pattern） |
 | `log.max_file_size` | 10485760 | 单文件大小上限（字节），写满滚动 |
@@ -96,8 +96,8 @@ kvclient内置参数
 | `log.level` | info | 最低输出级别：debug\|info\|warn\|error\|critical\|off（文件与控制台同款；非法值启动即报错退出，消息含键名与期望域） |
 | `log.console` | on | 控制台输出：on 打印 / off 仅落盘 |
 | `log.max_files` | 3 | 轮转保留文件数（含压缩件 .gz，超出删最旧；值域 [1,200000]） |
-| `log.max_file_size_mb` | 5 | 单文件大小上限（MB），写满轮转 |
-| `log.rate_limit_enabled` | off | 按调用点限流开关 |
+| `log.max_file_size_mb` | 5 | 单文件大小上限（MB），写满轮转；值域 [1,1000000]，超界启动显式拒绝 |
+| `log.rate_limit_enabled` | off | 按调用点限流开关；缺省 on（每调用点每窗口限 max_logs 条），demo 显式关闭 |
 | `log.rate_limit_window_ms` | 60000 | 限流窗口（毫秒），值域 [1,+∞)，超界启动显式拒绝 |
 | `log.rate_limit_max_logs` | 3 | 同一调用点窗口内最多条数，值域 [1,3]，超界启动显式拒绝；超出条目静默丢弃 |
 
@@ -106,7 +106,7 @@ kvclient内置参数
 | 键 | demo 值 / 缺省 | 含义 |
 |---|---|---|
 | `inference.engine` | generic（可配键） | string key 的 ns 字段解析方式：generic（缺省）/ vllm_ascend / sglang；8 字节二进制 key 直通 |
-| `client.hash_table.type` | RING_HASH | 哈希表类型：RING_HASH（环哈希，缺省）/ MAGLEV（槽数 client.maglev.table_size） |
+| `client.hash_table.type` | RING_HASH | 哈希表类型（大小写不敏感）：RING_HASH（环哈希，缺省）/ MAGLEV（别名 MAGLEV_FULL_SPREAD，槽数 client.maglev.table_size）/ CONTIGUOUS_BLOCK_AFFINITY / BATCH_TOPK_AFFINITY；未知值静默回退 RING_HASH（无告警无报错） |
 | `client.ring_hash.virtual_node_count` | 128 | 环哈希虚拟节点数 |
 
 ### transport module
