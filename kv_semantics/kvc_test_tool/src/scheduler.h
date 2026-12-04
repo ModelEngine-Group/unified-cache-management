@@ -87,6 +87,8 @@ private:
 
     /** false=中断放弃等待（块未领走），调用方应退出 */
     bool AcquireBuffers(std::size_t count, std::vector<std::size_t> &owned);
+    /** 非阻塞版：池内空闲块不足 count 时立即返回 false，不等待 */
+    bool TryAcquireBuffers(std::size_t count, std::vector<std::size_t> &owned);
     void ReleaseBuffers(const std::vector<std::size_t> &owned);
     void BroadcastExit();
     void BindThreadToCore(int core);  // Linux 平台；失败抛异常
@@ -122,6 +124,7 @@ private:
     int p99IntervalSecs_{0};  // 0 禁用
     std::string rdmaDevice_;  // 空串自动探测
     int rdmaDevicePort_{1};
+    int inflightCount_{1};                   // 单 worker 同时在飞任务数（conf 键 inflightcount）
     std::uint64_t rateLimitBytesPerSec_{0};  // rateMutex_ 保护本组窗口状态
     std::mutex rateMutex_;
     std::chrono::steady_clock::time_point rateWindowStart_{};

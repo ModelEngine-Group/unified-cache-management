@@ -160,6 +160,13 @@ bool ConfigUtil::Check(std::string &err)
               " (expected >= 1)";
         return false;
     }
+
+    const int inflightCount = GetInflightCount();
+    if (inflightCount < 1) {
+        err = "invalid inflightcount: " + std::to_string(inflightCount) +
+              " (expected >= 1, 1 means one task in flight per worker)";
+        return false;
+    }
     return true;
 }
 
@@ -174,6 +181,7 @@ void ConfigUtil::Print() const
     LOG_INFO("autodisconnect={}", GetAutoDisconnect());
     LOG_INFO("ratelimit_mb={}", GetRateLimitMb());
     LOG_INFO("p99_interval_s={}", GetP99IntervalSecs());
+    LOG_INFO("inflightcount={}", GetInflightCount());
     LOG_INFO("metrics_exporter={}", GetMetricsExporter() ? "on" : "off");
     LOG_INFO("metrics_exporter_port={}", GetMetricsExporterPort());
     LOG_INFO("metrics_rdma_device={}",

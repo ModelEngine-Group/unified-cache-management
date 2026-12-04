@@ -44,6 +44,7 @@
 |---|---|---|
 | `startcoreid` | 0 | 工具绑的起始核；worker i 绑 startcoreid+i（绑核失败整测退出——startcoreid+numjobs 不得超过环境核数） |
 | `numjobs` | 4 | 并发 worker 线程数；共享任务流（每任务仅执行一次），段内并发执行，sleep 段末全员同步停顿 |
+| `inflightcount` | 1 | 单 worker 同时在飞（已提交未收割）任务数；1 即逐任务同步形态，N>1 时提交后不等待、队头 FIFO 收割腾槽再补位，任务时延口径含在飞排队。配 N>1 时建议 inflightcount × numjobs 不超过 kv client conf 的 `client.maxInflightTasks`（超限提交会因客户端队列满而失败），且 `buffercount` 需容纳多任务并行占块 |
 
 ### buffer module
 

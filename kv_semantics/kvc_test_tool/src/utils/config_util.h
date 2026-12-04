@@ -65,6 +65,10 @@ public:
     {
         return config_parse::OptionalInt(values_, "p99_interval_s", 10);
     }
+    int GetInflightCount() const  // 单 worker 同时在飞任务数；1 即同步执行形态
+    {
+        return config_parse::OptionalInt(values_, "inflightcount", 1);
+    }
     bool GetMetricsExporter() const  // on 启动 /metrics HTTP 端点
     {
         return config_parse::OptionalValue(values_, "metrics_exporter", "off") == "on";
