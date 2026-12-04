@@ -8,6 +8,7 @@ import io
 import json
 import os
 import re
+import sys
 import tempfile
 import time
 import unittest
@@ -724,6 +725,7 @@ def _make_worker_connector(
             is_ec_consumer=is_consumer,
         )
     )
+    recorder = ec.ECMetricsRecorder(rank="0", enabled=True)
     adapter = ec.UCMStoreV1Adapter(
         cfg,
         vllm_config,
@@ -731,11 +733,19 @@ def _make_worker_connector(
         store=store if store is not None else Mock(spec=UcmKVStoreBaseV1),
         device=torch.device("cpu"),
         transfer_device=transfer_device if transfer_device is not None else Mock(),
+        metrics=recorder,
     )
     connector = ec.UCMECConnector.__new__(ec.UCMECConnector)
     ec.ECConnectorBase.__init__(connector, vllm_config, ec.ECConnectorRole.WORKER)
     connector.config = cfg
     connector.layout = cfg.layout
+    connector._worker_rank = "0"
+    connector._metrics = recorder
+    connector._vllm_metrics_enabled = True
+    connector._include_store_metrics = False
+    connector._store_metric_definitions = []
+    connector._metrics_dispatcher = None
+    connector._stats_logger = None
     connector._store = adapter
     connector._scheduler = None
     connector._worker = ec_worker.ECWorker(
@@ -744,6 +754,7 @@ def _make_worker_connector(
         is_producer=is_producer,
         is_consumer=is_consumer,
         is_save_rank=is_save_rank,
+        metrics=recorder,
     )
     return connector
 
@@ -764,16 +775,25 @@ def _make_scheduler_connector(
             is_ec_consumer=is_consumer,
         ),
     )
+    recorder = ec.ECMetricsRecorder(rank="scheduler", enabled=True)
     adapter = ec.UCMStoreV1Adapter(
         cfg,
         vllm_config,
         ec.ECConnectorRole.SCHEDULER,
         store=store if store is not None else Mock(),
+        metrics=recorder,
     )
     connector = ec.UCMECConnector.__new__(ec.UCMECConnector)
     ec.ECConnectorBase.__init__(connector, vllm_config, ec.ECConnectorRole.SCHEDULER)
     connector.config = cfg
     connector.layout = cfg.layout
+    connector._worker_rank = "scheduler"
+    connector._metrics = recorder
+    connector._vllm_metrics_enabled = True
+    connector._include_store_metrics = False
+    connector._store_metric_definitions = []
+    connector._metrics_dispatcher = None
+    connector._stats_logger = None
     connector._store = adapter
     connector._worker = None
     connector._scheduler = ec_scheduler.ECScheduler(
@@ -783,6 +803,7 @@ def _make_scheduler_connector(
         is_producer=is_producer,
         is_consumer=is_consumer,
         resolver=resolver,
+        metrics=recorder,
     )
     return connector
 
@@ -1176,7 +1197,7 @@ class ECConnectorSaveTest(unittest.TestCase):
         )
         cache = {"A": torch.ones(4, 2)}
         self.mock_store.dump_data.side_effect = RuntimeError("submit failed")
-        with patch.object(ec_store.logger, "exception") as logged:
+        with patch.object(ec_store.logger, "error_limit") as logged:
             self.connector.start_save_caches(cache)
         logged.assert_called_once()
         self.assertNotIn("A", self.connector._worker._step_saved_ids)
@@ -1424,7 +1445,7 @@ class ECConnectorSaveTest(unittest.TestCase):
                 self.setUp()
                 self.transfer_device.get_event_handle.side_effect = [11, failure]
                 self.connector.save_caches({"A": torch.ones(3, 2)}, "A")
-                with patch.object(ec_store.logger, "exception") as log_error:
+                with patch.object(ec_store.logger, "error_limit") as log_error:
                     self.connector.save_caches({"B": torch.ones(4, 2)}, "B")
                 log_error.assert_called_once()
                 self.assertEqual(self.calls, [("dump", 0)])
@@ -1818,8 +1839,11 @@ class ECConnectorStateTest(unittest.TestCase):
         self.assertEqual(len(captured.records), 1)
         message = captured.records[0].getMessage()
         self.assertIn("req=request", message)
-        self.assertIn("mm_items=2", message)
-        self.assertIn("hits_total=2", message)
+        self.assertIn("total_items=2", message)
+        self.assertIn("kv_prefix_hits=0", message)
+        self.assertIn("hbm_hits=0", message)
+        self.assertIn("ucm_hits=2", message)
+        self.assertIn("computed=0", message)
 
         # Finishing again is a no-op and logs nothing.
         with self.assertNoLogs(ec_scheduler.logger, level="INFO"):
@@ -1836,8 +1860,8 @@ class ECConnectorStateTest(unittest.TestCase):
             self.connector.request_finished(request)
         message = captured.records[0].getMessage()
         self.assertIn("req=request", message)
-        self.assertIn("mm_items=1", message)
-        self.assertIn("hits_total=0", message)
+        self.assertIn("total_items=1", message)
+        self.assertIn("ucm_hits=0", message)
 
     def test_lookup_boundary_returns_drive_the_full_hit_predicate(self):
         request = FakeRequest("request", ("X", 4))
@@ -1861,7 +1885,7 @@ class ECConnectorStateTest(unittest.TestCase):
                 with self.assertLogs(ec_scheduler.logger, level="INFO") as captured:
                     self.connector.request_finished(request)
                 self.assertIn(
-                    f"hits_total={1 if expect_hit else 0}",
+                    f"ucm_hits={1 if expect_hit else 0}",
                     captured.records[0].getMessage(),
                 )
 
@@ -2574,6 +2598,847 @@ class EncoderWidthTest(unittest.TestCase):
         del vision.out_hidden_size
         vision.deepstack_visual_indexes = [1, 3]
         self.assertEqual(self.width(), 5120)
+
+
+class _FakePromValue:
+    def __init__(self) -> None:
+        self.value = 0.0
+
+    def inc(self, amount: float) -> None:
+        self.value += amount
+
+
+class _FakePromMetric:
+    def __init__(
+        self,
+        name: str,
+        documentation: str,
+        labelnames: list[str] | None = None,
+        buckets: list[float] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        self.name = name
+        self.documentation = documentation
+        self.labelnames = list(labelnames or [])
+        self.buckets = list(buckets or [])
+        self.kwargs = kwargs
+        self.children: dict[tuple[Any, ...], "_FakePromMetric"] = {}
+        self.increments: list[float] = []
+        self.set_values: list[float] = []
+        self.observations: list[float] = []
+        self._buckets = [_FakePromValue() for _ in range(len(self.buckets) + 1)]
+        self._sum = _FakePromValue()
+
+    def labels(self, *values: Any) -> "_FakePromMetric":
+        key = tuple(values)
+        if key not in self.children:
+            child = _FakePromMetric(
+                self.name, self.documentation, self.labelnames, self.buckets
+            )
+            self.children[key] = child
+        return self.children[key]
+
+    def inc(self, amount: float) -> None:
+        self.increments.append(amount)
+
+    def set(self, value: float) -> None:
+        self.set_values.append(value)
+
+    def observe(self, value: float) -> None:
+        self.observations.append(value)
+
+
+class ECConnectorMetricsAndLoggingTest(unittest.TestCase):
+    def test_stats_aggregate_accumulates_same_rank_and_reduces(self):
+        s1 = ec.UCMECConnectorStats(
+            data={
+                "counters_by_rank": {
+                    "scheduler": {
+                        "ec_lookup_items_total": 3.0,
+                        "ec_kv_prefix_hit_items_total": 1.0,
+                        "ec_hbm_hit_items_total": 1.0,
+                        "ec_ucm_hit_items_total": 1.0,
+                        "ec_epd_poll_rounds_total": 2.0,
+                    },
+                    "0": {
+                        "ec_load_items_total": 1.0,
+                        "ec_load_chunks_total": 2.0,
+                        "ec_load_bytes_total": 1024 * 1024,
+                    },
+                },
+                "gauges_by_rank": {"0": {"ec_inflight_saves": 3.0}},
+                "histograms_by_rank": {
+                    "0": {
+                        "ec_load_duration_ms": {
+                            "bucket_counts": [0, 1, 0],
+                            "sum": 4.0,
+                        }
+                    },
+                    "scheduler": {
+                        "ec_epd_wait_duration_ms": {
+                            "bucket_counts": [1, 0],
+                            "sum": 12.0,
+                        }
+                    },
+                },
+            }
+        )
+        s2 = ec.UCMECConnectorStats(
+            data={
+                "counters_by_rank": {
+                    "scheduler": {
+                        "ec_lookup_items_total": 2.0,
+                        "ec_ucm_hit_items_total": 1.0,
+                        "ec_miss_items_total": 1.0,
+                        "ec_lookup_errors_total": 1.0,
+                    },
+                    "0": {
+                        "ec_load_items_total": 1.0,
+                        "ec_load_chunks_total": 3.0,
+                        "ec_load_bytes_total": 1024 * 1024,
+                        "ec_save_items_total": 2.0,
+                        "ec_save_chunks_total": 4.0,
+                        "ec_save_bytes_total": 2 * 1024 * 1024,
+                        "ec_save_dedup_skipped_total": 1.0,
+                    },
+                },
+                "gauges_by_rank": {"0": {"ec_inflight_saves": 0.0}},
+                "histograms_by_rank": {
+                    "0": {
+                        "ec_load_duration_ms": {
+                            "bucket_counts": [1, 0, 0],
+                            "sum": 6.0,
+                        },
+                        "ec_save_duration_ms": {
+                            "bucket_counts": [0, 2, 0],
+                            "sum": 8.0,
+                        },
+                    }
+                },
+            }
+        )
+
+        merged = s1.aggregate(s2)
+        self.assertEqual(
+            merged.data["counters_by_rank"]["scheduler"]["ec_lookup_items_total"],
+            5.0,
+        )
+        self.assertEqual(
+            merged.data["gauges_by_rank"]["0"]["ec_inflight_saves"], 0.0
+        )
+        self.assertEqual(
+            merged.data["histograms_by_rank"]["0"]["ec_load_duration_ms"],
+            {"bucket_counts": [1, 1, 0], "sum": 10.0},
+        )
+
+        reduced = merged.reduce()
+        self.assertEqual(reduced["lookup_items"], 5)
+        self.assertEqual(reduced["kv_prefix_hits"], 1)
+        self.assertEqual(reduced["hbm_hits"], 1)
+        self.assertEqual(reduced["ucm_hits"], 2)
+        self.assertEqual(reduced["misses"], 1)
+        self.assertEqual(reduced["hit_rate"], 0.75)
+        self.assertEqual(reduced["epd_polls"], 2)
+        self.assertEqual(reduced["epd_wait_avg_ms"], 12.0)
+        self.assertEqual(reduced["load_items"], 2)
+        self.assertEqual(reduced["load_chunks"], 5)
+        self.assertEqual(reduced["load_mb"], 2.0)
+        self.assertEqual(reduced["load_avg_ms"], 5.0)
+        self.assertEqual(reduced["save_items"], 2)
+        self.assertEqual(reduced["save_chunks"], 4)
+        self.assertEqual(reduced["save_mb"], 2.0)
+        self.assertEqual(reduced["save_avg_ms"], 4.0)
+        self.assertEqual(reduced["save_dedup_skipped"], 1)
+        self.assertEqual(reduced["errors"], 1)
+
+        # Store-only passthrough payload must still produce a non-empty summary
+        # because upstream ECConnectorLogging.log() has no empty-dict guard.
+        store_only = ec.UCMECConnectorStats(
+            data={
+                "counters_by_rank": {
+                    "0": {"cache_lookup_hit_blocks_total": 7.0}
+                },
+                "gauges_by_rank": {},
+                "histograms_by_rank": {},
+            }
+        )
+        self.assertEqual(store_only.reduce(), {"store_metrics_reported": 1})
+
+    def test_default_metrics_config_keeps_ec_and_kv_registration_disjoint(self):
+        from ucm.default_metrics_config import get_default_metrics_config
+        from ucm.metrics_config import get_vllm_connector_metric_definitions
+
+        cfg = get_default_metrics_config()
+        kv_names = {d.name for d in get_vllm_connector_metric_definitions(cfg)}
+        ec_coexist_names = {
+            d.name
+            for d in ec.get_ec_metric_definitions(
+                cfg, include_store_metrics=False
+            )
+        }
+        ec_only_names = {
+            d.name
+            for d in ec.get_ec_metric_definitions(
+                cfg, include_store_metrics=True
+            )
+        }
+
+        self.assertEqual(ec_coexist_names, ec.EC_METRIC_NAMES)
+        self.assertTrue(kv_names.isdisjoint(ec_coexist_names))
+        self.assertTrue(ec.EC_METRIC_NAMES.issubset(ec_only_names))
+        self.assertIn("cache_lookup_hit_blocks_total", ec_only_names)
+        self.assertIn("posix_store_health", ec_only_names)
+        self.assertNotIn("total_prefix_query_tokens_total", ec_only_names)
+        self.assertNotIn("connector_lookup_errors_total", ec_only_names)
+
+    def test_has_ucm_kv_connector_and_prom_metrics_ownership(self):
+        from ucm.default_metrics_config import get_default_metrics_config
+
+        self.assertFalse(ec.has_ucm_kv_connector(SimpleNamespace()))
+        self.assertFalse(
+            ec.has_ucm_kv_connector(
+                SimpleNamespace(
+                    kv_transfer_config=SimpleNamespace(
+                        kv_connector="NixlConnector"
+                    )
+                )
+            )
+        )
+        self.assertTrue(
+            ec.has_ucm_kv_connector(
+                SimpleNamespace(
+                    kv_transfer_config=SimpleNamespace(
+                        kv_connector="UCMConnector"
+                    )
+                )
+            )
+        )
+        self.assertTrue(
+            ec.has_ucm_kv_connector(
+                SimpleNamespace(
+                    kv_transfer_config=SimpleNamespace(
+                        kv_connector="MultiConnector",
+                        kv_connector_extra_config={
+                            "connectors": [
+                                {"kv_connector": "NixlConnector"},
+                                {"kv_connector": "UCMConnector"},
+                            ]
+                        },
+                    )
+                )
+            )
+        )
+
+        if not ec.UCM_EC_HAS_PROM_METRICS:
+            return
+
+        from prometheus_client import Counter, Gauge, Histogram
+
+        created_coexist: dict[str, _FakePromMetric] = {}
+        created_ec_only: dict[str, _FakePromMetric] = {}
+
+        def _make_factory(sink: dict[str, _FakePromMetric]):
+            def _ctor(name, documentation, labelnames=None, buckets=None, **kw):
+                metric = _FakePromMetric(
+                    name, documentation, labelnames, buckets, **kw
+                )
+                sink[name] = metric
+                return metric
+
+            return {Gauge: _ctor, Counter: _ctor, Histogram: _ctor}
+
+        cfg = get_default_metrics_config()
+        vllm_coexist = SimpleNamespace(
+            ec_transfer_config=SimpleNamespace(ec_connector="UCMECConnector"),
+            kv_transfer_config=SimpleNamespace(kv_connector="UCMConnector"),
+        )
+        prom_coexist = ec.UCMECPromMetrics(
+            vllm_coexist,
+            _make_factory(created_coexist),
+            ["model_name", "engine"],
+            {0: ["qwen-vl", "0"]},
+            metrics_config=cfg,
+        )
+        self.assertEqual(
+            set(created_coexist), {f"ucm:{name}" for name in ec.EC_METRIC_NAMES}
+        )
+        self.assertNotIn("ucm:cache_lookup_hit_blocks_total", created_coexist)
+
+        prom_coexist.observe(
+            {
+                "counters_by_rank": {
+                    "scheduler": {"ec_ucm_hit_items_total": 3.0}
+                },
+                "gauges_by_rank": {"0": {"ec_inflight_saves": 2.0}},
+                "histograms_by_rank": {
+                    "scheduler": {
+                        "ec_item_chunks": {
+                            "bucket_counts": [0, 1, 0, 0, 0, 0, 0, 0, 0, 0],
+                            "sum": 2.0,
+                        }
+                    }
+                },
+            },
+            engine_idx=0,
+        )
+        counter_child = created_coexist["ucm:ec_ucm_hit_items_total"].children[
+            ("qwen-vl", "0", "scheduler")
+        ]
+        self.assertEqual(counter_child.increments, [3.0])
+        gauge_child = created_coexist["ucm:ec_inflight_saves"].children[
+            ("qwen-vl", "0", "0")
+        ]
+        self.assertEqual(gauge_child.set_values, [2.0])
+        hist_child = created_coexist["ucm:ec_item_chunks"].children[
+            ("qwen-vl", "0", "scheduler")
+        ]
+        self.assertEqual(hist_child._buckets[1].value, 1.0)
+        self.assertEqual(hist_child._sum.value, 2.0)
+
+        vllm_ec_only = SimpleNamespace(
+            ec_transfer_config=SimpleNamespace(ec_connector="UCMECConnector"),
+            kv_transfer_config=None,
+        )
+        ec.UCMECPromMetrics(
+            vllm_ec_only,
+            _make_factory(created_ec_only),
+            ["model_name", "engine"],
+            {0: ["qwen-vl", "0"]},
+            metrics_config=cfg,
+        )
+        self.assertIn("ucm:ec_ucm_hit_items_total", created_ec_only)
+        self.assertIn("ucm:cache_lookup_hit_blocks_total", created_ec_only)
+        self.assertNotIn(
+            "ucm:total_prefix_query_tokens_total", created_ec_only
+        )
+
+    def test_scheduler_metrics_and_request_summary_cover_kv_hbm_ucm_and_miss(
+        self,
+    ):
+        mock_store = Mock()
+        mock_store.lookup_on_prefix.side_effect = (
+            lambda ids: len(ids) - 1 if ids == list(ucm_key.chunk_ids) else -1
+        )
+        connector = _make_scheduler_connector(store=mock_store)
+        manager = EncoderCacheManager(cache_size=32)
+        connector.bind_encoder_cache_query(
+            manager.get_cached_num_encoder_embeds
+        )
+
+        # Pre-seed "HBM_ITEM" in local HBM encoder cache.
+        seed_req = FakeRequest("seed", ("HBM_ITEM", 4))
+        manager.allocate(seed_req, 0)
+        manager.free(seed_req)
+
+        # Request with 4 items:
+        #   0: KV_ITEM  (offset 0..4, covered by num_computed_tokens=4)
+        #   1: HBM_ITEM (resident in local HBM)
+        #   2: UCM_ITEM (hit in external UCM store)
+        #   3: MISS_ITEM (computed locally)
+        req = FakeRequest(
+            "req-4way",
+            ("KV_ITEM", 4),
+            ("HBM_ITEM", 4),
+            ("UCM_ITEM", 6),
+            ("MISS_ITEM", 2),
+        )
+        ucm_key = connector._store.make_item_key("UCM_ITEM", 6)
+
+        self.assertTrue(connector.ensure_cache_available(req, 4))
+        self.assertTrue(connector.has_cache_item("UCM_ITEM"))
+        connector.update_state_after_alloc(req, 2)
+        self.assertFalse(connector.has_cache_item("MISS_ITEM"))
+        connector.build_connector_meta(
+            SimpleNamespace(
+                num_scheduled_tokens={"req-4way": 10},
+                free_encoder_mm_hashes=[],
+                scheduled_encoder_inputs={"req-4way": [3]},
+            )
+        )
+
+        with self.assertLogs(ec_scheduler.logger, level="INFO") as captured:
+            connector.request_finished(req)
+        self.assertEqual(len(captured.records), 1)
+        summary_msg = captured.records[0].getMessage()
+        self.assertIn("req=req-4way", summary_msg)
+        self.assertIn("total_items=4", summary_msg)
+        self.assertIn("kv_prefix_hits=1", summary_msg)
+        self.assertIn("hbm_hits=1", summary_msg)
+        self.assertIn("ucm_hits=1", summary_msg)
+        self.assertIn("computed=1", summary_msg)
+
+        stats = connector.get_ec_connector_stats()
+        self.assertIsNotNone(stats)
+        sched_counters = stats.data["counters_by_rank"]["scheduler"]
+        self.assertEqual(sched_counters["ec_lookup_items_total"], 4.0)
+        self.assertEqual(sched_counters["ec_kv_prefix_hit_items_total"], 1.0)
+        self.assertEqual(sched_counters["ec_hbm_hit_items_total"], 1.0)
+        self.assertEqual(sched_counters["ec_ucm_hit_items_total"], 1.0)
+        self.assertEqual(sched_counters["ec_miss_items_total"], 1.0)
+
+        sched_hists = stats.data["histograms_by_rank"]["scheduler"]
+        # 4 registered items -> 4 observations in ec_item_bytes & ec_item_chunks
+        self.assertEqual(len(sched_hists["ec_item_bytes"]), 4)
+        self.assertEqual(len(sched_hists["ec_item_chunks"]), 4)
+        # 4+4+6+2 = 16 rows * width(2) * float32(4B) = 128 bytes total
+        self.assertEqual(sum(sched_hists["ec_item_bytes"]), 128.0)
+        # Chunks with rows_per_chunk=3: ceil(4/3)+ceil(4/3)+ceil(6/3)+ceil(2/3)=7
+        self.assertEqual(sum(sched_hists["ec_item_chunks"]), 7.0)
+        self.assertEqual(len(sched_hists["ec_lookup_duration_ms"]), 2)
+
+        # Text-only request must not emit an EC request summary log.
+        text_req = FakeRequest("text-only")
+        self.assertTrue(connector.ensure_cache_available(text_req, 0))
+        with self.assertNoLogs(ec_scheduler.logger, level="INFO"):
+            connector.request_finished(text_req)
+
+    def test_freshly_encoded_item_is_not_recounted_as_hbm_hit_on_readmission(
+        self,
+    ):
+        mock_store = Mock()
+        mock_store.lookup_on_prefix.side_effect = lambda ids: -1
+        connector = _make_scheduler_connector(store=mock_store)
+        manager = EncoderCacheManager(cache_size=32)
+        connector.bind_encoder_cache_query(
+            manager.get_cached_num_encoder_embeds
+        )
+
+        # Step 1: req misses both HBM and UCM and computes "ENC1" locally.
+        req = FakeRequest("req-chunked", ("ENC1", 4))
+        self.assertTrue(connector.ensure_cache_available(req, 0))
+        self.assertFalse(connector.has_cache_item("ENC1"))
+        # vLLM allocates and schedules "ENC1" for local compute into HBM cache.
+        manager.allocate(req, 0)
+        connector.build_connector_meta(
+            SimpleNamespace(
+                num_scheduled_tokens={"req-chunked": 4},
+                free_encoder_mm_hashes=[],
+                scheduled_encoder_inputs={"req-chunked": [0]},
+            )
+        )
+
+        # Step 2: chunked prefill / preemption calls ensure_cache_available again.
+        self.assertTrue(connector.ensure_cache_available(req, 0))
+
+        with self.assertLogs(ec_scheduler.logger, level="INFO") as captured:
+            connector.request_finished(req)
+        msg = captured.records[0].getMessage()
+        self.assertIn("total_items=1", msg)
+        self.assertIn("hbm_hits=0", msg)
+        self.assertIn("ucm_hits=0", msg)
+        self.assertIn("computed=1", msg)
+
+        stats = connector.get_ec_connector_stats()
+        self.assertIsNotNone(stats)
+        counters = stats.data["counters_by_rank"]["scheduler"]
+        self.assertEqual(counters.get("ec_hbm_hit_items_total", 0.0), 0.0)
+        self.assertEqual(counters["ec_miss_items_total"], 1.0)
+        self.assertEqual(counters["ec_lookup_items_total"], 1.0)
+
+    def test_request_summary_reports_na_when_hbm_query_not_bound(self):
+        mock_store = Mock()
+        mock_store.lookup_on_prefix.side_effect = lambda ids: len(ids) - 1
+        connector = _make_scheduler_connector(store=mock_store)
+        req = FakeRequest("req-v0340", ("X", 4))
+        self.assertTrue(connector.ensure_cache_available(req, 0))
+        self.assertTrue(connector.has_cache_item("X"))
+        connector.update_state_after_alloc(req, 0)
+        with self.assertLogs(ec_scheduler.logger, level="INFO") as captured:
+            connector.request_finished(req)
+        msg = captured.records[0].getMessage()
+        self.assertIn("hbm_hits=n/a", msg)
+        self.assertIn("computed=0", msg)
+        self.assertIn("ucm_hits=1", msg)
+
+    def test_cancelled_request_does_not_report_unexecuted_media_as_computed(
+        self,
+    ):
+        mock_store = Mock()
+        mock_store.lookup_on_prefix.side_effect = lambda ids: -1
+        connector = _make_scheduler_connector(store=mock_store)
+        manager = EncoderCacheManager(cache_size=32)
+        connector.bind_encoder_cache_query(
+            manager.get_cached_num_encoder_embeds
+        )
+
+        # Cancelled in queue before any encoder input is scheduled.
+        aborted = FakeRequest("req-aborted", ("A1", 4), ("A2", 4))
+        self.assertTrue(connector.ensure_cache_available(aborted, 0))
+        with self.assertLogs(ec_scheduler.logger, level="INFO") as captured:
+            connector.request_finished(aborted)
+        msg = captured.records[0].getMessage()
+        self.assertIn("total_items=2", msg)
+        self.assertIn("computed=0", msg)
+
+        # Cancelled midway through chunked prefill after only item 0 ran.
+        partial = FakeRequest("req-partial", ("P1", 4), ("P2", 4))
+        self.assertTrue(connector.ensure_cache_available(partial, 0))
+        connector.build_connector_meta(
+            SimpleNamespace(
+                num_scheduled_tokens={"req-partial": 4},
+                free_encoder_mm_hashes=[],
+                scheduled_encoder_inputs={"req-partial": [0]},
+            )
+        )
+        with self.assertLogs(ec_scheduler.logger, level="INFO") as captured:
+            connector.request_finished(partial)
+        msg = captured.records[0].getMessage()
+        self.assertIn("total_items=2", msg)
+        self.assertIn("computed=1", msg)
+
+    def test_epd_scheduler_records_polls_wait_fallback_timeout_and_layout(self):
+        mock_store = Mock()
+        mock_store.lookup.side_effect = lambda ids: [False] * len(ids)
+        resolver = SimpleNamespace(
+            has_encoder_input=lambda feat: bool(feat.data),
+            fields_for=lambda _mod: set(),
+        )
+        connector = _make_scheduler_connector(
+            config=_make_test_config(enable_epd=True, epd_timeout_ms=100),
+            store=mock_store,
+            resolver=resolver,
+        )
+
+        meta_req = FakeRequest("meta-timeout", ("M1", 4))
+        with patch.object(ec_scheduler.time, "monotonic", return_value=10.0) as now:
+            self.assertFalse(connector.ensure_cache_available(meta_req, 0))
+            now.return_value = 10.2
+            with self.assertLogs(ec_scheduler.logger, level="ERROR"):
+                self.assertFalse(connector.ensure_cache_available(meta_req, 0))
+
+        raw_req = FakeRequest("raw-fallback", ("R1", 4))
+        raw_req.mm_features[0].data = {
+            "pixel_values": SimpleNamespace(data=torch.ones(2))
+        }
+        with patch.object(ec_scheduler.time, "monotonic", return_value=20.0) as now:
+            self.assertFalse(connector.ensure_cache_available(raw_req, 0))
+            now.return_value = 20.2
+            with self.assertLogs(ec_scheduler.logger, level="WARNING"):
+                self.assertTrue(connector.ensure_cache_available(raw_req, 0))
+
+        bad_req = FakeRequest("bad-layout", ("B1", 4), ("B1", 5))
+        with self.assertLogs(ec_scheduler.logger, level="ERROR"):
+            connector.on_new_request(bad_req)
+
+        stats = connector.get_ec_connector_stats()
+        self.assertIsNotNone(stats)
+        counters = stats.data["counters_by_rank"]["scheduler"]
+        self.assertEqual(counters["ec_epd_poll_rounds_total"], 4.0)
+        self.assertEqual(counters["ec_epd_timeout_requests_total"], 1.0)
+        self.assertEqual(counters["ec_epd_fallback_items_total"], 1.0)
+        self.assertEqual(counters["ec_layout_error_requests_total"], 1.0)
+        hists = stats.data["histograms_by_rank"]["scheduler"]
+        self.assertEqual(len(hists["ec_epd_wait_duration_ms"]), 2)
+        self.assertAlmostEqual(
+            sum(hists["ec_epd_wait_duration_ms"]), 400.0, places=3
+        )
+
+    def test_worker_metrics_record_load_save_dedup_inflight_and_errors(self):
+        transfer_device = Mock()
+        transfer_device.get_event_handle.return_value = 77
+        mock_store = Mock()
+        mock_store.load_data.return_value = "load-task"
+        mock_store.dump_data.return_value = "save-task"
+        mock_store.wait.return_value = None
+
+        connector = _make_worker_connector(
+            config=_make_test_config(enable_epd=True),
+            store=mock_store,
+            transfer_device=transfer_device,
+            is_producer=True,
+            is_consumer=True,
+            is_save_rank=True,
+        )
+
+        # Load 1 item (4 rows -> 2 chunks with rows_per_chunk=3, 32 payload bytes)
+        key = connector._store.make_item_key("L1", 4)
+        connector.bind_connector_metadata(
+            ec.UCMECConnectorMetadata(
+                loads={"L1": ec.ECLoadSpec(num_embeds=4, chunk_ids=key.chunk_ids)}
+            )
+        )
+        cache: dict[str, torch.Tensor] = {}
+        connector.start_load_caches(cache)
+
+        # Save 1 item (5 rows -> 2 chunks, 40 payload bytes) + 1 dedup skip
+        save_cache = {"S1": torch.ones(5, 2, dtype=torch.float32)}
+        connector.save_caches(save_cache, "S1")
+        connector.save_caches(save_cache, "S1")
+        connector.get_finished(set())
+
+        stats = connector.get_ec_connector_stats()
+        self.assertIsNotNone(stats)
+        counters = stats.data["counters_by_rank"]["0"]
+        self.assertEqual(counters["ec_load_items_total"], 1.0)
+        self.assertEqual(counters["ec_load_chunks_total"], 2.0)
+        self.assertEqual(counters["ec_load_bytes_total"], 32.0)
+        self.assertEqual(counters["ec_save_items_total"], 1.0)
+        self.assertEqual(counters["ec_save_chunks_total"], 2.0)
+        self.assertEqual(counters["ec_save_bytes_total"], 40.0)
+        self.assertEqual(counters["ec_save_dedup_skipped_total"], 1.0)
+        # Step peak inflight saves is preserved after get_finished() drain.
+        self.assertEqual(
+            stats.data["gauges_by_rank"]["0"]["ec_inflight_saves"], 1.0
+        )
+        hists = stats.data["histograms_by_rank"]["0"]
+        self.assertEqual(len(hists["ec_load_duration_ms"]), 1)
+        self.assertEqual(len(hists["ec_save_duration_ms"]), 1)
+
+        # Next idle step resets ec_inflight_saves back to 0.0, then stays quiet.
+        connector.get_finished(set())
+        idle_stats = connector.get_ec_connector_stats()
+        self.assertIsNotNone(idle_stats)
+        self.assertEqual(
+            idle_stats.data["gauges_by_rank"]["0"]["ec_inflight_saves"], 0.0
+        )
+        connector.get_finished(set())
+        self.assertIsNone(connector.get_ec_connector_stats())
+
+        # Submit error increments ec_save_submit_errors_total
+        mock_store.dump_data.side_effect = RuntimeError("disk full")
+        with self.assertLogs(ec_store.logger, level="ERROR"):
+            connector.save_caches({"S2": torch.ones(3, 2)}, "S2")
+        err_stats = connector.get_ec_connector_stats()
+        self.assertIsNotNone(err_stats)
+        self.assertEqual(
+            err_stats.data["counters_by_rank"]["0"][
+                "ec_save_submit_errors_total"
+            ],
+            1.0,
+        )
+
+    def test_multiproc_mirror_only_writes_ucmmetrics_when_enabled(self):
+        import ucm.shared.metrics as ucm_metrics_pkg
+
+        fake_ucmmetrics = Mock()
+        with (
+            patch.dict(
+                sys.modules, {"ucm.shared.metrics.ucmmetrics": fake_ucmmetrics}
+            ),
+            patch.object(
+                ucm_metrics_pkg,
+                "ucmmetrics",
+                fake_ucmmetrics,
+                create=True,
+            ),
+        ):
+            rec_off = ec.ECMetricsRecorder(
+                rank="0", enabled=True, mirror_to_ucmmetrics=False
+            )
+            rec_off.inc("ec_load_items_total", 2.0)
+            rec_off.set_gauge("ec_inflight_saves", 1.0)
+            rec_off.observe("ec_load_duration_ms", 5.0)
+            fake_ucmmetrics.update_stats.assert_not_called()
+
+            rec_on = ec.ECMetricsRecorder(
+                rank="0", enabled=True, mirror_to_ucmmetrics=True
+            )
+            rec_on.inc("ec_load_items_total", 2.0)
+            rec_on.set_gauge("ec_inflight_saves", 1.0)
+            rec_on.observe("ec_load_duration_ms", 5.0)
+            self.assertEqual(
+                fake_ucmmetrics.update_stats.call_args_list,
+                [
+                    call({"ec_load_items_total": 2.0}),
+                    call({"ec_inflight_saves": 1.0}),
+                    call({"ec_load_duration_ms": 5.0}),
+                ],
+            )
+
+    def test_custom_vllm_connector_buckets_observe_raw_ec_observations(self):
+        if not ec.UCM_EC_HAS_PROM_METRICS:
+            return
+        from prometheus_client import Counter, Gauge, Histogram
+
+        custom_cfg = {
+            "vllm_connector_prefix": "ucm:",
+            "consumers": {"vllm_connector": True},
+            "histogram": [
+                {
+                    "name": "ec_load_duration_ms",
+                    "documentation": "EC load duration",
+                    "buckets": [1, 10, 100],
+                    "vllm_connector_buckets": [0.005, 0.05],
+                    "vllm_connector_value_scale": 0.001,
+                    "vllm_connector_enabled": False,
+                }
+            ],
+        }
+        created: dict[str, _FakePromMetric] = {}
+
+        def _ctor(name, documentation, labelnames=None, buckets=None, **kw):
+            metric = _FakePromMetric(
+                name, documentation, labelnames, buckets, **kw
+            )
+            created[name] = metric
+            return metric
+
+        prom = ec.UCMECPromMetrics(
+            SimpleNamespace(
+                ec_transfer_config=SimpleNamespace(
+                    ec_connector="UCMECConnector"
+                ),
+                kv_transfer_config=SimpleNamespace(
+                    kv_connector="UCMConnector"
+                ),
+            ),
+            {Gauge: _ctor, Counter: _ctor, Histogram: _ctor},
+            ["model_name", "engine"],
+            {0: ["qwen-vl", "0"]},
+            metrics_config=custom_cfg,
+        )
+        recorder = ec.ECMetricsRecorder(rank="0", enabled=True)
+        recorder.observe("ec_load_duration_ms", 12.5)
+        snapshot = recorder.snapshot_and_reset()
+        self.assertIsNotNone(snapshot)
+        prom.observe(snapshot.data, engine_idx=0)
+        child = created["ucm:ec_load_duration_ms"].children[
+            ("qwen-vl", "0", "0")
+        ]
+        self.assertEqual(child.buckets, [0.005, 0.05])
+        self.assertEqual(child.observations, [0.0125])
+
+    def test_inline_multiproc_only_config_starts_prometheus_stats_logger(self):
+        inline_cfg = {
+            "consumers": {"multiproc": True, "vllm_connector": False},
+            "counter": [
+                {
+                    "name": "ec_save_items_total",
+                    "documentation": "EC saved items",
+                    "vllm_connector_enabled": False,
+                }
+            ],
+            "histogram": [
+                {
+                    "name": "ec_save_duration_ms",
+                    "documentation": "EC save duration",
+                    "buckets": [1, 10, 100],
+                    "vllm_connector_enabled": False,
+                }
+            ],
+        }
+        cfg = _make_test_config()
+        cfg = ec.UCMECConfig(
+            store_connector_name=cfg.store_connector_name,
+            store_connector_config=cfg.store_connector_config,
+            layout=cfg.layout,
+            hash_meta=cfg.hash_meta,
+            enable_epd_disaggregate=cfg.enable_epd_disaggregate,
+            epd_timeout_ms=cfg.epd_timeout_ms,
+            metrics_launch_config={
+                "metrics_config": inline_cfg,
+                "metrics_config_path": "/ignored/other.yaml",
+            },
+        )
+        vllm_config = SimpleNamespace(
+            model_config=SimpleNamespace(
+                served_model_name="qwen-vl", model="qwen-vl"
+            ),
+            ec_transfer_config=SimpleNamespace(engine_id="eng-e0"),
+            kv_transfer_config=None,
+        )
+        connector = ec.UCMECConnector.__new__(ec.UCMECConnector)
+        connector.config = cfg
+        connector._worker_rank = "0"
+        with (
+            patch.object(ec, "setup_ucm_metrics") as setup_mock,
+            patch.object(ec, "get_metrics_dispatcher") as disp_mock,
+            patch.object(ec, "PrometheusStatsLogger") as logger_cls,
+        ):
+            connector._setup_ec_metrics(vllm_config, ec.ECConnectorRole.WORKER)
+        setup_mock.assert_called_once_with(inline_cfg)
+        disp_mock.assert_called_once_with(inline_cfg)
+        # Inline metrics_config takes precedence over metrics_config_path.
+        logger_cls.assert_called_once_with("qwen-vl", "eng-e0_0", inline_cfg)
+        self.assertFalse(connector._vllm_metrics_enabled)
+        self.assertTrue(connector._metrics.enabled)
+        self.assertFalse(connector._metrics.buffer_local)
+
+        # Multiproc-only recorder mirrors to ucmmetrics without local buffering.
+        import ucm.shared.metrics as ucm_metrics_pkg
+
+        fake_ucmmetrics = Mock()
+        with (
+            patch.dict(
+                sys.modules, {"ucm.shared.metrics.ucmmetrics": fake_ucmmetrics}
+            ),
+            patch.object(
+                ucm_metrics_pkg,
+                "ucmmetrics",
+                fake_ucmmetrics,
+                create=True,
+            ),
+        ):
+            connector._metrics.inc("ec_save_items_total", 1.0)
+            connector._metrics.observe("ec_save_duration_ms", 12.5)
+        self.assertFalse(connector._metrics.has_data())
+        self.assertIsNone(connector.get_ec_connector_stats())
+        self.assertEqual(
+            fake_ucmmetrics.update_stats.call_args_list,
+            [
+                call({"ec_save_items_total": 1.0}),
+                call({"ec_save_duration_ms": 12.5}),
+            ],
+        )
+
+    def test_kv_ec_coexistence_multiproc_skips_duplicate_exporter_and_shutdown(
+        self,
+    ):
+        from ucm import observability as ucm_obs
+
+        inline_cfg = {
+            "consumers": {"multiproc": True, "vllm_connector": False},
+            "counter": [
+                {
+                    "name": "ec_save_items_total",
+                    "documentation": "EC saved items",
+                    "vllm_connector_enabled": False,
+                }
+            ],
+        }
+        cfg = _make_test_config()
+        cfg = ec.UCMECConfig(
+            store_connector_name=cfg.store_connector_name,
+            store_connector_config=cfg.store_connector_config,
+            layout=cfg.layout,
+            hash_meta=cfg.hash_meta,
+            enable_epd_disaggregate=cfg.enable_epd_disaggregate,
+            epd_timeout_ms=cfg.epd_timeout_ms,
+            metrics_launch_config={"metrics_config": inline_cfg},
+        )
+        vllm_config = SimpleNamespace(
+            model_config=SimpleNamespace(
+                served_model_name="qwen-vl", model="qwen-vl"
+            ),
+            ec_transfer_config=SimpleNamespace(engine_id="eng-pd0"),
+            kv_transfer_config=SimpleNamespace(kv_connector="UCMConnector"),
+        )
+        connector = ec.UCMECConnector.__new__(ec.UCMECConnector)
+        connector.config = cfg
+        connector._worker_rank = "0"
+        connector._scheduler = None
+        connector._worker = None
+        connector._connector_metadata = None
+        with (
+            patch.object(ec, "setup_ucm_metrics") as setup_mock,
+            patch.object(ec, "PrometheusStatsLogger") as logger_cls,
+        ):
+            connector._setup_ec_metrics(vllm_config, ec.ECConnectorRole.WORKER)
+        setup_mock.assert_called_once_with(inline_cfg)
+        logger_cls.assert_not_called()
+        self.assertIsNone(connector._stats_logger)
+        connector.shutdown()
+
+        # PrometheusStatsLogger preserves no-thread attribute on early return
+        # while shutdown() remains safe.
+        with patch.dict(
+            ucm_obs._metric_mappings, {"existing": Mock()}, clear=False
+        ):
+            skipped_logger = ucm_obs.PrometheusStatsLogger(
+                "qwen-vl", "eng-pd0_0", inline_cfg
+            )
+        self.assertFalse(hasattr(skipped_logger, "thread"))
+        skipped_logger.shutdown()
 
 
 @unittest.skipUnless(

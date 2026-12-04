@@ -26,6 +26,8 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import torch
 
 from ucm.integration.vllm.ec.common import (
@@ -37,6 +39,9 @@ from ucm.integration.vllm.ec.common import (
 )
 from ucm.integration.vllm.ec.store_adapter import UCMStoreV1Adapter
 from ucm.logger import init_logger
+
+if TYPE_CHECKING:
+    from ucm.integration.vllm.ec.metrics import ECMetricsRecorder
 
 logger = init_logger(__name__)
 
@@ -52,15 +57,19 @@ class ECWorker:
         is_producer: bool,
         is_consumer: bool,
         is_save_rank: bool,
+        metrics: ECMetricsRecorder | None = None,
     ) -> None:
         self._config = config
         self._store = store
         self._is_producer = is_producer
         self._is_consumer = is_consumer
         self._is_save_rank = is_save_rank
+        self._metrics = metrics
 
         self._pending_saves: list[PendingSaveHandle] = []
         self._step_saved_ids: set[str] = set()
+        self._step_peak_inflight_saves = 0
+        self._last_reported_inflight_saves = 0
         self._worker_meta = UCMECWorkerMetadata()
 
     @property
@@ -116,6 +125,8 @@ class ECWorker:
             self._config.enable_epd_disaggregate
             and mm_hash in self._step_saved_ids
         ):
+            if self._metrics is not None:
+                self._metrics.inc("ec_save_dedup_skipped_total")
             return
 
         handle = self._store.submit_save(mm_hash, encoder_cache[mm_hash])
@@ -123,6 +134,8 @@ class ECWorker:
             self._worker_meta.failed_save_ids.add(mm_hash)
             return
         self._pending_saves.append(handle)
+        if len(self._pending_saves) > self._step_peak_inflight_saves:
+            self._step_peak_inflight_saves = len(self._pending_saves)
         if self._config.enable_epd_disaggregate:
             self._step_saved_ids.add(mm_hash)
 
@@ -138,9 +151,18 @@ class ECWorker:
         self, finished_req_ids: set[str]
     ) -> tuple[set[str] | None, set[str] | None]:
         del finished_req_ids
+        step_peak = max(
+            self._step_peak_inflight_saves, len(self._pending_saves)
+        )
         try:
             self._drain_pending_saves()
         finally:
+            if self._metrics is not None and (
+                step_peak > 0 or self._last_reported_inflight_saves > 0
+            ):
+                self._metrics.set_gauge("ec_inflight_saves", step_peak)
+                self._last_reported_inflight_saves = step_peak
+            self._step_peak_inflight_saves = len(self._pending_saves)
             self._step_saved_ids.clear()
         return None, None
 
@@ -156,6 +178,7 @@ class ECWorker:
 
     def reset(self) -> None:
         self._drain_pending_saves()
+        self._step_peak_inflight_saves = 0
         self._step_saved_ids.clear()
         self._worker_meta = UCMECWorkerMetadata()
 
