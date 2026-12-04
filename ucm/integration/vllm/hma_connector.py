@@ -149,6 +149,56 @@ def select_transfer_views(tensors):
     return (full,)
 
 
+def _is_ascend_v41_shared_pool(tensors) -> bool:
+    """Return True for vLLM-Ascend #21083 per-layer shared-pool descriptors.
+
+    Legacy Ascend V4.1 descriptors use ``layer_stride == 0`` and ``offset == 0``
+    on independent allocations. Shared-pool descriptors publish one layer per
+    descriptor with a positive slot span ``layer_stride == num_blocks * block_stride``.
+    """
+    return bool(tensors) and all(
+        len(getattr(t, "layers", ())) == 1
+        and getattr(t, "block_stride", 0) > 0
+        and getattr(t, "layer_stride", 0) > 0
+        and getattr(t, "layer_stride", 0) % getattr(t, "block_stride", 1) == 0
+        and getattr(t, "offset", -1) >= 0
+        for t in tensors
+    )
+
+
+def _ascend_v41_shared_pool_placement(
+    tensors,
+) -> tuple[tuple[str, int, int, int], ...]:
+    """Build a capacity-independent layout signature for Ascend shared-pool descriptors.
+
+    vLLM-Ascend #21083 sets ``layer_stride = num_blocks * block_stride`` and
+    advances subsequent slot offsets by ``layer_stride``. Recording each
+    descriptor's slot index, page size (``block_stride``), and intra-page
+    relative offset in descriptor order keeps keys stable when ``num_blocks``
+    changes across restarts.
+    """
+    indexed = sorted(enumerate(tensors), key=lambda item: (item[1].offset, item[0]))
+    slot_info: dict[int, tuple[int, int]] = {}
+    slot_idx = -1
+    slot_base = 0
+    slot_block_stride = 0
+    for idx, tensor in indexed:
+        if slot_idx < 0 or tensor.offset >= slot_base + slot_block_stride:
+            slot_idx += 1
+            slot_base = tensor.offset
+            slot_block_stride = tensor.block_stride
+        slot_info[idx] = (slot_idx, tensor.offset - slot_base)
+    return tuple(
+        (
+            tensor.layers[0],
+            slot_info[idx][0],
+            tensor.block_stride,
+            slot_info[idx][1],
+        )
+        for idx, tensor in enumerate(tensors)
+    )
+
+
 def _build_v41_hash_meta(
     vllm_config: "VllmConfig", rank_id: int, kv_cache_config: "KVCacheConfig"
 ) -> str:
@@ -168,7 +218,7 @@ def _build_v41_hash_meta(
     # The Ascend adapter transfers one aliased physical page per
     # owner, not the CUDA value/scale segments. Never reuse files
     # written by the old Ascend C4 adapter or a GPU deployment.
-    if any(
+    is_ascend_v41 = any(
         type(inner).__name__.startswith("Ascend")
         and getattr(inner, "model_version", None) == "deepseek_v41"
         for group in kv_cache_config.kv_cache_groups
@@ -176,7 +226,8 @@ def _build_v41_hash_meta(
             getattr(group.kv_cache_spec, "kv_cache_specs", None)
             or {"": group.kv_cache_spec}
         ).values()
-    ):
+    )
+    if is_ascend_v41:
         layout_info += ":ascend_v41_page_transfer=v1"
     tensors = getattr(kv_cache_config, "kv_cache_tensors", ())
     has_placement = bool(tensors) and hasattr(tensors[0], "layer_stride")
@@ -210,10 +261,15 @@ def _build_v41_hash_meta(
         )
     layout_info += f":transfer_layout=v4:{tuple(groups)!r}"
     if has_placement:
-        placement = tuple(
-            (tuple(t.layers), t.layer_stride, t.block_stride, t.offset) for t in tensors
-        )
-        layout_info += f":placement={placement!r}"
+        if is_ascend_v41 and _is_ascend_v41_shared_pool(tensors):
+            placement = _ascend_v41_shared_pool_placement(tensors)
+            layout_info += f":placement=shared_pool_v1:{placement!r}"
+        else:
+            placement = tuple(
+                (tuple(t.layers), t.layer_stride, t.block_stride, t.offset)
+                for t in tensors
+            )
+            layout_info += f":placement={placement!r}"
     return build_kv_hash_meta(vllm_config, rank_id) + layout_info
 
 
@@ -665,11 +721,18 @@ def _v41_whole_page_sizes(kv_cache_config) -> dict[str, int]:
 
 
 def _ascend_v41_whole_page_sizes(kv_cache_config) -> dict[str, int]:
-    """Select one page-origin view per group/allocation for Ascend 0.30."""
+    """Select page-origin owners for legacy and shared-pool Ascend layouts."""
     sizes = {}
     tensors = getattr(kv_cache_config, "kv_cache_tensors", ())
     if not tensors:
         raise ValueError("Ascend V4.1 requires physical KV page descriptors.")
+
+    # Ascend #21083 publishes one backing and one descriptor per layer with
+    # positive slot span layer_stride = num_blocks * block_stride. Legacy
+    # independent allocations use layer_stride == 0 and offset == 0.
+    shared_pool = _is_ascend_v41_shared_pool(tensors)
+    descriptors = {t.layers[0]: t for t in tensors} if shared_pool else {}
+
     for group in kv_cache_config.kv_cache_groups:
         spec = group.kv_cache_spec
         nested = getattr(spec, "kv_cache_specs", None)
@@ -691,7 +754,16 @@ def _ascend_v41_whole_page_sizes(kv_cache_config) -> dict[str, int]:
             continue
         if not getattr(group, "enable_kv_transfer", True):
             raise ValueError("Ascend V4.1 cannot omit a persistent KV group.")
+
         remaining = set(group.layer_names)
+        if shared_pool:
+            if getattr(specs[0], "sliding_window", None) is None:
+                remaining = {
+                    name for name in remaining if name.endswith(".long_kv_cache")
+                }
+            sizes.update((name, descriptors[name].block_stride) for name in remaining)
+            continue
+
         for tensor in tensors:
             members = remaining.intersection(tensor.layers)
             if not members:
