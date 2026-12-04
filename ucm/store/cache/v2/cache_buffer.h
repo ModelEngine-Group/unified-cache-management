@@ -288,6 +288,25 @@ public:
         }
     }
 
+    /* Unhook every shard of this block so Exist stops reporting it. A slot that
+     * is still pinned stays allocated until its holder releases it. */
+    void Invalidate(const Detail::BlockId& blockId)
+    {
+        if (bucketCount_ == 0) { return; }
+        auto& layout = ctrl_.Layout();
+        for (size_t offset = 0; offset < shardsPerBlock_; ++offset) {
+            auto iBucket = HashKey(blockId, offset);
+            auto* lock = layout.LockOf(iBucket);
+            lock->Lock();
+            auto iNode = Lookup(layout, iBucket, blockId, offset);
+            if (iNode != kInvalid) {
+                MarkFailed(iNode);
+                Remove(layout, iBucket, iNode);
+            }
+            lock->Unlock();
+        }
+    }
+
     size_t MyRank() const { return myRank_; }
     size_t RankCount() const { return rankCount_; }
     size_t SlotsPerRank() const { return slotsPerRank_; }

@@ -141,6 +141,16 @@ void HealthBreakerStore::Prefetch(const Detail::BlockId* blocks, size_t num)
     if (Enabled()) { store_->Prefetch(blocks, num); }
 }
 
+void HealthBreakerStore::Delete(const Detail::BlockId* blocks, size_t num)
+{
+    if (store_ != nullptr) { store_->Delete(blocks, num); }
+}
+
+void HealthBreakerStore::CancelDelete(const Detail::BlockId* blocks, size_t num)
+{
+    if (store_ != nullptr) { store_->CancelDelete(blocks, num); }
+}
+
 Status HealthBreakerStore::CheckHealth()
 {
     if (!healthCheck_) { return Status::InvalidParam("health breaker store is not set up"); }

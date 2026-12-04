@@ -130,6 +130,32 @@ public:
     virtual void Prefetch(const Detail::BlockId* blocks, size_t num) = 0;
 
     /**
+     * @brief Queue removal of the given blocks.
+     *
+     * Returns immediately. Implementations drop any cached copy and delete the
+     * backing files on a background thread. A later successful dump of the same
+     * block cancels a removal that has not finished.
+     *
+     * @note Default implementation does nothing.
+     */
+    virtual void Delete(const Detail::BlockId* blocks, size_t num)
+    {
+        (void)blocks;
+        (void)num;
+    }
+
+    /**
+     * @brief Cancel a queued Delete so a newer dump of these blocks is kept.
+     *
+     * @note Default implementation does nothing.
+     */
+    virtual void CancelDelete(const Detail::BlockId* blocks, size_t num)
+    {
+        (void)blocks;
+        (void)num;
+    }
+
+    /**
      * @brief Check whether this store's own read/write path is healthy.
      *
      * Overrides must use bounded I/O and clean up any temporary data they create.

@@ -316,6 +316,10 @@ class RankConsistencyManager:
                 total_after,
             )
 
+    def missing_request_ids(self) -> set[str]:
+        """Return requests whose load failed because blocks were absent."""
+        return set(self._missing_reqs)
+
     def _mark_load_context_missing(
         self, block_ids_by_request: dict[str, list[bytes]]
     ) -> None:

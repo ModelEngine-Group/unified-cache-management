@@ -25,6 +25,7 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 #include <stdexcept>
+#include <vector>
 #include "config_parser.h"
 #include "detail/store_health_config.h"
 #include "health_breaker_store.h"
@@ -238,6 +239,22 @@ public:
         BufferArrayView<Detail::BlockId> idArr{ids};
         StoreBack()->Prefetch(idArr.data, idArr.num);
     }
+    void Delete(const pybind11::buffer& ids)
+    {
+        BufferArrayView<Detail::BlockId> idArr{ids};
+        if (idArr.num == 0) { return; }
+        std::vector<Detail::BlockId> blocks(idArr.data, idArr.data + idArr.num);
+        pybind11::gil_scoped_release release;
+        StoreBack()->Delete(blocks.data(), blocks.size());
+    }
+    void CancelDelete(const pybind11::buffer& ids)
+    {
+        BufferArrayView<Detail::BlockId> idArr{ids};
+        if (idArr.num == 0) { return; }
+        std::vector<Detail::BlockId> blocks(idArr.data, idArr.data + idArr.num);
+        pybind11::gil_scoped_release release;
+        StoreBack()->CancelDelete(blocks.data(), blocks.size());
+    }
     Detail::TaskHandle Load(const pybind11::buffer& ids, const pybind11::buffer& indexes,
                             const pybind11::buffer& addrs, uintptr_t prerequisite_handle = 0,
                             bool distribute_backend_load = false)
@@ -302,6 +319,8 @@ PYBIND11_MODULE(ucmpipelinestore, m)
     s.def("LookupOnPrefix", &PipelineStore::LookupOnPrefix, py::arg("ids").noconvert());
     s.def("LookupOnReverse", &PipelineStore::LookupOnReverse, py::arg("ids").noconvert());
     s.def("Prefetch", &PipelineStore::Prefetch, py::arg("ids").noconvert());
+    s.def("Delete", &PipelineStore::Delete, py::arg("ids").noconvert());
+    s.def("CancelDelete", &PipelineStore::CancelDelete, py::arg("ids").noconvert());
     s.def("Load", &PipelineStore::Load, py::arg("ids").noconvert(), py::arg("indexes").noconvert(),
           py::arg("addrs").noconvert(), py::arg("prerequisite_handle") = 0,
           py::arg("distribute_backend_load") = false);

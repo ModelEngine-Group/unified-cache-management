@@ -24,6 +24,7 @@
 #pragma once
 
 #include "cache_buffer.h"
+#include "delete_lifecycle.h"
 #include "dump_queue.h"
 #include "global_config.h"
 #include "load_queue.h"
@@ -41,21 +42,20 @@ class TransManager : public Detail::TaskWrapper<Task, Detail::TaskHandle> {
     DumpQT dumpQ_;
 
 public:
-    Status Setup(const Config& config, Buffer* buffer)
+    Status Setup(const Config& config, Buffer* buffer, DumpLifecycle* lifecycle = nullptr)
     {
         timeoutMs_ = config.timeoutMs;
         shardSize_ = config.shardSize;
         auto s = loadQ_.Setup(config, &failureSet_, buffer);
         if (s.Failure()) [[unlikely]] { return s; }
-        return dumpQ_.Setup(config, &failureSet_, buffer);
+        return dumpQ_.Setup(config, &failureSet_, buffer, lifecycle);
     }
 
 protected:
     Status FailureStatus(const TaskPtr& task) const override { return task->FailureStatus(); }
     void Dispatch(TaskPtr t, WaiterPtr w) override
     {
-        const auto isLoad =
-            t->type == Task::Type::LOAD || t->type == Task::Type::LOAD_ON_TOKEN;
+        const auto isLoad = t->type == Task::Type::LOAD || t->type == Task::Type::LOAD_ON_TOKEN;
         const auto shards = t->desc.size();
         const auto bytes = shardSize_ * shards;
         w->SetEpilog([t, isLoad, shards, bytes, tp = w->startTp] {

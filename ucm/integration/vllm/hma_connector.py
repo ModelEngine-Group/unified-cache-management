@@ -836,6 +836,7 @@ class FAWARequestMeta:
     num_token_ids: int = 0
     vllm_block_ids: tuple[list[int], ...] = field(default_factory=tuple)
     token_processed: int = 0
+    dumped_block_ids: list[bytes] = field(default_factory=list)
 
 
 @dataclass
@@ -860,6 +861,7 @@ class UCMFAWAConnectorMetadata(KVConnectorMetadata):
     request_meta: dict[str, FAWARequestDispatchMeta] = field(default_factory=dict)
     # Preempted requests whose old dump notification can be retired.
     preempted_req_ids: set[str] = field(default_factory=set)
+    delete_block_ids: list[bytes] = field(default_factory=list)
 
 
 @dataclass
@@ -1923,6 +1925,9 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             raise RuntimeError("FA store is not initialized.")
         if self.window_group_ids and self.wa_store is None:
             raise RuntimeError("WA store is not initialized.")
+        external_keys = self._load_failure_deletes.prefix_before_deleting(external_keys)
+        if not external_keys:
+            return 0
         fa_hit_blocks = (
             self._rank_consistency.lookup_on_prefix(self.fa_store, external_keys) + 1
         )
@@ -2269,6 +2274,8 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                     )
                 )
         req_meta.token_processed = computed_end_token
+        if dump_block_keys:
+            req_meta.dumped_block_ids.extend(dump_block_keys)
 
         return FAWARequestDispatchMeta(
             load_keys=load_block_keys,
@@ -2375,7 +2382,11 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             for request_id, dispatch in requests_dispatch_meta.items()
             if dispatch.dump_keys
         )
-        return UCMFAWAConnectorMetadata(requests_dispatch_meta, preempted_req_ids)
+        return UCMFAWAConnectorMetadata(
+            requests_dispatch_meta,
+            preempted_req_ids,
+            delete_block_ids=self._pop_worker_delete_ids(),
+        )
 
     def _submit_load_task(
         self,
@@ -2728,6 +2739,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                     ucmmetrics.update_stats(
                         {"load_bytes_total": pending.successful_bytes}
                     )
+        self._delete_submitted_dumps_for_failed_loads()
         return finished
 
     def _wait_all_load_task(self, tasks: list[FAWALoadTask]):
@@ -2885,6 +2897,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                 )
                 self.tp_dump_tasks.setdefault(dump_request_ids, []).append(fa_dump_task)
                 save_bytes += fa_dump_task.key_count * self.file_size["FA"]
+                self._remember_worker_dump(fa_dump_blocks_by_request)
             except Exception as e:
                 self.device.destroy_event_handle(event_handle)
                 logger.error(f"dump FAWA kv cache failed. {type(e).__name__}: {e}")
@@ -2903,12 +2916,14 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                 )
                 self.tp_dump_tasks.setdefault(dump_request_ids, []).append(wa_dump_task)
                 save_bytes += wa_dump_task.key_count * self.file_size["WA"]
+                self._remember_worker_dump(wa_dump_blocks_by_request)
             except Exception as e:
                 self.device.destroy_event_handle(event_handle)
                 logger.error(f"dump FAWA WA kv cache failed. {type(e).__name__}: {e}")
                 self._record_counter("connector_dump_submit_errors_total")
         if fa_dump_keys or wa_dump_keys:
             ucmmetrics.update_stats({"save_bytes_total": save_bytes})
+        self._delete_submitted_dumps_for_failed_loads()
 
     def _poll_completed_dump_tasks(self) -> None:
         """Reap completed FAWA dump tasks without waiting for in-flight tasks."""

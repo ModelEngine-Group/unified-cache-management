@@ -23,6 +23,7 @@
  * */
 #include "space_layout.h"
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
 #include <dirent.h>
 #include <fmt/ranges.h>
@@ -104,9 +105,19 @@ std::string SpaceLayout::ActivatedFilePath(const std::string& backend,
     return ArchivedFilePath(backend, blockId) + ACTIVATED_FILE_EXTENSION;
 }
 
+std::recursive_mutex& SpaceLayout::FileLock(const Detail::BlockId& blockId) const
+{
+    uint64_t value = 0;
+    for (size_t i = 0; i < sizeof(value) && i < blockId.size(); ++i) {
+        value |= static_cast<uint64_t>(static_cast<unsigned char>(blockId[i])) << (8 * i);
+    }
+    return fileOps_[static_cast<size_t>(value) % fileOps_.size()];
+}
+
 Status SpaceLayout::CommitFile(const std::string& backend, const Detail::BlockId& blockId,
                                bool success) const
 {
+    std::lock_guard<std::recursive_mutex> lock(FileLock(blockId));
     const auto& activated = ActivatedFilePath(backend, blockId);
     auto s = Status::OK();
     if (success) {
@@ -119,6 +130,7 @@ Status SpaceLayout::CommitFile(const std::string& backend, const Detail::BlockId
 
 Status SpaceLayout::RemoveFile(const std::string& backend, const Detail::BlockId& blockId) const
 {
+    std::lock_guard<std::recursive_mutex> lock(FileLock(blockId));
     return PosixFile{ArchivedFilePath(backend, blockId)}.Remove();
 }
 

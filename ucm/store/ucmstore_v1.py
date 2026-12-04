@@ -127,6 +127,18 @@ class UcmKVStoreBaseV1(ABC):
         """
         pass
 
+    def delete(self, block_ids: List[bytes]) -> None:
+        """Queue removal of blocks from cache and storage.
+
+        Returns before the files are gone. A later successful dump of the same
+        block should cancel the removal via ``cancel_delete``.
+        """
+        return None
+
+    def cancel_delete(self, block_ids: List[bytes]) -> None:
+        """Drop a queued removal so a newer dump of these blocks is kept."""
+        return None
+
     @abstractmethod
     def load(
         self,
