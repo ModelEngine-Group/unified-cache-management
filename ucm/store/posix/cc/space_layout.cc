@@ -166,6 +166,7 @@ size_t SpaceLayout::CountFilesInShard(const std::string& backend, const std::str
         if (entry->d_name[0] == '.') { continue; }
         if (strstr(entry->d_name, ACTIVATED_FILE_EXTENSION.c_str()) != nullptr) { continue; }
         if (strstr(entry->d_name, ".health_probe") != nullptr) { continue; }
+        if (strstr(entry->d_name, SHARED_FS_PROBE_EXTENSION) != nullptr) { continue; }
         ++count;
     }
     closedir(dir);
@@ -183,6 +184,7 @@ static size_t ScanFilesInShard(const std::string& shardPath,
         if (entry->d_name[0] == '.') { continue; }
         if (strstr(entry->d_name, ACTIVATED_FILE_EXTENSION.c_str()) != nullptr) { continue; }
         if (strstr(entry->d_name, ".health_probe") != nullptr) { continue; }
+        if (strstr(entry->d_name, SHARED_FS_PROBE_EXTENSION) != nullptr) { continue; }
         std::string filePath = shardPath + "/" + entry->d_name;
         struct stat st;
         if (stat(filePath.c_str(), &st) != 0) { continue; }
