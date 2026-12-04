@@ -61,6 +61,13 @@ class LoadFailureDeletesTests(unittest.TestCase):
         self.assertEqual(
             tracker.prefix_before_deleting([b"ok", b"bad"]), [b"ok", b"bad"]
         )
+        self.assertFalse(tracker.is_deleting(b"bad"))
+
+    def test_is_deleting_matches_failure_set(self):
+        tracker = LoadFailureDeletes()
+        tracker.on_failure([b"bad"])
+        self.assertTrue(tracker.is_deleting(b"bad"))
+        self.assertFalse(tracker.is_deleting(b"ok"))
 
 
 if __name__ == "__main__":
