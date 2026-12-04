@@ -32,6 +32,7 @@ from ucm.integration.vllm.ucm_connector import (
     _get_store_gc_block_size,
     _scheduler_read_block_size,
     _use_ucm_connector_cpu_affinity,
+    build_kv_block_info,
     build_kv_hash_meta,
 )
 from ucm.logger import init_logger
@@ -2952,6 +2953,10 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         self._drain_best_effort_dump_tasks(finished_dumps)
         self._rank_consistency.finish_dump(finished_dumps)
         self._async_dump_req_ids.difference_update(finished_dumps)
+        # Only tracked dumps are reported here. Also reporting requests that
+        # had no dump plan would collide with the scheduler: a cancellation
+        # arriving in the same round as its async load completion frees the
+        # request first, and the next round's report trips its assertion.
         finished_sending = finished_dumps - pending_async_loads - finished_recving
         return finished_sending or None, finished_recving or None
 
@@ -2969,6 +2974,64 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         if self._pending_fawa_loads:
             self._poll_pending_fawa_loads(wait_all=True)
         self._release_bound_async_load_event()
+
+    def prefetch_data(self, block_ids: list[bytes]) -> None:
+        """Warm FA and WA stores with the same keys as the load path.
+
+        FA groups load every matched block, while WA groups only load the
+        final matched boundary (``load_keys[-1:]``). Warming only the FA store
+        would leave the WA tail on the slow backend.
+
+        ``block_ids`` is the raw hash handle and is not truncated to the
+        reusable prefix. WA rows are window-boundary snapshots and need not
+        form a prefix, so the load path first keeps the contiguous FA hit
+        prefix and then picks the latest WA boundary inside it. Warm that
+        boundary instead of assuming the final hash is it: the store drops
+        keys it no longer holds, so warming a key beyond the real boundary
+        silently warms nothing and leaves the boundary row cold.
+        """
+        if not block_ids:
+            return
+        if self.fa_store is not None:
+            self.fa_store.prefetch_data(block_ids)
+        if self.window_group_ids and self.wa_store is not None:
+            if self.fa_store is None:
+                return
+            try:
+                fa_hit = self._rank_consistency.lookup_on_prefix(
+                    self.fa_store, block_ids
+                )
+                if fa_hit < 0:
+                    return
+                boundary = self._rank_consistency.lookup_on_reverse(
+                    self.wa_store, block_ids[: fa_hit + 1]
+                )
+            except Exception as e:
+                # Prefetch is best effort; a failed boundary lookup must not
+                # break the prefetch endpoint.
+                logger.warning(
+                    f"FAWA WA prefetch boundary lookup failed. "
+                    f"{type(e).__name__}: {e}"
+                )
+                return
+            if boundary >= 0:
+                self.wa_store.prefetch_data(block_ids[boundary : boundary + 1])
+
+    def request_finished_all_groups(
+        self,
+        request: "Request",
+        block_ids: tuple[list[int], ...],
+    ) -> tuple[bool, dict[str, object] | None]:
+        # Scheduler side method.
+        # Reuse UCMDirectConnector's completion rule: delay freeing this
+        # request's blocks only while an async dump is still tracked. Requests
+        # that were never dumped must not be delayed, otherwise the worker has
+        # nothing to report as finished_sending and their blocks leak.
+        # The returned handle still carries this request's block hashes
+        # (prefetch handle); requests without a requests_meta entry yield None.
+        if block_ids:
+            return self.request_finished(request, block_ids[0])
+        return self.request_finished(request, [])
 
 
 class UCMFAWALiteConnector(UCMLiteConnector):
