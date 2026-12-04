@@ -204,6 +204,7 @@ struct MultiViewTransportState {
     mutable std::mutex mutex;
     std::vector<NodeId> initNodeIds;
     std::vector<NodeId> shutdownNodeIds;
+    std::vector<std::pair<NodeId, std::uint32_t>> submissions;
 
     void RecordInit(NodeId nodeId)
     {
@@ -215,6 +216,18 @@ struct MultiViewTransportState {
     {
         std::lock_guard<std::mutex> lock{mutex};
         shutdownNodeIds.emplace_back(nodeId);
+    }
+
+    void RecordSubmit(NodeId nodeId, std::uint32_t namespaceId)
+    {
+        std::lock_guard<std::mutex> lock{mutex};
+        submissions.emplace_back(nodeId, namespaceId);
+    }
+
+    std::vector<std::pair<NodeId, std::uint32_t>> Submissions() const
+    {
+        std::lock_guard<std::mutex> lock{mutex};
+        return submissions;
     }
 
     std::size_t Count(const std::vector<NodeId>& nodeIds, NodeId nodeId) const
@@ -274,7 +287,19 @@ public:
 
     Status Submit(const std::shared_ptr<TransportTask>& task) override
     {
-        (void)task;
+        if (!task) { return Status::Error(StatusCode::INVALID_ARGUMENT, "transport task is null"); }
+        state_->RecordSubmit(config_.nodeId, task->namespaceId);
+
+        const auto itemCount = task->entries.empty() ? task->keys.size() : task->entries.size();
+        TaskResult result;
+        result.status = Status::OK();
+        result.entryStatus.assign(itemCount, Status::OK());
+        if (task->opType == AsuOpType::QUERY) {
+            QueryResult queryResult;
+            queryResult.exists.assign(task->keys.size(), 1);
+            result.queryResult = std::move(queryResult);
+        }
+        if (task->onComplete) { task->onComplete(std::move(result)); }
         return Status::OK();
     }
 
@@ -449,6 +474,129 @@ TEST(M800ViewIntegration, InitBuildsSnapshotForEachNamespace)
     client.reset();
     EXPECT_EQ(master->StartCount(), 1);
     EXPECT_EQ(master->StopCount(), 1);
+}
+
+TEST(M800ViewIntegration, InitThenRegisterRegionsUsesNamespaceSnapshots)
+{
+    auto master = std::make_shared<FakeM800Master>();
+    master->SetViews({
+        {10, MakeView(7, {100})},
+        {20, MakeView(7, {200})}
+    });
+    auto client = std::make_unique<KvClientImpl>(
+        nullptr, [master](const KvClientConfig&) { return master; }, nullptr);
+
+    ASSERT_TRUE(client->Init(MakeClientConfig({100, 200})).ok());
+
+    std::vector<RegisteredMemory> registered;
+    const auto status = client->RegisterRegions({MemoryRegion{}}, registered);
+    EXPECT_TRUE(status.ok()) << status.message;
+    ASSERT_EQ(registered.size(), std::size_t{1});
+    EXPECT_NE(registered.front().handle, kInvalidMRHandle);
+
+    ASSERT_TRUE(client->Shutdown().ok());
+}
+
+TEST(M800ViewIntegration, IoSelectsSnapshotFromResolvedNamespace)
+{
+    const auto poolANs = M800PoolNameToKvNsId("pool-a");
+    const auto poolBNs = M800PoolNameToKvNsId("pool-b");
+    auto master = std::make_shared<FakeM800Master>();
+    master->SetViews({
+        {poolANs, MakeView(7, {100})},
+        {poolBNs, MakeView(7, {200})}
+    });
+    auto transportState = std::make_shared<MultiViewTransportState>();
+    auto client = std::make_unique<KvClientImpl>(
+        MakeMultiViewTransportFactory(transportState),
+        [master](const KvClientConfig&) { return master; }, nullptr);
+    ASSERT_TRUE(client->Init(MakeClientConfig({100, 200})).ok());
+
+    TaskId task = kInvalidTaskId;
+    IoOptions options;
+    options.kvns = "pool-a";
+    ASSERT_TRUE(client->QueryAsync({CacheKey::FromString("model")}, task, options).ok());
+    TaskResult result;
+    ASSERT_TRUE(client->Wait(task, 100, result).ok());
+
+    auto submissions = transportState->Submissions();
+    ASSERT_EQ(submissions.size(), std::size_t{1});
+    EXPECT_EQ(submissions[0], std::make_pair(NodeId{100}, poolANs));
+
+    options.kvns = "pool-b";
+    const std::vector<KVBuffer> entries{
+        {CacheKey::FromString("model"), {}, 7}
+    };
+    ASSERT_TRUE(client->StoreAsync(entries, task, options).ok());
+    ASSERT_TRUE(client->Wait(task, 100, result).ok());
+
+    submissions = transportState->Submissions();
+    ASSERT_EQ(submissions.size(), std::size_t{2});
+    EXPECT_EQ(submissions[1], std::make_pair(NodeId{200}, poolBNs));
+
+    options.kvns = "missing-pool";
+    const auto missingStatus = client->QueryAsync({CacheKey::FromString("model")}, task, options);
+    EXPECT_EQ(missingStatus.code, StatusCode::NOT_FOUND);
+    EXPECT_EQ(task, kInvalidTaskId);
+    EXPECT_EQ(transportState->Submissions().size(), std::size_t{2});
+
+    const auto emptyMissingStatus = client->QueryAsync({}, task, options);
+    EXPECT_EQ(emptyMissingStatus.code, StatusCode::NOT_FOUND);
+    EXPECT_EQ(task, kInvalidTaskId);
+
+    options.kvns = "pool-a";
+    ASSERT_TRUE(client->QueryAsync({}, task, options).ok());
+    ASSERT_TRUE(client->Wait(task, 100, result).ok());
+    EXPECT_TRUE(result.entryStatus.empty());
+    EXPECT_EQ(transportState->Submissions().size(), std::size_t{2});
+
+    options.kvns = "pool-b";
+    ASSERT_TRUE(client->StoreAsync({}, task, options).ok());
+    ASSERT_TRUE(client->Wait(task, 100, result).ok());
+    EXPECT_TRUE(result.entryStatus.empty());
+    EXPECT_EQ(transportState->Submissions().size(), std::size_t{2});
+
+    ASSERT_TRUE(client->Shutdown().ok());
+}
+
+TEST(M800ViewIntegration, MixedNamespaceRequestIsRejectedBeforeSubmission)
+{
+    const auto group0Ns = M800PoolNameToKvNsId("pool-a_group0");
+    const auto group1Ns = M800PoolNameToKvNsId("pool-a_group1");
+    auto master = std::make_shared<FakeM800Master>();
+    master->SetViews({
+        {group0Ns, MakeView(7, {100})},
+        {group1Ns, MakeView(7, {100})}
+    });
+    auto transportState = std::make_shared<MultiViewTransportState>();
+    auto client = std::make_unique<KvClientImpl>(
+        MakeMultiViewTransportFactory(transportState),
+        [master](const KvClientConfig&) { return master; }, nullptr);
+    auto config = MakeClientConfig({100});
+    config.keyResolution.engine = InferenceEngine::VLLM_ASCEND;
+    ASSERT_TRUE(client->Init(config).ok());
+
+    IoOptions options;
+    options.kvns = "pool-a";
+    const std::vector<CacheKey> keys{CacheKey::FromString("model@group:0@hash"),
+                                     CacheKey::FromString("model@group:1@hash")};
+    TaskId task = kInvalidTaskId;
+    const auto status = client->QueryAsync(keys, task, options);
+    EXPECT_EQ(status.code, StatusCode::INVALID_ARGUMENT);
+    EXPECT_NE(status.message.find("namespace"), std::string::npos);
+    EXPECT_EQ(task, kInvalidTaskId);
+    EXPECT_TRUE(transportState->Submissions().empty());
+
+    const std::vector<KVBuffer> entries{
+        {keys[0], {}, 0},
+        {keys[1], {}, 0}
+    };
+    const auto storeStatus = client->StoreAsync(entries, task, options);
+    EXPECT_EQ(storeStatus.code, StatusCode::INVALID_ARGUMENT);
+    EXPECT_EQ(task, kInvalidTaskId);
+    EXPECT_TRUE(transportState->Submissions().empty());
+
+    ASSERT_TRUE(client->Shutdown().ok());
 }
 
 TEST(M800ViewIntegration, InitRejectsMixedNamespaceEpochs)

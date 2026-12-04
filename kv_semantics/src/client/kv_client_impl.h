@@ -151,6 +151,14 @@ private:
                                      const std::vector<MRHandle>& handles);
     // Returns the current immutable snapshot if initialized.
     std::shared_ptr<ViewSnapshot> GetSnapshot() const;
+    // Checks that registration has an initialized view. M800 registration is
+    // provider-wide and must not depend on the legacy default snapshot.
+    Status CheckRegistrationReadiness(bool& hasTransports) const;
+    // Selects the immutable snapshot for a request. M800 resolves the exact
+    // namespace; the legacy single-view path keeps using snapshot_.
+    Status GetSnapshotForRequest(KvNsId nsId, std::shared_ptr<ViewSnapshot>& snapshot) const;
+    // Returns whether the selected view provider requires per-namespace snapshots.
+    bool IsMultiNamespaceView() const;
     // Shuts the global transport pool after task drain.
     Status ShutdownTransportPool();
 
