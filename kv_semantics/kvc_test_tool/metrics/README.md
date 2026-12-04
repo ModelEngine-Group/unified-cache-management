@@ -45,6 +45,3 @@ scrape_configs:
 面板覆盖（v5）：分接口 IOPS / 每实例总 IOPS / 分接口时延（put/get/delete/exist 各一块，7 分位 + 窗口
 avg）/ 全程精确分位 + avg / value 吞吐 / RDMA 网卡带宽 / 错误与未命中速率；全部图例带 Last/Max/Min/Avg
 统计列，实例经 `client_id` 变量筛选。
-
-同目录另有早期极简概览盘 `kvc-tt-overview.json`（7 面板，查询仍有效但无实例区分与上述新增口径），功能
-已被 `kvc_tt_dashboard.json` 覆盖。
