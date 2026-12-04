@@ -116,6 +116,24 @@ public:
     void StartRecoverLoop();
     void StopRecoverLoop();
 
+    // 一次 recover 循环的迭代体：动态端点 patch tick、恢复窗口 sweep、
+    // drain 清单 sweep。线程无关：由自建的 RecoverLoop（standalone 模式）
+    // 或全局 TransportManager 驱动线程（外部驱动模式）调用。同一 manager 的
+    // 并发调用不受支持——必须恰有一个驱动者存活（自建线程 XOR 外部登记）。
+    void RunRecoverTick();
+
+    // 外部驱动登记（AsuTransportImpl 调用）：标记 patch 消费者存活，
+    // 此后 tick 来自全局 TransportManager 驱动线程。与 StartRecoverLoop 互斥
+    //——自建线程存活时拒绝外部驱动（断言兜底编码错误；
+    // AsuTransportImpl::Init 的单一路径保证不会走到）。
+    void AttachExternalRecoverDriver();
+
+    // 注销外部驱动：置 recoverRunning_=false（UpdateGroupsAsync 停止入队）
+    // 并收尾仍在队列、无人再消费的 pending patch（future 以 CANCELED 完成，
+    // 与 standalone 模式 RecoverLoop 退出尾部行为对齐）。幂等可重入；
+    // 调用序要求先排空在途 tick（TransportManager::ReleaseSlot 已保证）。
+    void DetachExternalRecoverDriver();
+
     // Three-state snapshot derived from channel states; updating is set while
     // UpdateGroups is mutating the configuration window.
     void GetHealthSnapshot(NodeHealthSnapshot& snapshot);
@@ -173,6 +191,10 @@ private:
     std::condition_variable patchCv_;
     std::deque<std::shared_ptr<PendingPatch>> patchQueue_;
     std::shared_ptr<PendingPatch> activePatch_;
+    // "A patch consumer is alive" - either the self-owned RecoverLoop thread
+    // (standalone mode) or an externally registered driver (shared worker
+    // group). UpdateGroupsAsync enqueues only while this is true (and the
+    // self-owned stop flag is not set).
     std::atomic<bool> recoverRunning_{false};
 
     // gid -> recovery window state; guarded by recoverMu_.

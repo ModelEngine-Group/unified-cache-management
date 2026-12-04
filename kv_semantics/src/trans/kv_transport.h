@@ -101,6 +101,17 @@ public:
         completion.set_value(std::move(result));
         return completion.get_future();
     }
+
+    // Marks this transport as retired from active view service: the global
+    // TransportManager stops scheduling connection recovery for it - no new
+    // traffic will be routed here, so broken links are NOT reconnected
+    // anymore. In-flight tasks keep being served through whatever
+    // connections remain: unsent sub-batches fail fast when no ACTIVE
+    // channel exists, already-sent ones are closed out by the task deadline.
+    // Idempotent; forgetting to call it only degrades to the current
+    // behavior (recovery continues until the transport is destroyed).
+    // Default no-op: stubs need no implementation.
+    virtual void Retire() {}
 };
 
 std::unique_ptr<AsuTransport> CreateAsuTransport();
