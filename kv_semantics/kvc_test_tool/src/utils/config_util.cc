@@ -24,6 +24,7 @@
 
 #include "utils/config_util.h"
 #include <cstdint>
+#include <fstream>
 #include <stdexcept>
 #include <vector>
 #include "log/logger_manager.h"
@@ -185,4 +186,23 @@ void ConfigUtil::Print() const
     LOG_INFO("buffertype={}", GetBufferType());
     LOG_INFO("deviceid={}", GetDeviceId());
     logConfig_.Print();
+}
+
+std::string ReadKvClientId(const std::string &confPath)
+{
+    std::ifstream file(confPath);
+    if (!file.is_open()) { return std::string(); }
+    std::string line;
+    while (std::getline(file, line)) {
+        // 与 kv client 库 config_utils 同键语义：client.clientId / client.client_id
+        line = Trim(line);
+        if (line.empty() || line[0] == '#') { continue; }
+        const std::size_t pos = line.find('=');
+        if (pos == std::string::npos) { continue; }
+        const std::string key = Trim(line.substr(0, pos));
+        if (key == "client.clientId" || key == "client.client_id") {
+            return Trim(line.substr(pos + 1));
+        }
+    }
+    return std::string();
 }

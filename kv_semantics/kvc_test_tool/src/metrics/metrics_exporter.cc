@@ -60,6 +60,50 @@ bool SendAll(int fd, const char *data, std::size_t size)
 }
 #endif
 
+// 为全部指标行统一追加 client_id 标签（空值不改动，保持无 conf 场景输出不变）：
+// 有标签行插在 '{' 后作首标签，无标签行在指标名后补 '{client_id="..."}'
+void AppendClientIdLabel(std::string &text, const std::string &clientId)
+{
+    if (clientId.empty()) { return; }
+    std::string escaped;
+    for (char c : clientId) {
+        if (c == '\\' || c == '"') { escaped += '\\'; }
+        escaped += c;
+    }
+    std::string out;
+    out.reserve(text.size() + (escaped.size() + 16) * 32);
+    std::size_t pos = 0;
+    while (pos < text.size()) {
+        const std::size_t eol = text.find('\n', pos);
+        const std::size_t end = (eol == std::string::npos) ? text.size() : eol;
+        const std::string line = text.substr(pos, end - pos);
+        if (!line.empty() && line[0] != '#') {
+            const std::size_t brace = line.find('{');
+            const std::size_t space = line.find(' ');
+            if (brace != std::string::npos && (space == std::string::npos || brace < space)) {
+                out.append(line.substr(0, brace + 1));
+                out.append("client_id=\"");
+                out.append(escaped);
+                out.append("\",");
+                out.append(line.substr(brace + 1));
+            } else if (space != std::string::npos) {
+                out.append(line.substr(0, space));
+                out.append("{client_id=\"");
+                out.append(escaped);
+                out.append("\"}");
+                out.append(line.substr(space));
+            } else {
+                out.append(line);  // 无值行（防御，正常渲染不产生）
+            }
+        } else {
+            out.append(line);
+        }
+        out += '\n';
+        pos = (eol == std::string::npos) ? text.size() : eol + 1;
+    }
+    text = std::move(out);
+}
+
 }  // namespace
 
 std::uint64_t LatencyQuantileUs(std::vector<std::uint32_t> &samples, double quantile)
@@ -168,6 +212,7 @@ std::string RenderPrometheusText(const MetricsSnapshot &snapshot)
     text += "# HELP kvc_tt_uptime_seconds Seconds since the scheduler run started.\n";
     text += "# TYPE kvc_tt_uptime_seconds gauge\n";
     text += fmt::format("kvc_tt_uptime_seconds {:.3}\n", snapshot.uptimeSecs);
+    AppendClientIdLabel(text, snapshot.clientId);
     return text;
 }
 

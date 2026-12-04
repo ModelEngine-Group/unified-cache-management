@@ -94,6 +94,8 @@ std::string FormatHistogramQuantileParts(const LatencyHistogram &hist, std::size
 
 void MetricsManager::AddCollector(MetricsCollector *collector) { collectors_.push_back(collector); }
 
+void MetricsManager::SetClientId(const std::string &clientId) { clientId_ = clientId; }
+
 void MetricsManager::Start(int p99IntervalSecs, const std::string &rdmaDevice, int rdmaDevicePort)
 {
     p99IntervalSecs_ = p99IntervalSecs;
@@ -195,6 +197,7 @@ LatencyHistogram MetricsManager::AggregateHistogram() const
 MetricsSnapshot MetricsManager::CollectSnapshot() const
 {
     MetricsSnapshot snapshot;
+    snapshot.clientId = clientId_;
     for (const MetricsCollector *collector : collectors_) {
         snapshot.totals += collector->GetTotals();
         collector->AppendLatencySamplesUs(snapshot.latencySamplesUs);

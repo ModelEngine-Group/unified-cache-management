@@ -42,7 +42,9 @@ public:
     void AddCollector(MetricsCollector *collector);  // 不拥有；须先于 Start/StartExporter 完成
     /** p99IntervalSecs 秒打一次分位行，0 禁用；rdmaDevice 空串自动探测，RDMA 不可用降级 */
     void Start(int p99IntervalSecs, const std::string &rdmaDevice, int rdmaDevicePort);
-    void Stop();  // 幂等
+    void SetClientId(
+        const std::string &clientId);  // exporter 全部指标追加 client_id 标签；空串不输出
+    void Stop();                       // 幂等
     void OutputTotal() const;
     bool StartExporter(int port, std::string &err);
     void StopExporter();  // 幂等
@@ -57,6 +59,7 @@ private:
     void CollectWindowRdma();  // 指标线程独占：更新 RDMA 累计/峰值与最近窗口带宽
 
     std::vector<MetricsCollector *> collectors_;  // 不拥有
+    std::string clientId_;                        // StartExporter 前设置；空串时输出不带标签
     std::chrono::steady_clock::time_point startTime_{std::chrono::steady_clock::now()};
     int p99IntervalSecs_{0};  // 0 禁用
     // RDMA：计数器由指标线程独占读，累计值原子发布给 exporter 线程；窗口值仅指标线程访问

@@ -102,3 +102,7 @@ private:
     std::unordered_map<std::string, std::string> values_;  // 原始键值（全 string，不含日志键）
     LogConfigUtil logConfig_;                              // log.* 键解析结果
 };
+
+/** 从 kv client conf 提取 client.clientId（兼容 client.client_id 写法）；文件缺失或未配置返回空串
+ */
+std::string ReadKvClientId(const std::string &confPath);

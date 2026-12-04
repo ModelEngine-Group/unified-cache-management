@@ -82,7 +82,7 @@ kvclient内置参数
 
 | 键 | demo 值 / 缺省 | 含义 |
 |---|---|---|
-| `client.client_id` | kvctt-demo-cpuio / kvctt-demo-npuio | 客户端标识（日志文件名缺省取此值） |
+| `client.client_id` | kvctt-demo-cpuio / kvctt-demo-npuio | 客户端标识（日志文件名缺省取此值；metrics_exporter = on 时同时作为全部 Prometheus 指标的 client_id 标签，Grafana 大盘实例区分即靠此值） |
 | `wait_timeout_ms` | 5000 | 任务等待超时（毫秒） |
 | `client.use_batch_io_for_single_key` | true | 单 key 请求走批量 IO 通路 |
 | `client.max_inflight_tasks` | 缺省 1024（可配键） | 提交队列容量（在飞提交上限）；高并发压测提交阻塞时调大 |

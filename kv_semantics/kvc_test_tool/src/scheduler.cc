@@ -69,6 +69,9 @@ bool Scheduler::initializeAndRegister(const std::string &confPath, const ConfigU
         bufferSize_ = 0;
         return false;
     }
+    const std::string kvClientId = ReadKvClientId(confPath);
+    metricsManager_.SetClientId(kvClientId);
+    LOG_INFO("Scheduler: metrics client_id=\"{}\"", kvClientId.empty() ? "(unset)" : kvClientId);
 
     allocator_ = CreateDeviceAllocator(config.GetBufferType(), deviceId, err);
     if (allocator_ == nullptr) {
