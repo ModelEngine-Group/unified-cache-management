@@ -1,0 +1,46 @@
+input 的格式：
+
+单 key 格式：
+- get / put: optype ns key offset length value
+- exist / delete: optype ns key
+
+batch 格式：
+- 头行: optype batch ns=x 或者是 ns x
+- get / put 批内行: key offset length value
+- exist / delete 批内行: key
+- 结束行: /batch
+
+value 可省略：
+value 是固定字段（op ns key offset length）之后的剩余全部内容，允许包含空格。
+- 当 testmode=1 时，由系统生成，用户写了也不生效。生成规则：key 转成128位整数，选低64位，拼接高16位，拼接offset，拼接length，拼接当前时间（%Y-%m-%d %H:%M:%S），中间用空格隔开。种子串只写一次不补齐（超length截断），后面是'A'或上次残留；同一个batch共用同一时间戳
+- 当 testmode=2 时，由 value 文件中的 value 指定。程序启动时，缓冲区会全部初始化为A，每次只写value前缀，不补齐，后面是啥就是啥
+
+生成式 batch（批量随机 key，key 由参数生成、批内不写 entry 行）：
+- get / put 头行: optype batch ns=x num=N offset=o length=l key_random_id=seed
+- exist / delete 头行: optype batch ns=x num=N key_random_id=seed（不带 offset/length，多写启动报错）
+- 结束行: /batch
+- key 生成规则：以 key_random_id 为种子初始化 mt19937_64（C++ 标准随机数引擎，跨平台结果一致），连续取 N 个 64 位随机数作为 N 条 key 的低 64 位（高 16 位为 0）——同 seed 必得同一 key 序列（可复现），key 天然非连续
+- num 为正整数、不设上限，规模由使用者自行权衡（put/get 每条 entry 独占一块 value 缓冲，条数超过 buffercount 的任务按 build failed 跳过）
+- offset/length 为本批全部 entry 共用值
+- value 走缺省规则（同上：testmode=1 系统生成种子串）
+- 生成式 batch 头与手工 batch 头不可混用：头行出现 num= / key_random_id= 即按生成式解析（未知键、重复键、缺必填键均启动报错），批内出现任何手工 entry 行启动报错
+
+通用规则：
+- optype: get put exist delete，操作符只认这几个，大小写敏感
+- ns 是请求级 namespace 名，须写对端实际 namespace 名
+- 命令与命令之间可插入 sleep x 模拟脉冲，所有线程同步暂停 X 秒
+- 任何非法输入数据都不会跳过或静默继续，直接返回启动错误，由管理员修正后重新启动
+- 不支持注释
+
+请求明细日志：
+目录与文件名在 test config 文件的 log 参数段配置。
+get 任务明细写入 log.get_dir 目录下 log.get_file_name 文件，每个entry一行，形如 (get), ns (tenant), return batch code (0,0,259), key code (0), inputkey (原文key), key+offset (原文key 高16位 offset，三数空格分隔), offset (块内偏移), len (=key位数+offset位数，纯显示用途), tail (尾8字节), value (接口返回的缓冲实际内容，置于行末——长度为读回块长，长块不挡前序短字段；超过 detail_value_bytes 字节时截断显示，尾部标记 ...+未显示字节数，conf 缺省 1024、0 不截断)：
+- return batch code 为整批全部entry状态码逗号拼接（每行重复整批码）
+- key code 为该entry自身返回码
+- get 无论entry成败都读回缓冲实际内容——IO前缓冲预填哨兵串unknownvaluebeforegetrequest,,,（未命中时value显示哨兵串即为"没读到数据"标记）
+- value 为接口返回的缓冲实际内容（长度为读回块长：mode1为种子串头+底色填充，mode2为写入value+填充）
+
+put/exist/delete 任务明细写入 log.other_dir 目录下 log.other_file_name 文件：put每个entry一行、格式与get同款（opcode位置为put；value仅成功entry读回，失败以-占位）；exist与delete每任务一行聚合格式，形如 (exist), ns (tenant), all_block_ids[key1,key2] key_high[原文key 高16位,原文key 高16位] prefix_hit_len (前缀命中key数)，delete无前缀命中信息、prefix_hit_len以-占位。
+perf=off（缺省）全量记录；perf=on时仅打印失败请求的明细与主日志每batch汇总行（成功批次不打印：get/put为任务级或该entry返回码非0含未命中，exist为任一key未存在，delete为任一key未命中或失败），明细日志文件仍创建，主日志的窗口/P99/总计行与错误告警不受perf影响仍按log.level输出
+
+get 读回不自动比对：读回内容以明细日志 value 字段为准人工核对（首段超过 detail_value_bytes 截断显示）；put 与 get 的 offset 不对称时读回为块中段、与 put 明细显示的块起始内容不对应属正常现象。
