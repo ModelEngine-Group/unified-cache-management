@@ -39,7 +39,12 @@ std::uint64_t LatencyQuantileUs(std::vector<std::uint32_t> &samples, double quan
 /** 聚合指标快照（调度器启动以来的累计口径，Prometheus 文本渲染输入） */
 struct MetricsSnapshot {
     MetricsTotals totals;
-    std::vector<std::uint32_t> latencySamplesUs[kOpTypeCount];  // 微秒；P50/P90/P99 渲染侧计算
+    std::vector<std::uint32_t> latencySamplesUs[kOpTypeCount];  // 微秒；分位数渲染侧计算
+    LatencyHistogram histogram;  // 全程直方图（精确分位与 histogram 聚合）
+    std::string rdmaDevice;
+    bool rdmaValid = false;
+    std::uint64_t rdmaXmitBytes = 0;  // 启动基线起的机器级网卡累计
+    std::uint64_t rdmaRcvBytes = 0;
     double uptimeSecs = 0.0;
 };
 

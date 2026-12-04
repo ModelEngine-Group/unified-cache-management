@@ -37,8 +37,6 @@
 
 namespace {
 
-constexpr double kSummaryQuantiles[] = {0.5, 0.9, 0.99};
-
 std::string BuildHttpResponse(const std::string &status, const std::string &contentType,
                               const std::string &body)
 {
@@ -77,17 +75,17 @@ std::uint64_t LatencyQuantileUs(std::vector<std::uint32_t> &samples, double quan
 std::string RenderPrometheusText(const MetricsSnapshot &snapshot)
 {
     std::string text;
-    text.reserve(4096);
-    // ---- summary：分接口时延（分位 / 累计和 / 样本数）----
+    text.reserve(32768);
+    // ---- summary：分接口时延（滚动样本分位近似 / 累计和 / 样本数）----
     text +=
         "# HELP kvc_tt_io_duration_seconds Task-level IO latency (submit to completion) by "
-        "operation.\n";
+        "operation, rolling-sample approximated quantiles.\n";
     text += "# TYPE kvc_tt_io_duration_seconds summary\n";
     for (std::size_t op = 0; op < kOpTypeCount; ++op) {
         const char *const name = kOpNames[op];
         // 样本副本排序（快照入参只读）；滚动最近样本的分位近似
         std::vector<std::uint32_t> samples = snapshot.latencySamplesUs[op];
-        for (const double q : kSummaryQuantiles) {
+        for (const double q : kLatencyQuantiles) {
             const std::uint64_t us = LatencyQuantileUs(samples, q);
             if (snapshot.totals.tasksByOp[op] == 0) { continue; }
             text += fmt::format(
@@ -99,6 +97,30 @@ std::string RenderPrometheusText(const MetricsSnapshot &snapshot)
                             static_cast<double>(snapshot.totals.latencyNsByOp[op]) / 1e9);
         text += fmt::format("kvc_tt_io_duration_seconds_count{{op=\"{}\"}} {}\n", name,
                             snapshot.totals.tasksByOp[op]);
+    }
+    // ---- histogram：全程精确时延（对数桶，自启动累计；histogram_quantile 可跨实例聚合）----
+    text +=
+        "# HELP kvc_tt_io_duration_full_seconds Full-run task-level IO latency since start "
+        "(log buckets, exact, aggregable across instances).\n";
+    text += "# TYPE kvc_tt_io_duration_full_seconds histogram\n";
+    for (std::size_t op = 0; op < kOpTypeCount; ++op) {
+        const char *const name = kOpNames[op];
+        const LatencyHistogram &hist = snapshot.histogram;
+        std::uint64_t cumulative = 0;
+        for (std::size_t b = 0; b < kLatencyBucketCount; ++b) {
+            cumulative += hist.byOp[op][b];
+            const double leSeconds = LatencyBucketUpperBoundUs(b) / 1e6;
+            text += fmt::format(
+                "kvc_tt_io_duration_full_seconds_bucket{{op=\"{}\",le=\"{:g}\"}} "
+                "{}\n",
+                name, leSeconds, cumulative);
+        }
+        const std::uint64_t count = hist.SampleCount(op);
+        text += fmt::format("kvc_tt_io_duration_full_seconds_bucket{{op=\"{}\",le=\"+Inf\"}} {}\n",
+                            name, count);
+        text += fmt::format("kvc_tt_io_duration_full_seconds_sum{{op=\"{}\"}} {:.9}\n", name,
+                            static_cast<double>(snapshot.totals.latencyNsByOp[op]) / 1e9);
+        text += fmt::format("kvc_tt_io_duration_full_seconds_count{{op=\"{}\"}} {}\n", name, count);
     }
     // ---- counter 族：分接口操作数与流量 ----
     text +=
@@ -128,6 +150,21 @@ std::string RenderPrometheusText(const MetricsSnapshot &snapshot)
         "keys).\n";
     text += "# TYPE kvc_tt_notfound_total counter\n";
     text += fmt::format("kvc_tt_notfound_total {}\n", snapshot.totals.notFound);
+    // ---- counter：机器级 RDMA 网卡流量（启动基线起；多实例同机时为整卡共享口径）----
+    if (snapshot.rdmaValid) {
+        text +=
+            "# HELP kvc_tt_rdma_xmit_bytes_total Machine-level RDMA NIC bytes transmitted "
+            "since process start (whole-NIC counter, per configured device).\n";
+        text += "# TYPE kvc_tt_rdma_xmit_bytes_total counter\n";
+        text += fmt::format("kvc_tt_rdma_xmit_bytes_total{{device=\"{}\"}} {}\n",
+                            snapshot.rdmaDevice, snapshot.rdmaXmitBytes);
+        text +=
+            "# HELP kvc_tt_rdma_rcv_bytes_total Machine-level RDMA NIC bytes received since "
+            "process start (whole-NIC counter, per configured device).\n";
+        text += "# TYPE kvc_tt_rdma_rcv_bytes_total counter\n";
+        text += fmt::format("kvc_tt_rdma_rcv_bytes_total{{device=\"{}\"}} {}\n",
+                            snapshot.rdmaDevice, snapshot.rdmaRcvBytes);
+    }
     text += "# HELP kvc_tt_uptime_seconds Seconds since the scheduler run started.\n";
     text += "# TYPE kvc_tt_uptime_seconds gauge\n";
     text += fmt::format("kvc_tt_uptime_seconds {:.3}\n", snapshot.uptimeSecs);

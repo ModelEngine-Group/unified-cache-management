@@ -119,7 +119,9 @@ private:
     int runtimeSecs_{0};
     int loopLimit_{0};
     std::chrono::steady_clock::time_point startTime_{};
-    int p99IntervalSecs_{0};                 // 0 禁用
+    int p99IntervalSecs_{0};  // 0 禁用
+    std::string rdmaDevice_;  // 空串自动探测
+    int rdmaDevicePort_{1};
     std::uint64_t rateLimitBytesPerSec_{0};  // rateMutex_ 保护本组窗口状态
     std::mutex rateMutex_;
     std::chrono::steady_clock::time_point rateWindowStart_{};

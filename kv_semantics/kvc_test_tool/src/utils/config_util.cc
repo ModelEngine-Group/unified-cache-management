@@ -152,6 +152,13 @@ bool ConfigUtil::Check(std::string &err)
               " (expected 1-65535)";
         return false;
     }
+
+    const int rdmaDevicePort = GetMetricsRdmaDevicePort();
+    if (rdmaDevicePort < 1) {
+        err = "invalid metrics_rdma_device_port: " + std::to_string(rdmaDevicePort) +
+              " (expected >= 1)";
+        return false;
+    }
     return true;
 }
 
@@ -168,6 +175,9 @@ void ConfigUtil::Print() const
     LOG_INFO("p99_interval_s={}", GetP99IntervalSecs());
     LOG_INFO("metrics_exporter={}", GetMetricsExporter() ? "on" : "off");
     LOG_INFO("metrics_exporter_port={}", GetMetricsExporterPort());
+    LOG_INFO("metrics_rdma_device={}",
+             GetMetricsRdmaDevice().empty() ? "(auto)" : GetMetricsRdmaDevice());
+    LOG_INFO("metrics_rdma_device_port={}", GetMetricsRdmaDevicePort());
     LOG_INFO("startcoreid={}", GetStartCoreId());
     LOG_INFO("numjobs={}", GetNumJobs());
     LOG_INFO("buffersize={}", GetBufferSize());

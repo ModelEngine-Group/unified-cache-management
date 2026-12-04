@@ -142,6 +142,8 @@ bool Scheduler::PrepareExecutors(const ConfigUtil &config, std::string &err)
     }
     LOG_INFO("Scheduler: {} executors prepared (startcoreid={})", executors_.size(), startCoreId_);
     p99IntervalSecs_ = config.GetP99IntervalSecs();
+    rdmaDevice_ = config.GetMetricsRdmaDevice();
+    rdmaDevicePort_ = config.GetMetricsRdmaDevicePort();
     // 采集器注册须先于 StartExporter/Start：两线程均无锁遍历 collectors_
     for (const auto &executor : executors_) {
         metricsManager_.AddCollector(&executor->GetMetricsCollector());
@@ -161,7 +163,7 @@ bool Scheduler::Run(const RequestManager &requestManager, int testmode, int runt
         return false;
     }
 
-    metricsManager_.Start(p99IntervalSecs_);
+    metricsManager_.Start(p99IntervalSecs_, rdmaDevice_, rdmaDevicePort_);
 
     // 任务流按 sleep 步骤切段；不以 sleep 结尾时补收尾段，全 sleep 流形成多个空段（仍逐段停顿）
     segments_.clear();

@@ -62,6 +62,7 @@ void MetricsCollector::RecordTask(OpType op, std::size_t entryCount, std::uint64
             buf[latencySamplePos_[bucket]] = static_cast<std::uint32_t>(latencyNs / 1000);
             latencySamplePos_[bucket] = (latencySamplePos_[bucket] + 1) % buf.size();
             if (latencySampleCount_[bucket] < buf.size()) { ++latencySampleCount_[bucket]; }
+            histogram_.Add(bucket, static_cast<std::uint32_t>(latencyNs / 1000));
         }
     }
 }
@@ -110,4 +111,10 @@ void MetricsCollector::AppendLatencySamplesUs(std::vector<std::uint32_t> (&out)[
                            buf.begin() + static_cast<std::ptrdiff_t>(pos));
         }
     }
+}
+
+void MetricsCollector::AppendHistogram(LatencyHistogram &out) const
+{
+    const std::lock_guard<std::mutex> lock(samplesMutex_);
+    out += histogram_;
 }
