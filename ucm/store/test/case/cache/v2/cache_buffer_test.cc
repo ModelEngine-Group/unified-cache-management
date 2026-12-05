@@ -14,8 +14,11 @@
 #include <new>
 #include <optional>
 #include <set>
+#include <string>
 #include <thread>
 #include <type_traits>
+#include <unistd.h>
+#include <utility>
 #include <vector>
 
 namespace UC::Cache2 {
@@ -85,6 +88,8 @@ struct BufferTestAccess {
 
     static CtrlLayout& Layout(Buffer& buffer) { return buffer.ctrl_.Layout(); }
 
+    static size_t ReservedSlots(const Buffer& buffer) { return buffer.reservedSlots_; }
+
     static size_t BucketOf(Buffer& buffer, const Detail::BlockId& blockId, size_t offset = 0)
     {
         return buffer.HashKey(blockId, offset);
@@ -134,6 +139,25 @@ protected:
 
     void TearDown() override { ::operator delete(memory_, std::align_val_t{64}); }
 };
+
+TEST(Cache2BufferPartitionTest, RoundsLoadExclusiveSlotsUpForThreeRanks)
+{
+    Config config;
+    config.uniqueId = "cache2_reserved_slots_" + std::to_string(::getpid());
+    config.deviceId = -1;
+    config.shardSize = 4096;
+    config.blockSize = config.shardSize;
+    config.bufferCapacity = config.shardSize * 3072;
+    config.localRankSize = 3;
+    const std::vector<std::pair<size_t, size_t>> cases{{1024, 342}, {1023, 341}, {0, 0}};
+    for (const auto& [requested, expected] : cases) {
+        config.loadExclusiveBufferNumber = requested;
+        Buffer buffer;
+        const auto status = buffer.Setup(config);
+        ASSERT_TRUE(status.Success()) << status.ToString();
+        EXPECT_EQ(expected, BufferTestAccess::ReservedSlots(buffer));
+    }
+}
 
 TEST_F(Cache2BufferTest, LayerOffsetsUseDevelopHashMixAndSeparateBuckets)
 {

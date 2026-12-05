@@ -54,6 +54,7 @@ struct DataOptions {
     size_t slotsPerRank{0};
     size_t setupTimeoutMs{600000};                 /* whole-Setup budget; 0 means no wait */
     bool requireHostDeviceAddress{false};          /* derived from the copy mode, not a switch */
+    bool numaBindingEnabled{true};
     std::optional<int32_t> deviceNumaNode{};  /* device-layer probe; empty when unknown */
     std::optional<size_t> fallbackNumaRank{}; /* worker/device index for round-robin fallback */
 };
@@ -187,14 +188,16 @@ public:
         backendOptions.rankBytes = slotSize * nSlotsPerRank;
         backendOptions.requireHostDeviceAddress = options.requireHostDeviceAddress;
         backendOptions.deadline = deadline;
-        auto placement = Numa::Resolve(options.deviceNumaNode, options.fallbackNumaRank);
-        if (!placement) {
-            UC_ERROR("cache2 numa placement failed: owner={} device={} status={}", myRank,
-                     options.deviceId, placement.Error());
-            return {placement.Error().Underlying(),
-                    fmt::format("numa placement failed: {}", placement.Error())};
+        if (options.numaBindingEnabled) {
+            auto placement = Numa::Resolve(options.deviceNumaNode, options.fallbackNumaRank);
+            if (!placement) {
+                UC_ERROR("cache2 numa placement failed: owner={} device={} status={}", myRank,
+                         options.deviceId, placement.Error());
+                return {placement.Error().Underlying(),
+                        fmt::format("numa placement failed: {}", placement.Error())};
+            }
+            backendOptions.localPlacement = placement.Value();
         }
-        backendOptions.localPlacement = placement.Value();
         Status status = Status::OK();
         try {
             status = backend->Setup(backendOptions);

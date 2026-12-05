@@ -77,6 +77,7 @@ struct Config {
     /* Aggregation uses one stream for its batched copies. */
     bool ioAggregation{false};
     size_t localRankSize{8};
+    bool numaBindingEnabled{true};
     /* Connector-derived hints, never user configuration. detectedNumaNode is the
      * accelerator's real NUMA affinity, absent when topology does not expose
      * one. When affinity is absent or unavailable, fallbackNumaRank supplies the
@@ -128,6 +129,7 @@ struct Config {
         // HMA's FA default must respect the runtime's copy capabilities.
         config.ioAggregation = config.ioAggregation && UCM_RUNTIME_ASCEND_IO_AGGREGATION;
         dict.GetNumber("local_rank_size", config.localRankSize);
+        dict.Get("cache_numa_binding_enable", config.numaBindingEnabled);
         if (dict.Contains("cache_detected_numa_node")) {
             int32_t numaNode = 0;
             dict.GetNumber("cache_detected_numa_node", numaNode);
@@ -189,11 +191,13 @@ struct Config {
         if (localRankSize == 0) {
             return Status::InvalidParam("invalid local rank size({})", localRankSize);
         }
-        if (detectedNumaNode.has_value() && *detectedNumaNode < 0) {
-            return Status::InvalidParam("invalid detected numa node({})", *detectedNumaNode);
-        }
-        if (fallbackNumaRank.has_value() && *fallbackNumaRank < 0) {
-            return Status::InvalidParam("invalid fallback numa rank({})", *fallbackNumaRank);
+        if (numaBindingEnabled) {
+            if (detectedNumaNode.has_value() && *detectedNumaNode < 0) {
+                return Status::InvalidParam("invalid detected numa node({})", *detectedNumaNode);
+            }
+            if (fallbackNumaRank.has_value() && *fallbackNumaRank < 0) {
+                return Status::InvalidParam("invalid fallback numa rank({})", *fallbackNumaRank);
+            }
         }
         return Status::OK();
     }
@@ -229,6 +233,7 @@ struct Config {
         UC_INFO("Set {}::CacheIOAggregation to {}.", ns, ioAggregation);
         UC_INFO("Set {}::UseGdr to {}.", ns, useGdr);
         UC_INFO("Set {}::LocalRankSize to {}.", ns, localRankSize);
+        UC_INFO("Set {}::NumaBindingEnabled to {}.", ns, numaBindingEnabled);
         if (detectedNumaNode.has_value()) {
             UC_INFO("Set {}::DetectedNumaNode to {}.", ns, *detectedNumaNode);
         }

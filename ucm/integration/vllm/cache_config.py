@@ -93,10 +93,10 @@ def _fallback_numa_rank(device_id: int) -> int:
     return rank
 
 
-def configure_cache_numa(
-    config: dict[str, Any], device: Any, device_id: int
-) -> None:
+def configure_cache_numa(config: dict[str, Any], device: Any, device_id: int) -> None:
     """Pass device affinity and the device index used if that node is unavailable."""
+    if not config.get("cache_numa_binding_enable", True):
+        return
     node = device.get_numa_node(device_id)
     if node is not None:
         config["cache_detected_numa_node"] = node
