@@ -32,25 +32,29 @@ suite by default. The recipe for each row is in [TEST.md](TEST.md).
 
 | Location or kind of change | Native build required | Suggested verification |
 | --- | --- | --- |
-| `ucm/integration/**/*.py`, `ucm/*.py` | no | run the related pytest; without a matching test, do an import and a minimal smoke test |
+| `ucm/**/*.py` | no | run the related pytest; without a matching test, do an import and a minimal smoke test |
 | `toolkit/**` | no | `python -m pytest toolkit/tests -q` |
 | `test/**` | no | run the tests involved in this change |
 | `docs/**`, `*.md` | no | `python -m pytest -q docs/docs-site/tests` |
-| `ucm/**/*.cc`, `**/CMakeLists.txt`, `setup.py`, `version.ini` | yes | build and run CTest |
-| connector or KV layout behavior in `ucm/integration/**` | usually not | run `ucm-toolkit run model-check` first, then verify on a device as the change requires |
+| `**/*.cc`, `**/*.cpp`, `**/*.h`, `**/*.cu`, `**/CMakeLists.txt`, `cmake/**`, `setup.py`, `version.ini` | yes | build and run CTest |
+| connector or KV layout behavior in `ucm/integration/**` | usually not | run `ucm-toolkit run model-check` first (not yet on `develop`; see [TEST.md](TEST.md)), then verify on a device as the change requires |
 | `.github/release/**` | no | `python -m pytest -q .github/release/tests` |
 
-CI triggers the native Wheel build matrix only when `ucm/*`, `CMakeLists.txt`, `setup.py`,
-`pyproject.toml`, `MANIFEST.in`, `version.ini` or `scripts/materialize_version.py` change; a
-documentation-only or test-only change does not need a native build locally.
+CI triggers the native Wheel build matrix when a change touches `ucm/*`, `CMakeLists.txt`,
+`cmake/*`, `setup.py`, `pyproject.toml`, `MANIFEST.in`, `version.ini`, `ucm_patch.pth`,
+`requirements-build.txt`, the root `README.md`/`LICENSE`, `scripts/materialize_version.py`, and
+several `.github/release/**` and workflow paths, among others. A change under `docs/` or `test/`
+does not trigger it; the authoritative list is the `build-impact` step in
+`.github/workflows/pull-request.yml`.
 
 ## Non-negotiable rules
 
 - When only Python files change, do not run `pip install -e .`: that command recompiles the C++
   part. The Python part of `ucm` imports without the native extension.
 - A filtered pytest run that reports `0 collected` or exits with code 5 ran nothing; it is not
-  evidence of anything passing. Cases under `test/suites/Unit/` have no markers yet — run them by
-  passing the directory or file directly.
+  evidence of anything passing. Cases under `test/suites/Unit/` mostly carry no
+  `stage`/`feature`/`platform` markers yet, so `--stage=0` selects almost none of them — run unit
+  tests by passing the directory or file directly.
 - Documentation changes keep `docs/docs-site/docs/en/**` and `docs/docs-site/docs/zh/**` paired
   one to one, or the `Docs · Bilingual files` check fails.
 - Confirm impact and compatibility before touching `UcmKVStoreBaseV1`, the persisted block layout,
