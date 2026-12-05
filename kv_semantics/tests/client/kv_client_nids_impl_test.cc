@@ -511,14 +511,12 @@ TEST(KvClientNidsStandaloneTest, DeviceIdOverrideReachesLibrary)
     EXPECT_EQ(nids_stub_last_init_device_id(), 3);
 }
 
-TEST(KvClientNidsStandaloneTest, BatchesAreChunkedByMaxBatchEntries)
+TEST(KvClientNidsStandaloneTest, SendsWholeRequestAsOneCall)
 {
     nids_stub_reset();
     nids_stub_reset_regions();
-    auto config = MakeConfig();
-    config.attrs["nids.max_batch_entries"] = "2";
     auto client = CreateKvClientNids();
-    ASSERT_TRUE(client->Init(config).ok());
+    ASSERT_TRUE(client->Init(MakeConfig()).ok());
 
     std::vector<MemoryRegion> regions{MakeRegion(kBaseAddr, kRegionBytes)};
     std::vector<RegisteredMemory> registered;
@@ -537,14 +535,74 @@ TEST(KvClientNidsStandaloneTest, BatchesAreChunkedByMaxBatchEntries)
     ASSERT_EQ(result.entryStatus.size(), 5U);
     for (const auto& entryStatus : result.entryStatus) { EXPECT_TRUE(entryStatus.ok()); }
 
-    ASSERT_EQ(nids_stub_call_count(), 3U);
+    // The client never splits: one request maps to exactly one ABI call.
+    ASSERT_EQ(nids_stub_call_count(), 1U);
+    const auto* call = nids_stub_call(0);
+    ASSERT_NE(call, nullptr);
+    EXPECT_EQ(call->count, 5U);
+    EXPECT_EQ(call->handles[0], registered[0].handle);
+    EXPECT_EQ(call->mr_offsets[4], 4 * kBlockBytes);
+    EXPECT_EQ(call->storage_offsets[4], 4U);
+}
+
+TEST(KvClientNidsStandaloneTest, RejectsRequestsAboveMaxIoCount)
+{
+    nids_stub_reset();
+    nids_stub_reset_regions();
+    auto config = MakeConfig();
+    config.attrs["nids.max_io_count"] = "2";
+    auto client = CreateKvClientNids();
+    ASSERT_TRUE(client->Init(config).ok());
+
+    std::vector<MemoryRegion> regions{MakeRegion(kBaseAddr, kRegionBytes)};
+    std::vector<RegisteredMemory> registered;
+    ASSERT_TRUE(client->RegisterRegions(regions, registered).ok());
+    ASSERT_EQ(registered.size(), 1U);
+
+    std::vector<KVBuffer> entries;
+    for (std::uint64_t index = 0; index < 3; ++index) {
+        entries.emplace_back(MakeBuffer(registered[0].handle, kBaseAddr + index * kBlockBytes,
+                                        kBlockBytes, static_cast<std::uint32_t>(index), index));
+    }
+    TaskId taskId = kInvalidTaskId;
+    const auto entriesStatus = client->StoreAsync(entries, taskId);
+    EXPECT_EQ(entriesStatus.code, StatusCode::INVALID_ARGUMENT);
+    EXPECT_EQ(taskId, kInvalidTaskId);
+
+    // The same cap applies to key-based requests, and nothing reaches the library.
+    std::vector<CacheKey> keys{CacheKey::FromBytes(MakeBinaryKey(1)),
+                               CacheKey::FromBytes(MakeBinaryKey(2)),
+                               CacheKey::FromBytes(MakeBinaryKey(3))};
+    const auto keysStatus = client->QueryAsync(keys, taskId);
+    EXPECT_EQ(keysStatus.code, StatusCode::INVALID_ARGUMENT);
+    EXPECT_EQ(taskId, kInvalidTaskId);
+    EXPECT_EQ(nids_stub_call_count(), 0U);
+}
+
+TEST(KvClientNidsStandaloneTest, AcceptsRequestAtMaxIoCount)
+{
+    nids_stub_reset();
+    nids_stub_reset_regions();
+    auto config = MakeConfig();
+    config.attrs["nids.max_io_count"] = "2";
+    auto client = CreateKvClientNids();
+    ASSERT_TRUE(client->Init(config).ok());
+
+    std::vector<MemoryRegion> regions{MakeRegion(kBaseAddr, kRegionBytes)};
+    std::vector<RegisteredMemory> registered;
+    ASSERT_TRUE(client->RegisterRegions(regions, registered).ok());
+
+    std::vector<KVBuffer> entries;
+    for (std::uint64_t index = 0; index < 2; ++index) {
+        entries.emplace_back(MakeBuffer(registered[0].handle, kBaseAddr + index * kBlockBytes,
+                                        kBlockBytes, static_cast<std::uint32_t>(index), index));
+    }
+    TaskId taskId = kInvalidTaskId;
+    ASSERT_TRUE(client->StoreAsync(entries, taskId).ok());
+    TaskResult result;
+    EXPECT_TRUE(client->Wait(taskId, 1000, result).ok());
+    ASSERT_EQ(nids_stub_call_count(), 1U);
     EXPECT_EQ(nids_stub_call(0)->count, 2U);
-    EXPECT_EQ(nids_stub_call(1)->count, 2U);
-    EXPECT_EQ(nids_stub_call(2)->count, 1U);
-    // The chunk offsets keep the caller's entry order.
-    EXPECT_EQ(nids_stub_call(1)->handles[0], registered[0].handle);
-    EXPECT_EQ(nids_stub_call(1)->mr_offsets[0], 2 * kBlockBytes);
-    EXPECT_EQ(nids_stub_call(2)->storage_offsets[0], 4U);
 }
 
 TEST(KvClientNidsStandaloneTest, ConfigSelectsNidsBackend)

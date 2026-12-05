@@ -2,9 +2,9 @@
 
 `KvClientNidsImpl` is the second implementation of `kv::KvClient`. It bypasses the `src/trans`
 transport layer entirely: it loads `librdma.so` with `dlopen` at runtime and performs KV IO through
-the [NIDS KV C ABI](../../../../nids_abi/NIDS_KV_ABI.md). Both implementations share the public
-interface, key normalization and status codes, so callers (`libasustore.so`, `kv-test`) do not need
-to distinguish them.
+the [NIDS KV C ABI](../../../third_party/nids_abi/NIDS_KV_ABI.md). Both implementations share the
+public interface, key normalization and status codes, so callers (`libasustore.so`, `kv-test`) do not
+need to distinguish them.
 
 ## Build
 
@@ -15,9 +15,11 @@ cmake -S kv_semantics -B build-kv -DBUILD_KV_CLIENT_NIDS=ON   # ON by default
 - With `-DBUILD_KV_CLIENT_NIDS=OFF` the tree still compiles: the NIDS sources are excluded and
   `client.backend=nids` fails `Init` with an explicit `UNSUPPORTED` status, leaving the ASU
   transport path untouched.
-- The ABI headers live in `nids_abi/` at the repository root and are located through the CMake
-  variable `KV_NIDS_ABI_DIR` (default `kv_semantics/../nids_abi`). They stay a private dependency and
-  never appear in the public `include/` surface.
+- The ABI headers are vendored under
+  [`kv_semantics/third_party/nids_abi/`](../../../third_party/nids_abi/README.md) and located through
+  the CMake variable `KV_NIDS_ABI_DIR`, which defaults to that directory (point it at an external
+  checkout to compare against a delivery). They stay a private dependency and never appear in the
+  public `include/` surface.
 
 ## Selecting the backend
 
@@ -44,7 +46,7 @@ Keys in `KvClientConfig::attrs` (a `key=value` file uses the same names):
 | `nids.agent_config_path` | no | agent disabled | |
 | `nids.device_id` | no | `transportConfigs[0].deviceId`, then `-1` | `-1` keeps the current ACL device |
 | `nids.kv_ns_id` | no | `0` | namespace used when the request has no `IoOptions::kvns` |
-| `nids.max_batch_entries` | no | `256` | maximum entries per ABI call; larger requests are chunked |
+| `nids.max_io_count` | no | `4096` | IOs allowed in one request; above it the submit fails with `INVALID_ARGUMENT`, never split |
 | `client.backend` | no | `asu` | `nids` selects this implementation |
 
 The UCM `AsuStore` equivalents are `asu_backend: nids`, `asu_nids_main_config_path`,
@@ -68,9 +70,12 @@ namespace keeps coming from `kv_ns_ids` (the second entry for `_fawa_wa` deploym
 4. **Blocking wait**: `Wait` blocks inside `nids_kv_wait`. librdma enforces the timeout and reports
    `NIDS_KV_ERR_WAIT_TIMEOUT`, mapped to `StatusCode::TIMEOUT`; the `timeoutMs` argument is not used
    for timing.
-5. **Asynchronous submission**: the `*Async` calls only validate and enqueue; a client worker thread
-   invokes the ABI. `Check` never consumes a task, `Wait` always consumes it, including on timeout.
-6. **`Check` probes `nids_kv_check`**: once a task is submitted, every chunk's `nids_task_id` is
+5. **Asynchronous submission, no client-side batching**: the `*Async` calls only validate and
+   enqueue; a client worker thread invokes the ABI. One request maps to exactly one ABI task and one
+   ABI call - how the library batches internally is its business. A request above
+   `nids.max_io_count` (default 4096) fails at submit time with `INVALID_ARGUMENT`, and the caller
+   splits. `Check` never consumes a task, `Wait` always consumes it, including on timeout.
+6. **`Check` probes `nids_kv_check`**: once a task is submitted, its `nids_task_id` is
    probed for its completion flag (non-blocking and non-consuming; the library guarantees the probe is
    safe against a concurrent `nids_kv_wait`). An unknown task id counts as completed, matching the ABI
    contract. A failed probe reports "completed" so the caller proceeds to `Wait`, which surfaces the
@@ -111,5 +116,5 @@ Per-entry 4-bit protocol status: `0→OK`, `1→ENTRY_RETRY_ADVISED`, `2→ENTRY
 failures, address backfill, submission failures, wait timeouts, `BUFFER_TOO_SMALL`, per-entry
 statuses and existence/delete bitmaps, while recording every argument of every call.
 `tests/client/kv_client_nids_impl_test.cc` points `nids.library_path` at that double and covers
-loading/version checks, registration constraints, argument translation, chunking, status mapping,
-retirement and shared-context behavior without any hardware.
+loading/version checks, registration constraints, argument translation, the one-call-per-request rule
+and its limit, status mapping, retirement and shared-context behavior without any hardware.

@@ -39,11 +39,13 @@ option(BUILD_KV_CLIENT_PROVIDER_AIV "Build KV AIV trans provider (requires exter
 # NIDS backend: resolves the librdma.so C ABI at runtime, so it needs no link
 # dependency beyond libdl and is enabled by default.
 option(BUILD_KV_CLIENT_NIDS "Build the KV NIDS (librdma.so) client backend" ON)
-set(KV_NIDS_ABI_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../nids_abi" CACHE PATH
-    "Directory holding the NIDS KV C ABI headers (nids_kv_abi.h).")
+set(KV_NIDS_ABI_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/nids_abi" CACHE PATH
+    "Directory holding the vendored NIDS KV C ABI headers (nids_kv_abi.h).")
 if(BUILD_KV_CLIENT_NIDS AND NOT EXISTS "${KV_NIDS_ABI_DIR}/nids_kv_abi.h")
     message(FATAL_ERROR
-        "BUILD_KV_CLIENT_NIDS requires nids_kv_abi.h under KV_NIDS_ABI_DIR=${KV_NIDS_ABI_DIR}")
+        "BUILD_KV_CLIENT_NIDS requires nids_kv_abi.h under KV_NIDS_ABI_DIR=${KV_NIDS_ABI_DIR} "
+        "(vendored copy: kv_semantics/third_party/nids_abi); pass -DBUILD_KV_CLIENT_NIDS=OFF "
+        "to build without the NIDS backend")
 endif()
 
 if(RUNTIME_ENVIRONMENT STREQUAL "cuda" AND

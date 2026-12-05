@@ -37,8 +37,9 @@ namespace {
 
 // NIDS requires per-entry block lengths to be 512 byte aligned.
 constexpr std::uint64_t kEntryAlignmentBytes = 512;
-constexpr std::size_t kDefaultMaxBatchEntries = 256;
-constexpr const char* kSubBatchCanceled = "nids sub-batch skipped after a failure";
+constexpr const char* kRequestCanceled = "nids request canceled after a failure";
+// Default cap on IOs per request; the client never splits a request itself.
+constexpr std::size_t kDefaultMaxIoCount = 4096;
 // How long Shutdown waits for callers blocked inside nids_kv_wait to return.
 constexpr std::uint64_t kShutdownWaiterTimeoutMs = 5000;
 
@@ -110,15 +111,16 @@ Status KvClientNidsImpl::Init(const KvClientConfig& config)
         deviceId = config.transportConfigs.front().deviceId;
     }
 
-    std::size_t maxBatchEntries = kDefaultMaxBatchEntries;
-    const auto batchAttr = GetAttr(attrs, {"nids.max_batch_entries", "nids_max_batch_entries"});
-    if (!batchAttr.empty()) {
-        const auto parsed = ParseConfigUint64(batchAttr, 0);
-        if (parsed == 0) {
+    std::size_t maxIoCount = kDefaultMaxIoCount;
+    const auto ioCountAttr = GetAttr(attrs, {"nids.max_io_count", "nids_max_io_count"});
+    if (!ioCountAttr.empty()) {
+        const auto parsed = ParseConfigUint64(ioCountAttr, 0);
+        if (parsed == 0 || parsed > std::numeric_limits<std::uint32_t>::max()) {
             return Status::Error(StatusCode::INVALID_ARGUMENT,
-                                 "invalid nids.max_batch_entries='" + batchAttr + "'");
+                                 "invalid nids.max_io_count='" + ioCountAttr + "', expected 1.." +
+                                     std::to_string(std::numeric_limits<std::uint32_t>::max()));
         }
-        maxBatchEntries = static_cast<std::size_t>(parsed);
+        maxIoCount = static_cast<std::size_t>(parsed);
     }
 
     std::uint32_t configuredNamespaceId = 0;
@@ -158,7 +160,7 @@ Status KvClientNidsImpl::Init(const KvClientConfig& config)
 
     keyResolver_ = CreateDefaultKeyResolver(config.keyResolution, configuredNamespaceId);
     configuredNamespaceId_ = configuredNamespaceId;
-    maxBatchEntries_ = maxBatchEntries;
+    maxIoCount_ = maxIoCount;
 
     valueSizesByKvnsid_.clear();
     for (const auto& [namespaceName, bytes] : config.namespaceValueSizes) {
@@ -186,8 +188,8 @@ Status KvClientNidsImpl::Init(const KvClientConfig& config)
 
     KV_INFO(
         "KVClient[NIDS] initialized: client_id={}, library={}, main_config={}, device_id={}, "
-        "max_batch_entries={}, wait_timeout_ms={} (enforced inside librdma)",
-        config_.clientId, context.loadedPath(), mainConfigPath, deviceId, maxBatchEntries,
+        "max_io_count={}, wait_timeout_ms={} (enforced inside librdma)",
+        config_.clientId, context.loadedPath(), mainConfigPath, deviceId, maxIoCount,
         config.defaultWaitTimeoutMs);
     return Status::OK();
 }
@@ -284,6 +286,17 @@ std::uint32_t KvClientNidsImpl::ResolveKvnsid(const IoOptions& options) const
     return HashNamespace(options.kvns);
 }
 
+Status KvClientNidsImpl::CheckIoCount(std::size_t count, const char* opName) const
+{
+    // The client never splits a request: batching belongs to the library, and the
+    // caller is expected to keep one submission within the configured cap.
+    if (count <= maxIoCount_) { return Status::OK(); }
+    return Status::Error(StatusCode::INVALID_ARGUMENT,
+                         std::string{opName} + " received " + std::to_string(count) +
+                             " IOs, above nids.max_io_count=" + std::to_string(maxIoCount_) +
+                             "; the client does not split requests, submit smaller batches");
+}
+
 Status KvClientNidsImpl::BuildEntry(const KVBuffer& buffer, std::uint64_t keyLow,
                                     Entry& entry) const
 {
@@ -338,6 +351,8 @@ Status KvClientNidsImpl::SubmitEntries(OpType opType, const std::vector<KVBuffer
 {
     taskId = kInvalidTaskId;
     if (!initialized_) { return NotInitialized(); }
+    const auto countStatus = CheckIoCount(entries.size(), "load/store");
+    if (!countStatus.ok()) { return countStatus; }
 
     auto task = std::make_shared<Task>();
     task->opType = opType;
@@ -367,6 +382,8 @@ Status KvClientNidsImpl::SubmitKeys(OpType opType, const std::vector<CacheKey>& 
 {
     taskId = kInvalidTaskId;
     if (!initialized_) { return NotInitialized(); }
+    const auto countStatus = CheckIoCount(keys.size(), "query/delete");
+    if (!countStatus.ok()) { return countStatus; }
 
     auto task = std::make_shared<Task>();
     task->opType = opType;
@@ -495,13 +512,12 @@ void KvClientNidsImpl::ProcessKeyTask(const TaskPtr& task)
     if (isQuery) { queryResult.exists.assign(total, 0); }
     Status resultStatus = Status::OK();
 
-    for (std::size_t begin = 0; begin < total; begin += maxBatchEntries_) {
-        const auto end = std::min(begin + maxBatchEntries_, total);
-        const auto count = static_cast<std::uint32_t>(end - begin);
-        std::vector<NidsKvBlockKey> blockKeys(count);
-        std::vector<std::uint8_t> flags(count, 0);
-        for (std::size_t index = 0; index < count; ++index) {
-            blockKeys[index].key_low = task->keys[begin + index];
+    if (total != 0) {
+        const auto count = static_cast<std::uint32_t>(total);
+        std::vector<NidsKvBlockKey> blockKeys(total);
+        std::vector<std::uint8_t> flags(total, 0);
+        for (std::size_t index = 0; index < total; ++index) {
+            blockKeys[index].key_low = task->keys[index];
             blockKeys[index].key_high = 0;
         }
 
@@ -513,38 +529,35 @@ void KvClientNidsImpl::ProcessKeyTask(const TaskPtr& task)
             code = api_.remove(task->kvnsid, blockKeys.data(), count, flags.data(), &deletedCount);
         }
         if (code != NIDS_KV_SUCCESS) {
-            const auto errorString = nids::NidsContext::Instance().ErrorString(code);
             resultStatus =
                 Status::Error(nids::MapNidsError(code),
                               std::string(isQuery ? "nids_kv_exist" : "nids_kv_delete") +
-                                  " failed: " + errorString + ", entries=" + std::to_string(count) +
+                                  " failed: " + nids::NidsContext::Instance().ErrorString(code) +
+                                  ", entries=" + std::to_string(count) +
                                   " kvnsid=" + std::to_string(task->kvnsid));
-            for (std::size_t index = begin; index < total; ++index) {
-                statuses[index] = index == begin
-                                      ? resultStatus
-                                      : Status::Error(StatusCode::CANCELED, kSubBatchCanceled);
+            statuses[0] = resultStatus;
+            for (std::size_t index = 1; index < total; ++index) {
+                statuses[index] = Status::Error(StatusCode::CANCELED, kRequestCanceled);
             }
-            break;
-        }
-
-        for (std::size_t index = 0; index < count; ++index) {
-            const auto position = begin + index;
-            if (isQuery) {
-                queryResult.exists[position] = flags[index] == 0 ? 0 : 1;
-                statuses[position] =
-                    flags[index] == 0
-                        ? Status::Error(StatusCode::ENTRY_KEY_NOT_EXIST, "key not exist")
-                        : Status::Error(StatusCode::ENTRY_KEY_EXIST, "key exist");
-            } else {
-                statuses[position] =
-                    flags[index] == 0
-                        ? Status::Error(StatusCode::ENTRY_DELETE_FAILED, "delete failed")
-                        : Status::OK();
-                if (!statuses[position].ok() && resultStatus.ok()) {
-                    // A delete that left keys behind is a partial failure, matching
-                    // how a rejected entry surfaces on the ASU transport path.
-                    resultStatus = Status::Error(StatusCode::PARTIAL_FAILED,
-                                                 "one or more nids deletes failed");
+        } else {
+            for (std::size_t index = 0; index < total; ++index) {
+                if (isQuery) {
+                    queryResult.exists[index] = flags[index] == 0 ? 0 : 1;
+                    statuses[index] =
+                        flags[index] == 0
+                            ? Status::Error(StatusCode::ENTRY_KEY_NOT_EXIST, "key not exist")
+                            : Status::Error(StatusCode::ENTRY_KEY_EXIST, "key exist");
+                } else {
+                    statuses[index] =
+                        flags[index] == 0
+                            ? Status::Error(StatusCode::ENTRY_DELETE_FAILED, "delete failed")
+                            : Status::OK();
+                    if (!statuses[index].ok() && resultStatus.ok()) {
+                        // A delete that left keys behind is a partial failure, matching
+                        // how a rejected entry surfaces on the ASU transport path.
+                        resultStatus = Status::Error(StatusCode::PARTIAL_FAILED,
+                                                     "one or more nids deletes failed");
+                    }
                 }
             }
         }
@@ -587,20 +600,17 @@ void KvClientNidsImpl::ProcessKeyTask(const TaskPtr& task)
 void KvClientNidsImpl::ProcessEntryTask(const TaskPtr& task)
 {
     const std::size_t total = task->entries.size();
-    std::vector<Chunk> chunks;
     Status failure = Status::OK();
-    std::size_t failedFrom = total;
 
-    for (std::size_t begin = 0; begin < total; begin += maxBatchEntries_) {
-        const auto end = std::min(begin + maxBatchEntries_, total);
-        const auto count = static_cast<std::uint32_t>(end - begin);
-        std::vector<std::uint64_t> handles(count);
-        std::vector<NidsKvBlockKey> blockKeys(count);
-        std::vector<std::uint64_t> mrOffsets(count);
-        std::vector<std::uint64_t> storageOffsets(count);
-        std::vector<std::uint32_t> blockLengths(count);
-        for (std::size_t index = 0; index < count; ++index) {
-            const auto& entry = task->entries[begin + index];
+    if (total != 0) {
+        const auto count = static_cast<std::uint32_t>(total);
+        std::vector<std::uint64_t> handles(total);
+        std::vector<NidsKvBlockKey> blockKeys(total);
+        std::vector<std::uint64_t> mrOffsets(total);
+        std::vector<std::uint64_t> storageOffsets(total);
+        std::vector<std::uint32_t> blockLengths(total);
+        for (std::size_t index = 0; index < total; ++index) {
+            const auto& entry = task->entries[index];
             handles[index] = entry.handle;
             blockKeys[index].key_low = entry.keyLow;
             blockKeys[index].key_high = 0;
@@ -609,30 +619,25 @@ void KvClientNidsImpl::ProcessEntryTask(const TaskPtr& task)
             blockLengths[index] = entry.blockLength;
         }
 
-        Chunk chunk{};
-        chunk.nidsTaskId = nids::NidsContext::Instance().NextTaskId();
-        chunk.begin = begin;
-        chunk.end = end;
+        const auto nidsTaskId = nids::NidsContext::Instance().NextTaskId();
         const auto code =
             task->opType == OpType::LOAD
-                ? api_.getBatch(chunk.nidsTaskId, task->kvnsid, handles.data(), blockKeys.data(),
+                ? api_.getBatch(nidsTaskId, task->kvnsid, handles.data(), blockKeys.data(),
                                 mrOffsets.data(), storageOffsets.data(), blockLengths.data(), count)
-                : api_.putBatch(chunk.nidsTaskId, task->kvnsid, handles.data(), blockKeys.data(),
+                : api_.putBatch(nidsTaskId, task->kvnsid, handles.data(), blockKeys.data(),
                                 mrOffsets.data(), storageOffsets.data(), blockLengths.data(),
                                 count);
-        if (code != NIDS_KV_SUCCESS) {
+        if (code == NIDS_KV_SUCCESS) {
+            task->nidsTaskId = nidsTaskId;
+        } else {
             failure =
                 Status::Error(nids::MapNidsError(code),
                               std::string(task->opType == OpType::LOAD ? "nids_kv_get_batch"
                                                                        : "nids_kv_put_batch") +
                                   " failed: " + nids::NidsContext::Instance().ErrorString(code) +
                                   ", entries=" + std::to_string(count) +
-                                  ", first_entry=" + std::to_string(begin) +
                                   " kvnsid=" + std::to_string(task->kvnsid));
-            failedFrom = begin;
-            break;
         }
-        chunks.emplace_back(chunk);
     }
 
     {
@@ -640,15 +645,14 @@ void KvClientNidsImpl::ProcessEntryTask(const TaskPtr& task)
         if (!failure.ok()) {
             task->dispatchStatus = failure;
             task->resultStatus = failure;
-            for (std::size_t index = failedFrom; index < total; ++index) {
-                task->entryStatus[index] =
-                    index == failedFrom ? failure
-                                        : Status::Error(StatusCode::CANCELED, kSubBatchCanceled);
+            task->entryStatus[0] = failure;
+            for (std::size_t index = 1; index < total; ++index) {
+                task->entryStatus[index] = Status::Error(StatusCode::CANCELED, kRequestCanceled);
             }
         }
-        task->chunks = std::move(chunks);
         task->submitted = true;
-        if (task->chunks.empty()) { task->completed = true; }
+        // Without a submitted ABI task there is nothing to wait for.
+        if (task->nidsTaskId == kInvalidTaskId) { task->completed = true; }
     }
     task->cv.notify_all();
 
@@ -664,17 +668,17 @@ bool KvClientNidsImpl::Check(TaskId taskId)
     auto task = FindTask(taskId);
     if (!task) { return true; }
 
-    std::vector<Chunk> chunks;
     bool submitted = false;
+    std::uint64_t nidsTaskId = kInvalidTaskId;
     {
         std::lock_guard<std::mutex> lock{task->mutex};
         // A finished control task, or a task Wait already drained, is complete.
         if (task->completed) { return true; }
         submitted = task->submitted;
-        chunks = task->chunks;
+        nidsTaskId = task->nidsTaskId;
     }
     // Still queued on the client worker: nothing has reached the library yet.
-    if (!submitted || chunks.empty()) { return false; }
+    if (!submitted || nidsTaskId == kInvalidTaskId) { return false; }
     // Older libraries expose no probe, so completion only shows up through Wait.
     if (api_.check == nullptr) { return false; }
 
@@ -687,17 +691,14 @@ bool KvClientNidsImpl::Check(TaskId taskId)
     }
     WaiterScope waiterScope{waitersMu_, waitersCv_, activeWaiters_};
 
-    for (const auto& chunk : chunks) {
-        std::uint8_t completed = 0;
-        if (api_.check(chunk.nidsTaskId, &completed) != NIDS_KV_SUCCESS) {
-            // Check is advisory: fall back to "looks complete" so the caller moves
-            // on to Wait, which surfaces the real error and consumes the task.
-            KV_DEBUG("nids_kv_check failed for nids_task_id={}", chunk.nidsTaskId);
-            return true;
-        }
-        if (completed == 0) { return false; }
+    std::uint8_t completed = 0;
+    if (api_.check(nidsTaskId, &completed) != NIDS_KV_SUCCESS) {
+        // Check is advisory: fall back to "looks complete" so the caller moves on to
+        // Wait, which surfaces the real error and consumes the task.
+        KV_DEBUG("nids_kv_check failed for nids_task_id={}", nidsTaskId);
+        return true;
     }
-    return true;
+    return completed != 0;
 }
 
 Status KvClientNidsImpl::Wait(TaskId taskId, std::uint64_t timeoutMs, TaskResult& result)
@@ -723,7 +724,6 @@ Status KvClientNidsImpl::Wait(TaskId taskId, std::uint64_t timeoutMs, TaskResult
         task->claimed = true;
     }
 
-    std::vector<Chunk> chunks;
     bool completed = false;
     {
         // Submission is fast and only runs on the client worker, so waiting for it
@@ -731,23 +731,11 @@ Status KvClientNidsImpl::Wait(TaskId taskId, std::uint64_t timeoutMs, TaskResult
         std::unique_lock<std::mutex> lock{task->mutex};
         task->cv.wait(lock, [&task] { return task->submitted || task->completed; });
         completed = task->completed;
-        chunks = task->chunks;
     }
 
-    if (!completed && !chunks.empty()) {
+    if (!completed) {
         Status resultStatus = Status::OK();
-        for (std::size_t index = 0; index < chunks.size(); ++index) {
-            const auto status = WaitChunk(chunks[index], task, resultStatus);
-            if (status.ok()) { continue; }
-            std::lock_guard<std::mutex> lock{task->mutex};
-            for (std::size_t next = index + 1; next < chunks.size(); ++next) {
-                for (auto position = chunks[next].begin; position < chunks[next].end; ++position) {
-                    task->entryStatus[position] =
-                        Status::Error(StatusCode::CANCELED, kSubBatchCanceled);
-                }
-            }
-            break;
-        }
+        (void)WaitTask(task, resultStatus);
         std::lock_guard<std::mutex> lock{task->mutex};
         task->completed = true;
     }
@@ -758,39 +746,43 @@ Status KvClientNidsImpl::Wait(TaskId taskId, std::uint64_t timeoutMs, TaskResult
     return status;
 }
 
-Status KvClientNidsImpl::WaitChunk(const Chunk& chunk, const TaskPtr& task, Status& resultStatus)
+Status KvClientNidsImpl::WaitTask(const TaskPtr& task, Status& resultStatus)
 {
-    const std::size_t count = chunk.end - chunk.begin;
-    if (count == 0) { return Status::OK(); }
+    std::uint64_t nidsTaskId = kInvalidTaskId;
+    std::size_t count = 0;
+    {
+        std::lock_guard<std::mutex> lock{task->mutex};
+        nidsTaskId = task->nidsTaskId;
+        count = task->entries.size();
+    }
+    if (nidsTaskId == kInvalidTaskId || count == 0) { return Status::OK(); }
     if (count > std::numeric_limits<std::uint32_t>::max()) {
-        return Status::Error(StatusCode::INTERNAL_ERROR, "nids chunk size exceeds uint32");
+        return Status::Error(StatusCode::INTERNAL_ERROR, "nids task size exceeds uint32");
     }
 
     std::vector<std::uint8_t> entryStatuses(count, 0);
     std::uint32_t outCount = 0;
-    auto code = api_.wait(chunk.nidsTaskId, NID_KV_WAIT_BLOCK, entryStatuses.data(),
+    auto code = api_.wait(nidsTaskId, NID_KV_WAIT_BLOCK, entryStatuses.data(),
                           static_cast<std::uint32_t>(count), &outCount);
     if (code == NIDS_KV_ERR_BUFFER_TOO_SMALL && outCount > count) {
         entryStatuses.assign(outCount, 0);
         outCount = 0;
-        code = api_.wait(chunk.nidsTaskId, NID_KV_WAIT_BLOCK, entryStatuses.data(), outCount,
-                         &outCount);
+        code = api_.wait(nidsTaskId, NID_KV_WAIT_BLOCK, entryStatuses.data(), outCount, &outCount);
     }
     if (code != NIDS_KV_SUCCESS) {
         auto status = Status::Error(
             nids::MapNidsError(code),
             "nids_kv_wait failed: " + nids::NidsContext::Instance().ErrorString(code) +
                 ", client_task_id=" + std::to_string(task->taskId) + ", nids_task_id=" +
-                std::to_string(chunk.nidsTaskId) + ", entries=" + std::to_string(count));
+                std::to_string(nidsTaskId) + ", entries=" + std::to_string(count));
         std::lock_guard<std::mutex> lock{task->mutex};
         if (resultStatus.ok()) {
             resultStatus = status;
             task->resultStatus = status;
         }
-        for (std::size_t index = chunk.begin; index < chunk.end; ++index) {
-            task->entryStatus[index] = index == chunk.begin
-                                           ? status
-                                           : Status::Error(StatusCode::CANCELED, kSubBatchCanceled);
+        for (std::size_t index = 0; index < count; ++index) {
+            task->entryStatus[index] =
+                index == 0 ? status : Status::Error(StatusCode::CANCELED, kRequestCanceled);
         }
         KV_ERROR("ASU nids wait failed: client_task_id={} code={} message={}", task->taskId,
                  static_cast<int>(status.code), status.message);
@@ -818,7 +810,7 @@ Status KvClientNidsImpl::WaitChunk(const Chunk& chunk, const TaskPtr& task, Stat
                 Status::Error(StatusCode::PARTIAL_FAILED, "one or more nids entries failed");
         }
         for (std::size_t index = 0; index < count; ++index) {
-            task->entryStatus[chunk.begin + index] = std::move(mapped[index]);
+            task->entryStatus[index] = std::move(mapped[index]);
         }
     }
     return Status::OK();

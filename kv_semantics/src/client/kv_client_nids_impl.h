@@ -87,13 +87,7 @@ private:
         std::uint32_t blockLength{0};
     };
 
-    // One submitted ABI task covering entries [begin, end).
-    struct Chunk {
-        std::uint64_t nidsTaskId{0};
-        std::size_t begin{0};
-        std::size_t end{0};
-    };
-
+    // One client request; it maps to at most one ABI task.
     struct Task {
         TaskId taskId{kInvalidTaskId};
         OpType opType{OpType::LOAD};
@@ -102,7 +96,9 @@ private:
         std::vector<Entry> entries;
         std::vector<std::uint64_t> keys;
         std::vector<Status> entryStatus;
-        std::vector<Chunk> chunks;
+        // The client submits one ABI task per request; batching inside the library
+        // is its business, and the request size is capped by maxIoCount_.
+        std::uint64_t nidsTaskId{kInvalidTaskId};
         Status dispatchStatus{Status::OK()};
         Status resultStatus{Status::OK()};
         std::optional<QueryResult> queryResult;
@@ -146,6 +142,8 @@ private:
                          const IoOptions& options);
     // Resolves the request namespace; empty options.kvns falls back to the configured id.
     std::uint32_t ResolveKvnsid(const IoOptions& options) const;
+    // Rejects requests above maxIoCount_; the client never splits a request.
+    Status CheckIoCount(std::size_t count, const char* opName) const;
     // Translates one buffer into NIDS arguments, validating the registered region.
     Status BuildEntry(const KVBuffer& buffer, std::uint64_t keyLow, Entry& entry) const;
     Status Enqueue(const TaskPtr& task);
@@ -162,8 +160,8 @@ private:
     TaskPtr FindTask(TaskId taskId) const;
     void RemoveTask(TaskId taskId);
     Status BuildResult(const TaskPtr& task, TaskResult& result) const;
-    // Waits one submitted ABI task and writes its entry statuses back.
-    Status WaitChunk(const Chunk& chunk, const TaskPtr& task, Status& resultStatus);
+    // Blocks on nids_kv_wait for the task's ABI task and writes entry statuses back.
+    Status WaitTask(const TaskPtr& task, Status& resultStatus);
 
     Status NotInitialized() const;
 
@@ -172,7 +170,8 @@ private:
     nids::NidsApi api_{};
     std::unique_ptr<KeyResolver> keyResolver_;
     std::uint32_t configuredNamespaceId_{0};
-    std::size_t maxBatchEntries_{256};
+    // Upper bound on IOs per request (nids.max_io_count, default 4096).
+    std::size_t maxIoCount_{4096};
 
     // producerMu_ serializes submission with the shutdown boundary.
     std::mutex producerMu_;

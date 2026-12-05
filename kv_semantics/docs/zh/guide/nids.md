@@ -1,7 +1,8 @@
 # NIDS 客户端后端（KvClientNidsImpl）
 
 `KvClientNidsImpl` 是 `kv::KvClient` 的第二种实现：它不经过 `src/trans` 传输层，而是在运行时
-`dlopen` `librdma.so`，通过 [NIDS KV C ABI](../../../../nids_abi/NIDS_KV_ABI.md) 完成 KV 读写。
+`dlopen` `librdma.so`，通过 [NIDS KV C ABI](../../../third_party/nids_abi/NIDS_KV_ABI.md) 完成 KV
+读写。
 两条实现共享同一套公开接口、key 规范化与状态码，调用方（`libasustore.so`、`kv-test`）无需区分。
 
 ## 构建
@@ -12,8 +13,9 @@ cmake -S kv_semantics -B build-kv -DBUILD_KV_CLIENT_NIDS=ON   # 默认 ON
 
 - 关闭时（`-DBUILD_KV_CLIENT_NIDS=OFF`）仍可编译：NIDS 相关源文件被排除，`client.backend=nids`
   会在 `Init` 返回 `UNSUPPORTED` 并说明原因，ASU 传输路径完全不受影响。
-- ABI 头位于仓库根目录的 `nids_abi/`，通过 CMake 变量 `KV_NIDS_ABI_DIR` 指定，默认
-  `kv_semantics/../nids_abi`。该头只作为私有依赖，不会出现在公开的 `include/` 中。
+- ABI 头以 vendored 方式放在 [`kv_semantics/third_party/nids_abi/`](../../../third_party/nids_abi/README.md)，
+  通过 CMake 变量 `KV_NIDS_ABI_DIR` 指定，默认即该目录（也可指向外部 checkout 做对比）。该头只作为
+  私有依赖，不会出现在公开的 `include/` 中。
 
 ## 选择后端
 
@@ -39,7 +41,7 @@ std::unique_ptr<kv::KvClient> UcmAsuCreateKvClientNids();  // dlopen 消费方�
 | `nids.agent_config_path` | 否 | 不启用 agent | |
 | `nids.device_id` | 否 | `transportConfigs[0].deviceId`，再退 `-1` | `-1` 表示使用当前 ACL device |
 | `nids.kv_ns_id` | 否 | `0` | 请求未提供 `IoOptions::kvns` 时使用的命名空间 |
-| `nids.max_batch_entries` | 否 | `256` | 单次 ABI 调用的最大 entry 数，超出自动分块 |
+| `nids.max_io_count` | 否 | `4096` | 单次请求允许的最大 IO 数；超过直接返回 `INVALID_ARGUMENT`，客户端不做分批 |
 | `client.backend` | 否 | `asu` | `nids` 选择本实现 |
 
 UCM `AsuStore` 侧的对应键：`asu_backend: nids`、`asu_nids_main_config_path`、
@@ -60,9 +62,11 @@ UCM `AsuStore` 侧的对应键：`asu_backend: nids`、`asu_nids_main_config_pat
    `BUFFER_NOT_REGISTERED`，真正的 MR 释放在 `Shutdown`（`nids_kv_destroy`）时统一发生。
 4. **阻塞等待**：`Wait` 调用 `nids_kv_wait` 阻塞返回，超时由 librdma 内部判定并返回
    `NIDS_KV_ERR_WAIT_TIMEOUT`，映射为 `StatusCode::TIMEOUT`；`Wait` 的 `timeoutMs` 不参与计时。
-5. **提交是异步的**：`Query/Load/Store/DeleteAsync` 只做校验与入队，由客户端 worker 线程调用 ABI；
+5. **提交是异步的，且客户端不分批**：`Query/Load/Store/DeleteAsync` 只做校验与入队，由客户端 worker
+   线程调用 ABI；一个请求对应**一个** ABI 任务/一次 ABI 调用，库内部怎么分批是库的事。请求的 IO
+   数超过 `nids.max_io_count`（默认 4096）时，提交阶段直接返回 `INVALID_ARGUMENT`，由调用方拆分。
    `Check` 不消费任务，`Wait` 无论成功、失败还是超时都会消费任务。
-6. **`Check` 走 `nids_kv_check` 探测**：任务提交后按每个分块的 `nids_task_id` 逐个探测完成标志
+6. **`Check` 走 `nids_kv_check` 探测**：任务提交后用它的 `nids_task_id` 探测完成标志
    （非阻塞、不消费任务，库保证探测与 `nids_kv_wait` 并发安全）。未知任务 id 视为已完成——与 ABI
    约定一致。探测本身失败时返回"已完成"，把错误留给随后的 `Wait` 上报，避免调用方在轮询里死等。
    老版本 `librdma.so` 不导出 `nids_kv_check`（ABI 版本仍为 1）：此时 `Check` 只反映客户端的本地
@@ -99,4 +103,5 @@ UCM `AsuStore` 侧的对应键：`asu_backend: nids`、`asu_nids_main_config_pat
 `tests/client/nids_stub/` 提供了 `librdma.so` 的内存替身（同一个 ABI 头），支持注入初始化失败、
 地址回填、提交失败、等待超时、`BUFFER_TOO_SMALL`、每 entry 状态、存在/删除位图，并记录每次调用的
 全部参数。`tests/client/kv_client_nids_impl_test.cc` 通过 `nids.library_path` 指向该替身，覆盖
-加载/版本校验、注册约束、参数换算、分块、状态映射、retire、多实例共享上下文等场景，无需真实硬件。
+加载/版本校验、注册约束、参数换算、单请求单调用、上限校验、状态映射、retire、多实例共享上下文等场景，
+无需真实硬件。

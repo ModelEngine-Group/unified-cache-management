@@ -1,0 +1,2 @@
+# Vendored ABI headers: never reformat, they must stay comparable to the delivery.
+DisableFormat: true
