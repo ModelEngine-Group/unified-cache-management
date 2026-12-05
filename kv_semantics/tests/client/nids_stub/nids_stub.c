@@ -21,10 +21,14 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  * SOFTWARE.
  * */
+// nanosleep needs the POSIX declarations when the stub is built with -std=c11.
+#define _POSIX_C_SOURCE 200809L
+
 #include "nids_stub.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define STUB_MAX_REGIONS 32
 #define STUB_MAX_TASKS 64
@@ -60,6 +64,9 @@ static uint8_t g_entry_status;
 static uint8_t g_check_completed = 1;
 static int32_t g_check_error;
 static uint32_t g_check_calls;
+// Blocks nids_kv_exist until released, so tests can hold a control call in flight.
+static int32_t g_exist_gate;
+static uint32_t g_exist_entered;
 static uint32_t g_abi_version = NID_KV_ABI_VERSION;
 
 static uint32_t g_init_calls;
@@ -156,6 +163,8 @@ void nids_stub_reset(void)
     g_check_completed = 1;
     g_check_error = 0;
     g_check_calls = 0;
+    g_exist_gate = 0;
+    g_exist_entered = 0;
     g_abi_version = NID_KV_ABI_VERSION;
     g_init_calls = 0;
     g_destroy_calls = 0;
@@ -186,6 +195,8 @@ void nids_stub_set_buffer_too_small_once(int32_t enabled) { g_buffer_too_small_o
 void nids_stub_set_entry_status(uint8_t status) { g_entry_status = status; }
 void nids_stub_set_check_completed(uint8_t completed) { g_check_completed = completed; }
 void nids_stub_set_check_error(int32_t code) { g_check_error = code; }
+void nids_stub_set_exist_gate(int32_t gate) { g_exist_gate = gate; }
+uint32_t nids_stub_exist_entered(void) { return g_exist_entered; }
 void nids_stub_set_abi_version(uint32_t version) { g_abi_version = version; }
 
 void nids_stub_set_exists_bitmap(const uint8_t* values, uint32_t count)
@@ -420,6 +431,14 @@ int32_t nids_kv_exist(uint32_t kvnsid, const NidsKvBlockKey* keys, uint32_t coun
     uint32_t index;
     if (keys == NULL || out_exists == NULL) { return NIDS_KV_ERR_INVALID_PARAM; }
     if (g_exists_error != 0) { return g_exists_error; }
+
+    /* Optional gate: hold the call here so a test can prove other work proceeds. */
+    ++g_exist_entered;
+    while (g_exist_gate != 0) {
+        const struct timespec pause = {0, 1000000L};
+        nanosleep(&pause, NULL);
+    }
+
     if (record_call(2, 0, kvnsid, NULL, keys, NULL, NULL, NULL, count) != NIDS_KV_SUCCESS) {
         return NIDS_KV_ERR_INTERNAL;
     }

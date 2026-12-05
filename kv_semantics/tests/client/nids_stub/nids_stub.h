@@ -51,6 +51,9 @@ void nids_stub_set_entry_status(uint8_t status);
 /* Value reported by nids_kv_check for known tasks (default 1). */
 void nids_stub_set_check_completed(uint8_t completed);
 void nids_stub_set_check_error(int32_t code);
+/* When gate != 0, nids_kv_exist blocks until it is cleared; entered counts calls. */
+void nids_stub_set_exist_gate(int32_t gate);
+uint32_t nids_stub_exist_entered(void);
 void nids_stub_set_abi_version(uint32_t version);
 void nids_stub_set_exists_bitmap(const uint8_t* values, uint32_t count);
 void nids_stub_set_deleted_bitmap(const uint8_t* values, uint32_t count);

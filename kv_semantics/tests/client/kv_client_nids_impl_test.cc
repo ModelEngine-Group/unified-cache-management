@@ -439,6 +439,82 @@ TEST_F(KvClientNidsTest, UnalignedBlockLengthIsRejected)
     EXPECT_EQ(status.code, StatusCode::INVALID_ARGUMENT);
 }
 
+TEST_F(KvClientNidsTest, ControlCallsDoNotBlockSubmissions)
+{
+    // Hold a query inside nids_kv_exist, then prove a store is still submitted.
+    nids_stub_set_exist_gate(1);
+    const std::vector<CacheKey> keys{CacheKey::FromBytes(MakeBinaryKey(1))};
+    TaskId queryTask = kInvalidTaskId;
+    ASSERT_TRUE(client_->QueryAsync(keys, queryTask).ok());
+    ASSERT_TRUE(WaitUntil([] { return nids_stub_exist_entered() >= 1; }))
+        << "the control thread never entered nids_kv_exist";
+
+    const auto entries = std::vector<KVBuffer>{MakeBuffer(handle(), kBaseAddr, kBlockBytes, 0, 9)};
+    TaskId storeTask = kInvalidTaskId;
+    ASSERT_TRUE(client_->StoreAsync(entries, storeTask).ok());
+    ASSERT_TRUE(WaitUntil([] { return nids_stub_call_count() >= 1; }))
+        << "the store submission was blocked behind the query";
+
+    // The query is still blocked, so the only recorded call is the store submission.
+    const auto* call = nids_stub_call(0);
+    ASSERT_NE(call, nullptr);
+    EXPECT_EQ(call->op, 0);
+    EXPECT_FALSE(client_->Check(queryTask));
+
+    nids_stub_set_exist_gate(0);
+    TaskResult result;
+    ASSERT_TRUE(client_->Wait(queryTask, 1000, result).ok());
+    ASSERT_TRUE(client_->Wait(storeTask, 1000, result).ok());
+}
+
+TEST_F(KvClientNidsTest, WaitTimesOutWhenSubmissionStalls)
+{
+    // Occupy the control thread so the next control task cannot be submitted at all.
+    nids_stub_set_exist_gate(1);
+    const std::vector<CacheKey> firstKeys{CacheKey::FromBytes(MakeBinaryKey(1))};
+    TaskId firstTask = kInvalidTaskId;
+    ASSERT_TRUE(client_->QueryAsync(firstKeys, firstTask).ok());
+    ASSERT_TRUE(WaitUntil([] { return nids_stub_exist_entered() >= 1; }));
+
+    const std::vector<CacheKey> queuedKeys{CacheKey::FromBytes(MakeBinaryKey(2))};
+    TaskId queuedTask = kInvalidTaskId;
+    ASSERT_TRUE(client_->QueryAsync(queuedKeys, queuedTask).ok());
+
+    // It never reaches the library, so Wait must time out instead of blocking forever.
+    TaskResult result;
+    const auto status = client_->Wait(queuedTask, 20, result);
+    EXPECT_EQ(status.code, StatusCode::TIMEOUT);
+    ASSERT_FALSE(result.entryStatus.empty());
+    EXPECT_EQ(result.entryStatus[0].code, StatusCode::TIMEOUT);
+    EXPECT_TRUE(client_->Check(queuedTask));  // consumed even on timeout
+
+    nids_stub_set_exist_gate(0);
+    ASSERT_TRUE(client_->Wait(firstTask, 1000, result).ok());
+    // Only the first query reached nids_kv_exist: the abandoned one was dropped.
+    EXPECT_EQ(nids_stub_exist_entered(), 1U);
+    EXPECT_EQ(nids_stub_call_count(), 1U);
+}
+
+TEST_F(KvClientNidsTest, ShutdownJoinsBothWorkers)
+{
+    // Exercise both consumers, then shut down: both threads must join and the
+    // process-wide context must be destroyed exactly once.
+    const std::vector<CacheKey> keys{CacheKey::FromBytes(MakeBinaryKey(2))};
+    TaskId queryTask = kInvalidTaskId;
+    ASSERT_TRUE(client_->QueryAsync(keys, queryTask).ok());
+    TaskResult result;
+    ASSERT_TRUE(client_->Wait(queryTask, 1000, result).ok());
+
+    const auto entries = std::vector<KVBuffer>{MakeBuffer(handle(), kBaseAddr, kBlockBytes, 0, 3)};
+    TaskId storeTask = kInvalidTaskId;
+    ASSERT_TRUE(client_->StoreAsync(entries, storeTask).ok());
+    ASSERT_TRUE(client_->Wait(storeTask, 1000, result).ok());
+
+    ASSERT_TRUE(client_->Shutdown().ok());
+    EXPECT_EQ(nids_stub_destroy_calls(), 1U);
+    client_.reset();  // TearDown must not shut the client down twice
+}
+
 TEST_F(KvClientNidsTest, SecondClientJoinsTheProcessContext)
 {
     auto second = CreateKvClientNids();

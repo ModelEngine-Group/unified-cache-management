@@ -42,6 +42,9 @@ constexpr const char* kRequestCanceled = "nids request canceled after a failure"
 constexpr std::size_t kDefaultMaxIoCount = 4096;
 // How long Shutdown waits for callers blocked inside nids_kv_wait to return.
 constexpr std::uint64_t kShutdownWaiterTimeoutMs = 5000;
+// Upper bound for the client-side submission wait; only guards against clock
+// overflow when a caller passes an absurd timeout.
+constexpr std::uint64_t kMaxSubmissionWaitMs = 60 * 60 * 1000;
 
 std::uint64_t KeyLow(const BinaryKey& key)
 {
@@ -178,8 +181,10 @@ Status KvClientNidsImpl::Init(const KvClientConfig& config)
     const auto queueDepth =
         std::max<std::size_t>(2, static_cast<std::size_t>(config.maxInflightTasks));
     taskQueue_.Setup(queueDepth + 1);
+    controlQueue_.Setup(queueDepth + 1);
     stopWorker_.store(false, std::memory_order_release);
     worker_ = std::thread(&KvClientNidsImpl::WorkerLoop, this);
+    controlWorker_ = std::thread(&KvClientNidsImpl::ControlLoop, this);
     {
         std::lock_guard<std::mutex> lock{waitersMu_};
         acceptingWaiters_ = true;
@@ -207,10 +212,13 @@ Status KvClientNidsImpl::Shutdown()
         stopWorker_.store(true, std::memory_order_release);
     }
     workerCv_.notify_all();
+    controlCv_.notify_all();
     if (worker_.joinable()) { worker_.join(); }
+    if (controlWorker_.joinable()) { controlWorker_.join(); }
 
     TaskPtr pending;
     while (taskQueue_.TryPop(pending)) {}
+    while (controlQueue_.TryPop(pending)) {}
     {
         // Tasks left in the table may still be waited on by a caller: complete them
         // instead of dropping the entry, otherwise that Wait would block forever.
@@ -405,6 +413,11 @@ Status KvClientNidsImpl::SubmitKeys(OpType opType, const std::vector<CacheKey>& 
     return Status::OK();
 }
 
+bool KvClientNidsImpl::IsControlOp(OpType opType)
+{
+    return opType == OpType::QUERY || opType == OpType::DELETE;
+}
+
 Status KvClientNidsImpl::Enqueue(const TaskPtr& task)
 {
     {
@@ -417,12 +430,18 @@ Status KvClientNidsImpl::Enqueue(const TaskPtr& task)
             RemoveTask(task->taskId);
             return NotInitialized();
         }
-        if (!taskQueue_.TryPush(TaskPtr{task})) {
+        const bool control = IsControlOp(task->opType);
+        auto& queue = control ? controlQueue_ : taskQueue_;
+        if (!queue.TryPush(TaskPtr{task})) {
             RemoveTask(task->taskId);
             return Status::Error(StatusCode::RESOURCE_BUSY, "nids client task queue is full");
         }
+        if (control) {
+            controlCv_.notify_one();
+        } else {
+            workerCv_.notify_one();
+        }
     }
-    workerCv_.notify_one();
     return Status::OK();
 }
 
@@ -462,17 +481,33 @@ void KvClientNidsImpl::WorkerLoop()
     }
 }
 
+void KvClientNidsImpl::ControlLoop()
+{
+    // exist/delete are synchronous ABI calls; running them here keeps a slow control
+    // call from holding up the put_batch/get_batch submissions on the other thread.
+    auto handler = [this](TaskPtr task) {
+        if (task != nullptr) { ProcessTask(task); }
+    };
+    controlQueue_.ConsumerLoop(stopWorker_, producerMu_, controlCv_, handler);
+    TaskPtr task;
+    while (controlQueue_.TryPop(task)) {
+        if (task != nullptr) { ProcessTask(task); }
+    }
+}
+
 void KvClientNidsImpl::ProcessTask(const TaskPtr& task)
 {
+    // Wait gave up on this task: skip the prerequisite and the library call entirely.
+    if (IsAbandoned(task)) { return; }
     const auto prerequisiteStatus = RunPrerequisite(task);
     if (!prerequisiteStatus.ok()) {
         CompleteWithError(task, prerequisiteStatus);
         return;
     }
-    switch (task->opType) {
-        case OpType::QUERY:
-        case OpType::DELETE: ProcessKeyTask(task); break;
-        default: ProcessEntryTask(task); break;
+    if (IsControlOp(task->opType)) {
+        ProcessKeyTask(task);
+    } else {
+        ProcessEntryTask(task);
     }
 }
 
@@ -520,6 +555,8 @@ void KvClientNidsImpl::ProcessKeyTask(const TaskPtr& task)
             blockKeys[index].key_low = task->keys[index];
             blockKeys[index].key_high = 0;
         }
+        // The prerequisite may have taken a while; drop the task if Wait gave up.
+        if (IsAbandoned(task)) { return; }
 
         std::int32_t code = NIDS_KV_SUCCESS;
         std::uint32_t deletedCount = 0;
@@ -618,6 +655,8 @@ void KvClientNidsImpl::ProcessEntryTask(const TaskPtr& task)
             storageOffsets[index] = entry.storageOffset;
             blockLengths[index] = entry.blockLength;
         }
+        // The prerequisite may have taken a while; drop the task if Wait gave up.
+        if (IsAbandoned(task)) { return; }
 
         const auto nidsTaskId = nids::NidsContext::Instance().NextTaskId();
         const auto code =
@@ -724,13 +763,33 @@ Status KvClientNidsImpl::Wait(TaskId taskId, std::uint64_t timeoutMs, TaskResult
         task->claimed = true;
     }
 
+    // The submission phase runs on a client thread, so it does need a deadline of its
+    // own: a stuck prerequisite, a flow-control stall or a starved thread must not
+    // leave the caller blocked forever. The IO wait that follows is timed by the
+    // operator instead (see the note further down).
+    const auto requestedMs = timeoutMs == 0 ? config_.defaultWaitTimeoutMs : timeoutMs;
+    const auto waitMs =
+        std::min<std::uint64_t>(std::max<std::uint64_t>(1, requestedMs), kMaxSubmissionWaitMs);
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds{static_cast<std::int64_t>(waitMs)};
+
     bool completed = false;
     {
-        // Submission is fast and only runs on the client worker, so waiting for it
-        // here is bounded by queue depth rather than by IO.
         std::unique_lock<std::mutex> lock{task->mutex};
-        task->cv.wait(lock, [&task] { return task->submitted || task->completed; });
+        task->cv.wait_until(lock, deadline, [&task] { return task->submitted || task->completed; });
         completed = task->completed;
+        if (!completed && !task->submitted) {
+            // Nothing was submitted within the budget: tell the worker to drop the task
+            // and answer the caller with TIMEOUT instead of waiting forever.
+            const auto timeoutStatus =
+                Status::Error(StatusCode::TIMEOUT, "nids task submission timed out after " +
+                                                       std::to_string(waitMs) + " ms");
+            task->abandoned = true;
+            task->completed = true;
+            task->resultStatus = timeoutStatus;
+            std::fill(task->entryStatus.begin(), task->entryStatus.end(), timeoutStatus);
+            completed = true;
+        }
     }
 
     if (!completed) {
@@ -740,11 +799,10 @@ Status KvClientNidsImpl::Wait(TaskId taskId, std::uint64_t timeoutMs, TaskResult
         task->completed = true;
     }
 
-    // By contract the NIDS operator returns promptly and enforces its own wait timeout,
-    // so neither this argument nor AsuStore's asu_wait_timeout_ms/asu_query_timeout_ms
-    // gate the call. A library timeout still comes back as StatusCode::TIMEOUT through
-    // WaitTask, which keeps the store's timeout fallback working on the library's clock.
-    (void)timeoutMs;
+    // The IO wait itself is timed by the NIDS operator: it returns promptly and reports
+    // its own timeout, so neither timeoutMs nor AsuStore's asu_*_timeout gate that call.
+    // A library timeout still surfaces as StatusCode::TIMEOUT through WaitTask, which
+    // keeps the store's timeout fallback working on the operator's clock.
     const auto status = BuildResult(task, result);
     RemoveTask(taskId);
     return status;
@@ -852,6 +910,13 @@ KvClientNidsImpl::TaskPtr KvClientNidsImpl::FindTask(TaskId taskId) const
     const auto iter = tasks_.find(taskId);
     if (iter == tasks_.end()) { return nullptr; }
     return iter->second;
+}
+
+bool KvClientNidsImpl::IsAbandoned(const TaskPtr& task) const
+{
+    if (!task) { return false; }
+    std::lock_guard<std::mutex> lock{task->mutex};
+    return task->abandoned;
 }
 
 void KvClientNidsImpl::RemoveTask(TaskId taskId)

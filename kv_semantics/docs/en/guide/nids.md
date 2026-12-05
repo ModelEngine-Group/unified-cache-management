@@ -67,17 +67,29 @@ namespace keeps coming from `kv_ns_ids` (the second entry for `_fawa_wa` deploym
    and length; other types return `BUFFER_NOT_SUPPORTED`.
 3. **No per-MR release**: `UnregisterRegions` only retires the handle. Later IO fails fast with
    `BUFFER_NOT_REGISTERED`, while the MR itself is released by `nids_kv_destroy` at `Shutdown`.
-4. **Blocking wait, timed by the operator**: `Wait` blocks inside `nids_kv_wait`; the operator
-   returns promptly and enforces its own timeout, reporting `NIDS_KV_ERR_WAIT_TIMEOUT`, which maps to
-   `StatusCode::TIMEOUT`. Neither `timeoutMs` nor AsuStore's `asu_wait_timeout_ms` /
-   `asu_query_timeout_ms` gate the call - the operator owns that clock. The store's timeout fallback
-   (query timeout becomes a miss, counted in `asu_lookup_timeout_fallback_total`) and
-   `asu_wait_timeouts_total` still fire, just on the operator's schedule.
+4. **Two stages, two clocks**: `Wait` first waits for the client thread to submit the task, then for
+   the IO itself.
+   - The **submission stage is timed by the client**: if `timeoutMs` (or `defaultWaitTimeoutMs` when
+     zero) expires before submission, `Wait` returns `StatusCode::TIMEOUT` and marks the task
+     abandoned; the worker drops it before touching the library, so no ABI task is created (a task
+     submitted inside that small window is reclaimed by `nids_kv_destroy`).
+   - The **IO stage is timed by the operator**: `nids_kv_wait` returns promptly and enforces its own
+     timeout, reporting `NIDS_KV_ERR_WAIT_TIMEOUT`, which maps to `TIMEOUT`. AsuStore's
+     `asu_wait_timeout_ms` / `asu_query_timeout_ms` therefore gate the **submission stage only** and do
+     not bound IO completion - unlike the ASU transport backend, where they are end-to-end timeouts.
+     When submission is prompt, a `Wait` can still block longer than configured (roughly the
+     submission budget plus the operator timeout). The store's timeout fallback (query becomes a miss,
+     counted in `asu_lookup_timeout_fallback_total`) and `asu_wait_timeouts_total` still fire.
 5. **Asynchronous submission, no client-side batching**: the `*Async` calls only validate and
    enqueue; a client worker thread invokes the ABI. One request maps to exactly one ABI task and one
    ABI call - how the library batches internally is its business. A request above
    `nids.max_io_count` (default 4096) fails at submit time with `INVALID_ARGUMENT`, and the caller
-   splits. `Check` never consumes a task, `Wait` always consumes it, including on timeout.
+   splits. IO requests (Load/Store) and control requests (Query/Delete) each have their own consumer
+   thread: `nids_kv_exist` / `nids_kv_delete` are synchronous, so they run on a separate thread and a
+   slow query can no longer block `put_batch` / `get_batch` submissions. The cost is that completion
+   order across tasks no longer follows submission order (it still does within one task), and each
+   queue is bounded by `maxInflightTasks`, so the worst-case in-flight count is about twice that
+   value. `Check` never consumes a task, `Wait` always consumes it, including on timeout.
 6. **`Check` probes `nids_kv_check`**: once a task is submitted, its `nids_task_id` is
    probed for its completion flag (non-blocking and non-consuming; the library guarantees the probe is
    safe against a concurrent `nids_kv_wait`). An unknown task id counts as completed, matching the ABI
@@ -120,4 +132,6 @@ failures, address backfill, submission failures, wait timeouts, `BUFFER_TOO_SMAL
 statuses and existence/delete bitmaps, while recording every argument of every call.
 `tests/client/kv_client_nids_impl_test.cc` points `nids.library_path` at that double and covers
 loading/version checks, registration constraints, argument translation, the one-call-per-request rule
-and its limit, status mapping, retirement and shared-context behavior without any hardware.
+and its limit, status mapping, retirement, shared-context behavior, the submission-stage timeout, and
+the two concurrency cases (control calls must not block submissions, shutdown must join both
+consumers) without any hardware.

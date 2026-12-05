@@ -344,11 +344,11 @@ public:
         if (asuStatus.ok()) {
             backend_ = asuConfig.backend;
             if (backend_ == kv::KvClientBackend::NIDS) {
-                // The NIDS operator returns promptly and times its own waits, so the
-                // store-level timeouts only govern the ASU transport path.
+                // Only the client submission phase is client-timed; the operator times
+                // the IO wait, so these values no longer bound end-to-end latency.
                 UC_INFO(
-                    "ASU backend=nids: asu_wait_timeout_ms/asu_query_timeout_ms are not used; the "
-                    "NIDS operator enforces its own wait timeout.");
+                    "ASU backend=nids: asu_wait_timeout_ms/asu_query_timeout_ms bound the client "
+                    "submission phase only; the NIDS operator times the IO wait.");
             }
             client_ = CreateClient(config_, asuConfig);
             if (client_ == nullptr) {

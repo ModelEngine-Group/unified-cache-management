@@ -105,6 +105,9 @@ private:
         bool claimed{false};
         bool submitted{false};
         bool completed{false};
+        // Set when Wait gave up on the submission phase; the worker then drops the
+        // task before touching the library instead of submitting it for nobody.
+        bool abandoned{false};
         // True when the task failed before any IO, so Wait returns the original
         // status instead of a synthesized PARTIAL_FAILED.
         bool directStatus{false};
@@ -149,6 +152,10 @@ private:
     Status Enqueue(const TaskPtr& task);
 
     void WorkerLoop();
+    // Runs the synchronous exist/delete calls, keeping them off the submission path.
+    void ControlLoop();
+    // Returns whether the op is a synchronous control call (query/delete).
+    static bool IsControlOp(OpType opType);
     void ProcessTask(const TaskPtr& task);
     void ProcessKeyTask(const TaskPtr& task);
     void ProcessEntryTask(const TaskPtr& task);
@@ -159,6 +166,8 @@ private:
 
     TaskPtr FindTask(TaskId taskId) const;
     void RemoveTask(TaskId taskId);
+    // True once Wait abandoned the task during the submission phase.
+    bool IsAbandoned(const TaskPtr& task) const;
     Status BuildResult(const TaskPtr& task, TaskResult& result) const;
     // Blocks on nids_kv_wait for the task's ABI task and writes entry statuses back.
     Status WaitTask(const TaskPtr& task, Status& resultStatus);
@@ -179,6 +188,11 @@ private:
     SpscRingQueue<TaskPtr> taskQueue_;
     std::atomic_bool stopWorker_{true};
     std::thread worker_;
+    // query/delete are synchronous ABI calls, so they get their own consumer and
+    // queue; a slow control call then cannot delay an IO submission behind it.
+    std::condition_variable controlCv_;
+    SpscRingQueue<TaskPtr> controlQueue_;
+    std::thread controlWorker_;
 
     mutable std::mutex tasksMu_;
     std::unordered_map<TaskId, TaskPtr> tasks_;

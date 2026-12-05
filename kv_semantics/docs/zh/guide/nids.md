@@ -60,15 +60,24 @@ UCM `AsuStore` 侧的对应键：`asu_backend: nids`、`asu_nids_main_config_pat
    其它类型返回 `BUFFER_NOT_SUPPORTED`。
 3. **没有单 MR 反注册**：`UnregisterRegions` 只做 retire——旧 handle 再做 IO 立即返回
    `BUFFER_NOT_REGISTERED`，真正的 MR 释放在 `Shutdown`（`nids_kv_destroy`）时统一发生。
-4. **阻塞等待，超时由算子判定**：`Wait` 调用 `nids_kv_wait`，算子在内部保证快速返回并自行判定超时，
-   失败时返回 `NIDS_KV_ERR_WAIT_TIMEOUT`，映射为 `StatusCode::TIMEOUT`。因此 `Wait` 的 `timeoutMs`
-   以及 AsuStore 的 `asu_wait_timeout_ms` / `asu_query_timeout_ms` 都不参与计时，超时时刻由库决定；
-   库超时后 AsuStore 的查询降级（转 miss 并记 `asu_lookup_timeout_fallback_total`）与
-   `asu_wait_timeouts_total` 仍然生效，只是时钟换成了库的。
+4. **两段超时**：`Wait` 分成"提交阶段"和"IO 等待"两段，计时方不同。
+   - **提交阶段由客户端计时**：`Wait` 的 `timeoutMs`（0 用 `defaultWaitTimeoutMs`）到点仍未提交时，
+     返回 `StatusCode::TIMEOUT`，同时把任务标记为放弃；worker 在碰库之前检查该标记并丢弃任务，
+     因此正常情况下不会产生 ABI 任务（极小窗口内已提交的，其 ABI 任务落到 `nids_kv_destroy` 回收）。
+   - **IO 等待由算子计时**：算子在内部保证快速返回并自行判定超时，失败时返回
+     `NIDS_KV_ERR_WAIT_TIMEOUT`，映射为 `TIMEOUT`。因此 AsuStore 的 `asu_wait_timeout_ms` /
+     `asu_query_timeout_ms` **只作用于提交阶段**，不约束 IO 完成时刻——这一点与 ASU 传输后端不同，
+     后者这两个值是端到端超时。所以 worker 顺利提交时，`Wait` 的实际阻塞时长仍可能超过配置值
+     （上界约为"提交预算 + 算子超时"）。库超时后，其查询降级（转 miss 并记
+     `asu_lookup_timeout_fallback_total`）与 `asu_wait_timeouts_total` 仍然生效。
 5. **提交是异步的，且客户端不分批**：`Query/Load/Store/DeleteAsync` 只做校验与入队，由客户端 worker
    线程调用 ABI；一个请求对应**一个** ABI 任务/一次 ABI 调用，库内部怎么分批是库的事。请求的 IO
    数超过 `nids.max_io_count`（默认 4096）时，提交阶段直接返回 `INVALID_ARGUMENT`，由调用方拆分。
-   `Check` 不消费任务，`Wait` 无论成功、失败还是超时都会消费任务。
+   IO 类请求（Load/Store）与控制类请求（Query/Delete）各有一个消费线程：`nids_kv_exist` /
+   `nids_kv_delete` 是同步调用，放在独立线程上，因此慢查询不会阻塞 `put_batch` / `get_batch` 的
+   提交。代价是**跨任务的完成顺序不再与提交顺序绑定**（单个任务内部仍有序）；两个队列各自受
+   `maxInflightTasks` 限制，最坏情况下在飞任务数约为该值的两倍。`Check` 不消费任务，`Wait` 无论
+   成功、失败还是超时都会消费任务。
 6. **`Check` 走 `nids_kv_check` 探测**：任务提交后用它的 `nids_task_id` 探测完成标志
    （非阻塞、不消费任务，库保证探测与 `nids_kv_wait` 并发安全）。未知任务 id 视为已完成——与 ABI
    约定一致。探测本身失败时返回"已完成"，把错误留给随后的 `Wait` 上报，避免调用方在轮询里死等。
@@ -106,5 +115,5 @@ UCM `AsuStore` 侧的对应键：`asu_backend: nids`、`asu_nids_main_config_pat
 `tests/client/nids_stub/` 提供了 `librdma.so` 的内存替身（同一个 ABI 头），支持注入初始化失败、
 地址回填、提交失败、等待超时、`BUFFER_TOO_SMALL`、每 entry 状态、存在/删除位图，并记录每次调用的
 全部参数。`tests/client/kv_client_nids_impl_test.cc` 通过 `nids.library_path` 指向该替身，覆盖
-加载/版本校验、注册约束、参数换算、单请求单调用、上限校验、状态映射、retire、多实例共享上下文等场景，
-无需真实硬件。
+加载/版本校验、注册约束、参数换算、单请求单调用、上限校验、状态映射、retire、多实例共享上下文、
+提交阶段超时与放弃，以及"控制调用不阻塞 IO 提交"与"双 worker 关停"两个并发场景，无需真实硬件。
