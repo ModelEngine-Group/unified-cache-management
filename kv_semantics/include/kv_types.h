@@ -242,6 +242,9 @@ enum class SharedProviderMode : std::uint8_t { INDEPENDENT = 0, SHARED = 1 };
 
 enum class InferenceEngine : std::uint8_t { GENERIC = 0, VLLM_ASCEND = 1, SGLANG = 2 };
 
+// Selects the KvClient implementation produced by CreateKvClient(config).
+enum class KvClientBackend : std::uint8_t { ASU_TRANSPORT = 0, NIDS = 1 };
+
 struct KeyResolutionConfig {
     InferenceEngine engine{InferenceEngine::GENERIC};
 };
@@ -250,6 +253,9 @@ struct KvClientConfig {
     // Loads client configuration from a key-value file without initializing a client.
     static Status LoadFromFile(const std::string& configPath, KvClientConfig& config);
 
+    // Chooses the implementation created by CreateKvClient(config). The default keeps the
+    // ASU transport path so existing configurations are unaffected.
+    KvClientBackend backend{KvClientBackend::ASU_TRANSPORT};
     KeyResolutionConfig keyResolution;
     std::string clientId;
     std::vector<std::string> viewServiceAddrs;

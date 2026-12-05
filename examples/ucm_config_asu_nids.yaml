@@ -1,0 +1,50 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+# UCM ASU NIDS backend example for vLLM / vLLM-Ascend integration.
+#
+# The NIDS backend resolves its KV C ABI from a dlopen'd librdma.so and keeps its
+# routing inside that library, so asu_ids / asu_ips / asu_ports are not used.
+#
+# Use with:
+# kv_connector_extra_config={"UCM_CONFIG_FILE": "/workspace/unified-cache-management/examples/ucm_config_asu_nids.yaml"}
+
+ucm_connectors:
+  - ucm_connector_name: "UcmPipelineStore"
+    ucm_connector_config:
+      store_pipeline: "ASU"
+      asu_mode: "client"
+      # "asu" (default) keeps the transport path; "nids" selects the librdma.so client.
+      asu_backend: "nids"
+
+      # librdma.so is resolved from asu_nids_library_path, then the
+      # UCM_NIDS_LIBRARY_PATH environment variable, then "librdma.so".
+      # asu_nids_library_path: "/usr/local/lib/librdma.so"
+
+      # Required unless asu_config_path carries nids.main_config_path.
+      asu_nids_main_config_path: "/etc/nids/kv_main.conf"
+      # Optional. When omitted librdma derives the endpoint config from the main one.
+      # asu_nids_endpoint_config_path: "/etc/nids/kv_endpoint.conf"
+      # Optional. When omitted the NIDS agent stays disabled.
+      # asu_nids_agent_config_path: "/etc/nids/agent.conf"
+
+      asu_client_id: "ucm-vllm-asu-nids"
+      # AsuStore does not pass a per-request namespace, so this value becomes the
+      # NIDS kvnsid (the second entry is used for _fawa_wa deployments).
+      kv_ns_ids: [100]
+
+      # Timeouts. The client wait is blocking; librdma enforces the timeout and
+      # reports NIDS_KV_ERR_WAIT_TIMEOUT, which surfaces as a KV TIMEOUT status.
+      asu_wait_timeout_ms: 5000
+      asu_query_timeout_ms: 500
+      asu_client_max_inflight_tasks: 1024
+      asu_max_error_count: 2
+
+      # Advanced NIDS knobs (optional, forwarded to the client):
+      # asu_use_batch_io_for_single_key: true
+
+      # Alternative: keep every client setting in a key=value file and select the
+      # backend there with "client.backend=nids".
+      # asu_config_path: "/etc/ucm/kvclient-nids.conf"
+
+enable_event_sync: true
+use_layerwise: false
+persist_token_threshold: 0

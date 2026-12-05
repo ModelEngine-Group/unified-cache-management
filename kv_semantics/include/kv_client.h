@@ -71,4 +71,12 @@ public:
 // Creates a client wired to the default transport and provider factories.
 std::unique_ptr<KvClient> CreateKvClient();
 
+// Creates the NIDS client. The implementation resolves its ABI from a dlopen'd
+// librdma.so, so Init reports UNSUPPORTED when the build or the library cannot
+// provide it.
+std::unique_ptr<KvClient> CreateKvClientNids();
+
+// Creates the implementation selected by KvClientConfig::backend.
+std::unique_ptr<KvClient> CreateKvClient(const KvClientConfig& config);
+
 }  // namespace kv

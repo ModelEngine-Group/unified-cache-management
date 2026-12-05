@@ -118,6 +118,10 @@ if(BUILD_KV_CLIENT_PROVIDER_AIV)
 endif()
 
 file(GLOB_RECURSE KV_CLIENT_SOURCES CONFIGURE_DEPENDS client/*.cc)
+if(NOT BUILD_KV_CLIENT_NIDS)
+    list(FILTER KV_CLIENT_SOURCES EXCLUDE REGEX "/client/nids/")
+    list(FILTER KV_CLIENT_SOURCES EXCLUDE REGEX "/client/kv_client_nids_impl\\.cc$")
+endif()
 add_library(kv_client SHARED ${KV_CLIENT_SOURCES})
 target_include_directories(kv_client
     PUBLIC
@@ -135,6 +139,12 @@ target_include_directories(kv_client
 target_link_libraries(kv_client PUBLIC kv_transport pthread)
 target_link_libraries(kv_client PRIVATE kv_metrics)
 target_compile_definitions(kv_client PRIVATE SPDLOG_FMT_EXTERNAL)
+
+if(BUILD_KV_CLIENT_NIDS)
+    target_include_directories(kv_client PRIVATE ${KV_NIDS_ABI_DIR})
+    target_compile_definitions(kv_client PRIVATE UCM_KV_CLIENT_NIDS=1)
+    target_link_libraries(kv_client PRIVATE ${CMAKE_DL_LIBS})
+endif()
 
 set(INSTALL_REL_PATH "kv_semantics/src")
 set_target_properties(kv_client PROPERTIES INSTALL_RPATH "$ORIGIN")

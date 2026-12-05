@@ -50,6 +50,30 @@ bool ParseValueSize(std::string_view text, std::size_t& value)
     return error == std::errc{} && rest == end && value != 0;
 }
 
+bool ParseClientBackend(const std::string& value, KvClientBackend& backend)
+{
+    const auto normalized = ToLower(TrimConfigValue(value));
+    if (normalized == "asu" || normalized == "asu_transport" || normalized == "transport") {
+        backend = KvClientBackend::ASU_TRANSPORT;
+        return true;
+    }
+    if (normalized == "nids") {
+        backend = KvClientBackend::NIDS;
+        return true;
+    }
+    return false;
+}
+
+// NIDS settings are opaque path/knob strings for the transport-free ABI; the
+// NIDS client validates them during Init so errors name the offending key.
+bool TryParseNidsKey(const std::string& key, std::string& attrKey)
+{
+    constexpr const char* kPrefix = "nids.";
+    if (key.rfind(kPrefix, 0) != 0) { return false; }
+    attrKey = key.substr(std::string{kPrefix}.size());
+    return !attrKey.empty();
+}
+
 void ApplyClientViewEndpointField(NodeEndpoint& endpoint, const std::string& key,
                                   const std::string& value)
 {
@@ -187,6 +211,12 @@ Status KvClientConfig::LoadFromFile(const std::string& configPath, KvClientConfi
                                          "duplicate namespace: " + namespaceName);
                 }
             }
+        } else if (key == "client.backend" || key == "client.backend_type") {
+            if (!ParseClientBackend(value, config.backend)) {
+                return Status::Error(StatusCode::INVALID_ARGUMENT,
+                                     "invalid client.backend='" + value +
+                                         "', expected asu or nids");
+            }
         } else if (key == "inference.engine") {
             if (value == "vllm_ascend") {
                 config.keyResolution.engine = InferenceEngine::VLLM_ASCEND;
@@ -255,6 +285,8 @@ Status KvClientConfig::LoadFromFile(const std::string& configPath, KvClientConfi
                 asuInfos[nodeId] = ParseAsuInfo(value);
             } else if (TryGetTransportAttrKey(key, attrKey)) {
                 transportFields.emplace_back(attrKey, value);
+            } else if (TryParseNidsKey(key, attrKey)) {
+                config.attrs["nids." + attrKey] = value;
             }
         }
     }

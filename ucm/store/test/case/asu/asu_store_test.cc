@@ -600,6 +600,47 @@ TEST(UCAsuStoreTest, ParsesKvNamespaces)
     }
 }
 
+TEST(UCAsuStoreTest, ParsesNidsBackendWithoutAsuIds)
+{
+    UC::AsuStore::AsuStore store;
+    auto state = UseFakeClient(store);
+    auto config = MakeBaseConfig();
+    config.Set("asu_backend", std::string{"nids"});
+    config.Set("asu_nids_main_config_path", std::string{"/tmp/nids-main.conf"});
+    config.Set("asu_nids_library_path", std::string{"/tmp/librdma.so"});
+
+    // NIDS routes from its own config files, so asu_ids/asu_ips are not required.
+    ASSERT_TRUE(store.Setup(config).Success());
+    ASSERT_EQ(state->initConfigs.size(), 1U);
+    EXPECT_EQ(state->initConfigs.back().backend, "nids");
+    EXPECT_EQ(state->initConfigs.back().nidsMainConfigPath, "/tmp/nids-main.conf");
+    EXPECT_EQ(state->initConfigs.back().nidsLibraryPath, "/tmp/librdma.so");
+    EXPECT_TRUE(state->initConfigs.back().asuIds.empty());
+}
+
+TEST(UCAsuStoreTest, NidsBackendRequiresAConfigPath)
+{
+    UC::AsuStore::AsuStore store;
+    UseFakeClient(store);
+    auto config = MakeBaseConfig();
+    config.Set("asu_backend", std::string{"nids"});
+
+    auto status = store.Setup(config);
+    ASSERT_TRUE(status.Failure());
+}
+
+TEST(UCAsuStoreTest, RejectsUnknownBackend)
+{
+    UC::AsuStore::AsuStore store;
+    UseFakeClient(store);
+    auto config = MakeBaseConfig();
+    config.Set("asu_backend", std::string{"bogus"});
+    config.Set("asu_ids", std::vector<ssize_t>{1001});
+
+    auto status = store.Setup(config);
+    ASSERT_TRUE(status.Failure());
+}
+
 TEST(UCAsuStoreTest, PropagatesWaitTimeout)
 {
     UC::AsuStore::AsuStore store;

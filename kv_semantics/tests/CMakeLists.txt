@@ -7,6 +7,19 @@ file(GLOB KV_TEST_SOURCE_FILES CONFIGURE_DEPENDS
     metrics/*.cc
     transport/*.cc
 )
+
+if(BUILD_KV_CLIENT_NIDS)
+    # In-memory double for librdma.so, loaded by the client through dlopen and
+    # linked by the tests so they can drive its failure injection surface.
+    add_library(nids_abi_stub SHARED client/nids_stub/nids_stub.c)
+    target_include_directories(nids_abi_stub PRIVATE
+        ${KV_NIDS_ABI_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/client/nids_stub
+    )
+else()
+    list(FILTER KV_TEST_SOURCE_FILES EXCLUDE REGEX "kv_client_nids_impl_test\\.cc$")
+endif()
+
 add_executable(kv.test ${KV_TEST_SOURCE_FILES})
 target_include_directories(kv.test PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/common/utils
@@ -21,4 +34,14 @@ target_link_libraries(kv.test PRIVATE
     kv_metrics_standalone
     gtest
 )
+
+if(BUILD_KV_CLIENT_NIDS)
+    target_include_directories(kv.test PRIVATE
+        ${KV_NIDS_ABI_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/client/nids_stub
+    )
+    target_link_libraries(kv.test PRIVATE nids_abi_stub ${CMAKE_DL_LIBS})
+    target_compile_definitions(kv.test PRIVATE NIDS_STUB_PATH="$<TARGET_FILE:nids_abi_stub>")
+endif()
+
 gtest_discover_tests(kv.test)

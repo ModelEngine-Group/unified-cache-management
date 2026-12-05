@@ -1,0 +1,531 @@
+/**
+ * MIT License
+ *
+ * Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ * */
+#include <gtest/gtest.h>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+#include "kv_client.h"
+#include "kv_types.h"
+#include "key_resolver.h"
+#include "nids_stub.h"
+
+#ifndef NIDS_STUB_PATH
+#error "NIDS_STUB_PATH must point at the built nids_abi_stub shared library"
+#endif
+
+namespace kv {
+namespace {
+
+constexpr std::uint64_t kBaseAddr = 0x10000000ULL;
+constexpr std::uint64_t kRegionBytes = 4096;
+constexpr std::uint64_t kBlockBytes = 512;
+constexpr const char* kMainConfig = "/tmp/nids-main.conf";
+
+BinaryKey MakeBinaryKey(std::uint64_t value)
+{
+    BinaryKey key{};
+    for (std::size_t index = 0; index < key.size(); ++index) {
+        key[index] = static_cast<std::byte>(value >> (8 * index));
+    }
+    return key;
+}
+
+KvClientConfig MakeConfig()
+{
+    KvClientConfig config;
+    config.backend = KvClientBackend::NIDS;
+    config.clientId = "nids-test-client";
+    config.maxInflightTasks = 16;
+    config.defaultWaitTimeoutMs = 50;
+    config.attrs["nids.main_config_path"] = kMainConfig;
+    config.attrs["nids.library_path"] = NIDS_STUB_PATH;
+    return config;
+}
+
+// Shuts a client down even when an assertion fails early, so one test cannot
+// leave the process-wide NIDS context initialized for the next one.
+class ClientHolder {
+public:
+    explicit ClientHolder(std::unique_ptr<KvClient> client) : client_(std::move(client)) {}
+    ~ClientHolder()
+    {
+        if (client_ != nullptr) { (void)client_->Shutdown(); }
+    }
+    ClientHolder(const ClientHolder&) = delete;
+    ClientHolder& operator=(const ClientHolder&) = delete;
+
+    KvClient* operator->() const { return client_.get(); }
+    KvClient* get() const { return client_.get(); }
+
+private:
+    std::unique_ptr<KvClient> client_;
+};
+
+KVBuffer MakeBuffer(MRHandle handle, std::uint64_t addr, std::uint64_t size,
+                    std::uint32_t storageOffset, std::uint64_t keyValue)
+{
+    KVBuffer buffer;
+    buffer.key = CacheKey::FromBytes(MakeBinaryKey(keyValue));
+    buffer.buffer.handle = handle;
+    buffer.buffer.region.memoryType = MemoryType::DEVICE;
+    buffer.buffer.region.addr = addr;
+    buffer.buffer.region.size = size;
+    buffer.offset = storageOffset;
+    return buffer;
+}
+
+MemoryRegion MakeRegion(std::uint64_t addr, std::uint64_t size)
+{
+    MemoryRegion region;
+    region.memoryType = MemoryType::DEVICE;
+    region.addr = addr;
+    region.size = size;
+    region.deviceId = 0;
+    return region;
+}
+
+class KvClientNidsTest : public ::testing::Test {
+protected:
+    void SetUp() override
+    {
+        nids_stub_reset();
+        nids_stub_reset_regions();
+        client_.reset(new ClientHolder(CreateKvClientNids()));
+        const auto status = client_->Init(MakeConfig());
+        ASSERT_TRUE(status.ok()) << status.message;
+        registered_ = RegisterDefaultRegion();
+    }
+
+    void TearDown() override { client_.reset(); }
+
+    // Registers the default 4 KiB device region used by the IO tests.
+    RegisteredMemory RegisterDefaultRegion()
+    {
+        std::vector<MemoryRegion> regions{MakeRegion(kBaseAddr, kRegionBytes)};
+        std::vector<RegisteredMemory> registered;
+        const auto status = client_->RegisterRegions(regions, registered);
+        EXPECT_TRUE(status.ok()) << status.message;
+        EXPECT_EQ(registered.size(), 1U);
+        return registered.empty() ? RegisteredMemory{} : registered.front();
+    }
+
+    ClientHolder& client() { return *client_; }
+    MRHandle handle() const { return registered_.handle; }
+
+    // Submits one store and waits for it, asserting success.
+    Status StoreAndWait(const std::vector<KVBuffer>& entries, const IoOptions& options = {})
+    {
+        TaskId taskId = kInvalidTaskId;
+        auto status = client_->StoreAsync(entries, taskId, options);
+        if (!status.ok()) { return status; }
+        TaskResult result;
+        status = client_->Wait(taskId, 1000, result);
+        return status;
+    }
+
+    std::unique_ptr<ClientHolder> client_;
+    RegisteredMemory registered_;
+};
+
+TEST_F(KvClientNidsTest, InitForwardsConfigurationToLibrary)
+{
+    EXPECT_EQ(nids_stub_init_calls(), 1U);
+    EXPECT_STREQ(nids_stub_last_main_config(), kMainConfig);
+    EXPECT_EQ(nids_stub_last_init_device_id(), -1);
+}
+
+TEST_F(KvClientNidsTest, InitTwiceIsRejected)
+{
+    const auto status = client_->Init(MakeConfig());
+    EXPECT_EQ(status.code, StatusCode::RESOURCE_BUSY);
+}
+
+TEST_F(KvClientNidsTest, RegisterReturnsHandleAndToken)
+{
+    EXPECT_EQ(nids_stub_region_count(), 1U);
+    EXPECT_EQ(nids_stub_region_addr(0), kBaseAddr);
+    EXPECT_EQ(nids_stub_region_size(0), kRegionBytes);
+    EXPECT_EQ(nids_stub_region_type(0), NID_KV_MEM_DEVICE);
+    EXPECT_NE(handle(), kInvalidMRHandle);
+    EXPECT_EQ(registered_.tokenId, 0U);
+    EXPECT_EQ(registered_.region.addr, kBaseAddr);
+}
+
+TEST_F(KvClientNidsTest, RegisterRejectsHostRegion)
+{
+    std::vector<MemoryRegion> regions{MakeRegion(kBaseAddr, kRegionBytes)};
+    regions[0].memoryType = MemoryType::HOST;
+    std::vector<RegisteredMemory> registered;
+    const auto status = client_->RegisterRegions(regions, registered);
+    EXPECT_EQ(status.code, StatusCode::BUFFER_NOT_SUPPORTED);
+    EXPECT_TRUE(registered.empty());
+}
+
+TEST_F(KvClientNidsTest, RegisterRejectsUnalignedRegion)
+{
+    std::vector<MemoryRegion> regions{MakeRegion(kBaseAddr, kBlockBytes - 64)};
+    std::vector<RegisteredMemory> registered;
+    const auto status = client_->RegisterRegions(regions, registered);
+    EXPECT_EQ(status.code, StatusCode::INVALID_ARGUMENT);
+}
+
+TEST_F(KvClientNidsTest, RegisterRejectsAddressBackfill)
+{
+    nids_stub_set_register_backfill(8);
+    std::vector<MemoryRegion> regions{MakeRegion(kBaseAddr + kRegionBytes, kBlockBytes)};
+    std::vector<RegisteredMemory> registered;
+    const auto status = client_->RegisterRegions(regions, registered);
+    EXPECT_EQ(status.code, StatusCode::INTERNAL_ERROR);
+    EXPECT_TRUE(registered.empty());
+}
+
+TEST_F(KvClientNidsTest, StoreMapsBufferArguments)
+{
+    const auto entries = std::vector<KVBuffer>{
+        MakeBuffer(handle(), kBaseAddr + kBlockBytes, kBlockBytes, 7, 0x1122334455667788ULL)};
+    const auto status = StoreAndWait(entries);
+    ASSERT_TRUE(status.ok()) << status.message;
+
+    ASSERT_EQ(nids_stub_call_count(), 1U);
+    const auto* call = nids_stub_call(0);
+    ASSERT_NE(call, nullptr);
+    EXPECT_EQ(call->op, 0);
+    EXPECT_EQ(call->count, 1U);
+    EXPECT_EQ(call->handles[0], handle());
+    EXPECT_EQ(call->keys_low[0], 0x1122334455667788ULL);
+    EXPECT_EQ(call->keys_high[0], 0U);
+    EXPECT_EQ(call->mr_offsets[0], kBlockBytes);
+    EXPECT_EQ(call->storage_offsets[0], 7U);
+    EXPECT_EQ(call->block_lengths[0], kBlockBytes);
+    EXPECT_EQ(nids_stub_pending_tasks(), 0U);
+}
+
+TEST_F(KvClientNidsTest, LoadUsesGetBatch)
+{
+    const auto entries = std::vector<KVBuffer>{MakeBuffer(handle(), kBaseAddr, kBlockBytes, 3, 42)};
+    TaskId taskId = kInvalidTaskId;
+    auto status = client_->LoadAsync(entries, taskId);
+    ASSERT_TRUE(status.ok()) << status.message;
+    TaskResult result;
+    status = client_->Wait(taskId, 1000, result);
+    ASSERT_TRUE(status.ok()) << status.message;
+    ASSERT_EQ(nids_stub_call_count(), 1U);
+    EXPECT_EQ(nids_stub_call(0)->op, 1);
+    EXPECT_EQ(result.entryStatus.size(), 1U);
+    EXPECT_TRUE(result.entryStatus[0].ok());
+}
+
+TEST_F(KvClientNidsTest, EntryStatusIsMappedAndPartialFailureReported)
+{
+    nids_stub_set_entry_status(3);  // key not found
+    const auto entries = std::vector<KVBuffer>{MakeBuffer(handle(), kBaseAddr, kBlockBytes, 0, 1)};
+    TaskId taskId = kInvalidTaskId;
+    ASSERT_TRUE(client_->StoreAsync(entries, taskId).ok());
+    TaskResult result;
+    const auto status = client_->Wait(taskId, 1000, result);
+    EXPECT_EQ(status.code, StatusCode::PARTIAL_FAILED);
+    ASSERT_EQ(result.entryStatus.size(), 1U);
+    EXPECT_EQ(result.entryStatus[0].code, StatusCode::ENTRY_KEY_NOT_FOUND);
+}
+
+TEST_F(KvClientNidsTest, WaitTimeoutSurfacesAsTimeout)
+{
+    nids_stub_set_wait_error(NIDS_KV_ERR_WAIT_TIMEOUT);
+    const auto entries = std::vector<KVBuffer>{MakeBuffer(handle(), kBaseAddr, kBlockBytes, 0, 1)};
+    TaskId taskId = kInvalidTaskId;
+    ASSERT_TRUE(client_->StoreAsync(entries, taskId).ok());
+    TaskResult result;
+    const auto status = client_->Wait(taskId, 1000, result);
+    EXPECT_EQ(status.code, StatusCode::TIMEOUT);
+}
+
+TEST_F(KvClientNidsTest, WaitRetriesAfterBufferTooSmall)
+{
+    nids_stub_set_buffer_too_small_once(1);
+    const auto entries = std::vector<KVBuffer>{MakeBuffer(handle(), kBaseAddr, kBlockBytes, 0, 1)};
+    TaskId taskId = kInvalidTaskId;
+    ASSERT_TRUE(client_->StoreAsync(entries, taskId).ok());
+    TaskResult result;
+    const auto status = client_->Wait(taskId, 1000, result);
+    EXPECT_TRUE(status.ok()) << status.message;
+    ASSERT_EQ(result.entryStatus.size(), 1U);
+    EXPECT_TRUE(result.entryStatus[0].ok());
+}
+
+TEST_F(KvClientNidsTest, SubmitFailureMarksPendingEntriesCanceled)
+{
+    nids_stub_set_submit_error(NIDS_KV_ERR_FLOW_CONTROL_LIMIT_EXCEEDED);
+    const auto entries = std::vector<KVBuffer>{MakeBuffer(handle(), kBaseAddr, kBlockBytes, 0, 1)};
+    TaskId taskId = kInvalidTaskId;
+    ASSERT_TRUE(client_->StoreAsync(entries, taskId).ok());
+    TaskResult result;
+    const auto status = client_->Wait(taskId, 1000, result);
+    EXPECT_EQ(status.code, StatusCode::PARTIAL_FAILED);
+    ASSERT_EQ(result.entryStatus.size(), 1U);
+    EXPECT_FALSE(result.entryStatus[0].ok());
+}
+
+TEST_F(KvClientNidsTest, PrerequisiteFailureCompletesWithoutIo)
+{
+    const auto entries = std::vector<KVBuffer>{MakeBuffer(handle(), kBaseAddr, kBlockBytes, 0, 1)};
+    IoOptions options;
+    options.prerequisite = [] { return Status::Error(StatusCode::INVALID_ARGUMENT, "no event"); };
+    TaskId taskId = kInvalidTaskId;
+    ASSERT_TRUE(client_->StoreAsync(entries, taskId, options).ok());
+    TaskResult result;
+    const auto status = client_->Wait(taskId, 1000, result);
+    EXPECT_EQ(status.code, StatusCode::INVALID_ARGUMENT);
+    EXPECT_EQ(nids_stub_call_count(), 0U);
+}
+
+TEST_F(KvClientNidsTest, QueryReportsHitsPrefixAndValueSizes)
+{
+    // The fixture config has no namespace value sizes; re-create a client with them.
+    client_.reset();
+    nids_stub_reset();
+    nids_stub_reset_regions();
+
+    auto config = MakeConfig();
+    config.namespaceValueSizes["tenantA"] = 4096;
+    ClientHolder owned(CreateKvClientNids());
+    const auto initStatus = owned->Init(config);
+    ASSERT_TRUE(initStatus.ok()) << initStatus.message;
+
+    const std::uint8_t bitmap[] = {1, 1, 0, 1};
+    nids_stub_set_exists_bitmap(bitmap, 4);
+
+    std::vector<CacheKey> keys;
+    for (std::uint64_t index = 0; index < 4; ++index) {
+        keys.emplace_back(CacheKey::FromBytes(MakeBinaryKey(index)));
+    }
+    IoOptions options;
+    options.kvns = "tenantA";
+    TaskId taskId = kInvalidTaskId;
+    const auto submitStatus = owned->QueryAsync(keys, taskId, options);
+    ASSERT_TRUE(submitStatus.ok()) << submitStatus.message;
+    TaskResult result;
+    const auto status = owned->Wait(taskId, 1000, result);
+    ASSERT_TRUE(status.ok()) << status.message;
+    ASSERT_TRUE(result.queryResult.has_value());
+    EXPECT_EQ(result.queryResult->exists, (std::vector<std::uint8_t>{1, 1, 0, 1}));
+    EXPECT_EQ(result.queryResult->prefixHitKeys, 2U);
+    ASSERT_EQ(result.queryResult->valueSizes.size(), 4U);
+    EXPECT_EQ(result.queryResult->valueSizes[0], 4096U);
+    ASSERT_EQ(result.entryStatus.size(), 4U);
+    EXPECT_EQ(result.entryStatus[0].code, StatusCode::ENTRY_KEY_EXIST);
+    EXPECT_EQ(result.entryStatus[2].code, StatusCode::ENTRY_KEY_NOT_EXIST);
+
+    ASSERT_EQ(nids_stub_call_count(), 1U);
+    const auto* call = nids_stub_call(0);
+    ASSERT_NE(call, nullptr);
+    EXPECT_EQ(call->op, 2);
+    EXPECT_EQ(call->kvnsid, HashNamespace("tenantA"));
+}
+
+TEST_F(KvClientNidsTest, DeleteMapsBitmapToEntryStatuses)
+{
+    const std::uint8_t bitmap[] = {1, 0};
+    nids_stub_set_deleted_bitmap(bitmap, 2);
+    std::vector<CacheKey> keys{CacheKey::FromBytes(MakeBinaryKey(1)),
+                               CacheKey::FromBytes(MakeBinaryKey(2))};
+    TaskId taskId = kInvalidTaskId;
+    ASSERT_TRUE(client_->DeleteAsync(keys, taskId).ok());
+    TaskResult result;
+    const auto status = client_->Wait(taskId, 1000, result);
+    EXPECT_EQ(status.code, StatusCode::PARTIAL_FAILED);
+    ASSERT_EQ(result.entryStatus.size(), 2U);
+    EXPECT_TRUE(result.entryStatus[0].ok());
+    EXPECT_EQ(result.entryStatus[1].code, StatusCode::ENTRY_DELETE_FAILED);
+}
+
+TEST_F(KvClientNidsTest, UnregisterRetiresHandle)
+{
+    ASSERT_TRUE(client_->UnregisterRegions({handle()}).ok());
+    const auto entries = std::vector<KVBuffer>{MakeBuffer(handle(), kBaseAddr, kBlockBytes, 0, 1)};
+    TaskId taskId = kInvalidTaskId;
+    const auto status = client_->StoreAsync(entries, taskId);
+    EXPECT_EQ(status.code, StatusCode::BUFFER_NOT_REGISTERED);
+    EXPECT_EQ(taskId, kInvalidTaskId);
+    EXPECT_EQ(nids_stub_call_count(), 0U);
+}
+
+TEST_F(KvClientNidsTest, UnknownTaskIdsAreReported)
+{
+    EXPECT_TRUE(client_->Check(999999));
+    TaskResult result;
+    const auto status = client_->Wait(999999, 10, result);
+    EXPECT_EQ(status.code, StatusCode::TASK_NOT_FOUND);
+}
+
+TEST_F(KvClientNidsTest, EntryOutsideRegisteredRegionIsRejected)
+{
+    const auto entries =
+        std::vector<KVBuffer>{MakeBuffer(handle(), kBaseAddr, kRegionBytes + kBlockBytes, 0, 1)};
+    TaskId taskId = kInvalidTaskId;
+    const auto status = client_->StoreAsync(entries, taskId);
+    EXPECT_EQ(status.code, StatusCode::INVALID_ARGUMENT);
+}
+
+TEST_F(KvClientNidsTest, UnalignedBlockLengthIsRejected)
+{
+    const auto entries =
+        std::vector<KVBuffer>{MakeBuffer(handle(), kBaseAddr, kBlockBytes - 1, 0, 1)};
+    TaskId taskId = kInvalidTaskId;
+    const auto status = client_->StoreAsync(entries, taskId);
+    EXPECT_EQ(status.code, StatusCode::INVALID_ARGUMENT);
+}
+
+TEST_F(KvClientNidsTest, SecondClientJoinsTheProcessContext)
+{
+    auto second = std::make_unique<ClientHolder>(CreateKvClientNids());
+    const auto status = second->Init(MakeConfig());
+    ASSERT_TRUE(status.ok()) << status.message;
+    EXPECT_EQ(nids_stub_init_calls(), 1U);
+
+    client_.reset();  // releases the fixture client
+    EXPECT_EQ(nids_stub_destroy_calls(), 0U);
+    second.reset();
+    EXPECT_EQ(nids_stub_destroy_calls(), 1U);
+}
+
+TEST(KvClientNidsStandaloneTest, ConflictingConfigurationIsRejected)
+{
+    nids_stub_reset();
+    nids_stub_reset_regions();
+    ClientHolder first(CreateKvClientNids());
+    ASSERT_TRUE(first->Init(MakeConfig()).ok());
+
+    auto other = MakeConfig();
+    other.attrs["nids.main_config_path"] = "/tmp/nids-other.conf";
+    ClientHolder second(CreateKvClientNids());
+    const auto status = second->Init(other);
+    EXPECT_EQ(status.code, StatusCode::INVALID_ARGUMENT);
+    EXPECT_EQ(nids_stub_init_calls(), 1U);
+}
+
+TEST(KvClientNidsStandaloneTest, MissingMainConfigIsRejected)
+{
+    nids_stub_reset();
+    auto config = MakeConfig();
+    config.attrs.erase("nids.main_config_path");
+    ClientHolder client(CreateKvClientNids());
+    const auto status = client->Init(config);
+    EXPECT_EQ(status.code, StatusCode::INVALID_ARGUMENT);
+    EXPECT_EQ(nids_stub_init_calls(), 0U);
+}
+
+TEST(KvClientNidsStandaloneTest, InitFailurePropagatesLibraryError)
+{
+    nids_stub_reset();
+    nids_stub_set_init_error(NIDS_KV_ERR_INTERNAL);
+    ClientHolder client(CreateKvClientNids());
+    const auto status = client->Init(MakeConfig());
+    EXPECT_EQ(status.code, StatusCode::INTERNAL_ERROR);
+    EXPECT_EQ(nids_stub_init_calls(), 0U);
+}
+
+TEST(KvClientNidsStandaloneTest, AbiVersionMismatchIsRejected)
+{
+    nids_stub_reset();
+    nids_stub_set_abi_version(NID_KV_ABI_VERSION + 1);
+    ClientHolder client(CreateKvClientNids());
+    const auto status = client->Init(MakeConfig());
+    EXPECT_EQ(status.code, StatusCode::UNSUPPORTED);
+    nids_stub_set_abi_version(NID_KV_ABI_VERSION);
+}
+
+TEST(KvClientNidsStandaloneTest, DeviceIdOverrideReachesLibrary)
+{
+    nids_stub_reset();
+    auto config = MakeConfig();
+    config.attrs["nids.device_id"] = "3";
+    ClientHolder client(CreateKvClientNids());
+    ASSERT_TRUE(client->Init(config).ok());
+    EXPECT_EQ(nids_stub_last_init_device_id(), 3);
+}
+
+TEST(KvClientNidsStandaloneTest, BatchesAreChunkedByMaxBatchEntries)
+{
+    nids_stub_reset();
+    nids_stub_reset_regions();
+    auto config = MakeConfig();
+    config.attrs["nids.max_batch_entries"] = "2";
+    ClientHolder client(CreateKvClientNids());
+    ASSERT_TRUE(client->Init(config).ok());
+
+    std::vector<MemoryRegion> regions{MakeRegion(kBaseAddr, kRegionBytes)};
+    std::vector<RegisteredMemory> registered;
+    ASSERT_TRUE(client->RegisterRegions(regions, registered).ok());
+    ASSERT_EQ(registered.size(), 1U);
+
+    std::vector<KVBuffer> entries;
+    for (std::uint64_t index = 0; index < 5; ++index) {
+        entries.emplace_back(MakeBuffer(registered[0].handle, kBaseAddr + index * kBlockBytes,
+                                        kBlockBytes, static_cast<std::uint32_t>(index), index));
+    }
+    TaskId taskId = kInvalidTaskId;
+    ASSERT_TRUE(client->StoreAsync(entries, taskId).ok());
+    TaskResult result;
+    ASSERT_TRUE(client->Wait(taskId, 1000, result).ok());
+    ASSERT_EQ(result.entryStatus.size(), 5U);
+    for (const auto& entryStatus : result.entryStatus) { EXPECT_TRUE(entryStatus.ok()); }
+
+    ASSERT_EQ(nids_stub_call_count(), 3U);
+    EXPECT_EQ(nids_stub_call(0)->count, 2U);
+    EXPECT_EQ(nids_stub_call(1)->count, 2U);
+    EXPECT_EQ(nids_stub_call(2)->count, 1U);
+    // The chunk offsets keep the caller's entry order.
+    EXPECT_EQ(nids_stub_call(1)->handles[0], registered[0].handle);
+    EXPECT_EQ(nids_stub_call(1)->mr_offsets[0], 2 * kBlockBytes);
+    EXPECT_EQ(nids_stub_call(2)->storage_offsets[0], 4U);
+}
+
+TEST(KvClientNidsStandaloneTest, ConfigSelectsNidsBackend)
+{
+    nids_stub_reset();
+    nids_stub_reset_regions();
+    ClientHolder client(CreateKvClient(MakeConfig()));
+    ASSERT_NE(client.get(), nullptr);
+    const auto status = client->Init(MakeConfig());
+    EXPECT_TRUE(status.ok()) << status.message;
+    EXPECT_EQ(nids_stub_init_calls(), 1U);
+}
+
+TEST(KvClientNidsStandaloneTest, UnalignedRegionAddressIsRejected)
+{
+    nids_stub_reset();
+    nids_stub_reset_regions();
+    ClientHolder client(CreateKvClientNids());
+    ASSERT_TRUE(client->Init(MakeConfig()).ok());
+    std::vector<MemoryRegion> regions{MakeRegion(kBaseAddr + 8, kBlockBytes)};
+    std::vector<RegisteredMemory> registered;
+    const auto status = client->RegisterRegions(regions, registered);
+    EXPECT_EQ(status.code, StatusCode::INVALID_ARGUMENT);
+    EXPECT_EQ(nids_stub_register_calls(), 0U);
+}
+
+}  // namespace
+}  // namespace kv

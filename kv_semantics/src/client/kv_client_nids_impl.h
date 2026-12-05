@@ -1,0 +1,175 @@
+/**
+ * MIT License
+ *
+ * Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ * */
+#pragma once
+
+#include <atomic>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+#include "key_resolver.h"
+#include "kv_client.h"
+#include "kv_types.h"
+#include "nids/nids_library.h"
+#include "spsc_ring_queue.h"
+
+namespace kv {
+
+// KvClient implementation backed by librdma.so loaded through dlopen.
+//
+// The NIDS ABI owns no context handle, so all instances in one process share a
+// single global context (see nids::NidsContext). Each instance keeps its own
+// task table and memory-region view. Submission runs on a dedicated worker to
+// keep SubmitAsync non-blocking; Wait blocks on the ABI wait call, whose timeout
+// is enforced inside librdma.
+class KvClientNidsImpl final : public KvClient {
+public:
+    KvClientNidsImpl();
+    ~KvClientNidsImpl() override;
+
+    Status Init(const KvClientConfig& config) override;
+    Status Shutdown() override;
+
+    Status QueryAsync(const std::vector<CacheKey>& keys, TaskId& taskId,
+                      const IoOptions& options = {}) override;
+    Status LoadAsync(const std::vector<KVBuffer>& entries, TaskId& taskId,
+                     const IoOptions& options = {}) override;
+    Status StoreAsync(const std::vector<KVBuffer>& entries, TaskId& taskId,
+                      const IoOptions& options = {}) override;
+    Status DeleteAsync(const std::vector<CacheKey>& keys, TaskId& taskId,
+                       const IoOptions& options = {}) override;
+
+    bool Check(TaskId taskId) override;
+    Status Wait(TaskId taskId, std::uint64_t timeoutMs, TaskResult& result) override;
+
+    Status RegisterRegions(const std::vector<MemoryRegion>& regions,
+                           std::vector<RegisteredMemory>& registeredRegions) override;
+    Status UnregisterRegions(const std::vector<MRHandle>& handles) override;
+
+private:
+    enum class OpType : std::uint8_t { QUERY = 0, LOAD = 1, STORE = 2, DELETE = 3 };
+
+    // One validated IO entry, already translated into NIDS arguments.
+    struct Entry {
+        std::uint64_t handle{0};
+        std::uint64_t keyLow{0};
+        std::uint64_t mrOffset{0};
+        std::uint64_t storageOffset{0};
+        std::uint32_t blockLength{0};
+    };
+
+    // One submitted ABI task covering entries [begin, end).
+    struct Chunk {
+        std::uint64_t nidsTaskId{0};
+        std::size_t begin{0};
+        std::size_t end{0};
+    };
+
+    struct Task {
+        TaskId taskId{kInvalidTaskId};
+        OpType opType{OpType::LOAD};
+        std::uint32_t kvnsid{0};
+        std::function<Status()> prerequisite;
+        std::vector<Entry> entries;
+        std::vector<std::uint64_t> keys;
+        std::vector<Status> entryStatus;
+        std::vector<Chunk> chunks;
+        Status dispatchStatus{Status::OK()};
+        Status resultStatus{Status::OK()};
+        std::optional<QueryResult> queryResult;
+        bool claimed{false};
+        bool submitted{false};
+        bool completed{false};
+        // True when the task failed before any IO, so Wait returns the original
+        // status instead of a synthesized PARTIAL_FAILED.
+        bool directStatus{false};
+        std::mutex mutex;
+        std::condition_variable cv;
+    };
+    using TaskPtr = std::shared_ptr<Task>;
+
+    struct Region {
+        std::uint64_t baseAddr{0};
+        std::uint64_t size{0};
+        std::uint32_t tokenId{0};
+    };
+
+    Status SubmitKeys(OpType opType, const std::vector<CacheKey>& keys, TaskId& taskId,
+                      const IoOptions& options);
+    Status SubmitEntries(OpType opType, const std::vector<KVBuffer>& entries, TaskId& taskId,
+                         const IoOptions& options);
+    // Resolves the request namespace; empty options.kvns falls back to the configured id.
+    std::uint32_t ResolveKvnsid(const IoOptions& options) const;
+    // Translates one buffer into NIDS arguments, validating the registered region.
+    Status BuildEntry(const KVBuffer& buffer, std::uint64_t keyLow, Entry& entry) const;
+    Status Enqueue(const TaskPtr& task);
+
+    void WorkerLoop();
+    void ProcessTask(const TaskPtr& task);
+    void ProcessKeyTask(const TaskPtr& task);
+    void ProcessEntryTask(const TaskPtr& task);
+    // Runs the per-request prerequisite once; returns its status or INTERNAL_ERROR.
+    Status RunPrerequisite(const TaskPtr& task) const;
+    // Completes the task without IO, statuses set to the failure.
+    void CompleteWithError(const TaskPtr& task, const Status& status);
+
+    TaskPtr FindTask(TaskId taskId) const;
+    void RemoveTask(TaskId taskId);
+    Status BuildResult(const TaskPtr& task, TaskResult& result) const;
+    // Waits one submitted ABI task and writes its entry statuses back.
+    Status WaitChunk(const Chunk& chunk, const TaskPtr& task, Status& resultStatus);
+
+    Status NotInitialized() const;
+
+    bool initialized_{false};
+    KvClientConfig config_;
+    nids::NidsApi api_{};
+    std::unique_ptr<KeyResolver> keyResolver_;
+    std::uint32_t configuredNamespaceId_{0};
+    std::size_t maxBatchEntries_{256};
+
+    // producerMu_ serializes submission with the shutdown boundary.
+    std::mutex producerMu_;
+    std::condition_variable workerCv_;
+    SpscRingQueue<TaskPtr> taskQueue_;
+    std::atomic_bool stopWorker_{true};
+    std::thread worker_;
+
+    mutable std::mutex tasksMu_;
+    std::unordered_map<TaskId, TaskPtr> tasks_;
+
+    mutable std::mutex regionMu_;
+    std::unordered_map<MRHandle, Region> regions_;
+
+    std::unordered_map<std::uint32_t, std::size_t> valueSizesByKvnsid_;
+};
+
+}  // namespace kv

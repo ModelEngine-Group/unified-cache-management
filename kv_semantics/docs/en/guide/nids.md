@@ -1,0 +1,108 @@
+# NIDS client backend (KvClientNidsImpl)
+
+`KvClientNidsImpl` is the second implementation of `kv::KvClient`. It bypasses the `src/trans`
+transport layer entirely: it loads `librdma.so` with `dlopen` at runtime and performs KV IO through
+the [NIDS KV C ABI](../../../../nids_abi/NIDS_KV_ABI.md). Both implementations share the public
+interface, key normalization and status codes, so callers (`libasustore.so`, `kv-test`) do not need
+to distinguish them.
+
+## Build
+
+```bash
+cmake -S kv_semantics -B build-kv -DBUILD_KV_CLIENT_NIDS=ON   # ON by default
+```
+
+- With `-DBUILD_KV_CLIENT_NIDS=OFF` the tree still compiles: the NIDS sources are excluded and
+  `client.backend=nids` fails `Init` with an explicit `UNSUPPORTED` status, leaving the ASU
+  transport path untouched.
+- The ABI headers live in `nids_abi/` at the repository root and are located through the CMake
+  variable `KV_NIDS_ABI_DIR` (default `kv_semantics/../nids_abi`). They stay a private dependency and
+  never appear in the public `include/` surface.
+
+## Selecting the backend
+
+```cpp
+auto client = kv::CreateKvClientNids();      // construct the NIDS implementation directly
+auto client = kv::CreateKvClient(config);    // dispatch on config.backend
+std::unique_ptr<kv::KvClient> UcmAsuCreateKvClientNids();  // for dlopen consumers such as kv-test
+```
+
+`config.backend` is set by the `client.backend=asu|nids` key and defaults to `asu`, so existing
+configurations keep their behavior. Note that `KvClientConfig::LoadFromFile` replaces the whole
+configuration object (existing semantics), so file-based deployments must state
+`client.backend=nids` in the file; `AsuStore`'s `asu_backend=nids` is re-applied after loading.
+
+## Configuration
+
+Keys in `KvClientConfig::attrs` (a `key=value` file uses the same names):
+
+| Key | Required | Default | Meaning |
+| --- | --- | --- | --- |
+| `nids.library_path` | no | `UCM_NIDS_LIBRARY_PATH`, then `librdma.so` | `dlopen` candidates, tried in order |
+| `nids.main_config_path` | yes | — | main config passed to `nids_kv_init` |
+| `nids.endpoint_config_path` | no | derived by the library | endpoint/routing config |
+| `nids.agent_config_path` | no | agent disabled | |
+| `nids.device_id` | no | `transportConfigs[0].deviceId`, then `-1` | `-1` keeps the current ACL device |
+| `nids.kv_ns_id` | no | `0` | namespace used when the request has no `IoOptions::kvns` |
+| `nids.max_batch_entries` | no | `256` | maximum entries per ABI call; larger requests are chunked |
+| `client.backend` | no | `asu` | `nids` selects this implementation |
+
+The UCM `AsuStore` equivalents are `asu_backend: nids`, `asu_nids_main_config_path`,
+`asu_nids_endpoint_config_path`, `asu_nids_agent_config_path` and `asu_nids_library_path`. The
+namespace keeps coming from `kv_ns_ids` (the second entry for `_fawa_wa` deployments).
+
+> `kv-test` still constructs the ASU transport implementation through `UcmAsuCreateKvClient`, so
+> `client.backend` in its config file has no effect. Use the test double described at the end of this
+> page to exercise NIDS, or wait for the follow-up wiring.
+
+## Semantics and constraints
+
+1. **One context per process**: `nids_kv_init` / `nids_kv_destroy` take no handle, so a process owns
+   a single NIDS context. The first client initializes it and later clients join with a matching
+   configuration (reference counted); a mismatch fails `Init` with `INVALID_ARGUMENT`. Run roles with
+   different configurations in separate processes.
+2. **HBM only**: `RegisterRegions` accepts `MemoryType::DEVICE` only, with 512-byte aligned address
+   and length; other types return `BUFFER_NOT_SUPPORTED`.
+3. **No per-MR release**: `UnregisterRegions` only retires the handle. Later IO fails fast with
+   `BUFFER_NOT_REGISTERED`, while the MR itself is released by `nids_kv_destroy` at `Shutdown`.
+4. **Blocking wait**: `Wait` blocks inside `nids_kv_wait`. librdma enforces the timeout and reports
+   `NIDS_KV_ERR_WAIT_TIMEOUT`, mapped to `StatusCode::TIMEOUT`; the `timeoutMs` argument is not used
+   for timing.
+5. **Asynchronous submission**: the `*Async` calls only validate and enqueue; a client worker thread
+   invokes the ABI. `Check` never consumes a task, `Wait` always consumes it, including on timeout.
+6. **`IoOptions::prerequisite`** runs once on the worker before dispatch; a failure completes the
+   task without IO.
+
+## IO argument mapping
+
+| NIDS argument | Source |
+| --- | --- |
+| `handle` | `KVBuffer::buffer.handle` (the `mr_id+1` from `nids_kv_register_regions`) |
+| `key_low` | the 8-byte `CacheKey` read little endian |
+| `key_high` | `0` |
+| `mr_offset` | `buffer.region.addr - registered base address` |
+| `block_length` | `buffer.region.size` (must be 512-byte aligned) |
+| `storage_offset` | `KVBuffer::offset` |
+| `kvnsid` | `XXH32(seed=5381)` of `IoOptions::kvns`, else `nids.kv_ns_id` |
+
+## Status mapping
+
+Call level: `INVALID_PARAM→INVALID_ARGUMENT`, `NOT_INITIALIZED`, `STRIPE_FULL` /
+`FLOW_CONTROL_LIMIT_EXCEEDED` / `TASK_IN_USE→RESOURCE_BUSY`, `WAIT_TIMEOUT` /
+`FLOW_CONTROL_TIMEOUT→TIMEOUT`, `MEMCPY_FAILED` / `RETRY_EXHAUSTED→IO_ERROR`,
+`PARTIAL_FAILURE→PARTIAL_FAILED`, `TASK_NOT_FOUND`, everything else `INTERNAL_ERROR`. Server CQE
+codes (`[-0x107FF,-0x10000]`) are preserved in the message.
+
+Per-entry 4-bit protocol status: `0→OK`, `1→ENTRY_RETRY_ADVISED`, `2→ENTRY_NO_RETRY_ADVISED`,
+`3→ENTRY_KEY_NOT_FOUND`, `4→ENTRY_DATA_NOT_EXIST`. Existence queries mirror the ASU path
+(`ENTRY_KEY_EXIST` for hits, `ENTRY_KEY_NOT_EXIST` for misses) and a delete entry with
+`out_deleted=0` reports `ENTRY_DELETE_FAILED`.
+
+## Tests
+
+`tests/client/nids_stub/` implements the same ABI header in memory and can inject initialization
+failures, address backfill, submission failures, wait timeouts, `BUFFER_TOO_SMALL`, per-entry
+statuses and existence/delete bitmaps, while recording every argument of every call.
+`tests/client/kv_client_nids_impl_test.cc` points `nids.library_path` at that double and covers
+loading/version checks, registration constraints, argument translation, chunking, status mapping,
+retirement and shared-context behavior without any hardware.
