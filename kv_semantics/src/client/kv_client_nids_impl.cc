@@ -150,6 +150,11 @@ Status KvClientNidsImpl::Init(const KvClientConfig& config)
     auto status = context.Acquire(libraryPath, initConfig, configKey);
     if (!status.ok()) { return status; }
     api_ = context.api();
+    if (api_.check == nullptr) {
+        KV_WARN(
+            "librdma exports no nids_kv_check; KvClient::Check reports completion only after Wait, "
+            "so poll-then-wait callers must fall back to Wait directly");
+    }
 
     keyResolver_ = CreateDefaultKeyResolver(config.keyResolution, configuredNamespaceId);
     configuredNamespaceId_ = configuredNamespaceId;
@@ -658,8 +663,41 @@ bool KvClientNidsImpl::Check(TaskId taskId)
 {
     auto task = FindTask(taskId);
     if (!task) { return true; }
-    std::lock_guard<std::mutex> lock{task->mutex};
-    return task->completed;
+
+    std::vector<Chunk> chunks;
+    bool submitted = false;
+    {
+        std::lock_guard<std::mutex> lock{task->mutex};
+        // A finished control task, or a task Wait already drained, is complete.
+        if (task->completed) { return true; }
+        submitted = task->submitted;
+        chunks = task->chunks;
+    }
+    // Still queued on the client worker: nothing has reached the library yet.
+    if (!submitted || chunks.empty()) { return false; }
+    // Older libraries expose no probe, so completion only shows up through Wait.
+    if (api_.check == nullptr) { return false; }
+
+    {
+        // Probes touch the process-wide context too, so share the waiter count that
+        // keeps Shutdown from destroying it mid-call.
+        std::lock_guard<std::mutex> lock{waitersMu_};
+        if (!acceptingWaiters_) { return true; }
+        ++activeWaiters_;
+    }
+    WaiterScope waiterScope{waitersMu_, waitersCv_, activeWaiters_};
+
+    for (const auto& chunk : chunks) {
+        std::uint8_t completed = 0;
+        if (api_.check(chunk.nidsTaskId, &completed) != NIDS_KV_SUCCESS) {
+            // Check is advisory: fall back to "looks complete" so the caller moves
+            // on to Wait, which surfaces the real error and consumes the task.
+            KV_DEBUG("nids_kv_check failed for nids_task_id={}", chunk.nidsTaskId);
+            return true;
+        }
+        if (completed == 0) { return false; }
+    }
+    return true;
 }
 
 Status KvClientNidsImpl::Wait(TaskId taskId, std::uint64_t timeoutMs, TaskResult& result)

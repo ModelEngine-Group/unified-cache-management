@@ -10,6 +10,7 @@
 nids_kv_init(config)                # 初始化：device/flag buffer、建链、路由
 nids_kv_register_regions(regions)   # 只注册 cache MR，即业务HBM （可多次追加）
 nids_kv_put_batch / get_batch       # 只提交IO，返回taskId
+nids_kv_check(task_id)              # 非阻塞完成探测（不消费任务）
 nids_kv_wait(task_id)               # 阻塞等待
 nids_kv_exist / delete              # 同步控制操作
 nids_kv_destory()                   # 释放全部资源
@@ -66,6 +67,18 @@ kvnsid              = 由 IoOptions.kvns解析
 - `original_base`是注册时传入的`addr`，即KVBuffer所在的MRregion的首地址
 - `block_length`是单词IO长度，不是整个MR大小，必须512对其且不超过nids单IO上限
 - `mr_offset + block_length` 不能超过该handle的`size`
+
+## 完成检查
+
+`nids_kv_check(task_id, &completed)` 是非阻塞完成探测：
+
+- 只读取一次完成标志，不等待；
+- **不消费任务**：不释放 stripe/流控、不擦除任务状态；
+- 返回 `NIDS_KV_SUCCESS` 时， `completed` 为1表示已完成，0表示未完成
+- 位置 `task_id` 视为已完成（`completed = 1`）
+- 即使 check 报告已完成，调用方仍须调用 `nids_kv_wait` 获取逐entry状态
+  并释放任务
+- 与 `nids_kv_wait` 并发时，库内部保证 check 读取期间该任务的stripe不会被释放或复用
 
 ## 等待与状态
 

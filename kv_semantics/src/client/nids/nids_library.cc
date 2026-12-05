@@ -207,6 +207,7 @@ Status NidsContext::EnsureLoaded(const std::string& libraryPath, std::string& er
     track(ResolveSymbol(handle_, "nids_kv_delete", api_.remove), "nids_kv_delete");
     track(ResolveSymbol(handle_, "nids_kv_destroy", api_.destroy), "nids_kv_destroy");
     // Optional helpers: present in the reference ABI, not required to operate.
+    (void)ResolveSymbol(handle_, "nids_kv_check", api_.check);
     (void)ResolveSymbol(handle_, "nids_kv_exist_prefix", api_.existPrefix);
     (void)ResolveSymbol(handle_, "nids_kv_get_cache_addrs", api_.getCacheAddrs);
     (void)ResolveSymbol(handle_, "nids_kv_qp_count", api_.qpCount);

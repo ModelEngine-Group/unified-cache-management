@@ -42,6 +42,8 @@ struct NidsApi {
     decltype(&::nids_kv_register_regions) registerRegions{nullptr};
     decltype(&::nids_kv_put_batch) putBatch{nullptr};
     decltype(&::nids_kv_get_batch) getBatch{nullptr};
+    // Optional completion probe; absent libraries only report completion via wait.
+    decltype(&::nids_kv_check) check{nullptr};
     decltype(&::nids_kv_wait) wait{nullptr};
     decltype(&::nids_kv_exist) exist{nullptr};
     decltype(&::nids_kv_exist_prefix) existPrefix{nullptr};

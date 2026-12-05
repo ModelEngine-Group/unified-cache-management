@@ -70,7 +70,14 @@ namespace keeps coming from `kv_ns_ids` (the second entry for `_fawa_wa` deploym
    for timing.
 5. **Asynchronous submission**: the `*Async` calls only validate and enqueue; a client worker thread
    invokes the ABI. `Check` never consumes a task, `Wait` always consumes it, including on timeout.
-6. **`IoOptions::prerequisite`** runs once on the worker before dispatch; a failure completes the
+6. **`Check` probes `nids_kv_check`**: once a task is submitted, every chunk's `nids_task_id` is
+   probed for its completion flag (non-blocking and non-consuming; the library guarantees the probe is
+   safe against a concurrent `nids_kv_wait`). An unknown task id counts as completed, matching the ABI
+   contract. A failed probe reports "completed" so the caller proceeds to `Wait`, which surfaces the
+   real error instead of leaving a poll loop spinning. Older `librdma.so` builds do not export
+   `nids_kv_check` (the ABI version is still 1): `Check` then only reflects client-side state, so it
+   returns true only after `Wait`, and `Init` logs a `WARN`.
+7. **`IoOptions::prerequisite`** runs once on the worker before dispatch; a failure completes the
    task without IO.
 
 ## IO argument mapping

@@ -48,6 +48,9 @@ void nids_stub_set_register_backfill(uint64_t delta);
 /* Returns BUFFER_TOO_SMALL once, reporting the required entry count. */
 void nids_stub_set_buffer_too_small_once(int32_t enabled);
 void nids_stub_set_entry_status(uint8_t status);
+/* Value reported by nids_kv_check for known tasks (default 1). */
+void nids_stub_set_check_completed(uint8_t completed);
+void nids_stub_set_check_error(int32_t code);
 void nids_stub_set_abi_version(uint32_t version);
 void nids_stub_set_exists_bitmap(const uint8_t* values, uint32_t count);
 void nids_stub_set_deleted_bitmap(const uint8_t* values, uint32_t count);
@@ -66,6 +69,7 @@ uint64_t nids_stub_region_size(uint32_t index);
 uint32_t nids_stub_region_type(uint32_t index);
 uint32_t nids_stub_call_count(void);
 const NidsStubCall* nids_stub_call(uint32_t index);
+uint32_t nids_stub_check_calls(void);
 /* Number of tasks still submitted but not waited. */
 uint32_t nids_stub_pending_tasks(void);
 

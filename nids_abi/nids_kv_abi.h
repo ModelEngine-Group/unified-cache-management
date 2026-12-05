@@ -11,6 +11,7 @@
  *  nids_kv_register_regions()      -> register cache MRs only (may be called more 
  *                                     than once; regions are appended)
  *  nids_kv_put_batch()/get_batch() -> submit IO, returns a task id
+ *  nids_kv_check()                 -> non-blocking completion probe (non-consuming)
  *  nids_kv_wait()                  -> blocking wait for one task
  *  nids_kv_exist()/delete()        -> synchronous control operations
  *  nids_kv_destroy()               -> release resources and shutdown
@@ -124,6 +125,13 @@ RDMA_API int32_t nids_kv_get_batch(uint64_t task_id, uint32_t kvnsid,
 RDMA_API int32_t nids_kv_wait(uint64_t task_id, uint32_t wait_mode,
                                 uint8_t* out_entry_status, uint32_t inout_capacity,
                                 uint32_t* out_entry_count);
+
+/* Non-blocking completion probe. Does not consume the task: stripe, flow-control
+ * budget and task state are retained. *out_completed is 1 when complete, 0
+ * otherwise. An unknown task id is reported as completed (1), After completion
+ * the caller must still call nids_kv_wait to retrive entry status and release
+ * the task. */
+RDMA_API int32_t nids_kv_check(uint64_t task_id, uint8_t* out_completed);
 
 RDMA_API int32_t nids_kv_exist(uint32_t kvnsid, const NidsKvBlockKey* keys,
                                 uint32_t count, uint8_t* out_exists);

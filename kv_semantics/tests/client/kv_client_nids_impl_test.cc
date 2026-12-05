@@ -21,10 +21,12 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  * SOFTWARE.
  * */
+#include <chrono>
 #include <cstdint>
 #include <gtest/gtest.h>
 #include <memory>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 #include "key_resolver.h"
@@ -119,6 +121,19 @@ protected:
     }
 
     MRHandle handle() const { return registered_.handle; }
+
+    // Polls a predicate until it holds or the deadline expires; the client worker
+    // runs asynchronously, so tests synchronize on observable state this way.
+    template <typename Predicate>
+    bool WaitUntil(Predicate predicate)
+    {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (predicate()) { return true; }
+            std::this_thread::sleep_for(std::chrono::milliseconds{1});
+        }
+        return predicate();
+    }
 
     // Submits one store and returns the wait result.
     Status StoreAndWait(const std::vector<KVBuffer>& entries, const IoOptions& options = {})
@@ -363,6 +378,47 @@ TEST_F(KvClientNidsTest, UnknownTaskIdsAreReported)
     TaskResult result;
     const auto status = client_->Wait(999999, 10, result);
     EXPECT_EQ(status.code, StatusCode::TASK_NOT_FOUND);
+}
+
+TEST_F(KvClientNidsTest, CheckProbesTheLibraryCompletionFlag)
+{
+    nids_stub_set_check_completed(0);
+    const auto entries = std::vector<KVBuffer>{MakeBuffer(handle(), kBaseAddr, kBlockBytes, 0, 1)};
+    TaskId taskId = kInvalidTaskId;
+    ASSERT_TRUE(client_->StoreAsync(entries, taskId).ok());
+
+    // Wait until the worker submitted the task and the probe actually reports the
+    // task as still in flight.
+    ASSERT_TRUE(WaitUntil(
+        [this, taskId] { return nids_stub_check_calls() >= 1 && !client_->Check(taskId); }));
+
+    nids_stub_set_check_completed(1);
+    ASSERT_TRUE(WaitUntil([this, taskId] { return client_->Check(taskId); }));
+
+    // The probe never consumes the task: Wait still delivers the entry statuses.
+    TaskResult result;
+    ASSERT_TRUE(client_->Wait(taskId, 1000, result).ok());
+    ASSERT_EQ(result.entryStatus.size(), 1U);
+    EXPECT_TRUE(result.entryStatus[0].ok());
+    // Wait consumed the task, so the id now reports completed like an unknown one.
+    EXPECT_TRUE(client_->Check(taskId));
+}
+
+TEST_F(KvClientNidsTest, CheckProbeFailureFallsBackToWait)
+{
+    const auto entries = std::vector<KVBuffer>{MakeBuffer(handle(), kBaseAddr, kBlockBytes, 0, 1)};
+    TaskId taskId = kInvalidTaskId;
+    ASSERT_TRUE(client_->StoreAsync(entries, taskId).ok());
+    ASSERT_TRUE(WaitUntil([] { return nids_stub_call_count() >= 1; }))
+        << "the client worker never submitted the IO";
+
+    nids_stub_set_check_error(NIDS_KV_ERR_INTERNAL);
+    // A failed probe must not look like "still running", otherwise a poll-then-wait
+    // caller would spin forever; it reports complete so the caller reaches Wait.
+    ASSERT_TRUE(WaitUntil([this, taskId] { return client_->Check(taskId); }));
+
+    TaskResult result;
+    EXPECT_TRUE(client_->Wait(taskId, 1000, result).ok());
 }
 
 TEST_F(KvClientNidsTest, EntryOutsideRegisteredRegionIsRejected)

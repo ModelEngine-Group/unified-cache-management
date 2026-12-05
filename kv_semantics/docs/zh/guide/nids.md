@@ -62,7 +62,12 @@ UCM `AsuStore` 侧的对应键：`asu_backend: nids`、`asu_nids_main_config_pat
    `NIDS_KV_ERR_WAIT_TIMEOUT`，映射为 `StatusCode::TIMEOUT`；`Wait` 的 `timeoutMs` 不参与计时。
 5. **提交是异步的**：`Query/Load/Store/DeleteAsync` 只做校验与入队，由客户端 worker 线程调用 ABI；
    `Check` 不消费任务，`Wait` 无论成功、失败还是超时都会消费任务。
-6. **`IoOptions::prerequisite`** 在 worker 线程执行一次，失败则不产生 IO，任务以该错误完成。
+6. **`Check` 走 `nids_kv_check` 探测**：任务提交后按每个分块的 `nids_task_id` 逐个探测完成标志
+   （非阻塞、不消费任务，库保证探测与 `nids_kv_wait` 并发安全）。未知任务 id 视为已完成——与 ABI
+   约定一致。探测本身失败时返回"已完成"，把错误留给随后的 `Wait` 上报，避免调用方在轮询里死等。
+   老版本 `librdma.so` 不导出 `nids_kv_check`（ABI 版本仍为 1）：此时 `Check` 只反映客户端的本地
+   状态，即只有 `Wait` 之后才返回 true，`Init` 会打一条 `WARN` 提示。
+7. **`IoOptions::prerequisite`** 在 worker 线程执行一次，失败则不产生 IO，任务以该错误完成。
 
 ## IO 参数映射
 

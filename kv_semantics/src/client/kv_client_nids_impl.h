@@ -67,6 +67,7 @@ public:
     Status DeleteAsync(const std::vector<CacheKey>& keys, TaskId& taskId,
                        const IoOptions& options = {}) override;
 
+    // Probes nids_kv_check for submitted tasks; never consumes the task.
     bool Check(TaskId taskId) override;
     Status Wait(TaskId taskId, std::uint64_t timeoutMs, TaskResult& result) override;
 
@@ -122,7 +123,7 @@ private:
         std::uint32_t tokenId{0};
     };
 
-    // Releases one activeWaiter slot when a Wait call returns, waking Shutdown.
+    // Releases one activeWaiter slot when a library call returns, waking Shutdown.
     class WaiterScope {
     public:
         WaiterScope(std::mutex& mutex, std::condition_variable& cv, std::size_t& count)
@@ -183,8 +184,8 @@ private:
     mutable std::mutex tasksMu_;
     std::unordered_map<TaskId, TaskPtr> tasks_;
 
-    // waitersMu_ counts Wait callers so Shutdown never destroys the process-wide
-    // library context underneath an in-flight nids_kv_wait.
+    // waitersMu_ counts threads inside a library call (Wait probes and Check) so
+    // Shutdown never destroys the process-wide context underneath them.
     std::mutex waitersMu_;
     std::condition_variable waitersCv_;
     std::size_t activeWaiters_{0};

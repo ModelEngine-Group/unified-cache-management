@@ -57,6 +57,9 @@ static int32_t g_delete_error;
 static uint64_t g_backfill_delta;
 static int32_t g_buffer_too_small_once;
 static uint8_t g_entry_status;
+static uint8_t g_check_completed = 1;
+static int32_t g_check_error;
+static uint32_t g_check_calls;
 static uint32_t g_abi_version = NID_KV_ABI_VERSION;
 
 static uint32_t g_init_calls;
@@ -150,6 +153,9 @@ void nids_stub_reset(void)
     g_backfill_delta = 0;
     g_buffer_too_small_once = 0;
     g_entry_status = 0;
+    g_check_completed = 1;
+    g_check_error = 0;
+    g_check_calls = 0;
     g_abi_version = NID_KV_ABI_VERSION;
     g_init_calls = 0;
     g_destroy_calls = 0;
@@ -178,6 +184,8 @@ void nids_stub_set_delete_error(int32_t code) { g_delete_error = code; }
 void nids_stub_set_register_backfill(uint64_t delta) { g_backfill_delta = delta; }
 void nids_stub_set_buffer_too_small_once(int32_t enabled) { g_buffer_too_small_once = enabled; }
 void nids_stub_set_entry_status(uint8_t status) { g_entry_status = status; }
+void nids_stub_set_check_completed(uint8_t completed) { g_check_completed = completed; }
+void nids_stub_set_check_error(int32_t code) { g_check_error = code; }
 void nids_stub_set_abi_version(uint32_t version) { g_abi_version = version; }
 
 void nids_stub_set_exists_bitmap(const uint8_t* values, uint32_t count)
@@ -229,6 +237,7 @@ uint32_t nids_stub_region_type(uint32_t index)
 }
 
 uint32_t nids_stub_call_count(void) { return g_call_count; }
+uint32_t nids_stub_check_calls(void) { return g_check_calls; }
 
 const NidsStubCall* nids_stub_call(uint32_t index)
 {
@@ -359,6 +368,16 @@ int32_t nids_kv_get_batch(uint64_t task_id, uint32_t kvnsid, const uint64_t* han
                          block_lengths, count);
     if (status != NIDS_KV_SUCCESS) { return status; }
     if (reserve_task(task_id, count) != 0) { return NIDS_KV_ERR_INTERNAL; }
+    return NIDS_KV_SUCCESS;
+}
+
+/* Non-blocking, non-consuming probe. Unknown task ids count as completed. */
+int32_t nids_kv_check(uint64_t task_id, uint8_t* out_completed)
+{
+    if (out_completed == NULL) { return NIDS_KV_ERR_INVALID_PARAM; }
+    ++g_check_calls;
+    if (g_check_error != 0) { return g_check_error; }
+    *out_completed = find_task(task_id) < 0 ? 1 : g_check_completed;
     return NIDS_KV_SUCCESS;
 }
 
