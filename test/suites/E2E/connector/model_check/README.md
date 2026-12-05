@@ -47,18 +47,21 @@ with ordinary PD Prefill for Qwen3.8-27B. All cases use DCP1. The GLM-5.3 A3
 
 | Model | A3 TP × PP × PCP | 950DT TP × PP × PCP |
 | --- | --- | --- |
-| GLM-5.3 | 1 × 2 × 16 | 1 × 2 × 8 |
+| GLM-5.3 | 1 × 2 × 4 | 1 × 2 × 8 |
 | GLM-5.3-Flash | 1 × 1 × 16 | 1 × 1 × 8 |
 | MiniMax-M3 | 4 × 4 × 1 | 4 × 1 × 1 |
 | DeepSeek-V4-Flash | 1 × 1 × 8 | 1 × 1 × 4 |
 | DeepSeek-V4.1-Flash | 1 × 1 × 4 | 1 × 1 × 1 |
-| Kimi-K3 | 16 × 4 × 1 | 8 × 4 × 1 |
+| Kimi-K3 | 4 × 4 × 1 | 4 × 4 × 1 |
 | Qwen3.8-27B | 2 × 1 × 1 | 1 × 1 × 1 |
 | Qwen3.8-Flash-Next | 2 × 2 × 1 | 2 × 1 × 1 |
 
 The profiles preserve Prefill `kv_producer`, stage partitions, KV dtype and
 speculative model configuration where specified, including ReplaySSM on 950DT
-GLM-5.3-Flash. The A3 MiniMax-M3 case checks that Connector v1 rejects PP4
+GLM-5.3-Flash. To keep every case within 16 local processes, A3 GLM-5.3 scales
+PCP from 16 to 4 and Kimi-K3 (A3 and 950DT) scales TP and
+`draft_tensor_parallel_size` to 4. The A3 MiniMax-M3 case checks that Connector
+v1 rejects PP4
 whole-block IO. Report that as a startup rejection. The runner uses local Gloo
 ranks, CPU tensors, a mock P/D handshake connector and UCM's mock byte store.
 It checks one Prefill replica's native layout and external-cache roundtrip.
@@ -75,10 +78,15 @@ the recipe when explicit.
 
 The `smoke` profile uses the reduced parallel matrix and defaults to the A2
 runtime. It includes TP2 MLA cases, which do not require a production-size TP
-group for replicated MLA KV. The `a3` and `950dt` profiles default to A3 and A5
-respectively. `UCM_MODEL_CHECK_ASCEND_SOC` selects the simulated runtime SoC
-and must match the installed Ascend software stack and `TRITON_ASCEND_ARCH`.
-Check the rank count before launch. Kimi-K3 A3 uses 64 local processes.
+group for replicated MLA KV, plus `test_speculative_roundtrip_matrix` covering
+platform-native MTP, DSpark and EAGLE3 speculative decoding configs (`vllm-ascend`
+v0.34.0 tutorials on Ascend, `vllm/recipes/models/` on CUDA) across both
+Connector v1 and v2 (cases with external draft checkpoints skip cleanly if not
+provisioned in `manifest.json`). The `a3` and `950dt` profiles default to
+A3 and A5 respectively. `UCM_MODEL_CHECK_ASCEND_SOC` selects the simulated
+runtime SoC and must match the installed Ascend software stack and
+`TRITON_ASCEND_ARCH`. Check the rank count before launch. All cases stay within
+16 local processes.
 
 ### 1. Provision metadata (no weights)
 

@@ -241,6 +241,7 @@ def parse_args(argv: list[str] | None = None):
     parser.add_argument("--mamba-ssm-cache-dtype", default="auto")
     parser.add_argument("--mamba-cache-mode", choices=("align", "all", "none"))
     parser.add_argument("--use-replayssm", action="store_true")
+    parser.add_argument("--disable-hybrid-kv-cache-manager", action="store_true")
     parser.add_argument("--speculative-config", type=json.loads)
     parser.add_argument("--trust-remote-code", action="store_true")
     parser.add_argument(

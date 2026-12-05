@@ -142,7 +142,9 @@ def make_engine(args, store_root: Path):
         enforce_eager=True,
         enable_prefix_caching=True,
         async_scheduling=False,
-        disable_hybrid_kv_cache_manager=False,
+        disable_hybrid_kv_cache_manager=getattr(
+            args, "disable_hybrid_kv_cache_manager", False
+        ),
         block_size=args.block_size,
         kv_transfer_config=build_kv_transfer_config(args, store_root),
     )

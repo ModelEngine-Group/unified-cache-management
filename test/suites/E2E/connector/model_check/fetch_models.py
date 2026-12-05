@@ -82,6 +82,10 @@ ASCEND_MODELSCOPE_CATALOG = {
         "repo_id": "MiniMax/MiniMax-M3-MXFP8",
         "quant_note": "950DT Prefill MXFP8, FP8 KV",
     },
+    "minimax-m3.1-flash-950dt": {
+        "repo_id": "Eco-Tech/Minimax-M3.1-Flash-w8a8-mxfp8",
+        "quant_note": "950DT Prefill W8A8 MXFP8, FP8 KV",
+    },
     "deepseek-v4-flash-950dt": {
         "repo_id": "deepseek-ai/DeepSeek-V4-Flash-0731",
         "quant_note": "950DT Prefill, FP8 KV",
