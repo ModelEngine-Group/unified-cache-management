@@ -52,7 +52,7 @@ Agent 工作流、多轮对话和多模态应用常常会重复访问相同的�
 - 从[贡献指南](https://ucm.readthedocs.io/en/latest/developer-guide/contribute/)开始。
 - 通过[扩展 Store](https://ucm.readthedocs.io/en/latest/developer-guide/extending-store/) 添加新的后端。
 - 通过 [GitHub Issues](https://github.com/ModelEngine-Group/unified-cache-management/issues) 报告缺陷或提出功能建议。
-- Agent 与评审相关约定：[AGENTS.md](./AGENTS.md)、[CONTRIBUTING.md](./CONTRIBUTING.md)、[TEST.md](./TEST.md)、[RELEASE.md](./RELEASE.md)。
+- Agent 与评审相关约定：[AGENTS.md](./AGENTS.md)、[CONTRIBUTING.md](./.agents/CONTRIBUTING.md)、[TEST.md](./.agents/TEST.md)、[RELEASE.md](./.agents/RELEASE.md)。
 
 ## 许可证
 

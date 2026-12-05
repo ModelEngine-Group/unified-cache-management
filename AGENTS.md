@@ -4,9 +4,9 @@ UCM (Unified Cache Manager) sits between LLM inference engines and storage and m
 cycle and persistence of KV Cache. This file is the entry point for coding agents and stays under
 100 lines. Per-topic detail lives in dedicated guides — do not duplicate it here:
 
-- [CONTRIBUTING.md](CONTRIBUTING.md) — coding conventions, commits and PRs, issues, code review, attribution
-- [TEST.md](TEST.md) — verification recipes: native build, pytest markers, model-check, docs tests
-- [RELEASE.md](RELEASE.md) — release automation and how to verify changes to it
+- [.agents/CONTRIBUTING.md](.agents/CONTRIBUTING.md) — coding conventions, commits and PRs, issues, code review, attribution
+- [.agents/TEST.md](.agents/TEST.md) — verification recipes: native build, pytest markers, model-check, docs tests
+- [.agents/RELEASE.md](.agents/RELEASE.md) — release automation and how to verify changes to it
 
 Installation, deployment and user configuration are documented under `docs/` and are not repeated here.
 
@@ -28,7 +28,7 @@ and error handling. Do not infer behavior from directory names alone.
 ## Scope of verification by change type
 
 Choose the verification according to the kind of change. Do not run a full build or the full E2E
-suite by default. The recipe for each row is in [TEST.md](TEST.md).
+suite by default. The recipe for each row is in [.agents/TEST.md](.agents/TEST.md).
 
 | Location or kind of change | Native build required | Suggested verification |
 | --- | --- | --- |
@@ -37,7 +37,7 @@ suite by default. The recipe for each row is in [TEST.md](TEST.md).
 | `test/**` | no | run the tests involved in this change |
 | `docs/**`, `*.md` | no | `python -m pytest -q docs/docs-site/tests` |
 | `**/*.cc`, `**/*.cpp`, `**/*.h`, `**/*.cu`, `**/CMakeLists.txt`, `cmake/**`, `setup.py`, `version.ini` | yes | build and run CTest |
-| connector or KV layout behavior in `ucm/integration/**` | usually not | run `ucm-toolkit run model-check` first (not yet on `develop`; see [TEST.md](TEST.md)), then verify on a device as the change requires |
+| connector or KV layout behavior in `ucm/integration/**` | usually not | run `ucm-toolkit run model-check` first (not yet on `develop`; see [.agents/TEST.md](.agents/TEST.md)), then verify on a device as the change requires |
 | `.github/release/**` | no | `python -m pytest -q .github/release/tests` |
 
 CI triggers the native Wheel build matrix when a change touches `ucm/*`, `CMakeLists.txt`,
@@ -80,9 +80,9 @@ does not trigger it; the authoritative list is the `build-impact` step in
 
 | Read | For |
 | --- | --- |
-| [CONTRIBUTING.md](CONTRIBUTING.md) | coding style, commit/PR prefixes, issue types, review discipline, attribution |
-| [TEST.md](TEST.md) | CTest build recipe, pytest markers and pitfalls, model-check, docs tests |
-| [RELEASE.md](RELEASE.md) | release pipeline ownership, tag modes, verification commands |
+| [.agents/CONTRIBUTING.md](.agents/CONTRIBUTING.md) | coding style, commit/PR prefixes, issue types, review discipline, attribution |
+| [.agents/TEST.md](.agents/TEST.md) | CTest build recipe, pytest markers and pitfalls, model-check, docs tests |
+| [.agents/RELEASE.md](.agents/RELEASE.md) | release pipeline ownership, tag modes, verification commands |
 | [test/README.md](test/README.md) | pytest framework guide (fixtures, configuration, data collection) |
 | [developer guide](docs/docs-site/docs/en/developer-guide/contribute.md) | human contribution flow, architecture, request lifecycle, extending store, build from source |
 | [toolkit/src/dev-sandbox/AGENTS.md](toolkit/src/dev-sandbox/AGENTS.md) | dev-sandbox subproject; nested AGENTS.md files take precedence for files under them |
