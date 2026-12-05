@@ -338,6 +338,88 @@ def test_disabled_numa_binding_skips_device_probe():
     assert config == {"cache_numa_binding_enable": False}
 
 
+@pytest.fixture
+def npu_device(monkeypatch):
+    platforms = ModuleType("vllm.platforms")
+    platforms.current_platform = NS(visible_device_id_to_physical_device_id=Mock())
+    ascend_utils = ModuleType("vllm_ascend.utils")
+    ascend_utils.AscendDeviceType = NS(A5="A5")
+    ascend_utils.get_ascend_device_type = Mock(return_value="A5")
+    torch = ModuleType("torch")
+    torch.device = object
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.setitem(sys.modules, "vllm", ModuleType("vllm"))
+    monkeypatch.setitem(sys.modules, "vllm.platforms", platforms)
+    monkeypatch.setitem(sys.modules, "vllm_ascend", ModuleType("vllm_ascend"))
+    monkeypatch.setitem(sys.modules, "vllm_ascend.utils", ascend_utils)
+    device_module = load_cpu_module("ucm/integration/vllm/device.py")
+    return device_module.NpuDevice(), platforms.current_platform, ascend_utils
+
+
+def test_950dt_numa_uses_topo_affinity_for_all_eight_npus(npu_device):
+    device, platform, _ = npu_device
+    cpu_affinities = ["288-383"] * 2 + ["96-191"] * 4 + ["288-383"] * 2
+    topo = "    NPU0 NPU1 NIC0 NIC1 CPU Affinity\n" + "\n".join(
+        f"NPU{i}  X UB NA NA  {cpus}" for i, cpus in enumerate(cpu_affinities)
+    )
+    cpu_nodes = "\n".join(f"{cpu},{cpu // 96}" for cpu in range(384))
+    commands = {
+        ("npu-smi", "info", "-t", "topo"): topo,
+        ("lscpu", "-p=CPU,NODE"): cpu_nodes,
+    }
+    device._execute_command = Mock(side_effect=lambda argv: commands[tuple(argv)])
+
+    # Each worker sees one device at ordinal 0. Topo rows use host NPU IDs.
+    for npu_id, expected in enumerate([3, 3, 1, 1, 1, 1, 3, 3]):
+        platform.visible_device_id_to_physical_device_id.return_value = npu_id
+        config = {}
+        cache_config.configure_cache_numa(config, device, 0)
+        assert config["cache_detected_numa_node"] == expected
+
+    assert {
+        tuple(call.args[0]) for call in device._execute_command.call_args_list
+    } == set(commands)
+
+
+@pytest.mark.parametrize(
+    "affinity,expected",
+    [("96, 97-98", 1), ("96,288", None), ("96,99", None), ("NA", None)],
+)
+def test_950dt_numa_uses_visible_device_map_if_conversion_fails(
+    npu_device, monkeypatch, affinity, expected
+):
+    device, platform, _ = npu_device
+    platform.visible_device_id_to_physical_device_id.side_effect = RuntimeError(
+        "CANN unavailable"
+    )
+    monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "7,2")
+    topo = f"NPU0 NPU7 CPU Affinity\nNPU7 UB X {affinity}\n"
+    commands = {
+        ("npu-smi", "info", "-t", "topo"): topo,
+        ("lscpu", "-p=CPU,NODE"): "# CPU,NODE\n96,1\n97,1\n98,1\n288,3\n",
+    }
+    device._execute_command = Mock(side_effect=lambda argv: commands[tuple(argv)])
+
+    assert device.get_numa_node(0) == expected
+
+
+def test_non_a5_numa_keeps_pci_probe(npu_device, monkeypatch):
+    device, _, ascend_utils = npu_device
+    ascend_utils.get_ascend_device_type.return_value = "A2"
+    monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "7")
+    device_map = {7: NS(numa_id=2)}
+    device._get_device_map_info = Mock(return_value=device_map)
+    device._get_pcie_info = Mock()
+    device._get_numa_info = Mock()
+    device._execute_command = Mock()
+
+    assert device.get_numa_node(0) == 2
+
+    device._get_pcie_info.assert_called_once_with(device_map)
+    device._get_numa_info.assert_called_once_with(device_map)
+    device._execute_command.assert_not_called()
+
+
 @pytest.mark.parametrize("affinity", [None, 6])
 @pytest.mark.parametrize(
     "available_nodes", [[0, 1, 2, 3], [1, 3, 5, 7], [0, 1, 2, 3, 4, 5, 6, 7]]
