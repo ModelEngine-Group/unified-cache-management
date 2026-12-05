@@ -362,7 +362,7 @@ def _execute_worker_step(
             if not native_v1 or sync_loads:
                 worker.start_load_kv(get_forward_context())
             if total_tokens or not native_v1:
-                for layer_names in _forward_layers(views, native_v1):
+                for layer_names in _forward_layers(views, native_v1, worker_config):
                     for layer_name in layer_names:
                         worker.wait_for_layer_load(layer_name)
                         if prefill is not None:
@@ -394,17 +394,40 @@ def _execute_worker_step(
     )
 
 
-def _forward_layers(views, native_v1):
+def _draft_layer_names(worker_config) -> set[str]:
+    if worker_config is None:
+        return set()
+    draft_names: set[str] = set()
+    for group in getattr(worker_config, "kv_cache_groups", ()):
+        spec = group.kv_cache_spec
+        nested = getattr(spec, "kv_cache_specs", None)
+        if isinstance(nested, dict):
+            for name, layer_spec in nested.items():
+                if getattr(layer_spec, "is_draft", False):
+                    draft_names.add(name)
+        elif getattr(spec, "is_draft", False):
+            draft_names.update(group.layer_names)
+    return draft_names
+
+
+def _forward_layers(views, native_v1, worker_config=None):
     if not native_v1:
         return [(name,) for name in views]
     # A model layer may publish paired cache views (e.g. attention + indexer).
     # Both receive their new data before any save hook for that layer runs.
+    # Speculative draft layers (e.g. mtp.layers.0.*) run after target layers.
+    draft_names = _draft_layer_names(worker_config)
     layers = {}
     for name in views:
+        is_draft = name in draft_names or any(
+            part in ("mtp", "draft", "dspark", "eagle") for part in name.split(".")
+        )
         match = re.search(r"(?:^|\.)layers\.(\d+)(?=\.|$)", name)
-        key = (int(match[1]), name[: match.end()]) if match else (-1, name)
+        layer_idx = int(match[1]) if match else -1
+        prefix = name[: match.end()] if match else name
+        key = (1 if is_draft else 0, layer_idx, prefix)
         layers.setdefault(key, []).append(name)
-    return [layers[key] for key in sorted(layers, key=lambda group: group[0])]
+    return [layers[key] for key in sorted(layers)]
 
 
 def _step_all_ranks(

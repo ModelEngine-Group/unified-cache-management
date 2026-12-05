@@ -83,6 +83,41 @@ def build_kv_transfer_config(args, store_root: Path):
     )
 
 
+def _install_metadata_only_dspark_header_fallback(stack: ExitStack) -> None:
+    """Synthesize MiniMax DSpark safetensors header on metadata-only snapshots.
+
+    vllm-ascend's MiniMax-M3.1-Flash DSpark adapter reads the JSON header of
+    ``<model>/dspark/*.safetensors`` only to validate tensor shapes and check
+    BF16 vs MXFP8 weights. Card-less snapshots omit weight shards; fall back
+    to the canonical BF16 schema derived from ``dspark/config.json`` only when
+    no shard files are present.
+    """
+    try:
+        from vllm_ascend.models.minimax_m3 import minimax_m3_dspark
+    except ImportError:
+        return
+
+    real_read = minimax_m3_dspark.read_draft_header
+
+    def read_or_synthesize_header(model_root):
+        draft_dir = Path(model_root) / "dspark"
+        if any(draft_dir.glob("*.safetensors")):
+            return real_read(model_root)
+        config_path = draft_dir / "config.json"
+        if not config_path.is_file():
+            return real_read(model_root)
+        source = json.loads(config_path.read_text(encoding="utf-8"))
+        draft = source.get("text_config", source)
+        return {
+            f"{minimax_m3_dspark.PREFIX}{name}": {"shape": shape, "dtype": "BF16"}
+            for name, shape in minimax_m3_dspark.expected_shapes(draft).items()
+        }
+
+    stack.enter_context(
+        patch.object(minimax_m3_dspark, "read_draft_header", read_or_synthesize_header)
+    )
+
+
 def make_engine(args, store_root: Path):
     if args.platform in ("ascend-sim", "ascend"):
         from vllm_ascend.utils import adapt_patch
@@ -152,20 +187,28 @@ def make_engine(args, store_root: Path):
         engine_kwargs["mamba_cache_mode"] = args.mamba_cache_mode
     if getattr(args, "use_replayssm", False):
         engine_kwargs["use_replayssm"] = True
-    if args.cp_kv_cache_interleave_size == "auto":
-        if args.dcp > 1:
-            # Probe the platform-resolved block_size without kv_transfer_config
-            # so Ascend's DCP interleave equality check sees the model's real
-            # padded block_size (e.g. Mamba/KDA or DeepSeek-V4) instead of 1.
-            probe_kwargs = dict(engine_kwargs, kv_transfer_config=None)
-            probe_engine = EngineArgs(**probe_kwargs).create_engine_config()
-            engine_kwargs["cp_kv_cache_interleave_size"] = int(
-                probe_engine.cache_config.block_size
+    with ExitStack() as engine_patches:
+        if (
+            args.platform in ("ascend-sim", "ascend")
+            and args.speculative_config is not None
+        ):
+            _install_metadata_only_dspark_header_fallback(engine_patches)
+        if args.cp_kv_cache_interleave_size == "auto":
+            if args.dcp > 1:
+                # Probe the platform-resolved block_size without kv_transfer_config
+                # so Ascend's DCP interleave equality check sees the model's real
+                # padded block_size (e.g. Mamba/KDA or DeepSeek-V4) instead of 1.
+                probe_kwargs = dict(engine_kwargs, kv_transfer_config=None)
+                probe_engine = EngineArgs(**probe_kwargs).create_engine_config()
+                engine_kwargs["cp_kv_cache_interleave_size"] = int(
+                    probe_engine.cache_config.block_size
+                )
+        elif args.cp_kv_cache_interleave_size is not None:
+            engine_kwargs["cp_kv_cache_interleave_size"] = (
+                args.cp_kv_cache_interleave_size
             )
-    elif args.cp_kv_cache_interleave_size is not None:
-        engine_kwargs["cp_kv_cache_interleave_size"] = args.cp_kv_cache_interleave_size
 
-    engine = EngineArgs(**engine_kwargs).create_engine_config()
+        engine = EngineArgs(**engine_kwargs).create_engine_config()
     # vLLM 0.34 removed Model Runner V1 and the runner selector.
     if vllm_version_tuple[:2] < (0, 34) and not engine.use_v2_model_runner:
         raise ValueError("This model-check requires the platform's MRV2 path")
@@ -351,10 +394,29 @@ def make_model(engine, *, allow_kpool_host_stub: bool = False):
 
         model = initialize_model(engine)
         if engine.speculative_config is not None:
+            from vllm.model_executor.model_loader import base_loader, utils as loader_utils
+
             if engine.device_config.device_type == "npu":
                 from vllm_ascend.worker.v2.spec_decode import init_speculator
             else:
                 from vllm.v1.worker.gpu.spec_decode import init_speculator
+
+            # Draft loaders call get_model() -> BaseModelLoader.load_model(),
+            # which runs weight post-processing (e.g. torch_npu.npu_format_cast,
+            # scale .item()) that crashes on meta tensors and does not affect
+            # KV cache spec registration. Mirror initialize_model() by skipping
+            # post-load weight transforms during meta construction.
+            noop = lambda *args, **kwargs: None
+            model_patches.enter_context(
+                patch.object(base_loader, "process_weights_after_loading", noop)
+            )
+            model_patches.enter_context(
+                patch.object(loader_utils, "process_weights_after_loading", noop)
+            )
+            if hasattr(base_loader, "finalize_layerwise_processing"):
+                model_patches.enter_context(
+                    patch.object(base_loader, "finalize_layerwise_processing", noop)
+                )
 
             speculator = init_speculator(engine, torch.device("cpu"), None)
             speculator.load_model(model)
