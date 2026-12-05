@@ -203,9 +203,13 @@ kv::TransportConfig BuildTransportConfig(const Config& config, std::size_t index
     transportConfig.maxInflightBytes = config.maxInflightBytes;
     transportConfig.providerType = config.transProviderType;
 
-    // Set for all backends including fake
+    // Set for all backends including fake. Guard the index: when asu_config_path is
+    // used, CheckConfig does not require kv_ns_ids and this built config is discarded
+    // right after, but indexing an empty vector here would be undefined behaviour.
     const auto kvNsIndex = config.uniqueId.find("_fawa_wa") == std::string::npos ? 0 : 1;
-    transportConfig.attrs["kv_ns_id"] = std::to_string(config.kvNsIds[kvNsIndex]);
+    if (kvNsIndex < config.kvNsIds.size()) {
+        transportConfig.attrs["kv_ns_id"] = std::to_string(config.kvNsIds[kvNsIndex]);
+    }
     if (!config.localIp.empty()) { transportConfig.attrs["localIp"] = config.localIp; }
     transportConfig.attrs["sc"] = config.sc ? "true" : "false";
 
@@ -272,7 +276,8 @@ kv::KvClientConfig BuildKvClientConfig(const Config& config)
         // NIDS resolves routing from its own config files and has no transports.
         asuConfig.backend = kv::KvClientBackend::NIDS;
         // AsuStore never passes IoOptions::kvns, so the namespace comes from
-        // kv_ns_ids with the same selection rule as the transport path.
+        // kv_ns_ids with the same selection rule as the transport path. The NIDS
+        // backend does not require one: its routing lives in the library config.
         if (!config.kvNsIds.empty()) {
             const auto kvNsIndex = config.uniqueId.find("_fawa_wa") == std::string::npos ? 0 : 1;
             if (kvNsIndex < config.kvNsIds.size()) {
@@ -765,7 +770,9 @@ private:
             return Status::InvalidParam("invalid asu_mode({})", config.mode);
         }
         if (nidsBackend) {
-            // NIDS routes from its own config files; asu_ids and endpoints are unused.
+            // NIDS routes from its own config files; asu_ids and endpoints are unused,
+            // and so is the namespace: routing comes from the library configuration and
+            // kvnsid is only passed through with each request.
             if (config.nidsMainConfigPath.empty() && config.configPath.empty()) {
                 return Status::InvalidParam(
                     "asu_backend=nids requires asu_nids_main_config_path or asu_config_path");

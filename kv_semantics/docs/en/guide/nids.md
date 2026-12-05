@@ -51,7 +51,9 @@ Keys in `KvClientConfig::attrs` (a `key=value` file uses the same names):
 
 The UCM `AsuStore` equivalents are `asu_backend: nids`, `asu_nids_main_config_path`,
 `asu_nids_endpoint_config_path`, `asu_nids_agent_config_path` and `asu_nids_library_path`. The
-namespace keeps coming from `kv_ns_ids` (the second entry for `_fawa_wa` deployments).
+namespace keeps coming from `kv_ns_ids` (the second entry for `_fawa_wa` deployments), but the NIDS
+backend does not depend on it: routing comes from the librdma config files and `kvnsid` is only passed
+through with each request.
 
 > `kv-test` still constructs the ASU transport implementation through `UcmAsuCreateKvClient`, so
 > `client.backend` in its config file has no effect. Use the test double described at the end of this

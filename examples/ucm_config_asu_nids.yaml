@@ -27,8 +27,9 @@ ucm_connectors:
       # asu_nids_agent_config_path: "/etc/nids/agent.conf"
 
       asu_client_id: "ucm-vllm-asu-nids"
-      # AsuStore does not pass a per-request namespace, so this value becomes the
-      # NIDS kvnsid (the second entry is used for _fawa_wa deployments).
+      # Optional for NIDS: routing comes from the librdma config files, and this value
+      # is only passed through as kvnsid (the second entry is used for _fawa_wa
+      # deployments).
       kv_ns_ids: [100]
 
       # Timeouts. The client wait is blocking; librdma enforces the timeout and

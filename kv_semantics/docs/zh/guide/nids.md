@@ -46,7 +46,8 @@ std::unique_ptr<kv::KvClient> UcmAsuCreateKvClientNids();  // dlopen 消费方�
 
 UCM `AsuStore` 侧的对应键：`asu_backend: nids`、`asu_nids_main_config_path`、
 `asu_nids_endpoint_config_path`、`asu_nids_agent_config_path`、`asu_nids_library_path`。
-命名空间沿用 `kv_ns_ids`（`_fawa_wa` 取第二个）。
+命名空间沿用 `kv_ns_ids`（`_fawa_wa` 取第二个），但 NIDS 后端不依赖它：路由由 librdma 的配置文件
+决定，`kvnsid` 只是随每次请求透传。
 
 > `kv-test` 目前通过 `UcmAsuCreateKvClient` 固定构造 ASU 传输实现，其配置文件里的
 > `client.backend` 不生效；要用 `kv-test` 验证 NIDS，需要用本仓库的测试替身（见文末）或等后续接入。

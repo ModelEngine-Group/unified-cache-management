@@ -710,6 +710,30 @@ TEST(UCAsuStoreTest, ValidatesLayoutWhenDeviceIdIsUnset)
     EXPECT_TRUE(state->initConfigs.empty());
 }
 
+TEST(UCAsuStoreTest, UsesKvNamespaceListForNidsBackend)
+{
+    auto config = MakeBaseConfig();
+    config.Set("asu_backend", std::string{"nids"});
+    config.Set("asu_nids_main_config_path", std::string{"/tmp/nids-main.conf"});
+
+    const auto asuConfig = UC::AsuStore::BuildKvClientConfig(config);
+    ASSERT_EQ(asuConfig.attrs.count("nids.kv_ns_id"), 1U);
+    EXPECT_EQ(asuConfig.attrs.at("nids.kv_ns_id"), "100");
+}
+
+TEST(UCAsuStoreTest, UsesSecondNamespaceForFawaWaWithNids)
+{
+    auto config = MakeBaseConfig();
+    config.Set("asu_backend", std::string{"nids"});
+    config.Set("asu_nids_main_config_path", std::string{"/tmp/nids-main.conf"});
+    config.Set("unique_id", std::string{"engine_fawa_wa"});
+    config.Set("kv_ns_ids", std::vector<ssize_t>{100, 101});
+
+    const auto asuConfig = UC::AsuStore::BuildKvClientConfig(config);
+    ASSERT_EQ(asuConfig.attrs.count("nids.kv_ns_id"), 1U);
+    EXPECT_EQ(asuConfig.attrs.at("nids.kv_ns_id"), "101");
+}
+
 TEST(UCAsuStoreTest, PropagatesWaitTimeout)
 {
     UC::AsuStore::AsuStore store;
