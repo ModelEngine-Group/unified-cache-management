@@ -328,6 +328,16 @@ def test_affinity_and_device_id_work_without_parallel_geometry():
     assert config == {"cache_detected_numa_node": 6, "cache_fallback_numa_rank": 5}
 
 
+def test_disabled_numa_binding_skips_device_probe():
+    config = {"cache_numa_binding_enable": False}
+    device = Mock()
+
+    cache_config.configure_cache_numa(config, device, 0)
+
+    device.get_numa_node.assert_not_called()
+    assert config == {"cache_numa_binding_enable": False}
+
+
 @pytest.mark.parametrize("affinity", [None, 6])
 @pytest.mark.parametrize(
     "available_nodes", [[0, 1, 2, 3], [1, 3, 5, 7], [0, 1, 2, 3, 4, 5, 6, 7]]
@@ -376,9 +386,7 @@ def test_numa_fallback_resolves_physical_device_id_when_platform_exposes_it(
 def test_invalid_device_id_warns_and_clears_fallback_rank(affinity):
     config = {"cache_fallback_numa_rank": 4}
 
-    cache_config.configure_cache_numa(
-        config, NS(get_numa_node=lambda _: affinity), -1
-    )
+    cache_config.configure_cache_numa(config, NS(get_numa_node=lambda _: affinity), -1)
 
     assert config == (
         {} if affinity is None else {"cache_detected_numa_node": affinity}

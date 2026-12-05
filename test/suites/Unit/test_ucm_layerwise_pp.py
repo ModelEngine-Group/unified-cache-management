@@ -320,6 +320,20 @@ def test_configure_pp_store_counts_only_stage_workers_on_the_node(
     assert config["cache_buffer_capacity_gb"] == 64
 
 
+def test_configure_pp_store_counts_odd_local_stage_workers():
+    cls, _, _ = _load_connector_class()
+    conn = _make_connector(cls, pp_size=5, world_size=5, tp_size=4)
+    parallel = conn._vllm_config.parallel_config
+    parallel.distributed_executor_backend = "mp"
+    parallel.nnodes_within_dp = 4
+    parallel.node_rank_within_dp = 1
+    config = copy.deepcopy(conn.connector_configs[0]["ucm_connector_config"])
+
+    conn._configure_pp_store(config, 1, 8, 8)
+
+    assert config["local_rank_size"] == 3
+
+
 def test_configure_pp_store_splits_budget_across_all_stages_on_middle_node():
     cls, _, _ = _load_connector_class()
     conn = _make_connector(cls, pp_size=5, world_size=10, tp_size=6, buffer_gb=120)

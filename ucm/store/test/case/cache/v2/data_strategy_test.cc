@@ -91,14 +91,17 @@ protected:
     }
 
     /* Every rank polls its peers, so all participants must set up concurrently. */
-    std::vector<Status> SetupAllRanks(std::vector<DataStrategy>& strategies)
+    std::vector<Status> SetupAllRanks(std::vector<DataStrategy>& strategies,
+                                      bool numaBindingEnabled = true)
     {
         std::vector<Status> statuses(strategies.size(), Status::OK());
         std::vector<std::thread> threads;
         for (size_t rank = 0; rank < strategies.size(); ++rank) {
-            threads.emplace_back([this, &strategies, &statuses, rank] {
-                statuses[rank] = strategies[rank].Setup(
-                    layout_, MakeOptions(uniqueId_, static_cast<int32_t>(rank), rank, 5000));
+            threads.emplace_back([this, &strategies, &statuses, rank, numaBindingEnabled] {
+                auto options = MakeOptions(uniqueId_, static_cast<int32_t>(rank), rank, 5000);
+                options.numaBindingEnabled = numaBindingEnabled;
+                if (!numaBindingEnabled) { options.deviceNumaNode = -1; }
+                statuses[rank] = strategies[rank].Setup(layout_, options);
             });
         }
         for (auto& thread : threads) { thread.join(); }
@@ -131,6 +134,15 @@ TEST_F(DataStrategyTest, SetupPublishesAndImportsAllRanks)
     /* Slot addresses advance by slotSize and stay inside their rank segment. */
     EXPECT_EQ(kSlotSize, static_cast<size_t>(static_cast<std::byte*>(owner.DataAt(1)) -
                                              static_cast<std::byte*>(owner.DataAt(0))));
+}
+
+TEST_F(DataStrategyTest, SetupWorksWithNumaBindingDisabledAndInvalidAffinity)
+{
+    std::vector<DataStrategy> ranks(kRankCount);
+    const auto statuses = SetupAllRanks(ranks, false);
+    for (const auto& s : statuses) { ASSERT_TRUE(s.Success()) << s.ToString(); }
+    EXPECT_NE(nullptr, ranks[0].DataAt(0));
+    EXPECT_NE(nullptr, ranks[1].DataAt(0));
 }
 
 TEST_F(DataStrategyTest, SegmentsAreSharedAcrossRanks)

@@ -38,7 +38,7 @@ struct BackendOptions {
     int32_t deviceId{-1};
     size_t rankCount{0};
     size_t rankBytes{0};
-    Numa::Plan localPlacement{};
+    Numa::Plan localPlacement{}; /* Negative node leaves allocation to the kernel. */
     bool requireHostDeviceAddress{false};
     std::chrono::steady_clock::time_point deadline{};
 };
