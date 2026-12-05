@@ -395,63 +395,76 @@ def make_model(engine, *, allow_kpool_host_stub: bool = False):
 
         model = initialize_model(engine)
         if engine.speculative_config is not None:
+            from vllm.distributed import get_pp_group
             from vllm.model_executor.model_loader import base_loader, utils as loader_utils
 
-            if engine.device_config.device_type == "npu":
-                from vllm_ascend.worker.v2.spec_decode import init_speculator
-            else:
-                from vllm.v1.worker.gpu.spec_decode import init_speculator
-
-            # Draft loaders call get_model() -> BaseModelLoader.load_model(),
-            # which runs weight post-processing (e.g. torch_npu.npu_format_cast,
-            # scale .item()) that crashes on meta tensors and does not affect
-            # KV cache spec registration. Mirror initialize_model() by skipping
-            # post-load weight transforms during meta construction.
-            noop = lambda *args, **kwargs: None
-            model_patches.enter_context(
-                patch.object(base_loader, "process_weights_after_loading", noop)
-            )
-            model_patches.enter_context(
-                patch.object(loader_utils, "process_weights_after_loading", noop)
-            )
-            if hasattr(base_loader, "finalize_layerwise_processing"):
-                model_patches.enter_context(
-                    patch.object(base_loader, "finalize_layerwise_processing", noop)
+            use_pp = engine.parallel_config.pipeline_parallel_size > 1
+            if getattr(engine.speculative_config, "uses_aux_hidden_states", False):
+                from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
+                    set_eagle3_aux_hidden_state_layers,
                 )
-            if engine.device_config.device_type == "npu":
-                # Ascend DSpark/DFlash2 post_process() loads optional/quarot.safetensors
-                # to rotate draft weights; metadata-only snapshots omit weight shards
-                # and QuaRot rotation does not change KV cache geometry.
-                try:
-                    from vllm_ascend.models import quarot_utils
-                except ImportError:
-                    quarot_utils = None
-                if quarot_utils is not None and hasattr(
-                    quarot_utils, "align_draft_weights"
-                ):
-                    model_patches.enter_context(
-                        patch.object(quarot_utils, "align_draft_weights", noop)
-                    )
-                for mod_name in (
-                    "vllm_ascend.models.qwen3_dspark",
-                    "vllm_ascend.models.kimi_k3.kimi_k3_dspark",
-                    "vllm_ascend.models.glm5_dspark",
-                    "vllm_ascend.models.qwen3_dflash2",
-                ):
-                    mod = sys.modules.get(mod_name)
-                    if mod is not None and hasattr(mod, "align_draft_weights"):
-                        model_patches.enter_context(
-                            patch.object(mod, "align_draft_weights", noop)
-                        )
 
-            speculator = init_speculator(engine, torch.device("cpu"), None)
-            speculator.load_model(model)
-            draft_layers = speculator.draft_attn_layer_names
-            if not draft_layers:
-                raise ValueError("Speculative draft registered no attention layers")
-            if any(not param.is_meta for param in speculator.model.parameters()):
-                raise RuntimeError("Draft model materialized weights outside meta")
-            model._ucm_test_speculator = speculator
+                set_eagle3_aux_hidden_state_layers(
+                    model, engine.speculative_config, use_pp
+                )
+
+            is_last_pp_rank = (not use_pp) or get_pp_group().is_last_rank
+            if is_last_pp_rank:
+                if engine.device_config.device_type == "npu":
+                    from vllm_ascend.worker.v2.spec_decode import init_speculator
+                else:
+                    from vllm.v1.worker.gpu.spec_decode import init_speculator
+
+                # Draft loaders call get_model() -> BaseModelLoader.load_model(),
+                # which runs weight post-processing (e.g. torch_npu.npu_format_cast,
+                # scale .item()) that crashes on meta tensors and does not affect
+                # KV cache spec registration. Mirror initialize_model() by skipping
+                # post-load weight transforms during meta construction.
+                noop = lambda *args, **kwargs: None
+                model_patches.enter_context(
+                    patch.object(base_loader, "process_weights_after_loading", noop)
+                )
+                model_patches.enter_context(
+                    patch.object(loader_utils, "process_weights_after_loading", noop)
+                )
+                if hasattr(base_loader, "finalize_layerwise_processing"):
+                    model_patches.enter_context(
+                        patch.object(base_loader, "finalize_layerwise_processing", noop)
+                    )
+                if engine.device_config.device_type == "npu":
+                    # Ascend DSpark/DFlash2 post_process() loads optional/quarot.safetensors
+                    # to rotate draft weights; metadata-only snapshots omit weight shards
+                    # and QuaRot rotation does not change KV cache geometry.
+                    try:
+                        from vllm_ascend.models import quarot_utils
+                    except ImportError:
+                        quarot_utils = None
+                    if quarot_utils is not None and hasattr(
+                        quarot_utils, "align_draft_weights"
+                    ):
+                        model_patches.enter_context(
+                            patch.object(quarot_utils, "align_draft_weights", noop)
+                        )
+                    for mod_name in (
+                        "vllm_ascend.models.qwen3_dspark",
+                        "vllm_ascend.models.kimi_k3.kimi_k3_dspark",
+                        "vllm_ascend.models.glm5_dspark",
+                        "vllm_ascend.models.qwen3_dflash2",
+                    ):
+                        mod = sys.modules.get(mod_name)
+                        if mod is not None and hasattr(mod, "align_draft_weights"):
+                            model_patches.enter_context(
+                                patch.object(mod, "align_draft_weights", noop)
+                            )
+
+                speculator = init_speculator(engine, torch.device("cpu"), None)
+                speculator.load_model(model)
+                draft_layers = speculator.draft_attn_layer_names
+                if not draft_layers:
+                    raise ValueError("Speculative draft registered no attention layers")
+                if any(not param.is_meta for param in speculator.model.parameters()):
+                    raise RuntimeError("Draft model materialized weights outside meta")
+                model._ucm_test_speculator = speculator
 
     if any(not param.is_meta for param in model.parameters()):
         raise RuntimeError("Model construction materialized weights outside meta")

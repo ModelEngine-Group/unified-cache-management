@@ -377,7 +377,7 @@ SPECULATIVE_CASES: tuple[SpeculativeCase, ...] = (
             "draft_sample_method": "probabilistic",
             "rejection_sample_method": "block",
         },
-        ascend_extra_args=("--block-size", "128"),
+        ascend_extra_args=("--block-size", "128", "--disable-hybrid-kv-cache-manager"),
         cuda_extra_args=("--block-size", "128", "--disable-hybrid-kv-cache-manager"),
     ),
     SpeculativeCase(
