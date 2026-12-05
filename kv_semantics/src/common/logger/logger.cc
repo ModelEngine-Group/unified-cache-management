@@ -37,6 +37,7 @@ void LogRateLimit(Level lv, std::string file, std::string func, int line, std::s
 {
     SourceLocation loc{InternSourceString(std::move(file)), InternSourceString(std::move(func)),
                        line};
+    if (!isEnabledFor(lv)) { return; }
     if (Logger::GetInstance().FilterCallSite(loc.file, line)) {
         Logger::GetInstance().Log(std::move(lv), std::move(loc), std::move(msg));
     }

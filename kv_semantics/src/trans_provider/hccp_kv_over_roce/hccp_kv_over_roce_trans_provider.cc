@@ -1054,7 +1054,8 @@ std::vector<Status> HccpKvOverRoceTransProvider::Send(const std::vector<SendIoBa
                 continue;
             }
             abiBatches.push_back({slotAddress, ioBatches[index].sendBuffer,
-                                  ioBatches[index].flagBuffer, ioBatches[index].len});
+                                  ioBatches[index].flagBuffer, ioBatches[index].len,
+                                  ioBatches[index].expectedCid, 0});
             abiIndex.push_back(index);
         }
         if (abiBatches.empty()) { return results; }

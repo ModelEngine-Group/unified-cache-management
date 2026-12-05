@@ -97,6 +97,9 @@ private:
     std::atomic_bool stopWorker_{false};
     std::atomic_bool stopCompletionWorker_{false};
     std::atomic_bool stopRetryWorker_{false};
+
+    std::uint64_t batchValueMaxBytes_{0};
+    std::uint64_t singleValueMaxBytes_{0};
 };
 
 }  // namespace kv
