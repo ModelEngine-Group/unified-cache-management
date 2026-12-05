@@ -43,8 +43,22 @@ TEST(UCCache2CopyConfigTest, DefaultsFollowRuntime)
     const auto config = UC::Cache2::Config::From(MakeWorkerConfig());
 
     EXPECT_EQ(config.bufferCapacity, 160ULL << 30);
+    EXPECT_TRUE(config.numaBindingEnabled);
     EXPECT_FALSE(config.ioAggregation);
     EXPECT_EQ(config.sdmaDirect, bool(UCM_RUNTIME_ASCEND_SDMA_DIRECT));
+    EXPECT_TRUE(config.Validate().Success());
+}
+
+TEST(UCCache2CopyConfigTest, DisabledNumaBindingIgnoresPlacementHints)
+{
+    auto dict = MakeWorkerConfig();
+    dict.SetNumber("cache_detected_numa_node", -1);
+    dict.SetNumber("cache_fallback_numa_rank", -1);
+    EXPECT_TRUE(UC::Cache2::Config::From(dict).Validate().Failure());
+
+    dict.Set("cache_numa_binding_enable", false);
+    const auto config = UC::Cache2::Config::From(dict);
+    EXPECT_FALSE(config.numaBindingEnabled);
     EXPECT_TRUE(config.Validate().Success());
 }
 

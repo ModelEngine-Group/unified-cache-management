@@ -347,13 +347,7 @@ def create_ucm_ec_store(
         }
     )
     if role == ECConnectorRole.WORKER:
-        configure_cache_numa(
-            store_config,
-            create_device(),
-            device_id,
-            parallel_config,
-            device_id % local_count,
-        )
+        configure_cache_numa(store_config, create_device(), device_id)
         store_config.update(
             {
                 "tensor_size_list": tensor_size_list,

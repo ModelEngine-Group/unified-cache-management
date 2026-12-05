@@ -3,6 +3,7 @@
 import ast
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from types import ModuleType
 from types import SimpleNamespace as NS
@@ -160,11 +161,12 @@ def test_cache2_applies_capacity_and_numa_on_all_platforms(platform, monkeypatch
     device.get_numa_node.return_value = 3
     geometry = parallel(data_parallel_size_local=2)
     cache_config.configure_cache_capacity(config, geometry)
-    cache_config.configure_cache_numa(config, device, 0, geometry, 0)
+    cache_config.configure_cache_numa(config, device, 0)
     assert config == {
         "cache_buffer_capacity_gb": 64,
         "share_buffer_enable": True,
         "cache_detected_numa_node": 3,
+        "cache_fallback_numa_rank": 0,
     }
     device.get_numa_node.assert_called_once_with(0)
     cache_config.logger.warning_once.assert_not_called()
@@ -320,28 +322,158 @@ def test_cache_domain_counts_only_local_workers(world, local, count):
     )
 
 
-def test_affinity_short_circuits_fallback():
+def test_affinity_and_device_id_work_without_parallel_geometry():
     config = {}
-    cache_config.configure_cache_numa(config, NS(get_numa_node=lambda _: 6), 0, NS(), 0)
-    assert config == {"cache_detected_numa_node": 6}
+    cache_config.configure_cache_numa(config, NS(get_numa_node=lambda _: 6), 5)
+    assert config == {"cache_detected_numa_node": 6, "cache_fallback_numa_rank": 5}
 
 
-def test_dp_isolation_does_not_restart_numa_slices():
-    results = []
-    for dp in range(2):
-        for rank in range(8):
-            config = {}
-            cache_config.configure_cache_numa(
-                config,
-                NS(get_numa_node=lambda _: None),
-                dp * 8 + rank,
-                parallel(data_parallel_rank_local=dp, data_parallel_size_local=2),
-                rank,
-            )
-            worker = config["cache_fallback_numa_rank"]
-            count = config["cache_fallback_numa_rank_count"]
-            results.append(worker * 8 // count)
-    assert results == [n for n in range(8) for _ in range(2)]
+def test_disabled_numa_binding_skips_device_probe():
+    config = {"cache_numa_binding_enable": False}
+    device = Mock()
+
+    cache_config.configure_cache_numa(config, device, 0)
+
+    device.get_numa_node.assert_not_called()
+    assert config == {"cache_numa_binding_enable": False}
+
+
+@pytest.fixture
+def npu_device(monkeypatch):
+    platforms = ModuleType("vllm.platforms")
+    platforms.current_platform = NS(visible_device_id_to_physical_device_id=Mock())
+    ascend_utils = ModuleType("vllm_ascend.utils")
+    ascend_utils.AscendDeviceType = NS(A5="A5")
+    ascend_utils.get_ascend_device_type = Mock(return_value="A5")
+    torch = ModuleType("torch")
+    torch.device = object
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.setitem(sys.modules, "vllm", ModuleType("vllm"))
+    monkeypatch.setitem(sys.modules, "vllm.platforms", platforms)
+    monkeypatch.setitem(sys.modules, "vllm_ascend", ModuleType("vllm_ascend"))
+    monkeypatch.setitem(sys.modules, "vllm_ascend.utils", ascend_utils)
+    device_module = load_cpu_module("ucm/integration/vllm/device.py")
+    return device_module.NpuDevice(), platforms.current_platform, ascend_utils
+
+
+def test_950dt_numa_uses_topo_affinity_for_all_eight_npus(npu_device):
+    device, platform, _ = npu_device
+    cpu_affinities = ["288-383"] * 2 + ["96-191"] * 4 + ["288-383"] * 2
+    topo = "    NPU0 NPU1 NIC0 NIC1 CPU Affinity\n" + "\n".join(
+        f"NPU{i}  X UB NA NA  {cpus}" for i, cpus in enumerate(cpu_affinities)
+    )
+    cpu_nodes = "\n".join(f"{cpu},{cpu // 96}" for cpu in range(384))
+    commands = {
+        ("npu-smi", "info", "-t", "topo"): topo,
+        ("lscpu", "-p=CPU,NODE"): cpu_nodes,
+    }
+    device._execute_command = Mock(side_effect=lambda argv: commands[tuple(argv)])
+
+    # Each worker sees one device at ordinal 0. Topo rows use host NPU IDs.
+    for npu_id, expected in enumerate([3, 3, 1, 1, 1, 1, 3, 3]):
+        platform.visible_device_id_to_physical_device_id.return_value = npu_id
+        config = {}
+        cache_config.configure_cache_numa(config, device, 0)
+        assert config["cache_detected_numa_node"] == expected
+
+    assert {
+        tuple(call.args[0]) for call in device._execute_command.call_args_list
+    } == set(commands)
+
+
+@pytest.mark.parametrize(
+    "affinity,expected",
+    [("96, 97-98", 1), ("96,288", None), ("96,99", None), ("NA", None)],
+)
+def test_950dt_numa_uses_visible_device_map_if_conversion_fails(
+    npu_device, monkeypatch, affinity, expected
+):
+    device, platform, _ = npu_device
+    platform.visible_device_id_to_physical_device_id.side_effect = RuntimeError(
+        "CANN unavailable"
+    )
+    monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "7,2")
+    topo = f"NPU0 NPU7 CPU Affinity\nNPU7 UB X {affinity}\n"
+    commands = {
+        ("npu-smi", "info", "-t", "topo"): topo,
+        ("lscpu", "-p=CPU,NODE"): "# CPU,NODE\n96,1\n97,1\n98,1\n288,3\n",
+    }
+    device._execute_command = Mock(side_effect=lambda argv: commands[tuple(argv)])
+
+    assert device.get_numa_node(0) == expected
+
+
+def test_non_a5_numa_keeps_pci_probe(npu_device, monkeypatch):
+    device, _, ascend_utils = npu_device
+    ascend_utils.get_ascend_device_type.return_value = "A2"
+    monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "7")
+    device_map = {7: NS(numa_id=2)}
+    device._get_device_map_info = Mock(return_value=device_map)
+    device._get_pcie_info = Mock()
+    device._get_numa_info = Mock()
+    device._execute_command = Mock()
+
+    assert device.get_numa_node(0) == 2
+
+    device._get_pcie_info.assert_called_once_with(device_map)
+    device._get_numa_info.assert_called_once_with(device_map)
+    device._execute_command.assert_not_called()
+
+
+@pytest.mark.parametrize("affinity", [None, 6])
+@pytest.mark.parametrize(
+    "available_nodes", [[0, 1, 2, 3], [1, 3, 5, 7], [0, 1, 2, 3, 4, 5, 6, 7]]
+)
+def test_round_robin_numa_spreads_sixteen_devices_across_all_nodes(
+    affinity, available_nodes
+):
+    selected_nodes = []
+    for device_id in range(16):
+        config = {}
+        cache_config.configure_cache_numa(
+            config, NS(get_numa_node=lambda _: affinity), device_id
+        )
+        assert config.get("cache_detected_numa_node") == affinity
+        assert config["cache_fallback_numa_rank"] == device_id
+        assert "cache_fallback_numa_rank_count" not in config
+        selected_nodes.append(
+            available_nodes[config["cache_fallback_numa_rank"] % len(available_nodes)]
+        )
+    expected_per_node = 16 // len(available_nodes)
+    assert all(selected_nodes.count(n) == expected_per_node for n in available_nodes)
+    # Adjacent TP2 pairs (e.g. DP8xTP2) always land on distinct NUMA nodes.
+    for dp in range(8):
+        assert selected_nodes[2 * dp] != selected_nodes[2 * dp + 1]
+
+
+def test_numa_fallback_resolves_physical_device_id_when_platform_exposes_it(
+    monkeypatch,
+):
+    fake_platform = NS(
+        visible_device_id_to_physical_device_id=lambda ordinal: ordinal + 6
+    )
+    vllm_mod = ModuleType("vllm")
+    platforms_mod = ModuleType("vllm.platforms")
+    platforms_mod.current_platform = fake_platform
+    vllm_mod.platforms = platforms_mod
+    monkeypatch.setitem(sys.modules, "vllm", vllm_mod)
+    monkeypatch.setitem(sys.modules, "vllm.platforms", platforms_mod)
+
+    config = {}
+    cache_config.configure_cache_numa(config, NS(get_numa_node=lambda _: None), 1)
+    assert config == {"cache_fallback_numa_rank": 7}
+
+
+@pytest.mark.parametrize("affinity", [None, 6])
+def test_invalid_device_id_warns_and_clears_fallback_rank(affinity):
+    config = {"cache_fallback_numa_rank": 4}
+
+    cache_config.configure_cache_numa(config, NS(get_numa_node=lambda _: affinity), -1)
+
+    assert config == (
+        {} if affinity is None else {"cache_detected_numa_node": affinity}
+    )
+    cache_config.logger.warning.assert_called_once()
 
 
 @pytest.mark.parametrize("worker", [False, True])
