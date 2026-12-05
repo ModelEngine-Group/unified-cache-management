@@ -67,9 +67,12 @@ namespace keeps coming from `kv_ns_ids` (the second entry for `_fawa_wa` deploym
    and length; other types return `BUFFER_NOT_SUPPORTED`.
 3. **No per-MR release**: `UnregisterRegions` only retires the handle. Later IO fails fast with
    `BUFFER_NOT_REGISTERED`, while the MR itself is released by `nids_kv_destroy` at `Shutdown`.
-4. **Blocking wait**: `Wait` blocks inside `nids_kv_wait`. librdma enforces the timeout and reports
-   `NIDS_KV_ERR_WAIT_TIMEOUT`, mapped to `StatusCode::TIMEOUT`; the `timeoutMs` argument is not used
-   for timing.
+4. **Blocking wait, timed by the operator**: `Wait` blocks inside `nids_kv_wait`; the operator
+   returns promptly and enforces its own timeout, reporting `NIDS_KV_ERR_WAIT_TIMEOUT`, which maps to
+   `StatusCode::TIMEOUT`. Neither `timeoutMs` nor AsuStore's `asu_wait_timeout_ms` /
+   `asu_query_timeout_ms` gate the call - the operator owns that clock. The store's timeout fallback
+   (query timeout becomes a miss, counted in `asu_lookup_timeout_fallback_total`) and
+   `asu_wait_timeouts_total` still fire, just on the operator's schedule.
 5. **Asynchronous submission, no client-side batching**: the `*Async` calls only validate and
    enqueue; a client worker thread invokes the ABI. One request maps to exactly one ABI task and one
    ABI call - how the library batches internally is its business. A request above

@@ -188,7 +188,7 @@ Status KvClientNidsImpl::Init(const KvClientConfig& config)
 
     KV_INFO(
         "KVClient[NIDS] initialized: client_id={}, library={}, main_config={}, device_id={}, "
-        "max_io_count={}, wait_timeout_ms={} (enforced inside librdma)",
+        "max_io_count={}, client_wait_timeout_ms={} (unused: librdma times the wait)",
         config_.clientId, context.loadedPath(), mainConfigPath, deviceId, maxIoCount,
         config.defaultWaitTimeoutMs);
     return Status::OK();
@@ -740,7 +740,11 @@ Status KvClientNidsImpl::Wait(TaskId taskId, std::uint64_t timeoutMs, TaskResult
         task->completed = true;
     }
 
-    (void)timeoutMs;  // nids_kv_wait enforces its timeout inside librdma.
+    // By contract the NIDS operator returns promptly and enforces its own wait timeout,
+    // so neither this argument nor AsuStore's asu_wait_timeout_ms/asu_query_timeout_ms
+    // gate the call. A library timeout still comes back as StatusCode::TIMEOUT through
+    // WaitTask, which keeps the store's timeout fallback working on the library's clock.
+    (void)timeoutMs;
     const auto status = BuildResult(task, result);
     RemoveTask(taskId);
     return status;

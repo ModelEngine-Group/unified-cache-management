@@ -343,6 +343,13 @@ public:
         }
         if (asuStatus.ok()) {
             backend_ = asuConfig.backend;
+            if (backend_ == kv::KvClientBackend::NIDS) {
+                // The NIDS operator returns promptly and times its own waits, so the
+                // store-level timeouts only govern the ASU transport path.
+                UC_INFO(
+                    "ASU backend=nids: asu_wait_timeout_ms/asu_query_timeout_ms are not used; the "
+                    "NIDS operator enforces its own wait timeout.");
+            }
             client_ = CreateClient(config_, asuConfig);
             if (client_ == nullptr) {
                 asuStatus = kv::Status::Error(kv::StatusCode::INTERNAL_ERROR,

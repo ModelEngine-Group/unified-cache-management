@@ -60,8 +60,11 @@ UCM `AsuStore` 侧的对应键：`asu_backend: nids`、`asu_nids_main_config_pat
    其它类型返回 `BUFFER_NOT_SUPPORTED`。
 3. **没有单 MR 反注册**：`UnregisterRegions` 只做 retire——旧 handle 再做 IO 立即返回
    `BUFFER_NOT_REGISTERED`，真正的 MR 释放在 `Shutdown`（`nids_kv_destroy`）时统一发生。
-4. **阻塞等待**：`Wait` 调用 `nids_kv_wait` 阻塞返回，超时由 librdma 内部判定并返回
-   `NIDS_KV_ERR_WAIT_TIMEOUT`，映射为 `StatusCode::TIMEOUT`；`Wait` 的 `timeoutMs` 不参与计时。
+4. **阻塞等待，超时由算子判定**：`Wait` 调用 `nids_kv_wait`，算子在内部保证快速返回并自行判定超时，
+   失败时返回 `NIDS_KV_ERR_WAIT_TIMEOUT`，映射为 `StatusCode::TIMEOUT`。因此 `Wait` 的 `timeoutMs`
+   以及 AsuStore 的 `asu_wait_timeout_ms` / `asu_query_timeout_ms` 都不参与计时，超时时刻由库决定；
+   库超时后 AsuStore 的查询降级（转 miss 并记 `asu_lookup_timeout_fallback_total`）与
+   `asu_wait_timeouts_total` 仍然生效，只是时钟换成了库的。
 5. **提交是异步的，且客户端不分批**：`Query/Load/Store/DeleteAsync` 只做校验与入队，由客户端 worker
    线程调用 ABI；一个请求对应**一个** ABI 任务/一次 ABI 调用，库内部怎么分批是库的事。请求的 IO
    数超过 `nids.max_io_count`（默认 4096）时，提交阶段直接返回 `INVALID_ARGUMENT`，由调用方拆分。
