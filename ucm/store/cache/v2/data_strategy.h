@@ -52,8 +52,8 @@ struct DataOptions {
     size_t myRank{0};       /* control-plane partition index */
     size_t slotSize{0};
     size_t slotsPerRank{0};
-    size_t setupTimeoutMs{600000};                 /* whole-Setup budget; 0 means no wait */
-    bool requireHostDeviceAddress{false};          /* derived from the copy mode, not a switch */
+    size_t setupTimeoutMs{600000};        /* whole-Setup budget; 0 means no wait */
+    bool requireHostDeviceAddress{false}; /* derived from the copy mode, not a switch */
     bool numaBindingEnabled{true};
     std::optional<int32_t> deviceNumaNode{};  /* device-layer probe; empty when unknown */
     std::optional<size_t> fallbackNumaRank{}; /* worker/device index for round-robin fallback */
