@@ -334,6 +334,46 @@ PARALLEL_CASES = [
             "--no-use-layerwise",
         ],
     ),
+    # PP>1 whole-block async is supported by the direct-PP path.
+    (
+        "glm53-pp2-tp2-async",
+        "glm-5.3",
+        2,
+        2,
+        1,
+        1,
+        ["--block-size", "128", "--no-use-layerwise"],
+    ),
+    (
+        "glm53-pp2-tp2-multi-pd-first-async",
+        "glm-5.3",
+        2,
+        2,
+        1,
+        1,
+        [
+            "--block-size",
+            "128",
+            "--multi-connector",
+            "pd-first",
+            "--no-use-layerwise",
+        ],
+    ),
+    (
+        "glm53-pp2-pcp2-dcp2-tp2-async",
+        "glm-5.3",
+        2,
+        2,
+        2,
+        2,
+        [
+            "--block-size",
+            "128",
+            "--cp-kv-cache-interleave-size",
+            "128",
+            "--no-use-layerwise",
+        ],
+    ),
     (
         "qwen27b-tp2-async",
         "qwen3.8-27b",
@@ -362,9 +402,7 @@ PARALLEL_CASES = [
         ["--block-size", "1536", "--no-use-layerwise"],
     ),
     # ---- Layerwise parity: whole-block async for every PP=1 layerwise case --
-    # PP>1 whole-block async is a known product gap (async must support PP>1).
-    # Until support lands, those topologies are pinned as expected-reject cases
-    # in V1_REJECT_CASES instead of being left as silent gaps.
+    # PP>1 whole-block async is covered by the glm53 PP2 cases above.
     (
         "glm53-pcp2-tp2-async",
         "glm-5.3",
@@ -454,6 +492,9 @@ V1_LOAD_DELAY_CASES = {
     "glm53-tp2-async": 4,
     "glm53-pcp2-dcp2-tp2-async": 4,
     "glm53-tp2-multi-pd-first-async": 4,
+    "glm53-pp2-tp2-async": 4,
+    "glm53-pp2-tp2-multi-pd-first-async": 4,
+    "glm53-pp2-pcp2-dcp2-tp2-async": 4,
     "dsv41-flash-tp2": 4,
     "qwen27b-tp2-async": 4,
     "glm53-flash-tp8-async": 4,
@@ -495,22 +536,6 @@ V1_REJECT_CASES = [
         [],
         "PP=DCP=1|Pipeline parallelism",
     ),
-    # Known product gap: whole-block async must support PP>1. Today the outer
-    # UCM connector rejects PP>1 without layerwise before selecting the direct
-    # or CP child, so every PP topology (including PP+CP and MultiConnector)
-    # reports the direct-connector message. These cases pin the current
-    # rejection so a silent behavior change is visible; convert them to
-    # roundtrip cases (drop `-reject` and the error regex) once PP>1 async
-    # support lands.
-    ("glm53-pp2-tp2-async-reject", "glm-5.3", 2, 2, 1, 1,
-     ["--block-size", "128", "--no-use-layerwise"],
-     "Pipeline parallelism is not supported"),
-    ("glm53-pp2-pcp2-dcp2-tp2-async-reject", "glm-5.3", 2, 2, 2, 2,
-     ["--block-size", "128", "--cp-kv-cache-interleave-size", "128", "--no-use-layerwise"],
-     "Pipeline parallelism is not supported"),
-    ("glm53-pp2-tp2-multi-pd-first-async-reject", "glm-5.3", 2, 2, 1, 1,
-     ["--block-size", "128", "--multi-connector", "pd-first", "--no-use-layerwise"],
-     "Pipeline parallelism is not supported|use_layerwise=True"),
     ("minimax-m3-pp2-tp2-async-reject", "minimax-m3", 2, 2, 1, 1,
      ["--block-size", "128", "--no-use-layerwise"],
      "Pipeline parallelism is not supported"),
