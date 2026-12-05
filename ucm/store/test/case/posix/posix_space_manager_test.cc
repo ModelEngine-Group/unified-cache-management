@@ -121,6 +121,32 @@ TEST_F(UCPosixSpaceManagerTest, ShardFilePath)
     ASSERT_EQ(PosixFile{archived}.Access(PosixFile::AccessMode::EXIST), UC::Status::OK());
 }
 
+TEST_F(UCPosixSpaceManagerTest, ShardScansIgnoreSharedFilesystemProbe)
+{
+    using namespace UC::PosixStore;
+    Config config;
+    config.dataDirShardBytes = 0;
+    config.storageBackends.push_back(Path());
+    SpaceLayout layout;
+    ASSERT_TRUE(layout.Setup(config).Success());
+    ASSERT_TRUE(layout.InitBackend(Path(), true).Success());
+    const auto block = UC::Test::Detail::TypesHelper::MakeBlockIdRandomly();
+    const auto probe = UC::Test::Detail::TypesHelper::MakeBlockIdRandomly();
+    const auto blockFile = layout.ArchivedFilePath(Path(), block);
+    const auto probeFile = layout.ArchivedFilePath(Path(), probe) + SHARED_FS_PROBE_EXTENSION;
+    for (const auto& file : {blockFile, probeFile}) {
+        ASSERT_EQ(PosixFile{file}.Open(PosixFile::OpenFlag::CREATE), UC::Status::OK());
+    }
+
+    EXPECT_EQ(layout.CountFilesInShard(Path(), "data"), 1U);
+    const auto oldest = layout.GetOldestFiles(Path(), "data", 1.0, 10);
+    ASSERT_EQ(oldest.size(), 1U);
+    EXPECT_EQ(oldest.front(), block);
+    const auto candidates = layout.GetColdestCandidates(Path(), "data", 1.0, 10);
+    ASSERT_EQ(candidates.size(), 1U);
+    EXPECT_EQ(candidates.front().blockId, block);
+}
+
 TEST_F(UCPosixSpaceManagerTest, Lookup)
 {
     using namespace UC::PosixStore;

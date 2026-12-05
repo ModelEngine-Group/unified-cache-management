@@ -90,7 +90,7 @@ class NativeStateContracts(unittest.TestCase):
             },
             "issues",
         )
-        self.assertNotIn("| #4 |", self.api.items[1]["body"])
+        self.assertNotRegex(self.api.items[1]["body"], r"(?m)^- \[[ x]\] #4$")
         _, report = self.controller.release_check(1)
         self.assertNotIn(4, report["open_issues"])
         self.assertFalse(report["pending_requirements"])
@@ -107,7 +107,10 @@ class NativeStateContracts(unittest.TestCase):
             self.api.items[number] = item
         self.api.add_pr(10, "Fixes #3")
         self.controller.handle({"schedule": "*/15 * * * *"}, "schedule")
-        self.assertIn("| #3 | #10 (open)", self.api.items[1]["body"])
+        self.assertIn(
+            f"| #3 | [#10](https://github.com/{REPOSITORY}/pull/10) (open)",
+            self.api.items[1]["body"],
+        )
         self.assertLess(len(self.api.calls), 18)
         self.assertFalse(
             any(
@@ -139,9 +142,14 @@ class NativeStateContracts(unittest.TestCase):
         pr = self.api.add_pr(10, "Fixes #3, fixes #4")
         self.controller.reconcile(1)
         self.assertIsNone(pr["milestone"])
+        self.assertIn(
+            "PR #10 has linked Issues in different Milestones",
+            self.api.items[1]["body"],
+        )
         self.api.native_links[4] = []
         self.controller.reconcile(1)
         self.assertEqual(pr["milestone"]["number"], 1)
+        self.assertNotIn("Attention required", self.api.items[1]["body"])
 
     def test_native_pagination_is_complete_on_both_sides(self):
         self.api.page_size = 2
@@ -216,7 +224,15 @@ class NativeStateContracts(unittest.TestCase):
                 OperationError, "Release #1: archive unavailable"
             ):
                 self.controller.handle({}, "schedule")
-        self.assertIn("| #52 | - | @harrisonyhq | closed", self.api.items[50]["body"])
+        self.assertIn(
+            "| #52 | - | @harrisonyhq | closed |",
+            self.api.items[50]["body"],
+        )
+        self.assertIn(
+            "Synchronization failed · archive unavailable", self.api.items[1]["body"]
+        )
+        self.controller.handle({}, "schedule")
+        self.assertNotIn("Attention required", self.api.items[1]["body"])
 
     def test_budget_stops_before_extra_request(self):
         api = GitHub(REPOSITORY)

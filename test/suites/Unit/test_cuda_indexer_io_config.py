@@ -22,25 +22,23 @@ def policy():
     )
     platform = SimpleNamespace(is_cuda=Mock(return_value=True))
     namespace = {"current_platform": platform, "logger": Mock()}
+    helpers = [
+        next(n for n in tree.body if getattr(n, "name", None) == "_has_layer_component")
+    ]
     exec(
         compile(
-            ast.Module(
-                body=[
-                    next(
-                        n
-                        for n in tree.body
-                        if getattr(n, "name", None) == "_has_layer_component"
-                    ),
-                    function,
-                ],
-                type_ignores=[],
-            ),
+            ast.Module(body=[*helpers, function], type_ignores=[]),
             str(source),
             "exec",
         ),
         namespace,
     )
     return namespace[function.name], platform
+
+
+def model_config(fields):
+    """``fields`` is what the model's HF config exposes to every process."""
+    return SimpleNamespace(hf_text_config=SimpleNamespace(to_dict=lambda: dict(fields)))
 
 
 def cache_config(layout, name="model.layers.0.self_attn.indexer.k_cache"):
@@ -66,16 +64,14 @@ def cache_config(layout, name="model.layers.0.self_attn.indexer.k_cache"):
 
 @pytest.mark.parametrize("layout", ["new", "wrapped", "merged"])
 @pytest.mark.parametrize("layerwise", [None, False, True])
-@pytest.mark.parametrize("async_load", [False, True])
-def test_cuda_indexer_forces_whole_block_io(policy, layout, layerwise, async_load):
+def test_cuda_indexer_forces_whole_block_io(policy, layout, layerwise):
     apply, _ = policy
-    config = {"use_request_async_load": async_load, "ucm_connectors": []}
+    config = {"ucm_connectors": []}
     if layerwise is not None:
         config["use_layerwise"] = layerwise
     apply(config, cache_config(layout))
     assert config == {
         "use_layerwise": False,
-        "use_request_async_load": True,
         "ucm_connectors": [],
     }
 
@@ -90,9 +86,9 @@ def test_missing_cache_metadata_preserves_config(policy, cache):
 
 def test_already_direct_is_unchanged(policy):
     apply, _ = policy
-    config = {"use_layerwise": False, "use_request_async_load": True}
+    config = {"use_layerwise": False}
     apply(config, cache_config("new"))
-    assert config == {"use_layerwise": False, "use_request_async_load": True}
+    assert config == {"use_layerwise": False}
 
 
 @pytest.mark.parametrize("layout", ["new", "wrapped", "merged"])
@@ -112,11 +108,7 @@ def test_cache_names_across_layouts(policy, layout, cuda, name, expected):
     platform.is_cuda.return_value = cuda
     config = {"use_layerwise": True}
     apply(config, cache_config(layout, name))
-    assert config["use_layerwise"] == (not (cuda and expected))
-    if cuda and expected:
-        assert config["use_request_async_load"] is True
-    else:
-        assert config == {"use_layerwise": True}
+    assert config == {"use_layerwise": not (cuda and expected)}
 
 
 def test_layer_names_need_no_spec_metadata(policy):
@@ -127,17 +119,6 @@ def test_layer_names_need_no_spec_metadata(policy):
     assert config["use_layerwise"] is False
 
 
-@pytest.mark.parametrize("layout", ["new", "wrapped", "merged"])
-@pytest.mark.parametrize("layerwise", [False, True])
-def test_cuda_indexer_pp_rejected_before_config_mutation(policy, layout, layerwise):
-    apply, _ = policy
-    config = {"use_layerwise": layerwise, "use_request_async_load": False}
-    before = config.copy()
-    with pytest.raises(RuntimeError, match="pipeline_parallel_size=1"):
-        apply(config, cache_config(layout), pipeline_parallel_size=2)
-    assert config == before
-
-
 @pytest.mark.parametrize(
     "cuda,name",
     [
@@ -145,11 +126,47 @@ def test_cuda_indexer_pp_rejected_before_config_mutation(policy, layout, layerwi
         (True, "model.layers.0.self_attn.attn"),
     ],
 )
-def test_other_pp_models_preserve_config(policy, cuda, name):
+def test_other_models_preserve_config(policy, cuda, name):
     apply, platform = policy
     platform.is_cuda.return_value = cuda
     config = {"use_layerwise": True}
-    apply(config, cache_config("new", name), pipeline_parallel_size=2)
+    apply(config, cache_config("new", name))
+    assert config == {"use_layerwise": True}
+
+
+@pytest.mark.parametrize("layout", ["new", "wrapped", "merged"])
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"sparse_attention_config": {"sparse_topk_blocks": 64}},
+        {"index_topk": 2048, "index_head_dim": 128},
+        {"indexer_types": ["shared"]},
+    ],
+    ids=["sparse_attention_config", "index_", "indexer_"],
+)
+def test_model_config_covers_stages_without_indexer_layers(policy, layout, fields):
+    """A stage holding no indexer layer must pick the mode of the whole model."""
+    apply, _ = policy
+    config = {"use_layerwise": True}
+    apply(
+        config,
+        cache_config(layout, "model.layers.0.self_attn.attn"),
+        SimpleNamespace(model_config=model_config(fields)),
+    )
+    assert config == {"use_layerwise": False}
+
+
+@pytest.mark.parametrize(
+    "fields", [{}, {"hidden_size": 1024}, {"layer_types": ["attention"]}]
+)
+def test_plain_model_keeps_the_stage_local_decision(policy, fields):
+    apply, _ = policy
+    config = {"use_layerwise": True}
+    apply(
+        config,
+        cache_config("new", "model.layers.0.self_attn.attn"),
+        SimpleNamespace(model_config=model_config(fields)),
+    )
     assert config == {"use_layerwise": True}
 
 
@@ -181,6 +198,7 @@ def connector_selection(policy, monkeypatch):
     hla.UCMHybridLinearAttentionConnector.supports_kv_cache_layout.return_value = False
     hla.UCMHybridLinearAttentionLayerWiseConnector = Mock()
     hla.is_cuda_blnhc_layout = Mock(return_value=False)
+    hla.uses_packed_hla_layout = Mock(return_value=False)
     hma = ModuleType("ucm.integration.vllm.hma_connector")
     hma.UCMFAWAConnector = Mock()
     hma.UCMFAWAConnector.can_handle_kv_cache_config.return_value = False
@@ -216,16 +234,29 @@ def connector_selection(policy, monkeypatch):
 
 @pytest.mark.parametrize("role", ["scheduler", "worker"])
 @pytest.mark.parametrize("layout", ["new", "wrapped"])
-@pytest.mark.parametrize("pp,indexer", [(2, True), (1, True), (2, False)])
-def test_connector_initialization_selects_pp_path(
-    connector_selection, role, layout, pp, indexer
+@pytest.mark.parametrize(
+    "pp,indexer,model_fields",
+    [
+        (2, True, None),
+        (1, True, None),
+        (2, False, None),
+        # A stage holding only dense layers has no local indexer layer; the
+        # model config must still select whole-block under PP.
+        (2, False, {"sparse_attention_config": {"sparse_topk_blocks": 64}}),
+    ],
+    ids=["indexer-stage-pp", "indexer-stage", "plain-stage-pp", "dense-stage-pp"],
+)
+def test_connector_initialization_selects_path_under_pp(
+    connector_selection, role, layout, pp, indexer, model_fields
 ):
+    """PP does not change the selection: indexer models stay whole-block."""
     connector, direct, layerwise = connector_selection
-    config = {"use_layerwise": True, "use_request_async_load": False}
+    config = {"use_layerwise": True}
     vllm_config = SimpleNamespace(
         parallel_config=SimpleNamespace(pipeline_parallel_size=pp),
         scheduler_config=SimpleNamespace(),
         kv_transfer_config=SimpleNamespace(engine_id="test", config=config),
+        model_config=(model_config(model_fields) if model_fields is not None else None),
     )
     name = (
         "model.layers.0.self_attn.indexer.k_cache"
@@ -233,24 +264,13 @@ def test_connector_initialization_selects_pp_path(
         else "model.layers.0.self_attn.attn"
     )
     cache = cache_config(layout, name)
-    if pp == 2 and indexer:
-        before = config.copy()
-        with pytest.raises(RuntimeError, match="pipeline_parallel_size=1") as exc:
-            connector(vllm_config, role, cache)
-        assert "please set use_layerwise=True" not in str(exc.value)
-        assert config == before
-        direct.assert_not_called()
-        layerwise.assert_not_called()
-    else:
-        instance = connector(vllm_config, role, cache)
-        selected, other = (direct, layerwise) if indexer else (layerwise, direct)
-        selected.assert_called_once_with(vllm_config, role, cache)
-        other.assert_not_called()
-        assert instance.connector is selected.return_value
-        assert config == {
-            "use_layerwise": not indexer,
-            "use_request_async_load": indexer,
-        }
+    whole_block = indexer or model_fields is not None
+    instance = connector(vllm_config, role, cache)
+    selected, other = (direct, layerwise) if whole_block else (layerwise, direct)
+    selected.assert_called_once_with(vllm_config, role, cache)
+    other.assert_not_called()
+    assert instance.connector is selected.return_value
+    assert config == {"use_layerwise": not whole_block}
 
 
 @pytest.mark.parametrize(
