@@ -69,8 +69,9 @@ C++ test layout:
 - `--stage=2+` selects stage 2 and above; `--feature=a,b` accepts several features.
 - A test that lacks the marker being filtered on is deselected by pytest directly, with no error
   and no skip entry.
-- The cases under `test/suites/Unit/` have no markers yet, so `--stage=0` does not select them.
-  Run unit tests by passing the directory or file directly.
+- The cases under `test/suites/Unit/` mostly carry no `stage`/`feature`/`platform` markers yet,
+  so `--stage=0` selects almost none of them. Run unit tests by passing the directory or file
+  directly.
 - If a filtered run reports `0 collected` or exits with code 5, no test actually ran, and the run
   is not evidence of anything passing.
 - `gpu_mem` and `gpu_count` apply to CUDA tests only. The CUDA fixture locks an available GPU with
@@ -102,6 +103,12 @@ Without a device, `ucm-toolkit run model-check` can verify the connector and the
 It builds the engine configuration, `KVCacheSpec`, grouping and block table, and performs
 dump/load in host memory.
 
+> **Availability:** `ucm-toolkit run model-check` lands with the `dev_connector` work
+> ([PR #1579](https://github.com/ModelEngine-Group/unified-cache-management/pull/1579), open at
+> the time of writing). It is not registered on `develop` yet
+> (`toolkit/ucm_toolkit/registry.py`), so running these commands on current `develop` fails with
+> an unknown-tool error — none of the three modes, including `cpu`, is available there today.
+
 ```bash
 # Ascend layout simulation: needs vLLM-Ascend and a read-only mount of the CANN driver libraries;
 # no /dev/davinci* is required
@@ -118,7 +125,7 @@ ucm-toolkit run model-check --platform cpu --model /path/to/model
 
 These modes require UCM to be built with `PLATFORM=simu`. Dropping `--layout-only` runs the full
 dump/load comparison. `ascend-sim` and `cuda-sim` come from `dev_connector` (PR #1579); the `cpu`
-mode predates them.
+mode predates them on that branch.
 
 The check verifies layout, grouping, block ids and the data round trip, and cannot replace
 verification on real devices. It does not cover device copy kernels, stream/event ordering,
