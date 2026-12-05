@@ -85,6 +85,14 @@ std::size_t AlignUp(std::size_t value, std::size_t alignment)
     return ((value + alignment - 1) / alignment) * alignment;
 }
 
+// A store takes part in KV transfers when it claims a device or owns device buffers;
+// only then do its tensor layout and HBM registration matter. Scheduler-side stores
+// claim neither and skip all layout work.
+bool HasTransferLayout(const Config& config)
+{
+    return config.deviceId >= 0 || !config.gpuKvBufferAddrs.empty();
+}
+
 std::uint64_t HashAsuKey(const Detail::BlockId& block)
 {
     static Detail::BlockIdHasher hasher;
@@ -271,6 +279,11 @@ kv::KvClientConfig BuildKvClientConfig(const Config& config)
                 asuConfig.attrs["nids.kv_ns_id"] = std::to_string(config.kvNsIds[kvNsIndex]);
             }
         }
+        // Negative device_id means "follow the current ACL device" (the scheduler and
+        // the PP>0 stages use it), so only an explicit device is forwarded.
+        if (config.deviceId >= 0) {
+            asuConfig.attrs["nids.device_id"] = std::to_string(config.deviceId);
+        }
         if (!config.nidsMainConfigPath.empty()) {
             asuConfig.attrs["nids.main_config_path"] = config.nidsMainConfigPath;
         }
@@ -363,10 +376,16 @@ public:
             return ConvertStatus(asuStatus);
         }
 
-        const bool registerRequired =
-            !config_.gpuKvBufferAddrs.empty() &&
-            (config_.deviceId >= 0 || backend_ == kv::KvClientBackend::NIDS);
+        // Registration needs buffers; whether the layout is normalized and validated is
+        // decided by HasTransferLayout, which also accepts a claimed device.
+        const bool registerRequired = !config_.gpuKvBufferAddrs.empty();
         if (registerRequired) {
+            if (config_.deviceId < 0) {
+                UC_WARN(
+                    "ASU store owns device buffers while device_id is unset (-1): the client falls "
+                    "back to the current device; set device_id when this worker is bound to a "
+                    "specific card");
+            }
             std::vector<KVCacheRegistration> registrations;
             registrations.reserve(config_.gpuKvBufferAddrs.size());
             for (std::size_t index = 0; index < config_.gpuKvBufferAddrs.size(); ++index) {
@@ -702,7 +721,9 @@ private:
 
     void NormalizeAsuShardConfig(Config& config)
     {
-        if (config.deviceId < 0 || config.tensorSizes.empty() || config.shardSize == 0 ||
+        // A store that claims a device or owns device buffers takes part in transfers,
+        // so its layout has to be aligned. Scheduler-side stores do neither and skip.
+        if (!HasTransferLayout(config) || config.tensorSizes.empty() || config.shardSize == 0 ||
             config.blockSize == 0) {
             return;
         }
@@ -852,8 +873,10 @@ private:
             return Status::InvalidParam(
                 "asu_completion_poll_spin_limit must be a positive size_t value");
         }
-        // Scheduler config check done
-        if (config.deviceId < 0) { return Status::OK(); }
+        // Without a device and without buffers there is no transfer layout to validate:
+        // scheduler-side stores only query. Keying off both keeps a worker that owns
+        // buffers yet leaves device_id unset fully validated instead of skipping.
+        if (!HasTransferLayout(config)) { return Status::OK(); }
 
         if (config.tensorSizes.empty()) { return Status::InvalidParam("invalid tensor size"); }
         if (config.tensorLayout == "gqa" &&

@@ -641,6 +641,75 @@ TEST(UCAsuStoreTest, RejectsUnknownBackend)
     ASSERT_TRUE(status.Failure());
 }
 
+TEST(UCAsuStoreTest, PropagatesDeviceIdToNidsBackend)
+{
+    auto config = MakeBaseConfig();
+    config.Set("asu_backend", std::string{"nids"});
+    config.Set("asu_nids_main_config_path", std::string{"/tmp/nids-main.conf"});
+    config.SetNumber("device_id", 3);
+
+    const auto asuConfig = UC::AsuStore::BuildKvClientConfig(config);
+    EXPECT_EQ(asuConfig.backend, kv::KvClientBackend::NIDS);
+    ASSERT_EQ(asuConfig.attrs.count("nids.device_id"), 1U);
+    EXPECT_EQ(asuConfig.attrs.at("nids.device_id"), "3");
+}
+
+TEST(UCAsuStoreTest, OmitsNegativeDeviceIdForNidsBackend)
+{
+    auto config = MakeBaseConfig();
+    config.Set("asu_backend", std::string{"nids"});
+    config.Set("asu_nids_main_config_path", std::string{"/tmp/nids-main.conf"});
+    config.SetNumber("device_id", -1);
+
+    // A negative id means "follow the current ACL device" (scheduler / PP>0 stages),
+    // so the key stays absent and the client's fallback chain applies.
+    const auto asuConfig = UC::AsuStore::BuildKvClientConfig(config);
+    EXPECT_EQ(asuConfig.attrs.count("nids.device_id"), 0U);
+}
+
+TEST(UCAsuStoreTest, NormalizesLayoutWhenDeviceIdIsUnset)
+{
+    UC::AsuStore::AsuStore store;
+    auto state = UseFakeClient(store);
+    auto config = MakeBaseConfig();
+    config.Set("asu_ids", std::vector<ssize_t>{1001});
+    std::array<std::byte, kv::kAlignmentBytes> buffer{};
+    RegisterPersistentRanges(config, {
+                                         {buffer.data(), buffer.size()}
+    });
+    config.SetNumber("device_id", -1);
+    config.SetNumber("tensor_size", std::size_t{100});
+    config.SetNumber("shard_size", std::size_t{100});
+    config.SetNumber("block_size", std::size_t{100});
+
+    ASSERT_TRUE(store.Setup(config).Success());
+    ASSERT_EQ(state->initConfigs.size(), 1U);
+    // The buffers decide that this store transfers data, so the layout is aligned even
+    // though device_id stays unset.
+    const auto aligned = static_cast<std::size_t>(kv::kAlignmentBytes);
+    EXPECT_EQ(state->initConfigs.back().shardSize, aligned);
+    EXPECT_EQ(state->initConfigs.back().blockSize, aligned);
+}
+
+TEST(UCAsuStoreTest, ValidatesLayoutWhenDeviceIdIsUnset)
+{
+    UC::AsuStore::AsuStore store;
+    auto state = UseFakeClient(store);
+    auto config = MakeBaseConfig();
+    config.Set("asu_ids", std::vector<ssize_t>{1001});
+    std::array<std::byte, kv::kAlignmentBytes> buffer{};
+    RegisterPersistentRanges(config, {
+                                         {buffer.data(), buffer.size()}
+    });
+    config.SetNumber("device_id", -1);
+    // A single tensor per shard is invalid for the gqa layout. This used to be skipped
+    // when device_id was unset, letting the store start and fail later at IO time.
+    config.Set("tensor_layout", std::string{"gqa"});
+
+    EXPECT_TRUE(store.Setup(config).Failure());
+    EXPECT_TRUE(state->initConfigs.empty());
+}
+
 TEST(UCAsuStoreTest, PropagatesWaitTimeout)
 {
     UC::AsuStore::AsuStore store;
