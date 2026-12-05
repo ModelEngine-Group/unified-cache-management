@@ -7,6 +7,7 @@ import importlib.util
 import json
 import math
 import os
+import sys
 from contextlib import ExitStack
 from copy import deepcopy
 from datetime import timedelta
@@ -417,6 +418,31 @@ def make_model(engine, *, allow_kpool_host_stub: bool = False):
                 model_patches.enter_context(
                     patch.object(base_loader, "finalize_layerwise_processing", noop)
                 )
+            if engine.device_config.device_type == "npu":
+                # Ascend DSpark/DFlash2 post_process() loads optional/quarot.safetensors
+                # to rotate draft weights; metadata-only snapshots omit weight shards
+                # and QuaRot rotation does not change KV cache geometry.
+                try:
+                    from vllm_ascend.models import quarot_utils
+                except ImportError:
+                    quarot_utils = None
+                if quarot_utils is not None and hasattr(
+                    quarot_utils, "align_draft_weights"
+                ):
+                    model_patches.enter_context(
+                        patch.object(quarot_utils, "align_draft_weights", noop)
+                    )
+                for mod_name in (
+                    "vllm_ascend.models.qwen3_dspark",
+                    "vllm_ascend.models.kimi_k3.kimi_k3_dspark",
+                    "vllm_ascend.models.glm5_dspark",
+                    "vllm_ascend.models.qwen3_dflash2",
+                ):
+                    mod = sys.modules.get(mod_name)
+                    if mod is not None and hasattr(mod, "align_draft_weights"):
+                        model_patches.enter_context(
+                            patch.object(mod, "align_draft_weights", noop)
+                        )
 
             speculator = init_speculator(engine, torch.device("cpu"), None)
             speculator.load_model(model)
@@ -442,6 +468,12 @@ def native_kv_head_partitions(engine, model, specs) -> dict[str, int]:
 
     layers = engine.compilation_config.static_forward_context
     modules = dict(model.named_modules())
+    speculator = getattr(model, "_ucm_test_speculator", None)
+    draft_model = getattr(speculator, "model", None)
+    if draft_model is not None:
+        for name, module in draft_model.named_modules():
+            prefixed = f"__draft__.{name}" if name else "__draft__"
+            modules[prefixed] = module
     module_names = {id(module): name for name, module in modules.items()}
     tp_size = engine.parallel_config.tensor_parallel_size
     if tp_size == 1:
@@ -476,7 +508,10 @@ def native_kv_head_partitions(engine, model, specs) -> dict[str, int]:
             if total_heads is not None:
                 partitions[layer_name] = min(tp_size, total_heads)
                 break
-            module_name = module_name.rpartition(".")[0] if module_name else None
+            if module_name == "__draft__" or not module_name:
+                module_name = None
+            else:
+                module_name = module_name.rpartition(".")[0]
 
         if layer_name not in partitions:
             # In ordinary GQA only the single-local-head case can have head
