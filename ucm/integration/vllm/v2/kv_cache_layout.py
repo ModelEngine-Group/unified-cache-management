@@ -7,7 +7,7 @@ then collects distributed Store layouts and registered layer indexes.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -38,11 +38,15 @@ def build_group_layouts(
     ],
     *,
     num_hidden_layers: int,
+    shared_layer_names: Collection[str] = (),
 ) -> dict[int, KVCacheGroupLayout]:
     """Bind previously parsed declarations to actual registered tensor views."""
     block_first_layout = is_block_first_layout(kv_cache_config, spec.device_type)
     layer_specs_by_group = parse_layer_specs(
-        spec, kv_cache_config, num_hidden_layers=num_hidden_layers
+        spec,
+        kv_cache_config,
+        num_hidden_layers=num_hidden_layers,
+        shared_layer_names=shared_layer_names,
     )
     return {
         group_id: KVCacheGroupLayout(
@@ -69,10 +73,15 @@ class UCMKVCacheLayout:
         *,
         kv_cache_config: "KVCacheConfig",
         num_hidden_layers: int,
+        shared_layer_names: Collection[str] = (),
     ) -> None:
         self.spec = spec
         self.group_layouts: Mapping[int, "KVCacheGroupLayout"] = build_group_layouts(
-            spec, kv_cache_config, kv_caches, num_hidden_layers=num_hidden_layers
+            spec,
+            kv_cache_config,
+            kv_caches,
+            num_hidden_layers=num_hidden_layers,
+            shared_layer_names=shared_layer_names,
         )
         # A callback may name only attention, while indexer and other caches
         # of the same model layer have distinct registered names/groups.

@@ -178,7 +178,7 @@ def test_async_get_dispatches_without_forward_and_cancel_keeps_its_window(
         request_id="r",
         num_preemptions=0,
         all_token_ids=range(257),
-        skip_reading_prefix_cache=False,
+        skip_reading_external_kv=False,
         num_computed_tokens=0,
     )
     scheduler.on_new_request(request)

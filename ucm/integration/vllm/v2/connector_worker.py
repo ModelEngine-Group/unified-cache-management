@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 from ucm.integration.vllm.device import create_device
 from ucm.logger import init_logger
 
+from .engine_compat import resolve_layer_index
 from .kv_cache_layout import UCMKVCacheLayout
 from .protocol import (
     JobResult,
@@ -79,6 +80,9 @@ class UCMConnectorWorker:
         self._failed_dump_jobs: set[int] = set()
         self.layout: UCMKVCacheLayout
         self._completion_metadata = UCMWorkerMetadata()
+        self._step_failed_load_request_ids: set[str] = set()
+        self._sync_loads_finished = False
+        self._callback_layer_ids: dict[str, int | None] = {}
         self._invalid_vllm_block_ids: set[int] = set()
         self._event_refcounts: dict[int, int] = {}
         self._sharing_transfer_event = False
@@ -157,7 +161,13 @@ class UCMConnectorWorker:
             # Unknown IO state still owns the event, even if wait raised.
             self._release_transfer_event(task)
 
-    def shutdown(self) -> None:
+    def _step_failed_loads(self) -> set[str]:
+        """Track synchronous load failures for the current step even after metadata drains."""
+        return self.__dict__.setdefault("_step_failed_load_request_ids", set())
+
+    def _drain_device_tasks(
+        self, *, ignore_store_io_error: bool = False
+    ) -> tuple[list[TransferTask], Exception | None]:
         device_tasks = (
             [task for tasks in self._layer_load_tasks.values() for _, task in tasks]
             + self._dump_tasks
@@ -167,8 +177,21 @@ class UCMConnectorWorker:
         for task in device_tasks:
             try:
                 self._wait_transfer(task)
+            except StoreIOError as exc:
+                if not ignore_store_io_error:
+                    first_error = first_error or exc
             except Exception as exc:
                 first_error = first_error or exc
+        return device_tasks, first_error
+
+    def unregister_kv_caches(self) -> None:
+        """Drain in-flight device DMA before physical KV pages are unmapped."""
+        _, first_fatal_error = self._drain_device_tasks(ignore_store_io_error=True)
+        if first_fatal_error is not None:
+            raise first_fatal_error
+
+    def shutdown(self) -> None:
+        device_tasks, first_error = self._drain_device_tasks()
         try:
             if self._store_worker is not None:
                 self._store_worker.close()
@@ -195,7 +218,9 @@ class UCMConnectorWorker:
             kv_caches,
             kv_cache_config=self._kv_cache_config,
             num_hidden_layers=self._num_hidden_layers,
+            shared_layer_names=getattr(self.context, "shared_kv_cache_layers", ()),
         )
+        self._callback_layer_ids = {}
         requested_chunk_size = self.context.launch_config.get("chunk_size")
         self.layout.build_store_layouts(
             self.parallel_topology,
@@ -234,6 +259,7 @@ class UCMConnectorWorker:
         self._completion_metadata.failed_load_request_ids.add(request_id)
         if request_metadata.load_async:
             return
+        self._step_failed_loads().add(request_id)
         # Match the existing load_failure_patch's group 0 block table.
         self._invalid_vllm_block_ids.update(
             int(block_id)
@@ -249,9 +275,11 @@ class UCMConnectorWorker:
 
     def begin_step(self, connector_metadata: UCMConnectorMetadata) -> None:
         # Binding always precedes forward; start_load_kv may run afterwards
-        # in 0.30 when this step has no synchronous loads.
+        # when this step has no synchronous loads.
         self._dump_submitted_layer_ids.clear()
         self._failed_dump_jobs.clear()
+        self._step_failed_loads().clear()
+        self._sync_loads_finished = False
         for request_metadata in connector_metadata.requests.values():
             if request_metadata.prepare_get_failed and not request_metadata.load_async:
                 self._mark_load_failed(request_metadata)
@@ -329,7 +357,7 @@ class UCMConnectorWorker:
     ) -> None:
         for job in connector_metadata.offload_jobs:
             self._execute_offload(job)
-        failed_loads = self._completion_metadata.failed_load_request_ids
+        failed_loads = self._step_failed_loads()
         with self._shared_transfer_event():
             for request_metadata in connector_metadata.requests.values():
                 if request_metadata.prefetch_job is not None:
@@ -406,13 +434,61 @@ class UCMConnectorWorker:
         if fatal_error is not None:
             raise fatal_error
 
+    def _resolve_callback_layer_id(self, layer_name: str) -> int | None:
+        if not layer_name:
+            return None
+        layer_id = self.layout.layer_id_by_name.get(layer_name)
+        if layer_id is not None:
+            return layer_id
+        callback_cache = self.__dict__.setdefault("_callback_layer_ids", {})
+        if layer_name in callback_cache:
+            return callback_cache[layer_name]
+        shared_layers = getattr(
+            getattr(self, "context", None), "shared_kv_cache_layers", ()
+        )
+        if layer_name in shared_layers:
+            callback_cache[layer_name] = None
+            return None
+        registered_ids = getattr(self.layout, "layer_ids", None)
+        spec = getattr(self, "spec", None)
+        num_hidden_layers = getattr(self, "_num_hidden_layers", None)
+        if registered_ids is None or spec is None or num_hidden_layers is None:
+            return None
+        try:
+            candidate = resolve_layer_index(
+                layer_name,
+                spec.device_type,
+                num_hidden_layers,
+                spec.num_attn_module,
+            )
+        except (AssertionError, ValueError, IndexError):
+            candidate = None
+        resolved = candidate if candidate in registered_ids else None
+        callback_cache[layer_name] = resolved
+        return resolved
+
     def wait_for_layer_load(self, layer_name: str) -> None:
         if not self.use_layerwise:
             return
-        layer_id = self.layout.layer_id_by_name.get(layer_name)
+        layer_id = self._resolve_callback_layer_id(layer_name)
         if layer_id is not None:
             # An attention hook also waits for indexer caches of the same layer.
             self._wait_layer_load(layer_id)
+
+    def finish_forward(self, connector_metadata: UCMConnectorMetadata) -> None:
+        """Complete remaining synchronous loads before post_forward and drafting."""
+        if getattr(self, "_sync_loads_finished", False):
+            return
+        self._drain_load_tasks()
+        failed_loads = self._step_failed_loads()
+        for request_metadata in connector_metadata.requests.values():
+            if request_metadata.load_async:
+                continue
+            load_succeeded = request_metadata.request_id not in failed_loads
+            for plan in request_metadata.load_plans:
+                if plan.prepared_job is not None:
+                    self._report_job_result(plan.prepared_job.job_id, load_succeeded)
+        self._sync_loads_finished = True
 
     def _dump_layer(
         self, connector_metadata: UCMConnectorMetadata, layer_id: int
@@ -429,7 +505,7 @@ class UCMConnectorWorker:
     def _submit_request_dumps(
         self, request_metadata: RequestMetadata, layer_id: int | None = None
     ) -> None:
-        failed_loads = self._completion_metadata.failed_load_request_ids
+        failed_loads = self._step_failed_loads()
         if request_metadata.request_id in failed_loads:
             return
         for dump_plan in request_metadata.dump_plans:
@@ -488,12 +564,12 @@ class UCMConnectorWorker:
     ) -> None:
         if not self.use_layerwise:
             return
-        layer_id = self.layout.layer_id_by_name.get(layer_name)
+        layer_id = self._resolve_callback_layer_id(layer_name)
         if layer_id is not None:
             self._dump_layer(connector_metadata, layer_id)
 
     def wait_for_save(self, connector_metadata: UCMConnectorMetadata) -> None:
-        self._drain_load_tasks()
+        self.finish_forward(connector_metadata)
         if self.use_layerwise:
             try:
                 with self._shared_transfer_event():
@@ -508,13 +584,13 @@ class UCMConnectorWorker:
                         self._submit_request_dumps(request_metadata)
             finally:
                 self._drain_dump_tasks()
-        failed_loads = self._completion_metadata.failed_load_request_ids
+        failed_loads = self._step_failed_loads()
         for request_metadata in connector_metadata.requests.values():
             if request_metadata.load_async:
                 continue
             load_succeeded = request_metadata.request_id not in failed_loads
-            # Empty ranks acknowledge each prepared job after local IO drains.
-            for plan in request_metadata.load_plans + request_metadata.dump_plans:
+            # Empty ranks acknowledge each prepared dump job after local IO drains.
+            for plan in request_metadata.dump_plans:
                 prepared_job = plan.prepared_job
                 if prepared_job is None:
                     continue

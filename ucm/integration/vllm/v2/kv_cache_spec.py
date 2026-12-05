@@ -7,7 +7,7 @@ registration; they carry no tensor pointers or resolved memory segments.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from math import lcm
@@ -135,15 +135,19 @@ def parse_layer_specs(
     kv_cache_config: "KVCacheConfig",
     *,
     num_hidden_layers: int,
+    shared_layer_names: Collection[str] = (),
 ) -> dict[int, tuple[UCMLayerSpec, ...]]:
     """Parse this Worker's persistent layer declarations, without tensor access."""
     descriptor_by_layer_name = _parse_descriptors(kv_cache_config.kv_cache_tensors)
+    shared_layers = set(shared_layer_names)
     layer_specs_by_group = {}
     for group in spec.groups:
         native_group = kv_cache_config.kv_cache_groups[group.group_id]
         if group.is_persistent and native_group.layer_names:
             layer_specs = []
             for layer_name, native_spec in _concrete_specs(native_group):
+                if layer_name in shared_layers:
+                    continue
                 layer_storage_block_size = (
                     1  # State is one indivisible checkpoint, not a token-row array.
                     if group.is_state_snapshot
@@ -171,7 +175,8 @@ def parse_layer_specs(
                         ),
                     )
                 )
-            layer_specs_by_group[group.group_id] = tuple(layer_specs)
+            if layer_specs:
+                layer_specs_by_group[group.group_id] = tuple(layer_specs)
     return layer_specs_by_group
 
 

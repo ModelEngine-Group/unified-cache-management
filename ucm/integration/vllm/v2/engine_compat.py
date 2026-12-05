@@ -25,16 +25,11 @@ def num_attn_modules(hf_config: Any) -> int:
 
 def storage_block_size(spec: "KVCacheSpec", device_type: str) -> int:
     """Physical attention entries per block, including native DCP replicas."""
-    block_entries = int(spec.block_size // spec.tokens_per_state)
+    block_entries = int(spec.num_states)
     if device_type == "npu":
-        from vllm_ascend.core.kv_cache_interface import (
-            AscendSFAIndexerCacheSpec,
-            AscendSlidingWindowMLASpec,
-        )
+        from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 
-        if isinstance(spec, AscendSlidingWindowMLASpec):
-            block_entries = spec.storage_block_size
-        elif isinstance(spec, AscendSFAIndexerCacheSpec):
+        if isinstance(spec, AscendSFAIndexerCacheSpec):
             block_entries *= spec.sfa_dcp_replicated_indexer_size
     return block_entries
 
@@ -103,23 +98,35 @@ def sliding_tail_tokens(
 
 def group_dcp_world_size(native_spec: "KVCacheSpec", dcp_size: int) -> int:
     """Resolve whether a native group shards blocks across DCP ranks."""
-    if hasattr(native_spec, "dcp_sharded"):
-        return dcp_size if native_spec.dcp_sharded else 1
-    # Older MRV2 versions declare DCP ownership through a helper.
-    from vllm.v1.core.kv_cache_utils import dcp_world_size_for_kv_cache_spec
+    return dcp_size if native_spec.dcp_sharded else 1
 
-    return dcp_world_size_for_kv_cache_spec(native_spec, dcp_size)
+
+def shared_kv_cache_layers(vllm_config: "VllmConfig") -> frozenset[str]:
+    """Return layer names that alias another layer's KV cache."""
+    compilation_config = getattr(vllm_config, "compilation_config", None)
+    forward_context = getattr(compilation_config, "static_forward_context", None)
+    if not forward_context:
+        return frozenset()
+    return frozenset(
+        layer_name
+        for layer_name, layer in forward_context.items()
+        if getattr(layer, "kv_sharing_target_layer_name", None)
+    )
 
 
 def resolve_state_shard_ranks(
-    vllm_config: "VllmConfig",
     kv_cache_config: "KVCacheConfig",
     spec: "UCMKVCacheSpec",
     topology: "ParallelTopology",
     *,
     device_type: str,
 ) -> dict[int, tuple[int, ...]]:
-    """Read Ascend PCP Mamba State shard ranks for each (pcp_rank, tp_rank)."""
+    """Resolve Ascend PCP Mamba State shard ranks for each (pcp_rank, tp_rank).
+
+    In vllm-ascend 0.34.0+, non-replicated Mamba/GDN/KDA state groups shard
+    heads across TP x PCP with rank ``tp_rank * pcp_size + pcp_rank``
+    (see ``vllm_ascend.ops.head_parallel`` and ``glm5next.kda``).
+    """
     if (
         device_type != "npu"
         or topology.pcp_size <= 1
@@ -127,20 +134,14 @@ def resolve_state_shard_ranks(
     ):
         return {}
 
-    from vllm.model_executor.model_loader.utils import get_model_cls
     from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
 
-    model_cls = get_model_cls(vllm_config.model_config)
-    get_sharding = getattr(model_cls, "get_mamba_state_sharding", None)
-    if get_sharding is None:
-        return {}
-
-    declarations = tuple(
-        get_sharding(vllm_config.parallel_config, tp_rank, pcp_rank)
+    head_parallel_ranks = tuple(
+        tp_rank * topology.pcp_size + pcp_rank
         for pcp_rank in range(topology.pcp_size)
         for tp_rank in range(topology.tp_size)
     )
-    state_shard_ranks = {}
+    state_shard_ranks: dict[int, tuple[int, ...]] = {}
     for group in spec.groups:
         if not group.is_state_snapshot:
             continue
@@ -150,21 +151,13 @@ def resolve_state_shard_ranks(
             if isinstance(native_spec, UniformTypeKVCacheSpecs)
             else (native_spec,)
         )
-        mamba_types = {member.mamba_type for member in member_specs}
-        shardings = {
-            tuple(declaration.get(mamba_type) for declaration in declarations)
-            for mamba_type in mamba_types
+        replicated_flags = {
+            bool(getattr(member, "tp_replicated", False)) for member in member_specs
         }
-        if len(shardings) != 1:
+        if len(replicated_flags) != 1:
             raise ValueError(
                 f"Mamba cache group {group.group_id} has inconsistent state sharding"
             )
-        (shards,) = shardings
-        if all(shard is None for shard in shards):
-            continue
-        if any(shard is None for shard in shards):
-            raise ValueError(
-                f"Mamba cache group {group.group_id} has incomplete state sharding"
-            )
-        state_shard_ranks[group.group_id] = tuple(shard.shard_rank for shard in shards)
+        if not replicated_flags.pop():
+            state_shard_ranks[group.group_id] = head_parallel_ranks
     return state_shard_ranks

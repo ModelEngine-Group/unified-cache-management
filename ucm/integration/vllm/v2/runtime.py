@@ -19,7 +19,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 from ucm.logger import init_logger
 from ucm.utils import Config
 
-from .engine_compat import num_attn_modules, resolve_state_shard_ranks
+from .engine_compat import (
+    num_attn_modules,
+    resolve_state_shard_ranks,
+    shared_kv_cache_layers,
+)
 from .kv_cache_spec import (
     RestorePolicy,
     UCMKVCacheSpec,
@@ -211,6 +215,9 @@ def _compute_fingerprint(
             {
                 "method": speculative_config.method,
                 "num_speculative_tokens": speculative_config.num_speculative_tokens,
+                "draft_decode_context_parallel_size": getattr(
+                    speculative_config, "draft_decode_context_parallel_size", None
+                ),
             }
             if speculative_config is not None
             else None
@@ -221,6 +228,9 @@ def _compute_fingerprint(
             ),
             "enable_sparse_li_c8": bool(
                 additional_config.get("enable_sparse_li_c8", False)
+            ),
+            "enable_sparse_li_c4": bool(
+                additional_config.get("enable_sparse_li_c4", False)
             ),
             "indexer_kv_dtype": getattr(attention_config, "indexer_kv_dtype", None),
         },
@@ -269,6 +279,7 @@ class UCMRuntimeContext:
     spec: UCMKVCacheSpec
     fingerprint: str
     state_shard_ranks: dict[int, tuple[int, ...]] = field(default_factory=dict)
+    shared_kv_cache_layers: frozenset[str] = field(default_factory=frozenset)
 
     @property
     def load_async(self) -> bool:
@@ -338,7 +349,6 @@ class UCMRuntimeContext:
         )
         state_shard_ranks = (
             resolve_state_shard_ranks(
-                vllm_config,
                 kv_cache_config,
                 spec,
                 parallel_topology,
@@ -346,6 +356,11 @@ class UCMRuntimeContext:
             )
             if role == KVConnectorRole.WORKER
             else {}
+        )
+        shared_layers = (
+            shared_kv_cache_layers(vllm_config)
+            if role == KVConnectorRole.WORKER
+            else frozenset()
         )
         model_dtype = str(vllm_config.model_config.dtype).rsplit(".", 1)[-1]
         use_layerwise = bool(launch_config.get("use_layerwise", device_type != "cuda"))
@@ -388,4 +403,5 @@ class UCMRuntimeContext:
             spec=spec,
             fingerprint=fingerprint,
             state_shard_ranks=state_shard_ranks,
+            shared_kv_cache_layers=shared_layers,
         )

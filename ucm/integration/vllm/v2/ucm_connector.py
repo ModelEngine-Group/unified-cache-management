@@ -82,6 +82,9 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
     def on_new_request(self, request: Request) -> None:
         self.connector_scheduler.on_new_request(request)
 
+    def may_load_async(self, request: Request) -> bool:
+        return self.context.load_async and not request.skip_reading_external_kv
+
     def has_pending_push_work(self) -> bool:
         return (
             self.connector_scheduler is not None
@@ -115,6 +118,10 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
     def register_kv_caches(self, kv_caches):
         self.connector_worker.register_kv_caches(kv_caches)
 
+    def unregister_kv_caches(self) -> None:
+        if self.connector_worker is not None:
+            self.connector_worker.unregister_kv_caches()
+
     def bind_connector_metadata(self, connector_metadata):
         self.connector_worker.begin_step(connector_metadata)
         super().bind_connector_metadata(connector_metadata)
@@ -130,6 +137,10 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
     def wait_for_layer_load(self, layer_name):
         if self.has_connector_metadata():
             self.connector_worker.wait_for_layer_load(layer_name)
+
+    def finish_forward(self):
+        if self.has_connector_metadata():
+            self.connector_worker.finish_forward(self._get_connector_metadata())
 
     def save_kv_layer(self, layer_name, kv_layer, attn_metadata, **kwargs):
         if self.has_connector_metadata():
