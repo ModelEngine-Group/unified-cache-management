@@ -1,8 +1,8 @@
 # TEST.md
 
 Verification recipes for UCM changes. The decision table — which verification a given kind of
-change needs — is in [AGENTS.md](AGENTS.md). The pytest framework itself (fixtures, configuration,
-data collection) is documented in [test/README.md](test/README.md).
+change needs — is in [AGENTS.md](../AGENTS.md). The pytest framework itself (fixtures, configuration,
+data collection) is documented in [test/README.md](../test/README.md).
 
 ## What tests should cover
 

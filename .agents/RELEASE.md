@@ -3,7 +3,7 @@
 Release automation for UCM is registry-driven: the pipeline builds UCM Wheels and the Helm Chart
 from actual published runtime images and never reads vLLM, vLLM-Ascend or SGLang source branches
 to decide versions. The full reference is
-[.github/release/README.md](.github/release/README.md).
+[.github/release/README.md](../.github/release/README.md).
 
 ## Where release logic lives
 
@@ -40,7 +40,7 @@ one product must remain enabled.
 | `nightly/develop-YYYYMMDD[-N]`, `nightly/0.A.B-release-YYYYMMDD[-N]` | Nightly |
 
 The complete Wheel/Chart/image version mapping is in
-[.github/release/README.md](.github/release/README.md#tag-and-release-modes).
+[.github/release/README.md](../.github/release/README.md#tag-and-release-modes).
 
 ## Verifying a change to release code
 

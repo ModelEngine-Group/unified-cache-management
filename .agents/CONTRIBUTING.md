@@ -2,8 +2,8 @@
 
 Conventions for submitting and reviewing changes to UCM. The human workflow — fork, branch,
 implement, lint, open a PR, code review — is described in the
-[Contributing Guide](docs/docs-site/docs/en/developer-guide/contribute.md); this file records the
-conventions that guide does not. Agents start from [AGENTS.md](AGENTS.md); verification recipes
+[Contributing Guide](../docs/docs-site/docs/en/developer-guide/contribute.md); this file records the
+conventions that guide does not. Agents start from [AGENTS.md](../AGENTS.md); verification recipes
 are in [TEST.md](TEST.md).
 
 ## Commits and pull requests
@@ -119,9 +119,9 @@ explain and maintain every line of it, however it was produced.
 
 ## Related documents
 
-- [Architecture](docs/docs-site/docs/en/developer-guide/architecture.md)
-- [Request lifecycle](docs/docs-site/docs/en/developer-guide/request-lifecycle.md)
-- [Extending store](docs/docs-site/docs/en/developer-guide/extending-store.md)
-- [Add metrics](docs/docs-site/docs/en/developer-guide/add-metrics.md)
-- [Build from source](docs/docs-site/docs/en/developer-guide/build_from_source.md)
-- [Test README](test/README.md)
+- [Architecture](../docs/docs-site/docs/en/developer-guide/architecture.md)
+- [Request lifecycle](../docs/docs-site/docs/en/developer-guide/request-lifecycle.md)
+- [Extending store](../docs/docs-site/docs/en/developer-guide/extending-store.md)
+- [Add metrics](../docs/docs-site/docs/en/developer-guide/add-metrics.md)
+- [Build from source](../docs/docs-site/docs/en/developer-guide/build_from_source.md)
+- [Test README](../test/README.md)
