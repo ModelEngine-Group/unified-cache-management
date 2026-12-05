@@ -468,7 +468,7 @@ def test_prefetch_rejection_keeps_the_hit_and_allocation_owns_the_get():
         request_id="r",
         num_preemptions=0,
         all_token_ids=range(257),
-        skip_reading_prefix_cache=False,
+        skip_reading_external_kv=False,
     )
     scheduler.on_new_request(request)
 
@@ -503,7 +503,7 @@ def test_resume_does_not_wait_for_old_get_and_put_results():
         request_id="r",
         num_preemptions=1,
         all_token_ids=range(385),
-        skip_reading_prefix_cache=False,
+        skip_reading_external_kv=False,
     )
     state = RequestState(request, num_preemptions=0)
     scheduler._request_states = {"r": state}
@@ -539,7 +539,7 @@ def test_resume_does_not_wait_for_old_get_and_put_results():
     assert state.external_hit_tokens == 128 and state.needs_load
 
 
-def test_skip_reading_prefix_cache_does_not_prepare_prefetch():
+def test_skip_reading_external_kv_does_not_prepare_prefetch():
     from ucm.integration.vllm.v2.connector_scheduler import UCMConnectorScheduler
 
     scheduler = object.__new__(UCMConnectorScheduler)
@@ -552,7 +552,7 @@ def test_skip_reading_prefix_cache_does_not_prepare_prefetch():
         request_id="r",
         num_preemptions=0,
         all_token_ids=range(257),
-        skip_reading_prefix_cache=True,
+        skip_reading_external_kv=True,
     )
     scheduler.on_new_request(request)
 
@@ -900,6 +900,7 @@ def test_offload_runs_without_a_live_request_and_releases_its_pin(success):
         worker = object.__new__(UCMConnectorWorker)
         worker._parallel_rank = rank
         worker.use_layerwise = False
+        worker._layer_load_tasks = {}
         worker._prefetch_offload_tasks = {}
         worker._async_loads = {}
         worker._completion_metadata = UCMWorkerMetadata()
@@ -958,3 +959,201 @@ def test_wait_consumes_a_single_native_job(status, terminal):
     assert (2 not in client._tasks) is terminal
     assert (task.success is not None) is terminal
     assert task.prerequisite_handle == 42
+
+
+def test_defer_finalize_keeps_load_failure_guard_and_pending_put_work():
+    from ucm.integration.vllm.v2.connector_scheduler import (
+        JobOperation,
+        PendingJob,
+        UCMConnectorScheduler,
+    )
+    from ucm.integration.vllm.v2.connector_worker import (
+        JobResult,
+        UCMConnectorWorker,
+        UCMWorkerMetadata,
+    )
+    from ucm.integration.vllm.v2.protocol import RequestMetadata, UCMConnectorMetadata
+    from ucm.integration.vllm.v2.runtime import ParallelRank
+    from ucm.integration.vllm.v2.store_client import (
+        AddressedToken,
+        PreparedJob,
+        StoreIOError,
+        TransferTask,
+    )
+
+    rank = ParallelRank()
+    worker = object.__new__(UCMConnectorWorker)
+    worker._parallel_rank = rank
+    worker.use_layerwise = True
+    worker.spec = NS(state_groups=())
+    worker.layout = NS(layer_ids=(0, 1), layer_id_by_name={"layer.0": 0, "layer.1": 1})
+    worker._dump_submitted_layer_ids = set()
+    worker._failed_dump_jobs = set()
+    worker._layer_load_tasks = {}
+    worker._dump_tasks = []
+    worker._completion_metadata = UCMWorkerMetadata()
+    worker._invalid_vllm_block_ids = set()
+    worker._device = None
+    worker._store_worker = Mock()
+    worker._submit_dump = Mock()
+    worker._build_transfer_batches = Mock(return_value=(object(),))
+
+    get_job = PreparedJob(1, (b"k0",), AddressedToken((b"k0",), b"get"))
+    put_job = PreparedJob(3, (b"k1",), AddressedToken((b"k1",), b"put"))
+    load_plan = NS(
+        prepared_job=get_job,
+        group_ids=(0,),
+        vllm_block_ids_by_group=((7,),),
+        state_checkpoint_block_ids_by_group=(),
+    )
+    dump_plan = NS(prepared_job=put_job)
+    request = RequestMetadata("r", load_plans=(load_plan,), dump_plans=(dump_plan,))
+    metadata = UCMConnectorMetadata(requests={"r": request})
+
+    draft_task = TransferTask(1, 2)
+
+    def fail_wait(task):
+        task.success = False
+        raise StoreIOError("draft load failed")
+
+    worker._store_worker.wait.side_effect = fail_wait
+
+    # Step 1: target forward finishes, then finish_forward drains draft load
+    # before post_forward(defer_finalize=True) drains worker metadata.
+    worker.begin_step(metadata)
+    worker._layer_load_tasks[1] = [(request, draft_task)]
+    worker.finish_forward(metadata)
+    step1_meta = worker.build_connector_worker_meta()
+    assert step1_meta.failed_load_request_ids == {"r"}
+    assert step1_meta.job_results == {JobResult(1, rank, False)}
+    assert worker.get_block_ids_with_load_errors() == {7}
+
+    # finalize_step runs wait_for_save after post_forward cleared _completion_metadata.
+    # It must still skip dumping dirty KV and buffer PUT failure for the next step.
+    worker.wait_for_save(metadata)
+    worker._submit_dump.assert_not_called()
+    step2_meta = worker.build_connector_worker_meta()
+    assert step2_meta.failed_load_request_ids == set()
+    assert step2_meta.job_results == {JobResult(3, rank, False)}
+
+    scheduler = object.__new__(UCMConnectorScheduler)
+    scheduler._needs_offload_drain = False
+    scheduler._request_states = {}
+    scheduler._pending_jobs = {3: PendingJob("r", JobOperation.PUT, put_job)}
+    assert scheduler.has_pending_push_work()
+    scheduler._pending_jobs.clear()
+    assert not scheduler.has_pending_push_work()
+
+
+def test_unregister_kv_caches_drains_inflight_device_tasks():
+    from ucm.integration.vllm.v2.connector_worker import AsyncLoad, UCMConnectorWorker
+    from ucm.integration.vllm.v2.store_client import StoreIOError, TransferTask
+
+    worker = object.__new__(UCMConnectorWorker)
+    worker._device = None
+    worker._layer_load_tasks = {}
+    worker._dump_tasks = []
+    ok_task = TransferTask(1, None)
+    failed_task = TransferTask(3, None)
+    worker._async_loads = {"r": AsyncLoad(NS(), tasks=[ok_task, failed_task])}
+    worker._store_worker = Mock()
+
+    def wait(task):
+        if task is failed_task:
+            task.success = False
+            raise StoreIOError("io failed")
+        task.success = True
+
+    worker._store_worker.wait.side_effect = wait
+    worker.unregister_kv_caches()
+    assert worker._store_worker.wait.call_args_list == [call(ok_task), call(failed_task)]
+    assert ok_task.success is True and failed_task.success is False
+
+
+def test_may_load_async_respects_load_mode_and_skip_flag():
+    from ucm.integration.vllm.v2.ucm_connector import UCMConnector
+
+    connector = object.__new__(UCMConnector)
+    connector.context = NS(load_async=True)
+    assert connector.may_load_async(NS(skip_reading_external_kv=False)) is True
+    assert connector.may_load_async(NS(skip_reading_external_kv=True)) is False
+    connector.context = NS(load_async=False)
+    assert connector.may_load_async(NS(skip_reading_external_kv=False)) is False
+
+
+def test_ascend_pcp_mamba_sharding_and_shared_layer_filtering():
+    from ucm.integration.vllm.v2.engine_compat import (
+        resolve_state_shard_ranks,
+        shared_kv_cache_layers,
+    )
+    from ucm.integration.vllm.v2.kv_cache_spec import (
+        KVCacheSpecKind,
+        UCMKVCacheGroupSpec,
+        UCMKVCacheSpec,
+        parse_layer_specs,
+    )
+    from ucm.integration.vllm.v2.runtime import ParallelTopology
+
+    spec = UCMKVCacheSpec(
+        groups=(
+            UCMKVCacheGroupSpec(0, 128, frozenset({KVCacheSpecKind.MAMBA})),
+            UCMKVCacheGroupSpec(1, 128, frozenset({KVCacheSpecKind.MAMBA})),
+        ),
+        chunk_size=128,
+        device_type="npu",
+    )
+    kv_cache_config = NS(
+        kv_cache_groups=(
+            NS(kv_cache_spec=NS(tp_replicated=False)),
+            NS(kv_cache_spec=NS(tp_replicated=True)),
+        )
+    )
+    shard_ranks = resolve_state_shard_ranks(
+        kv_cache_config,
+        spec,
+        ParallelTopology(tp_size=2, pcp_size=2),
+        device_type="npu",
+    )
+    assert shard_ranks == {0: (0, 2, 1, 3)}
+
+    vllm_config = NS(
+        compilation_config=NS(
+            static_forward_context={
+                "model.layers.0.self_attn.attn": NS(kv_sharing_target_layer_name=None),
+                "model.layers.1.self_attn.attn": NS(
+                    kv_sharing_target_layer_name="model.layers.0.self_attn.attn"
+                ),
+            }
+        )
+    )
+    shared = shared_kv_cache_layers(vllm_config)
+    assert shared == frozenset({"model.layers.1.self_attn.attn"})
+
+    fa_spec = UCMKVCacheSpec(
+        groups=(
+            UCMKVCacheGroupSpec(0, 16, frozenset({KVCacheSpecKind.FULL_ATTENTION})),
+        ),
+        chunk_size=16,
+        device_type="cpu",
+    )
+    native_fa_spec = NS(num_states=8, block_size=16, tokens_per_state=2)
+    fa_config = NS(
+        num_blocks=4,
+        kv_cache_tensors=(),
+        kv_cache_groups=(
+            NS(
+                layer_names=[
+                    "model.layers.0.self_attn.attn",
+                    "model.layers.1.self_attn.attn",
+                ],
+                kv_cache_spec=native_fa_spec,
+            ),
+        ),
+    )
+    parsed = parse_layer_specs(
+        fa_spec, fa_config, num_hidden_layers=2, shared_layer_names=shared
+    )
+    assert [layer.layer_name for layer in parsed[0]] == [
+        "model.layers.0.self_attn.attn"
+    ]
+    assert parsed[0][0].storage_block_size == 8

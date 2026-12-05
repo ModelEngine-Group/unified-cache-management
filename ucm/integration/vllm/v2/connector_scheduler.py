@@ -159,7 +159,7 @@ class UCMConnectorScheduler:
             )
             request_state.num_preemptions = request.num_preemptions
         request_state.hbm_hit_tokens = num_computed_tokens
-        if request.skip_reading_prefix_cache:
+        if request.skip_reading_external_kv:
             return 0, False
         hit_tokens, prefetch_keys = self._lookup_hit_tokens(
             request_id,
@@ -462,13 +462,9 @@ class UCMConnectorScheduler:
     def has_pending_push_work(self) -> bool:
         return bool(
             self._needs_offload_drain
+            or self._pending_jobs
             or any(
                 state.async_load is not None for state in self._request_states.values()
-            )
-            or any(
-                job.operation in (JobOperation.PREFETCH, JobOperation.OFFLOAD)
-                or (self.context.load_async and job.operation is JobOperation.GET)
-                for job in self._pending_jobs.values()
             )
         )
 
