@@ -9,7 +9,6 @@
  */
 
 #include <stdint.h>
-
 #include "nids_kv_abi.h"
 
 #ifdef __cplusplus

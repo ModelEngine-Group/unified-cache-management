@@ -22,8 +22,8 @@
  * SOFTWARE.
  * */
 #include "nids_library.h"
-#include <dlfcn.h>
 #include <cstdlib>
+#include <dlfcn.h>
 #include <string>
 #include <utility>
 #include <vector>
@@ -126,7 +126,7 @@ Status MakeEntryStatus(const NidsApi& api, std::uint8_t status)
     auto code = MapEntryStatus(status);
     if (code == StatusCode::OK) { return Status::OK(); }
     return Status::Error(code, std::string("nids entry status=") + std::to_string(status) + " (" +
-                                  EntryStatusName(status) + ")");
+                                   EntryStatusName(status) + ")");
 }
 
 NidsContext& NidsContext::Instance()
@@ -185,8 +185,8 @@ Status NidsContext::EnsureLoaded(const std::string& libraryPath, std::string& er
     }
     if (handle_ == nullptr) {
         return Status::Error(StatusCode::NOT_FOUND, "failed to load NIDS library, tried [" +
-                                                       JoinCandidates(candidates) + "], last error: " +
-                                                       error);
+                                                        JoinCandidates(candidates) +
+                                                        "], last error: " + error);
     }
 
     std::string missing;
@@ -251,9 +251,9 @@ Status NidsContext::Acquire(const std::string& libraryPath, const NidsKvInitConf
     // between runs of a long-lived process.
     const auto version = api_.abiVersion();
     if (version != NID_KV_ABI_VERSION) {
-        return Status::Error(StatusCode::UNSUPPORTED,
-                             loadedPath_ + " reports ABI version " + std::to_string(version) +
-                                 ", expected " + std::to_string(NID_KV_ABI_VERSION));
+        return Status::Error(StatusCode::UNSUPPORTED, loadedPath_ + " reports ABI version " +
+                                                          std::to_string(version) + ", expected " +
+                                                          std::to_string(NID_KV_ABI_VERSION));
     }
 
     if (refCount_ > 0) {

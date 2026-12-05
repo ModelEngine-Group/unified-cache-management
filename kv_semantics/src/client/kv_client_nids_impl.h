@@ -122,6 +122,23 @@ private:
         std::uint32_t tokenId{0};
     };
 
+    // Releases one activeWaiter slot when a Wait call returns, waking Shutdown.
+    class WaiterScope {
+    public:
+        WaiterScope(std::mutex& mutex, std::condition_variable& cv, std::size_t& count)
+            : mutex_(mutex), cv_(cv), count_(count)
+        {
+        }
+        ~WaiterScope();
+        WaiterScope(const WaiterScope&) = delete;
+        WaiterScope& operator=(const WaiterScope&) = delete;
+
+    private:
+        std::mutex& mutex_;
+        std::condition_variable& cv_;
+        std::size_t& count_;
+    };
+
     Status SubmitKeys(OpType opType, const std::vector<CacheKey>& keys, TaskId& taskId,
                       const IoOptions& options);
     Status SubmitEntries(OpType opType, const std::vector<KVBuffer>& entries, TaskId& taskId,
@@ -165,6 +182,13 @@ private:
 
     mutable std::mutex tasksMu_;
     std::unordered_map<TaskId, TaskPtr> tasks_;
+
+    // waitersMu_ counts Wait callers so Shutdown never destroys the process-wide
+    // library context underneath an in-flight nids_kv_wait.
+    std::mutex waitersMu_;
+    std::condition_variable waitersCv_;
+    std::size_t activeWaiters_{0};
+    bool acceptingWaiters_{false};
 
     mutable std::mutex regionMu_;
     std::unordered_map<MRHandle, Region> regions_;

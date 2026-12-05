@@ -213,9 +213,9 @@ Status KvClientConfig::LoadFromFile(const std::string& configPath, KvClientConfi
             }
         } else if (key == "client.backend" || key == "client.backend_type") {
             if (!ParseClientBackend(value, config.backend)) {
-                return Status::Error(StatusCode::INVALID_ARGUMENT,
-                                     "invalid client.backend='" + value +
-                                         "', expected asu or nids");
+                return Status::Error(
+                    StatusCode::INVALID_ARGUMENT,
+                    "invalid client.backend='" + value + "', expected asu or nids");
             }
         } else if (key == "inference.engine") {
             if (value == "vllm_ascend") {

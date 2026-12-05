@@ -6,7 +6,7 @@
  * preprocessor syntax and failed to compile; dlopen consumers only need the
  * empty expansion below. */
 #if defined(RDMA_SHARED_BUILD)
-    #define RDMA_API __attribute__((visibility("default")))
+#define RDMA_API __attribute__((visibility("default")))
 #else
     #define RDMA_API
 #endif

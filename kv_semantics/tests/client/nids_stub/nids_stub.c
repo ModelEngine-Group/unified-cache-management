@@ -22,7 +22,6 @@
  * SOFTWARE.
  * */
 #include "nids_stub.h"
-
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -92,9 +91,7 @@ static int find_task(uint64_t task_id)
 {
     uint32_t index;
     for (index = 0; index < STUB_MAX_TASKS; ++index) {
-        if (g_tasks[index].used != 0 && g_tasks[index].task_id == task_id) {
-            return (int)index;
-        }
+        if (g_tasks[index].used != 0 && g_tasks[index].task_id == task_id) { return (int)index; }
     }
     return -1;
 }
@@ -390,7 +387,9 @@ int32_t nids_kv_wait(uint64_t task_id, uint32_t wait_mode, uint8_t* out_entry_st
         return NIDS_KV_ERR_BUFFER_TOO_SMALL;
     }
     if (out_entry_status == NULL) { return NIDS_KV_ERR_INVALID_PARAM; }
-    for (position = 0; position < count; ++position) { out_entry_status[position] = g_entry_status; }
+    for (position = 0; position < count; ++position) {
+        out_entry_status[position] = g_entry_status;
+    }
     *out_entry_count = count;
     g_tasks[index].used = 0;
     return NIDS_KV_SUCCESS;

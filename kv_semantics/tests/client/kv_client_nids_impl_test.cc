@@ -21,15 +21,15 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  * SOFTWARE.
  * */
-#include <gtest/gtest.h>
 #include <cstdint>
+#include <gtest/gtest.h>
 #include <memory>
 #include <string>
 #include <utility>
 #include <vector>
+#include "key_resolver.h"
 #include "kv_client.h"
 #include "kv_types.h"
-#include "key_resolver.h"
 #include "nids_stub.h"
 
 #ifndef NIDS_STUB_PATH
@@ -65,24 +65,9 @@ KvClientConfig MakeConfig()
     return config;
 }
 
-// Shuts a client down even when an assertion fails early, so one test cannot
-// leave the process-wide NIDS context initialized for the next one.
-class ClientHolder {
-public:
-    explicit ClientHolder(std::unique_ptr<KvClient> client) : client_(std::move(client)) {}
-    ~ClientHolder()
-    {
-        if (client_ != nullptr) { (void)client_->Shutdown(); }
-    }
-    ClientHolder(const ClientHolder&) = delete;
-    ClientHolder& operator=(const ClientHolder&) = delete;
-
-    KvClient* operator->() const { return client_.get(); }
-    KvClient* get() const { return client_.get(); }
-
-private:
-    std::unique_ptr<KvClient> client_;
-};
+// Clients own a process-wide NIDS context, so every test must reach Shutdown:
+// unique_ptr already guarantees that because ~KvClientNidsImpl calls Shutdown.
+using ClientPtr = std::unique_ptr<KvClient>;
 
 KVBuffer MakeBuffer(MRHandle handle, std::uint64_t addr, std::uint64_t size,
                     std::uint32_t storageOffset, std::uint64_t keyValue)
@@ -113,7 +98,8 @@ protected:
     {
         nids_stub_reset();
         nids_stub_reset_regions();
-        client_.reset(new ClientHolder(CreateKvClientNids()));
+        client_ = CreateKvClientNids();
+        ASSERT_NE(client_, nullptr);
         const auto status = client_->Init(MakeConfig());
         ASSERT_TRUE(status.ok()) << status.message;
         registered_ = RegisterDefaultRegion();
@@ -132,21 +118,19 @@ protected:
         return registered.empty() ? RegisteredMemory{} : registered.front();
     }
 
-    ClientHolder& client() { return *client_; }
     MRHandle handle() const { return registered_.handle; }
 
-    // Submits one store and waits for it, asserting success.
+    // Submits one store and returns the wait result.
     Status StoreAndWait(const std::vector<KVBuffer>& entries, const IoOptions& options = {})
     {
         TaskId taskId = kInvalidTaskId;
         auto status = client_->StoreAsync(entries, taskId, options);
         if (!status.ok()) { return status; }
         TaskResult result;
-        status = client_->Wait(taskId, 1000, result);
-        return status;
+        return client_->Wait(taskId, 1000, result);
     }
 
-    std::unique_ptr<ClientHolder> client_;
+    ClientPtr client_;
     RegisteredMemory registered_;
 };
 
@@ -310,7 +294,8 @@ TEST_F(KvClientNidsTest, QueryReportsHitsPrefixAndValueSizes)
 
     auto config = MakeConfig();
     config.namespaceValueSizes["tenantA"] = 4096;
-    ClientHolder owned(CreateKvClientNids());
+    auto owned = CreateKvClientNids();
+    ASSERT_NE(owned, nullptr);
     const auto initStatus = owned->Init(config);
     ASSERT_TRUE(initStatus.ok()) << initStatus.message;
 
@@ -400,7 +385,8 @@ TEST_F(KvClientNidsTest, UnalignedBlockLengthIsRejected)
 
 TEST_F(KvClientNidsTest, SecondClientJoinsTheProcessContext)
 {
-    auto second = std::make_unique<ClientHolder>(CreateKvClientNids());
+    auto second = CreateKvClientNids();
+    ASSERT_NE(second, nullptr);
     const auto status = second->Init(MakeConfig());
     ASSERT_TRUE(status.ok()) << status.message;
     EXPECT_EQ(nids_stub_init_calls(), 1U);
@@ -415,12 +401,14 @@ TEST(KvClientNidsStandaloneTest, ConflictingConfigurationIsRejected)
 {
     nids_stub_reset();
     nids_stub_reset_regions();
-    ClientHolder first(CreateKvClientNids());
+    auto first = CreateKvClientNids();
+    ASSERT_NE(first, nullptr);
     ASSERT_TRUE(first->Init(MakeConfig()).ok());
 
     auto other = MakeConfig();
     other.attrs["nids.main_config_path"] = "/tmp/nids-other.conf";
-    ClientHolder second(CreateKvClientNids());
+    auto second = CreateKvClientNids();
+    ASSERT_NE(second, nullptr);
     const auto status = second->Init(other);
     EXPECT_EQ(status.code, StatusCode::INVALID_ARGUMENT);
     EXPECT_EQ(nids_stub_init_calls(), 1U);
@@ -431,7 +419,7 @@ TEST(KvClientNidsStandaloneTest, MissingMainConfigIsRejected)
     nids_stub_reset();
     auto config = MakeConfig();
     config.attrs.erase("nids.main_config_path");
-    ClientHolder client(CreateKvClientNids());
+    auto client = CreateKvClientNids();
     const auto status = client->Init(config);
     EXPECT_EQ(status.code, StatusCode::INVALID_ARGUMENT);
     EXPECT_EQ(nids_stub_init_calls(), 0U);
@@ -441,7 +429,7 @@ TEST(KvClientNidsStandaloneTest, InitFailurePropagatesLibraryError)
 {
     nids_stub_reset();
     nids_stub_set_init_error(NIDS_KV_ERR_INTERNAL);
-    ClientHolder client(CreateKvClientNids());
+    auto client = CreateKvClientNids();
     const auto status = client->Init(MakeConfig());
     EXPECT_EQ(status.code, StatusCode::INTERNAL_ERROR);
     EXPECT_EQ(nids_stub_init_calls(), 0U);
@@ -451,7 +439,7 @@ TEST(KvClientNidsStandaloneTest, AbiVersionMismatchIsRejected)
 {
     nids_stub_reset();
     nids_stub_set_abi_version(NID_KV_ABI_VERSION + 1);
-    ClientHolder client(CreateKvClientNids());
+    auto client = CreateKvClientNids();
     const auto status = client->Init(MakeConfig());
     EXPECT_EQ(status.code, StatusCode::UNSUPPORTED);
     nids_stub_set_abi_version(NID_KV_ABI_VERSION);
@@ -462,7 +450,7 @@ TEST(KvClientNidsStandaloneTest, DeviceIdOverrideReachesLibrary)
     nids_stub_reset();
     auto config = MakeConfig();
     config.attrs["nids.device_id"] = "3";
-    ClientHolder client(CreateKvClientNids());
+    auto client = CreateKvClientNids();
     ASSERT_TRUE(client->Init(config).ok());
     EXPECT_EQ(nids_stub_last_init_device_id(), 3);
 }
@@ -473,7 +461,7 @@ TEST(KvClientNidsStandaloneTest, BatchesAreChunkedByMaxBatchEntries)
     nids_stub_reset_regions();
     auto config = MakeConfig();
     config.attrs["nids.max_batch_entries"] = "2";
-    ClientHolder client(CreateKvClientNids());
+    auto client = CreateKvClientNids();
     ASSERT_TRUE(client->Init(config).ok());
 
     std::vector<MemoryRegion> regions{MakeRegion(kBaseAddr, kRegionBytes)};
@@ -507,7 +495,7 @@ TEST(KvClientNidsStandaloneTest, ConfigSelectsNidsBackend)
 {
     nids_stub_reset();
     nids_stub_reset_regions();
-    ClientHolder client(CreateKvClient(MakeConfig()));
+    auto client = CreateKvClient(MakeConfig());
     ASSERT_NE(client.get(), nullptr);
     const auto status = client->Init(MakeConfig());
     EXPECT_TRUE(status.ok()) << status.message;
@@ -518,7 +506,7 @@ TEST(KvClientNidsStandaloneTest, UnalignedRegionAddressIsRejected)
 {
     nids_stub_reset();
     nids_stub_reset_regions();
-    ClientHolder client(CreateKvClientNids());
+    auto client = CreateKvClientNids();
     ASSERT_TRUE(client->Init(MakeConfig()).ok());
     std::vector<MemoryRegion> regions{MakeRegion(kBaseAddr + 8, kBlockBytes)};
     std::vector<RegisteredMemory> registered;
