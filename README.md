@@ -52,6 +52,7 @@ Contributions to engine adapters, storage backends, cache mechanisms, tests, and
 - Start with the [Contributing Guide](https://ucm.readthedocs.io/en/latest/developer-guide/contribute/).
 - Add a backend with [Extending Store](https://ucm.readthedocs.io/en/latest/developer-guide/extending-store/).
 - Report bugs and propose features through [GitHub Issues](https://github.com/ModelEngine-Group/unified-cache-management/issues).
+- Agent- and review-related conventions: [AGENTS.md](./AGENTS.md), [CONTRIBUTING.md](./CONTRIBUTING.md), [TEST.md](./TEST.md), [RELEASE.md](./RELEASE.md).
 
 ## License
 
