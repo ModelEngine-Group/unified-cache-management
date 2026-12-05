@@ -66,7 +66,9 @@ def _one(paths: list[Path], context: str) -> Path:
     return paths[0]
 
 
-def _validate_wheel_result_contract(result: dict[str, Any], result_path: Path) -> None:
+def _validate_wheel_result_contract(
+    result: dict[str, Any], result_path: Path, host_libraries: set[str]
+) -> None:
     context = f"Wheel result {result_path}"
     if result.get("kind") != "ucm-wheel-result" or result.get("schema_version") != 5:
         raise ValueError(f"{context} must use ucm-wheel-result schema 5")
@@ -196,9 +198,7 @@ def _validate_wheel_result_contract(result: dict[str, Any], result_path: Path) -
     closure = wheel_audit.validate_external_library_closure(
         report_text,
         expected_patterns=excluded,
-        deferred_sonames=wheel_audit.deferred_policy_for_distribution(
-            str(result.get("distribution", ""))
-        ),
+        deferred_sonames=host_libraries,
     )
     if external_roots != closure["external_library_roots"]:
         raise ValueError(f"{context} external roots do not match auditwheel")
@@ -283,10 +283,12 @@ def build_release_state(
     wheel_files: dict[str, Path] = {}
     for result_path in sorted(wheels_root.rglob("wheel-result.json")):
         result = _mapping(_load_json(result_path), f"Wheel result {result_path}")
-        _validate_wheel_result_contract(result, result_path)
         task_id = str(result.get("task_id", ""))
         if task_id not in tasks or task_id in results:
             raise ValueError(f"Wheel result {task_id!r} is unknown or duplicated")
+        _validate_wheel_result_contract(
+            result, result_path, set(tasks[task_id]["host_libraries"])
+        )
         filename = str(result.get("filename", ""))
         wheel_path = result_path.parent / filename
         if not filename or not wheel_path.is_file():
@@ -295,6 +297,9 @@ def build_release_state(
             raise ValueError(f"Wheel result {task_id!r} digest does not match its file")
         task = tasks[task_id]
         expected = {
+            "required_runtime_libraries": wheel_audit.required_runtime_libraries(
+                task["backend"], result
+            ),
             "distribution": task["dist_name"],
             "version": task["wheel_version"],
             "python_abi": task["python_abi"],
@@ -772,10 +777,7 @@ def _product_title(runtime_repository: str) -> tuple[int, str]:
 
 
 def _capability_label(row: dict[str, Any]) -> str:
-    accelerators = sorted(row["accelerators"])
-    if len(accelerators) != 1:
-        raise ValueError("Wheel capability maps to conflicting accelerator runtimes")
-    accelerator = accelerators[0]
+    accelerator = row["accelerator_runtime"]
     name, separator, version = accelerator.partition("-")
     label = f"{name.upper()} {version}" if separator else accelerator
     backend = str(row["backend"])
@@ -868,7 +870,7 @@ def _render_product_tables(
     )
     for runtime_repository in product_order:
         product_families = families_by_product[runtime_repository]
-        rows: dict[tuple[str, str, str], dict[str, Any]] = {}
+        rows: dict[tuple[str, str, str, str], dict[str, Any]] = {}
         target_repositories: dict[str, set[str]] = {
             "ghcr": set(),
             "dockerhub": set(),
@@ -885,6 +887,7 @@ def _render_product_tables(
                     str(wheel["backend"]),
                     str(wheel["runtime_variant"]),
                     str(wheel["python_abi"]),
+                    str(family["runtime"]["accelerator_runtime"]),
                 )
                 for wheel in family_wheels
             }
@@ -898,13 +901,12 @@ def _render_product_tables(
                 {
                     "backend": key[0],
                     "python_abi": key[2],
-                    "accelerators": set(),
+                    "accelerator_runtime": key[3],
                     "families": [],
                     "wheels": {},
                 },
             )
             runtime = family["runtime"]
-            row["accelerators"].add(str(runtime["accelerator_runtime"]))
             row["families"].append(
                 {
                     "tag": str(runtime["tag"]),
@@ -1020,7 +1022,7 @@ def _render_product_tables(
                 "| --- | --- | --- | --- | --- |",
             ]
         )
-        for key in sorted(rows, key=lambda item: (item[1], item[2], item[0])):
+        for key in sorted(rows, key=lambda item: (item[1], item[2], item[3], item[0])):
             row = rows[key]
             available_arches = set(row["wheels"])
             upstream_runtime_tags = []

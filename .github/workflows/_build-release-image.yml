@@ -191,6 +191,7 @@ jobs:
             -e EXPECTED_WHEEL_GLIBC_FLOOR="${wheel_glibc_floor}" \
             -e EXPECTED_BACKEND_DISTRIBUTION="$(jq -r '.distribution' input/wheel/wheel-result.json)" \
             -e EXPECTED_UCM_VERSION="$(jq -r '.version' input/wheel/wheel-result.json)" \
+            -e REQUIRED_RUNTIME_LIBRARIES="$(jq -ce '.required_runtime_libraries | select(type == "array" and length > 0)' input/wheel/wheel-result.json)" \
             -e EXPECTED_EXTERNAL_LIBRARIES="$(jq -c '.external_libraries' input/wheel/wheel-result.json)" \
             -e EXPECTED_RUNTIME_REQUIREMENTS="${runtime_requirements}" \
             -e EXPECTED_UCM_CONFIG_SHA256="${config_sha256}" \

@@ -21,6 +21,13 @@ test -n "${wheel}"
 test "$(jq -r '.distribution' "${result}")" = "${BACKEND_DISTRIBUTION}"
 wheel="$(realpath "${wheel}")"
 wheel_name="$(basename "${wheel}")"
+wheel_sha256="$(jq -er '.sha256' "${result}")"
+read -r actual_sha256 _ < <(sha256sum "${wheel}")
+if [ "${actual_sha256}" != "${wheel_sha256}" ]; then
+  echo "Wheel digest mismatch for ${wheel_name}" >&2
+  exit 1
+fi
+echo "Validating ${wheel_name} sha256:${wheel_sha256} in ${RUNTIME_IMAGE}"
 external_libraries="$(jq -c '.external_libraries' "${result}")"
 deferred_external_libraries="$(jq -c '.deferred_external_libraries' "${result}")"
 runtime_requirements="$(jq -ce '.dependencies | select(type == "array")' "${result}")"
@@ -33,6 +40,7 @@ docker run --rm --platform "${RUNTIME_PLATFORM}" --entrypoint bash \
   -e PLATFORM="${PLATFORM_ARG}" \
   -e EXPECTED_UCM_VERSION="${ucm_version}" \
   -e EXPECTED_BACKEND_DISTRIBUTION="${BACKEND_DISTRIBUTION}" \
+  -e REQUIRED_RUNTIME_LIBRARIES="$(jq -ce '.required_runtime_libraries | select(type == "array" and length > 0)' "${result}")" \
   -e EXPECTED_EXTERNAL_LIBRARIES="${external_libraries}" \
   -e EXPECTED_RUNTIME_REQUIREMENTS="${runtime_requirements}" \
   -e EXPECTED_WHEEL_GLIBC_FLOOR="${wheel_glibc_floor}" \

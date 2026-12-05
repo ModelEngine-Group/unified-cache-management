@@ -205,15 +205,24 @@
             "ascend": {
               "type": "object",
               "additionalProperties": false,
-              "required": ["target_repository", "source_repositories", "manylinux", "required_commands", "required_files", "variant_required_files"],
+              "required": ["target_repository", "source_repositories", "baselines", "required_commands", "required_files", "variant_required_files"],
               "properties": {
                 "target_repository": {"$ref": "#/$defs/targetRepository"},
                 "source_repositories": {"$ref": "#/$defs/builderSourceRepositories"},
-                "manylinux": {"type": "string", "pattern": "^manylinux_[0-9]+_[0-9]+$"},
-                "manylinux_by_runtime": {
+                "baselines": {
                   "type": "object",
-                  "propertyNames": {"pattern": "^cann-[0-9]+\\.[0-9]+\\.[0-9]+$"},
-                  "additionalProperties": {"type": "string", "pattern": "^manylinux_[0-9]+_[0-9]+$"}
+                  "propertyNames": {"pattern": "^cp[0-9]+$"},
+                  "additionalProperties": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["variants", "toolkit", "manylinux", "host_libraries"],
+                    "properties": {
+                      "variants": {"$ref": "#/$defs/uniqueStringList", "minItems": 1},
+                      "toolkit": {"type": "string", "pattern": "^cann-[0-9][0-9a-zA-Z.-]*$"},
+                      "manylinux": {"type": "string", "pattern": "^manylinux_[0-9]+_[0-9]+$"},
+                      "host_libraries": {"$ref": "#/$defs/uniqueStringList"}
+                    }
+                  }
                 },
                 "required_commands": {"$ref": "#/$defs/uniqueStringList", "minItems": 1},
                 "required_files": {"$ref": "#/$defs/uniqueStringList", "minItems": 1},

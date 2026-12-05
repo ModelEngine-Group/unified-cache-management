@@ -695,14 +695,7 @@ def resolve_upstreams(
         digest_loader=digest_loader,
     )
     builds_by_capability = {
-        (
-            str(build["backend"]),
-            str(build["accelerator_runtime"]),
-            str(build["soc_version"]),
-            str(build["python_abi"]),
-            str(build["cpu_arch"]),
-        ): build
-        for build in wheel_builds
+        runtime_contract.wheel_capability(build): build for build in wheel_builds
     }
     grouped: dict[str, list[dict[str, Any]]] = {}
     for probe in probes:
@@ -749,13 +742,7 @@ def resolve_upstreams(
         }
         wheel_ids: dict[str, str] = {}
         for item in group:
-            key = (
-                str(item["backend"]),
-                str(item["accelerator_runtime"]),
-                str(item["soc_version"]),
-                str(item["python_abi"]),
-                str(item["cpu_arch"]),
-            )
+            key = runtime_contract.wheel_capability(item)
             build = builds_by_capability.get(key)
             if build is None:
                 raise ValueError(f"{reference}: no Wheel build for {key}")

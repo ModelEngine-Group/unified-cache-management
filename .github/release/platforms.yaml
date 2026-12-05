@@ -19,9 +19,18 @@ builder_families:
     source_repositories:
       amd64: quay.io/ascend/manylinux
       arm64: quay.io/ascend/manylinux
-    manylinux: manylinux_2_34
-    manylinux_by_runtime:
-      cann-9.0.0: manylinux_2_28
+    # Target images share one compiler baseline per Python ABI.
+    baselines:
+      cp311:
+        variants: [a2, a3]
+        toolkit: cann-9.0.0
+        manylinux: manylinux_2_28
+        host_libraries: [libascend_hal.so]
+      cp312:
+        variants: [a2, a3, a5]
+        toolkit: cann-9.1.0
+        manylinux: manylinux_2_34
+        host_libraries: []
     required_commands: [gcc, g++, make, git, cmake, patchelf]
     required_files: [acl.h]
     variant_required_files:
