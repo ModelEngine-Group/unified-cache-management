@@ -74,6 +74,25 @@ KvClientConfig MakeConfig()
 // unique_ptr already guarantees that because ~KvClientNidsImpl calls Shutdown.
 using ClientPtr = std::unique_ptr<KvClient>;
 
+// Must stay ahead of every other NIDS test: the process-wide context keeps the first
+// successfully loaded library for its lifetime, so a "missing nids_kv_check" library
+// can only be observed before anything else loads the normal stub.
+TEST(KvClientNidsStandaloneTest, RequiresCheckSymbol)
+{
+    nids_stub_reset();
+    nids_stub_reset_regions();
+    auto client = CreateKvClientNids();
+    ASSERT_NE(client, nullptr);
+    auto config = MakeConfig();
+    // A library without the completion probe would make Check() lie forever, so the
+    // client refuses to initialize instead of degrading silently.
+    config.attrs["nids.library_path"] = NIDS_STUB_WITHOUT_CHECK_PATH;
+
+    const auto status = client->Init(config);
+    EXPECT_EQ(status.code, StatusCode::UNSUPPORTED);
+    EXPECT_NE(status.message.find("nids_kv_check"), std::string::npos);
+}
+
 KVBuffer MakeBuffer(MRHandle handle, std::uint64_t addr, std::uint64_t size,
                     std::uint32_t storageOffset, std::uint64_t keyValue)
 {
@@ -616,6 +635,27 @@ TEST_F(KvClientNidsTest, CountsAbandonedSubmissions)
     ASSERT_TRUE(client_->Wait(firstTask, 1000, result).ok());
 }
 
+TEST_F(KvClientNidsTest, ReapsAbandonedSubmittedTask)
+{
+    // Block put_batch inside the library, then let Wait time out while the submission
+    // call is in flight: that is the window where the ABI task belongs to nobody.
+    nids_stub_set_submit_gate(1);
+    const std::vector<KVBuffer> entries{MakeBuffer(handle(), kBaseAddr, kBlockBytes, 0, 13)};
+    TaskId taskId = kInvalidTaskId;
+    ASSERT_TRUE(client_->StoreAsync(entries, taskId).ok());
+    ASSERT_TRUE(WaitUntil([] { return nids_stub_submit_entered() >= 1; }));
+
+    TaskResult result;
+    ASSERT_EQ(client_->Wait(taskId, 20, result).code, StatusCode::TIMEOUT);
+
+    const auto waitsBefore = nids_stub_wait_calls();
+    nids_stub_set_submit_gate(0);
+    // The reaper consumes it right away instead of leaving it until nids_kv_destroy.
+    ASSERT_TRUE(WaitUntil([waitsBefore] { return nids_stub_wait_calls() > waitsBefore; }))
+        << "the abandoned ABI task was never reaped";
+    EXPECT_TRUE(WaitUntil([] { return nids_stub_pending_tasks() == 0; }));
+}
+
 TEST_F(KvClientNidsTest, SecondClientJoinsTheProcessContext)
 {
     auto second = CreateKvClientNids();
@@ -804,6 +844,22 @@ TEST(KvClientNidsStandaloneTest, UnalignedRegionAddressIsRejected)
     const auto status = client->RegisterRegions(regions, registered);
     EXPECT_EQ(status.code, StatusCode::INVALID_ARGUMENT);
     EXPECT_EQ(nids_stub_register_calls(), 0U);
+}
+
+TEST(KvClientNidsStandaloneTest, RejectsInvalidShutdownWaiterTimeout)
+{
+    nids_stub_reset();
+    nids_stub_reset_regions();
+    auto client = CreateKvClientNids();
+    ASSERT_NE(client, nullptr);
+    auto zeroConfig = MakeConfig();
+    zeroConfig.attrs["nids.shutdown_waiter_timeout_ms"] = "0";
+    EXPECT_EQ(client->Init(zeroConfig).code, StatusCode::INVALID_ARGUMENT);
+
+    auto validConfig = MakeConfig();
+    validConfig.attrs["nids.shutdown_waiter_timeout_ms"] = "250";
+    ASSERT_TRUE(client->Init(validConfig).ok());
+    EXPECT_TRUE(client->Shutdown().ok());
 }
 
 }  // namespace

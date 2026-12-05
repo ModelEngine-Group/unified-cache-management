@@ -67,6 +67,11 @@ static uint32_t g_check_calls;
 // Blocks nids_kv_exist until released, so tests can hold a control call in flight.
 static int32_t g_exist_gate;
 static uint32_t g_exist_entered;
+// Blocks put_batch/get_batch inside the library, so a Wait can time out while the
+// submission call is in flight (the window where a task would otherwise be orphaned).
+static volatile int32_t g_submit_gate;
+static uint32_t g_submit_entered;
+static uint32_t g_wait_calls;
 static uint32_t g_abi_version = NID_KV_ABI_VERSION;
 
 static uint32_t g_init_calls;
@@ -165,6 +170,9 @@ void nids_stub_reset(void)
     g_check_calls = 0;
     g_exist_gate = 0;
     g_exist_entered = 0;
+    g_submit_gate = 0;
+    g_submit_entered = 0;
+    g_wait_calls = 0;
     g_abi_version = NID_KV_ABI_VERSION;
     g_init_calls = 0;
     g_destroy_calls = 0;
@@ -197,6 +205,9 @@ void nids_stub_set_check_completed(uint8_t completed) { g_check_completed = comp
 void nids_stub_set_check_error(int32_t code) { g_check_error = code; }
 void nids_stub_set_exist_gate(int32_t gate) { g_exist_gate = gate; }
 uint32_t nids_stub_exist_entered(void) { return g_exist_entered; }
+void nids_stub_set_submit_gate(int32_t gate) { g_submit_gate = gate; }
+uint32_t nids_stub_submit_entered(void) { return g_submit_entered; }
+uint32_t nids_stub_wait_calls(void) { return g_wait_calls; }
 void nids_stub_set_abi_version(uint32_t version) { g_abi_version = version; }
 
 void nids_stub_set_exists_bitmap(const uint8_t* values, uint32_t count)
@@ -360,6 +371,11 @@ int32_t nids_kv_put_batch(uint64_t task_id, uint32_t kvnsid, const uint64_t* han
     status = record_call(0, task_id, kvnsid, handles, keys, mr_offsets, storage_offsets,
                          block_lengths, count);
     if (status != NIDS_KV_SUCCESS) { return status; }
+    ++g_submit_entered;
+    while (g_submit_gate != 0) {
+        const struct timespec pause = {0, 1000000L};
+        nanosleep(&pause, NULL);
+    }
     if (reserve_task(task_id, count) != 0) { return NIDS_KV_ERR_INTERNAL; }
     return NIDS_KV_SUCCESS;
 }
@@ -378,11 +394,17 @@ int32_t nids_kv_get_batch(uint64_t task_id, uint32_t kvnsid, const uint64_t* han
     status = record_call(1, task_id, kvnsid, handles, keys, mr_offsets, storage_offsets,
                          block_lengths, count);
     if (status != NIDS_KV_SUCCESS) { return status; }
+    ++g_submit_entered;
+    while (g_submit_gate != 0) {
+        const struct timespec pause = {0, 1000000L};
+        nanosleep(&pause, NULL);
+    }
     if (reserve_task(task_id, count) != 0) { return NIDS_KV_ERR_INTERNAL; }
     return NIDS_KV_SUCCESS;
 }
 
 /* Non-blocking, non-consuming probe. Unknown task ids count as completed. */
+#ifndef NIDS_STUB_WITHOUT_CHECK
 int32_t nids_kv_check(uint64_t task_id, uint8_t* out_completed)
 {
     if (out_completed == NULL) { return NIDS_KV_ERR_INVALID_PARAM; }
@@ -391,6 +413,7 @@ int32_t nids_kv_check(uint64_t task_id, uint8_t* out_completed)
     *out_completed = find_task(task_id) < 0 ? 1 : g_check_completed;
     return NIDS_KV_SUCCESS;
 }
+#endif /* NIDS_STUB_WITHOUT_CHECK */
 
 int32_t nids_kv_wait(uint64_t task_id, uint32_t wait_mode, uint8_t* out_entry_status,
                      uint32_t inout_capacity, uint32_t* out_entry_count)
@@ -400,6 +423,7 @@ int32_t nids_kv_wait(uint64_t task_id, uint32_t wait_mode, uint8_t* out_entry_st
     uint32_t count;
     (void)wait_mode;
     if (out_entry_count == NULL) { return NIDS_KV_ERR_INVALID_PARAM; }
+    ++g_wait_calls;
     index = find_task(task_id);
     if (index < 0) { return NIDS_KV_ERR_TASK_NOT_FOUND; }
     count = g_tasks[index].count;

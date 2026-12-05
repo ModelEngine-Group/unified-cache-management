@@ -54,6 +54,10 @@ void nids_stub_set_check_error(int32_t code);
 /* When gate != 0, nids_kv_exist blocks until it is cleared; entered counts calls. */
 void nids_stub_set_exist_gate(int32_t gate);
 uint32_t nids_stub_exist_entered(void);
+/* When gate != 0, put_batch/get_batch block inside the library after recording. */
+void nids_stub_set_submit_gate(int32_t gate);
+uint32_t nids_stub_submit_entered(void);
+uint32_t nids_stub_wait_calls(void);
 void nids_stub_set_abi_version(uint32_t version);
 void nids_stub_set_exists_bitmap(const uint8_t* values, uint32_t count);
 void nids_stub_set_deleted_bitmap(const uint8_t* values, uint32_t count);

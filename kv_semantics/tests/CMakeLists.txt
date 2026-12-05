@@ -16,6 +16,13 @@ if(BUILD_KV_CLIENT_NIDS)
         ${KV_NIDS_ABI_DIR}
         ${CMAKE_CURRENT_SOURCE_DIR}/client/nids_stub
     )
+    # Variant without nids_kv_check: the client requires that symbol, so Init must fail.
+    add_library(nids_abi_stub_without_check SHARED client/nids_stub/nids_stub.c)
+    target_include_directories(nids_abi_stub_without_check PRIVATE
+        ${KV_NIDS_ABI_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/client/nids_stub
+    )
+    target_compile_definitions(nids_abi_stub_without_check PRIVATE NIDS_STUB_WITHOUT_CHECK)
 else()
     list(FILTER KV_TEST_SOURCE_FILES EXCLUDE REGEX "kv_client_nids_impl_test\\.cc$")
 endif()
@@ -41,7 +48,10 @@ if(BUILD_KV_CLIENT_NIDS)
         ${CMAKE_CURRENT_SOURCE_DIR}/client/nids_stub
     )
     target_link_libraries(kv.test PRIVATE nids_abi_stub ${CMAKE_DL_LIBS})
-    target_compile_definitions(kv.test PRIVATE NIDS_STUB_PATH="$<TARGET_FILE:nids_abi_stub>")
+    target_compile_definitions(kv.test PRIVATE
+        NIDS_STUB_PATH="$<TARGET_FILE:nids_abi_stub>"
+        NIDS_STUB_WITHOUT_CHECK_PATH="$<TARGET_FILE:nids_abi_stub_without_check>"
+    )
 endif()
 
 gtest_discover_tests(kv.test)

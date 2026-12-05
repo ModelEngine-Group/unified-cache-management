@@ -42,10 +42,13 @@ constexpr const char* kRequestCanceled = "nids request canceled after a failure"
 // Default cap on IOs per request; the client never splits a request itself.
 constexpr std::size_t kDefaultMaxIoCount = 4096;
 // How long Shutdown waits for callers blocked inside nids_kv_wait to return.
-constexpr std::uint64_t kShutdownWaiterTimeoutMs = 5000;
+constexpr std::uint64_t kDefaultShutdownWaiterTimeoutMs = 5000;
 // Upper bound for the client-side submission wait; only guards against clock
 // overflow when a caller passes an absurd timeout.
 constexpr std::uint64_t kMaxSubmissionWaitMs = 60 * 60 * 1000;
+// Usable slots in the reap queue; abandoned tasks are rare, and an overflow only
+// defers the wait to nids_kv_destroy.
+constexpr std::size_t kReapQueueCapacity = 64;
 
 std::uint64_t KeyLow(const BinaryKey& key)
 {
@@ -127,6 +130,19 @@ Status KvClientNidsImpl::Init(const KvClientConfig& config)
         maxIoCount = static_cast<std::size_t>(parsed);
     }
 
+    std::uint64_t shutdownWaiterTimeoutMs = kDefaultShutdownWaiterTimeoutMs;
+    const auto shutdownWaiterAttr =
+        GetAttr(attrs, {"nids.shutdown_waiter_timeout_ms", "nids_shutdown_waiter_timeout_ms"});
+    if (!shutdownWaiterAttr.empty()) {
+        const auto parsed = ParseConfigUint64(shutdownWaiterAttr, 0);
+        if (parsed == 0) {
+            return Status::Error(StatusCode::INVALID_ARGUMENT,
+                                 "invalid nids.shutdown_waiter_timeout_ms='" + shutdownWaiterAttr +
+                                     "', expected a positive number of milliseconds");
+        }
+        shutdownWaiterTimeoutMs = parsed;
+    }
+
     std::uint32_t configuredNamespaceId = 0;
     const auto nsAttr = GetAttr(attrs, {"nids.kv_ns_id", "nids_kv_ns_id"});
     if (!nsAttr.empty()) {
@@ -156,15 +172,11 @@ Status KvClientNidsImpl::Init(const KvClientConfig& config)
     auto status = context.Acquire(libraryPath, initConfig, configKey);
     if (!status.ok()) { return status; }
     api_ = context.api();
-    if (api_.check == nullptr) {
-        KV_WARN(
-            "librdma exports no nids_kv_check; KvClient::Check reports completion only after Wait, "
-            "so poll-then-wait callers must fall back to Wait directly");
-    }
 
     keyResolver_ = CreateDefaultKeyResolver(config.keyResolution, configuredNamespaceId);
     configuredNamespaceId_ = configuredNamespaceId;
     maxIoCount_ = maxIoCount;
+    shutdownWaiterTimeoutMs_ = shutdownWaiterTimeoutMs;
 
     valueSizesByKvnsid_.clear();
     for (const auto& [namespaceName, bytes] : config.namespaceValueSizes) {
@@ -183,9 +195,12 @@ Status KvClientNidsImpl::Init(const KvClientConfig& config)
         std::max<std::size_t>(2, static_cast<std::size_t>(config.maxInflightTasks));
     taskQueue_.Setup(queueDepth + 1);
     controlQueue_.Setup(queueDepth + 1);
+    reapQueue_.Setup(kReapQueueCapacity + 1);
     stopWorker_.store(false, std::memory_order_release);
+    stopReaper_.store(false, std::memory_order_release);
     worker_ = std::thread(&KvClientNidsImpl::WorkerLoop, this);
     controlWorker_ = std::thread(&KvClientNidsImpl::ControlLoop, this);
+    reapWorker_ = std::thread(&KvClientNidsImpl::ReaperLoop, this);
     {
         std::lock_guard<std::mutex> lock{waitersMu_};
         acceptingWaiters_ = true;
@@ -220,6 +235,15 @@ Status KvClientNidsImpl::Shutdown()
     TaskPtr pending;
     while (taskQueue_.TryPop(pending)) {}
     while (controlQueue_.TryPop(pending)) {}
+
+    // Stop the reaper before the library context goes away; anything still queued is
+    // consumed by the loop's drain path.
+    {
+        std::lock_guard<std::mutex> lock{producerMu_};
+        stopReaper_.store(true, std::memory_order_release);
+    }
+    reapCv_.notify_all();
+    if (reapWorker_.joinable()) { reapWorker_.join(); }
     {
         // Tasks left in the table may still be waited on by a caller: complete them
         // instead of dropping the entry, otherwise that Wait would block forever.
@@ -251,13 +275,13 @@ Status KvClientNidsImpl::Shutdown()
         if (activeWaiters_ != 0) {
             const bool drained = waitersCv_.wait_for(
                 lock,
-                std::chrono::milliseconds{static_cast<std::int64_t>(kShutdownWaiterTimeoutMs)},
+                std::chrono::milliseconds{static_cast<std::int64_t>(shutdownWaiterTimeoutMs_)},
                 [this] { return activeWaiters_ == 0; });
             if (!drained) {
                 KV_ERROR(
                     "NIDS shutdown left the library context alive: {} caller(s) still inside "
                     "nids_kv_wait after {} ms",
-                    activeWaiters_, kShutdownWaiterTimeoutMs);
+                    activeWaiters_, shutdownWaiterTimeoutMs_);
                 lock.unlock();
                 std::lock_guard<std::mutex> regionLock{regionMu_};
                 regions_.clear();
@@ -506,6 +530,45 @@ void KvClientNidsImpl::ControlLoop()
     }
 }
 
+void KvClientNidsImpl::ReaperLoop()
+{
+    // Waiting an abandoned task returns its stripe to the library; doing it here keeps
+    // both submission threads clean. The loop drains leftovers after stop is set, so
+    // nothing queued is postponed to shutdown.
+    auto handler = [this](ReapRequest request) { Reap(request); };
+    reapQueue_.ConsumerLoop(stopReaper_, producerMu_, reapCv_, handler);
+    ReapRequest pending;
+    while (reapQueue_.TryPop(pending)) { Reap(pending); }
+}
+
+void KvClientNidsImpl::Reap(const ReapRequest& request)
+{
+    if (request.nidsTaskId == kInvalidTaskId || request.count == 0) { return; }
+    std::vector<std::uint8_t> statuses(request.count, 0);
+    std::uint32_t outCount = 0;
+    const auto code =
+        api_.wait(request.nidsTaskId, NID_KV_WAIT_BLOCK, statuses.data(), request.count, &outCount);
+    if (code != NIDS_KV_SUCCESS) {
+        KV_DEBUG("reaping abandoned nids task {} failed: {}", request.nidsTaskId,
+                 nids::NidsContext::Instance().ErrorString(code));
+    }
+}
+
+void KvClientNidsImpl::EnqueueReap(std::uint64_t nidsTaskId, std::uint32_t count)
+{
+    if (nidsTaskId == kInvalidTaskId || count == 0) { return; }
+    {
+        std::lock_guard<std::mutex> lock{producerMu_};
+        // Once the reaper is stopping, nids_kv_destroy reclaims whatever is left.
+        if (stopReaper_.load(std::memory_order_acquire)) { return; }
+        if (!reapQueue_.TryPush(ReapRequest{nidsTaskId, count})) {
+            KV_WARN("NIDS reap queue is full; nids task {} waits until shutdown", nidsTaskId);
+            return;
+        }
+    }
+    reapCv_.notify_one();
+}
+
 void KvClientNidsImpl::ProcessTask(const TaskPtr& task)
 {
     task->processingStartedAt = std::chrono::steady_clock::now();
@@ -708,7 +771,22 @@ void KvClientNidsImpl::ProcessEntryTask(const TaskPtr& task)
                     .count());
         }
         if (code == NIDS_KV_SUCCESS) {
-            task->nidsTaskId = nidsTaskId;
+            bool abandonedDuringSubmit = false;
+            {
+                std::lock_guard<std::mutex> lock{task->mutex};
+                // Wait publishes "abandoned" under the same mutex, so exactly one side
+                // owns the ABI task: if it gave up while the call was in flight, the
+                // reaper consumes it now instead of leaving it until shutdown.
+                if (task->abandoned) {
+                    abandonedDuringSubmit = true;
+                } else {
+                    task->nidsTaskId = nidsTaskId;
+                }
+            }
+            if (abandonedDuringSubmit) {
+                EnqueueReap(nidsTaskId, count);
+                return;
+            }
         } else {
             failure =
                 Status::Error(nids::MapNidsError(code),
@@ -759,8 +837,6 @@ bool KvClientNidsImpl::Check(TaskId taskId)
     }
     // Still queued on the client worker: nothing has reached the library yet.
     if (!submitted || nidsTaskId == kInvalidTaskId) { return false; }
-    // Older libraries expose no probe, so completion only shows up through Wait.
-    if (api_.check == nullptr) { return false; }
 
     {
         // Probes touch the process-wide context too, so share the waiter count that
@@ -1131,7 +1207,9 @@ Status KvClientNidsImpl::RegisterRegions(const std::vector<MemoryRegion>& region
 
 Status KvClientNidsImpl::UnregisterRegions(const std::vector<MRHandle>& handles)
 {
-    if (!initialized_) { return NotInitialized(); }
+    // A shut-down client already released every region with nids_kv_destroy, so this
+    // is a no-op rather than an error: teardown paths call it unconditionally.
+    if (!initialized_) { return Status::OK(); }
     std::size_t retired = 0;
     {
         std::lock_guard<std::mutex> lock{regionMu_};

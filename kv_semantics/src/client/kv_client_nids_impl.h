@@ -122,6 +122,13 @@ private:
     };
     using TaskPtr = std::shared_ptr<Task>;
 
+    // An ABI task its caller no longer waits for; the reaper consumes it so the
+    // library slot is released promptly instead of at nids_kv_destroy.
+    struct ReapRequest {
+        std::uint64_t nidsTaskId{kInvalidTaskId};
+        std::uint32_t count{0};
+    };
+
     struct Region {
         std::uint64_t baseAddr{0};
         std::uint64_t size{0};
@@ -160,6 +167,11 @@ private:
     void WorkerLoop();
     // Runs the synchronous exist/delete calls, keeping them off the submission path.
     void ControlLoop();
+    // Consumes ABI tasks whose caller gave up, so NIDS resources are freed promptly
+    // instead of lingering until nids_kv_destroy.
+    void ReaperLoop();
+    void Reap(const ReapRequest& request);
+    void EnqueueReap(std::uint64_t nidsTaskId, std::uint32_t count);
     // Returns whether the op is a synchronous control call (query/delete).
     static bool IsControlOp(OpType opType);
     void ProcessTask(const TaskPtr& task);
@@ -192,6 +204,8 @@ private:
     std::uint32_t configuredNamespaceId_{0};
     // Upper bound on IOs per request (nids.max_io_count, default 4096).
     std::size_t maxIoCount_{4096};
+    // How long Shutdown waits for callers stuck inside nids_kv_wait.
+    std::uint64_t shutdownWaiterTimeoutMs_{5000};
 
     // producerMu_ serializes submission with the shutdown boundary.
     std::mutex producerMu_;
@@ -204,6 +218,11 @@ private:
     std::condition_variable controlCv_;
     SpscRingQueue<TaskPtr> controlQueue_;
     std::thread controlWorker_;
+    // Abandoned-but-submitted ABI tasks are waited here, off both submission threads.
+    std::condition_variable reapCv_;
+    SpscRingQueue<ReapRequest> reapQueue_;
+    std::thread reapWorker_;
+    std::atomic_bool stopReaper_{true};
 
     mutable std::mutex tasksMu_;
     std::unordered_map<TaskId, TaskPtr> tasks_;
