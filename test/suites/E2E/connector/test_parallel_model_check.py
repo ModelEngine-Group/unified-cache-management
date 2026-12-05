@@ -115,13 +115,27 @@ class AscendPrefillCase:
     expected_reject: str | None = None
 
 
+@dataclass(frozen=True)
+class SpeculativeCase:
+    case_id: str
+    model_id: str
+    tp: int
+    ascend_spec: dict[str, bool | int | str]
+    cuda_spec: dict[str, bool | int | str]
+    ascend_draft_model: str | None = None
+    cuda_draft_model: str | None = None
+    ascend_extra_args: tuple[str, ...] = ()
+    cuda_extra_args: tuple[str, ...] = ()
+
+
 # vllm-ascend/docs/source/tutorials/models: Prefill in the KV Cache Pool
 # examples, and ordinary PD for Qwen3.8-27B. One DP replica; basic DCP1 profiles.
-# Keep TP/PCP on hybrid models because changing them changes the state per rank.
+# A3 GLM-5.3 scales PCP from 16 to 4 and Kimi-K3 scales TP (and draft TP) to 4
+# so every profile stays within 16 local processes while preserving PP stages.
 ASCEND_PREFILL_CASES = {
     "a3": (
         AscendPrefillCase(
-            "glm-5.3", 1, "mtp", 1, pp=2, pcp=16, pp_partition="41,37", kv_layout="HND",
+            "glm-5.3", 1, "mtp", 1, pp=2, pcp=4, pp_partition="41,37", kv_layout="HND",
             flags=("--quantization", "ascend", "--kv-cache-dtype", "int8",
                    "--indexer-kv-dtype", "int8"),
             spec_options={"enforce_eager": True}, layerwise=True,
@@ -148,9 +162,9 @@ ASCEND_PREFILL_CASES = {
             flags=("--quantization", "ascend", "--block-size", "128"), layerwise=True,
         ),
         AscendPrefillCase(
-            "kimi-k3", 16, "dspark", 7, pp=4, pp_partition="25,25,24,19",
+            "kimi-k3", 4, "dspark", 7, pp=4, pp_partition="25,25,24,19",
             draft_model="kimi-k3-dspark-mla",
-            spec_options={"draft_tensor_parallel_size": 16, "draft_sample_method": "greedy",
+            spec_options={"draft_tensor_parallel_size": 4, "draft_sample_method": "greedy",
                           "enforce_eager": True},
         ),
         AscendPrefillCase(
@@ -193,9 +207,9 @@ ASCEND_PREFILL_CASES = {
             spec_options={"enforce_eager": True},
         ),
         AscendPrefillCase(
-            "kimi-k3-950dt", 8, "dspark", 7, pp=4, pp_partition="24,24,24,21",
+            "kimi-k3-950dt", 4, "dspark", 7, pp=4, pp_partition="24,24,24,21",
             draft_model="kimi-k3-dspark-950dt",
-            spec_options={"draft_tensor_parallel_size": 8, "draft_sample_method": "greedy",
+            spec_options={"draft_tensor_parallel_size": 4, "draft_sample_method": "greedy",
                           "enforce_eager": True},
         ),
         AscendPrefillCase(
@@ -209,6 +223,187 @@ ASCEND_PREFILL_CASES = {
         ),
     ),
 }
+
+
+# Lightweight smoke speculative matrix (supports both Connector v1 and v2).
+# Ascend configs follow vllm-ascend/docs/source/tutorials/models/ (v0.34.0);
+# CUDA configs follow vllm/recipes/models/ (recipes.vllm.ai). Each platform keeps
+# its own speculative_config and KV-layout flags so neither leaks into the other.
+# Cases that require an external draft checkpoint skip cleanly if absent from
+# manifest.json.
+SPECULATIVE_CASES: tuple[SpeculativeCase, ...] = (
+    SpeculativeCase(
+        "glm53-tp2-mtp",
+        "glm-5.3",
+        2,
+        ascend_spec={
+            "method": "deepseek_mtp",
+            "num_speculative_tokens": 3,
+            "enforce_eager": True,
+        },
+        cuda_spec={
+            "method": "mtp",
+            "num_speculative_tokens": 5,
+        },
+        ascend_extra_args=("--block-size", "128"),
+        cuda_extra_args=("--block-size", "128", "--kv-cache-dtype", "fp8_e4m3"),
+    ),
+    SpeculativeCase(
+        "glm53-flash-tp4-mtp",
+        "glm-5.3-flash",
+        4,
+        ascend_spec={
+            "method": "deepseek_mtp",
+            "num_speculative_tokens": 3,
+            "enforce_eager": True,
+        },
+        cuda_spec={
+            "method": "mtp",
+            "num_speculative_tokens": 5,
+        },
+        ascend_extra_args=(
+            "--block-size",
+            "128",
+            "--mamba-cache-mode",
+            "align",
+            "--mamba-ssm-cache-dtype",
+            "bfloat16",
+        ),
+        cuda_extra_args=("--block-size", "128", "--kv-cache-dtype", "fp8"),
+    ),
+    SpeculativeCase(
+        "dsv4-flash-tp2-dspark",
+        "deepseek-v4-flash",
+        2,
+        ascend_spec={
+            "method": "dspark",
+            "num_speculative_tokens": 5,
+            "enforce_eager": True,
+        },
+        cuda_spec={
+            "method": "dspark",
+            "num_speculative_tokens": 7,
+            "draft_sample_method": "probabilistic",
+        },
+        cuda_extra_args=("--block-size", "256"),
+    ),
+    SpeculativeCase(
+        "dsv41-flash-tp2-dspark",
+        "deepseek-v4.1-flash",
+        2,
+        ascend_spec={
+            "method": "dspark",
+            "num_speculative_tokens": 5,
+            "enforce_eager": True,
+        },
+        cuda_spec={
+            "method": "dspark",
+            "num_speculative_tokens": 5,
+            "draft_sample_method": "probabilistic",
+            "rejection_sample_method": "block",
+            "enable_adaptive_verification": True,
+        },
+        ascend_extra_args=("--block-size", "128"),
+        cuda_extra_args=("--block-size", "128"),
+    ),
+    SpeculativeCase(
+        "qwen27b-tp2-mtp",
+        "qwen3.8-27b",
+        2,
+        ascend_spec={
+            "method": "qwen3_5_mtp",
+            "num_speculative_tokens": 3,
+        },
+        cuda_spec={
+            "method": "mtp",
+            "num_speculative_tokens": 3,
+        },
+        ascend_extra_args=("--block-size", "128"),
+        cuda_extra_args=("--block-size", "128"),
+    ),
+    SpeculativeCase(
+        "qwen-fn-tp2-mtp",
+        "qwen3.8-flash-next",
+        2,
+        ascend_spec={
+            "method": "qwen3_5_mtp",
+            "num_speculative_tokens": 3,
+            "enforce_eager": True,
+        },
+        cuda_spec={
+            "method": "mtp",
+            "num_speculative_tokens": 3,
+        },
+        ascend_extra_args=(
+            "--mamba-cache-mode",
+            "align",
+            "--mamba-ssm-cache-dtype",
+            "bfloat16",
+        ),
+        cuda_extra_args=("--block-size", "128"),
+    ),
+    SpeculativeCase(
+        "minimax-m3-tp2-eagle3",
+        "minimax-m3",
+        2,
+        ascend_spec={
+            "method": "eagle3",
+            "num_speculative_tokens": 3,
+        },
+        cuda_spec={
+            "method": "eagle3",
+            "num_speculative_tokens": 3,
+            "attention_backend": "FLASH_ATTN",
+        },
+        ascend_draft_model="minimax-m3-eagle3-gqa",
+        cuda_draft_model="minimax-m3-eagle3-gqa",
+        ascend_extra_args=("--block-size", "128"),
+        cuda_extra_args=("--block-size", "128"),
+    ),
+    SpeculativeCase(
+        "minimax-m31-flash-tp2-dspark",
+        "minimax-m3.1-flash",
+        2,
+        ascend_spec={
+            "method": "dspark",
+            "num_speculative_tokens": 7,
+            "enforce_eager": True,
+            "kv_cache_dtype": "bfloat16",
+        },
+        cuda_spec={
+            "method": "dspark",
+            "num_speculative_tokens": 7,
+            "kv_cache_dtype": "fp8",
+            "draft_sample_method": "probabilistic",
+            "rejection_sample_method": "block",
+        },
+        ascend_extra_args=("--block-size", "128"),
+        cuda_extra_args=("--block-size", "128", "--disable-hybrid-kv-cache-manager"),
+    ),
+    SpeculativeCase(
+        "kimi-k3-tp4-dspark",
+        "kimi-k3",
+        4,
+        ascend_spec={
+            "method": "dspark",
+            "num_speculative_tokens": 7,
+            "draft_tensor_parallel_size": 4,
+            "draft_sample_method": "greedy",
+            "enforce_eager": True,
+        },
+        cuda_spec={
+            "method": "dspark",
+            "num_speculative_tokens": 8,
+            "draft_tensor_parallel_size": 4,
+            "draft_sample_method": "probabilistic",
+            "rejection_sample_method": "block",
+        },
+        ascend_draft_model="kimi-k3-dspark-mla",
+        cuda_draft_model="kimi-k3-dspark",
+        ascend_extra_args=("--block-size", "128"),
+        cuda_extra_args=("--block-size", "128"),
+    ),
+)
 
 
 # Parallel topologies for Connector v1 verification across UCMDirect/CP, FAWA
@@ -694,6 +889,59 @@ def test_parallel_roundtrip_matrix(
         )
     if connector == "v1" and case_id in V1_LOAD_DELAY_CASES:
         cmd.extend(["--load-delay-polls", str(V1_LOAD_DELAY_CASES[case_id])])
+    subprocess.run(cmd, check=True, env=offline_env())
+
+
+@pytest.mark.stage(2)
+@pytest.mark.feature("connector")
+@pytest.mark.parametrize(
+    "case",
+    SPECULATIVE_CASES,
+    ids=[case.case_id for case in SPECULATIVE_CASES],
+)
+def test_speculative_roundtrip_matrix(case: SpeculativeCase):
+    platform = selected_smoke_platform(dcp=1)
+    connector = selected_connector()
+    model_dir = resolve_local_model(platform, case.model_id)
+    speculative: dict[str, object] = dict(
+        case.ascend_spec if platform == "ascend" else case.cuda_spec
+    )
+    draft_model = (
+        case.ascend_draft_model if platform == "ascend" else case.cuda_draft_model
+    )
+    if draft_model is not None:
+        speculative["model"] = str(resolve_local_model(platform, draft_model))
+    extra_args = (
+        case.ascend_extra_args if platform == "ascend" else case.cuda_extra_args
+    )
+
+    cmd = [
+        sys.executable,
+        str(RUNNER),
+        "--connector",
+        connector,
+        *platform_flags(platform),
+        *_model_defaults(platform, case.model_id, model_dir),
+        "--model",
+        str(model_dir),
+        "--tp",
+        str(case.tp),
+        "--pp",
+        "1",
+        "--pcp",
+        "1",
+        "--dcp",
+        "1",
+        "--tokens",
+        os.environ.get("UCM_MODEL_CHECK_TOKENS", "4096"),
+        "--max-num-batched-tokens",
+        os.environ.get("UCM_MODEL_CHECK_BATCH_TOKENS", "2048"),
+        "--auto-align-chunks",
+        os.environ.get("UCM_MODEL_CHECK_AUTO_ALIGN_CHUNKS", "4"),
+        "--speculative-config",
+        json.dumps(speculative),
+        *extra_args,
+    ]
     subprocess.run(cmd, check=True, env=offline_env())
 
 
