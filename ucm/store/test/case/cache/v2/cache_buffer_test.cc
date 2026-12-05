@@ -157,7 +157,11 @@ TEST(Cache2BufferPartitionTest, RoundsLoadExclusiveSlotsUpForThreeRanks)
     config.blockSize = config.shardSize;
     config.bufferCapacity = config.shardSize * 3072;
     config.localRankSize = 3;
-    const std::vector<std::pair<size_t, size_t>> cases{{1024, 342}, {1023, 341}, {0, 0}};
+    const std::vector<std::pair<size_t, size_t>> cases{
+        {1024, 342},
+        {1023, 341},
+        {0,    0  }
+    };
     for (const auto& [requested, expected] : cases) {
         config.loadExclusiveBufferNumber = requested;
         Buffer buffer;
