@@ -27,6 +27,7 @@
 #include <exception>
 #include <limits>
 #include <utility>
+#include "kv_metrics/metrics.h"
 #include "logger.h"
 #include "parser_common.h"
 #include "status_utils.h"
@@ -364,6 +365,7 @@ Status KvClientNidsImpl::SubmitEntries(OpType opType, const std::vector<KVBuffer
 
     auto task = std::make_shared<Task>();
     task->opType = opType;
+    task->submittedAt = std::chrono::steady_clock::now();
     task->kvnsid = ResolveKvnsid(options);
     task->prerequisite = options.prerequisite;
     task->entries.reserve(entries.size());
@@ -380,6 +382,7 @@ Status KvClientNidsImpl::SubmitEntries(OpType opType, const std::vector<KVBuffer
     task->taskId = nids::NidsContext::Instance().NextTaskId();
 
     const auto status = Enqueue(task);
+    RecordSubmitMetrics(opType, entries.size(), status);
     if (!status.ok()) { return status; }
     taskId = task->taskId;
     return Status::OK();
@@ -395,6 +398,7 @@ Status KvClientNidsImpl::SubmitKeys(OpType opType, const std::vector<CacheKey>& 
 
     auto task = std::make_shared<Task>();
     task->opType = opType;
+    task->submittedAt = std::chrono::steady_clock::now();
     task->kvnsid = ResolveKvnsid(options);
     task->prerequisite = options.prerequisite;
     task->keys.reserve(keys.size());
@@ -408,6 +412,7 @@ Status KvClientNidsImpl::SubmitKeys(OpType opType, const std::vector<CacheKey>& 
     task->taskId = nids::NidsContext::Instance().NextTaskId();
 
     const auto status = Enqueue(task);
+    RecordSubmitMetrics(opType, keys.size(), status);
     if (!status.ok()) { return status; }
     taskId = task->taskId;
     return Status::OK();
@@ -436,11 +441,17 @@ Status KvClientNidsImpl::Enqueue(const TaskPtr& task)
             RemoveTask(task->taskId);
             return Status::Error(StatusCode::RESOURCE_BUSY, "nids client task queue is full");
         }
+        task->enqueuedAt = std::chrono::steady_clock::now();
         if (control) {
             controlCv_.notify_one();
         } else {
             workerCv_.notify_one();
         }
+    }
+    if (metrics::IsEnabled()) {
+        metrics::UpdateStats(
+            KV_METRIC("kv_client_task_enqueue_duration_seconds"),
+            std::chrono::duration<double>(task->enqueuedAt - task->submittedAt).count());
     }
     return Status::OK();
 }
@@ -497,6 +508,12 @@ void KvClientNidsImpl::ControlLoop()
 
 void KvClientNidsImpl::ProcessTask(const TaskPtr& task)
 {
+    task->processingStartedAt = std::chrono::steady_clock::now();
+    if (metrics::IsEnabled()) {
+        metrics::UpdateStats(
+            KV_METRIC("kv_client_task_queue_duration_seconds"),
+            std::chrono::duration<double>(task->processingStartedAt - task->enqueuedAt).count());
+    }
     // Wait gave up on this task: skip the prerequisite and the library call entirely.
     if (IsAbandoned(task)) { return; }
     const auto prerequisiteStatus = RunPrerequisite(task);
@@ -560,10 +577,22 @@ void KvClientNidsImpl::ProcessKeyTask(const TaskPtr& task)
 
         std::int32_t code = NIDS_KV_SUCCESS;
         std::uint32_t deletedCount = 0;
+        const auto sendStartedAt = std::chrono::steady_clock::now();
+        if (metrics::IsEnabled()) {
+            metrics::UpdateStats(
+                KV_METRIC("kv_client_task_process_duration_seconds"),
+                std::chrono::duration<double>(sendStartedAt - task->processingStartedAt).count());
+        }
         if (isQuery) {
             code = api_.exist(task->kvnsid, blockKeys.data(), count, flags.data());
         } else {
             code = api_.remove(task->kvnsid, blockKeys.data(), count, flags.data(), &deletedCount);
+        }
+        if (metrics::IsEnabled()) {
+            metrics::UpdateStats(
+                KV_METRIC("kv_client_task_send_duration_seconds"),
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - sendStartedAt)
+                    .count());
         }
         if (code != NIDS_KV_SUCCESS) {
             resultStatus =
@@ -659,6 +688,12 @@ void KvClientNidsImpl::ProcessEntryTask(const TaskPtr& task)
         if (IsAbandoned(task)) { return; }
 
         const auto nidsTaskId = nids::NidsContext::Instance().NextTaskId();
+        const auto sendStartedAt = std::chrono::steady_clock::now();
+        if (metrics::IsEnabled()) {
+            metrics::UpdateStats(
+                KV_METRIC("kv_client_task_process_duration_seconds"),
+                std::chrono::duration<double>(sendStartedAt - task->processingStartedAt).count());
+        }
         const auto code =
             task->opType == OpType::LOAD
                 ? api_.getBatch(nidsTaskId, task->kvnsid, handles.data(), blockKeys.data(),
@@ -666,6 +701,12 @@ void KvClientNidsImpl::ProcessEntryTask(const TaskPtr& task)
                 : api_.putBatch(nidsTaskId, task->kvnsid, handles.data(), blockKeys.data(),
                                 mrOffsets.data(), storageOffsets.data(), blockLengths.data(),
                                 count);
+        if (metrics::IsEnabled()) {
+            metrics::UpdateStats(
+                KV_METRIC("kv_client_task_send_duration_seconds"),
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - sendStartedAt)
+                    .count());
+        }
         if (code == NIDS_KV_SUCCESS) {
             task->nidsTaskId = nidsTaskId;
         } else {
@@ -743,13 +784,19 @@ bool KvClientNidsImpl::Check(TaskId taskId)
 Status KvClientNidsImpl::Wait(TaskId taskId, std::uint64_t timeoutMs, TaskResult& result)
 {
     auto task = FindTask(taskId);
-    if (!task) { return Status::Error(StatusCode::TASK_NOT_FOUND, "nids task not found"); }
+    if (!task) {
+        const auto status = Status::Error(StatusCode::TASK_NOT_FOUND, "nids task not found");
+        RecordWaitMetrics(status, result.status);
+        return status;
+    }
     {
         // Registering as a waiter before touching the ABI lets Shutdown wait for
         // callers that are (or are about to be) blocked inside nids_kv_wait.
         std::lock_guard<std::mutex> lock{waitersMu_};
         if (!acceptingWaiters_) {
-            return Status::Error(StatusCode::CANCELED, "nids client is shutting down");
+            const auto status = Status::Error(StatusCode::CANCELED, "nids client is shutting down");
+            RecordWaitMetrics(status, result.status);
+            return status;
         }
         ++activeWaiters_;
     }
@@ -757,8 +804,10 @@ Status KvClientNidsImpl::Wait(TaskId taskId, std::uint64_t timeoutMs, TaskResult
     {
         std::lock_guard<std::mutex> lock{task->mutex};
         if (task->claimed) {
-            return Status::Error(StatusCode::TASK_NOT_FOUND,
-                                 "nids task is already being waited on");
+            const auto status =
+                Status::Error(StatusCode::TASK_NOT_FOUND, "nids task is already being waited on");
+            RecordWaitMetrics(status, result.status);
+            return status;
         }
         task->claimed = true;
     }
@@ -774,6 +823,7 @@ Status KvClientNidsImpl::Wait(TaskId taskId, std::uint64_t timeoutMs, TaskResult
                           std::chrono::milliseconds{static_cast<std::int64_t>(waitMs)};
 
     bool completed = false;
+    bool submissionTimedOut = false;
     {
         std::unique_lock<std::mutex> lock{task->mutex};
         task->cv.wait_until(lock, deadline, [&task] { return task->submitted || task->completed; });
@@ -789,7 +839,12 @@ Status KvClientNidsImpl::Wait(TaskId taskId, std::uint64_t timeoutMs, TaskResult
             task->resultStatus = timeoutStatus;
             std::fill(task->entryStatus.begin(), task->entryStatus.end(), timeoutStatus);
             completed = true;
+            submissionTimedOut = true;
         }
+    }
+    if (submissionTimedOut && metrics::IsEnabled()) {
+        // Separate from wait_errors_total: this one means the IO never happened at all.
+        metrics::UpdateStats(KV_METRIC("kv_client_submission_timeout_total"), 1.0);
     }
 
     if (!completed) {
@@ -797,6 +852,7 @@ Status KvClientNidsImpl::Wait(TaskId taskId, std::uint64_t timeoutMs, TaskResult
         (void)WaitTask(task, resultStatus);
         std::lock_guard<std::mutex> lock{task->mutex};
         task->completed = true;
+        if (!submissionTimedOut) { RecordCompletionMetrics(task); }
     }
 
     // The IO wait itself is timed by the NIDS operator: it returns promptly and reports
@@ -805,6 +861,7 @@ Status KvClientNidsImpl::Wait(TaskId taskId, std::uint64_t timeoutMs, TaskResult
     // keeps the store's timeout fallback working on the operator's clock.
     const auto status = BuildResult(task, result);
     RemoveTask(taskId);
+    RecordWaitMetrics(status, result.status);
     return status;
 }
 
@@ -917,6 +974,66 @@ bool KvClientNidsImpl::IsAbandoned(const TaskPtr& task) const
     if (!task) { return false; }
     std::lock_guard<std::mutex> lock{task->mutex};
     return task->abandoned;
+}
+
+void KvClientNidsImpl::RecordSubmitMetrics(OpType opType, std::size_t entryCount,
+                                           const Status& status) const
+{
+    if (!metrics::IsEnabled()) { return; }
+    metrics::CachedMetric* requests = nullptr;
+    metrics::CachedMetric* entries = nullptr;
+    metrics::CachedMetric* errors = nullptr;
+    switch (opType) {
+        case OpType::QUERY:
+            requests = &KV_METRIC("kv_client_query_requests_total");
+            entries = &KV_METRIC("kv_client_query_entries_total");
+            errors = &KV_METRIC("kv_client_query_errors_total");
+            break;
+        case OpType::LOAD:
+            requests = &KV_METRIC("kv_client_load_requests_total");
+            entries = &KV_METRIC("kv_client_load_entries_total");
+            errors = &KV_METRIC("kv_client_load_errors_total");
+            break;
+        case OpType::STORE:
+            requests = &KV_METRIC("kv_client_store_requests_total");
+            entries = &KV_METRIC("kv_client_store_entries_total");
+            errors = &KV_METRIC("kv_client_store_errors_total");
+            break;
+        case OpType::DELETE:
+            requests = &KV_METRIC("kv_client_delete_requests_total");
+            entries = &KV_METRIC("kv_client_delete_entries_total");
+            errors = &KV_METRIC("kv_client_delete_errors_total");
+            break;
+        default: return;
+    }
+    metrics::MetricUpdate updates[] = {
+        {requests, 1.0                            },
+        {entries,  static_cast<double>(entryCount)},
+        {errors,   1.0                            },
+    };
+    metrics::UpdateStats(updates, status.ok() ? std::size(updates) - 1 : std::size(updates));
+}
+
+void KvClientNidsImpl::RecordWaitMetrics(const Status& status, const Status& resultStatus) const
+{
+    if (!metrics::IsEnabled()) { return; }
+    metrics::MetricUpdate updates[] = {
+        {&KV_METRIC("kv_client_wait_requests_total"), 1.0},
+        {&KV_METRIC("kv_client_wait_errors_total"),   1.0},
+    };
+    const bool success = status.ok() && resultStatus.ok();
+    metrics::UpdateStats(updates, success ? std::size(updates) - 1 : std::size(updates));
+}
+
+void KvClientNidsImpl::RecordCompletionMetrics(const TaskPtr& task) const
+{
+    if (!task || !metrics::IsEnabled()) { return; }
+    if (task->completionRecorded.exchange(true, std::memory_order_acq_rel)) { return; }
+    if (task->submittedAt == std::chrono::steady_clock::time_point{}) { return; }
+    metrics::UpdateStats(
+        KV_METRIC("kv_client_task_e2e_duration_seconds"),
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - task->submittedAt)
+            .count());
 }
 
 void KvClientNidsImpl::RemoveTask(TaskId taskId)

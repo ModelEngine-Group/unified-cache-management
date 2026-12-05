@@ -24,6 +24,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -108,6 +109,11 @@ private:
         // Set when Wait gave up on the submission phase; the worker then drops the
         // task before touching the library instead of submitting it for nobody.
         bool abandoned{false};
+        // Metrics timestamps: API entry, enqueue, worker pickup and completion.
+        std::chrono::steady_clock::time_point submittedAt{};
+        std::chrono::steady_clock::time_point enqueuedAt{};
+        std::chrono::steady_clock::time_point processingStartedAt{};
+        std::atomic_bool completionRecorded{false};
         // True when the task failed before any IO, so Wait returns the original
         // status instead of a synthesized PARTIAL_FAILED.
         bool directStatus{false};
@@ -168,6 +174,11 @@ private:
     void RemoveTask(TaskId taskId);
     // True once Wait abandoned the task during the submission phase.
     bool IsAbandoned(const TaskPtr& task) const;
+    // kv_client_* metrics: the same names the ASU backend publishes, so dashboards
+    // keep working when the backend is switched.
+    void RecordSubmitMetrics(OpType opType, std::size_t entryCount, const Status& status) const;
+    void RecordWaitMetrics(const Status& status, const Status& resultStatus) const;
+    void RecordCompletionMetrics(const TaskPtr& task) const;
     Status BuildResult(const TaskPtr& task, TaskResult& result) const;
     // Blocks on nids_kv_wait for the task's ABI task and writes entry statuses back.
     Status WaitTask(const TaskPtr& task, Status& resultStatus);

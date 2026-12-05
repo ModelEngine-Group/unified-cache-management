@@ -127,6 +127,19 @@ Per-entry 4-bit protocol status: `0→OK`, `1→ENTRY_RETRY_ADVISED`, `2→ENTRY
 (`ENTRY_KEY_EXIST` for hits, `ENTRY_KEY_NOT_EXIST` for misses) and a delete entry with
 `out_deleted=0` reports `ENTRY_DELETE_FAILED`.
 
+## Metrics
+
+The NIDS backend publishes the **same** `kv_client_*` metrics as the ASU backend, so switching
+`asu_backend` to `nids` needs no dashboard change: requests/entries/errors for the four operations,
+wait requests/errors, and the enqueue/queue/process/send/e2e latency histograms. Only two stage
+semantics differ: NIDS does not batch, so `task_send_duration_seconds` measures a single ABI call
+(`put_batch`/`get_batch`/`exist`/`delete`) and `task_process_duration_seconds` only covers the
+prerequisite plus argument assembly.
+
+One counter is NIDS-specific: `kv_client_submission_timeout_total`, the number of requests abandoned
+because the submission phase exceeded the `Wait` budget. Those requests never reached the library and
+therefore do not appear in the end-to-end histogram.
+
 ## Tests
 
 `tests/client/nids_stub/` implements the same ABI header in memory and can inject initialization

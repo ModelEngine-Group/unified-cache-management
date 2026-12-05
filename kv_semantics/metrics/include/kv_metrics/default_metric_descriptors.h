@@ -27,6 +27,7 @@ inline std::vector<MetricDescriptor> DefaultKvMetricDescriptors()
         {"kv_client_delete_errors_total", MetricType::COUNTER, "Total failed KV client delete submissions", {}},
         {"kv_client_wait_requests_total", MetricType::COUNTER, "Total KV client wait calls", {}},
         {"kv_client_wait_errors_total", MetricType::COUNTER, "Total failed KV client wait calls", {}},
+        {"kv_client_submission_timeout_total", MetricType::COUNTER, "Total KV client submissions abandoned because the submission phase timed out", {}},
         {"kv_transport_task_completion_timeouts_total", MetricType::COUNTER, "Total KV transport task completion timeouts", {}},
         {"kv_transport_task_io_timeouts_total", MetricType::COUNTER, "Total KV transport sub-batch IO timeouts", {}},
         {"kv_transport_task_connection_errors_total", MetricType::COUNTER, "Total KV transport connection errors", {}},

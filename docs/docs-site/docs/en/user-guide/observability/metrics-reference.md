@@ -268,7 +268,7 @@ For slow loads, inspect queuing, batch-get, backend waits and H2D. For slow save
 
 ### 1.6 ASU / KV metrics
 
-ASU forwards these 31 KV metrics (17 Counters and 14 Histograms) into the UCM collector. KV names below use the `kv:` prefix. Submission counts describe KV API calls and entries, not unique inference requests or successful asynchronous completions.
+ASU forwards these 32 KV metrics (18 Counters and 14 Histograms) into the UCM collector. KV names below use the `kv:` prefix. Submission counts describe KV API calls and entries, not unique inference requests or successful asynchronous completions.
 
 Load/Store metrics combine single and batch protocols: requests count API calls, entries count input entries (including failed submission attempts), and errors count submission failures only, excluding asynchronous execution failures. The former `kv_client_batch_*` series are removed; upgrade dashboards and collection configs together. Historical series are not migrated.
 
@@ -308,6 +308,7 @@ The adapter uses the existing UCM `UpdateStats()` API. Samples are silently skip
 | `kv:kv_client_delete_errors_total` | count | Total failed KV client delete submissions |
 | `kv:kv_client_wait_requests_total` | count | Total KV client wait calls |
 | `kv:kv_client_wait_errors_total` | count | Total failed KV client wait calls |
+| `kv:kv_client_submission_timeout_total` | count | Total KV client submissions abandoned because the submission phase timed out |
 | `kv:kv_transport_task_completion_timeouts_total` | count | Total KV transport task completion timeouts |
 | `kv:kv_transport_task_io_timeouts_total` | count | Total KV transport sub-batch IO timeouts |
 | `kv:kv_transport_task_connection_errors_total` | count | Total KV transport connection errors |

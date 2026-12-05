@@ -25,12 +25,15 @@
 #include <cstdint>
 #include <gtest/gtest.h>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 #include "key_resolver.h"
 #include "kv_client.h"
+#include "kv_metrics/metrics.h"
 #include "kv_types.h"
 #include "nids_stub.h"
 
@@ -93,6 +96,51 @@ MemoryRegion MakeRegion(std::uint64_t addr, std::uint64_t size)
     region.deviceId = 0;
     return region;
 }
+
+// Records every observation so tests can assert the NIDS backend keeps publishing the
+// same metric surface as the ASU one.
+class RecordingMetricsBackend final : public kv::metrics::KvMetricsBackend {
+public:
+    void UpdateStats(kv::metrics::CachedMetric& metric, double value) noexcept override
+    {
+        std::lock_guard<std::mutex> lock{mutex_};
+        values_[metric.Name()] += value;
+        ++observations_[metric.Name()];
+    }
+
+    void UpdateStats(const kv::metrics::MetricUpdate* updates, std::size_t count) noexcept override
+    {
+        for (std::size_t index = 0; index < count; ++index) {
+            if (updates[index].metric != nullptr) {
+                UpdateStats(*updates[index].metric, updates[index].value);
+            }
+        }
+    }
+
+    double Value(const std::string& name) const
+    {
+        std::lock_guard<std::mutex> lock{mutex_};
+        const auto iter = values_.find(name);
+        return iter == values_.end() ? 0.0 : iter->second;
+    }
+
+    std::size_t Observations(const std::string& name) const
+    {
+        std::lock_guard<std::mutex> lock{mutex_};
+        const auto iter = observations_.find(name);
+        return iter == observations_.end() ? 0U : iter->second;
+    }
+
+private:
+    mutable std::mutex mutex_;
+    std::unordered_map<std::string, double> values_;
+    std::unordered_map<std::string, std::size_t> observations_;
+};
+
+// Restores the disabled metric state when the test leaves.
+struct MetricsCleanup {
+    ~MetricsCleanup() { kv::metrics::Shutdown(); }
+};
 
 class KvClientNidsTest : public ::testing::Test {
 protected:
@@ -513,6 +561,59 @@ TEST_F(KvClientNidsTest, ShutdownJoinsBothWorkers)
     ASSERT_TRUE(client_->Shutdown().ok());
     EXPECT_EQ(nids_stub_destroy_calls(), 1U);
     client_.reset();  // TearDown must not shut the client down twice
+}
+
+TEST_F(KvClientNidsTest, PublishesKvClientMetrics)
+{
+    auto backend = std::make_shared<RecordingMetricsBackend>();
+    ASSERT_TRUE(kv::metrics::InstallBackend(backend));
+    MetricsCleanup cleanup;
+
+    const std::vector<KVBuffer> entries{MakeBuffer(handle(), kBaseAddr, kBlockBytes, 0, 11)};
+    TaskId taskId = kInvalidTaskId;
+    ASSERT_TRUE(client_->StoreAsync(entries, taskId).ok());
+    TaskResult result;
+    ASSERT_TRUE(client_->Wait(taskId, 1000, result).ok());
+
+    // Counters mirror the ASU backend so existing dashboards keep working.
+    EXPECT_DOUBLE_EQ(backend->Value("kv_client_store_requests_total"), 1.0);
+    EXPECT_DOUBLE_EQ(backend->Value("kv_client_store_entries_total"), 1.0);
+    EXPECT_DOUBLE_EQ(backend->Value("kv_client_store_errors_total"), 0.0);
+    EXPECT_DOUBLE_EQ(backend->Value("kv_client_wait_requests_total"), 1.0);
+    EXPECT_DOUBLE_EQ(backend->Value("kv_client_wait_errors_total"), 0.0);
+    // One observation per stage: enqueue, queue, process, send and end to end.
+    EXPECT_EQ(backend->Observations("kv_client_task_enqueue_duration_seconds"), 1U);
+    EXPECT_EQ(backend->Observations("kv_client_task_queue_duration_seconds"), 1U);
+    EXPECT_EQ(backend->Observations("kv_client_task_process_duration_seconds"), 1U);
+    EXPECT_EQ(backend->Observations("kv_client_task_send_duration_seconds"), 1U);
+    EXPECT_EQ(backend->Observations("kv_client_task_e2e_duration_seconds"), 1U);
+}
+
+TEST_F(KvClientNidsTest, CountsAbandonedSubmissions)
+{
+    auto backend = std::make_shared<RecordingMetricsBackend>();
+    ASSERT_TRUE(kv::metrics::InstallBackend(backend));
+    MetricsCleanup cleanup;
+
+    // Occupy the control thread so the second query can never be submitted.
+    nids_stub_set_exist_gate(1);
+    const std::vector<CacheKey> firstKeys{CacheKey::FromBytes(MakeBinaryKey(1))};
+    TaskId firstTask = kInvalidTaskId;
+    ASSERT_TRUE(client_->QueryAsync(firstKeys, firstTask).ok());
+    ASSERT_TRUE(WaitUntil([] { return nids_stub_exist_entered() >= 1; }));
+
+    const std::vector<CacheKey> queuedKeys{CacheKey::FromBytes(MakeBinaryKey(2))};
+    TaskId queuedTask = kInvalidTaskId;
+    ASSERT_TRUE(client_->QueryAsync(queuedKeys, queuedTask).ok());
+    TaskResult result;
+    ASSERT_EQ(client_->Wait(queuedTask, 20, result).code, StatusCode::TIMEOUT);
+
+    EXPECT_DOUBLE_EQ(backend->Value("kv_client_submission_timeout_total"), 1.0);
+    // The IO never ran, so it must not pollute the end-to-end histogram.
+    EXPECT_EQ(backend->Observations("kv_client_task_e2e_duration_seconds"), 0U);
+
+    nids_stub_set_exist_gate(0);
+    ASSERT_TRUE(client_->Wait(firstTask, 1000, result).ok());
 }
 
 TEST_F(KvClientNidsTest, SecondClientJoinsTheProcessContext)

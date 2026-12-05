@@ -46,6 +46,7 @@ _COUNTER_METRICS = [
     ("kv_client_delete_errors_total", "Total failed KV client delete submissions", {"prometheus_name": "kv:kv_client_delete_errors_total"}),
     ("kv_client_wait_requests_total", "Total KV client wait calls", {"prometheus_name": "kv:kv_client_wait_requests_total"}),
     ("kv_client_wait_errors_total", "Total failed KV client wait calls", {"prometheus_name": "kv:kv_client_wait_errors_total"}),
+    ("kv_client_submission_timeout_total", "Total KV client submissions abandoned because the submission phase timed out", {"prometheus_name": "kv:kv_client_submission_timeout_total"}),
     ("kv_transport_task_completion_timeouts_total", "Total KV transport task completion timeouts", {"prometheus_name": "kv:kv_transport_task_completion_timeouts_total"}),
     ("kv_transport_task_io_timeouts_total", "Total KV transport sub-batch IO timeouts", {"prometheus_name": "kv:kv_transport_task_io_timeouts_total"}),
     ("kv_transport_task_connection_errors_total", "Total KV transport connection errors", {"prometheus_name": "kv:kv_transport_task_connection_errors_total"}),

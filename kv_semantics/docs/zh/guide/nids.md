@@ -111,6 +111,17 @@ UCM `AsuStore` 侧的对应键：`asu_backend: nids`、`asu_nids_main_config_pat
 命中 `ENTRY_KEY_EXIST`、未命中 `ENTRY_KEY_NOT_EXIST`；删除操作 `out_deleted=0` 的条目返回
 `ENTRY_DELETE_FAILED`。
 
+## 指标
+
+NIDS 后端发布与 ASU 后端**同名**的 `kv_client_*` 指标，因此把 `asu_backend` 切到 `nids` 时看板无需
+改动：四种操作的 requests/entries/errors、wait 的 requests/errors，以及 enqueue/queue/process/send/
+e2e 五个时延直方图。差异只有一处语义：NIDS 不分批，`task_send_duration_seconds` 衡量的是一次 ABI
+调用（`put_batch`/`get_batch`/`exist`/`delete`）的耗时，`task_process_duration_seconds` 只覆盖
+prerequisite 与参数装配。
+
+此外有一个 NIDS 专属计数器 `kv_client_submission_timeout_total`：提交阶段超过 `Wait` 预算而被放弃的
+请求数——这类请求**从未进入库**，因此也不会出现在 e2e 直方图里。
+
 ## 测试
 
 `tests/client/nids_stub/` 提供了 `librdma.so` 的内存替身（同一个 ABI 头），支持注入初始化失败、

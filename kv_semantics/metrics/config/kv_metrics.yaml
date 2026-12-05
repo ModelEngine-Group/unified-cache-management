@@ -17,6 +17,7 @@ counter:
   - {name: "kv_client_delete_errors_total", documentation: "Total failed KV client delete submissions"}
   - {name: "kv_client_wait_requests_total", documentation: "Total KV client wait calls"}
   - {name: "kv_client_wait_errors_total", documentation: "Total failed KV client wait calls"}
+  - {name: "kv_client_submission_timeout_total", documentation: "Total KV client submissions abandoned because the submission phase timed out"}
   - {name: "kv_transport_task_completion_timeouts_total", documentation: "Total KV transport task completion timeouts"}
   - {name: "kv_transport_task_io_timeouts_total", documentation: "Total KV transport sub-batch IO timeouts"}
   - {name: "kv_transport_task_connection_errors_total", documentation: "Total KV transport connection errors"}
