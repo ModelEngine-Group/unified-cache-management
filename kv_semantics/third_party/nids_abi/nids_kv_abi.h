@@ -106,7 +106,7 @@ RDMA_API int32_t nids_kv_put_batch(uint64_t task_id, uint32_t kvnsid,
                                     const NidsKvBlockKey* keys,
                                     const uint64_t* mr_offsets,
                                     const uint64_t* storage_offsets,
-                                    const uint32_t* block_lengths,
+                                    const uint64_t* block_lengths,
                                     uint32_t count);
 
 RDMA_API int32_t nids_kv_get_batch(uint64_t task_id, uint32_t kvnsid,
@@ -114,7 +114,7 @@ RDMA_API int32_t nids_kv_get_batch(uint64_t task_id, uint32_t kvnsid,
                                     const NidsKvBlockKey* keys,
                                     const uint64_t* mr_offsets,
                                     const uint64_t* storage_offsets,
-                                    const uint32_t* block_lengths,
+                                    const uint64_t* block_lengths,
                                     uint32_t count);
 
 /* Blocking wait. wait_mode is NIDS_KV_WAIT_BLOCK or NIDS_KV_WAIT_NONBLOCK.
@@ -134,11 +134,11 @@ RDMA_API int32_t nids_kv_wait(uint64_t task_id, uint32_t wait_mode,
 RDMA_API int32_t nids_kv_check(uint64_t task_id, uint8_t* out_completed);
 
 RDMA_API int32_t nids_kv_exist(uint32_t kvnsid, const NidsKvBlockKey* keys,
-                                uint32_t count, uint8_t* out_exists);
+                                uint32_t count, uint64_t* out_exists);
 RDMA_API int32_t nids_kv_exist_prefix(uint32_t kvnsid, const NidsKvBlockKey* keys,
-                                uint32_t count, uint8_t* out_exists);
+                                uint32_t count, uint64_t* out_exists);
 RDMA_API int32_t nids_kv_delete(uint32_t kvnsid, const NidsKvBlockKey* keys,
-                                uint32_t count, uint8_t* out_deleted,
+                                uint32_t count, uint64_t* out_deleted,
                                 uint32_t* out_deleted_count);
 
 /* Returns the actual registered cache addresses, slot aligned with mr ids. */

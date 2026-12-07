@@ -29,7 +29,7 @@ typedef struct NidsStubCall {
     uint64_t keys_high[NIDS_STUB_MAX_ENTRIES];
     uint64_t mr_offsets[NIDS_STUB_MAX_ENTRIES];
     uint64_t storage_offsets[NIDS_STUB_MAX_ENTRIES];
-    uint32_t block_lengths[NIDS_STUB_MAX_ENTRIES];
+    uint64_t block_lengths[NIDS_STUB_MAX_ENTRIES];
 } NidsStubCall;
 
 /* Clears every counter, injection and recorded call. Registrations are kept. */

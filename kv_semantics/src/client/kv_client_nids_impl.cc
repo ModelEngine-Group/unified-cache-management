@@ -657,7 +657,7 @@ void KvClientNidsImpl::ProcessKeyTask(const TaskPtr& task)
     if (total != 0) {
         const auto count = static_cast<std::uint32_t>(total);
         std::vector<NidsKvBlockKey> blockKeys(total);
-        std::vector<std::uint8_t> flags(total, 0);
+        std::vector<std::uint64_t> flags(total, 0);
         for (std::size_t index = 0; index < total; ++index) {
             blockKeys[index].key_low = task->keys[index];
             blockKeys[index].key_high = 0;
@@ -764,7 +764,7 @@ void KvClientNidsImpl::ProcessEntryTask(const TaskPtr& task)
         std::vector<NidsKvBlockKey> blockKeys(total);
         std::vector<std::uint64_t> mrOffsets(total);
         std::vector<std::uint64_t> storageOffsets(total);
-        std::vector<std::uint32_t> blockLengths(total);
+        std::vector<std::uint64_t> blockLengths(total);
         for (std::size_t index = 0; index < total; ++index) {
             const auto& entry = task->entries[index];
             handles[index] = entry.handle;
