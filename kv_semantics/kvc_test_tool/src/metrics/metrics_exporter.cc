@@ -194,21 +194,6 @@ std::string RenderPrometheusText(const MetricsSnapshot &snapshot)
         "keys).\n";
     text += "# TYPE kvc_tt_notfound_total counter\n";
     text += fmt::format("kvc_tt_notfound_total {}\n", snapshot.totals.notFound);
-    // ---- counter：机器级 RDMA 网卡流量（启动基线起；多实例同机时为整卡共享口径）----
-    if (snapshot.rdmaValid) {
-        text +=
-            "# HELP kvc_tt_rdma_xmit_bytes_total Machine-level RDMA NIC bytes transmitted "
-            "since process start (whole-NIC counter, per configured device).\n";
-        text += "# TYPE kvc_tt_rdma_xmit_bytes_total counter\n";
-        text += fmt::format("kvc_tt_rdma_xmit_bytes_total{{device=\"{}\"}} {}\n",
-                            snapshot.rdmaDevice, snapshot.rdmaXmitBytes);
-        text +=
-            "# HELP kvc_tt_rdma_rcv_bytes_total Machine-level RDMA NIC bytes received since "
-            "process start (whole-NIC counter, per configured device).\n";
-        text += "# TYPE kvc_tt_rdma_rcv_bytes_total counter\n";
-        text += fmt::format("kvc_tt_rdma_rcv_bytes_total{{device=\"{}\"}} {}\n",
-                            snapshot.rdmaDevice, snapshot.rdmaRcvBytes);
-    }
     text += "# HELP kvc_tt_uptime_seconds Seconds since the scheduler run started.\n";
     text += "# TYPE kvc_tt_uptime_seconds gauge\n";
     text += fmt::format("kvc_tt_uptime_seconds {:.3}\n", snapshot.uptimeSecs);

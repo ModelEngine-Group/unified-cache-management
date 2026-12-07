@@ -77,14 +77,6 @@ public:
     {
         return config_parse::OptionalInt(values_, "metrics_exporter_port", 9450);
     }
-    std::string GetMetricsRdmaDevice() const  // 空串自动探测首个设备
-    {
-        return config_parse::OptionalValue(values_, "metrics_rdma_device", "");
-    }
-    int GetMetricsRdmaDevicePort() const
-    {
-        return config_parse::OptionalInt(values_, "metrics_rdma_device_port", 1);
-    }
     int GetStartCoreId() const { return config_parse::RequireInt(values_, "startcoreid"); }
     int GetNumJobs() const { return config_parse::RequireInt(values_, "numjobs"); }
     std::size_t GetBufferSize() const { return config_parse::RequireSize(values_, "buffersize"); }

@@ -8,7 +8,7 @@
 kv client conf 配置了 `client.clientId` 时，全部指标行统一追加 `client_id` 标签（多实例不同端口、同一
 Prometheus job 抓取时据此区分实例，Grafana 大盘实例变量即取此值；未配置时输出不带该标签）。
 
-## 指标清单（9 个 family）
+## 指标清单（8 个 family）
 
 | 指标名 | 类型 | 标签 | 口径 |
 |---|---|---|---|
@@ -19,7 +19,6 @@ Prometheus job 抓取时据此区分实例，Grafana 大盘实例变量即取此
 | `kvc_tt_io_bytes_total` | counter | `op` | value 载荷字节（成功 entry 口径；exist/delete 无载荷恒 0） |
 | `kvc_tt_errors_total` | counter | - | 失败操作数（提交/等待失败与 entry 级错误，不含 NOT_FOUND 观察） |
 | `kvc_tt_notfound_total` | counter | - | NOT_FOUND 观察计数（get/delete 打不存在 key 的正常观察，非失败） |
-| `kvc_tt_rdma_xmit_bytes_total` / `kvc_tt_rdma_rcv_bytes_total` | counter | `device` | RDMA 网卡收发字节（机器级整卡口径，conf `metrics_rdma_device` 指定或自动探测；RDMA 不可用时整个 family 不输出） |
 | `kvc_tt_uptime_seconds` | gauge | - | 运行时长（调度器启动起，秒） |
 
 `op` 标签取值：`exist` / `put` / `get` / `delete`。
@@ -42,6 +41,6 @@ scrape_configs:
 1. 添加 Prometheus 数据源（指向上方 server）；
 2. Dashboards → Import，上传本目录 `grafana/kvc_tt_dashboard.json`，选择数据源即可。
 
-面板覆盖（v5）：分接口 IOPS / 每实例总 IOPS / 分接口时延（put/get/delete/exist 各一块，7 分位 + 窗口
-avg）/ 全程精确分位 + avg / value 吞吐 / RDMA 网卡带宽 / 错误与未命中速率；全部图例带 Last/Max/Min/Avg
+面板覆盖（v6）：分接口 IOPS / 每实例总 IOPS / 分接口时延（put/get/delete/exist 各一块，7 分位 + 窗口
+avg）/ 全程精确分位 + avg / value 吞吐 / 错误与未命中速率；全部图例带 Last/Max/Min/Avg
 统计列，实例经 `client_id` 变量筛选。

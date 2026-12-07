@@ -96,24 +96,10 @@ void MetricsManager::AddCollector(MetricsCollector *collector) { collectors_.pus
 
 void MetricsManager::SetClientId(const std::string &clientId) { clientId_ = clientId; }
 
-void MetricsManager::Start(int p99IntervalSecs, const std::string &rdmaDevice, int rdmaDevicePort)
+void MetricsManager::Start(int p99IntervalSecs)
 {
     p99IntervalSecs_ = p99IntervalSecs;
     startTime_ = std::chrono::steady_clock::now();
-    if (rdmaDevicePort >= 1) {
-        std::string err;
-        rdmaSource_ = RdmaTrafficSource(rdmaDevice, rdmaDevicePort, &err);
-        if (rdmaSource_.Valid()) {
-            (void)rdmaSource_.ReadCounters(rdmaBaselineXmit_, rdmaBaselineRcv_);
-            rdmaLastXmit_ = rdmaBaselineXmit_;
-            rdmaLastRcv_ = rdmaBaselineRcv_;
-            LOG_INFO("Metrics: RDMA traffic source device={} port={}", rdmaSource_.Device(),
-                     rdmaDevicePort);
-        } else {
-            // 观察面降级：RDMA 相关输出整体跳过，不阻塞压测
-            LOG_INFO("Metrics: RDMA traffic unavailable ({})", err);
-        }
-    }
     running_.store(true);
     loopThread_ = std::thread(&MetricsManager::Loop, this);
 }
@@ -146,7 +132,6 @@ void MetricsManager::Loop()
         const MetricsTotals current = AggregateTotals();
         const std::uint64_t windowOps = current.ops - last.ops;
         if (windowOps > peakWindowOps_) { peakWindowOps_ = windowOps; }
-        CollectWindowRdma();
         OutputWindow(last, current);
         last = current;
         // 分位行按独立周期打印（0 禁用；与 1s 窗口行互不影响）
@@ -158,26 +143,6 @@ void MetricsManager::Loop()
             }
         }
     }
-}
-
-void MetricsManager::CollectWindowRdma()
-{
-    rdmaWindowPresent_ = false;
-    if (!rdmaSource_.Valid()) { return; }
-    std::uint64_t xmit = 0;
-    std::uint64_t rcv = 0;
-    if (!rdmaSource_.ReadCounters(xmit, rcv)) { return; }  // 瞬时读失败：跳过本窗口
-    rdmaXmitBytes_.store(xmit - rdmaBaselineXmit_, std::memory_order_relaxed);
-    rdmaRcvBytes_.store(rcv - rdmaBaselineRcv_, std::memory_order_relaxed);
-    rdmaWindowXmitBps_ = xmit - rdmaLastXmit_;  // 1s 窗口增量即 B/s
-    rdmaWindowRcvBps_ = rcv - rdmaLastRcv_;
-    rdmaLastXmit_ = xmit;
-    rdmaLastRcv_ = rcv;
-    rdmaWindowPresent_ = true;
-    if (rdmaWindowXmitBps_ > rdmaPeakWindowXmitBps_) {
-        rdmaPeakWindowXmitBps_ = rdmaWindowXmitBps_;
-    }
-    if (rdmaWindowRcvBps_ > rdmaPeakWindowRcvBps_) { rdmaPeakWindowRcvBps_ = rdmaWindowRcvBps_; }
 }
 
 MetricsTotals MetricsManager::AggregateTotals() const
@@ -203,10 +168,6 @@ MetricsSnapshot MetricsManager::CollectSnapshot() const
         collector->AppendLatencySamplesUs(snapshot.latencySamplesUs);
         collector->AppendHistogram(snapshot.histogram);
     }
-    snapshot.rdmaValid = rdmaSource_.Valid();
-    snapshot.rdmaDevice = rdmaSource_.Device();
-    snapshot.rdmaXmitBytes = rdmaXmitBytes_.load(std::memory_order_relaxed);
-    snapshot.rdmaRcvBytes = rdmaRcvBytes_.load(std::memory_order_relaxed);
     snapshot.uptimeSecs =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - startTime_).count();
     return snapshot;
@@ -230,11 +191,6 @@ void MetricsManager::OutputWindow(const MetricsTotals &last, const MetricsTotals
              kMetricsIntervalMs / 1000, static_cast<double>(window.ops) / seconds,
              FormatBytes(static_cast<double>(window.bytes) / seconds), ttft, errorRate,
              window.notFound);
-    if (rdmaWindowPresent_) {
-        LOG_INFO("Scheduler metrics [{}s]: RDMA xmit={}/s rcv={}/s", kMetricsIntervalMs / 1000,
-                 FormatBytes(static_cast<double>(rdmaWindowXmitBps_)),
-                 FormatBytes(static_cast<double>(rdmaWindowRcvBps_)));
-    }
     // 分接口行：窗口内有增量的接口才输出（exist/delete 无载荷，流量恒 0）
     for (std::size_t op = 0; op < kOpTypeCount; ++op) {
         if (window.opsByOp[op] == 0) { continue; }
@@ -319,24 +275,5 @@ void MetricsManager::OutputTotal() const
         if (totals.opsByOp[op] == 0) { continue; }
         LOG_INFO("Scheduler metrics total: {} ops={} traffic={}", kOpNames[op], totals.opsByOp[op],
                  FormatBytes(static_cast<double>(totals.bytesByOp[op])));
-    }
-    if (rdmaSource_.Valid()) {
-        std::uint64_t xmitTotal = rdmaXmitBytes_.load(std::memory_order_relaxed);
-        std::uint64_t rcvTotal = rdmaRcvBytes_.load(std::memory_order_relaxed);
-        std::uint64_t xmit = 0;
-        std::uint64_t rcv = 0;
-        if (rdmaSource_.ReadCounters(xmit, rcv)) {  // 停测后补读一次终值
-            xmitTotal = xmit - rdmaBaselineXmit_;
-            rcvTotal = rcv - rdmaBaselineRcv_;
-        }
-        LOG_INFO(
-            "Scheduler metrics total: RDMA {} xmit={} rcv={} avg xmit={}/s avg rcv={}/s peak "
-            "xmit={}/s peak rcv={}/s (machine-level, since process start)",
-            rdmaSource_.Device(), FormatBytes(static_cast<double>(xmitTotal)),
-            FormatBytes(static_cast<double>(rcvTotal)),
-            FormatBytes(static_cast<double>(xmitTotal) / avgSeconds),
-            FormatBytes(static_cast<double>(rcvTotal) / avgSeconds),
-            FormatBytes(static_cast<double>(rdmaPeakWindowXmitBps_)),
-            FormatBytes(static_cast<double>(rdmaPeakWindowRcvBps_)));
     }
 }

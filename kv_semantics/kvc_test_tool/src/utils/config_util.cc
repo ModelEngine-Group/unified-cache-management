@@ -154,13 +154,6 @@ bool ConfigUtil::Check(std::string &err)
         return false;
     }
 
-    const int rdmaDevicePort = GetMetricsRdmaDevicePort();
-    if (rdmaDevicePort < 1) {
-        err = "invalid metrics_rdma_device_port: " + std::to_string(rdmaDevicePort) +
-              " (expected >= 1)";
-        return false;
-    }
-
     const int inflightCount = GetInflightCount();
     if (inflightCount < 1) {
         err = "invalid inflightcount: " + std::to_string(inflightCount) +
@@ -184,9 +177,6 @@ void ConfigUtil::Print() const
     LOG_INFO("inflightcount={}", GetInflightCount());
     LOG_INFO("metrics_exporter={}", GetMetricsExporter() ? "on" : "off");
     LOG_INFO("metrics_exporter_port={}", GetMetricsExporterPort());
-    LOG_INFO("metrics_rdma_device={}",
-             GetMetricsRdmaDevice().empty() ? "(auto)" : GetMetricsRdmaDevice());
-    LOG_INFO("metrics_rdma_device_port={}", GetMetricsRdmaDevicePort());
     LOG_INFO("startcoreid={}", GetStartCoreId());
     LOG_INFO("numjobs={}", GetNumJobs());
     LOG_INFO("buffersize={}", GetBufferSize());

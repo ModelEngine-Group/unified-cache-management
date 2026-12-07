@@ -12,7 +12,7 @@
   "title": "kvc_test_tool",
   "uid": "kvc-tt-metrics",
   "schemaVersion": 39,
-  "version": 5,
+  "version": 6,
   "refresh": "10s",
   "time": { "from": "now-30m", "to": "now" },
   "templating": {
@@ -251,7 +251,7 @@
       "title": "Value payload traffic (successful entries)",
       "type": "timeseries",
       "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 26 },
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 26 },
       "fieldConfig": { "defaults": { "unit": "Bps" }, "overrides": [] },
       "options": {
         "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max", "min", "mean"] },
@@ -263,32 +263,6 @@
           "expr": "sum by (op, client_id) (rate(kvc_tt_io_bytes_total{client_id=~\"$client_id\"}[$__rate_interval]))",
           "legendFormat": "{{op}} [{{client_id}}]",
           "refId": "A"
-        }
-      ]
-    },
-    {
-      "id": 7,
-      "title": "RDMA NIC bandwidth (machine-level, per configured device)",
-      "type": "timeseries",
-      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 26 },
-      "fieldConfig": { "defaults": { "unit": "Bps" }, "overrides": [] },
-      "options": {
-        "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max", "min", "mean"] },
-        "tooltip": { "mode": "multi" }
-      },
-      "targets": [
-        {
-          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-          "expr": "rate(kvc_tt_rdma_xmit_bytes_total{client_id=~\"$client_id\"}[$__rate_interval])",
-          "legendFormat": "xmit {{device}} [{{client_id}}]",
-          "refId": "A"
-        },
-        {
-          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-          "expr": "rate(kvc_tt_rdma_rcv_bytes_total{client_id=~\"$client_id\"}[$__rate_interval])",
-          "legendFormat": "rcv {{device}} [{{client_id}}]",
-          "refId": "B"
         }
       ]
     },

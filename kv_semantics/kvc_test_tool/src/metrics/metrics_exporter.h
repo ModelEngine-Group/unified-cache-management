@@ -42,10 +42,6 @@ struct MetricsSnapshot {
     std::vector<std::uint32_t> latencySamplesUs[kOpTypeCount];  // 微秒；分位数渲染侧计算
     LatencyHistogram histogram;  // 全程直方图（精确分位与 histogram 聚合）
     std::string clientId;        // kv client 实例标识（conf 键 client.clientId），空串不输出标签
-    std::string rdmaDevice;
-    bool rdmaValid = false;
-    std::uint64_t rdmaXmitBytes = 0;  // 启动基线起的机器级网卡累计
-    std::uint64_t rdmaRcvBytes = 0;
     double uptimeSecs = 0.0;
 };
 
