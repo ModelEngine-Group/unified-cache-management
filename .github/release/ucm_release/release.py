@@ -848,9 +848,11 @@ def _published_python_installs(manifest: dict[str, Any]) -> dict[str, dict[str, 
             f"{index_url.scheme}://{index_url.netloc}/project/"
             f"{quote(backend_project, safe='')}/#files"
         )
+        pypi_badge_url = (
+            f"https://img.shields.io/badge/{label}-blue" "?logo=python&logoColor=white"
+        )
         installs[str(extra)] = {
-            "label": label,
-            "url": plugin_url,
+            "link": f"[![{label}]({pypi_badge_url})]({plugin_url})",
             "install": f'`pip install{index_option} "{meta_project}[{extra}]=={version}"`',
         }
     return installs
@@ -879,7 +881,8 @@ def _wheel_download_badges(
         wheel = row["wheels"][architecture]
         label, color = _DOWNLOAD_BADGES.get(architecture, (architecture, "blue"))
         badges.append(
-            f"[![download \\| {label}](https://img.shields.io/badge/download-{label}-{color})]"
+            f"[![download \\| {label}](https://img.shields.io/badge/download-{label}-{color}"
+            "?logo=github&logoColor=white)]"
             f"({asset_urls[str(wheel['filename'])]})"
         )
     return " ".join(badges)
@@ -1115,7 +1118,8 @@ def _render_product_tables(
                     row, asset_urls=asset_urls, link_assets=link_assets
                 )
                 wheel_cell = (
-                    f"[{install['label']}]({install['url']})<br>"
+                    install["link"]
+                    + "<br>"
                     + install["install"]
                     + (f"<br>{badges}" if badges else "")
                 )
