@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 """Small dependency-free regression tests for the vLLM KV-cache adapters."""
 
 import ast
@@ -1205,6 +1207,8 @@ class UCMV41CompatibilityTest(unittest.TestCase):
             ),
             device_id=0,
             file_size={"FA": 4096},
+            fa_group_ids=(0,),
+            _store_gpu_buffers=lambda groups: ([8192], [65536]),
             is_v41_layout=True,
             is_mla=False,
             tp_size=1,
@@ -1212,6 +1216,8 @@ class UCMV41CompatibilityTest(unittest.TestCase):
         config = method(connector, "FA", "fa", [576, 8])
         self.assertNotIn("tensor_size", config)
         self.assertEqual(config["tensor_size_list"], [576, 8])
+        self.assertEqual(config["gpu_kv_buffer_addrs"], [8192])
+        self.assertEqual(config["gpu_kv_buffer_sizes"], [65536])
         self.assertEqual(published_sizes, [(4096, "fa")])
 
     def test_wa_load_reserve_default_preserves_fa_and_explicit_configuration(self):
@@ -1247,11 +1253,17 @@ class UCMV41CompatibilityTest(unittest.TestCase):
                     _publish_block_size=lambda *_args, **_kwargs: None,
                     device_id=0,
                     file_size={label: shard_size},
+                    fa_group_ids=(0,),
+                    window_group_ids=(1,),
+                    _store_gpu_buffers=lambda groups: ([groups[0] + 8192], [65536]),
                     is_v41_layout=False,
                     is_mla=True,
                     tp_size=1,
                 )
                 config = method(connector, label, label.lower(), [shard_size])
+                self.assertEqual(
+                    config["gpu_kv_buffer_addrs"], [8192 if label == "FA" else 8193]
+                )
                 self.assertEqual(
                     config.get("cache_load_exclusive_buffer_number"), expected
                 )

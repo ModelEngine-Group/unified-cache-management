@@ -1140,6 +1140,75 @@ TEST(UCAsuStoreTest, ResolvesEachEntryToItsContainingPersistentRegion)
     EXPECT_NE(state->lastStoreEntries[0].buffer.handle, state->lastStoreEntries[1].buffer.handle);
 }
 
+TEST(UCAsuStoreTest, SkipsHybridNullColumnsWithoutChangingOffsets)
+{
+    UC::AsuStore::AsuStore store;
+    auto state = UseFakeClient(store);
+    auto config = MakeBaseConfig();
+    constexpr auto alignment = kv::kAlignmentBytes;
+    config.Set("asu_ids", std::vector<ssize_t>{1001});
+    config.Set("tensor_layout", std::string{"hma"});
+    config.SetNumber("tensor_size", std::size_t{0});
+    config.Set("tensor_size_list", std::vector<ssize_t>{alignment, 2 * alignment, 3 * alignment});
+    config.SetNumber("shard_size", 6 * alignment);
+    config.SetNumber("block_size", 12 * alignment);
+    std::array<std::byte, 3 * alignment> buffer{};
+    RegisterPersistentRanges(config, {
+                                         {buffer.data(), buffer.size()}
+    });
+    ASSERT_TRUE(store.Setup(config).Success());
+    auto block = UC::Test::Detail::TypesHelper::MakeBlockId("e1b2c3d4e5f6789012345678901234ab");
+
+    // Exercise leading, middle and trailing holes, including GLM's [main, 0].
+    for (const auto& columns : std::vector<std::vector<void*>>{
+             {buffer.data(), nullptr,       buffer.data()},
+             {nullptr,       buffer.data(), nullptr      },
+             {buffer.data(), nullptr,       nullptr      }
+    }) {
+        UC::Detail::TaskDesc task;
+        task.push_back(UC::Detail::Shard{block, 1, columns});
+        auto dump = store.Dump(task);
+        ASSERT_TRUE(dump.HasValue()) << dump.Error().ToString();
+        ASSERT_TRUE(store.Wait(dump.Value()).Success());
+        auto load = store.Load(task);
+        ASSERT_TRUE(load.HasValue()) << load.Error().ToString();
+        ASSERT_TRUE(store.Wait(load.Value()).Success());
+        for (const auto* entries : {&state->lastStoreEntries, &state->lastLoadEntries}) {
+            std::size_t entryIndex = 0;
+            std::size_t offset = 6 * alignment;
+            for (std::size_t column = 0; column < columns.size(); ++column) {
+                const auto size = (column + 1) * alignment;
+                if (columns[column] != nullptr) {
+                    ASSERT_LT(entryIndex, entries->size());
+                    const auto& entry = (*entries)[entryIndex++];
+                    EXPECT_EQ(entry.buffer.region.addr,
+                              reinterpret_cast<std::uint64_t>(buffer.data()));
+                    EXPECT_EQ(entry.buffer.region.size, size);
+                    EXPECT_EQ(entry.offset, offset);
+                    EXPECT_NE(entry.buffer.handle, kv::kInvalidMRHandle);
+                }
+                offset += size;
+            }
+            EXPECT_EQ(entries->size(), entryIndex);
+        }
+    }
+
+    UC::Detail::TaskDesc emptyColumns;
+    emptyColumns.push_back(UC::Detail::Shard{
+        block, 1, {nullptr, nullptr, nullptr}
+    });
+    EXPECT_FALSE(store.Dump(emptyColumns).HasValue());
+    EXPECT_FALSE(store.Load(emptyColumns).HasValue());
+
+    std::array<std::byte, alignment> unregistered{};
+    UC::Detail::TaskDesc invalid;
+    invalid.push_back(UC::Detail::Shard{
+        block, 1, {unregistered.data(), nullptr, nullptr}
+    });
+    EXPECT_FALSE(store.Dump(invalid).HasValue());
+    EXPECT_FALSE(store.Load(invalid).HasValue());
+}
+
 TEST(UCAsuStoreTest, LookupOnPrefixReturnsLastContiguousHit)
 {
     UC::AsuStore::AsuStore store;
