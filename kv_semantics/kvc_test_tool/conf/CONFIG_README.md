@@ -95,20 +95,23 @@ kvclient内置参数
 | `client.max_inflight_tasks` | 缺省 1024（可配键） | 提交队列容量（在飞提交上限）；高并发压测提交阻塞时调大 |
 | `client.asu_shared_provider` | 缺省 0（可配键） | 多 transport 共享 provider 实例：0 独立（缺省）/ 1 共享 |
 
-### log module
+### log module（kv client 日志：环境变量驱动，conf 键无效）
 
+1230 的 kv client 日志配置不走本文件：`log.*` 键会被读入但无任何代码消费（330 从这些键取值，1230 已改为环境变量驱动）。实际控制方式为启动前设置环境变量：
 
-| 键 | demo 值 | 含义 |
+| 环境变量 | 缺省 | 含义 |
 |---|---|---|
-| `log.dir` | kv_log | 日志目录（不存在自动创建） |
-| `log.file_name` | （模板行，空） | 日志文件名（缺省 kvc_{client_id}_info.log，多实例同目录靠文件名隔离；显式指定时隔离自行保证） |
-| `log.level` | info | 最低输出级别：debug\|info\|warn\|error\|critical\|off（文件与控制台同款；非法值启动即报错退出，消息含键名与期望域） |
-| `log.console` | on | 控制台输出：on 打印 / off 仅落盘 |
-| `log.max_files` | 3 | 轮转保留文件数（含压缩件 .gz，超出删最旧；值域 [1,200000]） |
-| `log.max_file_size_mb` | 5 | 单文件大小上限（MB），写满轮转；值域 [1,1000000]，超界启动显式拒绝 |
-| `log.rate_limit_enabled` | off | 按调用点限流开关；缺省 on（每调用点每窗口限 max_logs 条），demo 显式关闭 |
-| `log.rate_limit_window_ms` | 60000 | 限流窗口（毫秒），值域 [1,+∞)，超界启动显式拒绝 |
-| `log.rate_limit_max_logs` | 3 | 同一调用点窗口内最多条数，值域 [1,3]，超界启动显式拒绝；超出条目静默丢弃 |
+| `KV_LOG_LEVEL`（或 `KV_LOGGER_LEVEL`） | info | kv client 日志最低级别（debug 可见库内部细节，排障必开） |
+| `KV_LOG_TO_FILE` | true | 文件输出开关（实测当前文件不落盘，见下） |
+| `KV_LOG_RATE_LIMIT_ENABLE` | true | 按调用点限流开关 |
+| `KV_LOG_RATE_LIMIT_WINDOW_MS` | 60000 | 限流窗口（毫秒） |
+| `KV_LOG_RATE_LIMIT_MAX_LOGS` | 3 | 同一调用点窗口内最多条数，超出静默丢弃 |
+
+行为说明（容器实测）：
+
+- 控制台输出无开关：kv client 日志（`[KV]` 前缀行）无条件进进程 stdout，与工具自身日志混排；想减少输出只能用 `KV_LOG_LEVEL` 收紧级别
+- 文件落盘实测不发生：`kv_log/kv-{pid}.log` 从未生成（目录预建与否相同），文件日志当前不可用——需要留档时重定向 stdout
+- demo conf 保留的 log 段（330 形态，值恰等于代码内定值）在 1230 下为无效占位，删除不影响行为
 
 ### routing module
 
