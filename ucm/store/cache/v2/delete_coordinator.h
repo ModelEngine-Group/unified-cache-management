@@ -67,7 +67,9 @@ public:
     void Stop();
     void Delete(const Detail::BlockId* blocks, size_t num);
     void Cancel(const Detail::BlockId* blocks, size_t num);
-    void OnDumpSubmitted(const Detail::BlockId& blockId) override;
+    void OnDumpReserved(const Detail::BlockId& blockId) override;
+    void OnDumpPublished(const Detail::BlockId& blockId) override;
+    void OnDumpWithdrawn(const Detail::BlockId& blockId) override;
     void OnDumpSettled(const Detail::BlockId& blockId) override;
 
 private:

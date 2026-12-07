@@ -87,22 +87,44 @@ void DeleteCoordinator::Cancel(const Detail::BlockId* blocks, size_t num)
     if (backend_ != nullptr) { backend_->CancelDelete(blocks, num); }
 }
 
-void DeleteCoordinator::OnDumpSubmitted(const Detail::BlockId& blockId)
+void DeleteCoordinator::OnDumpReserved(const Detail::BlockId& blockId)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto& state = states_[blockId];
+    ++state.inflight;
+    ++state.serial;
+}
+
+void DeleteCoordinator::OnDumpPublished(const Detail::BlockId& blockId)
 {
     auto cancel = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        auto& state = states_[blockId];
-        ++state.inflight;
-        ++state.serial;
-        /* A dump that starts after Delete was asked for is the copy to keep. */
-        if (state.serial > state.baseline && (state.pending || state.issued)) {
-            state.pending = false;
-            state.issued = false;
+        auto it = states_.find(blockId);
+        if (it == states_.end()) { return; }
+        /* A dump that is actually queued after Delete was asked for is the copy
+         * to keep. Reservation alone must not cancel: the queue may still reject it. */
+        if (it->second.serial > it->second.baseline &&
+            (it->second.pending || it->second.issued)) {
+            it->second.pending = false;
+            it->second.issued = false;
             cancel = true;
         }
     }
     if (cancel && backend_ != nullptr) { backend_->CancelDelete(&blockId, 1); }
+    cv_.notify_all();
+}
+
+void DeleteCoordinator::OnDumpWithdrawn(const Detail::BlockId& blockId)
+{
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = states_.find(blockId);
+        if (it == states_.end()) { return; }
+        if (it->second.inflight > 0) { --it->second.inflight; }
+        if (it->second.serial > 0) { --it->second.serial; }
+        ForgetIfIdle(blockId);
+    }
     cv_.notify_all();
 }
 
