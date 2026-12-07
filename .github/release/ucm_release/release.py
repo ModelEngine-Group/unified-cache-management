@@ -786,7 +786,7 @@ def _capability_label(row: dict[str, Any]) -> str:
     return label
 
 
-def _published_python_installs(manifest: dict[str, Any]) -> dict[str, dict[str, str]]:
+def _published_python_installs(manifest: dict[str, Any]) -> dict[str, str]:
     receipt = manifest.get("pypi")
     if not receipt or receipt.get("status") != "complete":
         return {}
@@ -825,15 +825,7 @@ def _published_python_installs(manifest: dict[str, Any]) -> dict[str, dict[str, 
     if index_url.scheme != "https" or not index_url.netloc:
         raise ValueError("PyPI installation requires a valid simple index")
     label = "PyPI" if target == "pypi" else "TestPyPI"
-    index_option = ""
-    if target == "testpypi":
-        dependency_index = publication.get(
-            "dependency_index", "https://pypi.org/simple/"
-        )
-        index_option = (
-            f" --index-url {simple_index} --extra-index-url {dependency_index}"
-        )
-    installs: dict[str, dict[str, str]] = {}
+    installs: dict[str, str] = {}
     for extra, raw_requirement in sorted(extras.items()):
         requirement = str(raw_requirement)
         backend_project, separator, _pinned = requirement.rpartition("==")
@@ -848,13 +840,14 @@ def _published_python_installs(manifest: dict[str, Any]) -> dict[str, dict[str, 
             f"{index_url.scheme}://{index_url.netloc}/project/"
             f"{quote(backend_project, safe='')}/#files"
         )
+        # The badge carries the extra==version coordinates; shields treats "-"
+        # as a segment separator, so escape literal dashes in the message.
+        badge_message = f"{extra}=={version}".replace("-", "--")
         pypi_badge_url = (
-            f"https://img.shields.io/badge/{label}-blue" "?logo=python&logoColor=white"
+            f"https://img.shields.io/badge/{label}-{badge_message}"
+            "-blue?logo=python&logoColor=white"
         )
-        installs[str(extra)] = {
-            "link": f"[![{label}]({pypi_badge_url})]({plugin_url})",
-            "install": f'`pip install{index_option} "{meta_project}[{extra}]=={version}"`',
-        }
+        installs[str(extra)] = f"[![{label}]({pypi_badge_url})]({plugin_url})"
     return installs
 
 
@@ -1117,12 +1110,7 @@ def _render_product_tables(
                 badges = _wheel_download_badges(
                     row, asset_urls=asset_urls, link_assets=link_assets
                 )
-                wheel_cell = (
-                    install["link"]
-                    + "<br>"
-                    + install["install"]
-                    + (f"<br>{badges}" if badges else "")
-                )
+                wheel_cell = install + (f"<br>{badges}" if badges else "")
             rendered.append(
                 "| "
                 + " | ".join(

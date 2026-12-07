@@ -1083,11 +1083,12 @@ def test_release_notes_show_pypi_installation_from_published_receipt(
     assert "## PyPI" not in notes
     assert "## TestPyPI" not in notes
     assert (
-        "[![PyPI](https://img.shields.io/badge/PyPI-blue?logo=python&logoColor=white)]"
-        f"(https://pypi.org/project/{backend_project}/#files)<br>" in notes
+        f"[![PyPI](https://img.shields.io/badge/PyPI-{extra}=={version}"
+        "-blue?logo=python&logoColor=white)]"
+        f"(https://pypi.org/project/{backend_project}/#files)" in notes
     )
     assert f"https://pypi.org/project/{meta_project}/" not in notes
-    assert f'pip install "{meta_project}[{extra}]=={version}"`<br>' in notes
+    assert "pip install" not in notes
     assert (
         "[![download \\| x86_64]"
         "(https://img.shields.io/badge/download-x86_64-blue?logo=github&logoColor=white)]"
@@ -1131,16 +1132,13 @@ def test_release_notes_show_testpypi_installation_in_the_wheel_column() -> None:
     assert "## PyPI" not in notes
     assert "## TestPyPI" not in notes
     assert (
-        "[![TestPyPI]"
-        "(https://img.shields.io/badge/TestPyPI-blue?logo=python&logoColor=white)]"
+        f"[![TestPyPI](https://img.shields.io/badge/TestPyPI-{extra}=={version}"
+        "-blue?logo=python&logoColor=white)]"
         f"(https://test.pypi.org/project/{backend_project}/#files)" in notes
     )
     assert f"https://test.pypi.org/project/{meta_project}/" not in notes
-    assert (
-        f"pip install --index-url {simple_index} "
-        "--extra-index-url https://pypi.org/simple/ "
-        f'"{meta_project}[{extra}]=={version}"'
-    ) in notes
+    assert "pip install" not in notes
+    assert "--index-url" not in notes
     assert "python -m" not in notes
     assert (
         "[![download \\| x86_64]"
@@ -1212,12 +1210,13 @@ def test_release_notes_add_download_badges_per_wheel_architecture() -> None:
         "uc_manager_cuda-arm64.whl)"
     )
     assert (
-        "[![PyPI](https://img.shields.io/badge/PyPI-blue?logo=python&logoColor=white)]"
+        "[![PyPI](https://img.shields.io/badge/PyPI-cu130==1.0.0"
+        "-blue?logo=python&logoColor=white)]"
         "(https://pypi.org/project/uc-manager-cuda-cu130/#files)<br>"
-        '`pip install "uc-manager[cu130]==1.0.0"`<br>'
         f"{x86_badge} {arm_badge}"
     ) in notes
     assert notes.index(x86_badge) < notes.index(arm_badge)
+    assert "pip install" not in notes
 
 
 def test_release_notes_reject_published_packages_without_the_runtime_extra() -> None:
