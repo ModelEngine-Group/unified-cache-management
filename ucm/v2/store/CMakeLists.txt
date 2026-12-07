@@ -27,3 +27,5 @@ function(ucm_add_store NAME)
     add_library(ucm_store_${NAME} MODULE $<TARGET_OBJECTS:ucm_store_${NAME}_core> ${UCM_STORE_FACTORY_SOURCES})
     target_link_libraries(ucm_store_${NAME} PRIVATE ucm_store_${NAME}_core)
 endfunction()
+
+add_subdirectory(posix)

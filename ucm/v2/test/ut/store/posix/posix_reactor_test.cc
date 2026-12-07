@@ -1,0 +1,821 @@
+/**
+ * MIT License
+ *
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd. All rights reserved.
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ * */
+#include "posix_reactor.h"
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <dirent.h>
+#include <fcntl.h>
+#include <gtest/gtest.h>
+#include <string>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+#include "posix_backend.h"
+#include "posix_config.h"
+#include "status/status.h"
+#include "testing_posix.h"
+#include "type/block.h"
+
+namespace UC::Store {
+namespace {
+
+constexpr std::size_t kBlock = 4096;
+constexpr std::size_t kMb = 1024 * 1024;
+
+BlockId MakeBlock(std::uint64_t seed)
+{
+    const std::uint64_t low = seed * 0x9e3779b97f4a7c15ULL + 0x123456789abcdefULL;
+    const std::uint64_t high = ~low * 0xff51afd7ed558ccdULL;
+    BlockId blockId;
+    std::memcpy(blockId.bytes.data(), &low, sizeof(low));
+    std::memcpy(blockId.bytes.data() + sizeof(low), &high, sizeof(high));
+    return blockId;
+}
+
+using TempRoot = OdirectTempRoot;
+
+/* A buffer aligned for direct IO, so the pass-through path is exercised
+ * whole; the alignment discipline is the payload's business, not the
+ * store's. */
+class AlignedBuffer {
+public:
+    explicit AlignedBuffer(std::size_t size) : size_{size}
+    {
+        void* memory = nullptr;
+        if (::posix_memalign(&memory, 512, size) != 0) {
+            memory = nullptr;
+            size_ = 0;
+        }
+        memory_ = static_cast<std::byte*>(memory);
+    }
+    ~AlignedBuffer() { ::free(memory_); }
+    AlignedBuffer(const AlignedBuffer&) = delete;
+    AlignedBuffer& operator=(const AlignedBuffer&) = delete;
+    std::byte* Data() { return memory_; }
+    std::size_t Size() const { return size_; }
+
+private:
+    std::byte* memory_{nullptr};
+    std::size_t size_;
+};
+
+void FillPattern(std::byte* data, std::size_t size, std::uint8_t seed)
+{
+    for (std::size_t i = 0; i < size; ++i) { data[i] = static_cast<std::byte>(seed + i * 7); }
+}
+
+BlockPayload WholeBlock(void* base, std::size_t size) { return BlockPayload{{base}, {size}, {0}}; }
+
+class PosixReactorTest : public ::testing::Test {
+protected:
+    void SetUp() override
+    {
+        RequireDirectRoot();
+        // The pool's Open carries O_DIRECT from its own configuration; the
+        // buffered default keeps the suite's payloads free of the alignment
+        // discipline, and the direct cases re-set the pool themselves.
+        ASSERT_EQ(backend_.Setup(BackendConfigOf({root_.Path()}, 0, true, false)), Status::Ok());
+        cfg_.blockSize = kBlock;
+        cfg_.ioDepth = 4;
+        cfg_.ioEngine = "psync";
+        Assemble();
+    }
+
+    void TearDown() override { reactor_.reset(); }
+
+    void Assemble()
+    {
+        reactor_ = std::make_unique<PosixReactor>(backend_, cfg_);
+        ASSERT_EQ(reactor_->Setup(), Status::Ok());
+    }
+
+    /* Collects GetFinished reports until every given job has been reported,
+     * or fails the test when one never shows up. */
+    void AwaitFinished(const std::vector<std::size_t>& jobIds)
+    {
+        std::vector<std::size_t> pending = jobIds;
+        for (int spin = 0; spin < 10000 && !pending.empty(); ++spin) {
+            for (const auto& entry : reactor_->GetFinished()) {
+                const auto it = std::find(pending.begin(), pending.end(), entry.first);
+                ASSERT_NE(it, pending.end());  // no unexpected job reports
+                EXPECT_TRUE(entry.second);
+                pending.erase(it);
+            }
+            if (pending.empty()) { return; }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        EXPECT_TRUE(pending.empty());  // every job must report
+    }
+
+    TempRoot root_;
+    PosixConfig cfg_{};
+    PosixBackend backend_;
+    std::unique_ptr<PosixReactor> reactor_;
+};
+
+TEST_F(PosixReactorTest, DumpThenLoadRoundTrip)
+{
+    const BlockId key = MakeBlock(1);
+    std::vector<std::byte> payload(kBlock);
+    FillPattern(payload.data(), payload.size(), 0x5a);
+
+    JobDescriptor dump;
+    dump.blockIds = {key};
+    dump.payloads.push_back(WholeBlock(payload.data(), kBlock));
+    ASSERT_EQ(reactor_->Dump(1, std::move(dump)), Status::Ok());
+    EXPECT_EQ(reactor_->Wait(1), Status::Ok());
+    // The reactor is the data plane alone: the pipeline's FinishDump is
+    // what concludes the write, and the backend call is its substance.
+    backend_.Stabilize(key);
+
+    std::vector<std::byte> back(kBlock, std::byte{0});
+    JobDescriptor load;
+    load.blockIds = {key};
+    load.payloads.push_back(WholeBlock(back.data(), kBlock));
+    ASSERT_EQ(reactor_->Load(2, std::move(load)), Status::Ok());
+    EXPECT_EQ(reactor_->Wait(2), Status::Ok());
+    EXPECT_EQ(back, payload);
+}
+
+TEST_F(PosixReactorTest, DirectIoRoundTrip)
+{
+    // The whole path is 512-aligned, so the engine carries O_DIRECT; the
+    // pool's open hands the flag straight through, and the content must
+    // come back whole.
+    const BlockId key = MakeBlock(2);
+    AlignedBuffer payload(kBlock);
+    FillPattern(payload.Data(), payload.Size(), 0xa7);
+
+    ASSERT_EQ(backend_.Setup(BackendConfigOf({root_.Path()}, 0, true, true)), Status::Ok());
+    Assemble();
+    JobDescriptor dump;
+    dump.blockIds = {key};
+    dump.payloads.push_back(WholeBlock(payload.Data(), kBlock));
+    ASSERT_EQ(reactor_->Dump(1, std::move(dump)), Status::Ok());
+    EXPECT_EQ(reactor_->Wait(1), Status::Ok());
+    backend_.Stabilize(key);
+
+    AlignedBuffer back(kBlock);
+    std::memset(back.Data(), 0, back.Size());
+    JobDescriptor load;
+    load.blockIds = {key};
+    load.payloads.push_back(WholeBlock(back.Data(), kBlock));
+    ASSERT_EQ(reactor_->Load(2, std::move(load)), Status::Ok());
+    EXPECT_EQ(reactor_->Wait(2), Status::Ok());
+    EXPECT_EQ(std::memcmp(back.Data(), payload.Data(), kBlock), 0);
+}
+
+TEST_F(PosixReactorTest, SegmentsLandAtTheirOffsets)
+{
+    const BlockId key = MakeBlock(3);
+    std::vector<std::byte> first(512);
+    std::vector<std::byte> second(512);
+    FillPattern(first.data(), first.size(), 0x11);
+    FillPattern(second.data(), second.size(), 0x22);
+
+    JobDescriptor dump;
+    dump.blockIds = {key};
+    dump.payloads.push_back(BlockPayload{
+        {first.data(), second.data()},
+        {512,          512          },
+        {1024,         2048         }
+    });
+    ASSERT_EQ(reactor_->Dump(1, std::move(dump)), Status::Ok());
+    EXPECT_EQ(reactor_->Wait(1), Status::Ok());
+    backend_.Stabilize(key);
+
+    // The file carries exactly the extent the payload wrote: the segments at
+    // their offsets, sparse zeros in the holes around them, nothing past
+    // the end.
+    std::vector<std::byte> head(1024, std::byte{0xee});
+    std::vector<std::byte> firstBack(512, std::byte{0xee});
+    std::vector<std::byte> gap(512, std::byte{0xee});
+    std::vector<std::byte> secondBack(512, std::byte{0xee});
+    JobDescriptor load;
+    load.blockIds = {key};
+    load.payloads.push_back(BlockPayload{
+        {head.data(), firstBack.data(), gap.data(), secondBack.data()},
+        {1024,        512,              512,        512              },
+        {0,           1024,             1536,       2048             }
+    });
+    ASSERT_EQ(reactor_->Load(2, std::move(load)), Status::Ok());
+    EXPECT_EQ(reactor_->Wait(2), Status::Ok());
+    EXPECT_EQ(head, std::vector<std::byte>(1024, std::byte{0}));
+    EXPECT_EQ(firstBack, first);
+    EXPECT_EQ(gap, std::vector<std::byte>(512, std::byte{0}));
+    EXPECT_EQ(secondBack, second);
+
+    // A read that reaches past the file's end fails the job loud: a short
+    // dump is a miss, not zeros dressed as content.
+    std::vector<std::byte> whole(kBlock, std::byte{0});
+    JobDescriptor beyond;
+    beyond.blockIds = {key};
+    beyond.payloads.push_back(WholeBlock(whole.data(), kBlock));
+    ASSERT_EQ(reactor_->Load(3, std::move(beyond)), Status::Ok());
+    EXPECT_EQ(reactor_->Wait(3), Status::OsApiError());
+}
+
+TEST_F(PosixReactorTest, LoadWithoutStableFileYieldsNotFound)
+{
+    const BlockId key = MakeBlock(4);
+    std::vector<std::byte> buffer(kBlock);
+    JobDescriptor load;
+    load.blockIds = {key};
+    load.payloads.push_back(WholeBlock(buffer.data(), kBlock));
+    ASSERT_EQ(reactor_->Load(1, std::move(load)), Status::Ok());
+    const Status settled = reactor_->Wait(1);
+    EXPECT_EQ(settled, Status::NotFound());
+}
+
+TEST_F(PosixReactorTest, LoadOfShortFileFails)
+{
+    // A file smaller than the block: the engine's read stops at the end of
+    // the file, and the re-stat sees the file intact -- the failure sits on
+    // the block, no channel switch applies.
+    const BlockId key = MakeBlock(5);
+    const std::string shortPath = LayoutPathOf(root_.Path(), key, false);
+    const std::string content(64, 'x');
+    const std::int32_t fd = ::open(shortPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    ASSERT_GE(fd, 0);
+    ASSERT_EQ(::write(fd, content.data(), content.size()), static_cast<ssize_t>(content.size()));
+    ::close(fd);
+
+    std::vector<std::byte> buffer(kBlock);
+    JobDescriptor load;
+    load.blockIds = {key};
+    load.payloads.push_back(WholeBlock(buffer.data(), kBlock));
+    ASSERT_EQ(reactor_->Load(1, std::move(load)), Status::Ok());
+    const Status settled = reactor_->Wait(1);
+    EXPECT_EQ(settled, Status::OsApiError());
+}
+
+TEST_F(PosixReactorTest, OneMissingBlockFailsTheWholeJob)
+{
+    const BlockId present = MakeBlock(6);
+    const BlockId missing = MakeBlock(7);
+    std::vector<std::byte> payload(kBlock);
+    FillPattern(payload.data(), payload.size(), 0x33);
+    JobDescriptor dump;
+    dump.blockIds = {present};
+    dump.payloads.push_back(WholeBlock(payload.data(), kBlock));
+    ASSERT_EQ(reactor_->Dump(1, std::move(dump)), Status::Ok());
+    EXPECT_EQ(reactor_->Wait(1), Status::Ok());
+    backend_.Stabilize(present);
+
+    std::vector<std::byte> first(kBlock);
+    std::vector<std::byte> second(kBlock);
+    JobDescriptor load;
+    load.blockIds = {present, missing};
+    load.payloads.push_back(WholeBlock(first.data(), kBlock));
+    load.payloads.push_back(WholeBlock(second.data(), kBlock));
+    ASSERT_EQ(reactor_->Load(2, std::move(load)), Status::Ok());
+    const Status settled = reactor_->Wait(2);
+    EXPECT_EQ(settled, Status::NotFound());
+    // The present block ran to its end before the missing one
+    // settled the job: its content was delivered even though the job
+    // failed as a whole.
+    EXPECT_EQ(first, payload);
+}
+
+TEST_F(PosixReactorTest, EmptyJobCompletesWithoutIo)
+{
+    JobDescriptor empty;
+    ASSERT_EQ(reactor_->Load(7, std::move(empty)), Status::Ok());
+    const auto finished = reactor_->GetFinished();
+    ASSERT_EQ(finished.size(), 1u);
+    EXPECT_EQ(finished[0].first, 7u);
+    EXPECT_TRUE(finished[0].second);
+    // The report was consumed: the id answers again, and a wait on it no
+    // longer finds a job.
+    EXPECT_EQ(reactor_->Wait(7), Status::InvalidParam());
+}
+
+TEST_F(PosixReactorTest, DuplicateJobIdRejectedWhileInFlight)
+{
+    JobDescriptor empty;
+    ASSERT_EQ(reactor_->Load(7, std::move(empty)), Status::Ok());
+    JobDescriptor again;
+    EXPECT_EQ(reactor_->Load(7, std::move(again)), Status::DuplicateKey());
+    EXPECT_EQ(reactor_->Dump(7, JobDescriptor{}), Status::DuplicateKey());
+    (void)reactor_->GetFinished();
+    JobDescriptor third;
+    EXPECT_EQ(reactor_->Load(7, std::move(third)), Status::Ok());
+    (void)reactor_->GetFinished();
+}
+
+TEST_F(PosixReactorTest, WaitOnUnknownJobYieldsInvalidParam)
+{
+    EXPECT_EQ(reactor_->Wait(42), Status::InvalidParam());
+}
+
+TEST_F(PosixReactorTest, ShapeMismatchesRejectedAtSubmission)
+{
+    const BlockId key = MakeBlock(8);
+    std::vector<std::byte> buffer(kBlock);
+
+    JobDescriptor countMismatch;
+    countMismatch.blockIds = {key};
+    EXPECT_EQ(reactor_->Load(1, std::move(countMismatch)), Status::InvalidParam());
+
+    JobDescriptor duplicateBlock;
+    duplicateBlock.blockIds = {key, key};
+    duplicateBlock.payloads.push_back(WholeBlock(buffer.data(), kBlock));
+    duplicateBlock.payloads.push_back(WholeBlock(buffer.data(), kBlock));
+    EXPECT_EQ(reactor_->Load(2, std::move(duplicateBlock)), Status::InvalidParam());
+
+    JobDescriptor overflow;
+    overflow.blockIds = {key};
+    overflow.payloads.push_back(BlockPayload{{buffer.data()}, {kBlock}, {1}});
+    EXPECT_EQ(reactor_->Load(3, std::move(overflow)), Status::InvalidParam());
+
+    JobDescriptor tooLong;
+    tooLong.blockIds = {key};
+    tooLong.payloads.push_back(BlockPayload{{buffer.data()}, {kBlock + 1}, {0}});
+    EXPECT_EQ(reactor_->Load(4, std::move(tooLong)), Status::InvalidParam());
+
+    JobDescriptor columns;
+    columns.blockIds = {key};
+    columns.payloads.push_back(BlockPayload{
+        {buffer.data(), buffer.data()},
+        {kBlock},
+        {0, 0}
+    });
+    EXPECT_EQ(reactor_->Load(5, std::move(columns)), Status::InvalidParam());
+
+    JobDescriptor nullSegment;
+    nullSegment.blockIds = {key};
+    nullSegment.payloads.push_back(BlockPayload{{nullptr}, {kBlock}, {0}});
+    EXPECT_EQ(reactor_->Load(6, std::move(nullSegment)), Status::InvalidParam());
+
+    JobDescriptor emptySegment;
+    emptySegment.blockIds = {key};
+    emptySegment.payloads.push_back(BlockPayload{{buffer.data()}, {0}, {0}});
+    EXPECT_EQ(reactor_->Load(8, std::move(emptySegment)), Status::InvalidParam());
+
+    JobDescriptor noSegments;
+    noSegments.blockIds = {key};
+    noSegments.payloads.push_back(BlockPayload{{}, {}, {}});
+    EXPECT_EQ(reactor_->Load(9, std::move(noSegments)), Status::InvalidParam());
+}
+
+TEST_F(PosixReactorTest, GetFinishedReportsEveryJob)
+{
+    const BlockId first = MakeBlock(9);
+    const BlockId second = MakeBlock(10);
+    std::vector<std::byte> payload(kBlock);
+    FillPattern(payload.data(), payload.size(), 0x44);
+    for (std::size_t id = 1; id <= 2; ++id) {
+        JobDescriptor dump;
+        dump.blockIds = {id == 1 ? first : second};
+        dump.payloads.push_back(WholeBlock(payload.data(), kBlock));
+        ASSERT_EQ(reactor_->Dump(id, std::move(dump)), Status::Ok());
+    }
+    AwaitFinished({1, 2});
+}
+
+TEST_F(PosixReactorTest, SerialOpenWidthStaysCorrect)
+{
+    // One lane is the floor: every block of every job queues behind it, one
+    // open at a time, and the content still comes back whole.
+    cfg_.openThreads = 1;
+    Assemble();
+
+    const std::size_t n = 8;
+    std::vector<BlockId> keys;
+    std::vector<std::byte> payload(n * kBlock);
+    for (std::size_t i = 0; i < n; ++i) {
+        keys.push_back(MakeBlock(100 + i));
+        FillPattern(payload.data() + i * kBlock, kBlock, static_cast<std::uint8_t>(0x60 + i));
+    }
+    JobDescriptor dump;
+    dump.blockIds = keys;
+    for (std::size_t i = 0; i < n; ++i) {
+        dump.payloads.push_back(WholeBlock(payload.data() + i * kBlock, kBlock));
+    }
+    ASSERT_EQ(reactor_->Dump(1, std::move(dump)), Status::Ok());
+    EXPECT_EQ(reactor_->Wait(1), Status::Ok());
+    for (const BlockId& key : keys) { backend_.Stabilize(key); }
+
+    std::vector<std::byte> back(n * kBlock, std::byte{0});
+    JobDescriptor load;
+    load.blockIds = keys;
+    for (std::size_t i = 0; i < n; ++i) {
+        load.payloads.push_back(WholeBlock(back.data() + i * kBlock, kBlock));
+    }
+    ASSERT_EQ(reactor_->Load(2, std::move(load)), Status::Ok());
+    EXPECT_EQ(reactor_->Wait(2), Status::Ok());
+    EXPECT_EQ(back, payload);
+}
+
+TEST_F(PosixReactorTest, WideBatchRidesTheOpenWorkforce)
+{
+    // The default workforce is sixteen lanes wide; seventeen blocks force
+    // one to queue behind them, and the batch still lands whole.
+    const std::size_t n = 17;
+    std::vector<BlockId> keys;
+    std::vector<std::byte> payload(n * kBlock);
+    for (std::size_t i = 0; i < n; ++i) {
+        keys.push_back(MakeBlock(150 + i));
+        FillPattern(payload.data() + i * kBlock, kBlock, static_cast<std::uint8_t>(0x70 + i));
+    }
+    JobDescriptor dump;
+    dump.blockIds = keys;
+    for (std::size_t i = 0; i < n; ++i) {
+        dump.payloads.push_back(WholeBlock(payload.data() + i * kBlock, kBlock));
+    }
+    ASSERT_EQ(reactor_->Dump(1, std::move(dump)), Status::Ok());
+    EXPECT_EQ(reactor_->Wait(1), Status::Ok());
+    for (const BlockId& key : keys) { backend_.Stabilize(key); }
+
+    std::vector<std::byte> back(n * kBlock, std::byte{0});
+    JobDescriptor load;
+    load.blockIds = keys;
+    for (std::size_t i = 0; i < n; ++i) {
+        load.payloads.push_back(WholeBlock(back.data() + i * kBlock, kBlock));
+    }
+    ASSERT_EQ(reactor_->Load(2, std::move(load)), Status::Ok());
+    EXPECT_EQ(reactor_->Wait(2), Status::Ok());
+    EXPECT_EQ(back, payload);
+}
+
+TEST_F(PosixReactorTest, FailedOpenRemapsOntoTheHealthyRoot)
+{
+    // The failover rides the backend's own open. The second root is
+    // another address of the same storage -- the premise the backend holds
+    // every root to -- and degrading it to a regular file makes every open
+    // under it answer ENOTDIR, an open error rather than a miss: a block
+    // drawn there is switched onto the first root inside the backend's open
+    // and lands, and the load that follows walks the same road.
+    reactor_.reset();
+    const std::string& real = root_.Path();
+    const std::string alias =
+        ::testing::TempDir() + "ucm_posix_reactor_alias_" + std::to_string(::getpid());
+    ::unlink(alias.c_str());  // a leftover of an earlier run must not stand in the way
+    ASSERT_EQ(::symlink(real.c_str(), alias.c_str()), 0);
+    ASSERT_EQ(backend_.Setup(BackendConfigOf({real, alias}, 0, true, false)), Status::Ok());
+    Assemble();
+
+    // Degrade the alias: the symlink becomes a regular file, so any block
+    // path drawn through it fails with ENOTDIR.
+    ASSERT_EQ(::unlink(alias.c_str()), 0);
+    const std::int32_t plug = ::open(alias.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+    ASSERT_GE(plug, 0);
+    ::close(plug);
+
+    const std::size_t n = 2;
+    std::vector<BlockId> keys;
+    std::vector<std::byte> payload(n * kBlock);
+    for (std::size_t i = 0; i < n; ++i) {
+        keys.push_back(MakeBlock(200 + i));
+        FillPattern(payload.data() + i * kBlock, kBlock, static_cast<std::uint8_t>(0x90 + i));
+    }
+    JobDescriptor dump;
+    dump.blockIds = keys;
+    for (std::size_t i = 0; i < n; ++i) {
+        dump.payloads.push_back(WholeBlock(payload.data() + i * kBlock, kBlock));
+    }
+    ASSERT_EQ(reactor_->Dump(1, std::move(dump)), Status::Ok());
+    EXPECT_EQ(reactor_->Wait(1), Status::Ok());
+    for (const BlockId& key : keys) { backend_.Stabilize(key); }
+
+    // The blocks live on the real root alone: the degraded address never
+    // gained a file.
+    for (std::size_t i = 0; i < n; ++i) {
+        EXPECT_EQ(::access(LayoutPathOf(real, keys[i], false).c_str(), F_OK), 0);
+        EXPECT_NE(::access(LayoutPathOf(alias, keys[i], false).c_str(), F_OK), 0);
+    }
+
+    std::vector<std::byte> back(n * kBlock, std::byte{0});
+    JobDescriptor load;
+    load.blockIds = keys;
+    for (std::size_t i = 0; i < n; ++i) {
+        load.payloads.push_back(WholeBlock(back.data() + i * kBlock, kBlock));
+    }
+    ASSERT_EQ(reactor_->Load(2, std::move(load)), Status::Ok());
+    EXPECT_EQ(reactor_->Wait(2), Status::Ok());
+    EXPECT_EQ(back, payload);
+    ::unlink(alias.c_str());
+}
+
+TEST_F(PosixReactorTest, RootFailoverDisabledSettlesWithTheRealError)
+{
+    // FailedOpenRemapsOntoTheHealthyRoot with the machinery off.
+    reactor_.reset();
+    const std::string& real = root_.Path();
+    const std::string alias =
+        ::testing::TempDir() + "ucm_posix_reactor_strict_" + std::to_string(::getpid());
+    ::unlink(alias.c_str());
+    ASSERT_EQ(::symlink(real.c_str(), alias.c_str()), 0);
+    ASSERT_EQ(backend_.Setup(BackendConfigOf({real, alias}, 0, false, false)), Status::Ok());
+    Assemble();
+
+    // Degrade the alias: the symlink becomes a regular file, so any block
+    // path drawn through it fails with ENOTDIR.
+    ASSERT_EQ(::unlink(alias.c_str()), 0);
+    const std::int32_t plug = ::open(alias.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+    ASSERT_GE(plug, 0);
+    ::close(plug);
+
+    const std::size_t n = 2;
+    std::vector<BlockId> keys;
+    std::vector<std::byte> payload(n * kBlock);
+    for (std::size_t i = 0; i < n; ++i) {
+        keys.push_back(MakeBlock(400 + i));
+        FillPattern(payload.data() + i * kBlock, kBlock, static_cast<std::uint8_t>(0xb0 + i));
+    }
+    JobDescriptor dump;
+    dump.blockIds = keys;
+    for (std::size_t i = 0; i < n; ++i) {
+        dump.payloads.push_back(WholeBlock(payload.data() + i * kBlock, kBlock));
+    }
+    ASSERT_EQ(reactor_->Dump(1, std::move(dump)), Status::Ok());
+
+    const Status verdict = reactor_->Wait(1);
+    ASSERT_EQ(verdict, Status::OsApiError());
+    EXPECT_NE(verdict.ToString().find(std::strerror(ENOTDIR)), std::string::npos);
+    EXPECT_EQ(verdict.ToString().find("root failover is disabled"), std::string::npos);
+    ::unlink(alias.c_str());
+}
+
+TEST_F(PosixReactorTest, ChunkedRoundTripWithSegmentStraddling)
+{
+    // A 4MiB block whose payload is three segments around two holes -- 1.5MiB
+    // at 0, 1MiB at 2MiB, 0.5MiB at 3.5MiB -- cuts, at a 1MiB budget, into
+    // exactly three pieces, and the second and third each straddle a
+    // segment boundary: {0.5MiB of the first + 0.5MiB of the
+    // second} and {0.5MiB of the second + all of the third}.
+    //
+    // The three segments live in independently allocated buffers, each
+    // carrying its own pattern: nothing in a payload says its pointers
+    // touch -- in memory or in the file -- and a straddling piece bundles
+    // spans that must each carry their own address. A cut that walked one
+    // pointer across the boundary would fetch the wrong memory here, and
+    // the byte-for-byte readback -- segments whole, holes zero -- would
+    // say so.
+    cfg_.blockSize = 4 * kMb;
+    cfg_.ioChunkBytes = kMb;  // the cut is opt-in; the geometry names its own budget
+    Assemble();
+
+    const BlockId key = MakeBlock(300);
+    std::vector<std::byte> first(3 * kMb / 2);
+    std::vector<std::byte> second(kMb);
+    std::vector<std::byte> third(kMb / 2);
+    FillPattern(first.data(), first.size(), 0x5a);
+    FillPattern(second.data(), second.size(), 0x71);
+    FillPattern(third.data(), third.size(), 0x8d);
+
+    JobDescriptor dump;
+    dump.blockIds = {key};
+    dump.payloads.push_back(BlockPayload{
+        {first.data(), second.data(), third.data()     },
+        {first.size(), second.size(), third.size()     },
+        {0,            2 * kMb,       3 * kMb + kMb / 2}
+    });
+    ASSERT_EQ(reactor_->Dump(1, std::move(dump)), Status::Ok());
+    EXPECT_EQ(reactor_->Wait(1), Status::Ok());
+    backend_.Stabilize(key);
+
+    // The file carries exactly the extent the payload wrote: 4MiB, the
+    // third segment's end. The whole-block load reads it whole -- it cuts
+    // into four pieces of its own -- and the holes must come back zeros,
+    // not the 0xee sentinel.
+    std::vector<std::byte> back(4 * kMb, std::byte{0xee});
+    JobDescriptor load;
+    load.blockIds = {key};
+    load.payloads.push_back(WholeBlock(back.data(), 4 * kMb));
+    ASSERT_EQ(reactor_->Load(2, std::move(load)), Status::Ok());
+    EXPECT_EQ(reactor_->Wait(2), Status::Ok());
+    EXPECT_EQ(std::vector<std::byte>(back.begin(), back.begin() + 3 * kMb / 2), first);
+    EXPECT_EQ(std::vector<std::byte>(back.begin() + 3 * kMb / 2, back.begin() + 2 * kMb),
+              std::vector<std::byte>(kMb / 2, std::byte{0}));
+    EXPECT_EQ(std::vector<std::byte>(back.begin() + 2 * kMb, back.begin() + 3 * kMb), second);
+    EXPECT_EQ(std::vector<std::byte>(back.begin() + 3 * kMb, back.begin() + 7 * kMb / 2),
+              std::vector<std::byte>(kMb / 2, std::byte{0}));
+    EXPECT_EQ(std::vector<std::byte>(back.begin() + 7 * kMb / 2, back.end()), third);
+}
+
+TEST_F(PosixReactorTest, ChunkedShortFileDrainsToOneVerdict)
+{
+    // A 2MiB load over a 64-byte file cuts, at a 1MiB budget, into two
+    // pieces and both fail short reads. The block's verdict passes once, at
+    // the drain: the one re-stat classifies the failure onto the block
+    // itself, not once per piece, and the job settles as the
+    // single-file shape did.
+    cfg_.blockSize = 2 * kMb;
+    cfg_.ioChunkBytes = kMb;
+    Assemble();
+
+    const BlockId key = MakeBlock(301);
+    const std::string shortPath = LayoutPathOf(root_.Path(), key, false);
+    const std::int32_t fd = ::open(shortPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    ASSERT_GE(fd, 0);
+    ASSERT_EQ(::write(fd, "x", 1), 1);
+    ::close(fd);
+
+    std::vector<std::byte> buffer(2 * kMb);
+    JobDescriptor load;
+    load.blockIds = {key};
+    load.payloads.push_back(WholeBlock(buffer.data(), 2 * kMb));
+    ASSERT_EQ(reactor_->Load(1, std::move(load)), Status::Ok());
+    const Status settled = reactor_->Wait(1);
+    EXPECT_EQ(settled, Status::OsApiError());
+}
+
+TEST_F(PosixReactorTest, ChunkFloorZeroKeepsBlocksWhole)
+{
+    // A budget of zero -- the default posture -- keeps the payload as
+    // one submission, whatever its extent: the pre-chunking shape. The
+    // cut is opt-in, and this pin keeps the off-by-default a contract,
+    // not an accident.
+    cfg_.blockSize = 4 * kMb;
+    cfg_.ioChunkBytes = 0;
+    Assemble();
+
+    const BlockId key = MakeBlock(302);
+    std::vector<std::byte> payload(4 * kMb);
+    FillPattern(payload.data(), payload.size(), 0xc3);
+    JobDescriptor dump;
+    dump.blockIds = {key};
+    dump.payloads.push_back(WholeBlock(payload.data(), 4 * kMb));
+    ASSERT_EQ(reactor_->Dump(1, std::move(dump)), Status::Ok());
+    EXPECT_EQ(reactor_->Wait(1), Status::Ok());
+    backend_.Stabilize(key);
+
+    std::vector<std::byte> back(4 * kMb, std::byte{0});
+    JobDescriptor load;
+    load.blockIds = {key};
+    load.payloads.push_back(WholeBlock(back.data(), 4 * kMb));
+    ASSERT_EQ(reactor_->Load(2, std::move(load)), Status::Ok());
+    EXPECT_EQ(reactor_->Wait(2), Status::Ok());
+    EXPECT_EQ(back, payload);
+}
+
+TEST_F(PosixReactorTest, DirectIoChunkedRoundTrip)
+{
+    // The whole 4MiB path is 512-aligned, so the cuts land on 1MiB
+    // multiples and every piece stays direct-IO shaped: the pool's open
+    // hands the flag straight through, and the content must come back
+    // whole.
+    ASSERT_EQ(backend_.Setup(BackendConfigOf({root_.Path()}, 0, true, true)), Status::Ok());
+    cfg_.blockSize = 4 * kMb;
+    cfg_.ioChunkBytes = kMb;
+    Assemble();
+
+    const BlockId key = MakeBlock(303);
+    AlignedBuffer payload(4 * kMb);
+    FillPattern(payload.Data(), payload.Size(), 0xa7);
+    JobDescriptor dump;
+    dump.blockIds = {key};
+    dump.payloads.push_back(WholeBlock(payload.Data(), payload.Size()));
+    ASSERT_EQ(reactor_->Dump(1, std::move(dump)), Status::Ok());
+    EXPECT_EQ(reactor_->Wait(1), Status::Ok());
+    backend_.Stabilize(key);
+
+    AlignedBuffer back(4 * kMb);
+    std::memset(back.Data(), 0, back.Size());
+    JobDescriptor load;
+    load.blockIds = {key};
+    load.payloads.push_back(WholeBlock(back.Data(), back.Size()));
+    ASSERT_EQ(reactor_->Load(2, std::move(load)), Status::Ok());
+    EXPECT_EQ(reactor_->Wait(2), Status::Ok());
+    EXPECT_EQ(std::memcmp(back.Data(), payload.Data(), 4 * kMb), 0);
+}
+
+TEST_F(PosixReactorTest, IoTimeoutFailsSlowJob)
+{
+    // A 64MiB payload cannot land within a 1ms budget on any medium, so the
+    // timeout fires deterministically. The rounds that follow drain the late
+    // write before the payload dies: queueing counts against the budget, so
+    // rounds behind the write time out too, but one lands on the idle worker
+    // and comes home Ok -- implying every task before it drained. A timed
+    // out round's task is dropped unexecuted, so its buffer is never written.
+    cfg_.ioDepth = 1;
+    cfg_.ioTimeoutMs = 1;
+    cfg_.blockSize = 64 * kMb;
+    Assemble();
+
+    const BlockId key = MakeBlock(400);
+    std::vector<std::byte> payload(64 * kMb);
+    FillPattern(payload.data(), payload.size(), 0x3c);
+    JobDescriptor dump;
+    dump.blockIds = {key};
+    dump.payloads.push_back(WholeBlock(payload.data(), payload.size()));
+    ASSERT_EQ(reactor_->Dump(1, std::move(dump)), Status::Ok());
+    EXPECT_EQ(reactor_->Wait(1), Status::Timeout());
+
+    bool landed = false;
+    std::vector<std::byte> buffer(kBlock);
+    FillPattern(buffer.data(), buffer.size(), 0x77);
+    for (int round = 2; round < 2000 && !landed; ++round) {
+        JobDescriptor again;
+        again.blockIds = {MakeBlock(401 + round)};
+        again.payloads.push_back(WholeBlock(buffer.data(), buffer.size()));
+        ASSERT_EQ(reactor_->Dump(round, std::move(again)), Status::Ok());
+        const Status settled = reactor_->Wait(round);
+        if (settled == Status::Ok()) {
+            landed = true;
+            continue;
+        }
+        // The failure can only be the budget: queueing behind the write.
+        EXPECT_EQ(settled, Status::Timeout());
+    }
+    // The write is finite: some round must ride the idle worker home.
+    EXPECT_TRUE(landed);
+}
+
+TEST_F(PosixReactorTest, IoTimeoutZeroKeepsCurrentBehavior)
+{
+    // A budget of zero -- the opt-out -- answers every job the way the
+    // pre-timeout reactor did.
+    cfg_.ioTimeoutMs = 0;
+    Assemble();
+
+    const BlockId key = MakeBlock(402);
+    std::vector<std::byte> payload(kBlock);
+    FillPattern(payload.data(), payload.size(), 0x64);
+    JobDescriptor dump;
+    dump.blockIds = {key};
+    dump.payloads.push_back(WholeBlock(payload.data(), payload.size()));
+    ASSERT_EQ(reactor_->Dump(1, std::move(dump)), Status::Ok());
+    EXPECT_EQ(reactor_->Wait(1), Status::Ok());
+    backend_.Stabilize(key);
+
+    std::vector<std::byte> back(kBlock, std::byte{0});
+    JobDescriptor load;
+    load.blockIds = {key};
+    load.payloads.push_back(WholeBlock(back.data(), kBlock));
+    ASSERT_EQ(reactor_->Load(2, std::move(load)), Status::Ok());
+    EXPECT_EQ(reactor_->Wait(2), Status::Ok());
+    EXPECT_EQ(back, payload);
+}
+
+TEST_F(PosixReactorTest, DefaultEngineHonoursTimeout)
+{
+    // The build's default engine (aio) fails the same 64MiB write the same
+    // way. The rounds that follow drain the late request before the payload
+    // dies: queueing counts against the budget, so rounds behind the write
+    // time out too, but one crosses the drained lane and comes home Ok --
+    // implying every request before it completed. Unlike psync, a timed out
+    // round's request still flies, so the rounds share one buffer.
+    cfg_.ioEngine = "";
+    cfg_.ioDepth = 1;
+    cfg_.ioTimeoutMs = 1;
+    cfg_.blockSize = 64 * kMb;
+    Assemble();
+
+    const BlockId key = MakeBlock(403);
+    std::vector<std::byte> payload(64 * kMb);
+    FillPattern(payload.data(), payload.size(), 0x2e);
+    JobDescriptor dump;
+    dump.blockIds = {key};
+    dump.payloads.push_back(WholeBlock(payload.data(), payload.size()));
+    ASSERT_EQ(reactor_->Dump(1, std::move(dump)), Status::Ok());
+    EXPECT_EQ(reactor_->Wait(1), Status::Timeout());
+
+    bool landed = false;
+    std::vector<std::byte> buffer(kBlock);
+    FillPattern(buffer.data(), buffer.size(), 0x19);
+    for (int round = 2; round < 2000 && !landed; ++round) {
+        JobDescriptor again;
+        again.blockIds = {MakeBlock(404 + round)};
+        again.payloads.push_back(WholeBlock(buffer.data(), buffer.size()));
+        ASSERT_EQ(reactor_->Dump(round, std::move(again)), Status::Ok());
+        const Status settled = reactor_->Wait(round);
+        if (settled == Status::Ok()) {
+            landed = true;
+            continue;
+        }
+        // The failure can only be the budget: queueing behind the write.
+        EXPECT_EQ(settled, Status::Timeout());
+    }
+    // The write is finite: some round must cross the drained lane home.
+    EXPECT_TRUE(landed);
+}
+
+}  // namespace
+}  // namespace UC::Store
