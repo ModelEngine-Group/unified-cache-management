@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 add_subdirectory(detail)
 
 add_library(buffer_pool STATIC

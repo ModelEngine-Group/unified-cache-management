@@ -1,3 +1,5 @@
+// Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 #ifndef UNIFIEDCACHE_COMPRESSOR_CC_ACTION_H
 #define UNIFIEDCACHE_COMPRESSOR_CC_ACTION_H
 

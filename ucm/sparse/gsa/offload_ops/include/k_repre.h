@@ -1,3 +1,5 @@
+// Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 #ifndef K_REPRE_H
 #define K_REPRE_H
 

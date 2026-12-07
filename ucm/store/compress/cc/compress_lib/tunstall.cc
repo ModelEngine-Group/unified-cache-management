@@ -1,3 +1,4 @@
+// Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 #include <climits>  // from climits import UINT32_MAX
 #include <cmath>    // from cmath import log

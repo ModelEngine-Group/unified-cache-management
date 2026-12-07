@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 file(GLOB_RECURSE UCM_HEALTH_BREAKER_STORE_CC_SOURCE_FILES "./cc/*.cc")
 add_library(healthbreakerstore STATIC ${UCM_HEALTH_BREAKER_STORE_CC_SOURCE_FILES})
 set_target_properties(healthbreakerstore PROPERTIES POSITION_INDEPENDENT_CODE ON)

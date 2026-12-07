@@ -1,3 +1,5 @@
+// Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 #ifndef SELECT_TOPK_BLOCK_H
 #define SELECT_TOPK_BLOCK_H
 

@@ -1,3 +1,5 @@
+// Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 #ifndef CAL_KPRE_AND_TOPK_H
 #define CAL_KPRE_AND_TOPK_H
 #include <atomic>

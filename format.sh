@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 check_command() {
     if ! command -v "$1" &> /dev/null; then

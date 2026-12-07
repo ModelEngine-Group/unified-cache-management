@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 add_library(delegator STATIC
     cc/delegator_copy_stream.cc
     cc/delegator_executor.cc

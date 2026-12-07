@@ -1,3 +1,5 @@
+// Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 #include "kv_metrics/ucm_metrics_backend.h"
 #include <chrono>
 #include <cstdlib>

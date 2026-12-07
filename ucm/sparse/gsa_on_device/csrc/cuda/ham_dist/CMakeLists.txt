@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 message(STATUS "Building ham_dist (hamming CUDA extension)...")
 
 # ---- CUDA toolchain ----

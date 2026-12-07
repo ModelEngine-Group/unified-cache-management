@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 """UCM Store V1 adapter used by SGLang's L1 external-cache linker."""
 
 from __future__ import annotations

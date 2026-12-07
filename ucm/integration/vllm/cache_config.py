@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 """Cache capacity, domain geometry and worker-local NUMA hints for KV and EC."""
 
 from typing import Any

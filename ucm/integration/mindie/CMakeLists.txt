@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 pybind11_add_module(
     uc_hash_ext
     hash_mindie/uc_hash_ext.cpp

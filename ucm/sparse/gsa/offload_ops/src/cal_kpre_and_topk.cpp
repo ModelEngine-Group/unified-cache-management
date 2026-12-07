@@ -1,3 +1,5 @@
+// Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 #include <thread>
 #include <iostream>
 #include "cal_kpre_and_topk.h"

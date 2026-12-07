@@ -1,3 +1,5 @@
+// Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 #ifndef KVSTAR_RETRIEVE_SIMD_COMPUTE_KERNEL_H
 #define KVSTAR_RETRIEVE_SIMD_COMPUTE_KERNEL_H
 
