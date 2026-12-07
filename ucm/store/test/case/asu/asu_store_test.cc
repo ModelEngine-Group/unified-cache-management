@@ -61,6 +61,9 @@ kv::MRHandle MakeTestMrHandle(std::uintptr_t value)
 
 struct FakeKvClientState {
     std::vector<UC::AsuStore::Config> initConfigs;
+    // The kv client config as handed to Init, so tests can assert how store settings
+    // are translated (including the merged NIDS attributes).
+    std::vector<kv::KvClientConfig> clientConfigs;
     std::vector<kv::KVBuffer> lastLoadEntries;
     std::vector<kv::KVBuffer> lastStoreEntries;
     std::vector<kv::MemoryRegion> registeredRegions;
@@ -84,7 +87,7 @@ public:
 
     kv::Status Init(const kv::KvClientConfig& config) override
     {
-        (void)config;
+        state_->clientConfigs.push_back(config);
         if (state_->failInit) { return NotInitialized(); }
         initialized_ = true;
         return kv::Status::OK();
@@ -598,6 +601,136 @@ TEST(UCAsuStoreTest, ParsesKvNamespaces)
         auto transportConfig = UC::AsuStore::BuildTransportConfig(state->initConfigs.back(), 0);
         EXPECT_EQ(transportConfig.attrs.at("kv_ns_id"), std::to_string(expected));
     }
+}
+
+TEST(UCAsuStoreTest, ParsesNidsBackendWithoutAsuIds)
+{
+    UC::AsuStore::AsuStore store;
+    auto state = UseFakeClient(store);
+    auto config = MakeBaseConfig();
+    config.Set("asu_backend", std::string{"nids"});
+    config.Set("asu_nids_main_config_path", std::string{"/tmp/nids-main.conf"});
+    config.Set("asu_nids_library_path", std::string{"/tmp/librdma.so"});
+
+    // NIDS routes from its own config files, so asu_ids/asu_ips are not required.
+    ASSERT_TRUE(store.Setup(config).Success());
+    ASSERT_EQ(state->initConfigs.size(), 1U);
+    EXPECT_EQ(state->initConfigs.back().backend, "nids");
+    EXPECT_EQ(state->initConfigs.back().nidsMainConfigPath, "/tmp/nids-main.conf");
+    EXPECT_EQ(state->initConfigs.back().nidsLibraryPath, "/tmp/librdma.so");
+    EXPECT_TRUE(state->initConfigs.back().asuIds.empty());
+}
+
+TEST(UCAsuStoreTest, NidsBackendRequiresAConfigPath)
+{
+    UC::AsuStore::AsuStore store;
+    UseFakeClient(store);
+    auto config = MakeBaseConfig();
+    config.Set("asu_backend", std::string{"nids"});
+
+    auto status = store.Setup(config);
+    ASSERT_TRUE(status.Failure());
+}
+
+TEST(UCAsuStoreTest, RejectsUnknownBackend)
+{
+    UC::AsuStore::AsuStore store;
+    UseFakeClient(store);
+    auto config = MakeBaseConfig();
+    config.Set("asu_backend", std::string{"bogus"});
+    config.Set("asu_ids", std::vector<ssize_t>{1001});
+
+    auto status = store.Setup(config);
+    ASSERT_TRUE(status.Failure());
+}
+
+TEST(UCAsuStoreTest, PropagatesDeviceIdToNidsBackend)
+{
+    auto config = MakeBaseConfig();
+    config.Set("asu_backend", std::string{"nids"});
+    config.Set("asu_nids_main_config_path", std::string{"/tmp/nids-main.conf"});
+    config.SetNumber("device_id", 3);
+
+    const auto asuConfig = UC::AsuStore::BuildKvClientConfig(config);
+    EXPECT_EQ(asuConfig.backend, kv::KvClientBackend::NIDS);
+    ASSERT_EQ(asuConfig.attrs.count("nids.device_id"), 1U);
+    EXPECT_EQ(asuConfig.attrs.at("nids.device_id"), "3");
+}
+
+TEST(UCAsuStoreTest, OmitsNegativeDeviceIdForNidsBackend)
+{
+    auto config = MakeBaseConfig();
+    config.Set("asu_backend", std::string{"nids"});
+    config.Set("asu_nids_main_config_path", std::string{"/tmp/nids-main.conf"});
+    config.SetNumber("device_id", -1);
+
+    // A negative id means "follow the current ACL device" (scheduler / PP>0 stages),
+    // so the key stays absent and the client's fallback chain applies.
+    const auto asuConfig = UC::AsuStore::BuildKvClientConfig(config);
+    EXPECT_EQ(asuConfig.attrs.count("nids.device_id"), 0U);
+}
+
+TEST(UCAsuStoreTest, UsesKvNamespaceListForNidsBackend)
+{
+    auto config = MakeBaseConfig();
+    config.Set("asu_backend", std::string{"nids"});
+    config.Set("asu_nids_main_config_path", std::string{"/tmp/nids-main.conf"});
+
+    const auto asuConfig = UC::AsuStore::BuildKvClientConfig(config);
+    ASSERT_EQ(asuConfig.attrs.count("nids.kv_ns_id"), 1U);
+    EXPECT_EQ(asuConfig.attrs.at("nids.kv_ns_id"), "100");
+}
+
+TEST(UCAsuStoreTest, UsesSecondNamespaceForFawaWaWithNids)
+{
+    auto config = MakeBaseConfig();
+    config.Set("asu_backend", std::string{"nids"});
+    config.Set("asu_nids_main_config_path", std::string{"/tmp/nids-main.conf"});
+    config.Set("unique_id", std::string{"engine_fawa_wa"});
+    config.Set("kv_ns_ids", std::vector<ssize_t>{100, 101});
+
+    const auto asuConfig = UC::AsuStore::BuildKvClientConfig(config);
+    ASSERT_EQ(asuConfig.attrs.count("nids.kv_ns_id"), 1U);
+    EXPECT_EQ(asuConfig.attrs.at("nids.kv_ns_id"), "101");
+}
+
+TEST(UCAsuStoreTest, MergesNidsSettingsWhenConfigFileSelectsBackend)
+{
+    constexpr const char* kConfigPath = "asu_store_nids_backend_from_file.conf";
+    {
+        std::ofstream configFile{kConfigPath};
+        ASSERT_TRUE(configFile.is_open());
+        configFile << "client.backend=nids\n";
+        configFile << "nids.main_config_path=/tmp/nids-main-from-file.conf\n";
+    }
+
+    UC::AsuStore::AsuStore store;
+    auto state = UseFakeClient(store);
+    auto config = MakeBaseConfig();
+    config.Set("asu_trans_provider_backend", std::string{"aicpu"});
+    config.Set("asu_config_path", std::string{kConfigPath});
+    config.Set("asu_nids_library_path", std::string{"/tmp/librdma-from-yaml.so"});
+    std::array<std::byte, kv::kAlignmentBytes> buffer{};
+    RegisterPersistentRanges(config, {
+                                         {buffer.data(), buffer.size()}
+    });
+
+    auto setupStatus = store.Setup(config);
+    std::remove(kConfigPath);
+    ASSERT_TRUE(setupStatus.Success()) << setupStatus.ToString();
+
+    ASSERT_EQ(state->clientConfigs.size(), 1U);
+    const auto& clientConfig = state->clientConfigs.back();
+    EXPECT_EQ(clientConfig.backend, kv::KvClientBackend::NIDS);
+    // The file names the backend and its main config; the YAML adds the library path,
+    // so a file that only selects the backend still gets the store-side settings.
+    ASSERT_EQ(clientConfig.attrs.count("nids.main_config_path"), 1U);
+    EXPECT_EQ(clientConfig.attrs.at("nids.main_config_path"), "/tmp/nids-main-from-file.conf");
+    ASSERT_EQ(clientConfig.attrs.count("nids.library_path"), 1U);
+    EXPECT_EQ(clientConfig.attrs.at("nids.library_path"), "/tmp/librdma-from-yaml.so");
+    // AsuStore does not pass IoOptions::kvns yet, so kv_ns_ids supplies the namespace.
+    ASSERT_EQ(clientConfig.attrs.count("nids.kv_ns_id"), 1U);
+    EXPECT_EQ(clientConfig.attrs.at("nids.kv_ns_id"), "100");
 }
 
 TEST(UCAsuStoreTest, PropagatesWaitTimeout)

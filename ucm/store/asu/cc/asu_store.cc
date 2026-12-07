@@ -195,9 +195,13 @@ kv::TransportConfig BuildTransportConfig(const Config& config, std::size_t index
     transportConfig.maxInflightBytes = config.maxInflightBytes;
     transportConfig.providerType = config.transProviderType;
 
-    // Set for all backends including fake
+    // Set for all backends including fake. Guard the index: when asu_config_path is
+    // used, CheckConfig does not require kv_ns_ids and this built config is discarded
+    // right after, but indexing an empty vector here would be undefined behaviour.
     const auto kvNsIndex = config.uniqueId.find("_fawa_wa") == std::string::npos ? 0 : 1;
-    transportConfig.attrs["kv_ns_id"] = std::to_string(config.kvNsIds[kvNsIndex]);
+    if (kvNsIndex < config.kvNsIds.size()) {
+        transportConfig.attrs["kv_ns_id"] = std::to_string(config.kvNsIds[kvNsIndex]);
+    }
     if (!config.localIp.empty()) { transportConfig.attrs["localIp"] = config.localIp; }
     transportConfig.attrs["sc"] = config.sc ? "true" : "false";
 
@@ -248,6 +252,38 @@ kv::TransportConfig BuildTransportConfig(const Config& config, std::size_t index
     return transportConfig;
 }
 
+// NIDS settings owned by the store. Applied both when the backend is selected in the
+// YAML and after asu_config_path replaced the client config wholesale, so a file that
+// only names the backend still gets these. emplace keeps file values authoritative.
+void ApplyNidsAttrs(const Config& config, kv::KvClientConfig& asuConfig)
+{
+    // AsuStore never passes IoOptions::kvns, so the namespace comes from kv_ns_ids with
+    // the same selection rule as the transport path. NIDS does not require one.
+    if (!config.kvNsIds.empty()) {
+        const auto kvNsIndex = config.uniqueId.find("_fawa_wa") == std::string::npos ? 0 : 1;
+        if (kvNsIndex < config.kvNsIds.size()) {
+            asuConfig.attrs.emplace("nids.kv_ns_id", std::to_string(config.kvNsIds[kvNsIndex]));
+        }
+    }
+    // Negative device_id means "follow the current ACL device" (the scheduler and the
+    // PP>0 stages use it), so only an explicit device is forwarded.
+    if (config.deviceId >= 0) {
+        asuConfig.attrs.emplace("nids.device_id", std::to_string(config.deviceId));
+    }
+    if (!config.nidsMainConfigPath.empty()) {
+        asuConfig.attrs.emplace("nids.main_config_path", config.nidsMainConfigPath);
+    }
+    if (!config.nidsEndpointConfigPath.empty()) {
+        asuConfig.attrs.emplace("nids.endpoint_config_path", config.nidsEndpointConfigPath);
+    }
+    if (!config.nidsAgentConfigPath.empty()) {
+        asuConfig.attrs.emplace("nids.agent_config_path", config.nidsAgentConfigPath);
+    }
+    if (!config.nidsLibraryPath.empty()) {
+        asuConfig.attrs.emplace("nids.library_path", config.nidsLibraryPath);
+    }
+}
+
 kv::KvClientConfig BuildKvClientConfig(const Config& config)
 {
     kv::KvClientConfig asuConfig;
@@ -259,6 +295,14 @@ kv::KvClientConfig BuildKvClientConfig(const Config& config)
     asuConfig.useBatchIoForSingleKey = config.useBatchIoForSingleKey;
     asuConfig.sharedProviderMode = static_cast<kv::SharedProviderMode>(config.sharedProviderMode);
     asuConfig.attrs = config.clientAttrs;
+
+    if (config.backend == "nids") {
+        // NIDS resolves routing from its own config files and has no transports.
+        asuConfig.backend = kv::KvClientBackend::NIDS;
+        ApplyNidsAttrs(config, asuConfig);
+        return asuConfig;
+    }
+
     asuConfig.transportConfigs.reserve(config.asuIds.size());
     for (std::size_t i = 0; i < config.asuIds.size(); ++i) {
         asuConfig.transportConfigs.emplace_back(BuildTransportConfig(config, i));
@@ -299,12 +343,34 @@ public:
 
         tensorLayout_ = ParseTensorLayout(config.tensorLayout);
         config_ = std::move(config);
-        client_ = CreateClient(config_);
 
         auto asuConfig = BuildKvClientConfig(config_);
         auto asuStatus = config_.configPath.empty()
                              ? kv::Status::OK()
                              : kv::KvClientConfig::LoadFromFile(config_.configPath, asuConfig);
+        // asu_config_path replaces the parsed client config wholesale. Re-apply the
+        // store's NIDS settings whenever the effective backend is NIDS - whether the
+        // YAML or the file itself selected it - because a file that only names the
+        // backend still needs the paths this store knows about. File values keep
+        // precedence: emplace never overwrites.
+        if (asuStatus.ok() && asuConfig.backend == kv::KvClientBackend::NIDS) {
+            ApplyNidsAttrs(config_, asuConfig);
+        }
+        if (asuStatus.ok()) {
+            backend_ = asuConfig.backend;
+            if (backend_ == kv::KvClientBackend::NIDS) {
+                // Only the client submission phase is client-timed; the operator times
+                // the IO wait, so these values no longer bound end-to-end latency.
+                UC_INFO(
+                    "ASU backend=nids: asu_wait_timeout_ms/asu_query_timeout_ms bound the client "
+                    "submission phase only; the NIDS operator times the IO wait.");
+            }
+            client_ = CreateClient(config_, asuConfig);
+            if (client_ == nullptr) {
+                asuStatus = kv::Status::Error(kv::StatusCode::INTERNAL_ERROR,
+                                              "kv client factory returned a null client");
+            }
+        }
         if (asuStatus.ok()) { asuStatus = client_->Init(asuConfig); }
         if (!asuStatus.ok()) {
             UC_ERROR("Failed to init ASU client: {}.", asuStatus.message);
@@ -312,7 +378,19 @@ public:
             return ConvertStatus(asuStatus);
         }
 
-        if (config_.deviceId >= 0 && !config_.gpuKvBufferAddrs.empty()) {
+        // ASU registers only when a device is claimed, keeping its behaviour unchanged.
+        // NIDS needs the buffers themselves: they are the MRs the library maps, and a
+        // missing device_id there just means "use the current ACL device".
+        const bool registerRequired =
+            !config_.gpuKvBufferAddrs.empty() &&
+            (config_.deviceId >= 0 || backend_ == kv::KvClientBackend::NIDS);
+        if (registerRequired) {
+            if (config_.deviceId < 0) {
+                UC_WARN(
+                    "ASU store owns device buffers while device_id is unset (-1): the client falls "
+                    "back to the current device; set device_id when this worker is bound to a "
+                    "specific card");
+            }
             std::vector<KVCacheRegistration> registrations;
             registrations.reserve(config_.gpuKvBufferAddrs.size());
             for (std::size_t index = 0; index < config_.gpuKvBufferAddrs.size(); ++index) {
@@ -568,6 +646,11 @@ private:
         inConfig.Get("enable_metrics", config.enableMetrics);
         inConfig.Get("asu_mode", config.mode);
         inConfig.Get("asu_config_path", config.configPath);
+        inConfig.Get("asu_backend", config.backend);
+        inConfig.Get("asu_nids_main_config_path", config.nidsMainConfigPath);
+        inConfig.Get("asu_nids_endpoint_config_path", config.nidsEndpointConfigPath);
+        inConfig.Get("asu_nids_agent_config_path", config.nidsAgentConfigPath);
+        inConfig.Get("asu_nids_library_path", config.nidsLibraryPath);
         inConfig.Get("asu_client_id", config.clientId);
         inConfig.Get("unique_id", config.uniqueId);
         inConfig.Get("asu_view_service_addrs", config.viewServiceAddrs);
@@ -673,90 +756,18 @@ private:
                 return Status::InvalidParam("invalid GPU KV cache range at index({})", index);
             }
         }
-        if (config.sharedProviderMode != 0 && config.sharedProviderMode != 1) {
-            return Status::InvalidParam("asu_shared_provider must be 0 or 1");
+        if (!config.backend.empty() && config.backend != "asu" && config.backend != "nids") {
+            return Status::InvalidParam("invalid asu_backend({}), expected asu or nids",
+                                        config.backend);
         }
+        const bool nidsBackend = config.backend == "nids";
+        // Checks shared by both backends.
         if (config.mode != "client" && config.mode != "transport") {
             return Status::InvalidParam("invalid asu_mode({})", config.mode);
-        }
-        if (config.configPath.empty() && config.asuIds.empty()) {
-            return Status::InvalidParam("invalid asu_ids");
-        }
-        if (std::any_of(config.asuIds.begin(), config.asuIds.end(),
-                        [](ssize_t nodeId) { return nodeId < 0; })) {
-            return Status::InvalidParam("asu_ids must not contain negative values");
-        }
-        auto sortedAsuIds = config.asuIds;
-        std::sort(sortedAsuIds.begin(), sortedAsuIds.end());
-        if (std::adjacent_find(sortedAsuIds.begin(), sortedAsuIds.end()) != sortedAsuIds.end()) {
-            return Status::InvalidParam("asu_ids must not contain duplicate values");
-        }
-        if (config.mode == "transport") {
-            if (config.configPath.empty() && config.asuIds.size() != 1) {
-                return Status::InvalidParam("transport mode requires exactly one asu_id");
-            }
-            if (!config.asuIps.empty() && config.asuIps.size() != 1) {
-                return Status::InvalidParam("transport mode requires at most one asu_ip");
-            }
-        }
-        if (!config.asuIps.empty() && config.asuIps.size() != config.asuIds.size()) {
-            return Status::InvalidParam("asu_ips size must match asu_ids size");
-        }
-        if (!config.asuIps.empty() && config.asuPorts.size() != config.asuIps.size()) {
-            return Status::InvalidParam("asu_ports size must match asu_ips size");
-        }
-        if (std::any_of(config.asuPorts.begin(), config.asuPorts.end(), [](ssize_t port) {
-                return port <= 0 ||
-                       static_cast<std::uint64_t>(port) > std::numeric_limits<std::uint16_t>::max();
-            })) {
-            return Status::InvalidParam("asu_ports values must be in range [1, 65535]");
-        }
-        if (config.configPath.empty()) {
-            const auto expectedKvNsCount = config.uniqueId.find("_fawa_") == std::string::npos
-                                               ? std::size_t{1}
-                                               : std::size_t{2};
-            if (config.kvNsIds.size() != expectedKvNsCount) {
-                return Status::InvalidParam("kv_ns_ids must contain exactly {} value(s)",
-                                            expectedKvNsCount);
-            }
-        }
-        if (config.transProviderType == kv::TransProviderType::UNSUPPORTED) {
-            return Status::Unsupported();
-        }
-        if (config.transProviderType == kv::TransProviderType::AICPU && config.configPath.empty()) {
-            const auto& protocol = config.aicpuHcommProtocol;
-            if (protocol != "ubg" && protocol != "ubc_ctp" && protocol != "ub" &&
-                protocol != "ub_ctp") {
-                return Status::InvalidParam(
-                    "asu_aicpu_hcomm_protocol must be ubg or ubc_ctp (ub/ub_ctp are CTP aliases)");
-            }
-            if (config.asuIps.empty() ||
-                std::any_of(config.asuIps.begin(), config.asuIps.end(),
-                            [](const std::string& address) { return address.empty(); })) {
-                return Status::InvalidParam("AICPU requires a nonempty asu_ips entry for each ASU");
-            }
-            if (config.localIp.empty() &&
-                std::all_of(config.aicpuLocalAddrs.begin(), config.aicpuLocalAddrs.end(),
-                            [](const std::string& address) { return address.empty(); })) {
-                return Status::InvalidParam("AICPU requires asu_aicpu_local_addrs or asu_local_ip");
-            }
-            if (config.aicpuSendTimeoutMs.has_value() &&
-                (*config.aicpuSendTimeoutMs == 0 ||
-                 *config.aicpuSendTimeoutMs > std::numeric_limits<std::uint32_t>::max())) {
-                return Status::InvalidParam("asu_aicpu_send_timeout_ms must be in [1, UINT32_MAX]");
-            }
-        }
-        if (config.transProviderType == kv::TransProviderType::FAKE && !config.configPath.empty()) {
-            return Status::InvalidParam(
-                "asu_trans_provider_backend=fake does not support asu_config_path");
         }
         if (!config.tensorLayout.empty() && config.tensorLayout != "mla" &&
             config.tensorLayout != "gqa" && config.tensorLayout != "hma") {
             return Status::InvalidParam("invalid tensor_layout({})", config.tensorLayout);
-        }
-        if (config.maxErrorCount == 0 ||
-            config.maxErrorCount > std::numeric_limits<std::uint32_t>::max()) {
-            return Status::InvalidParam("asu_max_error_count must be in uint32 range and nonzero");
         }
         if (config.waitTimeoutMs == 0) {
             return Status::InvalidParam("asu_wait_timeout_ms must be greater than zero");
@@ -764,21 +775,123 @@ private:
         if (config.queryTimeoutMs == 0) {
             return Status::InvalidParam("asu_query_timeout_ms must be greater than zero");
         }
-        if (config.transProviderType == kv::TransProviderType::FAKE &&
-            config.fakeBackendWorkerThreads == 0) {
-            return Status::InvalidParam(
-                "asu_fake_backend_worker_threads must be greater than zero");
-        }
         if (config.clientMaxInflightTasks > std::numeric_limits<std::uint32_t>::max()) {
             return Status::InvalidParam("asu_client_max_inflight_tasks exceeds uint32 range");
         }
-        if (config.transportMaxInflightTasks > std::numeric_limits<std::uint32_t>::max()) {
-            return Status::InvalidParam("asu_transport_max_inflight_tasks exceeds uint32 range");
-        }
-        if (config.completionPollSpinLimit == 0 ||
-            config.completionPollSpinLimit > std::numeric_limits<std::size_t>::max()) {
-            return Status::InvalidParam(
-                "asu_completion_poll_spin_limit must be a positive size_t value");
+        if (nidsBackend) {
+            // NIDS routes through its own files instead of ASU transports, so the
+            // parameters it needs are mandatory and the transport settings below are not
+            // inspected at all. endpoint/agent stay optional: the library derives the
+            // endpoint and runs without the agent unless a path is given.
+            if (config.nidsMainConfigPath.empty() && config.configPath.empty()) {
+                return Status::InvalidParam(
+                    "asu_backend=nids requires asu_nids_main_config_path or asu_config_path");
+            }
+            if (config.nidsLibraryPath.empty()) {
+                return Status::InvalidParam("asu_backend=nids requires asu_nids_library_path");
+            }
+        } else {
+            // ASU transport backend: transport and provider settings.
+            if (config.sharedProviderMode != 0 && config.sharedProviderMode != 1) {
+                return Status::InvalidParam("asu_shared_provider must be 0 or 1");
+            }
+            if (config.configPath.empty() && config.asuIds.empty()) {
+                return Status::InvalidParam("invalid asu_ids");
+            }
+            if (std::any_of(config.asuIds.begin(), config.asuIds.end(),
+                            [](ssize_t nodeId) { return nodeId < 0; })) {
+                return Status::InvalidParam("asu_ids must not contain negative values");
+            }
+            auto sortedAsuIds = config.asuIds;
+            std::sort(sortedAsuIds.begin(), sortedAsuIds.end());
+            if (std::adjacent_find(sortedAsuIds.begin(), sortedAsuIds.end()) !=
+                sortedAsuIds.end()) {
+                return Status::InvalidParam("asu_ids must not contain duplicate values");
+            }
+            if (config.mode == "transport") {
+                if (config.configPath.empty() && config.asuIds.size() != 1) {
+                    return Status::InvalidParam("transport mode requires exactly one asu_id");
+                }
+                if (!config.asuIps.empty() && config.asuIps.size() != 1) {
+                    return Status::InvalidParam("transport mode requires at most one asu_ip");
+                }
+            }
+            if (!config.asuIps.empty() && config.asuIps.size() != config.asuIds.size()) {
+                return Status::InvalidParam("asu_ips size must match asu_ids size");
+            }
+            if (!config.asuIps.empty() && config.asuPorts.size() != config.asuIps.size()) {
+                return Status::InvalidParam("asu_ports size must match asu_ips size");
+            }
+            if (std::any_of(config.asuPorts.begin(), config.asuPorts.end(), [](ssize_t port) {
+                    return port <= 0 || static_cast<std::uint64_t>(port) >
+                                            std::numeric_limits<std::uint16_t>::max();
+                })) {
+                return Status::InvalidParam("asu_ports values must be in range [1, 65535]");
+            }
+            if (config.configPath.empty()) {
+                const auto expectedKvNsCount = config.uniqueId.find("_fawa_") == std::string::npos
+                                                   ? std::size_t{1}
+                                                   : std::size_t{2};
+                if (config.kvNsIds.size() != expectedKvNsCount) {
+                    return Status::InvalidParam("kv_ns_ids must contain exactly {} value(s)",
+                                                expectedKvNsCount);
+                }
+            }
+            if (config.transProviderType == kv::TransProviderType::UNSUPPORTED) {
+                return Status::Unsupported();
+            }
+            if (config.transProviderType == kv::TransProviderType::AICPU &&
+                config.configPath.empty()) {
+                const auto& protocol = config.aicpuHcommProtocol;
+                if (protocol != "ubg" && protocol != "ubc_ctp" && protocol != "ub" &&
+                    protocol != "ub_ctp") {
+                    return Status::InvalidParam(
+                        "asu_aicpu_hcomm_protocol must be ubg or ubc_ctp (ub/ub_ctp are CTP "
+                        "aliases)");
+                }
+                if (config.asuIps.empty() ||
+                    std::any_of(config.asuIps.begin(), config.asuIps.end(),
+                                [](const std::string& address) { return address.empty(); })) {
+                    return Status::InvalidParam(
+                        "AICPU requires a nonempty asu_ips entry for each ASU");
+                }
+                if (config.localIp.empty() &&
+                    std::all_of(config.aicpuLocalAddrs.begin(), config.aicpuLocalAddrs.end(),
+                                [](const std::string& address) { return address.empty(); })) {
+                    return Status::InvalidParam(
+                        "AICPU requires asu_aicpu_local_addrs or asu_local_ip");
+                }
+                if (config.aicpuSendTimeoutMs.has_value() &&
+                    (*config.aicpuSendTimeoutMs == 0 ||
+                     *config.aicpuSendTimeoutMs > std::numeric_limits<std::uint32_t>::max())) {
+                    return Status::InvalidParam(
+                        "asu_aicpu_send_timeout_ms must be in [1, UINT32_MAX]");
+                }
+            }
+            if (config.transProviderType == kv::TransProviderType::FAKE &&
+                !config.configPath.empty()) {
+                return Status::InvalidParam(
+                    "asu_trans_provider_backend=fake does not support asu_config_path");
+            }
+            if (config.maxErrorCount == 0 ||
+                config.maxErrorCount > std::numeric_limits<std::uint32_t>::max()) {
+                return Status::InvalidParam(
+                    "asu_max_error_count must be in uint32 range and nonzero");
+            }
+            if (config.transProviderType == kv::TransProviderType::FAKE &&
+                config.fakeBackendWorkerThreads == 0) {
+                return Status::InvalidParam(
+                    "asu_fake_backend_worker_threads must be greater than zero");
+            }
+            if (config.transportMaxInflightTasks > std::numeric_limits<std::uint32_t>::max()) {
+                return Status::InvalidParam(
+                    "asu_transport_max_inflight_tasks exceeds uint32 range");
+            }
+            if (config.completionPollSpinLimit == 0 ||
+                config.completionPollSpinLimit > std::numeric_limits<std::size_t>::max()) {
+                return Status::InvalidParam(
+                    "asu_completion_poll_spin_limit must be a positive size_t value");
+            }
         }
         // Scheduler config check done
         if (config.deviceId < 0) { return Status::OK(); }
@@ -809,12 +922,16 @@ private:
         return Status::OK();
     }
 
-    std::unique_ptr<kv::KvClient> CreateClient(const Config& config)
+    std::unique_ptr<kv::KvClient> CreateClient(const Config& config,
+                                               const kv::KvClientConfig& clientConfig)
     {
 #ifdef ASU_BUILD_TESTS
+        // The test factory keeps its historical single-argument shape.
         if (clientFactory_) { return clientFactory_(config); }
+#else
+        (void)config;
 #endif
-        return kv::CreateKvClient();
+        return kv::CreateKvClient(clientConfig);
     }
 
     std::size_t ShardsPerBlock() const { return config_.blockSize / config_.shardSize; }
@@ -1006,6 +1123,8 @@ private:
 
     Config config_;
     TensorLayout tensorLayout_{TensorLayout::MLA};
+    // Backend actually selected for this instance; may come from asu_config_path.
+    kv::KvClientBackend backend_{kv::KvClientBackend::ASU_TRANSPORT};
     std::unique_ptr<kv::KvClient> client_;
     mutable std::mutex persistentRegionsMu_;
     std::vector<RegisteredPersistentRegion> persistentRegions_;

@@ -18,6 +18,13 @@ struct Config {
     bool enableMetrics{true};
     std::string mode{"client"};
     std::string configPath;
+    // Empty keeps the backend from asu_config_path (or the ASU transport default).
+    // "asu" or "nids" overrides it; "nids" selects the librdma.so client.
+    std::string backend;
+    std::string nidsMainConfigPath;
+    std::string nidsEndpointConfigPath;
+    std::string nidsAgentConfigPath;
+    std::string nidsLibraryPath;
     std::string clientId{"ucm-asu-store"};
     std::string uniqueId;
     std::vector<std::string> viewServiceAddrs;
