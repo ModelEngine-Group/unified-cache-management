@@ -472,29 +472,6 @@ int32_t nids_kv_exist(uint32_t kvnsid, const NidsKvBlockKey* keys, uint32_t coun
     return NIDS_KV_SUCCESS;
 }
 
-int32_t nids_kv_exist_prefix(uint32_t kvnsid, const NidsKvBlockKey* keys, uint32_t count,
-                             uint64_t* out_exists)
-{
-    uint32_t index;
-    if (keys == NULL || out_exists == NULL) { return NIDS_KV_ERR_INVALID_PARAM; }
-    if (g_exists_error != 0) { return g_exists_error; }
-
-    /* Optional gate: hold the call here so a test can prove other work proceeds. */
-    ++g_exist_entered;
-    while (g_exist_gate != 0) {
-        const struct timespec pause = {0, 1000000L};
-        nanosleep(&pause, NULL);
-    }
-
-    if (record_call(2, 0, kvnsid, NULL, keys, NULL, NULL, NULL, count) != NIDS_KV_SUCCESS) {
-        return NIDS_KV_ERR_INTERNAL;
-    }
-    for (index = 0; index < count; ++index) {
-        out_exists[index] = index < g_exists_len ? g_exists_map[index] : 1;
-    }
-    return NIDS_KV_SUCCESS;
-}
-
 int32_t nids_kv_delete(uint32_t kvnsid, const NidsKvBlockKey* keys, uint32_t count,
                        uint8_t* out_deleted, uint32_t* out_deleted_count)
 {
