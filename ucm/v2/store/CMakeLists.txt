@@ -28,4 +28,5 @@ function(ucm_add_store NAME)
     target_link_libraries(ucm_store_${NAME} PRIVATE ucm_store_${NAME}_core)
 endfunction()
 
+add_subdirectory(cache)
 add_subdirectory(posix)

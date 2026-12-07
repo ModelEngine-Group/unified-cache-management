@@ -8,6 +8,7 @@ target_link_libraries(ucm_v2_test
     ucm_common
     ucm_transfer_file
     ucm_transfer_memory
+    ucm_store_cache_core
     ucm_store_posix_core
     ucm_proxy_core
     GTest::gtest_main
