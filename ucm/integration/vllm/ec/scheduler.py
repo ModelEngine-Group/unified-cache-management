@@ -813,16 +813,32 @@ class ECScheduler:
                 hbm_hits_str = str(hbm_hits_val)
             else:
                 hbm_hits_str = "n/a"
-            logger.info(
-                "EC request summary: req=%s, total_items=%d, "
-                "kv_prefix_hits=%d, hbm_hits=%s, ucm_hits=%d, computed=%d",
-                req_id,
-                total_items,
-                kv_prefix_hits,
-                hbm_hits_str,
-                ucm_hits,
-                computed_val,
-            )
+            if (
+                kv_prefix_hits == total_items
+                and computed_val == 0
+                and ucm_hits == 0
+            ):
+                logger.info_limit(
+                    "EC request summary: req=%s, total_items=%d, "
+                    "kv_prefix_hits=%d, hbm_hits=%s, ucm_hits=%d, computed=%d",
+                    req_id,
+                    total_items,
+                    kv_prefix_hits,
+                    hbm_hits_str,
+                    ucm_hits,
+                    computed_val,
+                )
+            else:
+                logger.info(
+                    "EC request summary: req=%s, total_items=%d, "
+                    "kv_prefix_hits=%d, hbm_hits=%s, ucm_hits=%d, computed=%d",
+                    req_id,
+                    total_items,
+                    kv_prefix_hits,
+                    hbm_hits_str,
+                    ucm_hits,
+                    computed_val,
+                )
 
         for identifier in record.item_keys:
             entry = self._active_items.get(identifier)
