@@ -21,6 +21,11 @@ target_link_options(ucm_build_options INTERFACE
     -Wl,-z,relro,-z,now
     $<$<CONFIG:Release>:-s>)
 
+add_subdirectory(shared/vendor)
+add_subdirectory(common)
+add_subdirectory(shared/infra/logger)
+add_subdirectory(shared/metrics)
+
 if(UCM_MAJOR_VERSION STREQUAL "2")
     add_subdirectory(v2)
 endif()
