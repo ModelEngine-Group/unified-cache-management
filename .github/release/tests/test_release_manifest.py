@@ -66,6 +66,7 @@ def _plan() -> dict[str, object]:
             {
                 "id": "cuda129-cp312-amd64",
                 "dist_name": "uc-manager-cuda-cu129",
+                "host_libraries": [],
                 "wheel_version": "0.7.62rc1",
                 "python_abi": "cp312",
                 "cpu_arch": "amd64",
@@ -184,6 +185,7 @@ def _write_artifact_inputs(
                 "glibc_versions": ["GLIBC_2.2.5", "GLIBC_2.17"],
                 "glibc_floor": "GLIBC_2.17",
                 "external_library_roots": ["libcudart.so.12"],
+                "required_runtime_libraries": ["libcudart.so.12", "libdriver.so"],
                 "external_libraries": ["libcudart.so.12", "libdriver.so"],
                 "deferred_external_libraries": ["libdriver.so"],
                 "repair": {
