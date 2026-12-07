@@ -3086,6 +3086,63 @@ class ECConnectorMetricsAndLoggingTest(unittest.TestCase):
         self.assertIn("total_items=2", msg)
         self.assertIn("computed=1", msg)
 
+    def test_full_kv_prefix_hit_summary_uses_rate_limited_info(self):
+        mock_store = Mock()
+        mock_store.lookup_on_prefix.side_effect = lambda ids: -1
+        connector = _make_scheduler_connector(store=mock_store)
+        manager = EncoderCacheManager(cache_size=32)
+        connector.bind_encoder_cache_query(
+            manager.get_cached_num_encoder_embeds
+        )
+
+        # Full KV prefix hit with no new compute -> rate-limited info_limit.
+        kv_only = FakeRequest("req-kv-full", ("KV1", 4), ("KV2", 4))
+        kv_only.mm_features[0].mm_position.offset = 0
+        kv_only.mm_features[0].mm_position.length = 4
+        kv_only.mm_features[1].mm_position.offset = 4
+        kv_only.mm_features[1].mm_position.length = 4
+        self.assertTrue(connector.ensure_cache_available(kv_only, 8))
+        with self.assertLogs(ec_scheduler.logger, level="INFO") as captured:
+            connector.request_finished(kv_only)
+        self.assertEqual(len(captured.records), 1)
+        self.assertTrue(getattr(captured.records[0], "ucm_rate_limit", False))
+        self.assertIn("kv_prefix_hits=2", captured.records[0].getMessage())
+        self.assertIn("computed=0", captured.records[0].getMessage())
+
+        # Fresh HBM EC hit (not covered by KV prefix) -> unlimited info.
+        warm = FakeRequest("warm-hbm", ("HBM1", 4))
+        manager.allocate(warm, 0)
+        hbm_req = FakeRequest("req-hbm-hit", ("HBM1", 4))
+        hbm_req.mm_features[0].mm_position.offset = 10
+        hbm_req.mm_features[0].mm_position.length = 4
+        self.assertTrue(connector.ensure_cache_available(hbm_req, 0))
+        with self.assertLogs(ec_scheduler.logger, level="INFO") as captured:
+            connector.request_finished(hbm_req)
+        self.assertEqual(len(captured.records), 1)
+        self.assertFalse(getattr(captured.records[0], "ucm_rate_limit", False))
+        self.assertIn("hbm_hits=1", captured.records[0].getMessage())
+
+        # Partial KV prefix hit + new local compute -> unlimited info.
+        mixed = FakeRequest("req-kv-plus-new", ("KV1", 4), ("NEW1", 4))
+        mixed.mm_features[0].mm_position.offset = 0
+        mixed.mm_features[0].mm_position.length = 4
+        mixed.mm_features[1].mm_position.offset = 10
+        mixed.mm_features[1].mm_position.length = 4
+        self.assertTrue(connector.ensure_cache_available(mixed, 8))
+        connector.build_connector_meta(
+            SimpleNamespace(
+                num_scheduled_tokens={"req-kv-plus-new": 14},
+                free_encoder_mm_hashes=[],
+                scheduled_encoder_inputs={"req-kv-plus-new": [1]},
+            )
+        )
+        with self.assertLogs(ec_scheduler.logger, level="INFO") as captured:
+            connector.request_finished(mixed)
+        self.assertEqual(len(captured.records), 1)
+        self.assertFalse(getattr(captured.records[0], "ucm_rate_limit", False))
+        self.assertIn("kv_prefix_hits=1", captured.records[0].getMessage())
+        self.assertIn("computed=1", captured.records[0].getMessage())
+
     def test_epd_scheduler_records_polls_wait_fallback_timeout_and_layout(self):
         mock_store = Mock()
         mock_store.lookup.side_effect = lambda ids: [False] * len(ids)
