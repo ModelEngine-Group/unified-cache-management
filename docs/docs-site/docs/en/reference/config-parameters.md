@@ -62,7 +62,7 @@ These fields apply to pipelines containing Cache. Cache2 capacity is planned per
 
 Cache2 prefers the device affinity node when the worker can use it. When device affinity is missing or unavailable, Cache2 spreads workers round-robin across the worker's allowed NUMA nodes by device ID.
 
-For Dense models using vLLM-managed multiprocessing DP, `ENABLE_UCM_PATCH=1` lets UCM retain the launch-time local replica count on vLLM 0.28.0, 0.29.0 and 0.30.0. Set `cache_buffer_capacity_gb` to the node budget in this mode. Externally launched DP replicas supply their budget per replica.
+For Dense models using vLLM-managed multiprocessing DP, `ENABLE_UCM_PATCH=1` lets UCM retain the launch-time local replica count on vLLM 0.14.x through 0.30.x. Set `cache_buffer_capacity_gb` to the node budget in this mode. Externally launched DP replicas supply their budget per replica.
 
 | Parameter | Required | Type | Value Range | Description |
 | --- | --- | --- | --- | --- |

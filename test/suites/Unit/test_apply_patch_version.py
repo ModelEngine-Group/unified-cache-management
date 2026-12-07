@@ -56,7 +56,10 @@ def test_installed_versions_normalize_suffixes(raw_version, expected):
 @pytest.mark.parametrize(
     "vllm_version,supported",
     [
-        ("0.27.1", False),
+        ("0.13.0", False),
+        ("0.14.0", True),
+        ("0.17.0", True),
+        ("0.27.1", True),
         ("0.28.0", True),
         ("0.29.0", True),
         ("0.30.0", True),

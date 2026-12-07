@@ -1,8 +1,49 @@
 """Keep the launch-time local DP count when vLLM isolates a Dense replica."""
 
 from functools import wraps
+from inspect import signature
 
 from ucm.integration.vllm.patch.utils import patch_or_inject, when_imported
+
+
+def _uses_managed_mp(parallel):
+    return (
+        parallel.data_parallel_backend == "mp"
+        and parallel.distributed_executor_backend in (None, "mp", "uni")
+        and not parallel.data_parallel_external_lb
+    )
+
+
+@when_imported("vllm.v1.engine.utils")
+def patch_mp_engine_launch(module):
+    manager = getattr(module, "CoreEngineProcManager", None)
+    if manager is None:
+        return
+
+    original = manager.__init__
+    try:
+        launch_signature = signature(original)
+    except (TypeError, ValueError):
+        return
+    if not {"local_engine_count", "vllm_config"} <= launch_signature.parameters.keys():
+        return
+
+    @wraps(original)
+    def init(self, *args, **kwargs):
+        launch = launch_signature.bind(self, *args, **kwargs).arguments
+        local_count = launch["local_engine_count"]
+        config = launch["vllm_config"]
+        parallel = config.parallel_config
+        if (
+            local_count > 1
+            and getattr(config.model_config, "is_moe", None) is False
+            and _uses_managed_mp(parallel)
+        ):
+            # vLLM serializes this config when it starts each EngineCore.
+            parallel._ucm_launch_local_dp_size = local_count
+        return original(self, *args, **kwargs)
+
+    patch_or_inject(manager, "__init__", init)
 
 
 @when_imported("vllm.config.parallel")
@@ -18,11 +59,10 @@ def patch_independent_dp_reconfiguration(module):
         local_count = self.data_parallel_size_local
         if (
             local_count > 1
-            and self.data_parallel_backend == "mp"
-            and self.distributed_executor_backend in (None, "mp", "uni")
-            and not self.data_parallel_external_lb
+            and _uses_managed_mp(self)
+            and not hasattr(self, "_ucm_launch_local_dp_size")
         ):
-            # Keep the capacity divisor before vLLM switches to DP=1.
+            # Also cover direct calls that bypass the engine launch manager.
             self._ucm_launch_local_dp_size = local_count
         return original(self, *args, **kwargs)
 

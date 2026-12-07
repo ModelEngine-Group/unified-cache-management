@@ -1690,10 +1690,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             ]
         config["unique_id"] = f"{self.unique_id}_fawa_{store_suffix}"
         self._namespace_storage_backends(config, store_suffix)
-        dp_rank = self._vllm_config.parallel_config.data_parallel_rank
-        config["posix_gc_enable"] = (
-            self._role != KVConnectorRole.WORKER and dp_rank == 0
-        )
+        config["posix_gc_enable"] = self._gc_owner
         if config.get("posix_capacity_gb", None) is not None:
             config["posix_capacity_gb"] = int(config["posix_capacity_gb"]) // 2
         return name, module_path, config

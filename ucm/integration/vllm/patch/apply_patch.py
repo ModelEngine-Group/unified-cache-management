@@ -219,7 +219,7 @@ def apply_all_patches() -> None:
         if version is None:
             raise ValueError("Could not detect vLLM version")
 
-        if version in {"0.28.0", "0.29.0", "0.30.0"}:
+        if version.startswith(tuple(f"0.{minor}." for minor in range(14, 31))):
             import ucm.integration.vllm.patch.dense_dp_capacity_patch
 
         supported_versions = get_supported_versions()

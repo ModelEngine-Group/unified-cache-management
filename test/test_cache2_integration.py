@@ -1,12 +1,15 @@
 """CPU-only coverage of Cache2 geometry and absolute MLA dump ownership."""
 
 import ast
+import copy
+import pickle
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 from types import ModuleType
 from types import SimpleNamespace as NS
+from typing import Optional
 from unittest.mock import Mock
 
 import pytest
@@ -306,6 +309,61 @@ def test_dense_capacity_captures_local_count_for_managed_mp_only(
 
 
 @pytest.mark.parametrize(
+    "is_moe,local_count,launch,expected_count",
+    [
+        (False, 8, {}, 8),
+        (False, 1, {}, None),
+        (True, 8, {}, None),
+        (False, 8, {"data_parallel_backend": "ray"}, None),
+        (False, 8, {"distributed_executor_backend": "ray"}, None),
+        (False, 8, {"data_parallel_external_lb": True}, None),
+        (False, 8, {"distributed_executor_backend": "external_launcher"}, None),
+    ],
+)
+@pytest.mark.parametrize("legacy_signature", [False, True])
+def test_dense_capacity_captured_before_engine_process_start(
+    is_moe, local_count, launch, expected_count, legacy_signature
+):
+    patch = load_cpu_module(
+        "ucm/integration/vllm/patch/dense_dp_capacity_patch.py",
+        patch_or_inject=setattr,
+        when_imported=lambda _: lambda func: func,
+    )
+
+    class LegacyManager:
+        def __init__(self, target_fn, local_engine_count, vllm_config):
+            self.spawn_config = pickle.dumps(vllm_config)
+
+    class Manager:
+        def __init__(self, local_engine_count, vllm_config):
+            self.spawn_config = pickle.dumps(vllm_config)
+
+    manager_type = LegacyManager if legacy_signature else Manager
+    patch.patch_mp_engine_launch(NS(CoreEngineProcManager=manager_type))
+    options = dict(
+        data_parallel_backend="mp",
+        distributed_executor_backend="mp",
+        data_parallel_external_lb=False,
+        data_parallel_size_local=local_count,
+    )
+    config = NS(
+        parallel_config=NS(**(options | launch)), model_config=NS(is_moe=is_moe)
+    )
+    if legacy_signature:
+        manager = manager_type(None, local_count, config)
+    else:
+        manager = manager_type(local_engine_count=local_count, vllm_config=config)
+
+    worker = pickle.loads(manager.spawn_config).parallel_config
+    assert getattr(worker, "_ucm_launch_local_dp_size", None) == expected_count
+    if expected_count is not None:
+        worker.data_parallel_size_local = 1
+        capacity = {"cache_buffer_capacity_gb": 160}
+        cache_config.configure_cache_capacity(capacity, worker)
+        assert capacity["cache_buffer_capacity_gb"] == 20
+
+
+@pytest.mark.parametrize(
     "role,dp_index,owner",
     [("scheduler", 0, True), ("scheduler", 3, False), ("worker", 0, False)],
 )
@@ -331,6 +389,38 @@ def test_posix_gc_owner_uses_original_dp_index(role, dp_index, owner):
         ),
     )
     assert namespace["_gc_owner"].fget(connector) is owner
+
+    path = ROOT / "ucm/integration/vllm/hma_connector.py"
+    method = next(
+        node
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
+        if isinstance(node, ast.FunctionDef) and node.name == "_base_store_config"
+    )
+    namespace.update(copy=copy, Optional=Optional)
+    exec(
+        compile(ast.Module(body=[method], type_ignores=[]), str(path), "exec"),
+        namespace,
+    )
+    hma = type(
+        "HMAConnector",
+        (),
+        {
+            "_gc_owner": namespace["_gc_owner"],
+            "_base_store_config": namespace["_base_store_config"],
+        },
+    )()
+    hma.__dict__.update(
+        vars(connector),
+        connector_configs=[
+            {"ucm_connector_name": "UcmPipelineStore", "ucm_connector_config": {}}
+        ],
+        is_mla=False,
+        unique_id="test",
+        _namespace_storage_backends=Mock(),
+    )
+    for store in ("fa", "wa"):
+        _, _, config = hma._base_store_config(store)
+        assert config["posix_gc_enable"] is owner
 
 
 @pytest.mark.parametrize("dp_size", [0, -1])
