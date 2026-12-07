@@ -323,7 +323,6 @@ class UcmDirectStoreAdapter:
         parts = [
             f"{model_slug}-{model_fingerprint}",
             f"pp{int(self._identity.get('pp_rank', 0))}",
-            f"cp{int(self._identity.get('attn_cp_rank', 0))}",
         ]
         if not self._identity.get("rank_replicated", False):
             parts.append(f"tp{int(self._identity.get('tp_rank', 0))}")
