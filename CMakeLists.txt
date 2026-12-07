@@ -24,6 +24,12 @@ if(NOT UCM_MAJOR_VERSION STREQUAL "" AND NOT UCM_MAJOR_VERSION STREQUAL "2")
     message(FATAL_ERROR "UCM_MAJOR_VERSION must be empty or 2, got: '${UCM_MAJOR_VERSION}'")
 endif()
 
+if(BUILD_UNIT_TESTS)
+    enable_testing()
+endif()
+
+if(UCM_MAJOR_VERSION STREQUAL "")
+
 set(UCM_RUNTIME_ASCEND_FAMILY OFF)
 set(UCM_RUNTIME_ASCEND_IO_AGGREGATION OFF)
 set(UCM_RUNTIME_ASCEND_SDMA_DIRECT OFF)
@@ -35,15 +41,6 @@ elseif(RUNTIME_ENVIRONMENT STREQUAL "ascend-a3")
     set(UCM_RUNTIME_ASCEND_SDMA_DIRECT ON)
 elseif(RUNTIME_ENVIRONMENT STREQUAL "ascend-a5")
     set(UCM_RUNTIME_ASCEND_FAMILY ON)
-endif()
-
-if(BUILD_UNIT_TESTS)
-    enable_testing()
-endif()
-
-if(UCM_MAJOR_VERSION STREQUAL "2")
-    add_subdirectory(ucm/v2)
-    return()
 endif()
 
 execute_process(COMMAND git rev-parse HEAD OUTPUT_VARIABLE UCM_COMMIT_ID OUTPUT_STRIP_TRAILING_WHITESPACE)
@@ -68,10 +65,9 @@ else()
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${FLAGS_PUBLIC} ${FLAGS_RELEASE}")
 endif()
 
+endif()
+
 if(BUILD_UCM_ASU)
     add_subdirectory(kv_semantics)
 endif()
 add_subdirectory(ucm)
-if(BUILD_UNIT_TESTS)
-    add_subdirectory(test)
-endif()
