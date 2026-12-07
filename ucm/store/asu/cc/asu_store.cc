@@ -85,14 +85,6 @@ std::size_t AlignUp(std::size_t value, std::size_t alignment)
     return ((value + alignment - 1) / alignment) * alignment;
 }
 
-// A store takes part in KV transfers when it claims a device or owns device buffers;
-// only then do its tensor layout and HBM registration matter. Scheduler-side stores
-// claim neither and skip all layout work.
-bool HasTransferLayout(const Config& config)
-{
-    return config.deviceId >= 0 || !config.gpuKvBufferAddrs.empty();
-}
-
 std::uint64_t HashAsuKey(const Detail::BlockId& block)
 {
     static Detail::BlockIdHasher hasher;
@@ -203,13 +195,9 @@ kv::TransportConfig BuildTransportConfig(const Config& config, std::size_t index
     transportConfig.maxInflightBytes = config.maxInflightBytes;
     transportConfig.providerType = config.transProviderType;
 
-    // Set for all backends including fake. Guard the index: when asu_config_path is
-    // used, CheckConfig does not require kv_ns_ids and this built config is discarded
-    // right after, but indexing an empty vector here would be undefined behaviour.
+    // Set for all backends including fake
     const auto kvNsIndex = config.uniqueId.find("_fawa_wa") == std::string::npos ? 0 : 1;
-    if (kvNsIndex < config.kvNsIds.size()) {
-        transportConfig.attrs["kv_ns_id"] = std::to_string(config.kvNsIds[kvNsIndex]);
-    }
+    transportConfig.attrs["kv_ns_id"] = std::to_string(config.kvNsIds[kvNsIndex]);
     if (!config.localIp.empty()) { transportConfig.attrs["localIp"] = config.localIp; }
     transportConfig.attrs["sc"] = config.sc ? "true" : "false";
 
@@ -271,39 +259,6 @@ kv::KvClientConfig BuildKvClientConfig(const Config& config)
     asuConfig.useBatchIoForSingleKey = config.useBatchIoForSingleKey;
     asuConfig.sharedProviderMode = static_cast<kv::SharedProviderMode>(config.sharedProviderMode);
     asuConfig.attrs = config.clientAttrs;
-
-    if (config.backend == "nids") {
-        // NIDS resolves routing from its own config files and has no transports.
-        asuConfig.backend = kv::KvClientBackend::NIDS;
-        // AsuStore never passes IoOptions::kvns, so the namespace comes from
-        // kv_ns_ids with the same selection rule as the transport path. The NIDS
-        // backend does not require one: its routing lives in the library config.
-        if (!config.kvNsIds.empty()) {
-            const auto kvNsIndex = config.uniqueId.find("_fawa_wa") == std::string::npos ? 0 : 1;
-            if (kvNsIndex < config.kvNsIds.size()) {
-                asuConfig.attrs["nids.kv_ns_id"] = std::to_string(config.kvNsIds[kvNsIndex]);
-            }
-        }
-        // Negative device_id means "follow the current ACL device" (the scheduler and
-        // the PP>0 stages use it), so only an explicit device is forwarded.
-        if (config.deviceId >= 0) {
-            asuConfig.attrs["nids.device_id"] = std::to_string(config.deviceId);
-        }
-        if (!config.nidsMainConfigPath.empty()) {
-            asuConfig.attrs["nids.main_config_path"] = config.nidsMainConfigPath;
-        }
-        if (!config.nidsEndpointConfigPath.empty()) {
-            asuConfig.attrs["nids.endpoint_config_path"] = config.nidsEndpointConfigPath;
-        }
-        if (!config.nidsAgentConfigPath.empty()) {
-            asuConfig.attrs["nids.agent_config_path"] = config.nidsAgentConfigPath;
-        }
-        if (!config.nidsLibraryPath.empty()) {
-            asuConfig.attrs["nids.library_path"] = config.nidsLibraryPath;
-        }
-        return asuConfig;
-    }
-
     asuConfig.transportConfigs.reserve(config.asuIds.size());
     for (std::size_t i = 0; i < config.asuIds.size(); ++i) {
         asuConfig.transportConfigs.emplace_back(BuildTransportConfig(config, i));
@@ -344,36 +299,12 @@ public:
 
         tensorLayout_ = ParseTensorLayout(config.tensorLayout);
         config_ = std::move(config);
+        client_ = CreateClient(config_);
 
         auto asuConfig = BuildKvClientConfig(config_);
         auto asuStatus = config_.configPath.empty()
                              ? kv::Status::OK()
                              : kv::KvClientConfig::LoadFromFile(config_.configPath, asuConfig);
-        if (asuStatus.ok() && config_.backend == "nids") {
-            // asu_config_path replaces the parsed client config wholesale, so the
-            // explicit YAML selection and any paths it supplied are re-applied. File
-            // values keep precedence because emplace never overwrites.
-            auto fromYaml = BuildKvClientConfig(config_);
-            asuConfig.backend = kv::KvClientBackend::NIDS;
-            for (const auto& item : fromYaml.attrs) {
-                if (item.first.rfind("nids.", 0) == 0) { asuConfig.attrs.emplace(item); }
-            }
-        }
-        if (asuStatus.ok()) {
-            backend_ = asuConfig.backend;
-            if (backend_ == kv::KvClientBackend::NIDS) {
-                // Only the client submission phase is client-timed; the operator times
-                // the IO wait, so these values no longer bound end-to-end latency.
-                UC_INFO(
-                    "ASU backend=nids: asu_wait_timeout_ms/asu_query_timeout_ms bound the client "
-                    "submission phase only; the NIDS operator times the IO wait.");
-            }
-            client_ = CreateClient(config_, asuConfig);
-            if (client_ == nullptr) {
-                asuStatus = kv::Status::Error(kv::StatusCode::INTERNAL_ERROR,
-                                              "kv client factory returned a null client");
-            }
-        }
         if (asuStatus.ok()) { asuStatus = client_->Init(asuConfig); }
         if (!asuStatus.ok()) {
             UC_ERROR("Failed to init ASU client: {}.", asuStatus.message);
@@ -381,16 +312,7 @@ public:
             return ConvertStatus(asuStatus);
         }
 
-        // Registration needs buffers; whether the layout is normalized and validated is
-        // decided by HasTransferLayout, which also accepts a claimed device.
-        const bool registerRequired = !config_.gpuKvBufferAddrs.empty();
-        if (registerRequired) {
-            if (config_.deviceId < 0) {
-                UC_WARN(
-                    "ASU store owns device buffers while device_id is unset (-1): the client falls "
-                    "back to the current device; set device_id when this worker is bound to a "
-                    "specific card");
-            }
+        if (config_.deviceId >= 0 && !config_.gpuKvBufferAddrs.empty()) {
             std::vector<KVCacheRegistration> registrations;
             registrations.reserve(config_.gpuKvBufferAddrs.size());
             for (std::size_t index = 0; index < config_.gpuKvBufferAddrs.size(); ++index) {
@@ -646,11 +568,6 @@ private:
         inConfig.Get("enable_metrics", config.enableMetrics);
         inConfig.Get("asu_mode", config.mode);
         inConfig.Get("asu_config_path", config.configPath);
-        inConfig.Get("asu_backend", config.backend);
-        inConfig.Get("asu_nids_main_config_path", config.nidsMainConfigPath);
-        inConfig.Get("asu_nids_endpoint_config_path", config.nidsEndpointConfigPath);
-        inConfig.Get("asu_nids_agent_config_path", config.nidsAgentConfigPath);
-        inConfig.Get("asu_nids_library_path", config.nidsLibraryPath);
         inConfig.Get("asu_client_id", config.clientId);
         inConfig.Get("unique_id", config.uniqueId);
         inConfig.Get("asu_view_service_addrs", config.viewServiceAddrs);
@@ -726,9 +643,7 @@ private:
 
     void NormalizeAsuShardConfig(Config& config)
     {
-        // A store that claims a device or owns device buffers takes part in transfers,
-        // so its layout has to be aligned. Scheduler-side stores do neither and skip.
-        if (!HasTransferLayout(config) || config.tensorSizes.empty() || config.shardSize == 0 ||
+        if (config.deviceId < 0 || config.tensorSizes.empty() || config.shardSize == 0 ||
             config.blockSize == 0) {
             return;
         }
@@ -758,26 +673,13 @@ private:
                 return Status::InvalidParam("invalid GPU KV cache range at index({})", index);
             }
         }
-        if (!config.backend.empty() && config.backend != "asu" && config.backend != "nids") {
-            return Status::InvalidParam("invalid asu_backend({}), expected asu or nids",
-                                        config.backend);
-        }
-        const bool nidsBackend = config.backend == "nids";
-        if (!nidsBackend && config.sharedProviderMode != 0 && config.sharedProviderMode != 1) {
+        if (config.sharedProviderMode != 0 && config.sharedProviderMode != 1) {
             return Status::InvalidParam("asu_shared_provider must be 0 or 1");
         }
         if (config.mode != "client" && config.mode != "transport") {
             return Status::InvalidParam("invalid asu_mode({})", config.mode);
         }
-        if (nidsBackend) {
-            // NIDS routes from its own config files; asu_ids and endpoints are unused,
-            // and so is the namespace: routing comes from the library configuration and
-            // kvnsid is only passed through with each request.
-            if (config.nidsMainConfigPath.empty() && config.configPath.empty()) {
-                return Status::InvalidParam(
-                    "asu_backend=nids requires asu_nids_main_config_path or asu_config_path");
-            }
-        } else if (config.configPath.empty() && config.asuIds.empty()) {
+        if (config.configPath.empty() && config.asuIds.empty()) {
             return Status::InvalidParam("invalid asu_ids");
         }
         if (std::any_of(config.asuIds.begin(), config.asuIds.end(),
@@ -789,7 +691,7 @@ private:
         if (std::adjacent_find(sortedAsuIds.begin(), sortedAsuIds.end()) != sortedAsuIds.end()) {
             return Status::InvalidParam("asu_ids must not contain duplicate values");
         }
-        if (!nidsBackend && config.mode == "transport") {
+        if (config.mode == "transport") {
             if (config.configPath.empty() && config.asuIds.size() != 1) {
                 return Status::InvalidParam("transport mode requires exactly one asu_id");
             }
@@ -809,7 +711,7 @@ private:
             })) {
             return Status::InvalidParam("asu_ports values must be in range [1, 65535]");
         }
-        if (!nidsBackend && config.configPath.empty()) {
+        if (config.configPath.empty()) {
             const auto expectedKvNsCount = config.uniqueId.find("_fawa_") == std::string::npos
                                                ? std::size_t{1}
                                                : std::size_t{2};
@@ -818,11 +720,10 @@ private:
                                             expectedKvNsCount);
             }
         }
-        if (!nidsBackend && config.transProviderType == kv::TransProviderType::UNSUPPORTED) {
+        if (config.transProviderType == kv::TransProviderType::UNSUPPORTED) {
             return Status::Unsupported();
         }
-        if (!nidsBackend && config.transProviderType == kv::TransProviderType::AICPU &&
-            config.configPath.empty()) {
+        if (config.transProviderType == kv::TransProviderType::AICPU && config.configPath.empty()) {
             const auto& protocol = config.aicpuHcommProtocol;
             if (protocol != "ubg" && protocol != "ubc_ctp" && protocol != "ub" &&
                 protocol != "ub_ctp") {
@@ -845,8 +746,7 @@ private:
                 return Status::InvalidParam("asu_aicpu_send_timeout_ms must be in [1, UINT32_MAX]");
             }
         }
-        if (!nidsBackend && config.transProviderType == kv::TransProviderType::FAKE &&
-            !config.configPath.empty()) {
+        if (config.transProviderType == kv::TransProviderType::FAKE && !config.configPath.empty()) {
             return Status::InvalidParam(
                 "asu_trans_provider_backend=fake does not support asu_config_path");
         }
@@ -864,7 +764,7 @@ private:
         if (config.queryTimeoutMs == 0) {
             return Status::InvalidParam("asu_query_timeout_ms must be greater than zero");
         }
-        if (!nidsBackend && config.transProviderType == kv::TransProviderType::FAKE &&
+        if (config.transProviderType == kv::TransProviderType::FAKE &&
             config.fakeBackendWorkerThreads == 0) {
             return Status::InvalidParam(
                 "asu_fake_backend_worker_threads must be greater than zero");
@@ -880,10 +780,8 @@ private:
             return Status::InvalidParam(
                 "asu_completion_poll_spin_limit must be a positive size_t value");
         }
-        // Without a device and without buffers there is no transfer layout to validate:
-        // scheduler-side stores only query. Keying off both keeps a worker that owns
-        // buffers yet leaves device_id unset fully validated instead of skipping.
-        if (!HasTransferLayout(config)) { return Status::OK(); }
+        // Scheduler config check done
+        if (config.deviceId < 0) { return Status::OK(); }
 
         if (config.tensorSizes.empty()) { return Status::InvalidParam("invalid tensor size"); }
         if (config.tensorLayout == "gqa" &&
@@ -911,16 +809,12 @@ private:
         return Status::OK();
     }
 
-    std::unique_ptr<kv::KvClient> CreateClient(const Config& config,
-                                               const kv::KvClientConfig& clientConfig)
+    std::unique_ptr<kv::KvClient> CreateClient(const Config& config)
     {
 #ifdef ASU_BUILD_TESTS
-        // The test factory keeps its historical single-argument shape.
         if (clientFactory_) { return clientFactory_(config); }
-#else
-        (void)config;
 #endif
-        return kv::CreateKvClient(clientConfig);
+        return kv::CreateKvClient();
     }
 
     std::size_t ShardsPerBlock() const { return config_.blockSize / config_.shardSize; }
@@ -1112,8 +1006,6 @@ private:
 
     Config config_;
     TensorLayout tensorLayout_{TensorLayout::MLA};
-    // Backend actually selected for this instance; may come from asu_config_path.
-    kv::KvClientBackend backend_{kv::KvClientBackend::ASU_TRANSPORT};
     std::unique_ptr<kv::KvClient> client_;
     mutable std::mutex persistentRegionsMu_;
     std::vector<RegisteredPersistentRegion> persistentRegions_;
