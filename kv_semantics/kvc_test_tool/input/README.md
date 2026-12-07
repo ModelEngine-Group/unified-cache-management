@@ -28,6 +28,7 @@ value 是固定字段（op ns key offset length）之后的剩余全部内容，
 通用规则：
 - optype: get put exist delete，操作符只认这几个，大小写敏感
 - ns 是请求级 namespace 名，须写对端实际 namespace 名
+- offset 须 512 字节对齐（协议硬约束，违反启动报错，单 key 与 batch/生成式批同校验）；length 支持非 512 整数倍下发，是否接受由对端协议层按版本裁决
 - 命令与命令之间可插入 sleep x 模拟脉冲，所有线程同步暂停 X 秒
 - 任何非法输入数据都不会跳过或静默继续，直接返回启动错误，由管理员修正后重新启动
 - 不支持注释

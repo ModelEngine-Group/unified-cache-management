@@ -37,8 +37,6 @@
 
 namespace {
 
-constexpr double kSummaryQuantiles[] = {0.5, 0.9, 0.99};
-
 std::string BuildHttpResponse(const std::string &status, const std::string &contentType,
                               const std::string &body)
 {
@@ -62,6 +60,50 @@ bool SendAll(int fd, const char *data, std::size_t size)
 }
 #endif
 
+// 为全部指标行统一追加 client_id 标签（空值不改动，保持无 conf 场景输出不变）：
+// 有标签行插在 '{' 后作首标签，无标签行在指标名后补 '{client_id="..."}'
+void AppendClientIdLabel(std::string &text, const std::string &clientId)
+{
+    if (clientId.empty()) { return; }
+    std::string escaped;
+    for (char c : clientId) {
+        if (c == '\\' || c == '"') { escaped += '\\'; }
+        escaped += c;
+    }
+    std::string out;
+    out.reserve(text.size() + (escaped.size() + 16) * 32);
+    std::size_t pos = 0;
+    while (pos < text.size()) {
+        const std::size_t eol = text.find('\n', pos);
+        const std::size_t end = (eol == std::string::npos) ? text.size() : eol;
+        const std::string line = text.substr(pos, end - pos);
+        if (!line.empty() && line[0] != '#') {
+            const std::size_t brace = line.find('{');
+            const std::size_t space = line.find(' ');
+            if (brace != std::string::npos && (space == std::string::npos || brace < space)) {
+                out.append(line.substr(0, brace + 1));
+                out.append("client_id=\"");
+                out.append(escaped);
+                out.append("\",");
+                out.append(line.substr(brace + 1));
+            } else if (space != std::string::npos) {
+                out.append(line.substr(0, space));
+                out.append("{client_id=\"");
+                out.append(escaped);
+                out.append("\"}");
+                out.append(line.substr(space));
+            } else {
+                out.append(line);  // 无值行（防御，正常渲染不产生）
+            }
+        } else {
+            out.append(line);
+        }
+        out += '\n';
+        pos = (eol == std::string::npos) ? text.size() : eol + 1;
+    }
+    text = std::move(out);
+}
+
 }  // namespace
 
 std::uint64_t LatencyQuantileUs(std::vector<std::uint32_t> &samples, double quantile)
@@ -77,17 +119,17 @@ std::uint64_t LatencyQuantileUs(std::vector<std::uint32_t> &samples, double quan
 std::string RenderPrometheusText(const MetricsSnapshot &snapshot)
 {
     std::string text;
-    text.reserve(4096);
-    // ---- summary：分接口时延（分位 / 累计和 / 样本数）----
+    text.reserve(32768);
+    // ---- summary：分接口时延（滚动样本分位近似 / 累计和 / 样本数）----
     text +=
         "# HELP kvc_tt_io_duration_seconds Task-level IO latency (submit to completion) by "
-        "operation.\n";
+        "operation, rolling-sample approximated quantiles.\n";
     text += "# TYPE kvc_tt_io_duration_seconds summary\n";
     for (std::size_t op = 0; op < kOpTypeCount; ++op) {
         const char *const name = kOpNames[op];
         // 样本副本排序（快照入参只读）；滚动最近样本的分位近似
         std::vector<std::uint32_t> samples = snapshot.latencySamplesUs[op];
-        for (const double q : kSummaryQuantiles) {
+        for (const double q : kLatencyQuantiles) {
             const std::uint64_t us = LatencyQuantileUs(samples, q);
             if (snapshot.totals.tasksByOp[op] == 0) { continue; }
             text += fmt::format(
@@ -99,6 +141,30 @@ std::string RenderPrometheusText(const MetricsSnapshot &snapshot)
                             static_cast<double>(snapshot.totals.latencyNsByOp[op]) / 1e9);
         text += fmt::format("kvc_tt_io_duration_seconds_count{{op=\"{}\"}} {}\n", name,
                             snapshot.totals.tasksByOp[op]);
+    }
+    // ---- histogram：全程精确时延（对数桶，自启动累计；histogram_quantile 可跨实例聚合）----
+    text +=
+        "# HELP kvc_tt_io_duration_full_seconds Full-run task-level IO latency since start "
+        "(log buckets, exact, aggregable across instances).\n";
+    text += "# TYPE kvc_tt_io_duration_full_seconds histogram\n";
+    for (std::size_t op = 0; op < kOpTypeCount; ++op) {
+        const char *const name = kOpNames[op];
+        const LatencyHistogram &hist = snapshot.histogram;
+        std::uint64_t cumulative = 0;
+        for (std::size_t b = 0; b < kLatencyBucketCount; ++b) {
+            cumulative += hist.byOp[op][b];
+            const double leSeconds = LatencyBucketUpperBoundUs(b) / 1e6;
+            text += fmt::format(
+                "kvc_tt_io_duration_full_seconds_bucket{{op=\"{}\",le=\"{:g}\"}} "
+                "{}\n",
+                name, leSeconds, cumulative);
+        }
+        const std::uint64_t count = hist.SampleCount(op);
+        text += fmt::format("kvc_tt_io_duration_full_seconds_bucket{{op=\"{}\",le=\"+Inf\"}} {}\n",
+                            name, count);
+        text += fmt::format("kvc_tt_io_duration_full_seconds_sum{{op=\"{}\"}} {:.9}\n", name,
+                            static_cast<double>(snapshot.totals.latencyNsByOp[op]) / 1e9);
+        text += fmt::format("kvc_tt_io_duration_full_seconds_count{{op=\"{}\"}} {}\n", name, count);
     }
     // ---- counter 族：分接口操作数与流量 ----
     text +=
@@ -131,6 +197,7 @@ std::string RenderPrometheusText(const MetricsSnapshot &snapshot)
     text += "# HELP kvc_tt_uptime_seconds Seconds since the scheduler run started.\n";
     text += "# TYPE kvc_tt_uptime_seconds gauge\n";
     text += fmt::format("kvc_tt_uptime_seconds {:.3}\n", snapshot.uptimeSecs);
+    AppendClientIdLabel(text, snapshot.clientId);
     return text;
 }
 

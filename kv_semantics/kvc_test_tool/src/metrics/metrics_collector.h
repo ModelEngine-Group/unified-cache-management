@@ -45,6 +45,7 @@ public:
     MetricsTotals GetTotals() const;
     void AppendLatencySamplesUs(
         std::vector<std::uint32_t> (&out)[kOpTypeCount]) const;  // 滚动最近样本
+    void AppendHistogram(LatencyHistogram &out) const;           // 全程直方图（自创建累计）
 
 private:
     std::atomic<std::uint64_t> ops_{0};
@@ -62,5 +63,7 @@ private:
     std::vector<std::uint32_t> latencySamples_[kOpTypeCount];
     std::size_t latencySamplePos_[kOpTypeCount] = {0};
     std::size_t latencySampleCount_[kOpTypeCount] = {0};
+    // 全程直方图与环形样本同锁同临界区（写侧零新增同步；快照读侧锁内拷贝）
+    LatencyHistogram histogram_;
     mutable std::mutex samplesMutex_;
 };

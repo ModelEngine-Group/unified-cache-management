@@ -93,38 +93,65 @@ void Executor::SetPerfMode(bool perf) { perf_ = perf; }
 
 void Executor::SetDetailValueLimit(std::size_t bytes) { detailValueLimit_ = bytes; }
 
-bool Executor::Execute(OpType op, const Request &request, std::string &err)
+bool Executor::Submit(OpType op, const Request &request, kv::TaskId &taskId, std::string &err)
 {
     if (client_ == nullptr) {
         err = "executor has no kv client bound";
         return false;
     }
+    bool submitted = false;
     switch (op) {
-        case OpType::QUERY: return QueryAndRecord(request, err);
-        case OpType::STORE: return StoreAndRecord(request, err);
-        case OpType::LOAD: return LoadAndRecord(request, err);
-        case OpType::DELETE: return DeleteAndRecord(request, err);
+        case OpType::QUERY:
+            submitted = client_->QueryAsync(request.keys, taskId, MakeIoOptions(request), err);
+            break;
+        case OpType::STORE:
+            submitted = client_->StoreAsync(request.entries, taskId, MakeIoOptions(request), err);
+            break;
+        case OpType::LOAD:
+            submitted = client_->LoadAsync(request.entries, taskId, MakeIoOptions(request), err);
+            break;
+        case OpType::DELETE:
+            submitted = client_->DeleteAsync(request.keys, taskId, MakeIoOptions(request), err);
+            break;
+    }
+    if (!submitted) {
+        LOG_ERROR("Executor: task submit failed: {}", err);
+        const std::size_t entryCount = (op == OpType::QUERY || op == OpType::DELETE)
+                                           ? request.keys.size()
+                                           : request.entries.size();
+        metrics_.RecordTask(op, entryCount, 0, false, 0);
+        return false;
+    }
+    return true;
+}
+
+bool Executor::Complete(OpType op, const Request &request, kv::TaskId taskId, std::int64_t startNs,
+                        std::string &err)
+{
+    kv::TaskResult result;
+    if (!client_->Wait(taskId, 0, result, err)) {
+        LOG_ERROR("Executor: task wait failed: {}", err);
+        const std::size_t entryCount = (op == OpType::QUERY || op == OpType::DELETE)
+                                           ? request.keys.size()
+                                           : request.entries.size();
+        metrics_.RecordTask(op, entryCount, 0, false, 0);
+        return false;
+    }
+    switch (op) {
+        case OpType::QUERY: return FinishQuery(request, result, startNs, err);
+        case OpType::STORE: return FinishStore(request, result, startNs, err);
+        case OpType::LOAD: return FinishLoad(request, result, startNs, err);
+        case OpType::DELETE: return FinishDelete(request, result, startNs, err);
     }
     err = "unknown op type";
     return false;
 }
 
-bool Executor::QueryAndRecord(const Request &request, std::string &err)
+bool Executor::FinishQuery(const Request &request, const kv::TaskResult &result,
+                           std::int64_t startNs, std::string &err)
 {
+    (void)err;  // 签名与其余 Finish 统一；query 完成路径无工具链失败场景
     const std::vector<kv::CacheKey> &keys = request.keys;
-    kv::TaskId taskId = kv::kInvalidTaskId;
-    const std::int64_t startNs = CurrentNs();
-    if (!client_->QueryAsync(keys, taskId, MakeIoOptions(request), err)) {
-        LOG_ERROR("Executor: query submit failed: {}", err);
-        metrics_.RecordTask(OpType::QUERY, keys.size(), 0, false, 0);
-        return false;
-    }
-    kv::TaskResult result;
-    if (!client_->Wait(taskId, 0, result, err)) {
-        LOG_ERROR("Executor: query wait failed: {}", err);
-        metrics_.RecordTask(OpType::QUERY, keys.size(), 0, false, 0);
-        return false;
-    }
     metrics_.RecordTask(OpType::QUERY, keys.size(), 0, true, CurrentNs() - startNs);
 
     // 任务级失败或结果缺失：观察记录，不算工具链失败（无可信逐 key 数据，不写明细）
@@ -153,22 +180,10 @@ bool Executor::QueryAndRecord(const Request &request, std::string &err)
     return true;
 }
 
-bool Executor::StoreAndRecord(const Request &request, std::string &err)
+bool Executor::FinishStore(const Request &request, const kv::TaskResult &result,
+                           std::int64_t startNs, std::string &err)
 {
     const std::vector<kv::KVBuffer> &entries = request.entries;
-    kv::TaskId taskId = kv::kInvalidTaskId;
-    const std::int64_t startNs = CurrentNs();
-    if (!client_->StoreAsync(entries, taskId, MakeIoOptions(request), err)) {
-        LOG_ERROR("Executor: store submit failed: {}", err);
-        metrics_.RecordTask(OpType::STORE, entries.size(), 0, false, 0);
-        return false;
-    }
-    kv::TaskResult result;
-    if (!client_->Wait(taskId, 0, result, err)) {
-        LOG_ERROR("Executor: store wait failed: {}", err);
-        metrics_.RecordTask(OpType::STORE, entries.size(), 0, false, 0);
-        return false;
-    }
 
     // entry 级失败计数为观察口径；流量只计成功 entry 字节
     const std::size_t failed = CountFailed(result, entries.size());
@@ -184,22 +199,10 @@ bool Executor::StoreAndRecord(const Request &request, std::string &err)
     return true;
 }
 
-bool Executor::LoadAndRecord(const Request &request, std::string &err)
+bool Executor::FinishLoad(const Request &request, const kv::TaskResult &result,
+                          std::int64_t startNs, std::string &err)
 {
     const std::vector<kv::KVBuffer> &entries = request.entries;
-    kv::TaskId taskId = kv::kInvalidTaskId;
-    const std::int64_t startNs = CurrentNs();
-    if (!client_->LoadAsync(entries, taskId, MakeIoOptions(request), err)) {
-        LOG_ERROR("Executor: load submit failed: {}", err);
-        metrics_.RecordTask(OpType::LOAD, entries.size(), 0, false, 0);
-        return false;
-    }
-    kv::TaskResult result;
-    if (!client_->Wait(taskId, 0, result, err)) {
-        LOG_ERROR("Executor: load wait failed: {}", err);
-        metrics_.RecordTask(OpType::LOAD, entries.size(), 0, false, 0);
-        return false;
-    }
 
     // entry 级分类优先（任务级 PARTIAL_FAILED 时 entryStatus 仍带逐项详情）：
     // 未命中计 notFound、其他计 error；读回内容不做自动比对，由明细日志人工核对
@@ -375,22 +378,11 @@ void Executor::WriteDeleteLog(const Request &request, std::uint64_t notFound, st
     LOG_INFO_OTHER("{}", line);
 }
 
-bool Executor::DeleteAndRecord(const Request &request, std::string &err)
+bool Executor::FinishDelete(const Request &request, const kv::TaskResult &result,
+                            std::int64_t startNs, std::string &err)
 {
+    (void)err;  // 签名与其余 Finish 统一；delete 完成路径无工具链失败场景
     const std::vector<kv::CacheKey> &keys = request.keys;
-    kv::TaskId taskId = kv::kInvalidTaskId;
-    const std::int64_t startNs = CurrentNs();
-    if (!client_->DeleteAsync(keys, taskId, MakeIoOptions(request), err)) {
-        LOG_ERROR("Executor: delete submit failed: {}", err);
-        metrics_.RecordTask(OpType::DELETE, keys.size(), 0, false, 0);
-        return false;
-    }
-    kv::TaskResult result;
-    if (!client_->Wait(taskId, 0, result, err)) {
-        LOG_ERROR("Executor: delete wait failed: {}", err);
-        metrics_.RecordTask(OpType::DELETE, keys.size(), 0, false, 0);
-        return false;
-    }
     metrics_.RecordTask(OpType::DELETE, keys.size(), 0, true, CurrentNs() - startNs);
 
     // entry 级分类优先；entryStatus 为空（任务未到 entry 层）时按任务级整体归类

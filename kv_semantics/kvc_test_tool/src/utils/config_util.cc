@@ -24,6 +24,7 @@
 
 #include "utils/config_util.h"
 #include <cstdint>
+#include <fstream>
 #include <stdexcept>
 #include <vector>
 #include "log/logger_manager.h"
@@ -152,6 +153,13 @@ bool ConfigUtil::Check(std::string &err)
               " (expected 1-65535)";
         return false;
     }
+
+    const int inflightCount = GetInflightCount();
+    if (inflightCount < 1) {
+        err = "invalid inflightcount: " + std::to_string(inflightCount) +
+              " (expected >= 1, 1 means one task in flight per worker)";
+        return false;
+    }
     return true;
 }
 
@@ -166,6 +174,7 @@ void ConfigUtil::Print() const
     LOG_INFO("autodisconnect={}", GetAutoDisconnect());
     LOG_INFO("ratelimit_mb={}", GetRateLimitMb());
     LOG_INFO("p99_interval_s={}", GetP99IntervalSecs());
+    LOG_INFO("inflightcount={}", GetInflightCount());
     LOG_INFO("metrics_exporter={}", GetMetricsExporter() ? "on" : "off");
     LOG_INFO("metrics_exporter_port={}", GetMetricsExporterPort());
     LOG_INFO("startcoreid={}", GetStartCoreId());
@@ -175,4 +184,23 @@ void ConfigUtil::Print() const
     LOG_INFO("buffertype={}", GetBufferType());
     LOG_INFO("deviceid={}", GetDeviceId());
     logConfig_.Print();
+}
+
+std::string ReadKvClientId(const std::string &confPath)
+{
+    std::ifstream file(confPath);
+    if (!file.is_open()) { return std::string(); }
+    std::string line;
+    while (std::getline(file, line)) {
+        // 与 kv client 库 config_utils 同键语义：client.clientId / client.client_id
+        line = Trim(line);
+        if (line.empty() || line[0] == '#') { continue; }
+        const std::size_t pos = line.find('=');
+        if (pos == std::string::npos) { continue; }
+        const std::string key = Trim(line.substr(0, pos));
+        if (key == "client.clientId" || key == "client.client_id") {
+            return Trim(line.substr(pos + 1));
+        }
+    }
+    return std::string();
 }
