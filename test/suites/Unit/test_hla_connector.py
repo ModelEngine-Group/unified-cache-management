@@ -13,6 +13,7 @@ import sys
 import time
 from collections import defaultdict
 from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Callable, List, Optional
@@ -174,6 +175,7 @@ def hla():
             "GroupInfo",
             "HLARequestMeta",
             "HLARequestDispatchMeta",
+            "HLADumpPlan",
             "HLAPendingLoad",
         }:
             nodes.append(node)
@@ -248,6 +250,7 @@ def hla():
         "defaultdict": defaultdict,
         "dataclass": dataclass,
         "field": field,
+        "cached_property": cached_property,
         "Callable": Callable,
         "List": List,
         "Optional": Optional,
@@ -2671,14 +2674,19 @@ def test_cuda_blhnc_rejects_overlapping_group_ranges(cuda_blhnc_layout):
         layout._build_layout(tensors)
 
 
+def test_layerwise_dump_groups_keep_interleaved_row_order(hla):
+    plan = hla.HLADumpPlan(group_ids=[2, 0, 2, 1, 0])
+    assert plan.rows_by_group == {2: [0, 2], 0: [1, 4], 1: [3]}
+
+
 def test_layerwise_pinned_dump_waits_for_last_shard(hla):
     worker = object.__new__(hla.UCMHybridLinearAttentionLayerWiseConnector)
     worker.need_load = False
     worker._connector_metadata = SimpleNamespace(dump_job_ids={"req": 3, "other": 4})
     worker.layer_order = []
     worker._dump_plan = {
-        3: ([], [], [], {"job3:req"}, {}),
-        4: ([], [], [], {"job4:other"}, {}),
+        3: hla.HLADumpPlan(contexts={"job3:req"}),
+        4: hla.HLADumpPlan(contexts={"job4:other"}),
     }
     worker._ensure_dump_plan = MagicMock()
     worker._submit_unowned_slot_dumps = MagicMock()

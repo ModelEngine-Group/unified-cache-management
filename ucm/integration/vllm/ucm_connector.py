@@ -1655,6 +1655,7 @@ class UCMWorkerMetadata(KVConnectorWorkerMetadata):
     missing_reqs: set[str] = field(default_factory=set)
     missing_blocks: set[bytes] = field(default_factory=set)
     dump_succeeded_blocks: set[bytes] = field(default_factory=set)
+    # Dump job ID -> number of workers reporting completion in this metadata.
     completed_dump_jobs: dict[int, int] = field(default_factory=dict)
     # Per-stage dump success while aggregating: a flat set cannot fold per stage.
     dump_succeeded_by_stage: dict[int, set[bytes]] = field(default_factory=dict)
@@ -1721,6 +1722,10 @@ class UCMDirectConnector(KVConnectorBase_V1):
             kv_cache_config=kv_cache_config,
         )
         self.use_layerwise = False
+        self._dump_pool = None
+        # Dump job ID -> (pinned GPU blocks, workers yet to report completion).
+        self._pinned_jobs = {}
+        self._next_dump_job = 0
         self._is_pp = vllm_config.parallel_config.pipeline_parallel_size > 1
         if self._is_pp:
             # Worker geometry determines each stage's store; create scheduler
@@ -3102,10 +3107,8 @@ class UCMDirectConnector(KVConnectorBase_V1):
         meta.pp_rank = get_pp_group().rank_in_group
         return meta
 
-    def _bind_dump_pool(self, pool) -> None:
+    def bind_gpu_block_pool(self, pool) -> None:
         self._dump_pool = pool
-        self._pinned_jobs = {}
-        self._next_dump_job = 0
 
     def _pin_dump_blocks(self, block_ids) -> int | None:
         pool = self._dump_pool
@@ -3126,7 +3129,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
         return job
 
     def has_pending_push_work(self) -> bool:
-        return bool(getattr(self, "_pinned_jobs", None))
+        return bool(self._pinned_jobs)
 
     def _release_completed_dump_blocks(self, meta: UCMWorkerMetadata) -> None:
         for job, count in meta.completed_dump_jobs.items():
@@ -4639,13 +4642,10 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
         return self.connector.get_transfer_results(finished_req_ids)
 
     def bind_gpu_block_pool(self, pool):
-        bind = getattr(self.connector, "bind_gpu_block_pool", None)
-        if bind is not None and hasattr(KVConnectorBase_V1, "has_pending_push_work"):
-            bind(pool)
+        self.connector.bind_gpu_block_pool(pool)
 
     def has_pending_push_work(self):
-        pending = getattr(self.connector, "has_pending_push_work", None)
-        return bool(pending and pending())
+        return self.connector.has_pending_push_work()
 
     def shutdown(self) -> None:
         shutdown = getattr(self.connector, "shutdown", None)

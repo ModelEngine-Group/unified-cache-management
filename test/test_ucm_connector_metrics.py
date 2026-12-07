@@ -3428,7 +3428,9 @@ def test_request_dump_jobs_release_shared_blocks_after_last_rank():
     connector._vllm_config = SimpleNamespace(
         parallel_config=SimpleNamespace(world_size=2)
     )
-    connector._bind_dump_pool(
+    connector._pinned_jobs = {}
+    connector._next_dump_job = 0
+    connector.bind_gpu_block_pool(
         SimpleNamespace(
             blocks=list(range(4)),
             null_block=SimpleNamespace(block_id=0),
@@ -3438,6 +3440,9 @@ def test_request_dump_jobs_release_shared_blocks_after_last_rank():
     )
     a = connector._pin_dump_blocks([1, 2, 1])
     b = connector._pin_dump_blocks([1, 3])
+    connector.bind_gpu_block_pool(connector._dump_pool)
+    assert connector._next_dump_job == 2
+    assert set(connector._pinned_jobs) == {a, b}
     assert refs == [0, 2, 1, 1]
     connector._release_completed_dump_blocks(
         SimpleNamespace(completed_dump_jobs={a: 1, b: 2})
@@ -3498,6 +3503,23 @@ def test_fawa_failed_dump_poll_drains_before_retiring(wait_fails):
     worker._poll_completed_dump_tasks()
     assert store.wait.call_count == 1
     worker.device.destroy_event_handle.assert_called_once_with(7)
+
+
+def test_fawa_shutdown_drains_outstanding_dump_once():
+    from ucm.integration.vllm.hma_connector import FAWADumpTask, UCMFAWAConnector
+
+    worker = _async_fawa_worker()
+    task = object()
+    del worker._drain_best_effort_dump_tasks
+    worker.tp_dump_tasks = {
+        ("req",): [FAWADumpTask("WA", worker.wa_store, task, 1, 17)]
+    }
+    worker._rank_consistency = Mock()
+    worker.shutdown()
+    worker.shutdown()
+    worker._rank_consistency.wait_dump.assert_called_once_with(task)
+    assert worker.device.destroyed == [17]
+    assert not worker.tp_dump_tasks
 
 
 def test_fawa_records_submitted_save_bytes():

@@ -2447,15 +2447,9 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         )
         return meta
 
-    def bind_gpu_block_pool(self, pool) -> None:
-        self._bind_dump_pool(pool)
-
     def build_connector_worker_meta(self):
         if getattr(self, "_local_dump_jobs", None):
-            self._poll_completed_dump_tasks()
-            active = {
-                task.job_id for tasks in self.tp_dump_tasks.values() for task in tasks
-            }
+            active = self._poll_completed_dump_tasks()
             done = self._local_dump_jobs - active
             self._connector_worker_meta.completed_dump_jobs.update(
                 dict.fromkeys(done, 1)
@@ -3008,7 +3002,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         if fa_dump_keys or wa_dump_keys:
             ucmmetrics.update_stats({"save_bytes_total": save_bytes})
 
-    def _poll_completed_dump_tasks(self) -> None:
+    def _poll_completed_dump_tasks(self) -> set[int]:
         """Reap completed dumps, draining unsettled tasks before retiring them.
 
         A failed poll does not tell us whether the device read finished, so the
@@ -3021,12 +3015,15 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         escaping the worker hook and leaking pinned blocks.
         """
 
+        active_jobs = set()
         for request_ids, dump_tasks in list(self.tp_dump_tasks.items()):
             in_flight_tasks = []
             for dump_task in dump_tasks:
                 try:
                     if not dump_task.store.check(dump_task.task):
                         in_flight_tasks.append(dump_task)
+                        if dump_task.job_id is not None:
+                            active_jobs.add(dump_task.job_id)
                         continue
                 except Exception as e:
                     # A failed poll says nothing about outstanding device reads.
@@ -3052,6 +3049,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                 self.tp_dump_tasks[request_ids] = in_flight_tasks
             else:
                 self.tp_dump_tasks.pop(request_ids, None)
+        return active_jobs
 
     def _drain_best_effort_dump_tasks(
         self, request_ids: Optional[set[str]] = None
@@ -3094,15 +3092,16 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         # Drain all previous-step dumps, not only explicitly preempted requests:
         # a running request's sliding-window blocks may also be recycled by the
         # next allocate_slots() call.
-        if not getattr(kv_connector_metadata, "pinned_dump", False):
-            self._drain_best_effort_dump_tasks()
         preempted_req_ids = (
             kv_connector_metadata
             if isinstance(kv_connector_metadata, set)
             else kv_connector_metadata.preempted_req_ids
         )
-        if preempted_req_ids:
+        if not getattr(kv_connector_metadata, "pinned_dump", False):
+            self._drain_best_effort_dump_tasks()
+        elif preempted_req_ids:
             self._drain_best_effort_dump_tasks(preempted_req_ids)
+        if preempted_req_ids:
             self._rank_consistency.finish_dump(preempted_req_ids)
             self._async_dump_req_ids.difference_update(preempted_req_ids)
 
@@ -3145,6 +3144,8 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         )
 
     def shutdown(self) -> None:
+        if getattr(self, "tp_dump_tasks", None):
+            self._drain_best_effort_dump_tasks()
         if self._pending_fawa_loads:
             self._poll_pending_fawa_loads(wait_all=True)
         self._release_bound_async_load_event()
