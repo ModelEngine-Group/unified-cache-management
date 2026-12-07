@@ -531,6 +531,14 @@ void KvClientNidsImpl::ControlLoop()
 {
     // exist/delete are synchronous ABI calls; running them here keeps a slow control
     // call from holding up the put_batch/get_batch submissions on the other thread.
+    runtime::Device device;
+    if (loopDeviceId_ >= 0) {
+        const auto status = device.Setup(loopDeviceId_);
+        if (!status.ok()) {
+            throw std::runtime_error("NIDS control loop cannot bind device " +
+                                     std::to_string(loopDeviceId_) + ": " + status.message);
+        }
+    }
     auto handler = [this](TaskPtr task) {
         if (task != nullptr) { ProcessTask(task); }
     };
@@ -546,6 +554,14 @@ void KvClientNidsImpl::ReaperLoop()
     // Waiting an abandoned task returns its stripe to the library; doing it here keeps
     // both submission threads clean. The loop drains leftovers after stop is set, so
     // nothing queued is postponed to shutdown.
+    runtime::Device device;
+    if (loopDeviceId_ >= 0) {
+        const auto status = device.Setup(loopDeviceId_);
+        if (!status.ok()) {
+            throw std::runtime_error("NIDS reaper loop cannot bind device " +
+                                     std::to_string(loopDeviceId_) + ": " + status.message);
+        }
+    }
     auto handler = [this](ReapRequest request) { Reap(request); };
     reapQueue_.ConsumerLoop(stopReaper_, producerMu_, reapCv_, handler);
     ReapRequest pending;
