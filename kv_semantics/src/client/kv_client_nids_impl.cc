@@ -26,7 +26,9 @@
 #include <chrono>
 #include <exception>
 #include <limits>
+#include <stdexcept>
 #include <utility>
+#include "device.h"
 #include "kv_metrics/metrics.h"
 #include "logger.h"
 #include "parser_common.h"
@@ -175,6 +177,7 @@ Status KvClientNidsImpl::Init(const KvClientConfig& config)
 
     keyResolver_ = CreateDefaultKeyResolver(config.keyResolution, configuredNamespaceId);
     configuredNamespaceId_ = configuredNamespaceId;
+    loopDeviceId_ = deviceId;
     maxIoCount_ = maxIoCount;
     shutdownWaiterTimeoutMs_ = shutdownWaiterTimeoutMs;
 
@@ -506,6 +509,14 @@ Status KvClientNidsImpl::StoreAsync(const std::vector<KVBuffer>& entries, TaskId
 
 void KvClientNidsImpl::WorkerLoop()
 {
+    runtime::Device device;
+    if (loopDeviceId_ >= 0) {
+        const auto status = device.Setup(loopDeviceId_);
+        if (!status.ok()) {
+            throw std::runtime_error("NIDS worker loop cannot bind device " +
+                                     std::to_string(loopDeviceId_) + ": " + status.message);
+        }
+    }
     auto handler = [this](TaskPtr task) {
         if (task != nullptr) { ProcessTask(task); }
     };

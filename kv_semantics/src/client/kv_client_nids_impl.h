@@ -202,6 +202,8 @@ private:
     nids::NidsApi api_{};
     std::unique_ptr<KeyResolver> keyResolver_;
     std::uint32_t configuredNamespaceId_{0};
+    // Device id WorkerLoop binds at thread start (nids.device_id fallback chain; -1 skips).
+    std::int32_t loopDeviceId_{-1};
     // Upper bound on IOs per request (nids.max_io_count, default 4096).
     std::size_t maxIoCount_{4096};
     // How long Shutdown waits for callers stuck inside nids_kv_wait.
