@@ -54,6 +54,42 @@ def test_installed_versions_normalize_suffixes(raw_version, expected):
 
 
 @pytest.mark.parametrize(
+    "vllm_version,supported",
+    [
+        ("0.27.1", False),
+        ("0.28.0", True),
+        ("0.29.0", True),
+        ("0.30.0", True),
+        ("0.31.0", False),
+    ],
+)
+@pytest.mark.parametrize("enabled", [False, True])
+def test_dense_dp_capacity_patch_requires_the_switch_and_supported_version(
+    vllm_version, supported, enabled
+):
+    module, _ = _load_apply_patch_module()
+    imported = []
+    original_import = __import__
+
+    def capture_import(name, globals=None, locals=None, fromlist=(), level=0):
+        if name.startswith("ucm.integration.vllm.patch."):
+            imported.append(name)
+            return MagicMock()
+        return original_import(name, globals, locals, fromlist, level)
+
+    with (
+        patch.object(module, "ENABLE_UCM_PATCH", enabled),
+        patch.object(module, "_read_vllm_version_raw", return_value=vllm_version),
+        patch.object(module, "_read_vllm_ascend_version_raw", return_value=None),
+        patch("builtins.__import__", side_effect=capture_import),
+    ):
+        module.apply_all_patches()
+
+    target = "ucm.integration.vllm.patch.dense_dp_capacity_patch"
+    assert (target in imported) is (enabled and supported)
+
+
+@pytest.mark.parametrize(
     "vllm_version,ascend_version,expected",
     [
         ("0.27.1", None, False),

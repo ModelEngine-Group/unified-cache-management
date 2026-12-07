@@ -12,8 +12,8 @@ def configure_cache_capacity(
 ) -> None:
     """Split the node budget across local DP domains and their Cache stores.
 
-    Pure external LB exposes one DP per service, not the physical node's DP
-    count. Keep its per-DP capacity and ask the deployer to divide the budget.
+    Use the launch-time local DP count if captured for an independent Dense
+    replica. External DP deployments provide capacity per replica.
     """
     capacity = config.get("cache_buffer_capacity_gb")
     if capacity is None:
@@ -22,10 +22,16 @@ def configure_cache_capacity(
     # Zero selects the C++ Cache default; never pass a rounded-down zero back.
     if capacity == 0:
         capacity = 160
-    external_lb = bool(getattr(parallel, "data_parallel_external_lb", False))
-    local_dp_size = (
-        1 if external_lb else int(getattr(parallel, "data_parallel_size_local", 1))
+    executor_backend = getattr(parallel, "distributed_executor_backend", None)
+    external_dp = (
+        getattr(parallel, "data_parallel_external_lb", False)
+        or executor_backend == "external_launcher"
     )
+    runtime_local_dp_size = getattr(parallel, "data_parallel_size_local", 1)
+    launch_local_dp_size = getattr(
+        parallel, "_ucm_launch_local_dp_size", runtime_local_dp_size
+    )
+    local_dp_size = 1 if external_dp else int(launch_local_dp_size)
     if local_dp_size <= 0 or stores_per_dp <= 0:
         raise ValueError(
             f"Invalid Cache capacity partition: local_dp_size={local_dp_size}, "
@@ -39,9 +45,9 @@ def configure_cache_capacity(
             f"local_dp_size={local_dp_size}, stores_per_dp={stores_per_dp}, "
             f"set at least {divisor}GB."
         )
-    if external_lb:
+    if external_dp:
         logger.warning_once(
-            "External DP load balancing: UCM cannot determine the physical "
+            "External DP launch: UCM cannot determine the physical "
             "node's DP count. cache_buffer_capacity_gb applies to each DP "
             "instance independently (FA/WA stores split it internally). "
             "If multiple DP instances share a node, manually set "
@@ -52,13 +58,18 @@ def configure_cache_capacity(
     config["cache_buffer_capacity_gb"] = per_store
     logger.info(
         "Cache capacity: configured=%sGB, local_dp_size=%s, stores_per_dp=%s, "
-        "per_store=%sGB, external_lb=%s.",
+        "per_store=%sGB, external_dp=%s.",
         capacity,
         local_dp_size,
         stores_per_dp,
         per_store,
-        external_lb,
+        external_dp,
     )
+
+
+def cache_dp_index(parallel: Any) -> int:
+    """Return the DP replica index from before independent engine setup."""
+    return getattr(parallel, "data_parallel_index", parallel.data_parallel_rank)
 
 
 def cache_rank_count(parallel: Any) -> int:

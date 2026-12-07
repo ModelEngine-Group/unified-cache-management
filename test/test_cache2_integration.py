@@ -14,7 +14,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def load_cpu_module(relative_path):
+def load_cpu_module(relative_path, **bindings):
     path = ROOT / relative_path
     source = ast.parse(path.read_text(encoding="utf-8"))
     source.body = [
@@ -25,6 +25,7 @@ def load_cpu_module(relative_path):
     module = ModuleType(path.stem)
     module.__file__ = str(path)
     module.init_logger = Mock(return_value=Mock())
+    module.__dict__.update(bindings)
     exec(compile(source, str(path), "exec"), module.__dict__)
     return module
 
@@ -234,14 +235,22 @@ def test_hybrid_lb_uses_local_dp_size_not_global_dp_size():
 
 
 @pytest.mark.parametrize("stores", [1, 2])
-def test_external_lb_keeps_per_dp_budget_and_warns(stores):
+@pytest.mark.parametrize(
+    "launch",
+    [
+        {"data_parallel_external_lb": True},
+        {"distributed_executor_backend": "external_launcher"},
+    ],
+)
+def test_external_lb_keeps_per_dp_budget_and_warns(stores, launch):
     config = {"cache_buffer_capacity_gb": 128}
     cache_config.configure_cache_capacity(
         config,
         parallel(
-            data_parallel_external_lb=True,
             data_parallel_size=8,
             data_parallel_size_local=1,
+            _ucm_launch_local_dp_size=8,
+            **launch,
         ),
         stores_per_dp=stores,
     )
@@ -249,6 +258,79 @@ def test_external_lb_keeps_per_dp_budget_and_warns(stores):
     message = cache_config.logger.warning_once.call_args.args[0]
     assert "manually set" in message
     assert "actual local DP count" in message
+
+
+@pytest.mark.parametrize(
+    "local_count,dp_backend,executor_backend,external_lb,expected",
+    [
+        (8, "mp", "mp", False, 20),
+        (2, "mp", "mp", False, 80),
+        (8, "mp", "uni", False, 20),
+        (8, "ray", "ray", False, 160),
+        (8, "mp", "ray", False, 160),
+        (8, "mp", "external_launcher", False, 160),
+        (8, "mp", "mp", True, 160),
+    ],
+)
+def test_dense_capacity_captures_local_count_for_managed_mp_only(
+    local_count, dp_backend, executor_backend, external_lb, expected
+):
+    patch = load_cpu_module(
+        "ucm/integration/vllm/patch/dense_dp_capacity_patch.py",
+        patch_or_inject=setattr,
+        when_imported=lambda _: lambda func: func,
+    )
+
+    class ParallelConfig:
+        data_parallel_size_local = local_count
+        data_parallel_rank = 3
+        data_parallel_backend = dp_backend
+        distributed_executor_backend = executor_backend
+        data_parallel_external_lb = external_lb
+
+        def reconfigure_for_independent_dp_rank(self):
+            self.data_parallel_size_local = 1
+            self.data_parallel_rank = 0
+
+    patch.patch_independent_dp_reconfiguration(NS(ParallelConfig=ParallelConfig))
+    parallel_config = ParallelConfig()
+    parallel_config.reconfigure_for_independent_dp_rank()
+    assert parallel_config.data_parallel_size_local == 1
+    assert parallel_config.data_parallel_rank == 0
+    assert getattr(parallel_config, "_ucm_launch_local_dp_size", None) == (
+        local_count if expected < 160 else None
+    )
+    config = {"cache_buffer_capacity_gb": 160}
+    cache_config.configure_cache_capacity(config, parallel_config)
+    assert config["cache_buffer_capacity_gb"] == expected
+
+
+@pytest.mark.parametrize(
+    "role,dp_index,owner",
+    [("scheduler", 0, True), ("scheduler", 3, False), ("worker", 0, False)],
+)
+def test_posix_gc_owner_uses_original_dp_index(role, dp_index, owner):
+    path = ROOT / "ucm/integration/vllm/ucm_connector.py"
+    method = next(
+        node
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
+        if isinstance(node, ast.FunctionDef) and node.name == "_gc_owner"
+    )
+    namespace = {
+        "KVConnectorRole": NS(SCHEDULER="scheduler"),
+        "cache_dp_index": cache_config.cache_dp_index,
+    }
+    exec(
+        compile(ast.Module(body=[method], type_ignores=[]), str(path), "exec"),
+        namespace,
+    )
+    connector = NS(
+        _role=role,
+        _vllm_config=NS(
+            parallel_config=NS(data_parallel_rank=0, data_parallel_index=dp_index)
+        ),
+    )
+    assert namespace["_gc_owner"].fget(connector) is owner
 
 
 @pytest.mark.parametrize("dp_size", [0, -1])
@@ -478,7 +560,10 @@ def test_invalid_device_id_warns_and_clears_fallback_rank(affinity):
 
 @pytest.mark.parametrize("worker", [False, True])
 @pytest.mark.parametrize("local_dp_size", [1, 2])
-def test_ec_store_configures_capacity_and_local_geometry(worker, local_dp_size):
+@pytest.mark.parametrize("dp_index", [0, 1])
+def test_ec_store_configures_capacity_and_local_geometry(
+    worker, local_dp_size, dp_index
+):
     path = ROOT / "ucm/integration/vllm/ucm_ec_connector.py"
     method = next(
         node
@@ -495,6 +580,7 @@ def test_ec_store_configures_capacity_and_local_geometry(worker, local_dp_size):
         "UcmKVStoreBaseV1": object,
         "ECConnectorRole": roles,
         "UcmConnectorFactoryV1": NS(create_connector=factory),
+        "cache_dp_index": cache_config.cache_dp_index,
         "cache_rank_count": cache_config.cache_rank_count,
         "configure_cache_capacity": cache_config.configure_cache_capacity,
         "configure_cache_numa": cache_config.configure_cache_numa,
@@ -512,6 +598,7 @@ def test_ec_store_configures_capacity_and_local_geometry(worker, local_dp_size):
             parallel_config=parallel(
                 local_world_size=4,
                 data_parallel_rank=0,
+                data_parallel_index=dp_index,
                 data_parallel_size_local=local_dp_size,
             )
         ),
@@ -526,8 +613,10 @@ def test_ec_store_configures_capacity_and_local_geometry(worker, local_dp_size):
     )
     assert config["cache_buffer_capacity_gb"] == 160 // local_dp_size
     assert config["local_rank_size"] == 4
+    gc_owner = not worker and dp_index == 0
+    assert config["posix_gc_enable"] is gc_owner
     assert config["unique_id"] == "engine.ec.dp0"
-    assert config["block_size"] == 4096
+    assert config.get("block_size") == (4096 if worker or gc_owner else None)
     if worker:
         assert config["cache_detected_numa_node"] == 6
         assert config["tensor_size_list"] == [4096]

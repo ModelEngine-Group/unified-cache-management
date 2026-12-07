@@ -44,6 +44,7 @@ from vllm.v1.request import RequestStatus
 
 import ucm.integration.vllm.request_hasher as request_hasher_module
 from ucm.integration.vllm.cache_config import (
+    cache_dp_index,
     cache_rank_count,
     configure_cache_capacity,
     configure_cache_numa,
@@ -1998,7 +1999,10 @@ class UCMDirectConnector(KVConnectorBase_V1):
         Only the DP0 scheduler does, which is also the only side that needs a
         real block_size.
         """
-        return self._role != KVConnectorRole.WORKER and self._dp_rank == 0
+        return (
+            self._role == KVConnectorRole.SCHEDULER
+            and cache_dp_index(self._vllm_config.parallel_config) == 0
+        )
 
     def _publish_block_size(self, block_size: int, store_suffix: str = "") -> None:
         _worker_publish_block_size(block_size, self._dp_rank, store_suffix)

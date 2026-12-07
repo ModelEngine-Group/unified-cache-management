@@ -31,6 +31,7 @@ from vllm.distributed.parallel_state import (
 from vllm.v1.core.sched.output import SchedulerOutput
 
 from ucm.integration.vllm.cache_config import (
+    cache_dp_index,
     cache_rank_count,
     configure_cache_capacity,
     configure_cache_numa,
@@ -334,7 +335,9 @@ def create_ucm_ec_store(
             unique_id = _scheduler_read_unique_id(prefix="ucm_ec")
         unique_id = f"{unique_id}.ec.dp{dp_rank}"
 
-    gc_owner = role == ECConnectorRole.SCHEDULER and dp_rank == 0
+    gc_owner = (
+        role == ECConnectorRole.SCHEDULER and cache_dp_index(parallel_config) == 0
+    )
     local_count = cache_rank_count(parallel_config)
 
     store_config.update(

@@ -62,6 +62,8 @@ These fields apply to pipelines containing Cache. Cache2 capacity is planned per
 
 Cache2 prefers the device affinity node when the worker can use it. When device affinity is missing or unavailable, Cache2 spreads workers round-robin across the worker's allowed NUMA nodes by device ID.
 
+For Dense models using vLLM-managed multiprocessing DP, `ENABLE_UCM_PATCH=1` lets UCM retain the launch-time local replica count on vLLM 0.28.0, 0.29.0 and 0.30.0. Set `cache_buffer_capacity_gb` to the node budget in this mode. Externally launched DP replicas supply their budget per replica.
+
 | Parameter | Required | Type | Value Range | Description |
 | --- | --- | --- | --- | --- |
 | `cache_buffer_capacity_gb` | Optional | int | Default: `160` | Cache2 capacity in GiB per cache domain for native callers. vLLM treats it as a node budget, divides it across local DP domains and FA/WA stores, and further partitions PP stage stores. External-DP services supply their per-instance budget. Cache2 divides each domain across its local workers. vLLM rejects per-store capacity splits below 1 GiB. |
