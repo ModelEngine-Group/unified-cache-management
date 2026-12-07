@@ -1724,7 +1724,9 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             namespaced_backends.append(backend_path)
         config["storage_backends"] = namespaced_backends
 
-    def _store_gpu_buffers(self, group_ids: tuple[int, ...]) -> tuple[list[int], list[int]]:
+    def _store_gpu_buffers(
+        self, group_ids: tuple[int, ...]
+    ) -> tuple[list[int], list[int]]:
         """Register backing allocations, including padding and aliased page views."""
 
         regions: dict[int, int] = {}

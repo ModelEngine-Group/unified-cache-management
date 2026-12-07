@@ -21,11 +21,17 @@ def test_registration_covers_backing_storage_and_deduplicates_aliases():
 
     method = _load_hma_methods({"_store_gpu_buffers"})["_store_gpu_buffers"]
     method.__globals__["torch"] = NS(Tensor=Tensor)
-    connector = NS(group_layouts={
-        0: NS(kvcaches={"main": Tensor(8192, 65536),
-                        "index": (Tensor(8192, 65536), Tensor(8192, 65536))}),
-        1: NS(kvcaches={"window": Tensor(131072, 32768)}),
-    })
+    connector = NS(
+        group_layouts={
+            0: NS(
+                kvcaches={
+                    "main": Tensor(8192, 65536),
+                    "index": (Tensor(8192, 65536), Tensor(8192, 65536)),
+                }
+            ),
+            1: NS(kvcaches={"window": Tensor(131072, 32768)}),
+        }
+    )
     assert method(connector, (0,)) == ([8192], [65536])
     assert method(connector, (1,)) == ([131072], [32768])
     assert method(connector, (0, 1)) == ([8192, 131072], [65536, 32768])
