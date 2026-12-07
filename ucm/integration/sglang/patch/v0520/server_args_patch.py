@@ -12,7 +12,7 @@ logger = logging.getLogger(__name__)
 
 
 def apply(*, allow_legacy_ucm: bool = False) -> None:
-    import sglang.srt.server_args as server_args
+    from sglang.srt import server_args
 
     original_add = server_args.add_cli_args_from_dataclass
     if getattr(original_add, "_ucm_patched", False):
