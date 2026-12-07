@@ -134,11 +134,11 @@ RDMA_API int32_t nids_kv_wait(uint64_t task_id, uint32_t wait_mode,
 RDMA_API int32_t nids_kv_check(uint64_t task_id, uint8_t* out_completed);
 
 RDMA_API int32_t nids_kv_exist(uint32_t kvnsid, const NidsKvBlockKey* keys,
-                                uint32_t count, uint64_t* out_exists);
+                                uint32_t count, uint8_t* out_exists);
 RDMA_API int32_t nids_kv_exist_prefix(uint32_t kvnsid, const NidsKvBlockKey* keys,
                                 uint32_t count, uint64_t* out_exists);
 RDMA_API int32_t nids_kv_delete(uint32_t kvnsid, const NidsKvBlockKey* keys,
-                                uint32_t count, uint64_t* out_deleted,
+                                uint32_t count, uint8_t* out_deleted,
                                 uint32_t* out_deleted_count);
 
 /* Returns the actual registered cache addresses, slot aligned with mr ids. */
