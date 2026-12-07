@@ -1085,7 +1085,7 @@ def test_release_notes_show_pypi_installation_from_published_receipt(
     assert (
         f"[![PyPI](https://img.shields.io/badge/PyPI-{extra}=={version}"
         "-blue?logo=python&logoColor=white)]"
-        f"(https://pypi.org/project/{backend_project}/#files)" in notes
+        f"(https://pypi.org/project/{backend_project}/{version}/#files)" in notes
     )
     assert f"https://pypi.org/project/{meta_project}/" not in notes
     assert "pip install" not in notes
@@ -1134,7 +1134,7 @@ def test_release_notes_show_testpypi_installation_in_the_wheel_column() -> None:
     assert (
         f"[![TestPyPI](https://img.shields.io/badge/TestPyPI-{extra}=={version}"
         "-blue?logo=python&logoColor=white)]"
-        f"(https://test.pypi.org/project/{backend_project}/#files)" in notes
+        f"(https://test.pypi.org/project/{backend_project}/{version}/#files)" in notes
     )
     assert f"https://test.pypi.org/project/{meta_project}/" not in notes
     assert "pip install" not in notes
@@ -1212,7 +1212,7 @@ def test_release_notes_add_download_badges_per_wheel_architecture() -> None:
     assert (
         "[![PyPI](https://img.shields.io/badge/PyPI-cu130==1.0.0"
         "-blue?logo=python&logoColor=white)]"
-        "(https://pypi.org/project/uc-manager-cuda-cu130/#files)<br>"
+        "(https://pypi.org/project/uc-manager-cuda-cu130/1.0.0/#files)<br>"
         f"{x86_badge} {arm_badge}"
     ) in notes
     assert notes.index(x86_badge) < notes.index(arm_badge)

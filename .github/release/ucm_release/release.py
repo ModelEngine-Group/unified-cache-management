@@ -835,10 +835,11 @@ def _published_python_installs(manifest: dict[str, Any]) -> dict[str, str]:
             or re.fullmatch(r"[A-Za-z0-9._-]+", backend_project) is None
         ):
             raise ValueError(f"release manifest PyPI extra {extra!r} is invalid")
-        # Each extra pins one backend (plugin) distribution; link its files page.
+        # Each extra pins one backend (plugin) distribution; link its versioned
+        # files page so old Releases keep resolving to their own Wheel files.
         plugin_url = (
             f"{index_url.scheme}://{index_url.netloc}/project/"
-            f"{quote(backend_project, safe='')}/#files"
+            f"{quote(backend_project, safe='')}/{quote(version, safe='')}/#files"
         )
         # The badge carries the extra==version coordinates; shields treats "-"
         # as a segment separator, so escape literal dashes in the message.
