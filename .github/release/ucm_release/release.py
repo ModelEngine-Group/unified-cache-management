@@ -786,7 +786,9 @@ def _capability_label(row: dict[str, Any]) -> str:
     return label
 
 
-def _published_python_installs(manifest: dict[str, Any]) -> dict[str, str]:
+def _published_python_installs(
+    manifest: dict[str, Any],
+) -> dict[str, dict[str, str]]:
     receipt = manifest.get("pypi")
     if not receipt or receipt.get("status") != "complete":
         return {}
@@ -825,7 +827,15 @@ def _published_python_installs(manifest: dict[str, Any]) -> dict[str, str]:
     if index_url.scheme != "https" or not index_url.netloc:
         raise ValueError("PyPI installation requires a valid simple index")
     label = "PyPI" if target == "pypi" else "TestPyPI"
-    installs: dict[str, str] = {}
+    index_option = ""
+    if target == "testpypi":
+        dependency_index = publication.get(
+            "dependency_index", "https://pypi.org/simple/"
+        )
+        index_option = (
+            f" --index-url {simple_index} --extra-index-url {dependency_index}"
+        )
+    installs: dict[str, dict[str, str]] = {}
     for extra, raw_requirement in sorted(extras.items()):
         requirement = str(raw_requirement)
         backend_project, separator, _pinned = requirement.rpartition("==")
@@ -848,7 +858,10 @@ def _published_python_installs(manifest: dict[str, Any]) -> dict[str, str]:
             f"https://img.shields.io/badge/{label}-{badge_message}"
             "-blue?logo=python&logoColor=white"
         )
-        installs[str(extra)] = f"[![{label}]({pypi_badge_url})]({plugin_url})"
+        installs[str(extra)] = {
+            "link": f"[![{label}]({pypi_badge_url})]({plugin_url})",
+            "install": f'`pip install{index_option} "{meta_project}[{extra}]=={version}"`',
+        }
     return installs
 
 
@@ -1111,7 +1124,11 @@ def _render_product_tables(
                 badges = _wheel_download_badges(
                     row, asset_urls=asset_urls, link_assets=link_assets
                 )
-                wheel_cell = install + (f"<br>{badges}" if badges else "")
+                wheel_cell = (
+                    install["link"]
+                    + (f" {badges}" if badges else "")
+                    + f"<br>{install['install']}"
+                )
             rendered.append(
                 "| "
                 + " | ".join(
