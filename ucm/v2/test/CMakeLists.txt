@@ -8,6 +8,7 @@ target_link_libraries(ucm_v2_test
     ucm_common
     ucm_transfer_file
     ucm_transfer_memory
+    ucm_proxy_core
     GTest::gtest_main
 )
 include(GoogleTest)
