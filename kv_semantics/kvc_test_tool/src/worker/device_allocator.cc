@@ -134,7 +134,7 @@ public:
 
     bool IsDeviceMemory() const override { return true; }
 
-    bool EnsureThreadDevice(std::string &err)
+    bool EnsureThreadDevice(std::string &err) override
     {
         // cudaSetDevice 为线程级绑定：worker 线程 H2D/D2H 前须自行绑定（未绑线程默认 device 0，
         // deviceId 非 0 时会静默拷错卡）；同进程其他组件可能切换过 current device，故每次调用前校验
@@ -243,7 +243,7 @@ public:
 
     bool IsDeviceMemory() const override { return true; }
 
-    bool EnsureThreadDevice(std::string &err)
+    bool EnsureThreadDevice(std::string &err) override
     {
         // ACL 设备上下文为线程级绑定：worker 线程 H2D/D2H 前须自行绑定，否则报 107002
         // (CONTEXT_NULL)；同进程 kv client 可能切换过 current device，故每次调用前校验

@@ -45,6 +45,17 @@ public:
                        std::string &err) = 0;  // device 语义为 H2D
     virtual bool Read(void *hostData, std::uint64_t addr, std::size_t size, std::string &err) = 0;
     virtual bool IsDeviceMemory() const = 0;  // 决定注册 MemoryRegion 的 memoryType
+
+    /**
+     * 调用线程绑定到分配器设备（CUDA/ACL 上下文均为线程级；NIDS 后端在同一
+     * 线程执行的 nids_kv_* 调用同样依赖该绑定）。绑定粘住线程，内部按需校验，
+     * 重复调用开销为一次 getDevice。cpu 实现为 no-op
+     */
+    virtual bool EnsureThreadDevice(std::string &err)
+    {
+        (void)err;
+        return true;
+    }
 };
 
 /** 主机内存分配器（buffertype=cpu）。gpu/npu 未编入设备 SDK 时不做主机内存模拟，直接

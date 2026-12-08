@@ -64,24 +64,30 @@ bool Scheduler::initializeAndRegister(const std::string &confPath, const ConfigU
     const int deviceId = config.GetDeviceId();
     bufferSize_ = config.GetBufferSize();  // 池参数已由 ConfigUtil::Check 前置校验
 
+    // 分配器先于 client 创建：本线程（init/register_regions/destroy 等库调用都在
+    // main 线程执行）的设备绑定由分配器提供
+    allocator_ = CreateDeviceAllocator(config.GetBufferType(), deviceId, err);
+    if (allocator_ == nullptr) {
+        LOG_ERROR("Scheduler: create value buffer allocator failed: {}", err);
+        bufferSize_ = 0;
+        return false;
+    }
+    if (!allocator_->EnsureThreadDevice(err)) {
+        LOG_ERROR("Scheduler: main thread bind device {} failed: {}", deviceId, err);
+        allocator_.reset();
+        bufferSize_ = 0;
+        return false;
+    }
+
     client_ = std::make_unique<KvClientUtil>();
     if (!client_->Init(confPath, err)) {
-        client_.reset();
+        allocator_.reset();  // 尚未分配任何缓冲，析构安全
         bufferSize_ = 0;
         return false;
     }
     const std::string kvClientId = ReadKvClientId(confPath);
     metricsManager_.SetClientId(kvClientId);
     LOG_INFO("Scheduler: metrics client_id=\"{}\"", kvClientId.empty() ? "(unset)" : kvClientId);
-
-    allocator_ = CreateDeviceAllocator(config.GetBufferType(), deviceId, err);
-    if (allocator_ == nullptr) {
-        LOG_ERROR("Scheduler: create value buffer allocator failed: {}", err);
-        client_->Shutdown();
-        client_.reset();
-        bufferSize_ = 0;
-        return false;
-    }
 
     // 每块整块写 'A' 底色（value 只写前缀不补齐）后组装 MR 注册
     std::vector<kv::MemoryRegion> regions;
@@ -241,6 +247,15 @@ void Scheduler::WorkerLoop(int workerId, int testmode)
     }
     pthread_setname_np(pthread_self(),
                        ("test_worker-" + std::to_string(workerId)).c_str());  // 名上限 15 字符
+
+    // NIDS 后端的 nids_kv_wait 在本线程执行（executor Complete），设备上下文为线程级：
+    // 入口绑一次即可（kv client 的 NIDS 实现不改当前线程设备，绑定粘住）
+    std::string bindErr;
+    if (!allocator_->EnsureThreadDevice(bindErr)) {
+        RecordFail("worker " + std::to_string(workerId) + " bind device failed: " + bindErr);
+        BroadcastExit();
+        return;
+    }
 
     Executor *executor = executors_[workerId].get();
     const std::size_t maxInflight = static_cast<std::size_t>(inflightCount_);  // ≥1；1 即同步形态
