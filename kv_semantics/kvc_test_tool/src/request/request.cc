@@ -26,12 +26,13 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdio>
 #include <ctime>
 #include <string>
 #include <vector>
 
 std::vector<std::uint8_t> BuildValueBlock(const RequestOrc &entry, int testmode,
-                                          std::time_t seedTime)
+                                          std::int64_t seedTimeMs)
 {
     // 只写前缀不补齐：后续内容保持启动 memset 的 'A' 底色或上次写入残留（缓冲复用）；
     // IO 长度由 entry.length 决定，与此处无关
@@ -43,10 +44,17 @@ std::vector<std::uint8_t> BuildValueBlock(const RequestOrc &entry, int testmode,
 
     std::array<char, 32> timeBuf{};
     std::tm tmNow{};
+    // 毫秒固定 3 位数字 0 补齐（0 毫秒输出 ".000"），保证种子串长度稳定
+    const std::time_t seconds = seedTimeMs / 1000;
+    const int millis = static_cast<int>(seedTimeMs % 1000);
     // localtime 静态缓冲非线程安全（本函数经 buildTaskRequest 被多 worker 并发调用）；
     // localtime_r 写调用方栈上缓冲（POSIX，与线程命名/绑核同一 Linux 直调先例）
-    if (localtime_r(&seedTime, &tmNow) != nullptr) {
-        std::strftime(timeBuf.data(), timeBuf.size(), "%Y-%m-%d %H:%M:%S", &tmNow);
+    if (localtime_r(&seconds, &tmNow) != nullptr) {
+        const std::size_t secLen =
+            std::strftime(timeBuf.data(), timeBuf.size(), "%Y-%m-%d %H:%M:%S", &tmNow);
+        if (secLen > 0) {
+            std::snprintf(timeBuf.data() + secLen, timeBuf.size() - secLen, ".%03d", millis);
+        }
     }
     const std::string seed = std::to_string(entry.keyLow64) + " " +
                              std::to_string(entry.keyHigh16) + " " + std::to_string(entry.offset) +

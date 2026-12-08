@@ -41,6 +41,7 @@ struct Request {
 };
 
 /** 按 testmode 生成待写入的 value 前缀（不补齐，尺寸 ≤ entry.length）：mode1 以 key 分量
- *  offset/length/时间戳拼种子串只写一次；mode2 用行尾 value 字段（超长截断，空则不写保持底色） */
+ *  offset/length/毫秒时间戳拼种子串只写一次；mode2 用行尾 value 字段（超长截断，空则不写保持底色）
+ */
 std::vector<std::uint8_t> BuildValueBlock(const RequestOrc &entry, int testmode,
-                                          std::time_t seedTime);
+                                          std::int64_t seedTimeMs);

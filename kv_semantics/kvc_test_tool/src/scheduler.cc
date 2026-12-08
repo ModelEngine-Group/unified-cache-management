@@ -554,8 +554,10 @@ bool Scheduler::buildTaskRequest(const OrcTask &task, int testmode,
     request.rawKeys.reserve(task.entries.size());
     request.entries.reserve(task.entries.size());
 
-    // mode1 种子串时间戳 batch 内共用，for 外生成一次
-    const std::time_t seedTime = std::time(nullptr);
+    // mode1 种子串时间戳（毫秒）batch 内共用，for 外生成一次
+    const std::int64_t seedTimeMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                        std::chrono::system_clock::now().time_since_epoch())
+                                        .count();
 
     for (std::size_t index = 0; index < task.entries.size(); ++index) {
         const RequestOrc &orc = task.entries[index];
@@ -572,7 +574,7 @@ bool Scheduler::buildTaskRequest(const OrcTask &task, int testmode,
         }
 
         // value 只写前缀不补齐（device 语义经分配器 H2D 拷贝）；GET 预填哨兵串（见下）
-        const std::vector<std::uint8_t> block = BuildValueBlock(orc, testmode, seedTime);
+        const std::vector<std::uint8_t> block = BuildValueBlock(orc, testmode, seedTimeMs);
         if (orc.length > bufferSize_) {
             err = "entry length " + std::to_string(orc.length) + " exceeds value buffer size " +
                   std::to_string(bufferSize_);
