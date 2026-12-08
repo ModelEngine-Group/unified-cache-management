@@ -58,15 +58,32 @@ def test_version_gate_is_required_for_official_formal_tags_only() -> None:
         "startsWith(github.ref, 'refs/tags/v') }}"
     )
     assert gate["needs"] == "classify-tag"
-    assert jobs["release"]["needs"] == ["classify-tag", "version-check"]
+    assert jobs["release"]["needs"] == [
+        "classify-tag",
+        "version-check",
+        "approve-exception",
+    ]
+    approval = jobs["approve-exception"]
+    assert approval["needs"] == "version-check"
+    assert approval["environment"] == "release-exception"
+    assert approval["if"] == (
+        "${{ needs.version-check.outputs.tracking_mode == 'approval-required' }}"
+    )
     condition = jobs["release"]["if"]
     assert "!cancelled()" in condition
     assert "needs.classify-tag.outputs.publication_scope == 'fork' ||" in condition
     assert "!startsWith(github.ref, 'refs/tags/v')" in condition
     assert "needs.version-check.result == 'success'" in condition
-    step = next(
-        s for s in gate["steps"] if s.get("run", "").endswith("delivery.py gate")
-    )
+    assert "needs.version-check.outputs.tracking_mode == 'tracked'" in condition
+    assert "needs.version-check.outputs.tracking_mode == 'untracked'" in condition
+    assert (
+        "needs.version-check.outputs.tracking_mode == 'approval-required' && "
+        "needs.approve-exception.result == 'success'"
+    ) in " ".join(condition.split())
+    step = next(s for s in gate["steps"] if s.get("id") == "gate")
+    assert step["run"].endswith("delivery.py gate --allow-exceptions")
+    assert gate["permissions"]["actions"] == "read"
+    assert gate["outputs"]["tracking_mode"] == "${{ steps.gate.outputs.tracking_mode }}"
     assert step["env"]["SOURCE_SHA"] == "${{ github.sha }}"
     assert step["env"]["UCM_PROJECT_TOKEN"] == "${{ secrets.UCM_PROJECT_TOKEN }}"
     assert (
@@ -108,6 +125,11 @@ def test_only_successful_version_delivery_can_close_the_milestone() -> None:
     env = result["steps"][-1]["env"]
     assert env["RELEASE_RESULT"] == "${{ needs.release.result }}"
     assert env["RELEASE_VERSION"] == "${{ needs.classify-tag.outputs.version }}"
+    assert (
+        env["RELEASE_TRACKING_MODE"]
+        == "${{ needs.version-check.outputs.tracking_mode }}"
+    )
+    assert env["RELEASE_CHECKLIST"] == "${{ needs.version-check.outputs.checklist }}"
     assert result["concurrency"] == _load("release-operations.yml")["concurrency"]
 
 

@@ -2,9 +2,10 @@
 
 import copy
 import unittest
+from unittest.mock import patch
 
 from controller import Controller
-from delivery import PUBLISHED_START, TRACKING_START
+from delivery import PUBLISHED_START, TRACKING_START, delivery_run, main
 from presentation import COMMAND_END, checklist_region, command_feedback
 from syntax import OperationError
 from test_controller import PLAN, REPOSITORY, MemoryGitHub
@@ -20,10 +21,21 @@ RUN = {
 }
 
 
+LEGACY_REPOSITORY = "ModelEngine-Group/unified-cache-management"
+LEGACY_RUN = delivery_run(
+    LEGACY_REPOSITORY,
+    "v0.11.0rc1",
+    "228525ed6282f2d94ea10a006fe124cdd6d509cd",
+    47963033367,
+    2,
+)
+
+
 class DeliveryGitHub(MemoryGitHub):
     def __init__(self):
         super().__init__()
         self.tag_sha = SHA
+        self.exception_environment = None
         self.receipts = {}
         self.artifacts = []
         self.workflow_run = {
@@ -48,7 +60,11 @@ class DeliveryGitHub(MemoryGitHub):
         }
 
     def rest(self, path, method="GET", data=None):
-        if path == "actions/runs/100":
+        if path == "environments/release-exception":
+            if self.exception_environment is None:
+                raise OperationError("HTTP 404")
+            return copy.deepcopy(self.exception_environment)
+        if path == f"actions/runs/{self.workflow_run['id']}":
             return copy.deepcopy(self.workflow_run)
         if path.startswith("actions/runs/100/attempts/") and "/jobs?" in path:
             return {"jobs": copy.deepcopy(self.jobs)}
@@ -60,7 +76,7 @@ class DeliveryGitHub(MemoryGitHub):
                     m for m in self.milestones if m["number"] == int(path.split("/")[1])
                 )
             )
-        if path == "commits/" + RUN["tag"]:
+        if path.startswith("commits/"):
             return {"sha": self.tag_sha}
         if path.startswith("releases/tags/"):
             return copy.deepcopy(self.published)
@@ -72,20 +88,20 @@ class DeliveryGitHub(MemoryGitHub):
     def artifact_json(self, artifact_id, filename):
         return copy.deepcopy(self.receipts[artifact_id])
 
-    def receipt(self, attempt=1):
+    def receipt(self, attempt=1, *, run=RUN, repository=REPOSITORY):
         self.artifacts.append(
             {
                 "id": attempt,
-                "name": f"ucm-release-acceptance-run-100-attempt-{attempt}",
+                "name": f"ucm-release-acceptance-run-{run['run_id']}-attempt-{attempt}",
                 "expired": False,
             }
         )
         self.receipts[attempt] = {
             "status": "complete",
-            "repository": REPOSITORY,
-            "tag": RUN["tag"],
-            "source_sha": SHA,
-            "actions_run_id": 100,
+            "repository": repository,
+            "tag": run["tag"],
+            "source_sha": run["source_sha"],
+            "actions_run_id": run["run_id"],
             "run_attempt": attempt,
         }
 
@@ -159,6 +175,179 @@ class DeliveryContracts(unittest.TestCase):
         del self.api.parents[2]
         with self.assertRaisesRegex(OperationError, "Configure the Bug Archive"):
             self.controller.delivery_gate(RUN)
+
+    def test_rc_without_matching_milestone_is_untracked_only_in_new_wrapper(self):
+        rc = dict(RUN, tag="v0.12.0rc1", version="0.12.0rc1")
+        with self.assertRaisesRegex(OperationError, "Expected one Milestone"):
+            self.controller.delivery_gate(rc)
+        self.assertEqual(
+            self.controller.delivery_gate(rc, allow_exceptions=True),
+            ("untracked", None),
+        )
+        self.assertNotIn("Publishing", self.api.items[1]["body"])
+
+    def test_legacy_rc_retry_is_scoped_to_the_original_run(self):
+        self.controller.repository = LEGACY_REPOSITORY
+        self.assertEqual(self.controller.delivery_gate(LEGACY_RUN), ("untracked", None))
+        for mismatched in (
+            dict(LEGACY_RUN, tag="v0.11.0rc2", version="0.11.0rc2"),
+            dict(LEGACY_RUN, source_sha=SHA),
+            dict(LEGACY_RUN, run_id=100),
+        ):
+            with self.subTest(run=mismatched):
+                with self.assertRaisesRegex(OperationError, "Expected one Milestone"):
+                    self.controller.delivery_gate(mismatched)
+        with patch.object(self.controller, "repository", "example/fork"):
+            with self.assertRaisesRegex(OperationError, "Expected one Milestone"):
+                self.controller.delivery_gate(LEGACY_RUN)
+
+    def test_legacy_rc_retry_stops_if_a_matching_milestone_exists(self):
+        self.controller.repository = LEGACY_REPOSITORY
+        self.api.milestones[0]["title"] = LEGACY_RUN["version"]
+        with self.assertRaisesRegex(OperationError, "requires no matching Milestone"):
+            self.controller.delivery_gate(LEGACY_RUN)
+        self.api.items[1]["labels"] = []
+        with self.assertRaisesRegex(OperationError, "Expected one Release Checklist"):
+            self.controller.delivery_gate(LEGACY_RUN)
+
+    def test_legacy_rc_retry_propagates_milestone_api_errors(self):
+        self.controller.repository = LEGACY_REPOSITORY
+        with patch.object(
+            self.api, "pages", side_effect=OperationError("GitHub API unavailable")
+        ):
+            with self.assertRaisesRegex(OperationError, "GitHub API unavailable"):
+                self.controller.delivery_gate(LEGACY_RUN)
+
+    def test_legacy_rc_retry_uses_old_cli_and_leaves_late_tracking_untouched(self):
+        self.controller.repository = LEGACY_REPOSITORY
+        env = {
+            "GITHUB_REPOSITORY": LEGACY_REPOSITORY,
+            "RELEASE_TAG": LEGACY_RUN["tag"],
+            "RELEASE_VERSION": LEGACY_RUN["version"],
+            "SOURCE_SHA": LEGACY_RUN["source_sha"],
+            "GITHUB_RUN_ID": str(LEGACY_RUN["run_id"]),
+            "GITHUB_RUN_ATTEMPT": str(LEGACY_RUN["run_attempt"]),
+            "RELEASE_RESULT": "success",
+        }
+        self.api.tag_sha = LEGACY_RUN["source_sha"]
+        self.api.published["tag_name"] = LEGACY_RUN["tag"]
+        with (
+            patch("controller.GitHub", return_value=self.api),
+            patch.dict("os.environ", env, clear=True),
+        ):
+            with patch("sys.argv", ["delivery.py", "gate"]):
+                main()
+            self.api.milestones[0]["title"] = LEGACY_RUN["version"]
+            original_checklist = copy.deepcopy(self.api.items[1])
+            original_release = copy.deepcopy(self.api.published)
+            self.api.workflow_run.update(
+                id=LEGACY_RUN["run_id"],
+                run_attempt=LEGACY_RUN["run_attempt"],
+                head_branch=LEGACY_RUN["tag"],
+                head_sha=LEGACY_RUN["source_sha"],
+                head_repository={"full_name": LEGACY_REPOSITORY},
+            )
+            self.controller.observe_delivery({"workflow_run": self.api.workflow_run})
+            with patch("sys.argv", ["delivery.py", "finish"]):
+                with self.assertRaisesRegex(OperationError, "receipt is unavailable"):
+                    main()
+                self.api.receipt(
+                    LEGACY_RUN["run_attempt"],
+                    run=LEGACY_RUN,
+                    repository=LEGACY_REPOSITORY,
+                )
+                receipt = self.api.receipts[LEGACY_RUN["run_attempt"]]
+                receipt["source_sha"] = SHA
+                with self.assertRaisesRegex(OperationError, "does not match"):
+                    main()
+                receipt["source_sha"] = LEGACY_RUN["source_sha"]
+                main()
+        self.assertEqual(self.api.milestones[0]["state"], "open")
+        self.assertEqual(self.api.items[1], original_checklist)
+        self.assertEqual(self.api.published, original_release)
+
+    def test_missing_tracking_for_stable_and_missing_checklist_for_rc_need_reviewers(
+        self,
+    ):
+        stable = dict(RUN, tag="v0.13.0", version="0.13.0")
+        rc = dict(RUN, tag="v0.12.0rc1", version="0.12.0rc1")
+        self.api.milestones[0]["title"] = rc["version"]
+        self.api.items[1]["labels"] = []
+        for run in (stable, rc):
+            with self.subTest(tag=run["tag"]):
+                self.api.exception_environment = None
+                with self.assertRaisesRegex(
+                    OperationError, "Configure Required reviewers"
+                ):
+                    self.controller.delivery_gate(run, allow_exceptions=True)
+                rule = {"type": "required_reviewers", "reviewers": []}
+                self.api.exception_environment = {"protection_rules": [rule]}
+                with self.assertRaisesRegex(
+                    OperationError, "Configure Required reviewers"
+                ):
+                    self.controller.delivery_gate(run, allow_exceptions=True)
+                rule["reviewers"] = [{"type": "Team", "reviewer": {"id": 100}}]
+                self.assertEqual(
+                    self.controller.delivery_gate(run, allow_exceptions=True),
+                    ("approval-required", None),
+                )
+
+    def test_duplicate_tracking_api_errors_and_blocked_checks_still_fail(self):
+        self.assertEqual(
+            self.controller.delivery_gate(RUN, allow_exceptions=True), ("tracked", 1)
+        )
+        with patch.object(
+            self.api, "pages", side_effect=OperationError("GitHub API unavailable")
+        ):
+            with self.assertRaisesRegex(OperationError, "GitHub API unavailable"):
+                self.controller.delivery_gate(RUN, allow_exceptions=True)
+        self.api.milestones.append(dict(self.api.milestones[0], number=2))
+        with self.assertRaisesRegex(OperationError, "Expected one Milestone"):
+            self.controller.delivery_gate(RUN, allow_exceptions=True)
+        self.api.milestones.pop()
+        duplicate = self.api.make_issue(5, "Duplicate Checklist", PLAN, ["release"])
+        duplicate["milestone"] = self.api.milestones[0]
+        self.api.items[5] = duplicate
+        with self.assertRaisesRegex(OperationError, "Expected one Release Checklist"):
+            self.controller.delivery_gate(RUN, allow_exceptions=True)
+        del self.api.items[5]
+        self.api.items[2]["state"] = "open"
+        with self.assertRaisesRegex(OperationError, "blocked publication"):
+            self.controller.delivery_gate(RUN, allow_exceptions=True)
+
+    def test_untracked_completion_verifies_delivery_without_touching_new_tracking(self):
+        original_release = copy.deepcopy(self.api.published)
+        original_checklist = copy.deepcopy(self.api.items[1])
+        for mode in ("untracked", "approval-required"):
+            with self.subTest(mode=mode):
+                self.api.artifacts.clear()
+                with self.assertRaisesRegex(OperationError, "receipt is unavailable"):
+                    self.controller.delivery_finished(
+                        RUN, "success", tracking_mode=mode
+                    )
+                self.api.receipt()
+                self.api.tag_sha = "b" * 40
+                with self.assertRaisesRegex(OperationError, "no longer points"):
+                    self.controller.delivery_finished(
+                        RUN, "success", tracking_mode=mode
+                    )
+                self.api.tag_sha = SHA
+                self.api.published["draft"] = True
+                with self.assertRaisesRegex(OperationError, "does not match"):
+                    self.controller.delivery_finished(
+                        RUN, "success", tracking_mode=mode
+                    )
+                self.api.published["draft"] = False
+                self.controller.delivery_finished(RUN, "success", tracking_mode=mode)
+                self.assertEqual(self.api.milestones[0]["state"], "open")
+                self.assertEqual(self.api.items[1], original_checklist)
+                self.assertEqual(self.api.published, original_release)
+
+    def test_tracked_completion_preserves_the_checked_issue_identity(self):
+        self.api.receipt()
+        with self.assertRaisesRegex(OperationError, "Checklist changed"):
+            self.controller.delivery_finished(RUN, "success", checklist=5)
+        self.assertEqual(self.api.milestones[0]["state"], "open")
 
     def test_receipt_required_before_closing_milestone(self):
         checklist = self.api.items[1]
