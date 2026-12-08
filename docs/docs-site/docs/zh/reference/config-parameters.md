@@ -62,9 +62,7 @@ UCM、HLA 和 HMA 的整存整取模式使用请求级异步加载外部 KV。Wo
 
 Cache2 优先选择 worker 可用的设备亲和 NUMA 节点。如果设备亲和节点未知或不可用，Cache2 按设备编号对 worker 可用的 NUMA 节点做轮询（round-robin）打散分配。
 
-外部 DP 负载均衡由外部路由器把请求分发到各 DP rank 的 vLLM 服务端点。部署 MoE 时，在 `vllm serve` 启动命令里指定 `--data-parallel-rank <rank>` 会启用外部负载均衡（`--data-parallel-external-lb`）。详见 [vLLM 部署指南](https://docs.vllm.ai/en/stable/serving/data_parallel_deployment/#external-load-balancing)。
-
-对于 Qwen3.8-27B 等 Dense 模型或外部启动的 DP，每个副本的 YAML 都要将 `ucm_connector_config.cache_buffer_capacity_gb` 设为 `160 / 本机实际 DP 副本数`，向下取整。例如，本机运行 4 个 DP 副本时，每个副本填 `40`。
+对于外部负载均衡（启动参数包含 `--data-parallel-rank`）和 Qwen3.8-27B 等 Dense 模型，`cache_buffer_capacity_gb` 表示每个 DP 副本的 Cache 容量，单位为 GiB。将该值设为 `160 / 本机 DP 副本数`。
 
 | 配置项 | 是否必填 | 取值类型 | 取值范围 | 配置说明 |
 | --- | --- | --- | --- | --- |
