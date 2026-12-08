@@ -2359,6 +2359,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
         new_tokens: int,
         vllm_block_ids: list[int],
         need_load: bool = True,
+        computed_tokens: Optional[int] = None,
     ) -> RequestDispatchMeta:
         """
         Request Blocks layout:
@@ -2389,21 +2390,29 @@ class UCMDirectConnector(KVConnectorBase_V1):
             load_vllm_block_ids = vllm_block_ids[hbm_hit_block_num:total_hit_block_num]
 
         if self.use_decode_offload and req_meta.request is not None:
+            request = req_meta.request
             next_hash_tokens = (
                 len(ucm_block_ids) // self.cp_world_size + 1
             ) * self.block_size
-            if len(req_meta.request.all_token_ids) >= next_hash_tokens:
+            if len(request.all_token_ids) >= next_hash_tokens:
                 try:
                     ucm_block_ids.extend(
-                        self.request_block_hasher(req_meta.request, ucm_block_ids)
+                        self.request_block_hasher(request, ucm_block_ids)
                     )
                 except Exception as e:
                     logger.error(
-                        f"request {req_meta.request.request_id} hash error, stop "
+                        f"request {request.request_id} hash error, stop "
                         f"offloading its decode blocks. {type(e).__name__}: {e}"
                     )
                     req_meta.request = None
-            req_meta.token_processed += new_tokens
+            # Sync with vLLM's num_computed_tokens so speculative-decode / MTP
+            # rejections do not leave token_processed ahead of real KV slots.
+            if computed_tokens is None:
+                computed_tokens = getattr(request, "num_computed_tokens", None)
+            prev_processed = (
+                req_meta.token_processed if computed_tokens is None else computed_tokens
+            )
+            req_meta.token_processed = prev_processed + new_tokens
             # A block is dumped once it is both computed and hashed. With
             # async scheduling the newest output token is not visible here
             # yet, so hashing can be a step behind the computed tokens.
@@ -2474,6 +2483,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
                     scheduler_output.num_scheduled_tokens[request_id],
                     vllm_block_ids,
                     need_load=request_id not in self._async_load_req_ids,
+                    computed_tokens=getattr(request, "num_computed_tokens", None),
                 )
 
         # for cached request, there are 3 situation:
@@ -2489,6 +2499,9 @@ class UCMDirectConnector(KVConnectorBase_V1):
             # preemption record kept by this connector.
             resume_flags = getattr(
                 scheduled_cached_reqs, "resumed_from_preemption", None
+            )
+            cached_computed_tokens = getattr(
+                scheduled_cached_reqs, "num_computed_tokens", None
             )
             for i, request_id in enumerate(scheduled_cached_reqs.req_ids):
                 if resume_flags is not None:
@@ -2511,6 +2524,11 @@ class UCMDirectConnector(KVConnectorBase_V1):
                         new_block_ids,
                         resumed_from_preemption
                         and request_id not in self._async_load_req_ids,
+                        computed_tokens=(
+                            cached_computed_tokens[i]
+                            if cached_computed_tokens is not None
+                            else None
+                        ),
                     )
         else:
             for request in scheduled_cached_reqs:
@@ -2523,6 +2541,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
                         request.new_block_ids[0],
                         request.resumed_from_preemption
                         and request_id not in self._async_load_req_ids,
+                        computed_tokens=getattr(request, "num_computed_tokens", None),
                     )
 
         # clear finished request

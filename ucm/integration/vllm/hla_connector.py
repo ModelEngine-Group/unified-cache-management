@@ -2764,6 +2764,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         request_id: str = "",
         incoming_block_ids_are_full: bool = False,
         use_boundary_state_offloads: bool = False,
+        computed_tokens: Optional[int] = None,
     ) -> HLARequestDispatchMeta:
         """Build a flat (ucm, vllm) block id pair list across all groups."""
         assert self.group_manager is not None
@@ -2843,7 +2844,8 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             load_full_attn_count = 0
 
         if self.use_decode_offload and req_meta.request is not None:
-            total_req_tokens = len(req_meta.request.all_token_ids)
+            request = req_meta.request
+            total_req_tokens = len(request.all_token_ids)
             if any(
                 (group.is_full_attention or group.is_state_hash)
                 and total_req_tokens
@@ -2852,18 +2854,24 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             ):
                 try:
                     new_group_hashes = self.group_manager.compute_all_group_block_ids(
-                        req_meta.request, req_meta.group_ucm_block_ids
+                        request, req_meta.group_ucm_block_ids
                     )
                     for gid, new_hashes in enumerate(new_group_hashes):
                         req_meta.group_ucm_block_ids[gid].extend(new_hashes)
                 except Exception as e:
                     logger.error(
-                        f"request {req_meta.request.request_id} hash error, stop "
+                        f"request {request.request_id} hash error, stop "
                         f"offloading its decode blocks. {type(e).__name__}: {e}"
                     )
                     req_meta.request = None
 
-            prev_processed = req_meta.token_processed
+            # Sync with vLLM's num_computed_tokens so speculative-decode / MTP
+            # rejections do not leave token_processed or LCM boundaries drifted.
+            if computed_tokens is None:
+                computed_tokens = getattr(request, "num_computed_tokens", None)
+            prev_processed = (
+                req_meta.token_processed if computed_tokens is None else computed_tokens
+            )
             new_processed = prev_processed + new_tokens
             if len(req_meta.group_next_dump_block) != num_groups:
                 req_meta.group_next_dump_block = [
@@ -2875,10 +2883,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             for gid, group in enumerate(groups_by_id):
                 if not group.is_full_attention:
                     continue
-                start_blk = min(
-                    req_meta.group_next_dump_block[gid],
-                    prev_processed // group.block_size,
-                )
+                start_blk = req_meta.group_next_dump_block[gid]
                 end_blk = min(
                     new_processed // group.block_size,
                     len(req_meta.group_ucm_block_ids[gid]),
@@ -2930,6 +2935,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                             )
                         req_meta.next_dump_block = state_boundary // lcm_block_size
                         req_meta.pending_state_boundary = 0
+            req_meta.token_processed = new_processed
         elif req_meta.token_processed < req_meta.num_token_ids:
             dump_tok_start = req_meta.token_processed
             dump_tok_end = min(
@@ -2975,10 +2981,10 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                         last_lcm_b,
                         "dump",
                     )
+            req_meta.token_processed += new_tokens
         else:
             dump_full_attn_count = 0
-
-        req_meta.token_processed += new_tokens
+            req_meta.token_processed += new_tokens
 
         return HLARequestDispatchMeta(
             load_block_ids=(load_ucm_block_ids, load_vllm_block_ids),
@@ -3026,6 +3032,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 request_id=request_id,
                 incoming_block_ids_are_full=True,
                 use_boundary_state_offloads=use_boundary_state_offloads,
+                computed_tokens=getattr(request, "num_computed_tokens", None),
             )
 
         # Same three situations as the parent: chunked prefill (dump only),
@@ -3038,6 +3045,9 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             # preemption record kept by this connector.
             resume_flags = getattr(
                 scheduled_cached_reqs, "resumed_from_preemption", None
+            )
+            cached_computed_tokens = getattr(
+                scheduled_cached_reqs, "num_computed_tokens", None
             )
             for i, request_id in enumerate(scheduled_cached_reqs.req_ids):
                 if resume_flags is not None:
@@ -3066,6 +3076,11 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                     request_id=request_id,
                     incoming_block_ids_are_full=resumed_from_preemption,
                     use_boundary_state_offloads=use_boundary_state_offloads,
+                    computed_tokens=(
+                        cached_computed_tokens[i]
+                        if cached_computed_tokens is not None
+                        else None
+                    ),
                 )
         else:
             for request in scheduled_cached_reqs:
@@ -3083,6 +3098,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                     request_id=request_id,
                     incoming_block_ids_are_full=request.resumed_from_preemption,
                     use_boundary_state_offloads=use_boundary_state_offloads,
+                    computed_tokens=getattr(request, "num_computed_tokens", None),
                 )
 
         for request_id in scheduler_output.finished_req_ids:

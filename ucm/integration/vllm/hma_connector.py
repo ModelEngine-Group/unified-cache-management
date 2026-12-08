@@ -2193,6 +2193,12 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                     )
                 )
 
+        if (
+            computed_tokens is None
+            and self.use_decode_offload
+            and req_meta.request is not None
+        ):
+            computed_tokens = getattr(req_meta.request, "num_computed_tokens", None)
         computed_start_token = (
             req_meta.token_processed if computed_tokens is None else computed_tokens
         )
@@ -2297,8 +2303,8 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                     tuple(vllm_block_ids),
                     need_load=request_id not in self._async_load_req_ids,
                     computed_tokens=(
-                        request.num_computed_tokens
-                        if self.prefix_replay_tokens
+                        getattr(request, "num_computed_tokens", None)
+                        if (self.prefix_replay_tokens or self.use_decode_offload)
                         else None
                     ),
                 )
@@ -2309,6 +2315,9 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         # the scheduler still provides it, otherwise fall back to the
         # preemption record kept by this connector.
         resume_flags = getattr(scheduled_cached_reqs, "resumed_from_preemption", None)
+        cached_computed_tokens = getattr(
+            scheduled_cached_reqs, "num_computed_tokens", None
+        )
         for i, request_id in enumerate(scheduled_cached_reqs.req_ids):
             if resume_flags is not None:
                 resumed_from_preemption = resume_flags[i]
@@ -2335,8 +2344,11 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                     need_load=resumed_from_preemption
                     and request_id not in self._async_load_req_ids,
                     computed_tokens=(
-                        scheduled_cached_reqs.num_computed_tokens[i]
-                        if self.prefix_replay_tokens
+                        cached_computed_tokens[i]
+                        if (
+                            (self.prefix_replay_tokens or self.use_decode_offload)
+                            and cached_computed_tokens is not None
+                        )
                         else None
                     ),
                 )

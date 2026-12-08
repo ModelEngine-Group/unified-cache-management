@@ -2075,6 +2075,119 @@ def test_cp_connector_decode_offload_pure_pcp_dedup():
     assert owners_by_tp[0][0][1:] == ([hashes[1]], [11])
 
 
+def test_decode_offload_syncs_token_processed_after_mtp_rejection():
+    from ucm.integration.vllm.request_hasher import RequestHasher
+
+    connector = object.__new__(UCMDirectConnector)
+    connector.use_decode_offload = True
+    connector.use_layerwise = True
+    connector.cp_world_size = 1
+    connector.block_size = 16
+    connector.request_hasher = RequestHasher("mtp-reject-test")
+    connector.request_block_hasher = connector.request_hasher.make_request_block_hasher(
+        16
+    )
+    connector.requests_meta = {}
+    connector._pending_async_load_dispatches = {}
+    connector._async_load_req_ids = set()
+    connector._async_dump_req_ids = set()
+    connector._resumed_req_ids = set()
+
+    request = SimpleNamespace(
+        request_id="req", all_token_ids=list(range(12)), num_computed_tokens=0
+    )
+    connector.requests_meta["req"] = RequestMeta(
+        ucm_block_ids=[],
+        num_token_ids=12,
+        token_processed=0,
+        request=request,
+    )
+
+    # Prefill 12 tokens -> token_processed=12.
+    connector.build_connector_meta(
+        SimpleNamespace(
+            scheduled_new_reqs=[
+                SimpleNamespace(req_id="req", block_ids=([10],), num_computed_tokens=0)
+            ],
+            scheduled_cached_reqs=SimpleNamespace(
+                req_ids=[],
+                new_block_ids=[],
+                resumed_from_preemption=[],
+                num_computed_tokens=[],
+            ),
+            num_scheduled_tokens={"req": 12},
+            finished_req_ids=set(),
+            preempted_req_ids=None,
+        )
+    )
+    assert connector.requests_meta["req"].token_processed == 12
+
+    # MTP=2 step schedules 3 tokens (12..14), then rejects both drafts:
+    # vLLM rolls num_computed_tokens back to 13 and appends 1 accepted token.
+    request.all_token_ids.append(12)
+    request.num_computed_tokens = 12
+    step1 = connector.build_connector_meta(
+        SimpleNamespace(
+            scheduled_new_reqs=[],
+            scheduled_cached_reqs=SimpleNamespace(
+                req_ids=["req"],
+                new_block_ids=[None],
+                resumed_from_preemption=[False],
+                num_computed_tokens=[12],
+            ),
+            num_scheduled_tokens={"req": 3},
+            finished_req_ids=set(),
+            preempted_req_ids=None,
+        )
+    ).request_meta["req"]
+    assert step1.dump_block_ids == ([], [])
+    assert connector.requests_meta["req"].token_processed == 15
+
+    # Next step starts from rolled-back num_computed_tokens=13 with 2 tokens (13..14).
+    # Without rollback sync, token_processed would drift to 17 and dump block 0
+    # before token 15's KV is computed.
+    request.all_token_ids.extend([13, 14, 15])
+    request.num_computed_tokens = 13
+    step2 = connector.build_connector_meta(
+        SimpleNamespace(
+            scheduled_new_reqs=[],
+            scheduled_cached_reqs=SimpleNamespace(
+                req_ids=["req"],
+                new_block_ids=[None],
+                resumed_from_preemption=[False],
+                num_computed_tokens=[13],
+            ),
+            num_scheduled_tokens={"req": 2},
+            finished_req_ids=set(),
+            preempted_req_ids=None,
+        )
+    ).request_meta["req"]
+    assert step2.dump_block_ids == ([], [])
+    assert connector.requests_meta["req"].token_processed == 15
+
+    # Once real computed_tokens reaches 15 and computes token 15, block 0 dumps.
+    expected_hash = connector.request_block_hasher(
+        SimpleNamespace(all_token_ids=list(range(16)))
+    )
+    request.num_computed_tokens = 15
+    step3 = connector.build_connector_meta(
+        SimpleNamespace(
+            scheduled_new_reqs=[],
+            scheduled_cached_reqs=SimpleNamespace(
+                req_ids=["req"],
+                new_block_ids=[([11],)],
+                resumed_from_preemption=[False],
+                num_computed_tokens=[15],
+            ),
+            num_scheduled_tokens={"req": 3},
+            finished_req_ids=set(),
+            preempted_req_ids=None,
+        )
+    ).request_meta["req"]
+    assert step3.dump_block_ids == (expected_hash, [10])
+    assert connector.requests_meta["req"].token_processed == 18
+
+
 @pytest.mark.parametrize("early_event", [0, 17])
 def test_request_async_poll_reports_only_completed_loads(early_event):
     task = object()

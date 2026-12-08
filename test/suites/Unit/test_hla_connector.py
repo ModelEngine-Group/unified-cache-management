@@ -2849,3 +2849,87 @@ def test_hla_decode_offload_boundary_state_offloads_past_prompt(
         assert dispatch.dump_group_ids == [0, 1]
     else:
         assert dispatch.dump_block_ids == ([], [])
+
+
+def test_hla_decode_offload_discards_rejected_mtp_state_boundary(hla, state_connector):
+    state_connector.use_decode_offload = True
+    fa_group, state_group = state_connector.group_manager.groups_by_id
+    fa_group.group_id = 0
+    fa_group.block_size = 16
+    state_group.group_id = 1
+    state_group.block_size = 16
+    state_connector.group_manager.lcm_block_size = 16
+    state_connector.group_manager.full_attn_groups = [fa_group]
+    state_connector.group_manager.compute_all_group_block_ids = lambda req, prev=None: [
+        [
+            b"fa%d" % blk
+            for blk in range(len(prev[0]) if prev else 0, len(req.all_token_ids) // 16)
+        ],
+        [b""]
+        * max(
+            len(req.all_token_ids) // 16 - (len(prev[1]) if prev else 0),
+            0,
+        ),
+    ]
+    state_connector.group_manager.compute_mamba_align_state_hash = MagicMock(
+        return_value=b"st16"
+    )
+
+    request = SimpleNamespace(
+        request_id="req", all_token_ids=list(range(14)), num_computed_tokens=13
+    )
+    req_meta = hla.HLARequestMeta(
+        ucm_block_ids=[],
+        num_token_ids=10,
+        token_processed=13,
+        request=request,
+        group_ucm_block_ids=[[], []],
+        group_vllm_block_ids=[[10], [20]],
+        group_next_dump_block=[0, 0],
+    )
+    state_connector.requests_meta = {"req": req_meta}
+
+    # Step 1 (MTP=2): schedules 3 tokens (13 -> 16), optimistically landing on 16.
+    # Drafts 14 & 15 are not yet in all_token_ids, so pending_state_boundary=16.
+    step1 = state_connector.build_connector_meta(
+        SimpleNamespace(
+            scheduled_new_reqs=[],
+            scheduled_cached_reqs=SimpleNamespace(
+                req_ids=["req"],
+                new_block_ids=[None],
+                resumed_from_preemption=[False],
+                num_computed_tokens=[13],
+            ),
+            num_scheduled_tokens={"req": 3},
+            finished_req_ids=set(),
+            preempted_req_ids=set(),
+        )
+    ).request_meta["req"]
+    assert step1.dump_block_ids == ([], [])
+    assert req_meta.pending_state_boundary == 16
+    assert req_meta.token_processed == 16
+
+    # Draft 15 was rejected -> vLLM rolls num_computed_tokens back to 15 and
+    # appends accepted token 14 + sampled token 15 (all_token_ids len = 16).
+    # Next MTP step runs 15 -> 18: FA block 0 dumps, but rejected state@16 is dropped.
+    request.all_token_ids.extend([14, 15])
+    request.num_computed_tokens = 15
+    step2 = state_connector.build_connector_meta(
+        SimpleNamespace(
+            scheduled_new_reqs=[],
+            scheduled_cached_reqs=SimpleNamespace(
+                req_ids=["req"],
+                new_block_ids=[([11], [21])],
+                resumed_from_preemption=[False],
+                num_computed_tokens=[15],
+            ),
+            num_scheduled_tokens={"req": 3},
+            finished_req_ids=set(),
+            preempted_req_ids=set(),
+        )
+    ).request_meta["req"]
+    assert step2.dump_block_ids == ([b"fa0"], [10])
+    assert step2.dump_group_ids == [0]
+    assert req_meta.pending_state_boundary == 0
+    assert req_meta.token_processed == 18
+    state_connector.group_manager.compute_mamba_align_state_hash.assert_not_called()

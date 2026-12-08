@@ -234,3 +234,93 @@ def test_fawa_decode_offload_tracks_short_prompt_and_resets_on_rejected_alloc(hm
     )
     assert rejected_meta.next_dump_block == 1
     assert rejected_meta.token_processed == 16
+
+
+def test_fawa_decode_offload_syncs_computed_tokens_after_mtp_rejection(hma):
+    connector = _make_fawa_connector(hma, use_decode_offload=True, with_window=False)
+    request = SimpleNamespace(
+        request_id="req",
+        status=None,
+        all_token_ids=list(range(12)),
+        num_tokens=12,
+        num_computed_tokens=0,
+    )
+    assert connector.get_num_new_matched_tokens(request, 0) == (0, False)
+
+    connector.build_connector_meta(
+        SimpleNamespace(
+            scheduled_new_reqs=[
+                SimpleNamespace(req_id="req", block_ids=([10],), num_computed_tokens=0)
+            ],
+            scheduled_cached_reqs=SimpleNamespace(
+                req_ids=[],
+                new_block_ids=[],
+                resumed_from_preemption=[],
+                num_computed_tokens=[],
+            ),
+            num_scheduled_tokens={"req": 12},
+            finished_req_ids=set(),
+            preempted_req_ids=None,
+        )
+    )
+    assert connector.requests_meta["req"].token_processed == 12
+
+    # MTP schedules 3 tokens (12..14), rejects 2 -> rolls num_computed_tokens back to 13.
+    request.all_token_ids.append(12)
+    request.num_computed_tokens = 12
+    connector.build_connector_meta(
+        SimpleNamespace(
+            scheduled_new_reqs=[],
+            scheduled_cached_reqs=SimpleNamespace(
+                req_ids=["req"],
+                new_block_ids=[None],
+                resumed_from_preemption=[False],
+                num_computed_tokens=[12],
+            ),
+            num_scheduled_tokens={"req": 3},
+            finished_req_ids=set(),
+            preempted_req_ids=None,
+        )
+    )
+    assert connector.requests_meta["req"].token_processed == 15
+
+    # Next step starts at rolled-back 13 with 2 tokens -> ends at 15 (< 16), no dump.
+    request.all_token_ids.extend([13, 14, 15])
+    request.num_computed_tokens = 13
+    step2 = connector.build_connector_meta(
+        SimpleNamespace(
+            scheduled_new_reqs=[],
+            scheduled_cached_reqs=SimpleNamespace(
+                req_ids=["req"],
+                new_block_ids=[None],
+                resumed_from_preemption=[False],
+                num_computed_tokens=[13],
+            ),
+            num_scheduled_tokens={"req": 2},
+            finished_req_ids=set(),
+            preempted_req_ids=None,
+        )
+    ).request_meta["req"]
+    assert step2.dump_keys == []
+    assert connector.requests_meta["req"].token_processed == 15
+
+    # Step starting at 15 with 3 tokens computes token 15 -> dumps block 0.
+    expected_block0 = connector.request_block_hasher(request)[0]
+    request.num_computed_tokens = 15
+    step3 = connector.build_connector_meta(
+        SimpleNamespace(
+            scheduled_new_reqs=[],
+            scheduled_cached_reqs=SimpleNamespace(
+                req_ids=["req"],
+                new_block_ids=[([11],)],
+                resumed_from_preemption=[False],
+                num_computed_tokens=[15],
+            ),
+            num_scheduled_tokens={"req": 3},
+            finished_req_ids=set(),
+            preempted_req_ids=None,
+        )
+    ).request_meta["req"]
+    assert step3.dump_keys == [expected_block0]
+    assert step3.dump_vllm_block_ids == ([10],)
+    assert connector.requests_meta["req"].token_processed == 18
