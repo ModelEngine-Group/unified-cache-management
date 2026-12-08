@@ -89,7 +89,7 @@ Status KvClientNidsImpl::NotInitialized() const
 
 Status KvClientNidsImpl::Init(const KvClientConfig& config)
 {
-    if (initialized_) {
+    if (initialized_.load()) {
         return Status::Error(StatusCode::RESOURCE_BUSY, "nids client has already been initialized");
     }
     if (config.transportConfigs.size() > 1) {
@@ -208,7 +208,7 @@ Status KvClientNidsImpl::Init(const KvClientConfig& config)
         std::lock_guard<std::mutex> lock{waitersMu_};
         acceptingWaiters_ = true;
     }
-    initialized_ = true;
+    initialized_.store(true);
 
     KV_INFO(
         "KVClient[NIDS] initialized: client_id={}, library={}, main_config={}, device_id={}, "
@@ -220,8 +220,8 @@ Status KvClientNidsImpl::Init(const KvClientConfig& config)
 
 Status KvClientNidsImpl::Shutdown()
 {
-    if (!initialized_) { return Status::OK(); }
-    initialized_ = false;
+    if (!initialized_.load()) { return Status::OK(); }
+    initialized_.store(false);
     {
         std::lock_guard<std::mutex> lock{waitersMu_};
         acceptingWaiters_ = false;
@@ -288,7 +288,6 @@ Status KvClientNidsImpl::Shutdown()
                 lock.unlock();
                 std::lock_guard<std::mutex> regionLock{regionMu_};
                 regions_.clear();
-                keyResolver_.reset();
                 return Status::Error(
                     StatusCode::RESOURCE_BUSY,
                     "nids shutdown skipped nids_kv_destroy because callers are still waiting");
@@ -299,7 +298,8 @@ Status KvClientNidsImpl::Shutdown()
         std::lock_guard<std::mutex> lock{regionMu_};
         regions_.clear();
     }
-    keyResolver_.reset();
+    // keyResolver_ stays alive until the destructor: a submitter that raced past
+    // the initialized check may still be inside Resolve.
 
     // Registered regions have no per-region release in this ABI; destroying the
     // last context reference reclaims them together with any unreaped tasks.
@@ -386,7 +386,7 @@ Status KvClientNidsImpl::SubmitEntries(OpType opType, const std::vector<KVBuffer
                                        TaskId& taskId, const IoOptions& options)
 {
     taskId = kInvalidTaskId;
-    if (!initialized_) { return NotInitialized(); }
+    if (!initialized_.load()) { return NotInitialized(); }
     const auto countStatus = CheckIoCount(entries.size(), "load/store");
     if (!countStatus.ok()) { return countStatus; }
 
@@ -419,7 +419,7 @@ Status KvClientNidsImpl::SubmitKeys(OpType opType, const std::vector<CacheKey>& 
                                     TaskId& taskId, const IoOptions& options)
 {
     taskId = kInvalidTaskId;
-    if (!initialized_) { return NotInitialized(); }
+    if (!initialized_.load()) { return NotInitialized(); }
     const auto countStatus = CheckIoCount(keys.size(), "query/delete");
     if (!countStatus.ok()) { return countStatus; }
 
@@ -464,11 +464,13 @@ Status KvClientNidsImpl::Enqueue(const TaskPtr& task)
         }
         const bool control = IsControlOp(task->opType);
         auto& queue = control ? controlQueue_ : taskQueue_;
+        // Stamped before TryPush: the consumer may read it as soon as the release
+        // store inside the queue lands.
+        task->enqueuedAt = std::chrono::steady_clock::now();
         if (!queue.TryPush(TaskPtr{task})) {
             RemoveTask(task->taskId);
             return Status::Error(StatusCode::RESOURCE_BUSY, "nids client task queue is full");
         }
-        task->enqueuedAt = std::chrono::steady_clock::now();
         if (control) {
             controlCv_.notify_one();
         } else {
@@ -1149,7 +1151,7 @@ Status KvClientNidsImpl::RegisterRegions(const std::vector<MemoryRegion>& region
                                          std::vector<RegisteredMemory>& registeredRegions)
 {
     registeredRegions.clear();
-    if (!initialized_) { return NotInitialized(); }
+    if (!initialized_.load()) { return NotInitialized(); }
     if (regions.empty()) { return Status::OK(); }
     if (regions.size() > std::numeric_limits<std::uint32_t>::max()) {
         return Status::Error(StatusCode::INVALID_ARGUMENT, "too many memory regions");
@@ -1236,7 +1238,7 @@ Status KvClientNidsImpl::UnregisterRegions(const std::vector<MRHandle>& handles)
 {
     // A shut-down client already released every region with nids_kv_destroy, so this
     // is a no-op rather than an error: teardown paths call it unconditionally.
-    if (!initialized_) { return Status::OK(); }
+    if (!initialized_.load()) { return Status::OK(); }
     std::size_t retired = 0;
     {
         std::lock_guard<std::mutex> lock{regionMu_};
