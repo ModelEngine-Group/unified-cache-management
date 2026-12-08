@@ -63,7 +63,10 @@ def test_installed_versions_normalize_suffixes(raw_version, expected):
         ("0.28.0", True),
         ("0.29.0", True),
         ("0.30.0", True),
-        ("0.31.0", False),
+        ("0.31.0", True),
+        ("0.32.0rc1+build", True),
+        ("0.34.0", True),
+        ("1.0.0", True),
     ],
 )
 @pytest.mark.parametrize("enabled", [False, True])
