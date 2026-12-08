@@ -1,7 +1,7 @@
-"""Export FAWA byte layouts and inspect completed, uncompressed Posix files.
+"""Export FAWA/UCMDirect/HLA byte layouts and inspect completed Posix files.
 
 Enable startup export with UCM_KV_CACHE_METADATA_DIR. Each worker writes one
-JSON per FA/WA store after its Store initializes.
+JSON per Store after its Store initializes.
 The command line uses only the Python standard library::
 
     python ucm/integration/vllm/kv_cache_metadata.py \
@@ -13,6 +13,7 @@ record size and floating-point encodings, not correctness of finite KV values.
 """
 
 import argparse
+import hashlib
 import itertools
 import json
 import os
@@ -21,6 +22,7 @@ import struct
 import sys
 import tempfile
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
@@ -300,10 +302,40 @@ def build_fawa_metadata(connector, label, store_config):
             "record_size_bytes": int(connector.file_size[label]),
             "payload_size_bytes": offset,
             "trailing_padding_bytes": int(connector.file_size[label]) - offset,
+            "shard_size_bytes": int(store_config.get("shard_size", 0)),
+            "block_size_bytes": int(store_config.get("block_size", 0)),
+            "tensor_size_list": [int(size) for size in store_config.get("tensor_size_list", [])],
+            "section_count": len(store_config.get("tensor_size_list", [])),
         },
+        "identity": dict(
+            zip(("namespace", "digest"), _metadata_identity(connector, label))
+        ),
         "groups": groups,
         "segments": segments,
     }
+
+
+def _metadata_identity(connector, label):
+    """Stable identity for a worker/store, independent of process lifetime."""
+    from ucm.integration.vllm.ucm_connector import build_kv_hash_meta
+
+    config = connector._vllm_config
+    parallel = config.parallel_config
+    meta = build_kv_hash_meta(config, int(getattr(parallel, "rank", 0)))
+    meta += (
+        f":label={label}"
+        f":pp={getattr(parallel, 'pipeline_parallel_size', 1)}"
+        f":ppr={getattr(parallel, 'pipeline_parallel_rank', 0)}"
+        f":cache={getattr(getattr(config, 'cache_config', None), 'cache_dtype', None)}"
+        f":quant={getattr(getattr(config, 'model_config', None), 'quantization', None)}"
+    )
+    digest = hashlib.sha256(meta.encode("utf-8")).hexdigest()[:16]
+    return meta, digest
+
+
+def _metadata_path(connector, label, directory):
+    _, digest = _metadata_identity(connector, label)
+    return Path(directory) / f"kv-cache-{socket.gethostname()}-{label}-{digest}.json"
 
 
 def _common_metadata(connector, label, store_config, *, record_size, payload_size):
@@ -355,7 +387,14 @@ def _common_metadata(connector, label, store_config, *, record_size, payload_siz
             "record_size_bytes": int(record_size),
             "payload_size_bytes": int(payload_size),
             "trailing_padding_bytes": int(record_size) - int(payload_size),
+            "shard_size_bytes": int(store_config.get("shard_size", 0)),
+            "block_size_bytes": int(store_config.get("block_size", 0)),
+            "tensor_size_list": tensor_size_list,
+            "section_count": len(tensor_size_list),
         },
+        "identity": dict(
+            zip(("namespace", "digest"), _metadata_identity(connector, label))
+        ),
         "groups": [],
         "segments": [],
     }
@@ -429,7 +468,7 @@ def write_layout_metadata(connector, label, store_config, layout, directory):
     metadata = build_layout_metadata(connector, label, store_config, layout)
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
-    path = directory / f"kv-cache-{socket.gethostname()}-{os.getpid()}-{label}.json"
+    path = _metadata_path(connector, label, directory)
     with tempfile.NamedTemporaryFile(
         mode="w", encoding="utf-8", dir=directory, suffix=".tmp", delete=False
     ) as output:
@@ -448,7 +487,7 @@ def write_fawa_metadata(connector, label, store_config, directory):
     metadata = build_fawa_metadata(connector, label, store_config)
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
-    path = directory / f"kv-cache-{socket.gethostname()}-{os.getpid()}-{label}.json"
+    path = _metadata_path(connector, label, directory)
     with tempfile.NamedTemporaryFile(
         mode="w", encoding="utf-8", dir=directory, suffix=".tmp", delete=False
     ) as output:
@@ -601,11 +640,36 @@ def _input_files(paths):
             yield Path(error.filename or path), error
 
 
+def _inspect_one(item, metadata, recursive):
+    path, traversal_error = item
+    if traversal_error is None and recursive and path.name.endswith(".tmp"):
+        return path, {"status": "skipped_tmp"}
+    try:
+        if traversal_error is not None:
+            return path, {
+                "file": str(path),
+                "status": "error",
+                "error": str(traversal_error),
+                "directory_error": True,
+            }
+        if path.exists() and not path.is_file():
+            raise ValueError("Input is not a regular file")
+        return path, inspect_file(metadata, path)
+    except (OSError, ValueError, KeyError) as error:
+        return path, {"file": str(path), "status": "error", "error": str(error)}
+
+
 def main():
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument("--metadata", required=True, type=Path)
+    parser.add_argument(
+        "--jobs",
+        type=int,
+        default=4,
+        help="Number of files inspected concurrently (default: 4).",
+    )
     parser.add_argument(
         "files",
         nargs="+",
@@ -613,6 +677,8 @@ def main():
         help="Files or directories to inspect. Directories are scanned recursively.",
     )
     args = parser.parse_args()
+    if args.jobs < 1:
+        parser.error("--jobs must be >= 1")
     with args.metadata.open(encoding="utf-8") as source:
         metadata = json.load(source)
     recursive = any(path.is_dir() for path in args.files)
@@ -625,26 +691,25 @@ def main():
         "inf_count": 0,
         "opaque_bytes": 0,
         "directory_errors": 0,
+        "jobs": args.jobs,
     }
-    for path, traversal_error in _input_files(args.files):
-        if traversal_error is None and recursive and path.name.endswith(".tmp"):
-            summary["skipped_tmp_files"] += 1
-            continue
-        try:
-            if traversal_error is not None:
-                summary["directory_errors"] += 1
-                raise traversal_error
+    items = _input_files(args.files)
+    with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        results = pool.map(
+            lambda item: _inspect_one(item, metadata, recursive), items
+        )
+        for path, result in results:
+            if result["status"] == "skipped_tmp":
+                summary["skipped_tmp_files"] += 1
+                continue
             summary["scanned_files"] += 1
-            if path.exists() and not path.is_file():
-                raise ValueError("Input is not a regular file")
-            result = inspect_file(metadata, path)
-        except (OSError, ValueError, KeyError) as error:
-            result = {"file": str(path), "status": "error", "error": str(error)}
-        if result["status"] != "no_nan_in_typed_regions":
-            print(json.dumps(result, ensure_ascii=False))
-        statuses[result["status"]] += 1
-        for field in ("nan_count", "inf_count", "opaque_bytes"):
-            summary[field] += result.get(field, 0)
+            if result.get("directory_error"):
+                summary["directory_errors"] += 1
+            if result["status"] != "no_nan_in_typed_regions":
+                print(json.dumps(result, ensure_ascii=False))
+            statuses[result["status"]] += 1
+            for field in ("nan_count", "inf_count", "opaque_bytes"):
+                summary[field] += result.get(field, 0)
     if recursive:
         print(json.dumps({**summary, "statuses": dict(statuses)}, ensure_ascii=False))
     return int(
