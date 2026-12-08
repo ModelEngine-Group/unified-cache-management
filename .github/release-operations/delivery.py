@@ -30,6 +30,14 @@ DELIVERY_ATTEMPT = re.compile(
 )
 TERMINAL = {"delivered", "failed", "cancelled"}
 
+# The workflow on this tag predates tracking_mode. Keep its retry scoped to
+# the original run so both gate and finish can identify it from their inputs.
+LEGACY_RC_RETRY = {
+    "tag": "v0.11.0rc1",
+    "source_sha": "228525ed6282f2d94ea10a006fe124cdd6d509cd",
+    "run_id": 47963033367,
+}
+
 
 class MissingReleaseTracking(OperationError):
     def __init__(self, message, *, milestone_missing=False):
@@ -107,6 +115,11 @@ def delivery_body(body, run, status, *, error="", release_url="", completed_at=N
 
 
 class ReleaseDelivery:
+    def is_legacy_rc_retry(self, run):
+        return self.repository == "ModelEngine-Group/unified-cache-management" and all(
+            run[key] == value for key, value in LEGACY_RC_RETRY.items()
+        )
+
     def delivery_release(self, tag, version=None):
         version = version or tag[1:]
         milestones = [
@@ -146,13 +159,18 @@ class ReleaseDelivery:
             print(f"Could not write delivery status for #{release}: {error}")
 
     def delivery_gate(self, run, *, allow_exceptions=False):
+        legacy_retry = not allow_exceptions and self.is_legacy_rc_retry(run)
         with self.snapshots():
             try:
                 release = self.delivery_release(run["tag"], run["version"])["number"]
             except MissingReleaseTracking as missing:
-                if not allow_exceptions:
-                    raise
-                return self.release_exception(run, missing), None
+                if allow_exceptions or (legacy_retry and missing.milestone_missing):
+                    return self.release_exception(run, missing), None
+                raise
+            if legacy_retry:
+                raise OperationError(
+                    f"The legacy RC retry requires no matching Milestone for {run['tag']}"
+                )
             self.report_delivery(release, run, "checking")
             try:
                 _, report = self.release_check(
@@ -216,7 +234,7 @@ class ReleaseDelivery:
             current["id"],
             current["run_attempt"],
         )
-        if not run:
+        if not run or self.is_legacy_rc_retry(run):
             return
         result = current.get("conclusion")
         completed = current["status"] == "completed"
@@ -294,11 +312,11 @@ class ReleaseDelivery:
             )
         return receipt
 
-    def delivery_finished(
-        self, run, result, *, tracking_mode="tracked", checklist=None
-    ):
+    def delivery_finished(self, run, result, *, tracking_mode=None, checklist=None):
         if result != "success":
             return
+        if tracking_mode is None:
+            tracking_mode = "untracked" if self.is_legacy_rc_retry(run) else "tracked"
         if tracking_mode not in {"tracked", "untracked", "approval-required"}:
             raise OperationError("Invalid release tracking decision")
         with self.snapshots():
@@ -412,7 +430,7 @@ def main():
         controller.delivery_finished(
             run,
             os.environ.get("RELEASE_RESULT"),
-            tracking_mode="tracked" if tracking_mode is None else tracking_mode,
+            tracking_mode=tracking_mode,
             checklist=int(checklist) if checklist else None,
         )
 
