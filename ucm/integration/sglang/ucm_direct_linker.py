@@ -785,7 +785,13 @@ class UcmDirectLinker(UnifiedCacheLinker):
     def _record_transfer_events(self) -> list[object]:
         record_ready = getattr(self, "record_transfer_ready", None)
         if record_ready is not None:
-            return record_ready().events
+            ready = record_ready()
+            if hasattr(ready, "indices_ready"):
+                events = [ready.indices_ready]
+                if ready.forward_done is not None:
+                    events.append(ready.forward_done)
+                return events
+            return ready.events
 
         # Fall back when this SGLang build has no record_transfer_ready helper.
         indices_ready = device_module.Event()

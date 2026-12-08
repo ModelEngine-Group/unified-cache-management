@@ -44,6 +44,23 @@ def transfers():
     return [types.SimpleNamespace(name="kv", keys=["a", "b", "c", "d"])]
 
 
+@pytest.mark.parametrize("layout", ["legacy", "indices_only", "with_forward"])
+def test_record_transfer_events_accepts_sglang_layouts(linker, layout):
+    indices_ready, forward_done = object(), object()
+    expected = [indices_ready]
+    if layout != "indices_only":
+        expected.append(forward_done)
+    if layout == "legacy":
+        ready = types.SimpleNamespace(events=expected)
+    else:
+        ready = types.SimpleNamespace(
+            indices_ready=indices_ready,
+            forward_done=forward_done if layout == "with_forward" else None,
+        )
+    linker.record_transfer_ready = lambda: ready
+    assert linker._record_transfer_events() == expected
+
+
 def test_async_lookup_submits_without_waiting_and_reset_drains(linker, monkeypatch):
     monkeypatch.setattr(linker_module, "Future", Future, raising=False)
     monkeypatch.setattr(linker_module, "Empty", Empty, raising=False)
