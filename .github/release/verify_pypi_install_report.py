@@ -11,9 +11,11 @@ def canonical(name):
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
-def verify(report, receipt, projects):
+def verify(report, receipt, projects, wheel_result=None):
     expected = {item["project"]: item for item in receipt["projects"]}
     selected = set(projects)
+    if wheel_result and wheel_result["distribution"] not in selected:
+        raise ValueError("planned backend is absent from the install request")
     if not selected <= expected.keys():
         raise ValueError(
             "requested install projects are absent from the release receipt"
@@ -32,6 +34,12 @@ def verify(report, receipt, projects):
         download = installed["download_info"]
         filename = unquote(urlparse(download["url"]).path.rsplit("/", 1)[-1])
         digest = download["archive_info"]["hashes"]["sha256"]
+        if wheel_result and name == wheel_result["distribution"]:
+            if (filename, digest) != (wheel_result["filename"], wheel_result["sha256"]):
+                raise ValueError(
+                    f"pip installed a different Wheel than the Runtime plan: {name}"
+                )
+            print(f"Installed {filename} sha256:{digest}")
         if {"filename": filename, "sha256": f"sha256:{digest}"} not in package["files"]:
             raise ValueError(
                 f"pip installed a file outside the release receipt: {name}"
@@ -47,11 +55,13 @@ def main():
     parser.add_argument("--report", type=Path, required=True)
     parser.add_argument("--receipt", type=Path, required=True)
     parser.add_argument("--project", action="append", required=True)
+    parser.add_argument("--wheel-result", type=Path)
     args = parser.parse_args()
     verify(
         json.loads(args.report.read_text()),
         json.loads(args.receipt.read_text()),
         args.project,
+        json.loads(args.wheel_result.read_text()) if args.wheel_result else None,
     )
     print("Index installation matches the published release files")
 

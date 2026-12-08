@@ -66,6 +66,7 @@ def _plan() -> dict[str, object]:
             {
                 "id": "cuda129-cp312-amd64",
                 "dist_name": "uc-manager-cuda-cu129",
+                "host_libraries": [],
                 "wheel_version": "0.7.62rc1",
                 "python_abi": "cp312",
                 "cpu_arch": "amd64",
@@ -184,6 +185,7 @@ def _write_artifact_inputs(
                 "glibc_versions": ["GLIBC_2.2.5", "GLIBC_2.17"],
                 "glibc_floor": "GLIBC_2.17",
                 "external_library_roots": ["libcudart.so.12"],
+                "required_runtime_libraries": ["libcudart.so.12", "libdriver.so"],
                 "external_libraries": ["libcudart.so.12", "libdriver.so"],
                 "deferred_external_libraries": ["libdriver.so"],
                 "repair": {
@@ -477,7 +479,11 @@ def test_artifacts_and_image_receipts_form_one_mapping(tmp_path: Path) -> None:
     assert "Upstream Runtime tags<br>docker.io/vllm/vllm-openai：" in notes
     assert "Runtime tags<br>GHCR: ghcr.io/example/vllm" in notes
     assert "`v0.23.0`" in notes
-    assert f"[x86_64]({asset_urls[filename]})" in notes
+    assert (
+        "[![download \\| x86_64]"
+        "(https://img.shields.io/badge/download-x86_64-blue?logo=github&logoColor=white)]"
+        f"({asset_urls[filename]})" in notes
+    )
     assert "amd64=" not in notes
     assert notes.startswith("Status: `artifacts-ready`")
     assert "# UCM" not in notes
@@ -614,7 +620,11 @@ def test_disabled_image_publication_completes_with_wheels_and_chart(
     assert all(item["targets"] == [] for item in [*final["images"], *final["families"]])
     asset_urls = _asset_urls(final)
     notes = release.render_notes(final, repository="example/ucm", asset_urls=asset_urls)
-    assert f"[x86_64]({asset_urls[filename]})" in notes
+    assert (
+        "[![download \\| x86_64]"
+        "(https://img.shields.io/badge/download-x86_64-blue?logo=github&logoColor=white)]"
+        f"({asset_urls[filename]})" in notes
+    )
     assert "| — |" in notes
     assert "Images are still building" not in notes
     assert "Images:" not in notes
@@ -1030,7 +1040,7 @@ def test_release_notes_hide_pypi_until_a_complete_receipt(
     assert "## TestPyPI" not in notes
     assert "pip install" not in notes
     assert "pip download" not in notes
-    assert "[x86_64](" in notes
+    assert "[![download \\| x86_64](" in notes
 
 
 @pytest.mark.parametrize("version", ["1.0.0", "2.4.0rc3"])
@@ -1072,11 +1082,20 @@ def test_release_notes_show_pypi_installation_from_published_receipt(
     assert "Status: `images-failed`" in notes
     assert "## PyPI" not in notes
     assert "## TestPyPI" not in notes
-    assert f"https://pypi.org/project/{meta_project}/{version}/" in notes
-    assert f'pip install "{meta_project}[{extra}]=={version}"' in notes
+    assert (
+        f"[![PyPI](https://img.shields.io/badge/PyPI-{extra}=={version}"
+        "-blue?logo=python&logoColor=white)]"
+        f"(https://pypi.org/project/{backend_project}/{version}/#files) "
+        "[![download \\| x86_64]"
+        "(https://img.shields.io/badge/download-x86_64-blue?logo=github&logoColor=white)]"
+        "(https://github.com/example/ucm/releases/download/v1/"
+        "uc_manager_cuda-amd64.whl)<br>"
+        f'`pip install "{meta_project}[{extra}]=={version}"`'
+    ) in notes
+    assert f"https://pypi.org/project/{meta_project}/" not in notes
     assert "python -m" not in notes
     assert "--index-url" not in notes
-    assert "uc_manager_cuda-amd64.whl" not in notes
+    assert "uc_manager_cuda-amd64.whl`" not in notes
     assert "pip download" not in notes
 
 
@@ -1110,17 +1129,97 @@ def test_release_notes_show_testpypi_installation_in_the_wheel_column() -> None:
 
     assert "## PyPI" not in notes
     assert "## TestPyPI" not in notes
-    assert f"https://test.pypi.org/project/{meta_project}/{version}/" in notes
     assert (
-        f"pip install --index-url {simple_index} "
+        f"[![TestPyPI](https://img.shields.io/badge/TestPyPI-{extra}=={version}"
+        "-blue?logo=python&logoColor=white)]"
+        f"(https://test.pypi.org/project/{backend_project}/{version}/#files) "
+        "[![download \\| x86_64]"
+        "(https://img.shields.io/badge/download-x86_64-blue?logo=github&logoColor=white)]"
+        "(https://github.com/example/ucm/releases/download/v1/"
+        "uc_manager_cuda-amd64.whl)<br>"
+        f"`pip install --index-url {simple_index} "
         "--extra-index-url https://pypi.org/simple/ "
-        f'"{meta_project}[{extra}]=={version}"'
+        f'"{meta_project}[{extra}]=={version}"`'
     ) in notes
+    assert f"https://test.pypi.org/project/{meta_project}/" not in notes
     assert "python -m" not in notes
-    assert "uc_manager_cuda-amd64.whl" not in notes
+    assert (
+        "[![download \\| x86_64]"
+        "(https://img.shields.io/badge/download-x86_64-blue?logo=github&logoColor=white)]"
+        "(https://github.com/example/ucm/releases/download/v1/"
+        "uc_manager_cuda-amd64.whl)"
+    ) in notes
     assert "<details>" not in notes
     assert "mktemp" not in notes
     assert "pip download" not in notes
+
+
+def test_release_notes_add_download_badges_per_wheel_architecture() -> None:
+    manifest = _single_family_release_notes_manifest(expected_targets={}, targets=[])
+    manifest["wheels"] = [
+        {
+            "id": "cuda-amd64",
+            "filename": "uc_manager_cuda-amd64.whl",
+            "backend": "cuda",
+            "runtime_variant": "cu130",
+            "python_abi": "cp312",
+            "cpu_arch": "amd64",
+        },
+        {
+            "id": "cuda-arm64",
+            "filename": "uc_manager_cuda-arm64.whl",
+            "backend": "cuda",
+            "runtime_variant": "cu130",
+            "python_abi": "cp312",
+            "cpu_arch": "arm64",
+        },
+    ]
+    manifest["images"] = [
+        {"family_id": "openai-v1", "wheel_id": "cuda-amd64", "cpu_arch": "amd64"},
+        {"family_id": "openai-v1", "wheel_id": "cuda-arm64", "cpu_arch": "arm64"},
+    ]
+    manifest["publish"] = {
+        "pypi": {
+            "enabled": True,
+            "simple_index": "https://pypi.org/simple/",
+            "dependency_index": "https://pypi.org/simple/",
+        }
+    }
+    manifest["pypi"] = {
+        "status": "complete",
+        "target": "pypi",
+        "version": "1.0.0",
+        "extras": {"cu130": "uc-manager-cuda-cu130==1.0.0"},
+        "projects": [
+            {"project": "uc-manager-cuda-cu130", "role": "backend"},
+            {"project": "uc-manager", "role": "meta"},
+        ],
+    }
+
+    notes = release.render_notes(
+        manifest, repository="example/ucm", asset_urls=_asset_urls(manifest)
+    )
+
+    x86_badge = (
+        "[![download \\| x86_64]"
+        "(https://img.shields.io/badge/download-x86_64-blue?logo=github&logoColor=white)]"
+        "(https://github.com/example/ucm/releases/download/v1/"
+        "uc_manager_cuda-amd64.whl)"
+    )
+    arm_badge = (
+        "[![download \\| aarch64]"
+        "(https://img.shields.io/badge/download-aarch64-green?logo=github&logoColor=white)]"
+        "(https://github.com/example/ucm/releases/download/v1/"
+        "uc_manager_cuda-arm64.whl)"
+    )
+    assert (
+        "[![PyPI](https://img.shields.io/badge/PyPI-cu130==1.0.0"
+        "-blue?logo=python&logoColor=white)]"
+        "(https://pypi.org/project/uc-manager-cuda-cu130/1.0.0/#files) "
+        f"{x86_badge} {arm_badge}<br>"
+        '`pip install "uc-manager[cu130]==1.0.0"`'
+    ) in notes
+    assert notes.index(x86_badge) < notes.index(arm_badge)
 
 
 def test_release_notes_reject_published_packages_without_the_runtime_extra() -> None:

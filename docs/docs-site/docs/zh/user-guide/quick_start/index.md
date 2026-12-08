@@ -261,6 +261,8 @@ curl --fail http://127.0.0.1:7800/metrics | grep '^ucm:'
 
     #### 在容器内安装 UCM {#vllm-ascend-wheel}
 
+    提供 `cann-a2`、`cann-a3`、`cann-a5` 的版本按芯片安装。例如，原先使用 `uc-manager[cann910-a3]` 或 `uc-manager[cann921-a3]` 的脚本，升级时统一改为 `uc-manager[cann-a3]`。新旧后端都向 `ucm/` 写入文件，请在新的虚拟环境中安装。固定旧版本时继续使用对应发布页的命令。
+
     上一步进入容器后，执行以下命令安装对应的 UCM 后端<span data-requires="toolkit" hidden>及 Toolkit</span>。工具用法见 [Toolkit 指南](../../toolkit/index.md)。
 
     <div data-command-template markdown="1">
