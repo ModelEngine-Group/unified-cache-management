@@ -1,0 +1,123 @@
+put batch ns=nids_test num=6 offset=0 length=65536 key_random_id=101
+/batch
+sleep 1
+get batch ns=nids_test num=6 offset=0 length=65536 key_random_id=101
+/batch
+exist batch ns=nids_test num=2 key_random_id=101
+/batch
+sleep 1
+put batch ns=nids_test num=6 offset=2048 length=512 key_random_id=102
+/batch
+sleep 1
+get batch ns=nids_test num=6 offset=2048 length=512 key_random_id=102
+/batch
+exist batch ns=nids_test num=2 key_random_id=102
+/batch
+sleep 1
+put batch ns=nids_test num=6 offset=0 length=262144 key_random_id=103
+/batch
+sleep 1
+get batch ns=nids_test num=6 offset=0 length=262144 key_random_id=103
+/batch
+exist batch ns=nids_test num=2 key_random_id=103
+/batch
+sleep 1
+put batch ns=nids_test num=6 offset=2048 length=524288 key_random_id=104
+/batch
+sleep 1
+get batch ns=nids_test num=6 offset=2048 length=524288 key_random_id=104
+/batch
+exist batch ns=nids_test num=2 key_random_id=104
+/batch
+sleep 1
+delete batch ns=nids_test num=6 key_random_id=101
+/batch
+delete batch ns=nids_test num=6 key_random_id=102
+/batch
+delete batch ns=nids_test num=6 key_random_id=103
+/batch
+delete batch ns=nids_test num=6 key_random_id=104
+/batch
+sleep 2
+put batch ns=nids_test num=6 offset=0 length=4096 key_random_id=105
+/batch
+sleep 1
+get batch ns=nids_test num=6 offset=0 length=4096 key_random_id=105
+/batch
+exist batch ns=nids_test num=2 key_random_id=105
+/batch
+sleep 1
+put batch ns=nids_test num=6 offset=2048 length=131072 key_random_id=106
+/batch
+sleep 1
+get batch ns=nids_test num=6 offset=2048 length=131072 key_random_id=106
+/batch
+exist batch ns=nids_test num=2 key_random_id=106
+/batch
+sleep 1
+put batch ns=nids_test num=6 offset=0 length=512 key_random_id=107
+/batch
+sleep 1
+get batch ns=nids_test num=6 offset=0 length=512 key_random_id=107
+/batch
+exist batch ns=nids_test num=2 key_random_id=107
+/batch
+sleep 1
+put batch ns=nids_test num=6 offset=2048 length=65536 key_random_id=108
+/batch
+sleep 1
+get batch ns=nids_test num=6 offset=2048 length=65536 key_random_id=108
+/batch
+exist batch ns=nids_test num=2 key_random_id=108
+/batch
+sleep 1
+delete batch ns=nids_test num=6 key_random_id=105
+/batch
+delete batch ns=nids_test num=6 key_random_id=106
+/batch
+delete batch ns=nids_test num=6 key_random_id=107
+/batch
+delete batch ns=nids_test num=6 key_random_id=108
+/batch
+sleep 2
+put batch ns=nids_test num=6 offset=0 length=524288 key_random_id=109
+/batch
+sleep 1
+get batch ns=nids_test num=6 offset=0 length=524288 key_random_id=109
+/batch
+exist batch ns=nids_test num=2 key_random_id=109
+/batch
+sleep 1
+put batch ns=nids_test num=6 offset=2048 length=262144 key_random_id=110
+/batch
+sleep 1
+get batch ns=nids_test num=6 offset=2048 length=262144 key_random_id=110
+/batch
+exist batch ns=nids_test num=2 key_random_id=110
+/batch
+sleep 1
+put batch ns=nids_test num=6 offset=0 length=4096 key_random_id=111
+/batch
+sleep 1
+get batch ns=nids_test num=6 offset=0 length=4096 key_random_id=111
+/batch
+exist batch ns=nids_test num=2 key_random_id=111
+/batch
+sleep 1
+put batch ns=nids_test num=6 offset=2048 length=131072 key_random_id=112
+/batch
+sleep 1
+get batch ns=nids_test num=6 offset=2048 length=131072 key_random_id=112
+/batch
+exist batch ns=nids_test num=2 key_random_id=112
+/batch
+sleep 1
+delete batch ns=nids_test num=6 key_random_id=109
+/batch
+delete batch ns=nids_test num=6 key_random_id=110
+/batch
+delete batch ns=nids_test num=6 key_random_id=111
+/batch
+delete batch ns=nids_test num=6 key_random_id=112
+/batch
+sleep 2
