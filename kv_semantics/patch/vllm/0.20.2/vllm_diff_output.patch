@@ -665,54 +665,25 @@ index 0000000000000000000000000000000000000000..a37a78bcabec9237365b831908a741c2
 +            eagle_cache.nbytes // eagle_cache.shape[0],
 +        ]
 diff --git a/vllm/distributed/kv_transfer/kv_connector/factory.py b/vllm/distributed/kv_transfer/kv_connector/factory.py
-index f691b9f18e92477ae99f26dec92c2bf26b8f082d..050d108362e464b9259cb2babd10b3fd3cd4a404 100644
-GIT binary patch
-delta 2219
-zcmZ`)O>7%g5SD-A*nUo8XYJT=;`OE>KXM#GTG1qxLu(uwQm1L$q#%K;#o0I}Yj3cf
-zC`br;;DGp#=1@^pNE{I2fC^U*<p2VSL&E`%l_)2QKnh$?Rg^HZUax=R_%MF+=9_Qk
-z&CGjyfA)u`KO8i$y}<;>?986aZz;txU-^@BFR{JX$ok1pJ6YF@N}h)<|LERB=3{mq
-ze+#Q|rBIMEWu<sQEJ+aty#_x*M{4MZUE|}28N6cPG|$rZ7R4&1H}YbH9N?zml!3t=
-zL)5FLvd&+9ekqZTUrfXo<`<utW^iN}Lco!MgBc@1)5a+iLg6E0$U-g*zBUGM|7T-d
-zJq;!JR7Ms{rMy($P}UfXn69Dyx@i&RU6X+Fz_g%poHLK3wrQS5`Kfta-TTEncmj{p
-z5{Om`Kru3M2~R*P`el^DdM-Q73#+o6$LgRWU|p_QLP))3IeV%C9pT4f&E=ccSwM7o
-z;GQLjE)OkqYTmkn@)p+v?^&O~)i>6VOGooqZUzsmQ8f74mQm)~&Y?Uo^`rc@Z3(5v
-zmKv@(P@?3dXDut)tW=EV3hN5C>1|sAUG{BMWsKyDN`-8$Af<C_bqB?k4Yeo3HI4y3
-zmD!Niwq>bERj7;w_6^#{kmtNT0)Mu5;ObF3oy%t*Rd<sp-?z{BYdpDibkA>z<#Y)P
-z$>3M}EMh{A@y;4Xl1mbrUU1OaLXIfhbhuAw)}aGu7zUhSYsDRw%zjYZ79;v^IM1l9
-z{@59F*O%jbF<V0OzRd?lHl!0%*_Ng9cCkR#85XYVfglLT#~#O62c`&o$0+IpHm*B2
-zj^e0`j?ZzYQNHDxFfuzFIKA+bi>C4)*8oc18iLau<7C=*bJjT#&&=TUj!S6!QI)(^
-zfU})64=;C;-@Bd9qNJ?<>U^@hRxQfATznPh3+{OOAk`H?*c)BLC_n3Z45jGd;J2<A
-zu6VZ}<-RQdDfa}f-gI9;`MsOye|PgJMUNNyJ#lsQoGLlE>+v;(qmVcu|9WUBiEg%A
-zINrYl6AvGBN9l-PIfC$x)p<g>4jn-w4kp&CMHllNUEW*VRgFh`4LZCuzmr~?u<PEK
-z+UWazLxD<Ngv73x-;yQ$0aI^jU=r^6Y%t|>gieOh^Tq(FkoeF?L9VEN;fjtK)&Xw!
-z^k{$^>I(Hnz~4ReXc0rq@4*%7b%3Cj#-(Ij#M_lzI+kzDZ-YPlF6|-;ErEJM+UqMU
-z=62;Krm1SEW}EKZqvev^mdm*&@5yMMcGH>a#m920uZwUDt@CMjUPvm-^YfRR3E_)g
-ze}9$Z7(yq(ifsmawF<5Ty%oK#g1GTzkX{@r@llYvfqEn0#Xg#P0({=rhbz?0>PHEi
-z+^gj<Cri6^-@DZb8klf@qMBnXJ7%fPNgzbiK@tAzr&k$uJwkONFV0QQrRqXdC-Qd4
-zH>M@g0-{#JKEQA8@Fn~Xi&=amFzsqum)90{QkDJY3a=<@>CK(A<`r$wS~RjHllm1o
-b7Q8xUNhPz{9Q8~?oM;{)ErK<Aj<Ej$v?ex}
-
-delta 1616
-zcmZ`(Uu;@s6c3cra`_MAKa|TIEzmOP+?EM5?K(!c+OgKQaV{|;(%Y5{xCCg@X3_NB
-z2dTd&_s~TjW=wqW)hA<O(xf)}sy@st@zu>l&5Uu2=eyj?YKy#ZzTY|LcYf!b?|%DN
-zA5C{gcgOM$j;qufQnSr>|EiUDc6Ua1AH*~qW;Bx@YRr=yPrv!sb5gx7mfKSEN~t9#
-z`++Ol4RRzX?^5Epe@Ut;Nv+KWtJf-S)JiP+GffoVX;MxSvc|96Ud$JB*YmmgxtrIr
-zaA;%5YBOkSGo<GWZ8*qrT)A3mwT=p!EiqZ!Sv=9^s2?WxvK&+s+Z)m<t_|G6{ehc!
-zJRrcXn<u8CE{zX#Ssdunboxg(nmL&!^Q?+%e7Px>+G4S+_8*r$tV+4sN}@P8g7*f)
-z*c*H~AbS%0nW>}l*u1hFvIalQ`XI*jF;X#thW_HP%7oWkejMoIxL^nyRgh0`;D=IJ
-z7+S(7L$An5&xaPVFuWY?#V{F(u6SlvrS)~OnX1&+q&N<S^ROABL^}Q=B7r-G0=_ha
-z@irI4p9VYL=aLi4<qdIlvnn>JCz@`L{xp9}YTjY6+I^Pt#wn+OAGu4OULftREY%vN
-zcCl4i&*F@68Z~3u(({W|8Uj8yF5;Q-a=#_*xPqvg4A?S7aL*LQSEdWJny02I>kI8O
-z&GlB6TJqp6b4(#&T`!64&1Rik_skJfucROdc+(odFJ>3bE{QSAC~jEN{fc)i<JfbZ
-z$8VOi5Ud$WJ1viU&pL_ktpO5JuzS(555ize;U`-Jw`~*37Ipa4_7Y(Np4ncN#TD%r
-z?L8GtUz=Ud8K)CrgAx1oB>u3+5ps+X?;}Fra7_FD6VGxI{9040@ggz$ap*XU=Z-7H
-zAz;<XD|sI|^NRJm^QvM64PM7dE^M7j$wXhD5{~c0uH)f!rSPshgrdvTZ#+A$kUSo?
-zm%m(T#N8__T+4B|?~dXdcL5I16e;*P67$N{h5S~j)~JfTM?*;B=g2widz{^mq)z}x
-z_nin3@kZs?ZEu9x11kQj*DK>0pBH5J@V|Y28SnUq@z`esomHQ|E9OQaSE37ESUfJL
-z<9CPtKSVA3#P4DS^!3VCmHMEg%8!Quw_N)$U}v_9cfSjvAT7<!EgUae3;GmYC;V!~
-z!(f1D&m$Oefozo)cSAwB+_xbwvwL`I#3$o-M?xT5OV28s<U<9X2s@aq!cW5yIr@k2
-d2*_4oWpUSM&&@6$dF_?Ob$E}mxRU{-`d<V6(Ix-@
-
+index f691b9f18e92477ae99f26dec92c2bf26b8f082d..3cea0ca9f82ad0ebf802c1f41f58b10869415aeb 100644
+--- a/vllm/distributed/kv_transfer/kv_connector/factory.py
++++ b/vllm/distributed/kv_transfer/kv_connector/factory.py
+@@ -226,3 +226,15 @@ KVConnectorFactory.register_connector(
+     "vllm.distributed.kv_transfer.kv_connector.v1.hf3fs.hf3fs_connector",
+     "HF3FSKVConnector",
+ )
++
++# kv storage
++KVConnectorFactory.register_connector(
++    "OdKvStorageConnector",
++    "vllm.distributed.kv_transfer.kv_connector.v1.od_kv_storage.od_kv_storage_connector",
++    "OdKvStorageConnector")
++
++# kv storage
++KVConnectorFactory.register_connector(
++    "MockConnector",
++    "vllm.distributed.kv_transfer.kv_connector.v1.od_kv_storage.mock_connector",
++    "MockConnector")
 diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/od_kv_storage/common.py b/vllm/distributed/kv_transfer/kv_connector/v1/od_kv_storage/common.py
 new file mode 100644
 index 0000000000000000000000000000000000000000..2bf5f03c82b3b556abf423041db01e1965455dce
