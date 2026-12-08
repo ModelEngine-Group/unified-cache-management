@@ -86,8 +86,8 @@ health; only request-level hits and completed loads establish KV reuse. See
 
 ## Pipeline parallelism
 
-With `pipeline_parallel_size > 1` the layer-wise connector gives every PP stage
-its own store instead of sharing one namespace:
+With `pipeline_parallel_size > 1` the connector gives every PP stage its own
+store instead of sharing one namespace:
 
 | | Example (PP=2, backend `/data/ucm`, engine id `3f9c1a`, layers 8) |
 | --- | --- |
@@ -147,9 +147,8 @@ the default `"fail"` that race ends the request; with `"recompute"` it degrades
 to partial reuse. A stage load error is still reported through
 `get_block_ids_with_load_errors()` as the safety net.
 
-**Scope.** PP is supported by the layer-wise connector on a shared Posix backend
-reachable from every stage. Non-Posix backends and the direct connector are out
-of scope, and context parallelism combined with PP is rejected at startup.
+**Scope.** PP requires a shared Posix backend reachable from every stage;
+non-Posix backends are out of scope.
 
 **Upgrading from a flat layout.** Data written by an earlier version sits
 directly under the configured root rather than under a stage directory. Data

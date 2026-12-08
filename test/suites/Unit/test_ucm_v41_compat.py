@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 """Small dependency-free regression tests for the vLLM KV-cache adapters."""
 
 import ast
@@ -33,6 +35,9 @@ def _load_hash_helpers():
         (HASHER_PATH, "RequestHasher"),
         (UCM_PATH, "_get_sparse_c8_flags"),
         (UCM_PATH, "build_kv_hash_meta"),
+        (HMA_PATH, "_get_compress_ratios"),
+        (HMA_PATH, "_is_ascend_v41_shared_pool"),
+        (HMA_PATH, "_ascend_v41_shared_pool_placement"),
         (HMA_PATH, "_build_v41_hash_meta"),
     ):
         tree = ast.parse(path.read_text(encoding="utf-8-sig"))
@@ -67,6 +72,8 @@ def _load_hma_methods(names):
         for n in tree.body
         if getattr(n, "name", None)
         in (
+            "_get_compress_ratios",
+            "_is_ascend_v41_shared_pool",
             "_v41_whole_page_sizes",
             "_ascend_v41_whole_page_sizes",
             "select_transfer_views",
@@ -275,6 +282,163 @@ class UCMV41CompatibilityTest(unittest.TestCase):
         )
         return methods, connector
 
+    @staticmethod
+    def _use_ascend_v41_shared_pool(connector, num_blocks=3):
+        """Mirror vLLM-Ascend #21083's one-backing, per-layer descriptors."""
+        cfg = connector._kv_cache_config
+        cfg.num_blocks = num_blocks
+        legacy_tensors = cfg.kv_cache_tensors
+        full_names = set(cfg.kv_cache_groups[0].layer_names)
+        component_sizes = {
+            ".long_kv_cache": 65536,
+            ".indexer.k_cache": 8192,
+            ".indexer.k_cache_folded": 4096,
+        }
+        backing_size = num_blocks * sum(t.block_stride for t in legacy_tensors)
+        descriptors = []
+        slot_offset = 0
+        for legacy in legacy_tensors:
+            component_offset = 0
+            for name in legacy.layers:
+                is_mla = name in full_names
+                descriptors.append(
+                    types.SimpleNamespace(
+                        size=backing_size,
+                        layers=[name],
+                        offset=slot_offset + (component_offset if is_mla else 0),
+                        layer_stride=num_blocks * legacy.block_stride,
+                        block_stride=legacy.block_stride,
+                    )
+                )
+                if is_mla:
+                    suffix = next(
+                        suffix for suffix in component_sizes if name.endswith(suffix)
+                    )
+                    component_offset += component_sizes[suffix]
+            slot_offset += num_blocks * legacy.block_stride
+        cfg.kv_cache_tensors = descriptors
+        return {tensor.layers[0]: tensor for tensor in descriptors}
+
+    def test_ascend_v41_shared_pool_matches_legacy_metadata(self):
+        for replay in (False, True):
+            for flatten in (False, True):
+                with self.subTest(replay=replay, scheduler_flattened=flatten):
+                    methods, actual = self._ascend_v41_connector()
+                    _, expected = self._ascend_v41_connector()
+                    if replay:
+                        self._enable_ascend_bounded_replay(actual)
+                        self._enable_ascend_bounded_replay(expected)
+                    self._use_ascend_v41_shared_pool(actual)
+                    if flatten:
+                        actual._kv_cache_config.kv_cache_tensors.reverse()
+                        for group in actual._kv_cache_config.kv_cache_groups:
+                            nested = getattr(
+                                group.kv_cache_spec, "kv_cache_specs", None
+                            )
+                            if nested:
+                                group.kv_cache_spec = next(iter(nested.values()))
+                    methods["_init_group_metas"](actual)
+                    methods["_init_group_metas"](expected)
+                    self.assertEqual(actual.whole_page_sizes, expected.whole_page_sizes)
+                    self.assertEqual(
+                        actual.transient_group_ids, expected.transient_group_ids
+                    )
+
+    def test_ascend_v41_legacy_single_layer_allocations_stay_on_legacy_branch(self):
+        # Legacy protocol with independent per-layer allocations (len(layers)==1,
+        # layer_stride==0, offset==0) must not fall into the shared-pool branch.
+        methods, connector = self._ascend_v41_connector()
+        connector._kv_cache_config.kv_cache_tensors = [
+            types.SimpleNamespace(
+                layers=[name],
+                layer_stride=0,
+                offset=0,
+                block_stride=legacy.block_stride,
+            )
+            for legacy in connector._kv_cache_config.kv_cache_tensors
+            for name in legacy.layers
+        ]
+        # FA group with split single-layer legacy descriptors must be rejected
+        # by the legacy branch rather than silently dropping .indexer.k_cache.
+        with self.assertRaises(ValueError):
+            methods["_init_group_metas"](connector)
+
+        # SWA-only persistent group with single-layer legacy descriptors still
+        # succeeds on the legacy branch and uses legacy placement in hash meta.
+        swa_methods, swa_only = self._ascend_v41_connector()
+        swa_group = swa_only._kv_cache_config.kv_cache_groups[2]
+        swa_only._kv_cache_config.kv_cache_groups = [swa_group]
+        swa_only._kv_cache_config.kv_cache_tensors = [
+            types.SimpleNamespace(
+                layers=[name],
+                layer_stride=0,
+                offset=0,
+                block_stride=262144,
+            )
+            for name in swa_group.layer_names
+        ]
+        whole_page_sizes = swa_methods["_ascend_v41_whole_page_sizes"](
+            swa_only._kv_cache_config
+        )
+        self.assertEqual(
+            whole_page_sizes,
+            {name: 262144 for name in swa_group.layer_names},
+        )
+        hash_ns = _load_hash_helpers()
+        meta = hash_ns["_build_v41_hash_meta"](
+            _hash_config(), 0, swa_only._kv_cache_config
+        )
+        self.assertNotIn("placement=shared_pool_v1:", meta)
+
+    def test_ascend_v41_shared_pool_hash_is_stable_across_num_blocks(self):
+        hash_ns = _load_hash_helpers()
+
+        def make_shared_pool_hasher(num_blocks):
+            _, connector = self._ascend_v41_connector()
+            self._use_ascend_v41_shared_pool(connector, num_blocks=num_blocks)
+            meta = hash_ns["_build_v41_hash_meta"](
+                _hash_config(), 0, connector._kv_cache_config
+            )
+            return connector, meta, hash_ns["RequestHasher"](meta)
+
+        _, meta_3, hasher_3 = make_shared_pool_hasher(3)
+        conn_5, meta_5, hasher_5 = make_shared_pool_hasher(5)
+        self.assertIn("placement=shared_pool_v1:", meta_3)
+        self.assertEqual(meta_3, meta_5)
+        self.assertEqual(hasher_3.seed, hasher_5.seed)
+        self.assertEqual(
+            hasher_3((hasher_3.seed, (1, 2, 3, 4))),
+            hasher_5((hasher_5.seed, (1, 2, 3, 4))),
+        )
+
+        # Changing intra-page component offset must change the key.
+        shifted_offset = copy.deepcopy(conn_5._kv_cache_config)
+        indexer_desc = next(
+            t
+            for t in shifted_offset.kv_cache_tensors
+            if t.layers[0].endswith(".indexer.k_cache")
+        )
+        indexer_desc.offset += 4096
+        self.assertNotEqual(
+            meta_5, hash_ns["_build_v41_hash_meta"](_hash_config(), 0, shifted_offset)
+        )
+
+        # Changing page size (block_stride) must change the key.
+        resized = copy.deepcopy(conn_5._kv_cache_config)
+        for t in resized.kv_cache_tensors:
+            t.block_stride *= 2
+            t.layer_stride *= 2
+        self.assertNotEqual(
+            meta_5, hash_ns["_build_v41_hash_meta"](_hash_config(), 0, resized)
+        )
+
+        # Changing descriptor serialization order must change the key.
+        reordered = copy.deepcopy(conn_5._kv_cache_config)
+        reordered.kv_cache_tensors.reverse()
+        self.assertNotEqual(
+            meta_5, hash_ns["_build_v41_hash_meta"](_hash_config(), 0, reordered)
+        )
+
     def test_ascend_v41_page_metadata_survives_scheduler_spec_flattening(self):
         methods, worker = self._ascend_v41_connector()
         scheduler = copy.deepcopy(worker)
@@ -420,7 +584,10 @@ class UCMV41CompatibilityTest(unittest.TestCase):
     def test_ascend_v41_folded_page_roundtrips_all_members(self):
         self._assert_ascend_v41_page_roundtrip(folded=True)
 
-    def _assert_ascend_v41_page_roundtrip(self, folded=False):
+    def test_ascend_v41_shared_pool_folded_roundtrips_all_members(self):
+        self._assert_ascend_v41_page_roundtrip(folded=True, shared_pool=True)
+
+    def _assert_ascend_v41_page_roundtrip(self, folded=False, shared_pool=False):
         methods, connector = self._ascend_v41_connector()
         if folded:
             self._enable_ascend_bounded_replay(connector)
@@ -434,6 +601,7 @@ class UCMV41CompatibilityTest(unittest.TestCase):
             )
             cfg.kv_cache_tensors[0].layers.append(folded_name)
             cfg.kv_cache_tensors[0].block_stride = 327680
+        placements = self._use_ascend_v41_shared_pool(connector) if shared_pool else {}
         methods["_init_group_metas"](connector)
         tree = ast.parse(HMA_PATH.read_text(encoding="utf-8"))
         layout_node = next(
@@ -443,8 +611,13 @@ class UCMV41CompatibilityTest(unittest.TestCase):
         class Tensor:
             dtype = "bfloat16"
 
-            def __init__(self, page_bytes):
-                self.storage = (ctypes.c_ubyte * (3 * page_bytes))()
+            def __init__(self, page_bytes, storage=None, offset=0):
+                self.storage = (
+                    storage
+                    if storage is not None
+                    else (ctypes.c_ubyte * (3 * page_bytes))()
+                )
+                self.offset = offset
                 self.shape = (3, 64, 1, 512)
                 self.page_bytes = page_bytes
 
@@ -455,7 +628,7 @@ class UCMV41CompatibilityTest(unittest.TestCase):
                 return self
 
             def data_ptr(self):
-                return ctypes.addressof(self.storage)
+                return ctypes.addressof(self.storage) + self.offset
 
             def element_size(self):
                 return 2
@@ -489,12 +662,32 @@ class UCMV41CompatibilityTest(unittest.TestCase):
             for group in connector._kv_cache_config.kv_cache_groups
             for name in group.layer_names
         }
+        backing = (
+            (ctypes.c_ubyte * connector._kv_cache_config.kv_cache_tensors[0].size)()
+            if shared_pool
+            else None
+        )
         for name, size in connector.whole_page_sizes.items():
-            caches[name] = Tensor(size)
+            caches[name] = (
+                Tensor(size, backing, placements[name].offset)
+                if shared_pool
+                else Tensor(size)
+            )
         register["register_kv_caches"](connector, caches)
         self.assertEqual(set(connector.group_layouts), {0} if folded else {0, 2})
         layout = connector.group_layouts[0]
         self.assertEqual(len(layout.base_ptrs), 2)
+        if shared_pool:
+            backing_ptr = ctypes.addressof(backing)
+            self.assertEqual(
+                layout.base_ptrs.tolist(),
+                [backing_ptr + placements[name].offset for name in layout.kvcaches],
+            )
+            if not folded:
+                self.assertEqual(
+                    connector.group_layouts[2].base_ptrs.tolist(),
+                    layout.base_ptrs.tolist(),
+                )
         page_sizes = [327680, 262144] if folded else [262144, 262144]
         self.assertEqual(layout.segment_tensor_size_list(128, 128), page_sizes)
         self.assertEqual(
@@ -1014,6 +1207,8 @@ class UCMV41CompatibilityTest(unittest.TestCase):
             ),
             device_id=0,
             file_size={"FA": 4096},
+            fa_group_ids=(0,),
+            _store_gpu_buffers=lambda groups: ([8192], [65536]),
             is_v41_layout=True,
             is_mla=False,
             tp_size=1,
@@ -1021,6 +1216,8 @@ class UCMV41CompatibilityTest(unittest.TestCase):
         config = method(connector, "FA", "fa", [576, 8])
         self.assertNotIn("tensor_size", config)
         self.assertEqual(config["tensor_size_list"], [576, 8])
+        self.assertEqual(config["gpu_kv_buffer_addrs"], [8192])
+        self.assertEqual(config["gpu_kv_buffer_sizes"], [65536])
         self.assertEqual(published_sizes, [(4096, "fa")])
 
     def test_wa_load_reserve_default_preserves_fa_and_explicit_configuration(self):
@@ -1056,11 +1253,17 @@ class UCMV41CompatibilityTest(unittest.TestCase):
                     _publish_block_size=lambda *_args, **_kwargs: None,
                     device_id=0,
                     file_size={label: shard_size},
+                    fa_group_ids=(0,),
+                    window_group_ids=(1,),
+                    _store_gpu_buffers=lambda groups: ([groups[0] + 8192], [65536]),
                     is_v41_layout=False,
                     is_mla=True,
                     tp_size=1,
                 )
                 config = method(connector, label, label.lower(), [shard_size])
+                self.assertEqual(
+                    config["gpu_kv_buffer_addrs"], [8192 if label == "FA" else 8193]
+                )
                 self.assertEqual(
                     config.get("cache_load_exclusive_buffer_number"), expected
                 )

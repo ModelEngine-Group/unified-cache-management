@@ -26,12 +26,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <functional>
 #include <gtest/gtest.h>
 #include <limits>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unistd.h>
 #include <unordered_map>
@@ -1138,6 +1140,75 @@ TEST(UCAsuStoreTest, ResolvesEachEntryToItsContainingPersistentRegion)
     EXPECT_NE(state->lastStoreEntries[0].buffer.handle, state->lastStoreEntries[1].buffer.handle);
 }
 
+TEST(UCAsuStoreTest, SkipsHybridNullColumnsWithoutChangingOffsets)
+{
+    UC::AsuStore::AsuStore store;
+    auto state = UseFakeClient(store);
+    auto config = MakeBaseConfig();
+    constexpr auto alignment = kv::kAlignmentBytes;
+    config.Set("asu_ids", std::vector<ssize_t>{1001});
+    config.Set("tensor_layout", std::string{"hma"});
+    config.SetNumber("tensor_size", std::size_t{0});
+    config.Set("tensor_size_list", std::vector<ssize_t>{alignment, 2 * alignment, 3 * alignment});
+    config.SetNumber("shard_size", 6 * alignment);
+    config.SetNumber("block_size", 12 * alignment);
+    std::array<std::byte, 3 * alignment> buffer{};
+    RegisterPersistentRanges(config, {
+                                         {buffer.data(), buffer.size()}
+    });
+    ASSERT_TRUE(store.Setup(config).Success());
+    auto block = UC::Test::Detail::TypesHelper::MakeBlockId("e1b2c3d4e5f6789012345678901234ab");
+
+    // Exercise leading, middle and trailing holes, including GLM's [main, 0].
+    for (const auto& columns : std::vector<std::vector<void*>>{
+             {buffer.data(), nullptr,       buffer.data()},
+             {nullptr,       buffer.data(), nullptr      },
+             {buffer.data(), nullptr,       nullptr      }
+    }) {
+        UC::Detail::TaskDesc task;
+        task.push_back(UC::Detail::Shard{block, 1, columns});
+        auto dump = store.Dump(task);
+        ASSERT_TRUE(dump.HasValue()) << dump.Error().ToString();
+        ASSERT_TRUE(store.Wait(dump.Value()).Success());
+        auto load = store.Load(task);
+        ASSERT_TRUE(load.HasValue()) << load.Error().ToString();
+        ASSERT_TRUE(store.Wait(load.Value()).Success());
+        for (const auto* entries : {&state->lastStoreEntries, &state->lastLoadEntries}) {
+            std::size_t entryIndex = 0;
+            std::size_t offset = 6 * alignment;
+            for (std::size_t column = 0; column < columns.size(); ++column) {
+                const auto size = (column + 1) * alignment;
+                if (columns[column] != nullptr) {
+                    ASSERT_LT(entryIndex, entries->size());
+                    const auto& entry = (*entries)[entryIndex++];
+                    EXPECT_EQ(entry.buffer.region.addr,
+                              reinterpret_cast<std::uint64_t>(buffer.data()));
+                    EXPECT_EQ(entry.buffer.region.size, size);
+                    EXPECT_EQ(entry.offset, offset);
+                    EXPECT_NE(entry.buffer.handle, kv::kInvalidMRHandle);
+                }
+                offset += size;
+            }
+            EXPECT_EQ(entries->size(), entryIndex);
+        }
+    }
+
+    UC::Detail::TaskDesc emptyColumns;
+    emptyColumns.push_back(UC::Detail::Shard{
+        block, 1, {nullptr, nullptr, nullptr}
+    });
+    EXPECT_FALSE(store.Dump(emptyColumns).HasValue());
+    EXPECT_FALSE(store.Load(emptyColumns).HasValue());
+
+    std::array<std::byte, alignment> unregistered{};
+    UC::Detail::TaskDesc invalid;
+    invalid.push_back(UC::Detail::Shard{
+        block, 1, {unregistered.data(), nullptr, nullptr}
+    });
+    EXPECT_FALSE(store.Dump(invalid).HasValue());
+    EXPECT_FALSE(store.Load(invalid).HasValue());
+}
+
 TEST(UCAsuStoreTest, LookupOnPrefixReturnsLastContiguousHit)
 {
     UC::AsuStore::AsuStore store;
@@ -1441,6 +1512,81 @@ TEST(UCAsuStoreTest, UsesMultiSegmentLayerwiseMlaTensorOffsets)
         EXPECT_EQ(state->lastStoreEntries[index].buffer.region.size, alignment);
         EXPECT_EQ(state->lastStoreEntries[index].offset, expectedOffsets[index]);
     }
+}
+
+TEST(UCAsuStoreTest, SglangL1UsesAlignedLayerMajorOffsetsAndHashesBlockIdDirectly)
+{
+    constexpr std::size_t indexerSize = 8448;
+    constexpr std::size_t indexerStride = 8704;
+    constexpr std::size_t kvSize = 73728;
+    constexpr std::uint32_t layerStride = indexerStride + kvSize;
+
+    UC::AsuStore::AsuStore store;
+    auto state = UseFakeClient(store);
+    auto config = MakeBaseConfig();
+    config.Set("asu_ids", std::vector<ssize_t>{1});
+    config.Set("tensor_layout", std::string{"sglang_l1"});
+    config.SetNumber("tensor_size", std::size_t{0});
+    config.Set("tensor_size_list", std::vector<ssize_t>{indexerSize, kvSize});
+    config.SetNumber("shard_size", indexerSize + kvSize);
+    config.SetNumber("block_size", 2 * (indexerSize + kvSize));
+
+    std::array<std::array<std::byte, indexerSize>, 2> indexer{};
+    std::array<std::array<std::byte, kvSize>, 2> kvBuffers{};
+    RegisterPersistentRanges(
+        config, {
+                    {indexer.data(),   sizeof(indexer)  },
+                    {kvBuffers.data(), sizeof(kvBuffers)}
+    });
+    const auto status = store.Setup(config);
+    ASSERT_TRUE(status.Success()) << status.ToString();
+
+    const auto block =
+        UC::Test::Detail::TypesHelper::MakeBlockId("a1b2c3d4e5f6789012345678901234ab");
+    UC::Detail::TaskDesc task;
+    for (std::size_t layer = 0; layer < 2; ++layer) {
+        task.push_back(UC::Detail::Shard{
+            block, layer, {indexer[layer].data(), kvBuffers[layer].data()}
+        });
+    }
+    auto dump = store.Dump(task);
+    ASSERT_TRUE(dump.HasValue()) << dump.Error().ToString();
+    const auto& written = state->lastStoreEntries;
+    ASSERT_EQ(written.size(), 4);
+    const auto& key = written.front().key;
+    const auto blockHash = static_cast<std::uint64_t>(UC::Detail::BlockIdHasher{}(block));
+    kv::BinaryKey expectedKey{};
+    std::memcpy(expectedKey.data(), &blockHash, expectedKey.size());
+    EXPECT_EQ(key, kv::CacheKey::FromBytes(expectedKey));
+    const std::array<std::uint32_t, 4> expectedOffsets{
+        0,
+        indexerStride,
+        layerStride,
+        layerStride + indexerStride,
+    };
+    const std::array<std::size_t, 4> expectedSizes{indexerSize, kvSize, indexerSize, kvSize};
+    for (std::size_t i = 0; i < written.size(); ++i) {
+        EXPECT_EQ(written[i].key, key);
+        EXPECT_EQ(written[i].offset, expectedOffsets[i]);
+        EXPECT_EQ(written[i].offset % kv::kAlignmentBytes, 0U);
+        EXPECT_EQ(written[i].buffer.region.size, expectedSizes[i]);
+    }
+    EXPECT_EQ(written[0].buffer.region.addr, reinterpret_cast<std::uintptr_t>(indexer[0].data()));
+    EXPECT_EQ(written[1].buffer.region.addr, reinterpret_cast<std::uintptr_t>(kvBuffers[0].data()));
+
+    auto hit = store.LookupOnPrefix(&block, 1);
+    ASSERT_TRUE(hit.HasValue()) << hit.Error().ToString();
+    EXPECT_EQ(hit.Value(), 0);
+
+    auto load = store.Load(UC::Detail::TaskDesc{task.back()});
+    ASSERT_TRUE(load.HasValue()) << load.Error().ToString();
+    ASSERT_EQ(state->lastLoadEntries.size(), 2);
+    EXPECT_EQ(state->lastLoadEntries[0].key, key);
+    EXPECT_EQ(state->lastLoadEntries[0].offset, expectedOffsets[2]);
+    EXPECT_EQ(state->lastLoadEntries[0].buffer.region.size, indexerSize);
+    EXPECT_EQ(state->lastLoadEntries[1].key, key);
+    EXPECT_EQ(state->lastLoadEntries[1].offset, expectedOffsets[3]);
+    EXPECT_EQ(state->lastLoadEntries[1].buffer.region.size, kvSize);
 }
 
 TEST(UCAsuStoreTest, AlignsTensorSizeAndDerivesShardBlockSize)

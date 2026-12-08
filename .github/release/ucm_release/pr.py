@@ -25,18 +25,6 @@ def _build_from_registry_record(record: Mapping[str, object]) -> dict[str, objec
     return result
 
 
-def _runtime_variant(probe: Mapping[str, object]) -> tuple[str, str]:
-    backend = str(probe["backend"])
-    if backend == "cuda":
-        version = str(probe["accelerator_runtime"]).removeprefix("cuda-")
-        return f"cu{version.replace('.', '')}", "default"
-    if backend.startswith("cann-"):
-        variant = backend.removeprefix("cann-")
-        version = str(probe["accelerator_runtime"]).removeprefix("cann-")
-        return f"cann{version.replace('.', '')}-{variant}", variant
-    raise ValueError(f"unsupported probed backend {backend!r}")
-
-
 def _failure(
     *, stage: str, reason: str, detail: str, probe: Mapping[str, object]
 ) -> dict[str, object]:
@@ -179,14 +167,15 @@ def resolve_pr_request(
                 raise ValueError(f"expected one raw Builder, resolved {len(resolved)}")
             build = resolved[0]
             if str(probe["backend"]).startswith("cann-"):
-                # A cached mirror must not override the current source version
-                # selected by the shared exact-then-suffix policy.
+                # Reuse only the compiler baseline selected for this ABI.
                 source_records = [
                     record
                     for record in records
                     if all(
                         record.get(field) == build[field]
                         for field in (
+                            "id",
+                            "accelerator_runtime",
                             "source_image",
                             "source_image_digest",
                             "recipe_revision",
@@ -197,12 +186,21 @@ def resolve_pr_request(
                     {
                         "kind": "ucm-runtime-probe",
                         "schema_version": runtime.RUNTIME_PROBE_SCHEMA_VERSION,
-                        "probes": [probe],
+                        "probes": [
+                            {
+                                **probe,
+                                "accelerator_runtime": build["accelerator_runtime"],
+                            }
+                        ],
                     },
                     source_records,
                 )
                 if checked["matches"]:
-                    existing_matches.extend(checked["matches"])
+                    match = checked["matches"][0]
+                    match["capability"]["accelerator_runtime"] = probe[
+                        "accelerator_runtime"
+                    ]
+                    existing_matches.append(match)
                     continue
             raw_builds.append(build)
             raw_matches.append(_match_for_build(probe, build))
@@ -251,7 +249,7 @@ def resolve_pr_request(
     match_by_probe = {str(item["probe_id"]): item for item in all_matches}
     family = publication["families"][0]
     first = supported[0]
-    runtime_variant, variant = _runtime_variant(first)
+    _, variant, runtime_variant = runtime.wheel_variant(first)
     invariant_fields = (
         "product_id",
         "repository",

@@ -100,33 +100,36 @@ def _has_layer_component(layer_name: str, components: set[str]) -> bool:
 
 
 def _apply_cuda_indexer_io_config(
-    launch_config: dict, kv_cache_config, pipeline_parallel_size: int = 1
+    launch_config: dict, kv_cache_config, vllm_config=None
 ) -> None:
     """Resolve IO mode before connector selection and cache layout creation."""
     if not current_platform.is_cuda() or kv_cache_config is None:
         return
-    for group in kv_cache_config.kv_cache_groups:
-        layer_names = (
+    stage_has_indexer = any(
+        _has_layer_component(name, {"indexer", "index_cache"})
+        for group in kv_cache_config.kv_cache_groups
+        for name in (
             getattr(group, "layer_names", None)
             or getattr(group, "kv_cache_specs", None)
             or {}
         )
-        for name in layer_names:
-            if not _has_layer_component(name, {"indexer", "index_cache"}):
-                continue
-            if pipeline_parallel_size > 1:
-                raise RuntimeError(
-                    "UCM does not support CUDA indexer models with pipeline "
-                    "parallelism: whole-block loading requires "
-                    "pipeline_parallel_size=1. Set pipeline_parallel_size=1 "
-                    "to use this configuration."
-                )
-            launch_config["use_layerwise"] = False
-            logger.warning(
-                "CUDA indexer KV cache requires whole-block loading; "
-                "disabling use_layerwise."
-            )
-            return
+    )
+    model_config = getattr(vllm_config, "model_config", None)
+    hf_config = getattr(model_config, "hf_text_config", None) or getattr(
+        model_config, "hf_config", None
+    )
+    fields = getattr(hf_config, "to_dict", None)
+    model_has_indexer = callable(fields) and any(
+        key.startswith(("index_", "indexer_")) or key == "sparse_attention_config"
+        for key in fields()
+    )
+    if not (stage_has_indexer or model_has_indexer):
+        return
+    launch_config["use_layerwise"] = False
+    logger.warning(
+        "CUDA indexer KV cache requires whole-block loading; "
+        "disabling use_layerwise."
+    )
 
 
 def _get_sparse_c8_flags(vllm_config: "VllmConfig") -> tuple[bool, bool]:
@@ -173,11 +176,15 @@ def build_kv_hash_meta(vllm_config: "VllmConfig", rank_id: int) -> str:
     if dcp_size > 1:
         dcp_info += ":logical_block_v1"
     layout_info = f":layout={request_hasher_module._layout_source_digest()}"
+    transfer_config = getattr(vllm_config, "kv_transfer_config", None)
+    extra_config = getattr(transfer_config, "kv_connector_extra_config", None) or {}
+    use_layerwise = extra_config.get("use_layerwise", True)
+    transfer_info = "" if use_layerwise else ":use_layerwise=0"
     return (
         f"{model_name}:"
         f"{vllm_config.parallel_config.tensor_parallel_size}:"
         f"{vllm_config.model_config.dtype}:{rank_id}"
-        f"{spec_info}{sparse_c8_info}{dcp_info}{layout_info}"
+        f"{spec_info}{sparse_c8_info}{dcp_info}{layout_info}{transfer_info}"
     )
 
 
@@ -1673,6 +1680,11 @@ class UCMDirectConnector(KVConnectorBase_V1):
             kv_cache_config=kv_cache_config,
         )
         self.use_layerwise = False
+        self._is_pp = vllm_config.parallel_config.pipeline_parallel_size > 1
+        if self._is_pp:
+            # Worker geometry determines each stage's store; create scheduler
+            # stores only after the workers' handshake supplies it.
+            self._defer_scheduler_store = True
         self.kv_caches: dict[str, torch.Tensor] = {}
         self.local_rank = (
             -1 if role == KVConnectorRole.SCHEDULER else get_world_group().local_rank
@@ -1874,6 +1886,11 @@ class UCMDirectConnector(KVConnectorBase_V1):
             keys, blocks = _drop_null_vllm_blocks(keys, blocks, "UCM rank dump")
         return keys, blocks
 
+    def _rank_store_block_ids(self, ucm_block_ids: list[bytes]) -> list[bytes]:
+        if self.is_mla or self.tp_rank % self.tp_size == 0:
+            return ucm_block_ids
+        return [self.request_hasher(block_id) for block_id in ucm_block_ids]
+
     def _create_store(
         self,
         kv_cache_layout: Optional[KVCacheLayout],
@@ -2051,9 +2068,194 @@ class UCMDirectConnector(KVConnectorBase_V1):
         for store in getattr(self, "_pp_stores", [self.store]):
             store.prefetch(block_ids)
 
+    @staticmethod
+    def _pp_stage_name(pp_rank: int, layer_start: int, layer_count: int) -> str:
+        return f"pp_{pp_rank}_l{layer_start}-{layer_count}"
+
+    @staticmethod
+    def _pp_stage_paths(
+        backends: str | list[str],
+        rank: int,
+        layer_start: int,
+        layer_count: int,
+    ) -> list[str]:
+        roots = backends.split(":") if isinstance(backends, str) else list(backends)
+        if not roots or any(not root for root in roots):
+            raise ValueError("PP stage storage requires nonempty shared Posix roots")
+        name = UCMDirectConnector._pp_stage_name(rank, layer_start, layer_count)
+        paths = []
+        for root in roots:
+            if not os.path.isdir(root):
+                raise FileNotFoundError(f"Storage backend path does not exist: {root}")
+            path = os.path.join(root, name)
+            os.makedirs(path, exist_ok=True)
+            paths.append(path)
+        return paths
+
+    def _configure_pp_store(
+        self,
+        config: dict[str, Any],
+        pp_rank: int,
+        layer_start: int,
+        layer_count: int,
+    ) -> None:
+        pp_size = self._vllm_config.parallel_config.pipeline_parallel_size
+        local_ranks = self._get_world_size()
+        # DCP reuses the TP/PCP worker grid; it adds no worker axis.
+        stage_width = self.tp_size * getattr(
+            self._vllm_config.parallel_config, "prefill_context_parallel_size", 1
+        )
+        if "storage_backends" not in config:
+            raise ValueError(
+                "PP stages require a shared Posix backend: set storage_backends "
+                "in ucm_connector_config so every stage has a reachable store."
+            )
+        stage_name = self._pp_stage_name(pp_rank, layer_start, layer_count)
+        config["storage_backends"] = self._pp_stage_paths(
+            config["storage_backends"], pp_rank, layer_start, layer_count
+        )
+        # Same signature in the Cache id, so a re-partition cannot reuse the
+        # host buffers of the previous layer set.
+        config["unique_id"] = f"{self.unique_id}_{stage_name}"
+        config["local_rank_size"] = min(stage_width, local_ranks)
+        # Cache2 is now the only Cache backend. Keep PCP in the stage width
+        # when splitting this node's budget between PP stage stores.
+        local_stages = max(1, math.ceil(local_ranks / stage_width))
+        capacity = int(config["cache_buffer_capacity_gb"]) // local_stages
+        if capacity < 1:
+            raise ValueError(
+                f"cache_buffer_capacity_gb="
+                f"{config['cache_buffer_capacity_gb']} is too small for "
+                f"{local_stages} PP stage(s) on this node; set at least {local_stages}GB."
+            )
+        config["cache_buffer_capacity_gb"] = capacity
+        if config.get("posix_capacity_gb", 0):
+            capacity = int(config["posix_capacity_gb"]) // pp_size
+            if capacity < 1:
+                raise ValueError(
+                    f"posix_capacity_gb={config['posix_capacity_gb']} is too small "
+                    f"for pipeline_parallel_size={pp_size}; set at least {pp_size}GB."
+                )
+            config["posix_capacity_gb"] = capacity
+
+    def get_handshake_metadata(self) -> Optional[dict]:
+        if getattr(self, "_is_pp", False):
+            return getattr(self, "_pp_store_sizes", None)
+        return None
+
+    def set_xfer_handshake_metadata_pp_aware(self, metadata: dict) -> None:
+        if not getattr(self, "_is_pp", False):
+            return
+        if getattr(self, "_pp_stores", None) is not None:
+            logger.info(
+                "Ignore repeated PP handshake metadata; stage stores already exist."
+            )
+            return
+        name = self.connector_configs[0]["ucm_connector_name"]
+        module_path = self.connector_configs[0].get("ucm_connector_module_path", None)
+        stores = []
+        for pp_rank in range(self._vllm_config.parallel_config.pipeline_parallel_size):
+            config = copy.deepcopy(self.connector_configs[0]["ucm_connector_config"])
+            config.setdefault("share_buffer_enable", self.is_mla)
+            config["tensor_layout"] = "mla" if self.is_mla else "gqa"
+            self._set_default_shm_buffer_capacity(config)
+            # vLLM versions publish either (PP, flattened worker rank)
+            # or (PP, PCP, TP). Select the all-zero worker coordinates in
+            # this stage, without collapsing the other workers' metadata.
+            stage_meta = None
+            for key, candidate in metadata.items():
+                if not isinstance(key, tuple) or len(key) not in (2, 3):
+                    raise ValueError(f"Unsupported PP handshake key: {key!r}")
+                if key[0] == pp_rank and all(rank == 0 for rank in key[1:]):
+                    if stage_meta is not None and stage_meta != candidate:
+                        raise ValueError(
+                            f"Conflicting representative metadata for PP stage {pp_rank}"
+                        )
+                    stage_meta = candidate
+            if stage_meta is None:
+                raise ValueError(
+                    f"Missing handshake metadata for PP stage {pp_rank}, "
+                    "worker coordinates zero; expected (PP, 0) or (PP, 0, 0); "
+                    f"received keys: {list(metadata)}."
+                )
+            stage_meta = dict(stage_meta)
+            geometry_keys = ("block_size", "shard_size", "layer_start", "layer_count")
+            for key, candidate in metadata.items():
+                if key[0] != pp_rank:
+                    continue
+                missing = [
+                    field for field in geometry_keys if candidate.get(field) is None
+                ]
+                if missing:
+                    raise ValueError(
+                        f"PP stage {pp_rank} handshake metadata at {key} "
+                        f"is missing required fields: {missing}"
+                    )
+            for key, candidate in metadata.items():
+                if key[0] == pp_rank and any(
+                    candidate[field] != stage_meta[field] for field in geometry_keys
+                ):
+                    raise ValueError(
+                        f"PP stage {pp_rank} has heterogeneous KV geometry at {key}; "
+                        "UCM requires uniform geometry within each stage"
+                    )
+            layer_start = stage_meta.pop("layer_start")
+            layer_count = stage_meta.pop("layer_count")
+            self._configure_pp_store(config, pp_rank, layer_start, layer_count)
+            config.update(stage_meta)
+            config.update(
+                device_id=-1,
+                posix_gc_enable=self._gc_owner,
+            )
+            # Other stages are queried through shared Posix so a cache miss
+            # in one stage cannot be hidden by PP0's host-cache contents.
+            if pp_rank != 0:
+                config["store_pipeline"] = "Posix"
+            stores.append(
+                UcmConnectorFactoryV1.create_connector(name, config, module_path)
+            )
+        self._pp_stores = stores
+        self.store = stores[0]
+
     def _lookup_all_stages(self, block_ids: list[bytes]) -> int:
-        """Query the single store; the layer-wise connector intersects stages."""
-        return self._lookup_one_stage(self.store, block_ids)
+        """Return the last prefix hit every PP stage can serve (-1 = none).
+
+        Only a full miss on PP0 settles the answer early; the rest run in parallel.
+        """
+        if getattr(self, "_is_pp", False) and not getattr(self, "_pp_stores", None):
+            # No stage geometry yet: report a cache miss, never a partial hit.
+            return -1
+        stores = getattr(self, "_pp_stores", None) or [self.store]
+        if len(stores) == 1:
+            return self._lookup_one_stage(stores[0], block_ids)
+
+        hit = self._lookup_one_stage(stores[0], block_ids)
+        if hit < 0:
+            return hit
+
+        pool = self._get_lookup_pool(len(stores))
+        futures = [
+            pool.submit(self._lookup_one_stage, store, block_ids)
+            for store in stores[1:]
+        ]
+        try:
+            stage_hits = [future.result() for future in futures]
+        except BaseException:
+            # Running C++ calls cannot be cancelled; stop waiting on them.
+            for future in futures:
+                future.cancel()
+            raise
+        return min([hit, *stage_hits])
+
+    def _get_lookup_pool(self, workers: int) -> ThreadPoolExecutor:
+        """Create the lookup pool once; per-lookup threads would leak metrics slots."""
+        pool = getattr(self, "_lookup_pool", None)
+        if pool is None:
+            pool = ThreadPoolExecutor(
+                max_workers=workers, thread_name_prefix="ucm-pp-lookup"
+            )
+            self._lookup_pool = pool
+        return pool
 
     def _lookup_one_stage(self, store, block_ids: list[bytes]) -> int:
         return self._rank_consistency.lookup_on_prefix(store, block_ids)
@@ -2520,11 +2722,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
                     num_loaded_block -= len(request.load_block_ids[0]) - len(
                         ucm_block_ids
                     )
-            store_block_ids = ucm_block_ids
-            if self.tp_rank != 0 and not self.is_mla:
-                store_block_ids = [
-                    self.request_hasher(block_id) for block_id in ucm_block_ids
-                ]
+            store_block_ids = self._rank_store_block_ids(ucm_block_ids)
             if request.load_async and request_id in self._pending_load_tasks:
                 logger.warning(
                     "Ignore duplicate async load metadata for request %s.", request_id
@@ -2749,7 +2947,6 @@ class UCMDirectConnector(KVConnectorBase_V1):
             self._async_dump_req_ids.difference_update(preempted_req_ids)
 
     def wait_for_save(self) -> None:
-        # TODO support PP
         wait_for_save_start_ms = time.perf_counter() * 1000
         self._poll_pending_dump_tasks()
 
@@ -2778,11 +2975,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
             dump_request_ids.add(request_id)
             block_ids_by_request[request_id] = set(ucm_block_ids)
             num_saved_block += len(ucm_block_ids)
-            store_block_ids = ucm_block_ids
-            if self.tp_rank != 0 and not self.is_mla:
-                store_block_ids = [
-                    self.request_hasher(block_id) for block_id in ucm_block_ids
-                ]
+            store_block_ids = self._rank_store_block_ids(ucm_block_ids)
             total_ucm_block_ids.extend(store_block_ids)
             total_vllm_block_ids.extend(vllm_block_ids)
 
@@ -2989,6 +3182,11 @@ class UCMDirectConnector(KVConnectorBase_V1):
         if getattr(self, "_pending_load_tasks", None):
             self._poll_pending_load_tasks(wait_all=True)
         self._release_bound_async_load_event()
+        # Release the lookup pool so process exit cannot block on it.
+        pool = getattr(self, "_lookup_pool", None)
+        if pool is not None:
+            pool.shutdown(wait=False, cancel_futures=True)
+            self._lookup_pool = None
 
 
 class UCMLayerWiseConnector(UCMDirectConnector):
@@ -3005,9 +3203,6 @@ class UCMLayerWiseConnector(UCMDirectConnector):
         role: KVConnectorRole,
         kv_cache_config: Optional["KVCacheConfig"] = None,
     ):
-        self._is_pp = vllm_config.parallel_config.pipeline_parallel_size > 1
-        if self._is_pp:
-            self._defer_scheduler_store = True
         super().__init__(vllm_config, role, kv_cache_config)
         # {layer_id: {request_id: Task}}
         self.load_tasks: dict[int, dict[str, Task]] = defaultdict(dict)
@@ -3026,203 +3221,6 @@ class UCMLayerWiseConnector(UCMDirectConnector):
         self._layerwise_load_bytes = 0
         self._layerwise_save_bytes = 0
         logger.info("Init UCMLayerWiseConnector.")
-
-    @staticmethod
-    def _pp_stage_name(pp_rank: int, layer_start: int, layer_count: int) -> str:
-        return f"pp_{pp_rank}_l{layer_start}-{layer_count}"
-
-    @staticmethod
-    def _pp_stage_paths(
-        backends: str | list[str],
-        rank: int,
-        layer_start: int,
-        layer_count: int,
-    ) -> list[str]:
-        roots = backends.split(":") if isinstance(backends, str) else list(backends)
-        if not roots or any(not root for root in roots):
-            raise ValueError("PP stage storage requires nonempty shared Posix roots")
-        name = UCMLayerWiseConnector._pp_stage_name(rank, layer_start, layer_count)
-        paths = []
-        for root in roots:
-            if not os.path.isdir(root):
-                raise FileNotFoundError(f"Storage backend path does not exist: {root}")
-            path = os.path.join(root, name)
-            os.makedirs(path, exist_ok=True)
-            paths.append(path)
-        return paths
-
-    def _configure_pp_store(
-        self,
-        config: dict[str, Any],
-        pp_rank: int,
-        layer_start: int,
-        layer_count: int,
-    ) -> None:
-        pp_size = self._vllm_config.parallel_config.pipeline_parallel_size
-        local_ranks = self._get_world_size()
-        # DCP reuses the TP/PCP worker grid; it adds no worker axis.
-        stage_width = self.tp_size * getattr(
-            self._vllm_config.parallel_config, "prefill_context_parallel_size", 1
-        )
-        if "storage_backends" not in config:
-            raise ValueError(
-                "PP stages require a shared Posix backend: set storage_backends "
-                "in ucm_connector_config so every stage has a reachable store."
-            )
-        stage_name = self._pp_stage_name(pp_rank, layer_start, layer_count)
-        config["storage_backends"] = self._pp_stage_paths(
-            config["storage_backends"], pp_rank, layer_start, layer_count
-        )
-        # Same signature in the Cache id, so a re-partition cannot reuse the
-        # host buffers of the previous layer set.
-        config["unique_id"] = f"{self.unique_id}_{stage_name}"
-        config["local_rank_size"] = min(stage_width, local_ranks)
-        # Cache2 is now the only Cache backend. Keep PCP in the stage width
-        # when splitting this node's budget between PP stage stores.
-        local_stages = max(1, math.ceil(local_ranks / stage_width))
-        capacity = int(config["cache_buffer_capacity_gb"]) // local_stages
-        if capacity < 1:
-            raise ValueError(
-                f"cache_buffer_capacity_gb="
-                f"{config['cache_buffer_capacity_gb']} is too small for "
-                f"{local_stages} PP stage(s) on this node; set at least {local_stages}GB."
-            )
-        config["cache_buffer_capacity_gb"] = capacity
-        if config.get("posix_capacity_gb", 0):
-            capacity = int(config["posix_capacity_gb"]) // pp_size
-            if capacity < 1:
-                raise ValueError(
-                    f"posix_capacity_gb={config['posix_capacity_gb']} is too small "
-                    f"for pipeline_parallel_size={pp_size}; set at least {pp_size}GB."
-                )
-            config["posix_capacity_gb"] = capacity
-
-    def get_handshake_metadata(self) -> Optional[dict]:
-        if self._is_pp:
-            return getattr(self, "_pp_store_sizes", None)
-        return None
-
-    def set_xfer_handshake_metadata_pp_aware(self, metadata: dict) -> None:
-        if not self._is_pp:
-            return
-        if getattr(self, "_pp_stores", None) is not None:
-            logger.info(
-                "Ignore repeated PP handshake metadata; stage stores already exist."
-            )
-            return
-        name = self.connector_configs[0]["ucm_connector_name"]
-        module_path = self.connector_configs[0].get("ucm_connector_module_path", None)
-        stores = []
-        for pp_rank in range(self._vllm_config.parallel_config.pipeline_parallel_size):
-            config = copy.deepcopy(self.connector_configs[0]["ucm_connector_config"])
-            config.setdefault("share_buffer_enable", self.is_mla)
-            config["tensor_layout"] = "mla" if self.is_mla else "gqa"
-            self._set_default_shm_buffer_capacity(config)
-            # vLLM versions publish either (PP, flattened worker rank)
-            # or (PP, PCP, TP). Select the all-zero worker coordinates in
-            # this stage, without collapsing the other workers' metadata.
-            stage_meta = None
-            for key, candidate in metadata.items():
-                if not isinstance(key, tuple) or len(key) not in (2, 3):
-                    raise ValueError(f"Unsupported PP handshake key: {key!r}")
-                if key[0] == pp_rank and all(rank == 0 for rank in key[1:]):
-                    if stage_meta is not None and stage_meta != candidate:
-                        raise ValueError(
-                            f"Conflicting representative metadata for PP stage {pp_rank}"
-                        )
-                    stage_meta = candidate
-            if stage_meta is None:
-                raise ValueError(
-                    f"Missing handshake metadata for PP stage {pp_rank}, "
-                    "worker coordinates zero; expected (PP, 0) or (PP, 0, 0); "
-                    f"received keys: {list(metadata)}."
-                )
-            stage_meta = dict(stage_meta)
-            geometry_keys = ("block_size", "shard_size", "layer_start", "layer_count")
-            for key, candidate in metadata.items():
-                if key[0] != pp_rank:
-                    continue
-                missing = [
-                    field for field in geometry_keys if candidate.get(field) is None
-                ]
-                if missing:
-                    raise ValueError(
-                        f"PP stage {pp_rank} handshake metadata at {key} "
-                        f"is missing required fields: {missing}"
-                    )
-            for key, candidate in metadata.items():
-                if key[0] == pp_rank and any(
-                    candidate[field] != stage_meta[field] for field in geometry_keys
-                ):
-                    raise ValueError(
-                        f"PP stage {pp_rank} has heterogeneous KV geometry at {key}; "
-                        "UCM requires uniform geometry within each stage"
-                    )
-            layer_start = stage_meta.pop("layer_start")
-            layer_count = stage_meta.pop("layer_count")
-            self._configure_pp_store(config, pp_rank, layer_start, layer_count)
-            config.update(stage_meta)
-            config.update(
-                device_id=-1,
-                posix_gc_enable=self._gc_owner,
-            )
-            # Other stages are queried through shared Posix so a cache miss
-            # in one stage cannot be hidden by PP0's host-cache contents.
-            if pp_rank != 0:
-                config["store_pipeline"] = "Posix"
-            stores.append(
-                UcmConnectorFactoryV1.create_connector(name, config, module_path)
-            )
-        self._pp_stores = stores
-        self.store = stores[0]
-
-    def _lookup_all_stages(self, block_ids: list[bytes]) -> int:
-        """Return the last prefix hit every PP stage can serve (-1 = none).
-
-        Only a full miss on PP0 settles the answer early; the rest run in parallel.
-        """
-        if self._is_pp and not getattr(self, "_pp_stores", None):
-            # No stage geometry yet: report a cache miss, never a partial hit.
-            return -1
-        stores = getattr(self, "_pp_stores", None) or [self.store]
-        if len(stores) == 1:
-            return self._lookup_one_stage(stores[0], block_ids)
-
-        hit = self._lookup_one_stage(stores[0], block_ids)
-        if hit < 0:
-            return hit
-
-        pool = self._get_lookup_pool(len(stores))
-        futures = [
-            pool.submit(self._lookup_one_stage, store, block_ids)
-            for store in stores[1:]
-        ]
-        try:
-            stage_hits = [future.result() for future in futures]
-        except BaseException:
-            # Running C++ calls cannot be cancelled; stop waiting on them.
-            for future in futures:
-                future.cancel()
-            raise
-        return min([hit, *stage_hits])
-
-    def _get_lookup_pool(self, workers: int) -> ThreadPoolExecutor:
-        """Create the lookup pool once; per-lookup threads would leak metrics slots."""
-        pool = getattr(self, "_lookup_pool", None)
-        if pool is None:
-            pool = ThreadPoolExecutor(
-                max_workers=workers, thread_name_prefix="ucm-pp-lookup"
-            )
-            self._lookup_pool = pool
-        return pool
-
-    def shutdown(self) -> None:
-        """Release the lookup pool so process exit cannot block on it."""
-        super().shutdown()
-        pool = getattr(self, "_lookup_pool", None)
-        if pool is not None:
-            pool.shutdown(wait=False, cancel_futures=True)
-            self._lookup_pool = None
 
     def _record_layerwise_load_duration(self, layer_id: int, load_end: float) -> bool:
         if layer_id not in self._layerwise_load_start_by_layer:
@@ -3627,8 +3625,6 @@ class UCMCPConnector(UCMLayerWiseConnector):
     ):
         super().__init__(vllm_config, role, kv_cache_config)
         self.use_layerwise = self.launch_config.get("use_layerwise", True)
-        if self._is_pp and not self.use_layerwise:
-            raise ValueError("UCM PP+CP requires use_layerwise=True")
 
         try:
             from vllm.distributed import get_dcp_group, get_pcp_group
@@ -4175,9 +4171,7 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
 
         if not use_hybrid_linear_attention:
             _apply_cuda_indexer_io_config(
-                self.launch_config,
-                kv_cache_config,
-                vllm_config.parallel_config.pipeline_parallel_size,
+                self.launch_config, kv_cache_config, vllm_config
             )
         vllm_config.kv_transfer_config.kv_connector_extra_config = self.launch_config
 
@@ -4186,11 +4180,6 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
             if self.launch_config is not None
             else False
         )
-        pp_enabled = self._vllm_config.parallel_config.pipeline_parallel_size > 1
-        if pp_enabled and not use_layerwise and not use_hybrid_linear_attention:
-            raise RuntimeError(
-                "Pipeline parallelism is not supported in UCMDirectConnector, please set use_layerwise=True."
-            )
 
         use_ratio_rate = (
             self.launch_config is not None and "hit_ratio" in self.launch_config

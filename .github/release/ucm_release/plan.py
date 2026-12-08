@@ -251,6 +251,15 @@ def _wheel_task(
             "manylinux": str(builder["manylinux"]),
             "recipe_revision": str(builder["recipe_revision"]),
         },
+        "host_libraries": (
+            list(
+                catalog["builder_families"]["ascend"]["baselines"][build["python_abi"]][
+                    "host_libraries"
+                ]
+            )
+            if build["accelerator"] == "ascend"
+            else []
+        ),
         "build_requirements": build_requirements,
         "repair": {
             "tool": "auditwheel",
@@ -262,42 +271,32 @@ def _wheel_task(
     }
 
 
-def fallback_runtime_matrix(document: Mapping[str, Any]) -> dict[str, Any]:
-    """Project every Runtime member using a suffixed source CANN Builder.
-
-    This is an execution matrix, not a persisted plan field. Wheel identities
-    still describe Runtime requirements; source tags identify the actual
-    compiler environment that needs installation/load verification.
-    """
-    if document.get("kind") != "ucm-release-plan":
-        raise ValueError("fallback validation requires a release plan")
-    wheels = {str(item["id"]): item for item in document["wheels"]}
-    include = []
-    for image in document["images"]:
-        requirement = str(image["runtime"]["accelerator_runtime"])
-        if not requirement.startswith("cann-"):
-            continue
-        wheel = wheels[str(image["wheel_id"])]
-        source_version = builders.source_cann_version(wheel["builder"]["source_image"])
-        match_kind = runtime_ops.cann_match_kind(source_version, requirement)
-        if match_kind == "exact":
-            continue
-        if match_kind is None:
-            raise ValueError("plan contains an unsupported CANN Builder substitution")
-        include.append(
-            {
+def _runtime_validation_matrix(
+    wheels: list[dict[str, Any]], images: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """Validate each Ascend artifact in every distinct target image member."""
+    by_id = {wheel["id"]: wheel for wheel in wheels}
+    rows = {}
+    for image in images:
+        wheel = by_id[image["wheel_id"]]
+        reference = image["runtime"]["image_reference"]
+        # CUDA keeps one representative Runtime per Wheel.
+        member = (
+            reference.rsplit("@", 1)[-1] if wheel["backend"].startswith("cann-") else ""
+        )
+        key = (wheel["id"], member)
+        if key not in rows:
+            rows[key] = {
                 "wheel_id": wheel["id"],
                 "label": image["label"],
-                "runner": image["runner"],
-                "cpu_arch": image["cpu_arch"],
+                "runner": wheel["runner"],
+                "cpu_arch": wheel["cpu_arch"],
+                "extra": wheel["runtime_variant"],
                 "distribution": wheel["dist_name"],
                 "platform_arg": wheel["build"]["platform_arg"],
-                "runtime_image": image["runtime"]["image_reference"],
-                "runtime_cann_version": requirement.removeprefix("cann-"),
-                "builder_cann_version": source_version,
+                "runtime_image": reference,
             }
-        )
-    return {"include": include}
+    return {"include": list(rows.values())}
 
 
 def resolve_plan(
@@ -530,26 +529,6 @@ def resolve_plan(
         "toolkit"
     ] = f"{toolkit_package['distribution']}=={resolved_version}"
     publish["pypi"]["distributions"].append(toolkit_package["distribution"])
-    image_by_wheel: dict[str, dict[str, Any]] = {}
-    for image in images:
-        image_by_wheel.setdefault(str(image["wheel_id"]), image)
-    pypi_test_matrix = {
-        "include": [
-            {
-                "id": wheel["id"],
-                "label": f"{wheel['runtime_variant']} · {wheel['cpu_arch']}",
-                "runner": wheel["runner"],
-                "cpu_arch": wheel["cpu_arch"],
-                "extra": wheel["runtime_variant"],
-                "distribution": wheel["dist_name"],
-                "platform_arg": wheel["build"]["platform_arg"],
-                "runtime_image": image_by_wheel[str(wheel["id"])]["runtime"][
-                    "image_reference"
-                ],
-            }
-            for wheel in wheels
-        ]
-    }
     custom_tag = version_config.custom_draft_tag(resolved_version)
     resolved_git_tag = git_tag or custom_tag or str(catalog["release_tag"])
     resolved_release_kind = release_kind or (
@@ -623,7 +602,7 @@ def resolve_plan(
                 for task in images
             ]
         },
-        "pypi_test_matrix": pypi_test_matrix,
+        "runtime_validation_matrix": _runtime_validation_matrix(wheels, images),
     }
 
 

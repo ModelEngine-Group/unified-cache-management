@@ -265,6 +265,8 @@ Prepare two available devices for `--tensor-parallel-size 2` and a matching host
 
     #### Install UCM inside the container {#vllm-ascend-wheel}
 
+    For releases offering `cann-a2`, `cann-a3` and `cann-a5`, choose the extra for your chip. For example, replace either `uc-manager[cann910-a3]` or `uc-manager[cann921-a3]` with `uc-manager[cann-a3]`. Upgrade in a fresh virtual environment because both backend packages install files under `ucm/`. For older pinned releases, use the command shown for that release.
+
     After entering the container, install the matching UCM backend<span data-requires="toolkit" hidden> and Toolkit</span> with the following commands. See the [Toolkit guide](../../toolkit/index.md) for tool usage.
 
     <div data-command-template markdown="1">
