@@ -14,8 +14,10 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -38,14 +40,14 @@
 namespace agent {
 namespace {
 
+// OSD Agent 固定监听端口, 与 KVOSDAgent 中 KV_OSD_AGENT_DEFAULT_PORT 一致.
+// OSDMap 中地址端口为 0 时用此值补齐.
+constexpr int KV_OSD_AGENT_DEFAULT_PORT = 6800;
+
 // 连接就绪轮询: 最多轮询次数与每次间隔, 封顶阻塞约 500ms.
 // 给异步连接握手一点时间, 避免在 CephX 认证完成前发送消息导致连接被 reset.
 constexpr int KV_CONN_READY_POLL_MAX = 50;
 constexpr int KV_CONN_READY_POLL_INTERVAL_MS = 10;
-
-// OSD Agent 固定监听端口, 与 KVOSDAgent 中 KV_OSD_AGENT_DEFAULT_PORT 一致.
-// OSDMap 中地址端口为 0 时用此值补齐.
-constexpr int KV_OSD_AGENT_DEFAULT_PORT = 6800;
 
 struct ViewRefresherState {
     std::thread refresh_thread;
@@ -60,10 +62,14 @@ struct ViewRefresherState {
     // 配置参数
     std::chrono::seconds refresh_interval{KV_VIEW_REFRESH_INTERVAL_DEFAULT};
     std::chrono::seconds fetch_timeout{KV_VIEW_FETCH_TIMEOUT_DEFAULT};
+    std::chrono::seconds fallback_delay{KV_VIEW_FALLBACK_DELAY_DEFAULT};
+    // per dpu 拉取失败时间点
+    std::optional<std::chrono::steady_clock::time_point> fail_start;
 
     // 异步拉取状态
-    // pending_fetch_osd >= 0 表示正在等待该 OSD 的MOSDMap 响应
+    // pending_fetch_osd >= 0 表示正在等待该 OSD 的MOSDMap 响应，-1 空闲；-2 等待期间连接失败
     std::atomic<int> pending_fetch_osd{-1};
+    static constexpr int PENDING_FETCH_CONN_FAILED = -2;
 
     // 连接缓存: osd_id -> ConnectionRef
     std::map<int, ConnectionRef> conn_cache;
@@ -81,6 +87,7 @@ public:
     int init(const KVClientAgentConfig& config, AgentLogger* agent_logger) override
     {
         std::lock_guard guard(lock);
+        if (quiesced) { return -ESHUTDOWN; }
         if (initialized) { return -EALREADY; }
         logger = agent_logger;
 
@@ -122,8 +129,15 @@ public:
         if (r < 0) { return r; }
 
         // 保存配置参数供 view refresher 使用
-        view_refresh_interval_cfg = std::chrono::seconds(config.view_refresh_interval);
-        view_fetch_timeout_cfg = std::chrono::seconds(config.view_fetch_timeout);
+        view_refresh_interval_cfg = std::chrono::seconds(config.view_refresh_interval > 0
+                                                             ? config.view_refresh_interval
+                                                             : KV_VIEW_REFRESH_INTERVAL_DEFAULT);
+        view_fetch_timeout_cfg =
+            std::chrono::seconds(config.view_fetch_timeout > 0 ? config.view_fetch_timeout
+                                                               : KV_VIEW_FETCH_TIMEOUT_DEFAULT);
+        view_fallback_delay_cfg =
+            std::chrono::seconds(config.view_fallback_delay > 0 ? config.view_fallback_delay
+                                                                : KV_VIEW_FALLBACK_DELAY_DEFAULT);
 
         initialized = true;
         return 0;
@@ -180,30 +194,7 @@ public:
         std::lock_guard guard(lock);
         std::vector<KVClientNodeView> result;
 
-        int64_t pool_id = osdmap.lookup_pg_pool_name(ns);
-        if (pool_id < 0) {
-            AGENT_LOG(logger, LogLevel::WARNING, "ns view: pool name not found: " + ns);
-            return result;
-        }
-
-        int rule_id = osdmap.get_pool_crush_rule(pool_id);
-
-        std::set<int> roots;
-        osdmap.crush->find_takes_by_rule(rule_id, &roots);
-        if (roots.empty()) {
-            AGENT_LOG(logger, LogLevel::WARNING,
-                      "ns view: no crush roots for rule " + std::to_string(rule_id));
-            return result;
-        }
-
-        std::set<int32_t> pool_osds;
-        for (int root : roots) {
-            std::set<int> children;
-            osdmap.crush->get_all_children(root, &children);
-            pool_osds.insert(children.begin(), children.end());
-        }
-
-        for (int32_t osd : pool_osds) {
+        for (int32_t osd : get_ns_osds(ns)) {
             if (osd < 0 || !osdmap.exists(osd)) { continue; }
             if (osdmap.is_up(osd) != up || osdmap.is_in(osd) != in) { continue; }
             KVClientNodeView node{
@@ -270,29 +261,7 @@ public:
         std::lock_guard guard(lock);
         std::vector<KVClientNodeView> result;
 
-        int64_t pool_id = osdmap.lookup_pg_pool_name(ns);
-        if (pool_id < 0) {
-            AGENT_LOG(logger, LogLevel::WARNING, "get_in_by_ns: pool name not found: " + ns);
-            return result;
-        }
-
-        int rule_id = osdmap.get_pool_crush_rule(pool_id);
-        std::set<int> roots;
-        osdmap.crush->find_takes_by_rule(rule_id, &roots);
-        if (roots.empty()) {
-            AGENT_LOG(logger, LogLevel::WARNING,
-                      "get_in_by_ns: no crush roots for rule " + std::to_string(rule_id));
-            return result;
-        }
-
-        std::set<int32_t> pool_osds;
-        for (int root : roots) {
-            std::set<int> children;
-            osdmap.crush->get_all_children(root, &children);
-            pool_osds.insert(children.begin(), children.end());
-        }
-
-        for (int32_t osd : pool_osds) {
+        for (int32_t osd : get_ns_osds(ns)) {
             if (osd < 0 || !osdmap.exists(osd)) { continue; }
             if (!osdmap.is_in(osd)) { continue; }
             KVClientNodeView node{
@@ -314,13 +283,12 @@ public:
     std::vector<std::string> get_all_ns_names() const override
     {
         std::lock_guard guard(lock);
-        std::vector<std::string> result;
-        const auto& pools = osdmap.get_pools();
-        for (const auto& [pool_id, pool] : pools) {
-            auto name = osdmap.get_pool_name(pool_id);
-            if (!name.empty()) { result.push_back(std::move(name)); }
+        std::set<std::string> names;
+        for (const auto& [pool_id, pool] : osdmap.get_pools()) {
+            auto ns = extract_kvns_name(osdmap.get_pool_name(pool_id), pool.get_crush_rule());
+            if (!ns.empty()) { names.insert(std::move(ns)); }
         }
-        return result;
+        return {names.begin(), names.end()};
     }
 
     // --- 视图刷新 ---
@@ -337,6 +305,38 @@ public:
     {
         stop_view_refresher();
         return 0;
+    }
+
+    // Lifecycle calls must not run concurrently; repeated calls are safe.
+    void shutdown() override
+    {
+        // Stop producers before closing the connections they use.
+        stop_view_refresher();
+        {
+            std::lock_guard guard(lock);
+            quiesced = true;
+        }
+        if (monc_started) {
+            monc->shutdown();
+            monc_started = false;
+        }
+        if (messenger_started) {
+            messenger->shutdown();
+            messenger->wait();
+            messenger_started = false;
+        }
+        if (pool) { pool->stop(); }
+        // Messenger callbacks may read this state until messenger->wait() returns.
+        view_refresher.reset();
+        messenger.reset();
+        monc.reset();
+        pool.reset();
+        context.reset();
+        {
+            std::lock_guard guard(lock);
+            initialized = false;
+            started = false;
+        }
     }
 
     // --- ms_dispatch ---
@@ -372,6 +372,66 @@ public:
     }
 
 private:
+    // Use the rule to verify the KV Pool prefix and its byte length suffix.
+    std::string extract_kvns_name(std::string_view pool_name, int rule_id) const
+    {
+        constexpr std::string_view pool_suffix = "-pool";
+        constexpr std::string_view rule_suffix = "-rule";
+        if (!pool_name.ends_with(pool_suffix)) { return {}; }
+
+        const char* name = osdmap.crush->get_rule_name(rule_id);
+        if (!name) { return {}; }
+        std::string_view kv_pool(name);
+        if (!kv_pool.ends_with(rule_suffix) || kv_pool.size() == rule_suffix.size()) { return {}; }
+        kv_pool.remove_suffix(rule_suffix.size());
+
+        pool_name.remove_suffix(pool_suffix.size());
+        const auto length_suffix = '-' + std::to_string(kv_pool.size());
+        if (!pool_name.ends_with(length_suffix)) { return {}; }
+        pool_name.remove_suffix(length_suffix.size());
+        if (!pool_name.starts_with(kv_pool)) { return {}; }
+        pool_name.remove_prefix(kv_pool.size());
+        if (pool_name.size() <= 1 || pool_name.front() != '-') { return {}; }
+        return std::string(pool_name.substr(1));
+    }
+
+    // The caller holds lock so all members are resolved against the same OSDMap.
+    std::set<int32_t> get_ns_osds(const std::string& ns) const
+    {
+        if (ns.empty()) { return {}; }
+        std::set<int32_t> osds;
+        for (const auto& [pool_id, pool] : osdmap.get_pools()) {
+            const auto pool_name = osdmap.get_pool_name(pool_id);
+            const int rule_id = pool.get_crush_rule();
+            if (extract_kvns_name(pool_name, rule_id) != ns) { continue; }
+
+            std::set<int> roots;
+            osdmap.crush->find_takes_by_rule(rule_id, &roots);
+            if (roots.empty()) {
+                AGENT_LOG(logger, LogLevel::ERROR,
+                          "ns view: skipping pool " + pool_name + " for ns " + ns +
+                              ", no CRUSH roots for rule " + std::to_string(rule_id));
+                continue;
+            }
+
+            std::set<int> member_osds;
+            bool valid = true;
+            for (int root : roots) {
+                const int ret = osdmap.crush->get_all_children(root, &member_osds);
+                if (ret < 0) {
+                    AGENT_LOG(logger, LogLevel::ERROR,
+                              "ns view: skipping pool " + pool_name + " for ns " + ns + ", rule=" +
+                                  std::to_string(rule_id) + ", root=" + std::to_string(root) +
+                                  ", ret=" + std::to_string(ret));
+                    valid = false;
+                    break;
+                }
+            }
+            if (valid) { osds.insert(member_osds.begin(), member_osds.end()); }
+        }
+        return osds;
+    }
+
     // --- Connection failure notification ---
 
     // 连接被 reset/refused 时清除 pending fetch 并唤醒 refresher,
@@ -384,7 +444,7 @@ private:
         AGENT_LOG(logger, LogLevel::WARNING,
                   "connection to OSD " + std::to_string(osd_id) +
                       " reset/refused (peer=" + c->get_peer_addr().ip_only_to_str() + ")");
-        view_refresher->pending_fetch_osd.store(-1);
+        view_refresher->pending_fetch_osd.store(ViewRefresherState::PENDING_FETCH_CONN_FAILED);
         {
             std::lock_guard cl(view_refresher->conn_cache_lock);
             view_refresher->conn_cache.erase(osd_id);
@@ -493,10 +553,12 @@ private:
         view_refresher = std::make_unique<ViewRefresherState>();
         view_refresher->refresh_interval = view_refresh_interval_cfg;
         view_refresher->fetch_timeout = view_fetch_timeout_cfg;
+        view_refresher->fallback_delay = view_fallback_delay_cfg;
         view_refresher->running = true;
         view_refresher->stop_requested = false;
         view_refresher->next_dpu_idx = 0;
         view_refresher->pending_fetch_osd = -1;
+        view_refresher->fail_start.reset();
         view_refresher->refresh_thread = std::thread(&KVOSDClientAgent::view_refresh_loop, this);
         AGENT_LOG(logger, LogLevel::INFO,
                   "view refresh thread started (interval=" +
@@ -506,7 +568,7 @@ private:
 
     void stop_view_refresher()
     {
-        if (!view_refresher) return;
+        if (!view_refresher || !view_refresher->running.load()) { return; }
 
         view_refresher->stop_requested = true;
         {
@@ -523,7 +585,6 @@ private:
         }
 
         AGENT_LOG(logger, LogLevel::INFO, "view refresh thread stopped");
-        view_refresher.reset();
     }
 
     // --- Phase 2: 线程主循环 ---
@@ -548,38 +609,64 @@ private:
             // ② 获取 UP IN DPU 列表
             std::vector<int> dpu_list;
             extract_up_in_dpu_list(dpu_list);
+            bool success = false;
             if (dpu_list.empty()) {
                 AGENT_LOG(logger, LogLevel::INFO,
                           "OSD map not yet received or no UP IN DPU, skipping");
+            } else {
+                // ③ Round-Robin 选择 DPU 并拉取
+                int start_idx = view_refresher->next_dpu_idx.load();
+                int count = static_cast<int>(dpu_list.size());
+
+                for (int i = 0; i < count; ++i) {
+                    int idx = (start_idx + i) % count;
+                    int target_osd = dpu_list[idx];
+
+                    success = fetch_view_from_dpu(target_osd);
+                    if (success) {
+                        // ④ 游标更新: 成功 DPU 索引 +1 取模
+                        view_refresher->next_dpu_idx.store((idx + 1) % count);
+                        break;
+                    }
+                    // 失败继续尝试下一个 DPU
+                }
+            }
+            if (success) {
+                view_refresher->fail_start.reset();
                 continue;
             }
 
-            // ③ Round-Robin 选择 DPU 并拉取
-            bool success = false;
-            int start_idx = view_refresher->next_dpu_idx.load();
-            int count = static_cast<int>(dpu_list.size());
-
-            for (int i = 0; i < count; ++i) {
-                int idx = (start_idx + i) % count;
-                int target_osd = dpu_list[idx];
-
-                success = fetch_view_from_dpu(target_osd);
-                if (success) {
-                    // ④ 游标更新: 成功 DPU 索引 +1 取模
-                    view_refresher->next_dpu_idx.store((idx + 1) % count);
-                    break;
-                }
-                // 失败继续尝试下一个 DPU
-            }
-
-            if (!success) {
-                // 全部 DPU 失败, 游标保持不变, 下一轮从同一位置重试
-                AGENT_LOG(logger, LogLevel::WARNING,
-                          "all DPU view fetch failed, will retry next cycle");
+            // all dpu failed or dpu list empty
+            auto now = std::chrono::steady_clock::now();
+            if (!view_refresher->fail_start.has_value()) { view_refresher->fail_start = now; }
+            auto elapsed = now - *view_refresher->fail_start;
+            auto elapsed_sec = std::chrono::duration_cast<std::chrono::seconds>(elapsed).count();
+            AGENT_LOG(
+                logger, LogLevel::WARNING,
+                "all DPU view fetch failed, elapsed=" + std::to_string(elapsed_sec) +
+                    "s, fallback_delay=" + std::to_string(view_refresher->fallback_delay.count()) +
+                    "s, will retry next cycle");
+            if (elapsed >= view_refresher->fallback_delay) {
+                fallback_fetch_osdmap_from_mon();
+                view_refresher->fail_start.reset();
             }
         }
 
         AGENT_LOG(logger, LogLevel::INFO, "view refresh loop exiting");
+    }
+
+    void fallback_fetch_osdmap_from_mon()
+    {
+        epoch_t current_epoch;
+        {
+            std::lock_guard guard(lock);
+            current_epoch = osdmap.get_epoch();
+        }
+        AGENT_LOG(logger, LogLevel::INFO,
+                  "view fallback: subscribing OSDMap from MON (from_epoch=" +
+                      std::to_string(current_epoch + 1) + ")");
+        monc->sub_want("osdmap", current_epoch + 1, CEPH_SUBSCRIBE_ONETIME);
+        monc->renew_subs();
     }
 
     // --- Phase 3: extract_up_in_dpu_list ---
@@ -739,7 +826,9 @@ private:
                       " is_connected=" + std::to_string(conn->is_connected()));
 
         // ⑤ 等待响应或超时 (异步等待: cv.wait_for)
+        bool fetch_failed = false;
         bool timed_out = false;
+        bool conn_failed = false;
         {
             std::unique_lock<std::mutex> lk(view_refresher->refresher_lock);
             view_refresher->cv.wait_for(lk, view_refresher->fetch_timeout, [this, osd_id] {
@@ -752,22 +841,34 @@ private:
                       "wait_for woke: pending=" + std::to_string(pending_after) +
                           " stop=" + std::to_string(stop) + " osd_id=" + std::to_string(osd_id) +
                           " is_connected=" + std::to_string(conn->is_connected()));
-            // 检查是否超时 (pending 仍为 osd_id 说明未收到响应)
-            if (pending_after == osd_id) { timed_out = true; }
+            // 检查是否超时或连接失败
+            timed_out = (pending_after == osd_id);
+            conn_failed = (pending_after == ViewRefresherState::PENDING_FETCH_CONN_FAILED);
+            fetch_failed = timed_out || conn_failed;
         }
 
-        if (timed_out) {
-            // ⑥ 超时: 清除 pending, 清除可能已坏的连接, 尝试下一个 DPU
+        if (fetch_failed) {
+            // 拉取失败
             view_refresher->pending_fetch_osd.store(-1);
             {
                 std::lock_guard cl(view_refresher->conn_cache_lock);
                 view_refresher->conn_cache.erase(osd_id);
             }
-            AGENT_LOG(logger, LogLevel::WARNING,
-                      "DPU " + std::to_string(osd_id) + " view fetch timeout (timeout=" +
-                          std::to_string(view_refresher->fetch_timeout.count()) +
-                          "s), is_connected=" + std::to_string(conn->is_connected()) +
-                          ", trying next");
+            if (conn_failed) {
+                AGENT_LOG(logger, LogLevel::WARNING,
+                          "DPU " + std::to_string(osd_id) +
+                              " view fetch failed: connection reset/refused"
+                              " (peer=" +
+                              conn->get_peer_addr().ip_only_to_str() + "), is_connected=" +
+                              std::to_string(conn->is_connected()) + ", trying next");
+            } else {
+                AGENT_LOG(logger, LogLevel::WARNING,
+                          "DPU " + std::to_string(osd_id) + " view fetch timeout (timeout=" +
+                              std::to_string(view_refresher->fetch_timeout.count()) +
+                              "s), is_connected=" + std::to_string(conn->is_connected()) +
+                              ", trying next");
+            }
+
             return false;
         }
 
@@ -782,38 +883,6 @@ private:
         AGENT_LOG(logger, LogLevel::DEBUG,
                   "view fetch from OSD " + std::to_string(osd_id) + " succeeded");
         return true;
-    }
-
-    // --- shutdown ---
-
-    void shutdown()
-    {
-        // ① 先停视图刷新线程 (在 messenger 关闭前, 确保线程不再发消息)
-        stop_view_refresher();
-
-        {
-            std::lock_guard guard(lock);
-            quiesced = true;
-        }
-        if (monc_started) {
-            monc->shutdown();
-            monc_started = false;
-        }
-        if (messenger_started) {
-            messenger->shutdown();
-            messenger->wait();
-            messenger_started = false;
-        }
-        if (pool) { pool->stop(); }
-        messenger.reset();
-        monc.reset();
-        pool.reset();
-        context.reset();
-        {
-            std::lock_guard guard(lock);
-            initialized = false;
-            started = false;
-        }
     }
 
     // --- 成员变量 ---
@@ -835,6 +904,7 @@ private:
     std::unique_ptr<ViewRefresherState> view_refresher;
     std::chrono::seconds view_refresh_interval_cfg{KV_VIEW_REFRESH_INTERVAL_DEFAULT};
     std::chrono::seconds view_fetch_timeout_cfg{KV_VIEW_FETCH_TIMEOUT_DEFAULT};
+    std::chrono::seconds view_fallback_delay_cfg{KV_VIEW_FALLBACK_DELAY_DEFAULT};
 };
 
 }  // namespace

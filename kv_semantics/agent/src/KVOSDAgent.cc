@@ -25,9 +25,12 @@
 // vim: ts=8 sw=2 smarttab
 
 #include <algorithm>
+#include <atomic>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/system/error_code.hpp>
+#include <charconv>
 #include <chrono>
+#include <condition_variable>
 #include <functional>
 #include <iostream>
 #include <map>
@@ -37,8 +40,11 @@
 #include <random>
 #include <set>
 #include <string>
+#include <string_view>
+#include <sys/socket.h>
 #include <system_error>
 #include <thread>
+#include <unistd.h>
 #include <utility>
 #include <vector>
 #include "AgentLogger.h"
@@ -46,6 +52,7 @@
 #include "common/async/context_pool.h"
 #include "common/ceph_argparse.h"
 #include "common/ceph_context.h"
+#include "common/ceph_json.h"
 #include "common/ceph_mutex.h"
 #include "common/common_init.h"
 #include "common/config.h"
@@ -57,6 +64,7 @@
 #include "messages/MOSDMap.h"
 #include "messages/MOSDPGCreate2.h"
 #include "messages/MOSDPGCreated.h"
+#include "messages/MMonGetOSDMap.h"
 #include "mon/MonClient.h"
 #include "msg/Messenger.h"
 #include "osd/OSDMap.h"
@@ -69,10 +77,32 @@ namespace {
 // Boot 指数退避参数（编译期宏常量, 不通过C ABI配置传入）
 constexpr int BOOT_RETRY_DELAY = 5;       // 秒, Boot 重试初始等待时间
 constexpr int BOOT_RETRY_MAX_DELAY = 60;  // 秒, Boot 重试等待上限
+constexpr int MON_DISCONNECT_DOWN_THRESHOLD_SEC = 900;
+// init 失败自愈窗口内重建通信层的重试间隔
+constexpr int INIT_RETRY_INTERVAL_SEC = 60;
 // OSD Agent 固定监听端口, 配置未指定端口时使用此值
 constexpr int KV_OSD_AGENT_DEFAULT_PORT = 6800;
 // 创建 kv 命名空间 pool 时使用的 pg_num 固定值
 constexpr int KV_OSD_AGENT_PG_NUM = 4;
+constexpr int OSDMAP_CHECK_INTERVAL_SEC = 30;
+
+std::string make_crush_root_name(std::string_view kv_pool)
+{
+    return std::string(kv_pool) + "-root";
+}
+
+std::string make_crush_rule_name(std::string_view kv_pool)
+{
+    return std::string(kv_pool) + "-rule";
+}
+
+// Append the KV Pool byte length to distinguish (a-b, c) from (a, b-c).
+std::string make_ceph_pool_name(std::string_view kv_pool, std::string_view kv_ns)
+{
+    if (kv_pool.empty() || kv_ns.empty()) { return {}; }
+    return std::string(kv_pool) + '-' + std::string(kv_ns) + '-' + std::to_string(kv_pool.size()) +
+           "-pool";
+}
 
 int parse_public_addrs(const std::string& value, entity_addrvec_t* result,
                        AgentLogger* logger = nullptr)
@@ -167,6 +197,12 @@ public:
                           "received unsupported message type=" + std::to_string(m->get_type()));
                 return false;
         }
+    }
+
+    epoch_t get_osdmap_epoch() const
+    {
+        std::lock_guard l(lock);
+        return osdmap.get_epoch();
     }
 
     epoch_t get_last_pg_create_epoch() const
@@ -283,6 +319,10 @@ private:
         // will be ignored by monitor. This down OSD MUST resend BOOT message so can it
         // be marked up. This process should be finished in DFX story.
         notify_osdmap(osdmap.get_epoch(), osdmap.exists(osd_id) && osdmap.is_up(osd_id));
+        if (osdmap.get_epoch() != 0) {
+            // Record the applied epoch so MonClient can resume subscriptions after reconnect.
+            monc->sub_got("osdmap", osdmap.get_epoch());
+        }
         msg->put();
         return true;
     }
@@ -413,13 +453,44 @@ class KVOSDAgent final : public KVAgentImpl {
 public:
     ~KVOSDAgent() override
     {
+        stop_heal_thread();
         shutdown();
         async_worker_stop();
+    }
+
+    int32_t check_listen_port_available(const entity_addrvec_t& addrs)
+    {
+        AGENT_LOG(
+            logger, ::agent::LogLevel::INFO,
+            "checking listen port availability for " + std::to_string(addrs.v.size()) + " addr(s)");
+        for (const auto& addr : addrs.v) {
+            if (!addr.is_ip()) { continue; }
+            const sockaddr* sa = addr.get_sockaddr();
+            int fd = ::socket(sa->sa_family, SOCK_STREAM, 0);
+            if (fd < 0) { continue; }
+            int opt = 1;
+            ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+            int bind_ret = ::bind(fd, sa, addr.get_sockaddr_len());
+            int bind_errno = errno;
+            ::close(fd);
+            if (bind_ret == 0 || bind_errno != EADDRINUSE) { continue; }
+            AGENT_LOG(logger, ::agent::LogLevel::ERROR,
+                      "listen port is already in use: " + addr.get_legacy_str() +
+                          ", please check for a leftover agent instance or another process");
+            return -EADDRINUSE;
+        }
+        return 0;
     }
 
     int init(const KVAgentConfig& config, AgentLogger* agent_logger) override
     {
         logger = agent_logger;
+        const auto init_begin = std::chrono::steady_clock::now();
+        const auto init_elapsed_ms = [&init_begin]() {
+            return std::chrono::duration_cast<std::chrono::milliseconds>(
+                       std::chrono::steady_clock::now() - init_begin)
+                .count();
+        };
         AGENT_LOG(logger, ::agent::LogLevel::INFO, "initializing OSD agent");
         AGENT_LOG(logger, ::agent::LogLevel::DEBUG, "validating OSD agent configuration");
         if (config.osd_id < 0 || config.mon_host.empty() || config.osd_key.empty() ||
@@ -429,24 +500,75 @@ public:
             return -EINVAL;
         }
 
-        // 保存完整配置副本, 供 mon断链后重建通信层 (messenger/monc) 时复用.
-        // 切换 DPU IP 时仅更新 addrs 字段, 其余保持不变.
-        saved_config_ = config;
-        // 首次 init 时以配置的 addrs 顺序为起点; 重新 init (IP切换) 时保持
-        // current_addrs_ (已被 rotate）不变.
-        if (!reinitializing_) { current_addrs_ = config.addrs; }
-
+        heartbeat_interval = config.osd_mon_heartbeat_interval;
+        bool reconfig_rebuild = false;
         {
             AGENT_LOG(logger, ::agent::LogLevel::DEBUG, "acquiring OSD agent state lock");
             std::lock_guard l(state_lock);
             AGENT_LOG(logger, ::agent::LogLevel::DEBUG, "OSD agent state lock acquired");
+            AGENT_LOG(logger, ::agent::LogLevel::INFO,
+                      "init: initialized=" + std::to_string(initialized) +
+                          ", starting=" + std::to_string(starting) +
+                          ", reinitializing_=" + std::to_string(reinitializing_));
             if (initialized || starting) {
-                AGENT_LOG(logger, ::agent::LogLevel::ERROR,
-                          "agent is already initialized: " + cpp_strerror(-EALREADY));
-                return -EALREADY;
+                if (reinitializing_ && config_changed(config, saved_config_)) {
+                    AGENT_LOG(logger, ::agent::LogLevel::INFO,
+                              "external re-config during IP switch, requesting yield");
+                    ip_switch_abort_requested_ = true;
+                    reconfig_rebuild = true;
+                } else if (reinitializing_ || !config_changed(config, saved_config_)) {
+                    AGENT_LOG(logger, ::agent::LogLevel::ERROR,
+                              "agent is already initialized: " + cpp_strerror(-EALREADY));
+                    return -EALREADY;
+                } else {
+                    AGENT_LOG(logger, ::agent::LogLevel::INFO,
+                              "init: external config changed, entering reconfig "
+                              "rebuild, osd_id=" +
+                                  std::to_string(config.osd_id) + ", addrs=" + config.addrs);
+                    reconfig_rebuild = true;
+                }
+            } else {
+                starting = true;
+                stopping = false;
             }
-            starting = true;
-            stopping = false;
+        }
+        AGENT_LOG(logger, ::agent::LogLevel::INFO,
+                  "init: reconfig_rebuild=" + std::to_string(reconfig_rebuild));
+        if (reconfig_rebuild) {
+            std::lock_guard rb(rebuild_mutex);
+            {
+                std::lock_guard l(state_lock);
+                ip_switch_abort_requested_ = false;
+                if (!config_changed(config, saved_config_)) { return -EALREADY; }
+            }
+            AGENT_LOG(logger, ::agent::LogLevel::INFO,
+                      "configuration changed, rebuilding OSD agent with new config");
+
+            bool was_heartbeat_running = false;
+            {
+                std::lock_guard l(state_lock);
+                was_heartbeat_running = heartbeat_running;
+            }
+            shutdown();
+            const int r = rebuild(config, false, logger);
+            if (r < 0) {
+                AGENT_LOG(logger, ::agent::LogLevel::ERROR,
+                          "re-config rebuild failed: " + cpp_strerror(r));
+                return r;
+            }
+            if (was_heartbeat_running) {
+                const int hb = start_heartbeat();
+                if (hb < 0) {
+                    AGENT_LOG(logger, ::agent::LogLevel::ERROR,
+                              "restart heartbeat after re-config failed: " + cpp_strerror(hb));
+                }
+            }
+            return 0;
+        }
+
+        if (!reinitializing_) {
+            saved_config_ = config;
+            current_addrs_ = config.addrs;
         }
 
         CephInitParameters init_params(CEPH_ENTITY_TYPE_OSD);
@@ -477,6 +599,9 @@ public:
         cct->_conf.apply_changes(nullptr);
         common_init_finish(cct.get());
         AGENT_LOG(logger, ::agent::LogLevel::INFO, "Ceph context initialized");
+        AGENT_LOG(
+            logger, ::agent::LogLevel::INFO,
+            "[TIMING] init: ceph context ready cost=" + std::to_string(init_elapsed_ms()) + "ms");
 
         poolctx = std::make_unique<ceph::async::io_context_pool>(
             cct->_conf.get_val<std::uint64_t>("osd_asio_thread_count"));
@@ -486,12 +611,15 @@ public:
         // 独立于心跳定时器的 MON 连接监控定时器: 无论状态机处于何种状态,
         // 都周期检查 monc->is_connected(), 一旦发现断链立即触发 DPU IP 切换.
         mon_watch_timer = std::make_unique<boost::asio::steady_timer>(poolctx->get_io_context());
+        osdmap_check_timer = std::make_unique<boost::asio::steady_timer>(poolctx->get_io_context());
 
-        monc = std::make_unique<MonClient>(cct.get(), *poolctx);
+        monc = std::make_shared<MonClient>(cct.get(), *poolctx);
         AGENT_LOG(logger, ::agent::LogLevel::INFO, "building initial monitor map");
         r = monc->build_initial_monmap();
         if (r < 0) { return fail_init(r, "failed to build initial monmap"); }
         AGENT_LOG(logger, ::agent::LogLevel::INFO, "initial monitor map built");
+        AGENT_LOG(logger, ::agent::LogLevel::INFO,
+                  "[TIMING] init: monmap ready cost=" + std::to_string(init_elapsed_ms()) + "ms");
 
         const auto msg_type = cct->_conf.get_val<std::string>("ms_type");
         // Use nonce 0 so that Compute Agents connecting with the bare
@@ -501,10 +629,16 @@ public:
         messenger.reset(
             Messenger::create(cct.get(), msg_type, entity_name_t::OSD(config.osd_id), "kv_osd", 0));
         if (!messenger) { return fail_init(-ENOMEM, "failed to create messenger"); }
+        AGENT_LOG(
+            logger, ::agent::LogLevel::INFO,
+            "[TIMING] init: messenger created cost=" + std::to_string(init_elapsed_ms()) + "ms");
 
         entity_addrvec_t public_addrs;
         r = parse_public_addrs(config.addrs, &public_addrs, logger);
         if (r < 0) { return fail_init(r, "failed to parse addrs"); }
+
+        r = check_listen_port_available(public_addrs);
+        if (r < 0) { return fail_init(r, "agent listen port is already in use"); }
 
         r = messenger->bindv(public_addrs);
         if (r < 0) { return fail_init(r, "failed to bind messenger"); }
@@ -519,6 +653,9 @@ public:
             }
             AGENT_LOG(logger, ::agent::LogLevel::INFO,
                       "messenger bound to [" + addr_str + "] config_addrs=[" + config.addrs + "]");
+            AGENT_LOG(
+                logger, ::agent::LogLevel::INFO,
+                "[TIMING] init: messenger bound cost=" + std::to_string(init_elapsed_ms()) + "ms");
         }
 
         // Allow Compute Agents (CEPH_ENTITY_TYPE_CLIENT) to connect and
@@ -541,6 +678,9 @@ public:
         messenger_started = true;
         AGENT_LOG(logger, ::agent::LogLevel::INFO,
                   "messenger started, listening for client connections");
+        AGENT_LOG(
+            logger, ::agent::LogLevel::INFO,
+            "[TIMING] init: messenger started cost=" + std::to_string(init_elapsed_ms()) + "ms");
 
         monc->set_want_keys(CEPH_ENTITY_TYPE_MON | CEPH_ENTITY_TYPE_OSD);
         // Register the dispatcher so MonClient::handle_auth_request can call
@@ -549,13 +689,18 @@ public:
         r = monc->init();
         if (r < 0) { return fail_init(r, "monclient init failed"); }
         monc_started = true;
+        AGENT_LOG(
+            logger, ::agent::LogLevel::INFO,
+            "[TIMING] init: monclient inited cost=" + std::to_string(init_elapsed_ms()) + "ms");
 
         AGENT_LOG(logger, ::agent::LogLevel::INFO,
                   "authenticating osd." + std::to_string(config.osd_id) + " (timeout " +
                       std::to_string(KV_AGENT_MON_AUTH_TIMEOUT_SECONDS) + " seconds)");
         r = monc->authenticate(KV_AGENT_MON_AUTH_TIMEOUT_SECONDS);
         if (r < 0) { return fail_init(r, "monclient authenticate failed"); }
-        AGENT_LOG(logger, ::agent::LogLevel::INFO, "monitor authentication completed");
+        AGENT_LOG(logger, ::agent::LogLevel::INFO,
+                  "[TIMING] init: monitor authentication completed cost=" +
+                      std::to_string(init_elapsed_ms()) + "ms");
 
         // Wait for rotating service keys so we can validate incoming client
         // authorizers.  Without this, the first client connection may arrive
@@ -563,7 +708,9 @@ public:
         // to reject the authorizer and reset the connection.
         r = monc->wait_auth_rotating(KV_AGENT_MON_AUTH_TIMEOUT_SECONDS);
         if (r < 0) { return fail_init(r, "failed to obtain rotating service keys from monitor"); }
-        AGENT_LOG(logger, ::agent::LogLevel::INFO, "rotating service keys obtained");
+        AGENT_LOG(logger, ::agent::LogLevel::INFO,
+                  "[TIMING] init: rotating service keys obtained cost=" +
+                      std::to_string(init_elapsed_ms()) + "ms");
 
         superblock.cluster_fsid = monc->get_fsid();
         superblock.osd_fsid = cct->_conf->osd_uuid;
@@ -578,8 +725,8 @@ public:
         monc->sub_want("osdmap", 0, 0);
         monc->sub_want("osd_pg_creates", dispatcher->get_last_pg_create_epoch(), 0);
         monc->renew_subs();
+        check_osdmap_version({});  // Recover immediately if the initial map is missing.
 
-        heartbeat_interval = config.osd_mon_heartbeat_interval;
         boot_beacon_delay = std::chrono::seconds(config.boot_beacon_delay);
         // 退避参数为编译期宏常量 BOOT_RETRY_DELAY/BOOT_RETRY_MAX_DELAY, 不从 config 读取
         {
@@ -589,8 +736,12 @@ public:
             // First successful init marks the agent as externally initialized
             // stays true even if re-init by ip rotate.
             externally_initialized_ = true;
+            timeout_down_fired_ = false;
         }
+        clear_healing_state();
         AGENT_LOG(logger, ::agent::LogLevel::INFO, "OSD agent initialized");
+        AGENT_LOG(logger, ::agent::LogLevel::INFO,
+                  "[TIMING] init: total cost=" + std::to_string(init_elapsed_ms()) + "ms");
         return 0;
     }
 
@@ -628,10 +779,11 @@ public:
         heartbeat_timer = std::make_unique<boost::asio::steady_timer>(poolctx->get_io_context());
         // 状态机初始化
         state = AgentState::DOWN;
+        awaiting_first_boot_ = true;
         current_retry_delay = std::chrono::seconds{0};
         // 首次启动 / IP 切换后重启: 都要尽快发 boot.
         // boot_beacon_delay 在切换时被置 0, 保证重新 boot 无 delay.
-        if (boot_beacon_delay.count() > 0 && !ip_switch_pending_) {
+        if (boot_beacon_delay.count() > 0 && !self_healing_) {
             arm_boot();
         } else {
             // 直接进入 boot 发送路径 (不等待 boot_beacon_delay)
@@ -665,10 +817,33 @@ public:
         heartbeat_timer->cancel();
         heartbeat_running = false;
         state = AgentState::DOWN;
+        awaiting_first_boot_ = false;
         // 标记手动停止: IP切换重启后不再自动恢复，需外部显式start_heartbeat
         heartbeat_manually_stopped_ = true;
         AGENT_LOG(logger, ::agent::LogLevel::INFO, "OSD heartbeat stopped");
         return 0;
+    }
+
+    bool kv_agent_is_online() override
+    {
+        bool selfHealing = false;
+        {
+            std::lock_guard l(state_lock);
+            selfHealing = self_healing_;
+        }
+        bool online = selfHealing;
+        online = online || (initialized && !stopping && state == AgentState::ACTIVE);
+        online = online || (initialized && !stopping && state == AgentState::BOOT_SENT);
+        online = online || (initialized && !stopping && heartbeat_running &&
+                            state == AgentState::DOWN && awaiting_first_boot_);
+        AGENT_LOG(logger, ::agent::LogLevel::INFO,
+                  "kv_agent_is_online: initialized=" + std::to_string(initialized) +
+                      ", stopping=" + std::to_string(stopping) +
+                      ", state=" + std::to_string(static_cast<int>(state)) +
+                      ", awaiting_first_boot=" + std::to_string(awaiting_first_boot_) +
+                      ", self_healing=" + std::to_string(selfHealing) +
+                      " -> online=" + std::to_string(online));
+        return online;
     }
 
     // 添加 root
@@ -711,9 +886,8 @@ public:
         AGENT_LOG(logger, ::agent::LogLevel::INFO,
                   "All " + std::to_string(listSize) + " OSDs verified to exist in cluster");
 
-        std::string kvPoolNameString = std::string(kvPoolName);
-        std::string rootName = kvPoolNameString + "-root";
-        std::string ruleName = kvPoolNameString + "-rule";
+        const auto rootName = make_crush_root_name(kvPoolName);
+        const auto ruleName = make_crush_rule_name(kvPoolName);
 
         // 打点计时: 创建 root bucket 耗时
         const auto t_root_start = std::chrono::steady_clock::now();
@@ -729,7 +903,7 @@ public:
 
         if (root_exists) {
             AGENT_LOG(logger, ::agent::LogLevel::INFO,
-                      "CRUSH root already exists, continuing: " + outs);
+                      "RUSH root already exists, continuing: " + outs);
         } else if (ret < 0) {
             AGENT_LOG(logger, ::agent::LogLevel::ERROR, "Failed to create CRUSH bucket: " + outs);
             return ret;
@@ -810,9 +984,8 @@ public:
             return -1;
         }
 
-        std::string kvPoolNameString = std::string(kvPoolName);
-        std::string rootName = kvPoolNameString + "-root";
-        std::string ruleName = kvPoolNameString + "-rule";
+        const auto rootName = make_crush_root_name(kvPoolName);
+        const auto ruleName = make_crush_rule_name(kvPoolName);
 
         // -------- 使用已认证的 monc --------
         ceph::bufferlist outbl;
@@ -1010,9 +1183,12 @@ public:
             return -1;
         }
         // -------- 使用已认证的 monc --------
-        std::string kvPoolNameString = std::string(kvPoolName);
-        std::string kvnsNameString = std::string(kvnsName);
-        std::string ruleName = kvPoolNameString + "-rule";
+        const auto kvnsNameString = make_ceph_pool_name(kvPoolName, kvnsName);
+        if (kvnsNameString.empty()) {
+            AGENT_LOG(logger, ::agent::LogLevel::ERROR, "KV pool and KVNS names must not be empty");
+            return -EINVAL;
+        }
+        const auto ruleName = make_crush_rule_name(kvPoolName);
 
         ceph::bufferlist outbl;
         std::string outs;
@@ -1039,37 +1215,19 @@ public:
         if (ceph_pool_exists) {
             AGENT_LOG(logger, ::agent::LogLevel::INFO,
                       "ceph pool already exists, continuing: " + outs);
-            outbl.clear();
-            outs.clear();
-            // ceph osd pool get <pool> crush rule -> "crush_rule: <rule-name>"
-            int32_t getRuleRet =
-                mon_command_sync({std::string("{\"prefix\": \"osd pool get\", \"pool\": \"") +
-                                  kvnsNameString + "\", \"var\": \"crush_rule\"}"},
-                                 &outbl, &outs);
+            std::string boundRule;
+            int32_t getRuleRet = query_pool_crush_rule(kvnsNameString, &boundRule, &outs);
             if (getRuleRet < 0) {
                 AGENT_LOG(logger, ::agent::LogLevel::ERROR,
-                          "Failed to query crush rule of pool " + kvnsNameString + ": " + outs);
+                          "Failed to get crush rule of pool " + kvnsNameString + ": " + outs);
                 return getRuleRet;
-            }
-            // 解析返回的 rule 名: 取最后一个 ':' 之后的字段并去除空白
-            std::string ruleOut = outbl.to_str();
-            std::string boundRule;
-            size_t colonPos = ruleOut.rfind(':');
-            if (colonPos != std::string::npos) { boundRule = ruleOut.substr(colonPos + 1); }
-            size_t leadPos = boundRule.find_first_not_of(" \t\r\n");
-            if (leadPos == std::string::npos) {
-                boundRule.clear();
-            } else {
-                boundRule = boundRule.substr(leadPos);
-                size_t tailPos = boundRule.find_last_not_of(" \t\r\n");
-                if (tailPos != std::string::npos) { boundRule = boundRule.substr(0, tailPos + 1); }
             }
             if (boundRule != ruleName) {
                 AGENT_LOG(logger, ::agent::LogLevel::ERROR,
                           "ceph pool " + kvnsNameString +
                               " already bound to another crush rule, expected: " + ruleName +
                               ", actual: " + boundRule);
-                return -17;  // EEXIST: pool 已存在但绑定 rule 与期望不一致
+                return ERR_POOL_RULE_MISMATCH;  // EEXIST: pool 已存在但绑定 rule 与期望不一致
             }
             AGENT_LOG(logger, ::agent::LogLevel::INFO,
                       "ceph pool " + kvnsNameString + " bound to expected crush rule: " + ruleName);
@@ -1087,48 +1245,36 @@ public:
         return 0;
     }
 
-    // 删除ceph pool
-    int32_t kv_agent_delete_ceph_pool_impl(char* kvnsName,
-                                           uint32_t nameLen)  // NOLINT(g.STD.02-cpp)
+    int32_t kv_agent_delete_ceph_pool_impl(std::string_view kvPoolName, std::string_view kvnsName)
     {
-        // -------- 输入合法性检测 --------
-        if (kvnsName == nullptr || strnlen(kvnsName, nameLen + 1) != nameLen) {
-            AGENT_LOG(logger, ::agent::LogLevel::ERROR, "Invalid kvnsName");
-            return -1;
+        const auto poolName = make_ceph_pool_name(kvPoolName, kvnsName);
+        if (poolName.empty() || kvPoolName.find('\0') != std::string_view::npos ||
+            kvnsName.find('\0') != std::string_view::npos) {
+            AGENT_LOG(logger, ::agent::LogLevel::ERROR, "Invalid KV pool or KVNS name");
+            return -EINVAL;
         }
-        // -------- 使用已认证的 monc --------
-        std::string kvnsNameString = std::string(kvnsName);
 
-        ceph::bufferlist outbl;
         std::string outs;
-
-        // -------- 检查 ceph pool 是否存在 --------
-        outbl.clear();
-        outs.clear();
-        int32_t ret = mon_command_sync({R"({"prefix": "osd pool ls"})"}, &outbl, &outs);
+        std::string boundRule;
+        int32_t ret = query_pool_crush_rule(poolName, &boundRule, &outs);
+        if (ret == -ENOENT) { return 0; }
         if (ret < 0) {
-            AGENT_LOG(logger, ::agent::LogLevel::ERROR, "Failed to query pool list: " + outs);
+            AGENT_LOG(logger, ::agent::LogLevel::ERROR,
+                      "Failed to get crush rule of pool " + poolName + ": " + outs);
             return ret;
         }
 
-        std::string pool_list_str = outbl.to_str();
-        if (pool_list_str.find("\"" + kvnsNameString + "\"") == std::string::npos &&
-            pool_list_str.find(kvnsNameString) == std::string::npos) {
-            AGENT_LOG(logger, ::agent::LogLevel::WARNING,
-                      "Ceph pool " + kvnsNameString + " does not exist");
-            return 0;
+        if (boundRule != make_crush_rule_name(kvPoolName)) {
+            AGENT_LOG(logger, ::agent::LogLevel::ERROR, "Unexpected CRUSH rule for " + poolName);
+            return -EEXIST;
         }
-        AGENT_LOG(logger, ::agent::LogLevel::INFO,
-                  "Ceph pool " + kvnsNameString + " exists, proceeding to delete");
-
-        // -------- 删除 ceph pool --------
-        // 命令格式: ceph osd pool delete <pool-name> <pool-name> --yes-i-really-really-mean-it
-        outbl.clear();
+        ceph::bufferlist outbl;
         outs.clear();
         ret = mon_command_sync(
-            {std::string("{\"prefix\": \"osd pool delete\", \"pool\": \"") + kvnsNameString +
-             "\", \"pool2\": \"" + kvnsNameString + "\", \"yes_i_really_really_mean_it\": true}"},
+            {std::string("{\"prefix\": \"osd pool delete\", \"pool\": \"") + poolName +
+             "\", \"pool2\": \"" + poolName + "\", \"yes_i_really_really_mean_it\": true}"},
             &outbl, &outs);
+        if (ret == -ENOENT) { return 0; }
         if (ret < 0) {
             AGENT_LOG(logger, ::agent::LogLevel::ERROR, "Failed to delete ceph pool: " + outs);
             return ret;
@@ -1137,6 +1283,95 @@ public:
         return 0;
     }
 
+    int32_t kv_agent_osd_out_impl()
+    {
+        const int32_t osd_id = saved_config_.osd_id;
+        ceph::bufferlist outbl;
+        std::string outs;
+        int32_t ret = mon_command_sync(
+            {R"({"prefix": "osd out", "ids": [")" + std::to_string(osd_id) + R"("]})"}, &outbl,
+            &outs);
+        if (ret < 0) {
+            AGENT_LOG(logger, ::agent::LogLevel::ERROR,
+                      "Failed to set osd." + std::to_string(osd_id) + " out: " + outs);
+            return ret;
+        }
+        AGENT_LOG(logger, ::agent::LogLevel::INFO,
+                  "osd." + std::to_string(osd_id) + " set out: " + outs);
+        return 0;
+    }
+
+    int32_t kv_agent_osd_crush_rm_impl()
+    {
+        const int32_t osd_id = saved_config_.osd_id;
+        ceph::bufferlist outbl;
+        std::string outs;
+        int32_t ret = mon_command_sync(
+            {R"({"prefix": "osd crush rm", "name": "osd.)" + std::to_string(osd_id) + R"("})"},
+            &outbl, &outs);
+        if (ret < 0) {
+            AGENT_LOG(
+                logger, ::agent::LogLevel::ERROR,
+                "Failed to remove osd." + std::to_string(osd_id) + " from crush map: " + outs);
+            return ret;
+        }
+        AGENT_LOG(logger, ::agent::LogLevel::INFO,
+                  "osd." + std::to_string(osd_id) + " removed from crush map: " + outs);
+        return 0;
+    }
+
+    void set_timeout_down_callback(KVAgentTimeoutDownCb callback) override
+    {
+        {
+            std::lock_guard l(state_lock);
+            timeout_down_cb_ = callback;
+        }
+        AGENT_LOG(logger, ::agent::LogLevel::INFO,
+                  "set timeout down callback: " +
+                      std::string(callback != nullptr ? "registered" : "cleared") + ", agent(" +
+                      std::to_string(reinterpret_cast<unsigned long long>(this)) + ")");
+    }
+
+    int32_t kv_agent_is_crush_root_empty_impl(char* kvPoolName, uint32_t nameLen, bool* isEmpty)
+    {
+        if (kvPoolName == nullptr || strnlen(kvPoolName, nameLen + 1) != nameLen ||
+            isEmpty == nullptr) {
+            AGENT_LOG(logger, ::agent::LogLevel::ERROR, "Invalid kvPoolName or isEmpty");
+            return -1;
+        }
+
+        const auto root_name = make_crush_root_name(kvPoolName);
+        ceph::bufferlist outbl;
+        std::string outs;
+
+        int32_t ret = mon_command_sync(
+            {R"({"prefix": "osd ls-tree", "name":")" + root_name + R"(","format":"plain"})"},
+            &outbl, &outs);
+
+        if (ret == -ENOENT) {
+            *isEmpty = true;
+            AGENT_LOG(logger, ::agent::LogLevel::WARNING,
+                      "ceph crush root " + root_name + " is not exist");
+            return 0;
+        }
+
+        if (ret < 0) {
+            AGENT_LOG(logger, ::agent::LogLevel::ERROR, "Failed to query osd ls-tree: " + outs);
+            return ret;
+        }
+
+        if (outbl.length() > 0) {
+            *isEmpty = false;
+            AGENT_LOG(logger, ::agent::LogLevel::INFO,
+                      "ceph crush root " + root_name + " is not empty");
+        } else {
+            *isEmpty = true;
+            AGENT_LOG(logger, ::agent::LogLevel::INFO,
+                      "ceph crush root " + root_name + " is empty");
+        }
+
+        return 0;
+    }
     // ============== 异步变体 ==============
     // 4个 _async 方法将任务投递到单 worker 线程, 在 worker 内执行对应sync
     // 实现, 完成后调用回调. 单 worker 足够: 4个 crush/pool 操作共享
@@ -1208,18 +1443,39 @@ public:
             std::move(cb), user_data);
     }
 
-    int32_t kv_agent_delete_ceph_pool_async(char* kvnsName, uint32_t nameLen,
-                                            KVAgentAsyncCallback cb, void* user_data) override
+    int32_t kv_agent_delete_ceph_pool_async(char* kvPoolName, uint32_t kvPoolLen, char* kvnsName,
+                                            uint32_t kvnsLen, KVAgentAsyncCallback cb,
+                                            void* user_data) override
     {
-        // 入队前拷贝调用方缓冲区: worker 延迟执行期间调用方可能释放/复用内存,
-        // 直接持有裸指针存在悬垂读风险. 拷贝值随 lambda (std::function) 一同
-        // 存活, 因此任务执行期间始终安全.
-        const std::string ns_name = kvnsName ? std::string(kvnsName, nameLen) : std::string();
+        // Copy both names before enqueueing.
+        const std::string pool_name =
+            kvPoolName ? std::string(kvPoolName, kvPoolLen) : std::string();
+        const std::string ns_name = kvnsName ? std::string(kvnsName, kvnsLen) : std::string();
         return async_dispatch(
-            [this, ns_name, nameLen]() {
-                // 空拷贝还原为 nullptr, 保持与 impl 判空语义一致
-                const char* ns_name_data = ns_name.empty() ? nullptr : ns_name.data();
-                return kv_agent_delete_ceph_pool_impl(const_cast<char*>(ns_name_data), nameLen);
+            [this, pool_name, ns_name]() {
+                return kv_agent_delete_ceph_pool_impl(pool_name, ns_name);
+            },
+            std::move(cb), user_data);
+    }
+
+    int32_t kv_agent_osd_out_async(KVAgentAsyncCallback cb, void* user_data) override
+    {
+        return async_dispatch([this]() { return kv_agent_osd_out_impl(); }, std::move(cb),
+                              user_data);
+    }
+
+    int32_t kv_agent_osd_crush_rm_async(KVAgentAsyncCallback cb, void* user_data) override
+    {
+        return async_dispatch([this]() { return kv_agent_osd_crush_rm_impl(); }, std::move(cb),
+                              user_data);
+    }
+
+    int32_t kv_agent_is_crush_root_empty_async(char* kvPoolName, uint32_t nameLen, bool* isEmpty,
+                                               KVAgentAsyncCallback cb, void* user_data) override
+    {
+        return async_dispatch(
+            [this, kvPoolName, nameLen, isEmpty]() {
+                return kv_agent_is_crush_root_empty_impl(kvPoolName, nameLen, isEmpty);
             },
             std::move(cb), user_data);
     }
@@ -1322,6 +1578,60 @@ private:
     }
 
 private:
+    // Periodically query the MON epoch without blocking the io_context.
+    void check_osdmap_version(const boost::system::error_code& ec)
+    {
+        if (ec == boost::asio::error::operation_aborted) { return; }
+        std::lock_guard l(state_lock);
+        if (stopping) { return; }
+        if (ec) {
+            AGENT_LOG(logger, ::agent::LogLevel::WARNING,
+                      "OSDMap version check timer failed: " + ec.message());
+        } else {
+            monc->get_version("osdmap", [this](boost::system::error_code error,
+                                                version_t newest, version_t oldest) {
+                handle_osdmap_version(error, newest, oldest);
+            });
+        }
+        osdmap_check_timer->expires_after(std::chrono::seconds(OSDMAP_CHECK_INTERVAL_SEC));
+        osdmap_check_timer->async_wait([this](const boost::system::error_code& error) {
+            check_osdmap_version(error);
+        });
+    }
+
+    void handle_osdmap_version(const boost::system::error_code& ec, version_t newest,
+                               version_t oldest)
+    {
+        {
+            std::lock_guard l(state_lock);
+            if (stopping) { return; }
+        }
+        if (ec) {
+            AGENT_LOG(logger, ::agent::LogLevel::WARNING,
+                      "Failed to query MON OSDMap version: " + ec.message());
+            return;
+        }
+
+        // Read the latest applied epoch; normal MON pushes may race with this reply.
+        const auto local = dispatcher->get_osdmap_epoch();
+        if (newest <= local) { return; }
+
+        AGENT_LOG(logger, ::agent::LogLevel::WARNING,
+                  "OSDMap is behind MON: local=" + std::to_string(local) + " newest=" +
+                      std::to_string(newest) + "; requesting missing maps");
+        auto request = ceph::make_message<MMonGetOSDMap>();
+        // A fresh request each cycle also retries maps lost in transit.
+        // oldest is MON's oldest available map. Without a usable local base,
+        // incremental updates cannot be applied, so restart from the newest full map.
+        if (local == 0 || local + 1 < oldest) {
+            request->request_full(newest, newest);
+        } else {
+            // Request [local + 1, newest]; only contiguous updates can be applied.
+            request->request_inc(local + 1, newest);
+        }
+        monc->send_mon_message(std::move(request));
+    }
+
     // ---- DPU IP 切换: MON 连接监控 ----
     // 独立于状态机的定时器, 周期检查 monc->is_connected().
     // 一旦从 connected 变为 disconnected, 说明当前 DPU 心跳 IP (myaddrs 第一
@@ -1341,32 +1651,37 @@ private:
         if (error == boost::asio::error::operation_aborted || stopping || !initialized) { return; }
         if (error || !heartbeat_running) { return; }
 
-        bool need_restart = false;
+        bool need_heal = false;
         {
             std::lock_guard l(state_lock);
             if (monc && monc->is_connected()) {
                 mon_was_connected_ = true;
-            } else if (mon_was_connected_ && !ip_switch_pending_) {
-                // 曾经连上过 MON, 现在断了: 当前心跳 IP 不可达, 触发切换
-                mon_was_connected_ = false;
-                ip_switch_pending_ = true;
-                need_restart = true;
+                if (mon_disconnect_since_ != std::chrono::steady_clock::time_point{}) {
+                    const auto recovered_elapsed = std::chrono::duration_cast<std::chrono::seconds>(
+                        std::chrono::steady_clock::now() - mon_disconnect_since_);
+                    AGENT_LOG(logger, ::agent::LogLevel::INFO,
+                              "MON connection recovered, was disconnected for " +
+                                  std::to_string(recovered_elapsed.count()) + "s");
+                }
+                mon_disconnect_since_ = std::chrono::steady_clock::time_point{};
+            } else {
+                if (mon_disconnect_since_ == std::chrono::steady_clock::time_point{}) {
+                    mon_disconnect_since_ = std::chrono::steady_clock::now();
+                    AGENT_LOG(logger, ::agent::LogLevel::INFO,
+                              "MON connection lost, starting disconnect timing");
+                }
+                const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
+                    std::chrono::steady_clock::now() - mon_disconnect_since_);
+                AGENT_LOG(logger, ::agent::LogLevel::INFO,
+                          "MON disconnected, already " + std::to_string(elapsed.count()) +
+                              "s (threshold " + std::to_string(MON_DISCONNECT_DOWN_THRESHOLD_SEC) +
+                              "s)");
+                need_heal = true;
             }
         }
 
-        if (need_restart) {
-            AGENT_LOG(logger, ::agent::LogLevel::WARNING,
-                      "MON connection lost, switching DPU IP and rebooting");
-            // 完整重建 (shutdown + re-init) 会 stop 并销毁当前 io_context
-            // (poolctx). 不能在本回调线程 (poolctx 的 io_context 线程) 内销毁
-            // 自己所在的 io_context, 因此切换到独立线程执行重启, 由重启后的
-            // start_heartbeat 重新 arm_mon_watch.
-            std::thread restart_thread([this] {
-                restart_for_ip_switch();
-                std::lock_guard l(state_lock);
-                ip_switch_pending_ = false;
-            });
-            restart_thread.detach();
+        if (need_heal) {
+            trigger_healing(false);
             return;
         }
 
@@ -1405,6 +1720,25 @@ private:
         return true;
     }
 
+    static bool config_changed(const KVAgentConfig& a, const KVAgentConfig& b)
+    {
+        return a.osd_id != b.osd_id || a.mon_host != b.mon_host || a.osd_key != b.osd_key ||
+               a.osd_uuid != b.osd_uuid ||
+               a.osd_mon_heartbeat_interval != b.osd_mon_heartbeat_interval || a.addrs != b.addrs;
+    }
+
+    int rebuild(const KVAgentConfig& cfg, bool rotate_ip, AgentLogger* lgr)
+    {
+        AGENT_LOG(lgr, ::agent::LogLevel::INFO,
+                  "rebuild: rotate_ip=" + std::to_string(rotate_ip) +
+                      ", osd_id=" + std::to_string(cfg.osd_id) + ", addrs=" + cfg.addrs +
+                      ", mon_host=" + cfg.mon_host);
+        if (rotate_ip) { reinitializing_ = true; }
+        const int r = init(cfg, lgr);
+        if (rotate_ip) { reinitializing_ = false; }
+        return r;
+    }
+
     // 销毁 messenger/monc 等通信层, 用新顺序 addrs 重新走 BOOT 流程.
     // 重新 init 时 bindv(新顺序 addrs) -> _finish_bind -> set_myaddrs(新顺序),
     // 因此出站心跳源 IP (get_myaddrs().front()) 与 client_ident 上报顺序
@@ -1413,12 +1747,21 @@ private:
     // init() 是单次尝试 (失败返回错误码), 此处循环尝试每个候选 IP 直到成功:
     // 首个候选 IP 认证超时失败后 rotate 到下一个 IP 重新 init, 所有 IP 都
     // 不可达时也按心跳间隔轮询等待, 待 MON 恢复后自动建立连接.
-    void restart_for_ip_switch()
+    void restart_for_ip_switch(bool from_init_failure)
     {
         // 保存当前 logger 引用 (shutdown 后仍有效, logger 由外部持有)
         AgentLogger* saved_logger = logger;
+        {
+            std::lock_guard l(state_lock);
+            self_healing_ = true;
+        }
+        const auto end_self_healing = [this]() {
+            std::lock_guard l(state_lock);
+            self_healing_ = false;
+        };
+        const KVAgentConfig original_cfg = saved_config_;
         // 重建配置: 仅替换 addrs 为当前顺序 (首个 IP 为候选心跳 IP)
-        KVAgentConfig cfg = saved_config_;
+        KVAgentConfig cfg = original_cfg;
 
         // 当前第一个 IP 已断链 (触发本次切换), 先 rotate 把它移到末尾,
         // 让下一个 IP 成为候选, 然后循环尝试直到成功.
@@ -1428,41 +1771,217 @@ private:
         }
 
         while (true) {
-            cfg.addrs = current_addrs_;
-
-            shutdown();
-
-            // 重新 init 时不重置 current_addrs_ (保留已 rotate 的顺序)
-            reinitializing_ = true;
-            const int r = init(cfg, saved_logger);
-            reinitializing_ = false;
-            if (r < 0) {
-                AGENT_LOG(saved_logger, ::agent::LogLevel::ERROR,
-                          "re-init with addrs " + current_addrs_ + " failed: " + cpp_strerror(r) +
-                              ", rotating to next IP");
-                // 多 IP 时已 rotate 到下一个候选; 单 IP 时 rotate 返回 false, 但
-                // 仍按心跳间隔等待 MON 恢复后重试, 保证 agent 不会进入死状态.
-                rotate_addrs();
-                std::this_thread::sleep_for(std::chrono::seconds(std::max(1, heartbeat_interval)));
-                continue;
+            bool timedOutDown = false;
+            bool stopRequested = false;
+            {
+                std::lock_guard l(state_lock);
+                timedOutDown = timeout_down_fired_;
             }
-
-            // init 成功: 重新走 BOOT 流程, 不等待 boot_beacon_delay
-            boot_beacon_delay = std::chrono::seconds{0};
-            // 若曾主动停止发心跳 (stop_heartbeat), IP 切换重启后保持静默,
-            // 不自动恢复发心跳, 需外部显式 start_heartbeat() 恢复
-            if (heartbeat_manually_stopped_) {
-                AGENT_LOG(saved_logger, ::agent::LogLevel::INFO,
-                          "IP switch finished but heartbeat was manually stopped, "
-                          "staying silent until kv_agent_start_heartbeat");
+            {
+                std::lock_guard lk(heal_thread_mtx);
+                stopRequested = heal_stop;
+            }
+            if (timedOutDown || stopRequested) {
+                AGENT_LOG(saved_logger, ::agent::LogLevel::WARNING,
+                          "self-healing aborted: agent stopped or shutdown requested");
+                end_self_healing();
                 return;
             }
-            const int hb = start_heartbeat();
-            if (hb < 0) {
-                AGENT_LOG(saved_logger, ::agent::LogLevel::ERROR,
-                          "restart heartbeat after IP switch failed: " + cpp_strerror(hb));
+            cfg.addrs = current_addrs_;
+
+            bool give_up = false;
+            {
+                std::lock_guard l(state_lock);
+                if (mon_disconnect_since_ == std::chrono::steady_clock::time_point{}) {
+                    mon_disconnect_since_ = std::chrono::steady_clock::now();
+                }
+                const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
+                    std::chrono::steady_clock::now() - mon_disconnect_since_);
+                AGENT_LOG(saved_logger, ::agent::LogLevel::INFO,
+                          "IP switch retry: MON disconnected for " +
+                              std::to_string(elapsed.count()) + "s (threshold " +
+                              std::to_string(MON_DISCONNECT_DOWN_THRESHOLD_SEC) + "s)");
+                give_up = elapsed.count() >= MON_DISCONNECT_DOWN_THRESHOLD_SEC;
             }
+            if (give_up) {
+                AGENT_LOG(saved_logger, ::agent::LogLevel::WARNING,
+                          "IP switch disconnect exceeded " +
+                              std::to_string(MON_DISCONNECT_DOWN_THRESHOLD_SEC) +
+                              "s without reconnect, giving up and stopping heartbeat");
+                end_self_healing();
+                stop_for_timeout_down();
+                return;
+            }
+
+            {
+                std::lock_guard rb(rebuild_mutex);
+                {
+                    std::lock_guard l(state_lock);
+                    if (config_changed(original_cfg, saved_config_)) {
+                        AGENT_LOG(saved_logger, ::agent::LogLevel::INFO,
+                                  "config changed externally during IP switch retry, "
+                                  "abandoning IP switch");
+                        self_healing_ = false;
+                        return;
+                    }
+
+                    if (ip_switch_abort_requested_) {
+                        ip_switch_abort_requested_ = false;
+                        AGENT_LOG(saved_logger, ::agent::LogLevel::INFO,
+                                  "external re-config requested yield, "
+                                  "abandoning IP switch");
+                        self_healing_ = false;
+                        return;
+                    }
+                }
+
+                shutdown();
+                AGENT_LOG(
+                    saved_logger, ::agent::LogLevel::INFO,
+                    "IP switch: comm layer torn down, rebuilding with addrs " + current_addrs_);
+                const int r = rebuild(cfg, true, saved_logger);
+
+                if (r < 0) {
+                    AGENT_LOG(saved_logger, ::agent::LogLevel::ERROR,
+                              "re-init with addrs " + current_addrs_ +
+                                  " failed: " + cpp_strerror(r) + ", rotating to next IP");
+                    // 多 IP 时已 rotate 到下一个候选; 单 IP 时 rotate 返回 false, 但
+                    // 仍按重试间隔等待 MON 恢复后重试, 保证 agent 不会进入死状态.
+                    rotate_addrs();
+                    const int retrySec = from_init_failure ? INIT_RETRY_INTERVAL_SEC
+                                                           : std::max(1, heartbeat_interval);
+                    for (int slept = 0; slept < retrySec; ++slept) {
+                        {
+                            std::lock_guard lk(heal_thread_mtx);
+                            if (heal_stop) {
+                                end_self_healing();
+                                return;
+                            }
+                        }
+                        std::this_thread::sleep_for(std::chrono::seconds(1));
+                    }
+                    continue;
+                }
+                // init 成功: 重新走 BOOT 流程, 不等待 boot_beacon_delay
+                boot_beacon_delay = std::chrono::seconds{0};
+                // 若曾主动停止发心跳 (stop_heartbeat), IP 切换重启后保持静默,
+                // 不自动恢复发心跳, 需外部显式 start_heartbeat() 恢复
+                if (heartbeat_manually_stopped_) {
+                    AGENT_LOG(saved_logger, ::agent::LogLevel::INFO,
+                              "IP switch finished but heartbeat was manually stopped, "
+                              "staying silent until kv_agent_start_heartbeat");
+                    end_self_healing();
+                    return;
+                }
+                const int hb = start_heartbeat();
+                if (hb < 0) {
+                    AGENT_LOG(saved_logger, ::agent::LogLevel::ERROR,
+                              "restart heartbeat after IP switch failed: " + cpp_strerror(hb));
+                }
+            }
+            end_self_healing();
             return;
+        }
+    }
+
+    // 统一自愈入口：MON 断连与 init 失败共用同一条重建循环；已运行时幂等返回
+    void trigger_healing(bool from_init_failure)
+    {
+        {
+            std::lock_guard l(state_lock);
+            if (timeout_down_fired_) { return; }
+            // 自愈窗口内保持对外在线，使盘框侧维持集群模式直到超阈值停机
+            self_healing_ = true;
+            externally_initialized_ = true;
+        }
+        bool expected = false;
+        if (!healing_flag->compare_exchange_strong(expected, true)) {
+            AGENT_LOG(logger, ::agent::LogLevel::INFO,
+                      "self-healing already running, ignore duplicate trigger");
+            return;
+        }
+        {
+            std::lock_guard lk(heal_thread_mtx);
+            if (heal_thread.joinable()) { heal_thread.join(); }
+            heal_stop = false;
+            const auto flag = healing_flag;
+            heal_thread = std::thread([this, from_init_failure, flag] {
+                restart_for_ip_switch(from_init_failure);
+                flag->store(false);
+            });
+        }
+        AGENT_LOG(logger, ::agent::LogLevel::INFO,
+                  from_init_failure ? "start self-healing: init failed, retrying rebuild"
+                                    : "start self-healing: MON disconnect, switching DPU IP");
+    }
+
+    // 停止并回收自愈线程；自身调用时 detach，避免自 join
+    void stop_heal_thread()
+    {
+        const auto selfId = std::this_thread::get_id();
+        bool needJoin = false;
+        {
+            std::lock_guard lk(heal_thread_mtx);
+            heal_stop = true;
+            if (heal_thread.joinable()) {
+                if (heal_thread.get_id() == selfId) {
+                    heal_thread.detach();
+                } else {
+                    needJoin = true;
+                }
+            }
+        }
+        if (needJoin) { heal_thread.join(); }
+    }
+
+    void clear_healing_state()
+    {
+        {
+            std::lock_guard l(state_lock);
+            self_healing_ = false;
+        }
+        stop_heal_thread();
+    }
+
+    void stop_for_timeout_down()
+    {
+        AgentLogger* saved_logger = logger;
+        KVAgentTimeoutDownCb cb = nullptr;
+        AGENT_LOG(saved_logger, ::agent::LogLevel::WARNING,
+                  "timeout down: entering, stopping heartbeat and clearing cluster config");
+        {
+            std::unique_lock<std::mutex> rebuildGuard(rebuild_mutex, std::try_to_lock);
+            if (!rebuildGuard.owns_lock()) {
+                AGENT_LOG(saved_logger, ::agent::LogLevel::WARNING,
+                          "timeout down deferred: rebuild in progress, "
+                          "restart_for_ip_switch owns the stop decision");
+                return;
+            }
+            {
+                std::lock_guard l(state_lock);
+                self_healing_ = false;
+                timeout_down_fired_ = true;
+            }
+            shutdown();
+            {
+                std::lock_guard l(state_lock);
+                saved_config_ = KVAgentConfig{};
+                current_addrs_.clear();
+                cb = timeout_down_cb_;
+            }
+        }
+        AGENT_LOG(saved_logger, ::agent::LogLevel::WARNING,
+                  "timeout down: agent stopped heartbeat and cleared cluster config");
+        if (cb != nullptr) {
+            AGENT_LOG(saved_logger, ::agent::LogLevel::INFO,
+                      "timeout down: invoking panel cleanup callback, agent(" +
+                          std::to_string(reinterpret_cast<unsigned long long>(this)) + ")");
+            cb();
+        } else {
+            AGENT_LOG(saved_logger, ::agent::LogLevel::WARNING,
+                      "timeout down: no panel cleanup callback registered, "
+                      "skip notifying panel to clean cluster config, agent(" +
+                          std::to_string(reinterpret_cast<unsigned long long>(this)) + ")");
         }
     }
 
@@ -1524,6 +2043,7 @@ private:
 
         monc->send_mon_message(boot);
         state = AgentState::BOOT_SENT;
+        awaiting_first_boot_ = false;
         AGENT_LOG(logger, ::agent::LogLevel::INFO, "sent OSD boot message");
 
         if (current_retry_delay.count() == 0) {
@@ -1603,15 +2123,21 @@ private:
                     // ACTIVE + up=true -> 维持 ACTIVE, epoch 已更新
                 } else {
                     // ACTIVE + up=false -> DOWN
-                    state = AgentState::DOWN;
-                    // cancel 心跳定时器 (通过后续 send_boot->arm_boot_retry 覆盖)
-                    // 重置退避
-                    current_retry_delay = std::chrono::seconds{0};
-                    // 立即 send_boot (不等 boot_beacon_delay, KVService 已在运行)
-                    send_boot();
+                    demote_to_down();
                 }
                 break;
         }
+    }
+
+    void demote_to_down()
+    {
+        state = AgentState::DOWN;
+        awaiting_first_boot_ = false;
+        // cancel 心跳定时器 (通过后续 send_boot->arm_boot_retry 覆盖)
+        // 重置退避
+        current_retry_delay = std::chrono::seconds{0};
+        // 立即 send_boot (不等 boot_beacon_delay, KVService 已在运行)
+        send_boot();
     }
 
     void arm_heartbeat()
@@ -1647,22 +2173,26 @@ private:
         std::lock_guard l(state_lock);
         stopping = true;
         if (heartbeat_timer) { heartbeat_timer->cancel(); }
+        if (osdmap_check_timer) { osdmap_check_timer->cancel(); }
     }
 
     int fail_init(int r, const char* message)
     {
         AGENT_LOG(logger, ::agent::LogLevel::ERROR, std::string(message) + ": " + cpp_strerror(r));
         shutdown();
-        std::lock_guard l(state_lock);
-        starting = false;
+        {
+            std::lock_guard l(state_lock);
+            starting = false;
+        }
+        trigger_healing(true);
         return r;
     }
 
     void shutdown()
     {
         AGENT_LOG(logger, ::agent::LogLevel::INFO, "stopping OSD agent");
-        request_stop();
         std::lock_guard shutdown_guard(shutdown_lock);
+        request_stop();
 
         if (mon_watch_timer) { mon_watch_timer->cancel(); }
         if (dispatcher) { dispatcher->quiesce(); }
@@ -1682,18 +2212,24 @@ private:
 
         heartbeat_timer.reset();
         mon_watch_timer.reset();
+        osdmap_check_timer.reset();
         dispatcher.reset();
         messenger.reset();
-        monc.reset();
+
+        std::shared_ptr<MonClient> monc_to_destroy;
+        {
+            std::lock_guard l(state_lock);
+            monc_to_destroy = std::move(monc);
+            initialized = false;
+            heartbeat_running = false;
+            state = AgentState::DOWN;
+            awaiting_first_boot_ = false;
+            current_retry_delay = std::chrono::seconds{0};
+            osdmap_epoch = 0;
+        }
+        monc_to_destroy.reset();
         poolctx.reset();
         cct.reset();
-
-        std::lock_guard l(state_lock);
-        initialized = false;
-        heartbeat_running = false;
-        state = AgentState::DOWN;
-        current_retry_delay = std::chrono::seconds{0};
-        osdmap_epoch = 0;
         AGENT_LOG(logger, ::agent::LogLevel::INFO, "OSD agent stopped");
     }
 
@@ -1725,6 +2261,18 @@ private:
     int32_t mon_command_sync(std::vector<std::string> cmd, ceph::bufferlist* outbl,
                              std::string* outs)
     {
+        std::shared_ptr<MonClient> monc_snapshot;
+        {
+            std::lock_guard l(state_lock);
+            if (!stopping && initialized && monc != nullptr) { monc_snapshot = monc; }
+        }
+        if (monc_snapshot == nullptr) {
+            AGENT_LOG(logger, ::agent::LogLevel::ERROR,
+                      "mon_command_sync: agent not ready, stopping=" + std::to_string(stopping) +
+                          ", initialized=" + std::to_string(initialized));
+            return -ESHUTDOWN;
+        }
+
         ceph::bufferlist inbl;
         std::mutex mtx;
         std::condition_variable cv;
@@ -1732,12 +2280,31 @@ private:
         int result = 0;
         std::string result_outs;
 
-        monc->start_mon_command(std::move(cmd), std::move(inbl), outbl, &result_outs,
-                                new SyncContext(mtx, cv, done, result, result_outs, outs));
+        monc_snapshot->start_mon_command(std::move(cmd), std::move(inbl), outbl, &result_outs,
+                                         new SyncContext(mtx, cv, done, result, result_outs, outs));
 
         std::unique_lock<std::mutex> lock(mtx);
         cv.wait(lock, [&done] { return done; });
         return (result < 0) ? result : 0;
+    }
+
+    // KV Pool roots directly contain proxy OSDs, with no host or other nested buckets.
+    // ls-tree lists descendant OSDs, which in this layout are also direct children.
+    // Use it for membership checks only: an empty list does not rule out empty child buckets.
+    std::vector<int32_t> getOsdsInRoot(const std::string& rootName)
+    {
+        ceph::bufferlist outbl;
+        std::string outs;
+        int32_t ret = mon_command_sync(
+            {R"({"prefix": "osd ls-tree", "name":")" + rootName + R"(","format":"plain"})"}, &outbl,
+            &outs);
+        if (ret == -ENOENT) { return {}; }
+        if (ret < 0) {
+            AGENT_LOG(logger, ::agent::LogLevel::WARNING,
+                      "Failed to query osd ls-tree, skip already-in-root check: " + outs);
+            return {};
+        }
+        return getOsds(outbl.to_str());
     }
 
     int32_t moveOsd(std::string rootName, int32_t* osdIdList, uint32_t listSize)
@@ -1750,8 +2317,41 @@ private:
         ceph::bufferlist outbl;
         std::string outs;
 
+        std::vector<int32_t> osds_in_root = getOsdsInRoot(rootName);
+
         for (uint32_t i = 0; i < listSize; ++i) {
             int32_t osd_id = osdIdList[i];
+
+            bool already_in_root = false;
+            for (size_t j = 0; j < osds_in_root.size(); ++j) {
+                if (osds_in_root[j] == osd_id) {
+                    already_in_root = true;
+                    break;
+                }
+            }
+            if (already_in_root) {
+                AGENT_LOG(
+                    logger, ::agent::LogLevel::INFO,
+                    "osd." + std::to_string(osd_id) + " already in root " + rootName + ", skip");
+                continue;
+            }
+
+            outbl.clear();
+            outs.clear();
+            std::string osd_name = "osd." + std::to_string(osd_id);
+            int32_t rm_ret = mon_command_sync(
+                {std::string("{\"prefix\": \"osd crush remove\", \"name\": \"") + osd_name + "\"}"},
+                &outbl, &outs);
+            if (rm_ret < 0) {
+                AGENT_LOG(logger, ::agent::LogLevel::WARNING,
+                          "osd." + std::to_string(osd_id) + "remove failed: " + outs);
+            } else {
+                AGENT_LOG(logger, ::agent::LogLevel::INFO,
+                          "Remove osd." + std::to_string(osd_id) + " successfully: " + outs);
+            }
+
+            outbl.clear();
+            outs.clear();
 
             // 使用 osd crush add 添加 OSD 到 CRUSH map
             int32_t ret = mon_command_sync(
@@ -1774,30 +2374,39 @@ private:
             outbl.clear();
             outs.clear();
         }
-
+        int clear_ret = ClearRedundantCrushRoot();
+        if (clear_ret < 0) {
+            AGENT_LOG(logger, ::agent::LogLevel::WARNING,
+                      "Failed to clear redundant root, ret:" + std::to_string(clear_ret) +
+                          ", cleanup will be retried on next create");
+        } else {
+            AGENT_LOG(logger, ::agent::LogLevel::INFO, "Successfully clear redundant root.");
+        }
         return 0;
     }
 
-    // 将查询结果字符串转变为osd列表
-    std::vector<int32_t> getOsds(std::string osd_list_str)
+    // Plain MON output contains one OSD ID per line.
+    std::vector<int32_t> getOsds(std::string_view osd_list)
     {
         std::vector<int32_t> existing_osds;
-        size_t pos = 0;
-        while (pos < osd_list_str.length()) {
-            size_t newline_pos = osd_list_str.find('\n', pos);
-            if (newline_pos == std::string::npos) { newline_pos = osd_list_str.length(); }
-            std::string osd_id_str = osd_list_str.substr(pos, newline_pos - pos);
-            // 跳过空行和空白
-            if (!osd_id_str.empty() &&
-                osd_id_str.find_first_not_of(" \t\r\n") != std::string::npos) {
-                try {
-                    int32_t osd_id = std::stoi(osd_id_str);
-                    existing_osds.push_back(osd_id);
-                } catch (...) {
-                    // 忽略无效的 OSD ID
-                }
+        while (!osd_list.empty()) {
+            const auto newline = osd_list.find('\n');
+            auto line = osd_list.substr(0, newline);
+            osd_list.remove_prefix(newline == std::string_view::npos ? osd_list.size()
+                                                                     : newline + 1);
+
+            const auto start = line.find_first_not_of(" \t\r\v\f");
+            if (start == std::string_view::npos) { continue; }
+            line.remove_prefix(start);
+            // Match stoi's optional '+' and numeric prefix handling.
+            if (line.front() == '+') {
+                line.remove_prefix(1);
+                if (line.empty() || line.front() < '0' || line.front() > '9') { continue; }
             }
-            pos = newline_pos + 1;
+            int32_t osd_id;
+            if (std::from_chars(line.data(), line.data() + line.size(), osd_id).ec == std::errc{}) {
+                existing_osds.push_back(osd_id);
+            }
         }
         return existing_osds;
     }
@@ -1831,9 +2440,222 @@ private:
         return 0;
     }
 
+    // Return 0 with the rule name, a MON error, or -EIO for an invalid reply.
+    int32_t query_pool_crush_rule(const std::string& poolName, std::string* boundRule,
+                                  std::string* outs)
+    {
+        ceph::bufferlist outbl;
+        outs->clear();
+        int32_t ret = mon_command_sync({R"({"prefix":"osd pool get","pool":")" + poolName +
+                                        R"(","var":"crush_rule","format":"json"})"},
+                                       &outbl, outs);
+        if (ret < 0) { return ret; }
+
+        JSONParser response;
+        auto* rule = response.parse(outbl.c_str(), outbl.length()) ? response.find_obj("crush_rule")
+                                                                   : nullptr;
+        if (!rule || !rule->get_data_val().quoted) {
+            *outs = "invalid crush rule reply from monitor";
+            return -EIO;
+        }
+        *boundRule = rule->get_data();
+        return 0;
+    }
+
+    int32_t ClearRedundantCrushRoot()
+    {
+        ceph::bufferlist outbl;
+        std::string outs;
+
+        outbl.clear();
+        outs.clear();
+        int32_t ret = mon_command_sync({R"({"prefix": "osd crush dump"})"}, &outbl, &outs);
+        if (ret < 0) {
+            AGENT_LOG(logger, ::agent::LogLevel::ERROR, "Failed to query crush dump: " + outs);
+            return ret;
+        }
+        JSONParser crush_dump;
+        auto* buckets = crush_dump.parse(outbl.c_str(), outbl.length())
+                            ? crush_dump.find_obj("buckets")
+                            : nullptr;
+        if (!buckets || !buckets->is_array()) {
+            AGENT_LOG(logger, ::agent::LogLevel::ERROR, "Invalid CRUSH bucket dump");
+            return -EIO;
+        }
+
+        std::vector<std::string> empty_roots;
+        for (auto it = buckets->find_first(); !it.end(); ++it) {
+            auto* bucket = *it;
+            auto* type = bucket->find_obj("type_name");
+            auto* name = bucket->find_obj("name");
+            auto* items = bucket->find_obj("items");
+            if (!type || type->get_data() != "root" || !name || !name->get_data_val().quoted ||
+                name->get_data().empty() || name->get_data() == "default" || !items ||
+                !items->is_array() || !items->find_first().end()) {
+                continue;
+            }
+            empty_roots.push_back(name->get_data());
+            AGENT_LOG(logger, ::agent::LogLevel::INFO,
+                      "Crush root " + name->get_data() + " is empty, will be cleaned up");
+        }
+
+        if (empty_roots.empty()) {
+            AGENT_LOG(logger, ::agent::LogLevel::INFO,
+                      "No empty crush root found, nothing to clean");
+            return 0;
+        }
+
+        outbl.clear();
+        outs.clear();
+        ret = mon_command_sync({R"({"prefix": "osd crush rule dump"})"}, &outbl, &outs);
+        if (ret < 0) {
+            AGENT_LOG(logger, ::agent::LogLevel::ERROR, "Failed to query crush rule dump: " + outs);
+            return ret;
+        }
+        JSONParser rule_dump;
+        if (!rule_dump.parse(outbl.c_str(), outbl.length())) {
+            AGENT_LOG(logger, ::agent::LogLevel::ERROR, "Invalid CRUSH rule dump");
+            return -EIO;
+        }
+        auto* rules = rule_dump.is_array() ? &rule_dump : rule_dump.find_obj("rules");
+        if (!rules || !rules->is_array()) {
+            AGENT_LOG(logger, ::agent::LogLevel::ERROR, "Missing CRUSH rules in rule dump");
+            return -EIO;
+        }
+
+        outbl.clear();
+        outs.clear();
+        ret = mon_command_sync({R"({"prefix": "osd pool ls"})"}, &outbl, &outs);
+        if (ret < 0) {
+            AGENT_LOG(logger, ::agent::LogLevel::ERROR, "Failed to query pool list: " + outs);
+            return ret;
+        }
+        std::string pool_list_str = outbl.to_str();
+        std::vector<std::string> pool_names;
+        size_t ppos = 0;
+        while (ppos < pool_list_str.length()) {
+            size_t pnl = pool_list_str.find('\n', ppos);
+            if (pnl == std::string::npos) { pnl = pool_list_str.length(); }
+            std::string one = pool_list_str.substr(ppos, pnl - ppos);
+            size_t lead_pos = one.find_first_not_of(" \t\r\n");
+            if (lead_pos != std::string::npos) {
+                size_t tail_pos = one.find_last_not_of(" \t\r\n");
+                pool_names.push_back(one.substr(lead_pos, tail_pos - lead_pos + 1));
+            }
+            ppos = pnl + 1;
+        }
+
+        // 逐个清理空 root
+        for (size_t i = 0; i < empty_roots.size(); ++i) {
+            const std::string& root_name = empty_roots[i];
+            AGENT_LOG(logger, ::agent::LogLevel::INFO,
+                      "Cleaning up redundant crush root: " + root_name);
+
+            std::vector<std::string> bound_rules;
+            for (auto it = rules->find_first(); !it.end(); ++it) {
+                auto* rule = *it;
+                auto* rule_name = rule->find_obj("rule_name");
+                auto* steps = rule->find_obj("steps");
+                if (!rule_name || !rule_name->get_data_val().quoted || !steps ||
+                    !steps->is_array()) {
+                    continue;
+                }
+                for (auto step = steps->find_first(); !step.end(); ++step) {
+                    auto* item_name = (*step)->find_obj("item_name");
+                    if (item_name && item_name->get_data() == root_name) {
+                        bound_rules.push_back(rule_name->get_data());
+                        break;
+                    }
+                }
+            }
+
+            bool pool_delete_failed = false;
+            for (size_t r = 0; r < bound_rules.size(); ++r) {
+                const std::string& bound_rule = bound_rules[r];
+                for (size_t p = 0; p < pool_names.size(); ++p) {
+                    const std::string& pool_name = pool_names[p];
+                    std::string pool_rule;
+                    int32_t get_ret = query_pool_crush_rule(pool_name, &pool_rule, &outs);
+                    if (get_ret < 0) {
+                        AGENT_LOG(logger, ::agent::LogLevel::WARNING,
+                                  "Failed to get crush rule of pool " + pool_name + ": " + outs);
+                        continue;
+                    }
+                    if (pool_rule != bound_rule) { continue; }
+                    // 删除绑定的 ceph pool
+                    outbl.clear();
+                    outs.clear();
+                    int32_t del_ret = mon_command_sync(
+                        {std::string("{\"prefix\": \"osd pool delete\", \"pool\": \"") + pool_name +
+                         "\", \"pool2\": \"" + pool_name +
+                         "\", \"yes_i_really_really_mean_it\": true}"},
+                        &outbl, &outs);
+                    if (del_ret < 0) {
+                        AGENT_LOG(logger, ::agent::LogLevel::ERROR,
+                                  "Failed to delete pool " + pool_name + ": " + outs);
+                        pool_delete_failed = true;
+                    } else {
+                        AGENT_LOG(
+                            logger, ::agent::LogLevel::INFO,
+                            "Deleted ceph pool " + pool_name + " bound to rule " + bound_rule);
+                    }
+                }
+            }
+            if (pool_delete_failed) {
+                AGENT_LOG(logger, ::agent::LogLevel::WARNING,
+                          "Skip deleting crush root " + root_name +
+                              " because bound ceph pool cleanup failed");
+                continue;
+            }
+
+            bool rule_delete_failed = false;
+            for (size_t r = 0; r < bound_rules.size(); ++r) {
+                const std::string& bound_rule = bound_rules[r];
+                outbl.clear();
+                outs.clear();
+                ret = mon_command_sync(
+                    {std::string("{\"prefix\": \"osd crush rule rm\", \"name\": \"") + bound_rule +
+                     "\"}"},
+                    &outbl, &outs);
+                if (ret < 0) {
+                    AGENT_LOG(logger, ::agent::LogLevel::ERROR,
+                              "Failed to delete crush rule " + bound_rule + ": " + outs);
+                    rule_delete_failed = true;
+                    continue;
+                }
+                AGENT_LOG(logger, ::agent::LogLevel::INFO, "Deleted crush rule: " + bound_rule);
+            }
+            if (rule_delete_failed) {
+                AGENT_LOG(logger, ::agent::LogLevel::WARNING,
+                          "Skip deleting crush root " + root_name +
+                              " because bound crush rule cleanup failed");
+                continue;
+            }
+
+            // 删除 root bucket
+            outbl.clear();
+            outs.clear();
+            ret = mon_command_sync({std::string("{\"prefix\": \"osd crush remove\", \"name\": \"") +
+                                    root_name + "\"}"},
+                                   &outbl, &outs);
+            if (ret == -EBUSY) {
+                AGENT_LOG(logger, ::agent::LogLevel::WARNING,
+                          "Crush root " + root_name + " is still in use, skip cleanup: " + outs);
+                continue;
+            }
+            if (ret < 0) {
+                AGENT_LOG(logger, ::agent::LogLevel::ERROR,
+                          "Failed to delete crush root " + root_name + ": " + outs);
+                continue;
+            }
+            AGENT_LOG(logger, ::agent::LogLevel::INFO, "Deleted crush root: " + root_name);
+        }
+        return 0;
+    }
+
     boost::intrusive_ptr<CephContext> cct;
     std::unique_ptr<ceph::async::io_context_pool> poolctx;
-    std::unique_ptr<MonClient> monc;
+    std::shared_ptr<MonClient> monc;
     std::unique_ptr<Messenger> messenger;
     std::unique_ptr<KVOSDMapDispatcher> dispatcher;
     std::unique_ptr<boost::asio::steady_timer> heartbeat_timer;
@@ -1854,6 +2676,14 @@ private:
     // 恢复发心跳, 需外部显式 start_heartbeat() 恢复
     bool heartbeat_manually_stopped_ = false;
     AgentState state = AgentState::DOWN;
+    bool awaiting_first_boot_ = false;
+    bool self_healing_ = false;
+    // 被动停机已执行：让仍在自旋的重建线程退出，直接新的 init 成功
+    bool timeout_down_fired_ = false;
+    std::mutex heal_thread_mtx;
+    std::thread heal_thread;
+    bool heal_stop = false;
+    std::shared_ptr<std::atomic<bool>> healing_flag = std::make_shared<std::atomic<bool>>(false);
     std::chrono::seconds current_retry_delay{
         0};  // 0 = 哨兵值, send_boot 中初始化为 BOOT_RETRY_DELAY
     bool stopping = false;
@@ -1861,20 +2691,26 @@ private:
     bool messenger_started = false;
     bool monc_started = false;
     int heartbeat_interval = 1;
+    // 业务错误码：ceph pool 已存在但其绑定crush rule 与期望不一致
+    static constexpr int32_t ERR_POOL_RULE_MISMATCH = 1044;
     static constexpr int jitter_ms_range = 1000;  // 心跳随机抖动时间, 毫秒为单位
     std::mt19937 rng{std::random_device{}()};
     std::uniform_int_distribution<int> jitter_dist{-jitter_ms_range, jitter_ms_range};
     epoch_t osdmap_epoch = 0;
     std::chrono::seconds boot_beacon_delay{0};
     AgentLogger* logger = nullptr;
+    KVAgentTimeoutDownCb timeout_down_cb_ = nullptr;
 
     // ---- DPU IP 切换 feature 状态 ----
     KVAgentConfig saved_config_;                                 // init时保存的完整配置副本
     std::string current_addrs_;                                  // 当前 addrs 字符串 (可被 rotate)
     std::unique_ptr<boost::asio::steady_timer> mon_watch_timer;  // MON断链监控定时器
+    std::unique_ptr<boost::asio::steady_timer> osdmap_check_timer;
     bool mon_was_connected_ = false;                             // 上一次 monc->is_connected() 结果
-    bool ip_switch_pending_ = false;  // 是否刚完成 IP 切换 (重启后立即 boot)
-    bool reinitializing_ = false;     // 是否处于重新 init 流程 (保留 current_addrs_)
+    std::chrono::steady_clock::time_point mon_disconnect_since_{};
+    bool reinitializing_ = false;  // 是否处于重新 init 流程 (保留 current_addrs_)
+    bool ip_switch_abort_requested_ = false;
+    std::mutex rebuild_mutex;
 };
 
 }  // namespace

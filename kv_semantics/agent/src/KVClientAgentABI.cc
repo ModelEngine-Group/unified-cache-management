@@ -216,11 +216,11 @@ KV_CLIENT_AGENT_EXPORT int32_t kv_client_agent_stop(kv_client_agent_handle* hand
     if (handle == nullptr) { return KV_CLIENT_AGENT_INVALID_ARGUMENT; }
     std::lock_guard<std::mutex> lifecycleLock(handle->lifecycleMutex);
     if (!handle->initialized.load()) { return KV_CLIENT_AGENT_NOT_INITIALIZED; }
-    if (!handle->started.load()) { return KV_CLIENT_AGENT_OK; }
     handle->started.store(false);
     handle->stopped.store(true);
     try {
-        return FromAgentResult(handle->impl.stop_view_refresh());
+        handle->impl.shutdown();
+        return KV_CLIENT_AGENT_OK;
     } catch (...) {
         return KV_CLIENT_AGENT_INTERNAL_ERROR;
     }
@@ -301,7 +301,7 @@ KV_CLIENT_AGENT_EXPORT void kv_client_agent_destroy(kv_client_agent_handle* hand
     {
         std::lock_guard<std::mutex> lifecycleLock(handle->lifecycleMutex);
         try {
-            handle->impl.stop_view_refresh();
+            handle->impl.shutdown();
         } catch (...) {
             // Destruction must continue so the library can be unloaded safely.
         }

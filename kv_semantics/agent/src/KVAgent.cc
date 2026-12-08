@@ -113,6 +113,17 @@ extern "C" KV_AGENT_EXPORT int32_t kv_agent_is_initialized(kv_agent_handle* agen
     return agent->impl->is_initialized() ? 1 : 0;
 }
 
+extern "C" KV_AGENT_EXPORT int32_t kv_agent_is_online(kv_agent_handle* agent)
+{
+    if (!agent || !agent->impl) {
+        AGENT_LOG(nullptr, ::agent::LogLevel::ERROR,
+                  "invalid agent handle: " + std::to_string(INVALID_AGENT_HANDLE));
+        return INVALID_AGENT_HANDLE;
+    }
+
+    return agent->impl->kv_agent_is_online() ? 1 : 0;
+}
+
 extern "C" KV_AGENT_EXPORT int32_t kv_agent_start_heartbeat(kv_agent_handle* agent)
 {
     if (!agent || !agent->impl) {
@@ -186,10 +197,9 @@ extern "C" KV_AGENT_EXPORT int32_t kv_agent_create_ceph_pool_async(
         [cb](int32_t result, void* ud) { cb(result, ud); }, user_data);
 }
 
-extern "C" KV_AGENT_EXPORT int32_t kv_agent_delete_ceph_pool_async(kv_agent_handle* agent,
-                                                                   char* kvnsName, uint32_t nameLen,
-                                                                   kv_agent_async_cb cb,
-                                                                   void* user_data)
+extern "C" KV_AGENT_EXPORT int32_t kv_agent_delete_ceph_pool_async(
+    kv_agent_handle* agent, char* kvPoolName, uint32_t kvPoolLen, char* kvnsName, uint32_t kvnsLen,
+    kv_agent_async_cb cb, void* user_data)
 {
     if (!agent || !agent->impl || !cb) {
         AGENT_LOG(nullptr, ::agent::LogLevel::ERROR,
@@ -198,5 +208,61 @@ extern "C" KV_AGENT_EXPORT int32_t kv_agent_delete_ceph_pool_async(kv_agent_hand
     }
 
     return agent->impl->kv_agent_delete_ceph_pool_async(
-        kvnsName, nameLen, [cb](int32_t result, void* ud) { cb(result, ud); }, user_data);
+        kvPoolName, kvPoolLen, kvnsName, kvnsLen,
+        [cb](int32_t result, void* ud) { cb(result, ud); }, user_data);
+}
+
+extern "C" KV_AGENT_EXPORT int32_t kv_agent_osd_out_async(kv_agent_handle* agent,
+                                                          kv_agent_async_cb cb, void* user_data)
+{
+    if (!agent || !agent->impl || !cb) {
+        AGENT_LOG(nullptr, ::agent::LogLevel::ERROR,
+                  "invalid agent handle or callback: " + std::to_string(-EINVAL));
+        return -EINVAL;
+    }
+
+    return agent->impl->kv_agent_osd_out_async([cb](int32_t result, void* ud) { cb(result, ud); },
+                                               user_data);
+}
+
+extern "C" KV_AGENT_EXPORT int32_t kv_agent_osd_crush_rm_async(kv_agent_handle* agent,
+                                                               kv_agent_async_cb cb,
+                                                               void* user_data)
+{
+    if (!agent || !agent->impl || !cb) {
+        AGENT_LOG(nullptr, ::agent::LogLevel::ERROR,
+                  "invalid agent handle or callback: " + std::to_string(-EINVAL));
+        return -EINVAL;
+    }
+
+    return agent->impl->kv_agent_osd_crush_rm_async(
+        [cb](int32_t result, void* ud) { cb(result, ud); }, user_data);
+}
+
+extern "C" KV_AGENT_EXPORT int32_t
+kv_agent_is_crush_root_empty_async(kv_agent_handle* agent, char* kvPoolName, uint32_t nameLen,
+                                   bool* isEmpty, kv_agent_async_cb cb, void* user_data)
+{
+    if (!agent || !agent->impl || !cb) {
+        AGENT_LOG(nullptr, ::agent::LogLevel::ERROR,
+                  "invalid agent handle or callback: " + std::to_string(-EINVAL));
+        return -EINVAL;
+    }
+
+    return agent->impl->kv_agent_is_crush_root_empty_async(
+        kvPoolName, nameLen, isEmpty, [cb](int32_t result, void* ud) { cb(result, ud); },
+        user_data);
+}
+
+extern "C" KV_AGENT_EXPORT int32_t kv_agent_set_timeout_down_callback(kv_agent_handle* agent,
+                                                                      void (*callback)(void))
+{
+    if (!agent || !agent->impl) {
+        AGENT_LOG(nullptr, ::agent::LogLevel::ERROR,
+                  "invalid agent handle: " + std::to_string(-EINVAL));
+        return -EINVAL;
+    }
+
+    agent->impl->set_timeout_down_callback(callback);
+    return 0;
 }
