@@ -3,15 +3,11 @@ put batch ns=nids_test num=6 offset=0 length=131072 key_random_id=201
 sleep 1
 get batch ns=nids_test num=6 offset=0 length=131072 key_random_id=201
 /batch
-exist batch ns=nids_test num=2 key_random_id=201
-/batch
 sleep 1
 put batch ns=nids_test num=6 offset=2048 length=512 key_random_id=202
 /batch
 sleep 1
 get batch ns=nids_test num=6 offset=2048 length=512 key_random_id=202
-/batch
-exist batch ns=nids_test num=2 key_random_id=202
 /batch
 sleep 1
 put batch ns=nids_test num=6 offset=0 length=65536 key_random_id=203
@@ -19,17 +15,21 @@ put batch ns=nids_test num=6 offset=0 length=65536 key_random_id=203
 sleep 1
 get batch ns=nids_test num=6 offset=0 length=65536 key_random_id=203
 /batch
-exist batch ns=nids_test num=2 key_random_id=203
-/batch
 sleep 1
 put batch ns=nids_test num=6 offset=2048 length=4096 key_random_id=204
 /batch
 sleep 1
 get batch ns=nids_test num=6 offset=2048 length=4096 key_random_id=204
 /batch
+sleep 1
+exist batch ns=nids_test num=2 key_random_id=201
+/batch
+exist batch ns=nids_test num=2 key_random_id=202
+/batch
+exist batch ns=nids_test num=2 key_random_id=203
+/batch
 exist batch ns=nids_test num=2 key_random_id=204
 /batch
-sleep 1
 delete batch ns=nids_test num=6 key_random_id=201
 /batch
 delete batch ns=nids_test num=6 key_random_id=202
@@ -44,15 +44,11 @@ put batch ns=nids_test num=6 offset=2048 length=65536 key_random_id=205
 sleep 1
 get batch ns=nids_test num=6 offset=2048 length=65536 key_random_id=205
 /batch
-exist batch ns=nids_test num=2 key_random_id=205
-/batch
 sleep 1
 put batch ns=nids_test num=6 offset=0 length=4096 key_random_id=206
 /batch
 sleep 1
 get batch ns=nids_test num=6 offset=0 length=4096 key_random_id=206
-/batch
-exist batch ns=nids_test num=2 key_random_id=206
 /batch
 sleep 1
 put batch ns=nids_test num=6 offset=2048 length=131072 key_random_id=207
@@ -60,17 +56,21 @@ put batch ns=nids_test num=6 offset=2048 length=131072 key_random_id=207
 sleep 1
 get batch ns=nids_test num=6 offset=2048 length=131072 key_random_id=207
 /batch
-exist batch ns=nids_test num=2 key_random_id=207
-/batch
 sleep 1
 put batch ns=nids_test num=6 offset=0 length=512 key_random_id=208
 /batch
 sleep 1
 get batch ns=nids_test num=6 offset=0 length=512 key_random_id=208
 /batch
+sleep 1
+exist batch ns=nids_test num=2 key_random_id=205
+/batch
+exist batch ns=nids_test num=2 key_random_id=206
+/batch
+exist batch ns=nids_test num=2 key_random_id=207
+/batch
 exist batch ns=nids_test num=2 key_random_id=208
 /batch
-sleep 1
 delete batch ns=nids_test num=6 key_random_id=205
 /batch
 delete batch ns=nids_test num=6 key_random_id=206
@@ -85,15 +85,11 @@ put batch ns=nids_test num=6 offset=2048 length=4096 key_random_id=209
 sleep 1
 get batch ns=nids_test num=6 offset=2048 length=4096 key_random_id=209
 /batch
-exist batch ns=nids_test num=2 key_random_id=209
-/batch
 sleep 1
 put batch ns=nids_test num=6 offset=0 length=131072 key_random_id=210
 /batch
 sleep 1
 get batch ns=nids_test num=6 offset=0 length=131072 key_random_id=210
-/batch
-exist batch ns=nids_test num=2 key_random_id=210
 /batch
 sleep 1
 put batch ns=nids_test num=6 offset=2048 length=65536 key_random_id=211
@@ -101,17 +97,21 @@ put batch ns=nids_test num=6 offset=2048 length=65536 key_random_id=211
 sleep 1
 get batch ns=nids_test num=6 offset=2048 length=65536 key_random_id=211
 /batch
-exist batch ns=nids_test num=2 key_random_id=211
-/batch
 sleep 1
 put batch ns=nids_test num=6 offset=0 length=512 key_random_id=212
 /batch
 sleep 1
 get batch ns=nids_test num=6 offset=0 length=512 key_random_id=212
 /batch
+sleep 1
+exist batch ns=nids_test num=2 key_random_id=209
+/batch
+exist batch ns=nids_test num=2 key_random_id=210
+/batch
+exist batch ns=nids_test num=2 key_random_id=211
+/batch
 exist batch ns=nids_test num=2 key_random_id=212
 /batch
-sleep 1
 delete batch ns=nids_test num=6 key_random_id=209
 /batch
 delete batch ns=nids_test num=6 key_random_id=210
