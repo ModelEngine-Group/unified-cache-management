@@ -264,11 +264,6 @@ def build_fawa_metadata(connector, label, store_config):
             packages[package] = None
     parallel = config.parallel_config
     pipeline = str(store_config.get("store_pipeline", ""))
-    scalar_size = int(store_config.get("tensor_size", 0))
-    scalar_overrides_layout = scalar_size > 0 and (
-        list(store_config["tensor_size_list"])
-        != [scalar_size] * (int(store_config["shard_size"]) // scalar_size)
-    )
     return {
         "schema_version": 1,
         "connector": type(connector).__name__,
@@ -296,9 +291,6 @@ def build_fawa_metadata(connector, label, store_config):
             "label": label,
             "pipeline": pipeline,
             "storage_backends": store_config.get("storage_backends", []),
-            "raw_posix_supported": pipeline in ("Cache|Posix", "Posix")
-            and not scalar_overrides_layout,
-            "tensor_size_overrides_layout": scalar_overrides_layout,
             "layerwise": False,
             "shard_size_bytes": int(store_config.get("shard_size", 0)),
             "block_size_bytes": int(store_config.get("block_size", 0)),
@@ -344,11 +336,6 @@ def _common_metadata(connector, label, store_config, *, layerwise):
             packages[package] = None
     parallel = config.parallel_config
     pipeline = str(store_config.get("store_pipeline", ""))
-    scalar_size = int(store_config.get("tensor_size", 0))
-    tensor_size_list = [int(size) for size in store_config.get("tensor_size_list", [])]
-    scalar_overrides_layout = scalar_size > 0 and (
-        tensor_size_list != [scalar_size] * (int(store_config["shard_size"]) // scalar_size)
-    )
     return {
         "schema_version": 1,
         "connector": type(connector).__name__,
@@ -376,10 +363,6 @@ def _common_metadata(connector, label, store_config, *, layerwise):
             "label": label,
             "pipeline": pipeline,
             "storage_backends": store_config.get("storage_backends", []),
-            "raw_posix_supported": pipeline in ("Cache|Posix", "Posix")
-            and not scalar_overrides_layout
-            and bool(tensor_size_list),
-            "tensor_size_overrides_layout": scalar_overrides_layout,
             "layerwise": bool(layerwise),
             "shard_size_bytes": int(store_config.get("shard_size", 0)),
             "block_size_bytes": int(store_config.get("block_size", 0)),
@@ -497,9 +480,9 @@ def inspect_file(metadata, path):
     """Report NaN/Inf in typed regions and coverage of one immutable record."""
     if metadata["schema_version"] != 1:
         raise ValueError("Unsupported KV metadata schema")
-    if not metadata["store"]["raw_posix_supported"]:
+    if metadata["store"]["pipeline"] not in ("Cache|Posix", "Posix"):
         raise ValueError(
-            "This metadata does not describe an uncompressed raw Posix record"
+            "This metadata does not describe a Cache|Posix or Posix record"
         )
     path = Path(path)
     if path.name.endswith(".tmp"):
