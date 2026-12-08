@@ -34,6 +34,14 @@ parser.add_argument(
     help="80-bit block_key 的高 16 位（0-65535），模拟 tp_rank 编码场景；"
     "所有 block_id 会加上 key_high << 64，用于验证 80-bit key 读写查一致性",
 )
+parser.add_argument(
+    "--pattern",
+    type=str,
+    default="sequential",
+    choices=["sequential", "alternating", "incremental"],
+    help="数据模式；盘框不支持覆盖写，同一 nsid 下同一批 key 只能写一次，"
+    "因此每轮只能测一个模式，测其他模式需换新 nsid 再跑",
+)
 args = parser.parse_args()
 
 if not 0 <= args.key_high <= 0xFFFF:
@@ -46,7 +54,9 @@ NUM_TOKENS_PER_BLOCK = args.num_tokens_per_block
 ONE_LAYER_CACHE_SIZE = TOKEN_SIZE * NUM_TOKENS_PER_BLOCK
 TOTAL_SIZE = NUM_BLOCKS * ONE_LAYER_CACHE_SIZE
 NSID_G = args.nsid
-PATTERNS = ["sequential", "alternating", "incremental"]
+# 盘框不支持覆盖写：同一 nsid 下同一批 key 写入一次后即存在，再次 batchPut 会被拒绝。
+# 因此一轮运行只测 --pattern 指定的单个模式；要测其他模式必须换 nsid 重新运行。
+PATTERNS = [args.pattern]
 
 
 def generate_expected(block_idx, size, pattern_name):
@@ -194,14 +204,17 @@ def run_correctness_test():
             print(f"    is_exists 通过, 全部 {NUM_BLOCKS_ACTUAL} 个 block 存在")
 
             print(f"    步骤2b: is_exists 用错误 nsid 验证隔离性 (nsid=999)")
+            # sceneMode=1 下错误 nsid 没有连接（FindNsidConnInMap 失败），SDK 报错，
+            # nds_kv_exist 返回 -1（UINT64_MAX），wrapper 累加为 int32 后 Python 侧看到 -1；
+            # 报错本身就说明没有命中，等同于隔离性成立。预期返回 -1，而非 0。
             wrong_exists = pynds_kv.is_exists(block_ids, 999)
-            if wrong_exists != 0:
+            if wrong_exists != -1:
                 print(
-                    f"!!! is_exists 用错误 nsid 返回 {wrong_exists}, 预期 0, 隔离性检查失败"
+                    f"!!! is_exists 用错误 nsid 返回 {wrong_exists}, 预期 -1, 隔离性检查失败"
                 )
                 results[pattern_name] = False
                 continue
-            print(f"    隔离性通过, 错误 nsid 返回 0")
+            print(f"    隔离性通过, 错误 nsid 返回 -1")
 
             print(f"    步骤3: 清零缓冲区")
             buf[:] = 0

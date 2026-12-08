@@ -58,6 +58,7 @@ def validate_external_resolution(
     *,
     missing: set[str] | None = None,
     deferred: set[str] | None = None,
+    required: set[str] | None = None,
 ) -> None:
     missing = missing or set()
     deferred = deferred or set()
@@ -69,10 +70,15 @@ def validate_external_resolution(
             "missing Runtime libraries were not deferred by the Wheel audit: "
             + ", ".join(unexpected_missing)
         )
+    required = set(expected_external) if required is None else required
+    if not required or not required.issubset(expected_external):
+        raise RuntimeError(
+            "required Runtime libraries must be part of the audited closure"
+        )
     for soname in expected_external:
         paths = resolved.get(soname)
         if not paths:
-            if soname in missing and soname in deferred:
+            if soname not in required or (soname in missing and soname in deferred):
                 continue
             raise RuntimeError(
                 f"expected external Runtime library was not resolved: {soname}"
@@ -90,6 +96,7 @@ def validate_runtime(
     members: list[Path],
     *,
     deferred: set[str] | None = None,
+    required: set[str] | None = None,
 ) -> None:
     members = sorted(members)
     if not members:
@@ -127,6 +134,7 @@ def validate_runtime(
         owned_members,
         missing=missing,
         deferred=deferred,
+        required=required,
     )
 
     for member in members:
@@ -208,6 +216,11 @@ def main() -> int:
         not isinstance(value, str) or not value for value in expected
     ):
         raise RuntimeError("EXPECTED_EXTERNAL_LIBRARIES must be a JSON string list")
+    required = json.loads(required_environment("REQUIRED_RUNTIME_LIBRARIES"))
+    if not isinstance(required, list) or any(
+        not isinstance(name, str) for name in required
+    ):
+        raise RuntimeError("REQUIRED_RUNTIME_LIBRARIES must be a JSON string list")
     deferred = json.loads(os.environ.get("DEFERRED_EXTERNAL_LIBRARIES", "[]"))
     if not isinstance(deferred, list) or any(
         not isinstance(value, str) or not value for value in deferred
@@ -237,6 +250,7 @@ def main() -> int:
         sorted(expected),
         distribution_native_members(backend),
         deferred=set(deferred),
+        required=set(required),
     )
     validate_runtime_requirements(sorted(runtime_requirements))
     return 0

@@ -159,8 +159,8 @@ jobs:
     outputs:
       plan_artifact: ${{ steps.plan.outputs.plan_artifact }}
       wheel_matrix: ${{ steps.plan.outputs.wheel_matrix }}
-      fallback_runtime_matrix: ${{ steps.plan.outputs.fallback_runtime_matrix }}
-      has_suffix_fallback: ${{ steps.plan.outputs.has_suffix_fallback }}
+      ascend_runtime_matrix: ${{ steps.plan.outputs.ascend_runtime_matrix }}
+      has_ascend_runtimes: ${{ steps.plan.outputs.has_ascend_runtimes }}
     steps:
       - uses: actions/checkout@v4.2.2
         with:
@@ -192,17 +192,15 @@ jobs:
             --runtime-selection input/selection/runtime-selection.json \
             --builder-catalog out/plan/builder-catalog.json --route pr \
             --output out/plan/release-plan.json >/dev/null
-          PYTHONPATH=.github/release python -m ucm_release runtime fallback-matrix \
-            --plan out/plan/release-plan.json \
-            --output out/plan/fallback-runtime-matrix.json >/dev/null
+          ascend_matrix="$(jq -c '{include: [.runtime_validation_matrix.include[] | select(.platform_arg | startswith("ascend"))]}' out/plan/release-plan.json)"
           wheel_matrix="$(jq -ce '.wheel_matrix' out/plan/release-plan.json)"
           test "$(jq '.include | length' <<<"${wheel_matrix}")" -gt 0
           artifact="ucm-native-wheel-plan-run-${GITHUB_RUN_ID}"
           {
             echo "plan_artifact=${artifact}"
             echo "wheel_matrix=${wheel_matrix}"
-            echo "fallback_runtime_matrix=$(jq -c . out/plan/fallback-runtime-matrix.json)"
-            echo "has_suffix_fallback=$(jq -r '.include | length > 0' out/plan/fallback-runtime-matrix.json)"
+            echo "ascend_runtime_matrix=${ascend_matrix}"
+            echo "has_ascend_runtimes=$(jq -r '.include | length > 0' <<<"${ascend_matrix}")"
           } >>"${GITHUB_OUTPUT}"
       - uses: actions/upload-artifact@v4.6.2
         with:
@@ -229,19 +227,19 @@ jobs:
       source_ref: ${{ inputs.source_ref }}
       retention_days: ${{ inputs.retention_days }}
 
-  validate-fallback-runtimes:
-    name: Validate fallback Runtime · ${{ matrix.label }}
+  validate-ascend-runtimes:
+    name: Validate Ascend Runtime · ${{ matrix.label }}
     needs: [plan-wheels, build-wheels]
     if: >-
       ${{
         !cancelled() &&
         needs.plan-wheels.result == 'success' &&
         needs.build-wheels.result == 'success' &&
-        needs.plan-wheels.outputs.has_suffix_fallback == 'true'
+        needs.plan-wheels.outputs.has_ascend_runtimes == 'true'
       }}
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.plan-wheels.outputs.fallback_runtime_matrix) }}
+      matrix: ${{ fromJSON(needs.plan-wheels.outputs.ascend_runtime_matrix) }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     permissions:
@@ -265,21 +263,3 @@ jobs:
           PLATFORM_ARG: ${{ matrix.platform_arg }}
         run: |
           bash .github/release/install-validate-wheel-runtime.sh input/wheel
-      - name: Summarize CANN fallback validation
-        if: ${{ always() }}
-        env:
-          RUNTIME_IMAGE: ${{ matrix.runtime_image }}
-          RUNTIME_CANN_VERSION: ${{ matrix.runtime_cann_version }}
-          BUILDER_CANN_VERSION: ${{ matrix.builder_cann_version }}
-          VALIDATION_OUTCOME: ${{ steps.runtime-validation.outcome }}
-        run: |
-          # Backticks in these format strings are literal Markdown.
-          # shellcheck disable=SC2016
-          {
-            echo '### CANN Builder suffix fallback'
-            echo
-            printf -- '- Runtime: `%s`\n' "${RUNTIME_IMAGE}"
-            printf -- '- Runtime CANN requirement: `%s`\n' "${RUNTIME_CANN_VERSION}"
-            printf -- '- Selected Builder CANN: `%s` (suffix fallback)\n' "${BUILDER_CANN_VERSION}"
-            printf -- '- Installation and native loading: `%s`\n' "${VALIDATION_OUTCOME}"
-          } >>"${GITHUB_STEP_SUMMARY}"

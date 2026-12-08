@@ -66,7 +66,9 @@ def _one(paths: list[Path], context: str) -> Path:
     return paths[0]
 
 
-def _validate_wheel_result_contract(result: dict[str, Any], result_path: Path) -> None:
+def _validate_wheel_result_contract(
+    result: dict[str, Any], result_path: Path, host_libraries: set[str]
+) -> None:
     context = f"Wheel result {result_path}"
     if result.get("kind") != "ucm-wheel-result" or result.get("schema_version") != 5:
         raise ValueError(f"{context} must use ucm-wheel-result schema 5")
@@ -196,9 +198,7 @@ def _validate_wheel_result_contract(result: dict[str, Any], result_path: Path) -
     closure = wheel_audit.validate_external_library_closure(
         report_text,
         expected_patterns=excluded,
-        deferred_sonames=wheel_audit.deferred_policy_for_distribution(
-            str(result.get("distribution", ""))
-        ),
+        deferred_sonames=host_libraries,
     )
     if external_roots != closure["external_library_roots"]:
         raise ValueError(f"{context} external roots do not match auditwheel")
@@ -283,10 +283,12 @@ def build_release_state(
     wheel_files: dict[str, Path] = {}
     for result_path in sorted(wheels_root.rglob("wheel-result.json")):
         result = _mapping(_load_json(result_path), f"Wheel result {result_path}")
-        _validate_wheel_result_contract(result, result_path)
         task_id = str(result.get("task_id", ""))
         if task_id not in tasks or task_id in results:
             raise ValueError(f"Wheel result {task_id!r} is unknown or duplicated")
+        _validate_wheel_result_contract(
+            result, result_path, set(tasks[task_id]["host_libraries"])
+        )
         filename = str(result.get("filename", ""))
         wheel_path = result_path.parent / filename
         if not filename or not wheel_path.is_file():
@@ -295,6 +297,9 @@ def build_release_state(
             raise ValueError(f"Wheel result {task_id!r} digest does not match its file")
         task = tasks[task_id]
         expected = {
+            "required_runtime_libraries": wheel_audit.required_runtime_libraries(
+                task["backend"], result
+            ),
             "distribution": task["dist_name"],
             "version": task["wheel_version"],
             "python_abi": task["python_abi"],
@@ -772,10 +777,7 @@ def _product_title(runtime_repository: str) -> tuple[int, str]:
 
 
 def _capability_label(row: dict[str, Any]) -> str:
-    accelerators = sorted(row["accelerators"])
-    if len(accelerators) != 1:
-        raise ValueError("Wheel capability maps to conflicting accelerator runtimes")
-    accelerator = accelerators[0]
+    accelerator = row["accelerator_runtime"]
     name, separator, version = accelerator.partition("-")
     label = f"{name.upper()} {version}" if separator else accelerator
     backend = str(row["backend"])
@@ -784,7 +786,9 @@ def _capability_label(row: dict[str, Any]) -> str:
     return label
 
 
-def _published_python_installs(manifest: dict[str, Any]) -> dict[str, str]:
+def _published_python_installs(
+    manifest: dict[str, Any],
+) -> dict[str, dict[str, str]]:
     receipt = manifest.get("pypi")
     if not receipt or receipt.get("status") != "complete":
         return {}
@@ -822,10 +826,6 @@ def _published_python_installs(manifest: dict[str, Any]) -> dict[str, str]:
     index_url = urlparse(simple_index)
     if index_url.scheme != "https" or not index_url.netloc:
         raise ValueError("PyPI installation requires a valid simple index")
-    project_url = (
-        f"{index_url.scheme}://{index_url.netloc}/project/"
-        f"{quote(meta_project, safe='')}/{quote(version, safe='')}/"
-    )
     label = "PyPI" if target == "pypi" else "TestPyPI"
     index_option = ""
     if target == "testpypi":
@@ -835,13 +835,64 @@ def _published_python_installs(manifest: dict[str, Any]) -> dict[str, str]:
         index_option = (
             f" --index-url {simple_index} --extra-index-url {dependency_index}"
         )
-    return {
-        str(extra): (
-            f"[{label}]({project_url})<br>"
-            f'`pip install{index_option} "{meta_project}[{extra}]=={version}"`'
+    installs: dict[str, dict[str, str]] = {}
+    for extra, raw_requirement in sorted(extras.items()):
+        requirement = str(raw_requirement)
+        backend_project, separator, _pinned = requirement.rpartition("==")
+        if (
+            not separator
+            or not backend_project
+            or re.fullmatch(r"[A-Za-z0-9._-]+", backend_project) is None
+        ):
+            raise ValueError(f"release manifest PyPI extra {extra!r} is invalid")
+        # Each extra pins one backend (plugin) distribution; link its versioned
+        # files page so old Releases keep resolving to their own Wheel files.
+        plugin_url = (
+            f"{index_url.scheme}://{index_url.netloc}/project/"
+            f"{quote(backend_project, safe='')}/{quote(version, safe='')}/#files"
         )
-        for extra in extras
-    }
+        # The badge carries the extra==version coordinates; shields treats "-"
+        # as a segment separator, so escape literal dashes in the message.
+        badge_message = f"{extra}=={version}".replace("-", "--")
+        pypi_badge_url = (
+            f"https://img.shields.io/badge/{label}-{badge_message}"
+            "-blue?logo=python&logoColor=white"
+        )
+        installs[str(extra)] = {
+            "link": f"[![{label}]({pypi_badge_url})]({plugin_url})",
+            "install": f'`pip install{index_option} "{meta_project}[{extra}]=={version}"`',
+        }
+    return installs
+
+
+_DOWNLOAD_BADGES: dict[str, tuple[str, str]] = {
+    "amd64": ("x86_64", "blue"),
+    "arm64": ("aarch64", "green"),
+}
+
+
+def _wheel_download_badges(
+    row: dict[str, Any], *, asset_urls: dict[str, str], link_assets: bool
+) -> str:
+    """Render per-architecture Wheel download badges for one capability row."""
+    if not link_assets:
+        return ""
+    architectures = [
+        architecture
+        for architecture in _DOWNLOAD_BADGES
+        if architecture in row["wheels"]
+    ]
+    architectures.extend(sorted(set(row["wheels"]) - set(architectures)))
+    badges = []
+    for architecture in architectures:
+        wheel = row["wheels"][architecture]
+        label, color = _DOWNLOAD_BADGES.get(architecture, (architecture, "blue"))
+        badges.append(
+            f"[![download \\| {label}](https://img.shields.io/badge/download-{label}-{color}"
+            "?logo=github&logoColor=white)]"
+            f"({asset_urls[str(wheel['filename'])]})"
+        )
+    return " ".join(badges)
 
 
 def _render_product_tables(
@@ -868,7 +919,7 @@ def _render_product_tables(
     )
     for runtime_repository in product_order:
         product_families = families_by_product[runtime_repository]
-        rows: dict[tuple[str, str, str], dict[str, Any]] = {}
+        rows: dict[tuple[str, str, str, str], dict[str, Any]] = {}
         target_repositories: dict[str, set[str]] = {
             "ghcr": set(),
             "dockerhub": set(),
@@ -885,6 +936,7 @@ def _render_product_tables(
                     str(wheel["backend"]),
                     str(wheel["runtime_variant"]),
                     str(wheel["python_abi"]),
+                    str(family["runtime"]["accelerator_runtime"]),
                 )
                 for wheel in family_wheels
             }
@@ -898,13 +950,12 @@ def _render_product_tables(
                 {
                     "backend": key[0],
                     "python_abi": key[2],
-                    "accelerators": set(),
+                    "accelerator_runtime": key[3],
                     "families": [],
                     "wheels": {},
                 },
             )
             runtime = family["runtime"]
-            row["accelerators"].add(str(runtime["accelerator_runtime"]))
             row["families"].append(
                 {
                     "tag": str(runtime["tag"]),
@@ -1020,7 +1071,7 @@ def _render_product_tables(
                 "| --- | --- | --- | --- | --- |",
             ]
         )
-        for key in sorted(rows, key=lambda item: (item[1], item[2], item[0])):
+        for key in sorted(rows, key=lambda item: (item[1], item[2], item[3], item[0])):
             row = rows[key]
             available_arches = set(row["wheels"])
             upstream_runtime_tags = []
@@ -1047,31 +1098,37 @@ def _render_product_tables(
             if not packaged_runtime_tags:
                 packaged_runtime_tags.append("—")
             runtime_variant = key[1]
-            wheel_cell = python_installs.get(runtime_variant)
-            if python_installs and wheel_cell is None:
+            install = python_installs.get(runtime_variant)
+            if python_installs and install is None:
                 raise ValueError(
                     f"published Python packages have no extra for {runtime_variant!r}"
                 )
-            if wheel_cell is None:
-                wheel_links = []
-                wheel_architectures = [
-                    architecture
-                    for architecture in ("arm64", "amd64")
-                    if architecture in row["wheels"]
-                ]
-                wheel_architectures.extend(
-                    sorted(set(row["wheels"]) - set(wheel_architectures))
+            if install is None:
+                wheel_cell = _wheel_download_badges(
+                    row, asset_urls=asset_urls, link_assets=link_assets
                 )
-                for architecture in wheel_architectures:
-                    wheel = row["wheels"][architecture]
-                    filename = str(wheel["filename"])
-                    label = _architecture_label(architecture)
-                    wheel_links.append(
-                        f"[{label}]({asset_urls[filename]})"
-                        if link_assets
-                        else f"`{label}`"
+                if not wheel_cell:
+                    wheel_architectures = [
+                        architecture
+                        for architecture in ("arm64", "amd64")
+                        if architecture in row["wheels"]
+                    ]
+                    wheel_architectures.extend(
+                        sorted(set(row["wheels"]) - set(wheel_architectures))
                     )
-                wheel_cell = "<br>".join(wheel_links)
+                    wheel_cell = "<br>".join(
+                        f"`{_architecture_label(architecture)}`"
+                        for architecture in wheel_architectures
+                    )
+            else:
+                badges = _wheel_download_badges(
+                    row, asset_urls=asset_urls, link_assets=link_assets
+                )
+                wheel_cell = (
+                    install["link"]
+                    + (f" {badges}" if badges else "")
+                    + f"<br>{install['install']}"
+                )
             rendered.append(
                 "| "
                 + " | ".join(
