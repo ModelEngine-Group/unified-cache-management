@@ -4,6 +4,8 @@
 
 实现基于主线 `develop` 的 FAWA connector。服务端需要加载本分支的 UCM Python 代码。
 
+三类 Connector 的 Cache|Posix 文件/shard 布局、padding 和 dtype 见 [layouts/README.md](layouts/README.md)。
+
 ## 随服务启动导出
 
 在启动服务的环境中设置输出目录，然后执行原有启动命令。
