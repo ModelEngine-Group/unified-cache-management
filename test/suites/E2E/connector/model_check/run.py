@@ -14,9 +14,21 @@ import os
 import re
 import sys
 from contextlib import ExitStack
+from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Any
 from uuid import uuid4
+
+
+@dataclass
+class _WorkerKVRuntime:
+    """Engine-native worker KV connector wrapper and Mamba pre-copy state."""
+
+    worker: Any
+    runner_kv: Any
+    copy_mamba_after_load: bool
+    pending_mamba_copy: list[Any]
 
 
 class _ExpectedRejectNotTriggeredError(AssertionError):
@@ -323,75 +335,138 @@ def parse_args(argv: list[str] | None = None):
     return args
 
 
+def _build_worker_kv_runtime(
+    engine,
+    worker_config,
+    views: dict,
+    *,
+    connector_version: str,
+    kv_device,
+    buffers,
+    cleanup: ExitStack,
+) -> _WorkerKVRuntime:
+    """Create the worker connector and wrap it with MRV2's real KVConnector."""
+    from verifier import apply_mamba_align_precopy
+    from vllm.distributed.kv_transfer import kv_transfer_state
+    from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+    from vllm.v1.worker.gpu.kv_connector import get_kv_connector
+
+    worker = KVConnectorFactory.create_connector(
+        engine, KVConnectorRole.WORKER, worker_config
+    )
+    previous_agent = kv_transfer_state._KV_CONNECTOR_AGENT
+    kv_transfer_state._KV_CONNECTOR_AGENT = worker
+
+    def _cleanup_worker() -> None:
+        try:
+            getattr(worker, "shutdown", lambda: None)()
+        finally:
+            kv_transfer_state._KV_CONNECTOR_AGENT = previous_agent
+
+    cleanup.callback(_cleanup_worker)
+
+    if connector_version == "v2" and kv_device.type == "cpu":
+        _find_ucm_connector(worker).connector_worker._device = None
+
+    runner_kv = get_kv_connector(engine, views)
+    _register_connector_staging_buffers(buffers, worker)
+
+    pending_mamba_copy: list[Any] = []
+    copy_mamba_after_load = False
+    if engine.device_config.device_type == "npu":
+        from vllm_ascend.worker.v2.kv_connector import (
+            MambaCopyKVConnector,
+            needs_mamba_state_copy_after_load,
+        )
+
+        if needs_mamba_state_copy_after_load(worker):
+            copy_mamba_after_load = True
+
+            def _copy_mamba_state() -> None:
+                if not pending_mamba_copy:
+                    return
+                requests = pending_mamba_copy.pop()
+                apply_mamba_align_precopy(
+                    worker_config,
+                    views,
+                    requests,
+                    device_type=engine.device_config.device_type,
+                )
+
+            runner_kv = MambaCopyKVConnector(runner_kv, _copy_mamba_state)
+
+    return _WorkerKVRuntime(
+        worker=worker,
+        runner_kv=runner_kv,
+        copy_mamba_after_load=copy_mamba_after_load,
+        pending_mamba_copy=pending_mamba_copy,
+    )
+
+
 def _execute_worker_step(
     engine,
     worker_config,
-    worker,
-    metadata,
-    total_tokens: int,
+    worker_runtime: _WorkerKVRuntime,
+    scheduler_output,
     views: dict,
-    finished_req_ids: set[str],
     *,
     native_v1: bool,
-    sync_loads: bool,
     prefill=None,
     scheduled_requests=(),
+    on_forward_layers_done=None,
 ):
-    """Drive connector callbacks around the simulated layer forward."""
+    """Drive real MRV2 ActiveKVConnector callbacks around simulated layers."""
     from verifier import apply_mamba_align_precopy
-    from vllm.forward_context import get_forward_context, set_forward_context
-    from vllm.v1.outputs import KVConnectorOutput
+    from vllm.distributed.kv_transfer import get_kv_transfer_group
+    from vllm.forward_context import set_forward_context
 
-    if metadata is not None and native_v1:
-        worker.handle_preemptions(metadata)
+    runner_kv = worker_runtime.runner_kv
+    total_tokens = int(scheduler_output.total_num_scheduled_tokens)
+    finished_req_ids = set(scheduler_output.finished_req_ids or ())
 
-    # Mirror MRV2 execute_model: run Mamba align pre-copy before pre_forward /
-    # sync start_load_kv so async-loaded checkpoints migrate into running slots
+    if total_tokens == 0:
+        if on_forward_layers_done is not None:
+            raise AssertionError(
+                "Unexpected forward load verification on a zero-token no_forward step"
+            )
+        runner_out = runner_kv.no_forward(scheduler_output)
+        return runner_out.kv_connector_output
+
+    # Mirror MRV2 execute_model: connectors that opt into
+    # requires_mamba_state_copy_after_load run Mamba copy inside
+    # MambaCopyKVConnector.pre_forward right after sync start_load_kv;
+    # otherwise run it before pre_forward so async-loaded checkpoints migrate
     # on the promotion step without masking missing sync loads.
-    if total_tokens and scheduled_requests:
-        apply_mamba_align_precopy(
-            worker_config,
-            views,
-            scheduled_requests,
-            device_type=engine.device_config.device_type,
-        )
+    if scheduled_requests:
+        if worker_runtime.copy_mamba_after_load:
+            worker_runtime.pending_mamba_copy.clear()
+            worker_runtime.pending_mamba_copy.append(scheduled_requests)
+        else:
+            apply_mamba_align_precopy(
+                worker_config,
+                views,
+                scheduled_requests,
+                device_type=engine.device_config.device_type,
+            )
 
-    if metadata is not None:
-        worker.bind_connector_metadata(metadata)
-        with set_forward_context(None, engine, num_tokens=total_tokens):
-            if not native_v1 or sync_loads:
-                worker.start_load_kv(get_forward_context())
-            if total_tokens or not native_v1:
-                for layer_names in _forward_layers(views, native_v1, worker_config):
-                    for layer_name in layer_names:
-                        worker.wait_for_layer_load(layer_name)
-                        if prefill is not None:
-                            prefill.write_layer(layer_name, scheduled_requests)
-                    for layer_name in layer_names:
-                        worker.save_kv_layer(layer_name, views[layer_name], None)
-            if native_v1:
-                worker.finish_forward()
-                if not sync_loads:
-                    worker.start_load_kv(get_forward_context())
-            worker.wait_for_save()
-    elif prefill is not None:
-        for layer_name in views:
-            prefill.write_layer(layer_name, scheduled_requests)
+    with set_forward_context(None, engine, num_tokens=total_tokens):
+        runner_kv.pre_forward(scheduler_output)
+        layer_connector = get_kv_transfer_group()
+        for layer_names in _forward_layers(views, native_v1, worker_config):
+            for layer_name in layer_names:
+                layer_connector.wait_for_layer_load(layer_name)
+                if prefill is not None:
+                    prefill.write_layer(layer_name, scheduled_requests)
+            for layer_name in layer_names:
+                layer_connector.save_kv_layer(layer_name, views[layer_name], None)
+        # Verify loaded prefix KV before post_forward() can launch deferred
+        # async loads, so a missing has_sync_kv_loads flag cannot be masked.
+        if on_forward_layers_done is not None:
+            on_forward_layers_done()
 
-    transfers = worker.get_transfer_results(set(finished_req_ids))
-    worker_meta = worker.build_connector_worker_meta()
-    invalid_blocks = set(worker.get_block_ids_with_load_errors() or ())
-    failed_recving = set(getattr(transfers, "failed_recving", ()) or ())
-    if metadata is not None:
-        worker.clear_connector_metadata()
-
-    return KVConnectorOutput(
-        finished_sending=set(transfers.finished_sending or ()) or None,
-        finished_recving=set(transfers.finished_recving or ()) or None,
-        failed_recving=failed_recving,
-        invalid_block_ids=invalid_blocks,
-        kv_connector_worker_meta=worker_meta,
-    )
+    runner_kv.finish_forward()
+    return runner_kv.post_forward(finished_req_ids)
 
 
 def _draft_layer_names(worker_config) -> set[str]:
@@ -435,7 +510,7 @@ def _step_all_ranks(
     worker_config,
     scheduler,
     aggregator,
-    worker,
+    worker_runtime: _WorkerKVRuntime,
     views,
     *,
     is_root: bool,
@@ -444,6 +519,8 @@ def _step_all_ranks(
     dcp_dump_ranks=None,
     protected_blocks=(),
     protected_label: str = "pending Dump source",
+    resolve_forward_check=None,
+    on_forward_check=None,
 ):
     """Execute one synchronized Scheduler -> Workers -> KVOutputAggregator step."""
     from parallel import broadcast, gather
@@ -511,29 +588,28 @@ def _step_all_ranks(
                     boundaries.get(request_id, ()),
                 )
             )
-        step_payload = (
-            output.kv_connector_metadata,
-            int(output.total_num_scheduled_tokens),
-            set(output.finished_req_ids or ()),
-            bool(getattr(output, "has_sync_kv_loads", False)),
-            scheduled_requests,
+        forward_check_args = (
+            resolve_forward_check(output)
+            if resolve_forward_check is not None
+            else None
         )
-    metadata, total_tokens, finished_req_ids, sync_loads, scheduled_requests = (
-        broadcast(step_payload)
-    )
+        step_payload = (output, scheduled_requests, forward_check_args)
+    scheduler_output, scheduled_requests, forward_check_args = broadcast(step_payload)
+
+    on_forward_layers_done = None
+    if forward_check_args is not None and on_forward_check is not None:
+        on_forward_layers_done = lambda: on_forward_check(*forward_check_args)
 
     local_kv_out = _execute_worker_step(
         engine,
         worker_config,
-        worker,
-        metadata,
-        total_tokens,
+        worker_runtime,
+        scheduler_output,
         views,
-        finished_req_ids,
         native_v1=native_v1,
-        sync_loads=sync_loads,
         prefill=prefill,
         scheduled_requests=scheduled_requests,
+        on_forward_layers_done=on_forward_layers_done,
     )
     all_kv_outs = gather(local_kv_out)
 
@@ -554,7 +630,7 @@ def _drain_scheduler(
     worker_config,
     scheduler,
     aggregator,
-    worker,
+    worker_runtime: _WorkerKVRuntime,
     views,
     *,
     is_root: bool,
@@ -573,7 +649,7 @@ def _drain_scheduler(
             worker_config,
             scheduler,
             aggregator,
-            worker,
+            worker_runtime,
             views,
             is_root=is_root,
             native_v1=native_v1,
@@ -604,7 +680,7 @@ def _run_request_to_prefill_end(
     worker_config,
     scheduler,
     aggregator,
-    worker,
+    worker_runtime: _WorkerKVRuntime,
     views,
     req,
     *,
@@ -640,20 +716,46 @@ def _run_request_to_prefill_end(
     cold_state_blocks = {}
     step_ends: list[int] = []
 
+    def _resolve_load_check(_output):
+        nonlocal first_step, local_hit, external_hit, load_checked
+        if first_step and getattr(req, "prefill_stats", None) is not None:
+            local_hit = int(req.prefill_stats.num_local_cached_tokens)
+            external_hit = int(req.prefill_stats.num_external_cached_tokens)
+            first_step = False
+        # Fire load verification right after layer wait_for_layer_load hooks on
+        # the first forward step that consumes the external prefix (not still
+        # WAITING_FOR_REMOTE_KVS), before post_forward() and before later
+        # prefill steps can move running Mamba/state slots.
+        step_computed = int(req.num_computed_tokens)
+        if (
+            on_load_step_complete is not None
+            and not load_checked
+            and external_hit > 0
+            and req.status != RequestStatus.WAITING_FOR_REMOTE_KVS
+            and step_computed > external_hit
+        ):
+            load_tables = scheduler.kv_cache_manager.get_block_ids(req.request_id)
+            load_checked = True
+            return (load_tables, local_hit, external_hit, step_computed)
+        return None
+
     for _ in range(max(64, target_tokens // 16 + 16) + extra_step_budget):
         output, boundaries = _step_all_ranks(
             engine,
             worker_config,
             scheduler,
             aggregator,
-            worker,
+            worker_runtime,
             views,
             is_root=is_root,
             native_v1=native_v1,
             prefill=prefill,
             dcp_dump_ranks=dcp_dump_ranks,
+            resolve_forward_check=(
+                _resolve_load_check if on_load_step_complete is not None else None
+            ),
+            on_forward_check=on_load_step_complete,
         )
-        load_event = None
         cold_event = None
         done = False
         if is_root:
@@ -678,25 +780,9 @@ def _run_request_to_prefill_end(
                         scheduler.kv_cache_manager.get_block_ids(req.request_id),
                         cold_state_blocks,
                     )
-            # Fire load-complete callback once external load has finished (not
-            # still WAITING_FOR_REMOTE_KVS) and before subsequent prefill steps
-            # can move running Mamba/state slots.
-            if (
-                on_load_step_complete is not None
-                and not load_checked
-                and external_hit > 0
-                and req.status != RequestStatus.WAITING_FOR_REMOTE_KVS
-                and last_computed > external_hit
-            ):
-                load_tables = scheduler.kv_cache_manager.get_block_ids(req.request_id)
-                load_event = (load_tables, local_hit, external_hit, last_computed)
-                load_checked = True
             if last_computed >= target_tokens:
                 final_tables = scheduler.kv_cache_manager.get_block_ids(req.request_id)
                 done = True
-        load_event = broadcast(load_event)
-        if load_event is not None and on_load_step_complete is not None:
-            on_load_step_complete(*load_event)
         if capture_at is not None and not cold_captured:
             cold_event = broadcast(cold_event)
             if cold_event is not None:
@@ -886,9 +972,7 @@ def run(args, cleanup, scratch_dir: str, kv_device):
     )
     drain_steps = max(32, args.dump_delay_polls + args.load_delay_polls + 16)
 
-    from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
     from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
-    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
     from vllm.v1.request import RequestStatus
     from vllm.v1.structured_output import StructuredOutputManager
 
@@ -900,14 +984,16 @@ def run(args, cleanup, scratch_dir: str, kv_device):
     ):
         scheduler = None
         aggregator = None
-        worker = KVConnectorFactory.create_connector(
-            engine, KVConnectorRole.WORKER, worker_config
+        worker_runtime = _build_worker_kv_runtime(
+            engine,
+            worker_config,
+            views,
+            connector_version=args.connector,
+            kv_device=kv_device,
+            buffers=buffers,
+            cleanup=cleanup,
         )
-        cleanup.callback(lambda: getattr(worker, "shutdown", lambda: None)())
-        if args.connector == "v2" and kv_device.type == "cpu":
-            _find_ucm_connector(worker).connector_worker._device = None
-        worker.register_kv_caches(views)
-        _register_connector_staging_buffers(buffers, worker)
+        worker = worker_runtime.worker
 
         handshakes = collect_handshakes(worker, coords, args, engine)
         if is_root:
@@ -1071,7 +1157,7 @@ def run(args, cleanup, scratch_dir: str, kv_device):
             worker_config,
             scheduler,
             aggregator,
-            worker,
+            worker_runtime,
             views,
             req_a,
             is_root=is_root,
@@ -1147,7 +1233,7 @@ def run(args, cleanup, scratch_dir: str, kv_device):
                 worker_config,
                 scheduler,
                 aggregator,
-                worker,
+                worker_runtime,
                 views,
                 is_root=is_root,
                 native_v1=True,
@@ -1169,7 +1255,7 @@ def run(args, cleanup, scratch_dir: str, kv_device):
             worker_config,
             scheduler,
             aggregator,
-            worker,
+            worker_runtime,
             views,
             is_root=is_root,
             native_v1=native_v1,
@@ -1213,7 +1299,7 @@ def run(args, cleanup, scratch_dir: str, kv_device):
             worker_config,
             scheduler,
             aggregator,
-            worker,
+            worker_runtime,
             views,
             req_neg,
             is_root=is_root,
@@ -1232,7 +1318,7 @@ def run(args, cleanup, scratch_dir: str, kv_device):
             worker_config,
             scheduler,
             aggregator,
-            worker,
+            worker_runtime,
             views,
             is_root=is_root,
             native_v1=native_v1,
@@ -1318,7 +1404,7 @@ def run(args, cleanup, scratch_dir: str, kv_device):
                 worker_config,
                 scheduler,
                 aggregator,
-                worker,
+                worker_runtime,
                 views,
                 is_root=is_root,
                 native_v1=native_v1,
@@ -1378,7 +1464,7 @@ def run(args, cleanup, scratch_dir: str, kv_device):
                 worker_config,
                 scheduler,
                 aggregator,
-                worker,
+                worker_runtime,
                 views,
                 is_root=is_root,
                 native_v1=True,
@@ -1404,7 +1490,7 @@ def run(args, cleanup, scratch_dir: str, kv_device):
             worker_config,
             scheduler,
             aggregator,
-            worker,
+            worker_runtime,
             views,
             req_hot,
             is_root=is_root,
@@ -1440,7 +1526,7 @@ def run(args, cleanup, scratch_dir: str, kv_device):
             worker_config,
             scheduler,
             aggregator,
-            worker,
+            worker_runtime,
             views,
             is_root=is_root,
             native_v1=native_v1,
