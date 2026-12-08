@@ -101,7 +101,7 @@ python "$UCM_REPO/ucm/integration/vllm/kv_cache_metadata.py" \
 
 检查端只使用 Python 标准库，逐块读取文件。应选择 Dump 已完成、内容稳定的正式文件。单独传入 `.tmp` 文件会返回错误。
 
-当前支持对 `Cache|Posix`、`YuanRong|Posix` 的未压缩原始记录进行离线检查。如果旧配置中的标量 `tensor_size` 覆盖了真实分段尺寸，元数据会标记 `tensor_size_overrides_layout`，检查工具返回错误。
+当前只支持对 `Cache|Posix` 和纯 `Posix` 的未压缩原始记录进行离线检查。如果旧配置中的标量 `tensor_size` 覆盖了真实分段尺寸，元数据会标记 `tensor_size_overrides_layout`，检查工具返回错误。
 
 ## 结果解读
 
