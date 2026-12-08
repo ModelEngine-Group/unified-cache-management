@@ -23,95 +23,102 @@
  * */
 #pragma once
 
+#include <memory>
+#include "cache_config.h"
+#include "cache_region.h"
+#include "cache_scheduler.h"
+#include "cache_worker.h"
+#include "offloadable.h"
 #include "prefetchable.h"
 #include "store.h"
 
 namespace UC::Store {
 
-class CacheStore : public Store, public Prefetchable {
+/**
+ * @brief Shared-memory cache store: the two-plane Store assembled over a
+ *        cross-process CacheRegion and the CacheBuffer it carries.
+ *
+ * The shell routes by the llm_role of this process:
+ *   - worker processes race for the domain name. The winning worker
+ *     allocates the regions, initializes the pool, and serves the peers;
+ *     every losing worker falls back to the attach path of its own call.
+ *   - the scheduler process joins the domain directly. It adopts the
+ *     replacement policy, so eviction belongs to the scheduler alone.
+ * The instance holds exactly one core -- the one its role selects -- and
+ * every plane method forwards to it directly: calling a plane the role
+ * does not carry is a caller discipline violation. The data plane --
+ * dump and load alike -- forwards to the worker core.
+ */
+class CacheStore : public Store, public Prefetchable, public Offloadable {
 public:
-    Status Setup(const Dictionary& /*config*/) override
-    {
-        return Status::Unsupported("CacheStore::Setup is not implemented");
-    }
+    /**
+     * @brief Assembles the domain this process joins.
+     *
+     * @param config The domain configuration; see CacheConfig for the
+     *               key set.
+     * @return Status of the assembly.
+     * @note Derives the region shapes from the configured blocks
+     *       (CacheBuffer::RequiredMetaSize/RequiredDataSize) and joins
+     *       the domain as one of nWorker + 1 sharers: the workers and
+     *       this scheduler.
+     * @note Rejects a block count with no pool layout outright.
+     * @note Resolves the replacement policy before the domain is
+     *       grabbed: a configuration error holds no name and makes no
+     *       peer wait.
+     * @note A failed Setup leaves the instance as it was and may be
+     *       retried; a successful Setup is never repeated.
+     */
+    Status Setup(const Dict& config) override;
 
-    Expected<std::vector<std::uint8_t>> Lookup(const std::vector<BlockId>& /*blockIds*/) override
-    {
-        return Status::Unsupported("CacheStore::Lookup is not implemented");
-    }
+    std::pair<std::vector<std::uint8_t>, bool> Lookup(
+        const std::vector<BlockId>& blockIds) override;
 
-    using Store::LookupOnPrefix;
+    std::pair<std::int64_t, bool> LookupOnPrefix(const std::vector<BlockId>& blockIds) override;
 
-    using Store::LookupOnReverse;
+    std::pair<std::int64_t, bool> LookupOnReverse(const std::vector<BlockId>& blockIds) override;
 
-    void Touch(const std::vector<BlockId>& /*blockIds*/, const RequestContext& /*context*/) override
-    {
-    }
+    void Touch(const std::vector<BlockId>& blockIds) override;
 
-    Status Load(std::size_t /*jobId*/, JobDescriptor /*job*/, AddressedToken /*token*/) override
-    {
-        return Status::Unsupported("CacheStore::Load is not implemented");
-    }
+    Status PrepareLoad(const std::vector<BlockId>& blockIds) override;
 
-    Status Dump(std::size_t /*jobId*/, JobDescriptor /*job*/, AddressedToken /*token*/) override
-    {
-        return Status::Unsupported("CacheStore::Dump is not implemented");
-    }
+    void FinishLoad(const std::vector<BlockId>& blockIds, bool success) override;
 
-    std::vector<std::pair<std::size_t, bool>> GetFinished() override { return {}; }
+    Status PrepareDump(const std::vector<BlockId>& blockIds) override;
 
-    std::vector<std::pair<std::size_t, bool>> Wait(
-        const std::vector<std::size_t>& /*jobIds*/) override
-    {
-        return {};
-    }
+    void FinishDump(const std::vector<BlockId>& blockIds, bool success) override;
 
-    Prefetchable* AsPrefetchable() override { return this; }
+    Status Load(std::size_t jobId, JobDescriptor job) override;
 
-    /*== Addressing & admission ==*/
+    Status Dump(std::size_t jobId, JobDescriptor job) override;
 
-    Expected<AddressedToken> Pin(const std::vector<BlockId>& /*blockIds*/) override
-    {
-        return Status::Unsupported("CacheStore::Pin is not implemented");
-    }
+    std::vector<std::pair<std::size_t, bool>> GetFinished() override;
 
-    void Unpin(const std::vector<BlockId>& /*blockIds*/) override {}
+    Status Wait(std::size_t jobId) override;
 
-    Expected<AddressedToken> Alloc(const std::vector<BlockId>& /*blockIds*/,
-                                   const RequestContext& /*context*/) override
-    {
-        return Status::Unsupported("CacheStore::Alloc is not implemented");
-    }
+    Expected<std::vector<BlockId>> PreparePrefetch(const std::vector<BlockId>& blockIds) override;
 
-    void Commit(const std::vector<BlockId>& /*blockIds*/, bool /*success*/) override {}
+    void FinishPrefetch(const std::vector<BlockId>& blockIds, bool success) override;
 
-    /*== Prefetchable extension ==*/
+    Status Prefetch(std::size_t jobId, std::vector<BlockId> blockIds) override;
 
-    Expected<std::optional<std::vector<std::uint8_t>>> Lookup(
-        const RequestId& /*requestId*/, const std::vector<BlockId>& /*blockIds*/) override
-    {
-        return Status::Unsupported("CacheStore::Lookup is not implemented");
-    }
+    Prefetchable* AsPrefetchable() override;
 
-    using Prefetchable::LookupOnPrefix;
+    Expected<std::vector<BlockId>> PrepareOffload(const std::vector<BlockId>& blockIds) override;
 
-    using Prefetchable::LookupOnReverse;
+    void FinishOffload(const std::vector<BlockId>& blockIds, bool success) override;
 
-    Expected<AddressedToken> PreparePrefetch(const RequestId& /*requestId*/,
-                                             const RequestContext& /*context*/) override
-    {
-        return Status::Unsupported("CacheStore::PreparePrefetch is not implemented");
-    }
+    Status Offload(std::size_t jobId, std::vector<BlockId> blockIds) override;
 
-    Status CompletePrefetch(const AddressedToken& /*plan*/, bool /*success*/) override
-    {
-        return Status::Unsupported("CacheStore::CompletePrefetch is not implemented");
-    }
+    Offloadable* AsOffloadable() override;
 
-    Status Prefetch(std::size_t /*jobId*/, AddressedToken /*plan*/) override
-    {
-        return Status::Unsupported("CacheStore::Prefetch is not implemented");
-    }
+private:
+    Status BootstrapAsScheduler(CacheConfig& cfg, std::unique_ptr<ReplacementPolicy> policy);
+    Status BootstrapAsWorker(CacheConfig& cfg, std::uint32_t nSlot);
+    void UnwindBootstrap() noexcept;
+
+    CacheRegion region_;                         // declared first: the mappings outlive the cores
+    std::unique_ptr<CacheScheduler> scheduler_;  // exactly one core lives
+    std::unique_ptr<CacheWorker> worker_;
 };
 
 }  // namespace UC::Store

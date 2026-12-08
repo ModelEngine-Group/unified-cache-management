@@ -23,524 +23,406 @@
  * */
 #pragma once
 
-#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
-#include <memory>
-#include <optional>
+#include <deque>
 #include <unordered_map>
-#include <unordered_set>
+#include <utility>
 #include <vector>
 #include "policy/replacement_policy.h"
 #include "status/status.h"
-#include "store.h"
 #include "type/block.h"
 
 namespace UC::Store {
 
 /**
- * @brief Block-level business layer over a ReplacementPolicy: owns the
- *        block-to-slot mapping, the two-phase admission visibility and
- *        the per-block TTL bookkeeping.
+ * @brief Metadata manager over a shared pool of a fixed number of
+ *        fixed-size block slots.
  *
- * The buffer maps the Store admission protocol onto the slot-level
- * engine: Reserve() backs Alloc(), Commit() concludes reservations,
- * Pin() resolves and guards read sources, and Lookup()/Touch() are
- * the presence and use probes. Reservations are invisible to Lookup
- * until their Commit; concurrent admissions of the same block share
- * one reservation, one reference each, and it concludes when the last
- * matching Commit arrives. Re-admissions keep the block visible at
- * its slot and pin it until concluded; a block that has expired by
- * the time of the successful conclusion is revived with the fresh
- * deadline (a failed one leaves it to expire), while a live block's
- * retention is extended only by Touch().
+ * CacheStore builds its Store capabilities on this pool. The pool state
+ * splits into two independent channels:
+ *   - metadata channel: slot lifecycle, key index, replacement decisions;
+ *     transitioned solely by the Scheduler process, the single writer of
+ *     this channel;
+ *   - fill notification channel: per-slot readiness of the ongoing fill;
+ *     flipped by the filling Worker of a read window or a writing Worker
+ *     of a write window, and polled by the Workers waiting on the same
+ *     read window; it never changes metadata visibility.
+ * Both channels are driven by the same fill outcome, so they stay
+ * consistent without observing each other. Beside them sits a per-slot
+ * offload single-flight bit, claimed by a draining Worker and released
+ * by the Scheduler.
  *
- * TTL: deadlines start at Commit and use a monotonic clock; a block
- * admitted without a TTL fact never expires. Touch() raises a
- * deadline to the larger of the existing one and now + the context's
- * TTL fact, never shortening it. Expiry is lazy -- probed on
- * Lookup/Touch/Pin, and swept off a deadline-ordered index before
- * the eviction discipline is consulted once the pool is full -- and
- * deferred while the block is pinned.
+ * The calling process splits the interface into two planes:
+ *   - metadata plane (Scheduler process): Exist, Touch, PrepareLoad,
+ *     FinishLoad, PrepareDump, FinishDump, ReleaseDrain, QuarantineCount;
+ *   - data plane (Worker process): AcquireLoad, AcquireDump, ClaimDrain
+ *     and the Handles the acquires return.
+ * An instance opened with a ReplacementPolicy makes eviction decisions;
+ * a policy-less instance returns an error whenever it would have to evict.
  *
- * @note Not thread-safe: callers must serialize access.
+ * A load reservation freed without its fill published is withheld from
+ * reallocation for one isolation window instead of rejoining the free
+ * list at once. A withheld slot's shared state is that of a free one:
+ * only this view holds it back.
  */
 class CacheBuffer {
 public:
     /**
-     * @brief Sets up the buffer: fixes the slot pool size and takes
-     *        ownership of the replacement policy.
-     *
-     * @param capacity         Slot count of the fixed pool; must be > 0.
-     * @param replacementPolicy Registry-created policy instance; must not
-     *                         be null.
-     *
-     * @return Status::Ok() on success; InvalidParam on bad arguments,
-     *         otherwise the policy's Setup() result. On error the buffer
-     *         keeps its previous state.
-     *
-     * @note May be called again to reset the buffer.
+     * @brief State of the slot's ongoing reservation round, as observed
+     *        through a Handle.
      */
-    Status Setup(std::size_t capacity, std::unique_ptr<ReplacementPolicy> replacementPolicy)
-    {
-        if (capacity == 0) { return Status::InvalidParam("capacity must be > 0"); }
-        if (replacementPolicy == nullptr) {
-            return Status::InvalidParam("replacement policy is required");
-        }
-        Status res = replacementPolicy->Setup(capacity);
-        if (res.Failure()) { return res; }
-        capacity_ = capacity;
-        policy_ = std::move(replacementPolicy);
-        committed_.clear();
-        pending_.clear();
-        occupants_.assign(capacity, BlockId{});
-        reservedSlots_ = 0;
-        expiryHeap_.clear();
-        deferredExpiry_.clear();
-        return Status::Ok();
-    }
+    enum class HandleState {
+        Pending, /* fill in progress; no outcome yet */
+        Ready,   /* data in place; Data() may be read */
+        Failed,  /* fill abandoned; the outcome is final */
+    };
+
     /**
-     * @brief Probes the presence of the given blocks: hits[i] is
-     *        non-zero iff blockIds[i] is committed and unexpired.
+     * @brief Data-plane view of one slot's fill: the endpoints of the
+     *        slot's fill notification channel.
      *
-     * Reservations are not visible until their Commit. Expired entries
-     * are dropped in place, unless pinned (reported as a miss, removal
-     * deferred). Returns all misses before a successful Setup.
+     * A Handle is passive: copying or destroying it has no side effect,
+     * and it grants no eviction protection -- the slot it points to is
+     * vouched for by the read window (PrepareLoad..FinishLoad) the
+     * acquiring Worker operates in.
      */
-    std::vector<std::uint8_t> Lookup(const std::vector<BlockId>& blockIds)
-    {
-        std::vector<std::uint8_t> hits(blockIds.size(), 0);
-        if (policy_ == nullptr) { return hits; }
-        const auto now = Clock::now();
-        for (std::size_t i = 0; i < blockIds.size(); i++) {
-            auto it = committed_.find(blockIds[i]);
-            if (it == committed_.end()) { continue; }
-            if (Expired(it->second, now)) {
-                DropExpired(it);
-                continue;
-            }
-            hits[i] = 1;
-        }
-        return hits;
-    }
+    class LoadHandle {
+    public:
+        /**
+         * @brief Reads the state of the slot's ongoing fill round.
+         *
+         * @return The fill state at the moment of the call.
+         * @note Waiters poll this single call. Ready and Failed are
+         *       final: on Ready, Data() may be read; on Failed, the
+         *       waiter abandons this Handle and consults the metadata
+         *       plane for the block again.
+         */
+        HandleState GetState() const;
+        /**
+         * @brief Checks whether this Handle carries the fill obligation
+         *        of the slot (the single-flight winner).
+         */
+        bool Owner() const;
+        /**
+         * @brief Returns the address of the slot's data area.
+         * @note Read the memory only after GetState() reports
+         *       HandleState::Ready.
+         */
+        void* Data() const;
+        /**
+         * @brief Publishes the ongoing fill: the slot's data is in place.
+         * @note Owner-only; flips the notification once.
+         * @note Informs the waiters on this slot only.
+         */
+        void MarkReady();
+        /**
+         * @brief Abandons the ongoing fill: the data of this round is not
+         *        to be consumed.
+         * @note Owner-only; flips the notification once; the waiters
+         *       observe HandleState::Failed.
+         */
+        void MarkFailed();
+
+    private:
+        enum class Role : uint8_t { Reader, Waiter, Owner };
+
+        LoadHandle(CacheBuffer* buffer, uint32_t slot, Role role, uint32_t round);
+
+        friend class CacheBuffer;
+        CacheBuffer* buffer_;
+        uint32_t slot_;
+        uint32_t round_;  // reservation round this Handle was minted for
+        Role role_;
+    };
+
     /**
-     * @brief Reserves slots for blocks about to enter the buffer:
-     *        backs Store::Alloc.
+     * @brief Data-plane view of one slot inside a write window: the
+     *        writing endpoint of the slot's fill notification channel.
      *
-     * Already-committed blocks keep their slot; the re-admission is
-     * concluded by Commit, which revives a block expired by then
-     * with the fresh deadline on success (a live block keeps its
-     * deadline; retention extends via Touch()). The slot is pinned
-     * until then, so the in-flight rewrite cannot be displaced.
-     * Already-reserved blocks join the outstanding reservation with
-     * one reference per call and the latest TTL fact
-     * (last-writer-wins). New blocks take free slots, or the
-     * slots of evicted victims once the pool is full -- expired blocks
-     * are released before the eviction discipline is consulted.
-     * Already-known blocks are settled before any newcomer is placed,
-     * so batch members can never be displaced by their own batch and
-     * the outcome is independent of the order within blockIds;
-     * duplicate entries within the batch share one reservation.
-     *
-     * @return Expected per-block slot vector on success, parallel to
-     *         blockIds: the write destinations of the matching Dump
-     *         jobs. NoSpace before a successful Setup or when the pool
-     *         cannot host the batch -- the batch is then rolled back
-     *         completely (reservations cancelled, evicted blocks
-     *         restored to their slots); only the release of expired
-     *         blocks persists.
+     * A Handle is passive: copying or destroying it has no side effect,
+     * and it grants no eviction protection -- the slot it points to is
+     * vouched for by the write window (PrepareDump..FinishDump) the
+     * acquiring Worker operates in.
      */
-    Expected<std::vector<std::size_t>> Reserve(const std::vector<BlockId>& blockIds,
-                                               const RequestContext& context)
-    {
-        const std::size_t newcomers = CountNewcomers(blockIds);
-        if (newcomers > capacity_) {
-            return Status::NoSpace("admission of {} new blocks exceeds the capacity of {}",
-                                   newcomers, capacity_);
-        }
-        ReserveBatch batch;
-        batch.slots.assign(blockIds.size(), 0);
-        const auto now = Clock::now();
-        SettleKnownBlocks(blockIds, context, batch);
-        for (const std::size_t i : batch.newcomerIndices) {
-            auto pending = pending_.find(blockIds[i]);  // earlier duplicate in this batch
-            if (pending != pending_.end()) {
-                batch.slots[i] = pending->second.slot;
-                continue;
-            }
-            auto slot = PlaceNewcomer(blockIds[i], context, batch, now);
-            if (!slot) {
-                Rollback(batch.journal);
-                ReturnSharedRefs(batch.sharedRefs);
-                return slot.Error();
-            }
-            batch.slots[i] = *slot;
-        }
-        return batch.slots;
-    }
+    class DumpHandle {
+    public:
+        /**
+         * @brief Returns the address of the slot's data area.
+         * @note The memory may be written until this Handle's window
+         *       concludes; a write window has no readers.
+         */
+        void* Data() const;
+        /**
+         * @brief Publishes this Handle's written bytes: this writer's
+         *        portion of the slot's data is in place.
+         * @note Flips the notification of this Handle's round at most
+         *       once; concluding again in the same round is the round's
+         *       idempotent no-op. Every writer of the window concludes
+         *       its own bytes, and whichever lands last publishes them
+         *       all.
+         * @note A dump round never enters HandleState::Failed -- a
+         *       writer that fails simply never concludes, and the next
+         *       reservation resets the word.
+         */
+        void Conclude();
+
+    private:
+        DumpHandle(CacheBuffer* buffer, uint32_t slot, uint32_t round);
+
+        friend class CacheBuffer;
+        CacheBuffer* buffer_;
+        uint32_t slot_;
+        uint32_t round_;  // reservation round this Handle was minted for
+    };
+
+    /** @brief Meta-region size required by a pool of nSlot slots. */
+    static std::size_t RequiredMetaSize(uint32_t nSlot);
+    /** @brief Data-region size required by a pool of nSlot slots of
+     *         slotSize bytes each. */
+    static std::size_t RequiredDataSize(uint32_t nSlot, std::size_t slotSize);
     /**
-     * @brief Concludes reservations: backs Store::Commit.
+     * @brief Initializes a fresh pool in the given regions.
      *
-     * Every Commit occurrence drops one reference of the matching
-     * reservation; concurrent admissions of the same block share it,
-     * and the reservation concludes when the last reference arrives --
-     * committed if any sharer concluded with success, released when
-     * none did. On conclusion: new reservations become visible at
-     * their slot with the deadline derived from the admission's TTL
-     * fact; re-admissions revive a block that has expired in the
-     * meantime with the fresh deadline and refresh the slot's
-     * hotness. A failed re-admission leaves the block exactly as it
-     * was (no revival, no hotness refresh). Blocks without a live
-     * reservation are skipped.
+     * @return The initialized instance, or a status.
+     * @note The caller owns both regions and guarantees that each covers
+     *       the corresponding Required*Size for these nSlot and slotSize.
+     * @note Fails without modifying the regions when the meta region is
+     *       already initialized: an initialized pool is never
+     *       re-initialized.
+     * @note The returned instance holds no replacement policy and cannot
+     *       evict; an instance that must evict is obtained from Open with
+     *       a policy.
      */
-    void Commit(const std::vector<BlockId>& blockIds, bool success)
-    {
-        const auto now = Clock::now();
-        for (const auto& blockId : blockIds) {
-            auto it = pending_.find(blockId);
-            if (it == pending_.end()) { continue; }
-            if (success) { it->second.anySuccess = true; }
-            if (--it->second.refs > 0) { continue; }  // another admission is in flight
-            const PendingEntry entry = it->second;
-            pending_.erase(it);
-            if (entry.readmitted) {
-                auto committed = committed_.find(blockId);
-                if (entry.anySuccess && committed != committed_.end()) {
-                    if (Expired(committed->second, now)) {
-                        const std::optional<TimePoint> deadline = DeadlineFrom(entry.ttl, now);
-                        committed->second.deadline = deadline;
-                        if (deadline) { PushExpiry({*deadline, blockId}); }
-                    }
-                    policy_->Touch(entry.slot);
-                }
-                policy_->Unpin(entry.slot);
-                continue;
-            }
-            reservedSlots_--;
-            if (!entry.anySuccess) {
-                policy_->AbortSlot(entry.slot);
-                continue;
-            }
-            policy_->CommitSlot(entry.slot);
-            const std::optional<TimePoint> deadline = DeadlineFrom(entry.ttl, now);
-            committed_[blockId] = CommittedEntry{entry.slot, deadline};
-            occupants_[entry.slot] = blockId;
-            if (deadline) { PushExpiry({*deadline, blockId}); }
-        }
-        if (expiryHeap_.size() > 2 * committed_.size() + 16) { CompactExpiry(); }
-    }
+    static Expected<CacheBuffer> Create(void* meta, void* data, uint32_t nSlot,
+                                        std::size_t slotSize);
     /**
-     * @brief Pins the given blocks and resolves their slots: backs
-     *        Store::Pin.
+     * @brief Attaches to an initialized pool without a replacement policy.
      *
-     * @return Expected per-block slot vector on success, parallel to
-     *         blockIds: the read sources of the matching Load jobs.
-     *         NotFound before a successful Setup or when any block is
-     *         missing or expired, with nothing pinned.
+     * @return The attached instance, or a status.
+     * @note Fails when the meta region is not initialized; never modifies
+     *       the shared state.
+     * @note The caller guarantees the data region covers the size
+     *       recorded in the meta region.
+     * @note This instance returns an error whenever it would have to
+     *       evict.
      */
-    Expected<std::vector<std::size_t>> Pin(const std::vector<BlockId>& blockIds)
-    {
-        std::vector<std::size_t> slots(blockIds.size(), 0);
-        const auto now = Clock::now();
-        for (std::size_t i = 0; i < blockIds.size(); i++) {
-            auto it = committed_.find(blockIds[i]);
-            if (it == committed_.end()) {
-                return Status::NotFound("blockIds[{}] is not present", i);
-            }
-            if (Expired(it->second, now)) {
-                DropExpired(it);
-                return Status::NotFound("blockIds[{}] is not present", i);
-            }
-            slots[i] = it->second.slot;
-        }
-        for (std::size_t i = 0; i < blockIds.size(); i++) {
-            auto it = committed_.find(blockIds[i]);
-            if (it == committed_.end()) { continue; }  // defensive: validated above
-            it->second.externalPins++;
-            policy_->Pin(it->second.slot);
-        }
-        return slots;
-    }
+    static Expected<CacheBuffer> Open(void* meta, void* data);
     /**
-     * @brief Releases pins previously taken via Pin; idempotent --
-     *        backs Store::Unpin.
+     * @brief Attaches to an initialized pool with the policy deciding
+     *        replacements.
      *
-     * Unpinning blocks that are not pinned this way -- absent, or only
-     * pinned by an in-flight re-admission -- is a no-op.
+     * @return The attached instance, or a status.
+     * @note Fails when the meta region is not initialized; never modifies
+     *       the shared state.
+     * @note The caller guarantees the data region covers the size
+     *       recorded in the meta region.
+     * @note The policy must outlive this instance.
+     * @note The isolation window of a freed load reservation, in ms;
+     *       0 keeps the immediate recycling.
      */
-    void Unpin(const std::vector<BlockId>& blockIds)
-    {
-        for (const auto& blockId : blockIds) {
-            auto it = committed_.find(blockId);
-            if (it == committed_.end() || it->second.externalPins == 0) { continue; }
-            it->second.externalPins--;
-            policy_->Unpin(it->second.slot);
-        }
-    }
+    static Expected<CacheBuffer> Open(void* meta, void* data, ReplacementPolicy* policy,
+                                      std::uint64_t isolationMs);
+
     /**
-     * @brief Refreshes the hotness of the given blocks and extends
-     *        their retention -- backs Store::Touch.
-     *
-     * A TTL fact in the context raises each block's deadline to the
-     * larger of the existing one and now + ttl; deadlines are never
-     * shortened, and blocks without one (never-expiring) stay that
-     * way. Absent and expired blocks are ignored.
+     * @brief Checks whether the block is visible in this pool.
+     * @note True if and only if the block is present with published
+     *       content; a block whose slot is being filled -- newly reserved
+     *       or reserved for overwrite -- is not visible.
      */
-    void Touch(const std::vector<BlockId>& blockIds, const RequestContext& context)
-    {
-        if (policy_ == nullptr) { return; }
-        const auto now = Clock::now();
-        for (const auto& blockId : blockIds) {
-            auto it = committed_.find(blockId);
-            if (it == committed_.end()) { continue; }
-            if (Expired(it->second, now)) {
-                DropExpired(it);
-                continue;
-            }
-            policy_->Touch(it->second.slot);
-            if (context.ttl && it->second.deadline) {
-                const TimePoint extended = now + *context.ttl;
-                if (*it->second.deadline < extended) {
-                    it->second.deadline = extended;
-                    PushExpiry({extended, blockId});
-                }
-            }
-        }
-        if (expiryHeap_.size() > 2 * committed_.size() + 16) { CompactExpiry(); }
-    }
+    bool Exist(const BlockId& key);
+    /**
+     * @brief Checks whether the block is known to this pool in any form.
+     * @note True for a visible block and for one inside an open window
+     *       alike.
+     */
+    bool Present(const BlockId& key);
+    /**
+     * @brief Refreshes the recency of the block for replacement
+     *        decisions.
+     * @note Best-effort hint that may be ignored; does not change the
+     *       visibility or readability of the block.
+     */
+    void Touch(const BlockId& key);
+
+    /**
+     * @brief Counts the slots withheld from reallocation.
+     */
+    std::size_t QuarantineCount() const;
+
+    /**
+     * @brief Opens a read window on the block.
+     *
+     * @return Status of the preparation.
+     * @note Reserved for the metadata plane.
+     * @note After Ok, the block's slot is eviction-protected until the
+     *       paired FinishLoad.
+     * @note A visible block is pinned in place; a block being filled by
+     *       another window is joined -- its ongoing fill is shared, not
+     *       repeated; a missing block reserves a free slot, evicting an
+     *       unpinned visible block when the pool is full (an error when
+     *       no victim is available or this instance holds no policy).
+     * @note An error is returned when the block is inside a write window
+     *       (PrepareDump..FinishDump): a read never overlaps a write.
+     * @note A block reserved by this call is invisible to Exist until its
+     *       fill is concluded, and its slot's fill notification is reset,
+     *       so a stale notification from the slot's previous use is never
+     *       observed.
+     * @note A victim that ceases to be evictable while being claimed
+     *       yields Retry; the call may be retried unchanged.
+     */
+    Status PrepareLoad(const BlockId& key);
+    /**
+     * @brief Concludes the read window opened by PrepareLoad.
+     *
+     * @param success Whether the window succeeded.
+     * @return Status of the conclusion.
+     * @note Paired one-to-one with PrepareLoad: called exactly once after
+     *       it returns Ok; the eviction protection ends with this call.
+     * @note The window that reserved the block publishes it with
+     *       success=true (visible to Exist once the fill notification
+     *       is concluded by the filling Worker -- a success claim
+     *       without it frees the reservation instead) and releases its
+     *       reservation with success=false (the pool is left as if the
+     *       window never happened); a joined window only drops its pin.
+     * @note The Scheduler concludes the window with success=false in
+     *       response to the fill failure reported by the Worker
+     *       (MarkFailed): a fill that times out is marked by the Worker
+     *       itself; the Scheduler never times a window out on its own.
+     */
+    Status FinishLoad(const BlockId& key, bool success);
+
+    /**
+     * @brief Opens a write window on the block.
+     *
+     * @return Status of the preparation.
+     * @note Reserved for the metadata plane.
+     * @note After Ok, the block's slot is eviction-protected until the
+     *       paired FinishDump, and the written data does not become
+     *       visible early.
+     * @note A new block reserves a free slot and stays invisible to Exist
+     *       until the window concludes; an existing block is reserved for
+     *       overwrite and is invisible to Exist for the duration of the
+     *       window.
+     * @note Eviction applies as in PrepareLoad.
+     * @note An error is returned when the block is inside a read window
+     *       or a write window: a write never overlaps a read, nor another
+     *       write.
+     * @note A slot entering the reserved state has its fill notification
+     *       reset.
+     */
+    Status PrepareDump(const BlockId& key);
+    /**
+     * @brief Concludes the write window opened by PrepareDump.
+     *
+     * @param success Whether the write succeeded.
+     * @return Status of the conclusion.
+     * @note Paired one-to-one with PrepareDump: called exactly once after
+     *       it returns Ok; the eviction protection ends with this call.
+     * @note With success=true, the block becomes visible to Exist with
+     *       the content written by this window once the fill
+     *       notification is concluded by the writing Worker; a success
+     *       claim without it frees the reservation instead.
+     * @note With success=false, the block is invisible to Exist from this
+     *       point on regardless of its prior visibility: a newly written
+     *       block stays invisible and an overwritten block is invalidated;
+     *       the pool never presents the content of this write.
+     */
+    Status FinishDump(const BlockId& key, bool success);
+
+    /**
+     * @brief Acquires the block's slot for the read half of the data
+     *        plane.
+     *
+     * @return On success, a LoadHandle; on failure, a status.
+     * @note Reserved for the data plane.
+     * @note A visible block yields a reading Handle already in
+     *       HandleState::Ready; a block being filled by a read window is
+     *       handed to its first acquirer, which wins the single flight
+     *       and the fill obligation with it, while later acquirers
+     *       receive waiting Handles that poll GetState(); any other
+     *       block -- absent or held by a write window -- yields NotFound.
+     */
+    Expected<LoadHandle> AcquireLoad(const BlockId& key);
+
+    /**
+     * @brief Acquires the block's slot for the write half of the data
+     *        plane.
+     *
+     * @return On success, a DumpHandle; on failure, a status.
+     * @note Reserved for the data plane.
+     * @note A block inside a write window yields its own writing Handle:
+     *       the window admits any number of concurrent writers -- no
+     *       single flight, no claim, each writer concludes its own bytes
+     *       with Conclude. Any other block -- absent or published --
+     *       yields NotFound.
+     */
+    Expected<DumpHandle> AcquireDump(const BlockId& key);
+
+    /**
+     * @brief Enters the block's drain single flight.
+     *
+     * @return True when this caller is the flight's sole drainer.
+     * @note Reserved for the data plane.
+     * @note Only a visible block can be claimed; the flight stays open
+     *       until ReleaseDrain.
+     */
+    bool ClaimDrain(const BlockId& key);
+    /**
+     * @brief Ends the drain single flight of the block.
+     * @note Reserved for the metadata plane.
+     * @note An absent block is a no-op.
+     */
+    void ReleaseDrain(const BlockId& key);
+
+    CacheBuffer(CacheBuffer&&) = default;
+    CacheBuffer& operator=(CacheBuffer&&) = default;
 
 private:
-    using Clock = std::chrono::steady_clock;
-    using TimePoint = Clock::time_point;
+    CacheBuffer() = default;
+    CacheBuffer(const CacheBuffer&) = delete;
+    CacheBuffer& operator=(const CacheBuffer&) = delete;
 
-    struct CommittedEntry {
-        std::size_t slot;
-        std::optional<TimePoint> deadline;
-        /** Pins taken via Pin(), distinct from internal re-admission pins. */
-        std::size_t externalPins{0};
-    };
-    struct PendingEntry {
-        std::size_t slot;
-        std::optional<std::chrono::milliseconds> ttl;
-        bool readmitted;
-        /** Admissions sharing this reservation; it concludes at zero. */
-        std::size_t refs{1};
-        /** Whether any sharer has concluded successfully so far. */
-        bool anySuccess{false};
-    };
-    struct Reservation {
-        BlockId block;
-        std::size_t slot;
-        bool displaced;
-        bool readmitted;
-        BlockId victim;
-        std::optional<TimePoint> victimDeadline;
-    };
-    /** A reference this Reserve call added to a pre-existing pending reservation. */
-    struct SharedRef {
-        BlockId block;
-        std::optional<std::chrono::milliseconds> ttl;
-    };
-    /** Expiry-index entry: one admission-time deadline fact of a committed block. */
-    struct DeadlineEntry {
-        TimePoint deadline;
-        BlockId block;
-        bool operator>(const DeadlineEntry& other) const { return deadline > other.deadline; }
-    };
-    /** Scratch state of one Reserve() call. */
-    struct ReserveBatch {
-        /** This call's own reservations, for rollback. */
-        std::vector<Reservation> journal;
-        /** References this call joined into foreign pending reservations. */
-        std::vector<SharedRef> sharedRefs;
-        /** Per-input slot results, parallel to the Reserve() input. */
-        std::vector<std::size_t> slots;
-        /** Input positions of the blocks still needing a slot. */
-        std::vector<std::size_t> newcomerIndices;
+    static Expected<CacheBuffer> Attach(void* meta, void* data, ReplacementPolicy* policy,
+                                        std::uint64_t isolationMs);
+
+    Status AllocateSlot(uint32_t* slot);
+    bool PopFree(uint32_t* slot);
+    void PushFree(uint32_t slot);
+    bool PopQuarantine(uint32_t* slot);
+    Status ReserveNew(const BlockId& key, uint8_t kind);
+    void Pin(uint32_t slot, uint8_t kind);
+    bool FillReady(uint32_t slot);
+    void PublishReservation(uint32_t slot);
+    Status FreeReservation(uint32_t slot, bool poison);
+    Status Rebuild();
+    Status MaybeRebuild();
+
+    struct PinEntry {  // open-window count and the kind of the slot's reservation
+        uint32_t count;
+        uint8_t kind;
     };
 
-    static std::optional<TimePoint> DeadlineFrom(
-        const std::optional<std::chrono::milliseconds>& ttl, TimePoint now)
-    {
-        if (!ttl) { return std::nullopt; }
-        return now + *ttl;
-    }
-
-    static bool Expired(const CommittedEntry& entry, TimePoint now)
-    {
-        return entry.deadline && *entry.deadline <= now;
-    }
-
-    void DropExpired(std::unordered_map<BlockId, CommittedEntry>::iterator it)
-    {
-        if (policy_->IsSlotPinned(it->second.slot)) { return; }
-        policy_->ReleaseSlot(it->second.slot);
-        committed_.erase(it);
-    }
-
-    void PushExpiry(const DeadlineEntry& entry)
-    {
-        expiryHeap_.push_back(entry);
-        std::push_heap(expiryHeap_.begin(), expiryHeap_.end(), std::greater<>{});
-    }
-
-    /** Drops entries superseded by a newer deadline or by the block leaving. */
-    void CompactExpiry()
-    {
-        std::vector<DeadlineEntry> valid;
-        valid.reserve(committed_.size());
-        for (const auto& entry : expiryHeap_) {
-            auto it = committed_.find(entry.block);
-            if (it != committed_.end() && it->second.deadline == entry.deadline) {
-                valid.push_back(entry);
-            }
-        }
-        expiryHeap_ = std::move(valid);
-        std::make_heap(expiryHeap_.begin(), expiryHeap_.end(), std::greater<>{});
-    }
-
-    void SweepExpired(TimePoint now)
-    {
-        for (const auto& entry : deferredExpiry_) { PushExpiry(entry); }
-        deferredExpiry_.clear();
-        while (!expiryHeap_.empty() && expiryHeap_.front().deadline <= now) {
-            const DeadlineEntry entry = expiryHeap_.front();
-            std::pop_heap(expiryHeap_.begin(), expiryHeap_.end(), std::greater<>{});
-            expiryHeap_.pop_back();
-            auto it = committed_.find(entry.block);
-            if (it == committed_.end() || it->second.deadline != entry.deadline) { continue; }
-            if (policy_->IsSlotPinned(it->second.slot)) {
-                deferredExpiry_.push_back(entry);
-                continue;
-            }
-            policy_->ReleaseSlot(it->second.slot);
-            committed_.erase(it);
-        }
-    }
-
-    /** Distinct blocks of the batch that are neither committed nor pending. */
-    std::size_t CountNewcomers(const std::vector<BlockId>& blockIds) const
-    {
-        std::unordered_set<BlockId> seen;
-        std::size_t newcomers = 0;
-        for (const auto& blockId : blockIds) {
-            if (!seen.insert(blockId).second) { continue; }  // batch duplicate
-            if (committed_.count(blockId) == 0 && pending_.count(blockId) == 0) { newcomers++; }
-        }
-        return newcomers;
-    }
-
-    /**
-     * @brief Phase 1 of Reserve(): settles every already-known block --
-     *        pending ones join their reservation, committed ones open a
-     *        re-admission -- before any newcomer is placed, so batch
-     *        members can never be displaced by their own batch.
-     */
-    void SettleKnownBlocks(const std::vector<BlockId>& blockIds, const RequestContext& context,
-                           ReserveBatch& batch)
-    {
-        for (std::size_t i = 0; i < blockIds.size(); i++) {
-            const BlockId& blockId = blockIds[i];
-            auto pending = pending_.find(blockId);
-            if (pending != pending_.end()) {
-                // One reference per listed occurrence: a mirroring Commit
-                // decrements once per occurrence as well.
-                batch.sharedRefs.push_back(SharedRef{blockId, pending->second.ttl});
-                pending->second.ttl = context.ttl;
-                pending->second.refs++;
-                batch.slots[i] = pending->second.slot;
-                continue;
-            }
-            auto committed = committed_.find(blockId);
-            if (committed != committed_.end()) {
-                const std::size_t slot = committed->second.slot;
-                policy_->Pin(slot);  // guards the in-flight rewrite until Commit
-                batch.journal.push_back(Reservation{blockId, slot, false, true, {}, {}});
-                pending_.emplace(blockId, PendingEntry{slot, context.ttl, true});
-                batch.slots[i] = slot;
-                continue;
-            }
-            batch.newcomerIndices.push_back(i);
-        }
-    }
-
-    /**
-     * @brief Phase 2 of Reserve(): reserves a slot for one new block --
-     *        expired blocks are swept before the eviction discipline is
-     *        consulted once the pool is full, and a displaced victim is
-     *        journaled for rollback.
-     */
-    Expected<std::size_t> PlaceNewcomer(const BlockId& blockId, const RequestContext& context,
-                                        ReserveBatch& batch, TimePoint now)
-    {
-        if (committed_.size() + reservedSlots_ == capacity_) { SweepExpired(now); }
-        auto acquired = policy_->AcquireSlot();
-        if (!acquired) { return acquired.Error(); }
-        const std::size_t slot = acquired->slot;
-        if (acquired->evicted) {
-            const BlockId victim = occupants_[slot];
-            batch.journal.push_back(
-                Reservation{blockId, slot, true, false, victim, committed_.at(victim).deadline});
-            committed_.erase(victim);
-        } else {
-            batch.journal.push_back(Reservation{blockId, slot, false, false, {}, {}});
-        }
-        pending_.emplace(blockId, PendingEntry{slot, context.ttl, false});
-        reservedSlots_++;
-        return slot;
-    }
-
-    void ReturnSharedRefs(const std::vector<SharedRef>& refs)
-    {
-        for (auto it = refs.rbegin(); it != refs.rend(); ++it) {
-            auto pending = pending_.find(it->block);
-            if (pending == pending_.end()) { continue; }  // defensive: cannot happen
-            pending->second.refs--;
-            pending->second.ttl = it->ttl;
-        }
-    }
-
-    void Rollback(const std::vector<Reservation>& journal)
-    {
-        for (auto it = journal.rbegin(); it != journal.rend(); ++it) {
-            pending_.erase(it->block);
-            if (it->readmitted) {
-                policy_->Unpin(it->slot);
-                continue;
-            }
-            reservedSlots_--;
-            if (it->displaced) {
-                // The failed batch never started writing, so the slot still
-                // holds the victim's admitted data: conclude the reservation
-                // in favor of the previous occupant, in place. The victim's
-                // expiry-index entry (if any) stays valid: its deadline is
-                // restored unchanged.
-                policy_->CommitSlot(it->slot);
-                committed_[it->victim] = CommittedEntry{it->slot, it->victimDeadline};
-                occupants_[it->slot] = it->victim;
-                continue;
-            }
-            policy_->AbortSlot(it->slot);
-        }
-    }
-
-    std::size_t capacity_{0};
-    std::unique_ptr<ReplacementPolicy> policy_;
-    std::unordered_map<BlockId, CommittedEntry> committed_;
-    std::unordered_map<BlockId, PendingEntry> pending_;
-    std::vector<BlockId> occupants_;
-    /** Slots held by new, not-yet-concluded reservations. */
-    std::size_t reservedSlots_{0};
-    /**
-     * Min-heap of deadline facts for expiry sweeps; superseded or departed
-     * entries are validated away on pop, and the heap is compacted once
-     * stale entries outnumber the live ones.
-     */
-    std::vector<DeadlineEntry> expiryHeap_;
-    /** Expired-but-pinned entries parked off the heap; requeued on each sweep. */
-    std::vector<DeadlineEntry> deferredExpiry_;
+    void* meta_ = nullptr;
+    void* data_ = nullptr;
+    uint32_t nSlot_ = 0;
+    uint32_t slotSize_ = 0;
+    uint32_t nBucket_ = 0;
+    ReplacementPolicy* policy_ = nullptr;
+    std::atomic<uint64_t>* epoch_ = nullptr;
+    std::atomic<uint64_t>* buckets_ = nullptr;
+    void* slots_ = nullptr;  // SlotEntry base; the layout type is .cc-private
+    uint32_t tombDebt_ = 0;
+    // Slots withheld after a failed fill; a fixed window keeps the queue
+    // ordered by expiry, so the front is always the earliest deadline.
+    std::deque<std::pair<uint32_t, std::chrono::steady_clock::time_point>> quarantine_;
+    std::uint64_t isolationMs_ = 0;  // withholding window in ms
+    std::unordered_map<uint32_t, PinEntry> pins_;
+    std::vector<uint32_t> freeSlots_;
+    uint32_t freeHead_ = 0;
+    uint32_t freeTail_ = 0;
 };
 
 }  // namespace UC::Store
