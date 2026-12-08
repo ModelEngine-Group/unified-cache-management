@@ -2843,18 +2843,25 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             load_full_attn_count = 0
 
         if self.use_decode_offload and req_meta.request is not None:
-            try:
-                new_group_hashes = self.group_manager.compute_all_group_block_ids(
-                    req_meta.request, req_meta.group_ucm_block_ids
-                )
-                for gid, new_hashes in enumerate(new_group_hashes):
-                    req_meta.group_ucm_block_ids[gid].extend(new_hashes)
-            except Exception as e:
-                logger.error(
-                    f"request {req_meta.request.request_id} hash error, stop "
-                    f"offloading its decode blocks. {type(e).__name__}: {e}"
-                )
-                req_meta.request = None
+            total_req_tokens = len(req_meta.request.all_token_ids)
+            if any(
+                (group.is_full_attention or group.is_state_hash)
+                and total_req_tokens
+                >= (len(req_meta.group_ucm_block_ids[gid]) + 1) * group.block_size
+                for gid, group in enumerate(groups_by_id)
+            ):
+                try:
+                    new_group_hashes = self.group_manager.compute_all_group_block_ids(
+                        req_meta.request, req_meta.group_ucm_block_ids
+                    )
+                    for gid, new_hashes in enumerate(new_group_hashes):
+                        req_meta.group_ucm_block_ids[gid].extend(new_hashes)
+                except Exception as e:
+                    logger.error(
+                        f"request {req_meta.request.request_id} hash error, stop "
+                        f"offloading its decode blocks. {type(e).__name__}: {e}"
+                    )
+                    req_meta.request = None
 
             prev_processed = req_meta.token_processed
             new_processed = prev_processed + new_tokens

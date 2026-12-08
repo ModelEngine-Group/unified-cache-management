@@ -2197,16 +2197,20 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             req_meta.token_processed if computed_tokens is None else computed_tokens
         )
         if self.use_decode_offload and req_meta.request is not None:
-            try:
-                req_meta.ucm_block_ids.extend(
-                    self.request_block_hasher(req_meta.request, req_meta.ucm_block_ids)
-                )
-            except Exception as e:
-                logger.error(
-                    f"request {req_meta.request.request_id} hash error, stop "
-                    f"offloading its decode blocks. {type(e).__name__}: {e}"
-                )
-                req_meta.request = None
+            next_hash_tokens = (len(req_meta.ucm_block_ids) + 1) * self.hash_block_size
+            if len(req_meta.request.all_token_ids) >= next_hash_tokens:
+                try:
+                    req_meta.ucm_block_ids.extend(
+                        self.request_block_hasher(
+                            req_meta.request, req_meta.ucm_block_ids
+                        )
+                    )
+                except Exception as e:
+                    logger.error(
+                        f"request {req_meta.request.request_id} hash error, stop "
+                        f"offloading its decode blocks. {type(e).__name__}: {e}"
+                    )
+                    req_meta.request = None
             computed_end_token = computed_start_token + new_tokens
             # A block is dumped once it is both computed and hashed. With
             # async scheduling the newest output token is not visible here
