@@ -1,8 +1,11 @@
 """Request logging without SGLang, GPUs, native UCM or metrics exporters."""
 
 import logging
+import threading
 import types
 from collections import OrderedDict
+from concurrent.futures import Future
+from queue import Empty, Queue
 from unittest.mock import Mock
 
 import pytest
@@ -39,6 +42,59 @@ def linker(monkeypatch, caplog):
 
 def transfers():
     return [types.SimpleNamespace(name="kv", keys=["a", "b", "c", "d"])]
+
+
+def test_async_lookup_submits_without_waiting_and_reset_drains(linker, monkeypatch):
+    monkeypatch.setattr(linker_module, "Future", Future, raising=False)
+    monkeypatch.setattr(linker_module, "Empty", Empty, raising=False)
+    linker._closed = False
+    linker._lookup_queue, linker._lookup_thread = Queue(), None
+    linker._load_queue, linker._offload_queue = Queue(), Queue()
+    linker._completed_loads, linker._offload_results = Queue(), Queue()
+    linker._load_results = {}
+    linker.layer_done_counter = Mock()
+    linker._load_thread, linker._offload_thread = Mock(), Mock()
+    linker.adapter.close = Mock()
+    started = threading.Event()
+    release = threading.Event()
+    draining = threading.Event()
+    queue_join = linker._lookup_queue.join
+
+    def wait_for_lookups():
+        draining.set()
+        queue_join()
+
+    monkeypatch.setattr(linker._lookup_queue, "join", wait_for_lookups)
+
+    def query(*args, **kwargs):
+        started.set()
+        assert release.wait(5)
+        return [2, 4]
+
+    linker.adapter.lookup.side_effect = query
+    try:
+        running = linker.submit_lookup("running", transfers())
+        assert started.wait(2) and not running.done()
+        assert linker.submit_lookup("cancelled", transfers()).cancel()
+        queued = linker.submit_lookup("queued", transfers())
+        resetting = threading.Thread(target=linker.reset)
+        resetting.start()
+        assert draining.wait(2) and resetting.is_alive()
+        release.set()
+        resetting.join(2)
+        assert not resetting.is_alive()
+        assert running.result(timeout=2) == [2, 4]
+        assert queued.done() and queued.result() == [2, 4]
+        assert linker.adapter.lookup.call_count == 2
+        assert linker._lookup_thread.is_alive()
+        linker.adapter.lookup.side_effect = RuntimeError("lookup failed")
+        with pytest.raises(RuntimeError, match="lookup failed"):
+            linker.submit_lookup("retry", transfers()).result(timeout=2)
+    finally:
+        release.set()
+        linker.close()
+    assert not linker._lookup_thread.is_alive()
+    assert linker.submit_lookup("closed", transfers()) is None
 
 
 @pytest.mark.parametrize("boundaries, hit_pages", [([], 0), ([1, 4], 4)])
