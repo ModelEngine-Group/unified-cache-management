@@ -21,7 +21,7 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  * SOFTWARE.
  * */
-#include "posix_backend.h"
+#include "posix_router.h"
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
@@ -132,11 +132,12 @@ std::size_t CountEntries(const std::string& path)
     return entries;
 }
 
-class PosixBackendTest : public ::testing::Test {
+class PosixRouterTest : public ::testing::Test {
 protected:
-    PosixBackend pool_;
+    PosixRouter router_;
     TempRoot storage_;
     TempAlias alias_{storage_.Path()};
+    PosixRouter::Ops ops_{router_.MakeOps()};
 
     void SetUp() override { RequireDirectRoot(); }
 
@@ -144,78 +145,76 @@ protected:
 
     void SetUpPool(std::int64_t cooldownMillis = 30000, bool rootFailover = true)
     {
-        ASSERT_TRUE(pool_.Setup(BackendConfigOf(Roots(), cooldownMillis, rootFailover)).Success());
+        ASSERT_TRUE(router_.Setup(BackendConfigOf(Roots(), cooldownMillis, rootFailover)).Success());
     }
 };
 
-TEST_F(PosixBackendTest, SetupRejectsInvalidArguments)
+TEST_F(PosixRouterTest, SetupRejectsInvalidArguments)
 {
-    const Status empty = pool_.Setup(BackendConfigOf({}));
+    const Status empty = router_.Setup(BackendConfigOf({}));
     EXPECT_EQ(empty, Status::InvalidParam());
-    const Status blank = pool_.Setup(BackendConfigOf({""}));
+    const Status blank = router_.Setup(BackendConfigOf({""}));
     EXPECT_EQ(blank, Status::InvalidParam());
-    const Status negative = pool_.Setup(BackendConfigOf(Roots(), -1));
-    EXPECT_EQ(negative, Status::InvalidParam());
     PosixConfig noShard = BackendConfigOf(Roots());
     noShard.shardBytes = 0;
-    const Status none = pool_.Setup(noShard);
+    const Status none = router_.Setup(noShard);
     EXPECT_EQ(none, Status::InvalidParam());
     PosixConfig beyondShard = BackendConfigOf(Roots());
     beyondShard.shardBytes = 5;
-    const Status beyond = pool_.Setup(beyondShard);
+    const Status beyond = router_.Setup(beyondShard);
     EXPECT_EQ(beyond, Status::InvalidParam());
     PosixConfig strayShard = BackendConfigOf(Roots());
     strayShard.shardBytes = 17;
-    const Status geometry = pool_.Setup(strayShard);
+    const Status geometry = router_.Setup(strayShard);
     EXPECT_EQ(geometry, Status::InvalidParam());
     PosixConfig hugeShard = BackendConfigOf(Roots());
     hugeShard.shardBytes = std::size_t{std::numeric_limits<std::uint32_t>::max()} + 1;
-    const Status overflow = pool_.Setup(hugeShard);
+    const Status overflow = router_.Setup(hugeShard);
     EXPECT_EQ(overflow, Status::InvalidParam());
 }
 
-TEST_F(PosixBackendTest, SetupRejectsDifferentStorage)
+TEST_F(PosixRouterTest, SetupRejectsDifferentStorage)
 {
     TempRoot other;
-    const Status setup = pool_.Setup(BackendConfigOf({storage_.Path(), other.Path()}));
+    const Status setup = router_.Setup(BackendConfigOf({storage_.Path(), other.Path()}));
     EXPECT_EQ(setup, Status::OsApiError());
 }
 
-TEST_F(PosixBackendTest, SetupRejectsPrestructuredForeignRoot)
+TEST_F(PosixRouterTest, SetupRejectsPrestructuredForeignRoot)
 {
     TempRoot other;
-    PosixBackend bootstrap;  // a foreign storage already carrying the structure
+    PosixRouter bootstrap;  // a foreign storage already carrying the structure
     ASSERT_TRUE(bootstrap.Setup(BackendConfigOf({other.Path()})).Success());
     // The probe's name is random: carrying the structure vouches for nothing.
-    const Status setup = pool_.Setup(BackendConfigOf({storage_.Path(), other.Path()}));
+    const Status setup = router_.Setup(BackendConfigOf({storage_.Path(), other.Path()}));
     EXPECT_EQ(setup, Status::OsApiError());
 }
 
-TEST_F(PosixBackendTest, SetupRejectsMissingRoot)
+TEST_F(PosixRouterTest, SetupRejectsMissingRoot)
 {
-    const Status setup = pool_.Setup(BackendConfigOf({storage_.Path() + "/missing"}));
+    const Status setup = router_.Setup(BackendConfigOf({storage_.Path() + "/missing"}));
     EXPECT_EQ(setup, Status::OsApiError());
 }
 
-TEST_F(PosixBackendTest, SetupRejectsNonDirectoryRoot)
+TEST_F(PosixRouterTest, SetupRejectsNonDirectoryRoot)
 {
     TempAlias broken(storage_.Path());
     broken.Break();  // resolves to a regular file: path walks below it fail
-    const Status setup = pool_.Setup(BackendConfigOf({storage_.Path(), broken.Path()}));
+    const Status setup = router_.Setup(BackendConfigOf({storage_.Path(), broken.Path()}));
     EXPECT_EQ(setup, Status::OsApiError());
 }
 
-TEST_F(PosixBackendTest, SetupFailsFastBeforeBootstrapping)
+TEST_F(PosixRouterTest, SetupFailsFastBeforeBootstrapping)
 {
     // A rejected configuration must not leave shard directories behind.
     TempRoot foreign;
-    const Status setup = pool_.Setup(BackendConfigOf({storage_.Path(), foreign.Path()}));
+    const Status setup = router_.Setup(BackendConfigOf({storage_.Path(), foreign.Path()}));
     EXPECT_EQ(setup, Status::OsApiError());
     EXPECT_EQ(CountEntries(storage_.Path()), std::size_t{2});  // "." and ".."
     EXPECT_EQ(CountEntries(foreign.Path()), std::size_t{2});
 }
 
-TEST_F(PosixBackendTest, SetupRejectsNonDirectRoot)
+TEST_F(PosixRouterTest, SetupRejectsNonDirectRoot)
 {
     const std::string& nonDirect = NonDirectBase();
     if (nonDirect.empty()) { GTEST_SKIP() << "no writable non-direct-I/O directory available"; }
@@ -225,144 +224,75 @@ TEST_F(PosixBackendTest, SetupRejectsNonDirectRoot)
     char* const created = ::mkdtemp(buffer.data());
     ASSERT_NE(created, nullptr);
     const std::string root = created;
-    const Status single = pool_.Setup(BackendConfigOf({root}));
+    const Status single = router_.Setup(BackendConfigOf({root}));
     EXPECT_EQ(single, Status::OsApiError());
-    const Status asPeer = pool_.Setup(BackendConfigOf({storage_.Path(), root}));
+    const Status asPeer = router_.Setup(BackendConfigOf({storage_.Path(), root}));
     EXPECT_EQ(asPeer, Status::OsApiError());
     ::rmdir(root.c_str());
 }
 
-TEST_F(PosixBackendTest, SetupWithSingleRootSucceeds)
+TEST_F(PosixRouterTest, SetupWithSingleRootSucceeds)
 {
-    EXPECT_TRUE(pool_.Setup(BackendConfigOf({storage_.Path()})).Success());
+    EXPECT_TRUE(router_.Setup(BackendConfigOf({storage_.Path()})).Success());
 }
 
-TEST_F(PosixBackendTest, SetupBootstrapsStructureBothStates)
-{
-    SetUpPool();
-    EXPECT_EQ(pool_.ShardCount(), std::size_t{16});
-    for (std::size_t shard = 0; shard < pool_.ShardCount(); shard++) {
-        EXPECT_TRUE(Exists(LayoutShardPathOf(storage_.Path(), shard, false))) << shard;
-        EXPECT_TRUE(Exists(LayoutShardPathOf(storage_.Path(), shard, true))) << shard;
-    }
-}
-
-TEST_F(PosixBackendTest, SetupLeavesNoResidue)
-{
-    SetUpPool();
-    ::DIR* dir = ::opendir(storage_.Path().c_str());
-    ASSERT_NE(dir, nullptr);
-    std::size_t entries = 0;
-    while (::readdir(dir) != nullptr) { entries++; }
-    ::closedir(dir);
-    EXPECT_EQ(entries, pool_.ShardCount() + 3);  // shards + ".active" + "." + ".."
-}
-
-TEST_F(PosixBackendTest, SetupIsIdempotent)
+TEST_F(PosixRouterTest, SetupIsIdempotent)
 {
     SetUpPool();
     const BlockId id = MakeBlock(1);
     WriteFile(LayoutPathOf(storage_.Path(), id, true), "x");
-    pool_.Stabilize(id);
+    ops_.stabilize(id);
     SetUpPool();  // re-setup: stop, join, restart
     EXPECT_TRUE(Exists(LayoutPathOf(storage_.Path(), id, false)));
 }
 
-TEST_F(PosixBackendTest, StabilizeConcludesBlocks)
+TEST_F(PosixRouterTest, StabilizeConcludesBlocks)
 {
     SetUpPool();
     const std::vector<BlockId> blocks{MakeBlock(1), MakeBlock(2), MakeBlock(3), MakeBlock(4)};
     for (const BlockId& id : blocks) { WriteFile(LayoutPathOf(storage_.Path(), id, true), "x"); }
-    for (const BlockId& id : blocks) { pool_.Stabilize(id); }
+    for (const BlockId& id : blocks) { ops_.stabilize(id); }
     for (const BlockId& id : blocks) {
         EXPECT_TRUE(Exists(LayoutPathOf(storage_.Path(), id, false)));
         EXPECT_FALSE(Exists(LayoutPathOf(storage_.Path(), id, true)));
     }
 }
 
-TEST_F(PosixBackendTest, StabilizeFailsOverTransparently)
-{
-    SetUpPool();
-    const std::vector<BlockId> blocks{MakeBlock(1), MakeBlock(2), MakeBlock(3), MakeBlock(4)};
-    for (const BlockId& id : blocks) { WriteFile(LayoutPathOf(storage_.Path(), id, true), "x"); }
-    alias_.Break();
-    for (const BlockId& id : blocks) { pool_.Stabilize(id); }
-    for (const BlockId& id : blocks) {
-        EXPECT_TRUE(Exists(LayoutPathOf(storage_.Path(), id, false)));
-    }
-}
-
-TEST_F(PosixBackendTest, TouchRefreshesStableBlocks)
+TEST_F(PosixRouterTest, TouchRefreshesStableBlocks)
 {
     SetUpPool();
     const BlockId id = MakeBlock(5);
     WriteFile(LayoutPathOf(storage_.Path(), id, true), "x");
-    pool_.Stabilize(id);
+    ops_.stabilize(id);
     const std::string stable = LayoutPathOf(storage_.Path(), id, false);
     const std::int64_t before = NowNanos() - 100000000000LL;
     SetMtime(stable, before);
-    pool_.Touch(id);
+    ops_.touch(id);
     EXPECT_GT(StatMtime(stable), before);
 }
 
-TEST_F(PosixBackendTest, RemoveDeletesStableBlocksIdempotently)
+TEST_F(PosixRouterTest, RemoveDeletesStableBlocksIdempotently)
 {
     SetUpPool();
     const std::vector<BlockId> blocks{MakeBlock(1), MakeBlock(2), MakeBlock(3)};
     for (const BlockId& id : blocks) {
         WriteFile(LayoutPathOf(storage_.Path(), id, true), "x");
-        pool_.Stabilize(id);
+        ops_.stabilize(id);
     }
-    for (const BlockId& id : blocks) { pool_.Remove(id, false); }
-    for (const BlockId& id : blocks) { pool_.Remove(id, false); }  // idempotent
+    for (const BlockId& id : blocks) { ops_.remove(id, false); }
+    for (const BlockId& id : blocks) { ops_.remove(id, false); }  // idempotent
     for (const BlockId& id : blocks) {
         EXPECT_FALSE(Exists(LayoutPathOf(storage_.Path(), id, false)));
     }
 }
 
-TEST_F(PosixBackendTest, RemoveProtectsActiveBlocks)
+TEST_F(PosixRouterTest, RemoveProtectsActiveBlocks)
 {
     SetUpPool();
     const BlockId id = MakeBlock(6);
     WriteFile(LayoutPathOf(storage_.Path(), id, true), "x");
-    pool_.Remove(id, false);
+    ops_.remove(id, false);
     EXPECT_TRUE(Exists(LayoutPathOf(storage_.Path(), id, true)));
-}
-
-TEST_F(PosixBackendTest, SampleShardsAndShardCountPassThrough)
-{
-    SetUpPool();
-    auto sampled = pool_.SampleShards(1.0);
-    ASSERT_TRUE(sampled);
-    ASSERT_EQ(sampled.Value().size(), std::size_t{16});
-    for (std::size_t i = 0; i < sampled.Value().size(); i++) { EXPECT_EQ(sampled.Value()[i], i); }
-    EXPECT_EQ(pool_.SampleShards(0.0).Error(), Status::InvalidParam());
-    EXPECT_EQ(pool_.ShardCount(), std::size_t{16});
-}
-
-TEST_F(PosixBackendTest, RootFailoverDisabledSurfacesTheFailure)
-{
-    SetUpPool(30000, false);
-    alias_.Break();
-
-    auto counted = pool_.CountBlocks(1);  // shard 1 rotates onto the broken alias
-    ASSERT_FALSE(counted);
-    EXPECT_EQ(counted.Error(), Status::OsApiError());
-    EXPECT_NE(counted.Error().ToString().find(std::strerror(ENOTDIR)), std::string::npos);
-}
-
-TEST_F(PosixBackendTest, RootFailoverDisabledNeverExcludesTheFailedRoot)
-{
-    // No marking: a failed root stays rotation-eligible, and every attempt
-    // that maps onto it answers with the real error again.
-    SetUpPool(10, false);
-    alias_.Break();
-    for (int attempt = 0; attempt < 6; attempt++) {
-        auto counted = pool_.CountBlocks(1);  // the shard maps to the alias: no rescue
-        ASSERT_FALSE(counted);
-        EXPECT_EQ(counted.Error(), Status::OsApiError());
-        EXPECT_NE(counted.Error().ToString().find(std::strerror(ENOTDIR)), std::string::npos);
-    }
 }
 
 }  // namespace

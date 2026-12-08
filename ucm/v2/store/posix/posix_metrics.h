@@ -43,4 +43,10 @@ inline void ReportTouchPending(double value) { UC_REPORT("posix.touch.pending", 
 
 inline void ReportTouchBatch(double value) { UC_REPORT("posix.touch.batch", value); }
 
+inline void ReportTouchFailed(double value) { UC_REPORT("posix.touch.failed", value); }
+
+inline void ReportStabilizeFailed(double value) { UC_REPORT("posix.stabilize.failed", value); }
+
+inline void ReportRemoveFailed(double value) { UC_REPORT("posix.remove.failed", value); }
+
 }  // namespace UC::Store::PosixMetrics
