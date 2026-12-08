@@ -363,6 +363,30 @@ def test_dense_capacity_captured_before_engine_process_start(
         assert capacity["cache_buffer_capacity_gb"] == 20
 
 
+def test_dense_capacity_captures_default_local_engine_count():
+    patch = load_cpu_module(
+        "ucm/integration/vllm/patch/dense_dp_capacity_patch.py",
+        patch_or_inject=setattr,
+        when_imported=lambda _: lambda func: func,
+    )
+
+    class Manager:
+        def __init__(self, vllm_config, *, local_engine_count=8):
+            self.launch_count = local_engine_count
+            self.parallel = pickle.loads(pickle.dumps(vllm_config.parallel_config))
+
+    patch.patch_mp_engine_launch(NS(CoreEngineProcManager=Manager))
+    parallel_config = NS(
+        data_parallel_backend="mp",
+        distributed_executor_backend="mp",
+        data_parallel_external_lb=False,
+    )
+    config = NS(parallel_config=parallel_config, model_config=NS(is_moe=False))
+    manager = Manager(vllm_config=config)
+
+    assert manager.parallel._ucm_launch_local_dp_size == manager.launch_count == 8
+
+
 @pytest.mark.parametrize(
     "role,dp_index,owner",
     [("scheduler", 0, True), ("scheduler", 3, False), ("worker", 0, False)],

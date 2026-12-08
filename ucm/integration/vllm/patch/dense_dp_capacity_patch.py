@@ -30,9 +30,10 @@ def patch_mp_engine_launch(module):
 
     @wraps(original)
     def init(self, *args, **kwargs):
-        launch = launch_signature.bind(self, *args, **kwargs).arguments
-        local_count = launch["local_engine_count"]
-        config = launch["vllm_config"]
+        launch = launch_signature.bind(self, *args, **kwargs)
+        launch.apply_defaults()
+        local_count = launch.arguments["local_engine_count"]
+        config = launch.arguments["vllm_config"]
         parallel = config.parallel_config
         if (
             local_count > 1
