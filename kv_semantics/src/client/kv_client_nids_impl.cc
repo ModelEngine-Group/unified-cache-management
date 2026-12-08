@@ -38,8 +38,8 @@ namespace kv {
 
 namespace {
 
-// NIDS requires per-entry block lengths to be 512 byte aligned.
-constexpr std::uint64_t kEntryAlignmentBytes = 512;
+// NIDS requires registered region addresses and sizes to be 512 byte aligned.
+constexpr std::uint64_t kRegionAlignmentBytes = 512;
 constexpr const char* kRequestCanceled = "nids request canceled after a failure";
 // Default cap on IOs per request; the client never splits a request itself.
 constexpr std::size_t kDefaultMaxIoCount = 4096;
@@ -340,11 +340,9 @@ Status KvClientNidsImpl::BuildEntry(const KVBuffer& buffer, std::uint64_t keyLow
     if (region.size == 0) {
         return Status::Error(StatusCode::INVALID_ARGUMENT, "entry region size must be nonzero");
     }
-    if (region.size % kEntryAlignmentBytes != 0) {
-        return Status::Error(StatusCode::INVALID_ARGUMENT,
-                             "entry region size must be " + std::to_string(kEntryAlignmentBytes) +
-                                 " byte aligned, got " + std::to_string(region.size));
-    }
+    // Block length passes through as-is: the 512 multiple is the library's own
+    // contract, not a client-side one, so no client change is needed when the
+    // library relaxes it.
     if (region.size > std::numeric_limits<std::uint32_t>::max()) {
         return Status::Error(StatusCode::INVALID_ARGUMENT,
                              "entry region size exceeds the uint32 block length");
@@ -1166,11 +1164,11 @@ Status KvClientNidsImpl::RegisterRegions(const std::vector<MemoryRegion>& region
                 "nids accepts device (HBM) regions only, region " + std::to_string(index) +
                     " memoryType=" + std::to_string(static_cast<int>(region.memoryType)));
         }
-        if (region.addr == 0 || region.size == 0 || region.addr % kEntryAlignmentBytes != 0 ||
-            region.size % kEntryAlignmentBytes != 0) {
+        if (region.addr == 0 || region.size == 0 || region.addr % kRegionAlignmentBytes != 0 ||
+            region.size % kRegionAlignmentBytes != 0) {
             return Status::Error(StatusCode::INVALID_ARGUMENT,
                                  "region " + std::to_string(index) + " must be nonzero and " +
-                                     std::to_string(kEntryAlignmentBytes) + " byte aligned");
+                                     std::to_string(kRegionAlignmentBytes) + " byte aligned");
         }
         nidsRegions[index].addr = region.addr;
         nidsRegions[index].size = region.size;

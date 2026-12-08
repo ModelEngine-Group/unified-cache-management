@@ -497,13 +497,24 @@ TEST_F(KvClientNidsTest, EntryOutsideRegisteredRegionIsRejected)
     EXPECT_EQ(status.code, StatusCode::INVALID_ARGUMENT);
 }
 
-TEST_F(KvClientNidsTest, UnalignedBlockLengthIsRejected)
+TEST_F(KvClientNidsTest, UnalignedBlockLengthPassesThrough)
 {
+    // The 512 multiple is the library's contract, not the client's: an unaligned
+    // block length must reach nids_kv_put as-is, so no client change is needed
+    // once the library accepts them.
     const auto entries =
         std::vector<KVBuffer>{MakeBuffer(handle(), kBaseAddr, kBlockBytes - 1, 0, 1)};
     TaskId taskId = kInvalidTaskId;
-    const auto status = client_->StoreAsync(entries, taskId);
-    EXPECT_EQ(status.code, StatusCode::INVALID_ARGUMENT);
+    ASSERT_TRUE(client_->StoreAsync(entries, taskId).ok());
+    ASSERT_TRUE(WaitUntil([] { return nids_stub_call_count() >= 1; }))
+        << "the client worker never submitted the IO";
+
+    const auto* call = nids_stub_call(0);
+    ASSERT_NE(call, nullptr);
+    EXPECT_EQ(call->block_lengths[0], kBlockBytes - 1);
+
+    TaskResult result;
+    EXPECT_TRUE(client_->Wait(taskId, 1000, result).ok());
 }
 
 TEST_F(KvClientNidsTest, ControlCallsDoNotBlockSubmissions)
