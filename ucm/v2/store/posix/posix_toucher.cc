@@ -29,7 +29,7 @@
 
 namespace UC::Store {
 
-PosixToucher::PosixToucher(const PosixBackend& backend) noexcept : backend_{backend} {}
+PosixToucher::PosixToucher(PosixRouter::Ops ops) noexcept : ops_{std::move(ops)} {}
 
 PosixToucher::~PosixToucher()
 {
@@ -91,8 +91,7 @@ void PosixToucher::DrainLoop()
         // The whole batch as one job: the workforce is this machine's own
         // and the drain thread its only feeder, so the queue holds one
         // job at most, and the drain thread rides as one of the lanes.
-        executor_.ParallelFor(batch.size(),
-                              [&](std::size_t index) { backend_.Touch(batch[index]); });
+        executor_.ParallelFor(batch.size(), [&](std::size_t index) { ops_.touch(batch[index]); });
     }
 }
 

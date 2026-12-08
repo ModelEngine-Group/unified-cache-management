@@ -28,7 +28,7 @@
 
 namespace UC::Store {
 
-PosixFinalizer::PosixFinalizer(const PosixBackend& backend) noexcept : backend_{backend} {}
+PosixFinalizer::PosixFinalizer(PosixRouter::Ops ops) noexcept : ops_{std::move(ops)} {}
 
 PosixFinalizer::~PosixFinalizer()
 {
@@ -98,11 +98,11 @@ void PosixFinalizer::DrainLoop()
             if (batch[index].second == Intent::kGone) {
                 // The invalidation move: a failed write never surfaces, so
                 // both forms go whatever the block's prior visibility was.
-                backend_.Remove(blockId, true);
-                backend_.Remove(blockId, false);
+                ops_.remove(blockId, true);
+                ops_.remove(blockId, false);
                 return;
             }
-            backend_.Stabilize(blockId);
+            ops_.stabilize(blockId);
         });
     }
 }

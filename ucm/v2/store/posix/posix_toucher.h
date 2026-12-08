@@ -29,8 +29,8 @@
 #include <thread>
 #include <unordered_set>
 #include <vector>
-#include "posix_backend.h"
 #include "posix_executor.h"
+#include "posix_router.h"
 #include "status/status.h"
 #include "type/block.h"
 
@@ -53,10 +53,10 @@ namespace UC::Store {
 class PosixToucher {
 public:
     /**
-     * @brief Adopts the pool it serves.
-     * @note The backend must outlive this machine; never throws.
+     * @brief Adopts the router's operations seam it serves.
+     * @note The router must outlive this machine; never throws.
      */
-    explicit PosixToucher(const PosixBackend& backend) noexcept;
+    explicit PosixToucher(PosixRouter::Ops ops) noexcept;
     /**
      * @brief Signals the stop, wakes the drain thread and joins it.
      */
@@ -84,7 +84,7 @@ public:
 private:
     void DrainLoop();
 
-    const PosixBackend& backend_;         // declared first: outlives this machine
+    PosixRouter::Ops ops_;                // declared first: the bound router outlives this machine
     PosixExecutor executor_;              // this machine's own refresh workforce
     std::unordered_set<BlockId> pending_; /* under mutex_ */
     std::mutex mutex_;

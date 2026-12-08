@@ -34,7 +34,7 @@
 #include <thread>
 #include <unistd.h>
 #include <vector>
-#include "posix_backend.h"
+#include "posix_router.h"
 #include "status/status.h"
 #include "testing_posix.h"
 #include "type/block.h"
@@ -88,8 +88,8 @@ protected:
     void SetUp() override
     {
         RequireDirectRoot();
-        ASSERT_EQ(backend_.Setup(BackendConfigOf({root_.Path()}, 0)), Status::Ok());
-        finalizer_ = std::make_unique<PosixFinalizer>(backend_);
+        ASSERT_EQ(router_.Setup(RouterConfigOf({root_.Path()})), Status::Ok());
+        finalizer_ = std::make_unique<PosixFinalizer>(router_.MakeOps());
         ASSERT_EQ(finalizer_->Setup(4), Status::Ok());
     }
 
@@ -101,7 +101,7 @@ protected:
     {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
         for (;;) {
-            if (backend_.Exists(key)) { return true; }
+            if (ops_.exists(key)) { return true; }
             if (std::chrono::steady_clock::now() > deadline) { return false; }
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
@@ -113,7 +113,7 @@ protected:
     {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
         for (;;) {
-            if (!backend_.Exists(key) && !FilePresent(LayoutPathOf(root_.Path(), key, true))) {
+            if (!ops_.exists(key) && !FilePresent(LayoutPathOf(root_.Path(), key, true))) {
                 return true;
             }
             if (std::chrono::steady_clock::now() > deadline) { return false; }
@@ -122,7 +122,8 @@ protected:
     }
 
     TempRoot root_;
-    PosixBackend backend_;
+    PosixRouter router_;
+    PosixRouter::Ops ops_{router_.MakeOps()};
     std::unique_ptr<PosixFinalizer> finalizer_;
 };
 
@@ -219,7 +220,7 @@ TEST_F(PosixFinalizerTest, SerialWidthWalksOnTheCallerAlone)
 {
     // A width of 1 assembles no workers: the drain thread alone carries
     // every conclusion, and the moves still land.
-    PosixFinalizer serial(backend_);
+    PosixFinalizer serial(router_.MakeOps());
     ASSERT_EQ(serial.Setup(1), Status::Ok());
     std::vector<BlockId> keys;
     for (std::uint64_t seed = 100; seed < 108; ++seed) {

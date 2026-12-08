@@ -62,7 +62,7 @@ struct FrontOutcome {
  * claims, so the stop costs at most one extra wave of in-flight round
  * trips over the serial walk.
  */
-FrontOutcome WalkToFront(const PosixBackend& backend, PosixExecutor& executor,
+FrontOutcome WalkToFront(const PosixRouter::Ops& ops, PosixExecutor& executor,
                          const std::vector<BlockId>& blockIds, bool stopOnMiss)
 {
     const std::size_t count = blockIds.size();
@@ -71,7 +71,7 @@ FrontOutcome WalkToFront(const PosixBackend& backend, PosixExecutor& executor,
     std::atomic<std::size_t> sharedMiss{kNone};
     executor.ParallelFor(count, [&](std::size_t index) {
         if (stopOnMiss && index >= sharedMiss.load(std::memory_order_relaxed)) { return; }
-        if (backend.Exists(blockIds[index])) {
+        if (ops.exists(blockIds[index])) {
             outcome.hits[index] = 1;
         } else if (stopOnMiss) {
             Lower(sharedMiss, index);
@@ -94,7 +94,7 @@ struct BackOutcome {
  * stopping at the first hit: everything deeper than it was already probed
  * and missed, so that hit is the largest hit index by definition.
  */
-BackOutcome WalkToBack(const PosixBackend& backend, PosixExecutor& executor,
+BackOutcome WalkToBack(const PosixRouter::Ops& ops, PosixExecutor& executor,
                        const std::vector<BlockId>& blockIds)
 {
     const std::size_t count = blockIds.size();
@@ -104,7 +104,7 @@ BackOutcome WalkToBack(const PosixBackend& backend, PosixExecutor& executor,
         // Walk order is the position: 0 is the deepest block, count - 1 the first.
         if (position > sharedHit.load(std::memory_order_relaxed)) { return; }
         // A hit ends everything shallower; a miss walks on.
-        if (backend.Exists(blockIds[count - 1 - position])) { Lower(sharedHit, position); }
+        if (ops.exists(blockIds[count - 1 - position])) { Lower(sharedHit, position); }
     });
     outcome.firstHit = sharedHit.load(std::memory_order_relaxed);
     return outcome;
@@ -112,19 +112,19 @@ BackOutcome WalkToBack(const PosixBackend& backend, PosixExecutor& executor,
 
 }  // namespace
 
-PosixProber::PosixProber(const PosixBackend& backend) noexcept : backend_{backend} {}
+PosixProber::PosixProber(PosixRouter::Ops ops) noexcept : ops_{std::move(ops)} {}
 
 Status PosixProber::Setup(std::size_t threads) { return executor_.Setup(threads); }
 
 std::vector<std::uint8_t> PosixProber::ProbeAll(const std::vector<BlockId>& blockIds)
 {
-    FrontOutcome walked = WalkToFront(backend_, executor_, blockIds, false);
+    FrontOutcome walked = WalkToFront(ops_, executor_, blockIds, false);
     return std::move(walked.hits);
 }
 
 std::int64_t PosixProber::ProbeOnPrefix(const std::vector<BlockId>& blockIds)
 {
-    FrontOutcome walked = WalkToFront(backend_, executor_, blockIds, true);
+    FrontOutcome walked = WalkToFront(ops_, executor_, blockIds, true);
     // The stop lands on whichever index a serial walk would have reached
     // first: a miss anywhere truncates the run at itself.
     const std::int64_t run = (walked.firstMiss == kNone)
@@ -135,7 +135,7 @@ std::int64_t PosixProber::ProbeOnPrefix(const std::vector<BlockId>& blockIds)
 
 std::int64_t PosixProber::ProbeOnReverse(const std::vector<BlockId>& blockIds)
 {
-    BackOutcome walked = WalkToBack(backend_, executor_, blockIds);
+    BackOutcome walked = WalkToBack(ops_, executor_, blockIds);
     if (walked.firstHit == kNone) { return std::int64_t{-1}; }
     return static_cast<std::int64_t>(blockIds.size() - 1 - walked.firstHit);
 }

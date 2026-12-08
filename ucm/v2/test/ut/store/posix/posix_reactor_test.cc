@@ -35,8 +35,8 @@
 #include <thread>
 #include <unistd.h>
 #include <vector>
-#include "posix_backend.h"
 #include "posix_config.h"
+#include "posix_router.h"
 #include "status/status.h"
 #include "testing_posix.h"
 #include "type/block.h"
@@ -96,10 +96,10 @@ protected:
     void SetUp() override
     {
         RequireDirectRoot();
-        // The pool's Open carries O_DIRECT from its own configuration; the
+        // The router's Open carries O_DIRECT from its own configuration; the
         // buffered default keeps the suite's payloads free of the alignment
-        // discipline, and the direct cases re-set the pool themselves.
-        ASSERT_EQ(backend_.Setup(BackendConfigOf({root_.Path()}, 0, true, false)), Status::Ok());
+        // discipline, and the direct cases re-set the router themselves.
+        ASSERT_EQ(router_.Setup(RouterConfigOf({root_.Path()}, false)), Status::Ok());
         cfg_.blockSize = kBlock;
         cfg_.ioDepth = 4;
         cfg_.ioEngine = "psync";
@@ -110,7 +110,7 @@ protected:
 
     void Assemble()
     {
-        reactor_ = std::make_unique<PosixReactor>(backend_, cfg_);
+        reactor_ = std::make_unique<PosixReactor>(router_.MakeOps(), cfg_);
         ASSERT_EQ(reactor_->Setup(), Status::Ok());
     }
 
@@ -134,7 +134,8 @@ protected:
 
     TempRoot root_;
     PosixConfig cfg_{};
-    PosixBackend backend_;
+    PosixRouter router_;
+    PosixRouter::Ops ops_{router_.MakeOps()};
     std::unique_ptr<PosixReactor> reactor_;
 };
 
@@ -150,8 +151,8 @@ TEST_F(PosixReactorTest, DumpThenLoadRoundTrip)
     ASSERT_EQ(reactor_->Dump(1, std::move(dump)), Status::Ok());
     EXPECT_EQ(reactor_->Wait(1), Status::Ok());
     // The reactor is the data plane alone: the pipeline's FinishDump is
-    // what concludes the write, and the backend call is its substance.
-    backend_.Stabilize(key);
+    // what concludes the write, and the router call is its substance.
+    ops_.stabilize(key);
 
     std::vector<std::byte> back(kBlock, std::byte{0});
     JobDescriptor load;
@@ -165,20 +166,20 @@ TEST_F(PosixReactorTest, DumpThenLoadRoundTrip)
 TEST_F(PosixReactorTest, DirectIoRoundTrip)
 {
     // The whole path is 512-aligned, so the engine carries O_DIRECT; the
-    // pool's open hands the flag straight through, and the content must
+    // router's open hands the flag straight through, and the content must
     // come back whole.
     const BlockId key = MakeBlock(2);
     AlignedBuffer payload(kBlock);
     FillPattern(payload.Data(), payload.Size(), 0xa7);
 
-    ASSERT_EQ(backend_.Setup(BackendConfigOf({root_.Path()}, 0, true, true)), Status::Ok());
+    ASSERT_EQ(router_.Setup(RouterConfigOf({root_.Path()}, true)), Status::Ok());
     Assemble();
     JobDescriptor dump;
     dump.blockIds = {key};
     dump.payloads.push_back(WholeBlock(payload.Data(), kBlock));
     ASSERT_EQ(reactor_->Dump(1, std::move(dump)), Status::Ok());
     EXPECT_EQ(reactor_->Wait(1), Status::Ok());
-    backend_.Stabilize(key);
+    ops_.stabilize(key);
 
     AlignedBuffer back(kBlock);
     std::memset(back.Data(), 0, back.Size());
@@ -207,7 +208,7 @@ TEST_F(PosixReactorTest, SegmentsLandAtTheirOffsets)
     });
     ASSERT_EQ(reactor_->Dump(1, std::move(dump)), Status::Ok());
     EXPECT_EQ(reactor_->Wait(1), Status::Ok());
-    backend_.Stabilize(key);
+    ops_.stabilize(key);
 
     // The file carries exactly the extent the payload wrote: the segments at
     // their offsets, sparse zeros in the holes around them, nothing past
@@ -285,7 +286,7 @@ TEST_F(PosixReactorTest, OneMissingBlockFailsTheWholeJob)
     dump.payloads.push_back(WholeBlock(payload.data(), kBlock));
     ASSERT_EQ(reactor_->Dump(1, std::move(dump)), Status::Ok());
     EXPECT_EQ(reactor_->Wait(1), Status::Ok());
-    backend_.Stabilize(present);
+    ops_.stabilize(present);
 
     std::vector<std::byte> first(kBlock);
     std::vector<std::byte> second(kBlock);
@@ -419,7 +420,7 @@ TEST_F(PosixReactorTest, SerialOpenWidthStaysCorrect)
     }
     ASSERT_EQ(reactor_->Dump(1, std::move(dump)), Status::Ok());
     EXPECT_EQ(reactor_->Wait(1), Status::Ok());
-    for (const BlockId& key : keys) { backend_.Stabilize(key); }
+    for (const BlockId& key : keys) { ops_.stabilize(key); }
 
     std::vector<std::byte> back(n * kBlock, std::byte{0});
     JobDescriptor load;
@@ -450,7 +451,7 @@ TEST_F(PosixReactorTest, WideBatchRidesTheOpenWorkforce)
     }
     ASSERT_EQ(reactor_->Dump(1, std::move(dump)), Status::Ok());
     EXPECT_EQ(reactor_->Wait(1), Status::Ok());
-    for (const BlockId& key : keys) { backend_.Stabilize(key); }
+    for (const BlockId& key : keys) { ops_.stabilize(key); }
 
     std::vector<std::byte> back(n * kBlock, std::byte{0});
     JobDescriptor load;
@@ -461,105 +462,6 @@ TEST_F(PosixReactorTest, WideBatchRidesTheOpenWorkforce)
     ASSERT_EQ(reactor_->Load(2, std::move(load)), Status::Ok());
     EXPECT_EQ(reactor_->Wait(2), Status::Ok());
     EXPECT_EQ(back, payload);
-}
-
-TEST_F(PosixReactorTest, FailedOpenRemapsOntoTheHealthyRoot)
-{
-    // The failover rides the backend's own open. The second root is
-    // another address of the same storage -- the premise the backend holds
-    // every root to -- and degrading it to a regular file makes every open
-    // under it answer ENOTDIR, an open error rather than a miss: a block
-    // drawn there is switched onto the first root inside the backend's open
-    // and lands, and the load that follows walks the same road.
-    reactor_.reset();
-    const std::string& real = root_.Path();
-    const std::string alias =
-        ::testing::TempDir() + "ucm_posix_reactor_alias_" + std::to_string(::getpid());
-    ::unlink(alias.c_str());  // a leftover of an earlier run must not stand in the way
-    ASSERT_EQ(::symlink(real.c_str(), alias.c_str()), 0);
-    ASSERT_EQ(backend_.Setup(BackendConfigOf({real, alias}, 0, true, false)), Status::Ok());
-    Assemble();
-
-    // Degrade the alias: the symlink becomes a regular file, so any block
-    // path drawn through it fails with ENOTDIR.
-    ASSERT_EQ(::unlink(alias.c_str()), 0);
-    const std::int32_t plug = ::open(alias.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
-    ASSERT_GE(plug, 0);
-    ::close(plug);
-
-    const std::size_t n = 2;
-    std::vector<BlockId> keys;
-    std::vector<std::byte> payload(n * kBlock);
-    for (std::size_t i = 0; i < n; ++i) {
-        keys.push_back(MakeBlock(200 + i));
-        FillPattern(payload.data() + i * kBlock, kBlock, static_cast<std::uint8_t>(0x90 + i));
-    }
-    JobDescriptor dump;
-    dump.blockIds = keys;
-    for (std::size_t i = 0; i < n; ++i) {
-        dump.payloads.push_back(WholeBlock(payload.data() + i * kBlock, kBlock));
-    }
-    ASSERT_EQ(reactor_->Dump(1, std::move(dump)), Status::Ok());
-    EXPECT_EQ(reactor_->Wait(1), Status::Ok());
-    for (const BlockId& key : keys) { backend_.Stabilize(key); }
-
-    // The blocks live on the real root alone: the degraded address never
-    // gained a file.
-    for (std::size_t i = 0; i < n; ++i) {
-        EXPECT_EQ(::access(LayoutPathOf(real, keys[i], false).c_str(), F_OK), 0);
-        EXPECT_NE(::access(LayoutPathOf(alias, keys[i], false).c_str(), F_OK), 0);
-    }
-
-    std::vector<std::byte> back(n * kBlock, std::byte{0});
-    JobDescriptor load;
-    load.blockIds = keys;
-    for (std::size_t i = 0; i < n; ++i) {
-        load.payloads.push_back(WholeBlock(back.data() + i * kBlock, kBlock));
-    }
-    ASSERT_EQ(reactor_->Load(2, std::move(load)), Status::Ok());
-    EXPECT_EQ(reactor_->Wait(2), Status::Ok());
-    EXPECT_EQ(back, payload);
-    ::unlink(alias.c_str());
-}
-
-TEST_F(PosixReactorTest, RootFailoverDisabledSettlesWithTheRealError)
-{
-    // FailedOpenRemapsOntoTheHealthyRoot with the machinery off.
-    reactor_.reset();
-    const std::string& real = root_.Path();
-    const std::string alias =
-        ::testing::TempDir() + "ucm_posix_reactor_strict_" + std::to_string(::getpid());
-    ::unlink(alias.c_str());
-    ASSERT_EQ(::symlink(real.c_str(), alias.c_str()), 0);
-    ASSERT_EQ(backend_.Setup(BackendConfigOf({real, alias}, 0, false, false)), Status::Ok());
-    Assemble();
-
-    // Degrade the alias: the symlink becomes a regular file, so any block
-    // path drawn through it fails with ENOTDIR.
-    ASSERT_EQ(::unlink(alias.c_str()), 0);
-    const std::int32_t plug = ::open(alias.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
-    ASSERT_GE(plug, 0);
-    ::close(plug);
-
-    const std::size_t n = 2;
-    std::vector<BlockId> keys;
-    std::vector<std::byte> payload(n * kBlock);
-    for (std::size_t i = 0; i < n; ++i) {
-        keys.push_back(MakeBlock(400 + i));
-        FillPattern(payload.data() + i * kBlock, kBlock, static_cast<std::uint8_t>(0xb0 + i));
-    }
-    JobDescriptor dump;
-    dump.blockIds = keys;
-    for (std::size_t i = 0; i < n; ++i) {
-        dump.payloads.push_back(WholeBlock(payload.data() + i * kBlock, kBlock));
-    }
-    ASSERT_EQ(reactor_->Dump(1, std::move(dump)), Status::Ok());
-
-    const Status verdict = reactor_->Wait(1);
-    ASSERT_EQ(verdict, Status::OsApiError());
-    EXPECT_NE(verdict.ToString().find(std::strerror(ENOTDIR)), std::string::npos);
-    EXPECT_EQ(verdict.ToString().find("root failover is disabled"), std::string::npos);
-    ::unlink(alias.c_str());
 }
 
 TEST_F(PosixReactorTest, ChunkedRoundTripWithSegmentStraddling)
@@ -598,7 +500,7 @@ TEST_F(PosixReactorTest, ChunkedRoundTripWithSegmentStraddling)
     });
     ASSERT_EQ(reactor_->Dump(1, std::move(dump)), Status::Ok());
     EXPECT_EQ(reactor_->Wait(1), Status::Ok());
-    backend_.Stabilize(key);
+    ops_.stabilize(key);
 
     // The file carries exactly the extent the payload wrote: 4MiB, the
     // third segment's end. The whole-block load reads it whole -- it cuts
@@ -664,7 +566,7 @@ TEST_F(PosixReactorTest, ChunkFloorZeroKeepsBlocksWhole)
     dump.payloads.push_back(WholeBlock(payload.data(), 4 * kMb));
     ASSERT_EQ(reactor_->Dump(1, std::move(dump)), Status::Ok());
     EXPECT_EQ(reactor_->Wait(1), Status::Ok());
-    backend_.Stabilize(key);
+    ops_.stabilize(key);
 
     std::vector<std::byte> back(4 * kMb, std::byte{0});
     JobDescriptor load;
@@ -678,10 +580,10 @@ TEST_F(PosixReactorTest, ChunkFloorZeroKeepsBlocksWhole)
 TEST_F(PosixReactorTest, DirectIoChunkedRoundTrip)
 {
     // The whole 4MiB path is 512-aligned, so the cuts land on 1MiB
-    // multiples and every piece stays direct-IO shaped: the pool's open
+    // multiples and every piece stays direct-IO shaped: the router's open
     // hands the flag straight through, and the content must come back
     // whole.
-    ASSERT_EQ(backend_.Setup(BackendConfigOf({root_.Path()}, 0, true, true)), Status::Ok());
+    ASSERT_EQ(router_.Setup(RouterConfigOf({root_.Path()}, true)), Status::Ok());
     cfg_.blockSize = 4 * kMb;
     cfg_.ioChunkBytes = kMb;
     Assemble();
@@ -694,7 +596,7 @@ TEST_F(PosixReactorTest, DirectIoChunkedRoundTrip)
     dump.payloads.push_back(WholeBlock(payload.Data(), payload.Size()));
     ASSERT_EQ(reactor_->Dump(1, std::move(dump)), Status::Ok());
     EXPECT_EQ(reactor_->Wait(1), Status::Ok());
-    backend_.Stabilize(key);
+    ops_.stabilize(key);
 
     AlignedBuffer back(4 * kMb);
     std::memset(back.Data(), 0, back.Size());
@@ -763,7 +665,7 @@ TEST_F(PosixReactorTest, IoTimeoutZeroKeepsCurrentBehavior)
     dump.payloads.push_back(WholeBlock(payload.data(), payload.size()));
     ASSERT_EQ(reactor_->Dump(1, std::move(dump)), Status::Ok());
     EXPECT_EQ(reactor_->Wait(1), Status::Ok());
-    backend_.Stabilize(key);
+    ops_.stabilize(key);
 
     std::vector<std::byte> back(kBlock, std::byte{0});
     JobDescriptor load;

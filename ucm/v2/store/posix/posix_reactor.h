@@ -35,8 +35,8 @@
 #include <utility>
 #include <vector>
 #include "file/io/io_engine.h"
-#include "posix_backend.h"
 #include "posix_config.h"
+#include "posix_router.h"
 #include "status/status.h"
 #include "store.h"
 
@@ -61,10 +61,11 @@ namespace UC::Store {
 class PosixReactor {
 public:
     /**
-     * @brief Adopts the pool it serves and the assembly configuration.
-     * @note The backend must outlive this machine; never throws.
+     * @brief Adopts the router's operations seam it serves and the assembly
+     *        configuration.
+     * @note The router must outlive this machine; never throws.
      */
-    PosixReactor(const PosixBackend& backend, PosixConfig cfg) noexcept;
+    PosixReactor(PosixRouter::Ops ops, PosixConfig cfg) noexcept;
     ~PosixReactor();
 
     /**
@@ -201,7 +202,7 @@ private:
      * keeps the payload whole. */
     static std::vector<IoChunk> CutPayload(const BlockPayload& payload, std::size_t chunkBytes);
 
-    const PosixBackend& backend_;  // declared first: outlives this machine
+    PosixRouter::Ops ops_;  // declared first: the bound router outlives this machine
     PosixConfig cfg_;
     std::unique_ptr<Transfer::IoEngine> io_;
     std::unordered_map<std::size_t, JobShell> jobs_;  // caller's view, same id space

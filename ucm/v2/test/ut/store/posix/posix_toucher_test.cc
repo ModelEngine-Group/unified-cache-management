@@ -34,7 +34,7 @@
 #include <thread>
 #include <unistd.h>
 #include <vector>
-#include "posix_backend.h"
+#include "posix_router.h"
 #include "status/status.h"
 #include "testing_posix.h"
 #include "type/block.h"
@@ -87,8 +87,8 @@ protected:
     void SetUp() override
     {
         RequireDirectRoot();
-        ASSERT_EQ(backend_.Setup(BackendConfigOf({root_.Path()}, 0)), Status::Ok());
-        toucher_ = std::make_unique<PosixToucher>(backend_);
+        ASSERT_EQ(router_.Setup(RouterConfigOf({root_.Path()})), Status::Ok());
+        toucher_ = std::make_unique<PosixToucher>(router_.MakeOps());
         ASSERT_EQ(toucher_->Setup(4), Status::Ok());
     }
 
@@ -106,7 +106,7 @@ protected:
     }
 
     TempRoot root_;
-    PosixBackend backend_;
+    PosixRouter router_;
     std::unique_ptr<PosixToucher> toucher_;
 };
 

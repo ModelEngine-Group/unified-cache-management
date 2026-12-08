@@ -33,8 +33,8 @@
 
 namespace UC::Store {
 
-PosixReactor::PosixReactor(const PosixBackend& backend, PosixConfig cfg) noexcept
-    : backend_{backend}, cfg_{std::move(cfg)}
+PosixReactor::PosixReactor(PosixRouter::Ops ops, PosixConfig cfg) noexcept
+    : ops_{std::move(ops)}, cfg_{std::move(cfg)}
 {
 }
 
@@ -311,7 +311,7 @@ PosixReactor::OpenOutcome PosixReactor::OpenBlock(const OpenTask& task)
     BlockState& state = task.record->blocks[task.block];
     // The state is the lane's for the task's duration: the reactor reads it
     // only once the outcome crosses back.
-    const Expected<std::int32_t> opened = backend_.Open(state.key, task.record->write);
+    const Expected<std::int32_t> opened = ops_.open(state.key, task.record->write);
     if (!opened) { return OpenOutcome{task.record, task.block, opened.Error()}; }
     state.fd = opened.Value();
     return OpenOutcome{task.record, task.block, Status::Ok()};

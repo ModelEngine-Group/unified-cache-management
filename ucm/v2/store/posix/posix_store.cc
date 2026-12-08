@@ -32,7 +32,7 @@ Status PosixStore::Setup(const Dict& config)
     auto parsed = PosixConfig::From(config);
     if (!parsed) { return parsed.Error(); }
     cfg_ = std::move(parsed.Value());
-    if (Status st = backend_.Setup(cfg_); st.Failure()) { return st; }
+    if (Status st = router_.Setup(cfg_); st.Failure()) { return st; }
     if (cfg_.capacity > 0) {
         UC_WARN(
             "posix store: posix_capacity={} is not enforced yet -- capacity governance is not "
@@ -41,26 +41,26 @@ Status PosixStore::Setup(const Dict& config)
     }
     // A fresh machine per attempt keeps a failed Setup retryable.
     if (cfg_.llmRole != "worker") {
-        prober_ = std::make_unique<PosixProber>(backend_);
+        prober_ = std::make_unique<PosixProber>(router_.MakeOps());
         if (Status st = prober_->Setup(cfg_.lookupThreads); st.Failure()) {
             prober_.reset();
             return st;
         }
         if (cfg_.hotnessRefresh) {
-            toucher_ = std::make_unique<PosixToucher>(backend_);
+            toucher_ = std::make_unique<PosixToucher>(router_.MakeOps());
             if (Status st = toucher_->Setup(cfg_.refreshThreads); st.Failure()) {
                 toucher_.reset();
                 return st;
             }
         }
-        finalizer_ = std::make_unique<PosixFinalizer>(backend_);
+        finalizer_ = std::make_unique<PosixFinalizer>(router_.MakeOps());
         if (Status st = finalizer_->Setup(cfg_.finalizeThreads); st.Failure()) {
             finalizer_.reset();
             return st;
         }
         return Status::Ok();
     }
-    reactor_ = std::make_unique<PosixReactor>(backend_, cfg_);
+    reactor_ = std::make_unique<PosixReactor>(router_.MakeOps(), cfg_);
     if (Status st = reactor_->Setup(); st.Failure()) {
         reactor_.reset();
         return st;

@@ -122,7 +122,7 @@ inline const std::string& NonDirectBase()
 inline void RequireDirectRoot()
 {
     if (OdirectBase().empty()) {
-        GTEST_SKIP() << "no O_DIRECT-capable directory found for the posix backend tests";
+        GTEST_SKIP() << "no O_DIRECT-capable directory found for the posix store tests";
     }
 }
 
@@ -172,31 +172,24 @@ private:
 };
 
 /**
- * @brief Assembly configuration for a backend pool in tests: a one-hex-character
+ * @brief Assembly configuration for a router in tests: a one-hex-character
  *        shard geometry with split suffix mode off.
  *
- * @param roots          Backend roots of the pool.
- * @param cooldownMillis Re-probe cooldown of an unhealthy channel, milliseconds.
- * @param rootFailover   false turns the channel switching and the re-probe
- *                       threads off.
- * @param ioDirect       false opens every block's file buffered, without
- *                       O_DIRECT.
+ * @param roots    Router roots: the first is the storage, the rest alias it.
+ * @param ioDirect false opens every block's file buffered, without
+ *                 O_DIRECT.
  */
-inline PosixConfig BackendConfigOf(const std::vector<std::string>& roots,
-                                   std::int64_t cooldownMillis = 30000, bool rootFailover = true,
-                                   bool ioDirect = true)
+inline PosixConfig RouterConfigOf(const std::vector<std::string>& roots, bool ioDirect = true)
 {
     PosixConfig cfg;
     cfg.rootPaths = roots;
     cfg.shardBytes = 1;
     cfg.suffixMode = false;
-    cfg.reprobeCooldownMs = cooldownMillis;
-    cfg.rootFailover = rootFailover;
     cfg.ioDirect = ioDirect;
     return cfg;
 }
 
-/* The layout geometry every test pool picks (see BackendConfigOf): a
+/* The layout geometry every test router picks (see RouterConfigOf): a
  * one-hex-character shard split with suffix mode off. */
 inline const PosixLayout& LayoutOf()
 {

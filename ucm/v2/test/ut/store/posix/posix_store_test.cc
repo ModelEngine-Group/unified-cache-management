@@ -689,27 +689,6 @@ TEST_F(PosixStoreTest, HotnessRefreshDisabledByConfig)
     }
 }
 
-TEST_F(PosixStoreTest, RootFailoverDisabledByConfig)
-{
-    // The knob runs the whole way down; the healthy path is unchanged.
-    PosixStore worker;
-    Dict config = ConfigOf(root_.Path(), "worker");
-    config.Set("posix_root_failover", false);
-    ASSERT_EQ(worker.Setup(config), Status::Ok());
-
-    const BlockId key = MakeBlock(19);
-    std::vector<std::byte> payload(kBlock);
-    FillPattern(payload.data(), payload.size(), 0x5a);
-    ASSERT_EQ(scheduler_.PrepareDump({key}), Status::Ok());
-    JobDescriptor job;
-    job.blockIds = {key};
-    job.payloads.push_back(BlockPayload{{payload.data()}, {kBlock}, {0}});
-    ASSERT_EQ(worker.Dump(1, std::move(job)), Status::Ok());
-    ASSERT_EQ(worker.Wait(1), Status::Ok());
-    scheduler_.FinishDump({key}, true);
-    ASSERT_TRUE(LookupSettlesTo(scheduler_, key, 1));
-}
-
 TEST_F(PosixStoreTest, ConcurrentWritersOfOneBlockConverge)
 {
     // Two worker-side dump jobs of the same content-addressed block, one

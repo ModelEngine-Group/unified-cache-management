@@ -32,7 +32,7 @@
 #include <thread>
 #include <unistd.h>
 #include <vector>
-#include "posix_backend.h"
+#include "posix_router.h"
 #include "status/status.h"
 #include "testing_posix.h"
 #include "type/block.h"
@@ -66,8 +66,8 @@ protected:
     void SetUp() override
     {
         RequireDirectRoot();
-        ASSERT_EQ(backend_.Setup(BackendConfigOf({root_.Path()}, 0)), Status::Ok());
-        prober_ = std::make_unique<PosixProber>(backend_);
+        ASSERT_EQ(router_.Setup(RouterConfigOf({root_.Path()})), Status::Ok());
+        prober_ = std::make_unique<PosixProber>(router_.MakeOps());
         ASSERT_EQ(prober_->Setup(4), Status::Ok());
     }
 
@@ -82,7 +82,7 @@ protected:
     }
 
     TempRoot root_;
-    PosixBackend backend_;
+    PosixRouter router_;
     std::unique_ptr<PosixProber> prober_;
 };
 
@@ -152,7 +152,7 @@ TEST_F(PosixProberTest, SerialWidthWalksOnTheCallerAlone)
 {
     // A width of 1 assembles no workers: the caller alone walks, and the
     // verdicts are the same as the parallel ones.
-    PosixProber serial(backend_);
+    PosixProber serial(router_.MakeOps());
     ASSERT_EQ(serial.Setup(1), Status::Ok());
     std::vector<BlockId> keys;
     for (std::uint64_t seed = 140; seed < 160; ++seed) { keys.push_back(MakeBlock(seed)); }

@@ -75,7 +75,7 @@ class TempAlias {
 public:
     explicit TempAlias(const std::string& target)
     {
-        std::string pattern = ::testing::TempDir() + "ucm_backend_pool_alias_XXXXXX";
+        std::string pattern = ::testing::TempDir() + "ucm_router_alias_XXXXXX";
         std::vector<char> buffer(pattern.begin(), pattern.end());
         buffer.push_back('\0');
         const std::int32_t fd = ::mkstemp(buffer.data());
@@ -143,31 +143,28 @@ protected:
 
     std::vector<std::string> Roots() const { return {storage_.Path(), alias_.Path()}; }
 
-    void SetUpPool(std::int64_t cooldownMillis = 30000, bool rootFailover = true)
-    {
-        ASSERT_TRUE(router_.Setup(BackendConfigOf(Roots(), cooldownMillis, rootFailover)).Success());
-    }
+    void SetUpRouter() { ASSERT_TRUE(router_.Setup(RouterConfigOf(Roots())).Success()); }
 };
 
 TEST_F(PosixRouterTest, SetupRejectsInvalidArguments)
 {
-    const Status empty = router_.Setup(BackendConfigOf({}));
+    const Status empty = router_.Setup(RouterConfigOf({}));
     EXPECT_EQ(empty, Status::InvalidParam());
-    const Status blank = router_.Setup(BackendConfigOf({""}));
+    const Status blank = router_.Setup(RouterConfigOf({""}));
     EXPECT_EQ(blank, Status::InvalidParam());
-    PosixConfig noShard = BackendConfigOf(Roots());
+    PosixConfig noShard = RouterConfigOf(Roots());
     noShard.shardBytes = 0;
     const Status none = router_.Setup(noShard);
     EXPECT_EQ(none, Status::InvalidParam());
-    PosixConfig beyondShard = BackendConfigOf(Roots());
+    PosixConfig beyondShard = RouterConfigOf(Roots());
     beyondShard.shardBytes = 5;
     const Status beyond = router_.Setup(beyondShard);
     EXPECT_EQ(beyond, Status::InvalidParam());
-    PosixConfig strayShard = BackendConfigOf(Roots());
+    PosixConfig strayShard = RouterConfigOf(Roots());
     strayShard.shardBytes = 17;
     const Status geometry = router_.Setup(strayShard);
     EXPECT_EQ(geometry, Status::InvalidParam());
-    PosixConfig hugeShard = BackendConfigOf(Roots());
+    PosixConfig hugeShard = RouterConfigOf(Roots());
     hugeShard.shardBytes = std::size_t{std::numeric_limits<std::uint32_t>::max()} + 1;
     const Status overflow = router_.Setup(hugeShard);
     EXPECT_EQ(overflow, Status::InvalidParam());
@@ -176,7 +173,7 @@ TEST_F(PosixRouterTest, SetupRejectsInvalidArguments)
 TEST_F(PosixRouterTest, SetupRejectsDifferentStorage)
 {
     TempRoot other;
-    const Status setup = router_.Setup(BackendConfigOf({storage_.Path(), other.Path()}));
+    const Status setup = router_.Setup(RouterConfigOf({storage_.Path(), other.Path()}));
     EXPECT_EQ(setup, Status::OsApiError());
 }
 
@@ -184,15 +181,15 @@ TEST_F(PosixRouterTest, SetupRejectsPrestructuredForeignRoot)
 {
     TempRoot other;
     PosixRouter bootstrap;  // a foreign storage already carrying the structure
-    ASSERT_TRUE(bootstrap.Setup(BackendConfigOf({other.Path()})).Success());
+    ASSERT_TRUE(bootstrap.Setup(RouterConfigOf({other.Path()})).Success());
     // The probe's name is random: carrying the structure vouches for nothing.
-    const Status setup = router_.Setup(BackendConfigOf({storage_.Path(), other.Path()}));
+    const Status setup = router_.Setup(RouterConfigOf({storage_.Path(), other.Path()}));
     EXPECT_EQ(setup, Status::OsApiError());
 }
 
 TEST_F(PosixRouterTest, SetupRejectsMissingRoot)
 {
-    const Status setup = router_.Setup(BackendConfigOf({storage_.Path() + "/missing"}));
+    const Status setup = router_.Setup(RouterConfigOf({storage_.Path() + "/missing"}));
     EXPECT_EQ(setup, Status::OsApiError());
 }
 
@@ -200,7 +197,7 @@ TEST_F(PosixRouterTest, SetupRejectsNonDirectoryRoot)
 {
     TempAlias broken(storage_.Path());
     broken.Break();  // resolves to a regular file: path walks below it fail
-    const Status setup = router_.Setup(BackendConfigOf({storage_.Path(), broken.Path()}));
+    const Status setup = router_.Setup(RouterConfigOf({storage_.Path(), broken.Path()}));
     EXPECT_EQ(setup, Status::OsApiError());
 }
 
@@ -208,7 +205,7 @@ TEST_F(PosixRouterTest, SetupFailsFastBeforeBootstrapping)
 {
     // A rejected configuration must not leave shard directories behind.
     TempRoot foreign;
-    const Status setup = router_.Setup(BackendConfigOf({storage_.Path(), foreign.Path()}));
+    const Status setup = router_.Setup(RouterConfigOf({storage_.Path(), foreign.Path()}));
     EXPECT_EQ(setup, Status::OsApiError());
     EXPECT_EQ(CountEntries(storage_.Path()), std::size_t{2});  // "." and ".."
     EXPECT_EQ(CountEntries(foreign.Path()), std::size_t{2});
@@ -224,31 +221,31 @@ TEST_F(PosixRouterTest, SetupRejectsNonDirectRoot)
     char* const created = ::mkdtemp(buffer.data());
     ASSERT_NE(created, nullptr);
     const std::string root = created;
-    const Status single = router_.Setup(BackendConfigOf({root}));
+    const Status single = router_.Setup(RouterConfigOf({root}));
     EXPECT_EQ(single, Status::OsApiError());
-    const Status asPeer = router_.Setup(BackendConfigOf({storage_.Path(), root}));
+    const Status asPeer = router_.Setup(RouterConfigOf({storage_.Path(), root}));
     EXPECT_EQ(asPeer, Status::OsApiError());
     ::rmdir(root.c_str());
 }
 
 TEST_F(PosixRouterTest, SetupWithSingleRootSucceeds)
 {
-    EXPECT_TRUE(router_.Setup(BackendConfigOf({storage_.Path()})).Success());
+    EXPECT_TRUE(router_.Setup(RouterConfigOf({storage_.Path()})).Success());
 }
 
 TEST_F(PosixRouterTest, SetupIsIdempotent)
 {
-    SetUpPool();
+    SetUpRouter();
     const BlockId id = MakeBlock(1);
     WriteFile(LayoutPathOf(storage_.Path(), id, true), "x");
     ops_.stabilize(id);
-    SetUpPool();  // re-setup: stop, join, restart
+    SetUpRouter();  // re-setup
     EXPECT_TRUE(Exists(LayoutPathOf(storage_.Path(), id, false)));
 }
 
 TEST_F(PosixRouterTest, StabilizeConcludesBlocks)
 {
-    SetUpPool();
+    SetUpRouter();
     const std::vector<BlockId> blocks{MakeBlock(1), MakeBlock(2), MakeBlock(3), MakeBlock(4)};
     for (const BlockId& id : blocks) { WriteFile(LayoutPathOf(storage_.Path(), id, true), "x"); }
     for (const BlockId& id : blocks) { ops_.stabilize(id); }
@@ -260,7 +257,7 @@ TEST_F(PosixRouterTest, StabilizeConcludesBlocks)
 
 TEST_F(PosixRouterTest, TouchRefreshesStableBlocks)
 {
-    SetUpPool();
+    SetUpRouter();
     const BlockId id = MakeBlock(5);
     WriteFile(LayoutPathOf(storage_.Path(), id, true), "x");
     ops_.stabilize(id);
@@ -273,7 +270,7 @@ TEST_F(PosixRouterTest, TouchRefreshesStableBlocks)
 
 TEST_F(PosixRouterTest, RemoveDeletesStableBlocksIdempotently)
 {
-    SetUpPool();
+    SetUpRouter();
     const std::vector<BlockId> blocks{MakeBlock(1), MakeBlock(2), MakeBlock(3)};
     for (const BlockId& id : blocks) {
         WriteFile(LayoutPathOf(storage_.Path(), id, true), "x");
@@ -288,7 +285,7 @@ TEST_F(PosixRouterTest, RemoveDeletesStableBlocksIdempotently)
 
 TEST_F(PosixRouterTest, RemoveProtectsActiveBlocks)
 {
-    SetUpPool();
+    SetUpRouter();
     const BlockId id = MakeBlock(6);
     WriteFile(LayoutPathOf(storage_.Path(), id, true), "x");
     ops_.remove(id, false);
