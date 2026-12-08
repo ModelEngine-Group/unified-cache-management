@@ -23,43 +23,94 @@
  * */
 #pragma once
 
+#include <memory>
+#include "posix_backend.h"
+#include "posix_config.h"
+#include "posix_finalizer.h"
+#include "posix_prober.h"
+#include "posix_reactor.h"
+#include "posix_toucher.h"
 #include "store.h"
 
 namespace UC::Store {
 
+/**
+ * @brief KV cache block store over one shared POSIX storage (NFS or the
+ *        like): every instance of the domain addresses the same files, so
+ *        the two planes cooperate through the storage itself and share no
+ *        process-local state.
+ *
+ * The roles split the planes: a scheduler-role instance serves the
+ * metadata plane -- Lookup, Touch and FinishDump, whose visibility
+ * moves land asynchronously, not at the call's return -- and a
+ * worker-role instance serves the data plane, Load and Dump, with the
+ * payloads of every job read and written in place as host memory that
+ * must remain valid until the job's completion is reported. The methods
+ * of the plane an instance does not serve yield Unsupported when their
+ * return carries a status -- the prepare gates excepted, open in both
+ * roles on purpose -- and stay inert otherwise: a wrong-role presence
+ * query answers miss, as Touch always has.
+ *
+ * Visibility: a block is visible to Lookup exactly when its stable file
+ * exists. A dump writes the block's active form and FinishDump concludes
+ * it: on success the content is renamed into its stable name, on failure
+ * both forms are erased, so failed content never surfaces. A Lookup
+ * racing a pending conclusion misses blocks that are physically there --
+ * a wasteful refetch at worst, never wrong data.
+ *
+ * @note Every read of a block keeps its own file descriptor: deleting the
+ *       files underneath does not disturb an already started read.
+ * @note Threading contract: the Store base's -- Setup and destruction
+ *       externally serialized; the plane methods safe from any number of
+ *       threads, the data-plane calls serialized among themselves.
+ */
 class PosixStore : public Store {
 public:
-    Status Setup(const Dictionary& /*config*/) override
-    {
-        return Status::Unsupported("PosixStore::Setup is not implemented");
-    }
+    /**
+     * @brief Parses the configuration, sets the backend pool up and
+     *        assembles the machines the instance's role serves.
+     *
+     * @param config The store configuration.
+     * @return Status of the assembly.
+     * @note A configured capacity is not enforced yet -- capacity
+     *       governance is not implemented -- and only draws a warning.
+     * @note A failed Setup leaves the instance as it was and may be
+     *       retried; a successful Setup is never repeated.
+     */
+    Status Setup(const Dict& config) override;
 
-    Expected<std::vector<std::uint8_t>> Lookup(const std::vector<BlockId>& /*blockIds*/) override
-    {
-        return Status::Unsupported("PosixStore::Lookup is not implemented");
-    }
+    std::pair<std::vector<std::uint8_t>, bool> Lookup(
+        const std::vector<BlockId>& blockIds) override;
 
-    void Touch(const std::vector<BlockId>& /*blockIds*/, const RequestContext& /*context*/) override
-    {
-    }
+    std::pair<std::int64_t, bool> LookupOnPrefix(const std::vector<BlockId>& blockIds) override;
 
-    Status Load(std::size_t /*jobId*/, JobDescriptor /*job*/, AddressedToken /*token*/) override
-    {
-        return Status::Unsupported("PosixStore::Load is not implemented");
-    }
+    std::pair<std::int64_t, bool> LookupOnReverse(const std::vector<BlockId>& blockIds) override;
 
-    Status Dump(std::size_t /*jobId*/, JobDescriptor /*job*/, AddressedToken /*token*/) override
-    {
-        return Status::Unsupported("PosixStore::Dump is not implemented");
-    }
+    void Touch(const std::vector<BlockId>& blockIds) override;
 
-    std::vector<std::pair<std::size_t, bool>> GetFinished() override { return {}; }
+    Status PrepareLoad(const std::vector<BlockId>& blockIds) override;
 
-    std::vector<std::pair<std::size_t, bool>> Wait(
-        const std::vector<std::size_t>& /*jobIds*/) override
-    {
-        return {};
-    }
+    void FinishLoad(const std::vector<BlockId>& blockIds, bool success) override;
+
+    Status PrepareDump(const std::vector<BlockId>& blockIds) override;
+
+    void FinishDump(const std::vector<BlockId>& blockIds, bool success) override;
+
+    Status Load(std::size_t jobId, JobDescriptor job) override;
+
+    Status Dump(std::size_t jobId, JobDescriptor job) override;
+
+    std::vector<std::pair<std::size_t, bool>> GetFinished() override;
+
+    Status Wait(std::size_t jobId) override;
+
+private:
+    PosixConfig cfg_;
+    PosixBackend backend_;  // declared first: outlives the machines
+    std::unique_ptr<PosixProber> prober_;
+    std::unique_ptr<PosixToucher> toucher_;
+    std::unique_ptr<PosixFinalizer> finalizer_;
+    std::unique_ptr<PosixReactor> reactor_;
 };
 
 }  // namespace UC::Store

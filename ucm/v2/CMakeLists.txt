@@ -1,20 +1,26 @@
-set(CMAKE_CXX_VISIBILITY_PRESET hidden)
-set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
+add_library(ucm_v2_include INTERFACE)
+target_include_directories(ucm_v2_include INTERFACE
+    ${CMAKE_CURRENT_SOURCE_DIR}/transfer
+    ${CMAKE_CURRENT_SOURCE_DIR}/store
+    ${CMAKE_CURRENT_SOURCE_DIR}/proxy
+)
 
-add_library(ucm_build_options INTERFACE)
-target_compile_options(ucm_build_options INTERFACE
-    -Wall -Werror
-    $<$<CONFIG:Debug>:-O0;-g>
-    $<$<CONFIG:Release>:-O2;-fstack-protector-strong;-D_FORTIFY_SOURCE=2>)
-target_link_options(ucm_build_options INTERFACE
-    -Wl,-z,relro,-z,now
-    $<$<CONFIG:Release>:-s>)
+set(CMAKE_INSTALL_RPATH "$ORIGIN")
 
-add_subdirectory(vendor)
-add_subdirectory(common)
 add_subdirectory(transfer)
 add_subdirectory(store)
 add_subdirectory(proxy)
 if(BUILD_UNIT_TESTS)
     add_subdirectory(test)
 endif()
+
+install(
+    TARGETS
+    ucm_proxy
+    ucm_store_cache
+    ucm_store_posix
+    LIBRARY DESTINATION "ucm/_libs"
+)
+
+file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/__init__.py "")
+install(FILES ${CMAKE_CURRENT_BINARY_DIR}/__init__.py DESTINATION "ucm/_libs")

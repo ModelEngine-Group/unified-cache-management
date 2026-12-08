@@ -23,336 +23,234 @@
  * */
 #pragma once
 
-#include <cstdint>
 #include "export/export.h"
 #include "status/status.h"
 #include "type/block.h"
-#include "type/dictionary.h"
-#include "type/request.h"
-#include "type/token.h"
+#include "type/dict.h"
 
 namespace UC::Store {
 
+class Offloadable;
 class Prefetchable;
 
 struct JobDescriptor {
-    /** BlockIds of the blocks to transfer in this job. */
+    // BlockIds of the blocks to transfer in this job.
     std::vector<BlockId> blockIds;
-    /** Payloads to transfer; payloads[i] corresponds to blockIds[i] (same length). */
+    // Payloads to transfer; payloads[i] corresponds to blockIds[i] (same length).
     std::vector<BlockPayload> payloads;
-    /** Optional: short human-readable description of the job. */
+    // Optional: short human-readable description of the job.
     std::string description;
-    /**
-     * Optional: prerequisite handle the stream waits on before transfer; 0 when the job
-     * has no prerequisite.
-     */
+    // Optional: prerequisite handle the stream waits on before transfer; 0 when the job
+    // has no prerequisite.
     std::uintptr_t prerequisiteHandle{0};
 };
 
 /**
- * @brief Base interface of a KV cache storage tier.
+ * @brief Abstract storage interface for KV cache blocks.
  *
- * @note The interface doubles as the addressing and admission protocol of
- *       the transfer pipeline: Pin/Alloc mint opaque AddressedToken
- *       credentials that the matching Load/Dump jobs consume, and Commit
- *       concludes the two-phase admissions opened by Alloc. Methods whose
- *       semantics presuppose capacity management (Pin/Unpin/Alloc/Commit)
- *       ship with degenerate defaults — a keys-only token (empty payload,
- *       meaning the store resolves blockIds on its own) and no-op
- *       conclusions. Plain stores therefore implement only the probe and
- *       transfer entry points, ignore the token argument, and expose their
- *       data upon transfer completion instead of upon Commit.
- * @note Threading contract: control-plane methods must be called from a
- *       single thread or be externally serialized. The exactly-once
- *       completion semantics of GetFinished()/Wait() implies a single
- *       consumer of completion events.
+ * The interface splits into two planes by calling process:
+ *   - metadata plane (Scheduler process): Lookup, LookupOnPrefix,
+ *     LookupOnReverse, Touch, PrepareLoad, FinishLoad, PrepareDump,
+ *     FinishDump;
+ *   - data plane (Worker process): Load, Dump, GetFinished, Wait.
+ *
+ * One logical Store is held as one instance in the Scheduler process and one
+ * in the Worker process; the two instances cooperate over the control plane.
+ * Stores are organized in layers: each instance represents one storage layer
+ * and knows the Store below it.
  */
 class UC_EXPORT Store {
 public:
-    /**
-     * @brief Destroys the Store.
-     *
-     * @note Destruction contract: the caller must Wait() for every in-flight
-     *       job before destruction (likewise for UCDestroyStore()); behavior
-     *       with in-flight jobs is undefined.
-     */
     virtual ~Store() = default;
-    /**
-     * @brief Sets up and configures the Store instance with the provided configuration.
-     *
-     * @param config A dictionary containing configuration key-value pairs specific
-     *               to this Store instance. The content and structure of the dictionary
-     *               may vary depending on the concrete implementation.
-     *
-     * @return Status indicating the result of the setup operation:
-     *         - Status::Ok() if setup was successful
-     *         - Error status with appropriate code and message if configuration is
-     *           invalid or setup fails
-     *
-     * @note Implementations should validate all required configuration parameters
-     *       and perform any necessary resource allocation or initialization.
-     * @note This method is called after object construction but before any processing
-     *       operations that depend on the configuration.
-     */
-    virtual Status Setup(const Dictionary& config) = 0;
-    /**
-     * @brief Probes the presence of the given blocks in this Store.
-     *
-     * @param blockIds  Content-addressed ids of the blocks to probe, ordered by
-     *                  their position within the request.
-     *
-     * @return Expected per-block hit vector on success: hits[i] is non-zero
-     *         iff blockIds[i] is present, and hits.size() == blockIds.size().
-     *         Error status otherwise.
-     */
-    virtual Expected<std::vector<std::uint8_t>> Lookup(const std::vector<BlockId>& blockIds) = 0;
-    /**
-     * @brief Prefix-oriented variant of Lookup: reports how far the request
-     * is present from its head.
-     *
-     * @param blockIds  Blocks ordered by their position within the request.
-     *
-     * @return Expected index of the last block of the leading run of
-     *         present blocks: -1 when the first block is absent (empty
-     *         input yields -1 as well); blockIds.size() - 1 when every
-     *         block is present. Error status otherwise.
-     *
-     * @note The default implementation derives the answer from a single
-     *       Lookup call; override to exploit ordered medium layouts, e.g.
-     *       by answering from metadata without probing each block.
-     */
-    virtual Expected<std::int64_t> LookupOnPrefix(const std::vector<BlockId>& blockIds)
-    {
-        auto res = Lookup(blockIds);
-        if (!res) { return res.Error(); }
-        const auto& hits = res.Value();
-        for (std::size_t i = 0; i < hits.size(); i++) {
-            if (hits[i] == 0) { return static_cast<std::int64_t>(i) - 1; }
-        }
-        return static_cast<std::int64_t>(hits.size()) - 1;
-    }
-    /**
-     * @brief Reverse variant of Lookup: reports the rightmost present block
-     * of the request.
-     *
-     * @param blockIds  Blocks ordered by their position within the request.
-     *
-     * @return Expected index of the rightmost present block; -1 when none
-     *         is present (empty input yields -1 as well); error status
-     *         otherwise. Contiguity is neither required nor checked:
-     *         blocks before the returned index may be absent.
-     *
-     * @note The default implementation derives the answer from a single
-     *       Lookup call; override only if the Store can answer reverse
-     *       queries cheaper.
-     */
-    virtual Expected<std::int64_t> LookupOnReverse(const std::vector<BlockId>& blockIds)
-    {
-        auto res = Lookup(blockIds);
-        if (!res) { return res.Error(); }
-        const auto& hits = res.Value();
-        for (auto i = hits.size(); i > 0; i--) {
-            if (hits[i - 1] != 0) { return static_cast<std::int64_t>(i) - 1; }
-        }
-        return -1;
-    }
-    /**
-     * @brief Refreshes the recency of the given blocks, for LRU-family eviction
-     *        policies implemented by the Store, and extends their retention: a
-     *        TTL fact in the context raises each block's deadline to the larger
-     *        of the existing one and now + ttl -- deadlines are never shortened.
-     *        Blocks that are not cached are ignored.
-     *
-     * @note Default is a no-op: Stores without recency-based eviction need not
-     *       override this.
-     */
-    virtual void Touch(const std::vector<BlockId>& /*blockIds*/, const RequestContext& /*context*/)
-    {
-    }
-    /**
-     * @brief Pins the given blocks so they cannot be evicted, and mints
-     *        their read-end token.
-     *
-     * @param blockIds Blocks to pin; each must be present.
-     *
-     * @return Expected the read-end token on success: keys echoes blockIds,
-     *         payload packs the transfer-end addressing the worker side
-     *         needs — empty when it resolves blockIds on its own — and
-     *         stays valid while the pin is held. Error status (e.g.
-     *         NotFound) otherwise.
-     *
-     * @note Implementations must guarantee atomicity: if Pin fails, none of
-     *       the listed blocks remain pinned.
-     * @note Stores without eviction need not override this: the base
-     *       implementation mints a keys-only token (default addressing)
-     *       and never fails.
-     */
-    virtual Expected<AddressedToken> Pin(const std::vector<BlockId>& blockIds)
-    {
-        AddressedToken token;
-        token.keys = blockIds;
-        return token;
-    }
-    /**
-     * @brief Releases pins previously taken via Pin.
-     *
-     * @param blockIds Blocks to unpin.
-     *
-     * @note Must be idempotent: unpinning blocks that are not pinned is a
-     *       no-op, hence there is no Status return.
-     * @note The base implementation is a no-op: stores without eviction
-     *       need not override this.
-     */
-    virtual void Unpin(const std::vector<BlockId>& /*blockIds*/) {}
-    /**
-     * @brief Reserves capacity for blocks that are about to enter this Store.
-     *
-     * @param blockIds Blocks to reserve space for.
-     * @param context  Request facts of the requesting context (see
-     *                 RequestContext): retention-governing stores consume
-     *                 the fields they understand and ignore the rest.
-     *                 Write-through demotions of an already-concluded window
-     *                 admit with a default context (no TTL fact).
-     *
-     * @return Expected the write-end token on success: keys echoes blockIds,
-     *         payload packs the write-end addressing consumed by the
-     *         matching Dump job — empty when the worker side resolves
-     *         blockIds on its own. Error status (e.g. NoSpace) otherwise.
-     *
-     * @note Offload reservations are NOT visible to Lookup until the
-     *       matching Commit. Implementations must guarantee atomicity: if
-     *       Alloc fails, none of the listed blocks remain reserved.
-     *       Every successful Alloc must be concluded by exactly one
-     *       Commit of the same blocks (true admits the data, false
-     *       releases the reservation); until then the reserved slots
-     *       are immune to eviction. Concurrent Allocs of the same block
-     *       may share one reservation: each holds one reference and is
-     *       concluded by its own Commit of the same blocks, and the
-     *       reservation concludes -- becoming visible or released --
-     *       when the last reference arrives.
-     * @note Stores without capacity management need not override this: the
-     *       base implementation mints a keys-only token (default
-     *       addressing) and never reserves.
-     */
-    virtual Expected<AddressedToken> Alloc(const std::vector<BlockId>& blockIds,
-                                           const RequestContext& /*context*/)
-    {
-        AddressedToken token;
-        token.keys = blockIds;
-        return token;
-    }
-    /**
-     * @brief Finalizes or releases the reservation.
-     *
-     * @param blockIds Blocks of the admission being concluded.
-     * @param success  true commits the blocks behind the admission and
-     *                 makes them visible to Lookup; false releases the
-     *                 reservation.
-     *
-     * @note Commit addresses this store's live admission of exactly these
-     *       blocks. Concurrent admissions of the same block (different
-     *       requests) are serialized by the store; on data conflicts
-     *       last-writer-wins, matching the window protocol's re-put rule.
-     *       Commit(blockIds, false) may only be issued once the matching
-     *       Dump jobs have finished and their completions have been consumed
-     *       via GetFinished()/Wait(): a released reservation's slots may be
-     *       handed to a new admission immediately, and a still-flying Dump
-     *       would corrupt the new occupant's data.
-     * @note The base implementation is a no-op: stores using default
-     *       addressing need not override this — their data visibility is
-     *       governed by transfer completion.
-     */
-    virtual void Commit(const std::vector<BlockId>& /*blockIds*/, bool /*success*/) {}
 
     /**
-     * @brief Copies blocks from this Store to the inference side, as an
-     *        asynchronous job (reload path).
+     * @brief Configures and initializes this Store with the given parameters.
      *
-     * @param jobId Caller-allocated handle of the asynchronous job; must be
-     *              unique among in-flight jobs.
-     * @param job   Transfer job descriptor: job.blockIds[i] with the token
-     *              resolves to the read source of blockIds[i] on this
-     *              store's worker side; job.payloads[i] is the destination.
-     * @param token Read end minted by the matching Pin; its payload is
-     *              empty when this store resolves blockIds on its own
-     *              (such implementations ignore the token).
-     *
-     * @return Status indicating whether the job was accepted (and started);
-     *         error status otherwise, with nothing started. Completion
-     *         arrives via GetFinished()/Wait().
+     * @param config A dictionary of configuration key-value pairs owned by
+     *               this Store; its content and structure are
+     *               implementation-specific.
+     * @return Status::Ok() on success; another status otherwise.
+     * @note Called exactly once at initialization, before any other interface
+     *       method; never repeated afterwards.
      */
-    virtual Status Load(std::size_t jobId, JobDescriptor job, AddressedToken token) = 0;
+    virtual Status Setup(const Dict& config) = 0;
+
     /**
-     * @brief Copies blocks from the inference side into this Store, as an
-     *        asynchronous job (offload path).
+     * @brief Checks the hit status of every block in the given array.
      *
-     * @param jobId Caller-allocated handle of the asynchronous job; must be
-     *              unique among in-flight jobs.
-     * @param job   Transfer job descriptor: job.blockIds[i] with the token
-     *              resolves to the write destination of blockIds[i] on
-     *              this store's worker side; job.payloads[i] is the
-     *              source. The data becomes visible to Lookup only after
-     *              the matching Commit on stores with real admission.
-     * @param token Write end minted by the matching Alloc(...); its payload
-     *              is empty when this store resolves blockIds on its own.
-     *
-     * @return Status indicating whether the job was accepted (and started);
-     *         error status otherwise, with nothing started. Completion
-     *         arrives via GetFinished()/Wait().
+     * @param blockIds Block array to check.
+     * @return A pair:
+     *          first:  hit-status array, same length and order as the input;
+     *                  1 means hit, 0 means miss; other values are reserved
+     *                  encodings (e.g. location, layer) and do not occur today
+     *          second: whether the missed blocks of this query can be
+     *                  prefetched from the stores below; meaningless when
+     *                  every block hits
+     * @note The hit scope covers this Store and the stores below it: a hit
+     *       means the block can be read via this Store.
+     * @note Best-effort query: a Store that cannot answer reliably reports
+     *       the block as a miss.
      */
-    virtual Status Dump(std::size_t jobId, JobDescriptor job, AddressedToken token) = 0;
+    virtual std::pair<std::vector<std::uint8_t>, bool> Lookup(
+        const std::vector<BlockId>& /*blockIds*/) = 0;
     /**
-     * @brief Returns the jobs finished since the last call and consumes their
-     *        completion events.
+     * @brief Checks block hits in order.
      *
-     * @return (jobId, success) pairs, where success tells whether the job's
-     *         transfer completed successfully.
+     * @param blockIds Block array to check.
+     * @return A pair:
+     *          first:  the largest index of the run of consecutive hits from
+     *                  the front; -1 when nothing hits
+     *          second: whether the missed blocks of this query can be
+     *                  prefetched from the stores below; meaningless when
+     *                  every block hits
+     * @note The hit scope covers this Store and the stores below it.
+     * @note Best-effort in the sense of Lookup.
+     */
+    virtual std::pair<std::int64_t, bool> LookupOnPrefix(
+        const std::vector<BlockId>& /*blockIds*/) = 0;
+    /**
+     * @brief Finds the deepest hit in the given block array.
      *
-     * @note Draining: each completion is reported exactly once across
-     *       GetFinished() and Wait(); consumed events are never re-reported.
+     * @param blockIds Block array to check.
+     * @return A pair:
+     *          first:  the largest index among all hit blocks, with no
+     *                  consecutiveness required; -1 when nothing hits
+     *          second: whether the missed blocks of this query can be
+     *                  prefetched from the stores below; meaningless when
+     *                  every block hits
+     * @note The hit scope covers this Store and the stores below it; unlike
+     *       LookupOnPrefix, this method does not require consecutive hits.
+     * @note Best-effort in the sense of Lookup.
+     */
+    virtual std::pair<std::int64_t, bool> LookupOnReverse(
+        const std::vector<BlockId>& /*blockIds*/) = 0;
+
+    /**
+     * @brief Refreshes the recency of the given blocks.
+     *
+     * @param blockIds Block array whose recency to refresh.
+     * @note Best-effort hint that implementations may ignore; does not change
+     *       the visibility or readability of the blocks.
+     */
+    virtual void Touch(const std::vector<BlockId>& /*blockIds*/) {}
+
+    /**
+     * @brief Prepares for a read.
+     *
+     * @param blockIds Block array to read.
+     * @return Status of the preparation.
+     *
+     * @note blockIds must all be blocks that can be read via this Store;
+     *       otherwise an error is returned
+     * @note After Ok is returned, the blocks stay readable via this Store
+     *       until the corresponding FinishLoad call
+     * @note This method does not change the Lookup visibility of the blocks
+     */
+    virtual Status PrepareLoad(const std::vector<BlockId>& /*blockIds*/) = 0;
+    /**
+     * @brief Concludes a read.
+     *
+     * @param blockIds Block array that was read.
+     * @param success Whether the read succeeded.
+     *
+     * @note Paired one-to-one with PrepareLoad: called exactly once after
+     *       PrepareLoad returns Ok
+     * @note The readability guarantee given by PrepareLoad ends with this call
+     * @note With success=true, blocks newly staged by this read become
+     *       visible to Lookup; with success=false, the Store is left as if
+     *       the read never happened
+     */
+    virtual void FinishLoad(const std::vector<BlockId>& /*blockIds*/, bool /*success*/) = 0;
+
+    /**
+     * @brief Prepares for a write.
+     *
+     * @param blockIds Block array to write.
+     * @return Status of the preparation.
+     *
+     * @note Blocks currently being read (inside a PrepareLoad..FinishLoad
+     *       window) yield an error
+     * @note After Ok is returned, visible content stays as before this call
+     *       until the corresponding FinishDump, and the written data does not
+     *       become visible early
+     * @note Returns an error when a subsequent write cannot be guaranteed
+     */
+    virtual Status PrepareDump(const std::vector<BlockId>& /*blockIds*/) = 0;
+    /**
+     * @brief Concludes a write.
+     *
+     * @param blockIds Block array that was written.
+     * @param success Whether the write succeeded.
+     *
+     * @note Paired one-to-one with PrepareDump: called exactly once after
+     *       PrepareDump returns Ok
+     * @note With success=true, the blocks become visible to Lookup with the
+     *       content written by this job
+     * @note With success=false, the blocks are invisible to Lookup from this
+     *       point on, regardless of their prior visibility: newly written
+     *       blocks stay invisible and overwritten blocks are invalidated; the
+     *       Store never presents the content of this write
+     */
+    virtual void FinishDump(const std::vector<BlockId>& /*blockIds*/, bool /*success*/) = 0;
+
+    /**
+     * @brief Submits an asynchronous read job.
+     *
+     * @param jobId Job id, allocated by the caller; read and write jobs share
+     *              one id space.
+     * @param job   Job descriptor.
+     * @return Whether the job was accepted.
+     * @note A jobId duplicating an in-flight job yields an error (e.g.
+     *       DuplicateKey); a non-Ok return means the job was not accepted and
+     *       no completion event for it will be reported.
+     * @note An Ok return puts the job in flight; its completion event is
+     *       reported exactly once via GetFinished or Wait.
+     * @note The memory pointed to by job.payloads must remain valid until the
+     *       job's completion event is reported.
+     */
+    virtual Status Load(std::size_t /*jobId*/, JobDescriptor /*job*/) = 0;
+    /**
+     * @brief Submits an asynchronous write job.
+     *
+     * @param jobId Job id, allocated by the caller; read and write jobs share
+     *              one id space.
+     * @param job   Job descriptor.
+     * @return Whether the job was accepted.
+     * @note A jobId duplicating an in-flight job yields an error (e.g.
+     *       DuplicateKey); a non-Ok return means the job was not accepted and
+     *       no completion event for it will be reported.
+     * @note An Ok return puts the job in flight; its completion event is
+     *       reported exactly once via GetFinished or Wait.
+     * @note The memory pointed to by job.payloads must remain valid until the
+     *       job's completion event is reported.
+     */
+    virtual Status Dump(std::size_t /*jobId*/, JobDescriptor /*job*/) = 0;
+
+    /**
+     * @brief Fetches completed jobs, which may be reads or writes.
+     *
+     * @return One pair per completed job:
+     *          first:  job id
+     *          second: whether the job succeeded
      */
     virtual std::vector<std::pair<std::size_t, bool>> GetFinished() = 0;
     /**
-     * @brief Blocks until every listed job has finished, then returns their
-     *        (consumed) completion events.
+     * @brief Blocks until the given job completes.
      *
-     * @param jobIds Jobs to wait for; ids that are unknown or whose completion
-     *               has already been consumed are ignored.
-     *
-     * @return (jobId, success) pairs for the waited jobs, where success tells
-     *         whether the job's transfer completed successfully.
-     *
-     * @note Completions delivered here are not reported again by GetFinished()
-     *       and vice versa (exactly-once).
+     * @param jobId Job id; must be in flight.
+     * @return Status::Ok() when the job succeeded; an error status carrying
+     *         the failure detail when it failed.
+     * @note Waiting on a job id that is not in flight (unknown or already
+     *       consumed) yields InvalidParam.
+     * @note A completion event consumed here is not reported again via
+     *       GetFinished.
      */
-    virtual std::vector<std::pair<std::size_t, bool>> Wait(
-        const std::vector<std::size_t>& jobIds) = 0;
-    /**
-     * @brief Queries the Prefetchable capability of this Store.
-     *
-     * @return Pointer to the Prefetchable facet of this object, or nullptr
-     *         when this Store does not implement it. The returned pointer
-     *         has the lifetime of this Store object.
-     */
-    virtual Prefetchable* AsPrefetchable() { return nullptr; }
-};
+    virtual Status Wait(std::size_t /*jobId*/) = 0;
 
-/**
- * @brief Factory entry point type of a Store plugin: the loader dlopen()s the
- *        plugin (RTLD_LOCAL | RTLD_NOW recommended) and resolves the entry
- *        points via dlsym() on the plugin's own handle (never RTLD_DEFAULT).
- *        May be called multiple times; each call returns a new instance, or
- *        nullptr when instance allocation fails.
- *
- * @note Entry point names are uniform across plugins: a binary must link at
- *       most one factory definition. Plugin classes are default-constructible;
- *       configuration is passed afterwards via Setup().
- */
-using CreateStoreFn = Store*();
-/**
- * @brief Destroys an instance created by the matching create entry point,
- * returning it to the same heap it was created on.
- */
-using DestroyStoreFn = void(Store*);
+    /** @brief The prefetch capability view; null when this Store has none. */
+    virtual Prefetchable* AsPrefetchable() { return nullptr; }
+    /** @brief Same contract as AsPrefetchable. */
+    virtual Offloadable* AsOffloadable() { return nullptr; }
+};
 
 }  // namespace UC::Store
