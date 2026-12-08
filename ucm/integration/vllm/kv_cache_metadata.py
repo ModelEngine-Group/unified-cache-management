@@ -296,7 +296,7 @@ def build_fawa_metadata(connector, label, store_config):
             "label": label,
             "pipeline": pipeline,
             "storage_backends": store_config.get("storage_backends", []),
-            "raw_posix_supported": pipeline in ("Cache|Posix", "YuanRong|Posix")
+            "raw_posix_supported": pipeline in ("Cache|Posix", "Posix")
             and not scalar_overrides_layout,
             "tensor_size_overrides_layout": scalar_overrides_layout,
             "layerwise": False,
@@ -376,7 +376,7 @@ def _common_metadata(connector, label, store_config, *, layerwise):
             "label": label,
             "pipeline": pipeline,
             "storage_backends": store_config.get("storage_backends", []),
-            "raw_posix_supported": pipeline in ("Cache|Posix", "YuanRong|Posix")
+            "raw_posix_supported": pipeline in ("Cache|Posix", "Posix")
             and not scalar_overrides_layout
             and bool(tensor_size_list),
             "tensor_size_overrides_layout": scalar_overrides_layout,
