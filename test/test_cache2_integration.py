@@ -270,8 +270,10 @@ def test_independent_dp_keeps_per_replica_budget_and_warns(stores, launch):
     cache_config.logger.warning_once.assert_called_once()
     message = cache_config.logger.warning_once.call_args.args[0]
     assert "Qwen3.8-27B" in message
+    assert "--data-parallel-rank <rank>" in message
     assert "ucm_connector_config.cache_buffer_capacity_gb" in message
-    assert "160 GiB / 4 replicas = 40 GiB" in message
+    assert "160 / the actual number of DP replicas on this node" in message
+    assert "160 / 4 = 40 GiB" in message
 
 
 @pytest.mark.parametrize(

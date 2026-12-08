@@ -14,9 +14,11 @@ ucm_connectors:
     ucm_connector_config:
       store_pipeline: "Cache|Posix"
       storage_backends: "/mnt/test"
-      # Cache budget in GiB. For Dense models (e.g. Qwen3.8-27B) and external DP
-      # launches, configure the budget per replica. For example, use 40 for
-      # four replicas sharing a node with a 160 GiB Cache budget.
+      # For Dense models (e.g. Qwen3.8-27B) and external DP launches, set this
+      # per replica to 160 / the actual number of DP replicas on this node,
+      # rounded down. For example, use 40 if this node runs four DP replicas.
+      # In external DP load balancing, a router sends requests to per-rank
+      # vLLM endpoints. For MoE, vllm serve --data-parallel-rank <rank> enables it.
       cache_buffer_capacity_gb: 160
       posix_capacity_gb: 10240
       posix_io_engine: "psync"

@@ -49,13 +49,15 @@ def configure_cache_capacity(
         )
     if per_replica:
         logger.warning_once(
-            "For Dense models (e.g. Qwen3.8-27B) and external DP launches, "
-            "cache_buffer_capacity_gb applies to each DP replica. If multiple "
-            "replicas share a node, set ucm_connector_config.cache_buffer_capacity_gb "
-            "in the UCM YAML to the node's Cache budget in GiB divided by the "
-            "actual local DP replica count (e.g. 160 GiB / 4 replicas = 40 GiB "
-            "per replica). Otherwise total Cache allocations may exceed the "
-            "node budget and initialization may fail."
+            "With external DP load balancing, each DP rank has its own vLLM "
+            "endpoint and an external router distributes requests across them. "
+            "For MoE, vllm serve --data-parallel-rank <rank> enables this mode "
+            "(--data-parallel-external-lb). For external DP launches and Dense "
+            "replicas (e.g. Qwen3.8-27B), set "
+            "ucm_connector_config.cache_buffer_capacity_gb in the UCM YAML to "
+            "160 / the actual number of DP replicas on this node, rounded down "
+            "(e.g. 160 / 4 = 40 GiB per replica). Leaving 160 GiB per replica "
+            "can exceed the node's memory budget and cause startup to fail."
         )
     config["cache_buffer_capacity_gb"] = per_store
     logger.info(

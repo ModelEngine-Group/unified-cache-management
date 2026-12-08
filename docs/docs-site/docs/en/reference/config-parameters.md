@@ -62,7 +62,9 @@ These fields apply to pipelines containing Cache. Cache2 capacity is planned per
 
 Cache2 prefers the device affinity node when the worker can use it. When device affinity is missing or unavailable, Cache2 spreads workers round-robin across the worker's allowed NUMA nodes by device ID.
 
-For Dense models such as Qwen3.8-27B and for external DP launches, set `ucm_connector_config.cache_buffer_capacity_gb` to the node's Cache budget divided by the actual number of DP replicas on the node. For example, use `40` for four replicas sharing a 160 GiB Cache budget.
+With external DP load balancing, each DP rank exposes its own vLLM endpoint and an external router distributes requests across the endpoints. For MoE serving, passing `--data-parallel-rank <rank>` to `vllm serve` enables external load balancing (`--data-parallel-external-lb`). See the [vLLM deployment guide](https://docs.vllm.ai/en/stable/serving/data_parallel_deployment/#external-load-balancing).
+
+For Dense models such as Qwen3.8-27B and for external DP launches, set `ucm_connector_config.cache_buffer_capacity_gb` in each replica's YAML to `160 / the actual number of DP replicas on this node`, rounded down. For example, enter `40` when the node runs four DP replicas.
 
 | Parameter | Required | Type | Value Range | Description |
 | --- | --- | --- | --- | --- |
