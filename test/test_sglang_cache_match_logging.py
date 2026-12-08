@@ -48,6 +48,27 @@ def setup_patch(caplog):
     return module, Linker, Wrapper, original, req
 
 
+@pytest.mark.parametrize(
+    "load_mode, async_lookup, expected_lookup",
+    [
+        ("prefetch", True, "async"),
+        ("prefetch", False, "sync"),
+        ("layer_wise", True, "sync"),
+    ],
+)
+def test_startup_logs_effective_modes(
+    setup_patch, caplog, monkeypatch, load_mode, async_lookup, expected_lookup
+):
+    _, _, wrapper, _, _ = setup_patch
+    monkeypatch.setattr(wrapper, "load_mode", load_mode, raising=False)
+    monkeypatch.setattr(wrapper, "prefetch_async_lookup", async_lookup, raising=False)
+    wrapper()
+    assert len(caplog.records) == 1
+    assert caplog.records[0].getMessage().endswith(
+        f"[CacheConfig] load_mode={load_mode} lookup_mode={expected_lookup}"
+    )
+
+
 @pytest.mark.parametrize("hbm, external", [(2048, 1792), (0, 0), (4030, 0)])
 def test_summary_uses_returned_match_not_local_lookup(
     setup_patch, caplog, hbm, external

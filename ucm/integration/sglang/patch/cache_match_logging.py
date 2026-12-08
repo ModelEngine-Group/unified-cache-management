@@ -28,6 +28,32 @@ def install_cache_match_logging() -> None:
         "ucm.integration.sglang.ucm_direct_linker"
     ).UcmDirectLinker
     get_parallel = importlib.import_module("sglang.srt.runtime_context").get_parallel
+    original_init = wrapper.__init__
+
+    @wraps(original_init)
+    def init(self, *args, **kwargs):
+        original_init(self, *args, **kwargs)
+        linker = getattr(self, "cache_linker", None)
+        load_mode = getattr(self, "load_mode", None)
+        if (
+            load_mode is None
+            or not isinstance(linker, linker_type)
+            or linker._tp_rank != 0
+        ):
+            return
+        lookup_mode = "sync"
+        if load_mode == "prefetch" and getattr(self, "prefetch_async_lookup", False):
+            lookup_mode = "async"
+        logger.info(
+            "[dp_rank=%d attn_dp_rank=%d tp_rank=%d] [CacheConfig] "
+            "load_mode=%s lookup_mode=%s",
+            linker._dp_rank,
+            linker._attn_dp_rank,
+            linker._tp_rank,
+            load_mode,
+            lookup_mode,
+        )
+
 
     @wraps(original)
     def match(self, key, req, result):
@@ -75,3 +101,4 @@ def install_cache_match_logging() -> None:
 
     match._ucm_cache_match_logging = True
     wrapper.match = match
+    wrapper.__init__ = init
