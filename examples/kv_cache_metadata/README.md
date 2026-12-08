@@ -70,7 +70,7 @@ trailing_padding = record_size - payload_size
 
 ```bash
 UCM_REPO=/path/to/unified-cache-management
-KV_META_JSON=/tmp/kv-meta/kv-cache-hostname-12345-FA.json
+KV_META_JSON=/tmp/kv-meta/kv-cache-FA-3f9c1a7e5b2d4c60.json
 KV_DUMP_FILE=/cache/fawa_fa/data/实际文件名
 
 python "$UCM_REPO/ucm/integration/vllm/kv_cache_metadata.py" \
