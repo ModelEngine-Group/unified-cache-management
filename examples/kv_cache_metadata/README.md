@@ -45,19 +45,23 @@ V4 可同时包含 BF16 Attention KV、INT8 indexer、FP16 scale、FP32 state。
 
 ## Store 大小字段
 
-`store` 同时给出 Store 的配置尺寸和实际文件尺寸，避免把“一个 key 的总大小”误当成“一个 shard”。
+`store` 只保留三个尺寸字段，避免和 Store 已有的 `shard_size` / `block_size` 重复。
 
 | 字段 | 含义 |
 | --- | --- |
+| `layerwise` | `true`：一个 key 只放一层/一个 group 的一个 shard；`false`：一个 key 放完整记录 |
 | `shard_size_bytes` | Store `shard_size`：一个 shard 的大小，已包含 I/O 对齐 |
-| `block_size_bytes` | Store `block_size`：一个完整 key 的大小；逐层模式下等于 shard_size，整块模式下是多个 shard 的总和 |
-| `tensor_size_list` | 每个 segment 的逻辑大小，顺序与 `segments` 一致 |
-| `section_count` | segment 数量 |
-| `record_size_bytes` | 实际文件大小；通常等于 `block_size_bytes` |
-| `payload_size_bytes` | `segments` 实际写出的字节总和 |
-| `trailing_padding_bytes` | `record_size_bytes - payload_size_bytes`，文件尾部对齐，不是 KV 数据 |
+| `block_size_bytes` | Store `block_size`：完整记录的大小；逐层模式下等于 `shard_size × shard 数`，整块模式下等于 `shard_size` |
 
-所以 `record_size_bytes` 不是新的 Store 配置项，它是“这个 key 实际落盘多大”；`payload_size_bytes` 是“其中有多少是 segment”；差额就是尾部对齐。逐层模式下 `record_size_bytes` 取 `shard_size`，整块模式下取 `block_size`。
+检查器按下面的规则推导文件账本，不再重复导出：
+
+```text
+record_size = layerwise ? shard_size : block_size
+payload_size = sum(segments[].size_bytes)
+trailing_padding = record_size - payload_size
+```
+
+所以 `record_size_bytes`、`payload_size_bytes`、`trailing_padding_bytes` 不是单独字段；它们由 `layerwise`、`shard_size_bytes`、`block_size_bytes` 和 `segments` 算出来。
 
 ## 检查 Dump 文件
 
