@@ -20,6 +20,8 @@ export UCM_KV_CACHE_METADATA_DIR=/tmp/kv-meta
 
 JSON 通过临时文件和原子替换发布。导出失败时服务日志记录 warning，推理服务继续启动。未设置环境变量时，导出关闭。
 
+文件名使用配置身份摘要，而不是进程号：同一模型、并行、布局和 Store 在重启后会覆盖同一个文件，避免每次重启留下新文件。摘要来自 `build_kv_hash_meta()` 再补上 store label、PP rank、cache dtype 和量化方式；JSON 的 `identity.namespace` 保留原始字符串，`identity.digest` 是文件名里的短摘要。
+
 ## JSON 记录的内容
 
 | 字段 | 含义 |
@@ -41,7 +43,24 @@ JSON 通过临时文件和原子替换发布。导出失败时服务日志记录
 
 V4 可同时包含 BF16 Attention KV、INT8 indexer、FP16 scale、FP32 state。V4.1 可将 MLA、indexer 和 scale 放在同一物理页，传输时只保留一个页 owner。本工具保留同一 group 的原始 typed aliases，从页内定位浮点组件。实际格式以当前服务导出的 JSON 为准。
 
+## Store 大小字段
+
+`store` 同时给出 Store 的配置尺寸和实际文件尺寸，避免把“一个 key 的总大小”误当成“一个 shard”。
+
+| 字段 | 含义 |
+| --- | --- |
+| `shard_size_bytes` | Store `shard_size`：一个 shard 的大小，已包含 I/O 对齐 |
+| `block_size_bytes` | Store `block_size`：一个完整 key 的大小；逐层模式下等于 shard_size，整块模式下是多个 shard 的总和 |
+| `tensor_size_list` | 每个 segment 的逻辑大小，顺序与 `segments` 一致 |
+| `section_count` | segment 数量 |
+| `record_size_bytes` | 实际文件大小；通常等于 `block_size_bytes` |
+| `payload_size_bytes` | `segments` 实际写出的字节总和 |
+| `trailing_padding_bytes` | `record_size_bytes - payload_size_bytes`，文件尾部对齐，不是 KV 数据 |
+
+所以 `record_size_bytes` 不是新的 Store 配置项，它是“这个 key 实际落盘多大”；`payload_size_bytes` 是“其中有多少是 segment”；差额就是尾部对齐。逐层模式下 `record_size_bytes` 取 `shard_size`，整块模式下取 `block_size`。
+
 ## 检查 Dump 文件
+
 
 选择与被检查文件对应的运行、worker 和 Store JSON。FA 文件使用 FA JSON，WA 文件使用 WA JSON。模型、平台、量化参数和并行配置变更后，应使用新服务导出的元数据。
 
@@ -68,8 +87,11 @@ python "$UCM_REPO/ucm/integration/vllm/kv_cache_metadata.py" \
 ```bash
 python "$UCM_REPO/ucm/integration/vllm/kv_cache_metadata.py" \
   --metadata "$KV_META_JSON" \
+  --jobs 8 \
   "$KV_DUMP_FILE" /cache/fawa_fa/data /cache/another_fa_data
 ```
+
+`--jobs` 控制同时检查的文件数，默认 4。扫描目录时只遍历目录，不会按 worker 数放大打开的文件或目录句柄。
 
 逐文件输出仅包含异常结果，每个异常文件输出一行 JSON，包括 NaN、Inf、大小不符、解码覆盖不完整和读取错误。正常文件保持安静。输入包含目录时，最后仍输出一行 `type: summary` 的汇总，包含扫描文件数、跳过的 `.tmp` 数量、各状态计数、NaN/Inf 总数、未解码字节总数和目录访问错误数。只传入正常文件时，标准输出为空，退出码为 0。遇到异常文件后继续检查后续文件，目录访问失败会记录为错误。
 
