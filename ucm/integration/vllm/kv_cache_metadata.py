@@ -263,6 +263,7 @@ def build_fawa_metadata(connector, label, store_config):
             packages[package] = None
     parallel = config.parallel_config
     pipeline = str(store_config.get("store_pipeline", ""))
+    pp_size, pp_rank = _pp_info(config)
     return {
         "schema_version": 1,
         "connector": type(connector).__name__,
@@ -281,6 +282,8 @@ def build_fawa_metadata(connector, label, store_config):
             "tp_size": parallel.tensor_parallel_size,
             "pcp_size": getattr(parallel, "prefill_context_parallel_size", 1),
             "dcp_size": getattr(parallel, "decode_context_parallel_size", 1),
+            "pp_size": pp_size,
+            "pp_rank": pp_rank,
         },
         "hash_block_tokens": connector.hash_block_size,
         "excluded_group_ids": sorted(connector.transient_group_ids),
@@ -300,6 +303,20 @@ def build_fawa_metadata(connector, label, store_config):
     }
 
 
+def _pp_info(config):
+    parallel = config.parallel_config
+    pp_size = int(getattr(parallel, "pipeline_parallel_size", 1))
+    pp_rank = int(getattr(parallel, "pipeline_parallel_rank", 0))
+    if pp_size > 1:
+        try:
+            from vllm.distributed.parallel_state import get_pp_group
+
+            pp_rank = int(get_pp_group().rank_in_group)
+        except Exception:
+            pass
+    return pp_size, pp_rank
+
+
 def _metadata_identity(connector, label):
     """Stable identity for a worker/store, independent of process lifetime."""
     from ucm.integration.vllm.ucm_connector import build_kv_hash_meta
@@ -307,10 +324,11 @@ def _metadata_identity(connector, label):
     config = connector._vllm_config
     parallel = config.parallel_config
     meta = build_kv_hash_meta(config, int(getattr(parallel, "rank", 0)))
+    pp_size, pp_rank = _pp_info(config)
     meta += (
         f":label={label}"
-        f":pp={getattr(parallel, 'pipeline_parallel_size', 1)}"
-        f":ppr={getattr(parallel, 'pipeline_parallel_rank', 0)}"
+        f":pp={pp_size}"
+        f":ppr={pp_rank}"
         f":cache={getattr(getattr(config, 'cache_config', None), 'cache_dtype', None)}"
         f":quant={getattr(getattr(config, 'model_config', None), 'quantization', None)}"
     )
@@ -333,6 +351,7 @@ def _common_metadata(connector, label, store_config, *, layerwise):
             packages[package] = None
     parallel = config.parallel_config
     pipeline = str(store_config.get("store_pipeline", ""))
+    pp_size, pp_rank = _pp_info(config)
     return {
         "schema_version": 1,
         "connector": type(connector).__name__,
@@ -351,6 +370,8 @@ def _common_metadata(connector, label, store_config, *, layerwise):
             "tp_size": parallel.tensor_parallel_size,
             "pcp_size": getattr(parallel, "prefill_context_parallel_size", 1),
             "dcp_size": getattr(parallel, "decode_context_parallel_size", 1),
+            "pp_size": pp_size,
+            "pp_rank": pp_rank,
         },
         "hash_block_tokens": int(getattr(connector, "hash_block_size", 0)),
         "excluded_group_ids": sorted(getattr(connector, "transient_group_ids", ())),
