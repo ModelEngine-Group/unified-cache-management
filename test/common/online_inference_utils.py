@@ -345,7 +345,7 @@ class SGLangServerManager:
     def _build_hicache_config(self) -> Dict[str, Any]:
         return {
             "backend_name": "unifiedcache",
-            "module_path": "ucm.integration.sglang.unifiedcache_store",
+            "module_path": "common.sglang_diagnostic_store",
             "class_name": "UnifiedCacheStore",
             "interface_v1": 1,
             "kv_connector_extra_config": {
