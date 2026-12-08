@@ -20,7 +20,9 @@ def _assert_storage_healthy(log_path):
     failures = re.findall(
         r"^.*(?:UnifiedCache (?:dump|load) KVCache failed|"
         r"Write page to storage:.*failed|transitioned to UNHEALTHY|"
-        r"\[UC\]\[E\]).*$", text, re.MULTILINE,
+        r"\[UC\]\[E\]).*$",
+        text,
+        re.MULTILINE,
     )
     assert not failures, "UCM storage failed:\n" + "\n".join(failures)
     return text
@@ -54,7 +56,6 @@ def _request_document_answer(
 def test_sglang_online_accuracy_from_persisted_cache_a2(tmp_path):
     """Verify SGLang output before and after restoring UCM cache on Ascend A2."""
     import torch_npu
-
 
     assert torch_npu.npu.is_available(), "SGLang A2 E2E requires an Ascend NPU"
     device_name = torch_npu.npu.get_device_name(0)
@@ -94,7 +95,8 @@ def test_sglang_online_accuracy_from_persisted_cache_a2(tmp_path):
     _assert_storage_healthy(dump_log)
 
     persisted_files = [
-        path for path in Path(storage_path).rglob("*")
+        path
+        for path in Path(storage_path).rglob("*")
         if path.is_file() and path.suffix != ".tmp" and path.stat().st_size > 0
     ]
     assert (
