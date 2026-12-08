@@ -35,13 +35,14 @@ value 是固定字段（op ns key offset length）之后的剩余全部内容，
 
 请求明细日志：
 目录与文件名在 test config 文件的 log 参数段配置。
-get 任务明细写入 log.get_dir 目录下 log.get_file_name 文件，每个entry一行，形如 (get), ns (tenant), return batch code (0,0,259), key code (0), inputkey (原文key), key+offset (原文key 高16位 offset，三数空格分隔), offset (块内偏移), len (=key位数+offset位数，纯显示用途), tail (尾8字节), value (接口返回的缓冲实际内容，置于行末——长度为读回块长，长块不挡前序短字段；超过 detail_value_bytes 字节时截断显示，尾部标记 ...+未显示字节数，conf 缺省 1024、0 不截断)：
+get 任务明细写入 log.get_dir 目录下 log.get_file_name 文件，每个entry一行，形如 id(任务号), (get), ns (tenant), return batch code (0,0,259), key code (0), inputkey (原文key), key+offset (原文key 高16位 offset，三数空格分隔), offset (块内偏移), len (=key位数+offset位数，纯显示用途), tail (尾8字节), value (接口返回的缓冲实际内容，置于行末——长度为读回块长，长块不挡前序短字段；超过 detail_value_bytes 字节时截断显示，尾部标记 ...+未显示字节数，conf 缺省 1024、0 不截断)：
+- id 为该请求在 input 中的顺序编号（0 起算、不含 sleep；与主日志 task N 失败记录同源，可用于对账），同一任务每行重复
 - return batch code 为整批全部entry状态码逗号拼接（每行重复整批码）
 - key code 为该entry自身返回码
 - get 无论entry成败都读回缓冲实际内容——IO前缓冲预填哨兵串unknownvaluebeforegetrequest,,,（未命中时value显示哨兵串即为"没读到数据"标记）
 - value 为接口返回的缓冲实际内容（长度为读回块长：mode1为种子串头+底色填充，mode2为写入value+填充）
 
-put/exist/delete 任务明细写入 log.other_dir 目录下 log.other_file_name 文件：put每个entry一行、格式与get同款（opcode位置为put；value仅成功entry读回，失败以-占位）；exist与delete每任务一行聚合格式，形如 (exist), ns (tenant), all_block_ids[key1,key2] key_high[原文key 高16位,原文key 高16位] prefix_hit_len (前缀命中key数)，delete无前缀命中信息、prefix_hit_len以-占位。
+put/exist/delete 任务明细写入 log.other_dir 目录下 log.other_file_name 文件：put每个entry一行、格式与get同款（opcode位置为put；value仅成功entry读回，失败以-占位）；exist与delete每任务一行聚合格式，形如 id(任务号), (exist), ns (tenant), all_block_ids[key1,key2] key_high[原文key 高16位,原文key 高16位] prefix_hit_len (前缀命中key数)，delete无前缀命中信息、prefix_hit_len以-占位。
 perf=off（缺省）全量记录；perf=on时仅打印失败请求的明细与主日志每batch汇总行（成功批次不打印：get/put为任务级或该entry返回码非0含未命中，exist为任一key未存在，delete为任一key未命中或失败），明细日志文件仍创建，主日志的窗口/P99/总计行与错误告警不受perf影响仍按log.level输出
 
 get 读回不自动比对：读回内容以明细日志 value 字段为准人工核对（首段超过 detail_value_bytes 截断显示）；put 与 get 的 offset 不对称时读回为块中段、与 put 明细显示的块起始内容不对应属正常现象。

@@ -125,8 +125,8 @@ bool Executor::Submit(OpType op, const Request &request, kv::TaskId &taskId, std
     return true;
 }
 
-bool Executor::Complete(OpType op, const Request &request, kv::TaskId taskId, std::int64_t startNs,
-                        std::string &err)
+bool Executor::Complete(OpType op, const Request &request, kv::TaskId taskId, std::size_t reqIdx,
+                        std::int64_t startNs, std::string &err)
 {
     kv::TaskResult result;
     if (!client_->Wait(taskId, 0, result, err)) {
@@ -138,16 +138,16 @@ bool Executor::Complete(OpType op, const Request &request, kv::TaskId taskId, st
         return false;
     }
     switch (op) {
-        case OpType::QUERY: return FinishQuery(request, result, startNs, err);
-        case OpType::STORE: return FinishStore(request, result, startNs, err);
-        case OpType::LOAD: return FinishLoad(request, result, startNs, err);
-        case OpType::DELETE: return FinishDelete(request, result, startNs, err);
+        case OpType::QUERY: return FinishQuery(request, reqIdx, result, startNs, err);
+        case OpType::STORE: return FinishStore(request, reqIdx, result, startNs, err);
+        case OpType::LOAD: return FinishLoad(request, reqIdx, result, startNs, err);
+        case OpType::DELETE: return FinishDelete(request, reqIdx, result, startNs, err);
     }
     err = "unknown op type";
     return false;
 }
 
-bool Executor::FinishQuery(const Request &request, const kv::TaskResult &result,
+bool Executor::FinishQuery(const Request &request, std::size_t reqIdx, const kv::TaskResult &result,
                            std::int64_t startNs, std::string &err)
 {
     (void)err;  // 签名与其余 Finish 统一；query 完成路径无工具链失败场景
@@ -169,7 +169,7 @@ bool Executor::FinishQuery(const Request &request, const kv::TaskResult &result,
     }
     metrics_.RecordOutcome(0, keys.size() - found);
 
-    WriteExistLog(request, result);
+    WriteExistLog(request, reqIdx, result);
     const std::uint64_t notFound = keys.size() - found;
     // notfound 是观察指标：ERROR 仅为醒目；perf 模式全命中批次不打 INFO
     if (notFound != 0) {
@@ -180,7 +180,7 @@ bool Executor::FinishQuery(const Request &request, const kv::TaskResult &result,
     return true;
 }
 
-bool Executor::FinishStore(const Request &request, const kv::TaskResult &result,
+bool Executor::FinishStore(const Request &request, std::size_t reqIdx, const kv::TaskResult &result,
                            std::int64_t startNs, std::string &err)
 {
     const std::vector<kv::KVBuffer> &entries = request.entries;
@@ -192,14 +192,16 @@ bool Executor::FinishStore(const Request &request, const kv::TaskResult &result,
     if (failed != 0) { LogTaskResult(result, "store"); }
     metrics_.RecordOutcome(failed, 0);
 
-    if (!WritePutGetLog(request, result, "put", err)) { return false; }  // 读回失败=工具链失败
+    if (!WritePutGetLog(request, reqIdx, result, "put", err)) {
+        return false;
+    }  // 读回失败=工具链失败
     if (!perf_ || failed != 0) {
         LOG_INFO("Executor: stored {} entries, {} failed", entries.size(), failed);
     }
     return true;
 }
 
-bool Executor::FinishLoad(const Request &request, const kv::TaskResult &result,
+bool Executor::FinishLoad(const Request &request, std::size_t reqIdx, const kv::TaskResult &result,
                           std::int64_t startNs, std::string &err)
 {
     const std::vector<kv::KVBuffer> &entries = request.entries;
@@ -240,7 +242,7 @@ bool Executor::FinishLoad(const Request &request, const kv::TaskResult &result,
     metrics_.RecordOutcome(failed, notFound);
     if (failed != 0) { LogTaskResult(result, "load"); }
 
-    if (!WritePutGetLog(request, result, "get", err)) { return false; }
+    if (!WritePutGetLog(request, reqIdx, result, "get", err)) { return false; }
 
     // notfound 是观察指标：ERROR 仅为醒目；perf 模式无未命中无失败的批次不打 INFO
     if (notFound != 0) {
@@ -253,8 +255,8 @@ bool Executor::FinishLoad(const Request &request, const kv::TaskResult &result,
     return true;
 }
 
-bool Executor::WritePutGetLog(const Request &request, const kv::TaskResult &result,
-                              const char *opcode, std::string &err)
+bool Executor::WritePutGetLog(const Request &request, std::size_t reqIdx,
+                              const kv::TaskResult &result, const char *opcode, std::string &err)
 {
     const bool isGet = std::string(opcode) == "get";
     const int batchCode = static_cast<int>(result.status.code);  // entryStatus 缺失时代表整批
@@ -272,6 +274,9 @@ bool Executor::WritePutGetLog(const Request &request, const kv::TaskResult &resu
             batchCodes += std::to_string(static_cast<int>(result.entryStatus[i].code));
         }
     }
+
+    // 行首请求编号：input 中的顺序编号（与主日志 task N 失败记录同源），任务内每行重复保持行自包含
+    const std::string idPrefix = "id(" + std::to_string(reqIdx) + "), ";
 
     for (std::size_t i = 0; i < entries.size(); ++i) {
         const int entryCode = (i < result.entryStatus.size())
@@ -327,7 +332,7 @@ bool Executor::WritePutGetLog(const Request &request, const kv::TaskResult &resu
         }
 
         // value/tail 为二进制转字符串，可能含 '{' '}' 字节，必须作参数而非格式串
-        const std::string line = "(" + std::string(opcode) + "), ns (" + request.ns +
+        const std::string line = idPrefix + "(" + std::string(opcode) + "), ns (" + request.ns +
                                  "), return batch code (" + batchCodes + "), key code (" +
                                  std::to_string(entryCode) + "), inputkey (" + rawKey +
                                  "), key+offset (" + rawKey + " " + keyHighStr + " " + offsetStr +
@@ -342,7 +347,8 @@ bool Executor::WritePutGetLog(const Request &request, const kv::TaskResult &resu
     return true;
 }
 
-void Executor::WriteExistLog(const Request &request, const kv::TaskResult &result)
+void Executor::WriteExistLog(const Request &request, std::size_t reqIdx,
+                             const kv::TaskResult &result)
 {
     // perf 模式仅打印失败请求（任一 key 未存在）
     if (perf_) {
@@ -359,13 +365,15 @@ void Executor::WriteExistLog(const Request &request, const kv::TaskResult &resul
     std::string rawKeys;
     std::string highs;
     BuildAggKeyFields(request, rawKeys, highs);
-    const std::string line = "(exist), ns (" + request.ns + "), all_block_ids[" + rawKeys +
-                             "] key_high[" + highs + "] prefix_hit_len (" +
+    const std::string line = "id(" + std::to_string(reqIdx) + "), (exist), ns (" + request.ns +
+                             "), all_block_ids[" + rawKeys + "] key_high[" + highs +
+                             "] prefix_hit_len (" +
                              std::to_string(result.queryResult->prefixHitKeys) + ")";
     LOG_INFO_OTHER("{}", line);
 }
 
-void Executor::WriteDeleteLog(const Request &request, std::uint64_t notFound, std::uint64_t failed)
+void Executor::WriteDeleteLog(const Request &request, std::size_t reqIdx, std::uint64_t notFound,
+                              std::uint64_t failed)
 {
     // perf 模式仅打印失败请求
     if (perf_ && notFound == 0 && failed == 0) { return; }
@@ -373,13 +381,14 @@ void Executor::WriteDeleteLog(const Request &request, std::uint64_t notFound, st
     std::string rawKeys;
     std::string highs;
     BuildAggKeyFields(request, rawKeys, highs);
-    const std::string line = "(delete), ns (" + request.ns + "), all_block_ids[" + rawKeys +
-                             "] key_high[" + highs + "] prefix_hit_len (-)";
+    const std::string line = "id(" + std::to_string(reqIdx) + "), (delete), ns (" + request.ns +
+                             "), all_block_ids[" + rawKeys + "] key_high[" + highs +
+                             "] prefix_hit_len (-)";
     LOG_INFO_OTHER("{}", line);
 }
 
-bool Executor::FinishDelete(const Request &request, const kv::TaskResult &result,
-                            std::int64_t startNs, std::string &err)
+bool Executor::FinishDelete(const Request &request, std::size_t reqIdx,
+                            const kv::TaskResult &result, std::int64_t startNs, std::string &err)
 {
     (void)err;  // 签名与其余 Finish 统一；delete 完成路径无工具链失败场景
     const std::vector<kv::CacheKey> &keys = request.keys;
@@ -410,7 +419,7 @@ bool Executor::FinishDelete(const Request &request, const kv::TaskResult &result
     metrics_.RecordOutcome(failed, notFound);
     if (failed != 0) { LogTaskResult(result, "delete"); }
 
-    WriteDeleteLog(request, notFound, failed);
+    WriteDeleteLog(request, reqIdx, notFound, failed);
     if (!perf_ || notFound != 0 || failed != 0) {
         LOG_INFO("Executor: delete {} keys, {} not found, {} failed", keys.size(), notFound,
                  failed);

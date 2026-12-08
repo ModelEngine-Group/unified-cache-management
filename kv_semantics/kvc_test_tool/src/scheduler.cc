@@ -177,12 +177,16 @@ bool Scheduler::Run(const RequestManager &requestManager, int testmode, int runt
 
     // 任务流按 sleep 步骤切段；不以 sleep 结尾时补收尾段，全 sleep 流形成多个空段（仍逐段停顿）
     segments_.clear();
-    std::size_t segStart = 0;
     const std::size_t stepCount = requestManager.StepCount();
+    reqSeqByStep_.assign(stepCount, 0);
+    std::size_t segStart = 0;
+    std::size_t reqSeq = 0;
     for (std::size_t i = 0; i < stepCount; ++i) {
         if (const auto *sleepStep = std::get_if<SleepStep>(&requestManager.GetStep(i))) {
             segments_.push_back(FlowSegment{segStart, i, sleepStep->seconds});
             segStart = i + 1;
+        } else {
+            reqSeqByStep_[i] = reqSeq++;
         }
     }
     if (segStart < stepCount) { segments_.push_back(FlowSegment{segStart, stepCount, 0}); }
@@ -265,7 +269,7 @@ void Scheduler::WorkerLoop(int workerId, int testmode)
         kv::TaskId taskId;
         OpType op;
         std::int64_t startNs;
-        std::size_t taskIdx;
+        std::size_t reqSeq;  // 请求在 input 中的顺序编号（不含 sleep）
         Request request;
         std::vector<std::size_t> owned;
     };
@@ -276,8 +280,9 @@ void Scheduler::WorkerLoop(int workerId, int testmode)
         InflightSlot slot = std::move(inflight.front());
         inflight.pop_front();
         std::string execErr;
-        if (!executor->Complete(slot.op, slot.request, slot.taskId, slot.startNs, execErr)) {
-            RecordFail("task " + std::to_string(slot.taskIdx) + " execute failed: " + execErr);
+        if (!executor->Complete(slot.op, slot.request, slot.taskId, slot.reqSeq, slot.startNs,
+                                execErr)) {
+            RecordFail("task " + std::to_string(slot.reqSeq) + " execute failed: " + execErr);
         }
         ReleaseBuffers(slot.owned);
     };
@@ -313,11 +318,12 @@ void Scheduler::WorkerLoop(int workerId, int testmode)
         }
 
         const OrcTask &task = std::get<OrcTask>(flow_->GetStep(idx));
+        const std::size_t reqSeq = reqSeqByStep_[idx];
         // exist/delete 只按 key 提交，不占 value 缓冲块
         const std::size_t bufferNeed = IsKeyOnlyOp(task.op) ? 0 : task.entries.size();
         // 条数超池：永远凑不齐独占块，直接失败
         if (bufferNeed > bufferAddrs_.size()) {
-            RecordFail("task " + std::to_string(idx) + " entry count " +
+            RecordFail("task " + std::to_string(reqSeq) + " entry count " +
                        std::to_string(task.entries.size()) + " exceeds value buffer count " +
                        std::to_string(bufferAddrs_.size()));
             continue;
@@ -353,7 +359,7 @@ void Scheduler::WorkerLoop(int workerId, int testmode)
         Request request;
         std::string buildErr;
         if (!buildTaskRequest(task, testmode, owned, request, buildErr)) {
-            RecordFail("task " + std::to_string(idx) + " build failed: " + buildErr);
+            RecordFail("task " + std::to_string(reqSeq) + " build failed: " + buildErr);
             ReleaseBuffers(owned);
             continue;
         }
@@ -364,11 +370,11 @@ void Scheduler::WorkerLoop(int workerId, int testmode)
         std::string submitErr;
         kv::TaskId taskId = kv::kInvalidTaskId;
         if (!executor->Submit(op, request, taskId, submitErr)) {
-            RecordFail("task " + std::to_string(idx) + " submit failed: " + submitErr);
+            RecordFail("task " + std::to_string(reqSeq) + " submit failed: " + submitErr);
             ReleaseBuffers(owned);
             continue;
         }
-        InflightSlot slot{taskId, op, startNs, idx, std::move(request), std::move(owned)};
+        InflightSlot slot{taskId, op, startNs, reqSeq, std::move(request), std::move(owned)};
         inflight.push_back(std::move(slot));
     }
 }

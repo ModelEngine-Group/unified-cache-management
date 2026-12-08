@@ -109,6 +109,8 @@ private:
     int startCoreId_{0};                   // worker i 绑 startcoreid+i
     const RequestManager *flow_{nullptr};  // 执行期只读
     std::vector<FlowSegment> segments_;
+    // 步号→请求序号（只数 IO 请求，sleep 不占号）；明细日志 id 与失败记录 task N 共用此编号
+    std::vector<std::size_t> reqSeqByStep_;
     std::atomic<std::size_t> cursor_{0};  // 段推进时在 barrierMutex_ 内重置
     // segIndex_ / barrierArrived_ / barrierGen_ / exiting_ / rounds_ 由 barrierMutex_ 保护
     std::mutex barrierMutex_;
