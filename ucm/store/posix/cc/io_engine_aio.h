@@ -135,7 +135,8 @@ private:
             UC_ERROR("Failed(error={}, bytes={}/{}) to do io on block({}) in backend({}).",
                      result.error, result.nBytes, shardSize_, id, BackendTag(*task));
             if (result.error != ECANCELED) { IncrementIoErrorMetric(); }
-            task->Fail(!dump && shortIo ? Status::NotFound() : Status::Error());
+            const auto notFound = !dump && (shortIo || result.error == ENOENT);
+            task->Fail(notFound ? Status::NotFound() : Status::Error());
             failureSet_.Insert(tid);
         }
         if constexpr (dump) {

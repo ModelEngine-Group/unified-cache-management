@@ -126,7 +126,10 @@ Status PosixFile::Read(void* buffer, size_t size, off64_t offset)
     }
     auto eno = errno;
     const auto operation = offset == -1 ? "read" : "pread";
-    if (nBytes < 0) [[unlikely]] { return FileError(operation, path_, eno); }
+    if (nBytes < 0) [[unlikely]] {
+        if (eno == ENOENT) { return FileError(operation, path_, eno, Status::NotFound()); }
+        return FileError(operation, path_, eno);
+    }
     if (nBytes != static_cast<ssize_t>(size)) [[unlikely]] {
         return {Status::NotFound().Underlying(),
                 fmt::format("{}('{}') short read: expected {} bytes, got {}", operation, path_,
