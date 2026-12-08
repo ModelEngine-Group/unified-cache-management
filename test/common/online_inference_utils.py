@@ -345,13 +345,15 @@ class SGLangServerManager:
     def _build_hicache_config(self) -> Dict[str, Any]:
         return {
             "backend_name": "unifiedcache",
-            "module_path": "common.sglang_diagnostic_store",
+            "module_path": "ucm.integration.sglang.unifiedcache_store",
             "class_name": "UnifiedCacheStore",
             "interface_v1": 1,
             "kv_connector_extra_config": {
                 "ucm_connector_name": "UcmPipelineStore",
                 "ucm_connector_config": {
                     "storage_backends": self.storage_path,
+                    # Ascend driver-mapped Host memory fails with O_DIRECT.
+                    "io_direct": False,
                 },
             },
         }
