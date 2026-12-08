@@ -3269,7 +3269,25 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             config["block_size"] = bs
         config["posix_gc_enable"] = self._gc_owner
         logger.info(f"create {name} with config: {config}")
-        return UcmConnectorFactoryV1.create_connector(name, config, module_path)
+        store = UcmConnectorFactoryV1.create_connector(name, config, module_path)
+        metadata_dir = os.getenv("UCM_KV_CACHE_METADATA_DIR")
+        if (
+            metadata_dir
+            and self._role == KVConnectorRole.WORKER
+            and kv_cache_layout is not None
+        ):
+            from ucm.integration.vllm.kv_cache_metadata import (
+                write_layout_metadata,
+            )
+
+            try:
+                path = write_layout_metadata(
+                    self, "HLA", config, kv_cache_layout, metadata_dir
+                )
+                logger.info("Wrote HLA KV cache metadata to %s", path)
+            except Exception as error:
+                logger.warning("Failed to export HLA KV cache metadata: %s", error)
+        return store
 
     def _configure_host_cache_for_stage(self, config: dict) -> None:
         """Give this PP stage its own host-cache domain.

@@ -306,6 +306,143 @@ def build_fawa_metadata(connector, label, store_config):
     }
 
 
+def _common_metadata(connector, label, store_config, *, record_size, payload_size):
+    config = connector._vllm_config
+    packages = {}
+    for package in ("uc-manager", "vllm", "vllm-ascend", "torch"):
+        try:
+            packages[package] = version(package)
+        except PackageNotFoundError:
+            packages[package] = None
+    parallel = config.parallel_config
+    pipeline = str(store_config.get("store_pipeline", ""))
+    scalar_size = int(store_config.get("tensor_size", 0))
+    tensor_size_list = [int(size) for size in store_config.get("tensor_size_list", [])]
+    scalar_overrides_layout = scalar_size > 0 and (
+        tensor_size_list != [scalar_size] * (int(store_config["shard_size"]) // scalar_size)
+    )
+    return {
+        "schema_version": 1,
+        "connector": type(connector).__name__,
+        "model": config.model_config.model,
+        "model_dtype": str(config.model_config.dtype),
+        "cache_dtype": config.cache_config.cache_dtype,
+        "indexer_kv_dtype": getattr(
+            getattr(config, "attention_config", None), "indexer_kv_dtype", None
+        ),
+        "byte_order": sys.byteorder,
+        "packages": packages,
+        "runtime": {
+            "hostname": socket.gethostname(),
+            "pid": os.getpid(),
+            "engine_id": str(getattr(connector, "engine_id", "")),
+            "rank": parallel.rank,
+            "dp_rank": parallel.data_parallel_rank,
+            "tp_size": parallel.tensor_parallel_size,
+            "pcp_size": getattr(parallel, "prefill_context_parallel_size", 1),
+            "dcp_size": getattr(parallel, "decode_context_parallel_size", 1),
+        },
+        "hash_block_tokens": int(getattr(connector, "hash_block_size", 0)),
+        "excluded_group_ids": sorted(getattr(connector, "transient_group_ids", ())),
+        "store": {
+            "label": label,
+            "pipeline": pipeline,
+            "storage_backends": store_config.get("storage_backends", []),
+            "raw_posix_supported": pipeline in ("Cache|Posix", "YuanRong|Posix")
+            and not scalar_overrides_layout
+            and bool(tensor_size_list),
+            "tensor_size_overrides_layout": scalar_overrides_layout,
+            "record_size_bytes": int(record_size),
+            "payload_size_bytes": int(payload_size),
+            "trailing_padding_bytes": int(record_size) - int(payload_size),
+        },
+        "groups": [],
+        "segments": [],
+    }
+
+def build_layout_metadata(connector, label, store_config, layout):
+    """Best-effort metadata for UCMDirect/HLA stores.
+
+    The layout exposes column sizes but not the FAWA per-region typed aliases.
+    Keep one segment per column and mark the bytes opaque; the offline checker
+    will report them as opaque rather than guessing a dtype.
+    """
+    sizes = [int(size) for size in layout.tensor_size_list]
+    payload = sum(sizes)
+    if getattr(layout, "use_layerwise", False):
+        record_size = int(store_config.get("shard_size") or payload)
+    else:
+        record_size = int(store_config.get("block_size") or payload)
+    metadata = _common_metadata(
+        connector, label, store_config, record_size=record_size, payload_size=payload
+    )
+    kv_cache_config = getattr(connector, "_kv_cache_config", None) or getattr(
+        layout, "kv_cache_config", None
+    )
+    if kv_cache_config is not None:
+        for gid, group in enumerate(getattr(kv_cache_config, "kv_cache_groups", ())):
+            specs = getattr(group.kv_cache_spec, "kv_cache_specs", None)
+            try:
+                views = _views(connector.kv_caches, group)
+            except Exception:
+                views = []
+            metadata["groups"].append(
+                {
+                    "group_id": gid,
+                    "token_block_size": int(getattr(group.kv_cache_spec, "block_size", 0)),
+                    "specs": {
+                        name: _spec_metadata(
+                            specs[name] if specs else group.kv_cache_spec
+                        )
+                        for name in group.layer_names
+                    },
+                    "registered_views": views,
+                }
+            )
+    base_ptrs = getattr(layout, "base_ptrs", None)
+    strides = getattr(layout, "block_stride_lists", None)
+    flat_ptrs = base_ptrs.reshape(-1).tolist() if base_ptrs is not None else []
+    flat_strides = strides.reshape(-1).tolist() if strides is not None else []
+    offset = 0
+    for column, size in enumerate(sizes):
+        metadata["segments"].append(
+            {
+                "group_id": None,
+                "tail_block": 0,
+                "transfer_view": column,
+                "name": f"column_{column}",
+                "file_offset_bytes": offset,
+                "size_bytes": size,
+                "source_address_block_zero": int(flat_ptrs[column]) if column < len(flat_ptrs) else 0,
+                "source_block_stride_bytes": int(flat_strides[column]) if column < len(flat_strides) else 0,
+                "regions": [],
+                "opaque_bytes": size,
+                "padding_bytes": 0,
+            }
+        )
+        offset += size
+    if offset != payload:
+        raise ValueError("KV metadata layout sizes do not add up")
+    return metadata
+
+def write_layout_metadata(connector, label, store_config, layout, directory):
+    metadata = build_layout_metadata(connector, label, store_config, layout)
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f"kv-cache-{socket.gethostname()}-{os.getpid()}-{label}.json"
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=directory, suffix=".tmp", delete=False
+    ) as output:
+        temporary = Path(output.name)
+        try:
+            json.dump(metadata, output, indent=2)
+            output.write("\n")
+            output.close()
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+    return path
+
 def write_fawa_metadata(connector, label, store_config, directory):
     """Atomically publish one worker's store layout after Store initialization."""
     metadata = build_fawa_metadata(connector, label, store_config)
