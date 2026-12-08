@@ -299,13 +299,9 @@ def build_fawa_metadata(connector, label, store_config):
             "raw_posix_supported": pipeline in ("Cache|Posix", "YuanRong|Posix")
             and not scalar_overrides_layout,
             "tensor_size_overrides_layout": scalar_overrides_layout,
-            "record_size_bytes": int(connector.file_size[label]),
-            "payload_size_bytes": offset,
-            "trailing_padding_bytes": int(connector.file_size[label]) - offset,
+            "layerwise": False,
             "shard_size_bytes": int(store_config.get("shard_size", 0)),
             "block_size_bytes": int(store_config.get("block_size", 0)),
-            "tensor_size_list": [int(size) for size in store_config.get("tensor_size_list", [])],
-            "section_count": len(store_config.get("tensor_size_list", [])),
         },
         "identity": dict(
             zip(("namespace", "digest"), _metadata_identity(connector, label))
@@ -338,7 +334,7 @@ def _metadata_path(connector, label, directory):
     return Path(directory) / f"kv-cache-{socket.gethostname()}-{label}-{digest}.json"
 
 
-def _common_metadata(connector, label, store_config, *, record_size, payload_size):
+def _common_metadata(connector, label, store_config, *, layerwise):
     config = connector._vllm_config
     packages = {}
     for package in ("uc-manager", "vllm", "vllm-ascend", "torch"):
@@ -384,13 +380,9 @@ def _common_metadata(connector, label, store_config, *, record_size, payload_siz
             and not scalar_overrides_layout
             and bool(tensor_size_list),
             "tensor_size_overrides_layout": scalar_overrides_layout,
-            "record_size_bytes": int(record_size),
-            "payload_size_bytes": int(payload_size),
-            "trailing_padding_bytes": int(record_size) - int(payload_size),
+            "layerwise": bool(layerwise),
             "shard_size_bytes": int(store_config.get("shard_size", 0)),
             "block_size_bytes": int(store_config.get("block_size", 0)),
-            "tensor_size_list": tensor_size_list,
-            "section_count": len(tensor_size_list),
         },
         "identity": dict(
             zip(("namespace", "digest"), _metadata_identity(connector, label))
@@ -407,13 +399,9 @@ def build_layout_metadata(connector, label, store_config, layout):
     will report them as opaque rather than guessing a dtype.
     """
     sizes = [int(size) for size in layout.tensor_size_list]
-    payload = sum(sizes)
-    if getattr(layout, "use_layerwise", False):
-        record_size = int(store_config.get("shard_size") or payload)
-    else:
-        record_size = int(store_config.get("block_size") or payload)
+    layerwise = bool(getattr(layout, "use_layerwise", False))
     metadata = _common_metadata(
-        connector, label, store_config, record_size=record_size, payload_size=payload
+        connector, label, store_config, layerwise=layerwise
     )
     kv_cache_config = getattr(connector, "_kv_cache_config", None) or getattr(
         layout, "kv_cache_config", None
@@ -460,8 +448,11 @@ def build_layout_metadata(connector, label, store_config, layout):
             }
         )
         offset += size
-    if offset != payload:
-        raise ValueError("KV metadata layout sizes do not add up")
+    expected = int(
+        store_config["shard_size"] if layerwise else store_config["block_size"]
+    )
+    if offset > expected:
+        raise ValueError("KV metadata layout sizes exceed the Store record size")
     return metadata
 
 def write_layout_metadata(connector, label, store_config, layout, directory):
@@ -524,9 +515,19 @@ def inspect_file(metadata, path):
         "padding_bytes": 0,
         "issues": [],
     }
+    store = metadata["store"]
+    if "layerwise" in store:
+        expected = int(
+            store["shard_size_bytes"]
+            if store["layerwise"]
+            else store["block_size_bytes"]
+        )
+    else:
+        # Backward compatibility with metadata written before layerwise/shard
+        # fields were added.
+        expected = int(store["record_size_bytes"])
     with path.open("rb") as source:
         before = os.fstat(source.fileno())
-        expected = metadata["store"]["record_size_bytes"]
         if before.st_size != expected:
             return {
                 **result,
@@ -600,12 +601,8 @@ def inspect_file(metadata, path):
             result["opaque_bytes"] += segment["opaque_bytes"]
             result["padding_bytes"] += segment["padding_bytes"]
             offset += size
-        tail = metadata["store"]["trailing_padding_bytes"]
-        if (
-            tail < 0
-            or offset != metadata["store"]["payload_size_bytes"]
-            or offset + tail != expected
-        ):
+        tail = expected - offset
+        if tail < 0 or offset + tail != expected:
             raise ValueError("Invalid KV metadata record size")
         result["padding_bytes"] += tail
         after = os.fstat(source.fileno())
