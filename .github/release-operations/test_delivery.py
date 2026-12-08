@@ -2,6 +2,7 @@
 
 import copy
 import unittest
+from unittest.mock import patch
 
 from controller import Controller
 from delivery import PUBLISHED_START, TRACKING_START
@@ -24,6 +25,7 @@ class DeliveryGitHub(MemoryGitHub):
     def __init__(self):
         super().__init__()
         self.tag_sha = SHA
+        self.exception_environment = None
         self.receipts = {}
         self.artifacts = []
         self.workflow_run = {
@@ -48,6 +50,10 @@ class DeliveryGitHub(MemoryGitHub):
         }
 
     def rest(self, path, method="GET", data=None):
+        if path == "environments/release-exception":
+            if self.exception_environment is None:
+                raise OperationError("HTTP 404")
+            return copy.deepcopy(self.exception_environment)
         if path == "actions/runs/100":
             return copy.deepcopy(self.workflow_run)
         if path.startswith("actions/runs/100/attempts/") and "/jobs?" in path:
@@ -60,7 +66,7 @@ class DeliveryGitHub(MemoryGitHub):
                     m for m in self.milestones if m["number"] == int(path.split("/")[1])
                 )
             )
-        if path == "commits/" + RUN["tag"]:
+        if path.startswith("commits/"):
             return {"sha": self.tag_sha}
         if path.startswith("releases/tags/"):
             return copy.deepcopy(self.published)
@@ -159,6 +165,99 @@ class DeliveryContracts(unittest.TestCase):
         del self.api.parents[2]
         with self.assertRaisesRegex(OperationError, "Configure the Bug Archive"):
             self.controller.delivery_gate(RUN)
+
+    def test_rc_without_matching_milestone_is_untracked_only_in_new_wrapper(self):
+        rc = dict(RUN, tag="v0.12.0rc1", version="0.12.0rc1")
+        with self.assertRaisesRegex(OperationError, "Expected one Milestone"):
+            self.controller.delivery_gate(rc)
+        self.assertEqual(
+            self.controller.delivery_gate(rc, allow_exceptions=True),
+            ("untracked", None),
+        )
+        self.assertNotIn("Publishing", self.api.items[1]["body"])
+
+    def test_missing_tracking_for_stable_and_missing_checklist_for_rc_need_reviewers(
+        self,
+    ):
+        stable = dict(RUN, tag="v0.13.0", version="0.13.0")
+        rc = dict(RUN, tag="v0.12.0rc1", version="0.12.0rc1")
+        self.api.milestones[0]["title"] = rc["version"]
+        self.api.items[1]["labels"] = []
+        for run in (stable, rc):
+            with self.subTest(tag=run["tag"]):
+                self.api.exception_environment = None
+                with self.assertRaisesRegex(
+                    OperationError, "Configure Required reviewers"
+                ):
+                    self.controller.delivery_gate(run, allow_exceptions=True)
+                rule = {"type": "required_reviewers", "reviewers": []}
+                self.api.exception_environment = {"protection_rules": [rule]}
+                with self.assertRaisesRegex(
+                    OperationError, "Configure Required reviewers"
+                ):
+                    self.controller.delivery_gate(run, allow_exceptions=True)
+                rule["reviewers"] = [{"type": "Team", "reviewer": {"id": 100}}]
+                self.assertEqual(
+                    self.controller.delivery_gate(run, allow_exceptions=True),
+                    ("approval-required", None),
+                )
+
+    def test_duplicate_tracking_api_errors_and_blocked_checks_still_fail(self):
+        self.assertEqual(
+            self.controller.delivery_gate(RUN, allow_exceptions=True), ("tracked", 1)
+        )
+        with patch.object(
+            self.api, "pages", side_effect=OperationError("GitHub API unavailable")
+        ):
+            with self.assertRaisesRegex(OperationError, "GitHub API unavailable"):
+                self.controller.delivery_gate(RUN, allow_exceptions=True)
+        self.api.milestones.append(dict(self.api.milestones[0], number=2))
+        with self.assertRaisesRegex(OperationError, "Expected one Milestone"):
+            self.controller.delivery_gate(RUN, allow_exceptions=True)
+        self.api.milestones.pop()
+        duplicate = self.api.make_issue(5, "Duplicate Checklist", PLAN, ["release"])
+        duplicate["milestone"] = self.api.milestones[0]
+        self.api.items[5] = duplicate
+        with self.assertRaisesRegex(OperationError, "Expected one Release Checklist"):
+            self.controller.delivery_gate(RUN, allow_exceptions=True)
+        del self.api.items[5]
+        self.api.items[2]["state"] = "open"
+        with self.assertRaisesRegex(OperationError, "blocked publication"):
+            self.controller.delivery_gate(RUN, allow_exceptions=True)
+
+    def test_untracked_completion_verifies_delivery_without_touching_new_tracking(self):
+        original_release = copy.deepcopy(self.api.published)
+        original_checklist = copy.deepcopy(self.api.items[1])
+        for mode in ("untracked", "approval-required"):
+            with self.subTest(mode=mode):
+                self.api.artifacts.clear()
+                with self.assertRaisesRegex(OperationError, "receipt is unavailable"):
+                    self.controller.delivery_finished(
+                        RUN, "success", tracking_mode=mode
+                    )
+                self.api.receipt()
+                self.api.tag_sha = "b" * 40
+                with self.assertRaisesRegex(OperationError, "no longer points"):
+                    self.controller.delivery_finished(
+                        RUN, "success", tracking_mode=mode
+                    )
+                self.api.tag_sha = SHA
+                self.api.published["draft"] = True
+                with self.assertRaisesRegex(OperationError, "does not match"):
+                    self.controller.delivery_finished(
+                        RUN, "success", tracking_mode=mode
+                    )
+                self.api.published["draft"] = False
+                self.controller.delivery_finished(RUN, "success", tracking_mode=mode)
+                self.assertEqual(self.api.milestones[0]["state"], "open")
+                self.assertEqual(self.api.items[1], original_checklist)
+                self.assertEqual(self.api.published, original_release)
+
+    def test_tracked_completion_preserves_the_checked_issue_identity(self):
+        self.api.receipt()
+        with self.assertRaisesRegex(OperationError, "Checklist changed"):
+            self.controller.delivery_finished(RUN, "success", checklist=5)
+        self.assertEqual(self.api.milestones[0]["state"], "open")
 
     def test_receipt_required_before_closing_milestone(self):
         checklist = self.api.items[1]
