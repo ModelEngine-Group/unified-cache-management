@@ -123,6 +123,50 @@ class RequestHasher:
         h = hashlib.md5(self.meta_bytes + input_bytes)
         return h.digest()
 
+    def compute_partial_block_hash_chain(
+        self,
+        request: "Request",
+        parent_hash: bytes,
+        block_start: int,
+        end_token: int,
+        match_unit: int,
+    ) -> dict[int, bytes]:
+        """Rebuild a target block's hash chain at match_unit granularity."""
+        if match_unit <= 0 or block_start % match_unit != 0:
+            raise ValueError(
+                f"block_start={block_start} must align to match_unit={match_unit}."
+            )
+        if end_token < block_start or end_token % match_unit != 0:
+            raise ValueError(
+                f"end_token={end_token} must be aligned to match_unit={match_unit} "
+                f"and no earlier than block_start={block_start}."
+            )
+        token_ids = request.all_token_ids
+        if end_token > len(token_ids):
+            raise ValueError(
+                f"end_token={end_token} exceeds request length={len(token_ids)}."
+            )
+        _validate_request_hash_semantics(request)
+
+        parent = parent_hash
+        curr_mm_idx = 0
+        block_hashes: dict[int, bytes] = {}
+        for start in range(block_start, end_token, match_unit):
+            end = start + match_unit
+            extra_keys, curr_mm_idx = _generate_extra_keys(
+                request, start, end, curr_mm_idx
+            )
+            parent = self(
+                (
+                    b"UCM_PARTIAL_BLOCK_V1",
+                    parent,
+                    tuple(token_ids[start:end]),
+                    extra_keys,
+                )
+            )
+            block_hashes[end] = parent
+        return block_hashes
+
     def make_request_block_hasher(
         self,
         block_size: int,

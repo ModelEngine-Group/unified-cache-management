@@ -80,6 +80,8 @@ class HLARequestMeta(RequestMeta):
 
     group_ucm_block_ids: list[list[bytes]] = field(default_factory=list)
     group_vllm_block_ids: list[list[int]] = field(default_factory=list)
+    group_partial_block_ids: list[dict[int, bytes]] = field(default_factory=list)
+    group_load_keys: dict[int, bytes] = field(default_factory=dict)
 
 
 @dataclass
@@ -612,6 +614,17 @@ class KVCacheGroupManager:
                 f"state groups."
             )
 
+        resolved_match_unit = getattr(kv_cache_config, "hash_block_size", None)
+        self.prefix_match_unit = resolved_match_unit or self.lcm_block_size
+        self.enable_partial = bool(
+            resolved_match_unit is not None
+            and 0 < resolved_match_unit < self.lcm_block_size
+            and self.state_groups
+            and all(g.block_size % resolved_match_unit == 0 for g in cached_groups)
+            and all(g.block_size == self.lcm_block_size for g in cached_groups)
+            and all(g.is_mamba_align for g in self.state_groups)
+        )
+
         self.owner_stages: dict[int, list[int]] = (
             dict(context.owner_stages) if context is not None else {}
         )
@@ -675,6 +688,58 @@ class KVCacheGroupManager:
     def compute_all_group_block_ids(self, request: "Request") -> list[list[bytes]]:
         """Compute full block hashes for every group, indexed by group_id."""
         return [self.compute_block_hashes(g, request) for g in self.groups_by_id]
+
+    def compute_partial_tail_hashes(
+        self,
+        request: "Request",
+        group_block_ids: list[list[bytes]],
+    ) -> list[dict[int, bytes]]:
+        """Precompute each FA group's original tail at prefix_match_unit granularity."""
+        partial_hashes: list[dict[int, bytes]] = [
+            {} for _ in range(self.num_groups)
+        ]
+        match_unit = self.prefix_match_unit
+        tail_end = max(0, len(request.all_token_ids) - 1) // match_unit * match_unit
+        for group in self.full_attn_groups:
+            full_hashes = group_block_ids[group.group_id]
+            tail_start = len(full_hashes) * group.block_size
+            if tail_start >= tail_end:
+                continue
+            parent = full_hashes[-1] if full_hashes else group.seed
+            partial_hashes[group.group_id] = (
+                self.request_hasher.compute_partial_block_hash_chain(
+                    request,
+                    parent,
+                    block_start=tail_start,
+                    end_token=tail_end,
+                    match_unit=match_unit,
+                )
+            )
+        return partial_hashes
+
+    def compute_mamba_align_state_hash_at_boundary(
+        self,
+        group: GroupInfo,
+        seq_len: int,
+        group_block_ids: list[list[bytes]],
+        group_partial_block_ids: list[dict[int, bytes]],
+    ) -> Optional[bytes]:
+        """Resolve an exact Mamba state key at either a full or prefix_match_unit boundary."""
+        if seq_len % self.lcm_block_size == 0:
+            return self.compute_mamba_align_state_hash(group, seq_len, group_block_ids)
+        if (
+            not self.enable_partial
+            or seq_len <= 0
+            or seq_len % self.prefix_match_unit != 0
+        ):
+            return None
+        primary = self.full_attn_groups[0]
+        prefix_hash = group_partial_block_ids[primary.group_id].get(seq_len)
+        if not prefix_hash:
+            return None
+        return self.request_hasher(
+            (group.seed, b"UCM_MAMBA_ALIGN_STATE", seq_len, prefix_hash)
+        )
 
     def compute_mamba_align_state_hash(
         self,
@@ -944,6 +1009,120 @@ class KVCacheGroupManager:
             external_hit_tokens // self.lcm_block_size,
             prefetch_hashes,
         )
+
+    def _partial_key_visible_to_owners(
+        self,
+        group: GroupInfo,
+        key: Optional[bytes],
+        lookup_on_prefix: Callable[[list[bytes]], int],
+        stage_ids: Optional[Callable[[int, list[bytes]], list[bytes]]],
+    ) -> bool:
+        if not key:
+            return False
+        owners = self.owner_stages.get(group.group_id) or [0]
+        for stage in owners:
+            keys = [key] if stage_ids is None else stage_ids(stage, [key])
+            try:
+                if lookup_on_prefix(keys) < 0:
+                    return False
+            except Exception as e:
+                logger.error(
+                    f"partial-tail group {group.group_id} lookup error. "
+                    f"{type(e).__name__}: {e}"
+                )
+                _record_counter("connector_lookup_errors_total")
+                return False
+        return True
+
+    def lookup_external_partial_hit(
+        self,
+        request: "Request",
+        num_computed_tokens: int,
+        base_external_tokens: int,
+        group_block_ids: list[list[bytes]],
+        lookup_on_prefix: Callable[[list[bytes]], int],
+        *,
+        recompute_tokens: int,
+        stage_ids: Optional[Callable[[int, list[bytes]], list[bytes]]] = None,
+    ) -> tuple[int, dict[int, bytes], list[bytes]]:
+        """Rebuild the block after the full hit, then probe it right to left."""
+        base_hit = num_computed_tokens + base_external_tokens
+        match_unit = self.prefix_match_unit
+        latest = min(
+            max(0, request.num_tokens - recompute_tokens)
+            // match_unit
+            * match_unit,
+            base_hit + self.lcm_block_size - match_unit,
+        )
+        if latest <= base_hit:
+            return base_external_tokens, {}, []
+
+        target_partial_hashes: dict[int, dict[int, bytes]] = {}
+        for group in self.full_attn_groups:
+            parent_index = base_hit // group.block_size - 1
+            full_hashes = group_block_ids[group.group_id]
+            parent = (
+                group.seed
+                if parent_index < 0
+                else full_hashes[parent_index]
+                if parent_index < len(full_hashes)
+                else None
+            )
+            if parent:
+                target_partial_hashes[group.group_id] = (
+                    self.request_hasher.compute_partial_block_hash_chain(
+                        request,
+                        parent,
+                        block_start=base_hit,
+                        end_token=latest,
+                        match_unit=match_unit,
+                    )
+                )
+
+        primary = self.full_attn_groups[0]
+        query_partial_hashes = [{} for _ in range(self.num_groups)]
+        query_partial_hashes[primary.group_id] = target_partial_hashes.get(
+            primary.group_id, {}
+        )
+        cached_groups = self.full_attn_groups + self.state_groups
+
+        for boundary in range(latest, base_hit, -match_unit):
+            selected: dict[int, bytes] = {}
+            for group in cached_groups:
+                candidate_keys: list[Optional[bytes]] = []
+                if group.is_full_attention:
+                    full_index = boundary // group.block_size
+                    full_hashes = group_block_ids[group.group_id]
+                    if 0 <= full_index < len(full_hashes):
+                        candidate_keys.append(full_hashes[full_index])
+                    candidate_keys.append(
+                        target_partial_hashes.get(group.group_id, {}).get(boundary)
+                    )
+                else:
+                    candidate_keys.append(
+                        self.compute_mamba_align_state_hash_at_boundary(
+                            group,
+                            boundary,
+                            group_block_ids,
+                            query_partial_hashes,
+                        )
+                    )
+
+                for key in candidate_keys:
+                    if self._partial_key_visible_to_owners(
+                        group, key, lookup_on_prefix, stage_ids
+                    ):
+                        selected[group.group_id] = key
+                        break
+                if group.group_id not in selected:
+                    break
+
+            if len(selected) != len(cached_groups):
+                continue
+            state_keys = [selected[group.group_id] for group in self.state_groups]
+            return boundary - num_computed_tokens, selected, state_keys
+
+        return base_external_tokens, {}, []
 
     def shutdown(self) -> None:
         pool = self._lookup_pool
@@ -2387,6 +2566,37 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             lambda hashes: self._rank_consistency.lookup_all(self.store, hashes),
         )
 
+    def _lookup_all_stages_for_partial_block(
+        self,
+        request: "Request",
+        num_computed_tokens: int,
+        base_external_tokens: int,
+        recompute_tokens: int,
+        group_block_ids: list[list[bytes]],
+    ) -> tuple[int, dict[int, bytes], list[bytes]]:
+        def lookup(block_ids):
+            return self._rank_consistency.lookup_on_prefix(self.store, block_ids)
+
+        if not self._is_pp:
+            return self.group_manager.lookup_external_partial_hit(
+                request,
+                num_computed_tokens,
+                base_external_tokens,
+                group_block_ids,
+                lookup,
+                recompute_tokens=recompute_tokens,
+            )
+        cache = self._stage_id_cache.setdefault(request.request_id, {})
+        return self.group_manager.lookup_external_partial_hit(
+            request,
+            num_computed_tokens,
+            base_external_tokens,
+            group_block_ids,
+            lookup,
+            recompute_tokens=recompute_tokens,
+            stage_ids=lambda stage, block_ids: self._stage_ids(stage, block_ids, cache),
+        )
+
     def get_block_size(self) -> int:
         if self.group_manager is not None:
             return self.group_manager.lcm_block_size
@@ -2518,6 +2728,13 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             group_ucm_block_ids = self.group_manager.compute_all_group_block_ids(
                 request
             )
+            group_partial_block_ids = [{} for _ in range(self.group_manager.num_groups)]
+            if self.group_manager.enable_partial:
+                group_partial_block_ids = (
+                    self.group_manager.compute_partial_tail_hashes(
+                        request, group_ucm_block_ids
+                    )
+                )
         except Exception as e:
             logger.error(
                 f"request {request.request_id} hash error. " f"{type(e).__name__}: {e}"
@@ -2550,6 +2767,29 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 num_computed_tokens, lookup_block_ids, request.request_id
             )
         )
+        resume_tokens = num_computed_tokens + external_hit_tokens
+        group_load_keys: dict[int, bytes] = {}
+        if self.group_manager.enable_partial:
+            (
+                external_hit_tokens,
+                group_load_keys,
+                selected_state_keys,
+            ) = self._lookup_all_stages_for_partial_block(
+                request,
+                num_computed_tokens,
+                external_hit_tokens,
+                recompute_tokens,
+                group_ucm_block_ids,
+            )
+            if group_load_keys:
+                resume_tokens = num_computed_tokens + external_hit_tokens
+                external_hit_lcm_blocks = (
+                    math.ceil(resume_tokens / lcm_block_size) - hbm_hit_block_num
+                )
+                mamba_prefetch_hashes = [
+                    *mamba_prefetch_hashes,
+                    *selected_state_keys,
+                ]
 
         if (
             self.enable_record_traces
@@ -2567,29 +2807,42 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         total_hit_block_num = hbm_hit_block_num + external_hit_lcm_blocks
 
         # GC heat update for all hit blocks across ranks.
-        total_hit_tokens = total_hit_block_num * lcm_block_size
+        total_hit_tokens = resume_tokens
         hbm_hit_full_attn = num_computed_tokens // primary_full_attn.block_size
-        total_hit_full_attn = total_hit_tokens // primary_full_attn.block_size
+        total_hit_full_attn = math.ceil(total_hit_tokens / primary_full_attn.block_size)
         all_hit_full_attn = primary_block_ids[0:total_hit_full_attn]
         hbm_full_attn = primary_block_ids[0:hbm_hit_full_attn]
+        full_attn_group_ids = {
+            group.group_id for group in self.group_manager.full_attn_groups
+        }
+        selected_full_attn = [
+            key
+            for gid, key in group_load_keys.items()
+            if gid in full_attn_group_ids and key not in all_hit_full_attn
+        ]
         # Full-attn has per-rank keys only for non-MLA at TP > 1.
-        per_rank_hashes = mamba_prefetch_hashes
+        per_rank_hashes = [*mamba_prefetch_hashes, *selected_full_attn]
         if not self.is_mla and self.tp_size > 1:
-            per_rank_hashes = all_hit_full_attn + mamba_prefetch_hashes
+            per_rank_hashes = all_hit_full_attn + per_rank_hashes
         # Use the base connector's best-effort hotness update. It refreshes
         # rank 0 as well as other ranks and isolates prefetch failures.
         self._prefetch_direct_hit_key_hotness(hbm_full_attn, per_rank_hashes)
 
         # No post-lookup workaround needed: pre-lookup truncation already
         # ensures the mamba state at total_hit_tokens is verified.
-        num_total_hit_tokens = total_hit_block_num * lcm_block_size
+        num_total_hit_tokens = resume_tokens
+        external_hit_block_num = (
+            str(external_hit_tokens // lcm_block_size)
+            if external_hit_tokens % lcm_block_size == 0
+            else f"{external_hit_tokens / lcm_block_size:.2f}"
+        )
 
         logger.info_once(
             f"request_id: {request.request_id}, "
+            f"total_tokens: {len(request.all_token_ids)}, "
             f"total_lcm_blocks: {request.num_tokens // lcm_block_size}, "
             f"hit hbm: {hbm_hit_block_num}, "
-            f"hit external: {total_hit_block_num - hbm_hit_block_num}, "
-            f"total_tokens: {len(request.all_token_ids)}"
+            f"hit external: {external_hit_block_num}"
         )
 
         self.requests_meta[request.request_id] = HLARequestMeta(
@@ -2600,6 +2853,8 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             token_processed=num_total_hit_tokens,
             group_ucm_block_ids=group_ucm_block_ids,
             group_vllm_block_ids=[[] for _ in range(self.group_manager.num_groups)],
+            group_partial_block_ids=group_partial_block_ids,
+            group_load_keys=group_load_keys,
         )
 
         return external_hit_tokens, not self.use_layerwise and external_hit_tokens > 0
@@ -2630,6 +2885,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 req_meta.token_processed = (
                     accepted_blocks * self.group_manager.lcm_block_size
                 )
+                req_meta.group_load_keys = {}
         if self.use_layerwise or num_external_tokens <= 0:
             return
 
@@ -2697,9 +2953,11 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         if not vllm_block_ids:
             return
 
-        ucm_block_id = self.group_manager.compute_mamba_align_state_hash(
-            group, seq_len, req_meta.group_ucm_block_ids
-        )
+        ucm_block_id = req_meta.group_load_keys.get(gid) if reason == "load" else None
+        if ucm_block_id is None:
+            ucm_block_id = self.group_manager.compute_mamba_align_state_hash(
+                group, seq_len, req_meta.group_ucm_block_ids
+            )
         if ucm_block_id is None:
             logger.error(
                 "HLA mamba-align state hash missing: "
@@ -2711,6 +2969,41 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             dst_ucm_block_ids.append(ucm_block_id)
             dst_vllm_block_ids.append(vllm_block_id)
             dst_group_ids.append(gid)
+
+    def _append_partial_tail_attention_dump(
+        self,
+        dst_ucm_block_ids: list[bytes],
+        dst_vllm_block_ids: list[int],
+        dst_group_ids: list[int],
+        req_meta: "HLARequestMeta",
+        dump_tok_start: int,
+        dump_tok_end: int,
+    ) -> None:
+        """Append FA records using the chunk's actual, hash-aligned stop."""
+        boundary = dump_tok_end
+        if (
+            not getattr(self.group_manager, "enable_partial", False)
+            or boundary <= 0
+            or boundary % self.group_manager.prefix_match_unit != 0
+            or dump_tok_start >= dump_tok_end
+        ):
+            return
+        for group in self.group_manager.full_attn_groups:
+            if boundary % group.block_size == 0:
+                continue
+            key = req_meta.group_partial_block_ids[group.group_id].get(boundary)
+            block_index = boundary // group.block_size
+            block_ids = req_meta.group_vllm_block_ids[group.group_id]
+            if not key or block_index >= len(block_ids):
+                continue
+            extend_non_null(
+                dst_ucm_block_ids,
+                dst_vllm_block_ids,
+                dst_group_ids,
+                [key],
+                [block_ids[block_index]],
+                group.group_id,
+            )
 
     def _generate_hla_dispatch_meta(
         self,
@@ -2756,7 +3049,10 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             req_meta.total_hit_block_num - req_meta.hbm_hit_block_num
         )
         hbm_hit_tokens = req_meta.hbm_hit_block_num * lcm_block_size
-        total_hit_tokens = req_meta.total_hit_block_num * lcm_block_size
+        # The load plan is always built before the first forward advances
+        # ``token_processed``, so it still equals the (possibly sub-block)
+        # hit length here.
+        total_hit_tokens = req_meta.token_processed
 
         if need_load and external_hit_lcm_blocks > 0:
             # Pass 1: full-attention blocks first (for MLA rank-0-only dump)
@@ -2766,15 +3062,31 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 load_tok_start = hbm_hit_tokens
                 load_tok_end = total_hit_tokens
                 start_blk = load_tok_start // group.block_size
-                end_blk = load_tok_end // group.block_size
+                end_blk = math.ceil(load_tok_end / group.block_size)
                 if start_blk >= end_blk:
                     continue
+                load_keys = list(req_meta.group_ucm_block_ids[gid][start_blk:end_blk])
+                load_blocks = list(
+                    req_meta.group_vllm_block_ids[gid][start_blk:end_blk]
+                )
+                selected_key = req_meta.group_load_keys.get(gid)
+                tail_index = load_tok_end // group.block_size
+                if (
+                    selected_key is not None
+                    and start_blk <= tail_index < end_blk
+                    and load_blocks
+                ):
+                    key_index = tail_index - start_blk
+                    if key_index < len(load_keys):
+                        load_keys[key_index] = selected_key
+                    elif key_index == len(load_keys):
+                        load_keys.append(selected_key)
                 extend_non_null(
                     load_ucm_block_ids,
                     load_vllm_block_ids,
                     load_group_ids,
-                    req_meta.group_ucm_block_ids[gid][start_blk:end_blk],
-                    req_meta.group_vllm_block_ids[gid][start_blk:end_blk],
+                    load_keys,
+                    load_blocks,
                     gid,
                 )
             load_full_attn_count = len(load_ucm_block_ids) if self.is_mla else 0
@@ -2820,6 +3132,14 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                     req_meta.group_vllm_block_ids[gid][start_blk:end_blk],
                     gid,
                 )
+            self._append_partial_tail_attention_dump(
+                dump_ucm_block_ids,
+                dump_vllm_block_ids,
+                dump_group_ids,
+                req_meta,
+                dump_tok_start,
+                dump_tok_end,
+            )
             dump_full_attn_count = len(dump_ucm_block_ids) if self.is_mla else 0
             # Legacy Mamba and PLE state only when this step ends exactly on
             # an LCM boundary. The state at last_lcm_b is then the running
@@ -2975,9 +3295,17 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 group = self.group_manager.groups_by_id[gid]
                 if not group.is_mamba_align or boundary > req_meta.num_token_ids:
                     continue
-                key = self.group_manager.compute_mamba_align_state_hash(
-                    group, boundary, req_meta.group_ucm_block_ids
-                )
+                if boundary % self.group_manager.lcm_block_size != 0:
+                    key = self.group_manager.compute_mamba_align_state_hash_at_boundary(
+                        group,
+                        boundary,
+                        req_meta.group_ucm_block_ids,
+                        req_meta.group_partial_block_ids,
+                    )
+                else:
+                    key = self.group_manager.compute_mamba_align_state_hash(
+                        group, boundary, req_meta.group_ucm_block_ids
+                    )
                 if key is None:
                     continue
                 if request_id not in requests_dispatch_meta:

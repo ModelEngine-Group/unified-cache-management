@@ -115,3 +115,80 @@ def test_hash_failure_in_any_group_disables_whole_lookup_without_partial_keys():
     with pytest.raises(RequestHashError):
         manager.compute_all_group_block_ids(request)
     assert attempted["n"] == 1
+
+
+def _partial_mm_request(identifier, offset, length, token_count):
+    return SimpleNamespace(
+        all_token_ids=list(range(token_count)),
+        num_tokens=token_count,
+        num_prompt_tokens=token_count,
+        mm_features=[
+            SimpleNamespace(
+                identifier=identifier,
+                mm_position=SimpleNamespace(offset=offset, length=length),
+            )
+        ],
+        lora_request=None,
+        cache_salt=None,
+        prompt_embeds=None,
+    )
+
+
+def _partial_mm_manager():
+    manager, state_group = _manager_with_groups([8])
+    manager.prefix_match_unit = 2
+    manager.enable_partial = True
+    manager.owner_stages = {}
+    return manager, state_group
+
+
+@pytest.mark.parametrize("offset,length", [(1, 2), (6, 4)])
+def test_partial_multimodal_hash_used_by_target_lookup(offset, length):
+    manager, state_group = _partial_mm_manager()
+    producer = _partial_mm_request("image-a", offset, length, 15)
+    producer_full = manager.compute_all_group_block_ids(producer)
+    partial = manager.compute_partial_tail_hashes(producer, producer_full)
+    state = manager.compute_mamba_align_state_hash_at_boundary(
+        state_group, 14, producer_full, partial
+    )
+    available = {*partial[0].values(), state}
+    consumer = _partial_mm_request("image-a", offset, length, 16)
+    consumer_full = manager.compute_all_group_block_ids(consumer)
+
+    external, selected, _ = manager.lookup_external_partial_hit(
+        consumer,
+        0,
+        8,
+        consumer_full,
+        lambda keys: 0 if keys[0] in available else -1,
+        recompute_tokens=1,
+    )
+
+    assert external == 14
+    assert selected[0] == partial[0][14]
+    assert selected[1] == state
+
+
+def test_partial_multimodal_hash_changes_with_image():
+    manager, state_group = _partial_mm_manager()
+    original = _partial_mm_request("image-a", 6, 4, 15)
+    changed = _partial_mm_request("image-b", 6, 4, 16)
+    original_full = manager.compute_all_group_block_ids(original)
+    original_partial = manager.compute_partial_tail_hashes(original, original_full)
+    original_state = manager.compute_mamba_align_state_hash_at_boundary(
+        state_group, 14, original_full, original_partial
+    )
+    available = {*original_partial[0].values(), original_state}
+    changed_full = manager.compute_all_group_block_ids(changed)
+
+    external, selected, _ = manager.lookup_external_partial_hit(
+        changed,
+        0,
+        8,
+        changed_full,
+        lambda keys: 0 if keys[0] in available else -1,
+        recompute_tokens=1,
+    )
+
+    assert external == 8
+    assert selected == {}
