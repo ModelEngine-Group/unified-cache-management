@@ -91,9 +91,7 @@ kvclient内置参数
 |---|---|---|
 | `client.client_id` | kvctt-demo-cpuio / kvctt-demo-npuio | 客户端标识（日志文件名缺省取此值；metrics_exporter = on 时同时作为全部 Prometheus 指标的 client_id 标签，Grafana 大盘实例区分即靠此值） |
 | `wait_timeout_ms` | 5000 | 任务等待超时（毫秒）。NIDS 后端为两段超时：本值只约束提交段（Wait 计时），IO 等待由 librdma 算子自行计时——顺利提交时实际阻塞上界约为"提交预算 + 算子超时" |
-| `client.use_batch_io_for_single_key` | true | 单 key 请求走批量 IO 通路 |
 | `client.max_inflight_tasks` | 缺省 1024（可配键） | 提交队列容量（在飞提交上限）；高并发压测提交阻塞时调大 |
-| `client.asu_shared_provider` | 缺省 0（可配键） | 多 transport 共享 provider 实例：0 独立（缺省）/ 1 共享 |
 
 ### log module（kv client 日志：环境变量驱动，conf 键无效）
 
@@ -112,47 +110,6 @@ kvclient内置参数
 - 控制台输出无开关：kv client 日志（`[KV]` 前缀行）无条件进进程 stdout，与工具自身日志混排；想减少输出只能用 `KV_LOG_LEVEL` 收紧级别
 - 文件落盘实测不发生：`kv_log/kv-{pid}.log` 从未生成（目录预建与否相同），文件日志当前不可用——需要留档时重定向 stdout
 - demo conf 的 log 段已注释化标注（原 330 形态键值恰等于代码内定值，注释化行为不变）
-
-### routing module
-
-| 键 | demo 值 / 缺省 | 含义 |
-|---|---|---|
-| `inference.engine` | generic（可配键） | string key 的 ns 字段解析方式：generic（缺省）/ vllm_ascend / sglang；8 字节二进制 key 直通 |
-| `client.hash_table.type` | RING_HASH | 哈希表类型（大小写不敏感）：RING_HASH（环哈希，缺省）/ MAGLEV（别名 MAGLEV_FULL_SPREAD，槽数 client.maglev.table_size）/ CONTIGUOUS_BLOCK_AFFINITY / BATCH_TOPK_AFFINITY；未知值静默回退 RING_HASH（无告警无报错） |
-| `client.ring_hash.virtual_node_count` | 128 | 环哈希虚拟节点数 |
-
-以上哈希 / 路由键为 ASU 传输路径消费；NIDS 的路由在 librdma 配置中解析，不消费本组键。
-
-### transport module
-
-| 键 | demo 值 | 含义 |
-|---|---|---|
-| `transport.asu_ids` | 1 | ASU 节点编号列表，与 asu_info.N 一致 |
-| `transport.provider_type` | FAKE（demo_cpuio） | ASU 传输路径的链路选择：FAKE 本地模拟（缺省编入，切换链路改此键）；AICPU / AIV 真机传输（kv client 构建须显式开启对应 provider——AICPU 需 hcomm、AIV 需 libumc.a，本工具 demo 不覆盖，字段表见 kv_semantics/docs/guide/kv-test.md）。NPU 数据面不走本键：改用 `client.backend=nids` |
-| `transport.device_id` | 0 | 设备编号（真机按实际设备；FAKE 后端设备随此值） |
-| `transport.sc` | true（可配键） | exist 查询逐 key 结果码，缺省 true 即所需（false 聚合模式；对端键 asu_sc） |
-| `transport.kv_ns_id` | 0（可配键） | 协议 namespace ID（缺省 0；与 input 任务级 ns 是两层） |
-| `transport.dtype` / `transport.dspec` | 0（可配键） | SQE 数据类型（3 位）/ 数据规格（5 位），须与对端协议匹配 |
-
-ASU 传输路径的 SQE 字段键族（sc / kv_ns_id / dtype / dspec）缺省即协议缺省，对端有非 0 要求时才显式配；NIDS 不消费（namespace 经 input ns / nids.kv_ns_id 透传）。另：`lr`（SQE LR 标志直传，缺省 off）与 `kernel_count` / `quiet_count` 仅透传、provider 不消费；`timeout` 为遗留 AICPU 兜底键勿配（任务超时一律用 wait_timeout_ms）。
-
-### asu endpoint module（ASU 传输路径专用；NIDS 路由在 librdma 配置中解析）
-
-| 键 | 值 | 含义 |
-|---|---|---|
-| `asu_info.N` | （N 须在 asu_ids 内） | ASU 端点，形如 `protocol=TCP,local.comm_id=<IP>,port=<端口>`；多节点时按环境追加（N 逐个递增）。FAKE 链路下为结构占位（无需真实对端） |
-
-### fake backend module（可配键，文件内未列模板行）
-
-键须带 `transport.` 前缀：裸写 `fake_backend.*` 不带前缀会被解析层静默丢弃。provider_type=FAKE 时生效。
-
-| 键 | 缺省 | 含义 |
-|---|---|---|
-| `transport.fake_backend.path` | ./asu-fake-backend-store | 模拟 store 磁盘目录，put/get 落真实文件（目录状态即数据状态，全新目录 get 从 notfound 起步） |
-| `transport.fake_backend.latency_us` | 1000 | 每请求注入延迟，缺省 1000（1ms——FAKE 时延底噪，测纯净链路开销配 0） |
-| `transport.fake_backend.complete_immediately` | false | 跳过落盘立即完成、exist 一律报不存在（仅验链路连通，数据语义不真实） |
-| `transport.fake_backend.worker_threads` | 4 | 后端线程数（模拟吞吐上限） |
-| `transport.fake_backend.device_id` | 随 transport.device_id | 后端设备编号 |
 
 ### nids module（NPU 数据面：client.backend=nids）
 
@@ -173,19 +130,10 @@ NIDS 实现不走 transport 传输层：运行时 dlopen `librdma.so` 经 KV C A
 
 NIDS 语义要点（详见 nids.md）：
 
-- RegisterRegions 仅接受 DEVICE 内存（HBM）且地址与长度均 512 字节对齐——test 侧须 `buffertype=npu`（工具 ACL 分配器已保证 512 对齐；cpuio 不能跑 NIDS）；input entry 的 length 亦须 512 整数倍（demo input 均满足）
+- RegisterRegions 仅接受 DEVICE 内存（HBM）且地址与长度均 512 字节对齐——test 侧须 `buffertype=npu`（工具 ACL 分配器已保证 512 对齐；cpuio 不能跑 NIDS）；entry length 的 512 倍数不再由 kv client 预检（原样下发、由 NIDS 库裁决）——当前库版本仍按 512 整数倍拒绝（后端未完全适配），故 NIDS 场景 input 仍须 512 对齐（demo input 均满足），后端适配完成后 input 亦无需改动
 - UnregisterRegions 只做 retire：旧 handle 再 IO 立即 BUFFER_NOT_REGISTERED，MR 真正释放在 Shutdown 统一发生
 - 进程级单上下文：首个客户端初始化，其余客户端以相同配置加入（引用计数）；配置不一致 Init 返回 INVALID_ARGUMENT
 - 指标与 ASU 后端同名 `kv_client_*`（切后端看板无需改），另有专属 `kv_client_submission_timeout_total`（提交段超时被放弃的请求数）
-
-### view module（可配键，文件内未列模板行；ASU 传输路径专用——NIDS 不消费 view 键）
-
-缺省单文件模式：不配任何视图键，建链端点即本文件 asu_ids + asu_info.N，只维护一份配置。
-
-| 键 | 缺省 | 含义 |
-|---|---|---|
-| `view_service_addrs` | 未配 | 运行期 view service 地址列表（逗号分隔，**顶层键无 view. 前缀**） |
-| `view.config_path` | 未配 | 静态视图文件（键 viewEpoch / viewId / asuIds / asu_info.N，写法同本文件；文件没列的节点静默不建链，启用后两文件须保持一致） |
 
 ---
 
@@ -208,7 +156,7 @@ log 目录独立用 log/demo_cpu/（不与其他交付配置混用）；`log.con
 
 CPU IO 功能测试 demo 的 kv client 配置（FAKE 本地模拟链路）。模块与参数含义见上方「kv client 侧配置参数」各模块。
 
-**开箱即跑，无需必改项**：FAKE 为本地模拟，`asu_info.1` 仅作结构占位（无需真实对端）；调模拟行为改 `transport.fake_backend.*`（时延 / 线程数 / 立即完成，见 fake backend module 节——缺省 1ms 模拟时延，测纯净链路开销改 0）。
+**开箱即跑，无需必改项**：FAKE 为本地模拟，无需真实对端。
 
 ## demo_npuio_test_config.conf
 

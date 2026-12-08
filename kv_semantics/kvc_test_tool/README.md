@@ -32,9 +32,9 @@ kv_semantics（kvclient）测试工具（C++17），开发中。
 
 - `src/` 源码（根目录为顶层编排 `main` / `scheduler`；模块目录 `log` / `request` / `metrics` / `utils` / `worker`）
 - `conf/` 运行时配置（demo 两件套：`demo_cpuio_test_config.conf` + `demo_cpuio_kv_client.conf`（FAKE 本地模拟）、`demo_npuio_test_config.conf` + `demo_npuio_kv_client.conf`（NIDS / librdma），均为真实链路模板；全部参数含义见 `conf/CONFIG_README.md`）
-- `sop/` 操作 SOP（`0.build-and-run-sop.md` 构建与执行引导 / `1.connect-disconnect-sop.md` 建链断链（CPU/NPU）/ `2.io-sop.md` IO 功能测试（CPU/NPU）/ `3.longrun-sop.md` 大流量长稳 / `4.metrics-prometheus-sop.md` 指标对接 / `5.netem-inject-sop.md` 网络故障注入 / `6.perf-flamegraph-sop.md` 火焰图）
+- `sop/` 操作 SOP（`0.build-and-run-sop.md` 构建与执行引导 / `1.connect-disconnect-sop.md` 建链断链（CPU/NPU）/ `2.io-sop.md` IO 功能测试（CPU/NPU）/ `3.longrun-sop.md` 大流量长稳 / `4.metrics-prometheus-sop.md` 指标对接 / `6.perf-flamegraph-sop.md` 火焰图）
 - `input/` 流量模型输入文件（`input.txt` 为驱动源，格式见 `input/README.md`）
-- `scripts/` 辅助脚本（`build-kv-link.sh` 一键编译 kv client + kvcTestTool，CPU/NPU 双模式；`clean-build.sh` 清理构建目录与编译缓存；`change_conf.sh` 多实例配置批量修改；`start-instances.sh` / `stop-instances.sh` 多实例批量启停；`netem-inject.sh` 网络故障注入）
+- `scripts/` 辅助脚本（`build-kv-link.sh` 一键编译 kv client + kvcTestTool，CPU/NPU 双模式；`clean-build.sh` 清理构建目录与编译缓存；`change_conf.sh` 多实例配置批量修改；`start-instances.sh` / `stop-instances.sh` 多实例批量启停）
 - `metrics/` Prometheus / Grafana 对接物（指标口径说明与抓取配置样例见 `metrics/README.md`，Grafana 面板 `metrics/grafana/kvc_tt_dashboard.json`）
 
 ## 构建
