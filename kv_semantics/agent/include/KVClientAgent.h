@@ -53,6 +53,9 @@ public:
 
     int start_view_refresh();
     int stop_view_refresh();
+    // Stop all background work and release connections; safe to call repeatedly.
+    // Lifecycle calls must not run concurrently, and the agent cannot restart afterwards.
+    void shutdown();
 
     // Query a KVNS name, not an internal Ceph pool name.
     std::vector<KVClientNodeView> get_view_by_ns(const std::string& ns, bool up, bool in) const;

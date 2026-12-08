@@ -87,6 +87,7 @@ public:
     int init(const KVClientAgentConfig& config, AgentLogger* agent_logger) override
     {
         std::lock_guard guard(lock);
+        if (quiesced) { return -ESHUTDOWN; }
         if (initialized) { return -EALREADY; }
         logger = agent_logger;
 
@@ -304,6 +305,38 @@ public:
     {
         stop_view_refresher();
         return 0;
+    }
+
+    // Lifecycle calls must not run concurrently; repeated calls are safe.
+    void shutdown() override
+    {
+        // Stop producers before closing the connections they use.
+        stop_view_refresher();
+        {
+            std::lock_guard guard(lock);
+            quiesced = true;
+        }
+        if (monc_started) {
+            monc->shutdown();
+            monc_started = false;
+        }
+        if (messenger_started) {
+            messenger->shutdown();
+            messenger->wait();
+            messenger_started = false;
+        }
+        if (pool) { pool->stop(); }
+        // Messenger callbacks may read this state until messenger->wait() returns.
+        view_refresher.reset();
+        messenger.reset();
+        monc.reset();
+        pool.reset();
+        context.reset();
+        {
+            std::lock_guard guard(lock);
+            initialized = false;
+            started = false;
+        }
     }
 
     // --- ms_dispatch ---
@@ -535,7 +568,7 @@ private:
 
     void stop_view_refresher()
     {
-        if (!view_refresher) return;
+        if (!view_refresher || !view_refresher->running.load()) { return; }
 
         view_refresher->stop_requested = true;
         {
@@ -552,7 +585,6 @@ private:
         }
 
         AGENT_LOG(logger, LogLevel::INFO, "view refresh thread stopped");
-        view_refresher.reset();
     }
 
     // --- Phase 2: 线程主循环 ---
@@ -851,38 +883,6 @@ private:
         AGENT_LOG(logger, LogLevel::DEBUG,
                   "view fetch from OSD " + std::to_string(osd_id) + " succeeded");
         return true;
-    }
-
-    // --- shutdown ---
-
-    void shutdown()
-    {
-        // ① 先停视图刷新线程 (在 messenger 关闭前, 确保线程不再发消息)
-        stop_view_refresher();
-
-        {
-            std::lock_guard guard(lock);
-            quiesced = true;
-        }
-        if (monc_started) {
-            monc->shutdown();
-            monc_started = false;
-        }
-        if (messenger_started) {
-            messenger->shutdown();
-            messenger->wait();
-            messenger_started = false;
-        }
-        if (pool) { pool->stop(); }
-        messenger.reset();
-        monc.reset();
-        pool.reset();
-        context.reset();
-        {
-            std::lock_guard guard(lock);
-            initialized = false;
-            started = false;
-        }
     }
 
     // --- 成员变量 ---
