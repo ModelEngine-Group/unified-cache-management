@@ -8,12 +8,12 @@ logger = init_logger(__name__)
 
 
 def configure_cache_capacity(
-    config: dict[str, Any], parallel: Any, stores_per_dp: int = 1
+    config: dict[str, Any], vllm_config: Any, stores_per_dp: int = 1
 ) -> None:
-    """Split the node budget across local DP domains and their Cache stores.
+    """Split the configured budget across the applicable Cache stores.
 
-    Use the launch-time local DP count if captured for an independent Dense
-    replica. External DP deployments provide capacity per replica.
+    Dense and externally launched DP replicas each provide their own budget.
+    vLLM-managed MoE DP uses a node budget shared by the local replicas.
     """
     capacity = config.get("cache_buffer_capacity_gb")
     if capacity is None:
@@ -22,16 +22,18 @@ def configure_cache_capacity(
     # Zero selects the C++ Cache default; never pass a rounded-down zero back.
     if capacity == 0:
         capacity = 160
-    executor_backend = getattr(parallel, "distributed_executor_backend", None)
+    parallel = vllm_config.parallel_config
+    model_config = getattr(vllm_config, "model_config", None)
+    dense = getattr(model_config, "is_moe", None) is False
     external_dp = (
         getattr(parallel, "data_parallel_external_lb", False)
-        or executor_backend == "external_launcher"
+        or getattr(parallel, "distributed_executor_backend", None)
+        == "external_launcher"
     )
-    runtime_local_dp_size = getattr(parallel, "data_parallel_size_local", 1)
-    launch_local_dp_size = getattr(
-        parallel, "_ucm_launch_local_dp_size", runtime_local_dp_size
+    per_replica = dense or external_dp
+    local_dp_size = (
+        1 if per_replica else int(getattr(parallel, "data_parallel_size_local", 1))
     )
-    local_dp_size = 1 if external_dp else int(launch_local_dp_size)
     if local_dp_size <= 0 or stores_per_dp <= 0:
         raise ValueError(
             f"Invalid Cache capacity partition: local_dp_size={local_dp_size}, "
@@ -45,25 +47,25 @@ def configure_cache_capacity(
             f"local_dp_size={local_dp_size}, stores_per_dp={stores_per_dp}, "
             f"set at least {divisor}GB."
         )
-    if external_dp:
+    if per_replica:
         logger.warning_once(
-            "External DP launch: UCM cannot determine the physical "
-            "node's DP count. cache_buffer_capacity_gb applies to each DP "
-            "instance independently (FA/WA stores split it internally). "
-            "If multiple DP instances share a node, manually set "
-            "cache_buffer_capacity_gb = target node Cache capacity / actual "
-            "local DP count. Otherwise total Cache allocations may exceed "
-            "the node budget and initialization may fail."
+            "For Dense models (e.g. Qwen3.8-27B) and external DP launches, "
+            "cache_buffer_capacity_gb applies to each DP replica. If multiple "
+            "replicas share a node, set ucm_connector_config.cache_buffer_capacity_gb "
+            "in the UCM YAML to the node's Cache budget in GiB divided by the "
+            "actual local DP replica count (e.g. 160 GiB / 4 replicas = 40 GiB "
+            "per replica). Otherwise total Cache allocations may exceed the "
+            "node budget and initialization may fail."
         )
     config["cache_buffer_capacity_gb"] = per_store
     logger.info(
         "Cache capacity: configured=%sGB, local_dp_size=%s, stores_per_dp=%s, "
-        "per_store=%sGB, external_dp=%s.",
+        "per_store=%sGB, per_replica=%s.",
         capacity,
         local_dp_size,
         stores_per_dp,
         per_store,
-        external_dp,
+        per_replica,
     )
 
 

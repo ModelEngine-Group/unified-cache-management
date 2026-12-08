@@ -62,11 +62,11 @@ UCM、HLA 和 HMA 的整存整取模式使用请求级异步加载外部 KV。Wo
 
 Cache2 优先选择 worker 可用的设备亲和 NUMA 节点。如果设备亲和节点未知或不可用，Cache2 按设备编号对 worker 可用的 NUMA 节点做轮询（round-robin）打散分配。
 
-对于 vLLM 内置多进程 DP 启动的 Dense 模型，vLLM 0.14.0 及以上版本在启动接口兼容时可通过 `ENABLE_UCM_PATCH=1` 保留启动时的本机 DP 副本数。此时 `cache_buffer_capacity_gb` 填整机预算。外部 DP 启动仍按每个副本配置容量。
+对于 Qwen3.8-27B 等 Dense 模型或外部启动的 DP，`ucm_connector_config.cache_buffer_capacity_gb` 填节点 Cache 预算除以本机实际 DP 副本数。例如，节点 Cache 预算为 160 GiB 且运行 4 个副本时，填 `40`。
 
 | 配置项 | 是否必填 | 取值类型 | 取值范围 | 配置说明 |
 | --- | --- | --- | --- | --- |
-| `cache_buffer_capacity_gb` | 选填 | int | 默认 `160` | 原生调用方按 Cache 域配置容量，单位 GiB。vLLM 按节点预算分配给本机 DP 域和 FA/WA store，PP stage store 进一步分摊。外部 DP 服务配置每个实例的预算。Cache2 将每个域的容量均分给域内本机 worker。vLLM 对每个 store 分摊的容量低于 1 GiB 时启动报错。 |
+| `cache_buffer_capacity_gb` | 选填 | int | 默认 `160` | 原生调用方按 Cache 域配置容量，单位 GiB。vLLM 内置 MoE DP 按节点预算分配给本机 DP 域。Dense 模型和外部 DP 启动按副本配置容量。vLLM 会在每个副本内按需分摊给 FA/WA store 或本机 PP stage store。Cache2 将每个域的容量均分给域内本机 worker。vLLM 对每个 store 分摊的容量低于 1 GiB 时启动报错。 |
 | `cache_sdma_direct` | 选填 | bool | 依据编译环境变量决定，`PLATFORM=ascend-a3` 时默认 `true`，其他默认 `false` | 启用 SDMA H2D/D2H 传输路径，仅在 A3 设备生效，推荐关闭。 |
 | `cache_io_aggregation` | 选填 | bool | 默认 `false`，仅在 `PLATFORM=ascend` 且模型为 V4 时自动开启 | 启用 IO 聚合 h2d 传输，仅在 A2 设备生效。 |
 | `cache_numa_binding_enable` | 选填 | bool | 默认 `true` | 启用 Cache2 主机缓冲区的 NUMA 内存放置。设为 `false` 后，普通页和 HugeTLB 页均由操作系统按现有内存策略分配。 |

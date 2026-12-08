@@ -201,7 +201,6 @@ def get_supported_versions() -> list[str]:
         "0.27.0",
         "0.27.1",
         "0.28.0",
-        "0.29.0",
         "0.30.0",
     ]
 
@@ -218,11 +217,6 @@ def apply_all_patches() -> None:
         version = get_vllm_version()
         if version is None:
             raise ValueError("Could not detect vLLM version")
-
-        major, minor, *_ = version.split(".")
-        vllm_major_minor = (int(major), int(minor))
-        if vllm_major_minor >= (0, 14):
-            import ucm.integration.vllm.patch.dense_dp_capacity_patch
 
         supported_versions = get_supported_versions()
         if version not in supported_versions:
@@ -298,21 +292,22 @@ def apply_all_patches() -> None:
             case _:
                 pass
 
-        if vllm_major_minor >= (0, 18):
+        major, minor, *_ = version.split(".")
+        if (int(major), int(minor)) >= (0, 18):
             logger.info("UCM patching vllm for load-failure recovery...")
             import ucm.integration.vllm.patch.load_failure_patch
 
-        if vllm_major_minor >= (0, 23):
+        if (int(major), int(minor)) >= (0, 23):
             logger.info("UCM patching vllm Model Runner V2 preemption order...")
             import ucm.integration.vllm.patch.v0230.vllm.v2_preemption_order_patch
 
-        if vllm_major_minor >= (0, 24):
+        if (int(major), int(minor)) >= (0, 24):
             logger.info(
                 "UCM patching vllm for EngineCore startup-failure worker shutdown..."
             )
             import ucm.integration.vllm.patch.engine_core_startup_shutdown_patch
 
-        if vllm_major_minor >= (0, 30):
+        if (int(major), int(minor)) >= (0, 30):
             import ucm.integration.vllm.patch.v0300.multi_connector_handshake_patch
 
         # vllm_ascend patches

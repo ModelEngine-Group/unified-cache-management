@@ -2,7 +2,6 @@
 
 import ast
 import copy
-import pickle
 import shutil
 import subprocess
 import sys
@@ -163,8 +162,9 @@ def test_cache2_applies_capacity_and_numa_on_all_platforms(platform, monkeypatch
     config = {"cache_buffer_capacity_gb": 128, "share_buffer_enable": True}
     device = Mock()
     device.get_numa_node.return_value = 3
-    geometry = parallel(data_parallel_size_local=2)
-    cache_config.configure_cache_capacity(config, geometry)
+    cache_config.configure_cache_capacity(
+        config, vllm_config(data_parallel_size_local=2)
+    )
     cache_config.configure_cache_numa(config, device, 0)
     assert config == {
         "cache_buffer_capacity_gb": 64,
@@ -192,12 +192,18 @@ def parallel(**kwargs):
     )
 
 
+def vllm_config(*, is_moe=True, **parallel_kwargs):
+    return NS(
+        parallel_config=parallel(**parallel_kwargs), model_config=NS(is_moe=is_moe)
+    )
+
+
 @pytest.mark.parametrize("shared", [False, True])
 @pytest.mark.parametrize("dp_size", [1, 2, 4])
 def test_cache_capacity_is_a_node_budget_for_gqa_and_mla(shared, dp_size):
     config = {"cache_buffer_capacity_gb": 128, "share_buffer_enable": shared}
     cache_config.configure_cache_capacity(
-        config, parallel(data_parallel_size_local=dp_size)
+        config, vllm_config(data_parallel_size_local=dp_size)
     )
     assert config["cache_buffer_capacity_gb"] == 128 // dp_size
     assert config["cache_buffer_capacity_gb"] * dp_size == 128
@@ -207,19 +213,25 @@ def test_cache_capacity_is_a_node_budget_for_gqa_and_mla(shared, dp_size):
 @pytest.mark.parametrize("shared", [False, True])
 def test_cache_capacity_uses_160gb_default_before_dp_division(shared):
     config = {"share_buffer_enable": shared}
-    cache_config.configure_cache_capacity(config, parallel(data_parallel_size_local=2))
+    cache_config.configure_cache_capacity(
+        config, vllm_config(data_parallel_size_local=2)
+    )
     assert config["cache_buffer_capacity_gb"] == 160 // 2
 
 
 def test_cache_capacity_rounds_down_without_exceeding_node_budget():
     config = {"cache_buffer_capacity_gb": 128}
-    cache_config.configure_cache_capacity(config, parallel(data_parallel_size_local=3))
+    cache_config.configure_cache_capacity(
+        config, vllm_config(data_parallel_size_local=3)
+    )
     assert config["cache_buffer_capacity_gb"] == 42
 
 
 def test_cache_capacity_zero_keeps_cpp_default_before_dp_division():
     config = {"cache_buffer_capacity_gb": 0, "share_buffer_enable": True}
-    cache_config.configure_cache_capacity(config, parallel(data_parallel_size_local=2))
+    cache_config.configure_cache_capacity(
+        config, vllm_config(data_parallel_size_local=2)
+    )
     assert config["cache_buffer_capacity_gb"] == 80
 
 
@@ -227,7 +239,7 @@ def test_hybrid_lb_uses_local_dp_size_not_global_dp_size():
     config = {"cache_buffer_capacity_gb": 128}
     cache_config.configure_cache_capacity(
         config,
-        parallel(
+        vllm_config(
             data_parallel_size=8,
             data_parallel_size_local=2,
             data_parallel_hybrid_lb=True,
@@ -241,150 +253,25 @@ def test_hybrid_lb_uses_local_dp_size_not_global_dp_size():
 @pytest.mark.parametrize(
     "launch",
     [
-        {"data_parallel_external_lb": True},
+        {"data_parallel_external_lb": True, "data_parallel_size_local": 4},
         {"distributed_executor_backend": "external_launcher"},
+        {"is_moe": False},
+        {"is_moe": False, "data_parallel_size_local": 4},
     ],
 )
-def test_external_lb_keeps_per_dp_budget_and_warns(stores, launch):
-    config = {"cache_buffer_capacity_gb": 128}
+def test_independent_dp_keeps_per_replica_budget_and_warns(stores, launch):
+    config = {"cache_buffer_capacity_gb": 40}
     cache_config.configure_cache_capacity(
         config,
-        parallel(
-            data_parallel_size=8,
-            data_parallel_size_local=1,
-            _ucm_launch_local_dp_size=8,
-            **launch,
-        ),
+        vllm_config(**launch),
         stores_per_dp=stores,
     )
-    assert config["cache_buffer_capacity_gb"] == 128 // stores
+    assert config["cache_buffer_capacity_gb"] == 40 // stores
+    cache_config.logger.warning_once.assert_called_once()
     message = cache_config.logger.warning_once.call_args.args[0]
-    assert "manually set" in message
-    assert "actual local DP count" in message
-
-
-@pytest.mark.parametrize(
-    "local_count,dp_backend,executor_backend,external_lb,expected",
-    [
-        (8, "mp", "mp", False, 20),
-        (2, "mp", "mp", False, 80),
-        (8, "mp", "uni", False, 20),
-        (8, "ray", "ray", False, 160),
-        (8, "mp", "ray", False, 160),
-        (8, "mp", "external_launcher", False, 160),
-        (8, "mp", "mp", True, 160),
-    ],
-)
-def test_dense_capacity_captures_local_count_for_managed_mp_only(
-    local_count, dp_backend, executor_backend, external_lb, expected
-):
-    patch = load_cpu_module(
-        "ucm/integration/vllm/patch/dense_dp_capacity_patch.py",
-        patch_or_inject=setattr,
-        when_imported=lambda _: lambda func: func,
-    )
-
-    class ParallelConfig:
-        data_parallel_size_local = local_count
-        data_parallel_rank = 3
-        data_parallel_backend = dp_backend
-        distributed_executor_backend = executor_backend
-        data_parallel_external_lb = external_lb
-
-        def reconfigure_for_independent_dp_rank(self):
-            self.data_parallel_size_local = 1
-            self.data_parallel_rank = 0
-
-    patch.patch_independent_dp_reconfiguration(NS(ParallelConfig=ParallelConfig))
-    parallel_config = ParallelConfig()
-    parallel_config.reconfigure_for_independent_dp_rank()
-    assert parallel_config.data_parallel_size_local == 1
-    assert parallel_config.data_parallel_rank == 0
-    assert getattr(parallel_config, "_ucm_launch_local_dp_size", None) == (
-        local_count if expected < 160 else None
-    )
-    config = {"cache_buffer_capacity_gb": 160}
-    cache_config.configure_cache_capacity(config, parallel_config)
-    assert config["cache_buffer_capacity_gb"] == expected
-
-
-@pytest.mark.parametrize(
-    "is_moe,local_count,launch,expected_count",
-    [
-        (False, 8, {}, 8),
-        (False, 1, {}, None),
-        (True, 8, {}, None),
-        (False, 8, {"data_parallel_backend": "ray"}, None),
-        (False, 8, {"distributed_executor_backend": "ray"}, None),
-        (False, 8, {"data_parallel_external_lb": True}, None),
-        (False, 8, {"distributed_executor_backend": "external_launcher"}, None),
-    ],
-)
-@pytest.mark.parametrize("legacy_signature", [False, True])
-def test_dense_capacity_captured_before_engine_process_start(
-    is_moe, local_count, launch, expected_count, legacy_signature
-):
-    patch = load_cpu_module(
-        "ucm/integration/vllm/patch/dense_dp_capacity_patch.py",
-        patch_or_inject=setattr,
-        when_imported=lambda _: lambda func: func,
-    )
-
-    class LegacyManager:
-        def __init__(self, target_fn, local_engine_count, vllm_config):
-            self.spawn_config = pickle.dumps(vllm_config)
-
-    class Manager:
-        def __init__(self, local_engine_count, vllm_config):
-            self.spawn_config = pickle.dumps(vllm_config)
-
-    manager_type = LegacyManager if legacy_signature else Manager
-    patch.patch_mp_engine_launch(NS(CoreEngineProcManager=manager_type))
-    options = dict(
-        data_parallel_backend="mp",
-        distributed_executor_backend="mp",
-        data_parallel_external_lb=False,
-        data_parallel_size_local=local_count,
-    )
-    config = NS(
-        parallel_config=NS(**(options | launch)), model_config=NS(is_moe=is_moe)
-    )
-    if legacy_signature:
-        manager = manager_type(None, local_count, config)
-    else:
-        manager = manager_type(local_engine_count=local_count, vllm_config=config)
-
-    worker = pickle.loads(manager.spawn_config).parallel_config
-    assert getattr(worker, "_ucm_launch_local_dp_size", None) == expected_count
-    if expected_count is not None:
-        worker.data_parallel_size_local = 1
-        capacity = {"cache_buffer_capacity_gb": 160}
-        cache_config.configure_cache_capacity(capacity, worker)
-        assert capacity["cache_buffer_capacity_gb"] == 20
-
-
-def test_dense_capacity_captures_default_local_engine_count():
-    patch = load_cpu_module(
-        "ucm/integration/vllm/patch/dense_dp_capacity_patch.py",
-        patch_or_inject=setattr,
-        when_imported=lambda _: lambda func: func,
-    )
-
-    class Manager:
-        def __init__(self, vllm_config, *, local_engine_count=8):
-            self.launch_count = local_engine_count
-            self.parallel = pickle.loads(pickle.dumps(vllm_config.parallel_config))
-
-    patch.patch_mp_engine_launch(NS(CoreEngineProcManager=Manager))
-    parallel_config = NS(
-        data_parallel_backend="mp",
-        distributed_executor_backend="mp",
-        data_parallel_external_lb=False,
-    )
-    config = NS(parallel_config=parallel_config, model_config=NS(is_moe=False))
-    manager = Manager(vllm_config=config)
-
-    assert manager.parallel._ucm_launch_local_dp_size == manager.launch_count == 8
+    assert "Qwen3.8-27B" in message
+    assert "ucm_connector_config.cache_buffer_capacity_gb" in message
+    assert "160 GiB / 4 replicas = 40 GiB" in message
 
 
 @pytest.mark.parametrize(
@@ -452,7 +339,7 @@ def test_invalid_local_dp_size_is_rejected(dp_size):
     with pytest.raises(ValueError, match="Invalid Cache capacity partition"):
         cache_config.configure_cache_capacity(
             {"cache_buffer_capacity_gb": 128},
-            parallel(data_parallel_size_local=dp_size),
+            vllm_config(data_parallel_size_local=dp_size),
         )
 
 
@@ -460,26 +347,28 @@ def test_tiny_capacity_does_not_round_to_zero_and_activate_cpp_default():
     with pytest.raises(ValueError, match="set at least 4GB"):
         cache_config.configure_cache_capacity(
             {"cache_buffer_capacity_gb": 2},
-            parallel(data_parallel_size_local=2),
+            vllm_config(data_parallel_size_local=2),
             stores_per_dp=2,
         )
 
 
 @pytest.mark.parametrize(
-    "hma,capacity,dp_size,expected",
+    "hma,capacity,dp_size,is_moe,expected",
     [
-        (False, 128, 2, 64),
-        (False, None, 2, 80),
-        (False, 0, 2, 80),
-        (True, 128, 2, 32),
-        (True, None, 8, 10),
-        (True, 160, 8, 10),
-        (True, 0, 8, 10),
+        (False, 128, 2, True, 64),
+        (False, None, 2, True, 80),
+        (False, 0, 2, True, 80),
+        (True, 128, 2, True, 32),
+        (True, None, 8, True, 10),
+        (True, 160, 8, True, 10),
+        (True, 0, 8, True, 10),
+        (False, 40, 1, False, 40),
+        (True, 40, 1, False, 20),
     ],
 )
 @pytest.mark.parametrize("shared", [False, True])
 def test_connector_capacity_hooks_divide_dp_and_fawa_once(
-    hma, capacity, dp_size, expected, shared
+    hma, capacity, dp_size, is_moe, expected, shared
 ):
     relative = "hma_connector.py" if hma else "ucm_connector.py"
     path = ROOT / "ucm/integration/vllm" / relative
@@ -499,13 +388,14 @@ def test_connector_capacity_hooks_divide_dp_and_fawa_once(
         namespace,
     )
     connector = NS(
-        _vllm_config=NS(parallel_config=parallel(data_parallel_size_local=dp_size))
+        _vllm_config=vllm_config(is_moe=is_moe, data_parallel_size_local=dp_size)
     )
     config = {"share_buffer_enable": shared}
     if capacity is not None:
         config["cache_buffer_capacity_gb"] = capacity
     namespace[method.name](connector, config)
     assert config["cache_buffer_capacity_gb"] == expected
+    assert cache_config.logger.warning_once.called is (not is_moe)
 
 
 @pytest.mark.parametrize("world,local,count", [(8, 8, 8), (16, 8, 8), (8, 16, 8)])
@@ -673,10 +563,12 @@ def test_invalid_device_id_warns_and_clears_fallback_rank(affinity):
 
 
 @pytest.mark.parametrize("worker", [False, True])
-@pytest.mark.parametrize("local_dp_size", [1, 2])
+@pytest.mark.parametrize(
+    "is_moe,local_dp_size,expected", [(True, 2, 80), (False, 1, 160)]
+)
 @pytest.mark.parametrize("dp_index", [0, 1])
 def test_ec_store_configures_capacity_and_local_geometry(
-    worker, local_dp_size, dp_index
+    worker, is_moe, local_dp_size, expected, dp_index
 ):
     path = ROOT / "ucm/integration/vllm/ucm_ec_connector.py"
     method = next(
@@ -708,13 +600,12 @@ def test_ec_store_configures_capacity_and_local_geometry(
         namespace,
     )
     config = namespace[method.name](
-        vllm_config=NS(
-            parallel_config=parallel(
-                local_world_size=4,
-                data_parallel_rank=0,
-                data_parallel_index=dp_index,
-                data_parallel_size_local=local_dp_size,
-            )
+        vllm_config=vllm_config(
+            is_moe=is_moe,
+            local_world_size=4,
+            data_parallel_rank=0,
+            data_parallel_index=dp_index,
+            data_parallel_size_local=local_dp_size,
         ),
         role=roles.WORKER if worker else roles.SCHEDULER,
         layout=NS(chunk_bytes=4096),
@@ -725,7 +616,8 @@ def test_ec_store_configures_capacity_and_local_geometry(
         },
         device_id=5 if worker else -1,
     )
-    assert config["cache_buffer_capacity_gb"] == 160 // local_dp_size
+    assert config["cache_buffer_capacity_gb"] == expected
+    assert cache_config.logger.warning_once.called is (not is_moe)
     assert config["local_rank_size"] == 4
     gc_owner = not worker and dp_index == 0
     assert config["posix_gc_enable"] is gc_owner

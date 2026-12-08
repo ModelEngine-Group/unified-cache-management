@@ -1847,7 +1847,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
             )
 
     def _set_default_shm_buffer_capacity(self, config: dict[str, Any]) -> None:
-        configure_cache_capacity(config, self._vllm_config.parallel_config)
+        configure_cache_capacity(config, self._vllm_config)
 
     def _get_world_size(self) -> int:
         return cache_rank_count(self._vllm_config.parallel_config)

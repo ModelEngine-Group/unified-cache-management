@@ -1696,9 +1696,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         return name, module_path, config
 
     def _set_default_shm_buffer_capacity(self, config: dict[str, object]) -> None:
-        configure_cache_capacity(
-            config, self._vllm_config.parallel_config, stores_per_dp=2
-        )
+        configure_cache_capacity(config, self._vllm_config, stores_per_dp=2)
 
     @staticmethod
     def _namespace_storage_backends(

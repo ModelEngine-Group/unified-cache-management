@@ -62,11 +62,11 @@ These fields apply to pipelines containing Cache. Cache2 capacity is planned per
 
 Cache2 prefers the device affinity node when the worker can use it. When device affinity is missing or unavailable, Cache2 spreads workers round-robin across the worker's allowed NUMA nodes by device ID.
 
-For Dense models using vLLM-managed multiprocessing DP, `ENABLE_UCM_PATCH=1` lets UCM retain the launch-time local replica count on vLLM 0.14.0 and later when compatible engine hooks are available. Set `cache_buffer_capacity_gb` to the node budget in this mode. Externally launched DP replicas supply their budget per replica.
+For Dense models such as Qwen3.8-27B and for external DP launches, set `ucm_connector_config.cache_buffer_capacity_gb` to the node's Cache budget divided by the actual number of DP replicas on the node. For example, use `40` for four replicas sharing a 160 GiB Cache budget.
 
 | Parameter | Required | Type | Value Range | Description |
 | --- | --- | --- | --- | --- |
-| `cache_buffer_capacity_gb` | Optional | int | Default: `160` | Cache2 capacity in GiB per cache domain for native callers. vLLM treats it as a node budget, divides it across local DP domains and FA/WA stores, and further partitions PP stage stores. External-DP services supply their per-instance budget. Cache2 divides each domain across its local workers. vLLM rejects per-store capacity splits below 1 GiB. |
+| `cache_buffer_capacity_gb` | Optional | int | Default: `160` | Cache2 capacity in GiB per cache domain for native callers. For vLLM-managed MoE DP, this is the node budget shared across local DP domains. Dense models and external DP launches use a per-replica budget. vLLM splits each replica's budget among FA/WA or local PP stage stores as applicable. Cache2 divides each domain across its local workers. vLLM rejects per-store capacity splits below 1 GiB. |
 | `cache_sdma_direct` | Optional | bool | Depends on build env: `true` when `PLATFORM=ascend-a3`, `false` otherwise | Enable SDMA H2D/D2H transfer. Only effective on A3 devices. Recommended to disable. |
 | `cache_io_aggregation` | Optional | bool | Default: `false`, auto-enabled when `PLATFORM=ascend` and model is V4 | Enable IO aggregation H2D transfer. Only effective on A2 devices. |
 | `cache_numa_binding_enable` | Optional | bool | Default: `true` | Use Cache2's NUMA placement for host buffers. Set to `false` to use the operating system's existing memory policy for ordinary and HugeTLB pages. |
