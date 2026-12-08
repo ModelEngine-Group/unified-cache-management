@@ -226,7 +226,7 @@ Status TransQueue::S2H(IoUnit& ios)
             UC_ERROR("Failed({}) to read file({}:{}) in backend({}:{}).", eno, path, offset,
                      backendIndex, backend);
             UC::Metrics::UpdateStats(NAME_TO_METRIC_ID("posix_io_errors_total"), 1.0);
-            return Status::OsApiError(std::to_string(eno));
+            return eno == ENOENT ? Status::NotFound() : Status::OsApiError(std::to_string(eno));
         }
         if (nBytes != static_cast<ssize_t>(ioSize_)) [[unlikely]] {
             UC_ERROR("Failed({}) to read file({}:{}) in backend({}:{}).", nBytes, path, offset,

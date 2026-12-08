@@ -420,6 +420,7 @@ Status AioImpl::SubmitIo(iocb* cb)
             std::this_thread::sleep_for(std::chrono::microseconds(200));
             continue;
         }
+        if (cb->aio_lio_opcode == IOCB_CMD_PREAD && eno == ENOENT) { return Status::NotFound(); }
         return Status::OsApiError(std::string(strerror(eno)));
     }
 }
