@@ -17,7 +17,6 @@ import hashlib
 import itertools
 import json
 import os
-import socket
 import struct
 import sys
 import tempfile
@@ -276,8 +275,6 @@ def build_fawa_metadata(connector, label, store_config):
         "byte_order": sys.byteorder,
         "packages": packages,
         "runtime": {
-            "hostname": socket.gethostname(),
-            "pid": os.getpid(),
             "engine_id": str(connector.engine_id),
             "rank": parallel.rank,
             "dp_rank": parallel.data_parallel_rank,
@@ -323,7 +320,7 @@ def _metadata_identity(connector, label):
 
 def _metadata_path(connector, label, directory):
     _, digest = _metadata_identity(connector, label)
-    return Path(directory) / f"kv-cache-{socket.gethostname()}-{label}-{digest}.json"
+    return Path(directory) / f"kv-cache-{label}-{digest}.json"
 
 
 def _common_metadata(connector, label, store_config, *, layerwise):
@@ -348,8 +345,6 @@ def _common_metadata(connector, label, store_config, *, layerwise):
         "byte_order": sys.byteorder,
         "packages": packages,
         "runtime": {
-            "hostname": socket.gethostname(),
-            "pid": os.getpid(),
             "engine_id": str(getattr(connector, "engine_id", "")),
             "rank": parallel.rank,
             "dp_rank": parallel.data_parallel_rank,
