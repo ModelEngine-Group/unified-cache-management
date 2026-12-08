@@ -2036,7 +2036,27 @@ class UCMDirectConnector(KVConnectorBase_V1):
                 "layer_count": layer_count,
             }
         logger.info(f"create {name} with config: {config}")
-        return UcmConnectorFactoryV1.create_connector(name, config, module_path)
+        store = UcmConnectorFactoryV1.create_connector(name, config, module_path)
+        metadata_dir = os.getenv("UCM_KV_CACHE_METADATA_DIR")
+        if (
+            metadata_dir
+            and self._role == KVConnectorRole.WORKER
+            and kv_cache_layout is not None
+        ):
+            from ucm.integration.vllm.kv_cache_metadata import (
+                write_layout_metadata,
+            )
+
+            try:
+                path = write_layout_metadata(
+                    self, "UCMDirect", config, kv_cache_layout, metadata_dir
+                )
+                logger.info("Wrote UCMDirect KV cache metadata to %s", path)
+            except Exception as error:
+                logger.warning(
+                    "Failed to export UCMDirect KV cache metadata: %s", error
+                )
+        return store
 
     @property
     def _dp_rank(self) -> int:
