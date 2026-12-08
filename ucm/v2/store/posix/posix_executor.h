@@ -26,8 +26,10 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
+#include <cstdint>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -37,25 +39,28 @@ namespace UC::Store {
 
 /**
  * @brief Fixed-width scatter-gather workforce: runs a batch of independent
- *        per-index operations across a small resident set of worker
- *        threads.
+ *        per-index operations across a resident set of worker threads.
  *
- * The calling thread rides as a lane of its own job, so a job completes
- * on its caller's thread alone when no worker picks it up: the machine is
- * never a liveness dependency.
+ * The caller only ever waits: every walk lands on the workers. A walk
+ * that outlives its configured deadline is abandoned -- claimed indexes
+ * run out, unclaimed ones never start, and lanes inside fn become
+ * zombies, capped by a breaker.
  *
  * @note The primitive is narrow on purpose: no general task submission,
  *       no cancellation -- an early exit belongs to fn, not to the walk.
  * @note fn must not throw (an escaping exception terminates the process)
- *       and may run on any lane, including the caller's own; each index
- *       runs on exactly one lane, so per-index state needs no
- *       synchronization.
+ *       and runs on a worker lane; each index runs on exactly one lane,
+ *       so per-index state needs no synchronization. fn must not submit
+ *       walks to this executor: with every lane inside fn, nothing would
+ *       progress.
  * @note Any number of threads may call ParallelFor concurrently: the
  *       jobs are independent and interleave on the shared lanes instead
  *       of waiting out another job's completion.
- * @note Setup and destruction are a control-plane affair: externally
- *       serialized, no ParallelFor in flight when destruction begins,
- *       and a hung fn delays the join until it returns.
+ * @note Setup and destruction are a control-plane affair: Setup precedes
+ *       every walk and happens exactly once; no walk is in flight when
+ *       destruction begins -- a violation surfaces as a Timeout when a
+ *       deadline is configured, and as a hang otherwise, while a hung fn
+ *       delays the join until it returns.
  */
 class PosixExecutor {
 public:
@@ -65,25 +70,37 @@ public:
     PosixExecutor& operator=(const PosixExecutor&) = delete;
 
     /**
-     * @brief Spawns the resident workers.
+     * @brief Spawns the resident workers and adopts the walk deadline.
      *
-     * @param threads Total lane count; the workers are threads - 1 and the
-     *                calling thread of every job is the extra lane.
+     * @param threads The worker count.
+     * @param timeoutMs The deadline of every walk in milliseconds; 0 walks
+     *                  undeadlined.
      *
      * @return Status::Ok() on success; Status::InvalidParam when threads is
-     *         zero or the workforce is already assembled; Status::OsApiError
-     *         when a spawn fails (the already-spawned workers are joined and
-     *         the machine stays retryable).
+     *         zero; Status::OsApiError when a spawn fails (the partial
+     *         workforce is joined).
      */
-    Status Setup(std::size_t threads);
+    Status Setup(std::size_t threads, std::uint64_t timeoutMs = 0);
     /**
-     * @brief Runs fn exactly once for every index of [0, count), on at
-     *        most width lanes, and returns when the last fn has returned.
+     * @brief Runs fn exactly once for every index of [0, count) and waits
+     *        for the walk.
      *
-     * @note Before Setup, and at the width of 1, the caller alone runs
-     *       the whole walk: the serial degenerate.
+     * @note With a deadline configured, the caller returns Status::Timeout
+     *       when the walk outlives it: the walk is then abandoned -- fn
+     *       must capture by value or shared_ptr only, a reference capture
+     *       dangles once the caller returns. The breaker fail-fasts a new
+     *       walk while every worker is stuck in zombies; Zombies()
+     *       pruning reopens it.
+     *
+     * @return Status::Ok() when the walk settled; Status::Timeout on the
+     *         deadline or from the breaker.
      */
-    void ParallelFor(std::size_t count, const std::function<void(std::size_t)>& fn);
+    Status ParallelFor(std::size_t count, const std::function<void(std::size_t)>& fn);
+    /**
+     * @brief Prunes the zombie table and returns the lanes stuck inside
+     *        abandoned walks.
+     */
+    std::size_t Zombies();
 
 private:
     struct Job {
@@ -92,6 +109,8 @@ private:
         std::atomic<std::size_t> next{0};
         std::atomic<std::size_t> remaining{0};
         std::atomic<std::size_t> lanes{0};
+        std::atomic<std::size_t> running{0};  // lanes currently inside fn
+        std::atomic<bool> abandoned{false};   // the caller stopped waiting
         std::mutex doneMutex;
         std::condition_variable doneCv;
     };
@@ -100,11 +119,13 @@ private:
     void Claim(Job& job);
 
     mutable std::mutex mutex_;
-    std::condition_variable cv_;  // under mutex_
-    std::deque<Job*> queue_;      // under mutex_: borrowed pointers of in-flight jobs
+    std::condition_variable cv_;                    // under mutex_
+    std::deque<std::shared_ptr<Job>> queue_;        // under mutex_
+    std::vector<std::shared_ptr<Job>> zombieJobs_;  // under mutex_: abandoned with lanes inside fn
     std::vector<std::thread> workers_;
-    std::size_t width_{0};
-    bool stop_{false};  // under mutex_
+    std::size_t width_{0};        // the worker count
+    std::uint64_t timeoutMs_{0};  // the walk deadline; 0 walks undeadlined
+    bool stop_{false};            // under mutex_
 };
 
 }  // namespace UC::Store
