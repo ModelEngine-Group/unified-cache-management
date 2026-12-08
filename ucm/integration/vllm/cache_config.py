@@ -25,10 +25,10 @@ def configure_cache_capacity(
     parallel = vllm_config.parallel_config
     model_config = getattr(vllm_config, "model_config", None)
     dense = getattr(model_config, "is_moe", None) is False
+    executor_backend = getattr(parallel, "distributed_executor_backend", None)
     external_dp = (
         getattr(parallel, "data_parallel_external_lb", False)
-        or getattr(parallel, "distributed_executor_backend", None)
-        == "external_launcher"
+        or executor_backend == "external_launcher"
     )
     per_replica = dense or external_dp
     local_dp_size = (
