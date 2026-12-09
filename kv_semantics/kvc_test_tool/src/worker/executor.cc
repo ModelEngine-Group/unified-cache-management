@@ -259,21 +259,11 @@ bool Executor::WritePutGetLog(const Request &request, std::size_t reqIdx,
                               const kv::TaskResult &result, const char *opcode, std::string &err)
 {
     const bool isGet = std::string(opcode) == "get";
-    const int batchCode = static_cast<int>(result.status.code);  // entryStatus 缺失时代表整批
+    // 任务级状态码（单值）：entry 级状态走行内 key code 字段；entryStatus 缺失时兼作逐 entry 回退码
+    const int batchCode = static_cast<int>(result.status.code);
+    const std::string batchCodeStr = std::to_string(batchCode);
 
     const std::vector<kv::KVBuffer> &entries = request.entries;
-
-    // 全部 entry 状态码逗号拼接（任务内逐行重复，保持行自包含）
-    std::string batchCodes;
-    if (result.entryStatus.empty()) {
-        batchCodes = std::to_string(batchCode);
-    } else {
-        batchCodes.reserve(result.entryStatus.size() * 4);
-        for (std::size_t i = 0; i < result.entryStatus.size(); ++i) {
-            if (i != 0) { batchCodes += ','; }
-            batchCodes += std::to_string(static_cast<int>(result.entryStatus[i].code));
-        }
-    }
 
     // 行首请求编号：input 中的顺序编号（与主日志 task N 失败记录同源），任务内每行重复保持行自包含
     const std::string idPrefix = "id(" + std::to_string(reqIdx) + "), ";
@@ -333,7 +323,7 @@ bool Executor::WritePutGetLog(const Request &request, std::size_t reqIdx,
 
         // value/tail 为二进制转字符串，可能含 '{' '}' 字节，必须作参数而非格式串
         const std::string line = idPrefix + "(" + std::string(opcode) + "), ns (" + request.ns +
-                                 "), return batch code (" + batchCodes + "), key code (" +
+                                 "), return batch code (" + batchCodeStr + "), key code (" +
                                  std::to_string(entryCode) + "), inputkey (" + rawKey +
                                  "), key+offset (" + rawKey + " " + keyHighStr + " " + offsetStr +
                                  "), offset (" + offsetStr + "), len (" + std::to_string(len) +

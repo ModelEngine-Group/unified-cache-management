@@ -35,9 +35,9 @@ value 是固定字段（op ns key offset length）之后的剩余全部内容，
 
 请求明细日志：
 目录与文件名在 test config 文件的 log 参数段配置。
-get 任务明细写入 log.get_dir 目录下 log.get_file_name 文件，每个entry一行，形如 id(任务号), (get), ns (tenant), return batch code (0,0,259), key code (0), inputkey (原文key), key+offset (原文key 高16位 offset，三数空格分隔), offset (块内偏移), len (=key位数+offset位数，纯显示用途), tail (尾8字节), value (接口返回的缓冲实际内容，置于行末——长度为读回块长，长块不挡前序短字段；超过 detail_value_bytes 字节时截断显示，尾部标记 ...+未显示字节数，conf 缺省 1024、0 不截断)：
+get 任务明细写入 log.get_dir 目录下 log.get_file_name 文件，每个entry一行，形如 id(任务号), (get), ns (tenant), return batch code (0), key code (0), inputkey (原文key), key+offset (原文key 高16位 offset，三数空格分隔), offset (块内偏移), len (=key位数+offset位数，纯显示用途), tail (尾8字节), value (接口返回的缓冲实际内容，置于行末——长度为读回块长，长块不挡前序短字段；超过 detail_value_bytes 字节时截断显示，尾部标记 ...+未显示字节数，conf 缺省 1024、0 不截断)：
 - id 为该请求在 input 中的顺序编号（0 起算、不含 sleep；与主日志 task N 失败记录同源，可用于对账），同一任务每行重复
-- return batch code 为整批全部entry状态码逗号拼接（每行重复整批码）
+- return batch code 为任务级状态码（单值）；该 entry 自身状态看行内 key code 字段
 - key code 为该entry自身返回码
 - get 无论entry成败都读回缓冲实际内容——IO前缓冲预填哨兵串unknownvaluebeforegetrequest,,,（未命中时value显示哨兵串即为"没读到数据"标记）
 - value 为接口返回的缓冲实际内容（长度为读回块长：mode1为种子串头+底色填充，mode2为写入value+填充）
