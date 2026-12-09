@@ -278,9 +278,7 @@ private:
         }
         // Gather skips null sources. Clear reused host bytes after DMA and
         // before publishing the slot or writing the entire shard to Posix.
-        for (const auto& [address, size] : ctx.emptyHostColumns) {
-            std::memset(address, 0, size);
-        }
+        for (const auto& [address, size] : ctx.emptyHostColumns) { std::memset(address, 0, size); }
         for (auto& handle : ctx.bufferHandles) { handle.MarkReady(); }
         return Status::OK();
     }
