@@ -52,6 +52,8 @@ inline uint64_t InoOf(int32_t fd)
     return static_cast<uint64_t>(st.st_ino);
 }
 
+enum class CommitAction : uint8_t { Wait, Publish, Discard };
+
 class BlockCommitTracker {
 public:
     static constexpr size_t kShardBits = 10;
@@ -72,17 +74,21 @@ public:
         }
     }
 
-    bool MarkDone(const Detail::BlockId& id, size_t index, uint64_t ino)
+    CommitAction MarkDone(const Detail::BlockId& id, size_t index, uint64_t ino, bool commit)
     {
-        if (index >= nShardPerBlock_) [[unlikely]] { return false; }
+        if (index >= nShardPerBlock_) [[unlikely]] { return CommitAction::Wait; }
         auto& bucket = BucketOf(id);
         std::lock_guard<std::mutex> lock{bucket.mtx};
         auto it = bucket.map.find(Key{id, ino});
         if (it == bucket.map.end()) { it = bucket.map.emplace(Key{id, ino}, Entry{nWords_}).first; }
+        // Any shard can be the one that fills the mask, so a refusal sticks
+        // until this generation completes.
+        if (!commit) { it->second.discard = true; }
         it->second.bits[index / 64] |= uint64_t{1} << (index % 64);
-        if (!Complete(it->second)) { return false; }
+        if (!Complete(it->second)) { return CommitAction::Wait; }
+        const auto action = it->second.discard ? CommitAction::Discard : CommitAction::Publish;
         bucket.map.erase(it);
-        return true;
+        return action;
     }
 
 private:
@@ -105,6 +111,7 @@ private:
     };
     struct Entry {
         std::vector<uint64_t> bits;
+        bool discard{false};
         explicit Entry(size_t words) : bits(words, 0) {}
     };
     struct alignas(64) Bucket {

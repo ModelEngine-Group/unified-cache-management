@@ -157,10 +157,12 @@ void TransQueue::DumpWorker(IoUnit& ios)
     auto s = H2S(ios);
     const auto& backend = (*backends_)[ios.task->backendIndex];
     if (s.Success()) {
-        if (tracker_.MarkDone(ios.shard.owner, ios.shard.index, ios.ino)) {
+        const auto action =
+            tracker_.MarkDone(ios.shard.owner, ios.shard.index, ios.ino, ios.shard.commit);
+        if (action != CommitAction::Wait) {
             const auto path = layout_->ActivatedFilePath(backend, ios.shard.owner);
             if (ios.ino != 0 && InoOf(path) == ios.ino) {
-                layout_->CommitFile(backend, ios.shard.owner, true);
+                layout_->CommitFile(backend, ios.shard.owner, action == CommitAction::Publish);
             }
         }
     } else if (ios.shard.index + 1 == nShardPerBlock_) {

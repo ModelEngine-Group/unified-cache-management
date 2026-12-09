@@ -243,7 +243,8 @@ private:
                 ++copiedShards;
             }
             if (backend_ != nullptr && hostAccessible) {
-                backendDesc.push_back(Detail::Shard{shard.owner, shard.index, {pinned.Data()}});
+                backendDesc.push_back(
+                    Detail::Shard{shard.owner, shard.index, {pinned.Data()}, shard.commit});
             }
         }
         Metrics::UpdateStats(NAME_TO_METRIC_ID("cache_dump_mkbuf_duration_ms"),

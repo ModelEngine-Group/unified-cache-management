@@ -52,6 +52,8 @@ struct Shard {
     BlockId owner;            /* Parent block identifier */
     std::size_t index;        /* Shard index inside the block */
     std::vector<void*> addrs; /* Device-side buffer addresses */
+    /* When the shard mask completes, false drops this generation's temp file. */
+    bool commit{true};
 };
 
 /**
