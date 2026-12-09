@@ -22,3 +22,10 @@ target_link_libraries(kv.test PRIVATE
     gtest
 )
 gtest_discover_tests(kv.test)
+
+if(TARGET kvclient_mooncake_plugin AND BUILD_KV_CLIENT_PROVIDER_FAKE AND RUNTIME_ENVIRONMENT STREQUAL "simu")
+    set(MOONCAKE_BUILD_DIR "" CACHE PATH "Matching Mooncake Store build for the plugin integration test")
+    if(MOONCAKE_BUILD_DIR)
+        add_subdirectory(mooncake)
+    endif()
+endif()
