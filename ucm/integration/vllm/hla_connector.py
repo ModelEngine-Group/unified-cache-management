@@ -118,10 +118,30 @@ class HLAWorkerMetadata(UCMWorkerMetadata):
     intersection inside a stage, unioned across stages.
     """
 
+    # A missing stage has not reported. An empty set is a reported result.
+    dump_successes_by_job: dict[int, dict[int, set[bytes]]] = field(
+        default_factory=dict
+    )
+
+    def merge_stage_successes(
+        self, stages: dict[int, set[bytes]], reported_stages: dict[int, set[bytes]]
+    ) -> None:
+        for stage, keys in reported_stages.items():
+            if stage not in stages:
+                stages[stage] = set(keys)
+            elif self.is_mla:
+                stages[stage].update(keys)
+            else:
+                stages[stage].intersection_update(keys)
+
     def aggregate(self, other: Any) -> Any:
         assert isinstance(other, HLAWorkerMetadata)
         assert self.is_mla == other.is_mla
 
+        for job, stages in other.dump_successes_by_job.items():
+            self.merge_stage_successes(
+                self.dump_successes_by_job.setdefault(job, {}), stages
+            )
         self._merge_dump_completions(other)
         self.load_failed_reqs.update(other.load_failed_reqs)
         self.missing_reqs.update(other.missing_reqs)
@@ -2152,6 +2172,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         role: KVConnectorRole,
         kv_cache_config: "KVCacheConfig",
     ):
+        self._pending_job_successes: dict[int, dict[int, set[bytes]]] = {}
         self.pp_size = vllm_config.parallel_config.pipeline_parallel_size
         # The scheduler has no stage of its own.
         self.pp_rank = (
@@ -3055,6 +3076,26 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 metadata.dump_job_ids[req_id] = self._pin_dump_blocks(sorted(sources))
         return metadata
 
+    def _finish_hla_dump(self, job: int | None, contexts: set[str]) -> None:
+        if job is None:
+            self._rank_consistency.finish_dump(contexts)
+            return
+        meta = self._connector_worker_meta
+        if self._rank_consistency.enabled:
+            keys: set[bytes] = set()
+            self._rank_consistency.finish_dump(contexts, succeeded_blocks=keys)
+            meta.dump_successes_by_job[job] = {self.pp_rank: keys}
+        meta.completed_dump_jobs[job] = 1
+
+    def _release_completed_dump_blocks(self, meta: HLAWorkerMetadata) -> None:
+        super()._release_completed_dump_blocks(meta)
+        for job, stages in meta.dump_successes_by_job.items():
+            accumulated = self._pending_job_successes.setdefault(job, {})
+            meta.merge_stage_successes(accumulated, stages)
+            if job not in self._pinned_jobs:
+                for keys in self._pending_job_successes.pop(job).values():
+                    meta.dump_succeeded_blocks.update(keys)
+
     def _poll_hla_dumps(self, *, wait_all: bool = False) -> None:
         pending = getattr(self, "_pending_hla_dumps", {})
         for job, (task, event, contexts, started, size) in list(pending.items()):
@@ -3078,9 +3119,8 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             finally:
                 if event:
                     self.device.destroy_event_handle(event)
-            self._rank_consistency.finish_dump(contexts)
+            self._finish_hla_dump(job, contexts)
             del pending[job]
-            self._connector_worker_meta.completed_dump_jobs[job] = 1
 
     def build_connector_worker_meta(self):
         self._poll_hla_dumps()
@@ -3954,7 +3994,6 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 logger.error(f"dump kv cache failed. {type(e).__name__}: {e}")
                 if self.enable_event_sync and event_handle and self.device is not None:
                     self.device.destroy_event_handle(event_handle)
-                self._rank_consistency.finish_dump(set(plan.blocks_by_request))
                 return
 
             if job is not None:
@@ -3977,13 +4016,11 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 logger.error_limit(
                     f"wait for dump kv cache failed. {type(e).__name__}: {e}"
                 )
-                self._rank_consistency.finish_dump(set(plan.blocks_by_request))
                 return
             finally:
                 if self.enable_event_sync and event_handle and self.device is not None:
                     self.device.destroy_event_handle(event_handle)
 
-            self._rank_consistency.finish_dump(set(plan.blocks_by_request))
             ucmmetrics.update_stats(
                 {
                     "save_duration": save_end_time - save_start_time,
@@ -3991,8 +4028,8 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 }
             )
         finally:
-            if job is not None and not deferred:
-                self._connector_worker_meta.completed_dump_jobs[job] = 1
+            if not deferred:
+                self._finish_hla_dump(job, plan.contexts)
 
     def request_finished_all_groups(
         self,
@@ -4036,9 +4073,8 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
                         "HLA layer dump poll failed for job %s; waiting", job
                     )
             self._finish_layer_dump_tasks(tasks)
-            self._rank_consistency.finish_dump(contexts)
+            self._finish_hla_dump(job, contexts)
             del pending[job]
-            self._connector_worker_meta.completed_dump_jobs[job] = 1
 
     @classmethod
     def layerwise_engine_config_error(cls, vllm_config) -> Optional[str]:
@@ -4617,9 +4653,7 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
                 self._pending_layer_dumps[job] = (tasks, contexts, 0)
             else:
                 self._finish_layer_dump_tasks(tasks)
-                self._rank_consistency.finish_dump(contexts)
-                if job is not None:
-                    self._connector_worker_meta.completed_dump_jobs[job] = 1
+                self._finish_hla_dump(job, contexts)
 
         self._record_load_bytes()
         if self._save_bytes_total > 0:

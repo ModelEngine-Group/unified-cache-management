@@ -3894,3 +3894,53 @@ def test_pipeline_dashboard_contains_only_performance_panels_with_chinese_hints(
         any("\u4e00" <= char <= "\u9fff" for char in panel["description"])
         for panel in all_panels
     )
+
+
+@pytest.mark.parametrize("is_mla", [False, True])
+def test_hla_staggered_dump_reports_release_pins_and_repair_keys(is_mla, monkeypatch):
+    _reset_fakes()
+    from ucm.integration.vllm.hla_connector import (
+        HLAWorkerMetadata,
+        UCMHybridLinearAttentionConnector,
+    )
+    from ucm.integration.vllm.rank_consistency import RankConsistencyManager
+
+    monkeypatch.setattr(
+        "ucm.integration.vllm.rank_consistency.logger.warning_limit",
+        Mock(),
+        raising=False,
+    )
+
+    def report(stage, succeeded, failed):
+        worker = object.__new__(UCMHybridLinearAttentionConnector)
+        worker.pp_rank = stage
+        worker._connector_worker_meta = HLAWorkerMetadata(is_mla=is_mla, pp_rank=stage)
+        manager = worker._rank_consistency = RankConsistencyManager(is_scheduler=False)
+        manager._dump_blocks_by_request["ctx"] = succeeded | failed
+        manager._dump_failed_blocks_by_request["ctx"] = failed
+        worker._finish_hla_dump(7, {"ctx"})
+        manager.update_worker_meta(worker._connector_worker_meta)
+        assert not worker._connector_worker_meta.dump_succeeded_blocks
+        return worker._connector_worker_meta
+
+    scheduler = object.__new__(UCMHybridLinearAttentionConnector)
+    scheduler._rank_consistency = RankConsistencyManager(is_scheduler=True)
+    tracker = scheduler._rank_consistency._tracker
+    tracker.mark_missing({b"a", b"b", b"c"})
+    scheduler._dump_pool = Mock()
+    scheduler._pinned_jobs = {7: ([1], 4)}
+    scheduler._pending_job_successes = {}
+
+    first = report(0, {b"a", b"b"}, set()).aggregate(report(1, {b"c"}, set()))
+    scheduler.update_connector_output(SimpleNamespace(kv_connector_worker_meta=first))
+    assert len(tracker) == 3
+    scheduler._dump_pool.free_blocks.assert_not_called()
+
+    last = report(0, {b"a"}, {b"b"}).aggregate(report(1, set(), {b"c"}))
+    scheduler.update_connector_output(SimpleNamespace(kv_connector_worker_meta=last))
+    assert b"a" not in tracker
+    assert (b"b" in tracker) == (not is_mla)
+    assert (b"c" in tracker) == (not is_mla)
+    scheduler._dump_pool.free_blocks.assert_called_once()
+    assert not scheduler.has_pending_push_work()
+    assert not scheduler._pending_job_successes

@@ -124,6 +124,7 @@ def hla():
             "_extract_group_addrs",
         },
         "UCMHybridLinearAttentionConnector": {
+            "_finish_hla_dump",
             "_scope_blocks",
             "_scope_blocks_pcp",
             "_setup_cp_scoping",
@@ -289,6 +290,9 @@ def hla():
         setattr(namespace["UCMHybridLinearAttentionConnector"], name, namespace[name])
     namespace["UCMHybridLinearAttentionLayerWiseConnector"]._mark_load_failed = (
         namespace["UCMHybridLinearAttentionConnector"]._mark_load_failed
+    )
+    namespace["UCMHybridLinearAttentionLayerWiseConnector"]._finish_hla_dump = (
+        namespace["UCMHybridLinearAttentionConnector"]._finish_hla_dump
     )
     return SimpleNamespace(**namespace)
 
@@ -2705,9 +2709,12 @@ def test_layerwise_pinned_dump_waits_for_last_shard(hla):
     ):
         setattr(worker, attr, set())
     worker._rank_consistency = MagicMock()
+    worker.pp_rank = 0
     worker.device = MagicMock()
     worker.store = MagicMock()
-    worker._connector_worker_meta = SimpleNamespace(completed_dump_jobs={})
+    worker._connector_worker_meta = SimpleNamespace(
+        completed_dump_jobs={}, dump_successes_by_job={}
+    )
 
     worker.wait_for_save()
     worker.store.check.side_effect = [True, False, True, True]
@@ -2718,6 +2725,9 @@ def test_layerwise_pinned_dump_waits_for_last_shard(hla):
     worker._poll_hla_dumps()
     assert worker._rank_consistency.wait_dump.call_count == 3
     assert worker.device.destroy_event_handle.call_count == 3
-    worker._rank_consistency.finish_dump.assert_called_with({"job3:req"})
+    worker._rank_consistency.finish_dump.assert_called_with(
+        {"job3:req"},
+        succeeded_blocks=worker._connector_worker_meta.dump_successes_by_job[3][0],
+    )
     assert [call.args[0] for call in worker.store.check.call_args_list] == [1, 2, 4, 2]
     assert worker._connector_worker_meta.completed_dump_jobs == {3: 1, 4: 1}
