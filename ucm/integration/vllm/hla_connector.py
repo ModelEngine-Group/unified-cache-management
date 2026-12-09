@@ -2906,8 +2906,12 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
     def _reconcile_retained_hbm_partial_hit(
         self, req_meta: "HLARequestMeta", engine_hit_tokens: int
     ) -> None:
-        """Use the engine boundary when it keeps a local partial hit."""
-        if req_meta.token_processed == engine_hit_tokens:
+        """Use an aligned engine boundary when it keeps a local partial hit."""
+        if (
+            not getattr(self.group_manager, "enable_partial", False)
+            or req_meta.token_processed == engine_hit_tokens
+            or engine_hit_tokens % self.group_manager.prefix_match_unit != 0
+        ):
             return
         lcm_block_size = self.group_manager.lcm_block_size
         hbm_hit_tokens = req_meta.hbm_hit_block_num * lcm_block_size
