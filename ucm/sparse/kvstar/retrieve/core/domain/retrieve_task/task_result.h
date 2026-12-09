@@ -3,13 +3,12 @@
 #ifndef KVSTAR_RETRIEVE_CLIB_TASK_RESULT_H
 #define KVSTAR_RETRIEVE_CLIB_TASK_RESULT_H
 
-#include <vector>
-#include <string>
 #include <atomic>
-#include <mutex>
 #include <cstdint>
+#include <mutex>
+#include <string>
+#include <vector>
 #include "domain/retrieve_task/task_status.h"
-
 
 namespace KVStar {
 struct TaskResult {

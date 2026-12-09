@@ -1,20 +1,18 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-#include <vector>
-#include <stdexcept>
-#include <queue>
-#include <cmath>
-#include <numeric>
-#include <algorithm>
-#include <iostream>
 #include "simd_compute_kernel.h"
+#include <algorithm>
+#include <cmath>
+#include <iomanip>
+#include <iostream>
+#include <numeric>
+#include <queue>
+#include <stdexcept>
+#include <vector>
 #include "kvstar_retrieve/kvstar_retrieve.h"
 #include "logger/logger.h"
-#include <iomanip>
 
-
-namespace KVStar
-{
+namespace KVStar {
 #if defined(__ARM_NEON)
 #include <arm_neon.h>
     namespace neon_impl

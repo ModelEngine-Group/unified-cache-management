@@ -8,10 +8,9 @@
 #include <list>
 #include <mutex>
 #include <thread>
-#include "status/status.h"
-
 #include "retrieve_task.h"
 #include "retrieve_task_set.h"
+#include "status/status.h"
 #include "task_result.h"
 
 namespace KVStar {

@@ -3,8 +3,8 @@
 #ifndef UCM_SPARSE_KVSTAR_RETRIEVE_MEMORY_H
 #define UCM_SPARSE_KVSTAR_RETRIEVE_MEMORY_H
 
-#include <memory>
 #include <cstddef>
+#include <memory>
 
 namespace KVStar {
 

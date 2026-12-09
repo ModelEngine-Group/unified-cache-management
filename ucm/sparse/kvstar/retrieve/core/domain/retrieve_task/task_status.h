@@ -4,7 +4,7 @@
 #define KVSTAR_RETRIEVE_CLIB_TASK_STATUS_H
 
 namespace KVStar {
-    enum class TaskStatus { PENDING, RUNNING, SUCCESS, FAILURE };
+enum class TaskStatus { PENDING, RUNNING, SUCCESS, FAILURE };
 }
 
-#endif //KVSTAR_RETRIEVE_CLIB_TASK_STATUS_H
+#endif  // KVSTAR_RETRIEVE_CLIB_TASK_STATUS_H

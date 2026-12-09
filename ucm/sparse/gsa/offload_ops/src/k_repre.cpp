@@ -1,9 +1,8 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-#include <stdexcept>
-#include <cassert>
 #include "k_repre.h"
-
+#include <cassert>
+#include <stdexcept>
 
 namespace KRepre {
 #define OMP_THREAD_NUM 32u

@@ -3,9 +3,9 @@
 #ifndef CAL_KPRE_AND_TOPK_H
 #define CAL_KPRE_AND_TOPK_H
 #include <atomic>
-#include <vector>
 #include <mutex>
 #include <torch/torch.h>
+#include <vector>
 #include "k_repre.h"
 #include "select_topk_block.h"
 #include "thread_safe_queue.h"

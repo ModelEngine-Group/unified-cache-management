@@ -4,11 +4,11 @@
 #define UCM_SPARSE_KVSTAR_RETRIEVE_RETRIEVE_TASK_H
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
-#include <optional>
-#include "retrieve_task_waiter.h"
 #include "computation_task.h"
+#include "retrieve_task_waiter.h"
 
 namespace KVStar {
 

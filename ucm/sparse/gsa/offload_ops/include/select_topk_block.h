@@ -4,8 +4,8 @@
 #define SELECT_TOPK_BLOCK_H
 
 #include <cstdint>
-#include <vector>
 #include <string>
+#include <vector>
 #include "vec_product.h"
 
 namespace SelectTopkBlock {
