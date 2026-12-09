@@ -189,6 +189,7 @@ Status KvStoreProtocol::ValidateRequest(const KvStoreRequest& r) const
         return Status::Error(StatusCode::INVALID_ARGUMENT,
                              "buffer_length is zero in Store request");
     }
+    // TODO: 支持 length 非 512 对齐下发——待与对端 store 的协议契约确认后放开此校验
     if (r.buffer_length % kAlignmentBytes != 0) {
         return Status::Error(StatusCode::INVALID_ARGUMENT,
                              "buffer_length(" + std::to_string(r.buffer_length) +
@@ -329,6 +330,7 @@ Status KvRetrieveProtocol::ValidateRequest(const KvRetrieveRequest& r) const
         return Status::Error(StatusCode::INVALID_ARGUMENT,
                              "buffer_length is zero in Retrieve request");
     }
+    // TODO: 支持 length 非 512 对齐下发——待与对端 store 的协议契约确认后放开此校验
     if (r.buffer_length % kAlignmentBytes != 0) {
         return Status::Error(StatusCode::INVALID_ARGUMENT,
                              "buffer_length(" + std::to_string(r.buffer_length) +
@@ -529,6 +531,7 @@ Status KvBatchStoreProtocol::ValidateRequest(const KvBatchStoreRequest& r) const
                 StatusCode::INVALID_ARGUMENT,
                 "entry[" + std::to_string(i) + "] length is zero in BatchStore request");
         }
+        // TODO: 支持 length 非 512 对齐下发——待与对端 store 的协议契约确认后放开此校验
         if (entry.length % kAlignmentBytes != 0) {
             return Status::Error(StatusCode::INVALID_ARGUMENT,
                                  "entry[" + std::to_string(i) + "] length(" +
@@ -719,6 +722,7 @@ Status KvBatchRetrieveProtocol::ValidateRequest(const KvBatchRetrieveRequest& r)
                 StatusCode::INVALID_ARGUMENT,
                 "entry[" + std::to_string(i) + "] length is zero in BatchRetrieve request");
         }
+        // TODO: 支持 length 非 512 对齐下发——待与对端 store 的协议契约确认后放开此校验
         if (entry.length % kAlignmentBytes != 0) {
             return Status::Error(StatusCode::INVALID_ARGUMENT,
                                  "entry[" + std::to_string(i) + "] length(" +

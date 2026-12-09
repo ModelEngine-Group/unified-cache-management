@@ -138,8 +138,11 @@ Status KvClientConfig::LoadFromFile(const std::string& configPath, KvClientConfi
     }
 
     config = KvClientConfig{};
+
     std::unordered_map<NodeId, NodeInfo> asuInfos;
     std::vector<std::pair<std::string, std::string>> transportFields;
+    // Buffered; warned after the logger is initialized below.
+    std::string unrecognizedEngine;
     std::string line;
     while (std::getline(configFile, line)) {
         line = TrimConfigValue(line);
@@ -163,6 +166,10 @@ Status KvClientConfig::LoadFromFile(const std::string& configPath, KvClientConfi
             // View provider and scheduler settings are consumed through the
             // generic attrs map, including the M800 role-specific keys.
             config.attrs[key] = value;
+        } else if (key.rfind("log.", 0) == 0) {
+            // Logger settings are consumed through the generic attrs map
+            // (KvClientImpl::Init -> logger::ApplyConfig).
+            config.attrs[key] = value;
         } else if (key == "waitTimeoutMs" || key == "wait_timeout_ms") {
             const auto waitTimeoutMs = ParseConfigUint64(value);
             config.defaultWaitTimeoutMs = waitTimeoutMs;
@@ -174,12 +181,7 @@ Status KvClientConfig::LoadFromFile(const std::string& configPath, KvClientConfi
                 config.keyResolution.engine = InferenceEngine::SGLANG;
             } else {
                 config.keyResolution.engine = InferenceEngine::GENERIC;
-                if (value != "generic") {
-                    KV_WARN(
-                        "Unrecognized inference.engine='{}'; using generic key handling "
-                        "without namespace field extraction",
-                        value);
-                }
+                if (value != "generic") { unrecognizedEngine = value; }
             }
         } else if (key == "client.useBatchIoForSingleKey" ||
                    key == "client.use_batch_io_for_single_key") {
@@ -239,6 +241,27 @@ Status KvClientConfig::LoadFromFile(const std::string& configPath, KvClientConfi
         }
     }
 
+    // Initialize the logger from the parsed log.* keys before any log output.
+    if (const auto status = logger::ApplyConfig(config.attrs, config.clientId); !status.ok()) {
+        return status;
+    }
+
+    if (!unrecognizedEngine.empty()) {
+        KV_WARN(
+            "Unrecognized inference.engine='{}'; using generic key handling "
+            "without namespace field extraction",
+            unrecognizedEngine);
+    }
+    if (!config.transportConfigs.empty()) {
+        std::string asuIdList;
+        for (const auto& transportConfig : config.transportConfigs) {
+            if (!asuIdList.empty()) { asuIdList += ','; }
+            asuIdList += std::to_string(transportConfig.nodeId);
+        }
+        KV_INFO("KV client config: asu_ids=[{}] -> {} transport config(s)", asuIdList,
+                config.transportConfigs.size());
+    }
+
     for (auto& transportConfig : config.transportConfigs) {
         transportConfig.timeoutMs = config.timeoutMs;
         // The structured task deadline defaults to the client wait timeout for
@@ -288,7 +311,13 @@ Status KvClientConfig::LoadFromFile(const std::string& configPath, KvClientConfi
         }
 
         auto iter = asuInfos.find(transportConfig.nodeId);
-        if (iter == asuInfos.end()) { continue; }
+        if (iter == asuInfos.end()) {
+            KV_WARN(
+                "asu_info.{} not configured for asu_id {} (from asu_ids); "
+                "transport for this node will have no endpoints",
+                transportConfig.nodeId, transportConfig.nodeId);
+            continue;
+        }
         ApplyAsuInfoToTransportConfig(iter->second, transportConfig);
     }
     return Status::OK();
