@@ -3014,6 +3014,46 @@ def test_retained_hbm_partial_hit_uses_engine_dump_boundary(hla, state_connector
     assert req_meta.token_processed == 8
 
 
+@pytest.mark.parametrize("partial_enabled", [False, True])
+def test_async_full_prompt_recompute_does_not_rewrite_loaded_block(
+    hla, state_connector, partial_enabled
+):
+    connector = state_connector
+    connector.group_manager.enable_partial = partial_enabled
+    connector.group_manager.full_attn_groups = [connector.group_manager.groups_by_id[0]]
+    req_meta = hla.HLARequestMeta(
+        hbm_hit_block_num=1,
+        total_hit_block_num=2,
+        num_token_ids=8,
+        token_processed=8,
+        group_ucm_block_ids=[[b"fa-full-4", b"fa-full-8"], []],
+        group_vllm_block_ids=[[11, 12], [21, 22]],
+    )
+    connector.requests_meta = {"req": req_meta}
+    connector._async_load_req_ids = {"req"}
+    connector._pending_async_load_dispatches = {}
+    output = SimpleNamespace(
+        scheduled_new_reqs=[
+            SimpleNamespace(
+                req_id="req",
+                block_ids=req_meta.group_vllm_block_ids,
+                num_computed_tokens=7,
+            )
+        ],
+        scheduled_cached_reqs=[],
+        num_scheduled_tokens={"req": 1},
+        finished_req_ids=set(),
+        preempted_req_ids=set(),
+        kv_connector_block_state=SimpleNamespace(boundary_state_offloads={}),
+    )
+
+    dispatch = connector.build_connector_meta(output).request_meta["req"]
+
+    assert dispatch.load_block_ids == ([], [])
+    assert dispatch.dump_block_ids == ([], [])
+    assert req_meta.total_hit_block_num == 2
+
+
 def test_full_and_partial_tail_dump_happen_at_distinct_steps(hla, state_connector):
     connector = state_connector
     connector.group_manager.enable_partial = True
