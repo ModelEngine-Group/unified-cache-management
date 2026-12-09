@@ -1,4 +1,4 @@
-"""Log request-level matches after SGLang synchronizes external-hit boundaries.
+"""Log the effective linker mode and request-level external KV matches.
 
 Installed by the opt-in patch entry point for both native and backported
 linker support. The linker itself does not install or depend on this patch.
@@ -54,11 +54,7 @@ def install_cache_match_logging() -> None:
             lookup_mode,
         )
 
-
-    @wraps(original)
-    def match(self, key, req, result):
-        matched = original(self, key, req, result)
-        linker = self.cache_linker
+    def log_match(linker, req, result=None, matched=None):
         if isinstance(linker, linker_type):
             try:
                 parallel = get_parallel()
@@ -67,12 +63,21 @@ def install_cache_match_logging() -> None:
                     or parallel.attn_cp_rank != 0
                     or parallel.pp_rank != 0
                 ):
-                    return matched
+                    return
                 if getattr(req, "_ucm_cache_match_logged", False):
-                    return matched
-                # match returns its input unchanged when no external prefix is
-                # accepted. Existing host-cache hits must not count as UCM hits.
-                external_tokens = 0 if matched is result else matched.host_hit_length
+                    return
+                if result is None:
+                    # Prefetch admission already includes restored KV in the prefix.
+                    start = req.storage_hit_start
+                    external_tokens = 0
+                    if start is not None:
+                        external_tokens = max(
+                            0, min(req.storage_hit_length, req.prefix_len - start)
+                        )
+                    device_tokens = req.prefix_len - external_tokens
+                else:
+                    device_tokens = result.device_prefix_len
+                    external_tokens = 0 if matched is result else matched.host_hit_length
                 message = (
                     "[dp_rank=%d attn_dp_rank=%d tp_rank=%d] [CacheMatch] "
                     "request_id=%s total_tokens=%d "
@@ -84,7 +89,7 @@ def install_cache_match_logging() -> None:
                     linker._tp_rank,
                     req.rid,
                     len(req.origin_input_ids),
-                    result.device_prefix_len,
+                    device_tokens,
                     external_tokens,
                 )
                 # info_once deduplicates full arguments, so changed hit counts
@@ -97,8 +102,42 @@ def install_cache_match_logging() -> None:
                 logger.warning_once(
                     "SGLang request/match fields unavailable; cache-match log skipped."
                 )
+
+    @wraps(original)
+    def match(self, key, req, result):
+        matched = original(self, key, req, result)
+        # An unchanged result means no external prefix was accepted.
+        log_match(self.cache_linker, req, result, matched)
         return matched
 
     match._ucm_cache_match_logging = True
     wrapper.match = match
     wrapper.__init__ = init
+    if hasattr(wrapper, "_finish_prefetch"):
+        _install_prefetch_match_logging(log_match)
+
+
+def _install_prefetch_match_logging(log_match):
+    try:
+        policy = importlib.import_module("sglang.srt.managers.schedule_policy")
+        adder = policy.PrefillAdder
+        original = adder.add_one_req
+    except (ImportError, AttributeError):
+        logger.warning(
+            "SGLang prefill admission unavailable; prefetch match logging skipped."
+        )
+        return
+
+    @wraps(original)
+    def add_one_req(self, req, *args, **kwargs):
+        count = len(self.can_run_list)
+        result = original(self, req, *args, **kwargs)
+        if len(self.can_run_list) == count or self.can_run_list[-1] is not req:
+            return result
+        wrapper = getattr(self.tree_cache, "linker", None)
+        if getattr(wrapper, "load_mode", None) == "prefetch":
+            # Admission follows the post-prefetch match.
+            log_match(wrapper.cache_linker, req)
+        return result
+
+    adder.add_one_req = add_one_req
