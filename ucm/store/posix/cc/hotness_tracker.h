@@ -41,7 +41,7 @@ public:
     HotnessTracker(const HotnessTracker&) = delete;
     HotnessTracker& operator=(const HotnessTracker&) = delete;
     ~HotnessTracker();
-    Status Setup(const SpaceLayout* layout, const BackendManager* backendMgr);
+    Status Setup(const SpaceLayout* layout, const BackendManager* backendMgr, size_t concurrency);
     void Touch(const Detail::BlockId& blockId);
 
 private:
@@ -51,12 +51,17 @@ private:
     };
 
     void DispatchLoop();
+    void PushBatches(const BackendManager::BackendAttempt& attempt,
+                     std::vector<Detail::BlockId>& blocks);
+    void ReportBacklog(size_t dropped);
     void TouchBatch(const Batch& batch);
     const SpaceLayout* layout_{nullptr};
     const BackendManager* backendMgr_{nullptr};
+    size_t nWorker_{1};
     std::deque<Detail::BlockId> produceQueue_;
     std::mutex queueMtx_;
-    // Blocks in produceQueue_ plus blocks in queued or running batches.
+    // Blocks in produceQueue_ plus blocks in batches whose worker has not returned yet, including
+    // workers the pool detached on timeout.
     std::atomic<size_t> pendingBlocks_{0};
     std::atomic<size_t> droppedBlocks_{0};
     std::atomic<bool> stop_{false};

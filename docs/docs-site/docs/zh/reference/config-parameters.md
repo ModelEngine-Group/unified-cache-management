@@ -54,6 +54,7 @@ UCM、HLA 和 HMA 的整存整取模式使用请求级异步加载外部 KV。Wo
 | `posix_data_trans_concurrency` | 选填 | int | 默认 `128` | `psync` 模式下单卡对存储的读写线程数。NFS over RDMA 下推荐单卡 128 线程。`aio` 下不读取该值。 |
 | `posix_open_concurrency` | 选填 | int | 默认 `32` | `aio` 下对文件进行 open 操作的线程数。`psync` 下不感知。 |
 | `posix_commit_concurrency` | 选填 | int | 默认 `4` | `aio` 下对文件进行 rename 操作的线程数。`psync` 下不感知。 |
+| `posix_hotness_concurrency` | 选填 | int | 默认 `128`，>0。小于后端数时取后端数 | 后台更新文件 mtime（热度）的线程数。`posix_hotness_pending_blocks` 持续偏高或 `posix_hotness_dropped_blocks_total` 持续增长时调大。 |
 | `posix_lookup_concurrency` | 选填 | int | 默认 `16` | 在挂载点中查找文件是否存在的线程数。 |
 
 ## Cache 主机缓冲阶段

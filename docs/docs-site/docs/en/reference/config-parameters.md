@@ -54,6 +54,7 @@ These options configure Posix in a Pipeline. Provide `storage_backends` when Pos
 | `posix_data_trans_concurrency` | Optional | int | Default: `128` | Read/write threads per card in `psync` mode. NFS over RDMA: 128/card. Not used in `aio` mode. |
 | `posix_open_concurrency` | Optional | int | Default: `32` | File open threads in `aio` mode. Not applicable in `psync`. |
 | `posix_commit_concurrency` | Optional | int | Default: `4` | File rename threads in `aio` mode. Not applicable in `psync`. |
+| `posix_hotness_concurrency` | Optional | int | Default: `128`, >0. Raised to the backend count if smaller | Worker threads that update file mtime (hotness) in the background. Raise it when `posix_hotness_pending_blocks` stays high or `posix_hotness_dropped_blocks_total` grows. |
 | `posix_lookup_concurrency` | Optional | int | Default: `16` | Threads for checking file existence at mount point. |
 
 ## Cache host-buffer stage

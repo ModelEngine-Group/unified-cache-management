@@ -1956,6 +1956,36 @@
       "unit": "gbytes"
     },
     {
+      "name": "Posix Hotness Backlog",
+      "type": "promql",
+      "expr": "ucm:posix_hotness_pending_blocks{model_name=\"$model_name\", job=~\"$job\", engine=~\"$engine\", worker_rank=~\"$worker_rank\"}",
+      "value": "value",
+      "aggregate": "sum",
+      "unit": "short"
+    },
+    {
+      "name": "Posix Hotness Touch Rate",
+      "type": "promql",
+      "expr": "sum by (model_name) (rate(ucm:posix_hotness_touched_blocks_total{model_name=\"$model_name\", job=~\"$job\", engine=~\"$engine\", worker_rank=~\"$worker_rank\"}[$__rate_interval]))",
+      "value": "value",
+      "aggregate": "sum",
+      "group_by": [
+        "model_name"
+      ],
+      "unit": "ops"
+    },
+    {
+      "name": "Posix Hotness Dropped Rate",
+      "type": "promql",
+      "expr": "sum by (model_name) (rate(ucm:posix_hotness_dropped_blocks_total{model_name=\"$model_name\", job=~\"$job\", engine=~\"$engine\", worker_rank=~\"$worker_rank\"}[$__rate_interval]))",
+      "value": "value",
+      "aggregate": "sum",
+      "group_by": [
+        "model_name"
+      ],
+      "unit": "ops"
+    },
+    {
       "name": "Posix / Load Task Duration: {le}",
       "type": "promql",
       "expr": "sum by (le) (rate(ucm:posix_load_task_duration_ms_bucket{model_name=\"$model_name\", job=~\"$job\", engine=~\"$engine\", worker_rank=~\"$worker_rank\"}[$__rate_interval]))",

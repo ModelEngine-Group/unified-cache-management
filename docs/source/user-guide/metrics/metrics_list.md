@@ -3,7 +3,7 @@
 
 ## 1. Metrics Exported by Default
 
-KVClient and transport metrics use the `kv:` prefix; other metrics in the tables below use `ucm:` by default. The default configuration contains 172 Counters, 37 Gauges, and 140 Histograms.
+KVClient and transport metrics use the `kv:` prefix; other metrics in the tables below use `ucm:` by default. The default configuration contains 174 Counters, 38 Gauges, and 140 Histograms.
 
 See [UCM Health Metrics](health_metrics.md) for Store health metrics and recommended aggregation.
 
@@ -127,6 +127,8 @@ No Cache Store-specific Gauges are exported by default.
 | `ucm:posix_h2s_bytes_total`           | Cumulative bytes written from host buffers to Posix storage |
 | `ucm:posix_lookup_query_blocks_total` | Total blocks submitted to Posix Lookup                      |
 | `ucm:posix_lookup_hit_blocks_total`   | Blocks found by Posix Lookup                                |
+| `ucm:posix_hotness_touched_blocks_total` | Hotness touches (utime) issued by Posix hotness workers |
+| `ucm:posix_hotness_dropped_blocks_total` | Hotness touches dropped because the hotness queue was full |
 
 #### Gauges
 
@@ -137,6 +139,7 @@ No Cache Store-specific Gauges are exported by default.
 | `ucm:posix_store_usage_ratio`    | Estimated logical Posix Store usage ratio                      |
 | `ucm:posix_store_health`         | Effective circuit-breaker state: 1 is available and 0 is fused |
 | `ucm:posix_gc_running`           | Garbage collection state: 1 is running and 0 is idle           |
+| `ucm:posix_hotness_pending_blocks` | Hotness backlog in blocks, summed over all Posix stores in the process: queued touches plus blocks in utime batches not yet finished, including batches held by timed-out workers; each store drops touches at 655360 |
 
 #### Histograms
 

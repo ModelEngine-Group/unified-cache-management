@@ -49,6 +49,7 @@ struct Config {
     size_t timeoutMs{30000};
     size_t dataDirShardBytes{3};
     bool posixHotnessEnable{false};
+    ssize_t posixHotnessConcurrency{128};
     bool posixGcEnable{true};
     double posixGcRecyclePercent{0.1};
     bool posixGcPreciseMode{true};
