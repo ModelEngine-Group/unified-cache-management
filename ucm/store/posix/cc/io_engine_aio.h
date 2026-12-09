@@ -135,8 +135,13 @@ private:
             UC_ERROR("Failed(error={}, bytes={}/{}) to do io on block({}) in backend({}).",
                      result.error, result.nBytes, shardSize_, id, BackendTag(*task));
             if (result.error != ECANCELED) { IncrementIoErrorMetric(); }
-            const auto notFound = !dump && (shortIo || result.error == ENOENT);
-            task->Fail(notFound ? Status::NotFound() : Status::Error());
+            auto status = Status::Error();
+            if ((!dump && shortIo) || result.error == ENOENT || result.error == ESTALE) {
+                status = Status::NotFound();
+            } else if (result.error == ENOSPC || result.error == EDQUOT) {
+                status = Status::NoSpace();
+            }
+            task->Fail(status);
             failureSet_.Insert(tid);
         }
         if constexpr (dump) {
@@ -172,7 +177,12 @@ private:
             UC_ERROR("Failed({}) to do open on block({}) in backend({}).", result.error,
                      shard.owner, BackendTag(*task));
             if (result.error != ECANCELED) { IncrementOpenErrorMetric(); }
-            auto status = !dump && result.error == ENOENT ? Status::NotFound() : Status::Error();
+            auto status = Status::Error();
+            if (result.error == ESTALE || (!dump && result.error == ENOENT)) {
+                status = Status::NotFound();
+            } else if (result.error == ENOSPC || result.error == EDQUOT) {
+                status = Status::NoSpace();
+            }
             handleFailure(result.fd, status);
             return;
         }

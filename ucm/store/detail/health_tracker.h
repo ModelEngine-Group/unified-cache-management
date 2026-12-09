@@ -156,12 +156,13 @@ struct HealthSnapshot {
     PassiveIoWindow::Stats passive;
 };
 
-// These statuses describe the request rather than the backend.
+// These statuses do not indicate an unreachable backend.
 inline bool ShouldRecordResult(const Status& status)
 {
     return status != Status::NotFound() && status != Status::StoreUnhealthy() &&
            status != Status::InvalidParam() && status != Status::DuplicateKey() &&
-           status != Status::Unsupported() && status != Status::TimeoutInQueue();
+           status != Status::Unsupported() && status != Status::TimeoutInQueue() &&
+           status != Status::NoSpace();
 }
 
 // Healthy, Generation and RecordIo are lock-free unless RecordIo trips the breaker;

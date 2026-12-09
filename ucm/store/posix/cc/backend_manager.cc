@@ -370,7 +370,7 @@ void BackendManager::RecordResult(const BackendAttempt& attempt, const Status& s
 
 bool BackendManager::ShouldRetry(const BackendAttempt& attempt, const Status& status) const
 {
-    if (status == Status::NotFound()) { return false; }
+    if (status == Status::NotFound() || status == Status::NoSpace()) { return false; }
     RecordResult(attempt, status);
     return status.Failure();
 }
