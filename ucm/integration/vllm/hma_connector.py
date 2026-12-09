@@ -853,6 +853,7 @@ class FAWARequestDispatchMeta:
     dump_hash_end: int = 0
     dump_vllm_block_ids: tuple[list[int], ...] = field(default_factory=tuple)
     load_async: bool = field(default=False, kw_only=True)
+    load_id: bytes | None = field(default=None, init=False)
 
 
 @dataclass
@@ -1051,6 +1052,22 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             f"group_metas={group_meta_summary}"
         )
         logger.info("Init UCM FAWA connector.")
+
+    def reset_cache(self) -> bool:
+        """Synchronously invalidate both FA and WA Cache tiers."""
+        if self.fa_store is None:
+            return False
+        if self.window_group_ids and self.wa_store is None:
+            return False
+        fa_reset = getattr(self.fa_store, "reset_cache", None)
+        wa_reset = getattr(self.wa_store, "reset_cache", None)
+        if not callable(fa_reset) or (
+            self.wa_store is not None and not callable(wa_reset)
+        ):
+            return False
+        fa_cleared = bool(fa_reset())
+        wa_cleared = self.wa_store is None or bool(wa_reset())
+        return fa_cleared and wa_cleared
 
     def _init_fawa_request_hasher(self, vllm_config, role) -> None:
         """Keep scheduler and worker keys compatible with the upstream layout."""
@@ -2411,6 +2428,10 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             for request_id, dispatch in requests_dispatch_meta.items()
             if dispatch.dump_keys
         )
+        if getattr(self, "cache_load_backend_only", False):
+            self._assign_backend_load_ids(
+                plan for plan in requests_dispatch_meta.values() if plan.load_keys
+            )
         return UCMFAWAConnectorMetadata(requests_dispatch_meta, preempted_req_ids)
 
     def _submit_load_task(

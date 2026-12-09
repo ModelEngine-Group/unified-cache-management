@@ -32,6 +32,7 @@
 namespace UC::Detail {
 
 using BlockId = std::array<std::byte, 16>; /* 16-byte block hash */
+using LoadId = std::array<std::byte, 16>;  /* Identity shared by the ranks of a Cache load */
 using TaskHandle = std::size_t;            /* Opaque task token (0 = invalid) */
 
 /**

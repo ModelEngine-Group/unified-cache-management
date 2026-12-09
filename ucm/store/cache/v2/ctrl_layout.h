@@ -34,6 +34,7 @@
 #include <thread>
 #include "mutex/shared_mutex.h"
 #include "status/status.h"
+#include "type/types.h"
 
 namespace UC::Cache2 {
 
@@ -46,6 +47,8 @@ inline constexpr size_t kMaxBuckets{1ULL << 24};
 inline constexpr uint32_t kCtrlMagic{0x55433201U};  // "UC2" + layout version 1.
 
 class CtrlLayout {
+    static constexpr uint32_t kBackendOnlyMagic{0x55434202U};
+
 public:
     using BucketLock = SharedMutex;
     struct SlotMeta {
@@ -119,6 +122,7 @@ private:
     size_t bucketCount_{0};
     size_t lockStripeCount_{0};
     size_t slotCount_{0};
+    bool backendOnly_{false};
 
     static size_t AlignUp(size_t value, size_t alignment)
     {
@@ -153,14 +157,17 @@ private:
                        alignof(SlotMeta));
     }
 
-    static size_t TotalSize(size_t bucketCount, size_t lockStripeCount, size_t slotCount)
+    static size_t TotalSize(size_t bucketCount, size_t lockStripeCount, size_t slotCount,
+                            bool backendOnly = false)
     {
-        return SlotMetaOffset(bucketCount, lockStripeCount) + sizeof(SlotMeta) * slotCount;
+        auto size = SlotMetaOffset(bucketCount, lockStripeCount) + sizeof(SlotMeta) * slotCount;
+        return backendOnly ? size + sizeof(Detail::LoadId) * slotCount : size;
     }
 
     void Bind(void* base, size_t rankCount, size_t slotsPerRank, size_t bucketCount,
-              size_t lockStripeCount)
+              size_t lockStripeCount, bool backendOnly = false)
     {
+        backendOnly_ = backendOnly;
         base_ = base;
         rankCount_ = rankCount;
         slotsPerRank_ = slotsPerRank;
@@ -206,21 +213,32 @@ public:
         for (size_t i = begin; i < end; ++i) {
             ::new (&slots[i]) SlotMeta();
             slots[i].Init();
+            if (backendOnly_) { ::new (&BackendLoadIds()[i]) Detail::LoadId{}; }
         }
     }
 
-    void MarkReady() { Hdr()->magic.store(kCtrlMagic, std::memory_order_release); }
+    void MarkReady()
+    {
+        Hdr()->magic.store(backendOnly_ ? kBackendOnlyMagic : kCtrlMagic,
+                           std::memory_order_release);
+    }
+
+    bool SharedBackendOnly() const
+    {
+        return Hdr()->magic.load(std::memory_order_acquire) == kBackendOnlyMagic;
+    }
 
     bool WaitReady(size_t timeoutMs) const
     {
         if (base_ == nullptr) { return false; }
         constexpr auto interval = std::chrono::milliseconds(10);
         auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
-        while (Hdr()->magic.load(std::memory_order_acquire) != kCtrlMagic) {
+        for (;;) {
+            auto magic = Hdr()->magic.load(std::memory_order_acquire);
+            if (magic == kCtrlMagic || magic == kBackendOnlyMagic) { return true; }
             if (timeoutMs > 0 && std::chrono::steady_clock::now() >= deadline) { return false; }
             std::this_thread::sleep_for(interval);
         }
-        return true;
     }
 
     Status SetRankDesc(size_t rank, const RankDataDesc& desc)
@@ -272,6 +290,12 @@ public:
     {
         return reinterpret_cast<SlotMeta*>(static_cast<std::byte*>(base_) +
                                            SlotMetaOffset(bucketCount_, lockStripeCount_));
+    }
+
+    Detail::LoadId* BackendLoadIds() const
+    {
+        return backendOnly_ ? reinterpret_cast<Detail::LoadId*>(SlotMetaArr() + slotCount_)
+                            : nullptr;
     }
 
     size_t BucketCount() const { return bucketCount_; }

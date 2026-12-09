@@ -37,7 +37,10 @@ namespace UC::Cache2 {
 struct Task {
     enum class Type : uint8_t { LOAD, DUMP, LOAD_ON_TOKEN };
 
-    Task(Type type, Detail::TaskDesc desc) : id{NextId()}, type{type}, desc{std::move(desc)} {}
+    Task(Type type, Detail::TaskDesc desc, const Detail::LoadId& loadId = {})
+        : id{NextId()}, type{type}, desc{std::move(desc)}, loadId{loadId}
+    {
+    }
     Task(Type type, Detail::TaskDesc desc, std::vector<Detail::TokenFilter> filter)
         : id{NextId()}, type{type}, desc{std::move(desc)}, filter{std::move(filter)}
     {
@@ -49,6 +52,7 @@ struct Task {
           type{other.type},
           desc{std::move(other.desc)},
           filter{std::move(other.filter)},
+          loadId{other.loadId},
           failureStatus{other.failureStatus.load()}
     {
     }
@@ -57,6 +61,7 @@ struct Task {
     Type type{Type::DUMP};
     Detail::TaskDesc desc;
     std::vector<Detail::TokenFilter> filter;
+    Detail::LoadId loadId{};
     std::atomic<int32_t> failureStatus{Status::OK().Underlying()};
     double totalBackendWaitMs{0.0};
     double totalReadyWaitMs{0.0};

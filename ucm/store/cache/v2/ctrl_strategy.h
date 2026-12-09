@@ -105,11 +105,12 @@ private:
         if (s.Failure()) { return s; }
         auto slotCount = dims.rankCount * dims.slotsPerRank;
         auto lockCount = CtrlLayout::LockStripeCount(dims.bucketCount);
-        auto totalSize = CtrlLayout::TotalSize(dims.bucketCount, lockCount, slotCount);
+        auto totalSize =
+            CtrlLayout::TotalSize(dims.bucketCount, lockCount, slotCount, cfg.loadBackendOnly);
         s = ctrlMem_.Create("ucm_cache2_ctrl", totalSize);
         if (s.Failure()) { return s; }
         layout_.Bind(ctrlMem_.Addr(), dims.rankCount, dims.slotsPerRank, dims.bucketCount,
-                     lockCount);
+                     lockCount, cfg.loadBackendOnly);
         layout_.InitHeader(dims.slotSize);
         layout_.MarkReady();
         acceptThread_ =
@@ -145,6 +146,9 @@ private:
         layout_.Bind(ctrlMem_.Addr(), 0, 0, 0, 0);
         if (!layout_.WaitReady(cfg.timeoutMs)) { return Status::Retry(); }
 
+        if (layout_.SharedBackendOnly() != cfg.loadBackendOnly) {
+            return Status::InvalidParam("cache2 participants disagree on cache_load_backend_only");
+        }
         auto* header = layout_.Hdr();
         if (discoverSlotSize) {
             // Keep the scheduler's capacity and rank checks; only the shard size is unknown.
@@ -164,9 +168,11 @@ private:
         }
 
         auto slotCount = rankCount * slotsPerRank;
-        s = ctrlMem_.Remap(CtrlLayout::TotalSize(bucketCount, lockCount, slotCount));
+        s = ctrlMem_.Remap(
+            CtrlLayout::TotalSize(bucketCount, lockCount, slotCount, cfg.loadBackendOnly));
         if (s.Failure()) { return s; }
-        layout_.Bind(ctrlMem_.Addr(), rankCount, slotsPerRank, bucketCount, lockCount);
+        layout_.Bind(ctrlMem_.Addr(), rankCount, slotsPerRank, bucketCount, lockCount,
+                     cfg.loadBackendOnly);
         return Status::OK();
     }
 

@@ -9,7 +9,7 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from functools import wraps
-from typing import TYPE_CHECKING, Any, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Iterable, List, Optional, Protocol, Tuple
 
 import numpy as np
 import torch
@@ -440,6 +440,10 @@ class RequestMeta:
     token_processed: int = 0
 
 
+class _DispatchWithLoadId(Protocol):
+    load_id: bytes | None
+
+
 @dataclass
 class RequestDispatchMeta:
     load_block_ids: tuple[
@@ -450,6 +454,7 @@ class RequestDispatchMeta:
     # Keep this keyword-only so adding the optional async flag does not change
     # positional constructor semantics for connector-specific subclasses.
     load_async: bool = field(default=False, kw_only=True)
+    load_id: bytes | None = field(default=None, init=False)
 
 
 @dataclass(frozen=True)
@@ -1731,6 +1736,9 @@ class UCMDirectConnector(KVConnectorBase_V1):
         self.connector_configs = self.launch_config.get("ucm_connectors", [])
         assert len(self.connector_configs) > 0, "no storage connector name in config."
         store_config = self.connector_configs[0].get("ucm_connector_config", {})
+        self.cache_load_backend_only = store_config.get(
+            "cache_load_backend_only", False
+        )
         self._async_load_timeout_s = (
             float(store_config.get("timeout_ms", 30_000)) / 1000
         )
@@ -2673,11 +2681,23 @@ class UCMDirectConnector(KVConnectorBase_V1):
         self._pending_async_load_dispatches = {}
 
         self._track_async_dump_requests(requests_dispatch_meta)
+        if getattr(self, "cache_load_backend_only", False):
+            self._assign_backend_load_ids(
+                plan
+                for plan in requests_dispatch_meta.values()
+                if plan.load_block_ids[0]
+            )
 
         return UCMConnectorMetadata(
             requests_dispatch_meta,
             scheduler_output.preempted_req_ids or set(),
         )
+
+    @staticmethod
+    def _assign_backend_load_ids(plans: Iterable["_DispatchWithLoadId"]) -> None:
+        for plan in plans:
+            if plan.load_id is None:
+                plan.load_id = uuid.uuid4().bytes
 
     def _track_async_dump_requests(
         self,
@@ -2823,6 +2843,12 @@ class UCMDirectConnector(KVConnectorBase_V1):
     def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:
         self._release_bound_async_load_event()
         super().bind_connector_metadata(connector_metadata)
+        if getattr(self, "cache_load_backend_only", False):
+            self._rank_consistency.backend_load_ids = {
+                request_id: plan.load_id
+                for request_id, plan in connector_metadata.request_meta.items()
+                if plan.load_id is not None
+            }
         if self._needs_async_load_event(connector_metadata) and self.enable_event_sync:
             # Record after KV block initialization, before MRV2 enqueues forward.
             # If recording fails, leave the synchronization fallback at submission.
@@ -3021,6 +3047,8 @@ class UCMDirectConnector(KVConnectorBase_V1):
         return max(value, 0.0)
 
     def clear_connector_metadata(self) -> None:
+        if getattr(self, "cache_load_backend_only", False):
+            self._rank_consistency.backend_load_ids.clear()
         self._release_bound_async_load_event()
         super().clear_connector_metadata()
 
@@ -3151,6 +3179,11 @@ class UCMDirectConnector(KVConnectorBase_V1):
             finished_recving.add(request_id)
 
         return finished_recving
+
+    def reset_cache(self) -> bool:
+        """Invalidate this participant's local Cache tier only."""
+        reset = getattr(getattr(self, "store", None), "reset_cache", None)
+        return bool(reset()) if callable(reset) else False
 
     def get_finished(
         self,
@@ -4438,6 +4471,26 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
             connector_metadata (dict): the connector metadata.
         """
         self.connector.bind_connector_metadata(connector_metadata)
+
+    def reset_cache(self) -> bool:
+        """Reset only a single-host, non-PP deployment's local Cache tier."""
+        try:
+            parallel = self._vllm_config.parallel_config
+            if (
+                parallel.pipeline_parallel_size != 1
+                or parallel.world_size > parallel.local_world_size
+                or parallel.distributed_executor_backend not in ("mp", "uni")
+            ):
+                logger.warning(
+                    "UCM Cache reset supports only single-host mp/uni without PP. "
+                    "For Posix-hit benchmarks, start all workers with "
+                    "cache_load_backend_only=true instead of calling reset."
+                )
+                return False
+            return bool(self.connector.reset_cache())
+        except Exception as e:
+            logger.warning(f"UCM cache reset failed: {type(e).__name__}: {e}")
+            return False
 
     @_record_connector_interface_duration
     def handle_preemptions(self, kv_connector_metadata: KVConnectorMetadata):

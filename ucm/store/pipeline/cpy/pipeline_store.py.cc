@@ -21,6 +21,7 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  * SOFTWARE.
  * */
+#include <cstring>
 #include <list>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
@@ -49,6 +50,9 @@ public:
 
 class PipelineStore {
     using StoreLoader = LibraryLoader<StoreV1>;
+    using ResetCacheFn = Status (*)(StoreV1*);
+    using LoadWithIdFn = Expected<Detail::TaskHandle> (*)(StoreV1*, Detail::TaskDesc&&,
+                                                          const Detail::LoadId&);
     template <typename T>
     struct BufferArrayView {
         const T* data;
@@ -81,6 +85,8 @@ class PipelineStore {
     std::list<std::shared_ptr<StoreV1>> stores_;
     std::list<std::shared_ptr<HealthBreakerStore>> healthBreakerStores_;
     StoreV1* entry_{nullptr};
+    ResetCacheFn resetCache_{nullptr};
+    LoadWithIdFn loadWithId_{nullptr};
 
     StoreV1* StoreBack() const { return entry_; }
     [[noreturn]] static void ThrowError(const Status& s)
@@ -196,7 +202,22 @@ public:
             healthBreakerStores_.push_back(std::move(healthBreakerStore));
             entry_ = healthBreakerStores_.back().get();
         }
+        // Reset the outer Cache directly, including while its health wrapper is open.
+        resetCache_ =
+            name == "Cache"
+                ? reinterpret_cast<ResetCacheFn>(loaders_.back().FindSymbol("ResetCacheStore"))
+                : nullptr;
+        loadWithId_ = nullptr;
+        if (name == "Cache") {
+            bool backendOnly = false;
+            config.Get("cache_load_backend_only", backendOnly);
+            if (backendOnly) {
+                loadWithId_ = reinterpret_cast<LoadWithIdFn>(
+                    loaders_.back().FindSymbol("LoadCacheStoreWithId"));
+            }
+        }
     }
+    bool SupportsBackendLoadId() const { return loadWithId_ != nullptr; }
     uintptr_t Self() const { return (uintptr_t)(void*)StoreBack(); }
     pybind11::bytes Lookup(const pybind11::buffer& ids)
     {
@@ -240,13 +261,26 @@ public:
     }
     Detail::TaskHandle Load(const pybind11::buffer& ids, const pybind11::buffer& indexes,
                             const pybind11::buffer& addrs, uintptr_t prerequisite_handle = 0,
-                            bool distribute_backend_load = false)
+                            bool distribute_backend_load = false,
+                            const pybind11::bytes& load_id = pybind11::bytes())
     {
         auto desc = MakeTaskDesc(ids, indexes, addrs);
         desc.brief = "Load";
         desc.prerequisiteHandle = prerequisite_handle;
         desc.distributeBackendLoad = distribute_backend_load;
-        auto res = StoreBack()->Load(std::move(desc));
+        auto res = [&]() -> Expected<Detail::TaskHandle> {
+            if (PyBytes_GET_SIZE(load_id.ptr()) == 0) { return StoreBack()->Load(std::move(desc)); }
+            const auto idBytes = load_id.cast<std::string>();
+            Detail::LoadId id{};
+            if (loadWithId_ == nullptr || idBytes.size() != id.size()) {
+                return Status::InvalidParam("invalid or unsupported Cache load ID");
+            }
+            std::memcpy(id.data(), idBytes.data(), id.size());
+            if (id == Detail::LoadId{}) { return Status::InvalidParam("empty Cache load ID"); }
+            auto submit = [&](StoreV1* store) { return loadWithId_(store, std::move(desc), id); };
+            if (StoreBack() == stores_.back().get()) { return submit(StoreBack()); }
+            return healthBreakerStores_.back()->SubmitLoad(submit);
+        }();
         if (res) { return res.Value(); }
         ThrowError(res.Error());
     }
@@ -278,6 +312,17 @@ public:
         }
         ThrowIfFailed(status);
     }
+    bool ResetCache()
+    {
+        if (resetCache_ == nullptr) { return false; }
+        auto status = [&] {
+            pybind11::gil_scoped_release release;
+            return resetCache_(stores_.back().get());
+        }();
+        if (status.Success()) { return true; }
+        if (status == Status::Unsupported()) { return false; }
+        ThrowError(status);
+    }
 };
 
 }  // namespace UC::PipelineStore
@@ -298,15 +343,17 @@ PYBIND11_MODULE(ucmpipelinestore, m)
     s.def(py::init<>());
     s.def("Stack", &PipelineStore::Stack);
     s.def("Self", &PipelineStore::Self);
+    s.def("SupportsBackendLoadId", &PipelineStore::SupportsBackendLoadId);
     s.def("Lookup", &PipelineStore::Lookup, py::arg("ids").noconvert());
     s.def("LookupOnPrefix", &PipelineStore::LookupOnPrefix, py::arg("ids").noconvert());
     s.def("LookupOnReverse", &PipelineStore::LookupOnReverse, py::arg("ids").noconvert());
     s.def("Prefetch", &PipelineStore::Prefetch, py::arg("ids").noconvert());
     s.def("Load", &PipelineStore::Load, py::arg("ids").noconvert(), py::arg("indexes").noconvert(),
           py::arg("addrs").noconvert(), py::arg("prerequisite_handle") = 0,
-          py::arg("distribute_backend_load") = false);
+          py::arg("distribute_backend_load") = false, py::arg("load_id") = py::bytes());
     s.def("Dump", &PipelineStore::Dump, py::arg("ids").noconvert(), py::arg("indexes").noconvert(),
           py::arg("addrs").noconvert(), py::arg("prerequisite_handle") = 0);
     s.def("Check", &PipelineStore::Check);
     s.def("Wait", &PipelineStore::Wait);
+    s.def("ResetCache", &PipelineStore::ResetCache);
 }

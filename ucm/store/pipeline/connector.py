@@ -102,6 +102,13 @@ class UcmPipelineStore(UcmKVStoreBaseV1):
             raise ValueError(f"unknown store pipeline: {config['store_pipeline']}")
         builder(config, self.store_)
 
+    @property
+    def supports_backend_load_id(self) -> bool:
+        return (
+            self.supports_distributed_backend_load
+            and self.store_.SupportsBackendLoadId()
+        )
+
     def cc_store(self) -> int:
         return self.store_.Self()
 
@@ -138,11 +145,17 @@ class UcmPipelineStore(UcmKVStoreBaseV1):
         dst_tensor: List[List[torch.Tensor]],
         *,
         distribute_backend_load: bool = False,
+        load_id: bytes | None = None,
     ) -> Task:
         ids = np.frombuffer(b"".join(block_ids), dtype=np.uint8)
         indexes = array.array("Q", shard_index)
         addrs = self._tensor_normalize(dst_tensor)
-        task_id = self.store_.Load(ids, indexes, addrs, 0, distribute_backend_load)
+        if load_id is None:
+            task_id = self.store_.Load(ids, indexes, addrs, 0, distribute_backend_load)
+        else:
+            task_id = self.store_.Load(
+                ids, indexes, addrs, 0, distribute_backend_load, load_id
+            )
         return UcmPipelineStoreTransTask(task_id)
 
     def dump(
@@ -165,6 +178,7 @@ class UcmPipelineStore(UcmKVStoreBaseV1):
         prerequisite_handle: int = 0,
         *,
         distribute_backend_load: bool = False,
+        load_id: bytes | None = None,
     ) -> Task:
         ids = np.frombuffer(b"".join(block_ids), dtype=np.uint8)
         indexes = array.array("Q", shard_index)
@@ -172,8 +186,11 @@ class UcmPipelineStore(UcmKVStoreBaseV1):
             addrs = dst_addr
         else:
             addrs = np.array(dst_addr, dtype=np.uint64)
-        task_id = self.store_.Load(
-            ids, indexes, addrs, prerequisite_handle, distribute_backend_load
+        args = (ids, indexes, addrs, prerequisite_handle, distribute_backend_load)
+        task_id = (
+            self.store_.Load(*args)
+            if load_id is None
+            else self.store_.Load(*args, load_id)
         )
         return UcmPipelineStoreTransTask(task_id)
 
@@ -198,6 +215,10 @@ class UcmPipelineStore(UcmKVStoreBaseV1):
 
     def check(self, task: Task) -> bool:
         return self.store_.Check(task.task_id)
+
+    def reset_cache(self) -> bool:
+        """Clear the Cache tier while keeping the stacked backend intact."""
+        return self.store_.ResetCache()
 
 
 def _cache_ds3fs_pipeline_builder(
