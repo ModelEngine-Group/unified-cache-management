@@ -16,6 +16,13 @@ try:
 except ImportError:  # pragma: no cover - depends on the installed vLLM version
     generate_block_hash_extra_keys = None
 
+try:
+    from vllm.v1.core.kv_cache_utils import (
+        generate_lookahead_block_hash_extra_keys,
+    )
+except ImportError:  # pragma: no cover - vLLM < 0.34 has no lookahead hashing
+    generate_lookahead_block_hash_extra_keys = None
+
 
 class RequestHashError(RuntimeError):
     """Raised when UCM cannot safely hash all KV-affecting request semantics."""
@@ -64,6 +71,37 @@ def _generate_extra_keys(
         ) from exc
 
 
+def _generate_extra_keys_with_lookahead(
+    request: "Request",
+    start_token_idx: int,
+    end_token_idx: int,
+    start_mm_idx: int,
+    num_hash_lookahead_tokens: int,
+) -> tuple[tuple[Any, ...] | None, int]:
+    """Extra keys for one block, covering the drafter's lookahead tokens.
+
+    A block's hash only proves the drafter's KV at its last position once the
+    tokens that position reads ahead are part of it, which is what lets vLLM
+    reuse the trailing block instead of dropping it. Falls back to the plain
+    block keys when lookahead hashing is off or the installed vLLM lacks it.
+    """
+    if (
+        not num_hash_lookahead_tokens
+        or generate_lookahead_block_hash_extra_keys is None
+    ):
+        return _generate_extra_keys(
+            request, start_token_idx, end_token_idx, start_mm_idx
+        )
+    hash_end_token_idx = end_token_idx + num_hash_lookahead_tokens
+    extra_keys, mm_idx = generate_lookahead_block_hash_extra_keys(
+        request, start_token_idx, end_token_idx, hash_end_token_idx, start_mm_idx
+    )
+    return (
+        (extra_keys, *request.all_token_ids[end_token_idx:hash_end_token_idx]),
+        mm_idx,
+    )
+
+
 def _collect_layout_classes() -> list[type]:
     """KVCacheLayout subclasses (recursive) plus the standalone HMA layout.
     The explicit imports pin the class set so scheduler and worker compute
@@ -110,6 +148,16 @@ def _layout_source_digest() -> str:
 class RequestHasher:
     """Generate stable identifiers using caller-provided namespace metadata."""
 
+    # Process-wide: `vllm_config.num_hash_lookahead_tokens` is fixed once the
+    # engine is configured and every connector builds its hashers from that one
+    # config, so a class default keeps the construction sites unchanged.
+    num_hash_lookahead_tokens: int = 0
+
+    @classmethod
+    def configure(cls, num_hash_lookahead_tokens: int) -> None:
+        """Bind the engine's hash lookahead for every hasher built afterwards."""
+        cls.num_hash_lookahead_tokens = max(int(num_hash_lookahead_tokens), 0)
+
     def __init__(self, meta: str):
         self.meta_bytes = meta.encode("utf-8")
         self.seed = self("UCM_HASH_SEED")
@@ -142,9 +190,11 @@ class RequestHasher:
                 f"and no earlier than block_start={block_start}."
             )
         token_ids = request.all_token_ids
-        if end_token > len(token_ids):
+        lookahead = self.num_hash_lookahead_tokens
+        if end_token > len(token_ids) - lookahead:
             raise ValueError(
-                f"end_token={end_token} exceeds request length={len(token_ids)}."
+                f"end_token={end_token} exceeds request length={len(token_ids)} "
+                f"minus num_hash_lookahead_tokens={lookahead}."
             )
         _validate_request_hash_semantics(request)
 
@@ -153,8 +203,8 @@ class RequestHasher:
         block_hashes: dict[int, bytes] = {}
         for start in range(block_start, end_token, match_unit):
             end = start + match_unit
-            extra_keys, curr_mm_idx = _generate_extra_keys(
-                request, start, end, curr_mm_idx
+            extra_keys, curr_mm_idx = _generate_extra_keys_with_lookahead(
+                request, start, end, curr_mm_idx, lookahead
             )
             parent = self(
                 (
@@ -181,20 +231,25 @@ class RequestHasher:
         def hash_request(request: "Request") -> list[bytes]:
             _validate_request_hash_semantics(request)
             token_ids = request.all_token_ids
+            lookahead = self.num_hash_lookahead_tokens
+            # A block's hash needs the tokens its drafter KV reads ahead, so the
+            # last `lookahead` tokens cannot complete one.
+            num_tokens = len(token_ids) - lookahead
             parent = root
             curr_mm_idx = 0
             block_hashes: list[bytes] = []
 
             for start in range(0, len(token_ids), block_size):
                 end = start + block_size
-                if end > len(token_ids):
+                if end > num_tokens:
                     break
 
-                extra_keys, curr_mm_idx = _generate_extra_keys(
+                extra_keys, curr_mm_idx = _generate_extra_keys_with_lookahead(
                     request,
                     start,
                     end,
                     curr_mm_idx,
+                    lookahead,
                 )
                 parent = self(
                     (

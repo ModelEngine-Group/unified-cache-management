@@ -4106,6 +4106,13 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
 
         return inference_duration_monitor_enabled(extra_config)
 
+    @classmethod
+    def supports_lookahead_block_hashes(
+        cls, kv_transfer_config: "KVTransferConfig"
+    ) -> bool:
+        """UCM keys the trailing block by the drafter's lookahead tokens too."""
+        return True
+
     def __init__(
         self,
         vllm_config: "VllmConfig",
@@ -4116,6 +4123,11 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
             vllm_config=vllm_config,
             role=role,
             kv_cache_config=kv_cache_config,
+        )
+        # vLLM 0.34+ resolves the drafter's hash lookahead from this connector's
+        # capability, so bind it before any inner connector builds its hashers.
+        RequestHasher.configure(
+            getattr(vllm_config, "num_hash_lookahead_tokens", 0)
         )
         enable_ucm_patch = os.getenv("ENABLE_UCM_PATCH")
         vllm_cpu_affinity = os.getenv("VLLM_CPU_AFFINITY")

@@ -697,7 +697,12 @@ class KVCacheGroupManager:
         """Precompute each FA group's original tail at prefix_match_unit granularity."""
         partial_hashes: list[dict[int, bytes]] = [{} for _ in range(self.num_groups)]
         match_unit = self.prefix_match_unit
-        tail_end = max(0, len(request.all_token_ids) - 1) // match_unit * match_unit
+        lookahead = self.request_hasher.num_hash_lookahead_tokens
+        tail_end = (
+            max(0, len(request.all_token_ids) - 1 - lookahead)
+            // match_unit
+            * match_unit
+        )
         for group in self.full_attn_groups:
             full_hashes = group_block_ids[group.group_id]
             tail_start = len(full_hashes) * group.block_size
@@ -1022,8 +1027,11 @@ class KVCacheGroupManager:
         """Rebuild the block after the full hit, then probe it right to left."""
         base_hit = num_computed_tokens + base_external_tokens
         match_unit = self.prefix_match_unit
+        lookahead = self.request_hasher.num_hash_lookahead_tokens
         latest = min(
-            max(0, request.num_tokens - recompute_tokens) // match_unit * match_unit,
+            max(0, request.num_tokens - recompute_tokens - lookahead)
+            // match_unit
+            * match_unit,
             base_hit + self.lcm_block_size - match_unit,
         )
         if latest <= base_hit:
