@@ -160,7 +160,7 @@ def test_partial_multimodal_hash_used_by_target_lookup(offset, length):
         0,
         8,
         consumer_full,
-        lambda keys: 0 if keys[0] in available else -1,
+        lambda keys: [key in available for key in keys],
         recompute_tokens=1,
     )
 
@@ -186,7 +186,7 @@ def test_partial_multimodal_hash_changes_with_image():
         0,
         8,
         changed_full,
-        lambda keys: 0 if keys[0] in available else -1,
+        lambda keys: [key in available for key in keys],
         recompute_tokens=1,
     )
 
