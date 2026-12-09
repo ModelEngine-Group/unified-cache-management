@@ -90,7 +90,19 @@ def patch_mamba_block_aligned_split(mod):
                     num_new_tokens = last_cache_position - num_computed_tokens
             return num_new_tokens
 
-        if not mod._skips_eagle_block_drop(kv_transfer_config):
+        # Also suppress the backoff when this step carries no external load.
+        # kv_both runs cold prefills too, and there the backoff moves the last
+        # cacheable Mamba checkpoint one block back: state@tail_start is never
+        # materialized, every hybrid hit is pinned one page short, and the block
+        # a partial prefix hit probes lands one page before the producer's tail.
+        # Residual exposure: the trailing block's draft KV is reused without a
+        # lookahead-hash proof, which 0.30/0.32 cannot provide - the same
+        # exposure Ascend already accepts for a producer/standalone instance.
+        _suppress_eagle_backoff = (
+            mod._skips_eagle_block_drop(kv_transfer_config)
+            or num_external_computed_tokens == 0
+        )
+        if not _suppress_eagle_backoff:
             return mod._original_mamba_block_aligned_split(
                 self,
                 request,
