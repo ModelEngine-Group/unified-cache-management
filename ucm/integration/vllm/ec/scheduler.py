@@ -38,12 +38,13 @@ from vllm.distributed.ec_transfer.ec_connector.utils import (
 )
 
 from ucm.integration.vllm.ec.common import (
-    ECItemKey,
     ECLoadSpec,
     EncoderCacheLayoutError,
     UCMECConfig,
     UCMECConnectorMetadata,
     UCMECWorkerMetadata,
+    _configured_encoder_width,
+    _positive_int,
 )
 from ucm.integration.vllm.ec.store_adapter import UCMStoreV1Adapter
 from ucm.logger import init_logger
@@ -63,7 +64,7 @@ EncoderCacheQuery = Callable[["Request", int], int | None]
 
 @dataclass(slots=True)
 class _SharedItemEntry:
-    key: ECItemKey
+    spec: ECLoadSpec
     ref_count: int = 0
 
 
@@ -71,7 +72,7 @@ class _SharedItemEntry:
 class _RequestRecord:
     processed_feature_count: int = 0
     feature_identifiers: list[str] = field(default_factory=list)
-    item_keys: dict[str, ECItemKey] = field(default_factory=dict)
+    item_specs: dict[str, ECLoadSpec] = field(default_factory=dict)
     hit_identifiers: set[str] = field(default_factory=set)
     computed_identifiers: set[str] = field(default_factory=set)
     kv_prefix_covered_ids: set[str] = field(default_factory=set)
@@ -116,7 +117,7 @@ class EPDPolicy:
         self._pending_unavailable: set[str] = set()
         self._failed_reqs: set[str] = set()
 
-    def _has_encoder_input(self, feature: Any) -> bool:
+    def has_encoder_input(self, feature: Any) -> bool:
         has_fn = getattr(self._resolver, "has_encoder_input", None)
         if has_fn is not None:
             return bool(has_fn(feature))
@@ -138,7 +139,7 @@ class EPDPolicy:
         indices: list[int],
     ) -> bool:
         if not all(
-            self._has_encoder_input(request.mm_features[i]) for i in indices
+            self.has_encoder_input(request.mm_features[i]) for i in indices
         ):
             return False
         state.local_fallback_inputs[identifier] = tuple(indices)
@@ -173,7 +174,7 @@ class EPDPolicy:
         self,
         request: Request,
         num_computed_tokens: int,
-        item_keys: dict[str, ECItemKey],
+        item_specs: dict[str, ECLoadSpec],
         is_locally_cached: Callable[[int], bool],
     ) -> bool:
         self._active_req_id = None
@@ -210,13 +211,31 @@ class EPDPolicy:
             if identifier not in state.local_fallback_inputs:
                 continue
             if all(
-                self._has_encoder_input(request.mm_features[i])
-                for i in indices
+                self.has_encoder_input(request.mm_features[i]) for i in indices
             ):
                 state.local_fallback_inputs[identifier] = tuple(indices)
                 del needed_ids[identifier]
             else:
                 del state.local_fallback_inputs[identifier]
+
+        # Items whose width could not be resolved on PD (e.g. raw retry without
+        # ec_transfer_params under pruning) fall back to local encoding when
+        # raw encoder inputs are available.
+        for identifier, indices in list(needed_ids.items()):
+            if identifier in item_specs:
+                continue
+            if self._try_local_fallback(request, state, identifier, indices):
+                del needed_ids[identifier]
+                continue
+            logger.error_limit(
+                "Missing EC load spec for request %r "
+                "(stage=epd_width_missing, identifier=%s) "
+                "without local encoder input; marking unavailable.",
+                req_id,
+                identifier,
+            )
+            self._mark_unavailable(req_id, state)
+            return False
 
         if local_occurrences:
             logger.debug(
@@ -246,8 +265,8 @@ class EPDPolicy:
         if self._metrics is not None:
             self._metrics.inc("ec_epd_poll_rounds_total")
         try:
-            hits = self._store.lookup_items(
-                [item_keys[identifier] for identifier in ordered_ids]
+            hits = self._store.batched_has_items(
+                [item_specs[identifier] for identifier in ordered_ids]
             )
         except Exception as exc:
             if self._metrics is not None:
@@ -326,14 +345,14 @@ class EPDPolicy:
         state.next_lookup_at = now + self._poll_interval_s
         return False
 
-    def _probe_evicted_local(self, identifier: str, key: ECItemKey) -> bool:
+    def _probe_evicted_local(self, identifier: str, spec: ECLoadSpec) -> bool:
         if identifier not in self._active_local_ids:
             return False
         self._active_local_ids.discard(identifier)
         if self._metrics is not None:
             self._metrics.inc("ec_local_evict_relookups_total")
         try:
-            found = self._store.has_item(key)
+            found = self._store.has_item(spec)
         except Exception as exc:
             if self._metrics is not None:
                 self._metrics.inc("ec_lookup_errors_total")
@@ -355,7 +374,7 @@ class EPDPolicy:
         return found
 
     def requires_readmission(
-        self, req_id: str, identifier: str, key: ECItemKey
+        self, req_id: str, identifier: str, spec: ECLoadSpec
     ) -> bool:
         if not self._is_consumer or self._active_req_id != req_id:
             return False
@@ -363,14 +382,14 @@ class EPDPolicy:
             return False
         if identifier not in self._active_local_ids:
             return False
-        return not self._probe_evicted_local(identifier, key)
+        return not self._probe_evicted_local(identifier, spec)
 
-    def has_cache_item(self, identifier: str, key: ECItemKey) -> bool:
+    def has_cache_item(self, identifier: str, spec: ECLoadSpec) -> bool:
         if self._active_req_id is None:
             return False
         if identifier in self._active_verified_ids:
             return True
-        return self._probe_evicted_local(identifier, key)
+        return self._probe_evicted_local(identifier, spec)
 
     def is_local_fallback(self, req_id: str, identifier: str) -> bool:
         state = self._req_states.get(req_id)
@@ -421,11 +440,13 @@ class ECScheduler:
         metrics: ECMetricsRecorder | None = None,
     ) -> None:
         self._config = config
+        self._vllm_config = vllm_config
         self._store = store
         self._is_producer = is_producer
         self._is_consumer = is_consumer
         self._metrics = metrics
         self._encoder_cache_query: EncoderCacheQuery | None = None
+        self._fallback_model_width: int | None = None
 
         self._resolver: PlaceholderMetadataResolver | None = None
         self._epd: EPDPolicy | None = None
@@ -462,6 +483,83 @@ class ECScheduler:
             request.get_num_encoder_embeds(index)
         )
 
+    def _resolve_item_width(
+        self, request: Request, feature: Any
+    ) -> int | None:
+        """Resolve per-feature encoder output width across 4 priority levels.
+
+        1. Per-item EPD handle: ``request.ec_transfer_params[id]['encoder_output_width']``
+        2. Startup measured widths: ``ec_transfer_config.mm_encoder_output_widths[modality]``
+        3. Explicit config: ``config.configured_hidden_dims.get(modality, config.configured_hidden_dim)``
+        4. Non-pruning static model fallback: ``_configured_encoder_width(model_config)``
+        """
+        identifier = feature.identifier
+        modality = getattr(feature, "modality", "")
+
+        # Level 1: per-item EPD handle forwarded from producer (EPD consumer only).
+        if self._epd is not None and self._is_consumer:
+            ec_params = getattr(request, "ec_transfer_params", None)
+            if isinstance(ec_params, dict):
+                entry = ec_params.get(identifier)
+                if isinstance(entry, dict) and "encoder_output_width" in entry:
+                    try:
+                        return _positive_int(
+                            f"ec_transfer_params[{identifier!r}].encoder_output_width",
+                            entry["encoder_output_width"],
+                        )
+                    except ValueError as exc:
+                        raise EncoderCacheLayoutError(str(exc)) from exc
+
+        # Level 2: startup measured encoder output widths (producer / ec_both).
+        transfer = getattr(self._vllm_config, "ec_transfer_config", None)
+        measured = getattr(transfer, "mm_encoder_output_widths", None)
+        if measured is not None and not isinstance(measured, dict):
+            raise EncoderCacheLayoutError(
+                "mm_encoder_output_widths must be a mapping."
+            )
+        if measured and modality in measured:
+            try:
+                return _positive_int(
+                    f"mm_encoder_output_widths[{modality!r}]",
+                    measured[modality],
+                )
+            except ValueError as exc:
+                raise EncoderCacheLayoutError(str(exc)) from exc
+
+        # Level 3: explicit user config (per-modality or uniform).
+        configured = self._config.configured_hidden_dims.get(
+            modality, self._config.configured_hidden_dim
+        )
+        if configured is not None:
+            return configured
+
+        # Level 4: static inference fallback (only valid when pruning is off).
+        if self._config.pruning_spec is None:
+            if self._fallback_model_width is None:
+                try:
+                    self._fallback_model_width = _configured_encoder_width(
+                        self._vllm_config.model_config
+                    )
+                except ValueError as exc:
+                    raise EncoderCacheLayoutError(str(exc)) from exc
+            return self._fallback_model_width
+
+        # Pruning enabled and width unavailable: allow EPD local fallback if
+        # raw encoder inputs are attached; otherwise fail this request cleanly.
+        if (
+            self._epd is not None
+            and self._is_consumer
+            and self._epd.has_encoder_input(feature)
+        ):
+            return None
+
+        raise EncoderCacheLayoutError(
+            f"Unable to determine encoder output width for modality "
+            f"{modality!r} (identifier={identifier!r}) with multimodal "
+            "pruning enabled. Configure encoder_cache_hidden_dim or propagate "
+            "encoder_output_width via ec_transfer_params."
+        )
+
     def _register_request(self, request: Request) -> _RequestRecord:
         req_id = request.request_id
         record = self._req_records.get(req_id)
@@ -477,25 +575,32 @@ class ECScheduler:
             self._req_records.setdefault(req_id, record)
             return record
 
-        new_keys: dict[str, ECItemKey] = {}
+        new_specs: dict[str, ECLoadSpec] = {}
         new_feature_ids: list[str] = []
         for index in range(record.processed_feature_count, num_features):
             feature = request.mm_features[index]
             identifier = feature.identifier
             num_embeds = int(request.get_num_encoder_embeds(index))
+            width = self._resolve_item_width(request, feature)
+            new_feature_ids.append(identifier)
+
+            if width is None:
+                continue
 
             existing = (
-                record.item_keys.get(identifier) or new_keys.get(identifier)
+                record.item_specs.get(identifier) or new_specs.get(identifier)
             )
             seen_in_request = existing is not None
             if existing is None:
                 shared = self._active_items.get(identifier)
                 if shared is not None:
-                    existing = shared.key
+                    existing = shared.spec
 
             if existing is None:
-                existing = self._store.make_item_key(identifier, num_embeds)
-            elif existing.num_embeds != num_embeds:
+                existing = self._store.make_load_spec(
+                    identifier, num_embeds, width
+                )
+            elif existing.tensor_info.num_embeds != num_embeds:
                 scope = (
                     f"within request {req_id!r}"
                     if seen_in_request
@@ -503,26 +608,37 @@ class ECScheduler:
                 )
                 raise EncoderCacheLayoutError(
                     f"Identifier {identifier!r} has inconsistent row counts "
-                    f"{scope}: {existing.num_embeds} and {num_embeds}."
+                    f"{scope}: {existing.tensor_info.num_embeds} and "
+                    f"{num_embeds}."
+                )
+            elif existing.tensor_info.width != width:
+                scope = (
+                    f"within request {req_id!r}"
+                    if seen_in_request
+                    else "across active requests"
+                )
+                raise EncoderCacheLayoutError(
+                    f"Identifier {identifier!r} has inconsistent widths "
+                    f"{scope}: {existing.tensor_info.width} and {width}."
                 )
 
             if not seen_in_request:
-                new_keys[identifier] = existing
-            new_feature_ids.append(identifier)
+                new_specs[identifier] = existing
 
-        row_bytes = self._config.layout.width * int(
-            self._config.layout.dtype.itemsize
-        )
-        for identifier, key in new_keys.items():
+        for identifier, spec in new_specs.items():
             entry = self._active_items.get(identifier)
             if entry is None:
-                entry = _SharedItemEntry(key=key)
+                entry = _SharedItemEntry(spec=spec)
                 self._active_items[identifier] = entry
             entry.ref_count += 1
-            record.item_keys[identifier] = key
+            record.item_specs[identifier] = spec
             if self._metrics is not None:
-                self._metrics.observe("ec_item_bytes", key.num_embeds * row_bytes)
-                self._metrics.observe("ec_item_chunks", len(key.chunk_ids))
+                self._metrics.observe(
+                    "ec_item_bytes", spec.tensor_info.payload_bytes
+                )
+                self._metrics.observe(
+                    "ec_item_chunks", spec.tensor_info.num_chunks
+                )
 
         record.feature_identifiers.extend(new_feature_ids)
         record.processed_feature_count = num_features
@@ -639,7 +755,7 @@ class ECScheduler:
         ready = self._epd.ensure_available(
             request,
             num_computed_tokens,
-            record.item_keys,
+            record.item_specs,
             lambda idx: self._is_locally_cached(request, idx),
         )
         if ready:
@@ -656,7 +772,7 @@ class ECScheduler:
         if entry is None:
             return False
         return self._epd.requires_readmission(
-            request.request_id, identifier, entry.key
+            request.request_id, identifier, entry.spec
         )
 
     def has_cache_item(self, identifier: str) -> bool:
@@ -666,10 +782,10 @@ class ECScheduler:
         if entry is None:
             return False
         if self._epd is not None:
-            hit = self._epd.has_cache_item(identifier, entry.key)
+            hit = self._epd.has_cache_item(identifier, entry.spec)
         else:
             try:
-                hit = self._store.has_item(entry.key)
+                hit = self._store.has_item(entry.spec)
             except Exception:
                 if self._metrics is not None:
                     self._metrics.inc("ec_lookup_errors_total")
@@ -704,10 +820,7 @@ class ECScheduler:
         entry = self._active_items.get(identifier)
         if entry is None:
             return
-        self._pending_loads[identifier] = ECLoadSpec(
-            num_embeds=entry.key.num_embeds,
-            chunk_ids=entry.key.chunk_ids,
-        )
+        self._pending_loads[identifier] = entry.spec
 
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput
@@ -717,8 +830,9 @@ class ECScheduler:
             if num_tokens > 0 and (
                 record := self._req_records.get(req_id)
             ) is not None:
-                needed_identifiers.update(record.item_keys)
+                needed_identifiers.update(record.item_specs)
 
+        freed_identifiers = set(scheduler_output.free_encoder_mm_hashes)
         scheduled_encoder_inputs = (
             getattr(scheduler_output, "scheduled_encoder_inputs", None) or {}
         )
@@ -732,7 +846,6 @@ class ECScheduler:
                         record.feature_identifiers[idx]
                     )
 
-        freed_identifiers = set(scheduler_output.free_encoder_mm_hashes)
         loads = {
             identifier: spec
             for identifier, spec in self._pending_loads.items()
@@ -782,6 +895,9 @@ class ECScheduler:
     def request_finished(
         self, request: Request
     ) -> tuple[bool, dict[str, Any] | None]:
+        req_id = request.request_id
+        record = self._req_records.pop(req_id, None)
+
         transfer_params: dict[str, Any] | None = None
         if self._config.enable_epd_disaggregate and self._is_producer:
             assert self._resolver is not None
@@ -789,18 +905,36 @@ class ECScheduler:
                 collect_ec_item_metadata(request.mm_features, self._resolver)
                 or None
             )
+            if transfer_params:
+                for identifier, entry in transfer_params.items():
+                    spec = (
+                        record.item_specs.get(identifier)
+                        if record is not None
+                        else None
+                    )
+                    if spec is not None:
+                        entry["encoder_output_width"] = spec.tensor_info.width
+                        continue
+                    indices = entry.get("item_indices") or ()
+                    if indices and 0 <= indices[0] < len(request.mm_features):
+                        try:
+                            width = self._resolve_item_width(
+                                request, request.mm_features[indices[0]]
+                            )
+                        except (EncoderCacheLayoutError, AttributeError):
+                            width = None
+                        if width is not None:
+                            entry["encoder_output_width"] = width
 
-        req_id = request.request_id
         self._pending_unavailable.discard(req_id)
         self._failed_reqs.discard(req_id)
         if self._epd is not None:
             self._epd.on_request_finished(req_id)
-        record = self._req_records.pop(req_id, None)
         if record is None:
             return False, transfer_params
 
-        if self._is_consumer and record.item_keys:
-            total_items = len(record.item_keys)
+        if self._is_consumer and record.item_specs:
+            total_items = len(record.item_specs)
             kv_prefix_hits = len(record.kv_prefix_covered_ids)
             ucm_hits = len(record.hit_identifiers)
             computed_val = len(record.computed_identifiers)
@@ -840,7 +974,7 @@ class ECScheduler:
                     computed_val,
                 )
 
-        for identifier in record.item_keys:
+        for identifier in record.item_specs:
             entry = self._active_items.get(identifier)
             if entry is None:
                 continue

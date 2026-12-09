@@ -44,12 +44,12 @@ vllm serve /models/Qwen3.8-27B-w8a8/ \
 | `--no-disable-hybrid-kv-cache-manager` / `--enable-prefix-caching` | hybrid 模型（线性注意力 + 全注意力）的 KV cache manager 与前缀缓存配置 |
 | `--quantization ascend` | w8a8 量化模型在 vllm-ascend 上使用 `ascend` |
 
-启动成功的标志日志（`Initialized UCM EC connector` 在 SCHEDULER 与 WORKER 各出现一条）：
+启动成功的标志日志（`Initialized UCMECConnector` 在 SCHEDULER 与 WORKER 各出现一条）：
 
 ```text
-Initialized UCM EC connector: role=SCHEDULER, producer=True, consumer=True, width=..., dtype=..., rows_per_chunk=..., ...
-Initialized UCM EC connector: role=WORKER, producer=True, consumer=True, ...
-Creating UCM EC store UcmPipelineStore: unique_id=..., device_id=..., chunk_bytes=..., ...
+Initialized UCMECConnector: role=SCHEDULER, producer=True, consumer=True, epd=False, dtype=..., chunk_bytes=524288, ...
+Initialized UCMECConnector: role=WORKER, producer=True, consumer=True, ...
+Creating UCM EC store UcmPipelineStore: unique_id=..., device_id=..., chunk_bytes=524288, ...
 ```
 
 ## 配置 UCM YAML
@@ -67,18 +67,42 @@ ucm_ec_connector:
     posix_data_trans_concurrency: 128
     cache_buffer_capacity_gb: 32
   encoder_cache_config:
-    chunk_size: 128              # 每个 chunk 的行数，需为正整数
+    chunk_bytes_kb: 512                   # 固定字节块大小（KiB），默认 512，建议 4 KiB 倍数
 ```
 
 | 字段 | 必填 | 说明 |
 | --- | --- | --- |
-| `ucm_connector_name` | 是 | 生产者模式当前要求 `UcmPipelineStore` |
+| `ucm_connector_name` | 是 | UCM 存储连接器名称，常用 `UcmPipelineStore` |
 | `store_pipeline` | 否 | 常用 `Cache\|Posix`：共享内存热层 + 磁盘冷层 |
 | `storage_backends` | 否 | 冷层目录，冒号分隔可配置多个 |
 | `cache_buffer_capacity_gb` | 否 | 热层容量，缺省值随 Cache 实现变化；建议显式配置，启动时校验共享内存容量 |
-| `chunk_size` | 是 | 每个 chunk 的行数。过小会放大块数量与查找次数，过大会增加尾部填充浪费；示例取 128 |
+| `chunk_bytes_kb` | 否 | 每个 chunk 的固定字节大小（单位 KiB，正整数，默认 `512`）。建议取 4 KiB（4096 字节）的整数倍以对齐 Posix `O_DIRECT`；过小会放大块数与查找开销，过大会增加尾块落盘填充 |
 
-宽度（`encoder_cache_hidden_dim`）、命名空间（`cache_namespace`）、本机 Cache 域标识（`store_unique_id`）均为可选，缺省自动推导；完整字段说明见[设计文档](../design-docs/ucm-ec-connector.md)。
+#### 可选配置：`cache_namespace` 与 `encoder_cache_hidden_dim`
+
+这两个字段默认均无需配置，仅在特定部署场景下按需显式指定：
+
+- **`cache_namespace`（字符串，可选）**：覆盖默认的模型身份 hash 源（默认由模型路径/名称、`revision`、`code_revision`、`tokenizer_revision`、`_commit_hash`、`architectures` 以及 `multimodal_config` 共同决定）。典型场景：
+  1. **不同模型路径共享同一份缓存**：例如 E 节点挂载在 `/mnt/a/qwen3-vl`、PD 节点挂载在 `/mnt/b/qwen3-vl`，权重完全一致，两端配置相同的 `cache_namespace: "qwen3-vl-prod"` 即可命中同一份缓存；
+  2. **共享后端下做环境隔离**：多套实验或灰度实例复用同一 `storage_backends` 时，配不同的 `cache_namespace` 强制隔离缓存。
+  > 说明：即使显式配置了 `cache_namespace`，`deepstack_visual_indexes`、视频剪枝参数（`method`/`rate`）以及 `width`/`dtype`/`chunk_bytes` 仍会参与 chunk key 哈希，不会误读不兼容格式的数据。
+
+- **`encoder_cache_hidden_dim`（正整数或按模态字典，可选）**：为 Scheduler 提供编码器输出列宽 `D` 的兜底配置，支持两种格式：
+  ```yaml
+  encoder_cache_config:
+    chunk_bytes_kb: 512
+    # 方式 1：所有模态同宽时，配置单个正整数
+    encoder_cache_hidden_dim: 3588
+    # 方式 2：不同模态输出宽度不同时，按模态名称映射
+    # encoder_cache_hidden_dim:
+    #   image: 3584
+    #   video: 3589
+  ```
+  - **常规场景零配置**：单机 `ec_both` 模式下 vLLM 启动时会自动实测 `mm_encoder_output_widths`；EPD 分离模式下 E 节点会自动把实测宽度通过 `ec_transfer_params` 透传给 PD；未开启视频剪枝的独立 `ec_consumer` 也会自动从 `model_config` 推导宽度。
+  - **何时需要手配**：仅当部署**独立的 `ec_consumer`**（不经过 E 节点 EPD 宽度透传、自身也不作为 Producer 执行启动实测），**且**开启了多模态视频剪枝（如 EVS / VidCom2）或使用了特殊输出宽度的模型时，才需要手动配置。
+  - **如何获取准确值**：**不要只查模型 `config.json`**——视频剪枝附加的位置通道（如 Qwen2.5-VL `+4`、Qwen3-VL `+5`）是模型前向时动态拼接的，`config.json` 中没有记录。最可靠的获取方式是启动一次 Producer（开启 `UCM_LOG_LEVEL=debug`），直接取日志 `EC dump item ...: shape=[N, D]` 中的 `D`（或 vLLM 实测的 `mm_encoder_output_widths`）填入。
+
+完整内部设计与字段说明见[设计文档](../design-docs/ucm-ec-connector.md)。
 
 ## 测试效果
 
@@ -185,7 +209,7 @@ ucm_ec_connector:
     cache_buffer_capacity_gb: 32
     posix_io_engine: psync
   encoder_cache_config:
-    chunk_size: 128
+    chunk_bytes_kb: 512
     enable_epd_disaggregate: true
     epd_timeout_ms: 30000
 ```
@@ -195,7 +219,7 @@ ucm_ec_connector:
 | `enable_epd_disaggregate: true` | 开启 EPD，两端一致；配置值为布尔类型 |
 | `epd_timeout_ms` | 正整数；PD 从首次 Store miss 开始计算可见性等待期限 |
 | `storage_backends` | E/PD 交接 EC 的共享目录 |
-| `chunk_size` | 每个 chunk 的 embedding 行数，两端一致 |
+| `chunk_bytes_kb` | 每个 chunk 的固定字节大小（KiB），两端一致（默认 `512`） |
 
 示例使用 `max_model_len=1024`、每请求一张图片及 `max_pixels=262144` 作为基础验证预算。实际业务按输入规模和并发调整。
 

@@ -38,11 +38,9 @@ from ucm.utils import Config
 
 
 def cpu_chunk(address, layout):
-    """View raw CPU memory without retaining the original Tensor owner."""
+    """View raw CPU chunk bytes without retaining the original Tensor owner."""
     buffer = (ctypes.c_ubyte * layout.chunk_bytes).from_address(int(address))
-    return torch.frombuffer(buffer, dtype=layout.dtype).reshape(
-        layout.rows_per_chunk, layout.width
-    )
+    return torch.frombuffer(buffer, dtype=torch.uint8)
 
 
 class ECConfigTest(unittest.TestCase):
@@ -50,7 +48,7 @@ class ECConfigTest(unittest.TestCase):
         self.config = {
             "ucm_connector_name": "CustomRegisteredStore",
             "ucm_connector_config": {"storage_backends": "/first:/second"},
-            "encoder_cache_config": {"chunk_size": 3},
+            "encoder_cache_config": {"chunk_bytes_kb": 32},
         }
         self.vllm_config = SimpleNamespace(
             model_config=SimpleNamespace(
@@ -77,7 +75,7 @@ class ECConfigTest(unittest.TestCase):
             self.config["encoder_cache_config"] if config is None else config,
         )
 
-    def create_store(self, role=ec.ECConnectorRole.SCHEDULER):
+    def create_store(self, role=ec.ECConnectorRole.SCHEDULER, layout=None):
         with (
             patch.object(ec_store.UcmConnectorFactoryV1, "create_connector") as factory,
             patch.object(
@@ -95,7 +93,7 @@ class ECConfigTest(unittest.TestCase):
             result = ec.create_ucm_ec_store(
                 vllm_config=self.vllm_config,
                 role=role,
-                layout=self.layout(),
+                layout=self.layout() if layout is None else layout,
                 ec_config=self.config,
                 device_id=-1 if role == ec.ECConnectorRole.SCHEDULER else 0,
             )
@@ -140,26 +138,59 @@ class ECConfigTest(unittest.TestCase):
             )
             self.assertEqual(Config(transfer).get_config(), inline)
 
-    def test_chunk_size_preserves_rows_across_widths_and_dtypes(self):
-        for width, dtype, size in ((4096, torch.bfloat16, 2), (5120, torch.float32, 4)):
-            with self.subTest(width=width, dtype=dtype):
+    def test_chunk_bytes_kb_default_and_explicit_independent_of_width_and_dtype(self):
+        self.vllm_config.model_config.get_inputs_embeds_size = Mock(
+            side_effect=AssertionError("not needed for fixed-byte layout")
+        )
+        default_layout = self.layout({})
+        self.assertEqual(
+            default_layout.chunk_bytes, ec.DEFAULT_CHUNK_BYTES_KB * 1024
+        )
+        self.assertEqual(default_layout.dtype, torch.bfloat16)
+
+        for dtype in (torch.bfloat16, torch.float32):
+            with self.subTest(dtype=dtype):
                 self.vllm_config.model_config.dtype = dtype
-                self.vllm_config.model_config.get_inputs_embeds_size = lambda: width
-                layout = self.layout()
-                self.assertEqual(layout.rows_per_chunk, 3)
-                self.assertEqual(layout.chunk_bytes, 3 * width * size)
+                with patch.object(ec_common.logger, "warning") as warn:
+                    layout = self.layout({"chunk_bytes_kb": 64})
+                self.assertEqual(layout.chunk_bytes, 64 * 1024)
+                self.assertEqual(layout.dtype, dtype)
+                warn.assert_not_called()
 
-    def test_invalid_chunk_rows_are_rejected(self):
-        for rows in (0, -1, 1.5, "128", True, None):
-            with self.subTest(rows=rows), self.assertRaises(ec.EncoderCacheLayoutError):
-                self.layout({"chunk_size": rows})
+        with patch.object(ec_common.logger, "warning") as warn:
+            unaligned = self.layout({"chunk_bytes_kb": 6})
+        self.assertEqual(unaligned.chunk_bytes, 6 * 1024)
+        warn.assert_called_once()
+        self.vllm_config.model_config.get_inputs_embeds_size.assert_not_called()
 
-    def test_explicit_ec_width_does_not_require_generic_input_width(self):
+    def test_invalid_chunk_bytes_kb_are_rejected(self):
+        for kb in (0, -1, 1.5, "512", True, None):
+            with self.subTest(kb=kb), self.assertRaises(ec.EncoderCacheLayoutError):
+                self.layout({"chunk_bytes_kb": kb})
+
+    def test_explicit_ec_width_supports_int_and_per_modality_dict(self):
         model = self.vllm_config.model_config
         model.get_inputs_embeds_size = Mock(side_effect=AssertionError("not needed"))
-        layout = self.layout({"chunk_size": 128, "encoder_cache_hidden_dim": 4096})
-        self.assertEqual(layout.width, 4096)
-        self.assertEqual(layout.chunk_bytes, 128 * 4096 * 2)
+        uniform = self.hash_connector(
+            encoder_config={
+                "chunk_bytes_kb": 512,
+                "encoder_cache_hidden_dim": 4096,
+            }
+        )
+        self.assertEqual(uniform.config.configured_hidden_dim, 4096)
+        self.assertEqual(uniform.config.configured_hidden_dims, {})
+        self.assertEqual(uniform.layout.chunk_bytes, 512 * 1024)
+
+        per_mod = self.hash_connector(
+            encoder_config={
+                "chunk_bytes_kb": 512,
+                "encoder_cache_hidden_dim": {"image": 3584, "video": 3589},
+            }
+        )
+        self.assertIsNone(per_mod.config.configured_hidden_dim)
+        self.assertEqual(
+            per_mod.config.configured_hidden_dims, {"image": 3584, "video": 3589}
+        )
         model.get_inputs_embeds_size.assert_not_called()
 
     def test_deepstack_width_uses_structure_independently_of_model_name(self):
@@ -174,7 +205,7 @@ class ECConfigTest(unittest.TestCase):
         for name in ("org/renamed-model", "/local/checkpoint"):
             with self.subTest(name=name):
                 model.model = name
-                self.assertEqual(self.layout().width, 4096)
+                self.assertEqual(ec_common._configured_encoder_width(model), 4096)
 
     def test_empty_deepstack_falls_back_to_inputs_embeds_width(self):
         self.vllm_config.model_config.hf_config = SimpleNamespace(
@@ -183,7 +214,10 @@ class ECConfigTest(unittest.TestCase):
                 deepstack_visual_indexes=[],
             ),
         )
-        self.assertEqual(self.layout().width, 5120)
+        self.assertEqual(
+            ec_common._configured_encoder_width(self.vllm_config.model_config),
+            5120,
+        )
 
     def test_missing_or_none_deepstack_falls_back_to_inputs_embeds_width(self):
         for vision_config in (
@@ -194,35 +228,67 @@ class ECConfigTest(unittest.TestCase):
                 self.vllm_config.model_config.hf_config = SimpleNamespace(
                     vision_config=vision_config,
                 )
-                self.assertEqual(self.layout().width, 5120)
+                self.assertEqual(
+                    ec_common._configured_encoder_width(
+                        self.vllm_config.model_config
+                    ),
+                    5120,
+                )
 
     def test_missing_output_width_uses_vllm_input_width(self):
         self.vllm_config.model_config.hf_config = SimpleNamespace(
             vision_config=SimpleNamespace(deepstack_visual_indexes=[1, 3]),
         )
-        self.assertEqual(self.layout().width, 5120)
+        self.assertEqual(
+            ec_common._configured_encoder_width(self.vllm_config.model_config),
+            5120,
+        )
 
-    def test_nonpositive_explicit_width_is_rejected(self):
-        for width in (0, -1):
+    def test_invalid_explicit_width_is_rejected(self):
+        for width in (
+            0,
+            -1,
+            True,
+            1.5,
+            "4096",
+            {},
+            {"": 4096},
+            {"image": 0},
+            {"image": True},
+            {"image": 1.5},
+        ):
             with (
                 self.subTest(width=width),
                 self.assertRaises(ec.EncoderCacheLayoutError),
             ):
-                self.layout({"chunk_size": 128, "encoder_cache_hidden_dim": width})
+                self.hash_connector(
+                    encoder_config={
+                        "chunk_bytes_kb": 512,
+                        "encoder_cache_hidden_dim": width,
+                    }
+                )
 
-    def test_measured_output_width_controls_layout_and_chunk_keys(self):
-        original = self.hash_connector()
-        self.vllm_config.ec_transfer_config.mm_encoder_output_widths = {"image": 8192}
-        with self.assertRaisesRegex(ec.EncoderCacheLayoutError, "disagrees"):
-            self.hash_connector()
-        measured = self.hash_connector(
-            encoder_config={"encoder_cache_hidden_dim": 8192}
+    def test_measured_output_widths_drive_scheduler_keys_with_fixed_byte_store(self):
+        base = self.hash_connector()
+        req = FakeRequest("req-img", ("image", 7))
+        self.assertTrue(base.ensure_cache_available(req, 0))
+        base_entry = base._scheduler._active_items["image"]
+        self.assertEqual(base_entry.spec.tensor_info.width, 5120)
+
+        measured_cfg = copy.deepcopy(self.vllm_config)
+        measured_cfg.ec_transfer_config.mm_encoder_output_widths = {
+            "image": 8192,
+            "video": 3589,
+        }
+        measured = self.hash_connector(config=measured_cfg)
+        self.assertEqual(measured.layout.chunk_bytes, base.layout.chunk_bytes)
+        req_measured = FakeRequest("req-measured", ("image", 7))
+        self.assertTrue(measured.ensure_cache_available(req_measured, 0))
+        measured_entry = measured._scheduler._active_items["image"]
+        self.assertEqual(measured_entry.spec.tensor_info.width, 8192)
+        self.assertNotEqual(
+            base_entry.spec.chunk_ids, measured_entry.spec.chunk_ids
         )
-        self.assertEqual(measured.layout.width, 8192)
-        self.assertEqual(measured.layout.chunk_bytes, 3 * 8192 * 2)
-        self.assertNotEqual(self.chunk_keys(original), self.chunk_keys(measured))
-        with self.assertRaisesRegex(ec.EncoderCacheLayoutError, "disagrees"):
-            self.layout({"chunk_size": 3, "encoder_cache_hidden_dim": 5120})
 
     def test_disabled_epd_keeps_ordinary_configuration(self):
         implicit = self.hash_connector()
@@ -261,18 +327,47 @@ class ECConfigTest(unittest.TestCase):
             self.assertEqual(connector.config.enable_epd_disaggregate, enabled)
             self.assertEqual(connector.config.epd_timeout_ms, 50)
 
-    def test_pruning_is_rejected_without_an_enable_switch(self):
-        self.vllm_config.model_config.multimodal_config = SimpleNamespace(
-            is_multimodal_pruning_enabled=lambda: True,
-        )
-        self.vllm_config.ec_transfer_config.is_ec_producer = False
-        self.vllm_config.ec_transfer_config.is_ec_consumer = True
-        with (
-            patch.object(ec_store, "create_ucm_ec_store") as create_store,
-            self.assertRaises(ec.EncoderCacheLayoutError),
-        ):
-            ec.UCMECConnector(self.vllm_config, ec.ECConnectorRole.SCHEDULER)
-        create_store.assert_not_called()
+    def test_pruning_is_allowed_and_salts_hash_meta_without_changing_non_pruning_seed(
+        self,
+    ):
+        base_meta = json.loads(ec.build_ec_hash_meta(self.vllm_config, {}))
+        self.assertEqual(base_meta[0], "ucm:ec:v2")
+        self.assertEqual(len(base_meta), 3)
+
+        variants = [
+            None,
+            ("evs", 0.5),
+            ("evs", 0.7),
+            ("vidcom2", 0.5),
+        ]
+        for namespace in ({}, {"cache_namespace": "shared"}):
+            key_sets = []
+            for spec in variants:
+                cfg = copy.deepcopy(self.vllm_config)
+                if spec is not None:
+                    method, rate = spec
+                    cfg.model_config.multimodal_config = SimpleNamespace(
+                        compute_hash=lambda: "mm-same",
+                        is_multimodal_pruning_enabled=lambda: True,
+                        get_video_pruning_spec=lambda m=method, r=rate: (m, r),
+                    )
+                else:
+                    cfg.model_config.multimodal_config = SimpleNamespace(
+                        compute_hash=lambda: "mm-same",
+                        is_multimodal_pruning_enabled=lambda: False,
+                        get_video_pruning_spec=lambda: None,
+                    )
+                meta = json.loads(ec.build_ec_hash_meta(cfg, namespace))
+                self.assertEqual(meta[0], "ucm:ec:v2")
+                if spec is None:
+                    self.assertEqual(len(meta), 3)
+                else:
+                    self.assertEqual(len(meta), 4)
+                    self.assertEqual(meta[3], [spec[0], spec[1]])
+                connector = self.hash_connector(config=cfg, encoder_config=namespace)
+                self.assertEqual(connector.config.pruning_spec, spec)
+                key_sets.append(self.chunk_keys(connector, width=3589))
+            self.assertEqual(len(set(key_sets)), len(variants))
 
     def test_epd_keeps_existing_role_and_pipeline_acceptance(self):
         self.config["ucm_connector_name"] = "UcmPipelineStore"
@@ -357,71 +452,35 @@ class ECConfigTest(unittest.TestCase):
         ):
             return ec.UCMECConnector(config, role)
 
-    def chunk_keys(self, connector, identifier="image", num_embeds=7):
-        return connector._store.make_item_key(identifier, num_embeds).chunk_ids
-
-    def test_producer_requires_queued_event_waits_before_opening_store(self):
-        for name, pipeline, supported in (
-            ("UcmPipelineStore", "Cache|Posix", True),
-            ("UcmPipelineStore", "Cache|Compress|Posix", True),
-            ("UcmPipelineStore", "Mooncake|Posix", True),
-            ("UcmPipelineStore", "YuanRong|Posix", True),
-            ("UcmPipelineStore", "Dram", False),
-            ("UcmPipelineStore", "Delegator", False),
-            ("UcmPipelineStore", "Posix", False),
-            ("UcmPipelineStore", "Fake", False),
-            ("UcmPipelineStore", "Custom", False),
-            ("CustomRegisteredStore", "Cache|Posix", False),
-        ):
-            for producer in (True, False):
-                with self.subTest(store=name, pipeline=pipeline, producer=producer):
-                    self.config["ucm_connector_name"] = name
-                    self.config["ucm_connector_config"]["store_pipeline"] = pipeline
-                    transfer = self.vllm_config.ec_transfer_config
-                    transfer.is_ec_producer = producer
-                    transfer.is_ec_consumer = True
-                    with (
-                        patch.object(
-                            Config, "load_ec_config", return_value=self.config
-                        ),
-                        patch.object(
-                            ec_store, "create_ucm_ec_store"
-                        ) as create_store,
-                    ):
-                        if producer and not supported:
-                            with self.assertRaisesRegex(
-                                ValueError, "prerequisite event"
-                            ):
-                                ec.UCMECConnector(
-                                    self.vllm_config, ec.ECConnectorRole.SCHEDULER
-                                )
-                            create_store.assert_not_called()
-                        else:
-                            ec.UCMECConnector(
-                                self.vllm_config, ec.ECConnectorRole.SCHEDULER
-                            )
-                            create_store.assert_called_once()
+    def chunk_keys(self, connector, identifier="image", num_embeds=7, width=5120):
+        return connector._store.make_load_spec(
+            identifier, num_embeds, width
+        ).chunk_ids
 
     def test_chunk_keys_isolate_layout_even_with_explicit_namespace(self):
         for namespace in ({}, {"cache_namespace": "shared"}):
             base = self.hash_connector(encoder_config=namespace)
-            for change in ("width", "dtype", "rows"):
+            for change in ("width", "dtype", "chunk_bytes"):
                 with self.subTest(namespace=namespace, change=change):
                     config = copy.deepcopy(self.vllm_config)
                     overrides = dict(namespace)
+                    other_width = 5120
                     if change == "width":
-                        overrides["encoder_cache_hidden_dim"] = 4096
+                        other_width = 4096
                     elif change == "dtype":
                         # Same element size, different interpretation.
                         config.model_config.dtype = torch.float16
                     else:
-                        overrides["chunk_size"] = 4
+                        overrides["chunk_bytes_kb"] = 64
                     other = self.hash_connector(config, overrides)
                     self.assertEqual(
                         base._store._hasher.meta_bytes,
                         other._store._hasher.meta_bytes,
                     )
-                    self.assertNotEqual(self.chunk_keys(base), self.chunk_keys(other))
+                    self.assertNotEqual(
+                        self.chunk_keys(base, width=5120),
+                        self.chunk_keys(other, width=other_width),
+                    )
 
     def test_chunk_keys_ignore_kv_deployment_metadata(self):
         base = self.chunk_keys(self.hash_connector())
@@ -448,7 +507,6 @@ class ECConfigTest(unittest.TestCase):
     def test_chunk_keys_isolate_deepstack_layers_including_equal_width(self):
         for namespace in ({}, {"cache_namespace": "shared"}):
             keys = []
-            widths = []
             for indexes in ([], [8, 16], [7, 15], [16, 8]):
                 config = copy.deepcopy(self.vllm_config)
                 config.model_config.hf_config = SimpleNamespace(
@@ -456,15 +514,8 @@ class ECConfigTest(unittest.TestCase):
                         out_hidden_size=1024, deepstack_visual_indexes=indexes
                     )
                 )
-                if not indexes:
-                    # Bare out_hidden_size no longer widens the layout; pin the
-                    # fallback width so all four variants stay width-equal and
-                    # only the deepstack salt separates their keys.
-                    config.model_config.get_inputs_embeds_size = lambda: 1024
                 connector = self.hash_connector(config, namespace)
-                keys.append(self.chunk_keys(connector))
-                widths.append(connector.layout.width)
-            self.assertEqual(widths, [1024, 3072, 3072, 3072])
+                keys.append(self.chunk_keys(connector, width=3072))
             self.assertEqual(len(set(keys)), 4)
 
     def test_chunk_keys_preserve_identity_rows_and_index_isolation(self):
@@ -511,6 +562,7 @@ class ECConfigTest(unittest.TestCase):
         scheduler = self.hash_connector(role=ec.ECConnectorRole.SCHEDULER)
         scheduler.ensure_cache_available(FakeRequest("request", ("image", 7)), 0)
         entry = scheduler._scheduler._active_items["image"]
+        self.assertEqual(entry.spec.tensor_info.width, 5120)
         worker = self.hash_connector(role=ec.ECConnectorRole.WORKER)
         worker._store._transfer_device.get_event_handle.return_value = 11
         stored = {}
@@ -521,11 +573,13 @@ class ECConfigTest(unittest.TestCase):
             return Mock()
 
         worker._store._store.dump_data.side_effect = dump
-        tensor = torch.ones((7, worker.layout.width), dtype=worker.layout.dtype)
+        tensor = torch.arange(7 * 5120, dtype=torch.float32).reshape(7, 5120).to(
+            worker.layout.dtype
+        )
         worker.save_caches({"image": tensor}, "image")
         worker.get_finished(set())
         ids, _, _ = worker._store._store.dump_data.call_args.args
-        self.assertEqual(ids, list(entry.key.chunk_ids))
+        self.assertEqual(ids, list(entry.spec.chunk_ids))
 
         def load(block_ids, shard_indices, destinations, prerequisite_handle=0):
             self.assertEqual(prerequisite_handle, 11)
@@ -536,13 +590,12 @@ class ECConfigTest(unittest.TestCase):
 
         worker._store._store.load_data.side_effect = load
         worker.bind_connector_metadata(
-            ec.UCMECConnectorMetadata(
-                loads={"image": ec.ECLoadSpec(7, entry.key.chunk_ids)}
-            )
+            ec.UCMECConnectorMetadata(loads={"image": entry.spec})
         )
         cache = {}
         worker.start_load_caches(cache)
         torch.testing.assert_close(cache["image"], tensor)
+        self.assertEqual(cache["image"].untyped_storage().nbytes(), 7 * 5120 * 2)
 
     def test_store_overrides_do_not_mutate_yaml_and_split_backends(self):
         self.config["ucm_connector_config"].update(
@@ -555,7 +608,7 @@ class ECConfigTest(unittest.TestCase):
         self.assertEqual(config["storage_backends"], ["/first", "/second"])
         self.assertTrue(config["share_buffer_enable"])
         self.assertEqual(config["local_rank_size"], 4)
-        self.assertEqual(config["tensor_size_list"], [3 * 5120 * 2])
+        self.assertEqual(config["tensor_size_list"], [32768])
         self.assertEqual(config["shard_size"], 32768)
         self.assertEqual(config["block_size"], 32768)
         self.assertNotIn("gpu_kv_buffer_addrs", config)
@@ -605,14 +658,15 @@ class ECConfigTest(unittest.TestCase):
 
     def test_yuanrong_posix_gc_uses_persisted_object_size(self):
         self.config["ucm_connector_config"]["store_pipeline"] = "YuanRong|Posix"
-        config = self.create_store(ec.ECConnectorRole.SCHEDULER)
-        self.assertEqual(config["block_size"], 3 * 5120 * 2)
+        with patch.object(ec_common.logger, "warning"):
+            unaligned_layout = self.layout({"chunk_bytes_kb": 30})
+        config = self.create_store(
+            ec.ECConnectorRole.SCHEDULER, layout=unaligned_layout
+        )
+        self.assertEqual(config["block_size"], 30 * 1024)
 
-    def test_store_namespace_handshake_default_and_override(self):
-        def build_store(role, explicit_id=None):
-            ec_config = copy.deepcopy(self.config)
-            if explicit_id is not None:
-                ec_config["encoder_cache_config"]["store_unique_id"] = explicit_id
+    def test_store_namespace_handshake_generates_isolated_unique_id(self):
+        def build_store(role):
             with (
                 patch.object(
                     ec_store.UcmConnectorFactoryV1, "create_connector"
@@ -637,7 +691,7 @@ class ECConfigTest(unittest.TestCase):
                     vllm_config=self.vllm_config,
                     role=role,
                     layout=self.layout(),
-                    ec_config=ec_config,
+                    ec_config=self.config,
                     device_id=-1 if role == ec.ECConnectorRole.SCHEDULER else 0,
                 )
                 self.assertIs(config, factory.return_value)
@@ -656,13 +710,6 @@ class ECConfigTest(unittest.TestCase):
                     worker_uid.assert_called_once_with(prefix="ucm_ec")
                     scheduler_uid.assert_not_called()
 
-        for role in ec.ECConnectorRole:
-            with self.subTest(role=role, unique_id="explicit"):
-                config, scheduler_uid, worker_uid = build_store(role, "explicit")
-                self.assertEqual(config["unique_id"], "explicit")
-                worker_uid.assert_not_called()
-                scheduler_uid.assert_not_called()
-
 
 class FakeRequest:
     def __init__(self, request_id, *features):
@@ -672,13 +719,18 @@ class FakeRequest:
 
     def append(self, *features):
         offset = sum(feature.mm_position.length for feature in self.mm_features)
-        for identifier, rows in features:
+        for item in features:
+            if len(item) == 3:
+                identifier, rows, modality = item
+            else:
+                identifier, rows = item
+                modality = "image"
             self.mm_features.append(
                 SimpleNamespace(
                     identifier=identifier,
                     rows=rows,
                     data=None,
-                    modality="image",
+                    modality=modality,
                     mm_position=PlaceholderRange(offset=offset, length=rows),
                 )
             )
@@ -688,16 +740,50 @@ class FakeRequest:
         return self.mm_features[index].rows
 
 
+def _make_load_spec(
+    num_embeds: int,
+    width: int,
+    chunk_ids: tuple[bytes, ...],
+    *,
+    chunk_bytes: int = 24,
+    dtype: torch.dtype = torch.float32,
+) -> ec.ECLoadSpec:
+    payload_bytes = num_embeds * width * int(dtype.itemsize)
+    num_full_chunks, tail_bytes = divmod(payload_bytes, chunk_bytes)
+    num_chunks = num_full_chunks + (1 if tail_bytes else 0)
+    return ec.ECLoadSpec(
+        tensor_info=ec.ECTensorInfo(
+            num_embeds=num_embeds,
+            width=width,
+            payload_bytes=payload_bytes,
+            num_chunks=num_chunks,
+            num_full_chunks=num_full_chunks,
+            tail_bytes=tail_bytes,
+        ),
+        chunk_ids=chunk_ids,
+    )
+
+
+_UNSET: Any = object()
+
+
 def _make_test_config(
     *,
     layout: ec.EncoderCacheLayout | None = None,
     enable_epd: bool = False,
     epd_timeout_ms: int = 1000,
     enable_event_sync: bool = True,
+    configured_hidden_dim: Any = _UNSET,
+    configured_hidden_dims: dict[str, int] | None = None,
+    pruning_spec: tuple[str, float] | None = None,
 ) -> ec.UCMECConfig:
     resolved_layout = layout or ec.EncoderCacheLayout(
-        width=2, dtype=torch.float32, rows_per_chunk=3, chunk_bytes=24
+        dtype=torch.float32, chunk_bytes=24
     )
+    if configured_hidden_dim is _UNSET:
+        hidden_dim = 2 if layout is None else None
+    else:
+        hidden_dim = configured_hidden_dim
     return ec.UCMECConfig(
         store_connector_name="UcmPipelineStore",
         store_connector_config={"store_pipeline": "Cache|Posix"},
@@ -706,6 +792,9 @@ def _make_test_config(
         enable_epd_disaggregate=enable_epd,
         epd_timeout_ms=epd_timeout_ms,
         enable_event_sync=enable_event_sync,
+        configured_hidden_dim=hidden_dim,
+        configured_hidden_dims=dict(configured_hidden_dims or {}),
+        pruning_spec=pruning_spec,
     )
 
 
@@ -762,19 +851,21 @@ def _make_worker_connector(
 def _make_scheduler_connector(
     *,
     config: ec.UCMECConfig | None = None,
+    vllm_config: Any = None,
     store: Any = None,
     resolver: Any = None,
     is_producer: bool = False,
     is_consumer: bool = True,
 ) -> ec.UCMECConnector:
     cfg = config or _make_test_config()
-    vllm_config = SimpleNamespace(
-        model_config=SimpleNamespace(),
-        ec_transfer_config=SimpleNamespace(
-            is_ec_producer=is_producer,
-            is_ec_consumer=is_consumer,
-        ),
-    )
+    if vllm_config is None:
+        vllm_config = SimpleNamespace(
+            model_config=SimpleNamespace(),
+            ec_transfer_config=SimpleNamespace(
+                is_ec_producer=is_producer,
+                is_ec_consumer=is_consumer,
+            ),
+        )
     recorder = ec.ECMetricsRecorder(rank="scheduler", enabled=True)
     adapter = ec.UCMStoreV1Adapter(
         cfg,
@@ -833,9 +924,9 @@ class ECConnectorLoadTest(unittest.TestCase):
         self.connector.bind_connector_metadata(
             ec.UCMECConnectorMetadata(
                 loads={
-                    "A": ec.ECLoadSpec(num_embeds=4, chunk_ids=(b"A0", b"A1")),
-                    "B": ec.ECLoadSpec(num_embeds=3, chunk_ids=(b"B0",)),
-                    "C": ec.ECLoadSpec(num_embeds=2, chunk_ids=(b"C0",)),
+                    "A": _make_load_spec(4, 2, (b"A0", b"A1")),
+                    "B": _make_load_spec(3, 2, (b"B0",)),
+                    "C": _make_load_spec(2, 2, (b"C0",)),
                 }
             )
         )
@@ -864,10 +955,6 @@ class ECConnectorLoadTest(unittest.TestCase):
         self.assertEqual(destinations.dtype, np.dtype(np.uint64))
         self.assertEqual(destinations.shape, (len(chunk_ids), 1))
         self.assertTrue(destinations.flags.c_contiguous)
-        np.testing.assert_array_equal(
-            np.diff(destinations[:, 0]),
-            np.full(len(chunk_ids) - 1, self.connector.layout.chunk_bytes),
-        )
         if identifier == self.submit_failure:
             raise self.failure
         self.destinations[identifier] = destinations
@@ -886,7 +973,9 @@ class ECConnectorLoadTest(unittest.TestCase):
         if identifier in self.wait_failures:
             raise self.failure
         for index, (address,) in enumerate(self.destinations[identifier]):
-            cpu_chunk(address, self.connector.layout).fill_(ord(identifier) + index)
+            cpu_chunk(address, self.connector.layout).view(
+                self.connector.layout.dtype
+            ).fill_(ord(identifier) + index)
 
     def test_submits_batch_before_waiting_and_publishes_unpadded_tensors(self):
         self._build_connector(enable_epd=True)
@@ -902,6 +991,9 @@ class ECConnectorLoadTest(unittest.TestCase):
             self.cache["A"], torch.tensor([[65.0, 65.0]] * 3 + [[66.0, 66.0]])
         )
         torch.testing.assert_close(self.cache["C"], torch.full((2, 2), 67.0))
+        # Exact destination allocation with zero permanent HBM padding.
+        self.assertEqual(self.cache["A"].untyped_storage().nbytes(), 4 * 2 * 4)
+        self.assertEqual(self.cache["C"].untyped_storage().nbytes(), 2 * 2 * 4)
         self.assertIsNone(self.connector.build_connector_worker_meta())
 
     def test_submission_errors_drain_earlier_tasks_and_preserve_original_error(self):
@@ -910,8 +1002,8 @@ class ECConnectorLoadTest(unittest.TestCase):
                 self.setUp()
                 expected_type = ec.UCMEncoderCacheError
                 if failure_kind == "metadata":
-                    self.connector._connector_metadata.loads["B"] = ec.ECLoadSpec(
-                        num_embeds=4, chunk_ids=(b"B0",)
+                    self.connector._connector_metadata.loads["B"] = (
+                        _make_load_spec(4, 2, (b"B0",))
                     )
                     expected_type = ec.EncoderCacheLayoutError
                 elif failure_kind == "allocation":
@@ -923,12 +1015,8 @@ class ECConnectorLoadTest(unittest.TestCase):
 
                 allocate = torch.empty
 
-                allocations = 0
-
                 def allocate_or_fail(shape, **kwargs):
-                    nonlocal allocations
-                    allocations += 1
-                    if failure_kind == "allocation" and allocations == 2:
+                    if failure_kind == "allocation" and shape == (3, 2):
                         raise MemoryError("injected allocation failure")
                     return allocate(shape, **kwargs)
 
@@ -1009,9 +1097,13 @@ class ECConnectorLoadTest(unittest.TestCase):
         self.mock_store.wait.side_effect = wait
         with patch.object(ec_store.torch, "empty", side_effect=allocate_and_record):
             self.connector.start_load_caches(self.cache)
+        # A and C allocate destination + temporary uint8 tail; B is exact-multiple.
         self.assertEqual(
             timeline,
-            ["allocate", "record", "submit"] * 3 + ["wait", "destroy"] * 3,
+            ["allocate", "allocate", "record", "submit"]
+            + ["allocate", "record", "submit"]
+            + ["allocate", "allocate", "record", "submit"]
+            + ["wait", "destroy"] * 3,
         )
         self.transfer_device.synchronize.assert_not_called()
 
@@ -1161,6 +1253,8 @@ class ECConnectorSaveTest(unittest.TestCase):
                     for (address,) in addresses
                 ]
             )
+            .view(self.connector.layout.dtype)
+            .reshape(-1, 2)
         )
 
     def test_epd_cached_and_new_outputs_share_step_dedup(self):
@@ -1188,6 +1282,28 @@ class ECConnectorSaveTest(unittest.TestCase):
         )
         self.connector.start_save_caches(cache)
         self.assertEqual(self.calls[-1], ("dump", 2))
+        self.connector.get_finished(set())
+
+    def test_non_epd_single_step_save_deduplicates_duplicate_mm_hash(self):
+        self._build_connector(enable_epd=False)
+        cache = {"A": torch.ones(4, 2)}
+        self.connector.start_save_caches(cache)
+        self.connector.save_caches(cache, "A")
+        self.connector.save_caches(cache, "A")
+        self.assertEqual(self.calls, [("dump", 0)])
+        self.assertEqual(self.connector._worker._step_saved_ids, {"A"})
+        self.connector.get_finished(set())
+        self.assertFalse(self.connector._worker._step_saved_ids)
+        self.assertIsNone(self.connector.build_connector_worker_meta())
+        stats = self.connector.get_ec_connector_stats()
+        self.assertIsNotNone(stats)
+        self.assertEqual(
+            stats.data["counters_by_rank"]["0"]["ec_save_dedup_skipped_total"],
+            1.0,
+        )
+        # Next step can save the same item again.
+        self.connector.save_caches(cache, "A")
+        self.assertEqual(self.calls[-1], ("dump", 1))
         self.connector.get_finished(set())
 
     def test_epd_cached_save_submission_failure_can_retry(self):
@@ -1374,9 +1490,11 @@ class ECConnectorSaveTest(unittest.TestCase):
     def test_event_is_recorded_after_padding_before_submission(self):
         def record():
             self.assertFalse(self.transfers)
-            # Captured tail has already been filled on the compute stream.
-            torch.testing.assert_close(tails[0][:1], torch.ones(1, 2))
-            self.assertEqual(torch.count_nonzero(tails[0][1:]).item(), 0)
+            # Captured uint8 tail has already been filled on the compute stream.
+            torch.testing.assert_close(
+                tails[0][:8].view(torch.float32).reshape(1, 2), torch.ones(1, 2)
+            )
+            self.assertEqual(torch.count_nonzero(tails[0][8:]).item(), 0)
             return 11
 
         tails = []
@@ -1427,7 +1545,7 @@ class ECConnectorSaveTest(unittest.TestCase):
             self.connector.save_caches({"A": torch.ones(7, 2)}, "A")
         message = captured.records[0].getMessage()
         self.assertIn(
-            "EC dump item A: shape=[7, 2], chunks=3, tail_rows=1, bytes=72",
+            "EC dump item A: shape=[7, 2], chunks=3, tail_bytes=8, bytes=72",
             message,
         )
         self.assertIn("submit_ms=", message)
@@ -1435,7 +1553,7 @@ class ECConnectorSaveTest(unittest.TestCase):
         with self.assertLogs(ec_store.logger, level="DEBUG") as captured:
             self.connector.save_caches({"B": torch.ones(6, 2)}, "B")
         self.assertIn(
-            "EC dump item B: shape=[6, 2], chunks=2, tail_rows=0, bytes=48",
+            "EC dump item B: shape=[6, 2], chunks=2, tail_bytes=0, bytes=48",
             captured.records[0].getMessage(),
         )
 
@@ -1465,16 +1583,21 @@ class ECConnectorSaveTest(unittest.TestCase):
 
     def test_invalid_layout_never_submits_and_prior_work_can_be_drained(self):
         self.connector.save_caches({"A": torch.ones(3, 2)}, "A")
-        with self.assertRaises(ec.EncoderCacheLayoutError):
-            self.connector.save_caches({"B": torch.ones(3, 4)}, "B")
+        for bad in (
+            torch.ones(3, 2, dtype=torch.float16),
+            torch.ones(6),
+            torch.empty(0, 2),
+            torch.ones(2, 3).t(),
+        ):
+            with self.subTest(shape=tuple(bad.shape), dtype=bad.dtype):
+                with self.assertRaises(ec.EncoderCacheLayoutError):
+                    self.connector.save_caches({"B": bad}, "B")
         self.connector.get_finished(set())
         self.connector.clear_connector_metadata()
         self.assertEqual(self.calls, [("dump", 0), ("wait", 0)])
 
     def test_address_arithmetic_handles_unsigned_high_bit_and_storage_offset(self):
-        addresses = self.connector._store._chunk_addresses(
-            Mock(data_ptr=lambda: 2**63 + 128), 3
-        )
+        addresses = self.connector._store._chunk_addresses(2**63 + 128, 3)
         self.assertEqual(
             addresses[:, 0].tolist(), [2**63 + 128 + i * 24 for i in range(3)]
         )
@@ -1482,6 +1605,81 @@ class ECConnectorSaveTest(unittest.TestCase):
         self.connector.save_caches({"A": tensor}, "A")
         self.connector.get_finished(set())
         torch.testing.assert_close(self.completed[0], tensor)
+
+    def test_fixed_byte_round_trip_pruned_and_heterogeneous_widths_zero_hbm_padding(
+        self,
+    ):
+        layout = ec.EncoderCacheLayout(dtype=torch.bfloat16, chunk_bytes=4096)
+        cfg = _make_test_config(layout=layout, pruning_spec=("evs", 0.5))
+        stored: dict[bytes, torch.Tensor] = {}
+        next_event = [100]
+
+        def get_event():
+            next_event[0] += 1
+            return next_event[0]
+
+        transfer_device = Mock()
+        transfer_device.get_event_handle.side_effect = get_event
+        mock_store = Mock(spec=UcmKVStoreBaseV1)
+
+        def dump_data(block_ids, shard_indices, addresses, prerequisite_handle=0):
+            del shard_indices, prerequisite_handle
+            for block_id, (address,) in zip(block_ids, addresses):
+                stored[block_id] = cpu_chunk(address, layout).clone()
+            return ("dump", tuple(block_ids))
+
+        def load_data(block_ids, shard_indices, destinations, prerequisite_handle=0):
+            del shard_indices, prerequisite_handle
+            for block_id, (address,) in zip(block_ids, destinations):
+                cpu_chunk(address, layout).copy_(stored[block_id])
+            return ("load", tuple(block_ids))
+
+        mock_store.dump_data.side_effect = dump_data
+        mock_store.load_data.side_effect = load_data
+        mock_store.wait.return_value = None
+
+        worker = _make_worker_connector(
+            config=cfg,
+            store=mock_store,
+            transfer_device=transfer_device,
+            is_producer=True,
+            is_consumer=True,
+            is_save_rank=True,
+        )
+
+        # Cover: odd pruned widths (Qwen2.5-VL +4, Qwen3-VL +5), exact multiple
+        # (tail_bytes=0), and sub-chunk small audio (0 full chunks + 1 tail).
+        cases = {
+            "vid_qwen25_evs": torch.randn(137, 3588, dtype=torch.bfloat16),
+            "vid_qwen3_evs": torch.randn(211, 14341, dtype=torch.bfloat16),
+            "img_exact_chunk": torch.randn(64, 32, dtype=torch.bfloat16),
+            "audio_sub_chunk": torch.randn(5, 128, dtype=torch.bfloat16),
+        }
+        save_cache = dict(cases)
+        for identifier in cases:
+            worker.save_caches(save_cache, identifier)
+        worker.get_finished(set())
+
+        load_specs = {
+            identifier: worker._store.make_load_spec(
+                identifier, tensor.shape[0], tensor.shape[1]
+            )
+            for identifier, tensor in cases.items()
+        }
+
+        loaded_cache: dict[str, torch.Tensor] = {}
+        worker.bind_connector_metadata(ec.UCMECConnectorMetadata(loads=load_specs))
+        worker.start_load_caches(loaded_cache)
+
+        for identifier, original in cases.items():
+            loaded = loaded_cache[identifier]
+            self.assertEqual(loaded.shape, original.shape)
+            self.assertEqual(loaded.dtype, original.dtype)
+            self.assertTrue(torch.equal(loaded, original))
+            self.assertEqual(
+                loaded.untyped_storage().nbytes(),
+                original.numel() * original.element_size(),
+            )
 
 
 class _FakeResolver:
@@ -1583,10 +1781,10 @@ class ECConnectorStateTest(unittest.TestCase):
         states = self.sched._active_items
         self.assertIs(states["Y"], shared)
         self.assertIs(
-            self.sched._req_records["first"].item_keys["Y"], shared.key
+            self.sched._req_records["first"].item_specs["Y"], shared.spec
         )
         self.assertIs(
-            self.sched._req_records["other"].item_keys["Y"], shared.key
+            self.sched._req_records["other"].item_specs["Y"], shared.spec
         )
         # Only Z is new to the connector, and its two rows fit in one chunk.
         self.assertEqual(self.hash_mock.call_count, hash_calls + 1)
@@ -1866,7 +2064,7 @@ class ECConnectorStateTest(unittest.TestCase):
     def test_lookup_boundary_returns_drive_the_full_hit_predicate(self):
         request = FakeRequest("request", ("X", 4))
         self.ensure(request)
-        chunks = len(self.sched._active_items["X"].key.chunk_ids)
+        chunks = len(self.sched._active_items["X"].spec.chunk_ids)
         self.assertGreaterEqual(chunks, 2)
         for last, expect_hit in ((-1, False), (chunks - 2, False), (chunks - 1, True)):
             with self.subTest(last=last, expect_hit=expect_hit):
@@ -1890,17 +2088,20 @@ class ECConnectorStateTest(unittest.TestCase):
                 )
 
     def test_store_adapter_batch_lookup_and_prefetch(self):
-        k1 = self.connector._store.make_item_key("A", 4)  # 2 chunks
-        k2 = self.connector._store.make_item_key("B", 2)  # 1 chunk
+        s1 = self.connector._store.make_load_spec("A", 4, 2)  # 2 chunks
+        s2 = self.connector._store.make_load_spec("B", 2, 2)  # 1 chunk
         self.mock_store.lookup.side_effect = None
         self.mock_store.lookup.return_value = [True, False, True]
-        self.assertEqual(self.connector._store.lookup_items([k1, k2]), [False, True])
-        self.mock_store.lookup.assert_called_once_with(
-            list(k1.chunk_ids) + list(k2.chunk_ids)
+        self.assertEqual(
+            self.connector._store.batched_has_items([s1, s2, s1]),
+            [False, True, False],
         )
-        self.connector._store.prefetch_items([k1, k2])
+        self.mock_store.lookup.assert_called_once_with(
+            list(s1.chunk_ids) + list(s2.chunk_ids)
+        )
+        self.connector._store.prefetch_items([s1, s2, s1])
         self.mock_store.prefetch.assert_called_once_with(
-            list(k1.chunk_ids) + list(k2.chunk_ids)
+            list(s1.chunk_ids) + list(s2.chunk_ids)
         )
 
     def test_shutdown_clears_streaming_and_step_state(self):
@@ -1937,10 +2138,12 @@ class ECConnectorStateTest(unittest.TestCase):
 
     def test_worker_metadata_aggregate_and_scheduler_update_output(self):
         m1 = ec.UCMECWorkerMetadata(
-            failed_load_ids={"A"}, failed_save_ids={"S1"}
+            failed_load_ids={"A"},
+            failed_save_ids={"S1"},
         )
         m2 = ec.UCMECWorkerMetadata(
-            failed_load_ids={"B"}, failed_save_ids={"S2"}
+            failed_load_ids={"B"},
+            failed_save_ids={"S2"},
         )
         merged = m1.aggregate(m2)
         self.assertEqual(merged.failed_load_ids, {"A", "B"})
@@ -1996,7 +2199,7 @@ class ECConnectorStateTest(unittest.TestCase):
             key: list(item.chunk_ids)
             for key, item in self.sched._req_records[
                 request.request_id
-            ].item_keys.items()
+            ].item_specs.items()
         }
         stored_set = set(ids["stored"])
         lookup = self.mock_store.lookup
@@ -2039,7 +2242,7 @@ class ECConnectorStateTest(unittest.TestCase):
         waiting = FakeRequest("waiting", ("X", 4))
         ready = FakeRequest("ready", ("Y", 3))
         self.connector.on_new_request(waiting)
-        missing_set = set(self.sched._active_items["X"].key.chunk_ids)
+        missing_set = set(self.sched._active_items["X"].spec.chunk_ids)
         self.mock_store.lookup.side_effect = lambda ids: [
             b not in missing_set for b in ids
         ]
@@ -2072,7 +2275,7 @@ class ECConnectorStateTest(unittest.TestCase):
         request = FakeRequest("request", ("X", 4))
         healthy = FakeRequest("healthy", ("H", 3))
         self.connector.on_new_request(request)
-        x_set = set(self.sched._active_items["X"].key.chunk_ids)
+        x_set = set(self.sched._active_items["X"].spec.chunk_ids)
         self.mock_store.lookup.side_effect = lambda ids: [
             b not in x_set for b in ids
         ]
@@ -2125,8 +2328,8 @@ class ECConnectorStateTest(unittest.TestCase):
             with self.subTest(elapsed=elapsed):
                 request = FakeRequest(f"coverage-{elapsed}", ("X", 4), ("Y", 3))
                 self.connector.on_new_request(request)
-                x_ids = list(self.sched._active_items["X"].key.chunk_ids)
-                y_ids = list(self.sched._active_items["Y"].key.chunk_ids)
+                x_ids = list(self.sched._active_items["X"].spec.chunk_ids)
+                y_ids = list(self.sched._active_items["Y"].spec.chunk_ids)
                 lookup.reset_mock()
                 lookup.side_effect = lambda ids: [True] * len(ids)
                 with patch.object(
@@ -2166,7 +2369,7 @@ class ECConnectorStateTest(unittest.TestCase):
         request = FakeRequest("waiting", ("A", 4), ("A", 4), ("B", 7), ("C", 2))
         self.connector.on_new_request(request)
         ids = {
-            key: list(value.key.chunk_ids)
+            key: list(value.spec.chunk_ids)
             for key, value in self.sched._active_items.items()
         }
         all_uncovered = ids["A"] + ids["B"] + ids["C"]
@@ -2219,8 +2422,8 @@ class ECConnectorStateTest(unittest.TestCase):
         # 1. Metadata-only request: X hits first, Y misses; X evicted while Y arrives.
         meta_req = FakeRequest("meta_evict", ("X", 4), ("Y", 3))
         self.connector.on_new_request(meta_req)
-        x_ids = set(self.sched._active_items["X"].key.chunk_ids)
-        y_ids = set(self.sched._active_items["Y"].key.chunk_ids)
+        x_ids = set(self.sched._active_items["X"].spec.chunk_ids)
+        y_ids = set(self.sched._active_items["Y"].spec.chunk_ids)
         present = set(x_ids)
         self.mock_store.lookup.side_effect = lambda blocks: [
             b in present for b in blocks
@@ -2309,8 +2512,8 @@ class ECConnectorStateTest(unittest.TestCase):
                 self.mock_store.lookup_on_prefix.reset_mock()
                 self.assertTrue(self.connector.ensure_cache_available(req, 0))
                 # Admission probed only A (B was resident locally).
-                a_ids = list(self.sched._active_items["A"].key.chunk_ids)
-                b_ids = list(self.sched._active_items["B"].key.chunk_ids)
+                a_ids = list(self.sched._active_items["A"].spec.chunk_ids)
+                b_ids = list(self.sched._active_items["B"].spec.chunk_ids)
                 self.mock_store.lookup.assert_called_once_with(a_ids)
                 self.mock_store.lookup_on_prefix.assert_not_called()
 
@@ -2345,7 +2548,7 @@ class ECConnectorStateTest(unittest.TestCase):
         req.has_encoder_inputs = True
         req.ec_transfer_params = {"A": {"metadata": {}}, "B": {"metadata": {}}}
         self.assertTrue(self.connector.ensure_cache_available(req, 0))
-        b_ids = list(self.sched._active_items["B"].key.chunk_ids)
+        b_ids = list(self.sched._active_items["B"].spec.chunk_ids)
         self.mock_store.lookup_on_prefix.reset_mock()
         self.mock_store.lookup_on_prefix.side_effect = lambda ids: -1
 
@@ -2530,9 +2733,235 @@ class ECConnectorStateTest(unittest.TestCase):
                     "modality": "image",
                     "item_indices": [0, 1],
                     "metadata": {"image_grid_thw": [[1, 2, 2]]},
+                    "encoder_output_width": 2,
                 }
             },
         )
+
+    def test_scheduler_width_resolution_four_levels_and_pruning_fallback(self):
+        # Level 1 (EPD consumer only) > Level 2 > Level 3 > Level 4
+        vllm_cfg = SimpleNamespace(
+            model_config=SimpleNamespace(
+                hf_config=None,
+                get_inputs_embeds_size=lambda: 5120,
+            ),
+            ec_transfer_config=SimpleNamespace(
+                is_ec_producer=False,
+                is_ec_consumer=True,
+                mm_encoder_output_widths={"video": 3589},
+            ),
+        )
+        layout = ec.EncoderCacheLayout(
+            dtype=torch.bfloat16,
+            chunk_bytes=4096,
+        )
+        mock_store = Mock()
+        mock_store.lookup_on_prefix.side_effect = lambda ids: len(ids) - 1
+        mock_store.lookup.side_effect = lambda ids: [True] * len(ids)
+        connector = _make_scheduler_connector(
+            config=_make_test_config(
+                layout=layout,
+                enable_epd=True,
+                configured_hidden_dim=4096,
+                configured_hidden_dims={"audio": 1280},
+            ),
+            vllm_config=vllm_cfg,
+            store=mock_store,
+            resolver=_FakeResolver(),
+        )
+        req = FakeRequest(
+            "multi-level",
+            ("from_epd", 8, "video"),
+            ("from_measured", 8, "video"),
+            ("from_mod_cfg", 8, "audio"),
+            ("from_uniform_cfg", 8, "image"),
+        )
+        req.ec_transfer_params = {
+            "from_epd": {"encoder_output_width": 14341},
+        }
+        self.assertTrue(connector.ensure_cache_available(req, 0))
+        specs = connector._scheduler._req_records["multi-level"].item_specs
+        self.assertEqual(specs["from_epd"].tensor_info.width, 14341)
+        self.assertEqual(specs["from_measured"].tensor_info.width, 3589)
+        self.assertEqual(specs["from_mod_cfg"].tensor_info.width, 1280)
+        self.assertEqual(specs["from_uniform_cfg"].tensor_info.width, 4096)
+
+        # Non-EPD mode ignores ec_transfer_params and uses Level 2 measured width.
+        non_epd = _make_scheduler_connector(
+            config=_make_test_config(
+                layout=layout,
+                enable_epd=False,
+                configured_hidden_dim=4096,
+            ),
+            vllm_config=vllm_cfg,
+            store=mock_store,
+        )
+        non_epd_req = FakeRequest("non-epd", ("vid", 8, "video"))
+        non_epd_req.ec_transfer_params = {
+            "vid": {"encoder_output_width": 14341},
+        }
+        self.assertTrue(non_epd.ensure_cache_available(non_epd_req, 0))
+        self.assertEqual(
+            non_epd._scheduler._active_items["vid"].spec.tensor_info.width,
+            3589,
+        )
+
+        # Width conflict across requests fails only the conflicting request.
+        conflict = FakeRequest("width-conflict", ("from_epd", 8, "video"))
+        conflict.ec_transfer_params = {
+            "from_epd": {"encoder_output_width": 9999},
+        }
+        with self.assertLogs(ec_scheduler.logger, level="ERROR") as logs:
+            self.assertFalse(connector.ensure_cache_available(conflict, 0))
+        self.assertTrue(any("inconsistent widths" in line for line in logs.output))
+        self.assertEqual(
+            connector.take_unavailable_requests(), {"width-conflict"}
+        )
+
+        # Level 4 static fallback when pruning is disabled.
+        no_cfg_connector = _make_scheduler_connector(
+            config=_make_test_config(
+                layout=ec.EncoderCacheLayout(
+                    dtype=torch.bfloat16, chunk_bytes=4096
+                ),
+                pruning_spec=None,
+            ),
+            vllm_config=SimpleNamespace(
+                model_config=SimpleNamespace(
+                    hf_config=None, get_inputs_embeds_size=lambda: 5120
+                ),
+                ec_transfer_config=SimpleNamespace(
+                    is_ec_producer=False, is_ec_consumer=True
+                ),
+            ),
+            store=mock_store,
+        )
+        r4 = FakeRequest("level4", ("img", 4, "image"))
+        self.assertTrue(no_cfg_connector.ensure_cache_available(r4, 0))
+        self.assertEqual(
+            no_cfg_connector._scheduler._active_items["img"].spec.tensor_info.width,
+            5120,
+        )
+
+        # Pruning enabled without width from Levels 1-3:
+        # - metadata-only -> unavailable
+        # - EPD consumer with raw input -> local fallback
+        pruned_connector = _make_scheduler_connector(
+            config=_make_test_config(
+                layout=ec.EncoderCacheLayout(
+                    dtype=torch.bfloat16, chunk_bytes=4096
+                ),
+                enable_epd=True,
+                pruning_spec=("evs", 0.5),
+            ),
+            vllm_config=SimpleNamespace(
+                model_config=SimpleNamespace(
+                    hf_config=None, get_inputs_embeds_size=lambda: 5120
+                ),
+                ec_transfer_config=SimpleNamespace(
+                    is_ec_producer=False, is_ec_consumer=True
+                ),
+            ),
+            store=mock_store,
+            resolver=_FakeResolver(),
+        )
+        meta_only = FakeRequest("pruned-meta", ("vid-meta", 10, "video"))
+        with self.assertLogs(ec_scheduler.logger, level="ERROR"):
+            self.assertFalse(
+                pruned_connector.ensure_cache_available(meta_only, 0)
+            )
+        self.assertEqual(
+            pruned_connector.take_unavailable_requests(), {"pruned-meta"}
+        )
+
+        raw_req = FakeRequest("pruned-raw", ("vid-raw", 10, "video"))
+        raw_req.mm_features[0].data = {
+            "pixel_values_videos": SimpleNamespace(data=torch.ones(2))
+        }
+        with self.assertLogs(ec_scheduler.logger, level="WARNING"):
+            self.assertTrue(pruned_connector.ensure_cache_available(raw_req, 0))
+        self.assertFalse(pruned_connector.has_cache_item("vid-raw"))
+        self.assertNotIn("vid-raw", pruned_connector._scheduler._active_items)
+
+    def test_epd_producer_propagates_measured_width_to_zero_config_consumer_under_pruning(
+        self,
+    ):
+        layout = ec.EncoderCacheLayout(dtype=torch.bfloat16, chunk_bytes=4096)
+        pruning_cfg = _make_test_config(
+            layout=layout,
+            enable_epd=True,
+            pruning_spec=("evs", 0.5),
+        )
+        producer = _make_scheduler_connector(
+            config=pruning_cfg,
+            vllm_config=SimpleNamespace(
+                model_config=SimpleNamespace(hf_config=None),
+                ec_transfer_config=SimpleNamespace(
+                    is_ec_producer=True,
+                    is_ec_consumer=False,
+                    mm_encoder_output_widths={"image": 3584, "video": 3589},
+                ),
+            ),
+            store=Mock(),
+            resolver=_FakeResolver({"image_grid_thw", "video_grid_thw"}),
+            is_producer=True,
+            is_consumer=False,
+        )
+        e_req = FakeRequest(
+            "e-req", ("img1", 10, "image"), ("vid1", 25, "video")
+        )
+        e_req.mm_features[0].data = SimpleNamespace(
+            get_data=lambda: {"image_grid_thw": torch.tensor([[1, 2, 2]])}
+        )
+        e_req.mm_features[1].data = SimpleNamespace(
+            get_data=lambda: {"video_grid_thw": torch.tensor([[2, 4, 4]])}
+        )
+        self.assertTrue(producer.ensure_cache_available(e_req, 0))
+        e_specs = dict(producer._scheduler._req_records["e-req"].item_specs)
+        delayed, transfer_params = producer.request_finished(e_req)
+        self.assertFalse(delayed)
+        self.assertIsNotNone(transfer_params)
+        self.assertEqual(transfer_params["img1"]["encoder_output_width"], 3584)
+        self.assertEqual(transfer_params["vid1"]["encoder_output_width"], 3589)
+
+        # Consumer has NO mm_encoder_output_widths and NO encoder_cache_hidden_dim.
+        consumer_store = Mock()
+        consumer_store.lookup.side_effect = lambda ids: [True] * len(ids)
+        consumer = _make_scheduler_connector(
+            config=pruning_cfg,
+            vllm_config=SimpleNamespace(
+                model_config=SimpleNamespace(hf_config=None),
+                ec_transfer_config=SimpleNamespace(
+                    is_ec_producer=False,
+                    is_ec_consumer=True,
+                ),
+            ),
+            store=consumer_store,
+            resolver=_FakeResolver({"image_grid_thw", "video_grid_thw"}),
+            is_producer=False,
+            is_consumer=True,
+        )
+        pd_req = FakeRequest(
+            "pd-req", ("img1", 10, "image"), ("vid1", 25, "video")
+        )
+        pd_req.ec_transfer_params = transfer_params
+        self.assertTrue(consumer.ensure_cache_available(pd_req, 0))
+        pd_specs = consumer._scheduler._req_records["pd-req"].item_specs
+        self.assertEqual(pd_specs["img1"], e_specs["img1"])
+        self.assertEqual(pd_specs["vid1"], e_specs["vid1"])
+        self.assertTrue(consumer.has_cache_item("img1"))
+        self.assertTrue(consumer.has_cache_item("vid1"))
+        consumer.update_state_after_alloc(pd_req, 0)
+        consumer.update_state_after_alloc(pd_req, 1)
+        meta = consumer.build_connector_meta(
+            SimpleNamespace(
+                num_scheduled_tokens={"pd-req": 35},
+                free_encoder_mm_hashes=[],
+                scheduled_encoder_inputs={},
+            )
+        )
+        self.assertEqual(meta.loads["img1"].tensor_info.width, 3584)
+        self.assertEqual(meta.loads["vid1"].tensor_info.width, 3589)
 
 
 class EncoderWidthTest(unittest.TestCase):
@@ -2540,64 +2969,88 @@ class EncoderWidthTest(unittest.TestCase):
         self.model = SimpleNamespace(
             hf_config=None, get_inputs_embeds_size=Mock(return_value=5120)
         )
-        self.engine = SimpleNamespace(
-            model_config=self.model, ec_transfer_config=SimpleNamespace()
+
+    def test_explicit_width_parses_uniform_and_per_modality_mappings(self):
+        self.assertEqual(ec.resolve_configured_encoder_widths({}), (None, {}))
+        self.assertEqual(
+            ec.resolve_configured_encoder_widths(
+                {"encoder_cache_hidden_dim": 4096}
+            ),
+            (4096, {}),
         )
-
-    def width(self, options=None):
-        return ec.resolve_encoder_cache_width(self.engine, options or {})
-
-    def test_measured_width_checks_explicit_layout(self):
-        self.engine.ec_transfer_config.mm_encoder_output_widths = {
-            "image": 8192,
-            "video": 8192,
-        }
-        self.assertEqual(self.width({"encoder_cache_hidden_dim": 8192}), 8192)
+        self.assertEqual(
+            ec.resolve_configured_encoder_widths(
+                {
+                    "encoder_cache_hidden_dim": {
+                        "image": 3584,
+                        "video": 3589,
+                    }
+                }
+            ),
+            (None, {"image": 3584, "video": 3589}),
+        )
         self.model.get_inputs_embeds_size.assert_not_called()
-        with self.assertRaisesRegex(ValueError, "disagrees"):
-            self.width({"encoder_cache_hidden_dim": 5120})
-
-    def test_late_measurement_cannot_silently_change_worker_layout(self):
-        self.assertEqual(self.width(), 5120)
-        self.engine.ec_transfer_config.mm_encoder_output_widths = {"image": 8192}
-        with self.assertRaisesRegex(ValueError, "Set encoder_cache_hidden_dim=8192"):
-            self.width()
-        self.engine.ec_transfer_config.mm_encoder_output_widths = {"image": 5120}
-        self.assertEqual(self.width(), 5120)
-
-    def test_variable_or_invalid_measured_width_is_rejected(self):
-        for measured in (
-            {"image": 8192, "audio": 5120},
+        for value in (
+            True,
+            0,
+            -1,
+            "4096",
+            1.5,
+            {},
+            {"": 4096},
             {"image": 0},
             {"image": True},
-            {"image": 1.5},
-            [8192],
-            [],
         ):
-            self.engine.ec_transfer_config.mm_encoder_output_widths = measured
-            with self.subTest(measured=measured), self.assertRaises(ValueError):
-                self.width()
-
-    def test_explicit_width_needs_no_model_guess(self):
-        self.assertEqual(self.width({"encoder_cache_hidden_dim": 4096}), 4096)
-        self.model.get_inputs_embeds_size.assert_not_called()
-        for value in (True, 0, -1, "4096", 1.5):
             with self.subTest(width=value), self.assertRaises(ValueError):
-                self.width({"encoder_cache_hidden_dim": value})
+                ec.resolve_configured_encoder_widths(
+                    {"encoder_cache_hidden_dim": value}
+                )
 
     def test_legacy_deepstack_layout_without_private_vllm_import(self):
         vision = SimpleNamespace(
             out_hidden_size=1024, deepstack_visual_indexes=[1, 3, 5]
         )
         self.model.hf_config = SimpleNamespace(vision_config=vision)
-        self.assertEqual(self.width(), 4096)
+        self.assertEqual(ec_common._configured_encoder_width(self.model), 4096)
         self.model.get_inputs_embeds_size.assert_not_called()
         for layers in ([], None):
             vision.deepstack_visual_indexes = layers
-            self.assertEqual(self.width(), 5120)
+            self.assertEqual(
+                ec_common._configured_encoder_width(self.model), 5120
+            )
         del vision.out_hidden_size
         vision.deepstack_visual_indexes = [1, 3]
-        self.assertEqual(self.width(), 5120)
+        self.assertEqual(ec_common._configured_encoder_width(self.model), 5120)
+
+    def test_get_video_pruning_spec_supports_method_and_attribute_fallback(self):
+        self.assertIsNone(ec.get_video_pruning_spec(SimpleNamespace()))
+        self.assertIsNone(
+            ec.get_video_pruning_spec(
+                SimpleNamespace(
+                    model_config=SimpleNamespace(multimodal_config=None)
+                )
+            )
+        )
+        via_method = SimpleNamespace(
+            model_config=SimpleNamespace(
+                multimodal_config=SimpleNamespace(
+                    get_video_pruning_spec=lambda: ("vidcom2", 0.4)
+                )
+            )
+        )
+        self.assertEqual(
+            ec.get_video_pruning_spec(via_method), ("vidcom2", 0.4)
+        )
+        via_attrs = SimpleNamespace(
+            model_config=SimpleNamespace(
+                multimodal_config=SimpleNamespace(
+                    is_multimodal_pruning_enabled=lambda: True,
+                    video_pruning_method="evs",
+                    video_pruning_rate=0.5,
+                )
+            )
+        )
+        self.assertEqual(ec.get_video_pruning_spec(via_attrs), ("evs", 0.5))
 
 
 class _FakePromValue:
@@ -2917,7 +3370,7 @@ class ECConnectorMetricsAndLoggingTest(unittest.TestCase):
     ):
         mock_store = Mock()
         mock_store.lookup_on_prefix.side_effect = (
-            lambda ids: len(ids) - 1 if ids == list(ucm_key.chunk_ids) else -1
+            lambda ids: len(ids) - 1 if ids == list(ucm_spec.chunk_ids) else -1
         )
         connector = _make_scheduler_connector(store=mock_store)
         manager = EncoderCacheManager(cache_size=32)
@@ -2942,7 +3395,7 @@ class ECConnectorMetricsAndLoggingTest(unittest.TestCase):
             ("UCM_ITEM", 6),
             ("MISS_ITEM", 2),
         )
-        ucm_key = connector._store.make_item_key("UCM_ITEM", 6)
+        ucm_spec = connector._store.make_load_spec("UCM_ITEM", 6, 2)
 
         self.assertTrue(connector.ensure_cache_available(req, 4))
         self.assertTrue(connector.has_cache_item("UCM_ITEM"))
@@ -2982,7 +3435,7 @@ class ECConnectorMetricsAndLoggingTest(unittest.TestCase):
         self.assertEqual(len(sched_hists["ec_item_chunks"]), 4)
         # 4+4+6+2 = 16 rows * width(2) * float32(4B) = 128 bytes total
         self.assertEqual(sum(sched_hists["ec_item_bytes"]), 128.0)
-        # Chunks with rows_per_chunk=3: ceil(4/3)+ceil(4/3)+ceil(6/3)+ceil(2/3)=7
+        # Chunks with chunk_bytes=24: ceil(32/24)+ceil(32/24)+ceil(48/24)+ceil(16/24)=7
         self.assertEqual(sum(sched_hists["ec_item_chunks"]), 7.0)
         self.assertEqual(len(sched_hists["ec_lookup_duration_ms"]), 2)
 
@@ -3207,12 +3660,10 @@ class ECConnectorMetricsAndLoggingTest(unittest.TestCase):
             is_save_rank=True,
         )
 
-        # Load 1 item (4 rows -> 2 chunks with rows_per_chunk=3, 32 payload bytes)
-        key = connector._store.make_item_key("L1", 4)
+        # Load 1 item (4 rows -> 2 chunks with chunk_bytes=24, 32 payload bytes)
+        spec = connector._store.make_load_spec("L1", 4, 2)
         connector.bind_connector_metadata(
-            ec.UCMECConnectorMetadata(
-                loads={"L1": ec.ECLoadSpec(num_embeds=4, chunk_ids=key.chunk_ids)}
-            )
+            ec.UCMECConnectorMetadata(loads={"L1": spec})
         )
         cache: dict[str, torch.Tensor] = {}
         connector.start_load_caches(cache)

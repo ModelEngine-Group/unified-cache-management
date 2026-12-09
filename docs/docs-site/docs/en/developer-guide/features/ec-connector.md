@@ -44,12 +44,12 @@ Key parameters:
 | `--no-disable-hybrid-kv-cache-manager` / `--enable-prefix-caching` | KV cache manager and prefix caching settings required by hybrid models (linear attention + full attention) |
 | `--quantization ascend` | w8a8 quantized models on vllm-ascend must use `ascend`, not `w8a8_dynamic` |
 
-Successful startup logs (`Initialized UCM EC connector` appears once for SCHEDULER and once for WORKER):
+Successful startup logs (`Initialized UCMECConnector` appears once for SCHEDULER and once for WORKER):
 
 ```text
-Initialized UCM EC connector: role=SCHEDULER, producer=True, consumer=True, width=..., dtype=..., rows_per_chunk=..., ...
-Initialized UCM EC connector: role=WORKER, producer=True, consumer=True, ...
-Creating UCM EC store UcmPipelineStore: unique_id=..., device_id=..., chunk_bytes=..., ...
+Initialized UCMECConnector: role=SCHEDULER, producer=True, consumer=True, epd=False, dtype=..., chunk_bytes=524288, ...
+Initialized UCMECConnector: role=WORKER, producer=True, consumer=True, ...
+Creating UCM EC store UcmPipelineStore: unique_id=..., device_id=..., chunk_bytes=524288, ...
 ```
 
 ## Configure the UCM YAML
@@ -67,18 +67,42 @@ ucm_ec_connector:
     posix_data_trans_concurrency: 128
     cache_buffer_capacity_gb: 32
   encoder_cache_config:
-    chunk_size: 128                                    # Rows per chunk, must be a positive integer
+    chunk_bytes_kb: 512                                # Fixed chunk size in KiB (default 512, 4 KiB multiple recommended)
 ```
 
 | Field | Required | Description |
 | --- | --- | --- |
-| `ucm_connector_name` | Yes | Producer mode currently requires `UcmPipelineStore` |
+| `ucm_connector_name` | Yes | UCM store connector name, typically `UcmPipelineStore` |
 | `store_pipeline` | No | Commonly `Cache\|Posix`: shared-memory hot tier + disk cold tier |
 | `storage_backends` | No | Cold-tier directories; configure several by colon-separating them |
 | `cache_buffer_capacity_gb` | No | Hot-tier capacity; the default varies with the Cache implementation. Set it explicitly; shared-memory capacity is checked at startup |
-| `chunk_size` | Yes | Rows per chunk. Too small inflates block counts and lookups; too large wastes tail padding; the example uses 128 |
+| `chunk_bytes_kb` | No | Fixed byte size per chunk in KiB (positive integer, default `512`). A multiple of 4 KiB (4096 bytes) is recommended for Posix `O_DIRECT` alignment; too small inflates block counts and lookups, too large increases tail padding on disk |
 
-Width (`encoder_cache_hidden_dim`), namespace (`cache_namespace`), and the local Cache domain identifier (`store_unique_id`) are optional and inferred by default; the full field reference is in the [design document](../design-docs/ucm-ec-connector.md).
+#### Optional settings: `cache_namespace` and `encoder_cache_hidden_dim`
+
+Neither field is required in standard deployments; configure them only when needed:
+
+- **`cache_namespace` (string, optional)**: Overrides the default model-identity hash source (normally derived from model name/path, `revision`, `code_revision`, `tokenizer_revision`, `_commit_hash`, `architectures`, and `multimodal_config`). Typical uses:
+  1. **Share cache across different model paths**: e.g. when the E engine loads `/mnt/a/qwen3-vl` and the PD engine loads `/mnt/b/qwen3-vl` with identical weights, setting the same `cache_namespace: "qwen3-vl-prod"` lets both engines hit the same cache entries;
+  2. **Isolate environments on a shared backend**: set distinct `cache_namespace` values when staging/canary instances share the same `storage_backends`.
+  > Note: Even with an explicit `cache_namespace`, `deepstack_visual_indexes`, video pruning parameters (`method`/`rate`), and `width`/`dtype`/`chunk_bytes` still participate in chunk key hashing to prevent cross-format reads.
+
+- **`encoder_cache_hidden_dim` (positive integer or per-modality mapping, optional)**: Fallback encoder output width `D` for the scheduler, supporting two YAML formats:
+  ```yaml
+  encoder_cache_config:
+    chunk_bytes_kb: 512
+    # Option 1: uniform width across all modalities
+    encoder_cache_hidden_dim: 3588
+    # Option 2: per-modality widths when modalities differ
+    # encoder_cache_hidden_dim:
+    #   image: 3584
+    #   video: 3589
+  ```
+  - **Zero-config for standard setups**: Single-instance `ec_both` automatically measures `mm_encoder_output_widths` at startup; EPD automatically propagates per-item `encoder_output_width` from E to PD via `ec_transfer_params`; non-pruning standalone `ec_consumer` automatically infers width from `model_config`.
+  - **When manual configuration is needed**: Only for a **standalone `ec_consumer`** (no EPD width propagation from E and no startup producer measurement) running with multimodal video pruning (e.g. EVS / VidCom2) or a custom encoder output width.
+  - **Where to find the exact value**: **Do not rely solely on `config.json`** — pruning models append extra position channels at runtime (e.g. `+4` for Qwen2.5-VL, `+5` for Qwen3-VL) that do not appear in `config.json`. The reliable method is to run a producer once with `UCM_LOG_LEVEL=debug` and copy `D` from `EC dump item ...: shape=[N, D]` (or from vLLM's measured `mm_encoder_output_widths`).
+
+For internal design details, see the [design document](../design-docs/ucm-ec-connector.md).
 
 ## Verify the effect
 
@@ -185,7 +209,7 @@ ucm_ec_connector:
     cache_buffer_capacity_gb: 32
     posix_io_engine: psync
   encoder_cache_config:
-    chunk_size: 128
+    chunk_bytes_kb: 512
     enable_epd_disaggregate: true
     epd_timeout_ms: 30000
 ```
@@ -195,7 +219,7 @@ ucm_ec_connector:
 | `enable_epd_disaggregate: true` | Enable EPD on both engines; the value must be a boolean |
 | `epd_timeout_ms` | Positive integer; PD visibility deadline, starting at the first Store miss |
 | `storage_backends` | Shared directory for EC handoff |
-| `chunk_size` | Embedding rows per chunk, identical on both engines |
+| `chunk_bytes_kb` | Fixed chunk size in KiB, identical on both engines (default `512`) |
 
 The example uses `max_model_len=1024`, one image per request, and `max_pixels=262144` for basic validation. Adjust these budgets for the input sizes and concurrency of your workload.
 

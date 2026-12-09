@@ -82,9 +82,9 @@ class ECWorker:
         metadata: UCMECConnectorMetadata,
     ) -> None:
         """Republish locally cached encoder outputs on EPD producer save rank."""
+        self._step_saved_ids.clear()
         if not (self._config.enable_epd_disaggregate and self._is_producer):
             return
-        self._step_saved_ids.clear()
         if not self._is_save_rank or encoder_cache is None:
             return
         for identifier in metadata.save_identifiers:
@@ -121,10 +121,7 @@ class ECWorker:
         """Asynchronously submit an encoder-cache tensor to the Store."""
         if not self._is_producer or not self._is_save_rank:
             return
-        if (
-            self._config.enable_epd_disaggregate
-            and mm_hash in self._step_saved_ids
-        ):
+        if mm_hash in self._step_saved_ids:
             if self._metrics is not None:
                 self._metrics.inc("ec_save_dedup_skipped_total")
             return
@@ -136,8 +133,7 @@ class ECWorker:
         self._pending_saves.append(handle)
         if len(self._pending_saves) > self._step_peak_inflight_saves:
             self._step_peak_inflight_saves = len(self._pending_saves)
-        if self._config.enable_epd_disaggregate:
-            self._step_saved_ids.add(mm_hash)
+        self._step_saved_ids.add(mm_hash)
 
     def _drain_pending_saves(self) -> None:
         if not self._pending_saves:
