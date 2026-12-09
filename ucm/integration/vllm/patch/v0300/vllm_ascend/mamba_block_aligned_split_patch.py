@@ -19,7 +19,51 @@ from functools import wraps
 from ucm.integration.vllm.patch.utils import patch_or_inject, when_imported
 from ucm.logger import init_logger
 
+try:
+    from vllm.v1.kv_cache_interface import (
+        get_mamba_prefill_checkpoint_position,
+    )
+except ImportError:  # lane without fine-grained mamba hits
+    get_mamba_prefill_checkpoint_position = None
+
 logger = init_logger(__name__)
+
+
+def _mamba_managers_drop_eagle_checkpoint(scheduler) -> bool:
+    """Match MambaManager's bit so the tail state is registered under its key."""
+    coordinator = getattr(
+        getattr(scheduler, "kv_cache_manager", None), "coordinator", None
+    )
+    managers = getattr(coordinator, "single_type_managers", ()) or ()
+    return any(
+        getattr(manager, "drop_eagle_checkpoint_block", False)
+        for manager in managers
+    )
+
+
+def _clip_to_partial_stops(
+    scheduler, request, start, num_new_tokens, last_cache_position, block_size
+):
+    """Stop a kpool chunk at the next block boundary or the hash tail boundary."""
+    if get_mamba_prefill_checkpoint_position is None:
+        return num_new_tokens
+    end = start + num_new_tokens
+    if start % block_size:
+        next_block_boundary = (start // block_size + 1) * block_size
+        if start < next_block_boundary < end:
+            end = next_block_boundary
+    tail_boundary = get_mamba_prefill_checkpoint_position(
+        request.num_prompt_tokens,
+        scheduler.hash_block_size,
+        _mamba_managers_drop_eagle_checkpoint(scheduler),
+        num_hash_lookahead_tokens=getattr(
+            scheduler, "num_hash_lookahead_tokens", 0
+        ),
+    )
+    if last_cache_position < tail_boundary < request.num_prompt_tokens:
+        if start < tail_boundary < end:
+            end = tail_boundary
+    return max(end - start, 0)
 
 
 @when_imported("vllm_ascend.patch.platform.patch_mamba_block_aligned_split")
@@ -88,6 +132,17 @@ def patch_mamba_block_aligned_split(mod):
                         num_new_tokens = chunked_tokens
                 elif num_computed_tokens < last_cache_position < scheduled_end:
                     num_new_tokens = last_cache_position - num_computed_tokens
+                # Fine-grained hits need a state page at the prompt's last
+                # hash boundary, and a mid-block start must re-align.
+                if getattr(self, "mamba_partial_cache_hit", False):
+                    num_new_tokens = _clip_to_partial_stops(
+                        self,
+                        request,
+                        num_computed_tokens,
+                        num_new_tokens,
+                        last_cache_position,
+                        block_size,
+                    )
             return num_new_tokens
 
         # Also suppress the backoff when this step carries no external load.
