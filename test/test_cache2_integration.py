@@ -595,6 +595,8 @@ def test_ec_store_configures_capacity_and_local_geometry(
         "create_device": lambda: device,
         "_get_store_io_sizes": lambda shard, block: (shard, block),
         "_get_store_gc_block_size": lambda _pipeline, _sizes, _shard, block: block,
+        "_scheduler_read_unique_id": lambda prefix: "engine",
+        "_worker_generate_unique_id": lambda prefix: "engine",
         "logger": Mock(),
     }
     exec(
@@ -614,7 +616,7 @@ def test_ec_store_configures_capacity_and_local_geometry(
         ec_config={
             "ucm_connector_name": "UcmPipelineStore",
             "ucm_connector_config": {},
-            "encoder_cache_config": {"store_unique_id": "engine.ec.dp0"},
+            "encoder_cache_config": {},
         },
         device_id=5 if worker else -1,
     )

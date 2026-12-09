@@ -42,8 +42,9 @@ from vllm.distributed.parallel_state import (
 )
 
 from ucm.integration.vllm.ec.common import (
-    ECItemKey,
+    DEFAULT_CHUNK_BYTES_KB,
     ECLoadSpec,
+    ECTensorInfo,
     EncoderCacheLayout,
     EncoderCacheLayoutError,
     PendingSaveHandle,
@@ -52,9 +53,9 @@ from ucm.integration.vllm.ec.common import (
     UCMEncoderCacheError,
     UCMECWorkerMetadata,
     build_ec_hash_meta,
-    make_chunk_ids,
+    get_video_pruning_spec,
+    resolve_configured_encoder_widths,
     resolve_encoder_cache_layout,
-    resolve_encoder_cache_width,
 )
 from ucm.integration.vllm.ec.metrics import (
     EC_METRIC_NAMES,
@@ -125,14 +126,15 @@ class UCMECConnector(ECConnectorBase):
         role: ECConnectorRole,
     ) -> None:
         super().__init__(vllm_config, role)
-        self.config = UCMECConfig.from_vllm_config(
-            vllm_config, is_producer=self.is_producer
-        )
+        self.config = UCMECConfig.from_vllm_config(vllm_config)
         self.layout = self.config.layout
         self._worker_rank = _resolve_worker_rank(role)
         self._setup_ec_metrics(vllm_config, role)
         self._store = UCMStoreV1Adapter(
-            self.config, vllm_config, role, metrics=self._metrics
+            self.config,
+            vllm_config,
+            role,
+            metrics=self._metrics,
         )
         self._scheduler: ECScheduler | None = None
         self._worker: ECWorker | None = None
@@ -162,16 +164,18 @@ class UCMECConnector(ECConnectorBase):
 
         logger.info(
             "Initialized UCMECConnector: role=%s, producer=%s, consumer=%s, "
-            "epd=%s, width=%d, dtype=%s, rows_per_chunk=%d, chunk_bytes=%d, "
-            "save_rank=%s, metrics=%s, store_metrics_owner=%s",
+            "epd=%s, dtype=%s, chunk_bytes=%d, pruning=%s, "
+            "configured_hidden_dim=%s, configured_hidden_dims=%s, save_rank=%s, "
+            "metrics=%s, store_metrics_owner=%s",
             role.name,
             self.is_producer,
             self.is_consumer,
             self.config.enable_epd_disaggregate,
-            self.layout.width,
             self.layout.dtype,
-            self.layout.rows_per_chunk,
             self.layout.chunk_bytes,
+            self.config.pruning_spec,
+            self.config.configured_hidden_dim,
+            self.config.configured_hidden_dims or None,
             save_rank,
             self._metrics.enabled,
             "ec" if self._include_store_metrics else "kv",
@@ -325,6 +329,9 @@ class UCMECConnector(ECConnectorBase):
         del kwargs
         assert self._worker is not None
         if not (self.config.enable_epd_disaggregate and self.is_producer):
+            self._worker.start_save_caches(
+                encoder_cache, UCMECConnectorMetadata()
+            )
             return
         if not self._worker.is_save_rank or encoder_cache is None:
             self._worker.start_save_caches(
@@ -446,9 +453,10 @@ class UCMECConnector(ECConnectorBase):
 
 
 __all__ = [
+    "DEFAULT_CHUNK_BYTES_KB",
     "EC_METRIC_NAMES",
-    "ECItemKey",
     "ECLoadSpec",
+    "ECTensorInfo",
     "ECMetricsRecorder",
     "EncoderCacheLayout",
     "EncoderCacheLayoutError",
@@ -466,8 +474,8 @@ __all__ = [
     "build_ec_prom_metrics",
     "create_ucm_ec_store",
     "get_ec_metric_definitions",
+    "get_video_pruning_spec",
     "has_ucm_kv_connector",
-    "make_chunk_ids",
+    "resolve_configured_encoder_widths",
     "resolve_encoder_cache_layout",
-    "resolve_encoder_cache_width",
 ]

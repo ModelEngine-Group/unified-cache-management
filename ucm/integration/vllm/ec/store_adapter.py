@@ -22,7 +22,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 #
-"""Item-level UCM StoreV1 adapter for the vLLM encoder-cache connector."""
+"""Item-level UCM StoreV1 adapter for fixed-byte EC storage."""
 
 from __future__ import annotations
 
@@ -46,14 +46,13 @@ from ucm.integration.vllm.device import (
     get_ucm_worker_torch_device,
 )
 from ucm.integration.vllm.ec.common import (
-    ECItemKey,
     ECLoadSpec,
+    ECTensorInfo,
     EncoderCacheLayout,
     EncoderCacheLayoutError,
     PendingSaveHandle,
     UCMECConfig,
     UCMEncoderCacheError,
-    make_chunk_ids,
 )
 from ucm.integration.vllm.request_hasher import RequestHasher
 from ucm.integration.vllm.ucm_connector import (
@@ -82,15 +81,13 @@ def create_ucm_ec_store(
     ec_config: UCMECConfig | dict[str, Any],
     device_id: int,
 ) -> UcmKVStoreBaseV1:
-    """Create a UCM StoreV1 instance configured for fixed-chunk EC I/O."""
+    """Create a UCM StoreV1 instance configured for fixed-byte chunk EC I/O."""
     if isinstance(ec_config, UCMECConfig):
         name = ec_config.store_connector_name
         store_config = dict(ec_config.store_connector_config)
-        unique_id = ec_config.store_unique_id
     else:
         name = ec_config["ucm_connector_name"]
         store_config = dict(ec_config["ucm_connector_config"])
-        unique_id = ec_config["encoder_cache_config"].get("store_unique_id")
     if "use_gdr" in store_config:
         logger.warning("UCM EC ignores configured use_gdr; GDR is disabled.")
 
@@ -116,12 +113,11 @@ def create_ucm_ec_store(
 
     parallel_config = vllm_config.parallel_config
     dp_rank = parallel_config.data_parallel_rank
-    if unique_id is None:
-        if role == ECConnectorRole.WORKER:
-            unique_id = _worker_generate_unique_id(prefix="ucm_ec")
-        else:
-            unique_id = _scheduler_read_unique_id(prefix="ucm_ec")
-        unique_id = f"{unique_id}.ec.dp{dp_rank}"
+    if role == ECConnectorRole.WORKER:
+        unique_id = _worker_generate_unique_id(prefix="ucm_ec")
+    else:
+        unique_id = _scheduler_read_unique_id(prefix="ucm_ec")
+    unique_id = f"{unique_id}.ec.dp{dp_rank}"
 
     gc_owner = role == ECConnectorRole.SCHEDULER and dp_rank == 0
     local_count = cache_rank_count(parallel_config)
@@ -167,7 +163,7 @@ def create_ucm_ec_store(
 
 
 class UCMStoreV1Adapter:
-    """Object-level EC storage adapter backed by fixed-chunk UCM StoreV1."""
+    """Item-level EC storage adapter backed by fixed-byte UCM StoreV1."""
 
     def __init__(
         self,
@@ -217,25 +213,68 @@ class UCMStoreV1Adapter:
         )
 
         logger.info(
-            "Initialized UCMStoreV1Adapter: role=%s, hash_seed=%s, "
-            "chunk_rows=%d, chunk_bytes=%d",
+            "Initialized UCM StoreV1 for encoder cache: role=%s, "
+            "hash_seed=%s, chunk_bytes=%d",
             role.name,
             self._hasher.seed.hex(),
-            self._layout.rows_per_chunk,
             self._layout.chunk_bytes,
         )
         logger.debug("UCM EC hash_meta=%s", config.hash_meta)
 
-    def make_item_key(self, identifier: str, num_embeds: int) -> ECItemKey:
-        chunk_ids = make_chunk_ids(
-            identifier=identifier,
+    def _build_tensor_info(
+        self, identifier: str, num_embeds: int, width: int
+    ) -> ECTensorInfo:
+        if num_embeds <= 0:
+            raise EncoderCacheLayoutError(
+                f"Encoder-cache item {identifier!r} must have at least one row, "
+                f"got {num_embeds}."
+            )
+        if width <= 0:
+            raise EncoderCacheLayoutError(
+                f"Encoder-cache item {identifier!r} must have positive width, "
+                f"got {width}."
+            )
+        chunk_bytes = self._layout.chunk_bytes
+        payload_bytes = num_embeds * width * int(self._layout.dtype.itemsize)
+        num_full_chunks, tail_bytes = divmod(payload_bytes, chunk_bytes)
+        num_chunks = num_full_chunks + (1 if tail_bytes else 0)
+        return ECTensorInfo(
             num_embeds=num_embeds,
-            layout=self._layout,
-            hasher=self._hasher,
+            width=width,
+            payload_bytes=payload_bytes,
+            num_chunks=num_chunks,
+            num_full_chunks=num_full_chunks,
+            tail_bytes=tail_bytes,
         )
-        return ECItemKey(
-            identifier=identifier,
-            num_embeds=num_embeds,
+
+    def _make_chunk_ids(
+        self, identifier: str, tensor_info: ECTensorInfo
+    ) -> tuple[bytes, ...]:
+        if not identifier:
+            raise EncoderCacheLayoutError(
+                "Encoder-cache identifier must not be empty."
+            )
+        return tuple(
+            self._hasher(
+                (
+                    tensor_info.width,
+                    str(self._layout.dtype),
+                    ("bytes", self._layout.chunk_bytes),
+                    identifier,
+                    tensor_info.num_embeds,
+                    chunk_index,
+                )
+            )
+            for chunk_index in range(tensor_info.num_chunks)
+        )
+
+    def make_load_spec(
+        self, identifier: str, num_embeds: int, width: int
+    ) -> ECLoadSpec:
+        tensor_info = self._build_tensor_info(identifier, num_embeds, width)
+        chunk_ids = self._make_chunk_ids(identifier, tensor_info)
+        return ECLoadSpec(
+            tensor_info=tensor_info,
             chunk_ids=chunk_ids,
         )
 
@@ -243,12 +282,12 @@ class UCMStoreV1Adapter:
     # Scheduler-side operations
     # ==============================
 
-    def has_item(self, key: ECItemKey) -> bool:
+    def has_item(self, spec: ECLoadSpec) -> bool:
         assert self._store is not None
         start = time.perf_counter()
         try:
-            last = self._store.lookup_on_prefix(list(key.chunk_ids))
-            return last == len(key.chunk_ids) - 1
+            last = self._store.lookup_on_prefix(list(spec.chunk_ids))
+            return last == len(spec.chunk_ids) - 1
         finally:
             if self._metrics is not None:
                 self._metrics.observe(
@@ -256,51 +295,61 @@ class UCMStoreV1Adapter:
                     (time.perf_counter() - start) * 1e3,
                 )
 
-    def lookup_items(self, keys: Sequence[ECItemKey]) -> list[bool]:
-        if not keys:
+    def batched_has_items(self, specs: Sequence[ECLoadSpec]) -> list[bool]:
+        """Batch-check multiple EC items in one Store lookup.
+
+        Currently only used by ``EPDPolicy.ensure_available()`` to probe all
+        uncovered items of a request in a single round-trip.
+        """
+        if not specs:
             return []
         assert self._store is not None
-        flat_ids: list[bytes] = []
-        for key in keys:
-            flat_ids.extend(key.chunk_ids)
+        unique_ids = list(
+            dict.fromkeys(cid for spec in specs for cid in spec.chunk_ids)
+        )
+        if not unique_ids:
+            return [True for _ in specs]
         start = time.perf_counter()
         try:
-            chunk_hits = self._store.lookup(flat_ids)
+            chunk_hits = self._store.lookup(unique_ids)
         finally:
             if self._metrics is not None:
                 self._metrics.observe(
                     "ec_lookup_duration_ms",
                     (time.perf_counter() - start) * 1e3,
                 )
-        results: list[bool] = []
-        offset = 0
-        for key in keys:
-            count = len(key.chunk_ids)
-            results.append(bool(all(chunk_hits[offset : offset + count])))
-            offset += count
-        return results
+        hit_by_id = dict(zip(unique_ids, (bool(hit) for hit in chunk_hits)))
+        return [
+            all(hit_by_id[cid] for cid in spec.chunk_ids) for spec in specs
+        ]
 
-    def prefetch_items(self, keys: Sequence[ECItemKey]) -> None:
-        if not keys:
+    def prefetch_items(self, specs: Sequence[ECLoadSpec]) -> None:
+        if not specs:
             return
         assert self._store is not None
-        flat_ids: list[bytes] = []
-        for key in keys:
-            flat_ids.extend(key.chunk_ids)
-        if flat_ids:
-            self._store.prefetch(flat_ids)
+        unique_ids = list(
+            dict.fromkeys(cid for spec in specs for cid in spec.chunk_ids)
+        )
+        if unique_ids:
+            self._store.prefetch(unique_ids)
 
     # ==============================
     # Worker-side operations
     # ==============================
 
     def _chunk_addresses(
-        self, tensor: torch.Tensor, num_chunks: int
+        self,
+        base_ptr: int,
+        num_chunks: int,
+        tail_ptr: int | None = None,
     ) -> np.ndarray:
         offsets = np.arange(num_chunks, dtype=np.uint64)
         offsets *= np.uint64(self._layout.chunk_bytes)
-        offsets += np.uint64(tensor.data_ptr())
-        return offsets.reshape(-1, 1)
+        offsets += np.uint64(base_ptr)
+        addrs = offsets.reshape(-1, 1)
+        if tail_ptr is not None:
+            addrs[-1, 0] = np.uint64(tail_ptr)
+        return addrs
 
     def _get_load_event_handle(self) -> int:
         assert self._transfer_device is not None
@@ -318,15 +367,14 @@ class UCMStoreV1Adapter:
     def _validate_encoder_tensor(
         self, identifier: str, tensor: torch.Tensor
     ) -> None:
-        if tensor.ndim != 2 or int(tensor.shape[0]) <= 0:
+        if (
+            tensor.ndim != 2
+            or int(tensor.shape[0]) <= 0
+            or int(tensor.shape[1]) <= 0
+        ):
             raise EncoderCacheLayoutError(
                 f"Encoder cache {identifier!r} must be a non-empty 2-D tensor, "
                 f"got shape {tuple(tensor.shape)}."
-            )
-        if int(tensor.shape[1]) != self._layout.width:
-            raise EncoderCacheLayoutError(
-                f"Encoder cache {identifier!r} has width {tensor.shape[1]}, "
-                f"expected {self._layout.width}."
             )
         if tensor.dtype != self._layout.dtype:
             raise EncoderCacheLayoutError(
@@ -345,22 +393,28 @@ class UCMStoreV1Adapter:
         *,
         failed_ids: set[str] | None = None,
     ) -> tuple[str, Exception] | None:
-        """Submit all non-resident loads, then drain every submitted task.
+        """Submit all non-resident fixed-byte loads, then drain every task.
 
-        Note: In vLLM's ``ActiveECConnector.maybe_get_output``, ``start_load_caches``
-        executes before the ``try/finally`` block that collects
-        ``get_ec_connector_stats()``. Therefore ``ec_load_submit_errors_total`` and
-        ``ec_load_wait_errors_total`` recorded before fail-fast raises are only
-        exported via ``multiproc`` mirroring (or once upstream moves
-        ``start_load_caches`` inside ``try/finally``).
+        Full chunks DMA directly into the exact-sized destination tensor
+        ``[num_embeds, width]``. Only a partial tail chunk stages through a
+        temporary ``chunk_bytes`` ``uint8`` buffer, eliminating permanent HBM
+        padding overhead.
         """
         assert self._store is not None
         assert self._device is not None
         assert self._transfer_device is not None
 
-        rows = self._layout.rows_per_chunk
-        width = self._layout.width
-        pending: list[tuple[str, ECLoadSpec, torch.Tensor, Task, int]] = []
+        chunk_bytes = self._layout.chunk_bytes
+        pending: list[
+            tuple[
+                str,
+                ECTensorInfo,
+                torch.Tensor,
+                torch.Tensor | None,
+                Task,
+                int,
+            ]
+        ] = []
         step_failed: set[str] = set()
         wait_error: tuple[str, Exception] | None = None
         skipped_items = 0
@@ -371,29 +425,40 @@ class UCMStoreV1Adapter:
                 if identifier in encoder_cache:
                     skipped_items += 1
                     continue
-                expected_chunks = (spec.num_embeds + rows - 1) // rows
+                tensor_info = spec.tensor_info
                 if (
-                    spec.num_embeds <= 0
-                    or len(spec.chunk_ids) != expected_chunks
+                    tensor_info.num_embeds <= 0
+                    or tensor_info.width <= 0
+                    or len(spec.chunk_ids) != tensor_info.num_chunks
                 ):
                     raise EncoderCacheLayoutError(
                         f"Invalid load metadata for {identifier!r}: "
-                        f"num_embeds={spec.num_embeds}, "
+                        f"num_embeds={tensor_info.num_embeds}, "
+                        f"width={tensor_info.width}, "
                         f"chunks={len(spec.chunk_ids)}, "
-                        f"expected_chunks={expected_chunks}."
+                        f"expected_chunks={tensor_info.num_chunks}."
                     )
 
-                storage = torch.empty(
-                    (expected_chunks, rows, width),
+                out = torch.empty(
+                    (tensor_info.num_embeds, tensor_info.width),
                     dtype=self._layout.dtype,
                     device=self._device,
                 )
-                dst_addrs = self._chunk_addresses(storage, expected_chunks)
+                tail: torch.Tensor | None = None
+                if tensor_info.tail_bytes:
+                    tail = torch.empty(
+                        chunk_bytes, dtype=torch.uint8, device=self._device
+                    )
+                dst_addrs = self._chunk_addresses(
+                    out.data_ptr(),
+                    tensor_info.num_chunks,
+                    tail.data_ptr() if tail is not None else None,
+                )
                 event_handle = self._get_load_event_handle()
                 try:
                     task = self._store.load_data(
                         list(spec.chunk_ids),
-                        [0] * expected_chunks,
+                        [0] * tensor_info.num_chunks,
                         dst_addrs,
                         prerequisite_handle=event_handle,
                     )
@@ -408,7 +473,7 @@ class UCMStoreV1Adapter:
                         "Failed to submit EC load: stage=load_submit, "
                         "identifier=%s, chunks=%d, error=%s",
                         identifier,
-                        expected_chunks,
+                        tensor_info.num_chunks,
                         exc,
                     )
                     if logger.isEnabledFor(logging.DEBUG):
@@ -420,7 +485,16 @@ class UCMStoreV1Adapter:
                     raise UCMEncoderCacheError(
                         identifier, "Failed to load encoder cache item"
                     ) from exc
-                pending.append((identifier, spec, storage, task, event_handle))
+                pending.append(
+                    (
+                        identifier,
+                        tensor_info,
+                        out,
+                        tail,
+                        task,
+                        event_handle,
+                    )
+                )
         finally:
             submit_ms = (time.perf_counter() - submit_start) * 1e3
             wait_start = time.perf_counter()
@@ -428,28 +502,34 @@ class UCMStoreV1Adapter:
             total_chunks = 0
             total_bytes = 0
             total_payload_bytes = 0
-            itemsize = int(self._layout.dtype.itemsize)
-            for identifier, spec, storage, task, event_handle in pending:
+            for (
+                identifier,
+                tensor_info,
+                out,
+                tail,
+                task,
+                event_handle,
+            ) in pending:
                 item_start = time.perf_counter()
                 try:
                     self._store.wait(task)
-                    encoder_cache[identifier] = storage.view(-1, width)[
-                        : spec.num_embeds
-                    ]
+                    if tail is not None:
+                        out.reshape(-1).view(torch.uint8)[
+                            tensor_info.num_full_chunks * chunk_bytes :
+                        ].copy_(tail[: tensor_info.tail_bytes])
+                    encoder_cache[identifier] = out
                     loaded_items += 1
-                    item_chunks = len(spec.chunk_ids)
-                    item_bytes = item_chunks * self._layout.chunk_bytes
-                    payload_bytes = spec.num_embeds * width * itemsize
-                    total_chunks += item_chunks
+                    item_bytes = tensor_info.num_chunks * chunk_bytes
+                    total_chunks += tensor_info.num_chunks
                     total_bytes += item_bytes
-                    total_payload_bytes += payload_bytes
+                    total_payload_bytes += tensor_info.payload_bytes
                     logger.debug(
-                        "EC load item %s: shape=[%d, %d], chunks=%d, bytes=%d, "
-                        "wait_ms=%.2f",
+                        "EC load item %s: shape=[%d, %d], chunks=%d, "
+                        "bytes=%d, wait_ms=%.2f",
                         identifier,
-                        spec.num_embeds,
-                        width,
-                        item_chunks,
+                        tensor_info.num_embeds,
+                        tensor_info.width,
+                        tensor_info.num_chunks,
                         item_bytes,
                         (time.perf_counter() - item_start) * 1e3,
                     )
@@ -464,7 +544,7 @@ class UCMStoreV1Adapter:
                         "Failed to load EC item: stage=load_wait, "
                         "identifier=%s, chunks=%d, error=%s",
                         identifier,
-                        len(spec.chunk_ids),
+                        tensor_info.num_chunks,
                         exc,
                     )
                     if logger.isEnabledFor(logging.DEBUG):
@@ -511,37 +591,40 @@ class UCMStoreV1Adapter:
         identifier: str,
         tensor: torch.Tensor,
     ) -> PendingSaveHandle | None:
-        """Validate tensor, pad tail if needed, fence with event, and submit dump."""
+        """Validate tensor, zero-pad byte tail if needed, fence event, and dump."""
         assert self._store is not None
         assert self._transfer_device is not None
 
         save_start = time.perf_counter()
         self._validate_encoder_tensor(identifier, tensor)
 
-        num_embeds = int(tensor.shape[0])
-        rows = self._layout.rows_per_chunk
-        width = self._layout.width
-        chunk_ids = make_chunk_ids(
-            identifier=identifier,
-            num_embeds=num_embeds,
-            layout=self._layout,
-            hasher=self._hasher,
+        chunk_bytes = self._layout.chunk_bytes
+        tensor_info = self._build_tensor_info(
+            identifier, int(tensor.shape[0]), int(tensor.shape[1])
         )
-        num_full_chunks, tail_rows = divmod(num_embeds, rows)
+        chunk_ids = self._make_chunk_ids(identifier, tensor_info)
 
         event_handle = 0
         try:
-            src_addrs = self._chunk_addresses(tensor, len(chunk_ids))
             pinned: tuple[torch.Tensor, ...] = (tensor,)
-            if tail_rows:
+            tail_ptr: int | None = None
+            if tensor_info.tail_bytes:
                 tail = torch.zeros(
-                    (rows, width),
-                    dtype=tensor.dtype,
+                    chunk_bytes,
+                    dtype=torch.uint8,
                     device=tensor.device,
                 )
-                tail[:tail_rows].copy_(tensor[num_full_chunks * rows :])
-                src_addrs[-1, 0] = np.uint64(tail.data_ptr())
+                tail[: tensor_info.tail_bytes].copy_(
+                    tensor.reshape(-1).view(torch.uint8)[
+                        tensor_info.num_full_chunks * chunk_bytes :
+                    ]
+                )
+                tail_ptr = tail.data_ptr()
                 pinned = (tensor, tail)
+
+            src_addrs = self._chunk_addresses(
+                tensor.data_ptr(), tensor_info.num_chunks, tail_ptr
+            )
 
             event_handle = self._transfer_device.get_event_handle()
             if event_handle == 0:
@@ -550,20 +633,19 @@ class UCMStoreV1Adapter:
                 )
             task = self._store.dump_data(
                 list(chunk_ids),
-                [0] * len(chunk_ids),
+                [0] * tensor_info.num_chunks,
                 src_addrs,
                 prerequisite_handle=event_handle,
             )
-            payload_bytes = num_embeds * width * int(tensor.dtype.itemsize)
             logger.debug(
-                "EC dump item %s: shape=[%d, %d], chunks=%d, tail_rows=%d, "
+                "EC dump item %s: shape=[%d, %d], chunks=%d, tail_bytes=%d, "
                 "bytes=%d, submit_ms=%.2f",
                 identifier,
-                num_embeds,
-                width,
-                len(chunk_ids),
-                tail_rows,
-                len(chunk_ids) * self._layout.chunk_bytes,
+                tensor_info.num_embeds,
+                tensor_info.width,
+                tensor_info.num_chunks,
+                tensor_info.tail_bytes,
+                tensor_info.num_chunks * chunk_bytes,
                 (time.perf_counter() - save_start) * 1e3,
             )
             return PendingSaveHandle(
@@ -571,8 +653,8 @@ class UCMStoreV1Adapter:
                 task=task,
                 pinned_tensors=pinned,
                 event_handle=event_handle,
-                num_chunks=len(chunk_ids),
-                payload_bytes=payload_bytes,
+                num_chunks=tensor_info.num_chunks,
+                payload_bytes=tensor_info.payload_bytes,
                 submitted_at=save_start,
             )
         except Exception as exc:
@@ -584,7 +666,7 @@ class UCMStoreV1Adapter:
                 "Failed to dump EC item: stage=save_submit, identifier=%s, "
                 "chunks=%d, error=%s",
                 identifier,
-                len(chunk_ids),
+                tensor_info.num_chunks,
                 exc,
             )
             if logger.isEnabledFor(logging.DEBUG):
@@ -607,7 +689,9 @@ class UCMStoreV1Adapter:
                 (time.perf_counter() - handle.submitted_at) * 1e3,
             )
 
-    def wait_saves(self, handles: Sequence[PendingSaveHandle]) -> set[str]:
+    def wait_saves(
+        self, handles: Sequence[PendingSaveHandle]
+    ) -> set[str]:
         """Block until all submitted saves finish and release their events."""
         if not handles:
             return set()

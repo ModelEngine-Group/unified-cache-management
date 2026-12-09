@@ -36,20 +36,24 @@ from vllm.distributed.ec_transfer.ec_connector.base import (
     ECConnectorWorkerMetadata,
 )
 
-from ucm.integration.vllm.request_hasher import RequestHasher
+from ucm.logger import init_logger
 from ucm.store.ucmstore_v1 import Task
 from ucm.utils import Config
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
+logger = init_logger(__name__)
+
+BYTES_PER_KB = 1024
+DEFAULT_CHUNK_BYTES_KB = 512
+CHUNK_ALIGNMENT_BYTES = 4096
 DEFAULT_EPD_TIMEOUT_MS = 30000
 DEFAULT_EPD_POLL_INTERVAL_S = 0.01
-PRODUCER_EVENT_STAGES = frozenset({"Cache", "Mooncake", "YuanRong"})
 
 
 class EncoderCacheLayoutError(ValueError):
-    """Raised when scheduler and worker cannot share one fixed EC layout."""
+    """Raised when scheduler and worker cannot share a valid EC layout."""
 
 
 class UCMEncoderCacheError(RuntimeError):
@@ -62,28 +66,29 @@ class UCMEncoderCacheError(RuntimeError):
 
 @dataclass(frozen=True, slots=True)
 class EncoderCacheLayout:
-    """Fixed-row chunk geometry for 2-D encoder cache tensors ``[N, D]``."""
+    """Store-level fixed-byte chunk layout shared across all EC tensors."""
 
-    width: int
     dtype: torch.dtype
-    rows_per_chunk: int
     chunk_bytes: int
 
 
 @dataclass(frozen=True, slots=True)
-class ECItemKey:
-    """Item-level storage key abstracting underlying Store addressing."""
+class ECTensorInfo:
+    """Derived byte and fixed-chunk geometry for one 2-D EC tensor."""
 
-    identifier: str
     num_embeds: int
-    chunk_ids: tuple[bytes, ...]
+    width: int
+    payload_bytes: int
+    num_chunks: int
+    num_full_chunks: int
+    tail_bytes: int
 
 
 @dataclass(frozen=True, slots=True)
 class ECLoadSpec:
-    """Scheduler-to-worker load specification for one encoder-cache item."""
+    """Item-level EC tensor metadata and chunk IDs shared by scheduler and worker."""
 
-    num_embeds: int
+    tensor_info: ECTensorInfo
     chunk_ids: tuple[bytes, ...]
 
 
@@ -97,7 +102,7 @@ class UCMECConnectorMetadata(ECConnectorMetadata):
 
 @dataclass
 class UCMECWorkerMetadata(ECConnectorWorkerMetadata):
-    """Per-step feedback aggregated across workers back to ECScheduler."""
+    """Per-step failure feedback aggregated across workers back to ECScheduler."""
 
     failed_load_ids: set[str] = field(default_factory=set)
     failed_save_ids: set[str] = field(default_factory=set)
@@ -148,60 +153,79 @@ def _configured_encoder_width(model: Any) -> int:
     )
 
 
-def resolve_encoder_cache_width(
-    vllm_config: Any, encoder_config: dict[str, Any]
-) -> int:
-    """Resolve fixed encoder output width and validate against measured widths."""
-    explicit = encoder_config.get("encoder_cache_hidden_dim")
-    if explicit is not None:
-        configured = _positive_int("encoder_cache_hidden_dim", explicit)
-    else:
-        configured = _configured_encoder_width(vllm_config.model_config)
+def get_video_pruning_spec(vllm_config: Any) -> tuple[str, float] | None:
+    """Return ``(method, rate)`` when multimodal video pruning is enabled."""
+    model_config = getattr(vllm_config, "model_config", None)
+    mm_config = getattr(model_config, "multimodal_config", None)
+    if mm_config is None:
+        return None
+    spec_fn = getattr(mm_config, "get_video_pruning_spec", None)
+    if callable(spec_fn):
+        spec = spec_fn()
+        if spec is None:
+            return None
+        return (str(spec[0]), float(spec[1]))
+    enabled_fn = getattr(mm_config, "is_multimodal_pruning_enabled", None)
+    if callable(enabled_fn) and enabled_fn():
+        rate = getattr(mm_config, "video_pruning_rate", None)
+        method = str(getattr(mm_config, "video_pruning_method", "evs"))
+        if rate is not None:
+            return (method, float(rate))
+    return None
 
-    transfer = getattr(vllm_config, "ec_transfer_config", None)
-    measured = getattr(transfer, "mm_encoder_output_widths", None)
-    if measured is not None and not isinstance(measured, dict):
-        raise ValueError("mm_encoder_output_widths must be a mapping.")
-    if measured:
-        widths = {
-            _positive_int(f"encoder output width for {modality}", width)
-            for modality, width in measured.items()
-        }
-        if len(widths) != 1:
+
+def resolve_configured_encoder_widths(
+    encoder_config: dict[str, Any],
+) -> tuple[int | None, dict[str, int]]:
+    """Parse optional ``encoder_cache_hidden_dim`` as uniform int or per-modality map."""
+    explicit = encoder_config.get("encoder_cache_hidden_dim")
+    if explicit is None:
+        return None, {}
+    if isinstance(explicit, dict):
+        if not explicit:
             raise ValueError(
-                "UCM EC requires one fixed encoder output width across "
-                f"modalities; got {measured!r}."
+                "encoder_cache_hidden_dim mapping must not be empty."
             )
-        width = widths.pop()
-        if configured != width:
-            raise ValueError(
-                f"Configured/inferred EC width={configured} disagrees with "
-                f"measured encoder output width={width}. Set "
-                f"encoder_cache_hidden_dim={width} consistently on E and PD "
-                "before starting their workers."
+        by_modality: dict[str, int] = {}
+        for modality, width in explicit.items():
+            if not isinstance(modality, str) or not modality:
+                raise ValueError(
+                    "encoder_cache_hidden_dim keys must be non-empty modality "
+                    f"names, got {modality!r}."
+                )
+            by_modality[modality] = _positive_int(
+                f"encoder_cache_hidden_dim[{modality!r}]", width
             )
-        return width
-    return configured
+        return None, by_modality
+    return _positive_int("encoder_cache_hidden_dim", explicit), {}
 
 
 def resolve_encoder_cache_layout(
     vllm_config: VllmConfig,
     encoder_config: dict[str, Any],
 ) -> EncoderCacheLayout:
-    """Resolve and validate the fixed-row EC chunk layout."""
+    """Resolve and validate the Store-level fixed-byte EC chunk layout."""
     model_config = vllm_config.model_config
     try:
-        width = resolve_encoder_cache_width(vllm_config, encoder_config)
-        rows_per_chunk = _positive_int("chunk_size", encoder_config["chunk_size"])
+        chunk_bytes_kb = _positive_int(
+            "chunk_bytes_kb",
+            encoder_config.get("chunk_bytes_kb", DEFAULT_CHUNK_BYTES_KB),
+        )
     except ValueError as exc:
         raise EncoderCacheLayoutError(str(exc)) from exc
 
-    dtype = model_config.dtype
-    chunk_bytes = rows_per_chunk * width * int(dtype.itemsize)
+    chunk_bytes = chunk_bytes_kb * BYTES_PER_KB
+    if chunk_bytes % CHUNK_ALIGNMENT_BYTES != 0:
+        logger.warning(
+            "EC chunk_bytes_kb=%d (%d bytes) is not a multiple of 4 KiB "
+            "(4096 bytes); Posix O_DIRECT will pad physical block size to "
+            "4096-byte alignment.",
+            chunk_bytes_kb,
+            chunk_bytes,
+        )
+
     return EncoderCacheLayout(
-        width=width,
-        dtype=dtype,
-        rows_per_chunk=rows_per_chunk,
+        dtype=model_config.dtype,
         chunk_bytes=chunk_bytes,
     )
 
@@ -220,7 +244,12 @@ def build_ec_hash_meta(
     vllm_config: VllmConfig,
     encoder_config: dict[str, Any],
 ) -> str:
-    """Build EC hash namespace metadata isolated from KV topology settings."""
+    """Build EC hash namespace metadata isolated from KV topology settings.
+
+    Preserves the ``ucm:ec:v2`` seed format for non-pruning deployments, and
+    salts with ``(method, rate)`` whenever multimodal pruning is enabled
+    (``MultiModalConfig.compile_factors()`` ignores pruning fields).
+    """
     model_config = getattr(vllm_config, "model_config", None)
     hf_config = getattr(model_config, "hf_config", None)
     explicit = encoder_config.get("cache_namespace")
@@ -241,49 +270,20 @@ def build_ec_hash_meta(
     deepstack_indexes = tuple(
         getattr(vision_config, "deepstack_visual_indexes", None) or ()
     )
+    parts: tuple[Any, ...] = ("ucm:ec:v2", namespace_source, deepstack_indexes)
+    pruning_spec = get_video_pruning_spec(vllm_config)
+    if pruning_spec is not None:
+        parts = (*parts, pruning_spec)
     return json.dumps(
-        ("ucm:ec:v2", namespace_source, deepstack_indexes),
+        parts,
         ensure_ascii=False,
         separators=(",", ":"),
     )
 
 
-def make_chunk_ids(
-    *,
-    identifier: str,
-    num_embeds: int,
-    layout: EncoderCacheLayout,
-    hasher: RequestHasher,
-) -> tuple[bytes, ...]:
-    """Compute deterministic fixed-row chunk IDs for an EC item."""
-    if not identifier:
-        raise EncoderCacheLayoutError(
-            "Encoder-cache identifier must not be empty."
-        )
-    if num_embeds <= 0:
-        raise EncoderCacheLayoutError(
-            f"Encoder-cache item {identifier!r} must have at least one row, "
-            f"got {num_embeds}."
-        )
-    num_chunks = (num_embeds + layout.rows_per_chunk - 1) // layout.rows_per_chunk
-    return tuple(
-        hasher(
-            (
-                layout.width,
-                str(layout.dtype),
-                layout.rows_per_chunk,
-                identifier,
-                num_embeds,
-                chunk_index,
-            )
-        )
-        for chunk_index in range(num_chunks)
-    )
-
-
 @dataclass(frozen=True, slots=True)
 class UCMECConfig:
-    """Validated, immutable configuration for UCM EC connector components."""
+    """Validated, immutable configuration for UCM EC connector."""
 
     store_connector_name: str
     store_connector_config: dict[str, Any]
@@ -293,7 +293,9 @@ class UCMECConfig:
     epd_timeout_ms: int
     epd_poll_interval_s: float = DEFAULT_EPD_POLL_INTERVAL_S
     enable_event_sync: bool = True
-    store_unique_id: str | None = None
+    configured_hidden_dim: int | None = None
+    configured_hidden_dims: dict[str, int] = field(default_factory=dict)
+    pruning_spec: tuple[str, float] | None = None
     metrics_launch_config: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -301,25 +303,21 @@ class UCMECConfig:
         return self.epd_timeout_ms / 1000.0
 
     @classmethod
-    def from_vllm_config(
-        cls,
-        vllm_config: VllmConfig,
-        *,
-        is_producer: bool,
-    ) -> UCMECConfig:
-        """Parse and fail-fast validate all EC connector settings at startup."""
-        mm_config = vllm_config.model_config.multimodal_config
-        if mm_config is not None and mm_config.is_multimodal_pruning_enabled():
-            raise EncoderCacheLayoutError(
-                "UCM EC does not support multimodal pruning."
-            )
-
+    def from_vllm_config(cls, vllm_config: VllmConfig) -> UCMECConfig:
+        """Parse and validate EC connector settings."""
         ec_config = Config.load_ec_config(vllm_config.ec_transfer_config)
         encoder_config = ec_config["encoder_cache_config"]
+
         store_name = ec_config["ucm_connector_name"]
         store_config = dict(ec_config["ucm_connector_config"])
-
         layout = resolve_encoder_cache_layout(vllm_config, encoder_config)
+
+        try:
+            configured_hidden_dim, configured_hidden_dims = (
+                resolve_configured_encoder_widths(encoder_config)
+            )
+        except ValueError as exc:
+            raise EncoderCacheLayoutError(str(exc)) from exc
 
         enable_epd = encoder_config.get("enable_epd_disaggregate", False)
         if not isinstance(enable_epd, bool):
@@ -333,17 +331,6 @@ class UCMECConfig:
         enable_event_sync = encoder_config.get("enable_event_sync", True)
         if not isinstance(enable_event_sync, bool):
             raise ValueError("enable_event_sync must be a bool.")
-
-        pipeline = str(store_config.get("store_pipeline", ""))
-        if is_producer and (
-            store_name != "UcmPipelineStore"
-            or pipeline.split("|")[0] not in PRODUCER_EVENT_STAGES
-        ):
-            raise ValueError(
-                "UCM EC asynchronous saves require UcmPipelineStore with a "
-                "Cache, Mooncake, or YuanRong first stage that queues "
-                "prerequisite event waits."
-            )
 
         metrics_launch_config: dict[str, Any] = {}
         for key in ("enable_metrics", "metrics_config_path", "metrics_config"):
@@ -360,6 +347,8 @@ class UCMECConfig:
             enable_epd_disaggregate=enable_epd,
             epd_timeout_ms=epd_timeout_ms,
             enable_event_sync=enable_event_sync,
-            store_unique_id=encoder_config.get("store_unique_id"),
+            configured_hidden_dim=configured_hidden_dim,
+            configured_hidden_dims=configured_hidden_dims,
+            pruning_spec=get_video_pruning_spec(vllm_config),
             metrics_launch_config=metrics_launch_config,
         )

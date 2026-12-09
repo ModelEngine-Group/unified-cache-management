@@ -25,8 +25,9 @@
 """Internal components of the UCM vLLM encoder-cache connector."""
 
 from ucm.integration.vllm.ec.common import (
-    ECItemKey,
+    DEFAULT_CHUNK_BYTES_KB,
     ECLoadSpec,
+    ECTensorInfo,
     EncoderCacheLayout,
     EncoderCacheLayoutError,
     PendingSaveHandle,
@@ -35,9 +36,9 @@ from ucm.integration.vllm.ec.common import (
     UCMEncoderCacheError,
     UCMECWorkerMetadata,
     build_ec_hash_meta,
-    make_chunk_ids,
+    get_video_pruning_spec,
+    resolve_configured_encoder_widths,
     resolve_encoder_cache_layout,
-    resolve_encoder_cache_width,
 )
 from ucm.integration.vllm.ec.metrics import (
     EC_METRIC_NAMES,
@@ -60,9 +61,10 @@ from ucm.integration.vllm.ec.store_adapter import (
 from ucm.integration.vllm.ec.worker import ECWorker
 
 __all__ = [
+    "DEFAULT_CHUNK_BYTES_KB",
     "EC_METRIC_NAMES",
-    "ECItemKey",
     "ECLoadSpec",
+    "ECTensorInfo",
     "ECMetricsRecorder",
     "ECScheduler",
     "ECWorker",
@@ -82,8 +84,8 @@ __all__ = [
     "build_ec_prom_metrics",
     "create_ucm_ec_store",
     "get_ec_metric_definitions",
+    "get_video_pruning_spec",
     "has_ucm_kv_connector",
-    "make_chunk_ids",
+    "resolve_configured_encoder_widths",
     "resolve_encoder_cache_layout",
-    "resolve_encoder_cache_width",
 ]
