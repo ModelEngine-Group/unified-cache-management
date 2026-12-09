@@ -23,3 +23,9 @@ compatibility without starting a service or loading checkpoint weights.
 Use `--mode inspect` for structure checks or `--mode roundtrip` for storage IO.
 See the [sglang-model-check README](ucm_toolkit/tools/sglang_model_check/README.md)
 for usage and validation scope.
+
+`vllm-model-check` checks MRV2 parallel KV layout and UCM cache roundtrips
+without accelerator cards. It uses a matching vLLM 0.34.0 platform stack and
+local model metadata. See the
+[vllm-model-check README](ucm_toolkit/tools/vllm_model_check/README.md)
+for setup and matrix commands.

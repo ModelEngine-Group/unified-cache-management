@@ -7,7 +7,6 @@ import os
 import subprocess
 import sys
 from dataclasses import dataclass
-from pathlib import Path
 
 
 @dataclass(frozen=True)
@@ -25,7 +24,7 @@ class RankCoords:
     dcp_size: int
 
 
-def launch(args) -> bool:
+def launch(args, argv: list[str]) -> bool:
     """Supervise all TP x PCP x PP worker ranks with single-node torchrun."""
     world_size = args.tp * args.pcp * args.pp
     if "RANK" in os.environ:
@@ -47,8 +46,9 @@ def launch(args) -> bool:
             "torch.distributed.run",
             "--standalone",
             f"--nproc-per-node={world_size}",
-            str(Path(__file__).with_name("run.py")),
-            *sys.argv[1:],
+            "--module",
+            f"{__package__}.run",
+            *argv,
         ],
         check=True,
     )

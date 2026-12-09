@@ -64,7 +64,7 @@ def build_kv_transfer_config(args, store_root: Path):
 
     pd_child = dict(
         kv_connector="MockPDHandshakeConnector",
-        kv_connector_module_path="mock_pd_connector",
+        kv_connector_module_path=f"{__package__}.mock_pd_connector",
         kv_role=kv_role,
         kv_load_failure_policy="fail",
         kv_connector_extra_config={},
@@ -551,7 +551,7 @@ def allocate(
     schedule_resolver=None,
     chunk_size: int | None = None,
 ):
-    from parallel import gather
+    from .parallel import gather
     from vllm.config import set_current_vllm_config
     from vllm.distributed import (
         destroy_distributed_environment,

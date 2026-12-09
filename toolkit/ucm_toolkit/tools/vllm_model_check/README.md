@@ -1,8 +1,16 @@
-# MRV2 Parallel Model-Check (UCM v1 & v2)
+# vLLM MRV2 Parallel Model-Check
 
 Card-less MRV2 verification harness for testing UCM connector parallel topologies
 (`TP`, `PP`, `PCP`, `DCP`, and their combinations) across **both v1 and v2**
 connectors without circularly depending on UCM's internal layout logic.
+`--connector v2` requires UCM's v2 Connector module in the Python environment.
+
+Use `ucm-toolkit run vllm-model-check --help` after installing the toolkit.
+For the source commands below, run from the repository root and set:
+
+```bash
+export PYTHONPATH="$PWD/toolkit:$PWD${PYTHONPATH:+:$PYTHONPATH}"
+```
 
 ## How it works
 
@@ -92,7 +100,7 @@ runtime SoC and must match the installed Ascend software stack and
 
 ```bash
 export UCM_V2_MODEL_ROOT=/home/qyh/ucm-a2-quant-models
-python test/suites/E2E/connector/model_check/fetch_models.py \
+python -m ucm_toolkit.tools.vllm_model_check.fetch_models \
   --out "$UCM_V2_MODEL_ROOT"
 ```
 
@@ -102,11 +110,11 @@ the same output directory to add them to the existing manifest.
 
 ```bash
 # Additional aliases for A3
-python test/suites/E2E/connector/model_check/fetch_models.py --out "$UCM_V2_MODEL_ROOT" \
+python -m ucm_toolkit.tools.vllm_model_check.fetch_models --out "$UCM_V2_MODEL_ROOT" \
   --models deepseek-v4.1-flash-w4a8 minimax-m3-eagle3-gqa kimi-k3-dspark-mla
 
 # Aliases for 950DT
-python test/suites/E2E/connector/model_check/fetch_models.py --out "$UCM_V2_MODEL_ROOT" \
+python -m ucm_toolkit.tools.vllm_model_check.fetch_models --out "$UCM_V2_MODEL_ROOT" \
   --models glm-5.3-950dt glm-5.3-flash-950dt minimax-m3-950dt minimax-m3-eagle3-gqa \
   deepseek-v4-flash-950dt deepseek-v4.1-flash-950dt kimi-k3-950dt kimi-k3-dspark-950dt \
   qwen3.8-27b-950dt qwen3.8-flash-next-950dt
@@ -115,11 +123,10 @@ python test/suites/E2E/connector/model_check/fetch_models.py --out "$UCM_V2_MODE
 ### 2. Run checks
 
 ```bash
-export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
 export TRITON_ASCEND_ARCH=Ascend910B3
 
 # Single custom parallel check (v1, PP2 x TP2 x PCP2)
-python test/suites/E2E/connector/model_check/run.py \
+python -m ucm_toolkit.tools.vllm_model_check.run \
   --connector v1 \
   --platform ascend-sim --ascend-soc A2 \
   --quantization ascend --kv-cache-dtype int8 --indexer-kv-dtype int8 \
@@ -134,8 +141,7 @@ export UCM_V2_MODEL_ROOT=/home/qyh/ucm-a2-quant-models
 export UCM_MODEL_CHECK_PLATFORM=ascend
 export UCM_MODEL_CHECK_CONNECTOR=v1
 export UCM_MODEL_CHECK_ASCEND_PROFILE=smoke
-python -m pytest -c test/pytest.ini --confcutdir=test/suites/E2E/connector -o addopts= -vs \
-  test/suites/E2E/connector/test_parallel_model_check.py
+python -m pytest -vs toolkit/tests/test_parallel_model_check.py
 ```
 
 On the corresponding A3 or 950DT stack, select `a3` or `950dt`, set
@@ -150,7 +156,7 @@ scheduler's default sparse policy. Both cases keep the same cold-prefill
 budget and verify the loaded KV and state byte-for-byte.
 
 For an asynchronous v1 Dump path, add `--dump-delay-polls 64` to a GLM-5.3
-`run.py` command. The harness requires a pending Dump when it schedules a
+runner command. The harness requires a pending Dump when it schedules a
 second prefill request and checks that the source bytes remain intact until the
 Store consumes them. It also resolves the pending source addresses back to
 native block IDs and checks that aborting the first request leaves those blocks
@@ -165,5 +171,5 @@ state pre-copy (`checkpoint -> running`) on the promotion step before running
 the byte-for-byte oracle.
 
 For a run with UCM runtime patches disabled, pass `--no-enable-ucm-patch` to
-`run.py` or set `ENABLE_UCM_PATCH=0` in the environment. The command-line
+the runner or set `ENABLE_UCM_PATCH=0` in the environment. The command-line
 option takes precedence over the environment variable.
