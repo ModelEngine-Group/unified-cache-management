@@ -69,7 +69,10 @@ Status PosixFile::Rename(const std::string& newName)
     auto ret = rename(path_.c_str(), newName.c_str());
     auto eno = errno;
     if (ret != 0) [[unlikely]] {
-        if (eno == ENOENT) { return Status::NotFound(); }
+        if (eno == ENOENT || eno == ESTALE) { return Status::NotFound(); }
+        if (eno == ENOSPC || eno == EDQUOT) {
+            return FileError("rename", path_, eno, Status::NoSpace());
+        }
         return FileError("rename", path_, eno);
     }
     return Status::OK();
@@ -80,7 +83,9 @@ Status PosixFile::Access(const int32_t mode)
     auto ret = access(path_.c_str(), mode);
     auto eno = errno;
     if (ret != 0) [[unlikely]] {
-        if (eno == ENOENT) { return FileError("access", path_, eno, Status::NotFound()); }
+        if (eno == ENOENT || eno == ESTALE) {
+            return FileError("access", path_, eno, Status::NotFound());
+        }
         return FileError("access", path_, eno);
     }
     return Status::OK();
@@ -92,7 +97,15 @@ Status PosixFile::Open(const uint32_t flags)
     auto eno = errno;
     if (handle_ < 0) [[unlikely]] {
         if (eno == EEXIST) { return FileError("open", path_, eno, Status::DuplicateKey()); }
-        if (eno == ENOENT) { return FileError("open", path_, eno, Status::NotFound()); }
+        if (eno == ENOSPC || eno == EDQUOT) {
+            return FileError("open", path_, eno, Status::NoSpace());
+        }
+        if (eno == ESTALE) { return FileError("open", path_, eno, Status::NotFound()); }
+        if (eno == ENOENT) {
+            // With O_CREAT, ENOENT means the parent directory is gone (e.g. mount disappeared).
+            const auto status = (flags & OpenFlag::CREATE) ? Status::Error() : Status::NotFound();
+            return FileError("open", path_, eno, status);
+        }
         return FileError("open", path_, eno);
     }
     return Status::OK();
@@ -112,7 +125,7 @@ Status PosixFile::Remove()
 {
     auto ret = remove(path_.c_str());
     auto eno = errno;
-    if (ret == 0 || eno == ENOENT) { return Status::OK(); }
+    if (ret == 0 || eno == ENOENT || eno == ESTALE) { return Status::OK(); }
     return FileError("remove", path_, eno);
 }
 
@@ -127,7 +140,9 @@ Status PosixFile::Read(void* buffer, size_t size, off64_t offset)
     auto eno = errno;
     const auto operation = offset == -1 ? "read" : "pread";
     if (nBytes < 0) [[unlikely]] {
-        if (eno == ENOENT) { return FileError(operation, path_, eno, Status::NotFound()); }
+        if (eno == ENOENT || eno == ESTALE) {
+            return FileError(operation, path_, eno, Status::NotFound());
+        }
         return FileError(operation, path_, eno);
     }
     if (nBytes != static_cast<ssize_t>(size)) [[unlikely]] {
@@ -148,7 +163,15 @@ Status PosixFile::Write(const void* buffer, size_t size, off64_t offset)
     }
     auto eno = errno;
     const auto operation = offset == -1 ? "write" : "pwrite";
-    if (nBytes < 0) [[unlikely]] { return FileError(operation, path_, eno); }
+    if (nBytes < 0) [[unlikely]] {
+        if (eno == ENOENT || eno == ESTALE) {
+            return FileError(operation, path_, eno, Status::NotFound());
+        }
+        if (eno == ENOSPC || eno == EDQUOT) {
+            return FileError(operation, path_, eno, Status::NoSpace());
+        }
+        return FileError(operation, path_, eno);
+    }
     if (nBytes != static_cast<ssize_t>(size)) [[unlikely]] {
         return Status::OsApiError(fmt::format("{}('{}') short write: expected {} bytes, got {}",
                                               operation, path_, size, nBytes));

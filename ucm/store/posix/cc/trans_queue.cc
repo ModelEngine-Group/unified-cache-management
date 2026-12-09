@@ -186,9 +186,7 @@ Status TransQueue::H2S(IoUnit& ios)
         UC_ERROR("Failed({}) to open file({}) with flags({}) in backend({}:{}).", s, path, flags,
                  backendIndex, backend);
         UC::Metrics::UpdateStats(NAME_TO_METRIC_ID("posix_open_errors_total"), 1.0);
-        // With O_CREAT, ENOENT means the data directory is gone, e.g. the mount disappeared.
-        // Report it as a backend error so the breaker trips, the same as the AIO engine.
-        return s == Status::NotFound() ? Status::Error() : s;
+        return s;
     }
     ios.ino = InoOf(file.Handle());
     auto offset = shardSize_ * ios.shard.index;
@@ -212,11 +210,13 @@ Status TransQueue::S2H(IoUnit& ios)
     const auto& path = layout_->ArchivedFilePath(backend, ios.shard.owner);
     auto borrowed = loadHandles_.GetOrOpen(ios.shard.owner, backendIndex, path);
     if (!borrowed.Valid()) [[unlikely]] {
-        UC_ERROR("Failed({}) to open file({}) for load in backend({}:{}).", borrowed.Error(), path,
-                 backendIndex, backend);
+        const auto eno = borrowed.Error();
+        UC_ERROR("Failed({}) to open file({}) for load in backend({}:{}).", eno, path, backendIndex,
+                 backend);
         UC::Metrics::UpdateStats(NAME_TO_METRIC_ID("posix_open_errors_total"), 1.0);
-        return borrowed.Error() == ENOENT ? Status::NotFound()
-                                          : Status::OsApiError(std::to_string(borrowed.Error()));
+        if (eno == ENOENT || eno == ESTALE) { return Status::NotFound(); }
+        if (eno == ENOSPC || eno == EDQUOT) { return Status::NoSpace(); }
+        return Status::OsApiError(std::to_string(eno));
     }
     auto offset = shardSize_ * ios.shard.index;
     for (const auto& addr : ios.shard.addrs) {
@@ -226,7 +226,9 @@ Status TransQueue::S2H(IoUnit& ios)
             UC_ERROR("Failed({}) to read file({}:{}) in backend({}:{}).", eno, path, offset,
                      backendIndex, backend);
             UC::Metrics::UpdateStats(NAME_TO_METRIC_ID("posix_io_errors_total"), 1.0);
-            return eno == ENOENT ? Status::NotFound() : Status::OsApiError(std::to_string(eno));
+            if (eno == ENOENT || eno == ESTALE) { return Status::NotFound(); }
+            if (eno == ENOSPC || eno == EDQUOT) { return Status::NoSpace(); }
+            return Status::OsApiError(std::to_string(eno));
         }
         if (nBytes != static_cast<ssize_t>(ioSize_)) [[unlikely]] {
             UC_ERROR("Failed({}) to read file({}:{}) in backend({}:{}).", nBytes, path, offset,
