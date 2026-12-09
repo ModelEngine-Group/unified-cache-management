@@ -90,7 +90,7 @@ protected:
         RequireDirectRoot();
         ASSERT_EQ(router_.Setup(RouterConfigOf({root_.Path()})), Status::Ok());
         finalizer_ = std::make_unique<PosixFinalizer>(router_.MakeOps());
-        ASSERT_EQ(finalizer_->Setup(4), Status::Ok());
+        ASSERT_EQ(finalizer_->Setup(4, 0), Status::Ok());
     }
 
     void TearDown() override { finalizer_.reset(); }
@@ -216,12 +216,12 @@ TEST_F(PosixFinalizerTest, EmptyBatchesChangeNothing)
     EXPECT_TRUE(SettlesPublished(key));
 }
 
-TEST_F(PosixFinalizerTest, SerialWidthWalksOnTheCallerAlone)
+TEST_F(PosixFinalizerTest, SerialWidthWalksOnTheSingleWorker)
 {
-    // A width of 1 assembles no workers: the drain thread alone carries
-    // every conclusion, and the moves still land.
+    // A width of 1 runs on a single resident worker: the drain thread
+    // feeds it and waits, and the moves still land.
     PosixFinalizer serial(router_.MakeOps());
-    ASSERT_EQ(serial.Setup(1), Status::Ok());
+    ASSERT_EQ(serial.Setup(1, 0), Status::Ok());
     std::vector<BlockId> keys;
     for (std::uint64_t seed = 100; seed < 108; ++seed) {
         const BlockId key = MakeBlock(seed);
@@ -267,6 +267,23 @@ TEST_F(PosixFinalizerTest, DestructionWithPendingConclusionsDoesNotHang)
     }
     finalizer_.reset();
     SUCCEED();
+}
+
+TEST_F(PosixFinalizerTest, TimeoutDropsTheBatchAndKeepsDraining)
+{
+    // The first batch never settles: it is lost, and the machine keeps
+    // concluding.
+    OpsGate gate;
+    PosixFinalizer finalizer(gate.Ops());
+    ASSERT_EQ(finalizer.Setup(2, 100), Status::Ok());
+    std::vector<BlockId> first;
+    for (std::uint64_t seed = 500; seed < 506; ++seed) { first.push_back(MakeBlock(seed)); }
+    finalizer.Conclude(first, true);
+    gate.AwaitHeld(2);
+    gate.Open();
+    gate.AwaitPassed(2);
+    finalizer.Conclude({MakeBlock(510), MakeBlock(511)}, true);
+    gate.AwaitPassed(4);
 }
 
 }  // namespace

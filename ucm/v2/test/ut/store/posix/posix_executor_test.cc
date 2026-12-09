@@ -42,7 +42,7 @@ namespace {
 TEST(PosixExecutorTest, RunsEveryIndexExactlyOnceAcrossWaves)
 {
     PosixExecutor executor;
-    ASSERT_EQ(executor.Setup(4), Status::Ok());
+    ASSERT_EQ(executor.Setup(4, 0), Status::Ok());
     std::vector<int> seen(1000, 0);
     executor.ParallelFor(1000, [&](std::size_t index) { seen[index] += 1; });
     for (std::size_t index = 0; index < seen.size(); ++index) {
@@ -53,7 +53,7 @@ TEST(PosixExecutorTest, RunsEveryIndexExactlyOnceAcrossWaves)
 TEST(PosixExecutorTest, FewerItemsThanLanes)
 {
     PosixExecutor executor;
-    ASSERT_EQ(executor.Setup(8), Status::Ok());
+    ASSERT_EQ(executor.Setup(8, 0), Status::Ok());
     std::vector<int> seen(3, 0);
     executor.ParallelFor(3, [&](std::size_t index) { seen[index] += 1; });
     EXPECT_EQ(seen, (std::vector<int>{1, 1, 1}));
@@ -65,7 +65,7 @@ TEST(PosixExecutorTest, SkippedClaimsStillComplete)
     // as disposed and returns, not hanging on the leftovers -- the very
     // invariant the store's probe skip leans on.
     PosixExecutor executor;
-    ASSERT_EQ(executor.Setup(4), Status::Ok());
+    ASSERT_EQ(executor.Setup(4, 0), Status::Ok());
     std::atomic<std::size_t> worked{0};
     executor.ParallelFor(200, [&](std::size_t index) {
         if (index % 2 == 1) { return; }
@@ -77,7 +77,7 @@ TEST(PosixExecutorTest, SkippedClaimsStillComplete)
 TEST(PosixExecutorTest, WidthOfOneWalksOnTheSingleWorker)
 {
     PosixExecutor executor;
-    ASSERT_EQ(executor.Setup(1), Status::Ok());
+    ASSERT_EQ(executor.Setup(1, 0), Status::Ok());
     // The caller only waits: the lone resident worker is the only lane.
     std::set<std::thread::id> lanes;
     executor.ParallelFor(100, [&](std::size_t) { lanes.insert(std::this_thread::get_id()); });
@@ -88,7 +88,7 @@ TEST(PosixExecutorTest, WidthOfOneWalksOnTheSingleWorker)
 TEST(PosixExecutorTest, ConcurrentParallelForCallsInterleave)
 {
     PosixExecutor executor;
-    ASSERT_EQ(executor.Setup(4), Status::Ok());
+    ASSERT_EQ(executor.Setup(4, 0), Status::Ok());
     std::vector<int> mine(300, 0);
     std::vector<int> yours(300, 0);
     std::thread first(
@@ -104,7 +104,7 @@ TEST(PosixExecutorTest, ConcurrentParallelForCallsInterleave)
 TEST(PosixExecutorTest, DestructionAfterWorkJoinsCleanly)
 {
     std::unique_ptr<PosixExecutor> executor = std::make_unique<PosixExecutor>();
-    ASSERT_EQ(executor->Setup(4), Status::Ok());
+    ASSERT_EQ(executor->Setup(4, 0), Status::Ok());
     executor->ParallelFor(50, [](std::size_t) {});
     executor.reset();
     SUCCEED();

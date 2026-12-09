@@ -42,19 +42,19 @@ Status PosixStore::Setup(const Dict& config)
     // A fresh machine per attempt keeps a failed Setup retryable.
     if (cfg_.llmRole != "worker") {
         prober_ = std::make_unique<PosixProber>(router_.MakeOps());
-        if (Status st = prober_->Setup(cfg_.lookupThreads); st.Failure()) {
+        if (Status st = prober_->Setup(cfg_.lookupThreads, cfg_.opTimeoutMs); st.Failure()) {
             prober_.reset();
             return st;
         }
         if (cfg_.hotnessRefresh) {
             toucher_ = std::make_unique<PosixToucher>(router_.MakeOps());
-            if (Status st = toucher_->Setup(cfg_.refreshThreads); st.Failure()) {
+            if (Status st = toucher_->Setup(cfg_.refreshThreads, cfg_.opTimeoutMs); st.Failure()) {
                 toucher_.reset();
                 return st;
             }
         }
         finalizer_ = std::make_unique<PosixFinalizer>(router_.MakeOps());
-        if (Status st = finalizer_->Setup(cfg_.finalizeThreads); st.Failure()) {
+        if (Status st = finalizer_->Setup(cfg_.finalizeThreads, cfg_.opTimeoutMs); st.Failure()) {
             finalizer_.reset();
             return st;
         }

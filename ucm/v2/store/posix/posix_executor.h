@@ -80,7 +80,7 @@ public:
      *         zero; Status::OsApiError when a spawn fails (the partial
      *         workforce is joined).
      */
-    Status Setup(std::size_t threads, std::uint64_t timeoutMs = 0);
+    Status Setup(std::size_t threads, std::uint64_t timeoutMs);
     /**
      * @brief Runs fn exactly once for every index of [0, count) and waits
      *        for the walk.
@@ -89,11 +89,11 @@ public:
      *       when the walk outlives it: the walk is then abandoned -- fn
      *       must capture by value or shared_ptr only, a reference capture
      *       dangles once the caller returns. The breaker fail-fasts a new
-     *       walk while every worker is stuck in zombies; Zombies()
-     *       pruning reopens it.
+     *       walk with Status::Unhealthy while every worker is stuck in
+     *       zombies; Zombies() pruning reopens it.
      *
      * @return Status::Ok() when the walk settled; Status::Timeout on the
-     *         deadline or from the breaker.
+     *         deadline; Status::Unhealthy from the breaker.
      */
     Status ParallelFor(std::size_t count, const std::function<void(std::size_t)>& fn);
     /**

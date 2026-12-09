@@ -22,6 +22,7 @@
  * SOFTWARE.
  * */
 #include "posix_prober.h"
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <dirent.h>
@@ -68,7 +69,7 @@ protected:
         RequireDirectRoot();
         ASSERT_EQ(router_.Setup(RouterConfigOf({root_.Path()})), Status::Ok());
         prober_ = std::make_unique<PosixProber>(router_.MakeOps());
-        ASSERT_EQ(prober_->Setup(4), Status::Ok());
+        ASSERT_EQ(prober_->Setup(4, 0), Status::Ok());
     }
 
     void TearDown() override { prober_.reset(); }
@@ -148,12 +149,12 @@ TEST_F(PosixProberTest, ReverseWalksToTheFrontForAShallowHit)
     EXPECT_EQ(prober_->ProbeOnReverse(keys), 5);
 }
 
-TEST_F(PosixProberTest, SerialWidthWalksOnTheCallerAlone)
+TEST_F(PosixProberTest, SerialWidthWalksOnTheSingleWorker)
 {
-    // A width of 1 assembles no workers: the caller alone walks, and the
-    // verdicts are the same as the parallel ones.
+    // A width of 1 runs on a single resident worker: the caller only
+    // waits, and the verdicts are the same as the parallel ones.
     PosixProber serial(router_.MakeOps());
-    ASSERT_EQ(serial.Setup(1), Status::Ok());
+    ASSERT_EQ(serial.Setup(1, 0), Status::Ok());
     std::vector<BlockId> keys;
     for (std::uint64_t seed = 140; seed < 160; ++seed) { keys.push_back(MakeBlock(seed)); }
     PlaceStable({keys[0], keys[7], keys[19]});
@@ -185,6 +186,75 @@ TEST_F(PosixProberTest, ConcurrentWalksInterleave)
     EXPECT_EQ(mineHits[3], 1);
     EXPECT_EQ(mineHits[4], 0);
     EXPECT_EQ(yoursDepth, 5);
+}
+
+TEST_F(PosixProberTest, TimeoutDegradesAllToMiss)
+{
+    // The ops would say hit: a walk abandoned at its deadline verified
+    // nothing, so every block answers miss.
+    OpsGate gate;
+    PosixProber prober(gate.Ops());
+    ASSERT_EQ(prober.Setup(2, 100), Status::Ok());
+    std::vector<BlockId> keys;
+    for (std::uint64_t seed = 300; seed < 306; ++seed) { keys.push_back(MakeBlock(seed)); }
+    const auto began = std::chrono::steady_clock::now();
+    const std::vector<std::uint8_t> hits = prober.ProbeAll(keys);
+    const auto elapsed = std::chrono::steady_clock::now() - began;
+    EXPECT_EQ(hits, std::vector<std::uint8_t>(keys.size(), 0));
+    EXPECT_LT(elapsed, std::chrono::seconds(5));
+
+    // Every lane is a zombie now: the next walk fail-fasts instead of
+    // waiting out another deadline it cannot win.
+    const auto refused = std::chrono::steady_clock::now();
+    EXPECT_EQ(prober.ProbeAll(keys), std::vector<std::uint8_t>(keys.size(), 0));
+    EXPECT_LT(std::chrono::steady_clock::now() - refused, std::chrono::milliseconds(50));
+
+    gate.Open();
+    gate.AwaitPassed(2);
+}
+
+TEST_F(PosixProberTest, TimeoutPrefixReportsNothingVerified)
+{
+    // exists always hits here: had the abandoned run been read as its
+    // converged kNone, the answer would be "the whole batch hits" -- the
+    // exact verdict a timed-out walk must never give.
+    OpsGate gate;
+    PosixProber prober(gate.Ops());
+    ASSERT_EQ(prober.Setup(2, 100), Status::Ok());
+    std::vector<BlockId> keys;
+    for (std::uint64_t seed = 310; seed < 316; ++seed) { keys.push_back(MakeBlock(seed)); }
+    EXPECT_EQ(prober.ProbeOnPrefix(keys), std::int64_t{-1});
+    gate.Open();
+    gate.AwaitPassed(2);
+}
+
+TEST_F(PosixProberTest, TimeoutReverseReportsNothingVerified)
+{
+    // The deepest hit exists but the walk never settled: nothing verified.
+    OpsGate gate;
+    PosixProber prober(gate.Ops());
+    ASSERT_EQ(prober.Setup(2, 100), Status::Ok());
+    std::vector<BlockId> keys;
+    for (std::uint64_t seed = 320; seed < 326; ++seed) { keys.push_back(MakeBlock(seed)); }
+    EXPECT_EQ(prober.ProbeOnReverse(keys), std::int64_t{-1});
+    gate.Open();
+    gate.AwaitPassed(2);
+}
+
+TEST_F(PosixProberTest, BlockedThenReleasedWalkStaysHealthy)
+{
+    // Once the abandoned walk's lanes run out, the breaker reopens and
+    // the very next walk answers from the same ops again.
+    OpsGate gate;
+    PosixProber prober(gate.Ops());
+    ASSERT_EQ(prober.Setup(2, 100), Status::Ok());
+    std::vector<BlockId> keys;
+    for (std::uint64_t seed = 330; seed < 336; ++seed) { keys.push_back(MakeBlock(seed)); }
+    EXPECT_EQ(prober.ProbeAll(keys), std::vector<std::uint8_t>(keys.size(), 0));
+    gate.Open();
+    gate.AwaitPassed(2);
+    EXPECT_EQ(prober.ProbeAll(keys), std::vector<std::uint8_t>(keys.size(), 1));
+    gate.AwaitPassed(8);
 }
 
 }  // namespace

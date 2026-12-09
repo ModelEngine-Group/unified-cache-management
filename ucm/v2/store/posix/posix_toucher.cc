@@ -41,11 +41,11 @@ PosixToucher::~PosixToucher()
     if (worker_.joinable()) { worker_.join(); }
 }
 
-Status PosixToucher::Setup(std::size_t threads)
+Status PosixToucher::Setup(std::size_t threads, std::uint64_t opTimeoutMs)
 {
     // The workforce first: an assembly failure leaves the machine without
     // one and the Setup retryable.
-    if (Status st = executor_.Setup(threads); st.Failure()) { return st; }
+    if (Status st = executor_.Setup(threads, opTimeoutMs); st.Failure()) { return st; }
     try {
         worker_ = std::thread(&PosixToucher::DrainLoop, this);
     } catch (const std::system_error& error) {
@@ -75,23 +75,27 @@ void PosixToucher::Touch(const std::vector<BlockId>& blockIds)
 void PosixToucher::DrainLoop()
 {
     for (;;) {
-        std::vector<BlockId> batch;
+        std::vector<BlockId> drained;
         {
             std::unique_lock<std::mutex> lock(mutex_);
             cv_.wait(lock, [&] { return stop_ || !pending_.empty(); });
             // The stop abandons the pending refreshes rather than draining
             // them: a backlog must not stretch the teardown.
             if (stop_) { return; }
-            batch.assign(pending_.begin(), pending_.end());
+            drained.assign(pending_.begin(), pending_.end());
             pending_.clear();
         }
         // Both the report and the storage calls run off the mutex -- an
         // enqueue never queues behind either.
-        PosixMetrics::ReportTouchBatch(batch.size());
-        // The whole batch as one job: the workforce is this machine's own
-        // and the drain thread its only feeder, so the queue holds one
-        // job at most, and the drain thread rides as one of the lanes.
-        executor_.ParallelFor(batch.size(), [&](std::size_t index) { ops_.touch(batch[index]); });
+        PosixMetrics::ReportTouchBatch(drained.size());
+        // The whole batch as one job, held on the heap so it outlives the
+        // lanes a timed-out caller abandons inside it: the queue holds one
+        // job at most, this drain thread being the workforce's only feeder.
+        const auto batch = std::make_shared<std::vector<BlockId>>(std::move(drained));
+        const Status walk = executor_.ParallelFor(
+            batch->size(), [batch, ops = ops_](std::size_t index) { ops.touch((*batch)[index]); });
+        if (walk == Status::Unhealthy()) { PosixMetrics::ReportTouchStalled(1); }
+        if (walk == Status::Timeout()) { PosixMetrics::ReportTouchTimeouts(1); }
     }
 }
 

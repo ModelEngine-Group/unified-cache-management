@@ -41,6 +41,8 @@ namespace UC::Store {
  *       threads; Setup and destruction are externally serialized, and no
  *       walk may be in flight when destruction begins. A probe hung on an
  *       unresponsive root delays the join until it returns.
+ * @note A walk that outruns its deadline is abandoned mid-flight and
+ *       reports the conservative verdict: every miss, nothing verified.
  */
 class PosixProber {
 public:
@@ -58,13 +60,14 @@ public:
     /**
      * @brief Assembles the probe workforce.
      *
-     * @param threads Lane count of the workforce, including the calling
-     *                thread's lane of every walk.
+     * @param threads Lane count of the workforce; every walk lands on the
+     *                lanes and the caller only waits.
+     * @param opTimeoutMs Deadline of every walk in ms; 0 walks undeadlined.
      *
      * @return Status of the assembly; a failed Setup leaves the machine
      *         without a workforce and retryable.
      */
-    Status Setup(std::size_t threads);
+    Status Setup(std::size_t threads, std::uint64_t opTimeoutMs);
     /**
      * @brief Reports the existence verdict of every block, front to back.
      *

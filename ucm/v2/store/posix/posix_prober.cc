@@ -24,7 +24,9 @@
 #include "posix_prober.h"
 #include <atomic>
 #include <limits>
+#include <memory>
 #include <utility>
+#include "posix_metrics.h"
 
 namespace UC::Store {
 
@@ -44,15 +46,32 @@ void Lower(std::atomic<std::size_t>& hint, std::size_t value)
            !hint.compare_exchange_weak(current, value, std::memory_order_relaxed)) {}
 }
 
+/* Unhealthy is every lane stuck (stalled); Timeout is the deadline met mid-walk. */
+void ReportWalkFailure(const Status& walk)
+{
+    if (walk == Status::Unhealthy()) { PosixMetrics::ReportLookupStalled(1); }
+    if (walk == Status::Timeout()) { PosixMetrics::ReportLookupTimeouts(1); }
+}
+
 /*
- * The outcome of one front-to-back walk: the hits carry the per-index
- * verdict of every index that was actually probed (all of them, unless
- * the walk stopped early), and the index is the lowest miss -- the exact
- * verdict a serial walk would have reached first.
+ * The outcome of one front-to-back walk: settled carries whether the
+ * caller waited the walk out; an unsettled one carries no verdicts at
+ * all. On settling, the hits carry the per-index verdict of every index
+ * that was actually probed (all of them, unless the walk stopped early),
+ * and the firstMiss is the lowest miss -- the exact verdict a serial
+ * walk would have reached first.
  */
 struct FrontOutcome {
     std::vector<std::uint8_t> hits;
     std::size_t firstMiss{kNone};
+    bool settled{false};
+};
+
+/* Heap-held: it outlives the caller that abandons the walk while its
+ * lanes run it out. */
+struct FrontState {
+    std::vector<std::uint8_t> hits;
+    std::atomic<std::size_t> firstMiss{kNone};
 };
 
 /*
@@ -66,27 +85,37 @@ FrontOutcome WalkToFront(const PosixRouter::Ops& ops, PosixExecutor& executor,
                          const std::vector<BlockId>& blockIds, bool stopOnMiss)
 {
     const std::size_t count = blockIds.size();
-    FrontOutcome outcome;
-    outcome.hits.assign(count, 0);
-    std::atomic<std::size_t> sharedMiss{kNone};
-    executor.ParallelFor(count, [&](std::size_t index) {
-        if (stopOnMiss && index >= sharedMiss.load(std::memory_order_relaxed)) { return; }
-        if (ops.exists(blockIds[index])) {
-            outcome.hits[index] = 1;
-        } else if (stopOnMiss) {
-            Lower(sharedMiss, index);
-        }
-    });
-    outcome.firstMiss = sharedMiss.load(std::memory_order_relaxed);
-    return outcome;
+    const auto ids = std::make_shared<std::vector<BlockId>>(blockIds);
+    const auto state = std::make_shared<FrontState>();
+    state->hits.assign(count, 0);
+    const Status walk =
+        executor.ParallelFor(count, [ids, state, ops, stopOnMiss](std::size_t index) {
+            if (stopOnMiss && index >= state->firstMiss.load(std::memory_order_relaxed)) { return; }
+            if (ops.exists((*ids)[index])) {
+                state->hits[index] = 1;
+            } else if (stopOnMiss) {
+                Lower(state->firstMiss, index);
+            }
+        });
+    ReportWalkFailure(walk);
+    if (walk.Failure()) { return FrontOutcome{}; }
+    return FrontOutcome{std::move(state->hits), state->firstMiss.load(std::memory_order_relaxed),
+                        true};
 }
 
 /*
  * The outcome of one back-to-front walk: the position of the deepest hit
- * (0 is the last index, positions count up towards the front).
+ * -- or no verdict at all when the walk did not settle.
  */
 struct BackOutcome {
     std::size_t firstHit{kNone};
+    bool settled{false};
+};
+
+/* Heap-held: it outlives the caller that abandons the walk while its
+ * lanes run it out. */
+struct BackState {
+    std::atomic<std::size_t> firstHit{kNone};
 };
 
 /*
@@ -98,33 +127,41 @@ BackOutcome WalkToBack(const PosixRouter::Ops& ops, PosixExecutor& executor,
                        const std::vector<BlockId>& blockIds)
 {
     const std::size_t count = blockIds.size();
-    BackOutcome outcome;
-    std::atomic<std::size_t> sharedHit{kNone};
-    executor.ParallelFor(count, [&](std::size_t position) {
+    const auto ids = std::make_shared<std::vector<BlockId>>(blockIds);
+    const auto state = std::make_shared<BackState>();
+    const Status walk = executor.ParallelFor(count, [ids, state, ops, count](std::size_t position) {
         // Walk order is the position: 0 is the deepest block, count - 1 the first.
-        if (position > sharedHit.load(std::memory_order_relaxed)) { return; }
+        if (position > state->firstHit.load(std::memory_order_relaxed)) { return; }
         // A hit ends everything shallower; a miss walks on.
-        if (ops.exists(blockIds[count - 1 - position])) { Lower(sharedHit, position); }
+        if (ops.exists((*ids)[count - 1 - position])) { Lower(state->firstHit, position); }
     });
-    outcome.firstHit = sharedHit.load(std::memory_order_relaxed);
-    return outcome;
+    ReportWalkFailure(walk);
+    if (walk.Failure()) { return BackOutcome{}; }
+    return BackOutcome{state->firstHit.load(std::memory_order_relaxed), true};
 }
 
 }  // namespace
 
 PosixProber::PosixProber(PosixRouter::Ops ops) noexcept : ops_{std::move(ops)} {}
 
-Status PosixProber::Setup(std::size_t threads) { return executor_.Setup(threads); }
+Status PosixProber::Setup(std::size_t threads, std::uint64_t opTimeoutMs)
+{
+    return executor_.Setup(threads, opTimeoutMs);
+}
 
 std::vector<std::uint8_t> PosixProber::ProbeAll(const std::vector<BlockId>& blockIds)
 {
     FrontOutcome walked = WalkToFront(ops_, executor_, blockIds, false);
+    if (!walked.settled) { return std::vector<std::uint8_t>(blockIds.size(), 0); }
     return std::move(walked.hits);
 }
 
 std::int64_t PosixProber::ProbeOnPrefix(const std::vector<BlockId>& blockIds)
 {
     FrontOutcome walked = WalkToFront(ops_, executor_, blockIds, true);
+    // An unsettled walk verified nothing: reporting the run it almost
+    // found would flip misses into hits.
+    if (!walked.settled) { return std::int64_t{-1}; }
     // The stop lands on whichever index a serial walk would have reached
     // first: a miss anywhere truncates the run at itself.
     const std::int64_t run = (walked.firstMiss == kNone)
@@ -136,7 +173,7 @@ std::int64_t PosixProber::ProbeOnPrefix(const std::vector<BlockId>& blockIds)
 std::int64_t PosixProber::ProbeOnReverse(const std::vector<BlockId>& blockIds)
 {
     BackOutcome walked = WalkToBack(ops_, executor_, blockIds);
-    if (walked.firstHit == kNone) { return std::int64_t{-1}; }
+    if (!walked.settled || walked.firstHit == kNone) { return std::int64_t{-1}; }
     return static_cast<std::int64_t>(blockIds.size() - 1 - walked.firstHit);
 }
 
