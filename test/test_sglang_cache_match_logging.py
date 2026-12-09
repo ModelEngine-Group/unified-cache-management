@@ -64,8 +64,10 @@ def test_startup_logs_effective_modes(
     monkeypatch.setattr(wrapper, "prefetch_async_lookup", async_lookup, raising=False)
     wrapper()
     assert len(caplog.records) == 1
-    assert caplog.records[0].getMessage().endswith(
-        f"[CacheConfig] load_mode={load_mode} lookup_mode={expected_lookup}"
+    assert (
+        caplog.records[0]
+        .getMessage()
+        .endswith(f"[CacheConfig] load_mode={load_mode} lookup_mode={expected_lookup}")
     )
 
 
@@ -107,8 +109,10 @@ def test_prefetch_match_logs_clipped_span_only_after_admission(
     assert adder.add_one_req(req, True) is True
     assert adder.add_one_req(req, True) is True
     assert len(caplog.records) == 1
-    assert caplog.records[0].getMessage().endswith(
-        "hit_hbm_tokens=2048 hit_external_tokens=1024"
+    assert (
+        caplog.records[0]
+        .getMessage()
+        .endswith("hit_hbm_tokens=2048 hit_external_tokens=1024")
     )
 
 

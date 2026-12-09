@@ -77,7 +77,9 @@ def install_cache_match_logging() -> None:
                     device_tokens = req.prefix_len - external_tokens
                 else:
                     device_tokens = result.device_prefix_len
-                    external_tokens = 0 if matched is result else matched.host_hit_length
+                    external_tokens = (
+                        0 if matched is result else matched.host_hit_length
+                    )
                 message = (
                     "[dp_rank=%d attn_dp_rank=%d tp_rank=%d] [CacheMatch] "
                     "request_id=%s total_tokens=%d "
