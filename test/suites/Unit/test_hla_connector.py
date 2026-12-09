@@ -136,6 +136,7 @@ def hla():
             "_make_other_rank_hashers",
             "_append_mamba_align_state_block",
             "_append_partial_tail_attention_dump",
+            "_reconcile_retained_hbm_partial_hit",
             "_lookup_all_stages",
             "_lookup_all_stages_for_partial_block",
             "get_num_new_matched_tokens",
@@ -292,11 +293,9 @@ def hla():
     exec(compile(module, str(HLA_PATH), "exec"), namespace)
     for name in direct_methods:
         setattr(namespace["UCMHybridLinearAttentionConnector"], name, namespace[name])
-    namespace[
-        "UCMHybridLinearAttentionLayerWiseConnector"
-    ]._mark_load_failed = namespace[
-        "UCMHybridLinearAttentionConnector"
-    ]._mark_load_failed
+    namespace["UCMHybridLinearAttentionLayerWiseConnector"]._mark_load_failed = (
+        namespace["UCMHybridLinearAttentionConnector"]._mark_load_failed
+    )
     return SimpleNamespace(**namespace)
 
 
@@ -2965,6 +2964,54 @@ def test_partial_hit_loads_checkpoint_and_current_running_slots(
     )
     assert dispatch.load_group_ids == [0, 0, *([1] * len(state_blocks))]
     connector.group_manager.compute_mamba_align_state_hash.assert_not_called()
+
+
+def test_retained_hbm_partial_hit_uses_engine_dump_boundary(hla, state_connector):
+    connector = state_connector
+    connector.group_manager.enable_partial = True
+    connector.group_manager.full_attn_groups = [connector.group_manager.groups_by_id[0]]
+    req_meta = hla.HLARequestMeta(
+        hbm_hit_block_num=1,
+        total_hit_block_num=2,
+        num_token_ids=12,
+        token_processed=6,
+        group_ucm_block_ids=[[b"fa-full-4", b"fa-full-8"], []],
+        group_vllm_block_ids=[[11, 12], [21, 22]],
+        group_partial_block_ids=[{6: b"fa-partial-6"}, {}],
+        group_load_keys={0: b"fa-partial-6", 1: b"state-6"},
+    )
+    connector.requests_meta = {"req": req_meta}
+    connector._async_load_req_ids = set()
+    connector._pending_async_load_dispatches = {}
+    connector.use_layerwise = False
+    blocks = SimpleNamespace(get_block_ids=lambda: req_meta.group_vllm_block_ids)
+
+    # The engine keeps its local 6-token hit and cancels the external load.
+    connector.update_state_after_alloc(
+        SimpleNamespace(request_id="req"), blocks, num_external_tokens=0
+    )
+    output = SimpleNamespace(
+        scheduled_new_reqs=[
+            SimpleNamespace(
+                req_id="req",
+                block_ids=req_meta.group_vllm_block_ids,
+                num_computed_tokens=6,
+            )
+        ],
+        scheduled_cached_reqs=[],
+        num_scheduled_tokens={"req": 2},
+        finished_req_ids=set(),
+        preempted_req_ids=set(),
+        kv_connector_block_state=SimpleNamespace(
+            boundary_state_offloads={"req": [(1, 99, 8)]}
+        ),
+    )
+
+    dispatch = connector.build_connector_meta(output).request_meta["req"]
+
+    assert dispatch.load_block_ids == ([], [])
+    assert dispatch.dump_block_ids == ([b"fa-full-8", b"checkpoint"], [12, 99])
+    assert req_meta.token_processed == 8
 
 
 def test_full_and_partial_tail_dump_happen_at_distinct_steps(hla, state_connector):
