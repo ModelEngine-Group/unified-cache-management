@@ -4126,9 +4126,7 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
         )
         # vLLM 0.34+ resolves the drafter's hash lookahead from this connector's
         # capability, so bind it before any inner connector builds its hashers.
-        RequestHasher.configure(
-            getattr(vllm_config, "num_hash_lookahead_tokens", 0)
-        )
+        RequestHasher.configure(getattr(vllm_config, "num_hash_lookahead_tokens", 0))
         enable_ucm_patch = os.getenv("ENABLE_UCM_PATCH")
         vllm_cpu_affinity = os.getenv("VLLM_CPU_AFFINITY")
         if enable_ucm_patch is None or vllm_cpu_affinity is None:

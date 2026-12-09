@@ -14,6 +14,7 @@
 
 """Preserve checkpoint alignment during Ascend 0.30.0 chunked prefill."""
 
+import inspect
 from functools import wraps
 
 from ucm.integration.vllm.patch.utils import patch_or_inject, when_imported
@@ -26,6 +27,13 @@ try:
 except ImportError:  # lane without fine-grained mamba hits
     get_mamba_prefill_checkpoint_position = None
 
+# 0.30/0.32 take only the three positional arguments.
+_ACCEPTS_LOOKAHEAD = (
+    get_mamba_prefill_checkpoint_position is not None
+    and "num_hash_lookahead_tokens"
+    in inspect.signature(get_mamba_prefill_checkpoint_position).parameters
+)
+
 logger = init_logger(__name__)
 
 
@@ -36,8 +44,7 @@ def _mamba_managers_drop_eagle_checkpoint(scheduler) -> bool:
     )
     managers = getattr(coordinator, "single_type_managers", ()) or ()
     return any(
-        getattr(manager, "drop_eagle_checkpoint_block", False)
-        for manager in managers
+        getattr(manager, "drop_eagle_checkpoint_block", False) for manager in managers
     )
 
 
@@ -52,13 +59,20 @@ def _clip_to_partial_stops(
         next_block_boundary = (start // block_size + 1) * block_size
         if start < next_block_boundary < end:
             end = next_block_boundary
+    lookahead = (
+        {
+            "num_hash_lookahead_tokens": getattr(
+                scheduler, "num_hash_lookahead_tokens", 0
+            )
+        }
+        if _ACCEPTS_LOOKAHEAD
+        else {}
+    )
     tail_boundary = get_mamba_prefill_checkpoint_position(
         request.num_prompt_tokens,
         scheduler.hash_block_size,
         _mamba_managers_drop_eagle_checkpoint(scheduler),
-        num_hash_lookahead_tokens=getattr(
-            scheduler, "num_hash_lookahead_tokens", 0
-        ),
+        **lookahead,
     )
     if last_cache_position < tail_boundary < request.num_prompt_tokens:
         if start < tail_boundary < end:
