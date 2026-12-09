@@ -25,12 +25,14 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
 #include <gtest/gtest.h>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <unistd.h>
@@ -90,6 +92,125 @@ void FillPattern(std::byte* data, std::size_t size, std::uint8_t seed)
 }
 
 BlockPayload WholeBlock(void* base, std::size_t size) { return BlockPayload{{base}, {size}, {0}}; }
+
+/* An ops seam whose opens park until opened, the rest passing through:
+ * the stand-in for a root whose opens stopped returning. Each released
+ * open's fd is remembered so a test can watch it close -- and the gate
+ * must be opened before the machine dies, or its lanes park in the
+ * teardown join. */
+class OpenGate {
+public:
+    explicit OpenGate(PosixRouter::Ops inner) : inner_{inner} {}
+
+    PosixRouter::Ops Ops()
+    {
+        PosixRouter::Ops ops = inner_;
+        ops.open = [this](const BlockId& key, bool active) {
+            Park();
+            const Expected<std::int32_t> opened = inner_.open(key, active);
+            if (opened) { Remember(opened.Value()); }
+            Crossed();
+            return opened;
+        };
+        return ops;
+    }
+
+    /* Opens the gate: everything passes from here on. */
+    void Open()
+    {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            open_ = true;
+        }
+        cv_.notify_all();
+    }
+
+    /* A no-show fails the test instead of hanging it. */
+    void AwaitHeld(std::size_t count, std::size_t capMillis = 2000)
+    {
+        const auto limit = std::chrono::steady_clock::now() + std::chrono::milliseconds(capMillis);
+        while (ReadHeld() < count) {
+            if (std::chrono::steady_clock::now() > limit) {
+                ADD_FAILURE() << count << " opens never reached the gate";
+                return;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+
+    /* A no-show fails the test instead of hanging it. */
+    void AwaitCrossed(std::size_t count, std::size_t capMillis = 2000)
+    {
+        const auto limit = std::chrono::steady_clock::now() + std::chrono::milliseconds(capMillis);
+        while (ReadCrossed() < count) {
+            if (std::chrono::steady_clock::now() > limit) {
+                ADD_FAILURE() << count << " opens never crossed the gate";
+                return;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+
+    /* The fd of the open that crossed the gate last. */
+    std::int32_t LastFd()
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return lastFd_;
+    }
+
+    /* A no-show fails the test instead of hanging it. */
+    void AwaitClosed(std::int32_t fd, std::size_t capMillis = 2000)
+    {
+        const auto limit = std::chrono::steady_clock::now() + std::chrono::milliseconds(capMillis);
+        while (::fcntl(fd, F_GETFD) != -1) {
+            if (std::chrono::steady_clock::now() > limit) {
+                ADD_FAILURE() << "the fd " << fd << " never closed";
+                return;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+
+private:
+    void Park()
+    {
+        std::unique_lock<std::mutex> lock(mutex_);
+        ++held_;
+        cv_.wait(lock, [&] { return open_; });
+    }
+
+    void Crossed()
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        ++crossed_;
+    }
+
+    void Remember(std::int32_t fd)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        lastFd_ = fd;
+    }
+
+    std::size_t ReadHeld()
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return held_;
+    }
+
+    std::size_t ReadCrossed()
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return crossed_;
+    }
+
+    PosixRouter::Ops inner_;
+    std::mutex mutex_;
+    std::condition_variable cv_;  // parks the opens until open_
+    std::size_t held_{0};         // under mutex_: the opens that entered
+    std::size_t crossed_{0};      // under mutex_: the opens that returned
+    bool open_{false};            // under mutex_
+    std::int32_t lastFd_{-1};     // under mutex_: the latest fd brought home
+};
 
 class PosixReactorTest : public ::testing::Test {
 protected:
@@ -717,6 +838,91 @@ TEST_F(PosixReactorTest, DefaultEngineHonoursTimeout)
     }
     // The write is finite: some round must cross the drained lane home.
     EXPECT_TRUE(landed);
+}
+
+TEST_F(PosixReactorTest, OpenTimeoutFailsTheJob)
+{
+    // The open parks; the deadline settles the block without it and the
+    // job answers Timeout on the clock, not on the syscall's return.
+    cfg_.opTimeoutMs = 100;
+    OpenGate gate(ops_);
+    std::unique_ptr<PosixReactor> reactor = std::make_unique<PosixReactor>(gate.Ops(), cfg_);
+    ASSERT_EQ(reactor->Setup(), Status::Ok());
+
+    const BlockId key = MakeBlock(410);
+    std::vector<std::byte> payload(kBlock);
+    FillPattern(payload.data(), payload.size(), 0x46);
+    JobDescriptor dump;
+    dump.blockIds = {key};
+    dump.payloads.push_back(WholeBlock(payload.data(), payload.size()));
+    ASSERT_EQ(reactor->Dump(1, std::move(dump)), Status::Ok());
+    gate.AwaitHeld(1);
+
+    const auto began = std::chrono::steady_clock::now();
+    EXPECT_EQ(reactor->Wait(1), Status::Timeout());
+    EXPECT_LT(std::chrono::steady_clock::now() - began, std::chrono::milliseconds(1000));
+
+    // The parked lane must cross and its fd close before the teardown.
+    gate.Open();
+    gate.AwaitCrossed(1);
+    gate.AwaitClosed(gate.LastFd());
+}
+
+TEST_F(PosixReactorTest, LateOpenClosesItsFd)
+{
+    // The open that finally returns finds its block settled: it owes
+    // nothing but the fd's close, and the poll watches the number go
+    // dead -- the leak no detector reports.
+    cfg_.opTimeoutMs = 100;
+    OpenGate gate(ops_);
+    std::unique_ptr<PosixReactor> reactor = std::make_unique<PosixReactor>(gate.Ops(), cfg_);
+    ASSERT_EQ(reactor->Setup(), Status::Ok());
+
+    const BlockId key = MakeBlock(420);
+    std::vector<std::byte> payload(kBlock);
+    FillPattern(payload.data(), payload.size(), 0x58);
+    JobDescriptor dump;
+    dump.blockIds = {key};
+    dump.payloads.push_back(WholeBlock(payload.data(), payload.size()));
+    ASSERT_EQ(reactor->Dump(1, std::move(dump)), Status::Ok());
+    gate.AwaitHeld(1);
+    EXPECT_EQ(reactor->Wait(1), Status::Timeout());
+
+    gate.Open();
+    gate.AwaitCrossed(1);
+    gate.AwaitClosed(gate.LastFd());
+}
+
+TEST_F(PosixReactorTest, BlockedThenReleasedReactorStaysHealthy)
+{
+    // A timed-out open leaves the machine whole: the crossing fd closes
+    // and the next job rides the same reactor to a clean verdict.
+    cfg_.opTimeoutMs = 100;
+    OpenGate gate(ops_);
+    std::unique_ptr<PosixReactor> reactor = std::make_unique<PosixReactor>(gate.Ops(), cfg_);
+    ASSERT_EQ(reactor->Setup(), Status::Ok());
+
+    const BlockId stuck = MakeBlock(430);
+    std::vector<std::byte> first(kBlock);
+    FillPattern(first.data(), first.size(), 0x6b);
+    JobDescriptor dump;
+    dump.blockIds = {stuck};
+    dump.payloads.push_back(WholeBlock(first.data(), first.size()));
+    ASSERT_EQ(reactor->Dump(1, std::move(dump)), Status::Ok());
+    gate.AwaitHeld(1);
+    EXPECT_EQ(reactor->Wait(1), Status::Timeout());
+    gate.Open();
+    gate.AwaitCrossed(1);
+    gate.AwaitClosed(gate.LastFd());
+
+    const BlockId key = MakeBlock(431);
+    std::vector<std::byte> payload(kBlock);
+    FillPattern(payload.data(), payload.size(), 0x6c);
+    JobDescriptor again;
+    again.blockIds = {key};
+    again.payloads.push_back(WholeBlock(payload.data(), payload.size()));
+    ASSERT_EQ(reactor->Dump(2, std::move(again)), Status::Ok());
+    EXPECT_EQ(reactor->Wait(2), Status::Ok());
 }
 
 }  // namespace

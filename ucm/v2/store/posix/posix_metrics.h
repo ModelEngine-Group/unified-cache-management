@@ -37,6 +37,8 @@ inline void ReportOpenPending(double value) { UC_REPORT("posix.open.pending", va
 
 inline void ReportOpenBatch(double value) { UC_REPORT("posix.open.batch", value); }
 
+inline void ReportOpenTimeouts(double value) { UC_REPORT("posix.open.timeouts", value); }
+
 inline void ReportJobOk(double value) { UC_REPORT("posix.job.ok", value); }
 
 inline void ReportTouchPending(double value) { UC_REPORT("posix.touch.pending", value); }
