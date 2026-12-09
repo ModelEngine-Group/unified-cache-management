@@ -615,10 +615,20 @@ class KVCacheGroupManager:
             )
 
         resolved_match_unit = getattr(kv_cache_config, "hash_block_size", None)
+        # hash_block_size when vLLM accepted fine-grained hits, else the
+        # scheduler block size; off means no sub-block chunk boundary exists.
+        engine_hit_alignment = getattr(
+            kv_cache_config, "cache_hit_alignment_tokens", None
+        )
+        engine_partial_on = engine_hit_alignment is None or (
+            resolved_match_unit is not None
+            and engine_hit_alignment == resolved_match_unit
+        )
         self.prefix_match_unit = resolved_match_unit or self.lcm_block_size
         self.enable_partial = bool(
             resolved_match_unit is not None
             and 0 < resolved_match_unit < self.lcm_block_size
+            and engine_partial_on
             and self.state_groups
             and all(g.block_size % resolved_match_unit == 0 for g in cached_groups)
             and all(g.block_size == self.lcm_block_size for g in cached_groups)
@@ -667,7 +677,9 @@ class KVCacheGroupManager:
             f"state_groups="
             f"{[(g.group_id, g.block_size, g.is_mamba_align) for g in self.state_groups]}, "
             f"non_prefix_groups="
-            f"{[(g.group_id, g.block_size) for g in self.non_prefix_groups]}"
+            f"{[(g.group_id, g.block_size) for g in self.non_prefix_groups]}, "
+            f"prefix_match_unit={self.prefix_match_unit}, "
+            f"enable_partial_hit={self.enable_partial}"
         )
 
     @property
