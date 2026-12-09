@@ -695,9 +695,7 @@ class KVCacheGroupManager:
         group_block_ids: list[list[bytes]],
     ) -> list[dict[int, bytes]]:
         """Precompute each FA group's original tail at prefix_match_unit granularity."""
-        partial_hashes: list[dict[int, bytes]] = [
-            {} for _ in range(self.num_groups)
-        ]
+        partial_hashes: list[dict[int, bytes]] = [{} for _ in range(self.num_groups)]
         match_unit = self.prefix_match_unit
         tail_end = max(0, len(request.all_token_ids) - 1) // match_unit * match_unit
         for group in self.full_attn_groups:
@@ -1049,9 +1047,7 @@ class KVCacheGroupManager:
         base_hit = num_computed_tokens + base_external_tokens
         match_unit = self.prefix_match_unit
         latest = min(
-            max(0, request.num_tokens - recompute_tokens)
-            // match_unit
-            * match_unit,
+            max(0, request.num_tokens - recompute_tokens) // match_unit * match_unit,
             base_hit + self.lcm_block_size - match_unit,
         )
         if latest <= base_hit:
@@ -1064,9 +1060,11 @@ class KVCacheGroupManager:
             parent = (
                 group.seed
                 if parent_index < 0
-                else full_hashes[parent_index]
-                if parent_index < len(full_hashes)
-                else None
+                else (
+                    full_hashes[parent_index]
+                    if parent_index < len(full_hashes)
+                    else None
+                )
             )
             if parent:
                 target_partial_hashes[group.group_id] = (
@@ -2905,6 +2903,20 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         self._pending_async_load_dispatches[request.request_id] = dispatch
         self._async_load_req_ids.add(request.request_id)
 
+    def _reconcile_retained_hbm_partial_hit(
+        self, req_meta: "HLARequestMeta", engine_hit_tokens: int
+    ) -> None:
+        """Use the engine boundary when it keeps a local partial hit."""
+        if req_meta.token_processed == engine_hit_tokens:
+            return
+        lcm_block_size = self.group_manager.lcm_block_size
+        hbm_hit_tokens = req_meta.hbm_hit_block_num * lcm_block_size
+        if not hbm_hit_tokens < engine_hit_tokens < hbm_hit_tokens + lcm_block_size:
+            return
+        req_meta.token_processed = engine_hit_tokens
+        req_meta.total_hit_block_num = req_meta.hbm_hit_block_num
+        req_meta.group_load_keys = {}
+
     def _append_mamba_align_state_block(
         self,
         dst_ucm_block_ids: list[bytes],
@@ -3204,6 +3216,10 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             if req_meta is None:
                 continue
             assert isinstance(req_meta, HLARequestMeta)
+            engine_hit_tokens = getattr(
+                request, "num_computed_tokens", req_meta.token_processed
+            )
+            self._reconcile_retained_hbm_partial_hit(req_meta, engine_hit_tokens)
             requests_dispatch_meta[request_id] = self._generate_hla_dispatch_meta(
                 req_meta,
                 scheduler_output.num_scheduled_tokens[request_id],
