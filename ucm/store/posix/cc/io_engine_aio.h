@@ -126,7 +126,7 @@ private:
     template <bool dump>
     void OnIoCallback(const TaskPtr& task, WaiterPtr w,
                       std::shared_ptr<LoadHandleCache::BorrowedFd> borrowed, int32_t fd,
-                      size_t shardIndex, uint64_t ino, const Detail::BlockId& id,
+                      size_t shardIndex, uint64_t ino, const Detail::BlockId& id, bool commit,
                       const AioImpl::Result& result)
     {
         const auto tid = task->id;
@@ -141,9 +141,14 @@ private:
         if constexpr (dump) {
             if (fd >= 0) { ::close(fd); }
             const auto ok = result.error == 0 && !shortIo && !failureSet_.Contains(tid);
-            if (ok && tracker_.MarkDone(id, shardIndex, ino)) {
-                CommitBlock(*task, id, true, ino);
-            } else if (!ok && shardIndex + 1 == nShardPerBlock_) {
+            if (ok) {
+                const auto action = tracker_.MarkDone(id, shardIndex, ino, commit);
+                if (action == CommitAction::Publish) {
+                    CommitBlock(*task, id, true, ino);
+                } else if (action == CommitAction::Discard) {
+                    CommitBlock(*task, id, false, ino);
+                }
+            } else if (shardIndex + 1 == nShardPerBlock_) {
                 CommitBlock(*task, id, false);
             }
         }
@@ -185,14 +190,16 @@ private:
         }
         auto fd = result.fd;
         auto borrowed = std::make_shared<LoadHandleCache::BorrowedFd>(std::move(result.borrowed));
+        const auto commit = shard.commit;
         AioImpl::Io io;
         io.fd = fd;
         io.offset = shard.index * shardSize_;
         io.length = shardSize_;
         io.buffer = shard.addrs.front();
         io.tag = tid;
-        io.callback = [this, task, w, borrowed, fd, shardIndex, ino, id](AioImpl::Result ioResult) {
-            OnIoCallback<dump>(task, w, borrowed, fd, shardIndex, ino, id, ioResult);
+        io.callback = [this, task, w, borrowed, fd, shardIndex, ino, id,
+                       commit](AioImpl::Result ioResult) {
+            OnIoCallback<dump>(task, w, borrowed, fd, shardIndex, ino, id, commit, ioResult);
         };
         auto status = dump ? aio_.WriteAsync(std::move(io)) : aio_.ReadAsync(std::move(io));
         if (status.Failure()) {

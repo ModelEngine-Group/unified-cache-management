@@ -2199,6 +2199,10 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         self.load_tasks: dict[tuple[int, int], dict[str, Task]] = defaultdict(dict)
         self._load_bytes_by_pair: dict[tuple[int, int], int] = defaultdict(int)
         self._failure_req_ids: set[str] = set()
+        # Survives the post-forward start_load_kv reset. wait_for_save clears
+        # it after the commit dump has been submitted.
+        self._discard_dump_reqs: set[str] = set()
+        self._dump_store_owners: dict[bytes, set[str]] = {}
         self._submitted_positions: set[int] = set()
         self._waited_layers: set[str] = set()
         self._dump_plan: Optional[
@@ -3511,6 +3515,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         scoped_group_ids: list[int] = []
         dump_request_ids: set[str] = set()
         block_ids_by_request: dict[str, set[bytes]] = {}
+        store_owners: dict[bytes, set[str]] = {}
         for request_id, request in metadata.request_meta.items():
             if len(request.dump_block_ids[0]) == 0:
                 continue
@@ -3529,9 +3534,12 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             if not s_ucm:
                 continue
             block_ids_by_request[request_id] = set(context_ucm)
+            for store_id in s_ucm:
+                store_owners.setdefault(store_id, set()).add(request_id)
             scoped_ucm_ids.extend(s_ucm)
             scoped_vllm_ids.extend(s_vllm)
             scoped_group_ids.extend(s_groups)
+        self._dump_store_owners = store_owners
         self._dump_plan = (
             scoped_ucm_ids,
             scoped_vllm_ids,
@@ -3540,6 +3548,21 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             block_ids_by_request,
         )
         return self._dump_plan
+
+    def _discard_commit_flags(self, store_ids: list[bytes]) -> list[bool] | None:
+        """Per-store-key archive flags for blocks owned by a failed request."""
+        # Direct failures stay in _failure_req_ids until the next step.
+        # Layerwise also keeps _discard_dump_reqs across a post-forward reset.
+        failed = self._discard_dump_reqs | self._failure_req_ids
+        if not failed or not store_ids:
+            return None
+        owners = self._dump_store_owners
+        flags = [
+            not (owners.get(block_id, set()) & failed) for block_id in store_ids
+        ]
+        if all(flags):
+            return None
+        return flags
 
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
         """Submit whole-block loads described by the scheduler."""
@@ -3865,6 +3888,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                     [0] * len(scoped_ucm_ids),
                     ptrs,
                     event_handle,
+                    commit=self._discard_commit_flags(scoped_ucm_ids),
                 )
             except Exception as e:
                 logger.error(f"dump kv cache failed. {type(e).__name__}: {e}")
@@ -4133,6 +4157,7 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
                     f"{layer_name} failed. {type(e).__name__}: {e}"
                 )
                 self._mark_load_failed(metadata, request_id)
+                self._discard_dump_reqs.add(request_id)
         self._submitted_positions.add(pos)
         self._submitted_group_slots.add(pair_key)
 
@@ -4156,6 +4181,7 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
                     f"{type(e).__name__}: {e}"
                 )
                 self._mark_load_failed(metadata, request_id)
+                self._discard_dump_reqs.add(request_id)
             else:
                 ple_ids = self._ple_load_ids.get(pair_key, {}).pop(request_id, None)
                 if ple_ids:
@@ -4218,6 +4244,7 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
                 [slot] * len(sel_ucm),
                 ptrs,
                 event_handle,
+                commit=self._discard_commit_flags(sel_ucm),
             )
             self._dump_tasks.append(
                 PendingDumpTask(
@@ -4288,6 +4315,7 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
                 hole_slots,
                 addrs,
                 event_handle,
+                commit=self._discard_commit_flags(hole_ids),
             )
             self._dump_tasks.append(
                 PendingDumpTask(
@@ -4344,6 +4372,7 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
                 [self._max_slot] * len(scoped_ucm_ids),
                 np.ascontiguousarray(addrs),
                 event_handle,
+                commit=self._discard_commit_flags(scoped_ucm_ids),
             )
             self._dump_tasks.append(
                 PendingDumpTask(
@@ -4489,6 +4518,12 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
 
     def wait_for_save(self) -> None:
         """Layerwise dump: catch up undumped layers, then the max-pair commit."""
+        try:
+            self._wait_for_save_layerwise()
+        finally:
+            self._discard_dump_reqs.clear()
+
+    def _wait_for_save_layerwise(self) -> None:
         if self.need_load:
             self._drain_unwaited_loads()
         if self._connector_metadata:

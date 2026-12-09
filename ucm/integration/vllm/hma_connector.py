@@ -2495,6 +2495,17 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         """Submit one store dump for FA or WA rows."""
 
         shard_indices = [0] * len(keys)
+        failed_reqs = self._connector_worker_meta.load_failed_reqs
+        discard_keys: set[bytes] = set()
+        if failed_reqs:
+            for request_id, request_keys in block_ids_by_request.items():
+                if request_id in failed_reqs:
+                    discard_keys.update(request_keys)
+        commit = None
+        if discard_keys:
+            commit = [key not in discard_keys for key in keys]
+            if all(commit):
+                commit = None
         task = self._rank_consistency.submit_dump(
             store,
             block_ids_by_request,
@@ -2502,6 +2513,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             shard_indices,
             ptrs,
             event_handle,
+            commit=commit,
         )
         return FAWADumpTask(
             label=label,

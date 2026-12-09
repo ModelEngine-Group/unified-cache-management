@@ -2964,6 +2964,8 @@ class UCMDirectConnector(KVConnectorBase_V1):
         total_ucm_block_ids, total_vllm_block_ids = [], []
         dump_request_ids: set[str] = set()
         block_ids_by_request: dict[str, set[bytes]] = {}
+        discard_store_ids: set[bytes] = set()
+        failed_reqs = self._connector_worker_meta.load_failed_reqs
         for request_id, request in metadata.request_meta.items():
             if len(request.dump_block_ids[0]) == 0:
                 continue
@@ -2976,8 +2978,16 @@ class UCMDirectConnector(KVConnectorBase_V1):
             block_ids_by_request[request_id] = set(ucm_block_ids)
             num_saved_block += len(ucm_block_ids)
             store_block_ids = self._rank_store_block_ids(ucm_block_ids)
+            if request_id in failed_reqs:
+                discard_store_ids.update(store_block_ids)
             total_ucm_block_ids.extend(store_block_ids)
             total_vllm_block_ids.extend(vllm_block_ids)
+
+        commit = None
+        if discard_store_ids:
+            commit = [
+                block_id not in discard_store_ids for block_id in total_ucm_block_ids
+            ]
 
         if is_save:
             event_handle = 0
@@ -2995,6 +3005,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
                     shard_indexs,
                     total_ptrs,
                     event_handle,
+                    commit=commit,
                 )
             except Exception as e:
                 logger.error(f"dump kv cache failed. {type(e).__name__}: {e}")
@@ -3236,6 +3247,7 @@ class UCMLayerWiseConnector(UCMDirectConnector):
         total_ucm_block_ids: list[bytes],
         total_vllm_block_ids: list[int],
         dump_request_ids: set[str],
+        commit: list[bool] | None = None,
     ) -> bool:
         """Submit a layerwise dump and attach it to the existing async lifecycle."""
         if not dump_request_ids:
@@ -3267,6 +3279,7 @@ class UCMLayerWiseConnector(UCMDirectConnector):
                 shard_indexs,
                 layer_ptrs,
                 event_handle,
+                commit=commit,
             )
             self._pending_dump_tasks.append(
                 PendingDumpTask(
@@ -3460,6 +3473,7 @@ class UCMLayerWiseConnector(UCMDirectConnector):
 
         total_ucm_block_ids, total_vllm_block_ids = [], []
         dump_request_ids: set[str] = set()
+        discard_store_ids: set[bytes] = set()
         layer_id = self.layer_name_to_id[layer_name]
         if layer_id in self._dumped_layer_ids:
             logger.debug(
@@ -3481,8 +3495,16 @@ class UCMLayerWiseConnector(UCMDirectConnector):
                 store_block_ids = [
                     self.request_hasher(block_id) for block_id in ucm_block_ids
                 ]
+            if request_id in self._failure_req_ids:
+                discard_store_ids.update(store_block_ids)
             total_ucm_block_ids.extend(store_block_ids)
             total_vllm_block_ids.extend(vllm_block_ids)
+
+        commit = None
+        if discard_store_ids:
+            commit = [
+                block_id not in discard_store_ids for block_id in total_ucm_block_ids
+            ]
 
         if dump_request_ids:
             submitted = self._submit_layerwise_dump_task(
@@ -3490,6 +3512,7 @@ class UCMLayerWiseConnector(UCMDirectConnector):
                 total_ucm_block_ids,
                 total_vllm_block_ids,
                 dump_request_ids,
+                commit=commit,
             )
             if submitted:
                 self._dumped_layer_ids.add(layer_id)

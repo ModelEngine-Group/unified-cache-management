@@ -201,8 +201,10 @@ private:
     void Commit(const CommitTask& task)
     {
         const auto& backend = (*backends_)[task.backendIndex];
-        if (!task.success ||
-            (task.ino != 0 && InoOf(layout_->ActivatedFilePath(backend, task.id)) == task.ino)) {
+        const auto path = layout_->ActivatedFilePath(backend, task.id);
+        // A generation token must not delete a newer activated file.
+        if (task.ino != 0 && InoOf(path) != task.ino) { return; }
+        if (!task.success || (task.ino != 0 && InoOf(path) == task.ino)) {
             layout_->CommitFile(backend, task.id, task.success);
         }
     }

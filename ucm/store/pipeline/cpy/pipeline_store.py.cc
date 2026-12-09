@@ -21,6 +21,7 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  * SOFTWARE.
  * */
+#include <cstdint>
 #include <list>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
@@ -135,7 +136,8 @@ class PipelineStore {
     }
     static Detail::TaskDesc MakeTaskDesc(const pybind11::buffer& ids,
                                          const pybind11::buffer& indexes,
-                                         const pybind11::buffer& addrs)
+                                         const pybind11::buffer& addrs,
+                                         const pybind11::buffer* commit)
     {
         BufferArrayView<Detail::BlockId> idArr{ids};
         BufferArrayView<size_t> idxArr{indexes};
@@ -144,6 +146,17 @@ class PipelineStore {
             ThrowIfFailed(
                 Status::InvalidParam("invalid dim: {},{},{}", idArr.num, idxArr.num, addrArr.rows));
         }
+        const uint8_t* commitFlags = nullptr;
+        size_t commitNum = 0;
+        if (commit != nullptr) {
+            BufferArrayView<uint8_t> commitArr{*commit};
+            if (commitArr.num != idArr.num) {
+                ThrowIfFailed(Status::InvalidParam("invalid commit dim: {},{}", commitArr.num,
+                                                   idArr.num));
+            }
+            commitFlags = commitArr.data;
+            commitNum = commitArr.num;
+        }
         Detail::TaskDesc desc;
         desc.reserve(idArr.num);
         for (size_t i = 0; i < idArr.num; i++) {
@@ -151,6 +164,7 @@ class PipelineStore {
             shard.owner = *idArr[i];
             shard.index = *idxArr[i];
             shard.addrs.assign(addrArr[i], addrArr[i] + addrArr.cols);
+            if (i < commitNum) { shard.commit = commitFlags[i] != 0; }
             desc.push_back(std::move(shard));
         }
         return desc;
@@ -242,7 +256,7 @@ public:
                             const pybind11::buffer& addrs, uintptr_t prerequisite_handle = 0,
                             bool distribute_backend_load = false)
     {
-        auto desc = MakeTaskDesc(ids, indexes, addrs);
+        auto desc = MakeTaskDesc(ids, indexes, addrs, nullptr);
         desc.brief = "Load";
         desc.prerequisiteHandle = prerequisite_handle;
         desc.distributeBackendLoad = distribute_backend_load;
@@ -251,9 +265,16 @@ public:
         ThrowError(res.Error());
     }
     Detail::TaskHandle Dump(const pybind11::buffer& ids, const pybind11::buffer& indexes,
-                            const pybind11::buffer& addrs, uintptr_t prerequisite_handle = 0)
+                            const pybind11::buffer& addrs, uintptr_t prerequisite_handle = 0,
+                            py::object commit = py::none())
     {
-        auto desc = MakeTaskDesc(ids, indexes, addrs);
+        const pybind11::buffer* commitBuf = nullptr;
+        py::buffer commitHolder;
+        if (!commit.is_none()) {
+            commitHolder = py::reinterpret_borrow<py::buffer>(commit);
+            commitBuf = &commitHolder;
+        }
+        auto desc = MakeTaskDesc(ids, indexes, addrs, commitBuf);
         desc.brief = "Dump";
         desc.prerequisiteHandle = prerequisite_handle;
         auto res = StoreBack()->Dump(desc);
@@ -306,7 +327,8 @@ PYBIND11_MODULE(ucmpipelinestore, m)
           py::arg("addrs").noconvert(), py::arg("prerequisite_handle") = 0,
           py::arg("distribute_backend_load") = false);
     s.def("Dump", &PipelineStore::Dump, py::arg("ids").noconvert(), py::arg("indexes").noconvert(),
-          py::arg("addrs").noconvert(), py::arg("prerequisite_handle") = 0);
+          py::arg("addrs").noconvert(), py::arg("prerequisite_handle") = 0,
+          py::arg("commit") = py::none());
     s.def("Check", &PipelineStore::Check);
     s.def("Wait", &PipelineStore::Wait);
 }

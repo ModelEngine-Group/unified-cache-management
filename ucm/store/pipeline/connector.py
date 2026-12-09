@@ -183,6 +183,7 @@ class UcmPipelineStore(UcmKVStoreBaseV1):
         shard_index: List[int],
         src_addr: List[List[int]] | np.ndarray,
         prerequisite_handle: int = 0,
+        commit: List[bool] | None = None,
     ) -> Task:
         ids = np.frombuffer(b"".join(block_ids), dtype=np.uint8)
         indexes = array.array("Q", shard_index)
@@ -190,7 +191,16 @@ class UcmPipelineStore(UcmKVStoreBaseV1):
             addrs = src_addr
         else:
             addrs = np.array(src_addr, dtype=np.uint64)
-        task_id = self.store_.Dump(ids, indexes, addrs, prerequisite_handle)
+        commit_flags = None
+        if commit is not None:
+            if len(commit) != len(block_ids):
+                raise ValueError(
+                    f"commit flags ({len(commit)}) must match block ids ({len(block_ids)})"
+                )
+            commit_flags = np.ascontiguousarray(commit, dtype=np.uint8)
+        task_id = self.store_.Dump(
+            ids, indexes, addrs, prerequisite_handle, commit_flags
+        )
         return UcmPipelineStoreTransTask(task_id)
 
     def wait(self, task: Task) -> None:
