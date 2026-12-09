@@ -749,7 +749,7 @@ def install_mock_store(
                 )
             )
             if use_host_device:
-                from host_runtime import HostDeviceStub
+                from .host_runtime import HostDeviceStub
                 from ucm.integration.vllm import (
                     device as ucm_device,
                     hla_connector,

@@ -17,7 +17,7 @@ from typing import Any
 
 import numpy as np
 
-from mock_store import BufferRegistry
+from .mock_store import BufferRegistry
 
 
 def _unwrap_layer_spec(spec, layer_name: str | None = None):

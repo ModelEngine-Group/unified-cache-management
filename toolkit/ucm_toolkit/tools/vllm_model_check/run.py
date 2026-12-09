@@ -346,7 +346,7 @@ def _build_worker_kv_runtime(
     cleanup: ExitStack,
 ) -> _WorkerKVRuntime:
     """Create the worker connector and wrap it with MRV2's real KVConnector."""
-    from verifier import apply_mamba_align_precopy
+    from .verifier import apply_mamba_align_precopy
     from vllm.distributed.kv_transfer import kv_transfer_state
     from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
     from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
@@ -417,7 +417,7 @@ def _execute_worker_step(
     on_forward_layers_done=None,
 ):
     """Drive real MRV2 ActiveKVConnector callbacks around simulated layers."""
-    from verifier import apply_mamba_align_precopy
+    from .verifier import apply_mamba_align_precopy
     from vllm.distributed.kv_transfer import get_kv_transfer_group
     from vllm.forward_context import set_forward_context
 
@@ -523,7 +523,7 @@ def _step_all_ranks(
     on_forward_check=None,
 ):
     """Execute one synchronized Scheduler -> Workers -> KVOutputAggregator step."""
-    from parallel import broadcast, gather
+    from .parallel import broadcast, gather
     from vllm.v1.outputs import make_empty_encoder_model_runner_output
 
     output = None
@@ -638,7 +638,7 @@ def _drain_scheduler(
     max_steps: int = 32,
 ):
     """Advance empty steps until all pending async dumps/offloads finish."""
-    from parallel import broadcast
+    from .parallel import broadcast
 
     for _ in range(max_steps):
         has_work = broadcast(scheduler.has_requests() if is_root else False)
@@ -699,7 +699,7 @@ def _run_request_to_prefill_end(
     extra_step_budget: int = 0,
 ):
     """Run one request through chunked prefill and return final tables & hit stats."""
-    from parallel import broadcast
+    from .parallel import broadcast
     from vllm.v1.request import RequestStatus
 
     if is_root and not already_added:
@@ -899,10 +899,10 @@ def _check_partial_miss(
 
 def run(args, cleanup, scratch_dir: str, kv_device):
     import torch.distributed as dist
-    from mock_store import SharedFileByteStore, install_mock_store
-    from native_cache import allocate, make_engine
-    from parallel import barrier, broadcast, collect_handshakes, inspect_local_coords
-    from verifier import (
+    from .mock_store import SharedFileByteStore, install_mock_store
+    from .native_cache import allocate, make_engine
+    from .parallel import barrier, broadcast, collect_handshakes, inspect_local_coords
+    from .verifier import (
         NativePrefill,
         audit_writes,
         fill_native_kv,
@@ -1017,7 +1017,7 @@ def run(args, cleanup, scratch_dir: str, kv_device):
             if handshakes:
                 scheduler.connector.set_xfer_handshake_metadata_pp_aware(handshakes)
             if native_v1 and not args.expect_reject and args.multi_connector != "none":
-                from mock_pd_connector import MockPDHandshakeConnector
+                from .mock_pd_connector import MockPDHandshakeConnector
 
                 pd_child = next(
                     child
@@ -1045,7 +1045,7 @@ def run(args, cleanup, scratch_dir: str, kv_device):
         dcp_dump_ranks = None
         dcp_rank_by_worker = None
         if native_v1 and args.dcp > 1 and args.multi_connector == "none":
-            from parallel import gather
+            from .parallel import gather
             from ucm.integration.vllm.ucm_connector import UCMCPConnector
 
             # Only the MLA CP connector uses these unmodified scheduler keys
@@ -1194,7 +1194,7 @@ def run(args, cleanup, scratch_dir: str, kv_device):
             )
         protected_blocks = set()
         if args.dump_delay_polls:
-            from parallel import gather
+            from .parallel import gather
 
             local_sources = prefill.pending_source_blocks(
                 backing.pending_dump_sources.values(), tables_a
@@ -1395,7 +1395,7 @@ def run(args, cleanup, scratch_dir: str, kv_device):
         initial_ext_hot = 0
         initial_steps_hot = 0
         if args.load_delay_polls:
-            from parallel import gather
+            from .parallel import gather
 
             if is_root:
                 scheduler.add_request(req_hot)
@@ -1576,13 +1576,9 @@ def run(args, cleanup, scratch_dir: str, kv_device):
 
 
 def main(argv: list[str] | None = None) -> None:
+    argv = list(sys.argv[1:] if argv is None else argv)
     args = parse_args(argv)
     print(f"Model-check arguments: {vars(args)}", flush=True)
-
-    # Make local sibling modules importable when invoked as a script.
-    script_dir = str(Path(__file__).resolve().parent)
-    if script_dir not in sys.path:
-        sys.path.insert(0, script_dir)
 
     if args.enable_ucm_patch is True:
         os.environ["ENABLE_UCM_PATCH"] = "1"
@@ -1591,9 +1587,9 @@ def main(argv: list[str] | None = None) -> None:
     else:
         os.environ.setdefault("ENABLE_UCM_PATCH", "1")
 
-    from parallel import launch
+    from .parallel import launch
 
-    if launch(args):
+    if launch(args, argv):
         return
 
     ucm_patch_enabled = os.environ.get("ENABLE_UCM_PATCH", "").lower() in (
@@ -1610,11 +1606,11 @@ def main(argv: list[str] | None = None) -> None:
 
     kv_device = torch.device("cpu")
     if args.platform == "cuda-sim":
-        from host_runtime import install
+        from .host_runtime import install
 
         install("cuda", args.cuda_capability)
     elif args.platform == "ascend-sim":
-        from host_runtime import install
+        from .host_runtime import install
 
         install("npu", args.ascend_soc.upper())
     else:

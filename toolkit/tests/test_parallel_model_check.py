@@ -14,7 +14,8 @@ from pathlib import Path
 
 import pytest
 
-RUNNER = Path(__file__).parent / "model_check" / "run.py"
+RUNNER = "ucm_toolkit.tools.vllm_model_check.run"
+TOOLKIT_ROOT = Path(__file__).resolve().parents[1]
 
 
 def resolve_local_model(platform: str, model_id: str) -> Path:
@@ -48,8 +49,12 @@ def resolve_local_model(platform: str, model_id: str) -> Path:
 
 
 def offline_env() -> dict[str, str]:
+    pythonpath = [str(TOOLKIT_ROOT)]
+    if inherited_pythonpath := os.environ.get("PYTHONPATH"):
+        pythonpath.append(inherited_pythonpath)
     return {
         **os.environ,
+        "PYTHONPATH": os.pathsep.join(pythonpath),
         "HF_HUB_OFFLINE": "1",
         "TRANSFORMERS_OFFLINE": "1",
         "MODELSCOPE_OFFLINE": "1",
@@ -774,7 +779,7 @@ def test_custom_parallel_model_check():
     if not raw_args:
         pytest.skip("Set UCM_MODEL_CHECK_ARGS to run a custom model-check command")
     subprocess.run(
-        [sys.executable, str(RUNNER), *shlex.split(raw_args)],
+        [sys.executable, "-m", RUNNER, *shlex.split(raw_args)],
         check=True,
         env=offline_env(),
     )
@@ -813,7 +818,8 @@ def test_ascend_prefill_model_check(profile, case):
 
     cmd = [
         sys.executable,
-        str(RUNNER),
+        "-m",
+        RUNNER,
         *platform_flags("ascend", default_soc="A3" if profile == "a3" else "A5"),
         "--connector", "v1",
         "--kv-role", "kv_producer",
@@ -851,7 +857,8 @@ def test_parallel_roundtrip_matrix(
     model_dir = resolve_local_model(platform, model_id)
     cmd = [
         sys.executable,
-        str(RUNNER),
+        "-m",
+        RUNNER,
         "--connector",
         connector,
         *platform_flags(platform),
@@ -917,7 +924,8 @@ def test_speculative_roundtrip_matrix(case: SpeculativeCase):
 
     cmd = [
         sys.executable,
-        str(RUNNER),
+        "-m",
+        RUNNER,
         "--connector",
         connector,
         *platform_flags(platform),
@@ -963,7 +971,8 @@ def test_v1_unsupported_parallel_rejection(
     model_dir = resolve_local_model(platform, model_id)
     cmd = [
         sys.executable,
-        str(RUNNER),
+        "-m",
+        RUNNER,
         "--connector",
         "v1",
         *platform_flags(platform),

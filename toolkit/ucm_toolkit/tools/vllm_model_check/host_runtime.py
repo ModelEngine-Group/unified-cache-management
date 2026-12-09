@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import os
 import sys
-from pathlib import Path
 from types import SimpleNamespace
 
 
@@ -171,7 +170,8 @@ def install(platform: str, identity: str) -> None:
 
     registry._SUBPROCESS_COMMAND = [
         sys.executable,
-        str(Path(__file__).resolve()),
+        "-m",
+        __name__,
         platform,
         identity,
     ]
