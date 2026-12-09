@@ -1757,6 +1757,437 @@ def test_request_async_reschedule_does_not_dispatch_duplicate_load():
     assert dispatch.load_async is False
 
 
+def _decode_offload_connector(use_decode_offload):
+    connector = object.__new__(UCMDirectConnector)
+    connector.use_decode_offload = use_decode_offload
+    connector.block_size = 16
+    connector.cp_world_size = 1
+    connector.requests_meta = {}
+    connector._pending_async_load_dispatches = {}
+    connector._async_load_req_ids = set()
+    connector._async_dump_req_ids = set()
+    connector.request_block_hasher = lambda request, prev_block_hashes=None: [
+        b"u%d" % block
+        for block in range(
+            len(prev_block_hashes or []), len(request.all_token_ids) // 16
+        )
+    ]
+    return connector
+
+
+def _decode_step(connector, new_block_ids=None):
+    scheduler_output = SimpleNamespace(
+        scheduled_new_reqs=[],
+        scheduled_cached_reqs=SimpleNamespace(
+            req_ids=["req"],
+            new_block_ids=[new_block_ids],
+            resumed_from_preemption=[False],
+        ),
+        num_scheduled_tokens={"req": 1},
+        finished_req_ids=set(),
+        preempted_req_ids=None,
+    )
+    metadata = connector.build_connector_meta(scheduler_output)
+    return metadata.request_meta["req"].dump_block_ids
+
+
+@pytest.mark.parametrize("use_decode_offload", [True, False])
+def test_decode_offload_dumps_blocks_filled_by_output_tokens(use_decode_offload):
+    connector = _decode_offload_connector(use_decode_offload)
+    request = SimpleNamespace(request_id="req", all_token_ids=list(range(24)))
+    connector.requests_meta["req"] = RequestMeta(
+        ucm_block_ids=[b"u0"],
+        num_token_ids=24,
+        request=request,
+    )
+
+    prefill = connector.build_connector_meta(
+        SimpleNamespace(
+            scheduled_new_reqs=[SimpleNamespace(req_id="req", block_ids=([10, 11],))],
+            scheduled_cached_reqs=[],
+            num_scheduled_tokens={"req": 24},
+            finished_req_ids=set(),
+            preempted_req_ids=None,
+        )
+    )
+    assert prefill.request_meta["req"].dump_block_ids == ([b"u0"], [10])
+
+    # Async scheduling: each step computes a token the scheduler cannot see
+    # yet. Tokens 24..31 are computed by steps 0..7 and visible one step later.
+    decode_dumps = []
+    for step in range(10):
+        decode_dumps.append(_decode_step(connector, ([12],) if step == 8 else None))
+        request.all_token_ids.append(24 + step)
+
+    expected_dumps = [([], [])] * 10
+    if use_decode_offload:
+        expected_dumps[8] = ([b"u1"], [11])
+    assert decode_dumps == expected_dumps
+
+
+def test_decode_offload_tracks_request_without_prompt_blocks():
+    connector = _decode_offload_connector(True)
+    connector.enable_record_traces = False
+    connector.persist_token_threshold = 0
+    connector._prefetch_direct_hit_key_hotness = Mock()
+    request = SimpleNamespace(
+        request_id="req",
+        status=None,
+        all_token_ids=list(range(10)),
+        num_tokens=10,
+    )
+
+    assert connector.get_num_new_matched_tokens(request, 0) == (0, False)
+
+    connector.build_connector_meta(
+        SimpleNamespace(
+            scheduled_new_reqs=[SimpleNamespace(req_id="req", block_ids=([10],))],
+            scheduled_cached_reqs=[],
+            num_scheduled_tokens={"req": 10},
+            finished_req_ids=set(),
+            preempted_req_ids=None,
+        )
+    )
+    request.all_token_ids.extend(range(10, 17))
+    decode_dumps = [_decode_step(connector) for _ in range(6)]
+    decode_dumps.append(_decode_step(connector, ([11],)))
+
+    assert decode_dumps == [([], [])] * 5 + [([b"u0"], [10])] + [([], [])]
+
+
+@pytest.mark.parametrize("use_decode_offload", [True, False])
+def test_cp_connector_decode_offload_dcp_incremental_hashes_and_worker_dedup(
+    use_decode_offload,
+):
+    from ucm.integration.vllm.request_hasher import RequestHasher
+    from ucm.integration.vllm.ucm_connector import CPTopology, UCMCPConnector
+
+    assert UCMCPConnector._supports_decode_offload() is True
+    other = type("OtherCPConnector", (UCMCPConnector,), {})
+    assert other._supports_decode_offload() is False
+
+    # Logical block size = physical_block_size(8) * dcp_size(2) = 16.
+    scheduler = object.__new__(UCMCPConnector)
+    scheduler._role = KVConnectorRole.SCHEDULER
+    scheduler.use_decode_offload = use_decode_offload
+    scheduler.use_layerwise = True
+    scheduler.cp_world_size = 2
+    scheduler.block_size = 16
+    scheduler.hash_block_size = 16
+    scheduler.request_hasher = RequestHasher("cp-dcp-test")
+    scheduler._seed = scheduler.request_hasher.seed
+    scheduler._logical_block_hashes = {}
+    scheduler._bind_request_block_hasher()
+    scheduler.requests_meta = {}
+    scheduler._pending_async_load_dispatches = {}
+    scheduler._async_load_req_ids = set()
+    scheduler._async_dump_req_ids = set()
+    scheduler._resumed_req_ids = set()
+
+    request = SimpleNamespace(request_id="req", all_token_ids=list(range(24)))
+    initial_hashes = scheduler.request_block_hasher(request)
+    assert len(initial_hashes) == 2
+    assert len(scheduler._logical_block_hashes["req"]) == 1
+
+    scheduler.requests_meta["req"] = RequestMeta(
+        ucm_block_ids=list(initial_hashes),
+        num_token_ids=24,
+        request=request,
+    )
+    prefill = scheduler.build_connector_meta(
+        SimpleNamespace(
+            scheduled_new_reqs=[SimpleNamespace(req_id="req", block_ids=([10, 11],))],
+            scheduled_cached_reqs=[],
+            num_scheduled_tokens={"req": 24},
+            finished_req_ids=set(),
+            preempted_req_ids=None,
+        )
+    ).request_meta["req"]
+    assert prefill.dump_block_ids == (initial_hashes, [10])
+    scheduler._async_dump_req_ids.clear()
+
+    # Simulate async scheduling: step 7 computes token 32, step 8 observes it.
+    decode_metas = []
+    for step in range(10):
+        new_blocks = ([12],) if step == 8 else ([],)
+        meta = scheduler.build_connector_meta(
+            SimpleNamespace(
+                scheduled_new_reqs=[],
+                scheduled_cached_reqs=[
+                    SimpleNamespace(
+                        req_id="req",
+                        new_block_ids=new_blocks,
+                        resumed_from_preemption=False,
+                    )
+                ],
+                num_scheduled_tokens={"req": 1},
+                finished_req_ids=set(),
+                preempted_req_ids=None,
+            )
+        )
+        decode_metas.append(meta)
+        request.all_token_ids.append(24 + step)
+
+    full_hashes = scheduler.request_block_hasher(
+        SimpleNamespace(request_id="full", all_token_ids=list(request.all_token_ids))
+    )
+    assert len(full_hashes) == 4
+    if not use_decode_offload:
+        assert all(
+            meta.request_meta["req"].dump_block_ids == ([], []) for meta in decode_metas
+        )
+        return
+
+    assert scheduler.requests_meta["req"].ucm_block_ids == full_hashes
+    dump_meta = decode_metas[8]
+    assert dump_meta.request_meta["req"].dump_block_ids == (full_hashes[2:4], [11])
+    for step, meta in enumerate(decode_metas):
+        if step != 8:
+            assert meta.request_meta["req"].dump_block_ids == ([], [])
+
+    # Worker side: TP=4, PCP=1, DCP=2, MLA=True -> 2 DCP shards, each owned by
+    # exactly 1 of its 2 TP replicas; non-owner ranks skip wait_for_save backfill.
+    topology = CPTopology(tp_size=4, pcp_size=1, dcp_size=2, is_mla=True)
+    dumped_by_rank = {}
+    for tp_rank in range(4):
+        worker = object.__new__(UCMCPConnector)
+        worker.use_decode_offload = True
+        worker.use_layerwise = True
+        worker.is_mla = True
+        worker.tp_size = 4
+        worker.tp_rank = 0
+        worker._dump_tp_rank = tp_rank
+        worker.pcp_rank = 0
+        worker.current_rank = tp_rank % 2
+        worker.cp_topology = topology
+        worker._kv_cache_config = None
+        worker.enable_event_sync = False
+        worker.layer_name_to_id = {"layer.0": 0, "layer.1": 1}
+        worker._dumped_layer_ids = set()
+        worker.load_tasks = {}
+        worker.request_data = {}
+        worker._failure_req_ids = set()
+        worker._layerwise_load_start_by_layer = {}
+        worker._pending_dump_tasks = []
+        worker._layerwise_save_bytes = 0
+        worker._async_dump_req_ids = set()
+        worker._poll_pending_dump_tasks = Mock()
+        worker.save_kv_layer = Mock()
+        worker.bind_connector_metadata(dump_meta)
+        keys, blocks = worker._get_rank_dump_blocks(
+            worker._get_connector_metadata().request_meta["req"]
+        )
+        worker.wait_for_save()
+        dumped_by_rank[tp_rank] = (keys, blocks, worker.save_kv_layer.call_count)
+
+    all_dumped_keys = [k for keys, _, _ in dumped_by_rank.values() for k in keys]
+    assert sorted(all_dumped_keys) == sorted(full_hashes[2:4])
+    for keys, blocks, calls in dumped_by_rank.values():
+        assert len(keys) == len(blocks)
+        assert calls == (2 if keys else 0)
+
+    # Finishing the request cleans up logical hash cache.
+    scheduler.build_connector_meta(
+        SimpleNamespace(
+            scheduled_new_reqs=[],
+            scheduled_cached_reqs=[],
+            num_scheduled_tokens={},
+            finished_req_ids={"req"},
+            preempted_req_ids=None,
+        )
+    )
+    assert "req" not in scheduler._logical_block_hashes
+
+
+def test_cp_connector_decode_offload_pure_pcp_dedup():
+    from ucm.integration.vllm.request_hasher import RequestHasher
+    from ucm.integration.vllm.ucm_connector import CPTopology, UCMCPConnector
+
+    scheduler = object.__new__(UCMCPConnector)
+    scheduler._role = KVConnectorRole.SCHEDULER
+    scheduler.use_decode_offload = True
+    scheduler.use_layerwise = True
+    scheduler.cp_world_size = 1
+    scheduler.block_size = 16
+    scheduler.hash_block_size = 16
+    scheduler.request_hasher = RequestHasher("cp-pcp-test")
+    scheduler._seed = scheduler.request_hasher.seed
+    scheduler._logical_block_hashes = {}
+    scheduler._bind_request_block_hasher()
+    scheduler.requests_meta = {}
+    scheduler._pending_async_load_dispatches = {}
+    scheduler._async_load_req_ids = set()
+    scheduler._async_dump_req_ids = set()
+    scheduler._resumed_req_ids = set()
+
+    request = SimpleNamespace(request_id="req", all_token_ids=list(range(32)))
+    hashes = scheduler.request_block_hasher(request)
+    scheduler.requests_meta["req"] = RequestMeta(
+        ucm_block_ids=[hashes[0]],
+        num_token_ids=16,
+        token_processed=16,
+        vllm_block_ids=[10, 11],
+        request=request,
+        next_dump_block=1,
+    )
+    meta = scheduler.build_connector_meta(
+        SimpleNamespace(
+            scheduled_new_reqs=[],
+            scheduled_cached_reqs=[
+                SimpleNamespace(
+                    req_id="req", new_block_ids=([],), resumed_from_preemption=False
+                )
+            ],
+            num_scheduled_tokens={"req": 16},
+            finished_req_ids=set(),
+            preempted_req_ids=None,
+        )
+    )
+    assert meta.request_meta["req"].dump_block_ids == ([hashes[1]], [11])
+
+    # TP=2, PCP=2, DCP=1, non-MLA: each head partition is replicated across 2 PCP ranks.
+    topology = CPTopology(tp_size=2, pcp_size=2, dcp_size=1, is_mla=False)
+    owners_by_tp = {0: [], 1: []}
+    for tp_rank in range(2):
+        for pcp_rank in range(2):
+            worker = object.__new__(UCMCPConnector)
+            worker.is_mla = False
+            worker.tp_size = 2
+            worker.tp_rank = tp_rank
+            worker._dump_tp_rank = tp_rank
+            worker.pcp_rank = pcp_rank
+            worker.current_rank = 0
+            worker.cp_topology = topology
+            worker._kv_cache_config = None
+            worker.enable_event_sync = False
+            worker._dumped_layer_ids = set()
+            worker.load_tasks = {}
+            worker.request_data = {}
+            worker._failure_req_ids = set()
+            worker._layerwise_load_start_by_layer = {}
+            worker.bind_connector_metadata(meta)
+            keys, blocks = worker._get_rank_dump_blocks(
+                worker._get_connector_metadata().request_meta["req"]
+            )
+            if keys:
+                owners_by_tp[tp_rank].append((pcp_rank, keys, blocks))
+    assert len(owners_by_tp[0]) == 1 and len(owners_by_tp[1]) == 1
+    assert owners_by_tp[0][0][1:] == ([hashes[1]], [11])
+
+
+def test_decode_offload_syncs_token_processed_after_mtp_rejection():
+    from ucm.integration.vllm.request_hasher import RequestHasher
+
+    connector = object.__new__(UCMDirectConnector)
+    connector.use_decode_offload = True
+    connector.use_layerwise = True
+    connector.cp_world_size = 1
+    connector.block_size = 16
+    connector.request_hasher = RequestHasher("mtp-reject-test")
+    connector.request_block_hasher = connector.request_hasher.make_request_block_hasher(
+        16
+    )
+    connector.requests_meta = {}
+    connector._pending_async_load_dispatches = {}
+    connector._async_load_req_ids = set()
+    connector._async_dump_req_ids = set()
+    connector._resumed_req_ids = set()
+
+    request = SimpleNamespace(
+        request_id="req", all_token_ids=list(range(12)), num_computed_tokens=0
+    )
+    connector.requests_meta["req"] = RequestMeta(
+        ucm_block_ids=[],
+        num_token_ids=12,
+        token_processed=0,
+        request=request,
+    )
+
+    # Prefill 12 tokens -> token_processed=12.
+    connector.build_connector_meta(
+        SimpleNamespace(
+            scheduled_new_reqs=[
+                SimpleNamespace(req_id="req", block_ids=([10],), num_computed_tokens=0)
+            ],
+            scheduled_cached_reqs=SimpleNamespace(
+                req_ids=[],
+                new_block_ids=[],
+                resumed_from_preemption=[],
+                num_computed_tokens=[],
+            ),
+            num_scheduled_tokens={"req": 12},
+            finished_req_ids=set(),
+            preempted_req_ids=None,
+        )
+    )
+    assert connector.requests_meta["req"].token_processed == 12
+
+    # MTP=2 step schedules 3 tokens (12..14), then rejects both drafts:
+    # vLLM rolls num_computed_tokens back to 13 and appends 1 accepted token.
+    request.all_token_ids.append(12)
+    request.num_computed_tokens = 12
+    step1 = connector.build_connector_meta(
+        SimpleNamespace(
+            scheduled_new_reqs=[],
+            scheduled_cached_reqs=SimpleNamespace(
+                req_ids=["req"],
+                new_block_ids=[None],
+                resumed_from_preemption=[False],
+                num_computed_tokens=[12],
+            ),
+            num_scheduled_tokens={"req": 3},
+            finished_req_ids=set(),
+            preempted_req_ids=None,
+        )
+    ).request_meta["req"]
+    assert step1.dump_block_ids == ([], [])
+    assert connector.requests_meta["req"].token_processed == 15
+
+    # Next step starts from rolled-back num_computed_tokens=13 with 2 tokens (13..14).
+    # Without rollback sync, token_processed would drift to 17 and dump block 0
+    # before token 15's KV is computed.
+    request.all_token_ids.extend([13, 14, 15])
+    request.num_computed_tokens = 13
+    step2 = connector.build_connector_meta(
+        SimpleNamespace(
+            scheduled_new_reqs=[],
+            scheduled_cached_reqs=SimpleNamespace(
+                req_ids=["req"],
+                new_block_ids=[None],
+                resumed_from_preemption=[False],
+                num_computed_tokens=[13],
+            ),
+            num_scheduled_tokens={"req": 2},
+            finished_req_ids=set(),
+            preempted_req_ids=None,
+        )
+    ).request_meta["req"]
+    assert step2.dump_block_ids == ([], [])
+    assert connector.requests_meta["req"].token_processed == 15
+
+    # Once real computed_tokens reaches 15 and computes token 15, block 0 dumps.
+    expected_hash = connector.request_block_hasher(
+        SimpleNamespace(all_token_ids=list(range(16)))
+    )
+    request.num_computed_tokens = 15
+    step3 = connector.build_connector_meta(
+        SimpleNamespace(
+            scheduled_new_reqs=[],
+            scheduled_cached_reqs=SimpleNamespace(
+                req_ids=["req"],
+                new_block_ids=[([11],)],
+                resumed_from_preemption=[False],
+                num_computed_tokens=[15],
+            ),
+            num_scheduled_tokens={"req": 3},
+            finished_req_ids=set(),
+            preempted_req_ids=None,
+        )
+    ).request_meta["req"]
+    assert step3.dump_block_ids == (expected_hash, [10])
+    assert connector.requests_meta["req"].token_processed == 18
+
+
 @pytest.mark.parametrize("early_event", [0, 17])
 def test_request_async_poll_reports_only_completed_loads(early_event):
     task = object()
@@ -2707,6 +3138,40 @@ def test_layerwise_deferred_start_preserves_saves_and_resets_each_batch(
         {"save_bytes_total": 128},
         {"save_bytes_total": 128},
     ]
+
+
+@pytest.mark.parametrize("use_decode_offload", [True, False])
+def test_layerwise_decode_offload_dumps_layers_skipped_by_hooks(
+    layerwise_connector, use_decode_offload
+):
+    connector = layerwise_connector
+    connector.use_decode_offload = use_decode_offload
+    connector._submit_layerwise_dump_task = Mock(return_value=True)
+    connector.bind_connector_metadata(
+        SimpleNamespace(
+            request_meta={
+                "decode": RequestDispatchMeta(
+                    load_block_ids=([], []), dump_block_ids=([b"a"], [1])
+                ),
+                "idle": RequestDispatchMeta(
+                    load_block_ids=([], []), dump_block_ids=([], [])
+                ),
+            }
+        )
+    )
+    first, second = connector.layer_name_to_id
+
+    # Only the first layer runs its hook; the second one is skipped.
+    connector.save_kv_layer(first, None, None)
+    connector.wait_for_save()
+
+    dumped_layer_ids = [
+        call.args[0] for call in connector._submit_layerwise_dump_task.call_args_list
+    ]
+    expected_layer_ids = [connector.layer_name_to_id[first]]
+    if use_decode_offload:
+        expected_layer_ids.append(connector.layer_name_to_id[second])
+    assert dumped_layer_ids == expected_layer_ids
 
 
 def test_layerwise_records_per_layer_load_duration_and_batch_sum():

@@ -438,6 +438,10 @@ class RequestMeta:
     num_token_ids: int = 0
     vllm_block_ids: list[int] = field(default_factory=list)
     token_processed: int = 0
+    # Decode offload only: the live request, to hash blocks filled by output tokens.
+    request: Optional["Request"] = None
+    # Decode offload only: the first block that has not been sent to dump yet.
+    next_dump_block: int = 0
 
 
 @dataclass
@@ -1664,6 +1668,12 @@ class UCMDirectConnector(KVConnectorBase_V1):
     cross-rank consistency metadata.
     """
 
+    use_decode_offload = False
+
+    @classmethod
+    def _supports_decode_offload(cls) -> bool:
+        return cls in (UCMDirectConnector, UCMLayerWiseConnector)
+
     @staticmethod
     def _consistency_manager_enabled(launch_config: dict, is_mla: bool) -> bool:
         return launch_config.get("use_consistency_manager", not is_mla)
@@ -1769,6 +1779,17 @@ class UCMDirectConnector(KVConnectorBase_V1):
         self.persist_token_threshold = self.launch_config.get(
             "persist_token_threshold", 0
         )
+        decode_offload_configured = bool(
+            self.launch_config.get("use_decode_offload", False)
+        )
+        self.use_decode_offload = (
+            decode_offload_configured and self._supports_decode_offload()
+        )
+        if decode_offload_configured and not self.use_decode_offload:
+            logger.warning(
+                "Decode offload is not supported by %s; disabling it.",
+                type(self).__name__,
+            )
 
         # invalid block ids due to load errors
         self._invalid_block_ids: set[int] = set()
@@ -2424,6 +2445,18 @@ class UCMDirectConnector(KVConnectorBase_V1):
         )
 
         if not external_block_ids:
+            if self.use_decode_offload:
+                # The prompt has no block to look up, but decode can still
+                # fill blocks that need to be dumped.
+                self.requests_meta[request.request_id] = RequestMeta(
+                    ucm_block_ids=ucm_block_ids,
+                    hbm_hit_block_num=hbm_hit_block_num,
+                    total_hit_block_num=hbm_hit_block_num,
+                    num_token_ids=len(request.all_token_ids),
+                    token_processed=hbm_hit_block_num * self.block_size,
+                    request=request,
+                    next_dump_block=hbm_hit_block_num,
+                )
             return 0, False
 
         total_hit_block_num = hbm_hit_block_num + external_hit_blocks
@@ -2455,6 +2488,8 @@ class UCMDirectConnector(KVConnectorBase_V1):
             total_hit_block_num=total_hit_block_num,
             num_token_ids=len(request.all_token_ids),
             token_processed=hbm_hit_block_num * self.block_size + external_hit_tokens,
+            request=request,
+            next_dump_block=hbm_hit_block_num + external_hit_tokens // self.block_size,
         )
 
         load_async = not self.use_layerwise and external_hit_tokens > 0
@@ -2478,6 +2513,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
             ):
                 req_meta.total_hit_block_num = req_meta.hbm_hit_block_num
                 req_meta.token_processed = req_meta.hbm_hit_block_num * self.block_size
+                req_meta.next_dump_block = req_meta.hbm_hit_block_num
             return
         if req_meta is None:
             raise RuntimeError(
@@ -2525,6 +2561,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
         new_tokens: int,
         vllm_block_ids: list[int],
         need_load: bool = True,
+        computed_tokens: Optional[int] = None,
     ) -> RequestDispatchMeta:
         """
         Request Blocks layout:
@@ -2554,7 +2591,46 @@ class UCMDirectConnector(KVConnectorBase_V1):
             ]
             load_vllm_block_ids = vllm_block_ids[hbm_hit_block_num:total_hit_block_num]
 
-        if req_meta.token_processed < req_meta.num_token_ids:
+        if self.use_decode_offload and req_meta.request is not None:
+            request = req_meta.request
+            next_hash_tokens = (
+                len(ucm_block_ids) // self.cp_world_size + 1
+            ) * self.block_size
+            if len(request.all_token_ids) >= next_hash_tokens:
+                try:
+                    ucm_block_ids.extend(
+                        self.request_block_hasher(request, ucm_block_ids)
+                    )
+                except Exception as e:
+                    logger.error(
+                        f"request {request.request_id} hash error, stop "
+                        f"offloading its decode blocks. {type(e).__name__}: {e}"
+                    )
+                    req_meta.request = None
+            # Sync with vLLM's num_computed_tokens so speculative-decode / MTP
+            # rejections do not leave token_processed ahead of real KV slots.
+            if computed_tokens is None:
+                computed_tokens = getattr(request, "num_computed_tokens", None)
+            prev_processed = (
+                req_meta.token_processed if computed_tokens is None else computed_tokens
+            )
+            req_meta.token_processed = prev_processed + new_tokens
+            # A block is dumped once it is both computed and hashed. With
+            # async scheduling the newest output token is not visible here
+            # yet, so hashing can be a step behind the computed tokens.
+            start_idx = req_meta.next_dump_block
+            end_idx = min(
+                req_meta.token_processed // self.block_size,
+                len(ucm_block_ids) // self.cp_world_size,
+            )
+            if end_idx > start_idx:
+                dump_block_start = start_idx
+                dump_ucm_block_ids = ucm_block_ids[
+                    start_idx * self.cp_world_size : end_idx * self.cp_world_size
+                ]
+                dump_vllm_block_ids = req_meta.vllm_block_ids[start_idx:end_idx]
+                req_meta.next_dump_block = end_idx
+        elif req_meta.token_processed < req_meta.num_token_ids:
             start_idx = req_meta.token_processed // self.block_size
             dump_block_start = start_idx
             end_idx = (req_meta.token_processed + new_tokens) // self.block_size
@@ -2609,6 +2685,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
                     scheduler_output.num_scheduled_tokens[request_id],
                     vllm_block_ids,
                     need_load=request_id not in self._async_load_req_ids,
+                    computed_tokens=getattr(request, "num_computed_tokens", None),
                 )
 
         # for cached request, there are 3 situation:
@@ -2624,6 +2701,9 @@ class UCMDirectConnector(KVConnectorBase_V1):
             # preemption record kept by this connector.
             resume_flags = getattr(
                 scheduled_cached_reqs, "resumed_from_preemption", None
+            )
+            cached_computed_tokens = getattr(
+                scheduled_cached_reqs, "num_computed_tokens", None
             )
             for i, request_id in enumerate(scheduled_cached_reqs.req_ids):
                 if resume_flags is not None:
@@ -2646,6 +2726,11 @@ class UCMDirectConnector(KVConnectorBase_V1):
                         new_block_ids,
                         resumed_from_preemption
                         and request_id not in self._async_load_req_ids,
+                        computed_tokens=(
+                            cached_computed_tokens[i]
+                            if cached_computed_tokens is not None
+                            else None
+                        ),
                     )
         else:
             for request in scheduled_cached_reqs:
@@ -2658,6 +2743,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
                         request.new_block_ids[0],
                         request.resumed_from_preemption
                         and request_id not in self._async_load_req_ids,
+                        computed_tokens=getattr(request, "num_computed_tokens", None),
                     )
 
         # clear finished request
@@ -3068,6 +3154,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
                 req_meta.token_processed = (
                     req_meta.hbm_hit_block_num * self.get_block_size()
                 )
+                req_meta.next_dump_block = req_meta.hbm_hit_block_num
             else:
                 # for other failure, pop metadata so won't dump for the request
                 logger.info(f"Request {req_id} failed to load, skip caching.")
@@ -3495,6 +3582,19 @@ class UCMLayerWiseConnector(UCMDirectConnector):
                 self._dumped_layer_ids.add(layer_id)
 
     def wait_for_save(self) -> None:
+        if self.use_decode_offload and self._connector_metadata:
+            metadata = self._get_connector_metadata()
+            has_dump = any(
+                len(self._get_rank_dump_blocks(request)[0]) > 0
+                for request in metadata.request_meta.values()
+            )
+            if has_dump:
+                # A decode-only step replays a captured graph and skips the
+                # per-layer hooks. Dump the layers that no hook has handled.
+                for layer_name, layer_id in self.layer_name_to_id.items():
+                    if layer_id not in self._dumped_layer_ids:
+                        self.save_kv_layer(layer_name, None, None)
+
         wait_for_save_start_ms = time.perf_counter() * 1000
         for pending_dump_task in self._pending_dump_tasks:
             if pending_dump_task.wait_for_save_start_ms <= 0:
@@ -3609,6 +3709,10 @@ class CPTopology:
 class UCMCPConnector(UCMLayerWiseConnector):
     _defer_scheduler_store = True
 
+    @classmethod
+    def _supports_decode_offload(cls) -> bool:
+        return cls is UCMCPConnector
+
     @staticmethod
     def _consistency_manager_enabled(launch_config: dict, is_mla: bool) -> bool:
         if launch_config.get("use_consistency_manager", False):
@@ -3695,6 +3799,7 @@ class UCMCPConnector(UCMLayerWiseConnector):
             self.request_hasher = RequestHasher(
                 build_kv_hash_meta(hash_config, self.tp_rank)
             )
+        self._logical_block_hashes: dict[str, list[bytes]] = {}
         self.block_size *= self.cp_world_size
         self._bind_request_block_hasher()
         logger.info("Init UCMCPConnector.")
@@ -3711,15 +3816,50 @@ class UCMCPConnector(UCMLayerWiseConnector):
         )
         shard_count = self.cp_world_size
         hasher = self.request_hasher
+        logical_cache = self._logical_block_hashes = {}
 
-        def hash_request(request):
+        def hash_request(
+            request: "Request",
+            prev_block_hashes: Optional[list[bytes]] = None,
+        ) -> list[bytes]:
+            req_id = getattr(request, "request_id", None)
+            prev_logical = None
+            if prev_block_hashes is not None and req_id is not None:
+                cached = logical_cache.get(req_id)
+                if cached is not None and len(cached) * shard_count == len(
+                    prev_block_hashes
+                ):
+                    prev_logical = cached
+            if prev_logical is None:
+                new_logical = logical_hasher(request)
+                if req_id is not None:
+                    logical_cache[req_id] = list(new_logical)
+                if prev_block_hashes:
+                    new_logical = new_logical[len(prev_block_hashes) // shard_count :]
+            else:
+                new_logical = logical_hasher(request, prev_logical)
+                prev_logical.extend(new_logical)
             return [
                 hasher(("dcp_shard_v1", logical_hash, shard))
-                for logical_hash in logical_hasher(request)
+                for logical_hash in new_logical
                 for shard in range(shard_count)
             ]
 
         self.request_block_hasher = hash_request
+
+    def build_connector_meta(
+        self, scheduler_output: SchedulerOutput
+    ) -> KVConnectorMetadata:
+        meta = super().build_connector_meta(scheduler_output)
+        for request_id in scheduler_output.finished_req_ids:
+            self._logical_block_hashes.pop(request_id, None)
+        return meta
+
+    def update_connector_output(self, connector_output: KVConnectorOutput):
+        super().update_connector_output(connector_output)
+        for request_id in list(self._logical_block_hashes):
+            if request_id not in self.requests_meta:
+                self._logical_block_hashes.pop(request_id, None)
 
     def _get_mla_dump_slice(self, dump_block_start: int = 0) -> slice:
         # DCP keys have already been mapped locally. Deduplicate whole

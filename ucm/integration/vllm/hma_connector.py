@@ -838,6 +838,10 @@ class FAWARequestMeta:
     num_token_ids: int = 0
     vllm_block_ids: tuple[list[int], ...] = field(default_factory=tuple)
     token_processed: int = 0
+    # Decode offload only: the live request, to hash blocks filled by output tokens.
+    request: Optional["Request"] = None
+    # Decode offload only: the first canonical block not yet sent to dump.
+    next_dump_block: int = 0
 
 
 @dataclass
@@ -934,6 +938,10 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
     DEFAULT_HASH_BLOCK_SIZE = 256
     ASCEND_SUPPORTED_VLLM_BLOCK_SIZES = frozenset({32, 64, 128})
     ASCEND_C4_COMPRESS_RATIO = 4
+
+    @classmethod
+    def _supports_decode_offload(cls) -> bool:
+        return cls is UCMFAWAConnector
 
     def __init__(
         self,
@@ -2039,7 +2047,11 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         skip_external_load = request.num_tokens <= (
             wa_computed_tokens + self.load_tokens_threshold
         )
-        if skip_external_load and wa_hbm_hit_block_num <= 0:
+        if (
+            skip_external_load
+            and not self.use_decode_offload
+            and wa_hbm_hit_block_num <= 0
+        ):
             return 0, False
 
         assert self.request_block_hasher is not None
@@ -2052,12 +2064,6 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             return 0, False
         fa_hbm_hit_keys = canonical_hashes[:wa_hbm_hit_block_num]
 
-        # Even when no external load is worthwhile, the local-HBM prefix is a
-        # cache hit and should remain hot in both FAWA backing stores.
-        if skip_external_load:
-            self._prefetch_hit_key_hotness(fa_hbm_hit_keys, fa_hbm_hit_keys)
-            return 0, False
-
         # A full prompt hit must leave its final complete hash block for the
         # model to compute.  The corresponding WA row is a snapshot *after*
         # that block; loading it and resuming inside the block would require
@@ -2069,9 +2075,25 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             if self.is_v41_layout
             else len(canonical_hashes)
         )
-        external_keys = canonical_hashes[wa_hbm_hit_block_num:eligible_block_count]
+        external_keys = (
+            []
+            if skip_external_load
+            else canonical_hashes[wa_hbm_hit_block_num:eligible_block_count]
+        )
+        # Even when no external load is worthwhile, the local-HBM prefix is a
+        # cache hit and should remain hot in both FAWA backing stores.
         if not external_keys:
             self._prefetch_hit_key_hotness(fa_hbm_hit_keys, fa_hbm_hit_keys)
+            if self.use_decode_offload:
+                self.requests_meta[request.request_id] = FAWARequestMeta(
+                    ucm_block_ids=canonical_hashes,
+                    hbm_hit_block_num=wa_hbm_hit_block_num,
+                    total_hit_block_num=wa_hbm_hit_block_num,
+                    num_token_ids=request.num_tokens,
+                    token_processed=num_computed_tokens,
+                    request=request,
+                    next_dump_block=wa_hbm_hit_block_num,
+                )
             return 0, False
 
         external_hit_blocks = 0
@@ -2117,6 +2139,8 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             total_hit_block_num=total_hit_block_num,
             num_token_ids=request.num_tokens,
             token_processed=num_total_hit_tokens,
+            request=request if self.use_decode_offload else None,
+            next_dump_block=total_hit_block_num,
         )
         logger.info_once(
             f"FAWA request_id: {request.request_id}, "
@@ -2147,6 +2171,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                 req_meta.token_processed = (
                     req_meta.hbm_hit_block_num * self.hash_block_size
                 )
+                req_meta.next_dump_block = req_meta.hbm_hit_block_num
             return
         block_ids = tuple(list(group) for group in blocks.get_block_ids())
         if len(block_ids) != len(self.group_metas):
@@ -2276,18 +2301,51 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                     )
                 )
 
+        if (
+            computed_tokens is None
+            and self.use_decode_offload
+            and req_meta.request is not None
+        ):
+            computed_tokens = getattr(req_meta.request, "num_computed_tokens", None)
         computed_start_token = (
             req_meta.token_processed if computed_tokens is None else computed_tokens
         )
-        computed_end_token = min(
-            req_meta.num_token_ids,
-            computed_start_token + new_tokens,
-        )
-        dump_start = max(
-            req_meta.total_hit_block_num,
-            computed_start_token // self.hash_block_size,
-        )
-        dump_end = computed_end_token // self.hash_block_size
+        if self.use_decode_offload and req_meta.request is not None:
+            next_hash_tokens = (len(req_meta.ucm_block_ids) + 1) * self.hash_block_size
+            if len(req_meta.request.all_token_ids) >= next_hash_tokens:
+                try:
+                    req_meta.ucm_block_ids.extend(
+                        self.request_block_hasher(
+                            req_meta.request, req_meta.ucm_block_ids
+                        )
+                    )
+                except Exception as e:
+                    logger.error(
+                        f"request {req_meta.request.request_id} hash error, stop "
+                        f"offloading its decode blocks. {type(e).__name__}: {e}"
+                    )
+                    req_meta.request = None
+            computed_end_token = computed_start_token + new_tokens
+            # A block is dumped once it is both computed and hashed. With
+            # async scheduling the newest output token is not visible here
+            # yet, so hashing can be a step behind the computed tokens.
+            dump_start = max(req_meta.total_hit_block_num, req_meta.next_dump_block)
+            dump_end = min(
+                computed_end_token // self.hash_block_size,
+                len(req_meta.ucm_block_ids),
+            )
+            if dump_end > dump_start:
+                req_meta.next_dump_block = dump_end
+        else:
+            computed_end_token = min(
+                req_meta.num_token_ids,
+                computed_start_token + new_tokens,
+            )
+            dump_start = max(
+                req_meta.total_hit_block_num,
+                computed_start_token // self.hash_block_size,
+            )
+            dump_end = computed_end_token // self.hash_block_size
         dump_block_keys: list[bytes] = []
         dump_vllm_block_ids: list[list[int]] = []
         if dump_end > dump_start:
@@ -2353,8 +2411,8 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                     tuple(vllm_block_ids),
                     need_load=request_id not in self._async_load_req_ids,
                     computed_tokens=(
-                        request.num_computed_tokens
-                        if self.prefix_replay_tokens
+                        getattr(request, "num_computed_tokens", None)
+                        if (self.prefix_replay_tokens or self.use_decode_offload)
                         else None
                     ),
                 )
@@ -2365,6 +2423,9 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         # the scheduler still provides it, otherwise fall back to the
         # preemption record kept by this connector.
         resume_flags = getattr(scheduled_cached_reqs, "resumed_from_preemption", None)
+        cached_computed_tokens = getattr(
+            scheduled_cached_reqs, "num_computed_tokens", None
+        )
         for i, request_id in enumerate(scheduled_cached_reqs.req_ids):
             if resume_flags is not None:
                 resumed_from_preemption = resume_flags[i]
@@ -2391,8 +2452,11 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                     need_load=resumed_from_preemption
                     and request_id not in self._async_load_req_ids,
                     computed_tokens=(
-                        scheduled_cached_reqs.num_computed_tokens[i]
-                        if self.prefix_replay_tokens
+                        cached_computed_tokens[i]
+                        if (
+                            (self.prefix_replay_tokens or self.use_decode_offload)
+                            and cached_computed_tokens is not None
+                        )
                         else None
                     ),
                 )
