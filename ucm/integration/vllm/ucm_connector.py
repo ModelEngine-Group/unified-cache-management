@@ -161,6 +161,10 @@ def build_kv_hash_meta(vllm_config: "VllmConfig", rank_id: int) -> str:
             spec_info += f":draft_kv_dtype={draft_kv_dtype}"
     sparse_sfa_c8, sparse_li_c8 = _get_sparse_c8_flags(vllm_config)
     sparse_c8_info = f":sfa_c8={int(sparse_sfa_c8)}:li_c8={int(sparse_li_c8)}"
+    cache_config = getattr(vllm_config, "cache_config", None)
+    kv_dtype = getattr(cache_config, "cache_dtype", None)
+    if kv_dtype in (None, "auto"):
+        kv_dtype = vllm_config.model_config.dtype
     model_name = vllm_config.model_config.model.rstrip("/").split("/")[-1]
     dcp_size = getattr(vllm_config.parallel_config, "decode_context_parallel_size", 1)
     dcp_info = f":dcp={dcp_size}"
@@ -180,7 +184,7 @@ def build_kv_hash_meta(vllm_config: "VllmConfig", rank_id: int) -> str:
         f"{model_name}:"
         f"{vllm_config.parallel_config.tensor_parallel_size}:"
         f"{vllm_config.model_config.dtype}:{rank_id}"
-        f"{spec_info}{sparse_c8_info}{dcp_info}{layout_info}"
+        f":kv_dtype={kv_dtype}{spec_info}{sparse_c8_info}{dcp_info}{layout_info}"
     )
 
 
