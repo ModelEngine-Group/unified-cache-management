@@ -1,9 +1,9 @@
 diff --git a/tests/v1/kv_connector/unit/test_od_kv_storage_connector.py b/tests/v1/kv_connector/unit/test_od_kv_storage_connector.py
 new file mode 100644
-index 0000000000..0ed1e83b66
+index 0000000000000000000000000000000000000000..a37a78bcabec9237365b831908a741c228512e73
 --- /dev/null
 +++ b/tests/v1/kv_connector/unit/test_od_kv_storage_connector.py
-@@ -0,0 +1,661 @@
+@@ -0,0 +1,660 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +
@@ -50,11 +50,11 @@ index 0000000000..0ed1e83b66
 +    def is_kv_exist(self, req_id: str, block_hash_list: list[int]) -> tuple[int, int]:
 +        return (0, 0)
 +
-+    def xds_get(self, req_id: str, mr_id_list: list[int], block_hash_list: list[int], hbm_addr_list: list[int], 
++    def xds_get(self, req_id: str, mr_id_list: list[int], block_hash_list: list[int], hbm_addr_list: list[int],
 +                storage_offset_list: list[int], length_list: list[int], stream_id: int) -> int:
 +        return 0
 +
-+    def xds_put(self, req_id: str, mr_id_list: list[int], block_hash_list: list[int], hbm_addr_list: list[int], 
++    def xds_put(self, req_id: str, mr_id_list: list[int], block_hash_list: list[int], hbm_addr_list: list[int],
 +                storage_offset_list: list[int], length_list: list[int], stream_id: int) -> int:
 +        return 0
 +
@@ -664,9 +664,8 @@ index 0000000000..0ed1e83b66
 +            mla_cache.nbytes // mla_cache.shape[0],
 +            eagle_cache.nbytes // eagle_cache.shape[0],
 +        ]
-+
 diff --git a/vllm/distributed/kv_transfer/kv_connector/factory.py b/vllm/distributed/kv_transfer/kv_connector/factory.py
-index f691b9f18e..0782f509ac 100644
+index f691b9f18e92477ae99f26dec92c2bf26b8f082d..3cea0ca9f82ad0ebf802c1f41f58b10869415aeb 100644
 --- a/vllm/distributed/kv_transfer/kv_connector/factory.py
 +++ b/vllm/distributed/kv_transfer/kv_connector/factory.py
 @@ -226,3 +226,15 @@ KVConnectorFactory.register_connector(
@@ -685,13 +684,12 @@ index f691b9f18e..0782f509ac 100644
 +    "MockConnector",
 +    "vllm.distributed.kv_transfer.kv_connector.v1.od_kv_storage.mock_connector",
 +    "MockConnector")
-\ No newline at end of file
 diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/od_kv_storage/common.py b/vllm/distributed/kv_transfer/kv_connector/v1/od_kv_storage/common.py
 new file mode 100644
-index 0000000000..b382e6d917
+index 0000000000000000000000000000000000000000..2bf5f03c82b3b556abf423041db01e1965455dce
 --- /dev/null
 +++ b/vllm/distributed/kv_transfer/kv_connector/v1/od_kv_storage/common.py
-@@ -0,0 +1,420 @@
+@@ -0,0 +1,410 @@
 +# jyf add
 +import collections
 +import contextlib
@@ -705,10 +703,12 @@ index 0000000000..b382e6d917
 +import stat
 +import threading
 +import time
-+from typing import Any, Iterator, Optional
++from typing import TYPE_CHECKING, Any, Iterator, Optional
 +
 +from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
-+from vllm.distributed.kv_transfer.kv_connector.v1.od_kv_storage.task_queue import TaskQueue
++from vllm.distributed.kv_transfer.kv_connector.v1.od_kv_storage.task_queue import (
++    TaskQueue,
++)
 +from vllm.distributed.parallel_state import get_tp_group
 +
 +import xxhash
@@ -717,6 +717,10 @@ index 0000000000..b382e6d917
 +import zmq
 +
 +from vllm.logger import init_logger
++
++if TYPE_CHECKING:
++    from rdma import BlockKey
++
 +logger = init_logger(__name__)
 +
 +
@@ -736,16 +740,13 @@ index 0000000000..b382e6d917
 +G_BATCH_IO_ACCEPTABLE_LENGTH = 1024
 +
 +
-+# debug
-+G_DEBUG = False
-+
-+
 +@dataclass
 +class PdDisaggReqMeta:
 +    """
 +    pd disaggregate request meta
 +    for scheduler worker transmit
 +    """
++
 +    local_block_ids: list[int]
 +    remote_block_hashes: list[int]
 +    remote_host: str
@@ -763,6 +764,7 @@ index 0000000000..b382e6d917
 +    prefix hit request meta
 +    for scheduler worker transmit
 +    """
++
 +    storage_hit_block_ids: tuple[list[str], list[int]]
 +    persistent_block_ids: tuple[list[str], list[int]]
 +    full_block_ids: tuple[list[str], list[int]]
@@ -775,6 +777,7 @@ index 0000000000..b382e6d917
 +    full kv connector metadata
 +    for scheduler worker transmit
 +    """
++
 +    request_meta: dict[str, PrefixMeta] = field(default_factory=dict)
 +    pd_disagg_request_meta: dict[str, PdDisaggReqMeta] = field(default_factory=dict)
 +    scheduler_host: str = ""
@@ -786,6 +789,7 @@ index 0000000000..b382e6d917
 +    """
 +    scheduler side prefix cache request meta
 +    """
++
 +    od_kv_block_hashes: list[str] = field(default_factory=list)
 +    hbm_hit_block_num: int = 0
 +    # local_computed_block + external_computed_block
@@ -806,6 +810,7 @@ index 0000000000..b382e6d917
 +    """
 +    request structure for communication between prefill and decode node
 +    """
++
 +    req_id: list[str]
 +    transfer_id: list[str]
 +    layer_id: list[int]
@@ -813,12 +818,12 @@ index 0000000000..b382e6d917
 +    def to_bytes(self) -> bytes:
 +        """object -> JSON byte streams"""
 +        json_str = json.dumps(asdict(self))
-+        return json_str.encode('utf-8')
++        return json_str.encode("utf-8")
 +
 +    @classmethod
 +    def from_bytes(cls, data: bytes):
 +        """JSON byte streams -> object"""
-+        json_dict = json.loads(data.decode('utf-8'))
++        json_dict = json.loads(data.decode("utf-8"))
 +        return cls(**json_dict)
 +
 +
@@ -827,6 +832,7 @@ index 0000000000..b382e6d917
 +    """
 +    response structure for communication between prefill and decode node
 +    """
++
 +    req_id: list[str]
 +    transfer_id: list[str]
 +    layer_id: list[int]
@@ -835,12 +841,12 @@ index 0000000000..b382e6d917
 +    def to_bytes(self) -> bytes:
 +        """object -> JSON byte streams"""
 +        json_str = json.dumps(asdict(self))
-+        return json_str.encode('utf-8')
++        return json_str.encode("utf-8")
 +
 +    @classmethod
 +    def from_bytes(cls, data: bytes):
 +        """JSON byte streams -> object"""
-+        json_dict = json.loads(data.decode('utf-8'))
++        json_dict = json.loads(data.decode("utf-8"))
 +        return cls(**json_dict)
 +
 +
@@ -849,6 +855,7 @@ index 0000000000..b382e6d917
 +    """
 +    pd disaggrate request scheduler side resource structure
 +    """
++
 +    local_complete_layer_num: int
 +    remote_complete_layer_num: int
 +    remote_host: str
@@ -868,6 +875,7 @@ index 0000000000..b382e6d917
 +    """
 +    pd disaggrate request scheduler side resource tracker
 +    """
++
 +    def __init__(self):
 +        self.send_request_resources: dict[str, PdDisaggSchedulerReqResource] = {}
 +        self.recv_request_resources: dict[str, PdDisaggSchedulerReqResource] = {}
@@ -908,43 +916,20 @@ index 0000000000..b382e6d917
 +
 +@dataclass
 +class WorkerBatchIoMetadata:
-+
 +    batch_io_name: str
-+    io_num:int
-+    layer_idx:int
-+    mr_id_list:list[int]
-+    block_hash_list:list[int]
-+    hbm_addr_list:list[int]
-+    storage_offset_list:list[int]
-+    length_list:list[int]
-+    block_id_list:list[int]
++    io_num: int
++    layer_idx: int
++    mr_id_list: list[int]
++    block_hash_list: list[int]
++    hbm_addr_list: list[int]
++    storage_offset_list: list[int]
++    length_list: list[int]
++    block_id_list: list[int]
++    io_id: int
++    block_key_list: list["BlockKey"] | None = None
 +
-+    @staticmethod
-+    def from_params(
-+        batch_io_name: str,
-+        layer_idx:int,
-+        mr_id_list:list[int],
-+        block_hash_list:list[int],
-+        hbm_addr_list:list[int],
-+        storage_offset_list:list[int],
-+        length_list:list[int],
-+        block_id_list:list[int]
-+    ):
-+        return WorkerBatchIoMetadata(
-+            batch_io_name=batch_io_name,
-+            io_num=len(mr_id_list),
-+            layer_idx=layer_idx,
-+            mr_id_list=mr_id_list,
-+            block_hash_list=block_hash_list,
-+            hbm_addr_list=hbm_addr_list,
-+            storage_offset_list=storage_offset_list,
-+            length_list=length_list,
-+            block_id_list=block_id_list
-+        )
-+        
 +
 +class EventPool:
-+
 +    def __init__(self, max_size, num_layers, is_prefill=False):
 +        self.max_size = max_size
 +        self.free_events = Queue()
@@ -958,7 +943,9 @@ index 0000000000..b382e6d917
 +            _event.record()
 +            self.free_events.put(_event)
 +        self._lock = threading.Lock()
-+        logger.debug(f"EventPool create {self.free_events.qsize()} event, max_size: {max_size}, num_layers:{num_layers}")
++        logger.debug(
++            f"EventPool create {self.free_events.qsize()} event, max_size: {max_size}, num_layers:{num_layers}"
++        )
 +
 +    def acquire(self):
 +        try:
@@ -984,7 +971,7 @@ index 0000000000..b382e6d917
 +        if need_sync:
 +            try:
 +                # if not event.query():
-+                event.synchronize() # 必须要sync等数据读/写完成
++                event.synchronize()  # 必须要sync等数据读/写完成
 +            except Exception as e:
 +                logger.error(f"event synchronize failed, err: {e}")
 +        if need_recycle:
@@ -1025,8 +1012,7 @@ index 0000000000..b382e6d917
 +
 +
 +def align_to_block_size(num_tokens: int, block_size) -> int:
-+    """Align the number of tokens to the block size.
-+    """
++    """Align the number of tokens to the block size."""
 +    return (num_tokens - 1) // block_size * block_size
 +
 +
@@ -1036,14 +1022,16 @@ index 0000000000..b382e6d917
 +    """
 +    # 1. initialize
 +    try:
-+        shm = shared_memory.SharedMemory(name=shm_name + engine_id, create=True, size=shm_size)
-+        shm.buf[:shm_size] = b'\x00' * shm_size # creator clean the memory
++        shm = shared_memory.SharedMemory(
++            name=shm_name + engine_id, create=True, size=shm_size
++        )
++        shm.buf[:shm_size] = b"\x00" * shm_size  # creator clean the memory
 +    except FileExistsError:
 +        # sleep for a while to wait shm created
 +        time.sleep(5)
 +        shm = shared_memory.SharedMemory(name=shm_name + engine_id)
-+    
-+    int64_view = shm.buf.cast('q')
++
++    int64_view = shm.buf.cast("q")
 +    return shm, int64_view
 +
 +
@@ -1060,7 +1048,7 @@ index 0000000000..b382e6d917
 +        if not stat.S_ISFIFO(os.stat(pipe_path).st_mode):
 +            raise RuntimeError(f"path {pipe_path} exists and is not a FIFO pipe")
 +        print(f"[*] pipe {pipe_path} exists，just use it")
-+    
++
 +    return pipe_path
 +
 +
@@ -1074,10 +1062,9 @@ index 0000000000..b382e6d917
 +    ctx: Optional[zmq.Context] = None
 +    try:
 +        ctx = zmq.Context()  # type: ignore[attr-defined]
-+        yield make_zmq_socket(ctx=ctx,
-+                              path=addr,
-+                              socket_type=socket_type,
-+                              bind=socket_type == zmq.ROUTER)
++        yield make_zmq_socket(
++            ctx=ctx, path=addr, socket_type=socket_type, bind=socket_type == zmq.ROUTER
++        )
 +    finally:
 +        if ctx is not None:
 +            ctx.destroy(linger=5000)
@@ -1109,16 +1096,16 @@ index 0000000000..b382e6d917
 +            int_vals.append(int(subname))
 +        except ValueError:
 +            continue
-+    assert len(int_vals) == 1, (f"layer name {layer_name} should"
-+                                " only contain one integer")
++    assert len(int_vals) == 1, (
++        f"layer name {layer_name} should only contain one integer"
++    )
 +    return int_vals[0]
-\ No newline at end of file
 diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/od_kv_storage/mock_connector.py b/vllm/distributed/kv_transfer/kv_connector/v1/od_kv_storage/mock_connector.py
 new file mode 100644
-index 0000000000..dac9918db6
+index 0000000000000000000000000000000000000000..e250d45be219040038112e31ec04c09022cce84e
 --- /dev/null
 +++ b/vllm/distributed/kv_transfer/kv_connector/v1/od_kv_storage/mock_connector.py
-@@ -0,0 +1,294 @@
+@@ -0,0 +1,300 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +"""
@@ -1185,21 +1172,30 @@ index 0000000000..dac9918db6
 +    Abstract Metadata used to communicate between the
 +    Scheduler KVConnector and Worker KVConnector.
 +    """
++
 +    pass
 +
 +
 +class MockConnector(KVConnectorBase_V1):
-+
-+    def __init__(self, vllm_config: "VllmConfig", role: KVConnectorRole,
-+                 kv_cache_config: "KVCacheConfig | None" = None,):
++    def __init__(
++        self,
++        vllm_config: "VllmConfig",
++        role: KVConnectorRole,
++        kv_cache_config: "KVCacheConfig | None" = None,
++    ):
 +        logger.warning(
 +            "Initializing KVConnectorBase_V1. This API is experimental and "
-+            "subject to change in the future as we iterate the design.")
++            "subject to change in the future as we iterate the design."
++        )
 +        self._connector_metadata = KVConnectorMetadata()
 +        self._vllm_config = vllm_config
 +        self._role = role
 +
-+        self._hit_rate = float(self._vllm_config.kv_transfer_config.get_from_extra_config("hit_rate", "0.9"))
++        self._hit_rate = float(
++            self._vllm_config.kv_transfer_config.get_from_extra_config(
++                "hit_rate", "0.9"
++            )
++        )
 +
 +    @property
 +    def role(self) -> KVConnectorRole:
@@ -1209,8 +1205,7 @@ index 0000000000..dac9918db6
 +    # Worker-side methods
 +    # ==============================
 +
-+    def bind_connector_metadata(
-+            self, connector_metadata: KVConnectorMetadata) -> None:
++    def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:
 +        """Set the connector metadata from the scheduler.
 +
 +        This function should be called by the model runner every time
@@ -1250,9 +1245,7 @@ index 0000000000..dac9918db6
 +        """
 +        return
 +
-+
-+    def start_load_kv(self, forward_context: "ForwardContext",
-+                      **kwargs) -> None:
++    def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
 +        """
 +        Start loading the KV cache from the connector to vLLM's paged
 +        KV buffer. This is called from the forward context before the
@@ -1269,7 +1262,6 @@ index 0000000000..dac9918db6
 +        """
 +        pass
 +
-+
 +    def wait_for_layer_load(self, layer_name: str) -> None:
 +        """
 +        Block until the KV for a specific layer is loaded into vLLM's
@@ -1283,9 +1275,13 @@ index 0000000000..dac9918db6
 +        """
 +        pass
 +
-+
-+    def save_kv_layer(self, layer_name: str, kv_layer: torch.Tensor,
-+                      attn_metadata: "AttentionMetadata", **kwargs) -> None:
++    def save_kv_layer(
++        self,
++        layer_name: str,
++        kv_layer: torch.Tensor,
++        attn_metadata: "AttentionMetadata",
++        **kwargs,
++    ) -> None:
 +        """
 +        Start saving a layer of KV cache from vLLM's paged buffer
 +        to the connector. This is called from within attention layer to
@@ -1299,7 +1295,6 @@ index 0000000000..dac9918db6
 +            **kwargs: additional arguments for the save operation.
 +        """
 +        pass
-+
 +
 +    def wait_for_save(self):
 +        """
@@ -1331,7 +1326,6 @@ index 0000000000..dac9918db6
 +    # Scheduler-side methods
 +    # ==============================
 +
-+
 +    def get_num_new_matched_tokens(
 +        self,
 +        request: "Request",
@@ -1361,10 +1355,9 @@ index 0000000000..dac9918db6
 +        return hit_num * block_size, False
 +        pass
 +
-+
-+    def update_state_after_alloc(self, request: "Request",
-+                                 blocks: "KVCacheBlocks",
-+                                 num_external_tokens: int):
++    def update_state_after_alloc(
++        self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int
++    ):
 +        """
 +        Update KVConnector state after block allocation.
 +
@@ -1382,9 +1375,9 @@ index 0000000000..dac9918db6
 +        """
 +        pass
 +
-+
 +    def build_connector_meta(
-+            self, scheduler_output: SchedulerOutput) -> KVConnectorMetadata:
++        self, scheduler_output: SchedulerOutput
++    ) -> KVConnectorMetadata:
 +        """
 +        Build the connector metadata for this step.
 +
@@ -1415,10 +1408,10 @@ index 0000000000..dac9918db6
 +        return False, None
 diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/od_kv_storage/mooncake_plugin.py b/vllm/distributed/kv_transfer/kv_connector/v1/od_kv_storage/mooncake_plugin.py
 new file mode 100644
-index 0000000000..476092ed00
+index 0000000000000000000000000000000000000000..ac63e51ab39b2a6a780ead3d4a9c70021dc01147
 --- /dev/null
 +++ b/vllm/distributed/kv_transfer/kv_connector/v1/od_kv_storage/mooncake_plugin.py
-@@ -0,0 +1,1321 @@
+@@ -0,0 +1,1332 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +import asyncio
@@ -2073,9 +2066,7 @@ index 0000000000..476092ed00
 +                ready_reqs.append((d_req_id, send_meta))
 +            else:
 +                # Otherwise (expired, very unlikely), just forget it.
-+                logger.warning(
-+                    "Request %s expired before sending on P side.", d_req_id
-+                )
++                logger.warning("Request %s expired before sending on P side.", d_req_id)
 +
 +        (
 +            src_ptrs,
@@ -2126,7 +2117,7 @@ index 0000000000..476092ed00
 +            if d_req_id in err_req_set:
 +                continue
 +
-+            if max(meta.layer_idxs[d_req_id][1]) ==  len(self.kv_caches_base_addr) - 1:
++            if max(meta.layer_idxs[d_req_id][1]) == len(self.kv_caches_base_addr) - 1:
 +                send_meta.sent += 1
 +            if (
 +                send_meta.sent == send_meta.need_send
@@ -2226,21 +2217,35 @@ index 0000000000..476092ed00
 +            if not local_block_ids:
 +                continue
 +
-+            for layer_idx, (local_region, remote_region) in enumerate(zip(local_regions, remote_regions)):
++            for layer_idx, (local_region, remote_region) in enumerate(
++                zip(local_regions, remote_regions)
++            ):
 +                if layer_idx not in agent_meta.layer_idxs[d_req_id][1]:
 +                    continue
 +
-+                need_send_block_idxs = send_meta.layerwise_actual_transfer_block_idxs.get(layer_idx, [])
++                need_send_block_idxs = (
++                    send_meta.layerwise_actual_transfer_block_idxs.get(layer_idx, [])
++                )
 +                block_len = len(local_block_ids)
 +
 +                if len(need_send_block_idxs) == 0:
 +                    continue
 +
-+                need_send_local_block_ids = [local_block_ids[idx] for idx in need_send_block_idxs if -block_len <= idx < block_len]
-+                need_send_remote_block_ids = [remote_block_ids[idx] for idx in need_send_block_idxs if -block_len <= idx < block_len]
++                need_send_local_block_ids = [
++                    local_block_ids[idx]
++                    for idx in need_send_block_idxs
++                    if -block_len <= idx < block_len
++                ]
++                need_send_remote_block_ids = [
++                    remote_block_ids[idx]
++                    for idx in need_send_block_idxs
++                    if -block_len <= idx < block_len
++                ]
 +                # Group by indices
-+                group_local_block_ids, group_remote_block_ids = group_concurrent_contiguous(
-+                    need_send_local_block_ids, need_send_remote_block_ids
++                group_local_block_ids, group_remote_block_ids = (
++                    group_concurrent_contiguous(
++                        need_send_local_block_ids, need_send_remote_block_ids
++                    )
 +                )
 +
 +                should_transfer, src_region_offset, dst_region_offset, transfer_len = (
@@ -2431,7 +2436,6 @@ index 0000000000..476092ed00
 +        )
 +        ready_event.wait()  # Wait for listener ZMQ socket to be ready.
 +
-+
 +    async def receive_kv_from_single_worker(
 +        self,
 +        worker_addr: str,
@@ -2505,7 +2509,7 @@ index 0000000000..476092ed00
 +            pull_meta.pull_tasks_count -= 1
 +            if pull_meta.pull_tasks_count == 0:
 +                # 这里没必要了，在外层的finish recving加就行
-+                #self.finished_recving_reqs.add(pull_meta.d_req_id)
++                # self.finished_recving_reqs.add(pull_meta.d_req_id)
 +                pass
 +
 +        if ok_reqs:
@@ -2600,7 +2604,7 @@ index 0000000000..476092ed00
 +                )
 +            else:
 +                self.receive_kv(remote_engine_id, pull_metas)
-+    
++
 +    def start_load_kv(self, reqs_to_recv: dict[EngineId, dict[ReqId, PullReqMeta]]):
 +        if not self.is_kv_producer and reqs_to_recv:
 +            future = asyncio.run_coroutine_threadsafe(
@@ -2618,7 +2622,6 @@ index 0000000000..476092ed00
 +        #     asyncio.run_coroutine_threadsafe(
 +        #         self.record_send_reqs(metadata), self.sender_loop
 +        #     )
-+
 +
 +    def _producer_cache_is_replicated(self) -> bool:
 +        return self.transfer_topo.local_replicates_kv_cache
@@ -2666,7 +2669,6 @@ index 0000000000..476092ed00
 +            cache.data_ptr(),
 +        )
 +
-+
 +    # called when need to update
 +    def update_need_send(self, req_id, block_ids, layer_idx, error_block_idxs):
 +        if req_id not in self.reqs_need_send.keys():
@@ -2679,8 +2681,10 @@ index 0000000000..476092ed00
 +            )
 +        if self.reqs_need_send[req_id].p_req_id == "":
 +            self.reqs_need_send[req_id].p_req_id = req_id
-+            self.reqs_need_send[req_id].local_block_ids=[block_ids]
-+        self.reqs_need_send[req_id].layerwise_actual_transfer_block_idxs[layer_idx] = error_block_idxs
++            self.reqs_need_send[req_id].local_block_ids = [block_ids]
++        self.reqs_need_send[req_id].layerwise_actual_transfer_block_idxs[layer_idx] = (
++            error_block_idxs
++        )
 +
 +
 +def group_concurrent_contiguous(
@@ -2742,10 +2746,10 @@ index 0000000000..476092ed00
 +    return (host, port)
 diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/od_kv_storage/od_kv_storage_connector.py b/vllm/distributed/kv_transfer/kv_connector/v1/od_kv_storage/od_kv_storage_connector.py
 new file mode 100644
-index 0000000000..a50340fbc3
+index 0000000000000000000000000000000000000000..711db2f54efcf7a3d7b418b6694db61ee8f3c106
 --- /dev/null
 +++ b/vllm/distributed/kv_transfer/kv_connector/v1/od_kv_storage/od_kv_storage_connector.py
-@@ -0,0 +1,259 @@
+@@ -0,0 +1,275 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +
@@ -2754,12 +2758,17 @@ index 0000000000..a50340fbc3
 +from typing import TYPE_CHECKING, Any, Optional
 +from vllm.config.vllm import VllmConfig
 +
-+from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1, KVConnectorMetadata, KVConnectorRole
-+from vllm.distributed.kv_transfer.kv_connector.v1.od_kv_storage.common import G_DEBUG
-+from vllm.distributed.kv_transfer.kv_connector.v1.od_kv_storage.scheduler import OdKvStorageConnectorScheduler
-+from vllm.distributed.kv_transfer.kv_connector.v1.od_kv_storage.time_counter import clean_time_stats, print_time_stats
-+from vllm.distributed.kv_transfer.kv_connector.v1.od_kv_storage.worker import OdKvStorageConnectorWorker
-+from vllm.distributed.parallel_state import get_tensor_model_parallel_rank
++from vllm.distributed.kv_transfer.kv_connector.v1.base import (
++    KVConnectorBase_V1,
++    KVConnectorMetadata,
++    KVConnectorRole,
++)
++from vllm.distributed.kv_transfer.kv_connector.v1.od_kv_storage.scheduler import (
++    OdKvStorageConnectorScheduler,
++)
++from vllm.distributed.kv_transfer.kv_connector.v1.od_kv_storage.worker import (
++    OdKvStorageConnectorWorker,
++)
 +from vllm.logger import init_logger
 +from vllm.v1.core.sched.output import SchedulerOutput
 +from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
@@ -2774,11 +2783,12 @@ index 0000000000..a50340fbc3
 +    from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 +    from vllm.v1.request import Request
 +    from vllm.v1.kv_cache_interface import KVCacheConfig
-+    
++
 +
 +import sys
 +import faulthandler
 +import signal
++
 +faulthandler.register(signal.SIGUSR1, file=sys.stderr, all_threads=True)
 +
 +
@@ -2786,23 +2796,33 @@ index 0000000000..a50340fbc3
 +
 +
 +class OdKvStorageConnector(KVConnectorBase_V1):
-+
 +    # NOTE: This is Simple debug implementation of the KV connector.
 +    # It save / load the KV cache to / from the disk.
 +    # It does extra work which will overwrite the existing prefix-cache in GPU
 +    # - to remove the overhead, need to add some "mask" in the ReqMeta class
 +
-+    def __init__(self, vllm_config: "VllmConfig", role: KVConnectorRole, kv_cache_config: "KVCacheConfig | None" = None):
++    @classmethod
++    def requires_piecewise_for_cudagraph(cls, extra_config: dict[str, Any]) -> bool:
++        # Each layer's Python wait hook schedules the next prefix load.
++        return True
++
++    def __init__(
++        self,
++        vllm_config: "VllmConfig",
++        role: KVConnectorRole,
++        kv_cache_config: "KVCacheConfig | None" = None,
++    ):
 +        super().__init__(vllm_config=vllm_config, role=role)
 +        self.engine_id = vllm_config.kv_transfer_config.engine_id
 +
 +        if role == KVConnectorRole.SCHEDULER:
-+            self.scheduler = OdKvStorageConnectorScheduler(self._vllm_config, self.engine_id)
++            self.scheduler = OdKvStorageConnectorScheduler(
++                self._vllm_config, self.engine_id
++            )
 +        elif role == KVConnectorRole.WORKER:
 +            self.worker = OdKvStorageConnectorWorker(self._vllm_config, self.engine_id)
 +
 +        logger.info(f"{role=}, {os.getpid()}")
-+
 +
 +    def clear_connector_metadata(self) -> None:
 +        """Clear the connector metadata.
@@ -2811,10 +2831,6 @@ index 0000000000..a50340fbc3
 +        after the model execution.
 +        """
 +        self._connector_metadata = KVConnectorMetadata()
-+        if G_DEBUG:
-+            print_time_stats(get_tensor_model_parallel_rank())
-+        clean_time_stats()
-+
 +
 +    def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
 +        """
@@ -2826,10 +2842,8 @@ index 0000000000..a50340fbc3
 +        """
 +        self.worker.register_kv_caches(kv_caches=kv_caches)
 +
-+
-+    def start_load_kv(self, forward_context: "ForwardContext",
-+                      **kwargs) -> None:
-+        """Start loading the KV cache from the connector buffer to vLLM's 
++    def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
++        """Start loading the KV cache from the connector buffer to vLLM's
 +        paged KV buffer.
 +
 +        Args:
@@ -2837,18 +2851,20 @@ index 0000000000..a50340fbc3
 +            **kwargs: additional arguments for the load operation
 +
 +        Note:
-+            The number of elements in kv_caches and layer_names should be 
++            The number of elements in kv_caches and layer_names should be
 +            the same.
 +        """
-+        #self.worker.wait_for_save()
-+        self.worker.start_load_kv(forward_context=forward_context, connector_metadata=self._get_connector_metadata())
++        # self.worker.wait_for_save()
++        self.worker.start_load_kv(
++            forward_context=forward_context,
++            connector_metadata=self._get_connector_metadata(),
++        )
 +        return
-+
 +
 +    def wait_for_layer_load(self, layer_name: str) -> None:
 +        """Blocking until the KV for a specific layer is loaded into vLLM's
-+        paged buffer. 
-+        
++        paged buffer.
++
 +        This interface will be useful for layer-by-layer pipelining.
 +
 +        Args:
@@ -2857,23 +2873,30 @@ index 0000000000..a50340fbc3
 +        self.worker.wait_for_layer_load(layer_name=layer_name)
 +        return
 +
-+
-+    def save_kv_layer(self, layer_name: str, kv_layer: torch.Tensor,
-+                      attn_metadata: "AttentionMetadata", **kwargs) -> None:
-+        """Start saving the KV cache of the layer from vLLM's paged buffer 
++    def save_kv_layer(
++        self,
++        layer_name: str,
++        kv_layer: torch.Tensor,
++        attn_metadata: "AttentionMetadata",
++        **kwargs,
++    ) -> None:
++        """Start saving the KV cache of the layer from vLLM's paged buffer
 +        to the connector.
 +
 +        Args:
 +            layer_name (str): the name of the layer.
-+            kv_layer (torch.Tensor): the paged KV buffer of the current 
++            kv_layer (torch.Tensor): the paged KV buffer of the current
 +                layer in vLLM.
 +            attn_metadata (AttentionMetadata): the attention metadata.
 +            **kwargs: additional arguments for the save operation.
 +        """
-+        self.worker.save_kv_layer(layer_name=layer_name, kv_layer=kv_layer, attn_metadata=attn_metadata,
-+            connector_metadata=self._get_connector_metadata())
++        self.worker.save_kv_layer(
++            layer_name=layer_name,
++            kv_layer=kv_layer,
++            attn_metadata=attn_metadata,
++            connector_metadata=self._get_connector_metadata(),
++        )
 +        return
-+
 +
 +    def wait_for_save(self):
 +        """
@@ -2886,7 +2909,6 @@ index 0000000000..a50340fbc3
 +        self.worker.wait_for_save()
 +        return
 +
-+    
 +    def get_block_ids_with_load_errors(self) -> set[int]:
 +        """
 +        Get the set of block IDs that failed to load.
@@ -2907,7 +2929,6 @@ index 0000000000..a50340fbc3
 +        """
 +        return self.worker.get_block_ids_with_load_errors()
 +
-+
 +    def get_num_new_matched_tokens(
 +        self,
 +        request: "Request",
@@ -2916,14 +2937,14 @@ index 0000000000..a50340fbc3
 +        """
 +        Get number of new tokens that can be loaded from the
 +        external KV cache beyond the num_computed_tokens.
-+        
++
 +        Args:
 +            request (Request): the request object.
 +            num_computed_tokens (int): the number of locally
 +                computed tokens for this request
 +
 +        Returns:
-+            the number of tokens that can be loaded from the 
++            the number of tokens that can be loaded from the
 +            external KV cache beyond what is already computed.
 +        """
 +        # NOTE: in this debug implementation, we assume that the prompt is
@@ -2934,21 +2955,23 @@ index 0000000000..a50340fbc3
 +        # with the block granularity. And it expects the returned blocks and
 +        # num_computed_tokens to also be aligned with the block granularity.
 +        # print(f"[get_num_new_matched_tokens], initial num_computed_tokens {num_computed_tokens}")
-+        return self.scheduler.get_num_new_matched_tokens(request=request, num_computed_tokens=num_computed_tokens)
-+        
++        return self.scheduler.get_num_new_matched_tokens(
++            request=request, num_computed_tokens=num_computed_tokens
++        )
 +
-+    def update_state_after_alloc(self, request: "Request",
-+                                 blocks: "KVCacheBlocks",
-+                                 num_external_tokens: int):
++    def update_state_after_alloc(
++        self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int
++    ):
 +        """
 +        Update KVConnector state after block allocation.
 +
 +        If blocks were allocated, add to _requests_need_load,
 +        such that we load the KVs in the next forward pass.
 +        """
-+        self.scheduler.update_state_after_alloc(request=request, blocks=blocks, num_external_tokens=num_external_tokens)
++        self.scheduler.update_state_after_alloc(
++            request=request, blocks=blocks, num_external_tokens=num_external_tokens
++        )
 +        return
-+
 +
 +    def build_connector_meta(
 +        self,
@@ -2964,7 +2987,6 @@ index 0000000000..a50340fbc3
 +            scheduler_output (SchedulerOutput): the scheduler output object.
 +        """
 +        return self.scheduler.build_connector_meta(scheduler_output=scheduler_output)
-+
 +
 +    def get_finished(
 +        self, finished_req_ids: set[str]
@@ -2982,7 +3004,6 @@ index 0000000000..a50340fbc3
 +        """
 +        return self.worker.get_finished(finished_req_ids=finished_req_ids)
 +
-+
 +    def update_connector_output(self, connector_output: KVConnectorOutput) -> set[str]:
 +        """
 +        Update KVConnector state from worker-side connectors output.
@@ -2992,7 +3013,6 @@ index 0000000000..a50340fbc3
 +                connectors output.
 +        """
 +        return self.scheduler.update_connector_output(connector_output=connector_output)
-+
 +
 +    # just for original dynamo
 +    def request_finished(
@@ -3007,10 +3027,10 @@ index 0000000000..a50340fbc3
 +        return self.scheduler.request_finished(request=request, block_ids=block_ids)
 diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/od_kv_storage/scheduler.py b/vllm/distributed/kv_transfer/kv_connector/v1/od_kv_storage/scheduler.py
 new file mode 100644
-index 0000000000..a1750f8fae
+index 0000000000000000000000000000000000000000..51479791487b1e29a2e47d6f788bf4fe64d58fd1
 --- /dev/null
 +++ b/vllm/distributed/kv_transfer/kv_connector/v1/od_kv_storage/scheduler.py
-@@ -0,0 +1,636 @@
+@@ -0,0 +1,797 @@
 +from multiprocessing.shared_memory import SharedMemory
 +import os
 +import pickle
@@ -3020,12 +3040,31 @@ index 0000000000..a1750f8fae
 +from typing import TYPE_CHECKING, Any, Optional
 +from vllm.config.vllm import VllmConfig
 +from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
-+from vllm.distributed.kv_transfer.kv_connector.v1.od_kv_storage.common import G_BEST_LAYER_RATE, PIPE_PATH, SHM_NAME, \
-+    PrefixMeta, PdDisaggReqMeta, PdDisaggSchedulerReqResource, PdDisaggSchedulerResourceTracker, RequestHasher, \
-+    RequestMeta, OdKvStorageConnectorMetadata, get_event_pipe, get_module, get_shared_mem_resources, zmq_ctx
-+from vllm.distributed.kv_transfer.kv_connector.v1.od_kv_storage.mooncake_plugin import get_mooncake_bootstrap_addr
-+from vllm.distributed.kv_transfer.kv_connector.v1.od_kv_storage.task_queue import TaskQueue
-+from vllm.distributed.kv_transfer.kv_connector.v1.od_kv_storage.xpu_interface import XPUStorageInterface
++from vllm.distributed.kv_transfer.kv_connector.v1.od_kv_storage.common import (
++    G_BEST_LAYER_RATE,
++    PIPE_PATH,
++    SHM_NAME,
++    PrefixMeta,
++    PdDisaggReqMeta,
++    PdDisaggSchedulerReqResource,
++    PdDisaggSchedulerResourceTracker,
++    RequestHasher,
++    RequestMeta,
++    OdKvStorageConnectorMetadata,
++    get_event_pipe,
++    get_module,
++    get_shared_mem_resources,
++    zmq_ctx,
++)
++from vllm.distributed.kv_transfer.kv_connector.v1.od_kv_storage.mooncake_plugin import (
++    get_mooncake_bootstrap_addr,
++)
++from vllm.distributed.kv_transfer.kv_connector.v1.od_kv_storage.task_queue import (
++    TaskQueue,
++)
++from vllm.distributed.kv_transfer.kv_connector.v1.od_kv_storage.xpu_interface import (
++    XPUStorageInterface,
++)
 +from vllm.logger import init_logger
 +from vllm.utils.math_utils import round_down
 +from vllm.utils.network_utils import make_zmq_path
@@ -3061,42 +3100,71 @@ index 0000000000..a1750f8fae
 +        self._request_hasher: RequestHasher = RequestHasher(vllm_config, 0)
 +
 +        # pd related
-+        self._pd_resource_tracker: PdDisaggSchedulerResourceTracker = PdDisaggSchedulerResourceTracker()
-+        self._pd_resource_tracker.pd_listen_host = self._vllm_config.kv_transfer_config.get_from_extra_config("pd_listen_host", "localhost")
-+        self._pd_resource_tracker.pd_listen_port = self._vllm_config.kv_transfer_config.get_from_extra_config("pd_listen_port", 42343)
++        self._pd_resource_tracker: PdDisaggSchedulerResourceTracker = (
++            PdDisaggSchedulerResourceTracker()
++        )
++        self._pd_resource_tracker.pd_listen_host = (
++            self._vllm_config.kv_transfer_config.get_from_extra_config(
++                "pd_listen_host", "localhost"
++            )
++        )
++        self._pd_resource_tracker.pd_listen_port = (
++            self._vllm_config.kv_transfer_config.get_from_extra_config(
++                "pd_listen_port", 42343
++            )
++        )
 +
 +        # host and port for scheduler worker transmit
-+        self._scheduler_host: str = vllm_config.kv_transfer_config.get_from_extra_config("scheduler_host", "localhost")
-+        self._scheduler_port: int = vllm_config.kv_transfer_config.get_from_extra_config("scheduler_port", 64127)
++        self._scheduler_host: str = (
++            vllm_config.kv_transfer_config.get_from_extra_config(
++                "scheduler_host", "localhost"
++            )
++        )
++        self._scheduler_port: int = (
++            vllm_config.kv_transfer_config.get_from_extra_config(
++                "scheduler_port", 64127
++            )
++        )
 +
 +        # connect to od kv storage
 +        self._npu_interface: XPUStorageInterface = XPUStorageInterface(
-+            device_type=None,
-+            vllm_config=vllm_config
++            device_type=None, vllm_config=vllm_config
 +        )
 +
 +        # total model kv cache layers
 +        hf_text_config = self._vllm_config.model_config.hf_text_config
-+        self._total_num_hidden_layers: int = getattr(hf_text_config, "num_nextn_predict_layers", 0)
++        self._total_num_hidden_layers: int = getattr(
++            hf_text_config, "num_nextn_predict_layers", 0
++        )
 +        if self._total_num_hidden_layers == 0:
-+            self._total_num_hidden_layers = getattr(hf_text_config, "num_hidden_layers", 0)
-+        
++            self._total_num_hidden_layers = getattr(
++                hf_text_config, "num_hidden_layers", 0
++            )
++
 +        # token num in one block
 +        self._block_size: int = self._vllm_config.cache_config.block_size
-+        
++
 +        # prefix cache request meta
 +        self._requests_meta: dict[str, RequestMeta] = {}
 +
 +        # params for get workers' layer update
 +        self._ucm_meta: OdKvStorageConnectorMetadata = None
 +        self._raw_shm, self._shared_memory = get_shared_mem_resources(
-+            SHM_NAME, self._vllm_config.parallel_config.tensor_parallel_size * 8, self._vllm_config.kv_transfer_config.engine_id) # 8 is for int64
++            SHM_NAME,
++            self._vllm_config.parallel_config.tensor_parallel_size * 8,
++            self._vllm_config.kv_transfer_config.engine_id,
++        )  # 8 is for int64
 +        get_event_pipe(PIPE_PATH + self._vllm_config.kv_transfer_config.engine_id)
-+        self._early_reqponse_read_event_fd: int = os.open(PIPE_PATH + self._vllm_config.kv_transfer_config.engine_id, os.O_RDONLY | os.O_NONBLOCK)
++        self._early_reqponse_read_event_fd: int = os.open(
++            PIPE_PATH + self._vllm_config.kv_transfer_config.engine_id,
++            os.O_RDONLY | os.O_NONBLOCK,
++        )
 +        self._selector: selectors.DefaultSelector = selectors.DefaultSelector()
 +
 +        # register layer update event
-+        self._selector.register(self._early_reqponse_read_event_fd, selectors.EVENT_READ)
++        self._selector.register(
++            self._early_reqponse_read_event_fd, selectors.EVENT_READ
++        )
 +        self._layer_update_listener_queue: TaskQueue = TaskQueue()
 +        self._layer_update_listener_queue.start_worker()
 +
@@ -3115,25 +3183,42 @@ index 0000000000..a1750f8fae
 +            self._device_type = "cpu"
 +
 +        # create aiv link for scheduler. used for exist
-+        if self._vllm_config.parallel_config.tensor_parallel_size * self._vllm_config.parallel_config.pipeline_parallel_size \
-+            * self._vllm_config.parallel_config.data_parallel_size > 1:
++        if (
++            self._vllm_config.parallel_config.tensor_parallel_size
++            * self._vllm_config.parallel_config.pipeline_parallel_size
++            * self._vllm_config.parallel_config.data_parallel_size
++            > 1
++        ):
 +            device = get_module().current_device()
-+            self.rdma_link_tensor: torch.Tensor = torch.zeros(G_SCHEDULER_AIV_LINK_BUFFER_SIZE, dtype=torch.int8, device=device)
-+            self._npu_interface.xds_init([self.rdma_link_tensor.data_ptr()], [G_SCHEDULER_AIV_LINK_BUFFER_SIZE])
++            self.rdma_link_tensor: torch.Tensor = torch.zeros(
++                G_SCHEDULER_AIV_LINK_BUFFER_SIZE, dtype=torch.int8, device=device
++            )
++            self._npu_interface.xds_init(
++                [self.rdma_link_tensor.data_ptr()], [G_SCHEDULER_AIV_LINK_BUFFER_SIZE]
++            )
 +
 +        # mooncake escape
-+        self._enable_failure_escape: bool = self._vllm_config.kv_transfer_config.get_from_extra_config("enable_failure_escape", True)
-+
++        self._enable_failure_escape: bool = (
++            self._vllm_config.kv_transfer_config.get_from_extra_config(
++                "enable_failure_escape", True
++            )
++        )
 +
 +    # currently wait for worker signal and send event
-+    def _layer_update_listener(self, ready_event: threading.Event, request_early_response_not_send: set):
++    def _layer_update_listener(
++        self, ready_event: threading.Event, request_early_response_not_send: set
++    ):
 +        """Background thread for getting new Mooncake handshakes."""
 +
 +        tp_size = self._vllm_config.parallel_config.tensor_parallel_size
 +        notify_num = 0
 +
-+        path = make_zmq_path("tcp", self._scheduler_host, self._scheduler_port + self._dp_rank)
-+        logger.warning(f"layer_update_lastener set up at {path}, except {tp_size} notifications")
++        path = make_zmq_path(
++            "tcp", self._scheduler_host, self._scheduler_port + self._dp_rank
++        )
++        logger.warning(
++            f"layer_update_lastener set up at {path}, except {tp_size} notifications"
++        )
 +        with zmq_ctx(zmq.ROUTER, path) as sock:
 +            while True:
 +                """
@@ -3148,53 +3233,62 @@ index 0000000000..a1750f8fae
 +                    continue
 +                else:
 +                    notify_num = 0
-+                
++
 +                # all tp send signal
 +                for req_id in request_early_response_not_send:
 +                    # maybe we still should assign
-+                    self._send_early_response_to_proxy(req_id=req_id, layer_num=int(self._total_num_hidden_layers * G_BEST_LAYER_RATE))
-+                
++                    self._send_early_response_to_proxy(
++                        req_id=req_id,
++                        layer_num=int(
++                            self._total_num_hidden_layers * G_BEST_LAYER_RATE
++                        ),
++                    )
++
 +                break
 +
 +                # shared memory is assigned to certain value, so no need to clean
 +                # for idx in range(0, tp_size):
 +                #     self._shared_memory[idx] = 0
 +
-+    
 +    def _send_early_response_to_proxy(self, req_id: str, layer_num: int) -> None:
 +        logger.warning(f"income early response: req_id {req_id}, layer_num {layer_num}")
 +        if layer_num < int(self._total_num_hidden_layers * G_BEST_LAYER_RATE):
 +            return False
 +        logger.error("_send_early_response_to_proxy successfully comes in")
-+        
-+        od_kv_block_hashes =self._requests_meta[req_id].od_kv_block_hashes
-+        od_kv_block_hashes_low, od_kv_block_hashes_high = self._npu_interface.batch_split_key_low_high(od_kv_block_hashes)
-+        
++
++        od_kv_block_hashes = self._requests_meta[req_id].od_kv_block_hashes
++        od_kv_block_hashes_low, od_kv_block_hashes_high = (
++            self._npu_interface.batch_split_key_low_high(od_kv_block_hashes)
++        )
++
 +        request = dict(
 +            do_remote_prefill=True,
 +            do_remote_decode=False,
 +            remote_block_hashes=od_kv_block_hashes_low,
 +            remote_block_hashes_high=od_kv_block_hashes_high,
-+            remote_engine_id=self._engine_id, # not used
++            remote_engine_id=self._engine_id,  # not used
 +            remote_host=self._pd_resource_tracker.pd_listen_host,
 +            remote_port=self._pd_resource_tracker.pd_listen_port,
 +            remote_complete_layer_num=layer_num,
-+            transfer_id=req_id
++            transfer_id=req_id,
 +        )
 +
 +        if self._enable_failure_escape:
-+            request["remote_bootstrap_addr"] = make_zmq_path("http", *get_mooncake_bootstrap_addr(self._vllm_config))
++            request["remote_bootstrap_addr"] = make_zmq_path(
++                "http", *get_mooncake_bootstrap_addr(self._vllm_config)
++            )
 +
 +        data = pickle.dumps(request)
 +        data_len = len(data)
 +
-+        self._dynamo_early_response_raw_shm.buf[:4] = data_len.to_bytes(4, byteorder='big')
-+        self._dynamo_early_response_raw_shm.buf[4:4+data_len] = data
++        self._dynamo_early_response_raw_shm.buf[:4] = data_len.to_bytes(
++            4, byteorder="big"
++        )
++        self._dynamo_early_response_raw_shm.buf[4 : 4 + data_len] = data
 +
-+        os.write(self._dynamo_early_response_event_fd,  b'\x01')
++        os.write(self._dynamo_early_response_event_fd, b"\x01")
 +        return True
 +
-+    
 +    def get_num_new_matched_tokens(
 +        self,
 +        request: "Request",
@@ -3203,14 +3297,14 @@ index 0000000000..a1750f8fae
 +        """
 +        Get number of new tokens that can be loaded from the
 +        external KV cache beyond the num_computed_tokens.
-+        
++
 +        Args:
 +            request (Request): the request object.
 +            num_computed_tokens (int): the number of locally
 +                computed tokens for this request
 +
 +        Returns:
-+            the number of tokens that can be loaded from the 
++            the number of tokens that can be loaded from the
 +            external KV cache beyond what is already computed.
 +        """
 +        # NOTE: in this debug implementation, we assume that the prompt is
@@ -3226,10 +3320,12 @@ index 0000000000..a1750f8fae
 +        logger.debug(
 +            "OdKvStorageConnector get_num_new_matched_tokens: "
 +            "num_computed_tokens=%s, kv_transfer_params=%s",
-+            num_computed_tokens, params)
-+        
++            num_computed_tokens,
++            params,
++        )
++
 +        is_pd_prefill = False
-+        
++
 +        # first check pd case
 +        if params is not None:
 +            if params.get("do_remote_decode"):
@@ -3237,17 +3333,23 @@ index 0000000000..a1750f8fae
 +            if params.get("do_remote_prefill"):
 +                # Remote prefill: get all prompt blocks from remote.
 +                assert num_computed_tokens % self._block_size == 0
-+                count = max(len(request.prompt_token_ids) - num_computed_tokens, 1) - 1 # should always keep at least one token to compute
-+                external_hit_block_num = round_down(count, self._block_size) // self._block_size
++                count = (
++                    max(len(request.prompt_token_ids) - num_computed_tokens, 1) - 1
++                )  # should always keep at least one token to compute
++                external_hit_block_num = (
++                    round_down(count, self._block_size) // self._block_size
++                )
 +                # add meta for decode save
 +                self._requests_meta[request.request_id] = RequestMeta(
 +                    od_kv_block_hashes=self.generate_hash(self._block_size, request),
-+                    hbm_hit_block_num=num_computed_tokens // self._block_size, # no actual use since prefill is skipped
-+                    total_hit_block_num=(external_hit_block_num + num_computed_tokens) // self._block_size, # no actual use since prefill is skipped
++                    hbm_hit_block_num=num_computed_tokens
++                    // self._block_size,  # no actual use since prefill is skipped
++                    total_hit_block_num=(external_hit_block_num + num_computed_tokens)
++                    // self._block_size,  # no actual use since prefill is skipped
 +                    token_processed=len(request.all_token_ids),
 +                    all_token_ids=request.all_token_ids,
 +                    is_pd_prefill=False,
-+                ) 
++                )
 +                if count > 0:
 +                    return count, True
 +                else:
@@ -3261,15 +3363,24 @@ index 0000000000..a1750f8fae
 +        padding_size = 0
 +        if is_pd_prefill:
 +            # in this case request meta will onlt use once, and request token id will pad to full block
-+            padding_size = (self._block_size - len(request.all_token_ids) % self._block_size) % self._block_size
++            padding_size = (
++                self._block_size - len(request.all_token_ids) % self._block_size
++            ) % self._block_size
 +            all_token_ids += [0] * padding_size
 +
-+        nds_block_ids = self.generate_hash_token_ids(self._block_size, all_token_ids)    #该请求所有block的hash
-+        external_block_ids = nds_block_ids[hbm_hit_block_num:] if padding_size == 0 else nds_block_ids[hbm_hit_block_num:-1]
-+        
-+        external_hit_blocks = 0
-+        ret, external_hit_blocks = self._npu_interface.is_kv_exist(request.request_id, external_block_ids)
-+        
++        nds_block_ids = self.generate_hash_token_ids(
++            self._block_size, all_token_ids
++        )  # 该请求所有block的hash
++        external_block_ids = (
++            nds_block_ids[hbm_hit_block_num:]
++            if padding_size == 0
++            else nds_block_ids[hbm_hit_block_num:-1]
++        )
++
++        _, external_hit_blocks = self._npu_interface.is_kv_exist(
++            request.request_id, external_block_ids
++        )
++
 +        total_hit_block_num = hbm_hit_block_num + external_hit_blocks
 +
 +        external_hit_tokens = external_hit_blocks * self._block_size
@@ -3277,7 +3388,6 @@ index 0000000000..a1750f8fae
 +
 +        if num_total_hit_tokens == request.num_tokens:
 +            external_hit_tokens -= 1
-+        logger.info(f"External Cache Hit! {total_hit_block_num, external_hit_tokens}")
 +
 +        self._requests_meta[request.request_id] = RequestMeta(
 +            od_kv_block_hashes=nds_block_ids,
@@ -3288,21 +3398,27 @@ index 0000000000..a1750f8fae
 +            is_pd_prefill=is_pd_prefill,
 +        )
 +        return external_hit_tokens, False
-+    
-+    def update_req_meta(self, request_id: str, req_meta: RequestMeta, num_computed_tokens: int):
++
++    def update_req_meta(
++        self, request_id: str, req_meta: RequestMeta, num_computed_tokens: int
++    ):
 +        # decode 阶段更新req meta数据，跟踪推理的token个数等
 +        nds_block_ids = self.generate_hash_token_ids(
-+            self._block_size, req_meta.all_token_ids, len(req_meta.od_kv_block_hashes) * self._block_size)    #该请求所有block的hash
++            self._block_size,
++            req_meta.all_token_ids,
++            len(req_meta.od_kv_block_hashes) * self._block_size,
++        )  # 该请求所有block的hash
 +        req_meta.od_kv_block_hashes.extend(nds_block_ids)
 +        req_meta.spec_decode_accepted_token_num = 0
 +        if req_meta.token_processed != num_computed_tokens:
-+            req_meta.spec_decode_accepted_token_num = num_computed_tokens - req_meta.token_processed
++            req_meta.spec_decode_accepted_token_num = (
++                num_computed_tokens - req_meta.token_processed
++            )
 +        req_meta.token_processed = num_computed_tokens
 +
-+    
-+    def update_state_after_alloc(self, request: "Request",
-+                                 blocks: "KVCacheBlocks",
-+                                 num_external_tokens: int):
++    def update_state_after_alloc(
++        self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int
++    ):
 +        """
 +        Update KVConnector state after block allocation.
 +
@@ -3311,9 +3427,9 @@ index 0000000000..a1750f8fae
 +        """
 +        params = request.kv_transfer_params
 +        # logger.info(
-+            # "OdKvStorageConnector update_state_after_alloc: "
-+            # "num_external_tokens=%s, kv_transfer_params=%s",
-+            # num_external_tokens, params)
++        # "OdKvStorageConnector update_state_after_alloc: "
++        # "num_external_tokens=%s, kv_transfer_params=%s",
++        # num_external_tokens, params)
 +
 +        if params is not None and params.get("do_remote_prefill"):
 +            if params.get("remote_block_hashes"):
@@ -3321,22 +3437,35 @@ index 0000000000..a1750f8fae
 +                    # If remote_blocks and num_external_tokens = 0, we have
 +                    # a full prefix cache hit on the D worker. We need to call
 +                    # send_notif in _read_blocks to free the memory on the P.
-+                    local_block_ids = (blocks.get_unhashed_block_ids()
-+                                       if num_external_tokens > 0 else [])
++                    local_block_ids = (
++                        blocks.get_unhashed_block_ids()
++                        if num_external_tokens > 0
++                        else []
++                    )
 +                    remote_block_hashes = params.get("remote_block_hashes")
 +                    if params.get("remote_block_hashes_high"):
-+                        remote_block_hashes_high = params.get("remote_block_hashes_high")
-+                        remote_block_hashes = [remote_block_hash + (remote_block_hashes_high[idx] << 64)
-+                                               for idx, remote_block_hash in enumerate(remote_block_hashes)]
++                        remote_block_hashes_high = params.get(
++                            "remote_block_hashes_high"
++                        )
++                        remote_block_hashes = [
++                            remote_block_hash + (remote_block_hashes_high[idx] << 64)
++                            for idx, remote_block_hash in enumerate(remote_block_hashes)
++                        ]
 +                    num_local_blocks = len(local_block_ids)
 +                    num_remote_blocks = len(remote_block_hashes)
-+                    assert num_remote_blocks >= num_local_blocks, "remote block num should be larger than local"
++                    assert num_remote_blocks >= num_local_blocks, (
++                        "remote block num should be larger than local"
++                    )
 +                    if num_remote_blocks > num_local_blocks:
 +                        remote_block_hashes = remote_block_hashes[-num_local_blocks:]
 +                    # Get unhashed blocks to pull from remote.
-+                    self._pd_resource_tracker.recv_request_resources[request.request_id] = PdDisaggSchedulerReqResource(
++                    self._pd_resource_tracker.recv_request_resources[
++                        request.request_id
++                    ] = PdDisaggSchedulerReqResource(
 +                        local_complete_layer_num=0,
-+                        remote_complete_layer_num=params.get("remote_complete_layer_num"),
++                        remote_complete_layer_num=params.get(
++                            "remote_complete_layer_num"
++                        ),
 +                        remote_host=params.get("remote_host"),
 +                        remote_port=params.get("remote_port"),
 +                        block_ids=local_block_ids,
@@ -3350,39 +3479,56 @@ index 0000000000..a1750f8fae
 +                else:
 +                    logger.warning(
 +                        "Got invalid KVTransferParams: %s. This "
-+                        "request will not utilize KVTransfer", params)
++                        "request will not utilize KVTransfer",
++                        params,
++                    )
 +            else:
 +                assert num_external_tokens == 0
 +            # Only trigger 1 KV transfer per request.
 +            params["do_remote_prefill"] = False
-+        
++
 +        if params is not None and params.get("do_remote_decode"):
 +            if self._dynamo_early_response_event_fd is None:
 +                # prepare dynamo data transfer
-+                self.dynamo_early_response_shm_path = params.get("dynamo_early_response_shm_path")
-+                self.dynamo_early_response_shm_size = params.get("dynamo_early_response_shm_size")
-+                self.dynamo_early_response_pipe_path = params.get("dynamo_early_response_pipe_path")
++                self.dynamo_early_response_shm_path = params.get(
++                    "dynamo_early_response_shm_path"
++                )
++                self.dynamo_early_response_shm_size = params.get(
++                    "dynamo_early_response_shm_size"
++                )
++                self.dynamo_early_response_pipe_path = params.get(
++                    "dynamo_early_response_pipe_path"
++                )
 +
-+                self._dynamo_early_response_raw_shm, self._dynamo_early_response_shared_mempory = \
-+                    get_shared_mem_resources(self.dynamo_early_response_shm_path, self.dynamo_early_response_shm_size, "")
-+                self._dynamo_early_response_event_fd = os.open(self.dynamo_early_response_pipe_path, os.O_RDWR | os.O_NONBLOCK)
++                (
++                    self._dynamo_early_response_raw_shm,
++                    self._dynamo_early_response_shared_mempory,
++                ) = get_shared_mem_resources(
++                    self.dynamo_early_response_shm_path,
++                    self.dynamo_early_response_shm_size,
++                    "",
++                )
++                self._dynamo_early_response_event_fd = os.open(
++                    self.dynamo_early_response_pipe_path, os.O_RDWR | os.O_NONBLOCK
++                )
 +
 +            # prepare need send request meta
-+            self._pd_resource_tracker.send_request_resources[request.request_id] = PdDisaggSchedulerReqResource(
-+                local_complete_layer_num=0,
-+                remote_complete_layer_num=0,
-+                remote_host='',
-+                remote_port=0,
-+                block_ids=0,
-+                block_hashes=[],
-+                remote_engine_id=0,
-+                create_time=time.perf_counter(),
-+                executed=False,
-+                transfer_id=params.get("transfer_id", ""),
-+                remote_bootstrap_addr=params.get("remote_bootstrap_addr", "")
++            self._pd_resource_tracker.send_request_resources[request.request_id] = (
++                PdDisaggSchedulerReqResource(
++                    local_complete_layer_num=0,
++                    remote_complete_layer_num=0,
++                    remote_host="",
++                    remote_port=0,
++                    block_ids=0,
++                    block_hashes=[],
++                    remote_engine_id=0,
++                    create_time=time.perf_counter(),
++                    executed=False,
++                    transfer_id=params.get("transfer_id", ""),
++                    remote_bootstrap_addr=params.get("remote_bootstrap_addr", ""),
++                )
 +            )
 +
-+    
 +    def _generate_dispatch_meta(
 +        self,
 +        req_meta: RequestMeta,
@@ -3406,7 +3552,7 @@ index 0000000000..a1750f8fae
 +        total_hit_block_num = req_meta.total_hit_block_num
 +        od_kv_block_hashes = req_meta.od_kv_block_hashes
 +        # print(vllm_block_ids)
-+        
++
 +        # jyf edit
 +        if need_load:
 +            # here need load is resume from resumed_from_preemption
@@ -3417,11 +3563,15 @@ index 0000000000..a1750f8fae
 +        load_od_kv_block_hashes, load_vllm_block_ids = [], []
 +        dump_od_kv_block_hashes, dump_vllm_block_ids = [], []
 +        if need_load:
-+            load_od_kv_block_hashes = od_kv_block_hashes[hbm_hit_block_num:total_hit_block_num]
++            load_od_kv_block_hashes = od_kv_block_hashes[
++                hbm_hit_block_num:total_hit_block_num
++            ]
 +            load_vllm_block_ids = vllm_block_ids[hbm_hit_block_num:total_hit_block_num]
 +
 +        if req_meta.token_processed < req_meta.num_token_ids:
-+            start_idx = (req_meta.token_processed - req_meta.spec_decode_accepted_token_num) // self._block_size
++            start_idx = (
++                req_meta.token_processed - req_meta.spec_decode_accepted_token_num
++            ) // self._block_size
 +            if not req_meta.is_pd_prefill:
 +                end_idx = (req_meta.token_processed + new_tokens) // self._block_size
 +            else:
@@ -3439,9 +3589,8 @@ index 0000000000..a1750f8fae
 +            (load_od_kv_block_hashes, load_vllm_block_ids),
 +            (dump_od_kv_block_hashes, dump_vllm_block_ids),
 +            (od_kv_block_hashes, req_meta.vllm_block_ids),
-+            is_last_chunk=is_last_chunk
++            is_last_chunk=is_last_chunk,
 +        )
-+
 +
 +    def build_pd_disagg_connector_meta(
 +        self,
@@ -3450,7 +3599,10 @@ index 0000000000..a1750f8fae
 +        meta = {}
 +
 +        # Loop through scheduled reqs and convert to ReqMeta.
-+        for req_id, req_resource in self._pd_resource_tracker.recv_request_resources.items():
++        for (
++            req_id,
++            req_resource,
++        ) in self._pd_resource_tracker.recv_request_resources.items():
 +            if req_resource.executed:
 +                continue
 +            req_resource.executed = True
@@ -3462,10 +3614,9 @@ index 0000000000..a1750f8fae
 +                remote_port=req_resource.remote_port,
 +                remote_complete_layer_num=req_resource.remote_complete_layer_num,
 +                transfer_id=req_resource.transfer_id,
-+                remote_bootstrap_addr=req_resource.remote_bootstrap_addr
++                remote_bootstrap_addr=req_resource.remote_bootstrap_addr,
 +            )
 +        return meta
-+
 +
 +    def build_connector_meta(
 +        self,
@@ -3496,13 +3647,21 @@ index 0000000000..a1750f8fae
 +                    new_block_ids = []
 +                    if scheduled_cached_reqs.new_block_ids[i] != None:
 +                        new_block_ids = scheduled_cached_reqs.new_block_ids[i][0]
-+                    self.update_req_meta(request_id, self._requests_meta[request_id], scheduled_cached_reqs.num_computed_tokens[i])
++                    self.update_req_meta(
++                        request_id,
++                        self._requests_meta[request_id],
++                        scheduled_cached_reqs.num_computed_tokens[i],
++                    )
 +                    requests_dispatch_meta[request_id] = self._generate_dispatch_meta(
 +                        req_meta,
 +                        # jyf edit
-+                        scheduler_output.num_scheduled_tokens[request_id] - scheduler_output.scheduled_spec_decode_tokens.get(request_id, 0),
++                        scheduler_output.num_scheduled_tokens[request_id]
++                        - scheduler_output.scheduled_spec_decode_tokens.get(
++                            request_id, 0
++                        ),
 +                        new_block_ids,
-+                        request_id in scheduler_output.scheduled_cached_reqs.resumed_req_ids,
++                        request_id
++                        in scheduler_output.scheduled_cached_reqs.resumed_req_ids,
 +                    )
 +
 +        else:
@@ -3510,19 +3669,30 @@ index 0000000000..a1750f8fae
 +                request_id = request.req_id
 +                req_meta = self._requests_meta.get(request_id)
 +                if req_meta:
-+                    self.update_req_meta(request_id, self._requests_meta[request_id], request.num_computed_tokens)
++                    self.update_req_meta(
++                        request_id,
++                        self._requests_meta[request_id],
++                        request.num_computed_tokens,
++                    )
 +                    requests_dispatch_meta[request_id] = self._generate_dispatch_meta(
 +                        req_meta,
 +                        # jyf edit
-+                        scheduler_output.num_scheduled_tokens[request_id] - scheduler_output.scheduled_spec_decode_tokens.get(request_id, 0),
++                        scheduler_output.num_scheduled_tokens[request_id]
++                        - scheduler_output.scheduled_spec_decode_tokens.get(
++                            request_id, 0
++                        ),
 +                        request.new_block_ids[0],
 +                        request.resumed_from_preemption,
 +                    )
-+        
++
 +        for request_id in scheduler_output.finished_req_ids:
 +            self._requests_meta.pop(request_id, None)
-+        self._ucm_meta = OdKvStorageConnectorMetadata(request_meta=requests_dispatch_meta, pd_disagg_request_meta=pd_disagg_meta,
-+            scheduler_host=self._scheduler_host, scheduler_port=self._scheduler_port)
++        self._ucm_meta = OdKvStorageConnectorMetadata(
++            request_meta=requests_dispatch_meta,
++            pd_disagg_request_meta=pd_disagg_meta,
++            scheduler_host=self._scheduler_host,
++            scheduler_port=self._scheduler_port,
++        )
 +
 +        request_early_response_not_send = set()
 +        for req_id in self._ucm_meta.request_meta:
@@ -3530,11 +3700,12 @@ index 0000000000..a1750f8fae
 +                if self._requests_meta[req_id].is_pd_prefill:
 +                    request_early_response_not_send.add(req_id)
 +        if len(request_early_response_not_send) > 0:
-+            self._layer_update_listener_queue.enqueue(self._layer_update_listener, None, request_early_response_not_send)
-+        #if self._ucm_meta.pd_disagg_request_meta or self._ucm_meta.pd_disagg_request_meta:
++            self._layer_update_listener_queue.enqueue(
++                self._layer_update_listener, None, request_early_response_not_send
++            )
++        # if self._ucm_meta.pd_disagg_request_meta or self._ucm_meta.pd_disagg_request_meta:
 +        # logger.info(f"{self._ucm_meta=}")
 +        return self._ucm_meta
-+
 +
 +    def update_connector_output(self, connector_output: KVConnectorOutput) -> set[str]:
 +        # pd prefill case
@@ -3546,11 +3717,10 @@ index 0000000000..a1750f8fae
 +
 +        for req_id in finished_recving:
 +            self._pd_resource_tracker.recv_request_resources.pop(req_id, None)
-+        
++
 +        for req_id in finished_sending:
 +            self._pd_resource_tracker.send_request_resources.pop(req_id, None)
 +        return
-+
 +
 +    # just for original dynamo
 +    def request_finished(
@@ -3566,10 +3736,16 @@ index 0000000000..a1750f8fae
 +        params = request.kv_transfer_params
 +        logger.debug(
 +            "OdKvStorageConnector request_finished, request_status=%s, "
-+            "kv_transfer_params=%s", request.status, params)
++            "kv_transfer_params=%s",
++            request.status,
++            params,
++        )
 +
-+        if (params is None or not params.get("do_remote_decode")
-+                or request.status != RequestStatus.FINISHED_LENGTH_CAPPED):
++        if (
++            params is None
++            or not params.get("do_remote_decode")
++            or request.status != RequestStatus.FINISHED_LENGTH_CAPPED
++        ):
 +            return False, None
 +
 +        # Get computed blocks.
@@ -3578,7 +3754,9 @@ index 0000000000..a1750f8fae
 +        req_id = request.request_id
 +
 +        od_kv_block_hashes = self._requests_meta[req_id].od_kv_block_hashes
-+        od_kv_block_hashes_low, od_kv_block_hashes_high = self._npu_interface.batch_split_key_low_high(od_kv_block_hashes)
++        od_kv_block_hashes_low, od_kv_block_hashes_high = (
++            self._npu_interface.batch_split_key_low_high(od_kv_block_hashes)
++        )
 +        computed_block_ids = block_ids if all_full else block_ids[:-1]
 +
 +        # If prompt < block_size, no xfer so free blocks immediately.
@@ -3589,19 +3767,20 @@ index 0000000000..a1750f8fae
 +            do_remote_decode=False,
 +            remote_block_hashes=od_kv_block_hashes_low,
 +            remote_block_hashes_high=od_kv_block_hashes_high,
-+            remote_engine_id=self._vllm_config.kv_transfer_config.engine_id, # not used
++            remote_engine_id=self._vllm_config.kv_transfer_config.engine_id,  # not used
 +            remote_host=self._pd_resource_tracker.pd_listen_host,
 +            remote_port=self._pd_resource_tracker.pd_listen_port,
 +            remote_complete_layer_num=self._total_num_hidden_layers,
-+            transfer_id=req_id
++            transfer_id=req_id,
 +        )
 +
 +        if self._enable_failure_escape:
-+            kv_transfer_params["remote_bootstrap_addr"] = make_zmq_path("http", *get_mooncake_bootstrap_addr(self._vllm_config))
++            kv_transfer_params["remote_bootstrap_addr"] = make_zmq_path(
++                "http", *get_mooncake_bootstrap_addr(self._vllm_config)
++            )
 +
 +        return delay_free_blocks, kv_transfer_params
 +
-+    
 +    # ==============================
 +    # Helper functions
 +    # ==============================
@@ -3627,8 +3806,10 @@ index 0000000000..a1750f8fae
 +            ret.append(hash_value)
 +
 +        return ret
-+    
-+    def generate_hash_token_ids(self, block_size: int, token_ids: list[int], num_computed_tokens:int=0):
++
++    def generate_hash_token_ids(
++        self, block_size: int, token_ids: list[int], num_computed_tokens: int = 0
++    ):
 +        assert num_computed_tokens % self._block_size == 0
 +        ret = []
 +        parent_block_hash_value = RequestHasher._SEED_HASH
@@ -3649,15 +3830,16 @@ index 0000000000..a1750f8fae
 +        return ret
 diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/od_kv_storage/task_queue.py b/vllm/distributed/kv_transfer/kv_connector/v1/od_kv_storage/task_queue.py
 new file mode 100644
-index 0000000000..fd92687c95
+index 0000000000000000000000000000000000000000..f451e5777e895528f0f88f0bbba46030c1edff4b
 --- /dev/null
 +++ b/vllm/distributed/kv_transfer/kv_connector/v1/od_kv_storage/task_queue.py
-@@ -0,0 +1,52 @@
+@@ -0,0 +1,55 @@
 +import queue
 +import threading
 +import traceback
 +from vllm.logger import init_logger
 +import os
++
 +logger = init_logger(__name__)
 +
 +
@@ -3683,7 +3865,9 @@ index 0000000000..fd92687c95
 +                func(*args, **kwargs)
 +            except Exception as e:
 +                bt = traceback.print_exc()
-+                logger.warning(f"execute func {func.__name__} failed with exception: {e}, trace: {bt}")
++                logger.warning(
++                    f"execute func {func.__name__} failed with exception: {e}, trace: {bt}"
++                )
 +            finally:
 +                self._queue.task_done()  # 标记任务完成，允许 join() 阻塞
 +
@@ -3705,154 +3889,120 @@ index 0000000000..fd92687c95
 +                self._running = False
 +                self._queue.put((None, None, None))
 +                self._worker_thread.join()
-diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/od_kv_storage/time_counter.py b/vllm/distributed/kv_transfer/kv_connector/v1/od_kv_storage/time_counter.py
-new file mode 100644
-index 0000000000..794dbadca8
---- /dev/null
-+++ b/vllm/distributed/kv_transfer/kv_connector/v1/od_kv_storage/time_counter.py
-@@ -0,0 +1,96 @@
-+import time
-+from functools import wraps
-+from collections import defaultdict
-+from threading import Lock
-+import atexit
-+
-+total_time = defaultdict(float)   # 总耗时
-+call_count = defaultdict(int)     # 调用次数
-+max_time = defaultdict(float)     # 单次最大耗时
-+min_time = defaultdict(float)     # 单次最小耗时
-+
-+
-+def timeit(func):
-+    @wraps(func)
-+    def wrapper(*args,**kwargs):
-+        start = time.perf_counter()
-+        result = func(*args, **kwargs)
-+        elapsed = time.perf_counter() - start
-+
-+        func_name = f"{func.__module__}.{func.__qualname__}"  # 唯一标识函数
-+
-+        total_time[func_name] += elapsed
-+        call_count[func_name] += 1
-+
-+        # 更新最大和最小耗时
-+        if call_count[func_name] == 1:
-+            max_time[func_name] = elapsed
-+            min_time[func_name] = elapsed
-+        else:
-+            if elapsed > max_time[func_name]:
-+                max_time[func_name] = elapsed
-+            if elapsed < min_time[func_name]:
-+                min_time[func_name] = elapsed
-+
-+        #print(f"[单次] {func_name} 耗时: {elapsed:.4f}s")
-+        return result
-+    return wrapper
-+
-+
-+def print_time_stats(tp_rank=0):
-+    sorted_total = sorted(total_time.items(), key=lambda x: x[1], reverse=True)
-+    # 各列宽度定义
-+
-+    func_width = 70
-+    col_width = 20
-+    sep = " | "
-+    total_width = (col_width + len(sep)) * 6 - len(sep)
-+
-+    output_lines = []
-+
-+    # 标题行
-+    header = (
-+        f"rank {tp_rank}{sep}"
-+        f"{'函数名':<{func_width}}{sep}"
-+        f"{'总耗时(s)':<{col_width}}{sep}"
-+        f"{'平均耗时(s)':<{col_width}}{sep}"
-+        f"{'最大耗时(s)':<{col_width}}{sep}"
-+        f"{'最小耗时(s)':<{col_width}}{sep}"
-+        f"{'调用次数':<{col_width}}"
-+    )
-+    print("\n" + header)
-+    print("-" * total_width)
-+
-+    output_lines.append("\n" + header)
-+    output_lines.append("-" * total_width)
-+
-+    # 数据行
-+    for func_name, total in sorted_total:
-+        count = call_count[func_name]
-+        avg = total / count if count > 0 else 0
-+        max_t = max_time[func_name]
-+        min_t = min_time[func_name]
-+
-+        row = (
-+            f"rank {tp_rank}{sep}"
-+            f"{func_name:<{func_width}}{sep}"
-+            f"{total:<{col_width}.4f}{sep}"
-+            f"{avg:<{col_width}.4f}{sep}"
-+            f"{max_t:<{col_width}.4f}{sep}"
-+            f"{min_t:<{col_width}.4f}{sep}"
-+            f"{count:<{col_width}d}"
-+        )
-+        print(row)
-+        output_lines.append(row)
-+
-+    with open("/vllm-workspace/vllm_func.txt", 'a', encoding='utf-8') as f:
-+        for line in output_lines:
-+            print(line, file=f)
-+            
-+
-+def clean_time_stats():
-+    global total_time, call_count, max_time, min_time
-+    total_time = defaultdict(float)
-+    call_count = defaultdict(int)
-+    max_time = defaultdict(float)
-+    min_time = defaultdict(float)
-\ No newline at end of file
 diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/od_kv_storage/worker.py b/vllm/distributed/kv_transfer/kv_connector/v1/od_kv_storage/worker.py
 new file mode 100644
-index 0000000000..5aae0cc175
+index 0000000000000000000000000000000000000000..be8ddc496dafe40c6c42765e50741064b20dedeb
 --- /dev/null
 +++ b/vllm/distributed/kv_transfer/kv_connector/v1/od_kv_storage/worker.py
-@@ -0,0 +1,1069 @@
+@@ -0,0 +1,1398 @@
 +import asyncio
 +import collections
-+import math
-+from multiprocessing.shared_memory import SharedMemory
 +import os
 +import queue
 +import threading
-+import time
++from collections.abc import Iterator, Sequence
++from concurrent.futures import Future
++from dataclasses import dataclass, field
++from multiprocessing.shared_memory import SharedMemory
 +from typing import TYPE_CHECKING, Optional
++
++import acl
++import torch
++import zmq
++
 +from vllm.config.vllm import VllmConfig
-+from vllm.distributed.kv_transfer.kv_connector.v1.od_kv_storage.common import G_BATCH_IO_ACCEPTABLE_LENGTH, G_BEST_LAYER_RATE, G_STORAGE_ACCEPTABLE_LENGTH, PIPE_PATH, SHM_NAME, PdDisaggReqMeta, PdDisaggRequest, PdDisaggResponse, PdDisaggWorkerReqResource, PdDisaggWorkerResourceTracker, OdKvStorageConnectorMetadata, WorkerBatchIoMetadata, extract_layer_index, get_event_pipe, get_module, get_shared_mem_resources, get_stream_id, zmq_ctx
-+from vllm.distributed.kv_transfer.kv_connector.v1.od_kv_storage.mooncake_plugin import MooncakeConnectorWorkerPlugin, PullReqMeta
-+from vllm.distributed.kv_transfer.kv_connector.v1.od_kv_storage.task_queue import TaskQueue
-+from vllm.distributed.kv_transfer.kv_connector.v1.od_kv_storage.time_counter import timeit
-+from vllm.distributed.kv_transfer.kv_connector.v1.od_kv_storage.xpu_interface import XPUStorageInterface
-+from vllm.distributed.parallel_state import get_pp_group, get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size, get_world_group
++from vllm.distributed.kv_transfer.kv_connector.v1.od_kv_storage.common import (
++    G_BATCH_IO_ACCEPTABLE_LENGTH,
++    G_BEST_LAYER_RATE,
++    G_STORAGE_ACCEPTABLE_LENGTH,
++    PIPE_PATH,
++    SHM_NAME,
++    OdKvStorageConnectorMetadata,
++    PdDisaggReqMeta,
++    PdDisaggRequest,
++    PdDisaggResponse,
++    PdDisaggWorkerReqResource,
++    PdDisaggWorkerResourceTracker,
++    WorkerBatchIoMetadata,
++    extract_layer_index,
++    get_event_pipe,
++    get_module,
++    get_shared_mem_resources,
++    get_stream_id,
++    zmq_ctx,
++)
++from vllm.distributed.kv_transfer.kv_connector.v1.od_kv_storage.mooncake_plugin import (
++    MooncakeConnectorWorkerPlugin,
++    PullReqMeta,
++)
++from vllm.distributed.kv_transfer.kv_connector.v1.od_kv_storage.task_queue import (
++    TaskQueue,
++)
++from vllm.distributed.kv_transfer.kv_connector.v1.od_kv_storage.xpu_interface import (
++    XPUStorageInterface,
++)
++from vllm.distributed.parallel_state import (
++    get_pp_group,
++    get_tensor_model_parallel_rank,
++    get_tensor_model_parallel_world_size,
++    get_world_group,
++)
 +from vllm.distributed.utils import get_pp_indices
 +from vllm.logger import init_logger
 +from vllm.utils.network_utils import make_zmq_path
 +
-+from concurrent.futures import Future
-+
-+import torch
-+import zmq
-+import acl
-+
-+import string
-+import secrets
-+
 +if TYPE_CHECKING:
-+    from vllm.v1.attention.backend import AttentionMetadata
++    from rdma import BlockKey
++
 +    from vllm.forward_context import ForwardContext
++    from vllm.v1.attention.backend import AttentionMetadata
 +
 +
 +logger = init_logger(__name__)
 +
 +
-+class OdKvStorageConnectorWorker:
++@dataclass(slots=True)
++class _XdsSlice:
++    """Descriptors shared by all layers that transfer the same blocks."""
 +
++    block_hashes: list[int] = field(default_factory=list)
++    block_ids: list[int] = field(default_factory=list)
++    hbm_offsets: list[int] = field(default_factory=list)
++    lengths: list[int] = field(default_factory=list)
++    # Each run contains (fragment index, descriptor count).
++    runs: list[tuple[int, int]] = field(default_factory=list)
++    block_keys: list["BlockKey"] | None = None
++
++
++@dataclass(slots=True)
++class _PrefixLoadBatch:
++    batch_id: int
++    io_seq: int
++    block_hashes: list[str]
++    block_ids: list[int]
++    ready: threading.Condition = field(default_factory=threading.Condition)
++    slices: list[_XdsSlice] | None = None
++    # Preserve submission order when draining layers whose wait hooks were skipped.
++    pending_layers: dict[int, None] = field(default_factory=dict)
++    submitted: collections.defaultdict[
++        int, collections.deque[tuple[WorkerBatchIoMetadata, torch.cuda.Event | None]]
++    ] = field(default_factory=lambda: collections.defaultdict(collections.deque))
++    layer_waits: dict[int, Future[None]] = field(default_factory=dict)
++    error: Exception | None = None
++
++
++@dataclass(slots=True)
++class _PrefixSaveBatch:
++    batch_id: int
++    io_seq: int
++    req_ids: list[str]
++    connector_metadata: OdKvStorageConnectorMetadata
++    block_hashes: list[str]
++    block_ids: list[int]
++    slices: list[_XdsSlice] | None = None
++
++
++class OdKvStorageConnectorWorker:
 +    def __init__(self, vllm_config: VllmConfig, engine_id: str):
 +        self._vllm_config: VllmConfig = vllm_config
 +        self._engine_id: str = engine_id
@@ -3865,22 +4015,27 @@ index 0000000000..5aae0cc175
 +        self._tp_size: int = self._vllm_config.parallel_config.tensor_parallel_size
 +        self._pp_size: int = self._vllm_config.parallel_config.pipeline_parallel_size
 +        self._dp_rank: int = self._vllm_config.parallel_config.data_parallel_rank
-+        
++
 +        # pp related
 +        hf_text_config = self._vllm_config.model_config.hf_text_config
-+        self._total_num_hidden_layers: int = getattr(hf_text_config, "num_nextn_predict_layers", 0)
++        self._total_num_hidden_layers: int = getattr(
++            hf_text_config, "num_nextn_predict_layers", 0
++        )
 +        if self._total_num_hidden_layers == 0:
-+            self._total_num_hidden_layers = getattr(hf_text_config, "num_hidden_layers", 0)
-+        self._start_layer, self._end_layer = get_pp_indices(self._total_num_hidden_layers, self._pp_rank, self._pp_size)
-+        
++            self._total_num_hidden_layers = getattr(
++                hf_text_config, "num_hidden_layers", 0
++            )
++        self._start_layer, self._end_layer = get_pp_indices(
++            self._total_num_hidden_layers, self._pp_rank, self._pp_size
++        )
 +
 +        # jyf add
 +        self._kv_cache: dict[str, torch.Tensor] = {}
 +        self._kv_cache_list: list[torch.Tensor] = []
 +        self._kv_cache_layer_num: int = 0
 +
-+        self._load_input: list[list[WorkerBatchIoMetadata]] = []
-+        self._store_input: list[list[WorkerBatchIoMetadata]] = []
++        self._load_batch: _PrefixLoadBatch | None = None
++        self._save_batch: _PrefixSaveBatch | None = None
 +
 +        self._device_type: str = ""
 +        if torch.cuda.is_available():
@@ -3889,7 +4044,7 @@ index 0000000000..5aae0cc175
 +            self._device_type = "npu"
 +        else:
 +            self._device_type = "cpu"
-+        
++
 +        self._use_mla: bool = self._vllm_config.model_config.use_mla
 +
 +        # task queue to wait layer save
@@ -3897,85 +4052,127 @@ index 0000000000..5aae0cc175
 +        self._save_queue.start_worker()
 +
 +        # pd related
-+        self._recv_pd_resource_tracker: PdDisaggWorkerResourceTracker = PdDisaggWorkerResourceTracker(self._device_type)
++        self._recv_pd_resource_tracker: PdDisaggWorkerResourceTracker = (
++            PdDisaggWorkerResourceTracker(self._device_type)
++        )
 +
-+        self._load_stream = get_module().Stream()
-+        self._load_stream_id = get_stream_id(self._load_stream)
++        self._prefix_io_stream = get_module().Stream()
++        self._prefix_io_stream_id = get_stream_id(self._prefix_io_stream)
 +        self._load_wait_stream = get_module().Stream()
 +        self._load_wait_stream_id = get_stream_id(self._load_wait_stream)
-+        self._store_stream = get_module().Stream()
-+        self._store_stream_id = get_stream_id(self._store_stream)
 +        self._pd_async_load_stream = [get_module().Stream() for _ in range(0, 16)]
-+        self._pd_async_load_stream_id = [get_stream_id(pd_async_load_stream) \
-+            for pd_async_load_stream in self._pd_async_load_stream]
++        self._pd_async_load_stream_id = [
++            get_stream_id(pd_async_load_stream)
++            for pd_async_load_stream in self._pd_async_load_stream
++        ]
 +        self._pd_async_load_stream_prev: int = 0
 +
-+        self._batch_to_req: dict[int, list[str]] = dict()
-+        self._batch_id: int = None
 +        self._io_seq: int = 0
 +
 +        # storage interface to IO with storage
-+        self._storage_interface: XPUStorageInterface = XPUStorageInterface(self._device_type, self._vllm_config)
++        self._storage_interface: XPUStorageInterface = XPUStorageInterface(
++            self._device_type, self._vllm_config
++        )
 +        # a block's size for IO
 +        self._physical_key_block_size: int = 0
 +        self._physical_val_block_size: int = 0
 +        self._block_one_layer_len: int = 0
 +        self._storage_block_one_layer_len: int = 0
++        self._xds_fragments: tuple[tuple[int, int], ...] = ()
++        self._len_cache: tuple[int, ...] = ()
++        self._off_cache: dict[int, tuple[int, ...]] = {}
 +
 +        # communicate with scheduler
 +        self._raw_shm: SharedMemory
 +        self._shared_memory: memoryview
 +        self._raw_shm, self._shared_memory = get_shared_mem_resources(
-+            SHM_NAME, self._vllm_config.parallel_config.tensor_parallel_size * 8, self._vllm_config.kv_transfer_config.engine_id) # 8 is for int64
++            SHM_NAME,
++            self._vllm_config.parallel_config.tensor_parallel_size * 8,
++            self._vllm_config.kv_transfer_config.engine_id,
++        )  # 8 is for int64
 +
-+        self._scheduler_host: str = vllm_config.kv_transfer_config.get_from_extra_config("scheduler_host", "localhost")
-+        self._scheduler_port: int = vllm_config.kv_transfer_config.get_from_extra_config("scheduler_port", 64127)
++        self._scheduler_host: str = (
++            vllm_config.kv_transfer_config.get_from_extra_config(
++                "scheduler_host", "localhost"
++            )
++        )
++        self._scheduler_port: int = (
++            vllm_config.kv_transfer_config.get_from_extra_config(
++                "scheduler_port", 64127
++            )
++        )
 +        get_event_pipe(PIPE_PATH + self._vllm_config.kv_transfer_config.engine_id)
-+        self._early_reqponse_write_event_fd: int = os.open(PIPE_PATH + self._vllm_config.kv_transfer_config.engine_id, os.O_RDWR | os.O_NONBLOCK)
-+        
++        self._early_reqponse_write_event_fd: int = os.open(
++            PIPE_PATH + self._vllm_config.kv_transfer_config.engine_id,
++            os.O_RDWR | os.O_NONBLOCK,
++        )
++
 +        # listen same rank layer request
-+        self._pd_listen_host: str = self._vllm_config.kv_transfer_config.get_from_extra_config("pd_listen_host", "localhost")
-+        self._pd_listen_port: int = self._vllm_config.kv_transfer_config.get_from_extra_config("pd_listen_port", 42343)
++        self._pd_listen_host: str = (
++            self._vllm_config.kv_transfer_config.get_from_extra_config(
++                "pd_listen_host", "localhost"
++            )
++        )
++        self._pd_listen_port: int = (
++            self._vllm_config.kv_transfer_config.get_from_extra_config(
++                "pd_listen_port", 42343
++            )
++        )
 +        ready_event: threading.Event = threading.Event()
 +        self._decode_layer_request_listener_t: threading.Thread = threading.Thread(
 +            target=self._decode_layer_request_listener,
 +            args=(ready_event,),
 +            daemon=True,
-+            name="decode_layer_request_listener")
++            name="decode_layer_request_listener",
++        )
 +        self._decode_layer_request_listener_t.start()
 +        ready_event.wait()  # Wait for listener ZMQ socket to be ready.
 +
-+        self._req_complete_layer_num: dict[str, int] = collections.defaultdict(int) # str, int
++        self._req_complete_layer_num: dict[str, int] = collections.defaultdict(
++            int
++        )  # str, int
 +        self._req_send_finish_set: set[str] = set()
 +
 +        # for async layer load
 +        self._async_layer_load_task_queue: TaskQueue = TaskQueue()
 +        self._async_layer_load_task_queue.start_worker()
-+        self._done_record_event_queue: queue.Queue = queue.Queue()
 +
 +        # device_id for A3
 +        self._device_id = get_module().current_device() % 2
 +
 +        # load failure tracker
 +        self._load_failure_block_ids: set[int] = set()
-+        self._store_failure_block_ids: dict[str, dict[int, list[int]]] = collections.defaultdict(lambda: collections.defaultdict(list))
++        self._store_failure_block_ids: dict[str, dict[int, list[int]]] = (
++            collections.defaultdict(lambda: collections.defaultdict(list))
++        )
 +
 +        # mooncake escape
-+        self._enable_failure_escape: bool = self._vllm_config.kv_transfer_config.get_from_extra_config("enable_failure_escape", True)
++        self._enable_failure_escape: bool = (
++            self._vllm_config.kv_transfer_config.get_from_extra_config(
++                "enable_failure_escape", True
++            )
++        )
 +        if self._enable_failure_escape:
-+            self._mooncake_plugin: MooncakeConnectorWorkerPlugin = MooncakeConnectorWorkerPlugin(self._vllm_config, self._engine_id)
-+
++            self._mooncake_plugin: MooncakeConnectorWorkerPlugin = (
++                MooncakeConnectorWorkerPlugin(self._vllm_config, self._engine_id)
++            )
 +
 +    def _decode_layer_request_listener(self, ready_event: threading.Event):
 +        """Background thread for getting new Mooncake handshakes."""
 +
 +        host: str = self._pd_listen_host
-+        port: int = self._pd_listen_port + self._dp_rank * self._pp_size * self._tp_size + self._pp_rank * self._tp_size + self._tp_rank
++        port: int = (
++            self._pd_listen_port
++            + self._dp_rank * self._pp_size * self._tp_size
++            + self._pp_rank * self._tp_size
++            + self._tp_rank
++        )
 +
 +        # Listen for new requests decode for layer update.
 +        path = make_zmq_path("tcp", host, port)
 +        logger.info(
-+            f"{self._tp_rank=}, {self._pp_rank=}, {self._dp_rank=}, decode request starting listening on path: {path}")
++            f"{self._tp_rank=}, {self._pp_rank=}, {self._dp_rank=}, decode request starting listening on path: {path}"
++        )
 +
 +        with zmq_ctx(zmq.ROUTER, path) as sock:
 +            ready_event.set()
@@ -3985,28 +4182,43 @@ index 0000000000..5aae0cc175
 +
 +                new_layers = []
 +                failed_block_ids = []
-+                for transfer_id, complete_layer_num in zip(packet.transfer_id, packet.layer_id):
++                for transfer_id, complete_layer_num in zip(
++                    packet.transfer_id, packet.layer_id
++                ):
 +                    full_layer_num = self._end_layer
-+                    new_layer_num = self._req_complete_layer_num.get(transfer_id, full_layer_num - 1) + 1
++                    new_layer_num = (
++                        self._req_complete_layer_num.get(
++                            transfer_id, full_layer_num - 1
++                        )
++                        + 1
++                    )
 +                    # if new_layer_num == self._kv_cache_layer_num:
 +                    #     self._req_complete_layer_num.pop(req_id, None)
 +                    new_layers.append(new_layer_num)
-+                    layer_failed_block_idxs = [self._store_failure_block_ids[transfer_id][layer_idx] 
-+                        for layer_idx in range(complete_layer_num, new_layer_num)]
++                    layer_failed_block_idxs = [
++                        self._store_failure_block_ids[transfer_id][layer_idx]
++                        for layer_idx in range(complete_layer_num, new_layer_num)
++                    ]
 +                    failed_block_ids.append(layer_failed_block_idxs)
-+                    
++
 +                    # del
 +                    if new_layer_num == self._end_layer:
 +                        self._store_failure_block_ids.pop(transfer_id, None)
 +                        self._req_send_finish_set.add(transfer_id)
 +
-+                reponse_packet = PdDisaggResponse(packet.req_id, packet.transfer_id, layer_id=new_layers, store_failed_block_idxs=failed_block_ids)
++                reponse_packet = PdDisaggResponse(
++                    packet.req_id,
++                    packet.transfer_id,
++                    layer_id=new_layers,
++                    store_failed_block_idxs=failed_block_ids,
++                )
 +                sock.send_multipart((identity, b"", reponse_packet.to_bytes()))
 +
 +                # del send finish
-+                logger.info(f"rank {self._tp_rank} req {packet.req_id} send back layer num {new_layers}")
++                logger.info(
++                    f"rank {self._tp_rank} req {packet.req_id} send back layer num {new_layers}"
++                )
 +
-+    
 +    def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
 +        """
 +        Initialize with the KV caches. Useful for pre-registering the
@@ -4033,33 +4245,62 @@ index 0000000000..5aae0cc175
 +            if self._use_mla and self._device_type == "cuda":
 +                # gpu mla has no value
 +                kv_cache_addrs.append(self._kv_cache_list[i].data_ptr())
-+                kv_cache_lens.append(self._kv_cache_list[i].element_size() * self._kv_cache_list[i].nelement())
++                kv_cache_lens.append(
++                    self._kv_cache_list[i].element_size()
++                    * self._kv_cache_list[i].nelement()
++                )
 +            else:
 +                # key
 +                kv_cache_addrs.append(self._kv_cache_list[i][0].data_ptr())
-+                kv_cache_lens.append(self._kv_cache_list[i][0].element_size() * self._kv_cache_list[i][0].nelement())
++                kv_cache_lens.append(
++                    self._kv_cache_list[i][0].element_size()
++                    * self._kv_cache_list[i][0].nelement()
++                )
 +                # value
 +                kv_cache_addrs.append(self._kv_cache_list[i][1].data_ptr())
-+                kv_cache_lens.append(self._kv_cache_list[i][1].element_size() * self._kv_cache_list[i][1].nelement())
++                kv_cache_lens.append(
++                    self._kv_cache_list[i][1].element_size()
++                    * self._kv_cache_list[i][1].nelement()
++                )
 +
 +        self._storage_interface.xds_init(kv_cache_addrs, kv_cache_lens)
 +        if self._use_mla and self._device_type == "cuda":
-+            self._physical_key_block_size = self._kv_cache_list[0][0].element_size() * self._kv_cache_list[0][0].nelement()
++            self._physical_key_block_size = (
++                self._kv_cache_list[0][0].element_size()
++                * self._kv_cache_list[0][0].nelement()
++            )
 +            self._physical_val_block_size = 0
 +            self._block_one_layer_len = self._physical_key_block_size
 +            self._storage_block_one_layer_len = self._block_one_layer_len
 +        elif self._use_mla and self._device_type == "npu":
-+            self._physical_key_block_size = self._kv_cache_list[0][0][0].element_size() * self._kv_cache_list[0][0][0].nelement()
-+            self._physical_val_block_size = self._kv_cache_list[0][1][0].element_size() * self._kv_cache_list[0][1][0].nelement()
-+            self._block_one_layer_len = self._physical_key_block_size + self._physical_val_block_size
++            self._physical_key_block_size = (
++                self._kv_cache_list[0][0][0].element_size()
++                * self._kv_cache_list[0][0][0].nelement()
++            )
++            self._physical_val_block_size = (
++                self._kv_cache_list[0][1][0].element_size()
++                * self._kv_cache_list[0][1][0].nelement()
++            )
++            self._block_one_layer_len = (
++                self._physical_key_block_size + self._physical_val_block_size
++            )
 +            self._storage_block_one_layer_len = self._block_one_layer_len
 +        else:
-+            self._physical_key_block_size = self._kv_cache_list[0][0][0].element_size() * self._kv_cache_list[0][0][0].nelement()
-+            self._physical_val_block_size = self._kv_cache_list[0][1][0].element_size() * self._kv_cache_list[0][1][0].nelement()
-+            self._block_one_layer_len = self._physical_key_block_size + self._physical_val_block_size
-+            self._storage_block_one_layer_len = self._block_one_layer_len * get_tensor_model_parallel_world_size()
-+        self._key_len_divide_ratio = int(math.ceil(self._physical_key_block_size / G_STORAGE_ACCEPTABLE_LENGTH))
-+        self._val_len_divide_ratio = int(math.ceil(self._physical_val_block_size / G_STORAGE_ACCEPTABLE_LENGTH))
++            self._physical_key_block_size = (
++                self._kv_cache_list[0][0][0].element_size()
++                * self._kv_cache_list[0][0][0].nelement()
++            )
++            self._physical_val_block_size = (
++                self._kv_cache_list[0][1][0].element_size()
++                * self._kv_cache_list[0][1][0].nelement()
++            )
++            self._block_one_layer_len = (
++                self._physical_key_block_size + self._physical_val_block_size
++            )
++            self._storage_block_one_layer_len = (
++                self._block_one_layer_len * get_tensor_model_parallel_world_size()
++            )
++        self._init_xds_layout()
 +
 +        if self._enable_failure_escape:
 +            copnverted_kv_caches = dict()
@@ -4070,25 +4311,29 @@ index 0000000000..5aae0cc175
 +                    copnverted_kv_caches[layer_name] = layer_cache
 +            self._mooncake_plugin.register_kv_caches(copnverted_kv_caches)
 +
-+        logger.warning(f"{self._physical_key_block_size=} {self._physical_val_block_size=}, {self._block_one_layer_len=}")
++        logger.warning(
++            f"{self._physical_key_block_size=} {self._physical_val_block_size=}, {self._block_one_layer_len=}"
++        )
 +        logger.warning("end init kv cache")
 +
 +        return
 +
 +    def _read_blocks_wait_task(
-+        self,
-+        io_metadata_list: list[WorkerBatchIoMetadata],
-+        stream_idx: int
++        self, io_metadata_list: list[WorkerBatchIoMetadata], stream_idx: int
 +    ) -> None:
 +        for io_metadata in io_metadata_list:
-+            ret, result_list = self._storage_interface.xds_wait(io_metadata.batch_io_name,
-+                io_metadata.io_num, self._pd_async_load_stream_id[stream_idx])
++            ret, result_list = self._storage_interface.xds_wait(
++                io_metadata.io_id,
++                io_metadata.io_num,
++                self._pd_async_load_stream_id[stream_idx],
++            )
 +            if ret != 0:
-+                logger.error(f"async read failed! io: {io_metadata.batch_io_name}, result_list: {result_list}")
++                logger.error(
++                    f"async read failed! io: {io_metadata.batch_io_name}, result_list: {result_list}"
++                )
 +                fail_idx = [index for index, val in enumerate(result_list) if val > 0]
 +                failed_block_ids = [io_metadata.block_id_list[i] for i in fail_idx]
 +                self._load_failure_block_ids.update(failed_block_ids)
-+
 +
 +    def _read_blocks(
 +        self,
@@ -4104,18 +4349,25 @@ index 0000000000..5aae0cc175
 +        req_batch_ids: dict[str, int] = {}
 +
 +        for request_id, meta in metas:
-+            req_batch_ids[request_id] = self._storage_interface._str_to_int_id(request_id)
-+            if request_id not in self._recv_pd_resource_tracker.request_resources.keys():
-+                self._recv_pd_resource_tracker.request_resources[request_id] = PdDisaggWorkerReqResource(
-+                    block_ids=meta.local_block_ids,
-+                    block_hashes=meta.remote_block_hashes,
-+                    local_complete_layer_num=self._start_layer,
-+                    #remote_complete_layer_num=meta.remote_complete_layer_num,
-+                    remote_complete_layer_num=self._start_layer, # we make this to let worker get newest prefill result
-+                    layer_failed_block_idx=[],
-+                    reported=False,
-+                    transfer_id=meta.transfer_id,
-+                    remote_bootstrap_addr=meta.remote_bootstrap_addr
++            req_batch_ids[request_id] = self._storage_interface._str_to_int_id(
++                request_id
++            )
++            if (
++                request_id
++                not in self._recv_pd_resource_tracker.request_resources.keys()
++            ):
++                self._recv_pd_resource_tracker.request_resources[request_id] = (
++                    PdDisaggWorkerReqResource(
++                        block_ids=meta.local_block_ids,
++                        block_hashes=meta.remote_block_hashes,
++                        local_complete_layer_num=self._start_layer,
++                        # remote_complete_layer_num=meta.remote_complete_layer_num,
++                        remote_complete_layer_num=self._start_layer,  # we make this to let worker get newest prefill result
++                        layer_failed_block_idx=[],
++                        reported=False,
++                        transfer_id=meta.transfer_id,
++                        remote_bootstrap_addr=meta.remote_bootstrap_addr,
++                    )
 +                )
 +            req_id_set.add(request_id)
 +
@@ -4123,71 +4375,93 @@ index 0000000000..5aae0cc175
 +            for request_id in req_id_set:
 +                logger.info(
 +                    "[OD] pull start io_seq=%s path=%s req_id=%s batch_id=%s",
-+                    io_seq, path, request_id, req_batch_ids[request_id])
++                    io_seq,
++                    path,
++                    request_id,
++                    req_batch_ids[request_id],
++                )
 +
 +        # TODO: retry
 +        # single_retry_deley_time = 0.001
 +        # retry_stat = collections.defaultdict(lambda: (0, 0, 0)) # retry_times, last_retried, previopus_layer
-+        
++
 +        with get_module().stream(self._pd_async_load_stream[stream_idx]):
 +            while req_id_set:
 +                requests_read_new_layer = []
-+                input_param_arr = []
++                input_param_arr: list[WorkerBatchIoMetadata] = []
 +                requests_transfer_layer = dict()
 +
 +                for request_id in req_id_set:
-+                    req_resource = self._recv_pd_resource_tracker.request_resources.get(request_id, None)
++                    req_resource = self._recv_pd_resource_tracker.request_resources.get(
++                        request_id, None
++                    )
 +                    if req_resource is None:
 +                        # double check for abnormal
 +                        # in past versions the cycle begins with "for request_id, meta in metas:"
 +                        # when request in metas are in different states, req_resource can be removed and visited again.
 +                        continue
-+                    if req_resource.local_complete_layer_num != req_resource.remote_complete_layer_num:
++                    if (
++                        req_resource.local_complete_layer_num
++                        != req_resource.remote_complete_layer_num
++                    ):
 +                        requests_read_new_layer.append(request_id)
-+                        requests_transfer_layer[request_id] = list(range(req_resource.local_complete_layer_num, req_resource.remote_complete_layer_num))
-+                    for idx in range(req_resource.local_complete_layer_num, req_resource.remote_complete_layer_num):
-+                        # mr_id_list
-+                        # block_hash_list
-+                        # hbm_addr_list
-+                        # storage_offset_list
-+                        # length_list
++                        requests_transfer_layer[request_id] = list(
++                            range(
++                                req_resource.local_complete_layer_num,
++                                req_resource.remote_complete_layer_num,
++                            )
++                        )
++                    for idx in range(
++                        req_resource.local_complete_layer_num,
++                        req_resource.remote_complete_layer_num,
++                    ):
 +                        length = len(req_resource.block_hashes)
 +                        failed_idxs = req_resource.layer_failed_block_idx[idx]
-+                        filtered_block_hashes = [req_resource.block_hashes[i] for i in range(0, length) if i - length not in failed_idxs]
-+                        filtered_block_ids = [req_resource.block_ids[i] for i in range(0, length) if i - length not in failed_idxs]
-+                        self.prepare_xds_input(
-+                            input_param_arr, idx, filtered_block_hashes, filtered_block_ids,
-+                            "async_load", req_batch_ids[request_id], io_seq)
++                        filtered_block_hashes = [
++                            req_resource.block_hashes[i]
++                            for i in range(0, length)
++                            if i - length not in failed_idxs
++                        ]
++                        filtered_block_ids = [
++                            req_resource.block_ids[i]
++                            for i in range(0, length)
++                            if i - length not in failed_idxs
++                        ]
++                        slices = self.prepare_xds_input(
++                            filtered_block_hashes,
++                            filtered_block_ids,
++                            cache_block_keys=False,
++                        )
++                        input_param_arr.extend(
++                            self._layer_xds_input(
++                                slices,
++                                idx,
++                                "async_load",
++                                req_batch_ids[request_id],
++                                io_seq,
++                            )
++                        )
 +
-+                # flat to 1D
-+                input_param_arr_flatten: list[WorkerBatchIoMetadata] =  [item for sublist in input_param_arr for item in sublist]
 +                wait_futures = []
 +                submit_error = None
 +
 +                try:
-+                    for io_metadata in input_param_arr_flatten:
-+                        
-+                        # logger.info(
-+                            # "[AIV_GET] [READ] pid=%d rank=%s request=%s lens=%d",
-+                            # os.getpid(),
-+                            # self._tp_rank,
-+                            # io_metadata.batch_io_name,
-+                            # len(io_metadata.length_list),
-+                        # )
++                    for io_metadata in input_param_arr:
 +                        self._storage_interface.xds_get(
-+                            req_id=io_metadata.batch_io_name,
++                            req_id=io_metadata.io_id,
 +                            mr_id_list=io_metadata.mr_id_list,
 +                            block_hash_list=io_metadata.block_hash_list,
 +                            hbm_addr_list=io_metadata.hbm_addr_list,
 +                            storage_offset_list=io_metadata.storage_offset_list,
 +                            length_list=io_metadata.length_list,
 +                            stream_id=self._pd_async_load_stream_id[stream_idx],
++                            block_key_list=io_metadata.block_key_list,
 +                        )
 +
 +                        future = Future()
 +                        wait_queue.put(([io_metadata], future))
 +                        wait_futures.append(future)
-+                    
++
 +                    # here we plugin mooncake transfer
 +                    if self._enable_failure_escape:
 +                        engine_id = metas[0][1].remote_engine_id
@@ -4195,26 +4469,32 @@ index 0000000000..5aae0cc175
 +                        for request_id in req_id_set:
 +                            if request_id not in requests_transfer_layer.keys():
 +                                continue
-+                            req_resource = self._recv_pd_resource_tracker.request_resources.get(request_id, None)
++                            req_resource = (
++                                self._recv_pd_resource_tracker.request_resources.get(
++                                    request_id, None
++                                )
++                            )
 +                            pull_req_meta_dict[request_id] = PullReqMeta(
 +                                d_req_id=request_id,
 +                                transfer_id=req_resource.transfer_id,
 +                                local_block_ids=[req_resource.block_ids],
 +                                remote_engine_id=engine_id,
 +                                remote_bootstrap_addr=req_resource.remote_bootstrap_addr,
-+                                layer_idxs=requests_transfer_layer[request_id]
++                                layer_idxs=requests_transfer_layer[request_id],
 +                            )
 +                        if len(pull_req_meta_dict) > 0:
-+                            self._mooncake_plugin.start_load_kv({engine_id: pull_req_meta_dict})
++                            self._mooncake_plugin.start_load_kv(
++                                {engine_id: pull_req_meta_dict}
++                            )
 +                except Exception as exc:
 +                    submit_error = exc
-+                
-+                # submit wait task 
-+                
++
++                # submit wait task
++
 +                # logger.info(f"rank {self._tp_rank} start wait read")
 +                # self._read_blocks_wait_task(input_param_arr_flatten, stream_idx)
 +                # logger.info(f"rank {self._tp_rank} end wait read")
-+                
++
 +                # OD_DEBUG
 +                # 提交阶段结束后，才等待本轮全部结果。
 +                # 某个 Future 抛异常时，也继续收集其他已入队 batch 的结果。
@@ -4232,11 +4512,21 @@ index 0000000000..5aae0cc175
 +                    raise submit_error
 +                if wait_errors:
 +                    raise wait_errors[0]
-+                
++
 +                for request_id in requests_read_new_layer:
-+                    self._recv_pd_resource_tracker.request_resources[request_id].local_complete_layer_num = \
-+                        self._recv_pd_resource_tracker.request_resources[request_id].remote_complete_layer_num
-+                    if self._recv_pd_resource_tracker.request_resources[request_id].local_complete_layer_num == self._end_layer:
++                    self._recv_pd_resource_tracker.request_resources[
++                        request_id
++                    ].local_complete_layer_num = (
++                        self._recv_pd_resource_tracker.request_resources[
++                            request_id
++                        ].remote_complete_layer_num
++                    )
++                    if (
++                        self._recv_pd_resource_tracker.request_resources[
++                            request_id
++                        ].local_complete_layer_num
++                        == self._end_layer
++                    ):
 +                        req_id_set.remove(request_id)
 +
 +                # send request to prefill
@@ -4246,30 +4536,50 @@ index 0000000000..5aae0cc175
 +                for request_id in req_id_set:
 +                    # TODO: retry
 +                    # if self._recv_pd_resource_tracker.request_resources[request_id].local_complete_layer_num == retry_stat[request_id][2]:
-+                    #     # case: last == this, retry involved 
++                    #     # case: last == this, retry involved
 +                    #     if time.perf_counter() - retry_stat[request_id][1] <= single_retry_deley_time * retry_stat[request_id][0]:
 +                    #         # not ready for query
 +                    #         continue
-+                    req_resource = self._recv_pd_resource_tracker.request_resources.get(request_id, None)
++                    req_resource = self._recv_pd_resource_tracker.request_resources.get(
++                        request_id, None
++                    )
 +                    query_req_ids.append(request_id)
 +                    query_transfer_ids.append(req_resource.transfer_id)
-+                    query_layer_nums.append(self._recv_pd_resource_tracker.request_resources[request_id].local_complete_layer_num)
++                    query_layer_nums.append(
++                        self._recv_pd_resource_tracker.request_resources[
++                            request_id
++                        ].local_complete_layer_num
++                    )
 +
 +                with zmq_ctx(zmq.REQ, path) as sock:
-+                    request = PdDisaggRequest(req_id=query_req_ids, transfer_id=query_transfer_ids, layer_id=query_layer_nums)
++                    request = PdDisaggRequest(
++                        req_id=query_req_ids,
++                        transfer_id=query_transfer_ids,
++                        layer_id=query_layer_nums,
++                    )
 +                    pay_load = request.to_bytes()
 +                    sock.send(pay_load)
 +                    if self._tp_rank == 0:
-+                        logger.info(f"[OD] rank {self._tp_rank} reqs {query_req_ids} send query")
++                        logger.info(
++                            f"[OD] rank {self._tp_rank} reqs {query_req_ids} send query"
++                        )
 +                    resp_data = sock.recv()
 +                    response = PdDisaggResponse.from_bytes(resp_data)
 +                    if self._tp_rank == 0:
-+                        logger.info(f"[OD] rank {self._tp_rank} reqs {query_req_ids} get result {response.layer_id}")
++                        logger.info(
++                            f"[OD] rank {self._tp_rank} reqs {query_req_ids} get result {response.layer_id}"
++                        )
 +
 +                    for idx in range(0, len(response.req_id)):
-+                        self._recv_pd_resource_tracker.request_resources[response.req_id[idx]].remote_complete_layer_num = response.layer_id[idx]
-+                        self._recv_pd_resource_tracker.request_resources[response.req_id[idx]].layer_failed_block_idx.extend(response.store_failed_block_idxs[idx])
-+                        
++                        self._recv_pd_resource_tracker.request_resources[
++                            response.req_id[idx]
++                        ].remote_complete_layer_num = response.layer_id[idx]
++                        self._recv_pd_resource_tracker.request_resources[
++                            response.req_id[idx]
++                        ].layer_failed_block_idx.extend(
++                            response.store_failed_block_idxs[idx]
++                        )
++
 +                        # TODO: retry
 +                        # # update retry
 +                        # if retry_stat[idx][2] == response.layer_id[idx]:
@@ -4283,16 +4593,21 @@ index 0000000000..5aae0cc175
 +            if self._tp_rank == 0:
 +                logger.info(f"[OD] {path} finish recving")
 +
-+    
 +    def group_kv_pull(self, metadata: OdKvStorageConnectorMetadata):
 +        kv_pulls = collections.defaultdict(list)
 +        tp_rank = self._tp_rank
 +        for req_id, meta in metadata.pd_disagg_request_meta.items():
 +            # logger.debug(
-+                # "start_load_kv for request %s from remote engine. "
-+                # "Num local_block_ids: %s.", req_id, len(meta.local_block_ids))
-+            path = make_zmq_path("tcp", meta.remote_host,
-+                meta.remote_port + self._dp_rank * self._pp_size * self._tp_size + self._pp_rank * self._tp_size + self._tp_rank)
++            # "start_load_kv for request %s from remote engine. "
++            # "Num local_block_ids: %s.", req_id, len(meta.local_block_ids))
++            path = make_zmq_path(
++                "tcp",
++                meta.remote_host,
++                meta.remote_port
++                + self._dp_rank * self._pp_size * self._tp_size
++                + self._pp_rank * self._tp_size
++                + self._tp_rank,
++            )
 +            kv_pulls[path].append((req_id, meta))
 +
 +        return kv_pulls
@@ -4337,9 +4652,7 @@ index 0000000000..5aae0cc175
 +            try:
 +                ret = acl.rt.set_context(context)
 +                if ret != 0:
-+                    raise RuntimeError(
-+                        f"set send thread ACL context failed: ret={ret}"
-+                    )
++                    raise RuntimeError(f"set send thread ACL context failed: ret={ret}")
 +
 +                self._read_blocks(path, metas, stream_idx, wait_queue, io_seq)
 +            finally:
@@ -4368,260 +4681,329 @@ index 0000000000..5aae0cc175
 +            except Exception:
 +                wait_queue.put(None)
 +                raise
-+            self._pd_async_load_stream_prev = (
-+                stream_idx + 1
-+            ) % len(self._pd_async_load_stream)
++            self._pd_async_load_stream_prev = (stream_idx + 1) % len(
++                self._pd_async_load_stream
++            )
 +
-+    def prepare_xds_input(self,
-+        input_arr: list[list[WorkerBatchIoMetadata]],
-+        layer_idx: int,
-+        block_hashes: list[int],
++    def _init_xds_layout(self) -> None:
++        """Cache fragment sizes and storage offsets after KV registration."""
++        fragments = []
++        lengths = []
++        offsets = []
++        key_size = self._physical_key_block_size
++        regions = ((key_size, 0), (self._physical_val_block_size, key_size))
++        for region, (block_size, region_offset) in enumerate(regions):
++            for offset in range(0, block_size, G_STORAGE_ACCEPTABLE_LENGTH):
++                fragments.append((region, offset))
++                lengths.append(min(block_size - offset, G_STORAGE_ACCEPTABLE_LENGTH))
++                offsets.append(region_offset + offset)
++
++        tp_offset = 0
++        if not (self._use_mla and self._device_type in ("cuda", "npu")):
++            tp_offset = self._tp_rank * self._block_one_layer_len
++
++        self._xds_fragments = tuple(fragments)
++        self._len_cache = tuple(lengths)
++        self._off_cache = {}
++        layer_end = self._start_layer + self._kv_cache_layer_num
++        for layer_idx in range(self._start_layer, layer_end):
++            layer_offset = layer_idx * self._storage_block_one_layer_len + tp_offset
++            self._off_cache[layer_idx] = tuple(layer_offset + off for off in offsets)
++
++    def prepare_xds_input(
++        self,
++        block_hashes: Sequence[int | str],
 +        block_ids: list[int],
-+        appending: str,
-+        batch_id: int,
-+        io_seq: int
-+    ):
-+        block_num = len(block_hashes)
-+        # device_id
-+        # req_id
-+        mr_id_list = []
-+        block_hash_list = []
-+        hbm_addr_list = []
-+        storage_offset_list = []
-+        length_list = []
-+        block_id_list = []
-+        if self._use_mla and self._device_type == "cuda":
-+            # req_id
-+            # input_arr.append(self._batch_id)
++        *,
++        cache_block_keys: bool = True,
++    ) -> list[_XdsSlice]:
++        """Prepare the layer-independent fields of an XDS transfer."""
++        hashes = [int(block_hash) for block_hash in block_hashes]
++        block_count = len(block_ids)
++        if len(hashes) != block_count:
++            raise ValueError("XDS block hashes and block IDs must have the same length")
++        if not block_count:
++            return []
 +
-+            # mr_id_list
-+            mr_id_list.extend([layer_idx - self._start_layer] * block_num * self._key_len_divide_ratio)
-+            # block_hash_list
-+            block_hash_list.extend(block_hashes * self._key_len_divide_ratio)
-+            # hbm_addr_list
-+            # input_arr.extend([block_id * self._physical_key_block_size for block_id in block_ids])
-+            hbm_addr_list.extend([block_id * self._physical_key_block_size + ratio_idx * G_STORAGE_ACCEPTABLE_LENGTH for ratio_idx in range(0, self._key_len_divide_ratio) for block_id in block_ids])
-+            # storage_offset_list
-+            storage_offset_list.extend([layer_idx * self._storage_block_one_layer_len + ratio_idx * G_STORAGE_ACCEPTABLE_LENGTH for ratio_idx in range(0, self._key_len_divide_ratio) for block_id in block_ids])
-+            # length_list
-+            length_list.extend([min(self._physical_key_block_size - ratio_idx * G_STORAGE_ACCEPTABLE_LENGTH, G_STORAGE_ACCEPTABLE_LENGTH) for ratio_idx in range(0, self._key_len_divide_ratio) for block_id in block_ids])
-+            # block_id_list
-+            block_id_list.extend(block_ids * self._key_len_divide_ratio)
-+        elif self._use_mla and self._device_type == "npu":
-+            # req_id
-+            # input_arr.append(self._batch_id)
-+            # mr_id_list
-+            mr_id_list.extend([(layer_idx - self._start_layer) * 2] * block_num * self._key_len_divide_ratio + [(layer_idx - self._start_layer) * 2 + 1] * block_num * self._val_len_divide_ratio)
-+            # block_hash_list
-+            block_hash_list.extend(block_hashes * self._key_len_divide_ratio + block_hashes * self._val_len_divide_ratio)
-+            # hbm_addr_list
-+            # [j for i in range(1, 10, 3) for j in range(i, i + 3)]
-+            hbm_addr_list.extend([block_id * self._physical_key_block_size + ratio_idx * G_STORAGE_ACCEPTABLE_LENGTH for ratio_idx in range(0, self._key_len_divide_ratio) for block_id in block_ids])
-+            hbm_addr_list.extend([block_id * self._physical_val_block_size + ratio_idx * G_STORAGE_ACCEPTABLE_LENGTH for ratio_idx in range(0, self._val_len_divide_ratio) for block_id in block_ids])
-+            # storage_offset_list
-+            storage_offset_list.extend([layer_idx * self._storage_block_one_layer_len + ratio_idx * G_STORAGE_ACCEPTABLE_LENGTH for ratio_idx in range(0, self._key_len_divide_ratio) for block_id in block_ids])
-+            storage_offset_list.extend([layer_idx * self._storage_block_one_layer_len + self._physical_key_block_size + ratio_idx * G_STORAGE_ACCEPTABLE_LENGTH for ratio_idx in range(0, self._val_len_divide_ratio) for block_id in block_ids])
-+            # length_list
-+            length_list.extend([min(self._physical_key_block_size - ratio_idx * G_STORAGE_ACCEPTABLE_LENGTH, G_STORAGE_ACCEPTABLE_LENGTH) for ratio_idx in range(0, self._key_len_divide_ratio) for block_id in block_ids])
-+            length_list.extend([min(self._physical_val_block_size - ratio_idx * G_STORAGE_ACCEPTABLE_LENGTH, G_STORAGE_ACCEPTABLE_LENGTH) for ratio_idx in range(0, self._val_len_divide_ratio) for block_id in block_ids])
-+            # block_id_list
-+            block_id_list.extend(block_ids * self._key_len_divide_ratio)
-+            block_id_list.extend(block_ids * self._val_len_divide_ratio)
-+        else:
-+            # req_id
-+            # input_arr.append(self._batch_id)
-+            # mr_id_list
-+            mr_id_list.extend([(layer_idx - self._start_layer) * 2] * block_num * self._key_len_divide_ratio + [(layer_idx - self._start_layer) * 2 + 1] * block_num * self._val_len_divide_ratio)
-+            # block_hash_list
-+            block_hash_list.extend(block_hashes * self._key_len_divide_ratio + block_hashes * self._val_len_divide_ratio)
-+            # hbm_addr_list
-+            # [j for i in range(1, 10, 3) for j in range(i, i + 3)]
-+            hbm_addr_list.extend([block_id * self._physical_key_block_size + ratio_idx * G_STORAGE_ACCEPTABLE_LENGTH for ratio_idx in range(0, self._key_len_divide_ratio) for block_id in block_ids])
-+            hbm_addr_list.extend([block_id * self._physical_val_block_size + ratio_idx * G_STORAGE_ACCEPTABLE_LENGTH for ratio_idx in range(0, self._val_len_divide_ratio) for block_id in block_ids])
-+            # storage_offset_list
-+            storage_offset_list.extend([layer_idx * self._storage_block_one_layer_len + self._tp_rank * self._block_one_layer_len + ratio_idx * G_STORAGE_ACCEPTABLE_LENGTH for ratio_idx in range(0, self._key_len_divide_ratio) for block_id in block_ids])
-+            storage_offset_list.extend([layer_idx * self._storage_block_one_layer_len + self._tp_rank * self._block_one_layer_len + self._physical_key_block_size + ratio_idx * G_STORAGE_ACCEPTABLE_LENGTH for ratio_idx in range(0, self._val_len_divide_ratio) for block_id in block_ids])
-+            # length_list
-+            length_list.extend([min(self._physical_key_block_size - ratio_idx * G_STORAGE_ACCEPTABLE_LENGTH, G_STORAGE_ACCEPTABLE_LENGTH) for ratio_idx in range(0, self._key_len_divide_ratio) for block_id in block_ids])
-+            length_list.extend([min(self._physical_val_block_size - ratio_idx * G_STORAGE_ACCEPTABLE_LENGTH, G_STORAGE_ACCEPTABLE_LENGTH) for ratio_idx in range(0, self._val_len_divide_ratio) for block_id in block_ids])
-+            # block_id_list
-+            block_id_list.extend(block_ids * self._key_len_divide_ratio)
-+            block_id_list.extend(block_ids * self._val_len_divide_ratio)
++        base_hbm_offsets = [
++            [block_id * size for block_id in block_ids] if size else []
++            for size in (self._physical_key_block_size, self._physical_val_block_size)
++        ]
++        slices: list[_XdsSlice] = []
++        io_slice = _XdsSlice()
++        # Keep fragment-major order when a slice boundary splits a fragment.
++        for fragment, (region, offset) in enumerate(self._xds_fragments):
++            length = self._len_cache[fragment]
++            start = 0
++            while start < block_count:
++                remaining = G_BATCH_IO_ACCEPTABLE_LENGTH - len(io_slice.block_ids)
++                count = min(block_count - start, remaining)
++                end = start + count
++                io_slice.block_hashes.extend(hashes[start:end])
++                io_slice.block_ids.extend(block_ids[start:end])
++                hbm_offsets = base_hbm_offsets[region][start:end]
++                if offset:
++                    hbm_offsets = [addr + offset for addr in hbm_offsets]
++                io_slice.hbm_offsets.extend(hbm_offsets)
++                io_slice.lengths.extend([length] * count)
++                io_slice.runs.append((fragment, count))
++                if count == remaining:
++                    slices.append(io_slice)
++                    io_slice = _XdsSlice()
++                start = end
 +
-+        slice_count = int(math.ceil(len(block_id_list) / G_BATCH_IO_ACCEPTABLE_LENGTH))
-+        sub_arr = []
-+        for idx in range(0, slice_count):
-+            start = idx * G_BATCH_IO_ACCEPTABLE_LENGTH
-+            end = (idx + 1) * G_BATCH_IO_ACCEPTABLE_LENGTH
-+
-+            sub_arr.append(
-+                WorkerBatchIoMetadata.from_params(
-+                    batch_io_name= f"{batch_id}_{io_seq}_{layer_idx}_{appending}_{idx}",
-+                    layer_idx=layer_idx,
-+                    mr_id_list=mr_id_list[start:end],
-+                    block_hash_list=block_hash_list[start:end],
-+                    hbm_addr_list=hbm_addr_list[start:end],
-+                    storage_offset_list=storage_offset_list[start:end],
-+                    length_list=length_list[start:end],
-+                    block_id_list=block_id_list[start:end]
++        if io_slice.block_ids:
++            slices.append(io_slice)
++        if cache_block_keys and self._device_type == "npu":
++            for io_slice in slices:
++                io_slice.block_keys = self._storage_interface.batch_get_block_key(
++                    io_slice.block_hashes
 +                )
++        return slices
++
++    def _layer_xds_input(
++        self,
++        slices: list[_XdsSlice],
++        layer_idx: int,
++        operation: str,
++        batch_id: int,
++        io_seq: int,
++    ) -> Iterator[WorkerBatchIoMetadata]:
++        if not slices:
++            return
++        region_count = 1 if self._use_mla and self._device_type == "cuda" else 2
++        mr_base = (layer_idx - self._start_layer) * region_count
++        layer_offsets = self._off_cache[layer_idx]
++
++        for idx, io_slice in enumerate(slices):
++            mr_ids: list[int] = []
++            storage_offsets: list[int] = []
++            for fragment, count in io_slice.runs:
++                region, _ = self._xds_fragments[fragment]
++                mr_ids.extend([mr_base + region] * count)
++                storage_offsets.extend([layer_offsets[fragment]] * count)
++
++            name = f"{batch_id}_{io_seq}_{layer_idx}_{operation}_{idx}"
++            yield WorkerBatchIoMetadata(
++                batch_io_name=name,
++                io_num=len(io_slice.block_ids),
++                layer_idx=layer_idx,
++                mr_id_list=mr_ids,
++                block_hash_list=io_slice.block_hashes,
++                hbm_addr_list=io_slice.hbm_offsets,
++                storage_offset_list=storage_offsets,
++                length_list=io_slice.lengths,
++                block_id_list=io_slice.block_ids,
++                io_id=self._storage_interface._str_to_int_id(name),
++                block_key_list=io_slice.block_keys,
 +            )
-+        input_arr.append(sub_arr)
 +
++    def _enqueue_layer_load(self, batch: _PrefixLoadBatch, layer_idx: int) -> None:
++        """Queue a layer once. The caller holds batch.ready."""
++        if (
++            layer_idx >= self._start_layer + self._kv_cache_layer_num
++            or layer_idx in batch.pending_layers
++            or layer_idx in batch.layer_waits
++            or batch.error is not None
++        ):
++            return
 +
-+    def _async_submit_load_task(self):
-+        with get_module().stream(self._load_stream):
-+            for i in range(self._start_layer, self._end_layer):
-+                for io_metadata in self._load_input[i]:
-+                    # logger.info(
-+                        # "[AIV_GET] [LOAD] pid=%d rank=%s request=%s lens=%d",
-+                        # os.getpid(),
-+                        # self._tp_rank,
-+                        # io_metadata.batch_io_name,
-+                        # len(io_metadata.length_list),
-+                    # )
++        self._async_layer_load_task_queue.enqueue(
++            self._async_submit_load_task, batch, layer_idx
++        )
++        batch.pending_layers[layer_idx] = None
++
++    def _async_submit_load_task(self, batch: _PrefixLoadBatch, layer_idx: int) -> None:
++        try:
++            with batch.ready:
++                if batch.error is not None:
++                    return
++                slices = batch.slices
++            if slices is None:
++                slices = self.prepare_xds_input(batch.block_hashes, batch.block_ids)
++                with batch.ready:
++                    batch.slices = slices
++                    batch.ready.notify_all()
++
++            with get_module().stream(self._prefix_io_stream):
++                for io in self._layer_xds_input(
++                    slices, layer_idx, "prefix_load", batch.batch_id, batch.io_seq
++                ):
 +                    self._storage_interface.xds_get(
-+                        req_id=io_metadata.batch_io_name,
-+                        mr_id_list=io_metadata.mr_id_list,
-+                        block_hash_list=io_metadata.block_hash_list,
-+                        hbm_addr_list=io_metadata.hbm_addr_list,
-+                        storage_offset_list=io_metadata.storage_offset_list,
-+                        length_list=io_metadata.length_list,
-+                        stream_id=self._load_stream_id
++                        req_id=io.io_id,
++                        mr_id_list=io.mr_id_list,
++                        block_hash_list=io.block_hash_list,
++                        hbm_addr_list=io.hbm_addr_list,
++                        storage_offset_list=io.storage_offset_list,
++                        length_list=io.length_list,
++                        stream_id=self._prefix_io_stream_id,
++                        block_key_list=io.block_key_list,
 +                    )
-+
++                    event = None
 +                    if self._device_type == "cuda":
-+                        self._done_record_event_queue.put(1)
++                        event = get_module().Event()
++                        event.record(self._prefix_io_stream)
++                    with batch.ready:
++                        submissions = batch.submitted[layer_idx]
++                        first_ready = not submissions
++                        submissions.append((io, event))
++                        if first_ready:
++                            batch.ready.notify_all()
++        except Exception as exc:
++            with batch.ready:
++                batch.error = exc
++                batch.ready.notify_all()
++            raise
 +
-+
-+    @timeit
-+    def start_load_kv(self, forward_context: "ForwardContext",
-+                      connector_metadata: OdKvStorageConnectorMetadata) -> None:
-+        """Start loading the KV cache from the connector buffer to vLLM's 
-+        paged KV buffer.
-+
-+        Args:
-+            forward_context (ForwardContext): the forward context.
-+            **kwargs: additional arguments for the load operation
-+
-+        Note:
-+            The number of elements in kv_caches and layer_names should be 
-+            the same.
-+        """
-+        tp_rank = self._tp_rank
-+
-+
-+        # OD_DEBUG
++    def start_load_kv(
++        self,
++        forward_context: "ForwardContext",
++        connector_metadata: OdKvStorageConnectorMetadata,
++    ) -> None:
++        """Start loading the first local layer and retain the block pairs for saves."""
++        self._load_batch = None
++        self._save_batch = None
 +        if self._kv_role == "kv_consumer":
-+            self._load_input = []
-+            self._store_input = []
-+            req_ids = list(connector_metadata.pd_disagg_request_meta.keys())
-+            if req_ids:
-+                self._batch_id = self._storage_interface._str_to_int_id(req_ids[0])
-+                if self._tp_rank == 0:
-+                    for req_id in req_ids:
-+                        logger.error(
-+                            "[OD] batch_id: %s, req_id: %s",
-+                            self._storage_interface._str_to_int_id(req_id), req_id)
-+
-+            self.start_pd_pull_layer(
-+                forward_context,
-+                connector_metadata,
-+            )
++            if self._tp_rank == 0:
++                for req_id in connector_metadata.pd_disagg_request_meta:
++                    logger.error(
++                        "[OD] batch_id: %s, req_id: %s",
++                        self._storage_interface._str_to_int_id(req_id),
++                        req_id,
++                    )
++            self.start_pd_pull_layer(forward_context, connector_metadata)
 +            return
-+        # prefill prefix cache
-+        
-+        # call load
-+        req_ids = list(connector_metadata.request_meta.keys())
 +
++        req_ids = list(connector_metadata.request_meta)
 +        if not req_ids:
-+            self._load_input = []
-+            self._store_input = []
 +            return
 +
-+        self._batch_id = self._storage_interface._str_to_int_id(req_ids[0])
-+        self._batch_to_req[self._batch_id] = req_ids
++        batch_id = self._storage_interface._str_to_int_id(req_ids[0])
 +        io_seq = self._io_seq
 +        self._io_seq += 1
 +
-+        hit_hashes = []
-+        hit_block_ids = []
-+        store_hashes = []
-+        store_block_ids = []
-+        for _, req_meta in connector_metadata.request_meta.items():
-+            hit_hashes.extend([int(x) for x in req_meta.storage_hit_block_ids[0]])
-+            hit_block_ids.extend(req_meta.storage_hit_block_ids[1])
-+            store_hashes.extend([int(x) for x in req_meta.persistent_block_ids[0]])
-+            store_block_ids.extend(req_meta.persistent_block_ids[1])
++        hit_hashes: list[str] = []
++        hit_block_ids: list[int] = []
++        for req_meta in connector_metadata.request_meta.values():
++            hashes, block_ids = req_meta.storage_hit_block_ids
++            hit_hashes.extend(hashes)
++            hit_block_ids.extend(block_ids)
++        if hit_hashes:
++            load_batch = self._load_batch = _PrefixLoadBatch(
++                batch_id, io_seq, hit_hashes, hit_block_ids
++            )
++            with load_batch.ready:
++                self._enqueue_layer_load(load_batch, self._start_layer)
 +
-+        hit_block_num = len(hit_hashes)
-+        store_block_num = len(store_hashes)
++        store_hashes: list[str] = []
++        store_block_ids: list[int] = []
++        for req_meta in connector_metadata.request_meta.values():
++            hashes, block_ids = req_meta.persistent_block_ids
++            store_hashes.extend(hashes)
++            store_block_ids.extend(block_ids)
++        self._save_batch = _PrefixSaveBatch(
++            batch_id, io_seq, req_ids, connector_metadata, store_hashes, store_block_ids
++        )
 +
-+        self._load_input = []
-+        self._store_input = []
-+
-+        # make load input
-+        if len(hit_hashes) > 0:
-+            for i in range(self._kv_cache_layer_num):
-+                # req_id
-+                # mr_id_list
-+                # block_hash_list
-+                # hbm_addr_list
-+                # storage_offset_list
-+                # length_list
-+                self.prepare_xds_input(self._load_input, i, hit_hashes, hit_block_ids, "prefix_load", self._batch_id, io_seq)
-+        # make store input
-+        if len(store_hashes) > 0:# and self._kv_role == "kv_producer":
-+            for i in range(self._kv_cache_layer_num):
-+                self.prepare_xds_input(self._store_input, i, store_hashes, store_block_ids, "prefix_save", self._batch_id, io_seq)
-+        if len(hit_hashes) > 0:
-+            #logger.warning(f"the input paras for a read: {self._load_input[0]}")
-+            self._async_layer_load_task_queue.enqueue(self._async_submit_load_task)
-+        return
-+
-+    
-+    @timeit
 +    def wait_for_layer_load(self, layer_name: str) -> None:
-+        """Blocking until the KV for a specific layer is loaded into vLLM's
-+        paged buffer. 
-+        
-+        This interface will be useful for layer-by-layer pipelining.
-+
-+        Args:
-+            layer_name: the name of that layer
-+        """
-+        # no load
-+        if len(self._load_input) == 0:
-+            #logger.error(f"wait_for_layer_load return immediately")
++        """Prefetch the next layer while waiting for this layer's slices."""
++        batch = self._load_batch
++        if batch is None:
 +            return
 +
 +        layer_idx = extract_layer_index(layer_name)
++        layer_end = self._start_layer + self._kv_cache_layer_num
++        if not self._start_layer <= layer_idx < layer_end:
++            return
 +
-+        for io_metadata in self._load_input[layer_idx]:
-+            ret, result_list = self._storage_interface.xds_wait(
-+                io_metadata.batch_io_name,
-+                io_metadata.io_num,
-+                stream_id=self._load_wait_stream_id
-+            )
++        # Only one caller consumes the submissions for a layer. Other callers
++        # (for example another microbatch) share its completion or failure.
++        claimed: list[tuple[int, Future[None]]] = []
++        with batch.ready:
++            completion = batch.layer_waits.get(layer_idx)
++            if completion is None:
++                # Queue the current layer on demand if its predecessor was skipped.
++                self._enqueue_layer_load(batch, layer_idx)
++                self._enqueue_layer_load(batch, layer_idx + 1)
 +
-+            if self._device_type == "cuda":
-+                # wait for load finish
-+                g = self._done_record_event_queue.get()
++                # Drain skipped layers ahead of this one in the submit queue so
++                # backpressure on an earlier GET cannot stall this layer.
++                for queued_layer in batch.pending_layers:
++                    if queued_layer == layer_idx:
++                        break
++                    if queued_layer not in batch.layer_waits:
++                        earlier = batch.layer_waits[queued_layer] = Future()
++                        claimed.append((queued_layer, earlier))
++                completion = batch.layer_waits[layer_idx] = Future()
++                claimed.append((layer_idx, completion))
 +
-+            # TODO: add failure management
++        for claimed_layer, result in claimed:
++            try:
++                self._wait_for_load_submissions(batch, claimed_layer)
++            except Exception as exc:
++                result.set_exception(exc)
++            else:
++                result.set_result(None)
++            finally:
++                with batch.ready:
++                    batch.pending_layers.pop(claimed_layer, None)
++        completion.result()
++
++    def _wait_for_load_submissions(
++        self, batch: _PrefixLoadBatch, layer_idx: int
++    ) -> None:
++        with batch.ready:
++            batch.ready.wait_for(lambda: batch.slices is not None or batch.error)
++            if batch.slices is None:
++                assert batch.error is not None
++                raise batch.error
++            io_count = len(batch.slices)
++            submissions = batch.submitted[layer_idx]
++
++        wait_error = None
++        for _ in range(io_count):
++            with batch.ready:
++                batch.ready.wait_for(lambda: submissions or batch.error)
++                if not submissions:
++                    assert batch.error is not None
++                    raise batch.error
++                io, event = submissions.popleft()
++            try:
++                ret, result_list = self._storage_interface.xds_wait(
++                    io.io_id, io.io_num, self._load_wait_stream_id, record_event=event
++                )
++            except Exception as exc:
++                self._load_failure_block_ids.update(io.block_id_list)
++                if wait_error is None:
++                    wait_error = exc
++                continue
 +            if ret != 0:
-+                logger.error(f"get failed! io: {io_metadata.batch_io_name}, result_list: {result_list}")
-+                fail_idx = [index for index, val in enumerate(result_list) if val > 0]
-+                failed_block_ids = [io_metadata.block_id_list[i] for i in fail_idx]
-+                self._load_failure_block_ids.update(failed_block_ids)
++                logger.error(
++                    "get failed! io: %s, result_list: %s", io.batch_io_name, result_list
++                )
++                self._load_failure_block_ids.update(
++                    io.block_id_list[i]
++                    for i, result in enumerate(result_list)
++                    if result > 0
++                )
 +
-+        # print("[Decde] wait_for_layer_load")
-+        return
++        if wait_error is not None:
++            raise wait_error
 +
++    def _drain_prefetched_loads(self, batch: _PrefixLoadBatch) -> None:
++        # A forward can exit with submitted GETs whose layer hook never ran.
++        for layer_idx in batch.pending_layers:
++            try:
++                self._wait_for_load_submissions(batch, layer_idx)
++            except Exception:
++                logger.exception("Failed to finish prefix load for layer %s", layer_idx)
 +
-+    def _send_save_complete_layer_to_scheduler(self, req_ids: list[str], layer_idx: int,
-+        connector_metadata: OdKvStorageConnectorMetadata):
-+
++    def _send_save_complete_layer_to_scheduler(
++        self,
++        req_ids: list[str],
++        layer_idx: int,
++        connector_metadata: OdKvStorageConnectorMetadata,
++    ):
 +        # logger.warning(f"income layer completion: req_id {req_ids}, layer_num {layer_idx}")
 +
 +        self._shared_memory[self._tp_rank] = layer_idx
@@ -4632,7 +5014,7 @@ index 0000000000..5aae0cc175
 +            if connector_metadata.request_meta[req_id].is_last_chunk:
 +                need_send = True
 +                break
-+        
++
 +        if not need_send:
 +            return
 +
@@ -4640,10 +5022,14 @@ index 0000000000..5aae0cc175
 +            for req_id in req_ids:
 +                self._req_complete_layer_num[req_id] = layer_idx
 +
-+        if self._kv_role == "kv_producer" and layer_idx == int(self._total_num_hidden_layers * G_BEST_LAYER_RATE):
++        if self._kv_role == "kv_producer" and layer_idx == int(
++            self._total_num_hidden_layers * G_BEST_LAYER_RATE
++        ):
 +            # to adjust pp, pipe is not a proper choice
 +            # os.write(self._early_reqponse_write_event_fd, b'\x01')
-+            path = make_zmq_path("tcp", self._scheduler_host, self._scheduler_port + self._dp_rank)
++            path = make_zmq_path(
++                "tcp", self._scheduler_host, self._scheduler_port + self._dp_rank
++            )
 +            logger.warning(
 +                f"income early response layer completion: req_id {req_ids}, layer_idx {layer_idx}, "
 +                f"send to {path}"
@@ -4653,12 +5039,11 @@ index 0000000000..5aae0cc175
 +                pay_load = b"done"
 +                sock.send_multipart([b"", pay_load])
 +
-+    
 +    def _handle_store_failure(
 +        self,
 +        layer_idx: int,
 +        failed_block_ids: list[int],
-+        connector_metadata: OdKvStorageConnectorMetadata,  
++        connector_metadata: OdKvStorageConnectorMetadata,
 +    ) -> None:
 +        if self._kv_role != "kv_producer":
 +            return
@@ -4673,116 +5058,140 @@ index 0000000000..5aae0cc175
 +            block_id_len = len(req_meta.full_block_ids[0])
 +            for idx, block_id in enumerate(req_meta.full_block_ids[1]):
 +                if block_id in failed_block_id_set:
-+                    self._store_failure_block_ids[req_id][layer_idx].append(idx - block_id_len)
++                    self._store_failure_block_ids[req_id][layer_idx].append(
++                        idx - block_id_len
++                    )
 +            if self._enable_failure_escape:
-+                self._mooncake_plugin.update_need_send(req_id,
-+                    req_meta.full_block_ids[1], layer_idx, self._store_failure_block_ids[req_id][layer_idx])
-+
-+
-+    def _save_layer_wait_task(
-+        self,
-+        layer_idx: int,
-+        connector_metadata: OdKvStorageConnectorMetadata
-+    ) -> None:
-+        best_layer = int(self._total_num_hidden_layers * G_BEST_LAYER_RATE)
-+        layers_to_wait:list[int] = []
-+        # if layer_idx == best_layer:
-+        #     layers_to_wait.extend(list(range(0, best_layer + 1)))
-+        # elif layer_idx > best_layer:
-+        #     layers_to_wait.append(layer_idx)
-+        
-+        # op is too weak to optimize
-+        layers_to_wait.append(layer_idx)
-+        
-+        for idx in layers_to_wait:
-+            failed_block_ids = []
-+            for io_metadata in self._store_input[idx]:
-+                ret, result_list = self._storage_interface.xds_wait(
-+                    io_metadata.batch_io_name,
-+                    io_metadata.io_num,
-+                    self._store_stream_id
++                self._mooncake_plugin.update_need_send(
++                    req_id,
++                    req_meta.full_block_ids[1],
++                    layer_idx,
++                    self._store_failure_block_ids[req_id][layer_idx],
 +                )
-+                if ret != 0:
-+                    logger.error(f"put failed! io: {io_metadata.batch_io_name}, result list: {result_list}")
-+                    fail_idx = [index for index, val in enumerate(result_list) if val > 0]
-+                    failed_block_ids.extend([io_metadata.block_id_list[i] for i in fail_idx])
-+            self._handle_store_failure(idx, failed_block_ids, connector_metadata)
-+            req_ids = self._batch_to_req[self._batch_id]
-+            self._send_save_complete_layer_to_scheduler(req_ids, idx, connector_metadata)
 +
++    def _wait_for_store_layer(
++        self,
++        batch: _PrefixSaveBatch,
++        layer_idx: int,
++        submitted: list[WorkerBatchIoMetadata],
++    ) -> None:
++        assert batch.slices is not None
++        failed_block_ids = []
++        for io in submitted:
++            try:
++                ret, result_list = self._storage_interface.xds_wait(
++                    io.io_id, io.io_num, self._prefix_io_stream_id
++                )
++            except Exception:
++                logger.exception("put wait failed! io: %s", io.batch_io_name)
++                failed_block_ids.extend(io.block_id_list)
++                continue
++            if ret != 0:
++                logger.error(
++                    "put failed! io: %s, result list: %s", io.batch_io_name, result_list
++                )
++                failed_block_ids.extend(
++                    io.block_id_list[i]
++                    for i, result in enumerate(result_list)
++                    if result > 0
++                )
++
++        # A failed submission can leave slices without a waitable ID.
++        for io_slice in batch.slices[len(submitted) :]:
++            failed_block_ids.extend(io_slice.block_ids)
++        self._handle_store_failure(
++            layer_idx, failed_block_ids, batch.connector_metadata
++        )
++        self._send_save_complete_layer_to_scheduler(
++            batch.req_ids, layer_idx, batch.connector_metadata
++        )
 +
 +    def _sync_and_submit_save(
 +        self,
 +        end_event,
 +        layer_idx: int,
-+        connector_metadata: OdKvStorageConnectorMetadata,
-+    ):
++        batch: _PrefixSaveBatch,
++    ) -> None:
 +        try:
-+            with get_module().stream(self._store_stream):
-+                target_npu_stream = self._store_stream.npu_stream
-+
-+                # 等模型 stream 完成本层 KV 写入
-+                ret = acl.rt.stream_wait_event(target_npu_stream, end_event)
-+                if ret != 0:
-+                    raise RuntimeError(
-+                        f"acl.rt.stream_wait_event failed: {ret}"
-+                    )
-+
-+                for io_metadata in self._store_input[layer_idx]:
-+                    ret = self._storage_interface.xds_put(
-+                        req_id=io_metadata.batch_io_name,
-+                        mr_id_list=io_metadata.mr_id_list,
-+                        block_hash_list=io_metadata.block_hash_list,
-+                        hbm_addr_list=io_metadata.hbm_addr_list,
-+                        storage_offset_list=io_metadata.storage_offset_list,
-+                        length_list=io_metadata.length_list,
-+                        stream_id=self._store_stream_id,
++            if batch.slices is None:
++                batch.slices = self.prepare_xds_input(
++                    batch.block_hashes, batch.block_ids
++                )
++            submitted: list[WorkerBatchIoMetadata] = []
++            with get_module().stream(self._prefix_io_stream):
++                try:
++                    ret = acl.rt.stream_wait_event(
++                        self._prefix_io_stream.npu_stream, end_event
 +                    )
 +                    if ret != 0:
-+                        raise RuntimeError(
-+                            f"xds_put failed: "
-+                            f"io={io_metadata.batch_io_name}, ret={ret}"
-+                        )
++                        raise RuntimeError(f"acl.rt.stream_wait_event failed: {ret}")
 +
-+                self._save_layer_wait_task(layer_idx, connector_metadata)
++                    for io in self._layer_xds_input(
++                        batch.slices,
++                        layer_idx,
++                        "prefix_save",
++                        batch.batch_id,
++                        batch.io_seq,
++                    ):
++                        ret = self._storage_interface.xds_put(
++                            req_id=io.io_id,
++                            mr_id_list=io.mr_id_list,
++                            block_hash_list=io.block_hash_list,
++                            hbm_addr_list=io.hbm_addr_list,
++                            storage_offset_list=io.storage_offset_list,
++                            length_list=io.length_list,
++                            stream_id=self._prefix_io_stream_id,
++                            block_key_list=io.block_key_list,
++                        )
++                        if ret != 0:
++                            raise RuntimeError(
++                                f"xds_put failed: io={io.batch_io_name}, ret={ret}"
++                            )
++                        submitted.append(io)
++                finally:
++                    self._wait_for_store_layer(batch, layer_idx, submitted)
 +
 +        finally:
 +            destroy_ret = acl.rt.destroy_event(end_event)
 +            if destroy_ret != 0:
 +                logger.error(
 +                    "acl.rt.destroy_event failed: event=%s, ret=%s",
-+                    end_event, destroy_ret
++                    end_event,
++                    destroy_ret,
 +                )
 +
-+
-+    @timeit
-+    def save_kv_layer(self, layer_name: str, kv_layer: torch.Tensor,
-+                      attn_metadata: "AttentionMetadata", connector_metadata: OdKvStorageConnectorMetadata, **kwargs) -> None:
-+        """Start saving the KV cache of the layer from vLLM's paged buffer 
++    def save_kv_layer(
++        self,
++        layer_name: str,
++        kv_layer: torch.Tensor,
++        attn_metadata: "AttentionMetadata",
++        connector_metadata: OdKvStorageConnectorMetadata,
++        **kwargs,
++    ) -> None:
++        """Start saving the KV cache of the layer from vLLM's paged buffer
 +        to the connector.
 +
 +        Args:
 +            layer_name (str): the name of the layer.
-+            kv_layer (torch.Tensor): the paged KV buffer of the current 
++            kv_layer (torch.Tensor): the paged KV buffer of the current
 +                layer in vLLM.
 +            attn_metadata (AttentionMetadata): the attention metadata.
 +            **kwargs: additional arguments for the save operation.
 +        """
-+        layer_idx = extract_layer_index(layer_name)
-+
-+        # no store
-+        if len(self._store_input) == 0:
-+            req_ids = self._batch_to_req[self._batch_id]
-+            self._send_save_complete_layer_to_scheduler(req_ids, layer_idx, connector_metadata)
++        if self._kv_role == "kv_consumer":
 +            return
 +
-+        # print("[Prefill] save_kv_layer")
-+        # sync hbm (reshape_and_cache is async fun)
-+        # end_event = getattr(attn_metadata, "end_event", None)
-+        # if not end_event:
-+        #     end_event = get_module().Event()
-+        #     end_event.record()
-+ 
++        batch = self._save_batch
++        if batch is None:
++            return
++
++        layer_idx = extract_layer_index(layer_name)
++        if not batch.block_hashes:
++            self._send_save_complete_layer_to_scheduler(
++                batch.req_ids, layer_idx, connector_metadata
++            )
++            return
++
 +        end_event, ret = acl.rt.create_event()
 +        if ret != 0:
 +            raise RuntimeError(f"acl.rt.create_event failed: {ret}")
@@ -4793,11 +5202,10 @@ index 0000000000..5aae0cc175
 +            acl.rt.destroy_event(end_event)
 +            raise RuntimeError(f"acl.rt.record_event failed: {ret}")
 +
-+        self._save_queue.enqueue(self._sync_and_submit_save, end_event, layer_idx, connector_metadata)
-+        return
++        self._save_queue.enqueue(
++            self._sync_and_submit_save, end_event, layer_idx, batch
++        )
 +
-+
-+    @timeit
 +    def wait_for_save(self):
 +        """
 +        Block until all the save operations is done. This is called
@@ -4806,15 +5214,13 @@ index 0000000000..5aae0cc175
 +
 +        This prevents overwrites of paged KV buffer before saving done.
 +        """
-+        # block
-+        # logger.info(f"save queue length {self._save_queue._queue.qsize()}")
++        # Drain prefetched reads before waiting for writes on the shared stream.
++        if self._load_batch is not None:
++            self._drain_prefetched_loads(self._load_batch)
 +        self._save_queue.join()
++        self._save_batch = None
++        self._load_batch = None
 +
-+        self._batch_to_req.pop(self._batch_id, None)
-+        return
-+
-+
-+    @timeit
 +    def get_finished(
 +        self, finished_req_ids: set[str]
 +    ) -> tuple[Optional[set[str]], Optional[set[str]]]:
@@ -4833,14 +5239,20 @@ index 0000000000..5aae0cc175
 +        # in OdKvStorageConnector we only process done recv, as data is in storage
 +        done_recving = set()
 +        recv_to_del = []
-+        #logger.error(f"rank {self._tp_rank} {self._recv_pd_resource_tracker.request_resources}")
-+        for req_id, req_resource in self._recv_pd_resource_tracker.request_resources.items():
-+            if req_resource.local_complete_layer_num == self._end_layer and req_resource.reported == False:
++        # logger.error(f"rank {self._tp_rank} {self._recv_pd_resource_tracker.request_resources}")
++        for (
++            req_id,
++            req_resource,
++        ) in self._recv_pd_resource_tracker.request_resources.items():
++            if (
++                req_resource.local_complete_layer_num == self._end_layer
++                and req_resource.reported == False
++            ):
 +                done_recving.add(req_id)
 +                req_resource.reported = True
 +                if req_resource.remote_complete_layer_num == self._end_layer:
 +                    recv_to_del.append(req_id)
-+        
++
 +        done_sending = set()
 +        send_to_del = []
 +        for req_id in self._req_send_finish_set:
@@ -4853,11 +5265,9 @@ index 0000000000..5aae0cc175
 +
 +        for req_id in send_to_del:
 +            self._req_send_finish_set.remove(req_id)
-+        
++
 +        return done_sending, done_recving
 +
-+
-+    @timeit
 +    def get_block_ids_with_load_errors(self) -> set[int]:
 +        """
 +        Get the set of block IDs that failed to load.
@@ -4877,18 +5287,18 @@ index 0000000000..5aae0cc175
 +              pass in which they are detected.
 +        """
 +        load_fail_block_ids = self._load_failure_block_ids.copy()
-+        
++
 +        # logger.warning(f"{load_fail_block_ids=}")
-+        
++
 +        for block_id in load_fail_block_ids:
 +            self._load_failure_block_ids.remove(block_id)
 +        return load_fail_block_ids
 diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/od_kv_storage/xpu_interface.py b/vllm/distributed/kv_transfer/kv_connector/v1/od_kv_storage/xpu_interface.py
 new file mode 100644
-index 0000000000..2edf3b8dde
+index 0000000000000000000000000000000000000000..ec2932219b9a4b400ca8e9d6e0b44e222a6d6a78
 --- /dev/null
 +++ b/vllm/distributed/kv_transfer/kv_connector/v1/od_kv_storage/xpu_interface.py
-@@ -0,0 +1,277 @@
+@@ -0,0 +1,290 @@
 +import hashlib
 +import sys
 +import os
@@ -4907,25 +5317,25 @@ index 0000000000..2edf3b8dde
 +
 +if torch.cuda.is_available():
 +    try:
-+        kvs_sdk_path = os.getenv('KVS_SDK_PATH', '/workspace/kvs_lib')
++        kvs_sdk_path = os.getenv("KVS_SDK_PATH", "/workspace/kvs_lib")
 +        sys.path.append(kvs_sdk_path)
 +        import kvs_torch
 +    except:
 +        logger.error("xpu interface relies on kvs_torch operator to support cuda!")
 +elif torch.npu.is_available():
 +    try:
-+        rdma_sdk_path = os.getenv('RDMA_SDK_PATH', '/workspace/rdma_lib')
++        rdma_sdk_path = os.getenv("RDMA_SDK_PATH", "/workspace/rdma_lib")
 +        sys.path.append(rdma_sdk_path)
 +        import rdma
 +    except:
 +        logger.error("xpu interface relies on aiv rdma operator to support npu!")
 +
 +
-+class XPUStorageInterface():
++class XPUStorageInterface:
 +    # 业务访问KV OD接口
 +    default_pad_size = 2048
 +
-+    def __init__(self, device_type, vllm_config:VllmConfig=None):
++    def __init__(self, device_type, vllm_config: VllmConfig = None):
 +        self.device_type = device_type
 +        if self.device_type is None:
 +            if torch.cuda.is_available():
@@ -4947,18 +5357,16 @@ index 0000000000..2edf3b8dde
 +
 +        pass
 +
-+
-+    #@timeit
 +    def xds_init(self, base_addr: list[int], kv_len: list[int]) -> int:
-+        ''' 
-+            同步接口, 调用2层接口
-+            INPUT:
-+                model_name: kvs_0/kvs_1，或直接输入自定义模型名称
-+                base_addr: kvcache多段起始地址list
-+                kv_len: kvcache多段mem空间size list
-+            OUTPUT:
-+                status (1 succeed, 0 failed)
-+        '''
++        """
++        同步接口, 调用2层接口
++        INPUT:
++            model_name: kvs_0/kvs_1，或直接输入自定义模型名称
++            base_addr: kvcache多段起始地址list
++            kv_len: kvcache多段mem空间size list
++        OUTPUT:
++            status (1 succeed, 0 failed)
++        """
 +        ret = 0
 +        if self.device_type == "npu":
 +            ret = rdma.aiv_init(base_addr, kv_len)
@@ -4970,13 +5378,13 @@ index 0000000000..2edf3b8dde
 +        pass
 +
 +    def split_uint128(self, num):
-+            # 提取低 64 位：与 64 个 1 进行按位与操作
-+            # 0xFFFFFFFFFFFFFFFF 等同于 (1 << 64) - 1
-+            lower_64 = num & 0xFFFFFFFFFFFFFFFF
-+            # 提取高 64 位：向右平移 64 位
-+            upper_64 = num >> 64
-+            upper_16 = upper_64 & 0xFFFF
-+            return lower_64, upper_16
++        # 提取低 64 位：与 64 个 1 进行按位与操作
++        # 0xFFFFFFFFFFFFFFFF 等同于 (1 << 64) - 1
++        lower_64 = num & 0xFFFFFFFFFFFFFFFF
++        # 提取高 64 位：向右平移 64 位
++        upper_64 = num >> 64
++        upper_16 = upper_64 & 0xFFFF
++        return lower_64, upper_16
 +
 +    def batch_get_block_key(self, block_hash_list: list[int]) -> list[rdma.BlockKey]:
 +        if len(block_hash_list) == 0:
@@ -4984,10 +5392,14 @@ index 0000000000..2edf3b8dde
 +        # fence of passing BlockKey into func
 +        if isinstance(block_hash_list[0], rdma.BlockKey):
 +            return block_hash_list
-+        return [rdma.BlockKey(*self.split_uint128(block_hash)) for block_hash in block_hash_list]
++        return [
++            rdma.BlockKey(*self.split_uint128(block_hash))
++            for block_hash in block_hash_list
++        ]
 +
-+
-+    def batch_split_key_low_high(self, block_hash_list: list[int]) -> tuple[list[int], list[int]]:
++    def batch_split_key_low_high(
++        self, block_hash_list: list[int]
++    ) -> tuple[list[int], list[int]]:
 +        lower_64s = []
 +        upper_64s = []
 +        for block_hash in block_hash_list:
@@ -4996,19 +5408,15 @@ index 0000000000..2edf3b8dde
 +            upper_64s.append(up64)
 +        return lower_64s, upper_64s
 +
-+
-+    #@timeit
 +    def is_kv_exist(self, req_id: str, block_hash_list: list[int]) -> tuple[int, int]:
-+        '''
-+            同步接口, 调用2层接口
++        """
++        同步接口, 调用2层接口
 +
-+            INPUT:
-+                block_hash_list: 待查询block key list
-+            OUTPUT:
-+                status (-1 failed) 或命中block个数
-+        '''
-+        id = self._str_to_int_id(req_id)
-+
++        INPUT:
++            block_hash_list: 待查询block key list
++        OUTPUT:
++            status (-1 failed) 或命中block个数
++        """
 +        ret = 0
 +        hit_result = 0
 +        if self.device_type == "npu":
@@ -5021,35 +5429,43 @@ index 0000000000..2edf3b8dde
 +                hit_result = 0
 +            pass
 +
-+        logger.error(f"exist ret: {hit_result}")
 +        return ret, hit_result
 +
++    def xds_get(
++        self,
++        req_id: str | int,
++        mr_id_list: list[int],
++        block_hash_list: list[int],
++        hbm_addr_list: list[int],
++        storage_offset_list: list[int],
++        length_list: list[int],
++        stream_id: int,
++        *,
++        block_key_list: list["rdma.BlockKey"] | None = None,
++    ) -> int:
++        """
++        同步接口, 调用2层接口
 +
-+    #@timeit
-+    def xds_get(self, req_id: str, mr_id_list: list[int], block_hash_list: list[int], hbm_addr_list: list[int], 
-+                storage_offset_list: list[int], length_list: list[int], stream_id: int) -> int:
-+        
-+        '''
-+            同步接口, 调用2层接口
++        INPUT:
++            req_id:                 字符串请求 ID 或预计算的整数 I/O ID
++            mr_id_list:             kvcache base地址idx list
++            block_hash_list:        待load的block key list
++            block_key_list:         NPU 可复用的预转换 BlockKey 列表
++            hbm_addr_list:          待load的block相对base地址的偏移list
++            storage_offset_list:    block 在存储侧的偏移list
++            length_list:            每一个block的长度
 +
-+            INPUT:
-+                req_id:                 框架request id或自定义batch id
-+                mr_id_list:             kvcache base地址idx list
-+                block_hash_list:        待load的block key list
-+                hbm_addr_list:          待load的block相对base地址的偏移list
-+                storage_offset_list:    block 在存储侧的偏移list
-+                length_list:            每一个block的长度
++            tips: k/v用同一个key，对应block hash list放入两个相同key，对应不同的offset等值
++        OUTPUT:
++            status (0 failed, 1 succeed)
++            TODO：算子接口待回复out tensor在该接口内感知每个block的IO成功/失败情况
++        """
 +
-+                tips: k/v用同一个key，对应block hash list放入两个相同key，对应不同的offset等值
-+            OUTPUT:
-+                status (0 failed, 1 succeed)
-+                TODO：算子接口待回复out tensor在该接口内感知每个block的IO成功/失败情况
-+        '''
-+
-+        id = self._str_to_int_id(req_id)
++        id = self._str_to_int_id(req_id) if isinstance(req_id, str) else req_id
 +
 +        if self.device_type == "npu":
-+            block_key_list = self.batch_get_block_key(block_hash_list)
++            if block_key_list is None:
++                block_key_list = self.batch_get_block_key(block_hash_list)
 +            ret = rdma.aiv_get_batch(
 +                stream_id,
 +                id,
@@ -5058,7 +5474,7 @@ index 0000000000..2edf3b8dde
 +                block_key_list,
 +                hbm_addr_list,
 +                storage_offset_list,
-+                length_list
++                length_list,
 +            )
 +        elif self.device_type == "cuda":
 +            output = [0] * len(mr_id_list)
@@ -5071,7 +5487,7 @@ index 0000000000..2edf3b8dde
 +                hbm_addr_list,
 +                storage_offset_list,
 +                length_list,
-+                output # TODO: this output makes no sense
++                output,  # TODO: this output makes no sense
 +            )
 +            pass
 +        # CPU has already warned
@@ -5080,31 +5496,41 @@ index 0000000000..2edf3b8dde
 +        return ret
 +        pass
 +
++    def xds_put(
++        self,
++        req_id: str | int,
++        mr_id_list: list[int],
++        block_hash_list: list[int],
++        hbm_addr_list: list[int],
++        storage_offset_list: list[int],
++        length_list: list[int],
++        stream_id: int,
++        *,
++        block_key_list: list["rdma.BlockKey"] | None = None,
++    ) -> int:
++        """
++        同步接口, 调用2层接口
 +
-+    #@timeit
-+    def xds_put(self, req_id: str, mr_id_list: list[int], block_hash_list: list[int], hbm_addr_list: list[int], 
-+                storage_offset_list: list[int], length_list: list[int], stream_id: int) -> int:
-+        '''
-+            同步接口, 调用2层接口
++        INPUT:
++            req_id:                 字符串请求 ID 或预计算的整数 I/O ID
++            mr_id_list:             kvcache base地址idx list
++            block_hash_list:        待存的block key list
++            block_key_list:         NPU 可复用的预转换 BlockKey 列表
++            hbm_addr_list:          待存的block相对base地址的偏移list
++            storage_offset_list:    block 在存储侧的偏移list
++            length_list:            每一个block的长度
 +
-+            INPUT:
-+                req_id:                 框架request id或自定义batch id
-+                mr_id_list:             kvcache base地址idx list
-+                block_hash_list:        待存的block key list
-+                hbm_addr_list:          待存的block相对base地址的偏移list
-+                storage_offset_list:    block 在存储侧的偏移list
-+                length_list:            每一个block的长度
++            tips: k/v用同一个key，对应block hash list放入两个相同key，对应不同的offset等值
++        OUTPUT:
++            status (0 failed, 1 succeed)
++            TODO：算子接口待回复out tensor在该接口内感知每个block的IO成功/失败情况
++        """
 +
-+                tips: k/v用同一个key，对应block hash list放入两个相同key，对应不同的offset等值
-+            OUTPUT:
-+                status (0 failed, 1 succeed)
-+                TODO：算子接口待回复out tensor在该接口内感知每个block的IO成功/失败情况
-+        '''
-+        
-+        id = self._str_to_int_id(req_id)
-+        
++        id = self._str_to_int_id(req_id) if isinstance(req_id, str) else req_id
++
 +        if self.device_type == "npu":
-+            block_key_list = self.batch_get_block_key(block_hash_list)
++            if block_key_list is None:
++                block_key_list = self.batch_get_block_key(block_hash_list)
 +            ret = rdma.aiv_put_batch(
 +                stream_id,
 +                id,
@@ -5113,7 +5539,7 @@ index 0000000000..2edf3b8dde
 +                block_key_list,
 +                hbm_addr_list,
 +                storage_offset_list,
-+                length_list
++                length_list,
 +            )
 +        elif self.device_type == "cuda":
 +            output = [0] * len(mr_id_list)
@@ -5126,7 +5552,7 @@ index 0000000000..2edf3b8dde
 +                hbm_addr_list,
 +                storage_offset_list,
 +                length_list,
-+                output # TODO: this output makes no sense
++                output,  # TODO: this output makes no sense
 +            )
 +            pass
 +        # CPU has already warned
@@ -5135,17 +5561,16 @@ index 0000000000..2edf3b8dde
 +        return ret
 +        pass
 +
-+
-+    def xds_wait(self, req_id: str, output_len: int, stream_id: int, record_event=None) -> int:
-+        id = self._str_to_int_id(req_id)
++    def xds_wait(
++        self, req_id: str | int, output_len: int, stream_id: int, record_event=None
++    ) -> int:
++        id = self._str_to_int_id(req_id) if isinstance(req_id, str) else req_id
 +        # logger.error(f"wait for task {id}")
 +
 +        if self.device_type == "npu":
 +            ret, result = rdma.aiv_wait(
-+                stream_id,
-+                id,
-+                output_len,
-+                rdma.AivWaitMode.Block)
++                stream_id, id, output_len, rdma.AivWaitMode.Block
++            )
 +        elif self.device_type == "cuda":
 +            # currently cuda doesn't provide way to get result
 +            record_event.synchronize()
@@ -5157,49 +5582,10 @@ index 0000000000..2edf3b8dde
 +        # logger.error(f"id {id} wait ret: {ret}")
 +        return ret, result
 +
-+
 +    def get_knsid(self):
-+        m1 = hashlib.sha256(self.model_name.encode('utf-8')).hexdigest()
++        m1 = hashlib.sha256(self.model_name.encode("utf-8")).hexdigest()
 +        return int(m1, 16)
 +
-+    
 +    def _str_to_int_id(self, req_id_str: str) -> int:
 +        """将字符串 ID 转换为 4 字节无符号整数"""
 +        return zlib.crc32(req_id_str.encode()) & 0xFFFFFFFF
-\ No newline at end of file
-diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
-index 395fa80bfe..5d722b7db9 100644
---- a/vllm/v1/core/sched/scheduler.py
-+++ b/vllm/v1/core/sched/scheduler.py
-@@ -296,7 +296,8 @@ class Scheduler(SchedulerInterface):
-                 max_num_kv_tokens=self.max_num_kv_tokens,
-                 vllm_config=self.vllm_config,
-             )
--
-+        
-+        self.current_step = 0
-         self._pause_state: PauseState = PauseState.UNPAUSED
- 
-     def _mamba_block_aligned_split(
-@@ -350,6 +351,21 @@ class Scheduler(SchedulerInterface):
-         return num_new_tokens
- 
-     def schedule(self) -> SchedulerOutput:
-+        self.current_step += 1
-+        
-+        if self.running or self.waiting:
-+            logger.info(
-+                "[SCHED_BEGIN] step=%d scheduler=%s budget=%d max_seqs=%d "
-+                "running=%s waiting=%s skipped=%s",
-+                self.current_step,
-+                type(self).__name__,
-+                self.max_num_scheduled_tokens,
-+                self.max_num_running_reqs,
-+                [r.request_id for r in self.running],
-+                [r.request_id for r in self.waiting],
-+                [(r.request_id, r.status.name) for r in self.skipped_waiting],
-+            )
-+
-         # NOTE(woosuk) on the scheduling algorithm:
-         # There's no "decoding phase" nor "prefill phase" in the scheduler.
-         # Each request just has the num_computed_tokens and

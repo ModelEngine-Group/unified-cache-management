@@ -1,4 +1,4 @@
-"""CPU-only checks for the PP-aware layer-wise connector store wiring.
+"""CPU-only checks for the PP-aware connector store wiring.
 
 Like test_hla_connector.py, extract the reviewed methods from
 ucm_connector.py with AST so the tests run without torch, vLLM or NPU
@@ -26,12 +26,13 @@ import pytest
 ROOT = Path(__file__).resolve().parents[3]
 CONNECTOR_PATH = ROOT / "ucm/integration/vllm/ucm_connector.py"
 
-CLASS_NAME = "UCMLayerWiseConnector"
+CLASS_NAME = "UCMDirectConnector"
 METHODS = {
     "_pp_stage_name",
     "_pp_stage_paths",
     "_configure_pp_store",
     "_lookup_all_stages",
+    "_rank_store_block_ids",
     "_get_lookup_pool",
     "shutdown",
     "get_handshake_metadata",
@@ -85,7 +86,7 @@ def _load_connector_class(existing=(BACKEND,)):
     nodes = []
     for node in ast.parse(CONNECTOR_PATH.read_text(encoding="utf-8-sig")).body:
         if isinstance(node, ast.ClassDef) and node.name == CLASS_NAME:
-            node.bases = [ast.Name(id=DIRECT_CLASS, ctx=ast.Load())]
+            node.bases = []
             node.body = [
                 item for item in node.body if getattr(item, "name", None) in METHODS
             ]
@@ -98,7 +99,6 @@ def _load_connector_class(existing=(BACKEND,)):
     logger = MagicMock()
     namespace = {
         "__name__": __name__,
-        DIRECT_CLASS: _load_direct_class(),
         "Any": Any,
         "Optional": Optional,
         "math": math,
@@ -504,7 +504,7 @@ def _store_with_hit(hit: int):
 
 
 def _lookup_connector(hits: list[int]):
-    """Build a layer-wise connector whose stage stores report the hit indices."""
+    """Build a connector whose stage stores report the hit indices."""
     cls, _, _ = _load_connector_class()
     connector = cls.__new__(cls)
     stores = [_store_with_hit(hit) for hit in hits]
@@ -515,6 +515,8 @@ def _lookup_connector(hits: list[int]):
     connector._lookup_one_stage = lambda store, block_ids: store.lookup_on_prefix(
         block_ids
     )
+    # shutdown() releases the async-load event, which this fixture never binds.
+    connector._release_bound_async_load_event = lambda: None
     return connector
 
 
@@ -630,6 +632,7 @@ def test_lookup_propagates_store_errors():
     )
     connector.store = _store_with_hit(3)
     connector._pp_stores = [_store_with_hit(3), SimpleNamespace(lookup_on_prefix=boom)]
+    connector._release_bound_async_load_event = lambda: None
 
     try:
         with pytest.raises(OSError, match="posix lookup failed"):
@@ -701,3 +704,35 @@ def test_cp_connector_accepts_pp_and_reaches_layerwise_parent():
     config = SimpleNamespace(parallel_config=SimpleNamespace(pipeline_parallel_size=2))
     with pytest.raises(ParentReached, match="layerwise parent reached"):
         namespace["CPUnderTest"](config, None)
+
+
+# --------------------------------------------------------------------------
+# Store keys follow the TP rank, not the global rank
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "tp_size,global_rank,is_mla,rekeyed",
+    [
+        (2, 0, False, False),  # stage 0, TP rank 0
+        (2, 1, False, True),  # stage 0, TP rank 1
+        (2, 2, False, False),  # stage 1, TP rank 0: global rank 2 must not re-key
+        (2, 3, False, True),  # stage 1, TP rank 1
+        (1, 1, False, False),  # stage 1 with TP=1
+        (2, 3, True, False),  # MLA keys are shared by every rank
+    ],
+)
+def test_store_keys_follow_tp_rank_not_global_rank(
+    tp_size, global_rank, is_mla, rekeyed
+):
+    cls, _, _ = _load_connector_class()
+    connector = cls.__new__(cls)
+    connector.tp_size = tp_size
+    connector.tp_rank = global_rank
+    connector.is_mla = is_mla
+    connector.request_hasher = lambda block_id: b"rank-" + block_id
+    keys = [b"a", b"b"]
+
+    store_keys = connector._rank_store_block_ids(keys)
+
+    assert store_keys == ([b"rank-a", b"rank-b"] if rekeyed else keys)

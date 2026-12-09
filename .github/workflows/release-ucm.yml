@@ -552,7 +552,7 @@ jobs:
       plan_artifact: ${{ steps.plan.outputs.plan_artifact }}
       wheel_matrix: ${{ steps.plan.outputs.wheel_matrix }}
       image_matrix: ${{ steps.plan.outputs.image_matrix }}
-      pypi_test_matrix: ${{ steps.plan.outputs.pypi_test_matrix }}
+      runtime_validation_matrix: ${{ steps.plan.outputs.runtime_validation_matrix }}
       image_index_matrix: ${{ steps.plan.outputs.image_index_matrix }}
       has_image_indexes: ${{ steps.plan.outputs.has_image_indexes }}
     steps:
@@ -681,7 +681,7 @@ jobs:
             echo "plan_artifact=${artifact}"
             echo "wheel_matrix=$(jq -c '.wheel_matrix' out/plan/release-plan.json)"
             echo "image_matrix=$(jq -c '.image_matrix' out/plan/release-plan.json)"
-            echo "pypi_test_matrix=$(jq -c '.pypi_test_matrix' out/plan/release-plan.json)"
+            echo "runtime_validation_matrix=$(jq -c '.runtime_validation_matrix' out/plan/release-plan.json)"
             echo "image_index_matrix=${index_matrix}"
             echo "has_image_indexes=${has_image_indexes}"
           } >>"${GITHUB_OUTPUT}"
@@ -881,7 +881,7 @@ jobs:
       }}
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.plan.outputs.pypi_test_matrix) }}
+      matrix: ${{ fromJSON(needs.plan.outputs.runtime_validation_matrix) }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     permissions:
@@ -895,7 +895,7 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/download-artifact-retry
         with:
-          name: ucm-wheel-${{ matrix.id }}-run-${{ github.run_id }}
+          name: ucm-wheel-${{ matrix.wheel_id }}-run-${{ github.run_id }}
           path: input/wheel
       - name: Install and validate the local Wheel in its matching Runtime
         env:
@@ -1369,7 +1369,7 @@ jobs:
       }}
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.plan.outputs.pypi_test_matrix) }}
+      matrix: ${{ fromJSON(needs.plan.outputs.runtime_validation_matrix) }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     permissions:
@@ -1386,7 +1386,7 @@ jobs:
           path: input/plan
       - uses: ./.github/actions/download-artifact-retry
         with:
-          name: ucm-wheel-${{ matrix.id }}-run-${{ github.run_id }}
+          name: ucm-wheel-${{ matrix.wheel_id }}-run-${{ github.run_id }}
           path: input/wheel
       - uses: ./.github/actions/download-artifact-retry
         with:
@@ -1424,11 +1424,13 @@ jobs:
             -e EXPECTED_META_VERSION="${UCM_VERSION}" \
             -e EXPECTED_META_DISTRIBUTION="${meta_distribution}" \
             -e EXPECTED_BACKEND_DISTRIBUTION="${BACKEND_DISTRIBUTION}" \
+            -e REQUIRED_RUNTIME_LIBRARIES="$(jq -ce '.required_runtime_libraries | select(type == "array" and length > 0)' input/wheel/wheel-result.json)" \
             -e EXPECTED_EXTERNAL_LIBRARIES="${external_libraries}" \
             -e DEFERRED_EXTERNAL_LIBRARIES="${deferred_external_libraries}" \
             -v "${PWD}/.github/release/validate_wheel_runtime.py:/tmp/validate_wheel_runtime.py:ro" \
             -v "${PWD}/.github/release/verify_pypi_install_report.py:/tmp/verify_pypi_install_report.py:ro" \
             -v "${PWD}/toolkit/tests/smoke_installed.py:/tmp/smoke_installed.py:ro" \
+            -v "${PWD}/input/wheel/wheel-result.json:/tmp/wheel-result.json:ro" \
             -v "${PWD}/input/pypi/pypi-receipt.json:/tmp/pypi-receipt.json:ro" \
             "${RUNTIME_IMAGE}" -c '
               set -euo pipefail
@@ -1439,7 +1441,7 @@ jobs:
                 --only-binary=:all: --report /tmp/install-report.json \
                 "${UCM_META_DISTRIBUTION}[${UCM_EXTRA},toolkit]==${UCM_VERSION}"
               python /tmp/verify_pypi_install_report.py --report /tmp/install-report.json \
-                --receipt /tmp/pypi-receipt.json --project "${UCM_META_DISTRIBUTION}" \
+                --receipt /tmp/pypi-receipt.json --wheel-result /tmp/wheel-result.json --project "${UCM_META_DISTRIBUTION}" \
                 --project "${EXPECTED_BACKEND_DISTRIBUTION}" --project "${UCM_TOOLKIT_DISTRIBUTION}"
               python /tmp/validate_wheel_runtime.py
               python -I /tmp/smoke_installed.py --distribution "${UCM_TOOLKIT_DISTRIBUTION}" --version "${UCM_VERSION}"
