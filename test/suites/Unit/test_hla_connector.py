@@ -109,7 +109,6 @@ def hla():
             "compute_mamba_align_state_hash_at_boundary",
             "lookup_full_attention_group",
             "lookup_external_hit_tokens",
-            "_partial_key_visible_to_owners",
             "lookup_external_partial_hit",
         },
         "HybridLinearAttentionLayout": {
@@ -2793,39 +2792,39 @@ def test_partial_lookup_rebuilds_block_after_full_hit_and_falls_back(hla):
     available = {target[12], target[14], *state_at_12, state_at_14[0]}
     lookups = []
 
-    def lookup(keys):
-        lookups.append(keys[0])
-        return 0 if keys[0] in available else -1
+    def lookup_all(keys):
+        lookups.append(list(keys))
+        return [key in available for key in keys]
 
     external, selected, state_keys = manager.lookup_external_partial_hit(
-        request, 0, 8, full_hashes, lookup, recompute_tokens=1
+        request, 0, 8, full_hashes, lookup_all, recompute_tokens=1
     )
 
     assert external == 12
     assert selected == {0: target[12], 1: state_at_12[0], 2: state_at_12[1]}
     assert state_keys == state_at_12
-    assert lookups[0] == target[14]
+    assert lookups[0] == [target[14], *state_at_14]
 
 
-def test_partial_lookup_prefers_full_record_covering_tail(hla):
+def test_partial_lookup_ignores_full_record_covering_tail(hla):
     manager = _partial_manager(hla)
     request = _hash_request(20)
     full_hashes = [[b"fa-full-0", b"fa-covering-tail"], [], []]
     target = _target_partial_chain(manager, request, full_hashes, 12)
     state_at_12 = _target_state_keys(manager, 12, full_hashes, target)
-    available = {b"fa-covering-tail", target[12], *state_at_12}
+    available = {b"fa-covering-tail", *state_at_12}
 
     external, selected, _ = manager.lookup_external_partial_hit(
         request,
         0,
         8,
         full_hashes,
-        lambda keys: 0 if keys[0] in available else -1,
+        lambda keys: [key in available for key in keys],
         recompute_tokens=1,
     )
 
-    assert external == 12
-    assert selected[0] == b"fa-covering-tail"
+    assert external == 8
+    assert selected == {}
 
 
 def test_partial_lookup_requires_every_pp_owner(hla):
@@ -2839,24 +2838,36 @@ def test_partial_lookup_requires_every_pp_owner(hla):
     def stage_ids(stage, keys):
         return [f"stage-{stage}:".encode() + key for key in keys]
 
-    context_keys = [b"fa-covering-tail", *state_at_12]
+    context_keys = [target[12], *state_at_12]
     available = {
         staged
         for gid, key in zip((0, 1, 2), context_keys)
         for stage in manager.owner_stages[gid]
         for staged in stage_ids(stage, [key])
     }
+    lookup_batches = []
+
+    def lookup_all(keys):
+        lookup_batches.append(list(keys))
+        return [key in available for key in keys]
+
     hit = manager.lookup_external_partial_hit(
         request,
         0,
         8,
         full_hashes,
-        lambda keys: 0 if keys[0] in available else -1,
+        lookup_all,
         recompute_tokens=1,
         stage_ids=stage_ids,
     )
     assert hit[0] == 12
     assert hit[1] == {0: context_keys[0], 1: context_keys[1], 2: context_keys[2]}
+    assert lookup_batches[-1] == [
+        stage_ids(0, [target[12]])[0],
+        stage_ids(0, [state_at_12[0]])[0],
+        stage_ids(1, [state_at_12[0]])[0],
+        stage_ids(1, [state_at_12[1]])[0],
+    ]
 
     available.remove(stage_ids(1, [state_at_12[1]])[0])
     miss = manager.lookup_external_partial_hit(
@@ -2864,7 +2875,7 @@ def test_partial_lookup_requires_every_pp_owner(hla):
         0,
         8,
         full_hashes,
-        lambda keys: 0 if keys[0] in available else -1,
+        lookup_all,
         recompute_tokens=1,
         stage_ids=stage_ids,
     )
@@ -3216,7 +3227,7 @@ def test_partial_lookup_respects_layerwise_recompute_budget(hla):
         0,
         8,
         full_hashes,
-        lambda keys: 0 if keys[0] in available else -1,
+        lambda keys: [key in available for key in keys],
         recompute_tokens=2,
     )
 
@@ -3304,7 +3315,7 @@ def test_partial_multimodal_hash_uses_real_vllm_extra_keys(hla, offset, length):
         0,
         8,
         consumer_full,
-        lambda keys: 0 if keys[0] in available else -1,
+        lambda keys: [key in available for key in keys],
         recompute_tokens=1,
     )
 
@@ -3333,7 +3344,7 @@ def test_partial_multimodal_hash_rejects_changed_image(hla):
         0,
         8,
         changed_full,
-        lambda keys: 0 if keys[0] in available else -1,
+        lambda keys: [key in available for key in keys],
         recompute_tokens=1,
     )
 

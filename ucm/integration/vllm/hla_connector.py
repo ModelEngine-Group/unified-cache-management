@@ -1008,37 +1008,13 @@ class KVCacheGroupManager:
             prefetch_hashes,
         )
 
-    def _partial_key_visible_to_owners(
-        self,
-        group: GroupInfo,
-        key: Optional[bytes],
-        lookup_on_prefix: Callable[[list[bytes]], int],
-        stage_ids: Optional[Callable[[int, list[bytes]], list[bytes]]],
-    ) -> bool:
-        if not key:
-            return False
-        owners = self.owner_stages.get(group.group_id) or [0]
-        for stage in owners:
-            keys = [key] if stage_ids is None else stage_ids(stage, [key])
-            try:
-                if lookup_on_prefix(keys) < 0:
-                    return False
-            except Exception as e:
-                logger.error(
-                    f"partial-tail group {group.group_id} lookup error. "
-                    f"{type(e).__name__}: {e}"
-                )
-                _record_counter("connector_lookup_errors_total")
-                return False
-        return True
-
     def lookup_external_partial_hit(
         self,
         request: "Request",
         num_computed_tokens: int,
         base_external_tokens: int,
         group_block_ids: list[list[bytes]],
-        lookup_on_prefix: Callable[[list[bytes]], int],
+        lookup_all: Callable[[list[bytes]], list[bool]],
         *,
         recompute_tokens: int,
         stage_ids: Optional[Callable[[int, list[bytes]], list[bytes]]] = None,
@@ -1086,36 +1062,37 @@ class KVCacheGroupManager:
 
         for boundary in range(latest, base_hit, -match_unit):
             selected: dict[int, bytes] = {}
+            keys_to_lookup: list[bytes] = []
             for group in cached_groups:
-                candidate_keys: list[Optional[bytes]] = []
                 if group.is_full_attention:
-                    full_index = boundary // group.block_size
-                    full_hashes = group_block_ids[group.group_id]
-                    if 0 <= full_index < len(full_hashes):
-                        candidate_keys.append(full_hashes[full_index])
-                    candidate_keys.append(
-                        target_partial_hashes.get(group.group_id, {}).get(boundary)
-                    )
+                    key = target_partial_hashes.get(group.group_id, {}).get(boundary)
                 else:
-                    candidate_keys.append(
-                        self.compute_mamba_align_state_hash_at_boundary(
-                            group,
-                            boundary,
-                            group_block_ids,
-                            query_partial_hashes,
-                        )
+                    key = self.compute_mamba_align_state_hash_at_boundary(
+                        group,
+                        boundary,
+                        group_block_ids,
+                        query_partial_hashes,
                     )
-
-                for key in candidate_keys:
-                    if self._partial_key_visible_to_owners(
-                        group, key, lookup_on_prefix, stage_ids
-                    ):
-                        selected[group.group_id] = key
-                        break
-                if group.group_id not in selected:
+                if not key:
                     break
+                selected[group.group_id] = key
+                owners = self.owner_stages.get(group.group_id) or [0]
+                for stage in owners:
+                    keys = [key] if stage_ids is None else stage_ids(stage, [key])
+                    keys_to_lookup.extend(keys)
 
             if len(selected) != len(cached_groups):
+                continue
+            try:
+                hits = lookup_all(keys_to_lookup)
+            except Exception as e:
+                logger.error(
+                    f"partial-tail joint lookup error at position {boundary}. "
+                    f"{type(e).__name__}: {e}"
+                )
+                _record_counter("connector_lookup_errors_total")
+                continue
+            if not all(hits):
                 continue
             state_keys = [selected[group.group_id] for group in self.state_groups]
             return boundary - num_computed_tokens, selected, state_keys
@@ -2572,8 +2549,8 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         recompute_tokens: int,
         group_block_ids: list[list[bytes]],
     ) -> tuple[int, dict[int, bytes], list[bytes]]:
-        def lookup(block_ids):
-            return self._rank_consistency.lookup_on_prefix(self.store, block_ids)
+        def lookup_all(block_ids):
+            return self._rank_consistency.lookup_all(self.store, block_ids)
 
         if not self._is_pp:
             return self.group_manager.lookup_external_partial_hit(
@@ -2581,7 +2558,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 num_computed_tokens,
                 base_external_tokens,
                 group_block_ids,
-                lookup,
+                lookup_all,
                 recompute_tokens=recompute_tokens,
             )
         cache = self._stage_id_cache.setdefault(request.request_id, {})
@@ -2590,7 +2567,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             num_computed_tokens,
             base_external_tokens,
             group_block_ids,
-            lookup,
+            lookup_all,
             recompute_tokens=recompute_tokens,
             stage_ids=lambda stage, block_ids: self._stage_ids(stage, block_ids, cache),
         )
