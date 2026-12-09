@@ -352,6 +352,7 @@ bool RequestManager::BeginBatch(OrcOp op, const std::vector<std::string> &fields
                       line);
         return false;
     }
+    if (!ResolveNsField(ns, lineNo, line, err)) { return false; }
     batchTask_ = OrcTask{};
     batchTask_.op = op;
     batchTask_.ns = ns;
@@ -429,6 +430,7 @@ bool RequestManager::BeginGeneratedBatch(OrcOp op, const std::vector<std::string
                       line);
         return false;
     }
+    if (!ResolveNsField(ns, lineNo, line, err)) { return false; }
 
     // offset/length 过与单条 entry 同规则的前置校验（key 由生成保证非 0，此处置 1 占位）
     RequestOrc probe;
@@ -481,6 +483,7 @@ bool RequestManager::AppendSingleTask(OrcOp op, const std::vector<std::string> &
                       line);
         return false;
     }
+    if (!ResolveNsField(entry.ns, lineNo, line, err)) { return false; }
     if (!CheckEntry(entry, lineNo, line, err)) { return false; }
     OrcTask task;
     task.op = op;
@@ -497,6 +500,24 @@ bool RequestManager::CheckEntry(const RequestOrc &entry, std::size_t lineNo,
     if (ValidateEntry(entry.op, entry, reason)) { return true; }
     err = LineErr(lineNo, "violates kv protocol constraint (" + reason + ")", line);
     return false;
+}
+
+bool RequestManager::ResolveNsField(std::string &ns, std::size_t lineNo, const std::string &line,
+                                    std::string &err)
+{
+    std::uint64_t id = 0;
+    if (!ParseUint64(ns, id)) { return true; }  // 非纯数字：ns_name 直通用
+    const auto iter = nsIdToName_.find(id);
+    if (iter == nsIdToName_.end()) {
+        err = LineErr(lineNo,
+                      "ns field '" + ns +
+                          "' is a numeric nsid but not in ns_id_to_name mapping "
+                          "(test conf ns_id_to_name unset or entry missing)",
+                      line);
+        return false;
+    }
+    ns = iter->second;
+    return true;
 }
 
 std::size_t RequestManager::StepCount() const { return steps_.size(); }

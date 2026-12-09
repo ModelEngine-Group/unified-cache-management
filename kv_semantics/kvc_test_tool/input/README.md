@@ -25,9 +25,16 @@ value 是固定字段（op ns key offset length）之后的剩余全部内容，
 - value 走缺省规则（同上：testmode=1 系统生成种子串）
 - 生成式 batch 头与手工 batch 头不可混用：头行出现 num= / key_random_id= 即按生成式解析（未知键、重复键、缺必填键均启动报错），批内出现任何手工 entry 行启动报错
 
+ns 字段的 nsid 置换（数字 nsid → ns_name）：
+- 适用场景：上游产出的 input 中 ns 位置写的是数字 nsid（如 1542551），而链路按 ns 名字哈希派生 kvnsid——工具读入 input 时查 test config 的置换表，把数字换成 ns_name 再进链路，保证与对端命名空间对齐
+- 配置：test config 增加一行 `ns_id_to_name = [{1542551,ns_1},{18544135,ns_2}]`，支持配置多对（对间逗号可省略；`[]` 为显式空表）；id 必须纯数字，name 须非空且不含 {}[], 字符；重复 id 启动报错
+- 置换规则：ns 字段为纯数字时视为 nsid，命中映射后立即置换为对应 ns_name——单 key 行、手工 batch 头、生成式 batch 头三处均生效；表未配置或该 nsid 无对应项，input 解析直接报错（打印行号与原文行）
+- 非数字的 ns 名（如 tenant）不做置换，直通用
+- 示例：input 写 `exist 1542551 9999999999999991`、conf 配 `ns_id_to_name = [{1542551,ns_1}]`，实际请求的 ns 为 ns_1（明细日志 ns (ns_1) 字段可核对）
+
 通用规则：
 - optype: get put exist delete，操作符只认这几个，大小写敏感
-- ns 是请求级 namespace 名，须写对端实际 namespace 名
+- ns 是请求级 namespace 名，须写对端实际 namespace 名；为纯数字时视为 nsid 按置换表处理（见上文"ns 字段的 nsid 置换"）
 - offset 须 512 字节对齐（协议硬约束，违反启动报错，单 key 与 batch/生成式批同校验）；length 支持非 512 整数倍下发，是否接受由对端协议层按版本裁决
 - 命令与命令之间可插入 sleep x 模拟脉冲，所有线程同步暂停 X 秒
 - 任何非法输入数据都不会跳过或静默继续，直接返回启动错误，由管理员修正后重新启动

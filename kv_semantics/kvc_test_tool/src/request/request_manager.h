@@ -25,7 +25,9 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <variant>
 #include <vector>
 #include "request/request_orc.h"
@@ -54,6 +56,12 @@ public:
     std::size_t StepCount() const;
     const FlowStep &GetStep(std::size_t index) const;  // index 合法性由调用方保证
 
+    /** 注入 test conf 的 ns_id_to_name 置换表（数字 nsid → ns_name）；Load 前调用 */
+    void SetNsIdToName(const std::unordered_map<std::uint64_t, std::string> &map)
+    {
+        nsIdToName_ = map;
+    }
+
 private:
     bool ProcessLine(std::size_t lineNo, const std::string &line, std::string &err);
     bool HandleBatchBody(std::size_t lineNo, const std::string &line,
@@ -69,9 +77,12 @@ private:
                           std::size_t lineNo, std::string &err);
     bool CheckEntry(const RequestOrc &entry, std::size_t lineNo, const std::string &line,
                     std::string &err);  // 协议约束前置校验，不等到运行期任务失败
+    bool ResolveNsField(std::string &ns, std::size_t lineNo, const std::string &line,
+                        std::string &err);  // 纯数字 ns 视为 nsid，查表置换为 ns_name
 
     std::vector<FlowStep> steps_;
     bool inBatch_{false};         // 批聚合中（batch 头置位，/batch 复位）
     bool batchGenerated_{false};  // 生成式批：批内手工 entry 行报错
     OrcTask batchTask_;
+    std::unordered_map<std::uint64_t, std::string> nsIdToName_;  // 数字 nsid → ns_name 置换表
 };

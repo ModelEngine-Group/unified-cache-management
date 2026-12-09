@@ -137,6 +137,7 @@ int main(int argc, char *argv[])
         }
 
         RequestManager requestManager;
+        requestManager.SetNsIdToName(config.GetNsIdToName());
         if (!requestManager.Load(inputPath, err)) {
             LOG_ERROR("input load failed: {}", err);
             CloseAll(scheduler, 1);

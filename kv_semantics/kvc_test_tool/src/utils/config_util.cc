@@ -42,6 +42,43 @@ std::string Trim(const std::string &s)
     return s.substr(begin, end - begin + 1);
 }
 
+// ns_id_to_name 值格式：[{1542551,ns_1},{18544135,ns_2}]；'[]' 为显式空表；
+// 对间逗号可有可无；id 纯数字，name 非空且不含结构字符。坏格式抛 runtime_error。
+std::unordered_map<std::uint64_t, std::string> ParseNsIdToName(const std::string &raw)
+{
+    const std::string value = Trim(raw);
+    const auto invalid = [&raw](const std::string &detail) {
+        return std::runtime_error("invalid ns_id_to_name='" + raw + "' (" + detail + ")");
+    };
+    if (value.size() < 2 || value.front() != '[' || value.back() != ']') {
+        throw invalid("expect [{id,name},...]");
+    }
+    std::unordered_map<std::uint64_t, std::string> map;
+    const std::string body = value.substr(1, value.size() - 2);
+    std::size_t pos = 0;
+    while (true) {
+        const std::size_t open = body.find('{', pos);
+        if (open == std::string::npos) { break; }
+        const std::size_t close = body.find('}', open);
+        if (close == std::string::npos) { throw invalid("unclosed '{'"); }
+        const std::string pair = body.substr(open + 1, close - open - 1);
+        const std::size_t comma = pair.find(',');
+        if (comma == std::string::npos) { throw invalid("pair '" + pair + "' expect {id,name}"); }
+        const std::string idText = Trim(pair.substr(0, comma));
+        const std::string name = Trim(pair.substr(comma + 1));
+        if (idText.empty() || name.empty() ||
+            idText.find_first_not_of("0123456789") != std::string::npos ||
+            name.find_first_of("{}[],") != std::string::npos) {
+            throw invalid("pair '" + pair + "' expect numeric id and plain name");
+        }
+        std::uint64_t id = 0;
+        for (const char c : idText) { id = id * 10 + static_cast<std::uint64_t>(c - '0'); }
+        if (!map.emplace(id, name).second) { throw invalid("duplicate id " + idText); }
+        pos = close + 1;
+    }
+    return map;
+}
+
 }  // namespace
 
 ConfigUtil &ConfigUtil::GetInstance()
@@ -161,6 +198,20 @@ bool ConfigUtil::Check(std::string &err)
         return false;
     }
     return true;
+}
+
+const std::unordered_map<std::uint64_t, std::string> &ConfigUtil::GetNsIdToName() const
+{
+    if (!nsIdToNameParsed_) {
+        const auto iter = values_.find("ns_id_to_name");
+        if (iter == values_.end()) {
+            nsIdToName_.clear();
+        } else {
+            nsIdToName_ = ParseNsIdToName(iter->second);
+        }
+        nsIdToNameParsed_ = true;
+    }
+    return nsIdToName_;
 }
 
 void ConfigUtil::Print() const

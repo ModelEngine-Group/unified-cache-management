@@ -83,6 +83,12 @@ public:
     std::size_t GetBufferCount() const { return config_parse::RequireSize(values_, "buffercount"); }
     std::string GetBufferType() const { return config_parse::RequireValue(values_, "buffertype"); }
     int GetDeviceId() const { return config_parse::RequireInt(values_, "deviceid"); }
+
+    /** input ns 字段为纯数字（nsid）时的置换表，值格式 [{id,name},{id,name}]；
+     *  键未配置返回空表（空表时 input 出现数字 ns 由 RequestManager 解析报错）；
+     *  坏格式首次访问时抛 runtime_error（main 统一 catch） */
+    const std::unordered_map<std::uint64_t, std::string> &GetNsIdToName() const;
+
     const LogConfigUtil &GetLogConfig() const { return logConfig_; }
 
     void Print() const;
@@ -97,6 +103,8 @@ private:
 
     std::unordered_map<std::string, std::string> values_;  // 原始键值（全 string，不含日志键）
     LogConfigUtil logConfig_;                              // log.* 键解析结果
+    mutable std::unordered_map<std::uint64_t, std::string> nsIdToName_;  // 惰性解析缓存
+    mutable bool nsIdToNameParsed_{false};
 };
 
 /** 从 kv client conf 提取 client.clientId（兼容 client.client_id 写法）；文件缺失或未配置返回空串
