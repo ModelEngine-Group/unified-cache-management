@@ -2746,10 +2746,10 @@ index 0000000000000000000000000000000000000000..ac63e51ab39b2a6a780ead3d4a9c7002
 +    return (host, port)
 diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/od_kv_storage/od_kv_storage_connector.py b/vllm/distributed/kv_transfer/kv_connector/v1/od_kv_storage/od_kv_storage_connector.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..711db2f54efcf7a3d7b418b6694db61ee8f3c106
+index 0000000000000000000000000000000000000000..19390ab3743a24e1a91ee5c9eb9743c74a028519
 --- /dev/null
 +++ b/vllm/distributed/kv_transfer/kv_connector/v1/od_kv_storage/od_kv_storage_connector.py
-@@ -0,0 +1,275 @@
+@@ -0,0 +1,270 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +
@@ -2800,11 +2800,6 @@ index 0000000000000000000000000000000000000000..711db2f54efcf7a3d7b418b6694db61e
 +    # It save / load the KV cache to / from the disk.
 +    # It does extra work which will overwrite the existing prefix-cache in GPU
 +    # - to remove the overhead, need to add some "mask" in the ReqMeta class
-+
-+    @classmethod
-+    def requires_piecewise_for_cudagraph(cls, extra_config: dict[str, Any]) -> bool:
-+        # Each layer's Python wait hook schedules the next prefix load.
-+        return True
 +
 +    def __init__(
 +        self,
