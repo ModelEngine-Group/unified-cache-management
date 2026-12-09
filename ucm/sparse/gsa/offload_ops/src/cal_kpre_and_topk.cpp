@@ -6,8 +6,9 @@
 #include "k_repre.h"
 #include "select_topk_block.h"
 
-CalKpreAndTopk::CalKpreAndTopk(uint32_t layerNum, uint32_t blockSize, uint32_t maxBs, uint32_t numHeads, uint32_t headSize)
-:m_kReady(layerNum), m_qReady(layerNum), m_topkFlag(layerNum)
+CalKpreAndTopk::CalKpreAndTopk(uint32_t layerNum, uint32_t blockSize, uint32_t maxBs,
+                               uint32_t numHeads, uint32_t headSize)
+    : m_kReady(layerNum), m_qReady(layerNum), m_topkFlag(layerNum)
 {
     m_layerNum = layerNum;
     m_blockSize = blockSize;

@@ -12,12 +12,7 @@
 
 namespace KVStar {
 
-enum DeviceType {
-    CPU = 0,
-    NPU,
-    GPU,
-    TYPE_END
-};
+enum DeviceType { CPU = 0, NPU, GPU, TYPE_END };
 
 struct RetrieveTask {
     PlainTensor queryGroup;
