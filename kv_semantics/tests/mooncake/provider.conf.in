@@ -1,0 +1,7 @@
+client.client_id=mooncake-plugin-test
+client.namespace_value_sizes=tenant:1024
+view.config_path=@CMAKE_CURRENT_SOURCE_DIR@/../../kv_test/kv_client_view.conf
+transport.asu_ids=1
+transport.provider_type=FAKE
+transport.fake_backend.path=@CMAKE_CURRENT_BINARY_DIR@/objects
+transport.fake_backend.complete_immediately=false

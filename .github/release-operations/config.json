@@ -8,11 +8,7 @@
   "reference_project": "https://github.com/orgs/vllm-project/projects/31",
   "requirements_project": {
     "id": "PVT_kwDOC-4-A84BuCTw",
-    "version_field_id": "PVTSSF_lADOC-4-A84BuCTwzhsIrJY",
-    "views": {
-      "0.10.0": "https://github.com/orgs/ModelEngine-Group/projects/33/views/2",
-      "0.11.0": "https://github.com/orgs/ModelEngine-Group/projects/33/views/3"
-    }
+    "version_field_id": "PVTSSF_lADOC-4-A84BuCTwzhsIrJY"
   },
   "projects": {
     "模型适配": {
