@@ -1,4 +1,5 @@
 import os
+import re
 from pathlib import Path
 
 import pytest
@@ -12,6 +13,19 @@ from common.llm_connection.openai_connector import OpenAIConn
 from common.llm_connection.token_counter import HuggingFaceTokenizer
 from common.online_inference_utils import SGLangServerManager
 from common.path_utils import get_path_relative_to_test_root
+
+
+def _assert_storage_healthy(log_path):
+    text = log_path.read_text(encoding="utf-8", errors="replace")
+    failures = re.findall(
+        r"^.*(?:UnifiedCache (?:dump|load) KVCache failed|"
+        r"Write page to storage:.*failed|transitioned to UNHEALTHY|"
+        r"\[UC\]\[E\]).*$",
+        text,
+        re.MULTILINE,
+    )
+    assert not failures, "UCM storage failed:\n" + "\n".join(failures)
+    return text
 
 
 def _request_document_answer(
@@ -39,7 +53,7 @@ def _request_document_answer(
 @pytest.mark.stage(1)
 @pytest.mark.platform("npu")
 @pytest.mark.feature("sglang_online_inference")
-def test_sglang_online_accuracy_from_persisted_cache_a2():
+def test_sglang_online_accuracy_from_persisted_cache_a2(tmp_path):
     """Verify SGLang output before and after restoring UCM cache on Ascend A2."""
     import torch_npu
 
@@ -75,18 +89,26 @@ def test_sglang_online_accuracy_from_persisted_cache_a2():
         "additional_args": ["--device", "npu", "--attention-backend", "ascend"],
     }
 
-    with SGLangServerManager(**server_args) as server:
+    dump_log = tmp_path / "sglang-dump.log"
+    with SGLangServerManager(**server_args, log_path=str(dump_log)) as server:
         first_output = _request_document_answer(server.url, model_path, messages)
+    _assert_storage_healthy(dump_log)
 
-    persisted_files = [path for path in Path(storage_path).rglob("*") if path.is_file()]
+    persisted_files = [
+        path
+        for path in Path(storage_path).rglob("*")
+        if path.is_file() and path.suffix != ".tmp" and path.stat().st_size > 0
+    ]
     assert (
         persisted_files
     ), "SGLang completed inference but UCM persisted no cache files"
 
     # Restarting SGLang clears its process-local radix/HBM cache. The second
     # request can therefore exercise the persistent UCM HiCache path.
-    with SGLangServerManager(**server_args) as server:
+    load_log = tmp_path / "sglang-load.log"
+    with SGLangServerManager(**server_args, log_path=str(load_log)) as server:
         restored_output = _request_document_answer(server.url, model_path, messages)
+    _assert_storage_healthy(load_log)
 
     assert match_any_answer(
         first_output, standard_answers

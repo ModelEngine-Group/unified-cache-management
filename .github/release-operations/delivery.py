@@ -30,6 +30,20 @@ DELIVERY_ATTEMPT = re.compile(
 )
 TERMINAL = {"delivered", "failed", "cancelled"}
 
+# The workflow on this tag predates tracking_mode. Keep its retry scoped to
+# the original run so both gate and finish can identify it from their inputs.
+LEGACY_RC_RETRY = {
+    "tag": "v0.11.0rc1",
+    "source_sha": "228525ed6282f2d94ea10a006fe124cdd6d509cd",
+    "run_id": 47963033367,
+}
+
+
+class MissingReleaseTracking(OperationError):
+    def __init__(self, message, *, milestone_missing=False):
+        super().__init__(message)
+        self.milestone_missing = milestone_missing
+
 
 def delivery_run(repository, tag, sha, run_id, attempt, version=None):
     if not FORMAL_TAG.fullmatch(tag or ""):
@@ -101,6 +115,11 @@ def delivery_body(body, run, status, *, error="", release_url="", completed_at=N
 
 
 class ReleaseDelivery:
+    def is_legacy_rc_retry(self, run):
+        return self.repository == "ModelEngine-Group/unified-cache-management" and all(
+            run[key] == value for key, value in LEGACY_RC_RETRY.items()
+        )
+
     def delivery_release(self, tag, version=None):
         version = version or tag[1:]
         milestones = [
@@ -108,11 +127,19 @@ class ReleaseDelivery:
             for milestone in self.api.pages("milestones?state=all")
             if milestone["title"] == version
         ]
+        if not milestones:
+            raise MissingReleaseTracking(
+                f"Expected one Milestone for {tag}; found 0", milestone_missing=True
+            )
         if len(milestones) != 1:
             raise OperationError(
                 f"Expected one Milestone for {tag}; found {len(milestones)}"
             )
         matches = self.checklists(milestones[0]["number"])
+        if not matches:
+            raise MissingReleaseTracking(
+                f"Expected one Release Checklist for {tag}; found []"
+            )
         if len(matches) != 1:
             raise OperationError(
                 f"Expected one Release Checklist for {tag}; found {[item['number'] for item in matches]}"
@@ -131,9 +158,19 @@ class ReleaseDelivery:
         except OperationError as error:
             print(f"Could not write delivery status for #{release}: {error}")
 
-    def delivery_gate(self, run):
+    def delivery_gate(self, run, *, allow_exceptions=False):
+        legacy_retry = not allow_exceptions and self.is_legacy_rc_retry(run)
         with self.snapshots():
-            release = self.delivery_release(run["tag"], run["version"])["number"]
+            try:
+                release = self.delivery_release(run["tag"], run["version"])["number"]
+            except MissingReleaseTracking as missing:
+                if allow_exceptions or (legacy_retry and missing.milestone_missing):
+                    return self.release_exception(run, missing), None
+                raise
+            if legacy_retry:
+                raise OperationError(
+                    f"The legacy RC retry requires no matching Milestone for {run['tag']}"
+                )
             self.report_delivery(release, run, "checking")
             try:
                 _, report = self.release_check(
@@ -151,6 +188,32 @@ class ReleaseDelivery:
                 self.report_delivery(release, run, "failed", error=str(error))
                 raise
             self.report_delivery(release, run, "publishing")
+            return "tracked", release
+
+    def release_exception(self, run, missing):
+        context = f"Tag: {run['tag']}\n\nCommit: {run['source_sha']}\n\n{missing}"
+        if missing.milestone_missing and "rc" in run["tag"]:
+            report_result("Untracked RC release", context)
+            return "untracked"
+        setup = "Configure Required reviewers for the release-exception environment"
+        try:
+            environment = self.api.rest("environments/release-exception")
+        except OperationError as error:
+            report_result("Release approval unavailable", f"{context}\n\n{setup}.")
+            raise OperationError(
+                f"{setup}; could not read the environment: {error}"
+            ) from error
+        if not any(
+            rule.get("type") == "required_reviewers" and rule.get("reviewers")
+            for rule in environment.get("protection_rules", [])
+        ):
+            report_result("Release approval unavailable", f"{context}\n\n{setup}.")
+            raise OperationError(setup)
+        report_result(
+            "Release exception requires approval",
+            f"{context}\n\nUse Review deployments to review release-exception.",
+        )
+        return "approval-required"
 
     def observe_delivery(self, event):
         source = event["workflow_run"]
@@ -171,7 +234,7 @@ class ReleaseDelivery:
             current["id"],
             current["run_attempt"],
         )
-        if not run:
+        if not run or self.is_legacy_rc_retry(run):
             return
         result = current.get("conclusion")
         completed = current["status"] == "completed"
@@ -249,12 +312,14 @@ class ReleaseDelivery:
             )
         return receipt
 
-    def delivery_finished(self, run, result):
+    def delivery_finished(self, run, result, *, tracking_mode=None, checklist=None):
         if result != "success":
             return
+        if tracking_mode is None:
+            tracking_mode = "untracked" if self.is_legacy_rc_retry(run) else "tracked"
+        if tracking_mode not in {"tracked", "untracked", "approval-required"}:
+            raise OperationError("Invalid release tracking decision")
         with self.snapshots():
-            source = self.delivery_release(run["tag"], run.get("version"))
-            state = self.inspect_release(source)
             self.delivery_receipt(run)
             encoded = quote(run["tag"], safe="")
             if self.api.rest("commits/" + encoded)["sha"] != run["source_sha"]:
@@ -266,6 +331,18 @@ class ReleaseDelivery:
                 raise OperationError(
                     "Published GitHub Release does not match the release Tag"
                 )
+
+            if tracking_mode != "tracked":
+                report_result(
+                    "Published release without tracking", published["html_url"]
+                )
+                return
+            source = self.delivery_release(run["tag"], run.get("version"))
+            if checklist is not None and source["number"] != checklist:
+                raise OperationError(
+                    "Release Checklist changed after the version check"
+                )
+            state = self.inspect_release(source)
 
             navigation = (
                 f"Release tracking: #{source['number']} · "
@@ -309,6 +386,7 @@ def main():
     parser.add_argument(
         "--config", type=Path, default=Path(__file__).with_name("config.json")
     )
+    parser.add_argument("--allow-exceptions", action="store_true")
     args = parser.parse_args()
     config = json.loads(args.config.read_text(encoding="utf-8-sig"))
     repository = os.environ["GITHUB_REPOSITORY"]
@@ -332,9 +410,29 @@ def main():
     if not run:
         raise OperationError("Expected a canonical Stable or RC Tag")
     if args.mode == "gate":
-        controller.delivery_gate(run)
+        tracking_mode, checklist = controller.delivery_gate(
+            run, allow_exceptions=args.allow_exceptions
+        )
+        if args.allow_exceptions:
+            with Path(os.environ["GITHUB_OUTPUT"]).open(
+                "a", encoding="utf-8"
+            ) as output:
+                output.write(f"tracking_mode={tracking_mode}\n")
+                if checklist is not None:
+                    output.write(f"checklist={checklist}\n")
     else:
-        controller.delivery_finished(run, os.environ.get("RELEASE_RESULT"))
+        tracking_mode = os.environ.get("RELEASE_TRACKING_MODE")
+        checklist = os.environ.get("RELEASE_CHECKLIST")
+        if tracking_mode == "tracked" and not re.fullmatch(
+            r"[1-9][0-9]*", checklist or ""
+        ):
+            raise OperationError("Missing checked Release Checklist")
+        controller.delivery_finished(
+            run,
+            os.environ.get("RELEASE_RESULT"),
+            tracking_mode=tracking_mode,
+            checklist=int(checklist) if checklist else None,
+        )
 
 
 if __name__ == "__main__":

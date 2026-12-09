@@ -45,7 +45,7 @@
 
 namespace UC::AsuStore {
 
-enum class TensorLayout { MLA, GQA, HMA };
+enum class TensorLayout { MLA, GQA, HMA, SGLANG_L1 };
 
 namespace {
 
@@ -77,6 +77,7 @@ TensorLayout ParseTensorLayout(const std::string& layout)
 {
     if (layout == "gqa") { return TensorLayout::GQA; }
     if (layout == "hma") { return TensorLayout::HMA; }
+    if (layout == "sglang_l1") { return TensorLayout::SGLANG_L1; }
     return TensorLayout::MLA;
 }
 
@@ -652,8 +653,9 @@ private:
         const auto shardsPerBlock = config.blockSize / config.shardSize;
         std::size_t alignedShardSize = 0;
         for (auto& tensorSize : config.tensorSizes) {
-            tensorSize = AlignUp(tensorSize, kv::kAlignmentBytes);
-            alignedShardSize += tensorSize;
+            const auto alignedSize = AlignUp(tensorSize, kv::kAlignmentBytes);
+            if (config.tensorLayout != "sglang_l1") { tensorSize = alignedSize; }
+            alignedShardSize += alignedSize;
         }
         config.shardSize = alignedShardSize;
         config.blockSize = alignedShardSize * shardsPerBlock;
@@ -751,7 +753,8 @@ private:
                 "asu_trans_provider_backend=fake does not support asu_config_path");
         }
         if (!config.tensorLayout.empty() && config.tensorLayout != "mla" &&
-            config.tensorLayout != "gqa" && config.tensorLayout != "hma") {
+            config.tensorLayout != "gqa" && config.tensorLayout != "hma" &&
+            config.tensorLayout != "sglang_l1") {
             return Status::InvalidParam("invalid tensor_layout({})", config.tensorLayout);
         }
         if (config.maxErrorCount == 0 ||
@@ -830,6 +833,17 @@ private:
         return offsets;
     }
 
+    std::vector<std::size_t> BuildSglangL1TensorOffsets(std::size_t shardIndex) const
+    {
+        std::vector<std::size_t> offsets(config_.tensorSizes.size());
+        auto offset = shardIndex * config_.shardSize;
+        for (std::size_t index = 0; index < config_.tensorSizes.size(); ++index) {
+            offsets[index] = offset;
+            offset += AlignUp(config_.tensorSizes[index], kv::kAlignmentBytes);
+        }
+        return offsets;
+    }
+
     std::vector<std::size_t> BuildGqaTensorOffsets(std::size_t shardIndex) const
     {
         std::vector<std::size_t> offsets(config_.tensorSizes.size());
@@ -876,6 +890,7 @@ private:
             case TensorLayout::MLA: return BuildMlaTensorOffsets(shardIndex);
             case TensorLayout::GQA: return BuildGqaTensorOffsets(shardIndex);
             case TensorLayout::HMA: return BuildHmaTensorOffsets(shardIndex);
+            case TensorLayout::SGLANG_L1: return BuildSglangL1TensorOffsets(shardIndex);
         }
         throw std::logic_error("unhandled ASU tensor layout");
     }
@@ -944,9 +959,13 @@ private:
                 return Status::InvalidParam("invalid tensor addr count({})", shard.addrs.size());
             }
             const auto tensorOffsets = BuildTensorOffsets(shard.index);
+            const auto key = MakeAsuKey(shard.owner);
             for (std::size_t tensorIndex = 0; tensorIndex < shard.addrs.size(); ++tensorIndex) {
+                // HLA uses null columns for cache types not owned by this group.
+                // Keep the original column offsets when omitting those entries.
+                if (shard.addrs[tensorIndex] == nullptr) { continue; }
                 kv::KVBuffer entry;
-                entry.key = MakeAsuKey(shard.owner);
+                entry.key = key;
                 entry.buffer.region.memoryType = kv::MemoryType::DEVICE;
                 entry.buffer.region.addr =
                     reinterpret_cast<std::uint64_t>(shard.addrs[tensorIndex]);
@@ -959,6 +978,9 @@ private:
                 entry.offset = static_cast<std::uint32_t>(tensorOffsets[tensorIndex]);
                 entries.emplace_back(std::move(entry));
             }
+        }
+        if (!task.empty() && entries.empty()) {
+            return Status::InvalidParam("ASU KV task has no non-null buffers");
         }
         return entries;
     }

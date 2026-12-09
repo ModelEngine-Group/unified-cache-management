@@ -1724,6 +1724,27 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             namespaced_backends.append(backend_path)
         config["storage_backends"] = namespaced_backends
 
+    def _store_gpu_buffers(
+        self, group_ids: tuple[int, ...]
+    ) -> tuple[list[int], list[int]]:
+        """Register backing allocations, including padding and aliased page views."""
+
+        regions: dict[int, int] = {}
+        for group_id in group_ids:
+            layout = self.group_layouts.get(group_id)
+            if layout is None:
+                continue
+            for cache in layout.kvcaches.values():
+                tensors = (cache,) if isinstance(cache, torch.Tensor) else cache
+                for tensor in tensors:
+                    # numel() omits page-stride gaps and view offsets. The storage
+                    # contains every physical byte addressed by these KV views.
+                    storage = tensor.untyped_storage()
+                    addr, size = int(storage.data_ptr()), int(storage.nbytes())
+                    if addr and size:
+                        regions[addr] = max(regions.get(addr, 0), size)
+        return list(regions), list(regions.values())
+
     def _create_store(
         self,
         label: str,
@@ -1748,6 +1769,10 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             if tensor_size_list is None:
                 raise RuntimeError(f"Worker FAWA {label} store needs tensor sizes.")
             config["device_id"] = self.device_id
+            group_ids = self.fa_group_ids if label == "FA" else self.window_group_ids
+            buffer_addrs, buffer_sizes = self._store_gpu_buffers(group_ids)
+            config["gpu_kv_buffer_addrs"] = buffer_addrs
+            config["gpu_kv_buffer_sizes"] = buffer_sizes
             if self.is_v41_layout:
                 # CacheStore prefers a scalar tensor_size over tensor_size_list.
                 # Packed V4.1 pages need their per-segment sizes preserved.

@@ -468,6 +468,24 @@ Official Docker Hub resolves as follows:
 An invalid or unauthorized supplied credential can still fail authentication or
 readback; `present` does not mean it has been accepted by the external service.
 
+### 4. Configure release exception approval
+
+An exact version Milestone and its Release Checklist trigger the normal release
+check. An RC with no exact version Milestone can proceed automatically. A Stable
+tag with no matching Milestone, or a Stable or RC tag with a matching Milestone
+but no Release Checklist, needs approval.
+
+In **Settings → Environments**, create `release-exception` and configure
+**Required reviewers** with the users or teams that can approve such a release.
+Tag deployment restrictions, if configured, must permit the applicable release
+tags. Without reviewers, the workflow stops and explains the missing setup.
+Reviewers open the Actions run, select **Review deployments**, select
+`release-exception`, and approve or reject the pending job.
+
+Exception releases still verify delivery against the original tag and commit.
+Only a release that passed the normal check updates the Checklist and closes the
+Milestone.
+
 ## Fork preview setup
 
 This section applies to every repository other than the canonical official
