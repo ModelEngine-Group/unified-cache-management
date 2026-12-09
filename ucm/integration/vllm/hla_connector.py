@@ -632,7 +632,9 @@ class KVCacheGroupManager:
             and self.state_groups
             and all(g.block_size % resolved_match_unit == 0 for g in cached_groups)
             and all(g.block_size == self.lcm_block_size for g in cached_groups)
-            and all(g.is_mamba_align for g in self.state_groups)
+            # PLE state is keyed like mamba-align; only raw_key/compressed
+            # roles stay out of fine-grained hits.
+            and all(g.is_mamba_align or g.is_ple for g in self.state_groups)
         )
 
         self.owner_stages: dict[int, list[int]] = (
@@ -675,7 +677,7 @@ class KVCacheGroupManager:
             f"full_attn_groups="
             f"{[(g.group_id, g.block_size) for g in self.full_attn_groups]}, "
             f"state_groups="
-            f"{[(g.group_id, g.block_size, g.is_mamba_align) for g in self.state_groups]}, "
+            f"{[(g.group_id, g.block_size, g.is_mamba_align, g.is_ple) for g in self.state_groups]}, "
             f"non_prefix_groups="
             f"{[(g.group_id, g.block_size) for g in self.non_prefix_groups]}, "
             f"prefix_match_unit={self.prefix_match_unit}, "
