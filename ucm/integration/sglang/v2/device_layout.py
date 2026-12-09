@@ -23,7 +23,7 @@ import torch.distributed as dist
 
 from ucm.logger import init_logger
 
-from .runtime import proxy
+from .runtime import BlockPayload
 
 logger = init_logger(__name__)
 
@@ -326,27 +326,17 @@ class PreparedPages:
         return pointers, sizes, offsets
 
     def payloads(self, layer=None, timings=None):
-        """Compatibility path for stores without the array submission binding."""
+        """Build per-page fragments for dump jobs."""
         arrays = self.payload_arrays(layer, timings)
         if arrays is None:
             return []
         pointers, sizes, offsets = arrays
         tolist_start = perf_counter() if timings is not None else 0.0
-        # Convert the whole matrix in NumPy, avoiding a Python ndarray view and
-        # a tolist call per page. The existing binding still needs one payload
-        # per page; resolve its class only once for the batch.
         pointer_rows = pointers.tolist()
         if timings is not None:
             pack_start = perf_counter()
             timings["tolist_ms"] += (pack_start - tolist_start) * 1e3
-        payload_type = proxy().BlockPayload
-        result = []
-        for row in pointer_rows:
-            payload = payload_type()
-            payload.pointers = row
-            payload.sizes = sizes
-            payload.offsets = offsets
-            result.append(payload)
+        result = [BlockPayload(row, sizes, offsets) for row in pointer_rows]
         if timings is not None:
             timings["pack_ms"] += (perf_counter() - pack_start) * 1e3
         return result

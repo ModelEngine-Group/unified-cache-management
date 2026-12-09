@@ -82,15 +82,14 @@ def load_linker(*, mamba=False):
         lambda *args, **kwargs: layout
     )
     modules["v2_offload_test.device_layout"].fingerprint = lambda _: "a" * 64
-    modules["ucm.integration.sglang.patch.request_hooks"] = types.SimpleNamespace(
-        install_request_hooks=lambda linker_type, **kwargs: None
+    modules["ucm.integration.sglang.patch.offload_commit"] = types.SimpleNamespace(
+        install_put_commit_hook=lambda linker_type: None
     )
     modules["v2_offload_test.runtime"].Runtime = lambda config, **kwargs: config[
         "runtime"
     ]
-    modules["v2_offload_test.runtime"].proxy = lambda: types.SimpleNamespace(
-        RequestContext=types.SimpleNamespace,
-        IoContext=lambda: types.SimpleNamespace(prerequisite_handle=0),
+    modules["v2_offload_test.runtime"].IoContext = (
+        lambda: types.SimpleNamespace(prerequisite_handle=0)
     )
     path = Path(__file__).resolve().parents[1] / "ucm/integration/sglang/v2/linker.py"
     spec = importlib.util.spec_from_file_location("v2_offload_test.linker", path)
@@ -109,42 +108,39 @@ class Store:
         self.batches = deque()
         self.commits = []
         self.put_tokens = {}
-        self.finished_requests = []
         self.active = set()
         self.rejected = set()
         self.prepare_error = False
         self.receipt_error = False
         self.auto_finish = False
 
-    def on_new_request(self, context):
+    def close(self):
         pass
 
-    def lookup(self, rid, keys):
+    def lookup(self, keys):
         return [True], False
 
-    def lookup_on_prefix(self, rid, keys):
+    def lookup_on_prefix(self, keys):
         return 0, False
 
-    def prepare_put(self, rid, keys):
+    def prepare_put(self, keys, batch_id=None):
         token = types.SimpleNamespace(
             keys=[types.SimpleNamespace(to_bytes=lambda: keys)]
         )
-        self.put_tokens[rid] = token
+        self.put_tokens[id(token)] = token
         return token
 
-    def complete_put(self, rid, token, success):
-        if self.put_tokens.pop(rid) is not token:
+    def complete_put(self, token, success):
+        if self.put_tokens.pop(id(token)) is not token:
             raise AssertionError("CompletePut must use the PreparePut token")
-        self.commits.append((rid, success))
-
-    def on_request_finished(self, rid):
-        self.finished_requests.append(rid)
+        self.commits.append((token, success))
 
     def submit_put(self, job_id, payloads, token, context):
         self._submit("put", job_id, None)
 
-    def submit_get(self, job_id, payloads, token, context):
+    def submit_get_arrays(self, job_id, payloads, token, context):
         self._submit("get", job_id, None)
+        return 0.0, 0.0
 
     def add_plans(self, *plans):
         with self.lock:
@@ -167,14 +163,14 @@ class Store:
         self.submissions.put((kind, job_id, plan))
 
     def finish(self, job_id, success=True):
-        self.completions.put(types.SimpleNamespace(job_id=job_id, success=success))
+        self.completions.put((job_id, success))
 
     def get_finished(self):
         results = []
         with self.lock:
             if self.auto_finish:
                 results = [
-                    types.SimpleNamespace(job_id=job_id, success=True)
+                    (job_id, True)
                     for job_id in self.active
                 ]
                 self.active.clear()
@@ -184,11 +180,11 @@ class Store:
                     result = self.completions.get_nowait()
                 except Empty:
                     break
-                self.active.remove(result.job_id)
+                self.active.remove(result[0])
                 results.append(result)
         return results
 
-    def complete_offload(self, plan):
+    def complete_offload(self, plan, success):
         if self.receipt_error:
             raise RuntimeError("receipt failed")
         self.receipts.put(plan)
@@ -283,13 +279,12 @@ class OffloadTest(unittest.TestCase):
 
     def test_load_metrics_count_bytes_and_publish_only_after_completion(self):
         metrics = dict(payload_ms=0.0, payload_cpu_ms=0.0,
-                       addr_ms=0.0, tolist_ms=0.0, pack_ms=0.0,
+                       addr_ms=0.0, blob_pack_ms=0.0, worker_submit_ms=0.0, native_timed_jobs=0,
                        io_queue_ms=0.0, submit_ms=0.0,
                        job_latency_sum_ms=0.0, publish_lag_ms=0.0,
                        bytes=0, segments=0, jobs=0)
-        payload = types.SimpleNamespace(sizes=[16, 32])
         pages = types.SimpleNamespace(
-            payloads=lambda layer, timings=None: [payload, payload]
+            payload_arrays=lambda layer, timings=None: ([[1, 2], [3, 4]], [16, 32], [0, 16])
         )
         self.linker.layer_done_counter.complete = Mock()
         with ThreadPoolExecutor(max_workers=1) as executor:
@@ -317,7 +312,7 @@ class OffloadTest(unittest.TestCase):
 
     def test_load_arrays_bypass_objects_and_wait_for_completion(self):
         metrics = dict(payload_ms=0.0, payload_cpu_ms=0.0,
-                       addr_ms=0.0, tolist_ms=0.0, pack_ms=0.0,
+                       addr_ms=0.0, blob_pack_ms=0.0, worker_submit_ms=0.0, native_timed_jobs=0,
                        io_queue_ms=0.0, submit_ms=0.0,
                        job_latency_sum_ms=0.0, publish_lag_ms=0.0,
                        bytes=0, segments=0, jobs=0)
@@ -326,8 +321,7 @@ class OffloadTest(unittest.TestCase):
             payload_arrays=Mock(return_value=arrays),
             payloads=Mock(side_effect=AssertionError("object path used")),
         )
-        self.store.supports_get_arrays = True
-        self.store.submit_get_arrays = Mock(side_effect=self.store.submit_get)
+        self.store.submit_get_arrays = Mock(side_effect=self.store.submit_get_arrays)
         token, context = object(), object()
         self.linker.layer_done_counter.complete = Mock()
         with ThreadPoolExecutor(max_workers=1) as executor:
@@ -354,11 +348,14 @@ class OffloadTest(unittest.TestCase):
             linker.layer_done_counter
         )
 
-    def test_cache_domain_is_shared_within_a_dp_replica(self):
+    def test_tp_ranks_share_the_same_domain_within_a_dp_replica(self):
         domains = []
+        workers = []
+        group = object()
 
-        def make_runtime(config, *, unique_id, **kwargs):
+        def make_runtime(config, *, unique_id, worker_index, worker_number, **kwargs):
             domains.append(unique_id)
+            workers.append((worker_index, worker_number))
             return config["runtime"]
 
         with (
@@ -371,13 +368,19 @@ class OffloadTest(unittest.TestCase):
                 ).hexdigest(),
             ),
             patch.object(self.module, "get_parallel") as get_parallel,
+            patch.object(self.module, "dist") as dist,
+            patch.object(self.module.UcmDirectLinker, "_require_single_host"),
         ):
+            self.params.tp_cache_group = group
+            dist.is_initialized.return_value = True
+            dist.get_world_size.return_value = 2
             for dp_rank, attn_dp_rank, tp_rank in (
                 (None, 0, 0),
                 (0, 0, 1),
                 (1, 0, 0),
                 (None, 1, 0),
             ):
+                dist.get_rank.return_value = tp_rank
                 get_parallel.return_value = types.SimpleNamespace(
                     dp_rank=dp_rank, attn_dp_rank=attn_dp_rank, tp_rank=tp_rank
                 )
@@ -388,6 +391,7 @@ class OffloadTest(unittest.TestCase):
 
         self.assertEqual(domains[0], domains[1])
         self.assertEqual(len(set(domains)), 3)
+        self.assertEqual(workers, [(0, 2), (1, 2), (0, 2), (0, 2)])
 
     def test_single_host_guard_checks_replica_groups(self):
         params = types.SimpleNamespace(
@@ -443,7 +447,7 @@ class OffloadTest(unittest.TestCase):
         for group_success in (True, False):
             job_id, node = self.put()
             self.store.completions.put(
-                types.SimpleNamespace(job_id=job_id, success=True)
+                (job_id, True)
             )
             self.assertTrue(node.result(timeout=2))
             self.assertTrue(self.linker.pop_completed_offload())
@@ -456,35 +460,73 @@ class OffloadTest(unittest.TestCase):
     def test_sharded_put_reset_aborts_without_group_verdict(self):
         self.linker._coordinated_puts = True
         job_id, node = self.put()
-        self.store.completions.put(types.SimpleNamespace(job_id=job_id, success=True))
+        self.store.completions.put((job_id, True))
         self.assertTrue(node.result(timeout=2))
         self.linker.reset()
         self.assertEqual([success for _, success in self.store.commits], [False])
 
-    def test_non_owner_lookup_registers_request_without_store_query(self):
-        self.linker._lookup_owner = False
-        transfers = (types.SimpleNamespace(keys=("page",), hit_policy="all_pages"),)
-        with patch.object(self.store, "lookup", side_effect=AssertionError("queried")):
-            self.assertEqual(self.linker.lookup("r", transfers), [1])
-        self.assertIn("r", self.linker._registered_requests)
-        self.assertEqual(self.linker._page_requests["page"], {"r"})
-        self.linker.finish_request("r")
-        self.assertIn("r", self.store.finished_requests)
+    def test_load_can_queue_and_cancel_without_request_registration(self):
+        transfers = (types.SimpleNamespace(keys=("page",)),)
+        self.assertTrue(self.linker.load("r", transfers))
+        self.assertTrue(self.linker.cancel_queued_load("r"))
+        self.assertFalse(self.linker.cancel_queued_load("r"))
+        self.assertEqual(self.linker.start_layer_wise_loading(), -1)
 
-    def test_dump_uses_each_lookup_request_and_holds_its_route_until_commit(self):
-        transfers = (types.SimpleNamespace(keys=("page",), hit_policy="all_pages"),)
-        for rid in ("a", "b"):
-            self.assertEqual(self.linker.lookup(rid, transfers), [1])
-        first, node = self.put()
-        second, _ = self.next_job("put")
-        self.linker.finish_request("a")
-        self.linker.finish_request("b")
-        self.assertEqual(self.store.finished_requests, [])
-        self.store.finish(first)
-        self.store.finish(second)
-        self.assertTrue(node.result(timeout=2))
-        self.assertCountEqual(self.store.commits, [("a", True), ("b", True)])
-        self.assertCountEqual(self.store.finished_requests, ["a", "b"])
+    def test_dump_writes_each_block_once_without_a_request(self):
+        pages = Mock(keys=("page", "page"), payloads=Mock(return_value=[object(), object()]))
+        key = b"x" * 16
+        section = Mock(prepare=Mock(return_value=pages), block_ids=Mock(return_value=(key, key)))
+        result = self.module._OffloadResult()
+        self.linker._submit_offloads([(section, ())], [Mock()], result)
+        job_id, _ = self.next_job("put")
+        self.store.finish(job_id)
+        self.assertTrue(result.result(timeout=2))
+        self.assertEqual(len(self.store.commits), 1)
+        token, success = self.store.commits[0]
+        self.assertTrue(success)
+        self.assertEqual([entry.to_bytes() for entry in token.keys], [key])
+
+    def test_dump_submits_separate_jobs_for_sections_with_different_geometry(self):
+        first_payload = types.SimpleNamespace(pointers=[10])
+        second_payload = types.SimpleNamespace(pointers=[20, 30])
+        sections = []
+        for name, key, payload in (
+            ("FA", b"x" * 16, first_payload),
+            ("MAMBA", b"y" * 16, second_payload),
+        ):
+            pages = Mock(keys=("page",), payloads=Mock(return_value=[payload]))
+            section = types.SimpleNamespace(
+                name=name, prepare=Mock(return_value=pages), block_ids=Mock(return_value=(key,))
+            )
+            sections.append((section, ()))
+        result = self.module._OffloadResult()
+        event = Mock()
+        with patch.object(self.store, "submit_put", wraps=self.store.submit_put) as dump:
+            self.linker._submit_offloads(sections, [event], result)
+            first_id, _ = self.next_job("put")
+            second_id, _ = self.next_job("put")
+            self.assertEqual([item.args[1] for item in dump.call_args_list],
+                             [[first_payload], [second_payload]])
+            self.store.finish(first_id)
+            self.store.finish(second_id)
+            self.assertTrue(result.result(timeout=2))
+        self.assertEqual(len(self.store.commits), 2)
+
+    def test_failed_layer_load_concludes_the_open_window_with_failure(self):
+        section = Mock(
+            prepare=Mock(return_value=Mock(keys=("page",))),
+            block_ids=Mock(return_value=(b"x" * 16,)),
+        )
+        event = Mock()
+        self.linker.layer_done_counter.fail = Mock()
+        with (
+            patch.object(self.store, "prepare_get", create=True, side_effect=lambda keys: keys),
+            patch.object(self.store, "complete_get", create=True) as finish,
+            patch.object(self.linker, "_load_layers", side_effect=RuntimeError("load failed")),
+            self.assertLogs(self.module.logger, level="ERROR"),
+        ):
+            self.assertFalse(self.linker._load_worker(0, {"r": [(section, ())]}, [event]))
+        finish.assert_called_once_with(b"x" * 16, False)
 
     def test_slow_foreign_plan_does_not_delay_or_fail_nodes(self):
         self.store.add_plans("other-node/other-branch")
@@ -505,7 +547,6 @@ class OffloadTest(unittest.TestCase):
             self.linker._io_executor.submit(lambda: None).result(timeout=2)
         self.assertTrue(first.result())
         self.assertTrue(second.result())
-        self.assertEqual(len(self.store.finished_requests), 2)
 
     def test_scheduler_tick_drains_without_node_put_and_bounds_batches(self):
         self.store.add_plans("first")
@@ -548,11 +589,11 @@ class OffloadTest(unittest.TestCase):
         release = Event()
         complete_put = self.store.complete_put
 
-        def slow_commit(rid, token, success):
+        def slow_commit(token, success):
             entered.set()
             if not release.wait(timeout=5):
                 raise TimeoutError("test did not release Put commit")
-            complete_put(rid, token, success)
+            complete_put(token, success)
 
         self.store.complete_put = slow_commit
         put_id, node = self.put()
@@ -562,7 +603,7 @@ class OffloadTest(unittest.TestCase):
             get_result = Future()
             self.linker._io_executor.submit(
                 self.linker._submit_job,
-                self.store.submit_get,
+                self.store.submit_get_arrays,
                 get_result,
                 [],
                 object(),
@@ -601,7 +642,7 @@ class OffloadTest(unittest.TestCase):
         get_result = Future()
         self.linker._io_executor.submit(
             self.linker._submit_job,
-            self.store.submit_get,
+            self.store.submit_get_arrays,
             get_result,
             [],
             object(),
@@ -652,19 +693,14 @@ class OffloadTest(unittest.TestCase):
         self.assertEqual(self.store.receipts.get(timeout=2), "pending")
         self.assertFalse(self.linker._closing)
 
-    def test_close_continues_after_entire_batch_is_rejected(self):
+    def test_close_stops_after_a_failed_offload_batch(self):
         self.store.add_plans("rejected")
         self.store.add_plans("next-batch")
         self.store.rejected.add("rejected")
         with self.assertLogs(self.module.logger, level="ERROR"):
-            with ThreadPoolExecutor(max_workers=1) as executor:
-                closing = executor.submit(self.linker.close)
-                job_id, plan = self.next_job("disk")
-                self.assertEqual(plan, "next-batch")
-                self.store.finish(job_id)
-                closing.result(timeout=2)
+            self.linker.close()
         self.assertEqual(self.store.receipts.get_nowait(), "rejected")
-        self.assertEqual(self.store.receipts.get_nowait(), "next-batch")
+        self.assertTrue(self.store.submissions.empty())
 
     def test_failed_receipt_prevents_successful_close(self):
         self.store.add_plans("unreleased")
@@ -677,7 +713,7 @@ class OffloadTest(unittest.TestCase):
         self.assertTrue(self.store.receipts.empty())
         # Explicitly model operator recovery of the failed receipt for cleanup.
         self.store.receipt_error = False
-        self.store.complete_offload("unreleased")
+        self.store.complete_offload("unreleased", False)
         self.linker._store_offload_error = None
 
     def _fa_section(self, pages):

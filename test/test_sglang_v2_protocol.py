@@ -1,159 +1,233 @@
-"""Tests for the thin Store v2 assembler interface, without native dependencies."""
+"""Exercise the SGLang adapter against the rebuilt Store V2 binding contract."""
 
-import importlib.util
+import importlib
 import logging
 import sys
 import tempfile
 import types
 import unittest
+from array import array
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import yaml
 
-path = Path(__file__).resolve().parents[1] / "ucm/integration/sglang/v2/runtime.py"
-spec = importlib.util.spec_from_file_location("sglang_v2_runtime_test", path)
-runtime = importlib.util.module_from_spec(spec)
+directory = Path(__file__).resolve().parents[1] / "ucm/integration/sglang/v2"
+package = types.ModuleType("sglang_v2_runtime_test")
+package.__path__ = [str(directory)]
+dist = Mock()
+torch = types.ModuleType("torch")
+torch.distributed = dist
 with patch.dict(
-    sys.modules, {"ucm.logger": types.SimpleNamespace(init_logger=logging.getLogger)}
+    sys.modules,
+    {
+        package.__name__: package,
+        "torch": torch,
+        "torch.distributed": dist,
+        "ucm.logger": types.SimpleNamespace(init_logger=logging.getLogger),
+    },
 ):
-    spec.loader.exec_module(runtime)
+    runtime = importlib.import_module(f"{package.__name__}.runtime")
+    rpc = importlib.import_module(f"{package.__name__}.scheduler_rpc")
 
 
 class RuntimeTest(unittest.TestCase):
     def setUp(self):
-        self.assembler = Mock()
-        self.native = types.SimpleNamespace(
-            StoreAssembler=Mock(return_value=self.assembler)
-        )
-        self.patch = patch.dict(sys.modules, {"ucm_proxy": self.native})
-        self.patch.start()
-        self.addCleanup(self.patch.stop)
-        self.config = {
-            "branches": [
-                {
-                    "pipe": [
-                        {
-                            "store": "test",
-                            "config": {
-                                "unique_id": "old",
-                                "block_size": 1,
-                                "device_id": 0,
-                            },
-                        },
-                        {"store": "test", "config": {"llm_role": "worker"}},
-                    ]
-                }
+        self.worker = Mock()
+        self.scheduler = Mock(prepare_load=Mock(return_value=None), finish_load=Mock(return_value=None))
+        self.assembler = Mock(
+            side_effect=[
+                Mock(get_worker=Mock(return_value=self.worker)),
+                Mock(get_scheduler=Mock(return_value=self.scheduler)),
             ]
-        }
+        )
+        native = types.SimpleNamespace(Assembler=self.assembler)
+        native_patch = patch.dict(sys.modules, {"ucm._libs.ucm_proxy": native})
+        native_patch.start()
+        self.addCleanup(native_patch.stop)
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.config_file = Path(directory.name) / "ucm.yaml"
-        self.config_file.write_text(
-            yaml.safe_dump({"ucm_connectors": [{"ucm_connector_config": self.config}]}),
-            encoding="utf-8",
-        )
-        self.runtime_args = {
-            "unique_id": "sglang-test",
-            "block_size": 8192,
-            "device_id": 3,
-            "worker_index": 1,
-            "worker_number": 2,
-        }
-        self.runtime = runtime.Runtime(
-            {"UCM_CONFIG_FILE": str(self.config_file)}, **self.runtime_args
-        )
 
-    def test_partitioned_dump_accepts_multiple_store_branches(self):
-        config = {"branches": [{"pipe": []}, {"pipe": []}]}
+    def open_runtime(self, config=None, **topology):
+        if config is None:
+            config = {"store_pipeline": "Cache|Posix", "posix_roots": ["/cache"]}
         self.config_file.write_text(
             yaml.safe_dump({"ucm_connectors": [{"ucm_connector_config": config}]}),
             encoding="utf-8",
         )
-        self.native.StoreAssembler.reset_mock()
-        runtime.Runtime(
+        return runtime.Runtime(
             {"UCM_CONFIG_FILE": str(self.config_file)},
-            dump_partitions=2,
-            **self.runtime_args,
+            unique_id="rank-domain",
+            block_size=6000,
+            device_id=3,
+            **topology,
         )
-        self.native.StoreAssembler.assert_called_once_with(config, self.runtime_args)
 
-    def test_one_assembler_provides_both_roles(self):
-        self.native.StoreAssembler.assert_called_once_with(
-            {
-                "branches": [
-                    {
-                        "pipe": [
-                            {"store": "test", "config": {"llm_role": "both"}},
-                            {"store": "test", "config": {"llm_role": "worker"}},
-                        ]
-                    }
-                ]
-            },
-            self.runtime_args,
+    def test_worker_creates_domain_before_scheduler_attaches(self):
+        self.open_runtime()
+        config = {
+            "store_pipeline": "Cache|Posix",
+            "posix_roots": ["/cache"],
+        }
+        facts = dict(
+            unique_id="rank-domain",
+            block_size=8192,
+            device_id=3,
+            worker_index=0,
+            worker_number=1,
         )
-        self.assertIs(self.runtime.scheduler, self.assembler.get_scheduler.return_value)
-        self.assertIs(self.runtime.worker, self.assembler.get_worker.return_value)
+        self.assertEqual(
+            self.assembler.call_args_list,
+            [
+                call(config, dict(facts, llm_role="worker")),
+                call(config, dict(facts, llm_role="scheduler")),
+            ],
+        )
 
-    def test_scheduler_calls_preserve_arguments_and_results(self):
-        context, keys, token = object(), b"x" * 16, object()
-        calls = {
-            "on_new_request": (context,),
-            "on_request_finished": ("r",),
-            "lookup": ("r", keys),
-            "lookup_on_prefix": ("r", keys),
-            "lookup_on_reverse": ("r", keys),
-            "touch": ("r", keys),
-            "prepare_get": ("r", keys),
-            "complete_get": ("r", token),
-            "prepare_put": ("r", keys),
-            "complete_put": ("r", token, False),
-            "prepare_offload": (),
-            "complete_offload": (context,),
-            "prepare_prefetch": ("r", b"x" * 16),
-            "complete_prefetch": ("r", True),
-        }
-        for name, args in calls.items():
-            with self.subTest(name=name):
-                target = getattr(self.runtime.scheduler, name)
-                self.assertIs(getattr(self.runtime, name)(*args), target.return_value)
-                target.assert_called_once_with(*args)
+    def test_rank_zero_is_the_only_native_scheduler(self):
+        group = object()
+        self.assembler.side_effect = [
+            Mock(get_worker=Mock(return_value=self.worker)),
+            Mock(get_scheduler=Mock(return_value=self.scheduler)),
+            Mock(get_worker=Mock(return_value=Mock())),
+        ]
+        endpoint = None
 
-    def test_worker_calls_do_not_poll_or_consume_extra_results(self):
-        payloads, token, context = [object()], object(), object()
-        calls = {
-            "submit_get": (1, payloads, token, context),
-            "submit_put": (2, payloads, token, context),
-            "submit_offload": (4, token),
-            "submit_prefetch": (3, token),
-            "wait": (1,),
-            "get_finished": (),
-        }
-        for name, args in calls.items():
-            with self.subTest(name=name):
-                target = getattr(self.runtime.worker, name)
-                self.assertIs(getattr(self.runtime, name)(*args), target.return_value)
-                target.assert_called_once_with(*args)
-        self.assertEqual(len(self.runtime.worker.mock_calls), len(calls))
+        def exchange(endpoints, local_endpoint, **kwargs):
+            nonlocal endpoint
+            if local_endpoint is not None:
+                endpoint = local_endpoint
+            endpoints[0] = endpoint
 
-    def test_native_prefetch_signal_and_error_are_not_rewritten(self):
-        self.runtime.scheduler.lookup_on_prefix.return_value = None
-        self.assertIsNone(self.runtime.lookup_on_prefix("r", b"x" * 16))
-        error = RuntimeError("native failure")
-        self.runtime.worker.wait.side_effect = error
-        with self.assertRaises(RuntimeError) as caught:
-            self.runtime.wait(1)
-        self.assertIs(caught.exception, error)
+        with patch.object(dist, "all_gather_object", side_effect=exchange):
+            leader = self.open_runtime(worker_number=2, group=group)
+            self.addCleanup(leader.close)
+            peer = self.open_runtime(worker_index=1, worker_number=2, group=group)
+            self.addCleanup(peer.close)
+        roles = [(args.args[1]["worker_index"], args.args[1]["llm_role"])
+                 for args in self.assembler.call_args_list]
+        self.assertEqual(roles, [(0, "worker"), (0, "scheduler"), (1, "worker")])
+        for args in self.assembler.call_args_list:
+            self.assertEqual(args.args[1]["unique_id"], "rank-domain")
+            self.assertEqual(args.args[1]["worker_number"], 2)
 
-    def test_array_submission_preserves_buffers_and_old_worker_detection(self):
-        self.runtime.worker = types.SimpleNamespace()
-        self.assertFalse(self.runtime.supports_get_arrays)
-        submit = Mock()
-        self.runtime.worker.submit_get_arrays = submit
-        self.assertTrue(self.runtime.supports_get_arrays)
-        pointers, sizes, offsets, token, context = (object() for _ in range(5))
-        self.runtime.submit_get_arrays(7, (pointers, sizes, offsets), token, context)
-        submit.assert_called_once_with(7, pointers, sizes, offsets, token, context)
+        keys = b"x" * 16
+        self.scheduler.lookup.return_value = (b"\x01", False)
+        self.assertEqual(peer.lookup(keys), (b"\x01", False))
+        self.assertEqual(peer.prepare_get(keys), keys)
+        peer.complete_get(keys, True)
+        self.scheduler.prepare_load.assert_called_once_with(keys)
+        self.scheduler.finish_load.assert_called_once_with(keys, True)
+
+        leader_token = leader.prepare_put(keys, batch_id=1)
+        peer_token = peer.prepare_put(keys, batch_id=1)
+        with self.assertRaisesRegex(RuntimeError, "another dump batch"):
+            peer.prepare_put(keys, batch_id=2)
+        self.scheduler.prepare_dump.assert_called_once_with(keys)
+        leader.complete_put(leader_token, True)
+        self.scheduler.finish_dump.assert_not_called()
+        peer.complete_put(peer_token, False)
+        self.scheduler.finish_dump.assert_called_once_with(keys, False)
+        self.scheduler.finish_dump.reset_mock()
+        leader_token = leader.prepare_put(keys, batch_id=2)
+        peer_token = peer.prepare_put(keys, batch_id=2)
+        peer.complete_put(peer_token, True)
+        self.scheduler.finish_dump.assert_not_called()
+        leader.complete_put(leader_token, True)
+        self.scheduler.finish_dump.assert_called_once_with(keys, True)
+        self.assertEqual(peer.prepare_offload(), ())
+        self.scheduler.prepare_offload.assert_not_called()
+
+    def test_failed_native_prepare_does_not_register_partial_dump(self):
+        owner = rpc.SchedulerOwner(self.scheduler)
+        first, second = b"x" * 16, b"y" * 16
+        owner.call("prepare_dump", first, 1)
+        self.scheduler.prepare_dump.side_effect = RuntimeError("out of space")
+        with self.assertRaisesRegex(RuntimeError, "out of space"):
+            owner.call("prepare_dump", first + second, 1)
+        owner.call("finish_dump", first, True, 1)
+        self.scheduler.finish_dump.assert_called_once_with(first, True)
+
+    def test_legacy_single_branch_config(self):
+        self.open_runtime({
+            "branches": [{
+                "pipe": [
+                    {"store": "cache", "config": {"cache_buffer_capacity_gb": 16,
+                                                  "llm_role": "both"}},
+                    {"store": "posix", "config": {"posix_roots": ["/cache"],
+                                                  "posix_io_direct": False}},
+                ],
+            }],
+        })
+        config, facts = self.assembler.call_args_list[0].args
+        self.assertEqual(config["store_pipeline"], "Cache|Posix")
+        self.assertEqual(config["cache_capacity_gb"], 16)
+        self.assertNotIn("llm_role", config)
+        self.assertEqual(facts["block_size"], 6000)
+
+    def test_multiple_legacy_branches_are_rejected(self):
+        with self.assertRaisesRegex(ValueError, "one store_pipeline"):
+            self.open_runtime({"branches": [{}, {}]})
+        self.assembler.assert_not_called()
+
+    def test_metadata_windows_use_block_ids_and_completion_status(self):
+        store = self.open_runtime()
+        keys = b"x" * 16
+        self.scheduler.lookup_on_prefix.return_value = (0, True)
+        self.assertEqual(store.lookup_on_prefix(keys), (0, True))
+        store.complete_get(store.prepare_get(keys), False)
+        store.complete_put(store.prepare_put(keys), True)
+        self.scheduler.prepare_prefetch.return_value = keys
+        store.complete_prefetch(store.prepare_prefetch(keys), True)
+        self.scheduler.prepare_offload.return_value = keys
+        self.assertEqual(store.prepare_offload(), (keys,))
+        store.complete_offload(keys, False)
+        self.assertEqual(
+            self.scheduler.mock_calls,
+            [
+                call.lookup_on_prefix(keys),
+                call.prepare_load(keys),
+                call.finish_load(keys, False),
+                call.prepare_dump(keys),
+                call.finish_dump(keys, True),
+                call.prepare_prefetch(keys),
+                call.finish_prefetch(keys, True),
+                call.prepare_offload(),
+                call.finish_offload(keys, False),
+            ],
+        )
+
+    def test_load_and_dump_pack_rows_and_forward_cuda_event(self):
+        store = self.open_runtime()
+        keys = b"x" * 16 + b"y" * 16
+        context = runtime.IoContext(123)
+
+        def blob(*words):
+            return array("Q", words).tobytes()
+
+        pointers = Mock()
+        pointers.__len__ = Mock(return_value=2)
+        pointers.tobytes.return_value = blob(11, 12, 21, 22)
+        store.submit_get_arrays(1, (pointers, [4, 8], [0, 4]), keys, context)
+        store.submit_put(
+            2,
+            [runtime.BlockPayload([11, 12], [4, 8], [0, 4]),
+             runtime.BlockPayload([21, 22], [8, 4], [0, 8])],
+            (keys, None),
+            context,
+        )
+        self.worker.load.assert_called_once_with(
+            1, keys, blob(11, 12, 21, 22), blob(4, 8, 4, 8), blob(0, 4, 0, 4),
+            prerequisite_handle=123,
+        )
+        self.worker.dump.assert_called_once_with(
+            2, keys, blob(11, 12, 21, 22), blob(4, 8, 8, 4), blob(0, 4, 0, 8),
+            prerequisite_handle=123,
+        )
+        self.worker.get_finished.return_value = [(1, False), (2, True)]
+        self.assertEqual(store.get_finished(), [(1, False), (2, True)])
+        self.worker.get_finished.assert_called_once_with()
 
 
 if __name__ == "__main__":
