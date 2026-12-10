@@ -102,8 +102,9 @@ jobs:
         run: |
           python -m venv "${RUNNER_TEMP}/toolkit-venv"
           . "${RUNNER_TEMP}/toolkit-venv/bin/activate"
-          python -m pip install --no-deps input/toolkit/*.whl
-          arguments=()
+          wheel="$(find input/toolkit -name '*.whl')"
+          python -m pip install "${wheel}[kv-cache-check]"
+          arguments=(--run-kv-cache-check)
           if [ "${VERIFY_NATIVE}" = true ]; then arguments+=(--build-native); fi
           python -I toolkit/tests/smoke_installed.py \
             --distribution "$(jq -r '.distribution' input/toolkit/toolkit-result.json)" \

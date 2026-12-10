@@ -1,7 +1,7 @@
 # UCM Toolkit
 
 Command-line utilities for environment checks, metrics, network monitoring,
-storage benchmarks and device transfer benchmarks.
+storage benchmarks, KV cache inspection and device transfer benchmarks.
 
 ```sh
 pip install ucm-toolkit
@@ -23,3 +23,12 @@ compatibility without starting a service or loading checkpoint weights.
 Use `--mode inspect` for structure checks or `--mode roundtrip` for storage IO.
 See the [sglang-model-check README](ucm_toolkit/tools/sglang_model_check/README.md)
 for usage and validation scope.
+
+
+`kv-cache-check` scans completed Posix KV blocks using a versioned layout JSON
+exported by the serving Connector. It runs with Toolkit and NumPy alone.
+
+```sh
+pip install 'ucm-toolkit[kv-cache-check]'
+ucm-toolkit run kv-cache-check --metadata "$KV_META_JSON" --jobs 4 "$KV_BACKEND"
+```

@@ -60,14 +60,14 @@ trailing_padding = record_size - payload_size
 
 ## 检查 Dump 文件
 
-检查端需要 NumPy。在安装了 NumPy 的 Python 环境里运行。选择与数据对应的模型、量化配置、worker 和 Store 的 JSON。
+在独立环境安装 Toolkit 的 `kv-cache-check` extra 即可运行。选择与数据对应的模型、量化配置、worker 和 Store 的 JSON。以下从仓库根目录安装本分支的 Toolkit。
 
 ```bash
-UCM_REPO=/path/to/unified-cache-management
+python -m pip install './toolkit[kv-cache-check]'
 KV_BACKEND=/cache/fawa_fa
 KV_META_JSON="$KV_BACKEND/.ucm_kv_metadata/kv-cache-FA-3f9c1a7e5b2d4c60.json"
 
-python "$UCM_REPO/ucm/integration/vllm/kv_cache_metadata.py" \
+ucm-toolkit run kv-cache-check \
   --metadata "$KV_META_JSON" \
   --jobs 4 \
   "$KV_BACKEND"
@@ -106,11 +106,11 @@ python "$UCM_REPO/ucm/integration/vllm/kv_cache_metadata.py" \
 - BF16、FP16、FP32、FP64 和五种 FP8 编码在读取分块边界处的 NaN/Inf 检查。
 - 未解码字节、文件大小错误及元数据范围校验。
 
-专项测试共 26 项通过，包含文件与多个目录混合输入、多层目录递归、临时文件过滤、目录符号链接、异常后继续扫描、空目录及目录访问错误。可在仓库根目录执行。
+Connector 测试用真实 CPU tensor 验证导出的布局。Toolkit 测试用合成文件覆盖分片扫描、异常后继续扫描、各类型的 NaN/Inf 检查和队列上限。
 
 ```bash
-python -m pytest --confcutdir=test/suites/Unit \
-  test/suites/Unit/test_kv_cache_metadata.py -q
+python -m pytest --noconftest -q \
+  test/suites/Unit/test_kv_cache_metadata.py toolkit/tests/test_kv_cache_check.py
 ```
 
 相关回归共 77 项通过，另有 44 个 subtests 通过。1 项依赖完整 vLLM 环境而跳过。既有 `test_fa_only_prefix_can_be_found_and_saved_without_a_window_store` 的三个子用例因 fixture 缺少 `dump_owner_size` 失败，已在基线 `d2a7efa550d72a0067f01b729f2faada3f74cffe` 复现，回归通过计数排除了该用例。
@@ -119,6 +119,7 @@ python -m pytest --confcutdir=test/suites/Unit \
 
 ## 源码入口
 
-- [元数据导出与离线检查](../../ucm/integration/vllm/kv_cache_metadata.py)
+- [元数据导出](../../ucm/integration/vllm/kv_cache_metadata.py)
+- [Toolkit 离线检查](../../toolkit/ucm_toolkit/tools/kv_cache_check/checker.py)
 - [FAWA 初始化接入](../../ucm/integration/vllm/hma_connector.py)
 - [专项测试](../../test/suites/Unit/test_kv_cache_metadata.py)
