@@ -199,6 +199,12 @@ class UcmPipelineStore(UcmKVStoreBaseV1):
     def check(self, task: Task) -> bool:
         return self.store_.Check(task.task_id)
 
+    def get_unhealthy_stores(self) -> List[str]:
+        return self.store_.GetUnhealthyStores()
+
+    def set_external_unhealthy_stores(self, store_ids: List[str]) -> None:
+        self.store_.SetExternalUnhealthyStores(store_ids)
+
 
 def _cache_ds3fs_pipeline_builder(
     config: Dict[str, object], pipeline: ucmpipelinestore.PipelineStore

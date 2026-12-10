@@ -24,6 +24,7 @@
 #ifndef UNIFIEDCACHE_PIPELINE_HEALTH_BREAKER_STORE_H
 #define UNIFIEDCACHE_PIPELINE_HEALTH_BREAKER_STORE_H
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <memory>
@@ -45,7 +46,10 @@ public:
     Status Setup(StoreV1* store, std::string storeId, const Detail::StoreHealthConfig& config);
     Status Start();
     void Stop();
-    bool Enabled() const { return !health_ || health_->Healthy(); }
+    bool Enabled() const
+    {
+        return IsLocallyHealthy() && !externallyUnhealthy_.load(std::memory_order_acquire);
+    }
     size_t FailureCount() const;
     size_t SampleCount() const;
 
@@ -56,6 +60,8 @@ public:
     Expected<ssize_t> LookupOnReverse(const Detail::BlockId* blocks, size_t num) override;
     void Prefetch(const Detail::BlockId* blocks, size_t num) override;
     Status CheckHealth() override;
+    bool IsLocallyHealthy() const override { return !health_ || health_->Healthy(); }
+    void SetExternallyUnhealthy(bool unhealthy) override;
     Expected<Detail::TaskHandle> Load(Detail::TaskDesc task) override;
     Expected<Detail::TaskHandle> LoadOnToken(
         Detail::TaskDesc task, const std::vector<Detail::TokenFilter>& filter) override;
@@ -73,6 +79,7 @@ private:
     std::string storeId_;
     Detail::StoreHealthConfig config_{};
     std::unique_ptr<Detail::HealthTracker> health_;
+    std::atomic<bool> externallyUnhealthy_{false};
     std::mutex stopMutex_;
     std::condition_variable stopCv_;
     bool stop_{false};

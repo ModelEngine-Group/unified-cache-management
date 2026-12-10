@@ -914,3 +914,59 @@ TEST_F(UCPosixStoreTest, AioTimedOutMultiShardDumpDoesNotCommitAfterLateOpen)
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
 }
+
+TEST_F(UCPosixStoreTest, LoadFallsBackToPrimaryWhenLocallyUnhealthyWhileDumpFailsFast)
+{
+    using namespace UC::PosixStore;
+    UC::Detail::StoreHealthConfig healthConfig;
+    healthConfig.passiveFailureThreshold = 2;
+    auto config = MakeAioConfig(Path(), 200, 2, 1);
+    config.Set("store_health", healthConfig);
+    PosixStore store;
+    ASSERT_EQ(store.Setup(config), UC::Status::OK());
+
+    auto dumpBuf = MakeAlignedBuffer(0x12345678);
+    auto loadBuf = MakeAlignedBuffer(0);
+    ASSERT_NE(dumpBuf.get(), nullptr);
+    ASSERT_NE(loadBuf.get(), nullptr);
+    auto block = UC::Test::Detail::TypesHelper::MakeBlockIdRandomly();
+
+    auto dumpHandle = store.Dump(MakeDumpDesc("SeedDump", block, dumpBuf.get()));
+    ASSERT_TRUE(dumpHandle.HasValue());
+    ASSERT_EQ(store.Wait(dumpHandle.Value()), UC::Status::OK());
+
+    const auto commitDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (std::chrono::steady_clock::now() < commitDeadline) {
+        auto founds = store.Lookup(&block, 1);
+        ASSERT_TRUE(founds.HasValue());
+        if (founds.Value()[0]) { break; }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    ASSERT_EQ(store.Lookup(&block, 1).Value(), std::vector<uint8_t>{true});
+
+    // Trip the sole backend via passive I/O timeouts.
+    {
+        StallingOpenHook hook{true};
+        for (size_t i = 0; i < healthConfig.passiveFailureThreshold; ++i) {
+            auto failedBlock = UC::Test::Detail::TypesHelper::MakeBlockIdRandomly();
+            auto h = store.Dump(MakeDumpDesc("TripDump", failedBlock, dumpBuf.get()));
+            ASSERT_TRUE(h.HasValue());
+            ASSERT_EQ(store.Wait(h.Value()), UC::Status::Timeout());
+        }
+    }
+    EXPECT_FALSE(store.IsLocallyHealthy());
+    EXPECT_EQ(store.CheckHealth(), UC::Status::StoreUnhealthy());
+
+    // Dump fails fast while unhealthy, but an already-dispatched Load still falls back once.
+    auto blockedBlock = UC::Test::Detail::TypesHelper::MakeBlockIdRandomly();
+    auto blockedDump = store.Dump(MakeDumpDesc("BlockedDump", blockedBlock, dumpBuf.get()));
+    ASSERT_TRUE(blockedDump.HasValue());
+    EXPECT_EQ(store.Wait(blockedDump.Value()), UC::Status::StoreUnhealthy());
+
+    auto loadHandle = store.Load(MakeDumpDesc("FallbackLoad", block, loadBuf.get()));
+    ASSERT_TRUE(loadHandle.HasValue());
+    ASSERT_EQ(store.Wait(loadHandle.Value()), UC::Status::OK());
+    EXPECT_EQ(*reinterpret_cast<size_t*>(loadBuf.get()), 0x12345678);
+    // Let released stalled open workers finish callbacks before store teardown.
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+}

@@ -137,6 +137,22 @@ public:
     virtual Status CheckHealth() { return Status::OK(); }
 
     /**
+     * @brief Check whether this store is healthy according to its own local health state.
+     *
+     * Must ignore externally applied unhealthy overrides so callers do not echo
+     * external state back as local failure.
+     */
+    virtual bool IsLocallyHealthy() const { return true; }
+
+    /**
+     * @brief Apply or clear an externally reported unhealthy override for this store.
+     *
+     * External overrides take effect alongside local health without mutating the
+     * store's local health tracker or probe state.
+     */
+    virtual void SetExternallyUnhealthy(bool unhealthy) { (void)unhealthy; }
+
+    /**
      * @brief Start an asynchronous load (storage → device) transfer.
      *
      * @param task Description of shards to be loaded.

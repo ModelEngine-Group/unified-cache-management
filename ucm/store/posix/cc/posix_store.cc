@@ -101,6 +101,14 @@ public:
         spaceMgr_.Prefetch(blocks, num);
     }
     Status CheckHealth() override { return spaceMgr_.GetBackendManager()->CheckHealth(); }
+    bool IsLocallyHealthy() const override
+    {
+        return spaceMgr_.GetBackendManager()->LocallyHealthy();
+    }
+    void SetExternallyUnhealthy(bool unhealthy) override
+    {
+        spaceMgr_.GetBackendManager()->SetExternallyUnhealthy(unhealthy);
+    }
     Expected<Detail::TaskHandle> Load(Detail::TaskDesc task) override
     {
         if (!transEnable_) { return Status::Error("transfer is not enable"); }

@@ -25,6 +25,8 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 #include <stdexcept>
+#include <unordered_set>
+#include <vector>
 #include "config_parser.h"
 #include "detail/store_health_config.h"
 #include "health_breaker_store.h"
@@ -77,9 +79,15 @@ class PipelineStore {
         const T* operator[](size_t r) const noexcept { return data + r * cols; }
     };
 
+    struct StoreLayer {
+        std::string id;
+        StoreV1* store{nullptr};
+    };
+
     std::list<StoreLoader> loaders_;
     std::list<std::shared_ptr<StoreV1>> stores_;
     std::list<std::shared_ptr<HealthBreakerStore>> healthBreakerStores_;
+    std::vector<StoreLayer> layers_;
     StoreV1* entry_{nullptr};
 
     StoreV1* StoreBack() const { return entry_; }
@@ -160,6 +168,7 @@ public:
     PipelineStore() = default;
     ~PipelineStore()
     {
+        layers_.clear();
         for (auto& healthBreakerStore : healthBreakerStores_) { healthBreakerStore->Stop(); }
         healthBreakerStores_.clear();
         while (!stores_.empty()) { stores_.pop_back(); }
@@ -185,16 +194,32 @@ public:
         loaders_.push_back(std::move(loader));
         stores_.push_back(std::move(store));
         entry_ = stores_.back().get();
+        const auto storeId =
+            "pipeline/" + std::to_string(stores_.size() - 1) + ":" + stores_.back()->Readme();
         // Posix tracks the health of each backend itself and fails fast when none is healthy,
         // so it does not need a store breaker.
         if (healthConfig.enabled && name != "Posix") {
-            const auto storeId =
-                "pipeline/" + std::to_string(stores_.size() - 1) + ":" + stores_.back()->Readme();
             auto healthBreakerStore = std::make_shared<HealthBreakerStore>();
             ThrowIfFailed(healthBreakerStore->Setup(stores_.back().get(), storeId, healthConfig));
             ThrowIfFailed(healthBreakerStore->Start());
             healthBreakerStores_.push_back(std::move(healthBreakerStore));
             entry_ = healthBreakerStores_.back().get();
+        }
+        layers_.push_back({storeId, entry_});
+    }
+    std::vector<std::string> GetUnhealthyStores() const
+    {
+        std::vector<std::string> unhealthy;
+        for (const auto& layer : layers_) {
+            if (!layer.store->IsLocallyHealthy()) { unhealthy.push_back(layer.id); }
+        }
+        return unhealthy;
+    }
+    void SetExternalUnhealthyStores(const std::vector<std::string>& storeIds)
+    {
+        std::unordered_set<std::string> unhealthy(storeIds.begin(), storeIds.end());
+        for (const auto& layer : layers_) {
+            layer.store->SetExternallyUnhealthy(unhealthy.count(layer.id) > 0);
         }
     }
     uintptr_t Self() const { return (uintptr_t)(void*)StoreBack(); }
@@ -309,4 +334,6 @@ PYBIND11_MODULE(ucmpipelinestore, m)
           py::arg("addrs").noconvert(), py::arg("prerequisite_handle") = 0);
     s.def("Check", &PipelineStore::Check);
     s.def("Wait", &PipelineStore::Wait);
+    s.def("GetUnhealthyStores", &PipelineStore::GetUnhealthyStores);
+    s.def("SetExternalUnhealthyStores", &PipelineStore::SetExternalUnhealthyStores);
 }

@@ -77,6 +77,7 @@ public:
     Expected<ssize_t> LookupOnReverse(const Detail::BlockId* blocks, size_t num);
     void Prefetch(const Detail::BlockId* blocks, size_t num);
     const SpaceLayout* GetLayout() const { return &layout_; }
+    BackendManager* GetBackendManager() { return &backendMgr_; }
     const BackendManager* GetBackendManager() const { return &backendMgr_; }
 
 private:

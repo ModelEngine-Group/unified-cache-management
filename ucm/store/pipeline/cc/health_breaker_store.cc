@@ -151,6 +151,16 @@ Status HealthBreakerStore::CheckHealth()
     return status;
 }
 
+void HealthBreakerStore::SetExternallyUnhealthy(bool unhealthy)
+{
+    const bool previous = externallyUnhealthy_.exchange(unhealthy, std::memory_order_acq_rel);
+    if (previous == unhealthy) { return; }
+    UC_WARN_UNLIMITED(
+        "[PipelineStore] External store health breaker({}) changed to {} (local_healthy={}).",
+        storeId_, unhealthy ? "UNHEALTHY" : "HEALTHY", IsLocallyHealthy());
+    RecordEffectiveHealth();
+}
+
 Expected<Detail::TaskHandle> HealthBreakerStore::Load(Detail::TaskDesc task)
 {
     if (!Enabled()) { return Status::StoreUnhealthy(storeId_); }

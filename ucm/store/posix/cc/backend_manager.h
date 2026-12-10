@@ -24,6 +24,7 @@
 #ifndef UNIFIEDCACHE_POSIX_STORE_CC_BACKEND_MANAGER_H
 #define UNIFIEDCACHE_POSIX_STORE_CC_BACKEND_MANAGER_H
 
+#include <atomic>
 #include <condition_variable>
 #include <deque>
 #include <functional>
@@ -50,7 +51,8 @@ public:
     // The block's primary backend, or StoreUnhealthy when that backend is unhealthy.
     Expected<BackendAttempt> PrimaryBackend(const Detail::BlockId& blockId) const;
     Expected<BackendAttempt> SelectNextBackend(const Detail::BlockId& blockId,
-                                               std::vector<std::string>& attempted) const;
+                                               std::vector<std::string>& attempted,
+                                               bool fallbackToPrimary = false) const;
     size_t BackendCount() const { return storageBackends_.size(); }
     const std::vector<std::string>& Backends() const { return storageBackends_; }
     size_t IoTimeoutMs() const { return ioTimeoutMs_; }
@@ -58,6 +60,8 @@ public:
     void RecordResult(const BackendAttempt& attempt, const Status& status) const;
     bool ShouldRetry(const BackendAttempt& attempt, const Status& status) const;
     Status CheckHealth() const;
+    bool LocallyHealthy() const;
+    void SetExternallyUnhealthy(bool unhealthy);
 
 private:
     void ProbeBackends(const Detail::StoreHealthConfig& config);
@@ -68,6 +72,7 @@ private:
     Detail::BlockId healthBlockId_{Detail::RandomBlockId()};
     std::vector<std::string> storageBackends_;
     mutable std::deque<Detail::HealthTracker> backendHealth_;
+    std::atomic<bool> externallyUnhealthy_{false};
     mutable GcExecutor gcExecutor_;
     std::mutex stopMutex_;
     std::condition_variable stopCv_;

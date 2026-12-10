@@ -233,3 +233,20 @@ class UcmKVStoreBaseV1(ABC):
             ``True`` if the task has finished, ``False`` if still in-flight.
         """
         pass
+
+    def get_unhealthy_stores(self) -> List[str]:
+        """Return identifiers of sub-stores that are locally unhealthy.
+
+        External overrides applied via ``set_external_unhealthy_stores`` must
+        not be reported here.
+        """
+        return []
+
+    def set_external_unhealthy_stores(self, store_ids: List[str]) -> None:
+        """Replace externally reported unhealthy sub-store identifiers.
+
+        Args:
+            store_ids: Sub-store identifiers currently unhealthy on any worker
+                rank. Pass an empty list to clear all external overrides.
+        """
+        pass

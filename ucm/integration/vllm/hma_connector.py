@@ -1830,6 +1830,14 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         )
         return UcmConnectorFactoryV1.create_connector(name, config, module_path)
 
+    def _health_sync_stores(self) -> dict[str, UcmKVStoreBaseV1]:
+        stores: dict[str, UcmKVStoreBaseV1] = {}
+        if self.fa_store is not None:
+            stores["fa"] = self.fa_store
+        if self.wa_store is not None:
+            stores["wa"] = self.wa_store
+        return stores
+
     @staticmethod
     def _summarize_store_config(config: dict[str, object]) -> dict[str, object]:
         """Return a log-friendly store config without dumping large size lists."""

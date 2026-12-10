@@ -105,6 +105,7 @@ class HLAWorkerMetadata(UCMWorkerMetadata):
         self.load_failed_reqs.update(other.load_failed_reqs)
         self.missing_reqs.update(other.missing_reqs)
         self.missing_blocks.update(other.missing_blocks)
+        self.unhealthy_stores.update(other.unhealthy_stores)
         # Stage keys are disjoint, so the MLA union already spans stages.
         if self.is_mla:
             self.dump_succeeded_blocks.update(other.dump_succeeded_blocks)
@@ -2477,6 +2478,13 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             None,
             block_size_override=sum(block_sizes) // len(block_sizes),
         )
+
+    def _health_sync_stores(self) -> dict[str, UcmKVStoreBaseV1]:
+        # All HLA PP stages share one store with disjoint key namespaces.
+        store = getattr(self, "store", None)
+        if store is None:
+            return {}
+        return {"default": store}
 
     def get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int

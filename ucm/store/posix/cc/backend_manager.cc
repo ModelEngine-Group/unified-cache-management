@@ -249,6 +249,7 @@ Status BackendManager::Setup(const Config& config, const SpaceLayout* layout)
 Expected<std::string> BackendManager::GetBackendForBlock(
     const Detail::BlockId& blockId, const std::vector<std::string>& excluded) const
 {
+    if (externallyUnhealthy_.load(std::memory_order_acquire)) { return Status::StoreUnhealthy(); }
     const auto count = storageBackends_.size();
     if (count == 0) { return Status::StoreUnhealthy(); }
     const auto primaryBackendIndex = Detail::BlockIdHasher{}(blockId) % count;
@@ -267,6 +268,7 @@ Expected<std::string> BackendManager::GetBackendForBlock(
 Expected<BackendManager::BackendAttempt> BackendManager::PrimaryBackend(
     const Detail::BlockId& blockId) const
 {
+    if (externallyUnhealthy_.load(std::memory_order_acquire)) { return Status::StoreUnhealthy(); }
     const auto index = Detail::BlockIdHasher{}(blockId) % storageBackends_.size();
     if (backendHealth_[index].Healthy()) {
         return BackendAttempt{index, backendHealth_[index].Generation()};
@@ -276,23 +278,48 @@ Expected<BackendManager::BackendAttempt> BackendManager::PrimaryBackend(
 }
 
 Expected<BackendManager::BackendAttempt> BackendManager::SelectNextBackend(
-    const Detail::BlockId& blockId, std::vector<std::string>& attempted) const
+    const Detail::BlockId& blockId, std::vector<std::string>& attempted,
+    bool fallbackToPrimary) const
 {
     auto backend = GetBackendForBlock(blockId, attempted);
-    if (!backend) { return backend.Error(); }
-    const size_t index =
-        std::find(storageBackends_.begin(), storageBackends_.end(), backend.Value()) -
-        storageBackends_.begin();
-    attempted.push_back(std::move(backend.Value()));
+    if (backend) {
+        const size_t index =
+            std::find(storageBackends_.begin(), storageBackends_.end(), backend.Value()) -
+            storageBackends_.begin();
+        attempted.push_back(std::move(backend.Value()));
+        return BackendAttempt{index, backendHealth_[index].Generation()};
+    }
+    // Load tasks already dispatched by the scheduler make one best-effort attempt on
+    // the primary backend even when all backends are marked unhealthy.
+    if (!fallbackToPrimary || !attempted.empty() || storageBackends_.empty()) {
+        return backend.Error();
+    }
+    const size_t index = Detail::BlockIdHasher{}(blockId) % storageBackends_.size();
+    attempted.push_back(storageBackends_[index]);
     return BackendAttempt{index, backendHealth_[index].Generation()};
+}
+
+bool BackendManager::LocallyHealthy() const
+{
+    for (const auto& health : backendHealth_) {
+        if (health.Healthy()) { return true; }
+    }
+    return false;
+}
+
+void BackendManager::SetExternallyUnhealthy(bool unhealthy)
+{
+    const bool previous = externallyUnhealthy_.exchange(unhealthy, std::memory_order_acq_rel);
+    if (previous == unhealthy) { return; }
+    UC_WARN_UNLIMITED("[PosixBackend] External store health changed to {} (local_healthy={}).",
+                      unhealthy ? "UNHEALTHY" : "HEALTHY", LocallyHealthy());
+    UpdateStoreHealthMetric();
 }
 
 Status BackendManager::CheckHealth() const
 {
-    for (const auto& health : backendHealth_) {
-        if (health.Healthy()) { return Status::OK(); }
-    }
-    return Status::StoreUnhealthy();
+    if (externallyUnhealthy_.load(std::memory_order_acquire)) { return Status::StoreUnhealthy(); }
+    return LocallyHealthy() ? Status::OK() : Status::StoreUnhealthy();
 }
 
 void BackendManager::ProbeBackends(const Detail::StoreHealthConfig& config)
