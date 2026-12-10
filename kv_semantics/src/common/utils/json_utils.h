@@ -64,7 +64,6 @@ Status TryGetField(const JsonObject& obj, const std::string& key, bool& out);
 Status TryGetField(const JsonObject& obj, const std::string& key, std::uint32_t& out);
 Status TryGetField(const JsonObject& obj, const std::string& key, std::uint64_t& out);
 Status TryGetField(const JsonObject& obj, const std::string& key, std::string& out);
-Status TryGetField(const JsonObject& obj, const std::string& key,
-                   std::vector<std::uint32_t>& out);
+Status TryGetField(const JsonObject& obj, const std::string& key, std::vector<std::uint32_t>& out);
 
 }  // namespace kv

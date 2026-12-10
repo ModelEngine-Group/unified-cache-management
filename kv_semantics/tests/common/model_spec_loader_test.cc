@@ -21,12 +21,12 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  * SOFTWARE.
  * */
+#include "model_spec_loader.h"
 #include <cstdio>
 #include <fstream>
 #include <gtest/gtest.h>
 #include <string>
 #include "json_utils.h"
-#include "model_spec_loader.h"
 
 namespace kv {
 namespace {
@@ -57,7 +57,8 @@ TEST(ModelSpecLoaderTest, ResolvesArchGeometryAndOrthogonalEngineCapabilities)
     cfg.name = "DEMO-DSA";
     ModelGeometrySpec spec;
     EngineCapabilitySpec engineSpec;
-    ASSERT_TRUE(ResolveModelSpec(InferenceEngine::VLLM_ASCEND, cfg, spec, engineSpec, specFile.path).ok());
+    ASSERT_TRUE(
+        ResolveModelSpec(InferenceEngine::VLLM_ASCEND, cfg, spec, engineSpec, specFile.path).ok());
     EXPECT_EQ(spec.arch, "dsa");
     EXPECT_EQ(spec.numHiddenLayers, 6U);
     ASSERT_TRUE(std::holds_alternative<DsaGeometrySpec>(spec.geometry));
@@ -65,7 +66,8 @@ TEST(ModelSpecLoaderTest, ResolvesArchGeometryAndOrthogonalEngineCapabilities)
     EXPECT_TRUE(engineSpec.supportsLayerwise);
     EXPECT_EQ(engineSpec.indexerLayerIndices, (std::vector<std::uint32_t>{0U, 2U, 5U}));
 
-    ASSERT_TRUE(ResolveModelSpec(InferenceEngine::SGLANG, cfg, spec, engineSpec, specFile.path).ok());
+    ASSERT_TRUE(
+        ResolveModelSpec(InferenceEngine::SGLANG, cfg, spec, engineSpec, specFile.path).ok());
     EXPECT_TRUE(engineSpec.supportsDirectLinker);
     EXPECT_FALSE(engineSpec.supportsLayerwise);
 
@@ -76,18 +78,24 @@ TEST(ModelSpecLoaderTest, ResolvesArchGeometryAndOrthogonalEngineCapabilities)
     KvModelConfig dsv4Cfg;
     dsv4Cfg.name = "demo-dsv4";
     dsv4Cfg.vllm.useLayerwise = true;
-    EXPECT_EQ(ResolveModelSpec(InferenceEngine::VLLM_ASCEND, dsv4Cfg, spec, engineSpec, specFile.path).code,
-              StatusCode::UNSUPPORTED);
+    EXPECT_EQ(
+        ResolveModelSpec(InferenceEngine::VLLM_ASCEND, dsv4Cfg, spec, engineSpec, specFile.path)
+            .code,
+        StatusCode::UNSUPPORTED);
     dsv4Cfg.vllm.useLayerwise = false;
-    ASSERT_TRUE(ResolveModelSpec(InferenceEngine::VLLM_ASCEND, dsv4Cfg, spec, engineSpec, specFile.path).ok());
+    ASSERT_TRUE(
+        ResolveModelSpec(InferenceEngine::VLLM_ASCEND, dsv4Cfg, spec, engineSpec, specFile.path)
+            .ok());
     ASSERT_TRUE(std::holds_alternative<Dsv4GeometrySpec>(spec.geometry));
     const auto& dsv4Geom = std::get<Dsv4GeometrySpec>(spec.geometry);
     ASSERT_TRUE(dsv4Geom.candidateSourceLayerId.has_value());
     EXPECT_EQ(*dsv4Geom.candidateSourceLayerId, 3U);
-    EXPECT_EQ(ResolveModelSpec(InferenceEngine::SGLANG, dsv4Cfg, spec, engineSpec, specFile.path).code,
-              StatusCode::UNSUPPORTED);
-    EXPECT_EQ(ResolveModelSpec(InferenceEngine::GENERIC, dsv4Cfg, spec, engineSpec, specFile.path).code,
-              StatusCode::INVALID_ARGUMENT);
+    EXPECT_EQ(
+        ResolveModelSpec(InferenceEngine::SGLANG, dsv4Cfg, spec, engineSpec, specFile.path).code,
+        StatusCode::UNSUPPORTED);
+    EXPECT_EQ(
+        ResolveModelSpec(InferenceEngine::GENERIC, dsv4Cfg, spec, engineSpec, specFile.path).code,
+        StatusCode::INVALID_ARGUMENT);
 }
 
 TEST(ModelSpecLoaderTest, RejectsInvalidSchemaAndLayerInvariants)
@@ -165,9 +173,11 @@ TEST(ModelSpecLoaderTest, ResolvesPackagedDefaultModelConfigs)
 TEST(JsonUtilsTest, ParsesValuesExtractsFieldsAndRejectsMalformedJson)
 {
     JsonValue root;
-    ASSERT_TRUE(ParseJson(R"({"name":"glm\t5","flag":true,"u32":42,"u64":5000000000,"arr":[1,2],"nil":null})",
-                          root)
-                    .ok());
+    ASSERT_TRUE(
+        ParseJson(
+            R"({"name":"glm\t5","flag":true,"u32":42,"u64":5000000000,"arr":[1,2],"nil":null})",
+            root)
+            .ok());
     ASSERT_EQ(root.type, JsonValue::Type::OBJECT);
     std::string name;
     bool flag = false;

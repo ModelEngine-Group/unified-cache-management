@@ -70,8 +70,7 @@ struct Dsv4GeometrySpec {
     std::optional<std::uint32_t> candidateSourceLayerId;
 };
 
-using ArchGeometrySpec =
-    std::variant<DsaGeometrySpec, HybridKdaDsaGeometrySpec, Dsv4GeometrySpec>;
+using ArchGeometrySpec = std::variant<DsaGeometrySpec, HybridKdaDsaGeometrySpec, Dsv4GeometrySpec>;
 
 // Pure declarative model architecture, geometry, and supported engines (Layer 1).
 struct ModelGeometrySpec {

@@ -22,7 +22,6 @@
  * SOFTWARE.
  * */
 #include "model_spec_loader.h"
-
 #include <algorithm>
 #include <cctype>
 #include <dlfcn.h>
@@ -36,9 +35,8 @@ namespace {
 
 std::string ToLower(std::string value)
 {
-    std::transform(value.begin(), value.end(), value.begin(), [](unsigned char ch) {
-        return static_cast<char>(std::tolower(ch));
-    });
+    std::transform(value.begin(), value.end(), value.begin(),
+                   [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
     return value;
 }
 
@@ -60,9 +58,9 @@ Status ParseEngineCapability(const std::string& modelName, const std::string& en
                              EngineCapabilitySpec& outSpec)
 {
     if (node.type != JsonValue::Type::OBJECT) {
-        return Status::Error(StatusCode::INVALID_ARGUMENT,
-                             "engine entry '" + engineName + "' for model '" + modelName +
-                                 "' must be an object");
+        return Status::Error(
+            StatusCode::INVALID_ARGUMENT,
+            "engine entry '" + engineName + "' for model '" + modelName + "' must be an object");
     }
     static const std::unordered_set<std::string> kEngineKeys = {
         "supports_layerwise", "supports_direct_linker", "indexer_layer_indices"};
@@ -108,8 +106,9 @@ Status ParseDsaGeometry(const std::string& rawName, const JsonObject& obj,
                         ArchGeometrySpec& outGeometry)
 {
     static const std::unordered_set<std::string> kAllowedKeys = {
-        "arch",          "num_hidden_layers", "num_nextn_predict_layers", "engines",
-        "kv_lora_rank",  "qk_rope_head_dim",  "index_head_dim"};
+        "arch",          "num_hidden_layers", "num_nextn_predict_layers",
+        "engines",       "kv_lora_rank",      "qk_rope_head_dim",
+        "index_head_dim"};
     auto status = ValidateAllowedKeys(obj, "dsa model '" + rawName + "'", kAllowedKeys);
     if (!status.ok()) { return status; }
 
@@ -123,20 +122,19 @@ Status ParseDsaGeometry(const std::string& rawName, const JsonObject& obj,
 Status ParseHybridKdaDsaGeometry(const std::string& rawName, std::uint32_t numHiddenLayers,
                                  const JsonObject& obj, ArchGeometrySpec& outGeometry)
 {
-    static const std::unordered_set<std::string> kAllowedKeys = {
-        "arch",
-        "num_hidden_layers",
-        "num_nextn_predict_layers",
-        "engines",
-        "kv_lora_rank",
-        "qk_rope_head_dim",
-        "index_head_dim",
-        "index_kpool",
-        "linear_num_heads",
-        "linear_head_dim",
-        "linear_conv_kernel_dim",
-        "full_attn_layer_ids",
-        "linear_layer_ids"};
+    static const std::unordered_set<std::string> kAllowedKeys = {"arch",
+                                                                 "num_hidden_layers",
+                                                                 "num_nextn_predict_layers",
+                                                                 "engines",
+                                                                 "kv_lora_rank",
+                                                                 "qk_rope_head_dim",
+                                                                 "index_head_dim",
+                                                                 "index_kpool",
+                                                                 "linear_num_heads",
+                                                                 "linear_head_dim",
+                                                                 "linear_conv_kernel_dim",
+                                                                 "full_attn_layer_ids",
+                                                                 "linear_layer_ids"};
     auto status = ValidateAllowedKeys(obj, "hybrid_kda_dsa model '" + rawName + "'", kAllowedKeys);
     if (!status.ok()) { return status; }
 
@@ -194,16 +192,15 @@ Status ParseHybridKdaDsaGeometry(const std::string& rawName, std::uint32_t numHi
 Status ParseDsv4Geometry(const std::string& rawName, std::uint32_t numHiddenLayers,
                          const JsonObject& obj, ArchGeometrySpec& outGeometry)
 {
-    static const std::unordered_set<std::string> kAllowedKeys = {
-        "arch",
-        "num_hidden_layers",
-        "num_nextn_predict_layers",
-        "engines",
-        "head_dim",
-        "index_head_dim",
-        "compress_ratios",
-        "kv_source_layer_ids",
-        "candidate_source_layer_id"};
+    static const std::unordered_set<std::string> kAllowedKeys = {"arch",
+                                                                 "num_hidden_layers",
+                                                                 "num_nextn_predict_layers",
+                                                                 "engines",
+                                                                 "head_dim",
+                                                                 "index_head_dim",
+                                                                 "compress_ratios",
+                                                                 "kv_source_layer_ids",
+                                                                 "candidate_source_layer_id"};
     auto status = ValidateAllowedKeys(obj, "dsv4 model '" + rawName + "'", kAllowedKeys);
     if (!status.ok()) { return status; }
 
@@ -248,9 +245,9 @@ Status ParseDsv4Geometry(const std::string& rawName, std::uint32_t numHiddenLaye
         status = TryGetField(obj, "candidate_source_layer_id", candidateLayer);
         if (!status.ok()) { return status; }
         if (candidateLayer >= numHiddenLayers) {
-            return Status::Error(StatusCode::INVALID_ARGUMENT,
-                                 "candidate_source_layer_id out of range for model '" + rawName +
-                                     "'");
+            return Status::Error(
+                StatusCode::INVALID_ARGUMENT,
+                "candidate_source_layer_id out of range for model '" + rawName + "'");
         }
         if (kvSourceSet.find(candidateLayer) == kvSourceSet.end()) {
             return Status::Error(StatusCode::INVALID_ARGUMENT,
@@ -289,8 +286,8 @@ Status ParseModelEntry(const std::string& rawName, const JsonValue& node,
         return Status::Error(StatusCode::INVALID_ARGUMENT,
                              "model '" + rawName + "' requires num_hidden_layers > 0");
     }
-    status = TryGetField(node.objectValue, "num_nextn_predict_layers",
-                         outSpec.numNextnPredictLayers);
+    status =
+        TryGetField(node.objectValue, "num_nextn_predict_layers", outSpec.numNextnPredictLayers);
     if (!status.ok()) { return status; }
 
     if (outSpec.arch == "dsa") {
@@ -299,12 +296,12 @@ Status ParseModelEntry(const std::string& rawName, const JsonValue& node,
         status = ParseHybridKdaDsaGeometry(rawName, outSpec.numHiddenLayers, node.objectValue,
                                            outSpec.geometry);
     } else if (outSpec.arch == "dsv4") {
-        status = ParseDsv4Geometry(rawName, outSpec.numHiddenLayers, node.objectValue,
-                                   outSpec.geometry);
+        status =
+            ParseDsv4Geometry(rawName, outSpec.numHiddenLayers, node.objectValue, outSpec.geometry);
     } else {
-        return Status::Error(StatusCode::INVALID_ARGUMENT,
-                             "unsupported model arch '" + outSpec.arch + "' for model '" +
-                                 rawName + "'");
+        return Status::Error(
+            StatusCode::INVALID_ARGUMENT,
+            "unsupported model arch '" + outSpec.arch + "' for model '" + rawName + "'");
     }
     if (!status.ok()) { return status; }
 
@@ -321,9 +318,9 @@ Status ParseModelEntry(const std::string& rawName, const JsonValue& node,
         if (!status.ok()) { return status; }
         const std::string normalizedKey = ToLower(engineKey);
         if (!outSpec.engines.emplace(normalizedKey, std::move(engineSpec)).second) {
-            return Status::Error(StatusCode::INVALID_ARGUMENT,
-                                 "duplicate engine key '" + engineKey + "' for model '" + rawName +
-                                     "'");
+            return Status::Error(
+                StatusCode::INVALID_ARGUMENT,
+                "duplicate engine key '" + engineKey + "' for model '" + rawName + "'");
         }
     }
     return Status::OK();
@@ -355,15 +352,14 @@ Status ValidateEngineCapabilities(InferenceEngine engine, const KvModelConfig& m
     }
     if (engine == InferenceEngine::SGLANG) {
         if (!modelConfig.sglang.useDirectLinker) {
-            return Status::Error(
-                StatusCode::UNSUPPORTED,
-                "sglang model offset mapping currently requires "
-                "model.sglang.use_direct_linker=true");
+            return Status::Error(StatusCode::UNSUPPORTED,
+                                 "sglang model offset mapping currently requires "
+                                 "model.sglang.use_direct_linker=true");
         }
         if (!engineSpec.supportsDirectLinker) {
-            return Status::Error(StatusCode::UNSUPPORTED,
-                                 "model '" + modelConfig.name +
-                                     "' does not support sglang direct_linker");
+            return Status::Error(
+                StatusCode::UNSUPPORTED,
+                "model '" + modelConfig.name + "' does not support sglang direct_linker");
         }
         return Status::OK();
     }
@@ -405,8 +401,9 @@ Status ResolveDefaultModelConfigsPath(std::string& outPath)
         }
     }
 
-    return Status::Error(StatusCode::NOT_FOUND,
-                         "packaged config/model-configs.json not found relative to the hosting binary");
+    return Status::Error(
+        StatusCode::NOT_FOUND,
+        "packaged config/model-configs.json not found relative to the hosting binary");
 }
 
 Status LoadModelSpecsFromFile(const std::string& filePath, ModelSpecRegistry& registry)
@@ -458,16 +455,16 @@ Status ResolveModelSpec(InferenceEngine engine, const KvModelConfig& modelConfig
     const std::string normalizedName = ToLower(modelConfig.name);
     const auto specIt = registry.find(normalizedName);
     if (specIt == registry.end()) {
-        return Status::Error(StatusCode::UNSUPPORTED,
-                             "model '" + modelConfig.name +
-                                 "' is not in the whitelisted config/model-configs.json");
+        return Status::Error(
+            StatusCode::UNSUPPORTED,
+            "model '" + modelConfig.name + "' is not in the whitelisted config/model-configs.json");
     }
 
     const auto engineIt = specIt->second.engines.find(engineKey);
     if (engineIt == specIt->second.engines.end()) {
-        return Status::Error(StatusCode::UNSUPPORTED,
-                             "engine '" + engineKey + "' is not supported for model '" +
-                                 modelConfig.name + "'");
+        return Status::Error(
+            StatusCode::UNSUPPORTED,
+            "engine '" + engineKey + "' is not supported for model '" + modelConfig.name + "'");
     }
 
     status = ValidateEngineCapabilities(engine, modelConfig, engineIt->second);

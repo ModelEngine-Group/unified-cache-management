@@ -22,7 +22,6 @@
  * SOFTWARE.
  * */
 #include "json_utils.h"
-
 #include <cctype>
 #include <charconv>
 #include <fstream>
@@ -45,9 +44,7 @@ public:
         auto status = ParseValue(out, 0);
         if (!status.ok()) { return status; }
         SkipWhitespace();
-        if (pos_ != input_.size()) {
-            return Error("unexpected trailing characters in JSON");
-        }
+        if (pos_ != input_.size()) { return Error("unexpected trailing characters in JSON"); }
         return Status::OK();
     }
 
@@ -77,9 +74,7 @@ private:
 
     Status ParseValue(JsonValue& out, std::size_t depth)
     {
-        if (depth > kMaxJsonNestingDepth) {
-            return Error("JSON nesting depth exceeds limit");
-        }
+        if (depth > kMaxJsonNestingDepth) { return Error("JSON nesting depth exceeds limit"); }
         SkipWhitespace();
         if (pos_ >= input_.size()) { return Error("unexpected end of input"); }
         const char ch = input_[pos_];
@@ -110,9 +105,7 @@ private:
             out.type = JsonValue::Type::NULL_VALUE;
             return Status::OK();
         }
-        if (std::isdigit(static_cast<unsigned char>(ch)) != 0) {
-            return ParseUint(out);
-        }
+        if (std::isdigit(static_cast<unsigned char>(ch)) != 0) { return ParseUint(out); }
         return Error(std::string("unexpected token starting with '") + ch + "'");
     }
 
@@ -166,9 +159,7 @@ private:
         const auto* beginPtr = input_.data() + start;
         const auto* endPtr = input_.data() + pos_;
         const auto [rest, err] = std::from_chars(beginPtr, endPtr, parsed);
-        if (err != std::errc{} || rest != endPtr) {
-            return Error("integer out of range");
-        }
+        if (err != std::errc{} || rest != endPtr) { return Error("integer out of range"); }
         out = JsonValue{};
         out.type = JsonValue::Type::UINT;
         out.uintValue = parsed;
@@ -270,8 +261,7 @@ Status TryGetField(const JsonObject& obj, const std::string& key, bool& out)
     const auto it = obj.find(key);
     if (it == obj.end()) { return Status::OK(); }
     if (it->second.type != JsonValue::Type::BOOL) {
-        return Status::Error(StatusCode::INVALID_ARGUMENT,
-                             "field '" + key + "' must be a boolean");
+        return Status::Error(StatusCode::INVALID_ARGUMENT, "field '" + key + "' must be a boolean");
     }
     out = it->second.boolValue;
     return Status::OK();
@@ -283,8 +273,7 @@ Status TryGetField(const JsonObject& obj, const std::string& key, std::uint32_t&
     if (it == obj.end()) { return Status::OK(); }
     if (it->second.type != JsonValue::Type::UINT ||
         it->second.uintValue > std::numeric_limits<std::uint32_t>::max()) {
-        return Status::Error(StatusCode::INVALID_ARGUMENT,
-                             "field '" + key + "' must be a uint32");
+        return Status::Error(StatusCode::INVALID_ARGUMENT, "field '" + key + "' must be a uint32");
     }
     out = static_cast<std::uint32_t>(it->second.uintValue);
     return Status::OK();
@@ -295,15 +284,13 @@ Status TryGetField(const JsonObject& obj, const std::string& key, std::uint64_t&
     const auto it = obj.find(key);
     if (it == obj.end()) { return Status::OK(); }
     if (it->second.type != JsonValue::Type::UINT) {
-        return Status::Error(StatusCode::INVALID_ARGUMENT,
-                             "field '" + key + "' must be a uint64");
+        return Status::Error(StatusCode::INVALID_ARGUMENT, "field '" + key + "' must be a uint64");
     }
     out = it->second.uintValue;
     return Status::OK();
 }
 
-Status TryGetField(const JsonObject& obj, const std::string& key,
-                   std::vector<std::uint32_t>& out)
+Status TryGetField(const JsonObject& obj, const std::string& key, std::vector<std::uint32_t>& out)
 {
     const auto it = obj.find(key);
     if (it == obj.end()) { return Status::OK(); }
