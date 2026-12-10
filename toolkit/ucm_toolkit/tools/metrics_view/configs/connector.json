@@ -1020,6 +1020,523 @@
       "value": "value",
       "aggregate": "sum",
       "unit": "ops"
+    },
+    {
+      "name": "EC Hit Ratio: EC Total Hit Rate",
+      "type": "promql",
+      "expr": "((\n  sum by (model_name) (rate({__name__=~\"ucm:ec_(hbm|ucm)_hit_items_total\", model_name=\"$model_name\", job=~\"$job\", engine=~\"$engine\", worker_rank=~\"$worker_rank\"}[$__rate_interval]))\n) or (\n  0 * (sum by (model_name) (rate({__name__=~\"ucm:ec_(hbm_hit|ucm_hit|miss)_items_total\", model_name=\"$model_name\", job=~\"$job\", engine=~\"$engine\", worker_rank=~\"$worker_rank\"}[$__rate_interval])) > 0)\n)) / (sum by (model_name) (rate({__name__=~\"ucm:ec_(hbm_hit|ucm_hit|miss)_items_total\", model_name=\"$model_name\", job=~\"$job\", engine=~\"$engine\", worker_rank=~\"$worker_rank\"}[$__rate_interval])) > 0)",
+      "value": "value",
+      "aggregate": "sum",
+      "group_by": [
+        "model_name"
+      ],
+      "unit": "percentunit"
+    },
+    {
+      "name": "EC Hit Ratio: EC HBM Hit Rate",
+      "type": "promql",
+      "expr": "((\n  sum by (model_name) (rate(ucm:ec_hbm_hit_items_total{model_name=\"$model_name\", job=~\"$job\", engine=~\"$engine\", worker_rank=~\"$worker_rank\"}[$__rate_interval]))\n) or (\n  0 * (sum by (model_name) (rate({__name__=~\"ucm:ec_(hbm_hit|ucm_hit|miss)_items_total\", model_name=\"$model_name\", job=~\"$job\", engine=~\"$engine\", worker_rank=~\"$worker_rank\"}[$__rate_interval])) > 0)\n)) / (sum by (model_name) (rate({__name__=~\"ucm:ec_(hbm_hit|ucm_hit|miss)_items_total\", model_name=\"$model_name\", job=~\"$job\", engine=~\"$engine\", worker_rank=~\"$worker_rank\"}[$__rate_interval])) > 0)",
+      "value": "value",
+      "aggregate": "sum",
+      "group_by": [
+        "model_name"
+      ],
+      "unit": "percentunit"
+    },
+    {
+      "name": "EC Hit Ratio: UCM External Hit Rate",
+      "type": "promql",
+      "expr": "((\n  sum by (model_name) (rate(ucm:ec_ucm_hit_items_total{model_name=\"$model_name\", job=~\"$job\", engine=~\"$engine\", worker_rank=~\"$worker_rank\"}[$__rate_interval]))\n) or (\n  0 * (sum by (model_name) (rate({__name__=~\"ucm:ec_(ucm_hit|miss)_items_total\", model_name=\"$model_name\", job=~\"$job\", engine=~\"$engine\", worker_rank=~\"$worker_rank\"}[$__rate_interval])) > 0)\n)) / (sum by (model_name) (rate({__name__=~\"ucm:ec_(ucm_hit|miss)_items_total\", model_name=\"$model_name\", job=~\"$job\", engine=~\"$engine\", worker_rank=~\"$worker_rank\"}[$__rate_interval])) > 0)",
+      "value": "value",
+      "aggregate": "sum",
+      "group_by": [
+        "model_name"
+      ],
+      "unit": "percentunit"
+    },
+    {
+      "name": "EC Item Evaluation Breakdown: Total Evaluated",
+      "type": "promql",
+      "expr": "sum by (model_name) (rate(ucm:ec_lookup_items_total{model_name=\"$model_name\", job=~\"$job\", engine=~\"$engine\", worker_rank=~\"$worker_rank\"}[$__rate_interval]))",
+      "value": "value",
+      "aggregate": "sum",
+      "group_by": [
+        "model_name"
+      ],
+      "unit": "ops"
+    },
+    {
+      "name": "EC Item Evaluation Breakdown: KV Prefix Hit",
+      "type": "promql",
+      "expr": "sum by (model_name) (rate(ucm:ec_kv_prefix_hit_items_total{model_name=\"$model_name\", job=~\"$job\", engine=~\"$engine\", worker_rank=~\"$worker_rank\"}[$__rate_interval]))",
+      "value": "value",
+      "aggregate": "sum",
+      "group_by": [
+        "model_name"
+      ],
+      "unit": "ops"
+    },
+    {
+      "name": "EC Item Evaluation Breakdown: HBM Hit",
+      "type": "promql",
+      "expr": "sum by (model_name) (rate(ucm:ec_hbm_hit_items_total{model_name=\"$model_name\", job=~\"$job\", engine=~\"$engine\", worker_rank=~\"$worker_rank\"}[$__rate_interval]))",
+      "value": "value",
+      "aggregate": "sum",
+      "group_by": [
+        "model_name"
+      ],
+      "unit": "ops"
+    },
+    {
+      "name": "EC Item Evaluation Breakdown: UCM Hit",
+      "type": "promql",
+      "expr": "sum by (model_name) (rate(ucm:ec_ucm_hit_items_total{model_name=\"$model_name\", job=~\"$job\", engine=~\"$engine\", worker_rank=~\"$worker_rank\"}[$__rate_interval]))",
+      "value": "value",
+      "aggregate": "sum",
+      "group_by": [
+        "model_name"
+      ],
+      "unit": "ops"
+    },
+    {
+      "name": "EC Item Evaluation Breakdown: Miss (Compute)",
+      "type": "promql",
+      "expr": "sum by (model_name) (rate(ucm:ec_miss_items_total{model_name=\"$model_name\", job=~\"$job\", engine=~\"$engine\", worker_rank=~\"$worker_rank\"}[$__rate_interval]))",
+      "value": "value",
+      "aggregate": "sum",
+      "group_by": [
+        "model_name"
+      ],
+      "unit": "ops"
+    },
+    {
+      "name": "EC Item Evaluation Breakdown: Registered Unique Items",
+      "type": "promql",
+      "expr": "sum by (model_name) (rate(ucm:ec_item_bytes_count{model_name=\"$model_name\", job=~\"$job\", engine=~\"$engine\", worker_rank=~\"$worker_rank\"}[$__rate_interval]))",
+      "value": "value",
+      "aggregate": "sum",
+      "group_by": [
+        "model_name"
+      ],
+      "unit": "ops"
+    },
+    {
+      "name": "EC Load / Save Bandwidth: EC Load",
+      "type": "promql",
+      "expr": "sum by (model_name) (rate(ucm:ec_load_bytes_total{model_name=\"$model_name\", job=~\"$job\", engine=~\"$engine\", worker_rank=~\"$worker_rank\"}[$__rate_interval])) / 1e9",
+      "value": "value",
+      "aggregate": "sum",
+      "group_by": [
+        "model_name"
+      ],
+      "unit": "gbytes"
+    },
+    {
+      "name": "EC Load / Save Bandwidth: EC Save",
+      "type": "promql",
+      "expr": "sum by (model_name) (rate(ucm:ec_save_bytes_total{model_name=\"$model_name\", job=~\"$job\", engine=~\"$engine\", worker_rank=~\"$worker_rank\"}[$__rate_interval])) / 1e9",
+      "value": "value",
+      "aggregate": "sum",
+      "group_by": [
+        "model_name"
+      ],
+      "unit": "gbytes"
+    },
+    {
+      "name": "EC Load / Save Item, Chunk & Dedup Rate: Load Items",
+      "type": "promql",
+      "expr": "sum by (model_name) (rate(ucm:ec_load_items_total{model_name=\"$model_name\", job=~\"$job\", engine=~\"$engine\", worker_rank=~\"$worker_rank\"}[$__rate_interval]))",
+      "value": "value",
+      "aggregate": "sum",
+      "group_by": [
+        "model_name"
+      ],
+      "unit": "ops"
+    },
+    {
+      "name": "EC Load / Save Item, Chunk & Dedup Rate: Load Chunks",
+      "type": "promql",
+      "expr": "sum by (model_name) (rate(ucm:ec_load_chunks_total{model_name=\"$model_name\", job=~\"$job\", engine=~\"$engine\", worker_rank=~\"$worker_rank\"}[$__rate_interval]))",
+      "value": "value",
+      "aggregate": "sum",
+      "group_by": [
+        "model_name"
+      ],
+      "unit": "ops"
+    },
+    {
+      "name": "EC Load / Save Item, Chunk & Dedup Rate: Save Items",
+      "type": "promql",
+      "expr": "sum by (model_name) (rate(ucm:ec_save_items_total{model_name=\"$model_name\", job=~\"$job\", engine=~\"$engine\", worker_rank=~\"$worker_rank\"}[$__rate_interval]))",
+      "value": "value",
+      "aggregate": "sum",
+      "group_by": [
+        "model_name"
+      ],
+      "unit": "ops"
+    },
+    {
+      "name": "EC Load / Save Item, Chunk & Dedup Rate: Save Chunks",
+      "type": "promql",
+      "expr": "sum by (model_name) (rate(ucm:ec_save_chunks_total{model_name=\"$model_name\", job=~\"$job\", engine=~\"$engine\", worker_rank=~\"$worker_rank\"}[$__rate_interval]))",
+      "value": "value",
+      "aggregate": "sum",
+      "group_by": [
+        "model_name"
+      ],
+      "unit": "ops"
+    },
+    {
+      "name": "EC Load / Save Item, Chunk & Dedup Rate: Save Dedup Skipped",
+      "type": "promql",
+      "expr": "sum by (model_name) (rate(ucm:ec_save_dedup_skipped_total{model_name=\"$model_name\", job=~\"$job\", engine=~\"$engine\", worker_rank=~\"$worker_rank\"}[$__rate_interval]))",
+      "value": "value",
+      "aggregate": "sum",
+      "group_by": [
+        "model_name"
+      ],
+      "unit": "ops"
+    },
+    {
+      "name": "EC Item Size & Chunks (P50 / P95 / P99): Bytes P50",
+      "type": "promql",
+      "expr": "histogram_quantile(0.5, sum by (le, model_name) (rate(ucm:ec_item_bytes_bucket{model_name=\"$model_name\", job=~\"$job\", engine=~\"$engine\", worker_rank=~\"$worker_rank\"}[$__rate_interval])))",
+      "value": "value",
+      "aggregate": "sum",
+      "group_by": [
+        "model_name"
+      ],
+      "unit": "bytes"
+    },
+    {
+      "name": "EC Item Size & Chunks (P50 / P95 / P99): Bytes P95",
+      "type": "promql",
+      "expr": "histogram_quantile(0.95, sum by (le, model_name) (rate(ucm:ec_item_bytes_bucket{model_name=\"$model_name\", job=~\"$job\", engine=~\"$engine\", worker_rank=~\"$worker_rank\"}[$__rate_interval])))",
+      "value": "value",
+      "aggregate": "sum",
+      "group_by": [
+        "model_name"
+      ],
+      "unit": "bytes"
+    },
+    {
+      "name": "EC Item Size & Chunks (P50 / P95 / P99): Bytes P99",
+      "type": "promql",
+      "expr": "histogram_quantile(0.99, sum by (le, model_name) (rate(ucm:ec_item_bytes_bucket{model_name=\"$model_name\", job=~\"$job\", engine=~\"$engine\", worker_rank=~\"$worker_rank\"}[$__rate_interval])))",
+      "value": "value",
+      "aggregate": "sum",
+      "group_by": [
+        "model_name"
+      ],
+      "unit": "bytes"
+    },
+    {
+      "name": "EC Item Size & Chunks (P50 / P95 / P99): Chunks P50",
+      "type": "promql",
+      "expr": "histogram_quantile(0.5, sum by (le, model_name) (rate(ucm:ec_item_chunks_bucket{model_name=\"$model_name\", job=~\"$job\", engine=~\"$engine\", worker_rank=~\"$worker_rank\"}[$__rate_interval])))",
+      "value": "value",
+      "aggregate": "sum",
+      "group_by": [
+        "model_name"
+      ],
+      "unit": "bytes"
+    },
+    {
+      "name": "EC Item Size & Chunks (P50 / P95 / P99): Chunks P95",
+      "type": "promql",
+      "expr": "histogram_quantile(0.95, sum by (le, model_name) (rate(ucm:ec_item_chunks_bucket{model_name=\"$model_name\", job=~\"$job\", engine=~\"$engine\", worker_rank=~\"$worker_rank\"}[$__rate_interval])))",
+      "value": "value",
+      "aggregate": "sum",
+      "group_by": [
+        "model_name"
+      ],
+      "unit": "bytes"
+    },
+    {
+      "name": "EC In-Flight Saves",
+      "type": "promql",
+      "expr": "max by (model_name) (ucm:ec_inflight_saves{model_name=\"$model_name\", job=~\"$job\", engine=~\"$engine\", worker_rank=~\"$worker_rank\"})",
+      "value": "value",
+      "aggregate": "sum",
+      "group_by": [
+        "model_name"
+      ],
+      "unit": "short"
+    },
+    {
+      "name": "EC Lookup Duration: Avg",
+      "type": "promql",
+      "expr": "sum by (model_name) (rate(ucm:ec_lookup_duration_ms_sum{model_name=\"$model_name\", job=~\"$job\", engine=~\"$engine\", worker_rank=~\"$worker_rank\"}[$__rate_interval]))\n/\n(sum by (model_name) (rate(ucm:ec_lookup_duration_ms_count{model_name=\"$model_name\", job=~\"$job\", engine=~\"$engine\", worker_rank=~\"$worker_rank\"}[$__rate_interval])) > 0)",
+      "value": "value",
+      "aggregate": "sum",
+      "group_by": [
+        "model_name"
+      ],
+      "unit": "ms"
+    },
+    {
+      "name": "EC Lookup Duration: P50",
+      "type": "promql",
+      "expr": "histogram_quantile(0.5, sum by (le, model_name) (rate(ucm:ec_lookup_duration_ms_bucket{model_name=\"$model_name\", job=~\"$job\", engine=~\"$engine\", worker_rank=~\"$worker_rank\"}[$__rate_interval])))",
+      "value": "value",
+      "aggregate": "sum",
+      "group_by": [
+        "model_name"
+      ],
+      "unit": "ms"
+    },
+    {
+      "name": "EC Lookup Duration: P90",
+      "type": "promql",
+      "expr": "histogram_quantile(0.9, sum by (le, model_name) (rate(ucm:ec_lookup_duration_ms_bucket{model_name=\"$model_name\", job=~\"$job\", engine=~\"$engine\", worker_rank=~\"$worker_rank\"}[$__rate_interval])))",
+      "value": "value",
+      "aggregate": "sum",
+      "group_by": [
+        "model_name"
+      ],
+      "unit": "ms"
+    },
+    {
+      "name": "EC Lookup Duration: P99",
+      "type": "promql",
+      "expr": "histogram_quantile(0.99, sum by (le, model_name) (rate(ucm:ec_lookup_duration_ms_bucket{model_name=\"$model_name\", job=~\"$job\", engine=~\"$engine\", worker_rank=~\"$worker_rank\"}[$__rate_interval])))",
+      "value": "value",
+      "aggregate": "sum",
+      "group_by": [
+        "model_name"
+      ],
+      "unit": "ms"
+    },
+    {
+      "name": "EC Load & Save Duration: Load Avg",
+      "type": "promql",
+      "expr": "sum by (model_name) (rate(ucm:ec_load_duration_ms_sum{model_name=\"$model_name\", job=~\"$job\", engine=~\"$engine\", worker_rank=~\"$worker_rank\"}[$__rate_interval]))\n/\n(sum by (model_name) (rate(ucm:ec_load_duration_ms_count{model_name=\"$model_name\", job=~\"$job\", engine=~\"$engine\", worker_rank=~\"$worker_rank\"}[$__rate_interval])) > 0)",
+      "value": "value",
+      "aggregate": "sum",
+      "group_by": [
+        "model_name"
+      ],
+      "unit": "ms"
+    },
+    {
+      "name": "EC Load & Save Duration: Load P50",
+      "type": "promql",
+      "expr": "histogram_quantile(0.5, sum by (le, model_name) (rate(ucm:ec_load_duration_ms_bucket{model_name=\"$model_name\", job=~\"$job\", engine=~\"$engine\", worker_rank=~\"$worker_rank\"}[$__rate_interval])))",
+      "value": "value",
+      "aggregate": "sum",
+      "group_by": [
+        "model_name"
+      ],
+      "unit": "ms"
+    },
+    {
+      "name": "EC Load & Save Duration: Load P95",
+      "type": "promql",
+      "expr": "histogram_quantile(0.95, sum by (le, model_name) (rate(ucm:ec_load_duration_ms_bucket{model_name=\"$model_name\", job=~\"$job\", engine=~\"$engine\", worker_rank=~\"$worker_rank\"}[$__rate_interval])))",
+      "value": "value",
+      "aggregate": "sum",
+      "group_by": [
+        "model_name"
+      ],
+      "unit": "ms"
+    },
+    {
+      "name": "EC Load & Save Duration: Load P99",
+      "type": "promql",
+      "expr": "histogram_quantile(0.99, sum by (le, model_name) (rate(ucm:ec_load_duration_ms_bucket{model_name=\"$model_name\", job=~\"$job\", engine=~\"$engine\", worker_rank=~\"$worker_rank\"}[$__rate_interval])))",
+      "value": "value",
+      "aggregate": "sum",
+      "group_by": [
+        "model_name"
+      ],
+      "unit": "ms"
+    },
+    {
+      "name": "EC Load & Save Duration: Save Avg",
+      "type": "promql",
+      "expr": "sum by (model_name) (rate(ucm:ec_save_duration_ms_sum{model_name=\"$model_name\", job=~\"$job\", engine=~\"$engine\", worker_rank=~\"$worker_rank\"}[$__rate_interval]))\n/\n(sum by (model_name) (rate(ucm:ec_save_duration_ms_count{model_name=\"$model_name\", job=~\"$job\", engine=~\"$engine\", worker_rank=~\"$worker_rank\"}[$__rate_interval])) > 0)",
+      "value": "value",
+      "aggregate": "sum",
+      "group_by": [
+        "model_name"
+      ],
+      "unit": "ms"
+    },
+    {
+      "name": "EC Load & Save Duration: Save P50",
+      "type": "promql",
+      "expr": "histogram_quantile(0.5, sum by (le, model_name) (rate(ucm:ec_save_duration_ms_bucket{model_name=\"$model_name\", job=~\"$job\", engine=~\"$engine\", worker_rank=~\"$worker_rank\"}[$__rate_interval])))",
+      "value": "value",
+      "aggregate": "sum",
+      "group_by": [
+        "model_name"
+      ],
+      "unit": "ms"
+    },
+    {
+      "name": "EC Load & Save Duration: Save P95",
+      "type": "promql",
+      "expr": "histogram_quantile(0.95, sum by (le, model_name) (rate(ucm:ec_save_duration_ms_bucket{model_name=\"$model_name\", job=~\"$job\", engine=~\"$engine\", worker_rank=~\"$worker_rank\"}[$__rate_interval])))",
+      "value": "value",
+      "aggregate": "sum",
+      "group_by": [
+        "model_name"
+      ],
+      "unit": "ms"
+    },
+    {
+      "name": "EC Load & Save Duration: Save P99",
+      "type": "promql",
+      "expr": "histogram_quantile(0.99, sum by (le, model_name) (rate(ucm:ec_save_duration_ms_bucket{model_name=\"$model_name\", job=~\"$job\", engine=~\"$engine\", worker_rank=~\"$worker_rank\"}[$__rate_interval])))",
+      "value": "value",
+      "aggregate": "sum",
+      "group_by": [
+        "model_name"
+      ],
+      "unit": "ms"
+    },
+    {
+      "name": "EC EPD Visibility, Re-lookup & Fallback: Wait Avg (ms)",
+      "type": "promql",
+      "expr": "sum by (model_name) (rate(ucm:ec_epd_wait_duration_ms_sum{model_name=\"$model_name\", job=~\"$job\", engine=~\"$engine\", worker_rank=~\"$worker_rank\"}[$__rate_interval]))\n/\n(sum by (model_name) (rate(ucm:ec_epd_wait_duration_ms_count{model_name=\"$model_name\", job=~\"$job\", engine=~\"$engine\", worker_rank=~\"$worker_rank\"}[$__rate_interval])) > 0)",
+      "value": "value",
+      "aggregate": "sum",
+      "group_by": [
+        "model_name"
+      ],
+      "unit": "ms"
+    },
+    {
+      "name": "EC EPD Visibility, Re-lookup & Fallback: Wait P50 (ms)",
+      "type": "promql",
+      "expr": "histogram_quantile(0.5, sum by (le, model_name) (rate(ucm:ec_epd_wait_duration_ms_bucket{model_name=\"$model_name\", job=~\"$job\", engine=~\"$engine\", worker_rank=~\"$worker_rank\"}[$__rate_interval])))",
+      "value": "value",
+      "aggregate": "sum",
+      "group_by": [
+        "model_name"
+      ],
+      "unit": "ms"
+    },
+    {
+      "name": "EC EPD Visibility, Re-lookup & Fallback: Wait P99 (ms)",
+      "type": "promql",
+      "expr": "histogram_quantile(0.99, sum by (le, model_name) (rate(ucm:ec_epd_wait_duration_ms_bucket{model_name=\"$model_name\", job=~\"$job\", engine=~\"$engine\", worker_rank=~\"$worker_rank\"}[$__rate_interval])))",
+      "value": "value",
+      "aggregate": "sum",
+      "group_by": [
+        "model_name"
+      ],
+      "unit": "ms"
+    },
+    {
+      "name": "EC EPD Visibility, Re-lookup & Fallback: Rate Poll Rounds",
+      "type": "promql",
+      "expr": "sum by (model_name) (rate(ucm:ec_epd_poll_rounds_total{model_name=\"$model_name\", job=~\"$job\", engine=~\"$engine\", worker_rank=~\"$worker_rank\"}[$__rate_interval]))",
+      "value": "value",
+      "aggregate": "sum",
+      "group_by": [
+        "model_name"
+      ],
+      "unit": "ms"
+    },
+    {
+      "name": "EC EPD Visibility, Re-lookup & Fallback: Rate Evict Re-lookups",
+      "type": "promql",
+      "expr": "sum by (model_name) (rate(ucm:ec_local_evict_relookups_total{model_name=\"$model_name\", job=~\"$job\", engine=~\"$engine\", worker_rank=~\"$worker_rank\"}[$__rate_interval]))",
+      "value": "value",
+      "aggregate": "sum",
+      "group_by": [
+        "model_name"
+      ],
+      "unit": "ms"
+    },
+    {
+      "name": "EC EPD Visibility, Re-lookup & Fallback: Rate Local Fallback",
+      "type": "promql",
+      "expr": "sum by (model_name) (rate(ucm:ec_epd_fallback_items_total{model_name=\"$model_name\", job=~\"$job\", engine=~\"$engine\", worker_rank=~\"$worker_rank\"}[$__rate_interval]))",
+      "value": "value",
+      "aggregate": "sum",
+      "group_by": [
+        "model_name"
+      ],
+      "unit": "ms"
+    },
+    {
+      "name": "EC Failures & Timeouts Over Time: Lookup Errors",
+      "type": "promql",
+      "expr": "sum by (model_name) (increase(ucm:ec_lookup_errors_total{model_name=\"$model_name\", job=~\"$job\", engine=~\"$engine\", worker_rank=~\"$worker_rank\"}[$__rate_interval]))",
+      "value": "value",
+      "aggregate": "sum",
+      "group_by": [
+        "model_name"
+      ],
+      "unit": "short"
+    },
+    {
+      "name": "EC Failures & Timeouts Over Time: EPD Timeout Requests",
+      "type": "promql",
+      "expr": "sum by (model_name) (increase(ucm:ec_epd_timeout_requests_total{model_name=\"$model_name\", job=~\"$job\", engine=~\"$engine\", worker_rank=~\"$worker_rank\"}[$__rate_interval]))",
+      "value": "value",
+      "aggregate": "sum",
+      "group_by": [
+        "model_name"
+      ],
+      "unit": "short"
+    },
+    {
+      "name": "EC Failures & Timeouts Over Time: Layout Error Requests",
+      "type": "promql",
+      "expr": "sum by (model_name) (increase(ucm:ec_layout_error_requests_total{model_name=\"$model_name\", job=~\"$job\", engine=~\"$engine\", worker_rank=~\"$worker_rank\"}[$__rate_interval]))",
+      "value": "value",
+      "aggregate": "sum",
+      "group_by": [
+        "model_name"
+      ],
+      "unit": "short"
+    },
+    {
+      "name": "EC Failures & Timeouts Over Time: Load Submit Errors",
+      "type": "promql",
+      "expr": "sum by (model_name) (increase(ucm:ec_load_submit_errors_total{model_name=\"$model_name\", job=~\"$job\", engine=~\"$engine\", worker_rank=~\"$worker_rank\"}[$__rate_interval]))",
+      "value": "value",
+      "aggregate": "sum",
+      "group_by": [
+        "model_name"
+      ],
+      "unit": "short"
+    },
+    {
+      "name": "EC Failures & Timeouts Over Time: Load Wait Errors",
+      "type": "promql",
+      "expr": "sum by (model_name) (increase(ucm:ec_load_wait_errors_total{model_name=\"$model_name\", job=~\"$job\", engine=~\"$engine\", worker_rank=~\"$worker_rank\"}[$__rate_interval]))",
+      "value": "value",
+      "aggregate": "sum",
+      "group_by": [
+        "model_name"
+      ],
+      "unit": "short"
+    },
+    {
+      "name": "EC Failures & Timeouts Over Time: Save Submit Errors",
+      "type": "promql",
+      "expr": "sum by (model_name) (increase(ucm:ec_save_submit_errors_total{model_name=\"$model_name\", job=~\"$job\", engine=~\"$engine\", worker_rank=~\"$worker_rank\"}[$__rate_interval]))",
+      "value": "value",
+      "aggregate": "sum",
+      "group_by": [
+        "model_name"
+      ],
+      "unit": "short"
+    },
+    {
+      "name": "EC Failures & Timeouts Over Time: Save Wait Errors",
+      "type": "promql",
+      "expr": "sum by (model_name) (increase(ucm:ec_save_wait_errors_total{model_name=\"$model_name\", job=~\"$job\", engine=~\"$engine\", worker_rank=~\"$worker_rank\"}[$__rate_interval]))",
+      "value": "value",
+      "aggregate": "sum",
+      "group_by": [
+        "model_name"
+      ],
+      "unit": "short"
     }
   ]
 }

@@ -84,9 +84,7 @@ class _RequestRecord:
 
 @dataclass(slots=True)
 class _EPDRequestState:
-    local_fallback_inputs: dict[str, tuple[int, ...]] = field(
-        default_factory=dict
-    )
+    local_fallback_inputs: dict[str, tuple[int, ...]] = field(default_factory=dict)
     wait_started_at: float | None = None
     next_lookup_at: float = 0.0
 
@@ -126,9 +124,7 @@ class EPDPolicy:
             return False
         metadata = self._resolver.fields_for(feature.modality)
         return any(
-            value.data is not None
-            for key, value in data.items()
-            if key not in metadata
+            value.data is not None for key, value in data.items() if key not in metadata
         )
 
     def _try_local_fallback(
@@ -138,33 +134,26 @@ class EPDPolicy:
         identifier: str,
         indices: list[int],
     ) -> bool:
-        if not all(
-            self.has_encoder_input(request.mm_features[i]) for i in indices
-        ):
+        if not all(self.has_encoder_input(request.mm_features[i]) for i in indices):
             return False
         state.local_fallback_inputs[identifier] = tuple(indices)
         if self._metrics is not None:
             self._metrics.inc("ec_epd_fallback_items_total")
         logger.warning_limit(
-            "EC local input fallback: stage=epd_fallback, req=%s, "
-            "identifier=%s",
+            "EC local input fallback: stage=epd_fallback, req=%s, " "identifier=%s",
             request.request_id,
             identifier,
         )
         return True
 
-    def _record_wait_duration(
-        self, state: _EPDRequestState, now: float
-    ) -> None:
+    def _record_wait_duration(self, state: _EPDRequestState, now: float) -> None:
         if self._metrics is not None and state.wait_started_at is not None:
             self._metrics.observe(
                 "ec_epd_wait_duration_ms",
                 max(0.0, (now - state.wait_started_at) * 1e3),
             )
 
-    def _mark_unavailable(
-        self, req_id: str, state: _EPDRequestState
-    ) -> None:
+    def _mark_unavailable(self, req_id: str, state: _EPDRequestState) -> None:
         state.wait_started_at = None
         state.next_lookup_at = 0.0
         self._pending_unavailable.add(req_id)
@@ -210,9 +199,7 @@ class EPDPolicy:
         for identifier, indices in list(needed_ids.items()):
             if identifier not in state.local_fallback_inputs:
                 continue
-            if all(
-                self.has_encoder_input(request.mm_features[i]) for i in indices
-            ):
+            if all(self.has_encoder_input(request.mm_features[i]) for i in indices):
                 state.local_fallback_inputs[identifier] = tuple(indices)
                 del needed_ids[identifier]
             else:
@@ -272,9 +259,7 @@ class EPDPolicy:
             if self._metrics is not None:
                 self._metrics.inc("ec_lookup_errors_total")
             for identifier, indices in needed_ids.items():
-                if not self._try_local_fallback(
-                    request, state, identifier, indices
-                ):
+                if not self._try_local_fallback(request, state, identifier, indices):
                     self._record_wait_duration(state, now)
                     logger.error_limit(
                         "Store lookup failed for request %r "
@@ -483,9 +468,7 @@ class ECScheduler:
             request.get_num_encoder_embeds(index)
         )
 
-    def _resolve_item_width(
-        self, request: Request, feature: Any
-    ) -> int | None:
+    def _resolve_item_width(self, request: Request, feature: Any) -> int | None:
         """Resolve per-feature encoder output width across 4 priority levels.
 
         1. Per-item EPD handle: ``request.ec_transfer_params[id]['encoder_output_width']``
@@ -514,9 +497,7 @@ class ECScheduler:
         transfer = getattr(self._vllm_config, "ec_transfer_config", None)
         measured = getattr(transfer, "mm_encoder_output_widths", None)
         if measured is not None and not isinstance(measured, dict):
-            raise EncoderCacheLayoutError(
-                "mm_encoder_output_widths must be a mapping."
-            )
+            raise EncoderCacheLayoutError("mm_encoder_output_widths must be a mapping.")
         if measured and modality in measured:
             try:
                 return _positive_int(
@@ -587,9 +568,7 @@ class ECScheduler:
             if width is None:
                 continue
 
-            existing = (
-                record.item_specs.get(identifier) or new_specs.get(identifier)
-            )
+            existing = record.item_specs.get(identifier) or new_specs.get(identifier)
             seen_in_request = existing is not None
             if existing is None:
                 shared = self._active_items.get(identifier)
@@ -597,9 +576,7 @@ class ECScheduler:
                     existing = shared.spec
 
             if existing is None:
-                existing = self._store.make_load_spec(
-                    identifier, num_embeds, width
-                )
+                existing = self._store.make_load_spec(identifier, num_embeds, width)
             elif existing.tensor_info.num_embeds != num_embeds:
                 scope = (
                     f"within request {req_id!r}"
@@ -633,12 +610,8 @@ class ECScheduler:
             entry.ref_count += 1
             record.item_specs[identifier] = spec
             if self._metrics is not None:
-                self._metrics.observe(
-                    "ec_item_bytes", spec.tensor_info.payload_bytes
-                )
-                self._metrics.observe(
-                    "ec_item_chunks", spec.tensor_info.num_chunks
-                )
+                self._metrics.observe("ec_item_bytes", spec.tensor_info.payload_bytes)
+                self._metrics.observe("ec_item_chunks", spec.tensor_info.num_chunks)
 
         record.feature_identifiers.extend(new_feature_ids)
         record.processed_feature_count = num_features
@@ -827,9 +800,7 @@ class ECScheduler:
     ) -> UCMECConnectorMetadata:
         needed_identifiers: set[str] = set()
         for req_id, num_tokens in scheduler_output.num_scheduled_tokens.items():
-            if num_tokens > 0 and (
-                record := self._req_records.get(req_id)
-            ) is not None:
+            if num_tokens > 0 and (record := self._req_records.get(req_id)) is not None:
                 needed_identifiers.update(record.item_specs)
 
         freed_identifiers = set(scheduler_output.free_encoder_mm_hashes)
@@ -842,36 +813,25 @@ class ECScheduler:
                 continue
             for idx in input_indices:
                 if 0 <= idx < len(record.feature_identifiers):
-                    record.computed_identifiers.add(
-                        record.feature_identifiers[idx]
-                    )
+                    record.computed_identifiers.add(record.feature_identifiers[idx])
 
         loads = {
             identifier: spec
             for identifier, spec in self._pending_loads.items()
-            if identifier in needed_identifiers
-            and identifier not in freed_identifiers
+            if identifier in needed_identifiers and identifier not in freed_identifiers
         }
         save_identifiers: tuple[str, ...] = ()
         if self._config.enable_epd_disaggregate and self._is_producer:
-            save_identifiers = tuple(
-                sorted(needed_identifiers - freed_identifiers)
-            )
+            save_identifiers = tuple(sorted(needed_identifiers - freed_identifiers))
 
         self._pending_loads = {}
         self._step_verified_hits.clear()
         if self._epd is not None:
             self._epd.on_step_end()
-        return UCMECConnectorMetadata(
-            loads=loads, save_identifiers=save_identifiers
-        )
+        return UCMECConnectorMetadata(loads=loads, save_identifiers=save_identifiers)
 
-    def update_connector_output(
-        self, connector_output: ECConnectorOutput
-    ) -> None:
-        worker_meta = getattr(
-            connector_output, "ec_connector_worker_meta", None
-        )
+    def update_connector_output(self, connector_output: ECConnectorOutput) -> None:
+        worker_meta = getattr(connector_output, "ec_connector_worker_meta", None)
         if not isinstance(worker_meta, UCMECWorkerMetadata):
             return
         if worker_meta.failed_load_ids:
@@ -892,9 +852,7 @@ class ECScheduler:
             unavailable |= self._epd.take_unavailable_requests()
         return unavailable
 
-    def request_finished(
-        self, request: Request
-    ) -> tuple[bool, dict[str, Any] | None]:
+    def request_finished(self, request: Request) -> tuple[bool, dict[str, Any] | None]:
         req_id = request.request_id
         record = self._req_records.pop(req_id, None)
 
@@ -902,8 +860,7 @@ class ECScheduler:
         if self._config.enable_epd_disaggregate and self._is_producer:
             assert self._resolver is not None
             transfer_params = (
-                collect_ec_item_metadata(request.mm_features, self._resolver)
-                or None
+                collect_ec_item_metadata(request.mm_features, self._resolver) or None
             )
             if transfer_params:
                 for identifier, entry in transfer_params.items():
@@ -947,11 +904,7 @@ class ECScheduler:
                 hbm_hits_str = str(hbm_hits_val)
             else:
                 hbm_hits_str = "n/a"
-            if (
-                kv_prefix_hits == total_items
-                and computed_val == 0
-                and ucm_hits == 0
-            ):
+            if kv_prefix_hits == total_items and computed_val == 0 and ucm_hits == 0:
                 logger.info_limit(
                     "EC request summary: req=%s, total_items=%d, "
                     "kv_prefix_hits=%d, hbm_hits=%s, ucm_hits=%d, computed=%d",

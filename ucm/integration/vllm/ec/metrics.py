@@ -167,8 +167,7 @@ def has_ucm_kv_connector(vllm_config: Any) -> bool:
         connectors = extra.get("connectors") if isinstance(extra, dict) else None
         if isinstance(connectors, list):
             return any(
-                isinstance(item, dict)
-                and item.get("kv_connector") == "UCMConnector"
+                isinstance(item, dict) and item.get("kv_connector") == "UCMConnector"
                 for item in connectors
             )
     return False
@@ -424,9 +423,7 @@ class UCMECConnectorStats(ECConnectorStats):
             value_float = _finite(value)
             if value_float is None:
                 continue
-            stats.data["gauges_by_rank"].setdefault(rank, {})[
-                metric_name
-            ] = value_float
+            stats.data["gauges_by_rank"].setdefault(rank, {})[metric_name] = value_float
 
         for metric_name, value in histogram_stats.items():
             definition = _resolve(metric_name)
@@ -731,8 +728,7 @@ if UCM_EC_HAS_PROM_METRICS:
             definition: MetricDefinition,
         ) -> None:
             expected_buckets = tuple(
-                b * definition.vllm_connector_value_scale
-                for b in definition.buckets
+                b * definition.vllm_connector_value_scale for b in definition.buckets
             )
             if (
                 definition.buckets

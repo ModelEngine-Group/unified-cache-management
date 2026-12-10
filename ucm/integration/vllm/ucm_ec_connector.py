@@ -50,8 +50,8 @@ from ucm.integration.vllm.ec.common import (
     PendingSaveHandle,
     UCMECConfig,
     UCMECConnectorMetadata,
-    UCMEncoderCacheError,
     UCMECWorkerMetadata,
+    UCMEncoderCacheError,
     build_ec_hash_meta,
     get_video_pruning_spec,
     resolve_configured_encoder_widths,
@@ -181,9 +181,7 @@ class UCMECConnector(ECConnectorBase):
             "ec" if self._include_store_metrics else "kv",
         )
 
-    def _setup_ec_metrics(
-        self, vllm_config: VllmConfig, role: ECConnectorRole
-    ) -> None:
+    def _setup_ec_metrics(self, vllm_config: VllmConfig, role: ECConnectorRole) -> None:
         self._vllm_metrics_enabled = False
         self._include_store_metrics = not has_ucm_kv_connector(vllm_config)
         self._store_metric_definitions: list[MetricDefinition] = []
@@ -218,9 +216,7 @@ class UCMECConnector(ECConnectorBase):
                 d for d in ec_defs if d.name not in EC_METRIC_NAMES
             ]
             setup_ucm_metrics(self._metrics_config)
-            self._metrics_dispatcher = get_metrics_dispatcher(
-                self._metrics_config
-            )
+            self._metrics_dispatcher = get_metrics_dispatcher(self._metrics_config)
         elif multiproc_on:
             # UCM KV connector owns the process-wide PrometheusStatsLogger
             # lifecycle when coexisting; EC only ensures its stats exist in
@@ -229,9 +225,7 @@ class UCMECConnector(ECConnectorBase):
             return
 
         if multiproc_on:
-            engine_id = str(
-                getattr(vllm_config.ec_transfer_config, "engine_id", "ec")
-            )
+            engine_id = str(getattr(vllm_config.ec_transfer_config, "engine_id", "ec"))
             worker_id = (
                 f"{engine_id}_{self._worker_rank}"
                 if role == ECConnectorRole.WORKER
@@ -275,17 +269,13 @@ class UCMECConnector(ECConnectorBase):
         num_computed_tokens: int,
     ) -> bool:
         assert self._scheduler is not None
-        return self._scheduler.ensure_cache_available(
-            request, num_computed_tokens
-        )
+        return self._scheduler.ensure_cache_available(request, num_computed_tokens)
 
     def requires_encoder_cache_readmission(
         self, request: Request, input_id: int
     ) -> bool:
         assert self._scheduler is not None
-        return self._scheduler.requires_encoder_cache_readmission(
-            request, input_id
-        )
+        return self._scheduler.requires_encoder_cache_readmission(request, input_id)
 
     def has_cache_item(self, identifier: str) -> bool:
         assert self._scheduler is not None
@@ -301,9 +291,7 @@ class UCMECConnector(ECConnectorBase):
         assert self._scheduler is not None
         return self._scheduler.build_connector_meta(scheduler_output)
 
-    def update_connector_output(
-        self, connector_output: ECConnectorOutput
-    ) -> None:
+    def update_connector_output(self, connector_output: ECConnectorOutput) -> None:
         assert self._scheduler is not None
         self._scheduler.update_connector_output(connector_output)
 
@@ -311,9 +299,7 @@ class UCMECConnector(ECConnectorBase):
         assert self._scheduler is not None
         return self._scheduler.take_unavailable_requests()
 
-    def request_finished(
-        self, request: Request
-    ) -> tuple[bool, dict[str, Any] | None]:
+    def request_finished(self, request: Request) -> tuple[bool, dict[str, Any] | None]:
         assert self._scheduler is not None
         return self._scheduler.request_finished(request)
 
@@ -329,14 +315,10 @@ class UCMECConnector(ECConnectorBase):
         del kwargs
         assert self._worker is not None
         if not (self.config.enable_epd_disaggregate and self.is_producer):
-            self._worker.start_save_caches(
-                encoder_cache, UCMECConnectorMetadata()
-            )
+            self._worker.start_save_caches(encoder_cache, UCMECConnectorMetadata())
             return
         if not self._worker.is_save_rank or encoder_cache is None:
-            self._worker.start_save_caches(
-                encoder_cache, UCMECConnectorMetadata()
-            )
+            self._worker.start_save_caches(encoder_cache, UCMECConnectorMetadata())
             return
         self._worker.start_save_caches(encoder_cache, self._require_metadata())
 
@@ -384,9 +366,7 @@ class UCMECConnector(ECConnectorBase):
         ):
             self._metrics_dispatcher.drain_to_consumers()
             counter_stats, gauge_stats, histogram_stats = (
-                self._metrics_dispatcher.get_stats_and_clear(
-                    VLLM_CONNECTOR_CONSUMER
-                )
+                self._metrics_dispatcher.get_stats_and_clear(VLLM_CONNECTOR_CONSUMER)
             )
             store_stats = UCMECConnectorStats.from_ucm_snapshot(
                 counter_stats,
@@ -396,11 +376,7 @@ class UCMECConnector(ECConnectorBase):
                 metric_definitions=self._store_metric_definitions,
             )
             if not store_stats.is_empty():
-                stats = (
-                    store_stats
-                    if stats is None
-                    else stats.aggregate(store_stats)
-                )
+                stats = store_stats if stats is None else stats.aggregate(store_stats)
         if stats is None or stats.is_empty():
             return None
         return stats

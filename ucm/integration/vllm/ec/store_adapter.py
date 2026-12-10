@@ -186,18 +186,14 @@ class UCMStoreV1Adapter:
             self._device: torch.device | None = None
             self._transfer_device: Any | None = None
         else:
-            self._device_id = (
-                0 if device is not None else get_current_device_id()
-            )
+            self._device_id = 0 if device is not None else get_current_device_id()
             self._device = (
                 device
                 if device is not None
                 else get_ucm_worker_torch_device(self._device_id)
             )
             self._transfer_device = (
-                transfer_device
-                if transfer_device is not None
-                else create_device()
+                transfer_device if transfer_device is not None else create_device()
             )
 
         self._store: UcmKVStoreBaseV1 | None = (
@@ -251,9 +247,7 @@ class UCMStoreV1Adapter:
         self, identifier: str, tensor_info: ECTensorInfo
     ) -> tuple[bytes, ...]:
         if not identifier:
-            raise EncoderCacheLayoutError(
-                "Encoder-cache identifier must not be empty."
-            )
+            raise EncoderCacheLayoutError("Encoder-cache identifier must not be empty.")
         return tuple(
             self._hasher(
                 (
@@ -319,9 +313,7 @@ class UCMStoreV1Adapter:
                     (time.perf_counter() - start) * 1e3,
                 )
         hit_by_id = dict(zip(unique_ids, (bool(hit) for hit in chunk_hits)))
-        return [
-            all(hit_by_id[cid] for cid in spec.chunk_ids) for spec in specs
-        ]
+        return [all(hit_by_id[cid] for cid in spec.chunk_ids) for spec in specs]
 
     def prefetch_items(self, specs: Sequence[ECLoadSpec]) -> None:
         if not specs:
@@ -364,14 +356,8 @@ class UCMStoreV1Adapter:
             self._transfer_device.synchronize()
         return event_handle
 
-    def _validate_encoder_tensor(
-        self, identifier: str, tensor: torch.Tensor
-    ) -> None:
-        if (
-            tensor.ndim != 2
-            or int(tensor.shape[0]) <= 0
-            or int(tensor.shape[1]) <= 0
-        ):
+    def _validate_encoder_tensor(self, identifier: str, tensor: torch.Tensor) -> None:
+        if tensor.ndim != 2 or int(tensor.shape[0]) <= 0 or int(tensor.shape[1]) <= 0:
             raise EncoderCacheLayoutError(
                 f"Encoder cache {identifier!r} must be a non-empty 2-D tensor, "
                 f"got shape {tuple(tensor.shape)}."
@@ -565,12 +551,8 @@ class UCMStoreV1Adapter:
                     if loaded_items > 0:
                         self._metrics.inc("ec_load_items_total", loaded_items)
                         self._metrics.inc("ec_load_chunks_total", total_chunks)
-                        self._metrics.inc(
-                            "ec_load_bytes_total", total_payload_bytes
-                        )
-                    self._metrics.observe(
-                        "ec_load_duration_ms", submit_ms + wait_ms
-                    )
+                        self._metrics.inc("ec_load_bytes_total", total_payload_bytes)
+                    self._metrics.observe("ec_load_duration_ms", submit_ms + wait_ms)
                 logger.debug(
                     "EC loads: submitted=%d, loaded=%d, failed=%d, skipped=%d, "
                     "chunks=%d, bytes=%d, submit_ms=%.2f, wait_ms=%.2f",
@@ -628,9 +610,7 @@ class UCMStoreV1Adapter:
 
             event_handle = self._transfer_device.get_event_handle()
             if event_handle == 0:
-                raise RuntimeError(
-                    "Failed to record EC save prerequisite event."
-                )
+                raise RuntimeError("Failed to record EC save prerequisite event.")
             task = self._store.dump_data(
                 list(chunk_ids),
                 [0] * tensor_info.num_chunks,
@@ -689,9 +669,7 @@ class UCMStoreV1Adapter:
                 (time.perf_counter() - handle.submitted_at) * 1e3,
             )
 
-    def wait_saves(
-        self, handles: Sequence[PendingSaveHandle]
-    ) -> set[str]:
+    def wait_saves(self, handles: Sequence[PendingSaveHandle]) -> set[str]:
         """Block until all submitted saves finish and release their events."""
         if not handles:
             return set()
@@ -722,9 +700,7 @@ class UCMStoreV1Adapter:
                     )
             finally:
                 if handle.event_handle:
-                    self._transfer_device.destroy_event_handle(
-                        handle.event_handle
-                    )
+                    self._transfer_device.destroy_event_handle(handle.event_handle)
         return failed_ids
 
     def poll_saves(
@@ -784,9 +760,7 @@ class UCMStoreV1Adapter:
                     )
             finally:
                 if handle.event_handle:
-                    self._transfer_device.destroy_event_handle(
-                        handle.event_handle
-                    )
+                    self._transfer_device.destroy_event_handle(handle.event_handle)
         return remaining, failed_ids
 
     def close(self) -> None:
