@@ -3084,14 +3084,13 @@ class UCMDirectConnector(KVConnectorBase_V1):
         """Return worker events accumulated since the last call."""
         unhealthy_layers: set[str] = set()
         for store in self._health_sync_stores():
-            getter = getattr(store, "get_unhealthy_layers", None)
-            if callable(getter):
-                unhealthy_layers.update(getter())
-        last_reported = getattr(self, "_last_reported_unhealthy_layers", set())
+            unhealthy_layers.update(store.get_unhealthy_layers())
         # Keep reporting while unhealthy (level-triggered) and once more on
         # recovery (non-empty -> empty) so the scheduler always re-enables
         # bypassed layers even when rank consistency is disabled.
-        has_health_update = bool(unhealthy_layers) or bool(last_reported)
+        has_health_update = bool(unhealthy_layers) or bool(
+            self._last_reported_unhealthy_layers
+        )
         if (
             not self._rank_consistency.enabled
             and not self._connector_worker_meta.load_failed_reqs
@@ -3112,13 +3111,10 @@ class UCMDirectConnector(KVConnectorBase_V1):
             return
         if not isinstance(meta, UCMWorkerMetadata):
             return
-        bypassed_layers = getattr(self, "_bypassed_layers", set())
-        if meta.unhealthy_layers != bypassed_layers:
+        if meta.unhealthy_layers != self._bypassed_layers:
             layer_ids = sorted(meta.unhealthy_layers)
             for store in self._health_sync_stores():
-                setter = getattr(store, "set_bypassed_layers", None)
-                if callable(setter):
-                    setter(layer_ids)
+                store.set_bypassed_layers(layer_ids)
             if layer_ids:
                 logger.warning(
                     "Scheduler bypassed lookup for unhealthy worker store layers: %s",
@@ -4655,17 +4651,6 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
         return self.connector.get_block_ids_with_load_errors()
 
     @_record_connector_interface_duration
-    def _health_sync_stores(self) -> dict[str, UcmKVStoreBaseV1]:
-        if not getattr(self, "_is_pp", False):
-            return super()._health_sync_stores()
-        if self._role == KVConnectorRole.SCHEDULER:
-            pp_stores = getattr(self, "_pp_stores", None) or []
-            return {f"pp{pp_rank}": store for pp_rank, store in enumerate(pp_stores)}
-        store = getattr(self, "store", None)
-        if store is None:
-            return {}
-        return {f"pp{get_pp_group().rank_in_group}": store}
-
     def get_handshake_metadata(self) -> Optional[dict]:
         if getattr(self.connector, "_is_pp", False):
             return self.connector.get_handshake_metadata()

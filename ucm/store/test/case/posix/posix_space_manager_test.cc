@@ -310,6 +310,33 @@ TEST_F(UCPosixSpaceManagerTest, SelectNextBackendFallsBackOnceToPrimaryWhenAllUn
               UC::Status::StoreUnhealthy());
 }
 
+TEST_F(UCPosixSpaceManagerTest, ShouldRetryRetriesNotFoundWithoutRecordingFailure)
+{
+    using namespace UC::PosixStore;
+    Config config;
+    config.dataDirShardBytes = 0;
+    config.storageBackends = {Path(), Path() + "./"};
+    config.backendHealth.passiveFailureThreshold = 2;
+    SpaceLayout layout;
+    ASSERT_TRUE(layout.Setup(config).Success());
+    BackendManager backendMgr;
+    ASSERT_TRUE(backendMgr.Setup(config, &layout).Success());
+
+    auto block = UC::Test::Detail::TypesHelper::MakeBlockIdRandomly();
+    auto primary = backendMgr.PrimaryBackend(block);
+    ASSERT_TRUE(primary.HasValue());
+
+    for (size_t i = 0; i < config.backendHealth.passiveFailureThreshold + 2; ++i) {
+        EXPECT_TRUE(backendMgr.ShouldRetry(primary.Value(), UC::Status::NotFound()));
+    }
+    EXPECT_TRUE(backendMgr.PrimaryBackend(block).HasValue());
+
+    for (size_t i = 0; i < config.backendHealth.passiveFailureThreshold + 2; ++i) {
+        EXPECT_FALSE(backendMgr.ShouldRetry(primary.Value(), UC::Status::NoSpace()));
+    }
+    EXPECT_TRUE(backendMgr.PrimaryBackend(block).HasValue());
+}
+
 TEST_F(UCPosixSpaceManagerTest, PrefetchTouchesFileThroughBatchPool)
 {
     using namespace UC::PosixStore;
