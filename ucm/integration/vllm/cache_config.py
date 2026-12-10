@@ -43,7 +43,8 @@ def configure_cache_capacity(
     domain_capacity = per_rank * rank_count
     config["cache_buffer_capacity_gb"] = domain_capacity
     device_id = config.get("device_id", -1)
-    if device_id >= 0 and "Cache" in config.get("store_pipeline", "Cache").split("|"):
+    pipeline = config.get("store_pipeline") or "Cache"
+    if device_id >= 0 and "Cache" in pipeline.split("|"):
         parallel = vllm_config.parallel_config
         logger.info(
             "Cache capacity planned: platform=%s source=%s dp_index=%s pp_rank=%s "
