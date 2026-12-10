@@ -88,6 +88,25 @@ def test_layer_wise_namespace_is_unchanged(extra_config):
     assert meta == build(_config({}), 0)
 
 
+def test_main_kv_dtype_namespace_uses_effective_dtype():
+    build = _load_build_kv_hash_meta()
+    config = _config({})
+    config.model_config.dtype = type(
+        "FakeTorchDtype", (), {"__str__": lambda self: "torch.bfloat16"}
+    )()
+    config.cache_config = SimpleNamespace(cache_dtype="auto")
+    auto_meta = build(config, 0)
+
+    config.cache_config.cache_dtype = "bfloat16"
+    assert build(config, 0) == auto_meta
+
+    config.cache_config.cache_dtype = "fp8_e4m3"
+    fp8_meta = build(config, 0)
+    assert fp8_meta != auto_meta
+    config.cache_config.kv_cache_dtype_skip_layers = ["1"]
+    assert build(config, 0) != fp8_meta
+
+
 def test_whole_block_namespace_names_its_format():
     build = _load_build_kv_hash_meta()
 

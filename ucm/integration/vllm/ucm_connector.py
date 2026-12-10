@@ -168,6 +168,10 @@ def build_kv_hash_meta(vllm_config: "VllmConfig", rank_id: int) -> str:
     kv_dtype = getattr(cache_config, "cache_dtype", None)
     if kv_dtype in (None, "auto"):
         kv_dtype = vllm_config.model_config.dtype
+    kv_dtype = str(kv_dtype).removeprefix("torch.")
+    skip_layers = getattr(cache_config, "kv_cache_dtype_skip_layers", None)
+    if skip_layers:
+        kv_dtype += f":kv_cache_dtype_skip_layers={sorted(set(skip_layers))}"
     model_name = vllm_config.model_config.model.rstrip("/").split("/")[-1]
     dcp_size = getattr(vllm_config.parallel_config, "decode_context_parallel_size", 1)
     dcp_info = f":dcp={dcp_size}"
@@ -1527,20 +1531,17 @@ class MiniMaxM3KVCacheLayout(KVCacheLayout):
             attention_columns.append(list(zip([0, *ends[:-1]], ends)))
 
         indexers = [indexer for _, indexer in layers if indexer is not None]
-        if not indexers:
-            # Direct mode can still describe a partial cache mapping containing
-            # only Attention entries. Layerwise M3 mode cannot manufacture its
-            # Indexer slot size without observing at least one sparse layer.
-            if self.use_layerwise:
+        indexer_size = None
+        if self.use_layerwise:
+            if not indexers:
                 raise ValueError(
                     "MiniMax M3 KV cache layout did not find an Indexer cache."
                 )
-            indexer_size = None
-        else:
             indexer_sizes = {indexer.copy_size for indexer in indexers}
             if len(indexer_sizes) != 1:
                 raise ValueError(
-                    f"MiniMax M3 Indexer block sizes differ: {sorted(indexer_sizes)}."
+                    f"MiniMax M3 Indexer block sizes differ: {sorted(indexer_sizes)}. "
+                    "Set use_layerwise: false to use Direct mode."
                 )
             indexer_size = indexers[0].copy_size
 
@@ -1568,6 +1569,8 @@ class MiniMaxM3KVCacheLayout(KVCacheLayout):
                 # Sparse layers contribute their real Indexer; dense layers get
                 # a same-sized ghost so every row has the same slot positions.
                 row.append(indexer or self._ghost(indexer_size))
+            elif indexer is not None:
+                row.append(indexer)
             rows.append(row)
         if self.use_layerwise:
             # Preserve the two-dimensional [layer, slot] form consumed by

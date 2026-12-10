@@ -791,6 +791,29 @@ class KVCacheLayoutTest(unittest.TestCase):
         self.assertTrue(np.all(layout.block_stride_lists[3:, 2] == 32768))
         self.assertTrue(np.all(layout.buffer_sizes[3:, 2] == 65536))
 
+    def test_minimax_m3_mixed_indexer_sizes_require_direct_mode(self):
+        kvcaches = {}
+        for layer_id, indexer_size in enumerate((16384, 32768)):
+            name = f"model.layers.{layer_id}.self_attn.attn"
+            ptr = (layer_id + 1) * 0x100000
+            kvcaches[name] = (
+                FakeTensor(ptr, 32768),
+                FakeTensor(ptr + 0x40000, 32768),
+            )
+            kvcaches[f"{name}.index_cache"] = (
+                FakeTensor(ptr + 0x80000, indexer_size, dimensions=3),
+            )
+
+        with self.assertRaisesRegex(ValueError, "Set use_layerwise: false"):
+            _create_minimax_layout(kvcaches, num_blocks=2, platform="npu")
+
+        layout = _create_minimax_layout(
+            kvcaches, use_layerwise=False, num_blocks=2, platform="npu"
+        )
+        self.assertEqual(
+            layout.tensor_size_list, [32768, 32768, 16384, 32768, 32768, 32768]
+        )
+
     def test_minimax_m3_ascend_dense_interleaved_kv_uses_physical_stride(self):
         dense = "model.layers.0.self_attn.attn"
         sparse = "model.layers.1.self_attn.attn"

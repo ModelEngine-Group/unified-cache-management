@@ -25,7 +25,6 @@
 
 #include <atomic>
 #include <chrono>
-#include <cstring>
 #include <future>
 #include <memory>
 #include <optional>
@@ -67,7 +66,6 @@ class DumpQ {
         Detail::TaskHandle taskHandle{};
         Detail::TaskHandle backendTaskHandle{};
         std::vector<Handle> bufferHandles{};
-        std::vector<std::pair<void*, size_t>> emptyHostColumns{};
     };
 
     alignas(64) std::atomic_bool stop_{false};
@@ -242,17 +240,6 @@ private:
                     return s;
                 }
                 ++copiedShards;
-                if (hostAccessible) {
-                    auto* host = static_cast<char*>(pinned.Data());
-                    size_t offset = 0;
-                    for (size_t i = 0; i < tensorSizes_.size(); ++i) {
-                        const auto size = tensorSizes_[i];
-                        if (shard.addrs[i] == nullptr && size != 0) {
-                            ctx.emptyHostColumns.emplace_back(host + offset, size);
-                        }
-                        offset += size;
-                    }
-                }
             }
             if (backend_ != nullptr && hostAccessible) {
                 backendDesc.push_back(Detail::Shard{shard.owner, shard.index, {pinned.Data()}});
@@ -276,9 +263,6 @@ private:
             Metrics::UpdateStats(NAME_TO_METRIC_ID("cache_d2h_duration_ms"),
                                  (NowTime::Now() - startTp) * 1e3);
         }
-        // Gather skips null sources. Clear reused host bytes after DMA and
-        // before publishing the slot or writing the entire shard to Posix.
-        for (const auto& [address, size] : ctx.emptyHostColumns) { std::memset(address, 0, size); }
         for (auto& handle : ctx.bufferHandles) { handle.MarkReady(); }
         return Status::OK();
     }
