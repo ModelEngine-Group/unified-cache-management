@@ -40,6 +40,7 @@ class UnifiedCacheStoreConfig:
     module_path: str
     name: str
     config: Dict[str, Any]
+    launch_config: Optional[Dict[str, Any]] = None
 
     def fixed_size_config(
         self, namespace: str, tensor_size: int, tensors_per_block: int = 1
@@ -79,6 +80,7 @@ class UnifiedCacheStoreConfig:
                 raise ValueError(
                     "kv_connector_extra_config in UCM YAML must be a mapping."
                 )
+        launch_config = kvc
         if "ucm_connectors" in kvc:
             connectors = kvc["ucm_connectors"]
             if not isinstance(connectors, list) or len(connectors) != 1:
@@ -141,7 +143,14 @@ class UnifiedCacheStoreConfig:
         cfg["block_size"] = block_size
         cfg["stream_number"] = 8
 
-        return UnifiedCacheStoreConfig(module_path=module_path, name=name, config=cfg)
+        # Honor legacy metrics options inside the Store when the launch config omits them.
+        launch_config = dict(launch_config)
+        for key in ("enable_metrics", "metrics_config_path"):
+            if key in ucm_cfg:
+                launch_config.setdefault(key, ucm_cfg[key])
+        return UnifiedCacheStoreConfig(
+            module_path=module_path, name=name, config=cfg, launch_config=launch_config
+        )
 
 
 class SglangUcmConnector:
@@ -186,26 +195,27 @@ class SglangUcmConnector:
         cls,
         storage_config: "HiCacheStorageConfig",
         mem_pool_host: "HostKVCache",
+        ucm_store_config: Optional[UnifiedCacheStoreConfig] = None,
     ) -> "SglangUcmConnector":
         if mem_pool_host is None:
             raise ValueError("mem_pool_host must be provided for UnifiedCache")
-        ucm_store_config = UnifiedCacheStoreConfig.load_from_config(
-            storage_config, mem_pool_host
-        )
-        store = None
-        if getattr(mem_pool_host, "kv_buffer", None) is not None:
-            store = UcmConnectorFactoryV1.create_connector(
-                ucm_store_config.name,
-                ucm_store_config.config,
-                ucm_store_config.module_path,
+        if ucm_store_config is None:
+            ucm_store_config = UnifiedCacheStoreConfig.load_from_config(
+                storage_config, mem_pool_host
             )
         connector = cls(
-            store,
+            None,
             mem_pool_host,
             storage_config,
             ucm_store_config.config["storage_backends"],
         )
         connector.ucm_store_config = ucm_store_config
+        if getattr(mem_pool_host, "kv_buffer", None) is not None:
+            connector.store = UcmConnectorFactoryV1.create_connector(
+                ucm_store_config.name,
+                ucm_store_config.config,
+                ucm_store_config.module_path,
+            )
         return connector
 
     @staticmethod

@@ -804,7 +804,13 @@ class UcmDirectStoreAdapter:
         addresses = transfer.addresses.reshape(-1, len(transfer.tensor_size_list))
         if not len(addresses):
             return
-        stats = self._io_stats(True, len(addresses), transfer.shard_size)
+        # One task writes every layer shard of each page. Pages count page keys;
+        # only the byte count scales with the number of Store shards.
+        stats = self._io_stats(
+            True,
+            len(transfer.page_keys),
+            len(addresses) * transfer.shard_size,
+        )
         try:
             if item.prepared_io is not None:
                 task = item.prepared_io.dump_data(addresses, prerequisite_handle)
@@ -878,7 +884,9 @@ class UcmDirectStoreAdapter:
                         )
                     )
                     stats = self._io_stats(
-                        False, len(transfer.page_keys), transfer.shard_size
+                        False,
+                        len(transfer.page_keys),
+                        len(transfer.page_keys) * transfer.shard_size,
                     )
                     try:
                         task = operation(*args, **transfer_options)
@@ -960,13 +968,13 @@ class UcmDirectStoreAdapter:
                 )
             raise
 
-    def _io_stats(self, is_dump, pages, shard_size):
+    def _io_stats(self, is_dump, pages, byte_count):
         if not self.metrics_enabled or not pages:
             return None
         return {
             "operation": "dump" if is_dump else "load",
             "pages": pages,
-            "bytes": pages * shard_size,
+            "bytes": byte_count,
         }
 
     @staticmethod

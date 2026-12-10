@@ -130,70 +130,31 @@
         "regex": ""
       },
       {
-        "name": "dp_rank",
-        "label": "dp_rank",
-        "type": "query",
-        "datasource": {
-          "type": "prometheus",
-          "uid": "${DS_PROMETHEUS}"
-        },
-        "query": {
-          "query": "label_values({__name__=~\"(ucm:hicache_.*|sglang:(load_back_duration_seconds_count|hicache_backup_duration_seconds_count|storage_prefetch_unfulfilled_tokens_total))\",job=~\"$job\",instance=~\"$instance\"}, dp_rank)",
-          "refId": "StandardVariableQuery"
-        },
-        "definition": "label_values({__name__=~\"(ucm:hicache_.*|sglang:(load_back_duration_seconds_count|hicache_backup_duration_seconds_count|storage_prefetch_unfulfilled_tokens_total))\",job=~\"$job\",instance=~\"$instance\"}, dp_rank)",
-        "refresh": 2,
-        "includeAll": true,
-        "allValue": ".*",
-        "multi": true,
         "current": {
-          "text": "All",
-          "value": "$__all"
-        }
-      },
-      {
-        "name": "pp_rank",
-        "label": "pp_rank",
-        "type": "query",
-        "datasource": {
-          "type": "prometheus",
-          "uid": "${DS_PROMETHEUS}"
+          "selected": true,
+          "text": "Aggregated",
+          "value": "instance"
         },
-        "query": {
-          "query": "label_values({__name__=~\"(ucm:hicache_.*|sglang:(load_back_duration_seconds_count|hicache_backup_duration_seconds_count|storage_prefetch_unfulfilled_tokens_total))\",job=~\"$job\",instance=~\"$instance\"}, pp_rank)",
-          "refId": "StandardVariableQuery"
-        },
-        "definition": "label_values({__name__=~\"(ucm:hicache_.*|sglang:(load_back_duration_seconds_count|hicache_backup_duration_seconds_count|storage_prefetch_unfulfilled_tokens_total))\",job=~\"$job\",instance=~\"$instance\"}, pp_rank)",
-        "refresh": 2,
-        "includeAll": true,
-        "allValue": ".*",
-        "multi": true,
-        "current": {
-          "text": "All",
-          "value": "$__all"
-        }
-      },
-      {
-        "name": "tp_rank",
-        "label": "tp_rank",
-        "type": "query",
-        "datasource": {
-          "type": "prometheus",
-          "uid": "${DS_PROMETHEUS}"
-        },
-        "query": {
-          "query": "label_values({__name__=~\"(ucm:hicache_.*|sglang:(load_back_duration_seconds_count|hicache_backup_duration_seconds_count|storage_prefetch_unfulfilled_tokens_total))\",job=~\"$job\",instance=~\"$instance\"}, tp_rank)",
-          "refId": "StandardVariableQuery"
-        },
-        "definition": "label_values({__name__=~\"(ucm:hicache_.*|sglang:(load_back_duration_seconds_count|hicache_backup_duration_seconds_count|storage_prefetch_unfulfilled_tokens_total))\",job=~\"$job\",instance=~\"$instance\"}, tp_rank)",
-        "refresh": 2,
-        "includeAll": true,
-        "allValue": ".*",
-        "multi": true,
-        "current": {
-          "text": "All",
-          "value": "$__all"
-        }
+        "hide": 0,
+        "label": "View",
+        "multi": false,
+        "name": "perWorker",
+        "options": [
+          {
+            "selected": true,
+            "text": "Aggregated",
+            "value": "instance"
+          },
+          {
+            "selected": false,
+            "text": "Per Worker",
+            "value": "instance, dp_rank, pp_rank, tp_rank"
+          }
+        ],
+        "query": "Aggregated : instance,Per Worker : instance\\, dp_rank\\, pp_rank\\, tp_rank",
+        "queryValue": "",
+        "skipUrlSync": false,
+        "type": "custom"
       }
     ]
   },
@@ -317,8 +278,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum by (model_name, instance) (rate(ucm:hicache_load_bytes_total{dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) / 1e9",
-          "legendFormat": "UCM Store Read",
+          "expr": "sum by (model_name, ${perWorker:raw}) (rate(ucm:hicache_load_bytes_total{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) / 1e9",
+          "legendFormat": "UCM Store Read {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "A"
         },
@@ -328,8 +289,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum by (model_name, instance) (rate(ucm:hicache_dump_bytes_total{dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) / 1e9",
-          "legendFormat": "UCM Store Write",
+          "expr": "sum by (model_name, ${perWorker:raw}) (rate(ucm:hicache_dump_bytes_total{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) / 1e9",
+          "legendFormat": "UCM Store Write {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "B"
         },
@@ -339,8 +300,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum by (instance) (rate(sglang:hicache_backup_bytes_total{job=~\"$job\",instance=~\"$instance\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) / 1e9",
-          "legendFormat": "SGLang GPU to Host",
+          "expr": "sum by (${perWorker:raw}) (rate(sglang:hicache_backup_bytes_total{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval])) / 1e9",
+          "legendFormat": "SGLang GPU to Host {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "C"
         },
@@ -350,8 +311,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum by (instance) (rate(sglang:load_back_bytes_total{job=~\"$job\",instance=~\"$instance\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) / 1e9",
-          "legendFormat": "SGLang Host to GPU",
+          "expr": "sum by (${perWorker:raw}) (rate(sglang:load_back_bytes_total{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval])) / 1e9",
+          "legendFormat": "SGLang Host to GPU {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "D"
         }
@@ -461,8 +422,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum by (model_name, instance) (rate(ucm:hicache_interface_batch_exists_duration_ms_sum{dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) / (sum by (model_name, instance) (rate(ucm:hicache_interface_batch_exists_duration_ms_count{dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
-          "legendFormat": "Avg",
+          "expr": "sum by (model_name, ${perWorker:raw}) (rate(ucm:hicache_interface_batch_exists_duration_ms_sum{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) / (sum by (model_name, ${perWorker:raw}) (rate(ucm:hicache_interface_batch_exists_duration_ms_count{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
+          "legendFormat": "Avg {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "A"
         },
@@ -472,8 +433,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.5, sum by (le, model_name, instance) (rate(ucm:hicache_interface_batch_exists_duration_ms_bucket{dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval]))) and (sum by (model_name, instance) (rate(ucm:hicache_interface_batch_exists_duration_ms_count{dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
-          "legendFormat": "P50",
+          "expr": "histogram_quantile(0.5, sum by (le, model_name, ${perWorker:raw}) (rate(ucm:hicache_interface_batch_exists_duration_ms_bucket{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval]))) and (sum by (model_name, ${perWorker:raw}) (rate(ucm:hicache_interface_batch_exists_duration_ms_count{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
+          "legendFormat": "P50 {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "B"
         },
@@ -483,8 +444,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.9, sum by (le, model_name, instance) (rate(ucm:hicache_interface_batch_exists_duration_ms_bucket{dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval]))) and (sum by (model_name, instance) (rate(ucm:hicache_interface_batch_exists_duration_ms_count{dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
-          "legendFormat": "P90",
+          "expr": "histogram_quantile(0.9, sum by (le, model_name, ${perWorker:raw}) (rate(ucm:hicache_interface_batch_exists_duration_ms_bucket{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval]))) and (sum by (model_name, ${perWorker:raw}) (rate(ucm:hicache_interface_batch_exists_duration_ms_count{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
+          "legendFormat": "P90 {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "C"
         },
@@ -494,8 +455,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.99, sum by (le, model_name, instance) (rate(ucm:hicache_interface_batch_exists_duration_ms_bucket{dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval]))) and (sum by (model_name, instance) (rate(ucm:hicache_interface_batch_exists_duration_ms_count{dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
-          "legendFormat": "P99",
+          "expr": "histogram_quantile(0.99, sum by (le, model_name, ${perWorker:raw}) (rate(ucm:hicache_interface_batch_exists_duration_ms_bucket{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval]))) and (sum by (model_name, ${perWorker:raw}) (rate(ucm:hicache_interface_batch_exists_duration_ms_count{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
+          "legendFormat": "P99 {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "D"
         }
@@ -592,8 +553,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum by (model_name, instance) (rate(ucm:hicache_interface_batch_exists_v2_duration_ms_sum{dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) / (sum by (model_name, instance) (rate(ucm:hicache_interface_batch_exists_v2_duration_ms_count{dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
-          "legendFormat": "Avg",
+          "expr": "sum by (model_name, ${perWorker:raw}) (rate(ucm:hicache_interface_batch_exists_v2_duration_ms_sum{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) / (sum by (model_name, ${perWorker:raw}) (rate(ucm:hicache_interface_batch_exists_v2_duration_ms_count{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
+          "legendFormat": "Avg {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "A"
         },
@@ -603,8 +564,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.5, sum by (le, model_name, instance) (rate(ucm:hicache_interface_batch_exists_v2_duration_ms_bucket{dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval]))) and (sum by (model_name, instance) (rate(ucm:hicache_interface_batch_exists_v2_duration_ms_count{dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
-          "legendFormat": "P50",
+          "expr": "histogram_quantile(0.5, sum by (le, model_name, ${perWorker:raw}) (rate(ucm:hicache_interface_batch_exists_v2_duration_ms_bucket{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval]))) and (sum by (model_name, ${perWorker:raw}) (rate(ucm:hicache_interface_batch_exists_v2_duration_ms_count{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
+          "legendFormat": "P50 {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "B"
         },
@@ -614,8 +575,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.9, sum by (le, model_name, instance) (rate(ucm:hicache_interface_batch_exists_v2_duration_ms_bucket{dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval]))) and (sum by (model_name, instance) (rate(ucm:hicache_interface_batch_exists_v2_duration_ms_count{dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
-          "legendFormat": "P90",
+          "expr": "histogram_quantile(0.9, sum by (le, model_name, ${perWorker:raw}) (rate(ucm:hicache_interface_batch_exists_v2_duration_ms_bucket{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval]))) and (sum by (model_name, ${perWorker:raw}) (rate(ucm:hicache_interface_batch_exists_v2_duration_ms_count{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
+          "legendFormat": "P90 {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "C"
         },
@@ -625,8 +586,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.99, sum by (le, model_name, instance) (rate(ucm:hicache_interface_batch_exists_v2_duration_ms_bucket{dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval]))) and (sum by (model_name, instance) (rate(ucm:hicache_interface_batch_exists_v2_duration_ms_count{dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
-          "legendFormat": "P99",
+          "expr": "histogram_quantile(0.99, sum by (le, model_name, ${perWorker:raw}) (rate(ucm:hicache_interface_batch_exists_v2_duration_ms_bucket{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval]))) and (sum by (model_name, ${perWorker:raw}) (rate(ucm:hicache_interface_batch_exists_v2_duration_ms_count{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
+          "legendFormat": "P99 {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "D"
         }
@@ -723,8 +684,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum by (model_name, instance) (rate(ucm:hicache_interface_batch_get_v1_duration_ms_sum{dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) / (sum by (model_name, instance) (rate(ucm:hicache_interface_batch_get_v1_duration_ms_count{dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
-          "legendFormat": "Avg",
+          "expr": "sum by (model_name, ${perWorker:raw}) (rate(ucm:hicache_interface_batch_get_v1_duration_ms_sum{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) / (sum by (model_name, ${perWorker:raw}) (rate(ucm:hicache_interface_batch_get_v1_duration_ms_count{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
+          "legendFormat": "Avg {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "A"
         },
@@ -734,8 +695,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.5, sum by (le, model_name, instance) (rate(ucm:hicache_interface_batch_get_v1_duration_ms_bucket{dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval]))) and (sum by (model_name, instance) (rate(ucm:hicache_interface_batch_get_v1_duration_ms_count{dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
-          "legendFormat": "P50",
+          "expr": "histogram_quantile(0.5, sum by (le, model_name, ${perWorker:raw}) (rate(ucm:hicache_interface_batch_get_v1_duration_ms_bucket{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval]))) and (sum by (model_name, ${perWorker:raw}) (rate(ucm:hicache_interface_batch_get_v1_duration_ms_count{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
+          "legendFormat": "P50 {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "B"
         },
@@ -745,8 +706,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.9, sum by (le, model_name, instance) (rate(ucm:hicache_interface_batch_get_v1_duration_ms_bucket{dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval]))) and (sum by (model_name, instance) (rate(ucm:hicache_interface_batch_get_v1_duration_ms_count{dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
-          "legendFormat": "P90",
+          "expr": "histogram_quantile(0.9, sum by (le, model_name, ${perWorker:raw}) (rate(ucm:hicache_interface_batch_get_v1_duration_ms_bucket{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval]))) and (sum by (model_name, ${perWorker:raw}) (rate(ucm:hicache_interface_batch_get_v1_duration_ms_count{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
+          "legendFormat": "P90 {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "C"
         },
@@ -756,8 +717,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.99, sum by (le, model_name, instance) (rate(ucm:hicache_interface_batch_get_v1_duration_ms_bucket{dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval]))) and (sum by (model_name, instance) (rate(ucm:hicache_interface_batch_get_v1_duration_ms_count{dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
-          "legendFormat": "P99",
+          "expr": "histogram_quantile(0.99, sum by (le, model_name, ${perWorker:raw}) (rate(ucm:hicache_interface_batch_get_v1_duration_ms_bucket{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval]))) and (sum by (model_name, ${perWorker:raw}) (rate(ucm:hicache_interface_batch_get_v1_duration_ms_count{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
+          "legendFormat": "P99 {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "D"
         }
@@ -854,8 +815,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum by (model_name, instance) (rate(ucm:hicache_interface_batch_get_v2_duration_ms_sum{dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) / (sum by (model_name, instance) (rate(ucm:hicache_interface_batch_get_v2_duration_ms_count{dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
-          "legendFormat": "Avg",
+          "expr": "sum by (model_name, ${perWorker:raw}) (rate(ucm:hicache_interface_batch_get_v2_duration_ms_sum{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) / (sum by (model_name, ${perWorker:raw}) (rate(ucm:hicache_interface_batch_get_v2_duration_ms_count{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
+          "legendFormat": "Avg {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "A"
         },
@@ -865,8 +826,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.5, sum by (le, model_name, instance) (rate(ucm:hicache_interface_batch_get_v2_duration_ms_bucket{dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval]))) and (sum by (model_name, instance) (rate(ucm:hicache_interface_batch_get_v2_duration_ms_count{dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
-          "legendFormat": "P50",
+          "expr": "histogram_quantile(0.5, sum by (le, model_name, ${perWorker:raw}) (rate(ucm:hicache_interface_batch_get_v2_duration_ms_bucket{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval]))) and (sum by (model_name, ${perWorker:raw}) (rate(ucm:hicache_interface_batch_get_v2_duration_ms_count{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
+          "legendFormat": "P50 {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "B"
         },
@@ -876,8 +837,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.9, sum by (le, model_name, instance) (rate(ucm:hicache_interface_batch_get_v2_duration_ms_bucket{dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval]))) and (sum by (model_name, instance) (rate(ucm:hicache_interface_batch_get_v2_duration_ms_count{dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
-          "legendFormat": "P90",
+          "expr": "histogram_quantile(0.9, sum by (le, model_name, ${perWorker:raw}) (rate(ucm:hicache_interface_batch_get_v2_duration_ms_bucket{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval]))) and (sum by (model_name, ${perWorker:raw}) (rate(ucm:hicache_interface_batch_get_v2_duration_ms_count{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
+          "legendFormat": "P90 {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "C"
         },
@@ -887,8 +848,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.99, sum by (le, model_name, instance) (rate(ucm:hicache_interface_batch_get_v2_duration_ms_bucket{dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval]))) and (sum by (model_name, instance) (rate(ucm:hicache_interface_batch_get_v2_duration_ms_count{dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
-          "legendFormat": "P99",
+          "expr": "histogram_quantile(0.99, sum by (le, model_name, ${perWorker:raw}) (rate(ucm:hicache_interface_batch_get_v2_duration_ms_bucket{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval]))) and (sum by (model_name, ${perWorker:raw}) (rate(ucm:hicache_interface_batch_get_v2_duration_ms_count{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
+          "legendFormat": "P99 {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "D"
         }
@@ -985,8 +946,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum by (model_name, instance) (rate(ucm:hicache_interface_batch_set_v1_duration_ms_sum{dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) / (sum by (model_name, instance) (rate(ucm:hicache_interface_batch_set_v1_duration_ms_count{dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
-          "legendFormat": "Avg",
+          "expr": "sum by (model_name, ${perWorker:raw}) (rate(ucm:hicache_interface_batch_set_v1_duration_ms_sum{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) / (sum by (model_name, ${perWorker:raw}) (rate(ucm:hicache_interface_batch_set_v1_duration_ms_count{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
+          "legendFormat": "Avg {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "A"
         },
@@ -996,8 +957,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.5, sum by (le, model_name, instance) (rate(ucm:hicache_interface_batch_set_v1_duration_ms_bucket{dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval]))) and (sum by (model_name, instance) (rate(ucm:hicache_interface_batch_set_v1_duration_ms_count{dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
-          "legendFormat": "P50",
+          "expr": "histogram_quantile(0.5, sum by (le, model_name, ${perWorker:raw}) (rate(ucm:hicache_interface_batch_set_v1_duration_ms_bucket{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval]))) and (sum by (model_name, ${perWorker:raw}) (rate(ucm:hicache_interface_batch_set_v1_duration_ms_count{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
+          "legendFormat": "P50 {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "B"
         },
@@ -1007,8 +968,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.9, sum by (le, model_name, instance) (rate(ucm:hicache_interface_batch_set_v1_duration_ms_bucket{dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval]))) and (sum by (model_name, instance) (rate(ucm:hicache_interface_batch_set_v1_duration_ms_count{dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
-          "legendFormat": "P90",
+          "expr": "histogram_quantile(0.9, sum by (le, model_name, ${perWorker:raw}) (rate(ucm:hicache_interface_batch_set_v1_duration_ms_bucket{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval]))) and (sum by (model_name, ${perWorker:raw}) (rate(ucm:hicache_interface_batch_set_v1_duration_ms_count{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
+          "legendFormat": "P90 {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "C"
         },
@@ -1018,8 +979,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.99, sum by (le, model_name, instance) (rate(ucm:hicache_interface_batch_set_v1_duration_ms_bucket{dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval]))) and (sum by (model_name, instance) (rate(ucm:hicache_interface_batch_set_v1_duration_ms_count{dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
-          "legendFormat": "P99",
+          "expr": "histogram_quantile(0.99, sum by (le, model_name, ${perWorker:raw}) (rate(ucm:hicache_interface_batch_set_v1_duration_ms_bucket{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval]))) and (sum by (model_name, ${perWorker:raw}) (rate(ucm:hicache_interface_batch_set_v1_duration_ms_count{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
+          "legendFormat": "P99 {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "D"
         }
@@ -1116,8 +1077,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum by (model_name, instance) (rate(ucm:hicache_interface_batch_set_v2_duration_ms_sum{dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) / (sum by (model_name, instance) (rate(ucm:hicache_interface_batch_set_v2_duration_ms_count{dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
-          "legendFormat": "Avg",
+          "expr": "sum by (model_name, ${perWorker:raw}) (rate(ucm:hicache_interface_batch_set_v2_duration_ms_sum{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) / (sum by (model_name, ${perWorker:raw}) (rate(ucm:hicache_interface_batch_set_v2_duration_ms_count{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
+          "legendFormat": "Avg {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "A"
         },
@@ -1127,8 +1088,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.5, sum by (le, model_name, instance) (rate(ucm:hicache_interface_batch_set_v2_duration_ms_bucket{dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval]))) and (sum by (model_name, instance) (rate(ucm:hicache_interface_batch_set_v2_duration_ms_count{dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
-          "legendFormat": "P50",
+          "expr": "histogram_quantile(0.5, sum by (le, model_name, ${perWorker:raw}) (rate(ucm:hicache_interface_batch_set_v2_duration_ms_bucket{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval]))) and (sum by (model_name, ${perWorker:raw}) (rate(ucm:hicache_interface_batch_set_v2_duration_ms_count{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
+          "legendFormat": "P50 {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "B"
         },
@@ -1138,8 +1099,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.9, sum by (le, model_name, instance) (rate(ucm:hicache_interface_batch_set_v2_duration_ms_bucket{dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval]))) and (sum by (model_name, instance) (rate(ucm:hicache_interface_batch_set_v2_duration_ms_count{dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
-          "legendFormat": "P90",
+          "expr": "histogram_quantile(0.9, sum by (le, model_name, ${perWorker:raw}) (rate(ucm:hicache_interface_batch_set_v2_duration_ms_bucket{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval]))) and (sum by (model_name, ${perWorker:raw}) (rate(ucm:hicache_interface_batch_set_v2_duration_ms_count{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
+          "legendFormat": "P90 {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "C"
         },
@@ -1149,8 +1110,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.99, sum by (le, model_name, instance) (rate(ucm:hicache_interface_batch_set_v2_duration_ms_bucket{dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval]))) and (sum by (model_name, instance) (rate(ucm:hicache_interface_batch_set_v2_duration_ms_count{dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
-          "legendFormat": "P99",
+          "expr": "histogram_quantile(0.99, sum by (le, model_name, ${perWorker:raw}) (rate(ucm:hicache_interface_batch_set_v2_duration_ms_bucket{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval]))) and (sum by (model_name, ${perWorker:raw}) (rate(ucm:hicache_interface_batch_set_v2_duration_ms_count{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
+          "legendFormat": "P99 {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "D"
         }
@@ -1176,7 +1137,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "Maximum used-to-total host cache token ratio across exported rank series for each instance and model.",
+      "description": "Host cache token utilization per worker, or the maximum across workers in Aggregated view.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -1260,8 +1221,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "max by (model_name, instance) (sglang:hicache_host_used_tokens{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"} / (sglang:hicache_host_total_tokens{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"} > 0))",
-          "legendFormat": "Max",
+          "expr": "max by (model_name, ${perWorker:raw}) (sglang:hicache_host_used_tokens{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"} / (sglang:hicache_host_total_tokens{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"} > 0))",
+          "legendFormat": "Max {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "A"
         }
@@ -1358,8 +1319,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum by (instance) (rate(sglang:load_back_duration_seconds_sum{job=~\"$job\",instance=~\"$instance\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) / (sum by (instance) (rate(sglang:load_back_duration_seconds_count{job=~\"$job\",instance=~\"$instance\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) > 0)",
-          "legendFormat": "Avg",
+          "expr": "sum by (${perWorker:raw}) (rate(sglang:load_back_duration_seconds_sum{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval])) / (sum by (${perWorker:raw}) (rate(sglang:load_back_duration_seconds_count{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
+          "legendFormat": "Avg {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "A"
         },
@@ -1369,8 +1330,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.5, sum by (le, instance) (rate(sglang:load_back_duration_seconds_bucket{job=~\"$job\",instance=~\"$instance\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval]))) and (sum by (instance) (rate(sglang:load_back_duration_seconds_count{job=~\"$job\",instance=~\"$instance\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) > 0)",
-          "legendFormat": "P50",
+          "expr": "histogram_quantile(0.5, sum by (le, ${perWorker:raw}) (rate(sglang:load_back_duration_seconds_bucket{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval]))) and (sum by (${perWorker:raw}) (rate(sglang:load_back_duration_seconds_count{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
+          "legendFormat": "P50 {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "B"
         },
@@ -1380,8 +1341,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.9, sum by (le, instance) (rate(sglang:load_back_duration_seconds_bucket{job=~\"$job\",instance=~\"$instance\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval]))) and (sum by (instance) (rate(sglang:load_back_duration_seconds_count{job=~\"$job\",instance=~\"$instance\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) > 0)",
-          "legendFormat": "P90",
+          "expr": "histogram_quantile(0.9, sum by (le, ${perWorker:raw}) (rate(sglang:load_back_duration_seconds_bucket{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval]))) and (sum by (${perWorker:raw}) (rate(sglang:load_back_duration_seconds_count{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
+          "legendFormat": "P90 {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "C"
         },
@@ -1391,8 +1352,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.99, sum by (le, instance) (rate(sglang:load_back_duration_seconds_bucket{job=~\"$job\",instance=~\"$instance\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval]))) and (sum by (instance) (rate(sglang:load_back_duration_seconds_count{job=~\"$job\",instance=~\"$instance\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) > 0)",
-          "legendFormat": "P99",
+          "expr": "histogram_quantile(0.99, sum by (le, ${perWorker:raw}) (rate(sglang:load_back_duration_seconds_bucket{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval]))) and (sum by (${perWorker:raw}) (rate(sglang:load_back_duration_seconds_count{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
+          "legendFormat": "P99 {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "D"
         }
@@ -1489,8 +1450,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum by (instance) (rate(sglang:hicache_backup_duration_seconds_sum{job=~\"$job\",instance=~\"$instance\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) / (sum by (instance) (rate(sglang:hicache_backup_duration_seconds_count{job=~\"$job\",instance=~\"$instance\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) > 0)",
-          "legendFormat": "Avg",
+          "expr": "sum by (${perWorker:raw}) (rate(sglang:hicache_backup_duration_seconds_sum{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval])) / (sum by (${perWorker:raw}) (rate(sglang:hicache_backup_duration_seconds_count{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
+          "legendFormat": "Avg {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "A"
         },
@@ -1500,8 +1461,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.5, sum by (le, instance) (rate(sglang:hicache_backup_duration_seconds_bucket{job=~\"$job\",instance=~\"$instance\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval]))) and (sum by (instance) (rate(sglang:hicache_backup_duration_seconds_count{job=~\"$job\",instance=~\"$instance\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) > 0)",
-          "legendFormat": "P50",
+          "expr": "histogram_quantile(0.5, sum by (le, ${perWorker:raw}) (rate(sglang:hicache_backup_duration_seconds_bucket{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval]))) and (sum by (${perWorker:raw}) (rate(sglang:hicache_backup_duration_seconds_count{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
+          "legendFormat": "P50 {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "B"
         },
@@ -1511,8 +1472,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.9, sum by (le, instance) (rate(sglang:hicache_backup_duration_seconds_bucket{job=~\"$job\",instance=~\"$instance\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval]))) and (sum by (instance) (rate(sglang:hicache_backup_duration_seconds_count{job=~\"$job\",instance=~\"$instance\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) > 0)",
-          "legendFormat": "P90",
+          "expr": "histogram_quantile(0.9, sum by (le, ${perWorker:raw}) (rate(sglang:hicache_backup_duration_seconds_bucket{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval]))) and (sum by (${perWorker:raw}) (rate(sglang:hicache_backup_duration_seconds_count{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
+          "legendFormat": "P90 {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "C"
         },
@@ -1522,8 +1483,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.99, sum by (le, instance) (rate(sglang:hicache_backup_duration_seconds_bucket{job=~\"$job\",instance=~\"$instance\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval]))) and (sum by (instance) (rate(sglang:hicache_backup_duration_seconds_count{job=~\"$job\",instance=~\"$instance\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) > 0)",
-          "legendFormat": "P99",
+          "expr": "histogram_quantile(0.99, sum by (le, ${perWorker:raw}) (rate(sglang:hicache_backup_duration_seconds_bucket{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval]))) and (sum by (${perWorker:raw}) (rate(sglang:hicache_backup_duration_seconds_count{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
+          "legendFormat": "P99 {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "D"
         }
@@ -1620,8 +1581,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum by (model_name, instance) (rate(ucm:hicache_storage_prefetch_wait_seconds_sum{dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) / (sum by (model_name, instance) (rate(ucm:hicache_storage_prefetch_wait_seconds_count{dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
-          "legendFormat": "Avg",
+          "expr": "sum by (model_name, ${perWorker:raw}) (rate(ucm:hicache_storage_prefetch_wait_seconds_sum{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) / (sum by (model_name, ${perWorker:raw}) (rate(ucm:hicache_storage_prefetch_wait_seconds_count{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
+          "legendFormat": "Avg {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "A"
         },
@@ -1631,8 +1592,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.5, sum by (le, model_name, instance) (rate(ucm:hicache_storage_prefetch_wait_seconds_bucket{dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval]))) and (sum by (model_name, instance) (rate(ucm:hicache_storage_prefetch_wait_seconds_count{dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
-          "legendFormat": "P50",
+          "expr": "histogram_quantile(0.5, sum by (le, model_name, ${perWorker:raw}) (rate(ucm:hicache_storage_prefetch_wait_seconds_bucket{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval]))) and (sum by (model_name, ${perWorker:raw}) (rate(ucm:hicache_storage_prefetch_wait_seconds_count{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
+          "legendFormat": "P50 {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "B"
         },
@@ -1642,8 +1603,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.9, sum by (le, model_name, instance) (rate(ucm:hicache_storage_prefetch_wait_seconds_bucket{dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval]))) and (sum by (model_name, instance) (rate(ucm:hicache_storage_prefetch_wait_seconds_count{dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
-          "legendFormat": "P90",
+          "expr": "histogram_quantile(0.9, sum by (le, model_name, ${perWorker:raw}) (rate(ucm:hicache_storage_prefetch_wait_seconds_bucket{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval]))) and (sum by (model_name, ${perWorker:raw}) (rate(ucm:hicache_storage_prefetch_wait_seconds_count{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
+          "legendFormat": "P90 {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "C"
         },
@@ -1653,8 +1614,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.99, sum by (le, model_name, instance) (rate(ucm:hicache_storage_prefetch_wait_seconds_bucket{dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval]))) and (sum by (model_name, instance) (rate(ucm:hicache_storage_prefetch_wait_seconds_count{dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\",job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
-          "legendFormat": "P99",
+          "expr": "histogram_quantile(0.99, sum by (le, model_name, ${perWorker:raw}) (rate(ucm:hicache_storage_prefetch_wait_seconds_bucket{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval]))) and (sum by (model_name, ${perWorker:raw}) (rate(ucm:hicache_storage_prefetch_wait_seconds_count{job=~\"$job\",model_name=~\"$model_name\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
+          "legendFormat": "P99 {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "D"
         }
@@ -1751,8 +1712,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum by (instance, reason) (rate(sglang:storage_prefetch_unfulfilled_tokens_total{job=~\"$job\",instance=~\"$instance\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval]))",
-          "legendFormat": "{{reason}}",
+          "expr": "sum by (${perWorker:raw}, reason) (rate(sglang:storage_prefetch_unfulfilled_tokens_total{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{reason}} {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "A"
         }
@@ -1829,7 +1790,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sort_desc(\n  label_replace(sum(increase(ucm:hicache_load_submit_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__range])), \"failure_type\", \"hicache_load_submit_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:hicache_load_wait_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__range])), \"failure_type\", \"hicache_load_wait_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:hicache_dump_submit_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__range])), \"failure_type\", \"hicache_dump_submit_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:hicache_dump_wait_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__range])), \"failure_type\", \"hicache_dump_wait_errors_total\", \"failure_type\", \"^$\")\n)",
+          "expr": "sort_desc(\n  label_replace(sum(increase(ucm:hicache_load_submit_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__range])), \"failure_type\", \"hicache_load_submit_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:hicache_load_wait_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__range])), \"failure_type\", \"hicache_load_wait_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:hicache_dump_submit_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__range])), \"failure_type\", \"hicache_dump_submit_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:hicache_dump_wait_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__range])), \"failure_type\", \"hicache_dump_wait_errors_total\", \"failure_type\", \"^$\")\n)",
           "legendFormat": "{{failure_type}}",
           "range": false,
           "refId": "A",
@@ -1855,7 +1816,7 @@
         }
       ],
       "type": "table",
-      "description": "UCM Store submit and wait errors across the selected workers. Counts use counter increases."
+      "description": "UCM Store submit and wait errors across workers. Counts use counter increases."
     },
     {
       "datasource": {
@@ -1931,7 +1892,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sort_desc(\n  label_replace(sum(increase(ucm:hicache_load_submit_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__range])), \"failure_type\", \"hicache_load_submit_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:hicache_load_wait_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__range])), \"failure_type\", \"hicache_load_wait_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:hicache_dump_submit_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__range])), \"failure_type\", \"hicache_dump_submit_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:hicache_dump_wait_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__range])), \"failure_type\", \"hicache_dump_wait_errors_total\", \"failure_type\", \"^$\")\n)",
+          "expr": "sort_desc(\n  label_replace(sum(increase(ucm:hicache_load_submit_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__range])), \"failure_type\", \"hicache_load_submit_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:hicache_load_wait_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__range])), \"failure_type\", \"hicache_load_wait_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:hicache_dump_submit_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__range])), \"failure_type\", \"hicache_dump_submit_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:hicache_dump_wait_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__range])), \"failure_type\", \"hicache_dump_wait_errors_total\", \"failure_type\", \"^$\")\n)",
           "legendFormat": "{{failure_type}}",
           "range": false,
           "refId": "A",
@@ -1940,7 +1901,7 @@
       ],
       "title": "Failure Ratio by Type",
       "type": "piechart",
-      "description": "UCM Store submit and wait errors across the selected workers. Counts use counter increases."
+      "description": "UCM Store submit and wait errors across workers. Counts use counter increases."
     },
     {
       "datasource": {
@@ -2030,7 +1991,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum(\n  label_replace(sum(increase(ucm:hicache_load_submit_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])), \"failure_type\", \"hicache_load_submit_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:hicache_load_wait_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])), \"failure_type\", \"hicache_load_wait_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:hicache_dump_submit_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])), \"failure_type\", \"hicache_dump_submit_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:hicache_dump_wait_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])), \"failure_type\", \"hicache_dump_wait_errors_total\", \"failure_type\", \"^$\")\n) or vector(0)",
+          "expr": "sum(\n  label_replace(sum(increase(ucm:hicache_load_submit_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])), \"failure_type\", \"hicache_load_submit_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:hicache_load_wait_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])), \"failure_type\", \"hicache_load_wait_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:hicache_dump_submit_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])), \"failure_type\", \"hicache_dump_submit_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:hicache_dump_wait_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])), \"failure_type\", \"hicache_dump_wait_errors_total\", \"failure_type\", \"^$\")\n) or vector(0)",
           "legendFormat": "failures",
           "range": true,
           "refId": "A"
@@ -2038,7 +1999,7 @@
       ],
       "title": "Failure Count Over Time",
       "type": "timeseries",
-      "description": "UCM Store submit and wait errors across the selected workers. Counts use counter increases."
+      "description": "UCM Store submit and wait errors across workers. Counts use counter increases."
     },
     {
       "datasource": {
@@ -2129,8 +2090,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "max by (instance) (rate(sglang:hicache_storage_backup_failed_tokens_total{job=~\"$job\",instance=~\"$instance\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval]))",
-          "legendFormat": "Max",
+          "expr": "max by (${perWorker:raw}) (rate(sglang:hicache_storage_backup_failed_tokens_total{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "Max {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "A"
         }
@@ -2227,8 +2188,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "max by (instance) (rate(sglang:hicache_prefetch_aux_alloc_failed_tokens_total{job=~\"$job\",instance=~\"$instance\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval]))",
-          "legendFormat": "Max",
+          "expr": "max by (${perWorker:raw}) (rate(sglang:hicache_prefetch_aux_alloc_failed_tokens_total{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "Max {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "A"
         }

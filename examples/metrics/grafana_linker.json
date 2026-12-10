@@ -130,70 +130,31 @@
         "regex": ""
       },
       {
-        "name": "dp_rank",
-        "label": "dp_rank",
-        "type": "query",
-        "datasource": {
-          "type": "prometheus",
-          "uid": "${DS_PROMETHEUS}"
-        },
-        "query": {
-          "query": "label_values({__name__=~\"(sglang|ucm):linker_.*\",job=~\"$job\",instance=~\"$instance\"}, dp_rank)",
-          "refId": "StandardVariableQuery"
-        },
-        "definition": "label_values({__name__=~\"(sglang|ucm):linker_.*\",job=~\"$job\",instance=~\"$instance\"}, dp_rank)",
-        "refresh": 2,
-        "includeAll": true,
-        "allValue": ".*",
-        "multi": true,
         "current": {
-          "text": "All",
-          "value": "$__all"
-        }
-      },
-      {
-        "name": "pp_rank",
-        "label": "pp_rank",
-        "type": "query",
-        "datasource": {
-          "type": "prometheus",
-          "uid": "${DS_PROMETHEUS}"
+          "selected": true,
+          "text": "Aggregated",
+          "value": "instance"
         },
-        "query": {
-          "query": "label_values({__name__=~\"(sglang|ucm):linker_.*\",job=~\"$job\",instance=~\"$instance\"}, pp_rank)",
-          "refId": "StandardVariableQuery"
-        },
-        "definition": "label_values({__name__=~\"(sglang|ucm):linker_.*\",job=~\"$job\",instance=~\"$instance\"}, pp_rank)",
-        "refresh": 2,
-        "includeAll": true,
-        "allValue": ".*",
-        "multi": true,
-        "current": {
-          "text": "All",
-          "value": "$__all"
-        }
-      },
-      {
-        "name": "tp_rank",
-        "label": "tp_rank",
-        "type": "query",
-        "datasource": {
-          "type": "prometheus",
-          "uid": "${DS_PROMETHEUS}"
-        },
-        "query": {
-          "query": "label_values({__name__=~\"(sglang|ucm):linker_.*\",job=~\"$job\",instance=~\"$instance\"}, tp_rank)",
-          "refId": "StandardVariableQuery"
-        },
-        "definition": "label_values({__name__=~\"(sglang|ucm):linker_.*\",job=~\"$job\",instance=~\"$instance\"}, tp_rank)",
-        "refresh": 2,
-        "includeAll": true,
-        "allValue": ".*",
-        "multi": true,
-        "current": {
-          "text": "All",
-          "value": "$__all"
-        }
+        "hide": 0,
+        "label": "View",
+        "multi": false,
+        "name": "perWorker",
+        "options": [
+          {
+            "selected": true,
+            "text": "Aggregated",
+            "value": "instance"
+          },
+          {
+            "selected": false,
+            "text": "Per Worker",
+            "value": "instance, dp_rank, pp_rank, tp_rank"
+          }
+        ],
+        "query": "Aggregated : instance,Per Worker : instance\\, dp_rank\\, pp_rank\\, tp_rank",
+        "queryValue": "",
+        "skipUrlSync": false,
+        "type": "custom"
       },
       {
         "name": "load_statistic",
@@ -307,7 +268,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "Load 和 Offload 的成功传输带宽，单位 GB/s。按 UCM Store Adapter 成功传输字节计数的速率计算，物理传输会按 worker 筛选。",
+      "description": "Load 和 Offload 的成功传输带宽，单位 GB/s。按 UCM Store Adapter 成功传输字节计数的速率计算。",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -391,8 +352,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum by (model_name) (rate(ucm:linker_adapter_load_bytes_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) / 1e9",
-          "legendFormat": "Load",
+          "expr": "sum by (model_name, ${perWorker:raw}) (rate(ucm:linker_adapter_load_bytes_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])) / 1e9",
+          "legendFormat": "Load {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "A"
         },
@@ -402,8 +363,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum by (model_name) (rate(ucm:linker_adapter_dump_bytes_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) / 1e9",
-          "legendFormat": "Offload",
+          "expr": "sum by (model_name, ${perWorker:raw}) (rate(ucm:linker_adapter_dump_bytes_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])) / 1e9",
+          "legendFormat": "Offload {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "B"
         }
@@ -500,8 +461,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum by (model_name) (rate(ucm:linker_interface_lookup_duration_ms_sum{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) / sum by (model_name) (rate(ucm:linker_interface_lookup_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval]))",
-          "legendFormat": "avg",
+          "expr": "sum by (model_name, ${perWorker:raw}) (rate(ucm:linker_interface_lookup_duration_ms_sum{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])) / sum by (model_name, ${perWorker:raw}) (rate(ucm:linker_interface_lookup_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval]))",
+          "legendFormat": "avg {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "A"
         },
@@ -511,8 +472,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.5, sum by (le, model_name) (rate(ucm:linker_interface_lookup_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])))",
-          "legendFormat": "p50",
+          "expr": "histogram_quantile(0.5, sum by (le, model_name, ${perWorker:raw}) (rate(ucm:linker_interface_lookup_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])))",
+          "legendFormat": "p50 {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "B"
         },
@@ -522,8 +483,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.9, sum by (le, model_name) (rate(ucm:linker_interface_lookup_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])))",
-          "legendFormat": "p90",
+          "expr": "histogram_quantile(0.9, sum by (le, model_name, ${perWorker:raw}) (rate(ucm:linker_interface_lookup_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])))",
+          "legendFormat": "p90 {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "C"
         },
@@ -533,8 +494,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.99, sum by (le, model_name) (rate(ucm:linker_interface_lookup_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])))",
-          "legendFormat": "p99",
+          "expr": "histogram_quantile(0.99, sum by (le, model_name, ${perWorker:raw}) (rate(ucm:linker_interface_lookup_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])))",
+          "legendFormat": "p99 {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "D"
         }
@@ -631,8 +592,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum by (model_name) (rate(ucm:linker_interface_load_duration_ms_sum{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) / sum by (model_name) (rate(ucm:linker_interface_load_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval]))",
-          "legendFormat": "avg",
+          "expr": "sum by (model_name, ${perWorker:raw}) (rate(ucm:linker_interface_load_duration_ms_sum{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])) / sum by (model_name, ${perWorker:raw}) (rate(ucm:linker_interface_load_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval]))",
+          "legendFormat": "avg {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "A"
         },
@@ -642,8 +603,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.5, sum by (le, model_name) (rate(ucm:linker_interface_load_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])))",
-          "legendFormat": "p50",
+          "expr": "histogram_quantile(0.5, sum by (le, model_name, ${perWorker:raw}) (rate(ucm:linker_interface_load_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])))",
+          "legendFormat": "p50 {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "B"
         },
@@ -653,8 +614,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.9, sum by (le, model_name) (rate(ucm:linker_interface_load_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])))",
-          "legendFormat": "p90",
+          "expr": "histogram_quantile(0.9, sum by (le, model_name, ${perWorker:raw}) (rate(ucm:linker_interface_load_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])))",
+          "legendFormat": "p90 {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "C"
         },
@@ -664,8 +625,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.99, sum by (le, model_name) (rate(ucm:linker_interface_load_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])))",
-          "legendFormat": "p99",
+          "expr": "histogram_quantile(0.99, sum by (le, model_name, ${perWorker:raw}) (rate(ucm:linker_interface_load_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])))",
+          "legendFormat": "p99 {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "D"
         }
@@ -762,8 +723,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum by (model_name) (rate(ucm:linker_interface_start_layer_wise_loading_duration_ms_sum{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) / sum by (model_name) (rate(ucm:linker_interface_start_layer_wise_loading_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval]))",
-          "legendFormat": "avg",
+          "expr": "sum by (model_name, ${perWorker:raw}) (rate(ucm:linker_interface_start_layer_wise_loading_duration_ms_sum{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])) / sum by (model_name, ${perWorker:raw}) (rate(ucm:linker_interface_start_layer_wise_loading_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval]))",
+          "legendFormat": "avg {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "A"
         },
@@ -773,8 +734,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.5, sum by (le, model_name) (rate(ucm:linker_interface_start_layer_wise_loading_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])))",
-          "legendFormat": "p50",
+          "expr": "histogram_quantile(0.5, sum by (le, model_name, ${perWorker:raw}) (rate(ucm:linker_interface_start_layer_wise_loading_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])))",
+          "legendFormat": "p50 {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "B"
         },
@@ -784,8 +745,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.9, sum by (le, model_name) (rate(ucm:linker_interface_start_layer_wise_loading_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])))",
-          "legendFormat": "p90",
+          "expr": "histogram_quantile(0.9, sum by (le, model_name, ${perWorker:raw}) (rate(ucm:linker_interface_start_layer_wise_loading_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])))",
+          "legendFormat": "p90 {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "C"
         },
@@ -795,8 +756,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.99, sum by (le, model_name) (rate(ucm:linker_interface_start_layer_wise_loading_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])))",
-          "legendFormat": "p99",
+          "expr": "histogram_quantile(0.99, sum by (le, model_name, ${perWorker:raw}) (rate(ucm:linker_interface_start_layer_wise_loading_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])))",
+          "legendFormat": "p99 {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "D"
         }
@@ -893,8 +854,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum by (model_name) (rate(ucm:linker_interface_finish_layer_wise_loading_duration_ms_sum{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) / sum by (model_name) (rate(ucm:linker_interface_finish_layer_wise_loading_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval]))",
-          "legendFormat": "avg",
+          "expr": "sum by (model_name, ${perWorker:raw}) (rate(ucm:linker_interface_finish_layer_wise_loading_duration_ms_sum{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])) / sum by (model_name, ${perWorker:raw}) (rate(ucm:linker_interface_finish_layer_wise_loading_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval]))",
+          "legendFormat": "avg {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "A"
         },
@@ -904,8 +865,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.5, sum by (le, model_name) (rate(ucm:linker_interface_finish_layer_wise_loading_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])))",
-          "legendFormat": "p50",
+          "expr": "histogram_quantile(0.5, sum by (le, model_name, ${perWorker:raw}) (rate(ucm:linker_interface_finish_layer_wise_loading_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])))",
+          "legendFormat": "p50 {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "B"
         },
@@ -915,8 +876,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.9, sum by (le, model_name) (rate(ucm:linker_interface_finish_layer_wise_loading_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])))",
-          "legendFormat": "p90",
+          "expr": "histogram_quantile(0.9, sum by (le, model_name, ${perWorker:raw}) (rate(ucm:linker_interface_finish_layer_wise_loading_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])))",
+          "legendFormat": "p90 {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "C"
         },
@@ -926,8 +887,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.99, sum by (le, model_name) (rate(ucm:linker_interface_finish_layer_wise_loading_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])))",
-          "legendFormat": "p99",
+          "expr": "histogram_quantile(0.99, sum by (le, model_name, ${perWorker:raw}) (rate(ucm:linker_interface_finish_layer_wise_loading_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])))",
+          "legendFormat": "p99 {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "D"
         }
@@ -1024,8 +985,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum by (model_name) (rate(ucm:linker_load_layer_duration_ms_sum{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) / sum by (model_name) (rate(ucm:linker_load_layer_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval]))",
-          "legendFormat": "avg",
+          "expr": "sum by (model_name, ${perWorker:raw}) (rate(ucm:linker_load_layer_duration_ms_sum{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])) / sum by (model_name, ${perWorker:raw}) (rate(ucm:linker_load_layer_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval]))",
+          "legendFormat": "avg {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "A"
         },
@@ -1035,8 +996,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.5, sum by (le, model_name) (rate(ucm:linker_load_layer_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])))",
-          "legendFormat": "p50",
+          "expr": "histogram_quantile(0.5, sum by (le, model_name, ${perWorker:raw}) (rate(ucm:linker_load_layer_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])))",
+          "legendFormat": "p50 {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "B"
         },
@@ -1046,8 +1007,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.9, sum by (le, model_name) (rate(ucm:linker_load_layer_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])))",
-          "legendFormat": "p90",
+          "expr": "histogram_quantile(0.9, sum by (le, model_name, ${perWorker:raw}) (rate(ucm:linker_load_layer_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])))",
+          "legendFormat": "p90 {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "C"
         },
@@ -1057,8 +1018,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.99, sum by (le, model_name) (rate(ucm:linker_load_layer_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])))",
-          "legendFormat": "p99",
+          "expr": "histogram_quantile(0.99, sum by (le, model_name, ${perWorker:raw}) (rate(ucm:linker_load_layer_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])))",
+          "legendFormat": "p99 {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "D"
         }
@@ -1155,8 +1116,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum by (model_name) (rate(ucm:linker_interface_offload_duration_ms_sum{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) / sum by (model_name) (rate(ucm:linker_interface_offload_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval]))",
-          "legendFormat": "avg",
+          "expr": "sum by (model_name, ${perWorker:raw}) (rate(ucm:linker_interface_offload_duration_ms_sum{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])) / sum by (model_name, ${perWorker:raw}) (rate(ucm:linker_interface_offload_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval]))",
+          "legendFormat": "avg {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "A"
         },
@@ -1166,8 +1127,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.5, sum by (le, model_name) (rate(ucm:linker_interface_offload_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])))",
-          "legendFormat": "p50",
+          "expr": "histogram_quantile(0.5, sum by (le, model_name, ${perWorker:raw}) (rate(ucm:linker_interface_offload_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])))",
+          "legendFormat": "p50 {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "B"
         },
@@ -1177,8 +1138,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.9, sum by (le, model_name) (rate(ucm:linker_interface_offload_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])))",
-          "legendFormat": "p90",
+          "expr": "histogram_quantile(0.9, sum by (le, model_name, ${perWorker:raw}) (rate(ucm:linker_interface_offload_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])))",
+          "legendFormat": "p90 {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "C"
         },
@@ -1188,8 +1149,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.99, sum by (le, model_name) (rate(ucm:linker_interface_offload_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])))",
-          "legendFormat": "p99",
+          "expr": "histogram_quantile(0.99, sum by (le, model_name, ${perWorker:raw}) (rate(ucm:linker_interface_offload_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])))",
+          "legendFormat": "p99 {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "D"
         }
@@ -1333,8 +1294,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "label_replace((sum by (model_name) (rate(ucm:linker_load_queue_duration_ms_sum{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) / (sum by (model_name) (rate(ucm:linker_load_queue_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) > 0)), \"statistic\", \"Avg\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${load_statistic}\", \"\", \"\"), \"statistic\", \"Avg\", \"selection\", \"^(Avg|All)$\")",
-          "legendFormat": "Queue (Avg)",
+          "expr": "label_replace((sum by (model_name, ${perWorker:raw}) (rate(ucm:linker_load_queue_duration_ms_sum{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])) / (sum by (model_name, ${perWorker:raw}) (rate(ucm:linker_load_queue_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])) > 0)), \"statistic\", \"Avg\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${load_statistic}\", \"\", \"\"), \"statistic\", \"Avg\", \"selection\", \"^(Avg|All)$\")",
+          "legendFormat": "Queue (Avg) {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "A"
         },
@@ -1344,8 +1305,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "label_replace((sum by (model_name) (rate(ucm:linker_load_prepare_duration_ms_sum{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) / (sum by (model_name) (rate(ucm:linker_load_prepare_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) > 0)), \"statistic\", \"Avg\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${load_statistic}\", \"\", \"\"), \"statistic\", \"Avg\", \"selection\", \"^(Avg|All)$\")",
-          "legendFormat": "Preparation (Avg)",
+          "expr": "label_replace((sum by (model_name, ${perWorker:raw}) (rate(ucm:linker_load_prepare_duration_ms_sum{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])) / (sum by (model_name, ${perWorker:raw}) (rate(ucm:linker_load_prepare_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])) > 0)), \"statistic\", \"Avg\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${load_statistic}\", \"\", \"\"), \"statistic\", \"Avg\", \"selection\", \"^(Avg|All)$\")",
+          "legendFormat": "Preparation (Avg) {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "B"
         },
@@ -1355,8 +1316,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "label_replace((sum by (model_name) (rate(ucm:linker_load_duration_ms_sum{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) / (sum by (model_name) (rate(ucm:linker_load_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) > 0)), \"statistic\", \"Avg\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${load_statistic}\", \"\", \"\"), \"statistic\", \"Avg\", \"selection\", \"^(Avg|All)$\")",
-          "legendFormat": "Enqueue to Worker Completion (Avg)",
+          "expr": "label_replace((sum by (model_name, ${perWorker:raw}) (rate(ucm:linker_load_duration_ms_sum{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])) / (sum by (model_name, ${perWorker:raw}) (rate(ucm:linker_load_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])) > 0)), \"statistic\", \"Avg\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${load_statistic}\", \"\", \"\"), \"statistic\", \"Avg\", \"selection\", \"^(Avg|All)$\")",
+          "legendFormat": "Enqueue to Worker Completion (Avg) {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "C"
         },
@@ -1366,8 +1327,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "label_replace((histogram_quantile(0.5, sum by (le, model_name) (rate(ucm:linker_load_queue_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval]))) and (sum by (model_name) (increase(ucm:linker_load_queue_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) > 0)), \"statistic\", \"P50\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${load_statistic}\", \"\", \"\"), \"statistic\", \"P50\", \"selection\", \"^(P50|All)$\")",
-          "legendFormat": "Queue (P50)",
+          "expr": "label_replace((histogram_quantile(0.5, sum by (le, model_name, ${perWorker:raw}) (rate(ucm:linker_load_queue_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval]))) and (sum by (model_name, ${perWorker:raw}) (increase(ucm:linker_load_queue_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])) > 0)), \"statistic\", \"P50\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${load_statistic}\", \"\", \"\"), \"statistic\", \"P50\", \"selection\", \"^(P50|All)$\")",
+          "legendFormat": "Queue (P50) {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "D"
         },
@@ -1377,8 +1338,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "label_replace((histogram_quantile(0.5, sum by (le, model_name) (rate(ucm:linker_load_prepare_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval]))) and (sum by (model_name) (increase(ucm:linker_load_prepare_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) > 0)), \"statistic\", \"P50\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${load_statistic}\", \"\", \"\"), \"statistic\", \"P50\", \"selection\", \"^(P50|All)$\")",
-          "legendFormat": "Preparation (P50)",
+          "expr": "label_replace((histogram_quantile(0.5, sum by (le, model_name, ${perWorker:raw}) (rate(ucm:linker_load_prepare_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval]))) and (sum by (model_name, ${perWorker:raw}) (increase(ucm:linker_load_prepare_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])) > 0)), \"statistic\", \"P50\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${load_statistic}\", \"\", \"\"), \"statistic\", \"P50\", \"selection\", \"^(P50|All)$\")",
+          "legendFormat": "Preparation (P50) {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "E"
         },
@@ -1388,8 +1349,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "label_replace((histogram_quantile(0.5, sum by (le, model_name) (rate(ucm:linker_load_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval]))) and (sum by (model_name) (increase(ucm:linker_load_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) > 0)), \"statistic\", \"P50\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${load_statistic}\", \"\", \"\"), \"statistic\", \"P50\", \"selection\", \"^(P50|All)$\")",
-          "legendFormat": "Enqueue to Worker Completion (P50)",
+          "expr": "label_replace((histogram_quantile(0.5, sum by (le, model_name, ${perWorker:raw}) (rate(ucm:linker_load_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval]))) and (sum by (model_name, ${perWorker:raw}) (increase(ucm:linker_load_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])) > 0)), \"statistic\", \"P50\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${load_statistic}\", \"\", \"\"), \"statistic\", \"P50\", \"selection\", \"^(P50|All)$\")",
+          "legendFormat": "Enqueue to Worker Completion (P50) {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "F"
         },
@@ -1399,8 +1360,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "label_replace((histogram_quantile(0.9, sum by (le, model_name) (rate(ucm:linker_load_queue_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval]))) and (sum by (model_name) (increase(ucm:linker_load_queue_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) > 0)), \"statistic\", \"P90\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${load_statistic}\", \"\", \"\"), \"statistic\", \"P90\", \"selection\", \"^(P90|All)$\")",
-          "legendFormat": "Queue (P90)",
+          "expr": "label_replace((histogram_quantile(0.9, sum by (le, model_name, ${perWorker:raw}) (rate(ucm:linker_load_queue_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval]))) and (sum by (model_name, ${perWorker:raw}) (increase(ucm:linker_load_queue_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])) > 0)), \"statistic\", \"P90\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${load_statistic}\", \"\", \"\"), \"statistic\", \"P90\", \"selection\", \"^(P90|All)$\")",
+          "legendFormat": "Queue (P90) {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "G"
         },
@@ -1410,8 +1371,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "label_replace((histogram_quantile(0.9, sum by (le, model_name) (rate(ucm:linker_load_prepare_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval]))) and (sum by (model_name) (increase(ucm:linker_load_prepare_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) > 0)), \"statistic\", \"P90\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${load_statistic}\", \"\", \"\"), \"statistic\", \"P90\", \"selection\", \"^(P90|All)$\")",
-          "legendFormat": "Preparation (P90)",
+          "expr": "label_replace((histogram_quantile(0.9, sum by (le, model_name, ${perWorker:raw}) (rate(ucm:linker_load_prepare_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval]))) and (sum by (model_name, ${perWorker:raw}) (increase(ucm:linker_load_prepare_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])) > 0)), \"statistic\", \"P90\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${load_statistic}\", \"\", \"\"), \"statistic\", \"P90\", \"selection\", \"^(P90|All)$\")",
+          "legendFormat": "Preparation (P90) {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "H"
         },
@@ -1421,8 +1382,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "label_replace((histogram_quantile(0.9, sum by (le, model_name) (rate(ucm:linker_load_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval]))) and (sum by (model_name) (increase(ucm:linker_load_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) > 0)), \"statistic\", \"P90\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${load_statistic}\", \"\", \"\"), \"statistic\", \"P90\", \"selection\", \"^(P90|All)$\")",
-          "legendFormat": "Enqueue to Worker Completion (P90)",
+          "expr": "label_replace((histogram_quantile(0.9, sum by (le, model_name, ${perWorker:raw}) (rate(ucm:linker_load_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval]))) and (sum by (model_name, ${perWorker:raw}) (increase(ucm:linker_load_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])) > 0)), \"statistic\", \"P90\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${load_statistic}\", \"\", \"\"), \"statistic\", \"P90\", \"selection\", \"^(P90|All)$\")",
+          "legendFormat": "Enqueue to Worker Completion (P90) {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "I"
         },
@@ -1432,8 +1393,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "label_replace((histogram_quantile(0.99, sum by (le, model_name) (rate(ucm:linker_load_queue_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval]))) and (sum by (model_name) (increase(ucm:linker_load_queue_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) > 0)), \"statistic\", \"P99\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${load_statistic}\", \"\", \"\"), \"statistic\", \"P99\", \"selection\", \"^(P99|All)$\")",
-          "legendFormat": "Queue (P99)",
+          "expr": "label_replace((histogram_quantile(0.99, sum by (le, model_name, ${perWorker:raw}) (rate(ucm:linker_load_queue_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval]))) and (sum by (model_name, ${perWorker:raw}) (increase(ucm:linker_load_queue_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])) > 0)), \"statistic\", \"P99\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${load_statistic}\", \"\", \"\"), \"statistic\", \"P99\", \"selection\", \"^(P99|All)$\")",
+          "legendFormat": "Queue (P99) {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "J"
         },
@@ -1443,8 +1404,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "label_replace((histogram_quantile(0.99, sum by (le, model_name) (rate(ucm:linker_load_prepare_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval]))) and (sum by (model_name) (increase(ucm:linker_load_prepare_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) > 0)), \"statistic\", \"P99\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${load_statistic}\", \"\", \"\"), \"statistic\", \"P99\", \"selection\", \"^(P99|All)$\")",
-          "legendFormat": "Preparation (P99)",
+          "expr": "label_replace((histogram_quantile(0.99, sum by (le, model_name, ${perWorker:raw}) (rate(ucm:linker_load_prepare_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval]))) and (sum by (model_name, ${perWorker:raw}) (increase(ucm:linker_load_prepare_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])) > 0)), \"statistic\", \"P99\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${load_statistic}\", \"\", \"\"), \"statistic\", \"P99\", \"selection\", \"^(P99|All)$\")",
+          "legendFormat": "Preparation (P99) {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "K"
         },
@@ -1454,8 +1415,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "label_replace((histogram_quantile(0.99, sum by (le, model_name) (rate(ucm:linker_load_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval]))) and (sum by (model_name) (increase(ucm:linker_load_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) > 0)), \"statistic\", \"P99\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${load_statistic}\", \"\", \"\"), \"statistic\", \"P99\", \"selection\", \"^(P99|All)$\")",
-          "legendFormat": "Enqueue to Worker Completion (P99)",
+          "expr": "label_replace((histogram_quantile(0.99, sum by (le, model_name, ${perWorker:raw}) (rate(ucm:linker_load_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval]))) and (sum by (model_name, ${perWorker:raw}) (increase(ucm:linker_load_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])) > 0)), \"statistic\", \"P99\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${load_statistic}\", \"\", \"\"), \"statistic\", \"P99\", \"selection\", \"^(P99|All)$\")",
+          "legendFormat": "Enqueue to Worker Completion (P99) {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "L"
         }
@@ -1465,27 +1426,27 @@
       "links": [
         {
           "title": "Avg",
-          "url": "/d/ucm-sglang-linker/sglang-ucm-linker?${__url_time_range}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${model_name:queryparam}&${instance:queryparam}&${dp_rank:queryparam}&${pp_rank:queryparam}&${tp_rank:queryparam}&${offload_statistic:queryparam}&var-load_statistic=Avg",
+          "url": "/d/ucm-sglang-linker/sglang-ucm-linker?${__url_time_range}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${model_name:queryparam}&${instance:queryparam}&${perWorker:queryparam}&${offload_statistic:queryparam}&var-load_statistic=Avg",
           "targetBlank": false
         },
         {
           "title": "P50",
-          "url": "/d/ucm-sglang-linker/sglang-ucm-linker?${__url_time_range}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${model_name:queryparam}&${instance:queryparam}&${dp_rank:queryparam}&${pp_rank:queryparam}&${tp_rank:queryparam}&${offload_statistic:queryparam}&var-load_statistic=P50",
+          "url": "/d/ucm-sglang-linker/sglang-ucm-linker?${__url_time_range}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${model_name:queryparam}&${instance:queryparam}&${perWorker:queryparam}&${offload_statistic:queryparam}&var-load_statistic=P50",
           "targetBlank": false
         },
         {
           "title": "P90",
-          "url": "/d/ucm-sglang-linker/sglang-ucm-linker?${__url_time_range}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${model_name:queryparam}&${instance:queryparam}&${dp_rank:queryparam}&${pp_rank:queryparam}&${tp_rank:queryparam}&${offload_statistic:queryparam}&var-load_statistic=P90",
+          "url": "/d/ucm-sglang-linker/sglang-ucm-linker?${__url_time_range}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${model_name:queryparam}&${instance:queryparam}&${perWorker:queryparam}&${offload_statistic:queryparam}&var-load_statistic=P90",
           "targetBlank": false
         },
         {
           "title": "P99",
-          "url": "/d/ucm-sglang-linker/sglang-ucm-linker?${__url_time_range}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${model_name:queryparam}&${instance:queryparam}&${dp_rank:queryparam}&${pp_rank:queryparam}&${tp_rank:queryparam}&${offload_statistic:queryparam}&var-load_statistic=P99",
+          "url": "/d/ucm-sglang-linker/sglang-ucm-linker?${__url_time_range}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${model_name:queryparam}&${instance:queryparam}&${perWorker:queryparam}&${offload_statistic:queryparam}&var-load_statistic=P99",
           "targetBlank": false
         },
         {
           "title": "All",
-          "url": "/d/ucm-sglang-linker/sglang-ucm-linker?${__url_time_range}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${model_name:queryparam}&${instance:queryparam}&${dp_rank:queryparam}&${pp_rank:queryparam}&${tp_rank:queryparam}&${offload_statistic:queryparam}&var-load_statistic=All",
+          "url": "/d/ucm-sglang-linker/sglang-ucm-linker?${__url_time_range}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${model_name:queryparam}&${instance:queryparam}&${perWorker:queryparam}&${offload_statistic:queryparam}&var-load_statistic=All",
           "targetBlank": false
         }
       ]
@@ -1626,8 +1587,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "label_replace((sum by (model_name) (rate(ucm:linker_offload_queue_duration_ms_sum{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) / (sum by (model_name) (rate(ucm:linker_offload_queue_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) > 0)), \"statistic\", \"Avg\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${offload_statistic}\", \"\", \"\"), \"statistic\", \"Avg\", \"selection\", \"^(Avg|All)$\")",
-          "legendFormat": "Queue (Avg)",
+          "expr": "label_replace((sum by (model_name, ${perWorker:raw}) (rate(ucm:linker_offload_queue_duration_ms_sum{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])) / (sum by (model_name, ${perWorker:raw}) (rate(ucm:linker_offload_queue_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])) > 0)), \"statistic\", \"Avg\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${offload_statistic}\", \"\", \"\"), \"statistic\", \"Avg\", \"selection\", \"^(Avg|All)$\")",
+          "legendFormat": "Queue (Avg) {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "A"
         },
@@ -1637,8 +1598,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "label_replace((sum by (model_name) (rate(ucm:linker_offload_prepare_duration_ms_sum{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) / (sum by (model_name) (rate(ucm:linker_offload_prepare_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) > 0)), \"statistic\", \"Avg\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${offload_statistic}\", \"\", \"\"), \"statistic\", \"Avg\", \"selection\", \"^(Avg|All)$\")",
-          "legendFormat": "Preparation (Avg)",
+          "expr": "label_replace((sum by (model_name, ${perWorker:raw}) (rate(ucm:linker_offload_prepare_duration_ms_sum{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])) / (sum by (model_name, ${perWorker:raw}) (rate(ucm:linker_offload_prepare_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])) > 0)), \"statistic\", \"Avg\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${offload_statistic}\", \"\", \"\"), \"statistic\", \"Avg\", \"selection\", \"^(Avg|All)$\")",
+          "legendFormat": "Preparation (Avg) {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "B"
         },
@@ -1648,8 +1609,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "label_replace((sum by (model_name) (rate(ucm:linker_offload_duration_ms_sum{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) / (sum by (model_name) (rate(ucm:linker_offload_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) > 0)), \"statistic\", \"Avg\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${offload_statistic}\", \"\", \"\"), \"statistic\", \"Avg\", \"selection\", \"^(Avg|All)$\")",
-          "legendFormat": "Enqueue to Worker Completion (Avg)",
+          "expr": "label_replace((sum by (model_name, ${perWorker:raw}) (rate(ucm:linker_offload_duration_ms_sum{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])) / (sum by (model_name, ${perWorker:raw}) (rate(ucm:linker_offload_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])) > 0)), \"statistic\", \"Avg\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${offload_statistic}\", \"\", \"\"), \"statistic\", \"Avg\", \"selection\", \"^(Avg|All)$\")",
+          "legendFormat": "Enqueue to Worker Completion (Avg) {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "C"
         },
@@ -1659,8 +1620,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "label_replace((histogram_quantile(0.5, sum by (le, model_name) (rate(ucm:linker_offload_queue_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval]))) and (sum by (model_name) (increase(ucm:linker_offload_queue_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) > 0)), \"statistic\", \"P50\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${offload_statistic}\", \"\", \"\"), \"statistic\", \"P50\", \"selection\", \"^(P50|All)$\")",
-          "legendFormat": "Queue (P50)",
+          "expr": "label_replace((histogram_quantile(0.5, sum by (le, model_name, ${perWorker:raw}) (rate(ucm:linker_offload_queue_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval]))) and (sum by (model_name, ${perWorker:raw}) (increase(ucm:linker_offload_queue_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])) > 0)), \"statistic\", \"P50\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${offload_statistic}\", \"\", \"\"), \"statistic\", \"P50\", \"selection\", \"^(P50|All)$\")",
+          "legendFormat": "Queue (P50) {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "D"
         },
@@ -1670,8 +1631,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "label_replace((histogram_quantile(0.5, sum by (le, model_name) (rate(ucm:linker_offload_prepare_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval]))) and (sum by (model_name) (increase(ucm:linker_offload_prepare_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) > 0)), \"statistic\", \"P50\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${offload_statistic}\", \"\", \"\"), \"statistic\", \"P50\", \"selection\", \"^(P50|All)$\")",
-          "legendFormat": "Preparation (P50)",
+          "expr": "label_replace((histogram_quantile(0.5, sum by (le, model_name, ${perWorker:raw}) (rate(ucm:linker_offload_prepare_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval]))) and (sum by (model_name, ${perWorker:raw}) (increase(ucm:linker_offload_prepare_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])) > 0)), \"statistic\", \"P50\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${offload_statistic}\", \"\", \"\"), \"statistic\", \"P50\", \"selection\", \"^(P50|All)$\")",
+          "legendFormat": "Preparation (P50) {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "E"
         },
@@ -1681,8 +1642,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "label_replace((histogram_quantile(0.5, sum by (le, model_name) (rate(ucm:linker_offload_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval]))) and (sum by (model_name) (increase(ucm:linker_offload_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) > 0)), \"statistic\", \"P50\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${offload_statistic}\", \"\", \"\"), \"statistic\", \"P50\", \"selection\", \"^(P50|All)$\")",
-          "legendFormat": "Enqueue to Worker Completion (P50)",
+          "expr": "label_replace((histogram_quantile(0.5, sum by (le, model_name, ${perWorker:raw}) (rate(ucm:linker_offload_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval]))) and (sum by (model_name, ${perWorker:raw}) (increase(ucm:linker_offload_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])) > 0)), \"statistic\", \"P50\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${offload_statistic}\", \"\", \"\"), \"statistic\", \"P50\", \"selection\", \"^(P50|All)$\")",
+          "legendFormat": "Enqueue to Worker Completion (P50) {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "F"
         },
@@ -1692,8 +1653,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "label_replace((histogram_quantile(0.9, sum by (le, model_name) (rate(ucm:linker_offload_queue_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval]))) and (sum by (model_name) (increase(ucm:linker_offload_queue_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) > 0)), \"statistic\", \"P90\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${offload_statistic}\", \"\", \"\"), \"statistic\", \"P90\", \"selection\", \"^(P90|All)$\")",
-          "legendFormat": "Queue (P90)",
+          "expr": "label_replace((histogram_quantile(0.9, sum by (le, model_name, ${perWorker:raw}) (rate(ucm:linker_offload_queue_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval]))) and (sum by (model_name, ${perWorker:raw}) (increase(ucm:linker_offload_queue_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])) > 0)), \"statistic\", \"P90\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${offload_statistic}\", \"\", \"\"), \"statistic\", \"P90\", \"selection\", \"^(P90|All)$\")",
+          "legendFormat": "Queue (P90) {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "G"
         },
@@ -1703,8 +1664,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "label_replace((histogram_quantile(0.9, sum by (le, model_name) (rate(ucm:linker_offload_prepare_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval]))) and (sum by (model_name) (increase(ucm:linker_offload_prepare_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) > 0)), \"statistic\", \"P90\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${offload_statistic}\", \"\", \"\"), \"statistic\", \"P90\", \"selection\", \"^(P90|All)$\")",
-          "legendFormat": "Preparation (P90)",
+          "expr": "label_replace((histogram_quantile(0.9, sum by (le, model_name, ${perWorker:raw}) (rate(ucm:linker_offload_prepare_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval]))) and (sum by (model_name, ${perWorker:raw}) (increase(ucm:linker_offload_prepare_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])) > 0)), \"statistic\", \"P90\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${offload_statistic}\", \"\", \"\"), \"statistic\", \"P90\", \"selection\", \"^(P90|All)$\")",
+          "legendFormat": "Preparation (P90) {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "H"
         },
@@ -1714,8 +1675,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "label_replace((histogram_quantile(0.9, sum by (le, model_name) (rate(ucm:linker_offload_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval]))) and (sum by (model_name) (increase(ucm:linker_offload_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) > 0)), \"statistic\", \"P90\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${offload_statistic}\", \"\", \"\"), \"statistic\", \"P90\", \"selection\", \"^(P90|All)$\")",
-          "legendFormat": "Enqueue to Worker Completion (P90)",
+          "expr": "label_replace((histogram_quantile(0.9, sum by (le, model_name, ${perWorker:raw}) (rate(ucm:linker_offload_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval]))) and (sum by (model_name, ${perWorker:raw}) (increase(ucm:linker_offload_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])) > 0)), \"statistic\", \"P90\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${offload_statistic}\", \"\", \"\"), \"statistic\", \"P90\", \"selection\", \"^(P90|All)$\")",
+          "legendFormat": "Enqueue to Worker Completion (P90) {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "I"
         },
@@ -1725,8 +1686,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "label_replace((histogram_quantile(0.99, sum by (le, model_name) (rate(ucm:linker_offload_queue_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval]))) and (sum by (model_name) (increase(ucm:linker_offload_queue_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) > 0)), \"statistic\", \"P99\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${offload_statistic}\", \"\", \"\"), \"statistic\", \"P99\", \"selection\", \"^(P99|All)$\")",
-          "legendFormat": "Queue (P99)",
+          "expr": "label_replace((histogram_quantile(0.99, sum by (le, model_name, ${perWorker:raw}) (rate(ucm:linker_offload_queue_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval]))) and (sum by (model_name, ${perWorker:raw}) (increase(ucm:linker_offload_queue_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])) > 0)), \"statistic\", \"P99\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${offload_statistic}\", \"\", \"\"), \"statistic\", \"P99\", \"selection\", \"^(P99|All)$\")",
+          "legendFormat": "Queue (P99) {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "J"
         },
@@ -1736,8 +1697,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "label_replace((histogram_quantile(0.99, sum by (le, model_name) (rate(ucm:linker_offload_prepare_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval]))) and (sum by (model_name) (increase(ucm:linker_offload_prepare_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) > 0)), \"statistic\", \"P99\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${offload_statistic}\", \"\", \"\"), \"statistic\", \"P99\", \"selection\", \"^(P99|All)$\")",
-          "legendFormat": "Preparation (P99)",
+          "expr": "label_replace((histogram_quantile(0.99, sum by (le, model_name, ${perWorker:raw}) (rate(ucm:linker_offload_prepare_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval]))) and (sum by (model_name, ${perWorker:raw}) (increase(ucm:linker_offload_prepare_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])) > 0)), \"statistic\", \"P99\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${offload_statistic}\", \"\", \"\"), \"statistic\", \"P99\", \"selection\", \"^(P99|All)$\")",
+          "legendFormat": "Preparation (P99) {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "K"
         },
@@ -1747,8 +1708,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "label_replace((histogram_quantile(0.99, sum by (le, model_name) (rate(ucm:linker_offload_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval]))) and (sum by (model_name) (increase(ucm:linker_offload_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) > 0)), \"statistic\", \"P99\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${offload_statistic}\", \"\", \"\"), \"statistic\", \"P99\", \"selection\", \"^(P99|All)$\")",
-          "legendFormat": "Enqueue to Worker Completion (P99)",
+          "expr": "label_replace((histogram_quantile(0.99, sum by (le, model_name, ${perWorker:raw}) (rate(ucm:linker_offload_duration_ms_bucket{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval]))) and (sum by (model_name, ${perWorker:raw}) (increase(ucm:linker_offload_duration_ms_count{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])) > 0)), \"statistic\", \"P99\", \"\", \"\") and on (statistic) label_replace(label_replace(vector(1), \"selection\", \"${offload_statistic}\", \"\", \"\"), \"statistic\", \"P99\", \"selection\", \"^(P99|All)$\")",
+          "legendFormat": "Enqueue to Worker Completion (P99) {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "L"
         }
@@ -1758,27 +1719,27 @@
       "links": [
         {
           "title": "Avg",
-          "url": "/d/ucm-sglang-linker/sglang-ucm-linker?${__url_time_range}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${model_name:queryparam}&${instance:queryparam}&${dp_rank:queryparam}&${pp_rank:queryparam}&${tp_rank:queryparam}&${load_statistic:queryparam}&var-offload_statistic=Avg",
+          "url": "/d/ucm-sglang-linker/sglang-ucm-linker?${__url_time_range}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${model_name:queryparam}&${instance:queryparam}&${perWorker:queryparam}&${load_statistic:queryparam}&var-offload_statistic=Avg",
           "targetBlank": false
         },
         {
           "title": "P50",
-          "url": "/d/ucm-sglang-linker/sglang-ucm-linker?${__url_time_range}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${model_name:queryparam}&${instance:queryparam}&${dp_rank:queryparam}&${pp_rank:queryparam}&${tp_rank:queryparam}&${load_statistic:queryparam}&var-offload_statistic=P50",
+          "url": "/d/ucm-sglang-linker/sglang-ucm-linker?${__url_time_range}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${model_name:queryparam}&${instance:queryparam}&${perWorker:queryparam}&${load_statistic:queryparam}&var-offload_statistic=P50",
           "targetBlank": false
         },
         {
           "title": "P90",
-          "url": "/d/ucm-sglang-linker/sglang-ucm-linker?${__url_time_range}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${model_name:queryparam}&${instance:queryparam}&${dp_rank:queryparam}&${pp_rank:queryparam}&${tp_rank:queryparam}&${load_statistic:queryparam}&var-offload_statistic=P90",
+          "url": "/d/ucm-sglang-linker/sglang-ucm-linker?${__url_time_range}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${model_name:queryparam}&${instance:queryparam}&${perWorker:queryparam}&${load_statistic:queryparam}&var-offload_statistic=P90",
           "targetBlank": false
         },
         {
           "title": "P99",
-          "url": "/d/ucm-sglang-linker/sglang-ucm-linker?${__url_time_range}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${model_name:queryparam}&${instance:queryparam}&${dp_rank:queryparam}&${pp_rank:queryparam}&${tp_rank:queryparam}&${load_statistic:queryparam}&var-offload_statistic=P99",
+          "url": "/d/ucm-sglang-linker/sglang-ucm-linker?${__url_time_range}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${model_name:queryparam}&${instance:queryparam}&${perWorker:queryparam}&${load_statistic:queryparam}&var-offload_statistic=P99",
           "targetBlank": false
         },
         {
           "title": "All",
-          "url": "/d/ucm-sglang-linker/sglang-ucm-linker?${__url_time_range}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${model_name:queryparam}&${instance:queryparam}&${dp_rank:queryparam}&${pp_rank:queryparam}&${tp_rank:queryparam}&${load_statistic:queryparam}&var-offload_statistic=All",
+          "url": "/d/ucm-sglang-linker/sglang-ucm-linker?${__url_time_range}&${DS_PROMETHEUS:queryparam}&${job:queryparam}&${model_name:queryparam}&${instance:queryparam}&${perWorker:queryparam}&${load_statistic:queryparam}&var-offload_statistic=All",
           "targetBlank": false
         }
       ]
@@ -1872,8 +1833,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum by (instance) (rate(sglang:linker_forward_wait_seconds_sum{job=~\"$job\",instance=~\"$instance\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) / (sum by (instance) (rate(sglang:linker_forward_wait_seconds_count{job=~\"$job\",instance=~\"$instance\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) > 0)",
-          "legendFormat": "Avg {{instance}}",
+          "expr": "sum by (${perWorker:raw}) (rate(sglang:linker_forward_wait_seconds_sum{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval])) / (sum by (${perWorker:raw}) (rate(sglang:linker_forward_wait_seconds_count{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
+          "legendFormat": "Avg {{instance}} {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "A"
         },
@@ -1883,8 +1844,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.95, sum by (le, instance) (rate(sglang:linker_forward_wait_seconds_bucket{job=~\"$job\",instance=~\"$instance\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval]))) and on (instance) (sum by (instance) (rate(sglang:linker_forward_wait_seconds_count{job=~\"$job\",instance=~\"$instance\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) > 0)",
-          "legendFormat": "P95 {{instance}}",
+          "expr": "histogram_quantile(0.95, sum by (le, ${perWorker:raw}) (rate(sglang:linker_forward_wait_seconds_bucket{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval]))) and on (instance) (sum by (${perWorker:raw}) (rate(sglang:linker_forward_wait_seconds_count{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
+          "legendFormat": "P95 {{instance}} {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "B"
         }
@@ -1981,8 +1942,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum by (instance) (rate(sglang:linker_offload_duration_seconds_sum{job=~\"$job\",instance=~\"$instance\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) / (sum by (instance) (rate(sglang:linker_offload_duration_seconds_count{job=~\"$job\",instance=~\"$instance\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) > 0)",
-          "legendFormat": "Avg {{instance}}",
+          "expr": "sum by (${perWorker:raw}) (rate(sglang:linker_offload_duration_seconds_sum{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval])) / (sum by (${perWorker:raw}) (rate(sglang:linker_offload_duration_seconds_count{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
+          "legendFormat": "Avg {{instance}} {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "A"
         },
@@ -1992,8 +1953,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.95, sum by (le, instance) (rate(sglang:linker_offload_duration_seconds_bucket{job=~\"$job\",instance=~\"$instance\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval]))) and on (instance) (sum by (instance) (rate(sglang:linker_offload_duration_seconds_count{job=~\"$job\",instance=~\"$instance\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) > 0)",
-          "legendFormat": "P95 {{instance}}",
+          "expr": "histogram_quantile(0.95, sum by (le, ${perWorker:raw}) (rate(sglang:linker_offload_duration_seconds_bucket{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval]))) and on (instance) (sum by (${perWorker:raw}) (rate(sglang:linker_offload_duration_seconds_count{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
+          "legendFormat": "P95 {{instance}} {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "B"
         }
@@ -2090,8 +2051,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum by (instance) (rate(sglang:linker_finish_wait_seconds_sum{job=~\"$job\",instance=~\"$instance\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) / (sum by (instance) (rate(sglang:linker_finish_wait_seconds_count{job=~\"$job\",instance=~\"$instance\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) > 0)",
-          "legendFormat": "Avg {{instance}}",
+          "expr": "sum by (${perWorker:raw}) (rate(sglang:linker_finish_wait_seconds_sum{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval])) / (sum by (${perWorker:raw}) (rate(sglang:linker_finish_wait_seconds_count{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
+          "legendFormat": "Avg {{instance}} {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "A"
         },
@@ -2101,8 +2062,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.95, sum by (le, instance) (rate(sglang:linker_finish_wait_seconds_bucket{job=~\"$job\",instance=~\"$instance\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval]))) and on (instance) (sum by (instance) (rate(sglang:linker_finish_wait_seconds_count{job=~\"$job\",instance=~\"$instance\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])) > 0)",
-          "legendFormat": "P95 {{instance}}",
+          "expr": "histogram_quantile(0.95, sum by (le, ${perWorker:raw}) (rate(sglang:linker_finish_wait_seconds_bucket{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval]))) and on (instance) (sum by (${perWorker:raw}) (rate(sglang:linker_finish_wait_seconds_count{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval])) > 0)",
+          "legendFormat": "P95 {{instance}} {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "B"
         }
@@ -2200,8 +2161,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "max by (instance) (sglang:linker_offloads_in_flight{job=~\"$job\",instance=~\"$instance\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"})",
-          "legendFormat": "Offloads in Flight {{instance}}",
+          "expr": "max by (${perWorker:raw}) (sglang:linker_offloads_in_flight{job=~\"$job\",instance=~\"$instance\"})",
+          "legendFormat": "Offloads in Flight {{instance}} {{dp_rank}} {{pp_rank}} {{tp_rank}}",
           "range": true,
           "refId": "A"
         }
@@ -2278,7 +2239,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sort_desc(\n  label_replace(sum(increase(ucm:linker_lookup_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__range])), \"failure_type\", \"linker_lookup_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:linker_load_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__range])), \"failure_type\", \"linker_load_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:linker_prefetch_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__range])), \"failure_type\", \"linker_prefetch_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:linker_offload_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__range])), \"failure_type\", \"linker_offload_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:linker_adapter_load_submit_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__range])), \"failure_type\", \"linker_adapter_load_submit_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:linker_load_check_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__range])), \"failure_type\", \"linker_load_check_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:linker_adapter_load_wait_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__range])), \"failure_type\", \"linker_adapter_load_wait_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:linker_adapter_dump_submit_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__range])), \"failure_type\", \"linker_adapter_dump_submit_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:linker_dump_check_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__range])), \"failure_type\", \"linker_dump_check_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:linker_adapter_dump_wait_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__range])), \"failure_type\", \"linker_adapter_dump_wait_errors_total\", \"failure_type\", \"^$\")\n)",
+          "expr": "sort_desc(\n  label_replace(sum(increase(ucm:linker_lookup_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__range])), \"failure_type\", \"linker_lookup_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:linker_load_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__range])), \"failure_type\", \"linker_load_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:linker_prefetch_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__range])), \"failure_type\", \"linker_prefetch_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:linker_offload_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__range])), \"failure_type\", \"linker_offload_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:linker_adapter_load_submit_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__range])), \"failure_type\", \"linker_adapter_load_submit_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:linker_load_check_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__range])), \"failure_type\", \"linker_load_check_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:linker_adapter_load_wait_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__range])), \"failure_type\", \"linker_adapter_load_wait_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:linker_adapter_dump_submit_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__range])), \"failure_type\", \"linker_adapter_dump_submit_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:linker_dump_check_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__range])), \"failure_type\", \"linker_dump_check_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:linker_adapter_dump_wait_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__range])), \"failure_type\", \"linker_adapter_dump_wait_errors_total\", \"failure_type\", \"^$\")\n)",
           "legendFormat": "{{failure_type}}",
           "range": false,
           "refId": "A",
@@ -2380,7 +2341,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sort_desc(\n  label_replace(sum(increase(ucm:linker_lookup_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__range])), \"failure_type\", \"linker_lookup_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:linker_load_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__range])), \"failure_type\", \"linker_load_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:linker_prefetch_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__range])), \"failure_type\", \"linker_prefetch_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:linker_offload_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__range])), \"failure_type\", \"linker_offload_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:linker_adapter_load_submit_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__range])), \"failure_type\", \"linker_adapter_load_submit_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:linker_load_check_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__range])), \"failure_type\", \"linker_load_check_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:linker_adapter_load_wait_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__range])), \"failure_type\", \"linker_adapter_load_wait_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:linker_adapter_dump_submit_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__range])), \"failure_type\", \"linker_adapter_dump_submit_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:linker_dump_check_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__range])), \"failure_type\", \"linker_dump_check_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:linker_adapter_dump_wait_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__range])), \"failure_type\", \"linker_adapter_dump_wait_errors_total\", \"failure_type\", \"^$\")\n)",
+          "expr": "sort_desc(\n  label_replace(sum(increase(ucm:linker_lookup_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__range])), \"failure_type\", \"linker_lookup_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:linker_load_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__range])), \"failure_type\", \"linker_load_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:linker_prefetch_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__range])), \"failure_type\", \"linker_prefetch_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:linker_offload_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__range])), \"failure_type\", \"linker_offload_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:linker_adapter_load_submit_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__range])), \"failure_type\", \"linker_adapter_load_submit_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:linker_load_check_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__range])), \"failure_type\", \"linker_load_check_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:linker_adapter_load_wait_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__range])), \"failure_type\", \"linker_adapter_load_wait_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:linker_adapter_dump_submit_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__range])), \"failure_type\", \"linker_adapter_dump_submit_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:linker_dump_check_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__range])), \"failure_type\", \"linker_dump_check_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:linker_adapter_dump_wait_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__range])), \"failure_type\", \"linker_adapter_dump_wait_errors_total\", \"failure_type\", \"^$\")\n)",
           "legendFormat": "{{failure_type}}",
           "range": false,
           "refId": "A",
@@ -2479,7 +2440,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum(\n  label_replace(sum(increase(ucm:linker_lookup_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])), \"failure_type\", \"linker_lookup_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:linker_load_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])), \"failure_type\", \"linker_load_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:linker_prefetch_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])), \"failure_type\", \"linker_prefetch_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:linker_offload_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])), \"failure_type\", \"linker_offload_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:linker_adapter_load_submit_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])), \"failure_type\", \"linker_adapter_load_submit_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:linker_load_check_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])), \"failure_type\", \"linker_load_check_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:linker_adapter_load_wait_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])), \"failure_type\", \"linker_adapter_load_wait_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:linker_adapter_dump_submit_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])), \"failure_type\", \"linker_adapter_dump_submit_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:linker_dump_check_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])), \"failure_type\", \"linker_dump_check_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:linker_adapter_dump_wait_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\",dp_rank=~\"$dp_rank\",pp_rank=~\"$pp_rank\",tp_rank=~\"$tp_rank\"}[$__rate_interval])), \"failure_type\", \"linker_adapter_dump_wait_errors_total\", \"failure_type\", \"^$\")\n) or vector(0)",
+          "expr": "sum(\n  label_replace(sum(increase(ucm:linker_lookup_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])), \"failure_type\", \"linker_lookup_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:linker_load_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])), \"failure_type\", \"linker_load_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:linker_prefetch_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])), \"failure_type\", \"linker_prefetch_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:linker_offload_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])), \"failure_type\", \"linker_offload_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:linker_adapter_load_submit_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])), \"failure_type\", \"linker_adapter_load_submit_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:linker_load_check_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])), \"failure_type\", \"linker_load_check_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:linker_adapter_load_wait_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])), \"failure_type\", \"linker_adapter_load_wait_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:linker_adapter_dump_submit_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])), \"failure_type\", \"linker_adapter_dump_submit_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:linker_dump_check_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])), \"failure_type\", \"linker_dump_check_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:linker_adapter_dump_wait_errors_total{job=~\"$job\",instance=~\"$instance\",model_name=~\"$model_name\"}[$__rate_interval])), \"failure_type\", \"linker_adapter_dump_wait_errors_total\", \"failure_type\", \"^$\")\n) or vector(0)",
           "legendFormat": "error events",
           "range": true,
           "refId": "A"

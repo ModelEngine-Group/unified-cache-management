@@ -151,6 +151,19 @@ class LinkerMetricsTest(unittest.TestCase):
         self.assertEqual(self.total("linker_adapter_load_submit_errors_total"), 1)
         self.assertEqual(self.total("linker_adapter_load_bytes_total"), 16)
 
+    def test_dump_pages_match_load_pages_while_bytes_cover_every_layer(self):
+        transfer = self.fixture.transfer()
+        prepared = self.adapter.prepare_load([transfer])
+        self.adapter.wait(self.adapter.submit_prepared_load_layer(prepared, 0))
+        self.assertEqual(self.total("linker_adapter_load_pages"), 2)
+        self.assertEqual(self.total("linker_adapter_load_bytes_total"), 16)
+
+        # Dumping both layers of the same two pages stays two pages, not four.
+        self.samples.clear()
+        self.adapter.wait(self.adapter.submit_offload([transfer]))
+        self.assertEqual(self.total("linker_adapter_dump_pages"), 2)
+        self.assertEqual(self.total("linker_adapter_dump_bytes_total"), 32)
+
     def test_partial_submit_failure_drains_success_and_records_failed_attempt(self):
         self.store.dump_data.side_effect = [1, RuntimeError("submit")]
         with self.assertLogs(adapter_module.logger, "ERROR"):
@@ -362,13 +375,19 @@ class LinkerMetricsTest(unittest.TestCase):
 
     def test_linker_logger_identity_config_and_disable(self):
         obj = object.__new__(linker_module.UcmDirectLinker)
-        obj._dp_rank = obj._attn_dp_rank = obj._tp_rank = 0
         obj.page_size = 4
-        obj._dp_rank, obj._attn_dp_rank, obj._tp_rank = 0, 3, 1
+        obj._dp_rank, obj._attn_dp_rank, obj._tp_rank = 5, 3, 1
         obj.adapter = types.SimpleNamespace(
             launch_config={"metrics_config_path": "file.yaml"}
         )
         params = types.SimpleNamespace(enable_metrics=True, pp_rank=2, attn_cp_rank=0)
+        parallel = types.SimpleNamespace(
+            enable_dp_attention=True,
+            attn_dp_rank=3,
+            attn_tp_rank=0,
+            tp_rank=1,
+            pp_rank=0,
+        )
         self.enterContext(
             patch.object(
                 linker_module,
@@ -378,14 +397,7 @@ class LinkerMetricsTest(unittest.TestCase):
             )
         )
         self.enterContext(
-            patch.object(
-                linker_module,
-                "get_parallel",
-                lambda: types.SimpleNamespace(
-                    enable_dp_attention=True, attn_dp_rank=3, attn_tp_rank=0, pp_rank=0
-                ),
-                create=True,
-            )
+            patch.object(linker_module, "get_parallel", lambda: parallel, create=True)
         )
         factory = self.enterContext(
             patch.object(
@@ -394,9 +406,15 @@ class LinkerMetricsTest(unittest.TestCase):
                 return_value=types.SimpleNamespace(config={"counter": []}),
             )
         )
-        obj._init_metrics(params, {"metrics_config_path": "override.yaml"})
+        # Without attention DP every worker keeps its own rank instead of 0.
+        for attention, dp_rank in ((True, 3), (False, 5)):
+            with self.subTest(enable_dp_attention=attention):
+                parallel.enable_dp_attention = attention
+                obj._init_metrics(params, {"metrics_config_path": "override.yaml"})
+                self.assertEqual(
+                    factory.call_args.kwargs["rank_labels"]["dp_rank"], dp_rank
+                )
         self.assertTrue(obj.adapter.metrics_enabled)
-        self.assertEqual(factory.call_args.kwargs["rank_labels"]["dp_rank"], 3)
         self.assertEqual(
             factory.call_args.kwargs["launch_config"]["metrics_config_path"],
             "override.yaml",
@@ -505,6 +523,180 @@ class LinkerMetricsTest(unittest.TestCase):
         )
 
 
+class HiCacheMetricsTest(unittest.TestCase):
+    """HiCache Store I/O samples from measure_io() and the prefetch wait hook."""
+
+    def setUp(self):
+        self.now = 10.0
+        self.samples = []
+        self.enterContext(
+            patch.object(
+                metrics_module,
+                "time",
+                types.SimpleNamespace(perf_counter=lambda: self.now),
+            )
+        )
+        shared = types.ModuleType("ucm.shared.metrics")
+        shared.ucmmetrics = types.SimpleNamespace(update_stats=self.samples.append)
+        self.enterContext(patch.dict(sys.modules, {"ucm.shared.metrics": shared}))
+
+    def measure_io(self, **changes):
+        options = {
+            "enabled": True,
+            "is_set": False,
+            "pages": 2,
+            "byte_count": lambda: 1024,
+        }
+        return metrics_module.measure_io(**{**options, **changes})
+
+    def test_measure_io_records_one_successful_transfer(self):
+        for is_set, prefix in ((False, "hicache_load"), (True, "hicache_dump")):
+            with self.subTest(is_set=is_set):
+                self.samples.clear()
+                with self.measure_io(is_set=is_set) as io:
+                    self.now += 0.5
+                    io.submitted = True
+                self.assertEqual(
+                    self.samples,
+                    [
+                        {
+                            f"{prefix}_requests_total": 1,
+                            f"{prefix}_duration_ms": 500,
+                            f"{prefix}_bytes_total": 1024,
+                            f"{prefix}_pages": 2,
+                            f"{prefix}_bandwidth_gbps": 2.048e-06,
+                        }
+                    ],
+                )
+
+    def test_measure_io_counts_failures_without_successful_bytes(self):
+        for submitted in (False, True):
+            with self.subTest(submitted=submitted):
+                self.samples.clear()
+                with self.assertRaisesRegex(RuntimeError, "Store failed"):
+                    with self.measure_io() as io:
+                        self.now += 0.25
+                        io.submitted = submitted
+                        raise RuntimeError("Store failed")
+                phase = "wait" if submitted else "submit"
+                self.assertEqual(
+                    self.samples,
+                    [
+                        {
+                            "hicache_load_requests_total": 1,
+                            "hicache_load_duration_ms": 250,
+                            f"hicache_load_{phase}_errors_total": 1,
+                        }
+                    ],
+                )
+        # batch_get_v1() catches wait errors itself and only flags the observation.
+        self.samples.clear()
+        with self.measure_io() as io:
+            io.submitted = True
+            io.failed = True
+        self.assertEqual(
+            self.samples,
+            [
+                {
+                    "hicache_load_requests_total": 1,
+                    "hicache_load_duration_ms": 0,
+                    "hicache_load_wait_errors_total": 1,
+                }
+            ],
+        )
+
+    def test_disabled_measure_io_reads_no_clock_and_records_nothing(self):
+        clock = types.SimpleNamespace(
+            perf_counter=Mock(side_effect=AssertionError("clock"))
+        )
+        with patch.object(metrics_module, "time", clock):
+            for enabled, pages in ((False, 2), (True, 0)):
+                with self.subTest(enabled=enabled, pages=pages):
+                    with self.measure_io(enabled=enabled, pages=pages) as io:
+                        io.submitted = True
+                    with self.assertRaisesRegex(RuntimeError, "Store failed"):
+                        with self.measure_io(enabled=enabled, pages=pages):
+                            raise RuntimeError("Store failed")
+        self.assertEqual(self.samples, [])
+
+    def test_measure_io_keeps_store_result_when_byte_count_is_unusable(self):
+        for byte_count in (Mock(side_effect=ValueError("size")), lambda: -1):
+            with self.subTest(byte_count=byte_count):
+                self.samples.clear()
+                with self.assertLogs(metrics_module.logger, "WARNING") as logs:
+                    with self.measure_io(byte_count=byte_count) as io:
+                        io.submitted = True
+                self.assertEqual(self.samples, [])
+                self.assertIn(
+                    "Failed to record HiCache Store I/O metrics", logs.output[0]
+                )
+
+    def prefetch_stats_class(self):
+        class SchedulerReqTimeStats:
+            """Stand-in for SGLang's per-request scheduler timing record."""
+
+            def __init__(self):
+                self.forward_entry_time = 0.0
+                self.storage_prefetch_wait_s = 0.0
+                self._storage_prefetch_wait = types.SimpleNamespace(running=False)
+
+            def set_forward_entry_time(self):
+                self.forward_entry_time = 7.0
+
+        names = ("sglang", "sglang.srt", "sglang.srt.observability")
+        modules = {name: types.ModuleType(name) for name in names}
+        stats = types.ModuleType("sglang.srt.observability.req_time_stats")
+        stats.SchedulerReqTimeStats = SchedulerReqTimeStats
+        modules[stats.__name__] = stats
+        self.enterContext(patch.dict(sys.modules, modules))
+        return SchedulerReqTimeStats
+
+    def test_prefetch_wait_is_recorded_once_on_the_first_forward(self):
+        stats_class = self.prefetch_stats_class()
+        logger = types.SimpleNamespace()
+        self.enterContext(
+            patch.object(metrics_module, "_active_metrics_logger", logger)
+        )
+        for _ in range(2):
+            metrics_module.enable_hicache_prefetch_wait_metrics(logger)
+        for wait, running, expected in (
+            (0.25, False, 1),
+            (0.0, False, 0),
+            (None, False, 0),
+            (0.25, True, 0),
+        ):
+            with self.subTest(wait=wait, running=running):
+                self.samples.clear()
+                stats = stats_class()
+                stats.storage_prefetch_wait_s = wait
+                stats._storage_prefetch_wait.running = running
+                stats.set_forward_entry_time()
+                # A later forward of the same request is not its first.
+                stats.set_forward_entry_time()
+                sample = {"hicache_storage_prefetch_wait_seconds": 0.25}
+                self.assertEqual(self.samples, [sample] * expected)
+                self.assertEqual(stats.forward_entry_time, 7.0)
+        # Nothing is sampled once the logger is gone, for example after close().
+        self.samples.clear()
+        with patch.object(metrics_module, "_active_metrics_logger", None):
+            stats = stats_class()
+            stats.storage_prefetch_wait_s = 0.25
+            stats.set_forward_entry_time()
+        self.assertEqual(self.samples, [])
+
+    def test_prefetch_wait_hook_is_skipped_without_sglang_timing(self):
+        name = "sglang.srt.observability.req_time_stats"
+        without_class = types.ModuleType(name)
+        for module in (None, without_class):
+            with self.subTest(module=module):
+                logger = types.SimpleNamespace()
+                with patch.dict(sys.modules, {name: module}):
+                    with self.assertLogs(metrics_module.logger, "DEBUG") as logs:
+                        metrics_module.enable_hicache_prefetch_wait_metrics(logger)
+                self.assertFalse(hasattr(logger, "hicache_prefetch_wait_enabled"))
+                self.assertIn("prefetch timing unavailable", logs.output[0])
+
+
 class DashboardTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -526,9 +718,14 @@ class DashboardTest(unittest.TestCase):
             )
         board = json.loads((root / "grafana_linker.json").read_text(encoding="utf-8"))
         variables = {item["name"]: item for item in board["templating"]["list"]}
-        for name in ("job", "model_name", "instance", "dp_rank", "pp_rank", "tp_rank"):
+        for name in ("job", "model_name", "instance"):
             variable = variables[name]
             self.assertEqual(variable["query"]["query"], variable["definition"])
+        view = variables["perWorker"]
+        self.assertEqual(view["current"]["text"], "Aggregated")
+        self.assertEqual(
+            view["options"][1]["value"], "instance, dp_rank, pp_rank, tp_rank"
+        )
         ids = [panel["id"] for panel in board["panels"]]
         self.assertEqual(len(ids), len(set(ids)))
         import re
@@ -539,9 +736,8 @@ class DashboardTest(unittest.TestCase):
                 expr = target["expr"]
                 if panel["id"] != 24:
                     self.assertNotIn("or vector(0)", expr)
-                if "ucm:" in expr:
-                    for rank in ("dp_rank", "pp_rank", "tp_rank"):
-                        self.assertIn(f'{rank}=~"${rank}"', expr)
+                if not panel["title"].startswith("Failure"):
+                    self.assertIn("${perWorker:raw}", expr)
                 for name in re.findall(r'ucm:(\w+)(?=[{|"])', expr):
                     self.assertIn(name, names)
                     queried.add(name)
@@ -597,14 +793,7 @@ class DashboardTest(unittest.TestCase):
                         counter, filters, actual_window = match.groups()
                         counters.append(counter)
                         self.assertEqual(actual_window, window)
-                        labels = (
-                            "job",
-                            "instance",
-                            "model_name",
-                            "dp_rank",
-                            "pp_rank",
-                            "tp_rank",
-                        )
+                        labels = ("job", "instance", "model_name")
                         for label in labels:
                             self.assertIn(f'{label}=~"${label}"', filters.split(","))
                     self.assertEqual(sorted(counters), errors)
@@ -768,6 +957,7 @@ assert not metrics_logger.thread.is_alive()
 labels = {"model_name": "linker-model", "dp_rank": "1", "tp_rank": "2", "pp_rank": "3"}
 assert value("ucm:linker_adapter_dump_requests_total", **labels) == 1
 assert value("ucm:linker_adapter_dump_bytes_total", **labels) == 32
+assert value("ucm:linker_adapter_dump_pages_sum", **labels) == 2
 assert value("ucm:linker_offload_completed_total", **labels) == 1
 assert value("ucm:linker_offload_duration_ms_count", **labels) == 1
 assert value("ucm:linker_adapter_interface_submit_offload_duration_ms_count", **labels) == 1

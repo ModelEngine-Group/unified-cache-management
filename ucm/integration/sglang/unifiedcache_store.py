@@ -19,7 +19,10 @@ from ucm.integration.sglang.metrics import (
     record_metrics,
     shutdown_metrics_logger,
 )
-from ucm.integration.sglang.ucm_connector import SglangUcmConnector
+from ucm.integration.sglang.ucm_connector import (
+    SglangUcmConnector,
+    UnifiedCacheStoreConfig,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -72,19 +75,21 @@ class UnifiedCacheStore(HiCacheStorage):
             )
 
         self.mem_pool_host = storage_host_pool
-        if self.connector is None:
-            self.connector = SglangUcmConnector.from_hicache(
-                self.storage_config, storage_host_pool
+        if self.connector is not None:
+            self.connector.mem_pool_host = storage_host_pool
+            return
+
+        config = self.storage_config
+        try:
+            store_config = UnifiedCacheStoreConfig.load_from_config(
+                config, storage_host_pool
             )
-            self.store = self.connector.store
-            config = self.storage_config
             if getattr(config, "enable_storage_metrics", False):
                 ranks = {
                     "tp_rank": config.tp_rank,
                     "pp_rank": config.pp_rank,
                     "dp_rank": getattr(config, "dp_rank", 0),
                 }
-                store_config = self.connector.ucm_store_config
                 self._metrics_logger = create_metrics_logger(
                     enabled=True,
                     integration="hicache",
@@ -96,10 +101,9 @@ class UnifiedCacheStore(HiCacheStorage):
                     ),
                     model_name=getattr(get_model(), "model_path", ""),
                     rank_labels=ranks,
-                    launch_config=self.connector.ucm_store_config.config,
+                    launch_config=store_config.launch_config,
                 )
                 self._metrics_enabled = self._metrics_logger is not None
-                self.connector.metrics_enabled = self._metrics_enabled
                 if self._metrics_enabled:
                     enable_hicache_prefetch_wait_metrics(self._metrics_logger)
                     record_metrics(
@@ -111,8 +115,19 @@ class UnifiedCacheStore(HiCacheStorage):
                             )
                         }
                     )
-        else:
-            self.connector.mem_pool_host = storage_host_pool
+            self.connector = SglangUcmConnector.from_hicache(
+                config, storage_host_pool, store_config
+            )
+            self.connector.metrics_enabled = self._metrics_enabled
+            self.store = self.connector.store
+        except BaseException:
+            try:
+                self.close()
+            finally:
+                self.connector = None
+                self.store = None
+                self.mem_pool_host = None
+            raise
 
     def register_mem_host_pool_v2(self, host_pool: HostKVCache, host_pool_name):
         # SGLang registers the KV anchor through both APIs; v1 already owns it.

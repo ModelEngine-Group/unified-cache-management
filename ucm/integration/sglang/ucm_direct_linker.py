@@ -250,7 +250,9 @@ class UcmDirectLinker(UnifiedCacheLinker):
             store_pipeline=getattr(self.adapter, "store_pipeline", None),
             model_name=getattr(get_model(), "model_path", ""),
             rank_labels={
-                "dp_rank": parallel.attn_dp_rank if dp_attention else 0,
+                # Attention DP ranks name the cache replica; plain DP keeps the
+                # worker rank, matching UnifiedCacheStore and SGLang metrics.
+                "dp_rank": self._attn_dp_rank if dp_attention else self._dp_rank,
                 "tp_rank": parallel.attn_tp_rank if dp_attention else parallel.tp_rank,
                 "pp_rank": parallel.pp_rank,
             },
@@ -963,6 +965,9 @@ class UcmDirectLinker(UnifiedCacheLinker):
                                 prerequisite_handle=prerequisite_handle,
                             )
                             while next_complete <= layer:
+                                # complete_layer() pops the layer before
+                                # waiting; tracking it here lets the cleanup
+                                # below finish its timing if that wait raises.
                                 active_layer = next_complete
                                 tasks = in_flight[next_complete]
                                 if not all(self.adapter.check(t) for t in tasks):

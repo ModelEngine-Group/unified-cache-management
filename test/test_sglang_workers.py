@@ -137,7 +137,12 @@ class LoadWorkerTest(unittest.TestCase):
         self.assertNotIn("linker_load_prepare_duration_ms", keys)
 
     def test_prefetch_failures_drain_before_future_completion(self):
-        for failure in ({"fail_submit": 2}, {"fail_wait": 1}, {"fail_check": 0}):
+        for failure in (
+            {"fail_submit": 2},
+            {"fail_wait": 1},
+            {"fail_wait": 0},
+            {"fail_check": 0},
+        ):
             with self.subTest(**failure):
                 events = self.run_worker(prefetch=True, **failure)
                 self.assertEqual(events[-1], ("result", False))
@@ -196,9 +201,12 @@ class LoadWorkerTest(unittest.TestCase):
         self.assertEqual(events[-1], ("result", True))
 
     def test_failures_drain_submitted_layers(self):
+        # A wait that fails inside the submission loop (fail_wait=0) still
+        # records a duration for every submitted layer, including the failed one.
         for kwargs, expected_samples in (
             ({"fail_submit": 2}, 3),
             ({"fail_wait": 1}, 4),
+            ({"fail_wait": 0}, 2),
             ({"fail_check": 0}, 1),
         ):
             with self.subTest(**kwargs):
