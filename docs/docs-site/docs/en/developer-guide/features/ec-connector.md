@@ -110,8 +110,9 @@ For internal design details, see the [design document](../design-docs/ucm-ec-con
 
 Send the same image request twice (any OpenAI-compatible client works; `/v1/chat/completions` with an `image_url`). After the first request finishes, run the cache-reset commands below before sending the second request to exclude KV prefix caching and local encoder caching. Watch the logs:
 
-- 1st request (miss then save): request finalization logs `EC request cache hits: req=..., mm_items=1, hits_total=0`, together with `EC dump item ...`;
-- 2nd request (EC hit): logs `EC request cache hits: req=..., mm_items=1, hits_total=1`, plus per-item `EC load item ...` entries under `UCM_LOG_LEVEL=debug`.
+- 1st request (miss then save): request finalization logs `EC request summary: req=..., total_items=1, kv_prefix_hits=0, hbm_hits=0, ucm_hits=0, computed=1`, together with `EC dump item ...` under `UCM_LOG_LEVEL=debug`;
+- 2nd request (EC hit): logs `EC request summary: req=..., total_items=1, kv_prefix_hits=0, hbm_hits=0, ucm_hits=1, computed=0`, plus per-item `EC load item ...` entries under `UCM_LOG_LEVEL=debug`.
+- When every media item in a request is covered by KV prefix caching (`kv_prefix_hits=total_items` with `ucm_hits=0, computed=0`), the summary log is automatically rate-limited via `info_limit` to avoid flooding multi-turn conversations.
 
 A stable cold-tier file count is supporting evidence; use actual `EC load item ...` logs to confirm UCM reuse.
 
@@ -173,15 +174,15 @@ With a fixed `--seed`, both rounds contain identical images. Outputs successfull
 
 Hit evidence:
 
-- Round 1 request finalization logs `EC request cache hits: req=..., mm_items=N, hits_total=0`, with `EC dump item ...` entries under `UCM_LOG_LEVEL=debug`;
-- Round 2 should log `EC load item ...`, proving actual UCM loading. Without repeated identifiers or local sharing within this round, expect `hits_total=N`, where N counts distinct media identifiers in the request;
+- Round 1 request finalization logs `EC request summary: req=..., total_items=N, kv_prefix_hits=0, hbm_hits=0, ucm_hits=0, computed=N`, with `EC dump item ...` entries under `UCM_LOG_LEVEL=debug`;
+- Round 2 should log `EC load item ...`, proving actual UCM loading. Without repeated identifiers or local sharing within this round, expect `ucm_hits=N`, where N counts distinct media identifiers in the request;
 - A stable cold-tier file count is supporting evidence and cannot establish UCM hits by itself.
 
 ## EPD disaggregated deployment
 
-EPD runs media encoding on E and prefill/decode on PD. E saves encoder outputs through UCM, and the native EPD Proxy rewrites image requests into metadata-only inputs for PD.
+EPD runs media encoding on E and prefill/decode on PD. E saves encoder outputs through UCM and attaches each item's measured `encoder_output_width` to `ec_transfer_params` in `request_finished()`, which the native EPD Proxy forwards alongside metadata-only inputs to PD.
 
-This example uses vLLM Ascend v0.30.0, `Qwen3.8-27B-w8a8`, E=TP2, and PD=TP2. Start each service in its own terminal or container. The URLs below assume one machine; replace the Proxy's E/PD addresses for a deployment across machines.
+This example uses `Qwen3.8-27B-w8a8`, E=TP2, and PD=TP2 (requires a vLLM / vllm-ascend build with EC Connector and EPD scheduling hooks). Start each service in its own terminal or container. The URLs below assume one machine; replace the Proxy's E/PD addresses for a deployment across machines.
 
 ### 1. Prepare the environment and shared storage
 
@@ -253,7 +254,7 @@ ASCEND_RT_VISIBLE_DEVICES=0,1 vllm serve /data/model/Qwen3.8-27B-w8a8 \
 
 ### 4. Start PD
 
-PD uses `ec_consumer`, decode graphs, and KV prefix caching in HBM. It reuses local EC hits and waits for Store visibility before loading the remaining media. On a visibility timeout or lookup error, items with actual media or embeddings can fall back to local computation; metadata-only items retain the existing timeout and lookup-error behavior.
+PD uses `ec_consumer`, decode graphs, and KV prefix caching in HBM. It reuses local EC hits and waits for Store visibility before loading the remaining media. On a visibility timeout or lookup error, items with actual media or embeddings fall back to local computation; metadata-only items fail gracefully at the **request level** via `take_unavailable_requests()` without disrupting other healthy requests on the engine.
 
 ```bash
 export ENABLE_UCM_PATCH=1
@@ -320,12 +321,41 @@ Assertions inspect only logs appended during each request, excluding historical 
 Cache2 skips backend writes for DRAM READY hits. After a shared file is deleted, a cold PD can time out waiting for visibility, while a warm PD can continue using local EC.
 
 
+## Advanced: multimodal video pruning (EVS / VidCom2) and heterogeneous modalities
+
+Because the EC Connector stores data in fixed-byte chunks (`chunk_bytes_kb`) instead of coupling the Store to a single fixed width `D`, a single Store instance natively supports:
+
+- **Multimodal video pruning** (such as EVS and VidCom2, including wider outputs with appended M-RoPE position channels);
+- **Heterogeneous modality widths within one instance** (e.g., `image`, `video`, and `audio` items with different hidden dimensions in the same request).
+
+Key notes:
+
+- **Zero-config for single-instance `ec_both` and EPD**: Producers automatically measure `mm_encoder_output_widths` at startup; in EPD mode, E automatically forwards `encoder_output_width` to PD via `ec_transfer_params`, requiring no manual `encoder_cache_hidden_dim`.
+- **Automatic cache isolation**: When pruning is enabled, `(video_pruning_method, video_pruning_rate)` is salted into the EC hash namespace so different pruning methods, pruning rates, and unpruned deployments never collide.
+- **Standalone `ec_consumer` with pruning**: Configure `encoder_cache_hidden_dim` (int or per-modality mapping) as described in the optional configuration section above.
+
+## Advanced: metrics and observability
+
+EC Connector enables metrics collection by default and exports 29 `ec_*` Prometheus metrics (covering Scheduler KV/HBM/UCM hits and EPD poll/wait/fallback/timeout counters, plus Worker load/save item/chunk/byte counts, latency histograms, in-flight saves, dedup skips, and error counters) under the `ucm:ec_*` prefix on vLLM's `/metrics` endpoint.
+
+Optional settings under `ucm_ec_connector` or `encoder_cache_config`:
+
+```yaml
+ucm_ec_connector:
+  enable_metrics: true                     # Default true; set false to disable EC metrics
+  # metrics_config_path: "/path/to/metrics_configs.yaml"  # Optional: custom metrics/buckets config
+```
+
+- **Coexisting with UCM KV Connector**: When both connectors run in the same process, the KV Connector owns Store-level metrics registration while EC registers only `ec_*` metrics to prevent duplicate registration. When EC runs standalone, it also exposes Store-level metrics.
+- **Grafana visualization**: Import `examples/metrics/grafana_connector.json` and expand the bottom **Encoder Cache Connector (EC)** row (collapsed by default) to inspect all 29 EC metrics (tiered hit ratios, item evaluation breakdown, bandwidth, item/chunk size & dedup, in-flight saves, latencies, EPD waits/fallbacks, and errors). When running EC standalone, also import `examples/metrics/grafana_store.json` for Store-level metrics. See the [Observability Guide](../../user-guide/observability/metrics.md) for Prometheus setup.
+- **Layered logging**: `INFO` logs one four-way `EC request summary` line per finished request; set `UCM_LOG_LEVEL=debug` for per-item `EC load item` / `EC dump item` / `EC cached saves` / `EC local cache reuse` details.
+
 ## Advanced: running alongside the KV Connector
 
 UCM supports enabling a KV connector (e.g., HLA) and the EC connector on the same instance. They use **two independent YAML files**, specified separately via `--kv-transfer-config` and `--ec-transfer-config`. Note the format difference: KV's top level is a `ucm_connectors:` list, while EC's top level is the `ucm_ec_connector:` section.
 
 ```bash
-vllm serve /home/models/Qwen3.8-27B-w8a8 \
+vllm serve /models/Qwen3.8-27B-w8a8 \
   --served-model-name Qwen3.8-27B \
   --tensor-parallel-size 2 \
   --quantization ascend \
@@ -334,15 +364,15 @@ vllm serve /home/models/Qwen3.8-27B-w8a8 \
   --trust-remote-code --gpu-memory-utilization 0.9 \
   --no-disable-hybrid-kv-cache-manager \
   --enable-prefix-caching \
-  --kv-transfer-config '{"kv_connector":"UCMConnector","kv_connector_module_path":"ucm.integration.vllm.ucm_connector","kv_role":"kv_both","kv_connector_extra_config":{"UCM_CONFIG_FILE":"/home/yhq/dual-connector-test/ucm_kv_config.yaml"}}' \
-  --ec-transfer-config '{"ec_connector":"UCMECConnector","ec_connector_module_path":"ucm.integration.vllm.ucm_ec_connector","ec_role":"ec_both","ec_connector_extra_config":{"UCM_CONFIG_FILE":"/home/yhq/dual-connector-test/ucm_ec_config.yaml"}}'
+  --kv-transfer-config '{"kv_connector":"UCMConnector","kv_connector_module_path":"ucm.integration.vllm.ucm_connector","kv_role":"kv_both","kv_connector_extra_config":{"UCM_CONFIG_FILE":"/workspace/ucm_kv_config.yaml"}}' \
+  --ec-transfer-config '{"ec_connector":"UCMECConnector","ec_connector_module_path":"ucm.integration.vllm.ucm_ec_connector","ec_role":"ec_both","ec_connector_extra_config":{"UCM_CONFIG_FILE":"/workspace/ucm_ec_config.yaml"}}'
 ```
 
 Notes:
 
 - The KV side's `cache_buffer_capacity_gb` is validated against the model's KV pool; the hybrid 27B model measured requires ≥160 (a smaller value fails directly with `too small buffer`);
 - Keep the EC cold-tier directory separate from the KV one (e.g., `store/kv` and `store/ec`);
-- Success markers: `UCMHybridLinearAttentionConnector initialized` ×3 plus `Initialized UCM EC connector` (one for SCHEDULER, one for WORKER).
+- Success markers: `UCMHybridLinearAttentionConnector initialized` ×3 plus `Initialized UCMECConnector` (one for SCHEDULER, one for WORKER).
 
 ## Notes
 
