@@ -34,7 +34,7 @@
 #include <thread>
 #include <unistd.h>
 #include <vector>
-#include "posix_backend.h"
+#include "posix_router.h"
 #include "status/status.h"
 #include "testing_posix.h"
 #include "type/block.h"
@@ -87,9 +87,9 @@ protected:
     void SetUp() override
     {
         RequireDirectRoot();
-        ASSERT_EQ(backend_.Setup(BackendConfigOf({root_.Path()}, 0)), Status::Ok());
-        toucher_ = std::make_unique<PosixToucher>(backend_);
-        ASSERT_EQ(toucher_->Setup(4), Status::Ok());
+        ASSERT_EQ(router_.Setup(RouterConfigOf({root_.Path()})), Status::Ok());
+        toucher_ = std::make_unique<PosixToucher>(router_.MakeOps());
+        ASSERT_EQ(toucher_->Setup(4, 0), Status::Ok());
     }
 
     void TearDown() override { toucher_.reset(); }
@@ -106,7 +106,7 @@ protected:
     }
 
     TempRoot root_;
-    PosixBackend backend_;
+    PosixRouter router_;
     std::unique_ptr<PosixToucher> toucher_;
 };
 
@@ -168,6 +168,25 @@ TEST_F(PosixToucherTest, LargeBatchDrainsAcrossTheWorkforce)
     }
     toucher_->Touch(batch);
     for (const std::string& path : paths) { AwaitRefresh(path); }
+}
+
+TEST_F(PosixToucherTest, TimeoutDropsTheBatchAndKeepsDraining)
+{
+    // The first batch never settles: the drain thread drops it and waits
+    // for the next one.
+    OpsGate gate;
+    PosixToucher toucher(gate.Ops());
+    ASSERT_EQ(toucher.Setup(2, 100), Status::Ok());
+    std::vector<BlockId> first;
+    for (std::uint64_t seed = 400; seed < 406; ++seed) { first.push_back(MakeBlock(seed)); }
+    toucher.Touch(first);
+    gate.AwaitHeld(2);
+    gate.Open();
+    gate.AwaitPassed(2);
+    // The workforce shook off the abandoned walk: the next batch rides
+    // the machine to the storage as if nothing happened.
+    toucher.Touch({MakeBlock(410), MakeBlock(411)});
+    gate.AwaitPassed(4);
 }
 
 }  // namespace

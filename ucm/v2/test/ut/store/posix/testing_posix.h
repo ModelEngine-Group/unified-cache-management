@@ -24,19 +24,24 @@
 #pragma once
 
 #include <cerrno>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
 #include <gtest/gtest.h>
+#include <mutex>
 #include <string>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 #include "posix_config.h"
 #include "posix_layout.h"
+#include "posix_router.h"
 
 namespace UC::Store {
 
@@ -122,7 +127,7 @@ inline const std::string& NonDirectBase()
 inline void RequireDirectRoot()
 {
     if (OdirectBase().empty()) {
-        GTEST_SKIP() << "no O_DIRECT-capable directory found for the posix backend tests";
+        GTEST_SKIP() << "no O_DIRECT-capable directory found for the posix store tests";
     }
 }
 
@@ -172,31 +177,24 @@ private:
 };
 
 /**
- * @brief Assembly configuration for a backend pool in tests: a one-hex-character
+ * @brief Assembly configuration for a router in tests: a one-hex-character
  *        shard geometry with split suffix mode off.
  *
- * @param roots          Backend roots of the pool.
- * @param cooldownMillis Re-probe cooldown of an unhealthy channel, milliseconds.
- * @param rootFailover   false turns the channel switching and the re-probe
- *                       threads off.
- * @param ioDirect       false opens every block's file buffered, without
- *                       O_DIRECT.
+ * @param roots    Router roots: the first is the storage, the rest alias it.
+ * @param ioDirect false opens every block's file buffered, without
+ *                 O_DIRECT.
  */
-inline PosixConfig BackendConfigOf(const std::vector<std::string>& roots,
-                                   std::int64_t cooldownMillis = 30000, bool rootFailover = true,
-                                   bool ioDirect = true)
+inline PosixConfig RouterConfigOf(const std::vector<std::string>& roots, bool ioDirect = true)
 {
     PosixConfig cfg;
     cfg.rootPaths = roots;
     cfg.shardBytes = 1;
     cfg.suffixMode = false;
-    cfg.reprobeCooldownMs = cooldownMillis;
-    cfg.rootFailover = rootFailover;
     cfg.ioDirect = ioDirect;
     return cfg;
 }
 
-/* The layout geometry every test pool picks (see BackendConfigOf): a
+/* The layout geometry every test router picks (see RouterConfigOf): a
  * one-hex-character shard split with suffix mode off. */
 inline const PosixLayout& LayoutOf()
 {
@@ -220,5 +218,99 @@ inline std::string LayoutShardPathOf(const std::string& root, std::size_t shard,
 {
     return LayoutOf().ShardPathOf(shard, active, root);
 }
+
+/**
+ * @brief An ops seam whose every op parks until opened: the stand-in for
+ *        a root whose metadata calls stopped returning.
+ *
+ * @note A machine bound to this gate joins its lanes in teardown, so a
+ *       test releases them with Open before destroying the machine --
+ *       otherwise the join waits on a root that never returns.
+ */
+class OpsGate {
+public:
+    PosixRouter::Ops Ops()
+    {
+        PosixRouter::Ops ops;
+        ops.exists = [this](const BlockId&) { return Park(); };
+        ops.touch = [this](const BlockId&) {
+            Park();
+            return;
+        };
+        ops.stabilize = [this](const BlockId&) {
+            Park();
+            return;
+        };
+        ops.remove = [this](const BlockId&, bool) {
+            Park();
+            return;
+        };
+        return ops;
+    }
+
+    /* Opens the gate: everything passes from here on. */
+    void Open()
+    {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            open_ = true;
+        }
+        cv_.notify_all();
+    }
+
+    /* A no-show fails the test instead of hanging it. */
+    void AwaitHeld(std::size_t count, std::size_t capMillis = 2000)
+    {
+        const auto limit = std::chrono::steady_clock::now() + std::chrono::milliseconds(capMillis);
+        while (ReadHeld() < count) {
+            if (std::chrono::steady_clock::now() > limit) {
+                ADD_FAILURE() << count << " ops never reached the gate";
+                return;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+
+    /* A no-show fails the test instead of hanging it. */
+    void AwaitPassed(std::size_t count, std::size_t capMillis = 2000)
+    {
+        const auto limit = std::chrono::steady_clock::now() + std::chrono::milliseconds(capMillis);
+        while (ReadPassed() < count) {
+            if (std::chrono::steady_clock::now() > limit) {
+                ADD_FAILURE() << count << " ops never ran out of the gate";
+                return;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+
+private:
+    bool Park()
+    {
+        std::unique_lock<std::mutex> lock(mutex_);
+        ++held_;
+        cv_.wait(lock, [&] { return open_; });
+        ++passed_;
+        return true;
+    }
+
+    std::size_t ReadHeld()
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return held_;
+    }
+
+    std::size_t ReadPassed()
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return passed_;
+    }
+
+    std::mutex mutex_;
+    std::condition_variable cv_;  // parks the ops until open_
+    std::size_t held_{0};         // under mutex_: the ops that entered
+    std::size_t passed_{0};       // under mutex_: the ops that returned
+    bool open_{false};            // under mutex_
+};
 
 }  // namespace UC::Store

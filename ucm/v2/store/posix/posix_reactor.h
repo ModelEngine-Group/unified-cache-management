@@ -23,6 +23,7 @@
  * */
 #pragma once
 
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -33,10 +34,11 @@
 #include <thread>
 #include <unordered_map>
 #include <utility>
+#include <variant>
 #include <vector>
 #include "file/io/io_engine.h"
-#include "posix_backend.h"
 #include "posix_config.h"
+#include "posix_router.h"
 #include "status/status.h"
 #include "store.h"
 
@@ -57,14 +59,18 @@ namespace UC::Store {
  *       any number of caller threads, one call at a time.
  * @note Destruction requires every accepted job to have been reported and
  *       consumed.
+ * @note An open that outruns the configured operation timeout settles its
+ *       block with Timeout; the lane's late success owes nothing but its
+ *       fd's close. A timeout of zero disables the watch.
  */
 class PosixReactor {
 public:
     /**
-     * @brief Adopts the pool it serves and the assembly configuration.
-     * @note The backend must outlive this machine; never throws.
+     * @brief Adopts the router's operations seam it serves and the assembly
+     *        configuration.
+     * @note The router must outlive this machine; never throws.
      */
-    PosixReactor(const PosixBackend& backend, PosixConfig cfg) noexcept;
+    PosixReactor(PosixRouter::Ops ops, PosixConfig cfg) noexcept;
     ~PosixReactor();
 
     /**
@@ -139,6 +145,13 @@ private:
         std::vector<std::vector<IoChunk>> chunks; /* each payload's cuts, fixed at acceptance */
         std::size_t remaining{0};
         Status failure{Status::Ok()}; /* the job's report: the first failed block's status */
+        /* One deadline for the job's opens: stamped at the enqueue, not
+         * the lane's pickup; max means none. */
+        std::chrono::steady_clock::time_point openDeadline{};
+        /* Dispatched opens not yet resolved (resolved: the outcome
+         * crossed, or the deadline fired); the deadline watch reads this
+         * count instead of scanning the blocks. */
+        std::size_t awaitingOpens{0};
     };
 
     /* The caller's view of a job, filled from the done queue. */
@@ -156,15 +169,25 @@ private:
     /* One open handed to the workforce; the record stays alive until the
      * block's open settles. */
     struct OpenTask {
-        JobRecord* record;
+        std::shared_ptr<JobRecord> record;
         std::size_t block; /* the block's index into the record */
     };
 
-    /* The open's verdict: a success writes the fd into the block, a
-     * failure settles the block with the status. */
+    /* An fd the reactor gave up: a lane closes it. */
+    struct CloseTask {
+        std::int32_t fd{-1};
+    };
+
+    using LaneTask = std::variant<OpenTask, CloseTask>;
+
+    /* The open's verdict: a success carries the fd for the reactor to
+     * adopt, a failure settles the block with the status. The record
+     * rides along: an outcome may cross back after its deadline settled
+     * the block and swept the job. */
     struct OpenOutcome {
-        JobRecord* record;
+        std::shared_ptr<JobRecord> record;
         std::size_t block;
+        std::int32_t fd{-1};
         Status status{Status::Ok()};
     };
 
@@ -180,6 +203,12 @@ private:
     /* The open workforce's loop. */
     void OpenLaneLoop();
     OpenOutcome OpenBlock(const OpenTask& task);
+    /* Fires the open deadlines that ran out and returns the earliest
+     * live one: the idle sleep's waking clock. */
+    std::chrono::steady_clock::time_point PollDeadlines();
+    /* Hands an fd's closing to the workforce: a hung close must not sit
+     * on the reactor thread. */
+    void EnqueueClose(std::int32_t fd);
     /* Submits the block's pre-cut chunks to the engine; a refusal cancels
      * the already accepted ones and becomes the block's verdict. */
     void SubmitBlock(JobRecord* record, std::size_t block);
@@ -196,20 +225,19 @@ private:
     void StopLanes();
     std::vector<std::pair<std::size_t, Status>> TakeDone();
     void Harvest(std::vector<std::pair<std::size_t, Status>> done);
-    static void CloseBlock(BlockState& state);
     /* Cuts a payload into pieces of at most chunkBytes; a budget of zero
      * keeps the payload whole. */
     static std::vector<IoChunk> CutPayload(const BlockPayload& payload, std::size_t chunkBytes);
 
-    const PosixBackend& backend_;  // declared first: outlives this machine
+    PosixRouter::Ops ops_;  // declared first: the bound router outlives this machine
     PosixConfig cfg_;
     std::unique_ptr<Transfer::IoEngine> io_;
     std::unordered_map<std::size_t, JobShell> jobs_;  // caller's view, same id space
-    std::unordered_map<std::size_t, std::unique_ptr<JobRecord>> records_;  // reactor-private
+    std::unordered_map<std::size_t, std::shared_ptr<JobRecord>> records_;  // reactor-private
     std::unordered_map<std::size_t, IoInFlight> ioInFlight_;  // nested ids of the engine
     std::size_t ioNextId_{0};  // the engine's id space, driven by this reactor alone
     std::deque<std::unique_ptr<JobRecord>> submit_;     // caller to reactor
-    std::deque<OpenTask> openPending_;                  // reactor to the open lanes
+    std::deque<LaneTask> openPending_;                  // reactor to the lanes
     std::deque<OpenOutcome> openDone_;                  // the open lanes to the reactor
     std::vector<std::pair<std::size_t, Status>> done_;  // reactor to caller
     std::mutex mutex_;           /* the crossing queues alone; each side's tables stay lock-free */
@@ -217,6 +245,7 @@ private:
     std::condition_variable openCv_;      /* wakes an idle open lane */
     std::condition_variable doneCv_;      /* wakes the callers waiting on a report */
     bool stop_{false};                    /* under mutex_ */
+    bool handoffClosed_{false};           /* under mutex_: the hand-off to the lanes is over */
     std::vector<std::thread> openLanes_;  // the open workforce
     std::thread reactor_;
 };

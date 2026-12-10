@@ -29,8 +29,8 @@
 #include <thread>
 #include <unordered_set>
 #include <vector>
-#include "posix_backend.h"
 #include "posix_executor.h"
+#include "posix_router.h"
 #include "status/status.h"
 #include "type/block.h"
 
@@ -46,6 +46,9 @@ namespace UC::Store {
  * carries no meaning), so the backlog is bounded by the number of distinct
  * blocks, not by the rate of the calls.
  *
+ * A batch whose walk outruns its deadline is dropped: a refresh is best
+ * effort, and the next Touch of a dropped block reschedules it.
+ *
  * @note Threading contract: Touch is safe from any number of threads.
  * @note Destruction abandons the pending refreshes (best effort): a batch
  *       hung on an unresponsive root delays destruction until it returns.
@@ -53,10 +56,10 @@ namespace UC::Store {
 class PosixToucher {
 public:
     /**
-     * @brief Adopts the pool it serves.
-     * @note The backend must outlive this machine; never throws.
+     * @brief Adopts the router's operations seam it serves.
+     * @note The router must outlive this machine; never throws.
      */
-    explicit PosixToucher(const PosixBackend& backend) noexcept;
+    explicit PosixToucher(PosixRouter::Ops ops) noexcept;
     /**
      * @brief Signals the stop, wakes the drain thread and joins it.
      */
@@ -65,8 +68,10 @@ public:
     /**
      * @brief Assembles the refresh workforce and spawns the drain thread.
      *
-     * @param threads Lane count of the refresh workforce, including the
-     *                drain thread's own lane.
+     * @param threads Lane count of the refresh workforce; the drain
+     *                thread feeds it and waits, the lanes run the ops.
+     * @param opTimeoutMs Deadline of every walk in ms; 0 walks
+     *                    undeadlined, a timed-out batch is dropped.
      *
      * @return Status of the assembly; a workforce that failed to assemble
      *         leaves the machine without one and the Setup retryable, a
@@ -74,7 +79,7 @@ public:
      *         owner discards and recreates the machine rather than
      *         re-setting it up.
      */
-    Status Setup(std::size_t threads);
+    Status Setup(std::size_t threads, std::uint64_t opTimeoutMs);
     /**
      * @brief Schedules the stable forms of the given blocks for a hotness
      *        refresh.
@@ -84,7 +89,7 @@ public:
 private:
     void DrainLoop();
 
-    const PosixBackend& backend_;         // declared first: outlives this machine
+    PosixRouter::Ops ops_;                // declared first: the bound router outlives this machine
     PosixExecutor executor_;              // this machine's own refresh workforce
     std::unordered_set<BlockId> pending_; /* under mutex_ */
     std::mutex mutex_;

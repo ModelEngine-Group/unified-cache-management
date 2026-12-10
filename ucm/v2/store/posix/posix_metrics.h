@@ -37,10 +37,30 @@ inline void ReportOpenPending(double value) { UC_REPORT("posix.open.pending", va
 
 inline void ReportOpenBatch(double value) { UC_REPORT("posix.open.batch", value); }
 
+inline void ReportOpenTimeouts(double value) { UC_REPORT("posix.open.timeouts", value); }
+
 inline void ReportJobOk(double value) { UC_REPORT("posix.job.ok", value); }
 
 inline void ReportTouchPending(double value) { UC_REPORT("posix.touch.pending", value); }
 
 inline void ReportTouchBatch(double value) { UC_REPORT("posix.touch.batch", value); }
+
+inline void ReportTouchFailed(double value) { UC_REPORT("posix.touch.failed", value); }
+
+inline void ReportLookupTimeouts(double value) { UC_REPORT("posix.lookup.timeouts", value); }
+
+inline void ReportLookupStalled(double value) { UC_REPORT("posix.lookup.stalled", value); }
+
+inline void ReportTouchTimeouts(double value) { UC_REPORT("posix.touch.timeouts", value); }
+
+inline void ReportTouchStalled(double value) { UC_REPORT("posix.touch.stalled", value); }
+
+inline void ReportFinalizeTimeouts(double value) { UC_REPORT("posix.finalize.timeouts", value); }
+
+inline void ReportFinalizeStalled(double value) { UC_REPORT("posix.finalize.stalled", value); }
+
+inline void ReportStabilizeFailed(double value) { UC_REPORT("posix.stabilize.failed", value); }
+
+inline void ReportRemoveFailed(double value) { UC_REPORT("posix.remove.failed", value); }
 
 }  // namespace UC::Store::PosixMetrics

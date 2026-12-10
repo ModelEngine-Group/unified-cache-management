@@ -28,7 +28,7 @@
 
 namespace UC::Store {
 
-PosixFinalizer::PosixFinalizer(const PosixBackend& backend) noexcept : backend_{backend} {}
+PosixFinalizer::PosixFinalizer(PosixRouter::Ops ops) noexcept : ops_{std::move(ops)} {}
 
 PosixFinalizer::~PosixFinalizer()
 {
@@ -40,11 +40,11 @@ PosixFinalizer::~PosixFinalizer()
     if (worker_.joinable()) { worker_.join(); }
 }
 
-Status PosixFinalizer::Setup(std::size_t threads)
+Status PosixFinalizer::Setup(std::size_t threads, std::uint64_t opTimeoutMs)
 {
     // The workforce first: an assembly failure leaves the machine without
     // one and the Setup retryable.
-    if (Status st = executor_.Setup(threads); st.Failure()) { return st; }
+    if (Status st = executor_.Setup(threads, opTimeoutMs); st.Failure()) { return st; }
     try {
         worker_ = std::thread(&PosixFinalizer::DrainLoop, this);
     } catch (const std::system_error& error) {
@@ -76,7 +76,7 @@ void PosixFinalizer::Conclude(const std::vector<BlockId>& blockIds, bool success
 void PosixFinalizer::DrainLoop()
 {
     for (;;) {
-        std::vector<std::pair<BlockId, Intent>> batch;
+        std::vector<std::pair<BlockId, Intent>> drained;
         {
             std::unique_lock<std::mutex> lock(mutex_);
             cv_.wait(lock, [&] { return stop_ || !pending_.empty(); });
@@ -84,26 +84,31 @@ void PosixFinalizer::DrainLoop()
             // them: a cache's content is expendable, and a backlog must not
             // stretch the teardown.
             if (stop_) { return; }
-            batch.assign(pending_.begin(), pending_.end());
+            drained.assign(pending_.begin(), pending_.end());
             pending_.clear();
         }
         // Both the reports and the storage calls run off the mutex -- an
         // enqueue never queues behind either.
-        PosixMetrics::ReportFinalizeBatch(batch.size());
-        // The whole batch as one job: the workforce is this machine's own
-        // and the drain thread its only feeder, so the queue holds one job
-        // at most, and the drain thread rides as one of the lanes.
-        executor_.ParallelFor(batch.size(), [&](std::size_t index) {
-            const BlockId& blockId = batch[index].first;
-            if (batch[index].second == Intent::kGone) {
-                // The invalidation move: a failed write never surfaces, so
-                // both forms go whatever the block's prior visibility was.
-                backend_.Remove(blockId, true);
-                backend_.Remove(blockId, false);
-                return;
-            }
-            backend_.Stabilize(blockId);
-        });
+        PosixMetrics::ReportFinalizeBatch(drained.size());
+        // The whole batch as one job, held on the heap so it outlives the
+        // lanes a timed-out caller abandons inside it: the queue holds one
+        // job at most, this drain thread being the workforce's only feeder.
+        const auto batch =
+            std::make_shared<std::vector<std::pair<BlockId, Intent>>>(std::move(drained));
+        const Status walk =
+            executor_.ParallelFor(batch->size(), [batch, ops = ops_](std::size_t index) {
+                const BlockId& blockId = (*batch)[index].first;
+                if ((*batch)[index].second == Intent::kGone) {
+                    // The invalidation move: a failed write never surfaces, so
+                    // both forms go whatever the block's prior visibility was.
+                    ops.remove(blockId, true);
+                    ops.remove(blockId, false);
+                    return;
+                }
+                ops.stabilize(blockId);
+            });
+        if (walk == Status::Unhealthy()) { PosixMetrics::ReportFinalizeStalled(1); }
+        if (walk == Status::Timeout()) { PosixMetrics::ReportFinalizeTimeouts(1); }
     }
 }
 

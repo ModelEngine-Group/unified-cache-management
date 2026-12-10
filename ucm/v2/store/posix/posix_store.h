@@ -24,11 +24,11 @@
 #pragma once
 
 #include <memory>
-#include "posix_backend.h"
 #include "posix_config.h"
 #include "posix_finalizer.h"
 #include "posix_prober.h"
 #include "posix_reactor.h"
+#include "posix_router.h"
 #include "posix_toucher.h"
 #include "store.h"
 
@@ -67,7 +67,7 @@ namespace UC::Store {
 class PosixStore : public Store {
 public:
     /**
-     * @brief Parses the configuration, sets the backend pool up and
+     * @brief Parses the configuration, sets the router up and
      *        assembles the machines the instance's role serves.
      *
      * @param config The store configuration.
@@ -106,7 +106,7 @@ public:
 
 private:
     PosixConfig cfg_;
-    PosixBackend backend_;  // declared first: outlives the machines
+    PosixRouter router_;  // declared first: outlives the machines holding its ops
     std::unique_ptr<PosixProber> prober_;
     std::unique_ptr<PosixToucher> toucher_;
     std::unique_ptr<PosixFinalizer> finalizer_;

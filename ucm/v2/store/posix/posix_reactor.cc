@@ -23,18 +23,20 @@
  * */
 #include "posix_reactor.h"
 #include <algorithm>
-#include <cassert>
+#include <chrono>
 #include <cstddef>
+#include <memory>
 #include <system_error>
 #include <unistd.h>
 #include <unordered_set>
+#include <variant>
 #include "file/io/io_engine_registry.h"
 #include "posix_metrics.h"
 
 namespace UC::Store {
 
-PosixReactor::PosixReactor(const PosixBackend& backend, PosixConfig cfg) noexcept
-    : backend_{backend}, cfg_{std::move(cfg)}
+PosixReactor::PosixReactor(PosixRouter::Ops ops, PosixConfig cfg) noexcept
+    : ops_{std::move(ops)}, cfg_{std::move(cfg)}
 {
 }
 
@@ -46,16 +48,12 @@ PosixReactor::~PosixReactor()
     }
     cv_.notify_all();
     doneCv_.notify_all();
-    openCv_.notify_all();
     // The lanes join first: they cross every outcome before they leave, so
     // the reactor drains to the last settle under the same stop.
     for (std::thread& lane : openLanes_) {
         if (lane.joinable()) { lane.join(); }
     }
     if (reactor_.joinable()) { reactor_.join(); }
-    assert(jobs_.empty() && records_.empty() && ioInFlight_.empty());
-    assert(submit_.empty() && done_.empty());
-    assert(openPending_.empty() && openDone_.empty());
 }
 
 Status PosixReactor::Setup()
@@ -98,16 +96,19 @@ void PosixReactor::StopLanes()
     {
         std::lock_guard<std::mutex> lock(mutex_);
         stop_ = true;
+        // No reactor runs behind this stop: the hand-off closes here.
+        handoffClosed_ = true;
     }
     openCv_.notify_all();
     for (std::thread& lane : openLanes_) {
         if (lane.joinable()) { lane.join(); }
     }
     openLanes_.clear();
-    // No lane survives to observe the flag; a retry starts with it clear.
+    // No lane survives to observe the flags; a retry starts with them clear.
     {
         std::lock_guard<std::mutex> lock(mutex_);
         stop_ = false;
+        handoffClosed_ = false;
     }
 }
 
@@ -238,6 +239,7 @@ void PosixReactor::ReactorLoop()
     for (;;) {
         DrainSubmits();
         PollOpens();
+        const auto next = PollDeadlines();
         if (!ioInFlight_.empty()) { PollIo(); }
         SweepRecords();
         // A completion is picked up on the next pass, not on a clock tick.
@@ -247,9 +249,16 @@ void PosixReactor::ReactorLoop()
         }
         std::unique_lock<std::mutex> lock(mutex_);
         // An open outcome wakes the pass the way a submit does; the lanes
-        // working in the meantime are no reason to spin.
-        cv_.wait(lock, [&] { return stop_ || !submit_.empty() || !openDone_.empty(); });
-        if (stop_ && submit_.empty() && openPending_.empty() && openDone_.empty()) { return; }
+        // working in the meantime are no reason to spin. A lane stuck in
+        // the syscall wakes nobody -- the earliest deadline is the clock
+        // that does.
+        cv_.wait_until(lock, next, [&] { return stop_ || !submit_.empty() || !openDone_.empty(); });
+        if (stop_ && submit_.empty() && openPending_.empty() && openDone_.empty()) {
+            // The crossing is dry: the lanes may leave.
+            handoffClosed_ = true;
+            openCv_.notify_all();
+            return;
+        }
     }
 }
 
@@ -266,13 +275,20 @@ void PosixReactor::DrainSubmits()
 void PosixReactor::StartJob(std::unique_ptr<JobRecord> job)
 {
     const std::size_t jobId = job->jobId;
-    JobRecord* const record = job.get();
-    records_.emplace(jobId, std::move(job));
+    const std::shared_ptr<JobRecord> record{std::move(job)};
+    records_.emplace(jobId, record);
+    const auto none = std::chrono::steady_clock::time_point::max();
+    record->openDeadline = cfg_.opTimeoutMs == 0 ? none
+                                                 : std::chrono::steady_clock::now() +
+                                                       std::chrono::milliseconds(cfg_.opTimeoutMs);
+    record->awaitingOpens = record->blocks.size();
     std::size_t backlog = 0;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         for (std::size_t i = 0; i < record->blocks.size(); ++i) {
-            openPending_.push_back(OpenTask{record, i});
+            openPending_.push_back(LaneTask{
+                OpenTask{record, i}
+            });
         }
         backlog = openPending_.size();
     }
@@ -287,34 +303,35 @@ void PosixReactor::StartJob(std::unique_ptr<JobRecord> job)
 void PosixReactor::OpenLaneLoop()
 {
     for (;;) {
-        OpenTask task{};
+        LaneTask task{};
         {
             std::unique_lock<std::mutex> lock(mutex_);
-            openCv_.wait(lock, [&] { return stop_ || !openPending_.empty(); });
-            // A stopping lane works its backlog dry before it leaves: every
-            // open hangs on a job that owes a report.
-            if (stop_ && openPending_.empty()) { return; }
+            openCv_.wait(lock, [&] { return handoffClosed_ || !openPending_.empty(); });
+            // A lane leaves only on the closed hand-off: a live reactor
+            // may still owe the queue a close.
+            if (handoffClosed_ && openPending_.empty()) { return; }
             task = openPending_.front();
             openPending_.pop_front();
         }
-        const OpenOutcome outcome = OpenBlock(task);
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            openDone_.push_back(outcome);
+        if (const OpenTask* open = std::get_if<OpenTask>(&task)) {
+            const OpenOutcome outcome = OpenBlock(*open);
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                openDone_.push_back(outcome);
+            }
+            cv_.notify_one();
+        } else {
+            ::close(std::get<CloseTask>(task).fd);
         }
-        cv_.notify_one();
     }
 }
 
 PosixReactor::OpenOutcome PosixReactor::OpenBlock(const OpenTask& task)
 {
-    BlockState& state = task.record->blocks[task.block];
-    // The state is the lane's for the task's duration: the reactor reads it
-    // only once the outcome crosses back.
-    const Expected<std::int32_t> opened = backend_.Open(state.key, task.record->write);
-    if (!opened) { return OpenOutcome{task.record, task.block, opened.Error()}; }
-    state.fd = opened.Value();
-    return OpenOutcome{task.record, task.block, Status::Ok()};
+    // The lane writes no state: the deadline may settle the block mid-syscall.
+    const auto opened = ops_.open(task.record->blocks[task.block].key, task.record->write);
+    if (!opened) { return OpenOutcome{task.record, task.block, -1, opened.Error()}; }
+    return OpenOutcome{task.record, task.block, opened.Value(), Status::Ok()};
 }
 
 void PosixReactor::PollOpens()
@@ -325,19 +342,61 @@ void PosixReactor::PollOpens()
         outcomes.swap(openDone_);
     }
     for (const OpenOutcome& outcome : outcomes) {
-        // An unsettled block keeps its record alive.
-        if (outcome.status.Failure()) {
-            SettleBlock(outcome.record, outcome.block, outcome.status);
+        BlockState& state = outcome.record->blocks[outcome.block];
+        // The deadline beat this outcome home: the block holds its
+        // verdict already, and a success owes its fd a close.
+        if (state.settled) {
+            if (outcome.fd >= 0) { EnqueueClose(outcome.fd); }
             continue;
         }
-        SubmitBlock(outcome.record, outcome.block);
+        --outcome.record->awaitingOpens;
+        if (outcome.status.Failure()) {
+            SettleBlock(outcome.record.get(), outcome.block, outcome.status);
+            continue;
+        }
+        state.fd = outcome.fd;
+        SubmitBlock(outcome.record.get(), outcome.block);
     }
+}
+
+std::chrono::steady_clock::time_point PosixReactor::PollDeadlines()
+{
+    const auto none = std::chrono::steady_clock::time_point::max();
+    if (cfg_.opTimeoutMs == 0) { return none; }
+    const auto now = std::chrono::steady_clock::now();
+    auto next = none;
+    for (const auto& entry : records_) {
+        JobRecord& record = *entry.second;
+        if (record.awaitingOpens == 0) { continue; }
+        if (now < record.openDeadline) {
+            next = std::min(next, record.openDeadline);
+            continue;
+        }
+        for (std::size_t i = 0; i < record.blocks.size(); ++i) {
+            const BlockState& state = record.blocks[i];
+            // Unsettled with no chunk in the engine: the block is still
+            // waiting on its open.
+            if (state.settled || state.pending != 0) { continue; }
+            --record.awaitingOpens;
+            PosixMetrics::ReportOpenTimeouts(1.0);
+            SettleBlock(&record, i, Status::Timeout());
+        }
+    }
+    return next;
+}
+
+void PosixReactor::EnqueueClose(std::int32_t fd)
+{
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        openPending_.push_back(LaneTask{CloseTask{fd}});
+    }
+    openCv_.notify_one();
 }
 
 void PosixReactor::SubmitBlock(JobRecord* record, std::size_t block)
 {
     BlockState& state = record->blocks[block];
-    assert(state.pending == 0);             // a block enters submission drained
     const std::size_t firstId = ioNextId_;  // this block's ids run from here
     for (const IoChunk& chunk : record->chunks[block]) {
         Transfer::IoEngine::IoJob io;
@@ -373,14 +432,11 @@ void PosixReactor::PollIo()
     if (!finished.HasValue()) { return; }
     for (const auto& entry : finished.Value()) {
         const auto it = ioInFlight_.find(entry.first);
-        assert(it != ioInFlight_.end());  // the engine's id space is this reactor's own
         const IoInFlight inFlight = it->second;
         ioInFlight_.erase(it);
         const auto recordIt = records_.find(inFlight.jobId);
-        assert(recordIt != records_.end());  // an unsettled block keeps its record alive
         JobRecord* const record = recordIt->second.get();
         BlockState& state = record->blocks[inFlight.block];
-        assert(state.pending > 0);  // every in-flight id owes the block exactly one chunk
         state.pending--;
         if (entry.second.Failure() && state.fault.Success()) { state.fault = entry.second; }
         if (state.pending > 0) { continue; }
@@ -393,8 +449,10 @@ void PosixReactor::SettleBlock(JobRecord* record, std::size_t block, Status stat
     BlockState& state = record->blocks[block];
     if (state.settled) { return; }
     state.settled = true;
-    assert(state.pending == 0);  // the fd is nobody's once the engine returned its chunks
-    CloseBlock(state);
+    if (state.fd >= 0) {
+        EnqueueClose(state.fd);
+        state.fd = -1;
+    }
     if (status.Failure() && record->failure.Success()) { record->failure = std::move(status); }
     // The record itself is not erased here: the loops calling into this may
     // still hold its pointer -- the quiescent sweep takes it.
@@ -431,17 +489,8 @@ void PosixReactor::Harvest(std::vector<std::pair<std::size_t, Status>> done)
 {
     for (auto& entry : done) {
         const auto it = jobs_.find(entry.first);
-        assert(it != jobs_.end());  // a shell lives from acceptance to consumption
         it->second.complete = true;
         it->second.status = std::move(entry.second);
-    }
-}
-
-void PosixReactor::CloseBlock(BlockState& state)
-{
-    if (state.fd >= 0) {
-        ::close(state.fd);
-        state.fd = -1;
     }
 }
 

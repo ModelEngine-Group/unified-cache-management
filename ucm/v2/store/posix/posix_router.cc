@@ -21,28 +21,27 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  * SOFTWARE.
  * */
-#include "posix_backend.h"
+#include "posix_router.h"
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
-#include <dirent.h>
 #include <fcntl.h>
-#include <limits>
 #include <linux/stat.h>
 #include <random>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
+#include <thread>
 #include <unistd.h>
 #include <utility>
 #include "fmt/format.h"
+#include "posix_metrics.h"
 
 namespace UC::Store {
-namespace {
 
-constexpr std::int64_t kNanosecondsPerMillisecond = 1000000LL;
+namespace {
 
 std::int64_t SteadyNanos()
 {
@@ -327,10 +326,6 @@ Status VerifyAliasing(const std::string& origin, const std::string& peer)
     return Status::OsApiError("probe name collisions persist in root '{}'", origin);
 }
 
-/* A channel recovers only when its data path answers, not just its metadata
- * path. */
-bool ProbeChannel(const std::string& root) { return ProbeSelf(root).Success(); }
-
 /* An existing directory is a success. */
 Status MakeDir(const std::string& path)
 {
@@ -340,263 +335,81 @@ Status MakeDir(const std::string& path)
 
 }  // namespace
 
-PosixBackend::~PosixBackend() { StopProbers(); }
-
-Status PosixBackend::Setup(const PosixConfig& config)
+Status PosixRouter::Setup(const PosixConfig& config)
 {
-    StopProbers();
-    if (config.rootPaths.empty()) {
-        return Status::InvalidParam("backend roots must not be empty");
-    }
-    for (const std::string& root : config.rootPaths) {
-        if (root.empty()) {
-            return Status::InvalidParam("backend roots must not be empty strings");
-        }
-    }
-    if (config.reprobeCooldownMs < 0) {
-        return Status::InvalidParam("re-probe cooldown must not be negative");
-    }
-    if (config.reprobeCooldownMs >
-        std::numeric_limits<std::int64_t>::max() / kNanosecondsPerMillisecond) {
-        return Status::InvalidParam("re-probe cooldown is too large");
-    }
-    if (config.shardBytes > std::numeric_limits<std::uint32_t>::max()) {
-        return Status::InvalidParam("shard bytes must fit the layout's geometry");
-    }
+    if (config.rootPaths.empty()) { return Status::InvalidParam("roots must not be empty"); }
     roots_.assign(config.rootPaths.size(), std::string());
     for (std::size_t i = 0; i < config.rootPaths.size(); i++) {
         std::string normalized = config.rootPaths[i];
         while (normalized.size() > 1 && normalized.back() == '/') { normalized.pop_back(); }
+        if (normalized.empty()) { return Status::InvalidParam("roots must not be empty strings"); }
         roots_[i] = std::move(normalized);
     }
-    const Status geometry =
-        layout_.Setup(static_cast<std::uint32_t>(config.shardBytes), config.suffixMode);
-    if (!geometry.Success()) { return geometry; }
-    const Status bootstrapped = BootstrapDirectories();
-    if (!bootstrapped.Success()) { return bootstrapped; }
-    healthy_.reset(new std::atomic<bool>[roots_.size()]());
-    failedAt_.reset(new std::atomic<std::int64_t>[roots_.size()]());
-    for (std::size_t i = 0; i < roots_.size(); i++) { healthy_[i].store(true); }
     odirect_ = config.ioDirect;
-    rootFailover_ = config.rootFailover;
-    reprobeCooldownNanos_ = config.reprobeCooldownMs * kNanosecondsPerMillisecond;
-    next_.store(0);
-    {
-        std::lock_guard<std::mutex> guard(probeMutex_);
-        stop_ = false;  // re-arm the re-probe threads after StopProbers()
-    }
-    if (rootFailover_) {
-        probers_.reserve(roots_.size());
-        for (std::size_t i = 0; i < roots_.size(); i++) {
-            probers_.emplace_back([this, i] { ProberLoop(i); });
-        }
-    }
-    return Status::Ok();
+    auto geometry = layout_.Setup(static_cast<std::uint32_t>(config.shardBytes), config.suffixMode);
+    if (geometry.Failure()) { return geometry; }
+    return BootstrapRoots();
 }
 
-bool PosixBackend::Exists(const BlockId& blockId) const
+PosixRouter::Ops PosixRouter::MakeOps() const
 {
-    std::size_t channel = PickChannel();
-    for (std::size_t attempt = 0; attempt < roots_.size(); attempt++) {
-        Expected<bool> present = layout_.Exists(blockId, roots_[channel]);
-        if (present) { return present.Value(); }
-        if (!rootFailover_) { break; }
-        MarkFailure(channel);
-        const std::size_t next = PickChannelFrom(channel);
-        if (next == channel) { break; }
-        channel = next;
-    }
-    return false;
+    Ops ops;
+    auto self = this;
+    ops.exists = [self](const BlockId& blockId) { return self->Exists(blockId); };
+    ops.touch = [self](const BlockId& blockId) { self->Touch(blockId); };
+    ops.stabilize = [self](const BlockId& blockId) { self->Stabilize(blockId); };
+    ops.remove = [self](const BlockId& blockId, bool active) { self->Remove(blockId, active); };
+    ops.open = [self](const BlockId& blockId, bool active) { return self->Open(blockId, active); };
+    return ops;
 }
 
-void PosixBackend::Stabilize(const BlockId& blockId) const
+Status PosixRouter::BootstrapRoots()
 {
-    std::size_t channel = PickChannel();
-    for (std::size_t attempt = 0; attempt < roots_.size(); attempt++) {
-        Status status = layout_.Stabilize(blockId, roots_[channel]);
-        if (status.Success() || status == Status::NotFound()) { break; }
-        if (!rootFailover_) { break; }
-        MarkFailure(channel);
-        const std::size_t next = PickChannelFrom(channel);
-        if (next == channel) { break; }
-        channel = next;
-    }
-}
-
-void PosixBackend::Touch(const BlockId& blockId) const
-{
-    std::size_t channel = PickChannel();
-    for (std::size_t attempt = 0; attempt < roots_.size(); attempt++) {
-        Status status = layout_.Touch(blockId, roots_[channel]);
-        if (status.Success() || status == Status::NotFound()) { break; }
-        if (!rootFailover_) { break; }
-        MarkFailure(channel);
-        const std::size_t next = PickChannelFrom(channel);
-        if (next == channel) { break; }
-        channel = next;
-    }
-}
-
-void PosixBackend::Remove(const BlockId& blockId, bool active) const
-{
-    std::size_t channel = PickChannel();
-    for (std::size_t attempt = 0; attempt < roots_.size(); attempt++) {
-        Status status = layout_.Remove(blockId, roots_[channel], active);
-        if (status.Success() || !rootFailover_) { break; }
-        MarkFailure(channel);
-        const std::size_t next = PickChannelFrom(channel);
-        if (next == channel) { break; }
-        channel = next;
-    }
-}
-
-Expected<std::size_t> PosixBackend::CountBlocks(std::size_t shardIndex) const
-{
-    std::size_t channel = PickChannelFrom(shardIndex);
-    Expected<std::size_t> counted = layout_.CountBlocks(shardIndex, roots_[channel]);
-    for (std::size_t attempt = 1;
-         rootFailover_ && !counted && counted.Error() == Status::OsApiError() &&
-         attempt < roots_.size();
-         attempt++) {
-        MarkFailure(channel);
-        const std::size_t next = PickChannelFrom(channel);
-        if (next == channel) { break; }
-        channel = next;
-        counted = layout_.CountBlocks(shardIndex, roots_[channel]);
-    }
-    if (!counted && counted.Error() == Status::OsApiError()) { MarkFailure(channel); }
-    return counted;
-}
-
-Expected<std::vector<BlockMtime>> PosixBackend::FindOldestBlocks(std::size_t shardIndex,
-                                                                 double ratio,
-                                                                 std::size_t maxCount) const
-{
-    std::size_t channel = PickChannelFrom(shardIndex);
-    Expected<std::vector<BlockMtime>> found =
-        layout_.FindOldestBlocks(shardIndex, ratio, maxCount, roots_[channel]);
-    for (std::size_t attempt = 1; rootFailover_ && !found &&
-                                  found.Error() == Status::OsApiError() && attempt < roots_.size();
-         attempt++) {
-        MarkFailure(channel);
-        const std::size_t next = PickChannelFrom(channel);
-        if (next == channel) { break; }
-        channel = next;
-        found = layout_.FindOldestBlocks(shardIndex, ratio, maxCount, roots_[channel]);
-    }
-    if (!found && found.Error() == Status::OsApiError()) { MarkFailure(channel); }
-    return found;
-}
-
-Expected<std::vector<std::size_t>> PosixBackend::SampleShards(double ratio) const
-{
-    return layout_.SampleShards(ratio);
-}
-
-std::size_t PosixBackend::ShardCount() const { return layout_.ShardCount(); }
-
-Expected<int32_t> PosixBackend::Open(const BlockId& blockId, bool active) const
-{
-    std::size_t channel = PickChannel();
-    auto opened = layout_.Open(blockId, active, roots_[channel], odirect_);
-    for (std::size_t attempt = 1; !opened && rootFailover_ &&
-                                  opened.Error() == Status::OsApiError() && attempt < roots_.size();
-         attempt++) {
-        MarkFailure(channel);
-        const std::size_t next = PickChannelFrom(channel);
-        if (next == channel) { break; }
-        channel = next;
-        opened = layout_.Open(blockId, active, roots_[channel], odirect_);
-    }
-    if (!opened && opened.Error() == Status::OsApiError()) { MarkFailure(channel); }
-    return opened;
-}
-
-std::size_t PosixBackend::PickChannelFrom(std::size_t start) const
-{
-    const std::size_t count = roots_.size();
-    const std::size_t origin = start % count;
-    for (std::size_t k = 0; k < count; k++) {
-        const std::size_t channel = (origin + k) % count;
-        if (healthy_[channel].load()) { return channel; }
-    }
-    return origin;  // every channel is unhealthy: best effort
-}
-
-std::size_t PosixBackend::PickChannel() const { return PickChannelFrom(next_.fetch_add(1)); }
-
-void PosixBackend::MarkFailure(std::size_t channel) const
-{
-    // No bookkeeping without the machinery that reads it.
-    if (!rootFailover_) { return; }
-    {
-        std::lock_guard<std::mutex> guard(probeMutex_);
-        healthy_[channel].store(false);
-        failedAt_[channel].store(SteadyNanos());
-    }
-    probeCv_.notify_all();
-}
-
-Status PosixBackend::BootstrapDirectories()
-{
-    // The premise is verified before any structure is built: a rejected
-    // configuration must not leave shard directories behind.
-    Status premise = ProbeSelf(roots_[0]);
-    if (!premise.Success()) { return premise; }
+    auto premise = ProbeSelf(roots_[0]);
+    if (premise.Failure()) { return premise; }
     for (std::size_t i = 1; i < roots_.size(); i++) {
         premise = VerifyAliasing(roots_[0], roots_[i]);
-        if (!premise.Success()) { return premise; }
+        if (premise.Failure()) { return premise; }
     }
     for (std::size_t shard = 0; shard < layout_.ShardCount(); shard++) {
-        const Status stable = MakeDir(layout_.ShardPathOf(shard, false, roots_[0]));
-        if (!stable.Success()) { return stable; }
+        auto stable = MakeDir(layout_.ShardPathOf(shard, false, roots_[0]));
+        if (stable.Failure()) { return stable; }
     }
-    // The index is arbitrary: the active directory does not depend on the
-    // shard in split mode, and in suffix mode shard 0 is already in place.
     return MakeDir(layout_.ShardPathOf(0, true, roots_[0]));
 }
 
-void PosixBackend::ProberLoop(std::size_t channel)
+const std::string& PosixRouter::RootOf(const BlockId& blockId) const
 {
-    const std::string root = roots_[channel];
-    while (true) {
-        std::unique_lock<std::mutex> lock(probeMutex_);
-        if (stop_) { return; }
-        if (healthy_[channel].load()) {
-            // healthy: wait for the next failure report
-            probeCv_.wait(lock, [this, channel] { return stop_ || !healthy_[channel].load(); });
-            continue;  // stop_ is re-checked at the loop top
-        }
-        const std::int64_t attemptAt = failedAt_[channel].load();
-        const auto deadline = std::chrono::steady_clock::time_point(
-            std::chrono::nanoseconds(attemptAt + reprobeCooldownNanos_));
-        if (probeCv_.wait_until(lock, deadline, [this] { return stop_; })) { return; }
-        // the failure moment may have been refreshed while waiting: re-check
-        const std::int64_t latest = failedAt_[channel].load();
-        if (SteadyNanos() < latest + reprobeCooldownNanos_) { continue; }
-        const std::int64_t claimedAt = SteadyNanos();
-        failedAt_[channel].store(claimedAt);  // the attempt restarts the cooldown
-        lock.unlock();
-        if (ProbeChannel(root)) {
-            lock.lock();
-            // a failure reported while the probe ran re-marks the channel: honor it
-            if (failedAt_[channel].load() == claimedAt) { healthy_[channel].store(true); }
-            lock.unlock();
-        }
-    }
+    const auto index = static_cast<std::size_t>(blockId.bytes[0]) % roots_.size();
+    return roots_[index];
 }
 
-void PosixBackend::StopProbers()
+bool PosixRouter::Exists(const BlockId& blockId) const
 {
-    {
-        std::lock_guard<std::mutex> guard(probeMutex_);
-        stop_ = true;
-    }
-    probeCv_.notify_all();
-    for (std::thread& prober : probers_) {
-        if (prober.joinable()) { prober.join(); }
-    }
-    probers_.clear();
+    return layout_.Exists(blockId, RootOf(blockId)).ValueOr(false);
+}
+
+void PosixRouter::Touch(const BlockId& blockId) const
+{
+    auto s = layout_.Touch(blockId, RootOf(blockId));
+    if (s == Status::OsApiError()) { PosixMetrics::ReportTouchFailed(1); }
+}
+
+void PosixRouter::Stabilize(const BlockId& blockId) const
+{
+    auto s = layout_.Stabilize(blockId, RootOf(blockId));
+    if (s == Status::OsApiError()) { PosixMetrics::ReportStabilizeFailed(1); }
+}
+
+void PosixRouter::Remove(const BlockId& blockId, bool active) const
+{
+    auto s = layout_.Remove(blockId, RootOf(blockId), active);
+    if (s == Status::OsApiError()) { PosixMetrics::ReportRemoveFailed(1); }
+}
+
+Expected<int32_t> PosixRouter::Open(const BlockId& blockId, bool active) const
+{
+    return layout_.Open(blockId, active, RootOf(blockId), odirect_);
 }
 
 }  // namespace UC::Store

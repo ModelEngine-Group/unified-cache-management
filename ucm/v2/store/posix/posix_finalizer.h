@@ -30,8 +30,8 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
-#include "posix_backend.h"
 #include "posix_executor.h"
+#include "posix_router.h"
 #include "status/status.h"
 #include "type/block.h"
 
@@ -49,7 +49,8 @@ namespace UC::Store {
  * slot under its latest intent -- only the most recent conclusion may act.
  * A failed conclusion is an island: nothing is skipped, aborted or
  * retried; a lost one keeps its blocks active and invisible, and the next
- * dump of the same content-addressed blocks concludes them.
+ * dump of the same content-addressed blocks concludes them. A batch whose
+ * walk outruns its deadline is exactly such a lost one.
  *
  * @note Threading contract: Conclude is safe from any number of threads.
  * @note Destruction abandons the pending conclusions (a cache's content is
@@ -59,10 +60,10 @@ namespace UC::Store {
 class PosixFinalizer {
 public:
     /**
-     * @brief Adopts the pool it serves.
-     * @note The backend must outlive this machine; never throws.
+     * @brief Adopts the router's operations seam it serves.
+     * @note The router must outlive this machine; never throws.
      */
-    explicit PosixFinalizer(const PosixBackend& backend) noexcept;
+    explicit PosixFinalizer(PosixRouter::Ops ops) noexcept;
     /**
      * @brief Signals the stop, wakes the drain thread and joins it.
      */
@@ -72,8 +73,11 @@ public:
      * @brief Assembles the conclusion workforce and spawns the drain
      *        thread.
      *
-     * @param threads Lane count of the conclusion workforce, including the
-     *                drain thread's own lane.
+     * @param threads Lane count of the conclusion workforce; the drain
+     *                thread feeds it and waits, the lanes run the ops.
+     * @param opTimeoutMs Deadline of every walk in ms; 0 walks
+     *                    undeadlined, a timed-out batch is lost to the
+     *                    island semantics.
      *
      * @return Status of the assembly; a workforce that failed to assemble
      *         leaves the machine without one and the Setup retryable, a
@@ -81,7 +85,7 @@ public:
      *         owner discards and recreates the machine rather than
      *         re-setting it up.
      */
-    Status Setup(std::size_t threads);
+    Status Setup(std::size_t threads, std::uint64_t opTimeoutMs);
     /**
      * @brief Schedules the conclusion of the given blocks: a success
      *        publishes their written content, a failure invalidates them
@@ -95,8 +99,8 @@ private:
     /* The conclusion a block is waiting for: publishing or invalidating. */
     enum class Intent : std::uint8_t { kStable, kGone };
 
-    const PosixBackend& backend_;                  // declared first: outlives this machine
-    PosixExecutor executor_;                       // this machine's own conclusion workforce
+    PosixRouter::Ops ops_;    // declared first: the bound router outlives this machine
+    PosixExecutor executor_;  // this machine's own conclusion workforce
     std::unordered_map<BlockId, Intent> pending_;  // under mutex_
     std::mutex mutex_;
     std::condition_variable cv_;

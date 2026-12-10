@@ -34,7 +34,7 @@
 #include <thread>
 #include <unistd.h>
 #include <vector>
-#include "posix_backend.h"
+#include "posix_router.h"
 #include "status/status.h"
 #include "testing_posix.h"
 #include "type/block.h"
@@ -88,9 +88,9 @@ protected:
     void SetUp() override
     {
         RequireDirectRoot();
-        ASSERT_EQ(backend_.Setup(BackendConfigOf({root_.Path()}, 0)), Status::Ok());
-        finalizer_ = std::make_unique<PosixFinalizer>(backend_);
-        ASSERT_EQ(finalizer_->Setup(4), Status::Ok());
+        ASSERT_EQ(router_.Setup(RouterConfigOf({root_.Path()})), Status::Ok());
+        finalizer_ = std::make_unique<PosixFinalizer>(router_.MakeOps());
+        ASSERT_EQ(finalizer_->Setup(4, 0), Status::Ok());
     }
 
     void TearDown() override { finalizer_.reset(); }
@@ -101,7 +101,7 @@ protected:
     {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
         for (;;) {
-            if (backend_.Exists(key)) { return true; }
+            if (ops_.exists(key)) { return true; }
             if (std::chrono::steady_clock::now() > deadline) { return false; }
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
@@ -113,7 +113,7 @@ protected:
     {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
         for (;;) {
-            if (!backend_.Exists(key) && !FilePresent(LayoutPathOf(root_.Path(), key, true))) {
+            if (!ops_.exists(key) && !FilePresent(LayoutPathOf(root_.Path(), key, true))) {
                 return true;
             }
             if (std::chrono::steady_clock::now() > deadline) { return false; }
@@ -122,7 +122,8 @@ protected:
     }
 
     TempRoot root_;
-    PosixBackend backend_;
+    PosixRouter router_;
+    PosixRouter::Ops ops_{router_.MakeOps()};
     std::unique_ptr<PosixFinalizer> finalizer_;
 };
 
@@ -215,12 +216,12 @@ TEST_F(PosixFinalizerTest, EmptyBatchesChangeNothing)
     EXPECT_TRUE(SettlesPublished(key));
 }
 
-TEST_F(PosixFinalizerTest, SerialWidthWalksOnTheCallerAlone)
+TEST_F(PosixFinalizerTest, SerialWidthWalksOnTheSingleWorker)
 {
-    // A width of 1 assembles no workers: the drain thread alone carries
-    // every conclusion, and the moves still land.
-    PosixFinalizer serial(backend_);
-    ASSERT_EQ(serial.Setup(1), Status::Ok());
+    // A width of 1 runs on a single resident worker: the drain thread
+    // feeds it and waits, and the moves still land.
+    PosixFinalizer serial(router_.MakeOps());
+    ASSERT_EQ(serial.Setup(1, 0), Status::Ok());
     std::vector<BlockId> keys;
     for (std::uint64_t seed = 100; seed < 108; ++seed) {
         const BlockId key = MakeBlock(seed);
@@ -266,6 +267,23 @@ TEST_F(PosixFinalizerTest, DestructionWithPendingConclusionsDoesNotHang)
     }
     finalizer_.reset();
     SUCCEED();
+}
+
+TEST_F(PosixFinalizerTest, TimeoutDropsTheBatchAndKeepsDraining)
+{
+    // The first batch never settles: it is lost, and the machine keeps
+    // concluding.
+    OpsGate gate;
+    PosixFinalizer finalizer(gate.Ops());
+    ASSERT_EQ(finalizer.Setup(2, 100), Status::Ok());
+    std::vector<BlockId> first;
+    for (std::uint64_t seed = 500; seed < 506; ++seed) { first.push_back(MakeBlock(seed)); }
+    finalizer.Conclude(first, true);
+    gate.AwaitHeld(2);
+    gate.Open();
+    gate.AwaitPassed(2);
+    finalizer.Conclude({MakeBlock(510), MakeBlock(511)}, true);
+    gate.AwaitPassed(4);
 }
 
 }  // namespace

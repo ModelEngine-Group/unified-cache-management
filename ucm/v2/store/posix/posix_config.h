@@ -50,13 +50,12 @@ struct PosixConfig {
     bool ioDirect{true};         /* Whether to use O_DIRECT for I/O operations. */
     std::size_t ioChunkBytes{0}; /* Payload cut budget in bytes; 0 keeps payloads whole */
     std::uint64_t ioTimeoutMs{30000}; /* IO timeout in ms; 0 disables it. */
+    std::uint64_t opTimeoutMs{30000}; /* Metadata op timeout in ms; 0 disables it. */
     std::size_t openThreads{16};      /* Lane count of the open workforce. */
     bool hotnessRefresh{true}; /* Whether to refresh the hotness of used blocks (asynchronous). */
-    bool rootFailover{true};   /* Whether failing roots are excluded and re-probed. */
-    std::int64_t reprobeCooldownMs{30000}; /* Re-probe cooldown of an unhealthy root */
-    std::size_t lookupThreads{16};         /* Lane count of the probe workforce. */
-    std::size_t refreshThreads{16};        /* Lane count of the refresh workforce. */
-    std::size_t finalizeThreads{16};       /* Lane count of the conclusion workforce. */
+    std::size_t lookupThreads{16};   /* Lane count of the probe workforce. */
+    std::size_t refreshThreads{16};  /* Lane count of the refresh workforce. */
+    std::size_t finalizeThreads{16}; /* Lane count of the conclusion workforce. */
 
     static Expected<PosixConfig> From(const Dict& dict)
     {
@@ -98,9 +97,12 @@ struct PosixConfig {
         dict.Get("posix_io_timeout_ms", ioTimeoutMsVal, Dict::Optional, Dict::Range(0, 86400000));
         cfg.ioTimeoutMs = static_cast<std::uint64_t>(ioTimeoutMsVal);
 
+        auto opTimeoutMsVal = static_cast<std::int64_t>(cfg.opTimeoutMs);
+        dict.Get("posix_op_timeout_ms", opTimeoutMsVal, Dict::Optional, Dict::Range(0, 86400000));
+        cfg.opTimeoutMs = static_cast<std::uint64_t>(opTimeoutMsVal);
+
         dict.Get("posix_open_threads", cfg.openThreads, Dict::Optional, Dict::Range(1, 64));
         dict.Get("posix_hotness_refresh", cfg.hotnessRefresh, Dict::Optional);
-        dict.Get("posix_root_failover", cfg.rootFailover, Dict::Optional);
         dict.Get("posix_lookup_threads", cfg.lookupThreads, Dict::Optional, Dict::Range(1, 64));
         dict.Get("posix_hotness_refresh_threads", cfg.refreshThreads, Dict::Optional,
                  Dict::Range(1, 64));
