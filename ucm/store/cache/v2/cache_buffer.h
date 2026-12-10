@@ -193,7 +193,8 @@ public:
     // Waits for a slot reference until acquired or timeout expires.
     Expected<Handle> Get(const Detail::BlockId& blockId, size_t offset, bool allowReserved = false,
                          size_t preferredRank = kInvalid,
-                         std::optional<std::chrono::milliseconds> timeout = std::nullopt)
+                         std::optional<std::chrono::milliseconds> timeout = std::nullopt,
+                         bool overwriteReady = false)
     {
         assert(myRank_ < rankCount_);
         assert(preferredRank == kInvalid || preferredRank < rankCount_);
@@ -206,8 +207,8 @@ public:
         std::optional<Clock::time_point> deadline;
         for (;;) {
             bool owner = false;
-            auto slot =
-                TryAcquireSlot(blockId, offset, allowReserved, attempts, owner, preferredRank);
+            auto slot = TryAcquireSlot(blockId, offset, allowReserved, attempts, owner,
+                                       preferredRank, overwriteReady);
             if (slot != kInvalid) { return Handle{this, slot, owner}; }
             if (timeout.has_value()) {
                 const auto now = Clock::now();
@@ -339,14 +340,16 @@ private:
     // On success, the caller owns one reference and must transfer it into a Handle.
     // kInvalid means retry; owner is only meaningful on success.
     size_t TryAcquireSlot(const Detail::BlockId& blockId, size_t offset, bool allowReserved,
-                          size_t attempts, bool& owner, size_t preferredRank = kInvalid)
+                          size_t attempts, bool& owner, size_t preferredRank = kInvalid,
+                          bool overwriteReady = false)
     {
         auto iBucket = HashKey(blockId, offset);
         auto& layout = ctrl_.Layout();
         const bool mayOwn = preferredRank == kInvalid || myRank_ == preferredRank;
         auto iNode = LookupOptimistic(layout, iBucket, blockId, offset);
         if (iNode != kInvalid) {
-            if (PinHit(layout, iNode, iBucket, blockId, offset, kPinSpinFast, owner, mayOwn)) {
+            if (PinHit(layout, iNode, iBucket, blockId, offset, kPinSpinFast, owner, mayOwn,
+                       overwriteReady)) {
                 return iNode;
             }
         }
@@ -359,7 +362,8 @@ private:
         if (!targetLock->TryLock()) { return kInvalid; }
         iNode = Lookup(layout, iBucket, blockId, offset);
         if (iNode != kInvalid) {
-            auto pinned = PinHit(layout, iNode, iBucket, blockId, offset, kPinSpinFast, owner);
+            auto pinned = PinHit(layout, iNode, iBucket, blockId, offset, kPinSpinFast, owner, true,
+                                 overwriteReady);
             targetLock->Unlock();
             return pinned ? iNode : kInvalid;
         }
@@ -388,7 +392,8 @@ private:
     }
 
     bool PinHit(CtrlLayout& layout, size_t iNode, size_t iBucket, const Detail::BlockId& blockId,
-                size_t offset, size_t spinBudget, bool& owner, bool takeOwnership = true)
+                size_t offset, size_t spinBudget, bool& owner, bool takeOwnership = true,
+                bool overwriteReady = false)
     {
         auto* meta = &layout.SlotMetaArr()[iNode];
         for (size_t spin = 0; spin < spinBudget;) {
@@ -405,6 +410,24 @@ private:
              * reference is a preallocated slot that still needs its selected
              * rank to claim and fill it. */
             if (!takeOwnership && reference == 0 && state == State::Loading) { return false; }
+            if (takeOwnership && overwriteReady && reference == 0 && state == State::Ready) {
+                /* Hold kSlotClaimed across Ready -> Loading so no concurrent
+                 * reader can pin and observe Ready while D2H overwrites it. */
+                if (!meta->reference.compare_exchange_weak(reference, kSlotClaimed,
+                                                           std::memory_order_acq_rel)) {
+                    ++spin;
+                    continue;
+                }
+                if (!MatchKey(*meta, iBucket, blockId, offset)) {
+                    meta->reference.store(0, std::memory_order_release);
+                    return false;
+                }
+                meta->state.store(State::Loading, std::memory_order_release);
+                meta->accessed.store(1, std::memory_order_relaxed);
+                meta->reference.store(1, std::memory_order_release);
+                owner = true;
+                return true;
+            }
             if (!meta->reference.compare_exchange_weak(reference, reference + 1,
                                                        std::memory_order_acq_rel)) {
                 ++spin;
