@@ -14,10 +14,8 @@ ucm_connectors:
     ucm_connector_config:
       store_pipeline: "Cache|Posix"
       storage_backends: "/mnt/test"
-      # Cache capacity in GiB per DP replica for external load balancing
-      # (launched with --data-parallel-rank) and Dense models (e.g. Qwen3.8-27B).
-      # Set it to 160 / the number of DP replicas on this node.
-      cache_buffer_capacity_gb: 160
+      # Optional Cache2 capacity in GiB per worker. Omit to use the device default.
+      # cache_buffer_capacity_gb_per_rank: 20
       posix_capacity_gb: 10240
       posix_io_engine: "psync"
       posix_data_trans_concurrency: 128

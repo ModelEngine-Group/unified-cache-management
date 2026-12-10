@@ -84,7 +84,7 @@ class TestBasicOnlineInference:
                     "ucm_connector_config": {
                         "store_pipeline": "Cache|Posix",
                         "storage_backends": ucm_storage_dir,
-                        "cache_buffer_capacity_gb": 32,
+                        "cache_buffer_capacity_gb_per_rank": 32,
                     },
                 }
             ],

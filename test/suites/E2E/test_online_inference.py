@@ -40,7 +40,7 @@ class TestBasicOnlineInference:
         prompt_split_ratio = 0.5
         ucm_connector_name = "UcmPipelineStore"
         max_num_batched_tokens = 2047
-        cache_buffer_capacity_gb = 2 if use_layerwise else 32
+        cache_buffer_capacity_gb_per_rank = 2 if use_layerwise else 32
 
         config_file = get_path_relative_to_test_root("config.yaml")
         with open(config_file, "r", encoding="utf-8") as f:
@@ -60,7 +60,7 @@ class TestBasicOnlineInference:
                     "ucm_connector_config": {
                         "store_pipeline": "Cache|Posix",
                         "storage_backends": ucm_storage_dir,
-                        "cache_buffer_capacity_gb": cache_buffer_capacity_gb,
+                        "cache_buffer_capacity_gb_per_rank": cache_buffer_capacity_gb_per_rank,
                     },
                 }
             ],
@@ -138,7 +138,7 @@ class TestBasicOnlineInference:
                     "ucm_connector_config": {
                         "store_pipeline": "Cache|Posix",
                         "storage_backends": ucm_storage_dir,
-                        "cache_buffer_capacity_gb": 32,
+                        "cache_buffer_capacity_gb_per_rank": 32,
                     },
                 }
             ],
@@ -217,7 +217,7 @@ class TestBasicOnlineInference:
                     "ucm_connector_config": {
                         "store_pipeline": "Cache|Posix",
                         "storage_backends": ucm_storage_dir,
-                        "cache_buffer_capacity_gb": 32,
+                        "cache_buffer_capacity_gb_per_rank": 16,
                     },
                 }
             ],
@@ -282,7 +282,7 @@ class TestBasicOnlineInference:
                     "ucm_connector_config": {
                         "store_pipeline": "Cache|Posix",
                         "storage_backends": ucm_storage_dir,
-                        "cache_buffer_capacity_gb": 32,
+                        "cache_buffer_capacity_gb_per_rank": 16,
                     },
                 }
             ],

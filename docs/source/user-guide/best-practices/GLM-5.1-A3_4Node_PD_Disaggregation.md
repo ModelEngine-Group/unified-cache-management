@@ -138,7 +138,6 @@ ucm_connectors:
       storage_backends: "/mnt/test"
       io_direct: true
       posix_io_engine: "aio"
-      cache_buffer_capacity_gb: 96  # see recommended config below
       posix_capacity_gb: 1024
 enable_event_sync: true
 use_layerwise: true
@@ -159,10 +158,10 @@ persist_token_threshold: 0
 
 * **io_direct** *(optional, default: false)*:
   Whether to enable Direct I/O. For the Posix store, when enabled, reads and writes to disk files bypass the OS page cache.
-* **cache_buffer_capacity_gb** *(optional, default: 128)*
-  - GQA models (Qwen3, GLM-4.7, etc.): default 32GB per card; if configured, it represents the DRAM memory occupied per card.
-  - MLA models (DeepSeek V3/R1, GLM-5, etc.): 192 / (number of DPs per node).
-  - DeepSeek V4: for a single A3 node with TP8DP2, 48 is recommended; for a single A2 node with TP8DP2, 96 is recommended.
+* **cache_buffer_capacity_gb_per_rank** (optional)
+  Cache2 host budget in GiB per vLLM worker. Defaults to 10 on A3, 50 on A5, and 20 on A2, CUDA and other devices.
+  The store receives this value multiplied by its local worker count.
+
 * **posix_capacity_gb** *(optional, default: 0)*
   The maximum capacity of the Posix store in GB. When set to a value greater than 0, garbage collection (GC) is enabled and reclaims disk space when the threshold is reached. When set to 0 (default), no capacity limit or GC is applied.
 * **posix_io_engine** *(optional, default: "psync")*
