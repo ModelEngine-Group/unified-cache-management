@@ -137,20 +137,19 @@ public:
     virtual Status CheckHealth() { return Status::OK(); }
 
     /**
-     * @brief Check whether this store is healthy according to its own local health state.
+     * @brief Check whether this store is healthy according to its local health state.
      *
-     * Must ignore externally applied unhealthy overrides so callers do not echo
-     * external state back as local failure.
+     * Must be a lightweight in-memory check without performing probe I/O.
      */
-    virtual bool IsLocallyHealthy() const { return true; }
+    virtual bool IsHealthy() const { return true; }
 
     /**
-     * @brief Apply or clear an externally reported unhealthy override for this store.
+     * @brief Enable or disable lookup and prefetch on this store.
      *
-     * External overrides take effect alongside local health without mutating the
-     * store's local health tracker or probe state.
+     * Used by the scheduler to bypass unhealthy layers reported by workers without
+     * mutating local health tracker or probe state.
      */
-    virtual void SetExternallyUnhealthy(bool unhealthy) { (void)unhealthy; }
+    virtual void SetLookupEnabled(bool enabled) { (void)enabled; }
 
     /**
      * @brief Start an asynchronous load (storage → device) transfer.

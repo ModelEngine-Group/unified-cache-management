@@ -111,7 +111,7 @@ std::string HealthBreakerStore::Readme() const { return "HealthBreakerStore(" + 
 
 Expected<std::vector<uint8_t>> HealthBreakerStore::Lookup(const Detail::BlockId* blocks, size_t num)
 {
-    if (!Enabled()) { return std::vector<uint8_t>(num, 0); }
+    if (!LookupEnabled()) { return std::vector<uint8_t>(num, 0); }
     const auto generation = health_->Generation();
     auto result = store_->Lookup(blocks, num);
     RecordPassiveResult(result ? Status::OK() : result.Error(), generation);
@@ -120,7 +120,7 @@ Expected<std::vector<uint8_t>> HealthBreakerStore::Lookup(const Detail::BlockId*
 
 Expected<ssize_t> HealthBreakerStore::LookupOnPrefix(const Detail::BlockId* blocks, size_t num)
 {
-    if (!Enabled()) { return static_cast<ssize_t>(-1); }
+    if (!LookupEnabled()) { return static_cast<ssize_t>(-1); }
     const auto generation = health_->Generation();
     auto result = store_->LookupOnPrefix(blocks, num);
     RecordPassiveResult(result ? Status::OK() : result.Error(), generation);
@@ -129,7 +129,7 @@ Expected<ssize_t> HealthBreakerStore::LookupOnPrefix(const Detail::BlockId* bloc
 
 Expected<ssize_t> HealthBreakerStore::LookupOnReverse(const Detail::BlockId* blocks, size_t num)
 {
-    if (!Enabled()) { return static_cast<ssize_t>(-1); }
+    if (!LookupEnabled()) { return static_cast<ssize_t>(-1); }
     const auto generation = health_->Generation();
     auto result = store_->LookupOnReverse(blocks, num);
     RecordPassiveResult(result ? Status::OK() : result.Error(), generation);
@@ -138,7 +138,7 @@ Expected<ssize_t> HealthBreakerStore::LookupOnReverse(const Detail::BlockId* blo
 
 void HealthBreakerStore::Prefetch(const Detail::BlockId* blocks, size_t num)
 {
-    if (Enabled()) { store_->Prefetch(blocks, num); }
+    if (LookupEnabled()) { store_->Prefetch(blocks, num); }
 }
 
 Status HealthBreakerStore::CheckHealth()
@@ -151,13 +151,12 @@ Status HealthBreakerStore::CheckHealth()
     return status;
 }
 
-void HealthBreakerStore::SetExternallyUnhealthy(bool unhealthy)
+void HealthBreakerStore::SetLookupEnabled(bool enabled)
 {
-    const bool previous = externallyUnhealthy_.exchange(unhealthy, std::memory_order_acq_rel);
-    if (previous == unhealthy) { return; }
-    UC_WARN_UNLIMITED(
-        "[PipelineStore] External store health breaker({}) changed to {} (local_healthy={}).",
-        storeId_, unhealthy ? "UNHEALTHY" : "HEALTHY", IsLocallyHealthy());
+    const bool previous = lookupEnabled_.exchange(enabled, std::memory_order_acq_rel);
+    if (previous == enabled) { return; }
+    UC_WARN_UNLIMITED("[PipelineStore] Store health breaker({}) lookup changed to {} (healthy={}).",
+                      storeId_, enabled ? "ENABLED" : "BYPASSED", IsHealthy());
     RecordEffectiveHealth();
 }
 
@@ -224,7 +223,8 @@ void HealthBreakerStore::RecordProbeMetrics(bool healthy)
 void HealthBreakerStore::RecordEffectiveHealth()
 {
     if (storeId_.find(":MooncakeStore") != std::string::npos) {
-        UC::Metrics::UpdateStats(NAME_TO_METRIC_ID("mooncake_store_health"), Enabled() ? 1.0 : 0.0);
+        UC::Metrics::UpdateStats(NAME_TO_METRIC_ID("mooncake_store_health"),
+                                 LookupEnabled() ? 1.0 : 0.0);
     }
 }
 

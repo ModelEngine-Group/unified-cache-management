@@ -101,13 +101,13 @@ public:
         spaceMgr_.Prefetch(blocks, num);
     }
     Status CheckHealth() override { return spaceMgr_.GetBackendManager()->CheckHealth(); }
-    bool IsLocallyHealthy() const override
+    bool IsHealthy() const override
     {
-        return spaceMgr_.GetBackendManager()->LocallyHealthy();
+        return spaceMgr_.GetBackendManager()->CheckHealth().Success();
     }
-    void SetExternallyUnhealthy(bool unhealthy) override
+    void SetLookupEnabled(bool enabled) override
     {
-        spaceMgr_.GetBackendManager()->SetExternallyUnhealthy(unhealthy);
+        spaceMgr_.GetBackendManager()->SetLookupEnabled(enabled);
     }
     Expected<Detail::TaskHandle> Load(Detail::TaskDesc task) override
     {

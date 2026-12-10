@@ -207,19 +207,19 @@ public:
         }
         layers_.push_back({storeId, entry_});
     }
-    std::vector<std::string> GetUnhealthyStores() const
+    std::vector<std::string> GetUnhealthyLayers() const
     {
         std::vector<std::string> unhealthy;
         for (const auto& layer : layers_) {
-            if (!layer.store->IsLocallyHealthy()) { unhealthy.push_back(layer.id); }
+            if (!layer.store->IsHealthy()) { unhealthy.push_back(layer.id); }
         }
         return unhealthy;
     }
-    void SetExternalUnhealthyStores(const std::vector<std::string>& storeIds)
+    void SetBypassedLayers(const std::vector<std::string>& layerIds)
     {
-        std::unordered_set<std::string> unhealthy(storeIds.begin(), storeIds.end());
+        std::unordered_set<std::string> bypassed(layerIds.begin(), layerIds.end());
         for (const auto& layer : layers_) {
-            layer.store->SetExternallyUnhealthy(unhealthy.count(layer.id) > 0);
+            layer.store->SetLookupEnabled(bypassed.count(layer.id) == 0);
         }
     }
     uintptr_t Self() const { return (uintptr_t)(void*)StoreBack(); }
@@ -334,6 +334,6 @@ PYBIND11_MODULE(ucmpipelinestore, m)
           py::arg("addrs").noconvert(), py::arg("prerequisite_handle") = 0);
     s.def("Check", &PipelineStore::Check);
     s.def("Wait", &PipelineStore::Wait);
-    s.def("GetUnhealthyStores", &PipelineStore::GetUnhealthyStores);
-    s.def("SetExternalUnhealthyStores", &PipelineStore::SetExternalUnhealthyStores);
+    s.def("GetUnhealthyLayers", &PipelineStore::GetUnhealthyLayers);
+    s.def("SetBypassedLayers", &PipelineStore::SetBypassedLayers);
 }

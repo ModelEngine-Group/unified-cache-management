@@ -234,19 +234,15 @@ class UcmKVStoreBaseV1(ABC):
         """
         pass
 
-    def get_unhealthy_stores(self) -> List[str]:
-        """Return identifiers of sub-stores that are locally unhealthy.
-
-        External overrides applied via ``set_external_unhealthy_stores`` must
-        not be reported here.
-        """
+    def get_unhealthy_layers(self) -> List[str]:
+        """Return identifiers of pipeline layers that are locally unhealthy."""
         return []
 
-    def set_external_unhealthy_stores(self, store_ids: List[str]) -> None:
-        """Replace externally reported unhealthy sub-store identifiers.
+    def set_bypassed_layers(self, layer_ids: List[str]) -> None:
+        """Replace the set of pipeline layers whose lookup/prefetch is bypassed.
 
         Args:
-            store_ids: Sub-store identifiers currently unhealthy on any worker
-                rank. Pass an empty list to clear all external overrides.
+            layer_ids: Layer identifiers currently unhealthy on any worker
+                rank. Pass an empty list to re-enable all layers.
         """
         pass

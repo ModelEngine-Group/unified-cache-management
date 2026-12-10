@@ -954,7 +954,7 @@ TEST_F(UCPosixStoreTest, LoadFallsBackToPrimaryWhenLocallyUnhealthyWhileDumpFail
             ASSERT_EQ(store.Wait(h.Value()), UC::Status::Timeout());
         }
     }
-    EXPECT_FALSE(store.IsLocallyHealthy());
+    EXPECT_FALSE(store.IsHealthy());
     EXPECT_EQ(store.CheckHealth(), UC::Status::StoreUnhealthy());
 
     // Dump fails fast while unhealthy, but an already-dispatched Load still falls back once.

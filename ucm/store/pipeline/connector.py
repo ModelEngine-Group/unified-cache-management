@@ -199,11 +199,11 @@ class UcmPipelineStore(UcmKVStoreBaseV1):
     def check(self, task: Task) -> bool:
         return self.store_.Check(task.task_id)
 
-    def get_unhealthy_stores(self) -> List[str]:
-        return self.store_.GetUnhealthyStores()
+    def get_unhealthy_layers(self) -> List[str]:
+        return self.store_.GetUnhealthyLayers()
 
-    def set_external_unhealthy_stores(self, store_ids: List[str]) -> None:
-        self.store_.SetExternalUnhealthyStores(store_ids)
+    def set_bypassed_layers(self, layer_ids: List[str]) -> None:
+        self.store_.SetBypassedLayers(layer_ids)
 
 
 def _cache_ds3fs_pipeline_builder(

@@ -1,4 +1,4 @@
-"""Unit tests for one-way worker -> scheduler unhealthy store health sync."""
+"""Unit tests for one-way worker -> scheduler unhealthy store layer sync."""
 
 from __future__ import annotations
 
@@ -13,13 +13,13 @@ import pytest
 class _FakeStore:
     def __init__(self, unhealthy: list[str] | None = None) -> None:
         self.local_unhealthy: list[str] = list(unhealthy or [])
-        self.external_calls: list[list[str]] = []
+        self.bypass_calls: list[list[str]] = []
 
-    def get_unhealthy_stores(self) -> list[str]:
+    def get_unhealthy_layers(self) -> list[str]:
         return list(self.local_unhealthy)
 
-    def set_external_unhealthy_stores(self, store_ids: list[str]) -> None:
-        self.external_calls.append(list(store_ids))
+    def set_bypassed_layers(self, layer_ids: list[str]) -> None:
+        self.bypass_calls.append(list(layer_ids))
 
 
 class _FakePPGroup:
@@ -197,7 +197,7 @@ def _make_direct_worker(ucm_conn, store, *, consistency_enabled: bool, is_mla: b
         is_scheduler=False, use_consistency_manager=consistency_enabled
     )
     worker._connector_worker_meta = ucm_conn.UCMWorkerMetadata(is_mla=is_mla)
-    worker._last_reported_unhealthy_stores = set()
+    worker._last_reported_unhealthy_layers = set()
     return worker
 
 
@@ -208,7 +208,7 @@ def _make_direct_scheduler(ucm_conn, store, *, consistency_enabled: bool):
         is_scheduler=True, use_consistency_manager=consistency_enabled
     )
     sched.requests_meta = {}
-    sched._synced_unhealthy_stores = set()
+    sched._bypassed_layers = set()
     return sched
 
 
@@ -228,34 +228,34 @@ def test_single_rank_unhealthy_sync_and_recovery_without_rank_consistency(
     assert w0.build_connector_worker_meta() is None
     assert w1.build_connector_worker_meta() is None
 
-    # Rank 1 trips PosixStore while rank 0 stays healthy.
+    # Rank 1 detects unhealthy Posix layer while rank 0 stays healthy.
     w1_store.local_unhealthy = ["pipeline/0:PosixStore"]
     agg = _aggregate_worker_metas(
         [w0.build_connector_worker_meta(), w1.build_connector_worker_meta()]
     )
     assert agg is not None
-    assert agg.unhealthy_stores == {"default::pipeline/0:PosixStore"}
+    assert agg.unhealthy_layers == {"pipeline/0:PosixStore"}
     sched.update_connector_output(SimpleNamespace(kv_connector_worker_meta=agg))
-    assert sched_store.external_calls == [["pipeline/0:PosixStore"]]
+    assert sched_store.bypass_calls == [["pipeline/0:PosixStore"]]
 
     # While rank 1 remains unhealthy, it keeps reporting, and scheduler skips redundant calls.
     agg2 = _aggregate_worker_metas(
         [w0.build_connector_worker_meta(), w1.build_connector_worker_meta()]
     )
     assert agg2 is not None
-    assert agg2.unhealthy_stores == {"default::pipeline/0:PosixStore"}
+    assert agg2.unhealthy_layers == {"pipeline/0:PosixStore"}
     sched.update_connector_output(SimpleNamespace(kv_connector_worker_meta=agg2))
-    assert sched_store.external_calls == [["pipeline/0:PosixStore"]]
+    assert sched_store.bypass_calls == [["pipeline/0:PosixStore"]]
 
-    # Rank 1 recovers: emits one recovery metadata clearing the scheduler override.
+    # Rank 1 recovers: emits one recovery metadata clearing the scheduler bypass.
     w1_store.local_unhealthy = []
     agg3 = _aggregate_worker_metas(
         [w0.build_connector_worker_meta(), w1.build_connector_worker_meta()]
     )
     assert agg3 is not None
-    assert agg3.unhealthy_stores == set()
+    assert agg3.unhealthy_layers == set()
     sched.update_connector_output(SimpleNamespace(kv_connector_worker_meta=agg3))
-    assert sched_store.external_calls == [["pipeline/0:PosixStore"], []]
+    assert sched_store.bypass_calls == [["pipeline/0:PosixStore"], []]
 
     # After recovery is reported, steady healthy state returns None again.
     assert w0.build_connector_worker_meta() is None
@@ -278,61 +278,45 @@ def test_partial_recovery_keeps_scheduler_blocked_until_all_ranks_recover(
         [w0.build_connector_worker_meta(), w1.build_connector_worker_meta()]
     )
     sched.update_connector_output(SimpleNamespace(kv_connector_worker_meta=agg))
-    assert sched_store.external_calls == [["pipeline/0:PosixStore"]]
+    assert sched_store.bypass_calls == [["pipeline/0:PosixStore"]]
 
-    # Rank 0 recovers while rank 1 is still unhealthy: union keeps store blocked.
+    # Rank 0 recovers while rank 1 is still unhealthy: union keeps layer bypassed.
     w0_store.local_unhealthy = []
     agg = _aggregate_worker_metas(
         [w0.build_connector_worker_meta(), w1.build_connector_worker_meta()]
     )
     assert agg is not None
-    assert agg.unhealthy_stores == {"default::pipeline/0:PosixStore"}
+    assert agg.unhealthy_layers == {"pipeline/0:PosixStore"}
     sched.update_connector_output(SimpleNamespace(kv_connector_worker_meta=agg))
-    assert sched_store.external_calls == [["pipeline/0:PosixStore"]]
+    assert sched_store.bypass_calls == [["pipeline/0:PosixStore"]]
 
-    # Rank 1 recovers too: scheduler clears external override.
+    # Rank 1 recovers too: scheduler re-enables lookup.
     w1_store.local_unhealthy = []
     agg = _aggregate_worker_metas(
         [w0.build_connector_worker_meta(), w1.build_connector_worker_meta()]
     )
     assert agg is not None
-    assert agg.unhealthy_stores == set()
+    assert agg.unhealthy_layers == set()
     sched.update_connector_output(SimpleNamespace(kv_connector_worker_meta=agg))
-    assert sched_store.external_calls == [["pipeline/0:PosixStore"], []]
+    assert sched_store.bypass_calls == [["pipeline/0:PosixStore"], []]
 
 
-def test_pp_layerwise_routes_unhealthy_stores_per_stage(connector_modules):
+def test_pp_applies_unhealthy_layer_across_all_stage_stores(connector_modules):
     ucm_conn, _, _, pp_group_holder = connector_modules
     w_pp0_store = _FakeStore()
     w_pp1_store = _FakeStore(["pipeline/0:PosixStore"])
     s_pp0_store = _FakeStore()
     s_pp1_store = _FakeStore()
 
-    def _make_pp_worker(store):
-        w = object.__new__(ucm_conn.UCMLayerWiseConnector)
-        w._is_pp = True
-        w._role = ucm_conn.KVConnectorRole.WORKER
-        w.store = store
-        w._rank_consistency = ucm_conn.RankConsistencyManager(
-            is_scheduler=False, use_consistency_manager=True
-        )
-        w._connector_worker_meta = ucm_conn.UCMWorkerMetadata(is_mla=False)
-        w._last_reported_unhealthy_stores = set()
-        return w
-
-    w_pp0 = _make_pp_worker(w_pp0_store)
-    w_pp1 = _make_pp_worker(w_pp1_store)
-
-    sched = object.__new__(ucm_conn.UCMLayerWiseConnector)
-    sched._is_pp = True
-    sched._role = ucm_conn.KVConnectorRole.SCHEDULER
-    sched._pp_stores = [s_pp0_store, s_pp1_store]
-    sched.store = s_pp0_store
-    sched._rank_consistency = ucm_conn.RankConsistencyManager(
-        is_scheduler=True, use_consistency_manager=True
+    w_pp0 = _make_direct_worker(
+        ucm_conn, w_pp0_store, consistency_enabled=True, is_mla=False
     )
-    sched.requests_meta = {}
-    sched._synced_unhealthy_stores = set()
+    w_pp1 = _make_direct_worker(
+        ucm_conn, w_pp1_store, consistency_enabled=True, is_mla=False
+    )
+
+    sched = _make_direct_scheduler(ucm_conn, s_pp0_store, consistency_enabled=True)
+    sched._pp_stores = [s_pp0_store, s_pp1_store]
 
     pp_group_holder[0] = _FakePPGroup(0)
     m0 = w_pp0.build_connector_worker_meta()
@@ -341,14 +325,14 @@ def test_pp_layerwise_routes_unhealthy_stores_per_stage(connector_modules):
 
     agg = _aggregate_worker_metas([m0, m1])
     assert agg is not None
-    assert agg.unhealthy_stores == {"pp1::pipeline/0:PosixStore"}
+    assert agg.unhealthy_layers == {"pipeline/0:PosixStore"}
 
     sched.update_connector_output(SimpleNamespace(kv_connector_worker_meta=agg))
-    assert s_pp0_store.external_calls == [[]]
-    assert s_pp1_store.external_calls == [["pipeline/0:PosixStore"]]
+    assert s_pp0_store.bypass_calls == [["pipeline/0:PosixStore"]]
+    assert s_pp1_store.bypass_calls == [["pipeline/0:PosixStore"]]
 
 
-def test_fawa_connector_routes_fa_and_wa_stores_independently(connector_modules):
+def test_fawa_applies_unhealthy_layer_across_fa_and_wa_stores(connector_modules):
     ucm_conn, hma_conn, _, _ = connector_modules
     w_fa = _FakeStore()
     w_wa = _FakeStore(["pipeline/0:PosixStore"])
@@ -362,7 +346,7 @@ def test_fawa_connector_routes_fa_and_wa_stores_independently(connector_modules)
         is_scheduler=False, use_consistency_manager=False
     )
     worker._connector_worker_meta = ucm_conn.UCMWorkerMetadata(is_mla=True)
-    worker._last_reported_unhealthy_stores = set()
+    worker._last_reported_unhealthy_layers = set()
 
     sched = object.__new__(hma_conn.UCMFAWAConnector)
     sched.fa_store = s_fa
@@ -371,33 +355,33 @@ def test_fawa_connector_routes_fa_and_wa_stores_independently(connector_modules)
         is_scheduler=True, use_consistency_manager=False
     )
     sched.requests_meta = {}
-    sched._synced_unhealthy_stores = set()
+    sched._bypassed_layers = set()
 
     meta = worker.build_connector_worker_meta()
     assert meta is not None
-    assert meta.unhealthy_stores == {"wa::pipeline/0:PosixStore"}
+    assert meta.unhealthy_layers == {"pipeline/0:PosixStore"}
 
     sched.update_connector_output(SimpleNamespace(kv_connector_worker_meta=meta))
-    assert s_fa.external_calls == [[]]
-    assert s_wa.external_calls == [["pipeline/0:PosixStore"]]
+    assert s_fa.bypass_calls == [["pipeline/0:PosixStore"]]
+    assert s_wa.bypass_calls == [["pipeline/0:PosixStore"]]
 
 
-def test_hla_worker_metadata_aggregates_unhealthy_stores(connector_modules):
+def test_hla_worker_metadata_aggregates_unhealthy_layers(connector_modules):
     _, _, hla_conn, _ = connector_modules
     m0 = hla_conn.HLAWorkerMetadata(
         is_mla=False,
         pp_rank=0,
-        unhealthy_stores={"default::pipeline/0:PosixStore"},
+        unhealthy_layers={"pipeline/0:PosixStore"},
     )
     m1 = hla_conn.HLAWorkerMetadata(
         is_mla=False,
         pp_rank=1,
-        unhealthy_stores={"default::pipeline/1:MooncakeStore"},
+        unhealthy_layers={"pipeline/1:MooncakeStore"},
     )
     merged = m0.aggregate(m1)
-    assert merged.unhealthy_stores == {
-        "default::pipeline/0:PosixStore",
-        "default::pipeline/1:MooncakeStore",
+    assert merged.unhealthy_layers == {
+        "pipeline/0:PosixStore",
+        "pipeline/1:MooncakeStore",
     }
 
 
@@ -419,7 +403,7 @@ def test_rank_consistency_enabled_combines_dump_and_health_sync(connector_module
     )
     assert agg is not None
     assert agg.dump_succeeded_blocks == {b"b0"}
-    assert agg.unhealthy_stores == {"default::pipeline/0:PosixStore"}
+    assert agg.unhealthy_layers == {"pipeline/0:PosixStore"}
 
     sched.update_connector_output(SimpleNamespace(kv_connector_worker_meta=agg))
-    assert sched_store.external_calls == [["pipeline/0:PosixStore"]]
+    assert sched_store.bypass_calls == [["pipeline/0:PosixStore"]]

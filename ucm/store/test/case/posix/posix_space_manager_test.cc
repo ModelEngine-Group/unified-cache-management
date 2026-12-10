@@ -227,7 +227,7 @@ TEST_F(UCPosixSpaceManagerTest, PrimaryBackendFailsWhenUnhealthy)
     EXPECT_EQ(attempt.Error(), UC::Status::StoreUnhealthy());
 }
 
-TEST_F(UCPosixSpaceManagerTest, ExternalUnhealthyBlocksLookupWithoutMutatingLocalHealth)
+TEST_F(UCPosixSpaceManagerTest, LookupBypassBlocksLookupsWithoutMutatingLocalHealth)
 {
     using namespace UC::PosixStore;
     SpaceManager spaceMgr;
@@ -245,18 +245,16 @@ TEST_F(UCPosixSpaceManagerTest, ExternalUnhealthyBlocksLookupWithoutMutatingLoca
     ASSERT_EQ(spaceMgr.Lookup(&block, 1).Value(), (std::vector<uint8_t>{true}));
 
     auto* backendMgr = spaceMgr.GetBackendManager();
-    backendMgr->SetExternallyUnhealthy(true);
-    EXPECT_TRUE(backendMgr->LocallyHealthy());
-    EXPECT_EQ(backendMgr->CheckHealth(), UC::Status::StoreUnhealthy());
-    EXPECT_EQ(backendMgr->GetBackendForBlock(block).Error(), UC::Status::StoreUnhealthy());
-    EXPECT_EQ(backendMgr->PrimaryBackend(block).Error(), UC::Status::StoreUnhealthy());
+    backendMgr->SetLookupEnabled(false);
+    EXPECT_EQ(backendMgr->CheckHealth(), UC::Status::OK());
+    EXPECT_FALSE(backendMgr->LookupEnabled());
     EXPECT_EQ(spaceMgr.LookupOnPrefix(&block, 1).Value(), -1);
     EXPECT_EQ(spaceMgr.LookupOnReverse(&block, 1).Value(), -1);
     EXPECT_EQ(spaceMgr.Lookup(&block, 1).Value(), (std::vector<uint8_t>{false}));
 
-    backendMgr->SetExternallyUnhealthy(false);
-    EXPECT_TRUE(backendMgr->LocallyHealthy());
+    backendMgr->SetLookupEnabled(true);
     EXPECT_EQ(backendMgr->CheckHealth(), UC::Status::OK());
+    EXPECT_TRUE(backendMgr->LookupEnabled());
     EXPECT_EQ(spaceMgr.LookupOnPrefix(&block, 1).Value(), 0);
     EXPECT_EQ(spaceMgr.LookupOnReverse(&block, 1).Value(), 0);
     EXPECT_EQ(spaceMgr.Lookup(&block, 1).Value(), (std::vector<uint8_t>{true}));
@@ -295,7 +293,7 @@ TEST_F(UCPosixSpaceManagerTest, SelectNextBackendFallsBackOnceToPrimaryWhenAllUn
     for (size_t i = 0; i < config.backendHealth.passiveFailureThreshold; ++i) {
         backendMgr.RecordResult(selected.Value(), UC::Status::Error());
     }
-    EXPECT_FALSE(backendMgr.LocallyHealthy());
+    EXPECT_EQ(backendMgr.CheckHealth(), UC::Status::StoreUnhealthy());
 
     // Without fallback (Lookup/GC), SelectNextBackend fails fast.
     attempted.clear();

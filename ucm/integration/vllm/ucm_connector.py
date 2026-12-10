@@ -1653,8 +1653,8 @@ class UCMWorkerMetadata(KVConnectorWorkerMetadata):
     dump_succeeded_blocks: set[bytes] = field(default_factory=set)
     # Per-stage dump success while aggregating: a flat set cannot fold per stage.
     dump_succeeded_by_stage: dict[int, set[bytes]] = field(default_factory=dict)
-    # Scoped sub-store IDs ("<scope>::<store_id>") locally unhealthy on any worker.
-    unhealthy_stores: set[str] = field(default_factory=set)
+    # Pipeline layer IDs (e.g. "pipeline/0:PosixStore") locally unhealthy on any worker.
+    unhealthy_layers: set[str] = field(default_factory=set)
 
     def mark_failed(self, req_id: str) -> None:
         """Record a failed load request from this worker."""
@@ -1671,7 +1671,7 @@ class UCMWorkerMetadata(KVConnectorWorkerMetadata):
         self.load_failed_reqs.update(other.load_failed_reqs)
         self.missing_reqs.update(other.missing_reqs)
         self.missing_blocks.update(other.missing_blocks)
-        self.unhealthy_stores.update(other.unhealthy_stores)
+        self.unhealthy_layers.update(other.unhealthy_layers)
         # Every PP stage reports the same keys (data is isolated by directory),
         # so each rule below spans all stages. Stages that dump disjoint keys
         # aggregate in their own subclass (HLAWorkerMetadata).
@@ -1808,8 +1808,8 @@ class UCMDirectConnector(KVConnectorBase_V1):
         self._invalid_block_ids: set[int] = set()
         self._async_dump_req_ids: set[str] = set()
         self._pending_dump_tasks: list[PendingDumpTask] = []
-        self._last_reported_unhealthy_stores: set[str] = set()
-        self._synced_unhealthy_stores: set[str] = set()
+        self._last_reported_unhealthy_layers: set[str] = set()
+        self._bypassed_layers: set[str] = set()
         # Scheduler-side plans waiting to be included in connector metadata.
         self._pending_async_load_dispatches: dict[str, RequestDispatchMeta] = {}
         # Scheduler-side requests whose external load has already been dispatched.
@@ -3072,44 +3072,34 @@ class UCMDirectConnector(KVConnectorBase_V1):
         self._invalid_block_ids = set()
         return res
 
-    def _health_sync_stores(self) -> dict[str, UcmKVStoreBaseV1]:
-        """Return stores keyed by a cross-role scope shared by worker and scheduler."""
-        if getattr(self, "_is_pp", False):
-            if self._role == KVConnectorRole.SCHEDULER:
-                pp_stores = getattr(self, "_pp_stores", None) or []
-                return {
-                    f"pp{pp_rank}": store for pp_rank, store in enumerate(pp_stores)
-                }
-            store = getattr(self, "store", None)
-            if store is None:
-                return {}
-            return {f"pp{get_pp_group().rank_in_group}": store}
+    def _health_sync_stores(self) -> list[UcmKVStoreBaseV1]:
+        """Return all store instances owned by this connector."""
+        pp_stores = getattr(self, "_pp_stores", None)
+        if pp_stores:
+            return list(pp_stores)
         store = getattr(self, "store", None)
-        if store is None:
-            return {}
-        return {"default": store}
+        return [store] if store is not None else []
 
     def build_connector_worker_meta(self) -> UCMWorkerMetadata | None:
         """Return worker events accumulated since the last call."""
-        unhealthy_stores: set[str] = set()
-        for scope, store in self._health_sync_stores().items():
-            getter = getattr(store, "get_unhealthy_stores", None)
+        unhealthy_layers: set[str] = set()
+        for store in self._health_sync_stores():
+            getter = getattr(store, "get_unhealthy_layers", None)
             if callable(getter):
-                for store_id in getter():
-                    unhealthy_stores.add(f"{scope}::{store_id}")
-        last_reported = getattr(self, "_last_reported_unhealthy_stores", set())
+                unhealthy_layers.update(getter())
+        last_reported = getattr(self, "_last_reported_unhealthy_layers", set())
         # Keep reporting while unhealthy (level-triggered) and once more on
-        # recovery (non-empty -> empty) so the scheduler always clears overrides
-        # even when rank consistency is disabled.
-        has_health_update = bool(unhealthy_stores) or bool(last_reported)
+        # recovery (non-empty -> empty) so the scheduler always re-enables
+        # bypassed layers even when rank consistency is disabled.
+        has_health_update = bool(unhealthy_layers) or bool(last_reported)
         if (
             not self._rank_consistency.enabled
             and not self._connector_worker_meta.load_failed_reqs
             and not has_health_update
         ):
             return None
-        self._last_reported_unhealthy_stores = set(unhealthy_stores)
-        self._connector_worker_meta.unhealthy_stores = unhealthy_stores
+        self._last_reported_unhealthy_layers = set(unhealthy_layers)
+        self._connector_worker_meta.unhealthy_layers = unhealthy_layers
         self._rank_consistency.update_worker_meta(self._connector_worker_meta)
         meta = self._connector_worker_meta
         self._connector_worker_meta = type(meta)(is_mla=meta.is_mla)
@@ -3122,25 +3112,23 @@ class UCMDirectConnector(KVConnectorBase_V1):
             return
         if not isinstance(meta, UCMWorkerMetadata):
             return
-        synced_unhealthy = getattr(self, "_synced_unhealthy_stores", set())
-        if meta.unhealthy_stores != synced_unhealthy:
-            by_scope: dict[str, list[str]] = defaultdict(list)
-            for scoped_id in sorted(meta.unhealthy_stores):
-                scope, sep, store_id = scoped_id.partition("::")
-                if sep:
-                    by_scope[scope].append(store_id)
-            for scope, store in self._health_sync_stores().items():
-                setter = getattr(store, "set_external_unhealthy_stores", None)
+        bypassed_layers = getattr(self, "_bypassed_layers", set())
+        if meta.unhealthy_layers != bypassed_layers:
+            layer_ids = sorted(meta.unhealthy_layers)
+            for store in self._health_sync_stores():
+                setter = getattr(store, "set_bypassed_layers", None)
                 if callable(setter):
-                    setter(by_scope.get(scope, []))
-            if meta.unhealthy_stores:
+                    setter(layer_ids)
+            if layer_ids:
                 logger.warning(
-                    "Scheduler synced unhealthy worker stores: %s",
-                    sorted(meta.unhealthy_stores),
+                    "Scheduler bypassed lookup for unhealthy worker store layers: %s",
+                    layer_ids,
                 )
             else:
-                logger.info("Scheduler cleared externally unhealthy worker stores.")
-            self._synced_unhealthy_stores = set(meta.unhealthy_stores)
+                logger.info(
+                    "Scheduler re-enabled lookup for previously bypassed store layers."
+                )
+            self._bypassed_layers = set(meta.unhealthy_layers)
         self._rank_consistency.apply_worker_meta(meta)
         for req_id in meta.load_failed_reqs:
             req_meta = self.requests_meta.get(req_id)

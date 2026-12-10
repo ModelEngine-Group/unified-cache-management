@@ -249,7 +249,6 @@ Status BackendManager::Setup(const Config& config, const SpaceLayout* layout)
 Expected<std::string> BackendManager::GetBackendForBlock(
     const Detail::BlockId& blockId, const std::vector<std::string>& excluded) const
 {
-    if (externallyUnhealthy_.load(std::memory_order_acquire)) { return Status::StoreUnhealthy(); }
     const auto count = storageBackends_.size();
     if (count == 0) { return Status::StoreUnhealthy(); }
     const auto primaryBackendIndex = Detail::BlockIdHasher{}(blockId) % count;
@@ -268,7 +267,6 @@ Expected<std::string> BackendManager::GetBackendForBlock(
 Expected<BackendManager::BackendAttempt> BackendManager::PrimaryBackend(
     const Detail::BlockId& blockId) const
 {
-    if (externallyUnhealthy_.load(std::memory_order_acquire)) { return Status::StoreUnhealthy(); }
     const auto index = Detail::BlockIdHasher{}(blockId) % storageBackends_.size();
     if (backendHealth_[index].Healthy()) {
         return BackendAttempt{index, backendHealth_[index].Generation()};
@@ -299,27 +297,26 @@ Expected<BackendManager::BackendAttempt> BackendManager::SelectNextBackend(
     return BackendAttempt{index, backendHealth_[index].Generation()};
 }
 
-bool BackendManager::LocallyHealthy() const
-{
-    for (const auto& health : backendHealth_) {
-        if (health.Healthy()) { return true; }
-    }
-    return false;
-}
-
-void BackendManager::SetExternallyUnhealthy(bool unhealthy)
-{
-    const bool previous = externallyUnhealthy_.exchange(unhealthy, std::memory_order_acq_rel);
-    if (previous == unhealthy) { return; }
-    UC_WARN_UNLIMITED("[PosixBackend] External store health changed to {} (local_healthy={}).",
-                      unhealthy ? "UNHEALTHY" : "HEALTHY", LocallyHealthy());
-    UpdateStoreHealthMetric();
-}
-
 Status BackendManager::CheckHealth() const
 {
-    if (externallyUnhealthy_.load(std::memory_order_acquire)) { return Status::StoreUnhealthy(); }
-    return LocallyHealthy() ? Status::OK() : Status::StoreUnhealthy();
+    for (const auto& health : backendHealth_) {
+        if (health.Healthy()) { return Status::OK(); }
+    }
+    return Status::StoreUnhealthy();
+}
+
+bool BackendManager::LookupEnabled() const
+{
+    return lookupEnabled_.load(std::memory_order_acquire) && CheckHealth().Success();
+}
+
+void BackendManager::SetLookupEnabled(bool enabled)
+{
+    const bool previous = lookupEnabled_.exchange(enabled, std::memory_order_acq_rel);
+    if (previous == enabled) { return; }
+    UC_WARN_UNLIMITED("[PosixBackend] Store lookup changed to {} (healthy={}).",
+                      enabled ? "ENABLED" : "BYPASSED", CheckHealth().Success());
+    UpdateStoreHealthMetric();
 }
 
 void BackendManager::ProbeBackends(const Detail::StoreHealthConfig& config)
@@ -379,8 +376,7 @@ Status BackendManager::RunGcOp(std::function<Status()> op) const
 // The store is usable while any backend is healthy.
 void BackendManager::UpdateStoreHealthMetric() const
 {
-    UC::Metrics::UpdateStats(NAME_TO_METRIC_ID("posix_store_health"),
-                             CheckHealth().Success() ? 1.0 : 0.0);
+    UC::Metrics::UpdateStats(NAME_TO_METRIC_ID("posix_store_health"), LookupEnabled() ? 1.0 : 0.0);
 }
 
 void BackendManager::RecordResult(const BackendAttempt& attempt, const Status& status) const

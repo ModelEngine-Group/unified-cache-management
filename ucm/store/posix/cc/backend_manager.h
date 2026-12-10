@@ -60,8 +60,8 @@ public:
     void RecordResult(const BackendAttempt& attempt, const Status& status) const;
     bool ShouldRetry(const BackendAttempt& attempt, const Status& status) const;
     Status CheckHealth() const;
-    bool LocallyHealthy() const;
-    void SetExternallyUnhealthy(bool unhealthy);
+    bool LookupEnabled() const;
+    void SetLookupEnabled(bool enabled);
 
 private:
     void ProbeBackends(const Detail::StoreHealthConfig& config);
@@ -72,7 +72,7 @@ private:
     Detail::BlockId healthBlockId_{Detail::RandomBlockId()};
     std::vector<std::string> storageBackends_;
     mutable std::deque<Detail::HealthTracker> backendHealth_;
-    std::atomic<bool> externallyUnhealthy_{false};
+    std::atomic<bool> lookupEnabled_{true};
     mutable GcExecutor gcExecutor_;
     std::mutex stopMutex_;
     std::condition_variable stopCv_;

@@ -79,7 +79,7 @@ Status SpaceManager::Setup(const Config& config)
 Expected<std::vector<uint8_t>> SpaceManager::Lookup(const Detail::BlockId* blocks, size_t num)
 {
     if (num == 0) { return std::vector<uint8_t>{}; }
-    if (backendMgr_.CheckHealth().Failure()) { return std::vector<uint8_t>(num, false); }
+    if (!backendMgr_.LookupEnabled()) { return std::vector<uint8_t>(num, false); }
 
     std::shared_ptr<const std::vector<Detail::BlockId>> ownedBlocks;
     std::shared_ptr<std::vector<uint8_t>> results;
@@ -112,7 +112,7 @@ Expected<std::vector<uint8_t>> SpaceManager::Lookup(const Detail::BlockId* block
 
 Expected<ssize_t> SpaceManager::LookupOnPrefix(const Detail::BlockId* blocks, size_t num)
 {
-    if (num == 0 || backendMgr_.CheckHealth().Failure()) { return static_cast<ssize_t>(-1); }
+    if (num == 0 || !backendMgr_.LookupEnabled()) { return static_cast<ssize_t>(-1); }
 
     std::shared_ptr<const std::vector<Detail::BlockId>> ownedBlocks;
     std::shared_ptr<std::atomic<ssize_t>> firstFail;
@@ -145,7 +145,7 @@ Expected<ssize_t> SpaceManager::LookupOnPrefix(const Detail::BlockId* blocks, si
 
 Expected<ssize_t> SpaceManager::LookupOnReverse(const Detail::BlockId* blocks, size_t num)
 {
-    if (num == 0 || backendMgr_.CheckHealth().Failure()) { return static_cast<ssize_t>(-1); }
+    if (num == 0 || !backendMgr_.LookupEnabled()) { return static_cast<ssize_t>(-1); }
     std::vector<std::string> attempted;
     auto attempt = backendMgr_.SelectNextBackend({}, attempted);
     if (attempt) {
@@ -193,7 +193,7 @@ uint8_t SpaceManager::LookupBlock(const Detail::BlockId* block, size_t backendIn
 
 void SpaceManager::Prefetch(const Detail::BlockId* blocks, size_t num)
 {
-    if (!hotnessTrackerEnable_ || backendMgr_.CheckHealth().Failure()) { return; }
+    if (!hotnessTrackerEnable_ || !backendMgr_.LookupEnabled()) { return; }
 
     for (size_t i = 0; i < num; i++) { hotnessTracker_.Touch(blocks[i]); }
 }
