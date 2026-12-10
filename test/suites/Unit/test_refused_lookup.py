@@ -11,8 +11,7 @@ from types import SimpleNamespace
 from ucm.integration.vllm.rank_consistency import RankConsistencyManager
 
 _CONNECTOR = (
-    Path(__file__).resolve().parents[3]
-    / "ucm/integration/vllm/ucm_connector.py"
+    Path(__file__).resolve().parents[3] / "ucm/integration/vllm/ucm_connector.py"
 )
 
 
@@ -26,8 +25,7 @@ def _note_dump_lookup_keys():
     function = next(
         node
         for node in cls.body
-        if isinstance(node, ast.FunctionDef)
-        and node.name == "_note_dump_lookup_keys"
+        if isinstance(node, ast.FunctionDef) and node.name == "_note_dump_lookup_keys"
     )
     future = ast.ImportFrom(
         module="__future__", names=[ast.alias(name="annotations")], level=0
@@ -71,9 +69,7 @@ def _meta(refused=(), committed=(), dumped=()):
 
 
 def test_prefix_lookup_stops_before_a_refused_key_when_consistency_is_off():
-    manager = RankConsistencyManager(
-        is_scheduler=True, use_consistency_manager=False
-    )
+    manager = RankConsistencyManager(is_scheduler=True, use_consistency_manager=False)
     manager.apply_lookup_filter(_meta(refused=[b"b"]))
     store = _Store()
 
@@ -82,9 +78,7 @@ def test_prefix_lookup_stops_before_a_refused_key_when_consistency_is_off():
 
 
 def test_refused_key_stays_when_the_same_step_also_commits_it():
-    manager = RankConsistencyManager(
-        is_scheduler=True, use_consistency_manager=False
-    )
+    manager = RankConsistencyManager(is_scheduler=True, use_consistency_manager=False)
     manager.apply_lookup_filter(_meta(refused=[b"b"], committed=[b"b", b"c"]))
 
     store = _Store()
@@ -93,9 +87,7 @@ def test_refused_key_stays_when_the_same_step_also_commits_it():
 
 
 def test_later_commit_releases_the_lookup_key():
-    manager = RankConsistencyManager(
-        is_scheduler=True, use_consistency_manager=False
-    )
+    manager = RankConsistencyManager(is_scheduler=True, use_consistency_manager=False)
     manager.apply_lookup_filter(_meta(refused=[b"b"]))
     manager.apply_lookup_filter(_meta(committed=[b"b"]))
     store = _Store()
@@ -105,9 +97,7 @@ def test_later_commit_releases_the_lookup_key():
 
 
 def test_reverse_lookup_skips_a_refused_hit():
-    manager = RankConsistencyManager(
-        is_scheduler=True, use_consistency_manager=False
-    )
+    manager = RankConsistencyManager(is_scheduler=True, use_consistency_manager=False)
     manager.apply_lookup_filter(_meta(refused=[b"c"]))
     store = _Store()
 
@@ -116,9 +106,7 @@ def test_reverse_lookup_skips_a_refused_hit():
 
 
 def test_refused_dump_does_not_clear_a_not_found_mark():
-    manager = RankConsistencyManager(
-        is_scheduler=True, use_consistency_manager=True
-    )
+    manager = RankConsistencyManager(is_scheduler=True, use_consistency_manager=True)
     manager._tracker.mark_missing({b"b"})
     meta = _meta(refused=[b"b"], dumped=[b"b", b"d"])
     meta.dump_succeeded_blocks.difference_update(meta.refused_lookup_blocks)
