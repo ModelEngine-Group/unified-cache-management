@@ -57,7 +57,7 @@ class MetricsViewToolkitTest(unittest.TestCase):
     def test_sglang_presets_resolve_expected_scrape_series(self):
         for preset, series in {
             "sglang": "sglang:time_to_first_token_seconds_bucket",
-            "hicache": "sglang:hicache_backup_storage_duration_seconds_bucket",
+            "hicache": "sglang:hicache_backup_duration_seconds_bucket",
             "linker": "ucm:linker_load_layer_duration_ms_bucket",
         }.items():
             with self.subTest(preset=preset):

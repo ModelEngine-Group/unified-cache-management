@@ -21,25 +21,6 @@
       "aggregate": "avg"
     },
     {
-      "name": "L2 to L3 backup duration",
-      "source": "sglang:hicache_backup_storage_duration_seconds",
-      "type": "histogram",
-      "avg": true,
-      "quantiles": [
-        0.5,
-        0.9,
-        0.99
-      ],
-      "group_by": [
-        "url",
-        "dp_rank",
-        "pp_rank",
-        "tp_rank"
-      ],
-      "unit": "s",
-      "aggregate": "avg"
-    },
-    {
       "name": "Host to device load-back duration",
       "source": "sglang:load_back_duration_seconds",
       "type": "histogram",
