@@ -6,6 +6,7 @@ import ctypes
 import importlib.util
 import json
 import math
+import os
 import struct
 import subprocess
 import sys
@@ -27,7 +28,14 @@ spec.loader.exec_module(metadata)
 
 
 @pytest.fixture
-def hma():
+def hma(monkeypatch):
+    monkeypatch.setitem(
+        sys.modules,
+        "ucm.integration.vllm.ucm_connector",
+        NS(
+            build_kv_hash_meta=lambda config, rank: f"{config.model_config.model}:{rank}"
+        ),
+    )
     path = ROOT / "ucm/integration/vllm/hma_connector.py"
     tree = ast.parse(path.read_text())
     connector = next(
@@ -48,6 +56,7 @@ def hma():
         "torch": torch,
         "np": np,
         "math": math,
+        "os": os,
         "Optional": Optional,
         "Sequence": Sequence,
         "Tuple": tuple,
@@ -110,16 +119,18 @@ def connector_for(
     config = {
         "tensor_size_list": sizes,
         "store_pipeline": "Cache|Posix",
-        "storage_backends": ["/cache/fawa_" + label.lower()],
+        "storage_backends": [],
+        "block_size": 4096,
+        "shard_size": 4096,
     }
     return connector, config
 
 
 def record(tmp_path, data, payload, padding=0xFF):
-    path = tmp_path / "committed-key"
-    path.write_bytes(
-        payload + bytes([padding]) * (data["store"]["record_size_bytes"] - len(payload))
-    )
+    path = tmp_path / ("b" * 32)
+    store = data["store"]
+    size = store.get("block_size_bytes", store.get("record_size_bytes"))
+    path.write_bytes(payload + bytes([padding]) * (size - len(payload)))
     return path
 
 
@@ -207,7 +218,10 @@ def test_full_alias_retains_typed_value_and_scale_regions(hma, tmp_path):
         data, record(tmp_path, data, bytes(raw[:32].tolist()))
     )
     assert result["nan_count"] == 1
-    assert result["issues"][0]["first_nan_byte"] == 20
+    assert [
+        issue["first_nan_byte"] for issue in result["issues"] if issue["nan_count"]
+    ] == [20]
+    assert result["all_zero_regions"] == 1
     assert result["opaque_bytes"] == 0
 
 
@@ -272,8 +286,16 @@ def test_size_errors_and_metadata_integrity(hma, tmp_path):
 def test_cli_atomic_export_and_no_nan_result(hma, tmp_path):
     tensor = torch.ones((2, 8, 1, 1), dtype=torch.bfloat16)
     connector, config = connector_for(hma, {"model.layers.0.attn": tensor})
-    path = metadata.write_fawa_metadata(connector, "FA", config, tmp_path / "metadata")
+    roots = [tmp_path / "first", tmp_path / "second"]
+    for root in roots:
+        root.mkdir()
+    config["storage_backends"] = [str(root) for root in roots]
+    path, other = metadata.write_fawa_metadata(connector, "FA", config)
+    assert path.parent == roots[0] / ".ucm_kv_metadata"
+    assert other.parent == roots[1] / ".ucm_kv_metadata"
+    assert path.read_bytes() == other.read_bytes()
     data = json.loads(path.read_text())
+    assert data["schema_version"] == 1
     payload = ctypes.string_at(tensor.data_ptr(), 16)
     binary = record(tmp_path, data, payload)
     command = [sys.executable, str(MODULE), "--metadata", str(path), str(binary)]
@@ -284,7 +306,7 @@ def test_cli_atomic_export_and_no_nan_result(hma, tmp_path):
     result = subprocess.run(command, check=False, text=True, capture_output=True)
     assert result.returncode == 1
     assert json.loads(result.stdout)["nan_count"] == 1
-    metadata.write_fawa_metadata(connector, "FA", config, path.parent)
+    assert metadata.write_fawa_metadata(connector, "FA", config) == [path, other]
     assert list(path.parent.iterdir()) == [path]
 
 
@@ -292,24 +314,37 @@ def test_cli_atomic_export_and_no_nan_result(hma, tmp_path):
 def directory_scan(hma, tmp_path):
     tensor = torch.ones((2, 8, 1, 1), dtype=torch.bfloat16)
     connector, config = connector_for(hma, {"model.layers.0.attn": tensor})
-    json_path = metadata.write_fawa_metadata(
-        connector, "FA", config, tmp_path / "metadata"
-    )
+    config["storage_backends"] = [str(tmp_path)]
+    config["data_dir_shard_bytes"] = 0
+    (json_path,) = metadata.write_fawa_metadata(connector, "FA", config)
     root = tmp_path / "data"
     root.mkdir()
     payload = ctypes.string_at(tensor.data_ptr(), 16) + bytes(4096 - 16)
     return json_path, root, payload
 
 
-def test_cli_recursively_scans_nested_files_and_skips_tmp(directory_scan):
+@pytest.mark.parametrize("shard_width", [0, 3])
+def test_cli_scans_only_committed_posix_block_files(directory_scan, shard_width):
     json_path, root, payload = directory_scan
-    nested = root / "ab" / "cd"
-    nested.mkdir(parents=True)
-    (root / "key-one").write_bytes(payload)
-    (nested / "key-two").write_bytes(payload)
-    (nested / "writing.tmp").write_bytes(b"unfinished")
-    (nested / "parent-link").symlink_to(root, target_is_directory=True)
-    command = [sys.executable, str(MODULE), "--metadata", str(json_path), str(root)]
+    backend = root.parent
+    if shard_width:
+        root = backend / "abc"
+        root.mkdir()
+        data = json.loads(json_path.read_text())
+        data["store"]["data_dir_shard_bytes"] = shard_width
+        json_path.write_text(json.dumps(data))
+    key = "abc" + "1" * 29
+    (root / key).write_bytes(payload)
+    (root / ("abc" + "2" * 29)).write_bytes(payload)
+    (root / f"{key}.tmp").write_bytes(b"unfinished")
+    (root / f"{key}.health_probe").write_bytes(b"probe")
+    (root / ("F" * 32)).write_bytes(b"invalid filename")
+    (root / ("abc" + "3" * 29)).symlink_to(root / key)
+    (backend / ("a" * 32)).write_bytes(b"outside shard")
+    if shard_width:
+        (root / ("b" * 32)).write_bytes(b"wrong shard")
+    (json_path.parent / key).write_bytes(b"not block data")
+    command = [sys.executable, str(MODULE), "--metadata", str(json_path), str(backend)]
     result = subprocess.run(command, check=False, text=True, capture_output=True)
     rows = [json.loads(line) for line in result.stdout.splitlines()]
     assert result.returncode == 0, result.stderr
@@ -320,20 +355,23 @@ def test_cli_recursively_scans_nested_files_and_skips_tmp(directory_scan):
         "skipped_tmp_files": 1,
         "nan_count": 0,
         "inf_count": 0,
+        "all_zero_regions": 0,
+        "all_zero_payload_files": 0,
         "opaque_bytes": 0,
         "directory_errors": 0,
+        "jobs": 4,
         "statuses": {"no_nan_in_typed_regions": 2},
     }
 
 
 def test_cli_accepts_files_and_multiple_directories_together(directory_scan, tmp_path):
     json_path, root, payload = directory_scan
-    explicit = tmp_path / "explicit-key"
+    explicit = tmp_path / ("f" * 32)
     explicit.write_bytes(payload)
-    (root / "first-key").write_bytes(payload)
-    another = tmp_path / "another-directory"
-    another.mkdir()
-    (another / "second-key").write_bytes(payload)
+    (root / ("a" * 32)).write_bytes(payload)
+    another = tmp_path / "another-backend" / "data"
+    another.mkdir(parents=True)
+    (another / ("b" * 32)).write_bytes(payload)
     command = [
         sys.executable,
         str(MODULE),
@@ -354,16 +392,16 @@ def test_cli_accepts_files_and_multiple_directories_together(directory_scan, tmp
 @pytest.mark.parametrize("status", ["nan_found", "invalid_size"])
 def test_cli_directory_continues_after_an_invalid_file(directory_scan, status):
     json_path, root, payload = directory_scan
-    (root / "a-good").write_bytes(payload)
+    (root / ("a" * 32)).write_bytes(payload)
     bad = struct.pack("<H", 0x7FC0) + payload[2:] if status == "nan_found" else b"short"
-    (root / "b-bad").write_bytes(bad)
-    (root / "c-good").write_bytes(payload)
+    (root / ("b" * 32)).write_bytes(bad)
+    (root / ("c" * 32)).write_bytes(payload)
     command = [sys.executable, str(MODULE), "--metadata", str(json_path), str(root)]
     result = subprocess.run(command, check=False, text=True, capture_output=True)
     rows = [json.loads(line) for line in result.stdout.splitlines()]
     assert result.returncode == 1
     assert len(rows) == 2
-    assert rows[0]["file"] == str(root / "b-bad")
+    assert rows[0]["file"] == str(root / ("b" * 32))
     assert rows[0]["status"] == status
     assert rows[-1]["scanned_files"] == 3
     assert rows[-1]["statuses"] == {"no_nan_in_typed_regions": 2, status: 1}
@@ -374,7 +412,7 @@ def test_cli_directory_continues_after_an_invalid_file(directory_scan, status):
 def test_cli_directory_requires_at_least_one_checked_file(directory_scan, tmp_only):
     json_path, root, _ = directory_scan
     if tmp_only:
-        (root / "writing.tmp").write_bytes(b"unfinished")
+        (root / ("0" * 32 + ".tmp")).write_bytes(b"unfinished")
     command = [sys.executable, str(MODULE), "--metadata", str(json_path), str(root)]
     result = subprocess.run(command, check=False, text=True, capture_output=True)
     summary = json.loads(result.stdout)
@@ -386,15 +424,18 @@ def test_cli_directory_requires_at_least_one_checked_file(directory_scan, tmp_on
 
 def test_cli_reports_directory_traversal_errors(directory_scan, monkeypatch, capsys):
     json_path, root, payload = directory_scan
-    (root / "good-key").write_bytes(payload)
+    good = root / ("a" * 32)
+    good.write_bytes(payload)
+    scandir = metadata.os.scandir
 
-    def walk(path, *, onerror):
-        onerror(PermissionError(13, "Permission denied", str(path / "private")))
-        yield str(path), [], ["good-key"]
+    def scan(path):
+        if path == root:
+            raise PermissionError(13, "Permission denied", str(path))
+        return scandir(path)
 
-    monkeypatch.setattr(metadata.os, "walk", walk)
+    monkeypatch.setattr(metadata.os, "scandir", scan)
     monkeypatch.setattr(
-        sys, "argv", [str(MODULE), "--metadata", str(json_path), str(root)]
+        sys, "argv", [str(MODULE), "--metadata", str(json_path), str(root), str(good)]
     )
     assert metadata.main() == 1
     rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
@@ -408,11 +449,15 @@ def test_cli_reports_directory_traversal_errors(directory_scan, monkeypatch, cap
 def test_store_startup_exports_only_when_enabled(hma, tmp_path, monkeypatch, enabled):
     tensor = torch.ones((2, 8, 1, 1), dtype=torch.bfloat16)
     connector, config = connector_for(hma, {"model.layers.0.attn": tensor})
+    backend = tmp_path / "fawa_fa"
+    backend.mkdir()
+    config["storage_backends"] = [str(backend)]
     connector._role = "worker"
     connector._base_store_config = lambda _: ("UcmPipelineStore", None, dict(config))
     connector._get_world_size = lambda: 1
     connector._configure_numa_placement = lambda _: None
     connector._set_default_shm_buffer_capacity = lambda _: None
+    connector._store_gpu_buffers = lambda _: ([], [])
     connector._publish_block_size = lambda *_args, **_kwargs: None
     connector._summarize_store_config = lambda value: value
     connector.device_id = 0
@@ -425,13 +470,13 @@ def test_store_startup_exports_only_when_enabled(hma, tmp_path, monkeypatch, ena
         _get_store_gc_block_size=lambda _, _sizes, _shard, block: block,
     )
     monkeypatch.setitem(sys.modules, "ucm.integration.vllm.kv_cache_metadata", metadata)
-    monkeypatch.delenv("UCM_KV_CACHE_METADATA_DIR", raising=False)
+    monkeypatch.delenv("UCM_KV_CACHE_METADATA", raising=False)
     if enabled:
-        monkeypatch.setenv("UCM_KV_CACHE_METADATA_DIR", str(tmp_path))
+        monkeypatch.setenv("UCM_KV_CACHE_METADATA", "1")
     assert (
         hma._create_store(connector, "FA", "fa", config["tensor_size_list"]) is created
     )
-    files = list(tmp_path.glob("*.json"))
+    files = list((backend / ".ucm_kv_metadata").glob("*.json"))
     assert len(files) == int(enabled)
     if enabled:
         assert (
@@ -440,6 +485,7 @@ def test_store_startup_exports_only_when_enabled(hma, tmp_path, monkeypatch, ena
         )
 
 
+@pytest.mark.parametrize("byte_order,prefix", [("little", "<"), ("big", ">")])
 @pytest.mark.parametrize(
     "dtype,code,values,nans,infs",
     [
@@ -467,18 +513,18 @@ def test_store_startup_exports_only_when_enabled(hma, tmp_path, monkeypatch, ena
     ],
 )
 def test_float_bit_patterns_across_chunk_boundary(
-    tmp_path, dtype, code, values, nans, infs
+    tmp_path, dtype, code, values, nans, infs, byte_order, prefix
 ):
     payload = bytes(1 << 20) + b"".join(
-        struct.pack("<" + code, value) for value in values
+        struct.pack(prefix + code, value) for value in values
     )
     size = len(payload)
     data = {
         "schema_version": 1,
-        "byte_order": "little",
+        "byte_order": byte_order,
         "store": {
             "label": "FA",
-            "raw_posix_supported": True,
+            "pipeline": "Posix",
             "record_size_bytes": size,
             "payload_size_bytes": size,
             "trailing_padding_bytes": 0,
@@ -506,6 +552,8 @@ def test_float_bit_patterns_across_chunk_boundary(
     result = metadata.inspect_file(data, record(tmp_path, data, payload))
     assert (result["nan_count"], result["inf_count"]) == (nans, infs)
     assert result["status"] == "nan_found"
+    assert result["issues"][0]["first_nan_byte"] >= metadata.CHUNK_BYTES
+    assert result["all_zero_regions"] == 0
 
 
 def test_packed_float8_views_are_opaque_even_with_a_float_dtype(hma, tmp_path):
@@ -517,6 +565,70 @@ def test_packed_float8_views_are_opaque_even_with_a_float_dtype(hma, tmp_path):
     spec.model_version = "deepseek_v4"
     data = metadata.build_fawa_metadata(connector, "FA", config)
     assert (
-        metadata.inspect_file(data, record(tmp_path, data, bytes(32)))["status"]
+        metadata.inspect_file(data, record(tmp_path, data, b"\x01" + bytes(31)))[
+            "status"
+        ]
         == "incomplete"
     )
+
+
+def test_all_zero_typed_region_includes_signed_zero_and_ignores_padding(hma, tmp_path):
+    tensor = torch.tensor([-0.0, 0.0] * 4, dtype=torch.bfloat16).view(1, 8, 1, 1)
+    connector, config = connector_for(hma, {"model.layers.0.attn": tensor})
+    data = metadata.build_fawa_metadata(connector, "FA", config)
+    result = metadata.inspect_file(
+        data, record(tmp_path, data, ctypes.string_at(tensor.data_ptr(), 16))
+    )
+    assert result["status"] == "all_zero_found"
+    assert result["all_zero_regions"] == 1
+    assert result["issues"][0]["all_zero"] is True
+    assert result["issues"][0]["file_offset_bytes"] == 0
+
+
+def test_all_zero_opaque_payload_ignores_trailing_padding(hma, tmp_path):
+    tensor = torch.empty((2, 8, 1, 4), dtype=torch.uint8)
+    connector, config = connector_for(hma, {"model.layers.0.packed": tensor})
+    data = metadata.build_fawa_metadata(connector, "FA", config)
+    result = metadata.inspect_file(data, record(tmp_path, data, bytes(32)))
+    assert result["status"] == "all_zero_found"
+    assert result["all_zero_payload"] is True
+    assert result["all_zero_regions"] == 0
+    assert result["opaque_bytes"] == 32
+
+
+def test_bounded_results_keeps_only_the_configured_number_of_tasks_pending():
+    submitted = 0
+
+    class Pool:
+        def submit(self, callback, item, *_):
+            nonlocal submitted
+            submitted += 1
+            assert submitted <= 4
+
+            def result():
+                nonlocal submitted
+                submitted -= 1
+                return item
+
+            return NS(result=result)
+
+    assert list(metadata._bounded_results(Pool(), range(100), {}, True, 4)) == list(
+        range(100)
+    )
+    assert submitted == 0
+
+
+@pytest.mark.parametrize("label", ["UCMDirect", "HLA"])
+def test_opaque_payload_checks_every_logical_block(hma, tmp_path, label):
+    tensor = torch.empty((2, 8, 1, 4), dtype=torch.uint8)
+    connector, config = connector_for(hma, {"model.layers.0.packed": tensor})
+    config["storage_backends"] = [str(tmp_path)]
+    config["tensor_size_list"] = [32, 32]
+    layout = NS(tensor_size_list=[32], use_layerwise=True)
+    (metadata_path,) = metadata.write_layout_metadata(connector, label, config, layout)
+    data = json.loads(metadata_path.read_text())
+    assert [segment["size_bytes"] for segment in data["segments"]] == [32, 32]
+    result = metadata.inspect_file(data, record(tmp_path, data, bytes(63) + b"\x01"))
+    assert result["status"] == "incomplete"
+    assert result["all_zero_payload"] is False
+    assert result["opaque_bytes"] == 64

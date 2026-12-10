@@ -2037,9 +2037,9 @@ class UCMDirectConnector(KVConnectorBase_V1):
             }
         logger.info(f"create {name} with config: {config}")
         store = UcmConnectorFactoryV1.create_connector(name, config, module_path)
-        metadata_dir = os.getenv("UCM_KV_CACHE_METADATA_DIR")
+        export_metadata = os.getenv("UCM_KV_CACHE_METADATA") == "1"
         if (
-            metadata_dir
+            export_metadata
             and self._role == KVConnectorRole.WORKER
             and kv_cache_layout is not None
         ):
@@ -2048,10 +2048,10 @@ class UCMDirectConnector(KVConnectorBase_V1):
             )
 
             try:
-                path = write_layout_metadata(
-                    self, "UCMDirect", config, kv_cache_layout, metadata_dir
-                )
-                logger.info("Wrote UCMDirect KV cache metadata to %s", path)
+                for path in write_layout_metadata(
+                    self, "UCMDirect", config, kv_cache_layout
+                ):
+                    logger.info("Wrote UCMDirect KV cache metadata to %s", path)
             except Exception as error:
                 logger.warning(
                     "Failed to export UCMDirect KV cache metadata: %s", error

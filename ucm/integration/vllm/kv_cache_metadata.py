@@ -1,41 +1,51 @@
 """Export FAWA/UCMDirect/HLA byte layouts and inspect completed Posix files.
 
-Enable startup export with UCM_KV_CACHE_METADATA_DIR. Each worker writes one
-JSON per Store after its Store initializes.
-The command line uses only the Python standard library::
+Set UCM_KV_CACHE_METADATA=1 to publish one versioned JSON per worker/Store
+in each effective Posix backend. The offline CLI requires NumPy.
 
     python ucm/integration/vllm/kv_cache_metadata.py \
-        --metadata /tmp/kv-meta/worker-FA.json /cache/fawa_fa/data/<key>
+        --metadata /cache/fawa_fa/.ucm_kv_metadata/kv-cache-FA-<digest>.json \
+        /cache/fawa_fa
 
-Registered byte views remain opaque unless an overlapping typed alias describes
-their contents. Padding and opaque bytes are reported separately. This checks
-record size and floating-point encodings, not correctness of finite KV values.
+The scanner checks record size, typed numeric regions, and all-zero payloads
+in records whose data is opaque.
 """
 
 import argparse
 import hashlib
 import itertools
 import json
+import logging
 import os
-import struct
+import re
+import stat
 import sys
 import tempfile
-from collections import Counter
+from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
+import numpy as np
+
+logger = logging.getLogger(__name__)
+POSIX_PIPELINES = ("Cache|Posix", "Posix")
+METADATA_DIRECTORY = ".ucm_kv_metadata"
+CHUNK_BYTES = 1 << 20
+BLOCK_NAME = re.compile(r"[0-9a-f]{32}")
+SHARD_NAME = re.compile(r"[0-9a-f]{1,5}")
+
 # Unsigned bit representation, sign mask, largest non-NaN encoding, infinity.
 FLOAT_FORMATS = {
-    "torch.bfloat16": ("H", 0x7FFF, 0x7F80, 0x7F80),
-    "torch.float16": ("H", 0x7FFF, 0x7C00, 0x7C00),
-    "torch.float32": ("I", 0x7FFFFFFF, 0x7F800000, 0x7F800000),
-    "torch.float64": ("Q", 0x7FFFFFFFFFFFFFFF, 0x7FF0000000000000, 0x7FF0000000000000),
-    "torch.float8_e4m3fn": ("B", 0x7F, 0x7E, None),
-    "torch.float8_e5m2": ("B", 0x7F, 0x7C, 0x7C),
-    "torch.float8_e4m3fnuz": ("B", 0xFF, None, None),
-    "torch.float8_e5m2fnuz": ("B", 0xFF, None, None),
-    "torch.float8_e8m0fnu": ("B", 0xFF, 0xFE, None),
+    "torch.bfloat16": ("u2", 0x7FFF, 0x7F80, 0x7F80),
+    "torch.float16": ("u2", 0x7FFF, 0x7C00, 0x7C00),
+    "torch.float32": ("u4", 0x7FFFFFFF, 0x7F800000, 0x7F800000),
+    "torch.float64": ("u8", 0x7FFFFFFFFFFFFFFF, 0x7FF0000000000000, 0x7FF0000000000000),
+    "torch.float8_e4m3fn": ("u1", 0x7F, 0x7E, None),
+    "torch.float8_e5m2": ("u1", 0x7F, 0x7C, 0x7C),
+    "torch.float8_e4m3fnuz": ("u1", 0xFF, None, None),
+    "torch.float8_e5m2fnuz": ("u1", 0xFF, None, None),
+    "torch.float8_e8m0fnu": ("u1", 0xFF, 0xFE, None),
 }
 INTEGER_DTYPES = {
     "torch.int8",
@@ -291,6 +301,7 @@ def build_fawa_metadata(connector, label, store_config):
             "label": label,
             "pipeline": pipeline,
             "storage_backends": store_config.get("storage_backends", []),
+            "data_dir_shard_bytes": int(store_config.get("data_dir_shard_bytes", 3)),
             "layerwise": False,
             "shard_size_bytes": int(store_config.get("shard_size", 0)),
             "block_size_bytes": int(store_config.get("block_size", 0)),
@@ -336,11 +347,6 @@ def _metadata_identity(connector, label):
     return meta, digest
 
 
-def _metadata_path(connector, label, directory):
-    _, digest = _metadata_identity(connector, label)
-    return Path(directory) / f"kv-cache-{label}-{digest}.json"
-
-
 def _common_metadata(connector, label, store_config, *, layerwise):
     config = connector._vllm_config
     packages = {}
@@ -379,6 +385,7 @@ def _common_metadata(connector, label, store_config, *, layerwise):
             "label": label,
             "pipeline": pipeline,
             "storage_backends": store_config.get("storage_backends", []),
+            "data_dir_shard_bytes": int(store_config.get("data_dir_shard_bytes", 3)),
             "layerwise": bool(layerwise),
             "shard_size_bytes": int(store_config.get("shard_size", 0)),
             "block_size_bytes": int(store_config.get("block_size", 0)),
@@ -390,6 +397,7 @@ def _common_metadata(connector, label, store_config, *, layerwise):
         "segments": [],
     }
 
+
 def build_layout_metadata(connector, label, store_config, layout):
     """Best-effort metadata for UCMDirect/HLA stores.
 
@@ -397,11 +405,10 @@ def build_layout_metadata(connector, label, store_config, layout):
     Keep one segment per column and mark the bytes opaque; the offline checker
     will report them as opaque rather than guessing a dtype.
     """
-    sizes = [int(size) for size in layout.tensor_size_list]
+    sizes = [int(size) for size in store_config["tensor_size_list"]]
+    layout_sizes = layout.tensor_size_list
     layerwise = bool(getattr(layout, "use_layerwise", False))
-    metadata = _common_metadata(
-        connector, label, store_config, layerwise=layerwise
-    )
+    metadata = _common_metadata(connector, label, store_config, layerwise=layerwise)
     kv_cache_config = getattr(connector, "_kv_cache_config", None) or getattr(
         layout, "kv_cache_config", None
     )
@@ -415,7 +422,9 @@ def build_layout_metadata(connector, label, store_config, layout):
             metadata["groups"].append(
                 {
                     "group_id": gid,
-                    "token_block_size": int(getattr(group.kv_cache_spec, "block_size", 0)),
+                    "token_block_size": int(
+                        getattr(group.kv_cache_spec, "block_size", 0)
+                    ),
                     "specs": {
                         name: _spec_metadata(
                             specs[name] if specs else group.kv_cache_spec
@@ -431,6 +440,8 @@ def build_layout_metadata(connector, label, store_config, layout):
     flat_strides = strides.reshape(-1).tolist() if strides is not None else []
     offset = 0
     for column, size in enumerate(sizes):
+        # Only the first logical block has registered block-zero pointers.
+        layout_column = column < len(layout_sizes) and size == layout_sizes[column]
         metadata["segments"].append(
             {
                 "group_id": None,
@@ -439,8 +450,16 @@ def build_layout_metadata(connector, label, store_config, layout):
                 "name": f"column_{column}",
                 "file_offset_bytes": offset,
                 "size_bytes": size,
-                "source_address_block_zero": int(flat_ptrs[column]) if column < len(flat_ptrs) else 0,
-                "source_block_stride_bytes": int(flat_strides[column]) if column < len(flat_strides) else 0,
+                "source_address_block_zero": (
+                    int(flat_ptrs[column])
+                    if layout_column and column < len(flat_ptrs)
+                    else 0
+                ),
+                "source_block_stride_bytes": (
+                    int(flat_strides[column])
+                    if layout_column and column < len(flat_strides)
+                    else 0
+                ),
                 "regions": [],
                 "opaque_bytes": size,
                 "padding_bytes": 0,
@@ -454,51 +473,107 @@ def build_layout_metadata(connector, label, store_config, layout):
         raise ValueError("KV metadata layout sizes exceed the Store record size")
     return metadata
 
-def write_layout_metadata(connector, label, store_config, layout, directory):
-    metadata = build_layout_metadata(connector, label, store_config, layout)
-    directory = Path(directory)
-    directory.mkdir(parents=True, exist_ok=True)
-    path = _metadata_path(connector, label, directory)
-    with tempfile.NamedTemporaryFile(
-        mode="w", encoding="utf-8", dir=directory, suffix=".tmp", delete=False
-    ) as output:
-        temporary = Path(output.name)
-        try:
-            json.dump(metadata, output, indent=2)
-            output.write("\n")
-            output.close()
-            os.replace(temporary, path)
-        finally:
-            temporary.unlink(missing_ok=True)
-    return path
 
-def write_fawa_metadata(connector, label, store_config, directory):
-    """Atomically publish one worker's store layout after Store initialization."""
-    metadata = build_fawa_metadata(connector, label, store_config)
-    directory = Path(directory)
-    directory.mkdir(parents=True, exist_ok=True)
-    path = _metadata_path(connector, label, directory)
-    with tempfile.NamedTemporaryFile(
-        mode="w", encoding="utf-8", dir=directory, suffix=".tmp", delete=False
-    ) as output:
-        temporary = Path(output.name)
+def _write_backend_metadata(metadata):
+    """Publish a complete JSON independently on each configured backend."""
+    store = metadata["store"]
+    name = f"kv-cache-{store['label']}-{metadata['identity']['digest']}.json"
+    paths = []
+    for backend in store["storage_backends"]:
+        directory = Path(backend) / METADATA_DIRECTORY
+        path = directory / name
         try:
-            json.dump(metadata, output, indent=2)
-            output.write("\n")
-            output.close()
-            os.replace(temporary, path)
-        finally:
-            temporary.unlink(missing_ok=True)
-    return path
+            directory.mkdir(exist_ok=True)
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=directory, suffix=".tmp", delete=False
+            ) as output:
+                temporary = Path(output.name)
+                try:
+                    json.dump(metadata, output, separators=(",", ":"))
+                    output.write("\n")
+                    output.close()
+                    os.replace(temporary, path)
+                finally:
+                    temporary.unlink(missing_ok=True)
+        except OSError as error:
+            logger.warning("Failed to write KV cache metadata to %s: %s", path, error)
+            continue
+        paths.append(path)
+    return paths
+
+
+def write_layout_metadata(connector, label, store_config, layout):
+    if store_config.get("store_pipeline") not in POSIX_PIPELINES:
+        return []
+    return _write_backend_metadata(
+        build_layout_metadata(connector, label, store_config, layout)
+    )
+
+
+def write_fawa_metadata(connector, label, store_config):
+    if store_config.get("store_pipeline") not in POSIX_PIPELINES:
+        return []
+    return _write_backend_metadata(build_fawa_metadata(connector, label, store_config))
+
+
+def _open_record(path, flags):
+    return os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+
+
+def _read_chunk(source, length):
+    data = source.read(length)
+    if len(data) != length:
+        raise ValueError("Short read while inspecting KV file")
+    return data
+
+
+def _all_zero_bytes(source, length):
+    for offset in range(0, length, CHUNK_BYTES):
+        data = _read_chunk(source, min(CHUNK_BYTES, length - offset))
+        if np.frombuffer(data, dtype=np.uint8).any():
+            return False
+    return True
+
+
+def _inspect_region(source, position, length, dtype, byte_order):
+    code, mask, limit, infinity = FLOAT_FORMATS[dtype]
+    word_type = np.dtype(byte_order + code)
+    width = word_type.itemsize
+    if length % width:
+        raise ValueError("KV region size is not aligned to dtype")
+    nan_count = inf_count = 0
+    first_nan = first_inf = None
+    # E8M0 has no zero encoding. The FNUZ formats encode zero only as 0x00.
+    all_zero = dtype != "torch.float8_e8m0fnu"
+    for chunk_start in range(position, position + length, CHUNK_BYTES):
+        data = _read_chunk(source, min(CHUNK_BYTES, position + length - chunk_start))
+        bits = np.frombuffer(data, dtype=word_type)
+        values = bits if mask == (1 << (8 * width)) - 1 else bits & mask
+        if all_zero:
+            all_zero = not values.any()
+        matches = values == 0x80 if limit is None else values > limit
+        count = int(np.count_nonzero(matches))
+        if count:
+            nan_count += count
+            if first_nan is None:
+                first_nan = chunk_start + int(matches.argmax()) * width
+        if infinity is not None:
+            matches = values == infinity
+            count = int(np.count_nonzero(matches))
+            if count:
+                inf_count += count
+                if first_inf is None:
+                    first_inf = chunk_start + int(matches.argmax()) * width
+    return nan_count, inf_count, first_nan, first_inf, all_zero
 
 
 def inspect_file(metadata, path):
-    """Report NaN/Inf in typed regions and coverage of one immutable record."""
+    """Report NaN, Inf, zero-filled data and coverage of one Posix record."""
     if metadata["schema_version"] != 1:
         raise ValueError("Unsupported KV metadata schema")
-    if metadata["store"]["pipeline"] not in ("Cache|Posix", "Posix"):
+    if metadata["store"].get("pipeline") not in POSIX_PIPELINES:
         raise ValueError(
-            "This metadata does not describe a Cache|Posix or Posix record"
+            "This metadata does not describe an uncompressed Cache|Posix or Posix record"
         )
     path = Path(path)
     if path.name.endswith(".tmp"):
@@ -508,6 +583,8 @@ def inspect_file(metadata, path):
         "store": metadata["store"]["label"],
         "nan_count": 0,
         "inf_count": 0,
+        "all_zero_regions": 0,
+        "all_zero_payload": False,
         "checked_float_bytes": 0,
         "integer_bytes": 0,
         "opaque_bytes": 0,
@@ -525,8 +602,10 @@ def inspect_file(metadata, path):
         # Backward compatibility with metadata written before layerwise/shard
         # fields were added.
         expected = int(store["record_size_bytes"])
-    with path.open("rb") as source:
+    with open(path, "rb", opener=_open_record) as source:
         before = os.fstat(source.fileno())
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError("Input is not a regular file")
         if before.st_size != expected:
             return {
                 **result,
@@ -547,37 +626,22 @@ def inspect_file(metadata, path):
                     raise ValueError("Invalid KV metadata typed region")
                 region_end = start + length
                 dtype = region["dtype"]
-                if dtype in INTEGER_DTYPES:
-                    result["integer_bytes"] += length
-                    continue
-                code, mask, limit, infinity = FLOAT_FORMATS[dtype]
-                fmt = prefix + code
-                width = struct.calcsize(fmt)
-                if length % width:
-                    raise ValueError("KV region size is not aligned to dtype")
-                nan_count, inf_count, first_nan, first_inf = 0, 0, None, None
                 position = offset + start
                 source.seek(position)
-                for chunk_start in range(position, position + length, 1 << 20):
-                    count = min(1 << 20, position + length - chunk_start)
-                    data = source.read(count)
-                    if len(data) != count:
-                        raise ValueError("Short read while inspecting KV file")
-                    for index, (bits,) in enumerate(struct.iter_unpack(fmt, data)):
-                        value = bits & mask
-                        is_nan = value == 0x80 if limit is None else value > limit
-                        if is_nan:
-                            nan_count += 1
-                            if first_nan is None:
-                                first_nan = chunk_start + index * width
-                        elif infinity is not None and value == infinity:
-                            inf_count += 1
-                            if first_inf is None:
-                                first_inf = chunk_start + index * width
-                result["checked_float_bytes"] += length
+                if dtype in INTEGER_DTYPES:
+                    result["integer_bytes"] += length
+                    nan_count = inf_count = 0
+                    first_nan = first_inf = None
+                    all_zero = _all_zero_bytes(source, length)
+                else:
+                    nan_count, inf_count, first_nan, first_inf, all_zero = (
+                        _inspect_region(source, position, length, dtype, prefix)
+                    )
+                    result["checked_float_bytes"] += length
                 result["nan_count"] += nan_count
                 result["inf_count"] += inf_count
-                if nan_count or inf_count:
+                result["all_zero_regions"] += all_zero
+                if nan_count or inf_count or all_zero:
                     result["issues"].append(
                         {
                             "group_id": segment["group_id"],
@@ -589,6 +653,8 @@ def inspect_file(metadata, path):
                             "inf_count": inf_count,
                             "first_nan_byte": first_nan,
                             "first_inf_byte": first_inf,
+                            "all_zero": all_zero,
+                            "file_offset_bytes": position,
                         }
                     )
             known = sum(region["size_bytes"] for region in segment["regions"])
@@ -604,6 +670,13 @@ def inspect_file(metadata, path):
         if tail < 0 or offset + tail != expected:
             raise ValueError("Invalid KV metadata record size")
         result["padding_bytes"] += tail
+        # Without typed regions, only an entirely zero raw payload can be
+        # flagged. Individual opaque columns may be alignment or packed data.
+        if result["opaque_bytes"] and not (
+            result["checked_float_bytes"] or result["integer_bytes"]
+        ):
+            source.seek(0)
+            result["all_zero_payload"] = _all_zero_bytes(source, offset)
         after = os.fstat(source.fileno())
         if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
             after.st_size,
@@ -614,6 +687,8 @@ def inspect_file(metadata, path):
     result["status"] = "no_nan_in_typed_regions"
     if result["opaque_bytes"]:
         result["status"] = "incomplete"
+    if result["all_zero_regions"] or result["all_zero_payload"]:
+        result["status"] = "all_zero_found"
     if result["inf_count"]:
         result["status"] = "inf_found"
     if result["nan_count"]:
@@ -621,38 +696,99 @@ def inspect_file(metadata, path):
     return result
 
 
-def _input_files(paths):
-    """Expand directories without following directory symlinks or hiding errors."""
+def _is_data_directory(name, shard_width):
+    if name == "data":
+        return shard_width in (0, None)
+    return (shard_width is None or len(name) == shard_width) and bool(
+        SHARD_NAME.fullmatch(name)
+    )
+
+
+def _block_files(directory):
+    """Stream regular files in one Posix data directory."""
+    try:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                block_name = entry.name.removesuffix(".tmp")
+                if not BLOCK_NAME.fullmatch(block_name):
+                    continue
+                if directory.name != "data" and not block_name.startswith(
+                    directory.name
+                ):
+                    continue
+                try:
+                    if entry.is_file(follow_symlinks=False):
+                        yield Path(entry.path), None
+                except OSError as error:
+                    yield Path(entry.path), error
+    except OSError as error:
+        yield directory, error
+
+
+def _input_files(paths, store):
+    """Scan the Posix layout one directory entry at a time."""
+    shard_width = store.get("data_dir_shard_bytes")
+    backend_roots = {Path(root).resolve() for root in store.get("storage_backends", [])}
     for path in paths:
         if not path.is_dir():
             yield path, None
             continue
-        errors = []
-        for root, directories, names in os.walk(path, onerror=errors.append):
-            directories.sort()
-            for name in sorted(names):
-                yield Path(root) / name, None
-        for error in errors:
-            yield Path(error.filename or path), error
+        if (
+            _is_data_directory(path.name, shard_width)
+            and path.resolve() not in backend_roots
+        ):
+            yield from _block_files(path)
+            continue
+        try:
+            with os.scandir(path) as entries:
+                for entry in entries:
+                    if not _is_data_directory(entry.name, shard_width):
+                        continue
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            yield from _block_files(Path(entry.path))
+                    except OSError as error:
+                        yield Path(entry.path), error
+        except OSError as error:
+            yield path, error
 
 
 def _inspect_one(item, metadata, recursive):
     path, traversal_error = item
-    if traversal_error is None and recursive and path.name.endswith(".tmp"):
-        return path, {"status": "skipped_tmp"}
+    if traversal_error is not None:
+        return {
+            "file": str(path),
+            "status": "error",
+            "error": str(traversal_error),
+            "directory_error": True,
+        }
     try:
-        if traversal_error is not None:
-            return path, {
-                "file": str(path),
-                "status": "error",
-                "error": str(traversal_error),
-                "directory_error": True,
-            }
-        if path.exists() and not path.is_file():
-            raise ValueError("Input is not a regular file")
-        return path, inspect_file(metadata, path)
+        if path.name.endswith(".tmp"):
+            if recursive:
+                return {"status": "skipped_tmp"}
+            raise ValueError("Inspect a completed Posix record after Dump finishes")
+        if not BLOCK_NAME.fullmatch(path.name):
+            raise ValueError(
+                "Expected a Posix block filename (32 lowercase hex digits)"
+            )
+        return inspect_file(metadata, path)
     except (OSError, ValueError, KeyError) as error:
-        return path, {"file": str(path), "status": "error", "error": str(error)}
+        return {"file": str(path), "status": "error", "error": str(error)}
+
+
+def _bounded_results(pool, items, metadata, recursive, limit):
+    # Retain at most one running and one queued task per worker, including
+    # results waiting behind a slower file.
+    items = iter(items)
+    pending = deque(
+        pool.submit(_inspect_one, item, metadata, recursive)
+        for item in itertools.islice(items, limit)
+    )
+    for item in items:
+        yield pending.popleft().result()
+        pending.append(pool.submit(_inspect_one, item, metadata, recursive))
+    while pending:
+        yield pending.popleft().result()
 
 
 def main():
@@ -670,7 +806,7 @@ def main():
         "files",
         nargs="+",
         type=Path,
-        help="Files or directories to inspect. Directories are scanned recursively.",
+        help="Files or directories to inspect. Use a Posix backend root or a data shard.",
     )
     args = parser.parse_args()
     if args.jobs < 1:
@@ -685,27 +821,29 @@ def main():
         "skipped_tmp_files": 0,
         "nan_count": 0,
         "inf_count": 0,
+        "all_zero_regions": 0,
+        "all_zero_payload_files": 0,
         "opaque_bytes": 0,
         "directory_errors": 0,
         "jobs": args.jobs,
     }
-    items = _input_files(args.files)
+    items = _input_files(args.files, metadata["store"])
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
-        results = pool.map(
-            lambda item: _inspect_one(item, metadata, recursive), items
-        )
-        for path, result in results:
+        results = _bounded_results(pool, items, metadata, recursive, 2 * args.jobs)
+        for result in results:
             if result["status"] == "skipped_tmp":
                 summary["skipped_tmp_files"] += 1
                 continue
-            summary["scanned_files"] += 1
             if result.get("directory_error"):
                 summary["directory_errors"] += 1
+            else:
+                summary["scanned_files"] += 1
             if result["status"] != "no_nan_in_typed_regions":
                 print(json.dumps(result, ensure_ascii=False))
             statuses[result["status"]] += 1
-            for field in ("nan_count", "inf_count", "opaque_bytes"):
+            for field in ("nan_count", "inf_count", "all_zero_regions", "opaque_bytes"):
                 summary[field] += result.get(field, 0)
+            summary["all_zero_payload_files"] += result.get("all_zero_payload", False)
     if recursive:
         print(json.dumps({**summary, "statuses": dict(statuses)}, ensure_ascii=False))
     return int(
