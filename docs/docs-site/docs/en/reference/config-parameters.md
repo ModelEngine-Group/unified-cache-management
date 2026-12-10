@@ -62,31 +62,15 @@ These fields apply to pipelines containing Cache. Cache2 capacity is planned per
 
 Cache2 prefers the device affinity node when the worker can use it. When device affinity is missing or unavailable, Cache2 spreads workers round-robin across the worker's allowed NUMA nodes by device ID.
 
+For external load balancing (launched with `--data-parallel-rank`) and Dense models (e.g. Qwen3.8-27B), `cache_buffer_capacity_gb` is the Cache capacity in GiB per DP replica. Set it to `160 / the number of DP replicas on this node`.
+
 | Parameter | Required | Type | Value Range | Description |
 | --- | --- | --- | --- | --- |
+| `cache_buffer_capacity_gb` | Optional | int | Default: `160` | Cache2 capacity in GiB per cache domain for native callers. For vLLM-managed MoE DP, this is the node budget shared across local DP domains. Dense models and external DP launches use a per-replica budget. vLLM splits each replica's budget among FA/WA or local PP stage stores as applicable. Cache2 divides each domain across its local workers. vLLM rejects per-store capacity splits below 1 GiB. |
 | `cache_sdma_direct` | Optional | bool | Depends on build env: `true` when `PLATFORM=ascend-a3`, `false` otherwise | Enable SDMA H2D/D2H transfer. Only effective on A3 devices. Recommended to disable. |
 | `cache_io_aggregation` | Optional | bool | Default: `false`, auto-enabled when `PLATFORM=ascend` and model is V4 | Enable IO aggregation H2D transfer. Only effective on A2 devices. |
 | `cache_numa_binding_enable` | Optional | bool | Default: `true` | Use Cache2's NUMA placement for host buffers. Set to `false` to use the operating system's existing memory policy for ordinary and HugeTLB pages. |
 | `share_buffer_enable` | Optional | bool | Legacy compatibility | Cache2 always uses a shared control plane and per-worker memfd data segments within each cache domain. |
-
-### vLLM Cache2 host capacity
-
-Set `cache_buffer_capacity_gb_per_rank` in `ucm_connector_config` to specify a GiB budget per worker.
-Omit the key or use `null` for the device default. An explicit value must be an integer of at least 1, or at least 2 for HMA (FA/WA).
-vLLM silently ignores the legacy YAML key `cache_buffer_capacity_gb`. When upgrading, convert the old domain budget to a per-rank value and set the new key.
-
-| Device | Default per rank | Example host total |
-| --- | ---: | ---: |
-| Ascend A2 | 20 GiB | 8 cards × 20 GiB = 160 GiB |
-| Ascend A3 | 10 GiB | 16 cards (e.g. DP8 × TP2) × 10 GiB = 160 GiB |
-| Ascend A5 | 50 GiB | 8 cards × 50 GiB = 400 GiB |
-| CUDA | 20 GiB | 8 cards × 20 GiB = 160 GiB |
-| Other or unrecognized | 20 GiB | Depends on the local worker count |
-
-A store's local budget is its per-rank budget multiplied by its local worker count. This applies to built-in and external DP, Dense and MoE.
-Workers in a DP replica share their local Cache domain. With PP, each stage gets the capacity of its own local workers.
-FA and WA share each worker's budget, with FA receiving the extra GiB for odd values. For example, 15 GiB per rank gives FA 8 GiB and WA 7 GiB.
-The native Cache2 API continues to use `cache_buffer_capacity_gb` for the total store capacity.
 
 ## Posix capacity reclamation
 

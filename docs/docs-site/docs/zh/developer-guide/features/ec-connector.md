@@ -65,6 +65,7 @@ ucm_ec_connector:
     posix_capacity_gb: 10240
     posix_io_engine: "psync"
     posix_data_trans_concurrency: 128
+    cache_buffer_capacity_gb: 32
   encoder_cache_config:
     chunk_size: 128              # 每个 chunk 的行数，需为正整数
 ```
@@ -74,7 +75,7 @@ ucm_ec_connector:
 | `ucm_connector_name` | 是 | 生产者模式当前要求 `UcmPipelineStore` |
 | `store_pipeline` | 否 | 常用 `Cache\|Posix`：共享内存热层 + 磁盘冷层 |
 | `storage_backends` | 否 | 冷层目录，冒号分隔可配置多个 |
-| `cache_buffer_capacity_gb_per_rank` | 否 | 每个 EC worker 的热层容量，单位 GiB。省略时使用设备默认值 |
+| `cache_buffer_capacity_gb` | 否 | 热层容量，缺省值随 Cache 实现变化；建议显式配置，启动时校验共享内存容量 |
 | `chunk_size` | 是 | 每个 chunk 的行数。过小会放大块数量与查找次数，过大会增加尾部填充浪费；示例取 128 |
 
 宽度（`encoder_cache_hidden_dim`）、命名空间（`cache_namespace`）、本机 Cache 域标识（`store_unique_id`）均为可选，缺省自动推导；完整字段说明见[设计文档](../design-docs/ucm-ec-connector.md)。
@@ -181,6 +182,7 @@ ucm_ec_connector:
   ucm_connector_config:
     store_pipeline: Cache|Posix
     storage_backends: /mnt/ucm-ec-shared
+    cache_buffer_capacity_gb: 32
     posix_io_engine: psync
   encoder_cache_config:
     chunk_size: 128
@@ -314,12 +316,12 @@ vllm serve /home/models/Qwen3.8-27B-w8a8 \
 
 注意事项：
 
-- KV 侧按整个 store 域的容量校验模型的最低需求。可用 `cache_buffer_capacity_gb_per_rank` 调整每 rank 容量；
+- KV 侧 `cache_buffer_capacity_gb` 按模型 KV 池校验，hybrid 27B 模型实测需 ≥160（设小直接报 `too small buffer`）；
 - EC 侧外存目录应与 KV 侧分开（如 `store/kv` 与 `store/ec`）；
 - 启动成功标志：`UCMHybridLinearAttentionConnector initialized` ×3 + `Initialized UCM EC connector`（SCHEDULER/WORKER 各一条）。
 
 ## 注意事项
 
-- 为同一节点上所有 Cache2 memfd 分配预留足够的主机内存；
+- `/dev/shm` 容量需 ≥ `cache_buffer_capacity_gb`，启动前会自动校验，不足时启动失败；
 - 前台服务通过 Ctrl+C 退出；容器服务使用正常的停止流程释放设备资源；
 - load 失败会使实例进入错误状态，通过重启恢复服务；处理细节见[设计文档](../design-docs/ucm-ec-connector.md)第 7 节。

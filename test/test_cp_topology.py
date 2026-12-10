@@ -206,6 +206,7 @@ class PPCombinationTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         import copy
+        import math
 
         tree = ast.parse(MODULE.read_text(encoding="utf-8-sig"))
         connector = next(
@@ -227,25 +228,12 @@ class PPCombinationTests(unittest.TestCase):
         node = ast.ClassDef(
             name="PPConnector", bases=[], keywords=[], body=methods, decorator_list=[]
         )
-        namespace = {"copy": copy, "get_cache_device_family": lambda: "unknown"}
-        cache_config = MODULE.with_name("cache_config.py")
-        capacity_methods = [
-            item
-            for item in ast.parse(cache_config.read_text(encoding="utf-8")).body
-            if isinstance(item, ast.FunctionDef)
-            and item.name
-            in (
-                "cache_rank_count",
-                "cache_stage_rank_count",
-                "configure_cache_capacity",
-            )
-        ]
+        namespace = {"math": math, "copy": copy, "uses_partitioned_cache": lambda: True}
         code = ast.Module(
             body=[
                 ast.ImportFrom(
                     module="__future__", names=[ast.alias(name="annotations")], level=0
                 ),
-                *capacity_methods,
                 node,
             ],
             type_ignores=[],
@@ -261,12 +249,10 @@ class PPCombinationTests(unittest.TestCase):
         worker.unique_id = "test"
         worker._vllm_config = SimpleNamespace(
             parallel_config=SimpleNamespace(
-                pipeline_parallel_size=2,
-                prefill_context_parallel_size=pcp,
-                tensor_parallel_size=4,
-                world_size=local,
+                pipeline_parallel_size=2, prefill_context_parallel_size=pcp
             )
         )
+        worker._get_world_size = lambda: local
         worker._pp_stage_name = lambda rank, start, count: f"pp{rank}_{start}_{count}"
         worker._pp_stage_paths = lambda roots, rank, start, count: [
             f"/stage{rank}/{start}/{count}"
@@ -277,7 +263,7 @@ class PPCombinationTests(unittest.TestCase):
         worker = self.worker()
         config = dict(
             storage_backends="/shared",
-            cache_buffer_capacity_gb_per_rank=10,
+            cache_buffer_capacity_gb=160,
             posix_capacity_gb=100,
         )
         worker._configure_pp_store(config, 1, 20, 18)
@@ -288,7 +274,7 @@ class PPCombinationTests(unittest.TestCase):
 
     def test_pp_without_pcp_budget_preserved(self):
         worker = self.worker(pcp=1, local=8)
-        config = dict(storage_backends="/shared", cache_buffer_capacity_gb_per_rank=20)
+        config = dict(storage_backends="/shared", cache_buffer_capacity_gb=160)
         worker._configure_pp_store(config, 0, 0, 20)
         self.assertEqual(config["local_rank_size"], 4)
         self.assertEqual(config["cache_buffer_capacity_gb"], 80)
@@ -313,6 +299,7 @@ class PPCombinationTests(unittest.TestCase):
         worker.connector_configs = [
             {"ucm_connector_name": "fake", "ucm_connector_config": {}}
         ]
+        worker._set_default_shm_buffer_capacity = lambda config: None
         stage = dict(layer_start=0, layer_count=20, block_size=128, shard_size=64)
         with self.assertRaisesRegex(ValueError, "heterogeneous"):
             worker.set_xfer_handshake_metadata_pp_aware(
@@ -325,6 +312,7 @@ class PPCombinationTests(unittest.TestCase):
         worker.connector_configs = [
             {"ucm_connector_name": "fake", "ucm_connector_config": {}}
         ]
+        worker._set_default_shm_buffer_capacity = lambda config: None
         stage = dict(layer_start=0, layer_count=20, block_size=128, shard_size=64)
         for coordinate in [(0, 0), (0, 1)]:
             for field in stage:
@@ -352,11 +340,12 @@ class PPCombinationTests(unittest.TestCase):
                 "ucm_connector_name": "fake",
                 "ucm_connector_config": {
                     "storage_backends": "/shared",
-                    "cache_buffer_capacity_gb_per_rank": 10,
+                    "cache_buffer_capacity_gb": 160,
                     "store_pipeline": "Cache|Posix",
                 },
             }
         ]
+        worker._set_default_shm_buffer_capacity = lambda config: None
         self.method_globals["UcmConnectorFactoryV1"] = SimpleNamespace(
             create_connector=lambda name, config, module: config
         )
@@ -396,6 +385,7 @@ class PPCombinationTests(unittest.TestCase):
         worker.connector_configs = [
             {"ucm_connector_name": "fake", "ucm_connector_config": {}}
         ]
+        worker._set_default_shm_buffer_capacity = lambda config: None
         stage = dict(layer_start=0, layer_count=20, block_size=128, shard_size=64)
         with self.assertRaisesRegex(ValueError, "heterogeneous"):
             worker.set_xfer_handshake_metadata_pp_aware(
@@ -408,6 +398,7 @@ class PPCombinationTests(unittest.TestCase):
         worker.connector_configs = [
             {"ucm_connector_name": "fake", "ucm_connector_config": {}}
         ]
+        worker._set_default_shm_buffer_capacity = lambda config: None
         with self.assertRaisesRegex(ValueError, "expected"):
             worker.set_xfer_handshake_metadata_pp_aware({(0, 1, 0): {}})
 

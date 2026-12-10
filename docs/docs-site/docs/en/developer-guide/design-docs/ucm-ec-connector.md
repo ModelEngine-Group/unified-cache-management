@@ -169,6 +169,7 @@ ucm_ec_connector:
     posix_capacity_gb: 10240
     posix_io_engine: "psync"
     posix_data_trans_concurrency: 128
+    cache_buffer_capacity_gb: 32                 # Default node budget 160GB; partitioned across local DP/Store domains
   encoder_cache_config:                          # Required
     chunk_size: 128                              # Required, number of rows R per chunk
     enable_epd_disaggregate: false               # Enable on both E and PD for EPD
@@ -307,7 +308,7 @@ store_config injection: unique_id / device_id / local_rank_size=cache_rank_count
 
 - The default `unique_id` is generated via the same cross-process handshake as the KV connector (Worker rank0 generates a uuid and broadcasts it over the world group, writing `/dev/shm/ucm_ec_uniqueid_{ppid}`; the Scheduler reads it back; `ucm_connector.py: _worker_generate_unique_id / _scheduler_read_unique_id` with `prefix="ucm_ec"`), plus a `.ec.dp{dp_rank}` suffix: the Scheduler and this DP domain's Workers align to the same shared-memory domain, isolated across DP domains. EC and KV use separate file slots with their own prefixes (KV keeps `ucm_`), so a dual-connector engine does not overwrite each other; `instance_id` is a timestamp value from each VllmConfig construction and is not guaranteed consistent across processes, so it is no longer used for alignment; the Posix tier is shared through backend paths and compatible chunk keys; EPD engines use independent Cache domains.
 - `local_rank_size = cache_rank_count(parallel_config)`, the number of local workers in the current DP domain: with the shared buffer, ranks traverse chunks in staggered order to improve hot-tier hit distribution; each rank still loads the full EC (single writer unchanged).
-- Cache2 uses a memfd hot tier. The EC store gets `cache_buffer_capacity_gb_per_rank` per local EC worker, with device-specific defaults.
+- `cache_buffer_capacity_gb` defaults to 160GB and is divided across local DP domains and their Stores. Cache2 uses a memfd hot tier; EPD validation explicitly uses 4GB per engine domain.
 - The Store config is injected after a shallow copy; the user YAML is never modified.
 
 ---

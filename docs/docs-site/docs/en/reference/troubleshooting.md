@@ -107,14 +107,14 @@ unknown store pipeline: <name>
 #### Error Code -50001 (OutOfMemory)
 
 **Common causes**:
-- The computed Cache2 capacity exceeds available host memory.
+- `cache_buffer_capacity_gb` is set too large for available `/dev/shm`
 - Multiple DP instances on the same node each allocate their own CacheStore buffer
 - MLA models require more shared memory
 
 **Solution**:
 1. Check system memory: `free -h`
 2. Check shared memory: `df -h /dev/shm`
-3. Adjust `cache_buffer_capacity_gb_per_rank` based on the local worker count and available host memory.
+3. Set a positive explicit `cache_buffer_capacity_gb` appropriate to the host. Without one, native Cache Store uses 256 GiB with shared buffers or 32 GiB per unshared worker; the vLLM shared-buffer path supplies 128 GiB. Account for every unshared worker on the host.
 4. When running multiple DP instances on one node, reduce the value proportionally
 
 #### Error Code -50002 (OsApiError)

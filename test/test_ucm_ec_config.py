@@ -56,7 +56,6 @@ class ECConfigTest(unittest.TestCase):
                 get_inputs_embeds_size=lambda: 5120,
             ),
             parallel_config=SimpleNamespace(
-                rank=0,
                 data_parallel_rank=0,
                 tensor_parallel_size=4,
             ),
@@ -524,9 +523,9 @@ class ECConfigTest(unittest.TestCase):
 
     def test_cache_domain_capacity_default_and_explicit_budget(self):
         config = self.create_store()
-        self.assertEqual(config["cache_buffer_capacity_gb"], 80)
+        self.assertEqual(config["cache_buffer_capacity_gb"], 160)
 
-        self.config["ucm_connector_config"]["cache_buffer_capacity_gb_per_rank"] = 8
+        self.config["ucm_connector_config"]["cache_buffer_capacity_gb"] = 32
         config = self.create_store()
         self.assertEqual(config["cache_buffer_capacity_gb"], 32)
 

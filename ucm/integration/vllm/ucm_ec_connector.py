@@ -302,6 +302,7 @@ def create_ucm_ec_store(
         ]
 
     store_config["share_buffer_enable"] = True
+    configure_cache_capacity(store_config, vllm_config)
 
     tensor_size_list = [layout.chunk_bytes]
     store_shard_size, store_block_size = _get_store_io_sizes(
@@ -348,7 +349,6 @@ def create_ucm_ec_store(
             "posix_gc_enable": gc_owner,
         }
     )
-    configure_cache_capacity(store_config, vllm_config, store="EC")
     if role == ECConnectorRole.WORKER:
         configure_cache_numa(store_config, create_device(), device_id)
         store_config.update(

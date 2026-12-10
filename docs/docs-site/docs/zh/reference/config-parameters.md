@@ -62,32 +62,15 @@ UCM、HLA 和 HMA 的整存整取模式使用请求级异步加载外部 KV。Wo
 
 Cache2 优先选择 worker 可用的设备亲和 NUMA 节点。如果设备亲和节点未知或不可用，Cache2 按设备编号对 worker 可用的 NUMA 节点做轮询（round-robin）打散分配。
 
+对于外部负载均衡（启动参数包含 `--data-parallel-rank`）和 Qwen3.8-27B 等 Dense 模型，`cache_buffer_capacity_gb` 表示每个 DP 副本的 Cache 容量，单位为 GiB。将该值设为 `160 / 本机 DP 副本数`。
 
 | 配置项 | 是否必填 | 取值类型 | 取值范围 | 配置说明 |
 | --- | --- | --- | --- | --- |
+| `cache_buffer_capacity_gb` | 选填 | int | 默认 `160` | 原生调用方按 Cache 域配置容量，单位 GiB。vLLM 内置 MoE DP 按节点预算分配给本机 DP 域。Dense 模型和外部 DP 启动按副本配置容量。vLLM 会在每个副本内按需分摊给 FA/WA store 或本机 PP stage store。Cache2 将每个域的容量均分给域内本机 worker。vLLM 对每个 store 分摊的容量低于 1 GiB 时启动报错。 |
 | `cache_sdma_direct` | 选填 | bool | 依据编译环境变量决定，`PLATFORM=ascend-a3` 时默认 `true`，其他默认 `false` | 启用 SDMA H2D/D2H 传输路径，仅在 A3 设备生效，推荐关闭。 |
 | `cache_io_aggregation` | 选填 | bool | 默认 `false`，仅在 `PLATFORM=ascend` 且模型为 V4 时自动开启 | 启用 IO 聚合 h2d 传输，仅在 A2 设备生效。 |
 | `cache_numa_binding_enable` | 选填 | bool | 默认 `true` | 启用 Cache2 主机缓冲区的 NUMA 内存放置。设为 `false` 后，普通页和 HugeTLB 页均由操作系统按现有内存策略分配。 |
 | `share_buffer_enable` | 选填 | bool | 兼容旧配置 | Cache2 在每个 Cache 域内统一使用共享控制面和每个 worker 独立的 memfd 数据段。 |
-
-### vLLM Cache2 主机内存容量
-
-在 YAML 的 `ucm_connector_config` 中可选填 `cache_buffer_capacity_gb_per_rank`，单位为 GiB。
-省略或填 `null` 时使用设备默认值。显式值须为整数，普通 store 最低为 1，HMA（FA/WA）最低为 2。
-vLLM 静默忽略旧键 `cache_buffer_capacity_gb`。升级时请把旧配置的域总量换算成每 rank 容量，再填写新键。
-
-| 设备 | 每 rank 默认容量 | 示例单机总量 |
-| --- | ---: | ---: |
-| Ascend A2 | 20 GiB | 8 卡 × 20 GiB = 160 GiB |
-| Ascend A3 | 10 GiB | 16 卡（如 DP8 × TP2）× 10 GiB = 160 GiB |
-| Ascend A5 | 50 GiB | 8 卡 × 50 GiB = 400 GiB |
-| CUDA | 20 GiB | 8 卡 × 20 GiB = 160 GiB |
-| 其他或未识别设备 | 20 GiB | 按本机实际 worker 数计算 |
-
-每个 store 的本机预算等于它的每 rank 容量乘以该域的本机 worker 数。内置和外部 DP、Dense 和 MoE 都使用这个公式。
-普通 Cache 仍按 DP 副本与主机组成共享域。PP 每个 stage 按自身的本机 worker 数计算。
-FA/WA 在同一批卡上各建一个 store。容量为奇数时 FA 多分 1 GiB。例如每 rank 15 GiB 时，FA 分到 8 GiB，WA 分到 7 GiB。
-原生 Cache2 API 的 `cache_buffer_capacity_gb` 仍表示 store 域总量。
 
 ## Posix 容量回收
 

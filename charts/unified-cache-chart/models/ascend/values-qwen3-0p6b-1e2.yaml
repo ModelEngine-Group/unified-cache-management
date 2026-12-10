@@ -111,6 +111,7 @@ servingEngineSpec:
             ucm_connector_config:
               io_direct: false
               store_pipeline: "Cache|Posix"
+              cache_buffer_capacity_gb: 64
               use_gdr: false
 
     # ===== 存储：本模型 UCM 缓存盘 =====

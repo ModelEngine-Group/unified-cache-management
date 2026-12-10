@@ -172,6 +172,7 @@ servingEngineSpec:
             ucm_connector_config:
               io_direct: false
               store_pipeline: "Cache|Posix"
+              cache_buffer_capacity_gb: 64
               use_gdr: false
     storage:
       # 请用额外 values 将模型盘挂载到 /mnt/model；可选择 PVC、CSI 或 NFS。

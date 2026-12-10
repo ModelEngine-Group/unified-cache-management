@@ -15,6 +15,7 @@ ucm_connectors:
       store_pipeline: "Cache|Posix"
       storage_backends: "/mnt/test"
       posix_capacity_gb: 1536
+      cache_buffer_capacity_gb: 128
   
 
 enable_event_sync: true

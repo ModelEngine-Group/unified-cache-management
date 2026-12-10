@@ -35,6 +35,7 @@ ucm_connectors:
       data_type: 0
       decompress_thread_num: 48
       io_direct: true
+      cache_buffer_capacity_gb: 64
       posix_io_engine: "aio"
 
 use_layerwise: true

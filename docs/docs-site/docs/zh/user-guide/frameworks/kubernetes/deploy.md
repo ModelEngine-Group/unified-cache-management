@@ -126,7 +126,7 @@ servingEngineSpec:
 | 配置位置 | 部署前要改什么 |
 | --- | --- |
 | `modelSpec.roles[].resources` | 内置 Qwen 配置为每个引擎 Pod 申请 1 张卡、1 份 `rdma/rdma_shared`、64 核 CPU 和 256 GiB 内存。按节点实际容量调整 `requests` 与 `limits`。CUDA 使用 `nvidia.com/gpu`，Ascend 使用 `huawei.com/Ascend910`。单节点 Posix 示例不需要 RDMA 时，删除两处 RDMA 资源申请。 |
-| `modelSpec.unifiedcacheConfig.config.ucm_connectors` | 主机缓存使用设备默认的每 rank 容量。调整 `cache_buffer_capacity_gb_per_rank` 时同步核对 Pod 内存预算及 worker 数量。 |
+| `modelSpec.unifiedcacheConfig.config.ucm_connectors` | 内置主机缓存为 64 GiB，调整 `cache_buffer_capacity_gb` 时同步核对 Pod 内存预算及 worker 数量。 |
 | `modelSpec.shmSize` 与 `roles[].vllmArgs` | 按模型及镜像调整共享内存、并行度、上下文长度和显存比例。模型路径、服务名、HTTP 端口和 KV connector 参数由 Chart 生成，不要重复写入 `vllmArgs`。 |
 | `servingEngineSpec.schedulerName` | 多节点与 PD 若需要 Volcano gang scheduling，设为 `volcano` 并预先安装 Volcano；空字符串使用默认调度器。 |
 | `nodeTopologyConfig` 或 `forceInterface` | 默认按节点 IP 探测网卡；管理网与数据网分离时显式指定。非空 `nodeTopologyConfig` 还会把引擎调度限制到列出的节点。 |

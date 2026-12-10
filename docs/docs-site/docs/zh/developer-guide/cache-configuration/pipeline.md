@@ -19,6 +19,7 @@ ucm_connectors:
         enabled: true
       storage_backends: "/mnt/ucm-cache"
       io_direct: false
+      # cache_buffer_capacity_gb: 256
       # posix_capacity_gb: 1024
       use_gdr: false
 enable_event_sync: true
@@ -42,7 +43,7 @@ persist_token_threshold: 0
 | 原生 Cache，`share_buffer_enable: false` | 每个 worker 32 GiB |
 | 当前 vLLM Connector，启用共享缓冲 | 128 GiB |
 
-vLLM 按每 rank 容量和本机 store 域的 worker 数计算 Cache2 预算。可通过 `cache_buffer_capacity_gb_per_rank` 覆盖设备默认值。为 Cache2 memfd 缓冲及模型分配预留足够的主机内存。
+vLLM Connector 根据模型是否使用 MLA 决定 `share_buffer_enable` 的默认值。正数 `cache_buffer_capacity_gb` 会覆盖原生默认值。共享缓冲需要足够的 `/dev/shm`；非共享 worker 分别分配内存，因此要按同一主机上的 worker 数量汇总预算。模型权重、设备 KV Cache 和其他主机内存开销需要另外计入。
 
 ## 存储容量与健康检查
 
@@ -72,8 +73,9 @@ stage 1 都是 4 层，`block_size` 与 `shard_size` 完全一致，旧文件可
 写进目录（以及 Cache id）后，旧数据直接不可达，从而避免这种错配。每个 worker 都
 会通过握手发布自己的层分配，调度侧据此生成完全一致的目录名。
 
-**预算拆分。** 每个 stage 的 Cache2 容量等于每 rank 容量乘以它的本机 worker 数。
-Direct 路径的 Posix 磁盘预算仍按完整的 `pipeline_parallel_size` 均分。
+**预算拆分。** 一个节点上存在多个 stage 时，`cache_buffer_capacity_gb` 按节点内的
+stage 数均分，`posix_capacity_gb` 按完整的 `pipeline_parallel_size` 均分。若均分结果
+向下取整为 0，启动会直接报错，而不是静默回退到原生默认值。
 
 **几何信息来自握手。** 每个 worker 通过握手发布本 stage 真实的 block 与 shard
 大小，调度侧据此建立对应的 store。原先"单层大小 × 模型总层数"的估算方式已移除，
