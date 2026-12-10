@@ -90,6 +90,45 @@ class MetricsViewToolkitTest(unittest.TestCase):
             dict(zip(urls, (0, 8))),
         )
 
+    def test_sglang_failure_presets_count_and_split_errors(self):
+        for preset, prefix, trend in (
+            ("hicache", "hicache", "Failure Count Over Time"),
+            ("linker", "linker_adapter", "Failure Events Over Time"),
+        ):
+            with self.subTest(preset=preset), TemporaryDirectory() as directory:
+                config = load_config(resolve_config_path(preset))
+                submit = f"{prefix}_load_submit_errors_total"
+                wait = f"{prefix}_load_wait_errors_total"
+                self.assertTrue(
+                    {f"ucm:{submit}", f"ucm:{wait}"} <= metric_names_for_scrape(config)
+                )
+                labels = '{model_name="test",dp_rank="0",pp_rank="0",tp_rank="0"}'
+                with MetricsStore(Path(directory) / "metrics.db") as store:
+                    for timestamp, submit_count, wait_count in ((1000, 5, 8), (2000, 6, 11)):
+                        samples = parse_prometheus_text(
+                            f"ucm:{submit}{labels} {submit_count}\n"
+                            f"ucm:{wait}{labels} {wait_count}\n"
+                            f"ucm:connector_load_submit_errors_total{labels} {timestamp}\n"
+                        )
+                        store.write_samples(samples, timestamp)
+                    rows = QueryEngine(store).query_config(config, 1, end_ms=2000)
+
+                failures = {
+                    row.metric: row.values["value"]
+                    for row in rows
+                    if row.metric.startswith("Failure ")
+                }
+                self.assertEqual(
+                    failures,
+                    {
+                        f"Failure Counts by Type: {submit}": 1,
+                        f"Failure Counts by Type: {wait}": 3,
+                        f"Failure Ratio by Type: {submit}": 25,
+                        f"Failure Ratio by Type: {wait}": 75,
+                        trend: 4,
+                    },
+                )
+
     def test_doctor_does_not_report_metrics_view_environment_checks(self):
         output = io.StringIO()
 

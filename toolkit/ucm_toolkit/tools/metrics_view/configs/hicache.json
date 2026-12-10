@@ -313,6 +313,34 @@
       ],
       "unit": "tokens/s",
       "aggregate": "sum"
+    },
+    {
+      "name": "Failure Counts by Type: {failure_type}",
+      "type": "promql",
+      "expr": "sort_desc(\n  label_replace(sum(increase(ucm:hicache_load_submit_errors_total[$__range])), \"failure_type\", \"hicache_load_submit_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:hicache_load_wait_errors_total[$__range])), \"failure_type\", \"hicache_load_wait_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:hicache_dump_submit_errors_total[$__range])), \"failure_type\", \"hicache_dump_submit_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:hicache_dump_wait_errors_total[$__range])), \"failure_type\", \"hicache_dump_wait_errors_total\", \"failure_type\", \"^$\")\n)",
+      "group_by": [
+        "failure_type"
+      ],
+      "unit": "short",
+      "aggregate": "sum"
+    },
+    {
+      "name": "Failure Ratio by Type: {failure_type}",
+      "type": "promql",
+      "expr": "sort_desc(\n  label_replace(sum(increase(ucm:hicache_load_submit_errors_total[$__range])), \"failure_type\", \"hicache_load_submit_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:hicache_load_wait_errors_total[$__range])), \"failure_type\", \"hicache_load_wait_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:hicache_dump_submit_errors_total[$__range])), \"failure_type\", \"hicache_dump_submit_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:hicache_dump_wait_errors_total[$__range])), \"failure_type\", \"hicache_dump_wait_errors_total\", \"failure_type\", \"^$\")\n) / (sum(sort_desc(\n  label_replace(sum(increase(ucm:hicache_load_submit_errors_total[$__range])), \"failure_type\", \"hicache_load_submit_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:hicache_load_wait_errors_total[$__range])), \"failure_type\", \"hicache_load_wait_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:hicache_dump_submit_errors_total[$__range])), \"failure_type\", \"hicache_dump_submit_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:hicache_dump_wait_errors_total[$__range])), \"failure_type\", \"hicache_dump_wait_errors_total\", \"failure_type\", \"^$\")\n)) > 0) * 100",
+      "group_by": [
+        "failure_type"
+      ],
+      "unit": "%",
+      "aggregate": "sum"
+    },
+    {
+      "name": "Failure Count Over Time",
+      "type": "promql",
+      "expr": "sum(\n  label_replace(sum(increase(ucm:hicache_load_submit_errors_total[$__rate_interval])), \"failure_type\", \"hicache_load_submit_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:hicache_load_wait_errors_total[$__rate_interval])), \"failure_type\", \"hicache_load_wait_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:hicache_dump_submit_errors_total[$__rate_interval])), \"failure_type\", \"hicache_dump_submit_errors_total\", \"failure_type\", \"^$\") or\n  label_replace(sum(increase(ucm:hicache_dump_wait_errors_total[$__rate_interval])), \"failure_type\", \"hicache_dump_wait_errors_total\", \"failure_type\", \"^$\")\n)",
+      "group_by": [],
+      "unit": "ops",
+      "aggregate": "sum"
     }
   ]
 }
