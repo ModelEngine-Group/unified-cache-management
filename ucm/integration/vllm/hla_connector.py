@@ -3270,9 +3270,9 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         config["posix_gc_enable"] = self._gc_owner
         logger.info(f"create {name} with config: {config}")
         store = UcmConnectorFactoryV1.create_connector(name, config, module_path)
-        metadata_dir = os.getenv("UCM_KV_CACHE_METADATA_DIR")
+        export_metadata = os.getenv("UCM_KV_CACHE_METADATA") == "1"
         if (
-            metadata_dir
+            export_metadata
             and self._role == KVConnectorRole.WORKER
             and kv_cache_layout is not None
         ):
@@ -3281,10 +3281,10 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             )
 
             try:
-                path = write_layout_metadata(
-                    self, "HLA", config, kv_cache_layout, metadata_dir
-                )
-                logger.info("Wrote HLA KV cache metadata to %s", path)
+                for path in write_layout_metadata(
+                    self, "HLA", config, kv_cache_layout
+                ):
+                    logger.info("Wrote HLA KV cache metadata to %s", path)
             except Exception as error:
                 logger.warning("Failed to export HLA KV cache metadata: %s", error)
         return store

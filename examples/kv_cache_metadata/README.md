@@ -1,37 +1,32 @@
 # KV Cache 元数据导出与 Dump 文件检查
 
-本功能在 DeepSeek V4、V4.1 使用的 `UCMFAWAConnector` 初始化 Store 后，导出实际注册的 KV cache 元数据。离线检查工具按 JSON 里的字节范围读取已完成的 Dump 文件，统计 NaN、Inf，并定位到 group、层名、组件和文件偏移。
-
-实现基于主线 `develop` 的 FAWA connector。服务端需要加载本分支的 UCM Python 代码。
+`UCMFAWAConnector`、`UCMDirectConnector` 和 `UCMHybridLinearAttentionConnector` 可以在 Store 初始化后导出 KV cache 布局。离线检查器按布局校验已完成的 Posix Dump，并定位已解码区域的 NaN、Inf 和全零。
 
 三类 Connector 的 Cache|Posix 文件/shard 布局、padding 和 dtype 见 [layouts/README.md](layouts/README.md)。
 
 ## 随服务启动导出
 
-在启动服务的环境中设置输出目录，然后执行原有启动命令。
+将下面的环境变量传给每个 worker。
 
 ```bash
-export UCM_KV_CACHE_METADATA_DIR=/tmp/kv-meta
+export UCM_KV_CACHE_METADATA=1
 ```
 
-容器或分布式启动器需要把这个环境变量传入每个 worker。输出路径属于 worker 所在的文件系统，容器部署可以把该目录挂载到宿主机。
+每个 worker 在所属 Store 的每个实际 `storage_backends` 根目录下写一份带 `schema_version` 的 JSON，路径为 `<backend>/.ucm_kv_metadata/kv-cache-<label>-<digest>.json`。FAWA 使用各自的 FA/WA backend，UCMDirect 的 PP 场景使用该 stage 的 backend。目录与数据分片并列，Posix 数据 GC 不扫描此目录。
 
-每个 worker 为已初始化的 FA、WA Store 分别生成 JSON，文件名形如 `kv-cache-主机名-PID-FA.json`、`kv-cache-主机名-PID-WA.json`。服务日志会输出实际文件路径。启用 bounded replay、仅持久化 FA 的配置可能只生成 FA JSON。
-
-JSON 通过临时文件和原子替换发布。导出失败时服务日志记录 warning，推理服务继续启动。未设置环境变量时，导出关闭。
-
-文件名使用配置身份摘要，而不是进程号：同一模型、并行、布局和 Store 在重启后会覆盖同一个文件，避免每次重启留下新文件。摘要来自 `build_kv_hash_meta()` 再补上 store label、PP rank、cache dtype 和量化方式；JSON 的 `identity.namespace` 保留原始字符串，`identity.digest` 是文件名里的短摘要。
+同一运行配置重启时沿用原文件名。JSON 在同一目录写临时文件，再原子替换正式文件。某个 backend 导出失败时记录 warning，仍会尝试其他 backend。当前导出与检查支持 `Cache|Posix` 和 `Posix`。未开启环境变量时不导出。
 
 ## JSON 记录的内容
 
 | 字段 | 含义 |
 | --- | --- |
+| `schema_version` | metadata 格式版本 |
 | `model`、`model_dtype` | 运行时模型名称和 dtype |
 | `cache_dtype`、`indexer_kv_dtype` | 运行时 KV、indexer 配置 |
 | `packages` | 本地可查询到的 UCM、vLLM、vLLM-Ascend、PyTorch 包版本 |
-| `runtime` | 主机、PID、engine ID、rank、DP rank 及 TP/PCP/DCP 大小 |
+| `runtime` | engine ID、rank、DP rank、TP/PCP/DCP/PP 大小及 PP rank |
 | `byte_order` | 生成文件的平台字节序 |
-| `store` | FA/WA、pipeline、存储目录、记录大小、payload 大小及尾部 padding |
+| `store` | Store label、pipeline、backend 路径、分片目录宽度、layerwise 和 Store 尺寸 |
 | `groups[].specs` | 原生逐层 KV spec 的 dtype、block、scale、量化等字段 |
 | `groups[].registered_views` | 注册视图的 dtype、shape、字节 stride、storage offset 和观测地址 |
 | `segments` | 与 Store `tensor_size_list` 一致的写盘顺序、每段文件偏移和长度 |
@@ -65,62 +60,40 @@ trailing_padding = record_size - payload_size
 
 ## 检查 Dump 文件
 
-
-选择与被检查文件对应的运行、worker 和 Store JSON。FA 文件使用 FA JSON，WA 文件使用 WA JSON。模型、平台、量化参数和并行配置变更后，应使用新服务导出的元数据。
+检查端需要 NumPy。在安装了 NumPy 的 Python 环境里运行。选择与数据对应的模型、量化配置、worker 和 Store 的 JSON。
 
 ```bash
 UCM_REPO=/path/to/unified-cache-management
-KV_META_JSON=/tmp/kv-meta/kv-cache-FA-3f9c1a7e5b2d4c60.json
-KV_DUMP_FILE=/cache/fawa_fa/data/实际文件名
+KV_BACKEND=/cache/fawa_fa
+KV_META_JSON="$KV_BACKEND/.ucm_kv_metadata/kv-cache-FA-3f9c1a7e5b2d4c60.json"
 
 python "$UCM_REPO/ucm/integration/vllm/kv_cache_metadata.py" \
   --metadata "$KV_META_JSON" \
-  "$KV_DUMP_FILE"
+  --jobs 4 \
+  "$KV_BACKEND"
 ```
 
-命令最后可以传入多个文件或目录。目录会由脚本自动递归扫描，覆盖所有层级的子目录，并跳过 `.tmp` 文件。目录符号链接不参与递归。应指定存放同一种 FA 或 WA 原始记录的数据目录，目录中的配置文件等其他普通文件也会被检查。
+可传入同一布局的多个 backend 根目录、单个数据分片目录或正式 block 文件。目录扫描按 metadata 的 `data_dir_shard_bytes` 选取 `data/` 或十六进制分片目录，只检查文件名由 32 个小写十六进制字符组成的普通文件。分片名需匹配 block key 的前缀。目录模式跳过未完成的 `.tmp`，也跳过 sidecar、探针和目录中的符号链接。
 
-```bash
-python "$UCM_REPO/ucm/integration/vllm/kv_cache_metadata.py" \
-  --metadata "$KV_META_JSON" \
-  /cache/fawa_fa/data
-```
-
-同一次调用可以混合传入文件和多个目录，全部输入使用同一份元数据。
-
-```bash
-python "$UCM_REPO/ucm/integration/vllm/kv_cache_metadata.py" \
-  --metadata "$KV_META_JSON" \
-  --jobs 8 \
-  "$KV_DUMP_FILE" /cache/fawa_fa/data /cache/another_fa_data
-```
-
-`--jobs` 控制同时检查的文件数，默认 4。扫描目录时只遍历目录，不会按 worker 数放大打开的文件或目录句柄。
-
-逐文件输出仅包含异常结果，每个异常文件输出一行 JSON，包括 NaN、Inf、大小不符、解码覆盖不完整和读取错误。正常文件保持安静。输入包含目录时，最后仍输出一行 `type: summary` 的汇总，包含扫描文件数、跳过的 `.tmp` 数量、各状态计数、NaN/Inf 总数、未解码字节总数和目录访问错误数。只传入正常文件时，标准输出为空，退出码为 0。遇到异常文件后继续检查后续文件，目录访问失败会记录为错误。
-
-检查端只使用 Python 标准库，逐块读取文件。应选择 Dump 已完成、内容稳定的正式文件。单独传入 `.tmp` 文件会返回错误。
-
-当前只支持对 `Cache|Posix` 和纯 `Posix` 的未压缩原始记录进行离线检查；`store.pipeline` 不是这两者时检查工具直接报错。
+`--jobs` 默认 4。每个 worker 一次检查一个文件，每次最多读取 1 MiB，按原 dtype 的位编码成批判断。扫描流式枚举目录，最多保留 `2 × jobs` 个已提交任务及其结果。大目录只输出异常记录和最终汇总。
 
 ## 结果解读
 
 | `status` | 含义 |
 | --- | --- |
-| `no_nan_in_typed_regions` | 已描述范围中没有发现 NaN 或 Inf，且没有未解码字节 |
+| `no_nan_in_typed_regions` | 已描述范围中没有发现 NaN、Inf 或全零区域，且没有未解码字节 |
 | `nan_found` | 发现 NaN |
 | `inf_found` | 发现 Inf，且本次未发现 NaN |
+| `all_zero_found` | 至少一个已解码区域全零，或无 typed region 的记录 payload 字节全部为零 |
 | `invalid_size` | 实际文件大小与元数据不符 |
 | `incomplete` | 已描述浮点范围没有发现 NaN/Inf，同时存在尚未解码的字节 |
 | `error` | 文件读取、元数据校验、pipeline 或检查期间文件变化等错误 |
 
-每个结果包含 `nan_count`、`inf_count`、`checked_float_bytes`、`integer_bytes`、`opaque_bytes`、`padding_bytes`。`issues` 列出异常组件的 `group_id`、`tail_block`、`name`、`component`、`dtype`，以及首个 NaN/Inf 的文件字节偏移。
+异常记录包含 NaN、Inf、全零区域数量、字节覆盖及 `issues`。每个异常区域附带 group、组件、dtype 和文件字节偏移。浮点的正零和负零均计为零；整数区域按零字节检查。对于没有 typed region 的记录（例如当前 UCMDirect / HLA），整段 payload 可报告 `all_zero_payload`，不把单个 opaque 列当成数值区域。payload 检查排除记录尾部 I/O 对齐字节。
 
-多个状态条件同时出现时，NaN 的状态优先于 Inf，Inf 优先于未解码状态。即使状态为 `nan_found` 或 `inf_found`，也应查看 `opaque_bytes` 了解覆盖范围。INT8 等整数范围计入 `integer_bytes`，NaN 检查跳过这些范围。
+状态优先级从高到低为 NaN、Inf、全零、覆盖不完整。同一文件的计数和 `issues` 仍保留各类异常。目录汇总还包括已扫描文件数、跳过的 `.tmp`、全零区域数、全零 payload 文件数和目录访问错误数。至少检查一个文件且所有记录均正常时退出码为 0，异常、覆盖不完整、目录错误或无文件时退出码为 1。
 
-至少检查了一个文件、所有文件均返回 `no_nan_in_typed_regions` 且目录遍历没有错误时，进程退出码为 0。存在异常、目录访问错误或实际检查文件数为零时，退出码为 1。
-
-FP8、TurboQuant 等打包页可能包含多种编码。工具对尚未建立解码规则的范围记录 `opaque_bytes`，这类文件可以继续根据 JSON 分析物理布局。检查只能确认记录大小、已描述范围内的浮点编码和本次解码覆盖情况。有限 KV 数值是否正确，需要结合 Dump 前的源 KV 或可信回读结果比较。Inf 编码是否符合模型语义，也需要结合具体组件判断。
+对于尚无解码规则的量化布局，`opaque_bytes` 指出未覆盖的范围。有限 KV 值的正确性可通过与 Dump 前的源 KV 或可信回读结果比对验证。
 
 ## 验证记录
 
