@@ -389,6 +389,34 @@ def _worker_publish_block_size(
     )
 
 
+def _finished_decode_offload_tokens(
+    request: "Request",
+    prompt_tokens: int,
+    fallback_computed: int,
+) -> int:
+    """Return the highest token count whose KV slots are committed on finish.
+
+    For a normal finish (EOS / max_tokens), the final sampled token never ran
+    through a forward pass (and under spec decode its slot may hold a rejected
+    draft's KV), so clamp to ``max(prompt_tokens, len(all_token_ids) - 1)``.
+    """
+    num_tokens = len(request.all_token_ids)
+    raw_computed = getattr(request, "num_computed_tokens", None)
+    if raw_computed is None:
+        committed = fallback_computed
+    else:
+        placeholders = getattr(request, "num_output_placeholders", 0) or 0
+        committed = max(0, raw_computed - placeholders)
+    status = getattr(request, "status", None)
+    aborted_status = getattr(RequestStatus, "FINISHED_ABORTED", None)
+    is_aborted = (aborted_status is not None and status == aborted_status) or getattr(
+        status, "name", None
+    ) == "FINISHED_ABORTED"
+    if is_aborted:
+        return min(committed, num_tokens)
+    return min(committed, max(prompt_tokens, num_tokens - 1))
+
+
 def _scheduler_read_block_size(store_suffix: str = "") -> int | None:
     suffix_part = f"_{store_suffix}" if store_suffix else ""
     paths = [
@@ -1785,10 +1813,12 @@ class UCMDirectConnector(KVConnectorBase_V1):
         self._pending_dump_tasks: list[PendingDumpTask] = []
         # Scheduler-side plans waiting to be included in connector metadata.
         self._pending_async_load_dispatches: dict[str, RequestDispatchMeta] = {}
+        self._pending_final_dump_dispatches: dict[str, RequestDispatchMeta] = {}
         # Scheduler-side requests whose external load has already been dispatched.
         self._async_load_req_ids: set[str] = set()
         # Worker-side tasks that outlive the metadata step that submitted them.
         self._pending_load_tasks: dict[str, PendingLoadTask] = {}
+        self._wait_for_save_called: bool = False
         self._bound_async_load_event = 0
         self._async_load_event_refs: dict[int, int] = {}
         self._finished_async_load_req_ids: set[str] = set()
@@ -2558,6 +2588,15 @@ class UCMDirectConnector(KVConnectorBase_V1):
 
         self._track_async_dump_requests(requests_dispatch_meta)
 
+        pending_final = getattr(self, "_pending_final_dump_dispatches", None)
+        if pending_final:
+            # Final dumps were already registered with delay_free_blocks=True in
+            # request_finished(); merge after _track_async_dump_requests so the
+            # scheduler-side _async_dump_req_ids set does not retain them.
+            for req_id, dispatch in pending_final.items():
+                requests_dispatch_meta.setdefault(req_id, dispatch)
+            pending_final.clear()
+
         return UCMConnectorMetadata(
             requests_dispatch_meta,
             scheduler_output.preempted_req_ids or set(),
@@ -2710,6 +2749,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
 
     def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:
         self._release_bound_async_load_event()
+        self._wait_for_save_called = False
         super().bind_connector_metadata(connector_metadata)
         if self._needs_async_load_event(connector_metadata) and self.enable_event_sync:
             # Record after KV block initialization, before MRV2 enqueues forward.
@@ -2836,6 +2876,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
 
     def wait_for_save(self) -> None:
         # TODO support PP
+        self._wait_for_save_called = True
         wait_for_save_start_ms = time.perf_counter() * 1000
         self._poll_pending_dump_tasks()
 
@@ -2972,8 +3013,66 @@ class UCMDirectConnector(KVConnectorBase_V1):
         request: "Request",
         block_ids: list[int],
     ) -> tuple[bool, dict[str, Any] | None]:
-        if request.request_id in self._async_dump_req_ids:
+        already_async = request.request_id in self._async_dump_req_ids
+        if already_async:
             self._async_dump_req_ids.discard(request.request_id)
+
+        if getattr(self, "use_decode_offload", False):
+            req_meta = self.requests_meta.get(request.request_id)
+            if req_meta is not None and req_meta.request is not None:
+                ucm_block_ids = req_meta.ucm_block_ids
+                next_hash_tokens = (
+                    len(ucm_block_ids) // self.cp_world_size + 1
+                ) * self.block_size
+                if len(request.all_token_ids) >= next_hash_tokens:
+                    try:
+                        ucm_block_ids.extend(
+                            self.request_block_hasher(request, ucm_block_ids)
+                        )
+                    except Exception as e:
+                        logger.error(
+                            f"request {request.request_id} hash error, stop "
+                            f"offloading its decode blocks. {type(e).__name__}: {e}"
+                        )
+                        req_meta.request = None
+                prompt_tokens = getattr(
+                    request, "num_prompt_tokens", req_meta.num_token_ids
+                )
+                safe_tokens = _finished_decode_offload_tokens(
+                    request, prompt_tokens, req_meta.token_processed
+                )
+                start_idx = req_meta.next_dump_block
+                end_idx = min(
+                    safe_tokens // self.block_size,
+                    len(ucm_block_ids) // self.cp_world_size,
+                )
+                if end_idx > start_idx:
+                    source_blocks = (
+                        block_ids
+                        if len(block_ids) >= end_idx
+                        else req_meta.vllm_block_ids
+                    )
+                    dump_vllm_block_ids = list(source_blocks[start_idx:end_idx])
+                    if len(dump_vllm_block_ids) == end_idx - start_idx:
+                        dump_ucm_block_ids = ucm_block_ids[
+                            start_idx
+                            * self.cp_world_size : end_idx
+                            * self.cp_world_size
+                        ]
+                        req_meta.next_dump_block = end_idx
+                        pending_final = getattr(
+                            self, "_pending_final_dump_dispatches", None
+                        )
+                        if pending_final is None:
+                            pending_final = self._pending_final_dump_dispatches = {}
+                        pending_final[request.request_id] = RequestDispatchMeta(
+                            ([], []),
+                            (dump_ucm_block_ids, dump_vllm_block_ids),
+                            dump_block_start=start_idx,
+                        )
+                        return True, None
+
+        if already_async:
             return True, None
         return False, None
 
@@ -3050,6 +3149,21 @@ class UCMDirectConnector(KVConnectorBase_V1):
         self,
         finished_req_ids: set[str],
     ) -> tuple[Optional[set[str]], Optional[set[str]]]:
+        if (
+            getattr(self, "use_decode_offload", False)
+            and not getattr(self, "_wait_for_save_called", True)
+            and getattr(self, "_connector_metadata", None) is not None
+            and finished_req_ids
+        ):
+            # kv_connector_no_forward skips wait_for_save(); flush pending final
+            # dumps for finished requests before draining completion below.
+            metadata = self._get_connector_metadata()
+            if isinstance(metadata, UCMConnectorMetadata) and any(
+                req_id in finished_req_ids and len(req.dump_block_ids[0]) > 0
+                for req_id, req in metadata.request_meta.items()
+            ):
+                self.wait_for_save()
+
         finished_recving = self._poll_pending_load_tasks()
         async_finished_req_ids = finished_req_ids & self._async_dump_req_ids
 
@@ -3584,6 +3698,7 @@ class UCMLayerWiseConnector(UCMDirectConnector):
                 self._dumped_layer_ids.add(layer_id)
 
     def wait_for_save(self) -> None:
+        self._wait_for_save_called = True
         if self.use_decode_offload and self._connector_metadata:
             metadata = self._get_connector_metadata()
             has_dump = any(

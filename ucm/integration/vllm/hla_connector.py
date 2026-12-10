@@ -41,6 +41,7 @@ from ucm.integration.vllm.ucm_connector import (
     UCMDirectConnector,
     UCMLiteConnector,
     UCMWorkerMetadata,
+    _finished_decode_offload_tokens,
     _get_store_gc_block_size,
     _get_store_io_sizes,
     _record_counter,
@@ -3006,6 +3007,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         block_state = getattr(scheduler_output, "kv_connector_block_state", None)
         boundary_offloads = getattr(block_state, "boundary_state_offloads", None)
         use_boundary_state_offloads = boundary_offloads is not None
+        self._use_boundary_state_offloads = use_boundary_state_offloads
 
         # vLLM reports a preemption only in the step that frees the blocks.
         # Newer releases no longer flag the resumed request on CachedRequestData.
@@ -3141,6 +3143,12 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 dump_keys.append(key)
                 dump_blocks.append(block_id)
                 dispatch.dump_group_ids.append(gid)
+
+        pending_final = getattr(self, "_pending_final_dump_dispatches", None)
+        if pending_final:
+            for req_id, dispatch in pending_final.items():
+                requests_dispatch_meta.setdefault(req_id, dispatch)
+            pending_final.clear()
 
         return UCMConnectorMetadata(
             requests_dispatch_meta,
@@ -3948,6 +3956,19 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
     def get_finished(
         self, finished_req_ids: set[str]
     ) -> tuple[set[str] | None, set[str] | None]:
+        if (
+            getattr(self, "use_decode_offload", False)
+            and not getattr(self, "_wait_for_save_called", True)
+            and getattr(self, "_connector_metadata", None) is not None
+            and finished_req_ids
+        ):
+            metadata = self._get_connector_metadata()
+            if isinstance(metadata, UCMConnectorMetadata) and any(
+                req_id in finished_req_ids and len(req.dump_block_ids[0]) > 0
+                for req_id, req in metadata.request_meta.items()
+            ):
+                self.wait_for_save()
+
         # A cancelled request's load may still be in flight; its blocks stay
         # held by the scheduler's delay_free until all Store tasks have
         # drained and the poll reports finished_recving.
@@ -3956,7 +3977,13 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             # Legacy engines lack failed_recving and cannot identify failed
             # multi-group requests; fail closed after draining.
             raise RuntimeError(f"Async load failed: {sorted(self._failed_hla_loads)}")
-        return None, finished_recving or None
+        completed_dumps = getattr(self, "_completed_dump_req_ids", None)
+        finished_sending = (
+            finished_req_ids & completed_dumps if completed_dumps else set()
+        )
+        if finished_sending and completed_dumps is not None:
+            completed_dumps.difference_update(finished_sending)
+        return finished_sending or None, finished_recving or None
 
     def get_transfer_results(self, finished_req_ids: set[str]):
         sending, recving = self.get_finished(finished_req_ids)
@@ -3987,9 +4014,18 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         Every block file has a single shard, so the commit fires when this
         task's writes land — no deferred commit layers, no per-layer catch-up.
         """
+        self._wait_for_save_called = True
+        self._completed_dump_req_ids = set()
         if not self._connector_metadata:
             self._dump_plan = None
             return
+        metadata = self._get_connector_metadata()
+        if isinstance(metadata, UCMConnectorMetadata):
+            self._completed_dump_req_ids = {
+                req_id
+                for req_id, req in metadata.request_meta.items()
+                if len(req.dump_block_ids[0]) > 0
+            }
         try:
             plan = self._ensure_dump_plan()
             (
@@ -4061,7 +4097,121 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         request: "Request",
         block_ids: tuple[list[int], ...],
     ) -> tuple[bool, dict[str, object] | None]:
-        return False, None
+        if not getattr(self, "use_decode_offload", False) or self.group_manager is None:
+            return False, None
+        req_meta = self.requests_meta.get(request.request_id)
+        if req_meta is None or req_meta.request is None:
+            return False, None
+
+        groups_by_id = self.group_manager.groups_by_id
+        num_groups = self.group_manager.num_groups
+        lcm_block_size = self.group_manager.lcm_block_size
+        total_req_tokens = len(request.all_token_ids)
+        if any(
+            (group.is_full_attention or group.is_state_hash)
+            and total_req_tokens
+            >= (len(req_meta.group_ucm_block_ids[gid]) + 1) * group.block_size
+            for gid, group in enumerate(groups_by_id)
+        ):
+            try:
+                new_group_hashes = self.group_manager.compute_all_group_block_ids(
+                    request, req_meta.group_ucm_block_ids
+                )
+                for gid, new_hashes in enumerate(new_group_hashes):
+                    req_meta.group_ucm_block_ids[gid].extend(new_hashes)
+            except Exception as e:
+                logger.error(
+                    f"request {request.request_id} hash error, stop "
+                    f"offloading its decode blocks. {type(e).__name__}: {e}"
+                )
+                req_meta.request = None
+
+        prompt_tokens = getattr(request, "num_prompt_tokens", req_meta.num_token_ids)
+        safe_tokens = _finished_decode_offload_tokens(
+            request, prompt_tokens, req_meta.token_processed
+        )
+        if len(req_meta.group_next_dump_block) != num_groups:
+            req_meta.group_next_dump_block = [
+                req_meta.token_processed // group.block_size for group in groups_by_id
+            ]
+
+        dump_ucm_block_ids: list[bytes] = []
+        dump_vllm_block_ids: list[int] = []
+        dump_group_ids: list[int] = []
+        for gid, group in enumerate(groups_by_id):
+            if not group.is_full_attention:
+                continue
+            start_blk = req_meta.group_next_dump_block[gid]
+            end_blk = min(
+                safe_tokens // group.block_size,
+                len(req_meta.group_ucm_block_ids[gid]),
+            )
+            if start_blk >= end_blk:
+                continue
+            source_blocks = (
+                block_ids[gid]
+                if gid < len(block_ids) and len(block_ids[gid]) >= end_blk
+                else req_meta.group_vllm_block_ids[gid]
+            )
+            if len(source_blocks) < end_blk:
+                continue
+            extend_non_null(
+                dump_ucm_block_ids,
+                dump_vllm_block_ids,
+                dump_group_ids,
+                req_meta.group_ucm_block_ids[gid][start_blk:end_blk],
+                source_blocks[start_blk:end_blk],
+                gid,
+            )
+            req_meta.group_next_dump_block[gid] = end_blk
+        dump_full_attn_count = len(dump_ucm_block_ids) if self.is_mla else 0
+
+        state_boundary = req_meta.pending_state_boundary
+        if (
+            state_boundary > 0
+            and state_boundary == safe_tokens
+            and not getattr(self, "_use_boundary_state_offloads", False)
+        ):
+            primary = self.group_manager.full_attn_groups[0]
+            hashed_tokens = (
+                len(req_meta.group_ucm_block_ids[primary.group_id]) * primary.block_size
+            )
+            if hashed_tokens >= state_boundary:
+                for gid, group in enumerate(groups_by_id):
+                    if not group.is_state_hash:
+                        continue
+                    if gid < len(block_ids) and len(block_ids[gid]) > len(
+                        req_meta.group_vllm_block_ids[gid]
+                    ):
+                        req_meta.group_vllm_block_ids[gid] = list(block_ids[gid])
+                    self._append_mamba_align_state_block(
+                        dump_ucm_block_ids,
+                        dump_vllm_block_ids,
+                        dump_group_ids,
+                        req_meta,
+                        request.request_id,
+                        gid,
+                        state_boundary,
+                        "dump",
+                    )
+                req_meta.next_dump_block = state_boundary // lcm_block_size
+                req_meta.pending_state_boundary = 0
+
+        if not dump_ucm_block_ids:
+            return False, None
+
+        pending_final = getattr(self, "_pending_final_dump_dispatches", None)
+        if pending_final is None:
+            pending_final = self._pending_final_dump_dispatches = {}
+        pending_final[request.request_id] = HLARequestDispatchMeta(
+            load_block_ids=([], []),
+            dump_block_ids=(dump_ucm_block_ids, dump_vllm_block_ids),
+            load_full_attn_count=0,
+            dump_full_attn_count=dump_full_attn_count,
+            load_group_ids=[],
+            dump_group_ids=dump_group_ids,
+        )
+        return True, None
 
     def shutdown(self) -> None:
         if self._pending_hla_loads:
@@ -4643,9 +4793,18 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
 
     def wait_for_save(self) -> None:
         """Layerwise dump: catch up undumped layers, then the max-pair commit."""
+        self._wait_for_save_called = True
+        self._completed_dump_req_ids = set()
         if self.need_load:
             self._drain_unwaited_loads()
         if self._connector_metadata:
+            metadata = self._get_connector_metadata()
+            if isinstance(metadata, UCMConnectorMetadata):
+                self._completed_dump_req_ids = {
+                    req_id
+                    for req_id, req in metadata.request_meta.items()
+                    if len(req.dump_block_ids[0]) > 0
+                }
             self._ensure_dump_plan()
             # Dump every layer not yet dumped (hooks that never fired,
             # e.g. full-graph decode steps).

@@ -2188,6 +2188,169 @@ def test_decode_offload_syncs_token_processed_after_mtp_rejection():
     assert connector.requests_meta["req"].token_processed == 18
 
 
+def test_decode_offload_final_block_dump_on_request_finished_and_no_forward():
+    from ucm.integration.vllm.request_hasher import RequestHasher
+
+    scheduler = object.__new__(UCMDirectConnector)
+    scheduler.use_decode_offload = True
+    scheduler.use_layerwise = True
+    scheduler.cp_world_size = 1
+    scheduler.block_size = 16
+    scheduler.request_hasher = RequestHasher("final-dump-test")
+    scheduler.request_block_hasher = scheduler.request_hasher.make_request_block_hasher(
+        16
+    )
+    scheduler.requests_meta = {}
+    scheduler._pending_async_load_dispatches = {}
+    scheduler._pending_final_dump_dispatches = {}
+    scheduler._async_load_req_ids = set()
+    scheduler._async_dump_req_ids = set()
+    scheduler._resumed_req_ids = set()
+
+    # Case 1: Async scheduling finished after computing token 15 and sampling EOS
+    # at token 16 (in-flight placeholder = 1, so committed = 17 - 1 = 16).
+    req_ok = SimpleNamespace(
+        request_id="req-ok",
+        all_token_ids=list(range(17)),
+        num_prompt_tokens=10,
+        num_computed_tokens=17,
+        num_output_placeholders=1,
+        status=None,
+    )
+    scheduler.requests_meta["req-ok"] = RequestMeta(
+        ucm_block_ids=[],
+        num_token_ids=10,
+        token_processed=16,
+        vllm_block_ids=[10, 11],
+        request=req_ok,
+        next_dump_block=0,
+    )
+    delay_free, _ = scheduler.request_finished(req_ok, [10, 11])
+    assert delay_free is True
+
+    # Case 2: Request sampled EOS at token 15 without computing slot 15
+    # (under MTP rejection, slot 15 holds a rejected draft's KV). Must NOT dump.
+    req_eos = SimpleNamespace(
+        request_id="req-eos",
+        all_token_ids=list(range(16)),
+        num_prompt_tokens=10,
+        num_computed_tokens=15,
+        num_output_placeholders=0,
+        status=None,
+    )
+    scheduler.requests_meta["req-eos"] = RequestMeta(
+        ucm_block_ids=[],
+        num_token_ids=10,
+        token_processed=16,
+        vllm_block_ids=[20],
+        request=req_eos,
+        next_dump_block=0,
+    )
+    delay_free_eos, _ = scheduler.request_finished(req_eos, [20])
+    assert delay_free_eos is False
+
+    # Case 3: Aborted request with committed=16 (placeholders=0) dumps block 0;
+    # aborted request with uncommitted placeholder (committed=15) does NOT.
+    aborted_status = SimpleNamespace(name="FINISHED_ABORTED")
+    req_abort_ok = SimpleNamespace(
+        request_id="req-abort-ok",
+        all_token_ids=list(range(16)),
+        num_prompt_tokens=10,
+        num_computed_tokens=16,
+        num_output_placeholders=0,
+        status=aborted_status,
+    )
+    scheduler.requests_meta["req-abort-ok"] = RequestMeta(
+        ucm_block_ids=[],
+        num_token_ids=10,
+        token_processed=16,
+        vllm_block_ids=[30],
+        request=req_abort_ok,
+        next_dump_block=0,
+    )
+    assert scheduler.request_finished(req_abort_ok, [30]) == (True, None)
+
+    req_abort_inflight = SimpleNamespace(
+        request_id="req-abort-inflight",
+        all_token_ids=list(range(16)),
+        num_prompt_tokens=10,
+        num_computed_tokens=16,
+        num_output_placeholders=1,
+        status=aborted_status,
+    )
+    scheduler.requests_meta["req-abort-inflight"] = RequestMeta(
+        ucm_block_ids=[],
+        num_token_ids=10,
+        token_processed=16,
+        vllm_block_ids=[40],
+        request=req_abort_inflight,
+        next_dump_block=0,
+    )
+    assert scheduler.request_finished(req_abort_inflight, [40]) == (False, None)
+
+    # Next schedule step dispatches final dumps for finished_req_ids without
+    # retaining them in scheduler._async_dump_req_ids.
+    expected_ok_hash = scheduler.request_block_hasher(
+        SimpleNamespace(all_token_ids=list(range(16)))
+    )
+    meta = scheduler.build_connector_meta(
+        SimpleNamespace(
+            scheduled_new_reqs=[],
+            scheduled_cached_reqs=SimpleNamespace(
+                req_ids=[],
+                new_block_ids=[],
+                resumed_from_preemption=[],
+                num_computed_tokens=[],
+            ),
+            num_scheduled_tokens={},
+            finished_req_ids={
+                "req-ok",
+                "req-eos",
+                "req-abort-ok",
+                "req-abort-inflight",
+            },
+            preempted_req_ids=None,
+        )
+    )
+    assert set(meta.request_meta) == {"req-ok", "req-abort-ok"}
+    assert meta.request_meta["req-ok"].dump_block_ids == (expected_ok_hash, [10])
+    assert meta.request_meta["req-abort-ok"].dump_block_ids == (expected_ok_hash, [30])
+    assert not scheduler._async_dump_req_ids
+    assert not scheduler.requests_meta
+
+    # Worker side on a kv_connector_no_forward step (wait_for_save skipped):
+    # get_finished() flushes wait_for_save() and reports finished_sending.
+    worker = object.__new__(UCMLayerWiseConnector)
+    worker.use_decode_offload = True
+    worker.use_layerwise = True
+    worker.is_mla = False
+    worker.tp_rank = 0
+    worker._dump_tp_rank = 0
+    worker._kv_cache_config = None
+    worker.enable_event_sync = False
+    worker.layer_name_to_id = {"layer.0": 0}
+    worker._dumped_layer_ids = set()
+    worker.load_tasks = {}
+    worker.request_data = {}
+    worker._failure_req_ids = set()
+    worker._layerwise_load_start_by_layer = {}
+    worker._pending_dump_tasks = []
+    worker._layerwise_save_bytes = 0
+    worker._async_dump_req_ids = set()
+    worker._pending_load_tasks = {}
+    worker._finished_async_load_req_ids = set()
+    worker._poll_pending_dump_tasks = Mock()
+    worker.save_kv_layer = Mock()
+    worker._rank_consistency = Mock()
+
+    worker.bind_connector_metadata(meta)
+    sending, recving = worker.get_finished({"req-ok", "req-eos", "req-abort-ok"})
+    assert worker.save_kv_layer.call_count == 1
+    assert sending == {"req-ok", "req-abort-ok"}
+    assert recving is None
+    assert not worker._async_dump_req_ids
+
+
 @pytest.mark.parametrize("early_event", [0, 17])
 def test_request_async_poll_reports_only_completed_loads(early_event):
     task = object()

@@ -208,6 +208,7 @@ def hla():
         "_get_store_io_sizes",
         "_get_store_gc_block_size",
         "_record_counter",
+        "_finished_decode_offload_tokens",
     }
     connector_tree = ast.parse(connector_path.read_text(encoding="utf-8-sig"))
     base_nodes = [
@@ -264,6 +265,9 @@ def hla():
             device_type="npu", is_cuda_alike=lambda: False, is_cuda=lambda: False
         ),
         "KVConnectorRole": SimpleNamespace(WORKER="WORKER", SCHEDULER="SCHEDULER"),
+        "RequestStatus": SimpleNamespace(
+            PREEMPTED="PREEMPTED", FINISHED_ABORTED="FINISHED_ABORTED"
+        ),
         "UcmConnectorFactoryV1": SimpleNamespace(
             create_connector=lambda name, config, module_path: config
         ),
@@ -2933,3 +2937,120 @@ def test_hla_decode_offload_discards_rejected_mtp_state_boundary(hla, state_conn
     assert req_meta.pending_state_boundary == 0
     assert req_meta.token_processed == 18
     state_connector.group_manager.compute_mamba_align_state_hash.assert_not_called()
+
+
+def test_hla_decode_offload_dumps_final_block_and_state_on_request_finished(
+    hla, state_connector
+):
+    state_connector.use_decode_offload = True
+    state_connector._use_boundary_state_offloads = False
+    state_connector._stage_id_cache = {}
+    fa_group, state_group = state_connector.group_manager.groups_by_id
+    fa_group.group_id = 0
+    fa_group.block_size = 16
+    state_group.group_id = 1
+    state_group.block_size = 16
+    state_connector.group_manager.lcm_block_size = 16
+    state_connector.group_manager.full_attn_groups = [fa_group]
+    state_connector.group_manager.compute_all_group_block_ids = lambda req, prev=None: [
+        [
+            b"fa%d" % blk
+            for blk in range(len(prev[0]) if prev else 0, len(req.all_token_ids) // 16)
+        ],
+        [b""]
+        * max(
+            len(req.all_token_ids) // 16 - (len(prev[1]) if prev else 0),
+            0,
+        ),
+    ]
+    state_connector.group_manager.compute_mamba_align_state_hash = (
+        lambda group, seq_len, group_block_ids: b"st%d" % seq_len
+    )
+
+    # Async finish after landing on LCM boundary 16 and sampling EOS at 16.
+    req_ok = SimpleNamespace(
+        request_id="req-ok",
+        all_token_ids=list(range(17)),
+        num_prompt_tokens=10,
+        num_computed_tokens=17,
+        num_output_placeholders=1,
+        status=None,
+    )
+    state_connector.requests_meta = {
+        "req-ok": hla.HLARequestMeta(
+            ucm_block_ids=[],
+            num_token_ids=10,
+            token_processed=16,
+            request=req_ok,
+            group_ucm_block_ids=[[], []],
+            group_vllm_block_ids=[[10, 11], [20, 21]],
+            group_next_dump_block=[0, 0],
+            pending_state_boundary=16,
+        )
+    }
+    assert state_connector.request_finished_all_groups(
+        req_ok, ([10, 11], [20, 21])
+    ) == (True, None)
+
+    # EOS at token 15 without computing slot 15 must NOT dump block 0 or state.
+    req_eos = SimpleNamespace(
+        request_id="req-eos",
+        all_token_ids=list(range(16)),
+        num_prompt_tokens=10,
+        num_computed_tokens=15,
+        num_output_placeholders=0,
+        status=None,
+    )
+    state_connector.requests_meta["req-eos"] = hla.HLARequestMeta(
+        ucm_block_ids=[],
+        num_token_ids=10,
+        token_processed=16,
+        request=req_eos,
+        group_ucm_block_ids=[[], []],
+        group_vllm_block_ids=[[30], [40]],
+        group_next_dump_block=[0, 0],
+        pending_state_boundary=16,
+    )
+    assert state_connector.request_finished_all_groups(req_eos, ([30], [40])) == (
+        False,
+        None,
+    )
+
+    meta = state_connector.build_connector_meta(
+        SimpleNamespace(
+            scheduled_new_reqs=[],
+            scheduled_cached_reqs=SimpleNamespace(
+                req_ids=[],
+                new_block_ids=[],
+                resumed_from_preemption=[],
+                num_computed_tokens=[],
+            ),
+            num_scheduled_tokens={},
+            finished_req_ids={"req-ok", "req-eos"},
+            preempted_req_ids=set(),
+        )
+    )
+    assert list(meta.request_meta) == ["req-ok"]
+    assert meta.request_meta["req-ok"].dump_block_ids == ([b"fa0", b"st16"], [10, 20])
+    assert meta.request_meta["req-ok"].dump_group_ids == [0, 1]
+
+    # Worker get_finished flushes wait_for_save on a no-forward step.
+    worker = object.__new__(hla.UCMHybridLinearAttentionConnector)
+    worker.use_decode_offload = True
+    worker._wait_for_save_called = False
+    worker._connector_metadata = meta
+    worker._get_connector_metadata = lambda: meta
+    worker._poll_pending_hla_loads = lambda: set()
+    worker._failed_hla_loads = set()
+    worker._completed_dump_req_ids = set()
+    worker.wait_for_save = MagicMock(
+        side_effect=lambda: (
+            setattr(worker, "_wait_for_save_called", True),
+            worker._completed_dump_req_ids.add("req-ok"),
+        )
+    )
+    sending, recving = worker.get_finished({"req-ok", "req-eos"})
+    assert worker.wait_for_save.call_count == 1
+    assert sending == {"req-ok"}
+    assert recving is None
+    assert not worker._completed_dump_req_ids

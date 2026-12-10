@@ -29,6 +29,7 @@ from ucm.integration.vllm.ucm_connector import (
     KVConnectorTransferResults,
     UCMDirectConnector,
     UCMLiteConnector,
+    _finished_decode_offload_tokens,
     _get_store_gc_block_size,
     _scheduler_read_block_size,
     _use_ucm_connector_cpu_affinity,
@@ -2367,7 +2368,111 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             for request_id, dispatch in requests_dispatch_meta.items()
             if dispatch.dump_keys
         )
+
+        pending_final = getattr(self, "_pending_final_dump_dispatches", None)
+        if pending_final:
+            for req_id, dispatch in pending_final.items():
+                requests_dispatch_meta.setdefault(req_id, dispatch)
+            pending_final.clear()
+
         return UCMFAWAConnectorMetadata(requests_dispatch_meta, preempted_req_ids)
+
+    def request_finished_all_groups(
+        self,
+        request: "Request",
+        block_ids: tuple[list[int], ...],
+    ) -> tuple[bool, dict[str, object] | None]:
+        already_async = request.request_id in self._async_dump_req_ids
+        if already_async:
+            self._async_dump_req_ids.discard(request.request_id)
+
+        if getattr(self, "use_decode_offload", False):
+            req_meta = self.requests_meta.get(request.request_id)
+            if req_meta is not None and req_meta.request is not None:
+                next_hash_tokens = (
+                    len(req_meta.ucm_block_ids) + 1
+                ) * self.hash_block_size
+                if len(request.all_token_ids) >= next_hash_tokens:
+                    try:
+                        req_meta.ucm_block_ids.extend(
+                            self.request_block_hasher(request, req_meta.ucm_block_ids)
+                        )
+                    except Exception as e:
+                        logger.error(
+                            f"request {request.request_id} hash error, stop "
+                            f"offloading its decode blocks. {type(e).__name__}: {e}"
+                        )
+                        req_meta.request = None
+                prompt_tokens = getattr(
+                    request, "num_prompt_tokens", req_meta.num_token_ids
+                )
+                safe_tokens = _finished_decode_offload_tokens(
+                    request, prompt_tokens, req_meta.token_processed
+                )
+                dump_start = max(req_meta.total_hit_block_num, req_meta.next_dump_block)
+                dump_end = min(
+                    safe_tokens // self.hash_block_size,
+                    len(req_meta.ucm_block_ids),
+                )
+                if dump_end > dump_start:
+                    window_boundary_token_idx = (
+                        np.arange(dump_start + 1, dump_end + 1) * self.hash_block_size
+                        - 1
+                    )
+                    all_group_block_ids: list[list[int]] = []
+                    blocks_complete = True
+                    for group_id, group_meta in self.group_metas.items():
+                        req_blocks = (
+                            req_meta.vllm_block_ids[group_id]
+                            if group_id < len(req_meta.vllm_block_ids)
+                            else []
+                        )
+                        fin_blocks = (
+                            block_ids[group_id] if group_id < len(block_ids) else []
+                        )
+                        group_blocks = (
+                            fin_blocks
+                            if len(fin_blocks) >= len(req_blocks)
+                            else req_blocks
+                        )
+                        needed_block = int(
+                            window_boundary_token_idx[-1] // group_meta.token_block_size
+                        )
+                        if len(group_blocks) <= needed_block:
+                            blocks_complete = False
+                            break
+                        all_group_block_ids.append(group_blocks)
+                    if blocks_complete:
+                        dump_vllm_block_ids = [
+                            self._slice_group_block_ids(
+                                group_id,
+                                group_blocks,
+                                window_boundary_token_idx,
+                                fetch_wa_block_wise=self.wa_dump_block_wise,
+                            )
+                            for group_id, group_blocks in enumerate(all_group_block_ids)
+                        ]
+                        req_meta.next_dump_block = dump_end
+                        pending_final = getattr(
+                            self, "_pending_final_dump_dispatches", None
+                        )
+                        if pending_final is None:
+                            pending_final = self._pending_final_dump_dispatches = {}
+                        pending_final[request.request_id] = FAWARequestDispatchMeta(
+                            load_keys=[],
+                            load_hash_start=0,
+                            load_hash_end=0,
+                            load_vllm_block_ids=(),
+                            dump_keys=req_meta.ucm_block_ids[dump_start:dump_end],
+                            dump_hash_start=dump_start,
+                            dump_hash_end=dump_end,
+                            dump_vllm_block_ids=tuple(dump_vllm_block_ids),
+                        )
+                        return True, None
+
+        if already_async:
+            return True, None
+        return False, None
 
     def _submit_load_task(
         self,
@@ -2731,6 +2836,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             ucmmetrics.update_stats({"load_bytes_total": load_bytes})
 
     def wait_for_save(self) -> None:
+        self._wait_for_save_called = True
         metadata = self._get_connector_metadata()
         if not isinstance(metadata, UCMFAWAConnectorMetadata):
             raise RuntimeError(f"Unexpected FAWA metadata type: {type(metadata)}")
@@ -2996,6 +3102,19 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         finished_req_ids: set[str],
     ) -> tuple[set[str] | None, set[str] | None]:
         # Worker side method
+        if (
+            getattr(self, "use_decode_offload", False)
+            and not getattr(self, "_wait_for_save_called", True)
+            and getattr(self, "_connector_metadata", None) is not None
+            and finished_req_ids
+        ):
+            metadata = self._get_connector_metadata()
+            if isinstance(metadata, UCMFAWAConnectorMetadata) and any(
+                req_id in finished_req_ids and req.dump_keys
+                for req_id, req in metadata.request_meta.items()
+            ):
+                self.wait_for_save()
+
         # A request can be reported as finished by the scheduler while its
         # remote FA/WA loads are still in flight (notably on cancellation).
         # Do not let that release/recycle its HBM blocks until the load reaches

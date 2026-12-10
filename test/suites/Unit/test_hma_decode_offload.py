@@ -24,9 +24,20 @@ def hma():
         "get_num_new_matched_tokens",
         "update_state_after_alloc",
         "build_connector_meta",
+        "request_finished_all_groups",
+        "get_finished",
     }
+    connector_tree = ast.parse(
+        (ROOT / "ucm/integration/vllm/ucm_connector.py").read_text(encoding="utf-8-sig")
+    )
+    helper_node = next(
+        node
+        for node in connector_tree.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "_finished_decode_offload_tokens"
+    )
     tree = ast.parse(HMA_PATH.read_text(encoding="utf-8-sig"))
-    nodes = []
+    nodes = [helper_node]
     for node in tree.body:
         if getattr(node, "name", None) in {
             "KVCacheGroupMeta",
@@ -59,7 +70,10 @@ def hma():
         "Optional": Optional,
         "np": np,
         "logger": MagicMock(),
-        "RequestStatus": SimpleNamespace(PREEMPTED="PREEMPTED"),
+        "RequestStatus": SimpleNamespace(
+            PREEMPTED="PREEMPTED", FINISHED_ABORTED="FINISHED_ABORTED"
+        ),
+        "KVConnectorTransferResults": None,
     }
     exec(compile(module, str(HMA_PATH), "exec"), namespace)
     return SimpleNamespace(**namespace)
@@ -324,3 +338,96 @@ def test_fawa_decode_offload_syncs_computed_tokens_after_mtp_rejection(hma):
     assert step3.dump_keys == [expected_block0]
     assert step3.dump_vllm_block_ids == ([10],)
     assert connector.requests_meta["req"].token_processed == 18
+
+
+def test_fawa_decode_offload_dumps_final_block_on_request_finished_and_clamps_eos(hma):
+    connector = _make_fawa_connector(hma, use_decode_offload=True, with_window=True)
+
+    # Async finish after computing slot 15 and sampling EOS at 16 (committed=16).
+    req_ok = SimpleNamespace(
+        request_id="req-ok",
+        status=None,
+        all_token_ids=list(range(17)),
+        num_prompt_tokens=10,
+        num_computed_tokens=17,
+        num_output_placeholders=1,
+    )
+    connector.requests_meta["req-ok"] = hma.FAWARequestMeta(
+        ucm_block_ids=[],
+        num_token_ids=10,
+        token_processed=16,
+        vllm_block_ids=([10, 11], [20, 21]),
+        request=req_ok,
+        next_dump_block=0,
+    )
+    assert connector.request_finished_all_groups(req_ok, ([10, 11], [20, 21])) == (
+        True,
+        None,
+    )
+
+    # EOS at token 15 without computing slot 15 (or rejected MTP draft at 15).
+    req_eos = SimpleNamespace(
+        request_id="req-eos",
+        status=None,
+        all_token_ids=list(range(16)),
+        num_prompt_tokens=10,
+        num_computed_tokens=15,
+        num_output_placeholders=0,
+    )
+    connector.requests_meta["req-eos"] = hma.FAWARequestMeta(
+        ucm_block_ids=[],
+        num_token_ids=10,
+        token_processed=16,
+        vllm_block_ids=([30], [40]),
+        request=req_eos,
+        next_dump_block=0,
+    )
+    assert connector.request_finished_all_groups(req_eos, ([30], [40])) == (
+        False,
+        None,
+    )
+
+    expected_block0 = connector.request_block_hasher(
+        SimpleNamespace(all_token_ids=list(range(16)))
+    )
+    meta = connector.build_connector_meta(
+        SimpleNamespace(
+            scheduled_new_reqs=[],
+            scheduled_cached_reqs=SimpleNamespace(
+                req_ids=[],
+                new_block_ids=[],
+                resumed_from_preemption=[],
+                num_computed_tokens=[],
+            ),
+            num_scheduled_tokens={},
+            finished_req_ids={"req-ok", "req-eos"},
+            preempted_req_ids=None,
+        )
+    )
+    assert list(meta.request_meta) == ["req-ok"]
+    assert meta.request_meta["req-ok"].dump_keys == expected_block0
+    assert meta.request_meta["req-ok"].dump_vllm_block_ids == ([10], [20, 20])
+    assert not connector._async_dump_req_ids
+
+    # Worker get_finished flushes wait_for_save on a no-forward step.
+    worker = hma.UCMFAWAConnector.__new__(hma.UCMFAWAConnector)
+    worker.use_decode_offload = True
+    worker._wait_for_save_called = False
+    worker._connector_metadata = meta
+    worker._get_connector_metadata = lambda: meta
+    worker._pending_fawa_loads = {}
+    worker._failed_fawa_loads = set()
+    worker._async_dump_req_ids = set()
+    worker._poll_pending_fawa_loads = lambda: set()
+    worker._drain_best_effort_dump_tasks = MagicMock()
+    worker._rank_consistency = MagicMock()
+    worker.wait_for_save = MagicMock(
+        side_effect=lambda: (
+            setattr(worker, "_wait_for_save_called", True),
+            worker._async_dump_req_ids.add("req-ok"),
+        )
+    )
+    sending, recving = worker.get_finished({"req-ok", "req-eos"})
+    assert worker.wait_for_save.call_count == 1
+    assert sending == {"req-ok"}
+    assert recving is None
