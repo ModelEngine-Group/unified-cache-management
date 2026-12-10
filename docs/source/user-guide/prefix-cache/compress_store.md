@@ -37,7 +37,6 @@ ucm_connectors:
       # Whether to enable direct I/O
       io_direct: true
       # Cache buffer capacity in GB
-      cache_buffer_capacity_gb: 64
       # POSIX IO engine
       posix_io_engine: "aio"
 
@@ -95,7 +94,7 @@ vllm serve Qwen/Qwen2.5-14B-Instruct \
 ### 3.3 Startup Success Indicator
 The following log indicates that the service is started successfully and the compression module is loaded and working properly:
 ```
-[UC][I] Using UCM with config: {'ucm_connectors': [{'ucm_connector_name': 'UcmPipelineStore', 'ucm_connector_config': {'store_pipeline': 'Cache|Compress|Posix', 'storage_backends': './kv', 'compress_ratio': 16, 'data_type': 0, 'decompress_thread_num': 48, 'io_direct': True, 'cache_buffer_capacity_gb': 64, 'posix_io_engine': 'aio'}}], 'use_layerwise': True, 'enable_record_traces': False}
+[UC][I] Using UCM with config: {'ucm_connectors': [{'ucm_connector_name': 'UcmPipelineStore', 'ucm_connector_config': {'store_pipeline': 'Cache|Compress|Posix', 'storage_backends': './kv', 'compress_ratio': 16, 'data_type': 0, 'decompress_thread_num': 48, 'io_direct': True, 'posix_io_engine': 'aio'}}], 'use_layerwise': True, 'enable_record_traces': False}
 ```
 
 　

@@ -21,7 +21,7 @@ test_sets:
               store_pipeline: "Cache|Posix"
               storage_backends: "/mnt/kvcache-local"
               io_direct: false
-              cache_buffer_capacity_gb: 32
+              cache_buffer_capacity_gb_per_rank: 32
 
         enable_event_sync: true
       environment:
@@ -54,7 +54,7 @@ test_sets:
               store_pipeline: "Cache|Posix"
               storage_backends: "/mnt/kvcache-local"
               io_direct: false
-              cache_buffer_capacity_gb: 32
+              cache_buffer_capacity_gb_per_rank: 32
 
         enable_event_sync: true
       use_layerwise: "true"
@@ -89,7 +89,7 @@ test_sets:
               store_pipeline: "Cache|Posix"
               storage_backends: "/mnt/kvcache-local"
               io_direct: false
-              cache_buffer_capacity_gb: 32
+              cache_buffer_capacity_gb_per_rank: 32
 
         enable_event_sync: true
       use_layerwise: "true"
@@ -123,7 +123,7 @@ test_sets:
               store_pipeline: "Cache|Posix"
               storage_backends: "/mnt/kvcache-local"
               io_direct: false
-              cache_buffer_capacity_gb: 32
+              cache_buffer_capacity_gb_per_rank: 16
 
         enable_event_sync: true
       use_layerwise: "true"

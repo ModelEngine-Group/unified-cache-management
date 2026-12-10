@@ -27,7 +27,6 @@ ucm_connectors:
         enabled: true
       storage_backends: "/mnt/ucm-cache"
       io_direct: false
-      # cache_buffer_capacity_gb: 256
       # posix_capacity_gb: 1024
       use_gdr: false
 enable_event_sync: true
@@ -57,17 +56,10 @@ Cache Store requires enough space for at least
 buffer count is 1024. Initialization reports the minimum required GiB when the
 chosen capacity is too small.
 
-| Allocation path without an explicit capacity | Effective default |
-| --- | --- |
-| Native Cache with shared buffers | 256 GiB |
-| Native Cache with `share_buffer_enable: false` | 32 GiB per worker |
-| Current vLLM connector with shared buffers | 128 GiB |
-
-The vLLM connector defaults `share_buffer_enable` to whether the model uses MLA.
-A positive `cache_buffer_capacity_gb` overrides the native defaults. Shared
-buffers need sufficient `/dev/shm`; unshared workers allocate separately, so
-multiply their budget by the number of workers on the host. Model weights,
-device KV cache, and other host allocations remain additional costs.
+vLLM computes the Cache2 budget from the per-rank capacity and the number of
+local workers in the store domain. Use `cache_buffer_capacity_gb_per_rank`
+to override the device default. Allow host memory for the Cache2 memfd buffer
+and the model's other allocations.
 
 ## Storage capacity and health
 
@@ -109,10 +101,9 @@ Including the allocation in the directory (and in the Cache id) makes the
 old data unreachable instead. Every worker publishes its allocation through
 the handshake so the scheduler names the directory identically.
 
-**Budget split.** On a node holding several stages, `cache_buffer_capacity_gb` is
-divided by the number of local stages, and `posix_capacity_gb` is divided by the
-full `pipeline_parallel_size`. A split that would round down to 0 aborts startup
-rather than silently falling back to a native default.
+**Capacity.** Each stage's Cache2 budget is the per-rank capacity multiplied by
+the number of its local workers. The Direct connector still divides the Posix
+disk budget by the full `pipeline_parallel_size`.
 
 **Geometry comes from the handshake.** Each worker publishes the real block and
 shard sizes of its stage, and the scheduler builds the matching stores from that

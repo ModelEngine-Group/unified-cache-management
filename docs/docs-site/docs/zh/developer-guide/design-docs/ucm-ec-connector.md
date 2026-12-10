@@ -168,7 +168,6 @@ ucm_ec_connector:
     posix_capacity_gb: 10240
     posix_io_engine: "psync"
     posix_data_trans_concurrency: 128
-    cache_buffer_capacity_gb: 32                 # 缺省随 Cache 实现；建议显式配置容量
   encoder_cache_config:                          # 必填
     chunk_size: 128                              # 必填, 每个 chunk 的行数 R
     enable_epd_disaggregate: false               # EPD 时 E 与 PD 均开启
@@ -307,7 +306,7 @@ store_config 注入: unique_id / device_id / local_rank_size=cache_rank_count / 
 
 - `unique_id` 缺省经 KV 连接器同款跨进程握手生成（Worker rank0 生成 uuid 并经 world group 广播、写入 `/dev/shm/ucm_ec_uniqueid_{ppid}`，Scheduler 读回；`ucm_connector.py: _worker_generate_unique_id / _scheduler_read_unique_id` 的 `prefix="ucm_ec"` 调用），再加 `.ec.dp{dp_rank}` 后缀：Scheduler 与本 DP 域 Worker 对齐到同一共享内存域，DP 域间隔离。EC 与 KV 使用各自前缀的文件槽（KV 保持 `ucm_`），同引擎双连接器互不覆盖；`instance_id` 为每次 VllmConfig 构造时的时间戳值，不保证跨进程一致，故不再作为对齐依据；Posix 冷层通过相同后端路径和兼容 chunk key 共享，不要求同一 Cache UUID；EPD 各引擎保留独立 Cache 域。
 - `local_rank_size = cache_rank_count(parallel_config)`：取当前 DP 域内本机 worker 数；各 rank 按错开顺序遍历 chunk，每个 rank 仍加载完整 EC。
-- `cache_buffer_capacity_gb` 默认 160GB，按本机 DP 数及每个 DP 的 Store 数分摊；Cache2 使用 memfd 热层。EPD 验收配置显式为 4GB/引擎域。
+- Cache2 使用 memfd 热层。EC store 的容量等于 `cache_buffer_capacity_gb_per_rank` 乘以本机的 EC worker 数；省略时使用设备默认值。
 - Store 配置为浅拷贝后注入，不修改用户 YAML。
 
 ---
