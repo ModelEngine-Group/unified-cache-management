@@ -45,15 +45,41 @@ public:
     using std::runtime_error::runtime_error;
 };
 
+std::vector<bool> ToBoolVector(const py::sequence& sequence, const std::string& key)
+{
+    std::vector<bool> values;
+    values.reserve(sequence.size());
+    for (auto element : sequence) {
+        if (!py::isinstance<py::bool_>(element)) {
+            throw py::type_error("expected bool elements for key '" + key + "'");
+        }
+        values.push_back(element.cast<bool>());
+    }
+    return values;
+}
+
 std::vector<std::int64_t> ToInt64Vector(const py::sequence& sequence, const std::string& key)
 {
     std::vector<std::int64_t> values;
     values.reserve(sequence.size());
     for (auto element : sequence) {
-        if (!py::isinstance<py::int_>(element)) {
+        if (!py::isinstance<py::int_>(element) || py::isinstance<py::bool_>(element)) {
             throw py::type_error("expected int elements for key '" + key + "'");
         }
         values.push_back(element.cast<std::int64_t>());
+    }
+    return values;
+}
+
+std::vector<double> ToDoubleVector(const py::sequence& sequence, const std::string& key)
+{
+    std::vector<double> values;
+    values.reserve(sequence.size());
+    for (auto element : sequence) {
+        if (!py::isinstance<py::float_>(element)) {
+            throw py::type_error("expected float elements for key '" + key + "'");
+        }
+        values.push_back(element.cast<double>());
     }
     return values;
 }
@@ -84,6 +110,8 @@ Dict ToDict(const py::dict& source)
             target.Set(key, ToDict(py::reinterpret_borrow<py::dict>(value)));
         } else if (py::isinstance<py::str>(value)) {
             target.Set(key, value.cast<std::string>());
+        } else if (py::isinstance<py::bool_>(value)) {
+            target.Set(key, value.cast<bool>());
         } else if (py::isinstance<py::int_>(value)) {
             target.Set(key, value.cast<std::int64_t>());
         } else if (py::isinstance<py::float_>(value)) {
@@ -94,8 +122,12 @@ Dict ToDict(const py::dict& source)
             auto sequence = py::reinterpret_borrow<py::sequence>(value);
             if (sequence.empty()) {
                 throw py::type_error("unsupported empty sequence for key '" + key + "'");
+            } else if (py::isinstance<py::bool_>(sequence[0])) {
+                target.Set(key, ToBoolVector(sequence, key));
             } else if (py::isinstance<py::int_>(sequence[0])) {
                 target.Set(key, ToInt64Vector(sequence, key));
+            } else if (py::isinstance<py::float_>(sequence[0])) {
+                target.Set(key, ToDoubleVector(sequence, key));
             } else if (py::isinstance<py::str>(sequence[0])) {
                 target.Set(key, ToStringVector(sequence, key));
             } else {

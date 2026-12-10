@@ -43,8 +43,7 @@ class RequestMetadata:
     load_plans: tuple[UCMDispatchPlan, ...] = ()
     dump_plans: tuple[UCMDispatchPlan, ...] = ()
     prefetch_job: PreparedJob | None = None
-    prepare_get_failed: bool = False
-    load_async: bool = False
+    prepare_load_failed: bool = False
 
 
 @dataclass

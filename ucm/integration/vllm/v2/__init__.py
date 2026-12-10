@@ -12,7 +12,6 @@ from .connector_worker import UCMConnectorWorker
 from .kv_cache_layout import UCMKVCacheLayout
 from .kv_cache_spec import RestorePolicy, UCMKVCacheSpec, parse_kv_cache_config
 from .runtime import ParallelRank, ParallelTopology, UCMRuntimeContext
-from .store_client import AddressedToken
 from .ucm_connector import UCMConnector
 
 __all__ = [
@@ -25,7 +24,6 @@ __all__ = [
     "UCMConnectorMetadata",
     "UCMKVCacheLayout",
     "UCMKVCacheSpec",
-    "AddressedToken",
     "UCMRuntimeContext",
     "parse_kv_cache_config",
 ]

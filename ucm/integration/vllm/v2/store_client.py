@@ -1,8 +1,9 @@
-"""Python binding ownership, wire tokens and native transfer completion.
+"""Thin Python adapter over ucm_proxy's packed two-plane Store interface.
 
-Routing, admission, staging and publication belong to ucm/v2. This module
-only packs the binding's types and retains transfer descriptions until IO
-has terminated. It does not implement a Python proxy or a storage backend.
+Routing, admission, staging and publication belong to ucm/v2. This module owns
+the native Assembler handle, translates recoverable UcmError statuses into
+StoreIOError, packs numpy transfer ranges into raw uint64 blobs, and tracks
+Worker-local in-flight jobs so Wait and GetFinished never double-consume.
 """
 
 from __future__ import annotations
@@ -16,46 +17,34 @@ from typing import Any
 
 import numpy as np
 
+BLOCK_ID_SIZE = 16
+# Scheduler jobs use odd IDs; each Worker allocates even IDs for layerwise IO.
+# Bulk IO uses the Scheduler job ID directly. Completion queues are Worker-local.
+JOB_ID_STRIDE = 2
+
+_RECOVERABLE_STATUS_NAMES = frozenset(
+    {
+        "OsApiError",
+        "OutOfMemory",
+        "NoSpace",
+        "NotFound",
+        "Retry",
+        "Timeout",
+        "Unhealthy",
+    }
+)
+
 
 class StoreIOError(RuntimeError):
     """Recoverable storage failure; a failed wait has already terminated IO."""
 
 
 @dataclass(frozen=True)
-class AddressedToken:
-    """Serializable copy of one successful native Prepare result.
-
-    The opaque payload is copied verbatim. In particular, the connector must
-    not slice a token's keys independently of its backend-owned payload.
-    """
-
-    keys: tuple[bytes, ...]
-    payload: bytes
-
-    @classmethod
-    def from_native(cls, token: Any) -> AddressedToken:
-        return cls(tuple(key.to_bytes() for key in token.keys), bytes(token.payload))
-
-    def to_native(self, proxy: Any) -> Any:
-        token = proxy.AddressedToken()
-        token.keys = [proxy.BlockId(key) for key in self.keys]
-        token.payload = self.payload
-        return token
-
-
-# Scheduler jobs use odd IDs; each Worker allocates even IDs for layerwise IO.
-# Bulk IO uses the Scheduler job ID directly. Completion queues are Worker-local.
-JOB_ID_STRIDE = 2
-MAX_NATIVE_JOB_ID = (1 << 64) - 1
-
-
-@dataclass(frozen=True)
 class PreparedJob:
-    """Scheduler-assigned job identity and the result of its Prepare."""
+    """Scheduler-assigned job identity and the keys admitted by Prepare."""
 
     job_id: int
     ucm_keys: tuple[bytes, ...]
-    token: AddressedToken
 
 
 @dataclass(frozen=True)
@@ -81,16 +70,76 @@ class TransferTask:
         return self.job_id if self.sub_job_id is None else self.sub_job_id
 
 
+def _pack_keys(ucm_keys: tuple[bytes, ...]) -> bytes:
+    return b"".join(ucm_keys)
+
+
+def _unpack_keys(blob: bytes | bytearray) -> tuple[bytes, ...]:
+    if len(blob) % BLOCK_ID_SIZE != 0:
+        raise ValueError(
+            f"Packed block ids length {len(blob)} is not a multiple of {BLOCK_ID_SIZE}"
+        )
+    raw = bytes(blob)
+    return tuple(
+        raw[offset : offset + BLOCK_ID_SIZE]
+        for offset in range(0, len(raw), BLOCK_ID_SIZE)
+    )
+
+
+def _store_config(launch_config: dict[str, Any]) -> dict[str, Any]:
+    if "store_config" in launch_config:
+        return dict(launch_config["store_config"])
+    return {key: value for key, value in launch_config.items() if value is not None}
+
+
+def _align_batch(
+    batch: TransferBatch, ucm_keys: tuple[bytes, ...]
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    if batch.ucm_keys == ucm_keys:
+        return batch.device_ptrs, batch.byte_sizes, batch.store_offsets
+    if len(batch.ucm_keys) != len(ucm_keys):
+        raise ValueError("TransferBatch keys must match PreparedJob keys")
+    index_by_key = {key: index for index, key in enumerate(batch.ucm_keys)}
+    try:
+        row_order = [index_by_key[key] for key in ucm_keys]
+    except KeyError as exc:
+        raise ValueError("TransferBatch is missing a PreparedJob key") from exc
+    return (
+        batch.device_ptrs[row_order],
+        batch.byte_sizes[row_order],
+        batch.store_offsets[row_order],
+    )
+
+
+def _pack_transfer_batches(
+    ucm_keys: tuple[bytes, ...],
+    transfer_batches: tuple[TransferBatch, ...],
+) -> tuple[bytes, bytes, bytes, bytes]:
+    if not transfer_batches:
+        raise ValueError("Transfer requires at least one TransferBatch")
+    aligned = [_align_batch(batch, ucm_keys) for batch in transfer_batches]
+    if len(aligned) == 1:
+        device_ptrs, byte_sizes, store_offsets = aligned[0]
+    else:
+        device_ptrs = np.concatenate([item[0] for item in aligned], axis=1)
+        byte_sizes = np.concatenate([item[1] for item in aligned], axis=1)
+        store_offsets = np.concatenate([item[2] for item in aligned], axis=1)
+    return (
+        _pack_keys(ucm_keys),
+        np.ascontiguousarray(device_ptrs, dtype=np.uint64).tobytes(),
+        np.ascontiguousarray(byte_sizes, dtype=np.uint64).tobytes(),
+        np.ascontiguousarray(store_offsets, dtype=np.uint64).tobytes(),
+    )
+
+
 class _StoreBinding:
-    """Own the native assembler and translate recoverable call failures."""
+    """Own the native Assembler and translate recoverable call failures."""
 
     def __init__(self, launch_config: dict[str, Any], runtime: dict[str, Any]) -> None:
         self._proxy = importlib.import_module(
-            launch_config.get("store_module", "ucm_proxy")
+            launch_config.get("store_module", "ucm._libs.ucm_proxy")
         )
-        self._assembler = self._proxy.StoreAssembler(
-            launch_config["store_config"], runtime
-        )
+        self._assembler = self._proxy.Assembler(_store_config(launch_config), runtime)
 
     @contextmanager
     def _translate_errors(self) -> Iterator[None]:
@@ -99,107 +148,65 @@ class _StoreBinding:
         except (OSError, MemoryError) as exc:
             raise StoreIOError(str(exc)) from exc
         except self._proxy.UcmError as exc:
-            # The current binding exposes Status as a text-only exception.
+            # The binding exposes Status as a text-only exception.
             # Contract/setup failures remain fatal; only explicit IO/resource
             # failures can be handled as misses or best-effort failed saves.
             status_name = str(exc).split(" ", 1)[0]
-            if status_name in {
-                "OsApiError",
-                "OutOfMemory",
-                "NoSpace",
-                "NotFound",
-                "Retry",
-                "Timeout",
-                "Unhealthy",
-            }:
+            if status_name in _RECOVERABLE_STATUS_NAMES:
                 raise StoreIOError(str(exc)) from exc
             raise
 
 
 class StoreSchedulerClient(_StoreBinding):
-    """Request metadata and Prepare/Complete calls using the native interface."""
+    """Metadata-plane calls over ucm_proxy.Scheduler."""
 
     def __init__(self, launch_config: dict[str, Any], runtime: dict[str, Any]) -> None:
         super().__init__(launch_config, runtime)
         self._scheduler = self._assembler.get_scheduler()
 
-    def on_new_request(self, request_id: str) -> None:
-        request_context = self._proxy.RequestContext()
-        request_context.request_id = request_id
+    def lookup_on_prefix(self, ucm_keys: tuple[bytes, ...]) -> tuple[int, bool]:
         with self._translate_errors():
-            self._scheduler.on_new_request(request_context)
+            return self._scheduler.lookup_on_prefix(_pack_keys(ucm_keys))
 
-    def on_request_finished(self, request_id: str) -> None:
+    def lookup_on_reverse(self, ucm_keys: tuple[bytes, ...]) -> tuple[int, bool]:
         with self._translate_errors():
-            self._scheduler.on_request_finished(request_id)
+            return self._scheduler.lookup_on_reverse(_pack_keys(ucm_keys))
 
-    def lookup_on_prefix(
-        self, request_id: str, ucm_keys: tuple[bytes, ...]
-    ) -> tuple[int, bool]:
+    def prepare_load(self, ucm_keys: tuple[bytes, ...]) -> None:
         with self._translate_errors():
-            return self._scheduler.lookup_on_prefix(request_id, b"".join(ucm_keys))
+            self._scheduler.prepare_load(_pack_keys(ucm_keys))
 
-    def lookup_on_reverse(
-        self, request_id: str, ucm_keys: tuple[bytes, ...]
-    ) -> tuple[int, bool]:
+    def finish_load(self, ucm_keys: tuple[bytes, ...], success: bool) -> None:
         with self._translate_errors():
-            return self._scheduler.lookup_on_reverse(request_id, b"".join(ucm_keys))
+            self._scheduler.finish_load(_pack_keys(ucm_keys), success)
 
-    def prepare_get(
-        self, request_id: str, ucm_keys: tuple[bytes, ...]
-    ) -> AddressedToken:
+    def prepare_dump(self, ucm_keys: tuple[bytes, ...]) -> None:
         with self._translate_errors():
-            return AddressedToken.from_native(
-                self._scheduler.prepare_get(request_id, b"".join(ucm_keys))
-            )
+            self._scheduler.prepare_dump(_pack_keys(ucm_keys))
 
-    def complete_get(self, request_id: str, token: AddressedToken) -> None:
+    def finish_dump(self, ucm_keys: tuple[bytes, ...], success: bool) -> None:
         with self._translate_errors():
-            self._scheduler.complete_get(request_id, token.to_native(self._proxy))
+            self._scheduler.finish_dump(_pack_keys(ucm_keys), success)
 
-    def prepare_put(
-        self, request_id: str, ucm_keys: tuple[bytes, ...]
-    ) -> AddressedToken:
+    def prepare_prefetch(self, ucm_keys: tuple[bytes, ...]) -> tuple[bytes, ...]:
         with self._translate_errors():
-            return AddressedToken.from_native(
-                self._scheduler.prepare_put(request_id, b"".join(ucm_keys))
-            )
+            return _unpack_keys(self._scheduler.prepare_prefetch(_pack_keys(ucm_keys)))
 
-    def complete_put(
-        self, request_id: str, token: AddressedToken, success: bool
-    ) -> None:
+    def finish_prefetch(self, ucm_keys: tuple[bytes, ...], success: bool) -> None:
         with self._translate_errors():
-            self._scheduler.complete_put(
-                request_id, token.to_native(self._proxy), success
-            )
+            self._scheduler.finish_prefetch(_pack_keys(ucm_keys), success)
 
-    def prepare_prefetch(
-        self, request_id: str, ucm_keys: tuple[bytes, ...]
-    ) -> AddressedToken:
-        # The Store binding must accept explicit keys for staged Lookup.
+    def prepare_offload(self) -> tuple[bytes, ...]:
         with self._translate_errors():
-            return AddressedToken.from_native(
-                self._scheduler.prepare_prefetch(request_id, b"".join(ucm_keys))
-            )
+            return _unpack_keys(self._scheduler.prepare_offload())
 
-    def complete_prefetch(self, request_id: str, success: bool) -> None:
+    def finish_offload(self, ucm_keys: tuple[bytes, ...], success: bool) -> None:
         with self._translate_errors():
-            self._scheduler.complete_prefetch(request_id, success)
-
-    def prepare_offload(self) -> tuple[AddressedToken, ...]:
-        with self._translate_errors():
-            return tuple(
-                AddressedToken.from_native(plan)
-                for plan in self._scheduler.prepare_offload()
-            )
-
-    def complete_offload(self, token: AddressedToken) -> None:
-        with self._translate_errors():
-            self._scheduler.complete_offload(token.to_native(self._proxy))
+            self._scheduler.finish_offload(_pack_keys(ucm_keys), success)
 
 
 class StoreWorkerClient(_StoreBinding):
-    """Submit and drain IO; no scheduler interface or request metadata state."""
+    """Data-plane submission and completion tracking over ucm_proxy.Worker."""
 
     def __init__(self, launch_config: dict[str, Any], runtime: dict[str, Any]) -> None:
         super().__init__(launch_config, runtime)
@@ -216,48 +223,28 @@ class StoreWorkerClient(_StoreBinding):
         is_layerwise: bool,
         prerequisite_handle: int,
     ) -> TransferTask:
-        sub_job_id = None
-        if is_layerwise:
-            sub_job_id = next(self._sub_job_ids)
-            if sub_job_id > MAX_NATIVE_JOB_ID:
-                raise OverflowError("UCM subjob IDs exhausted the uint64 range")
-        # Payload order follows the Prepare input, independently of the token.
-        # Keep the complete opaque token; each writer supplies every key.
-        # Only the binding conversion copies token fields.
-        payloads = [self._proxy.BlockPayload() for _ in job.ucm_keys]
-        payload_index_by_key = {
-            ucm_key: index for index, ucm_key in enumerate(job.ucm_keys)
-        }
-        for transfer_batch in transfer_batches:
-            for batch_key_index, ucm_key in enumerate(transfer_batch.ucm_keys):
-                payload = payloads[payload_index_by_key[ucm_key]]
-                payload.pointers = list(payload.pointers) + [
-                    int(pointer)
-                    for pointer in transfer_batch.device_ptrs[batch_key_index]
-                ]
-                payload.sizes = list(payload.sizes) + [
-                    int(size) for size in transfer_batch.byte_sizes[batch_key_index]
-                ]
-                payload.offsets = list(payload.offsets) + [
-                    int(offset)
-                    for offset in transfer_batch.store_offsets[batch_key_index]
-                ]
-        native_token = job.token.to_native(self._proxy)
-        io_context = self._proxy.IoContext()
-        io_context.prerequisite_handle = prerequisite_handle
+        sub_job_id = next(self._sub_job_ids) if is_layerwise else None
+        block_ids, pointers, sizes, offsets = _pack_transfer_batches(
+            job.ucm_keys, transfer_batches
+        )
         task = TransferTask(
             job_id=job.job_id,
             sub_job_id=sub_job_id,
             prerequisite_handle=prerequisite_handle,
         )
-        # The binding takes payloads and tokens by value. Only the event and
-        # the underlying KV allocation need to remain valid through completion.
         with self._translate_errors():
-            native_submit(task.io_job_id, payloads, native_token, io_context)
+            native_submit(
+                task.io_job_id,
+                block_ids,
+                pointers,
+                sizes,
+                offsets,
+                prerequisite_handle=prerequisite_handle,
+            )
         self._tasks[task.io_job_id] = task
         return task
 
-    def submit_get(
+    def load(
         self,
         job: PreparedJob,
         transfer_batches: tuple[TransferBatch, ...],
@@ -266,14 +253,14 @@ class StoreWorkerClient(_StoreBinding):
         prerequisite_handle: int = 0,
     ) -> TransferTask:
         return self._submit_transfer(
-            self._worker.submit_get,
+            self._worker.load,
             job,
             transfer_batches,
             is_layerwise=is_layerwise,
             prerequisite_handle=prerequisite_handle,
         )
 
-    def submit_put(
+    def dump(
         self,
         job: PreparedJob,
         transfer_batches: tuple[TransferBatch, ...],
@@ -282,39 +269,35 @@ class StoreWorkerClient(_StoreBinding):
         prerequisite_handle: int = 0,
     ) -> TransferTask:
         return self._submit_transfer(
-            self._worker.submit_put,
+            self._worker.dump,
             job,
             transfer_batches,
             is_layerwise=is_layerwise,
             prerequisite_handle=prerequisite_handle,
         )
 
-    def _submit_store_transfer(
-        self, native_submit: Callable[..., None], job: PreparedJob
+    def _submit_store_job(
+        self, native_submit: Callable[[int, bytes], None], job: PreparedJob
     ) -> TransferTask:
-        native_token = job.token.to_native(self._proxy)
         with self._translate_errors():
-            native_submit(job.job_id, native_token)
+            native_submit(job.job_id, _pack_keys(job.ucm_keys))
         task = TransferTask(job_id=job.job_id, sub_job_id=None)
         self._tasks[task.io_job_id] = task
         return task
 
-    def submit_prefetch(self, job: PreparedJob) -> TransferTask:
-        return self._submit_store_transfer(self._worker.submit_prefetch, job)
+    def prefetch(self, job: PreparedJob) -> TransferTask:
+        return self._submit_store_job(self._worker.prefetch, job)
 
-    def submit_offload(self, job: PreparedJob) -> TransferTask:
-        return self._submit_store_transfer(self._worker.submit_offload, job)
+    def offload(self, job: PreparedJob) -> TransferTask:
+        return self._submit_store_job(self._worker.offload, job)
 
     def _complete_task(self, io_job_id: int, success: bool) -> None:
         task = self._tasks.pop(io_job_id)
         task.success = success
 
-    def _consume_results(self, results: Any) -> None:
-        for result in results:
-            self._complete_task(result.job_id, bool(result.success))
-
     def poll_finished(self) -> None:
-        self._consume_results(self._worker.get_finished())
+        for io_job_id, success in self._worker.get_finished():
+            self._complete_task(io_job_id, bool(success))
 
     def wait(self, task: TransferTask) -> None:
         if task.success is None:

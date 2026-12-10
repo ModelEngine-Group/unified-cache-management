@@ -96,16 +96,15 @@ class UCMLayerSpec:
     kv_cache_spec: "KVCacheSpec"
     storage_block_size: int
     num_blocks: int
-    # The native placement declaration and this layer's position in it.
+    # The native placement declaration for this layer.
     descriptor: "TensorDescriptor | None" = None
-    descriptor_position: int = 0
     # The worker backend's logical attention axes, before view normalization.
     attention_view_order: Literal["BHNC", "BNHC"] = "BHNC"
 
 
 def _parse_descriptors(
     kv_cache_tensors: Sequence[object],
-) -> dict[str, tuple[TensorDescriptor, int]]:
+) -> dict[str, TensorDescriptor]:
     """Index the worker's native placement declarations by registered owner."""
     descriptor_by_layer_name = {}
     for native_tensor in kv_cache_tensors:
@@ -115,8 +114,8 @@ def _parse_descriptors(
             layer_stride=native_tensor.layer_stride,
             block_stride=native_tensor.block_stride,
         )
-        for position, layer_name in enumerate(descriptor.layers):
-            descriptor_by_layer_name[layer_name] = (descriptor, position)
+        for layer_name in descriptor.layers:
+            descriptor_by_layer_name[layer_name] = descriptor
     return descriptor_by_layer_name
 
 
@@ -143,7 +142,7 @@ def parse_layer_specs(
     layer_specs_by_group = {}
     for group in spec.groups:
         native_group = kv_cache_config.kv_cache_groups[group.group_id]
-        if group.is_persistent and native_group.layer_names:
+        if group.restore_policy is not None and native_group.layer_names:
             layer_specs = []
             for layer_name, native_spec in _concrete_specs(native_group):
                 if layer_name in shared_layers:
@@ -152,9 +151,6 @@ def parse_layer_specs(
                     1  # State is one indivisible checkpoint, not a token-row array.
                     if group.is_state_snapshot
                     else storage_block_size(native_spec, spec.device_type)
-                )
-                descriptor, position = descriptor_by_layer_name.get(
-                    layer_name, (None, 0)
                 )
                 layer_specs.append(
                     UCMLayerSpec(
@@ -168,8 +164,7 @@ def parse_layer_specs(
                         kv_cache_spec=native_spec,
                         storage_block_size=layer_storage_block_size,
                         num_blocks=kv_cache_config.num_blocks,
-                        descriptor=descriptor,
-                        descriptor_position=position,
+                        descriptor=descriptor_by_layer_name.get(layer_name),
                         attention_view_order=attention_view_order(
                             native_spec, spec.device_type, layer_name
                         ),
@@ -189,7 +184,6 @@ class UCMKVCacheGroupSpec:
     kinds: frozenset[KVCacheSpecKind]
     # SWA history length; None for groups without tail semantics.
     tail_tokens: int | None = None
-    is_eagle_group: bool = False
     # Only groups vLLM lists in prefix_cacheable_group_ids are stored.
     is_persistent: bool = True
     # True when this group actually uses DCP: one block then covers
@@ -200,10 +194,6 @@ class UCMKVCacheGroupSpec:
     @property
     def block_token_span(self) -> int:
         return self.block_size * (self.dcp_size if self.dcp_sharded else 1)
-
-    @property
-    def is_attention(self) -> bool:
-        return self.is_persistent and KVCacheSpecKind.MAMBA not in self.kinds
 
     @property
     def is_sliding_window(self) -> bool:
@@ -253,26 +243,6 @@ class UCMKVCacheSpec:
             ),
         )
 
-    @property
-    def state_groups(self) -> tuple[UCMKVCacheGroupSpec, ...]:
-        return tuple(
-            group
-            for group in self.groups
-            if group.restore_policy is RestorePolicy.STATE
-        )
-
-    @property
-    def fa_groups(self) -> tuple[UCMKVCacheGroupSpec, ...]:
-        return tuple(
-            group for group in self.groups if group.restore_policy is RestorePolicy.FA
-        )
-
-    @property
-    def wa_groups(self) -> tuple[UCMKVCacheGroupSpec, ...]:
-        return tuple(
-            group for group in self.groups if group.restore_policy is RestorePolicy.WA
-        )
-
 
 def _group_blocks_per_chunk(group: UCMKVCacheGroupSpec, chunk_size: int) -> int:
     """vLLM blocks one UCM chunk's window spans (0 = the group stores nothing).
@@ -283,22 +253,14 @@ def _group_blocks_per_chunk(group: UCMKVCacheGroupSpec, chunk_size: int) -> int:
     checkpoint page; a full-attention UCM chunk spans every vLLM block it
     covers, or one slice of a vLLM block when it is smaller.
     """
-
-    tokens_per_block = group.block_token_span
-    if group.is_state_snapshot:
-        return 1
-    elif group.is_sliding_window:
-        tail_tokens = group.tail_tokens or 0
-        return (
-            (tail_tokens + tokens_per_block - 1) // tokens_per_block
-            if tail_tokens > 0
-            else 0
-        )
-    elif group.is_persistent:
-        return (chunk_size + tokens_per_block - 1) // tokens_per_block
-    else:
-        # A group that is not stored has no kind and spans no blocks.
+    restore_policy = group.restore_policy
+    if restore_policy is None:
         return 0
+    if restore_policy is RestorePolicy.STATE:
+        return 1
+    tokens_per_block = group.block_token_span
+    span = group.tail_tokens if restore_policy is RestorePolicy.WA else chunk_size
+    return (span + tokens_per_block - 1) // tokens_per_block
 
 
 def _concrete_specs(
@@ -487,7 +449,6 @@ def parse_kv_cache_config(
                 block_size=native_group.kv_cache_spec.block_size,
                 kinds=spec_kinds,
                 tail_tokens=tail_tokens,
-                is_eagle_group=native_group.is_eagle_group,
                 is_persistent=is_persistent,
                 dcp_sharded=is_persistent and group_dcp_size > 1,
                 dcp_size=group_dcp_size if is_persistent else 1,

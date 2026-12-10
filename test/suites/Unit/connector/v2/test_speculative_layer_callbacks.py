@@ -13,6 +13,7 @@ def test_repeated_layer_visits_submit_once_per_step():
 
     worker = object.__new__(UCMConnectorWorker)
     worker.use_layerwise = True
+    worker._device = None
     worker.layout = SimpleNamespace(
         layer_id_by_name={"layer.0.attn": 0, "layer.0.indexer": 0, "layer.1": 1}
     )
@@ -21,7 +22,7 @@ def test_repeated_layer_visits_submit_once_per_step():
     worker._layer_load_tasks = {}
     worker._dump_tasks = []
     worker._submit_request_dumps = Mock()
-    request = SimpleNamespace(prepare_get_failed=False)
+    request = SimpleNamespace(prepare_load_failed=False)
     metadata = SimpleNamespace(requests={"r": request})
 
     worker.begin_step(metadata)
@@ -49,6 +50,7 @@ def test_callback_falls_back_to_layer_index_and_skips_shared_aliases(monkeypatch
     )
     worker = object.__new__(UCMConnectorWorker)
     worker.use_layerwise = True
+    worker._device = None
     worker.context = SimpleNamespace(
         shared_kv_cache_layers=frozenset({"model.layers.1.self_attn.attn"})
     )
@@ -64,7 +66,7 @@ def test_callback_falls_back_to_layer_index_and_skips_shared_aliases(monkeypatch
     worker._dump_tasks = []
     worker._wait_layer_load = Mock()
     worker._submit_request_dumps = Mock()
-    request = SimpleNamespace(prepare_get_failed=False)
+    request = SimpleNamespace(prepare_load_failed=False)
     metadata = SimpleNamespace(requests={"r": request})
 
     worker.begin_step(metadata)

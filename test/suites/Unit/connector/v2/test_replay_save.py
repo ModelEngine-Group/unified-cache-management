@@ -31,7 +31,7 @@ def test_replay_does_not_dump_the_hit(
     from ucm.integration.vllm.v2.connector_scheduler import UCMConnectorScheduler
 
     scheduler = object.__new__(UCMConnectorScheduler)
-    scheduler.context = SimpleNamespace(load_async=False)
+    scheduler.context = SimpleNamespace(use_layerwise=True)
     scheduler.build_dispatch_plans = Mock(return_value=())
     scheduler._state_dump_plans = Mock(return_value=())
     state = SimpleNamespace(
