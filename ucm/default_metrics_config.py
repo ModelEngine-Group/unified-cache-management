@@ -828,6 +828,11 @@ _STORE_GAUGE_METRICS = [
         {"multiprocess_mode": 'livemostrecent'},
     ),
     (
+        "posix_gc_cycle_removed_files",
+        "Files removed by the Posix GC check of the latest interval, 0 if none ran",
+        {"multiprocess_mode": 'livemostrecent'},
+    ),
+    (
         "dramstore_scheduler_request_queue_size",
         "Sampled queued Requests across scheduler runners, excluding batches already dequeued",
         {"multiprocess_mode": "livemostrecent"},

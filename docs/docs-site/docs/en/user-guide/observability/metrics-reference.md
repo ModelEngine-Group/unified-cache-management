@@ -168,6 +168,7 @@ For slow I/O, compare task duration with queue wait. For capacity, view logical 
 | `ucm:posix_store_usage_ratio`    | Estimated logical Posix Store usage ratio                      |
 | `ucm:posix_store_health`         | Effective circuit-breaker state: 1 is available and 0 is fused |
 | `ucm:posix_gc_running`           | Garbage collection state: 1 is running and 0 is idle           |
+| `ucm:posix_gc_cycle_removed_files` | Files removed by the GC check of the latest interval (`posix_gc_check_interval_sec`, default 30 s); 0 when no GC ran. Summed over the PP stage stores in the process |
 
 #### Histograms
 

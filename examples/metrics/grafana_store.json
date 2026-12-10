@@ -7577,6 +7577,102 @@
       "type": "timeseries"
     },
     {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "description": "指标：`ucm:posix_gc_cycle_removed_files` 表示每个 GC 检查间隔（`posix_gc_check_interval_sec`，默认 30 秒）内实际删除的文件数，包含该间隔内所有 GC 轮次，对应日志 \"GC completed\" 的 removed 字段。每个间隔上报一次：该间隔没有触发 GC（或 GC 锁被其他实例持有）时为 0，所以曲线每 30 秒更新一个点，0 表示没有触发 GC，非 0 的数值就是那一次 GC 删除的文件数，可以直接看每次删除量有没有变化。PP 多 stage 时每个 stage 各有一个 GC，这里是进程内各 stage 最近一个间隔的删除数之和。mtime 变化而保留的文件、打不开或删不掉的文件不计入；超时任务的 worker 之后才删掉的文件也不计入。代码位置：`ucm/store/posix/cc/shard_gc.cc` / `ShardGarbageCollector::GCCheckLoop` / `ShardGarbageCollector::ReportRemoved`。",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "barWidthFactor": 0.6,
+            "drawStyle": "line",
+            "fillOpacity": 0,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "auto",
+            "spanNulls": 60000,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 196
+      },
+      "id": 86,
+      "options": {
+        "legend": {
+          "calcs": [],
+          "displayMode": "list",
+          "maxHeight": "50%",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "single",
+          "sort": "none"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "max by (${perWorker:raw}) (ucm:posix_gc_cycle_removed_files{model_name=\"$model_name\", job=~\"$job\", engine=~\"$engine\", worker_rank=~\"$worker_rank\"})",
+          "hide": false,
+          "instant": false,
+          "legendFormat": "removed {{engine}} {{worker_rank}}",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "Posix GC Removed Files per Cycle",
+      "type": "timeseries"
+    },
+    {
       "type": "row",
       "collapsed": true,
       "datasource": {
@@ -7589,7 +7685,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 196
+        "y": 204
       },
       "panels": [
         {
@@ -7941,7 +8037,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 213
+        "y": 221
       },
       "id": 71,
       "panels": [],
@@ -8012,7 +8108,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 214
+        "y": 222
       },
       "id": 72,
       "options": {
@@ -8135,7 +8231,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 214
+        "y": 222
       },
       "id": 73,
       "options": {
@@ -8245,7 +8341,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 222
+        "y": 230
       },
       "id": 74,
       "options": {
@@ -8355,7 +8451,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 222
+        "y": 230
       },
       "id": 75,
       "options": {
@@ -8465,7 +8561,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 230
+        "y": 238
       },
       "id": 76,
       "options": {
@@ -8575,7 +8671,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 230
+        "y": 238
       },
       "id": 77,
       "options": {
@@ -8685,7 +8781,7 @@
         "h": 8,
         "w": 24,
         "x": 0,
-        "y": 238
+        "y": 246
       },
       "id": 78,
       "options": {
@@ -8795,7 +8891,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 246
+        "y": 254
       },
       "id": 79,
       "options": {
@@ -8906,7 +9002,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 246
+        "y": 254
       },
       "id": 80,
       "options": {
@@ -9016,7 +9112,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 254
+        "y": 262
       },
       "id": 81,
       "options": {
@@ -9139,7 +9235,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 254
+        "y": 262
       },
       "id": 82,
       "options": {

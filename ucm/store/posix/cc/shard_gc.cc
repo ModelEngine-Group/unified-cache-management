@@ -32,6 +32,44 @@ namespace UC::PosixStore {
 
 namespace {
 
+// Every collector in the process. PP schedulers run one Posix store, and so one collector, per
+// stage, and they all write the same gauge, so each report sums the latest interval of all
+// collectors instead of letting one stage's 0 overwrite another's count.
+struct Registry {
+    std::mutex mtx;
+    std::vector<const std::atomic<size_t>*> removed;
+};
+
+// Never destroyed, so a collector torn down during process exit still finds it.
+Registry& TheRegistry()
+{
+    static auto* registry = new Registry;
+    return *registry;
+}
+
+void Register(const std::atomic<size_t>* removed)
+{
+    auto& r = TheRegistry();
+    std::lock_guard<std::mutex> lock(r.mtx);
+    r.removed.push_back(removed);
+}
+
+void Unregister(const std::atomic<size_t>* removed)
+{
+    auto& r = TheRegistry();
+    std::lock_guard<std::mutex> lock(r.mtx);
+    r.removed.erase(std::remove(r.removed.begin(), r.removed.end(), removed), r.removed.end());
+}
+
+size_t ProcessRemoved()
+{
+    auto& r = TheRegistry();
+    std::lock_guard<std::mutex> lock(r.mtx);
+    size_t total = 0;
+    for (const auto* p : r.removed) { total += p->load(std::memory_order_relaxed); }
+    return total;
+}
+
 // FinishTask use atomic operation to avoid success result conflict with timeout,
 // as they may occur at the same time, and the waiter->Done should only be called once
 void FinishTask(const ShardTaskContext& ctx, const std::function<void(ShardTaskResult&)>& write)
@@ -80,17 +118,22 @@ Status ShardGarbageCollector::Setup(const SpaceLayout* layout, const BackendMana
     if (s.Failure()) { return s; }
     leaseEnable_ = config_.posixGcCrossInstanceLock;
     if (leaseEnable_) { lease_.Setup(config_, backendMgr_); }
+    Register(&lastIntervalRemoved_);
     auto success = gcPool_.SetWorkerFn([this](ShardTaskContext& ctx, auto&) { ProcessTask(ctx); })
                        .SetWorkerTimeoutFn(
                            [this](ShardTaskContext& ctx, ssize_t tid) { OnTaskTimeout(ctx, tid); },
                            config_.posixGcTaskTimeoutMs)
                        .SetNWorker(config_.posixGcConcurrency)
                        .Run();
-    if (!success) { return Status::Error("failed to start gc thread pool"); }
+    if (!success) {
+        Unregister(&lastIntervalRemoved_);
+        return Status::Error("failed to start gc thread pool");
+    }
     try {
         gcCheckWorker_ = std::thread(&ShardGarbageCollector::GCCheckLoop, this);
     } catch (const std::exception& e) {
         UC_ERROR("Failed({}) to create gc check worker thread.", e.what());
+        Unregister(&lastIntervalRemoved_);
         return Status::OutOfMemory();
     }
     return Status::OK();
@@ -104,6 +147,7 @@ void ShardGarbageCollector::StopBackgroundCheck()
     }
     gcCheckCv_.notify_all();
     if (gcCheckWorker_.joinable()) { gcCheckWorker_.join(); }
+    Unregister(&lastIntervalRemoved_);
     if (leaseEnable_) { lease_.RequestStop(); }
 }
 
@@ -114,6 +158,7 @@ void ShardGarbageCollector::GCCheckLoop()
         UC_WARN("Failed({}) to set UCM posix GC check worker name.", nameStatus);
     }
     while (!stop_.load()) {
+        cycleRemoved_ = 0;
         if (!leaseEnable_) {
             RunGcCycle();
         } else {
@@ -132,6 +177,12 @@ void ShardGarbageCollector::GCCheckLoop()
                     break;
             }
         }
+        // Reported once per check interval, and 0 when no GC ran (not triggered, or a peer holds
+        // the lock), so the gauge shows what each interval removed and never a stale older value.
+        // The value is summed over every collector in the process, one per PP stage.
+        lastIntervalRemoved_.store(cycleRemoved_, std::memory_order_relaxed);
+        UC::Metrics::UpdateStats(NAME_TO_METRIC_ID("posix_gc_cycle_removed_files"),
+                                 static_cast<double>(ProcessRemoved()));
         {
             std::unique_lock<std::mutex> lock(gcCheckMtx_);
             gcCheckCv_.wait_for(lock, std::chrono::seconds(config_.posixGcCheckIntervalSec),
@@ -164,8 +215,8 @@ void ShardGarbageCollector::RunGcCycle()
     }
     if (gcRunning) { UC::Metrics::UpdateStats(NAME_TO_METRIC_ID("posix_gc_running"), 0.0); }
     if (rounds > 0) {
-        UC_INFO("GC completed: rounds={}, avgFiles/shard={}, threshold={}", rounds,
-                avgFilesPerShard, threshold);
+        UC_INFO("GC completed: rounds={}, removed={}, avgFiles/shard={}, threshold={}", rounds,
+                cycleRemoved_, avgFilesPerShard, threshold);
     }
 }
 
@@ -193,10 +244,10 @@ bool ShardGarbageCollector::Execute()
     for (const auto& shard : layout_->SampleShards(1.0)) {
         tasks.push_back({ShardTaskContext::Type::GC, shard});
     }
+    const auto results = RunShardTasks(std::move(tasks));
     bool gcLimited = false;
-    for (const auto& result : RunShardTasks(std::move(tasks))) {
-        gcLimited = gcLimited || result->limited;
-    }
+    for (const auto& result : results) { gcLimited = gcLimited || result->limited; }
+    ReportRemoved(results);
     return gcLimited;
 }
 
@@ -231,22 +282,23 @@ bool ShardGarbageCollector::ExecutePrecise()
     victimCount = std::min(victimCount, merged.size());
     std::nth_element(
         merged.begin(), merged.begin() + victimCount - 1, merged.end(),
-        [](const FileInfo& lhs, const FileInfo& rhs) { return lhs.mtime < rhs.mtime; });
+        [](const FileInfo& lhs, const FileInfo& rhs) { return lhs.mtimeNs < rhs.mtimeNs; });
 
-    std::unordered_map<std::string, std::vector<Detail::BlockId>> victimsByShard;
+    // Victims keep the mtime seen at collect time, so the delete step can tell whether a block
+    // was touched in between.
+    std::unordered_map<std::string, std::vector<FileInfo>> victimsByShard;
     for (size_t i = 0; i < victimCount; i++) {
-        victimsByShard[layout_->ShardOf(merged[i].blockId)].push_back(merged[i].blockId);
+        victimsByShard[layout_->ShardOf(merged[i].blockId)].push_back(merged[i]);
     }
     UC_DEBUG("GC precise: candidates={}, deleting={} across {} shard(s)", candidateCount,
              victimCount, victimsByShard.size());
 
     std::vector<ShardTaskContext> deletes;
     for (auto& [shard, victims] : victimsByShard) {
-        deletes.push_back(
-            {ShardTaskContext::Type::DELETE, shard, nullptr, nullptr,
-             std::make_shared<const std::vector<Detail::BlockId>>(std::move(victims))});
+        deletes.push_back({ShardTaskContext::Type::DELETE, shard, nullptr, nullptr,
+                           std::make_shared<const std::vector<FileInfo>>(std::move(victims))});
     }
-    RunShardTasks(std::move(deletes));
+    ReportRemoved(RunShardTasks(std::move(deletes)));
     return gcLimited;
 }
 
@@ -302,13 +354,35 @@ void ShardGarbageCollector::OnTaskTimeout(const ShardTaskContext& ctx, ssize_t t
     FinishTask(ctx, [](ShardTaskResult&) {});
 }
 
-void ShardGarbageCollector::RemoveFiles(const std::vector<Detail::BlockId>& blocks,
-                                        const std::string& backend, const ShardTaskResult& result)
+std::pair<size_t, size_t> ShardGarbageCollector::RemoveFiles(const std::vector<FileInfo>& files,
+                                                             const std::string& backend,
+                                                             const ShardTaskResult& result)
 {
-    for (const auto& blockId : blocks) {
+    size_t removed = 0;
+    size_t changed = 0;
+    for (const auto& file : files) {
         if (result.finished.load()) { break; }
-        layout_->RemoveFile(backend, blockId);
+        switch (layout_->RemoveFileIfUnchanged(backend, file)) {
+            case SpaceLayout::RemoveResult::Removed: ++removed; break;
+            case SpaceLayout::RemoveResult::Changed: ++changed; break;
+            case SpaceLayout::RemoveResult::Skipped: break;
+        }
     }
+    return {removed, changed};
+}
+
+// A task that timed out never writes its counts, so files its stuck worker removes later are not
+// counted.
+void ShardGarbageCollector::ReportRemoved(
+    const std::vector<std::shared_ptr<ShardTaskResult>>& results)
+{
+    size_t changed = 0;
+    for (const auto& result : results) {
+        cycleRemoved_ += result->removed;
+        changed += result->changed;
+    }
+    if (changed == 0) { return; }
+    UC_INFO("GC kept {} file(s) whose mtime changed after they were picked.", changed);
 }
 
 void ShardGarbageCollector::ProcessTask(ShardTaskContext& ctx)
@@ -327,7 +401,9 @@ void ShardGarbageCollector::ProcessTask(ShardTaskContext& ctx)
     const auto maxRecycle = config_.posixGcMaxRecycleCountPerShard;
     size_t files = 0;
     std::vector<FileInfo> candidates;
-    std::vector<Detail::BlockId> oldest;
+    std::vector<FileInfo> oldest;
+    size_t removed = 0;
+    size_t changed = 0;
     switch (ctx.type) {
         case ShardTaskContext::Type::SAMPLE: {
             files = layout_->CountFilesInShard(backend, ctx.shard);
@@ -341,13 +417,13 @@ void ShardGarbageCollector::ProcessTask(ShardTaskContext& ctx)
             break;
         }
         case ShardTaskContext::Type::DELETE: {
-            RemoveFiles(*ctx.victims, backend, *ctx.result);
+            std::tie(removed, changed) = RemoveFiles(*ctx.victims, backend, *ctx.result);
             break;
         }
         case ShardTaskContext::Type::GC: {
             oldest = layout_->GetOldestFiles(backend, ctx.shard, config_.posixGcRecyclePercent,
                                              maxRecycle);
-            RemoveFiles(oldest, backend, *ctx.result);
+            std::tie(removed, changed) = RemoveFiles(oldest, backend, *ctx.result);
             break;
         }
     }
@@ -356,6 +432,8 @@ void ShardGarbageCollector::ProcessTask(ShardTaskContext& ctx)
         result.scanned = true;
         result.files = files;
         result.limited = limited;
+        result.changed = changed;
+        result.removed = removed;
         result.candidates = std::move(candidates);
     });
 }
