@@ -12,6 +12,8 @@ import re
 import subprocess
 from abc import ABC, abstractmethod
 from collections import deque
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from itertools import accumulate
 from typing import Any, Dict, List, Optional, Tuple, Union
@@ -30,6 +32,59 @@ class Device(ABC):
     def __init__(self):
         self.events = {}
         self._event_pool: deque = deque()
+        self._event_refcounts: Dict[int, int] = {}
+        self._sharing_event = False
+        self._active_shared_event: Optional[int] = None
+
+    @contextmanager
+    def shared_event_scope(self) -> Iterator[None]:
+        """Share one lazily recorded stream event across all acquisitions in a scope."""
+        if self._sharing_event:
+            yield
+            return
+        self._sharing_event = True
+        self._active_shared_event = None
+        try:
+            yield
+        finally:
+            event_handle = self._active_shared_event
+            self._sharing_event = False
+            self._active_shared_event = None
+            if event_handle:
+                self.release_event_handle(event_handle)
+
+    def acquire_event_handle(self) -> int:
+        """Return the active scope's shared event, recording it lazily on first use."""
+        if self._active_shared_event is not None:
+            if self._active_shared_event:
+                self._event_refcounts[self._active_shared_event] = (
+                    self._event_refcounts.get(self._active_shared_event, 0) + 1
+                )
+            return self._active_shared_event
+        event_handle = self.get_event_handle()
+        if not event_handle:
+            # A failed event recording must not drop the stream dependency.
+            self.synchronize()
+        if self._sharing_event:
+            self._active_shared_event = event_handle
+        if event_handle:
+            # Hold one extra ref for the active scope so an early failed submit
+            # cannot recycle the handle while later submits still use it.
+            self._event_refcounts[event_handle] = self._event_refcounts.get(
+                event_handle, 0
+            ) + (2 if self._sharing_event else 1)
+        return event_handle
+
+    def release_event_handle(self, event_handle: int) -> None:
+        if not event_handle:
+            return
+        remaining = self._event_refcounts.get(event_handle)
+        if remaining is not None:
+            if remaining > 1:
+                self._event_refcounts[event_handle] = remaining - 1
+                return
+            del self._event_refcounts[event_handle]
+        self.destroy_event_handle(event_handle)
 
     @abstractmethod
     def get_event_handle(self) -> int:
@@ -150,6 +205,7 @@ class CudaDevice(Device):
     def destroy_event_handles(self):
         self.events.clear()
         self._event_pool.clear()
+        self._event_refcounts.clear()
 
     def destroy_event_handle(self, event_handle: int):
         event = self.events.pop(event_handle, None)
@@ -329,6 +385,7 @@ class NpuDevice(Device):
                 logger.error(f"destroy npu event failed. {e}")
         self.events.clear()
         self._event_pool.clear()
+        self._event_refcounts.clear()
 
     def destroy_event_handle(self, event_handle: int):
         import acl

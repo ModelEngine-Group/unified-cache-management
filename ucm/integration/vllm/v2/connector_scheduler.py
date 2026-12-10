@@ -27,10 +27,7 @@ from .runtime import (
 )
 from .store_client import (
     JOB_ID_STRIDE,
-    MAX_NATIVE_JOB_ID,
-    AddressedToken,
     PreparedJob,
-    StoreIOError,
     StoreSchedulerClient,
 )
 
@@ -47,8 +44,8 @@ logger = init_logger(__name__)
 class JobOperation(Enum):
     """Store operation tracked until every participating worker finishes."""
 
-    GET = "Get"
-    PUT = "Put"
+    LOAD = "Load"
+    DUMP = "Dump"
     PREFETCH = "Prefetch"
     OFFLOAD = "Offload"
 
@@ -62,7 +59,6 @@ class PendingJob:
     prepared_job: PreparedJob
     completed_ranks: set[ParallelRank] = field(default_factory=set)
     failed: bool = False
-    dispatched: bool = False
 
 
 @dataclass
@@ -74,6 +70,8 @@ class RequestState:
     num_preemptions: int | None = None
     finished: bool = False
     prefetch_job_id: int | None = None
+    prefetch_failed: bool = False
+    pending_job_count: int = 0
     hbm_hit_tokens: int = 0
     external_hit_tokens: int = 0
     num_tokens: int = 0
@@ -112,7 +110,8 @@ class UCMConnectorScheduler:
         # Odd main IDs leave even native IDs available for Worker-local subjobs.
         self._job_ids = count(1, JOB_ID_STRIDE)
         self._pending_jobs: dict[int, PendingJob] = {}
-        self._needs_offload_drain = False
+        self._undispatched_prefetch_jobs: dict[int, PendingJob] = {}
+        self._has_unscheduled_offload = False
 
     def set_xfer_handshake_metadata(
         self, metadata: Mapping[int | tuple[int, ...], UCMStorageHandshake]
@@ -137,7 +136,6 @@ class UCMConnectorScheduler:
                 "UCM v2 CacheStore has not received the worker handshake"
             )
         request_id = str(request.request_id)
-        self._store_scheduler.on_new_request(request_id)
         self._request_states[request_id] = RequestState(request)
 
     def get_num_new_matched_tokens(
@@ -148,46 +146,48 @@ class UCMConnectorScheduler:
         request_state = self._request_states[request_id]
         if request_state.prefetch_job_id is not None:
             return None, False
-        # Rebuild the local snapshot on resume. Store registration and open
-        # windows outlive preemption and complete through the worker receipts.
+        # Rebuild the local snapshot on resume. Open windows outlive
+        # preemption and complete through worker receipts.
         if request_state.num_preemptions != request.num_preemptions:
             request_state.external_hit_tokens = 0
             request_state.needs_load = False
+            request_state.prefetch_failed = False
             request_state.num_tokens = len(request.all_token_ids)
             request_state.common_chunk_hashes = make_common_ucm_chunk_ids(
                 self._chunk_hasher(request)
             )
             request_state.num_preemptions = request.num_preemptions
         request_state.hbm_hit_tokens = num_computed_tokens
-        if request.skip_reading_external_kv:
+        if request.skip_reading_external_kv or request_state.prefetch_failed:
             return 0, False
         hit_tokens, prefetch_keys = self._lookup_hit_tokens(
-            request_id,
             request_state.common_chunk_hashes,
             request_state.num_tokens,
             num_computed_tokens,
         )
-        if prefetch_keys:
-            job_id = self._allocate_job_id()
-            try:
-                prefetch_token = self._store_scheduler.prepare_prefetch(
-                    request_id, prefetch_keys
-                )
-            except StoreIOError:
-                logger.warning(
-                    "UCM PreparePrefetch failed; using the current hit snapshot",
-                    exc_info=True,
-                )
-            else:
-                self._track_prepared_job(
-                    job_id, JobOperation.PREFETCH, request_id, prefetch_token
-                )
-                request_state.prefetch_job_id = job_id
-                return None, False
         external_hit_tokens = (
             hit_tokens if hit_tokens > self.load_threshold_tokens else 0
         )
-        return external_hit_tokens, external_hit_tokens > 0 and self.context.load_async
+        if external_hit_tokens > 0 and prefetch_keys:
+            try:
+                accepted_keys = self._store_scheduler.prepare_prefetch(prefetch_keys)
+            except Exception:
+                logger.warning(
+                    "UCM PreparePrefetch failed; using demand load for this request",
+                    exc_info=True,
+                )
+            else:
+                if accepted_keys:
+                    job_id = self._allocate_job_id()
+                    self._track_prepared_job(
+                        job_id, JobOperation.PREFETCH, request_id, accepted_keys
+                    )
+                    request_state.prefetch_job_id = job_id
+                    return None, False
+        return (
+            external_hit_tokens,
+            external_hit_tokens > 0 and not self.context.use_layerwise,
+        )
 
     def update_state_after_alloc(
         self,
@@ -198,12 +198,12 @@ class UCMConnectorScheduler:
         request_state = self._request_states[str(request.request_id)]
         # Async requests receive a second allocation callback after loading.
         # Keep the adopted hit boundary for subsequent Dump planning.
-        if self.context.load_async and num_external_tokens == 0:
+        if not self.context.use_layerwise and num_external_tokens == 0:
             return
         if request_state.num_preemptions is not None:
             request_state.external_hit_tokens = num_external_tokens
             request_state.needs_load = num_external_tokens > 0
-            if self.context.load_async and request_state.needs_load:
+            if not self.context.use_layerwise and request_state.needs_load:
                 request_state.async_load = self._build_request_plan(
                     str(request.request_id), request_state, block_tables, 0
                 )
@@ -220,12 +220,16 @@ class UCMConnectorScheduler:
 
     def _lookup_hit_tokens(
         self,
-        request_id: str,
         common_chunk_hashes: Sequence[bytes],
         num_tokens: int,
         hbm_hit_tokens: int,
     ) -> tuple[int, tuple[bytes, ...]]:
-        """Find the current shared restore boundary and candidates for prefetch."""
+        """Find the combined hit boundary across tiers and keys needing prefetch.
+
+        Store v2 LookupOnPrefix / LookupOnReverse report the combined hit across
+        hot and lower tiers; their boolean flag indicates whether any block in
+        that hit came from a lower tier and should be prefetched before loading.
+        """
         chunk_size = self.spec.chunk_size
         first_chunk_index = hbm_hit_tokens // chunk_size
         max_end = max(num_tokens - self._recompute_tokens, 0) // chunk_size
@@ -235,60 +239,63 @@ class UCMConnectorScheduler:
             common_chunk_hashes[first_chunk_index:max_end]
         )
         fa_keys = key_groups.get(RestorePolicy.FA, ())
-        boundary_keys = tuple(
-            keys
+        boundary_groups = tuple(
+            (policy, keys)
             for policy, keys in key_groups.items()
             if policy is not RestorePolicy.FA
         )
         end = max_end - first_chunk_index
-        prefetch_keys = []
+        fa_from_lower = False
+        boundary_from_lower: dict[RestorePolicy, bool] = {}
         try:
             if fa_keys:
-                index, prefetchable = self._store_scheduler.lookup_on_prefix(
-                    request_id, fa_keys
-                )
+                index, fa_from_lower = self._store_scheduler.lookup_on_prefix(fa_keys)
                 end = index + 1
-                if prefetchable:
-                    prefetch_keys.extend(fa_keys[end:])
-            while end and boundary_keys:
+            while end and boundary_groups:
                 previous_end = end
-                for keys in boundary_keys:
-                    index, prefetchable = self._store_scheduler.lookup_on_reverse(
-                        request_id, keys[:end]
+                for policy, keys in boundary_groups:
+                    index, from_lower = self._store_scheduler.lookup_on_reverse(
+                        keys[:end]
                     )
-                    if prefetchable:
-                        prefetch_keys.extend(keys[index + 1 : end])
+                    boundary_from_lower[policy] = from_lower
                     end = index + 1
                     if end == 0:
                         break
                 # If a later policy moved the boundary, earlier policies
                 # must also hit at the new position.
-                if end == previous_end or len(boundary_keys) == 1:
+                if end == previous_end or len(boundary_groups) == 1:
                     break
-        except StoreIOError:
+        except Exception:
             logger.warning("UCM lookup failed; recomputing this request", exc_info=True)
             return 0, ()
+        if end <= 0:
+            return 0, ()
+        prefetch_keys: list[bytes] = []
+        if fa_keys and fa_from_lower:
+            prefetch_keys.extend(fa_keys[:end])
+        for policy, keys in boundary_groups:
+            if boundary_from_lower.get(policy, False):
+                prefetch_keys.append(keys[end - 1])
         hit_tokens = (first_chunk_index + end) * chunk_size - hbm_hit_tokens
-        return max(hit_tokens, 0), tuple(prefetch_keys)
+        return hit_tokens, tuple(prefetch_keys)
 
     def _allocate_job_id(self) -> int:
-        job_id = next(self._job_ids)
-        if job_id > MAX_NATIVE_JOB_ID:
-            raise OverflowError("UCM job IDs exhausted the uint64 range")
-        return job_id
+        return next(self._job_ids)
 
     def _track_prepared_job(
         self,
         job_id: int,
         operation: JobOperation,
         request_id: str | None,
-        token: AddressedToken,
-        ucm_keys: tuple[bytes, ...] = (),
+        ucm_keys: tuple[bytes, ...],
     ) -> PreparedJob:
-        prepared_job = PreparedJob(job_id=job_id, ucm_keys=ucm_keys, token=token)
-        self._pending_jobs[prepared_job.job_id] = PendingJob(
-            request_id, operation, prepared_job
-        )
+        prepared_job = PreparedJob(job_id=job_id, ucm_keys=ucm_keys)
+        pending_job = PendingJob(request_id, operation, prepared_job)
+        self._pending_jobs[prepared_job.job_id] = pending_job
+        if request_id is not None:
+            self._request_states[request_id].pending_job_count += 1
+        if operation is JobOperation.PREFETCH:
+            self._undispatched_prefetch_jobs[prepared_job.job_id] = pending_job
         return prepared_job
 
     def _prepare_plan_job(
@@ -298,15 +305,13 @@ class UCMConnectorScheduler:
         operation: JobOperation,
     ) -> PreparedJob | None:
         ucm_keys = plan.ucm_keys
-        if not ucm_keys:
-            return None
         job_id = self._allocate_job_id()
         try:
-            if operation is JobOperation.GET:
-                token = self._store_scheduler.prepare_get(request_id, ucm_keys)
+            if operation is JobOperation.LOAD:
+                self._store_scheduler.prepare_load(ucm_keys)
             else:
-                token = self._store_scheduler.prepare_put(request_id, ucm_keys)
-        except StoreIOError:
+                self._store_scheduler.prepare_dump(ucm_keys)
+        except Exception:
             logger.warning(
                 "UCM Prepare%s failed for request %s, job %d",
                 operation.value,
@@ -315,7 +320,7 @@ class UCMConnectorScheduler:
                 exc_info=True,
             )
             return None
-        return self._track_prepared_job(job_id, operation, request_id, token, ucm_keys)
+        return self._track_prepared_job(job_id, operation, request_id, ucm_keys)
 
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput
@@ -324,19 +329,20 @@ class UCMConnectorScheduler:
         if block_state is None:
             raise RuntimeError("SchedulerOutput is missing kv_connector_block_state")
         metadata = UCMConnectorMetadata()
-        if self._needs_offload_drain:
-            jobs = []
-            for token in self._store_scheduler.prepare_offload():
+        try:
+            offload_keys = self._store_scheduler.prepare_offload()
+        except Exception:
+            logger.warning("UCM PrepareOffload failed; will retry later", exc_info=True)
+        else:
+            if offload_keys:
                 job = self._track_prepared_job(
                     self._allocate_job_id(),
                     JobOperation.OFFLOAD,
                     None,
-                    token,
-                    token.keys,
+                    offload_keys,
                 )
-                jobs.append(job)
-            metadata.offload_jobs = tuple(jobs)
-            self._needs_offload_drain = False
+                metadata.offload_jobs = (job,)
+        self._has_unscheduled_offload = False
         for request_id in block_state.req_ids:
             request_state = self._request_states.get(request_id)
             if (
@@ -363,17 +369,13 @@ class UCMConnectorScheduler:
                 metadata.requests[request_id] = request_state.async_load
                 request_state.async_load = None
                 self._close_finished_request(request_id, request_state)
-        for pending_job in self._pending_jobs.values():
+        for pending_job in self._undispatched_prefetch_jobs.values():
             request_id = pending_job.request_id
-            if (
-                pending_job.operation is JobOperation.PREFETCH
-                and not pending_job.dispatched
-            ):
-                metadata.requests[request_id] = replace(
-                    metadata.requests.get(request_id, RequestMetadata(request_id)),
-                    prefetch_job=pending_job.prepared_job,
-                )
-                pending_job.dispatched = True
+            metadata.requests[request_id] = replace(
+                metadata.requests.get(request_id, RequestMetadata(request_id)),
+                prefetch_job=pending_job.prepared_job,
+            )
+        self._undispatched_prefetch_jobs.clear()
         return metadata
 
     def request_finished(self, request_id: str) -> None:
@@ -382,9 +384,15 @@ class UCMConnectorScheduler:
         if request_state is None:
             return
         job_id = request_state.prefetch_job_id
-        if job_id is not None and not self._pending_jobs[job_id].dispatched:
-            self._store_scheduler.complete_prefetch(request_id, False)
-            del self._pending_jobs[job_id]
+        if (
+            job_id is not None
+            and self._undispatched_prefetch_jobs.pop(job_id, None) is not None
+        ):
+            pending_job = self._pending_jobs.pop(job_id)
+            request_state.pending_job_count -= 1
+            self._store_scheduler.finish_prefetch(
+                pending_job.prepared_job.ucm_keys, False
+            )
             request_state.prefetch_job_id = None
         request_state.finished = True
         self._close_finished_request(request_id, request_state)
@@ -398,38 +406,36 @@ class UCMConnectorScheduler:
             operation = pending_job.operation
             prepared_job = pending_job.prepared_job
             success = not pending_job.failed
-            if operation is JobOperation.GET:
-                self._store_scheduler.complete_get(request_id, prepared_job.token)
-            elif operation is JobOperation.PUT:
-                self._store_scheduler.complete_put(
-                    request_id, prepared_job.token, success
-                )
-                self._needs_offload_drain = True
+            if operation is JobOperation.LOAD:
+                self._store_scheduler.finish_load(prepared_job.ucm_keys, success)
+            elif operation is JobOperation.DUMP:
+                self._store_scheduler.finish_dump(prepared_job.ucm_keys, success)
+                if success:
+                    self._has_unscheduled_offload = True
             elif operation is JobOperation.PREFETCH:
-                self._store_scheduler.complete_prefetch(request_id, success)
-                self._needs_offload_drain = True
-                self._request_states[request_id].prefetch_job_id = None
+                self._store_scheduler.finish_prefetch(prepared_job.ucm_keys, success)
+                request_state = self._request_states[request_id]
+                request_state.prefetch_job_id = None
+                if not success:
+                    request_state.prefetch_failed = True
             else:
                 # Every worker claims its subset of this broadcast plan. The
                 # shared source pins stay held until all workers reach terminal IO.
-                self._store_scheduler.complete_offload(prepared_job.token)
+                self._store_scheduler.finish_offload(prepared_job.ucm_keys, success)
                 if not success:
                     logger.warning("UCM offload job %d failed", job_id)
             del self._pending_jobs[job_id]
             if request_id is not None:
-                self._close_finished_request(
-                    request_id, self._request_states[request_id]
-                )
+                request_state = self._request_states[request_id]
+                request_state.pending_job_count -= 1
+                self._close_finished_request(request_id, request_state)
 
     def _close_finished_request(self, request_id: str, state: RequestState) -> None:
         if (
             state.finished
             and state.async_load is None
-            and not any(
-                job.request_id == request_id for job in self._pending_jobs.values()
-            )
+            and state.pending_job_count == 0
         ):
-            self._store_scheduler.on_request_finished(request_id)
             del self._request_states[request_id]
 
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
@@ -453,7 +459,7 @@ class UCMConnectorScheduler:
             # KV derived from a failed load must not be published. Scope this
             # to the saves reported in this step, including other ranks' saves.
             if (
-                pending_job.operation is JobOperation.PUT
+                pending_job.operation is JobOperation.DUMP
                 and pending_job.request_id in metadata.failed_load_request_ids
             ):
                 pending_job.failed = True
@@ -461,7 +467,7 @@ class UCMConnectorScheduler:
 
     def has_pending_push_work(self) -> bool:
         return bool(
-            self._needs_offload_drain
+            self._has_unscheduled_offload
             or self._pending_jobs
             or any(
                 state.async_load is not None for state in self._request_states.values()
@@ -508,7 +514,7 @@ class UCMConnectorScheduler:
             request_state.num_tokens,
         )
         should_load = request_state.needs_load and (
-            scheduled_tokens > 0 or self.context.load_async
+            scheduled_tokens > 0 or not self.context.use_layerwise
         )
         load_end_token = (
             request_state.hbm_hit_tokens + request_state.external_hit_tokens
@@ -532,27 +538,30 @@ class UCMConnectorScheduler:
         load_plans = tuple(
             replace(
                 plan,
-                prepared_job=self._prepare_plan_job(request_id, plan, JobOperation.GET),
+                prepared_job=self._prepare_plan_job(
+                    request_id, plan, JobOperation.LOAD
+                ),
             )
             for plan in load_plans
         )
         if any(plan.prepared_job is None for plan in load_plans):
-            # Report the missing KV and acknowledge any Gets already prepared.
+            # Report the missing KV and acknowledge any loads already prepared.
             return RequestMetadata(
                 request_id,
                 load_plans=load_plans,
-                prepare_get_failed=True,
-                load_async=self.context.load_async,
+                prepare_load_failed=True,
             )
-        if self.context.load_async and should_load:
-            return RequestMetadata(request_id, load_plans=load_plans, load_async=True)
+        if not self.context.use_layerwise and should_load:
+            return RequestMetadata(request_id, load_plans=load_plans)
         dump_plans = self.build_dispatch_plans(
             request_state, block_tables, dump_start_token, dump_end_token, is_load=False
         ) + self._state_dump_plans(request_state, state_offloads)
         dump_plans = tuple(
             replace(
                 plan,
-                prepared_job=self._prepare_plan_job(request_id, plan, JobOperation.PUT),
+                prepared_job=self._prepare_plan_job(
+                    request_id, plan, JobOperation.DUMP
+                ),
             )
             for plan in dump_plans
         )

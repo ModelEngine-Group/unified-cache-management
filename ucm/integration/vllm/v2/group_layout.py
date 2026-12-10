@@ -57,7 +57,6 @@ class KVCacheGroupLayout:
         self.layer_specs = tuple(
             sorted(layer_specs, key=lambda item: (item.layer_index, item.layer_name))
         )
-        self.num_blocks = self.layer_specs[0].num_blocks
 
         # Walk the group's layers once, in layer order.  One model layer
         # contributes several layer names (attn, indexer.k_cache, swa_cache,

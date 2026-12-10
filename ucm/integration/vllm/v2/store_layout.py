@@ -56,7 +56,6 @@ class GroupStoreLayout:
     spec: UCMKVCacheSpec
     group_id: int
     group_layout: KVCacheGroupLayout | None
-    tp_shards: int
     shard: UCMShard | None
     is_dump_writer: bool
     # Matrices: [blocks in this chunk/window, local segments].
@@ -65,9 +64,6 @@ class GroupStoreLayout:
     chunk_segment_bytes: np.ndarray
     # Store offsets within the complete policy object.
     chunk_segment_offsets: np.ndarray
-    # Local segments' positions in one complete distributed block (1-D).
-    block_segment_offsets: np.ndarray
-    whole_block_nbytes: int
     whole_chunk_nbytes: int
 
     @property
@@ -88,8 +84,9 @@ class GroupStoreLayout:
     ) -> GroupStoreLayout:
         """Assemble a full block, expand to a chunk, then create the final layout."""
         group_spec = kv_cache_spec.groups[group_id]
-        group_metadata = metadata_by_stage.get(parallel_rank.pp_rank)
-        tp_shards = group_metadata.tp_shards if group_metadata is not None else 0
+        blocks_per_chunk = kv_cache_spec.blocks_per_chunk[group_id]
+        if group_spec.restore_policy is None or blocks_per_chunk <= 0:
+            raise ValueError(f"KV cache group {group_id} is not stored")
         global_block_sizes, global_states_per_block = [], []
         local_segment_start, local_segment_count, local_shard = 0, 0, None
         is_dump_writer = False
@@ -114,18 +111,15 @@ class GroupStoreLayout:
             global_block_sizes.extend(metadata.sizes)
             global_states_per_block.extend(metadata.states_per_block)
         block_token_span = group_spec.block_token_span
-        blocks_per_chunk = max(kv_cache_spec.blocks_per_chunk[group_id], 1)
         block_token_counts = np.full(
             blocks_per_chunk, block_token_span, dtype=np.uint64
         )
         block_token_offsets = np.zeros(blocks_per_chunk, dtype=np.uint64)
         if group_spec.is_sliding_window:
-            tail_tokens = group_spec.tail_tokens or 0
-            if tail_tokens == 0:
-                block_token_counts[:] = 0
-            elif tail_tokens % block_token_span:
-                block_token_counts[0] = tail_tokens % block_token_span
-                block_token_offsets[0] = block_token_span - int(block_token_counts[0])
+            remainder = group_spec.tail_tokens % block_token_span
+            if remainder:
+                block_token_counts[0] = remainder
+                block_token_offsets[0] = block_token_span - remainder
         elif (
             not group_spec.is_state_snapshot
             and kv_cache_spec.chunk_size < block_token_span
@@ -134,7 +128,7 @@ class GroupStoreLayout:
         block_segment_bytes = np.asarray(global_block_sizes, dtype=np.uint64)
         block_segment_states = np.asarray(global_states_per_block, dtype=np.uint64)
         for token_count in block_token_counts:
-            if token_count and token_count != block_token_span:
+            if token_count != block_token_span:
                 if not all(
                     meta.supports_partial_tokens for meta in metadata_by_stage.values()
                 ):
@@ -160,12 +154,10 @@ class GroupStoreLayout:
         local_segment_slice = slice(
             local_segment_start, local_segment_start + local_segment_count
         )
-        block_segment_offsets = np.cumsum(block_segment_bytes) - block_segment_bytes
         return cls(
             spec=kv_cache_spec,
             group_id=group_id,
             group_layout=group_layout,
-            tp_shards=tp_shards,
             shard=local_shard,
             is_dump_writer=is_dump_writer,
             segment_byte_offsets_in_block=block_token_offsets[:, None]
@@ -176,8 +168,6 @@ class GroupStoreLayout:
                 chunk_segment_offsets[:, local_segment_slice]
                 + np.uint64(group_store_offset)
             ),
-            block_segment_offsets=block_segment_offsets[local_segment_slice].copy(),
-            whole_block_nbytes=int(block_segment_bytes.sum()),
             whole_chunk_nbytes=int(chunk_segment_bytes.sum()),
         )
 
@@ -196,7 +186,7 @@ class GroupStoreLayout:
         chunk_count = len(token_starts)
         segment_columns = slice(None) if segment_mask is None else segment_mask
         segment_byte_sizes = self.chunk_segment_bytes[:, segment_columns]
-        blocks_per_chunk = max(self.spec.blocks_per_chunk[self.group_id], 1)
+        blocks_per_chunk = self.spec.blocks_per_chunk[self.group_id]
         device_ptrs = self.group_layout.resolve_ptrs(
             vllm_block_ids, segment_mask=segment_mask
         ).reshape(chunk_count, blocks_per_chunk, segment_byte_sizes.shape[1])

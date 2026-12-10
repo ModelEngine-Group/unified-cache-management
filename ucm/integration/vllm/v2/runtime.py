@@ -108,7 +108,7 @@ def _load_launch_config(vllm_config: "VllmConfig") -> dict[str, Any]:
     """Resolve kv_connector_extra_config through the shared ucm.utils.Config.
 
     The UCM_CONFIG_FILE yaml and terminal-input forms resolve exactly like
-    every other UCM connector, including the native StoreAssembler configuration.
+    every other UCM connector, including the native Assembler configuration.
     """
     return dict(Config(vllm_config.kv_transfer_config).get_config())
 
@@ -281,22 +281,12 @@ class UCMRuntimeContext:
     state_shard_ranks: dict[int, tuple[int, ...]] = field(default_factory=dict)
     shared_kv_cache_layers: frozenset[str] = field(default_factory=frozenset)
 
-    @property
-    def load_async(self) -> bool:
-        return self.device_type == "cuda" and not self.use_layerwise
-
     def store_runtime(self, block_size: int, *, device_id: int = 0) -> dict[str, Any]:
-        # Cache rejects domain ids above 88 bytes: its rendezvous paths are
-        # /dev/shm/ucm-<id>.{lock,sock}. Hash the engine id (vLLM/Ascend may
-        # extend it) to a fixed 32 hex characters.
-        domain_id = (
-            hashlib.sha256(self.engine_id.encode("utf-8")).hexdigest()[:32]
-            if self.engine_id is not None
-            else None
-        )
-        logger.info("UCM cache domain %s from engine_id %s", domain_id, self.engine_id)
-        return {
-            "unique_id": domain_id,
+        # CacheRegion derives its abstract socket name from unique_id (at most
+        # 96 bytes of [A-Za-z0-9._-]). Hash engine_id (which vLLM/Ascend may
+        # extend) to 32 hex chars; omit unique_id when engine_id is absent so
+        # proxy Dict conversion never sees None.
+        runtime: dict[str, Any] = {
             "llm_role": (
                 "scheduler" if self.role == KVConnectorRole.SCHEDULER else "worker"
             ),
@@ -305,6 +295,13 @@ class UCMRuntimeContext:
             "device_id": device_id,
             "block_size": block_size,
         }
+        if self.engine_id is not None:
+            domain_id = hashlib.sha256(self.engine_id.encode("utf-8")).hexdigest()[:32]
+            runtime["unique_id"] = domain_id
+            logger.info(
+                "UCM cache domain %s from engine_id %s", domain_id, self.engine_id
+            )
+        return runtime
 
     @classmethod
     def from_vllm_config(
@@ -314,9 +311,9 @@ class UCMRuntimeContext:
         kv_cache_config: KVCacheConfig,
     ) -> UCMRuntimeContext:
         launch_config = _load_launch_config(vllm_config)
-        # vLLM's resolved scheduler granularity, not the raw CacheConfig
-        # page size: multiple groups hash the LCM of group block sizes (the
-        # resolve call is monkey-patched by vllm-ascend inside its process).
+        # vLLM's resolved scheduler token-alignment granularity, not the raw
+        # CacheConfig block size: DCP-scaled for a single sharded group, or
+        # the LCM of effective group block sizes across multiple groups.
         from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
 
         scheduler_block_size, _ = resolve_kv_cache_block_sizes(
@@ -363,11 +360,18 @@ class UCMRuntimeContext:
             else frozenset()
         )
         model_dtype = str(vllm_config.model_config.dtype).rsplit(".", 1)[-1]
-        use_layerwise = bool(launch_config.get("use_layerwise", device_type != "cuda"))
-        if device_type == "cuda" and use_layerwise:
+        block_first = is_block_first_layout(kv_cache_config, device_type)
+        use_layerwise = bool(
+            launch_config.get(
+                "use_layerwise", device_type != "cuda" and not block_first
+            )
+        )
+        if (device_type == "cuda" or block_first) and use_layerwise:
             logger.warning(
-                "UCM v2 on CUDA only supports non-layerwise transfers. "
-                "Overriding use_layerwise=True with False."
+                "UCM v2 on %s (%s) only supports non-layerwise loads. "
+                "Overriding use_layerwise=True with False.",
+                device_type,
+                kv_cache_config.kv_cache_layout,
             )
             use_layerwise = False
         fingerprint = _compute_fingerprint(

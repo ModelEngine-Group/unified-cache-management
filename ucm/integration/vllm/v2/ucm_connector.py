@@ -83,7 +83,7 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
         self.connector_scheduler.on_new_request(request)
 
     def may_load_async(self, request: Request) -> bool:
-        return self.context.load_async and not request.skip_reading_external_kv
+        return not self.context.use_layerwise and not request.skip_reading_external_kv
 
     def has_pending_push_work(self) -> bool:
         return (
@@ -178,7 +178,7 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
             num_external_tokens,
             block_tables=(
                 blocks.get_block_ids()
-                if self.context.load_async and num_external_tokens > 0
+                if not self.context.use_layerwise and num_external_tokens > 0
                 else ()
             ),
         )

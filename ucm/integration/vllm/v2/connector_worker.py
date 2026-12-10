@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from itertools import chain
 from typing import TYPE_CHECKING, Any
@@ -23,7 +22,6 @@ from .protocol import (
 from .runtime import ParallelRank, UCMStorageHandshake
 from .store_client import (
     PreparedJob,
-    StoreIOError,
     StoreWorkerClient,
     TransferBatch,
     TransferTask,
@@ -69,7 +67,7 @@ class UCMConnectorWorker:
         self._store_worker: StoreWorkerClient | None = None
         self._device = create_device()
         self._layer_load_tasks: dict[
-            int | None, list[tuple[RequestMetadata, TransferTask]]
+            int, list[tuple[RequestMetadata, TransferTask]]
         ] = {}
         self._async_loads: dict[str, AsyncLoad] = {}
         self._finished_loads: dict[str, bool] = {}
@@ -84,72 +82,23 @@ class UCMConnectorWorker:
         self._sync_loads_finished = False
         self._callback_layer_ids: dict[str, int | None] = {}
         self._invalid_vllm_block_ids: set[int] = set()
-        self._event_refcounts: dict[int, int] = {}
-        self._sharing_transfer_event = False
-        self._active_transfer_event: int | None = None
 
-    def _record_transfer_event(self) -> int:
-        if self._device is None:
-            return 0
-        event_handle = self._device.get_event_handle()
-        if not event_handle:
-            # A failed event recording must not drop the stream dependency.
-            self._device.synchronize()
-        return event_handle
-
-    @contextmanager
-    def _shared_transfer_event(self) -> Iterator[None]:
-        """Share one lazily recorded stream event across all submissions in a scope."""
-        if getattr(self, "_sharing_transfer_event", False):
-            yield
-            return
-        self._sharing_transfer_event = True
-        self._active_transfer_event = None
-        try:
-            yield
-        finally:
-            event_handle = self._active_transfer_event
-            self._sharing_transfer_event = False
-            self._active_transfer_event = None
-            if event_handle:
-                self._release_event_handle(event_handle)
+    def _shared_transfer_event(self) -> AbstractContextManager[None]:
+        return (
+            self._device.shared_event_scope()
+            if self._device is not None
+            else nullcontext()
+        )
 
     def _acquire_transfer_event(self) -> int:
-        """Return the active scope's shared event, recording it lazily on first use."""
-        active = getattr(self, "_active_transfer_event", None)
-        if active is not None:
-            if active:
-                refcounts = self.__dict__.setdefault("_event_refcounts", {})
-                refcounts[active] = refcounts.get(active, 0) + 1
-            return active
-        event_handle = self._record_transfer_event()
-        sharing = getattr(self, "_sharing_transfer_event", False)
-        if sharing:
-            self._active_transfer_event = event_handle
-        if event_handle:
-            refcounts = self.__dict__.setdefault("_event_refcounts", {})
-            # Hold one extra ref for the active scope so an early failed submit
-            # cannot recycle the handle while later submits still use it.
-            refcounts[event_handle] = refcounts.get(event_handle, 0) + (
-                2 if sharing else 1
-            )
-        return event_handle
+        return self._device.acquire_event_handle() if self._device is not None else 0
 
     def _release_event_handle(self, event_handle: int) -> None:
-        if not event_handle:
-            return
-        refcounts = self.__dict__.get("_event_refcounts")
-        if refcounts is not None and event_handle in refcounts:
-            remaining = refcounts[event_handle] - 1
-            if remaining > 0:
-                refcounts[event_handle] = remaining
-                return
-            del refcounts[event_handle]
-        if self._device is not None:
-            self._device.destroy_event_handle(event_handle)
+        if event_handle and self._device is not None:
+            self._device.release_event_handle(event_handle)
 
     def _release_transfer_event(self, task: TransferTask) -> None:
-        if task.success is not None and task.prerequisite_handle:
+        if task.prerequisite_handle:
             event_handle = task.prerequisite_handle
             task.prerequisite_handle = 0
             self._release_event_handle(event_handle)
@@ -158,59 +107,48 @@ class UCMConnectorWorker:
         try:
             self._store_worker.wait(task)
         finally:
-            # Unknown IO state still owns the event, even if wait raised.
             self._release_transfer_event(task)
 
     def _step_failed_loads(self) -> set[str]:
         """Track synchronous load failures for the current step even after metadata drains."""
         return self.__dict__.setdefault("_step_failed_load_request_ids", set())
 
-    def _drain_device_tasks(
-        self, *, ignore_store_io_error: bool = False
-    ) -> tuple[list[TransferTask], Exception | None]:
+    def _drain_device_tasks(self) -> None:
         device_tasks = (
             [task for tasks in self._layer_load_tasks.values() for _, task in tasks]
             + self._dump_tasks
             + [task for load in self._async_loads.values() for task in load.tasks]
         )
-        first_error = None
         for task in device_tasks:
             try:
                 self._wait_transfer(task)
-            except StoreIOError as exc:
-                if not ignore_store_io_error:
-                    first_error = first_error or exc
-            except Exception as exc:
-                first_error = first_error or exc
-        return device_tasks, first_error
+            except Exception:
+                logger.warning(
+                    "UCM task drain failed for job %d",
+                    task.io_job_id,
+                    exc_info=True,
+                )
 
     def unregister_kv_caches(self) -> None:
         """Drain in-flight device DMA before physical KV pages are unmapped."""
-        _, first_fatal_error = self._drain_device_tasks(ignore_store_io_error=True)
-        if first_fatal_error is not None:
-            raise first_fatal_error
+        self._drain_device_tasks()
 
     def shutdown(self) -> None:
-        device_tasks, first_error = self._drain_device_tasks()
+        self._drain_device_tasks()
         try:
             if self._store_worker is not None:
                 self._store_worker.close()
-        except Exception as exc:
-            first_error = first_error or exc
-        else:
+        except Exception:
+            logger.warning(
+                "UCM store worker close failed during shutdown", exc_info=True
+            )
+        finally:
             self._layer_load_tasks.clear()
             self._async_loads.clear()
             self._dump_tasks.clear()
             self._prefetch_offload_tasks.clear()
-        finally:
-            for task in device_tasks:
-                self._release_transfer_event(task)
-            if self._device is not None and not getattr(
-                self, "_event_refcounts", None
-            ):
+            if self._device is not None:
                 self._device.destroy_event_handles()
-        if first_error is not None:
-            raise first_error
 
     def register_kv_caches(self, kv_caches: dict[str, "torch.Tensor"]) -> None:
         self.layout = UCMKVCacheLayout(
@@ -257,10 +195,10 @@ class UCMConnectorWorker:
     def _mark_load_failed(self, request_metadata: RequestMetadata) -> None:
         request_id = request_metadata.request_id
         self._completion_metadata.failed_load_request_ids.add(request_id)
-        if request_metadata.load_async:
+        if not self.use_layerwise:
             return
         self._step_failed_loads().add(request_id)
-        # Match the existing load_failure_patch's group 0 block table.
+        # vLLM 0.34.0 single-group invalid_block_ids uses group 0's block table.
         self._invalid_vllm_block_ids.update(
             int(block_id)
             for load_plan in request_metadata.load_plans
@@ -280,9 +218,10 @@ class UCMConnectorWorker:
         self._failed_dump_jobs.clear()
         self._step_failed_loads().clear()
         self._sync_loads_finished = False
-        for request_metadata in connector_metadata.requests.values():
-            if request_metadata.prepare_get_failed and not request_metadata.load_async:
-                self._mark_load_failed(request_metadata)
+        if self.use_layerwise:
+            for request_metadata in connector_metadata.requests.values():
+                if request_metadata.prepare_load_failed:
+                    self._mark_load_failed(request_metadata)
 
     def _report_job_result(self, job_id: int, success: bool) -> None:
         self._completion_metadata.job_results.add(
@@ -290,27 +229,23 @@ class UCMConnectorWorker:
         )
 
     def _execute_prefetch(self, prefetch_job: PreparedJob) -> None:
-        # All workers in this DP replica share shm, so rank (0, 0, 0) alone
-        # submits the prefetch. Other ranks acknowledge the no-op so the
-        # scheduler can collect a result from every rank for this job.
-        if self._parallel_rank == ParallelRank(tp_rank=0, pp_rank=0, pcp_rank=0):
-            try:
-                prefetch_task = self._store_worker.submit_prefetch(prefetch_job)
-                self._prefetch_offload_tasks[prefetch_job.job_id] = prefetch_task
-            except StoreIOError:
-                logger.warning(
-                    "UCM prefetch failed; recomputing this request", exc_info=True
-                )
-                self._report_job_result(prefetch_job.job_id, False)
-        else:
-            self._report_job_result(prefetch_job.job_id, True)
+        # Every worker in the DP replica participates; CacheWorker rotates
+        # ownership across workers so lower-tier reads run in parallel.
+        try:
+            self._prefetch_offload_tasks[prefetch_job.job_id] = (
+                self._store_worker.prefetch(prefetch_job)
+            )
+        except Exception:
+            logger.warning(
+                "UCM prefetch submission failed; falling back for this request",
+                exc_info=True,
+            )
+            self._report_job_result(prefetch_job.job_id, False)
 
     def _execute_offload(self, job: PreparedJob) -> None:
         try:
-            self._prefetch_offload_tasks[job.job_id] = (
-                self._store_worker.submit_offload(job)
-            )
-        except StoreIOError:
+            self._prefetch_offload_tasks[job.job_id] = self._store_worker.offload(job)
+        except Exception:
             logger.warning("UCM offload submission failed", exc_info=True)
             self._report_job_result(job.job_id, False)
 
@@ -327,12 +262,12 @@ class UCMConnectorWorker:
             return
         load_job = load_plan.prepared_job
         if load_job is None:
-            raise RuntimeError("Load plan is missing its prepared Get job")
+            raise RuntimeError("Load plan is missing its prepared Load job")
         # MRV2 may still be zeroing blocks or copying Mamba state on the
-        # compute stream. Get must wait before writing those device ranges.
+        # compute stream. Load must wait before writing those device ranges.
         event_handle = self._acquire_transfer_event()
         try:
-            load_task = self._store_worker.submit_get(
+            load_task = self._store_worker.load(
                 load_job,
                 transfer_batches,
                 is_layerwise=layer_id is not None,
@@ -342,12 +277,12 @@ class UCMConnectorWorker:
             # A rejected submission starts no IO and has no event consumer.
             self._release_event_handle(event_handle)
             raise
-        if request_metadata.load_async:
-            self._async_loads[request_metadata.request_id].tasks.append(load_task)
-        else:
+        if layer_id is not None:
             self._layer_load_tasks.setdefault(layer_id, []).append(
                 (request_metadata, load_task)
             )
+        else:
+            self._async_loads[request_metadata.request_id].tasks.append(load_task)
 
     def start_load_kv(
         self,
@@ -362,77 +297,65 @@ class UCMConnectorWorker:
             for request_metadata in connector_metadata.requests.values():
                 if request_metadata.prefetch_job is not None:
                     self._execute_prefetch(request_metadata.prefetch_job)
-                if request_metadata.load_async:
-                    self._async_loads[request_metadata.request_id] = AsyncLoad(
-                        request_metadata, failed=request_metadata.prepare_get_failed
-                    )
-                    if request_metadata.prepare_get_failed:
+                if not self.use_layerwise:
+                    if not request_metadata.load_plans:
                         continue
+                    self._async_loads[request_metadata.request_id] = AsyncLoad(
+                        request_metadata, failed=request_metadata.prepare_load_failed
+                    )
+                    if request_metadata.prepare_load_failed:
+                        continue
+                    try:
+                        for load_plan in request_metadata.load_plans:
+                            self._submit_load(request_metadata, load_plan)
+                    except Exception:
+                        logger.warning(
+                            "UCM load submission failed for request %s",
+                            request_metadata.request_id,
+                            exc_info=True,
+                        )
+                        self._async_loads[request_metadata.request_id].failed = True
+                    continue
                 if request_metadata.request_id in failed_loads:
                     continue
                 try:
                     for load_plan in request_metadata.load_plans:
-                        if self.use_layerwise:
-                            for layer_id in self.layout.layer_ids:
-                                self._submit_load(
-                                    request_metadata, load_plan, layer_id
-                                )
-                        else:
-                            self._submit_load(request_metadata, load_plan)
-                except StoreIOError:
-                    if request_metadata.load_async:
-                        self._async_loads[request_metadata.request_id].failed = True
-                    else:
-                        self._mark_load_failed(request_metadata)
-        if self.use_layerwise:
-            for layer_id in self._state_layer_ids():
-                self._wait_layer_load(layer_id)
-        elif None in self._layer_load_tasks:
-            self._wait_layer_load(None)
+                        for layer_id in self.layout.layer_ids:
+                            self._submit_load(request_metadata, load_plan, layer_id)
+                except Exception:
+                    logger.warning(
+                        "UCM layerwise load submission failed for request %s",
+                        request_metadata.request_id,
+                        exc_info=True,
+                    )
+                    self._mark_load_failed(request_metadata)
 
-    def _state_layer_ids(self) -> set[int]:
-        return {
-            layer_spec.layer_index
-            for state_group in self.spec.state_groups
-            if state_group.group_id in self.layout.group_layouts
-            for layer_spec in self.layout.group_layouts[
-                state_group.group_id
-            ].layer_specs
-        }
-
-    def _wait_layer_load(self, layer_id: int | None) -> None:
-        unfinished_tasks = []
-        fatal_error = None
-        for request_metadata, task in self._layer_load_tasks.get(layer_id, ()):
+    def _wait_layer_load(self, layer_id: int) -> None:
+        for request_metadata, task in self._layer_load_tasks.pop(layer_id, ()):
             try:
                 self._wait_transfer(task)
-            except StoreIOError:
+            except Exception:
+                logger.warning(
+                    "UCM load wait failed for request %s, job %d",
+                    request_metadata.request_id,
+                    task.io_job_id,
+                    exc_info=True,
+                )
                 self._mark_load_failed(request_metadata)
-            except Exception as exc:
-                # Unknown completion state: retain the task/descriptors and fail.
-                unfinished_tasks.append((request_metadata, task))
-                fatal_error = fatal_error or exc
-        if unfinished_tasks:
-            self._layer_load_tasks[layer_id] = unfinished_tasks
-        else:
-            self._layer_load_tasks.pop(layer_id, None)
-        if fatal_error is not None:
-            raise fatal_error
 
     def _drain_dump_tasks(self) -> None:
-        unfinished_tasks = []
-        fatal_error = None
-        for task in self._dump_tasks:
+        tasks = self._dump_tasks
+        self._dump_tasks = []
+        for task in tasks:
             try:
                 self._wait_transfer(task)
-            except StoreIOError:
+            except Exception:
+                logger.warning(
+                    "UCM dump wait failed for job %d",
+                    task.io_job_id,
+                    exc_info=True,
+                )
                 self._failed_dump_jobs.add(task.job_id)
-            except Exception as exc:
-                unfinished_tasks.append(task)
-                fatal_error = fatal_error or exc
-        self._dump_tasks = unfinished_tasks
-        if fatal_error is not None:
-            raise fatal_error
 
     def _resolve_callback_layer_id(self, layer_name: str) -> int | None:
         if not layer_name:
@@ -477,13 +400,11 @@ class UCMConnectorWorker:
 
     def finish_forward(self, connector_metadata: UCMConnectorMetadata) -> None:
         """Complete remaining synchronous loads before post_forward and drafting."""
-        if getattr(self, "_sync_loads_finished", False):
+        if not self.use_layerwise or getattr(self, "_sync_loads_finished", False):
             return
         self._drain_load_tasks()
         failed_loads = self._step_failed_loads()
         for request_metadata in connector_metadata.requests.values():
-            if request_metadata.load_async:
-                continue
             load_succeeded = request_metadata.request_id not in failed_loads
             for plan in request_metadata.load_plans:
                 if plan.prepared_job is not None:
@@ -523,7 +444,7 @@ class UCMConnectorWorker:
                 self._submit_dump(
                     dump_job, transfer_batches, is_layerwise=layer_id is not None
                 )
-            except StoreIOError:
+            except Exception:
                 self._failed_dump_jobs.add(dump_job.job_id)
                 logger.warning(
                     "UCM dump submission failed for request %s, job %d",
@@ -543,7 +464,7 @@ class UCMConnectorWorker:
         # Store waits for this event before reading the dump source.
         event_handle = self._acquire_transfer_event()
         try:
-            dump_task = self._store_worker.submit_put(
+            dump_task = self._store_worker.dump(
                 dump_job,
                 transfer_batches,
                 is_layerwise=is_layerwise,
@@ -562,7 +483,10 @@ class UCMConnectorWorker:
         attn_metadata: "AttentionMetadata",
         **kwargs: Any,
     ) -> None:
-        if not self.use_layerwise:
+        # Write path is independent of use_layerwise (which only governs loads):
+        # skip layerwise dumps for block-first layouts; otherwise submit hooked
+        # layers immediately and catch up unhooked layers in wait_for_save.
+        if getattr(self.layout, "block_first_layout", False):
             return
         layer_id = self._resolve_callback_layer_id(layer_name)
         if layer_id is not None:
@@ -570,24 +494,18 @@ class UCMConnectorWorker:
 
     def wait_for_save(self, connector_metadata: UCMConnectorMetadata) -> None:
         self.finish_forward(connector_metadata)
-        if self.use_layerwise:
-            try:
-                with self._shared_transfer_event():
+        try:
+            with self._shared_transfer_event():
+                if self._dump_submitted_layer_ids:
                     for layer_id in self.layout.layer_ids:
                         self._dump_layer(connector_metadata, layer_id)
-            finally:
-                self._drain_dump_tasks()
-        else:
-            try:
-                with self._shared_transfer_event():
+                else:
                     for request_metadata in connector_metadata.requests.values():
                         self._submit_request_dumps(request_metadata)
-            finally:
-                self._drain_dump_tasks()
+        finally:
+            self._drain_dump_tasks()
         failed_loads = self._step_failed_loads()
         for request_metadata in connector_metadata.requests.values():
-            if request_metadata.load_async:
-                continue
             load_succeeded = request_metadata.request_id not in failed_loads
             # Empty ranks acknowledge each prepared dump job after local IO drains.
             for plan in request_metadata.dump_plans:

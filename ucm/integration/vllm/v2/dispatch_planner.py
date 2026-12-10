@@ -191,7 +191,6 @@ def _build_attention_dispatch_plan(
     block_ids_by_group = tuple(
         _select_attention_block_ids(
             spec,
-            restore_policy,
             group,
             block_tables[group.group_id],
             start_chunk_index,
@@ -225,7 +224,6 @@ def _select_state_block_id(
 
 def _select_attention_block_ids(
     spec: UCMKVCacheSpec,
-    restore_policy: RestorePolicy,
     group: UCMKVCacheGroupSpec,
     vllm_block_table: Sequence[int],
     start_chunk_index: int,
@@ -234,24 +232,18 @@ def _select_attention_block_ids(
     """Select one FA/WA group's vLLM block IDs in block-major chunk order.
 
     Every window spans ``blocks_per_chunk`` vLLM blocks ending at the block
-    containing the window's last token: FA chunk ``k`` ends at
-    ``(k + 1) * chunk_size - 1``; a WA chunk anchors its window at the newest
-    restore boundary. Parse-time chunk/tail and divisibility checks keep the
-    resulting table indices valid.
+    containing the window's last token: chunk ``k`` ends at
+    ``(k + 1) * chunk_size - 1`` (for WA, ``start_chunk_index`` is already
+    ``end_chunk_index - 1``). Parse-time chunk/tail and divisibility checks
+    keep the resulting table indices valid.
     """
     chunk_size = spec.chunk_size
     blocks_per_chunk = spec.blocks_per_chunk[group.group_id]
-    if restore_policy is RestorePolicy.FA:
-        boundary_tokens = (
-            np.arange(start_chunk_index + 1, end_chunk_index + 1, dtype=np.uint64)
-            * chunk_size
-            - 1
-        )
-    else:
-        # WA: one UCM chunk at the plan's newest boundary.
-        boundary_tokens = np.asarray(
-            [end_chunk_index * chunk_size - 1], dtype=np.uint64
-        )
+    boundary_tokens = (
+        np.arange(start_chunk_index + 1, end_chunk_index + 1, dtype=np.uint64)
+        * chunk_size
+        - 1
+    )
     boundary_table_indices = boundary_tokens // group.block_token_span
     # Convert only the table range the windows touch -- a WA group's table
     # spans the whole request while its window holds only a few blocks.
