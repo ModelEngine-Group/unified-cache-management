@@ -126,7 +126,7 @@ The profiles enabling UCM already contain `UcmPipelineStore` and `Cache|Posix`. 
 | Configuration | What to check before deployment |
 | --- | --- |
 | `modelSpec.roles[].resources` | Bundled Qwen profiles request 1 accelerator, 1 `rdma/rdma_shared` resource, 64 CPU cores, and 256 GiB memory per engine Pod. Adjust `requests` and `limits` to node capacity. CUDA uses `nvidia.com/gpu`; Ascend uses `huawei.com/Ascend910`. Remove both RDMA resource entries when the single-node Posix example does not need RDMA. |
-| `modelSpec.unifiedcacheConfig.config.ucm_connectors` | The bundled host cache is 64 GiB. When adjusting `cache_buffer_capacity_gb`, also account for the Pod memory budget and worker count. |
+| `modelSpec.unifiedcacheConfig.config.ucm_connectors` | Host cache uses the device default per rank. When setting `cache_buffer_capacity_gb_per_rank`, account for the Pod memory budget and worker count. |
 | `modelSpec.shmSize` and `roles[].vllmArgs` | Adjust shared memory, parallelism, context length, and GPU memory utilization for the model and image. The Chart generates the model path, served name, HTTP port, and KV connector arguments; do not repeat them in `vllmArgs`. |
 | `servingEngineSpec.schedulerName` | For multi-node or PD deployments requiring Volcano gang scheduling, install Volcano and set this to `volcano`. An empty string uses the default scheduler. |
 | `nodeTopologyConfig` or `forceInterface` | Interface detection uses the node IP by default. Specify the network explicitly when management and data networks differ. Non-empty `nodeTopologyConfig` also restricts engine scheduling to the listed nodes. |

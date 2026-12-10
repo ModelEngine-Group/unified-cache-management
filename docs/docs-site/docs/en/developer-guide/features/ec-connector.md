@@ -65,7 +65,6 @@ ucm_ec_connector:
     posix_capacity_gb: 10240
     posix_io_engine: "psync"
     posix_data_trans_concurrency: 128
-    cache_buffer_capacity_gb: 32
   encoder_cache_config:
     chunk_bytes_kb: 512                                # Fixed chunk size in KiB (default 512, 4 KiB multiple recommended)
 ```
@@ -75,7 +74,7 @@ ucm_ec_connector:
 | `ucm_connector_name` | Yes | UCM store connector name, typically `UcmPipelineStore` |
 | `store_pipeline` | No | Commonly `Cache\|Posix`: shared-memory hot tier + disk cold tier |
 | `storage_backends` | No | Cold-tier directories; configure several by colon-separating them |
-| `cache_buffer_capacity_gb` | No | Hot-tier capacity; the default varies with the Cache implementation. Set it explicitly; shared-memory capacity is checked at startup |
+| `cache_buffer_capacity_gb_per_rank` | No | Hot-tier budget in GiB per EC worker. Defaults by device |
 | `chunk_bytes_kb` | No | Fixed byte size per chunk in KiB (positive integer, default `512`). A multiple of 4 KiB (4096 bytes) is recommended for Posix `O_DIRECT` alignment; too small inflates block counts and lookups, too large increases tail padding on disk |
 
 #### Optional settings: `cache_namespace` and `encoder_cache_hidden_dim`
@@ -207,7 +206,6 @@ ucm_ec_connector:
   ucm_connector_config:
     store_pipeline: Cache|Posix
     storage_backends: /mnt/ucm-ec-shared
-    cache_buffer_capacity_gb: 32
     posix_io_engine: psync
   encoder_cache_config:
     chunk_bytes_kb: 512
@@ -370,12 +368,12 @@ vllm serve /models/Qwen3.8-27B-w8a8 \
 
 Notes:
 
-- The KV side's `cache_buffer_capacity_gb` is validated against the model's KV pool; the hybrid 27B model measured requires ≥160 (a smaller value fails directly with `too small buffer`);
+- KV validates the computed store-domain capacity against the model's minimum. Adjust the per-rank budget with `cache_buffer_capacity_gb_per_rank`.
 - Keep the EC cold-tier directory separate from the KV one (e.g., `store/kv` and `store/ec`);
 - Success markers: `UCMHybridLinearAttentionConnector initialized` ×3 plus `Initialized UCMECConnector` (one for SCHEDULER, one for WORKER).
 
 ## Notes
 
-- `/dev/shm` capacity must be ≥ `cache_buffer_capacity_gb`; it is validated automatically at startup, and startup fails when insufficient;
+- Budget host memory for every Cache2 memfd allocation on the node.
 - Stop foreground services with Ctrl+C; use the normal stop procedure for container services to release device resources;
 - In this version a load failure is fail-closed (an engine-level error) with no automatic recomputation; in production, watch the availability of the Store backend. The design trade-offs are in [Section 7 of the design document](../design-docs/ucm-ec-connector.md).
