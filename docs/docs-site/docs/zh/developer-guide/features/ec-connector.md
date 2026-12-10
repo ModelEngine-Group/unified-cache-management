@@ -110,8 +110,9 @@ ucm_ec_connector:
 
 向服务发送两次相同图片请求（可用任意 OpenAI 兼容客户端，`/v1/chat/completions` 携带 `image_url`）。第一次请求完成后，先执行下文的缓存清理命令，再发送第二次请求，排除 KV 前缀缓存和本地 encoder cache 的收益。观察日志：
 
-- 第 1 次（miss 后保存）：请求收尾输出 `EC request cache hits: req=..., mm_items=1, hits_total=0`，同时出现 `EC dump item ...` 日志；
-- 第 2 次（EC 命中）：输出 `EC request cache hits: req=..., mm_items=1, hits_total=1`，`UCM_LOG_LEVEL=debug` 下可见 `EC load item ...` 逐项加载日志。
+- 第 1 次（miss 后保存）：请求收尾输出 `EC request summary: req=..., total_items=1, kv_prefix_hits=0, hbm_hits=0, ucm_hits=0, computed=1`，同时在 `UCM_LOG_LEVEL=debug` 下出现 `EC dump item ...` 日志；
+- 第 2 次（EC 命中）：输出 `EC request summary: req=..., total_items=1, kv_prefix_hits=0, hbm_hits=0, ucm_hits=1, computed=0`，`UCM_LOG_LEVEL=debug` 下可见 `EC load item ...` 逐项加载日志。
+- 若请求内全部媒体均已命中 KV 前缀缓存（`kv_prefix_hits=total_items` 且 `ucm_hits=0, computed=0`），汇总日志会自动走限频输出，避免多轮对话刷屏。
 
 外存目录文件数不再增长可作为辅助观察；确认 UCM 复用应以实际 `EC load item ...` 日志为准。
 
@@ -173,15 +174,15 @@ curl -fsS -X POST http://127.0.0.1:8000/reset_encoder_cache
 
 命中证据：
 
-- 第一轮请求收尾日志 `EC request cache hits: req=..., mm_items=N, hits_total=0`，`UCM_LOG_LEVEL=debug` 下有 `EC dump item ...`；
-- 第二轮应出现 `EC load item ...`，证明实际发生 UCM 加载；无重复 identifier 或本轮本地共享时，预期 `hits_total=N`（N 为请求内不同媒体 identifier 数）；
+- 第一轮请求收尾日志 `EC request summary: req=..., total_items=N, kv_prefix_hits=0, hbm_hits=0, ucm_hits=0, computed=N`，`UCM_LOG_LEVEL=debug` 下有 `EC dump item ...`；
+- 第二轮应出现 `EC load item ...`，证明实际发生 UCM 加载；无重复 identifier 或本轮本地共享时，预期 `ucm_hits=N`（N 为请求内不同媒体 identifier 数）；
 - 外存目录文件数在第二轮不再增长仅是辅助证据，不能单独证明 UCM 命中。
 
 ## EPD 分离式部署
 
-EPD 将媒体编码放在 E 节点，prefill 和 decode 放在 PD 节点。E 通过 UCM 保存 encoder 输出，原生 EPD Proxy 将图片请求改写为 metadata-only 输入并交给 PD。
+EPD 将媒体编码放在 E 节点，prefill 和 decode 放在 PD 节点。E 通过 UCM 保存 encoder 输出，并在 `request_finished()` 中把各 item 的实测宽度（`encoder_output_width`）随 `ec_transfer_params` 一起透传给原生 EPD Proxy，由 Proxy 改写为 metadata-only 输入并交给 PD。
 
-以下示例使用 vLLM Ascend v0.30.0、`Qwen3.8-27B-w8a8`，E=TP2、PD=TP2。三个服务分别在独立终端或容器中启动；示例地址对应同机部署，跨机时替换 Proxy 的 E/PD 地址。
+以下示例使用 `Qwen3.8-27B-w8a8`，E=TP2、PD=TP2（需使用包含 EC Connector 与 EPD 调度接口的 vLLM / vllm-ascend 版本）。三个服务分别在独立终端或容器中启动；示例地址对应同机部署，跨机时替换 Proxy 的 E/PD 地址。
 
 ### 1. 准备环境和共享存储
 
@@ -253,7 +254,7 @@ ASCEND_RT_VISIBLE_DEVICES=0,1 vllm serve /data/model/Qwen3.8-27B-w8a8 \
 
 ### 4. 启动 PD
 
-PD 使用 `ec_consumer`，开启 decode 图模式和 HBM 中的 KV prefix caching。命中本地 EC 时直接复用；其余媒体等待 Store 可见后加载。等待超时或查询失败时，携带实际媒体或 embeddings 的条目可回退本地计算；metadata-only 条目沿用可见性超时和查询异常处理。
+PD 使用 `ec_consumer`，开启 decode 图模式和 HBM 中的 KV prefix caching。命中本地 EC 时直接复用；其余媒体等待 Store 可见后加载。等待超时或查询失败时，携带实际媒体或 embeddings 的条目可回退本地计算；metadata-only 条目会通过 `take_unavailable_requests()` 以**请求级错误**优雅失败，不影响同实例的其他健康请求。
 
 ```bash
 export ENABLE_UCM_PATCH=1
@@ -320,12 +321,41 @@ python -m unittest discover -s test -p test_ucm_ec_config.py -v
 当前 Cache2 对 DRAM READY 命中跳过后端写入。共享文件被删除后，冷 PD 可能在可见性等待处超时；热 PD 可继续复用本地 EC。
 
 
+## 进阶：多模态视频剪枝（EVS / VidCom2）与异构模态
+
+EC Connector 底层采用固定字节块（`chunk_bytes_kb`）存储，不再将单个 Store 绑定到固定列宽 `D`，因此原生支持：
+
+- **多模态视频剪枝**（如 EVS、VidCom2，包括在最后一维拼接 M-RoPE 位置通道的变宽输出）；
+- **同实例多模态异构宽度**（例如同一请求内同时包含不同宽度的 `image`、`video`、`audio`）。
+
+使用要点：
+
+- **单机 `ec_both` 与 EPD 模式均零配置可用**：启动时 Producer 自动实测 `mm_encoder_output_widths`；EPD 模式下 E 节点自动通过 `ec_transfer_params` 将 `encoder_output_width` 透传给 PD，无需手配 `encoder_cache_hidden_dim`。
+- **缓存自动隔离**：开启剪枝时，`(video_pruning_method, video_pruning_rate)` 会自动进入 EC hash 命名空间，不同剪枝方法、不同剪枝比例以及未开启剪枝的部署互不串读。
+- **仅独立 `ec_consumer` 开启剪枝时**：需按上文 `encoder_cache_hidden_dim` 说明手动配置各模态输出宽度。
+
+## 进阶：指标与可观测性
+
+EC Connector 默认开启指标采集，内置 29 个 `ec_*` Prometheus 指标（涵盖 Scheduler 侧 KV/HBM/UCM 命中与 EPD 轮询/等待/回退/超时，以及 Worker 侧 load/save 条目数、chunk 数、字节量、耗时分布、在途保存数、去重跳过数和错误计数），通过 vLLM 的 `/metrics` 端点以 `ucm:ec_*` 暴露。
+
+可在 `ucm_ec_connector` 或 `encoder_cache_config` 下按需配置：
+
+```yaml
+ucm_ec_connector:
+  enable_metrics: true                     # 默认 true；设为 false 可关闭 EC 指标采集
+  # metrics_config_path: "/path/to/metrics_configs.yaml"  # 可选：自定义指标/分桶配置
+```
+
+- **与 UCM KV Connector 共存时**：Store 层底层指标由 KV Connector 统一注册与暴露，EC Connector 仅注册 `ec_*` 指标，避免重复注册冲突；单独启用 EC Connector 时，EC 会一并接管 Store 层指标。
+- **Grafana 可视化**：可直接导入仓库模板 `examples/metrics/grafana_connector.json`，展开页面最底部默认折叠的 **Encoder Cache Connector (EC)** 分组即可查看全部 29 项 EC 指标（命中率对比、四分类评估速率、读写带宽、块粒度、在途保存、耗时分布、EPD 与异常计数）；单独启用 EC 时还可配合 `examples/metrics/grafana_store.json` 查看底层 Store 指标。配置 Prometheus 抓取见[观测能力指南](../../user-guide/observability/metrics.md)。
+- **分层日志**：`INFO` 级别在每条请求结束时打印一条 `EC request summary` 四分类汇总；开启 `UCM_LOG_LEVEL=debug` 后可查看逐条 `EC load item` / `EC dump item` / `EC cached saves` / `EC local cache reuse` 细节。
+
 ## 进阶：与 KV Connector 同时启用
 
 UCM 支持同一实例同时启用 KV 连接器（如 HLA）与 EC 连接器，两者使用**独立的两份 YAML**，通过 `--kv-transfer-config` 与 `--ec-transfer-config` 分别指定。注意格式差异：KV 的顶层是 `ucm_connectors:` 列表，EC 的顶层是 `ucm_ec_connector:` 段。
 
 ```bash
-vllm serve /home/models/Qwen3.8-27B-w8a8 \
+vllm serve /models/Qwen3.8-27B-w8a8 \
   --served-model-name Qwen3.8-27B \
   --tensor-parallel-size 2 \
   --quantization ascend \
@@ -334,15 +364,15 @@ vllm serve /home/models/Qwen3.8-27B-w8a8 \
   --trust-remote-code --gpu-memory-utilization 0.9 \
   --no-disable-hybrid-kv-cache-manager \
   --enable-prefix-caching \
-  --kv-transfer-config '{"kv_connector":"UCMConnector","kv_connector_module_path":"ucm.integration.vllm.ucm_connector","kv_role":"kv_both","kv_connector_extra_config":{"UCM_CONFIG_FILE":"/home/yhq/dual-connector-test/ucm_kv_config.yaml"}}' \
-  --ec-transfer-config '{"ec_connector":"UCMECConnector","ec_connector_module_path":"ucm.integration.vllm.ucm_ec_connector","ec_role":"ec_both","ec_connector_extra_config":{"UCM_CONFIG_FILE":"/home/yhq/dual-connector-test/ucm_ec_config.yaml"}}'
+  --kv-transfer-config '{"kv_connector":"UCMConnector","kv_connector_module_path":"ucm.integration.vllm.ucm_connector","kv_role":"kv_both","kv_connector_extra_config":{"UCM_CONFIG_FILE":"/workspace/ucm_kv_config.yaml"}}' \
+  --ec-transfer-config '{"ec_connector":"UCMECConnector","ec_connector_module_path":"ucm.integration.vllm.ucm_ec_connector","ec_role":"ec_both","ec_connector_extra_config":{"UCM_CONFIG_FILE":"/workspace/ucm_ec_config.yaml"}}'
 ```
 
 注意事项：
 
 - KV 侧 `cache_buffer_capacity_gb` 按模型 KV 池校验，hybrid 27B 模型实测需 ≥160（设小直接报 `too small buffer`）；
 - EC 侧外存目录应与 KV 侧分开（如 `store/kv` 与 `store/ec`）；
-- 启动成功标志：`UCMHybridLinearAttentionConnector initialized` ×3 + `Initialized UCM EC connector`（SCHEDULER/WORKER 各一条）。
+- 启动成功标志：`UCMHybridLinearAttentionConnector initialized` ×3 + `Initialized UCMECConnector`（SCHEDULER/WORKER 各一条）。
 
 ## 注意事项
 

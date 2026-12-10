@@ -158,7 +158,7 @@ UCM provides these dashboards:
 | --- | --- |
 | `examples/metrics/grafana_vllm.json` | vLLM request latency, token throughput, scheduler state, and cache state |
 | `examples/metrics/grafana_store.json` | Store lookup, load, dump, bandwidth, and cache activity |
-| `examples/metrics/grafana_connector.json` | Connector Lookup/Load/Save request counts, block counts, durations, throughput, and errors |
+| `examples/metrics/grafana_connector.json` | Connector Lookup/Load/Save request counts, block counts, durations, throughput, and errors; also includes a collapsed `Encoder Cache Connector (EC)` row at the bottom for all 29 `ec_*` metrics |
 
 ## Inspect metrics from a terminal
 
