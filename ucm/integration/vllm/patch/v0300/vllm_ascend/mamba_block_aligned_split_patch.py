@@ -115,6 +115,7 @@ def patch_mamba_block_aligned_split(mod):
             and num_computed_tokens > 0
             and remaining_tokens <= 1
         ):
+            request._ucm_eagle_backoff_suppressed = False
             return num_new_tokens
 
         # Pure PD prefill producer or standalone instance: suppress the EAGLE
@@ -157,6 +158,7 @@ def patch_mamba_block_aligned_split(mod):
                         last_cache_position,
                         block_size,
                     )
+            request._ucm_eagle_backoff_suppressed = False
             return num_new_tokens
 
         # Also suppress the backoff when this step carries no external load.
@@ -171,6 +173,8 @@ def patch_mamba_block_aligned_split(mod):
             mod._skips_eagle_block_drop(kv_transfer_config)
             or num_external_computed_tokens == 0
         )
+        # MambaManager keys the tail with its own drop bit; align it per request.
+        request._ucm_eagle_backoff_suppressed = _suppress_eagle_backoff
         if not _suppress_eagle_backoff:
             return mod._original_mamba_block_aligned_split(
                 self,
