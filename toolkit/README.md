@@ -29,14 +29,17 @@ for usage and validation scope.
 `kv-cache-check` uses the versioned JSON exported by a serving Connector to
 scan completed Posix KV blocks. It runs with Toolkit and NumPy alone.
 
-To install from the repository root and inspect a backend:
+In an environment that already has NumPy, run this from the repository root:
 
 ```sh
-python -m pip install './toolkit[kv-cache-check]'
+pip install ./toolkit
 ucm-toolkit doctor kv-cache-check
 ucm-toolkit run kv-cache-check --help
 ucm-toolkit run kv-cache-check --metadata "$KV_META_JSON" --jobs 4 "$KV_BACKEND"
 ```
+
+In a clean environment, use `pip install './toolkit[kv-cache-check]'` to install
+NumPy along with Toolkit.
 
 Set `KV_BACKEND` to the backend directory and `KV_META_JSON` to the matching
 file in its `.ucm_kv_metadata/` directory. For Connector setup, single-block

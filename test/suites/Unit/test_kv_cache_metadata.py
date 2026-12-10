@@ -10,6 +10,7 @@ import os
 import struct
 import sys
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace as NS
 from typing import Optional
@@ -286,7 +287,7 @@ def test_size_errors_and_metadata_integrity(hma, tmp_path):
         checker.inspect_file(data, tmp_path / "key.tmp")
 
 
-def test_atomic_export_is_readable_by_toolkit(hma, tmp_path):
+def test_atomic_export_is_readable_by_toolkit(hma, tmp_path, monkeypatch):
     tensor = torch.ones((2, 8, 1, 1), dtype=torch.bfloat16)
     connector, config = connector_for(hma, {"model.layers.0.attn": tensor})
     roots = [tmp_path / "first", tmp_path / "second"]
@@ -307,15 +308,61 @@ def test_atomic_export_is_readable_by_toolkit(hma, tmp_path):
     assert metadata.write_fawa_metadata(connector, "FA", config) == [path, other]
     assert list(path.parent.iterdir()) == [path]
 
+    replace = os.replace
 
-@pytest.mark.parametrize("enabled", [False, True])
-def test_store_startup_exports_only_when_enabled(hma, tmp_path, monkeypatch, enabled):
+    def fail_first_backend(src, target):
+        if target == path:
+            raise PermissionError("first backend is not writable")
+        replace(src, target)
+
+    monkeypatch.setattr(metadata.os, "replace", fail_first_backend)
+    connector.engine_id = "restarted"
+    assert metadata.write_fawa_metadata(connector, "FA", config) == [other]
+    assert json.loads(path.read_text())["runtime"]["engine_id"] == "engine"
+    assert json.loads(other.read_text())["runtime"]["engine_id"] == "restarted"
+    assert list(path.parent.iterdir()) == [path]
+
+
+def test_dp_workers_can_export_to_a_shared_backend(hma, tmp_path):
+    tensor = torch.ones((2, 8, 1, 1), dtype=torch.bfloat16)
+    first, config = connector_for(hma, {"model.layers.0.attn": tensor})
+    second, _ = connector_for(hma, {"model.layers.0.attn": tensor})
+    second._vllm_config.parallel_config.data_parallel_rank = 1
+    config["storage_backends"] = [str(tmp_path)]
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        (first_path,), (second_path,) = pool.map(
+            lambda worker: metadata.write_fawa_metadata(worker, "FA", config),
+            (first, second),
+        )
+
+    assert first_path != second_path
+    assert json.loads(first_path.read_text())["runtime"]["dp_rank"] == 0
+    assert json.loads(second_path.read_text())["runtime"]["dp_rank"] == 1
+    assert set(first_path.parent.iterdir()) == {first_path, second_path}
+
+
+@pytest.mark.parametrize(
+    "role,pipeline,build_error,expected_exports",
+    [
+        ("worker", "Cache|Posix", False, 1),
+        ("worker", "Posix", False, 1),
+        ("scheduler", "Cache|Posix", False, 0),
+        ("worker", "Cache|Empty", False, 0),
+        ("worker", "Cache|Posix", True, 0),
+    ],
+)
+def test_store_startup_exports_metadata_by_default(
+    hma, tmp_path, monkeypatch, role, pipeline, build_error, expected_exports
+):
     tensor = torch.ones((2, 8, 1, 1), dtype=torch.bfloat16)
     connector, config = connector_for(hma, {"model.layers.0.attn": tensor})
     backend = tmp_path / "fawa_fa"
     backend.mkdir()
     config["storage_backends"] = [str(backend)]
-    connector._role = "worker"
+    config["store_pipeline"] = pipeline
+    connector._role = role
+    connector._gc_owner = False
     connector._base_store_config = lambda _: ("UcmPipelineStore", None, dict(config))
     connector._get_world_size = lambda: 1
     connector._configure_numa_placement = lambda _: None
@@ -333,15 +380,24 @@ def test_store_startup_exports_only_when_enabled(hma, tmp_path, monkeypatch, ena
         _get_store_gc_block_size=lambda _, _sizes, _shard, block: block,
     )
     monkeypatch.setitem(sys.modules, "ucm.integration.vllm.kv_cache_metadata", metadata)
-    monkeypatch.delenv("UCM_KV_CACHE_METADATA", raising=False)
-    if enabled:
-        monkeypatch.setenv("UCM_KV_CACHE_METADATA", "1")
+    if build_error:
+        monkeypatch.setattr(
+            metadata,
+            "build_fawa_metadata",
+            Mock(side_effect=RuntimeError("layout error")),
+        )
     assert (
         hma._create_store(connector, "FA", "fa", config["tensor_size_list"]) is created
     )
     files = list((backend / ".ucm_kv_metadata").glob("*.json"))
-    assert len(files) == int(enabled)
-    if enabled:
+    assert len(files) == expected_exports
+    if build_error:
+        hma.logger.warning.assert_called_once_with(
+            "Failed to export FAWA %s KV cache metadata: %s",
+            "FA",
+            metadata.build_fawa_metadata.side_effect,
+        )
+    if expected_exports:
         assert (
             json.loads(files[0].read_text())["segments"][0]["regions"][0]["dtype"]
             == "torch.bfloat16"

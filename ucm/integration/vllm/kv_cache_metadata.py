@@ -313,6 +313,7 @@ def _metadata_identity(connector, label):
     pp_size, pp_rank = _pp_info(config)
     meta += (
         f":label={label}"
+        f":dpr={parallel.data_parallel_rank}"
         f":pp={pp_size}"
         f":ppr={pp_rank}"
         f":cache={getattr(getattr(config, 'cache_config', None), 'cache_dtype', None)}"
