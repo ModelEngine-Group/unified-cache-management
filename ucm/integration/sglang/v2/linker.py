@@ -30,7 +30,7 @@ from ucm.integration.sglang.patch.offload_commit import install_put_commit_hook
 from ucm.logger import init_logger
 
 from .device_layout import DeviceLayout, fingerprint
-from .runtime import IoContext, Runtime
+from .store import IoContext, create_store, pack_dump_payloads, pack_load_arrays
 
 logger = init_logger(__name__)
 
@@ -143,7 +143,7 @@ class UcmDirectLinker(UnifiedCacheLinker):
             worker_number = dist.get_world_size(tp_group)
         self._cache_group = tp_group if worker_number > 1 else None
         self._owns_scheduler = worker_index == 0
-        self._coordinated_puts = self.layout.has_shared_shards
+        self._coordinated_puts = self._cache_group is not None or self.layout.has_shared_shards
         self._dump_rank = worker_index
         self._dump_size = worker_number if pool_group.rank_replicated else 1
         extra_config = extra_config or {}
@@ -166,7 +166,7 @@ class UcmDirectLinker(UnifiedCacheLinker):
         )[:32]
         if self._coordinated_puts:
             install_put_commit_hook(type(self))
-        self.runtime = Runtime(
+        self.scheduler, self.worker = create_store(
             extra_config,
             unique_id=unique_id,
             block_size=max(self.layout.section_sizes.values()),
@@ -185,7 +185,9 @@ class UcmDirectLinker(UnifiedCacheLinker):
             )
         self._pending_loads = {}
         self._load_batches = {}
+        self._group_load_windows = {}
         self._offload_results = deque()
+        self._pending_group_dumps = deque()
         self._uncommitted_offloads = deque()
         self._jobs = {}
         self._poll_queued = False
@@ -289,7 +291,7 @@ class UcmDirectLinker(UnifiedCacheLinker):
             query_start = perf_counter()
             store_calls += 1
             try:
-                return method(keys)
+                return self.scheduler.call(method, keys)
             finally:
                 store_ms += (perf_counter() - query_start) * 1e3
 
@@ -300,13 +302,17 @@ class UcmDirectLinker(UnifiedCacheLinker):
         _, fa_transfers = expanded[0]
         page_keys = fa_transfers[0].keys
         candidates = list(range(1, len(page_keys) + 1))
+        if not candidates or not self._owns_scheduler:
+            # SGLang intersects the boundary sets across attention ranks.
+            # Peers contribute every boundary so the owner's result survives.
+            return candidates
         with self._scheduler_lock:
             for section, section_transfers in expanded:
                 block_ids = section.block_ids(page_keys[: candidates[-1]])
                 keys = b"".join(block_ids)
                 transfer = section_transfers[0]
                 if transfer.hit_policy != "trailing_pages":
-                    index, _prefetchable = query(self.runtime.lookup_on_prefix, keys)
+                    index, _prefetchable = query("lookup_on_prefix", keys)
                     candidates = [end for end in candidates if end <= index + 1]
                 elif len(transfer.keys) == 1:
                     # State snapshots may have sparse boundaries. Enumerate all
@@ -316,7 +322,7 @@ class UcmDirectLinker(UnifiedCacheLinker):
                     remaining = len(block_ids)
                     while remaining:
                         index, _prefetchable = query(
-                            self.runtime.lookup_on_reverse,
+                            "lookup_on_reverse",
                             b"".join(block_ids[:remaining]),
                         )
                         if index < 0:
@@ -327,7 +333,7 @@ class UcmDirectLinker(UnifiedCacheLinker):
                 else:
                     # A multi-page tail requires every page in its window;
                     # a rightmost-hit index alone cannot establish that.
-                    hits, _prefetchable = query(self.runtime.lookup, keys)
+                    hits, _prefetchable = query("lookup", keys)
                     prefix = [0]
                     for hit in hits:
                         prefix.append(prefix[-1] + int(not hit))
@@ -367,27 +373,109 @@ class UcmDirectLinker(UnifiedCacheLinker):
             return False
         if rid in self._pending_loads:
             raise RuntimeError(f"UCM load for {rid} is already queued")
-        self._pending_loads[rid] = expanded
+        prepared = []
+        try:
+            with ExitStack() as rollback:
+                for section, transfers in expanded:
+                    keys = b"".join(section.block_ids(transfers[0].keys))
+                    if self._cache_group is None:
+                        with self._scheduler_lock:
+                            self.scheduler.call("prepare_load", keys)
+                        rollback.callback(self._complete_get, keys, False)
+                    prepared.append((section, transfers, keys))
+                self._pending_loads[rid] = prepared
+                rollback.pop_all()
+        except Exception:
+            logger.exception("UCM V2 load preparation failed for %s", rid)
+            return False
         return True
 
     def cancel_queued_load(self, rid):
-        return self._pending_loads.pop(rid, None) is not None
+        prepared = self._pending_loads.pop(rid, None)
+        if prepared is None:
+            return False
+        if self._cache_group is None:
+            with ExitStack() as windows:
+                for _, _, keys in prepared:
+                    windows.callback(self._complete_get, keys, False)
+        return True
 
     @_log_duration("start_layer_wise_loading")
     def start_layer_wise_loading(self):
+        if self._cache_group is not None:
+            return self._start_group_load()
         if not self._pending_loads:
             return -1
         events = self._record_transfer_events()
         index = self.layer_done_counter.update_producer()
-        pending, self._pending_loads = self._pending_loads, {}
-        self._load_batches[index] = self._load_executor.submit(
-            self._load_worker, index, pending, events, perf_counter()
-        )
+        pending = self._pending_loads
+        try:
+            self._load_batches[index] = self._load_executor.submit(
+                self._load_worker, index, pending, events, perf_counter()
+            )
+        except Exception as error:
+            self.layer_done_counter.fail(index, error)
+            with ExitStack() as rollback:
+                for rid in tuple(pending):
+                    rollback.callback(self.cancel_queued_load, rid)
+            raise
+        self._pending_loads = {}
+        return index
+
+    def _start_group_load(self):
+        pending = self._pending_loads
+        keys = b"".join(keys for sections in pending.values() for _, _, keys in sections)
+        plans = [None] * dist.get_world_size(self._cache_group)
+        dist.all_gather_object(plans, (bool(pending), keys), group=self._cache_group)
+        if not any(active for active, _ in plans):
+            return -1
+
+        windows = b""
+        error_message = None
+        if self._owns_scheduler:
+            unique = dict.fromkeys(
+                keys[offset : offset + 16]
+                for _, keys in plans
+                for offset in range(0, len(keys), 16)
+            )
+            try:
+                keys = b"".join(unique)
+                if keys:
+                    with self._scheduler_lock:
+                        self.scheduler.call("prepare_load", keys)
+                    windows = keys
+            except Exception as error:
+                error_message = str(error)
+        error_message = self._broadcast_group_result(error_message)
+
+        index = self.layer_done_counter.update_producer()
+        self._group_load_windows[index] = windows
+        self._pending_loads = {}
+        try:
+            if error_message is not None:
+                raise RuntimeError(error_message)
+            if pending:
+                events = self._record_transfer_events()
+                batch = self._load_executor.submit(
+                    self._load_worker, index, pending, events, perf_counter()
+                )
+            else:
+                for layer in range(self.layout.num_layers):
+                    self.layer_done_counter.complete(index, layer)
+                batch = Future()
+                batch.set_result(True)
+            self._load_batches[index] = batch
+        except Exception as error:
+            logger.exception("UCM V2 could not start group load")
+            self.layer_done_counter.fail(index, error)
+            future = Future()
+            future.set_result(False)
+            self._load_batches[index] = future
         return index
 
     def _complete_get(self, keys, success):
         with self._scheduler_lock:
-            self.runtime.complete_get(keys, success)
+            self.scheduler.call("finish_load", keys, success)
 
     def _record_transfer_events(self):
         record_ready = getattr(self, "record_transfer_ready", None)
@@ -426,21 +514,21 @@ class UcmDirectLinker(UnifiedCacheLinker):
         success = False
         try:
             with ExitStack() as windows:
+                if self._cache_group is None:
+                    for sections in pending.values():
+                        for _, _, keys in sections:
+                            windows.callback(lambda keys=keys: self._complete_get(keys, success))
                 indices_ready, *forward_events = events
                 event_start = perf_counter()
                 indices_ready.synchronize()
                 event_ms = (perf_counter() - event_start) * 1e3
                 prepare_start = perf_counter()
                 context = IoContext()
-                prepared = []
-                for sections in pending.values():
-                    for section, transfers in sections:
-                        pages = section.prepare(transfers)
-                        block_ids = section.block_ids(pages.keys)
-                        with self._scheduler_lock:
-                            keys = self.runtime.prepare_get(b"".join(block_ids))
-                        windows.callback(lambda keys=keys: self._complete_get(keys, success))
-                        prepared.append((pages, keys))
+                prepared = [
+                    (section.prepare(transfers), keys)
+                    for sections in pending.values()
+                    for section, transfers, keys in sections
+                ]
 
                 prepare_ms = (perf_counter() - prepare_start) * 1e3
                 forward_start = perf_counter()
@@ -551,6 +639,15 @@ class UcmDirectLinker(UnifiedCacheLinker):
                 for job in jobs:
                     job.result()
 
+    def _submit_load(self, job_id, arrays, keys, context):
+        start = perf_counter()
+        blobs = pack_load_arrays(arrays)
+        packed = perf_counter()
+        self.worker.load(
+            job_id, keys, *blobs, prerequisite_handle=context.prerequisite_handle
+        )
+        return (packed - start) * 1e3, (perf_counter() - packed) * 1e3
+
     def _submit_load_layer(self, submissions, context, jobs, metrics, queued_at):
         metrics["io_queue_ms"] += (perf_counter() - queued_at) * 1e3
         for payloads, token in submissions:
@@ -559,7 +656,7 @@ class UcmDirectLinker(UnifiedCacheLinker):
             result.submitted_at = perf_counter()
             try:
                 native_timings = self._submit_job(
-                    self.runtime.submit_get_arrays, result, payloads, token, context
+                    self._submit_load, result, payloads, token, context
                 )
             finally:
                 metrics["submit_ms"] += (perf_counter() - result.submitted_at) * 1e3
@@ -586,7 +683,21 @@ class UcmDirectLinker(UnifiedCacheLinker):
         if counter_index < 0:
             return True
         landed = self._load_batches.pop(counter_index).result()
-        return self.layer_done_counter.finish(counter_index) and landed
+        landed = self.layer_done_counter.finish(counter_index) and landed
+        if self._cache_group is None:
+            return landed
+
+        keys = self._group_load_windows.pop(counter_index)
+        verdicts = [None] * dist.get_world_size(self._cache_group)
+        dist.all_gather_object(verdicts, landed, group=self._cache_group)
+        success = all(verdicts)
+        if keys:
+            try:
+                self._complete_get(keys, success)
+            except Exception:
+                logger.exception("UCM V2 group load completion failed")
+                success = False
+        return success
 
     def prefetch(self, transfers):
         """Optional linker device-prefetch path: Get all layers into private GPU
@@ -598,25 +709,8 @@ class UcmDirectLinker(UnifiedCacheLinker):
     @_log_duration("offload")
     def offload(self, transfers, session_id=None):
         self._check_open()
-        expanded = self.layout.expand(transfers, allow_partial=True)
-        if not expanded:
-            return False
-        # The wrapper pairs coordinated verdicts in offload order across ranks.
-        # Use the same order to join metadata windows, including empty local slices.
+        # Keep batch numbering in wrapper offload order, including empty local slices.
         batch_id = next(self._dump_batch_ids) if self._coordinated_puts else None
-        tail_owner = self._tail_owner(expanded)
-        expanded = [
-            (section, selected)
-            for section, transfers in expanded
-            if (selected := self._partition_offload(section, transfers, tail_owner))
-        ]
-        if not expanded:
-            # Every rank acknowledges the node, even when its page slice is empty.
-            result = _OffloadResult(batch_id)
-            result.set_result(True)
-            self._offload_results.append(result)
-            return True
-        events = self._record_transfer_events()
         result = _OffloadResult(batch_id)
         start = perf_counter()
         result.timings = {}
@@ -643,9 +737,48 @@ class UcmDirectLinker(UnifiedCacheLinker):
                 )
 
         result.add_done_callback(log_completion)
-        self._dump_executor.submit(
-            self._submit_offloads, expanded, events, result, perf_counter()
-        )
+        prepared = []
+        eligible = False
+        plan_failed = False
+        try:
+            expanded = self.layout.expand(transfers, allow_partial=True)
+            eligible = bool(expanded)
+            tail_owner = self._tail_owner(expanded)
+            sections = [
+                (section, selected)
+                for section, transfers in expanded
+                if (selected := self._partition_offload(section, transfers, tail_owner))
+            ]
+            prepared = self._plan_dumps(sections, batch_id)
+        except Exception:
+            logger.exception("UCM V2 dump planning failed")
+            plan_failed = True
+
+        if not eligible and not plan_failed and not self._uses_group_dump:
+            return False
+        # A rank that cannot resolve the logical transfer still reports its
+        # failure at the shared poll point so peer windows never open alone.
+        plan_failed |= not eligible
+        events = ()
+        if prepared:
+            try:
+                events = self._record_transfer_events()
+            except Exception:
+                logger.exception("UCM V2 could not record dump dependencies")
+                plan_failed = True
+        if self._uses_group_dump:
+            self._pending_group_dumps.append((prepared, events, result, plan_failed))
+        elif plan_failed:
+            result.set_result(False)
+        else:
+            try:
+                self._prepare_dumps(prepared, batch_id)
+            except Exception:
+                logger.exception("UCM V2 dump preparation failed")
+                result.set_result(False)
+            else:
+                result.timings["prepare_ms"] = (perf_counter() - start) * 1e3
+                self._queue_prepared_dump(prepared, events, result)
         self._offload_results.append(result)
         return True
 
@@ -709,7 +842,108 @@ class UcmDirectLinker(UnifiedCacheLinker):
             )
         return tuple(selected)
 
-    def _submit_offloads(self, sections, events, result, queued_at=None):
+    @property
+    def _uses_group_dump(self):
+        return self._coordinated_puts and self._cache_group is not None
+
+    def _broadcast_group_result(self, value):
+        message = [value]
+        dist.broadcast_object_list(
+            message,
+            src=dist.get_global_rank(self._cache_group, 0),
+            group=self._cache_group,
+        )
+        return message[0]
+
+    def _prepare_group_dumps(self):
+        # The wrapper polls completion on every rank before reducing the count.
+        # Keep the exchange here even when this rank has no newly queued dumps.
+        start = perf_counter()
+        local_plans = [
+            (result.batch_id, b"".join(token[0] for _, _, _, token in prepared), failed)
+            for prepared, _, result, failed in self._pending_group_dumps
+        ]
+        plans = [None] * dist.get_world_size(self._cache_group)
+        dist.all_gather_object(plans, local_plans, group=self._cache_group)
+
+        count = min(map(len, plans))
+        if not count:
+            return
+        verdicts = None
+        if self._owns_scheduler:
+            verdicts = []
+            for index, (_, _, result, _) in enumerate(self._pending_group_dumps):
+                if index == count:
+                    break
+                matching = [rank_plans[index] for rank_plans in plans]
+                error = None
+                try:
+                    if any(
+                        batch_id != result.batch_id or failed
+                        for batch_id, _, failed in matching
+                    ):
+                        raise RuntimeError("Cache group could not plan the same dump batch")
+                    keys = b"".join(keys for _, keys, _ in matching)
+                    if keys:
+                        with self._scheduler_lock:
+                            self.scheduler.call("prepare_dump", keys, result.batch_id)
+                        result.reservations.append((keys, result.batch_id))
+                except Exception as exc:
+                    error = str(exc)
+                verdicts.append(error)
+        for error in self._broadcast_group_result(verdicts):
+            prepared, events, result, _ = self._pending_group_dumps.popleft()
+            if error is not None:
+                logger.error("UCM V2 group dump preparation failed: %s", error)
+                result.set_result(False)
+            else:
+                result.timings["prepare_ms"] = (perf_counter() - start) * 1e3
+                self._queue_prepared_dump(prepared, events, result)
+
+    def _queue_prepared_dump(self, prepared, events, result):
+        if not prepared:
+            result.set_result(True)
+            return
+        try:
+            self._dump_executor.submit(
+                self._submit_offloads, prepared, events, result, perf_counter()
+            )
+        except Exception:
+            logger.exception("UCM V2 could not queue the prepared dump")
+            self._abort_prepared_dumps(prepared, result)
+
+    def _plan_dumps(self, sections, batch_id):
+        prepared = []
+        seen = set()
+        for section, transfers in sections:
+            block_ids = []
+            rows = []
+            for row, key in enumerate(section.block_ids(transfers[0].keys)):
+                if key not in seen:
+                    seen.add(key)
+                    block_ids.append(key)
+                    rows.append(row)
+            if block_ids:
+                token = b"".join(block_ids), batch_id
+                prepared.append((section, transfers, rows, token))
+        return prepared
+
+    def _prepare_dumps(self, prepared, batch_id):
+        keys = b"".join(token[0] for _, _, _, token in prepared)
+        if keys:
+            with self._scheduler_lock:
+                self.scheduler.call("prepare_dump", keys, batch_id)
+
+    def _abort_prepared_dumps(self, prepared, result):
+        if not self._uses_group_dump:
+            for _, _, _, token in prepared:
+                if self._coordinated_puts:
+                    result.reservations.append(token)
+                else:
+                    self._complete_put(token, False)
+        result.set_result(False)
+
+    def _submit_offloads(self, prepared, events, result, queued_at=None):
         start = perf_counter()
         timings = getattr(result, "timings", {})
         timings["queue_ms"] = (start - queued_at) * 1e3 if queued_at is not None else 0.0
@@ -717,31 +951,21 @@ class UcmDirectLinker(UnifiedCacheLinker):
             indices_ready, *forward_events = events
             indices_ready.synchronize()
             timings["event_ms"] = (perf_counter() - start) * 1e3
-            prepare_start = perf_counter()
             jobs = []
-            seen = set()
-            for section, transfers in sections:
+            for section, transfers, rows, token in prepared:
                 pages = section.prepare(transfers)
-                keys = section.block_ids(pages.keys)
-                block_ids, payloads = [], []
-                # A packed job needs a uniform fragment count. Keep sections
-                # separate, with at most one write per block in this batch.
-                for key, payload in zip(keys, pages.payloads(), strict=True):
-                    if key not in seen:
-                        seen.add(key)
-                        block_ids.append(key)
-                        payloads.append(payload)
-                if block_ids:
-                    jobs.append((pages, b"".join(block_ids), payloads))
+                payloads = pages.payloads()
+                if len(payloads) != len(pages.keys):
+                    raise ValueError("Dump payload count does not match object keys")
+                jobs.append((pages, token, [payloads[row] for row in rows]))
             context = IoContext()
-            timings["prepare_ms"] = (perf_counter() - prepare_start) * 1e3
             forward_start = perf_counter()
             self._apply_forward_dependency(context, forward_events)
             timings["forward_ms"] = (perf_counter() - forward_start) * 1e3
             timings["submit_start"] = perf_counter()
         except Exception:
-            logger.exception("UCM V2 offload preparation failed")
-            result.set_result(False)
+            logger.exception("UCM V2 offload payload preparation failed")
+            self._abort_prepared_dumps(prepared, result)
             return
 
         remaining = len(jobs)
@@ -759,21 +983,15 @@ class UcmDirectLinker(UnifiedCacheLinker):
                 if remaining == 0:
                     result.set_result(success)
 
-        for pages, keys, payloads in jobs:
+        for pages, token, payloads in jobs:
             write = Future()
             write.add_done_callback(finish_node)
             self._submit_offload(
-                keys, payloads, context, (pages, events), write, result
+                token, payloads, context, (pages, events), write, result
             )
 
-    def _submit_offload(self, keys, payloads, context, resources, result, batch):
-        try:
-            with self._scheduler_lock:
-                token = self.runtime.prepare_put(keys, batch.batch_id)
-        except Exception:
-            logger.exception("UCM V2 dump preparation failed")
-            result.set_result(False)
-            return
+    def _submit_offload(self, token, payloads, context, resources, result, batch):
+        keys, _ = token
 
         completion = Future()
         completion.add_done_callback(
@@ -785,12 +1003,12 @@ class UcmDirectLinker(UnifiedCacheLinker):
             # Keep the pages and events in the in-flight record.
             self._io_executor.submit(
                 self._submit_job,
-                self.runtime.submit_put,
+                self.worker.dump,
                 completion,
-                payloads,
-                token,
-                context,
+                keys,
+                *pack_dump_payloads(payloads),
                 resources=resources,
+                prerequisite_handle=context.prerequisite_handle,
             ).result()
         except Exception:
             logger.exception("UCM V2 dump submission failed")
@@ -799,7 +1017,8 @@ class UcmDirectLinker(UnifiedCacheLinker):
     def _finish_offload(self, token, result, success, batch):
         if self._coordinated_puts:
             # On failure, peers still need the window until the group verdict.
-            batch.reservations.append(token)
+            if not self._uses_group_dump:
+                batch.reservations.append(token)
             result.set_result(success)
             return
         result.set_result(self._complete_put(token, success))
@@ -807,7 +1026,8 @@ class UcmDirectLinker(UnifiedCacheLinker):
     def _complete_put(self, token, success):
         try:
             with self._scheduler_lock:
-                self.runtime.complete_put(token, success)
+                keys, batch_id = token
+                self.scheduler.call("finish_dump", keys, success, batch_id)
         except Exception:
             logger.exception("UCM V2 dump completion failed")
             return False
@@ -843,24 +1063,23 @@ class UcmDirectLinker(UnifiedCacheLinker):
                 "UCM V2 Store offload receipt failed"
             ) from self._store_offload_error
         with self._scheduler_lock:
-            plans = self.runtime.prepare_offload()
-        if not plans:
+            plan = self.scheduler.call("prepare_offload")
+        if not plan:
             return None
-        for plan in plans:
-            completion = Future()
-            receipt = Future()
-            self._store_offloads.add(receipt)
-            completion.add_done_callback(
-                lambda done, plan=plan, receipt=receipt: self._control_executor.submit(
-                    self._finish_store_offload, plan, done.result(), receipt
-                )
+        completion = Future()
+        receipt = Future()
+        self._store_offloads.add(receipt)
+        completion.add_done_callback(
+            lambda done, plan=plan, receipt=receipt: self._control_executor.submit(
+                self._finish_store_offload, plan, done.result(), receipt
             )
-            self._io_executor.submit(self._submit_store_offload, plan, completion)
+        )
+        self._io_executor.submit(self._submit_store_offload, plan, completion)
         return tuple(self._store_offloads)
 
     def _submit_store_offload(self, plan, completion):
         try:
-            self._submit_job(self.runtime.submit_offload, completion, plan)
+            self._submit_job(self.worker.offload, completion, plan)
         except Exception:
             logger.exception("UCM V2 Store offload submission failed")
             completion.set_result(False)
@@ -870,7 +1089,7 @@ class UcmDirectLinker(UnifiedCacheLinker):
             logger.error("UCM V2 Store offload failed")
         try:
             with self._scheduler_lock:
-                self.runtime.complete_offload(plan, success)
+                self.scheduler.call("finish_offload", plan, success)
         except Exception as error:
             # Do not destroy the Store as if its outstanding pins were released.
             self._store_offload_error = error
@@ -894,9 +1113,9 @@ class UcmDirectLinker(UnifiedCacheLinker):
             if not all(results):
                 return
 
-    def _submit_job(self, submit, completion, *args, resources=None):
+    def _submit_job(self, submit, completion, *args, resources=None, **kwargs):
         job_id = next(self._job_ids)
-        submission_result = submit(job_id, *args)
+        submission_result = submit(job_id, *args, **kwargs)
         self._jobs[job_id] = (completion, resources)
         self._schedule_poll()
         return submission_result
@@ -911,7 +1130,7 @@ class UcmDirectLinker(UnifiedCacheLinker):
         if not self._jobs:
             return
         try:
-            results = self.runtime.get_finished()
+            results = self.worker.get_finished()
             for job_id, success in results:
                 completion, resources = self._jobs.pop(job_id)
                 self._measure_load_completion(completion)
@@ -922,7 +1141,7 @@ class UcmDirectLinker(UnifiedCacheLinker):
             logger.exception("UCM V2 completion polling failed; draining accepted jobs")
             for job_id in tuple(self._jobs):
                 try:
-                    self.runtime.wait(job_id)
+                    self.worker.wait(job_id)
                     success = True
                 except Exception:
                     success = False
@@ -945,6 +1164,8 @@ class UcmDirectLinker(UnifiedCacheLinker):
         ) * 1e3
 
     def num_completed_offloads(self):
+        if self._uses_group_dump:
+            self._prepare_group_dumps()
         self._request_store_offload()
         completed = 0
         for result in self._offload_results:
@@ -972,24 +1193,29 @@ class UcmDirectLinker(UnifiedCacheLinker):
         return results
 
     def commit_group_puts(self, successes):
+        if not self._uses_group_dump or not successes:
+            return self.commit_completed_puts(successes)
+        # The wrapper supplies the verdict after every participating worker
+        # completes. Only the owner holds the group's write reservation.
         committed = self.commit_completed_puts(successes)
-        if self._cache_group is not None and committed:
-            # The last worker's receipt publishes the shared block. Do not
-            # acknowledge it to the radix tree until every receipt has arrived.
-            verdicts = [None] * dist.get_world_size(self._cache_group)
-            dist.all_gather_object(verdicts, committed, group=self._cache_group)
-            committed = [all(verdict) for verdict in zip(*verdicts, strict=True)]
-            self._request_store_offload()
-        return committed
+        return self._broadcast_group_result(committed if self._owns_scheduler else None)
 
     def reset(self):
         for index in tuple(self._load_batches):
             self.finish_layer_wise_loading(index)
+        while self._pending_group_dumps:
+            _, _, result, _ = self._pending_group_dumps.popleft()
+            result.set_result(False)
         while self._offload_results:
             self.pop_completed_offload()
-        # Reset has no group verdict. Abort unpublished reservations.
+        # Drain every worker before the owner releases group write windows.
+        if self._uses_group_dump:
+            dist.barrier(group=self._cache_group)
         self.commit_completed_puts([False] * len(self._uncommitted_offloads))
-        self._pending_loads.clear()
+        if self._uses_group_dump:
+            dist.barrier(group=self._cache_group)
+        for rid in tuple(self._pending_loads):
+            self.cancel_queued_load(rid)
         self.layer_done_counter.reset()
         self._flush_store_offloads()
 
@@ -1007,5 +1233,6 @@ class UcmDirectLinker(UnifiedCacheLinker):
         self._dump_executor.shutdown()
         self._io_executor.shutdown()
         self._control_executor.shutdown()
-        self.runtime.close()
+        self.scheduler = None
+        self.worker = None
         self._closed = True

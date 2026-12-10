@@ -23,7 +23,7 @@ import torch.distributed as dist
 
 from ucm.logger import init_logger
 
-from .runtime import BlockPayload
+from .store import BlockPayload
 
 logger = init_logger(__name__)
 
