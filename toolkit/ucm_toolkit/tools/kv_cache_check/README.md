@@ -22,11 +22,11 @@ pip install './toolkit[kv-cache-check]'
 
 ## 2. 获取服务端的 metadata
 
-照常启动包含此功能的 Connector。每个 worker 在 `Cache|Posix` 或 `Posix` Store 初始化成功后，自动在每个实际 backend 发布一次带版本号的布局 JSON。文件位于 `<backend>/.ucm_kv_metadata/kv-cache-<label>-<digest>.json`，服务日志会输出实际路径。
+照常启动包含此功能的 Connector。`Cache|Posix` 或 `Posix` Store 初始化成功后，由 DP rank 0 内每个 PP stage 的代表 worker（TP rank 0、PCP rank 0）自动在每个实际 backend 发布带版本号的布局 JSON。文件位于 `<backend>/.ucm_kv_metadata/kv-cache-<label>-<digest>.json`，服务日志会输出实际路径。
 
-多个 worker 可以同时导出。摘要包含 worker rank、DP rank、PP stage 和 Store label 等信息。每次先写同目录下独立的临时文件，再原子替换正式文件。同一 worker 身份重启后沿用文件名。导出出错时记录 warning，服务继续启动。某个 backend 写失败时仍会尝试其他 backend。这个目录在 Posix 数据 GC 的扫描范围之外。
+无 PP 时每个 Store 在每个 backend 写一份。PP 有几个 stage，各 stage 就分别为自己的 Store 导出一份。FA 和 WA 各自导出。每次先写同目录下独立的临时文件，再原子替换正式文件。同一 worker 身份重启后沿用文件名。导出出错时记录 warning，服务继续启动。某个 backend 写失败时仍会尝试其他 backend。这个目录在 Posix 数据 GC 的扫描范围之外。
 
-选择和 Dump 对应的 JSON。FAWA 的 FA 与 WA 分开选，UCMDirect 的 PP 场景选对应 stage 的 backend。同一命令使用一份 metadata，扫描多个目录或文件时，它们应使用相同的模型、量化、并行和 Store 布局。
+选择和 Dump 对应的 JSON。FAWA 的 FA 与 WA 分开选，PP 场景选择对应 stage 的 JSON。同一命令使用一份 metadata，扫描多个目录或文件时，它们应使用相同的模型、量化、并行和 Store 布局。
 
 ## 3. 扫描 backend、分片或单个 block
 

@@ -10,7 +10,7 @@ import os
 import struct
 import sys
 from collections.abc import Sequence
-from concurrent.futures import ThreadPoolExecutor
+from itertools import product
 from pathlib import Path
 from types import SimpleNamespace as NS
 from typing import Optional
@@ -323,23 +323,50 @@ def test_atomic_export_is_readable_by_toolkit(hma, tmp_path, monkeypatch):
     assert list(path.parent.iterdir()) == [path]
 
 
-def test_dp_workers_can_export_to_a_shared_backend(hma, tmp_path):
+@pytest.mark.parametrize("label", ["FA", "WA", "UCMDirect", "HLA"])
+def test_only_one_worker_per_pipeline_stage_exports(hma, tmp_path, monkeypatch, label):
     tensor = torch.ones((2, 8, 1, 1), dtype=torch.bfloat16)
-    first, config = connector_for(hma, {"model.layers.0.attn": tensor})
-    second, _ = connector_for(hma, {"model.layers.0.attn": tensor})
-    second._vllm_config.parallel_config.data_parallel_rank = 1
+    connector, config = connector_for(
+        hma, {"model.layers.0.attn": tensor}, label="WA" if label == "WA" else "FA"
+    )
     config["storage_backends"] = [str(tmp_path)]
+    layout = NS(tensor_size_list=config["tensor_size_list"], use_layerwise=True)
+    parallel = connector._vllm_config.parallel_config
+    parallel.tensor_parallel_size = 2
+    parallel.prefill_context_parallel_size = 2
+    parallel.pipeline_parallel_size = 2
+    tp_group = NS(rank_in_group=0)
+    pcp_group = NS(rank_in_group=0)
+    pp_group = NS(rank_in_group=0)
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.distributed.parallel_state",
+        NS(
+            get_tp_group=lambda: tp_group,
+            get_pcp_group=lambda: pcp_group,
+            get_pp_group=lambda: pp_group,
+        ),
+    )
 
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        (first_path,), (second_path,) = pool.map(
-            lambda worker: metadata.write_fawa_metadata(worker, "FA", config),
-            (first, second),
-        )
+    for dp_rank, pp_rank, pcp_rank, tp_rank in product(range(2), repeat=4):
+        parallel.data_parallel_rank = dp_rank
+        parallel.rank = (pp_rank * 2 + pcp_rank) * 2 + tp_rank
+        tp_group.rank_in_group = tp_rank
+        pcp_group.rank_in_group = pcp_rank
+        pp_group.rank_in_group = pp_rank
+        if label in ("FA", "WA"):
+            paths = metadata.write_fawa_metadata(connector, label, config)
+        else:
+            paths = metadata.write_layout_metadata(connector, label, config, layout)
+        assert len(paths) == int(dp_rank == tp_rank == pcp_rank == 0)
 
-    assert first_path != second_path
-    assert json.loads(first_path.read_text())["runtime"]["dp_rank"] == 0
-    assert json.loads(second_path.read_text())["runtime"]["dp_rank"] == 1
-    assert set(first_path.parent.iterdir()) == {first_path, second_path}
+    files = sorted((tmp_path / ".ucm_kv_metadata").iterdir())
+    assert len(files) == 2
+    runtimes = [json.loads(path.read_text())["runtime"] for path in files]
+    assert {(item["dp_rank"], item["pp_rank"], item["rank"]) for item in runtimes} == {
+        (0, 0, 0),
+        (0, 1, 4),
+    }
 
 
 @pytest.mark.parametrize(
