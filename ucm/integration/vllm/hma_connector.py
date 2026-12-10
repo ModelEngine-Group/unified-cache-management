@@ -2289,7 +2289,11 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             req_meta.total_hit_block_num,
             computed_start_token // self.hash_block_size,
         )
-        dump_end = computed_end_token // self.hash_block_size
+        # Lookahead hashes stop one block early when the prompt tail cannot
+        # complete a key; never plan more rows than there are keys.
+        dump_end = min(
+            computed_end_token // self.hash_block_size, len(req_meta.ucm_block_ids)
+        )
         dump_block_keys: list[bytes] = []
         dump_vllm_block_ids: list[list[int]] = []
         if dump_end > dump_start:
