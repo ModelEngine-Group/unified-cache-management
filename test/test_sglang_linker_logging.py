@@ -6,7 +6,7 @@ from collections import OrderedDict
 from unittest.mock import Mock
 
 import pytest
-import test_sglang_load_workers as workers
+import test_sglang_workers as workers
 from common.sglang_utils import linker_module
 
 

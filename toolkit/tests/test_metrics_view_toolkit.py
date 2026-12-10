@@ -104,7 +104,10 @@ class MetricsViewToolkitTest(unittest.TestCase):
                 )
                 labels = '{model_name="test",dp_rank="0",pp_rank="0",tp_rank="0"}'
                 with MetricsStore(Path(directory) / "metrics.db") as store:
-                    for timestamp, submit_count, wait_count in ((1000, 5, 8), (2000, 6, 11)):
+                    for timestamp, submit_count, wait_count in (
+                        (1000, 5, 8),
+                        (2000, 6, 11),
+                    ):
                         samples = parse_prometheus_text(
                             f"ucm:{submit}{labels} {submit_count}\n"
                             f"ucm:{wait}{labels} {wait_count}\n"

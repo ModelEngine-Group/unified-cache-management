@@ -270,22 +270,6 @@ def _record_interface_duration(func):
     return wrapper
 
 
-@contextmanager
-def measure_phase(enabled, name, timings=None):
-    """Keep local timestamps and emit one phase sample even on failure."""
-    if not enabled:
-        yield
-        return
-    started = time.perf_counter()
-    try:
-        yield
-    finally:
-        ended = time.perf_counter()
-        if timings is not None:
-            timings[name] = {"started": started, "ended": ended}
-        record_metrics({f"linker_{name}_duration_ms": max(0.0, ended - started) * 1000})
-
-
 def start_timing(timings, name, enabled):
     if enabled:
         timings[name] = time.perf_counter()

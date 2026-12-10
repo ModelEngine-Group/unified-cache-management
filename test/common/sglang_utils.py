@@ -83,7 +83,6 @@ linker_module = load_source(
     "ucm/integration/sglang/ucm_direct_linker.py",
     LinkerOperation=metrics_module.LinkerOperation,
     _record_interface_duration=metrics_module._record_interface_duration,
-    measure_phase=metrics_module.measure_phase,
     start_timing=metrics_module.start_timing,
     finish_timing=metrics_module.finish_timing,
     record_metrics=metrics_module.record_metrics,

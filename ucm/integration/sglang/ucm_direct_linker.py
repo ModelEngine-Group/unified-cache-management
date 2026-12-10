@@ -938,6 +938,17 @@ class UcmDirectLinker(UnifiedCacheLinker):
                     in_flight: dict[int, list[Any]] = {}
                     next_complete = 0
 
+                    def complete_layer(layer):
+                        self.adapter.wait(in_flight.pop(layer))
+                        finish_timing(
+                            timings,
+                            "load_layer_duration_ms",
+                            timing_key=layer,
+                        )
+                        if not prefetch:
+                            self.layer_done_counter.complete(counter_index, layer)
+                            self._record_metrics(load_ready_layers_total=1)
+
                     try:
                         for layer in range(self.num_layers):
                             active_layer = layer
@@ -956,32 +967,12 @@ class UcmDirectLinker(UnifiedCacheLinker):
                                 tasks = in_flight[next_complete]
                                 if not all(self.adapter.check(t) for t in tasks):
                                     break
-                                self.adapter.wait(in_flight.pop(next_complete))
-                                finish_timing(
-                                    timings,
-                                    "load_layer_duration_ms",
-                                    timing_key=next_complete,
-                                )
-                                if not prefetch:
-                                    self.layer_done_counter.complete(
-                                        counter_index, next_complete
-                                    )
-                                    self._record_metrics(load_ready_layers_total=1)
+                                complete_layer(next_complete)
                                 next_complete += 1
 
                         while next_complete < self.num_layers:
                             active_layer = next_complete
-                            self.adapter.wait(in_flight.pop(next_complete))
-                            finish_timing(
-                                timings,
-                                "load_layer_duration_ms",
-                                timing_key=next_complete,
-                            )
-                            if not prefetch:
-                                self.layer_done_counter.complete(
-                                    counter_index, next_complete
-                                )
-                                self._record_metrics(load_ready_layers_total=1)
+                            complete_layer(next_complete)
                             next_complete += 1
                     finally:
                         # A failed submit or wait must not leave prefetched

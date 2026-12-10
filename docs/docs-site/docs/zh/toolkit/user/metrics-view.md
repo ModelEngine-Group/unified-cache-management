@@ -39,6 +39,11 @@ ucm-toolkit run metrics-view list-configs
 | `vllm` | `examples/metrics/grafana_vllm.json` |
 | `connector` | `examples/metrics/grafana_connector.json` |
 | `store` | `examples/metrics/grafana_store.json` |
+| `sglang` | `examples/metrics/grafana_sglang.json` |
+| `hicache` | `examples/metrics/grafana_hicache.json` |
+| `linker` | `examples/metrics/grafana_linker.json` |
+
+采集多节点 SGLang 指标时，在 `start` 命令中为每个节点指定一个 `--url`，并省略 `--config`，即可将三个预设所需的指标写入同一个数据库。
 
 `vllm`、`connector` 和 `store` 会展示对应 Grafana dashboard 的全部数据。单曲线数据使用面板名，多曲线数据使用 `<面板名>: <曲线名>`。
 
