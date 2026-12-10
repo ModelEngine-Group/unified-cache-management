@@ -40,4 +40,4 @@ ucm-toolkit run kv-cache-check --metadata "$KV_META_JSON" --jobs 4 "$KV_BACKEND"
 
 Set `KV_BACKEND` to the backend directory and `KV_META_JSON` to the matching
 file in its `.ucm_kv_metadata/` directory. For Connector setup, single-block
-examples and exit codes, see the [KV cache check guide](../examples/kv_cache_metadata/README.md).
+examples and exit codes, see the [KV cache check guide](ucm_toolkit/tools/kv_cache_check/README.md).

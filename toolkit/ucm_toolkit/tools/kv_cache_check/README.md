@@ -83,7 +83,7 @@ ucm-toolkit run kv-cache-check --metadata "$KV_META_JSON" \
 
 ## 源码与测试
 
-- [Connector metadata 导出](../../ucm/integration/vllm/kv_cache_metadata.py)
-- [Toolkit 离线检查](../../toolkit/ucm_toolkit/tools/kv_cache_check/checker.py)
-- [Connector 专项测试](../../test/suites/Unit/test_kv_cache_metadata.py)
-- [Toolkit 专项测试](../../toolkit/tests/test_kv_cache_check.py)
+- [Connector metadata 导出](../../../../ucm/integration/vllm/kv_cache_metadata.py)
+- [Toolkit 离线检查](checker.py)
+- [Connector 专项测试](../../../../test/suites/Unit/test_kv_cache_metadata.py)
+- [Toolkit 专项测试](../../../tests/test_kv_cache_check.py)
