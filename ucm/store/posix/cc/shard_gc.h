@@ -50,6 +50,8 @@ struct ShardTaskResult {
     bool scanned{false};
     size_t files{0};
     bool limited{false};
+    // Victims kept because their mtime changed after they were picked.
+    size_t changed{0};
     std::vector<FileInfo> candidates;
     std::mutex attemptMutex;
     std::optional<BackendManager::BackendAttempt> attempt;
@@ -61,7 +63,7 @@ struct ShardTaskContext {
     std::string shard;
     std::shared_ptr<Latch> waiter;
     std::shared_ptr<ShardTaskResult> result;
-    std::shared_ptr<const std::vector<Detail::BlockId>> victims;
+    std::shared_ptr<const std::vector<FileInfo>> victims;
 };
 
 class ShardGarbageCollector {
@@ -81,8 +83,9 @@ private:
     std::vector<std::shared_ptr<ShardTaskResult>> RunShardTasks(
         std::vector<ShardTaskContext> tasks);
     void ProcessTask(ShardTaskContext& ctx);
-    void RemoveFiles(const std::vector<Detail::BlockId>& blocks, const std::string& backend,
-                     const ShardTaskResult& result);
+    size_t RemoveFiles(const std::vector<FileInfo>& files, const std::string& backend,
+                       const ShardTaskResult& result);
+    static void ReportChanged(const std::vector<std::shared_ptr<ShardTaskResult>>& results);
     void OnTaskTimeout(const ShardTaskContext& ctx, ssize_t tid);
     void GCCheckLoop();
     void StopBackgroundCheck();

@@ -24,7 +24,7 @@
 #ifndef UNIFIEDCACHE_POSIX_STORE_CC_SPACE_LAYOUT_H
 #define UNIFIEDCACHE_POSIX_STORE_CC_SPACE_LAYOUT_H
 
-#include <ctime>
+#include <cstdint>
 #include "global_config.h"
 #include "status/status.h"
 #include "type/types.h"
@@ -36,7 +36,9 @@ constexpr const char* SHARED_FS_PROBE_EXTENSION = ".same_fs_probe";
 
 struct FileInfo {
     Detail::BlockId blockId;
-    time_t mtime;
+    // Modification time in nanoseconds since the epoch. Nanoseconds, not seconds, so a hotness
+    // touch in the same second as the scan still shows up as a change.
+    int64_t mtimeNs;
 };
 
 class SpaceLayout {
@@ -53,11 +55,14 @@ public:
     Status CommitFile(const std::string& backend, const Detail::BlockId& blockId,
                       bool success) const;
     Status RemoveFile(const std::string& backend, const Detail::BlockId& blockId) const;
+    enum class RemoveResult { Removed, Changed, Failed };
+    // Removes the file only if its mtime still equals file.mtimeNs. A different mtime means the
+    // block was touched (read or rewritten) after GC picked it, so it is no longer cold.
+    RemoveResult RemoveFileIfUnchanged(const std::string& backend, const FileInfo& file) const;
     std::vector<std::string> SampleShards(double sampleRatio) const;
     size_t CountFilesInShard(const std::string& backend, const std::string& shard) const;
-    std::vector<Detail::BlockId> GetOldestFiles(const std::string& backend,
-                                                const std::string& shard, double recyclePercent,
-                                                size_t maxRecycleCount) const;
+    std::vector<FileInfo> GetOldestFiles(const std::string& backend, const std::string& shard,
+                                         double recyclePercent, size_t maxRecycleCount) const;
     std::vector<FileInfo> GetColdestCandidates(const std::string& backend, const std::string& shard,
                                                double candidatePercent,
                                                size_t maxCandidateCount) const;

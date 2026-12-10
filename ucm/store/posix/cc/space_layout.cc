@@ -41,9 +41,14 @@ static const std::string ACTIVATED_FILE_EXTENSION = ".tmp";
 struct MtimeComparator {
     bool operator()(const FileInfo& lhs, const FileInfo& rhs) const
     {
-        return lhs.mtime > rhs.mtime;
+        return lhs.mtimeNs > rhs.mtimeNs;
     }
 };
+
+inline int64_t MtimeNs(const struct stat& st)
+{
+    return static_cast<int64_t>(st.st_mtim.tv_sec) * 1000000000LL + st.st_mtim.tv_nsec;
+}
 
 inline std::string DataFileName(const Detail::BlockId& blockId)
 {
@@ -122,6 +127,18 @@ Status SpaceLayout::RemoveFile(const std::string& backend, const Detail::BlockId
     return PosixFile{ArchivedFilePath(backend, blockId)}.Remove();
 }
 
+// stat and unlink are separate calls, so a touch that lands between them is still lost. That
+// window is two syscalls wide instead of the whole collect-sort-delete round.
+SpaceLayout::RemoveResult SpaceLayout::RemoveFileIfUnchanged(const std::string& backend,
+                                                             const FileInfo& file) const
+{
+    const auto path = ArchivedFilePath(backend, file.blockId);
+    struct stat st;
+    if (stat(path.c_str(), &st) != 0) { return RemoveResult::Failed; }
+    if (MtimeNs(st) != file.mtimeNs) { return RemoveResult::Changed; }
+    return PosixFile{path}.Remove().Success() ? RemoveResult::Removed : RemoveResult::Failed;
+}
+
 std::vector<std::string> SpaceLayout::RelativeRoots() const
 {
     if (dataDirShard_) { return GenerateHexStrings(dataDirShardBytes_); }
@@ -189,17 +206,16 @@ static size_t ScanFilesInShard(const std::string& shardPath,
         struct stat st;
         if (stat(filePath.c_str(), &st) != 0) { continue; }
         if (!S_ISREG(st.st_mode)) { continue; }
-        heap.Push({HexToBlockId(entry->d_name), st.st_mtime});
+        heap.Push({HexToBlockId(entry->d_name), MtimeNs(st)});
         ++totalFiles;
     }
     closedir(dir);
     return totalFiles;
 }
 
-std::vector<Detail::BlockId> SpaceLayout::GetOldestFiles(const std::string& backend,
-                                                         const std::string& shard,
-                                                         double recyclePercent,
-                                                         size_t maxRecycleCount) const
+std::vector<FileInfo> SpaceLayout::GetOldestFiles(const std::string& backend,
+                                                  const std::string& shard, double recyclePercent,
+                                                  size_t maxRecycleCount) const
 {
     std::string shardPath = backend;
     shardPath += shard;
@@ -211,10 +227,10 @@ std::vector<Detail::BlockId> SpaceLayout::GetOldestFiles(const std::string& back
     recycleNum = std::min(recycleNum, maxRecycleCount);
     size_t skipCount = heap->Size() - recycleNum;
     for (size_t i = 0; i < skipCount; ++i) { heap->Pop(); }
-    std::vector<Detail::BlockId> result;
+    std::vector<FileInfo> result;
     result.reserve(recycleNum);
     while (!heap->Empty()) {
-        result.push_back(heap->Top().blockId);
+        result.push_back(heap->Top());
         heap->Pop();
     }
     return result;
