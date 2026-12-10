@@ -4,28 +4,27 @@
 
 ## 1. 安装检查器
 
-在仓库根目录运行。检查端只需要 Python 3.9+、Toolkit 和 NumPy，可以在独立环境检查从服务端拷出的 JSON 和 block 文件。
+复用已有 NumPy 的 vLLM 或 vLLM-Ascend 环境时，在仓库根目录直接安装。
+
+```bash
+pip install ./toolkit
+```
+
+在干净环境安装时，用 `kv-cache-check` extra 一并安装 NumPy。检查端可以只安装 Python 3.9+、Toolkit 和 NumPy。
 
 ```bash
 python3 -m venv .venv-kv-check
 source .venv-kv-check/bin/activate
-python -m pip install './toolkit[kv-cache-check]'
-ucm-toolkit doctor kv-cache-check
-ucm-toolkit run kv-cache-check --help
+pip install './toolkit[kv-cache-check]'
 ```
 
-包含此命令的已发布版本可用 `python -m pip install 'ucm-toolkit[kv-cache-check]'` 安装。已有 Toolkit wheel 时，可用 `python -m pip install './ucm_toolkit-<version>-py3-none-any.whl[kv-cache-check]'` 安装，替换为实际 wheel 文件名。
+安装后运行 `ucm-toolkit doctor kv-cache-check` 检查 NumPy，或运行 `ucm-toolkit run kv-cache-check --help` 查看用法。
 
-## 2. 在服务端导出 metadata
+## 2. 获取服务端的 metadata
 
-用包含此功能的 Connector 启动服务，并把环境变量传给每个 worker。已经有与待检查 Dump 配套的 JSON 时，可以直接使用。
+照常启动包含此功能的 Connector。每个 worker 在 `Cache|Posix` 或 `Posix` Store 初始化成功后，自动在每个实际 backend 发布一次带版本号的布局 JSON。文件位于 `<backend>/.ucm_kv_metadata/kv-cache-<label>-<digest>.json`，服务日志会输出实际路径。
 
-```bash
-export UCM_KV_CACHE_METADATA=1
-# 继续执行原来的服务启动命令。
-```
-
-Store 初始化后，每个 worker 在所属 Store 的每个实际 backend 下原子写入 `<backend>/.ucm_kv_metadata/kv-cache-<label>-<digest>.json`。服务日志会输出实际路径，导出目录与 Posix 数据分片并列，位于数据 GC 的扫描范围之外。
+多个 worker 可以同时导出。摘要包含 worker rank、DP rank、PP stage 和 Store label 等信息。每次先写同目录下独立的临时文件，再原子替换正式文件。同一 worker 身份重启后沿用文件名。导出出错时记录 warning，服务继续启动。某个 backend 写失败时仍会尝试其他 backend。这个目录在 Posix 数据 GC 的扫描范围之外。
 
 选择和 Dump 对应的 JSON。FAWA 的 FA 与 WA 分开选，UCMDirect 的 PP 场景选对应 stage 的 backend。同一命令使用一份 metadata，扫描多个目录或文件时，它们应使用相同的模型、量化、并行和 Store 布局。
 
