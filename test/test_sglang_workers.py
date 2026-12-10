@@ -462,7 +462,9 @@ class OffloadWorkerTest(unittest.TestCase):
 
     def assert_failure_does_not_block_following_node(self, failed_tasks):
         samples = []
-        self.enterContext(patch.object(metrics_module, "record_metrics", samples.append))
+        self.enterContext(
+            patch.object(metrics_module, "record_metrics", samples.append)
+        )
         self.enterContext(patch.object(linker_module, "record_metrics", samples.append))
         self.obj._metrics_enabled = True
         failed_tasks.add("A")
@@ -470,7 +472,10 @@ class OffloadWorkerTest(unittest.TestCase):
         with self.assertLogs(linker_module.logger, level="ERROR"):
             self.enqueue("A")
             self.assertFalse(self.obj._offload_results.get(timeout=2))
-        for name in ("linker_offload_prepare_duration_ms", "linker_offload_io_duration_ms"):
+        for name in (
+            "linker_offload_prepare_duration_ms",
+            "linker_offload_io_duration_ms",
+        ):
             values = [sample[name] for sample in samples if name in sample]
             self.assertEqual(len(values), 1)
             self.assertGreaterEqual(values[0], 0)
