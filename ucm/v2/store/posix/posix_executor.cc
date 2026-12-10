@@ -23,6 +23,7 @@
  * */
 #include "posix_executor.h"
 #include <algorithm>
+#include <chrono>
 #include <system_error>
 #include <utility>
 
@@ -40,85 +41,116 @@ PosixExecutor::~PosixExecutor()
     }
 }
 
-Status PosixExecutor::Setup(std::size_t threads)
+Status PosixExecutor::Setup(std::size_t threads, std::uint64_t timeoutMs)
 {
     if (threads == 0) {
-        return Status::InvalidParam("posix executor: the lane count must be at least 1");
+        return Status::InvalidParam("posix executor: the worker count must be at least 1");
     }
-    if (width_ != 0) { return Status::InvalidParam("posix executor: already assembled"); }
-    // The caller of every job rides as the extra lane: the resident workers
-    // are one fewer than the width.
     std::vector<std::thread> spawned;
-    spawned.reserve(threads - 1);
+    spawned.reserve(threads);
     try {
-        for (std::size_t lane = 0; lane + 1 < threads; ++lane) {
+        for (std::size_t lane = 0; lane < threads; ++lane) {
             spawned.emplace_back(&PosixExecutor::WorkerLoop, this);
         }
     } catch (const std::system_error& error) {
         // A partial workforce is no workforce: the spawned workers are
-        // joined and the machine stays retryable.
+        // joined and the machine returns to its unassembled state.
         {
             std::lock_guard<std::mutex> lock(mutex_);
             stop_ = true;
         }
         cv_.notify_all();
         for (std::thread& lane : spawned) { lane.join(); }
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stop_ = false;
+        }
         return Status::OsApiError("posix executor: spawning the workers failed: {}", error.what());
     }
     workers_ = std::move(spawned);
     width_ = threads;
+    timeoutMs_ = timeoutMs;
     return Status::Ok();
 }
 
-void PosixExecutor::ParallelFor(std::size_t count, const std::function<void(std::size_t)>& fn)
+Status PosixExecutor::ParallelFor(std::size_t count, const std::function<void(std::size_t)>& fn)
 {
-    if (count == 0) { return; }
-    if (width_ <= 1) {
-        // Not assembled, or the serial degenerate: the caller alone walks.
-        for (std::size_t i = 0; i < count; ++i) { fn(i); }
-        return;
-    }
-    Job job;
-    job.fn = fn;
-    job.count = count;
-    job.remaining.store(count, std::memory_order_relaxed);
-    const std::size_t useful = std::min(width_ - 1, count - 1);
-    bool queued = false;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        // A stop mid-flight is a caller discipline violation; the job still
-        // completes -- the caller below drains it alone instead of hanging.
-        queued = !stop_;
-        if (queued) { queue_.push_back(&job); }
-    }
-    if (queued) {
-        // Wake just as many workers as there is work beyond the caller's
-        // own share; the rest stay parked.
-        for (std::size_t lane = 0; lane < useful; ++lane) { cv_.notify_one(); }
-    }
-    Claim(job);
-    {
-        // The queue entry must go before the wait: past this point no worker
-        // can newly attach, the ones already attached finish their claims
-        // into the still-alive stack object.
-        std::lock_guard<std::mutex> lock(mutex_);
-        for (std::deque<Job*>::iterator it = queue_.begin(); it != queue_.end();) {
-            it = (*it == &job) ? queue_.erase(it) : std::next(it);
+    if (count == 0) { return Status::Ok(); }
+    if (timeoutMs_ > 0) {
+        const std::size_t stalled = Zombies();
+        if (stalled >= width_) {
+            return Status::Unhealthy("posix executor: every resident worker is stuck in zombies");
         }
     }
-    std::unique_lock<std::mutex> done(job.doneMutex);
-    job.doneCv.wait(done, [&] {
-        return job.remaining.load(std::memory_order_relaxed) == 0 &&
-               job.lanes.load(std::memory_order_relaxed) == 0;
-    });
+    auto job = std::make_shared<Job>();
+    job->fn = fn;
+    job->count = count;
+    job->remaining.store(count, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        queue_.push_back(job);
+    }
+    {
+        // Wake just as many workers as there is work; the rest stay parked.
+        const std::size_t useful = std::min(width_, count);
+        for (std::size_t lane = 0; lane < useful; ++lane) { cv_.notify_one(); }
+    }
+    bool settled = true;
+    {
+        std::unique_lock<std::mutex> done(job->doneMutex);
+        const auto settledWhen = [&] {
+            return job->remaining.load(std::memory_order_relaxed) == 0 &&
+                   job->lanes.load(std::memory_order_relaxed) == 0;
+        };
+        if (timeoutMs_ > 0) {
+            const auto deadline =
+                std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs_);
+            settled = job->doneCv.wait_until(done, deadline, settledWhen);
+        } else {
+            job->doneCv.wait(done, settledWhen);
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!settled) { job->abandoned.store(true, std::memory_order_release); }
+        for (std::deque<std::shared_ptr<Job>>::iterator it = queue_.begin(); it != queue_.end();) {
+            it = (*it == job) ? queue_.erase(it) : std::next(it);
+        }
+        if (!settled && job->running.load(std::memory_order_acquire) > 0) {
+            zombieJobs_.push_back(std::move(job));
+        }
+    }
+    return settled ? Status::Ok()
+                   : Status::Timeout("posix executor: the walk exceeded {} ms", timeoutMs_);
+}
+
+std::size_t PosixExecutor::Zombies()
+{
+    std::size_t stalled = 0;
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (auto it = zombieJobs_.begin(); it != zombieJobs_.end();) {
+        const std::size_t running = (*it)->running.load(std::memory_order_acquire);
+        if (running == 0) {
+            // Abandoned walks never gain lanes: zero is the absorbing state.
+            it = zombieJobs_.erase(it);
+            continue;
+        }
+        stalled += running;
+        ++it;
+    }
+    return stalled;
 }
 
 void PosixExecutor::Claim(Job& job)
 {
     for (;;) {
+        if (job.abandoned.load(std::memory_order_acquire)) { return; }
         const std::size_t index = job.next.fetch_add(1, std::memory_order_relaxed);
         if (index >= job.count) { return; }
+        job.running.fetch_add(1, std::memory_order_relaxed);
         job.fn(index);
+        job.running.fetch_sub(1, std::memory_order_relaxed);
+        if (job.abandoned.load(std::memory_order_acquire)) { return; }
         if (job.remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
             // The last disposition: hand the completion to the waiting
             // caller. The mutex is the memory barrier that makes this
@@ -132,22 +164,25 @@ void PosixExecutor::Claim(Job& job)
 void PosixExecutor::WorkerLoop()
 {
     for (;;) {
-        Job* job = nullptr;
+        std::shared_ptr<Job> job;
         {
             std::unique_lock<std::mutex> lock(mutex_);
             cv_.wait(lock, [&] { return stop_ || !queue_.empty(); });
             if (stop_) { return; }
             // Attach to the first job that still has open claims: a queued
-            // job may already be drained by other lanes.
-            for (Job* candidate : queue_) {
-                if (candidate->next.load(std::memory_order_relaxed) < candidate->count) {
-                    candidate->lanes.fetch_add(1, std::memory_order_acq_rel);
-                    job = candidate;
+            // job may already be drained by other lanes, and an abandoned
+            // one is running its claims out. The local hold keeps a job
+            // alive across a lane stuck inside its fn.
+            for (auto candidate = queue_.begin(); candidate != queue_.end(); ++candidate) {
+                if ((*candidate)->abandoned.load(std::memory_order_acquire)) { continue; }
+                if ((*candidate)->next.load(std::memory_order_relaxed) < (*candidate)->count) {
+                    (*candidate)->lanes.fetch_add(1, std::memory_order_acq_rel);
+                    job = *candidate;
                     break;
                 }
             }
         }
-        if (job == nullptr) { continue; }
+        if (!job) { continue; }
         Claim(*job);
         {
             std::lock_guard<std::mutex> done(job->doneMutex);
