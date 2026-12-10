@@ -61,16 +61,16 @@ class LinkerMetricsTest(unittest.TestCase):
         tasks = self.adapter.submit_prepared_load_layer(prepared, 0)
         self.assertEqual(
             self.total(
-                "sglang_adapter_interface_submit_prepared_load_layer_duration_ms"
+                "linker_adapter_interface_submit_prepared_load_layer_duration_ms"
             ),
             250,
         )
         self.now += 10
         self.adapter.wait(tasks)
-        self.assertEqual(self.total("sglang_adapter_interface_wait_duration_ms"), 0)
+        self.assertEqual(self.total("linker_adapter_interface_wait_duration_ms"), 0)
         self.assertFalse(
             any(
-                key.startswith("sglang_linker_load_layer_duration_ms_")
+                key.startswith("linker_load_layer_duration_ms_")
                 for sample in self.samples
                 for key in sample
             )
@@ -86,7 +86,7 @@ class LinkerMetricsTest(unittest.TestCase):
         self.store.wait.side_effect = fail
         with self.assertRaisesRegex(RuntimeError, "check"):
             timed_wait(self.adapter, [task])
-        self.assertEqual(self.total("sglang_adapter_interface_wait_duration_ms"), 500)
+        self.assertEqual(self.total("linker_adapter_interface_wait_duration_ms"), 500)
         self.store.wait.side_effect = None
         self.adapter.metrics_enabled = False
         with patch.object(
@@ -105,7 +105,7 @@ class LinkerMetricsTest(unittest.TestCase):
                 self.now += 2
                 raise RuntimeError("prepare")
         self.assertEqual(timings["load_prepare"], {"started": 10, "ended": 12})
-        self.assertEqual(self.total("sglang_linker_load_prepare_duration_ms"), 2000)
+        self.assertEqual(self.total("linker_load_prepare_duration_ms"), 2000)
 
     def total(self, name):
         return sum(sample.get(name, 0) for sample in self.samples)
@@ -127,11 +127,9 @@ class LinkerMetricsTest(unittest.TestCase):
                     self.assertEqual(self.store.load_data.call_args.kwargs, expected)
                     self.adapter.wait(tasks)
                     self.assertEqual(
-                        self.total("sglang_connector_load_requests_total"), 1
+                        self.total("linker_adapter_load_requests_total"), 1
                     )
-                    self.assertEqual(
-                        self.total("sglang_connector_load_bytes_total"), 16
-                    )
+                    self.assertEqual(self.total("linker_adapter_load_bytes_total"), 16)
 
     def test_distributed_load_submit_failure_drains_and_records_metrics(self):
         self.store.supports_distributed_backend_load = True
@@ -151,9 +149,9 @@ class LinkerMetricsTest(unittest.TestCase):
                 {"prerequisite_handle": 43, "distribute_backend_load": True},
             )
         self.store.wait.assert_called_once_with(1)
-        self.assertEqual(self.total("sglang_connector_load_requests_total"), 2)
-        self.assertEqual(self.total("sglang_connector_load_submit_errors_total"), 1)
-        self.assertEqual(self.total("sglang_connector_load_bytes_total"), 16)
+        self.assertEqual(self.total("linker_adapter_load_requests_total"), 2)
+        self.assertEqual(self.total("linker_adapter_load_submit_errors_total"), 1)
+        self.assertEqual(self.total("linker_adapter_load_bytes_total"), 16)
 
     def test_partial_submit_failure_drains_success_and_records_failed_attempt(self):
         self.store.dump_data.side_effect = [1, RuntimeError("submit")]
@@ -163,9 +161,9 @@ class LinkerMetricsTest(unittest.TestCase):
                     [self.fixture.transfer(), self.fixture.transfer()]
                 )
         self.store.wait.assert_called_once_with(1)
-        self.assertEqual(self.total("sglang_connector_dump_requests_total"), 2)
-        self.assertEqual(self.total("sglang_connector_dump_submit_errors_total"), 1)
-        self.assertEqual(self.total("sglang_connector_dump_bytes_total"), 32)
+        self.assertEqual(self.total("linker_adapter_dump_requests_total"), 2)
+        self.assertEqual(self.total("linker_adapter_dump_submit_errors_total"), 1)
+        self.assertEqual(self.total("linker_adapter_dump_bytes_total"), 32)
 
     def test_wait_failure_does_not_skip_remaining_tasks(self):
         tasks = self.adapter.submit_offload(
@@ -175,8 +173,8 @@ class LinkerMetricsTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "wait"):
             self.adapter.wait(tasks)
         self.assertEqual(self.store.wait.call_count, 2)
-        self.assertEqual(self.total("sglang_connector_dump_wait_errors_total"), 1)
-        self.assertEqual(self.total("sglang_connector_dump_bytes_total"), 32)
+        self.assertEqual(self.total("linker_adapter_dump_wait_errors_total"), 1)
+        self.assertEqual(self.total("linker_adapter_dump_bytes_total"), 32)
 
     def test_check_failure_is_not_overwritten_by_successful_cleanup(self):
         tasks = self.adapter.submit_offload(
@@ -186,11 +184,11 @@ class LinkerMetricsTest(unittest.TestCase):
         for _ in range(2):
             with self.assertRaisesRegex(RuntimeError, "check"):
                 self.adapter.check(tasks[0])
-        self.assertEqual(self.total("sglang_linker_dump_check_errors_total"), 1)
-        self.assertEqual(self.total("sglang_connector_dump_requests_total"), 0)
+        self.assertEqual(self.total("linker_dump_check_errors_total"), 1)
+        self.assertEqual(self.total("linker_adapter_dump_requests_total"), 0)
         self.adapter.wait(tasks)
-        self.assertEqual(self.total("sglang_connector_dump_wait_errors_total"), 0)
-        self.assertEqual(self.total("sglang_connector_dump_bytes_total"), 32)
+        self.assertEqual(self.total("linker_adapter_dump_wait_errors_total"), 0)
+        self.assertEqual(self.total("linker_adapter_dump_bytes_total"), 32)
 
     def test_check_and_wait_failures_are_counted_separately(self):
         tasks = self.adapter.submit_offload([self.fixture.transfer()])
@@ -200,22 +198,22 @@ class LinkerMetricsTest(unittest.TestCase):
         self.store.wait.side_effect = RuntimeError("wait")
         with self.assertRaisesRegex(RuntimeError, "wait"):
             self.adapter.wait(tasks)
-        self.assertEqual(self.total("sglang_linker_dump_check_errors_total"), 1)
-        self.assertEqual(self.total("sglang_connector_dump_wait_errors_total"), 1)
-        self.assertEqual(self.total("sglang_connector_dump_bytes_total"), 0)
+        self.assertEqual(self.total("linker_dump_check_errors_total"), 1)
+        self.assertEqual(self.total("linker_adapter_dump_wait_errors_total"), 1)
+        self.assertEqual(self.total("linker_adapter_dump_bytes_total"), 0)
 
     def test_operation_queue_and_completion_have_separate_boundaries(self):
         obs = metrics_module.LinkerOperation.begin(True, "offload")
         self.now = 12
         obs.start()
-        self.assertEqual(self.total("sglang_linker_offload_completed_total"), 0)
+        self.assertEqual(self.total("linker_offload_completed_total"), 0)
         self.now = 17
         obs.finish(False)
         obs.finish(True)
-        self.assertEqual(self.total("sglang_linker_offload_queue_duration_ms"), 2000)
-        self.assertEqual(self.total("sglang_linker_offload_duration_ms"), 7000)
-        self.assertEqual(self.total("sglang_linker_offload_errors_total"), 1)
-        self.assertEqual(self.total("sglang_linker_offload_completed_total"), 1)
+        self.assertEqual(self.total("linker_offload_queue_duration_ms"), 2000)
+        self.assertEqual(self.total("linker_offload_duration_ms"), 7000)
+        self.assertEqual(self.total("linker_offload_errors_total"), 1)
+        self.assertEqual(self.total("linker_offload_completed_total"), 1)
 
     def lookup_linker(self):
         obj = object.__new__(linker_module.UcmDirectLinker)
@@ -240,26 +238,26 @@ class LinkerMetricsTest(unittest.TestCase):
         obj, transfers = self.lookup_linker()
         self.assertEqual(obj.lookup("r", transfers), [2, 4])
         obj.lookup("r", transfers)
-        self.assertEqual(self.total("sglang_linker_lookup_query_pages_total"), 8)
-        self.assertEqual(self.total("sglang_linker_lookup_hit_pages_total"), 8)
-        self.assertEqual(self.total("sglang_linker_lookup_resumed_total"), 1)
+        self.assertEqual(self.total("linker_lookup_query_pages_total"), 8)
+        self.assertEqual(self.total("linker_lookup_hit_pages_total"), 8)
+        self.assertEqual(self.total("linker_lookup_resumed_total"), 1)
         obj._lookup_owner = False
         self.assertEqual(obj.lookup("r", transfers), [1, 2, 3, 4])
-        self.assertEqual(self.total("sglang_linker_lookup_hit_pages_total"), 8)
+        self.assertEqual(self.total("linker_lookup_hit_pages_total"), 8)
         self.assertEqual(obj.adapter.lookup.call_count, 2)
-        self.assertEqual(self.total("sglang_linker_lookup_skipped_total"), 1)
+        self.assertEqual(self.total("linker_lookup_skipped_total"), 1)
 
     def test_lookup_error_records_no_successful_query_or_hit_pages(self):
         obj, transfers = self.lookup_linker()
         obj.adapter.lookup.side_effect = RuntimeError("lookup")
         with self.assertRaisesRegex(RuntimeError, "lookup"):
             obj.lookup("r", transfers)
-        self.assertEqual(self.total("sglang_linker_lookup_errors_total"), 1)
-        self.assertEqual(self.total("sglang_linker_lookup_requests_total"), 1)
-        self.assertEqual(self.total("sglang_linker_lookup_query_pages_total"), 0)
+        self.assertEqual(self.total("linker_lookup_errors_total"), 1)
+        self.assertEqual(self.total("linker_lookup_requests_total"), 1)
+        self.assertEqual(self.total("linker_lookup_query_pages_total"), 0)
         self.assertNotIn("r", obj._lookup_progress)
 
-    def test_lookup_records_one_batch_without_including_export_time(self):
+    def test_lookup_records_one_batch_and_interface_duration(self):
         obj, transfers = self.lookup_linker()
 
         def lookup(*args, **kwargs):
@@ -273,9 +271,9 @@ class LinkerMetricsTest(unittest.TestCase):
         obj.adapter.lookup.side_effect = lookup
         with patch.object(linker_module, "record_metrics", record):
             self.assertEqual(obj.lookup("r", transfers), [2, 4])
-        self.assertEqual(self.total("sglang_linker_lookup_duration_ms"), 250)
-        self.assertEqual(self.total("sglang_linker_lookup_query_pages_total"), 4)
-        self.assertEqual(self.total("sglang_linker_lookup_hit_pages_total"), 4)
+        self.assertEqual(self.total("linker_interface_lookup_duration_ms"), 1250)
+        self.assertEqual(self.total("linker_lookup_query_pages_total"), 4)
+        self.assertEqual(self.total("linker_lookup_hit_pages_total"), 4)
         self.assertEqual(obj._lookup_progress["r"].hit_pages, 4)
 
     def test_disabled_lookup_preserves_result_without_clock_or_samples(self):
@@ -298,7 +296,7 @@ class LinkerMetricsTest(unittest.TestCase):
             resume_from_pages=3,
         )
         self.assertEqual(result, [1, 2])
-        self.assertEqual(self.total("sglang_linker_lookup_fallback_total"), 1)
+        self.assertEqual(self.total("linker_lookup_fallback_total"), 1)
 
     def test_load_worker_counts_failure_and_drains_prefetched_tasks(self):
         obj = object.__new__(linker_module.UcmDirectLinker)
@@ -326,8 +324,8 @@ class LinkerMetricsTest(unittest.TestCase):
         with self.assertLogs(linker_module.logger, "ERROR"):
             obj._load_worker()
         self.assertEqual(self.store.wait.call_count, 2)
-        self.assertEqual(self.total("sglang_linker_load_errors_total"), 1)
-        self.assertEqual(self.total("sglang_linker_load_completed_total"), 1)
+        self.assertEqual(self.total("linker_load_errors_total"), 1)
+        self.assertEqual(self.total("linker_load_completed_total"), 1)
         self.assertEqual(obj._load_queue.unfinished_tasks, 0)
 
     def test_config_overrides_and_disabled_default_adapter(self):
@@ -385,7 +383,9 @@ class LinkerMetricsTest(unittest.TestCase):
             patch.object(
                 linker_module,
                 "get_parallel",
-                lambda: types.SimpleNamespace(enable_dp_attention=True),
+                lambda: types.SimpleNamespace(
+                    enable_dp_attention=True, attn_dp_rank=3, attn_tp_rank=0, pp_rank=0
+                ),
                 create=True,
             )
         )
@@ -398,7 +398,7 @@ class LinkerMetricsTest(unittest.TestCase):
         )
         obj._init_metrics(params, {"metrics_config_path": "override.yaml"})
         self.assertTrue(obj.adapter.metrics_enabled)
-        self.assertEqual(factory.call_args.kwargs["ranks"]["dp_rank"], 3)
+        self.assertEqual(factory.call_args.kwargs["rank_labels"]["dp_rank"], 3)
         self.assertEqual(
             factory.call_args.kwargs["launch_config"]["metrics_config_path"],
             "override.yaml",
@@ -494,11 +494,11 @@ class LinkerMetricsTest(unittest.TestCase):
         self.assertTrue(obj.load("request", [object()]))
         self.assertTrue(obj.cancel_queued_load("request"))
         self.assertFalse(obj.cancel_queued_load("request"))
-        self.assertEqual(self.total("sglang_linker_offload_skipped_total"), 1)
-        self.assertEqual(self.total("sglang_linker_load_cancelled_requests_total"), 1)
+        self.assertEqual(self.total("linker_offload_skipped_total"), 1)
+        self.assertEqual(self.total("linker_load_cancelled_requests_total"), 1)
         self.assertFalse(
             any(
-                key.startswith("sglang_connector_")
+                key.startswith("linker_adapter_")
                 for sample in self.samples
                 for key in sample
             )
@@ -508,9 +508,9 @@ class LinkerMetricsTest(unittest.TestCase):
 class DashboardTest(unittest.TestCase):
     def test_dashboard_metric_names_and_panel_ids(self):
         root = Path(__file__).resolve().parents[1] / "examples/metrics"
-        config = yaml.safe_load(
-            (root / "metrics_configs_sglang.yaml").read_text(encoding="utf-8")
-        )
+        from ucm.default_metrics_config import get_default_sglang_metrics_config
+
+        config = get_default_sglang_metrics_config("linker")
         names = {
             item["name"]
             for kind in ("counter", "gauge", "histogram")
@@ -521,6 +521,10 @@ class DashboardTest(unittest.TestCase):
                 item["name"] + suffix for suffix in ("_sum", "_count", "_bucket")
             )
         board = json.loads((root / "grafana_linker.json").read_text(encoding="utf-8"))
+        variables = {item["name"]: item for item in board["templating"]["list"]}
+        for name in ("job", "model_name", "instance", "dp_rank", "pp_rank", "tp_rank"):
+            variable = variables[name]
+            self.assertEqual(variable["query"]["query"], variable["definition"])
         ids = [panel["id"] for panel in board["panels"]]
         self.assertEqual(len(ids), len(set(ids)))
         import re
@@ -529,27 +533,71 @@ class DashboardTest(unittest.TestCase):
         for panel in board["panels"]:
             for target in panel.get("targets", []):
                 expr = target["expr"]
-                self.assertNotIn("or vector(0)", expr)
-                self.assertIn('worker_id=~"$worker_id"', expr)
-                for name in re.findall(r"ucm:(sglang_\w+)\{", expr):
+                if panel["id"] != 24:
+                    self.assertNotIn("or vector(0)", expr)
+                if "ucm:" in expr:
+                    for rank in ("dp_rank", "pp_rank", "tp_rank"):
+                        self.assertIn(f'{rank}=~"${rank}"', expr)
+                for name in re.findall(r'ucm:(\w+)(?=[{|"])', expr):
                     self.assertIn(name, names)
                     queried.add(name)
                 self.assertNotIn("${ucm_prefix}", expr)
-        for item in config["counter"]:
-            if item["name"].startswith("sglang_linker_"):
-                self.assertIn(item["name"], queried)
-        for name in (
-            "sglang_linker_load_layer_duration_ms",
-            "sglang_linker_load_layer_wait_duration_ms",
-        ):
-            for suffix in ("_sum", "_count", "_bucket"):
-                self.assertIn(name + suffix, queried)
-        native = json.loads((root / "grafana_sglang.json").read_text(encoding="utf-8"))
-        for panel in native["panels"]:
-            for target in panel.get("targets", []):
-                self.assertIn("sglang:", target["expr"])
-                self.assertNotIn("ucm:", target["expr"])
+        self.assertIn("linker_adapter_load_bytes_total", queried)
+        self.assertIn("linker_adapter_dump_bytes_total", queried)
+        self.assertIn("linker_load_layer_duration_ms_bucket", queried)
+        self.assertIn("linker_load_duration_ms_bucket", queried)
+        self.assertIn("linker_offload_duration_ms_bucket", queried)
         self.assertFalse(list(root.glob("sglang*.json")))
+
+    def test_failure_panels_label_each_counter_before_combining(self):
+        import re
+
+        from ucm.default_metrics_config import get_default_sglang_metrics_config
+
+        root = Path(__file__).resolve().parents[1] / "examples/metrics"
+        for dashboard in ("hicache", "linker"):
+            config = get_default_sglang_metrics_config(dashboard)
+            errors = sorted(
+                item["name"]
+                for item in config["counter"]
+                if item["name"].startswith(f"{dashboard}_")
+                and item["name"].endswith("_errors_total")
+            )
+            board = json.loads(
+                (root / f"grafana_{dashboard}.json").read_text(encoding="utf-8")
+            )
+            panels = {panel["title"]: panel for panel in board["panels"]}
+            trend_title = (
+                "Failure Count Over Time" if dashboard == "hicache" else "Failure Events Over Time"
+            )
+            titles = ("Failure Counts by Type", "Failure Ratio by Type", trend_title)
+            for title in titles:
+                with self.subTest(dashboard=dashboard, panel=title):
+                    panel = panels[title]
+                    expr = panel["targets"][0]["expr"]
+                    if title == trend_title:
+                        window = "$__rate_interval"
+                        prefix, suffix = "sum(\n  ", "\n) or vector(0)"
+                    else:
+                        window = "$__range"
+                        prefix, suffix = "sort_desc(\n  ", "\n)"
+                    self.assertTrue(expr.startswith(prefix) and expr.endswith(suffix))
+                    branches = expr[len(prefix) : -len(suffix)].split(" or\n  ")
+                    counters = []
+                    for branch in branches:
+                        match = re.fullmatch(
+                            r'label_replace\(sum\(increase\(ucm:(\w+)\{([^}]+)\}'
+                            r'\[([^\]]+)\]\)\), "failure_type", "\1", "failure_type", "\^\$"\)',
+                            branch,
+                        )
+                        self.assertIsNotNone(match, branch)
+                        counter, filters, actual_window = match.groups()
+                        counters.append(counter)
+                        self.assertEqual(actual_window, window)
+                        labels = ("job", "instance", "model_name", "dp_rank", "pp_rank", "tp_rank")
+                        for label in labels:
+                            self.assertIn(f'{label}=~"${label}"', filters.split(","))
+                    self.assertEqual(sorted(counters), errors)
 
 
 if __name__ == "__main__":

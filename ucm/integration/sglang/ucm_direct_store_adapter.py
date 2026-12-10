@@ -146,6 +146,11 @@ class UcmDirectStoreAdapter:
         self._identity = dict(identity)
         self._block_identity_prefix = self._identity_suffix()
         self._store_config = copy.deepcopy(store_config)
+        self.store_pipeline = (
+            store_config.get("store_pipeline")
+            if connector_name == "UcmPipelineStore" and not module_path
+            else None
+        )
         # Forward GPU events only for the stock Cache|Posix pipeline. Custom
         # Stores and other pipelines use the CPU-wait fallback.
         self.supports_transfer_prerequisite = (
@@ -212,7 +217,6 @@ class UcmDirectStoreAdapter:
         }
         return adapter
 
-    @_record_interface_duration
     def _estimate_gc_capacities(
         self, by_group: dict[str, list[UcmPoolMetadata]]
     ) -> dict[str, int]:
@@ -422,7 +426,6 @@ class UcmDirectStoreAdapter:
             for group in groups
         }
 
-    @_record_interface_duration
     def _ensure_store_schema(
         self,
         store_group: str,
@@ -554,7 +557,6 @@ class UcmDirectStoreAdapter:
             )
             return store
 
-    @_record_interface_duration
     def _block_ids(
         self, transfer: UcmLayerTransfer, page_keys: Iterable[str] | None = None
     ) -> list[bytes]:
@@ -581,7 +583,6 @@ class UcmDirectStoreAdapter:
             == end - max(0, end - trailing)
         ]
 
-    @_record_interface_duration
     def lookup(
         self,
         transfers: list[UcmLayerTransfer],
@@ -637,7 +638,7 @@ class UcmDirectStoreAdapter:
                         )
                     if start and found == 0:
                         if self.metrics_enabled:
-                            record_metrics({"sglang_linker_lookup_fallback_total": 1})
+                            record_metrics({"linker_lookup_fallback_total": 1})
                         # The previous boundary vanished; rebuild from page 0.
                         found = (
                             store.lookup_on_prefix(self._block_ids(transfer, keys)) + 1
@@ -664,7 +665,6 @@ class UcmDirectStoreAdapter:
                 raise
         return candidates
 
-    @_record_interface_duration
     def _transfer_layout(self, transfer: UcmLayerTransfer) -> _TransferLayout:
         signature = (
             transfer.layers,
@@ -737,7 +737,6 @@ class UcmDirectStoreAdapter:
             bool(self._identity.get("rank_replicated", False)),
         )
 
-    @_record_interface_duration
     def _prepare_transfers(
         self, transfers: list[UcmLayerTransfer], *, is_offload: bool
     ) -> list[_PreparedStoreTransfer]:
@@ -795,7 +794,6 @@ class UcmDirectStoreAdapter:
                 by_layer.setdefault(layer, []).append(item)
         return by_layer
 
-    @_record_interface_duration
     def _submit_dump(
         self,
         item: _PreparedStoreTransfer,
@@ -958,7 +956,7 @@ class UcmDirectStoreAdapter:
             if task.stats is not None and not task.stats.get("check_failed"):
                 task.stats["check_failed"] = True
                 record_metrics(
-                    {f"sglang_linker_{task.stats['operation']}_check_errors_total": 1}
+                    {f"linker_{task.stats['operation']}_check_errors_total": 1}
                 )
             raise
 
@@ -976,7 +974,7 @@ class UcmDirectStoreAdapter:
         if stats is None or stats.get("finished"):
             return
         stats["finished"] = True
-        prefix = f"sglang_connector_{stats['operation']}"
+        prefix = f"linker_adapter_{stats['operation']}"
         values = {f"{prefix}_requests_total": 1}
         if error:
             values[f"{prefix}_{error}_errors_total"] = 1

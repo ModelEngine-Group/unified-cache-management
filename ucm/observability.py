@@ -53,7 +53,9 @@ _metric_mappings: dict[str, Union[Counter, Gauge, Histogram]] = {}
 
 class PrometheusStatsLogger:
 
-    def __init__(self, model_name, worker_id, config_path=None, *, config=None):
+    def __init__(
+        self, model_name, worker_id, config_path=None, *, config=None, rank_labels=None
+    ):
         """
         Use an in-memory config, or load a YAML file (config_path),
         register metrics using prometheus_client, and start a thread to get updated metrics.
@@ -82,8 +84,11 @@ class PrometheusStatsLogger:
 
         self.labels = {
             "model_name": model_name,
-            "worker_id": worker_id,
         }
+        if worker_id is not None:
+            self.labels["worker_id"] = worker_id
+        if rank_labels:
+            self.labels.update(rank_labels)
         self.labelnames = list(self.labels.keys())
         # Wire names carrying a dynamic label as a suffix map back to their
         # base definition; the base metric is created with the extra labelname.

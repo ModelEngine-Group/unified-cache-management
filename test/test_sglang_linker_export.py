@@ -1,21 +1,13 @@
 """Test real multiprocess Prometheus export without native UCM, SGLang or GPUs.
 
-Run with pytest --noconftest test/test_sglang_linker_export.py. Each case uses a fresh
+Run with pytest --noconftest test/test_linker_export.py. Each case uses a fresh
 interpreter because Prometheus selects its storage mode at import time.
 """
 
 import os
-
-
 import subprocess
-
-
 import sys
-
-
 import textwrap
-
-
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -105,7 +97,9 @@ import bisect, threading
 from ucm.integration.sglang import metrics as io_metrics
 from ucm.shared.metrics import ucmmetrics
 
-config = yaml.safe_load(Path("examples/metrics/metrics_configs_sglang.yaml").read_text(encoding="utf-8"))
+from ucm.default_metrics_config import get_default_sglang_metrics_config
+
+config = get_default_sglang_metrics_config("linker")
 assert config["consumers"] == {"multiproc": True, "vllm_connector": False}
 config["log_interval"] = 0.01
 write_config()
@@ -116,8 +110,7 @@ def update(values):
     with lock:
         observations.append(dict(values))
         for name, v in values.items():
-            base = name.rsplit("_", 1)[0]
-            typ, definition = defs[name] if name in defs else defs[base]
+            typ, definition = defs[name]
             if typ == "counter":
                 snapshot[0][name] = snapshot[0].get(name, 0) + v
             elif typ == "histogram":
@@ -148,14 +141,15 @@ store = IoStore()
 def test_linker_async_adapter_exports_through_shared_multiprocess_registry(tmp_path):
     run_child(
         tmp_path,
-        IO_BOOTSTRAP + r"""
+        IO_BOOTSTRAP
+        + r"""
 import numpy as np
 module("ucm.store.ucmstore_v1", Task=object, UcmKVStoreBaseV1=object)
 from ucm.integration.sglang.ucm_direct_store_adapter import UcmDirectStoreAdapter, UcmLayerTransfer
 
 metrics_logger = io_metrics.create_metrics_logger(
     enabled=True, model_name="linker-model",
-    ranks={"dp_rank": 1, "tp_rank": 2, "pp_rank": 3, "attn_cp_rank": 0},
+    rank_labels={"dp_rank": 1, "tp_rank": 2, "pp_rank": 3},
     launch_config=launch)
 adapter = UcmDirectStoreAdapter(connector_name="test", module_path=None, store_config={}, identity={})
 adapter.metrics_enabled = True
@@ -170,17 +164,18 @@ operation.start()
 tasks = adapter.submit_offload([transfer])
 adapter.wait(tasks)
 operation.finish(True)
-io_metrics.record_metrics({"sglang_linker_load_layer_duration_ms_3": 12.5})
+io_metrics.record_metrics({"linker_load_layer_duration_ms": 12.5})
 io_metrics.shutdown_metrics_logger(metrics_logger)
 assert not metrics_logger.thread.is_alive()
-labels = {"model_name": "linker-model", "worker_id": "dp1_tp2_pp3_attn_cp0"}
-assert value("ucm:sglang_connector_dump_requests_total", **labels) == 1
-assert value("ucm:sglang_connector_dump_bytes_total", **labels) == 32
-assert value("ucm:sglang_linker_offload_completed_total", **labels) == 1
-assert value("ucm:sglang_linker_offload_duration_ms_count", **labels) == 1
-assert value("ucm:sglang_adapter_interface_submit_offload_duration_ms_count", **labels) == 1
-assert "ucm:sglang_adapter_interface_wait_duration_ms_count" not in scrape()
-assert value("ucm:sglang_linker_load_layer_duration_ms_sum", layer="3", **labels) == 12.5
+labels = {"model_name": "linker-model", "dp_rank": "1", "tp_rank": "2", "pp_rank": "3"}
+assert value("ucm:linker_adapter_dump_requests_total", **labels) == 1
+assert value("ucm:linker_adapter_dump_bytes_total", **labels) == 32
+assert value("ucm:linker_offload_completed_total", **labels) == 1
+assert value("ucm:linker_offload_duration_ms_count", **labels) == 1
+assert value("ucm:linker_adapter_interface_submit_offload_duration_ms_count", **labels) == 1
+assert "ucm:linker_adapter_interface_wait_duration_ms_count" not in scrape()
+assert value("ucm:linker_load_layer_duration_ms_sum", **labels) == 12.5
+assert "worker_id=" not in scrape()
 assert "sglang:prefetch_pgs" not in scrape()
 """,
     )

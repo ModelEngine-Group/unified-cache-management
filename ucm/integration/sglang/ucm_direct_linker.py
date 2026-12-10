@@ -109,6 +109,7 @@ class _PrefetchLoad:
     transfers: list[PoolTransfer]
     ready_events: list[object]
     future: Future[bool]
+    observation: LinkerOperation | None = None
 
 
 class UcmDirectLinker(UnifiedCacheLinker):
@@ -241,18 +242,17 @@ class UcmDirectLinker(UnifiedCacheLinker):
         for key in ("enable_metrics", "metrics_config_path"):
             if key in (extra_config or {}):
                 launch_config[key] = extra_config[key]
+        parallel = get_parallel()
+        dp_attention = getattr(parallel, "enable_dp_attention", False)
         self._metrics_logger = create_metrics_logger(
             enabled=getattr(params, "enable_metrics", False),
+            integration="linker",
+            store_pipeline=getattr(self.adapter, "store_pipeline", None),
             model_name=getattr(get_model(), "model_path", ""),
-            ranks={
-                "dp_rank": (
-                    self._attn_dp_rank
-                    if getattr(get_parallel(), "enable_dp_attention", False)
-                    else self._dp_rank
-                ),
-                "tp_rank": self._tp_rank,
-                "pp_rank": params.pp_rank,
-                "attn_cp_rank": params.attn_cp_rank,
+            rank_labels={
+                "dp_rank": parallel.attn_dp_rank if dp_attention else 0,
+                "tp_rank": parallel.attn_tp_rank if dp_attention else parallel.tp_rank,
+                "pp_rank": parallel.pp_rank,
             },
             launch_config=launch_config,
         )
@@ -265,17 +265,14 @@ class UcmDirectLinker(UnifiedCacheLinker):
                 {
                     item["name"]: 0
                     for item in self._metrics_logger.config.get("counter", [])
-                    if item["name"].startswith("sglang_")
+                    if item["name"].startswith("linker_")
                 }
             )
 
     def _record_metrics(self, **values):
         if self._metrics_enabled:
-            record_metrics(
-                {f"sglang_linker_{key}": value for key, value in values.items()}
-            )
+            record_metrics({f"linker_{key}": value for key, value in values.items()})
 
-    @_record_interface_duration
     def _select_store_ranks(self, tp_group: Any, attn_cp_size: int) -> None:
         """Find shared-Cache peers for lookup deduplication and dump partitioning."""
         if (
@@ -353,7 +350,6 @@ class UcmDirectLinker(UnifiedCacheLinker):
         }
         return UcmDirectStoreAdapter.from_config(extra_config or {}, identity)
 
-    @_record_interface_duration
     def _pool_metadata(self) -> list[UcmPoolMetadata]:
         metadata = []
         for bundle in self._bundles:
@@ -560,7 +556,6 @@ class UcmDirectLinker(UnifiedCacheLinker):
                     )
         return layouts
 
-    @_record_interface_duration
     def _entry_layer_rows(
         self,
         entry: DevicePoolEntry,
@@ -575,7 +570,6 @@ class UcmDirectLinker(UnifiedCacheLinker):
         )
         return pointer_matrix, layout.schema
 
-    @_record_interface_duration
     def _page_transfers(
         self,
         transfers: list[PoolTransfer],
@@ -680,16 +674,12 @@ class UcmDirectLinker(UnifiedCacheLinker):
             )
         return result
 
-    @_record_interface_duration
     def _expand(self, transfers: list[PoolTransfer], **kwargs) -> list[PoolTransfer]:
         return self.pool_group.resolve_transfers(transfers, **kwargs)
 
     @_record_interface_duration
     def lookup(self, rid: str, transfers: list[PoolTransfer]) -> list[int]:
-        timings = {}
-        start_timing(timings, "lookup_expand_duration_ms", self._metrics_enabled)
         expanded = self._expand(transfers)
-        finish_timing(timings, "lookup_expand_duration_ms")
         if not expanded:
             return []
         kv_transfer = next(
@@ -705,10 +695,8 @@ class UcmDirectLinker(UnifiedCacheLinker):
             # shared Cache/Posix view.
             self._record_metrics(lookup_skipped_total=1)
             return list(range(1, len(page_keys) + 1))
-        start_timing(timings, "lookup_prepare_duration_ms", self._metrics_enabled)
         lookup_transfers = self._page_transfers(expanded, for_io=False)
         if not lookup_transfers:
-            finish_timing(timings, "lookup_prepare_duration_ms")
             return []
         transfer_keys = tuple(
             (
@@ -734,8 +722,6 @@ class UcmDirectLinker(UnifiedCacheLinker):
             )
         ):
             resume_from_pages = previous.hit_pages
-        finish_timing(timings, "lookup_prepare_duration_ms")
-        started = time.perf_counter() if self._metrics_enabled else None
         lookup_succeeded = False
         try:
             result = self.adapter.lookup(
@@ -756,10 +742,8 @@ class UcmDirectLinker(UnifiedCacheLinker):
             )
             raise
         finally:
-            if started is not None:
-                # Capture adapter latency before constructing or recording metrics.
+            if self._metrics_enabled:
                 values = {
-                    "lookup_duration_ms": (time.perf_counter() - started) * 1000,
                     "lookup_requests_total": 1,
                     "lookup_resumed_total": int(resume_from_pages > 0),
                 }
@@ -770,14 +754,12 @@ class UcmDirectLinker(UnifiedCacheLinker):
                 else:
                     values["lookup_errors_total"] = 1
                 self._record_metrics(**values)
-        start_timing(timings, "lookup_result_duration_ms", self._metrics_enabled)
         self._lookup_progress[rid] = _LookupProgress(
             tuple(page_keys), transfer_keys, result[-1] if result else 0
         )
         self._lookup_progress.move_to_end(rid)
         if len(self._lookup_progress) > _LOOKUP_PROGRESS_MAX_REQUESTS:
             self._lookup_progress.popitem(last=False)
-        finish_timing(timings, "lookup_result_duration_ms")
         return result
 
     @_record_interface_duration
@@ -823,7 +805,8 @@ class UcmDirectLinker(UnifiedCacheLinker):
         self._freeze_gc_once()
         ready_events = self._record_transfer_events()
         future: Future[bool] = Future()
-        self._load_queue.put(_PrefetchLoad(expanded, ready_events, future))
+        observation = LinkerOperation.begin(self._metrics_enabled, "prefetch")
+        self._load_queue.put(_PrefetchLoad(expanded, ready_events, future, observation))
         return future
 
     def cancel_queued_load(self, rid: str) -> bool:
@@ -858,11 +841,21 @@ class UcmDirectLinker(UnifiedCacheLinker):
             events.append(forward_done)
         return events
 
-    @_record_interface_duration
-    def _wait_transfer_events(self, events: list[object]) -> int:
+    def _wait_transfer_events(
+        self, events: list[object], *, measure_load_indices: bool = False
+    ) -> int:
         # Address preparation reads indices on CPU. Only the dependency on
         # earlier device-page use can be delegated to Cache's copy streams.
-        events[0].synchronize()
+        timings = {}
+        start_timing(
+            timings,
+            "load_indices_sync_duration_ms",
+            measure_load_indices and self._metrics_enabled,
+        )
+        try:
+            events[0].synchronize()
+        finally:
+            finish_timing(timings, "load_indices_sync_duration_ms")
         if len(events) == 1:
             return 0
         forward_done = events[1]
@@ -912,7 +905,7 @@ class UcmDirectLinker(UnifiedCacheLinker):
                     counter_index = -1
                     pending = {"prefetch": task.transfers}
                     ready_events = task.ready_events
-                    observation = None
+                    observation = task.observation
                 else:
                     counter_index, pending, ready_events, observation = task
                 if observation is not None:
@@ -920,11 +913,16 @@ class UcmDirectLinker(UnifiedCacheLinker):
                 landed = True
                 active_layer = -1
                 timings = {}
+                prepare_metric = (
+                    "prefetch_prepare_duration_ms"
+                    if prefetch
+                    else "load_prepare_duration_ms"
+                )
                 try:
-                    start_timing(
-                        timings, "load_prepare_duration_ms", self._metrics_enabled
+                    start_timing(timings, prepare_metric, self._metrics_enabled)
+                    prerequisite_handle = self._wait_transfer_events(
+                        ready_events, measure_load_indices=True
                     )
-                    prerequisite_handle = self._wait_transfer_events(ready_events)
                     page_transfers = [
                         transfer
                         for request in pending.values()
@@ -933,7 +931,7 @@ class UcmDirectLinker(UnifiedCacheLinker):
                         )
                     ]
                     prepared_transfers = self.adapter.prepare_load(page_transfers)
-                    finish_timing(timings, "load_prepare_duration_ms")
+                    finish_timing(timings, prepare_metric)
                     # Keep submitting without blocking on an earlier layer.
                     # Reap ready layers between submissions so the first layer
                     # can start computing before the entire batch is submitted.
@@ -945,7 +943,7 @@ class UcmDirectLinker(UnifiedCacheLinker):
                             active_layer = layer
                             start_timing(
                                 timings,
-                                f"load_layer_duration_ms_{layer}",
+                                layer,
                                 self._metrics_enabled,
                             )
                             in_flight[layer] = self.adapter.submit_prepared_load_layer(
@@ -960,7 +958,9 @@ class UcmDirectLinker(UnifiedCacheLinker):
                                     break
                                 self.adapter.wait(in_flight.pop(next_complete))
                                 finish_timing(
-                                    timings, f"load_layer_duration_ms_{next_complete}"
+                                    timings,
+                                    "load_layer_duration_ms",
+                                    timing_key=next_complete,
                                 )
                                 if not prefetch:
                                     self.layer_done_counter.complete(
@@ -973,7 +973,9 @@ class UcmDirectLinker(UnifiedCacheLinker):
                             active_layer = next_complete
                             self.adapter.wait(in_flight.pop(next_complete))
                             finish_timing(
-                                timings, f"load_layer_duration_ms_{next_complete}"
+                                timings,
+                                "load_layer_duration_ms",
+                                timing_key=next_complete,
                             )
                             if not prefetch:
                                 self.layer_done_counter.complete(
@@ -986,7 +988,9 @@ class UcmDirectLinker(UnifiedCacheLinker):
                         # tasks writing into device slots after this batch ends.
                         if active_layer not in in_flight:
                             finish_timing(
-                                timings, f"load_layer_duration_ms_{active_layer}"
+                                timings,
+                                "load_layer_duration_ms",
+                                timing_key=active_layer,
                             )
                         for drain_layer, tasks in in_flight.items():
                             try:
@@ -1005,7 +1009,9 @@ class UcmDirectLinker(UnifiedCacheLinker):
                                 )
                             finally:
                                 finish_timing(
-                                    timings, f"load_layer_duration_ms_{drain_layer}"
+                                    timings,
+                                    "load_layer_duration_ms",
+                                    timing_key=drain_layer,
                                 )
                 except BaseException as error:
                     landed = False
@@ -1024,7 +1030,7 @@ class UcmDirectLinker(UnifiedCacheLinker):
                         list(pending),
                     )
                 finally:
-                    finish_timing(timings, "load_prepare_duration_ms")
+                    finish_timing(timings, prepare_metric)
                     if observation is not None:
                         observation.finish(landed)
                     if prefetch:

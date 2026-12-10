@@ -19,12 +19,15 @@ logger = logging.getLogger(__name__)
 _active_metrics_logger = None
 
 
-def counter_metrics_enabled():
-    """Counter patches sample only while this worker's UCM metrics logger is active."""
-    return _active_metrics_logger is not None
-
-
-def create_metrics_logger(*, enabled, model_name, ranks, launch_config):
+def create_metrics_logger(
+    *,
+    enabled,
+    model_name,
+    launch_config,
+    integration="linker",
+    rank_labels=None,
+    store_pipeline=None,
+):
     """Register once per worker, before Store construction, using SGLang's dir."""
     global _active_metrics_logger
     if not enabled:
@@ -42,11 +45,9 @@ def create_metrics_logger(*, enabled, model_name, ranks, launch_config):
     if config_path:
         config = load_metrics_config(config_path)
     else:
-        from ucm.integration.sglang.default_metrics_config import (
-            get_default_sglang_metrics_config,
-        )
+        from ucm.default_metrics_config import get_default_sglang_metrics_config
 
-        config = get_default_sglang_metrics_config()
+        config = get_default_sglang_metrics_config(integration)
     if not get_metric_definitions(config):
         raise ValueError(f"No UCM metrics defined in {config_path}")
     if not consumer_enabled(config, "multiproc") or consumer_enabled(
@@ -73,13 +74,52 @@ def create_metrics_logger(*, enabled, model_name, ranks, launch_config):
             "UCM metrics already registered in this worker; only one metrics-enabled "
             "connector is supported. Restart the worker before recreating it."
         )
-    worker_id = "_".join(
-        f"{name}{ranks.get(name + '_rank', 0)}"
-        for name in ("dp", "tp", "pp", "attn_cp")
+    metrics_logger = PrometheusStatsLogger(
+        model_name or "", None, config=config, rank_labels=rank_labels
     )
-    metrics_logger = PrometheusStatsLogger(model_name or "", worker_id, config=config)
+    if store_pipeline:
+        from prometheus_client import Gauge
+
+        Gauge(
+            "ucm:sglang_store_info",
+            "Configured UCM Store pipeline for this SGLang integration",
+            ("integration", "pipeline", "model_name"),
+            multiprocess_mode="livemax",
+            registry=None,
+        ).labels(integration, store_pipeline, model_name or "").set(1)
     _active_metrics_logger = metrics_logger
     return metrics_logger
+
+
+def enable_hicache_prefetch_wait_metrics(metrics_logger):
+    """Sample completed scheduler prefetch waits before the first forward."""
+    try:
+        from sglang.srt.observability.req_time_stats import SchedulerReqTimeStats
+
+        original = SchedulerReqTimeStats.set_forward_entry_time
+    except (ImportError, AttributeError):
+        logger.debug("SGLang request prefetch timing unavailable")
+        return
+
+    metrics_logger.hicache_prefetch_wait_enabled = True
+    if getattr(original, "_ucm_hicache_prefetch_wait", False):
+        return
+
+    @wraps(original)
+    def record_first_forward(stats, *args, **kwargs):
+        first_forward = stats.forward_entry_time == 0.0
+        result = original(stats, *args, **kwargs)
+        if first_forward and getattr(
+            _active_metrics_logger, "hicache_prefetch_wait_enabled", False
+        ):
+            wait = getattr(stats, "storage_prefetch_wait_s", None)
+            timer = getattr(stats, "_storage_prefetch_wait", None)
+            if wait is not None and wait > 0 and not getattr(timer, "running", False):
+                record_metrics({"hicache_storage_prefetch_wait_seconds": wait})
+        return result
+
+    record_first_forward._ucm_hicache_prefetch_wait = True
+    SchedulerReqTimeStats.set_forward_entry_time = record_first_forward
 
 
 def shutdown_metrics_logger(metrics_logger):
@@ -121,14 +161,14 @@ class LinkerOperation:
         if not enabled:
             return None
         observation = cls(kind, time.perf_counter())
-        record_metrics({f"sglang_linker_{kind}_operations_total": 1})
+        record_metrics({f"linker_{kind}_operations_total": 1})
         return observation
 
     def start(self):
         record_metrics(
             {
-                f"sglang_linker_{self.kind}_started_total": 1,
-                f"sglang_linker_{self.kind}_queue_duration_ms": max(
+                f"linker_{self.kind}_started_total": 1,
+                f"linker_{self.kind}_queue_duration_ms": max(
                     time.perf_counter() - self.queued_at, 0.0
                 )
                 * 1000,
@@ -140,14 +180,14 @@ class LinkerOperation:
             return
         self.finished = True
         values = {
-            f"sglang_linker_{self.kind}_completed_total": 1,
-            f"sglang_linker_{self.kind}_duration_ms": max(
+            f"linker_{self.kind}_completed_total": 1,
+            f"linker_{self.kind}_duration_ms": max(
                 time.perf_counter() - self.queued_at, 0.0
             )
             * 1000,
         }
         if not success:
-            values[f"sglang_linker_{self.kind}_errors_total"] = 1
+            values[f"linker_{self.kind}_errors_total"] = 1
         record_metrics(values)
 
 
@@ -180,7 +220,7 @@ def measure_io(enabled: bool, is_set: bool, pages: int, byte_count: Callable[[],
         raise
     finally:
         elapsed = max(time.perf_counter() - started, 0.0)
-        prefix = "sglang_connector_dump" if is_set else "sglang_connector_load"
+        prefix = "hicache_dump" if is_set else "hicache_load"
         values = {
             f"{prefix}_requests_total": 1,
             f"{prefix}_duration_ms": elapsed * 1000,
@@ -202,16 +242,17 @@ def measure_io(enabled: bool, is_set: bool, pages: int, byte_count: Callable[[],
 
             ucmmetrics.update_stats(values)
         except Exception:
-            logger.warning(
-                "Failed to record SGLang connector I/O metrics", exc_info=True
-            )
+            logger.warning("Failed to record HiCache Store I/O metrics", exc_info=True)
 
 
 def _record_interface_duration(func):
     """Measure synchronous call time only, including exceptional returns."""
     owner, method = func.__qualname__.split(".")[-2:]
-    scope = "adapter" if owner == "UcmDirectStoreAdapter" else "linker"
-    name = f"sglang_{scope}_interface_{method.lstrip('_')}_duration_ms"
+    scope = {
+        "UcmDirectStoreAdapter": "linker_adapter",
+        "UnifiedCacheStore": "hicache",
+    }.get(owner, "linker")
+    name = f"{scope}_interface_{method.lstrip('_')}_duration_ms"
 
     @wraps(func)
     def wrapper(self, *args, **kwargs):
@@ -242,9 +283,7 @@ def measure_phase(enabled, name, timings=None):
         ended = time.perf_counter()
         if timings is not None:
             timings[name] = {"started": started, "ended": ended}
-        record_metrics(
-            {f"sglang_linker_{name}_duration_ms": max(0.0, ended - started) * 1000}
-        )
+        record_metrics({f"linker_{name}_duration_ms": max(0.0, ended - started) * 1000})
 
 
 def start_timing(timings, name, enabled):
@@ -252,8 +291,8 @@ def start_timing(timings, name, enabled):
         timings[name] = time.perf_counter()
 
 
-def finish_timing(timings, name):
-    started = timings.pop(name, None)
+def finish_timing(timings, name, *, timing_key=None):
+    started = timings.pop(name if timing_key is None else timing_key, None)
     if started is not None:
         ended = time.perf_counter()
-        record_metrics({f"sglang_linker_{name}": max(0.0, ended - started) * 1000})
+        record_metrics({f"linker_{name}": max(0.0, ended - started) * 1000})
