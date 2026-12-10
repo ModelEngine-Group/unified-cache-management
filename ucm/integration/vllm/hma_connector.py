@@ -2515,6 +2515,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             event_handle,
             commit=commit,
         )
+        self._note_dump_lookup_keys(block_ids_by_request, failed_reqs)
         return FAWADumpTask(
             label=label,
             store=store,

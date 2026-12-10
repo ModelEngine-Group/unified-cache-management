@@ -105,6 +105,8 @@ class HLAWorkerMetadata(UCMWorkerMetadata):
         self.load_failed_reqs.update(other.load_failed_reqs)
         self.missing_reqs.update(other.missing_reqs)
         self.missing_blocks.update(other.missing_blocks)
+        self.refused_lookup_blocks.update(other.refused_lookup_blocks)
+        self.committed_lookup_blocks.update(other.committed_lookup_blocks)
         # Stage keys are disjoint, so the MLA union already spans stages.
         if self.is_mla:
             self.dump_succeeded_blocks.update(other.dump_succeeded_blocks)
@@ -3557,9 +3559,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         if not failed or not store_ids:
             return None
         owners = self._dump_store_owners
-        flags = [
-            not (owners.get(block_id, set()) & failed) for block_id in store_ids
-        ]
+        flags = [not (owners.get(block_id, set()) & failed) for block_id in store_ids]
         if all(flags):
             return None
         return flags
@@ -3889,6 +3889,10 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                     ptrs,
                     event_handle,
                     commit=self._discard_commit_flags(scoped_ucm_ids),
+                )
+                self._note_dump_lookup_keys(
+                    block_ids_by_request,
+                    self._discard_dump_reqs | self._failure_req_ids,
                 )
             except Exception as e:
                 logger.error(f"dump kv cache failed. {type(e).__name__}: {e}")
@@ -4544,6 +4548,11 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
         self._wait_dump_tasks()
 
         self._record_load_bytes()
+        if self._dump_plan is not None and self.is_save:
+            self._note_dump_lookup_keys(
+                self._dump_plan[4],
+                self._discard_dump_reqs | self._failure_req_ids,
+            )
         if not self.is_save:
             self._dump_tasks.clear()
             self._dump_plan = None

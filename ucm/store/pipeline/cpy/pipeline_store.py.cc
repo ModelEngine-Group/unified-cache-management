@@ -151,8 +151,8 @@ class PipelineStore {
         if (commit != nullptr) {
             BufferArrayView<uint8_t> commitArr{*commit};
             if (commitArr.num != idArr.num) {
-                ThrowIfFailed(Status::InvalidParam("invalid commit dim: {},{}", commitArr.num,
-                                                   idArr.num));
+                ThrowIfFailed(
+                    Status::InvalidParam("invalid commit dim: {},{}", commitArr.num, idArr.num));
             }
             commitFlags = commitArr.data;
             commitNum = commitArr.num;
