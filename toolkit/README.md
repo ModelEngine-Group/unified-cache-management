@@ -24,11 +24,20 @@ Use `--mode inspect` for structure checks or `--mode roundtrip` for storage IO.
 See the [sglang-model-check README](ucm_toolkit/tools/sglang_model_check/README.md)
 for usage and validation scope.
 
+## KV cache inspection
 
-`kv-cache-check` scans completed Posix KV blocks using a versioned layout JSON
-exported by the serving Connector. It runs with Toolkit and NumPy alone.
+`kv-cache-check` uses the versioned JSON exported by a serving Connector to
+scan completed Posix KV blocks. It runs with Toolkit and NumPy alone.
+
+To install from the repository root and inspect a backend:
 
 ```sh
-pip install 'ucm-toolkit[kv-cache-check]'
+python -m pip install './toolkit[kv-cache-check]'
+ucm-toolkit doctor kv-cache-check
+ucm-toolkit run kv-cache-check --help
 ucm-toolkit run kv-cache-check --metadata "$KV_META_JSON" --jobs 4 "$KV_BACKEND"
 ```
+
+Set `KV_BACKEND` to the backend directory and `KV_META_JSON` to the matching
+file in its `.ucm_kv_metadata/` directory. For Connector setup, single-block
+examples and exit codes, see the [KV cache check guide](../examples/kv_cache_metadata/README.md).
