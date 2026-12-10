@@ -478,8 +478,30 @@ def _write_backend_metadata(metadata):
     return paths
 
 
-def write_layout_metadata(connector, label, store_config, layout):
+def _is_metadata_writer(connector, store_config):
+    """Choose one worker per pipeline stage for shared Posix metadata."""
     if store_config.get("store_pipeline") not in POSIX_PIPELINES:
+        return False
+
+    parallel = connector._vllm_config.parallel_config
+    if parallel.data_parallel_rank != 0:
+        return False
+
+    if parallel.tensor_parallel_size > 1:
+        from vllm.distributed.parallel_state import get_tp_group
+
+        if get_tp_group().rank_in_group != 0:
+            return False
+
+    if getattr(parallel, "prefill_context_parallel_size", 1) > 1:
+        from vllm.distributed.parallel_state import get_pcp_group
+
+        return get_pcp_group().rank_in_group == 0
+    return True
+
+
+def write_layout_metadata(connector, label, store_config, layout):
+    if not _is_metadata_writer(connector, store_config):
         return []
     return _write_backend_metadata(
         build_layout_metadata(connector, label, store_config, layout)
@@ -487,6 +509,6 @@ def write_layout_metadata(connector, label, store_config, layout):
 
 
 def write_fawa_metadata(connector, label, store_config):
-    if store_config.get("store_pipeline") not in POSIX_PIPELINES:
+    if not _is_metadata_writer(connector, store_config):
         return []
     return _write_backend_metadata(build_fawa_metadata(connector, label, store_config))
