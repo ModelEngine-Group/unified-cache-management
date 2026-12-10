@@ -107,13 +107,10 @@ class UCMECWorkerMetadata(ECConnectorWorkerMetadata):
     failed_load_ids: set[str] = field(default_factory=set)
     failed_save_ids: set[str] = field(default_factory=set)
 
-    def aggregate(
-        self, other: ECConnectorWorkerMetadata
-    ) -> UCMECWorkerMetadata:
+    def aggregate(self, other: ECConnectorWorkerMetadata) -> UCMECWorkerMetadata:
         if not isinstance(other, UCMECWorkerMetadata):
             raise TypeError(
-                "UCMECWorkerMetadata cannot aggregate "
-                f"{type(other).__name__}."
+                "UCMECWorkerMetadata cannot aggregate " f"{type(other).__name__}."
             )
         return UCMECWorkerMetadata(
             failed_load_ids=self.failed_load_ids | other.failed_load_ids,
@@ -145,9 +142,7 @@ def _configured_encoder_width(model: Any) -> int:
     layers = getattr(vision, "deepstack_visual_indexes", None)
     output_width = getattr(vision, "out_hidden_size", None)
     if layers and output_width is not None:
-        return _positive_int("vision out_hidden_size", output_width) * (
-            1 + len(layers)
-        )
+        return _positive_int("vision out_hidden_size", output_width) * (1 + len(layers))
     return _positive_int(
         "encoder input embedding width", model.get_inputs_embeds_size()
     )
@@ -183,9 +178,7 @@ def resolve_configured_encoder_widths(
         return None, {}
     if isinstance(explicit, dict):
         if not explicit:
-            raise ValueError(
-                "encoder_cache_hidden_dim mapping must not be empty."
-            )
+            raise ValueError("encoder_cache_hidden_dim mapping must not be empty.")
         by_modality: dict[str, int] = {}
         for modality, width in explicit.items():
             if not isinstance(modality, str) or not modality:

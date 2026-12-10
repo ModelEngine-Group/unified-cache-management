@@ -34,8 +34,8 @@ from ucm.integration.vllm.ec.common import (
     PendingSaveHandle,
     UCMECConfig,
     UCMECConnectorMetadata,
-    UCMEncoderCacheError,
     UCMECWorkerMetadata,
+    UCMEncoderCacheError,
 )
 from ucm.integration.vllm.ec.store_adapter import UCMStoreV1Adapter
 from ucm.logger import init_logger
@@ -147,9 +147,7 @@ class ECWorker:
         self, finished_req_ids: set[str]
     ) -> tuple[set[str] | None, set[str] | None]:
         del finished_req_ids
-        step_peak = max(
-            self._step_peak_inflight_saves, len(self._pending_saves)
-        )
+        step_peak = max(self._step_peak_inflight_saves, len(self._pending_saves))
         try:
             self._drain_pending_saves()
         finally:
