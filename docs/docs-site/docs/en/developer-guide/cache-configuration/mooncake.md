@@ -112,7 +112,7 @@ buffer pool is derived from stream count and tensor size, unless
 `host_buf_pool_size` is explicitly set. `replica_num` defaults to 1 and must be
 positive. Replica count is not a persistence policy.
 
-The vLLM adapter and Mooncake stage have different shared-buffer settings: `share_buffer_capacity_gb` belongs to Mooncake. When the adapter enables shared buffers, its preflight reads `cache_buffer_capacity_gb` and uses 128 GiB if it is omitted. This does not size the Mooncake buffer. Check shared memory against the effective startup configuration; the example does not override that preflight capacity.
+Use `share_buffer_capacity_gb` for the Mooncake stage's shared buffer. If the pipeline also includes Cache2, configure its per-rank budget with `cache_buffer_capacity_gb_per_rank`.
 
 ## Original GLM deployment commands
 

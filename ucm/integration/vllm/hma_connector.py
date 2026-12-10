@@ -1695,13 +1695,6 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             config["posix_capacity_gb"] = int(config["posix_capacity_gb"]) // 2
         return name, module_path, config
 
-    def _set_default_shm_buffer_capacity(self, config: dict[str, object]) -> None:
-        configure_cache_capacity(
-            config,
-            self._vllm_config,
-            stores_per_dp=2,
-        )
-
     @staticmethod
     def _namespace_storage_backends(
         config: dict[str, object],
@@ -1756,10 +1749,13 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         name, module_path, config = self._base_store_config(store_suffix)
         config["local_rank_size"] = self._get_world_size()
         self._configure_numa_placement(config)
+        config["device_id"] = (
+            self.device_id if self._role == KVConnectorRole.WORKER else -1
+        )
         if label == "WA":
             # WA loads one boundary snapshot per request.
             config.setdefault("cache_load_exclusive_buffer_number", 512)
-        self._set_default_shm_buffer_capacity(config)
+        configure_cache_capacity(config, self._vllm_config, store=label)
         if label == "FA":
             config.setdefault("cache_io_aggregation", True)
         else:
@@ -1767,7 +1763,6 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         if self._role == KVConnectorRole.WORKER:
             if tensor_size_list is None:
                 raise RuntimeError(f"Worker FAWA {label} store needs tensor sizes.")
-            config["device_id"] = self.device_id
             group_ids = self.fa_group_ids if label == "FA" else self.window_group_ids
             buffer_addrs, buffer_sizes = self._store_gpu_buffers(group_ids)
             config["gpu_kv_buffer_addrs"] = buffer_addrs

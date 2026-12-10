@@ -12,6 +12,7 @@ import re
 import subprocess
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from functools import lru_cache
 from itertools import accumulate
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -21,6 +22,27 @@ from vllm.platforms import current_platform
 from ucm.logger import init_logger
 
 logger = init_logger(__name__)
+
+
+@lru_cache(maxsize=1)
+def _ascend_device_family() -> Optional[str]:
+    try:
+        try:
+            from vllm_ascend.device.device_config import get_ascend_device_type
+        except ImportError:
+            from vllm_ascend.utils import get_ascend_device_type
+
+        return get_ascend_device_type().name
+    except (ImportError, AttributeError, RuntimeError, ValueError):
+        return None
+
+
+def get_cache_device_family() -> str:
+    if current_platform.device_type == "npu":
+        return _ascend_device_family() or "unknown"
+    if current_platform.is_cuda():
+        return "CUDA"
+    return current_platform.device_type or "unknown"
 
 
 class Device(ABC):
@@ -638,12 +660,7 @@ class NpuDevice(Device):
 
     @staticmethod
     def _is_ascend_a5() -> bool:
-        try:
-            from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
-
-            return get_ascend_device_type() == AscendDeviceType.A5
-        except (ImportError, AttributeError):
-            return False
+        return _ascend_device_family() == "A5"
 
     def _get_topo_numa_node(self, device_ordinal: int) -> Optional[int]:
         try:

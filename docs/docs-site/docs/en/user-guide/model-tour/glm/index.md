@@ -59,7 +59,6 @@
           store_pipeline: "Cache|Posix"
           storage_backends: "/data/ucm/cache"
           io_direct: false
-          cache_buffer_capacity_gb: 64
           posix_capacity_gb: 0
           use_gdr: false
 
@@ -72,7 +71,6 @@
     ```
 
     - `Cache|Posix` transfers KV data through host memory and persists it under `/data/ucm/cache`.
-    - `cache_buffer_capacity_gb: 64` sets the host cache buffer budget.
     - `posix_capacity_gb: 0` disables capacity-based Posix garbage collection; it does not disable filesystem writes.
 
     For parameter definitions, see [Configuration Parameters](../../../reference/config-parameters.md).
@@ -201,7 +199,6 @@
           store_pipeline: "Cache|Posix"
           storage_backends: "/data/ucm/cache"
           io_direct: false
-          cache_buffer_capacity_gb: 64
           posix_capacity_gb: 0
           use_gdr: false
 
@@ -214,7 +211,6 @@
     ```
 
     - `Cache|Posix` transfers KV data through host memory and persists it under `/data/ucm/cache`.
-    - `cache_buffer_capacity_gb: 64` sets the host cache buffer budget.
     - `posix_capacity_gb: 0` disables capacity-based Posix garbage collection; it does not disable filesystem writes.
 
     For parameter definitions, see [Configuration Parameters](../../../reference/config-parameters.md).

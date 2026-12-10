@@ -29,7 +29,6 @@ ucm_connectors:
     ucm_connector_config:
       store_pipeline: "Cache|Posix"
       storage_backends: "/mnt/ucm-shared"
-      cache_buffer_capacity_gb: 32
 enable_event_sync: true
 use_layerwise: false
 ```

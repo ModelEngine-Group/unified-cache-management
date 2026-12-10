@@ -2,68 +2,65 @@
 
 from typing import Any
 
+from ucm.integration.vllm.device import get_cache_device_family
 from ucm.logger import init_logger
 
 logger = init_logger(__name__)
 
+_DEFAULT_CAPACITY_GIB_PER_RANK = {"A2": 20, "A3": 10, "A5": 50, "CUDA": 20}
+
 
 def configure_cache_capacity(
-    config: dict[str, Any], vllm_config: Any, stores_per_dp: int = 1
+    config: dict[str, Any],
+    vllm_config: Any,
+    *,
+    store: str = "KV",
+    pp_rank: int | None = None,
 ) -> None:
-    """Split the configured budget across the applicable Cache stores.
-
-    Dense and externally launched DP replicas each provide their own budget.
-    vLLM-managed MoE DP uses a node budget shared by the local replicas.
-    """
-    capacity = config.get("cache_buffer_capacity_gb")
+    """Translate a worker's budget into the native store's local domain budget."""
+    device_family = get_cache_device_family()
+    capacity = config.pop("cache_buffer_capacity_gb_per_rank", None)
+    source = "explicit_config"
     if capacity is None:
-        capacity = 160
-    capacity = int(capacity)
-    # Zero selects the C++ Cache default; never pass a rounded-down zero back.
-    if capacity == 0:
-        capacity = 160
-    parallel = vllm_config.parallel_config
-    model_config = getattr(vllm_config, "model_config", None)
-    dense = getattr(model_config, "is_moe", None) is False
-    executor_backend = getattr(parallel, "distributed_executor_backend", None)
-    external_dp = (
-        getattr(parallel, "data_parallel_external_lb", False)
-        or executor_backend == "external_launcher"
-    )
-    per_replica = dense or external_dp
-    local_dp_size = (
-        1 if per_replica else int(getattr(parallel, "data_parallel_size_local", 1))
-    )
-    if local_dp_size <= 0 or stores_per_dp <= 0:
+        capacity = _DEFAULT_CAPACITY_GIB_PER_RANK.get(device_family, 20)
+        source = "platform_default"
+    minimum = 2 if store in ("FA", "WA") else 1
+    if type(capacity) is not int or capacity < minimum:
         raise ValueError(
-            f"Invalid Cache capacity partition: local_dp_size={local_dp_size}, "
-            f"stores_per_dp={stores_per_dp}."
+            "cache_buffer_capacity_gb_per_rank must be an integer >= "
+            f"{minimum} for the {store} store, got {capacity!r}."
         )
-    divisor = local_dp_size * stores_per_dp
-    per_store = capacity // divisor
-    if per_store < 1:
-        raise ValueError(
-            f"cache_buffer_capacity_gb={capacity} is too small for "
-            f"local_dp_size={local_dp_size}, stores_per_dp={stores_per_dp}, "
-            f"set at least {divisor}GB."
+    rank_count = config["local_rank_size"]
+    if rank_count <= 0:
+        raise ValueError(f"Invalid Cache local_rank_size={rank_count}.")
+    per_rank = capacity
+    if store == "FA":
+        per_rank = (capacity + 1) // 2
+    elif store == "WA":
+        per_rank = capacity // 2
+
+    # Overwrite any obsolete YAML value with the native domain capacity.
+    domain_capacity = per_rank * rank_count
+    config["cache_buffer_capacity_gb"] = domain_capacity
+    device_id = config.get("device_id", -1)
+    if device_id >= 0 and "Cache" in config.get("store_pipeline", "Cache").split("|"):
+        parallel = vllm_config.parallel_config
+        logger.info(
+            "Cache capacity planned: platform=%s source=%s dp_index=%s pp_rank=%s "
+            "store=%s unique_id=%s worker_rank=%s device_id=%s local_rank_size=%s "
+            "per_rank_gib=%s store_capacity_gib=%s.",
+            device_family,
+            source,
+            cache_dp_index(parallel),
+            pp_rank,
+            store,
+            config["unique_id"],
+            parallel.rank,
+            device_id,
+            rank_count,
+            per_rank,
+            domain_capacity,
         )
-    if per_replica:
-        logger.warning_once(
-            "For external load balancing (launched with --data-parallel-rank) "
-            "and Dense models (e.g. Qwen3.8-27B), cache_buffer_capacity_gb is the "
-            "Cache capacity in GiB per DP replica. Set it to "
-            "160 / the number of DP replicas on this node."
-        )
-    config["cache_buffer_capacity_gb"] = per_store
-    logger.info(
-        "Cache capacity: configured=%sGB, local_dp_size=%s, stores_per_dp=%s, "
-        "per_store=%sGB, per_replica=%s.",
-        capacity,
-        local_dp_size,
-        stores_per_dp,
-        per_store,
-        per_replica,
-    )
 
 
 def cache_dp_index(parallel: Any) -> int:
@@ -79,6 +76,28 @@ def cache_rank_count(parallel: Any) -> int:
     if count <= 0:
         raise ValueError(f"Invalid Cache worker count: world={world}, local={local}.")
     return count
+
+
+def cache_stage_rank_count(parallel: Any, pp_rank: int) -> int:
+    """Count the stage workers belonging to the local Cache domain."""
+    local_ranks = cache_rank_count(parallel)
+    # DCP reuses the TP/PCP grid without adding workers.
+    stage_width = parallel.tensor_parallel_size * getattr(
+        parallel, "prefill_context_parallel_size", 1
+    )
+    if (
+        getattr(parallel, "distributed_executor_backend", None) == "mp"
+        and getattr(parallel, "nnodes_within_dp", 1) > 1
+    ):
+        # MultiprocExecutor assigns each host a contiguous rank interval.
+        node_start = parallel.node_rank_within_dp * local_ranks
+        stage_start = pp_rank * stage_width
+        overlap = min(node_start + local_ranks, stage_start + stage_width) - max(
+            node_start, stage_start
+        )
+        if overlap > 0:
+            return overlap
+    return min(stage_width, local_ranks)
 
 
 def _fallback_numa_rank(device_id: int) -> int:
