@@ -2614,7 +2614,12 @@ class UCMDirectConnector(KVConnectorBase_V1):
         if req_meta.token_processed < req_meta.num_token_ids:
             start_idx = req_meta.token_processed // self.block_size
             dump_block_start = start_idx
-            end_idx = (req_meta.token_processed + new_tokens) // self.block_size
+            # Lookahead hashes stop one block early when the prompt tail cannot
+            # complete a key; keep the key and block slices on the same end.
+            end_idx = min(
+                (req_meta.token_processed + new_tokens) // self.block_size,
+                len(ucm_block_ids) // self.cp_world_size,
+            )
             dump_ucm_block_ids = ucm_block_ids[
                 start_idx * self.cp_world_size : end_idx * self.cp_world_size
             ]
