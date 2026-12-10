@@ -1658,6 +1658,10 @@ class UCMWorkerMetadata(KVConnectorWorkerMetadata):
     dump_succeeded_by_stage: dict[int, set[bytes]] = field(default_factory=dict)
     # Pipeline layer IDs (e.g. "pipeline/0:PosixStore") locally unhealthy on any worker.
     unhealthy_layers: set[str] = field(default_factory=set)
+    # Lookup keys hidden after a failed load, and keys released by a later
+    # commit=true dump. These are rank0 / context hashes, not per-rank store keys.
+    refused_lookup_blocks: set[bytes] = field(default_factory=set)
+    committed_lookup_blocks: set[bytes] = field(default_factory=set)
 
     def mark_failed(self, req_id: str) -> None:
         """Record a failed load request from this worker."""
@@ -1675,6 +1679,8 @@ class UCMWorkerMetadata(KVConnectorWorkerMetadata):
         self.missing_reqs.update(other.missing_reqs)
         self.missing_blocks.update(other.missing_blocks)
         self.unhealthy_layers.update(other.unhealthy_layers)
+        self.refused_lookup_blocks.update(other.refused_lookup_blocks)
+        self.committed_lookup_blocks.update(other.committed_lookup_blocks)
         # Every PP stage reports the same keys (data is isolated by directory),
         # so each rule below spans all stages. Stages that dump disjoint keys
         # aggregate in their own subclass (HLAWorkerMetadata).
@@ -1935,6 +1941,28 @@ class UCMDirectConnector(KVConnectorBase_V1):
         if self.is_mla or self.tp_rank % self.tp_size == 0:
             return ucm_block_ids
         return [self.request_hasher(block_id) for block_id in ucm_block_ids]
+
+    def _note_dump_lookup_keys(
+        self,
+        block_ids_by_request: dict[str, set[bytes]],
+        failed_reqs: set[str],
+    ) -> None:
+        """Record this step's lookup keys for the scheduler filter.
+
+        Keys are the rank0 / context hashes in ``block_ids_by_request``, not
+        the per-rank store keys. A key owned by any failed request stays
+        refused for the rest of the step.
+        """
+        meta = self._connector_worker_meta
+        for request_id, keys in block_ids_by_request.items():
+            lookup_keys = set(keys)
+            if request_id in failed_reqs:
+                meta.refused_lookup_blocks.update(lookup_keys)
+                meta.committed_lookup_blocks.difference_update(lookup_keys)
+            else:
+                meta.committed_lookup_blocks.update(
+                    lookup_keys - meta.refused_lookup_blocks
+                )
 
     def _create_store(
         self,
@@ -3074,6 +3102,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
                     event_handle,
                     commit=commit,
                 )
+                self._note_dump_lookup_keys(block_ids_by_request, failed_reqs)
             except Exception as e:
                 logger.error(f"dump kv cache failed. {type(e).__name__}: {e}")
                 if self.enable_event_sync and event_handle and self.device is not None:
@@ -3124,6 +3153,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
 
     def build_connector_worker_meta(self) -> UCMWorkerMetadata | None:
         """Return worker events accumulated since the last call."""
+        meta = self._connector_worker_meta
         unhealthy_layers: set[str] = set()
         for store in self._get_stores():
             unhealthy_layers.update(store.get_unhealthy_layers())
@@ -3135,14 +3165,15 @@ class UCMDirectConnector(KVConnectorBase_V1):
         )
         if (
             not self._rank_consistency.enabled
-            and not self._connector_worker_meta.load_failed_reqs
+            and not meta.load_failed_reqs
+            and not meta.refused_lookup_blocks
+            and not meta.committed_lookup_blocks
             and not has_health_update
         ):
             return None
         self._last_reported_unhealthy_layers = set(unhealthy_layers)
-        self._connector_worker_meta.unhealthy_layers = unhealthy_layers
-        self._rank_consistency.update_worker_meta(self._connector_worker_meta)
-        meta = self._connector_worker_meta
+        meta.unhealthy_layers = unhealthy_layers
+        self._rank_consistency.update_worker_meta(meta)
         self._connector_worker_meta = type(meta)(is_mla=meta.is_mla)
         meta.pp_rank = get_pp_group().rank_in_group
         return meta
@@ -3167,7 +3198,10 @@ class UCMDirectConnector(KVConnectorBase_V1):
                     "Scheduler re-enabled lookup for previously bypassed store layers."
                 )
             self._bypassed_layers = set(meta.unhealthy_layers)
+        # A refused dump must not clear a NotFound mark for the same hash.
+        meta.dump_succeeded_blocks.difference_update(meta.refused_lookup_blocks)
         self._rank_consistency.apply_worker_meta(meta)
+        self._rank_consistency.apply_lookup_filter(meta)
         for req_id in meta.load_failed_reqs:
             req_meta = self.requests_meta.get(req_id)
             if req_id in meta.missing_reqs and req_meta is not None:
@@ -3382,6 +3416,7 @@ class UCMLayerWiseConnector(UCMDirectConnector):
                 event_handle,
                 commit=commit,
             )
+            self._note_dump_lookup_keys(block_ids_by_request, self._failure_req_ids)
             self._pending_dump_tasks.append(
                 PendingDumpTask(
                     task=task,

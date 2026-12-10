@@ -100,6 +100,8 @@ class RankConsistencyManager:
         self._tracker = (
             RankConsistencyTracker() if is_scheduler and self.enabled else None
         )
+        # Hides lookup keys after a failed load even when rank consistency is off.
+        self._refused_lookup: set[bytes] | None = set() if is_scheduler else None
         self._missing_reqs: set[str] = set()
         self._missing_blocks: set[bytes] = set()
         self._dump_succeeded_blocks: set[bytes] = set()
@@ -114,7 +116,10 @@ class RankConsistencyManager:
 
     def lookup_on_prefix(self, store: UcmKVStoreBaseV1, block_ids: list[bytes]) -> int:
         """Exclude known-missing blocks before forwarding a prefix lookup."""
+        block_ids = self._prefix_without_refused(block_ids)
         if not self.enabled:
+            if not block_ids:
+                return -1
             return store.lookup_on_prefix(block_ids)
         if self._tracker is not None:
             block_ids = self._tracker.valid_prefix(block_ids)
@@ -129,12 +134,10 @@ class RankConsistencyManager:
         continues to the left.  At most one re-query per known-missing hit
         is issued; in practice the inconsistent set is small.
         """
-        if not self.enabled:
-            return store.lookup_on_reverse(block_ids)
-        if self._tracker is None or not block_ids:
+        if not block_ids or (not self.enabled and not self._refused_lookup):
             return store.lookup_on_reverse(block_ids)
         result = store.lookup_on_reverse(block_ids)
-        while result >= 0 and block_ids[result] in self._tracker:
+        while result >= 0 and self._lookup_hidden(block_ids[result]):
             if result == 0:
                 return -1
             result = store.lookup_on_reverse(block_ids[:result])
@@ -143,12 +146,36 @@ class RankConsistencyManager:
     def lookup_all(self, store: UcmKVStoreBaseV1, block_ids: list[bytes]) -> list[bool]:
         """Mask known-missing blocks after forwarding an exact lookup."""
         results = store.lookup(block_ids)
-        if self._tracker is None:
+        if self._tracker is None and not self._refused_lookup:
             return results
         return [
-            False if block_id in self._tracker else result
+            False if self._lookup_hidden(block_id) else result
             for block_id, result in zip(block_ids, results)
         ]
+
+    def apply_lookup_filter(self, worker_meta: Any) -> None:
+        """Hide lookup keys from a failed load until a commit=true dump."""
+        refused_lookup = self._refused_lookup
+        if refused_lookup is None:
+            return
+        reported_refused = worker_meta.refused_lookup_blocks
+        reported_committed = worker_meta.committed_lookup_blocks - reported_refused
+        refused_lookup.difference_update(reported_committed)
+        refused_lookup.update(reported_refused)
+
+    def _prefix_without_refused(self, block_ids: list[bytes]) -> list[bytes]:
+        refused = self._refused_lookup
+        if not refused:
+            return block_ids
+        for index, block_id in enumerate(block_ids):
+            if block_id in refused:
+                return block_ids[:index]
+        return block_ids
+
+    def _lookup_hidden(self, block_id: bytes) -> bool:
+        if self._refused_lookup is not None and block_id in self._refused_lookup:
+            return True
+        return self.enabled and self._tracker is not None and block_id in self._tracker
 
     def submit_load(
         self,
