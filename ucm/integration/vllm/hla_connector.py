@@ -3312,7 +3312,9 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             }
             for (gid, boundary), block_id in checkpoints.items():
                 group = self.group_manager.groups_by_id[gid]
-                if not group.is_mamba_align or boundary > req_meta.num_token_ids:
+                # Mamba-align and PLE key their boundary state the same way,
+                # and the engine offers both through boundary_state_offloads.
+                if not group.is_state_hash or boundary > req_meta.num_token_ids:
                     continue
                 if boundary % self.group_manager.lcm_block_size != 0:
                     key = self.group_manager.compute_mamba_align_state_hash_at_boundary(
