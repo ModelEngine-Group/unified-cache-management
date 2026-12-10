@@ -93,7 +93,7 @@ def test_async_lookup_submits_without_waiting_and_reset_drains(linker, monkeypat
         running = linker.submit_lookup("running", transfers())
         assert started.wait(2) and not running.done()
         assert linker.submit_lookup("cancelled", transfers()).cancel()
-        queued = linker.submit_lookup("queued", transfers())
+        queued = linker.submit_lookup("queued", transfers(), peer_hint="peer-a")
         resetting = threading.Thread(target=linker.reset)
         resetting.start()
         assert draining.wait(2) and resetting.is_alive()

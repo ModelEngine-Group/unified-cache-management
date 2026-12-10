@@ -618,8 +618,9 @@ class UcmDirectLinker(UnifiedCacheLinker):
         return self._lookup(rid, transfers, track_progress=True)
 
     def submit_lookup(
-        self, rid: str, transfers: list[PoolTransfer]
+        self, rid: str, transfers: list[PoolTransfer], peer_hint: object | None = None
     ) -> Future[list[int]] | None:
+        """Probe the configured UCM store. Peer routing hints are ignored."""
         if self._closed:
             return None
         if self._lookup_thread is None:
