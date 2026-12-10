@@ -60,7 +60,11 @@ class PrometheusStatsLogger:
         if _metric_mappings:
             logger.warning("Metrics are already registered, skipping re-registration.")
             return
-        self.config = load_metrics_config(config_path)
+        self.config = (
+            dict(config_path)
+            if isinstance(config_path, dict)
+            else load_metrics_config(config_path)
+        )
         self.metric_definitions = get_metric_definitions(self.config)
         if not self.metric_definitions:
             return
@@ -230,7 +234,10 @@ class PrometheusStatsLogger:
 
     def shutdown(self):
         self.is_running = False
-        self.thread.join()
+        thread = getattr(self, "thread", None)
+        if thread is not None:
+            thread.join()
+            self.thread = None
 
     def __del__(self):
         try:

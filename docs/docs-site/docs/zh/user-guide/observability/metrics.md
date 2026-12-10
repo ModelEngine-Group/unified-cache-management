@@ -146,7 +146,7 @@ UCM 提供这些仪表板：
 | --- | --- |
 | `examples/metrics/grafana_vllm.json` | vLLM 请求延迟、令牌吞吐量、调度器状态和缓存状态 |
 | `examples/metrics/grafana_store.json` | Store 查找、加载、写出、带宽和缓存活动 |
-| `examples/metrics/grafana_connector.json` | Connector 查找/加载/保存请求计数、块计数、持续时间、吞吐量和错误 |
+| `examples/metrics/grafana_connector.json` | Connector 查找/加载/保存请求计数、块计数、持续时间、吞吐量和错误；最底部另附默认折叠的 `Encoder Cache Connector (EC)` 分组（展开可看全部 29 项 `ec_*` 指标） |
 
 ## 用终端查看指标
 

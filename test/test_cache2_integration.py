@@ -347,7 +347,7 @@ def test_dp_isolation_does_not_restart_numa_slices():
 @pytest.mark.parametrize("worker", [False, True])
 @pytest.mark.parametrize("local_dp_size", [1, 2])
 def test_ec_store_configures_capacity_and_local_geometry(worker, local_dp_size):
-    path = ROOT / "ucm/integration/vllm/ucm_ec_connector.py"
+    path = ROOT / "ucm/integration/vllm/ec/store_adapter.py"
     method = next(
         node
         for node in ast.parse(path.read_text(encoding="utf-8")).body
@@ -360,6 +360,7 @@ def test_ec_store_configures_capacity_and_local_geometry(worker, local_dp_size):
         "Any": object,
         "VllmConfig": object,
         "EncoderCacheLayout": object,
+        "UCMECConfig": type("UCMECConfig", (), {}),
         "UcmKVStoreBaseV1": object,
         "ECConnectorRole": roles,
         "UcmConnectorFactoryV1": NS(create_connector=factory),
@@ -369,6 +370,8 @@ def test_ec_store_configures_capacity_and_local_geometry(worker, local_dp_size):
         "create_device": lambda: device,
         "_get_store_io_sizes": lambda shard, block: (shard, block),
         "_get_store_gc_block_size": lambda _pipeline, _sizes, _shard, block: block,
+        "_scheduler_read_unique_id": lambda prefix: "engine",
+        "_worker_generate_unique_id": lambda prefix: "engine",
         "logger": Mock(),
     }
     exec(
@@ -388,7 +391,7 @@ def test_ec_store_configures_capacity_and_local_geometry(worker, local_dp_size):
         ec_config={
             "ucm_connector_name": "UcmPipelineStore",
             "ucm_connector_config": {},
-            "encoder_cache_config": {"store_unique_id": "engine.ec.dp0"},
+            "encoder_cache_config": {},
         },
         device_id=5 if worker else -1,
     )
