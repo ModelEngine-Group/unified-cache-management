@@ -271,7 +271,13 @@ def test_cache_capacity_applies_fawa_split_before_multiplying(store, capacity):
 
 @pytest.mark.parametrize(
     "device_id,pipeline,logged",
-    [(5, "Cache|Posix", True), (-1, "Cache|Posix", False), (5, "Posix", False)],
+    [
+        (5, "Cache|Posix", True),
+        (5, None, True),
+        (5, "", True),
+        (-1, "Cache|Posix", False),
+        (5, "Posix", False),
+    ],
 )
 def test_cache_capacity_logs_worker_identity_and_domain_budget(
     device_id, pipeline, logged
