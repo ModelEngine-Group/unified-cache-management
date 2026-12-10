@@ -424,6 +424,9 @@ def apply_all_patches() -> None:
             case "0.34.0":
                 logger.info("UCM patching vllm-ascend for chunked-prefill alignment...")
                 import ucm.integration.vllm.patch.v0340.vllm_ascend.mamba_block_aligned_split_patch
+
+                logger.info("UCM patching vllm-ascend EAGLE group flags...")
+                import ucm.integration.vllm.patch.v0340.vllm_ascend.kv_cache_coordinator_patch
             case _:
                 pass
 
