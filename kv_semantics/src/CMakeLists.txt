@@ -38,6 +38,7 @@ target_link_libraries(kv_transport
         pthread fmt spdlog zlibstatic kv_metrics
     PRIVATE
         kv_buffer_runtime
+        ${CMAKE_DL_LIBS}
 )
 
 if(BUILD_KV_CLIENT_PROVIDER_AICPU)
@@ -136,9 +137,16 @@ target_link_libraries(kv_client PUBLIC kv_transport pthread)
 target_link_libraries(kv_client PRIVATE kv_metrics)
 target_compile_definitions(kv_client PRIVATE SPDLOG_FMT_EXTERNAL)
 
+configure_file(
+    ${CMAKE_CURRENT_SOURCE_DIR}/../config/model-configs.json
+    ${CMAKE_CURRENT_BINARY_DIR}/../config/model-configs.json
+    COPYONLY
+)
 set_target_properties(kv_client kv_transport PROPERTIES INSTALL_RPATH "$ORIGIN")
 install(TARGETS kv_client kv_transport
         LIBRARY DESTINATION "${KV_CLIENT_INSTALL_LIBDIR}" COMPONENT ucm)
+install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/../config/model-configs.json
+        DESTINATION "${KV_CLIENT_INSTALL_LIBDIR}/config" COMPONENT ucm)
 
 if(BUILD_MOONCAKE_PLUGIN)
     # find_path skips the prefix search when its cache entry is empty.
