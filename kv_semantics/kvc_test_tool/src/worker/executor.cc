@@ -361,11 +361,10 @@ void Executor::WriteExistLog(const Request &request, std::size_t reqIdx,
         if (i != 0) { exists += ','; }
         exists += result.queryResult->exists[i] != 0 ? '1' : '0';
     }
-    const std::string line = "id(" + std::to_string(reqIdx) + "), (exist), ns (" + request.ns +
-                             "), all_block_ids[" + rawKeys + "] key_high[" + highs +
-                             "] prefix_hit_len (" +
-                             std::to_string(result.queryResult->prefixHitKeys) +
-                             ") exist_result [" + exists + "]";
+    const std::string line =
+        "id(" + std::to_string(reqIdx) + "), (exist), ns (" + request.ns + "), all_block_ids[" +
+        rawKeys + "] key_high[" + highs + "] prefix_hit_len (" +
+        std::to_string(result.queryResult->prefixHitKeys) + ") exist_result [" + exists + "]";
     LOG_INFO_OTHER("{}", line);
 }
 
