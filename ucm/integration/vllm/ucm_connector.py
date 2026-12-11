@@ -2042,7 +2042,13 @@ class UCMDirectConnector(KVConnectorBase_V1):
                 from ucm.integration.vllm.kv_cache_metadata import write_layout_metadata
 
                 for path in write_layout_metadata(
-                    self, "UCMDirect", config, kv_cache_layout
+                    self,
+                    "UCMDirect",
+                    config,
+                    kv_cache_layout,
+                    split_kv_first=not isinstance(
+                        kv_cache_layout, MiniMaxM3KVCacheLayout
+                    ),
                 ):
                     logger.info("Wrote UCMDirect KV cache metadata to %s", path)
             except Exception as error:

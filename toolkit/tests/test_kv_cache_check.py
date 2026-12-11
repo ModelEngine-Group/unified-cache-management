@@ -67,6 +67,31 @@ def test_cli_help_works_without_numpy_and_reports_missing_extra(monkeypatch, cap
     assert "ucm-toolkit[kv-cache-check]" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize(
+    "changes,error",
+    [
+        ({"label": "HLA"}, "HLA metadata does not map block keys"),
+        ({"label": "UCMDirect", "layerwise": True}, "Re-export layerwise metadata"),
+    ],
+)
+def test_cli_rejects_metadata_before_enumerating_blocks(
+    directory_scan, monkeypatch, capsys, changes, error
+):
+    json_path, root, _ = directory_scan
+    metadata = json.loads(json_path.read_text())
+    metadata["store"].update(changes)
+    json_path.write_text(json.dumps(metadata))
+
+    def unexpected_scan(*args):
+        pytest.fail("unsupported metadata must be rejected before scanning")
+
+    monkeypatch.setattr(checker, "_input_files", unexpected_scan)
+    assert main(["run", "kv-cache-check", "--metadata", str(json_path), str(root)]) == 1
+    rows = capsys.readouterr().out.splitlines()
+    assert len(rows) == 1
+    assert error in json.loads(rows[0])["error"]
+
+
 @pytest.mark.parametrize("shard_width", [0, 3])
 def test_cli_scans_only_committed_posix_block_files(
     directory_scan, shard_width, capsys
