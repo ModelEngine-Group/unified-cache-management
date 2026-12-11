@@ -1,6 +1,12 @@
 # KV Cache 元数据导出与 Dump 文件检查
 
-`ucm-toolkit run kv-cache-check` 用 Connector 导出的布局 JSON 检查已完成的 Posix KV block，定位 NaN、Inf 和全零区域。支持 `UCMFAWAConnector`、`UCMDirectConnector` 和 `UCMHybridLinearAttentionConnector` 的 `Cache|Posix` 与纯 `Posix` 流水线。
+`ucm-toolkit run kv-cache-check` 用 Connector 导出的布局 JSON 检查已完成的 Posix KV block，定位 NaN、Inf 和全零区域。适用于 `Cache|Posix` 和 `Posix` 流水线。
+
+| Connector | 检查范围 |
+| --- | --- |
+| HMA（`UCMFAWAConnector`） | FA 和 WA 分别使用对应 JSON，检查可解码区域。 |
+| `UCMDirectConnector` | 支持整块和逐层两种模式，通过实际写盘列检查可解码区域。 |
+| HLA（`UCMHybridLinearAttentionConnector`） | 导出布局供诊断。离线检查需要额外的 key 到 group 的映射。 |
 
 ## 1. 安装检查器
 
@@ -63,14 +69,14 @@ ucm-toolkit run kv-cache-check --metadata "$KV_META_JSON" \
 | `invalid_size` | 文件大小与 JSON 描述不符 |
 | `error` | 文件读取、metadata 校验、流水线或检查期间文件变化等错误 |
 
-`issues` 包含组件、dtype、文件字节偏移，以及首个 NaN 或 Inf 的位置。即使同一个文件同时出现多类异常，各自的计数也会保留。浮点正零和负零都计为零。UCMDirect 和 HLA 目前导出 opaque 数据段，可检查整个 payload 是否为零字节，尾部 I/O 对齐字节不计入该检查。
+`issues` 包含组件、dtype、文件字节偏移，以及首个 NaN 或 Inf 的位置。即使同一个文件同时出现多类异常，各自的计数也会保留。浮点正零和负零都计为零。UCMDirect 的异常额外标注 `shard_index`。空槽和 I/O 对齐字节不计入全零检查。
 
 至少扫描一个正式 block 且全部正常时退出码为 0。发现异常、覆盖不完整、有扫描错误或无正式 block 时退出码为 1。命令参数错误或缺少 NumPy 时退出码为 2。
 
 ## Metadata 如何描述 block
 
 - `schema_version` 和 `byte_order` 指定 JSON 版本及 block 的字节序。
-- `store` 记录 backend、分片目录宽度和 I/O 布局。逐层模式下检查器以 `shard_size_bytes` 为记录大小，整块模式下使用 `block_size_bytes`。
+- `store` 记录 backend、分片目录宽度和 I/O 布局。UCMDirect 以 `record_size_bytes` 校验整个文件。逐层模式下各 shard 在同一个文件中，每个 shard 的起点为 `shard_index × shard_size_bytes`。旧版逐层 JSON 只描述单个 shard，升级后需要重新导出。
 - `segments` 按写盘顺序记录每段的文件偏移和长度。段内的 `regions` 带 dtype、层名和组件。区域的实际文件字节偏移为 segment 的 `file_offset_bytes` 加 region 的 `offset_bytes`。
 - `opaque_bytes` 和 `padding_bytes` 分别记录未解码数据和对齐空间。使用实际导出的 JSON 解释 block，有限数值的正确性需要与 Dump 前的源 KV 或可信回读结果比较。
 

@@ -10,6 +10,7 @@ import os
 import struct
 import sys
 from collections.abc import Sequence
+from dataclasses import dataclass
 from itertools import product
 from pathlib import Path
 from types import SimpleNamespace as NS
@@ -330,7 +331,13 @@ def test_only_one_worker_per_pipeline_stage_exports(hma, tmp_path, monkeypatch, 
         hma, {"model.layers.0.attn": tensor}, label="WA" if label == "WA" else "FA"
     )
     config["storage_backends"] = [str(tmp_path)]
-    layout = NS(tensor_size_list=config["tensor_size_list"], use_layerwise=True)
+    connector.blocks_per_chunk = 1
+    layout = NS(
+        tensor_size_list=config["tensor_size_list"],
+        use_layerwise=False,
+        base_ptrs=np.asarray([tensor.data_ptr()]),
+        block_stride_lists=np.asarray([16]),
+    )
     parallel = connector._vllm_config.parallel_config
     parallel.tensor_parallel_size = 2
     parallel.prefill_context_parallel_size = 2
@@ -471,17 +478,214 @@ def test_all_zero_opaque_payload_ignores_trailing_padding(hma, tmp_path):
     assert result["opaque_bytes"] == 32
 
 
-@pytest.mark.parametrize("label", ["UCMDirect", "HLA"])
-def test_opaque_payload_checks_every_logical_block(hma, tmp_path, label):
-    tensor = torch.empty((2, 8, 1, 4), dtype=torch.uint8)
-    connector, config = connector_for(hma, {"model.layers.0.packed": tensor})
+def test_hla_export_is_for_layout_inspection_only(hma, tmp_path):
+    tensor = torch.ones((2, 8, 1, 1), dtype=torch.bfloat16)
+    connector, config = connector_for(hma, {"model.layers.0.attn": tensor})
     config["storage_backends"] = [str(tmp_path)]
-    config["tensor_size_list"] = [32, 32]
-    layout = NS(tensor_size_list=[32], use_layerwise=True)
-    (metadata_path,) = metadata.write_layout_metadata(connector, label, config, layout)
+    layout = NS(tensor_size_list=config["tensor_size_list"], use_layerwise=True)
+    (metadata_path,) = metadata.write_layout_metadata(connector, "HLA", config, layout)
     data = json.loads(metadata_path.read_text())
-    assert [segment["size_bytes"] for segment in data["segments"]] == [32, 32]
-    result = checker.inspect_file(data, record(tmp_path, data, bytes(63) + b"\x01"))
-    assert result["status"] == "incomplete"
-    assert result["all_zero_payload"] is False
-    assert result["opaque_bytes"] == 64
+    assert data["store"]["label"] == "HLA"
+    assert data["segments"][0]["regions"] == []
+    with pytest.raises(ValueError, match="HLA metadata does not map block keys"):
+        checker.inspect_file(data, record(tmp_path, data, bytes(16)))
+
+
+@pytest.mark.parametrize("layerwise", [False, True])
+def test_ucm_checks_all_shards_and_chunks(hma, tmp_path, layerwise):
+    first_kv = torch.ones((2, 8, 1, 1), dtype=torch.bfloat16)
+    first_scale = torch.full((2, 8, 1, 1), 2, dtype=torch.float16)
+    second_kv = torch.full((2, 8, 1, 1), 3, dtype=torch.float32)
+    cache = {
+        "model.layers.0.kv": (first_kv, first_scale),
+        "model.layers.1.kv": second_kv,
+    }
+    connector, config = connector_for(hma, cache)
+    connector.blocks_per_chunk = 2
+    first_kv[0, 7] = float("nan")
+    first_scale[1] = -0.0
+    second_kv[1, 1] = float("-inf")
+    rows = (
+        [[first_kv, first_scale, None], [second_kv]]
+        if layerwise
+        else [[first_kv, first_scale, second_kv]]
+    )
+    sizes = [16, 16, 0] if layerwise else [16, 16, 32]
+    if layerwise:
+        # Full rows have equal shard widths. Add one reserved slot in each
+        # row so this also covers null columns and distinct shard offsets.
+        rows[1].extend([None, None])
+    ptrs = [
+        [tensor.data_ptr() if tensor is not None else 0 for tensor in row]
+        for row in rows
+    ]
+    strides = [
+        [
+            tensor.stride(0) * tensor.element_size() if tensor is not None else 0
+            for tensor in row
+        ]
+        for row in rows
+    ]
+    layout = NS(
+        tensor_size_list=[16, 16, 16] if layerwise else sizes,
+        use_layerwise=layerwise,
+        base_ptrs=np.array(ptrs),
+        block_stride_lists=np.array(strides),
+    )
+    if layerwise:
+        # Split the 32-byte second-layer page into two physical columns.
+        layout.base_ptrs[1, 1] = second_kv.data_ptr() + 16
+        layout.block_stride_lists[1, 1] = 32
+    config.update(
+        tensor_size_list=layout.tensor_size_list * connector.blocks_per_chunk,
+        shard_size=4096,
+        block_size=4096 * len(rows),
+        storage_backends=[str(tmp_path)],
+    )
+    (metadata_path,) = metadata.write_layout_metadata(
+        connector, "UCMDirect", config, layout
+    )
+    data = json.loads(metadata_path.read_text())
+    assert data["store"]["record_size_bytes"] == config["block_size"]
+
+    # Write the exact pointer/column order used by Store, one aligned shard
+    # per layer in layerwise mode and one flat shard in direct mode.
+    payload = bytearray()
+    for ptr_row, stride_row in zip(layout.base_ptrs, layout.block_stride_lists):
+        shard = b"".join(
+            (
+                ctypes.string_at(int(ptr) + int(stride) * chunk, size)
+                if ptr
+                else bytes(size)
+            )
+            for chunk in range(connector.blocks_per_chunk)
+            for ptr, stride, size in zip(ptr_row, stride_row, layout.tensor_size_list)
+        )
+        payload.extend(shard)
+        payload.extend(bytes(config["shard_size"] - len(shard)))
+    result = checker.inspect_file(data, record(tmp_path, data, payload))
+
+    assert (result["nan_count"], result["inf_count"], result["all_zero_regions"]) == (
+        1,
+        1,
+        1,
+    )
+    assert result["opaque_bytes"] == 0
+    expected_scale_offset = 64 if layerwise else 80
+    expected_inf_offset = 4096 + 48 + 4 if layerwise else 64 + 32 + 4
+    assert [
+        (issue["first_nan_byte"], issue["first_inf_byte"], issue["all_zero"])
+        for issue in result["issues"]
+    ] == [(14, None, False), (None, None, True), (None, expected_inf_offset, False)]
+    assert result["issues"][1]["file_offset_bytes"] == expected_scale_offset
+    assert result["issues"][2]["shard_index"] == int(layerwise)
+    assert result["issues"][2]["name"] == "model.layers.1.kv"
+
+
+def test_ucm_decodes_replicated_indexer_pages(hma, tmp_path):
+    tensor = torch.ones((4, 8, 1, 1), dtype=torch.bfloat16)
+    tensor[1, 2] = float("nan")
+    connector, config = connector_for(hma, {"model.layers.0.indexer": tensor})
+    connector.blocks_per_chunk = 1
+    connector._vllm_config.parallel_config.decode_context_parallel_size = 2
+    layout = NS(
+        tensor_size_list=[32],
+        use_layerwise=False,
+        base_ptrs=np.array([tensor.data_ptr()]),
+        block_stride_lists=np.array([32]),
+    )
+    config["tensor_size_list"] = layout.tensor_size_list
+    data = metadata.build_layout_metadata(connector, "UCMDirect", config, layout)
+    result = checker.inspect_file(
+        data, record(tmp_path, data, ctypes.string_at(tensor.data_ptr(), 32))
+    )
+    assert result["checked_float_bytes"] == 32
+    assert result["nan_count"] == 1
+    assert result["issues"][0]["first_nan_byte"] == 20
+
+
+@pytest.mark.parametrize("layerwise", [False, True])
+def test_ucm_uses_native_layout_addresses_and_component_order(hma, tmp_path, layerwise):
+    path = ROOT / "ucm/integration/vllm/ucm_connector.py"
+    tree = ast.parse(path.read_text())
+    nodes = [
+        node
+        for node in tree.body
+        if getattr(node, "name", None)
+        in ("KVCacheTensorInfo", "KVCacheLayout", "_get_store_io_sizes")
+    ]
+    namespace = {
+        "dataclass": dataclass,
+        "extract_layer_index": lambda name: int(name.split(".")[2]),
+        "List": list,
+        "logger": Mock(),
+        "math": math,
+        "np": np,
+        "torch": torch,
+    }
+    exec(  # noqa: S102
+        compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), namespace
+    )
+    first = torch.ones((2, 3, 4, 1, 2), dtype=torch.bfloat16)
+    second = torch.ones((2, 3, 4, 1, 2), dtype=torch.float16)
+    first[0, 1, 0, 0, 1] = float("nan")
+    second[1, 1].zero_()
+    caches = {"model.layers.0.attn": first, "model.layers.1.attn": second}
+    connector, config = connector_for(hma, caches)
+    connector.blocks_per_chunk = 1
+    vllm_config = connector._vllm_config
+    vllm_config.parallel_config.pipeline_parallel_size = 1
+    vllm_config.model_config.hf_text_config = NS(num_hidden_layers=2)
+    connector._kv_cache_config.num_blocks = 3
+    layout = namespace["KVCacheLayout"](
+        caches, {"use_layerwise": layerwise}, vllm_config, connector._kv_cache_config
+    )
+    config["tensor_size_list"] = layout.tensor_size_list
+    config["shard_size"], config["block_size"] = namespace["_get_store_io_sizes"](
+        layout.shard_size, layout.block_size
+    )
+    data = metadata.build_layout_metadata(connector, "UCMDirect", config, layout)
+    pointers = layout.extract_block_addrs([1], layer_first=layerwise)
+    payload = bytearray()
+    for row in pointers.reshape(-1, len(layout.tensor_size_list)):
+        shard = b"".join(
+            ctypes.string_at(int(ptr), size)
+            for ptr, size in zip(row, layout.tensor_size_list)
+        )
+        payload.extend(shard)
+        payload.extend(bytes(config["shard_size"] - len(shard)))
+    result = checker.inspect_file(data, record(tmp_path, data, payload))
+    assert result["opaque_bytes"] == 0
+    assert result["nan_count"] == 1
+    assert result["all_zero_regions"] == 1
+    first_issue, second_issue = result["issues"]
+    assert first_issue["first_nan_byte"] == 2
+    assert first_issue["component"] == "0.0"
+    assert second_issue["component"] == "0.1"
+    zero_offset = 4096 + 16 if layerwise else 48
+    assert second_issue["file_offset_bytes"] == zero_offset
+    assert second_issue["shard_index"] == int(layerwise)
+
+
+def test_ucm_checks_both_parts_of_a_block_first_kv_page(hma, tmp_path):
+    tensor = torch.ones((2, 2, 4, 1, 2), dtype=torch.bfloat16)
+    tensor[0, 1].zero_()
+    connector, config = connector_for(hma, {"model.layers.0.attn": tensor})
+    connector.blocks_per_chunk = 1
+    config["tensor_size_list"] = [32]
+    layout = NS(
+        tensor_size_list=[32],
+        use_layerwise=False,
+        base_ptrs=np.array([tensor.data_ptr()]),
+        block_stride_lists=np.array([32]),
+    )
+    data = metadata.build_layout_metadata(
+        connector, "UCMDirect", config, layout, split_kv_first=False
+    )
+    result = checker.inspect_file(
+        data, record(tmp_path, data, ctypes.string_at(tensor.data_ptr(), 32))
+    )
+    assert result["opaque_bytes"] == 0
+    assert result["all_zero_regions"] == 1
+    assert result["issues"][0]["component"] == "0.1"
+    assert result["issues"][0]["file_offset_bytes"] == 16

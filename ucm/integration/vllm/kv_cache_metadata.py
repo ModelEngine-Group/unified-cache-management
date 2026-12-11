@@ -7,6 +7,8 @@ import logging
 import os
 import sys
 import tempfile
+from bisect import bisect_left, bisect_right
+from collections import defaultdict
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
@@ -68,45 +70,52 @@ def _spec_metadata(spec):
     return result
 
 
-def _views(kv_caches, group):
+def _views(kv_caches, group, *, split_kv_first=True, direct=False):
     """Keep typed aliases even when the transfer uses a whole-page byte view."""
-    result = []
     nested = getattr(group.kv_cache_spec, "kv_cache_specs", None)
-    for name in group.layer_names:
-        value = kv_caches[name]
-        tensors = value if isinstance(value, (tuple, list)) else (value,)
-        spec = nested[name] if nested else group.kv_cache_spec
-        for component, tensor in enumerate(tensors):
-            blocks = (
-                (tensor[0], tensor[1])
-                if tensor.dim() == 5 and tensor.shape[0] == 2
-                else (tensor,)
+    return [
+        view
+        for name in group.layer_names
+        if not direct or name in kv_caches
+        for view in _tensor_views(
+            name,
+            kv_caches[name],
+            nested[name] if nested else group.kv_cache_spec,
+            split_kv_first=split_kv_first,
+            split_block_first=not split_kv_first,
+        )
+    ]
+
+
+def _tensor_views(name, value, spec, *, split_kv_first, split_block_first):
+    tensors = value if isinstance(value, (tuple, list)) else (value,)
+    for component, tensor in enumerate(tensors):
+        if tensor.dim() == 5 and split_kv_first and tensor.shape[0] == 2:
+            blocks = (tensor[0], tensor[1])
+        elif tensor.dim() == 5 and split_block_first and tensor.shape[1] == 2:
+            blocks = (tensor[:, 0], tensor[:, 1])
+        else:
+            blocks = (tensor,)
+        for part, block_view in enumerate(blocks):
+            width = int(block_view.element_size())
+            dtype = str(block_view.dtype)
+            packed_float8 = "float8" in dtype and (
+                getattr(spec, "model_version", None) in ("deepseek_v4", "deepseek_v41")
+                or getattr(spec, "cache_dtype_str", None)
+                in ("fp8_ds_mla", "nvfp4_ds_mla")
             )
-            for part, block_view in enumerate(blocks):
-                width = int(block_view.element_size())
-                dtype = str(block_view.dtype)
-                packed_float8 = "float8" in dtype and (
-                    getattr(spec, "model_version", None)
-                    in ("deepseek_v4", "deepseek_v41")
-                    or getattr(spec, "cache_dtype_str", None)
-                    in ("fp8_ds_mla", "nvfp4_ds_mla")
-                )
-                result.append(
-                    {
-                        "name": name,
-                        "component": f"{component}.{part}",
-                        "dtype": dtype,
-                        "element_bytes": width,
-                        "shape": list(block_view.shape),
-                        "stride_bytes": [int(n) * width for n in block_view.stride()],
-                        "storage_offset_bytes": int(block_view.storage_offset())
-                        * width,
-                        "storage_id": f"{block_view.device}:{block_view.untyped_storage().data_ptr()}",
-                        "address": int(block_view.data_ptr()),
-                        "numeric": not packed_float8 and dtype in NUMERIC_DTYPES,
-                    }
-                )
-    return result
+            yield {
+                "name": name,
+                "component": f"{component}.{part}",
+                "dtype": dtype,
+                "element_bytes": width,
+                "shape": list(block_view.shape),
+                "stride_bytes": [int(n) * width for n in block_view.stride()],
+                "storage_offset_bytes": int(block_view.storage_offset()) * width,
+                "storage_id": f"{block_view.device}:{block_view.untyped_storage().data_ptr()}",
+                "address": int(block_view.data_ptr()),
+                "numeric": not packed_float8 and dtype in NUMERIC_DTYPES,
+            }
 
 
 def _view_ranges(view):
@@ -137,41 +146,48 @@ def _union_size(ranges):
     return total
 
 
-def _segment_regions(views, start, size, block_stride):
+def _typed_regions(ranges, start, size):
     all_ranges, numeric = [], {}
     stop = start + size
-    for view in views:
-        if view["stride_bytes"][0] != block_stride:
+    for lo, hi, view in ranges:
+        lo, hi = max(start, lo), min(stop, hi)
+        if hi <= lo:
             continue
-        for lo, hi in _view_ranges(view):
-            lo, hi = max(start, lo), min(stop, hi)
-            if hi <= lo:
-                continue
-            all_ranges.append((lo - start, hi - start))
-            if view["numeric"]:
-                width = view["element_bytes"]
-                if (lo - view["address"]) % width or (hi - lo) % width:
-                    raise ValueError(f"Unaligned typed KV region for {view['name']}")
-                numeric.setdefault(
-                    (lo, hi, view["dtype"]),
-                    {
-                        "offset_bytes": lo - start,
-                        "size_bytes": hi - lo,
-                        "dtype": view["dtype"],
-                        "name": view["name"],
-                        "component": view["component"],
-                    },
-                )
+        all_ranges.append((lo - start, hi - start))
+        if view["numeric"]:
+            width = view["element_bytes"]
+            if (lo - view["address"]) % width or (hi - lo) % width:
+                raise ValueError(f"Unaligned typed KV region for {view['name']}")
+            numeric.setdefault(
+                (lo, hi, view["dtype"]),
+                {
+                    "offset_bytes": lo - start,
+                    "size_bytes": hi - lo,
+                    "dtype": view["dtype"],
+                    "name": view["name"],
+                    "component": view["component"],
+                },
+            )
     regions = [numeric[key] for key in sorted(numeric)]
     end = 0
     for region in regions:
         if region["offset_bytes"] < end:
             raise ValueError("Overlapping typed KV aliases need an explicit decoder")
         end = region["offset_bytes"] + region["size_bytes"]
-    known = sum(region["size_bytes"] for region in regions)
-    described = _union_size(all_ranges)
+    return regions, _union_size(all_ranges)
+
+
+def _segment_regions(views, start, size, block_stride):
+    ranges = (
+        (lo, hi, view)
+        for view in views
+        if view["stride_bytes"][0] == block_stride
+        for lo, hi in _view_ranges(view)
+    )
+    regions, described = _typed_regions(ranges, start, size)
     if size and not described:
         raise ValueError("No registered KV view covers the Store segment")
+    known = sum(region["size_bytes"] for region in regions)
     return regions, described - known, size - described
 
 
@@ -374,13 +390,111 @@ def _common_metadata(connector, label, store_config, *, layerwise):
     }
 
 
-def build_layout_metadata(connector, label, store_config, layout):
-    """Best-effort metadata for UCMDirect/HLA stores.
+def _index_ucm_views(views, dcp_size):
+    """Index registered block-zero addresses by the stride used for transfer."""
+    ranges_by_stride = defaultdict(list)
+    for view in views:
+        stride = view["stride_bytes"][0]
+        for lo, hi in _view_ranges(view):
+            ranges_by_stride[stride].append((lo, hi, view))
+            if dcp_size > 1 and stride > 0:
+                # A replicated Indexer column can transfer multiple physical
+                # pages per logical block, including split columns.
+                for page in range(min(dcp_size, view["shape"][0])):
+                    shift = page * stride
+                    ranges_by_stride[stride * dcp_size].append(
+                        (lo + shift, hi + shift, view)
+                    )
 
-    The layout exposes column sizes but not the FAWA per-region typed aliases.
-    Keep one segment per column and mark the bytes opaque; the offline checker
-    will report them as opaque rather than guessing a dtype.
-    """
+    index = {}
+    for stride, ranges in ranges_by_stride.items():
+        ranges.sort(key=lambda item: item[0])
+        starts = [lo for lo, _, _ in ranges]
+        ends = list(itertools.accumulate((hi for _, hi, _ in ranges), max))
+        index[stride] = (starts, ends, ranges)
+    return index
+
+
+def _ucm_column_regions(index, source, size, stride):
+    starts, ends, ranges = index.get(stride, ((), (), ()))
+    first = bisect_right(ends, source)
+    last = bisect_left(starts, source + size)
+    try:
+        regions, _ = _typed_regions(ranges[first:last], source, size)
+    except ValueError:
+        # Mixed or overlapping aliases cannot describe this column safely.
+        return []
+    return regions
+
+
+def _add_ucm_segments(metadata, connector, store_config, layout):
+    store = metadata["store"]
+    shard_size = store["shard_size_bytes"]
+    block_size = store["block_size_bytes"]
+    shard_count = len(layout.base_ptrs) if store["layerwise"] else 1
+    if shard_size <= 0 or block_size != shard_size * shard_count:
+        raise ValueError("UCM layout rows differ from the Store block geometry")
+
+    sizes = [int(size) for size in store_config["tensor_size_list"]]
+    chunk_sizes = list(layout.tensor_size_list)
+    chunk_count = connector.blocks_per_chunk
+    if sizes != chunk_sizes * chunk_count or sum(sizes) > shard_size:
+        raise ValueError("UCM copy sizes differ from the Store shard geometry")
+    views = [view for group in metadata["groups"] for view in group["registered_views"]]
+    index = _index_ucm_views(views, metadata["runtime"]["dcp_size"])
+    store["record_size_bytes"] = block_size
+
+    pointers = layout.base_ptrs.reshape(shard_count, len(chunk_sizes))
+    strides = layout.block_stride_lists.reshape(shard_count, len(chunk_sizes))
+    for shard_id, (ptr_row, stride_row) in enumerate(zip(pointers, strides)):
+        offset = shard_id * shard_size
+        for chunk in range(chunk_count):
+            for column, (ptr, size, stride) in enumerate(
+                zip(ptr_row, chunk_sizes, stride_row)
+            ):
+                source = int(ptr)
+                stride = int(stride)
+                regions = (
+                    _ucm_column_regions(index, source, size, stride) if source else []
+                )
+                padding = size if source == 0 else 0
+                typed_bytes = sum(region["size_bytes"] for region in regions)
+                metadata["segments"].append(
+                    {
+                        "group_id": None,
+                        "shard_index": shard_id,
+                        "tail_block": chunk,
+                        "transfer_view": column,
+                        "name": f"column_{column}",
+                        "file_offset_bytes": offset,
+                        "size_bytes": size,
+                        "regions": regions,
+                        "opaque_bytes": size - typed_bytes - padding,
+                        "padding_bytes": padding,
+                    }
+                )
+                offset += size
+        padding = (shard_id + 1) * shard_size - offset
+        if padding:
+            metadata["segments"].append(
+                {
+                    "group_id": None,
+                    "shard_index": shard_id,
+                    "tail_block": 0,
+                    "name": "io_alignment",
+                    "file_offset_bytes": offset,
+                    "size_bytes": padding,
+                    "regions": [],
+                    "opaque_bytes": 0,
+                    "padding_bytes": padding,
+                }
+            )
+
+
+def build_layout_metadata(
+    connector, label, store_config, layout, *, split_kv_first=True
+):
+    """Describe UCM file ranges or export the HLA Store layout for diagnostics."""
     sizes = [int(size) for size in store_config["tensor_size_list"]]
     layout_sizes = layout.tensor_size_list
     layerwise = bool(getattr(layout, "use_layerwise", False))
@@ -392,7 +506,12 @@ def build_layout_metadata(connector, label, store_config, layout):
         for gid, group in enumerate(getattr(kv_cache_config, "kv_cache_groups", ())):
             specs = getattr(group.kv_cache_spec, "kv_cache_specs", None)
             try:
-                views = _views(connector.kv_caches, group)
+                views = _views(
+                    connector.kv_caches,
+                    group,
+                    split_kv_first=split_kv_first,
+                    direct=label == "UCMDirect",
+                )
             except Exception:
                 views = []
             metadata["groups"].append(
@@ -410,6 +529,10 @@ def build_layout_metadata(connector, label, store_config, layout):
                     "registered_views": views,
                 }
             )
+    if label == "UCMDirect":
+        _add_ucm_segments(metadata, connector, store_config, layout)
+        return metadata
+
     base_ptrs = getattr(layout, "base_ptrs", None)
     strides = getattr(layout, "block_stride_lists", None)
     flat_ptrs = base_ptrs.reshape(-1).tolist() if base_ptrs is not None else []
@@ -500,11 +623,15 @@ def _is_metadata_writer(connector, store_config):
     return True
 
 
-def write_layout_metadata(connector, label, store_config, layout):
+def write_layout_metadata(
+    connector, label, store_config, layout, *, split_kv_first=True
+):
     if not _is_metadata_writer(connector, store_config):
         return []
     return _write_backend_metadata(
-        build_layout_metadata(connector, label, store_config, layout)
+        build_layout_metadata(
+            connector, label, store_config, layout, split_kv_first=split_kv_first
+        )
     )
 
 

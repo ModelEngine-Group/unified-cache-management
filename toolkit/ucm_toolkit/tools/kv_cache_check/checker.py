@@ -88,14 +88,26 @@ def _inspect_region(source, position, length, dtype, byte_order):
     return nan_count, inf_count, first_nan, first_inf, all_zero
 
 
-def inspect_file(metadata, path):
-    """Report NaN, Inf, zero-filled data and coverage of one Posix record."""
+def _expected_record_size(metadata):
     if metadata["schema_version"] != 1:
         raise ValueError("Unsupported KV metadata schema")
     if metadata["store"].get("pipeline") not in POSIX_PIPELINES:
         raise ValueError(
             "This metadata does not describe an uncompressed Cache|Posix or Posix record"
         )
+    store = metadata["store"]
+    if store["label"] == "HLA":
+        raise ValueError("HLA metadata does not map block keys to KV cache groups")
+    if "record_size_bytes" in store:
+        return int(store["record_size_bytes"])
+    if store["layerwise"]:
+        raise ValueError("Re-export layerwise metadata with the complete block layout")
+    return int(store["block_size_bytes"])
+
+
+def inspect_file(metadata, path):
+    """Report NaN, Inf, zero-filled data and coverage of one Posix record."""
+    expected = _expected_record_size(metadata)
     path = Path(path)
     if path.name.endswith(".tmp"):
         raise ValueError("Inspect a completed Posix record after Dump finishes")
@@ -112,17 +124,6 @@ def inspect_file(metadata, path):
         "padding_bytes": 0,
         "issues": [],
     }
-    store = metadata["store"]
-    if "layerwise" in store:
-        expected = int(
-            store["shard_size_bytes"]
-            if store["layerwise"]
-            else store["block_size_bytes"]
-        )
-    else:
-        # Backward compatibility with metadata written before layerwise/shard
-        # fields were added.
-        expected = int(store["record_size_bytes"])
     with open(path, "rb", opener=_open_record) as source:
         before = os.fstat(source.fileno())
         if not stat.S_ISREG(before.st_mode):
@@ -163,21 +164,22 @@ def inspect_file(metadata, path):
                 result["inf_count"] += inf_count
                 result["all_zero_regions"] += all_zero
                 if nan_count or inf_count or all_zero:
-                    result["issues"].append(
-                        {
-                            "group_id": segment["group_id"],
-                            "tail_block": segment["tail_block"],
-                            "name": region["name"],
-                            "component": region["component"],
-                            "dtype": dtype,
-                            "nan_count": nan_count,
-                            "inf_count": inf_count,
-                            "first_nan_byte": first_nan,
-                            "first_inf_byte": first_inf,
-                            "all_zero": all_zero,
-                            "file_offset_bytes": position,
-                        }
-                    )
+                    issue = {
+                        "group_id": segment["group_id"],
+                        "tail_block": segment["tail_block"],
+                        "name": region["name"],
+                        "component": region["component"],
+                        "dtype": dtype,
+                        "nan_count": nan_count,
+                        "inf_count": inf_count,
+                        "first_nan_byte": first_nan,
+                        "first_inf_byte": first_inf,
+                        "all_zero": all_zero,
+                        "file_offset_bytes": position,
+                    }
+                    if "shard_index" in segment:
+                        issue["shard_index"] = segment["shard_index"]
+                    result["issues"].append(issue)
             known = sum(region["size_bytes"] for region in segment["regions"])
             if (
                 min(segment["opaque_bytes"], segment["padding_bytes"]) < 0
@@ -316,6 +318,11 @@ def scan(metadata_path, paths, jobs):
     """Read metadata once and stream the scan results as JSON lines."""
     with metadata_path.open(encoding="utf-8") as source:
         metadata = json.load(source)
+    try:
+        _expected_record_size(metadata)
+    except ValueError as error:
+        print(json.dumps({"status": "error", "error": str(error)}, ensure_ascii=False))
+        return 1
     recursive = any(path.is_dir() for path in paths)
     statuses = Counter()
     summary = {
