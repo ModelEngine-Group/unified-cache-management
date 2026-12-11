@@ -8,6 +8,7 @@ import os
 import sys
 import types
 import unittest
+from copy import deepcopy
 from unittest.mock import Mock, patch
 
 from common.sglang_utils import load_source
@@ -151,6 +152,41 @@ class PatchSelectionTest(unittest.TestCase):
             self.assertLogs(patch_module.logger, level="WARNING"),
         ):
             patch_module.apply_all_patches()
+
+    def test_layerwise_linker_config_is_forwarded_to_server_args(self):
+        linker_config = load_source(
+            "ucm/integration/sglang/patch/v0520/linker_config.py"
+        )
+        args_patch = load_source(
+            "ucm/integration/sglang/patch/v0520/server_args_patch.py",
+            UnifiedCacheLinkerConfig=linker_config.UnifiedCacheLinkerConfig,
+            deepcopy=deepcopy,
+        )
+
+        class ServerArgs:
+            @classmethod
+            def from_cli_args(cls, args):
+                return cls()
+
+        server_args_module = types.SimpleNamespace(
+            ServerArgs=ServerArgs, add_cli_args_from_dataclass=Mock(_ucm_patched=False)
+        )
+        config = {
+            "linker": "UcmLayerWiseLinker",
+            "linker_module_path": "ucm.integration.sglang.ucm_direct_linker",
+        }
+        cli = types.SimpleNamespace(
+            enable_unified_cache_external_linker=True,
+            unified_cache_external_linker_backend="dynamic",
+            unified_cache_external_linker_config=config,
+        )
+        with patch.dict(
+            sys.modules,
+            {"sglang.srt": types.SimpleNamespace(server_args=server_args_module)},
+        ):
+            args_patch.apply()
+            args = ServerArgs.from_cli_args(cli)
+            self.assertEqual(args._ucm_linker_config, config)
 
 
 if __name__ == "__main__":

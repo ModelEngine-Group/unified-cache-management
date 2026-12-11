@@ -31,6 +31,7 @@ def apply() -> None:
         from ucm.integration.sglang.patch.v0520.linker_factory import (
             create_dynamic_linker,
         )
+        from ucm.integration.sglang.ucm_direct_linker import UcmLayerWiseLinker
 
         server_args, params = ctx.server_args, ctx.params
         tree_components = [ComponentType.FULL]
@@ -60,18 +61,21 @@ def apply() -> None:
         cache = (cache_class or UnifiedRadixCache)(params)
         model_runner = getattr(ctx.tp_worker, "model_runner", None)
         forward_stream = getattr(model_runner, "forward_stream", None)
-        cache.init_cache_linker(
-            create_dynamic_linker(
-                server_args,
-                params,
-                components=set(cache.components),
-                forward_stream=forward_stream,
-            )
+        linker = create_dynamic_linker(
+            server_args,
+            params,
+            components=set(cache.components),
+            forward_stream=forward_stream,
         )
+        cache.init_cache_linker(linker)
         counter = cache.linker.layer_done_counter
         kvcache = params.token_to_kv_pool_allocator.get_kvcache()
         kvcache.register_layer_transfer_counter(counter)
         ctx.tp_worker.register_hicache_layer_transfer_counter(counter)
+        if isinstance(linker, UcmLayerWiseLinker):
+            from ucm.integration.sglang.patch.v0520 import layerwise_put_patch
+
+            layerwise_put_patch.apply(cache, ctx.tp_worker, linker)
         return cache
 
     create_unified_radix_cache._ucm_patched = True
