@@ -859,9 +859,6 @@ Status KvClientImpl::UnregisterProviderRegions(const std::shared_ptr<TransProvid
     if (numericBinaryNamespace_ && !failure.ok() && registrationCleanupStatus_.ok()) {
         registrationCleanupStatus_ = failure;
     }
-    if (numericBinaryNamespace_ && !failure.ok()) {
-        unconfirmedMemoryProviders_.push_back(transProvider);
-    }
     return failure;
 }
 

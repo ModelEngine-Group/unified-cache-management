@@ -177,10 +177,9 @@ private:
     bool initialized_{false};
     // Prevents duplicate background refresh workers.
     bool refreshInProgress_{false};
-    // Last accepted initialization config.
     bool numericBinaryNamespace_{false};
     Status registrationCleanupStatus_;
-    std::vector<std::shared_ptr<TransProvider>> unconfirmedMemoryProviders_;
+    // Last accepted initialization config.
     KvClientConfig config_;
     std::unordered_map<std::uint32_t, std::size_t> valueSizesByGnsid_;
     // Source for dynamic global views; may be backed by viewServiceAddrs.

@@ -83,6 +83,7 @@ struct TestState {
     bool returnPartialRegister{false};
     bool mismatchRegisterResultCount{false};
     bool failUnregister{false};
+    std::weak_ptr<TransProvider> failedUnregisterProvider;
     std::vector<NodeId> queryCalls;
     std::unordered_map<NodeId, std::size_t> queryKeyCounts;
     std::unordered_map<NodeId, std::vector<CacheKey>> queryKeys;
@@ -98,7 +99,8 @@ struct TestState {
 
 namespace {
 
-class ClientTestTransProvider final : public TransProvider {
+class ClientTestTransProvider final : public TransProvider,
+                                      public std::enable_shared_from_this<ClientTestTransProvider> {
 public:
     ClientTestTransProvider(NodeId nodeId, std::shared_ptr<TestState> state)
         : asuId_(nodeId), state_(std::move(state))
@@ -163,6 +165,7 @@ public:
         const auto status = state_->failUnregister
                                 ? Status::Error(StatusCode::IO_ERROR, "fake unregister failure")
                                 : Status::OK();
+        if (!status.ok()) { state_->failedUnregisterProvider = weak_from_this(); }
         return std::vector<Status>(memoryDescs.size(), status);
     }
 
@@ -2007,10 +2010,12 @@ TEST(KvClientImplTest, SharedPartialRegistrationPreservesRollbackErrorWithEmptyR
     EXPECT_EQ(registration.code, StatusCode::PARTIAL_FAILED);
     EXPECT_NE(registration.message.find("failed to register"), std::string::npos);
     EXPECT_TRUE(registered.empty());
+    ASSERT_FALSE(state->failedUnregisterProvider.expired());
     const auto cleanup = client->Shutdown();
     EXPECT_EQ(cleanup.code, StatusCode::IO_ERROR);
     EXPECT_NE(cleanup.message.find("fake unregister failure"), std::string::npos);
     EXPECT_EQ(state->unregisterCalls, (std::vector<NodeId>{10}));
+    EXPECT_TRUE(state->failedUnregisterProvider.expired());
 }
 
 TEST(KvClientImplTest, SharedNamespacesUseOneUnpartitionedQueue)
