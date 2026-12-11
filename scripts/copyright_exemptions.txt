@@ -1,0 +1,14 @@
+# Third-party code that is imported into ucm/ without a Huawei copyright
+# header. One repository-relative path per line; everything after "#" is a
+# comment. This file is the channel for code we do not write ourselves.
+#
+# A file does not need an entry here when it still carries its own notice
+# (SPDX-License-Identifier, SPDX-FileCopyrightText, or a non-Huawei copyright
+# line): the check detects that automatically.
+#
+# Keep the list minimal and say where the code comes from. Entries that no
+# longer apply (file deleted, or it now has our header) are reported as
+# warnings so they can be removed.
+
+# Adapted from the vLLM test suite, keeps the upstream file as-is.
+ucm/pd/toy_proxy_server.py  # https://github.com/vllm-project/vllm/blob/main/tests/v1/kv_connector/nixl_integration/toy_proxy_server.py
