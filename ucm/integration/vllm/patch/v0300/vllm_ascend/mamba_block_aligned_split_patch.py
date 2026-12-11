@@ -37,15 +37,67 @@ _ACCEPTS_LOOKAHEAD = (
 logger = init_logger(__name__)
 
 
-def _mamba_managers_drop_eagle_checkpoint(scheduler) -> bool:
-    """Match MambaManager's bit so the tail state is registered under its key."""
+def _mamba_managers(scheduler):
+    """The Mamba managers; only they carry the checkpoint drop bit."""
     coordinator = getattr(
         getattr(scheduler, "kv_cache_manager", None), "coordinator", None
     )
     managers = getattr(coordinator, "single_type_managers", ()) or ()
-    return any(
-        getattr(manager, "drop_eagle_checkpoint_block", False) for manager in managers
+    return tuple(
+        manager
+        for manager in managers
+        if hasattr(manager, "drop_eagle_checkpoint_block")
     )
+
+
+def _mamba_managers_drop_eagle_checkpoint(scheduler) -> bool:
+    """Match MambaManager's bit so the tail state is registered under its key."""
+    return any(
+        manager.drop_eagle_checkpoint_block for manager in _mamba_managers(scheduler)
+    )
+
+
+# 0.30 keys the prompt tail from each Mamba manager's own ``use_eagle`` bit;
+# 0.32 reads the shared ``drop_eagle_checkpoint_block``. ``None`` detects once.
+_LEGACY_TAIL_RULE = None
+
+
+def _legacy_tail_rule() -> bool:
+    """Whether MambaManager keys the prompt tail from its own ``use_eagle``."""
+    global _LEGACY_TAIL_RULE
+    if _LEGACY_TAIL_RULE is None:
+        try:
+            import vllm
+
+            major, minor = (int(part) for part in vllm.__version__.split(".")[:2])
+            _LEGACY_TAIL_RULE = (major, minor) < (0, 32)
+        except Exception:
+            _LEGACY_TAIL_RULE = False
+    return _LEGACY_TAIL_RULE
+
+
+def _legacy_tail_registration_boundary(scheduler, request, last_cache_position):
+    """Boundary 0.30's MambaManager registers for this prompt, or ``None``.
+
+    0.30 keys the tail from ``(P // U) * U`` and each manager's own
+    ``use_eagle`` bit, so a stop anywhere else materializes nothing. Return it
+    only when every Mamba manager agrees on it and UCM can key it.
+    """
+    unit = scheduler.hash_block_size
+    eagle_bits = {
+        bool(getattr(manager, "use_eagle", False))
+        for manager in _mamba_managers(scheduler)
+    }
+    if len(eagle_bits) != 1:
+        return None
+    boundary = (request.num_prompt_tokens // unit) * unit
+    if eagle_bits.pop():
+        boundary = max(boundary - unit, 0)
+    if not last_cache_position < boundary < request.num_prompt_tokens:
+        return None
+    lookahead = max(1, getattr(scheduler, "num_hash_lookahead_tokens", 0))
+    keyable = (max(request.num_tokens - lookahead, 0) // unit) * unit
+    return boundary if boundary <= keyable else None
 
 
 def _whole_block_checkpoint_position(scheduler, num_tokens, block_size) -> int:
@@ -66,17 +118,14 @@ def _whole_block_checkpoint_position(scheduler, num_tokens, block_size) -> int:
     )
 
 
-def _clip_to_partial_stops(
-    scheduler, request, start, num_new_tokens, last_cache_position, block_size
-):
-    """Stop a kpool chunk at the next block boundary or the hash tail boundary."""
+def _mamba_tail_stop(scheduler, request, last_cache_position):
+    """Hash-granularity stop the engine will register a tail state at."""
+    if _legacy_tail_rule():
+        return _legacy_tail_registration_boundary(
+            scheduler, request, last_cache_position
+        )
     if get_mamba_prefill_checkpoint_position is None:
-        return num_new_tokens
-    end = start + num_new_tokens
-    if start % block_size:
-        next_block_boundary = (start // block_size + 1) * block_size
-        if start < next_block_boundary < end:
-            end = next_block_boundary
+        return None
     lookahead = (
         {
             "num_hash_lookahead_tokens": getattr(
@@ -93,8 +142,22 @@ def _clip_to_partial_stops(
         **lookahead,
     )
     if last_cache_position < tail_boundary < request.num_prompt_tokens:
-        if start < tail_boundary < end:
-            end = tail_boundary
+        return tail_boundary
+    return None
+
+
+def _clip_to_partial_stops(
+    scheduler, request, start, num_new_tokens, last_cache_position, block_size
+):
+    """Stop a kpool chunk at the next block boundary or the hash tail boundary."""
+    end = start + num_new_tokens
+    if start % block_size:
+        next_block_boundary = (start // block_size + 1) * block_size
+        if start < next_block_boundary < end:
+            end = next_block_boundary
+    tail_boundary = _mamba_tail_stop(scheduler, request, last_cache_position)
+    if tail_boundary is not None and start < tail_boundary < end:
+        end = tail_boundary
     return max(end - start, 0)
 
 
@@ -191,12 +254,16 @@ def patch_mamba_block_aligned_split(mod):
         # cacheable Mamba checkpoint one block back: state@tail_start is never
         # materialized, every hybrid hit is pinned one page short, and the block
         # a partial prefix hit probes lands one page before the producer's tail.
-        # Residual exposure: the trailing block's draft KV is reused without a
-        # lookahead-hash proof, which 0.30/0.32 cannot provide - the same
-        # exposure Ascend already accepts for a producer/standalone instance.
-        _suppress_eagle_backoff = (
-            mod._skips_eagle_block_drop(kv_transfer_config)
-            or num_external_computed_tokens == 0
+        # Only while fine-grained hits are on: otherwise the split keeps the
+        # engine's own backoff. Residual exposure: the trailing block's draft KV
+        # is reused without a lookahead-hash proof, which 0.30/0.32 cannot
+        # provide - the same exposure Ascend already accepts for a
+        # producer/standalone instance.
+        _suppress_eagle_backoff = mod._skips_eagle_block_drop(
+            kv_transfer_config
+        ) or (
+            num_external_computed_tokens == 0
+            and getattr(self, "mamba_partial_cache_hit", False)
         )
         # MambaManager keys the tail with its own drop bit; align it per request.
         request._ucm_eagle_backoff_suppressed = _suppress_eagle_backoff
