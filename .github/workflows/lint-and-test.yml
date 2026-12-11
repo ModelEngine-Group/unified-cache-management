@@ -94,6 +94,25 @@ jobs:
       with:
         extra_args: --all-files --hook-stage manual
 
+  # Every self-developed source/build file must carry the Huawei copyright
+  # header. Keep this gate so newly added files cannot slip through again.
+  # Third-party code is exempted by its own notice or by
+  # scripts/copyright_exemptions.txt.
+  copyright-headers:
+    if: ${{ inputs.run_checks }}
+    runs-on: ubuntu-latest
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v4
+
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+
+    - name: Check Huawei copyright headers
+      run: python3 scripts/check_copyright_headers.py
+
   cpp_gtest:
     if: ${{ inputs.run_checks }}
     runs-on: ubuntu-latest
