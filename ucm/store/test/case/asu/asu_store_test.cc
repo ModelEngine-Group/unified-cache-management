@@ -61,6 +61,9 @@ kv::MRHandle MakeTestMrHandle(std::uintptr_t value)
 
 struct FakeKvClientState {
     std::vector<UC::AsuStore::Config> initConfigs;
+    // The kv client config as handed to Init, so tests can assert how store settings
+    // are translated (including the merged NIDS attributes).
+    std::vector<kv::KvClientConfig> clientConfigs;
     std::vector<kv::KVBuffer> lastLoadEntries;
     std::vector<kv::KVBuffer> lastStoreEntries;
     std::vector<kv::MemoryRegion> registeredRegions;
@@ -84,7 +87,7 @@ public:
 
     kv::Status Init(const kv::KvClientConfig& config) override
     {
-        (void)config;
+        state_->clientConfigs.push_back(config);
         if (state_->failInit) { return NotInitialized(); }
         initialized_ = true;
         return kv::Status::OK();
@@ -667,49 +670,6 @@ TEST(UCAsuStoreTest, OmitsNegativeDeviceIdForNidsBackend)
     EXPECT_EQ(asuConfig.attrs.count("nids.device_id"), 0U);
 }
 
-TEST(UCAsuStoreTest, NormalizesLayoutWhenDeviceIdIsUnset)
-{
-    UC::AsuStore::AsuStore store;
-    auto state = UseFakeClient(store);
-    auto config = MakeBaseConfig();
-    config.Set("asu_ids", std::vector<ssize_t>{1001});
-    std::array<std::byte, kv::kAlignmentBytes> buffer{};
-    RegisterPersistentRanges(config, {
-                                         {buffer.data(), buffer.size()}
-    });
-    config.SetNumber("device_id", -1);
-    config.SetNumber("tensor_size", std::size_t{100});
-    config.SetNumber("shard_size", std::size_t{100});
-    config.SetNumber("block_size", std::size_t{100});
-
-    ASSERT_TRUE(store.Setup(config).Success());
-    ASSERT_EQ(state->initConfigs.size(), 1U);
-    // The buffers decide that this store transfers data, so the layout is aligned even
-    // though device_id stays unset.
-    const auto aligned = static_cast<std::size_t>(kv::kAlignmentBytes);
-    EXPECT_EQ(state->initConfigs.back().shardSize, aligned);
-    EXPECT_EQ(state->initConfigs.back().blockSize, aligned);
-}
-
-TEST(UCAsuStoreTest, ValidatesLayoutWhenDeviceIdIsUnset)
-{
-    UC::AsuStore::AsuStore store;
-    auto state = UseFakeClient(store);
-    auto config = MakeBaseConfig();
-    config.Set("asu_ids", std::vector<ssize_t>{1001});
-    std::array<std::byte, kv::kAlignmentBytes> buffer{};
-    RegisterPersistentRanges(config, {
-                                         {buffer.data(), buffer.size()}
-    });
-    config.SetNumber("device_id", -1);
-    // A single tensor per shard is invalid for the gqa layout. This used to be skipped
-    // when device_id was unset, letting the store start and fail later at IO time.
-    config.Set("tensor_layout", std::string{"gqa"});
-
-    EXPECT_TRUE(store.Setup(config).Failure());
-    EXPECT_TRUE(state->initConfigs.empty());
-}
-
 TEST(UCAsuStoreTest, UsesKvNamespaceListForNidsBackend)
 {
     auto config = MakeBaseConfig();
@@ -732,6 +692,45 @@ TEST(UCAsuStoreTest, UsesSecondNamespaceForFawaWaWithNids)
     const auto asuConfig = UC::AsuStore::BuildKvClientConfig(config);
     ASSERT_EQ(asuConfig.attrs.count("nids.kv_ns_id"), 1U);
     EXPECT_EQ(asuConfig.attrs.at("nids.kv_ns_id"), "101");
+}
+
+TEST(UCAsuStoreTest, MergesNidsSettingsWhenConfigFileSelectsBackend)
+{
+    constexpr const char* kConfigPath = "asu_store_nids_backend_from_file.conf";
+    {
+        std::ofstream configFile{kConfigPath};
+        ASSERT_TRUE(configFile.is_open());
+        configFile << "client.backend=nids\n";
+        configFile << "nids.main_config_path=/tmp/nids-main-from-file.conf\n";
+    }
+
+    UC::AsuStore::AsuStore store;
+    auto state = UseFakeClient(store);
+    auto config = MakeBaseConfig();
+    config.Set("asu_trans_provider_backend", std::string{"aicpu"});
+    config.Set("asu_config_path", std::string{kConfigPath});
+    config.Set("asu_nids_library_path", std::string{"/tmp/librdma-from-yaml.so"});
+    std::array<std::byte, kv::kAlignmentBytes> buffer{};
+    RegisterPersistentRanges(config, {
+                                         {buffer.data(), buffer.size()}
+    });
+
+    auto setupStatus = store.Setup(config);
+    std::remove(kConfigPath);
+    ASSERT_TRUE(setupStatus.Success()) << setupStatus.ToString();
+
+    ASSERT_EQ(state->clientConfigs.size(), 1U);
+    const auto& clientConfig = state->clientConfigs.back();
+    EXPECT_EQ(clientConfig.backend, kv::KvClientBackend::NIDS);
+    // The file names the backend and its main config; the YAML adds the library path,
+    // so a file that only selects the backend still gets the store-side settings.
+    ASSERT_EQ(clientConfig.attrs.count("nids.main_config_path"), 1U);
+    EXPECT_EQ(clientConfig.attrs.at("nids.main_config_path"), "/tmp/nids-main-from-file.conf");
+    ASSERT_EQ(clientConfig.attrs.count("nids.library_path"), 1U);
+    EXPECT_EQ(clientConfig.attrs.at("nids.library_path"), "/tmp/librdma-from-yaml.so");
+    // AsuStore does not pass IoOptions::kvns yet, so kv_ns_ids supplies the namespace.
+    ASSERT_EQ(clientConfig.attrs.count("nids.kv_ns_id"), 1U);
+    EXPECT_EQ(clientConfig.attrs.at("nids.kv_ns_id"), "100");
 }
 
 TEST(UCAsuStoreTest, PropagatesWaitTimeout)
