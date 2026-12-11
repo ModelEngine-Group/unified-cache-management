@@ -1,6 +1,7 @@
 if(BUILD_UNIT_TESTS)
     include(GoogleTest)
     file(GLOB_RECURSE UCMSTORE_TEST_SOURCE_FILES "./case/*.cc")
+    list(FILTER UCMSTORE_TEST_SOURCE_FILES EXCLUDE REGEX "/fawa_fault_asu_plugin\\.cc$")
     # The adapter fixture owns the process-wide KV backend; keep it separate from
     # AsuStore tests, whose shared backend persists across store destruction.
     list(FILTER UCMSTORE_TEST_SOURCE_FILES EXCLUDE REGEX "/ucm_metrics_backend_test\\.cc$")
@@ -46,6 +47,14 @@ if(BUILD_UNIT_TESTS)
             trans
         )
         target_compile_definitions(ucmstore.test PRIVATE ASU_BUILD_TESTS)
+        if(RUNTIME_ENVIRONMENT STREQUAL "simu")
+            target_compile_definitions(ucmstore.test PRIVATE UCM_ASU_TEST_SIMU)
+        endif()
+        add_library(fawa_fault_asu_plugin MODULE case/asu/fawa_fault_asu_plugin.cc)
+        target_compile_definitions(fawa_fault_asu_plugin PRIVATE ASU_BUILD_TESTS)
+        target_include_directories(fawa_fault_asu_plugin PRIVATE ../asu/cc)
+        target_link_libraries(fawa_fault_asu_plugin PRIVATE
+            kv_client storeintf kv_metrics_ucm_adapter infra_logger metrics trans)
     endif()
     target_link_libraries(ucmstore.test PRIVATE delegator delegator_store)
     gtest_discover_tests(ucmstore.test)

@@ -36,8 +36,11 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <cstdio>
+#include <new>
 #include "kv_client.h"
 #include "kv_metrics/ucm_metrics_backend.h"
+#include "detail/asu_shared_context.h"
 #include "logger/logger.h"
 #include "metrics_api.h"
 #include "trans/event.h"
@@ -72,6 +75,12 @@ struct KVCacheRegistration {
     std::uintptr_t addr{0};
     std::size_t size{0};
 };
+
+bool HasSuffix(const std::string& value, const std::string& suffix)
+{
+    return value.size() >= suffix.size() &&
+           value.compare(value.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
 
 TensorLayout ParseTensorLayout(const std::string& layout)
 {
@@ -197,7 +206,8 @@ kv::TransportConfig BuildTransportConfig(const Config& config, std::size_t index
     transportConfig.providerType = config.transProviderType;
 
     // Set for all backends including fake
-    const auto kvNsIndex = config.uniqueId.find("_fawa_wa") == std::string::npos ? 0 : 1;
+    const auto kvNsIndex =
+        !config.sharedClient && config.uniqueId.find("_fawa_wa") != std::string::npos ? 1 : 0;
     transportConfig.attrs["kv_ns_id"] = std::to_string(config.kvNsIds[kvNsIndex]);
     if (!config.localIp.empty()) { transportConfig.attrs["localIp"] = config.localIp; }
     transportConfig.attrs["sc"] = config.sc ? "true" : "false";
@@ -260,12 +270,23 @@ kv::KvClientConfig BuildKvClientConfig(const Config& config)
     asuConfig.useBatchIoForSingleKey = config.useBatchIoForSingleKey;
     asuConfig.sharedProviderMode = static_cast<kv::SharedProviderMode>(config.sharedProviderMode);
     asuConfig.attrs = config.clientAttrs;
+    if (config.sharedClient) {
+        asuConfig.attrs["key_resolver.binary_numeric_namespace"] = "true";
+    }
     asuConfig.transportConfigs.reserve(config.asuIds.size());
     for (std::size_t i = 0; i < config.asuIds.size(); ++i) {
         asuConfig.transportConfigs.emplace_back(BuildTransportConfig(config, i));
     }
     return asuConfig;
 }
+
+struct SharedContext {
+    std::shared_ptr<void> owner;
+    std::unique_ptr<kv::KvClient> client;
+    std::vector<kv::RegisteredMemory> regions;
+    bool initialized{false};
+    std::optional<AsuStatus> shutdown;
+};
 
 class AsuStore final : public StoreV1 {
 public:
@@ -288,9 +309,40 @@ public:
     Status Setup(const Detail::Dictionary& inConfig) override
     {
         auto config = ParseConfig(inConfig);
+        if (shared_ || (config.sharedClient && client_)) {
+            return Status::InvalidParam("ASU store already has a client");
+        }
         NormalizeAsuShardConfig(config);
-        auto status = CheckConfig(config);
+        auto* shared = config.sharedClient ? static_cast<SharedContext*>(config.sharedContext) : nullptr;
+        if (config.sharedClient) {
+            if (!shared || shared->shutdown || (shared->client && !shared->initialized) ||
+                config.mode != "client" || !config.configPath.empty() ||
+                (!HasSuffix(config.uniqueId, "_fawa_fa") && !HasSuffix(config.uniqueId, "_fawa_wa")) ||
+                !config.kvNsIdsInRange || config.kvNsIds.size() != 2 ||
+                config.kvNsIds[0] == config.kvNsIds[1]) {
+                return Status::InvalidParam("invalid shared FAWA ASU configuration or stopped context");
+            }
+            if (!config.gpuKvBufferAddrs.empty() && !config.sharedMemoryOwner) {
+                return Status::InvalidParam("shared ASU device memory requires an allocation owner");
+            }
+        }
+        const bool reuse = shared && shared->initialized;
+        auto status = reuse ? CheckLayout(config) : CheckConfig(config);
         if (status.Failure()) { return status; }
+
+        if (shared && !reuse) {
+            std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+            for (std::size_t i = 0; i < config.gpuKvBufferAddrs.size(); ++i) {
+                const auto begin = config.gpuKvBufferAddrs[i];
+                ranges.emplace_back(begin, begin + config.gpuKvBufferSizes[i]);
+            }
+            std::sort(ranges.begin(), ranges.end());
+            for (std::size_t i = 1; i < ranges.size(); ++i) {
+                if (ranges[i].first < ranges[i - 1].second) {
+                    return Status::InvalidParam("overlapping ASU storage regions");
+                }
+            }
+        }
 
         if (config.enableMetrics) {
             // The helper logs failures; continue with the available backend state.
@@ -300,34 +352,42 @@ public:
 
         tensorLayout_ = ParseTensorLayout(config.tensorLayout);
         config_ = std::move(config);
-        client_ = CreateClient(config_);
-
+        shared_ = shared;
+        if (shared_) {
+            kvns_ = std::to_string(config_.kvNsIds[HasSuffix(config_.uniqueId, "_fawa_wa") ? 1 : 0]);
+            if (reuse) { return Status::OK(); }
+            shared_->owner = std::move(config_.sharedMemoryOwner);
+            shared_->client = CreateClient(config_);
+        } else {
+            client_ = CreateClient(config_);
+        }
         auto asuConfig = BuildKvClientConfig(config_);
         auto asuStatus = config_.configPath.empty()
-                             ? kv::Status::OK()
+                             ? AsuStatus::OK()
                              : kv::KvClientConfig::LoadFromFile(config_.configPath, asuConfig);
-        if (asuStatus.ok()) { asuStatus = client_->Init(asuConfig); }
+        if (asuStatus.ok()) { asuStatus = Client()->Init(asuConfig); }
         if (!asuStatus.ok()) {
-            UC_ERROR("Failed to init ASU client: {}.", asuStatus.message);
+            LogAsuStatus("init", asuStatus);
             client_.reset();
             return ConvertStatus(asuStatus);
         }
 
         if (config_.deviceId >= 0 && !config_.gpuKvBufferAddrs.empty()) {
             std::vector<KVCacheRegistration> registrations;
-            registrations.reserve(config_.gpuKvBufferAddrs.size());
             for (std::size_t index = 0; index < config_.gpuKvBufferAddrs.size(); ++index) {
                 registrations.push_back(
                     {config_.gpuKvBufferAddrs[index], config_.gpuKvBufferSizes[index]});
             }
             status = RegisterKVCaches(registrations.data(), registrations.size());
             if (status.Failure()) {
-                LogAsuStatus("shutdown after registration failure", client_->Shutdown());
-                client_.reset();
+                if (client_) {
+                    LogAsuStatus("shutdown after registration failure", client_->Shutdown());
+                    client_.reset();
+                }
                 return status;
             }
         }
-
+        if (shared_) { shared_->initialized = true; }
         ShowConfig(config_);
         return Status::OK();
     }
@@ -432,7 +492,7 @@ public:
 private:
     Status RegisterKVCaches(const KVCacheRegistration* registrations, std::size_t count)
     {
-        if (!client_) { return Status::Error("ASU client is not initialized"); }
+        if (!Client()) { return Status::Error("ASU client is not initialized"); }
 
         std::vector<kv::MemoryRegion> regions;
         regions.reserve(count);
@@ -448,7 +508,7 @@ private:
         if (regions.empty()) { return Status::OK(); }
 
         std::vector<kv::RegisteredMemory> registeredRegions;
-        auto status = client_->RegisterRegions(regions, registeredRegions);
+        auto status = Client()->RegisterRegions(regions, registeredRegions);
         if (!status.ok()) {
             LogAsuStatus("register persistent regions", status);
             return ConvertStatus(status);
@@ -456,16 +516,11 @@ private:
         if (registeredRegions.size() != regions.size()) {
             return Status::Error("ASU registered region count mismatch");
         }
-        std::vector<RegisteredPersistentRegion> registered;
-        registered.reserve(regions.size());
-        for (std::size_t index = 0; index < regions.size(); ++index) {
-            registered.emplace_back(RegisteredPersistentRegion{registeredRegions[index].region,
-                                                               registeredRegions[index].handle});
-        }
-
-        {
+        if (shared_) {
+            shared_->regions = std::move(registeredRegions);
+        } else {
             std::lock_guard<std::mutex> lock(persistentRegionsMu_);
-            persistentRegions_ = std::move(registered);
+            persistentRegions_ = std::move(registeredRegions);
         }
         UC_INFO("ASU registered {} persistent KV cache region(s).", regions.size());
         return Status::OK();
@@ -490,7 +545,7 @@ public:
 
     Expected<bool> Check(Detail::TaskHandle taskId) override
     {
-        return client_->Check(static_cast<kv::TaskId>(taskId));
+        return Client()->Check(static_cast<kv::TaskId>(taskId));
     }
 
     Status Wait(Detail::TaskHandle taskId) override
@@ -516,7 +571,7 @@ private:
     Status WaitForTask(Detail::TaskHandle taskId)
     {
         kv::TaskResult result;
-        auto status = client_->Wait(static_cast<kv::TaskId>(taskId), config_.waitTimeoutMs, result);
+        auto status = Client()->Wait(static_cast<kv::TaskId>(taskId), config_.waitTimeoutMs, result);
         if (!status.ok()) {
             LogAsuStatus("wait task", status);
             return ConvertStatus(status);
@@ -537,6 +592,9 @@ private:
         if (!entries) { return entries.Error(); }
         kv::TaskId taskId = kv::kInvalidTaskId;
         std::function<kv::Status()> prerequisite;
+        if (shared_ && task.prerequisiteHandle != 0) {
+            return Status::InvalidParam("shared ASU requires a zero event handle");
+        }
         if (store && task.prerequisiteHandle != 0) {
             prerequisite = [handle = task.prerequisiteHandle]() {
                 const auto status = Trans::Event(handle).Synchronize();
@@ -546,9 +604,9 @@ private:
                                                "prerequisite event synchronization failed");
             };
         }
-        auto status = store ? client_->StoreAsync(entries.Value(), taskId,
-                                                  kv::IoOptions{{}, std::move(prerequisite)})
-                            : client_->LoadAsync(entries.Value(), taskId);
+        kv::IoOptions options{kvns_, std::move(prerequisite)};
+        auto status = store ? Client()->StoreAsync(entries.Value(), taskId, options)
+                            : Client()->LoadAsync(entries.Value(), taskId, options);
         if (!status.ok()) {
             LogAsuStatus("submit task", status);
             return ConvertStatus(status);
@@ -571,13 +629,26 @@ private:
         inConfig.Get("asu_config_path", config.configPath);
         inConfig.Get("asu_client_id", config.clientId);
         inConfig.Get("unique_id", config.uniqueId);
+        inConfig.Get("asu_shared_client", config.sharedClient);
+        inConfig.Get("asu_shared_context", config.sharedContext);
+        inConfig.Get("asu_shared_memory_owner", config.sharedMemoryOwner);
         inConfig.Get("asu_view_service_addrs", config.viewServiceAddrs);
         inConfig.GetNumbers("asu_ids", config.asuIds);
         inConfig.Get("asu_ips", config.asuIps);
         inConfig.GetNumbers("asu_ports", config.asuPorts);
         inConfig.Get("asu_local_ip", config.localIp);
         inConfig.Get("asu_name_prefix", config.asuNamePrefix);
-        inConfig.GetNumbers("kv_ns_ids", config.kvNsIds);
+        if (config.sharedClient) {
+            std::vector<ssize_t> namespaceIds;
+            inConfig.GetNumbers("kv_ns_ids", namespaceIds);
+            for (auto id : namespaceIds) {
+                config.kvNsIdsInRange &= id >= 0 && static_cast<std::uint64_t>(id) <=
+                                                        std::numeric_limits<std::uint32_t>::max();
+                config.kvNsIds.push_back(static_cast<std::uint32_t>(id));
+            }
+        } else {
+            inConfig.GetNumbers("kv_ns_ids", config.kvNsIds);
+        }
         inConfig.GetNumber("asu_wait_timeout_ms", config.waitTimeoutMs);
         inConfig.GetNumber("asu_query_timeout_ms", config.queryTimeoutMs);
         inConfig.GetNumber("asu_max_error_count", config.maxErrorCount);
@@ -752,20 +823,9 @@ private:
             return Status::InvalidParam(
                 "asu_trans_provider_backend=fake does not support asu_config_path");
         }
-        if (!config.tensorLayout.empty() && config.tensorLayout != "mla" &&
-            config.tensorLayout != "gqa" && config.tensorLayout != "hma" &&
-            config.tensorLayout != "sglang_l1") {
-            return Status::InvalidParam("invalid tensor_layout({})", config.tensorLayout);
-        }
         if (config.maxErrorCount == 0 ||
             config.maxErrorCount > std::numeric_limits<std::uint32_t>::max()) {
             return Status::InvalidParam("asu_max_error_count must be in uint32 range and nonzero");
-        }
-        if (config.waitTimeoutMs == 0) {
-            return Status::InvalidParam("asu_wait_timeout_ms must be greater than zero");
-        }
-        if (config.queryTimeoutMs == 0) {
-            return Status::InvalidParam("asu_query_timeout_ms must be greater than zero");
         }
         if (config.transProviderType == kv::TransProviderType::FAKE &&
             config.fakeBackendWorkerThreads == 0) {
@@ -782,6 +842,22 @@ private:
             config.completionPollSpinLimit > std::numeric_limits<std::size_t>::max()) {
             return Status::InvalidParam(
                 "asu_completion_poll_spin_limit must be a positive size_t value");
+        }
+        return CheckLayout(config);
+    }
+
+    Status CheckLayout(const Config& config)
+    {
+        if (!config.tensorLayout.empty() && config.tensorLayout != "mla" &&
+            config.tensorLayout != "gqa" && config.tensorLayout != "hma" &&
+            config.tensorLayout != "sglang_l1") {
+            return Status::InvalidParam("invalid tensor_layout({})", config.tensorLayout);
+        }
+        if (config.waitTimeoutMs == 0) {
+            return Status::InvalidParam("asu_wait_timeout_ms must be greater than zero");
+        }
+        if (config.queryTimeoutMs == 0) {
+            return Status::InvalidParam("asu_query_timeout_ms must be greater than zero");
         }
         // Scheduler config check done
         if (config.deviceId < 0) { return Status::OK(); }
@@ -898,11 +974,11 @@ private:
     AsuStatus Query(const std::vector<kv::CacheKey>& keys, kv::QueryResult& result) const
     {
         kv::TaskId taskId = kv::kInvalidTaskId;
-        auto status = client_->QueryAsync(keys, taskId);
-        if (!status.ok()) { return status; }
-
+        const kv::IoOptions options{kvns_, {}};
         kv::TaskResult taskResult;
-        status = client_->Wait(taskId, config_.queryTimeoutMs, taskResult);
+        auto status = Client()->QueryAsync(keys, taskId, options);
+        if (!status.ok()) { return status; }
+        status = Client()->Wait(taskId, config_.queryTimeoutMs, taskResult);
         if (taskResult.queryResult.has_value()) {
             result = std::move(*taskResult.queryResult);
         } else if (status.ok()) {
@@ -991,6 +1067,7 @@ private:
         UC_INFO("Set AsuStore::Mode to {}.", config.mode);
         UC_INFO("Set AsuStore::ConfigPath to {}.", config.configPath);
         UC_INFO("Set AsuStore::ClientId to {}.", config.clientId);
+        UC_INFO("Set AsuStore::SharedClient to {}, nsid={}.", config.sharedClient, kvns_);
         UC_INFO("Set AsuStore::UseBatchIoForSingleKey to {}.", config.useBatchIoForSingleKey);
         UC_INFO("Set AsuStore::AsuIds to {}.", config.asuIds);
         UC_INFO("Set AsuStore::AsuIps to {}.", config.asuIps);
@@ -1011,7 +1088,7 @@ private:
     kv::MRHandle FindPersistentHandle(const kv::MemoryRegion& region) const
     {
         std::lock_guard<std::mutex> lock(persistentRegionsMu_);
-        for (const auto& persistent : persistentRegions_) {
+        for (const auto& persistent : (shared_ ? shared_->regions : persistentRegions_)) {
             if (region.addr < persistent.region.addr || region.size > persistent.region.size) {
                 continue;
             }
@@ -1021,16 +1098,15 @@ private:
         return kv::kInvalidMRHandle;
     }
 
-    struct RegisteredPersistentRegion {
-        kv::MemoryRegion region;
-        kv::MRHandle handle{kv::kInvalidMRHandle};
-    };
+    kv::KvClient* Client() const { return shared_ ? shared_->client.get() : client_.get(); }
 
     Config config_;
     TensorLayout tensorLayout_{TensorLayout::MLA};
     std::unique_ptr<kv::KvClient> client_;
+    SharedContext* shared_{nullptr};
+    std::string kvns_;
     mutable std::mutex persistentRegionsMu_;
-    std::vector<RegisteredPersistentRegion> persistentRegions_;
+    std::vector<kv::RegisteredMemory> persistentRegions_;
 #ifdef ASU_BUILD_TESTS
     ClientFactory clientFactory_;
 #endif
@@ -1039,3 +1115,29 @@ private:
 }  // namespace UC::AsuStore
 
 extern "C" UC::StoreV1* MakeAsuStore() { return new UC::AsuStore::AsuStore(); }
+
+extern "C" UCM_ASU_SHARED_EXPORT void* UcmAsuSharedCreateContext()
+{
+    return new (std::nothrow) UC::AsuStore::SharedContext;
+}
+
+extern "C" UCM_ASU_SHARED_EXPORT bool UcmAsuSharedCloseContext(void* context, char* error,
+                                                               std::size_t capacity)
+{
+    auto& shared = *static_cast<UC::AsuStore::SharedContext*>(context);
+    if (!shared.shutdown) {
+        try {
+            shared.shutdown = shared.client ? shared.client->Shutdown() : kv::Status::OK();
+        } catch (const std::exception& ex) {
+            shared.shutdown = kv::Status::Error(kv::StatusCode::INTERNAL_ERROR, ex.what());
+        }
+        if (shared.shutdown->ok()) { shared.owner.reset(); }
+    }
+    std::snprintf(error, capacity, "%s", shared.shutdown->message.c_str());
+    return shared.shutdown->ok();
+}
+
+extern "C" UCM_ASU_SHARED_EXPORT void UcmAsuSharedDestroyContext(void* context)
+{
+    delete static_cast<UC::AsuStore::SharedContext*>(context);
+}

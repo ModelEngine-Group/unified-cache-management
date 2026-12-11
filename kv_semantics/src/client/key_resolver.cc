@@ -148,12 +148,13 @@ private:
 }  // namespace
 
 Status KeyResolver::Resolve(const CacheKey& input, std::string_view baseKvns,
-                            ResolvedCacheKey& result) const
+                            ResolvedCacheKey& result,
+                            std::optional<std::uint32_t> binaryNamespaceId) const
 {
     ResolvedCacheKey resolvedKey;
     if (const auto* bytes = input.TryGetBinaryKey()) {
         resolvedKey.keyBytes = *bytes;
-        resolvedKey.gnsid = configuredNamespaceId_;
+        resolvedKey.gnsid = binaryNamespaceId.value_or(configuredNamespaceId_);
     } else {
         ParsedKey parsed;
         auto status = ParseEngineKey(*input.TryGetStringKey(), parsed);
@@ -170,6 +171,25 @@ Status KeyResolver::Resolve(const CacheKey& input, std::string_view baseKvns,
     }
     result = resolvedKey;
     return Status::OK();
+}
+
+Status RequestKeyResolver::Resolve(const CacheKey& input, ResolvedCacheKey& result)
+{
+    if (!namespaceParsed_ && input.TryGetBinaryKey()) {
+        if (kvns_.empty()) {
+            return Status::Error(StatusCode::INVALID_ARGUMENT, "missing numeric binary namespace");
+        }
+        std::uint32_t namespaceId = 0;
+        const auto [end, error] =
+            std::from_chars(kvns_.data(), kvns_.data() + kvns_.size(), namespaceId);
+        if (error != std::errc{} || end != kvns_.data() + kvns_.size()) {
+            return Status::Error(StatusCode::INVALID_ARGUMENT,
+                                 "invalid uint32 binary namespace: " + std::string(kvns_));
+        }
+        binaryNamespaceId_ = namespaceId;
+        namespaceParsed_ = true;
+    }
+    return resolver_.Resolve(input, kvns_, result, binaryNamespaceId_);
 }
 
 std::unique_ptr<KeyResolver> CreateDefaultKeyResolver(const KeyResolutionConfig& config,

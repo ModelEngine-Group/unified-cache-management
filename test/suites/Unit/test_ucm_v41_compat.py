@@ -3,6 +3,7 @@
 """Small dependency-free regression tests for the vLLM KV-cache adapters."""
 
 import ast
+from functools import wraps
 import copy
 import ctypes
 import hashlib
@@ -79,6 +80,7 @@ def _load_hma_methods(names):
             "select_transfer_views",
             "FAWALoadTask",
             "FAWAPendingLoad",
+            "_fawa_io_entry",
         )
     ]
     module = ast.Module(body=helpers + nodes, type_ignores=[])
@@ -96,6 +98,7 @@ def _load_hma_methods(names):
         "dataclass": dataclass,
         "field": field,
         "Task": object,
+        "wraps": wraps,
         "math": math,
         "torch": types.SimpleNamespace(Tensor=object),
         "np": __import__("numpy"),
@@ -655,6 +658,7 @@ class UCMV41CompatibilityTest(unittest.TestCase):
         connector.group_layouts = {}
         connector._create_fa_store = lambda *_: None
         connector._create_wa_store = lambda *_: None
+        connector._create_stores = lambda fa, wa: (fa(), wa())
         # The indexer and ring need no separate transfer view. If registration
         # tries to treat them as owners, these sentinels fail immediately.
         caches = {
@@ -1361,6 +1365,7 @@ class UCMV41CompatibilityTest(unittest.TestCase):
             ),
             _create_fa_store=lambda *_: None,
             _create_wa_store=lambda *_: None,
+            _create_stores=lambda fa, wa: (fa(), wa()),
         )
         for include_full_view in (False, True):
             # rc2 A2 exposes the first two views; older compressed-cache

@@ -2,6 +2,8 @@
 
 from types import SimpleNamespace as NS
 
+import pytest
+
 from test_ucm_v41_compat import _load_hma_methods
 
 
@@ -36,3 +38,10 @@ def test_registration_covers_backing_storage_and_deduplicates_aliases():
     assert method(connector, (1,)) == ([131072], [32768])
     assert method(connector, (0, 1)) == ([8192, 131072], [65536, 32768])
     assert method(connector, (2,)) == ([], [])
+
+    owners = []
+    assert method(connector, (0, 1), owners=owners) == ([8192, 131072], [65536, 32768])
+    assert len(owners) == 2
+    connector.group_layouts[1].kvcaches["window"] = Tensor(65536, 32768)
+    with pytest.raises(ValueError, match="overlapping FAWA KV cache storage"):
+        method(connector, (0, 1), owners=[])

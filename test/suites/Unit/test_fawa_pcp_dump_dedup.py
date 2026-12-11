@@ -365,6 +365,7 @@ def test_fawa_preempted_request_finished_before_next_schedule(owns_dump):
         "_drain_best_effort_dump_tasks",
         "_poll_pending_fawa_loads",
         "get_finished",
+        "_get_finished",
         "get_transfer_results",
     }
     methods = _load_hma_methods(worker_methods | {"build_connector_meta"})
@@ -426,6 +427,7 @@ def test_preempted_fawa_dump_cannot_send_after_receive(cancel_before_load_comple
         "_drain_best_effort_dump_tasks",
         "_poll_pending_fawa_loads",
         "get_finished",
+        "_get_finished",
         "get_transfer_results",
     }
     methods = _load_hma_methods(method_names)

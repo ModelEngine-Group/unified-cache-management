@@ -27,6 +27,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <gtest/gtest.h>
@@ -41,6 +42,7 @@
 #include <utility>
 #include <vector>
 #include "detail/types_helper.h"
+#include "fake_shared_client.h"
 #include "metrics_api.h"
 
 namespace {
@@ -939,6 +941,220 @@ TEST(UCAsuStoreTest, PropagatesKvNamespaceToEveryTransport)
         EXPECT_EQ(iter->second, "100");
     }
 }
+
+std::shared_ptr<UC::AsuStore::test::FakeSharedState> UseSharedFakeClient(
+    UC::AsuStore::AsuStore& store)
+{
+    auto state = std::make_shared<UC::AsuStore::test::FakeSharedState>();
+    store.SetClientFactory([state](const UC::AsuStore::Config&) {
+        // The client records its own configuration when it is initialized.
+        return UC::AsuStore::test::MakeFakeSharedClient(state);
+    });
+    return state;
+}
+
+struct SharedContextForTest {
+    void* context{UcmAsuSharedCreateContext()};
+    ~SharedContextForTest()
+    {
+        if (context) {
+            Close();
+            UcmAsuSharedDestroyContext(context);
+        }
+    }
+    bool Close()
+    {
+        char error[512]{};
+        return UcmAsuSharedCloseContext(context, error, sizeof(error));
+    }
+};
+
+TEST(UCAsuStoreTest, FawaSharesOneClientAndOneRegistrationBatch)
+{
+    for (bool worker : {true, false}) {
+        SharedContextForTest group;
+        auto fa = std::make_unique<UC::AsuStore::AsuStore>();
+        auto wa = std::make_unique<UC::AsuStore::AsuStore>();
+        auto state = UseSharedFakeClient(*fa);
+        wa->SetClientFactory([](const UC::AsuStore::Config&) -> std::unique_ptr<kv::KvClient> {
+            ADD_FAILURE() << "WA created another client";
+            return nullptr;
+        });
+        using Memory = std::array<std::byte, kv::kAlignmentBytes>;
+        auto a = std::make_shared<Memory>();
+        auto b = std::make_shared<Memory>();
+        auto faConfig = MakeBaseConfig();
+        faConfig.Set("asu_shared_context", group.context);
+        faConfig.Set("asu_ids", std::vector<ssize_t>{1});
+        faConfig.Set("asu_shared_client", true);
+        faConfig.Set("kv_ns_ids", std::vector<ssize_t>{0, UINT32_MAX});
+        faConfig.Set("unique_id", std::string{"engine_fawa_fa"});
+        if (worker) {
+            std::shared_ptr<void> owner = std::make_shared<std::pair<
+                std::shared_ptr<Memory>, std::shared_ptr<Memory>>>(a, b);
+            faConfig.Set("asu_shared_memory_owner", owner);
+            RegisterPersistentRanges(faConfig, {{a->data(), a->size()}, {b->data(), b->size()}});
+        } else {
+            faConfig.SetNumber("device_id", -1);
+        }
+        EXPECT_EQ(state->initConfigs.size(), 0U);
+        const auto faSetup = fa->Setup(faConfig);
+        ASSERT_TRUE(faSetup.Success()) << faSetup.ToString();
+        EXPECT_EQ(state->initConfigs.size(), 1U);
+        auto waConfig = faConfig;
+        waConfig.Set("unique_id", std::string{"engine_fawa_wa"});
+        waConfig.Set("asu_ids", std::vector<ssize_t>{});
+        waConfig.Set("gpu_kv_buffer_addrs", std::vector<ssize_t>{});
+        waConfig.Set("gpu_kv_buffer_sizes", std::vector<ssize_t>{});
+        ASSERT_TRUE(wa->Setup(waConfig).Success());
+        EXPECT_EQ(state->initConfigs.size(), 1U);
+        EXPECT_EQ(state->registerCalls, worker ? 1 : 0);
+
+        const auto block = UC::Test::Detail::TypesHelper::MakeBlockId("a1b2c3d4e5f6789012345678901234ab");
+        if (worker) {
+            auto faTask = fa->Dump(MakeTask(block, a->data()));
+            auto waTask = wa->Load(MakeTask(block, a->data()));
+            ASSERT_TRUE(faTask.HasValue());
+            ASSERT_TRUE(waTask.HasValue());
+            EXPECT_TRUE(fa->Wait(faTask.Value()).Success());
+            EXPECT_TRUE(wa->Wait(waTask.Value()).Success());
+            ASSERT_EQ(state->entryHandles.size(), 2U);
+            EXPECT_EQ(state->entryHandles[0], state->entryHandles[1]);
+        } else {
+            EXPECT_TRUE(fa->Lookup(&block, 1).HasValue());
+            EXPECT_TRUE(wa->Lookup(&block, 1).HasValue());
+        }
+        EXPECT_EQ(state->requestNamespaces, (std::vector<std::string>{"0", "4294967295"}));
+        fa.reset();
+        EXPECT_EQ(state->shutdowns, 0);
+        EXPECT_TRUE(wa->Lookup(&block, 1).HasValue());
+        EXPECT_TRUE(group.Close());
+        EXPECT_TRUE(group.Close());
+        EXPECT_EQ(state->shutdowns, 1);
+        EXPECT_EQ(state->unregisterAttempts, state->registered);
+        EXPECT_EQ(state->registered.size(), worker ? 2U : 0U);
+    }
+}
+
+#ifdef UCM_ASU_TEST_SIMU
+class SharedClientFakeBackendTest : public testing::Test {
+protected:
+    std::filesystem::path directory;
+    kv::KvClientConfig config;
+    std::shared_ptr<std::array<std::byte, 1536>> memory =
+        std::make_shared<std::array<std::byte, 1536>>();
+    std::unique_ptr<kv::KvClient> client;
+    std::vector<kv::RegisteredMemory> regions;
+    const kv::CacheKey key = kv::CacheKey::FromBytes({std::byte{42}});
+
+    void SetUp() override
+    {
+        directory = std::filesystem::temp_directory_path() /
+                    ("ucm-fawa-test-" + std::to_string(
+                         std::chrono::steady_clock::now().time_since_epoch().count()));
+        config.attrs["key_resolver.binary_numeric_namespace"] = "true";
+        config.sharedProviderMode = kv::SharedProviderMode::SHARED;
+        config.defaultWaitTimeoutMs = 2000;
+        kv::TransportConfig transport;
+        transport.nodeId = 1;
+        transport.deviceId = 0;
+        transport.providerType = kv::TransProviderType::FAKE;
+        transport.timeoutMs = 2000;
+        transport.maxInflightTasks = 8;
+        transport.sendBufferSlotSize = 4096;
+        transport.sendBufferSlotNum = 8;
+        transport.flagBufferSlotSize = 512;
+        transport.flagBufferSlotNum = 8;
+        transport.attrs = {
+            {"kv_ns_id",                    "0"              },
+            {"kernel_count",                "1"              },
+            {"quiet_count",                 "1"              },
+            {"dtype",                       "0"              },
+            {"dspec",                       "0"              },
+            {"lr",                          "false"          },
+            {"sc",                          "true"           },
+            {"fake_backend.path",           directory.string()},
+            {"fake_backend.worker_threads", "1"              },
+            {"fake_backend.latency_us",     "1000"           }
+        };
+        kv::NodeEndpoint endpoint;
+        endpoint.ip = "fake_backend";
+        endpoint.port = 19001;
+        endpoint.protocol = kv::Protocol::TCP;
+        transport.endpoints.push_back(endpoint);
+        config.transportConfigs.push_back(transport);
+        const kv::MemoryRegion region{kv::MemoryType::HOST,
+                                      reinterpret_cast<std::uint64_t>(memory->data()),
+                                      memory->size(), 0, -1};
+        client = kv::CreateKvClient();
+        auto status = client->Init(config);
+        ASSERT_TRUE(status.ok()) << status.message;
+        status = client->RegisterRegions({region}, regions);
+        ASSERT_TRUE(status.ok()) << status.message;
+    }
+    void TearDown() override
+    {
+        if (client) { EXPECT_TRUE(client->Shutdown().ok()); }
+        if (!directory.empty()) {
+            std::error_code error;
+            std::filesystem::remove_all(directory, error);
+            EXPECT_FALSE(error) << error.message();
+        }
+    }
+    kv::KVBuffer Entry(std::size_t offset) const
+    {
+        auto region = regions.front().region;
+        region.addr += offset;
+        region.size = 512;
+        return {key, {region, regions.front().handle}};
+    }
+    kv::Status Transfer(bool store, std::size_t offset, const char* ns)
+    {
+        kv::TaskId task = kv::kInvalidTaskId;
+        const kv::IoOptions options{ns, {}};
+        auto status = store ? client->StoreAsync({Entry(offset)}, task, options)
+                            : client->LoadAsync({Entry(offset)}, task, options);
+        if (!status.ok()) { return status; }
+        kv::TaskResult result;
+        return client->Wait(task, 5000, result);
+    }
+};
+
+TEST_F(SharedClientFakeBackendTest, IdenticalKeysKeepIndependentNamespacePayloadsAndDelete)
+{
+    std::fill(memory->begin(), memory->begin() + 512, std::byte{0x11});
+    std::fill(memory->begin() + 512, memory->begin() + 1024, std::byte{0x22});
+    ASSERT_TRUE(Transfer(true, 0, "0").ok());
+    ASSERT_TRUE(Transfer(true, 512, "4294967295").ok());
+    std::fill(memory->begin() + 1024, memory->end(), std::byte{0});
+    ASSERT_TRUE(Transfer(false, 1024, "0").ok());
+    EXPECT_EQ((*memory)[1024], std::byte{0x11});
+    std::fill(memory->begin() + 1024, memory->end(), std::byte{0});
+    ASSERT_TRUE(Transfer(false, 1024, "4294967295").ok());
+    EXPECT_EQ((*memory)[1024], std::byte{0x22});
+
+    // The namespace of a request is carried in the command: an independent client sees the
+    // same two namespaces and deleting one of them leaves the other one intact.
+    auto other = kv::CreateKvClient();
+    ASSERT_TRUE(other->Init(config).ok());
+    kv::TaskId task = kv::kInvalidTaskId;
+    ASSERT_TRUE(other->DeleteAsync({key}, task, {"0", {}}).ok());
+    kv::TaskResult result;
+    ASSERT_TRUE(other->Wait(task, 5000, result).ok());
+    for (const auto& [ns, expected] : std::vector<std::pair<const char*, bool>>{{"0", false}, {"4294967295", true}}) {
+        ASSERT_TRUE(other->QueryAsync({key}, task, {ns, {}}).ok());
+        ASSERT_TRUE(other->Wait(task, 5000, result).ok());
+        ASSERT_TRUE(result.queryResult.has_value());
+        ASSERT_EQ(result.queryResult->exists.size(), 1U);
+        EXPECT_EQ(result.queryResult->exists.front() != 0, expected) << ns;
+    }
+    ASSERT_TRUE(other->Shutdown().ok());
+    // The whole group keeps serving the namespace that was not deleted.
+    std::fill(memory->begin() + 1024, memory->end(), std::byte{0});
+    ASSERT_TRUE(Transfer(false, 1024, "4294967295").ok());
+    EXPECT_EQ((*memory)[1024], std::byte{0x22});
+}
+#endif
 
 TEST(UCAsuStoreTest, SchedulerUsesNegativeDeviceId)
 {
