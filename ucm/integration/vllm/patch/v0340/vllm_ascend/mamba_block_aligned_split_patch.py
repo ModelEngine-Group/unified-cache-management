@@ -91,16 +91,6 @@ def patch_mamba_block_aligned_split(mod):
         num_new_local_computed_tokens=0,
         num_external_computed_tokens=0,
     ):
-        # Leave the engine's own split untouched unless fine-grained hits are on.
-        if not getattr(self, "mamba_partial_cache_hit", False):
-            return original(
-                self,
-                request,
-                num_new_tokens,
-                num_new_local_computed_tokens,
-                num_external_computed_tokens,
-            )
-
         # Non-kpool models keep Ascend's own split: consumer window, producer
         # backoff suppression and the upstream hash tail boundary.
         if mod._get_sparse_index_kpool(self.vllm_config.model_config) is None:
@@ -133,11 +123,20 @@ def patch_mamba_block_aligned_split(mod):
             request.num_tokens - 1,
         ):
             block_size = self.block_size
-            # Stop at F, not one block earlier: a partial hit has to reach
-            # the block that holds C.
-            last_cache_position = _whole_block_checkpoint_position(
-                self, request.num_tokens, block_size
-            )
+            if getattr(self, "mamba_partial_cache_hit", False):
+                # Stop at F, not one block earlier: a partial hit has to
+                # reach the block that holds C.
+                last_cache_position = _whole_block_checkpoint_position(
+                    self, request.num_tokens, block_size
+                )
+            else:
+                last_cache_position = (
+                    request.num_tokens - request.num_tokens % block_size
+                )
+                if self.use_eagle and not mod._skips_eagle_block_drop(
+                    kv_transfer_config
+                ):
+                    last_cache_position = max(last_cache_position - block_size, 0)
             scheduled_end = num_computed_tokens + num_new_tokens
             if scheduled_end < last_cache_position:
                 chunked_tokens = num_new_tokens // block_size * block_size
