@@ -1726,6 +1726,15 @@ class UCMDirectConnector(KVConnectorBase_V1):
         # Dump job ID -> (pinned GPU blocks, workers yet to report completion).
         self._pinned_jobs = {}
         self._next_dump_job = 0
+        backend = getattr(
+            vllm_config.parallel_config, "distributed_executor_backend", None
+        )
+        # A single scheduler aggregates every worker's completion metadata, so a
+        # dump job is released once ``world_size`` reports arrive. External
+        # launchers run one scheduler per rank with a single local worker, so a
+        # job would never see all reports and its pins would leak GPU blocks.
+        # Keep the in-step dump path there instead of pinning across steps.
+        self._pin_supported = backend != "external_launcher"
         self._is_pp = vllm_config.parallel_config.pipeline_parallel_size > 1
         if self._is_pp:
             # Worker geometry determines each stage's store; create scheduler
@@ -3111,6 +3120,8 @@ class UCMDirectConnector(KVConnectorBase_V1):
         self._dump_pool = pool
 
     def _pin_dump_blocks(self, block_ids) -> int | None:
+        if not getattr(self, "_pin_supported", True):
+            return None
         pool = self._dump_pool
         blocks = [
             pool.blocks[bid]
@@ -3129,6 +3140,10 @@ class UCMDirectConnector(KVConnectorBase_V1):
         return job
 
     def has_pending_push_work(self) -> bool:
+        return bool(self._pinned_jobs)
+
+    def has_pending_block_frees(self) -> bool:
+        """Pending dump completions return pinned source blocks to the pool."""
         return bool(self._pinned_jobs)
 
     def _release_completed_dump_blocks(self, meta: UCMWorkerMetadata) -> None:
@@ -4646,6 +4661,9 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
 
     def has_pending_push_work(self):
         return self.connector.has_pending_push_work()
+
+    def has_pending_block_frees(self):
+        return self.connector.has_pending_block_frees()
 
     def shutdown(self) -> None:
         shutdown = getattr(self.connector, "shutdown", None)

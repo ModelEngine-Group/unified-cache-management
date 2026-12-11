@@ -3444,16 +3444,44 @@ def test_request_dump_jobs_release_shared_blocks_after_last_rank():
     assert connector._next_dump_job == 2
     assert set(connector._pinned_jobs) == {a, b}
     assert refs == [0, 2, 1, 1]
+    assert connector.has_pending_push_work()
+    assert connector.has_pending_block_frees()
     connector._release_completed_dump_blocks(
         SimpleNamespace(completed_dump_jobs={a: 1, b: 2})
     )
     assert refs == [0, 1, 1, 0]
     assert connector.has_pending_push_work()
+    assert connector.has_pending_block_frees()
     connector._release_completed_dump_blocks(
         SimpleNamespace(completed_dump_jobs={a: 1})
     )
     assert refs == [0] * 4
     assert not connector.has_pending_push_work()
+    assert not connector.has_pending_block_frees()
+
+
+def test_external_launcher_disables_dump_pinning():
+    _reset_fakes()
+    from ucm.integration.vllm.ucm_connector import UCMDirectConnector
+
+    touched = []
+    connector = object.__new__(UCMDirectConnector)
+    # External launchers run one scheduler per rank with a single local worker,
+    # so a job would never receive ``world_size`` completion reports and its
+    # pins would leak GPU blocks; pinning must fall back to the in-step path.
+    connector._pin_supported = False
+    connector._dump_pool = SimpleNamespace(
+        blocks=list(range(4)),
+        null_block=SimpleNamespace(block_id=0),
+        touch=touched.append,
+    )
+    connector._pinned_jobs = {}
+    connector._next_dump_job = 0
+
+    assert connector._pin_dump_blocks([1, 2]) is None
+    assert touched == []
+    assert not connector.has_pending_push_work()
+    assert not connector.has_pending_block_frees()
 
 
 @pytest.mark.parametrize("wait_fails", [False, True])
@@ -3503,6 +3531,52 @@ def test_fawa_failed_dump_poll_drains_before_retiring(wait_fails):
     worker._poll_completed_dump_tasks()
     assert store.wait.call_count == 1
     worker.device.destroy_event_handle.assert_called_once_with(7)
+
+
+def test_fawa_pinned_dump_deferred_from_get_finished_and_settled_on_reap():
+    _reset_fakes()
+    from ucm.integration.vllm.hma_connector import FAWADumpTask, UCMFAWAConnector
+    from ucm.integration.vllm.rank_consistency import RankConsistencyManager
+
+    worker = object.__new__(UCMFAWAConnector)
+    worker.device = Mock()
+    worker._rank_consistency = RankConsistencyManager(is_scheduler=False)
+    worker._async_dump_req_ids = set()
+    worker._pending_fawa_loads = {}
+    worker._finished_async_load_req_ids = set()
+    worker._failed_fawa_loads = set()
+    worker.file_size = {"FA": 100, "WA": 40}
+    worker._connector_worker_meta = SimpleNamespace(mark_failed=Mock())
+
+    store = Mock()
+    store.check.return_value = False
+    task = worker._rank_consistency.submit_dump(
+        store, {"req": {b"key"}}, [b"key"], [0], [[0]], 7
+    )
+    dump = FAWADumpTask("FA", store, task, 1, 7, job_id=3)
+    worker.tp_dump_tasks = {("req",): [dump]}
+    worker._local_dump_jobs = {3}
+
+    # An in-flight pinned dump stays in the poll set and never blocks request
+    # completion: it is not in _async_dump_req_ids, so get_finished must not
+    # wait for it.
+    assert worker._poll_completed_dump_tasks() == {3}
+    assert worker.tp_dump_tasks[("req",)] == [dump]
+
+    sending, recving = worker.get_finished({"req"})
+    assert sending is None
+    assert recving is None
+    store.wait.assert_not_called()
+    assert worker._rank_consistency._dump_task_contexts
+
+    # Once the dump completes, the chunk is reaped and rank consistency settles
+    # exactly once, recording the covered block as dumped.
+    store.check.return_value = True
+    assert worker._poll_completed_dump_tasks() == set()
+    assert not worker.tp_dump_tasks
+    assert worker._rank_consistency._dump_task_contexts == {}
+    assert worker._rank_consistency._dump_blocks_by_request == {}
+    assert worker._rank_consistency._dump_succeeded_blocks == {b"key"}
 
 
 def test_fawa_shutdown_drains_outstanding_dump_once():
@@ -3572,6 +3646,10 @@ def test_fawa_records_submitted_save_bytes():
     metadata.dump_job_ids = {"req-1": (3, 4), "req-2": (5, 6)}
     metadata.request_meta["req-2"] = request
     connector.wait_for_save()
+
+    # Pinned dumps must not enter the synchronous drain set: request completion
+    # then releases source blocks through the pool reference, not by blocking.
+    assert connector._async_dump_req_ids == set()
 
     connector.handle_preemptions(metadata)
     assert [task.job_id for task in connector.tp_dump_tasks[("req-1",)]] == [3, 4]

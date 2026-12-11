@@ -2422,7 +2422,11 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         self._pending_async_load_dispatches = {}
 
         meta = UCMFAWAConnectorMetadata(requests_dispatch_meta, preempted_req_ids)
-        if pool is not None and block_state is not None:
+        if (
+            getattr(self, "_pin_supported", True)
+            and pool is not None
+            and block_state is not None
+        ):
             meta.pinned_dump = True
             for req_id, dispatch in requests_dispatch_meta.items():
                 if dispatch.dump_keys and any(
@@ -2835,15 +2839,21 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             for request_id, request in metadata.request_meta.items()
             if request.dump_keys
         }
-        # Completion is aggregated across workers, including ranks that own
-        # no keys for a given request.
-        self._async_dump_req_ids.update(dump_plans)
         if metadata.pinned_dump:
+            # Pinned blocks stay alive through the pool reference until the dump
+            # job completes, so request completion must not block on the dump.
+            # Rank consistency is settled when the job is reaped instead.
             for index, (req_id, plan) in enumerate(dump_plans.items()):
                 self._submit_dump_plans(
                     {req_id: plan}, metadata.dump_job_ids[req_id], index
                 )
+                # A submit that never created a task cannot be reaped later.
+                if not self.tp_dump_tasks.get((req_id,)):
+                    self._settle_dump_requests({req_id})
         else:
+            # Completion is aggregated across workers, including ranks that own
+            # no keys for a given request.
+            self._async_dump_req_ids.update(dump_plans)
             self._submit_dump_plans(dump_plans, (None, None), 0)
 
     def _submit_dump_plans(self, dump_plans, jobs, wa_dump_ring_idx):
@@ -3018,7 +3028,10 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         active_jobs = set()
         for request_ids, dump_tasks in list(self.tp_dump_tasks.items()):
             in_flight_tasks = []
+            pinned_chunk = False
             for dump_task in dump_tasks:
+                if dump_task.job_id is not None:
+                    pinned_chunk = True
                 try:
                     if not dump_task.store.check(dump_task.task):
                         in_flight_tasks.append(dump_task)
@@ -3049,7 +3062,24 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                 self.tp_dump_tasks[request_ids] = in_flight_tasks
             else:
                 self.tp_dump_tasks.pop(request_ids, None)
+                if pinned_chunk:
+                    # Pinned dumps are not drained on request completion; settle
+                    # rank consistency here once every task of the chunk is gone.
+                    self._settle_dump_requests(set(request_ids))
         return active_jobs
+
+    def _settle_dump_requests(self, request_ids: set[str]) -> None:
+        """Finish rank consistency for requests no in-flight dump still holds.
+
+        Pinned dump tasks are never drained through ``get_finished()``; their
+        blocks are held by the pool until the dump job completes. This settles
+        a request as soon as its chunk is reaped, while skipping requests that
+        are still pending in another chunk of the same step.
+        """
+        pending = {req_id for chunk_ids in self.tp_dump_tasks for req_id in chunk_ids}
+        settled = request_ids - pending
+        if settled:
+            self._rank_consistency.finish_dump(settled)
 
     def _drain_best_effort_dump_tasks(
         self, request_ids: Optional[set[str]] = None
