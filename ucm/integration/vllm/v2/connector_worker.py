@@ -7,6 +7,8 @@ from dataclasses import dataclass, field
 from itertools import chain
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
+
 from ucm.integration.vllm.device import create_device
 from ucm.logger import init_logger
 
@@ -49,6 +51,18 @@ class AsyncLoad:
 class AsyncDump:
     tasks: list[TransferTask] = field(default_factory=list)
     failed: bool = False
+
+
+def _group_transfer_batches(
+    transfer_batches: tuple[TransferBatch, ...],
+) -> tuple[tuple[TransferBatch, ...], ...]:
+    """Split dump batches only when groups select different replica key subsets."""
+    if len(transfer_batches) <= 1:
+        return (transfer_batches,) if transfer_batches else ()
+    grouped: dict[tuple[bytes, ...], list[TransferBatch]] = {}
+    for batch in transfer_batches:
+        grouped.setdefault(batch.ucm_keys, []).append(batch)
+    return tuple(tuple(group) for group in grouped.values())
 
 
 class UCMConnectorWorker:
@@ -437,10 +451,13 @@ class UCMConnectorWorker:
             )
             if not transfer_batches:
                 continue
+            batch_groups = _group_transfer_batches(transfer_batches)
+            use_sub_job = layer_id is not None or len(batch_groups) > 1
             try:
-                self._submit_dump(
-                    dump_job, transfer_batches, is_layerwise=layer_id is not None
-                )
+                for group_batches in batch_groups:
+                    self._submit_dump(
+                        dump_job, group_batches, is_layerwise=use_sub_job
+                    )
             except Exception:
                 self._failed_dump_jobs.add(dump_job.job_id)
                 logger.warning(
@@ -598,22 +615,41 @@ class UCMConnectorWorker:
             store_layout = self.layout.store_layouts.get(group_id)
             if store_layout is None:
                 continue
-            # The first replica writes every key of this shard.
-            if is_dump and not store_layout.is_dump_writer:
-                continue
             segment_mask = store_layout.group_layout.segment_mask(layer_id)
             if segment_mask is not None and not segment_mask.any():
                 continue
+            batch_keys = ucm_keys
+            batch_block_ids = group_block_ids
+            batch_token_starts = dispatch_plan.token_starts
+            if is_dump:
+                chunk_mask = store_layout.dump_chunk_mask(batch_token_starts)
+                if chunk_mask is not None:
+                    if not chunk_mask.any():
+                        continue
+                    batch_keys = tuple(
+                        key
+                        for key, keep in zip(ucm_keys, chunk_mask, strict=True)
+                        if keep
+                    )
+                    batch_token_starts = np.asarray(
+                        batch_token_starts, dtype=np.uint64
+                    )[chunk_mask]
+                    blocks_per_chunk = self.spec.blocks_per_chunk[group_id]
+                    batch_block_ids = (
+                        np.asarray(group_block_ids, dtype=np.uint64)
+                        .reshape(len(ucm_keys), blocks_per_chunk)[chunk_mask]
+                        .reshape(-1)
+                    )
             store_offsets, device_ptrs, byte_sizes = (
                 store_layout.resolve_transfer_ranges(
-                    group_block_ids,
-                    dispatch_plan.token_starts,
+                    batch_block_ids,
+                    batch_token_starts,
                     segment_mask=segment_mask,
                 )
             )
             transfer_batches.append(
                 TransferBatch(
-                    ucm_keys=ucm_keys,
+                    ucm_keys=batch_keys,
                     device_ptrs=device_ptrs,
                     byte_sizes=byte_sizes,
                     store_offsets=store_offsets,

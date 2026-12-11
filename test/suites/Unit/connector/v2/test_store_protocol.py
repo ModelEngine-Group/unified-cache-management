@@ -310,18 +310,20 @@ def test_pp_stages_write_disjoint_shards_into_the_same_key(monkeypatch):
                 assert layout.store_sizes_by_policy == {RestorePolicy.FA: 704}
                 assert layout.store_offsets_by_group == {0: 0, 1: 640}
                 assert layout.store_layouts[0].shard == UCMShard(tp, 0, pp)
-                assert layout.store_layouts[0].is_dump_writer == (pcp == 0)
+                assert layout.store_layouts[0].replica_index == pcp
+                assert layout.store_layouts[0].replica_count == 2
                 if pp == 1:
-                    assert layout.store_layouts[1].is_dump_writer == (
-                        pcp == 0 and tp == 0
-                    )
+                    assert layout.store_layouts[1].replica_index == pcp * 2 + tp
+                    assert layout.store_layouts[1].replica_count == 4
                 worker = object.__new__(UCMConnectorWorker)
                 worker.spec = spec
                 worker.layout = layout
                 batches = worker._build_transfer_batches(plan, is_dump=True)
-                assert bool(batches) == (pcp == 0)
+                expected_keys_by_batch = [(keys[pcp],)]
+                if pp == 1 and pcp == 0:
+                    expected_keys_by_batch.append((keys[tp],))
+                assert [batch.ucm_keys for batch in batches] == expected_keys_by_batch
                 for batch in batches:
-                    assert batch.ucm_keys == keys
                     for key, offsets, sizes in zip(
                         batch.ucm_keys,
                         batch.store_offsets,
@@ -1022,9 +1024,26 @@ def test_store_worker_client_packs_batches_and_polls_tuple_completions():
     assert args[4] == struct.pack("<6Q", 0, 64, 128, 0, 64, 128)
     assert kwargs == {"prerequisite_handle": 7}
 
-    client._worker.get_finished.return_value = [(2, True)]
+    # Replicated dump shards can submit a strict subset of PreparedJob.ucm_keys.
+    subset_batch = TransferBatch(
+        ucm_keys=(keys[1],),
+        device_ptrs=np.asarray([[30, 40]], dtype=np.uint64),
+        byte_sizes=np.asarray([[64, 64]], dtype=np.uint64),
+        store_offsets=np.asarray([[0, 64]], dtype=np.uint64),
+    )
+    dump_task = client.dump(job, (subset_batch,), is_layerwise=False)
+    assert dump_task.io_job_id == 1
+    d_args, d_kwargs = client._worker.dump.call_args
+    assert d_args[0] == 1
+    assert d_args[1] == keys[1]
+    assert d_args[2] == struct.pack("<2Q", 30, 40)
+    assert d_args[3] == struct.pack("<2Q", 64, 64)
+    assert d_args[4] == struct.pack("<2Q", 0, 64)
+    assert d_kwargs == {"prerequisite_handle": 0}
+
+    client._worker.get_finished.return_value = [(2, True), (1, True)]
     client.poll_finished()
-    assert task.success is True and not client._tasks
+    assert task.success is True and dump_task.success is True and not client._tasks
 
 
 @pytest.mark.parametrize(
@@ -1386,6 +1405,78 @@ def test_async_layerwise_dump_survives_defer_finalize_and_drains_partial_submit(
     assert worker._device.release_event_handle.call_args_list[-1] == call(33)
     assert worker.build_connector_worker_meta().job_results == {
         JobResult(3, rank, False)
+    }
+
+
+def test_mixed_replica_dump_groups_split_into_distinct_sub_jobs():
+    import numpy as np
+
+    from ucm.integration.vllm.v2.connector_worker import (
+        JobResult,
+        UCMConnectorWorker,
+        UCMWorkerMetadata,
+    )
+    from ucm.integration.vllm.v2.protocol import RequestMetadata, UCMConnectorMetadata
+    from ucm.integration.vllm.v2.runtime import ParallelRank
+    from ucm.integration.vllm.v2.store_client import (
+        PreparedJob,
+        StoreWorkerClient,
+        TransferBatch,
+    )
+
+    client = object.__new__(StoreWorkerClient)
+    client._proxy = NS(UcmError=RuntimeError)
+    client._worker = Mock()
+    client._tasks = {}
+    client._sub_job_ids = count(2, 2)
+
+    rank = ParallelRank(tp_rank=1, pp_rank=1, pcp_rank=0)
+    worker = object.__new__(UCMConnectorWorker)
+    worker._parallel_rank = rank
+    worker.use_layerwise = False
+    worker._device = None
+    worker._store_worker = client
+    worker._dump_submitted_layer_ids = set()
+    worker._failed_dump_jobs = set()
+    worker._layer_load_tasks = {}
+    worker._async_loads = {}
+    worker._prefetch_offload_tasks = {}
+    worker._step_dumps = {}
+    worker._async_dumps = {}
+    worker._completion_metadata = UCMWorkerMetadata()
+
+    keys = (b"a" * 16, b"b" * 16)
+    job = PreparedJob(1, keys)
+    batch_g0 = TransferBatch(
+        ucm_keys=(keys[0],),
+        device_ptrs=np.asarray([[100]], dtype=np.uint64),
+        byte_sizes=np.asarray([[64]], dtype=np.uint64),
+        store_offsets=np.asarray([[0]], dtype=np.uint64),
+    )
+    batch_g1 = TransferBatch(
+        ucm_keys=(keys[1],),
+        device_ptrs=np.asarray([[200]], dtype=np.uint64),
+        byte_sizes=np.asarray([[32]], dtype=np.uint64),
+        store_offsets=np.asarray([[64]], dtype=np.uint64),
+    )
+    worker._build_transfer_batches = Mock(return_value=(batch_g0, batch_g1))
+    metadata = UCMConnectorMetadata(
+        requests={"r": RequestMetadata("r", dump_plans=(NS(prepared_job=job),))}
+    )
+
+    worker.begin_step(metadata)
+    worker.wait_for_save(metadata)
+    assert client._worker.dump.call_count == 2
+    sub_ids = [c.args[0] for c in client._worker.dump.call_args_list]
+    assert sub_ids == [2, 4]
+    assert [c.args[1] for c in client._worker.dump.call_args_list] == [keys[0], keys[1]]
+    assert set(worker._async_dumps) == {1}
+
+    client._worker.get_finished.return_value = [(2, True), (4, True)]
+    worker.poll_finished()
+    assert not worker._async_dumps
+    assert worker.build_connector_worker_meta().job_results == {
+        JobResult(1, rank, True)
     }
 
 
