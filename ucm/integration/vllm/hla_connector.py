@@ -713,7 +713,7 @@ class KVCacheGroupManager:
         match_unit = self.prefix_match_unit
         lookahead = self.request_hasher.num_hash_lookahead_tokens
         tail_end = (
-            max(0, len(request.all_token_ids) - 1 - lookahead)
+            max(0, len(request.all_token_ids) - max(1, lookahead))
             // match_unit
             * match_unit
         )
@@ -1057,7 +1057,7 @@ class KVCacheGroupManager:
         match_unit = self.prefix_match_unit
         lookahead = self.request_hasher.num_hash_lookahead_tokens
         latest = min(
-            max(0, request.num_tokens - recompute_tokens - lookahead)
+            max(0, request.num_tokens - max(recompute_tokens, lookahead))
             // match_unit
             * match_unit,
             base_hit + self.lcm_block_size - match_unit,
