@@ -3072,7 +3072,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
         self._invalid_block_ids = set()
         return res
 
-    def _health_sync_stores(self) -> list[UcmKVStoreBaseV1]:
+    def _get_stores(self) -> list[UcmKVStoreBaseV1]:
         """Return all store instances owned by this connector."""
         pp_stores = getattr(self, "_pp_stores", None)
         if pp_stores:
@@ -3083,7 +3083,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
     def build_connector_worker_meta(self) -> UCMWorkerMetadata | None:
         """Return worker events accumulated since the last call."""
         unhealthy_layers: set[str] = set()
-        for store in self._health_sync_stores():
+        for store in self._get_stores():
             unhealthy_layers.update(store.get_unhealthy_layers())
         # Keep reporting while unhealthy (level-triggered) and once more on
         # recovery (non-empty -> empty) so the scheduler always re-enables
@@ -3113,7 +3113,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
             return
         if meta.unhealthy_layers != self._bypassed_layers:
             layer_ids = sorted(meta.unhealthy_layers)
-            for store in self._health_sync_stores():
+            for store in self._get_stores():
                 store.set_bypassed_layers(layer_ids)
             if layer_ids:
                 logger.warning(

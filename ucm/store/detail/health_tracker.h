@@ -156,7 +156,6 @@ struct HealthSnapshot {
     PassiveIoWindow::Stats passive;
 };
 
-// These statuses do not indicate an unreachable backend.
 inline bool ShouldRecordResult(const Status& status)
 {
     return status != Status::NotFound() && status != Status::StoreUnhealthy() &&

@@ -1830,7 +1830,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         )
         return UcmConnectorFactoryV1.create_connector(name, config, module_path)
 
-    def _health_sync_stores(self) -> list[UcmKVStoreBaseV1]:
+    def _get_stores(self) -> list[UcmKVStoreBaseV1]:
         return [s for s in (self.fa_store, self.wa_store) if s is not None]
 
     @staticmethod
