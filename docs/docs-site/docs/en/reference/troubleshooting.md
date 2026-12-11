@@ -200,6 +200,31 @@ submit dump task failed. <error>
    ```
 3. Check if the error code matches one from the [error code reference](error-codes.md)
 
+#### File descriptor exhaustion {#open-file-limit}
+
+If the Posix Store logs `Failed(24) to do open on block(...)` or `Too many open files`, Linux error `24` (`EMFILE`) indicates that the failing process reached its soft limit for open file descriptors.
+
+For Docker deployments, add `--ulimit nofile=1048576:1048576` to `docker run` on each node. On the Linux host running Docker, use either method below to check that `fs.nr_open` is at least `1048576`. See [Quickstart for vLLM (CUDA)](../user-guide/quick_start/index.md#vllm).
+
+```bash
+# Read the ceiling into a variable and print it
+nofile_max=$(cat /proc/sys/fs/nr_open)
+printf '%s\n' "$nofile_max"
+
+# Or query the value directly
+sysctl -n fs.nr_open
+```
+
+If the current value is below `1048576`, an administrator can run the following command on the host to raise it temporarily.
+
+```bash
+sudo sysctl -w fs.nr_open=1048576
+```
+
+On a host that uses systemd, save `fs.nr_open = 1048576` in `/etc/sysctl.d/99-ucm-nofile.conf` to keep the setting after a reboot.
+
+Recreate the container with the updated `docker run` command. Inside the container, check the soft and hard limits in the `Max open files` row of `/proc/<PID>/limits` for the service process. If the workload needs more file descriptors, you can set a higher `--ulimit` value up to the host’s `fs.nr_open` ceiling.
+
 ---
 
 ### Log Debugging
