@@ -129,7 +129,7 @@ RDMA_API int32_t nids_kv_wait(uint64_t task_id, uint32_t wait_mode,
 /* Non-blocking completion probe. Does not consume the task: stripe, flow-control
  * budget and task state are retained. *out_completed is 1 when complete, 0
  * otherwise. An unknown task id is reported as completed (1), After completion
- * the caller must still call nids_kv_wait to retrive entry status and release
+ * the caller must still call nids_kv_wait to retrieve entry status and release
  * the task. */
 RDMA_API int32_t nids_kv_check(uint64_t task_id, uint8_t* out_completed);
 
