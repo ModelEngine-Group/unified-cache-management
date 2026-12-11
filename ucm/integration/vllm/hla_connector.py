@@ -4355,7 +4355,8 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
         # a stage that does not own the draft layer still inherits the group's
         # eagle flag. Moving such a group as a whole would reorder target
         # layers, and the checkpoint windows built below assume ``layer_order``
-        # is the execution order.
+        # is the execution order. A layout without draft metadata falls back to
+        # the old behaviour and moves a flag-only group as a whole.
         specs = layer_name_to_kv_cache_spec(self._kv_cache_config)
         num_hidden_layers = getattr(layout, "num_hidden_layers", 0)
         eagle_layers: set[str] = set()
@@ -4372,7 +4373,12 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
                 )
                 or _is_embedded_mtp_layer(layout, name, num_hidden_layers)
             }
-            eagle_layers |= draft_layers
+            if draft_layers:
+                eagle_layers |= draft_layers
+            elif not num_hidden_layers:
+                # Old-style flag-only draft group: the layout carries no draft
+                # metadata, so the whole group moves, as it did before.
+                eagle_layers |= set(cache_group.layer_names)
         ordered_layers = sorted(
             layout.layer_anchors,
             key=lambda name: (layout.layer_name_to_id[name], name),

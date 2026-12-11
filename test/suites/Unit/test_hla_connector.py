@@ -1773,6 +1773,53 @@ def test_flash_next_layer_order_keeps_ple_before_checkpoint_and_mtp_last(hla):
     assert connector.layer_order == ["linear2", "ple2", "full3", "mtp_full"]
 
 
+def test_flash_next_layer_order_keeps_target_layers_when_stage_owns_no_draft(hla):
+    connector = hla.UCMHybridLinearAttentionLayerWiseConnector()
+    names = ["full1", "linear2", "ple2", "mtp_full"]
+    layout = SimpleNamespace(
+        slot_shard_size=16,
+        tensor_size_list=[16],
+        num_slots=1,
+        num_hidden_layers=8,
+        layer_anchors={name: object() for name in names},
+        layer_name_to_id={
+            "full1": 1,
+            "linear2": 2,
+            "ple2": 2,
+            "mtp_full": 4,
+        },
+        layer_name_to_slot={name: 0 for name in names},
+    )
+    # The stage inherits the eagle flag but owns no draft layer: every id is
+    # inside the target range, so nothing may move.
+    flagged_group = group(FullAttentionSpec(), "full1", "mtp_full")
+    flagged_group.is_eagle_group = True
+    connector._kv_cache_config = SimpleNamespace(
+        kv_cache_groups=[
+            group(MambaSpec(mamba_cache_mode="align"), "linear2", "ple2"),
+            flagged_group,
+        ]
+    )
+
+    def register_common(_kv_caches):
+        connector.layer_to_group = {
+            "linear2": 0,
+            "ple2": 0,
+            "full1": 1,
+            "mtp_full": 1,
+        }
+        connector.layer_to_slot = layout.layer_name_to_slot
+        return layout, None, None
+
+    connector._register_common = register_common
+    connector._create_store_bound = MagicMock()
+    connector._build_checkpoint_windows = MagicMock()
+
+    connector.register_kv_caches({})
+
+    assert connector.layer_order == ["full1", "linear2", "ple2", "mtp_full"]
+
+
 def test_flash_next_layer_order_keeps_target_layers_in_a_mixed_mtp_group(hla):
     connector = hla.UCMHybridLinearAttentionLayerWiseConnector()
     linear_names = [
