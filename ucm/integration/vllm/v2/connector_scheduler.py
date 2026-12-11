@@ -32,6 +32,7 @@ from .store_client import (
 )
 
 if TYPE_CHECKING:
+    from vllm.v1.core.block_pool import BlockPool
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.outputs import KVConnectorOutput
     from vllm.v1.request import Request
@@ -59,6 +60,22 @@ class PendingJob:
     prepared_job: PreparedJob
     completed_ranks: set[ParallelRank] = field(default_factory=set)
     failed: bool = False
+    pinned_block_ids: tuple[int, ...] = ()
+
+
+def _dump_plan_block_ids(plan: UCMDispatchPlan) -> tuple[int, ...]:
+    """Collect unique non-null physical GPU block IDs read by one dump plan."""
+    seen: dict[int, None] = {}
+    for group_block_ids in plan.vllm_block_ids_by_group:
+        block_ids = (
+            group_block_ids.tolist()
+            if hasattr(group_block_ids, "tolist")
+            else group_block_ids
+        )
+        for block_id in block_ids:
+            if block_id > 0:
+                seen.setdefault(block_id, None)
+    return tuple(seen)
 
 
 @dataclass
@@ -84,6 +101,8 @@ class RequestState:
 
 
 class UCMConnectorScheduler:
+    _gpu_block_pool: BlockPool | None = None
+
     def __init__(
         self, context: UCMRuntimeContext, *, recompute_tokens: int = 1
     ) -> None:
@@ -112,6 +131,28 @@ class UCMConnectorScheduler:
         self._pending_jobs: dict[int, PendingJob] = {}
         self._undispatched_prefetch_jobs: dict[int, PendingJob] = {}
         self._has_unscheduled_offload = False
+        self._gpu_block_pool: BlockPool | None = None
+
+    def bind_gpu_block_pool(self, gpu_block_pool: BlockPool) -> None:
+        self._gpu_block_pool = gpu_block_pool
+
+    def _unpin_dump_blocks(self, block_ids: tuple[int, ...]) -> None:
+        if not block_ids:
+            return
+        # Free tail-first so shared prefix blocks reach the eviction queue last.
+        self._gpu_block_pool.free_blocks(
+            self._gpu_block_pool.blocks[block_id] for block_id in reversed(block_ids)
+        )
+
+    def has_pending_block_frees(self) -> bool:
+        pin_counts: dict[int, int] = {}
+        for pending_job in self._pending_jobs.values():
+            for block_id in pending_job.pinned_block_ids:
+                pin_counts[block_id] = pin_counts.get(block_id, 0) + 1
+        return any(
+            self._gpu_block_pool.blocks[block_id].ref_cnt <= count
+            for block_id, count in pin_counts.items()
+        )
 
     def set_xfer_handshake_metadata(
         self, metadata: Mapping[int | tuple[int, ...], UCMStorageHandshake]
@@ -288,9 +329,16 @@ class UCMConnectorScheduler:
         operation: JobOperation,
         request_id: str | None,
         ucm_keys: tuple[bytes, ...],
+        *,
+        pinned_block_ids: tuple[int, ...] = (),
     ) -> PreparedJob:
         prepared_job = PreparedJob(job_id=job_id, ucm_keys=ucm_keys)
-        pending_job = PendingJob(request_id, operation, prepared_job)
+        pending_job = PendingJob(
+            request_id,
+            operation,
+            prepared_job,
+            pinned_block_ids=pinned_block_ids,
+        )
         self._pending_jobs[prepared_job.job_id] = pending_job
         if request_id is not None:
             self._request_states[request_id].pending_job_count += 1
@@ -305,6 +353,13 @@ class UCMConnectorScheduler:
         operation: JobOperation,
     ) -> PreparedJob | None:
         ucm_keys = plan.ucm_keys
+        pinned_block_ids: tuple[int, ...] = ()
+        if operation is JobOperation.DUMP:
+            pinned_block_ids = _dump_plan_block_ids(plan)
+            if pinned_block_ids and self._gpu_block_pool is None:
+                raise RuntimeError(
+                    "GPU block pool must be bound before scheduling async dump jobs"
+                )
         job_id = self._allocate_job_id()
         try:
             if operation is JobOperation.LOAD:
@@ -320,7 +375,17 @@ class UCMConnectorScheduler:
                 exc_info=True,
             )
             return None
-        return self._track_prepared_job(job_id, operation, request_id, ucm_keys)
+        if pinned_block_ids:
+            self._gpu_block_pool.touch(
+                [self._gpu_block_pool.blocks[block_id] for block_id in pinned_block_ids]
+            )
+        return self._track_prepared_job(
+            job_id,
+            operation,
+            request_id,
+            ucm_keys,
+            pinned_block_ids=pinned_block_ids,
+        )
 
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput
@@ -409,7 +474,12 @@ class UCMConnectorScheduler:
             if operation is JobOperation.LOAD:
                 self._store_scheduler.finish_load(prepared_job.ucm_keys, success)
             elif operation is JobOperation.DUMP:
-                self._store_scheduler.finish_dump(prepared_job.ucm_keys, success)
+                pinned_block_ids = pending_job.pinned_block_ids
+                pending_job.pinned_block_ids = ()
+                try:
+                    self._store_scheduler.finish_dump(prepared_job.ucm_keys, success)
+                finally:
+                    self._unpin_dump_blocks(pinned_block_ids)
                 if success:
                     self._has_unscheduled_offload = True
             elif operation is JobOperation.PREFETCH:

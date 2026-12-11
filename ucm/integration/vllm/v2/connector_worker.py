@@ -45,6 +45,12 @@ class AsyncLoad:
     failed: bool = False
 
 
+@dataclass
+class AsyncDump:
+    tasks: list[TransferTask] = field(default_factory=list)
+    failed: bool = False
+
+
 class UCMConnectorWorker:
     """Own local KV registration and all per-step transfer lifetimes."""
 
@@ -71,7 +77,10 @@ class UCMConnectorWorker:
         ] = {}
         self._async_loads: dict[str, AsyncLoad] = {}
         self._finished_loads: dict[str, bool] = {}
-        self._dump_tasks: list[TransferTask] = []
+        # Dump tasks submitted during the current step move to _async_dumps in
+        # wait_for_save so a defer_finalize poll cannot close a partial job.
+        self._step_dumps: dict[int, AsyncDump] = {}
+        self._async_dumps: dict[int, AsyncDump] = {}
         # Prefetch and offload own Store memory and can outlive the step.
         self._prefetch_offload_tasks: dict[int, TransferTask] = {}
         self._dump_submitted_layer_ids: set[int] = set()
@@ -116,7 +125,8 @@ class UCMConnectorWorker:
     def _drain_device_tasks(self) -> None:
         device_tasks = (
             [task for tasks in self._layer_load_tasks.values() for _, task in tasks]
-            + self._dump_tasks
+            + [task for dump in self._step_dumps.values() for task in dump.tasks]
+            + [task for dump in self._async_dumps.values() for task in dump.tasks]
             + [task for load in self._async_loads.values() for task in load.tasks]
         )
         for task in device_tasks:
@@ -145,7 +155,8 @@ class UCMConnectorWorker:
         finally:
             self._layer_load_tasks.clear()
             self._async_loads.clear()
-            self._dump_tasks.clear()
+            self._step_dumps.clear()
+            self._async_dumps.clear()
             self._prefetch_offload_tasks.clear()
             if self._device is not None:
                 self._device.destroy_event_handles()
@@ -343,20 +354,6 @@ class UCMConnectorWorker:
                 )
                 self._mark_load_failed(request_metadata)
 
-    def _drain_dump_tasks(self) -> None:
-        tasks = self._dump_tasks
-        self._dump_tasks = []
-        for task in tasks:
-            try:
-                self._wait_transfer(task)
-            except Exception:
-                logger.warning(
-                    "UCM dump wait failed for job %d",
-                    task.io_job_id,
-                    exc_info=True,
-                )
-                self._failed_dump_jobs.add(task.job_id)
-
     def _resolve_callback_layer_id(self, layer_name: str) -> int | None:
         if not layer_name:
             return None
@@ -473,7 +470,9 @@ class UCMConnectorWorker:
         except Exception:
             self._release_event_handle(event_handle)
             raise
-        self._dump_tasks.append(dump_task)
+        self._step_dumps.setdefault(dump_job.job_id, AsyncDump()).tasks.append(
+            dump_task
+        )
 
     def save_kv_layer(
         self,
@@ -494,29 +493,30 @@ class UCMConnectorWorker:
 
     def wait_for_save(self, connector_metadata: UCMConnectorMetadata) -> None:
         self.finish_forward(connector_metadata)
-        try:
-            with self._shared_transfer_event():
-                if self._dump_submitted_layer_ids:
-                    for layer_id in self.layout.layer_ids:
-                        self._dump_layer(connector_metadata, layer_id)
-                else:
-                    for request_metadata in connector_metadata.requests.values():
-                        self._submit_request_dumps(request_metadata)
-        finally:
-            self._drain_dump_tasks()
+        with self._shared_transfer_event():
+            if self._dump_submitted_layer_ids:
+                for layer_id in self.layout.layer_ids:
+                    self._dump_layer(connector_metadata, layer_id)
+            else:
+                for request_metadata in connector_metadata.requests.values():
+                    self._submit_request_dumps(request_metadata)
         failed_loads = self._step_failed_loads()
         for request_metadata in connector_metadata.requests.values():
             load_succeeded = request_metadata.request_id not in failed_loads
-            # Empty ranks acknowledge each prepared dump job after local IO drains.
             for plan in request_metadata.dump_plans:
                 prepared_job = plan.prepared_job
                 if prepared_job is None:
                     continue
-                self._report_job_result(
-                    prepared_job.job_id,
-                    load_succeeded
-                    and prepared_job.job_id not in self._failed_dump_jobs,
-                )
+                job_id = prepared_job.job_id
+                async_dump = self._step_dumps.pop(job_id, None)
+                succeeded = load_succeeded and job_id not in self._failed_dump_jobs
+                if async_dump is None or not async_dump.tasks:
+                    # Empty ranks or jobs with no accepted IO acknowledge now.
+                    self._report_job_result(job_id, succeeded)
+                    continue
+                if not succeeded:
+                    async_dump.failed = True
+                self._async_dumps[job_id] = async_dump
 
     def _drain_load_tasks(self) -> None:
         for layer_id in tuple(self._layer_load_tasks):
@@ -540,6 +540,16 @@ class UCMConnectorWorker:
                     self._report_job_result(plan.prepared_job.job_id, success)
             self._finished_loads[request_id] = success
             del self._async_loads[request_id]
+        for job_id, dump in tuple(self._async_dumps.items()):
+            if any(task.success is None for task in dump.tasks):
+                continue
+            success = not dump.failed and all(task.success for task in dump.tasks)
+            for task in dump.tasks:
+                self._release_transfer_event(task)
+            if not success:
+                logger.warning("UCM async dump failed for job %d", job_id)
+            self._report_job_result(job_id, success)
+            del self._async_dumps[job_id]
         for job_id, task in tuple(self._prefetch_offload_tasks.items()):
             if task.success is not None:
                 self._report_job_result(job_id, task.success)
