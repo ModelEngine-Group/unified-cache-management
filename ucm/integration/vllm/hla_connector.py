@@ -719,10 +719,24 @@ class KVCacheGroupManager:
         )
         for group in self.full_attn_groups:
             full_hashes = group_block_ids[group.group_id]
-            tail_start = len(full_hashes) * group.block_size
+            # The last reusable boundary can sit inside a block that already
+            # has a full-block hash: locate that block and take the previous
+            # full block as the parent.
+            tail_start = (tail_end // group.block_size) * group.block_size
             if tail_start >= tail_end:
                 continue
-            parent = full_hashes[-1] if full_hashes else group.seed
+            parent_index = tail_start // group.block_size - 1
+            parent = (
+                group.seed
+                if parent_index < 0
+                else (
+                    full_hashes[parent_index]
+                    if parent_index < len(full_hashes)
+                    else None
+                )
+            )
+            if not parent:
+                continue
             partial_hashes[group.group_id] = (
                 self.request_hasher.compute_partial_block_hash_chain(
                     request,
