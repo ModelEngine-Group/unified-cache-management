@@ -49,7 +49,7 @@ def patched_ascend():
     assert (
         ascend.Scheduler._mamba_block_aligned_split is ascend._mamba_block_aligned_split
     )
-    return ascend, hook
+    return ascend, hook, module
 
 
 def _scheduler(role="kv_both", sparse=True):
@@ -87,7 +87,7 @@ def _request(computed=640, prompt=128359, total=128359):
 def test_continue_alignment_after_chunk_or_partial_hit(
     patched_ascend, computed, local, external, prompt
 ):
-    ascend, _ = patched_ascend
+    ascend, _, _ = patched_ascend
     result = ascend.Scheduler._mamba_block_aligned_split(
         _scheduler(), _request(computed, prompt), 4096, local, external
     )
@@ -101,7 +101,7 @@ def test_continue_alignment_after_chunk_or_partial_hit(
 def test_preserve_final_token_verifier_and_decode(
     patched_ascend, computed, local, external
 ):
-    ascend, _ = patched_ascend
+    ascend, _, _ = patched_ascend
     result = ascend.Scheduler._mamba_block_aligned_split(
         _scheduler(), _request(computed, 1280, 1280), 8, local, external
     )
@@ -111,7 +111,7 @@ def test_preserve_final_token_verifier_and_decode(
 
 @pytest.mark.parametrize("role", ["kv_both", "kv_consumer", "kv_producer", None])
 def test_nonsparse_prefill_preserves_upstream_flags(patched_ascend, role):
-    ascend, _ = patched_ascend
+    ascend, _, _ = patched_ascend
     scheduler = _scheduler(role, sparse=False)
     scheduler.use_eagle = scheduler.use_eagle_block_drop = True
     observed = []
@@ -127,8 +127,32 @@ def test_nonsparse_prefill_preserves_upstream_flags(patched_ascend, role):
     assert scheduler.use_eagle and scheduler.use_eagle_block_drop
 
 
+@pytest.mark.parametrize("role", ["kv_both", "kv_consumer"])
+@pytest.mark.parametrize("external,expected", [(0, False), (640, True)])
+def test_nonsparse_cold_prefill_suppresses_backoff_with_partial_hit(
+    patched_ascend, role, external, expected
+):
+    ascend, _, _ = patched_ascend
+    scheduler = _scheduler(role, sparse=False)
+    scheduler.use_eagle = scheduler.use_eagle_block_drop = True
+    scheduler.mamba_partial_cache_hit = True
+    observed = []
+
+    def upstream(*args):
+        observed.append((scheduler.use_eagle, scheduler.use_eagle_block_drop))
+        return 17
+
+    ascend._original_mamba_block_aligned_split.side_effect = upstream
+    assert (
+        ascend._mamba_block_aligned_split(scheduler, _request(), 4096, 0, external)
+        == 17
+    )
+    assert observed == [(expected, expected)]
+    assert scheduler.use_eagle and scheduler.use_eagle_block_drop
+
+
 def test_restore_drop_flags_on_upstream_error(patched_ascend):
-    ascend, _ = patched_ascend
+    ascend, _, _ = patched_ascend
     scheduler = _scheduler("kv_producer", sparse=False)
     scheduler.use_eagle = scheduler.use_eagle_block_drop = True
     ascend._original_mamba_block_aligned_split.side_effect = RuntimeError("test error")
@@ -138,7 +162,92 @@ def test_restore_drop_flags_on_upstream_error(patched_ascend):
 
 
 def test_registration_is_idempotent(patched_ascend):
-    ascend, hook = patched_ascend
+    ascend, hook, _ = patched_ascend
     original = ascend.Scheduler._mamba_block_aligned_split
     hook(ascend)
     assert ascend.Scheduler._mamba_block_aligned_split is original
+
+def _kpool_scheduler(managers, block_size=640, hash_block_size=128):
+    scheduler = _scheduler("kv_both", sparse=True)
+    scheduler.block_size = block_size
+    scheduler.hash_block_size = hash_block_size
+    scheduler.mamba_partial_cache_hit = True
+    scheduler.num_hash_lookahead_tokens = 0
+    scheduler.kv_cache_manager = SimpleNamespace(
+        coordinator=SimpleNamespace(single_type_managers=tuple(managers))
+    )
+    return scheduler
+
+
+def _mamba_manager(use_eagle, drop_eagle_checkpoint_block=True):
+    return SimpleNamespace(
+        use_eagle=use_eagle,
+        drop_eagle_checkpoint_block=drop_eagle_checkpoint_block,
+    )
+
+
+def _split_points(ascend, scheduler, prompt):
+    request = _request(computed=0, prompt=prompt, total=prompt)
+    points = [0]
+    while request.num_computed_tokens < prompt:
+        num_new = ascend.Scheduler._mamba_block_aligned_split(
+            scheduler, request, prompt - request.num_computed_tokens, 0, 0
+        )
+        assert num_new > 0
+        request.num_computed_tokens += num_new
+        points.append(request.num_computed_tokens)
+    return points
+
+
+@pytest.mark.parametrize("version,expected", [("0.30.0", True), ("0.32.0", False)])
+def test_legacy_tail_rule_follows_vllm_version(patched_ascend, version, expected):
+    _, _, module = patched_ascend
+    with patch.dict(sys.modules, {"vllm": SimpleNamespace(__version__=version)}):
+        assert module._legacy_tail_rule() is expected
+
+
+@pytest.mark.parametrize(
+    "eagle_bits,expected",
+    [
+        ((False, False), [0, 1280, 1792, 1800]),
+        ((True, True), [0, 1280, 1664, 1800]),
+        ((False, True), [0, 1280, 1800]),
+    ],
+)
+def test_kpool_tail_stop_follows_manager_eagle_bit(
+    patched_ascend, eagle_bits, expected
+):
+    ascend, _, module = patched_ascend
+    module._LEGACY_TAIL_RULE = True
+    scheduler = _kpool_scheduler([_mamba_manager(bit) for bit in eagle_bits])
+    assert _split_points(ascend, scheduler, 1800) == expected
+
+
+@pytest.mark.parametrize(
+    "prompt,block_size,expected",
+    [
+        (2048, 896, [0, 1792, 2048]),
+        (1800, 896, [0, 1792, 1800]),
+    ],
+)
+def test_kpool_skips_tail_stop_ucm_cannot_key(
+    patched_ascend, prompt, block_size, expected
+):
+    ascend, _, module = patched_ascend
+    module._LEGACY_TAIL_RULE = True
+    scheduler = _kpool_scheduler([_mamba_manager(False)], block_size=block_size)
+    assert _split_points(ascend, scheduler, prompt) == expected
+
+
+def test_kpool_tail_stop_keeps_checkpoint_rule_on_032(patched_ascend):
+    ascend, _, module = patched_ascend
+    module._LEGACY_TAIL_RULE = False
+    module.get_mamba_prefill_checkpoint_position = (
+        lambda num_tokens, hash_block_size, drop_eagle_block: max(
+            (num_tokens - 1) // hash_block_size * hash_block_size
+            - (hash_block_size if drop_eagle_block else 0),
+            0,
+        )
+    )
+    scheduler = _kpool_scheduler([_mamba_manager(False)])
+    assert _split_points(ascend, scheduler, 1800) == [0, 1280, 1664, 1800]
