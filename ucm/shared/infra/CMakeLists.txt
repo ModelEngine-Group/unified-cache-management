@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 file(GLOB_RECURSE UCMINFRA_STATUS_SOURCE_FILES "status/*.*")
 add_library(infra_status OBJECT ${UCMINFRA_STATUS_SOURCE_FILES})
 target_include_directories(infra_status PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})

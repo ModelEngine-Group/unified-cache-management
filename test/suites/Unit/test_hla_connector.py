@@ -2271,6 +2271,18 @@ def _cp_vllm_config(tp=1, pcp=1, dcp=1):
     )
 
 
+def test_build_kv_hash_meta_separates_target_kv_dtype_with_fixed_draft(hla):
+    config = _cp_vllm_config()
+    config.speculative_config = SimpleNamespace(
+        method="dspark", num_speculative_tokens=7, kv_cache_dtype="bfloat16"
+    )
+    auto_meta = hla.build_kv_hash_meta(config, 0)
+    config.cache_config.cache_dtype = "bfloat16"
+    assert hla.build_kv_hash_meta(config, 0) == auto_meta
+    config.cache_config.cache_dtype = "fp8_e4m3"
+    assert hla.build_kv_hash_meta(config, 0) != auto_meta
+
+
 def test_build_kv_hash_meta_has_no_pcp_field(hla):
     """build_kv_hash_meta stays CP-free: non-hybrid models never see the
     suffix, and the tp field already separates tp1+pcp2 from tp2+pcp1."""

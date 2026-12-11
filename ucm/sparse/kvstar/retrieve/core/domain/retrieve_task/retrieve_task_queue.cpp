@@ -1,3 +1,5 @@
+// Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 #ifdef NUMA_ENABLED
 #include <numaif.h>
 #endif

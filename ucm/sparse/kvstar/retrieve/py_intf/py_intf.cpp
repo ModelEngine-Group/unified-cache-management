@@ -1,3 +1,5 @@
+// Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 #include <c10/util/Optional.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>

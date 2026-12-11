@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 add_subdirectory(device)
 file(GLOB_RECURSE UCMSTORE_NFS_CC_SOURCE_FILES "./cc/*.cc")
 add_library(nfsstore STATIC ${UCMSTORE_NFS_CC_SOURCE_FILES})

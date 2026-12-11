@@ -1,3 +1,5 @@
+// Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 #ifndef MEMORY_POOL_H
 #define MEMORY_POOL_H
 

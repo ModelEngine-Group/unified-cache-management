@@ -1,3 +1,5 @@
+// Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 #ifndef ASCEND_OPS_UTILS_COMMON_KERNEL_KERNEL_UTILS_H
 #define ASCEND_OPS_UTILS_COMMON_KERNEL_KERNEL_UTILS_H
 #include "kernel_operator.h"

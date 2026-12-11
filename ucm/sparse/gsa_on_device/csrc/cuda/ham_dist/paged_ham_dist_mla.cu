@@ -1,3 +1,5 @@
+// Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <torch/script.h>

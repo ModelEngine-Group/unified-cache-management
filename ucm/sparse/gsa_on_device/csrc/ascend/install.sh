@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 ROOT_DIR=$(dirname $(readlink -f ${BASH_SOURCE[0]}))
 WITH_SOURCE="false"

@@ -1,4 +1,6 @@
 # -*- coding: utf-8 -*-
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 """
 Event-based sync between Python compute stream and C++ cache stream.
 
@@ -636,15 +638,67 @@ class NpuDevice(Device):
         parts = [p.strip() for p in cpulist_parts if p and p.strip()]
         return ",".join(parts) if parts else None
 
-    def get_numa_node(self, device_ordinal: int) -> Optional[int]:
-        """
-        NPU path: NPU -> PCIe -> NUMA node.
-
-        Only a real sysfs/lspci mapping counts. `_get_numa_info_v2` spreads
-        nodes evenly by device index, which is a synthetic mapping and must not
-        be reported as device affinity.
-        """
+    @staticmethod
+    def _is_ascend_a5() -> bool:
         try:
+            from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
+
+            return get_ascend_device_type() == AscendDeviceType.A5
+        except (ImportError, AttributeError):
+            return False
+
+    def _get_topo_numa_node(self, device_ordinal: int) -> Optional[int]:
+        try:
+            npu_id = int(
+                current_platform.visible_device_id_to_physical_device_id(device_ordinal)
+            )
+        except Exception:
+            # Some Ascend runtimes only expose the visible-device list.
+            npu_id = -1
+        if npu_id < 0:
+            npu_id = self._get_device_id(device_ordinal)
+
+        topo = self._execute_command(["npu-smi", "info", "-t", "topo"])
+        for line in topo.splitlines():
+            fields = line.split(maxsplit=1)
+            if len(fields) != 2 or fields[0] != f"NPU{npu_id}":
+                continue
+            affinity = re.search(
+                r"(?:^|\s)(\d+(?:-\d+)?(?:,\s*\d+(?:-\d+)?)*)\s*$", fields[1]
+            )
+            if affinity is not None:
+                break
+        else:
+            return None
+        cpu_list = affinity.group(1)
+
+        cpu_nodes = {}
+        for line in self._execute_command(["lscpu", "-p=CPU,NODE"]).splitlines():
+            cpu, _, node = line.partition(",")
+            if cpu.isdecimal() and node.isdecimal():
+                cpu_nodes[int(cpu)] = int(node)
+
+        nodes = set()
+        for start, end in re.findall(r"(\d+)(?:-(\d+))?", cpu_list):
+            nodes.update(
+                cpu_nodes.get(cpu) for cpu in range(int(start), int(end or start) + 1)
+            )
+        if len(nodes) != 1 or None in nodes:
+            return None
+        node = next(iter(nodes))
+        logger.info(
+            "[NUMA] A5 NPU %s CPU affinity %s maps to NUMA node %s",
+            npu_id,
+            cpu_list,
+            node,
+        )
+        return node
+
+    def get_numa_node(self, device_ordinal: int) -> Optional[int]:
+        """Read NPU affinity from topology on A5 and PCIe on other Ascend devices."""
+        try:
+            if self._is_ascend_a5():
+                return self._get_topo_numa_node(device_ordinal)
             device_map_info = self._get_device_map_info()
             if not device_map_info:
                 return None
