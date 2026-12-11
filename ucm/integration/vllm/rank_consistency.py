@@ -102,6 +102,9 @@ class RankConsistencyManager:
         )
         # Hides lookup keys after a failed load even when rank consistency is off.
         self._refused_lookup: set[bytes] | None = set() if is_scheduler else None
+        self._lookup_generation: dict[bytes, int] = {}
+        self._inflight_lookup_generations: dict[bytes, set[int]] = {}
+        self._lookup_keys_by_generation: dict[int, set[bytes]] = {}
         self._missing_reqs: set[str] = set()
         self._missing_blocks: set[bytes] = set()
         self._dump_succeeded_blocks: set[bytes] = set()
@@ -159,9 +162,35 @@ class RankConsistencyManager:
         if refused_lookup is None:
             return
         reported_refused = worker_meta.refused_lookup_blocks
-        reported_committed = worker_meta.committed_lookup_blocks - reported_refused
-        refused_lookup.difference_update(reported_committed)
-        refused_lookup.update(reported_refused)
+        generation = getattr(worker_meta, "dump_generation", 0)
+        if generation == 0:
+            self.guard_lookup(reported_refused, generation)
+        for key in self._lookup_keys_by_generation.pop(generation, ()):
+            pending = self._inflight_lookup_generations[key]
+            pending.discard(generation)
+            if not pending:
+                del self._inflight_lookup_generations[key]
+        for key in worker_meta.committed_lookup_blocks - reported_refused:
+            if (
+                self._lookup_generation.get(key) == generation
+                and key not in self._inflight_lookup_generations
+            ):
+                refused_lookup.discard(key)
+                self._lookup_generation.pop(key, None)
+
+    def guard_lookup(self, keys: set[bytes], generation: int) -> None:
+        if self._refused_lookup is None:
+            return
+        for key in keys:
+            if generation:
+                self._inflight_lookup_generations.setdefault(key, set()).add(generation)
+                self._lookup_keys_by_generation.setdefault(generation, set()).add(key)
+            if generation >= self._lookup_generation.get(key, -1):
+                self._lookup_generation[key] = generation
+                self._refused_lookup.add(key)
+
+    def guarded_lookup_keys(self) -> set[bytes]:
+        return set(self._refused_lookup or ())
 
     def _prefix_without_refused(self, block_ids: list[bytes]) -> list[bytes]:
         refused = self._refused_lookup
@@ -257,6 +286,9 @@ class RankConsistencyManager:
         ptrs: Any,
         event_handle: int,
         commit: list[bool] | None = None,
+        *,
+        generation: int = 0,
+        confirm_write: bool = False,
     ) -> Any:
         """Track submitted blocks and the Store used by each dump task."""
         request_context = (
@@ -272,7 +304,19 @@ class RankConsistencyManager:
                 request_block_ids
             )
         try:
-            if commit is None:
+            if generation and getattr(store, "confirm_dump", False):
+                task = store.dump_data(
+                    block_ids,
+                    shard_indices,
+                    ptrs,
+                    event_handle,
+                    commit=commit,
+                    generation=generation,
+                    confirm_write=confirm_write,
+                )
+            elif confirm_write:
+                raise RuntimeError("Store does not support confirmed dump")
+            elif commit is None:
                 task = store.dump_data(block_ids, shard_indices, ptrs, event_handle)
             else:
                 task = store.dump_data(
@@ -284,7 +328,7 @@ class RankConsistencyManager:
         self._dump_task_contexts[id(task)] = (store, request_context)
         return task
 
-    def wait_dump(self, task: Any) -> None:
+    def wait_dump(self, task: Any) -> bool:
         """Wait through the task's Store and record blocks affected by failure."""
         task_key = id(task)
         if task_key not in self._dump_task_contexts:
@@ -294,10 +338,11 @@ class RankConsistencyManager:
             store.wait(task)
         except StoreUnhealthyError:
             self._record_dump_failure(request_context)
-            return
+            return False
         except Exception:
             self._record_dump_failure(request_context)
             raise
+        return True
 
     def finish_dump(self, request_ids: set[str]) -> None:
         """Queue successful blocks for reporting to scheduler."""

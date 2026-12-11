@@ -38,6 +38,7 @@ class TransManager {
         std::vector<std::string> attempted;
         BackendManager::BackendAttempt attempt{};
         Status result{Status::OK()};
+        std::shared_ptr<SpaceLayout::DumpOrder> dumpOrder;
     };
     struct Request {
         explicit Request(TransTask source) : task{std::move(source)}
@@ -66,6 +67,7 @@ private:
     void TryNextBackend(const std::shared_ptr<Request>& request, ShardTask& shardTask);
 
     const BackendManager* backendMgr_{nullptr};
+    const SpaceLayout* layout_{nullptr};
     size_t timeoutMs_{0};
     std::unique_ptr<IoEngineAio> aioEngine_;
     std::unique_ptr<IoEnginePsync> psyncEngine_;

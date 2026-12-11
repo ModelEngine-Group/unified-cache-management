@@ -57,8 +57,8 @@ static Status CheckPathHealth(const std::string& path, bool ioDirect)
     return status.Failure() ? status : cleanup;
 }
 
-static Status VerifySharedFilesystem(const SpaceLayout& layout,
-                                     const std::vector<std::string>& backends,
+static Status VerifySharedFilesystem(const std::vector<std::string>& backends,
+                                     const std::vector<std::string>& probePaths,
                                      const Detail::BlockId& probeId, bool ioDirect)
 {
     constexpr size_t kProbeSize = 4096;
@@ -67,8 +67,7 @@ static Status VerifySharedFilesystem(const SpaceLayout& layout,
         expected[i] = static_cast<uint8_t>(probeId[i % probeId.size()]);
     }
 
-    const auto primaryProbe =
-        layout.ArchivedFilePath(backends[0], probeId) + SHARED_FS_PROBE_EXTENSION;
+    const auto& primaryProbe = probePaths[0];
     PosixFile primaryFile{primaryProbe};
     auto writeFlags =
         PosixFile::OpenFlag::CREATE | PosixFile::OpenFlag::WRITE_ONLY | PosixFile::OpenFlag::EXCL;
@@ -98,8 +97,7 @@ static Status VerifySharedFilesystem(const SpaceLayout& layout,
     auto readFlags = PosixFile::OpenFlag::READ_ONLY;
     if (ioDirect) { readFlags |= PosixFile::OpenFlag::DIRECT; }
     for (size_t i = 1; i < backends.size(); ++i) {
-        const auto peerProbe =
-            layout.ArchivedFilePath(backends[i], probeId) + SHARED_FS_PROBE_EXTENSION;
+        const auto& peerProbe = probePaths[i];
         PosixFile peerFile{peerProbe};
         status = peerFile.Open(readFlags);
         if (status.Failure()) {
@@ -207,9 +205,16 @@ Status BackendManager::Setup(const Config& config, const SpaceLayout* layout)
     }
     if (storageBackends_.size() > 1) {
         const auto probeId = Detail::RandomBlockId();
+        std::vector<std::string> probePaths;
+        probePaths.reserve(storageBackends_.size());
+        for (const auto& backend : storageBackends_) {
+            probePaths.push_back(layout_->ArchivedFilePath(backend, probeId) +
+                                 SHARED_FS_PROBE_EXTENSION);
+        }
         status = RunStartupCheck(
-            [layout = *layout_, backends = storageBackends_, probeId, ioDirect = ioDirect_] {
-                return VerifySharedFilesystem(layout, backends, probeId, ioDirect);
+            [backends = storageBackends_, probePaths = std::move(probePaths), probeId,
+             ioDirect = ioDirect_] {
+                return VerifySharedFilesystem(backends, probePaths, probeId, ioDirect);
             },
             config.timeoutMs);
         if (status.Failure()) {

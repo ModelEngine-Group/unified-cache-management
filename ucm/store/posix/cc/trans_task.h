@@ -26,6 +26,7 @@
 
 #include <atomic>
 #include <functional>
+#include "space_layout.h"
 #include "status/status.h"
 #include "type/types.h"
 
@@ -38,6 +39,7 @@ public:
     Type type{Type::DUMP};
     Detail::TaskDesc desc;
     size_t backendIndex{0};
+    std::shared_ptr<SpaceLayout::DumpOrder> dumpOrder;
     std::atomic<int32_t> failureStatus{Status::OK().Underlying()};
     // Set when a worker starts on the task. A timeout before that is queueing, not a backend
     // failure.
@@ -52,6 +54,7 @@ public:
           type{other.type},
           desc{std::move(other.desc)},
           backendIndex{other.backendIndex},
+          dumpOrder{std::move(other.dumpOrder)},
           failureStatus{other.failureStatus.load()},
           started{other.started.load()},
           onComplete{std::move(other.onComplete)}

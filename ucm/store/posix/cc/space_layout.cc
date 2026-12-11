@@ -74,6 +74,7 @@ Status SpaceLayout::Setup(const Config& config)
     dataDirShardBytes_ = config.dataDirShardBytes;
     dataDirShard_ = dataDirShardBytes_ > 0;
     shards_ = RelativeRoots();
+    dumpInstance_ = std::mt19937_64{std::random_device{}()}();
     return Status::OK();
 }
 
@@ -99,22 +100,57 @@ std::string SpaceLayout::ArchivedFilePath(const std::string& backend,
 }
 
 std::string SpaceLayout::ActivatedFilePath(const std::string& backend,
-                                           const Detail::BlockId& blockId) const
+                                           const Detail::BlockId& blockId,
+                                           uint64_t generation) const
 {
-    return ArchivedFilePath(backend, blockId) + ACTIVATED_FILE_EXTENSION;
+    auto path = ArchivedFilePath(backend, blockId) + ACTIVATED_FILE_EXTENSION;
+    if (generation) { path += fmt::format(".{:016x}.{:016x}", dumpInstance_, generation); }
+    return path;
 }
 
 Status SpaceLayout::CommitFile(const std::string& backend, const Detail::BlockId& blockId,
-                               bool success) const
+                               bool success, uint64_t generation, DumpOrder* order) const
 {
-    const auto& activated = ActivatedFilePath(backend, blockId);
+    const auto& activated = ActivatedFilePath(backend, blockId, generation);
     auto s = Status::OK();
     if (success) {
+        std::unique_lock<std::mutex> lock;
+        if (order) {
+            lock = std::unique_lock<std::mutex>{order->mutex};
+            if (generation < order->published) {
+                PosixFile{activated}.Remove();
+                return Status::Retry();
+            }
+        }
         const auto& archived = ArchivedFilePath(backend, blockId);
         s = PosixFile{activated}.Rename(archived);
+        if (order && s.Success()) { order->published = generation; }
     }
     if (!success || s.Failure()) { PosixFile{activated}.Remove(); }
     return s;
+}
+
+std::shared_ptr<SpaceLayout::DumpOrder> SpaceLayout::GetDumpOrder(
+    const Detail::BlockId& blockId) const
+{
+    std::lock_guard<std::mutex> lock{dumpOrdersMutex_};
+    if (++dumpOrderRequests_ == 4096) {
+        dumpOrderRequests_ = 0;
+        for (auto it = dumpOrders_.begin(); it != dumpOrders_.end();) {
+            if (it->second.expired()) {
+                it = dumpOrders_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    auto& weak = dumpOrders_[blockId];
+    auto order = weak.lock();
+    if (!order) {
+        order = std::make_shared<DumpOrder>();
+        weak = order;
+    }
+    return order;
 }
 
 Status SpaceLayout::RemoveFile(const std::string& backend, const Detail::BlockId& blockId) const

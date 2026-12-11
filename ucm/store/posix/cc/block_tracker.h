@@ -34,6 +34,7 @@
 #include <sys/stat.h>
 #include <unordered_map>
 #include <vector>
+#include "space_layout.h"
 #include "type/types.h"
 
 namespace UC::PosixStore {
@@ -74,13 +75,17 @@ public:
         }
     }
 
-    CommitAction MarkDone(const Detail::BlockId& id, size_t index, uint64_t ino, bool commit)
+    CommitAction MarkDone(const Detail::BlockId& id, size_t index, uint64_t ino, bool commit,
+                          const std::shared_ptr<SpaceLayout::DumpOrder>& order = {},
+                          uint64_t generation = 0)
     {
         if (index >= nShardPerBlock_) [[unlikely]] { return CommitAction::Wait; }
         auto& bucket = BucketOf(id);
         std::lock_guard<std::mutex> lock{bucket.mtx};
         auto it = bucket.map.find(Key{id, ino});
-        if (it == bucket.map.end()) { it = bucket.map.emplace(Key{id, ino}, Entry{nWords_}).first; }
+        if (it == bucket.map.end()) {
+            it = bucket.map.emplace(Key{id, ino}, Entry{nWords_, order, generation}).first;
+        }
         // Any shard can be the one that fills the mask, so a refusal sticks
         // until this generation completes.
         if (!commit) { it->second.discard = true; }
@@ -89,6 +94,19 @@ public:
         const auto action = it->second.discard ? CommitAction::Discard : CommitAction::Publish;
         bucket.map.erase(it);
         return action;
+    }
+
+    void Forget(const Detail::BlockId& id, uint64_t generation)
+    {
+        auto& bucket = BucketOf(id);
+        std::lock_guard<std::mutex> lock{bucket.mtx};
+        for (auto it = bucket.map.begin(); it != bucket.map.end();) {
+            if (it->first.id == id && it->second.generation == generation) {
+                it = bucket.map.erase(it);
+            } else {
+                ++it;
+            }
+        }
     }
 
 private:
@@ -112,7 +130,13 @@ private:
     struct Entry {
         std::vector<uint64_t> bits;
         bool discard{false};
-        explicit Entry(size_t words) : bits(words, 0) {}
+        std::shared_ptr<SpaceLayout::DumpOrder> order;
+        uint64_t generation;
+        Entry(size_t words, const std::shared_ptr<SpaceLayout::DumpOrder>& dumpOrder,
+              uint64_t generation)
+            : bits(words, 0), order(dumpOrder), generation(generation)
+        {
+        }
     };
     struct alignas(64) Bucket {
         std::mutex mtx;

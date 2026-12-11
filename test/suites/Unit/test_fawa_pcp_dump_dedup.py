@@ -236,6 +236,7 @@ def _requests():
     for request_id, start, count in REQUESTS:
         positions = list(range(start, start + count))
         meta[request_id] = NS(
+            load_keys=[],
             dump_keys=[f"{request_id}:{p}".encode() for p in positions],
             dump_hash_start=start,
             dump_hash_end=start + count,
@@ -276,11 +277,11 @@ def _run_wait_for_save(owner_rank, owner_size, *, wa_block_wise):
         wa_rows.append((list(keys), vllm_block_ids))
         return np.zeros((len(keys), 2), dtype=np.uint64)
 
-    def submit(label, _store, keys, _ptrs, _event, blocks_by_request):
+    def submit(label, _store, keys, _ptrs, _event, blocks_by_request, _failed, _confirm):
         submitted[label] = (list(keys), blocks_by_request)
         return NS(key_count=len(keys))
 
-    metadata = NS(request_meta=_requests())
+    metadata = NS(request_meta=_requests(), guarded_dump_keys=set())
     connector = NS(
         fa_group_ids=[0],
         window_group_ids=[1],
@@ -298,6 +299,14 @@ def _run_wait_for_save(owner_rank, owner_size, *, wa_block_wise):
         _extract_fa_ptr=extract_fa,
         _extract_wa_ptr=extract_wa,
         _get_event_handle=lambda: 1,
+        _connector_worker_meta=NS(
+            load_failed_reqs=set(),
+            refused_lookup_blocks=set(),
+            committed_lookup_blocks=set(),
+            planned_lookup_blocks=set(),
+        ),
+        _merge_load_failure_flags=lambda requests, failed: failed,
+        _note_dump_lookup_keys=lambda blocks, failed: None,
         _submit_dump_task=submit,
     )
     connector._get_mla_dump_slice = types.MethodType(
@@ -368,8 +377,8 @@ def test_fawa_preempted_request_finished_before_next_schedule(owns_dump):
         "get_transfer_results",
     }
     methods = _load_hma_methods(worker_methods | {"build_connector_meta"})
-    methods["UCMFAWAConnectorMetadata"] = lambda plans, preempted: NS(
-        request_meta=plans, preempted_req_ids=preempted
+    methods["UCMFAWAConnectorMetadata"] = lambda plans, preempted, **kwargs: NS(
+        request_meta=plans, preempted_req_ids=preempted, dump_generation=1, **kwargs
     )
     methods["KVConnectorTransferResults"] = NS
     scheduler = NS(
@@ -377,6 +386,7 @@ def test_fawa_preempted_request_finished_before_next_schedule(owns_dump):
         _pending_async_load_dispatches={},
         _async_load_req_ids=set(),
         _async_dump_req_ids={"aborted"},
+        _rank_consistency=NS(guarded_lookup_keys=set, guard_lookup=Mock()),
     )
     for name in ("request_finished", "request_finished_all_groups"):
         method = _load_class_method(UCM_PATH, "UCMDirectConnector", name)

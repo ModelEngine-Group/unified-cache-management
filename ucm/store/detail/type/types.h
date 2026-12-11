@@ -54,6 +54,9 @@ struct Shard {
     std::vector<void*> addrs; /* Device-side buffer addresses */
     /* When the shard mask completes, false drops this generation's temp file. */
     bool commit{true};
+    uint64_t generation{0};
+    bool confirmWrite{false};
+    bool DiscardMarker() const { return generation && !commit && addrs.empty(); }
 };
 
 /**
