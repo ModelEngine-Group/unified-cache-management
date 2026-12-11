@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 import itertools
 from dataclasses import dataclass, field
 from enum import Enum, auto

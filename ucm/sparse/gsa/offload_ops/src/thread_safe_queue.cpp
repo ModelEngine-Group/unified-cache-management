@@ -1,3 +1,5 @@
+// Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 #include "thread_safe_queue.h"
 
 ThreadSafeQueue::ThreadSafeQueue() : m_stopped(false) {}

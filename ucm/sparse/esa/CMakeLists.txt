@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 if(BUILD_NUMA)
     message(STATUS "Building numactl library...")
 

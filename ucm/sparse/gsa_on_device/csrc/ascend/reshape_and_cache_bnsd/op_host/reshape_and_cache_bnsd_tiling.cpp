@@ -1,3 +1,4 @@
+// Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 #include "reshape_and_cache_bnsd_tiling.h"
 #include "register/op_def_registry.h"

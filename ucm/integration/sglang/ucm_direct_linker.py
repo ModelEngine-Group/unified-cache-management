@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 """UCM implementation of SGLang's direct L1 external-cache linker.
 
 This module owns the SGLang side only: it materializes device-pool views,

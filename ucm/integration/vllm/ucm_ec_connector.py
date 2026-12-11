@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 """UCM-backed vLLM encoder-cache connector.
 
 The connector submits loads before waiting and drains saves at the end of a step.
