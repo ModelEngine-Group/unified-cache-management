@@ -23,6 +23,7 @@
  * */
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <future>
@@ -66,6 +67,8 @@ class DumpQ {
         Detail::TaskHandle taskHandle{};
         Detail::TaskHandle backendTaskHandle{};
         std::vector<Handle> bufferHandles{};
+        TaskPtr confirmedTask;
+        WaiterPtr confirmedWaiter;
     };
 
     alignas(64) std::atomic_bool stop_{false};
@@ -187,11 +190,19 @@ private:
         size_t copiedShards = 0;
         s = GatherShards(stream, task, waiter, ctx, backendDesc, copiedShards);
         if (s.Failure()) [[unlikely]] { return s; }
-        if (ctx.bufferHandles.empty()) { return Status::OK(); }
+        if (ctx.bufferHandles.empty() && backendDesc.empty()) { return Status::OK(); }
         s = CompleteD2h(stream, task, ctx, copiedShards);
         if (s.Failure()) [[unlikely]] { return s; }
         if (backend_ == nullptr || backendDesc.empty()) { return Status::OK(); }
-        return SubmitBackendDump(task, ctx, std::move(backendDesc));
+        if (std::any_of(backendDesc.begin(), backendDesc.end(),
+                        [](const auto& shard) { return shard.confirmWrite; })) {
+            waiter->Up();
+            ctx.confirmedTask = task;
+            ctx.confirmedWaiter = waiter;
+        }
+        s = SubmitBackendDump(task, ctx, std::move(backendDesc));
+        if (s.Failure() && ctx.confirmedWaiter) { ctx.confirmedWaiter->Done(); }
+        return s;
     }
     Status WaitPrerequisite(StreamT& stream, const TaskPtr& task)
     {
@@ -209,6 +220,13 @@ private:
         const auto startTp = NowTime::Now();
         if (backend_ != nullptr) { backendDesc.reserve(task->desc.size()); }
         for (auto& shard : task->desc) {
+            if (!shard.commit) {
+                if (backend_ && shard.generation) {
+                    backendDesc.push_back({shard.owner, shard.index, {}, false,
+                                           shard.generation});
+                }
+                continue;
+            }
             const auto remaining = RemainingTimeout(waiter);
             auto handleRes =
                 buffer_->Get(shard.owner, shard.index, false, kInvalid, remaining, true);
@@ -220,11 +238,16 @@ private:
                 return handleRes.Error();
             }
             auto handle = std::move(handleRes).Value();
-            if (!handle.Owner()) { continue; }
+            if (!handle.Owner()) {
+                if (!shard.confirmWrite) { continue; }
+                if (copiedShards > 0) { stream.Synchronize(); }
+                FailOwnedHandles(ctx);
+                return Status::Retry();
+            }
             ctx.bufferHandles.push_back(std::move(handle));
             auto& pinned = ctx.bufferHandles.back();
             const auto hostAccessible = pinned.HostAccessible();
-            if (pinned.GetState() != SlotState::Ready) {
+            if (shard.confirmWrite || pinned.GetState() != SlotState::Ready) {
                 /* SDMA Direct feeds device descriptors, so the host side has to
                  * be the device-visible alias rather than the CPU address. */
                 void* hostDst = sdmaDirect_ ? pinned.HostMappedData() : pinned.Data();
@@ -244,7 +267,12 @@ private:
             }
             if (backend_ != nullptr && hostAccessible) {
                 backendDesc.push_back(
-                    Detail::Shard{shard.owner, shard.index, {pinned.Data()}, shard.commit});
+                    Detail::Shard{shard.owner, shard.index, {pinned.Data()}, true,
+                                  shard.generation, shard.confirmWrite});
+            } else if (backend_ && shard.confirmWrite) {
+                if (copiedShards > 0) { stream.Synchronize(); }
+                FailOwnedHandles(ctx);
+                return Status::Unsupported();
             }
         }
         Metrics::UpdateStats(NAME_TO_METRIC_ID("cache_dump_mkbuf_duration_ms"),
@@ -316,6 +344,7 @@ private:
             if (ctx.backendTaskHandle == 0) { return; }
             const auto startTp = NowTime::Now();
             auto s = backend_->Wait(ctx.backendTaskHandle);
+            FinishConfirmedDump(ctx, s);
             Metrics::UpdateStats(NAME_TO_METRIC_ID("cache_dump_backend_wait_duration_ms"),
                                  (NowTime::Now() - startTp) * 1e3);
             if (s.Failure()) [[unlikely]] {
@@ -328,6 +357,16 @@ private:
                 return;
             }
         });
+    }
+    void FinishConfirmedDump(DumpCtx& ctx, const Status& status)
+    {
+        if (!ctx.confirmedWaiter) { return; }
+        if (status.Failure()) {
+            ctx.confirmedTask->Fail(status);
+            failureSet_->Insert(ctx.confirmedTask->id);
+        }
+        ctx.bufferHandles.clear();
+        ctx.confirmedWaiter->Done();
     }
     void DrainWaiting()
     {
@@ -351,6 +390,7 @@ private:
         while (dumping_.TryPop(ctx)) {
             if (ctx.backendTaskHandle == 0) { continue; }
             auto s = backend_->Wait(ctx.backendTaskHandle);
+            FinishConfirmedDump(ctx, s);
             if (s.Failure()) [[unlikely]] {
                 UC_ERROR("Failed({}) to wait backend({}) for dump task({}).", s,
                          ctx.backendTaskHandle, ctx.taskHandle);

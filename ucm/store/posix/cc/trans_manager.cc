@@ -44,6 +44,7 @@ Status TransManager::Setup(const Config& config, const SpaceLayout* layout,
     }
     backendMgr_ = backendMgr;
     timeoutMs_ = config.timeoutMs;
+    layout_ = layout;
     auto backendConfig = config;
     backendConfig.timeoutMs = backendMgr->IoTimeoutMs();
     if (config.ioEngine == "aio") {
@@ -65,6 +66,9 @@ Expected<Detail::TaskHandle> TransManager::Submit(TransTask task)
         request = std::make_shared<Request>(std::move(task));
         for (const auto& shard : request->task.desc) {
             request->shardTasks.push_back(ShardTask{shard});
+            if (shard.generation) {
+                request->shardTasks.back().dumpOrder = layout_->GetDumpOrder(shard.owner);
+            }
         }
         std::unique_lock<std::shared_mutex> lock(mutex_);
         if (!requests_.emplace(handle, request).second) { return Status::DuplicateKey(); }
@@ -109,7 +113,8 @@ Status TransManager::Wait(Detail::TaskHandle handle)
 
 void TransManager::TryNextBackend(const std::shared_ptr<Request>& request, ShardTask& shardTask)
 {
-    if (shardTask.shard.addrs.empty()) {
+    if (shardTask.shard.addrs.empty() &&
+        (request->task.type != TransTask::Type::DUMP || !shardTask.shard.DiscardMarker())) {
         shardTask.result = Status::InvalidParam("empty shard addresses");
         request->waiter.Done();
         return;
@@ -135,6 +140,7 @@ void TransManager::TryNextBackend(const std::shared_ptr<Request>& request, Shard
     desc.brief = request->task.desc.brief;
     TransTask task{request->task.type, std::move(desc)};
     task.backendIndex = shardTask.attempt.index;
+    task.dumpOrder = shardTask.dumpOrder;
     // check status in callback, if need retry then call TryNextBackend
     task.onComplete = [this, request, &shardTask, callbacks = callbacks_](Status status) {
         std::shared_lock<std::shared_mutex> lock(callbacks->mutex);

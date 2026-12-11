@@ -23,6 +23,7 @@
  * */
 #include <cstdint>
 #include <list>
+#include <map>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 #include <stdexcept>
@@ -266,7 +267,8 @@ public:
     }
     Detail::TaskHandle Dump(const pybind11::buffer& ids, const pybind11::buffer& indexes,
                             const pybind11::buffer& addrs, uintptr_t prerequisite_handle = 0,
-                            py::object commit = py::none())
+                            py::object commit = py::none(), uint64_t generation = 0,
+                            bool confirmWrite = false)
     {
         const pybind11::buffer* commitBuf = nullptr;
         py::buffer commitHolder;
@@ -275,6 +277,24 @@ public:
             commitBuf = &commitHolder;
         }
         auto desc = MakeTaskDesc(ids, indexes, addrs, commitBuf);
+        std::map<std::pair<Detail::BlockId, size_t>, size_t> rows;
+        size_t count = 0;
+        for (auto& shard : desc) {
+            shard.generation = generation;
+            shard.confirmWrite = confirmWrite && shard.commit;
+            if (generation && !shard.commit) { shard.addrs.clear(); }
+            if (generation) {
+                const auto [entry, inserted] = rows.try_emplace(
+                    std::make_pair(shard.owner, shard.index), count);
+                if (!inserted) {
+                    if (!shard.commit) { desc[entry->second] = std::move(shard); }
+                    continue;
+                }
+            }
+            if (&desc[count] != &shard) { desc[count] = std::move(shard); }
+            ++count;
+        }
+        desc.resize(count);
         desc.brief = "Dump";
         desc.prerequisiteHandle = prerequisite_handle;
         auto res = StoreBack()->Dump(desc);
@@ -328,7 +348,8 @@ PYBIND11_MODULE(ucmpipelinestore, m)
           py::arg("distribute_backend_load") = false);
     s.def("Dump", &PipelineStore::Dump, py::arg("ids").noconvert(), py::arg("indexes").noconvert(),
           py::arg("addrs").noconvert(), py::arg("prerequisite_handle") = 0,
-          py::arg("commit") = py::none());
+          py::arg("commit") = py::none(), py::arg("generation") = 0,
+          py::arg("confirm_write") = false);
     s.def("Check", &PipelineStore::Check);
     s.def("Wait", &PipelineStore::Wait);
 }

@@ -156,6 +156,7 @@ def hla():
             "save_kv_layer",
             "_plan_row_saves",
             "wait_for_save",
+            "_wait_for_save_layerwise",
             "start_load_kv",
             "_submit_request_load_tasks_for_row",
             "_wait_row_load",
@@ -1170,6 +1171,9 @@ def test_null_filter_keeps_group_pairing(hla):
 @pytest.fixture
 def state_connector(hla):
     connector = hla.UCMHybridLinearAttentionConnector()
+    connector.pp_size = 1
+    connector._stage_ids = lambda stage, keys, cache: keys
+    connector._rank_consistency = SimpleNamespace(guarded_lookup_keys=set, guard_lookup=MagicMock())
     connector.is_mla = True
     connector.group_manager = SimpleNamespace(
         num_groups=2,
@@ -1994,6 +1998,7 @@ def test_ascend_layer_load_pipelines_each_layer(hla):
 
 def test_wait_for_save_submits_tail_without_checkpoint(hla):
     connector = hla.UCMHybridLinearAttentionLayerWiseConnector()
+    connector._discard_dump_reqs = set()
     connector.need_load = False
     connector._connector_metadata = object()
     connector.layer_order = ["linear0", "full0", "tail0", "tail1"]

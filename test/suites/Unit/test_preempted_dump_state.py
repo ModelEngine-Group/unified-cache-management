@@ -37,6 +37,11 @@ def connector():
         "_non_negative_ms",
         "wait_for_save",
         "_generate_dispatch_meta",
+        "_guard_dispatch",
+        "_merge_dump_load_failures",
+        "_merge_load_failure_flags",
+        "_rank_store_block_ids",
+        "_note_dump_lookup_keys",
     }
     cls.body = [
         n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in methods
@@ -68,6 +73,7 @@ def connector():
     obj._async_dump_req_ids = {"r", "other"}
     obj._pending_dump_tasks = []
     obj._rank_consistency = Mock()
+    obj._rank_consistency.guarded_lookup_keys.return_value = set()
     obj._poll_pending_load_tasks = Mock(return_value={"r"})
     obj._wait_pending_dump_task = Mock()
     obj.requests_meta = {}
@@ -80,11 +86,15 @@ class Metadata:
     def __init__(self, plans, preempted):
         self.request_meta = plans
         self.preempted_req_ids = preempted
+        self.dump_generation = 1
+        self.guarded_dump_keys = set()
 
 
 def schedule(obj, new_dump=False):
     if new_dump:
-        obj._pending_async_load_dispatches = {"r": NS(dump_block_ids=([b"key"], [1]))}
+        obj._pending_async_load_dispatches = {
+            "r": NS(dump_block_ids=([b"key"], [1]), load_block_ids=([], []))
+        }
     return obj.build_connector_meta(
         NS(
             preempted_req_ids={"r"},
@@ -191,8 +201,13 @@ def real_worker(enabled=True):
     w.enable_event_sync = False
     w.device = None
     w.tp_rank = 0
+    w.tp_size = 1
     w.is_mla = False
     w.block_data_size = 1
+    w._connector_worker_meta = NS(
+        load_failed_reqs=set(), refused_lookup_blocks=set(),
+        committed_lookup_blocks=set(), planned_lookup_blocks=set(),
+    )
     ptr = Mock()
     ptr.shape = (1, 1)
     ptr.reshape.return_value = ptr
@@ -212,7 +227,7 @@ def report(manager):
 def submit_plans(w, plans):
     w.metadata = Metadata(
         {
-            rid: NS(dump_block_ids=(keys, list(range(len(keys)))))
+            rid: NS(dump_block_ids=(keys, list(range(len(keys)))), load_block_ids=([], []))
             for rid, keys in plans.items()
         },
         set(),

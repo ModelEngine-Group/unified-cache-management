@@ -862,6 +862,8 @@ class UCMFAWAConnectorMetadata(KVConnectorMetadata):
     request_meta: dict[str, FAWARequestDispatchMeta] = field(default_factory=dict)
     # Preempted requests whose old dump notification can be retired.
     preempted_req_ids: set[str] = field(default_factory=set)
+    dump_generation: int = field(default_factory=time.time_ns, kw_only=True)
+    guarded_dump_keys: set[bytes] = field(default_factory=set, kw_only=True)
 
 
 @dataclass
@@ -2411,7 +2413,16 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             for request_id, dispatch in requests_dispatch_meta.items()
             if dispatch.dump_keys
         )
-        return UCMFAWAConnectorMetadata(requests_dispatch_meta, preempted_req_ids)
+        guarded = self._rank_consistency.guarded_lookup_keys()
+        keys = {
+            key for plan in requests_dispatch_meta.values() for key in plan.dump_keys
+            if plan.load_keys or key in guarded
+        }
+        metadata = UCMFAWAConnectorMetadata(
+            requests_dispatch_meta, preempted_req_ids, guarded_dump_keys=keys
+        )
+        self._rank_consistency.guard_lookup(keys, metadata.dump_generation)
+        return metadata
 
     def _submit_load_task(
         self,
@@ -2491,11 +2502,12 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         ptrs: np.ndarray,
         event_handle: int,
         block_ids_by_request: dict[str, set[bytes]],
+        failed_reqs: set[str],
+        confirm_write: bool,
     ) -> FAWADumpTask:
         """Submit one store dump for FA or WA rows."""
 
         shard_indices = [0] * len(keys)
-        failed_reqs = self._connector_worker_meta.load_failed_reqs
         discard_keys: set[bytes] = set()
         if failed_reqs:
             for request_id, request_keys in block_ids_by_request.items():
@@ -2514,8 +2526,9 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             ptrs,
             event_handle,
             commit=commit,
+            generation=self._get_connector_metadata().dump_generation if confirm_write else 0,
+            confirm_write=confirm_write,
         )
-        self._note_dump_lookup_keys(block_ids_by_request, failed_reqs)
         return FAWADumpTask(
             label=label,
             store=store,
@@ -2920,6 +2933,27 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                         )
                     )
 
+        failed_reqs = self._merge_load_failure_flags(
+            sorted(req_id for req_id, plan in dump_plans.items() if plan.load_keys),
+            self._connector_worker_meta.load_failed_reqs,
+        )
+        self._note_dump_lookup_keys(fa_dump_blocks_by_request, failed_reqs)
+        self._note_dump_lookup_keys(wa_dump_blocks_by_request, failed_reqs)
+        wa_keys = set().union(*wa_dump_blocks_by_request.values())
+        if self.window_group_ids and not self.wa_dump_block_wise:
+            wa_keys = {
+                key
+                for req_id in wa_dump_blocks_by_request
+                for key in dump_plans[req_id].dump_keys
+            }
+            self._note_dump_lookup_keys(
+                {req_id: set(dump_plans[req_id].dump_keys) for req_id in wa_dump_blocks_by_request},
+                failed_reqs,
+            )
+        guarded = (set(fa_dump_keys) | wa_keys) & metadata.guarded_dump_keys
+        self._connector_worker_meta.planned_lookup_blocks.update(guarded)
+        confirmations = []
+        success = True
         if fa_dump_keys:
             event_handle = self._get_event_handle()
             fa_ptrs = np.vstack(fa_ptr_rows)
@@ -2931,10 +2965,16 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                     fa_ptrs,
                     event_handle,
                     fa_dump_blocks_by_request,
+                    failed_reqs,
+                    bool(guarded),
                 )
-                self.tp_dump_tasks.setdefault(dump_request_ids, []).append(fa_dump_task)
+                if guarded:
+                    confirmations.append(fa_dump_task)
+                else:
+                    self.tp_dump_tasks.setdefault(dump_request_ids, []).append(fa_dump_task)
                 save_bytes += fa_dump_task.key_count * self.file_size["FA"]
             except Exception as e:
+                success = False
                 self.device.destroy_event_handle(event_handle)
                 logger.error(f"dump FAWA kv cache failed. {type(e).__name__}: {e}")
                 self._record_counter("connector_dump_submit_errors_total")
@@ -2949,13 +2989,31 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                     window_ptrs,
                     event_handle,
                     wa_dump_blocks_by_request,
+                    failed_reqs,
+                    bool(guarded),
                 )
-                self.tp_dump_tasks.setdefault(dump_request_ids, []).append(wa_dump_task)
+                if guarded:
+                    confirmations.append(wa_dump_task)
+                else:
+                    self.tp_dump_tasks.setdefault(dump_request_ids, []).append(wa_dump_task)
                 save_bytes += wa_dump_task.key_count * self.file_size["WA"]
             except Exception as e:
+                success = False
                 self.device.destroy_event_handle(event_handle)
                 logger.error(f"dump FAWA WA kv cache failed. {type(e).__name__}: {e}")
                 self._record_counter("connector_dump_submit_errors_total")
+        for task in confirmations:
+            try:
+                success = self._rank_consistency.wait_dump(task.task) and success
+            except Exception as e:
+                success = False
+                logger.error(f"guarded FAWA dump failed. {type(e).__name__}: {e}")
+            finally:
+                self.device.destroy_event_handle(task.event_handle)
+        if success and confirmations:
+            self._connector_worker_meta.committed_lookup_blocks.update(
+                guarded - self._connector_worker_meta.refused_lookup_blocks
+            )
         if fa_dump_keys or wa_dump_keys:
             ucmmetrics.update_stats({"save_bytes_total": save_bytes})
 
