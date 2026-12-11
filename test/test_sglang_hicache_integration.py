@@ -315,7 +315,9 @@ def test_store_unwraps_host_pool_group_to_physical_kv_anchor(monkeypatch, layout
     connector = SimpleNamespace(store=object(), mem_pool_host=None)
     seen = []
 
-    def from_hicache(cls, storage_config, mem_pool_host):
+    monkeypatch.setattr(UnifiedCacheStoreConfig, "load_from_config", Mock())
+
+    def from_hicache(cls, storage_config, mem_pool_host, store_config):
         seen.append(mem_pool_host)
         connector.mem_pool_host = mem_pool_host
         return connector

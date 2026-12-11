@@ -10,8 +10,19 @@ from sglang.srt.mem_cache.hicache_storage import (
     PoolTransferResult,
 )
 from sglang.srt.mem_cache.memory_pool_host import HostKVCache
+from sglang.srt.runtime_context import get_model
 
-from ucm.integration.sglang.ucm_connector import SglangUcmConnector
+from ucm.integration.sglang.metrics import (
+    _record_interface_duration,
+    create_metrics_logger,
+    enable_hicache_prefetch_wait_metrics,
+    record_metrics,
+    shutdown_metrics_logger,
+)
+from ucm.integration.sglang.ucm_connector import (
+    SglangUcmConnector,
+    UnifiedCacheStoreConfig,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +41,8 @@ class UnifiedCacheStore(HiCacheStorage):
         self.storage_config = storage_config
         self.connector: Optional[SglangUcmConnector] = None
         self.store = None
+        self._metrics_logger = None
+        self._metrics_enabled = False
         self.mem_pool_host: Optional[HostKVCache] = None
 
         if isinstance(context, HostKVCache):
@@ -62,13 +75,59 @@ class UnifiedCacheStore(HiCacheStorage):
             )
 
         self.mem_pool_host = storage_host_pool
-        if self.connector is None:
-            self.connector = SglangUcmConnector.from_hicache(
-                self.storage_config, storage_host_pool
-            )
-            self.store = self.connector.store
-        else:
+        if self.connector is not None:
             self.connector.mem_pool_host = storage_host_pool
+            return
+
+        config = self.storage_config
+        try:
+            store_config = UnifiedCacheStoreConfig.load_from_config(
+                config, storage_host_pool
+            )
+            if getattr(config, "enable_storage_metrics", False):
+                ranks = {
+                    "tp_rank": config.tp_rank,
+                    "pp_rank": config.pp_rank,
+                    "dp_rank": getattr(config, "dp_rank", 0),
+                }
+                self._metrics_logger = create_metrics_logger(
+                    enabled=True,
+                    integration="hicache",
+                    store_pipeline=(
+                        store_config.config.get("store_pipeline")
+                        if store_config.name == "UcmPipelineStore"
+                        and not store_config.module_path
+                        else None
+                    ),
+                    model_name=getattr(get_model(), "model_path", ""),
+                    rank_labels=ranks,
+                    launch_config=store_config.launch_config,
+                )
+                self._metrics_enabled = self._metrics_logger is not None
+                if self._metrics_enabled:
+                    enable_hicache_prefetch_wait_metrics(self._metrics_logger)
+                    record_metrics(
+                        {
+                            item["name"]: 0
+                            for item in self._metrics_logger.config.get("counter", [])
+                            if item["name"].startswith(
+                                ("hicache_load_", "hicache_dump_")
+                            )
+                        }
+                    )
+            self.connector = SglangUcmConnector.from_hicache(
+                config, storage_host_pool, store_config
+            )
+            self.connector.metrics_enabled = self._metrics_enabled
+            self.store = self.connector.store
+        except BaseException:
+            try:
+                self.close()
+            finally:
+                self.connector = None
+                self.store = None
+                self.mem_pool_host = None
+            raise
 
     def register_mem_host_pool_v2(self, host_pool: HostKVCache, host_pool_name):
         # SGLang registers the KV anchor through both APIs; v1 already owns it.
@@ -76,6 +135,7 @@ class UnifiedCacheStore(HiCacheStorage):
             return
         self._ensure_initialized().register_pool_v2(host_pool, host_pool_name)
 
+    @_record_interface_duration
     def batch_exists_v2(
         self,
         keys: List[str],
@@ -86,6 +146,7 @@ class UnifiedCacheStore(HiCacheStorage):
             keys, pool_transfers, extra_info
         )
 
+    @_record_interface_duration
     def batch_get_v2(
         self,
         transfers: List[PoolTransfer],
@@ -93,6 +154,7 @@ class UnifiedCacheStore(HiCacheStorage):
     ) -> dict[str, List[bool]]:
         return self._ensure_initialized().batch_io_v2(transfers, is_set=False)
 
+    @_record_interface_duration
     def batch_set_v2(
         self,
         transfers: List[PoolTransfer],
@@ -100,6 +162,7 @@ class UnifiedCacheStore(HiCacheStorage):
     ) -> dict[str, List[bool]]:
         return self._ensure_initialized().batch_io_v2(transfers, is_set=True)
 
+    @_record_interface_duration
     def batch_get_v1(
         self,
         keys: List[str],
@@ -108,6 +171,7 @@ class UnifiedCacheStore(HiCacheStorage):
     ) -> List[bool]:
         return self._ensure_initialized().batch_get_v1(keys, host_indices, extra_info)
 
+    @_record_interface_duration
     def batch_set_v1(
         self,
         keys: List[str],
@@ -158,9 +222,11 @@ class UnifiedCacheStore(HiCacheStorage):
             "UnifiedCacheStore only supports the zero-copy batch_set_v1 interface."
         )
 
+    @_record_interface_duration
     def exists(self, key: str) -> bool:
         return self._ensure_initialized().exists(key)
 
+    @_record_interface_duration
     def batch_exists(
         self, keys: List[str], extra_info: Optional[HiCacheStorageExtraInfo] = None
     ) -> int:
@@ -171,8 +237,16 @@ class UnifiedCacheStore(HiCacheStorage):
         return False
 
     def close(self) -> None:
-        if self.connector is not None:
-            self.connector.close()
+        try:
+            if self.connector is not None:
+                self.connector.close()
+        finally:
+            metrics_logger = self._metrics_logger
+            self._metrics_logger = None
+            self._metrics_enabled = False
+            if self.connector is not None:
+                self.connector.metrics_enabled = False
+            shutdown_metrics_logger(metrics_logger)
 
     def get_stats(self):
         connector = self.connector

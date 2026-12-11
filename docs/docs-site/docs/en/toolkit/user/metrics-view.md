@@ -39,6 +39,12 @@ Built-in configurations and their Grafana dashboard mappings:
 | `vllm` | `examples/metrics/grafana_vllm.json` |
 | `connector` | `examples/metrics/grafana_connector.json` |
 | `store` | `examples/metrics/grafana_store.json` |
+| `sglang` | `examples/metrics/grafana_sglang.json` |
+| `hicache` | `examples/metrics/grafana_hicache.json` |
+| `linker` | `examples/metrics/grafana_linker.json` |
+
+To collect metrics for all three SGLang presets in one database, pass one `--url`
+per node to `start` and omit `--config`.
 
 `vllm`, `connector`, and `store` display all data from the corresponding Grafana dashboard. Single-curve data uses the panel name; multi-curve data uses `<panel_name>: <curve_name>`.
 
