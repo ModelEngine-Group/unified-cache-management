@@ -20,7 +20,8 @@ def test_repeated_layer_visits_submit_once_per_step():
     worker._dump_submitted_layer_ids = set()
     worker._failed_dump_jobs = set()
     worker._layer_load_tasks = {}
-    worker._dump_tasks = []
+    worker._step_dumps = {}
+    worker._async_dumps = {}
     worker._submit_request_dumps = Mock()
     request = SimpleNamespace(prepare_load_failed=False)
     metadata = SimpleNamespace(requests={"r": request})
@@ -63,7 +64,8 @@ def test_callback_falls_back_to_layer_index_and_skips_shared_aliases(monkeypatch
     worker._dump_submitted_layer_ids = set()
     worker._failed_dump_jobs = set()
     worker._layer_load_tasks = {}
-    worker._dump_tasks = []
+    worker._step_dumps = {}
+    worker._async_dumps = {}
     worker._wait_layer_load = Mock()
     worker._submit_request_dumps = Mock()
     request = SimpleNamespace(prepare_load_failed=False)

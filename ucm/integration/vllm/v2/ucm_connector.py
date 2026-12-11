@@ -18,6 +18,7 @@ from .runtime import UCMRuntimeContext
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.v1.core.block_pool import BlockPool
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.outputs import KVConnectorOutput
@@ -84,6 +85,16 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
 
     def may_load_async(self, request: Request) -> bool:
         return not self.context.use_layerwise and not request.skip_reading_external_kv
+
+    def bind_gpu_block_pool(self, gpu_block_pool: BlockPool) -> None:
+        if self.connector_scheduler is not None:
+            self.connector_scheduler.bind_gpu_block_pool(gpu_block_pool)
+
+    def has_pending_block_frees(self) -> bool:
+        return (
+            self.connector_scheduler is not None
+            and self.connector_scheduler.has_pending_block_frees()
+        )
 
     def has_pending_push_work(self) -> bool:
         return (

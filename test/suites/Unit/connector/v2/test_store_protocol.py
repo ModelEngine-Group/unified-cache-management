@@ -762,8 +762,8 @@ def test_start_load_kv_leaves_attention_gets_for_layer_hooks():
     assert set(worker._layer_load_tasks) == {0, 1}
 
 
-@pytest.mark.parametrize("failure", ["submit", "wait"])
-def test_dump_reports_failure_after_draining(failure):
+@pytest.mark.parametrize("failure", ["submit", "poll"])
+def test_dump_reports_failure_after_async_completion(failure):
     from ucm.integration.vllm.v2.connector_scheduler import (
         RequestMetadata,
         UCMConnectorMetadata,
@@ -785,7 +785,10 @@ def test_dump_reports_failure_after_draining(failure):
     worker._failed_dump_jobs = set()
     worker._completion_metadata = UCMWorkerMetadata()
     worker._layer_load_tasks = {}
-    worker._dump_tasks = []
+    worker._async_loads = {}
+    worker._prefetch_offload_tasks = {}
+    worker._step_dumps = {}
+    worker._async_dumps = {}
     worker._device = Mock()
     worker._device.shared_event_scope = nullcontext
     worker._device.acquire_event_handle = Mock(return_value=42)
@@ -797,18 +800,28 @@ def test_dump_reports_failure_after_draining(failure):
     else:
         worker._store_worker.dump.return_value = task
 
-        def wait(task):
-            task.success = False
-            raise StoreIOError("failed")
-
-        worker._store_worker.wait.side_effect = wait
-
     plan = NS(prepared_job=NS(job_id=1, ucm_keys=(b"key",)))
     metadata = UCMConnectorMetadata(
         requests={"r": RequestMetadata("r", dump_plans=(plan,))}
     )
     worker.wait_for_save(metadata)
-    assert not worker._dump_tasks
+    worker._store_worker.wait.assert_not_called()
+    assert not worker._step_dumps
+    if failure == "submit":
+        assert not worker._async_dumps
+        worker._device.release_event_handle.assert_called_once_with(42)
+        assert worker.build_connector_worker_meta().job_results == {
+            JobResult(1, ParallelRank(), False)
+        }
+        return
+
+    assert set(worker._async_dumps) == {1}
+    worker._device.release_event_handle.assert_not_called()
+    assert worker.build_connector_worker_meta() is None
+
+    task.success = False
+    worker.poll_finished()
+    assert not worker._async_dumps
     worker._device.release_event_handle.assert_called_once_with(42)
     assert worker.build_connector_worker_meta().job_results == {
         JobResult(1, ParallelRank(), False)
@@ -933,6 +946,7 @@ def test_offload_runs_without_a_live_request_and_releases_its_pin(success):
         worker._layer_load_tasks = {}
         worker._prefetch_offload_tasks = {}
         worker._async_loads = {}
+        worker._async_dumps = {}
         worker._completion_metadata = UCMWorkerMetadata()
         worker._store_worker = Mock()
         worker._store_worker.offload.return_value = NS(success=None)
@@ -1072,7 +1086,8 @@ def test_defer_finalize_keeps_load_failure_guard_and_pending_put_work():
     worker._dump_submitted_layer_ids = set()
     worker._failed_dump_jobs = set()
     worker._layer_load_tasks = {}
-    worker._dump_tasks = []
+    worker._step_dumps = {}
+    worker._async_dumps = {}
     worker._completion_metadata = UCMWorkerMetadata()
     worker._invalid_vllm_block_ids = set()
     worker._device = None
@@ -1128,13 +1143,19 @@ def test_defer_finalize_keeps_load_failure_guard_and_pending_put_work():
 
 
 def test_unregister_kv_caches_drains_inflight_device_tasks():
-    from ucm.integration.vllm.v2.connector_worker import AsyncLoad, UCMConnectorWorker
+    from ucm.integration.vllm.v2.connector_worker import (
+        AsyncDump,
+        AsyncLoad,
+        UCMConnectorWorker,
+    )
     from ucm.integration.vllm.v2.store_client import StoreIOError, TransferTask
 
     worker = object.__new__(UCMConnectorWorker)
     worker._device = None
     worker._layer_load_tasks = {}
-    worker._dump_tasks = []
+    dump_task = TransferTask(5, None)
+    worker._step_dumps = {}
+    worker._async_dumps = {5: AsyncDump(tasks=[dump_task])}
     ok_task = TransferTask(1, None)
     failed_task = TransferTask(3, None)
     worker._async_loads = {"r": AsyncLoad(NS(), tasks=[ok_task, failed_task])}
@@ -1148,8 +1169,224 @@ def test_unregister_kv_caches_drains_inflight_device_tasks():
 
     worker._store_worker.wait.side_effect = wait
     worker.unregister_kv_caches()
-    assert worker._store_worker.wait.call_args_list == [call(ok_task), call(failed_task)]
+    assert worker._store_worker.wait.call_args_list == [
+        call(dump_task),
+        call(ok_task),
+        call(failed_task),
+    ]
+    assert dump_task.success is True
     assert ok_task.success is True and failed_task.success is False
+
+
+@pytest.mark.parametrize("success", [True, False])
+def test_async_dump_pins_blocks_until_all_ranks_complete(success):
+    import numpy as np
+
+    from ucm.integration.vllm.v2.connector_scheduler import (
+        JobOperation,
+        RequestState,
+        UCMConnectorScheduler,
+        UCMDispatchPlan,
+    )
+    from ucm.integration.vllm.v2.connector_worker import JobResult, UCMWorkerMetadata
+    from ucm.integration.vllm.v2.kv_cache_spec import RestorePolicy
+    from ucm.integration.vllm.v2.runtime import ParallelRank
+    from ucm.integration.vllm.v2.store_client import StoreIOError
+
+    class FakeBlock:
+        def __init__(self, block_id: int, ref_cnt: int = 0) -> None:
+            self.block_id = block_id
+            self.ref_cnt = ref_cnt
+            self.is_null = block_id == 0
+
+    class FakeBlockPool:
+        def __init__(self, num_blocks: int) -> None:
+            self.blocks = [FakeBlock(i) for i in range(num_blocks)]
+            self.touched_ids: list[list[int]] = []
+            self.freed_ids: list[list[int]] = []
+
+        def touch(self, blocks) -> None:
+            ids = []
+            for block in blocks:
+                assert not block.is_null
+                block.ref_cnt += 1
+                ids.append(block.block_id)
+            self.touched_ids.append(ids)
+
+        def free_blocks(self, blocks) -> None:
+            ids = []
+            for block in blocks:
+                assert not block.is_null and block.ref_cnt > 0
+                block.ref_cnt -= 1
+                ids.append(block.block_id)
+            self.freed_ids.append(ids)
+
+    scheduler = object.__new__(UCMConnectorScheduler)
+    scheduler.context = NS(use_layerwise=True)
+    store = scheduler._store_scheduler = Mock()
+    scheduler._pending_jobs = {}
+    scheduler._undispatched_prefetch_jobs = {}
+    scheduler._has_unscheduled_offload = False
+    scheduler._job_ids = count(1, 2)
+    scheduler._gpu_block_pool = None
+    rank0, rank1 = ParallelRank(), ParallelRank(tp_rank=1)
+    scheduler._expected_worker_ranks = {rank0, rank1}
+    scheduler._request_states = {"r": RequestState(NS(request_id="r"))}
+
+    plan = UCMDispatchPlan(
+        restore_policy=RestorePolicy.FA,
+        ucm_keys=(b"a" * 16,),
+        token_starts=np.array([0], dtype=np.uint64),
+        vllm_block_ids_by_group=(
+            np.array([0, 2, 5, 2], dtype=np.uint64),
+            np.array([9], dtype=np.uint64),
+        ),
+        group_ids=(0, 1),
+    )
+
+    with pytest.raises(RuntimeError, match="GPU block pool"):
+        scheduler._prepare_plan_job("r", plan, JobOperation.DUMP)
+    store.prepare_dump.assert_not_called()
+
+    pool = FakeBlockPool(12)
+    for bid in (2, 5, 9):
+        pool.blocks[bid].ref_cnt = 1
+    scheduler.bind_gpu_block_pool(pool)
+
+    # A failed PrepareDump must not pin any GPU blocks.
+    store.prepare_dump.side_effect = [StoreIOError("full"), None]
+    assert scheduler._prepare_plan_job("r", plan, JobOperation.DUMP) is None
+    assert not pool.touched_ids
+    assert not scheduler.has_pending_block_frees()
+
+    prepared = scheduler._prepare_plan_job("r", plan, JobOperation.DUMP)
+    assert prepared is not None
+    assert pool.touched_ids == [[2, 5, 9]]
+    assert [pool.blocks[bid].ref_cnt for bid in (2, 5, 9)] == [2, 2, 2]
+    # Blocks are still held by the live request, so completion would not free them.
+    assert not scheduler.has_pending_block_frees()
+
+    # Once the request finishes and releases its own refs, our pin holds them alive.
+    scheduler.request_finished("r")
+    pool.free_blocks([pool.blocks[bid] for bid in (9, 5, 2)])
+    assert [pool.blocks[bid].ref_cnt for bid in (2, 5, 9)] == [1, 1, 1]
+    assert scheduler.has_pending_block_frees()
+    assert scheduler.has_pending_push_work()
+
+    def report(rank, ok):
+        scheduler.update_connector_output(
+            NS(
+                kv_connector_worker_meta=UCMWorkerMetadata(
+                    job_results={JobResult(prepared.job_id, rank, ok)}
+                )
+            )
+        )
+
+    report(rank0, success)
+    assert len(pool.freed_ids) == 1  # Only the request's own release so far.
+    assert scheduler.has_pending_block_frees()
+
+    report(rank1, True)
+    store.finish_dump.assert_called_once_with(plan.ucm_keys, success)
+    # Tail-first release order after all ranks report terminal IO.
+    assert pool.freed_ids[-1] == [9, 5, 2]
+    assert [pool.blocks[bid].ref_cnt for bid in (2, 5, 9)] == [0, 0, 0]
+    assert not scheduler.has_pending_block_frees()
+    assert not scheduler._request_states
+
+
+def test_async_layerwise_dump_survives_defer_finalize_and_drains_partial_submit():
+    from contextlib import nullcontext
+
+    from ucm.integration.vllm.v2.connector_worker import (
+        JobResult,
+        UCMConnectorWorker,
+        UCMWorkerMetadata,
+    )
+    from ucm.integration.vllm.v2.protocol import RequestMetadata, UCMConnectorMetadata
+    from ucm.integration.vllm.v2.runtime import ParallelRank
+    from ucm.integration.vllm.v2.store_client import (
+        PreparedJob,
+        StoreIOError,
+        TransferTask,
+    )
+
+    rank = ParallelRank()
+    worker = object.__new__(UCMConnectorWorker)
+    worker._parallel_rank = rank
+    worker.use_layerwise = False
+    worker.layout = NS(
+        layer_ids=(0, 1),
+        layer_id_by_name={"layer.0": 0, "layer.1": 1},
+        block_first_layout=False,
+    )
+    worker._dump_submitted_layer_ids = set()
+    worker._failed_dump_jobs = set()
+    worker._layer_load_tasks = {}
+    worker._async_loads = {}
+    worker._prefetch_offload_tasks = {}
+    worker._step_dumps = {}
+    worker._async_dumps = {}
+    worker._completion_metadata = UCMWorkerMetadata()
+    worker._device = Mock()
+    worker._device.shared_event_scope = nullcontext
+    worker._device.acquire_event_handle = Mock(side_effect=[11, 22, 33, 44])
+    worker._store_worker = Mock()
+    worker._build_transfer_batches = Mock(return_value=(object(),))
+
+    # Case 1: layer 0 completes before defer_finalize's wait_for_save submits layer 1.
+    task0 = TransferTask(1, 2, prerequisite_handle=11)
+    task1 = TransferTask(1, 4, prerequisite_handle=22)
+    worker._store_worker.dump.side_effect = [task0, task1]
+    job = PreparedJob(1, (b"k" * 16,))
+    metadata = UCMConnectorMetadata(
+        requests={"r": RequestMetadata("r", dump_plans=(NS(prepared_job=job),))}
+    )
+    worker.begin_step(metadata)
+    worker.save_kv_layer(metadata, "layer.0", None, None)
+    task0.success = True
+    # post_forward(defer_finalize=True) polls before wait_for_save runs.
+    worker.poll_finished()
+    assert worker.build_connector_worker_meta() is None
+    assert 1 in worker._step_dumps and 1 not in worker._async_dumps
+
+    # finalize_step runs wait_for_save, catching up layer 1 and moving to _async_dumps.
+    worker.wait_for_save(metadata)
+    assert not worker._step_dumps
+    assert set(worker._async_dumps) == {1}
+    worker.poll_finished()
+    assert worker.build_connector_worker_meta() is None
+
+    task1.success = True
+    worker.poll_finished()
+    assert not worker._async_dumps
+    assert worker._device.release_event_handle.call_args_list == [call(11), call(22)]
+    assert worker.build_connector_worker_meta().job_results == {
+        JobResult(1, rank, True)
+    }
+
+    # Case 2: layer 0 accepted, layer 1 submit rejected -> wait for task0 before failing.
+    task2 = TransferTask(3, 6, prerequisite_handle=33)
+    worker._store_worker.dump.side_effect = [task2, StoreIOError("rejected")]
+    job2 = PreparedJob(3, (b"m" * 16,))
+    metadata2 = UCMConnectorMetadata(
+        requests={"r": RequestMetadata("r", dump_plans=(NS(prepared_job=job2),))}
+    )
+    worker.begin_step(metadata2)
+    worker.save_kv_layer(metadata2, "layer.0", None, None)
+    worker.wait_for_save(metadata2)
+    # Event 44 was released immediately on rejected submit; 33 stays until task2 ends.
+    assert worker._device.release_event_handle.call_args_list[-1] == call(44)
+    worker.poll_finished()
+    assert worker.build_connector_worker_meta() is None
+
+    task2.success = True
+    worker.poll_finished()
+    assert not worker._async_dumps
+    assert worker._device.release_event_handle.call_args_list[-1] == call(33)
+    assert worker.build_connector_worker_meta().job_results == {
+        JobResult(3, rank, False)
+    }
 
 
 def test_may_load_async_respects_layerwise_mode_and_skip_flag():

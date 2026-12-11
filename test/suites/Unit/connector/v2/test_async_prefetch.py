@@ -23,7 +23,8 @@ def make_worker(rank):
     worker._async_loads = {}
     worker._finished_loads = {}
     worker._layer_load_tasks = {}
-    worker._dump_tasks = []
+    worker._step_dumps = {}
+    worker._async_dumps = {}
     worker._dump_submitted_layer_ids = set()
     worker._failed_dump_jobs = set()
     worker._completion_metadata = UCMWorkerMetadata()
