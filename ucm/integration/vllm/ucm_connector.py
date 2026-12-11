@@ -4069,7 +4069,16 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
                 f"device_type={getattr(current_platform, 'device_type', None)!r}, "
                 f"role={role}, pid={os.getpid()}"
             )
-        # Hybrid multi-group KV + load-failure recompute is unsupported: UCM
+        # Only FAWA supports request-level async multi-group recompute.
+        from ucm.integration.vllm.hma_connector import UCMFAWAConnector
+
+        fawa_recompute_supported = (
+            KVConnectorTransferResults is not None
+            and hasattr(KVConnectorTransferResults, "__dataclass_fields__")
+            and "failed_recving" in KVConnectorTransferResults.__dataclass_fields__
+            and UCMFAWAConnector.can_handle_kv_cache_config(kv_cache_config)
+        )
+        # Other hybrid multi-group KV + load-failure recompute is unsupported: UCM
         # reports invalid block ids on load failure, and the vLLM scheduler
         # cannot recompute them across multiple KV cache groups.
         if kv_cache_config is not None:
@@ -4077,6 +4086,7 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
             if (
                 kv_cache_groups
                 and len(kv_cache_groups) > 1
+                and not fawa_recompute_supported
                 and not getattr(
                     vllm_config.scheduler_config,
                     "disable_hybrid_kv_cache_manager",
@@ -4093,7 +4103,7 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
                     "UCMConnector does not support "
                     "kv_load_failure_policy='recompute' with hybrid multi-group "
                     f"KV cache ({len(kv_cache_groups)} groups): load-failure "
-                    "recompute is not implemented for multi-group models. "
+                    "recompute requires FAWA and request-level failed_recving support. "
                     "Use the default kv_load_failure_policy='fail'."
                 )
         self.connector: KVConnectorBase_V1
