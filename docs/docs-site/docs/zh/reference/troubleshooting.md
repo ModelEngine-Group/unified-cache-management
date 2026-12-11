@@ -221,6 +221,31 @@ submit dump task failed. <error>
    ```
 3. 按[错误码参考](error-codes.md)定位具体错误。
 
+#### 文件描述符耗尽 {#open-file-limit}
+
+如果 Posix Store 日志出现 `Failed(24) to do open on block(...)` 或 `Too many open files`，Linux 的错误码 `24`（`EMFILE`）表示报错进程已达到打开文件描述符的软限制。
+
+对于 Docker 部署，在每个节点的 `docker run` 命令中加入 `--ulimit nofile=1048576:1048576`。先在运行 Docker 的 Linux 宿主机上用以下任一方式查看 `fs.nr_open`，确认它至少为 `1048576`。参见 [vLLM (CUDA) 快速开始](../user-guide/quick_start/index.md#vllm)。
+
+```bash
+# 将上限读入变量并打印
+nofile_max=$(cat /proc/sys/fs/nr_open)
+printf '%s\n' "$nofile_max"
+
+# 也可以直接查询该值
+sysctl -n fs.nr_open
+```
+
+如果当前值低于 `1048576`，由宿主机管理员执行以下命令临时调高。
+
+```bash
+sudo sysctl -w fs.nr_open=1048576
+```
+
+在使用 systemd 的宿主机上，如需重启后继续生效，可在 `/etc/sysctl.d/99-ucm-nofile.conf` 中保存 `fs.nr_open = 1048576`。
+
+用更新后的 `docker run` 命令重新创建容器。在容器内查看服务进程的 `/proc/<PID>/limits`，确认 `Max open files` 一行的软、硬限制。负载需要更高的值时，可按需提高 `--ulimit` 的数值，硬限制仍受宿主机 `fs.nr_open` 约束。
+
 ---
 
 ### 日志调试
