@@ -117,6 +117,16 @@ def _pack_transfer_batches(
 ) -> tuple[bytes, bytes, bytes, bytes]:
     if not transfer_batches:
         raise ValueError("Transfer requires at least one TransferBatch")
+    # Replicated dump shards can write a subset of the PreparedJob's keys.
+    # Keep PreparedJob's key order while rejecting any key outside the window.
+    batch_keys = transfer_batches[0].ucm_keys
+    if batch_keys != ucm_keys:
+        batch_key_set = set(batch_keys)
+        if len(batch_key_set) != len(batch_keys):
+            raise ValueError("TransferBatch contains duplicate UCM keys")
+        ucm_keys = tuple(key for key in ucm_keys if key in batch_key_set)
+        if len(ucm_keys) != len(batch_key_set):
+            raise ValueError("TransferBatch contains a key outside PreparedJob")
     aligned = [_align_batch(batch, ucm_keys) for batch in transfer_batches]
     if len(aligned) == 1:
         device_ptrs, byte_sizes, store_offsets = aligned[0]

@@ -57,7 +57,8 @@ class GroupStoreLayout:
     group_id: int
     group_layout: KVCacheGroupLayout | None
     shard: UCMShard | None
-    is_dump_writer: bool
+    replica_index: int | None
+    replica_count: int
     # Matrices: [blocks in this chunk/window, local segments].
     # HBM offsets are relative to each segment's local block base.
     segment_byte_offsets_in_block: np.ndarray
@@ -89,7 +90,8 @@ class GroupStoreLayout:
             raise ValueError(f"KV cache group {group_id} is not stored")
         global_block_sizes, global_states_per_block = [], []
         local_segment_start, local_segment_count, local_shard = 0, 0, None
-        is_dump_writer = False
+        replica_index: int | None = None
+        replica_count = 0
         owners = {
             shard: replicas
             for pp_rank, metadata in metadata_by_stage.items()
@@ -107,7 +109,8 @@ class GroupStoreLayout:
                 local_segment_start = len(global_block_sizes)
                 local_segment_count = len(metadata.sizes)
                 local_shard = ucm_shard
-                is_dump_writer = parallel_rank == replica_ranks[0]
+                replica_index = replica_ranks.index(parallel_rank)
+                replica_count = len(replica_ranks)
             global_block_sizes.extend(metadata.sizes)
             global_states_per_block.extend(metadata.states_per_block)
         block_token_span = group_spec.block_token_span
@@ -159,7 +162,8 @@ class GroupStoreLayout:
             group_id=group_id,
             group_layout=group_layout,
             shard=local_shard,
-            is_dump_writer=is_dump_writer,
+            replica_index=replica_index,
+            replica_count=replica_count,
             segment_byte_offsets_in_block=block_token_offsets[:, None]
             * block_segment_bytes[local_segment_slice][None, :]
             // np.uint64(block_token_span),
@@ -169,6 +173,19 @@ class GroupStoreLayout:
                 + np.uint64(group_store_offset)
             ),
             whole_chunk_nbytes=int(chunk_segment_bytes.sum()),
+        )
+
+    def dump_chunk_mask(self, token_starts: np.ndarray) -> np.ndarray | None:
+        """Select chunks this replica dumps by absolute chunk position; None dumps all."""
+        if self.replica_index is None:
+            return np.zeros(len(token_starts), dtype=bool)
+        if self.replica_count <= 1:
+            return None
+        chunk_indices = np.asarray(token_starts, dtype=np.uint64) // np.uint64(
+            self.spec.chunk_size
+        )
+        return (chunk_indices % np.uint64(self.replica_count)) == np.uint64(
+            self.replica_index
         )
 
     def resolve_transfer_ranges(
