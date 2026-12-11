@@ -243,7 +243,8 @@ class DumpPartitionTest(unittest.TestCase):
         expected = obj._partition_offload(transfers)
         self.assertTrue(obj.offload(transfers))
         self.assertEqual(len(expanded), 1)
-        queued, ready = obj._offload_queue.get_nowait()
+        work = obj._offload_queue.get_nowait()
+        queued, ready = work.transfers, work.events
         self.assertEqual([t.name for t in queued], [t.name for t in expected])
         self.assertEqual(len(events), int(bool(expected)))
         if not expected:
