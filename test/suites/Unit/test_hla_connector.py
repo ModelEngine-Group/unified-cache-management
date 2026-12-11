@@ -788,6 +788,37 @@ def test_nested_uniform_prefix_eligibility(hla):
     assert hla.participates_in_prefix_caching(outer)
 
 
+def test_manager_falls_back_to_resolved_hash_block_size(hla):
+    config = SimpleNamespace(
+        kv_cache_groups=[
+            group(FullAttentionSpec(block_size=8), "mla"),
+            group(MambaSpec(block_size=8, mamba_cache_mode="align"), "gdn"),
+        ]
+    )
+    hasher = MagicMock(return_value=b"seed")
+    hasher.make_request_block_hasher.return_value = MagicMock(return_value=[])
+
+    # 0.30 shape: KVCacheConfig carries no hash_block_size, so partial stays off.
+    plain = hla.KVCacheGroupManager(config, hasher, b"base")
+    assert plain.prefix_match_unit == 8
+    assert plain.enable_partial is False
+
+    # The connector resolves the engine granularity and passes it in.
+    resolved = hla.KVCacheGroupManager(
+        config, hasher, b"base", resolved_hash_block_size=4
+    )
+    assert resolved.prefix_match_unit == 4
+    assert resolved.enable_partial is True
+
+    # A config that carries the field wins over the fallback.
+    config.hash_block_size = 8
+    explicit = hla.KVCacheGroupManager(
+        config, hasher, b"base", resolved_hash_block_size=4
+    )
+    assert explicit.prefix_match_unit == 8
+    assert explicit.enable_partial is False
+
+
 def test_tail_is_excluded_from_hashes_and_lcm_without_renumbering(hla):
     config = SimpleNamespace(
         kv_cache_groups=[

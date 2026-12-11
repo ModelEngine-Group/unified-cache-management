@@ -520,6 +520,24 @@ class SchedulerContext:
     pp_size: int
 
 
+def _resolve_hash_block_size(kv_cache_config, vllm_config) -> Optional[int]:
+    """Hash granularity the engine resolved; 0.30 keeps it off KVCacheConfig."""
+    if getattr(kv_cache_config, "hash_block_size", None) is not None:
+        return kv_cache_config.hash_block_size
+    if vllm_config is None:
+        return None
+    try:
+        from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
+    except ImportError:
+        return None
+    try:
+        _, hash_block_size = resolve_kv_cache_block_sizes(kv_cache_config, vllm_config)
+    except Exception as e:
+        logger.warning("Cannot resolve the hash granularity: %s", e)
+        return None
+    return hash_block_size
+
+
 class KVCacheGroupManager:
     """Group-aware hashing and two-stage lookup for hybrid (HLA) connectors."""
 
@@ -529,6 +547,7 @@ class KVCacheGroupManager:
         request_hasher: "RequestHasher",
         base_seed: bytes,
         context: Optional[SchedulerContext] = None,
+        resolved_hash_block_size: Optional[int] = None,
     ) -> None:
         self.request_hasher = request_hasher
         self.groups_by_id: list[GroupInfo] = []
@@ -615,6 +634,9 @@ class KVCacheGroupManager:
             )
 
         resolved_match_unit = getattr(kv_cache_config, "hash_block_size", None)
+        if resolved_match_unit is None:
+            # 0.30 keeps the resolved granularity off KVCacheConfig.
+            resolved_match_unit = resolved_hash_block_size
         # hash_block_size when vLLM accepted fine-grained hits, else the
         # scheduler block size; off means no sub-block chunk boundary exists.
         engine_hit_alignment = getattr(
@@ -2369,6 +2391,9 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 kv_cache_config=kv_cache_config,
                 request_hasher=self.request_hasher,
                 base_seed=self._seed,
+                resolved_hash_block_size=_resolve_hash_block_size(
+                    kv_cache_config, vllm_config
+                ),
             )
             lcm_block_size = self.group_manager.lcm_block_size
             self.block_size = lcm_block_size
@@ -2683,6 +2708,9 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             kv_cache_config=self._kv_cache_config,
             request_hasher=self.request_hasher,
             base_seed=self._seed,
+            resolved_hash_block_size=_resolve_hash_block_size(
+                self._kv_cache_config, getattr(self, "_vllm_config", None)
+            ),
             context=SchedulerContext(
                 role_by_gid={
                     gid: ("" if len(values) > 1 else next(iter(values)))
