@@ -139,7 +139,7 @@ ucm_connectors:
       io_direct: true
       posix_io_engine: "aio"
       cache_buffer_capacity_gb: 96  # see recommended config below
-      posix_capacity_gb: 1024
+      posix_capacity_gb:  # Fill in before starting vLLM
 enable_event_sync: true
 use_layerwise: true
 enable_record_traces: false
@@ -154,6 +154,7 @@ persist_token_threshold: 0
 * **ucm_connector_name**: Specifies the UcmPipelineStore UCM connector.
 * **store_pipeline: "Cache|Posix"**: Specifies a pipeline chained from a Cache store and a Posix store.
 * **storage_backends**: The directory used to store KV blocks. It can be a local path or an NFS mount path. In theory, the cache capacity upper bound is determined by the available space of the storage directory. ⚠️ **Please replace "/mnt/test" with your actual storage directory.**
+* **posix_capacity_gb** sets the maximum filesystem capacity available to UCM in GiB. By default, garbage collection starts when estimated KV cache usage reaches 70% of that capacity. For remote storage, we recommend dedicating the filesystem to UCM KV cache and using its full usable capacity. Set `0` to disable capacity-based GC.
 
 ##### Optional Parameters
 
@@ -163,8 +164,6 @@ persist_token_threshold: 0
   - GQA models (Qwen3, GLM-4.7, etc.): default 32GB per card; if configured, it represents the DRAM memory occupied per card.
   - MLA models (DeepSeek V3/R1, GLM-5, etc.): 192 / (number of DPs per node).
   - DeepSeek V4: for a single A3 node with TP8DP2, 48 is recommended; for a single A2 node with TP8DP2, 96 is recommended.
-* **posix_capacity_gb** *(optional, default: 0)*
-  The maximum capacity of the Posix store in GB. When set to a value greater than 0, garbage collection (GC) is enabled and reclaims disk space when the threshold is reached. When set to 0 (default), no capacity limit or GC is applied.
 * **posix_io_engine** *(optional, default: "psync")*
   The I/O engine type for the Posix store. Supported values: "psync" (pread/pwrite), "aio" (libaio).
 * **enable_event_sync** *(optional, default: true)*

@@ -154,8 +154,8 @@ unknown store pipeline: <name>
 **处理方法**：
 
 1. 用 `df -h <storage_backends_path>` 检查空间。
-2. 将 `posix_capacity_gb` 设在本部署可用的容量预算内，为文件系统的其他用户预留空间。
-3. `posix_capacity_gb > 0` 时自动启用 GC，确认设置符合预期。
+2. 将 `posix_capacity_gb` 设为 UCM 可使用的最大文件系统容量，单位为 GiB。远端文件系统建议专供 UCM KV cache 使用，并按其可用总容量填写。
+3. 确认回收阈值。容量设为正数时，默认在 KV cache 估算用量达到配置容量的 70% 时开始回收。
 
 #### 错误码 -50010（Timeout）
 

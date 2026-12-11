@@ -28,7 +28,7 @@ ucm_connectors:
       storage_backends: "/mnt/ucm-cache"
       io_direct: false
       # cache_buffer_capacity_gb: 256
-      # posix_capacity_gb: 1024
+      posix_capacity_gb:  # Fill in the storage capacity in GiB
       use_gdr: false
 enable_event_sync: true
 use_layerwise: true
@@ -51,7 +51,7 @@ a Store task timeout, not an HTTP request timeout.
 
 ## Budget host memory
 
-The capacity fields remain commented out, so runtime defaults apply. The commented 256 is not the effective capacity for every model.
+Leaving `cache_buffer_capacity_gb` commented out uses the runtime default for the model.
 Cache Store requires enough space for at least
 `max(1024, 2 * cache_load_exclusive_buffer_number)` shards; the default exclusive
 buffer count is 1024. Initialization reports the minimum required GiB when the
@@ -70,6 +70,11 @@ multiply their budget by the number of workers on the host. Model weights,
 device KV cache, and other host allocations remain additional costs.
 
 ## Storage capacity and health
+
+Set `posix_capacity_gb` to the maximum filesystem capacity available to UCM, in
+GiB, before starting vLLM. By default, garbage collection starts when estimated
+KV cache usage reaches 70% of that capacity. For remote storage, we recommend
+dedicating the filesystem to UCM KV cache and using its full usable capacity.
 
 `posix_capacity_gb: 0` disables capacity-driven garbage collection. A positive
 value supplies a capacity budget; it does not reserve filesystem space. The
