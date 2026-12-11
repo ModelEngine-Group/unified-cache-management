@@ -27,6 +27,10 @@ ucm_connectors:
         - "eid:00112233445566778899aabbccddee00"
       # Do not set device_id here; each TP worker uses its current ACL logical device.
       asu_shared_provider: 0
+      # FAWA shared-client support is default-off; enable it for AICPU only
+      # after AICPU passes the shared-client acceptance tests.
+      # It is independent of asu_shared_provider.
+      asu_shared_client: false
       kv_ns_ids: [1]
       asu_sc: false
 

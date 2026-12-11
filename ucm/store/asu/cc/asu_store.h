@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -20,6 +21,10 @@ struct Config {
     std::string configPath;
     std::string clientId{"ucm-asu-store"};
     std::string uniqueId;
+    bool sharedClient{false};
+    void* sharedContext{nullptr};
+    std::shared_ptr<void> sharedMemoryOwner;
+    bool kvNsIdsInRange{true};
     std::vector<std::string> viewServiceAddrs;
     std::vector<ssize_t> asuIds;
     std::vector<std::string> asuIps;

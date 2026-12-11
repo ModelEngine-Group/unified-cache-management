@@ -83,6 +83,7 @@ struct TestState {
     bool returnPartialRegister{false};
     bool mismatchRegisterResultCount{false};
     bool failUnregister{false};
+    std::weak_ptr<TransProvider> failedUnregisterProvider;
     std::vector<NodeId> queryCalls;
     std::unordered_map<NodeId, std::size_t> queryKeyCounts;
     std::unordered_map<NodeId, std::vector<CacheKey>> queryKeys;
@@ -98,7 +99,8 @@ struct TestState {
 
 namespace {
 
-class ClientTestTransProvider final : public TransProvider {
+class ClientTestTransProvider final : public TransProvider,
+                                      public std::enable_shared_from_this<ClientTestTransProvider> {
 public:
     ClientTestTransProvider(NodeId nodeId, std::shared_ptr<TestState> state)
         : asuId_(nodeId), state_(std::move(state))
@@ -163,6 +165,7 @@ public:
         const auto status = state_->failUnregister
                                 ? Status::Error(StatusCode::IO_ERROR, "fake unregister failure")
                                 : Status::OK();
+        if (!status.ok()) { state_->failedUnregisterProvider = weak_from_this(); }
         return std::vector<Status>(memoryDescs.size(), status);
     }
 
@@ -1987,6 +1990,86 @@ TEST(KvClientImplTest, Task_SubmitReturnsResourceBusyWhenQueueIsFull)
     for (const auto submittedTaskId : taskIds) {
         TaskResult result;
         EXPECT_TRUE(client->Wait(submittedTaskId, 100, result).ok());
+    }
+}
+
+TEST(KvClientImplTest, SharedPartialRegistrationPreservesRollbackErrorWithEmptyResult)
+{
+    auto state = std::make_shared<TestState>();
+    state->returnPartialRegister = state->failUnregister = true;
+    auto client = CreateKvClient(MakeFactory(state), MakeProviderFactory(state));
+    auto config = MakeConfig({10});
+    config.attrs["key_resolver.binary_numeric_namespace"] = "true";
+    ASSERT_TRUE(client->Init(config).ok());
+    const std::vector<MemoryRegion> regions{
+        {MemoryType::HOST, 4096, 4096, -1, -1},
+        {MemoryType::HOST, 8192, 4096, -1, -1},
+    };
+    std::vector<RegisteredMemory> registered;
+    const auto registration = client->RegisterRegions(regions, registered);
+    EXPECT_EQ(registration.code, StatusCode::PARTIAL_FAILED);
+    EXPECT_NE(registration.message.find("failed to register"), std::string::npos);
+    EXPECT_TRUE(registered.empty());
+    ASSERT_FALSE(state->failedUnregisterProvider.expired());
+    const auto cleanup = client->Shutdown();
+    EXPECT_EQ(cleanup.code, StatusCode::IO_ERROR);
+    EXPECT_NE(cleanup.message.find("fake unregister failure"), std::string::npos);
+    EXPECT_EQ(state->unregisterCalls, (std::vector<NodeId>{10}));
+    EXPECT_TRUE(state->failedUnregisterProvider.expired());
+}
+
+TEST(KvClientImplTest, SharedNamespacesUseOneUnpartitionedQueue)
+{
+    for (const auto& namespaces : {std::pair{"0", "42"}, std::pair{"42", "0"}}) {
+        auto state = std::make_shared<TestState>();
+        state->blockStoreDispatch = true;
+        auto client = CreateKvClient(MakeFactory(state));
+        auto config = MakeConfig({10});
+        config.maxInflightTasks = 1;
+        config.attrs["key_resolver.binary_numeric_namespace"] = "true";
+        ASSERT_TRUE(client->Init(config).ok());
+
+        const IoOptions filling{namespaces.first, {}};
+        const IoOptions competing{namespaces.second, {}};
+        std::vector<TaskId> taskIds;
+        TaskId taskId = kInvalidTaskId;
+        const auto entry = KVBuffer{CacheKey::FromBytes({std::byte{5}}), {}};
+        ASSERT_TRUE(client->StoreAsync({entry}, taskId, filling).ok());
+        taskIds.emplace_back(taskId);
+
+        bool dispatchStarted = false;
+        {
+            std::unique_lock<std::mutex> lock{state->storeDispatchMu};
+            dispatchStarted = state->storeDispatchCv.wait_for(
+                lock, std::chrono::milliseconds(100), [&] { return state->storeDispatchStarted; });
+        }
+
+        std::vector<Status> queuedStatuses;
+        for (std::size_t index = 0; index < 2; ++index) {
+            taskId = kInvalidTaskId;
+            queuedStatuses.emplace_back(client->StoreAsync({entry}, taskId, filling));
+            if (queuedStatuses.back().ok()) { taskIds.emplace_back(taskId); }
+        }
+
+        taskId = 0;
+        const auto status = client->StoreAsync({entry}, taskId, competing);
+        EXPECT_EQ(status.code, StatusCode::RESOURCE_BUSY);
+        EXPECT_EQ(taskId, kInvalidTaskId);
+
+        {
+            std::lock_guard<std::mutex> lock{state->storeDispatchMu};
+            state->releaseStoreDispatch = true;
+        }
+        state->storeDispatchCv.notify_all();
+
+        ASSERT_TRUE(dispatchStarted);
+        ASSERT_EQ(queuedStatuses.size(), std::size_t{2});
+        EXPECT_TRUE(queuedStatuses[0].ok()) << queuedStatuses[0].message;
+        EXPECT_TRUE(queuedStatuses[1].ok()) << queuedStatuses[1].message;
+        for (const auto submittedTaskId : taskIds) {
+            TaskResult result;
+            EXPECT_TRUE(client->Wait(submittedTaskId, 100, result).ok());
+        }
     }
 }
 

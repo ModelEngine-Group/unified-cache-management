@@ -19,6 +19,11 @@ ucm_connectors:
       asu_trans_provider_backend: "aiv"
       # 0 creates one provider per transport; 1 shares one provider within this client process.
       asu_shared_provider: 0
+      # Separate option: share one KvClient between FA/WA in one Connector.
+      # Default off. Enable AIV/AICPU only after that backend passes the
+      # shared-client acceptance tests (T1-T4) and the performance comparison.
+      # Sharing also requires two distinct kv_ns_ids and no asu_config_path.
+      asu_shared_client: false
 
       # Non-FAWA models use one ASU namespace. For DeepSeek V4 / FAWA,
       # replace this with: kv_ns_ids: [100, 101]  # [FA, WA]

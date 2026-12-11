@@ -21,11 +21,14 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  * SOFTWARE.
  * */
+#include <array>
 #include <list>
+#include <mutex>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 #include <stdexcept>
 #include "config_parser.h"
+#include "detail/asu_shared_context.h"
 #include "detail/store_health_config.h"
 #include "health_breaker_store.h"
 #include "library_loader.h"
@@ -45,6 +48,71 @@ public:
 class StoreUnhealthyError : public std::runtime_error {
 public:
     using std::runtime_error::runtime_error;
+};
+
+class AsuSharedHandle : public std::enable_shared_from_this<AsuSharedHandle> {
+public:
+    ~AsuSharedHandle()
+    {
+        // Connector shutdown and construction rollback close explicitly. The last reference
+        // also closes a handle discarded directly through the native binding.
+        if (context_) {
+            std::array<char, 2048> error{};
+            if (!stopped_ && !close_(context_, error.data(), error.size())) {
+                UC_ERROR("FAWA resource cleanup unconfirmed: {}", error.data());
+                return;  // Keep context and plugin loaded on unconfirmed cleanup.
+            }
+            destroy_(context_);
+        }
+        if (library_) { dlclose(library_); }
+    }
+
+    Status Setup(const std::string& path, StoreV1& store, Detail::Dictionary& config)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (stopped_ || (library_ && (!context_ || path != path_))) {
+            throw std::runtime_error("shared ASU handle is stopped or bound to a different plugin");
+        }
+        if (!context_) {
+            path_ = path;
+            library_ = dlopen(path.c_str(), RTLD_LAZY | RTLD_LOCAL);
+            if (!library_) { throw std::runtime_error("cannot load shared ASU plugin: " + std::string(dlerror())); }
+            const auto create = reinterpret_cast<decltype(&UcmAsuSharedCreateContext)>(
+                dlsym(library_, "UcmAsuSharedCreateContext"));
+            close_ = reinterpret_cast<decltype(close_)>(dlsym(library_, "UcmAsuSharedCloseContext"));
+            destroy_ = reinterpret_cast<decltype(destroy_)>(dlsym(library_, "UcmAsuSharedDestroyContext"));
+            if (!create || !close_ || !destroy_ || !(context_ = create())) {
+                throw std::runtime_error("cannot create shared ASU plugin context");
+            }
+        }
+        config.Set("asu_shared_context", context_);
+        return store.Setup(config);
+    }
+
+    std::string Close()
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!stopped_) {
+            stopped_ = true;
+            if (context_) {
+                retainOnFailure_ = shared_from_this();
+                std::array<char, 2048> error{};
+                if (close_(context_, error.data(), error.size())) { retainOnFailure_.reset(); }
+                else { error_ = error[0] ? error.data() : "ASU Shutdown failed"; }
+            }
+        }
+        return error_;
+    }
+
+private:
+    std::mutex mutex_;
+    bool stopped_{false};
+    std::string path_, error_;
+    void* library_{nullptr};
+    void* context_{nullptr};
+    decltype(&UcmAsuSharedCloseContext) close_{nullptr};
+    decltype(&UcmAsuSharedDestroyContext) destroy_{nullptr};
+    std::shared_ptr<AsuSharedHandle> retainOnFailure_;
 };
 
 class PipelineStore {
@@ -77,6 +145,8 @@ class PipelineStore {
         const T* operator[](size_t r) const noexcept { return data + r * cols; }
     };
 
+    // Destroy Stores and their loaders before releasing the host's plugin reference.
+    std::shared_ptr<AsuSharedHandle> sharedAsu_;
     std::list<StoreLoader> loaders_;
     std::list<std::shared_ptr<StoreV1>> stores_;
     std::list<std::shared_ptr<HealthBreakerStore>> healthBreakerStores_;
@@ -166,7 +236,36 @@ public:
     }
     void Stack(const std::string& name, const std::string& path, const py::dict& dict)
     {
-        py::dict storeDict(dict);
+        // dict.copy() is needed: both caller-owned configs keep the original handle.
+        auto storeDict = dict.attr("copy")().cast<py::dict>();
+        std::shared_ptr<AsuSharedHandle> handle;
+        std::shared_ptr<void> owner;
+        if (storeDict.contains("asu_shared_client_handle")) {
+            if (name != "Asu" || entry_ ||
+                !storeDict.contains("asu_shared_client") ||
+                storeDict["asu_shared_client"].ptr() != Py_True) {
+                throw std::invalid_argument("shared ASU handle requires an empty ASU pipeline");
+            }
+            auto object = storeDict.attr("pop")("asu_shared_client_handle");
+            if (!py::isinstance<AsuSharedHandle>(object)) {
+                throw std::invalid_argument("expected a native AsuSharedClientHandle");
+            }
+            handle = object.cast<std::shared_ptr<AsuSharedHandle>>();
+            if (storeDict.contains("asu_shared_memory_owner")) {
+                auto allocation = storeDict.attr("pop")("asu_shared_memory_owner");
+                if (allocation.is_none()) { throw std::invalid_argument("ASU allocation owner is null"); }
+                owner = std::shared_ptr<void>(allocation.release().ptr(), [](void* ptr) {
+                    py::gil_scoped_acquire acquire;
+                    Py_DECREF(static_cast<PyObject*>(ptr));
+                });
+            }
+        } else if (storeDict.contains("asu_shared_memory_owner")) {
+            throw std::invalid_argument("shared ASU parameters require a native handle");
+        }
+        if (sharedAsu_) { throw std::invalid_argument("shared ASU must be the only pipeline Store"); }
+        if (storeDict.contains("asu_shared_context")) {
+            throw std::invalid_argument("shared ASU context is a private native parameter");
+        }
         py::dict healthDict;
         if (storeDict.contains("store_health")) {
             healthDict = py::cast<py::dict>(storeDict["store_health"]);
@@ -177,11 +276,18 @@ public:
         ThrowIfFailed(ConfigParser::Parse(config, storeDict));
         config.Set("store_health", healthConfig);
         config.Set<StoreV1*>("store_backend", StoreBack());
+        if (handle) { config.Set("asu_shared_memory_owner", std::move(owner)); }
         StoreLoader loader{path, "Make" + name + "Store"};
         ThrowIfFailed(loader.LoadLibrary());
         auto store = loader.CreateObject();
         if (!store) { throw std::runtime_error{"failed to create store(" + name + ")"}; }
-        ThrowIfFailed(store->Setup(config));
+        const auto status = [&] {
+            if (!handle) { return store->Setup(config); }
+            sharedAsu_ = handle;
+            py::gil_scoped_release release;
+            return handle->Setup(path, *store, config);
+        }();
+        ThrowIfFailed(status);
         loaders_.push_back(std::move(loader));
         stores_.push_back(std::move(store));
         entry_ = stores_.back().get();
@@ -309,4 +415,11 @@ PYBIND11_MODULE(ucmpipelinestore, m)
           py::arg("addrs").noconvert(), py::arg("prerequisite_handle") = 0);
     s.def("Check", &PipelineStore::Check);
     s.def("Wait", &PipelineStore::Wait);
+    py::class_<AsuSharedHandle, std::shared_ptr<AsuSharedHandle>>(m, "AsuSharedClientHandle")
+        .def("close", [](AsuSharedHandle& handle) {
+            py::gil_scoped_release release;
+            return handle.Close();
+        });
+    m.def("create_asu_shared_client_handle", [] { return std::make_shared<AsuSharedHandle>(); });
+
 }

@@ -121,6 +121,16 @@ Status KvClientImpl::Init(const KvClientConfig& config)
         return Status::Error(StatusCode::INVALID_ARGUMENT,
                              "at least one transport config is required");
     }
+    const auto numericNamespace = config.attrs.find("key_resolver.binary_numeric_namespace");
+    if (numericNamespace != config.attrs.end() && numericNamespace->second != "true" &&
+        numericNamespace->second != "false" && numericNamespace->second != "1" &&
+        numericNamespace->second != "0") {
+        return Status::Error(StatusCode::INVALID_ARGUMENT,
+                             "key_resolver.binary_numeric_namespace must be true or false");
+    }
+    numericBinaryNamespace_ =
+        numericNamespace != config.attrs.end() &&
+        (numericNamespace->second == "true" || numericNamespace->second == "1");
     const auto namespaceAttr = config.transportConfigs.front().attrs.find("kv_ns_id");
     const auto configuredNamespaceId = namespaceAttr == config.transportConfigs.front().attrs.end()
                                            ? 0U
@@ -244,6 +254,9 @@ Status KvClientImpl::Shutdown()
     for (auto iter = providerMemoryStates.rbegin(); iter != providerMemoryStates.rend(); ++iter) {
         unregisterState(*iter);
     }
+    if (!registrationCleanupStatus_.ok()) {
+        return WithContext(registrationCleanupStatus_, "shared ASU memory cleanup unconfirmed");
+    }
     return finalStatus;
 }
 
@@ -349,6 +362,7 @@ Status KvClientImpl::RegisterRegionsOnce(const std::vector<MemoryRegion>& region
     if (!status.ok()) {
         needRefresh |= IsRefreshNeeded(status);
         const auto cleanupStatus = UnregisterProviderRegions(memoryProvider_, mrHandles);
+        if (numericBinaryNamespace_) { return WithContext(status, "register shared ASU memory"); }
         return Status::Error(StatusCode::PARTIAL_FAILED,
                              cleanupStatus.ok()
                                  ? "one or more memory regions failed to register"
@@ -438,9 +452,10 @@ Status KvClientImpl::SubmitAsync(AsuOpType opType, const std::vector<KVBuffer>& 
     ctx->prerequisite = options.prerequisite;
     ctx->viewSnapshot = snapshot;
     ctx->entries.reserve(entries.size());
+    RequestKeyResolver resolver(*keyResolver_, options.kvns, numericBinaryNamespace_);
     for (const auto& entry : entries) {
         ResolvedKVBuffer resolvedKVBuffer;
-        auto status = keyResolver_->Resolve(entry.key, options.kvns, resolvedKVBuffer.key);
+        auto status = resolver.Resolve(entry.key, resolvedKVBuffer.key);
         if (!status.ok()) {
             taskId = kInvalidTaskId;
             return status;
@@ -513,9 +528,10 @@ Status KvClientImpl::SubmitAsync(AsuOpType opType, const std::vector<CacheKey>& 
     ctx->viewSnapshot = snapshot;
     ctx->prerequisite = options.prerequisite;
     ctx->keys.reserve(keys.size());
+    RequestKeyResolver resolver(*keyResolver_, options.kvns, numericBinaryNamespace_);
     for (const auto& key : keys) {
         ResolvedCacheKey resolvedKey;
-        auto status = keyResolver_->Resolve(key, options.kvns, resolvedKey);
+        auto status = resolver.Resolve(key, resolvedKey);
         if (!status.ok()) {
             taskId = kInvalidTaskId;
             return status;
@@ -839,6 +855,9 @@ Status KvClientImpl::UnregisterProviderRegions(const std::shared_ptr<TransProvid
                           : Status::Error(StatusCode::INTERNAL_ERROR,
                                           "unregister result count does not match handle count");
         }
+    }
+    if (numericBinaryNamespace_ && !failure.ok() && registrationCleanupStatus_.ok()) {
+        registrationCleanupStatus_ = failure;
     }
     return failure;
 }

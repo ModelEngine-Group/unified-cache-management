@@ -3,6 +3,9 @@
 import copy
 import math
 import os
+import importlib
+import threading
+from functools import wraps
 import time
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -922,6 +925,27 @@ def _ascend_block_size_is_logical() -> bool:
     return is_logical
 
 
+def _fawa_io_entry(method):
+    @wraps(method)
+    def run(self, *args, **kwargs):
+        if getattr(self, "_asu_shared_client_handle", None) is None:
+            return method(self, *args, **kwargs)
+        cv = self._asu_io_cv
+        with cv:
+            cv.wait_for(lambda: not self._asu_io_active or self._asu_io_stopped)
+            if self._asu_io_stopped:
+                raise RuntimeError("shared FAWA connector is stopping")
+            self._asu_io_active = True
+        try:
+            return method(self, *args, **kwargs)
+        finally:
+            with cv:
+                self._asu_io_active = False
+                cv.notify_all()
+
+    return run
+
+
 class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
     """UCM connector for mixed full-attention and window KV cache groups.
 
@@ -950,6 +974,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             )
         self._defer_scheduler_store = True
         super().__init__(vllm_config, role, kv_cache_config)
+        self._asu_shared_client_handle = None
         self.hash_block_size = self.DEFAULT_HASH_BLOCK_SIZE
         self.group_layouts: dict[int, KVCacheGroupLayout] = {}
         if self._kv_cache_config is None:
@@ -1027,8 +1052,8 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         )
 
         if role == KVConnectorRole.SCHEDULER:
-            self.fa_store = self._create_fa_store(None)
-            self.wa_store = self._create_wa_store(None)
+            self._create_stores(lambda: self._create_fa_store(None),
+                                lambda: self._create_wa_store(None))
 
         group_meta_summary = tuple(
             {
@@ -1689,11 +1714,79 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                 path for path in config["storage_backends"].split(":")
             ]
         config["unique_id"] = f"{self.unique_id}_fawa_{store_suffix}"
+        if config.get("asu_shared_client"):
+            config["asu_shared_client_handle"] = self._asu_shared_client_handle
         self._namespace_storage_backends(config, store_suffix)
         config["posix_gc_enable"] = self._gc_owner
         if config.get("posix_capacity_gb", None) is not None:
             config["posix_capacity_gb"] = int(config["posix_capacity_gb"]) // 2
         return name, module_path, config
+
+    def _configure_shared_asu_client(self, config: dict[str, object]) -> None:
+        if self.launch_config.get("enable_event_sync") is not False:
+            raise ValueError("asu_shared_client requires top-level enable_event_sync=false.")
+        if config["asu_shared_client"] is not True:
+            raise ValueError("asu_shared_client must be a boolean.")
+        if (
+            config.get("store_pipeline") != "ASU"
+            or config.get("asu_mode", "client") != "client"
+            or config.get("asu_config_path")
+        ):
+            raise ValueError(
+                "asu_shared_client requires the ASU client pipeline without asu_config_path."
+            )
+        ids = config.get("kv_ns_ids")
+        if (
+            not isinstance(ids, list)
+            or len(ids) != 2
+            or any(
+                type(value) is not int or not 0 <= value <= 0xFFFFFFFF for value in ids
+            )
+            or ids[0] == ids[1]
+        ):
+            raise ValueError(
+                "Shared kv_ns_ids must contain two different uint32 values."
+            )
+        self._asu_io_cv = threading.Condition()
+        self._asu_io_active = self._asu_io_stopped = self._asu_io_closed = False
+        self._asu_shared_client_handle = importlib.import_module(
+            "ucm.store.pipeline.ucmpipelinestore"
+        ).create_asu_shared_client_handle()
+
+    def _create_stores(self, create_fa, create_wa) -> None:
+        if len(self.connector_configs) != 1:
+            raise RuntimeError("FAWA requires exactly one connector config.")
+        spec = self.connector_configs[0]
+        config = spec["ucm_connector_config"]
+        if not config.get("asu_shared_client"):
+            self.fa_store = create_fa()
+            if self._role == KVConnectorRole.WORKER:
+                self.store = self.fa_store
+            self.wa_store = create_wa()
+            return
+        if (spec["ucm_connector_name"] != "UcmPipelineStore"
+                or spec.get("ucm_connector_module_path") is not None):
+            raise ValueError("asu_shared_client requires the built-in UcmPipelineStore.")
+        if self._asu_shared_client_handle is not None:
+            raise RuntimeError("shared FAWA stores cannot be constructed again")
+        self._configure_shared_asu_client(config)
+        try:
+            fa_store = create_fa()
+            wa_store = create_wa() if self.window_group_ids else None
+            if fa_store is None or (self.window_group_ids and wa_store is None):
+                raise RuntimeError("Incomplete shared FAWA stores")
+            self.store, self.fa_store, self.wa_store = fa_store, fa_store, wa_store
+        except BaseException:
+            try:
+                self._close_asu_shared_client()
+            except Exception as cleanup_error:
+                logger.error("FAWA construction rollback failed: %s", cleanup_error)
+            raise
+
+    def _close_asu_shared_client(self) -> None:
+        error = self._asu_shared_client_handle.close()
+        if error:
+            raise RuntimeError(f"FAWA resource cleanup unconfirmed: {error}")
 
     def _set_default_shm_buffer_capacity(self, config: dict[str, object]) -> None:
         configure_cache_capacity(
@@ -1724,11 +1817,12 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         config["storage_backends"] = namespaced_backends
 
     def _store_gpu_buffers(
-        self, group_ids: tuple[int, ...]
+        self, group_ids: tuple[int, ...], *, owners: list[object] | None = None
     ) -> tuple[list[int], list[int]]:
         """Register backing allocations, including padding and aliased page views."""
 
         regions: dict[int, int] = {}
+        storage_owners = {}
         for group_id in group_ids:
             layout = self.group_layouts.get(group_id)
             if layout is None:
@@ -1741,7 +1835,18 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                     storage = tensor.untyped_storage()
                     addr, size = int(storage.data_ptr()), int(storage.nbytes())
                     if addr and size:
-                        regions[addr] = max(regions.get(addr, 0), size)
+                        if owners is not None:
+                            storage_owners[addr, size] = storage
+                        else:
+                            regions[addr] = max(regions.get(addr, 0), size)
+        if owners is not None:
+            end = 0
+            for addr, size in sorted(storage_owners):
+                if addr < end:
+                    raise ValueError("overlapping FAWA KV cache storage regions")
+                regions[addr] = size
+                end = addr + size
+            owners.extend(storage_owners.values())
         return list(regions), list(regions.values())
 
     def _create_store(
@@ -1768,10 +1873,18 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             if tensor_size_list is None:
                 raise RuntimeError(f"Worker FAWA {label} store needs tensor sizes.")
             config["device_id"] = self.device_id
-            group_ids = self.fa_group_ids if label == "FA" else self.window_group_ids
-            buffer_addrs, buffer_sizes = self._store_gpu_buffers(group_ids)
-            config["gpu_kv_buffer_addrs"] = buffer_addrs
-            config["gpu_kv_buffer_sizes"] = buffer_sizes
+            shared = getattr(self, "_asu_shared_client_handle", None) is not None
+            if not shared:
+                group_ids = self.fa_group_ids if label == "FA" else self.window_group_ids
+                addrs, sizes = self._store_gpu_buffers(group_ids)
+                config.update(gpu_kv_buffer_addrs=addrs, gpu_kv_buffer_sizes=sizes)
+            elif label == "FA":
+                owners = []
+                addrs, sizes = self._store_gpu_buffers(
+                    (*self.fa_group_ids, *self.window_group_ids), owners=owners
+                )
+                config.update(gpu_kv_buffer_addrs=addrs, gpu_kv_buffer_sizes=sizes,
+                              asu_shared_memory_owner=(self.device, *owners))
             if self.is_v41_layout:
                 # CacheStore prefers a scalar tensor_size over tensor_size_list.
                 # Packed V4.1 pages need their per-segment sizes preserved.
@@ -1823,6 +1936,17 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                         f"back to estimated block_size {self.file_size[label]}."
                     )
             config["block_size"] = self.file_size[label]
+        if getattr(self, "_asu_shared_client_handle", None) is not None and label == "WA":
+            # WA only supplies the settings used by its own Store.
+            config = {
+                key: config[key] for key in (
+                    "store_pipeline", "unique_id", "asu_shared_client",
+                    "asu_shared_client_handle", "kv_ns_ids", "device_id",
+                    "tensor_layout", "tensor_size", "tensor_size_list", "shard_size",
+                    "block_size", "asu_wait_timeout_ms", "asu_query_timeout_ms",
+                    "enable_metrics", "store_health",
+                ) if key in config
+            }
         logger.info(
             f"create FAWA {label} {name} with config: "
             f"{self._summarize_store_config(config)}"
@@ -1834,6 +1958,8 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         """Return a log-friendly store config without dumping large size lists."""
 
         summary = dict(config)
+        summary.pop("asu_shared_memory_owner", None)
+        summary.pop("asu_shared_client_handle", None)
         # CacheStore initialization logs the runtime IO aggregation configuration.
         summary.pop("cache_io_aggregation", None)
         tensor_size_list = summary.pop("tensor_size_list", None)
@@ -1906,9 +2032,10 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             )
             self.group_layouts[group_id] = layout
 
-        self.store = self._create_fa_store(self.group_layouts, store_cores)
-        self.fa_store = self.store
-        self.wa_store = self._create_wa_store(self.group_layouts, store_cores)
+        self._create_stores(
+            lambda: self._create_fa_store(self.group_layouts, store_cores),
+            lambda: self._create_wa_store(self.group_layouts, store_cores),
+        )
 
         if worker_cores:
             try:
@@ -2011,6 +2138,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                     f"FAWA {label} hotness update failed. " f"{type(e).__name__}: {e}"
                 )
 
+    @_fawa_io_entry
     def get_num_new_matched_tokens(
         self,
         request: "Request",
@@ -2605,6 +2733,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             for request in metadata.request_meta.values()
         )
 
+    @_fawa_io_entry
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
         metadata = self._get_connector_metadata()
         if not isinstance(metadata, UCMFAWAConnectorMetadata):
@@ -2759,7 +2888,9 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                 if pending.failed:
                     self._failed_fawa_loads.add(request_id)
                     self._connector_worker_meta.mark_failed(request_id)
-                else:
+                if not pending.failed or (
+                    getattr(self, "_asu_shared_client_handle", None) is not None and pending.successful_bytes
+                ):
                     ucmmetrics.update_stats(
                         {"load_bytes_total": pending.successful_bytes}
                     )
@@ -2773,6 +2904,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         if tasks:
             ucmmetrics.update_stats({"load_bytes_total": load_bytes})
 
+    @_fawa_io_entry
     def wait_for_save(self) -> None:
         metadata = self._get_connector_metadata()
         if not isinstance(metadata, UCMFAWAConnectorMetadata):
@@ -3016,6 +3148,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         for request_ids in finished_chunk_req_ids:
             self.tp_dump_tasks.pop(request_ids, None)
 
+    @_fawa_io_entry
     def handle_preemptions(
         self, kv_connector_metadata: UCMFAWAConnectorMetadata | set[str]
     ) -> None:
@@ -3034,11 +3167,14 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             self._rank_consistency.finish_dump(preempted_req_ids)
             self._async_dump_req_ids.difference_update(preempted_req_ids)
 
+    @_fawa_io_entry
     def get_finished(
         self,
         finished_req_ids: set[str],
     ) -> tuple[set[str] | None, set[str] | None]:
-        # Worker side method
+        return self._get_finished(finished_req_ids)
+
+    def _get_finished(self, finished_req_ids: set[str]):
         # A request can be reported as finished by the scheduler while its
         # remote FA/WA loads are still in flight (notably on cancellation).
         # Do not let that release/recycle its HBM blocks until the load reaches
@@ -3062,8 +3198,9 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         finished_sending = finished_dumps - pending_async_loads - finished_recving
         return finished_sending or None, finished_recving or None
 
+    @_fawa_io_entry
     def get_transfer_results(self, finished_req_ids: set[str]):
-        sending, recving = self.get_finished(finished_req_ids)
+        sending, recving = self._get_finished(finished_req_ids)
         failed = self._failed_fawa_loads.intersection(recving or ())
         self._failed_fawa_loads.difference_update(failed)
         return KVConnectorTransferResults(
@@ -3073,9 +3210,28 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         )
 
     def shutdown(self) -> None:
-        if self._pending_fawa_loads:
+        if self._asu_shared_client_handle is None:
+            if self._pending_fawa_loads:
+                self._poll_pending_fawa_loads(wait_all=True)
+            self._release_bound_async_load_event()
+            return
+
+        cv = self._asu_io_cv
+        with cv:
+            if self._asu_io_stopped:
+                cv.wait_for(lambda: self._asu_io_closed)
+                return
+            self._asu_io_stopped = True
+            cv.notify_all()
+            cv.wait_for(lambda: not self._asu_io_active)
+        try:
             self._poll_pending_fawa_loads(wait_all=True)
-        self._release_bound_async_load_event()
+            self._drain_best_effort_dump_tasks()
+            self._close_asu_shared_client()
+        finally:
+            with cv:
+                self._asu_io_closed = True
+                cv.notify_all()
 
 
 class UCMFAWALiteConnector(UCMLiteConnector):
