@@ -9,7 +9,7 @@ from queue import Empty, Queue
 from unittest.mock import Mock
 
 import pytest
-import test_sglang_load_workers as workers
+import test_sglang_workers as workers
 from common.sglang_utils import linker_module
 
 
@@ -20,6 +20,7 @@ def linker(monkeypatch, caplog):
         linker_module, "PoolName", types.SimpleNamespace(KV="kv"), raising=False
     )
     obj = object.__new__(linker_module.UcmDirectLinker)
+    obj._metrics_enabled = False
     obj._lookup_owner = True
     obj._lookup_progress = OrderedDict()
     obj._pending_loads = {}
@@ -65,6 +66,7 @@ def test_async_lookup_submits_without_waiting_and_reset_drains(linker, monkeypat
     monkeypatch.setattr(linker_module, "Future", Future, raising=False)
     monkeypatch.setattr(linker_module, "Empty", Empty, raising=False)
     linker._closed = False
+    linker._metrics_logger = None
     linker._lookup_queue, linker._lookup_thread = Queue(), None
     linker._load_queue, linker._offload_queue = Queue(), Queue()
     linker._completed_loads, linker._offload_results = Queue(), Queue()

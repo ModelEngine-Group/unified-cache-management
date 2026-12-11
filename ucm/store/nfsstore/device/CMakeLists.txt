@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 if(UCM_RUNTIME_ASCEND_FAMILY)
     add_subdirectory(ascend)
 elseif(RUNTIME_ENVIRONMENT STREQUAL "musa")

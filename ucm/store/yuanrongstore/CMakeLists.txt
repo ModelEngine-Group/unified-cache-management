@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 set(YUANRONG_SDK_ROOT "" CACHE PATH "Path to the YuanRong DataSystem SDK")
 set(YUANRONG_INCLUDE_DIR "" CACHE PATH "Path to YuanRong DataSystem headers")
 set(YUANRONG_LIBRARY "" CACHE FILEPATH "Path to libdatasystem.so")

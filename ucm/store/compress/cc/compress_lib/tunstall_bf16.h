@@ -1,3 +1,5 @@
+// Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 #ifndef __TUNSTALL_BF16_H__
 #define __TUNSTALL_BF16_H__
 

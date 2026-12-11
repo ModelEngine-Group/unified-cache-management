@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 set(INSTALL_GTEST OFF CACHE INTERNAL "" FORCE)
 
 if(DOWNLOAD_DEPENDENCE)

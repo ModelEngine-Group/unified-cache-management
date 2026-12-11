@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 import copy
 import glob
 import math
@@ -44,6 +46,7 @@ from vllm.v1.request import RequestStatus
 
 import ucm.integration.vllm.request_hasher as request_hasher_module
 from ucm.integration.vllm.cache_config import (
+    cache_dp_index,
     cache_rank_count,
     configure_cache_capacity,
     configure_cache_numa,
@@ -159,8 +162,19 @@ def build_kv_hash_meta(vllm_config: "VllmConfig", rank_id: int) -> str:
         spec_method = getattr(speculative_config, "method", "") or ""
         spec_tokens = getattr(speculative_config, "num_speculative_tokens", 0)
         spec_info = f":{spec_method}:{spec_tokens}"
+        draft_kv_dtype = getattr(speculative_config, "kv_cache_dtype", None)
+        if draft_kv_dtype is not None:
+            spec_info += f":draft_kv_dtype={draft_kv_dtype}"
     sparse_sfa_c8, sparse_li_c8 = _get_sparse_c8_flags(vllm_config)
     sparse_c8_info = f":sfa_c8={int(sparse_sfa_c8)}:li_c8={int(sparse_li_c8)}"
+    cache_config = getattr(vllm_config, "cache_config", None)
+    kv_dtype = getattr(cache_config, "cache_dtype", None)
+    if kv_dtype in (None, "auto"):
+        kv_dtype = vllm_config.model_config.dtype
+    kv_dtype = str(kv_dtype).removeprefix("torch.")
+    skip_layers = getattr(cache_config, "kv_cache_dtype_skip_layers", None)
+    if skip_layers:
+        kv_dtype += f":kv_cache_dtype_skip_layers={sorted(set(skip_layers))}"
     model_name = vllm_config.model_config.model.rstrip("/").split("/")[-1]
     dcp_size = getattr(vllm_config.parallel_config, "decode_context_parallel_size", 1)
     dcp_info = f":dcp={dcp_size}"
@@ -184,7 +198,7 @@ def build_kv_hash_meta(vllm_config: "VllmConfig", rank_id: int) -> str:
         f"{model_name}:"
         f"{vllm_config.parallel_config.tensor_parallel_size}:"
         f"{vllm_config.model_config.dtype}:{rank_id}"
-        f"{spec_info}{sparse_c8_info}{dcp_info}{layout_info}{transfer_info}"
+        f"{kv_dtype}{spec_info}{sparse_c8_info}{dcp_info}{layout_info}{transfer_info}"
     )
 
 
@@ -1347,13 +1361,9 @@ class MiniMaxM3KVCacheLayout(KVCacheLayout):
     but the same logical copy size as a real sparse-layer Indexer. Direct mode
     flattens only real segments and therefore drops those ghost entries.
 
-    All released M3 implementations allocate each exposed tensor as tightly
-    packed pages. CUDA creates a contiguous raw buffer and changes only the
-    page-internal dimension order; Ascend may align the allocation's base
-    address, but then slices it to the exact byte count before applying a
-    contiguous view. Consequently one page's byte size is also the distance
-    to the next page. This layout intentionally does not implement the padded
-    page mechanisms used by unrelated hybrid-cache models.
+    Pages are dense internally, but their physical stride can exceed their
+    copy length, for example when Ascend interleaves Dense Attention K/V
+    pages or exposes a padded draft KV view.
     """
 
     @classmethod
@@ -1385,14 +1395,27 @@ class MiniMaxM3KVCacheLayout(KVCacheLayout):
         # HND/NHD order does not change this product, so no backend-specific
         # shape decoding is needed to obtain the bytes UCM should copy.
         copy_size = math.prod(int(value) for value in tensor.shape[1:]) * element_size
+        block_stride = int(tensor.stride(0)) * element_size
+        inner_dims = sorted(
+            (int(tensor.stride(dim)), int(size))
+            for dim, size in enumerate(tensor.shape[1:], start=1)
+            if size > 1
+        )
+        packed_stride = 1
+        for stride, size in inner_dims:
+            if stride != packed_stride:
+                raise ValueError(f"MiniMax M3 KV page is not dense: {layer_name}.")
+            packed_stride *= size
+        if copy_size <= 0 or block_stride < copy_size:
+            raise ValueError(f"MiniMax M3 KV block stride is invalid: {layer_name}.")
         # Use the physical block count here rather than kv_cache_config.num_blocks.
         # vLLM may expose an allocation with spare pages; UCM must keep the whole
         # addressable span valid even if the current cache configuration uses less.
         return KVCacheSegment(
             ptr=int(tensor.data_ptr()),
             copy_size=copy_size,
-            block_stride=copy_size,
-            buffer_size=num_blocks * copy_size,
+            block_stride=block_stride,
+            buffer_size=(num_blocks - 1) * block_stride + copy_size,
         )
 
     @staticmethod
@@ -1503,43 +1526,54 @@ class MiniMaxM3KVCacheLayout(KVCacheLayout):
             indexer = collected[layer_id]["indexer"]
             layers.append((attention, indexer[0] if indexer else None))
 
-        attention_sizes = [segment.copy_size for segment in layers[0][0]]
-        # UCM uses the first row's slot sizes as the layerwise schema. Requiring
-        # identical Attention slot counts and sizes prevents later layers from
-        # being interpreted using metadata belonging to a different shape.
-        for layer_id, (attention, _) in zip(layer_ids, layers):
-            sizes = [segment.copy_size for segment in attention]
-            if sizes != attention_sizes:
-                raise ValueError(
-                    "MiniMax M3 layers use incompatible Attention layouts: "
-                    f"expected={attention_sizes}, layer={layer_id}, actual={sizes}."
-                )
+        # Every shard uses the same column widths. Split a wider page at
+        # smaller page boundaries and leave absent segments as null columns.
+        attention_columns = []
+        for slot in range(len(layers[0][0])):
+            ends = sorted({attention[slot].copy_size for attention, _ in layers})
+            attention_columns.append(list(zip([0, *ends[:-1]], ends)))
 
         indexers = [indexer for _, indexer in layers if indexer is not None]
-        if not indexers:
-            # Direct mode can still describe a partial cache mapping containing
-            # only Attention entries. Layerwise M3 mode cannot manufacture its
-            # Indexer slot size without observing at least one sparse layer.
-            if self.use_layerwise:
+        indexer_size = None
+        if self.use_layerwise:
+            if not indexers:
                 raise ValueError(
                     "MiniMax M3 KV cache layout did not find an Indexer cache."
                 )
-            indexer_size = None
-        else:
             indexer_sizes = {indexer.copy_size for indexer in indexers}
             if len(indexer_sizes) != 1:
                 raise ValueError(
-                    f"MiniMax M3 Indexer block sizes differ: {sorted(indexer_sizes)}."
+                    f"MiniMax M3 Indexer block sizes differ: {sorted(indexer_sizes)}. "
+                    "Set use_layerwise: false to use Direct mode."
                 )
             indexer_size = indexers[0].copy_size
 
         rows = []
         for attention, indexer in layers:
             row = list(attention)
+            if self.use_layerwise:
+                row = []
+                for segment, columns in zip(attention, attention_columns):
+                    for start, end in columns:
+                        size = end - start
+                        row.append(
+                            KVCacheSegment(
+                                ptr=segment.ptr + start,
+                                copy_size=size,
+                                block_stride=segment.block_stride,
+                                buffer_size=segment.buffer_size
+                                - segment.copy_size
+                                + size,
+                            )
+                            if end <= segment.copy_size
+                            else self._ghost(size)
+                        )
             if indexer_size is not None:
                 # Sparse layers contribute their real Indexer; dense layers get
                 # a same-sized ghost so every row has the same slot positions.
                 row.append(indexer or self._ghost(indexer_size))
+            elif indexer is not None:
+                row.append(indexer)
             rows.append(row)
         if self.use_layerwise:
             # Preserve the two-dimensional [layer, slot] form consumed by
@@ -1580,7 +1614,7 @@ class MiniMaxM3KVCacheLayout(KVCacheLayout):
             "MiniMax M3 KV cache layout: device=%s, slot_sizes=%s, "
             "indexer_layers=%s/%s",
             getattr(current_platform, "device_type", None),
-            attention_sizes + ([indexer_size] if indexer_size is not None else []),
+            self.tensor_size_list,
             len(indexers),
             len(layers),
         )
@@ -1846,20 +1880,14 @@ class UCMDirectConnector(KVConnectorBase_V1):
             )
 
     def _set_default_shm_buffer_capacity(self, config: dict[str, Any]) -> None:
-        configure_cache_capacity(config, self._vllm_config.parallel_config)
+        configure_cache_capacity(config, self._vllm_config)
 
     def _get_world_size(self) -> int:
         return cache_rank_count(self._vllm_config.parallel_config)
 
     def _configure_numa_placement(self, config: dict[str, Any]) -> None:
         if self._role == KVConnectorRole.WORKER:
-            configure_cache_numa(
-                config,
-                self.device,
-                self.device_id,
-                self._vllm_config.parallel_config,
-                self.local_rank,
-            )
+            configure_cache_numa(config, self.device, self.device_id)
 
     def _get_mla_dump_slice(self, dump_block_start: int = 0) -> slice:
         """Select this TP rank's MLA records by absolute block position (#1551)."""
@@ -2004,7 +2032,10 @@ class UCMDirectConnector(KVConnectorBase_V1):
         Only the DP0 scheduler does, which is also the only side that needs a
         real block_size.
         """
-        return self._role != KVConnectorRole.WORKER and self._dp_rank == 0
+        return (
+            self._role == KVConnectorRole.SCHEDULER
+            and cache_dp_index(self._vllm_config.parallel_config) == 0
+        )
 
     def _publish_block_size(self, block_size: int, store_suffix: str = "") -> None:
         _worker_publish_block_size(block_size, self._dp_rank, store_suffix)
@@ -2099,12 +2130,29 @@ class UCMDirectConnector(KVConnectorBase_V1):
         layer_start: int,
         layer_count: int,
     ) -> None:
-        pp_size = self._vllm_config.parallel_config.pipeline_parallel_size
+        parallel = self._vllm_config.parallel_config
+        pp_size = parallel.pipeline_parallel_size
         local_ranks = self._get_world_size()
         # DCP reuses the TP/PCP worker grid; it adds no worker axis.
         stage_width = self.tp_size * getattr(
-            self._vllm_config.parallel_config, "prefill_context_parallel_size", 1
+            parallel, "prefill_context_parallel_size", 1
         )
+        stage_ranks = min(stage_width, local_ranks)
+        local_stages = max(1, math.ceil(local_ranks / stage_width))
+        if (
+            getattr(parallel, "distributed_executor_backend", None) == "mp"
+            and getattr(parallel, "nnodes_within_dp", 1) > 1
+        ):
+            # MultiprocExecutor assigns a contiguous rank interval to each host.
+            node_start = parallel.node_rank_within_dp * local_ranks
+            node_end = node_start + local_ranks
+            stage_start = pp_rank * stage_width
+            overlap = min(node_end, stage_start + stage_width) - max(
+                node_start, stage_start
+            )
+            if overlap > 0:
+                stage_ranks = overlap
+            local_stages = (node_end - 1) // stage_width - node_start // stage_width + 1
         if "storage_backends" not in config:
             raise ValueError(
                 "PP stages require a shared Posix backend: set storage_backends "
@@ -2117,10 +2165,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
         # Same signature in the Cache id, so a re-partition cannot reuse the
         # host buffers of the previous layer set.
         config["unique_id"] = f"{self.unique_id}_{stage_name}"
-        config["local_rank_size"] = min(stage_width, local_ranks)
-        # Cache2 is now the only Cache backend. Keep PCP in the stage width
-        # when splitting this node's budget between PP stage stores.
-        local_stages = max(1, math.ceil(local_ranks / stage_width))
+        config["local_rank_size"] = stage_ranks
         capacity = int(config["cache_buffer_capacity_gb"]) // local_stages
         if capacity < 1:
             raise ValueError(

@@ -343,7 +343,7 @@ class CacheBandwidthTest(unittest.TestCase):
             )
         )
 
-    def test_gqa_keys_are_private_and_numa_fallback_uses_worker_count(self):
+    def test_gqa_keys_are_private_and_numa_fallback_uses_worker_rank(self):
         args, workload = self.parse("cache-hit", "--model", "minimax-m2.7-tp8")
         self.assertTrue(
             set(bw.block_ids(args, "run", 0, 0)).isdisjoint(
@@ -353,7 +353,7 @@ class CacheBandwidthTest(unittest.TestCase):
         self.assertEqual(len(bw.owned_indexes(args, 1)), 512)
         config = bw.store_config(args, workload, "run", 7)
         self.assertEqual(config["cache_fallback_numa_rank"], 7)
-        self.assertEqual(config["cache_fallback_numa_rank_count"], 8)
+        self.assertNotIn("cache_fallback_numa_rank_count", config)
         self.assertFalse(config["share_buffer_enable"])
 
     def test_explicit_numa_list_and_non_power_of_two_rank_count(self):

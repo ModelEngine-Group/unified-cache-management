@@ -1,8 +1,10 @@
+// Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 #pragma GCC diagnostic push
-#include <torch/extension.h>
+#include <pybind11/functional.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
-#include <pybind11/functional.h>
+#include <torch/extension.h>
 #pragma GCC diagnostic pop
 #include "cal_kpre_and_topk.h"
 

@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 import copy
 import math
 import os
@@ -3282,7 +3284,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         config["local_rank_size"] = min(stage_width, local_ranks)
         configure_cache_capacity(
             config,
-            self._vllm_config.parallel_config,
+            self._vllm_config,
             stores_per_dp=math.ceil(local_ranks / stage_width),
         )
 

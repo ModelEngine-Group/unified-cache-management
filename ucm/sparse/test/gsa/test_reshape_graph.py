@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 # from torch_npu.testing.testcase import TestCase, run_tests
 import copy
 

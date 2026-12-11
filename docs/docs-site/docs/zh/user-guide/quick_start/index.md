@@ -30,6 +30,8 @@ hide:
 
 准备两张可用设备，与下方 `--tensor-parallel-size 2` 对应，宿主机需安装匹配的驱动。将 `Qwen/Qwen2.5-14B-Instruct` 模型文件放入宿主机的 `<path_to_your_models>` 目录，并准备可写的 `<path_to_your_storage>` 缓存目录。两种镜像都将它们挂载到 `/workspace/model`、`/workspace/storage`，工作目录统一为 `/workspace`。
 
+下方两种 Docker 启动方式都将每进程打开文件描述符的软、硬限制设为 `1048576`。进入容器后，在启动 vLLM 的 shell 中用 `ulimit -Sn` 和 `ulimit -Hn` 分别确认软、硬限制。多节点部署时，在每个节点创建容器时应用相同设置。如果宿主机上限低于此值，或负载需要更高上限，参见[文件描述符耗尽](../../reference/troubleshooting.md#open-file-limit)。
+
 ### 选择镜像方式
 
 === "vLLM 标准镜像"
@@ -45,6 +47,7 @@ hide:
     ```bash
     docker pull --platform {{ docker_platform }} "{{ standard_image }}"
     docker run --rm -it \
+        --ulimit nofile=1048576:1048576 \
         --platform {{ docker_platform }} \
         --entrypoint /bin/bash \
         --workdir /workspace \
@@ -93,6 +96,7 @@ hide:
     ```bash
     docker pull --platform {{ docker_platform }} "{{ image }}"
     docker run --rm -it \
+        --ulimit nofile=1048576:1048576 \
         --platform {{ docker_platform }} \
         --entrypoint /bin/bash \
         --workdir /workspace \

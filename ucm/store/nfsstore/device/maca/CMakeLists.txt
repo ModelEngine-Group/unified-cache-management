@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 set(CUDA_ROOT "/opt/maca/tools/cu-bridge" CACHE PATH "Path to WCUDA root directory")
 set(CMAKE_CUDA_COMPILER ${CUDA_ROOT}/bin/cucc)
 list(APPEND CMAKE_MODULE_PATH "${CUDA_ROOT}/cmake_module/maca")

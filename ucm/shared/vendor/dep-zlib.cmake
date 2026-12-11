@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 set(SKIP_INSTALL_ALL ON CACHE INTERNAL "" FORCE)
 set(ZLIB_BUILD_TESTS OFF CACHE INTERNAL "" FORCE)
 set(ZLIB_BUILD_EXAMPLES OFF CACHE INTERNAL "" FORCE)

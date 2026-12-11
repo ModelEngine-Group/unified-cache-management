@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 find_library(
         TORCH_PYTHON_LIB_PATH
         torch_python
