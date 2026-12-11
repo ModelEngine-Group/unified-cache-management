@@ -404,6 +404,19 @@ TEST_F(UCCache2DumpQueueTest, DumpSkipsNonOwnerShards)
     EXPECT_EQ(buffer_.LiveHandles(), 0);
 }
 
+TEST_F(UCCache2DumpQueueTest, ConfirmedDumpFailsWhenOverwriteIsSkipped)
+{
+    const auto block = TypesHelper::MakeBlockIdRandomly();
+    buffer_.SetExisting({block});
+    EXPECT_CALL(backend_, Dump).Times(0);
+    auto desc = MakeDesc(block);
+    desc.front().confirmWrite = true;
+    auto [task, waiter] = SubmitOne(std::move(desc));
+    ASSERT_TRUE(waiter->WaitFor(kWaitMs));
+    EXPECT_TRUE(failureSet_.Contains(task->id));
+    EXPECT_EQ(buffer_.MarkedReady(), 0);
+}
+
 TEST_F(UCCache2DumpQueueTest, DumpSkipsD2hForReadySlots)
 {
     const auto block = TypesHelper::MakeBlockIdRandomly();

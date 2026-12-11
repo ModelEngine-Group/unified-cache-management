@@ -197,6 +197,7 @@ class UcmKVStoreBaseV1(ABC):
         shard_index: List[int],
         src_addr: List[List[int]] | np.ndarray,
         prerequisite_handle: int = 0,
+        commit: List[bool] | None = None,
     ) -> Task:
         """Low-level dump: copy KV data from device pointers.
 
@@ -206,6 +207,10 @@ class UcmKVStoreBaseV1(ABC):
             src_addr: Double-list of ``int`` pointers to device buffers.
             prerequisite_handle: Optional event handle for Python-C++ stream sync.
                 When non-zero, cache stream waits for this event before D2H.
+            commit: Per-block archive decision, aligned with ``block_ids``.
+                ``False`` drops that block's temporary file when its shards
+                complete. ``None`` archives every block. Only a Posix pipeline
+                entry honors this.
 
         Returns:
             A ``Task`` handle for the asynchronous copy.

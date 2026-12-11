@@ -914,3 +914,197 @@ TEST_F(UCPosixStoreTest, AioTimedOutMultiShardDumpDoesNotCommitAfterLateOpen)
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
 }
+
+bool DumpOneShard(UC::PosixStore::PosixStore& store, const UC::Detail::BlockId& block, size_t index,
+                  void* buffer, bool commit, uint64_t generation = 0, bool confirm = false)
+{
+    UC::Detail::TaskDesc desc;
+    desc.brief = "CommitFlag";
+    desc.push_back(UC::Detail::Shard{block, index, {buffer}, commit, generation, confirm});
+    auto task = store.Dump(std::move(desc));
+    if (!task.HasValue() || store.Wait(task.Value()).Failure()) {
+        ADD_FAILURE() << "shard dump failed";
+        return false;
+    }
+    return true;
+}
+
+bool BlockVisible(UC::PosixStore::PosixStore& store, const UC::Detail::BlockId& block)
+{
+    auto found = store.Lookup(&block, 1);
+    return found.HasValue() && found.Value().front() != 0;
+}
+
+void ExpectBecomesVisible(UC::PosixStore::PosixStore& store, const UC::Detail::BlockId& block)
+{
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (BlockVisible(store, block)) { return; }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    ASSERT_TRUE(BlockVisible(store, block));
+}
+
+void ExpectStays(UC::PosixStore::PosixStore& store, const UC::Detail::BlockId& block, bool visible)
+{
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+    while (std::chrono::steady_clock::now() < deadline) {
+        ASSERT_EQ(BlockVisible(store, block), visible);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+}
+
+TEST_F(UCPosixStoreTest, RefusedCommitKeepsTheArchivedGeneration)
+{
+    using namespace UC::PosixStore;
+    for (const std::string engine : {"psync", "aio"}) {
+        SCOPED_TRACE(engine);
+        const auto path = (std::filesystem::path{Path()} / engine).string();
+        std::filesystem::create_directories(path);
+        auto config = MakeAioConfig(path, 2000);
+        config.Set("posix_io_engine", engine);
+        config.Set("io_direct", engine == "aio");
+        PosixStore store;
+        ASSERT_EQ(store.Setup(config), UC::Status::OK());
+
+        auto block = UC::Test::Detail::TypesHelper::MakeBlockIdRandomly();
+        auto first = MakeAlignedBuffer(11);
+        auto rewrite = MakeAlignedBuffer(22);
+        auto loaded = MakeAlignedBuffer(0);
+        ASSERT_NE(first.get(), nullptr);
+        ASSERT_NE(rewrite.get(), nullptr);
+        ASSERT_NE(loaded.get(), nullptr);
+
+        ASSERT_TRUE(DumpOneShard(store, block, 0, first.get(), true));
+        ExpectBecomesVisible(store, block);
+        ASSERT_TRUE(DumpOneShard(store, block, 0, rewrite.get(), false));
+        ExpectStays(store, block, true);
+
+        UC::Detail::TaskDesc desc;
+        desc.brief = "LoadKeptGeneration";
+        desc.push_back(UC::Detail::Shard{block, 0, {loaded.get()}});
+        auto task = store.Load(std::move(desc));
+        ASSERT_TRUE(task.HasValue());
+        ASSERT_EQ(store.Wait(task.Value()), UC::Status::OK());
+        EXPECT_EQ(*reinterpret_cast<size_t*>(loaded.get()), size_t{11});
+    }
+}
+
+TEST_F(UCPosixStoreTest, RefusedCommitDropsOnlyTheMarkedBlock)
+{
+    using namespace UC::PosixStore;
+    for (const std::string engine : {"psync", "aio"}) {
+        SCOPED_TRACE(engine);
+        const auto path = (std::filesystem::path{Path()} / ("mix-" + engine)).string();
+        std::filesystem::create_directories(path);
+        auto config = MakeAioConfig(path, 2000);
+        config.Set("posix_io_engine", engine);
+        config.Set("io_direct", engine == "aio");
+        PosixStore store;
+        ASSERT_EQ(store.Setup(config), UC::Status::OK());
+
+        auto keep = UC::Test::Detail::TypesHelper::MakeBlockIdRandomly();
+        auto drop = UC::Test::Detail::TypesHelper::MakeBlockIdRandomly();
+        auto keepBuf = MakeAlignedBuffer(31);
+        auto dropBuf = MakeAlignedBuffer(32);
+        ASSERT_NE(keepBuf.get(), nullptr);
+        ASSERT_NE(dropBuf.get(), nullptr);
+
+        UC::Detail::TaskDesc desc;
+        desc.brief = "MixedCommit";
+        desc.push_back(UC::Detail::Shard{keep, 0, {keepBuf.get()}, true});
+        desc.push_back(UC::Detail::Shard{drop, 0, {dropBuf.get()}, false});
+        auto task = store.Dump(std::move(desc));
+        ASSERT_TRUE(task.HasValue());
+        ASSERT_EQ(store.Wait(task.Value()), UC::Status::OK());
+        ExpectBecomesVisible(store, keep);
+        ExpectStays(store, drop, false);
+    }
+}
+
+TEST_F(UCPosixStoreTest, EarlierRefusalDropsTheGenerationWhenAnotherShardCompletes)
+{
+    using namespace UC::PosixStore;
+    for (const std::string engine : {"psync", "aio"}) {
+        SCOPED_TRACE(engine);
+        const auto path = (std::filesystem::path{Path()} / ("mask-" + engine)).string();
+        std::filesystem::create_directories(path);
+        auto config = MakeAioConfig(path, 2000, 1, 3);
+        config.Set("posix_io_engine", engine);
+        config.Set("io_direct", engine == "aio");
+        PosixStore store;
+        ASSERT_EQ(store.Setup(config), UC::Status::OK());
+
+        auto block = UC::Test::Detail::TypesHelper::MakeBlockIdRandomly();
+        auto shard0 = MakeAlignedBuffer(41);
+        auto shard1 = MakeAlignedBuffer(42);
+        auto shard2 = MakeAlignedBuffer(43);
+        ASSERT_NE(shard0.get(), nullptr);
+        ASSERT_NE(shard1.get(), nullptr);
+        ASSERT_NE(shard2.get(), nullptr);
+        void* buffers[] = {shard0.get(), shard1.get(), shard2.get()};
+        const bool commit[] = {true, true, false};
+        for (size_t index : {size_t{2}, size_t{0}, size_t{1}}) {
+            ASSERT_TRUE(DumpOneShard(store, block, index, buffers[index], commit[index]));
+            ExpectStays(store, block, false);
+        }
+
+        auto rewritten0 = MakeAlignedBuffer(51);
+        auto rewritten1 = MakeAlignedBuffer(52);
+        auto rewritten2 = MakeAlignedBuffer(53);
+        ASSERT_NE(rewritten0.get(), nullptr);
+        ASSERT_NE(rewritten1.get(), nullptr);
+        ASSERT_NE(rewritten2.get(), nullptr);
+        void* rewritten[] = {rewritten0.get(), rewritten1.get(), rewritten2.get()};
+        for (size_t index = 0; index < 3; ++index) {
+            ASSERT_TRUE(DumpOneShard(store, block, index, rewritten[index], true));
+        }
+        ExpectBecomesVisible(store, block);
+
+        auto loaded = MakeAlignedBuffer(0);
+        ASSERT_NE(loaded.get(), nullptr);
+        UC::Detail::TaskDesc desc;
+        desc.brief = "LoadPublishedShard";
+        desc.push_back(UC::Detail::Shard{block, 0, {loaded.get()}});
+        auto task = store.Load(std::move(desc));
+        ASSERT_TRUE(task.HasValue());
+        ASSERT_EQ(store.Wait(task.Value()), UC::Status::OK());
+        EXPECT_EQ(*reinterpret_cast<size_t*>(loaded.get()), size_t{51});
+    }
+}
+
+TEST_F(UCPosixStoreTest, DiscardOfStagedRoundDoesNotTouchAnotherRound)
+{
+    using namespace UC::PosixStore;
+    for (const std::string engine : {"psync", "aio"}) {
+        SCOPED_TRACE(engine);
+        const auto path = (std::filesystem::path{Path()} / ("staged-" + engine)).string();
+        std::filesystem::create_directories(path);
+        auto config = MakeAioConfig(path, 2000, 1, 2);
+        config.Set("posix_io_engine", engine);
+        config.Set("io_direct", engine == "aio");
+        PosixStore store;
+        ASSERT_EQ(store.Setup(config), UC::Status::OK());
+        const auto block = UC::Test::Detail::TypesHelper::MakeBlockIdRandomly();
+        auto bad = MakeAlignedBuffer(10);
+        auto good = MakeAlignedBuffer(20);
+        auto output = MakeAlignedBuffer(0);
+        ASSERT_TRUE(bad && good && output);
+        ASSERT_TRUE(DumpOneShard(store, block, 0, bad.get(), true, 1, true));
+        ASSERT_TRUE(DumpOneShard(store, block, 0, good.get(), true, 2, true));
+        EXPECT_FALSE(BlockVisible(store, block));
+        UC::Detail::TaskDesc discard;
+        discard.push_back({block, 1, {}, false, 1});
+        auto discardTask = store.Dump(std::move(discard));
+        ASSERT_TRUE(discardTask.HasValue());
+        ASSERT_EQ(store.Wait(discardTask.Value()), UC::Status::OK());
+        ASSERT_TRUE(DumpOneShard(store, block, 1, good.get(), true, 2, true));
+        ASSERT_TRUE(BlockVisible(store, block));
+        UC::Detail::TaskDesc load;
+        load.push_back({block, 0, {output.get()}});
+        auto task = store.Load(std::move(load));
+        ASSERT_TRUE(task.HasValue());
+        ASSERT_EQ(store.Wait(task.Value()), UC::Status::OK());
+        EXPECT_EQ(*reinterpret_cast<size_t*>(output.get()), size_t{20});
+    }
+}

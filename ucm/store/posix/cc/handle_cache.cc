@@ -34,6 +34,13 @@ namespace UC::PosixStore {
 
 namespace {
 constexpr auto kNewFilePerm = (S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH);
+
+bool SameFile(int fd, const struct stat& expected)
+{
+    struct stat actual {};
+    return ::fstat(fd, &actual) == 0 && actual.st_dev == expected.st_dev &&
+           actual.st_ino == expected.st_ino;
+}
 }  // namespace
 
 Status LoadHandleCache::Setup(size_t capacity, bool ioDirect)
@@ -67,8 +74,14 @@ LoadHandleCache::BorrowedFd LoadHandleCache::GetOrOpen(const Detail::BlockId& id
     const Key key{id, backendIndex};
     auto hit = OptimisticGet(key);
     if (hit.Valid()) {
-        RecordHit();
-        return hit;
+        struct stat archived {};
+        if (::stat(path.c_str(), &archived) == 0 && SameFile(hit.Fd(), archived)) {
+            RecordHit();
+            return hit;
+        }
+        std::unique_lock<std::shared_mutex> lock(indexMutex_);
+        const auto entry = index_.find(key);
+        if (entry != index_.end() && entry->second == hit.Slot()) { index_.erase(entry); }
     }
     RecordMiss();
     int32_t fd = -1;
@@ -207,7 +220,8 @@ LoadHandleCache::BorrowedFd LoadHandleCache::TryInsert(const Key& key, int32_t f
                 ReleaseWriter(cur);
                 lock.unlock();
                 auto hit = OptimisticGet(key);
-                if (hit.Valid()) {
+                struct stat opened {};
+                if (hit.Valid() && ::fstat(fd, &opened) == 0 && SameFile(hit.Fd(), opened)) {
                     CloseFd(fd);
                     return hit;
                 }

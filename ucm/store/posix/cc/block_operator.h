@@ -63,12 +63,16 @@ public:
         size_t backendIndex{0};
         // Called when a worker takes the task; returning false skips the open.
         std::function<bool()> onStart;
+        uint64_t generation{0};
     };
     struct CommitTask {
         Detail::BlockId id;
         bool success;
         size_t backendIndex{0};
         uint64_t ino{0};
+        uint64_t generation{0};
+        std::function<void(Status)> complete;
+        std::shared_ptr<SpaceLayout::DumpOrder> order;
     };
 
     ~BlockOperator() { Stop(); }
@@ -131,8 +135,14 @@ public:
     }
     void Submit(CommitTask&& task)
     {
-        std::shared_lock<std::shared_mutex> lock{srvMutex_};
-        if (commitSrv_) { commitSrv_->Push(std::move(task)); }
+        {
+            std::shared_lock<std::shared_mutex> lock{srvMutex_};
+            if (commitSrv_) {
+                commitSrv_->Push(std::move(task));
+                return;
+            }
+        }
+        if (task.complete) { task.complete(Status::Error()); }
     }
     void CancelQueued(uint64_t tag)
     {
@@ -167,7 +177,8 @@ private:
     {
         constexpr const auto mode = S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH;
         const auto& backend = (*backends_)[task.backendIndex];
-        const auto path = task.activated ? layout_->ActivatedFilePath(backend, task.id)
+        const auto path = task.activated ? layout_->ActivatedFilePath(backend, task.id,
+                                                                      task.generation)
                                          : layout_->ArchivedFilePath(backend, task.id);
         const auto shouldStart = !task.onStart || task.onStart();
         if (shouldStart) {
@@ -201,10 +212,13 @@ private:
     void Commit(const CommitTask& task)
     {
         const auto& backend = (*backends_)[task.backendIndex];
-        if (!task.success ||
-            (task.ino != 0 && InoOf(layout_->ActivatedFilePath(backend, task.id)) == task.ino)) {
-            layout_->CommitFile(backend, task.id, task.success);
+        const auto path = layout_->ActivatedFilePath(backend, task.id, task.generation);
+        auto status = Status::Retry();
+        if ((!task.success && task.ino == 0) || (task.ino && InoOf(path) == task.ino)) {
+            status = layout_->CommitFile(backend, task.id, task.success, task.generation,
+                                         task.order.get());
         }
+        if (task.complete) { task.complete(status); }
     }
 
     const SpaceLayout* layout_{nullptr};

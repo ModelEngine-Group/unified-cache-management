@@ -154,17 +154,31 @@ void TransQueue::DumpWorker(IoUnit& ios)
         OnIoUnitQueueTimeout(ios);
         return;
     }
-    auto s = H2S(ios);
     const auto& backend = (*backends_)[ios.task->backendIndex];
+    if (ios.shard.DiscardMarker()) {
+        tracker_.Forget(ios.shard.owner, ios.shard.generation);
+        layout_->CommitFile(backend, ios.shard.owner, false, ios.shard.generation);
+        ios.waiter->Done();
+        return;
+    }
+    auto s = H2S(ios);
+    if (s.Success() && failureSet_->Contains(ios.task->id)) { s = Status::Timeout(); }
     if (s.Success()) {
-        if (tracker_.MarkDone(ios.shard.owner, ios.shard.index, ios.ino)) {
-            const auto path = layout_->ActivatedFilePath(backend, ios.shard.owner);
+        const auto action =
+            tracker_.MarkDone(ios.shard.owner, ios.shard.index, ios.ino, ios.shard.commit,
+                              ios.task->dumpOrder, ios.shard.generation);
+        if (action != CommitAction::Wait) {
+            const auto path = layout_->ActivatedFilePath(backend, ios.shard.owner,
+                                                         ios.shard.generation);
             if (ios.ino != 0 && InoOf(path) == ios.ino) {
-                layout_->CommitFile(backend, ios.shard.owner, true);
+                s = layout_->CommitFile(backend, ios.shard.owner, action == CommitAction::Publish,
+                                        ios.shard.generation, ios.task->dumpOrder.get());
+            } else if (ios.shard.confirmWrite) {
+                s = Status::Retry();
             }
         }
-    } else if (ios.shard.index + 1 == nShardPerBlock_) {
-        layout_->CommitFile(backend, ios.shard.owner, false);
+    } else if (ios.shard.generation || ios.shard.index + 1 == nShardPerBlock_) {
+        layout_->CommitFile(backend, ios.shard.owner, false, ios.shard.generation);
     }
     if (s.Failure()) [[unlikely]] {
         ios.task->Fail(s);
@@ -177,7 +191,8 @@ Status TransQueue::H2S(IoUnit& ios)
 {
     const auto backendIndex = ios.task->backendIndex;
     const auto& backend = (*backends_)[backendIndex];
-    const auto& path = layout_->ActivatedFilePath(backend, ios.shard.owner);
+    const auto path = layout_->ActivatedFilePath(backend, ios.shard.owner,
+                                                 ios.shard.generation);
     PosixFile file{path};
     auto flags = PosixFile::OpenFlag::CREATE | PosixFile::OpenFlag::WRITE_ONLY;
     if (ioDirect_) { flags |= PosixFile::OpenFlag::DIRECT; }

@@ -37,7 +37,7 @@ try:
 except ImportError:
     KVConnectorTransferResults = None
 
-from vllm.distributed.parallel_state import get_pp_group, get_world_group
+from vllm.distributed.parallel_state import get_pp_group, get_tp_group, get_world_group
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.platforms import current_platform
 from vllm.v1.core.sched.output import SchedulerOutput
@@ -1624,6 +1624,8 @@ class MiniMaxM3KVCacheLayout(KVCacheLayout):
 class UCMConnectorMetadata(KVConnectorMetadata):
     request_meta: dict[str, RequestDispatchMeta] = field(default_factory=dict)
     preempted_req_ids: set[str] = field(default_factory=set)
+    dump_generation: int = field(default_factory=time.time_ns, kw_only=True)
+    guarded_dump_keys: set[bytes] = field(default_factory=set, kw_only=True)
 
 
 @dataclass
@@ -1656,6 +1658,26 @@ class UCMWorkerMetadata(KVConnectorWorkerMetadata):
     dump_succeeded_blocks: set[bytes] = field(default_factory=set)
     # Per-stage dump success while aggregating: a flat set cannot fold per stage.
     dump_succeeded_by_stage: dict[int, set[bytes]] = field(default_factory=dict)
+    # Lookup keys hidden after a failed load, and keys released by a later
+    # commit=true dump. These are rank0 / context hashes, not per-rank store keys.
+    refused_lookup_blocks: set[bytes] = field(default_factory=set)
+    committed_lookup_blocks: set[bytes] = field(default_factory=set)
+    planned_lookup_blocks: set[bytes] = field(default_factory=set)
+    dump_generation: int = 0
+    reports_guarded_dump: bool = False
+
+    def aggregate_guarded_dump(self, other: "UCMWorkerMetadata") -> None:
+        self.refused_lookup_blocks.update(other.refused_lookup_blocks)
+        if self.dump_generation != other.dump_generation:
+            self.committed_lookup_blocks.clear()
+            self.dump_generation = 0
+            return
+        incomplete = (self.planned_lookup_blocks - self.committed_lookup_blocks) | (
+            other.planned_lookup_blocks - other.committed_lookup_blocks
+        )
+        self.planned_lookup_blocks.update(other.planned_lookup_blocks)
+        self.committed_lookup_blocks.update(other.committed_lookup_blocks)
+        self.committed_lookup_blocks.difference_update(incomplete)
 
     def mark_failed(self, req_id: str) -> None:
         """Record a failed load request from this worker."""
@@ -1672,6 +1694,7 @@ class UCMWorkerMetadata(KVConnectorWorkerMetadata):
         self.load_failed_reqs.update(other.load_failed_reqs)
         self.missing_reqs.update(other.missing_reqs)
         self.missing_blocks.update(other.missing_blocks)
+        self.aggregate_guarded_dump(other)
         # Every PP stage reports the same keys (data is isolated by directory),
         # so each rule below spans all stages. Stages that dump disjoint keys
         # aggregate in their own subclass (HLAWorkerMetadata).
@@ -1930,6 +1953,64 @@ class UCMDirectConnector(KVConnectorBase_V1):
         if self.is_mla or self.tp_rank % self.tp_size == 0:
             return ucm_block_ids
         return [self.request_hasher(block_id) for block_id in ucm_block_ids]
+
+    def _note_dump_lookup_keys(
+        self,
+        block_ids_by_request: dict[str, set[bytes]],
+        failed_reqs: set[str],
+    ) -> None:
+        """Record this step's lookup keys for the scheduler filter.
+
+        Keys are the rank0 / context hashes in ``block_ids_by_request``, not
+        the per-rank store keys. A key owned by any failed request stays
+        refused for the rest of the step.
+        """
+        meta = self._connector_worker_meta
+        for request_id, keys in block_ids_by_request.items():
+            lookup_keys = set(keys)
+            if request_id in failed_reqs:
+                meta.refused_lookup_blocks.update(lookup_keys)
+                meta.committed_lookup_blocks.difference_update(lookup_keys)
+
+    def _guard_dispatch(self, metadata: UCMConnectorMetadata) -> UCMConnectorMetadata:
+        guarded = self._rank_consistency.guarded_lookup_keys()
+        for request in metadata.request_meta.values():
+            dump_keys = set(request.dump_block_ids[0])
+            metadata.guarded_dump_keys.update(
+                dump_keys if len(request.load_block_ids[0]) else dump_keys & guarded
+            )
+        self._rank_consistency.guard_lookup(
+            metadata.guarded_dump_keys, metadata.dump_generation
+        )
+        return metadata
+
+    def _merge_dump_load_failures(
+        self, metadata: UCMConnectorMetadata, failed: set[str]
+    ) -> set[str]:
+        requests = sorted(
+            request_id for request_id, plan in metadata.request_meta.items()
+            if len(plan.load_block_ids[0]) and len(plan.dump_block_ids[0])
+        )
+        return self._merge_load_failure_flags(requests, failed)
+
+    def _merge_load_failure_flags(self, requests: list[str], failed: set[str]) -> set[str]:
+        pcp_size = getattr(self, "pcp_world_size", 1)
+        if not requests or (self.tp_size == 1 and pcp_size == 1):
+            return failed
+        flags = torch.tensor(
+            [req in failed for req in requests], dtype=torch.int32, device="cpu"
+        )
+        if self.tp_size > 1:
+            torch.distributed.all_reduce(
+                flags, op=torch.distributed.ReduceOp.MAX, group=get_tp_group().cpu_group
+            )
+        if pcp_size > 1:
+            from vllm.distributed import get_pcp_group
+
+            torch.distributed.all_reduce(
+                flags, op=torch.distributed.ReduceOp.MAX, group=get_pcp_group().cpu_group
+            )
+        return failed | {req for req, flag in zip(requests, flags.tolist()) if flag}
 
     def _create_store(
         self,
@@ -2731,9 +2812,10 @@ class UCMDirectConnector(KVConnectorBase_V1):
 
         self._track_async_dump_requests(requests_dispatch_meta)
 
-        return UCMConnectorMetadata(
-            requests_dispatch_meta,
-            scheduler_output.preempted_req_ids or set(),
+        return self._guard_dispatch(
+            UCMConnectorMetadata(
+                requests_dispatch_meta, scheduler_output.preempted_req_ids or set()
+            )
         )
 
     def _track_async_dump_requests(
@@ -2880,6 +2962,11 @@ class UCMDirectConnector(KVConnectorBase_V1):
     def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:
         self._release_bound_async_load_event()
         super().bind_connector_metadata(connector_metadata)
+        if hasattr(connector_metadata, "guarded_dump_keys"):
+            self._connector_worker_meta.dump_generation = connector_metadata.dump_generation
+            self._connector_worker_meta.reports_guarded_dump = bool(
+                connector_metadata.guarded_dump_keys
+            )
         if self._needs_async_load_event(connector_metadata) and self.enable_event_sync:
             # Record after KV block initialization, before MRV2 enqueues forward.
             # If recording fails, leave the synchronization fallback at submission.
@@ -2918,10 +3005,10 @@ class UCMDirectConnector(KVConnectorBase_V1):
     ) -> None:
         pass
 
-    def _wait_pending_dump_task(self, pending_dump_task: PendingDumpTask) -> None:
+    def _wait_pending_dump_task(self, pending_dump_task: PendingDumpTask) -> bool:
         wait_start_ms = time.perf_counter() * 1000
         try:
-            self._rank_consistency.wait_dump(pending_dump_task.task)
+            success = self._rank_consistency.wait_dump(pending_dump_task.task)
             wait_end_ms = time.perf_counter() * 1000
             stats = {}
             if pending_dump_task.wait_for_save_start_ms > 0:
@@ -2933,6 +3020,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
             )
             if stats:
                 ucmmetrics.update_stats(stats)
+            return success
         finally:
             self._release_dump_event_handle(pending_dump_task)
 
@@ -3021,6 +3109,10 @@ class UCMDirectConnector(KVConnectorBase_V1):
         total_ucm_block_ids, total_vllm_block_ids = [], []
         dump_request_ids: set[str] = set()
         block_ids_by_request: dict[str, set[bytes]] = {}
+        discard_store_ids: set[bytes] = set()
+        failed_reqs = self._merge_dump_load_failures(
+            metadata, self._connector_worker_meta.load_failed_reqs
+        )
         for request_id, request in metadata.request_meta.items():
             if len(request.dump_block_ids[0]) == 0:
                 continue
@@ -3033,10 +3125,23 @@ class UCMDirectConnector(KVConnectorBase_V1):
             block_ids_by_request[request_id] = set(ucm_block_ids)
             num_saved_block += len(ucm_block_ids)
             store_block_ids = self._rank_store_block_ids(ucm_block_ids)
+            if request_id in failed_reqs:
+                discard_store_ids.update(store_block_ids)
             total_ucm_block_ids.extend(store_block_ids)
             total_vllm_block_ids.extend(vllm_block_ids)
 
+        commit = None
+        if discard_store_ids:
+            commit = [
+                block_id not in discard_store_ids for block_id in total_ucm_block_ids
+            ]
+
         if is_save:
+            self._note_dump_lookup_keys(block_ids_by_request, failed_reqs)
+            guarded_keys = (
+                set().union(*block_ids_by_request.values()) & metadata.guarded_dump_keys
+            )
+            self._connector_worker_meta.planned_lookup_blocks.update(guarded_keys)
             event_handle = 0
             try:
                 total_ptrs = self.kv_cache_layout.extract_block_addrs(
@@ -3052,6 +3157,9 @@ class UCMDirectConnector(KVConnectorBase_V1):
                     shard_indexs,
                     total_ptrs,
                     event_handle,
+                    commit=commit,
+                    generation=metadata.dump_generation if guarded_keys else 0,
+                    confirm_write=bool(guarded_keys),
                 )
             except Exception as e:
                 logger.error(f"dump kv cache failed. {type(e).__name__}: {e}")
@@ -3061,14 +3169,22 @@ class UCMDirectConnector(KVConnectorBase_V1):
 
             save_bytes = num_saved_block * self.block_data_size
             ucmmetrics.update_stats({"save_bytes_total": save_bytes})
-            self._pending_dump_tasks.append(
-                PendingDumpTask(
-                    task=task,
-                    request_ids=set(dump_request_ids),
-                    event_handle=event_handle,
-                    wait_for_save_start_ms=wait_for_save_start_ms,
-                )
+            pending = PendingDumpTask(
+                task=task,
+                request_ids=set(dump_request_ids),
+                event_handle=event_handle,
+                wait_for_save_start_ms=wait_for_save_start_ms,
             )
+            if not guarded_keys:
+                self._pending_dump_tasks.append(pending)
+                return
+            try:
+                if self._wait_pending_dump_task(pending):
+                    self._connector_worker_meta.committed_lookup_blocks.update(
+                        guarded_keys - self._connector_worker_meta.refused_lookup_blocks
+                    )
+            except Exception as e:
+                logger.error_limit(f"guarded dump failed. {type(e).__name__}: {e}")
 
     @staticmethod
     def _non_negative_ms(value: float) -> float:
@@ -3095,13 +3211,16 @@ class UCMDirectConnector(KVConnectorBase_V1):
 
     def build_connector_worker_meta(self) -> UCMWorkerMetadata | None:
         """Return worker events accumulated since the last call."""
+        meta = self._connector_worker_meta
         if (
             not self._rank_consistency.enabled
-            and not self._connector_worker_meta.load_failed_reqs
+            and not meta.load_failed_reqs
+            and not meta.refused_lookup_blocks
+            and not meta.committed_lookup_blocks
+            and not meta.reports_guarded_dump
         ):
             return None
-        self._rank_consistency.update_worker_meta(self._connector_worker_meta)
-        meta = self._connector_worker_meta
+        self._rank_consistency.update_worker_meta(meta)
         self._connector_worker_meta = type(meta)(is_mla=meta.is_mla)
         meta.pp_rank = get_pp_group().rank_in_group
         return meta
@@ -3112,7 +3231,10 @@ class UCMDirectConnector(KVConnectorBase_V1):
             return
         if not isinstance(meta, UCMWorkerMetadata):
             return
+        # A refused dump must not clear a NotFound mark for the same hash.
+        meta.dump_succeeded_blocks.difference_update(meta.refused_lookup_blocks)
         self._rank_consistency.apply_worker_meta(meta)
+        self._rank_consistency.apply_lookup_filter(meta)
         for req_id in meta.load_failed_reqs:
             req_meta = self.requests_meta.get(req_id)
             if req_id in meta.missing_reqs and req_meta is not None:
@@ -3292,28 +3414,30 @@ class UCMLayerWiseConnector(UCMDirectConnector):
         layer_id: int,
         total_ucm_block_ids: list[bytes],
         total_vllm_block_ids: list[int],
-        dump_request_ids: set[str],
+        block_ids_by_request: dict[str, set[bytes]],
+        commit: list[bool] | None = None,
+        *,
+        confirm_write: bool = False,
     ) -> bool:
         """Submit a layerwise dump and attach it to the existing async lifecycle."""
-        if not dump_request_ids:
+        if not block_ids_by_request:
             return False
 
         metadata = self._get_connector_metadata()
-        block_ids_by_request = {
-            request_id: set(
-                self._get_rank_dump_blocks(metadata.request_meta[request_id])[0]
-            )
-            for request_id in dump_request_ids
-        }
         local_layer_id = layer_id - self.first_layer_id
-        if self.dump_total_ptrs is None:
-            self.dump_total_ptrs = self.kv_cache_layout.extract_block_addrs(
+        total_ptrs = self._guarded_dump_ptrs if confirm_write else self.dump_total_ptrs
+        if total_ptrs is None:
+            total_ptrs = self.kv_cache_layout.extract_block_addrs(
                 total_vllm_block_ids, layer_first=True
             )
+            if confirm_write:
+                self._guarded_dump_ptrs = total_ptrs
+            else:
+                self.dump_total_ptrs = total_ptrs
 
         event_handle = 0
         try:
-            layer_ptrs = np.ascontiguousarray(self.dump_total_ptrs[local_layer_id])
+            layer_ptrs = np.ascontiguousarray(total_ptrs[local_layer_id])
             shard_id = local_layer_id if self._is_pp else layer_id
             shard_indexs = [shard_id] * len(total_ucm_block_ids)
             event_handle = self._get_event_handle()
@@ -3324,11 +3448,17 @@ class UCMLayerWiseConnector(UCMDirectConnector):
                 shard_indexs,
                 layer_ptrs,
                 event_handle,
+                commit=commit,
+                generation=metadata.dump_generation if confirm_write else 0,
+                confirm_write=confirm_write,
             )
-            self._pending_dump_tasks.append(
+            pending_tasks = (
+                self._guarded_dump_tasks if confirm_write else self._pending_dump_tasks
+            )
+            pending_tasks.append(
                 PendingDumpTask(
                     task=task,
-                    request_ids=set(dump_request_ids),
+                    request_ids=set(block_ids_by_request),
                     event_handle=event_handle,
                 )
             )
@@ -3396,6 +3526,10 @@ class UCMLayerWiseConnector(UCMDirectConnector):
 
     def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:
         super().bind_connector_metadata(connector_metadata)
+        self._guarded_dump_tasks: list[PendingDumpTask] = []
+        self._guarded_dumped_layers: set[int] = set()
+        self._guarded_dump_ptrs = None
+        self._loaded_layers_by_request: dict[str, set[int]] = {}
         # vLLM may defer start_load_kv until after forward on steps without
         # synchronous loads. Reset batch state before any attention hooks run.
         self._dumped_layer_ids.clear()
@@ -3470,6 +3604,10 @@ class UCMLayerWiseConnector(UCMDirectConnector):
                 self._connector_worker_meta.mark_failed(request_id)
                 self._failure_req_ids.add(request_id)
             else:
+                if metadata.guarded_dump_keys:
+                    self._loaded_layers_by_request.setdefault(request_id, set()).add(
+                        current_layer_id
+                    )
                 self._layerwise_load_bytes += (
                     len(metadata.request_meta[request_id].load_block_ids[0])
                     * self.kv_cache_layout.shard_size
@@ -3514,15 +3652,20 @@ class UCMLayerWiseConnector(UCMDirectConnector):
         if not self._connector_metadata:
             return
         metadata = self._get_connector_metadata()
-
-        total_ucm_block_ids, total_vllm_block_ids = [], []
-        dump_request_ids: set[str] = set()
         layer_id = self.layer_name_to_id[layer_name]
-        if layer_id in self._dumped_layer_ids:
-            logger.debug(
-                f"Skip duplicate layerwise dump in the same batch: "
-                f"layer_name={layer_name}, layer_id={layer_id}"
-            )
+        self._save_layerwise_dump(layer_id)
+        if metadata.guarded_dump_keys and layer_id != self.layer_ids[-1]:
+            self._save_layerwise_dump(layer_id, guarded=True)
+
+    def _save_layerwise_dump(
+        self, layer_id: int, failed_reqs: set[str] | None = None, *, guarded: bool = False
+    ) -> None:
+        metadata = self._get_connector_metadata()
+        dumped_layers = self._guarded_dumped_layers if guarded else self._dumped_layer_ids
+        total_ucm_block_ids, total_vllm_block_ids = [], []
+        block_ids_by_request: dict[str, set[bytes]] = {}
+        discard_store_ids: set[bytes] = set()
+        if layer_id in dumped_layers:
             return
 
         for request_id, request in metadata.request_meta.items():
@@ -3530,29 +3673,55 @@ class UCMLayerWiseConnector(UCMDirectConnector):
                 continue
 
             ucm_block_ids, vllm_block_ids = self._get_rank_dump_blocks(request)
+            if metadata.guarded_dump_keys:
+                selected = [
+                    (key, physical_id)
+                    for key, physical_id in zip(ucm_block_ids, vllm_block_ids)
+                    if (key in metadata.guarded_dump_keys) == guarded
+                ]
+                ucm_block_ids = [key for key, _ in selected]
+                vllm_block_ids = [physical_id for _, physical_id in selected]
             if not ucm_block_ids:
                 continue
-            dump_request_ids.add(request_id)
-            store_block_ids = ucm_block_ids
-            if self.tp_rank % self.tp_size != 0 and not self.is_mla:
-                store_block_ids = [
-                    self.request_hasher(block_id) for block_id in ucm_block_ids
-                ]
+            block_ids_by_request[request_id] = set(ucm_block_ids)
+            store_block_ids = self._rank_store_block_ids(ucm_block_ids)
+            if failed_reqs is not None and request_id in failed_reqs:
+                discard_store_ids.update(store_block_ids)
             total_ucm_block_ids.extend(store_block_ids)
             total_vllm_block_ids.extend(vllm_block_ids)
 
-        if dump_request_ids:
+        commit = None
+        if discard_store_ids:
+            commit = [
+                block_id not in discard_store_ids for block_id in total_ucm_block_ids
+            ]
+
+        if block_ids_by_request:
+            if failed_reqs is not None:
+                self._note_dump_lookup_keys(block_ids_by_request, failed_reqs)
+                planned = (
+                    set().union(*block_ids_by_request.values())
+                    & metadata.guarded_dump_keys
+                )
+                self._connector_worker_meta.planned_lookup_blocks.update(planned)
             submitted = self._submit_layerwise_dump_task(
                 layer_id,
                 total_ucm_block_ids,
                 total_vllm_block_ids,
-                dump_request_ids,
+                block_ids_by_request,
+                commit=commit,
+                confirm_write=guarded,
             )
             if submitted:
-                self._dumped_layer_ids.add(layer_id)
+                dumped_layers.add(layer_id)
 
     def wait_for_save(self) -> None:
         wait_for_save_start_ms = time.perf_counter() * 1000
+        if (
+            self._connector_metadata
+            and self._get_connector_metadata().guarded_dump_keys
+        ):
+            self._finish_guarded_layerwise_dump()
         for pending_dump_task in self._pending_dump_tasks:
             if pending_dump_task.wait_for_save_start_ms <= 0:
                 pending_dump_task.wait_for_save_start_ms = wait_for_save_start_ms
@@ -3569,6 +3738,56 @@ class UCMLayerWiseConnector(UCMDirectConnector):
             )
 
         self.dump_total_ptrs = None
+        self._guarded_dump_ptrs = None
+
+    def _wait_guarded_dump_tasks(self) -> bool:
+        tasks, self._guarded_dump_tasks = self._guarded_dump_tasks, []
+        success = True
+        for pending in tasks:
+            try:
+                success = self._wait_pending_dump_task(pending) and success
+            except Exception as e:
+                success = False
+                logger.error_limit(f"guarded layer dump failed. {type(e).__name__}: {e}")
+        return success
+
+    def _finish_guarded_layerwise_dump(self) -> None:
+        metadata = self._get_connector_metadata()
+        # A skipped load hook cannot certify that the forward saw valid KV.
+        for tasks in self.load_tasks.values():
+            for request_id, task in tasks.items():
+                self._failure_req_ids.add(request_id)
+                self._connector_worker_meta.mark_failed(request_id)
+                try:
+                    self._rank_consistency.wait_load(task)
+                except Exception as e:
+                    logger.error_limit(
+                        f"unfinished layer load failed. {type(e).__name__}: {e}"
+                    )
+        self.load_tasks.clear()
+        expected_layers = set(self.layer_ids)
+        for request_id, plan in metadata.request_meta.items():
+            if (
+                len(plan.load_block_ids[0])
+                and len(plan.dump_block_ids[0])
+                and not expected_layers <= self._loaded_layers_by_request.get(request_id, set())
+            ):
+                self._failure_req_ids.add(request_id)
+                self._connector_worker_meta.mark_failed(request_id)
+                self._invalid_block_ids.update(plan.load_block_ids[1])
+        failed = self._merge_dump_load_failures(metadata, self._failure_req_ids)
+        stages_ok = self._wait_guarded_dump_tasks()
+        if any(layer_id not in self._guarded_dumped_layers for layer_id in self.layer_ids[:-1]):
+            stages_ok = False
+        if not stages_ok:
+            failed = failed | set(metadata.request_meta)
+        final_layer = self.layer_ids[-1]
+        self._save_layerwise_dump(final_layer, failed, guarded=True)
+        if self._wait_guarded_dump_tasks() and final_layer in self._guarded_dumped_layers:
+            meta = self._connector_worker_meta
+            meta.committed_lookup_blocks.update(
+                meta.planned_lookup_blocks - meta.refused_lookup_blocks
+            )
 
 
 @dataclass(frozen=True)
@@ -3832,7 +4051,9 @@ class UCMCPConnector(UCMLayerWiseConnector):
                 break
             hit = min(
                 hit,
-                store.lookup_on_prefix([hasher(key) for key in block_ids[: hit + 1]]),
+                self._rank_consistency.lookup_on_prefix(
+                    store, [hasher(key) for key in block_ids[: hit + 1]]
+                ),
             )
         return hit
 

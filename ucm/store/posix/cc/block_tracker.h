@@ -34,6 +34,7 @@
 #include <sys/stat.h>
 #include <unordered_map>
 #include <vector>
+#include "space_layout.h"
 #include "type/types.h"
 
 namespace UC::PosixStore {
@@ -51,6 +52,8 @@ inline uint64_t InoOf(int32_t fd)
     if (::fstat(fd, &st) != 0) { return 0; }
     return static_cast<uint64_t>(st.st_ino);
 }
+
+enum class CommitAction : uint8_t { Wait, Publish, Discard };
 
 class BlockCommitTracker {
 public:
@@ -72,17 +75,38 @@ public:
         }
     }
 
-    bool MarkDone(const Detail::BlockId& id, size_t index, uint64_t ino)
+    CommitAction MarkDone(const Detail::BlockId& id, size_t index, uint64_t ino, bool commit,
+                          const std::shared_ptr<SpaceLayout::DumpOrder>& order = {},
+                          uint64_t generation = 0)
     {
-        if (index >= nShardPerBlock_) [[unlikely]] { return false; }
+        if (index >= nShardPerBlock_) [[unlikely]] { return CommitAction::Wait; }
         auto& bucket = BucketOf(id);
         std::lock_guard<std::mutex> lock{bucket.mtx};
         auto it = bucket.map.find(Key{id, ino});
-        if (it == bucket.map.end()) { it = bucket.map.emplace(Key{id, ino}, Entry{nWords_}).first; }
+        if (it == bucket.map.end()) {
+            it = bucket.map.emplace(Key{id, ino}, Entry{nWords_, order, generation}).first;
+        }
+        // Any shard can be the one that fills the mask, so a refusal sticks
+        // until this generation completes.
+        if (!commit) { it->second.discard = true; }
         it->second.bits[index / 64] |= uint64_t{1} << (index % 64);
-        if (!Complete(it->second)) { return false; }
+        if (!Complete(it->second)) { return CommitAction::Wait; }
+        const auto action = it->second.discard ? CommitAction::Discard : CommitAction::Publish;
         bucket.map.erase(it);
-        return true;
+        return action;
+    }
+
+    void Forget(const Detail::BlockId& id, uint64_t generation)
+    {
+        auto& bucket = BucketOf(id);
+        std::lock_guard<std::mutex> lock{bucket.mtx};
+        for (auto it = bucket.map.begin(); it != bucket.map.end();) {
+            if (it->first.id == id && it->second.generation == generation) {
+                it = bucket.map.erase(it);
+            } else {
+                ++it;
+            }
+        }
     }
 
 private:
@@ -105,7 +129,14 @@ private:
     };
     struct Entry {
         std::vector<uint64_t> bits;
-        explicit Entry(size_t words) : bits(words, 0) {}
+        bool discard{false};
+        std::shared_ptr<SpaceLayout::DumpOrder> order;
+        uint64_t generation;
+        Entry(size_t words, const std::shared_ptr<SpaceLayout::DumpOrder>& dumpOrder,
+              uint64_t generation)
+            : bits(words, 0), order(dumpOrder), generation(generation)
+        {
+        }
     };
     struct alignas(64) Bucket {
         std::mutex mtx;

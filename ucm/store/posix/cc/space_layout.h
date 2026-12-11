@@ -25,6 +25,9 @@
 #define UNIFIEDCACHE_POSIX_STORE_CC_SPACE_LAYOUT_H
 
 #include <ctime>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
 #include "global_config.h"
 #include "status/status.h"
 #include "type/types.h"
@@ -40,18 +43,31 @@ struct FileInfo {
 };
 
 class SpaceLayout {
+public:
+    struct DumpOrder {
+        std::mutex mutex;
+        uint64_t published{0};
+    };
+
 private:
     std::vector<std::string> shards_;
     bool dataDirShard_;
     size_t dataDirShardBytes_;
+    uint64_t dumpInstance_{0};
+    mutable std::mutex dumpOrdersMutex_;
+    mutable size_t dumpOrderRequests_{0};
+    mutable std::unordered_map<Detail::BlockId, std::weak_ptr<DumpOrder>, Detail::BlockIdHasher>
+        dumpOrders_;
 
 public:
     Status Setup(const Config& config);
     Status InitBackend(const std::string& backend, bool create) const;
     std::string ArchivedFilePath(const std::string& backend, const Detail::BlockId& blockId) const;
-    std::string ActivatedFilePath(const std::string& backend, const Detail::BlockId& blockId) const;
+    std::string ActivatedFilePath(const std::string& backend, const Detail::BlockId& blockId,
+                                  uint64_t generation = 0) const;
     Status CommitFile(const std::string& backend, const Detail::BlockId& blockId,
-                      bool success) const;
+                      bool success, uint64_t generation = 0, DumpOrder* order = nullptr) const;
+    std::shared_ptr<DumpOrder> GetDumpOrder(const Detail::BlockId& blockId) const;
     Status RemoveFile(const std::string& backend, const Detail::BlockId& blockId) const;
     std::vector<std::string> SampleShards(double sampleRatio) const;
     size_t CountFilesInShard(const std::string& backend, const std::string& shard) const;
