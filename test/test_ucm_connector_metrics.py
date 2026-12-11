@@ -3410,6 +3410,192 @@ def test_fawa_records_only_successful_load_task_bytes():
     assert failed_requests == ["req-2"]
 
 
+def test_request_dump_jobs_release_shared_blocks_after_last_rank():
+    _reset_fakes()
+    from ucm.integration.vllm.ucm_connector import UCMDirectConnector
+
+    refs = [0] * 4
+
+    def touch(blocks):
+        for block in blocks:
+            refs[block] += 1
+
+    def free(blocks):
+        for block in blocks:
+            refs[block] -= 1
+
+    connector = object.__new__(UCMDirectConnector)
+    connector._vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(world_size=2)
+    )
+    connector._pinned_jobs = {}
+    connector._next_dump_job = 0
+    connector.bind_gpu_block_pool(
+        SimpleNamespace(
+            blocks=list(range(4)),
+            null_block=SimpleNamespace(block_id=0),
+            touch=touch,
+            free_blocks=free,
+        )
+    )
+    a = connector._pin_dump_blocks([1, 2, 1])
+    b = connector._pin_dump_blocks([1, 3])
+    connector.bind_gpu_block_pool(connector._dump_pool)
+    assert connector._next_dump_job == 2
+    assert set(connector._pinned_jobs) == {a, b}
+    assert refs == [0, 2, 1, 1]
+    assert connector.has_pending_push_work()
+    assert connector.has_pending_block_frees()
+    connector._release_completed_dump_blocks(
+        SimpleNamespace(completed_dump_jobs={a: 1, b: 2})
+    )
+    assert refs == [0, 1, 1, 0]
+    assert connector.has_pending_push_work()
+    assert connector.has_pending_block_frees()
+    connector._release_completed_dump_blocks(
+        SimpleNamespace(completed_dump_jobs={a: 1})
+    )
+    assert refs == [0] * 4
+    assert not connector.has_pending_push_work()
+    assert not connector.has_pending_block_frees()
+
+
+def test_external_launcher_disables_dump_pinning():
+    _reset_fakes()
+    from ucm.integration.vllm.ucm_connector import UCMDirectConnector
+
+    touched = []
+    connector = object.__new__(UCMDirectConnector)
+    # External launchers run one scheduler per rank with a single local worker,
+    # so a job would never receive ``world_size`` completion reports and its
+    # pins would leak GPU blocks; pinning must fall back to the in-step path.
+    connector._pin_supported = False
+    connector._dump_pool = SimpleNamespace(
+        blocks=list(range(4)),
+        null_block=SimpleNamespace(block_id=0),
+        touch=touched.append,
+    )
+    connector._pinned_jobs = {}
+    connector._next_dump_job = 0
+
+    assert connector._pin_dump_blocks([1, 2]) is None
+    assert touched == []
+    assert not connector.has_pending_push_work()
+    assert not connector.has_pending_block_frees()
+
+
+@pytest.mark.parametrize("wait_fails", [False, True])
+def test_fawa_failed_dump_poll_drains_before_retiring(wait_fails):
+    _reset_fakes()
+    from ucm.integration.vllm.hma_connector import FAWADumpTask, UCMFAWAConnector
+    from ucm.integration.vllm.rank_consistency import RankConsistencyManager
+
+    worker = object.__new__(UCMFAWAConnector)
+    worker.device = Mock()
+    worker._rank_consistency = RankConsistencyManager(is_scheduler=False)
+
+    store = Mock()
+    store.check.side_effect = RuntimeError("poll unavailable")
+    if wait_fails:
+        store.wait.side_effect = RuntimeError("wait failed")
+    task = worker._rank_consistency.submit_dump(
+        store, {"req": {b"key"}}, [b"key"], [0], [[0]], 7
+    )
+    dump = FAWADumpTask("WA", store, task, 1, 7)
+    worker.tp_dump_tasks = {("req",): [dump]}
+
+    # A failed poll is drained through the Store before the task is retired.
+    # The drain is terminal even when its wait fails, so the task must not be
+    # left pinned: that would leak the event handle and the source blocks.
+    worker._poll_completed_dump_tasks()
+
+    assert not worker.tp_dump_tasks
+    store.check.assert_called_once_with(task)
+    store.wait.assert_called_once_with(task)
+    worker.device.destroy_event_handle.assert_called_once_with(7)
+    # The real manager consumed the task context exactly once and, when the
+    # drain failed, recorded the covered blocks as a best-effort miss.
+    assert worker._rank_consistency._dump_task_contexts == {}
+    expected_failed = {"req": {b"key"}} if wait_fails else {}
+    assert worker._rank_consistency._dump_failed_blocks_by_request == expected_failed
+    # A failed drain is observable through the same counter used by the
+    # best-effort drain path.
+    wait_errors = [
+        update
+        for update in fake_ucmmetrics.updated
+        if "connector_dump_wait_errors_total" in update
+    ]
+    assert bool(wait_errors) == wait_fails
+
+    # A later step must not wait the retired task again.
+    worker._poll_completed_dump_tasks()
+    assert store.wait.call_count == 1
+    worker.device.destroy_event_handle.assert_called_once_with(7)
+
+
+def test_fawa_pinned_dump_deferred_from_get_finished_and_settled_on_reap():
+    _reset_fakes()
+    from ucm.integration.vllm.hma_connector import FAWADumpTask, UCMFAWAConnector
+    from ucm.integration.vllm.rank_consistency import RankConsistencyManager
+
+    worker = object.__new__(UCMFAWAConnector)
+    worker.device = Mock()
+    worker._rank_consistency = RankConsistencyManager(is_scheduler=False)
+    worker._async_dump_req_ids = set()
+    worker._pending_fawa_loads = {}
+    worker._finished_async_load_req_ids = set()
+    worker._failed_fawa_loads = set()
+    worker.file_size = {"FA": 100, "WA": 40}
+    worker._connector_worker_meta = SimpleNamespace(mark_failed=Mock())
+
+    store = Mock()
+    store.check.return_value = False
+    task = worker._rank_consistency.submit_dump(
+        store, {"req": {b"key"}}, [b"key"], [0], [[0]], 7
+    )
+    dump = FAWADumpTask("FA", store, task, 1, 7, job_id=3)
+    worker.tp_dump_tasks = {("req",): [dump]}
+    worker._local_dump_jobs = {3}
+
+    # An in-flight pinned dump stays in the poll set and never blocks request
+    # completion: it is not in _async_dump_req_ids, so get_finished must not
+    # wait for it.
+    assert worker._poll_completed_dump_tasks() == {3}
+    assert worker.tp_dump_tasks[("req",)] == [dump]
+
+    sending, recving = worker.get_finished({"req"})
+    assert sending is None
+    assert recving is None
+    store.wait.assert_not_called()
+    assert worker._rank_consistency._dump_task_contexts
+
+    # Once the dump completes, the chunk is reaped and rank consistency settles
+    # exactly once, recording the covered block as dumped.
+    store.check.return_value = True
+    assert worker._poll_completed_dump_tasks() == set()
+    assert not worker.tp_dump_tasks
+    assert worker._rank_consistency._dump_task_contexts == {}
+    assert worker._rank_consistency._dump_blocks_by_request == {}
+    assert worker._rank_consistency._dump_succeeded_blocks == {b"key"}
+
+
+def test_fawa_shutdown_drains_outstanding_dump_once():
+    from ucm.integration.vllm.hma_connector import FAWADumpTask, UCMFAWAConnector
+
+    worker = _async_fawa_worker()
+    task = object()
+    del worker._drain_best_effort_dump_tasks
+    worker.tp_dump_tasks = {
+        ("req",): [FAWADumpTask("WA", worker.wa_store, task, 1, 17)]
+    }
+    worker._rank_consistency = Mock()
+    worker.shutdown()
+    worker.shutdown()
+    worker._rank_consistency.wait_dump.assert_called_once_with(task)
+    assert worker.device.destroyed == [17]
+    assert not worker.tp_dump_tasks
+
+
 def test_fawa_records_submitted_save_bytes():
     _reset_fakes()
     import numpy as np
@@ -3429,10 +3615,14 @@ def test_fawa_records_submitted_save_bytes():
     )
     metadata = UCMFAWAConnectorMetadata(request_meta={"req-1": request})
     connector._get_connector_metadata = lambda: metadata
-    connector.fa_store = object()
-    connector.wa_store = object()
+    from ucm.integration.vllm.ucm_connector import UCMWorkerMetadata
+
+    connector._connector_worker_meta = UCMWorkerMetadata()
+    connector.fa_store = Mock()
+    connector.fa_store.check.return_value = True
+    connector.wa_store = Mock()
+    connector.wa_store.check.return_value = False
     connector.window_group_ids = [1]
-    connector._poll_completed_dump_tasks = lambda: None
     connector.tp_size = 1
     connector.tp_rank = 0
     connector.wa_dump_block_wise = False
@@ -3446,12 +3636,30 @@ def test_fawa_records_submitted_save_bytes():
             FAWADumpTask(label, store, object(), len(keys), event_handle)
         )
     )
-    connector._rank_consistency = SimpleNamespace(wait_dump=lambda task: None)
+    connector._rank_consistency = Mock(enabled=False)
     connector.device = SimpleNamespace(destroy_event_handle=lambda event_handle: None)
 
+    connector._async_dump_req_ids = set()
+    connector.dump_owner_size = 1
+    connector._local_dump_jobs = set()
+    metadata.pinned_dump = True
+    metadata.dump_job_ids = {"req-1": (3, 4), "req-2": (5, 6)}
+    metadata.request_meta["req-2"] = request
     connector.wait_for_save()
 
-    assert fake_ucmmetrics.updated == [{"save_bytes_total": 140}]
+    # Pinned dumps must not enter the synchronous drain set: request completion
+    # then releases source blocks through the pool reference, not by blocking.
+    assert connector._async_dump_req_ids == set()
+
+    connector.handle_preemptions(metadata)
+    assert [task.job_id for task in connector.tp_dump_tasks[("req-1",)]] == [3, 4]
+    assert [task.job_id for task in connector.tp_dump_tasks[("req-2",)]] == [5, 6]
+    assert sum(row["save_bytes_total"] for row in fake_ucmmetrics.updated) == 280
+
+    assert connector.build_connector_worker_meta().completed_dump_jobs == {3: 1, 5: 1}
+    assert connector._local_dump_jobs == {4, 6}
+    connector.wa_store.check.return_value = True
+    assert connector.build_connector_worker_meta().completed_dump_jobs == {4: 1, 6: 1}
 
 
 def test_cache_load_h2d_duration_records_stream_synchronize_only():
@@ -3764,3 +3972,53 @@ def test_pipeline_dashboard_contains_only_performance_panels_with_chinese_hints(
         any("\u4e00" <= char <= "\u9fff" for char in panel["description"])
         for panel in all_panels
     )
+
+
+@pytest.mark.parametrize("is_mla", [False, True])
+def test_hla_staggered_dump_reports_release_pins_and_repair_keys(is_mla, monkeypatch):
+    _reset_fakes()
+    from ucm.integration.vllm.hla_connector import (
+        HLAWorkerMetadata,
+        UCMHybridLinearAttentionConnector,
+    )
+    from ucm.integration.vllm.rank_consistency import RankConsistencyManager
+
+    monkeypatch.setattr(
+        "ucm.integration.vllm.rank_consistency.logger.warning_limit",
+        Mock(),
+        raising=False,
+    )
+
+    def report(stage, succeeded, failed):
+        worker = object.__new__(UCMHybridLinearAttentionConnector)
+        worker.pp_rank = stage
+        worker._connector_worker_meta = HLAWorkerMetadata(is_mla=is_mla, pp_rank=stage)
+        manager = worker._rank_consistency = RankConsistencyManager(is_scheduler=False)
+        manager._dump_blocks_by_request["ctx"] = succeeded | failed
+        manager._dump_failed_blocks_by_request["ctx"] = failed
+        worker._finish_hla_dump(7, {"ctx"})
+        manager.update_worker_meta(worker._connector_worker_meta)
+        assert not worker._connector_worker_meta.dump_succeeded_blocks
+        return worker._connector_worker_meta
+
+    scheduler = object.__new__(UCMHybridLinearAttentionConnector)
+    scheduler._rank_consistency = RankConsistencyManager(is_scheduler=True)
+    tracker = scheduler._rank_consistency._tracker
+    tracker.mark_missing({b"a", b"b", b"c"})
+    scheduler._dump_pool = Mock()
+    scheduler._pinned_jobs = {7: ([1], 4)}
+    scheduler._pending_job_successes = {}
+
+    first = report(0, {b"a", b"b"}, set()).aggregate(report(1, {b"c"}, set()))
+    scheduler.update_connector_output(SimpleNamespace(kv_connector_worker_meta=first))
+    assert len(tracker) == 3
+    scheduler._dump_pool.free_blocks.assert_not_called()
+
+    last = report(0, {b"a"}, {b"b"}).aggregate(report(1, set(), {b"c"}))
+    scheduler.update_connector_output(SimpleNamespace(kv_connector_worker_meta=last))
+    assert b"a" not in tracker
+    assert (b"b" in tracker) == (not is_mla)
+    assert (b"c" in tracker) == (not is_mla)
+    scheduler._dump_pool.free_blocks.assert_called_once()
+    assert not scheduler.has_pending_push_work()
+    assert not scheduler._pending_job_successes

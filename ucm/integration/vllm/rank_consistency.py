@@ -266,10 +266,14 @@ class RankConsistencyManager:
             self._record_dump_failure(request_context)
             raise
 
-    def finish_dump(self, request_ids: set[str]) -> None:
-        """Queue successful blocks for reporting to scheduler."""
+    def finish_dump(
+        self, request_ids: set[str], *, succeeded_blocks: set[bytes] | None = None
+    ) -> None:
+        """Record successes in the supplied job result or the per-step report."""
         if not self.enabled:
             return
+        if succeeded_blocks is None:
+            succeeded_blocks = self._dump_succeeded_blocks
         pending_request_ids = {
             request_id
             for _, request_context in self._dump_task_contexts.values()
@@ -285,7 +289,7 @@ class RankConsistencyManager:
             failed_block_ids = self._dump_failed_blocks_by_request.pop(
                 request_id, set()
             )
-            self._dump_succeeded_blocks.update(block_ids - failed_block_ids)
+            succeeded_blocks.update(block_ids - failed_block_ids)
 
     def update_worker_meta(self, worker_meta: Any) -> None:
         """Move worker events into metadata that will be sent to scheduler."""

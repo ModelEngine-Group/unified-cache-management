@@ -13,6 +13,7 @@ import sys
 import time
 from collections import defaultdict
 from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Callable, List, Optional
@@ -123,6 +124,7 @@ def hla():
             "_extract_group_addrs",
         },
         "UCMHybridLinearAttentionConnector": {
+            "_finish_hla_dump",
             "_scope_blocks",
             "_scope_blocks_pcp",
             "_setup_cp_scoping",
@@ -142,6 +144,9 @@ def hla():
             "_mark_load_failed",
         },
         "UCMHybridLinearAttentionLayerWiseConnector": {
+            "_poll_hla_dumps",
+            "_finish_layer_dump_tasks",
+            "wait_for_save",
             "layerwise_engine_config_error",
             "register_kv_caches",
             "_build_checkpoint_windows",
@@ -151,6 +156,7 @@ def hla():
             "_wait_layer_load_pair",
             "_wait_ple_on_same_layer",
             "_submit_layer_dump",
+            "_submit_layer_dump_job",
             "_drain_unwaited_loads",
             "wait_for_layer_load",
             "save_kv_layer",
@@ -170,6 +176,7 @@ def hla():
             "GroupInfo",
             "HLARequestMeta",
             "HLARequestDispatchMeta",
+            "HLADumpPlan",
             "HLAPendingLoad",
         }:
             nodes.append(node)
@@ -244,6 +251,7 @@ def hla():
         "defaultdict": defaultdict,
         "dataclass": dataclass,
         "field": field,
+        "cached_property": cached_property,
         "Callable": Callable,
         "List": List,
         "Optional": Optional,
@@ -282,6 +290,9 @@ def hla():
         setattr(namespace["UCMHybridLinearAttentionConnector"], name, namespace[name])
     namespace["UCMHybridLinearAttentionLayerWiseConnector"]._mark_load_failed = (
         namespace["UCMHybridLinearAttentionConnector"]._mark_load_failed
+    )
+    namespace["UCMHybridLinearAttentionLayerWiseConnector"]._finish_hla_dump = (
+        namespace["UCMHybridLinearAttentionConnector"]._finish_hla_dump
     )
     return SimpleNamespace(**namespace)
 
@@ -1433,6 +1444,37 @@ def test_dump_uses_exact_engine_checkpoint_block(
     assert dispatch.dump_full_attn_count == 1
 
 
+@pytest.mark.parametrize("live_fa", [0, 17])
+def test_pinned_dump_drops_stale_fa_but_keeps_exact_checkpoint(
+    hla, state_connector, live_fa
+):
+    req = _restore_request_meta(hla)
+    req.token_processed = 0
+    state_connector.requests_meta = {"req": req}
+    state_connector._async_load_req_ids.add("req")
+    state_connector._dump_pool = SimpleNamespace(null_block=SimpleNamespace(block_id=0))
+    state_connector._pin_dump_blocks = MagicMock(return_value=5)
+    output = SimpleNamespace(
+        scheduled_new_reqs=[
+            SimpleNamespace(req_id="req", block_ids=([11, 12], [21, 22]))
+        ],
+        scheduled_cached_reqs=[],
+        num_scheduled_tokens={"req": 4},
+        finished_req_ids=set(),
+        preempted_req_ids=set(),
+        kv_connector_block_state=SimpleNamespace(
+            get_block_ids=lambda _: ([live_fa, 12], [21, 22]),
+            boundary_state_offloads={"req": [(1, 99, 4)]},
+        ),
+    )
+    meta = state_connector.build_connector_meta(output)
+    dispatch = meta.request_meta["req"]
+    assert dispatch.dump_block_ids == ([b"checkpoint"], [99])
+    assert dispatch.dump_group_ids == [1]
+    assert dispatch.dump_full_attn_count == 0
+    state_connector._pin_dump_blocks.assert_called_once_with([99])
+
+
 def test_cuda_blhnc_store_aligns_io_without_padding_copy_lengths(hla):
     hla.current_platform.is_cuda = lambda: True
     connector = hla.UCMHybridLinearAttentionConnector()
@@ -2005,20 +2047,20 @@ def test_wait_for_save_submits_tail_without_checkpoint(hla):
     connector._dumped_group_slots = set()
     connector._submitted_group_slots = set()
     connector._waited_group_slots = set()
-    connector._dump_tasks = []
+    connector._dump_tasks = {}
+    connector._save_bytes_total = 0
     connector.is_save = False
     connector._ensure_dump_plan = MagicMock()
     dumped = []
     connector._submit_layer_dump = lambda name: dumped.append(name)
     connector._submit_unowned_slot_dumps = MagicMock()
     connector._submit_commit_dump = MagicMock()
-    connector._wait_dump_tasks = MagicMock()
     connector._record_load_bytes = MagicMock()
 
     connector.wait_for_save()
 
     assert dumped == ["tail0", "tail1"]
-    connector._wait_dump_tasks.assert_called_once_with()
+    assert connector._dump_tasks == {}
 
 
 def test_checkpoint_save_batches_window_and_defers_commit_layers(hla):
@@ -2634,3 +2676,58 @@ def test_cuda_blhnc_rejects_overlapping_group_ranges(cuda_blhnc_layout):
             tensor.ptr -= 1
     with pytest.raises(ValueError, match="Overlapping"):
         layout._build_layout(tensors)
+
+
+def test_layerwise_dump_groups_keep_interleaved_row_order(hla):
+    plan = hla.HLADumpPlan(group_ids=[2, 0, 2, 1, 0])
+    assert plan.rows_by_group == {2: [0, 2], 0: [1, 4], 1: [3]}
+
+
+def test_layerwise_pinned_dump_waits_for_last_shard(hla):
+    worker = object.__new__(hla.UCMHybridLinearAttentionLayerWiseConnector)
+    worker.need_load = False
+    worker._connector_metadata = SimpleNamespace(dump_job_ids={"req": 3, "other": 4})
+    worker.layer_order = []
+    worker._dump_plan = {
+        3: hla.HLADumpPlan(contexts={"job3:req"}),
+        4: hla.HLADumpPlan(contexts={"job4:other"}),
+    }
+    worker._ensure_dump_plan = MagicMock()
+    worker._submit_unowned_slot_dumps = MagicMock()
+    worker._submit_commit_dump = MagicMock()
+    worker._record_load_bytes = MagicMock()
+    worker._dump_tasks = {
+        3: [SimpleNamespace(task=i, event_handle=i) for i in (1, 2)],
+        4: [SimpleNamespace(task=4, event_handle=4)],
+    }
+    worker._save_bytes_total = 0
+    for attr in (
+        "_dumped_layers",
+        "_dumped_group_slots",
+        "_submitted_group_slots",
+        "_waited_group_slots",
+    ):
+        setattr(worker, attr, set())
+    worker._rank_consistency = MagicMock()
+    worker.pp_rank = 0
+    worker.device = MagicMock()
+    worker.store = MagicMock()
+    worker._connector_worker_meta = SimpleNamespace(
+        completed_dump_jobs={}, dump_successes_by_job={}
+    )
+
+    worker.wait_for_save()
+    worker.store.check.side_effect = [True, False, True, True]
+    worker._poll_hla_dumps()
+    worker._rank_consistency.wait_dump.assert_called_once_with(4)
+    worker.device.destroy_event_handle.assert_called_once_with(4)
+    assert worker._connector_worker_meta.completed_dump_jobs == {4: 1}
+    worker._poll_hla_dumps()
+    assert worker._rank_consistency.wait_dump.call_count == 3
+    assert worker.device.destroy_event_handle.call_count == 3
+    worker._rank_consistency.finish_dump.assert_called_with(
+        {"job3:req"},
+        succeeded_blocks=worker._connector_worker_meta.dump_successes_by_job[3][0],
+    )
+    assert [call.args[0] for call in worker.store.check.call_args_list] == [1, 2, 4, 2]
+    assert worker._connector_worker_meta.completed_dump_jobs == {3: 1, 4: 1}
