@@ -1765,6 +1765,18 @@ class UCMDirectConnector(KVConnectorBase_V1):
         self.connector_configs = self.launch_config.get("ucm_connectors", [])
         assert len(self.connector_configs) > 0, "no storage connector name in config."
         store_config = self.connector_configs[0].get("ucm_connector_config", {})
+        if (
+            self.connector_configs[0].get("ucm_connector_name") == "UcmPipelineStore"
+            and store_config.get("store_pipeline") in ("Cache|Posix", "Posix")
+            and store_config.get("posix_capacity_gb") in (None, "")
+        ):
+            raise ValueError(
+                "Set posix_capacity_gb in ucm_connector_config to the maximum "
+                "filesystem capacity available to UCM (GiB). By default, garbage "
+                "collection starts when estimated KV cache usage reaches 70% "
+                "of this value. For remote storage, we recommend dedicating the "
+                "filesystem to UCM KV cache and using its full usable capacity."
+            )
         self._async_load_timeout_s = (
             float(store_config.get("timeout_ms", 30_000)) / 1000
         )
