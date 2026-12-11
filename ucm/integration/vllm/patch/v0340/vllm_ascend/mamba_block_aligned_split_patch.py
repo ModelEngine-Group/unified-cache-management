@@ -40,6 +40,18 @@ def _mamba_managers_drop_eagle_checkpoint(scheduler) -> bool:
     )
 
 
+def _whole_block_checkpoint_position(scheduler, num_tokens, block_size) -> int:
+    """Last whole-block checkpoint boundary, without the EAGLE backoff."""
+    if get_mamba_prefill_checkpoint_position is None:
+        return num_tokens - num_tokens % block_size
+    return get_mamba_prefill_checkpoint_position(
+        num_tokens,
+        block_size,
+        False,
+        num_hash_lookahead_tokens=getattr(scheduler, "num_hash_lookahead_tokens", 0),
+    )
+
+
 def _clip_to_partial_stops(
     scheduler, request, start, num_new_tokens, last_cache_position, block_size
 ):
@@ -79,6 +91,16 @@ def patch_mamba_block_aligned_split(mod):
         num_new_local_computed_tokens=0,
         num_external_computed_tokens=0,
     ):
+        # Leave the engine's own split untouched unless fine-grained hits are on.
+        if not getattr(self, "mamba_partial_cache_hit", False):
+            return original(
+                self,
+                request,
+                num_new_tokens,
+                num_new_local_computed_tokens,
+                num_external_computed_tokens,
+            )
+
         # Non-kpool models keep Ascend's own split: consumer window, producer
         # backoff suppression and the upstream hash tail boundary.
         if mod._get_sparse_index_kpool(self.vllm_config.model_config) is None:
@@ -111,9 +133,11 @@ def patch_mamba_block_aligned_split(mod):
             request.num_tokens - 1,
         ):
             block_size = self.block_size
-            last_cache_position = request.num_tokens - request.num_tokens % block_size
-            if self.use_eagle and not mod._skips_eagle_block_drop(kv_transfer_config):
-                last_cache_position = max(last_cache_position - block_size, 0)
+            # Stop at F, not one block earlier: a partial hit has to reach
+            # the block that holds C.
+            last_cache_position = _whole_block_checkpoint_position(
+                self, request.num_tokens, block_size
+            )
             scheduled_end = num_computed_tokens + num_new_tokens
             if scheduled_end < last_cache_position:
                 chunked_tokens = num_new_tokens // block_size * block_size
