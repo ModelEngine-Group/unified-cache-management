@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import os
 import re
@@ -756,6 +757,10 @@ def run(args, cleanup):
         from .diagnostics.mock_store import BufferRegistry, open_mock_store
 
         backing = open_mock_store(args, cleanup, -1, BufferRegistry())
+    else:
+        # Collect EngineCore cycles after shutdown, before removing the Store's
+        # temporary directory. Posix keeps its GC heartbeat alive until destruction.
+        cleanup.callback(gc.collect)
     core = EngineCore(config, executor_class=ModelCheckExecutor, log_stats=False)
     cleanup.callback(core.shutdown)
     if args.expect_reject:
@@ -770,6 +775,9 @@ def main(argv: list[str] | None = None) -> None:
     if args.enable_ucm_patch is not None:
         os.environ["ENABLE_UCM_PATCH"] = "1" if args.enable_ucm_patch else "0"
     os.environ.setdefault("ENABLE_UCM_PATCH", "1")
+    if args.store == "native" and args.kv_device == "cpu":
+        # Releasing a large CPU Cache can exceed vLLM's five-second grace period.
+        os.environ.setdefault("VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS", "60")
     os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
     os.environ["VLLM_DISTRIBUTED_USE_SPLIT_GROUP"] = "0"
     os.environ["VLLM_USE_V2_MODEL_RUNNER"] = "1"
