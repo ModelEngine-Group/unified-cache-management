@@ -177,11 +177,11 @@ bool Executor::FinishQuery(const Request &request, std::size_t reqIdx, const kv:
 
     WriteExistLog(request, reqIdx, result);
     const std::uint64_t notFound = keys.size() - found;
-    // notfound 是观察指标：ERROR 仅为醒目；perf 模式全命中批次不打 INFO
+    // notfound 是观察指标：ERROR 仅为醒目；常规汇总走 DEBUG（默认 info 级不刷屏）
     if (notFound != 0) {
         LOG_ERROR("Executor: query {} keys, {} found, {} not found", keys.size(), found, notFound);
-    } else if (!perf_) {
-        LOG_INFO("Executor: query {} keys, {} found, {} not found", keys.size(), found, notFound);
+    } else {
+        LOG_DEBUG("Executor: query {} keys, {} found, {} not found", keys.size(), found, notFound);
     }
     return true;
 }
@@ -201,9 +201,7 @@ bool Executor::FinishStore(const Request &request, std::size_t reqIdx, const kv:
     if (!WritePutGetLog(request, reqIdx, result, "put", err)) {
         return false;
     }  // 读回失败=工具链失败
-    if (!perf_ || failed != 0) {
-        LOG_INFO("Executor: stored {} entries, {} failed", entries.size(), failed);
-    }
+    LOG_DEBUG("Executor: stored {} entries, {} failed", entries.size(), failed);
     return true;
 }
 
@@ -250,13 +248,13 @@ bool Executor::FinishLoad(const Request &request, std::size_t reqIdx, const kv::
 
     if (!WritePutGetLog(request, reqIdx, result, "get", err)) { return false; }
 
-    // notfound 是观察指标：ERROR 仅为醒目；perf 模式无未命中无失败的批次不打 INFO
+    // notfound 是观察指标：ERROR 仅为醒目；常规汇总走 DEBUG（默认 info 级不刷屏）
     if (notFound != 0) {
         LOG_ERROR("Executor: load {} entries, {} not found, {} failed", entries.size(), notFound,
                   failed);
-    } else if (!perf_ || failed != 0) {
-        LOG_INFO("Executor: load {} entries, {} not found, {} failed", entries.size(), notFound,
-                 failed);
+    } else {
+        LOG_DEBUG("Executor: load {} entries, {} not found, {} failed", entries.size(), notFound,
+                  failed);
     }
     return true;
 }
@@ -422,10 +420,7 @@ bool Executor::FinishDelete(const Request &request, std::size_t reqIdx,
     if (failed != 0) { LogTaskResult(result, "delete"); }
 
     WriteDeleteLog(request, reqIdx, notFound, failed);
-    if (!perf_ || notFound != 0 || failed != 0) {
-        LOG_INFO("Executor: delete {} keys, {} not found, {} failed", keys.size(), notFound,
-                 failed);
-    }
+    LOG_DEBUG("Executor: delete {} keys, {} not found, {} failed", keys.size(), notFound, failed);
     return true;
 }
 

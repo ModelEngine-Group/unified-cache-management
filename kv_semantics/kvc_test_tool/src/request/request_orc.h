@@ -32,8 +32,9 @@ enum class OrcOp { GET, PUT, EXIST, DELETE };
 /** exist/delete 无数据面：请求只按 key 提交（不携带 offset/length/value） */
 inline bool IsKeyOnlyOp(OrcOp op) { return op == OrcOp::EXIST || op == OrcOp::DELETE; }
 
-/** input.txt 单条指令的原始解析结果（仅承载输入文件信息，不做执行侧加工）：key128 拆低 64 位
- *  （keyLow64，CacheKey 以其十进制串构造）与 bit64-79（keyHigh16，testmode=1 的 value 生成用） */
+/** input.txt 单条指令的原始解析结果（仅承载输入文件信息，不做执行侧加工）：key 为 80 位内
+ *  十进制整数，拆低 64 位（keyLow64）与 bit64-79（keyHigh16，testmode=1 的 value 种子也用），
+ *  执行时由两者拼回完整 80 位数值串构造 CacheKey */
 struct RequestOrc {
     OrcOp op{OrcOp::GET};
     std::string ns;  // 经 IoOptions.kvns 传递，须与对端 namespace 名一致

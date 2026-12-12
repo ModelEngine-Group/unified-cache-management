@@ -36,8 +36,8 @@ struct Request {
     std::string ns;                       // 经 IoOptions.kvns 传递，须与对端 namespace 名一致
     std::string nsId;                     // input 原始数字 nsid（经 test conf ns_id_to_name 置换
                                           // 来源时非空，ns 为文字时为空），仅用于逐行日志回显
-    std::vector<kv::CacheKey> keys;       // key128 低 64 位
-    std::vector<std::uint16_t> keyHighs;  // key128 高 16 位，与 keys 逐项对应
+    std::vector<kv::CacheKey> keys;       // 完整 80 位 key 的十进制串构造
+    std::vector<std::uint16_t> keyHighs;  // bit64-79，与 keys 逐项对应（明细日志回显用）
     std::vector<std::string> rawKeys;     // input 原文 key，与 keys 逐项对应
     std::vector<kv::KVBuffer> entries;    // 绑定已注册 buffer 与 offset
 };

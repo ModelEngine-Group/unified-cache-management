@@ -27,6 +27,7 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstdlib>
+#include <fmt/format.h>
 #include <random>
 #include <string>
 #include <vector>
@@ -58,10 +59,10 @@ bool ParseUint32(const std::string &text, std::uint32_t &value)  // 0 合法（o
     return true;
 }
 
-/** key 解析为 unsigned __int128（GCC 内建类型，OS 层 Linux 编译豁免范围内） */
+/** key 解析为 unsigned __int128，有效宽 80 位：低 64 位（keyLow64）与 bit64-79（keyHigh16） */
 bool ParseKey128(const std::string &text, unsigned __int128 &value)
 {
-    if (text.empty() || text.size() > 39) { return false; }
+    if (text.empty() || text.size() > 25) { return false; }  // >25 位十进制必超 2^80
     unsigned __int128 result = 0;
     for (char c : text) {
         if (c < '0' || c > '9') { return false; }
@@ -69,6 +70,7 @@ bool ParseKey128(const std::string &text, unsigned __int128 &value)
         if (result > (~static_cast<unsigned __int128>(0) - digit) / 10) { return false; }
         result = result * 10 + digit;
     }
+    if (result >= (static_cast<unsigned __int128>(1) << 80)) { return false; }
     value = result;
     return true;
 }
@@ -182,6 +184,13 @@ bool ParseSingleEntry(OrcOp op, const std::vector<std::string> &fields,
     return true;
 }
 
+/** 纯数字判定：nsid 关键字的值语义强制（ns 关键字则名字/数字皆可） */
+bool IsAllDigits(const std::string &text)
+{
+    if (text.empty()) { return false; }
+    return std::all_of(text.begin(), text.end(), [](char c) { return c >= '0' && c <= '9'; });
+}
+
 bool ParseBatchHeader(const std::vector<std::string> &fields, std::string &ns)
 {
     if (fields.size() == 2 && fields[1].rfind("ns=", 0) == 0 && fields[1].size() > 3) {
@@ -189,6 +198,16 @@ bool ParseBatchHeader(const std::vector<std::string> &fields, std::string &ns)
         return true;
     }
     if (fields.size() == 3 && fields[1] == "ns" && !fields[2].empty()) {
+        ns = fields[2];
+        return true;
+    }
+    // nsid 关键字：值必须是纯数字（显式 nsid 语义，避免名字被静默当 nsid 查表失败）
+    if (fields.size() == 2 && fields[1].rfind("nsid=", 0) == 0 &&
+        IsAllDigits(fields[1].substr(5))) {
+        ns = fields[1].substr(5);
+        return true;
+    }
+    if (fields.size() == 3 && fields[1] == "nsid" && IsAllDigits(fields[2])) {
         ns = fields[2];
         return true;
     }
@@ -210,8 +229,8 @@ bool ParseBatchEntry(OrcOp op, const std::vector<std::string> &fields, const std
  */
 bool ValidateEntry(OrcOp op, const RequestOrc &entry, std::string &reason)
 {
-    if (entry.keyLow64 == 0) {
-        reason = "key low 64 bits are all zero (protocol rejects all-zero cache key)";
+    if (entry.keyLow64 == 0 && entry.keyHigh16 == 0) {
+        reason = "key is all zero (protocol rejects all-zero cache key)";
         return false;
     }
     if (IsKeyOnlyOp(op)) { return true; }
@@ -286,7 +305,10 @@ bool RequestManager::HandleBatchBody(std::size_t lineNo, const std::string &line
     }
     RequestOrc entry;
     if (!ParseBatchEntry(batchTask_.op, tokens, line, entry)) {
-        err = LineErr(lineNo, "invalid batch entry", line);
+        err = LineErr(lineNo,
+                      "invalid batch entry (expect: key [offset length [value...]], key is a "
+                      "decimal integer within 80 bits)",
+                      line);
         return false;
     }
     // op/ns 先继承再校验：exist/delete 的豁免校验依赖 op 已就位
@@ -348,8 +370,8 @@ bool RequestManager::BeginBatch(OrcOp op, const std::vector<std::string> &fields
     std::string nsId;
     if (!ParseBatchHeader(fields, ns)) {
         err = LineErr(lineNo,
-                      "invalid batch header (expect: op batch ns=<name> or op batch ns <name>, "
-                      "ns required and non-empty)",
+                      "invalid batch header (expect: op batch ns=<name|nsid> / ns <name|nsid> / "
+                      "nsid=<id> / nsid <id>, nsid keyword takes numeric value only)",
                       line);
         return false;
     }
@@ -386,6 +408,14 @@ bool RequestManager::BeginGeneratedBatch(OrcOp op, const std::vector<std::string
             ns = field.substr(3);
             if (ns.empty() || hasNs) {
                 reportKey("invalid or duplicate ns in generated batch");
+                return false;
+            }
+            hasNs = true;
+        } else if (field.rfind("nsid=", 0) == 0) {
+            // 显式数字 nsid：与 ns=<数字> 同走置换链路，仅值必须纯数字
+            ns = field.substr(5);
+            if (!IsAllDigits(ns) || hasNs) {
+                reportKey("invalid or duplicate nsid in generated batch (numeric value required)");
                 return false;
             }
             hasNs = true;
@@ -460,11 +490,18 @@ bool RequestManager::BeginGeneratedBatch(OrcOp op, const std::vector<std::string
         entry.ns = ns;
         entry.offset = offset;
         entry.length = length;
-        std::uint64_t key = gen();
-        while (key == 0) { key = gen(); }  // 低 64 位非全 0（协议约束）
-        entry.keyLow64 = key;
-        entry.keyHigh16 = 0;
-        entry.rawKey = std::to_string(key);
+        // 两次取值顺序固定（先高位后低位，逐条语句避免二元运算符操作数求值顺序未指定导致
+        // 跨平台序列漂移）；bit64-79 与低 64 位全宽随机，全 0 整体重取（协议约束）
+        std::uint64_t keyHigh = 0;
+        std::uint64_t keyLow = 0;
+        do {
+            keyHigh = gen() & 0xFFFF;
+            keyLow = gen();
+        } while (keyLow == 0 && keyHigh == 0);
+        entry.keyLow64 = keyLow;
+        entry.keyHigh16 = static_cast<std::uint16_t>(keyHigh);
+        const unsigned __int128 key = (static_cast<unsigned __int128>(keyHigh) << 64) | keyLow;
+        entry.rawKey = fmt::format("{}", key);
         batchTask_.entries.emplace_back(entry);
     }
     batchGenerated_ = true;
@@ -481,9 +518,9 @@ bool RequestManager::AppendSingleTask(OrcOp op, const std::vector<std::string> &
         err = LineErr(lineNo,
                       IsKeyOnlyOp(op)
                           ? "invalid single entry (expect: op ns key, exist/delete takes no "
-                            "offset/length/value)"
+                            "offset/length/value, key is a decimal integer within 80 bits)"
                           : "invalid single entry (expect: op ns key offset length [value...], "
-                            "ns required and non-empty)",
+                            "ns required and non-empty, key is a decimal integer within 80 bits)",
                       line);
         return false;
     }

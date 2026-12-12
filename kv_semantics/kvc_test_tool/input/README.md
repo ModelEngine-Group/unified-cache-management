@@ -5,21 +5,21 @@ input 的格式：
 - exist / delete: optype ns key
 
 batch 格式：
-- 头行: optype batch ns=x 或者是 ns x
+- 头行: optype batch ns=x、ns x、nsid=x 或者是 nsid x（nsid 关键字值必须纯数字；数字值均按 nsid 走置换表）
 - get / put 批内行: key offset length value
 - exist / delete 批内行: key
 - 结束行: /batch
 
 value 可省略：
 value 是固定字段（op ns key offset length）之后的剩余全部内容，允许包含空格。
-- 当 testmode=1 时，由系统生成，用户写了也不生效。生成规则：key 转成128位整数，选低64位，拼接高16位，拼接offset，拼接length，拼接当前时间（%Y-%m-%d %H:%M:%S.mmm，毫秒固定 3 位数字、不足补 0，0 毫秒为 .000），中间用空格隔开。种子串只写一次不补齐（超length截断），后面是'A'或上次残留；同一个batch共用同一时间戳
+- 当 testmode=1 时，由系统生成，用户写了也不生效。生成规则：key 拆低 64 位与高 16 位（80 位内整数），以空格拼接 offset，拼接 length，拼接当前时间（%Y-%m-%d %H:%M:%S.mmm，毫秒固定 3 位数字、不足补 0，0 毫秒为 .000），中间用空格隔开。种子串只写一次不补齐（超length截断），后面是'A'或上次残留；同一个batch共用同一时间戳
 - 当 testmode=2 时，由 value 文件中的 value 指定。程序启动时，缓冲区会全部初始化为A，每次只写value前缀，不补齐，后面是啥就是啥
 
 生成式 batch（批量随机 key，key 由参数生成、批内不写 entry 行）：
-- get / put 头行: optype batch ns=x num=N offset=o length=l key_random_id=seed
-- exist / delete 头行: optype batch ns=x num=N key_random_id=seed（不带 offset/length，多写启动报错）
+- get / put 头行: optype batch ns=x num=N offset=o length=l key_random_id=seed（ns 也可写 nsid=数字，与手工批头同规则）
+- exist / delete 头行: optype batch ns=x num=N key_random_id=seed（不带 offset/length，多写启动报错；ns 同上可写 nsid=数字）
 - 结束行: /batch
-- key 生成规则：以 key_random_id 为种子初始化 mt19937_64（C++ 标准随机数引擎，跨平台结果一致），连续取 N 个 64 位随机数作为 N 条 key 的低 64 位（高 16 位为 0）——同 seed 必得同一 key 序列（可复现），key 天然非连续
+- key 生成规则：以 key_random_id 为种子初始化 mt19937_64（C++ 标准随机数引擎，跨平台结果一致），每条 key 顺序取两次随机数：第一次低 16 位作 bit64-79、第二次作低 64 位（80 位全宽随机）——同 seed 必得同一 key 序列（可复现），key 天然非连续
 - num 为正整数、不设上限，规模由使用者自行权衡（put/get 每条 entry 独占一块 value 缓冲，条数超过 buffercount 的任务按 build failed 跳过）
 - offset/length 为本批全部 entry 共用值
 - value 走缺省规则（同上：testmode=1 系统生成种子串）
@@ -28,13 +28,14 @@ value 是固定字段（op ns key offset length）之后的剩余全部内容，
 ns 字段的 nsid 置换（数字 nsid → ns_name）：
 - 适用场景：上游产出的 input 中 ns 位置写的是数字 nsid（如 1542551），而链路按 ns 名字哈希派生 kvnsid——工具读入 input 时查 test config 的置换表，把数字换成 ns_name 再进链路，保证与对端命名空间对齐
 - 配置：test config 增加一行 `ns_id_to_name = [{1542551,ns_1},{18544135,ns_2}]`，支持配置多对（对间逗号可省略；`[]` 为显式空表）；id 必须纯数字，name 须非空且不含 {}[], 字符；重复 id 启动报错
-- 置换规则：ns 字段为纯数字时视为 nsid，命中映射后立即置换为对应 ns_name——单 key 行、手工 batch 头、生成式 batch 头三处均生效；表未配置或该 nsid 无对应项，input 解析直接报错（打印行号与原文行）
+- 置换规则：ns 字段为纯数字时视为 nsid，命中映射后立即置换为对应 ns_name——单 key 行、手工 batch 头、生成式 batch 头三处均生效；nsid=/nsid 关键字（仅 batch 头）是数字 nsid 的显式写法，值必须纯数字，置换规则与 ns=<数字> 完全一致；表未配置或该 nsid 无对应项，input 解析直接报错（打印行号与原文行）
 - 非数字的 ns 名（如 tenant）不做置换，直通用
 - 示例：input 写 `exist 1542551 9999999999999991`、conf 配 `ns_id_to_name = [{1542551,ns_1}]`，实际请求的 ns 为 ns_1（明细日志 ns (ns_1) 字段可核对）
 
 通用规则：
 - optype: get put exist delete，操作符只认这几个，大小写敏感
 - ns 是请求级 namespace 名，须写对端实际 namespace 名；为纯数字时视为 nsid 按置换表处理（见上文"ns 字段的 nsid 置换"）
+- key 为 80 位内十进制非负整数（上限 2^80-1 = 1208925819614629174706175）：低 64 位与高 16 位共同参与 key 哈希（低位相同、高位不同的 key 互不碰撞），全 0 与超 80 位启动报错；生成式 batch 随机 key 同为 80 位全宽（高 16 位随机参与）
 - offset 须 512 字节对齐（协议硬约束，违反启动报错，单 key 与 batch/生成式批同校验）；length 支持非 512 整数倍下发，是否接受由对端协议层按版本裁决
 - 命令与命令之间可插入 sleep x 模拟脉冲，所有线程同步暂停 X 秒
 - 任何非法输入数据都不会跳过或静默继续，直接返回启动错误，由管理员修正后重新启动

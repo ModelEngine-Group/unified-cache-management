@@ -563,8 +563,11 @@ bool Scheduler::buildTaskRequest(const OrcTask &task, int testmode,
     for (std::size_t index = 0; index < task.entries.size(); ++index) {
         const RequestOrc &orc = task.entries[index];
 
-        // key 低 64 位十进制串走 KeyResolver 字符串分支（请求级 ns 才生效）
-        kv::CacheKey key = kv::CacheKey::FromString(std::to_string(orc.keyLow64));
+        // key 以完整 80 位数值串走 KeyResolver 字符串分支（请求级 ns 才生效）：bit64-79 一并
+        // 参与哈希，低位相同高位不同的 key 不再碰撞；生成式批 keyHigh16=0 时串与 64 位口径一致
+        const unsigned __int128 fullKey =
+            (static_cast<unsigned __int128>(orc.keyHigh16) << 64) | orc.keyLow6;
+        kv::CacheKey key = kv::CacheKey::FromString(fmt::format("{}", fullKey));4
 
         // exist/delete 走 keys-only 接口：不占数据缓冲块、无基准与读回
         if (IsKeyOnlyOp(task.op)) {
