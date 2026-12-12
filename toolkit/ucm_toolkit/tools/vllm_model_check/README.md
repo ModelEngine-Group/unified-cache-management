@@ -1,14 +1,15 @@
 # vLLM MRV2 Parallel Model-Check
 
 Run vLLM 0.34.0 EngineCore with the UCM connector and local model metadata.
-The same fixed deployments support two ways to check KV transfers.
+The fixed deployment matrix uses the native v1 UcmPipelineStore on both
+platforms. Each Worker allocates its KV tensors on its own device. A missing
+device, incompatible profile or unavailable native Store fails the run.
 
-| KV device | Platform | Connector | Transfer path |
-| --- | --- | --- | --- |
-| CPU (default) | Ascend or CUDA simulation | v1 or v2 | File-backed mock Store with pointer checks and write audits |
-| NPU | Ascend hardware | v1 | Real NPU tensors, device events and UcmPipelineStore |
-
-`--connector v2` requires UCM's v2 Connector module in the Python environment.
+| Entry point | KV tensors | Store |
+| --- | --- | --- |
+| Ascend deployments | NPU | Cache or Cache\|Posix |
+| CUDA deployments | GPU | Cache or Cache\|Posix |
+| Opt-in lifetime and fault diagnostics | CPU | File-backed mock Store |
 
 Use `ucm-toolkit run vllm-model-check --help` after installing the toolkit.
 For the source commands below, run from the repository root and set:
@@ -26,11 +27,12 @@ export PYTHONPATH="$PWD/toolkit:$PWD${PYTHONPATH:+:$PYTHONPATH}"
 2. `executor.py` supplies a KV budget for the synthetic workload. vLLM's
    MultiprocExecutor starts one Worker per rank, sends steps over its message
    queues, and aggregates Worker replies. EngineCore handles the PP batch queue.
-   `parallel.py` uses Gloo for TP, PP, PCP and DCP groups in both modes.
-   There is no HCCL collective or model activation transfer.
+   `parallel.py` uses Gloo for TP, PP, PCP and DCP groups on all platforms.
+   The harness sends no model activations and uses neither HCCL nor NCCL.
 3. `worker.py` builds each PP stage on meta and allocates MRV2 KV views via
    `native_cache.py`. It simulates the layer writes and calls the real KV
-   connector hooks. Only CPU runs install the Store adapters in `mock_store.py`.
+   connector hooks. Device runs check the Store class, pipeline, device index
+   and event synchronization on every rank.
 4. `verifier.py` snapshots the cold prefix, including the State checkpoint
    handed off by the Scheduler. Changing token 0 must produce zero external
    hits. For the hot request the harness clears local prefix reuse, fills KV
@@ -142,18 +144,24 @@ including `config.json`. External draft aliases use the same lookup.
 A missing alias skips the affected case. Missing files and checksum
 mismatches fail it.
 
-## Run checks
+## Run the deployment matrix
 
-Set `TRITON_ASCEND_ARCH` for the installed vLLM-Ascend build. Ascend profiles
+Install UCM with native Cache and Posix support for the target platform.
+Make one accelerator visible per local rank (`TP × PP × PCP`).
+On Ascend, set `TRITON_ASCEND_ARCH` for the installed vLLM-Ascend build. Ascend profiles
 `a2`, `a3` (default) and `950dt` select A2, A3 and A5 respectively.
 The legacy `smoke` name selects A2. If set, `UCM_MODEL_CHECK_ASCEND_SOC`
 must agree with the profile. CUDA defaults to capability `9.0`.
+The selected CUDA capability must match every participating device.
+The platform determines the KV device. If set, `UCM_MODEL_CHECK_KV_DEVICE`
+must match it (`npu` or `cuda`). The matrix requires `UCM_MODEL_CHECK_CONNECTOR=v1`,
+which is the default.
 
 ```bash
-export UCM_MODEL_CHECK_CONNECTOR=v1
+# A2 Qwen3.8-27B uses two NPUs and MTP3.
 export UCM_MODEL_CHECK_PLATFORM=ascend
 export UCM_MODEL_CHECK_ASCEND_PROFILE=a2
-python -m pytest -vs toolkit/tests/test_parallel_model_check.py -k a2-kimi-k3
+python -m pytest -vs toolkit/tests/test_parallel_model_check.py -k a2-qwen3.8-27b
 python -m pytest -vs toolkit/tests/test_parallel_model_check.py -m speculative
 
 # On a CUDA stack
@@ -166,20 +174,9 @@ The defaults are 4096 tokens, a 2048-token batch budget and four aligned
 chunks. Override them with `UCM_MODEL_CHECK_TOKENS`,
 `UCM_MODEL_CHECK_BATCH_TOKENS` and `UCM_MODEL_CHECK_AUTO_ALIGN_CHUNKS`.
 
-### Real NPU copies
+### Native Store settings
 
-Use an Ascend build of vLLM, torch-npu and UCM with the native Cache and
-Posix stores installed. Make one NPU visible per local rank (`TP × PP × PCP`).
-For example, the A2 Qwen3.8-27B case uses two NPUs and MTP3.
-
-```bash
-UCM_MODEL_CHECK_CONNECTOR=v1 UCM_MODEL_CHECK_PLATFORM=ascend \
-UCM_MODEL_CHECK_ASCEND_PROFILE=a2 UCM_MODEL_CHECK_KV_DEVICE=npu \
-python -m pytest -vs toolkit/tests/test_parallel_model_check.py -k a2-qwen3.8-27b
-```
-
-The runner selects `--platform ascend --kv-device npu`. The default pipeline
-is `Cache` for PP1 and `Cache|Posix` for PP>1, where the Scheduler queries
+The default pipeline is `Cache` for PP1 and `Cache|Posix` for PP>1, where the Scheduler queries
 other stages through shared Posix storage. Set
 `UCM_MODEL_CHECK_STORE_PIPELINE='Cache|Posix'` or pass
 `--store-pipeline 'Cache|Posix'` to include Posix on PP1. The generated config
@@ -189,16 +186,39 @@ Set `TMPDIR` to choose a filesystem with enough space. A custom
 Use isolated storage for a cold start.
 
 Check each rank's device and pipeline log and the final `verified_bytes`.
-The NPU run checks restored bytes. Pointer bounds, duplicate-write audits,
-missing-key injection and artificial IO delays require the CPU mock Store.
 
-### Custom diagnostics
+### CPU lifetime and fault diagnostics
 
-Pass runner arguments through `UCM_MODEL_CHECK_ARGS` and select
-`-k test_custom_parallel_model_check`, or invoke
-`python -m ucm_toolkit.tools.vllm_model_check.run` directly. Startup rejection
-(`--expect-reject`), missing keys (`--partial-miss`) and load guards
-(`--verify-load-guards`) remain available for targeted v1 diagnostics.
+The fixed cases never load the mock Store. To run one diagnostic, use
+`--platform ascend-sim --ascend-soc A2` or
+`--platform cuda-sim --cuda-capability 9.0` with a matching software stack.
+Supply at least one of the diagnostic flags below. Code for host simulation,
+the mock Store and injected faults lives in [diagnostics/](diagnostics/).
+
+| Flag | What it checks |
+| --- | --- |
+| `--dump-delay-polls 64` | Source blocks survive abort until Dump completes |
+| `--load-delay-polls 4` | Pending Load destinations stay reserved during another prefill |
+| `--partial-miss pp-stage` | A missing stage truncates the hit (PP>1, DCP1) |
+| `--partial-miss dcp-shard` | A missing shard truncates the hit (DCP>1, PP1) |
+| `--verify-load-guards` | Pages outside the Load remain poisoned |
+| `--audit-writes` | Pointer ranges, missing shards, conflicting or duplicate writes |
+| `--expect-reject REGEX` | Startup fails for the expected reason |
+
+For example, run an async Load diagnostic with local A2 metadata.
+
+```bash
+python -m ucm_toolkit.tools.vllm_model_check.run \
+  --platform ascend-sim --ascend-soc A2 --connector v1 \
+  --model "$UCM_V2_MODEL_ROOT/ascend/qwen3.8-27b" --trust-remote-code \
+  --tp 2 --quantization ascend --dtype bfloat16 --auto-align-chunks 4 \
+  --no-use-layerwise --load-delay-polls 4
+```
+
+Alternatively, pass these runner arguments through `UCM_MODEL_CHECK_ARGS`
+and select `-k test_custom_parallel_model_check`. CPU runs audit writes
+automatically after cold prefill. The v2 adapter requires an external v2
+Connector installation and supports write audits and startup rejection.
 
 For an asynchronous v1 Dump path, add `--dump-delay-polls 64` to a GLM-5.3
 runner command. The harness requires a pending Dump when it schedules a

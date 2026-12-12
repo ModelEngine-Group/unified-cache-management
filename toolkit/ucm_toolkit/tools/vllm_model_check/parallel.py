@@ -25,7 +25,7 @@ class RankCoords:
 
 
 def init_groups(engine, rank, local_rank, rendezvous, cleanup):
-    """Use host collectives even when local KV buffers live on an NPU."""
+    """Use host collectives for local NPU, CUDA and CPU KV buffers."""
     from vllm.distributed import (
         init_distributed_environment,
         initialize_model_parallel,

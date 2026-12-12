@@ -25,7 +25,8 @@ See the [sglang-model-check README](ucm_toolkit/tools/sglang_model_check/README.
 for usage and validation scope.
 
 `vllm-model-check` checks MRV2 parallel KV layout and UCM cache roundtrips
-through EngineCore. CPU runs use a mock Store. Ascend NPU runs use the real
-v1 UcmPipelineStore. Both use vLLM 0.34.0 and local model metadata. See the
+through vLLM 0.34.0 EngineCore using local model metadata. Fixed Ascend
+and CUDA deployments use the native v1 UcmPipelineStore. CPU diagnostics
+use a mock Store for lifetime and fault checks. See the
 [vllm-model-check README](ucm_toolkit/tools/vllm_model_check/README.md)
 for setup and matrix commands.

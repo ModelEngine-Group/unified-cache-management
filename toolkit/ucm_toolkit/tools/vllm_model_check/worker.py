@@ -29,34 +29,12 @@ class _WorkerKVRuntime:
     pending_mamba_copy: list[Any]
 
 
-def _register_connector_staging_buffers(buffers, worker) -> None:
-    """Register live connector-owned staging buffers (e.g. HLA PLE pack buffer)."""
-    candidates = (
-        list(worker.sub_connectors) if hasattr(worker, "sub_connectors") else [worker]
-    )
-    for candidate in candidates:
-        inner = getattr(candidate, "connector", candidate)
-        layout = getattr(inner, "kv_cache_layout", None)
-        if layout is None or not hasattr(layout, "_ple_stage"):
-            continue
-
-        def _ple_stage_ranges(bound_layout=layout) -> list[tuple[int, int]]:
-            stage = getattr(bound_layout, "_ple_stage", None)
-            if stage is None or not stage.numel():
-                return []
-            return [(int(stage.data_ptr()), int(stage.numel() * stage.element_size()))]
-
-        buffers.register_dynamic_provider(_ple_stage_ranges)
-
-
 def _build_worker_kv_runtime(
     engine,
     worker_config,
     views: dict,
     *,
     connector_version: str,
-    kv_device,
-    buffers,
 ) -> _WorkerKVRuntime:
     """Create the worker connector and wrap it with MRV2's real KVConnector."""
     from .verifier import apply_mamba_align_precopy
@@ -64,12 +42,10 @@ def _build_worker_kv_runtime(
     from vllm.v1.worker.gpu.kv_connector import get_kv_connector
 
     worker = get_kv_transfer_group()
-    if connector_version == "v2" and kv_device.type == "cpu":
+    if connector_version == "v2":
         _find_ucm_connector(worker).connector_worker._device = None
 
     runner_kv = get_kv_connector(engine, views)
-    if buffers is not None:
-        _register_connector_staging_buffers(buffers, worker)
 
     pending_mamba_copy: list[Any] = []
     copy_mamba_after_load = False
@@ -132,12 +108,11 @@ class ModelCheckWorker(WorkerBase):
         self.pending_step = None
 
     def init_device(self):
-        self.device = torch.device("cpu")
-        if self.args.platform in ("ascend", "cuda"):
-            accelerator = torch.device(self.device_config.device_type, self.local_rank)
-            self.current_platform.set_device(accelerator)
-            if self.args.kv_device == "npu":
-                self.device = accelerator
+        if self.args.kv_device == "cpu":
+            self.device = torch.device("cpu")
+        else:
+            self.device = torch.device(self.args.kv_device, self.local_rank)
+            self.current_platform.set_device(self.device)
         init_groups(
             self.vllm_config,
             self.rank,
@@ -188,7 +163,7 @@ class ModelCheckWorker(WorkerBase):
         self.cache_config.cache_hit_alignment_tokens = config.cache_hit_alignment_tokens
         buffers = None
         if self.device.type == "cpu":
-            from .mock_store import BufferRegistry, open_mock_store
+            from .diagnostics.mock_store import BufferRegistry, open_mock_store
 
             buffers = BufferRegistry()
             self.backing = open_mock_store(self.args, self.cleanup, self.rank, buffers)
@@ -196,7 +171,7 @@ class ModelCheckWorker(WorkerBase):
         self.cleanup.callback(ensure_kv_transfer_shutdown)
         self.views = native_cache.allocate_views(self.vllm_config, config, self.device)
         if buffers is not None:
-            verifier.register_kv_buffers(self.views, buffers)
+            buffers.register_views(self.views)
         for name, target in attn_utils.get_shared_kv_cache_layers(
             self.vllm_config
         ).items():
@@ -208,24 +183,24 @@ class ModelCheckWorker(WorkerBase):
             config,
             self.views,
             connector_version=self.args.connector,
-            kv_device=self.device,
-            buffers=buffers,
         )
-        if self.device.type == "npu":
+        if buffers is not None:
+            buffers.register_staging(self.runtime.worker)
+        else:
             from ucm.store.pipeline.connector import UcmPipelineStore
 
             inner = _find_ucm_connector(self.runtime.worker).connector
             if not isinstance(inner.store, UcmPipelineStore):
-                raise RuntimeError("NPU mode requires a real UcmPipelineStore")
+                raise RuntimeError("Device mode requires a real UcmPipelineStore")
             pipeline = inner.connector_configs[0]["ucm_connector_config"][
                 "store_pipeline"
             ]
             if pipeline not in ("Cache", "Cache|Posix") or not inner.enable_event_sync:
                 raise RuntimeError(
-                    "NPU mode requires Cache or Cache|Posix with device events"
+                    "Device mode requires Cache or Cache|Posix with device events"
                 )
             if self.args.pp > 1 and pipeline != "Cache|Posix":
-                raise RuntimeError("NPU PP requires Cache|Posix")
+                raise RuntimeError("PP requires Cache|Posix")
             if inner.device_id != self.local_rank:
                 raise RuntimeError(
                     f"Unexpected Store device {inner.device_id} for {self.device}"
@@ -262,8 +237,8 @@ class ModelCheckWorker(WorkerBase):
         elif phase in ("cold", "hot"):
             verifier.poison_native_kv(self.views)
             # A Store copy stream must never race the initial poison fill.
-            if self.device.type == "npu":
-                torch.npu.synchronize(self.device)
+            if self.device.type != "cpu":
+                torch.get_device_module(self.device).synchronize(self.device)
 
     def pending_blocks(self, tables, load):
         if load:

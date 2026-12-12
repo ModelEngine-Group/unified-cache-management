@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Pytest entry points for MRV2 parallel verification on CPU or NPU."""
+"""Pytest entry points for MRV2 deployment matrix with native Ascend and CUDA Store transfers."""
 
 from __future__ import annotations
 
@@ -59,13 +59,6 @@ def offline_env() -> dict[str, str]:
         "TRANSFORMERS_OFFLINE": "1",
         "MODELSCOPE_OFFLINE": "1",
     }
-
-
-def selected_connector() -> str:
-    connector = os.environ.get("UCM_MODEL_CHECK_CONNECTOR", "v1")
-    if connector not in ("v1", "v2"):
-        raise ValueError(f"UCM_MODEL_CHECK_CONNECTOR must be v1 or v2, got {connector!r}")
-    return connector
 
 
 def selected_platform() -> str:
@@ -637,10 +630,6 @@ def test_custom_parallel_model_check():
 def test_parallel_roundtrip_matrix(platform, profile, case):
     if selected_platform() != platform:
         pytest.skip(f"Select {platform} to run this deployment")
-    kv_device = os.environ.get("UCM_MODEL_CHECK_KV_DEVICE", "cpu")
-    pipeline = os.environ.get("UCM_MODEL_CHECK_STORE_PIPELINE")
-    if kv_device == "npu" and platform != "ascend":
-        pytest.fail("NPU KV requires UCM_MODEL_CHECK_PLATFORM=ascend")
     if platform == "ascend":
         selected = os.environ.get("UCM_MODEL_CHECK_ASCEND_PROFILE", "a3")
         if selected == "smoke":
@@ -650,15 +639,24 @@ def test_parallel_roundtrip_matrix(platform, profile, case):
         soc = ASCEND_SOC[selected]
         if os.environ.get("UCM_MODEL_CHECK_ASCEND_SOC", soc) != soc:
             pytest.fail(f"The {selected} profile requires UCM_MODEL_CHECK_ASCEND_SOC={soc}")
-        runtime = "ascend" if kv_device == "npu" else "ascend-sim"
-        platform_args = ["--platform", runtime, "--ascend-soc", soc]
+        kv_device = "npu"
+        platform_args = ["--ascend-soc", soc]
     else:
         selected = os.environ.get("UCM_MODEL_CHECK_CUDA_CAPABILITY", "9.0")
         if selected not in CUDA_CASES:
             pytest.fail(f"No CUDA deployments for capability {selected!r}")
-        platform_args = ["--platform", "cuda-sim", "--cuda-capability", selected]
+        kv_device = "cuda"
+        platform_args = ["--cuda-capability", selected]
     if selected != profile:
         pytest.skip(f"Select the {profile} profile to run this deployment")
+
+    if os.environ.get("UCM_MODEL_CHECK_CONNECTOR", "v1") != "v1":
+        pytest.fail("The deployment matrix requires the v1 UcmPipelineStore connector")
+    if os.environ.get("UCM_MODEL_CHECK_KV_DEVICE", kv_device) != kv_device:
+        pytest.fail(
+            f"The {platform} matrix requires {kv_device} KV tensors. "
+            "Use the custom diagnostics entry point for CPU fault injection."
+        )
 
     env = offline_env()
     for name, value in (
@@ -675,9 +673,10 @@ def test_parallel_roundtrip_matrix(platform, profile, case):
         sys.executable,
         "-m",
         RUNNER,
-        *platform_args,
+        "--platform", platform,
         "--kv-device", kv_device,
-        "--connector", selected_connector(),
+        *platform_args,
+        "--connector", "v1",
         "--trust-remote-code",
         "--model", str(resolve_local_model(platform, case.model_id)),
         "--tp", str(case.tp),
@@ -690,7 +689,7 @@ def test_parallel_roundtrip_matrix(platform, profile, case):
         "--use-layerwise" if case.layerwise else "--no-use-layerwise",
         *case.flags,
     ]
-    if pipeline:
+    if pipeline := os.environ.get("UCM_MODEL_CHECK_STORE_PIPELINE"):
         cmd.extend(["--store-pipeline", pipeline])
     if case.ep:
         cmd.append("--enable-expert-parallel")

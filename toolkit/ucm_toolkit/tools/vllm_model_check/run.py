@@ -161,16 +161,19 @@ def parse_args(argv: list[str] | None = None):
     )
     parser.add_argument(
         "--kv-device",
-        choices=("cpu", "npu"),
-        default="cpu",
-        help="memory used for KV tensors (default: cpu)",
+        choices=("cpu", "npu", "cuda"),
+        help="assert the platform's KV device (CPU is only for -sim diagnostics)",
     )
     parser.add_argument(
         "--store-pipeline",
         choices=("Cache", "Cache|Posix"),
-        help="native NPU pipeline (defaults to Cache|Posix for PP, Cache otherwise)",
+        help="native device pipeline (defaults to Cache|Posix for PP, Cache otherwise)",
     )
-    parser.add_argument("--cuda-capability", metavar="MAJOR.MINOR")
+    parser.add_argument(
+        "--cuda-capability",
+        metavar="MAJOR.MINOR",
+        help="required capability of each CUDA worker, or simulated capability for diagnostics",
+    )
     parser.add_argument(
         "--ascend-soc", help="installed vllm-ascend SoC family, e.g. A2"
     )
@@ -252,6 +255,11 @@ def parse_args(argv: list[str] | None = None):
     parser.add_argument("--speculative-config", type=json.loads)
     parser.add_argument("--trust-remote-code", action="store_true")
     parser.add_argument(
+        "--audit-writes",
+        action="store_true",
+        help="run a CPU diagnostic for missing shards, conflicts and duplicate writes",
+    )
+    parser.add_argument(
         "--allow-duplicate-writes",
         action="store_true",
         help="allow identical duplicate cross-rank writes instead of failing audit",
@@ -323,13 +331,36 @@ def parse_args(argv: list[str] | None = None):
         parser.error("cuda-sim requires --cuda-capability, e.g. 9.0")
     if args.platform == "ascend-sim" and not args.ascend_soc:
         parser.error("ascend-sim requires --ascend-soc, e.g. A2")
-    if args.platform in ("cuda", "ascend") and args.cuda_capability:
-        parser.error("Real platforms discover CUDA capability from the device")
-    if args.kv_device == "npu":
-        if args.platform != "ascend" or args.connector != "v1":
-            parser.error("NPU KV requires --platform ascend --connector v1")
-        if args.partial_miss or args.dump_delay_polls or args.load_delay_polls:
-            parser.error("Fault injection requires the CPU mock Store")
+    if args.cuda_capability and not args.platform.startswith("cuda"):
+        parser.error("--cuda-capability requires cuda or cuda-sim")
+    if args.ascend_soc and not args.platform.startswith("ascend"):
+        parser.error("--ascend-soc requires ascend or ascend-sim")
+    device = {"ascend": "npu", "cuda": "cuda"}.get(args.platform, "cpu")
+    if args.kv_device and args.kv_device != device:
+        parser.error(f"--platform {args.platform} requires --kv-device {device}")
+    args.kv_device = device
+    inject_fault = args.partial_miss or args.dump_delay_polls or args.load_delay_polls
+    if device == "cpu":
+        if args.store_pipeline:
+            parser.error("--store-pipeline requires a real device")
+        if not (
+            inject_fault
+            or args.verify_load_guards
+            or args.expect_reject
+            or args.audit_writes
+        ):
+            parser.error(
+                "CPU simulation is reserved for diagnostics. Choose --dump-delay-polls, "
+                "--load-delay-polls, --partial-miss, --verify-load-guards, "
+                "--audit-writes or --expect-reject"
+            )
+    else:
+        if args.connector != "v1":
+            parser.error("Real Store transfers require --connector v1")
+        if inject_fault or args.audit_writes or args.allow_duplicate_writes:
+            parser.error(
+                "Fault injection and write audits require ascend-sim or cuda-sim"
+            )
         if args.store_pipeline and args.ucm_config:
             parser.error("Choose either --ucm-config or --store-pipeline")
         if not args.ucm_config:
@@ -340,8 +371,6 @@ def parse_args(argv: list[str] | None = None):
             args.store_pipeline = args.store_pipeline or (
                 "Cache|Posix" if args.pp > 1 else "Cache"
             )
-    elif args.store_pipeline:
-        parser.error("--store-pipeline requires --kv-device npu")
     return args
 
 
@@ -354,50 +383,6 @@ def _find_ucm_connector(connector):
             ):
                 return child
     return connector
-
-
-def _check_partial_miss(
-    args,
-    backing,
-    core,
-    prompt,
-    hit_alignment,
-    connector_block,
-):
-    """Remove the commit marker of exactly one key from an otherwise warm prefix."""
-    shards = args.dcp
-    missing_idx = (hit_alignment // connector_block + 1) * shards - 1
-    candidates = []
-    for namespace, keys in backing.prefix_lookups:
-        if args.partial_miss == "pp-stage" and not namespace.name.startswith("pp_1_"):
-            continue
-        if len(keys) > missing_idx and all(
-            backing.is_v1_committed(namespace, key) for key in keys[: missing_idx + 1]
-        ):
-            candidates.append((namespace, keys[missing_idx]))
-    if not candidates:
-        raise AssertionError(
-            f"No committed {args.partial_miss} key at index {missing_idx}"
-        )
-    namespace, missing_key = candidates[0]
-    if not namespace.resolve().is_relative_to(backing.root.resolve()):
-        raise AssertionError(
-            f"Partial-miss key is outside the scratch Store: {namespace}"
-        )
-    marker = namespace / f"{missing_key.hex()}.committed"
-    hidden = marker.with_suffix(".hidden")
-    backing.prefix_lookups = None
-    marker.rename(hidden)
-    try:
-        req = _make_request(core, "partial", prompt)
-        matched, _ = core.scheduler.connector.get_num_new_matched_tokens(req, 0)
-        if matched != hit_alignment:
-            raise AssertionError(
-                f"Partial {args.partial_miss} miss: expected {hit_alignment} tokens, "
-                f"got {matched} with {missing_key.hex()} missing in {namespace.name}"
-            )
-    finally:
-        hidden.rename(marker)
 
 
 def _make_request(core, phase, prompt):
@@ -465,41 +450,6 @@ def _step(core):
     core.post_step(executed)
 
 
-def _overlap(core, request, prompt, *, load):
-    from vllm.v1.request import RequestStatus
-
-    scheduler = core.scheduler
-    if load and request.status != RequestStatus.WAITING_FOR_REMOTE_KVS:
-        raise AssertionError("Expected an outstanding hot Load")
-    tables = scheduler.kv_cache_manager.get_block_ids(request.request_id)
-    pending = core.collective_rpc("pending_blocks", args=(tables, load))
-    protected = set().union(*pending)
-    if not protected:
-        raise AssertionError("No pending transfer before overlap")
-    if not load:
-        core.abort_requests([request.request_id])
-    pool = scheduler.kv_cache_manager.block_pool
-    if any(pool.blocks[block].ref_cnt <= 0 for block in protected):
-        raise AssertionError(f"Released blocks with outstanding IO: {protected}")
-
-    probe_prompt = list(prompt)
-    probe_prompt[0] = (
-        probe_prompt[0] + 2 + int(load)
-    ) % core.vllm_config.model_config.get_vocab_size()
-    probe = _make_request(core, "overlap", probe_prompt)
-    core.add_request(probe)
-    _step(core)
-    if probe.num_computed_tokens == 0:
-        raise AssertionError("The overlap request received no prefill tokens")
-    if load and request.status != RequestStatus.WAITING_FOR_REMOTE_KVS:
-        raise AssertionError("Hot request stopped waiting during the overlap step")
-    probe_tables = scheduler.kv_cache_manager.get_block_ids(probe.request_id)
-    reused = protected.intersection(block for table in probe_tables for block in table)
-    if reused:
-        raise AssertionError(f"Overlap reused blocks with outstanding IO: {reused}")
-    core.abort_requests([probe.request_id])
-
-
 def _run_phase(core, args, phase, prompt, expected_hit):
     import time
 
@@ -510,13 +460,16 @@ def _run_phase(core, args, phase, prompt, expected_hit):
     core.add_request(request)
     ends = []
     delay = args.load_delay_polls + args.dump_delay_polls
+    if delay:
+        from .diagnostics.checks import check_overlap
+
     deadline = time.monotonic() + 300
     steps = 0
     while True:
         _step(core)
         steps += 1
         if steps == 1 and phase == "hot" and args.load_delay_polls:
-            _overlap(core, request, prompt, load=True)
+            check_overlap(core, request, prompt, load=True)
         computed = request.num_computed_tokens
         if computed and (not ends or ends[-1] != computed):
             ends.append(computed)
@@ -543,7 +496,7 @@ def _run_phase(core, args, phase, prompt, expected_hit):
             f"{phase} hit mismatch: local={local}, external={external}, expected={expected}"
         )
     if phase == "cold" and args.dump_delay_polls:
-        _overlap(core, request, prompt, load=False)
+        check_overlap(core, request, prompt, load=False)
     else:
         core.abort_requests([request.request_id])
 
@@ -559,7 +512,6 @@ def _run_phase(core, args, phase, prompt, expected_hit):
 
 def _roundtrip(core, args, cleanup, backing):
     from math import lcm
-    from .verifier import audit_writes
 
     engine = core.vllm_config
     scheduler = core.scheduler
@@ -647,6 +599,8 @@ def _roundtrip(core, args, cleanup, backing):
 
     audit = None
     if backing is not None:
+        from .diagnostics.checks import audit_writes
+
         audit = audit_writes(
             backing.audit_dir,
             allow_duplicate_writes=args.allow_duplicate_writes,
@@ -671,7 +625,9 @@ def _roundtrip(core, args, cleanup, backing):
     if args.partial_miss:
         if expected_hit <= alignment:
             raise ValueError("--partial-miss requires two warm chunks")
-        _check_partial_miss(args, backing, core, hot, alignment, connector_block)
+        from .diagnostics.checks import check_partial_miss
+
+        check_partial_miss(args, backing, core, hot, alignment, connector_block)
     verified = sum(item["verified_bytes"] for item in results)
     if not verified:
         raise AssertionError("No KV bytes were verified")
@@ -702,7 +658,7 @@ def _bootstrap(args):
 
         boot_patch.install_hook()
     if args.platform in ("cuda-sim", "ascend-sim"):
-        from .host_runtime import install
+        from .diagnostics.host_runtime import install
 
         if args.platform == "ascend-sim":
             install("npu", args.ascend_soc.upper())
@@ -713,10 +669,9 @@ def _bootstrap(args):
             import torch_npu  # noqa: F401
         from vllm.platforms import current_platform
 
-        expected = "npu" if args.platform == "ascend" else "cuda"
-        if current_platform.device_type != expected:
+        if current_platform.device_type != args.kv_device:
             raise RuntimeError(
-                f"Expected {expected}, got {current_platform.device_type}"
+                f"Expected {args.kv_device}, got {current_platform.device_type}"
             )
     if args.platform.startswith("ascend"):
         from vllm_ascend.utils import adapt_patch
@@ -735,28 +690,38 @@ def run(args, cleanup):
         from vllm_ascend.ascend_config import init_ascend_config
 
         init_ascend_config(config)
-    if args.kv_device == "npu":
+    if args.kv_device != "cpu":
         import torch
 
-        from vllm_ascend.device.device_config import get_ascend_device_type
+        workers = config.parallel_config.world_size
+        count = torch.get_device_module(args.kv_device).device_count()
+        if count < workers:
+            raise ValueError(
+                f"Need {workers} visible {args.kv_device} devices, got {count}"
+            )
+        if args.ascend_soc:
+            from vllm_ascend.device.device_config import get_ascend_device_type
 
-        soc = get_ascend_device_type().name
-        if args.ascend_soc and args.ascend_soc.upper() != soc:
-            raise ValueError(
-                f"Requested {args.ascend_soc}, installed Ascend build is {soc}"
-            )
-        count = torch.npu.device_count()
-        if count < config.parallel_config.world_size:
-            raise ValueError(
-                f"Need one NPU per worker ({config.parallel_config.world_size}), got {count}"
-            )
+            soc = get_ascend_device_type().name
+            if args.ascend_soc.upper() != soc:
+                raise ValueError(
+                    f"Requested {args.ascend_soc}, installed Ascend build is {soc}"
+                )
+        if args.cuda_capability:
+            for rank in range(workers):
+                major, minor = torch.cuda.get_device_capability(rank)
+                actual = f"{major}.{minor}"
+                if actual != args.cuda_capability:
+                    raise ValueError(
+                        f"CUDA device {rank} has capability {actual}, expected {args.cuda_capability}"
+                    )
 
     from vllm.v1.engine.core import EngineCore
     from .executor import ModelCheckExecutor
 
     backing = None
     if args.kv_device == "cpu":
-        from .mock_store import BufferRegistry, open_mock_store
+        from .diagnostics.mock_store import BufferRegistry, open_mock_store
 
         backing = open_mock_store(args, cleanup, -1, BufferRegistry())
     core = EngineCore(config, executor_class=ModelCheckExecutor, log_stats=False)

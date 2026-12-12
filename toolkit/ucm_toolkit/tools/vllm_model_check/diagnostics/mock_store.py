@@ -2,7 +2,7 @@
 """Shared cross-process byte store with thin v1 and v2 mock adapters.
 
 Both v1 and v2 connectors write real bytes from CPU KV pointers into the same
-file-backed repository, while recording per-rank write audits so rank 0 can
+file-backed repository, while recording per-rank write audits so EngineCore can
 detect out-of-bounds pointers, missing shards, and duplicate replica writes.
 """
 
@@ -34,6 +34,48 @@ class BufferRegistry:
             return
         self._ranges.append((int(base_ptr), int(base_ptr) + int(num_bytes)))
         self._ranges.sort()
+
+    def register_views(self, views: dict[str, Any]) -> None:
+        """Register every unique storage backing allocated by the native MRV2 runner."""
+        from ..verifier import view_components
+
+        seen = set()
+        for view in views.values():
+            for tensor in view_components(view):
+                if tensor.device.type != "cpu":
+                    raise ValueError("Mock Store cannot register device pointers")
+                storage = tensor.untyped_storage()
+                ptr = int(storage.data_ptr())
+                if ptr not in seen:
+                    seen.add(ptr)
+                    self.register(ptr, int(storage.nbytes()))
+
+    def register_staging(self, worker) -> None:
+        """Register live connector-owned staging buffers (e.g. HLA PLE pack buffer)."""
+        candidates = (
+            list(worker.sub_connectors)
+            if hasattr(worker, "sub_connectors")
+            else [worker]
+        )
+        for candidate in candidates:
+            inner = getattr(candidate, "connector", candidate)
+            layout = getattr(inner, "kv_cache_layout", None)
+            if layout is None or not hasattr(layout, "_ple_stage"):
+                continue
+
+            def _ple_stage_ranges(bound_layout=layout) -> list[tuple[int, int]]:
+                stage = getattr(bound_layout, "_ple_stage", None)
+                if stage is None or not stage.numel():
+                    return []
+                if stage.device.type != "cpu":
+                    raise ValueError(
+                        "Mock Store cannot register device staging buffers"
+                    )
+                return [
+                    (int(stage.data_ptr()), int(stage.numel() * stage.element_size()))
+                ]
+
+            self.register_dynamic_provider(_ple_stage_ranges)
 
     def register_dynamic_provider(self, provider) -> None:
         """Register a callback returning live (base_ptr, num_bytes) staging buffers."""

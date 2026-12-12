@@ -24,7 +24,7 @@ def build_kv_transfer_config(args, store_root: Path):
         if args.ucm_config:
             extra = {"UCM_CONFIG_FILE": str(args.ucm_config.resolve())}
         else:
-            real_store = args.kv_device == "npu"
+            real_store = args.kv_device != "cpu"
             extra = {
                 "use_layerwise": args.use_layerwise,
                 "enable_event_sync": real_store,
