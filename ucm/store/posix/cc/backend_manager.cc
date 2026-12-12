@@ -276,14 +276,24 @@ Expected<BackendManager::BackendAttempt> BackendManager::PrimaryBackend(
 }
 
 Expected<BackendManager::BackendAttempt> BackendManager::SelectNextBackend(
-    const Detail::BlockId& blockId, std::vector<std::string>& attempted) const
+    const Detail::BlockId& blockId, std::vector<std::string>& attempted,
+    bool fallbackToPrimary) const
 {
     auto backend = GetBackendForBlock(blockId, attempted);
-    if (!backend) { return backend.Error(); }
-    const size_t index =
-        std::find(storageBackends_.begin(), storageBackends_.end(), backend.Value()) -
-        storageBackends_.begin();
-    attempted.push_back(std::move(backend.Value()));
+    if (backend) {
+        const size_t index =
+            std::find(storageBackends_.begin(), storageBackends_.end(), backend.Value()) -
+            storageBackends_.begin();
+        attempted.push_back(std::move(backend.Value()));
+        return BackendAttempt{index, backendHealth_[index].Generation()};
+    }
+    // Load tasks already dispatched by the scheduler make one best-effort attempt on
+    // the primary backend even when all backends are marked unhealthy.
+    if (!fallbackToPrimary || !attempted.empty() || storageBackends_.empty()) {
+        return backend.Error();
+    }
+    const size_t index = Detail::BlockIdHasher{}(blockId) % storageBackends_.size();
+    attempted.push_back(storageBackends_[index]);
     return BackendAttempt{index, backendHealth_[index].Generation()};
 }
 
@@ -293,6 +303,20 @@ Status BackendManager::CheckHealth() const
         if (health.Healthy()) { return Status::OK(); }
     }
     return Status::StoreUnhealthy();
+}
+
+bool BackendManager::LookupEnabled() const
+{
+    return lookupEnabled_.load(std::memory_order_acquire) && CheckHealth().Success();
+}
+
+void BackendManager::SetLookupEnabled(bool enabled)
+{
+    const bool previous = lookupEnabled_.exchange(enabled, std::memory_order_acq_rel);
+    if (previous == enabled) { return; }
+    UC_WARN_UNLIMITED("[PosixBackend] Store lookup changed to {} (healthy={}).",
+                      enabled ? "ENABLED" : "BYPASSED", CheckHealth().Success());
+    UpdateStoreHealthMetric();
 }
 
 void BackendManager::ProbeBackends(const Detail::StoreHealthConfig& config)
@@ -352,8 +376,7 @@ Status BackendManager::RunGcOp(std::function<Status()> op) const
 // The store is usable while any backend is healthy.
 void BackendManager::UpdateStoreHealthMetric() const
 {
-    UC::Metrics::UpdateStats(NAME_TO_METRIC_ID("posix_store_health"),
-                             CheckHealth().Success() ? 1.0 : 0.0);
+    UC::Metrics::UpdateStats(NAME_TO_METRIC_ID("posix_store_health"), LookupEnabled() ? 1.0 : 0.0);
 }
 
 void BackendManager::RecordResult(const BackendAttempt& attempt, const Status& status) const
@@ -370,7 +393,8 @@ void BackendManager::RecordResult(const BackendAttempt& attempt, const Status& s
 
 bool BackendManager::ShouldRetry(const BackendAttempt& attempt, const Status& status) const
 {
-    if (status == Status::NotFound()) { return false; }
+    if (status == Status::NoSpace()) { return false; }
+    if (status == Status::NotFound()) { return true; }
     RecordResult(attempt, status);
     return status.Failure();
 }

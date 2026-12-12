@@ -418,6 +418,44 @@ TEST(UCHealthBreakerStoreTest, LookupFailuresTripPassively)
     EXPECT_FALSE(breaker.Enabled());
 }
 
+TEST(UCHealthBreakerStoreTest, LookupBypassBlocksLookupsWithoutMutatingLocalHealth)
+{
+    StrictMock<Detail::MockStore> store;
+    HealthBreakerStore breaker;
+    ASSERT_TRUE(SetupBreaker(breaker, &store, "pipeline/1:MooncakeStore", TestConfig()).Success());
+    std::array<UC::Detail::BlockId, 2> blocks{};
+
+    breaker.SetLookupEnabled(false);
+    EXPECT_TRUE(breaker.IsHealthy());
+    EXPECT_TRUE(breaker.Enabled());
+    EXPECT_FALSE(breaker.LookupEnabled());
+
+    auto lookup = breaker.Lookup(blocks.data(), blocks.size());
+    ASSERT_TRUE(lookup);
+    EXPECT_EQ(lookup.Value(), (std::vector<uint8_t>{0, 0}));
+    EXPECT_EQ(breaker.LookupOnPrefix(blocks.data(), blocks.size()).Value(), -1);
+    EXPECT_EQ(breaker.LookupOnReverse(blocks.data(), blocks.size()).Value(), -1);
+    breaker.Prefetch(blocks.data(), blocks.size());
+
+    EXPECT_CALL(store, Check(17)).WillOnce(Return(true));
+    EXPECT_TRUE(breaker.Check(17).Value());
+    EXPECT_CALL(store, Wait(18)).WillOnce(Return(Status::OK()));
+    EXPECT_TRUE(breaker.Wait(18).Success());
+
+    breaker.SetLookupEnabled(true);
+    EXPECT_TRUE(breaker.IsHealthy());
+    EXPECT_TRUE(breaker.LookupEnabled());
+    EXPECT_CALL(store, LookupOnPrefix(blocks.data(), blocks.size())).WillOnce(Return(1));
+    EXPECT_EQ(breaker.LookupOnPrefix(blocks.data(), blocks.size()).Value(), 1);
+
+    // Re-enabling lookup bypass must not re-enable a locally tripped breaker.
+    Trip(breaker, store);
+    breaker.SetLookupEnabled(false);
+    breaker.SetLookupEnabled(true);
+    EXPECT_FALSE(breaker.IsHealthy());
+    EXPECT_FALSE(breaker.LookupEnabled());
+}
+
 TEST(UCHealthBreakerStoreTest, StoreHealthConfigDefaults)
 {
     StoreHealthConfig config;

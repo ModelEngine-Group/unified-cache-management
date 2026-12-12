@@ -914,3 +914,144 @@ TEST_F(UCPosixStoreTest, AioTimedOutMultiShardDumpDoesNotCommitAfterLateOpen)
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
 }
+
+TEST_F(UCPosixStoreTest, LoadFallsBackToPrimaryWhenLocallyUnhealthyWhileDumpFailsFast)
+{
+    using namespace UC::PosixStore;
+    UC::Detail::StoreHealthConfig healthConfig;
+    healthConfig.passiveFailureThreshold = 2;
+    auto config = MakeAioConfig(Path(), 200, 2, 1);
+    config.Set("store_health", healthConfig);
+    PosixStore store;
+    ASSERT_EQ(store.Setup(config), UC::Status::OK());
+
+    auto dumpBuf = MakeAlignedBuffer(0x12345678);
+    auto loadBuf = MakeAlignedBuffer(0);
+    ASSERT_NE(dumpBuf.get(), nullptr);
+    ASSERT_NE(loadBuf.get(), nullptr);
+    auto block = UC::Test::Detail::TypesHelper::MakeBlockIdRandomly();
+
+    auto dumpHandle = store.Dump(MakeDumpDesc("SeedDump", block, dumpBuf.get()));
+    ASSERT_TRUE(dumpHandle.HasValue());
+    ASSERT_EQ(store.Wait(dumpHandle.Value()), UC::Status::OK());
+
+    const auto commitDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (std::chrono::steady_clock::now() < commitDeadline) {
+        auto founds = store.Lookup(&block, 1);
+        ASSERT_TRUE(founds.HasValue());
+        if (founds.Value()[0]) { break; }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    ASSERT_EQ(store.Lookup(&block, 1).Value(), std::vector<uint8_t>{true});
+
+    // Trip the sole backend via passive I/O timeouts.
+    {
+        StallingOpenHook hook{true};
+        for (size_t i = 0; i < healthConfig.passiveFailureThreshold; ++i) {
+            auto failedBlock = UC::Test::Detail::TypesHelper::MakeBlockIdRandomly();
+            auto h = store.Dump(MakeDumpDesc("TripDump", failedBlock, dumpBuf.get()));
+            ASSERT_TRUE(h.HasValue());
+            ASSERT_EQ(store.Wait(h.Value()), UC::Status::Timeout());
+        }
+    }
+    EXPECT_FALSE(store.IsHealthy());
+    EXPECT_EQ(store.CheckHealth(), UC::Status::StoreUnhealthy());
+
+    // Dump fails fast while unhealthy, but an already-dispatched Load still falls back once.
+    auto blockedBlock = UC::Test::Detail::TypesHelper::MakeBlockIdRandomly();
+    auto blockedDump = store.Dump(MakeDumpDesc("BlockedDump", blockedBlock, dumpBuf.get()));
+    ASSERT_TRUE(blockedDump.HasValue());
+    EXPECT_EQ(store.Wait(blockedDump.Value()), UC::Status::StoreUnhealthy());
+
+    auto loadHandle = store.Load(MakeDumpDesc("FallbackLoad", block, loadBuf.get()));
+    ASSERT_TRUE(loadHandle.HasValue());
+    ASSERT_EQ(store.Wait(loadHandle.Value()), UC::Status::OK());
+    EXPECT_EQ(*reinterpret_cast<size_t*>(loadBuf.get()), 0x12345678);
+    // Let released stalled open workers finish callbacks before store teardown.
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+}
+
+TEST_F(UCPosixStoreTest, LoadRetriesBackupBackendOnEstaleForAioAndPsync)
+{
+    using namespace UC::PosixStore;
+    const auto sharedRoot = std::filesystem::absolute(std::filesystem::path{Path()} / "shared");
+    const auto mount0 = std::filesystem::path{Path()} / "mount0";
+    const auto mount1 = std::filesystem::path{Path()} / "mount1";
+    std::filesystem::create_directories(sharedRoot);
+    std::filesystem::create_directory_symlink(sharedRoot, mount0);
+    std::filesystem::create_directory_symlink(sharedRoot, mount1);
+    const auto mount0Prefix = mount0.string() + "/";
+
+    auto dumpBuf = MakeAlignedBuffer(0x12345678);
+    auto loadBuf = MakeAlignedBuffer(0);
+    ASSERT_NE(dumpBuf.get(), nullptr);
+    ASSERT_NE(loadBuf.get(), nullptr);
+
+    struct ScopedOpenHook {
+        ~ScopedOpenHook() { TestHooks::ClearOpenHook(); }
+    };
+
+    for (const char* engine : {"aio", "psync"}) {
+        SCOPED_TRACE(engine);
+        UC::Detail::StoreHealthConfig healthConfig;
+        healthConfig.passiveFailureThreshold = 1;
+        auto config = std::string(engine) == "aio" ? MakeAioConfig(mount0.string(), 2000, 1, 1)
+                                                   : MakePsyncConfig(mount0.string());
+        config.Set("storage_backends", std::vector<std::string>{mount0.string(), mount1.string()});
+        config.Set("store_health", healthConfig);
+        PosixStore store;
+        ASSERT_EQ(store.Setup(config), UC::Status::OK());
+
+        auto block = UC::Test::Detail::TypesHelper::MakeBlockIdRandomly();
+        while (UC::Detail::BlockIdHasher{}(block) % 2 != 0) {
+            block = UC::Test::Detail::TypesHelper::MakeBlockIdRandomly();
+        }
+        auto dumpHandle = store.Dump(MakeDumpDesc("SeedDump", block, dumpBuf.get()));
+        ASSERT_TRUE(dumpHandle.HasValue());
+        ASSERT_EQ(store.Wait(dumpHandle.Value()), UC::Status::OK());
+
+        const auto commitDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (std::chrono::steady_clock::now() < commitDeadline) {
+            auto founds = store.Lookup(&block, 1);
+            ASSERT_TRUE(founds.HasValue());
+            if (founds.Value()[0]) { break; }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        ASSERT_EQ(store.Lookup(&block, 1).Value(), std::vector<uint8_t>{true});
+
+        std::atomic<int> estaleHits{0};
+        ScopedOpenHook hookGuard;
+        TestHooks::SetOpenHook([&](const std::string& path, int32_t flags, mode_t mode) {
+            if ((flags & O_CREAT) == 0 && path.rfind(mount0Prefix, 0) == 0) {
+                estaleHits.fetch_add(1, std::memory_order_relaxed);
+                errno = ESTALE;
+                return -1;
+            }
+            return ::open(path.c_str(), flags, mode);
+        });
+
+        // Two consecutive loads must each hit ESTALE on primary mount0, succeed via backup mount1,
+        // and never trip mount0's passive breaker (threshold=1).
+        for (int i = 0; i < 2; ++i) {
+            std::memset(loadBuf.get(), 0, AIO_TEST_DATA_SIZE);
+            auto loadHandle = store.Load(MakeDumpDesc("EstaleRetryLoad", block, loadBuf.get()));
+            ASSERT_TRUE(loadHandle.HasValue());
+            ASSERT_EQ(store.Wait(loadHandle.Value()), UC::Status::OK());
+            EXPECT_EQ(*reinterpret_cast<size_t*>(loadBuf.get()), 0x12345678);
+        }
+        EXPECT_EQ(estaleHits.load(), 2);
+        EXPECT_TRUE(store.IsHealthy());
+
+        // Missing block: tries primary once (ESTALE) and backup once (ENOENT), returns NotFound.
+        auto missingBlock = UC::Test::Detail::TypesHelper::MakeBlockIdRandomly();
+        while (UC::Detail::BlockIdHasher{}(missingBlock) % 2 != 0) {
+            missingBlock = UC::Test::Detail::TypesHelper::MakeBlockIdRandomly();
+        }
+        auto missingHandle =
+            store.Load(MakeDumpDesc("MissingRetryLoad", missingBlock, loadBuf.get()));
+        ASSERT_TRUE(missingHandle.HasValue());
+        EXPECT_EQ(store.Wait(missingHandle.Value()), UC::Status::NotFound());
+        EXPECT_EQ(estaleHits.load(), 3);
+        EXPECT_TRUE(store.IsHealthy());
+    }
+}

@@ -107,6 +107,7 @@ class HLAWorkerMetadata(UCMWorkerMetadata):
         self.load_failed_reqs.update(other.load_failed_reqs)
         self.missing_reqs.update(other.missing_reqs)
         self.missing_blocks.update(other.missing_blocks)
+        self.unhealthy_layers.update(other.unhealthy_layers)
         # Stage keys are disjoint, so the MLA union already spans stages.
         if self.is_mla:
             self.dump_succeeded_blocks.update(other.dump_succeeded_blocks)
