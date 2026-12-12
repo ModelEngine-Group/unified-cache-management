@@ -773,7 +773,7 @@ def install_mock_store(
     backing: SharedFileByteStore,
     buffers: BufferRegistry,
 ):
-    """Patch v1 or v2 Store creation and (on CPU) v1 accelerator device helpers."""
+    """Patch Store creation only for explicit CPU diagnostics."""
     from contextlib import ExitStack
 
     with ExitStack() as stack:
@@ -790,20 +790,6 @@ def install_mock_store(
                     staticmethod(create_mock_v1),
                 )
             )
-            from .host_runtime import HostDeviceStub
-            from ucm.integration.vllm import (
-                device as ucm_device,
-                hla_connector,
-                hma_connector,
-                ucm_connector,
-            )
-
-            stub = HostDeviceStub()
-            for mod in (ucm_device, ucm_connector, hla_connector, hma_connector):
-                if hasattr(mod, "create_device"):
-                    stack.enter_context(
-                        patch.object(mod, "create_device", lambda _s=stub: _s)
-                    )
         elif connector_version == "v2":
             from ucm.integration.vllm.v2 import connector_scheduler, connector_worker
 
@@ -832,8 +818,8 @@ def install_mock_store(
 
 def open_mock_store(args, cleanup, rank, buffers):
     """Install process-local adapters over the same per-run file namespace."""
-    if args.kv_device != "cpu":
-        raise ValueError("Mock Store can only dereference CPU memory")
+    if args.store != "mock" or args.kv_device != "cpu":
+        raise ValueError("Mock Store is limited to CPU diagnostics")
     scratch = Path(args.scratch)
     backing = SharedFileByteStore(
         scratch / "shared_store",

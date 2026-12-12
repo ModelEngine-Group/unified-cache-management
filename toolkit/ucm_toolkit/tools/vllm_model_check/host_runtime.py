@@ -38,10 +38,30 @@ class HostDeviceStub:
         return None
 
     def get_numa_node(self, device_ordinal: int):
-        return 0
+        # The native Cache chooses an allowed NUMA node from the local rank.
+        return None
 
     def split_cores(self, local_rank: int):
         return ([], [])
+
+
+def install_connector_device(cleanup):
+    """Keep UCM's rank and Store intact while using host-backed KV tensors."""
+    from unittest.mock import patch
+
+    import torch
+    from ucm.integration.vllm import device, hla_connector, hma_connector, ucm_connector
+
+    for module in (device, ucm_connector, hla_connector, hma_connector):
+        cleanup.enter_context(patch.object(module, "create_device", HostDeviceStub))
+    for module in (device, ucm_connector):
+        cleanup.enter_context(
+            patch.object(
+                module,
+                "get_ucm_worker_torch_device",
+                lambda local_rank: torch.device("cpu"),
+            )
+        )
 
 
 def declare(platform: str, identity: str) -> None:

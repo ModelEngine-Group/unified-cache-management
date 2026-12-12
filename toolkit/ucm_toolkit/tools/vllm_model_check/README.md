@@ -1,15 +1,16 @@
 # vLLM MRV2 Parallel Model-Check
 
 Run vLLM 0.34.0 EngineCore with the UCM connector and local model metadata.
-The fixed deployment matrix uses the native v1 UcmPipelineStore on both
-platforms. Each Worker allocates its KV tensors on its own device. A missing
-device, incompatible profile or unavailable native Store fails the run.
+The fixed deployment matrix uses the native v1 UcmPipelineStore with CPU,
+NPU or CUDA KV tensors. Select one KV device per run. All three paths use
+the same parallel and speculative settings for the chosen model.
 
-| Entry point | KV tensors | Store |
-| --- | --- | --- |
-| Ascend deployments | NPU | Cache or Cache\|Posix |
-| CUDA deployments | GPU | Cache or Cache\|Posix |
-| Opt-in lifetime and fault diagnostics | CPU | File-backed mock Store |
+| Run | KV device | UCM build | Store |
+| --- | --- | --- | --- |
+| Ascend hardware | `npu` | Matching Ascend runtime | Cache or Cache\|Posix |
+| CUDA hardware | `cuda` | `cuda` | Cache or Cache\|Posix |
+| Card-less Ascend or CUDA layout | `cpu` | `simu` | Cache or Cache\|Posix |
+| CPU fault injection and lifetime checks | `cpu` | Matching software stack | File-backed mock Store |
 
 Use `ucm-toolkit run vllm-model-check --help` after installing the toolkit.
 For the source commands below, run from the repository root and set:
@@ -31,8 +32,8 @@ export PYTHONPATH="$PWD/toolkit:$PWD${PYTHONPATH:+:$PYTHONPATH}"
    The harness sends no model activations and uses neither HCCL nor NCCL.
 3. `worker.py` builds each PP stage on meta and allocates MRV2 KV views via
    `native_cache.py`. It simulates the layer writes and calls the real KV
-   connector hooks. Device runs check the Store class, pipeline, device index
-   and event synchronization on every rank.
+   connector hooks. Every native run checks the Store class, pipeline and
+   device index on each rank. NPU and CUDA runs also check event synchronization.
 4. `verifier.py` snapshots the cold prefix, including the State checkpoint
    handed off by the Scheduler. Changing token 0 must produce zero external
    hits. For the hot request the harness clears local prefix reuse, fills KV
@@ -147,15 +148,15 @@ mismatches fail it.
 ## Run the deployment matrix
 
 Install UCM with native Cache and Posix support for the target platform.
-Make one accelerator visible per local rank (`TP × PP × PCP`).
+For hardware runs make one accelerator visible per local rank (`TP × PP × PCP`).
 On Ascend, set `TRITON_ASCEND_ARCH` for the installed vLLM-Ascend build. Ascend profiles
 `a2`, `a3` (default) and `950dt` select A2, A3 and A5 respectively.
 The legacy `smoke` name selects A2. If set, `UCM_MODEL_CHECK_ASCEND_SOC`
 must agree with the profile. CUDA defaults to capability `9.0`.
-The selected CUDA capability must match every participating device.
-The platform determines the KV device. If set, `UCM_MODEL_CHECK_KV_DEVICE`
-must match it (`npu` or `cuda`). The matrix requires `UCM_MODEL_CHECK_CONNECTOR=v1`,
-which is the default.
+For CUDA hardware the selected capability must match every participating GPU.
+`UCM_MODEL_CHECK_KV_DEVICE` defaults to `npu` on Ascend and `cuda` on CUDA.
+Set it to `cpu` to keep the same platform profile without accelerator cards.
+The matrix always passes `--store native` and requires Connector v1.
 
 ```bash
 # A2 Qwen3.8-27B uses two NPUs and MTP3.
@@ -174,6 +175,32 @@ The defaults are 4096 tokens, a 2048-token batch budget and four aligned
 chunks. Override them with `UCM_MODEL_CHECK_TOKENS`,
 `UCM_MODEL_CHECK_BATCH_TOKENS` and `UCM_MODEL_CHECK_AUTO_ALIGN_CHUNKS`.
 
+### CPU KV with the native Store
+
+Use a UCM build compiled with `RUNTIME_ENVIRONMENT=simu` (for example,
+`PLATFORM=simu` when building this checkout with setup.py). Changing an
+environment variable at launch cannot switch the installed native runtime.
+The runner checks the build metadata before starting EngineCore. Older wheels
+without this metadata emit a warning. Check the installed build in that case.
+
+For the A2 profile, provision the same model metadata and Ascend software
+stack used for layout discovery, including torch-npu and vLLM-Ascend. For a
+CUDA profile use a CUDA build of PyTorch and vLLM. No accelerator is required
+for this run.
+
+```bash
+UCM_MODEL_CHECK_PLATFORM=ascend UCM_MODEL_CHECK_ASCEND_PROFILE=a2 \
+UCM_MODEL_CHECK_KV_DEVICE=cpu \
+python -m pytest -vs toolkit/tests/test_parallel_model_check.py -k a2-qwen3.8-27b
+```
+
+For the CLI, use `--platform ascend --ascend-soc A2 --kv-device cpu --store native`
+or `--platform cuda --cuda-capability 9.0 --kv-device cpu --store native`.
+The runner simulates the target platform for model discovery, allocates KV
+on the host and uses a CPU device adapter. The native Cache queues transfer
+bytes using `SimuStream` and host memcpy. This covers Store IO and restored
+bytes. Hardware streams, device events and DMA require a separate device run.
+
 ### Native Store settings
 
 The default pipeline is `Cache` for PP1 and `Cache|Posix` for PP>1, where the Scheduler queries
@@ -182,7 +209,7 @@ other stages through shared Posix storage. Set
 `--store-pipeline 'Cache|Posix'` to include Posix on PP1. The generated config
 sets `cache_buffer_capacity_gb=16` and uses a per-run temporary directory.
 Set `TMPDIR` to choose a filesystem with enough space. A custom
-`--ucm-config` must use the same supported pipelines and enable event sync.
+`--ucm-config` must use the same supported pipelines. Enable event sync for hardware KV.
 Use isolated storage for a cold start.
 
 Check each rank's device and pipeline log and the final `verified_bytes`.
@@ -192,8 +219,10 @@ Check each rank's device and pipeline log and the final `verified_bytes`.
 The fixed cases never load the mock Store. To run one diagnostic, use
 `--platform ascend-sim --ascend-soc A2` or
 `--platform cuda-sim --cuda-capability 9.0` with a matching software stack.
-Supply at least one of the diagnostic flags below. Code for host simulation,
-the mock Store and injected faults lives in [diagnostics/](diagnostics/).
+Use `--store mock` with at least one diagnostic flag below. For compatibility,
+CPU commands with a diagnostic flag and no explicit Store still select the
+mock Store. Use `--store native` for native load guards or startup checks.
+The mock Store and injected faults live in [diagnostics/](diagnostics/).
 
 | Flag | What it checks |
 | --- | --- |
@@ -209,14 +238,14 @@ For example, run an async Load diagnostic with local A2 metadata.
 
 ```bash
 python -m ucm_toolkit.tools.vllm_model_check.run \
-  --platform ascend-sim --ascend-soc A2 --connector v1 \
+  --platform ascend-sim --ascend-soc A2 --connector v1 --store mock \
   --model "$UCM_V2_MODEL_ROOT/ascend/qwen3.8-27b" --trust-remote-code \
   --tp 2 --quantization ascend --dtype bfloat16 --auto-align-chunks 4 \
   --no-use-layerwise --load-delay-polls 4
 ```
 
 Alternatively, pass these runner arguments through `UCM_MODEL_CHECK_ARGS`
-and select `-k test_custom_parallel_model_check`. CPU runs audit writes
+and select `-k test_custom_parallel_model_check`. Mock runs audit writes
 automatically after cold prefill. The v2 adapter requires an external v2
 Connector installation and supports write audits and startup rejection.
 

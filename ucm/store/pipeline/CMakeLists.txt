@@ -7,6 +7,7 @@ target_link_libraries(healthbreakerstore PUBLIC storeintf infra_logger metrics)
 file(GLOB_RECURSE UCM_PIPELINE_STORE_CPY_SOURCE_FILES "./cpy/*.cc")
 pybind11_add_module(ucmpipelinestore ${UCM_PIPELINE_STORE_CPY_SOURCE_FILES})
 target_link_libraries(ucmpipelinestore PRIVATE storeintf infra_logger healthbreakerstore)
+target_compile_definitions(ucmpipelinestore PRIVATE UCM_RUNTIME_ENVIRONMENT="${RUNTIME_ENVIRONMENT}")
 set_target_properties(ucmpipelinestore PROPERTIES
     INSTALL_RPATH "$ORIGIN/../../shared/metrics"
 )
