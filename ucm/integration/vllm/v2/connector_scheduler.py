@@ -295,14 +295,17 @@ class UCMConnectorScheduler:
             if policy is not RestorePolicy.FA
         )
         end = max_end - first_chunk_index
+        fa_end = 0
         fa_from_lower = False
         boundary_from_lower: dict[RestorePolicy, bool] = {}
+        boundary_ends: dict[str, int] = {}
         try:
             if fa_keys:
                 index, fa_from_lower = self._store_scheduler.lookup_on_prefix(fa_keys)
                 end = index + 1
                 if self.context.drop_eagle_block and end > 0:
                     end -= 1
+                fa_end = end
             while end and boundary_groups:
                 previous_end = end
                 for policy, keys in boundary_groups:
@@ -311,6 +314,7 @@ class UCMConnectorScheduler:
                     )
                     boundary_from_lower[policy] = from_lower
                     end = index + 1
+                    boundary_ends[policy.value] = end
                     if end == 0:
                         break
                 # If a later policy moved the boundary, earlier policies
@@ -321,6 +325,14 @@ class UCMConnectorScheduler:
             logger.warning("UCM lookup failed; recomputing this request", exc_info=True)
             return 0, ()
         if end <= 0:
+            if fa_end and boundary_ends:
+                logger.debug(
+                    "UCM lookup zeroed by boundary policy: first_chunk=%d "
+                    "fa_chunks=%d boundary_chunks=%s",
+                    first_chunk_index,
+                    fa_end,
+                    boundary_ends,
+                )
             return 0, ()
         prefetch_keys: list[bytes] = []
         if fa_keys and fa_from_lower:

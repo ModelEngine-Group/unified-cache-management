@@ -1584,9 +1584,19 @@ def test_request_hasher_lookahead_tokens(monkeypatch):
     lookahead_1 = hasher.make_request_block_hasher(4, num_hash_lookahead_tokens=1)
     lookahead_2 = hasher.make_request_block_hasher(4, num_hash_lookahead_tokens=2)
 
-    req_a = NS(all_token_ids=[1, 2, 3, 4, 5, 6, 7, 8])
-    req_b = NS(all_token_ids=[1, 2, 3, 4, 99, 6, 7, 8])
-    req_c = NS(all_token_ids=[1, 2, 3, 4, 5, 99, 7, 8, 9])
+    def make_req(token_ids, **extra):
+        return NS(
+            all_token_ids=token_ids,
+            mm_features=None,
+            lora_request=None,
+            cache_salt=None,
+            prompt_embeds=None,
+            **extra,
+        )
+
+    req_a = make_req([1, 2, 3, 4, 5, 6, 7, 8])
+    req_b = make_req([1, 2, 3, 4, 99, 6, 7, 8])
+    req_c = make_req([1, 2, 3, 4, 5, 99, 7, 8, 9])
 
     # L=0 hashes every complete block; L=1 omits the trailing block without a lookahead token.
     assert len(no_lookahead(req_a)) == 2
@@ -1729,6 +1739,10 @@ def test_scheduler_lookahead_bounds_lookup_dump_and_eagle_drop_fallback():
         request_id="req-1",
         num_preemptions=0,
         all_token_ids=list(range(256)),
+        mm_features=None,
+        lora_request=None,
+        cache_salt=None,
+        prompt_embeds=None,
         skip_reading_external_kv=False,
         num_computed_tokens=0,
     )
