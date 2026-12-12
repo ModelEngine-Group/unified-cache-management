@@ -24,10 +24,10 @@ def build_kv_transfer_config(args, store_root: Path):
         if args.ucm_config:
             extra = {"UCM_CONFIG_FILE": str(args.ucm_config.resolve())}
         else:
-            real_store = args.kv_device != "cpu"
+            real_store = args.store == "native"
             extra = {
                 "use_layerwise": args.use_layerwise,
-                "enable_event_sync": real_store,
+                "enable_event_sync": args.kv_device != "cpu",
                 "load_tokens_threshold": 0,
                 "ucm_connectors": [
                     {

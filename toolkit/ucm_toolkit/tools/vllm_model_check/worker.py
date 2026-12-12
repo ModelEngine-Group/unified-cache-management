@@ -162,7 +162,11 @@ class ModelCheckWorker(WorkerBase):
         self.cache_config.hash_block_size = config.hash_block_size
         self.cache_config.cache_hit_alignment_tokens = config.cache_hit_alignment_tokens
         buffers = None
-        if self.device.type == "cpu":
+        if self.device.type == "cpu" and self.native_v1:
+            from .host_runtime import install_connector_device
+
+            install_connector_device(self.cleanup)
+        if self.args.store == "mock":
             from .diagnostics.mock_store import BufferRegistry, open_mock_store
 
             buffers = BufferRegistry()
@@ -191,13 +195,15 @@ class ModelCheckWorker(WorkerBase):
 
             inner = _find_ucm_connector(self.runtime.worker).connector
             if not isinstance(inner.store, UcmPipelineStore):
-                raise RuntimeError("Device mode requires a real UcmPipelineStore")
+                raise RuntimeError("Native mode requires a real UcmPipelineStore")
             pipeline = inner.connector_configs[0]["ucm_connector_config"][
                 "store_pipeline"
             ]
-            if pipeline not in ("Cache", "Cache|Posix") or not inner.enable_event_sync:
+            if pipeline not in ("Cache", "Cache|Posix"):
+                raise RuntimeError("Native Store requires Cache or Cache|Posix")
+            if self.device.type != "cpu" and not inner.enable_event_sync:
                 raise RuntimeError(
-                    "Device mode requires Cache or Cache|Posix with device events"
+                    "Accelerator KV requires device event synchronization"
                 )
             if self.args.pp > 1 and pipeline != "Cache|Posix":
                 raise RuntimeError("PP requires Cache|Posix")

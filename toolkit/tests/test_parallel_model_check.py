@@ -639,24 +639,22 @@ def test_parallel_roundtrip_matrix(platform, profile, case):
         soc = ASCEND_SOC[selected]
         if os.environ.get("UCM_MODEL_CHECK_ASCEND_SOC", soc) != soc:
             pytest.fail(f"The {selected} profile requires UCM_MODEL_CHECK_ASCEND_SOC={soc}")
-        kv_device = "npu"
+        native_device = "npu"
         platform_args = ["--ascend-soc", soc]
     else:
         selected = os.environ.get("UCM_MODEL_CHECK_CUDA_CAPABILITY", "9.0")
         if selected not in CUDA_CASES:
             pytest.fail(f"No CUDA deployments for capability {selected!r}")
-        kv_device = "cuda"
+        native_device = "cuda"
         platform_args = ["--cuda-capability", selected]
     if selected != profile:
         pytest.skip(f"Select the {profile} profile to run this deployment")
 
     if os.environ.get("UCM_MODEL_CHECK_CONNECTOR", "v1") != "v1":
         pytest.fail("The deployment matrix requires the v1 UcmPipelineStore connector")
-    if os.environ.get("UCM_MODEL_CHECK_KV_DEVICE", kv_device) != kv_device:
-        pytest.fail(
-            f"The {platform} matrix requires {kv_device} KV tensors. "
-            "Use the custom diagnostics entry point for CPU fault injection."
-        )
+    kv_device = os.environ.get("UCM_MODEL_CHECK_KV_DEVICE", native_device)
+    if kv_device not in ("cpu", native_device):
+        pytest.fail(f"The {platform} matrix supports cpu or {native_device} KV tensors")
 
     env = offline_env()
     for name, value in (
@@ -675,6 +673,7 @@ def test_parallel_roundtrip_matrix(platform, profile, case):
         RUNNER,
         "--platform", platform,
         "--kv-device", kv_device,
+        "--store", "native",
         *platform_args,
         "--connector", "v1",
         "--trust-remote-code",

@@ -162,12 +162,17 @@ def parse_args(argv: list[str] | None = None):
     parser.add_argument(
         "--kv-device",
         choices=("cpu", "npu", "cuda"),
-        help="assert the platform's KV device (CPU is only for -sim diagnostics)",
+        help="use cpu for host KV, or the platform's accelerator by default",
+    )
+    parser.add_argument(
+        "--store",
+        choices=("native", "mock"),
+        help="use UcmPipelineStore by default, or mock for CPU diagnostics",
     )
     parser.add_argument(
         "--store-pipeline",
         choices=("Cache", "Cache|Posix"),
-        help="native device pipeline (defaults to Cache|Posix for PP, Cache otherwise)",
+        help="native Store pipeline (defaults to Cache|Posix for PP, Cache otherwise)",
     )
     parser.add_argument(
         "--cuda-capability",
@@ -327,6 +332,8 @@ def parse_args(argv: list[str] | None = None):
         parser.error("--load-delay-polls requires a nonnegative v1 poll count")
     if args.verify_load_guards and args.connector != "v1":
         parser.error("--verify-load-guards requires v1")
+    if args.kv_device == "cpu" and not args.platform.endswith("-sim"):
+        args.platform += "-sim"
     if args.platform == "cuda-sim" and not args.cuda_capability:
         parser.error("cuda-sim requires --cuda-capability, e.g. 9.0")
     if args.platform == "ascend-sim" and not args.ascend_soc:
@@ -339,27 +346,28 @@ def parse_args(argv: list[str] | None = None):
     if args.kv_device and args.kv_device != device:
         parser.error(f"--platform {args.platform} requires --kv-device {device}")
     args.kv_device = device
-    inject_fault = args.partial_miss or args.dump_delay_polls or args.load_delay_polls
-    if device == "cpu":
+    mock_only = bool(
+        args.partial_miss
+        or args.dump_delay_polls
+        or args.load_delay_polls
+        or args.audit_writes
+    )
+    diagnostic = mock_only or args.verify_load_guards or bool(args.expect_reject)
+    if args.store is None:
+        # Retain existing CPU diagnostic commands. Ordinary -sim runs use
+        # the native Store compiled with the simu transfer runtime.
+        args.store = "mock" if device == "cpu" and diagnostic else "native"
+    if args.store == "mock":
+        if device != "cpu" or not diagnostic:
+            parser.error("--store mock requires CPU KV and an explicit diagnostic")
         if args.store_pipeline:
-            parser.error("--store-pipeline requires a real device")
-        if not (
-            inject_fault
-            or args.verify_load_guards
-            or args.expect_reject
-            or args.audit_writes
-        ):
-            parser.error(
-                "CPU simulation is reserved for diagnostics. Choose --dump-delay-polls, "
-                "--load-delay-polls, --partial-miss, --verify-load-guards, "
-                "--audit-writes or --expect-reject"
-            )
+            parser.error("--store-pipeline requires --store native")
     else:
         if args.connector != "v1":
-            parser.error("Real Store transfers require --connector v1")
-        if inject_fault or args.audit_writes or args.allow_duplicate_writes:
+            parser.error("Native Store transfers require --connector v1")
+        if mock_only or args.allow_duplicate_writes:
             parser.error(
-                "Fault injection and write audits require ascend-sim or cuda-sim"
+                "Fault injection and write audits require CPU KV and --store mock"
             )
         if args.store_pipeline and args.ucm_config:
             parser.error("Choose either --ucm-config or --store-pipeline")
@@ -481,7 +489,7 @@ def _run_phase(core, args, phase, prompt, expected_hit):
         ):
             raise AssertionError(f"{phase} stopped at {computed}/{len(prompt)} tokens")
         if steps > max(64, len(prompt) // 16 + 16) + delay:
-            if args.kv_device == "cpu":
+            if args.store == "mock":
                 raise AssertionError(f"{phase} exceeded the mock IO step budget")
             time.sleep(0.001)
 
@@ -658,7 +666,7 @@ def _bootstrap(args):
 
         boot_patch.install_hook()
     if args.platform in ("cuda-sim", "ascend-sim"):
-        from .diagnostics.host_runtime import install
+        from .host_runtime import install
 
         if args.platform == "ascend-sim":
             install("npu", args.ascend_soc.upper())
@@ -677,6 +685,30 @@ def _bootstrap(args):
         from vllm_ascend.utils import adapt_patch
 
         adapt_patch(is_global_patch=True)
+
+
+def _check_store_runtime(kv_device):
+    """Check the installed UCM build before handing any pointers to Cache."""
+    from ucm.store.pipeline.connector import ucmpipelinestore
+
+    expected = {"cpu": "simu", "npu": "ascend", "cuda": "cuda"}[kv_device]
+    runtime = getattr(ucmpipelinestore, "runtime_environment", None)
+    if runtime is None:
+        # Wheels built before this metadata was added cannot report the backend.
+        import warnings
+
+        warnings.warn(
+            f"Installed UCM does not report its runtime. Check that it was built "
+            f"for {expected} before using {kv_device} KV buffers.",
+            RuntimeWarning,
+        )
+        return
+    if runtime.split("-", 1)[0] != expected:
+        raise RuntimeError(
+            f"UCM runtime {runtime!r} cannot use {kv_device} KV buffers. "
+            f"Use a UCM build for {expected}."
+        )
+    print(f"UCM native Store runtime={runtime}, KV device={kv_device}", flush=True)
 
 
 def run(args, cleanup):
@@ -720,7 +752,7 @@ def run(args, cleanup):
     from .executor import ModelCheckExecutor
 
     backing = None
-    if args.kv_device == "cpu":
+    if args.store == "mock":
         from .diagnostics.mock_store import BufferRegistry, open_mock_store
 
         backing = open_mock_store(args, cleanup, -1, BufferRegistry())
@@ -750,6 +782,8 @@ def main(argv: list[str] | None = None) -> None:
         args.scratch = scratch
         os.environ["UCM_MODEL_CHECK_LAUNCH"] = json.dumps(vars(args), default=str)
         _bootstrap(args)
+        if args.store == "native":
+            _check_store_runtime(args.kv_device)
         try:
             summary = run(args, cleanup)
         except _ExpectedRejectNotTriggeredError:
@@ -759,9 +793,7 @@ def main(argv: list[str] | None = None) -> None:
                 print(f"PASS (expected reject): {exc}", flush=True)
                 return
             raise
-    store = (
-        "mock" if args.kv_device == "cpu" else args.store_pipeline or args.ucm_config
-    )
+    store = "mock" if args.store == "mock" else args.store_pipeline or args.ucm_config
     print(
         f"PASS: connector={args.connector}, TP={args.tp} PP={args.pp} "
         f"PCP={args.pcp} DCP={args.dcp}, kv={args.kv_device}, store={store}, "
