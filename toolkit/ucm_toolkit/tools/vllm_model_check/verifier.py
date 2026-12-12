@@ -751,6 +751,8 @@ def verify_cold_vs_hot(
     compress_ratios: list[int] | tuple[int, ...] | None = None,
     require_state_targets: bool = False,
     cold_state_blocks: dict[int, int] | None = None,
+    draft_layer_names: frozenset[str] = frozenset(),
+    draft: bool = False,
 ) -> tuple[int, int]:
     """Compare every engine-native restored hot slice against its cold snapshot."""
     from vllm.v1.kv_cache_interface import (
@@ -764,7 +766,12 @@ def verify_cold_vs_hot(
     verified_bytes = 0
     for gid in _prefix_cacheable_group_ids(worker_config):
         group = worker_config.kv_cache_groups[gid]
-        if not group.layer_names:
+        # Uniform groups can mix target and draft layers. Only the layers
+        # that have run in this phase have completed their layerwise waits.
+        layer_names = [
+            name for name in group.layer_names if (name in draft_layer_names) == draft
+        ]
+        if not layer_names:
             continue
         spec = group.kv_cache_spec
         member_specs = (
@@ -859,7 +866,7 @@ def verify_cold_vs_hot(
                 if c_blk > 0 and h_blk > 0:
                     pairs.append((c_blk, h_blk, None, None, f"fa_{idx}"))
 
-        for layer_name in group.layer_names:
+        for layer_name in layer_names:
             if layer_name not in hot_views:
                 if require_state_targets and is_state:
                     raise AssertionError(
@@ -931,7 +938,8 @@ def verify_cold_vs_hot(
                             f"untouched_poison_bytes={poison_count}/{len(actual)}"
                         )
 
-    if verified_slices == 0:
+    # Some drafts only expose transient or shared views.
+    if not draft and verified_slices == 0:
         raise AssertionError(f"[rank {world_rank}] No native KV slices were verified")
     return verified_slices, verified_bytes
 

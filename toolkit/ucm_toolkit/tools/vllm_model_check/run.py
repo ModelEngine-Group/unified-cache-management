@@ -15,6 +15,7 @@ import re
 import sys
 from contextlib import ExitStack
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -29,6 +30,7 @@ class _WorkerKVRuntime:
     runner_kv: Any
     copy_mamba_after_load: bool
     pending_mamba_copy: list[Any]
+    draft_layer_names: frozenset[str]
 
 
 class _ExpectedRejectNotTriggeredError(AssertionError):
@@ -341,6 +343,7 @@ def _build_worker_kv_runtime(
     views: dict,
     *,
     connector_version: str,
+    draft_layer_names: frozenset[str],
     kv_device,
     buffers,
     cleanup: ExitStack,
@@ -401,6 +404,7 @@ def _build_worker_kv_runtime(
         runner_kv=runner_kv,
         copy_mamba_after_load=copy_mamba_after_load,
         pending_mamba_copy=pending_mamba_copy,
+        draft_layer_names=draft_layer_names,
     )
 
 
@@ -450,58 +454,49 @@ def _execute_worker_step(
                 device_type=engine.device_config.device_type,
             )
 
-    with set_forward_context(None, engine, num_tokens=total_tokens):
-        runner_kv.pre_forward(scheduler_output)
+    draft_names = worker_runtime.draft_layer_names
+
+    def run_layers(*, draft: bool) -> None:
         layer_connector = get_kv_transfer_group()
-        for layer_names in _forward_layers(views, native_v1, worker_config):
+        names = [name for name in views if (name in draft_names) == draft]
+        for layer_names in _forward_layers(names, native_v1):
             for layer_name in layer_names:
                 layer_connector.wait_for_layer_load(layer_name)
                 if prefill is not None:
                     prefill.write_layer(layer_name, scheduled_requests)
             for layer_name in layer_names:
                 layer_connector.save_kv_layer(layer_name, views[layer_name], None)
-        # Verify loaded prefix KV before post_forward() can launch deferred
-        # async loads, so a missing has_sync_kv_loads flag cannot be masked.
         if on_forward_layers_done is not None:
-            on_forward_layers_done()
+            on_forward_layers_done(draft=draft)
 
+    with set_forward_context(None, engine, num_tokens=total_tokens):
+        runner_kv.pre_forward(scheduler_output)
+        # Check target KV before post_forward can submit deferred loads.
+        run_layers(draft=False)
     runner_kv.finish_forward()
-    return runner_kv.post_forward(finished_req_ids)
+    if not draft_names:
+        return runner_kv.post_forward(finished_req_ids)
+
+    # vLLM 0.34 sample_tokens collects transfer results before proposal. Only
+    # the stage with a local speculator keeps metadata bound for draft hooks.
+    kv_output = runner_kv.post_forward(finished_req_ids, defer_finalize=True)
+    with set_forward_context(None, engine, num_tokens=total_tokens):
+        run_layers(draft=True)
+    runner_kv.finalize_step()
+    return kv_output
 
 
-def _draft_layer_names(worker_config) -> set[str]:
-    if worker_config is None:
-        return set()
-    draft_names: set[str] = set()
-    for group in getattr(worker_config, "kv_cache_groups", ()):
-        spec = group.kv_cache_spec
-        nested = getattr(spec, "kv_cache_specs", None)
-        if isinstance(nested, dict):
-            for name, layer_spec in nested.items():
-                if getattr(layer_spec, "is_draft", False):
-                    draft_names.add(name)
-        elif getattr(spec, "is_draft", False):
-            draft_names.update(group.layer_names)
-    return draft_names
-
-
-def _forward_layers(views, native_v1, worker_config=None):
+def _forward_layers(names, native_v1):
     if not native_v1:
-        return [(name,) for name in views]
+        return [(name,) for name in names]
     # A model layer may publish paired cache views (e.g. attention + indexer).
     # Both receive their new data before any save hook for that layer runs.
-    # Speculative draft layers (e.g. mtp.layers.0.*) run after target layers.
-    draft_names = _draft_layer_names(worker_config)
     layers = {}
-    for name in views:
-        is_draft = name in draft_names or any(
-            part in ("mtp", "draft", "dspark", "eagle") for part in name.split(".")
-        )
+    for name in names:
         match = re.search(r"(?:^|\.)layers\.(\d+)(?=\.|$)", name)
         layer_idx = int(match[1]) if match else -1
         prefix = name[: match.end()] if match else name
-        key = (1 if is_draft else 0, layer_idx, prefix)
-        layers.setdefault(key, []).append(name)
+        layers.setdefault((layer_idx, prefix), []).append(name)
     return [layers[key] for key in sorted(layers)]
 
 
@@ -598,7 +593,7 @@ def _step_all_ranks(
 
     on_forward_layers_done = None
     if forward_check_args is not None and on_forward_check is not None:
-        on_forward_layers_done = lambda: on_forward_check(*forward_check_args)
+        on_forward_layers_done = partial(on_forward_check, *forward_check_args)
 
     local_kv_out = _execute_worker_step(
         engine,
@@ -941,6 +936,7 @@ def run(args, cleanup, scratch_dir: str, kv_device):
         views,
         preplanned_schedule,
         head_partitions,
+        draft_layer_names,
     ) = allocate(
         engine,
         args.kv_mib,
@@ -989,6 +985,7 @@ def run(args, cleanup, scratch_dir: str, kv_device):
             worker_config,
             views,
             connector_version=args.connector,
+            draft_layer_names=draft_layer_names,
             kv_device=kv_device,
             buffers=buffers,
             cleanup=cleanup,
@@ -1350,7 +1347,9 @@ def run(args, cleanup, scratch_dir: str, kv_device):
             engine.model_config.hf_text_config, "compress_ratios", None
         )
 
-        def check_after_load(load_tables, local_hit_now, ext_hit_now, step_end_now):
+        def check_after_load(
+            load_tables, local_hit_now, ext_hit_now, step_end_now, *, draft
+        ):
             if local_hit_now != 0:
                 raise AssertionError(
                     f"Hot reload unexpectedly hit local HBM ({local_hit_now} tokens) "
@@ -1371,9 +1370,11 @@ def run(args, cleanup, scratch_dir: str, kv_device):
                 compress_ratios=compress_ratios,
                 require_state_targets=native_v1,
                 cold_state_blocks=cold_reference["state_blocks"],
+                draft_layer_names=draft_layer_names,
+                draft=draft,
             )
-            verify_result["slices"] = slices_count
-            verify_result["bytes"] = bytes_count
+            verify_result["slices"] += slices_count
+            verify_result["bytes"] += bytes_count
             if args.verify_load_guards:
                 verify_result["guards"] = verify_unallocated_kv_is_poisoned(
                     worker_config,

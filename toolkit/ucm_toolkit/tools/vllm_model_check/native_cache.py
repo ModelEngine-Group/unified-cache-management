@@ -10,6 +10,7 @@ import os
 import sys
 from contextlib import ExitStack
 from copy import deepcopy
+from dataclasses import replace
 from datetime import timedelta
 from inspect import signature
 from pathlib import Path
@@ -682,6 +683,20 @@ def allocate(
             flush=True,
         )
     specs = model_runner.get_kv_cache_spec(engine)
+    # Only the last PP stage constructs a speculator. Use its actual module
+    # names, including draft layers that share the target's naming scheme.
+    speculator = getattr(model, "_ucm_test_speculator", None)
+    draft_layer_names = frozenset()
+    if speculator is not None:
+        draft_layer_names = frozenset(speculator.draft_attn_layer_names)
+        # GPUModelRunner.get_kv_cache_spec applies this after the module-level
+        # collector when a DCP target uses a replicated draft.
+        if (
+            engine.parallel_config.decode_context_parallel_size > 1
+            and speculator.dcp_size == 1
+        ):
+            for name in draft_layer_names & specs.keys():
+                specs[name] = replace(specs[name], dcp_sharded=False)
     if not specs:
         raise ValueError(f"{type(model).__name__} registered no KV cache specs")
     if any(getattr(spec, "non_causal", False) for spec in specs.values()):
@@ -887,4 +902,5 @@ def allocate(
         views,
         resolved_plan,
         head_partitions,
+        draft_layer_names,
     )

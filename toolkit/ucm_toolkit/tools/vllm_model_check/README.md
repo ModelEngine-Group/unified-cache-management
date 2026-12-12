@@ -44,6 +44,24 @@ export PYTHONPATH="$PWD/toolkit:$PWD${PYTHONPATH:+:$PYTHONPATH}"
    Direct MLA DCP cases check each Store key's writer against its Scheduler
    shard position and the writer's native DCP rank.
 
+## Parallel and speculative checks
+
+`test_parallel_roundtrip_matrix` runs each of 44 smoke configurations twice,
+with and without the model's speculative configuration. Both runs use the
+same TP/PP/PCP/DCP, IO mode, P/D handshake and selected fault checks. Ascend
+smoke uses DCP1, leaving 38 pairs. CUDA also exercises the six DCP2 pairs.
+The smoke configurations scale down the deployment recipes for local checks.
+Use the profiles below to exercise the Ascend Prefill recipes.
+
+The last PP stage loads the draft model on meta. In vLLM 0.34 it runs the
+target hooks, checks restored target KV, calls `finish_forward()` and collects
+the worker output through `post_forward(defer_finalize=True)`. It then runs
+the simulated draft hooks, checks restored draft KV and calls `finalize_step()`.
+Other stages and ordinary runs finalize in `post_forward()`. A step with no
+scheduled tokens uses `no_forward()`. The checks cover Prefill layout, hook
+order and KV bytes. Token sampling, proposal acceptance and State rollback
+remain outside this simulation.
+
 ## Ascend Prefill profiles
 
 Set `UCM_MODEL_CHECK_PLATFORM=ascend` and select an
@@ -53,24 +71,24 @@ take one Prefill DP replica from the basic model tutorials in
 with ordinary PD Prefill for Qwen3.8-27B. All cases use DCP1. The GLM-5.3 A3
 1M-context deployment with DCP16 is a separate recipe.
 
-| Model | A3 TP × PP × PCP | 950DT TP × PP × PCP |
-| --- | --- | --- |
-| GLM-5.3 | 1 × 2 × 4 | 1 × 2 × 8 |
-| GLM-5.3-Flash | 1 × 1 × 16 | 1 × 1 × 8 |
-| MiniMax-M3 | 4 × 4 × 1 | 4 × 1 × 1 |
-| DeepSeek-V4-Flash | 1 × 1 × 8 | 1 × 1 × 4 |
-| DeepSeek-V4.1-Flash | 1 × 1 × 4 | 1 × 1 × 1 |
-| Kimi-K3 | 4 × 4 × 1 | 4 × 4 × 1 |
-| Qwen3.8-27B | 2 × 1 × 1 | 1 × 1 × 1 |
-| Qwen3.8-Flash-Next | 2 × 2 × 1 | 2 × 1 × 1 |
+| Model | A3 TP × PP × PCP | 950DT TP × PP × PCP | Draft method | Draft tokens A3 / 950DT |
+| --- | --- | --- | --- | --- |
+| GLM-5.3 | 1 × 2 × 4 | 1 × 2 × 8 | MTP | 1 / 1 |
+| GLM-5.3-Flash | 1 × 1 × 16 | 1 × 1 × 8 | MTP | 3 / 5 |
+| MiniMax-M3 | 4 × 4 × 1 | 4 × 1 × 1 | EAGLE3 | 3 / 3 |
+| MiniMax-M3.1-Flash | 4 × 4 × 1 | 4 × 2 × 1 | DSpark | 7 / 7 |
+| DeepSeek-V4-Flash | 1 × 1 × 8 | 1 × 1 × 4 | DSpark | 5 / 5 |
+| DeepSeek-V4.1-Flash | 1 × 1 × 4 | 1 × 1 × 1 | DSpark | 5 / 5 |
+| Kimi-K3 | 4 × 4 × 1 | 4 × 4 × 1 | DSpark | 7 / 7 |
+| Qwen3.8-27B | 2 × 1 × 1 | 1 × 1 × 1 | MTP | 3 / 3 |
+| Qwen3.8-Flash-Next | 2 × 2 × 1 | 2 × 1 × 1 | MTP | 3 / 3 |
 
 The profiles preserve Prefill `kv_producer`, stage partitions, KV dtype and
 speculative model configuration where specified, including ReplaySSM on 950DT
 GLM-5.3-Flash. To keep every case within 16 local processes, A3 GLM-5.3 scales
 PCP from 16 to 4 and Kimi-K3 (A3 and 950DT) scales TP and
-`draft_tensor_parallel_size` to 4. The A3 MiniMax-M3 case checks that Connector
-v1 rejects PP4
-whole-block IO. Report that as a startup rejection. The runner uses local Gloo
+`draft_tensor_parallel_size` to 4. Both MiniMax models exercise whole-block IO. On 950DT
+MiniMax-M3.1-Flash uses FP8 target KV and BF16 draft KV. The runner uses local Gloo
 ranks, CPU tensors, a mock P/D handshake connector and UCM's mock byte store.
 It checks one Prefill replica's native layout and external-cache roundtrip.
 It leaves Decode, multi-host communication, NPU forward execution, and
@@ -84,13 +102,10 @@ accepts scheduler-inserted Mamba/KDA stops and still requires the shared-prefix
 checkpoint used for the byte-for-byte reload. The input block size follows
 the recipe when explicit.
 
-The `smoke` profile uses the reduced parallel matrix and defaults to the A2
-runtime. It includes TP2 MLA cases, which do not require a production-size TP
-group for replicated MLA KV, plus `test_speculative_roundtrip_matrix` covering
-platform-native MTP, DSpark and EAGLE3 speculative decoding configs (`vllm-ascend`
-v0.34.0 tutorials on Ascend, `vllm/recipes/models/` on CUDA) across both
-Connector v1 and v2 (cases with external draft checkpoints skip cleanly if not
-provisioned in `manifest.json`). The `a3` and `950dt` profiles default to
+The `smoke` profile defaults to the A2 runtime. Speculative settings come
+from the vLLM-Ascend 0.34 model tutorials on Ascend and `vllm/recipes/models/`
+on CUDA. A missing external draft in `manifest.json` skips only cases that
+need it. The `a3` and `950dt` profiles default to
 A3 and A5 respectively. `UCM_MODEL_CHECK_ASCEND_SOC` selects the simulated
 runtime SoC and must match the installed Ascend software stack and
 `TRITON_ASCEND_ARCH`. Check the rank count before launch. All cases stay within
@@ -109,7 +124,7 @@ Use `--models` with the following extra aliases for each Prefill profile. Reuse
 the same output directory to add them to the existing manifest.
 
 ```bash
-# Additional aliases for A3
+# External drafts for smoke and A3, plus the A3 V4.1 model
 python -m ucm_toolkit.tools.vllm_model_check.fetch_models --out "$UCM_V2_MODEL_ROOT" \
   --models deepseek-v4.1-flash-w4a8 minimax-m3-eagle3-gqa kimi-k3-dspark-mla
 
@@ -117,7 +132,7 @@ python -m ucm_toolkit.tools.vllm_model_check.fetch_models --out "$UCM_V2_MODEL_R
 python -m ucm_toolkit.tools.vllm_model_check.fetch_models --out "$UCM_V2_MODEL_ROOT" \
   --models glm-5.3-950dt glm-5.3-flash-950dt minimax-m3-950dt minimax-m3-eagle3-gqa \
   deepseek-v4-flash-950dt deepseek-v4.1-flash-950dt kimi-k3-950dt kimi-k3-dspark-950dt \
-  qwen3.8-27b-950dt qwen3.8-flash-next-950dt
+  minimax-m3.1-flash-950dt qwen3.8-27b-950dt qwen3.8-flash-next-950dt
 ```
 
 ### 2. Run checks
@@ -142,6 +157,10 @@ export UCM_MODEL_CHECK_PLATFORM=ascend
 export UCM_MODEL_CHECK_CONNECTOR=v1
 export UCM_MODEL_CHECK_ASCEND_PROFILE=smoke
 python -m pytest -vs toolkit/tests/test_parallel_model_check.py
+
+# Run both modes of the GLM PP2 case, or only speculative PCP2 variants.
+python -m pytest -vs toolkit/tests/test_parallel_model_check.py -k glm53-pp2-tp2
+python -m pytest -vs toolkit/tests/test_parallel_model_check.py -m speculative -k pcp2
 ```
 
 On the corresponding A3 or 950DT stack, select `a3` or `950dt`, set
@@ -152,7 +171,7 @@ the runtime's cache alignment (`--auto-align-chunks 4`).
 The Ascend Connector v1 Kimi-K3 PCP2 smoke cases share the last replay
 boundary (`--prefix-at-replay-boundary`). A 3072-token prompt with a native
 384-token block shares 2688 tokens, which is the checkpoint retained by the
-scheduler's default sparse policy. Both cases keep the same cold-prefill
+scheduler's default sparse policy. These cases keep the same cold-prefill
 budget and verify the loaded KV and state byte-for-byte.
 
 For an asynchronous v1 Dump path, add `--dump-delay-polls 64` to a GLM-5.3
