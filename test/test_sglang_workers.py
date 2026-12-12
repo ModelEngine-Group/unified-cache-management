@@ -324,6 +324,7 @@ class OffloadWorkerTest(unittest.TestCase):
         self.events = {}
         obj = object.__new__(linker_module.UcmDirectLinker)
         obj._tp_rank, obj._closed = 0, False
+        obj._lookup_queue, obj._lookup_thread = queue.Queue(), None
         obj._metrics_enabled, obj._metrics_logger = False, None
         obj._offload_queue, obj._offload_results = queue.Queue(), queue.Queue()
         obj._load_queue, obj._completed_loads = queue.Queue(), queue.Queue()

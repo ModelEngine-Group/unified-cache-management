@@ -170,6 +170,10 @@ class UcmDirectLinker(UnifiedCacheLinker):
         ] = Queue()
         self._offload_results: Queue[bool] = Queue()
         self._lookup_progress: OrderedDict[str, _LookupProgress] = OrderedDict()
+        self._lookup_queue: Queue[
+            tuple[Future[list[int]], str, list[PoolTransfer]] | None
+        ] = Queue()
+        self._lookup_thread: threading.Thread | None = None
 
         self._tp_rank = 0
         parallel = get_parallel()
@@ -683,6 +687,47 @@ class UcmDirectLinker(UnifiedCacheLinker):
 
     @_record_interface_duration
     def lookup(self, rid: str, transfers: list[PoolTransfer]) -> list[int]:
+        return self._lookup(rid, transfers, track_progress=True)
+
+    def submit_lookup(
+        self, rid: str, transfers: list[PoolTransfer], peer_hint: object | None = None
+    ) -> Future[list[int]] | None:
+        """Probe the configured UCM store. Peer routing hints are ignored."""
+        if self._closed:
+            return None
+        if self._lookup_thread is None:
+            self._lookup_thread = threading.Thread(
+                target=self._lookup_worker,
+                daemon=True,
+                name=f"ucm-lookup-tp{self._tp_rank}",
+            )
+            self._lookup_thread.start()
+        if not self._lookup_thread.is_alive():
+            return None
+        future: Future[list[int]] = Future()
+        self._lookup_queue.put((future, rid, list(transfers)))
+        return future
+
+    def _lookup_worker(self) -> None:
+        while True:
+            task = self._lookup_queue.get()
+            try:
+                if task is None:
+                    return
+                future, rid, transfers = task
+                if not future.set_running_or_notify_cancel():
+                    continue
+                try:
+                    result = self._lookup(rid, transfers, track_progress=False)
+                    future.set_result(result)
+                except BaseException as error:
+                    future.set_exception(error)
+            finally:
+                self._lookup_queue.task_done()
+
+    def _lookup(
+        self, rid: str, transfers: list[PoolTransfer], *, track_progress: bool
+    ) -> list[int]:
         expanded = self._expand(transfers)
         if not expanded:
             return []
@@ -713,7 +758,7 @@ class UcmDirectLinker(UnifiedCacheLinker):
             )
             for transfer in lookup_transfers
         )
-        previous = self._lookup_progress.get(rid)
+        previous = self._lookup_progress.get(rid) if track_progress else None
         resume_from_pages = 0
         if (
             previous is not None
@@ -758,6 +803,8 @@ class UcmDirectLinker(UnifiedCacheLinker):
                 else:
                     values["lookup_errors_total"] = 1
                 self._record_metrics(**values)
+        if not track_progress:
+            return result
         self._lookup_progress[rid] = _LookupProgress(
             tuple(page_keys), transfer_keys, result[-1] if result else 0
         )
@@ -833,7 +880,13 @@ class UcmDirectLinker(UnifiedCacheLinker):
     def _record_transfer_events(self) -> list[object]:
         record_ready = getattr(self, "record_transfer_ready", None)
         if record_ready is not None:
-            return record_ready().events
+            ready = record_ready()
+            if hasattr(ready, "indices_ready"):
+                events = [ready.indices_ready]
+                if ready.forward_done is not None:
+                    events.append(ready.forward_done)
+                return events
+            return ready.events
 
         # Fall back when this SGLang build has no record_transfer_ready helper.
         indices_ready = device_module.Event()
@@ -1268,6 +1321,7 @@ class UcmDirectLinker(UnifiedCacheLinker):
                 return
 
     def reset(self) -> None:
+        self._lookup_queue.join()
         self._lookup_progress.clear()
         self._record_metrics(load_cancelled_requests_total=len(self._pending_loads))
         self._pending_loads.clear()
@@ -1283,6 +1337,9 @@ class UcmDirectLinker(UnifiedCacheLinker):
             return
         self._closed = True
         self.reset()
+        if self._lookup_thread is not None:
+            self._lookup_queue.put(None)
+            self._lookup_thread.join()
         self._load_queue.put(None)
         self._offload_queue.put(None)
         self._load_thread.join()
