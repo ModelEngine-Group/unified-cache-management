@@ -85,15 +85,24 @@ Status CacheWorker::Setup(std::unique_ptr<Transfer::DmaEngine> dumpEngine,
     Transfer::DmaEngine::InitParam relayParam = dumpParam;
     relayParam.scope = Transfer::DmaEngine::Scope::H2D;
     if (Status st = dumpEngine->Setup(dumpParam); st.Failure()) { return st; }
-    if (Status st = relayEngine->Setup(relayParam); st.Failure()) { return st; }
+
+    // Set up and destroy relayEngine_ on the reactor thread so its device,
+    // context, streams and events stay single-threaded per DmaEngine's contract.
+    relayEngine_ = std::move(relayEngine);
+    std::promise<Status> started;
+    std::future<Status> ready = started.get_future();
     try {
-        reactor_ = std::thread(&CacheWorker::ReactorLoop, this);
+        reactor_ = std::thread(&CacheWorker::ReactorLoop, this, relayParam, std::move(started));
     } catch (const std::system_error& error) {
+        relayEngine_.reset();
         return Status::OsApiError("cache worker: spawning the load reactor failed: {}",
                                   error.what());
     }
+    if (Status st = ready.get(); st.Failure()) {
+        reactor_.join();
+        return st;
+    }
     dumpEngine_ = std::move(dumpEngine);
-    relayEngine_ = std::move(relayEngine);
     return Status::Ok();
 }
 
@@ -430,8 +439,15 @@ Status CacheWorker::Wait(std::size_t jobId)
     return st;
 }
 
-void CacheWorker::ReactorLoop()
+void CacheWorker::ReactorLoop(Transfer::DmaEngine::InitParam relayParam,
+                              std::promise<Status> started)
 {
+    if (const Status st = relayEngine_->Setup(relayParam); st.Failure()) {
+        relayEngine_.reset();
+        started.set_value(st);
+        return;
+    }
+    started.set_value(Status::Ok());
     for (;;) {
         DrainSubmits();
         if (!lowerInFlight_.empty()) { PollLower(); }
@@ -445,7 +461,10 @@ void CacheWorker::ReactorLoop()
         }
         std::unique_lock<std::mutex> lock(mutex_);
         cv_.wait(lock, [&] { return stop_ || !submit_.empty(); });
-        if (stop_ && submit_.empty()) { return; }
+        if (stop_ && submit_.empty()) {
+            relayEngine_.reset();
+            return;
+        }
     }
 }
 
@@ -519,7 +538,7 @@ void CacheWorker::SubmitLowerBatch(LoadRecord* record, const std::vector<std::si
         // report carries the refusal.
         for (std::size_t i = begin; i < end; ++i) {
             record->blocks[owned[i]].handle.MarkFailed();
-            Settle(record, owned[i], false, "lower submission");
+            Settle(record, owned[i], false, "lower submission", st.ToString());
         }
         return;
     }
@@ -548,7 +567,7 @@ void CacheWorker::SubmitDumpBatch(LoadRecord* record, const std::vector<std::siz
         // The submission was refused: the job's report carries the
         // refusal.
         for (std::size_t i = begin; i < end; ++i) {
-            Settle(record, drains[i], false, "lower submission");
+            Settle(record, drains[i], false, "lower submission", st.ToString());
         }
         return;
     }
@@ -580,7 +599,7 @@ void CacheWorker::Relay(LoadRecord* record, std::size_t blockIdx)
     }
     const std::size_t relayId = relayNextId_++;
     if (Status st = relayEngine_->SubmitH2DBatch(relayId, relay); st.Failure()) {
-        Settle(record, blockIdx, false, "relay submission");
+        Settle(record, blockIdx, false, "relay submission", st.ToString());
         return;
     }
     if (block.cls == LoadBlock::Class::Waiter) { --record->waiters; }
@@ -662,7 +681,8 @@ bool CacheWorker::PollWaiters()
     return pending;
 }
 
-void CacheWorker::Settle(LoadRecord* record, std::size_t blockIdx, bool ok, const char* leg)
+void CacheWorker::Settle(LoadRecord* record, std::size_t blockIdx, bool ok, const char* leg,
+                         std::string_view detail)
 {
     const LoadBlock& block = record->blocks[blockIdx];
     // A waiter leaves the poll set exactly once: with the relay
@@ -672,7 +692,10 @@ void CacheWorker::Settle(LoadRecord* record, std::size_t blockIdx, bool ok, cons
     if (!ok) {
         record->allOk = false;
         if (record->failure.empty()) {
-            record->failure = fmt::format("block {} failed on its {}", blockIdx, leg);
+            record->failure = detail.empty()
+                                  ? fmt::format("block {} failed on its {}", blockIdx, leg)
+                                  : fmt::format("block {} failed on its {} ({})", blockIdx, leg,
+                                                detail);
         }
     }
     // The record itself is not erased here: the loops calling into

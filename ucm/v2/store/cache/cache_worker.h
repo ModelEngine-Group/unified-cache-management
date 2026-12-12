@@ -27,9 +27,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -288,10 +290,11 @@ private:
      * untouched for the caller. */
     Expected<Acquisition> AcquireReads(JobDescriptor&& job);
 
-    /* The load half's single driver: submits the queued jobs, polls the
-     * two machines it owns, and spins while any leg is in flight -- an
-     * idle reactor is the only thing that sleeps. */
-    void ReactorLoop();
+    /* The load half's single driver: sets up and owns relayEngine_ on this
+     * thread, submits queued jobs, polls the two machines it owns, and spins
+     * while any leg is in flight -- an idle reactor is the only thing that
+     * sleeps. */
+    void ReactorLoop(Transfer::DmaEngine::InitParam relayParam, std::promise<Status> started);
     void DrainSubmits();
     void StartJob(std::unique_ptr<LoadRecord> record);
     void SubmitLowerBatch(LoadRecord* record, const std::vector<std::size_t>& owned,
@@ -302,7 +305,8 @@ private:
     void PollLower();
     void PollRelay();
     bool PollWaiters();
-    void Settle(LoadRecord* record, std::size_t block, bool ok, const char* leg);
+    void Settle(LoadRecord* record, std::size_t block, bool ok, const char* leg,
+                std::string_view detail = {});
     void SweepRecords();
     std::vector<DoneEntry> TakeDone();
     void HarvestLoads(std::vector<DoneEntry> done);
