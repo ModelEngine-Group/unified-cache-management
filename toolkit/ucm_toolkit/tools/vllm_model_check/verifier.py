@@ -9,15 +9,11 @@ layout or topology helpers.
 from __future__ import annotations
 
 import hashlib
-import json
 import re
 from collections import defaultdict
-from pathlib import Path
 from typing import Any
 
 import numpy as np
-
-from .mock_store import BufferRegistry
 
 
 def _unwrap_layer_spec(spec, layer_name: str | None = None):
@@ -88,18 +84,6 @@ def _prefix_cacheable_group_ids(worker_config):
         gid for gid, group in enumerate(worker_config.kv_cache_groups)
         if group.kv_cache_spec.prefix_cacheable
     )
-
-
-def register_kv_buffers(views: dict[str, Any], registry: BufferRegistry) -> None:
-    """Register every unique storage backing allocated by the native MRV2 runner."""
-    seen = set()
-    for view in views.values():
-        for tensor in view_components(view):
-            storage = tensor.untyped_storage()
-            ptr = int(storage.data_ptr())
-            if ptr not in seen:
-                seen.add(ptr)
-                registry.register(ptr, int(storage.nbytes()))
 
 
 def _native_layer_content_key(
@@ -940,103 +924,3 @@ def verify_cold_vs_hot(
     if not draft and verified_slices == 0:
         raise AssertionError(f"[rank {world_rank}] No native KV slices were verified")
     return verified_slices, verified_bytes
-
-
-def audit_writes(
-    audit_dir: Path,
-    *,
-    allow_duplicate_writes: bool = False,
-    dcp_dump_ranks: dict[str, int] | None = None,
-    dcp_rank_by_worker: list[int] | None = None,
-    pp_size: int = 1,
-) -> dict[str, int]:
-    """Verify cross-rank write ownership and detect conflicting/duplicate writes."""
-    records = []
-    for audit_file in sorted(audit_dir.glob("rank_*.jsonl")):
-        for line in audit_file.read_text(encoding="utf-8").splitlines():
-            if line.strip():
-                records.append(json.loads(line))
-    if not records:
-        raise AssertionError("Cold write produced zero store writes across all ranks")
-
-    seen: dict[tuple, list[dict[str, Any]]] = defaultdict(list)
-    shards_by_key = defaultdict(set)
-    geometry_by_key = defaultdict(set)
-    for rec in records:
-        namespace_key = (rec["namespace"], rec["key"])
-        if rec["version"] == "v1":
-            # A v1 write replaces the whole shard path regardless of its size.
-            slot = (*namespace_key, rec["shard"])
-            shards_by_key[namespace_key].add(rec["shard"])
-            geometry_by_key[namespace_key].add((rec["num_shards"], rec["size"]))
-        else:
-            slot = (*namespace_key, rec["shard"], rec["offset"], rec["size"])
-        seen[slot].append(rec)
-
-    duplicates = []
-    conflicts = []
-    for slot, writers in seen.items():
-        ranks = [w["rank"] for w in writers]
-        hashes = {(w["size"], w["sha256"]) for w in writers}
-        if len(hashes) > 1:
-            conflicts.append((slot, ranks))
-        elif len(set(ranks)) > 1:
-            duplicates.append((slot, sorted(set(ranks))))
-
-    if conflicts:
-        slot, ranks = conflicts[0]
-        raise AssertionError(
-            f"Conflicting cross-rank writes to the same store slot {slot} "
-            f"from ranks {ranks} (total conflicts={len(conflicts)})"
-        )
-    if duplicates and not allow_duplicate_writes:
-        slot, ranks = duplicates[0]
-        raise AssertionError(
-            f"Duplicate cross-rank writes to the same store slot {slot} "
-            f"from ranks {ranks} (total duplicates={len(duplicates)})"
-        )
-
-    for key, shards in shards_by_key.items():
-        geometry = geometry_by_key[key]
-        if len(geometry) != 1:
-            raise AssertionError(
-                f"Inconsistent v1 shard geometry for {key}: {geometry}"
-            )
-        ((num_shards, _),) = geometry
-        if shards != set(range(num_shards)):
-            raise AssertionError(
-                f"Incomplete v1 shard coverage for {key}: "
-                f"missing={sorted(set(range(num_shards)) - shards)}"
-            )
-
-    if dcp_dump_ranks is not None:
-        namespaces_by_key = defaultdict(set)
-        for rec in records:
-            key = rec["key"]
-            if key not in dcp_dump_ranks:
-                raise AssertionError(
-                    f"DCP Store wrote key {key} outside the scheduler plan"
-                )
-            expected = dcp_dump_ranks[key]
-            rank = rec["rank"]
-            if dcp_rank_by_worker[rank] != expected:
-                raise AssertionError(
-                    f"DCP Store wrote key {key} from world rank {rank} "
-                    f"(DCP rank {dcp_rank_by_worker[rank]}, expected {expected})"
-                )
-            namespaces_by_key[key].add(rec["namespace"])
-        for key in dcp_dump_ranks:
-            if len(namespaces_by_key[key]) != pp_size:
-                raise AssertionError(
-                    f"DCP key {key} written in {len(namespaces_by_key[key])} "
-                    f"stage namespaces, expected {pp_size}"
-                )
-
-    namespaces = {rec["namespace"] for rec in records}
-    unique_keys = {(rec["namespace"], rec["key"]) for rec in records}
-    return {
-        "write_events": len(records),
-        "unique_keys": len(unique_keys),
-        "namespaces": len(namespaces),
-        "duplicate_slots": len(duplicates),
-    }
