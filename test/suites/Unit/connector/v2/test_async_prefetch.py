@@ -163,7 +163,9 @@ def test_async_get_dispatches_without_forward_and_cancel_keeps_its_window(
     from ucm.integration.vllm.v2.store_client import StoreIOError
 
     scheduler = object.__new__(UCMConnectorScheduler)
-    scheduler.context = SimpleNamespace(use_layerwise=False)
+    scheduler.context = SimpleNamespace(
+        use_layerwise=False, num_hash_lookahead_tokens=0
+    )
     store = scheduler._store_scheduler = Mock()
     store.prepare_offload.return_value = ()
     if prepare_fails:

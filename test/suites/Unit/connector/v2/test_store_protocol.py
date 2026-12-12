@@ -99,6 +99,7 @@ def test_runtime_resolves_layerwise_mode(
             code_revision=None,
         ),
         speculative_config=None,
+        num_hash_lookahead_tokens=0,
         additional_config={},
         cache_config=NS(
             cache_dtype="auto", mamba_cache_dtype="auto", mamba_ssm_cache_dtype="auto"
@@ -202,7 +203,12 @@ def test_cache_scheduler_uses_reduced_slot_size_from_handshake(monkeypatch):
     from ucm.integration.vllm.v2.runtime import ParallelRank, UCMStorageHandshake
 
     scheduler = object.__new__(connector_scheduler.UCMConnectorScheduler)
-    scheduler.context = NS(launch_config={}, store_runtime=Mock(), fingerprint="pp")
+    scheduler.context = NS(
+        launch_config={},
+        store_runtime=Mock(),
+        fingerprint="pp",
+        num_hash_lookahead_tokens=0,
+    )
     scheduler._store_scheduler = None
     shared_spec = UCMKVCacheSpec((), 128, "cpu")
     client = Mock()
@@ -357,7 +363,7 @@ def test_lookup_checks_boundary_keys_only_within_the_fa_hit():
     from ucm.integration.vllm.v2.kv_cache_spec import RestorePolicy
 
     scheduler = object.__new__(UCMConnectorScheduler)
-    scheduler.context = NS(use_layerwise=True)
+    scheduler.context = NS(use_layerwise=True, drop_eagle_block=False)
     scheduler.spec = NS(chunk_size=128)
     scheduler._recompute_tokens = 1
     fa, wa, state = RestorePolicy
@@ -409,7 +415,7 @@ def test_combined_tier_lookup_only_prefetches_final_shared_boundary():
     from ucm.integration.vllm.v2.kv_cache_spec import RestorePolicy
 
     scheduler = object.__new__(UCMConnectorScheduler)
-    scheduler.context = NS(use_layerwise=True)
+    scheduler.context = NS(use_layerwise=True, drop_eagle_block=False)
     scheduler.spec = NS(chunk_size=128)
     scheduler._recompute_tokens = 1
     fa, wa = RestorePolicy.FA, RestorePolicy.WA
@@ -464,7 +470,7 @@ def test_prefetch_rejection_and_empty_accept_keep_hit_and_failed_prefetch_falls_
     from ucm.integration.vllm.v2.store_client import StoreIOError
 
     scheduler = object.__new__(UCMConnectorScheduler)
-    scheduler.context = NS(use_layerwise=True)
+    scheduler.context = NS(use_layerwise=True, num_hash_lookahead_tokens=0)
     store = scheduler._store_scheduler = Mock()
     store.prepare_prefetch.side_effect = [StoreIOError("no space"), (), (b"fa" * 8,)]
     scheduler._job_ids = count(1, 2)
@@ -521,7 +527,7 @@ def test_resume_does_not_wait_for_old_load_and_dump_results():
     from ucm.integration.vllm.v2.runtime import ParallelRank
 
     scheduler = object.__new__(UCMConnectorScheduler)
-    scheduler.context = NS(use_layerwise=True)
+    scheduler.context = NS(use_layerwise=True, num_hash_lookahead_tokens=0)
     store = scheduler._store_scheduler = Mock()
     request = NS(
         request_id="r",
@@ -567,7 +573,7 @@ def test_skip_reading_external_kv_does_not_prepare_prefetch():
     from ucm.integration.vllm.v2.connector_scheduler import UCMConnectorScheduler
 
     scheduler = object.__new__(UCMConnectorScheduler)
-    scheduler.context = NS(use_layerwise=True)
+    scheduler.context = NS(use_layerwise=True, num_hash_lookahead_tokens=0)
     store = scheduler._store_scheduler = Mock()
     scheduler._request_states = {}
     scheduler._chunk_hasher = Mock(return_value=(b"a" * 16,))
@@ -596,7 +602,7 @@ def test_load_failure_only_invalidates_dump_jobs_in_the_same_output():
     from ucm.integration.vllm.v2.runtime import ParallelRank
 
     scheduler = object.__new__(UCMConnectorScheduler)
-    scheduler.context = NS(use_layerwise=True)
+    scheduler.context = NS(use_layerwise=True, num_hash_lookahead_tokens=0)
     store = scheduler._store_scheduler = Mock()
     scheduler._pending_jobs = {}
     scheduler._undispatched_prefetch_jobs = {}
@@ -645,7 +651,7 @@ def test_plans_prepare_separately_without_filtering_dump_keys():
     from ucm.integration.vllm.v2.kv_cache_spec import RestorePolicy
 
     scheduler = object.__new__(UCMConnectorScheduler)
-    scheduler.context = NS(use_layerwise=True)
+    scheduler.context = NS(use_layerwise=True, num_hash_lookahead_tokens=0)
     store = scheduler._store_scheduler = Mock()
     scheduler._pending_jobs = {}
     scheduler._undispatched_prefetch_jobs = {}
@@ -897,7 +903,7 @@ def test_offload_runs_without_a_live_request_and_releases_its_pin(success):
     from ucm.integration.vllm.v2.runtime import ParallelRank
 
     scheduler = object.__new__(UCMConnectorScheduler)
-    scheduler.context = NS(use_layerwise=True)
+    scheduler.context = NS(use_layerwise=True, num_hash_lookahead_tokens=0)
     store = scheduler._store_scheduler = Mock()
     scheduler._pending_jobs = {}
     scheduler._undispatched_prefetch_jobs = {}
@@ -1241,7 +1247,7 @@ def test_async_dump_pins_blocks_until_all_ranks_complete(success):
             self.freed_ids.append(ids)
 
     scheduler = object.__new__(UCMConnectorScheduler)
-    scheduler.context = NS(use_layerwise=True)
+    scheduler.context = NS(use_layerwise=True, num_hash_lookahead_tokens=0)
     store = scheduler._store_scheduler = Mock()
     scheduler._pending_jobs = {}
     scheduler._undispatched_prefetch_jobs = {}
@@ -1567,3 +1573,197 @@ def test_ascend_pcp_mamba_sharding_and_shared_layer_filtering():
         "model.layers.0.self_attn.attn"
     ]
     assert parsed[0][0].storage_block_size == 8
+
+
+def test_request_hasher_lookahead_tokens(monkeypatch):
+    from ucm.integration.vllm import request_hasher
+    from ucm.integration.vllm.request_hasher import RequestHasher, RequestHashError
+
+    hasher = RequestHasher("lookahead-test")
+    no_lookahead = hasher.make_request_block_hasher(4)
+    lookahead_1 = hasher.make_request_block_hasher(4, num_hash_lookahead_tokens=1)
+    lookahead_2 = hasher.make_request_block_hasher(4, num_hash_lookahead_tokens=2)
+
+    req_a = NS(all_token_ids=[1, 2, 3, 4, 5, 6, 7, 8])
+    req_b = NS(all_token_ids=[1, 2, 3, 4, 99, 6, 7, 8])
+    req_c = NS(all_token_ids=[1, 2, 3, 4, 5, 99, 7, 8, 9])
+
+    # L=0 hashes every complete block; L=1 omits the trailing block without a lookahead token.
+    assert len(no_lookahead(req_a)) == 2
+    assert len(lookahead_1(req_a)) == 1
+    assert len(lookahead_1(req_c)) == 2
+    assert lookahead_1(req_a)[0] != lookahead_1(req_b)[0]
+    assert lookahead_1(req_a)[0] == lookahead_1(req_c)[0]
+    assert lookahead_2(req_a)[0] != lookahead_2(req_c)[0]
+
+    # Verify lookahead extra-key hook receives (start, end, end + L, curr_mm_idx).
+    calls = []
+
+    def fake_lookahead_extra(request, start, end, hash_end, mm_idx):
+        calls.append((start, end, hash_end, mm_idx))
+        return ("mm", start, hash_end), mm_idx + 1
+
+    monkeypatch.setattr(
+        request_hasher, "generate_lookahead_block_hash_extra_keys", fake_lookahead_extra
+    )
+    assert len(lookahead_1(req_c)) == 2
+    assert calls == [(0, 4, 5, 0), (4, 8, 9, 1)]
+
+    # Missing vLLM lookahead extra-key helper fails fast on MM requests.
+    monkeypatch.setattr(
+        request_hasher, "generate_lookahead_block_hash_extra_keys", None
+    )
+    with pytest.raises(RequestHashError):
+        lookahead_1(NS(all_token_ids=[1, 2, 3, 4, 5], mm_features=[NS()]))
+
+
+def test_connector_supports_lookahead_and_runtime_fingerprint(monkeypatch):
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+    from vllm.v1.core import kv_cache_utils
+
+    from ucm.integration.vllm.v2 import runtime, ucm_connector
+
+    assert ucm_connector.UCMConnector.supports_lookahead_block_hashes(NS()) is True
+
+    monkeypatch.setattr(runtime, "_load_launch_config", lambda _: {})
+    monkeypatch.setattr(runtime, "_dump_raw_kv_cache_config", Mock())
+    monkeypatch.setattr(
+        kv_cache_utils, "resolve_kv_cache_block_sizes", lambda *_: (128, 128)
+    )
+    monkeypatch.setattr(
+        runtime.ParallelTopology,
+        "from_config",
+        Mock(return_value=runtime.ParallelTopology()),
+    )
+    monkeypatch.setattr(
+        runtime,
+        "parse_kv_cache_config",
+        Mock(return_value=NS(chunk_size=128, groups=())),
+    )
+    monkeypatch.setattr(runtime.envs, "VLLM_KV_CACHE_LAYOUT", "LBHNC")
+
+    def make_config(num_hash_lookahead_tokens):
+        return NS(
+            device_config=NS(device_type="cuda"),
+            model_config=NS(
+                hf_text_config=NS(to_dict=lambda: {}),
+                hf_config=NS(model_type="qwen3"),
+                dtype="float16",
+                model="qwen3",
+                revision=None,
+                code_revision=None,
+            ),
+            speculative_config=NS(
+                method="eagle",
+                num_speculative_tokens=1,
+                use_eagle_block_drop=lambda: True,
+            ),
+            num_hash_lookahead_tokens=num_hash_lookahead_tokens,
+            additional_config={},
+            cache_config=NS(
+                cache_dtype="auto",
+                mamba_cache_dtype="auto",
+                mamba_ssm_cache_dtype="auto",
+            ),
+            kv_transfer_config=NS(engine_id="test"),
+        )
+
+    lookahead_ctx = runtime.UCMRuntimeContext.from_vllm_config(
+        make_config(1), KVConnectorRole.SCHEDULER, NS(kv_cache_layout="LBHNC")
+    )
+    fallback_ctx = runtime.UCMRuntimeContext.from_vllm_config(
+        make_config(0), KVConnectorRole.SCHEDULER, NS(kv_cache_layout="LBHNC")
+    )
+
+    assert lookahead_ctx.num_hash_lookahead_tokens == 1
+    assert lookahead_ctx.drop_eagle_block is False
+    assert fallback_ctx.num_hash_lookahead_tokens == 0
+    assert fallback_ctx.drop_eagle_block is True
+    assert lookahead_ctx.fingerprint != fallback_ctx.fingerprint
+
+
+def test_scheduler_lookahead_bounds_lookup_dump_and_eagle_drop_fallback():
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+
+    from ucm.integration.vllm.v2.connector_scheduler import UCMConnectorScheduler
+    from ucm.integration.vllm.v2.kv_cache_spec import (
+        KVCacheSpecKind,
+        RestorePolicy,
+        UCMKVCacheGroupSpec,
+        UCMKVCacheSpec,
+    )
+    from ucm.integration.vllm.v2.runtime import ParallelTopology, UCMRuntimeContext
+
+    spec = UCMKVCacheSpec(
+        groups=(
+            UCMKVCacheGroupSpec(0, 128, frozenset({KVCacheSpecKind.FULL_ATTENTION})),
+            UCMKVCacheGroupSpec(1, 128, frozenset({KVCacheSpecKind.MAMBA})),
+        ),
+        chunk_size=128,
+        device_type="cuda",
+    )
+    ctx = UCMRuntimeContext(
+        role=KVConnectorRole.SCHEDULER,
+        device_type="cuda",
+        engine_id="test",
+        worker_rank=None,
+        rank=None,
+        parallel_topology=ParallelTopology(),
+        launch_config={},
+        use_layerwise=False,
+        spec=spec,
+        fingerprint="fp-lookahead",
+        num_hash_lookahead_tokens=1,
+        drop_eagle_block=False,
+    )
+    scheduler = UCMConnectorScheduler(ctx)
+    scheduler._store_scheduler = Mock()
+    scheduler._store_scheduler.lookup_on_prefix.return_value = (0, False)
+    scheduler._store_scheduler.lookup_on_reverse.return_value = (0, False)
+    scheduler._store_scheduler.prepare_dump.return_value = None
+    pool = NS(blocks=[NS(ref_cnt=1) for _ in range(32)], touch=Mock())
+    scheduler.bind_gpu_block_pool(pool)
+
+    # Exact-multiple prompt (256 tokens) has only 1 lookahead-hashable chunk [0:128).
+    request = NS(
+        request_id="req-1",
+        num_preemptions=0,
+        all_token_ids=list(range(256)),
+        skip_reading_external_kv=False,
+        num_computed_tokens=0,
+    )
+    scheduler.on_new_request(request)
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (128, True)
+    state = scheduler._request_states["req-1"]
+    assert len(state.common_chunk_hashes) == 1
+
+    # Dump planning for a full 256-token prefill must clamp to the 1 hashable chunk
+    # for both FA and State offloads (skipping un-hashable boundary 256).
+    meta = scheduler._build_request_plan(
+        "req-1",
+        state,
+        block_tables=([1, 2], [3, 4]),
+        scheduled_tokens=256,
+        state_offloads=[(1, 3, 128), (1, 4, 256)],
+    )
+    assert [p.restore_policy for p in meta.dump_plans] == [
+        RestorePolicy.FA,
+        RestorePolicy.STATE,
+    ]
+    assert len(meta.dump_plans[0].ucm_keys) == 1
+    assert list(meta.dump_plans[0].token_starts) == [0]
+    assert len(meta.dump_plans[1].ucm_keys) == 1
+    assert list(meta.dump_plans[1].token_starts) == [0]
+
+    # Fallback when disable_lookahead_block_hashes=True: drop 1 trailing chunk.
+    fallback_ctx = replace(
+        ctx, fingerprint="fp-drop", num_hash_lookahead_tokens=0, drop_eagle_block=True
+    )
+    fallback_sched = UCMConnectorScheduler(fallback_ctx)
+    fallback_sched._store_scheduler = Mock()
+    fallback_sched._store_scheduler.lookup_on_prefix.return_value = (2, False)
+    fallback_sched._store_scheduler.lookup_on_reverse.return_value = (1, False)
+    hashes = tuple(bytes([i]) * 15 for i in range(4))
+    assert fallback_sched._lookup_hit_tokens(hashes, 513, 0) == (256, ())
+    # State lookup saw only the 2 chunks left after dropping chunk 2.
+    assert len(fallback_sched._store_scheduler.lookup_on_reverse.call_args.args[0]) == 2

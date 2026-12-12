@@ -115,7 +115,10 @@ class UCMConnectorScheduler:
         self._recompute_tokens = recompute_tokens
         self._chunk_hasher = RequestHasher(
             context.fingerprint
-        ).make_request_block_hasher(self.spec.chunk_size)
+        ).make_request_block_hasher(
+            self.spec.chunk_size,
+            num_hash_lookahead_tokens=context.num_hash_lookahead_tokens,
+        )
         self.load_threshold_tokens = max(
             int(context.launch_config.get("load_tokens_threshold", 0)), 0
         )
@@ -165,7 +168,10 @@ class UCMConnectorScheduler:
                 self.groups_by_policy = groups_by_restore_policy(self.spec)
                 self._chunk_hasher = RequestHasher(
                     self.context.fingerprint
-                ).make_request_block_hasher(self.spec.chunk_size)
+                ).make_request_block_hasher(
+                    self.spec.chunk_size,
+                    num_hash_lookahead_tokens=self.context.num_hash_lookahead_tokens,
+                )
             self._store_scheduler = StoreSchedulerClient(
                 self.context.launch_config,
                 self.context.store_runtime(block_size),
@@ -273,7 +279,10 @@ class UCMConnectorScheduler:
         """
         chunk_size = self.spec.chunk_size
         first_chunk_index = hbm_hit_tokens // chunk_size
-        max_end = max(num_tokens - self._recompute_tokens, 0) // chunk_size
+        max_end = min(
+            max(num_tokens - self._recompute_tokens, 0) // chunk_size,
+            len(common_chunk_hashes),
+        )
         if not self.groups_by_policy or max_end <= first_chunk_index:
             return 0, ()
         key_groups = self._lookup_key_groups(
@@ -292,6 +301,8 @@ class UCMConnectorScheduler:
             if fa_keys:
                 index, fa_from_lower = self._store_scheduler.lookup_on_prefix(fa_keys)
                 end = index + 1
+                if self.context.drop_eagle_block and end > 0:
+                    end -= 1
             while end and boundary_groups:
                 previous_end = end
                 for policy, keys in boundary_groups:
@@ -554,11 +565,14 @@ class UCMConnectorScheduler:
         self, request_state: RequestState, offloads: Sequence[tuple[int, int, int]]
     ) -> tuple[UCMDispatchPlan, ...]:
         """Build one dump plan per complete State checkpoint boundary."""
+        hashable_tokens = max(
+            request_state.num_tokens - self.context.num_hash_lookahead_tokens, 0
+        )
         return _build_state_dump_plans(
             self.spec,
             self.groups_by_policy,
             request_state.common_chunk_hashes,
-            num_tokens=request_state.num_tokens,
+            num_tokens=hashable_tokens,
             matched_prefix_tokens=(
                 request_state.hbm_hit_tokens + request_state.external_hit_tokens
             ),
@@ -596,7 +610,10 @@ class UCMConnectorScheduler:
         # already cached KV. Forward rebuilds scratch windows there without
         # producing new persistent KV, so never dump the replayed prefix again.
         dump_start_token = max(step_start_token, load_end_token)
-        dump_end_token = step_end_token
+        dump_end_token = min(
+            step_end_token,
+            max(request_state.num_tokens - self.context.num_hash_lookahead_tokens, 0),
+        )
         load_plans = self.build_dispatch_plans(
             request_state,
             block_tables,
