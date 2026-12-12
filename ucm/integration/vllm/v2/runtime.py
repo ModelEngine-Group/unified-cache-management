@@ -187,6 +187,7 @@ def _compute_fingerprint(
     model_dtype: str,
     requested_chunk_size: int | None,
     use_layerwise: bool,
+    num_hash_lookahead_tokens: int = 0,
 ) -> str:
     """Hash all model, parallel and layout settings that affect stored bytes."""
     model_config = vllm_config.model_config
@@ -218,6 +219,7 @@ def _compute_fingerprint(
                 "draft_decode_context_parallel_size": getattr(
                     speculative_config, "draft_decode_context_parallel_size", None
                 ),
+                "num_hash_lookahead_tokens": num_hash_lookahead_tokens,
             }
             if speculative_config is not None
             else None
@@ -280,6 +282,8 @@ class UCMRuntimeContext:
     fingerprint: str
     state_shard_ranks: dict[int, tuple[int, ...]] = field(default_factory=dict)
     shared_kv_cache_layers: frozenset[str] = field(default_factory=frozenset)
+    num_hash_lookahead_tokens: int = 0
+    drop_eagle_block: bool = False
 
     def store_runtime(self, block_size: int, *, device_id: int = 0) -> dict[str, Any]:
         # CacheRegion derives its abstract socket name from unique_id (at most
@@ -374,6 +378,13 @@ class UCMRuntimeContext:
                 kv_cache_config.kv_cache_layout,
             )
             use_layerwise = False
+        num_hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
+        speculative_config = vllm_config.speculative_config
+        drop_eagle_block = (
+            not num_hash_lookahead_tokens
+            and speculative_config is not None
+            and speculative_config.use_eagle_block_drop()
+        )
         fingerprint = _compute_fingerprint(
             vllm_config,
             kv_cache_config,
@@ -383,10 +394,11 @@ class UCMRuntimeContext:
             model_dtype=model_dtype,
             requested_chunk_size=chunk_size,
             use_layerwise=use_layerwise,
+            num_hash_lookahead_tokens=num_hash_lookahead_tokens,
         )
         logger.info(
             "UCM fingerprint=%s model=%s device=%s dtype=%s chunk_size=%d "
-            "topology=%s layerwise=%s",
+            "topology=%s layerwise=%s lookahead=%d",
             fingerprint,
             vllm_config.model_config.model,
             device_type,
@@ -394,6 +406,7 @@ class UCMRuntimeContext:
             spec.chunk_size,
             parallel_topology,
             use_layerwise,
+            num_hash_lookahead_tokens,
         )
         return cls(
             role=role,
@@ -408,4 +421,6 @@ class UCMRuntimeContext:
             fingerprint=fingerprint,
             state_shard_ranks=state_shard_ranks,
             shared_kv_cache_layers=shared_layers,
+            num_hash_lookahead_tokens=num_hash_lookahead_tokens,
+            drop_eagle_block=drop_eagle_block,
         )
