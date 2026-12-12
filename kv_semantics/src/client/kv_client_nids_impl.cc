@@ -988,8 +988,9 @@ Status KvClientNidsImpl::WaitTask(const TaskPtr& task, Status& resultStatus)
                           static_cast<std::uint32_t>(count), &outCount);
     if (code == NIDS_KV_ERR_BUFFER_TOO_SMALL && outCount > count) {
         entryStatuses.assign(outCount, 0);
+        const auto capacity = static_cast<std::uint32_t>(entryStatuses.size());
         outCount = 0;
-        code = api_.wait(nidsTaskId, NID_KV_WAIT_BLOCK, entryStatuses.data(), outCount, &outCount);
+        code = api_.wait(nidsTaskId, NID_KV_WAIT_BLOCK, entryStatuses.data(), capacity, &outCount);
     }
     if (code != NIDS_KV_SUCCESS) {
         auto status = Status::Error(

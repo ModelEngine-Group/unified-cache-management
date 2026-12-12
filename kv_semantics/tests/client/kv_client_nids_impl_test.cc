@@ -456,8 +456,11 @@ TEST_F(KvClientNidsTest, CheckProbesTheLibraryCompletionFlag)
 
     // Wait until the worker submitted the task and the probe actually reports the
     // task as still in flight.
+    // Check first: it is the only caller of nids_kv_check, so the call count only
+    // grows if the predicate actually probes; testing it first would short-circuit
+    // the probe away and the predicate could never become true.
     ASSERT_TRUE(WaitUntil(
-        [this, taskId] { return nids_stub_check_calls() >= 1 && !client_->Check(taskId); }));
+        [this, taskId] { return !client_->Check(taskId) && nids_stub_check_calls() >= 1; }));
 
     nids_stub_set_check_completed(1);
     ASSERT_TRUE(WaitUntil([this, taskId] { return client_->Check(taskId); }));
