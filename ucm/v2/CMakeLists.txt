@@ -5,7 +5,7 @@ target_include_directories(ucm_v2_include INTERFACE
     ${CMAKE_CURRENT_SOURCE_DIR}/proxy
 )
 
-set(CMAKE_INSTALL_RPATH "$ORIGIN")
+set(CMAKE_INSTALL_RPATH "$ORIGIN;$ORIGIN/../shared/metrics")
 
 add_subdirectory(transfer)
 add_subdirectory(store)

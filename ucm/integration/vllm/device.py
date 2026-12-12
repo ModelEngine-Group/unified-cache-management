@@ -11,6 +11,9 @@ import os
 import re
 import subprocess
 from abc import ABC, abstractmethod
+from collections import deque
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from itertools import accumulate
 from typing import Any, Dict, List, Optional, Tuple, Union
@@ -22,10 +25,66 @@ from ucm.logger import init_logger
 
 logger = init_logger(__name__)
 
+_MAX_EVENT_POOL_SIZE = 256
+
 
 class Device(ABC):
     def __init__(self):
         self.events = {}
+        self._event_pool: deque = deque()
+        self._event_refcounts: Dict[int, int] = {}
+        self._sharing_event = False
+        self._active_shared_event: Optional[int] = None
+
+    @contextmanager
+    def shared_event_scope(self) -> Iterator[None]:
+        """Share one lazily recorded stream event across all acquisitions in a scope."""
+        if self._sharing_event:
+            yield
+            return
+        self._sharing_event = True
+        self._active_shared_event = None
+        try:
+            yield
+        finally:
+            event_handle = self._active_shared_event
+            self._sharing_event = False
+            self._active_shared_event = None
+            if event_handle:
+                self.release_event_handle(event_handle)
+
+    def acquire_event_handle(self) -> int:
+        """Return the active scope's shared event, recording it lazily on first use."""
+        if self._active_shared_event is not None:
+            if self._active_shared_event:
+                self._event_refcounts[self._active_shared_event] = (
+                    self._event_refcounts.get(self._active_shared_event, 0) + 1
+                )
+            return self._active_shared_event
+        event_handle = self.get_event_handle()
+        if not event_handle:
+            # A failed event recording must not drop the stream dependency.
+            self.synchronize()
+        if self._sharing_event:
+            self._active_shared_event = event_handle
+        if event_handle:
+            # Hold one extra ref for the active scope so an early failed submit
+            # cannot recycle the handle while later submits still use it.
+            self._event_refcounts[event_handle] = self._event_refcounts.get(
+                event_handle, 0
+            ) + (2 if self._sharing_event else 1)
+        return event_handle
+
+    def release_event_handle(self, event_handle: int) -> None:
+        if not event_handle:
+            return
+        remaining = self._event_refcounts.get(event_handle)
+        if remaining is not None:
+            if remaining > 1:
+                self._event_refcounts[event_handle] = remaining - 1
+                return
+            del self._event_refcounts[event_handle]
+        self.destroy_event_handle(event_handle)
 
     @abstractmethod
     def get_event_handle(self) -> int:
@@ -118,7 +177,11 @@ class CudaDevice(Device):
 
     def get_event_handle(self) -> int:
         try:
-            cuda_event = torch.cuda.Event(enable_timing=False)
+            cuda_event = (
+                self._event_pool.popleft()
+                if self._event_pool
+                else torch.cuda.Event(enable_timing=False)
+            )
             stream = torch.cuda.current_stream()
             cuda_event.record(stream)
             handle = int(cuda_event.cuda_event)
@@ -141,9 +204,13 @@ class CudaDevice(Device):
 
     def destroy_event_handles(self):
         self.events.clear()
+        self._event_pool.clear()
+        self._event_refcounts.clear()
 
     def destroy_event_handle(self, event_handle: int):
-        self.events.pop(event_handle, None)
+        event = self.events.pop(event_handle, None)
+        if event is not None and len(self._event_pool) < _MAX_EVENT_POOL_SIZE:
+            self._event_pool.append(event)
 
     def get_numa_node(self, device_ordinal: int) -> Optional[int]:
         """
@@ -278,10 +345,13 @@ class NpuDevice(Device):
 
         try:
             stream = torch_npu.npu.current_stream().npu_stream
-            event, ret = acl.rt.create_event()
-            if ret != 0:
-                logger.error(f"acl create_event failed: {ret}")
-                return 0
+            if self._event_pool:
+                event = self._event_pool.popleft()
+            else:
+                event, ret = acl.rt.create_event()
+                if ret != 0:
+                    logger.error(f"acl create_event failed: {ret}")
+                    return 0
             ret = acl.rt.record_event(event, stream)
             if ret != 0:
                 logger.error(f"acl record_event failed: {ret}")
@@ -308,22 +378,27 @@ class NpuDevice(Device):
     def destroy_event_handles(self):
         import acl
 
-        for event in self.events.values():
+        for event in (*self.events.values(), *self._event_pool):
             try:
                 acl.rt.destroy_event(event)
             except Exception as e:
                 logger.error(f"destroy npu event failed. {e}")
         self.events.clear()
+        self._event_pool.clear()
+        self._event_refcounts.clear()
 
     def destroy_event_handle(self, event_handle: int):
         import acl
 
         event = self.events.pop(event_handle, None)
         if event is not None:
-            try:
-                acl.rt.destroy_event(event)
-            except Exception as e:
-                logger.error(f"destroy npu event failed. {e}")
+            if len(self._event_pool) < _MAX_EVENT_POOL_SIZE:
+                self._event_pool.append(event)
+            else:
+                try:
+                    acl.rt.destroy_event(event)
+                except Exception as e:
+                    logger.error(f"destroy npu event failed. {e}")
 
     def _execute_command(self, cmd_list: List[str]) -> str:
         try:
