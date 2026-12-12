@@ -127,7 +127,7 @@ static int reserve_task(uint64_t task_id, uint32_t count)
 
 static int32_t record_call(int32_t op, uint64_t task_id, uint32_t kvnsid, const uint64_t* handles,
                            const NidsKvBlockKey* keys, const uint64_t* mr_offsets,
-                           const uint64_t* storage_offsets, const uint32_t* block_lengths,
+                           const uint64_t* storage_offsets, const uint64_t* block_lengths,
                            uint32_t count)
 {
     NidsStubCall* call;
@@ -359,7 +359,7 @@ int32_t nids_kv_register_regions(const NidsKvRegion* regions, uint32_t count,
 
 int32_t nids_kv_put_batch(uint64_t task_id, uint32_t kvnsid, const uint64_t* handles,
                           const NidsKvBlockKey* keys, const uint64_t* mr_offsets,
-                          const uint64_t* storage_offsets, const uint32_t* block_lengths,
+                          const uint64_t* storage_offsets, const uint64_t* block_lengths,
                           uint32_t count)
 {
     int32_t status;
@@ -382,7 +382,7 @@ int32_t nids_kv_put_batch(uint64_t task_id, uint32_t kvnsid, const uint64_t* han
 
 int32_t nids_kv_get_batch(uint64_t task_id, uint32_t kvnsid, const uint64_t* handles,
                           const NidsKvBlockKey* keys, const uint64_t* mr_offsets,
-                          const uint64_t* storage_offsets, const uint32_t* block_lengths,
+                          const uint64_t* storage_offsets, const uint64_t* block_lengths,
                           uint32_t count)
 {
     int32_t status;
@@ -470,12 +470,6 @@ int32_t nids_kv_exist(uint32_t kvnsid, const NidsKvBlockKey* keys, uint32_t coun
         out_exists[index] = index < g_exists_len ? g_exists_map[index] : 1;
     }
     return NIDS_KV_SUCCESS;
-}
-
-int32_t nids_kv_exist_prefix(uint32_t kvnsid, const NidsKvBlockKey* keys, uint32_t count,
-                             uint8_t* out_exists)
-{
-    return nids_kv_exist(kvnsid, keys, count, out_exists);
 }
 
 int32_t nids_kv_delete(uint32_t kvnsid, const NidsKvBlockKey* keys, uint32_t count,

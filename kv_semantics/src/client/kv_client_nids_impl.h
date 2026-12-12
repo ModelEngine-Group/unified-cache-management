@@ -50,7 +50,9 @@ namespace kv {
 // single global context (see nids::NidsContext). Each instance keeps its own
 // task table and memory-region view. Submission runs on a dedicated worker to
 // keep SubmitAsync non-blocking; Wait blocks on the ABI wait call, whose timeout
-// is enforced inside librdma.
+// is enforced inside librdma. The three consumer loops bind the configured
+// device on their own threads; callers whose threads enter the library
+// themselves (wait/check/register/destroy) own that binding for their threads.
 class KvClientNidsImpl final : public KvClient {
 public:
     KvClientNidsImpl();
@@ -197,11 +199,13 @@ private:
 
     Status NotInitialized() const;
 
-    bool initialized_{false};
+    std::atomic_bool initialized_{false};
     KvClientConfig config_;
     nids::NidsApi api_{};
     std::unique_ptr<KeyResolver> keyResolver_;
     std::uint32_t configuredNamespaceId_{0};
+    // Device id the consumer loops bind at thread start (nids.device_id fallback chain; -1 skips).
+    std::int32_t loopDeviceId_{-1};
     // Upper bound on IOs per request (nids.max_io_count, default 4096).
     std::size_t maxIoCount_{4096};
     // How long Shutdown waits for callers stuck inside nids_kv_wait.

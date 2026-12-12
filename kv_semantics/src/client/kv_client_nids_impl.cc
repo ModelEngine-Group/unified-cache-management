@@ -26,7 +26,9 @@
 #include <chrono>
 #include <exception>
 #include <limits>
+#include <stdexcept>
 #include <utility>
+#include "device.h"
 #include "kv_metrics/metrics.h"
 #include "logger.h"
 #include "parser_common.h"
@@ -36,8 +38,8 @@ namespace kv {
 
 namespace {
 
-// NIDS requires per-entry block lengths to be 512 byte aligned.
-constexpr std::uint64_t kEntryAlignmentBytes = 512;
+// NIDS requires registered region addresses and sizes to be 512 byte aligned.
+constexpr std::uint64_t kRegionAlignmentBytes = 512;
 constexpr const char* kRequestCanceled = "nids request canceled after a failure";
 // Default cap on IOs per request; the client never splits a request itself.
 constexpr std::size_t kDefaultMaxIoCount = 4096;
@@ -87,7 +89,7 @@ Status KvClientNidsImpl::NotInitialized() const
 
 Status KvClientNidsImpl::Init(const KvClientConfig& config)
 {
-    if (initialized_) {
+    if (initialized_.load()) {
         return Status::Error(StatusCode::RESOURCE_BUSY, "nids client has already been initialized");
     }
     if (config.transportConfigs.size() > 1) {
@@ -175,6 +177,7 @@ Status KvClientNidsImpl::Init(const KvClientConfig& config)
 
     keyResolver_ = CreateDefaultKeyResolver(config.keyResolution, configuredNamespaceId);
     configuredNamespaceId_ = configuredNamespaceId;
+    loopDeviceId_ = deviceId;
     maxIoCount_ = maxIoCount;
     shutdownWaiterTimeoutMs_ = shutdownWaiterTimeoutMs;
 
@@ -205,7 +208,7 @@ Status KvClientNidsImpl::Init(const KvClientConfig& config)
         std::lock_guard<std::mutex> lock{waitersMu_};
         acceptingWaiters_ = true;
     }
-    initialized_ = true;
+    initialized_.store(true);
 
     KV_INFO(
         "KVClient[NIDS] initialized: client_id={}, library={}, main_config={}, device_id={}, "
@@ -217,8 +220,8 @@ Status KvClientNidsImpl::Init(const KvClientConfig& config)
 
 Status KvClientNidsImpl::Shutdown()
 {
-    if (!initialized_) { return Status::OK(); }
-    initialized_ = false;
+    if (!initialized_.load()) { return Status::OK(); }
+    initialized_.store(false);
     {
         std::lock_guard<std::mutex> lock{waitersMu_};
         acceptingWaiters_ = false;
@@ -285,7 +288,6 @@ Status KvClientNidsImpl::Shutdown()
                 lock.unlock();
                 std::lock_guard<std::mutex> regionLock{regionMu_};
                 regions_.clear();
-                keyResolver_.reset();
                 return Status::Error(
                     StatusCode::RESOURCE_BUSY,
                     "nids shutdown skipped nids_kv_destroy because callers are still waiting");
@@ -296,7 +298,8 @@ Status KvClientNidsImpl::Shutdown()
         std::lock_guard<std::mutex> lock{regionMu_};
         regions_.clear();
     }
-    keyResolver_.reset();
+    // keyResolver_ stays alive until the destructor: a submitter that raced past
+    // the initialized check may still be inside Resolve.
 
     // Registered regions have no per-region release in this ABI; destroying the
     // last context reference reclaims them together with any unreaped tasks.
@@ -337,11 +340,9 @@ Status KvClientNidsImpl::BuildEntry(const KVBuffer& buffer, std::uint64_t keyLow
     if (region.size == 0) {
         return Status::Error(StatusCode::INVALID_ARGUMENT, "entry region size must be nonzero");
     }
-    if (region.size % kEntryAlignmentBytes != 0) {
-        return Status::Error(StatusCode::INVALID_ARGUMENT,
-                             "entry region size must be " + std::to_string(kEntryAlignmentBytes) +
-                                 " byte aligned, got " + std::to_string(region.size));
-    }
+    // Block length passes through as-is: the 512 multiple is the library's own
+    // contract, not a client-side one, so no client change is needed when the
+    // library relaxes it.
     if (region.size > std::numeric_limits<std::uint32_t>::max()) {
         return Status::Error(StatusCode::INVALID_ARGUMENT,
                              "entry region size exceeds the uint32 block length");
@@ -383,7 +384,7 @@ Status KvClientNidsImpl::SubmitEntries(OpType opType, const std::vector<KVBuffer
                                        TaskId& taskId, const IoOptions& options)
 {
     taskId = kInvalidTaskId;
-    if (!initialized_) { return NotInitialized(); }
+    if (!initialized_.load()) { return NotInitialized(); }
     const auto countStatus = CheckIoCount(entries.size(), "load/store");
     if (!countStatus.ok()) { return countStatus; }
 
@@ -416,7 +417,7 @@ Status KvClientNidsImpl::SubmitKeys(OpType opType, const std::vector<CacheKey>& 
                                     TaskId& taskId, const IoOptions& options)
 {
     taskId = kInvalidTaskId;
-    if (!initialized_) { return NotInitialized(); }
+    if (!initialized_.load()) { return NotInitialized(); }
     const auto countStatus = CheckIoCount(keys.size(), "query/delete");
     if (!countStatus.ok()) { return countStatus; }
 
@@ -461,11 +462,13 @@ Status KvClientNidsImpl::Enqueue(const TaskPtr& task)
         }
         const bool control = IsControlOp(task->opType);
         auto& queue = control ? controlQueue_ : taskQueue_;
+        // Stamped before TryPush: the consumer may read it as soon as the release
+        // store inside the queue lands.
+        task->enqueuedAt = std::chrono::steady_clock::now();
         if (!queue.TryPush(TaskPtr{task})) {
             RemoveTask(task->taskId);
             return Status::Error(StatusCode::RESOURCE_BUSY, "nids client task queue is full");
         }
-        task->enqueuedAt = std::chrono::steady_clock::now();
         if (control) {
             controlCv_.notify_one();
         } else {
@@ -506,6 +509,14 @@ Status KvClientNidsImpl::StoreAsync(const std::vector<KVBuffer>& entries, TaskId
 
 void KvClientNidsImpl::WorkerLoop()
 {
+    runtime::Device device;
+    if (loopDeviceId_ >= 0) {
+        const auto status = device.Setup(loopDeviceId_);
+        if (!status.ok()) {
+            throw std::runtime_error("NIDS worker loop cannot bind device " +
+                                     std::to_string(loopDeviceId_) + ": " + status.message);
+        }
+    }
     auto handler = [this](TaskPtr task) {
         if (task != nullptr) { ProcessTask(task); }
     };
@@ -520,6 +531,14 @@ void KvClientNidsImpl::ControlLoop()
 {
     // exist/delete are synchronous ABI calls; running them here keeps a slow control
     // call from holding up the put_batch/get_batch submissions on the other thread.
+    runtime::Device device;
+    if (loopDeviceId_ >= 0) {
+        const auto status = device.Setup(loopDeviceId_);
+        if (!status.ok()) {
+            throw std::runtime_error("NIDS control loop cannot bind device " +
+                                     std::to_string(loopDeviceId_) + ": " + status.message);
+        }
+    }
     auto handler = [this](TaskPtr task) {
         if (task != nullptr) { ProcessTask(task); }
     };
@@ -535,6 +554,14 @@ void KvClientNidsImpl::ReaperLoop()
     // Waiting an abandoned task returns its stripe to the library; doing it here keeps
     // both submission threads clean. The loop drains leftovers after stop is set, so
     // nothing queued is postponed to shutdown.
+    runtime::Device device;
+    if (loopDeviceId_ >= 0) {
+        const auto status = device.Setup(loopDeviceId_);
+        if (!status.ok()) {
+            throw std::runtime_error("NIDS reaper loop cannot bind device " +
+                                     std::to_string(loopDeviceId_) + ": " + status.message);
+        }
+    }
     auto handler = [this](ReapRequest request) { Reap(request); };
     reapQueue_.ConsumerLoop(stopReaper_, producerMu_, reapCv_, handler);
     ReapRequest pending;
@@ -737,7 +764,7 @@ void KvClientNidsImpl::ProcessEntryTask(const TaskPtr& task)
         std::vector<NidsKvBlockKey> blockKeys(total);
         std::vector<std::uint64_t> mrOffsets(total);
         std::vector<std::uint64_t> storageOffsets(total);
-        std::vector<std::uint32_t> blockLengths(total);
+        std::vector<std::uint64_t> blockLengths(total);
         for (std::size_t index = 0; index < total; ++index) {
             const auto& entry = task->entries[index];
             handles[index] = entry.handle;
@@ -961,8 +988,9 @@ Status KvClientNidsImpl::WaitTask(const TaskPtr& task, Status& resultStatus)
                           static_cast<std::uint32_t>(count), &outCount);
     if (code == NIDS_KV_ERR_BUFFER_TOO_SMALL && outCount > count) {
         entryStatuses.assign(outCount, 0);
+        const auto capacity = static_cast<std::uint32_t>(entryStatuses.size());
         outCount = 0;
-        code = api_.wait(nidsTaskId, NID_KV_WAIT_BLOCK, entryStatuses.data(), outCount, &outCount);
+        code = api_.wait(nidsTaskId, NID_KV_WAIT_BLOCK, entryStatuses.data(), capacity, &outCount);
     }
     if (code != NIDS_KV_SUCCESS) {
         auto status = Status::Error(
@@ -1122,7 +1150,7 @@ Status KvClientNidsImpl::RegisterRegions(const std::vector<MemoryRegion>& region
                                          std::vector<RegisteredMemory>& registeredRegions)
 {
     registeredRegions.clear();
-    if (!initialized_) { return NotInitialized(); }
+    if (!initialized_.load()) { return NotInitialized(); }
     if (regions.empty()) { return Status::OK(); }
     if (regions.size() > std::numeric_limits<std::uint32_t>::max()) {
         return Status::Error(StatusCode::INVALID_ARGUMENT, "too many memory regions");
@@ -1137,11 +1165,11 @@ Status KvClientNidsImpl::RegisterRegions(const std::vector<MemoryRegion>& region
                 "nids accepts device (HBM) regions only, region " + std::to_string(index) +
                     " memoryType=" + std::to_string(static_cast<int>(region.memoryType)));
         }
-        if (region.addr == 0 || region.size == 0 || region.addr % kEntryAlignmentBytes != 0 ||
-            region.size % kEntryAlignmentBytes != 0) {
+        if (region.addr == 0 || region.size == 0 || region.addr % kRegionAlignmentBytes != 0 ||
+            region.size % kRegionAlignmentBytes != 0) {
             return Status::Error(StatusCode::INVALID_ARGUMENT,
                                  "region " + std::to_string(index) + " must be nonzero and " +
-                                     std::to_string(kEntryAlignmentBytes) + " byte aligned");
+                                     std::to_string(kRegionAlignmentBytes) + " byte aligned");
         }
         nidsRegions[index].addr = region.addr;
         nidsRegions[index].size = region.size;
@@ -1209,7 +1237,7 @@ Status KvClientNidsImpl::UnregisterRegions(const std::vector<MRHandle>& handles)
 {
     // A shut-down client already released every region with nids_kv_destroy, so this
     // is a no-op rather than an error: teardown paths call it unconditionally.
-    if (!initialized_) { return Status::OK(); }
+    if (!initialized_.load()) { return Status::OK(); }
     std::size_t retired = 0;
     {
         std::lock_guard<std::mutex> lock{regionMu_};

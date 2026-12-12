@@ -456,8 +456,11 @@ TEST_F(KvClientNidsTest, CheckProbesTheLibraryCompletionFlag)
 
     // Wait until the worker submitted the task and the probe actually reports the
     // task as still in flight.
+    // Check first: it is the only caller of nids_kv_check, so the call count only
+    // grows if the predicate actually probes; testing it first would short-circuit
+    // the probe away and the predicate could never become true.
     ASSERT_TRUE(WaitUntil(
-        [this, taskId] { return nids_stub_check_calls() >= 1 && !client_->Check(taskId); }));
+        [this, taskId] { return !client_->Check(taskId) && nids_stub_check_calls() >= 1; }));
 
     nids_stub_set_check_completed(1);
     ASSERT_TRUE(WaitUntil([this, taskId] { return client_->Check(taskId); }));
@@ -497,13 +500,24 @@ TEST_F(KvClientNidsTest, EntryOutsideRegisteredRegionIsRejected)
     EXPECT_EQ(status.code, StatusCode::INVALID_ARGUMENT);
 }
 
-TEST_F(KvClientNidsTest, UnalignedBlockLengthIsRejected)
+TEST_F(KvClientNidsTest, UnalignedBlockLengthPassesThrough)
 {
+    // The 512 multiple is the library's contract, not the client's: an unaligned
+    // block length must reach nids_kv_put as-is, so no client change is needed
+    // once the library accepts them.
     const auto entries =
         std::vector<KVBuffer>{MakeBuffer(handle(), kBaseAddr, kBlockBytes - 1, 0, 1)};
     TaskId taskId = kInvalidTaskId;
-    const auto status = client_->StoreAsync(entries, taskId);
-    EXPECT_EQ(status.code, StatusCode::INVALID_ARGUMENT);
+    ASSERT_TRUE(client_->StoreAsync(entries, taskId).ok());
+    ASSERT_TRUE(WaitUntil([] { return nids_stub_call_count() >= 1; }))
+        << "the client worker never submitted the IO";
+
+    const auto* call = nids_stub_call(0);
+    ASSERT_NE(call, nullptr);
+    EXPECT_EQ(call->block_lengths[0], kBlockBytes - 1);
+
+    TaskResult result;
+    EXPECT_TRUE(client_->Wait(taskId, 1000, result).ok());
 }
 
 TEST_F(KvClientNidsTest, ControlCallsDoNotBlockSubmissions)
