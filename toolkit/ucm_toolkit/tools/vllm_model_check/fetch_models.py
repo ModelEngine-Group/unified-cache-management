@@ -16,7 +16,7 @@ import urllib.request
 from pathlib import Path
 
 # Official Ascend A2/A3 ModelScope quantized checkpoints from
-# vllm-ascend/docs/source/tutorials/models/ (v0.32.0rc).
+# vllm-ascend/docs/source/tutorials/models/ (v0.34.0).
 ASCEND_A2_MODELSCOPE_CATALOG: dict[str, dict[str, str]] = {
     "deepseek-v4-flash": {
         "repo_id": "Eco-Tech/DeepSeek-V4-Flash-0731-w8a8",
@@ -25,6 +25,10 @@ ASCEND_A2_MODELSCOPE_CATALOG: dict[str, dict[str, str]] = {
     "deepseek-v4.1-flash": {
         "repo_id": "Eco-Tech/DeepSeek-V4.1-Flash-1017-w8a8",
         "quant_note": "A2/A3 W8A8 (ModelSlim)",
+    },
+    "deepseek-v4.1-flash-w4a8": {
+        "repo_id": "Eco-Tech/DeepSeek-V4.1-Flash-1017-w4a8",
+        "quant_note": "A2/A3 Prefill W4A8 (ModelSlim)",
     },
     "glm-5.3": {
         "repo_id": "Eco-Tech/GLM-5.3-w8a8c8",
@@ -58,10 +62,6 @@ ASCEND_A2_MODELSCOPE_CATALOG: dict[str, dict[str, str]] = {
 
 ASCEND_MODELSCOPE_CATALOG = {
     **ASCEND_A2_MODELSCOPE_CATALOG,
-    "deepseek-v4.1-flash-w4a8": {
-        "repo_id": "Eco-Tech/DeepSeek-V4.1-Flash-1017-w4a8",
-        "quant_note": "A3 Prefill W4A8 (ModelSlim)",
-    },
     "minimax-m3-eagle3-gqa": {
         "repo_id": "Inferact/MiniMax-M3-EAGLE3-GQA",
         "quant_note": "MiniMax-M3 EAGLE3 draft",
@@ -263,7 +263,7 @@ def parse_args(argv: list[str] | None = None):
         nargs="+",
         choices=sorted(ASCEND_MODELSCOPE_CATALOG),
         default=sorted(ASCEND_A2_MODELSCOPE_CATALOG),
-        help="metadata aliases to fetch (defaults to the A2/A3 smoke set)",
+        help="metadata aliases to fetch (defaults to the A2/A3 target models)",
     )
     parser.add_argument("--revision", default="master", help="ModelScope revision")
     parser.add_argument(
