@@ -12,8 +12,10 @@
 #   kv client conf/kv_client_N.conf  存在则用实例专属，否则共用自备的 conf/kv_client.conf（仓库不再交付缺省 kv conf，缺失启动前报错）
 #   input     input/<前缀>_N.txt    存在则用实例专属，否则共用 input/input.txt
 #
-# 进程管理：nohup 后台启动；pid 写 logs/<前缀>_N.pid，控制台输出重定向到
-# logs/<前缀>_N.out；实例已在运行（pid 存活）时跳过不重复启动。
+# 进程管理：nohup 后台启动；logs/<前缀>_N.pid 记录 "PID 启动时刻" 两字段
+# （启动时刻取 /proc/<pid>/stat 的 starttime，stop-instances.sh 发信号前据此
+# 核对，防 PID 复用误杀无关进程）；控制台输出重定向到 logs/<前缀>_N.out；
+# 实例已在运行（pid 存活）时跳过不重复启动。
 # 注意：各实例主配置的 log.dir 必须指向不同目录，否则日志互相覆盖；
 # 多实例并发建议在各配置中错开 startcoreid 绑核范围。
 # ============================================================================
@@ -25,6 +27,16 @@ cd "$(dirname "$0")/.."
 is_alive() {
     kill -0 "$1" 2>/dev/null || return 1
     [ "$(ps -p "$1" -o stat= 2>/dev/null | cut -c1)" != "Z" ]
+}
+
+# 进程启动时刻：/proc/<pid>/stat 第 22 字段（boot 后 jiffies），同 PID 的两次
+# 生命周期该值必不同，可识别 PID 复用。comm 字段可能含空格/括号，故从最后
+# 一个 ")" 之后解析，该字段位于剩余部分的第 20 位；进程不存在时输出空
+proc_starttime() {
+    local line
+    line=$(cat "/proc/$1/stat" 2>/dev/null)
+    [ -n "$line" ] || return 0
+    awk '{print $20}' <<< "${line##*) }"
 }
 
 if [ $# -lt 1 ] || ! [[ "$1" =~ ^[1-9][0-9]*$ ]]; then
@@ -57,16 +69,18 @@ for i in $(seq 1 "$count"); do
     if [ -f "input/${prefix}_${i}.txt" ]; then inputFile="input/${prefix}_${i}.txt"; fi
 
     pidFile="logs/${prefix}_${i}.pid"
-    if [ -f "$pidFile" ] && is_alive "$(cat "$pidFile")"; then
-        echo "实例 $i 已在运行 (pid $(cat "$pidFile"))，跳过"
+    runningPid=$(awk '{print $1}' "$pidFile" 2>/dev/null || true)
+    if [ -n "$runningPid" ] && is_alive "$runningPid"; then
+        echo "实例 $i 已在运行 (pid $runningPid)，跳过"
         continue
     fi
 
     nohup ./build/kvcTestTool "$mainConf" "$kvConf" "$inputFile" > "logs/${prefix}_${i}.out" 2>&1 &
-    echo $! > "$pidFile"
+    instancePid=$!
+    echo "$instancePid $(proc_starttime "$instancePid")" > "$pidFile"
     sleep 0.5
-    if is_alive "$(cat "$pidFile")"; then
-        echo "实例 $i 已启动: pid=$(cat "$pidFile") main=$mainConf kv=$kvConf input=$inputFile"
+    if is_alive "$instancePid"; then
+        echo "实例 $i 已启动: pid=$instancePid main=$mainConf kv=$kvConf input=$inputFile"
     else
         echo "实例 $i 启动失败（进程已退出，详见 logs/${prefix}_${i}.out）"
     fi
