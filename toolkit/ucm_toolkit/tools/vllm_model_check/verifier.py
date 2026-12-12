@@ -90,9 +90,8 @@ def _prefix_cacheable_group_ids(worker_config):
     )
 
 
-def register_kv_buffers(views: dict[str, Any]) -> BufferRegistry:
+def register_kv_buffers(views: dict[str, Any], registry: BufferRegistry) -> None:
     """Register every unique storage backing allocated by the native MRV2 runner."""
-    registry = BufferRegistry()
     seen = set()
     for view in views.values():
         for tensor in view_components(view):
@@ -101,7 +100,6 @@ def register_kv_buffers(views: dict[str, Any]) -> BufferRegistry:
             if ptr not in seen:
                 seen.add(ptr)
                 registry.register(ptr, int(storage.nbytes()))
-    return registry
 
 
 def _native_layer_content_key(

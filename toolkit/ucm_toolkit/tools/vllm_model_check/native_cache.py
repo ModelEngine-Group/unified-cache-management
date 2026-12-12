@@ -5,13 +5,11 @@ from __future__ import annotations
 
 import importlib.util
 import json
-import math
 import os
 import sys
 from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import replace
-from datetime import timedelta
 from inspect import signature
 from pathlib import Path
 from unittest.mock import patch
@@ -26,16 +24,21 @@ def build_kv_transfer_config(args, store_root: Path):
         if args.ucm_config:
             extra = {"UCM_CONFIG_FILE": str(args.ucm_config.resolve())}
         else:
+            real_store = args.kv_device == "npu"
             extra = {
                 "use_layerwise": args.use_layerwise,
-                "enable_event_sync": False,
+                "enable_event_sync": real_store,
                 "load_tokens_threshold": 0,
                 "ucm_connectors": [
                     {
-                        "ucm_connector_name": "UcmMockPosixStore",
+                        "ucm_connector_name": (
+                            "UcmPipelineStore" if real_store else "UcmMockPosixStore"
+                        ),
                         "ucm_connector_config": {
                             "storage_backends": str(store_root.resolve()),
-                            "store_pipeline": "Posix",
+                            "store_pipeline": (
+                                args.store_pipeline if real_store else "Posix"
+                            ),
                             "cache_buffer_capacity_gb": 16,
                         },
                     }
@@ -121,24 +124,15 @@ def _install_metadata_only_dspark_header_fallback(stack: ExitStack) -> None:
 
 
 def make_engine(args, store_root: Path):
-    if args.platform in ("ascend-sim", "ascend"):
-        from vllm_ascend.utils import adapt_patch
-
-        adapt_patch(is_global_patch=True)
-
-    from vllm import __version_tuple__ as vllm_version_tuple
     from vllm.config import AttentionConfig
     from vllm.engine.arg_utils import EngineArgs
 
     model_config = json.loads((args.model / "config.json").read_text())
     architectures = model_config.get("architectures", ())
     needs_tokenizer = bool(model_config.get("vision_config")) or any(
-        name.startswith(
-            ("DeepseekV41", "Glm5Next", "MiniMaxM3", "Qwen3_5", "Qwen4Exp")
-        )
+        name.startswith(("DeepseekV41", "Glm5Next", "MiniMaxM3", "Qwen3_5", "Qwen4Exp"))
         for name in architectures
     )
-    world_size = args.tp * args.pcp * args.pp
     if getattr(args, "auto_align_chunks", 0) > 0:
         model_max_pos = (
             model_config.get("max_position_embeddings")
@@ -171,7 +165,9 @@ def make_engine(args, store_root: Path):
         pipeline_parallel_size=args.pp,
         prefill_context_parallel_size=args.pcp,
         decode_context_parallel_size=args.dcp,
-        distributed_executor_backend="mp" if world_size > 1 else None,
+        distributed_executor_backend="mp",
+        worker_cls=f"{__package__}.worker.ModelCheckWorker",
+        enable_extensible_kv_cache=False,
         dtype=args.dtype,
         quantization=args.quantization,
         speculative_config=args.speculative_config,
@@ -216,14 +212,10 @@ def make_engine(args, store_root: Path):
             )
 
         engine = EngineArgs(**engine_kwargs).create_engine_config()
-    # vLLM 0.34 removed Model Runner V1 and the runner selector.
-    if vllm_version_tuple[:2] < (0, 34) and not engine.use_v2_model_runner:
-        raise ValueError("This model-check requires the platform's MRV2 path")
     return engine
 
 
 def install_ascend_worker(engine) -> None:
-    from vllm import __version_tuple__ as vllm_version_tuple
     from vllm_ascend.ascend_config import init_ascend_config
     from vllm_ascend.utils import (
         adapt_patch,
@@ -232,12 +224,6 @@ def install_ascend_worker(engine) -> None:
     )
 
     set_potential_max_tokens(engine)
-    if vllm_version_tuple[:2] < (0, 34):
-        from vllm_ascend.ascend_forward_context import sync_v2_extra_kwargs
-        from vllm_ascend.mrv2_utils import apply_v2_model_runner_config_patch
-
-        apply_v2_model_runner_config_patch()
-        sync_v2_extra_kwargs(engine)
     adapt_patch()
     from vllm_ascend import ops
     from vllm_ascend.patch.worker.patch_kda_recoverssm import patch_kda_recoverssm
@@ -402,7 +388,10 @@ def make_model(engine, *, allow_kpool_host_stub: bool = False):
         model = initialize_model(engine)
         if engine.speculative_config is not None:
             from vllm.distributed import get_pp_group
-            from vllm.model_executor.model_loader import base_loader, utils as loader_utils
+            from vllm.model_executor.model_loader import (
+                base_loader,
+                utils as loader_utils,
+            )
 
             use_pp = engine.parallel_config.pipeline_parallel_size > 1
             if getattr(engine.speculative_config, "uses_aux_hidden_states", False):
@@ -521,7 +510,9 @@ def native_kv_head_partitions(engine, model, specs) -> dict[str, int]:
             total_heads = getattr(owner, "total_num_kv_heads", None)
             if replicas is not None:
                 if replicas <= 0 or tp_size % replicas:
-                    raise ValueError(f"Invalid native GQA replica count for {layer_name}")
+                    raise ValueError(
+                        f"Invalid native GQA replica count for {layer_name}"
+                    )
                 partitions[layer_name] = tp_size // replicas
                 break
             if total_heads is not None:
@@ -545,148 +536,9 @@ def native_kv_head_partitions(engine, model, specs) -> dict[str, int]:
     return partitions
 
 
-def allocate(
-    engine,
-    kv_mib,
-    scratch_dir,
-    cleanup,
-    *,
-    kv_device,
-    connector_version: str,
-    auto_dcp_interleave: bool = False,
-    schedule_resolver=None,
-    chunk_size: int | None = None,
-):
-    from .parallel import gather
-    from vllm.config import set_current_vllm_config
-    from vllm.distributed import (
-        destroy_distributed_environment,
-        destroy_model_parallel,
-        init_distributed_environment,
-        initialize_model_parallel,
-        parallel_state,
-    )
-    from vllm.distributed.kv_transfer.kv_connector.utils import (
-        get_current_attn_backends,
-    )
-    from vllm.platforms import current_platform
-    from vllm.v1.attention.backends.utils import (
-        get_supported_kv_cache_layouts,
-        resolve_kv_cache_layout,
-    )
-    from vllm.v1.core import kv_cache_utils
-    from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
-    from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
-    from vllm.v1.worker.gpu import attn_utils, model_runner
-    from vllm.v1.worker.utils import AttentionGroup
+def collect_specs(engine, model, connector_version):
+    from vllm.v1.worker.gpu import model_runner
 
-    # KV cache planning moved out of kv_cache_utils on newer vLLM releases.
-    if hasattr(kv_cache_utils, "get_kv_cache_configs"):
-        kv_cache_planning = kv_cache_utils
-    else:
-        from vllm.v1.core import kv_cache_planning
-
-    is_ascend = engine.device_config.device_type == "npu"
-    cleanup.enter_context(set_current_vllm_config(engine))
-    if is_ascend:
-        install_ascend_worker(engine)
-
-    cache_builder = None
-    if hasattr(kv_cache_planning, "get_global_kv_cache_groups"):
-        from vllm.v1.core.kv_cache_config_builder import get_kv_cache_config_builder
-
-        cache_builder = get_kv_cache_config_builder(engine)
-
-    if is_ascend:
-        live = (
-            model_runner.get_kv_cache_spec,
-            model_runner.init_kv_cache.__globals__["allocate_kv_cache"],
-            model_runner.init_kv_cache.__globals__["bind_kv_cache_to_layers"],
-            attn_utils.prepare_kernel_block_sizes,
-        )
-        if cache_builder is None:
-            live += (
-                kv_cache_planning.get_kv_cache_configs.__globals__[
-                    "get_kv_cache_config_from_groups"
-                ],
-                kv_cache_utils.resolve_kv_cache_block_sizes,
-            )
-        else:
-            live += (cache_builder.get_kv_cache_config_from_groups,)
-        for fn in live:
-            if not fn.__module__.startswith("vllm_ascend."):
-                raise RuntimeError(
-                    f"Expected Ascend MRV2 implementation at {fn.__name__}"
-                )
-
-    parallel = engine.parallel_config
-    rank = int(os.environ.get("RANK", "0"))
-    world = parallel.world_size
-    parallel.rank = rank
-
-    rendezvous = "env://" if world > 1 else (Path(scratch_dir) / "rendezvous").as_uri()
-    coordinator = parallel_state.GroupCoordinator
-
-    def host_group(**kwargs):
-        kwargs.update(
-            use_device_communicator=False, use_message_queue_broadcaster=False
-        )
-        return coordinator(**kwargs)
-
-    with ExitStack() as group_options:
-        group_options.enter_context(
-            patch.object(parallel_state, "GroupCoordinator", host_group)
-        )
-        if is_ascend:
-            from vllm_ascend.patch.worker import patch_distributed
-
-            group_options.enter_context(
-                patch.object(
-                    patch_distributed, "create_hccl_pg_options", lambda name: None
-                )
-            )
-        init_distributed_environment(
-            world, rank, rendezvous, rank, "gloo", timeout=timedelta(minutes=5)
-        )
-        cleanup.callback(destroy_distributed_environment)
-        initialize_model_parallel(
-            tensor_model_parallel_size=parallel.tensor_parallel_size,
-            pipeline_model_parallel_size=parallel.pipeline_parallel_size,
-            prefill_context_model_parallel_size=parallel.prefill_context_parallel_size,
-            decode_context_model_parallel_size=parallel.decode_context_parallel_size,
-            backend="gloo",
-        )
-        cleanup.callback(destroy_model_parallel)
-        if is_ascend:
-            from vllm_ascend.distributed.parallel_state import (
-                destroy_ascend_model_parallel,
-                init_ascend_model_parallel,
-            )
-
-            engram_cfg = getattr(engine, "engram_config", None)
-            if (
-                hasattr(parallel_state, "get_engram_dp_group")
-                and parallel_state.get_engram_dp_group() is not None
-            ):
-                engram_cfg = None
-            init_ascend_model_parallel(parallel, engram_cfg)
-            cleanup.callback(destroy_ascend_model_parallel)
-
-    register_all_kvcache_specs(engine)
-    model = make_model(engine, allow_kpool_host_stub=(kv_device.type == "cpu"))
-    # The executor aligns cache geometry after loading the model and before
-    # collecting KV cache specs. The model-check constructs the model directly.
-    block_size_before_alignment = engine.cache_config.block_size
-    current_platform.update_block_size_for_backend(engine)
-    if rank == 0:
-        print(
-            f"[rank 0] KV cache alignment: "
-            f"{current_platform.update_block_size_for_backend.__code__.co_filename}, "
-            f"block_size={block_size_before_alignment} -> {engine.cache_config.block_size}, "
-            f"mamba_block_size={engine.cache_config.mamba_block_size}, "
-            f"mamba_cache_mode={engine.cache_config.mamba_cache_mode}",
-            flush=True,
-        )
     specs = model_runner.get_kv_cache_spec(engine)
     # Only the last PP stage constructs a speculator. Use its actual module
     # names, including draft layers that share the target's naming scheme.
@@ -712,130 +564,31 @@ def allocate(
         else {}
     )
 
-    supported = get_supported_kv_cache_layouts(get_current_attn_backends(engine))
-    packing = resolve_kv_cache_layout(
-        engine, gather([layout.name for layout in supported]), specs.values()
-    )
+    return specs, head_partitions, draft_layer_names
 
-    def _plan_kv_configs():
-        if cache_builder is not None:
-            # Match EngineCore's grouping and interleave before sizing each PP rank.
-            all_specs = gather(specs)
-            global_groups = kv_cache_planning.get_global_kv_cache_groups(
-                engine, all_specs
-            )
-            engine.adjust_dcp_kv_cache_interleave_size(global_groups)
 
-        if kv_mib is None:
-            if cache_builder is None:
-                groups = kv_cache_planning.get_kv_cache_groups(engine, dict(specs))
-                per_req = kv_cache_planning._max_memory_usage_bytes_from_groups(
-                    engine, groups
-                )
-                one_block = kv_cache_planning._pool_bytes_per_block(engine, groups)
-            else:
-                groups = kv_cache_planning._project_kv_cache_groups_to_worker(
-                    global_groups, specs
-                )
-                per_req = kv_cache_planning._max_memory_usage_bytes_from_groups(
-                    cache_builder, engine, groups
-                )
-                one_block = kv_cache_planning._pool_bytes_per_block_from_builder(
-                    cache_builder, engine, groups
-                )
-            # Reserve enough blocks for two requests (cold write + hot reload).
-            kv_bytes = per_req * 2 + one_block * 4
-        else:
-            kv_bytes = kv_mib << 20
+def allocate_views(engine, worker_config, kv_device):
+    """Bind the per-rank cache plan supplied by EngineCore to native MRV2 views."""
+    from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
+    from vllm.v1.worker.gpu import attn_utils, model_runner
+    from vllm.v1.worker.utils import AttentionGroup
 
-        if cache_builder is None:
-            all_specs, budgets = zip(*gather((specs, kv_bytes)))
-            configs = kv_cache_planning.get_kv_cache_configs(
-                engine, list(all_specs), list(budgets)
-            )
-        else:
-            budgets = gather(kv_bytes)
-            configs = kv_cache_planning.get_kv_cache_configs(
-                engine, all_specs, budgets, global_groups
-            )
-        for cfg in configs:
-            cfg.kv_cache_layout = packing.name
-        w_cfg = configs[rank]
-        s_cfg = kv_cache_utils.generate_scheduler_kv_cache_config(configs)
+    is_ascend = engine.device_config.device_type == "npu"
+    if is_ascend:
+        from vllm.v1.core.kv_cache_config_builder import get_kv_cache_config_builder
 
-        engine.cache_config.num_gpu_blocks = s_cfg.num_blocks
-        active_groups = (
-            s_cfg.prefix_cacheable_groups or s_cfg.kv_cache_groups
+        cache_builder = get_kv_cache_config_builder(engine)
+        live = (
+            model_runner.get_kv_cache_spec,
+            model_runner.init_kv_cache.__globals__["allocate_kv_cache"],
+            model_runner.init_kv_cache.__globals__["bind_kv_cache_to_layers"],
+            attn_utils.prepare_kernel_block_sizes,
         )
-        engine.cache_config.block_size = min(
-            group.kv_cache_spec.block_size for group in active_groups
-        )
-        kv_cache_utils.update_kv_cache_capacity(engine, s_cfg)
-        if cache_builder is None:
-            engine.adjust_dcp_kv_cache_interleave_size(w_cfg)
-        if (
-            auto_dcp_interleave
-            and engine.parallel_config.decode_context_parallel_size > 1
-        ):
-            final_block_size = int(engine.cache_config.block_size)
-            interleave = int(engine.parallel_config.cp_kv_cache_interleave_size)
-            if interleave > final_block_size or final_block_size % interleave != 0:
-                engine.parallel_config.cp_kv_cache_interleave_size = final_block_size
-        engine.validate_block_size()
-
-        b_size, h_size = kv_cache_utils.resolve_kv_cache_block_sizes(s_cfg, engine)
-        align = kv_cache_utils.resolve_cache_hit_alignment_tokens(
-            s_cfg, engine, b_size, h_size
-        )
-        engine.cache_config.hash_block_size = h_size
-        engine.cache_config.cache_hit_alignment_tokens = align
-        for cfg in (w_cfg, s_cfg):
-            cfg.hash_block_size = h_size
-            cfg.cache_hit_alignment_tokens = align
-        return w_cfg, s_cfg, b_size, h_size, align
-
-    worker_config, scheduler_config, block_size, hash_size, alignment = (
-        _plan_kv_configs()
-    )
-    resolved_plan = None
-    if schedule_resolver is not None:
-        planned_alignment = math.lcm(
-            int(block_size), int(alignment or 1), int(chunk_size or 1)
-        )
-        effective_tokens, effective_batch, prefix_len, expected_hit = schedule_resolver(
-            planned_alignment, int(engine.model_config.max_model_len)
-        )
-        resolved_plan = (
-            effective_tokens,
-            effective_batch,
-            prefix_len,
-            expected_hit,
-            planned_alignment,
-        )
-        final_max_len = effective_tokens + 16
-        if (
-            final_max_len != int(engine.model_config.max_model_len)
-            or effective_batch != int(engine.scheduler_config.max_num_batched_tokens)
-        ):
-            # Re-plan KV capacity tightly to the final schedule BEFORE allocating
-            # CPU tensors or constructing Worker/Connector/Scheduler so all
-            # derived configs (max_in_flight_tokens, KVCacheManager, num_blocks)
-            # match the actual run without post-hoc mutation.
-            engine.model_config.max_model_len = final_max_len
-            engine.scheduler_config.max_num_batched_tokens = effective_batch
-            if getattr(engine.scheduler_config, "max_num_scheduled_tokens", None) is not None:
-                engine.scheduler_config.max_num_scheduled_tokens = effective_batch
-            engine.cache_config.num_gpu_blocks = None
-            worker_config, scheduler_config, block_size, hash_size, alignment = (
-                _plan_kv_configs()
-            )
-            rechecked_alignment = math.lcm(
-                int(block_size), int(alignment or 1), int(chunk_size or 1)
-            )
-            if rechecked_alignment != planned_alignment:
-                raise AssertionError(
-                    f"Alignment changed after tightening max_model_len: "
-                    f"before={planned_alignment}, after={rechecked_alignment}"
+        live += (cache_builder.get_kv_cache_config_from_groups,)
+        for fn in live:
+            if not fn.__module__.startswith("vllm_ascend."):
+                raise RuntimeError(
+                    f"Expected Ascend MRV2 implementation at {fn.__name__}"
                 )
 
     layers = engine.compilation_config.static_forward_context
@@ -887,25 +640,13 @@ def allocate(
         tensors = view if isinstance(view, (tuple, list)) else (view,)
         if any(tensor.device != kv_device for tensor in tensors):
             raise RuntimeError(f"Native allocator placed {name} outside {kv_device}")
-    for name, target in attn_utils.get_shared_kv_cache_layers(engine).items():
-        if target in head_partitions:
-            head_partitions[name] = head_partitions[target]
+    return views
 
-    print(
-        f"[rank {rank}] {type(model).__name__}: layout={packing.name}, "
-        f"blocks={worker_config.num_blocks}, views={len(views)}, "
-        f"block_size={block_size}, hash_size={hash_size}, alignment={alignment}, "
-        f"max_model_len={engine.model_config.max_model_len}, "
-        f"max_num_batched_tokens={engine.scheduler_config.max_num_batched_tokens}",
-        flush=True,
-    )
-    return (
-        worker_config,
-        scheduler_config,
-        block_size,
-        hash_size,
-        views,
-        resolved_plan,
-        head_partitions,
-        draft_layer_names,
-    )
+
+def set_workload(engine, tokens, batch):
+    """Use the same prompt limit and in-flight batch budget on all ranks."""
+    engine.model_config.max_model_len = tokens + 16
+    scheduler = engine.scheduler_config
+    scheduler.max_num_batched_tokens = batch
+    if scheduler.max_num_scheduled_tokens is not None:
+        scheduler.max_num_scheduled_tokens = batch

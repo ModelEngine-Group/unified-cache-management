@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Pytest entry points for card-less MRV2 parallel verification (UCM v1 & v2)."""
+"""Pytest entry points for MRV2 parallel verification on CPU or NPU."""
 
 from __future__ import annotations
 
@@ -637,6 +637,10 @@ def test_custom_parallel_model_check():
 def test_parallel_roundtrip_matrix(platform, profile, case):
     if selected_platform() != platform:
         pytest.skip(f"Select {platform} to run this deployment")
+    kv_device = os.environ.get("UCM_MODEL_CHECK_KV_DEVICE", "cpu")
+    pipeline = os.environ.get("UCM_MODEL_CHECK_STORE_PIPELINE")
+    if kv_device == "npu" and platform != "ascend":
+        pytest.fail("NPU KV requires UCM_MODEL_CHECK_PLATFORM=ascend")
     if platform == "ascend":
         selected = os.environ.get("UCM_MODEL_CHECK_ASCEND_PROFILE", "a3")
         if selected == "smoke":
@@ -646,7 +650,8 @@ def test_parallel_roundtrip_matrix(platform, profile, case):
         soc = ASCEND_SOC[selected]
         if os.environ.get("UCM_MODEL_CHECK_ASCEND_SOC", soc) != soc:
             pytest.fail(f"The {selected} profile requires UCM_MODEL_CHECK_ASCEND_SOC={soc}")
-        platform_args = ["--platform", "ascend-sim", "--ascend-soc", soc]
+        runtime = "ascend" if kv_device == "npu" else "ascend-sim"
+        platform_args = ["--platform", runtime, "--ascend-soc", soc]
     else:
         selected = os.environ.get("UCM_MODEL_CHECK_CUDA_CAPABILITY", "9.0")
         if selected not in CUDA_CASES:
@@ -671,6 +676,7 @@ def test_parallel_roundtrip_matrix(platform, profile, case):
         "-m",
         RUNNER,
         *platform_args,
+        "--kv-device", kv_device,
         "--connector", selected_connector(),
         "--trust-remote-code",
         "--model", str(resolve_local_model(platform, case.model_id)),
@@ -684,6 +690,8 @@ def test_parallel_roundtrip_matrix(platform, profile, case):
         "--use-layerwise" if case.layerwise else "--no-use-layerwise",
         *case.flags,
     ]
+    if pipeline:
+        cmd.extend(["--store-pipeline", pipeline])
     if case.ep:
         cmd.append("--enable-expert-parallel")
     if case.prefill:
