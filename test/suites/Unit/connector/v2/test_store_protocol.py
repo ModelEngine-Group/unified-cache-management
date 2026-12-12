@@ -1008,8 +1008,8 @@ def test_store_worker_client_packs_batches_and_polls_tuple_completions():
         store_offsets=np.asarray([[0, 64], [0, 64]], dtype=np.uint64),
     )
     batch1 = TransferBatch(
-        ucm_keys=(keys[1], keys[0]),
-        device_ptrs=np.asarray([[500], [100]], dtype=np.uint64),
+        ucm_keys=keys,
+        device_ptrs=np.asarray([[100], [500]], dtype=np.uint64),
         byte_sizes=np.asarray([[32], [32]], dtype=np.uint64),
         store_offsets=np.asarray([[128], [128]], dtype=np.uint64),
     )
@@ -1070,7 +1070,7 @@ def test_wait_consumes_a_single_native_job(status, terminal):
         client.wait(task)
     else:
         client._worker.wait.side_effect = UcmError(status)
-        with pytest.raises(StoreIOError if terminal else UcmError):
+        with pytest.raises(UcmError):
             client.wait(task)
     client._worker.wait.assert_called_once_with(2)
     assert (2 not in client._tasks) is terminal
