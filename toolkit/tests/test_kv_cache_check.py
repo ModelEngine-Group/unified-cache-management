@@ -5,6 +5,7 @@ import struct
 import sys
 from pathlib import Path
 from types import SimpleNamespace as NS
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -260,7 +261,7 @@ def test_cli_reports_directory_traversal_errors(directory_scan, monkeypatch, cap
         ("torch.float8_e8m0fnu", "B", [0, 0x80, 0xFE, 0xFF], 1, 0),
     ],
 )
-def test_float_bit_patterns_across_chunk_boundary(
+def test_float_bit_patterns_at_large_offsets(
     tmp_path, dtype, code, values, nans, infs, byte_order, prefix
 ):
     payload = bytes(1 << 20) + b"".join(
@@ -302,8 +303,64 @@ def test_float_bit_patterns_across_chunk_boundary(
     result = checker.inspect_file(data, path)
     assert (result["nan_count"], result["inf_count"]) == (nans, infs)
     assert result["status"] == "nan_found"
-    assert result["issues"][0]["first_nan_byte"] >= checker.CHUNK_BYTES
+    assert result["issues"][0]["first_nan_byte"] >= 1 << 20
     assert result["all_zero_regions"] == 0
+
+
+def test_ten_mib_record_is_read_once(directory_scan, monkeypatch):
+    path, root, _ = directory_scan
+    metadata = json.loads(path.read_text())
+    size = 10 << 20
+    metadata["store"]["block_size_bytes"] = size
+    segment = metadata["segments"][0]
+    first = segment["regions"][0]
+    first["size_bytes"] = size // 2
+    segment.update(size_bytes=size, padding_bytes=16)
+    segment["regions"].extend(
+        [
+            dict(first, offset_bytes=size // 2, size_bytes=16, dtype="torch.int32"),
+            dict(first, offset_bytes=size // 2 + 32, size_bytes=size // 2 - 32),
+        ]
+    )
+    block = root / ("a" * 32)
+    payload = bytearray(size)
+    struct.pack_into("<H", payload, size // 2 - 2, 0x7F80)
+    payload[size // 2 + 16 : size // 2 + 32] = b"\xff" * 16
+    struct.pack_into("<H", payload, size - 2, 0x7FC0)
+    block.write_bytes(payload)
+    with block.open("rb") as source:
+        reader = MagicMock(wraps=source)
+        reader.__enter__.return_value = reader
+        monkeypatch.setattr(
+            checker, "open", lambda *args, **kwargs: reader, raising=False
+        )
+        result = checker.inspect_file(metadata, block)
+        reader.read.assert_called_once_with(size)
+        reader.seek.assert_not_called()
+    assert (result["nan_count"], result["inf_count"], result["all_zero_regions"]) == (
+        1,
+        1,
+        1,
+    )
+    inf, integer, nan = result["issues"]
+    assert inf["first_inf_byte"] == size // 2 - 2
+    assert integer["all_zero"] and integer["file_offset_bytes"] == size // 2
+    assert nan["first_nan_byte"] == size - 2
+
+
+def test_short_record_read_is_reported(directory_scan, monkeypatch):
+    path, root, payload = directory_scan
+    block = root / ("a" * 32)
+    block.write_bytes(payload)
+    with block.open("rb") as source:
+        reader = MagicMock(wraps=source)
+        reader.__enter__.return_value = reader
+        reader.read.return_value = payload[:-1]
+        monkeypatch.setattr(
+            checker, "open", lambda *args, **kwargs: reader, raising=False
+        )
+        with pytest.raises(ValueError, match="Short read"):
+            checker.inspect_file(json.loads(path.read_text()), block)
 
 
 def test_bounded_results_keeps_only_the_configured_number_of_tasks_pending():

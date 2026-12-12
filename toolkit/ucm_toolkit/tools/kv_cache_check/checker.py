@@ -13,7 +13,6 @@ from typing import NamedTuple, Optional
 import numpy as np
 
 POSIX_PIPELINES = ("Cache|Posix", "Posix")
-CHUNK_BYTES = 1 << 20
 BLOCK_NAME = re.compile(r"[0-9a-f]{32}")
 SHARD_NAME = re.compile(r"[0-9a-f]{1,5}")
 
@@ -57,52 +56,40 @@ def _open_record(path, flags):
     return os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
 
 
-def _read_chunk(source, length):
-    data = source.read(length)
-    if len(data) != length:
-        raise ValueError("Short read while inspecting KV file")
-    return data
+def _all_zero_bytes(data, offset, length):
+    return not np.frombuffer(data, dtype=np.uint8, offset=offset, count=length).any()
 
 
-def _all_zero_bytes(source, length):
-    for offset in range(0, length, CHUNK_BYTES):
-        data = _read_chunk(source, min(CHUNK_BYTES, length - offset))
-        if np.frombuffer(data, dtype=np.uint8).any():
-            return False
-    return True
-
-
-def _inspect_region(source, region):
+def _inspect_region(data, region):
     position, length, word_type, details = region
-    source.seek(position)
     if word_type is None:
-        return 0, 0, None, None, _all_zero_bytes(source, length)
+        return 0, 0, None, None, _all_zero_bytes(data, position, length)
+
     dtype = details["dtype"]
     _, mask, limit, infinity = FLOAT_FORMATS[dtype]
     width = word_type.itemsize
-    nan_count = inf_count = 0
-    first_nan = first_inf = None
+    bits = np.frombuffer(data, dtype=word_type, offset=position, count=length // width)
     # E8M0 has no zero encoding. The FNUZ formats encode zero only as 0x00.
     all_zero = dtype != "torch.float8_e8m0fnu"
-    for chunk_start in range(position, position + length, CHUNK_BYTES):
-        data = _read_chunk(source, min(CHUNK_BYTES, position + length - chunk_start))
-        bits = np.frombuffer(data, dtype=word_type)
-        values = bits if mask == (1 << (8 * width)) - 1 else bits & mask
+    nan_count = inf_count = 0
+    first_nan = first_inf = None
+    # Bound NumPy scratch space for large regions without issuing more reads.
+    batch = 256 * 1024
+    for start in range(0, bits.size, batch):
+        values = bits[start : start + batch]
+        if mask != (1 << (8 * width)) - 1:
+            values = values & mask
         if all_zero:
             all_zero = not values.any()
         matches = values == 0x80 if limit is None else values > limit
-        count = int(np.count_nonzero(matches))
-        if count:
-            nan_count += count
-            if first_nan is None:
-                first_nan = chunk_start + int(matches.argmax()) * width
+        nan_count += int(np.count_nonzero(matches))
+        if nan_count and first_nan is None:
+            first_nan = position + (start + int(matches.argmax())) * width
         if infinity is not None:
-            matches = values == infinity
-            count = int(np.count_nonzero(matches))
-            if count:
-                inf_count += count
-                if first_inf is None:
-                    first_inf = chunk_start + int(matches.argmax()) * width
+            np.equal(values, infinity, out=matches)
+            inf_count += int(np.count_nonzero(matches))
+            if inf_count and first_inf is None:
+                first_inf = position + (start + int(matches.argmax())) * width
     return nan_count, inf_count, first_nan, first_inf, all_zero
 
 
@@ -257,9 +244,13 @@ def _inspect_file(plan, path):
                 "expected_bytes": plan.expected,
                 "actual_bytes": before.st_size,
             }
+        # All regions share this record buffer, including noncontiguous opaque spans.
+        data = source.read(plan.expected)
+        if len(data) != plan.expected:
+            raise ValueError("Short read while inspecting KV file")
         result.update(plan.coverage)
         for region in plan.regions:
-            nan, inf, first_nan, first_inf, zero = _inspect_region(source, region)
+            nan, inf, first_nan, first_inf, zero = _inspect_region(data, region)
             result["nan_count"] += nan
             result["inf_count"] += inf
             result["all_zero_regions"] += zero
@@ -275,12 +266,10 @@ def _inspect_file(plan, path):
                     }
                 )
         if plan.opaque_ranges:
-            for position, length in plan.opaque_ranges:
-                source.seek(position)
-                if not _all_zero_bytes(source, length):
-                    break
-            else:
-                result["all_zero_payload"] = True
+            result["all_zero_payload"] = all(
+                _all_zero_bytes(data, offset, length)
+                for offset, length in plan.opaque_ranges
+            )
         after = os.fstat(source.fileno())
         if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
             after.st_size,
@@ -376,6 +365,12 @@ def _inspect_one(item, plan):
                 "Expected a Posix block filename (32 lowercase hex digits)"
             )
         return _inspect_file(plan, path)
+    except MemoryError:
+        return {
+            "file": str(path),
+            "status": "error",
+            "error": "Insufficient memory to inspect KV block. Try a lower --jobs value.",
+        }
     except (OSError, ValueError, KeyError) as error:
         return {"file": str(path), "status": "error", "error": str(error)}
 
