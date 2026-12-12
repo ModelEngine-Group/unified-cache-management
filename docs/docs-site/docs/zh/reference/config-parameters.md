@@ -24,6 +24,7 @@ UCM、HLA 和 HMA 的整存整取模式使用请求级异步加载外部 KV。Wo
 | 配置项 | 是否必填 | 取值类型 | 取值范围 | 配置说明 |
 | --- | --- | --- | --- | --- |
 | `use_layerwise` | 选填 | bool | 默认 `true` | 是否启用分层（逐层）加载和保存模式。推荐设置为 `true`，DeepSeek v4 系列模型推荐设置为 `false`。 |
+| `layerwise_prefetch_depth` | 选填 | int | 默认 `1`；取值为大于等于 `1` 的整数，小于 `1` 时按 `1` 处理；无法转换为整数的取值会告警并回退为 `1` | 当前层加载期间提前提交后续层的 KV 加载数量。仅在 `use_layerwise: true` 时生效。默认 `1` 保持原有“只预取下一层”的行为。`2`~`4` 仅对 HBM KV 容量内、中等并发下的大 KV GQA/MHA 模型（如 Qwen3.8-27B）有收益；超出 HBM KV 容量或高并发时，增大该值会增加取回量并可能恶化尾延迟（实测 P90 +25%）。MLA 模型（如 DeepSeek V4 系列）建议保持 `1`。 |
 | `enable_event_sync` | 选填 | bool | 默认 `true` | 性能优化开关，推荐开启。 |
 | `persist_token_threshold` | 选填 | int | `0` | 当请求长度小于 `persist_token_threshold` 时，UCM 软件不对该请求进行处理。 |
 | `wa_dump_block_wise` | 选填 | bool | `true` | 仅在 FAWA connector 中使用。`true`: 每个 block 的 WA cache 都会被 dump（高频 dump）；`false`: 只 dump 每个 chunk prefill 最后 block 的 WA cache（低频 dump）。 |
