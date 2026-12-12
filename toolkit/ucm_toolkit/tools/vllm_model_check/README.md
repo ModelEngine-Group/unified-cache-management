@@ -46,9 +46,13 @@ PP partition, layout, KV options and optional `speculative_config` together.
 An omitted `speculative_config` runs only the target. The `speculative` marker
 filters existing entries. It never generates a second run.
 
-The runner models **one DP replica**. It keeps TP, PP, PCP and DCP at the
-documented sizes and enables EP within that replica where requested. It uses
-local processes, short aligned prompts, eager target execution and prefix
+Each fixed case models **one DP replica with at most eight local ranks**
+(`TP × PP × PCP`). For larger deployments the case keeps PP and the stage
+partitions, and reduces TP or PCP to a minimum of 2. Dimensions already at 1
+stay at 1. DCP shares TP ranks. The tables show the sizes used by the tests.
+
+The runner enables EP within the replica where requested. It uses local
+processes, short aligned prompts, eager target execution and prefix
 caching. A disaggregated Prefill case uses the producer role and a mock P/D
 handshake alongside UCM. Colocated cases use UCM alone. These checks exclude
 cross-replica EP, multi-host transport, real Store IO and device inference.
@@ -64,29 +68,27 @@ remain outside this simulation.
 
 ### Ascend
 
-The table lists the selected commands in
+The table maps the fixed cases to the corresponding tutorials in
 `vllm-ascend/docs/source/tutorials/models/` for v0.34.0. Each cell shows
 **TP × PP × PCP** followed by the draft method and token count. DCP defaults
-to 1. The 1M rows use the deployment topology with the same short workload as
+to 1. The 1M cases use the same short workload as
 the other cases. The A2 tutorial set has no MiniMax-M3 deployment.
 
 | Tutorial and section | A2 | A3 | 950DT |
 | --- | --- | --- | --- |
-| GLM5.2.md §5.1.4 (GLM-5.3) | 8×4×1 MTP1 | 1×2×16 MTP1 | 1×2×8 MTP1 |
-| GLM5.2.md §5.2 (GLM-5.3 1M) | — | 16×2×1 DCP16 MTP1 | 1×2×8 MTP1 |
-| GLM5.3-Flash.md §5.4 | 1×1×8 MTP3 | 1×1×16 MTP3 | 1×1×8 MTP5 |
-| MiniMax-M3.md §5.3.2 | — | 4×4×1 EAGLE3/3 | 4×1×1 EAGLE3/3 |
-| MiniMax-M3.1-Flash.md §5.2 (A2), §5.4 | 4×1×1 DSpark7 | 4×4×1 DSpark7 | 4×2×1 DSpark7 |
+| GLM5.2.md §5.1.4 (GLM-5.3) | 2×4×1 MTP1 | 1×2×4 MTP1 | 1×2×4 MTP1 |
+| GLM5.2.md §5.2 (GLM-5.3 1M) | — | 4×2×1 DCP4 MTP1 | 1×2×4 MTP1 |
+| GLM5.3-Flash.md §5.4 | 1×1×8 MTP3 | 1×1×8 MTP3 | 1×1×8 MTP5 |
+| MiniMax-M3.md §5.3.2 | — | 2×4×1 EAGLE3/3 | 4×1×1 EAGLE3/3 |
+| MiniMax-M3.1-Flash.md §5.2 (A2), §5.4 | 4×1×1 DSpark7 | 2×4×1 DSpark7 | 4×2×1 DSpark7 |
 | DeepSeek-V4-Flash.md §5.3 | 1×1×8 DSpark5 | 1×1×8 DSpark5 | 1×1×4 DSpark5 |
 | DeepSeek-V4.1-Flash.md §5.3 | 1×1×4 DSpark5 | 1×1×4 DSpark5 | 1×1×1 DSpark5 |
-| Kimi-K3.md §5.1 (A2), §5.4 | 8×1×1 target only | 16×4×1 DSpark7 | 8×4×1 DSpark7 |
+| Kimi-K3.md §5.1 (A2), §5.4 | 8×1×1 target only | 2×4×1 DSpark7 | 2×4×1 DSpark7 |
 | Qwen3.8-27B.md §5.1–5.3 | 2×1×1 MTP3 | 2×1×1 MTP3 | 1×1×1 MTP3 |
 | Qwen3.8-Flash-Next.md §5.5 | 4×2×1 MTP3 | 2×2×1 MTP3 | 2×1×1 MTP3 |
 
-Kimi-K3 sets draft TP to 16 on A3 and 8 on 950DT. **A3 Kimi-K3 launches
-64 local ranks**. Check available CPU memory and process limits before
-launching. Use pytest selection to run a smaller case. The runner keeps the
-selected command's rank count.
+Kimi-K3 uses TP2 for both the target and draft on A3 and 950DT. The A3
+GLM-5.3 1M case reduces TP and DCP together from 16 to 4.
 
 The runner applies Ascend platform and worker patches, plus the default UCM
 patches. Rank 0 logs the alignment hook and its resolved KV and Mamba block
@@ -107,7 +109,7 @@ command stay disabled.
 | Capability | Selected examples |
 | --- | --- |
 | 9.0 (H200) | GLM-5.3 TP8 MTP5, GLM-5.3-Flash PD Prefill TP4 MTP5, MiniMax-M3 TP8 and TP8+EP, MiniMax-M3.1-Flash TP8, DeepSeek-V4-Flash TP8 DSpark7, DeepSeek-V4.1-Flash TP4, Qwen3.8-Flash-Next TP8+EP MTP3 |
-| 10.0 (B200 / GB200) | GLM-5.3 TP8 MTP5, GLM-5.3-Flash TP4 MTP5, MiniMax-M3-NVFP4 TP8 EAGLE3/3, MiniMax-M3.1-Flash TP4 DSpark7, Kimi-K3 TP8 PP2 |
+| 10.0 (B200 / GB200) | GLM-5.3 TP8 MTP5, GLM-5.3-Flash TP4 MTP5, MiniMax-M3-NVFP4 TP8 EAGLE3/3, MiniMax-M3.1-Flash TP4 DSpark7, Kimi-K3 TP4 PP2 |
 | 10.3 (GB300) | Qwen3.8-27B-FP8 TP4, Qwen3.8-Flash-Next TP4+EP MTP3 |
 
 ## Provision metadata (no weights)
