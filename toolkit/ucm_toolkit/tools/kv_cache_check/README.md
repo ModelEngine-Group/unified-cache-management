@@ -16,19 +16,27 @@
 pip install ./toolkit
 ```
 
-在干净环境安装时，用 `kv-cache-check` extra 一并安装 NumPy。检查端可以只安装 Python 3.9+、Toolkit 和 NumPy。
+Toolkit 不自动安装 NumPy。在干净的 Python 3.9+ 环境中，可以一起安装 Toolkit 和 NumPy。
 
 ```bash
 python3 -m venv .venv-kv-check
 source .venv-kv-check/bin/activate
-pip install './toolkit[kv-cache-check]'
+python -m pip install ./toolkit numpy
 ```
 
 安装后运行 `ucm-toolkit doctor kv-cache-check` 检查 NumPy，或运行 `ucm-toolkit run kv-cache-check --help` 查看用法。
 
 ## 2. 获取服务端的 metadata
 
-照常启动包含此功能的 Connector。`Cache|Posix` 或 `Posix` Store 初始化成功后，由 DP rank 0 内每个 PP stage 的代表 worker（TP rank 0、PCP rank 0）自动在每个实际 backend 发布带版本号的布局 JSON。文件位于 `<backend>/.ucm_kv_metadata/kv-cache-<label>-<digest>.json`，服务日志会输出实际路径。
+默认开启布局导出。如需关闭，在 UCM YAML 根级（与 `ucm_connectors` 同级）添加以下配置并重启服务。
+
+```yaml
+enable_kv_cache_metadata: false
+```
+
+直接传入 `kv_connector_extra_config` 时，在该对象中设置同名布尔字段。关闭后不创建或更新布局 JSON，已有文件保留，KV Load 和 Dump 照常执行。删除该字段或将其改为 `true` 可恢复导出。
+
+开启导出时，`Cache|Posix` 或 `Posix` Store 初始化成功后，由 DP rank 0 内每个 PP stage 的代表 worker（TP rank 0、PCP rank 0）自动在每个实际 backend 发布带版本号的布局 JSON。文件位于 `<backend>/.ucm_kv_metadata/kv-cache-<label>-<digest>.json`，服务日志会输出实际路径。
 
 无 PP 时每个 Store 在每个 backend 写一份。PP 有几个 stage，各 stage 就分别为自己的 Store 导出一份。FA 和 WA 各自导出。每次先写同目录下独立的临时文件，再原子替换正式文件。文件名摘要包含 Connector 的实际哈希命名空间、PP stage 和写盘布局，不包含进程地址。相同配置和布局重启后沿用文件名。升级后请以新日志中的路径为准，旧文件不会自动清理。导出出错时记录 warning，服务继续启动。某个 backend 写失败时仍会尝试其他 backend。这个目录在 Posix 数据 GC 的扫描范围之外。
 

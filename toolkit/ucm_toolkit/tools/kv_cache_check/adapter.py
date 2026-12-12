@@ -6,9 +6,7 @@ from pathlib import Path
 
 from ...registry import ToolAdapter
 
-INSTALL_NUMPY = (
-    'Install the checker dependency with pip install "ucm-toolkit[kv-cache-check]".'
-)
+INSTALL_NUMPY = "NumPy is required for this check. Run 'python -m pip install numpy'."
 
 
 class KVCacheCheckTool(ToolAdapter):

@@ -38,8 +38,8 @@ ucm-toolkit run kv-cache-check --help
 ucm-toolkit run kv-cache-check --metadata "$KV_META_JSON" --jobs 4 "$KV_BACKEND"
 ```
 
-In a clean environment, use `pip install './toolkit[kv-cache-check]'` to install
-NumPy along with Toolkit.
+In a clean environment, run `python -m pip install ./toolkit numpy` from the
+repository root. Toolkit leaves NumPy installation to the user.
 
 Set `KV_BACKEND` to the backend directory and `KV_META_JSON` to the matching
 file in its `.ucm_kv_metadata/` directory. For Connector setup, single-block
