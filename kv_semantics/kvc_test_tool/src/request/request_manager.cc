@@ -345,6 +345,7 @@ bool RequestManager::BeginBatch(OrcOp op, const std::vector<std::string> &fields
     if (generated) { return BeginGeneratedBatch(op, fields, lineNo, line, err); }
 
     std::string ns;
+    std::string nsId;
     if (!ParseBatchHeader(fields, ns)) {
         err = LineErr(lineNo,
                       "invalid batch header (expect: op batch ns=<name> or op batch ns <name>, "
@@ -352,10 +353,11 @@ bool RequestManager::BeginBatch(OrcOp op, const std::vector<std::string> &fields
                       line);
         return false;
     }
-    if (!ResolveNsField(ns, lineNo, line, err)) { return false; }
+    if (!ResolveNsField(ns, nsId, lineNo, line, err)) { return false; }
     batchTask_ = OrcTask{};
     batchTask_.op = op;
     batchTask_.ns = ns;
+    batchTask_.nsId = nsId;
     batchGenerated_ = false;
     inBatch_ = true;
     return true;
@@ -430,7 +432,8 @@ bool RequestManager::BeginGeneratedBatch(OrcOp op, const std::vector<std::string
                       line);
         return false;
     }
-    if (!ResolveNsField(ns, lineNo, line, err)) { return false; }
+    std::string nsId;
+    if (!ResolveNsField(ns, nsId, lineNo, line, err)) { return false; }
 
     // offset/length 过与单条 entry 同规则的前置校验（key 由生成保证非 0，此处置 1 占位）
     RequestOrc probe;
@@ -448,6 +451,7 @@ bool RequestManager::BeginGeneratedBatch(OrcOp op, const std::vector<std::string
     batchTask_ = OrcTask{};
     batchTask_.op = op;
     batchTask_.ns = ns;
+    batchTask_.nsId = nsId;
     batchTask_.entries.reserve(static_cast<std::size_t>(num));
     std::mt19937_64 gen(randomId);
     for (std::uint64_t i = 0; i < num; ++i) {
@@ -483,11 +487,13 @@ bool RequestManager::AppendSingleTask(OrcOp op, const std::vector<std::string> &
                       line);
         return false;
     }
-    if (!ResolveNsField(entry.ns, lineNo, line, err)) { return false; }
+    std::string nsId;
+    if (!ResolveNsField(entry.ns, nsId, lineNo, line, err)) { return false; }
     if (!CheckEntry(entry, lineNo, line, err)) { return false; }
     OrcTask task;
     task.op = op;
     task.ns = entry.ns;
+    task.nsId = nsId;
     task.entries.emplace_back(entry);
     steps_.emplace_back(task);
     return true;
@@ -502,11 +508,14 @@ bool RequestManager::CheckEntry(const RequestOrc &entry, std::size_t lineNo,
     return false;
 }
 
-bool RequestManager::ResolveNsField(std::string &ns, std::size_t lineNo, const std::string &line,
-                                    std::string &err)
+bool RequestManager::ResolveNsField(std::string &ns, std::string &nsId, std::size_t lineNo,
+                                    const std::string &line, std::string &err)
 {
     std::uint64_t id = 0;
-    if (!ParseUint64(ns, id)) { return true; }  // 非纯数字：ns_name 直通用
+    if (!ParseUint64(ns, id)) {  // 非纯数字：ns_name 直通用，无原始 nsid 可回显
+        nsId.clear();
+        return true;
+    }
     const auto iter = nsIdToName_.find(id);
     if (iter == nsIdToName_.end()) {
         err = LineErr(lineNo,
@@ -516,6 +525,7 @@ bool RequestManager::ResolveNsField(std::string &ns, std::size_t lineNo, const s
                       line);
         return false;
     }
+    nsId = ns;  // 原始数字串回显留存（此位置换尚未发生，ns 仍为原文）
     ns = iter->second;
     return true;
 }

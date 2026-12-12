@@ -549,6 +549,7 @@ bool Scheduler::buildTaskRequest(const OrcTask &task, int testmode,
                                  std::string &err)
 {
     request.ns = task.ns;
+    request.nsId = task.nsId;
     request.keys.reserve(task.entries.size());
     request.keyHighs.reserve(task.entries.size());
     request.rawKeys.reserve(task.entries.size());

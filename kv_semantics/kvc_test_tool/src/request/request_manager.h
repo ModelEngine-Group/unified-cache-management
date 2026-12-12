@@ -35,7 +35,8 @@
 /** 一个 kv 执行任务：单 key 行（1 条）或一个 batch（多行聚合为一次 kv 任务） */
 struct OrcTask {
     OrcOp op{OrcOp::GET};
-    std::string ns;  // 经 IoOptions.kvns 传给 kv client
+    std::string ns;    // 经 IoOptions.kvns 传给 kv client
+    std::string nsId;  // input 原始数字 nsid（置换来源时非空），传递至 Request 供逐行日志回显
     std::vector<RequestOrc> entries;
 };
 
@@ -77,8 +78,9 @@ private:
                           std::size_t lineNo, std::string &err);
     bool CheckEntry(const RequestOrc &entry, std::size_t lineNo, const std::string &line,
                     std::string &err);  // 协议约束前置校验，不等到运行期任务失败
-    bool ResolveNsField(std::string &ns, std::size_t lineNo, const std::string &line,
-                        std::string &err);  // 纯数字 ns 视为 nsid，查表置换为 ns_name
+    bool ResolveNsField(std::string &ns, std::string &nsId, std::size_t lineNo,
+                        const std::string &line, std::string &err);
+    // 纯数字 ns 视为 nsid，查表置换为 ns_name；nsId 出参回写原始数字串（非数字来源置空）
 
     std::vector<FlowStep> steps_;
     bool inBatch_{false};         // 批聚合中（batch 头置位，/batch 复位）

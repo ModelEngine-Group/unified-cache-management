@@ -53,6 +53,12 @@ kv::IoOptions MakeIoOptions(const Request &request)
     return options;
 }
 
+/** 逐行日志的 ns 回显：数字 nsid 来源时附原始 id，便于与对端/映射表对账 */
+std::string NsDisplay(const Request &request)
+{
+    return request.nsId.empty() ? request.ns : request.ns + ", nsid=" + request.nsId;
+}
+
 void LogTaskResult(const kv::TaskResult &result, const char *opName)
 {
     if (!result.status.ok()) {
@@ -322,12 +328,12 @@ bool Executor::WritePutGetLog(const Request &request, std::size_t reqIdx,
         }
 
         // value/tail 为二进制转字符串，可能含 '{' '}' 字节，必须作参数而非格式串
-        const std::string line = idPrefix + "(" + std::string(opcode) + "), ns (" + request.ns +
-                                 "), return batch code (" + batchCodeStr + "), key code (" +
-                                 std::to_string(entryCode) + "), inputkey (" + rawKey +
-                                 "), key+offset (" + rawKey + " " + keyHighStr + " " + offsetStr +
-                                 "), offset (" + offsetStr + "), len (" + std::to_string(len) +
-                                 "), tail (" + tail + "), value (" + value + ")";
+        const std::string line =
+            idPrefix + "(" + std::string(opcode) + "), ns (" + NsDisplay(request) +
+            "), return batch code (" + batchCodeStr + "), key code (" + std::to_string(entryCode) +
+            "), inputkey (" + rawKey + "), key+offset (" + rawKey + " " + keyHighStr + " " +
+            offsetStr + "), offset (" + offsetStr + "), len (" + std::to_string(len) + "), tail (" +
+            tail + "), value (" + value + ")";
         if (isGet) {
             LOG_INFO_GET("{}", line);
         } else {
@@ -362,8 +368,8 @@ void Executor::WriteExistLog(const Request &request, std::size_t reqIdx,
         exists += result.queryResult->exists[i] != 0 ? '1' : '0';
     }
     const std::string line =
-        "id(" + std::to_string(reqIdx) + "), (exist), ns (" + request.ns + "), all_block_ids[" +
-        rawKeys + "] key_high[" + highs + "] prefix_hit_len (" +
+        "id(" + std::to_string(reqIdx) + "), (exist), ns (" + NsDisplay(request) +
+        "), all_block_ids[" + rawKeys + "] key_high[" + highs + "] prefix_hit_len (" +
         std::to_string(result.queryResult->prefixHitKeys) + ") exist_result [" + exists + "]";
     LOG_INFO_OTHER("{}", line);
 }
@@ -377,9 +383,9 @@ void Executor::WriteDeleteLog(const Request &request, std::size_t reqIdx, std::u
     std::string rawKeys;
     std::string highs;
     BuildAggKeyFields(request, rawKeys, highs);
-    const std::string line = "id(" + std::to_string(reqIdx) + "), (delete), ns (" + request.ns +
-                             "), all_block_ids[" + rawKeys + "] key_high[" + highs +
-                             "] prefix_hit_len (-)";
+    const std::string line = "id(" + std::to_string(reqIdx) + "), (delete), ns (" +
+                             NsDisplay(request) + "), all_block_ids[" + rawKeys + "] key_high[" +
+                             highs + "] prefix_hit_len (-)";
     LOG_INFO_OTHER("{}", line);
 }
 

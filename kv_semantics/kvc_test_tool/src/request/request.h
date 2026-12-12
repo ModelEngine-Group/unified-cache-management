@@ -34,6 +34,8 @@
 /** 单个测试任务的执行数据包（由单 key 行或一个 batch 组装，组装在 Scheduler） */
 struct Request {
     std::string ns;                       // 经 IoOptions.kvns 传递，须与对端 namespace 名一致
+    std::string nsId;                     // input 原始数字 nsid（经 test conf ns_id_to_name 置换
+                                          // 来源时非空，ns 为文字时为空），仅用于逐行日志回显
     std::vector<kv::CacheKey> keys;       // key128 低 64 位
     std::vector<std::uint16_t> keyHighs;  // key128 高 16 位，与 keys 逐项对应
     std::vector<std::string> rawKeys;     // input 原文 key，与 keys 逐项对应
