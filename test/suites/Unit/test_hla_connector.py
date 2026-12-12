@@ -263,6 +263,7 @@ def hla():
             device_type="npu", is_cuda_alike=lambda: False, is_cuda=lambda: False
         ),
         "KVConnectorRole": SimpleNamespace(WORKER="WORKER", SCHEDULER="SCHEDULER"),
+        "export_kv_cache_metadata": MagicMock(),
         "UcmConnectorFactoryV1": SimpleNamespace(
             create_connector=lambda name, config, module_path: config
         ),
@@ -1465,6 +1466,9 @@ def test_cuda_blhnc_store_aligns_io_without_padding_copy_lengths(hla):
     )
 
     config = connector._create_store(layout)
+    hla.export_kv_cache_metadata.assert_called_once_with(
+        connector, "HLA", config, layout
+    )
 
     assert config["tensor_size_list"] == [30_400_000]
     assert config["shard_size"] == config["block_size"] == 30_400_512

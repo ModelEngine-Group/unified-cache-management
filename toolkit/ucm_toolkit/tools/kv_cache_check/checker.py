@@ -8,6 +8,7 @@ import stat
 from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import NamedTuple, Optional
 
 import numpy as np
 
@@ -28,13 +29,28 @@ FLOAT_FORMATS = {
     "torch.float8_e5m2fnuz": ("u1", 0xFF, None, None),
     "torch.float8_e8m0fnu": ("u1", 0xFF, 0xFE, None),
 }
-INTEGER_DTYPES = {
-    "torch.int8",
-    "torch.int16",
-    "torch.int32",
-    "torch.int64",
-    "torch.bool",
+INTEGER_WIDTHS = {
+    "torch.int8": 1,
+    "torch.int16": 2,
+    "torch.int32": 4,
+    "torch.int64": 8,
+    "torch.bool": 1,
 }
+
+
+class CheckRegion(NamedTuple):
+    offset: int
+    length: int
+    word_type: Optional[np.dtype]
+    details: dict
+
+
+class CheckPlan(NamedTuple):
+    label: str
+    expected: int
+    regions: tuple[CheckRegion, ...]
+    opaque_ranges: tuple[tuple[int, int], ...]
+    coverage: dict
 
 
 def _open_record(path, flags):
@@ -56,12 +72,14 @@ def _all_zero_bytes(source, length):
     return True
 
 
-def _inspect_region(source, position, length, dtype, byte_order):
-    code, mask, limit, infinity = FLOAT_FORMATS[dtype]
-    word_type = np.dtype(byte_order + code)
+def _inspect_region(source, region):
+    position, length, word_type, details = region
+    source.seek(position)
+    if word_type is None:
+        return 0, 0, None, None, _all_zero_bytes(source, length)
+    dtype = details["dtype"]
+    _, mask, limit, infinity = FLOAT_FORMATS[dtype]
     width = word_type.itemsize
-    if length % width:
-        raise ValueError("KV region size is not aligned to dtype")
     nan_count = inf_count = 0
     first_nan = first_inf = None
     # E8M0 has no zero encoding. The FNUZ formats encode zero only as 0x00.
@@ -88,32 +106,136 @@ def _inspect_region(source, position, length, dtype, byte_order):
     return nan_count, inf_count, first_nan, first_inf, all_zero
 
 
-def _expected_record_size(metadata):
+def _size(value):
+    if type(value) is not int or value < 0:
+        raise ValueError("Expected a non-negative integer byte count")
+    return value
+
+
+def _compile_region(segment, region, offset, prefix):
+    dtype = region["dtype"]
+    length = _size(region["size_bytes"])
+    if dtype in FLOAT_FORMATS:
+        word_type = np.dtype(prefix + FLOAT_FORMATS[dtype][0])
+        width = word_type.itemsize
+    elif dtype in INTEGER_WIDTHS:
+        word_type = None
+        width = INTEGER_WIDTHS[dtype]
+    else:
+        raise ValueError(f"Unsupported KV dtype: {dtype}")
+    if not length or length % width:
+        raise ValueError("KV region size is not aligned to dtype")
+    details = {
+        "group_id": segment["group_id"],
+        "tail_block": segment["tail_block"],
+        "name": region["name"],
+        "component": region["component"],
+        "dtype": dtype,
+        "file_offset_bytes": offset,
+    }
+    if "shard_index" in segment:
+        details["shard_index"] = segment["shard_index"]
+    return CheckRegion(offset, length, word_type, details)
+
+
+def _opaque_ranges(segment, offset):
+    # Legacy padded pages do not say where their holes are. In that case
+    # leave the record incomplete instead of testing the padding for zeros.
+    size = segment["size_bytes"]
+    if not segment["padding_bytes"]:
+        return [(offset, size)]
+    if "payload_ranges" not in segment:
+        return []
+    ranges = []
+    end = 0
+    for lo, hi in segment["payload_ranges"]:
+        if not end <= _size(lo) < _size(hi) <= size:
+            raise ValueError("Invalid KV payload ranges")
+        ranges.append((offset + lo, hi - lo))
+        end = hi
+    if sum(length for _, length in ranges) != segment["opaque_bytes"]:
+        raise ValueError("Invalid KV payload coverage")
+    return ranges
+
+
+def build_check_plan(metadata):
+    """Validate the layout and resolve all offsets once for the whole scan."""
     if metadata["schema_version"] != 1:
         raise ValueError("Unsupported KV metadata schema")
-    if metadata["store"].get("pipeline") not in POSIX_PIPELINES:
-        raise ValueError(
-            "This metadata does not describe an uncompressed Cache|Posix or Posix record"
-        )
     store = metadata["store"]
-    if store["label"] == "HLA":
+    if store.get("pipeline") not in POSIX_PIPELINES:
+        raise ValueError("Expected an uncompressed Cache|Posix or Posix record")
+    label = store["label"]
+    if label == "HLA":
         raise ValueError("HLA metadata does not map block keys to KV cache groups")
-    if "record_size_bytes" in store:
-        return int(store["record_size_bytes"])
-    if store["layerwise"]:
+    if label not in ("FA", "WA", "UCMDirect"):
+        raise ValueError(f"Unknown KV Store label: {label}")
+    if store.get("layerwise") and "record_size_bytes" not in store:
         raise ValueError("Re-export layerwise metadata with the complete block layout")
-    return int(store["block_size_bytes"])
+    expected = _size(store.get("record_size_bytes", store.get("block_size_bytes")))
+    if not expected or store.get("block_size_bytes", expected) != expected:
+        raise ValueError("Invalid KV metadata record size")
+    if metadata["byte_order"] not in ("little", "big"):
+        raise ValueError("Invalid KV byte order")
+    prefix = "<" if metadata["byte_order"] == "little" else ">"
+    regions, opaque_ranges = [], []
+    offset = floats = integers = opaque = padding = 0
+    for segment in metadata["segments"]:
+        size = _size(segment["size_bytes"])
+        if _size(segment["file_offset_bytes"]) != offset or offset + size > expected:
+            raise ValueError("Invalid KV metadata segment offsets")
+        end = known = 0
+        for region in segment["regions"]:
+            start = _size(region["offset_bytes"])
+            item = _compile_region(segment, region, offset + start, prefix)
+            if start < end or start + item.length > size:
+                raise ValueError("Invalid KV metadata typed region")
+            end = start + item.length
+            known += item.length
+            if item.word_type is None:
+                integers += item.length
+            else:
+                floats += item.length
+            regions.append(item)
+        raw = _size(segment["opaque_bytes"])
+        pad = _size(segment["padding_bytes"])
+        if known + raw + pad != size:
+            raise ValueError("Invalid KV metadata byte coverage")
+        if raw and not known:
+            opaque_ranges.extend(_opaque_ranges(segment, offset))
+        opaque += raw
+        padding += pad
+        offset += size
+
+    # UCMDirect emits alignment segments. FAWA rounds its record to 4 KiB.
+    tail = expected - offset
+    if tail and (label == "UCMDirect" or tail >= 4096 or expected % 4096):
+        raise ValueError("Incomplete KV metadata record coverage")
+    if store.get("payload_size_bytes", offset) != offset or not (regions or opaque):
+        raise ValueError("Missing KV payload or inconsistent payload size")
+    if regions or sum(length for _, length in opaque_ranges) != opaque:
+        opaque_ranges = []
+    coverage = dict(
+        checked_float_bytes=floats,
+        integer_bytes=integers,
+        opaque_bytes=opaque,
+        padding_bytes=padding + tail,
+    )
+    return CheckPlan(label, expected, tuple(regions), tuple(opaque_ranges), coverage)
 
 
 def inspect_file(metadata, path):
-    """Report NaN, Inf, zero-filled data and coverage of one Posix record."""
-    expected = _expected_record_size(metadata)
+    """Validate metadata for a standalone inspection."""
+    return _inspect_file(build_check_plan(metadata), path)
+
+
+def _inspect_file(plan, path):
     path = Path(path)
     if path.name.endswith(".tmp"):
         raise ValueError("Inspect a completed Posix record after Dump finishes")
     result = {
         "file": str(path),
-        "store": metadata["store"]["label"],
+        "store": plan.label,
         "nan_count": 0,
         "inf_count": 0,
         "all_zero_regions": 0,
@@ -128,78 +250,37 @@ def inspect_file(metadata, path):
         before = os.fstat(source.fileno())
         if not stat.S_ISREG(before.st_mode):
             raise ValueError("Input is not a regular file")
-        if before.st_size != expected:
+        if before.st_size != plan.expected:
             return {
                 **result,
                 "status": "invalid_size",
-                "expected_bytes": expected,
+                "expected_bytes": plan.expected,
                 "actual_bytes": before.st_size,
             }
-        offset = 0
-        prefix = "<" if metadata["byte_order"] == "little" else ">"
-        for segment in metadata["segments"]:
-            size = segment["size_bytes"]
-            if segment["file_offset_bytes"] != offset or size < 0:
-                raise ValueError("Invalid KV metadata segment offsets")
-            region_end = 0
-            for region in segment["regions"]:
-                start, length = region["offset_bytes"], region["size_bytes"]
-                if start < region_end or length <= 0 or start + length > size:
-                    raise ValueError("Invalid KV metadata typed region")
-                region_end = start + length
-                dtype = region["dtype"]
-                position = offset + start
-                source.seek(position)
-                if dtype in INTEGER_DTYPES:
-                    result["integer_bytes"] += length
-                    nan_count = inf_count = 0
-                    first_nan = first_inf = None
-                    all_zero = _all_zero_bytes(source, length)
-                else:
-                    nan_count, inf_count, first_nan, first_inf, all_zero = (
-                        _inspect_region(source, position, length, dtype, prefix)
-                    )
-                    result["checked_float_bytes"] += length
-                result["nan_count"] += nan_count
-                result["inf_count"] += inf_count
-                result["all_zero_regions"] += all_zero
-                if nan_count or inf_count or all_zero:
-                    issue = {
-                        "group_id": segment["group_id"],
-                        "tail_block": segment["tail_block"],
-                        "name": region["name"],
-                        "component": region["component"],
-                        "dtype": dtype,
-                        "nan_count": nan_count,
-                        "inf_count": inf_count,
+        result.update(plan.coverage)
+        for region in plan.regions:
+            nan, inf, first_nan, first_inf, zero = _inspect_region(source, region)
+            result["nan_count"] += nan
+            result["inf_count"] += inf
+            result["all_zero_regions"] += zero
+            if nan or inf or zero:
+                result["issues"].append(
+                    {
+                        **region.details,
+                        "nan_count": nan,
+                        "inf_count": inf,
                         "first_nan_byte": first_nan,
                         "first_inf_byte": first_inf,
-                        "all_zero": all_zero,
-                        "file_offset_bytes": position,
+                        "all_zero": zero,
                     }
-                    if "shard_index" in segment:
-                        issue["shard_index"] = segment["shard_index"]
-                    result["issues"].append(issue)
-            known = sum(region["size_bytes"] for region in segment["regions"])
-            if (
-                min(segment["opaque_bytes"], segment["padding_bytes"]) < 0
-                or known + segment["opaque_bytes"] + segment["padding_bytes"] != size
-            ):
-                raise ValueError("Invalid KV metadata byte coverage")
-            result["opaque_bytes"] += segment["opaque_bytes"]
-            result["padding_bytes"] += segment["padding_bytes"]
-            offset += size
-        tail = expected - offset
-        if tail < 0 or offset + tail != expected:
-            raise ValueError("Invalid KV metadata record size")
-        result["padding_bytes"] += tail
-        # Without typed regions, only an entirely zero raw payload can be
-        # flagged. Individual opaque columns may be alignment or packed data.
-        if result["opaque_bytes"] and not (
-            result["checked_float_bytes"] or result["integer_bytes"]
-        ):
-            source.seek(0)
-            result["all_zero_payload"] = _all_zero_bytes(source, offset)
+                )
+        if plan.opaque_ranges:
+            for position, length in plan.opaque_ranges:
+                source.seek(position)
+                if not _all_zero_bytes(source, length):
+                    break
+            else:
+                result["all_zero_payload"] = True
         after = os.fstat(source.fileno())
         if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
             after.st_size,
@@ -241,11 +322,11 @@ def _block_files(directory):
                     continue
                 try:
                     if entry.is_file(follow_symlinks=False):
-                        yield Path(entry.path), None
+                        yield Path(entry.path), None, True
                 except OSError as error:
-                    yield Path(entry.path), error
+                    yield Path(entry.path), error, True
     except OSError as error:
-        yield directory, error
+        yield directory, error, True
 
 
 def _input_files(paths, store):
@@ -254,7 +335,7 @@ def _input_files(paths, store):
     backend_roots = {Path(root).resolve() for root in store.get("storage_backends", [])}
     for path in paths:
         if not path.is_dir():
-            yield path, None
+            yield path, None, False
             continue
         if (
             _is_data_directory(path.name, shard_width)
@@ -271,13 +352,13 @@ def _input_files(paths, store):
                         if entry.is_dir(follow_symlinks=False):
                             yield from _block_files(Path(entry.path))
                     except OSError as error:
-                        yield Path(entry.path), error
+                        yield Path(entry.path), error, True
         except OSError as error:
-            yield path, error
+            yield path, error, True
 
 
-def _inspect_one(item, metadata, recursive):
-    path, traversal_error = item
+def _inspect_one(item, plan):
+    path, traversal_error, from_directory = item
     if traversal_error is not None:
         return {
             "file": str(path),
@@ -287,40 +368,39 @@ def _inspect_one(item, metadata, recursive):
         }
     try:
         if path.name.endswith(".tmp"):
-            if recursive:
+            if from_directory:
                 return {"status": "skipped_tmp"}
             raise ValueError("Inspect a completed Posix record after Dump finishes")
         if not BLOCK_NAME.fullmatch(path.name):
             raise ValueError(
                 "Expected a Posix block filename (32 lowercase hex digits)"
             )
-        return inspect_file(metadata, path)
+        return _inspect_file(plan, path)
     except (OSError, ValueError, KeyError) as error:
         return {"file": str(path), "status": "error", "error": str(error)}
 
 
-def _bounded_results(pool, items, metadata, recursive, limit):
+def _bounded_results(pool, items, plan, limit):
     # Retain at most one running and one queued task per worker, including
     # results waiting behind a slower file.
     items = iter(items)
     pending = deque(
-        pool.submit(_inspect_one, item, metadata, recursive)
-        for item in itertools.islice(items, limit)
+        pool.submit(_inspect_one, item, plan) for item in itertools.islice(items, limit)
     )
     for item in items:
         yield pending.popleft().result()
-        pending.append(pool.submit(_inspect_one, item, metadata, recursive))
+        pending.append(pool.submit(_inspect_one, item, plan))
     while pending:
         yield pending.popleft().result()
 
 
 def scan(metadata_path, paths, jobs):
     """Read metadata once and stream the scan results as JSON lines."""
-    with metadata_path.open(encoding="utf-8") as source:
-        metadata = json.load(source)
     try:
-        _expected_record_size(metadata)
-    except ValueError as error:
+        with metadata_path.open(encoding="utf-8") as source:
+            metadata = json.load(source)
+        plan = build_check_plan(metadata)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
         print(json.dumps({"status": "error", "error": str(error)}, ensure_ascii=False))
         return 1
     recursive = any(path.is_dir() for path in paths)
@@ -339,7 +419,7 @@ def scan(metadata_path, paths, jobs):
     }
     items = _input_files(paths, metadata["store"])
     with ThreadPoolExecutor(max_workers=jobs) as pool:
-        results = _bounded_results(pool, items, metadata, recursive, 2 * jobs)
+        results = _bounded_results(pool, items, plan, 2 * jobs)
         for result in results:
             if result["status"] == "skipped_tmp":
                 summary["skipped_tmp_files"] += 1

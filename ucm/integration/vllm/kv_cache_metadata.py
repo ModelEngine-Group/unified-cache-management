@@ -70,6 +70,21 @@ def _spec_metadata(spec):
     return result
 
 
+def _group_metadata(group_id, group, views, *, token_block_size, **tail):
+    spec = group.kv_cache_spec
+    nested = getattr(spec, "kv_cache_specs", None)
+    return {
+        "group_id": group_id,
+        "token_block_size": token_block_size,
+        **tail,
+        "specs": {
+            name: _spec_metadata(nested[name] if nested else spec)
+            for name in group.layer_names
+        },
+        "registered_views": views,
+    }
+
+
 def _views(kv_caches, group, *, split_kv_first=True, direct=False):
     """Keep typed aliases even when the transfer uses a whole-page byte view."""
     nested = getattr(group.kv_cache_spec, "kv_cache_specs", None)
@@ -82,17 +97,16 @@ def _views(kv_caches, group, *, split_kv_first=True, direct=False):
             kv_caches[name],
             nested[name] if nested else group.kv_cache_spec,
             split_kv_first=split_kv_first,
-            split_block_first=not split_kv_first,
         )
     ]
 
 
-def _tensor_views(name, value, spec, *, split_kv_first, split_block_first):
+def _tensor_views(name, value, spec, *, split_kv_first):
     tensors = value if isinstance(value, (tuple, list)) else (value,)
     for component, tensor in enumerate(tensors):
         if tensor.dim() == 5 and split_kv_first and tensor.shape[0] == 2:
             blocks = (tensor[0], tensor[1])
-        elif tensor.dim() == 5 and split_block_first and tensor.shape[1] == 2:
+        elif tensor.dim() == 5 and not split_kv_first and tensor.shape[1] == 2:
             blocks = (tensor[:, 0], tensor[:, 1])
         else:
             blocks = (tensor,)
@@ -138,12 +152,15 @@ def _view_ranges(view):
         yield start, start + length
 
 
-def _union_size(ranges):
-    total, end = 0, -1
-    for start, stop in sorted(ranges):
-        total += max(0, stop - max(start, end))
-        end = max(end, stop)
-    return total
+def _merged_ranges(ranges):
+    """Combine overlapping aliases while preserving gaps in a padded page."""
+    merged = []
+    for lo, hi in sorted(ranges):
+        if merged and lo <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], hi)
+        else:
+            merged.append([lo, hi])
+    return merged
 
 
 def _typed_regions(ranges, start, size):
@@ -174,27 +191,22 @@ def _typed_regions(ranges, start, size):
         if region["offset_bytes"] < end:
             raise ValueError("Overlapping typed KV aliases need an explicit decoder")
         end = region["offset_bytes"] + region["size_bytes"]
-    return regions, _union_size(all_ranges)
+    return regions, _merged_ranges(all_ranges)
 
 
-def _segment_regions(views, start, size, block_stride):
-    ranges = (
-        (lo, hi, view)
-        for view in views
-        if view["stride_bytes"][0] == block_stride
-        for lo, hi in _view_ranges(view)
-    )
-    regions, described = _typed_regions(ranges, start, size)
-    if size and not described:
-        raise ValueError("No registered KV view covers the Store segment")
-    known = sum(region["size_bytes"] for region in regions)
-    return regions, described - known, size - described
+def _segment_regions(index, start, size, stride):
+    starts, ends, ranges = index.get(stride, ((), (), ()))
+    first = bisect_right(ends, start)
+    last = bisect_left(starts, start + size)
+    return _typed_regions(ranges[first:last], start, size)
 
 
 def build_fawa_metadata(connector, label, store_config):
     """Use the connector's exact segment sizes and ordering for one record."""
     group_ids = connector.fa_group_ids if label == "FA" else connector.window_group_ids
-    groups, segments, offset = [], [], 0
+    metadata = _common_metadata(connector, label, store_config, layerwise=False)
+    segments = metadata["segments"]
+    offset = 0
     for group_id in group_ids:
         layout = connector.group_layouts.get(group_id)
         meta = connector.group_metas[group_id]
@@ -202,19 +214,16 @@ def build_fawa_metadata(connector, label, store_config):
             continue
         group = connector._kv_cache_config.kv_cache_groups[group_id]
         views = _views(connector.kv_caches, group)
-        specs = getattr(group.kv_cache_spec, "kv_cache_specs", None)
-        groups.append(
-            {
-                "group_id": group_id,
-                "token_block_size": meta.token_block_size,
-                "tail_tokens": meta.tail_tokens,
-                "tail_blocks": meta.tail_blocks,
-                "specs": {
-                    name: _spec_metadata(specs[name] if specs else group.kv_cache_spec)
-                    for name in group.layer_names
-                },
-                "registered_views": views,
-            }
+        index = _index_views(views)
+        metadata["groups"].append(
+            _group_metadata(
+                group_id,
+                group,
+                views,
+                token_block_size=meta.token_block_size,
+                tail_tokens=meta.tail_tokens,
+                tail_blocks=meta.tail_blocks,
+            )
         )
         sizes = layout.segment_tensor_size_list(
             meta.tail_tokens // meta.tail_blocks, meta.token_block_size
@@ -224,85 +233,45 @@ def build_fawa_metadata(connector, label, store_config):
             if label == "WA" and meta.tail_blocks == 1
             else 0
         )
+        # Each tail block uses the same physical layout at a different file offset.
+        columns = []
+        for column, size in enumerate(sizes):
+            source = int(layout.base_ptrs[column]) + (
+                token_offset
+                * int(layout.tensor_block_sizes[column])
+                // meta.token_block_size
+            ) * int(layout.tensor_token_strides[column])
+            size = int(size)
+            regions, spans = _segment_regions(
+                index, source, size, int(layout.block_strides[column])
+            )
+            if size and not spans:
+                raise ValueError("No registered KV view covers the Store segment")
+            described = sum(hi - lo for lo, hi in spans)
+            segment = {
+                "group_id": group_id,
+                "transfer_view": column,
+                "name": layout.view_meta[column]["name"],
+                "size_bytes": size,
+                "regions": regions,
+                "opaque_bytes": described - sum(r["size_bytes"] for r in regions),
+                "padding_bytes": size - described,
+            }
+            if not regions and described < size:
+                segment["payload_ranges"] = spans
+            columns.append(segment)
         for tail_block in range(meta.tail_blocks):
-            for column, size in enumerate(sizes):
-                source = int(layout.base_ptrs[column]) + (
-                    token_offset
-                    * int(layout.tensor_block_sizes[column])
-                    // meta.token_block_size
-                ) * int(layout.tensor_token_strides[column])
-                size = int(size)
-                regions, opaque, padding = _segment_regions(
-                    views, source, size, int(layout.block_strides[column])
-                )
+            for segment in columns:
                 segments.append(
-                    {
-                        "group_id": group_id,
-                        "tail_block": tail_block,
-                        "transfer_view": column,
-                        "name": layout.view_meta[column]["name"],
-                        "file_offset_bytes": offset,
-                        "size_bytes": size,
-                        "source_address_block_zero": source,
-                        "source_block_stride_bytes": int(layout.block_strides[column]),
-                        "regions": regions,
-                        "opaque_bytes": opaque,
-                        "padding_bytes": padding,
-                    }
+                    dict(segment, tail_block=tail_block, file_offset_bytes=offset)
                 )
-                offset += size
+                offset += segment["size_bytes"]
     if [segment["size_bytes"] for segment in segments] != list(
         store_config["tensor_size_list"]
     ):
         raise ValueError("KV metadata segments differ from Store tensor_size_list")
-    config = connector._vllm_config
-    packages = {}
-    for package in ("uc-manager", "vllm", "vllm-ascend", "torch"):
-        try:
-            packages[package] = version(package)
-        except PackageNotFoundError:
-            packages[package] = None
-    parallel = config.parallel_config
-    pipeline = str(store_config.get("store_pipeline", ""))
-    pp_size, pp_rank = _pp_info(config)
-    return {
-        "schema_version": 1,
-        "connector": type(connector).__name__,
-        "model": config.model_config.model,
-        "model_dtype": str(config.model_config.dtype),
-        "cache_dtype": config.cache_config.cache_dtype,
-        "indexer_kv_dtype": getattr(
-            getattr(config, "attention_config", None), "indexer_kv_dtype", None
-        ),
-        "byte_order": sys.byteorder,
-        "packages": packages,
-        "runtime": {
-            "engine_id": str(connector.engine_id),
-            "rank": parallel.rank,
-            "dp_rank": parallel.data_parallel_rank,
-            "tp_size": parallel.tensor_parallel_size,
-            "pcp_size": getattr(parallel, "prefill_context_parallel_size", 1),
-            "dcp_size": getattr(parallel, "decode_context_parallel_size", 1),
-            "pp_size": pp_size,
-            "pp_rank": pp_rank,
-        },
-        "hash_block_tokens": connector.hash_block_size,
-        "excluded_group_ids": sorted(connector.transient_group_ids),
-        "store": {
-            "label": label,
-            "pipeline": pipeline,
-            "storage_backends": store_config.get("storage_backends", []),
-            "data_dir_shard_bytes": int(store_config.get("data_dir_shard_bytes", 3)),
-            "layerwise": False,
-            "shard_size_bytes": int(store_config.get("shard_size", 0)),
-            "block_size_bytes": int(store_config.get("block_size", 0)),
-        },
-        "identity": dict(
-            zip(("namespace", "digest"), _metadata_identity(connector, label))
-        ),
-        "groups": groups,
-        "segments": segments,
-    }
+    metadata["store"]["payload_size_bytes"] = offset
+    return _finalize_metadata(connector, metadata)
 
 
 def _pp_info(config):
@@ -314,29 +283,48 @@ def _pp_info(config):
             from vllm.distributed.parallel_state import get_pp_group
 
             pp_rank = int(get_pp_group().rank_in_group)
-        except Exception:
-            pass
+        except (ImportError, AssertionError, RuntimeError) as error:
+            if not hasattr(parallel, "pipeline_parallel_rank"):
+                raise ValueError("Cannot determine PP stage for KV metadata") from error
     return pp_size, pp_rank
 
 
-def _metadata_identity(connector, label):
-    """Stable identity for a worker/store, independent of process lifetime."""
-    from ucm.integration.vllm.ucm_connector import build_kv_hash_meta
+def _finalize_metadata(connector, metadata):
+    """Identify a layout by the actual worker namespace and its on-disk geometry."""
+    store = metadata["store"]
+    runtime = metadata["runtime"]
+    namespace = connector.request_hasher.meta_bytes.decode("utf-8")
+    for attr in ("_stage_hasher", "_pcp_shard_hasher"):
+        hasher = getattr(connector, attr, None)
+        if hasher is not None:
+            namespace += f":{attr}={hasher.meta_bytes.decode('utf-8')}"
 
-    config = connector._vllm_config
-    parallel = config.parallel_config
-    meta = build_kv_hash_meta(config, int(getattr(parallel, "rank", 0)))
-    pp_size, pp_rank = _pp_info(config)
-    meta += (
-        f":label={label}"
-        f":dpr={parallel.data_parallel_rank}"
-        f":pp={pp_size}"
-        f":ppr={pp_rank}"
-        f":cache={getattr(getattr(config, 'cache_config', None), 'cache_dtype', None)}"
-        f":quant={getattr(getattr(config, 'model_config', None), 'quantization', None)}"
-    )
-    digest = hashlib.sha256(meta.encode("utf-8")).hexdigest()[:16]
-    return meta, digest
+    # Keep diagnostic addresses only for HLA. They change across restarts.
+    if store["label"] != "HLA":
+        for group in metadata["groups"]:
+            for view in group["registered_views"]:
+                del view["address"], view["storage_id"]
+    identity = {
+        "namespace": namespace,
+        "pp": (runtime["pp_size"], runtime["pp_rank"]),
+        "quantization": getattr(
+            connector._vllm_config.model_config, "quantization", None
+        ),
+        "hash_block_tokens": metadata["hash_block_tokens"],
+        "indexer_kv_dtype": metadata["indexer_kv_dtype"],
+        "byte_order": metadata["byte_order"],
+        "store": {k: v for k, v in store.items() if k != "storage_backends"},
+        "segments": [
+            {k: v for k, v in segment.items() if k != "source_address_block_zero"}
+            for segment in metadata["segments"]
+        ],
+    }
+    encoded = json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()
+    metadata["identity"] = {
+        "namespace": namespace,
+        "digest": hashlib.sha256(encoded).hexdigest()[:16],
+    }
+    return metadata
 
 
 def _common_metadata(connector, label, store_config, *, layerwise):
@@ -382,15 +370,12 @@ def _common_metadata(connector, label, store_config, *, layerwise):
             "shard_size_bytes": int(store_config.get("shard_size", 0)),
             "block_size_bytes": int(store_config.get("block_size", 0)),
         },
-        "identity": dict(
-            zip(("namespace", "digest"), _metadata_identity(connector, label))
-        ),
         "groups": [],
         "segments": [],
     }
 
 
-def _index_ucm_views(views, dcp_size):
+def _index_views(views, dcp_size=1):
     """Index registered block-zero addresses by the stride used for transfer."""
     ranges_by_stride = defaultdict(list)
     for view in views:
@@ -416,13 +401,10 @@ def _index_ucm_views(views, dcp_size):
 
 
 def _ucm_column_regions(index, source, size, stride):
-    starts, ends, ranges = index.get(stride, ((), (), ()))
-    first = bisect_right(ends, source)
-    last = bisect_left(starts, source + size)
     try:
-        regions, _ = _typed_regions(ranges[first:last], source, size)
-    except ValueError:
-        # Mixed or overlapping aliases cannot describe this column safely.
+        regions, _ = _segment_regions(index, source, size, stride)
+    except ValueError as error:
+        logger.warning("Leaving ambiguous KV column opaque: %s", error)
         return []
     return regions
 
@@ -441,7 +423,7 @@ def _add_ucm_segments(metadata, connector, store_config, layout):
     if sizes != chunk_sizes * chunk_count or sum(sizes) > shard_size:
         raise ValueError("UCM copy sizes differ from the Store shard geometry")
     views = [view for group in metadata["groups"] for view in group["registered_views"]]
-    index = _index_ucm_views(views, metadata["runtime"]["dcp_size"])
+    index = _index_views(views, metadata["runtime"]["dcp_size"])
     store["record_size_bytes"] = block_size
 
     pointers = layout.base_ptrs.reshape(shard_count, len(chunk_sizes))
@@ -495,44 +477,38 @@ def build_layout_metadata(
     connector, label, store_config, layout, *, split_kv_first=True
 ):
     """Describe UCM file ranges or export the HLA Store layout for diagnostics."""
-    sizes = [int(size) for size in store_config["tensor_size_list"]]
-    layout_sizes = layout.tensor_size_list
     layerwise = bool(getattr(layout, "use_layerwise", False))
     metadata = _common_metadata(connector, label, store_config, layerwise=layerwise)
     kv_cache_config = getattr(connector, "_kv_cache_config", None) or getattr(
         layout, "kv_cache_config", None
     )
-    if kv_cache_config is not None:
-        for gid, group in enumerate(getattr(kv_cache_config, "kv_cache_groups", ())):
-            specs = getattr(group.kv_cache_spec, "kv_cache_specs", None)
-            try:
-                views = _views(
-                    connector.kv_caches,
-                    group,
-                    split_kv_first=split_kv_first,
-                    direct=label == "UCMDirect",
-                )
-            except Exception:
-                views = []
-            metadata["groups"].append(
-                {
-                    "group_id": gid,
-                    "token_block_size": int(
-                        getattr(group.kv_cache_spec, "block_size", 0)
-                    ),
-                    "specs": {
-                        name: _spec_metadata(
-                            specs[name] if specs else group.kv_cache_spec
-                        )
-                        for name in group.layer_names
-                    },
-                    "registered_views": views,
-                }
+    for gid, group in enumerate(getattr(kv_cache_config, "kv_cache_groups", ())):
+        try:
+            views = _views(
+                connector.kv_caches,
+                group,
+                split_kv_first=split_kv_first,
+                direct=label == "UCMDirect",
             )
+        except (KeyError, AttributeError, TypeError, ValueError, RuntimeError) as error:
+            logger.warning(
+                "Cannot resolve %s KV views for group %s: %s", label, gid, error
+            )
+            views = []
+        metadata["groups"].append(
+            _group_metadata(
+                gid,
+                group,
+                views,
+                token_block_size=int(getattr(group.kv_cache_spec, "block_size", 0)),
+            )
+        )
     if label == "UCMDirect":
         _add_ucm_segments(metadata, connector, store_config, layout)
-        return metadata
+        return _finalize_metadata(connector, metadata)
 
+    sizes = [int(size) for size in store_config["tensor_size_list"]]
+    layout_sizes = layout.tensor_size_list
     base_ptrs = getattr(layout, "base_ptrs", None)
     strides = getattr(layout, "block_stride_lists", None)
     flat_ptrs = base_ptrs.reshape(-1).tolist() if base_ptrs is not None else []
@@ -570,7 +546,7 @@ def build_layout_metadata(
     )
     if offset > expected:
         raise ValueError("KV metadata layout sizes exceed the Store record size")
-    return metadata
+    return _finalize_metadata(connector, metadata)
 
 
 def _write_backend_metadata(metadata):
@@ -623,19 +599,23 @@ def _is_metadata_writer(connector, store_config):
     return True
 
 
-def write_layout_metadata(
-    connector, label, store_config, layout, *, split_kv_first=True
+def export_kv_cache_metadata(
+    connector, label, store_config, layout=None, *, split_kv_first=True
 ):
-    if not _is_metadata_writer(connector, store_config):
+    """Best-effort worker export. A diagnostic failure must not stop the Store."""
+    try:
+        if not _is_metadata_writer(connector, store_config):
+            return []
+        if label in ("FA", "WA"):
+            metadata = build_fawa_metadata(connector, label, store_config)
+        else:
+            metadata = build_layout_metadata(
+                connector, label, store_config, layout, split_kv_first=split_kv_first
+            )
+        paths = _write_backend_metadata(metadata)
+        for path in paths:
+            logger.info("Wrote %s KV cache metadata to %s", label, path)
+        return paths
+    except Exception as error:
+        logger.warning("Failed to export %s KV cache metadata: %s", label, error)
         return []
-    return _write_backend_metadata(
-        build_layout_metadata(
-            connector, label, store_config, layout, split_kv_first=split_kv_first
-        )
-    )
-
-
-def write_fawa_metadata(connector, label, store_config):
-    if not _is_metadata_writer(connector, store_config):
-        return []
-    return _write_backend_metadata(build_fawa_metadata(connector, label, store_config))

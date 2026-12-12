@@ -30,7 +30,7 @@ pip install './toolkit[kv-cache-check]'
 
 照常启动包含此功能的 Connector。`Cache|Posix` 或 `Posix` Store 初始化成功后，由 DP rank 0 内每个 PP stage 的代表 worker（TP rank 0、PCP rank 0）自动在每个实际 backend 发布带版本号的布局 JSON。文件位于 `<backend>/.ucm_kv_metadata/kv-cache-<label>-<digest>.json`，服务日志会输出实际路径。
 
-无 PP 时每个 Store 在每个 backend 写一份。PP 有几个 stage，各 stage 就分别为自己的 Store 导出一份。FA 和 WA 各自导出。每次先写同目录下独立的临时文件，再原子替换正式文件。同一 worker 身份重启后沿用文件名。导出出错时记录 warning，服务继续启动。某个 backend 写失败时仍会尝试其他 backend。这个目录在 Posix 数据 GC 的扫描范围之外。
+无 PP 时每个 Store 在每个 backend 写一份。PP 有几个 stage，各 stage 就分别为自己的 Store 导出一份。FA 和 WA 各自导出。每次先写同目录下独立的临时文件，再原子替换正式文件。文件名摘要包含 Connector 的实际哈希命名空间、PP stage 和写盘布局，不包含进程地址。相同配置和布局重启后沿用文件名。升级后请以新日志中的路径为准，旧文件不会自动清理。导出出错时记录 warning，服务继续启动。某个 backend 写失败时仍会尝试其他 backend。这个目录在 Posix 数据 GC 的扫描范围之外。
 
 选择和 Dump 对应的 JSON。FAWA 的 FA 与 WA 分开选，PP 场景选择对应 stage 的 JSON。同一命令使用一份 metadata，扫描多个目录或文件时，它们应使用相同的模型、量化、并行和 Store 布局。
 
@@ -52,7 +52,9 @@ ucm-toolkit run kv-cache-check --metadata "$KV_META_JSON" \
   "$KV_BACKEND/abc/abc0123456789abcdef0123456789abc"
 ```
 
-目录模式按 JSON 的 `data_dir_shard_bytes` 查找 `data/` 或十六进制分片。正式 block 的文件名由 32 个小写十六进制字符组成，分片名与 block key 前缀一致。扫描跳过 `.tmp`、metadata、健康探针和符号链接。直接传入 `.tmp` 会报告错误。
+目录模式按 JSON 的 `data_dir_shard_bytes` 查找 `data/` 或十六进制分片。正式 block 的文件名由 32 个小写十六进制字符组成，分片名与 block key 前缀一致。扫描跳过 `.tmp`、metadata、健康探针和符号链接。直接传入 `.tmp` 会报告错误，即使同一条命令还指定了目录。
+
+扫描前，检查器一次性校验字节序、文件覆盖范围、区域偏移和 dtype。所有线程复用同一份检查计划。
 
 `--jobs` 默认 4。每个 worker 一次打开一个文件，每次最多读 1 MiB，按原 dtype 批量判断。任务及待消费结果合计最多 `2 × jobs` 个。
 
@@ -78,6 +80,8 @@ ucm-toolkit run kv-cache-check --metadata "$KV_META_JSON" \
 - `schema_version` 和 `byte_order` 指定 JSON 版本及 block 的字节序。
 - `store` 记录 backend、分片目录宽度和 I/O 布局。UCMDirect 以 `record_size_bytes` 校验整个文件。逐层模式下各 shard 在同一个文件中，每个 shard 的起点为 `shard_index × shard_size_bytes`。旧版逐层 JSON 只描述单个 shard，升级后需要重新导出。
 - `segments` 按写盘顺序记录每段的文件偏移和长度。段内的 `regions` 带 dtype、层名和组件。区域的实际文件字节偏移为 segment 的 `file_offset_bytes` 加 region 的 `offset_bytes`。
+- FAWA 用 `store.payload_size_bytes` 记录文件尾部 I/O 对齐之前的总长度。旧 JSON 缺少该字段时，只能按 4 KiB 对齐推断尾部，无法识别对齐后文件大小不变的末段缺失。建议重新导出。
+- 纯 opaque 页内有空隙时，`payload_ranges` 记录段内有效字节的左闭右开区间。旧 JSON 无法定位空隙时，检查器报告 `incomplete`，跳过整条记录的全零判定。
 - `opaque_bytes` 和 `padding_bytes` 分别记录未解码数据和对齐空间。使用实际导出的 JSON 解释 block，有限数值的正确性需要与 Dump 前的源 KV 或可信回读结果比较。
 
 ## 远端验证与并发参考

@@ -30,6 +30,7 @@ from vllm.v1.request import RequestStatus
 
 from ucm.integration.vllm.cache_config import configure_cache_capacity
 from ucm.integration.vllm.device import create_device
+from ucm.integration.vllm.kv_cache_metadata import export_kv_cache_metadata
 from ucm.integration.vllm.request_hasher import RequestHasher
 from ucm.integration.vllm.ucm_connector import (
     KVCacheLayout,
@@ -3271,13 +3272,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         logger.info(f"create {name} with config: {config}")
         store = UcmConnectorFactoryV1.create_connector(name, config, module_path)
         if self._role == KVConnectorRole.WORKER and kv_cache_layout is not None:
-            try:
-                from ucm.integration.vllm.kv_cache_metadata import write_layout_metadata
-
-                for path in write_layout_metadata(self, "HLA", config, kv_cache_layout):
-                    logger.info("Wrote HLA KV cache metadata to %s", path)
-            except Exception as error:
-                logger.warning("Failed to export HLA KV cache metadata: %s", error)
+            export_kv_cache_metadata(self, "HLA", config, kv_cache_layout)
         return store
 
     def _configure_host_cache_for_stage(self, config: dict) -> None:
