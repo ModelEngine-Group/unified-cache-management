@@ -104,8 +104,8 @@ def build_dispatch_plans(
                     common_chunk_hashes,
                     block_tables,
                     chunk_index=end_chunk_index - 1,
-                    checkpoint_tokens=end_chunk_index * chunk_size,
-                    running_tokens=token_end + scheduled_tokens,
+                    checkpoint_token_index=end_chunk_index * chunk_size - 1,
+                    running_token_index=token_end + scheduled_tokens - 1,
                 )
             )
             continue
@@ -136,8 +136,8 @@ def _build_state_load_plan(
     block_tables: Sequence[Sequence[int]],
     *,
     chunk_index: int,
-    checkpoint_tokens: int,
-    running_tokens: int,
+    checkpoint_token_index: int,
+    running_token_index: int,
 ) -> UCMDispatchPlan:
     """Restore one State snapshot into its checkpoint and, on sync loads, running slot."""
     ucm_keys = make_ucm_chunk_ids(
@@ -145,18 +145,20 @@ def _build_state_load_plan(
     )
     token_starts = np.asarray([chunk_index * spec.chunk_size], dtype=np.uint64)
     running_block_ids = tuple(
-        _select_state_block_id(group, block_tables[group.group_id], running_tokens)
+        _select_state_block_id(
+            group, block_tables[group.group_id], running_token_index
+        )
         for group in groups
     )
-    # Async loads have no scheduled tokens yet (running_tokens == checkpoint_tokens),
-    # so only the checkpoint block is allocated; MRV2 copies it into the running
-    # slot on the next step. Sync/layerwise loads run after MRV2's pre-copy and
-    # must restore both the running slot and the imported checkpoint with one pin.
+    # Async loads have no scheduled tokens yet (running_token_index ==
+    # checkpoint_token_index), so only the checkpoint block is allocated; MRV2
+    # copies it into the running slot on the next step. Sync/layerwise loads run
+    # after MRV2's pre-copy and must restore both slots with one pin.
     checkpoint_block_ids = ()
-    if running_tokens != checkpoint_tokens:
+    if running_token_index != checkpoint_token_index:
         checkpoint_block_ids = tuple(
             _select_state_block_id(
-                group, block_tables[group.group_id], checkpoint_tokens
+                group, block_tables[group.group_id], checkpoint_token_index
             )
             for group in groups
         )
@@ -210,10 +212,10 @@ def _build_attention_dispatch_plan(
 def _select_state_block_id(
     group: UCMKVCacheGroupSpec,
     vllm_block_table: Sequence[int],
-    target_tokens: int,
+    token_index: int,
 ) -> np.ndarray:
-    """Resolve one State group's physical block for the target token position."""
-    table_index = (target_tokens - 1) // group.block_token_span
+    """Resolve one State group's physical block for a 0-based token index."""
+    table_index = token_index // group.block_token_span
     vllm_block_id = vllm_block_table[table_index]
     if vllm_block_id == 0:
         raise RuntimeError(
