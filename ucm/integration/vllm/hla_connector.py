@@ -30,6 +30,7 @@ from vllm.v1.request import RequestStatus
 
 from ucm.integration.vllm.cache_config import configure_cache_capacity
 from ucm.integration.vllm.device import create_device
+from ucm.integration.vllm.kv_cache_metadata import export_kv_cache_metadata
 from ucm.integration.vllm.request_hasher import RequestHasher
 from ucm.integration.vllm.ucm_connector import (
     KVCacheLayout,
@@ -3269,7 +3270,10 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             config["block_size"] = bs
         config["posix_gc_enable"] = self._gc_owner
         logger.info(f"create {name} with config: {config}")
-        return UcmConnectorFactoryV1.create_connector(name, config, module_path)
+        store = UcmConnectorFactoryV1.create_connector(name, config, module_path)
+        if self._role == KVConnectorRole.WORKER and kv_cache_layout is not None:
+            export_kv_cache_metadata(self, "HLA", config, kv_cache_layout)
+        return store
 
     def _configure_host_cache_for_stage(self, config: dict) -> None:
         """Give this PP stage its own host-cache domain.

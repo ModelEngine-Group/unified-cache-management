@@ -80,6 +80,7 @@ def init_builtin_tools() -> None:
     if _TOOLS:
         return
     from .tools.dev_sandbox import DevSandboxTool
+    from .tools.kv_cache_check import KVCacheCheckTool
     from .tools.metrics_view import MetricsViewTool
     from .tools.nic_monitor import NicMonitorTool
     from .tools.posix_aio import PosixAioTool
@@ -87,6 +88,7 @@ def init_builtin_tools() -> None:
     from .tools.sglang_model_check import SglangModelCheckTool
 
     register(DevSandboxTool())
+    register(KVCacheCheckTool())
     register(MetricsViewTool())
     register(PosixAioTool())
     register(NicMonitorTool())

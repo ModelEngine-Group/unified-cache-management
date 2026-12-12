@@ -60,6 +60,7 @@ class TestBasicOnlineInference:
                     "ucm_connector_config": {
                         "store_pipeline": "Cache|Posix",
                         "storage_backends": ucm_storage_dir,
+                        "posix_capacity_gb": 0,
                         "cache_buffer_capacity_gb": cache_buffer_capacity_gb,
                     },
                 }
@@ -138,6 +139,7 @@ class TestBasicOnlineInference:
                     "ucm_connector_config": {
                         "store_pipeline": "Cache|Posix",
                         "storage_backends": ucm_storage_dir,
+                        "posix_capacity_gb": 0,
                         "cache_buffer_capacity_gb": 32,
                     },
                 }
@@ -217,6 +219,7 @@ class TestBasicOnlineInference:
                     "ucm_connector_config": {
                         "store_pipeline": "Cache|Posix",
                         "storage_backends": ucm_storage_dir,
+                        "posix_capacity_gb": 0,
                         "cache_buffer_capacity_gb": 32,
                     },
                 }
@@ -282,6 +285,7 @@ class TestBasicOnlineInference:
                     "ucm_connector_config": {
                         "store_pipeline": "Cache|Posix",
                         "storage_backends": ucm_storage_dir,
+                        "posix_capacity_gb": 0,
                         "cache_buffer_capacity_gb": 32,
                     },
                 }
