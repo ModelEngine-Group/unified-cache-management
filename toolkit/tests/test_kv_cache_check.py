@@ -322,7 +322,97 @@ def test_bounded_results_keeps_only_the_configured_number_of_tasks_pending():
 
             return NS(result=result)
 
-    assert list(checker._bounded_results(Pool(), range(100), {}, True, 4)) == list(
-        range(100)
-    )
+    assert list(checker._bounded_results(Pool(), range(100), {}, 4)) == list(range(100))
     assert submitted == 0
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "empty",
+        "missing_shard",
+        "byte_order",
+        "dtype",
+        "padding",
+        "missing_tail",
+        "bad_json",
+    ],
+)
+def test_invalid_layout_fails_before_scan(directory_scan, monkeypatch, capsys, case):
+    path, root, _ = directory_scan
+    data = json.loads(path.read_text())
+    segment = data["segments"][0]
+    if case == "empty":
+        data["segments"] = []
+    elif case == "missing_shard":
+        data["store"].update(
+            label="UCMDirect",
+            layerwise=True,
+            record_size_bytes=4096,
+            shard_size_bytes=2048,
+        )
+        segment.update(shard_index=0, size_bytes=2048, padding_bytes=2032)
+    elif case == "byte_order":
+        data["byte_order"] = "LE"
+    elif case == "dtype":
+        segment["regions"][0]["dtype"] = "torch.unknown"
+    elif case == "padding":
+        data["store"]["block_size_bytes"] = 8192
+    elif case == "missing_tail":
+        data["store"]["payload_size_bytes"] = 32
+    path.write_text("{" if case == "bad_json" else json.dumps(data))
+    monkeypatch.setattr(
+        checker, "_input_files", lambda *_: pytest.fail("unexpected traversal")
+    )
+    assert checker.scan(path, [root], 1) == 1
+    assert json.loads(capsys.readouterr().out)["status"] == "error"
+
+
+def test_plan_is_built_once_and_explicit_tmp_is_an_error(
+    directory_scan, monkeypatch, capsys
+):
+    path, root, payload = directory_scan
+    for i in range(5):
+        (root / f"{i:032x}").write_bytes(payload)
+    unfinished = root / ("a" * 32 + ".tmp")
+    unfinished.write_bytes(b"partial")
+    build = checker.build_check_plan
+    calls = []
+
+    def count_build(metadata):
+        calls.append(metadata)
+        return build(metadata)
+
+    monkeypatch.setattr(checker, "build_check_plan", count_build)
+    assert checker.scan(path, [root, unfinished], 4) == 1
+    error, summary = map(json.loads, capsys.readouterr().out.splitlines())
+    assert len(calls) == 1
+    assert error["status"] == "error" and error["file"] == str(unfinished)
+    assert summary["skipped_tmp_files"] == 1
+    assert summary["statuses"] == {"no_nan_in_typed_regions": 5, "error": 1}
+
+
+def test_opaque_check_ignores_ghost_slots_and_alignment(directory_scan):
+    path, root, _ = directory_scan
+    data = json.loads(path.read_text())
+    data["store"].update(
+        label="UCMDirect", layerwise=True, record_size_bytes=4096, shard_size_bytes=2048
+    )
+    data["segments"] = [
+        dict(
+            shard_index=i,
+            file_offset_bytes=i * 2048 + start,
+            size_bytes=size,
+            opaque_bytes=payload,
+            padding_bytes=size - payload,
+            regions=[],
+        )
+        for i in range(2)
+        for start, size, payload in [(0, 16, 0), (16, 16, 16), (32, 2016, 0)]
+    ]
+    block = root / ("b" * 32)
+    shard = bytes([255]) * 16 + bytes(16) + bytes([255]) * 2016
+    block.write_bytes(shard * 2)
+    assert checker.inspect_file(data, block)["status"] == "all_zero_found"
+    block.write_bytes(shard + shard[:16] + b"\x01" + shard[17:])
+    assert checker.inspect_file(data, block)["status"] == "incomplete"

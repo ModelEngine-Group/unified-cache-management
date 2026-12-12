@@ -56,6 +56,7 @@ from ucm.integration.vllm.device import (
     get_current_device_id,
     get_ucm_worker_torch_device,
 )
+from ucm.integration.vllm.kv_cache_metadata import export_kv_cache_metadata
 from ucm.integration.vllm.metrics import (
     UCM_HAS_PROM_METRICS,
     UCMConnectorStats,
@@ -2038,23 +2039,13 @@ class UCMDirectConnector(KVConnectorBase_V1):
         logger.info(f"create {name} with config: {config}")
         store = UcmConnectorFactoryV1.create_connector(name, config, module_path)
         if self._role == KVConnectorRole.WORKER and kv_cache_layout is not None:
-            try:
-                from ucm.integration.vllm.kv_cache_metadata import write_layout_metadata
-
-                for path in write_layout_metadata(
-                    self,
-                    "UCMDirect",
-                    config,
-                    kv_cache_layout,
-                    split_kv_first=not isinstance(
-                        kv_cache_layout, MiniMaxM3KVCacheLayout
-                    ),
-                ):
-                    logger.info("Wrote UCMDirect KV cache metadata to %s", path)
-            except Exception as error:
-                logger.warning(
-                    "Failed to export UCMDirect KV cache metadata: %s", error
-                )
+            export_kv_cache_metadata(
+                self,
+                "UCMDirect",
+                config,
+                kv_cache_layout,
+                split_kv_first=not isinstance(kv_cache_layout, MiniMaxM3KVCacheLayout),
+            )
         return store
 
     @property

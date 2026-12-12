@@ -33,14 +33,7 @@ checker_spec.loader.exec_module(checker)
 
 
 @pytest.fixture
-def hma(monkeypatch):
-    monkeypatch.setitem(
-        sys.modules,
-        "ucm.integration.vllm.ucm_connector",
-        NS(
-            build_kv_hash_meta=lambda config, rank: f"{config.model_config.model}:{rank}"
-        ),
-    )
+def hma():
     path = ROOT / "ucm/integration/vllm/hma_connector.py"
     tree = ast.parse(path.read_text())
     connector = next(
@@ -67,6 +60,7 @@ def hma(monkeypatch):
         "Tuple": tuple,
         "extract_layer_index": lambda name: int(name.split(".")[2]),
         "logger": Mock(),
+        "export_kv_cache_metadata": metadata.export_kv_cache_metadata,
         "UcmKVStoreBaseV1": object,
     }
     exec(  # noqa: S102
@@ -108,6 +102,7 @@ def connector_for(
         hash_block_size=8,
         file_size={label: 4096},
         engine_id="engine",
+        request_hasher=NS(meta_bytes=b"deepseek:v41:layout=packed"),
         transient_group_ids={1},
         _vllm_config=NS(
             model_config=NS(model="deepseek", dtype=torch.bfloat16),
@@ -295,7 +290,7 @@ def test_atomic_export_is_readable_by_toolkit(hma, tmp_path, monkeypatch):
     for root in roots:
         root.mkdir()
     config["storage_backends"] = [str(root) for root in roots]
-    path, other = metadata.write_fawa_metadata(connector, "FA", config)
+    path, other = metadata.export_kv_cache_metadata(connector, "FA", config)
     assert path.parent == roots[0] / ".ucm_kv_metadata"
     assert other.parent == roots[1] / ".ucm_kv_metadata"
     assert path.read_bytes() == other.read_bytes()
@@ -306,7 +301,7 @@ def test_atomic_export_is_readable_by_toolkit(hma, tmp_path, monkeypatch):
     assert checker.inspect_file(data, binary)["status"] == "no_nan_in_typed_regions"
     binary.write_bytes(struct.pack("<H", 0x7FC0) + binary.read_bytes()[2:])
     assert checker.inspect_file(data, binary)["nan_count"] == 1
-    assert metadata.write_fawa_metadata(connector, "FA", config) == [path, other]
+    assert metadata.export_kv_cache_metadata(connector, "FA", config) == [path, other]
     assert list(path.parent.iterdir()) == [path]
 
     replace = os.replace
@@ -318,7 +313,7 @@ def test_atomic_export_is_readable_by_toolkit(hma, tmp_path, monkeypatch):
 
     monkeypatch.setattr(metadata.os, "replace", fail_first_backend)
     connector.engine_id = "restarted"
-    assert metadata.write_fawa_metadata(connector, "FA", config) == [other]
+    assert metadata.export_kv_cache_metadata(connector, "FA", config) == [other]
     assert json.loads(path.read_text())["runtime"]["engine_id"] == "engine"
     assert json.loads(other.read_text())["runtime"]["engine_id"] == "restarted"
     assert list(path.parent.iterdir()) == [path]
@@ -361,10 +356,7 @@ def test_only_one_worker_per_pipeline_stage_exports(hma, tmp_path, monkeypatch, 
         tp_group.rank_in_group = tp_rank
         pcp_group.rank_in_group = pcp_rank
         pp_group.rank_in_group = pp_rank
-        if label in ("FA", "WA"):
-            paths = metadata.write_fawa_metadata(connector, label, config)
-        else:
-            paths = metadata.write_layout_metadata(connector, label, config, layout)
+        paths = metadata.export_kv_cache_metadata(connector, label, config, layout)
         assert len(paths) == int(dp_rank == tp_rank == pcp_rank == 0)
 
     files = sorted((tmp_path / ".ucm_kv_metadata").iterdir())
@@ -413,7 +405,7 @@ def test_store_startup_exports_metadata_by_default(
         round_up=lambda n, a: (n + a - 1) // a * a,
         _get_store_gc_block_size=lambda _, _sizes, _shard, block: block,
     )
-    monkeypatch.setitem(sys.modules, "ucm.integration.vllm.kv_cache_metadata", metadata)
+    monkeypatch.setattr(metadata, "logger", hma.logger)
     if build_error:
         monkeypatch.setattr(
             metadata,
@@ -427,7 +419,7 @@ def test_store_startup_exports_metadata_by_default(
     assert len(files) == expected_exports
     if build_error:
         hma.logger.warning.assert_called_once_with(
-            "Failed to export FAWA %s KV cache metadata: %s",
+            "Failed to export %s KV cache metadata: %s",
             "FA",
             metadata.build_fawa_metadata.side_effect,
         )
@@ -483,7 +475,9 @@ def test_hla_export_is_for_layout_inspection_only(hma, tmp_path):
     connector, config = connector_for(hma, {"model.layers.0.attn": tensor})
     config["storage_backends"] = [str(tmp_path)]
     layout = NS(tensor_size_list=config["tensor_size_list"], use_layerwise=True)
-    (metadata_path,) = metadata.write_layout_metadata(connector, "HLA", config, layout)
+    (metadata_path,) = metadata.export_kv_cache_metadata(
+        connector, "HLA", config, layout
+    )
     data = json.loads(metadata_path.read_text())
     assert data["store"]["label"] == "HLA"
     assert data["segments"][0]["regions"] == []
@@ -542,7 +536,7 @@ def test_ucm_checks_all_shards_and_chunks(hma, tmp_path, layerwise):
         block_size=4096 * len(rows),
         storage_backends=[str(tmp_path)],
     )
-    (metadata_path,) = metadata.write_layout_metadata(
+    (metadata_path,) = metadata.export_kv_cache_metadata(
         connector, "UCMDirect", config, layout
     )
     data = json.loads(metadata_path.read_text())
@@ -689,3 +683,37 @@ def test_ucm_checks_both_parts_of_a_block_first_kv_page(hma, tmp_path):
     assert result["all_zero_regions"] == 1
     assert result["issues"][0]["component"] == "0.1"
     assert result["issues"][0]["file_offset_bytes"] == 16
+
+
+def test_metadata_digest_tracks_namespace_and_layout_not_process_addresses(hma):
+    def build(dtype, namespace, stage=None):
+        tensor = torch.empty((2, 8, 1, 1), dtype=dtype)
+        connector, config = connector_for(hma, {"model.layers.0.attn": tensor})
+        connector.request_hasher.meta_bytes = namespace
+        connector.engine_id = str(tensor.data_ptr())
+        if stage:
+            connector._stage_hasher = NS(meta_bytes=stage)
+        data = metadata.build_fawa_metadata(connector, "FA", config)
+        view = data["groups"][0]["registered_views"][0]
+        assert "address" not in view and "storage_id" not in view
+        assert "source_address_block_zero" not in data["segments"][0]
+        return data["identity"]["digest"]
+
+    first = build(torch.bfloat16, b"v41:584")
+    assert first == build(torch.bfloat16, b"v41:584")
+    assert first != build(torch.bfloat16, b"v41:528")
+    assert first != build(torch.float16, b"v41:584")
+    assert first != build(torch.bfloat16, b"v41:584", b"pp:1")
+
+
+def test_opaque_fawa_page_preserves_payload_holes(hma, tmp_path):
+    name = "model.layers.0.attn"
+    raw = torch.full((2, 4096), 0xFF, dtype=torch.uint8)
+    tensor = torch.as_strided(raw, (2, 8, 1, 2), (4096, 4, 2, 1))
+    tensor.zero_()
+    connector, config = connector_for(hma, {name: tensor}, whole_page={name: 4096})
+    data = metadata.build_fawa_metadata(connector, "FA", config)
+    path = record(tmp_path, data, raw[0].numpy().tobytes())
+    assert checker.inspect_file(data, path)["status"] == "all_zero_found"
+    data["segments"][0].pop("payload_ranges")
+    assert checker.inspect_file(data, path)["status"] == "incomplete"
