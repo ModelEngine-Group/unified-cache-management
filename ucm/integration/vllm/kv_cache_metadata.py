@@ -579,6 +579,8 @@ def _write_backend_metadata(metadata):
 
 def _is_metadata_writer(connector, store_config):
     """Choose one worker per pipeline stage for shared Posix metadata."""
+    if not connector.launch_config.get("enable_kv_cache_metadata", True):
+        return False
     if store_config.get("store_pipeline") not in POSIX_PIPELINES:
         return False
 

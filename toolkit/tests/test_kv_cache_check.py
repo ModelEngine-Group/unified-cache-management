@@ -59,13 +59,15 @@ def directory_scan(tmp_path):
     return json_path, root, payload
 
 
-def test_cli_help_works_without_numpy_and_reports_missing_extra(monkeypatch, capsys):
+def test_cli_help_works_without_numpy_and_reports_install_command(monkeypatch, capsys):
     monkeypatch.setattr(adapter, "find_spec", lambda _name: None)
     assert main(["run", "kv-cache-check", "--help"]) == 0
     assert "ucm-toolkit run kv-cache-check" in capsys.readouterr().out
 
     assert main(["run", "kv-cache-check", "--metadata", "missing.json", "data"]) == 2
-    assert "ucm-toolkit[kv-cache-check]" in capsys.readouterr().err
+    assert "python -m pip install numpy" in capsys.readouterr().err
+    assert main(["doctor", "kv-cache-check"]) == 1
+    assert "python -m pip install numpy" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize(

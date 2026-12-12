@@ -91,6 +91,7 @@ def connector_for(
         whole_page_sizes_by_layer=whole_page,
     )
     connector = NS(
+        launch_config={},
         kv_caches=caches,
         group_layouts={0: layout},
         group_metas={
@@ -320,6 +321,22 @@ def test_atomic_export_is_readable_by_toolkit(hma, tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("label", ["FA", "WA", "UCMDirect", "HLA"])
+def test_disabled_export_skips_layout_and_io(hma, tmp_path, monkeypatch, label):
+    tensor = torch.ones((2, 8, 1, 1), dtype=torch.bfloat16)
+    connector, config = connector_for(hma, {"model.layers.0.attn": tensor})
+    connector.launch_config["enable_kv_cache_metadata"] = False
+    config["storage_backends"] = [str(tmp_path)]
+    unexpected = Mock()
+    monkeypatch.setattr(metadata, "build_fawa_metadata", unexpected)
+    monkeypatch.setattr(metadata, "build_layout_metadata", unexpected)
+    monkeypatch.setattr(metadata, "_write_backend_metadata", unexpected)
+
+    assert metadata.export_kv_cache_metadata(connector, label, config) == []
+    unexpected.assert_not_called()
+    assert not (tmp_path / ".ucm_kv_metadata").exists()
+
+
+@pytest.mark.parametrize("label", ["FA", "WA", "UCMDirect", "HLA"])
 def test_only_one_worker_per_pipeline_stage_exports(hma, tmp_path, monkeypatch, label):
     tensor = torch.ones((2, 8, 1, 1), dtype=torch.bfloat16)
     connector, config = connector_for(
@@ -333,6 +350,7 @@ def test_only_one_worker_per_pipeline_stage_exports(hma, tmp_path, monkeypatch, 
         base_ptrs=np.asarray([tensor.data_ptr()]),
         block_stride_lists=np.asarray([16]),
     )
+    connector.launch_config["enable_kv_cache_metadata"] = True
     parallel = connector._vllm_config.parallel_config
     parallel.tensor_parallel_size = 2
     parallel.prefill_context_parallel_size = 2
