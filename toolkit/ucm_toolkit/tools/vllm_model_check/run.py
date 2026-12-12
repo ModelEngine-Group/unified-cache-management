@@ -226,6 +226,7 @@ def parse_args(argv: list[str] | None = None):
     parser.add_argument("--block-size", type=int, help="native vLLM block size")
     parser.add_argument("--kv-mib", type=int, help="per-rank KV pool budget in MiB")
     parser.add_argument("--tp", type=int, default=1, help="tensor parallel size")
+    parser.add_argument("--enable-expert-parallel", action="store_true")
     parser.add_argument("--pp", type=int, default=1, help="pipeline parallel size")
     parser.add_argument(
         "--pcp", type=int, default=1, help="prefill context parallel size"
@@ -252,6 +253,8 @@ def parse_args(argv: list[str] | None = None):
     parser.add_argument("--quantization", help="model weight quantization")
     parser.add_argument("--kv-cache-dtype", default="auto")
     parser.add_argument("--indexer-kv-dtype", default="auto")
+    parser.add_argument("--use-prefill-query-quantization", action="store_true")
+    parser.add_argument("--language-model-only", action="store_true")
     parser.add_argument("--mamba-ssm-cache-dtype", default="auto")
     parser.add_argument("--mamba-cache-mode", choices=("align", "all", "none"))
     parser.add_argument("--use-replayssm", action="store_true")
