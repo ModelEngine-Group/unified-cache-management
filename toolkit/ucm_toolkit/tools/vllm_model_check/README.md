@@ -207,10 +207,16 @@ The default pipeline is `Cache` for PP1 and `Cache|Posix` for PP>1, where the Sc
 other stages through shared Posix storage. Set
 `UCM_MODEL_CHECK_STORE_PIPELINE='Cache|Posix'` or pass
 `--store-pipeline 'Cache|Posix'` to include Posix on PP1. The generated config
-sets `cache_buffer_capacity_gb=16` and uses a per-run temporary directory.
-Set `TMPDIR` to choose a filesystem with enough space. A custom
-`--ucm-config` must use the same supported pipelines. Enable event sync for hardware KV.
-Use isolated storage for a cold start.
+uses a per-run temporary directory and the Connector's default Cache budget
+(160 GiB per node in this checkout). Set `TMPDIR` to choose a filesystem with
+enough space. To change the budget, set `cache_buffer_capacity_gb` in a custom
+`--ucm-config` with the same supported pipelines. Each store must still fit
+its minimum shard count after the budget is split across stages. Enable event
+sync for hardware KV. Use isolated storage for a cold start.
+
+For CPU KV with a native Store, the runner allows 60 seconds for worker
+shutdown so large Cache mappings can be released. Set
+`VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS` to override this default.
 
 Check each rank's device and pipeline log and the final `verified_bytes`.
 

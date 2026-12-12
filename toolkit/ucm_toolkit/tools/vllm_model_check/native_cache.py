@@ -39,7 +39,6 @@ def build_kv_transfer_config(args, store_root: Path):
                             "store_pipeline": (
                                 args.store_pipeline if real_store else "Posix"
                             ),
-                            "cache_buffer_capacity_gb": 16,
                         },
                     }
                 ],
