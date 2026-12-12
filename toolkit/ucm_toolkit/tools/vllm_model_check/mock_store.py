@@ -52,7 +52,12 @@ class BufferRegistry:
                 return
         for provider in self._dynamic_providers:
             for base_ptr, size in provider():
-                if base_ptr > 0 and size > 0 and base_ptr <= ptr and end <= base_ptr + size:
+                if (
+                    base_ptr > 0
+                    and size > 0
+                    and base_ptr <= ptr
+                    and end <= base_ptr + size
+                ):
                     return
         raise AssertionError(
             f"Out-of-bounds KV pointer during {context}: "
@@ -74,7 +79,7 @@ def _append_audit(audit_path: Path, record: dict[str, Any]) -> None:
 
 
 class SharedFileByteStore:
-    """Lock-free cross-process byte repository shared by all torchrun ranks."""
+    """Lock-free cross-process byte repository shared by all EngineCore workers."""
 
     def __init__(
         self,
@@ -285,8 +290,7 @@ class MockStoreV1:
 
     def lookup(self, block_ids: list[bytes]) -> list[bool]:
         return [
-            self._backing.is_v1_committed(self._namespace_dir, key)
-            for key in block_ids
+            self._backing.is_v1_committed(self._namespace_dir, key) for key in block_ids
         ]
 
     def lookup_on_prefix(self, block_ids: list[bytes]) -> int:
@@ -313,7 +317,9 @@ class MockStoreV1:
                 if not arr.size:
                     return []
                 if not self._tensor_sizes:
-                    raise AssertionError("v1 Store received pointers without tensor sizes")
+                    raise AssertionError(
+                        "v1 Store received pointers without tensor sizes"
+                    )
                 arr = arr.reshape(-1, len(self._tensor_sizes))
             if arr.ndim != 2:
                 raise AssertionError(f"Invalid v1 pointer matrix shape: {arr.shape}")
@@ -564,9 +570,7 @@ class MockSchedulerClientV2:
     def prepare_put(self, request_id: str, keys: tuple[bytes, ...]):
         return self._make_token(keys)
 
-    def complete_put(
-        self, request_id: str, token: Any, success: bool = True
-    ) -> None:
+    def complete_put(self, request_id: str, token: Any, success: bool = True) -> None:
         if not success:
             return
         for key in getattr(token, "keys", ()):
@@ -726,16 +730,12 @@ def install_mock_store(
     connector_version: str,
     backing: SharedFileByteStore,
     buffers: BufferRegistry,
-    *,
-    use_host_device: bool,
 ):
     """Patch v1 or v2 Store creation and (on CPU) v1 accelerator device helpers."""
     from contextlib import ExitStack
 
     with ExitStack() as stack:
         if connector_version == "v1":
-            if not use_host_device:
-                raise ValueError("v1 mock Store requires CPU KV buffers")
             from ucm.store.factory_v1 import UcmConnectorFactoryV1
 
             def create_mock_v1(name, config, module_path=None):
@@ -748,21 +748,20 @@ def install_mock_store(
                     staticmethod(create_mock_v1),
                 )
             )
-            if use_host_device:
-                from .host_runtime import HostDeviceStub
-                from ucm.integration.vllm import (
-                    device as ucm_device,
-                    hla_connector,
-                    hma_connector,
-                    ucm_connector,
-                )
+            from .host_runtime import HostDeviceStub
+            from ucm.integration.vllm import (
+                device as ucm_device,
+                hla_connector,
+                hma_connector,
+                ucm_connector,
+            )
 
-                stub = HostDeviceStub()
-                for mod in (ucm_device, ucm_connector, hla_connector, hma_connector):
-                    if hasattr(mod, "create_device"):
-                        stack.enter_context(
-                            patch.object(mod, "create_device", lambda _s=stub: _s)
-                        )
+            stub = HostDeviceStub()
+            for mod in (ucm_device, ucm_connector, hla_connector, hma_connector):
+                if hasattr(mod, "create_device"):
+                    stack.enter_context(
+                        patch.object(mod, "create_device", lambda _s=stub: _s)
+                    )
         elif connector_version == "v2":
             from ucm.integration.vllm.v2 import connector_scheduler, connector_worker
 
@@ -787,3 +786,19 @@ def install_mock_store(
         else:
             raise ValueError(f"Unsupported connector version: {connector_version}")
         yield
+
+
+def open_mock_store(args, cleanup, rank, buffers):
+    """Install process-local adapters over the same per-run file namespace."""
+    if args.kv_device != "cpu":
+        raise ValueError("Mock Store can only dereference CPU memory")
+    scratch = Path(args.scratch)
+    backing = SharedFileByteStore(
+        scratch / "shared_store",
+        scratch / "audit",
+        rank,
+        dump_delay_polls=args.dump_delay_polls,
+        load_delay_polls=args.load_delay_polls,
+    )
+    cleanup.enter_context(install_mock_store(args.connector, backing, buffers))
+    return backing

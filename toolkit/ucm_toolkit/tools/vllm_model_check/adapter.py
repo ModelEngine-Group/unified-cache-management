@@ -14,7 +14,7 @@ from ...runner import run_command
 class VllmModelCheckTool(ToolAdapter):
     name = "vllm-model-check"
     aliases = ("vllm_model_check",)
-    description = "Check MRV2 parallel KV layout and UCM cache roundtrip without cards."
+    description = "Check MRV2 parallel KV layout and UCM cache roundtrips on CPU or NPU."
 
     def run(self, tool_args: list[str]) -> int:
         return run_command([sys.executable, "-m", f"{__package__}.run", *tool_args])

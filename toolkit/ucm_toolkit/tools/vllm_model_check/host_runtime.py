@@ -57,7 +57,11 @@ def declare(platform: str, identity: str) -> None:
         raise RuntimeError("Model-check attempted real accelerator initialization")
 
     world_size = int(os.environ.get("LOCAL_WORLD_SIZE", "1"))
-    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+
+    # WorkerProc assigns the local rank after the spawn bootstrap imports vLLM.
+    def local_rank():
+        return int(os.environ.get("LOCAL_RANK", "0"))
+
     if platform == "cuda":
         major, minor = map(int, identity.split("."))
         if not torch.version.cuda:
@@ -75,7 +79,7 @@ def declare(platform: str, identity: str) -> None:
         )
         torch.cuda.get_device_properties = lambda *args, **kwargs: properties
         torch.cuda.get_device_name = lambda *args, **kwargs: name
-        torch.cuda.current_device = lambda: local_rank
+        torch.cuda.current_device = local_rank
         torch.cuda.device_count = lambda: world_size
         torch.cuda.get_device_capability = lambda *args, **kwargs: (major, minor)
         torch.cuda.is_available = lambda: True
@@ -127,7 +131,7 @@ def declare(platform: str, identity: str) -> None:
 
         torch.npu._lazy_init = refuse_device_init
         torch.npu.get_device_name = lambda *args, **kwargs: arch
-        torch.npu.current_device = lambda: local_rank
+        torch.npu.current_device = local_rank
         torch.npu.device_count = lambda: world_size
 
         @wrapt.when_imported("vllm_ascend.utils")
@@ -137,9 +141,8 @@ def declare(platform: str, identity: str) -> None:
         @wrapt.when_imported("vllm_ascend.platform")
         def disable_pinning(module):
             module.NPUPlatform.device_count = classmethod(lambda cls: world_size)
-            module.NPUPlatform.is_pin_memory_available = classmethod(
-                lambda cls: False
-            )
+            module.NPUPlatform.is_pin_memory_available = classmethod(lambda cls: False)
+
     else:
         raise ValueError(f"Unsupported simulated platform: {platform}")
 

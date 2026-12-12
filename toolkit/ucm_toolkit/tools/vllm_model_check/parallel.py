@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: MIT
-"""Single-node Gloo launch, native TP/PP/PCP/DCP rank discovery and handshakes."""
+"""Gloo groups and platform-specific KV handshake keys for model-check workers."""
 
 from __future__ import annotations
 
-import os
-import subprocess
-import sys
+from contextlib import ExitStack
 from dataclasses import dataclass
+from datetime import timedelta
+from unittest.mock import patch
 
 
 @dataclass(frozen=True)
@@ -24,63 +24,61 @@ class RankCoords:
     dcp_size: int
 
 
-def launch(args, argv: list[str]) -> bool:
-    """Supervise all TP x PCP x PP worker ranks with single-node torchrun."""
-    world_size = args.tp * args.pcp * args.pp
-    if "RANK" in os.environ:
-        if (
-            int(os.environ["WORLD_SIZE"]) != world_size
-            or int(os.environ["LOCAL_WORLD_SIZE"]) != world_size
-            or int(os.environ["LOCAL_RANK"]) != int(os.environ["RANK"])
-        ):
-            raise ValueError(
-                f"Expected a single-node torchrun with TP*PCP*PP={world_size} processes"
-            )
-        return False
-    if world_size == 1:
-        return False
-    subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "torch.distributed.run",
-            "--standalone",
-            f"--nproc-per-node={world_size}",
-            "--module",
-            f"{__package__}.run",
-            *argv,
-        ],
-        check=True,
+def init_groups(engine, rank, local_rank, rendezvous, cleanup):
+    """Use host collectives even when local KV buffers live on an NPU."""
+    from vllm.distributed import (
+        init_distributed_environment,
+        initialize_model_parallel,
+        parallel_state,
     )
-    return True
 
+    parallel = engine.parallel_config
+    world = parallel.world_size
+    is_ascend = engine.device_config.device_type == "npu"
+    coordinator = parallel_state.GroupCoordinator
 
-def gather(value):
-    import torch.distributed as dist
+    def host_group(**kwargs):
+        kwargs.update(
+            use_device_communicator=False, use_message_queue_broadcaster=False
+        )
+        return coordinator(**kwargs)
 
-    world_size = dist.get_world_size()
-    if world_size == 1:
-        return [value]
-    values = [None] * world_size
-    dist.all_gather_object(values, value)
-    return values
+    with ExitStack() as group_options:
+        group_options.enter_context(
+            patch.object(parallel_state, "GroupCoordinator", host_group)
+        )
+        if is_ascend:
+            from vllm_ascend.patch.worker import patch_distributed
 
+            group_options.enter_context(
+                patch.object(
+                    patch_distributed, "create_hccl_pg_options", lambda name: None
+                )
+            )
+        init_distributed_environment(
+            world, rank, rendezvous, local_rank, "gloo", timeout=timedelta(minutes=5)
+        )
+        initialize_model_parallel(
+            tensor_model_parallel_size=parallel.tensor_parallel_size,
+            pipeline_model_parallel_size=parallel.pipeline_parallel_size,
+            prefill_context_model_parallel_size=parallel.prefill_context_parallel_size,
+            decode_context_model_parallel_size=parallel.decode_context_parallel_size,
+            backend="gloo",
+        )
+        if is_ascend:
+            from vllm_ascend.distributed.parallel_state import (
+                destroy_ascend_model_parallel,
+                init_ascend_model_parallel,
+            )
 
-def broadcast(value):
-    import torch.distributed as dist
-
-    if dist.get_world_size() == 1:
-        return value
-    items = [value]
-    dist.broadcast_object_list(items, src=0)
-    return items[0]
-
-
-def barrier() -> None:
-    import torch.distributed as dist
-
-    if dist.get_world_size() > 1:
-        dist.barrier()
+            engram_cfg = getattr(engine, "engram_config", None)
+            if (
+                hasattr(parallel_state, "get_engram_dp_group")
+                and parallel_state.get_engram_dp_group() is not None
+            ):
+                engram_cfg = None
+            init_ascend_model_parallel(parallel, engram_cfg)
+            cleanup.callback(destroy_ascend_model_parallel)
 
 
 def expected_rank_coords(
@@ -103,6 +101,7 @@ def inspect_local_coords(args) -> RankCoords:
         get_pcp_group,
         get_pp_group,
         get_tp_group,
+        get_world_group,
     )
 
     world_rank = dist.get_rank()
@@ -110,6 +109,11 @@ def inspect_local_coords(args) -> RankCoords:
     pcp_group = get_pcp_group()
     tp_group = get_tp_group()
     dcp_group = get_dcp_group()
+
+    for group in (get_world_group(), tp_group, pp_group, pcp_group, dcp_group):
+        backend = dist.get_backend(group.device_group)
+        if backend != "gloo":
+            raise AssertionError(f"Expected a Gloo group, got {backend}")
 
     actual_sizes = (
         tp_group.world_size,
@@ -151,62 +155,29 @@ def inspect_local_coords(args) -> RankCoords:
     )
 
 
-def collect_handshakes(worker, coords: RankCoords, args, engine) -> dict:
-    """Collect v1 handshakes with the platform Worker's rank-key format."""
-    if args.connector == "v1":
-        is_ascend = engine.device_config.device_type == "npu"
-        reports = gather((coords, worker.get_handshake_metadata()))
-        handshakes = {}
-        for reporting_rank, (rank, metadata) in enumerate(reports):
-            if metadata is None:
-                # A startup-rejection case needs to report an accepted
-                # configuration even when the connector publishes no handshake.
-                if not args.expect_reject and (
-                    args.multi_connector != "none" or coords.pp_size > 1
-                ):
-                    raise AssertionError(
-                        f"Missing handshake from rank {reporting_rank}"
-                    )
-                continue
-            if getattr(metadata, "world_rank", reporting_rank) != reporting_rank:
-                raise AssertionError(
-                    f"Worker rank {reporting_rank} reported another rank's handshake"
-                )
-            child_handshakes = getattr(metadata, "metadata", None)
-            if isinstance(child_handshakes, tuple):
-                for child_meta in child_handshakes:
-                    if (
-                        child_meta is not None
-                        and getattr(child_meta, "world_rank", reporting_rank)
-                        != reporting_rank
-                    ):
-                        raise AssertionError(
-                            f"Worker rank {reporting_rank} reported another rank's "
-                            "child handshake"
-                        )
-            # Match NPUWorker and GPU Worker serialization without importing
-            # accelerator drivers in a CPU-only run (notably acl.rt).
-            if is_ascend and rank.pcp_size > 1:
-                key = (rank.pp_rank, rank.pcp_rank, rank.tp_rank)
-            else:
-                tp_rank = rank.tp_rank
-                if not is_ascend and rank.pcp_size > 1 and rank.dcp_size > 1:
-                    tp_rank += rank.pcp_rank * rank.tp_size
-                key = (rank.pp_rank, tp_rank)
-            if key in handshakes and handshakes[key] != metadata:
-                raise AssertionError(f"Different worker handshakes share key {key}")
-            handshakes[key] = metadata
-        return handshakes
+def worker_handshake(worker, coords, args):
+    """EngineCore merges these dicts across PP stages and PCP ranks."""
+    metadata = worker.get_handshake_metadata()
+    if metadata is None:
+        if (
+            not args.expect_reject
+            and args.connector == "v1"
+            and (args.multi_connector != "none" or args.pp > 1)
+        ):
+            raise AssertionError(f"Missing handshake from rank {coords.world_rank}")
+        return None
+    children = getattr(metadata, "metadata", ())
+    for item in (metadata, *(children if isinstance(children, tuple) else ())):
+        if getattr(item, "world_rank", coords.world_rank) != coords.world_rank:
+            raise AssertionError(f"Wrong handshake rank for worker {coords.world_rank}")
 
-    local_handshake = worker.get_handshake_metadata()
-    reports = gather((coords, local_handshake))
-    handshakes = {}
-    for report_coords, metadata in reports:
-        if metadata is None:
-            continue
-        if args.pcp > 1:
-            key = (report_coords.pp_rank, report_coords.pcp_rank, report_coords.tp_rank)
-        else:
-            key = (report_coords.pp_rank, report_coords.tp_rank)
-        handshakes[key] = metadata
-    return handshakes
+    if coords.pcp_size > 1 and (
+        args.platform.startswith("ascend") or args.connector == "v2"
+    ):
+        key = (coords.pp_rank, coords.pcp_rank, coords.tp_rank)
+    else:
+        tp_rank = coords.tp_rank
+        if coords.pcp_size > 1 and coords.dcp_size > 1:
+            tp_rank += coords.pcp_rank * coords.tp_size
+        key = (coords.pp_rank, tp_rank)
+    return {key: metadata}
