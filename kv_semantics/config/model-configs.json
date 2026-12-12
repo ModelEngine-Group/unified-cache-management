@@ -1,0 +1,92 @@
+{
+  "glm-5.2": {
+    "arch": "dsa",
+    "num_hidden_layers": 78,
+    "num_nextn_predict_layers": 1,
+    "kv_lora_rank": 512,
+    "qk_rope_head_dim": 64,
+    "index_head_dim": 128,
+    "engines": {
+      "vllm_ascend": {
+        "supports_layerwise": true,
+        "indexer_layer_indices": [
+          0, 1, 2, 6, 10, 14, 18, 22, 26, 30, 34, 38, 42, 46, 50, 54, 58, 62, 66, 70, 74
+        ]
+      },
+      "sglang": {
+        "supports_layerwise": false,
+        "supports_direct_linker": true
+      }
+    }
+  },
+  "glm-5.3": {
+    "arch": "dsa",
+    "num_hidden_layers": 78,
+    "num_nextn_predict_layers": 1,
+    "kv_lora_rank": 512,
+    "qk_rope_head_dim": 64,
+    "index_head_dim": 128,
+    "engines": {
+      "vllm_ascend": {
+        "supports_layerwise": true,
+        "indexer_layer_indices": [
+          0, 1, 2, 6, 10, 14, 18, 22, 26, 30, 34, 38, 42, 46, 50, 54, 58, 62, 66, 70, 74
+        ]
+      },
+      "sglang": {
+        "supports_layerwise": false,
+        "supports_direct_linker": true
+      }
+    }
+  },
+  "glm-5.3-flash": {
+    "arch": "hybrid_kda_dsa",
+    "num_hidden_layers": 45,
+    "num_nextn_predict_layers": 1,
+    "kv_lora_rank": 512,
+    "qk_rope_head_dim": 0,
+    "index_head_dim": 128,
+    "index_kpool": 4,
+    "linear_num_heads": 64,
+    "linear_head_dim": 128,
+    "linear_conv_kernel_dim": 4,
+    "full_attn_layer_ids": [3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43],
+    "linear_layer_ids": [
+      0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 16, 17, 18,
+      20, 21, 22, 24, 25, 26, 28, 29, 30, 32, 33, 34, 36, 37, 38,
+      40, 41, 42, 44
+    ],
+    "engines": {
+      "vllm_ascend": {
+        "supports_layerwise": false
+      },
+      "sglang": {
+        "supports_layerwise": false,
+        "supports_direct_linker": false
+      }
+    }
+  },
+  "deepseek-v4.1-flash": {
+    "arch": "dsv4",
+    "num_hidden_layers": 40,
+    "num_nextn_predict_layers": 3,
+    "head_dim": 512,
+    "index_head_dim": 128,
+    "compress_ratios": [
+      0, 0,
+      2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+      1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1
+    ],
+    "kv_source_layer_ids": [2, 8, 14, 20],
+    "candidate_source_layer_id": 20,
+    "engines": {
+      "vllm_ascend": {
+        "supports_layerwise": false
+      },
+      "sglang": {
+        "supports_layerwise": false,
+        "supports_direct_linker": true
+      }
+    }
+  }
+}
