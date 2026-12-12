@@ -79,7 +79,7 @@ def selected_platform() -> str:
 
 @dataclass(frozen=True)
 class ModelCheckCase:
-    """KV-relevant arguments of one deployment command, for one DP replica."""
+    """One deployment command scaled to at most eight ranks per DP replica."""
 
     model_id: str
     tp: int
@@ -104,7 +104,7 @@ ASCEND_CASES = {
     "a2": (
         ModelCheckCase(
             "glm-5.3",
-            tp=8, pp=4, ep=True,
+            tp=2, pp=4, ep=True,
             prefill=True,
             pp_partition="20,20,20,18",
             flags=(
@@ -195,7 +195,7 @@ ASCEND_CASES = {
     "a3": (
         ModelCheckCase(
             "glm-5.3",
-            tp=1, pp=2, pcp=16, ep=True,
+            tp=1, pp=2, pcp=4, ep=True,
             prefill=True, layerwise=True,
             pp_partition="41,37", kv_layout="HND",
             flags=(
@@ -211,7 +211,7 @@ ASCEND_CASES = {
         ),
         ModelCheckCase(
             "glm-5.3",
-            tp=16, pp=2, pcp=1, dcp=16, ep=True,
+            tp=4, pp=2, pcp=1, dcp=4, ep=True,
             prefill=True,
             pp_partition="41,37", kv_layout="HND",
             variant="1m",
@@ -229,7 +229,7 @@ ASCEND_CASES = {
         ),
         ModelCheckCase(
             "glm-5.3-flash",
-            tp=1, pcp=16, ep=True,
+            tp=1, pcp=8, ep=True,
             prefill=True,
             flags=(
                 "--quantization", "ascend",
@@ -244,7 +244,7 @@ ASCEND_CASES = {
         ),
         ModelCheckCase(
             "minimax-m3",
-            tp=4, pp=4, ep=True,
+            tp=2, pp=4, ep=True,
             prefill=True,
             pp_partition="16,15,15,14",
             flags=("--quantization", "ascend"),
@@ -256,7 +256,7 @@ ASCEND_CASES = {
         ),
         ModelCheckCase(
             "minimax-m3.1-flash",
-            tp=4, pp=4, ep=True,
+            tp=2, pp=4, ep=True,
             prefill=True,
             pp_partition="15,15,15,15",
             flags=(
@@ -298,13 +298,13 @@ ASCEND_CASES = {
         ),
         ModelCheckCase(
             "kimi-k3",
-            tp=16, pp=4, ep=True,
+            tp=2, pp=4, ep=True,
             prefill=True,
             pp_partition="25,25,24,19",
             speculative_config={
                 "method": "dspark",
                 "num_speculative_tokens": 7,
-                "draft_tensor_parallel_size": 16,
+                "draft_tensor_parallel_size": 2,
                 "draft_sample_method": "greedy",
                 "enforce_eager": True,
                 "model": "kimi-k3-dspark-mla",
@@ -336,7 +336,7 @@ ASCEND_CASES = {
     "950dt": (
         ModelCheckCase(
             "glm-5.3-950dt",
-            tp=1, pp=2, pcp=8, ep=True,
+            tp=1, pp=2, pcp=4, ep=True,
             prefill=True, layerwise=True,
             pp_partition="42,36", kv_layout="HND",
             flags=(
@@ -352,7 +352,7 @@ ASCEND_CASES = {
         ),
         ModelCheckCase(
             "glm-5.3-950dt",
-            tp=1, pp=2, pcp=8, ep=True,
+            tp=1, pp=2, pcp=4, ep=True,
             prefill=True,
             pp_partition="42,36", kv_layout="HND",
             variant="1m",
@@ -441,13 +441,13 @@ ASCEND_CASES = {
         ),
         ModelCheckCase(
             "kimi-k3-950dt",
-            tp=8, pp=4, ep=True,
+            tp=2, pp=4, ep=True,
             prefill=True,
             pp_partition="24,24,24,21",
             speculative_config={
                 "method": "dspark",
                 "num_speculative_tokens": 7,
-                "draft_tensor_parallel_size": 8,
+                "draft_tensor_parallel_size": 2,
                 "draft_sample_method": "greedy",
                 "enforce_eager": True,
                 "model": "kimi-k3-dspark-950dt",
@@ -582,7 +582,7 @@ CUDA_CASES = {
         ),
         ModelCheckCase(
             "kimi-k3",
-            tp=8, pp=2,
+            tp=4, pp=2,
             flags=("--kv-cache-dtype", "fp8"),
         ),
     ),
