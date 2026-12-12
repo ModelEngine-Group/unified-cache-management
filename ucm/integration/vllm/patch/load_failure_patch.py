@@ -27,7 +27,7 @@ def patch_core_sched_scheduler(mod):
     scans every group without interpreting state blocks as token positions.
 
     Single-group and recompute handling delegate to vLLM unchanged. Multi-group
-    recompute is still rejected by UCMConnector's constructor. Cancellation
+    recompute is supported only by FAWA's request-level failure protocol. Cancellation
     before failure processing is outside this patch: eviction requires the
     request to still own its block tables.
     """

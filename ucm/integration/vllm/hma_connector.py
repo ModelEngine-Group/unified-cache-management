@@ -963,6 +963,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         self.file_size = {}
         self._pending_fawa_loads: dict[str, FAWAPendingLoad] = {}
         self._failed_fawa_loads: set[str] = set()
+        self._load_failed_req_ids: set[str] = set()
 
         # The maximum token block size across all groups, used for aligning the number of computed tokens in the scheduler.
         self.max_token_block_size = 0
@@ -2033,6 +2034,8 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             if resumed_req_ids is None:
                 resumed_req_ids = self._resumed_req_ids = set()
             resumed_req_ids.add(request.request_id)
+        if request.request_id in getattr(self, "_load_failed_req_ids", ()):
+            return 0, False
         wa_hbm_hit_block_num = num_computed_tokens // self.hash_block_size
         wa_computed_tokens = wa_hbm_hit_block_num * self.hash_block_size
 
@@ -2129,6 +2132,23 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             f"dump blocks: {len(canonical_hashes) - total_hit_block_num}, "
         )
         return external_hit_tokens, external_hit_tokens > 0
+
+    def update_connector_output(self, connector_output):
+        failed = set(getattr(connector_output, "failed_recving", ()) or ())
+        meta = getattr(connector_output, "kv_connector_worker_meta", None)
+        failed.update(getattr(meta, "load_failed_reqs", ()) or ())
+        if not hasattr(self, "_load_failed_req_ids"):
+            self._load_failed_req_ids = set()
+        self._load_failed_req_ids.update(failed)
+        for request_id in failed:
+            self.requests_meta.pop(request_id, None)
+            self._pending_async_load_dispatches.pop(request_id, None)
+            self._async_load_req_ids.discard(request_id)
+        super().update_connector_output(connector_output)
+
+    def request_finished(self, request, block_ids):
+        getattr(self, "_load_failed_req_ids", set()).discard(request.request_id)
+        return super().request_finished(request, block_ids)
 
     def update_state_after_alloc(
         self,
@@ -2400,6 +2420,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                 )
 
         for request_id in scheduler_output.finished_req_ids:
+            getattr(self, "_load_failed_req_ids", set()).discard(request_id)
             self.requests_meta.pop(request_id, None)
             self._pending_async_load_dispatches.pop(request_id, None)
             self._async_load_req_ids.discard(request_id)
