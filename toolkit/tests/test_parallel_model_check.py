@@ -117,14 +117,10 @@ class AscendPrefillCase:
     spec_options: dict[str, bool | int | str] = field(default_factory=dict)
     flags: tuple[str, ...] = ()
     layerwise: bool = False
-    expected_reject: str | None = None
 
 
 @dataclass(frozen=True)
-class SpeculativeCase:
-    case_id: str
-    model_id: str
-    tp: int
+class SpeculativeRecipe:
     ascend_spec: dict[str, bool | int | str]
     cuda_spec: dict[str, bool | int | str]
     ascend_draft_model: str | None = None
@@ -154,7 +150,14 @@ ASCEND_PREFILL_CASES = {
         AscendPrefillCase(
             "minimax-m3", 4, "eagle3", 3, pp=4, pp_partition="16,15,15,14",
             flags=("--quantization", "ascend"), draft_model="minimax-m3-eagle3-gqa",
-            expected_reject="Pipeline parallelism is not supported",
+        ),
+        AscendPrefillCase(
+            "minimax-m3.1-flash", 4, "dspark", 7, pp=4,
+            pp_partition="15,15,15,15",
+            flags=("--quantization", "ascend", "--dtype", "bfloat16",
+                   "--kv-cache-dtype", "bfloat16", "--block-size", "128",
+                   "--disable-hybrid-kv-cache-manager"),
+            spec_options={"enforce_eager": True, "kv_cache_dtype": "bfloat16"},
         ),
         AscendPrefillCase(
             "deepseek-v4-flash", 1, "dspark", 5, pcp=8,
@@ -202,6 +205,12 @@ ASCEND_PREFILL_CASES = {
             spec_options={"kv_cache_dtype": "bfloat16"},
         ),
         AscendPrefillCase(
+            "minimax-m3.1-flash-950dt", 4, "dspark", 7, pp=2,
+            flags=("--quantization", "ascend", "--dtype", "bfloat16",
+                   "--kv-cache-dtype", "fp8", "--disable-hybrid-kv-cache-manager"),
+            spec_options={"enforce_eager": True, "kv_cache_dtype": "bfloat16"},
+        ),
+        AscendPrefillCase(
             "deepseek-v4-flash-950dt", 1, "dspark", 5, pcp=4,
             flags=("--block-size", "32", "--kv-cache-dtype", "fp8", "--indexer-kv-dtype", "fp8"),
             spec_options={"enforce_eager": True}, layerwise=True,
@@ -230,17 +239,14 @@ ASCEND_PREFILL_CASES = {
 }
 
 
-# Lightweight smoke speculative matrix (supports both Connector v1 and v2).
+# Smoke cases share a topology and IO policy across both decoding modes.
 # Ascend configs follow vllm-ascend/docs/source/tutorials/models/ (v0.34.0);
 # CUDA configs follow vllm/recipes/models/ (recipes.vllm.ai). Each platform keeps
 # its own speculative_config and KV-layout flags so neither leaks into the other.
 # Cases that require an external draft checkpoint skip cleanly if absent from
 # manifest.json.
-SPECULATIVE_CASES: tuple[SpeculativeCase, ...] = (
-    SpeculativeCase(
-        "glm53-tp2-mtp",
-        "glm-5.3",
-        2,
+SPECULATIVE_RECIPES = {
+    "glm-5.3": SpeculativeRecipe(
         ascend_spec={
             "method": "deepseek_mtp",
             "num_speculative_tokens": 3,
@@ -250,13 +256,9 @@ SPECULATIVE_CASES: tuple[SpeculativeCase, ...] = (
             "method": "mtp",
             "num_speculative_tokens": 5,
         },
-        ascend_extra_args=("--block-size", "128"),
-        cuda_extra_args=("--block-size", "128", "--kv-cache-dtype", "fp8_e4m3"),
+        cuda_extra_args=("--kv-cache-dtype", "fp8_e4m3"),
     ),
-    SpeculativeCase(
-        "glm53-flash-tp4-mtp",
-        "glm-5.3-flash",
-        4,
+    "glm-5.3-flash": SpeculativeRecipe(
         ascend_spec={
             "method": "deepseek_mtp",
             "num_speculative_tokens": 3,
@@ -267,19 +269,14 @@ SPECULATIVE_CASES: tuple[SpeculativeCase, ...] = (
             "num_speculative_tokens": 5,
         },
         ascend_extra_args=(
-            "--block-size",
-            "128",
             "--mamba-cache-mode",
             "align",
             "--mamba-ssm-cache-dtype",
             "bfloat16",
         ),
-        cuda_extra_args=("--block-size", "128", "--kv-cache-dtype", "fp8"),
+        cuda_extra_args=("--kv-cache-dtype", "fp8"),
     ),
-    SpeculativeCase(
-        "dsv4-flash-tp2-dspark",
-        "deepseek-v4-flash",
-        2,
+    "deepseek-v4-flash": SpeculativeRecipe(
         ascend_spec={
             "method": "dspark",
             "num_speculative_tokens": 5,
@@ -292,10 +289,7 @@ SPECULATIVE_CASES: tuple[SpeculativeCase, ...] = (
         },
         cuda_extra_args=("--block-size", "256"),
     ),
-    SpeculativeCase(
-        "dsv41-flash-tp2-dspark",
-        "deepseek-v4.1-flash",
-        2,
+    "deepseek-v4.1-flash": SpeculativeRecipe(
         ascend_spec={
             "method": "dspark",
             "num_speculative_tokens": 5,
@@ -308,13 +302,8 @@ SPECULATIVE_CASES: tuple[SpeculativeCase, ...] = (
             "rejection_sample_method": "block",
             "enable_adaptive_verification": True,
         },
-        ascend_extra_args=("--block-size", "128"),
-        cuda_extra_args=("--block-size", "128"),
     ),
-    SpeculativeCase(
-        "qwen27b-tp2-mtp",
-        "qwen3.8-27b",
-        2,
+    "qwen3.8-27b": SpeculativeRecipe(
         ascend_spec={
             "method": "qwen3_5_mtp",
             "num_speculative_tokens": 3,
@@ -323,13 +312,8 @@ SPECULATIVE_CASES: tuple[SpeculativeCase, ...] = (
             "method": "mtp",
             "num_speculative_tokens": 3,
         },
-        ascend_extra_args=("--block-size", "128"),
-        cuda_extra_args=("--block-size", "128"),
     ),
-    SpeculativeCase(
-        "qwen-fn-tp2-mtp",
-        "qwen3.8-flash-next",
-        2,
+    "qwen3.8-flash-next": SpeculativeRecipe(
         ascend_spec={
             "method": "qwen3_5_mtp",
             "num_speculative_tokens": 3,
@@ -345,12 +329,8 @@ SPECULATIVE_CASES: tuple[SpeculativeCase, ...] = (
             "--mamba-ssm-cache-dtype",
             "bfloat16",
         ),
-        cuda_extra_args=("--block-size", "128"),
     ),
-    SpeculativeCase(
-        "minimax-m3-tp2-eagle3",
-        "minimax-m3",
-        2,
+    "minimax-m3": SpeculativeRecipe(
         ascend_spec={
             "method": "eagle3",
             "num_speculative_tokens": 3,
@@ -362,13 +342,8 @@ SPECULATIVE_CASES: tuple[SpeculativeCase, ...] = (
         },
         ascend_draft_model="minimax-m3-eagle3-gqa",
         cuda_draft_model="minimax-m3-eagle3-gqa",
-        ascend_extra_args=("--block-size", "128"),
-        cuda_extra_args=("--block-size", "128"),
     ),
-    SpeculativeCase(
-        "minimax-m31-flash-tp2-dspark",
-        "minimax-m3.1-flash",
-        2,
+    "minimax-m3.1-flash": SpeculativeRecipe(
         ascend_spec={
             "method": "dspark",
             "num_speculative_tokens": 7,
@@ -382,36 +357,27 @@ SPECULATIVE_CASES: tuple[SpeculativeCase, ...] = (
             "draft_sample_method": "probabilistic",
             "rejection_sample_method": "block",
         },
-        ascend_extra_args=("--block-size", "128", "--disable-hybrid-kv-cache-manager"),
-        cuda_extra_args=("--block-size", "128", "--disable-hybrid-kv-cache-manager"),
     ),
-    SpeculativeCase(
-        "kimi-k3-tp4-dspark",
-        "kimi-k3",
-        4,
+    "kimi-k3": SpeculativeRecipe(
         ascend_spec={
             "method": "dspark",
             "num_speculative_tokens": 7,
-            "draft_tensor_parallel_size": 4,
             "draft_sample_method": "greedy",
             "enforce_eager": True,
         },
         cuda_spec={
             "method": "dspark",
             "num_speculative_tokens": 8,
-            "draft_tensor_parallel_size": 4,
             "draft_sample_method": "probabilistic",
             "rejection_sample_method": "block",
         },
         ascend_draft_model="kimi-k3-dspark-mla",
         cuda_draft_model="kimi-k3-dspark",
-        ascend_extra_args=("--block-size", "128"),
-        cuda_extra_args=("--block-size", "128"),
     ),
-)
+}
 
 
-# Parallel topologies for Connector v1 verification across UCMDirect/CP, FAWA
+# Parallel topologies for verification across UCMDirect/CP, FAWA
 # (hma_connector), and HLA (hla_connector).
 # (case_id, model_id, tp, pp, pcp, dcp, extra_args)
 # Every case runs with --auto-align-chunks 4 so prompt length and per-step batch
@@ -472,6 +438,12 @@ PARALLEL_CASES = [
     ("minimax-m3-tp2", "minimax-m3", 2, 1, 1, 1, ["--block-size", "128"]),
     ("minimax-m3-pp2-tp2", "minimax-m3", 2, 2, 1, 1, ["--block-size", "128"]),
     ("minimax-m3-tp8", "minimax-m3", 8, 1, 1, 1, ["--block-size", "128"]),
+    (
+        "minimax-m31-flash-tp2",
+        "minimax-m3.1-flash",
+        2, 1, 1, 1,
+        ["--block-size", "128", "--disable-hybrid-kv-cache-manager"],
+    ),
     # ---- hma_connector / FAWA (DeepSeek-V4-Flash, DeepSeek-V4.1-Flash) -----
     ("dsv4-flash-tp2", "deepseek-v4-flash", 2, 1, 1, 1, []),
     ("dsv4-flash-tp2-pcp2", "deepseek-v4-flash", 2, 1, 2, 1, []),
@@ -487,6 +459,9 @@ PARALLEL_CASES = [
     ),
     # ---- hla_connector / Hybrid MLA+KDA/Mamba (use production TP to avoid
     #      oversized per-rank state padding) ---------------------------------
+    ("glm53-flash-tp4", "glm-5.3-flash", 4, 1, 1, 1, ["--block-size", "128"]),
+    ("kimi-k3-tp4", "kimi-k3", 4, 1, 1, 1, ["--block-size", "128"]),
+    ("qwen-fn-tp2", "qwen3.8-flash-next", 2, 1, 1, 1, []),
     ("glm53-flash-tp8", "glm-5.3-flash", 8, 1, 1, 1, ["--block-size", "128"]),
     ("glm53-flash-tp8-pcp2", "glm-5.3-flash", 8, 1, 2, 1, ["--block-size", "128"]),
     ("kimi-k3-tp8", "kimi-k3", 8, 1, 1, 1, ["--block-size", "128"]),
@@ -535,6 +510,12 @@ PARALLEL_CASES = [
         ],
     ),
     # PP>1 whole-block async is supported by the direct-PP path.
+    (
+        "minimax-m3-pp2-tp2-async",
+        "minimax-m3",
+        2, 2, 1, 1,
+        ["--block-size", "128", "--no-use-layerwise"],
+    ),
     (
         "glm53-pp2-tp2-async",
         "glm-5.3",
@@ -701,6 +682,7 @@ V1_LOAD_DELAY_CASES = {
     "qwen-fn-tp4-async": 4,
     "glm53-pcp2-tp2-async": 4,
     "glm53-dcp2-tp2-async": 4,
+    "minimax-m3-pp2-tp2-async": 4,
     "minimax-m3-tp2-async": 4,
     "minimax-m3-tp8-async": 4,
     "glm53-flash-tp8-pcp2-async": 4,
@@ -736,9 +718,6 @@ V1_REJECT_CASES = [
         [],
         "PP=DCP=1|Pipeline parallelism",
     ),
-    ("minimax-m3-pp2-tp2-async-reject", "minimax-m3", 2, 2, 1, 1,
-     ["--block-size", "128", "--no-use-layerwise"],
-     "Pipeline parallelism is not supported"),
 ]
 
 
@@ -787,6 +766,7 @@ def test_custom_parallel_model_check():
 
 @pytest.mark.stage(2)
 @pytest.mark.feature("connector")
+@pytest.mark.speculative
 @pytest.mark.parametrize(
     ("profile", "case"),
     [
@@ -837,20 +817,28 @@ def test_ascend_prefill_model_check(profile, case):
         "--use-layerwise" if case.layerwise else "--no-use-layerwise",
         *case.flags,
     ]
-    if case.expected_reject is not None:
-        cmd.extend(["--expect-reject", case.expected_reject])
     subprocess.run(cmd, check=True, env=env)
+
+
+def _parallel_cases():
+    for case in PARALLEL_CASES:
+        case_id, model_id = case[:2]
+        yield pytest.param(*case, None, id=case_id)
+        recipe = SPECULATIVE_RECIPES[model_id]
+        method = recipe.cuda_spec["method"]
+        yield pytest.param(
+            *case, recipe, id=f"{case_id}-{method}", marks=pytest.mark.speculative
+        )
 
 
 @pytest.mark.stage(2)
 @pytest.mark.feature("connector")
 @pytest.mark.parametrize(
-    ("case_id", "model_id", "tp", "pp", "pcp", "dcp", "extra_args"),
-    PARALLEL_CASES,
-    ids=[case[0] for case in PARALLEL_CASES],
+    ("case_id", "model_id", "tp", "pp", "pcp", "dcp", "extra_args", "recipe"),
+    list(_parallel_cases()),
 )
 def test_parallel_roundtrip_matrix(
-    case_id, model_id, tp, pp, pcp, dcp, extra_args
+    case_id, model_id, tp, pp, pcp, dcp, extra_args, recipe
 ):
     platform = selected_smoke_platform(dcp=dcp)
     connector = selected_connector()
@@ -881,6 +869,22 @@ def test_parallel_roundtrip_matrix(
         os.environ.get("UCM_MODEL_CHECK_AUTO_ALIGN_CHUNKS", "4"),
         *extra_args,
     ]
+    if platform == "cuda" and model_id == "qwen3.8-flash-next" and "--block-size" not in cmd:
+        cmd.extend(["--block-size", "128"])
+    if recipe is not None:
+        if platform == "ascend":
+            speculative = dict(recipe.ascend_spec)
+            draft_model = recipe.ascend_draft_model
+            cmd.extend(recipe.ascend_extra_args)
+        else:
+            speculative = dict(recipe.cuda_spec)
+            draft_model = recipe.cuda_draft_model
+            cmd.extend(recipe.cuda_extra_args)
+        if draft_model is not None:
+            speculative["model"] = str(resolve_local_model(platform, draft_model))
+        if model_id == "kimi-k3":
+            speculative["draft_tensor_parallel_size"] = tp
+        cmd.extend(["--speculative-config", json.dumps(speculative)])
     if (
         platform == "ascend"
         and connector == "v1"
@@ -896,60 +900,6 @@ def test_parallel_roundtrip_matrix(
         )
     if connector == "v1" and case_id in V1_LOAD_DELAY_CASES:
         cmd.extend(["--load-delay-polls", str(V1_LOAD_DELAY_CASES[case_id])])
-    subprocess.run(cmd, check=True, env=offline_env())
-
-
-@pytest.mark.stage(2)
-@pytest.mark.feature("connector")
-@pytest.mark.parametrize(
-    "case",
-    SPECULATIVE_CASES,
-    ids=[case.case_id for case in SPECULATIVE_CASES],
-)
-def test_speculative_roundtrip_matrix(case: SpeculativeCase):
-    platform = selected_smoke_platform(dcp=1)
-    connector = selected_connector()
-    model_dir = resolve_local_model(platform, case.model_id)
-    speculative: dict[str, object] = dict(
-        case.ascend_spec if platform == "ascend" else case.cuda_spec
-    )
-    draft_model = (
-        case.ascend_draft_model if platform == "ascend" else case.cuda_draft_model
-    )
-    if draft_model is not None:
-        speculative["model"] = str(resolve_local_model(platform, draft_model))
-    extra_args = (
-        case.ascend_extra_args if platform == "ascend" else case.cuda_extra_args
-    )
-
-    cmd = [
-        sys.executable,
-        "-m",
-        RUNNER,
-        "--connector",
-        connector,
-        *platform_flags(platform),
-        *_model_defaults(platform, case.model_id, model_dir),
-        "--model",
-        str(model_dir),
-        "--tp",
-        str(case.tp),
-        "--pp",
-        "1",
-        "--pcp",
-        "1",
-        "--dcp",
-        "1",
-        "--tokens",
-        os.environ.get("UCM_MODEL_CHECK_TOKENS", "4096"),
-        "--max-num-batched-tokens",
-        os.environ.get("UCM_MODEL_CHECK_BATCH_TOKENS", "2048"),
-        "--auto-align-chunks",
-        os.environ.get("UCM_MODEL_CHECK_AUTO_ALIGN_CHUNKS", "4"),
-        "--speculative-config",
-        json.dumps(speculative),
-        *extra_args,
-    ]
     subprocess.run(cmd, check=True, env=offline_env())
 
 
