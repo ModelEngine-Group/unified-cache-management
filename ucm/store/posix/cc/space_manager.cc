@@ -44,7 +44,8 @@ Status SpaceManager::Setup(const Config& config)
         if (s.Failure()) [[unlikely]] { return s; }
     }
     if (hotnessTrackerEnable_) {
-        s = hotnessTracker_.Setup(&layout_, &backendMgr_);
+        s = hotnessTracker_.Setup(&layout_, &backendMgr_,
+                                  static_cast<size_t>(config.posixHotnessConcurrency));
         if (s.Failure()) [[unlikely]] { return s; }
     }
     if (gcEnable_) {

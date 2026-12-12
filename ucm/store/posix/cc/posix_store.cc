@@ -176,6 +176,7 @@ private:
         inConfig.GetNumber("timeout_ms", config.timeoutMs);
         inConfig.GetNumber("data_dir_shard_bytes", config.dataDirShardBytes);
         inConfig.Get("posix_hotness_enable", config.posixHotnessEnable);
+        inConfig.GetNumber("posix_hotness_concurrency", config.posixHotnessConcurrency);
         inConfig.Get("posix_gc_enable", config.posixGcEnable);
         inConfig.Get("posix_gc_recycle_percent", config.posixGcRecyclePercent);
         inConfig.Get("posix_gc_precise_mode", config.posixGcPreciseMode);
@@ -215,6 +216,12 @@ private:
         }
         if (config.lookupConcurrency == 0) {
             return Status::InvalidParam("invalid lookup concurrency({})", config.lookupConcurrency);
+        }
+        // Read as signed, so a negative value is rejected here instead of wrapping to a huge
+        // thread count.
+        if (config.posixHotnessConcurrency <= 0) {
+            return Status::InvalidParam("invalid hotness concurrency({})",
+                                        config.posixHotnessConcurrency);
         }
         if (config.dataDirShardBytes > 5) {
             return Status::InvalidParam("invalid shard bytes({})", config.dataDirShardBytes);
@@ -326,6 +333,7 @@ private:
         UC_INFO("Set {}::DataDirShardBytes to {}.", ns, config.dataDirShardBytes);
         UC_INFO("Set {}::HotnessTrackerEnable to {}.", ns,
                 config.deviceId == -1 || config.posixHotnessEnable);
+        UC_INFO("Set {}::HotnessConcurrency to {}.", ns, config.posixHotnessConcurrency);
         if (config.posixGcEnable) {
             UC_INFO("Set {}::PosixGcHeartbeatIntervalSec to {}.", ns,
                     config.posixGcHeartbeatIntervalSec);
