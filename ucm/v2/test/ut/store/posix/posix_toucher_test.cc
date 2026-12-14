@@ -34,7 +34,6 @@
 #include <thread>
 #include <unistd.h>
 #include <vector>
-#include "posix_router.h"
 #include "status/status.h"
 #include "testing_posix.h"
 #include "type/block.h"
@@ -87,8 +86,9 @@ protected:
     void SetUp() override
     {
         RequireDirectRoot();
-        ASSERT_EQ(router_.Setup(RouterConfigOf({root_.Path()})), Status::Ok());
-        toucher_ = std::make_unique<PosixToucher>(router_.MakeOps());
+        fs_ = MakeFs({root_.Path()});
+        ASSERT_EQ(fs_->Bootstrap(), Status::Ok());
+        toucher_ = std::make_unique<PosixToucher>(*fs_);
         ASSERT_EQ(toucher_->Setup(4, 0), Status::Ok());
     }
 
@@ -106,7 +106,7 @@ protected:
     }
 
     TempRoot root_;
-    PosixRouter router_;
+    std::unique_ptr<PosixFs> fs_;
     std::unique_ptr<PosixToucher> toucher_;
 };
 
@@ -175,7 +175,7 @@ TEST_F(PosixToucherTest, TimeoutDropsTheBatchAndKeepsDraining)
     // The first batch never settles: the drain thread drops it and waits
     // for the next one.
     OpsGate gate;
-    PosixToucher toucher(gate.Ops());
+    PosixToucher toucher(gate);
     ASSERT_EQ(toucher.Setup(2, 100), Status::Ok());
     std::vector<BlockId> first;
     for (std::uint64_t seed = 400; seed < 406; ++seed) { first.push_back(MakeBlock(seed)); }

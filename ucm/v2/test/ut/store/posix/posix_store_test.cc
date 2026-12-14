@@ -33,6 +33,7 @@
 #include <thread>
 #include <unistd.h>
 #include <vector>
+#include "posix_config.h"
 #include "status/status.h"
 #include "testing_posix.h"
 #include "type/block.h"
@@ -537,6 +538,31 @@ TEST_F(PosixStoreTest, WorkerRoleHasNoMetadataMachinery)
     std::vector<std::byte> back(kBlock, std::byte{0});
     ASSERT_EQ(LoadBlock(key, back.data()), Status::Ok());
     EXPECT_EQ(back, payload);
+}
+
+TEST_F(PosixStoreTest, SetupRejectsInvalidArguments)
+{
+    // Geometry and roots are validated at configuration parse: the store
+    // never reaches the storage with a malformed dictionary.
+    {
+        PosixStore store;
+        Dict noRoots = ConfigOf(root_.Path(), "scheduler");
+        noRoots.Set("posix_roots", std::vector<std::string>{});
+        EXPECT_EQ(store.Setup(noRoots), Status::InvalidParam());
+    }
+    {
+        PosixStore store;
+        Dict blankRoot = ConfigOf(root_.Path(), "scheduler");
+        blankRoot.Set("posix_roots", std::vector<std::string>{root_.Path(), ""});
+        EXPECT_EQ(store.Setup(blankRoot), Status::InvalidParam());
+    }
+    for (const std::int64_t badShardBytes :
+         {std::int64_t{0}, std::int64_t{5}, std::int64_t{17}, std::int64_t{4294967296LL}}) {
+        PosixStore store;
+        Dict badShards = ConfigOf(root_.Path(), "scheduler");
+        badShards.Set("posix_shard_bytes", badShardBytes);
+        EXPECT_EQ(store.Setup(badShards), Status::InvalidParam()) << badShardBytes;
+    }
 }
 
 TEST_F(PosixStoreTest, CapacityConfigurationOnlyWarns)

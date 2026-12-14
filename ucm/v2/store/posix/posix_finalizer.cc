@@ -28,7 +28,7 @@
 
 namespace UC::Store {
 
-PosixFinalizer::PosixFinalizer(PosixRouter::Ops ops) noexcept : ops_{std::move(ops)} {}
+PosixFinalizer::PosixFinalizer(PosixBlockOps& ops) noexcept : ops_{ops} {}
 
 PosixFinalizer::~PosixFinalizer()
 {
@@ -96,16 +96,16 @@ void PosixFinalizer::DrainLoop()
         const auto batch =
             std::make_shared<std::vector<std::pair<BlockId, Intent>>>(std::move(drained));
         const Status walk =
-            executor_.ParallelFor(batch->size(), [batch, ops = ops_](std::size_t index) {
+            executor_.ParallelFor(batch->size(), [batch, ops = &ops_](std::size_t index) {
                 const BlockId& blockId = (*batch)[index].first;
                 if ((*batch)[index].second == Intent::kGone) {
                     // The invalidation move: a failed write never surfaces, so
                     // both forms go whatever the block's prior visibility was.
-                    ops.remove(blockId, true);
-                    ops.remove(blockId, false);
+                    ops->Remove(blockId, true);
+                    ops->Remove(blockId, false);
                     return;
                 }
-                ops.stabilize(blockId);
+                ops->Stabilize(blockId);
             });
         if (walk == Status::Unhealthy()) { PosixMetrics::ReportFinalizeStalled(1); }
         if (walk == Status::Timeout()) { PosixMetrics::ReportFinalizeTimeouts(1); }
