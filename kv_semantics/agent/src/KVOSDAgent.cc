@@ -640,6 +640,9 @@ public:
         r = parse_public_addrs(config.addrs, &public_addrs, logger);
         if (r < 0) { return fail_init(r, "failed to parse addrs"); }
 
+        // The shared Messenger prioritizes both MON traffic and OSDMap replies.
+        messenger->set_socket_priority(SOCKET_PRIORITY_MIN_DELAY);
+
         r = check_listen_port_available(public_addrs);
         if (r < 0) { return fail_init(r, "agent listen port is already in use"); }
 
