@@ -70,7 +70,7 @@ CacheWorker::~CacheWorker()
 }
 
 Status CacheWorker::Setup(std::unique_ptr<Transfer::DmaEngine> dumpEngine,
-                          RelayEngineFactory relayFactory, void* hostBase,
+                          std::unique_ptr<Transfer::DmaEngine> relayEngine, void* hostBase,
                           std::size_t hostLength)
 {
     // The same param on both engines, each scoped to its own half:
@@ -86,12 +86,12 @@ Status CacheWorker::Setup(std::unique_ptr<Transfer::DmaEngine> dumpEngine,
     relayParam.scope = Transfer::DmaEngine::Scope::H2D;
     if (Status st = dumpEngine->Setup(dumpParam); st.Failure()) { return st; }
 
-    // Create, set up, and destroy the relay engine on the reactor thread so its
-    // device, context, streams, and events stay single-threaded end to end.
+    // Hand relayEngine directly into the reactor thread so its setup, use, and
+    // destruction stay single-threaded inside ReactorLoop's scope.
     std::promise<Status> started;
     std::future<Status> ready = started.get_future();
     try {
-        reactor_ = std::thread(&CacheWorker::ReactorLoop, this, std::move(relayFactory), relayParam,
+        reactor_ = std::thread(&CacheWorker::ReactorLoop, this, std::move(relayEngine), relayParam,
                                std::move(started));
     } catch (const std::system_error& error) {
         return Status::OsApiError("cache worker: spawning the load reactor failed: {}",
@@ -438,16 +438,10 @@ Status CacheWorker::Wait(std::size_t jobId)
     return st;
 }
 
-void CacheWorker::ReactorLoop(RelayEngineFactory relayFactory,
+void CacheWorker::ReactorLoop(std::unique_ptr<Transfer::DmaEngine> relayEngine,
                               Transfer::DmaEngine::InitParam relayParam,
                               std::promise<Status> started)
 {
-    auto created = relayFactory();
-    if (!created) {
-        started.set_value(created.Error());
-        return;
-    }
-    std::unique_ptr<Transfer::DmaEngine> relayEngine = std::move(created.Value());
     if (const Status st = relayEngine->Setup(relayParam); st.Failure()) {
         started.set_value(st);
         return;

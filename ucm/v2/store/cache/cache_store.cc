@@ -213,13 +213,15 @@ Status CacheStore::BootstrapAsScheduler(CacheConfig& cfg, std::unique_ptr<Replac
 
 Status CacheStore::BootstrapAsWorker(CacheConfig& cfg, std::uint32_t nSlot)
 {
-    // The engine kind is a configuration verdict: creating dumpEngine here
-    // validates cfg.dmaEngine before the core is allocated, while the relay
-    // engine is created inside the reactor thread that exclusively drives it.
-    const std::string dmaEngineKind = cfg.dmaEngine;
-    auto dumpCreated = Transfer::DmaEngineRegistry::Instance().Create(dmaEngineKind);
+    // The engine kind is a configuration verdict: it is resolved before
+    // the core is allocated, so a bogus name fails while nothing is
+    // held. Each half of the data plane drives its own instance.
+    auto dumpCreated = Transfer::DmaEngineRegistry::Instance().Create(cfg.dmaEngine);
     if (!dumpCreated) { return dumpCreated.Error(); }
+    auto relayCreated = Transfer::DmaEngineRegistry::Instance().Create(cfg.dmaEngine);
+    if (!relayCreated) { return relayCreated.Error(); }
     std::unique_ptr<Transfer::DmaEngine> dumpEngine{dumpCreated.Value()};
+    std::unique_ptr<Transfer::DmaEngine> relayEngine{relayCreated.Value()};
 
     const auto adopt = [this, &cfg](Expected<CacheBuffer> buffer) -> Status {
         if (!buffer) { return buffer.Error(); }
@@ -238,12 +240,7 @@ Status CacheStore::BootstrapAsWorker(CacheConfig& cfg, std::uint32_t nSlot)
             ? CacheBuffer::Create(region_.MetaRegion(), region_.DataRegion(), nSlot, cfg.blockSize)
             : CacheBuffer::Open(region_.MetaRegion(), region_.DataRegion());
     if (Status st = adopt(std::move(buffer)); st.Failure()) { return st; }
-    auto relayFactory = [dmaEngineKind]() -> Expected<std::unique_ptr<Transfer::DmaEngine>> {
-        auto created = Transfer::DmaEngineRegistry::Instance().Create(dmaEngineKind);
-        if (!created) { return created.Error(); }
-        return std::unique_ptr<Transfer::DmaEngine>{created.Value()};
-    };
-    return worker_->Setup(std::move(dumpEngine), std::move(relayFactory), region_.DataRegion(),
+    return worker_->Setup(std::move(dumpEngine), std::move(relayEngine), region_.DataRegion(),
                           region_.DataSize());
 }
 

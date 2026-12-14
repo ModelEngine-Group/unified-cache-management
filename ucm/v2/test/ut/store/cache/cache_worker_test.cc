@@ -403,14 +403,10 @@ protected:
 
         auto engine = std::make_unique<MockDmaEngine>();
         engine_ = engine.get();
-        auto relayFactory = [this]() -> Expected<std::unique_ptr<Transfer::DmaEngine>> {
-            auto relay = std::make_unique<MockDmaEngine>();
-            relay->h2d = true;
-            relay_ = relay.get();
-            return std::unique_ptr<Transfer::DmaEngine>{std::move(relay)};
-        };
-        ASSERT_TRUE(
-            worker_->Setup(std::move(engine), std::move(relayFactory), data_, dataSize).Success());
+        auto relay = std::make_unique<MockDmaEngine>();
+        relay->h2d = true;
+        relay_ = relay.get();
+        ASSERT_TRUE(worker_->Setup(std::move(engine), std::move(relay), data_, dataSize).Success());
     }
 
     void TearDown() override
@@ -897,13 +893,9 @@ TEST_F(CacheWorkerTest, AnOwnedFillWithoutALowerStoreIsRejected)
     ASSERT_TRUE(attached.HasValue());
     CacheWorker noLower(std::move(attached.Value()), WorkerConfig());
     auto dump = std::make_unique<MockDmaEngine>();
-    auto relayFactory = []() -> Expected<std::unique_ptr<Transfer::DmaEngine>> {
-        auto relay = std::make_unique<MockDmaEngine>();
-        relay->h2d = true;
-        return std::unique_ptr<Transfer::DmaEngine>{std::move(relay)};
-    };
-    ASSERT_TRUE(
-        noLower.Setup(std::move(dump), std::move(relayFactory), data_, dataSize_).Success());
+    auto relay = std::make_unique<MockDmaEngine>();
+    relay->h2d = true;
+    ASSERT_TRUE(noLower.Setup(std::move(dump), std::move(relay), data_, dataSize_).Success());
 
     ASSERT_TRUE(driver_->PrepareLoad(a).Success());
     std::vector<std::uint8_t> device(kSlotSize, 0);
@@ -1477,10 +1469,9 @@ TEST_F(CacheWorkerTest, OffloadLegsOfOverlappingJobsSplitDisjointly)
     EXPECT_EQ(drained.count(c), 1U);
 }
 
-TEST_F(CacheWorkerTest, RelayEngineFullLifecycleStaysOnReactorThread)
+TEST_F(CacheWorkerTest, RelayEngineLifecycleStaysOnReactorThread)
 {
     struct ThreadTrace {
-        std::thread::id createdOn;
         std::thread::id setupOn;
         std::thread::id submitOn;
         std::thread::id pollOn;
@@ -1489,11 +1480,7 @@ TEST_F(CacheWorkerTest, RelayEngineFullLifecycleStaysOnReactorThread)
 
     class TracingRelayEngine final : public Transfer::DmaEngine {
     public:
-        explicit TracingRelayEngine(ThreadTrace* trace) : trace_(trace)
-        {
-            trace_->createdOn = std::this_thread::get_id();
-            inner_.h2d = true;
-        }
+        explicit TracingRelayEngine(ThreadTrace* trace) : trace_(trace) { inner_.h2d = true; }
         ~TracingRelayEngine() override { trace_->destroyedOn = std::this_thread::get_id(); }
 
         Status Setup(const InitParam& param) override
@@ -1534,12 +1521,8 @@ TEST_F(CacheWorkerTest, RelayEngineFullLifecycleStaysOnReactorThread)
         ASSERT_TRUE(attached.HasValue());
         CacheWorker isolated(std::move(attached.Value()), WorkerConfig());
         auto dump = std::make_unique<MockDmaEngine>();
-        auto relayFactory = [&trace]() -> Expected<std::unique_ptr<Transfer::DmaEngine>> {
-            return std::unique_ptr<Transfer::DmaEngine>{
-                std::make_unique<TracingRelayEngine>(&trace)};
-        };
-        ASSERT_TRUE(
-            isolated.Setup(std::move(dump), std::move(relayFactory), data_, dataSize_).Success());
+        auto relay = std::make_unique<TracingRelayEngine>(&trace);
+        ASSERT_TRUE(isolated.Setup(std::move(dump), std::move(relay), data_, dataSize_).Success());
 
         std::vector<std::uint8_t> device(kSlotSize, 0);
         ASSERT_TRUE(isolated.Load(1, Job({a}, {FullPayload(device.data())})).Success());
@@ -1547,65 +1530,51 @@ TEST_F(CacheWorkerTest, RelayEngineFullLifecycleStaysOnReactorThread)
     }
     driver_->FinishLoad(a, true);
 
-    EXPECT_NE(trace.createdOn, mainThread);
-    EXPECT_EQ(trace.setupOn, trace.createdOn);
-    EXPECT_EQ(trace.submitOn, trace.createdOn);
-    EXPECT_EQ(trace.pollOn, trace.createdOn);
-    EXPECT_EQ(trace.destroyedOn, trace.createdOn);
+    EXPECT_NE(trace.setupOn, mainThread);
+    EXPECT_EQ(trace.submitOn, trace.setupOn);
+    EXPECT_EQ(trace.pollOn, trace.setupOn);
+    EXPECT_EQ(trace.destroyedOn, trace.setupOn);
 }
 
-TEST_F(CacheWorkerTest, RelayEngineFactoryOrSetupFailureFailsWorkerSetup)
+TEST_F(CacheWorkerTest, RelayEngineSetupFailureDestroysEngineOnReactorThread)
 {
-    {
-        auto attached = CacheBuffer::Open(meta_, data_);
-        ASSERT_TRUE(attached.HasValue());
-        CacheWorker worker(std::move(attached.Value()), WorkerConfig());
-        auto dump = std::make_unique<MockDmaEngine>();
-        auto failingFactory = []() -> Expected<std::unique_ptr<Transfer::DmaEngine>> {
-            return Status::NotFound("relay factory failed");
-        };
-        EXPECT_EQ(worker.Setup(std::move(dump), std::move(failingFactory), data_, dataSize_),
-                  Status::NotFound());
-    }
-    {
-        class FailingSetupEngine final : public Transfer::DmaEngine {
-        public:
-            explicit FailingSetupEngine(std::thread::id* destroyedOn) : destroyedOn_(destroyedOn) {}
-            ~FailingSetupEngine() override { *destroyedOn_ = std::this_thread::get_id(); }
-            Status Setup(const InitParam&) override
-            {
-                return Status::OsApiError("relay setup failed");
-            }
-            Status SubmitH2DBatch(std::size_t, const DmaJob&) override { return Status::Ok(); }
-            Status SubmitD2HBatch(std::size_t, const DmaJob&) override { return Status::Ok(); }
-            Expected<std::vector<std::pair<std::size_t, bool>>> GetFinished() override
-            {
-                return std::vector<std::pair<std::size_t, bool>>{};
-            }
-            Status Wait(std::size_t) override { return Status::Ok(); }
-            Status Synchronize() override { return Status::Ok(); }
+    class FailingSetupEngine final : public Transfer::DmaEngine {
+    public:
+        explicit FailingSetupEngine(std::thread::id* setupOn, std::thread::id* destroyedOn)
+            : setupOn_(setupOn), destroyedOn_(destroyedOn)
+        {
+        }
+        ~FailingSetupEngine() override { *destroyedOn_ = std::this_thread::get_id(); }
+        Status Setup(const InitParam&) override
+        {
+            *setupOn_ = std::this_thread::get_id();
+            return Status::OsApiError("relay setup failed");
+        }
+        Status SubmitH2DBatch(std::size_t, const DmaJob&) override { return Status::Ok(); }
+        Status SubmitD2HBatch(std::size_t, const DmaJob&) override { return Status::Ok(); }
+        Expected<std::vector<std::pair<std::size_t, bool>>> GetFinished() override
+        {
+            return std::vector<std::pair<std::size_t, bool>>{};
+        }
+        Status Wait(std::size_t) override { return Status::Ok(); }
+        Status Synchronize() override { return Status::Ok(); }
 
-        private:
-            std::thread::id* destroyedOn_;
-        };
+    private:
+        std::thread::id* setupOn_;
+        std::thread::id* destroyedOn_;
+    };
 
-        auto attached = CacheBuffer::Open(meta_, data_);
-        ASSERT_TRUE(attached.HasValue());
-        CacheWorker worker(std::move(attached.Value()), WorkerConfig());
-        auto dump = std::make_unique<MockDmaEngine>();
-        std::thread::id createdOn;
-        std::thread::id destroyedOn;
-        auto failingSetupFactory =
-            [&createdOn, &destroyedOn]() -> Expected<std::unique_ptr<Transfer::DmaEngine>> {
-            createdOn = std::this_thread::get_id();
-            return std::unique_ptr<Transfer::DmaEngine>{
-                std::make_unique<FailingSetupEngine>(&destroyedOn)};
-        };
-        EXPECT_EQ(worker.Setup(std::move(dump), std::move(failingSetupFactory), data_, dataSize_),
-                  Status::OsApiError());
-        EXPECT_NE(createdOn, std::this_thread::get_id());
-        EXPECT_EQ(destroyedOn, createdOn);
-    }
+    auto attached = CacheBuffer::Open(meta_, data_);
+    ASSERT_TRUE(attached.HasValue());
+    CacheWorker worker(std::move(attached.Value()), WorkerConfig());
+    auto dump = std::make_unique<MockDmaEngine>();
+    std::thread::id setupOn;
+    std::thread::id destroyedOn;
+    auto relay = std::make_unique<FailingSetupEngine>(&setupOn, &destroyedOn);
+    EXPECT_EQ(worker.Setup(std::move(dump), std::move(relay), data_, dataSize_),
+              Status::OsApiError());
+    EXPECT_NE(setupOn, std::this_thread::get_id());
+    EXPECT_EQ(destroyedOn, setupOn);
 }
 
 }  // namespace

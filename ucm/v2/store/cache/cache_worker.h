@@ -27,7 +27,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
-#include <functional>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -65,8 +64,6 @@ namespace UC::Store {
  */
 class CacheWorker {
 public:
-    using RelayEngineFactory = std::function<Expected<std::unique_ptr<Transfer::DmaEngine>>()>;
-
     /**
      * @brief Adopts the attached buffer and the assembly configuration.
      * @note Move-only members; never throws.
@@ -79,23 +76,23 @@ public:
     ~CacheWorker();
 
     /**
-     * @brief Adopts the dump engine, wires the load reactor's relay engine
-     *        factory, and binds both halves to the pool's data region.
+     * @brief Adopts the two direction-scoped engines and binds them to
+     *        the pool's data region.
      *
-     * @param dumpEngine   A D2H-scoped engine: the dump half's staging
-     *                     adapter, owned and driven on the caller thread.
-     * @param relayFactory Creates the H2D-scoped relay engine inside the
-     *                     reactor thread so its construction, setup, use,
-     *                     and destruction stay on that single thread.
-     * @param hostBase     Base address of the pool's data region.
-     * @param hostLength   Total length, in bytes, of the data region.
+     * @param dumpEngine  A D2H-scoped engine: the dump half's staging
+     *                    adapter, owned and driven on the caller thread.
+     * @param relayEngine An H2D-scoped engine: transferred into the load
+     *                    reactor thread so its setup, use, and destruction
+     *                    stay on that single thread.
+     * @param hostBase    Base address of the pool's data region.
+     * @param hostLength  Total length, in bytes, of the data region.
      * @return Status of the setup.
      * @note Called exactly once, by the shell's bootstrap, before any
      *       data-plane call; a successful setup also starts the load
      *       half's reactor thread.
      */
     Status Setup(std::unique_ptr<Transfer::DmaEngine> dumpEngine,
-                 RelayEngineFactory relayFactory, void* hostBase,
+                 std::unique_ptr<Transfer::DmaEngine> relayEngine, void* hostBase,
                  std::size_t hostLength);
 
     /**
@@ -290,11 +287,11 @@ private:
      * untouched for the caller. */
     Expected<Acquisition> AcquireReads(JobDescriptor&& job);
 
-    /* The load half's single driver: creates, sets up, uses, and destroys the
-     * relay engine on this thread, submits queued jobs, polls the two machines
-     * it owns, and spins while any leg is in flight -- an idle reactor is the
-     * only thing that sleeps. */
-    void ReactorLoop(RelayEngineFactory relayFactory,
+    /* The load half's single driver: owns relayEngine for its full setup, use,
+     * and destruction lifecycle on this thread, submits queued jobs, polls the
+     * two machines it owns, and spins while any leg is in flight -- an idle
+     * reactor is the only thing that sleeps. */
+    void ReactorLoop(std::unique_ptr<Transfer::DmaEngine> relayEngine,
                      Transfer::DmaEngine::InitParam relayParam,
                      std::promise<Status> started);
     void DrainSubmits(Transfer::DmaEngine& relayEngine);
