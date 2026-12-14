@@ -26,9 +26,9 @@
 #include <memory>
 #include "posix_config.h"
 #include "posix_finalizer.h"
+#include "posix_fs.h"
 #include "posix_prober.h"
 #include "posix_reactor.h"
-#include "posix_router.h"
 #include "posix_toucher.h"
 #include "store.h"
 
@@ -67,8 +67,8 @@ namespace UC::Store {
 class PosixStore : public Store {
 public:
     /**
-     * @brief Parses the configuration, sets the router up and
-     *        assembles the machines the instance's role serves.
+     * @brief Parses the configuration and assembles the machines the
+     *        instance's role serves.
      *
      * @param config The store configuration.
      * @return Status of the assembly.
@@ -105,8 +105,13 @@ public:
     Status Wait(std::size_t jobId) override;
 
 private:
+    Status MakeProber();
+    Status MakeToucher();
+    Status MakeFinalizer();
+    Status MakeReactor();
+
     PosixConfig cfg_;
-    PosixRouter router_;  // declared first: outlives the machines holding its ops
+    std::unique_ptr<PosixFs> fs_;  // declared before the machines: outlives them
     std::unique_ptr<PosixProber> prober_;
     std::unique_ptr<PosixToucher> toucher_;
     std::unique_ptr<PosixFinalizer> finalizer_;

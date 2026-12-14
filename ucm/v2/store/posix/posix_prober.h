@@ -26,8 +26,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <vector>
+#include "posix_block_ops.h"
 #include "posix_executor.h"
-#include "posix_router.h"
 #include "status/status.h"
 #include "type/block.h"
 
@@ -47,10 +47,10 @@ namespace UC::Store {
 class PosixProber {
 public:
     /**
-     * @brief Adopts the router's operations seam it serves.
-     * @note The router must outlive this machine; never throws.
+     * @brief Adopts the block operations seam it serves.
+     * @note The bound block ops must outlive this machine; never throws.
      */
-    explicit PosixProber(PosixRouter::Ops ops) noexcept;
+    explicit PosixProber(PosixBlockOps& ops) noexcept;
     /**
      * @brief Joins the workforce: the executor member's own destructor
      *        does the joining.
@@ -91,7 +91,7 @@ public:
     std::int64_t ProbeOnReverse(const std::vector<BlockId>& blockIds);
 
 private:
-    PosixRouter::Ops ops_;    // declared first: the bound router outlives this machine
+    PosixBlockOps& ops_;
     PosixExecutor executor_;  // this machine's own probe workforce
 };
 

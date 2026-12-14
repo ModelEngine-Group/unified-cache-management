@@ -81,7 +81,7 @@ struct FrontState {
  * claims, so the stop costs at most one extra wave of in-flight round
  * trips over the serial walk.
  */
-FrontOutcome WalkToFront(const PosixRouter::Ops& ops, PosixExecutor& executor,
+FrontOutcome WalkToFront(PosixBlockOps& ops, PosixExecutor& executor,
                          const std::vector<BlockId>& blockIds, bool stopOnMiss)
 {
     const std::size_t count = blockIds.size();
@@ -89,9 +89,9 @@ FrontOutcome WalkToFront(const PosixRouter::Ops& ops, PosixExecutor& executor,
     const auto state = std::make_shared<FrontState>();
     state->hits.assign(count, 0);
     const Status walk =
-        executor.ParallelFor(count, [ids, state, ops, stopOnMiss](std::size_t index) {
+        executor.ParallelFor(count, [ids, state, ops = &ops, stopOnMiss](std::size_t index) {
             if (stopOnMiss && index >= state->firstMiss.load(std::memory_order_relaxed)) { return; }
-            if (ops.exists((*ids)[index])) {
+            if (ops->Exists((*ids)[index])) {
                 state->hits[index] = 1;
             } else if (stopOnMiss) {
                 Lower(state->firstMiss, index);
@@ -123,18 +123,19 @@ struct BackState {
  * stopping at the first hit: everything deeper than it was already probed
  * and missed, so that hit is the largest hit index by definition.
  */
-BackOutcome WalkToBack(const PosixRouter::Ops& ops, PosixExecutor& executor,
+BackOutcome WalkToBack(PosixBlockOps& ops, PosixExecutor& executor,
                        const std::vector<BlockId>& blockIds)
 {
     const std::size_t count = blockIds.size();
     const auto ids = std::make_shared<std::vector<BlockId>>(blockIds);
     const auto state = std::make_shared<BackState>();
-    const Status walk = executor.ParallelFor(count, [ids, state, ops, count](std::size_t position) {
-        // Walk order is the position: 0 is the deepest block, count - 1 the first.
-        if (position > state->firstHit.load(std::memory_order_relaxed)) { return; }
-        // A hit ends everything shallower; a miss walks on.
-        if (ops.exists((*ids)[count - 1 - position])) { Lower(state->firstHit, position); }
-    });
+    const Status walk =
+        executor.ParallelFor(count, [ids, state, ops = &ops, count](std::size_t position) {
+            // Walk order is the position: 0 is the deepest block, count - 1 the first.
+            if (position > state->firstHit.load(std::memory_order_relaxed)) { return; }
+            // A hit ends everything shallower; a miss walks on.
+            if (ops->Exists((*ids)[count - 1 - position])) { Lower(state->firstHit, position); }
+        });
     ReportWalkFailure(walk);
     if (walk.Failure()) { return BackOutcome{}; }
     return BackOutcome{state->firstHit.load(std::memory_order_relaxed), true};
@@ -142,7 +143,7 @@ BackOutcome WalkToBack(const PosixRouter::Ops& ops, PosixExecutor& executor,
 
 }  // namespace
 
-PosixProber::PosixProber(PosixRouter::Ops ops) noexcept : ops_{std::move(ops)} {}
+PosixProber::PosixProber(PosixBlockOps& ops) noexcept : ops_{ops} {}
 
 Status PosixProber::Setup(std::size_t threads, std::uint64_t opTimeoutMs)
 {

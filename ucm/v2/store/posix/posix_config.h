@@ -77,7 +77,7 @@ struct PosixConfig {
         dict.Get("worker_index", cfg.workerIndex, Dict::NonNegative);
         dict.Get("block_size", cfg.blockSize, Dict::Positive);
 
-        dict.Get("posix_roots", cfg.rootPaths, Dict::NonEmpty);
+        dict.Get("posix_roots", cfg.rootPaths, Dict::NonEmpty, Dict::NonAnyEmpty);
 
         auto capacityGb = static_cast<std::int64_t>(b2gb(cfg.capacity));
         dict.Get("posix_capacity_gb", capacityGb, Dict::Optional, Dict::Range(0, 16 * 1024 * 1024));

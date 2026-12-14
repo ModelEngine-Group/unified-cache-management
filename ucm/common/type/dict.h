@@ -56,6 +56,7 @@
     "std::vector<std::string>, UC::Dict, or pointer T*"
 #define UC_DICT_NUMERIC_ONLY "check tag applies to numeric types only (int64_t/uint64_t/double)"
 #define UC_DICT_NON_EMPTY_ONLY "check tag applies to std::string and array types only"
+#define UC_DICT_STRING_ARRAY_ONLY "check tag applies to std::vector<std::string> only"
 #define UC_DICT_NO_CHAR_POINTER "char*/const char* are not supported as pointers; use std::string"
 #define UC_DICT_POINTER_CHECKS "pointer Get supports the UC::Dict::Optional check tag only"
 #define UC_DICT_STRING_ONLY "check tag applies to std::string only"
@@ -78,7 +79,7 @@ namespace UC {
  *    all subsequent Get()s are skipped and leave their out parameters untouched.
  *  - Result() concludes one round: Status::Ok() or the first recorded error; the
  *    error is taken and cleared, so a new round may start.
- *  - Check tags (Dict::Optional / Positive / NonNegative / NonEmpty / Range / In)
+ *  - Check tags (Dict::Optional / Positive / NonNegative / NonEmpty / NonAnyEmpty / Range / In)
  *    are appended to Get() and combine freely; inapplicable combinations are
  *    rejected by static_assert at compile time.
  *  - Dict::Optional exempts absence only: a missing key keeps the caller's
@@ -109,11 +110,13 @@ public:
     struct Positive_t {};
     struct NonNegative_t {};
     struct NonEmpty_t {};
+    struct NonAnyEmpty_t {};
 
     static constexpr Optional_t Optional{};
     static constexpr Positive_t Positive{};
     static constexpr NonNegative_t NonNegative{};
     static constexpr NonEmpty_t NonEmpty{};
+    static constexpr NonAnyEmpty_t NonAnyEmpty{};
 
     /// Inclusive range [lo, hi] for numeric values.
     template <typename T>
@@ -352,6 +355,18 @@ private:
     }
 
     template <typename T>
+    void ApplyCheck(const std::string& key, const T& value, NonAnyEmpty_t) const
+    {
+        static_assert(std::is_same_v<T, std::vector<std::string>>, UC_DICT_STRING_ARRAY_ONLY);
+        for (std::size_t i = 0; i < value.size(); ++i) {
+            if (value[i].empty()) {
+                Fail(Status::InvalidParam("key '{}' element [{}] must be non-empty", key, i));
+                return;
+            }
+        }
+    }
+
+    template <typename T>
     void ApplyCheck(const std::string& key, const T& value, const In_t& allowed) const
     {
         static_assert(std::is_same_v<T, std::string>, UC_DICT_STRING_ONLY);
@@ -427,6 +442,7 @@ private:
 #undef UC_DICT_SUPPORTED_GET_TYPES
 #undef UC_DICT_NUMERIC_ONLY
 #undef UC_DICT_NON_EMPTY_ONLY
+#undef UC_DICT_STRING_ARRAY_ONLY
 #undef UC_DICT_NO_CHAR_POINTER
 #undef UC_DICT_POINTER_CHECKS
 #undef UC_DICT_STRING_ONLY

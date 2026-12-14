@@ -956,8 +956,7 @@ public:
         /* the bench's own layout twin: the touch scenario needs the
          * stable paths the store never publishes, so it must follow
          * the resolved geometry, option or no option */
-        st = layout_.Setup(static_cast<std::uint32_t>(config_.shardBytes), config_.suffixMode);
-        if (st.Failure()) { return st; }
+        const PosixLayout layout{"posix-bench", {root_}, config_.shardBytes, config_.suffixMode};
 
         resident_.reserve(opt_.blocks);
         for (std::size_t i = 0; i < opt_.blocks; ++i) {
@@ -974,7 +973,7 @@ public:
         jobTemplates_ = MakeJobs(resident_);
         touchPaths_.reserve(opt_.blocks);
         for (const BlockId& key : resident_) {
-            touchPaths_.push_back(layout_.PathOf(key, false, root_));
+            touchPaths_.push_back(layout.GetBlockPath(key, false));
         }
         return Status::Ok();
     }
@@ -1448,7 +1447,6 @@ private:
     std::byte* scratch_;
     PosixStore worker_;
     PosixStore scheduler_;
-    PosixLayout layout_;
     PosixConfig config_;            /* what the stores resolved, defaults included */
     std::vector<BlockId> resident_; /* the resident working set, seed i+1 */
     std::vector<BlockId> query_;    /* hitCount_ hits then the misses */

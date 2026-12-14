@@ -33,7 +33,6 @@
 #include <thread>
 #include <unistd.h>
 #include <vector>
-#include "posix_router.h"
 #include "status/status.h"
 #include "testing_posix.h"
 #include "type/block.h"
@@ -67,8 +66,9 @@ protected:
     void SetUp() override
     {
         RequireDirectRoot();
-        ASSERT_EQ(router_.Setup(RouterConfigOf({root_.Path()})), Status::Ok());
-        prober_ = std::make_unique<PosixProber>(router_.MakeOps());
+        fs_ = MakeFs({root_.Path()});
+        ASSERT_EQ(fs_->Bootstrap(), Status::Ok());
+        prober_ = std::make_unique<PosixProber>(*fs_);
         ASSERT_EQ(prober_->Setup(4, 0), Status::Ok());
     }
 
@@ -83,7 +83,7 @@ protected:
     }
 
     TempRoot root_;
-    PosixRouter router_;
+    std::unique_ptr<PosixFs> fs_;
     std::unique_ptr<PosixProber> prober_;
 };
 
@@ -153,7 +153,7 @@ TEST_F(PosixProberTest, SerialWidthWalksOnTheSingleWorker)
 {
     // A width of 1 runs on a single resident worker: the caller only
     // waits, and the verdicts are the same as the parallel ones.
-    PosixProber serial(router_.MakeOps());
+    PosixProber serial(*fs_);
     ASSERT_EQ(serial.Setup(1, 0), Status::Ok());
     std::vector<BlockId> keys;
     for (std::uint64_t seed = 140; seed < 160; ++seed) { keys.push_back(MakeBlock(seed)); }
@@ -193,7 +193,7 @@ TEST_F(PosixProberTest, TimeoutDegradesAllToMiss)
     // The ops would say hit: a walk abandoned at its deadline verified
     // nothing, so every block answers miss.
     OpsGate gate;
-    PosixProber prober(gate.Ops());
+    PosixProber prober(gate);
     ASSERT_EQ(prober.Setup(2, 100), Status::Ok());
     std::vector<BlockId> keys;
     for (std::uint64_t seed = 300; seed < 306; ++seed) { keys.push_back(MakeBlock(seed)); }
@@ -219,7 +219,7 @@ TEST_F(PosixProberTest, TimeoutPrefixReportsNothingVerified)
     // converged kNone, the answer would be "the whole batch hits" -- the
     // exact verdict a timed-out walk must never give.
     OpsGate gate;
-    PosixProber prober(gate.Ops());
+    PosixProber prober(gate);
     ASSERT_EQ(prober.Setup(2, 100), Status::Ok());
     std::vector<BlockId> keys;
     for (std::uint64_t seed = 310; seed < 316; ++seed) { keys.push_back(MakeBlock(seed)); }
@@ -232,7 +232,7 @@ TEST_F(PosixProberTest, TimeoutReverseReportsNothingVerified)
 {
     // The deepest hit exists but the walk never settled: nothing verified.
     OpsGate gate;
-    PosixProber prober(gate.Ops());
+    PosixProber prober(gate);
     ASSERT_EQ(prober.Setup(2, 100), Status::Ok());
     std::vector<BlockId> keys;
     for (std::uint64_t seed = 320; seed < 326; ++seed) { keys.push_back(MakeBlock(seed)); }
@@ -246,7 +246,7 @@ TEST_F(PosixProberTest, BlockedThenReleasedWalkStaysHealthy)
     // Once the abandoned walk's lanes run out, the breaker reopens and
     // the very next walk answers from the same ops again.
     OpsGate gate;
-    PosixProber prober(gate.Ops());
+    PosixProber prober(gate);
     ASSERT_EQ(prober.Setup(2, 100), Status::Ok());
     std::vector<BlockId> keys;
     for (std::uint64_t seed = 330; seed < 336; ++seed) { keys.push_back(MakeBlock(seed)); }

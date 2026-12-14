@@ -30,8 +30,8 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
+#include "posix_block_ops.h"
 #include "posix_executor.h"
-#include "posix_router.h"
 #include "status/status.h"
 #include "type/block.h"
 
@@ -60,10 +60,10 @@ namespace UC::Store {
 class PosixFinalizer {
 public:
     /**
-     * @brief Adopts the router's operations seam it serves.
-     * @note The router must outlive this machine; never throws.
+     * @brief Adopts the block operations seam it serves.
+     * @note The bound block ops must outlive this machine; never throws.
      */
-    explicit PosixFinalizer(PosixRouter::Ops ops) noexcept;
+    explicit PosixFinalizer(PosixBlockOps& ops) noexcept;
     /**
      * @brief Signals the stop, wakes the drain thread and joins it.
      */
@@ -99,8 +99,8 @@ private:
     /* The conclusion a block is waiting for: publishing or invalidating. */
     enum class Intent : std::uint8_t { kStable, kGone };
 
-    PosixRouter::Ops ops_;    // declared first: the bound router outlives this machine
-    PosixExecutor executor_;  // this machine's own conclusion workforce
+    PosixBlockOps& ops_;
+    PosixExecutor executor_;                       // this machine's own conclusion workforce
     std::unordered_map<BlockId, Intent> pending_;  // under mutex_
     std::mutex mutex_;
     std::condition_variable cv_;

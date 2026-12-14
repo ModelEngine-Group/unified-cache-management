@@ -29,7 +29,7 @@
 
 namespace UC::Store {
 
-PosixToucher::PosixToucher(PosixRouter::Ops ops) noexcept : ops_{std::move(ops)} {}
+PosixToucher::PosixToucher(PosixBlockOps& ops) noexcept : ops_{ops} {}
 
 PosixToucher::~PosixToucher()
 {
@@ -93,7 +93,8 @@ void PosixToucher::DrainLoop()
         // job at most, this drain thread being the workforce's only feeder.
         const auto batch = std::make_shared<std::vector<BlockId>>(std::move(drained));
         const Status walk = executor_.ParallelFor(
-            batch->size(), [batch, ops = ops_](std::size_t index) { ops.touch((*batch)[index]); });
+            batch->size(),
+            [batch, ops = &ops_](std::size_t index) { ops->Touch((*batch)[index]); });
         if (walk == Status::Unhealthy()) { PosixMetrics::ReportTouchStalled(1); }
         if (walk == Status::Timeout()) { PosixMetrics::ReportTouchTimeouts(1); }
     }
