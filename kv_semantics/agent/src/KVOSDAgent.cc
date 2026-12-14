@@ -1716,6 +1716,14 @@ private:
         return 0;
     }
 
+    static std::string strip_json_quotes(const std::string& text)
+    {
+        if (text.size() >= 2 && text.front() == '"' && text.back() == '"') {
+            return text.substr(1, text.size() - 2);
+        }
+        return text;
+    }
+
     int32_t query_down_out_interval(uint32_t* out)
     {
         ceph::bufferlist outbl;
@@ -1725,13 +1733,30 @@ private:
             &outs);
         if (r < 0) { return r; }
 
-        // config get 的返回是 {"key":"...","value":"..."}; 兼容纯数字回退.
+        const std::string raw = outbl.to_str();
+
+        // config get 的返回格式在不同 Ceph 版本间有差异, 按"最具体 -> 最宽松"依次尝试:
+        //   1) {"key":"...","value":"900"}
+        //   2) {"mon_osd_down_out_interval":"900"}
+        //   3) 裸数字 900 或带引号的 "900"
+        //   4) 落在 outs 里的纯文本
         JSONParser parser;
-        if (parser.parse(outbl.c_str(), outbl.length())) {
-            auto* node = parser.find_obj("value");
-            if (node != nullptr) { return parse_u32_text(node->get_data(), out); }
+        if (parser.parse(raw.c_str(), raw.size())) {
+            if (auto* node = parser.find_obj("value"); node != nullptr) {
+                if (parse_u32_text(node->get_data(), out) == 0) { return 0; }
+            }
+            if (auto* node = parser.find_obj("mon_osd_down_out_interval"); node != nullptr) {
+                if (parse_u32_text(node->get_data(), out) == 0) { return 0; }
+            }
         }
-        return parse_u32_text(outs, out);
+        if (parse_u32_text(raw, out) == 0) { return 0; }
+        if (parse_u32_text(strip_json_quotes(raw), out) == 0) { return 0; }
+        if (parse_u32_text(outs, out) == 0) { return 0; }
+
+        // 解析不出来时把原始返回打出来, 否则只看到 "(5) input/output error" 无从定位.
+        AGENT_LOG(logger, ::agent::LogLevel::ERROR,
+                  "unexpected config get reply: rdata='" + raw + "' outs='" + outs + "'");
+        return -EIO;
     }
 
     void apply_down_out_interval(int32_t result, uint32_t value)

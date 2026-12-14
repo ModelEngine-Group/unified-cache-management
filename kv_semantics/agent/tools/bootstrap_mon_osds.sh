@@ -21,6 +21,10 @@ MON_OSD_MIN_UP_RATIO=0
 MON_OSD_MIN_IN_RATIO=0
 # 每个PG允许的最大OSD数
 MON_MAX_PG_PER_OSD=2048
+# 新建 OSD 的 mon caps: 在 OSD 默认 profile 基础上追加一条 config get,
+# 供 kv agent 读取 mon_osd_down_out_interval 用。
+# 若某些版本的 profile 解析会覆盖后续 grant 导致不生效, 可退化为 'allow *'。
+OSD_MON_CAPS='allow profile osd, allow command "config get"'
 
 # 源码构建目录下通常都是build/lib 留空时按当前目录自动设置
 ERASURE_CODE_DIR=""
@@ -338,6 +342,16 @@ for ((index = 0; index < OSD_COUNT; index++)); do
     [[ "$created_id" == "$osd_id" ]] || \
         die "注册osd.$osd_id 后返回了意外 ID：$created_id"
 
+    # 授予该 OSD 查询 mon 配置的权限。必须在这里做: 此时 agent 还没认证,
+    # 不存在"改完 caps 后已建立的 MON 会话不会刷新"的问题。
+    # 注意 auth caps 是整体替换, 三个 daemon 类型都要写明, 漏写会被清空。
+    if ! timeout 10 "${CEPH_ARGS[@]}" auth caps "osd.$osd_id" \
+        mon "$OSD_MON_CAPS" \
+        osd 'allow *' \
+        mgr 'allow profile osd'; then
+        die "为 osd.$osd_id 授予 config get 权限失败或者超时"
+    fi
+
     if ! timeout 10 "${CEPH_ARGS[@]}" osd out "$osd_id" >/dev/null; then
         die "将注册的osd.$osd_id 标记为ou失败或者超时"
     fi
@@ -356,6 +370,7 @@ done
     printf 'mon_osd_min_up_ratio = &s\n' "$MON_OSD_MIN_UP_RATIO"
     printf 'mon_osd_min_in_ratio = &s\n' "$MON_OSD_MIN_IN_RATIO"
     printf 'mon_max_pg_per_osd = &s\n' "$MON_MAX_PG_PER_OSD"
+    printf 'osd_mon_caps = %s\n' "$OSD_MON_CAPS"
 
     printf '\nOSD:\n'
     for ((index = 0; index < OSD_COUNT; index++)); do
