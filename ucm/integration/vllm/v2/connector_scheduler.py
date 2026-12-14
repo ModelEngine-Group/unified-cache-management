@@ -11,12 +11,8 @@ from typing import TYPE_CHECKING
 from ucm.integration.vllm.request_hasher import RequestHasher
 from ucm.logger import init_logger
 
-from .dispatch_planner import (
-    build_dispatch_plans as _build_dispatch_plans,
-)
-from .dispatch_planner import (
-    build_state_dump_plans as _build_state_dump_plans,
-)
+from .dispatch_planner import build_dispatch_plans as _build_dispatch_plans
+from .dispatch_planner import build_state_dump_plans as _build_state_dump_plans
 from .kv_cache_spec import RestorePolicy, groups_by_restore_policy
 from .protocol import RequestMetadata, UCMConnectorMetadata, UCMDispatchPlan
 from .runtime import (
@@ -524,11 +520,7 @@ class UCMConnectorScheduler:
                 self._close_finished_request(request_id, request_state)
 
     def _close_finished_request(self, request_id: str, state: RequestState) -> None:
-        if (
-            state.finished
-            and state.async_load is None
-            and state.pending_job_count == 0
-        ):
+        if state.finished and state.async_load is None and state.pending_job_count == 0:
             del self._request_states[request_id]
 
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:

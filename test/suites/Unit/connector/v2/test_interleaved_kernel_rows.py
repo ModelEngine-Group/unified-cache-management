@@ -41,9 +41,7 @@ def test_interleaved_kernel_rows(with_value):
             segment.base_ptr,
             segment.payload_bytes,
             segment.block_stride_bytes,
-        ) == (
-            storage.data_ptr(), stride, stride
-        )
+        ) == (storage.data_ptr(), stride, stride)
     else:
         assert len(view.segments) == rows
         assert [segment.base_ptr for segment in view.segments] == [

@@ -690,10 +690,10 @@ void CacheWorker::Settle(LoadRecord* record, std::size_t blockIdx, bool ok, cons
     if (!ok) {
         record->allOk = false;
         if (record->failure.empty()) {
-            record->failure = detail.empty()
-                                  ? fmt::format("block {} failed on its {}", blockIdx, leg)
-                                  : fmt::format("block {} failed on its {} ({})", blockIdx, leg,
-                                                detail);
+            record->failure =
+                detail.empty()
+                    ? fmt::format("block {} failed on its {}", blockIdx, leg)
+                    : fmt::format("block {} failed on its {} ({})", blockIdx, leg, detail);
         }
     }
     // The record itself is not erased here: the loops calling into

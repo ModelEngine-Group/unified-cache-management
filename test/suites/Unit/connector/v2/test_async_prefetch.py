@@ -121,7 +121,6 @@ def test_async_load_without_local_io_still_reports_receiving(prepare_failed):
         UCMConnectorMetadata,
     )
     from ucm.integration.vllm.v2.runtime import ParallelRank
-
     from ucm.integration.vllm.v2.store_client import PreparedJob
 
     worker = make_worker(ParallelRank())

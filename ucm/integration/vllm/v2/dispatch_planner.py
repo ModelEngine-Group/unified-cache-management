@@ -145,9 +145,7 @@ def _build_state_load_plan(
     )
     token_starts = np.asarray([chunk_index * spec.chunk_size], dtype=np.uint64)
     running_block_ids = tuple(
-        _select_state_block_id(
-            group, block_tables[group.group_id], running_token_index
-        )
+        _select_state_block_id(group, block_tables[group.group_id], running_token_index)
         for group in groups
     )
     # Async loads have no scheduled tokens yet (running_token_index ==

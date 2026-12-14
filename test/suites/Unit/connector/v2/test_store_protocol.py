@@ -772,6 +772,8 @@ def test_start_load_kv_leaves_attention_gets_for_layer_hooks():
 
 @pytest.mark.parametrize("failure", ["submit", "poll"])
 def test_dump_reports_failure_after_async_completion(failure):
+    from contextlib import nullcontext
+
     from ucm.integration.vllm.v2.connector_scheduler import (
         RequestMetadata,
         UCMConnectorMetadata,
@@ -783,8 +785,6 @@ def test_dump_reports_failure_after_async_completion(failure):
     )
     from ucm.integration.vllm.v2.runtime import ParallelRank
     from ucm.integration.vllm.v2.store_client import StoreIOError, TransferTask
-
-    from contextlib import nullcontext
 
     worker = object.__new__(UCMConnectorWorker)
     worker._parallel_rank = ParallelRank()

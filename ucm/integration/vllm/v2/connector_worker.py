@@ -455,9 +455,7 @@ class UCMConnectorWorker:
             use_sub_job = layer_id is not None or len(batch_groups) > 1
             try:
                 for group_batches in batch_groups:
-                    self._submit_dump(
-                        dump_job, group_batches, is_layerwise=use_sub_job
-                    )
+                    self._submit_dump(dump_job, group_batches, is_layerwise=use_sub_job)
             except Exception:
                 self._failed_dump_jobs.add(dump_job.job_id)
                 logger.warning(

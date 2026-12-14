@@ -292,8 +292,7 @@ private:
      * two machines it owns, and spins while any leg is in flight -- an idle
      * reactor is the only thing that sleeps. */
     void ReactorLoop(std::unique_ptr<Transfer::DmaEngine> relayEngine,
-                     Transfer::DmaEngine::InitParam relayParam,
-                     std::promise<Status> started);
+                     Transfer::DmaEngine::InitParam relayParam, std::promise<Status> started);
     void DrainSubmits(Transfer::DmaEngine& relayEngine);
     void StartJob(std::unique_ptr<LoadRecord> record, Transfer::DmaEngine& relayEngine);
     void SubmitLowerBatch(LoadRecord* record, const std::vector<std::size_t>& owned,
