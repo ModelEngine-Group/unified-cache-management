@@ -1,0 +1,44 @@
+put tenant 1111111111111111 0 512 hello world
+put tenant 2222222222222222 0 512 npu kv test
+put tenant 3333333333333333 1024 8192
+put batch ns tenant
+5555555555555555 0 512 five by five
+7777777777777777 0 512
+/batch
+put batch ns=tenant num=4 offset=0 length=512 key_random_id=42
+/batch
+
+sleep 1
+
+get tenant 1111111111111111 0 512
+get tenant 2222222222222222 0 512
+get batch ns=tenant
+5555555555555555 0 512
+7777777777777777 0 512
+3333333333333333 1024 8192
+/batch
+get batch ns=tenant num=4 offset=0 length=512 key_random_id=42
+/batch
+
+sleep 1
+
+exist tenant 2222222222222222
+exist batch ns=tenant
+1111111111111111
+2222222222222222
+3333333333333333
+/batch
+exist batch ns=tenant num=4 key_random_id=42
+/batch
+
+sleep 1
+
+delete tenant 3333333333333333
+delete batch ns=tenant
+2222222222222222
+1111111111111111
+5555555555555555
+7777777777777777
+/batch
+delete batch ns=tenant num=4 key_random_id=42
+/batch

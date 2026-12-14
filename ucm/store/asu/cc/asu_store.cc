@@ -198,7 +198,7 @@ kv::TransportConfig BuildTransportConfig(const Config& config, std::size_t index
     // Set for all backends including fake. Guard the index: when asu_config_path is
     // used, CheckConfig does not require kv_ns_ids and this built config is discarded
     // right after, but indexing an empty vector here would be undefined behaviour.
-    const auto kvNsIndex = config.uniqueId.find("_fawa_wa") == std::string::npos ? 0 : 1;
+    const std::size_t kvNsIndex = config.uniqueId.find("_fawa_wa") == std::string::npos ? 0 : 1;
     if (kvNsIndex < config.kvNsIds.size()) {
         transportConfig.attrs["kv_ns_id"] = std::to_string(config.kvNsIds[kvNsIndex]);
     }
@@ -260,7 +260,7 @@ void ApplyNidsAttrs(const Config& config, kv::KvClientConfig& asuConfig)
     // AsuStore never passes IoOptions::kvns, so the namespace comes from kv_ns_ids with
     // the same selection rule as the transport path. NIDS does not require one.
     if (!config.kvNsIds.empty()) {
-        const auto kvNsIndex = config.uniqueId.find("_fawa_wa") == std::string::npos ? 0 : 1;
+        const std::size_t kvNsIndex = config.uniqueId.find("_fawa_wa") == std::string::npos ? 0 : 1;
         if (kvNsIndex < config.kvNsIds.size()) {
             asuConfig.attrs.emplace("nids.kv_ns_id", std::to_string(config.kvNsIds[kvNsIndex]));
         }

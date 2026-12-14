@@ -262,6 +262,17 @@ UC::Detail::Dictionary MakeBaseConfig()
     return config;
 }
 
+// BuildKvClientConfig takes the typed Config, not a Dictionary; mirror the
+// nids-relevant subset of MakeBaseConfig for the direct-config tests below.
+UC::AsuStore::Config MakeNidsAsuConfig()
+{
+    UC::AsuStore::Config config;
+    config.backend = "nids";
+    config.nidsMainConfigPath = "/tmp/nids-main.conf";
+    config.kvNsIds = {100};
+    return config;
+}
+
 UC::Detail::TaskDesc MakeTask(const UC::Detail::BlockId& block, void* addr)
 {
     UC::Detail::TaskDesc task;
@@ -646,10 +657,8 @@ TEST(UCAsuStoreTest, RejectsUnknownBackend)
 
 TEST(UCAsuStoreTest, PropagatesDeviceIdToNidsBackend)
 {
-    auto config = MakeBaseConfig();
-    config.Set("asu_backend", std::string{"nids"});
-    config.Set("asu_nids_main_config_path", std::string{"/tmp/nids-main.conf"});
-    config.SetNumber("device_id", 3);
+    auto config = MakeNidsAsuConfig();
+    config.deviceId = 3;
 
     const auto asuConfig = UC::AsuStore::BuildKvClientConfig(config);
     EXPECT_EQ(asuConfig.backend, kv::KvClientBackend::NIDS);
@@ -659,10 +668,8 @@ TEST(UCAsuStoreTest, PropagatesDeviceIdToNidsBackend)
 
 TEST(UCAsuStoreTest, OmitsNegativeDeviceIdForNidsBackend)
 {
-    auto config = MakeBaseConfig();
-    config.Set("asu_backend", std::string{"nids"});
-    config.Set("asu_nids_main_config_path", std::string{"/tmp/nids-main.conf"});
-    config.SetNumber("device_id", -1);
+    auto config = MakeNidsAsuConfig();
+    config.deviceId = -1;
 
     // A negative id means "follow the current ACL device" (scheduler / PP>0 stages),
     // so the key stays absent and the client's fallback chain applies.
@@ -672,9 +679,7 @@ TEST(UCAsuStoreTest, OmitsNegativeDeviceIdForNidsBackend)
 
 TEST(UCAsuStoreTest, UsesKvNamespaceListForNidsBackend)
 {
-    auto config = MakeBaseConfig();
-    config.Set("asu_backend", std::string{"nids"});
-    config.Set("asu_nids_main_config_path", std::string{"/tmp/nids-main.conf"});
+    auto config = MakeNidsAsuConfig();
 
     const auto asuConfig = UC::AsuStore::BuildKvClientConfig(config);
     ASSERT_EQ(asuConfig.attrs.count("nids.kv_ns_id"), 1U);
@@ -683,11 +688,9 @@ TEST(UCAsuStoreTest, UsesKvNamespaceListForNidsBackend)
 
 TEST(UCAsuStoreTest, UsesSecondNamespaceForFawaWaWithNids)
 {
-    auto config = MakeBaseConfig();
-    config.Set("asu_backend", std::string{"nids"});
-    config.Set("asu_nids_main_config_path", std::string{"/tmp/nids-main.conf"});
-    config.Set("unique_id", std::string{"engine_fawa_wa"});
-    config.Set("kv_ns_ids", std::vector<ssize_t>{100, 101});
+    auto config = MakeNidsAsuConfig();
+    config.uniqueId = "engine_fawa_wa";
+    config.kvNsIds = {100, 101};
 
     const auto asuConfig = UC::AsuStore::BuildKvClientConfig(config);
     ASSERT_EQ(asuConfig.attrs.count("nids.kv_ns_id"), 1U);
