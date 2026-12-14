@@ -156,6 +156,17 @@ Status AsuTransportImpl::Init(const TransportConfig& config,
             config_.batchStoreIoNum, config_.batchLoadIoNum, config_.deleteIoNum,
             config_.queryIoNum);
 
+    for (const auto& cap : serverCapabilities) {
+        if (cap.batchValueMaxBytes != 0 &&
+            (batchValueMaxBytes_ == 0 || cap.batchValueMaxBytes < batchValueMaxBytes_)) {
+            batchValueMaxBytes_ = cap.batchValueMaxBytes;
+        }
+        if (cap.singleValueMaxBytes != 0 &&
+            (singleValueMaxBytes_ == 0 || cap.singleValueMaxBytes < singleValueMaxBytes_)) {
+            singleValueMaxBytes_ = cap.singleValueMaxBytes;
+        }
+    }
+
     connManager_->StartRecoverLoop();
 
     taskExecutor_ = std::make_unique<TransportTaskExecutor>(config_, transProvider_, connManager_);
@@ -291,6 +302,42 @@ Status AsuTransportImpl::Submit(const TransportTaskPtr& task)
     task->entryStatus.assign(entryCount, Status::OK());
     // The task total deadline comes from the structured RetryConfig section;
     // the client Wait timeout is a separate concept.
+
+    if (IsEntryBatchOp(task->opType) && !task->entries.empty()) {
+        const std::uint64_t mdtsBytes =
+            (task->opType == AsuOpType::BATCH_STORE || task->opType == AsuOpType::BATCH_LOAD)
+                ? batchValueMaxBytes_
+                : singleValueMaxBytes_;
+        if (mdtsBytes != 0) {
+            for (std::size_t i = 0; i < task->entries.size(); ++i) {
+                const auto& entry = task->entries[i];
+                const std::uint64_t valueBytes = entry.buffer.region.size;
+                if (valueBytes > mdtsBytes) {
+                    KV_WARN(
+                        "AsuTransportImpl::Submit: entry[{}] value size {} exceeds "
+                        "server mdts limit {} (bsr_mdts), rejecting early",
+                        i, valueBytes, mdtsBytes);
+                    task->entryStatus[i] =
+                        Status::Error(StatusCode::INVALID_ARGUMENT,
+                                      "value size exceeds server mdts limit (bsr_mdts)");
+                }
+            }
+            bool allExceed = true;
+            for (const auto& s : task->entryStatus) {
+                if (s.ok()) {
+                    allExceed = false;
+                    break;
+                }
+            }
+            if (allExceed) {
+                task->finalStatus =
+                    Status::Error(StatusCode::INVALID_ARGUMENT,
+                                  "all entries exceed server mdts limit (bsr_mdts)");
+                return task->finalStatus;
+            }
+        }
+    }
+
     task->deadline = TaskDeadline(config_.retry.taskTimeoutMs);
     return SubmitTask(task);
 }

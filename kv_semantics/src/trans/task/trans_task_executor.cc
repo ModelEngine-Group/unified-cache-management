@@ -29,6 +29,9 @@
 #include <string>
 #include <utility>
 #include "conn/connection_internal.h"
+#ifdef UCM_ASU_ENABLE_HCCP_KV_OVER_ROCE_PROVIDER
+#include "hccp_kv_over_roce/hccp_kv_protocol.h"
+#endif
 #include "kv_metrics/metrics.h"
 #include "logger.h"
 #include "utils/trans_task_utils.h"
@@ -49,6 +52,14 @@ TransportTaskExecutor::TransportTaskExecutor(
       asuCompletionMetric_("kv_transport_node_task_completion_duration_seconds",
                            {{"node_id", std::to_string(config.nodeId)}})
 {
+#ifdef UCM_ASU_ENABLE_HCCP_KV_OVER_ROCE_PROVIDER
+    if (config_.providerType == TransProviderType::HCCP_KV_OVER_ROCE) {
+        protocolManager_ = CreateHccpProtocolManager();
+    } else
+#endif
+    {
+        protocolManager_ = std::make_unique<ProtocolManager>();
+    }
 }
 
 TransportTaskExecutor::~TransportTaskExecutor()
@@ -447,7 +458,7 @@ bool TransportTaskExecutor::Poll(const TransportTaskPtr& task)
                                         subBatchContext.channel->GetState() != ChannelState::ACTIVE;
             bool haveResponse = false;
             if (!channelDrained &&
-                protocolManager_.PollResponseCid(responseData, completedCid).ok() &&
+                protocolManager_->PollResponseCid(responseData, completedCid).ok() &&
                 completedCid != 0 && completedCid == subBatchContext.cid) {
                 haveResponse = true;
             }
@@ -456,7 +467,7 @@ bool TransportTaskExecutor::Poll(const TransportTaskPtr& task)
                 KvResponse response;
                 const auto batchNumber =
                     static_cast<std::uint16_t>(subBatchContext.entryStatus.size());
-                if (const auto status = protocolManager_.UnpackResponse(
+                if (const auto status = protocolManager_->UnpackResponse(
                         responseData, ToKvOpcode(subBatchContext.opType), batchNumber, response);
                     !status.ok()) {
                     // 解码本身失败按兜底换链（未知 raw 不折叠成 IO_ERROR）。
@@ -703,7 +714,7 @@ Status TransportTaskExecutor::PrepareRetryRequest(TransportSubBatchContext& subB
                                         subBatchContext.flagBuffer.tokenId);
 
     // 新 send buffer 并重打包 SQE。
-    const auto packedSize = protocolManager_.GetPackedSize(opcode, *subBatchContext.request);
+    const auto packedSize = protocolManager_->GetPackedSize(opcode, *subBatchContext.request);
     status = sendBufferManager_.Allocate(packedSize, subBatchContext.sendSge);
     if (!status.ok()) {
         KV_ERROR("PrepareRetryRequest allocate send buffer failed cid={} packed_size={} code={}",
@@ -711,8 +722,8 @@ Status TransportTaskExecutor::PrepareRetryRequest(TransportSubBatchContext& subB
         return status;
     }
     status =
-        protocolManager_.PackRequest(reinterpret_cast<void*>(subBatchContext.sendSge.local_addr),
-                                     opcode, *subBatchContext.request);
+        protocolManager_->PackRequest(reinterpret_cast<void*>(subBatchContext.sendSge.local_addr),
+                                      opcode, *subBatchContext.request);
     if (!status.ok()) {
         auto freeStatus = sendBufferManager_.Free(subBatchContext.sendSge.slot_index);
         if (!freeStatus.ok()) {

@@ -174,6 +174,8 @@ typedef struct HccpKvRoceSendIoBatch {
     void* sendBuffer;
     void* flagBuffer;
     uint64_t len;
+    uint16_t expectedCid;
+    uint16_t reserved;
 } HccpKvRoceSendIoBatch;
 
 typedef struct HccpKvRoceServerCapabilities {
