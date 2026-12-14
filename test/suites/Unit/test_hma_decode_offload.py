@@ -5,7 +5,7 @@ import runpy
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Optional
+from typing import Any, Iterable, Optional
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -30,14 +30,29 @@ def hma():
     connector_tree = ast.parse(
         (ROOT / "ucm/integration/vllm/ucm_connector.py").read_text(encoding="utf-8-sig")
     )
-    helper_node = next(
+    direct_class = next(
         node
         for node in connector_tree.body
-        if isinstance(node, ast.FunctionDef)
-        and node.name == "_finished_decode_offload_tokens"
+        if isinstance(node, ast.ClassDef) and node.name == "UCMDirectConnector"
+    )
+    direct_methods = {
+        "_pin_dump_blocks",
+        "_reap_dump_batches",
+        "_collect_finished_dump_reqs",
+    }
+    base_nodes = [
+        node
+        for node in connector_tree.body
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef))
+        and node.name in {"_finished_decode_offload_tokens", "DumpBatch"}
+    ]
+    base_nodes.extend(
+        node
+        for node in direct_class.body
+        if getattr(node, "name", None) in direct_methods
     )
     tree = ast.parse(HMA_PATH.read_text(encoding="utf-8-sig"))
-    nodes = [helper_node]
+    nodes = list(base_nodes)
     for node in tree.body:
         if getattr(node, "name", None) in {
             "KVCacheGroupMeta",
@@ -67,15 +82,20 @@ def hma():
         "__name__": __name__,
         "dataclass": dataclass,
         "field": field,
+        "Any": Any,
+        "Iterable": Iterable,
         "Optional": Optional,
         "np": np,
         "logger": MagicMock(),
+        "ucmmetrics": MagicMock(),
         "RequestStatus": SimpleNamespace(
             PREEMPTED="PREEMPTED", FINISHED_ABORTED="FINISHED_ABORTED"
         ),
         "KVConnectorTransferResults": None,
     }
     exec(compile(module, str(HMA_PATH), "exec"), namespace)
+    for name in direct_methods:
+        setattr(namespace["UCMFAWAConnector"], name, namespace[name])
     return SimpleNamespace(**namespace)
 
 
@@ -112,6 +132,10 @@ def _make_fawa_connector(hma, *, use_decode_offload: bool, with_window: bool = T
     connector._pending_async_load_dispatches = {}
     connector._async_load_req_ids = set()
     connector._async_dump_req_ids = set()
+    connector._gpu_block_pool = None
+    connector._pinned_dump_batches = {}
+    connector._next_dump_batch_id = 0
+    connector._num_workers = 1
     connector._prefetch_hit_key_hotness = MagicMock()
     connector._lookup_external_hit_blocks = MagicMock(return_value=0)
     hasher_cls = runpy.run_path(str(ROOT / "ucm/integration/vllm/request_hasher.py"))[
@@ -418,8 +442,9 @@ def test_fawa_decode_offload_dumps_final_block_on_request_finished_and_clamps_eo
     worker._pending_fawa_loads = {}
     worker._failed_fawa_loads = set()
     worker._async_dump_req_ids = set()
+    worker._dump_batches = []
+    worker._finished_dumping_req_ids = set()
     worker._poll_pending_fawa_loads = lambda: set()
-    worker._drain_best_effort_dump_tasks = MagicMock()
     worker._rank_consistency = MagicMock()
     worker.wait_for_save = MagicMock(
         side_effect=lambda: (
@@ -431,3 +456,73 @@ def test_fawa_decode_offload_dumps_final_block_on_request_finished_and_clamps_eo
     assert worker.wait_for_save.call_count == 1
     assert sending == {"req-ok"}
     assert recving is None
+
+
+def test_fawa_final_decode_dump_pins_window_blocks_and_preserves_already_async(hma):
+    class _FakeBlock:
+        def __init__(self, block_id: int):
+            self.block_id = block_id
+            self.is_null = block_id == 0
+
+    class _FakePool:
+        def __init__(self):
+            self.blocks = [_FakeBlock(i) for i in range(32)]
+            self.touch_calls = []
+
+        def touch(self, blocks):
+            self.touch_calls.append([b.block_id for b in blocks])
+
+    connector = _make_fawa_connector(hma, use_decode_offload=True, with_window=True)
+    pool = _FakePool()
+    connector._gpu_block_pool = pool
+    connector._async_dump_req_ids.add("req-prev")
+
+    req_prev = SimpleNamespace(
+        request_id="req-prev",
+        status=None,
+        all_token_ids=list(range(10)),
+        num_prompt_tokens=10,
+        num_computed_tokens=10,
+        num_output_placeholders=0,
+    )
+    assert connector.request_finished_all_groups(req_prev, ([5], [6])) == (True, None)
+    assert "req-prev" not in connector._async_dump_req_ids
+
+    req_final = SimpleNamespace(
+        request_id="req-final",
+        status=None,
+        all_token_ids=list(range(17)),
+        num_prompt_tokens=10,
+        num_computed_tokens=17,
+        num_output_placeholders=1,
+    )
+    connector.requests_meta["req-final"] = hma.FAWARequestMeta(
+        ucm_block_ids=[],
+        num_token_ids=10,
+        token_processed=16,
+        vllm_block_ids=([10, 11], [20, 21]),
+        request=req_final,
+        next_dump_block=0,
+    )
+    assert connector.request_finished_all_groups(req_final, ([10, 11], [20, 21])) == (
+        True,
+        None,
+    )
+
+    meta = connector.build_connector_meta(
+        SimpleNamespace(
+            scheduled_new_reqs=[],
+            scheduled_cached_reqs=SimpleNamespace(
+                req_ids=[],
+                new_block_ids=[],
+                resumed_from_preemption=[],
+                num_computed_tokens=[],
+            ),
+            num_scheduled_tokens={},
+            finished_req_ids={"req-final"},
+            preempted_req_ids=None,
+        )
+    )
+    assert meta.dump_batch_id == 0
+    assert pool.touch_calls == [[20]]
+    assert not connector._async_dump_req_ids

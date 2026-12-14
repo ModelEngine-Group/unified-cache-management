@@ -3714,8 +3714,12 @@ def _async_fawa_worker(has_window=True, load_async=True):
     connector._async_load_timeout_s = 30
     connector._finished_async_load_req_ids = set()
     connector._invalid_block_ids = set()
-    connector._connector_worker_meta = SimpleNamespace(mark_failed=Mock())
-    connector._drain_best_effort_dump_tasks = Mock()
+    connector._connector_worker_meta = SimpleNamespace(
+        mark_failed=Mock(), completed_dump_batches={}
+    )
+    connector._reap_dump_batches = Mock()
+    connector._dump_batches = []
+    connector._finished_dumping_req_ids = set()
     connector._extract_fa_ptr = Mock(return_value=[])
     connector._extract_wa_ptr = Mock(return_value=[])
     # IDs deliberately overlap between groups: they cannot identify failures.
@@ -4052,11 +4056,14 @@ def test_fawa_records_submitted_save_bytes():
     connector.fa_store = object()
     connector.wa_store = object()
     connector.window_group_ids = [1]
-    connector._poll_completed_dump_tasks = lambda: None
+    connector._reap_dump_batches = lambda: None
+    connector.dump_owner_size = 1
+    connector.dump_owner_rank = 0
     connector.tp_size = 1
     connector.tp_rank = 0
     connector.wa_dump_block_wise = False
-    connector.tp_dump_tasks = {}
+    connector._async_dump_req_ids = set()
+    connector._dump_batches = []
     connector.file_size = {"FA": 100, "WA": 40}
     connector._extract_fa_ptr = lambda *args: np.zeros((1, 1), dtype=np.uint64)
     connector._extract_wa_ptr = lambda *args: np.zeros((1, 1), dtype=np.uint64)
@@ -4384,3 +4391,243 @@ def test_pipeline_dashboard_contains_only_performance_panels_with_chinese_hints(
         any("\u4e00" <= char <= "\u9fff" for char in panel["description"])
         for panel in all_panels
     )
+
+
+def test_dump_pin_metrics_defined_in_default_and_example_configs():
+    from ucm.default_metrics_config import DEFAULT_METRICS_CONFIG
+
+    expected_names = {
+        "connector_dump_pinned_blocks_total",
+        "connector_dump_unpinned_blocks_total",
+    }
+    default_counters = {
+        metric["name"]: metric for metric in DEFAULT_METRICS_CONFIG["counter"]
+    }
+    assert expected_names.issubset(default_counters.keys())
+
+    yaml_text = (REPO_ROOT / "examples" / "metrics" / "metrics_configs.yaml").read_text(
+        encoding="utf-8"
+    )
+    for name in expected_names:
+        assert f'- name: "{name}"' in yaml_text
+
+
+class _FakePinnedBlock:
+    def __init__(self, block_id: int):
+        self.block_id = block_id
+        self.ref_cnt = 1
+        self.is_null = block_id == 0
+
+
+class _FakeBlockPool:
+    def __init__(self, num_blocks: int = 16):
+        self.blocks = [_FakePinnedBlock(i) for i in range(num_blocks)]
+        self.null_block = self.blocks[0]
+        self.touch_calls = []
+        self.free_calls = []
+
+    def touch(self, blocks):
+        self.touch_calls.append([b.block_id for b in blocks])
+        for block in blocks:
+            block.ref_cnt += 1
+
+    def free_blocks(self, blocks):
+        self.free_calls.append([b.block_id for b in blocks])
+        for block in blocks:
+            block.ref_cnt -= 1
+
+
+def _make_direct_pin_scheduler(pool=None, *, enable_pin_blocks=True, num_workers=2):
+    from ucm.integration.vllm.ucm_connector import UCMDirectConnector
+
+    connector = object.__new__(UCMDirectConnector)
+    connector.enable_pin_blocks = enable_pin_blocks
+    connector._gpu_block_pool = None
+    connector._next_dump_batch_id = 0
+    connector._pinned_dump_batches = {}
+    connector._num_workers = num_workers
+    connector.requests_meta = {}
+    connector._rank_consistency = SimpleNamespace(
+        enabled=False,
+        apply_worker_meta=lambda meta: None,
+    )
+    if pool is not None:
+        connector.bind_gpu_block_pool(pool)
+    return connector
+
+
+def test_direct_connector_pin_unpin_lifecycle_and_metrics():
+    _reset_fakes()
+    from ucm.integration.vllm.ucm_connector import UCMWorkerMetadata
+
+    pool = _FakeBlockPool()
+    scheduler = _make_direct_pin_scheduler(pool, num_workers=2)
+    assert not scheduler.has_pending_push_work()
+
+    # Step 1: duplicates and null block 0 are ignored; blocks 2 and 5 are pinned.
+    batch1 = scheduler._pin_dump_blocks([0, 2, 5, 2])
+    assert batch1 == 0
+    assert pool.touch_calls == [[2, 5]]
+    assert pool.blocks[2].ref_cnt == 2
+    assert pool.blocks[5].ref_cnt == 2
+    assert scheduler.has_pending_push_work()
+
+    # Step 2: overlaps step 1 with block 5 (ref_cnt -> 3) and block 6 (ref_cnt -> 2).
+    batch2 = scheduler._pin_dump_blocks([5, 6])
+    assert batch2 == 1
+    assert pool.touch_calls == [[2, 5], [5, 6]]
+    assert pool.blocks[5].ref_cnt == 3
+    assert pool.blocks[6].ref_cnt == 2
+
+    # Step 3: empty block list still issues a batch id without touching the pool.
+    batch3 = scheduler._pin_dump_blocks([0])
+    assert batch3 == 2
+    assert len(pool.touch_calls) == 2
+
+    assert fake_ucmmetrics.updated == [
+        {"connector_dump_pinned_blocks_total": 2},
+        {"connector_dump_pinned_blocks_total": 2},
+    ]
+
+    # Only worker 0 reports batch 0 & 2 -> still pinned.
+    w0 = UCMWorkerMetadata(completed_dump_batches={0: 1, 2: 1})
+    scheduler.update_connector_output(SimpleNamespace(kv_connector_worker_meta=w0))
+    assert pool.free_calls == []
+    assert 0 in scheduler._pinned_dump_batches
+    assert 2 in scheduler._pinned_dump_batches
+
+    # Worker 1 reports batch 0 & 2, and both workers report batch 1 aggregated.
+    w1 = UCMWorkerMetadata(completed_dump_batches={0: 1, 2: 1, 1: 1})
+    w2 = UCMWorkerMetadata(completed_dump_batches={1: 1})
+    aggregated = w1.aggregate(w2)
+    scheduler.update_connector_output(
+        SimpleNamespace(kv_connector_worker_meta=aggregated)
+    )
+
+    assert pool.free_calls == [[2, 5], [5, 6]]
+    assert pool.blocks[2].ref_cnt == 1
+    assert pool.blocks[5].ref_cnt == 1
+    assert pool.blocks[6].ref_cnt == 1
+    assert not scheduler.has_pending_push_work()
+    assert fake_ucmmetrics.updated == [
+        {"connector_dump_pinned_blocks_total": 2},
+        {"connector_dump_pinned_blocks_total": 2},
+        {"connector_dump_unpinned_blocks_total": 2},
+        {"connector_dump_unpinned_blocks_total": 2},
+    ]
+
+
+def test_direct_connector_pin_disabled_and_dispatcher_forwarding():
+    _reset_fakes()
+    from ucm.integration.vllm.ucm_connector import UCMConnector
+
+    pool = _FakeBlockPool()
+    scheduler = _make_direct_pin_scheduler(pool, enable_pin_blocks=False)
+    assert scheduler._pin_dump_blocks([1, 2]) is None
+    assert pool.touch_calls == []
+    assert fake_ucmmetrics.updated == []
+
+    dispatcher = object.__new__(UCMConnector)
+    dispatcher.connector = _make_direct_pin_scheduler(num_workers=1)
+    dispatcher.bind_gpu_block_pool(pool)
+    assert dispatcher.connector._gpu_block_pool is pool
+    assert not dispatcher.has_pending_push_work()
+    dispatcher.connector._pin_dump_blocks([3])
+    assert dispatcher.has_pending_push_work()
+
+
+def test_fawa_pinned_and_unpinned_dump_batch_lifecycle():
+    _reset_fakes()
+    from ucm.integration.vllm.hma_connector import (
+        UCMFAWAConnector,
+        UCMFAWAConnectorMetadata,
+    )
+    from ucm.integration.vllm.ucm_connector import DumpBatchTask, UCMWorkerMetadata
+
+    worker = object.__new__(UCMFAWAConnector)
+    worker._dump_batches = []
+    worker._finished_dumping_req_ids = set()
+    worker._async_dump_req_ids = {"req-pinned", "req-unpinned"}
+    worker._pending_fawa_loads = {}
+    worker._finished_async_load_req_ids = set()
+    worker._failed_fawa_loads = set()
+    worker._connector_worker_meta = UCMWorkerMetadata()
+    waited_tasks = []
+    finished_dumps = []
+    destroyed_events = []
+    worker._rank_consistency = SimpleNamespace(
+        enabled=False,
+        wait_dump=lambda task: waited_tasks.append(task),
+        finish_dump=lambda req_ids: finished_dumps.append(set(req_ids)),
+        update_worker_meta=lambda meta: None,
+    )
+    worker.device = SimpleNamespace(
+        destroy_event_handle=lambda handle: destroyed_events.append(handle)
+    )
+
+    fa_done = {"done": False}
+    wa_raises = {"done": False}
+
+    fa_store = SimpleNamespace(check=lambda task: fa_done["done"])
+
+    def wa_check(task):
+        if wa_raises["done"]:
+            raise OSError("wa check failed")
+        return False
+
+    wa_store = SimpleNamespace(check=wa_check)
+    unpinned_store = SimpleNamespace(check=lambda task: False)
+
+    worker._register_dump_batch(
+        ("req-pinned",),
+        [
+            DumpBatchTask(
+                fa_store, "fa-task", event_handle=10, label="FA", key_count=1
+            ),
+            DumpBatchTask(
+                wa_store, "wa-task", event_handle=11, label="WA", key_count=1
+            ),
+        ],
+        dump_batch_id=7,
+    )
+    worker._register_dump_batch(
+        ("req-unpinned",),
+        [
+            DumpBatchTask(
+                unpinned_store,
+                "unpinned-task",
+                event_handle=12,
+                label="WA",
+                key_count=1,
+            ),
+        ],
+        dump_batch_id=None,
+    )
+
+    # handle_preemptions with no preempted reqs must host-wait only the unpinned batch.
+    worker.handle_preemptions(UCMFAWAConnectorMetadata())
+    assert waited_tasks == ["unpinned-task"]
+    assert destroyed_events == [12]
+    assert len(worker._dump_batches) == 1
+    assert worker._dump_batches[0].dump_batch_id == 7
+
+    # While FA/WA are still running, finished request is held and no batch is reported.
+    assert worker.get_finished({"req-pinned"}) == (None, None)
+    assert worker.build_connector_worker_meta() is None
+
+    # FA completes, WA still in flight -> batch 7 still not reported.
+    fa_done["done"] = True
+    assert worker.get_finished(set()) == (None, None)
+    assert destroyed_events == [12, 10]
+    assert worker.build_connector_worker_meta() is None
+
+    # WA check raises -> task is cleaned up, batch 7 is still reported so pin is freed,
+    # and req-pinned is finally returned in finished_sending.
+    wa_raises["done"] = True
+    assert worker.get_finished(set()) == ({"req-pinned"}, None)
+    assert destroyed_events == [12, 10, 11]
+    assert finished_dumps == [{"req-pinned"}]
+    meta = worker.build_connector_worker_meta()
+    assert meta is not None
+    assert meta.completed_dump_batches == {7: 1}
+    assert worker.build_connector_worker_meta() is None

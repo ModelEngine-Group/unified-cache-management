@@ -6,6 +6,7 @@ import re
 import time
 import uuid
 from collections import defaultdict
+from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from functools import wraps
@@ -85,7 +86,9 @@ if TYPE_CHECKING:
         PromMetricT,
     )
     from vllm.forward_context import ForwardContext
+    from vllm.v1.core.block_pool import BlockPool
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+    from vllm.v1.core.kv_cache_utils import KVCacheBlock
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
 
@@ -1615,6 +1618,9 @@ class MiniMaxM3KVCacheLayout(KVCacheLayout):
 class UCMConnectorMetadata(KVConnectorMetadata):
     request_meta: dict[str, RequestDispatchMeta] = field(default_factory=dict)
     preempted_req_ids: set[str] = field(default_factory=set)
+    # Set when the scheduler holds a block-pool reference on recyclable blocks
+    # this step dumps. Each worker reports the id once its dumps finish.
+    dump_batch_id: Optional[int] = None
 
 
 @dataclass
@@ -1623,6 +1629,29 @@ class PendingDumpTask:
     request_ids: set[str]
     event_handle: int = 0
     wait_for_save_start_ms: float = 0.0
+
+
+@dataclass
+class DumpBatchTask:
+    """One submitted async dump task tracked inside a per-step DumpBatch."""
+
+    store: UcmKVStoreBaseV1
+    task: Task
+    event_handle: int = 0
+    label: str = ""
+    key_count: int = 0
+    keepalive: tuple[Any, ...] = ()
+
+
+@dataclass
+class DumpBatch:
+    """Async dump tasks submitted for one scheduler step on this worker."""
+
+    request_ids: tuple[str, ...]
+    tasks: list[Any]
+    # None means recyclable blocks (FAWA window / HLA state) are not pinned,
+    # so handle_preemptions must host-wait before vLLM can reuse those blocks.
+    dump_batch_id: Optional[int] = None
 
 
 @dataclass
@@ -1647,6 +1676,8 @@ class UCMWorkerMetadata(KVConnectorWorkerMetadata):
     dump_succeeded_blocks: set[bytes] = field(default_factory=set)
     # Per-stage dump success while aggregating: a flat set cannot fold per stage.
     dump_succeeded_by_stage: dict[int, set[bytes]] = field(default_factory=dict)
+    # Dump batch id -> number of workers that finished the batch's dumps.
+    completed_dump_batches: dict[int, int] = field(default_factory=dict)
 
     def mark_failed(self, req_id: str) -> None:
         """Record a failed load request from this worker."""
@@ -1663,6 +1694,10 @@ class UCMWorkerMetadata(KVConnectorWorkerMetadata):
         self.load_failed_reqs.update(other.load_failed_reqs)
         self.missing_reqs.update(other.missing_reqs)
         self.missing_blocks.update(other.missing_blocks)
+        for dump_batch_id, num_reports in other.completed_dump_batches.items():
+            self.completed_dump_batches[dump_batch_id] = (
+                self.completed_dump_batches.get(dump_batch_id, 0) + num_reports
+            )
         # Every PP stage reports the same keys (data is isolated by directory),
         # so each rule below spans all stages. Stages that dump disjoint keys
         # aggregate in their own subclass (HLAWorkerMetadata).
@@ -1762,9 +1797,19 @@ class UCMDirectConnector(KVConnectorBase_V1):
         )
         self.unique_id = self.engine_id
         self.enable_event_sync = self.launch_config.get("enable_event_sync", True)
+        self.enable_pin_blocks = self.launch_config.get("enable_pin_blocks", True)
         self.enable_record_traces = self.launch_config.get(
             "enable_record_traces", False
         )
+        # Scheduler side: dump batch id -> (pinned blocks, workers yet to report).
+        self._gpu_block_pool: Optional["BlockPool"] = None
+        self._next_dump_batch_id = 0
+        self._pinned_dump_batches: dict[int, tuple[list["KVCacheBlock"], int]] = {}
+        self._num_workers = vllm_config.parallel_config.world_size
+        # Worker side: batches with unfinished dumps, and finished requests
+        # held until their dump batches finish.
+        self._dump_batches: list[DumpBatch] = []
+        self._finished_dumping_req_ids: set[str] = set()
         self._skip_null_vllm_blocks = False
 
         self.chunk_size = self.block_size
@@ -2970,11 +3015,175 @@ class UCMDirectConnector(KVConnectorBase_V1):
         self._invalid_block_ids = set()
         return res
 
+    def bind_gpu_block_pool(self, gpu_block_pool: "BlockPool") -> None:
+        """Bind vLLM's block pool so recyclable blocks can be pinned while dumping."""
+        if self.enable_pin_blocks:
+            self._gpu_block_pool = gpu_block_pool
+            logger.info(
+                "%s dump blocks are pinned until their dumps finish.",
+                type(self).__name__,
+            )
+        else:
+            logger.info(
+                "%s block pinning is disabled; dumps are host-waited before "
+                "blocks are reused.",
+                type(self).__name__,
+            )
+
+    def has_pending_push_work(self) -> bool:
+        """Keep the engine stepping until every pinned dump batch is released."""
+        return bool(self._pinned_dump_batches)
+
+    def _pin_dump_blocks(self, block_ids: Iterable[int]) -> Optional[int]:
+        """Pin recyclable vLLM blocks for one step's async dumps.
+
+        Returns a batch id even when ``block_ids`` has no pinnable blocks so
+        workers know pinning is active for this step and do not host-wait
+        non-preempted dumps.
+        """
+        if self._gpu_block_pool is None:
+            return None
+        pinned_blocks: list["KVCacheBlock"] = []
+        seen: set[int] = set()
+        for block_id in block_ids:
+            if block_id in seen:
+                continue
+            seen.add(block_id)
+            block = self._gpu_block_pool.blocks[block_id]
+            if not block.is_null:
+                pinned_blocks.append(block)
+        if pinned_blocks:
+            self._gpu_block_pool.touch(pinned_blocks)
+            ucmmetrics.update_stats(
+                {"connector_dump_pinned_blocks_total": float(len(pinned_blocks))}
+            )
+        dump_batch_id = self._next_dump_batch_id
+        self._next_dump_batch_id += 1
+        self._pinned_dump_batches[dump_batch_id] = (
+            pinned_blocks,
+            self._num_workers,
+        )
+        return dump_batch_id
+
+    def _register_dump_batch(
+        self,
+        request_ids: tuple[str, ...],
+        tasks: list[Any],
+        dump_batch_id: Optional[int],
+    ) -> None:
+        """Track a step's submitted async dump tasks on the worker.
+
+        A batch with an id is tracked even without tasks: the scheduler waits
+        for a report from every worker, including a rank whose slice is empty.
+        """
+        if tasks or dump_batch_id is not None:
+            self._dump_batches.append(DumpBatch(request_ids, tasks, dump_batch_id))
+
+    def _reap_dump_batches(
+        self,
+        preempted_req_ids: Optional[set[str]] = None,
+        *,
+        wait_all: bool = False,
+    ) -> None:
+        """Finish completed dump tasks and report batches with none left.
+
+        Batches are polled unless ``wait_all`` is True or ``preempted_req_ids``
+        is given. The preemption hook passes it right before vLLM may reuse
+        freed blocks, so a batch is host-waited there if it holds a preempted
+        request, whose blocks are freed at once, or if its recyclable blocks
+        are not pinned. Dump failures are logged and counted instead of raised.
+        """
+        in_flight_batches: list[DumpBatch] = []
+        for batch in self._dump_batches:
+            host_wait = wait_all or (
+                preempted_req_ids is not None
+                and (
+                    batch.dump_batch_id is None
+                    or not preempted_req_ids.isdisjoint(batch.request_ids)
+                )
+            )
+            in_flight_tasks: list[Any] = []
+            for dump_task in batch.tasks:
+                if host_wait:
+                    task_done = True
+                else:
+                    try:
+                        task_done = dump_task.store.check(dump_task.task)
+                    except Exception as e:
+                        # Nothing else ends a pinned task, so end it here or
+                        # its blocks stay pinned. The wait below can block if
+                        # the task is in fact still running.
+                        logger.error(
+                            "Check dump task failed; external cache may miss. "
+                            f"label={dump_task.label}, keys={dump_task.key_count}, "
+                            f"{type(e).__name__}: {e}"
+                        )
+                        task_done = True
+
+                if task_done:
+                    try:
+                        self._rank_consistency.wait_dump(dump_task.task)
+                    except Exception as e:
+                        logger.error(
+                            "Best-effort dump task failed; external cache may miss. "
+                            f"label={dump_task.label}, keys={dump_task.key_count}, "
+                            f"{type(e).__name__}: {e}"
+                        )
+                        self._record_counter("connector_dump_wait_errors_total")
+                    finally:
+                        if dump_task.event_handle and self.device is not None:
+                            self.device.destroy_event_handle(dump_task.event_handle)
+                else:
+                    in_flight_tasks.append(dump_task)
+
+            batch.tasks = in_flight_tasks
+            if in_flight_tasks:
+                in_flight_batches.append(batch)
+            elif batch.dump_batch_id is not None:
+                self._connector_worker_meta.completed_dump_batches[
+                    batch.dump_batch_id
+                ] = 1
+        self._dump_batches = in_flight_batches
+
+    def _handle_pinned_preemptions(
+        self,
+        kv_connector_metadata: KVConnectorMetadata | set[str],
+    ) -> None:
+        """Drain preempted (or unpinned) dump batches and retire their tracking."""
+        preempted_req_ids = (
+            kv_connector_metadata
+            if isinstance(kv_connector_metadata, set)
+            else getattr(kv_connector_metadata, "preempted_req_ids", None)
+        )
+        self._reap_dump_batches(preempted_req_ids or set())
+        if preempted_req_ids:
+            self._rank_consistency.finish_dump(preempted_req_ids)
+            self._async_dump_req_ids.difference_update(preempted_req_ids)
+            self._finished_dumping_req_ids.difference_update(preempted_req_ids)
+
+    def _collect_finished_dump_reqs(self, finished_req_ids: set[str]) -> set[str]:
+        """Reap completed dumps and return finished requests whose dumps ended."""
+        self._reap_dump_batches()
+        tracked_finished = finished_req_ids & self._async_dump_req_ids
+        self._finished_dumping_req_ids.update(tracked_finished)
+        dumping_req_ids = {
+            request_id
+            for batch in self._dump_batches
+            for request_id in batch.request_ids
+        }
+        dump_done_req_ids = self._finished_dumping_req_ids - dumping_req_ids
+        self._finished_dumping_req_ids -= dump_done_req_ids
+        self._async_dump_req_ids.difference_update(dump_done_req_ids)
+        if dump_done_req_ids:
+            self._rank_consistency.finish_dump(dump_done_req_ids)
+        return dump_done_req_ids
+
     def build_connector_worker_meta(self) -> UCMWorkerMetadata | None:
         """Return worker events accumulated since the last call."""
         if (
             not self._rank_consistency.enabled
             and not self._connector_worker_meta.load_failed_reqs
+            and not self._connector_worker_meta.completed_dump_batches
         ):
             return None
         self._rank_consistency.update_worker_meta(self._connector_worker_meta)
@@ -3007,6 +3216,28 @@ class UCMDirectConnector(KVConnectorBase_V1):
                 # for other failure, pop metadata so won't dump for the request
                 logger.info(f"Request {req_id} failed to load, skip caching.")
                 self.requests_meta.pop(req_id, None)
+        for dump_batch_id, num_reports in meta.completed_dump_batches.items():
+            batch = self._pinned_dump_batches.get(dump_batch_id)
+            if batch is None:
+                continue
+            pinned_blocks, num_pending_workers = batch
+            num_pending_workers -= num_reports
+            if num_pending_workers > 0:
+                self._pinned_dump_batches[dump_batch_id] = (
+                    pinned_blocks,
+                    num_pending_workers,
+                )
+            else:
+                del self._pinned_dump_batches[dump_batch_id]
+                if pinned_blocks:
+                    self._gpu_block_pool.free_blocks(pinned_blocks)
+                    ucmmetrics.update_stats(
+                        {
+                            "connector_dump_unpinned_blocks_total": float(
+                                len(pinned_blocks)
+                            )
+                        }
+                    )
 
     def request_finished(
         self,
@@ -4825,6 +5056,15 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
     @_record_connector_interface_duration
     def update_connector_output(self, connector_output: KVConnectorOutput):
         return self.connector.update_connector_output(connector_output)
+
+    def bind_gpu_block_pool(self, gpu_block_pool: "BlockPool") -> None:
+        bind = getattr(self.connector, "bind_gpu_block_pool", None)
+        if bind is not None:
+            bind(gpu_block_pool)
+
+    def has_pending_push_work(self) -> bool:
+        has_pending = getattr(self.connector, "has_pending_push_work", None)
+        return bool(has_pending()) if has_pending is not None else False
 
     @_record_connector_interface_duration
     def clear_connector_metadata(self) -> None:

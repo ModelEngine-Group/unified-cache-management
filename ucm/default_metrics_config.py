@@ -459,6 +459,14 @@ _COUNTER_METRICS = [
         "Number of connector dump wait failures",
     ),
     (
+        "connector_dump_pinned_blocks_total",
+        "Number of vLLM KV cache blocks pinned while async dumps are in flight",
+    ),
+    (
+        "connector_dump_unpinned_blocks_total",
+        "Number of vLLM KV cache blocks unpinned after async dumps complete",
+    ),
+    (
         "dramstore_lookup_tasks_submitted_total",
         "DramStore lookup: tasks submitted",
     ),

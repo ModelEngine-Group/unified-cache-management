@@ -280,7 +280,7 @@ def _run_wait_for_save(owner_rank, owner_size, *, wa_block_wise):
         submitted[label] = (list(keys), blocks_by_request)
         return NS(key_count=len(keys))
 
-    metadata = NS(request_meta=_requests())
+    metadata = NS(request_meta=_requests(), dump_batch_id=None)
     connector = NS(
         fa_group_ids=[0],
         window_group_ids=[1],
@@ -290,11 +290,14 @@ def _run_wait_for_save(owner_rank, owner_size, *, wa_block_wise):
         wa_dump_block_wise=wa_block_wise,
         dump_owner_rank=owner_rank,
         dump_owner_size=owner_size,
-        tp_dump_tasks={},
+        _dump_batches=[],
         _async_dump_req_ids=set(),
         file_size={"FA": 1, "WA": 1},
         _get_connector_metadata=lambda: metadata,
-        _poll_completed_dump_tasks=lambda: None,
+        _reap_dump_batches=lambda: None,
+        _register_dump_batch=lambda req_ids, tasks, batch_id: connector._dump_batches.append(
+            NS(request_ids=req_ids, tasks=tasks, dump_batch_id=batch_id)
+        ),
         _extract_fa_ptr=extract_fa,
         _extract_wa_ptr=extract_wa,
         _get_event_handle=lambda: 1,
@@ -362,14 +365,17 @@ def test_single_owner_dumps_everything():
 def test_fawa_preempted_request_finished_before_next_schedule(owns_dump):
     worker_methods = {
         "handle_preemptions",
-        "_drain_best_effort_dump_tasks",
         "_poll_pending_fawa_loads",
         "get_finished",
         "get_transfer_results",
     }
     methods = _load_hma_methods(worker_methods | {"build_connector_meta"})
-    methods["UCMFAWAConnectorMetadata"] = lambda plans, preempted: NS(
-        request_meta=plans, preempted_req_ids=preempted
+    methods["UCMFAWAConnectorMetadata"] = (
+        lambda plans, preempted, dump_batch_id=None: NS(
+            request_meta=plans,
+            preempted_req_ids=preempted,
+            dump_batch_id=dump_batch_id,
+        )
     )
     methods["KVConnectorTransferResults"] = NS
     scheduler = NS(
@@ -377,8 +383,9 @@ def test_fawa_preempted_request_finished_before_next_schedule(owns_dump):
         _pending_async_load_dispatches={},
         _async_load_req_ids=set(),
         _async_dump_req_ids={"aborted"},
+        _gpu_block_pool=None,
     )
-    for name in ("request_finished", "request_finished_all_groups"):
+    for name in ("request_finished", "request_finished_all_groups", "_pin_dump_blocks"):
         method = _load_class_method(UCM_PATH, "UCMDirectConnector", name)
         setattr(scheduler, name, types.MethodType(method, scheduler))
 
@@ -396,21 +403,34 @@ def test_fawa_preempted_request_finished_before_next_schedule(owns_dump):
     )
     metadata = methods["build_connector_meta"](scheduler, output)
 
-    dump_task = NS(task="old dump", event_handle=1)
+    dump_task = NS(task="old dump", event_handle=1, label="FA", key_count=1)
     worker = NS(
-        tp_dump_tasks={("aborted",): [dump_task]} if owns_dump else {},
+        _dump_batches=(
+            [NS(request_ids=("aborted",), tasks=[dump_task], dump_batch_id=None)]
+            if owns_dump
+            else []
+        ),
+        _finished_dumping_req_ids=set(),
         _pending_fawa_loads={},
         _finished_async_load_req_ids=set(),
         _failed_fawa_loads=set(),
         _async_dump_req_ids={"aborted"},
         _rank_consistency=Mock(),
+        _connector_worker_meta=NS(completed_dump_batches={}),
         device=Mock(),
     )
+    for name in (
+        "_reap_dump_batches",
+        "_handle_pinned_preemptions",
+        "_collect_finished_dump_reqs",
+    ):
+        method = _load_class_method(UCM_PATH, "UCMDirectConnector", name)
+        setattr(worker, name, types.MethodType(method, worker))
     for name in worker_methods:
         setattr(worker, name, types.MethodType(methods[name], worker))
 
     worker.handle_preemptions(metadata)
-    assert not worker.tp_dump_tasks
+    assert not worker._dump_batches
     assert worker._rank_consistency.wait_dump.call_count == int(owns_dump)
     result = worker.get_transfer_results(output.finished_req_ids)
     assert result.finished_sending == {"aborted"}
@@ -423,14 +443,17 @@ def test_preempted_fawa_dump_cannot_send_after_receive(cancel_before_load_comple
     method_names = {
         "build_connector_meta",
         "handle_preemptions",
-        "_drain_best_effort_dump_tasks",
         "_poll_pending_fawa_loads",
         "get_finished",
         "get_transfer_results",
     }
     methods = _load_hma_methods(method_names)
-    methods["UCMFAWAConnectorMetadata"] = lambda plans, preempted: NS(
-        request_meta=plans, preempted_req_ids=preempted
+    methods["UCMFAWAConnectorMetadata"] = (
+        lambda plans, preempted, dump_batch_id=None: NS(
+            request_meta=plans,
+            preempted_req_ids=preempted,
+            dump_batch_id=dump_batch_id,
+        )
     )
     methods["KVConnectorTransferResults"] = NS
     old_dump_ids = {"resumed", "other"}
@@ -439,8 +462,9 @@ def test_preempted_fawa_dump_cannot_send_after_receive(cancel_before_load_comple
         _pending_async_load_dispatches={"resumed": NS(dump_keys=[], load_async=True)},
         _async_load_req_ids={"resumed"},
         _async_dump_req_ids=set(old_dump_ids),
+        _gpu_block_pool=None,
     )
-    for name in ("request_finished", "request_finished_all_groups"):
+    for name in ("request_finished", "request_finished_all_groups", "_pin_dump_blocks"):
         method = _load_class_method(UCM_PATH, "UCMDirectConnector", name)
         setattr(scheduler, name, types.MethodType(method, scheduler))
     metadata = methods["build_connector_meta"](
@@ -455,15 +479,32 @@ def test_preempted_fawa_dump_cannot_send_after_receive(cancel_before_load_comple
 
     store_wait = Future()
     worker = NS(
-        tp_dump_tasks={
-            ("resumed",): [NS(task="old dump", event_handle=1)],
-            ("other",): [NS(task="other dump", event_handle=2)],
-        },
+        _dump_batches=[
+            NS(
+                request_ids=("resumed",),
+                tasks=[NS(task="old dump", event_handle=1, label="FA", key_count=1)],
+                dump_batch_id=None,
+            ),
+            NS(
+                request_ids=("other",),
+                tasks=[NS(task="other dump", event_handle=2, label="FA", key_count=1)],
+                dump_batch_id=None,
+            ),
+        ],
+        _finished_dumping_req_ids=set(),
         _pending_fawa_loads={
             "resumed": NS(
-                tasks=[NS(task="resumed load", label="FA", wait_future=store_wait)],
+                tasks=[
+                    NS(
+                        task="resumed load",
+                        label="FA",
+                        submitted_at=0.0,
+                        key_count=1,
+                    )
+                ],
                 event_handle=3,
                 failed=False,
+                successful_bytes=0,
             )
         },
         _finished_async_load_req_ids=set(),
@@ -471,11 +512,22 @@ def test_preempted_fawa_dump_cannot_send_after_receive(cancel_before_load_comple
         _async_dump_req_ids=set(old_dump_ids),
         _rank_consistency=Mock(),
         _record_fawa_load_error=Mock(),
-        _connector_worker_meta=Mock(),
+        _poll_load_task=lambda _task, _submitted_at, _req, wait_all=False: (
+            (store_wait.result() or True) if (wait_all or store_wait.done()) else False
+        ),
+        _release_async_load_event=Mock(),
+        _connector_worker_meta=NS(mark_failed=Mock(), completed_dump_batches={}),
         device=Mock(),
     )
     worker._rank_consistency.wait_load.side_effect = lambda task, wait: wait()
     methods["logger"] = Mock()
+    for name in (
+        "_reap_dump_batches",
+        "_handle_pinned_preemptions",
+        "_collect_finished_dump_reqs",
+    ):
+        method = _load_class_method(UCM_PATH, "UCMDirectConnector", name)
+        setattr(worker, name, types.MethodType(method, worker))
     for name in method_names - {"build_connector_meta"}:
         setattr(worker, name, types.MethodType(methods[name], worker))
 
@@ -485,7 +537,7 @@ def test_preempted_fawa_dump_cannot_send_after_receive(cancel_before_load_comple
         call.wait_dump("other dump"),
         call.finish_dump({"resumed"}),
     ]
-    assert not worker.tp_dump_tasks
+    assert not worker._dump_batches
     assert scheduler.request_finished_all_groups(NS(request_id="resumed"), ([],)) == (
         False,
         None,
