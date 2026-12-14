@@ -9,6 +9,7 @@ from ucm.logger import init_logger
 
 logger = init_logger(__name__)
 
+_EC_DEFAULT_GIB_PER_RANK = 3
 _DEFAULT_CAPACITY_GIB_PER_RANK = {"A2": 20, "A3": 10, "A5": 50, "CUDA": 20}
 
 
@@ -23,7 +24,10 @@ def configure_cache_capacity(
     device_family = get_cache_device_family()
     capacity = config.pop("cache_buffer_capacity_gb_per_rank", None)
     source = "explicit_config"
-    if capacity is None:
+    if capacity is None and store == "EC":
+        capacity = _EC_DEFAULT_GIB_PER_RANK
+        source = "ec_default"
+    elif capacity is None:
         capacity = _DEFAULT_CAPACITY_GIB_PER_RANK.get(device_family, 20)
         source = "platform_default"
     minimum = 2 if store in ("FA", "WA") else 1
@@ -51,7 +55,7 @@ def configure_cache_capacity(
         logger.info(
             "Cache capacity planned: platform=%s source=%s dp_index=%s pp_rank=%s "
             "store=%s unique_id=%s worker_rank=%s device_id=%s local_rank_size=%s "
-            "per_rank_gib=%s store_capacity_gib=%s.",
+            "configured_per_rank_gib=%s effective_per_rank_gib=%s store_capacity_gib=%s.",
             device_family,
             source,
             cache_dp_index(parallel),
@@ -61,6 +65,7 @@ def configure_cache_capacity(
             parallel.rank,
             device_id,
             rank_count,
+            capacity,
             per_rank,
             domain_capacity,
         )

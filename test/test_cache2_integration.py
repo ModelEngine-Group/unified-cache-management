@@ -262,6 +262,29 @@ def test_fawa_requires_at_least_two_gib_per_rank(store):
         cache_config.configure_cache_capacity(config, vllm_config(), store=store)
 
 
+@pytest.mark.parametrize("family", ["A2", "A3", "A5", "CUDA", "unknown"])
+@pytest.mark.parametrize("explicit_none", [False, True])
+def test_ec_capacity_defaults_to_three_gib_on_all_devices(
+    family, explicit_none, monkeypatch
+):
+    monkeypatch.setattr(cache_config, "get_cache_device_family", lambda: family)
+    config = {
+        "local_rank_size": 4,
+        "unique_id": "engine.ec.dp0",
+        "device_id": 0,
+        "cache_buffer_capacity_gb": 160,
+    }
+    if explicit_none:
+        config["cache_buffer_capacity_gb_per_rank"] = None
+    cache_config.configure_cache_capacity(config, vllm_config(), store="EC")
+
+    assert config["cache_buffer_capacity_gb"] == 12
+    fmt, *args = cache_config.logger.info.call_args.args
+    message = fmt % tuple(args)
+    assert "source=ec_default" in message
+    assert "effective_per_rank_gib=3 store_capacity_gib=12" in message
+
+
 @pytest.mark.parametrize("store,capacity", [("KV", 60), ("FA", 32), ("WA", 28)])
 def test_cache_capacity_applies_fawa_split_before_multiplying(store, capacity):
     config = {"local_rank_size": 4, "cache_buffer_capacity_gb_per_rank": 15}
@@ -300,7 +323,8 @@ def test_cache_capacity_logs_worker_identity_and_domain_budget(
         assert fmt % tuple(args) == (
             "Cache capacity planned: platform=unknown source=explicit_config dp_index=2 "
             "pp_rank=1 store=WA unique_id=engine_pp1 worker_rank=6 device_id=5 "
-            "local_rank_size=4 per_rank_gib=7 store_capacity_gib=28."
+            "local_rank_size=4 configured_per_rank_gib=15 effective_per_rank_gib=7 "
+            "store_capacity_gib=28."
         )
     else:
         cache_config.logger.info.assert_not_called()
@@ -557,8 +581,11 @@ def test_invalid_device_id_warns_and_clears_fallback_rank(affinity):
 @pytest.mark.parametrize("worker", [False, True])
 @pytest.mark.parametrize("is_moe,local_dp_size", [(True, 2), (False, 1)])
 @pytest.mark.parametrize("dp_index", [0, 1])
+@pytest.mark.parametrize(
+    "settings,expected", [({}, 12), ({"cache_buffer_capacity_gb_per_rank": 10}, 40)]
+)
 def test_ec_store_configures_capacity_and_local_geometry(
-    worker, is_moe, local_dp_size, dp_index
+    worker, is_moe, local_dp_size, dp_index, settings, expected
 ):
     path = ROOT / "ucm/integration/vllm/ec/store_adapter.py"
     method = next(
@@ -604,12 +631,12 @@ def test_ec_store_configures_capacity_and_local_geometry(
         layout=NS(chunk_bytes=4096),
         ec_config={
             "ucm_connector_name": "UcmPipelineStore",
-            "ucm_connector_config": {"cache_buffer_capacity_gb_per_rank": 10},
+            "ucm_connector_config": settings,
             "encoder_cache_config": {},
         },
         device_id=5 if worker else -1,
     )
-    assert config["cache_buffer_capacity_gb"] == 40
+    assert config["cache_buffer_capacity_gb"] == expected
     assert cache_config.logger.info.called is worker
     assert config["local_rank_size"] == 4
     gc_owner = not worker and dp_index == 0

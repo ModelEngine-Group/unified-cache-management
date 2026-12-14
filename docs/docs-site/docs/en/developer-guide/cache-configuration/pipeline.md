@@ -50,7 +50,6 @@ a Store task timeout, not an HTTP request timeout.
 
 ## Budget host memory
 
-Leaving `cache_buffer_capacity_gb` commented out uses the runtime default for the model.
 Cache Store requires enough space for at least
 `max(1024, 2 * cache_load_exclusive_buffer_number)` shards; the default exclusive
 buffer count is 1024. Initialization reports the minimum required GiB when the

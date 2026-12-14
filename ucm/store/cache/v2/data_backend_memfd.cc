@@ -139,7 +139,7 @@ Status MemfdDataBackend::BindLocal(size_t rank)
     if (rank >= segments_.size()) { return Status::InvalidParam("rank({}) out of range", rank); }
     auto status = CreateLocalSegment(rank);
     if (status.Failure()) { return status; }
-    status = RegisterSegment(segments_[rank]);
+    status = RegisterSegment(rank);
     if (status.Failure()) { return status; }
     ownerRank_ = rank;
     status = StartFdServer();
@@ -221,7 +221,7 @@ Status MemfdDataBackend::ImportPeer(size_t rank, uint64_t handle)
     segment.touchPageSize = PageSizeOf(segment.pageBacking, systemPageSize_);
     /* The owner already placed and touched this segment. Platforms that need
      * host registration apply it in this process's device context here. */
-    status = RegisterSegment(segment);
+    status = RegisterSegment(rank);
     if (status.Failure()) { return status; }
     UC_INFO("memfd peer segment: owner={} device={} rank={} bytes={} page_backing={}", ownerRank_,
             deviceId_, rank, segment.mem->Size(), PageBackingName(segment.pageBacking));
@@ -408,8 +408,9 @@ Expected<MemfdDataBackend::PageBacking> MemfdDataBackend::PageBackingOf(int32_t 
                     static_cast<uint64_t>(fileSystem.f_type), fileSystem.f_bsize));
 }
 
-Status MemfdDataBackend::RegisterSegment(Segment& segment)
+Status MemfdDataBackend::RegisterSegment(size_t rank)
 {
+    auto& segment = segments_[rank];
     /* Registration acts on the process's current device context, which nothing
      * else here establishes; without it a standalone store could register the
      * segment against the wrong device, or get an unusable SDMA alias. */
@@ -425,8 +426,11 @@ Status MemfdDataBackend::RegisterSegment(Segment& segment)
     void** aliasOut = requireHostDeviceAddress_ ? &deviceAddr : nullptr;
     status = Trans::Buffer::RegisterHostBuffer(segment.mem->Addr(), segment.mem->Size(), aliasOut);
     if (status.Failure()) {
-        UC_ERROR("memfd host register failed: device={} bytes={} status={}", deviceId_,
-                 segment.mem->Size(), status);
+        UC_ERROR("memfd host register failed: device={} local_rank={} segment={} "
+                 "segment_rank={} bytes={} status={}. For vLLM, try reducing "
+                 "cache_buffer_capacity_gb_per_rank in the UCM configuration and restart.",
+                 deviceId_, segment.owner ? rank : ownerRank_, segment.owner ? "local" : "peer",
+                 rank, segment.mem->Size(), status);
         return status;
     }
     segment.deviceAddr = deviceAddr;

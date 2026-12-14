@@ -49,6 +49,20 @@ TEST(UCCache2CopyConfigTest, DefaultsFollowRuntime)
     EXPECT_TRUE(config.Validate().Success());
 }
 
+TEST(UCCache2CopyConfigTest, ReportsMinimumStoreCapacityWithoutSuggestingLegacyYamlKey)
+{
+    auto config = UC::Cache2::Config::From(MakeWorkerConfig());
+    config.shardSize = 1ULL << 20;
+    config.blockSize = config.shardSize;
+    config.bufferCapacity = 1ULL << 30;
+    config.loadExclusiveBufferNumber = 1024;
+    const auto status = config.Validate();
+
+    ASSERT_TRUE(status.Failure());
+    EXPECT_NE(status.ToString().find("Minimum store capacity is 2 GiB"), std::string::npos);
+    EXPECT_EQ(status.ToString().find("cache_buffer_capacity_gb"), std::string::npos);
+}
+
 TEST(UCCache2CopyConfigTest, DisabledNumaBindingIgnoresPlacementHints)
 {
     auto dict = MakeWorkerConfig();

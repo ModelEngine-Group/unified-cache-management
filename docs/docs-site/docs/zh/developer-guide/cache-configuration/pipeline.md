@@ -34,7 +34,7 @@ persist_token_threshold: 0
 
 ## 规划主机内存 { #budget-host-memory }
 
-`cache_buffer_capacity_gb` 保持注释时，使用模型对应的运行时默认值。Cache Store 至少需要容纳 `max(1024, 2 * cache_load_exclusive_buffer_number)` 个 shard，独占缓冲数量默认是 1024。如果容量太小，初始化错误会给出至少需要多少 GiB。
+Cache Store 至少需要容纳 `max(1024, 2 * cache_load_exclusive_buffer_number)` 个 shard，独占缓冲数量默认是 1024。如果容量太小，初始化错误会给出至少需要多少 GiB。
 
 | 未显式设置容量时的分配路径 | 实际默认值 |
 | --- | --- |

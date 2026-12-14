@@ -611,7 +611,7 @@ class ECConfigTest(unittest.TestCase):
 
     def test_cache_domain_capacity_default_and_explicit_budget(self):
         config = self.create_store()
-        self.assertEqual(config["cache_buffer_capacity_gb"], 80)
+        self.assertEqual(config["cache_buffer_capacity_gb"], 12)
 
         self.config["ucm_connector_config"]["cache_buffer_capacity_gb_per_rank"] = 8
         config = self.create_store()

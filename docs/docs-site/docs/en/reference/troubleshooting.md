@@ -115,7 +115,14 @@ unknown store pipeline: <name>
 1. Check system memory: `free -h`
 2. Check shared memory: `df -h /dev/shm`
 3. Adjust `cache_buffer_capacity_gb_per_rank` based on the local worker count and available host memory.
-4. When running multiple DP instances on one node, reduce the value proportionally
+4. Count each local worker once per connector. KV and EC have separate budgets.
+
+#### Cache2 host memory registration failed
+
+For `memfd host register failed`, check the device, segment rank, size and runtime status code.
+A worker registers both its own segment (`local`) and other workers' segments (`peer`) in the same domain.
+Try lowering `cache_buffer_capacity_gb_per_rank` for the affected connector and restart.
+If registration still fails, check the device runtime logs for the reported status code.
 
 #### Error Code -50002 (OsApiError)
 

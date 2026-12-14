@@ -77,7 +77,7 @@ ucm_ec_connector:
     posix_capacity_gb: 10240
     posix_io_engine: "psync"
     posix_data_trans_concurrency: 128
-    cache_buffer_capacity_gb_per_rank: 4
+    cache_buffer_capacity_gb_per_rank: 3
   encoder_cache_config:
     chunk_bytes_kb: 512
     enable_epd_disaggregate: false

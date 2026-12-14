@@ -94,7 +94,7 @@ Cache2 prefers the device affinity node when the worker can use it. When device 
 ### vLLM Cache2 host capacity
 
 Set `cache_buffer_capacity_gb_per_rank` in `ucm_connector_config` to specify a GiB budget per worker.
-Omit the key or use `null` for the device default. An explicit value must be an integer of at least 1, or at least 2 for HMA (FA/WA).
+Omit the key or use `null` for the KV defaults below. EC defaults to 3 GiB per worker on all devices. KV and EC budgets add up when both connectors are enabled. An explicit value must be an integer of at least 1, or at least 2 for HMA (FA/WA).
 vLLM silently ignores the legacy YAML key `cache_buffer_capacity_gb`. When upgrading, convert the old domain budget to a per-rank value and set the new key.
 
 | Device | Default per rank | Example host total |

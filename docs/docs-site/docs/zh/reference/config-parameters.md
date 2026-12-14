@@ -95,7 +95,7 @@ Cache2 优先选择 worker 可用的设备亲和 NUMA 节点。如果设备亲�
 ### vLLM Cache2 主机内存容量
 
 在 YAML 的 `ucm_connector_config` 中可选填 `cache_buffer_capacity_gb_per_rank`，单位为 GiB。
-省略或填 `null` 时使用设备默认值。显式值须为整数，普通 store 最低为 1，HMA（FA/WA）最低为 2。
+省略或填 `null` 时，KV 使用下表中的设备默认值，EC 在所有设备上默认每卡 3 GiB。同时启用 KV 和 EC 时，两者的预算相加。显式值须为整数，普通 store 最低为 1，HMA（FA/WA）最低为 2。
 vLLM 静默忽略旧键 `cache_buffer_capacity_gb`。升级时请把旧配置的域总量换算成每 rank 容量，再填写新键。
 
 | 设备 | 每 rank 默认容量 | 示例单机总量 |

@@ -74,7 +74,7 @@ ucm_ec_connector:
 | `ucm_connector_name` | Yes | UCM store connector name, typically `UcmPipelineStore` |
 | `store_pipeline` | No | Commonly `Cache\|Posix`: shared-memory hot tier + disk cold tier |
 | `storage_backends` | No | Cold-tier directories; configure several by colon-separating them |
-| `cache_buffer_capacity_gb_per_rank` | No | Hot-tier budget in GiB per EC worker. Defaults by device |
+| `cache_buffer_capacity_gb_per_rank` | No | Hot-tier budget in GiB per EC worker. Defaults to 3 GiB on all devices |
 | `chunk_bytes_kb` | No | Fixed byte size per chunk in KiB (positive integer, default `512`). A multiple of 4 KiB (4096 bytes) is recommended for Posix `O_DIRECT` alignment; too small inflates block counts and lookups, too large increases tail padding on disk |
 
 #### Optional settings: `cache_namespace` and `encoder_cache_hidden_dim`

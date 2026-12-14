@@ -74,7 +74,7 @@ ucm_ec_connector:
 | `ucm_connector_name` | 是 | UCM 存储连接器名称，常用 `UcmPipelineStore` |
 | `store_pipeline` | 否 | 常用 `Cache\|Posix`：共享内存热层 + 磁盘冷层 |
 | `storage_backends` | 否 | 冷层目录，冒号分隔可配置多个 |
-| `cache_buffer_capacity_gb_per_rank` | 否 | 每个 EC worker 的热层容量，单位 GiB。省略时使用设备默认值 |
+| `cache_buffer_capacity_gb_per_rank` | 否 | 每个 EC worker 的热层容量，单位 GiB。所有设备默认每卡 3 GiB |
 | `chunk_bytes_kb` | 否 | 每个 chunk 的固定字节大小（单位 KiB，正整数，默认 `512`）。建议取 4 KiB（4096 字节）的整数倍以对齐 Posix `O_DIRECT`；过小会放大块数与查找开销，过大会增加尾块落盘填充 |
 
 #### 可选配置：`cache_namespace` 与 `encoder_cache_hidden_dim`
