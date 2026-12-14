@@ -119,6 +119,7 @@ class TestBasicOfflineInference:
                     "ucm_connector_config": {
                         "storage_backends": ucm_storage_dir,
                         "store_pipeline": "Cache|Posix",
+                        "posix_capacity_gb": 0,
                         "io_direct": False,
                     },
                 }
