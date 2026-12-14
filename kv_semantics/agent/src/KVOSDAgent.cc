@@ -1747,12 +1747,18 @@ private:
         const uint32_t effective =
             (value == 0) ? static_cast<uint32_t>(MON_DISCONNECT_DOWN_THRESHOLD_SEC) : value;
         const uint32_t old = down_out_interval_.exchange(effective);
-        if (old != effective) {
+        if (old == effective) {
+            // 无变更也留一行, 便于确认刷新链路是通的 (而不是卡住没跑).
             AGENT_LOG(logger, ::agent::LogLevel::INFO,
-                      "mon_osd_down_out_interval refreshed: disconnect threshold " +
-                          std::to_string(old) + "s -> " + std::to_string(effective) +
-                          "s (mon value=" + std::to_string(value) + "s)");
+                      "mon_osd_down_out_interval refreshed: threshold unchanged at " +
+                          std::to_string(effective) + "s (mon value=" + std::to_string(value) +
+                          "s)");
+            return;
         }
+        AGENT_LOG(logger, ::agent::LogLevel::INFO,
+                  "mon_osd_down_out_interval refreshed: disconnect threshold " +
+                      std::to_string(old) + "s -> " + std::to_string(effective) +
+                      "s (mon value=" + std::to_string(value) + "s)");
     }
 
     void refresh_down_out_interval()
