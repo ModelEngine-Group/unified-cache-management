@@ -23,42 +23,19 @@
  * */
 #pragma once
 
-#include <functional>
-#include "posix_config.h"
-#include "posix_layout.h"
 #include "status/status.h"
 #include "type/block.h"
 
 namespace UC::Store {
 
-class PosixRouter {
+class PosixBlockOps {
 public:
-    Status Setup(const PosixConfig& config);
-    /* The machine-facing seam: the router's calls as injectable functions.
-     * The bound router must outlive every machine holding its ops. */
-    struct Ops {
-        std::function<bool(const BlockId&)> exists;
-        std::function<void(const BlockId&)> touch;
-        std::function<void(const BlockId&)> stabilize;
-        std::function<void(const BlockId&, bool)> remove;
-        std::function<Expected<std::int32_t>(const BlockId&, bool)> open;
-    };
-
-    /* Binds the seam onto this router. */
-    Ops MakeOps() const;
-
-private:
-    Status BootstrapRoots();
-    const std::string& RootOf(const BlockId& blockId) const;
-    bool Exists(const BlockId& blockId) const;
-    void Touch(const BlockId& blockId) const;
-    void Stabilize(const BlockId& blockId) const;
-    void Remove(const BlockId& blockId, bool active) const;
-    Expected<int32_t> Open(const BlockId& blockId, bool active) const;
-
-    std::vector<std::string> roots_;
-    bool odirect_;
-    PosixLayout layout_;
+    virtual ~PosixBlockOps() = default;
+    virtual bool Exists(const BlockId& blockId) const = 0;
+    virtual void Touch(const BlockId& blockId) const = 0;
+    virtual void Remove(const BlockId& blockId, bool active) const = 0;
+    virtual void Stabilize(const BlockId& blockId) const = 0;
+    virtual Expected<int32_t> Open(const BlockId& blockId, bool active) const = 0;
 };
 
 }  // namespace UC::Store

@@ -34,7 +34,6 @@
 #include <thread>
 #include <unistd.h>
 #include <vector>
-#include "posix_router.h"
 #include "status/status.h"
 #include "testing_posix.h"
 #include "type/block.h"
@@ -88,8 +87,9 @@ protected:
     void SetUp() override
     {
         RequireDirectRoot();
-        ASSERT_EQ(router_.Setup(RouterConfigOf({root_.Path()})), Status::Ok());
-        finalizer_ = std::make_unique<PosixFinalizer>(router_.MakeOps());
+        fs_ = MakeFs({root_.Path()});
+        ASSERT_EQ(fs_->Bootstrap(), Status::Ok());
+        finalizer_ = std::make_unique<PosixFinalizer>(*fs_);
         ASSERT_EQ(finalizer_->Setup(4, 0), Status::Ok());
     }
 
@@ -101,7 +101,7 @@ protected:
     {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
         for (;;) {
-            if (ops_.exists(key)) { return true; }
+            if (fs_->Exists(key)) { return true; }
             if (std::chrono::steady_clock::now() > deadline) { return false; }
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
@@ -113,7 +113,7 @@ protected:
     {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
         for (;;) {
-            if (!ops_.exists(key) && !FilePresent(LayoutPathOf(root_.Path(), key, true))) {
+            if (!fs_->Exists(key) && !FilePresent(LayoutPathOf(root_.Path(), key, true))) {
                 return true;
             }
             if (std::chrono::steady_clock::now() > deadline) { return false; }
@@ -122,8 +122,7 @@ protected:
     }
 
     TempRoot root_;
-    PosixRouter router_;
-    PosixRouter::Ops ops_{router_.MakeOps()};
+    std::unique_ptr<PosixFs> fs_;
     std::unique_ptr<PosixFinalizer> finalizer_;
 };
 
@@ -220,7 +219,7 @@ TEST_F(PosixFinalizerTest, SerialWidthWalksOnTheSingleWorker)
 {
     // A width of 1 runs on a single resident worker: the drain thread
     // feeds it and waits, and the moves still land.
-    PosixFinalizer serial(router_.MakeOps());
+    PosixFinalizer serial(*fs_);
     ASSERT_EQ(serial.Setup(1, 0), Status::Ok());
     std::vector<BlockId> keys;
     for (std::uint64_t seed = 100; seed < 108; ++seed) {
@@ -274,7 +273,7 @@ TEST_F(PosixFinalizerTest, TimeoutDropsTheBatchAndKeepsDraining)
     // The first batch never settles: it is lost, and the machine keeps
     // concluding.
     OpsGate gate;
-    PosixFinalizer finalizer(gate.Ops());
+    PosixFinalizer finalizer(gate);
     ASSERT_EQ(finalizer.Setup(2, 100), Status::Ok());
     std::vector<BlockId> first;
     for (std::uint64_t seed = 500; seed < 506; ++seed) { first.push_back(MakeBlock(seed)); }

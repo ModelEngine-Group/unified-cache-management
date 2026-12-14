@@ -35,8 +35,8 @@
 
 namespace UC::Store {
 
-PosixReactor::PosixReactor(PosixRouter::Ops ops, PosixConfig cfg) noexcept
-    : ops_{std::move(ops)}, cfg_{std::move(cfg)}
+PosixReactor::PosixReactor(PosixBlockOps& ops, PosixConfig cfg) noexcept
+    : ops_{ops}, cfg_{std::move(cfg)}
 {
 }
 
@@ -329,7 +329,7 @@ void PosixReactor::OpenLaneLoop()
 PosixReactor::OpenOutcome PosixReactor::OpenBlock(const OpenTask& task)
 {
     // The lane writes no state: the deadline may settle the block mid-syscall.
-    const auto opened = ops_.open(task.record->blocks[task.block].key, task.record->write);
+    const auto opened = ops_.Open(task.record->blocks[task.block].key, task.record->write);
     if (!opened) { return OpenOutcome{task.record, task.block, -1, opened.Error()}; }
     return OpenOutcome{task.record, task.block, opened.Value(), Status::Ok()};
 }

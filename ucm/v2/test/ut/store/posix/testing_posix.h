@@ -32,6 +32,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <gtest/gtest.h>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <sys/stat.h>
@@ -39,9 +40,10 @@
 #include <thread>
 #include <unistd.h>
 #include <vector>
-#include "posix_config.h"
+#include "posix_block_ops.h"
+#include "posix_fs.h"
 #include "posix_layout.h"
-#include "posix_router.h"
+#include "status/status.h"
 
 namespace UC::Store {
 
@@ -177,75 +179,45 @@ private:
 };
 
 /**
- * @brief Assembly configuration for a router in tests: a one-hex-character
- *        shard geometry with split suffix mode off.
+ * @brief A PosixFs on the test geometry: the block-ops provider the
+ *        machines' tests bind to, matching what the store binds in
+ *        production.
  *
- * @param roots    Router roots: the first is the storage, the rest alias it.
+ * @param roots    Storage roots: the first is the storage, the rest alias it.
  * @param ioDirect false opens every block's file buffered, without
  *                 O_DIRECT.
  */
-inline PosixConfig RouterConfigOf(const std::vector<std::string>& roots, bool ioDirect = true)
+inline std::unique_ptr<PosixFs> MakeFs(const std::vector<std::string>& roots, bool ioDirect = true)
 {
-    PosixConfig cfg;
-    cfg.rootPaths = roots;
-    cfg.shardBytes = 1;
-    cfg.suffixMode = false;
-    cfg.ioDirect = ioDirect;
-    return cfg;
-}
-
-/* The layout geometry every test router picks (see RouterConfigOf): a
- * one-hex-character shard split with suffix mode off. */
-inline const PosixLayout& LayoutOf()
-{
-    static const PosixLayout layout = [] {
-        PosixLayout composed;
-        composed.Setup(1, false);
-        return composed;
-    }();
-    return layout;
+    return std::make_unique<PosixFs>("posix-ut", roots, 1, false, ioDirect);
 }
 
 /* The path of a block's file under the given root, laid out the way the
- * test pools lay blocks out -- the tests' own window into the storage. */
+ * test pools lay blocks out -- the tests' own window into the storage:
+ * one-hex-character shards with split suffix mode off. */
 inline std::string LayoutPathOf(const std::string& root, const BlockId& key, bool active)
 {
-    return LayoutOf().PathOf(key, active, root);
-}
-
-/* The path of a shard directory under the given root, the same way. */
-inline std::string LayoutShardPathOf(const std::string& root, std::size_t shard, bool active)
-{
-    return LayoutOf().ShardPathOf(shard, active, root);
+    return PosixLayout("posix-ut", {root}, 1, false).GetBlockPath(key, active);
 }
 
 /**
- * @brief An ops seam whose every op parks until opened: the stand-in for
- *        a root whose metadata calls stopped returning.
+ * @brief A block ops seam whose every op parks until opened: the stand-in
+ *        for a root whose metadata calls stopped returning.
  *
  * @note A machine bound to this gate joins its lanes in teardown, so a
  *       test releases them with Open before destroying the machine --
  *       otherwise the join waits on a root that never returns.
  */
-class OpsGate {
+class OpsGate : public PosixBlockOps {
 public:
-    PosixRouter::Ops Ops()
+    bool Exists(const BlockId&) const override { return Park(); }
+    void Touch(const BlockId&) const override { Park(); }
+    void Stabilize(const BlockId&) const override { Park(); }
+    void Remove(const BlockId&, bool) const override { Park(); }
+    /* No machine bound here ever opens: a call is a test bug and fails loudly. */
+    Expected<int32_t> Open(const BlockId&, bool) const override
     {
-        PosixRouter::Ops ops;
-        ops.exists = [this](const BlockId&) { return Park(); };
-        ops.touch = [this](const BlockId&) {
-            Park();
-            return;
-        };
-        ops.stabilize = [this](const BlockId&) {
-            Park();
-            return;
-        };
-        ops.remove = [this](const BlockId&, bool) {
-            Park();
-            return;
-        };
-        return ops;
+        return Status::OsApiError("ops gate: open is not wired");
     }
 
     /* Opens the gate: everything passes from here on. */
@@ -285,7 +257,7 @@ public:
     }
 
 private:
-    bool Park()
+    bool Park() const
     {
         std::unique_lock<std::mutex> lock(mutex_);
         ++held_;
@@ -294,23 +266,23 @@ private:
         return true;
     }
 
-    std::size_t ReadHeld()
+    std::size_t ReadHeld() const
     {
         std::lock_guard<std::mutex> lock(mutex_);
         return held_;
     }
 
-    std::size_t ReadPassed()
+    std::size_t ReadPassed() const
     {
         std::lock_guard<std::mutex> lock(mutex_);
         return passed_;
     }
 
-    std::mutex mutex_;
-    std::condition_variable cv_;  // parks the ops until open_
-    std::size_t held_{0};         // under mutex_: the ops that entered
-    std::size_t passed_{0};       // under mutex_: the ops that returned
-    bool open_{false};            // under mutex_
+    mutable std::mutex mutex_;
+    mutable std::condition_variable cv_;  // parks the ops until open_
+    mutable std::size_t held_{0};         // under mutex_: the ops that entered
+    mutable std::size_t passed_{0};       // under mutex_: the ops that returned
+    bool open_{false};                    // under mutex_
 };
 
 }  // namespace UC::Store

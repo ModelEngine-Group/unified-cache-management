@@ -38,7 +38,6 @@
 #include <unistd.h>
 #include <vector>
 #include "posix_config.h"
-#include "posix_router.h"
 #include "status/status.h"
 #include "testing_posix.h"
 #include "type/block.h"
@@ -93,26 +92,26 @@ void FillPattern(std::byte* data, std::size_t size, std::uint8_t seed)
 
 BlockPayload WholeBlock(void* base, std::size_t size) { return BlockPayload{{base}, {size}, {0}}; }
 
-/* An ops seam whose opens park until opened, the rest passing through:
- * the stand-in for a root whose opens stopped returning. Each released
- * open's fd is remembered so a test can watch it close -- and the gate
- * must be opened before the machine dies, or its lanes park in the
- * teardown join. */
-class OpenGate {
+/* A block ops seam whose opens park until opened, the rest passing
+ * through: the stand-in for a root whose opens stopped returning. Each
+ * released open's fd is remembered so a test can watch it close -- and
+ * the gate must be opened before the machine dies, or its lanes park in
+ * the teardown join. */
+class OpenGate : public PosixBlockOps {
 public:
-    explicit OpenGate(PosixRouter::Ops inner) : inner_{inner} {}
+    explicit OpenGate(PosixBlockOps& inner) : inner_{inner} {}
 
-    PosixRouter::Ops Ops()
+    bool Exists(const BlockId& key) const override { return inner_.Exists(key); }
+    void Touch(const BlockId& key) const override { inner_.Touch(key); }
+    void Stabilize(const BlockId& key) const override { inner_.Stabilize(key); }
+    void Remove(const BlockId& key, bool active) const override { inner_.Remove(key, active); }
+    Expected<int32_t> Open(const BlockId& key, bool active) const override
     {
-        PosixRouter::Ops ops = inner_;
-        ops.open = [this](const BlockId& key, bool active) {
-            Park();
-            const Expected<std::int32_t> opened = inner_.open(key, active);
-            if (opened) { Remember(opened.Value()); }
-            Crossed();
-            return opened;
-        };
-        return ops;
+        Park();
+        const Expected<std::int32_t> opened = inner_.Open(key, active);
+        if (opened) { Remember(opened.Value()); }
+        Crossed();
+        return opened;
     }
 
     /* Opens the gate: everything passes from here on. */
@@ -172,44 +171,44 @@ public:
     }
 
 private:
-    void Park()
+    void Park() const
     {
         std::unique_lock<std::mutex> lock(mutex_);
         ++held_;
         cv_.wait(lock, [&] { return open_; });
     }
 
-    void Crossed()
+    void Crossed() const
     {
         std::lock_guard<std::mutex> lock(mutex_);
         ++crossed_;
     }
 
-    void Remember(std::int32_t fd)
+    void Remember(std::int32_t fd) const
     {
         std::lock_guard<std::mutex> lock(mutex_);
         lastFd_ = fd;
     }
 
-    std::size_t ReadHeld()
+    std::size_t ReadHeld() const
     {
         std::lock_guard<std::mutex> lock(mutex_);
         return held_;
     }
 
-    std::size_t ReadCrossed()
+    std::size_t ReadCrossed() const
     {
         std::lock_guard<std::mutex> lock(mutex_);
         return crossed_;
     }
 
-    PosixRouter::Ops inner_;
-    std::mutex mutex_;
-    std::condition_variable cv_;  // parks the opens until open_
-    std::size_t held_{0};         // under mutex_: the opens that entered
-    std::size_t crossed_{0};      // under mutex_: the opens that returned
-    bool open_{false};            // under mutex_
-    std::int32_t lastFd_{-1};     // under mutex_: the latest fd brought home
+    PosixBlockOps& inner_;
+    mutable std::mutex mutex_;
+    mutable std::condition_variable cv_;  // parks the opens until open_
+    mutable std::size_t held_{0};         // under mutex_: the opens that entered
+    mutable std::size_t crossed_{0};      // under mutex_: the opens that returned
+    bool open_{false};                    // under mutex_
+    mutable std::int32_t lastFd_{-1};     // under mutex_: the latest fd brought home
 };
 
 class PosixReactorTest : public ::testing::Test {
@@ -217,10 +216,10 @@ protected:
     void SetUp() override
     {
         RequireDirectRoot();
-        // The router's Open carries O_DIRECT from its own configuration; the
-        // buffered default keeps the suite's payloads free of the alignment
-        // discipline, and the direct cases re-set the router themselves.
-        ASSERT_EQ(router_.Setup(RouterConfigOf({root_.Path()}, false)), Status::Ok());
+        // The block ops' opens carry O_DIRECT from their own construction;
+        // the buffered default keeps the suite's payloads free of the
+        // alignment discipline, and the direct cases re-assemble with the
+        // flag on.
         cfg_.blockSize = kBlock;
         cfg_.ioDepth = 4;
         cfg_.ioEngine = "psync";
@@ -229,9 +228,13 @@ protected:
 
     void TearDown() override { reactor_.reset(); }
 
-    void Assemble()
+    void Assemble(bool ioDirect = false)
     {
-        reactor_ = std::make_unique<PosixReactor>(router_.MakeOps(), cfg_);
+        // The old reactor dies before the fs it is bound to is replaced.
+        reactor_.reset();
+        fs_ = MakeFs({root_.Path()}, ioDirect);
+        ASSERT_EQ(fs_->Bootstrap(), Status::Ok());
+        reactor_ = std::make_unique<PosixReactor>(*fs_, cfg_);
         ASSERT_EQ(reactor_->Setup(), Status::Ok());
     }
 
@@ -255,8 +258,7 @@ protected:
 
     TempRoot root_;
     PosixConfig cfg_{};
-    PosixRouter router_;
-    PosixRouter::Ops ops_{router_.MakeOps()};
+    std::unique_ptr<PosixFs> fs_;
     std::unique_ptr<PosixReactor> reactor_;
 };
 
@@ -272,8 +274,8 @@ TEST_F(PosixReactorTest, DumpThenLoadRoundTrip)
     ASSERT_EQ(reactor_->Dump(1, std::move(dump)), Status::Ok());
     EXPECT_EQ(reactor_->Wait(1), Status::Ok());
     // The reactor is the data plane alone: the pipeline's FinishDump is
-    // what concludes the write, and the router call is its substance.
-    ops_.stabilize(key);
+    // what concludes the write, and this stabilize call is its substance.
+    fs_->Stabilize(key);
 
     std::vector<std::byte> back(kBlock, std::byte{0});
     JobDescriptor load;
@@ -287,20 +289,19 @@ TEST_F(PosixReactorTest, DumpThenLoadRoundTrip)
 TEST_F(PosixReactorTest, DirectIoRoundTrip)
 {
     // The whole path is 512-aligned, so the engine carries O_DIRECT; the
-    // router's open hands the flag straight through, and the content must
-    // come back whole.
+    // opens hand the flag straight through, and the content must come
+    // back whole.
     const BlockId key = MakeBlock(2);
     AlignedBuffer payload(kBlock);
     FillPattern(payload.Data(), payload.Size(), 0xa7);
 
-    ASSERT_EQ(router_.Setup(RouterConfigOf({root_.Path()}, true)), Status::Ok());
-    Assemble();
+    Assemble(true);
     JobDescriptor dump;
     dump.blockIds = {key};
     dump.payloads.push_back(WholeBlock(payload.Data(), kBlock));
     ASSERT_EQ(reactor_->Dump(1, std::move(dump)), Status::Ok());
     EXPECT_EQ(reactor_->Wait(1), Status::Ok());
-    ops_.stabilize(key);
+    fs_->Stabilize(key);
 
     AlignedBuffer back(kBlock);
     std::memset(back.Data(), 0, back.Size());
@@ -329,7 +330,7 @@ TEST_F(PosixReactorTest, SegmentsLandAtTheirOffsets)
     });
     ASSERT_EQ(reactor_->Dump(1, std::move(dump)), Status::Ok());
     EXPECT_EQ(reactor_->Wait(1), Status::Ok());
-    ops_.stabilize(key);
+    fs_->Stabilize(key);
 
     // The file carries exactly the extent the payload wrote: the segments at
     // their offsets, sparse zeros in the holes around them, nothing past
@@ -407,7 +408,7 @@ TEST_F(PosixReactorTest, OneMissingBlockFailsTheWholeJob)
     dump.payloads.push_back(WholeBlock(payload.data(), kBlock));
     ASSERT_EQ(reactor_->Dump(1, std::move(dump)), Status::Ok());
     EXPECT_EQ(reactor_->Wait(1), Status::Ok());
-    ops_.stabilize(present);
+    fs_->Stabilize(present);
 
     std::vector<std::byte> first(kBlock);
     std::vector<std::byte> second(kBlock);
@@ -541,7 +542,7 @@ TEST_F(PosixReactorTest, SerialOpenWidthStaysCorrect)
     }
     ASSERT_EQ(reactor_->Dump(1, std::move(dump)), Status::Ok());
     EXPECT_EQ(reactor_->Wait(1), Status::Ok());
-    for (const BlockId& key : keys) { ops_.stabilize(key); }
+    for (const BlockId& key : keys) { fs_->Stabilize(key); }
 
     std::vector<std::byte> back(n * kBlock, std::byte{0});
     JobDescriptor load;
@@ -572,7 +573,7 @@ TEST_F(PosixReactorTest, WideBatchRidesTheOpenWorkforce)
     }
     ASSERT_EQ(reactor_->Dump(1, std::move(dump)), Status::Ok());
     EXPECT_EQ(reactor_->Wait(1), Status::Ok());
-    for (const BlockId& key : keys) { ops_.stabilize(key); }
+    for (const BlockId& key : keys) { fs_->Stabilize(key); }
 
     std::vector<std::byte> back(n * kBlock, std::byte{0});
     JobDescriptor load;
@@ -621,7 +622,7 @@ TEST_F(PosixReactorTest, ChunkedRoundTripWithSegmentStraddling)
     });
     ASSERT_EQ(reactor_->Dump(1, std::move(dump)), Status::Ok());
     EXPECT_EQ(reactor_->Wait(1), Status::Ok());
-    ops_.stabilize(key);
+    fs_->Stabilize(key);
 
     // The file carries exactly the extent the payload wrote: 4MiB, the
     // third segment's end. The whole-block load reads it whole -- it cuts
@@ -687,7 +688,7 @@ TEST_F(PosixReactorTest, ChunkFloorZeroKeepsBlocksWhole)
     dump.payloads.push_back(WholeBlock(payload.data(), 4 * kMb));
     ASSERT_EQ(reactor_->Dump(1, std::move(dump)), Status::Ok());
     EXPECT_EQ(reactor_->Wait(1), Status::Ok());
-    ops_.stabilize(key);
+    fs_->Stabilize(key);
 
     std::vector<std::byte> back(4 * kMb, std::byte{0});
     JobDescriptor load;
@@ -701,13 +702,11 @@ TEST_F(PosixReactorTest, ChunkFloorZeroKeepsBlocksWhole)
 TEST_F(PosixReactorTest, DirectIoChunkedRoundTrip)
 {
     // The whole 4MiB path is 512-aligned, so the cuts land on 1MiB
-    // multiples and every piece stays direct-IO shaped: the router's open
-    // hands the flag straight through, and the content must come back
-    // whole.
-    ASSERT_EQ(router_.Setup(RouterConfigOf({root_.Path()}, true)), Status::Ok());
+    // multiples and every piece stays direct-IO shaped: the block ops'
+    // opens carry the flag, and the content must come back whole.
     cfg_.blockSize = 4 * kMb;
     cfg_.ioChunkBytes = kMb;
-    Assemble();
+    Assemble(true);
 
     const BlockId key = MakeBlock(303);
     AlignedBuffer payload(4 * kMb);
@@ -717,7 +716,7 @@ TEST_F(PosixReactorTest, DirectIoChunkedRoundTrip)
     dump.payloads.push_back(WholeBlock(payload.Data(), payload.Size()));
     ASSERT_EQ(reactor_->Dump(1, std::move(dump)), Status::Ok());
     EXPECT_EQ(reactor_->Wait(1), Status::Ok());
-    ops_.stabilize(key);
+    fs_->Stabilize(key);
 
     AlignedBuffer back(4 * kMb);
     std::memset(back.Data(), 0, back.Size());
@@ -786,7 +785,7 @@ TEST_F(PosixReactorTest, IoTimeoutZeroKeepsCurrentBehavior)
     dump.payloads.push_back(WholeBlock(payload.data(), payload.size()));
     ASSERT_EQ(reactor_->Dump(1, std::move(dump)), Status::Ok());
     EXPECT_EQ(reactor_->Wait(1), Status::Ok());
-    ops_.stabilize(key);
+    fs_->Stabilize(key);
 
     std::vector<std::byte> back(kBlock, std::byte{0});
     JobDescriptor load;
@@ -845,8 +844,8 @@ TEST_F(PosixReactorTest, OpenTimeoutFailsTheJob)
     // The open parks; the deadline settles the block without it and the
     // job answers Timeout on the clock, not on the syscall's return.
     cfg_.opTimeoutMs = 100;
-    OpenGate gate(ops_);
-    std::unique_ptr<PosixReactor> reactor = std::make_unique<PosixReactor>(gate.Ops(), cfg_);
+    OpenGate gate(*fs_);
+    std::unique_ptr<PosixReactor> reactor = std::make_unique<PosixReactor>(gate, cfg_);
     ASSERT_EQ(reactor->Setup(), Status::Ok());
 
     const BlockId key = MakeBlock(410);
@@ -874,8 +873,8 @@ TEST_F(PosixReactorTest, LateOpenClosesItsFd)
     // nothing but the fd's close, and the poll watches the number go
     // dead -- the leak no detector reports.
     cfg_.opTimeoutMs = 100;
-    OpenGate gate(ops_);
-    std::unique_ptr<PosixReactor> reactor = std::make_unique<PosixReactor>(gate.Ops(), cfg_);
+    OpenGate gate(*fs_);
+    std::unique_ptr<PosixReactor> reactor = std::make_unique<PosixReactor>(gate, cfg_);
     ASSERT_EQ(reactor->Setup(), Status::Ok());
 
     const BlockId key = MakeBlock(420);
@@ -898,8 +897,8 @@ TEST_F(PosixReactorTest, BlockedThenReleasedReactorStaysHealthy)
     // A timed-out open leaves the machine whole: the crossing fd closes
     // and the next job rides the same reactor to a clean verdict.
     cfg_.opTimeoutMs = 100;
-    OpenGate gate(ops_);
-    std::unique_ptr<PosixReactor> reactor = std::make_unique<PosixReactor>(gate.Ops(), cfg_);
+    OpenGate gate(*fs_);
+    std::unique_ptr<PosixReactor> reactor = std::make_unique<PosixReactor>(gate, cfg_);
     ASSERT_EQ(reactor->Setup(), Status::Ok());
 
     const BlockId stuck = MakeBlock(430);

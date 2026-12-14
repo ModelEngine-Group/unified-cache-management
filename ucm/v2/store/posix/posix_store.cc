@@ -32,39 +32,24 @@ Status PosixStore::Setup(const Dict& config)
     auto parsed = PosixConfig::From(config);
     if (!parsed) { return parsed.Error(); }
     cfg_ = std::move(parsed.Value());
-    if (Status st = router_.Setup(cfg_); st.Failure()) { return st; }
     if (cfg_.capacity > 0) {
         UC_WARN(
             "posix store: posix_capacity={} is not enforced yet -- capacity governance is not "
             "implemented",
             cfg_.capacity);
     }
-    // A fresh machine per attempt keeps a failed Setup retryable.
-    if (cfg_.llmRole != "worker") {
-        prober_ = std::make_unique<PosixProber>(router_.MakeOps());
-        if (Status st = prober_->Setup(cfg_.lookupThreads, cfg_.opTimeoutMs); st.Failure()) {
-            prober_.reset();
-            return st;
-        }
+    fs_ = std::make_unique<PosixFs>(cfg_.uniqueId, cfg_.rootPaths, cfg_.shardBytes, cfg_.suffixMode,
+                                    cfg_.ioDirect);
+    if (cfg_.llmRole == "scheduler") {
+        if (Status st = fs_->Bootstrap(); st.Failure()) { return st; }
+        if (Status st = MakeProber(); st.Failure()) { return st; }
         if (cfg_.hotnessRefresh) {
-            toucher_ = std::make_unique<PosixToucher>(router_.MakeOps());
-            if (Status st = toucher_->Setup(cfg_.refreshThreads, cfg_.opTimeoutMs); st.Failure()) {
-                toucher_.reset();
-                return st;
-            }
+            if (Status st = MakeToucher(); st.Failure()) { return st; }
         }
-        finalizer_ = std::make_unique<PosixFinalizer>(router_.MakeOps());
-        if (Status st = finalizer_->Setup(cfg_.finalizeThreads, cfg_.opTimeoutMs); st.Failure()) {
-            finalizer_.reset();
-            return st;
-        }
+        if (Status st = MakeFinalizer(); st.Failure()) { return st; }
         return Status::Ok();
     }
-    reactor_ = std::make_unique<PosixReactor>(router_.MakeOps(), cfg_);
-    if (Status st = reactor_->Setup(); st.Failure()) {
-        reactor_.reset();
-        return st;
-    }
+    if (Status st = MakeReactor(); st.Failure()) { return st; }
     return Status::Ok();
 }
 
@@ -148,6 +133,38 @@ Status PosixStore::Wait(std::size_t jobId)
 {
     if (!reactor_) { return Status::Unsupported("posix store: no io machinery in this role"); }
     return reactor_->Wait(jobId);
+}
+
+Status PosixStore::MakeProber()
+{
+    prober_ = std::make_unique<PosixProber>(*fs_);
+    auto s = prober_->Setup(cfg_.lookupThreads, cfg_.opTimeoutMs);
+    if (s.Failure()) { prober_.reset(); }
+    return s;
+}
+
+Status PosixStore::MakeToucher()
+{
+    toucher_ = std::make_unique<PosixToucher>(*fs_);
+    auto s = toucher_->Setup(cfg_.refreshThreads, cfg_.opTimeoutMs);
+    if (s.Failure()) { toucher_.reset(); }
+    return s;
+}
+
+Status PosixStore::MakeFinalizer()
+{
+    finalizer_ = std::make_unique<PosixFinalizer>(*fs_);
+    auto s = finalizer_->Setup(cfg_.finalizeThreads, cfg_.opTimeoutMs);
+    if (s.Failure()) { finalizer_.reset(); }
+    return s;
+}
+
+Status PosixStore::MakeReactor()
+{
+    reactor_ = std::make_unique<PosixReactor>(*fs_, cfg_);
+    auto s = reactor_->Setup();
+    if (s.Failure()) { reactor_.reset(); }
+    return s;
 }
 
 }  // namespace UC::Store
