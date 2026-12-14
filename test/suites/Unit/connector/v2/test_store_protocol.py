@@ -1781,3 +1781,90 @@ def test_scheduler_lookahead_bounds_lookup_dump_and_eagle_drop_fallback():
     assert fallback_sched._lookup_hit_tokens(hashes, 513, 0) == (256, ())
     # State lookup saw only the 2 chunks left after dropping chunk 2.
     assert len(fallback_sched._store_scheduler.lookup_on_reverse.call_args.args[0]) == 2
+
+
+def test_parse_launch_config_validates_ucm_connector_v2_name():
+    from ucm.integration.vllm.v2.runtime import (
+        UCM_CONNECTOR_V2_NAME,
+        _parse_launch_config,
+    )
+
+    parsed = _parse_launch_config(
+        {
+            "use_layerwise": False,
+            "ucm_connectors": [
+                {
+                    "ucm_connector_name": UCM_CONNECTOR_V2_NAME,
+                    "ucm_connector_config": {
+                        "store_pipeline": "Cache|Posix",
+                        "posix_roots": ["/mnt/test"],
+                        "load_tokens_threshold": 256,
+                        "chunk_size": None,
+                    },
+                }
+            ],
+        }
+    )
+    assert parsed["use_layerwise"] is False
+    assert parsed["load_tokens_threshold"] == 256
+    assert "ucm_connectors" not in parsed
+    assert parsed["store_config"] == {
+        "store_pipeline": "Cache|Posix",
+        "posix_roots": ["/mnt/test"],
+        "load_tokens_threshold": 256,
+    }
+
+    for bad_config in (
+        {},
+        {"ucm_connectors": []},
+        {"ucm_connectors": [{"ucm_connector_name": "UcmPipelineStore"}]},
+        {
+            "ucm_connectors": [
+                {
+                    "ucm_connector_name": "UcmPipelineStore",
+                    "ucm_connector_config": {"store_pipeline": "Cache"},
+                }
+            ]
+        },
+        {
+            "ucm_connectors": [
+                {
+                    "ucm_connector_name": UCM_CONNECTOR_V2_NAME,
+                    "ucm_connector_config": None,
+                }
+            ]
+        },
+    ):
+        with pytest.raises(ValueError):
+            _parse_launch_config(bad_config)
+
+
+def test_update_state_after_alloc_logs_request_hit_once_per_cycle(caplog):
+    import logging
+
+    from ucm.integration.vllm.v2.connector_scheduler import (
+        RequestState,
+        UCMConnectorScheduler,
+    )
+
+    scheduler = object.__new__(UCMConnectorScheduler)
+    scheduler.context = NS(use_layerwise=False)
+    scheduler._build_request_plan = Mock(return_value=NS())
+    request = NS(request_id="req-hit", num_preemptions=0)
+    state = RequestState(request, num_preemptions=0, num_tokens=512, hbm_hit_tokens=128)
+    scheduler._request_states = {"req-hit": state}
+
+    with caplog.at_level(logging.INFO):
+        scheduler.update_state_after_alloc(request, 256, ((1, 2),))
+        scheduler.update_state_after_alloc(request, 0)
+
+    hit_logs = [
+        record.getMessage()
+        for record in caplog.records
+        if "UCM request req-hit matched:" in record.getMessage()
+    ]
+    assert len(hit_logs) == 1
+    assert "total_tokens=512" in hit_logs[0]
+    assert "hbm_hit_tokens=128" in hit_logs[0]
+    assert "external_hit_tokens=256" in hit_logs[0]
+    assert "async_load=True" in hit_logs[0]

@@ -205,6 +205,17 @@ class UCMConnectorWorker:
                 self.context.launch_config,
                 self.context.store_runtime(self._cache_block_size, device_id=device_id),
             )
+            store_cfg = self.context.launch_config.get(
+                "store_config", self.context.launch_config
+            )
+            logger.info(
+                "UCM worker store initialized: rank=%s, device_id=%d, "
+                "cache_block_size=%d, store_pipeline=%s",
+                self._parallel_rank,
+                device_id,
+                self._cache_block_size,
+                store_cfg.get("store_pipeline"),
+            )
 
     def get_handshake_metadata(self) -> UCMStorageHandshake | None:
         # PCP ranks share a stage's policies. Report one representative per TP rank

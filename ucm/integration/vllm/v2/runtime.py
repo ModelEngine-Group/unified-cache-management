@@ -41,6 +41,13 @@ logger = init_logger(__name__)
 
 # Development format revision; compatibility with old records is not maintained.
 UCM_CHUNK_ID_VERSION = 7
+UCM_CONNECTOR_V2_NAME = "UCMConnectorV2"
+_CONNECTOR_LAUNCH_KEYS = (
+    "chunk_size",
+    "use_layerwise",
+    "load_tokens_threshold",
+    "store_module",
+)
 
 
 class ParallelRank(NamedTuple):
@@ -104,13 +111,45 @@ def make_ucm_chunk_ids(
     return tuple(value + restore_policy.tag for value in common_ucm_chunk_ids)
 
 
+def _parse_launch_config(raw_config: dict[str, Any]) -> dict[str, Any]:
+    """Validate ucm_connectors entry and extract Connector v2 / Store config."""
+    connectors = raw_config.get("ucm_connectors")
+    if not isinstance(connectors, list) or len(connectors) != 1:
+        raise ValueError(
+            "UCM v2 requires 'ucm_connectors' with a single connector entry"
+        )
+    entry = connectors[0]
+    if not isinstance(entry, dict):
+        raise ValueError("UCM v2 'ucm_connectors[0]' must be a mapping")
+    name = entry.get("ucm_connector_name")
+    if name != UCM_CONNECTOR_V2_NAME:
+        raise ValueError(
+            f"UCM v2 requires ucm_connector_name={UCM_CONNECTOR_V2_NAME!r}, "
+            f"got {name!r}"
+        )
+    connector_config = entry.get("ucm_connector_config")
+    if not isinstance(connector_config, dict):
+        raise ValueError("UCM v2 'ucm_connector_config' must be a mapping")
+    launch_config = {
+        key: value for key, value in raw_config.items() if key != "ucm_connectors"
+    }
+    for key in _CONNECTOR_LAUNCH_KEYS:
+        if key not in launch_config and key in connector_config:
+            launch_config[key] = connector_config[key]
+    launch_config["store_config"] = {
+        key: value for key, value in connector_config.items() if value is not None
+    }
+    return launch_config
+
+
 def _load_launch_config(vllm_config: "VllmConfig") -> dict[str, Any]:
     """Resolve kv_connector_extra_config through the shared ucm.utils.Config.
 
-    The UCM_CONFIG_FILE yaml and terminal-input forms resolve exactly like
-    every other UCM connector, including the native Assembler configuration.
+    The UCM_CONFIG_FILE yaml and terminal-input forms resolve like v1 connectors,
+    requiring a single UCMConnectorV2 entry under ucm_connectors.
     """
-    return dict(Config(vllm_config.kv_transfer_config).get_config())
+    raw_config = dict(Config(vllm_config.kv_transfer_config).get_config())
+    return _parse_launch_config(raw_config)
 
 
 def _worker_rank(topology: ParallelTopology, rank: ParallelRank) -> int:

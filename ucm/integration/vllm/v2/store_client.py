@@ -69,9 +69,12 @@ def _unpack_keys(blob: bytes | bytearray) -> tuple[bytes, ...]:
 
 
 def _store_config(launch_config: dict[str, Any]) -> dict[str, Any]:
-    if "store_config" in launch_config:
-        return dict(launch_config["store_config"])
-    return {key: value for key, value in launch_config.items() if value is not None}
+    source = (
+        launch_config["store_config"]
+        if "store_config" in launch_config
+        else launch_config
+    )
+    return {key: value for key, value in source.items() if value is not None}
 
 
 def _pack_transfer_batches(

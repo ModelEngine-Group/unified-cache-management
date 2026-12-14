@@ -92,6 +92,7 @@ class RequestState:
     # Cleared after the first scheduled step builds its initial Get plans.
     # JobResult records actual IO completion and success independently.
     needs_load: bool = False
+    logged_hit: bool = False
     # Allocation can enqueue a load before this request enters a forward batch.
     async_load: RequestMetadata | None = None
 
@@ -172,6 +173,17 @@ class UCMConnectorScheduler:
                 self.context.launch_config,
                 self.context.store_runtime(block_size),
             )
+            store_cfg = self.context.launch_config.get(
+                "store_config", self.context.launch_config
+            )
+            logger.info(
+                "UCM scheduler store initialized: workers=%d, cache_block_size=%d, "
+                "chunk_size=%d, store_pipeline=%s",
+                len(metadata),
+                block_size,
+                self.spec.chunk_size,
+                store_cfg.get("store_pipeline"),
+            )
 
     def on_new_request(self, request: Request) -> None:
         if self._store_scheduler is None:
@@ -194,12 +206,20 @@ class UCMConnectorScheduler:
         if request_state.num_preemptions != request.num_preemptions:
             request_state.external_hit_tokens = 0
             request_state.needs_load = False
+            request_state.logged_hit = False
             request_state.prefetch_failed = False
             request_state.num_tokens = len(request.all_token_ids)
             request_state.common_chunk_hashes = make_common_ucm_chunk_ids(
                 self._chunk_hasher(request)
             )
             request_state.num_preemptions = request.num_preemptions
+            if request.num_preemptions > 0:
+                logger.info(
+                    "UCM request %s resumed after preemption #%d (tokens=%d)",
+                    request_id,
+                    request.num_preemptions,
+                    request_state.num_tokens,
+                )
         request_state.hbm_hit_tokens = num_computed_tokens
         if request.skip_reading_external_kv or request_state.prefetch_failed:
             return 0, False
@@ -226,6 +246,14 @@ class UCMConnectorScheduler:
                         job_id, JobOperation.PREFETCH, request_id, accepted_keys
                     )
                     request_state.prefetch_job_id = job_id
+                    logger.info(
+                        "UCM request %s prefetch scheduled: job=%d, chunks=%d, "
+                        "external_hit_tokens=%d",
+                        request_id,
+                        job_id,
+                        len(accepted_keys),
+                        external_hit_tokens,
+                    )
                     return None, False
         return (
             external_hit_tokens,
@@ -239,6 +267,24 @@ class UCMConnectorScheduler:
         block_tables: Sequence[Sequence[int]] = (),
     ) -> None:
         request_state = self._request_states[str(request.request_id)]
+        if request_state.num_preemptions is not None and not request_state.logged_hit:
+            request_state.logged_hit = True
+            async_load = not self.context.use_layerwise and num_external_tokens > 0
+            preemption_suffix = (
+                f", preemptions={request_state.num_preemptions}"
+                if request_state.num_preemptions
+                else ""
+            )
+            logger.info(
+                "UCM request %s matched: total_tokens=%d, hbm_hit_tokens=%d, "
+                "external_hit_tokens=%d, async_load=%s%s",
+                request.request_id,
+                request_state.num_tokens,
+                request_state.hbm_hit_tokens,
+                num_external_tokens,
+                async_load,
+                preemption_suffix,
+            )
         # Async requests receive a second allocation callback after loading.
         # Keep the adopted hit boundary for subsequent Dump planning.
         if not self.context.use_layerwise and num_external_tokens == 0:
@@ -535,6 +581,11 @@ class UCMConnectorScheduler:
                 request_state.hbm_hit_tokens = request_state.request.num_computed_tokens
                 request_state.external_hit_tokens = 0
                 request_state.needs_load = False
+                logger.warning(
+                    "UCM request %s load failed; rolling back to hbm_hit_tokens=%d",
+                    request_id,
+                    request_state.hbm_hit_tokens,
+                )
         for job_result in metadata.job_results:
             pending_job = self._pending_jobs.get(job_result.job_id)
             if pending_job is None:
