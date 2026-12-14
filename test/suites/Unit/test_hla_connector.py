@@ -1216,7 +1216,9 @@ def state_connector(hla):
     connector = hla.UCMHybridLinearAttentionConnector()
     connector.pp_size = 1
     connector._stage_ids = lambda stage, keys, cache: keys
-    connector._rank_consistency = SimpleNamespace(guarded_lookup_keys=set, guard_lookup=MagicMock())
+    connector._rank_consistency = SimpleNamespace(
+        guarded_lookup_keys=set, guard_lookup=MagicMock()
+    )
     connector.is_mla = True
     connector.group_manager = SimpleNamespace(
         num_groups=2,

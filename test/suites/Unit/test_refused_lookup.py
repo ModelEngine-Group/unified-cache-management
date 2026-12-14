@@ -139,18 +139,24 @@ def test_dispatch_guards_output_keys_before_workers_report():
     manager = RankConsistencyManager(is_scheduler=True, use_consistency_manager=False)
     dispatch = SimpleNamespace(
         request_meta={
-            "mixed": SimpleNamespace(load_block_ids=([b"input"], []),
-                                     dump_block_ids=([b"output"], [])),
-            "new": SimpleNamespace(load_block_ids=([], []),
-                                   dump_block_ids=([b"unrelated"], [])),
+            "mixed": SimpleNamespace(
+                load_block_ids=([b"input"], []), dump_block_ids=([b"output"], [])
+            ),
+            "new": SimpleNamespace(
+                load_block_ids=([], []), dump_block_ids=([b"unrelated"], [])
+            ),
         },
         guarded_dump_keys=set(),
         dump_generation=1,
     )
-    _connector_method("_guard_dispatch")(SimpleNamespace(_rank_consistency=manager), dispatch)
+    _connector_method("_guard_dispatch")(
+        SimpleNamespace(_rank_consistency=manager), dispatch
+    )
     assert dispatch.guarded_dump_keys == {b"output"}
     assert manager.lookup_all(_Store(), [b"input", b"output", b"unrelated"]) == [
-        True, False, True,
+        True,
+        False,
+        True,
     ]
 
 
@@ -210,7 +216,9 @@ def test_layerwise_final_shard_uses_failure_from_non_writing_rank():
     connector._merge_dump_load_failures = gather_failures
     connector._wait_guarded_dump_tasks = wait_staged
     connector._save_layerwise_dump = save_final
-    _connector_method("_finish_guarded_layerwise_dump", "UCMLayerWiseConnector")(connector)
+    _connector_method("_finish_guarded_layerwise_dump", "UCMLayerWiseConnector")(
+        connector
+    )
     assert events == ["sync", "wait", (1, {"r"}), "wait"]
     assert meta.refused_lookup_blocks == {b"k"}
     assert not meta.committed_lookup_blocks
@@ -224,7 +232,9 @@ def test_layerwise_holds_only_the_guarded_rows_of_the_final_layer():
         _get_connector_metadata=lambda: metadata,
         layer_name_to_id={"first": 0, "last": 1},
         layer_ids=[0, 1],
-        _save_layerwise_dump=lambda layer, guarded=False: calls.append((layer, guarded)),
+        _save_layerwise_dump=lambda layer, guarded=False: calls.append(
+            (layer, guarded)
+        ),
     )
     save = _connector_method("save_kv_layer", "UCMLayerWiseConnector")
     save(connector, "first", None, None)

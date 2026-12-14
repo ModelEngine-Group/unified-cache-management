@@ -65,8 +65,8 @@ public:
     std::string ArchivedFilePath(const std::string& backend, const Detail::BlockId& blockId) const;
     std::string ActivatedFilePath(const std::string& backend, const Detail::BlockId& blockId,
                                   uint64_t generation = 0) const;
-    Status CommitFile(const std::string& backend, const Detail::BlockId& blockId,
-                      bool success, uint64_t generation = 0, DumpOrder* order = nullptr) const;
+    Status CommitFile(const std::string& backend, const Detail::BlockId& blockId, bool success,
+                      uint64_t generation = 0, DumpOrder* order = nullptr) const;
     std::shared_ptr<DumpOrder> GetDumpOrder(const Detail::BlockId& blockId) const;
     Status RemoveFile(const std::string& backend, const Detail::BlockId& blockId) const;
     std::vector<std::string> SampleShards(double sampleRatio) const;

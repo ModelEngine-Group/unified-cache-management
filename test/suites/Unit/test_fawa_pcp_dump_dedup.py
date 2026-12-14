@@ -277,7 +277,9 @@ def _run_wait_for_save(owner_rank, owner_size, *, wa_block_wise):
         wa_rows.append((list(keys), vllm_block_ids))
         return np.zeros((len(keys), 2), dtype=np.uint64)
 
-    def submit(label, _store, keys, _ptrs, _event, blocks_by_request, _failed, _confirm):
+    def submit(
+        label, _store, keys, _ptrs, _event, blocks_by_request, _failed, _confirm
+    ):
         submitted[label] = (list(keys), blocks_by_request)
         return NS(key_count=len(keys))
 

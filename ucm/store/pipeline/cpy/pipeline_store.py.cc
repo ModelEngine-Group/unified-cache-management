@@ -309,8 +309,8 @@ public:
             shard.confirmWrite = confirmWrite && shard.commit;
             if (generation && !shard.commit) { shard.addrs.clear(); }
             if (generation) {
-                const auto [entry, inserted] = rows.try_emplace(
-                    std::make_pair(shard.owner, shard.index), count);
+                const auto [entry, inserted] =
+                    rows.try_emplace(std::make_pair(shard.owner, shard.index), count);
                 if (!inserted) {
                     if (!shard.commit) { desc[entry->second] = std::move(shard); }
                     continue;

@@ -3395,11 +3395,15 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         stage_keys = {}
         for request in requests_dispatch_meta.values():
             for stage in range(self.pp_size):
-                keys = set(self._stage_ids(stage, request.dump_block_ids[0], stage_keys))
+                keys = set(
+                    self._stage_ids(stage, request.dump_block_ids[0], stage_keys)
+                )
                 metadata.guarded_dump_keys.update(
                     keys if len(request.load_block_ids[0]) else keys & guarded
                 )
-        self._rank_consistency.guard_lookup(metadata.guarded_dump_keys, metadata.dump_generation)
+        self._rank_consistency.guard_lookup(
+            metadata.guarded_dump_keys, metadata.dump_generation
+        )
         return metadata
 
     def _scope_blocks(self, ucm_ids, vllm_ids, group_ids, full_attn_count, is_dump):
@@ -3967,7 +3971,9 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             return None
         return flags
 
-    def _guarded_hla_dump_keys(self, block_ids_by_request: dict[str, set[bytes]]) -> set[bytes]:
+    def _guarded_hla_dump_keys(
+        self, block_ids_by_request: dict[str, set[bytes]]
+    ) -> set[bytes]:
         metadata = self._get_connector_metadata()
         keys = set().union(*block_ids_by_request.values()) & metadata.guarded_dump_keys
         self._connector_worker_meta.planned_lookup_blocks.update(keys)
@@ -4278,9 +4284,11 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 block_ids_by_request,
             ) = plan
             metadata = self._get_connector_metadata()
-            self._discard_dump_reqs.update(self._merge_dump_load_failures(
-                metadata, self._discard_dump_reqs | self._failure_req_ids
-            ))
+            self._discard_dump_reqs.update(
+                self._merge_dump_load_failures(
+                    metadata, self._discard_dump_reqs | self._failure_req_ids
+                )
+            )
             self._note_dump_lookup_keys(block_ids_by_request, self._discard_dump_reqs)
             guarded = self._guarded_hla_dump_keys(block_ids_by_request)
             if not scoped_ucm_ids:
@@ -4675,7 +4683,9 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
                 [slot] * len(sel_ucm),
                 ptrs,
                 event_handle,
-                generation=self._get_connector_metadata().dump_generation if confirm else 0,
+                generation=(
+                    self._get_connector_metadata().dump_generation if confirm else 0
+                ),
                 confirm_write=confirm,
             )
             self._dump_tasks.append(
@@ -4749,7 +4759,9 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
                 hole_slots,
                 addrs,
                 event_handle,
-                generation=self._get_connector_metadata().dump_generation if confirm else 0,
+                generation=(
+                    self._get_connector_metadata().dump_generation if confirm else 0
+                ),
                 confirm_write=confirm,
             )
             self._dump_tasks.append(
@@ -4810,7 +4822,9 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
                 np.ascontiguousarray(addrs),
                 event_handle,
                 commit=self._discard_commit_flags(scoped_ucm_ids),
-                generation=self._get_connector_metadata().dump_generation if confirm else 0,
+                generation=(
+                    self._get_connector_metadata().dump_generation if confirm else 0
+                ),
                 confirm_write=confirm,
             )
             self._dump_tasks.append(
@@ -4832,7 +4846,9 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
         while self._dump_tasks:
             pending_dump_task = self._dump_tasks.pop(0)
             try:
-                success = self._rank_consistency.wait_dump(pending_dump_task.task) and success
+                success = (
+                    self._rank_consistency.wait_dump(pending_dump_task.task) and success
+                )
             except Exception as e:
                 success = False
                 logger.error_limit(
@@ -4985,9 +5001,11 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
         if self._dump_plan is not None:
             self._submit_unowned_slot_dumps()
             metadata = self._get_connector_metadata()
-            self._discard_dump_reqs.update(self._merge_dump_load_failures(
-                metadata, self._discard_dump_reqs | self._failure_req_ids
-            ))
+            self._discard_dump_reqs.update(
+                self._merge_dump_load_failures(
+                    metadata, self._discard_dump_reqs | self._failure_req_ids
+                )
+            )
             guarded = self._guarded_hla_dump_keys(self._dump_plan[4])
             if guarded and not self._wait_dump_tasks():
                 self._discard_dump_reqs.update(self._dump_plan[3])

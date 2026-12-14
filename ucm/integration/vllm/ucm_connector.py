@@ -1993,12 +1993,15 @@ class UCMDirectConnector(KVConnectorBase_V1):
         self, metadata: UCMConnectorMetadata, failed: set[str]
     ) -> set[str]:
         requests = sorted(
-            request_id for request_id, plan in metadata.request_meta.items()
+            request_id
+            for request_id, plan in metadata.request_meta.items()
             if len(plan.load_block_ids[0]) and len(plan.dump_block_ids[0])
         )
         return self._merge_load_failure_flags(requests, failed)
 
-    def _merge_load_failure_flags(self, requests: list[str], failed: set[str]) -> set[str]:
+    def _merge_load_failure_flags(
+        self, requests: list[str], failed: set[str]
+    ) -> set[str]:
         pcp_size = getattr(self, "pcp_world_size", 1)
         if not requests or (self.tp_size == 1 and pcp_size == 1):
             return failed
@@ -2013,7 +2016,9 @@ class UCMDirectConnector(KVConnectorBase_V1):
             from vllm.distributed import get_pcp_group
 
             torch.distributed.all_reduce(
-                flags, op=torch.distributed.ReduceOp.MAX, group=get_pcp_group().cpu_group
+                flags,
+                op=torch.distributed.ReduceOp.MAX,
+                group=get_pcp_group().cpu_group,
             )
         return failed | {req for req, flag in zip(requests, flags.tolist()) if flag}
 
@@ -2973,7 +2978,9 @@ class UCMDirectConnector(KVConnectorBase_V1):
         self._release_bound_async_load_event()
         super().bind_connector_metadata(connector_metadata)
         if hasattr(connector_metadata, "guarded_dump_keys"):
-            self._connector_worker_meta.dump_generation = connector_metadata.dump_generation
+            self._connector_worker_meta.dump_generation = (
+                connector_metadata.dump_generation
+            )
             self._connector_worker_meta.reports_guarded_dump = bool(
                 connector_metadata.guarded_dump_keys
             )
@@ -3702,10 +3709,16 @@ class UCMLayerWiseConnector(UCMDirectConnector):
             self._save_layerwise_dump(layer_id, guarded=True)
 
     def _save_layerwise_dump(
-        self, layer_id: int, failed_reqs: set[str] | None = None, *, guarded: bool = False
+        self,
+        layer_id: int,
+        failed_reqs: set[str] | None = None,
+        *,
+        guarded: bool = False,
     ) -> None:
         metadata = self._get_connector_metadata()
-        dumped_layers = self._guarded_dumped_layers if guarded else self._dumped_layer_ids
+        dumped_layers = (
+            self._guarded_dumped_layers if guarded else self._dumped_layer_ids
+        )
         total_ucm_block_ids, total_vllm_block_ids = [], []
         block_ids_by_request: dict[str, set[bytes]] = {}
         discard_store_ids: set[bytes] = set()
@@ -3792,7 +3805,9 @@ class UCMLayerWiseConnector(UCMDirectConnector):
                 success = self._wait_pending_dump_task(pending) and success
             except Exception as e:
                 success = False
-                logger.error_limit(f"guarded layer dump failed. {type(e).__name__}: {e}")
+                logger.error_limit(
+                    f"guarded layer dump failed. {type(e).__name__}: {e}"
+                )
         return success
 
     def _finish_guarded_layerwise_dump(self) -> None:
@@ -3814,20 +3829,27 @@ class UCMLayerWiseConnector(UCMDirectConnector):
             if (
                 len(plan.load_block_ids[0])
                 and len(plan.dump_block_ids[0])
-                and not expected_layers <= self._loaded_layers_by_request.get(request_id, set())
+                and not expected_layers
+                <= self._loaded_layers_by_request.get(request_id, set())
             ):
                 self._failure_req_ids.add(request_id)
                 self._connector_worker_meta.mark_failed(request_id)
                 self._invalid_block_ids.update(plan.load_block_ids[1])
         failed = self._merge_dump_load_failures(metadata, self._failure_req_ids)
         stages_ok = self._wait_guarded_dump_tasks()
-        if any(layer_id not in self._guarded_dumped_layers for layer_id in self.layer_ids[:-1]):
+        if any(
+            layer_id not in self._guarded_dumped_layers
+            for layer_id in self.layer_ids[:-1]
+        ):
             stages_ok = False
         if not stages_ok:
             failed = failed | set(metadata.request_meta)
         final_layer = self.layer_ids[-1]
         self._save_layerwise_dump(final_layer, failed, guarded=True)
-        if self._wait_guarded_dump_tasks() and final_layer in self._guarded_dumped_layers:
+        if (
+            self._wait_guarded_dump_tasks()
+            and final_layer in self._guarded_dumped_layers
+        ):
             meta = self._connector_worker_meta
             meta.committed_lookup_blocks.update(
                 meta.planned_lookup_blocks - meta.refused_lookup_blocks

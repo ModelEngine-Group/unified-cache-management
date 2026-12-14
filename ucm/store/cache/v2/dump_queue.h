@@ -222,8 +222,7 @@ private:
         for (auto& shard : task->desc) {
             if (!shard.commit) {
                 if (backend_ && shard.generation) {
-                    backendDesc.push_back({shard.owner, shard.index, {}, false,
-                                           shard.generation});
+                    backendDesc.push_back({shard.owner, shard.index, {}, false, shard.generation});
                 }
                 continue;
             }
@@ -266,9 +265,12 @@ private:
                 ++copiedShards;
             }
             if (backend_ != nullptr && hostAccessible) {
-                backendDesc.push_back(
-                    Detail::Shard{shard.owner, shard.index, {pinned.Data()}, true,
-                                  shard.generation, shard.confirmWrite});
+                backendDesc.push_back(Detail::Shard{shard.owner,
+                                                    shard.index,
+                                                    {pinned.Data()},
+                                                    true,
+                                                    shard.generation,
+                                                    shard.confirmWrite});
             } else if (backend_ && shard.confirmWrite) {
                 if (copiedShards > 0) { stream.Synchronize(); }
                 FailOwnedHandles(ctx);

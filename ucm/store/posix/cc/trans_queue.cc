@@ -168,8 +168,8 @@ void TransQueue::DumpWorker(IoUnit& ios)
             tracker_.MarkDone(ios.shard.owner, ios.shard.index, ios.ino, ios.shard.commit,
                               ios.task->dumpOrder, ios.shard.generation);
         if (action != CommitAction::Wait) {
-            const auto path = layout_->ActivatedFilePath(backend, ios.shard.owner,
-                                                         ios.shard.generation);
+            const auto path =
+                layout_->ActivatedFilePath(backend, ios.shard.owner, ios.shard.generation);
             if (ios.ino != 0 && InoOf(path) == ios.ino) {
                 s = layout_->CommitFile(backend, ios.shard.owner, action == CommitAction::Publish,
                                         ios.shard.generation, ios.task->dumpOrder.get());
@@ -191,8 +191,7 @@ Status TransQueue::H2S(IoUnit& ios)
 {
     const auto backendIndex = ios.task->backendIndex;
     const auto& backend = (*backends_)[backendIndex];
-    const auto path = layout_->ActivatedFilePath(backend, ios.shard.owner,
-                                                 ios.shard.generation);
+    const auto path = layout_->ActivatedFilePath(backend, ios.shard.owner, ios.shard.generation);
     PosixFile file{path};
     auto flags = PosixFile::OpenFlag::CREATE | PosixFile::OpenFlag::WRITE_ONLY;
     if (ioDirect_) { flags |= PosixFile::OpenFlag::DIRECT; }

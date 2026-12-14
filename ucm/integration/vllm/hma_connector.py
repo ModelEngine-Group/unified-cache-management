@@ -2421,7 +2421,9 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         )
         guarded = self._rank_consistency.guarded_lookup_keys()
         keys = {
-            key for plan in requests_dispatch_meta.values() for key in plan.dump_keys
+            key
+            for plan in requests_dispatch_meta.values()
+            for key in plan.dump_keys
             if plan.load_keys or key in guarded
         }
         metadata = UCMFAWAConnectorMetadata(
@@ -2532,7 +2534,9 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             ptrs,
             event_handle,
             commit=commit,
-            generation=self._get_connector_metadata().dump_generation if confirm_write else 0,
+            generation=(
+                self._get_connector_metadata().dump_generation if confirm_write else 0
+            ),
             confirm_write=confirm_write,
         )
         return FAWADumpTask(
@@ -2953,7 +2957,10 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                 for key in dump_plans[req_id].dump_keys
             }
             self._note_dump_lookup_keys(
-                {req_id: set(dump_plans[req_id].dump_keys) for req_id in wa_dump_blocks_by_request},
+                {
+                    req_id: set(dump_plans[req_id].dump_keys)
+                    for req_id in wa_dump_blocks_by_request
+                },
                 failed_reqs,
             )
         guarded = (set(fa_dump_keys) | wa_keys) & metadata.guarded_dump_keys
@@ -2977,7 +2984,9 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                 if guarded:
                     confirmations.append(fa_dump_task)
                 else:
-                    self.tp_dump_tasks.setdefault(dump_request_ids, []).append(fa_dump_task)
+                    self.tp_dump_tasks.setdefault(dump_request_ids, []).append(
+                        fa_dump_task
+                    )
                 save_bytes += fa_dump_task.key_count * self.file_size["FA"]
             except Exception as e:
                 success = False
@@ -3001,7 +3010,9 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                 if guarded:
                     confirmations.append(wa_dump_task)
                 else:
-                    self.tp_dump_tasks.setdefault(dump_request_ids, []).append(wa_dump_task)
+                    self.tp_dump_tasks.setdefault(dump_request_ids, []).append(
+                        wa_dump_task
+                    )
                 save_bytes += wa_dump_task.key_count * self.file_size["WA"]
             except Exception as e:
                 success = False

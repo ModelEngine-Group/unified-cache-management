@@ -37,7 +37,7 @@ constexpr auto kNewFilePerm = (S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH);
 
 bool SameFile(int fd, const struct stat& expected)
 {
-    struct stat actual {};
+    struct stat actual{};
     return ::fstat(fd, &actual) == 0 && actual.st_dev == expected.st_dev &&
            actual.st_ino == expected.st_ino;
 }
@@ -74,7 +74,7 @@ LoadHandleCache::BorrowedFd LoadHandleCache::GetOrOpen(const Detail::BlockId& id
     const Key key{id, backendIndex};
     auto hit = OptimisticGet(key);
     if (hit.Valid()) {
-        struct stat archived {};
+        struct stat archived{};
         if (::stat(path.c_str(), &archived) == 0 && SameFile(hit.Fd(), archived)) {
             RecordHit();
             return hit;
@@ -220,7 +220,7 @@ LoadHandleCache::BorrowedFd LoadHandleCache::TryInsert(const Key& key, int32_t f
                 ReleaseWriter(cur);
                 lock.unlock();
                 auto hit = OptimisticGet(key);
-                struct stat opened {};
+                struct stat opened{};
                 if (hit.Valid() && ::fstat(fd, &opened) == 0 && SameFile(hit.Fd(), opened)) {
                     CloseFd(fd);
                     return hit;

@@ -177,9 +177,9 @@ private:
     {
         constexpr const auto mode = S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH;
         const auto& backend = (*backends_)[task.backendIndex];
-        const auto path = task.activated ? layout_->ActivatedFilePath(backend, task.id,
-                                                                      task.generation)
-                                         : layout_->ArchivedFilePath(backend, task.id);
+        const auto path = task.activated
+                              ? layout_->ActivatedFilePath(backend, task.id, task.generation)
+                              : layout_->ArchivedFilePath(backend, task.id);
         const auto shouldStart = !task.onStart || task.onStart();
         if (shouldStart) {
             OpenResult result{-1, 0, {}};

@@ -205,8 +205,10 @@ def real_worker(enabled=True):
     w.is_mla = False
     w.block_data_size = 1
     w._connector_worker_meta = NS(
-        load_failed_reqs=set(), refused_lookup_blocks=set(),
-        committed_lookup_blocks=set(), planned_lookup_blocks=set(),
+        load_failed_reqs=set(),
+        refused_lookup_blocks=set(),
+        committed_lookup_blocks=set(),
+        planned_lookup_blocks=set(),
     )
     ptr = Mock()
     ptr.shape = (1, 1)
@@ -227,7 +229,9 @@ def report(manager):
 def submit_plans(w, plans):
     w.metadata = Metadata(
         {
-            rid: NS(dump_block_ids=(keys, list(range(len(keys)))), load_block_ids=([], []))
+            rid: NS(
+                dump_block_ids=(keys, list(range(len(keys)))), load_block_ids=([], [])
+            )
             for rid, keys in plans.items()
         },
         set(),

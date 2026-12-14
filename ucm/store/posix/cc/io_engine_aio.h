@@ -121,15 +121,13 @@ private:
     void CommitBlock(const TransTask& task, Detail::BlockId id, bool success, uint64_t ino,
                      uint64_t generation, std::function<void(Status)> complete = {})
     {
-        blockOperator_.Submit(
-            BlockOperator::CommitTask{id, success, task.backendIndex, ino, generation,
-                                      std::move(complete), task.dumpOrder});
+        blockOperator_.Submit(BlockOperator::CommitTask{
+            id, success, task.backendIndex, ino, generation, std::move(complete), task.dumpOrder});
     }
     template <bool dump>
     void OnIoCallback(const TaskPtr& task, WaiterPtr w,
                       std::shared_ptr<LoadHandleCache::BorrowedFd> borrowed, int32_t fd,
-                      const Detail::Shard& shard, uint64_t ino,
-                      const AioImpl::Result& result)
+                      const Detail::Shard& shard, uint64_t ino, const AioImpl::Result& result)
     {
         const auto tid = task->id;
         const auto& id = shard.owner;
@@ -157,12 +155,12 @@ private:
                     if (shard.confirmWrite) {
                         CommitBlock(*task, id, true, ino, shard.generation,
                                     [this, task, w](Status status) {
-                            if (status.Failure()) {
-                                task->Fail(status);
-                                failureSet_.Insert(task->id);
-                            }
-                            w->Done();
-                        });
+                                        if (status.Failure()) {
+                                            task->Fail(status);
+                                            failureSet_.Insert(task->id);
+                                        }
+                                        w->Done();
+                                    });
                         return;
                     }
                     CommitBlock(*task, id, true, ino, shard.generation);
