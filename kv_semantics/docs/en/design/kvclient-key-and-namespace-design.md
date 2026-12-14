@@ -1,6 +1,7 @@
+<!-- Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved. -->
 # KVClient KeyResolver Design
 
-[简体中文](../zh/kvclient-key-and-namespace-design.md)
+[简体中文](../../zh/design/kvclient-key-and-namespace-design.md)
 
 Mooncake Store uses KVClient to connect to external storage, allowing inference engines to store and retrieve KV cache data. KVClient receives string keys and a base namespace from Mooncake and resolves and encodes them before routing requests.
 
@@ -30,7 +31,7 @@ All examples use `tenant` as the base namespace. Each pair of hexadecimal digits
 | Engine | Input key | XXH64 input and 8-byte key | Namespace and GNSID |
 | --- | --- | --- | --- |
 | vLLM-Ascend | `model@tp_rank:3@group:2@pp_rank:1@cache_role:kv@hash@7` | `model@tp_rank:3@cache_role:kv@hash@7` (`0x44f5a1d66cf87354`) | `tenant_group2_pp1` (`0x6fcb430c`) |
-| SGLang direct linker | `model_hash_tp0_cp0_pp1_kv` | `model_hash_tp0_cp0` (`0x2f6e0483c95b6032`) | `tenant_kv_pp1` (`0x0ec33188`) |
+| SGLang direct linker | `model_hash_tp0_cp0_pp1_k` | `model_hash_tp0_cp0` (`0x2f6e0483c95b6032`) | `tenant_k_pp1` (`0xf7389266`) |
 | SGLang direct linker | `model_hash_tp0_cp0_pp1_indexer` | `model_hash_tp0_cp0` (`0x2f6e0483c95b6032`) | `tenant_indexer_pp1` (`0xb216fdf5`) |
 
 ## 2. Routing and batching resolved keys

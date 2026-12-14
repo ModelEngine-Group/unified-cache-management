@@ -1,6 +1,7 @@
+<!-- Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved. -->
 # KVClient KeyResolver 设计
 
-[English](../en/kvclient-key-and-namespace-design.md)
+[English](../../en/design/kvclient-key-and-namespace-design.md)
 
 Mooncake Store 通过 KVClient 接入外部存储，为推理引擎的 KV Cache 提供外部存取能力。KVClient 接收 Mooncake 传入的字符串 key 和基础命名空间，并在请求路由前完成解析与编码。
 
@@ -30,7 +31,7 @@ KVClient 根据 `inference.engine` 选择字符串 key 的解析规则。
 | 引擎 | 原始 key | XXH64 输入与 8 字节 key | 命名空间与 GNSID |
 | --- | --- | --- | --- |
 | vLLM-Ascend | `model@tp_rank:3@group:2@pp_rank:1@cache_role:kv@hash@7` | `model@tp_rank:3@cache_role:kv@hash@7` (`0x44f5a1d66cf87354`) | `tenant_group2_pp1` (`0x6fcb430c`) |
-| SGLang direct linker | `model_hash_tp0_cp0_pp1_kv` | `model_hash_tp0_cp0` (`0x2f6e0483c95b6032`) | `tenant_kv_pp1` (`0x0ec33188`) |
+| SGLang direct linker | `model_hash_tp0_cp0_pp1_k` | `model_hash_tp0_cp0` (`0x2f6e0483c95b6032`) | `tenant_k_pp1` (`0xf7389266`) |
 | SGLang direct linker | `model_hash_tp0_cp0_pp1_indexer` | `model_hash_tp0_cp0` (`0x2f6e0483c95b6032`) | `tenant_indexer_pp1` (`0xb216fdf5`) |
 
 ## 2. 解析结果的路由与切批
