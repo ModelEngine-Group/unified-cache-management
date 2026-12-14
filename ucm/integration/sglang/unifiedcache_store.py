@@ -69,10 +69,18 @@ class UnifiedCacheStore(HiCacheStorage):
         )
 
         super().register_mem_pool_host(storage_host_pool)
-        if storage_host_pool.layout not in ("page_first", "page_first_direct"):
+        split_mla = (
+            storage_host_pool.layout == "page_first_kv_split"
+            and self.storage_config.is_mla_model
+            and getattr(storage_host_pool, "dcp_size", 1) == 1
+        )
+        if (
+            storage_host_pool.layout not in ("page_first", "page_first_direct")
+            and not split_mla
+        ):
             raise ValueError(
                 "UnifiedCacheStore currently requires --hicache-mem-layout "
-                "page_first or page_first_direct, "
+                "page_first, page_first_direct, or page_first_kv_split (MLA, DCP=1), "
                 f"got {storage_host_pool.layout!r}."
             )
 

@@ -1,5 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
+import ctypes
 import hashlib
 import logging
 import re
@@ -101,6 +102,12 @@ class UnifiedCacheStoreConfig:
             # to a store factory and are overwritten by fixed_size_config().
             tensor_size = 0
             block_size = 0
+        elif getattr(mem_pool_host, "layout", None) == "page_first_kv_split":
+            indices = torch.arange(mem_pool_host.page_size, dtype=torch.int64)
+            _, sizes = mem_pool_host.get_page_buffer_meta(indices)
+            tensor_size = block_size = sum(sizes)
+            if not sizes or min(sizes) < 0 or block_size <= 0:
+                raise ValueError(f"Invalid split MLA page sizes: {sizes}")
         else:
             page_size = mem_pool_host.page_size
             page_bytes = page_size * mem_pool_host.get_size_per_token()
@@ -186,6 +193,11 @@ class SglangUcmConnector:
             )
 
         self.config_suffix = self._build_config_suffix()
+        self.split_sizes = None
+        if getattr(mem_pool_host, "layout", None) == "page_first_kv_split":
+            _, sizes = mem_pool_host.get_page_buffer_meta(torch.arange(self.page_size))
+            self.split_sizes = tuple(sizes)
+            self.config_suffix += "_mla_split_" + "_".join(map(str, sizes))
         self.ucm_store_config: Optional[UnifiedCacheStoreConfig] = None
         self.registered_pools: Dict[Any, Any] = {}
         self.pool_components: Dict[Any, List[tuple[Any, int]]] = {}
@@ -324,7 +336,13 @@ class SglangUcmConnector:
             )
         # Ask which sidecars still need a per-rank write when MLA backup is
         # skipped. This preserves sharded state without model-name rules.
-        policy = SimpleNamespace(backup_skip=True, storage_backend_type="unifiedcache")
+        from ucm.integration.sglang.unifiedcache_store import UnifiedCacheStore
+
+        policy = SimpleNamespace(
+            backup_skip=True,
+            storage_backend_type="unifiedcache",
+            storage_backend=UnifiedCacheStore,
+        )
         return not should_backup(policy, SimpleNamespace(name=pool_name))
 
     def _component_key(self, logical_key: str, pool_name: Any, index: int) -> bytes:
@@ -601,6 +619,48 @@ class SglangUcmConnector:
 
         return encoded_keys, shard_index_list, ptr_list
 
+    def _split_page_io(self, keys, host_indices, is_set):
+        if len(host_indices) != len(keys) * self.page_size:
+            raise ValueError("Expected one full split MLA page per key")
+        pointers, sizes = self.mem_pool_host.get_page_buffer_meta(host_indices)
+        if tuple(sizes) != self.split_sizes * len(keys) or len(pointers) != len(sizes):
+            raise ValueError("Split MLA page metadata changed after registration")
+        if any(size and not ptr for ptr, size in zip(pointers, sizes)):
+            raise ValueError("Missing buffer for non-empty split MLA segment")
+
+        page_bytes = sum(self.split_sizes)
+        staging = torch.empty((len(keys), page_bytes), dtype=torch.uint8, device="cpu")
+        page_ptrs = [[page.data_ptr()] for page in staging]
+
+        def copy_segments(to_staging):
+            offset = staging.data_ptr()
+            for ptr, size in zip(pointers, sizes):
+                if size:
+                    if to_staging:
+                        ctypes.memmove(offset, ptr, size)
+                    else:
+                        ctypes.memmove(ptr, offset, size)
+                    offset += size
+
+        store = self._require_primary_store()
+        encoded = self._encode_keys(self._get_physical_keys(keys))
+        if is_set:
+            copy_segments(True)
+        try:
+            with measure_io(
+                self.metrics_enabled, is_set, len(keys), staging.numel
+            ) as io:
+                submit = store.dump_data if is_set else store.load_data
+                task = submit(encoded, [0] * len(keys), page_ptrs)
+                io.submitted = True
+                store.wait(task)
+        except RuntimeError as exc:
+            logger.error("Split MLA storage transfer failed: %s", exc)
+            return [False] * len(keys)
+        if not is_set:
+            copy_segments(False)
+        return [True] * len(keys)
+
     def batch_get_v1(
         self,
         keys: List[str],
@@ -614,6 +674,8 @@ class SglangUcmConnector:
             # are restored by the accompanying batch_get_v2() transfers.
             return [True] * len(keys)
 
+        if self.split_sizes is not None:
+            return self._split_page_io(keys, host_indices, False)
         encoded_keys = self._encode_keys(self._get_physical_keys(keys))
         key_list, shard_index_list, ptr_list = self._generate_task(
             encoded_keys, host_indices
@@ -652,6 +714,8 @@ class SglangUcmConnector:
             # writing v2 sidecars. The logical anchor has no bytes to persist.
             return [True] * len(keys)
 
+        if self.split_sizes is not None:
+            return self._split_page_io(keys, host_indices, True)
         encoded_keys = self._encode_keys(self._get_physical_keys(keys))
         key_list, shard_index_list, ptr_list = self._generate_task(
             encoded_keys, host_indices
