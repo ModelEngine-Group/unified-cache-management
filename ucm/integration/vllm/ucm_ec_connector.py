@@ -237,7 +237,7 @@ class UCMECConnector(ECConnectorBase):
                 getattr(vllm_config.model_config, "model", "unknown"),
             )
             self._stats_logger = PrometheusStatsLogger(
-                served_model, worker_id, self._metrics_config
+                served_model, worker_id, config=self._metrics_config
             )
 
     def _require_metadata(self) -> UCMECConnectorMetadata:

@@ -36,6 +36,7 @@ import torch
 from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorRole
 
 from ucm.integration.vllm.cache_config import (
+    cache_dp_index,
     cache_rank_count,
     configure_cache_capacity,
     configure_cache_numa,
@@ -97,7 +98,7 @@ def create_ucm_ec_store(
         ]
 
     store_config["share_buffer_enable"] = True
-    configure_cache_capacity(store_config, vllm_config.parallel_config)
+    configure_cache_capacity(store_config, vllm_config)
 
     tensor_size_list = [layout.chunk_bytes]
     store_shard_size, store_block_size = _get_store_io_sizes(
@@ -119,7 +120,9 @@ def create_ucm_ec_store(
         unique_id = _scheduler_read_unique_id(prefix="ucm_ec")
     unique_id = f"{unique_id}.ec.dp{dp_rank}"
 
-    gc_owner = role == ECConnectorRole.SCHEDULER and dp_rank == 0
+    gc_owner = (
+        role == ECConnectorRole.SCHEDULER and cache_dp_index(parallel_config) == 0
+    )
     local_count = cache_rank_count(parallel_config)
 
     store_config.update(
@@ -132,13 +135,7 @@ def create_ucm_ec_store(
         }
     )
     if role == ECConnectorRole.WORKER:
-        configure_cache_numa(
-            store_config,
-            create_device(),
-            device_id,
-            parallel_config,
-            device_id % local_count,
-        )
+        configure_cache_numa(store_config, create_device(), device_id)
         store_config.update(
             {
                 "tensor_size_list": tensor_size_list,

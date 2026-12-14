@@ -3739,7 +3739,7 @@ class ECConnectorMetricsAndLoggingTest(unittest.TestCase):
         setup_mock.assert_called_once_with(inline_cfg)
         disp_mock.assert_called_once_with(inline_cfg)
         # Inline metrics_config takes precedence over metrics_config_path.
-        logger_cls.assert_called_once_with("qwen-vl", "eng-e0_0", inline_cfg)
+        logger_cls.assert_called_once_with("qwen-vl", "eng-e0_0", config=inline_cfg)
         self.assertFalse(connector._vllm_metrics_enabled)
         self.assertTrue(connector._metrics.enabled)
         self.assertFalse(connector._metrics.buffer_local)
@@ -3819,7 +3819,7 @@ class ECConnectorMetricsAndLoggingTest(unittest.TestCase):
         # while shutdown() remains safe.
         with patch.dict(ucm_obs._metric_mappings, {"existing": Mock()}, clear=False):
             skipped_logger = ucm_obs.PrometheusStatsLogger(
-                "qwen-vl", "eng-pd0_0", inline_cfg
+                "qwen-vl", "eng-pd0_0", config=inline_cfg
             )
         self.assertFalse(hasattr(skipped_logger, "thread"))
         skipped_logger.shutdown()
