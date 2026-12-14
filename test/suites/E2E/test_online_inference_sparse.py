@@ -85,6 +85,7 @@ class TestBasicOnlineInference:
                         "store_pipeline": "Cache|Posix",
                         "storage_backends": ucm_storage_dir,
                         "cache_buffer_capacity_gb": 32,
+                        "posix_capacity_gb": 0,
                     },
                 }
             ],
