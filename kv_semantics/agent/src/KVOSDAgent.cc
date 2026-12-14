@@ -78,6 +78,9 @@ namespace {
 constexpr int BOOT_RETRY_DELAY = 5;       // 秒, Boot 重试初始等待时间
 constexpr int BOOT_RETRY_MAX_DELAY = 60;  // 秒, Boot 重试等待上限
 constexpr int MON_DISCONNECT_DOWN_THRESHOLD_SEC = 900;
+// 断连容忍阈值的默认值。运行期会被 MON 的 mon_osd_down_out_interval 覆盖;
+// 该配置为 0 (Ceph 语义是"关闭自动 out", 与本地"容忍时长"含义相反) 时回落到默认值。
+constexpr int DOWN_OUT_REFRESH_PERIOD_SEC = 300;     // 从 MON 刷新配置的周期(秒)
 // init 失败自愈窗口内重建通信层的重试间隔
 constexpr int INIT_RETRY_INTERVAL_SEC = 60;
 // OSD Agent 固定监听端口, 配置未指定端口时使用此值
@@ -781,6 +784,11 @@ public:
         state = AgentState::DOWN;
         awaiting_first_boot_ = true;
         current_retry_delay = std::chrono::seconds{0};
+        // 配置刷新周期固定 ~5 分钟, 按心跳间隔折算成 mon_watch 的 tick 数,
+        // 使刷新频率与心跳间隔解耦.
+        down_out_refresh_every_ =
+            std::max(1, DOWN_OUT_REFRESH_PERIOD_SEC / std::max(1, heartbeat_interval));
+        mon_watch_ticks_ = 0;
         // 首次启动 / IP 切换后重启: 都要尽快发 boot.
         // boot_beacon_delay 在切换时被置 0, 保证重新 boot 无 delay.
         if (boot_beacon_delay.count() > 0 && !self_healing_) {
@@ -1674,8 +1682,7 @@ private:
                     std::chrono::steady_clock::now() - mon_disconnect_since_);
                 AGENT_LOG(logger, ::agent::LogLevel::INFO,
                           "MON disconnected, already " + std::to_string(elapsed.count()) +
-                              "s (threshold " + std::to_string(MON_DISCONNECT_DOWN_THRESHOLD_SEC) +
-                              "s)");
+                              "s (threshold " + std::to_string(down_out_interval_.load()) + "s)");
                 need_heal = true;
             }
         }
@@ -1685,7 +1692,97 @@ private:
             return;
         }
 
+        // 只在连接正常时刷新: 断连期间发 mon 命令必然失败, 只会刷错误日志.
+        refresh_down_out_interval();
+
         arm_mon_watch();
+    }
+
+    // ---- MON 配置刷新: mon_osd_down_out_interval ----
+    // 复用 mon_watch 的节拍做触发 (不额外起定时器), 查询投递到 async worker 执行,
+    // 避免在 asio 线程里同步等待 mon 命令而卡住心跳定时器.
+
+    static int32_t parse_u32_text(const std::string& text, uint32_t* out)
+    {
+        const auto begin = text.find_first_not_of(" \t\r\n");
+        if (begin == std::string::npos) { return -EIO; }
+        const auto end = text.find_last_not_of(" \t\r\n");
+        const char* first = text.data() + begin;
+        const char* last = text.data() + end + 1;
+        unsigned long value = 0;
+        const auto [ptr, ec] = std::from_chars(first, last, value);
+        if (ec != std::errc{} || ptr != last || value > UINT32_MAX) { return -EIO; }
+        *out = static_cast<uint32_t>(value);
+        return 0;
+    }
+
+    int32_t query_down_out_interval(uint32_t* out)
+    {
+        ceph::bufferlist outbl;
+        std::string outs;
+        const int32_t r = mon_command_sync(
+            {R"({"prefix":"config get","who":"mon","key":"mon_osd_down_out_interval"})"}, &outbl,
+            &outs);
+        if (r < 0) { return r; }
+
+        // config get 的返回是 {"key":"...","value":"..."}; 兼容纯数字回退.
+        JSONParser parser;
+        if (parser.parse(outbl.c_str(), outbl.length())) {
+            auto* node = parser.find_obj("value");
+            if (node != nullptr) { return parse_u32_text(node->get_data(), out); }
+        }
+        return parse_u32_text(outs, out);
+    }
+
+    void apply_down_out_interval(int32_t result, uint32_t value)
+    {
+        if (result < 0) {
+            // 保留上一次的有效值, 绝不回落到默认值: 否则 MON 抖一下就会
+            // 让盘框提前拆配置.
+            AGENT_LOG_LIMITED(logger, ::agent::LogLevel::WARNING, 300, 1,
+                              "refresh mon_osd_down_out_interval failed: " + cpp_strerror(result));
+            return;
+        }
+        // Ceph 语义里 0 表示"关闭自动 out", 与本地"容忍时长"相反, 回落到默认值.
+        const uint32_t effective =
+            (value == 0) ? static_cast<uint32_t>(MON_DISCONNECT_DOWN_THRESHOLD_SEC) : value;
+        const uint32_t old = down_out_interval_.exchange(effective);
+        if (old != effective) {
+            AGENT_LOG(logger, ::agent::LogLevel::INFO,
+                      "mon_osd_down_out_interval refreshed: disconnect threshold " +
+                          std::to_string(old) + "s -> " + std::to_string(effective) +
+                          "s (mon value=" + std::to_string(value) + "s)");
+        }
+    }
+
+    void refresh_down_out_interval()
+    {
+        if (mon_watch_ticks_ < down_out_refresh_every_) {
+            ++mon_watch_ticks_;
+            return;
+        }
+        mon_watch_ticks_ = 0;
+
+        bool expected = false;
+        if (!down_out_refresh_inflight_.compare_exchange_strong(expected, true)) {
+            return;  // 上一轮还没结束, 跳过本次
+        }
+
+        const int32_t dispatched = async_dispatch(
+            [this]() {
+                uint32_t value = 0;
+                const int32_t r = query_down_out_interval(&value);
+                apply_down_out_interval(r, value);
+                return 0;
+            },
+            // 在完成回调里清标记: worker 保证 fn 抛异常时 cb 仍会被调用,
+            // 这样 inflight 不会被永久卡在 true 而上游再也不投递.
+            [this](int32_t, void*) { down_out_refresh_inflight_.store(false); }, nullptr);
+        if (dispatched < 0) {
+            down_out_refresh_inflight_.store(false);
+            AGENT_LOG(logger, ::agent::LogLevel::WARNING,
+                      "failed to dispatch down_out_interval sync: " + cpp_strerror(dispatched));
+        }
     }
 
     // 将当前 addrs 字符串中的第一个 IP 移到末尾, 使第二个 IP 成为第一个.
@@ -1789,6 +1886,9 @@ private:
             }
             cfg.addrs = current_addrs_;
 
+            // 每轮重新读取阈值: 运行期刷新到的新值立即生效.
+            const uint32_t disconnect_threshold =
+                std::max<uint32_t>(1, down_out_interval_.load());
             bool give_up = false;
             {
                 std::lock_guard l(state_lock);
@@ -1800,13 +1900,13 @@ private:
                 AGENT_LOG(saved_logger, ::agent::LogLevel::INFO,
                           "IP switch retry: MON disconnected for " +
                               std::to_string(elapsed.count()) + "s (threshold " +
-                              std::to_string(MON_DISCONNECT_DOWN_THRESHOLD_SEC) + "s)");
-                give_up = elapsed.count() >= MON_DISCONNECT_DOWN_THRESHOLD_SEC;
+                              std::to_string(disconnect_threshold) + "s)");
+                give_up = elapsed.count() >= static_cast<long>(disconnect_threshold);
             }
             if (give_up) {
                 AGENT_LOG(saved_logger, ::agent::LogLevel::WARNING,
                           "IP switch disconnect exceeded " +
-                              std::to_string(MON_DISCONNECT_DOWN_THRESHOLD_SEC) +
+                              std::to_string(disconnect_threshold) +
                               "s without reconnect, giving up and stopping heartbeat");
                 end_self_healing();
                 stop_for_timeout_down();
@@ -2691,6 +2791,11 @@ private:
     bool messenger_started = false;
     bool monc_started = false;
     int heartbeat_interval = 1;
+    // ---- MON 配置刷新: mon_osd_down_out_interval -> 断连容忍阈值 ----
+    std::atomic<uint32_t> down_out_interval_{MON_DISCONNECT_DOWN_THRESHOLD_SEC};
+    std::atomic<bool> down_out_refresh_inflight_{false};
+    std::atomic<int> mon_watch_ticks_{0};       // mon_watch 已累计的 tick 数
+    std::atomic<int> down_out_refresh_every_{60};  // 每多少个 tick 刷新一次
     // 业务错误码：ceph pool 已存在但其绑定crush rule 与期望不一致
     static constexpr int32_t ERR_POOL_RULE_MISMATCH = 1044;
     static constexpr int jitter_ms_range = 1000;  // 心跳随机抖动时间, 毫秒为单位
