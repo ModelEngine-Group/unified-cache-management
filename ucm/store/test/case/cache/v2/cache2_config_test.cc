@@ -49,18 +49,23 @@ TEST(UCCache2CopyConfigTest, DefaultsFollowRuntime)
     EXPECT_TRUE(config.Validate().Success());
 }
 
-TEST(UCCache2CopyConfigTest, ReportsMinimumStoreCapacityWithoutSuggestingLegacyYamlKey)
+TEST(UCCache2CopyConfigTest, ReportsStoreMinimumAndVllmPerRankSetting)
 {
     auto config = UC::Cache2::Config::From(MakeWorkerConfig());
     config.shardSize = 1ULL << 20;
     config.blockSize = config.shardSize;
     config.bufferCapacity = 1ULL << 30;
     config.loadExclusiveBufferNumber = 1024;
+    config.localRankSize = 4;
     const auto status = config.Validate();
 
     ASSERT_TRUE(status.Failure());
-    EXPECT_NE(status.ToString().find("Minimum store capacity is 2 GiB"), std::string::npos);
-    EXPECT_EQ(status.ToString().find("cache_buffer_capacity_gb"), std::string::npos);
+    const auto message = status.ToString();
+    EXPECT_NE(message.find("Minimum store capacity is 2 GiB"), std::string::npos);
+    EXPECT_NE(message.find("local_rank_size=4"), std::string::npos);
+    EXPECT_NE(message.find("min_slots=2048"), std::string::npos);
+    EXPECT_NE(message.find("increase cache_buffer_capacity_gb_per_rank"), std::string::npos);
+    EXPECT_NE(message.find("FA and WA"), std::string::npos);
 }
 
 TEST(UCCache2CopyConfigTest, DisabledNumaBindingIgnoresPlacementHints)

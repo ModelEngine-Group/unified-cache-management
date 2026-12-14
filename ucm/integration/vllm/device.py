@@ -14,7 +14,6 @@ import re
 import subprocess
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from functools import lru_cache
 from itertools import accumulate
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -26,7 +25,6 @@ from ucm.logger import init_logger
 logger = init_logger(__name__)
 
 
-@lru_cache(maxsize=1)
 def _ascend_device_family() -> Optional[str]:
     try:
         try:

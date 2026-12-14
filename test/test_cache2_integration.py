@@ -458,6 +458,24 @@ def test_device_family_detection(
     assert device.get_numa_node.__globals__["get_cache_device_family"]() == family
 
 
+def test_failed_device_probe_does_not_disable_a5_numa_or_capacity(npu_device):
+    device, platform, ascend_utils = npu_device
+    platform.device_type = "npu"
+    get_family = device.get_numa_node.__globals__["get_cache_device_family"]
+    ascend_utils.get_ascend_device_type.side_effect = [
+        RuntimeError("device not ready"),
+        NS(name="A5"),
+        NS(name="A5"),
+    ]
+    device._get_topo_numa_node = Mock(return_value=3)
+    device._get_device_map_info = Mock(return_value=None)
+
+    assert get_family() == "unknown"
+    assert device.get_numa_node(0) == 3
+    device._get_topo_numa_node.assert_called_once_with(0)
+    assert get_family() == "A5"
+
+
 def test_950dt_numa_uses_topo_affinity_for_all_eight_npus(npu_device):
     device, platform, _ = npu_device
     cpu_affinities = ["288-383"] * 2 + ["96-191"] * 4 + ["288-383"] * 2
