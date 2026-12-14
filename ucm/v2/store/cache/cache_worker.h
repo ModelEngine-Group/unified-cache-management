@@ -27,6 +27,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -64,6 +65,8 @@ namespace UC::Store {
  */
 class CacheWorker {
 public:
+    using RelayEngineFactory = std::function<Expected<std::unique_ptr<Transfer::DmaEngine>>()>;
+
     /**
      * @brief Adopts the attached buffer and the assembly configuration.
      * @note Move-only members; never throws.
@@ -76,26 +79,23 @@ public:
     ~CacheWorker();
 
     /**
-     * @brief Adopts the two direction-scoped engines and binds them to
-     *        the pool's data region.
+     * @brief Adopts the dump engine, wires the load reactor's relay engine
+     *        factory, and binds both halves to the pool's data region.
      *
-     * @param dumpEngine  A D2H-scoped engine: the dump half's staging
-     *                    adapter.
-     * @param relayEngine An H2D-scoped engine: the load half's
-     *                    slot-to-device relay. Both are created by the
-     *                    shell from the configured kind; this worker
-     *                    derives the rest of their InitParam -- the
-     *                    device, the maximum segment length, the stream
-     *                    count -- from the assembly configuration.
-     * @param hostBase   Base address of the pool's data region.
-     * @param hostLength Total length, in bytes, of the data region.
+     * @param dumpEngine   A D2H-scoped engine: the dump half's staging
+     *                     adapter, owned and driven on the caller thread.
+     * @param relayFactory Creates the H2D-scoped relay engine inside the
+     *                     reactor thread so its construction, setup, use,
+     *                     and destruction stay on that single thread.
+     * @param hostBase     Base address of the pool's data region.
+     * @param hostLength   Total length, in bytes, of the data region.
      * @return Status of the setup.
      * @note Called exactly once, by the shell's bootstrap, before any
      *       data-plane call; a successful setup also starts the load
      *       half's reactor thread.
      */
     Status Setup(std::unique_ptr<Transfer::DmaEngine> dumpEngine,
-                 std::unique_ptr<Transfer::DmaEngine> relayEngine, void* hostBase,
+                 RelayEngineFactory relayFactory, void* hostBase,
                  std::size_t hostLength);
 
     /**
@@ -290,21 +290,23 @@ private:
      * untouched for the caller. */
     Expected<Acquisition> AcquireReads(JobDescriptor&& job);
 
-    /* The load half's single driver: sets up and owns relayEngine_ on this
-     * thread, submits queued jobs, polls the two machines it owns, and spins
-     * while any leg is in flight -- an idle reactor is the only thing that
-     * sleeps. */
-    void ReactorLoop(Transfer::DmaEngine::InitParam relayParam, std::promise<Status> started);
-    void DrainSubmits();
-    void StartJob(std::unique_ptr<LoadRecord> record);
+    /* The load half's single driver: creates, sets up, uses, and destroys the
+     * relay engine on this thread, submits queued jobs, polls the two machines
+     * it owns, and spins while any leg is in flight -- an idle reactor is the
+     * only thing that sleeps. */
+    void ReactorLoop(RelayEngineFactory relayFactory,
+                     Transfer::DmaEngine::InitParam relayParam,
+                     std::promise<Status> started);
+    void DrainSubmits(Transfer::DmaEngine& relayEngine);
+    void StartJob(std::unique_ptr<LoadRecord> record, Transfer::DmaEngine& relayEngine);
     void SubmitLowerBatch(LoadRecord* record, const std::vector<std::size_t>& owned,
                           std::size_t begin, std::size_t end);
     void SubmitDumpBatch(LoadRecord* record, const std::vector<std::size_t>& drains,
                          std::size_t begin, std::size_t end);
-    void Relay(LoadRecord* record, std::size_t block);
-    void PollLower();
-    void PollRelay();
-    bool PollWaiters();
+    void Relay(LoadRecord* record, std::size_t block, Transfer::DmaEngine& relayEngine);
+    void PollLower(Transfer::DmaEngine& relayEngine);
+    void PollRelay(Transfer::DmaEngine& relayEngine);
+    bool PollWaiters(Transfer::DmaEngine& relayEngine);
     void Settle(LoadRecord* record, std::size_t block, bool ok, const char* leg,
                 std::string_view detail = {});
     void SweepRecords();
@@ -314,7 +316,6 @@ private:
     CacheConfig cfg_;  // the engines' and the lower batches' derivation source
     CacheBuffer buffer_;
     std::unique_ptr<Transfer::DmaEngine> dumpEngine_;
-    std::unique_ptr<Transfer::DmaEngine> relayEngine_;
     std::unordered_map<std::size_t, DumpJob> dumpJobs_;    // accepted, not yet reported
     std::unordered_map<std::size_t, LoadShell> loadJobs_;  // the caller's view, same space
     std::unordered_map<std::size_t, std::unique_ptr<LoadRecord>> records_;  // reactor-private

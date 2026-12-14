@@ -70,7 +70,7 @@ CacheWorker::~CacheWorker()
 }
 
 Status CacheWorker::Setup(std::unique_ptr<Transfer::DmaEngine> dumpEngine,
-                          std::unique_ptr<Transfer::DmaEngine> relayEngine, void* hostBase,
+                          RelayEngineFactory relayFactory, void* hostBase,
                           std::size_t hostLength)
 {
     // The same param on both engines, each scoped to its own half:
@@ -86,15 +86,14 @@ Status CacheWorker::Setup(std::unique_ptr<Transfer::DmaEngine> dumpEngine,
     relayParam.scope = Transfer::DmaEngine::Scope::H2D;
     if (Status st = dumpEngine->Setup(dumpParam); st.Failure()) { return st; }
 
-    // Set up and destroy relayEngine_ on the reactor thread so its device,
-    // context, streams and events stay single-threaded per DmaEngine's contract.
-    relayEngine_ = std::move(relayEngine);
+    // Create, set up, and destroy the relay engine on the reactor thread so its
+    // device, context, streams, and events stay single-threaded end to end.
     std::promise<Status> started;
     std::future<Status> ready = started.get_future();
     try {
-        reactor_ = std::thread(&CacheWorker::ReactorLoop, this, relayParam, std::move(started));
+        reactor_ = std::thread(&CacheWorker::ReactorLoop, this, std::move(relayFactory), relayParam,
+                               std::move(started));
     } catch (const std::system_error& error) {
-        relayEngine_.reset();
         return Status::OsApiError("cache worker: spawning the load reactor failed: {}",
                                   error.what());
     }
@@ -439,20 +438,26 @@ Status CacheWorker::Wait(std::size_t jobId)
     return st;
 }
 
-void CacheWorker::ReactorLoop(Transfer::DmaEngine::InitParam relayParam,
+void CacheWorker::ReactorLoop(RelayEngineFactory relayFactory,
+                              Transfer::DmaEngine::InitParam relayParam,
                               std::promise<Status> started)
 {
-    if (const Status st = relayEngine_->Setup(relayParam); st.Failure()) {
-        relayEngine_.reset();
+    auto created = relayFactory();
+    if (!created) {
+        started.set_value(created.Error());
+        return;
+    }
+    std::unique_ptr<Transfer::DmaEngine> relayEngine = std::move(created.Value());
+    if (const Status st = relayEngine->Setup(relayParam); st.Failure()) {
         started.set_value(st);
         return;
     }
     started.set_value(Status::Ok());
     for (;;) {
-        DrainSubmits();
-        if (!lowerInFlight_.empty()) { PollLower(); }
-        if (!relayInFlight_.empty()) { PollRelay(); }
-        const bool waiters = PollWaiters();
+        DrainSubmits(*relayEngine);
+        if (!lowerInFlight_.empty()) { PollLower(*relayEngine); }
+        if (!relayInFlight_.empty()) { PollRelay(*relayEngine); }
+        const bool waiters = PollWaiters(*relayEngine);
         SweepRecords();
         // A completion is picked up on the next pass, not on a clock tick.
         if (!lowerInFlight_.empty() || !relayInFlight_.empty() || waiters) {
@@ -461,24 +466,23 @@ void CacheWorker::ReactorLoop(Transfer::DmaEngine::InitParam relayParam,
         }
         std::unique_lock<std::mutex> lock(mutex_);
         cv_.wait(lock, [&] { return stop_ || !submit_.empty(); });
-        if (stop_ && submit_.empty()) {
-            relayEngine_.reset();
-            return;
-        }
+        if (stop_ && submit_.empty()) { break; }
     }
 }
 
-void CacheWorker::DrainSubmits()
+void CacheWorker::DrainSubmits(Transfer::DmaEngine& relayEngine)
 {
     std::deque<std::unique_ptr<LoadRecord>> incoming;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         incoming.swap(submit_);
     }
-    for (std::unique_ptr<LoadRecord>& record : incoming) { StartJob(std::move(record)); }
+    for (std::unique_ptr<LoadRecord>& record : incoming) {
+        StartJob(std::move(record), relayEngine);
+    }
 }
 
-void CacheWorker::StartJob(std::unique_ptr<LoadRecord> job)
+void CacheWorker::StartJob(std::unique_ptr<LoadRecord> job, Transfer::DmaEngine& relayEngine)
 {
     const std::size_t jobId = job->jobId;
     LoadRecord* const record = job.get();
@@ -488,7 +492,7 @@ void CacheWorker::StartJob(std::unique_ptr<LoadRecord> job)
     for (std::size_t i = 0; i < record->blocks.size(); ++i) {
         switch (record->blocks[i].cls) {
             case LoadBlock::Class::Reader: {
-                Relay(record, i);
+                Relay(record, i, relayEngine);
                 break;
             }
             case LoadBlock::Class::Owner: {
@@ -576,7 +580,7 @@ void CacheWorker::SubmitDumpBatch(LoadRecord* record, const std::vector<std::siz
                                                                      drains.begin() + end)});
 }
 
-void CacheWorker::Relay(LoadRecord* record, std::size_t blockIdx)
+void CacheWorker::Relay(LoadRecord* record, std::size_t blockIdx, Transfer::DmaEngine& relayEngine)
 {
     const LoadBlock& block = record->blocks[blockIdx];
     if (block.delivery.pointers.empty()) {
@@ -598,7 +602,7 @@ void CacheWorker::Relay(LoadRecord* record, std::size_t blockIdx)
         relay.sizes.push_back(block.delivery.sizes[k]);
     }
     const std::size_t relayId = relayNextId_++;
-    if (Status st = relayEngine_->SubmitH2DBatch(relayId, relay); st.Failure()) {
+    if (Status st = relayEngine.SubmitH2DBatch(relayId, relay); st.Failure()) {
         Settle(record, blockIdx, false, "relay submission", st.ToString());
         return;
     }
@@ -607,7 +611,7 @@ void CacheWorker::Relay(LoadRecord* record, std::size_t blockIdx)
     relayInFlight_.emplace(relayId, RelayRecord{record->jobId, blockIdx});
 }
 
-void CacheWorker::PollLower()
+void CacheWorker::PollLower(Transfer::DmaEngine& relayEngine)
 {
     Store* const lower = cfg_.lowerStore;
     const std::vector<std::pair<std::size_t, bool>> finished = lower->GetFinished();
@@ -630,7 +634,7 @@ void CacheWorker::PollLower()
                 // takes the completion, and the relay reads the slot
                 // from here on.
                 block.handle.MarkReady();
-                Relay(record, blockIdx);
+                Relay(record, blockIdx, relayEngine);
             } else {
                 block.handle.MarkFailed();
                 Settle(record, blockIdx, false, "lower fill");
@@ -639,9 +643,9 @@ void CacheWorker::PollLower()
     }
 }
 
-void CacheWorker::PollRelay()
+void CacheWorker::PollRelay(Transfer::DmaEngine& relayEngine)
 {
-    const auto finished = relayEngine_->GetFinished();
+    const auto finished = relayEngine.GetFinished();
     if (!finished.HasValue()) { return; }
     for (const auto& entry : finished.Value()) {
         const auto it = relayInFlight_.find(entry.first);
@@ -654,7 +658,7 @@ void CacheWorker::PollRelay()
     }
 }
 
-bool CacheWorker::PollWaiters()
+bool CacheWorker::PollWaiters(Transfer::DmaEngine& relayEngine)
 {
     // The returned flag is the reactor's keep-spinning condition; the
     // per-record waiter count skips waiter-free jobs, dropping as a
@@ -670,7 +674,7 @@ bool CacheWorker::PollWaiters()
             }
             const auto state = block.handle.GetState();
             if (state == CacheBuffer::HandleState::Ready) {
-                Relay(record, i);  // a submission rejection settles the block inside
+                Relay(record, i, relayEngine);  // a submission rejection settles the block inside
             } else if (state == CacheBuffer::HandleState::Failed) {
                 // The joined fill was abandoned by its owner.
                 Settle(record, i, false, "joined fill");
