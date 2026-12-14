@@ -26,6 +26,7 @@ except ImportError:  # Older vLLM versions do not expose this helper.
 
 from ucm.integration.vllm.cache_config import configure_cache_capacity
 from ucm.integration.vllm.device import create_device
+from ucm.integration.vllm.kv_cache_metadata import export_kv_cache_metadata
 from ucm.integration.vllm.request_hasher import RequestHasher
 from ucm.integration.vllm.ucm_connector import (
     KVConnectorTransferResults,
@@ -1827,7 +1828,10 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             f"create FAWA {label} {name} with config: "
             f"{self._summarize_store_config(config)}"
         )
-        return UcmConnectorFactoryV1.create_connector(name, config, module_path)
+        store = UcmConnectorFactoryV1.create_connector(name, config, module_path)
+        if self._role == KVConnectorRole.WORKER:
+            export_kv_cache_metadata(self, label, config)
+        return store
 
     def _get_stores(self) -> list[UcmKVStoreBaseV1]:
         return [s for s in (self.fa_store, self.wa_store) if s is not None]
