@@ -2102,6 +2102,8 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
     transfer pipeline.
     """
 
+    supports_failed_recving = True
+
     @classmethod
     def supports_kv_cache_layout(cls, kv_cache_config) -> bool:
         if kv_cache_config is None:
@@ -2495,6 +2497,8 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             if resumed_req_ids is None:
                 resumed_req_ids = self._resumed_req_ids = set()
             resumed_req_ids.add(request.request_id)
+        if self._skip_failed_load(request.request_id):
+            return 0, False
         assert self.group_manager is not None, (
             "get_num_new_matched_tokens must be called on the scheduler-side "
             "connector, where the group manager is initialized."
@@ -2953,6 +2957,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 )
 
         for request_id in scheduler_output.finished_req_ids:
+            self._clear_load_failure(request_id)
             self.requests_meta.pop(request_id, None)
             self._stage_id_cache.pop(request_id, None)
             self._pending_async_load_dispatches.pop(request_id, None)
@@ -3910,6 +3915,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         request: "Request",
         block_ids: tuple[list[int], ...],
     ) -> tuple[bool, dict[str, object] | None]:
+        self._clear_load_failure(request.request_id)
         return False, None
 
     def shutdown(self) -> None:
@@ -3928,6 +3934,8 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
     linear-attention layers, whose empty save-hook names are not needed.
     ``wait_for_save`` backfills the tail and handles the max-pair commit.
     """
+
+    supports_failed_recving = False
 
     @classmethod
     def layerwise_engine_config_error(cls, vllm_config) -> Optional[str]:

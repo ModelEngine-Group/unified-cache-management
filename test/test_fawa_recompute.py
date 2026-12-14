@@ -7,12 +7,16 @@ import pytest
 import test_ucm_connector_metrics  # installs the existing CPU dependency stubs
 from vllm.v1.request import RequestStatus
 
+from ucm.integration.vllm.hla_connector import UCMHybridLinearAttentionConnector
 from ucm.integration.vllm.hma_connector import UCMFAWAConnector
-from ucm.integration.vllm.ucm_connector import UCMWorkerMetadata
+from ucm.integration.vllm.ucm_connector import UCMDirectConnector, UCMWorkerMetadata
 
 
-def connector():
-    obj = object.__new__(UCMFAWAConnector)
+def connector(cls=UCMFAWAConnector):
+    obj = object.__new__(cls)
+    obj._bypassed_layers = set()
+    obj.use_layerwise = False
+    obj.block_size = 16
     obj._load_failed_req_ids = set()
     obj.requests_meta = {"req": object()}
     obj._pending_async_load_dispatches = {"req": object()}
@@ -124,3 +128,138 @@ def test_duplicate_failure_preserves_active_recompute_marker():
     assert obj._load_failed_req_ids == {"req"}
     req = SimpleNamespace(request_id="req", status=RequestStatus.PREEMPTED)
     assert obj.get_num_new_matched_tokens(req, 0) == (0, False)
+
+
+@pytest.mark.parametrize("cls", [UCMDirectConnector, UCMHybridLinearAttentionConnector])
+def test_direct_failure_skips_persistent_store_hit(cls):
+    obj = connector(cls)
+    obj._lookup_all_stages = Mock(
+        return_value=1 if cls is UCMDirectConnector else (16, 1, [])
+    )
+    meta = UCMWorkerMetadata()
+    meta.mark_failed("req")
+    obj.update_connector_output(SimpleNamespace(kv_connector_worker_meta=meta))
+    req = SimpleNamespace(request_id="req", status=RequestStatus.PREEMPTED)
+    for _ in range(2):
+        assert obj.get_num_new_matched_tokens(req, 0) == (0, False)
+        obj.update_state_after_alloc(req, None, 0)
+    obj.request_block_hasher.assert_not_called()
+    obj._lookup_all_stages.assert_not_called()
+    assert not obj._pending_async_load_dispatches
+    obj.request_finished_all_groups(req, ([],))
+    assert not obj._load_failed_req_ids
+
+
+def test_layerwise_failure_does_not_disable_lookup():
+    obj = connector(UCMDirectConnector)
+    obj.use_layerwise = True
+    meta = UCMWorkerMetadata()
+    meta.mark_failed("req")
+    obj.update_connector_output(SimpleNamespace(kv_connector_worker_meta=meta))
+    assert not obj._load_failed_req_ids
+
+
+def test_direct_missing_recomputes_and_keeps_dump_metadata():
+    obj = connector(UCMDirectConnector)
+    obj.get_block_size = Mock(return_value=16)
+    obj.requests_meta["req"] = SimpleNamespace(
+        hbm_hit_block_num=1, total_hit_block_num=3
+    )
+    meta = UCMWorkerMetadata()
+    meta.mark_failed("req")
+    meta.mark_missing("req", [])
+    obj.update_connector_output(SimpleNamespace(kv_connector_worker_meta=meta))
+    req = SimpleNamespace(request_id="req", status=None)
+    assert obj.get_num_new_matched_tokens(req, 0) == (0, False)
+    assert obj.requests_meta["req"].token_processed == 0
+
+
+@pytest.mark.parametrize(
+    "mode,protocol,allowed",
+    [
+        ("cuda", True, True),
+        ("packed", True, True),
+        ("layerwise", True, False),
+        ("cuda", False, False),
+        ("packed", False, False),
+        ("mock", True, False),
+    ],
+)
+def test_hla_recompute_checks_final_connector(monkeypatch, mode, protocol, allowed):
+    from ucm.integration.vllm import hla_connector as hla
+    from ucm.integration.vllm import ucm_connector as ucm
+
+    config = {"use_layerwise": True}
+    if mode == "mock":
+        config["hit_ratio"] = 0.5
+    cfg = test_ucm_connector_metrics._vllm_config(launch_config=config)
+    cfg.scheduler_config.disable_hybrid_kv_cache_manager = False
+    cfg.kv_transfer_config.kv_load_failure_policy = "recompute"
+    monkeypatch.setattr(ucm.UCMConnector, "_setup_ucm_metrics", lambda *args: None)
+    monkeypatch.setattr(
+        ucm,
+        "KVConnectorTransferResults",
+        SimpleNamespace(
+            __dataclass_fields__={"failed_recving": object()} if protocol else {}
+        ),
+    )
+    monkeypatch.setattr(UCMFAWAConnector, "can_handle_kv_cache_config", lambda _: False)
+    monkeypatch.setattr(
+        UCMHybridLinearAttentionConnector, "supports_kv_cache_layout", lambda _: True
+    )
+    monkeypatch.setattr(hla, "uses_packed_hla_layout", lambda _: mode == "packed")
+    monkeypatch.setattr(
+        hla,
+        "current_platform",
+        SimpleNamespace(
+            is_cuda_alike=lambda: mode in ("cuda", "mock"), device_type="cuda"
+        ),
+    )
+    monkeypatch.setattr(
+        UCMHybridLinearAttentionConnector, "__init__", lambda *args: None
+    )
+
+    def create():
+        return ucm.UCMConnector(
+            cfg,
+            ucm.KVConnectorRole.SCHEDULER,
+            SimpleNamespace(kv_cache_groups=[object(), object()]),
+        )
+
+    if allowed:
+        assert type(create().connector) is UCMHybridLinearAttentionConnector
+    else:
+        with pytest.raises(RuntimeError, match="failed_recving"):
+            create()
+
+
+def test_direct_store_still_hits_after_failure():
+    obj = connector(UCMDirectConnector)
+    obj.requests_meta.clear()
+    obj.cp_world_size = 1
+    obj.enable_record_traces = False
+    obj.persist_token_threshold = 0
+    obj.request_block_hasher = Mock(return_value=[b"a", b"b"])
+    obj._lookup_all_stages = Mock(return_value=1)
+    obj._prefetch_direct_hit_key_hotness = Mock()
+    obj._get_full_hit_recompute_tokens = Mock(return_value=1)
+    req = SimpleNamespace(
+        request_id="req", status=None, num_tokens=33, all_token_ids=list(range(33))
+    )
+    assert obj.get_num_new_matched_tokens(req, 0) == (32, True)
+    meta = UCMWorkerMetadata()
+    meta.mark_failed("req")
+    obj.update_connector_output(SimpleNamespace(kv_connector_worker_meta=meta))
+    assert obj.get_num_new_matched_tokens(req, 0) == (0, False)
+    obj._lookup_all_stages.assert_called_once()
+
+
+@pytest.mark.parametrize("cls", [UCMFAWAConnector, UCMHybridLinearAttentionConnector])
+def test_group_failure_drops_stale_metadata_even_for_missing_blocks(cls):
+    obj = connector(cls)
+    meta = UCMWorkerMetadata()
+    meta.mark_failed("req")
+    meta.mark_missing("req", [])
+    obj.update_connector_output(SimpleNamespace(kv_connector_worker_meta=meta))
+    assert not obj.requests_meta
+    assert obj._load_failed_req_ids == {"req"}

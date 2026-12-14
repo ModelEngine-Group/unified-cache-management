@@ -3421,6 +3421,8 @@ def test_fawa_records_submitted_save_bytes():
     )
 
     connector = object.__new__(UCMFAWAConnector)
+    connector.dump_owner_size = 1
+    connector._async_dump_req_ids = set()
     request = SimpleNamespace(
         dump_keys=[b"key"],
         dump_hash_start=0,
