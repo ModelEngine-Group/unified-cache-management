@@ -3605,7 +3605,33 @@ class UCMLayerWiseConnector(UCMDirectConnector):
             if submitted:
                 self._dumped_layer_ids.add(layer_id)
 
+    def _dspark_draft_layers(self) -> dict[int, str]:
+        speculative = getattr(self._vllm_config, "speculative_config", None)
+        if getattr(speculative, "method", None) != "dspark" or not isinstance(
+            self.kv_cache_layout, MiniMaxM3KVCacheLayout
+        ):
+            return {}
+        target_layers = self.kv_cache_layout.num_hidden_layers
+        return {
+            layer_id: name
+            for name, layer_id in self.layer_name_to_id.items()
+            if layer_id >= target_layers
+        }
+
+    def finish_forward(self) -> None:
+        super().finish_forward()
+        # Draft context KV updates bypass attention hooks. Complete their loads
+        # before the drafter consumes the restored prefix.
+        for layer_id, name in sorted(self._dspark_draft_layers().items()):
+            if self.load_tasks.get(layer_id):
+                self.wait_for_layer_load(name)
+
     def wait_for_save(self) -> None:
+        # ModelRunner V2 defers final saves until after DSpark has populated its
+        # context KV. These layers have no save_kv_layer attention hooks.
+        for layer_id, name in sorted(self._dspark_draft_layers().items()):
+            if layer_id not in self._dumped_layer_ids:
+                self.save_kv_layer(name, None, None)
         wait_for_save_start_ms = time.perf_counter() * 1000
         for pending_dump_task in self._pending_dump_tasks:
             if pending_dump_task.wait_for_save_start_ms <= 0:
@@ -4626,6 +4652,9 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
             **kwargs: additional arguments for the save operation.
         """
         self.connector.save_kv_layer(layer_name, kv_layer, attn_metadata, **kwargs)
+
+    def finish_forward(self) -> None:
+        self.connector.finish_forward()
 
     @_record_connector_interface_duration
     def wait_for_save(self) -> None:

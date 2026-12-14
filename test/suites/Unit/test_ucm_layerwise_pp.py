@@ -786,3 +786,92 @@ def test_store_keys_follow_tp_rank_not_global_rank(
     store_keys = connector._rank_store_block_ids(keys)
 
     assert store_keys == ([b"rank-a", b"rank-b"] if rekeyed else keys)
+
+
+def test_dspark_draft_shards_load_and_save_without_attention_hooks():
+    tree = ast.parse(CONNECTOR_PATH.read_text(encoding="utf-8-sig"))
+    cls = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "UCMLayerWiseConnector"
+    )
+    cls.bases = [ast.copy_location(ast.Name(id="Base", ctx=ast.Load()), cls)]
+    cls.body = [
+        node
+        for node in cls.body
+        if getattr(node, "name", None)
+        in {"_dspark_draft_layers", "finish_forward", "wait_for_save"}
+    ]
+    base = type("Base", (), {"finish_forward": lambda self: None})
+    layout_type = type("MiniMaxM3KVCacheLayout", (), {})
+    namespace = {
+        "Base": base,
+        "MiniMaxM3KVCacheLayout": layout_type,
+        "time": SimpleNamespace(perf_counter=lambda: 1),
+        "ucmmetrics": MagicMock(),
+    }
+    exec(
+        compile(ast.Module(body=[cls], type_ignores=[]), "<dspark>", "exec"), namespace
+    )
+    connector = namespace["UCMLayerWiseConnector"]()
+    connector._vllm_config = SimpleNamespace(
+        speculative_config=SimpleNamespace(method="dspark")
+    )
+    connector.kv_cache_layout = layout_type()
+    connector.kv_cache_layout.num_hidden_layers = 60
+    connector.layer_name_to_id = {
+        f"model.layers.{layer_id}.self_attn.attn": layer_id
+        for layer_id in range(30, 65)
+    }
+    connector.load_tasks = {60: {"req": object()}}
+    loaded = []
+
+    def wait(name):
+        layer_id = connector.layer_name_to_id[name]
+        loaded.append(layer_id)
+        connector.load_tasks.pop(layer_id)
+        if layer_id < 64:
+            connector.load_tasks[layer_id + 1] = {"req": object()}
+
+    connector.wait_for_layer_load = wait
+    connector.finish_forward()
+    assert loaded == list(range(60, 65))
+    assert not connector.load_tasks
+
+    connector._dumped_layer_ids = set(range(30, 60))
+    saved = []
+
+    def save(name, *args):
+        layer_id = connector.layer_name_to_id[name]
+        saved.append(layer_id)
+        connector._dumped_layer_ids.add(layer_id)
+
+    connector.save_kv_layer = save
+    connector._pending_dump_tasks = []
+    connector._poll_pending_dump_tasks = lambda: None
+    connector._layerwise_save_bytes = 0
+    connector._connector_metadata = None
+    connector.wait_for_save()
+    connector.wait_for_save()
+    assert saved == list(range(60, 65))
+    assert connector._dumped_layer_ids == set(range(30, 65))
+
+
+def test_dispatcher_forwards_finish_forward():
+    tree = ast.parse(CONNECTOR_PATH.read_text(encoding="utf-8-sig"))
+    cls = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "UCMConnector"
+    )
+    method = next(
+        node for node in cls.body if getattr(node, "name", None) == "finish_forward"
+    )
+    namespace = {}
+    exec(
+        compile(ast.Module(body=[method], type_ignores=[]), "<dispatch>", "exec"),
+        namespace,
+    )
+    child = SimpleNamespace(finish_forward=MagicMock())
+    namespace["finish_forward"](SimpleNamespace(connector=child))
+    child.finish_forward.assert_called_once_with()
