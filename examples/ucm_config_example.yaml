@@ -18,6 +18,9 @@ ucm_connectors:
       # (launched with --data-parallel-rank) and Dense models (e.g. Qwen3.8-27B).
       # Set it to 160 / the number of DP replicas on this node.
       cache_buffer_capacity_gb: 160
-      posix_capacity_gb: 10240
+      # 填写 UCM 可使用的最大文件系统容量（GiB）。
+      # 默认在 KV cache 估算用量达到配置容量的 70% 时开始回收。
+      # 远端文件系统建议专供 UCM KV cache 使用，并按其可用总容量填写。
+      #posix_capacity_gb:
       posix_io_engine: "psync"
       posix_data_trans_concurrency: 128

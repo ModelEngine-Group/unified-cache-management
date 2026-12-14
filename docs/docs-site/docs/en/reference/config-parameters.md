@@ -74,11 +74,13 @@ For external load balancing (launched with `--data-parallel-rank`) and Dense mod
 
 ## Posix capacity reclamation
 
+With vLLM `UCMConnector`, set `posix_capacity_gb` explicitly for `Cache|Posix` and `Posix`. For remote storage, we recommend dedicating the filesystem to UCM KV cache and using its full usable capacity.
+
 Capacity settings do not reserve filesystem space. Coordinate GC ownership for shared namespaces instead of letting independent instances reclaim against separate budgets.
 
 | Parameter | Required | Type | Value Range | Description |
 | --- | --- | --- | --- | --- |
-| `posix_capacity_gb` | Optional | int | Default: `0` (no GC); must not exceed mounted filesystem available capacity | Max disk storage capacity (GB). Triggers GC when used >= `posix_capacity_gb * posix_gc_trigger_threshold_ratio`. In multi-instance deployments sharing the same filesystem, only one instance should enable GC; others should not. With pipeline parallelism, the value is divided by `pipeline_parallel_size` because each stage owns a separate directory, and a split that would round down to 0 is rejected at startup. |
+| `posix_capacity_gb` | Required for the vLLM pipelines above | int | `0` disables capacity-based GC. | Maximum filesystem capacity available to UCM in GiB. GC starts when estimated KV cache usage reaches `posix_capacity_gb * posix_gc_trigger_threshold_ratio` (70% of the configured capacity by default). In multi-instance deployments sharing the same filesystem, only one instance should enable GC. With pipeline parallelism, the value is divided by `pipeline_parallel_size` because each stage owns a separate directory, and a positive value that would round down to 0 is rejected at startup. |
 | `posix_gc_trigger_threshold_ratio` | Conditional | float | Default: `0.7`, 0~1. Not set when `posix_capacity_gb` is not configured | GC trigger threshold ratio. Used with `posix_capacity_gb`. |
 | `posix_gc_recycle_percent` | Optional | float | Default: `0.1`, 0~1. Not set when `posix_capacity_gb` is not configured | Ratio of current capacity deleted per GC round. |
 | `posix_gc_max_recycle_count_per_shard` | Optional | int | Default: `50000`, >0. Not recommended to modify. Not set when `posix_capacity_gb` is not configured | Max file deletion count per directory per GC round. |

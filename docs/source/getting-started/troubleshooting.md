@@ -154,8 +154,8 @@ unknown store pipeline: <name>
 
 **Solution**:
 1. Check disk space: `df -h <storage_backends_path>`
-2. Set `posix_capacity_gb` to a value matching your available disk capacity (e.g. set to 80% of actual capacity)
-3. GC is automatically enabled when `posix_capacity_gb > 0` — verify it is set correctly
+2. Set `posix_capacity_gb` to the maximum filesystem capacity available to UCM, in GiB. For remote storage, use a filesystem dedicated to UCM KV cache and enter its full usable capacity.
+3. Check the GC threshold. With a positive capacity and default settings, GC starts when estimated KV cache usage reaches 70% of the configured capacity.
 
 #### Error Code -50010 (Timeout)
 

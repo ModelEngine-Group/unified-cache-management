@@ -76,9 +76,11 @@ Cache2 优先选择 worker 可用的设备亲和 NUMA 节点。如果设备亲�
 
 回收配置不预留磁盘空间。共享存储命名空间必须协调 GC 归属，不能由多个独立实例同时按自身预算回收。
 
+远端文件系统建议专供 UCM KV cache 使用，并按其可用总容量填写 `posix_capacity_gb`。
+
 | 配置项 | 是否必填 | 取值类型 | 取值范围 | 配置说明 |
 | --- | --- | --- | --- | --- |
-| `posix_capacity_gb` | 选填 | int | 默认 `0`，表示不启用 GC；不可超过挂载文件系统可用容量 | 设置磁盘存储的最大容量（GB），当已用容量 >= `posix_capacity_gb * posix_gc_trigger_threshold_ratio` 时触发 GC。多实例部署共享同一文件系统时，只能有一个实例开启 GC，其他实例不要开启。启用流水线并行时，该值会按 `pipeline_parallel_size` 均分，因为每个 stage 独占一个目录；若整除结果为 0，启动时直接报错。 |
+| `posix_capacity_gb` | vLLM `UCMConnector` 的 `Cache\|Posix` 和 `Posix` 必填 | int | `0` 关闭基于容量的 GC。 | UCM 可使用的最大文件系统容量，单位为 GiB。KV cache 估算用量达到 `posix_capacity_gb * posix_gc_trigger_threshold_ratio` 时开始回收，默认阈值为配置容量的 70%。多个 UCM 实例共享文件系统时，只由一个实例开启 GC。启用流水线并行时，该值按 `pipeline_parallel_size` 均分，每个 stage 独占一个目录。正数均分后为 `0` 时，启动会报错。 |
 | `posix_gc_trigger_threshold_ratio` | 条件选填 | float | 默认 `0.7`，范围：0~1。`posix_capacity_gb` 未配置时不填写 | GC 阈值比例，配合 `posix_capacity_gb` 使用。 |
 | `posix_gc_recycle_percent` | 选填 | float | 默认 `0.1`，范围：0~1。`posix_capacity_gb` 未配置时不填写 | 每轮 GC 删除当前容量的比值。 |
 | `posix_gc_max_recycle_count_per_shard` | 选填 | int | 默认 `50000`，>0。不建议修改。`posix_capacity_gb` 未配置时不填写 | 每轮 GC 单目录允许删除的文件数上限。 |

@@ -137,14 +137,16 @@ ucm_connectors:
     ucm_connector_config:
       store_pipeline: "Cache|Posix"
       storage_backends: /workspace/storage
-      posix_capacity_gb: 10240
+      posix_capacity_gb:  # 启动 vLLM 前填写
       posix_io_engine: "psync"
       posix_data_trans_concurrency: 128
 enable_metrics: true
 YAML
 ```
 
-配置沿用仓库示例的 Cache 与 Posix 设置，只将存储路径对应到容器挂载目录。未显式设置主机缓存容量，实际默认值见[配置参数](../../reference/config-parameters.md)。`enable_metrics: true` 用于下方的指标检查。
+启动 vLLM 前，将 `posix_capacity_gb` 设为 UCM 可使用的最大文件系统容量，单位为 GiB。默认在 KV cache 估算用量达到配置容量的 70% 时开始回收。远端文件系统建议专供 UCM KV cache 使用，并按其可用总容量填写。
+
+主机缓存容量默认值见[配置参数](../../reference/config-parameters.md)。`enable_metrics: true` 用于下方的指标检查。
 
 ### 启动服务 {#vllm-_2}
 
@@ -349,14 +351,16 @@ ucm_connectors:
     ucm_connector_config:
       store_pipeline: "Cache|Posix"
       storage_backends: /workspace/storage
-      posix_capacity_gb: 10240
+      posix_capacity_gb:  # 启动 vLLM 前填写
       posix_io_engine: "psync"
       posix_data_trans_concurrency: 128
 enable_metrics: true
 YAML
 ```
 
-配置沿用仓库示例的 Cache 与 Posix 设置，只将存储路径对应到容器挂载目录。未显式设置主机缓存容量，实际默认值见[配置参数](../../reference/config-parameters.md)。`enable_metrics: true` 用于下方的指标检查。
+启动 vLLM 前，将 `posix_capacity_gb` 设为 UCM 可使用的最大文件系统容量，单位为 GiB。默认在 KV cache 估算用量达到配置容量的 70% 时开始回收。远端文件系统建议专供 UCM KV cache 使用，并按其可用总容量填写。
+
+主机缓存容量默认值见[配置参数](../../reference/config-parameters.md)。`enable_metrics: true` 用于下方的指标检查。
 
 ### 启动服务 {#vllm-ascend-_3}
 
