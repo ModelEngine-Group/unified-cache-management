@@ -167,6 +167,7 @@ def test_registration_is_idempotent(patched_ascend):
     hook(ascend)
     assert ascend.Scheduler._mamba_block_aligned_split is original
 
+
 def _kpool_scheduler(managers, block_size=640, hash_block_size=128):
     scheduler = _scheduler("kv_both", sparse=True)
     scheduler.block_size = block_size

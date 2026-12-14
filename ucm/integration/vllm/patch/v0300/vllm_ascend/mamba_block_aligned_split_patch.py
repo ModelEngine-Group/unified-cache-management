@@ -259,9 +259,7 @@ def patch_mamba_block_aligned_split(mod):
         # is reused without a lookahead-hash proof, which 0.30/0.32 cannot
         # provide - the same exposure Ascend already accepts for a
         # producer/standalone instance.
-        _suppress_eagle_backoff = mod._skips_eagle_block_drop(
-            kv_transfer_config
-        ) or (
+        _suppress_eagle_backoff = mod._skips_eagle_block_drop(kv_transfer_config) or (
             num_external_computed_tokens == 0
             and getattr(self, "mamba_partial_cache_hit", False)
         )
