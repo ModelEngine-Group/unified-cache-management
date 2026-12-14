@@ -3,6 +3,7 @@
 import json
 import struct
 import sys
+from concurrent.futures import Future
 from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import MagicMock
@@ -169,19 +170,35 @@ def test_cli_accepts_files_and_multiple_directories_together(
     assert rows[-1]["statuses"] == {"no_nan_in_typed_regions": 3}
 
 
-@pytest.mark.parametrize("status", ["nan_found", "invalid_size"])
-def test_cli_directory_continues_after_an_invalid_file(directory_scan, status, capsys):
+@pytest.mark.parametrize("status", ["nan_found", "invalid_size", "error"])
+def test_cli_directory_continues_after_an_invalid_file(
+    directory_scan, status, capsys, monkeypatch
+):
     json_path, root, payload = directory_scan
     (root / ("a" * 32)).write_bytes(payload)
-    bad = struct.pack("<H", 0x7FC0) + payload[2:] if status == "nan_found" else b"short"
-    (root / ("b" * 32)).write_bytes(bad)
+    bad_block = root / ("b" * 32)
+    if status == "nan_found":
+        bad_block.write_bytes(struct.pack("<H", 0x7FC0) + payload[2:])
+    elif status == "invalid_size":
+        bad_block.write_bytes(b"short")
+    else:
+        bad_block.write_bytes(payload)
+        open_record = checker._open_record
+
+        def remove_before_open(path, flags):
+            if Path(path) == bad_block:
+                bad_block.unlink()
+            return open_record(path, flags)
+
+        monkeypatch.setattr(checker, "_open_record", remove_before_open)
+
     (root / ("c" * 32)).write_bytes(payload)
     exit_code = main(["run", "kv-cache-check", "--metadata", str(json_path), str(root)])
     output = capsys.readouterr()
     rows = [json.loads(line) for line in output.out.splitlines()]
     assert exit_code == 1
     assert len(rows) == 2
-    assert rows[0]["file"] == str(root / ("b" * 32))
+    assert rows[0]["file"] == str(bad_block)
     assert rows[0]["status"] == status
     assert rows[-1]["scanned_files"] == 3
     assert rows[-1]["statuses"] == {"no_nan_in_typed_regions": 2, status: 1}
@@ -365,24 +382,39 @@ def test_short_record_read_is_reported(directory_scan, monkeypatch):
             checker.inspect_file(json.loads(path.read_text()), block)
 
 
-def test_bounded_results_keeps_only_the_configured_number_of_tasks_pending():
-    submitted = 0
+def test_bounded_results_reuses_slots_while_first_task_is_pending():
+    limit = 4
+    pending = 0
+
+    class Result(Future):
+        def result(self):
+            nonlocal pending
+            value = super().result(timeout=0)
+            pending -= 1
+            return value
+
+    slow = Result()
 
     class Pool:
         def submit(self, callback, item, *_):
-            nonlocal submitted
-            submitted += 1
-            assert submitted <= 4
+            nonlocal pending
+            pending += 1
+            assert pending <= limit
 
-            def result():
-                nonlocal submitted
-                submitted -= 1
-                return item
+            if item == 0:
+                return slow
+            if item == limit:
+                slow.set_result(0)
 
-            return NS(result=result)
+            future = Result()
+            future.set_result(item)
+            return future
 
-    assert list(checker._bounded_results(Pool(), range(100), {}, 4)) == list(range(100))
-    assert submitted == 0
+    results = checker._bounded_results(Pool(), range(100), {}, limit)
+    assert next(results) == 1
+    assert not slow.done()
+    assert sorted(results) == [0, *range(2, 100)]
+    assert pending == 0
 
 
 @pytest.mark.parametrize(

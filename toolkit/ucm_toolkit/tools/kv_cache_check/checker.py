@@ -5,9 +5,10 @@ import json
 import os
 import re
 import stat
-from collections import Counter, deque
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from queue import SimpleQueue
 from typing import NamedTuple, Optional
 
 import numpy as np
@@ -376,17 +377,18 @@ def _inspect_one(item, plan):
 
 
 def _bounded_results(pool, items, plan, limit):
-    # Retain at most one running and one queued task per worker, including
-    # results waiting behind a slower file.
+    # Each consumed result frees a slot, even if an earlier read is still running.
+    completed = SimpleQueue()
     items = iter(items)
-    pending = deque(
-        pool.submit(_inspect_one, item, plan) for item in itertools.islice(items, limit)
-    )
+    in_flight = 0
+    for item in itertools.islice(items, limit):
+        pool.submit(_inspect_one, item, plan).add_done_callback(completed.put)
+        in_flight += 1
     for item in items:
-        yield pending.popleft().result()
-        pending.append(pool.submit(_inspect_one, item, plan))
-    while pending:
-        yield pending.popleft().result()
+        yield completed.get().result()
+        pool.submit(_inspect_one, item, plan).add_done_callback(completed.put)
+    for _ in range(in_flight):
+        yield completed.get().result()
 
 
 def scan(metadata_path, paths, jobs):
