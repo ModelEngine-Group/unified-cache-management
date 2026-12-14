@@ -2136,7 +2136,8 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         failed.update(getattr(meta, "load_failed_reqs", ()) or ())
         if not hasattr(self, "_load_failed_req_ids"):
             self._load_failed_req_ids = set()
-        self._load_failed_req_ids.update(failed)
+        # Finished requests may report failures after their metadata was retired.
+        self._load_failed_req_ids.update(failed.intersection(self.requests_meta))
         for request_id in failed:
             self.requests_meta.pop(request_id, None)
             self._pending_async_load_dispatches.pop(request_id, None)
