@@ -906,33 +906,34 @@ public:
         common.Set("device_id", std::int64_t{0});
         common.Set("worker_index", std::int64_t{0});
         common.Set("block_size", static_cast<std::int64_t>(opt_.blockSize));
-        common.Set("posix_roots", std::vector<std::string>{root_});
+        common.Set("storage_backends", std::vector<std::string>{root_});
         /* The tunables ride in only when the command line named them:
          * an absent key leaves the store's own default in charge. */
         if (!opt_.ioEngine.empty()) { common.Set("posix_io_engine", opt_.ioEngine); }
         if (opt_.ioDepth) {
             common.Set("posix_io_depth", static_cast<std::int64_t>(*opt_.ioDepth));
         }
-        if (opt_.direct) { common.Set("posix_io_direct", *opt_.direct); }
+        if (opt_.direct) { common.Set("io_direct", *opt_.direct); }
         if (opt_.chunkMb) {
             common.Set("posix_io_chunk_mb", static_cast<std::int64_t>(*opt_.chunkMb));
         }
         if (opt_.shardBytes) {
-            common.Set("posix_shard_bytes", static_cast<std::int64_t>(*opt_.shardBytes));
+            common.Set("data_dir_shard_bytes", static_cast<std::int64_t>(*opt_.shardBytes));
         }
         if (opt_.suffixMode) { common.Set("posix_suffix_mode", *opt_.suffixMode); }
         if (opt_.openThreads) {
-            common.Set("posix_open_threads", static_cast<std::int64_t>(*opt_.openThreads));
+            common.Set("posix_open_concurrency", static_cast<std::int64_t>(*opt_.openThreads));
         }
         if (opt_.lookupThreads) {
-            common.Set("posix_lookup_threads", static_cast<std::int64_t>(*opt_.lookupThreads));
+            common.Set("posix_lookup_concurrency", static_cast<std::int64_t>(*opt_.lookupThreads));
         }
         if (opt_.refreshThreads) {
-            common.Set("posix_hotness_refresh_threads",
+            common.Set("posix_refresh_concurrency",
                        static_cast<std::int64_t>(*opt_.refreshThreads));
         }
         if (opt_.finalizeThreads) {
-            common.Set("posix_finalize_threads", static_cast<std::int64_t>(*opt_.finalizeThreads));
+            common.Set("posix_commit_concurrency",
+                       static_cast<std::int64_t>(*opt_.finalizeThreads));
         }
 
         Dict workerConfig = common;

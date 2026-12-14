@@ -23,17 +23,46 @@
  * */
 #include "cache_store.h"
 #include <new>
+#include <string>
 #include "cache_buffer.h"
+#include "logger.h"
 #include "memory/dma/dma_engine_registry.h"
 #include "policy/replacement_policy_registry.h"
 
 namespace UC::Store {
+namespace {
+
+void ShowConfig(const CacheConfig& cfg)
+{
+    constexpr const char* ns = "CacheStore";
+    std::string buildType = UCM_BUILD_TYPE;
+    if (buildType.empty()) { buildType = "Release"; }
+    UC_INFO_UNLIMITED("{}-{}({}).", ns, UCM_COMMIT_ID, buildType);
+    UC_INFO_UNLIMITED("Set {}::UniqueId to {}.", ns, cfg.uniqueId);
+    UC_INFO_UNLIMITED("Set {}::LlmRole to {}.", ns, cfg.llmRole);
+    UC_INFO_UNLIMITED("Set {}::WorkerNumber to {}.", ns, cfg.nWorker);
+    UC_INFO_UNLIMITED("Set {}::WorkerIndex to {}.", ns, cfg.workerIndex);
+    UC_INFO_UNLIMITED("Set {}::DeviceId to {}.", ns, cfg.deviceId);
+    UC_INFO_UNLIMITED("Set {}::BlockSize to {}.", ns, cfg.blockSize);
+    UC_INFO_UNLIMITED("Set {}::CapacityGb to {}.", ns, cfg.capacityGb);
+    UC_INFO_UNLIMITED("Set {}::BlockTotalNumber to {}.", ns, cfg.blockTotalNumber);
+    UC_INFO_UNLIMITED("Set {}::ReplacementPolicy to {}.", ns, cfg.replacementPolicy);
+    UC_INFO_UNLIMITED("Set {}::ForceHugePage to {}.", ns, cfg.forceHugePage);
+    const std::string dmaEngine = cfg.dmaEngine.empty() ? "<default>" : cfg.dmaEngine;
+    UC_INFO_UNLIMITED("Set {}::DmaEngine to {}.", ns, dmaEngine);
+    UC_INFO_UNLIMITED("Set {}::DmaStreamNumber to {}.", ns, cfg.nDmaStream);
+    UC_INFO_UNLIMITED("Set {}::TierBatchSize to {}.", ns, cfg.tierBatchSize);
+    UC_INFO_UNLIMITED("Set {}::IsolationMs to {}.", ns, cfg.isolationMs);
+}
+
+}  // namespace
 
 Status CacheStore::Setup(const Dict& config)
 {
     auto parsed = CacheConfig::From(config);
     if (!parsed) { return parsed.Error(); }
     CacheConfig cfg = std::move(parsed.Value());
+    ShowConfig(cfg);
 
     // Pool shape: a block count with no layout is rejected before any
     // resource is touched; the 0 of RequiredMetaSize also absorbs every

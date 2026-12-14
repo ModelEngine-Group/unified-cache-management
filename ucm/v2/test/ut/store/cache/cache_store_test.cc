@@ -55,7 +55,7 @@ Dict MakeDomainDict(const std::string& uniqueId, const std::string& role,
     dict.Set("worker_index", std::int64_t{0});
     dict.Set("device_id", std::int64_t{0});
     dict.Set("block_size", blockSize);
-    dict.Set("cache_capacity_gb", capacityGb);
+    dict.Set("cache_buffer_capacity_gb", capacityGb);
     dict.Set("cache_replacement_policy", policy);
     return dict;
 }
