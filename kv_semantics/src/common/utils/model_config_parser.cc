@@ -21,9 +21,9 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  * SOFTWARE.
  * */
-#include "model_spec.h"
 #include <fstream>
 #include <string_view>
+#include "model_spec.h"
 #include "parser_common.h"
 
 namespace kv {
