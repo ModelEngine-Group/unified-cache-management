@@ -1758,7 +1758,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         if label == "WA":
             # WA loads one boundary snapshot per request.
             config.setdefault("cache_load_exclusive_buffer_number", 512)
-        configure_cache_capacity(config, self._vllm_config, store=label)
+        configure_cache_capacity(config, store=label)
         if label == "FA":
             config.setdefault("cache_io_aggregation", True)
         else:

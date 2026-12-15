@@ -133,7 +133,7 @@ def create_ucm_ec_store(
             "posix_gc_enable": gc_owner,
         }
     )
-    configure_cache_capacity(store_config, vllm_config, store="EC")
+    configure_cache_capacity(store_config, store="EC")
     if role == ECConnectorRole.WORKER:
         configure_cache_numa(store_config, create_device(), device_id)
         store_config.update(

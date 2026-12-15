@@ -1902,7 +1902,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
             )
 
     def _set_default_shm_buffer_capacity(self, config: dict[str, Any]) -> None:
-        configure_cache_capacity(config, self._vllm_config)
+        configure_cache_capacity(config)
 
     def _get_world_size(self) -> int:
         return cache_rank_count(self._vllm_config.parallel_config)
@@ -2179,7 +2179,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
         # host buffers of the previous layer set.
         config["unique_id"] = f"{self.unique_id}_{stage_name}"
         config["local_rank_size"] = cache_stage_rank_count(parallel, pp_rank)
-        configure_cache_capacity(config, self._vllm_config, pp_rank=pp_rank)
+        configure_cache_capacity(config)
         if config.get("posix_capacity_gb", 0):
             capacity = int(config["posix_capacity_gb"]) // pp_size
             if capacity < 1:

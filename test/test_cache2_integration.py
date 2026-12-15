@@ -164,9 +164,7 @@ def test_cache2_applies_capacity_and_numa_on_all_platforms(platform, monkeypatch
     config = {"local_rank_size": 8, "cache_rank_capacity_gb": 8}
     device = Mock()
     device.get_numa_node.return_value = 3
-    cache_config.configure_cache_capacity(
-        config, vllm_config(data_parallel_size_local=2)
-    )
+    cache_config.configure_cache_capacity(config)
     cache_config.configure_cache_numa(config, device, 0)
     assert config == {
         "cache_buffer_capacity_gb": 64,
@@ -221,7 +219,7 @@ def test_cache_capacity_uses_device_default_and_warns_on_old_key(
     if explicit_none:
         config["cache_rank_capacity_gb"] = None
 
-    cache_config.configure_cache_capacity(config, vllm_config())
+    cache_config.configure_cache_capacity(config)
 
     assert config["cache_buffer_capacity_gb"] == capacity
     assert "cache_rank_capacity_gb" not in config
@@ -237,25 +235,14 @@ def test_cache_capacity_uses_device_default_and_warns_on_old_key(
 
     cache_config.logger.warning_once.reset_mock()
     clean_config = {"local_rank_size": ranks}
-    cache_config.configure_cache_capacity(clean_config, vllm_config())
+    cache_config.configure_cache_capacity(clean_config)
     assert clean_config["cache_buffer_capacity_gb"] == capacity
     cache_config.logger.warning_once.assert_not_called()
 
 
-@pytest.mark.parametrize(
-    "is_moe,external_lb,local_dp_size",
-    [(False, False, 1), (True, False, 8), (True, True, 1)],
-)
-def test_cache_capacity_depends_on_domain_workers(is_moe, external_lb, local_dp_size):
+def test_cache_capacity_depends_on_domain_workers():
     config = {"local_rank_size": 2, "cache_rank_capacity_gb": 10}
-    cache_config.configure_cache_capacity(
-        config,
-        vllm_config(
-            is_moe=is_moe,
-            data_parallel_external_lb=external_lb,
-            data_parallel_size_local=local_dp_size,
-        ),
-    )
+    cache_config.configure_cache_capacity(config)
     assert config["cache_buffer_capacity_gb"] == 20
 
 
@@ -263,14 +250,14 @@ def test_cache_capacity_depends_on_domain_workers(is_moe, external_lb, local_dp_
 def test_cache_capacity_rejects_invalid_per_rank_values(capacity):
     config = {"local_rank_size": 4, "cache_rank_capacity_gb": capacity}
     with pytest.raises(ValueError, match="cache_rank_capacity_gb must be an integer"):
-        cache_config.configure_cache_capacity(config, vllm_config())
+        cache_config.configure_cache_capacity(config)
 
 
 @pytest.mark.parametrize("store", ["FA", "WA"])
 def test_fawa_requires_at_least_two_gib_per_rank(store):
     config = {"local_rank_size": 4, "cache_rank_capacity_gb": 1}
     with pytest.raises(ValueError, match=f"integer >= 2 for the {store} store"):
-        cache_config.configure_cache_capacity(config, vllm_config(), store=store)
+        cache_config.configure_cache_capacity(config, store=store)
 
 
 @pytest.mark.parametrize("family", ["A2", "A3", "A5", "CUDA", "unknown"])
@@ -287,7 +274,7 @@ def test_ec_capacity_defaults_to_three_gib_on_all_devices(
     }
     if explicit_none:
         config["cache_rank_capacity_gb"] = None
-    cache_config.configure_cache_capacity(config, vllm_config(), store="EC")
+    cache_config.configure_cache_capacity(config, store="EC")
 
     assert config["cache_buffer_capacity_gb"] == 12
     fmt, *args = cache_config.logger.info.call_args.args
@@ -302,7 +289,7 @@ def test_ec_capacity_defaults_to_three_gib_on_all_devices(
 @pytest.mark.parametrize("store,capacity", [("KV", 60), ("FA", 32), ("WA", 28)])
 def test_cache_capacity_applies_fawa_split_before_multiplying(store, capacity):
     config = {"local_rank_size": 4, "cache_rank_capacity_gb": 15}
-    cache_config.configure_cache_capacity(config, vllm_config(), store=store)
+    cache_config.configure_cache_capacity(config, store=store)
     assert config["cache_buffer_capacity_gb"] == capacity
 
 
@@ -326,12 +313,7 @@ def test_cache_capacity_logs_worker_identity_and_domain_budget(
         "device_id": device_id,
         "store_pipeline": pipeline,
     }
-    cache_config.configure_cache_capacity(
-        config,
-        vllm_config(rank=6, data_parallel_rank=0, data_parallel_index=2),
-        store="WA",
-        pp_rank=1,
-    )
+    cache_config.configure_cache_capacity(config, store="WA")
     if logged:
         fmt, *args = cache_config.logger.info.call_args.args
         assert fmt % tuple(args) == (

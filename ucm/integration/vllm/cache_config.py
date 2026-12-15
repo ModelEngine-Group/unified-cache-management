@@ -15,10 +15,8 @@ _DEFAULT_CAPACITY_GIB_PER_RANK = {"A2": 20, "A3": 10, "A5": 50, "CUDA": 20}
 
 def configure_cache_capacity(
     config: dict[str, Any],
-    vllm_config: Any,
     *,
     store: str = "KV",
-    pp_rank: int | None = None,
 ) -> None:
     """Translate a worker's budget into the native store's local domain budget."""
     device_family = get_cache_device_family()

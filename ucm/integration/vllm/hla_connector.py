@@ -3688,7 +3688,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         config["local_rank_size"] = cache_stage_rank_count(
             self._vllm_config.parallel_config, self.pp_rank
         )
-        configure_cache_capacity(config, self._vllm_config, pp_rank=self.pp_rank)
+        configure_cache_capacity(config)
 
     def _register_common(
         self, kv_caches: dict[str, torch.Tensor]

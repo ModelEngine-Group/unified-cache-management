@@ -145,9 +145,6 @@ class _GroupCachePlan:
     source: str
     per_rank_gib: int
     local_rank_size: int
-    domain_budget_gib: int
-    layer_shard_bytes: int
-    min_capacity_gib: int
     capacity_gib: int
 
 
@@ -543,9 +540,6 @@ class UcmDirectStoreAdapter:
                 source=source,
                 per_rank_gib=per_rank_gib,
                 local_rank_size=rank_count,
-                domain_budget_gib=domain_budget,
-                layer_shard_bytes=shard_sizes_by_group[group],
-                min_capacity_gib=min_by_group[group],
                 capacity_gib=capacities[group],
             )
             for group in min_by_group
