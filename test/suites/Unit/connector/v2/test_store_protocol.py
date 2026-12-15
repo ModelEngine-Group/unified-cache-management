@@ -1797,7 +1797,7 @@ def test_parse_launch_config_validates_ucm_connector_v2_name():
                     "ucm_connector_name": UCM_CONNECTOR_V2_NAME,
                     "ucm_connector_config": {
                         "store_pipeline": "Cache|Posix",
-                        "posix_roots": ["/mnt/test"],
+                        "storage_backends": ["/mnt/test"],
                         "load_tokens_threshold": 256,
                         "chunk_size": None,
                     },
@@ -1810,7 +1810,7 @@ def test_parse_launch_config_validates_ucm_connector_v2_name():
     assert "ucm_connectors" not in parsed
     assert parsed["store_config"] == {
         "store_pipeline": "Cache|Posix",
-        "posix_roots": ["/mnt/test"],
+        "storage_backends": ["/mnt/test"],
         "load_tokens_threshold": 256,
     }
 
