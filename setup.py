@@ -27,6 +27,7 @@ import os
 import subprocess
 import sys
 import sysconfig
+from collections.abc import Callable
 
 from setuptools import Extension, find_packages, setup
 from setuptools.command.build_ext import build_ext
@@ -132,6 +133,145 @@ def is_editable_mode() -> bool:
     )
 
 
+_KNOWN_PLATFORMS = ("cuda", "ascend", "ascend-a3", "ascend-a5", "musa", "maca")
+
+
+def get_runtime_environment() -> str:
+    """Return the CMake RUNTIME_ENVIRONMENT for PLATFORM.
+
+    PLATFORM is the user-facing env var, RUNTIME_ENVIRONMENT the CMake cache
+    variable; unset or unknown values fall back to the simulation runtime.
+    """
+    return PLATFORM if PLATFORM in _KNOWN_PLATFORMS else "simu"
+
+
+def get_base_cmake_args(install_dir: str) -> list[str]:
+    """CMake arguments shared by every major-version build pass."""
+    return [
+        "-DCMAKE_BUILD_TYPE=Release",
+        f"-DPYTHON_EXECUTABLE={sys.executable}",
+        f"-DPython_EXECUTABLE={sys.executable}",
+        f"-DPython_INCLUDE_DIR={sysconfig.get_path('include')}",
+        f"-DPython_ROOT_DIR={sys.prefix}",
+        f"-DCMAKE_INSTALL_PREFIX={install_dir}",
+    ]
+
+
+def get_v1_cmake_args(install_dir: str) -> list[str]:
+    """Legacy v1 flow: no UCM_MAJOR_VERSION, keeps all v1-only build knobs."""
+    cmake_args = get_base_cmake_args(install_dir)
+
+    if ENABLE_MINDIE:
+        cmake_args += ["-DBUILD_UCM_MINDIE=ON"]
+        cmake_args += [f"-DUCM_CXX11_ABI={UCM_CXX11_ABI}"]
+
+    if enable_sparse():
+        cmake_args += ["-DBUILD_UCM_SPARSE=ON"]
+
+    if BUILD_UCM_ASU:
+        cmake_args += ["-DBUILD_UCM_ASU=ON"]
+    if BUILD_KV_CLIENT_PROVIDER_AIV:
+        cmake_args += ["-DBUILD_KV_CLIENT_PROVIDER_AIV=ON"]
+    if BUILD_KV_CLIENT_PROVIDER_AICPU:
+        cmake_args += ["-DBUILD_KV_CLIENT_PROVIDER_AICPU=ON"]
+
+    if ENABLE_GDR:
+        cmake_args += ["-DUCM_ENABLE_GDR_STREAM=ON"]
+
+    if ASCEND_ROOT:
+        cmake_args += [f"-DASCEND_ROOT={ASCEND_ROOT}"]
+
+    build_cpu_arch = os.getenv("UCM_BUILD_CPU_ARCH")
+    if is_ascend() and build_cpu_arch:
+        ascend_subdirectory = {
+            "amd64": "x86_64-linux",
+            "arm64": "aarch64-linux",
+        }.get(build_cpu_arch)
+        if ascend_subdirectory is None:
+            raise RuntimeError(f"unsupported build CPU architecture: {build_cpu_arch}")
+        cmake_args += [
+            "-DASCEND_ARCH_DIR="
+            f"/usr/local/Ascend/ascend-toolkit/latest/{ascend_subdirectory}"
+        ]
+
+    runtime_environment = get_runtime_environment()
+    cmake_args += [f"-DRUNTIME_ENVIRONMENT={runtime_environment}"]
+    if runtime_environment in ("maca", "simu"):
+        cmake_args += ["-DBUILD_UCM_SPARSE=OFF"]
+
+    return cmake_args
+
+
+def get_v2_cmake_args(install_dir: str) -> list[str]:
+    """v2 flow: only ucm/v2 and its shared dependencies."""
+    cmake_args = get_base_cmake_args(install_dir)
+    cmake_args += ["-DUCM_MAJOR_VERSION=2"]
+    cmake_args += [f"-DRUNTIME_ENVIRONMENT={get_runtime_environment()}"]
+    return cmake_args
+
+
+# Coexisting major-version build passes. Adding a new major version means
+# writing its cmake-args function and registering it here; the selection
+# parsing and the build loop below stay untouched.
+MAJOR_VERSION_PASSES: dict[str, Callable[[str], list[str]]] = {
+    "1": get_v1_cmake_args,
+    "2": get_v2_cmake_args,
+}
+
+# While major versions coexist, an unset UCM_MAJOR_VERSION builds all
+# registered versions. Remove a version once it is retired.
+DEFAULT_MAJOR_VERSIONS = tuple(MAJOR_VERSION_PASSES)
+
+
+def parse_selected_major_versions() -> tuple[str, ...]:
+    """UCM_MAJOR_VERSION selects which major-version passes to build.
+
+    Unset or empty builds every coexisting version; otherwise a
+    comma-separated subset of the registered versions, e.g. "1", "2" or "1,2".
+    Selection is always normalized to the registry order.
+    """
+    raw = os.getenv("UCM_MAJOR_VERSION", "").strip()
+    if not raw:
+        return DEFAULT_MAJOR_VERSIONS
+    requested = {item.strip() for item in raw.split(",")}
+    unknown = sorted(requested - set(MAJOR_VERSION_PASSES))
+    if not requested or unknown:
+        raise RuntimeError(
+            f"Invalid UCM_MAJOR_VERSION={raw!r}: expected a comma-separated subset "
+            f"of {sorted(MAJOR_VERSION_PASSES)}, or unset to build all versions"
+        )
+    return tuple(version for version in MAJOR_VERSION_PASSES if version in requested)
+
+
+def check_v1_only_build_options(selected_versions: tuple[str, ...]) -> None:
+    """Fail fast when v1-only knobs are set but the v1 pass is not selected."""
+    if "1" in selected_versions:
+        return
+    conflicts = []
+    if enable_sparse():
+        conflicts.append("ENABLE_SPARSE")
+    if BUILD_UCM_ASU:
+        conflicts.append("BUILD_UCM_ASU")
+    if BUILD_KV_CLIENT_PROVIDER_AIV:
+        conflicts.append("BUILD_KV_CLIENT_PROVIDER_AIV")
+    if BUILD_KV_CLIENT_PROVIDER_AICPU:
+        conflicts.append("BUILD_KV_CLIENT_PROVIDER_AICPU")
+    if ENABLE_MINDIE:
+        conflicts.append("UCM_ENABLE_MINDIE")
+    if ENABLE_GDR:
+        conflicts.append("ENABLE_GDR")
+    if conflicts:
+        raise RuntimeError(
+            "These options only affect the v1 build pass, but v1 is not selected "
+            f"(UCM_MAJOR_VERSION={os.getenv('UCM_MAJOR_VERSION', '')!r}): "
+            f"{', '.join(conflicts)}"
+        )
+
+
+SELECTED_MAJOR_VERSIONS = parse_selected_major_versions()
+check_v1_only_build_options(SELECTED_MAJOR_VERSIONS)
+
+
 class CMakeExtension(Extension):
     def __init__(self, name: str, source_dir: str = ""):
         super().__init__(name, sources=[])
@@ -159,7 +299,7 @@ class CMakeBuild(build_ext):
             finally:
                 self.extensions = original_exts
 
-        if enable_sparse() and is_ascend():
+        if "1" in SELECTED_MAJOR_VERSIONS and enable_sparse() and is_ascend():
             gsa_build_script = "ucm/sparse/gsa_on_device/csrc/ascend/build.sh"
             args = []
             if PLATFORM == "ascend-a3":
@@ -177,84 +317,41 @@ class CMakeBuild(build_ext):
                 raise SystemExit(e.returncode)
 
     def build_cmake(self, ext: CMakeExtension):
-        build_dir = os.path.abspath(self.build_temp)
+        build_root = os.path.abspath(self.build_temp)
         install_dir = os.path.abspath(self.build_lib)
         if is_editable_mode():
             install_dir = ext.cmake_file_path
 
-        cmake_args = [
-            "-DCMAKE_BUILD_TYPE=Release",
-            f"-DPYTHON_EXECUTABLE={sys.executable}",
-            f"-DPython_EXECUTABLE={sys.executable}",
-            f"-DPython_INCLUDE_DIR={sysconfig.get_path('include')}",
-            f"-DPython_ROOT_DIR={sys.prefix}",
-            f"-DCMAKE_INSTALL_PREFIX={install_dir}",
-        ]
+        for version in SELECTED_MAJOR_VERSIONS:
+            self.build_cmake_pass(
+                ext, MAJOR_VERSION_PASSES[version], version, install_dir, build_root
+            )
 
-        if ENABLE_MINDIE:
-            cmake_args += ["-DBUILD_UCM_MINDIE=ON"]
-            cmake_args += [f"-DUCM_CXX11_ABI={UCM_CXX11_ABI}"]
-
-        if enable_sparse():
-            cmake_args += ["-DBUILD_UCM_SPARSE=ON"]
-
-        if BUILD_UCM_ASU:
-            cmake_args += ["-DBUILD_UCM_ASU=ON"]
-        if BUILD_KV_CLIENT_PROVIDER_AIV:
-            cmake_args += ["-DBUILD_KV_CLIENT_PROVIDER_AIV=ON"]
-        if BUILD_KV_CLIENT_PROVIDER_AICPU:
-            cmake_args += ["-DBUILD_KV_CLIENT_PROVIDER_AICPU=ON"]
-
-        if ENABLE_GDR:
-            cmake_args += ["-DUCM_ENABLE_GDR_STREAM=ON"]
-
-        if ASCEND_ROOT:
-            cmake_args += [f"-DASCEND_ROOT={ASCEND_ROOT}"]
-
-        build_cpu_arch = os.getenv("UCM_BUILD_CPU_ARCH")
-        if is_ascend() and build_cpu_arch:
-            ascend_subdirectory = {
-                "amd64": "x86_64-linux",
-                "arm64": "aarch64-linux",
-            }.get(build_cpu_arch)
-            if ascend_subdirectory is None:
-                raise RuntimeError(
-                    f"unsupported build CPU architecture: {build_cpu_arch}"
-                )
-            cmake_args += [
-                "-DASCEND_ARCH_DIR="
-                f"/usr/local/Ascend/ascend-toolkit/latest/{ascend_subdirectory}"
-            ]
-
-        match PLATFORM:
-            case "cuda":
-                cmake_args += ["-DRUNTIME_ENVIRONMENT=cuda"]
-            case "ascend":
-                cmake_args += ["-DRUNTIME_ENVIRONMENT=ascend"]
-            case "ascend-a3":
-                cmake_args += ["-DRUNTIME_ENVIRONMENT=ascend-a3"]
-            case "ascend-a5":
-                cmake_args += ["-DRUNTIME_ENVIRONMENT=ascend-a5"]
-            case "musa":
-                cmake_args += ["-DRUNTIME_ENVIRONMENT=musa"]
-            case "maca":
-                cmake_args += ["-DRUNTIME_ENVIRONMENT=maca"]
-                cmake_args += ["-DBUILD_UCM_SPARSE=OFF"]
-            case _:
-                cmake_args += ["-DRUNTIME_ENVIRONMENT=simu"]
-                cmake_args += ["-DBUILD_UCM_SPARSE=OFF"]
+    def build_cmake_pass(
+        self,
+        ext: CMakeExtension,
+        cmake_args_fn: Callable[[str], list[str]],
+        version: str,
+        install_dir: str,
+        build_root: str,
+    ):
+        """Configure, build and install one major-version pass under its own
+        build directory (build_root/v<version>)."""
+        pass_dir = os.path.join(build_root, f"v{version}")
+        os.makedirs(pass_dir, exist_ok=True)
 
         subprocess.check_call(
-            ["cmake", *cmake_args, ext.cmake_file_path], cwd=build_dir
+            ["cmake", *cmake_args_fn(install_dir), ext.cmake_file_path],
+            cwd=pass_dir,
         )
         subprocess.check_call(
             ["cmake", "--build", ".", "--config", "Release", "--", "-j8"],
-            cwd=build_dir,
+            cwd=pass_dir,
         )
 
         subprocess.check_call(
             ["cmake", "--install", ".", "--config", "Release", "--component", "ucm"],
-            cwd=build_dir,
+            cwd=pass_dir,
         )
 
 
