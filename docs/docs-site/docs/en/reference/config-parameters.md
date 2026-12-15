@@ -86,6 +86,7 @@ Cache2 prefers the device affinity node when the worker can use it. When device 
 
 | Parameter | Required | Type | Value Range | Description |
 | --- | --- | --- | --- | --- |
+| `cache_rank_capacity_gb` | Optional | int | Positive integer (at least `2` for vLLM HMA); omit or `null` for device defaults (A2/CUDA `20`, A3 `10`, A5 `50`, vLLM EC `3`) | Total host-memory budget in GiB per worker (rank) across all Cache stores. Each shared domain's total capacity is this per-rank budget multiplied by the domain's local worker count, split across stores when multiple stores exist; see details below. |
 | `cache_sdma_direct` | Optional | bool | Depends on build env: `true` when `PLATFORM=ascend-a3`, `false` otherwise | Enable SDMA H2D/D2H transfer. Only effective on A3 devices. Recommended to disable. |
 | `cache_io_aggregation` | Optional | bool | Default: `false`, auto-enabled when `PLATFORM=ascend` and model is V4 | Enable IO aggregation H2D transfer. Only effective on A2 devices. |
 | `cache_numa_binding_enable` | Optional | bool | Default: `true` | Use Cache2's NUMA placement for host buffers. Set to `false` to use the operating system's existing memory policy for ordinary and HugeTLB pages. |
@@ -107,7 +108,6 @@ When the legacy YAML key `cache_buffer_capacity_gb` is present, both vLLM and SG
 
 - **vLLM**: A store's local budget is its per-rank budget multiplied by its local worker count across built-in and external DP, Dense and MoE. Workers in a DP replica share their local Cache domain; with PP, each stage gets the capacity of its own local workers. FA and WA share each worker's budget, with FA receiving the extra GiB for odd values (for example, 15 GiB per rank gives FA 8 GiB and WA 7 GiB).
 - **SGLang Direct Linker**: The shared domain budget is `B = per_rank × N` (`N` is the local rank count when `rank_replicated=true`, otherwise `1`). Across a worker's `store_group`s, each group first receives its minimum GiB derived from single-layer shard bytes and Cache2's slot requirements (sum `M`). If `B < M`, startup raises `ValueError` before creating any store and reports the minimum required `ceil(M / N)` GiB/rank. The remaining `B - M` GiB is distributed proportionally by `capacity_pages × page_block_bytes` with largest-remainder tie-breaking by group name. SGLang HiCache, pure `Posix`, and custom backends are unaffected.
-- The native Cache2 API continues to use `cache_buffer_capacity_gb` for a single store domain's total capacity.
 
 ## Posix capacity reclamation
 
