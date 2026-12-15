@@ -2444,11 +2444,13 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                         bid for gid in self.window_group_ids for bid in groups[gid]
                     )
                     meta.dump_job_ids[req_id] = (fa_job, wa_job)
-        self._async_dump_req_ids.update(
-            request_id
-            for request_id, dispatch in requests_dispatch_meta.items()
-            if dispatch.dump_keys
-        )
+        
+        if not meta.pinned_dump:
+            self._async_dump_req_ids.update(
+                request_id
+                for request_id, dispatch in requests_dispatch_meta.items()
+                if dispatch.dump_keys
+            )
         return meta
 
     def build_connector_worker_meta(self):
