@@ -14,8 +14,6 @@ ucm_connectors:
     ucm_connector_config:
       store_pipeline: "Cache|Posix"
       storage_backends: "/mnt/test"
-      # Optional Cache2 capacity in GiB per worker. Omit to use the device default.
-      # cache_rank_capacity_gb: 20
       # 填写 UCM 可使用的最大文件系统容量（GiB）。
       # 默认在 KV cache 估算用量达到配置容量的 70% 时开始回收。
       # 远端文件系统建议专供 UCM KV cache 使用，并按其可用总容量填写。
