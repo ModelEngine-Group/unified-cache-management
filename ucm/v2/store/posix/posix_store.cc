@@ -22,16 +22,51 @@
  * SOFTWARE.
  * */
 #include "posix_store.h"
+#include <string>
 #include <utility>
 #include "logger.h"
 
 namespace UC::Store {
+namespace {
+
+void ShowConfig(const PosixConfig& cfg)
+{
+    constexpr const char* ns = "PosixStore";
+    std::string buildType = UCM_BUILD_TYPE;
+    if (buildType.empty()) { buildType = "Release"; }
+    UC_INFO_UNLIMITED("{}-{}({}).", ns, UCM_COMMIT_ID, buildType);
+    UC_INFO_UNLIMITED("Set {}::UniqueId to {}.", ns, cfg.uniqueId);
+    UC_INFO_UNLIMITED("Set {}::LlmRole to {}.", ns, cfg.llmRole);
+    UC_INFO_UNLIMITED("Set {}::WorkerNumber to {}.", ns, cfg.nWorker);
+    UC_INFO_UNLIMITED("Set {}::WorkerIndex to {}.", ns, cfg.workerIndex);
+    UC_INFO_UNLIMITED("Set {}::DeviceId to {}.", ns, cfg.deviceId);
+    UC_INFO_UNLIMITED("Set {}::BlockSize to {}.", ns, cfg.blockSize);
+    UC_INFO_UNLIMITED("Set {}::RootPaths to {}.", ns, cfg.rootPaths);
+    UC_INFO_UNLIMITED("Set {}::Capacity to {} bytes ({}GB).", ns, cfg.capacity, cfg.capacity >> 30);
+    UC_INFO_UNLIMITED("Set {}::ShardBytes to {}.", ns, cfg.shardBytes);
+    UC_INFO_UNLIMITED("Set {}::SuffixMode to {}.", ns, cfg.suffixMode);
+    const std::string ioEngine = cfg.ioEngine.empty() ? "<default>" : cfg.ioEngine;
+    UC_INFO_UNLIMITED("Set {}::IoEngine to {}.", ns, ioEngine);
+    UC_INFO_UNLIMITED("Set {}::IoDepth to {}.", ns, cfg.ioDepth);
+    UC_INFO_UNLIMITED("Set {}::IoDirect to {}.", ns, cfg.ioDirect);
+    UC_INFO_UNLIMITED("Set {}::IoChunkBytes to {}.", ns, cfg.ioChunkBytes);
+    UC_INFO_UNLIMITED("Set {}::IoTimeoutMs to {}.", ns, cfg.ioTimeoutMs);
+    UC_INFO_UNLIMITED("Set {}::OpTimeoutMs to {}.", ns, cfg.opTimeoutMs);
+    UC_INFO_UNLIMITED("Set {}::OpenThreads to {}.", ns, cfg.openThreads);
+    UC_INFO_UNLIMITED("Set {}::HotnessRefresh to {}.", ns, cfg.hotnessRefresh);
+    UC_INFO_UNLIMITED("Set {}::LookupThreads to {}.", ns, cfg.lookupThreads);
+    UC_INFO_UNLIMITED("Set {}::RefreshThreads to {}.", ns, cfg.refreshThreads);
+    UC_INFO_UNLIMITED("Set {}::FinalizeThreads to {}.", ns, cfg.finalizeThreads);
+}
+
+}  // namespace
 
 Status PosixStore::Setup(const Dict& config)
 {
     auto parsed = PosixConfig::From(config);
     if (!parsed) { return parsed.Error(); }
     cfg_ = std::move(parsed.Value());
+    ShowConfig(cfg_);
     if (cfg_.capacity > 0) {
         UC_WARN(
             "posix store: posix_capacity={} is not enforced yet -- capacity governance is not "

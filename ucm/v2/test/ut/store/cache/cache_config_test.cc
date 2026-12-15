@@ -49,14 +49,14 @@ Dict MakeDict(const std::string& omitted = {})
     if (omitted != "worker_index") { dict.Set("worker_index", std::int64_t{0}); }
     if (omitted != "device_id") { dict.Set("device_id", std::int64_t{3}); }
     if (omitted != "block_size") { dict.Set("block_size", kMb); }
-    if (omitted != "cache_capacity_gb") { dict.Set("cache_capacity_gb", std::int64_t{2}); }
+    if (omitted != "cache_buffer_capacity_gb") {
+        dict.Set("cache_buffer_capacity_gb", std::int64_t{2});
+    }
     if (omitted != "cache_replacement_policy") {
         dict.Set("cache_replacement_policy", std::string("lru"));
     }
     if (omitted != "cache_force_huge_page") { dict.Set("cache_force_huge_page", true); }
-    if (omitted != "cache_dma_stream_number") {
-        dict.Set("cache_dma_stream_number", std::int64_t{8});
-    }
+    if (omitted != "cache_stream_number") { dict.Set("cache_stream_number", std::int64_t{8}); }
     if (omitted != "cache_tier_batch_size") {
         dict.Set("cache_tier_batch_size", std::int64_t{512});
     }
@@ -109,7 +109,7 @@ TEST(CacheConfigTest, FromAcceptsAllRoles)
 TEST(CacheConfigTest, FromDerivesBlockTotalNumberWithFloor)
 {
     Dict dict = MakeDict();
-    dict.Set("cache_capacity_gb", std::int64_t{1});
+    dict.Set("cache_buffer_capacity_gb", std::int64_t{1});
     dict.Set("block_size", 3 * kMb);
     auto res = CacheConfig::From(dict);
     ASSERT_TRUE(res.HasValue());
@@ -211,14 +211,14 @@ TEST(CacheConfigTest, FromRejectsNonPositiveBlockSize)
 TEST(CacheConfigTest, FromRejectsZeroCapacity)
 {
     Dict dict = MakeDict();
-    dict.Set("cache_capacity_gb", std::int64_t{0});
+    dict.Set("cache_buffer_capacity_gb", std::int64_t{0});
     ASSERT_FALSE(CacheConfig::From(dict).HasValue());
 }
 
 TEST(CacheConfigTest, FromRejectsCapacitySmallerThanOneBlock)
 {
     Dict dict = MakeDict();
-    dict.Set("cache_capacity_gb", std::int64_t{1});
+    dict.Set("cache_buffer_capacity_gb", std::int64_t{1});
     dict.Set("block_size", std::int64_t{8} << 30);
     ASSERT_FALSE(CacheConfig::From(dict).HasValue());
 }
@@ -226,7 +226,7 @@ TEST(CacheConfigTest, FromRejectsCapacitySmallerThanOneBlock)
 TEST(CacheConfigTest, FromRejectsCapacityOfWrongType)
 {
     Dict dict = MakeDict();
-    dict.Set("cache_capacity_gb", std::string("256"));
+    dict.Set("cache_buffer_capacity_gb", std::string("256"));
     auto res = CacheConfig::From(dict);
     ASSERT_FALSE(res.HasValue());
     EXPECT_EQ(res.Error(), Status::InvalidParam());
@@ -260,16 +260,16 @@ TEST(CacheConfigTest, FromRejectsHugePageFlagOfWrongType)
 TEST(CacheConfigTest, FromRejectsNonPositiveDmaStreamNumber)
 {
     Dict dict = MakeDict();
-    dict.Set("cache_dma_stream_number", std::int64_t{0});
+    dict.Set("cache_stream_number", std::int64_t{0});
     ASSERT_FALSE(CacheConfig::From(dict).HasValue());
-    dict.Set("cache_dma_stream_number", std::int64_t{-4});
+    dict.Set("cache_stream_number", std::int64_t{-4});
     ASSERT_FALSE(CacheConfig::From(dict).HasValue());
 }
 
 TEST(CacheConfigTest, FromRejectsDmaStreamNumberOfWrongType)
 {
     Dict dict = MakeDict();
-    dict.Set("cache_dma_stream_number", std::string("16"));
+    dict.Set("cache_stream_number", std::string("16"));
     auto res = CacheConfig::From(dict);
     ASSERT_FALSE(res.HasValue());
     EXPECT_EQ(res.Error(), Status::InvalidParam());

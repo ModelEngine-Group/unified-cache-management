@@ -68,11 +68,11 @@ struct CacheConfig {
 
         dict.Get("worker_index", cfg.workerIndex, Dict::NonNegative);
         dict.Get("block_size", cfg.blockSize, Dict::Positive);
-        dict.Get("cache_capacity_gb", cfg.capacityGb, Dict::Optional, Dict::Positive);
+        dict.Get("cache_buffer_capacity_gb", cfg.capacityGb, Dict::Optional, Dict::Positive);
         dict.Get("cache_replacement_policy", cfg.replacementPolicy, Dict::Optional, Dict::NonEmpty);
         dict.Get("cache_force_huge_page", cfg.forceHugePage, Dict::Optional);
         dict.Get("cache_dma_engine", cfg.dmaEngine, Dict::Optional, Dict::NonEmpty);
-        dict.Get("cache_dma_stream_number", cfg.nDmaStream, Dict::Optional, Dict::Positive);
+        dict.Get("cache_stream_number", cfg.nDmaStream, Dict::Optional, Dict::Positive);
         dict.Get("cache_tier_batch_size", cfg.tierBatchSize, Dict::Optional, Dict::Positive);
         dict.Get("cache_isolation_ms", cfg.isolationMs, Dict::Optional, Dict::Range(0, 86400000));
 
