@@ -65,11 +65,11 @@ Dict ConfigOf(const std::string& root, const char* role, const char* engine = "p
     dict.Set("device_id", static_cast<std::int64_t>(0));
     dict.Set("worker_index", static_cast<std::int64_t>(0));
     dict.Set("block_size", static_cast<std::int64_t>(kBlock));
-    dict.Set("posix_roots", std::vector<std::string>{root});
-    dict.Set("posix_shard_bytes", static_cast<std::int64_t>(1));
+    dict.Set("storage_backends", std::vector<std::string>{root});
+    dict.Set("data_dir_shard_bytes", static_cast<std::int64_t>(1));
     if (engine != nullptr) { dict.Set("posix_io_engine", engine); }
     dict.Set("posix_io_depth", static_cast<std::int64_t>(4));
-    dict.Set("posix_io_direct", false);
+    dict.Set("io_direct", false);
     return dict;
 }
 
@@ -337,11 +337,11 @@ TEST_F(PosixStoreTest, WideLoadDiscoversTheMissingBlock)
 
 TEST_F(PosixStoreTest, SerialProbeWidthStaysCorrect)
 {
-    // posix_lookup_threads=1 assembles no probe workers: the caller
+    // posix_lookup_concurrency=1 assembles no probe workers: the caller
     // alone walks, and the verdicts are the same as the parallel ones.
     PosixStore store;
     Dict config = ConfigOf(root_.Path(), "scheduler");
-    config.Set("posix_lookup_threads", static_cast<std::int64_t>(1));
+    config.Set("posix_lookup_concurrency", static_cast<std::int64_t>(1));
     ASSERT_EQ(store.Setup(config), Status::Ok());
 
     const BlockId hit = MakeBlock(160);
@@ -358,8 +358,8 @@ TEST_F(PosixStoreTest, IsolatedProbeAndRefreshWidths)
     // verdicts, and a wide refresh workforce carries every refresh out.
     PosixStore store;
     Dict config = ConfigOf(root_.Path(), "scheduler");
-    config.Set("posix_lookup_threads", static_cast<std::int64_t>(1));
-    config.Set("posix_hotness_refresh_threads", static_cast<std::int64_t>(8));
+    config.Set("posix_lookup_concurrency", static_cast<std::int64_t>(1));
+    config.Set("posix_refresh_concurrency", static_cast<std::int64_t>(8));
     ASSERT_EQ(store.Setup(config), Status::Ok());
 
     std::vector<BlockId> keys;
@@ -547,20 +547,20 @@ TEST_F(PosixStoreTest, SetupRejectsInvalidArguments)
     {
         PosixStore store;
         Dict noRoots = ConfigOf(root_.Path(), "scheduler");
-        noRoots.Set("posix_roots", std::vector<std::string>{});
+        noRoots.Set("storage_backends", std::vector<std::string>{});
         EXPECT_EQ(store.Setup(noRoots), Status::InvalidParam());
     }
     {
         PosixStore store;
         Dict blankRoot = ConfigOf(root_.Path(), "scheduler");
-        blankRoot.Set("posix_roots", std::vector<std::string>{root_.Path(), ""});
+        blankRoot.Set("storage_backends", std::vector<std::string>{root_.Path(), ""});
         EXPECT_EQ(store.Setup(blankRoot), Status::InvalidParam());
     }
     for (const std::int64_t badShardBytes :
          {std::int64_t{0}, std::int64_t{5}, std::int64_t{17}, std::int64_t{4294967296LL}}) {
         PosixStore store;
         Dict badShards = ConfigOf(root_.Path(), "scheduler");
-        badShards.Set("posix_shard_bytes", badShardBytes);
+        badShards.Set("data_dir_shard_bytes", badShardBytes);
         EXPECT_EQ(store.Setup(badShards), Status::InvalidParam()) << badShardBytes;
     }
 }
@@ -624,7 +624,7 @@ TEST_F(PosixStoreTest, IoTimeoutConfigurationParsesThroughSetup)
     {
         PosixStore store;
         Dict config = ConfigOf(root_.Path(), "scheduler");
-        config.Set("posix_io_timeout_ms", static_cast<std::int64_t>(0));
+        config.Set("timeout_ms", static_cast<std::int64_t>(0));
         auto parsed = PosixConfig::From(config);
         ASSERT_TRUE(parsed.HasValue());
         EXPECT_EQ(parsed.Value().ioTimeoutMs, std::uint64_t{0});
@@ -633,7 +633,7 @@ TEST_F(PosixStoreTest, IoTimeoutConfigurationParsesThroughSetup)
     {
         PosixStore store;
         Dict config = ConfigOf(root_.Path(), "scheduler");
-        config.Set("posix_io_timeout_ms", static_cast<std::int64_t>(60000));
+        config.Set("timeout_ms", static_cast<std::int64_t>(60000));
         auto parsed = PosixConfig::From(config);
         ASSERT_TRUE(parsed.HasValue());
         EXPECT_EQ(parsed.Value().ioTimeoutMs, std::uint64_t{60000});
@@ -642,13 +642,13 @@ TEST_F(PosixStoreTest, IoTimeoutConfigurationParsesThroughSetup)
     {
         PosixStore store;
         Dict config = ConfigOf(root_.Path(), "scheduler");
-        config.Set("posix_io_timeout_ms", static_cast<std::int64_t>(86400000));
+        config.Set("timeout_ms", static_cast<std::int64_t>(86400000));
         EXPECT_EQ(store.Setup(config), Status::Ok());
     }
     {
         PosixStore store;
         Dict config = ConfigOf(root_.Path(), "scheduler");
-        config.Set("posix_io_timeout_ms", static_cast<std::int64_t>(86400001));
+        config.Set("timeout_ms", static_cast<std::int64_t>(86400001));
         EXPECT_EQ(store.Setup(config), Status::InvalidParam());
     }
 }
@@ -691,7 +691,7 @@ TEST_F(PosixStoreTest, HotnessRefreshDisabledByConfig)
 {
     PosixStore store;
     Dict config = ConfigOf(root_.Path(), "scheduler");
-    config.Set("posix_hotness_refresh", false);
+    config.Set("posix_hotness_enable", false);
     ASSERT_EQ(store.Setup(config), Status::Ok());
 
     const BlockId key = MakeBlock(18);

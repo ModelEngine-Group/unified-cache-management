@@ -77,36 +77,37 @@ struct PosixConfig {
         dict.Get("worker_index", cfg.workerIndex, Dict::NonNegative);
         dict.Get("block_size", cfg.blockSize, Dict::Positive);
 
-        dict.Get("posix_roots", cfg.rootPaths, Dict::NonEmpty, Dict::NonAnyEmpty);
+        dict.Get("storage_backends", cfg.rootPaths, Dict::NonEmpty, Dict::NonAnyEmpty);
 
         auto capacityGb = static_cast<std::int64_t>(b2gb(cfg.capacity));
         dict.Get("posix_capacity_gb", capacityGb, Dict::Optional, Dict::Range(0, 16 * 1024 * 1024));
         cfg.capacity = static_cast<std::size_t>(gb2b(capacityGb));
 
-        dict.Get("posix_shard_bytes", cfg.shardBytes, Dict::Optional, Dict::Range(1, 4));
+        dict.Get("data_dir_shard_bytes", cfg.shardBytes, Dict::Optional, Dict::Range(1, 4));
         dict.Get("posix_suffix_mode", cfg.suffixMode, Dict::Optional);
         dict.Get("posix_io_engine", cfg.ioEngine, Dict::Optional, Dict::NonEmpty);
         dict.Get("posix_io_depth", cfg.ioDepth, Dict::Optional, Dict::Positive);
-        dict.Get("posix_io_direct", cfg.ioDirect, Dict::Optional);
+        dict.Get("io_direct", cfg.ioDirect, Dict::Optional);
 
         auto ioChunkMb = static_cast<std::int64_t>(b2mb(cfg.ioChunkBytes));
         dict.Get("posix_io_chunk_mb", ioChunkMb, Dict::Optional, Dict::Range(0, 64));
         cfg.ioChunkBytes = static_cast<std::size_t>(mb2b(ioChunkMb));
 
         auto ioTimeoutMsVal = static_cast<std::int64_t>(cfg.ioTimeoutMs);
-        dict.Get("posix_io_timeout_ms", ioTimeoutMsVal, Dict::Optional, Dict::Range(0, 86400000));
+        dict.Get("timeout_ms", ioTimeoutMsVal, Dict::Optional, Dict::Range(0, 86400000));
         cfg.ioTimeoutMs = static_cast<std::uint64_t>(ioTimeoutMsVal);
 
         auto opTimeoutMsVal = static_cast<std::int64_t>(cfg.opTimeoutMs);
         dict.Get("posix_op_timeout_ms", opTimeoutMsVal, Dict::Optional, Dict::Range(0, 86400000));
         cfg.opTimeoutMs = static_cast<std::uint64_t>(opTimeoutMsVal);
 
-        dict.Get("posix_open_threads", cfg.openThreads, Dict::Optional, Dict::Range(1, 64));
-        dict.Get("posix_hotness_refresh", cfg.hotnessRefresh, Dict::Optional);
-        dict.Get("posix_lookup_threads", cfg.lookupThreads, Dict::Optional, Dict::Range(1, 64));
-        dict.Get("posix_hotness_refresh_threads", cfg.refreshThreads, Dict::Optional,
+        dict.Get("posix_open_concurrency", cfg.openThreads, Dict::Optional, Dict::Range(1, 64));
+        dict.Get("posix_hotness_enable", cfg.hotnessRefresh, Dict::Optional);
+        dict.Get("posix_lookup_concurrency", cfg.lookupThreads, Dict::Optional, Dict::Range(1, 64));
+        dict.Get("posix_refresh_concurrency", cfg.refreshThreads, Dict::Optional,
                  Dict::Range(1, 64));
-        dict.Get("posix_finalize_threads", cfg.finalizeThreads, Dict::Optional, Dict::Range(1, 64));
+        dict.Get("posix_commit_concurrency", cfg.finalizeThreads, Dict::Optional,
+                 Dict::Range(1, 64));
 
         if (auto st = dict.Result(); st.Failure()) { return st; }
         return cfg;
