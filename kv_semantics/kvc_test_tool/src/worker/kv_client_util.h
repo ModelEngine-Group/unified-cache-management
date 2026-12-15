@@ -43,13 +43,13 @@ public:
                            std::string &err);  // 在途任务引用的区域须先等任务完成
 
     bool StoreAsync(const std::vector<kv::KVBuffer> &entries, kv::TaskId &taskId,
-                    const kv::IoOptions &options, std::string &err);
+                    const kv::IoContext &options, std::string &err);
     bool LoadAsync(const std::vector<kv::KVBuffer> &entries, kv::TaskId &taskId,
-                   const kv::IoOptions &options, std::string &err);
+                   const kv::IoContext &options, std::string &err);
     bool QueryAsync(const std::vector<kv::CacheKey> &keys, kv::TaskId &taskId,
-                    const kv::IoOptions &options, std::string &err);
+                    const kv::IoContext &options, std::string &err);
     bool DeleteAsync(const std::vector<kv::CacheKey> &keys, kv::TaskId &taskId,
-                     const kv::IoOptions &options, std::string &err);
+                     const kv::IoContext &options, std::string &err);
 
     /**
      * 阻塞等待任务完成（全链路唯一阻塞点），超时也会消费任务

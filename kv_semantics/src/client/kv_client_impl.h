@@ -80,16 +80,16 @@ public:
 
     // Submits query operations to routed transports.
     Status QueryAsync(const std::vector<CacheKey>& keys, TaskId& taskId,
-                      const IoOptions& options = {}) override;
+                      const IoContext& options = IoContext{""}) override;
     // Submits load operations to routed transports.
     Status LoadAsync(const std::vector<KVBuffer>& entries, TaskId& taskId,
-                     const IoOptions& options = {}) override;
+                     const IoContext& options = IoContext{""}) override;
     // Submits store operations to routed transports.
     Status StoreAsync(const std::vector<KVBuffer>& entries, TaskId& taskId,
-                      const IoOptions& options = {}) override;
+                      const IoContext& options = IoContext{""}) override;
     // Submits delete operations to routed transports.
     Status DeleteAsync(const std::vector<CacheKey>& keys, TaskId& taskId,
-                       const IoOptions& options = {}) override;
+                       const IoContext& options = IoContext{""}) override;
 
     // Checks an aggregate task.
     bool Check(TaskId taskId) override;
@@ -110,10 +110,10 @@ private:
 
     // Creates and queues one entry-based client task.
     Status SubmitAsync(AsuOpType opType, const std::vector<KVBuffer>& entries, TaskId& taskId,
-                       const IoOptions& options);
+                       const IoContext& options);
     // Creates and queues one key-based client task.
     Status SubmitAsync(AsuOpType opType, const std::vector<CacheKey>& keys, TaskId& taskId,
-                       const IoOptions& options);
+                       const IoContext& options);
 
     // Runs queued tasks until shutdown and the queue are both complete.
     void WorkerLoop();

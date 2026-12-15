@@ -42,22 +42,22 @@ public:
 
     Status Init(const KvClientConfig&) override { return Unsupported(); }
     Status Shutdown() override { return Status::OK(); }
-    Status QueryAsync(const std::vector<CacheKey>&, TaskId& taskId, const IoOptions&) override
+    Status QueryAsync(const std::vector<CacheKey>&, TaskId& taskId, const IoContext&) override
     {
         taskId = kInvalidTaskId;
         return Unsupported();
     }
-    Status LoadAsync(const std::vector<KVBuffer>&, TaskId& taskId, const IoOptions&) override
+    Status LoadAsync(const std::vector<KVBuffer>&, TaskId& taskId, const IoContext&) override
     {
         taskId = kInvalidTaskId;
         return Unsupported();
     }
-    Status StoreAsync(const std::vector<KVBuffer>&, TaskId& taskId, const IoOptions&) override
+    Status StoreAsync(const std::vector<KVBuffer>&, TaskId& taskId, const IoContext&) override
     {
         taskId = kInvalidTaskId;
         return Unsupported();
     }
-    Status DeleteAsync(const std::vector<CacheKey>&, TaskId& taskId, const IoOptions&) override
+    Status DeleteAsync(const std::vector<CacheKey>&, TaskId& taskId, const IoContext&) override
     {
         taskId = kInvalidTaskId;
         return Unsupported();

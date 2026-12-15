@@ -44,12 +44,12 @@ std::int64_t CurrentNs()
         .count();
 }
 
-/** input 的 ns 直接填 IoOptions.kvns：协议帧 namespace id 由 kv client 哈希派生（与对端 view
- * 同口径） */
-kv::IoOptions MakeIoOptions(const Request &request)
+/** input 的 ns 直接填 IoContext.kvns：协议帧 namespace id 由 kv client 哈希派生（与对端 view
+ * 同口径）；exist 的 prefix 显式下发（缺省 false 精确匹配），工具行为不随 kv client conf 漂移 */
+kv::IoContext MakeIoContext(const Request &request)
 {
-    kv::IoOptions options;
-    options.kvns = request.ns;
+    kv::IoContext options{request.ns};
+    options.queryMatchMode = request.prefix ? 1U : 0U;
     return options;
 }
 
@@ -108,16 +108,16 @@ bool Executor::Submit(OpType op, const Request &request, kv::TaskId &taskId, std
     bool submitted = false;
     switch (op) {
         case OpType::QUERY:
-            submitted = client_->QueryAsync(request.keys, taskId, MakeIoOptions(request), err);
+            submitted = client_->QueryAsync(request.keys, taskId, MakeIoContext(request), err);
             break;
         case OpType::STORE:
-            submitted = client_->StoreAsync(request.entries, taskId, MakeIoOptions(request), err);
+            submitted = client_->StoreAsync(request.entries, taskId, MakeIoContext(request), err);
             break;
         case OpType::LOAD:
-            submitted = client_->LoadAsync(request.entries, taskId, MakeIoOptions(request), err);
+            submitted = client_->LoadAsync(request.entries, taskId, MakeIoContext(request), err);
             break;
         case OpType::DELETE:
-            submitted = client_->DeleteAsync(request.keys, taskId, MakeIoOptions(request), err);
+            submitted = client_->DeleteAsync(request.keys, taskId, MakeIoContext(request), err);
             break;
     }
     if (!submitted) {
@@ -160,18 +160,26 @@ bool Executor::FinishQuery(const Request &request, std::size_t reqIdx, const kv:
     const std::vector<kv::CacheKey> &keys = request.keys;
     metrics_.RecordTask(OpType::QUERY, keys.size(), 0, true, CurrentNs() - startNs);
 
-    // 任务级失败或结果缺失：观察记录，不算工具链失败（无可信逐 key 数据，不写明细）
+    // 任务级失败或结果缺失：观察记录，不算工具链失败（无可信逐 key 数据，不写明细）。
+    // 精确模式校验位图完整性；前缀模式校验长度值域（超范围判 invalid，防 found 下溢，
+    // 后端异常值显式暴露而非静默截断）
     if (!result.status.ok() || !result.queryResult.has_value() ||
-        result.queryResult->exists.size() != keys.size()) {
+        (request.prefix ? result.queryResult->prefixHitKeys > keys.size()
+                        : result.queryResult->exists.size() != keys.size())) {
         LOG_ERROR("Executor: query result invalid, task status code={}",
                   static_cast<int>(result.status.code));
         metrics_.RecordOutcome(keys.size(), 0);
         return true;
     }
 
+    // found 口径两模式等值：前缀取接口返回的前缀命中数（无位图可数）
     std::uint64_t found = 0;
-    for (std::size_t i = 0; i < keys.size(); ++i) {
-        if (result.queryResult->exists[i] != 0) { ++found; }
+    if (request.prefix) {
+        found = result.queryResult->prefixHitKeys;
+    } else {
+        for (std::size_t i = 0; i < keys.size(); ++i) {
+            if (result.queryResult->exists[i] != 0) { ++found; }
+        }
     }
     metrics_.RecordOutcome(0, keys.size() - found);
 
@@ -344,36 +352,47 @@ bool Executor::WritePutGetLog(const Request &request, std::size_t reqIdx,
 void Executor::WriteExistLog(const Request &request, std::size_t reqIdx,
                              const kv::TaskResult &result)
 {
-    // perf 模式仅打印失败请求（任一 key 未存在）
+    // perf 模式仅打印失败请求（精确模式：任一 key 未存在；前缀模式：前缀断点）
     if (perf_) {
-        bool allHit = true;
-        for (const auto hit : result.queryResult->exists) {
-            if (hit == 0) {
-                allHit = false;
-                break;
-            }
-        }
+        const bool allHit =
+            request.prefix
+                ? result.queryResult->prefixHitKeys >= request.keys.size()
+                : std::all_of(result.queryResult->exists.begin(), result.queryResult->exists.end(),
+                              [](std::uint8_t hit) { return hit != 0; });
         if (allHit) { return; }
     }
 
     std::string rawKeys;
     std::string highs;
     BuildAggKeyFields(request, rawKeys, highs);
-    // exist_result 与 all_block_ids 逗号分隔位置一一对应（FinishQuery 已校验 size 相等）
-    std::string exists;
-    for (std::size_t i = 0; i < request.keys.size(); ++i) {
-        if (i != 0) { exists += ','; }
-        exists += result.queryResult->exists[i] != 0 ? '1' : '0';
+    // 精确模式才有逐 key 位图：exist_result 与 all_block_ids 逗号分隔位置一一对应
+    // （FinishQuery 已校验 size 相等）；前缀模式接口只返回前缀长度，无该字段
+    std::string tail;
+    if (!request.prefix) {
+        std::string exists;
+        std::uint64_t hitCount = 0;
+        for (std::size_t i = 0; i < request.keys.size(); ++i) {
+            if (i != 0) { exists += ','; }
+            const bool hit = result.queryResult->exists[i] != 0;
+            exists += hit ? '1' : '0';
+            if (hit) { ++hitCount; }
+        }
+        // exist_count_from_tool 为工具侧派生值（接口无总数出参、kvclient 未透传），
+        // _from_tool 标记来源；数数在 RecordTask 延迟采样之后，不计入延迟统计
+        tail = " exist_result [" + exists + "] exist_count_from_tool (" + std::to_string(hitCount) +
+               ")";
     }
-    const std::string line =
-        "id(" + std::to_string(reqIdx) + "), (exist), ns (" + NsDisplay(request) +
-        "), all_block_ids[" + rawKeys + "] key_high[" + highs + "] prefix_hit_len (" +
-        std::to_string(result.queryResult->prefixHitKeys) + ") exist_result [" + exists + "]";
+    const std::string line = "id(" + std::to_string(reqIdx) + "), (exist), ns (" +
+                             NsDisplay(request) + "), prefix (" +
+                             (request.prefix ? "true" : "false") + "), all_block_ids[" + rawKeys +
+                             "] key_high[" + highs + "] prefix_hit_len (" +
+                             std::to_string(result.queryResult->prefixHitKeys) + ")" + tail;
     LOG_INFO_OTHER("{}", line);
 }
 
 void Executor::WriteDeleteLog(const Request &request, std::size_t reqIdx, std::uint64_t notFound,
-                              std::uint64_t failed)
+                              std::uint64_t failed, std::uint64_t deleted,
+                              const std::string &deleteResult)
 {
     // perf 模式仅打印失败请求
     if (perf_ && notFound == 0 && failed == 0) { return; }
@@ -383,7 +402,8 @@ void Executor::WriteDeleteLog(const Request &request, std::size_t reqIdx, std::u
     BuildAggKeyFields(request, rawKeys, highs);
     const std::string line = "id(" + std::to_string(reqIdx) + "), (delete), ns (" +
                              NsDisplay(request) + "), all_block_ids[" + rawKeys + "] key_high[" +
-                             highs + "] prefix_hit_len (-)";
+                             highs + "] delete_result [" + deleteResult +
+                             "] delete_count_from_tool (" + std::to_string(deleted) + ")";
     LOG_INFO_OTHER("{}", line);
 }
 
@@ -397,29 +417,46 @@ bool Executor::FinishDelete(const Request &request, std::size_t reqIdx,
     // entry 级分类优先；entryStatus 为空（任务未到 entry 层）时按任务级整体归类
     std::uint64_t notFound = 0;
     std::uint64_t failed = 0;
+    std::uint64_t deleted = 0;
+    // delete_result 与 all_block_ids 一一对应：1=删除成功，不存在与失败均为 0（两者区分见
+    // DEBUG 汇总行与 metrics，位图只表达"是否删掉"，与 exist_result 的 1/0 形态对齐）
+    std::string deleteResult;
+    const auto appendResult = [&deleteResult](bool ok) {
+        if (!deleteResult.empty()) { deleteResult += ','; }
+        deleteResult += ok ? '1' : '0';
+    };
     if (!result.entryStatus.empty()) {
         const std::size_t count = std::min(result.entryStatus.size(), keys.size());
         for (std::size_t i = 0; i < count; ++i) {
-            if (IsNotFound(result.entryStatus[i])) {
+            if (result.entryStatus[i].ok()) {
+                ++deleted;
+            } else if (IsNotFound(result.entryStatus[i])) {
                 ++notFound;
-            } else if (!result.entryStatus[i].ok()) {
+            } else {
                 ++failed;
             }
+            appendResult(result.entryStatus[i].ok());
         }
         if (result.entryStatus.size() < keys.size()) {
             failed += keys.size() - result.entryStatus.size();
         }
+        for (std::size_t i = count; i < keys.size(); ++i) { appendResult(false); }
     } else if (!result.status.ok()) {
         if (IsNotFound(result.status)) {
             notFound = keys.size();
         } else {
             failed = keys.size();
         }
+        for (std::size_t i = 0; i < keys.size(); ++i) { appendResult(false); }
+    } else {
+        // entryStatus 为空且任务级成功：理论不可达的防御分支，计数与位图按全量成功对齐
+        deleted = keys.size();
+        for (std::size_t i = 0; i < keys.size(); ++i) { appendResult(true); }
     }
     metrics_.RecordOutcome(failed, notFound);
     if (failed != 0) { LogTaskResult(result, "delete"); }
 
-    WriteDeleteLog(request, reqIdx, notFound, failed);
+    WriteDeleteLog(request, reqIdx, notFound, failed, deleted, deleteResult);
     LOG_DEBUG("Executor: delete {} keys, {} not found, {} failed", keys.size(), notFound, failed);
     return true;
 }

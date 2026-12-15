@@ -88,7 +88,7 @@ bool KvClientUtil::UnregisterRegions(const std::vector<kv::MRHandle> &handles, s
 }
 
 bool KvClientUtil::StoreAsync(const std::vector<kv::KVBuffer> &entries, kv::TaskId &taskId,
-                              const kv::IoOptions &options, std::string &err)
+                              const kv::IoContext &options, std::string &err)
 {
     if (!initialized_) {
         err = "kv client not initialized";
@@ -103,7 +103,7 @@ bool KvClientUtil::StoreAsync(const std::vector<kv::KVBuffer> &entries, kv::Task
 }
 
 bool KvClientUtil::LoadAsync(const std::vector<kv::KVBuffer> &entries, kv::TaskId &taskId,
-                             const kv::IoOptions &options, std::string &err)
+                             const kv::IoContext &options, std::string &err)
 {
     if (!initialized_) {
         err = "kv client not initialized";
@@ -118,7 +118,7 @@ bool KvClientUtil::LoadAsync(const std::vector<kv::KVBuffer> &entries, kv::TaskI
 }
 
 bool KvClientUtil::QueryAsync(const std::vector<kv::CacheKey> &keys, kv::TaskId &taskId,
-                              const kv::IoOptions &options, std::string &err)
+                              const kv::IoContext &options, std::string &err)
 {
     if (!initialized_) {
         err = "kv client not initialized";
@@ -133,7 +133,7 @@ bool KvClientUtil::QueryAsync(const std::vector<kv::CacheKey> &keys, kv::TaskId 
 }
 
 bool KvClientUtil::DeleteAsync(const std::vector<kv::CacheKey> &keys, kv::TaskId &taskId,
-                               const kv::IoOptions &options, std::string &err)
+                               const kv::IoContext &options, std::string &err)
 {
     if (!initialized_) {
         err = "kv client not initialized";

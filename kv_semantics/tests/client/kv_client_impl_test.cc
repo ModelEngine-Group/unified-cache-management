@@ -887,33 +887,29 @@ TEST(KvClientImplTest, Dispatch_WaitFailurePreventsSendAndWorkerContinues)
         KVBuffer{MakeCacheKey("wait-key"), {}}
     };
     bool waited = false;
-    ASSERT_TRUE(client
-                    ->StoreAsync(entries, taskId,
-                                 IoOptions{{},
-                                           [&]() {
-                                               waited = true;
-                                               EXPECT_TRUE(state->submittedOpTypes.empty());
-                                               return Status::Error(StatusCode::IO_ERROR,
-                                                                    "wait failed");
-                                           }})
-                    .ok());
+    IoContext waitOptions{""};
+    waitOptions.prerequisite = [&]() {
+        waited = true;
+        EXPECT_TRUE(state->submittedOpTypes.empty());
+        return Status::Error(StatusCode::IO_ERROR, "wait failed");
+    };
+    ASSERT_TRUE(client->StoreAsync(entries, taskId, waitOptions).ok());
     EXPECT_EQ(client->Wait(taskId, 1000, result).code, StatusCode::IO_ERROR);
     EXPECT_TRUE(waited);
     EXPECT_TRUE(state->submittedOpTypes.empty());
 
-    ASSERT_TRUE(
-        client->StoreAsync(entries, taskId, IoOptions{{}, []() -> Status { throw 1; }}).ok());
+    IoContext throwOptions{""};
+    throwOptions.prerequisite = []() -> Status { throw 1; };
+    ASSERT_TRUE(client->StoreAsync(entries, taskId, throwOptions).ok());
     EXPECT_EQ(client->Wait(taskId, 1000, result).code, StatusCode::INTERNAL_ERROR);
     EXPECT_TRUE(state->submittedOpTypes.empty());
 
-    ASSERT_TRUE(client
-                    ->StoreAsync(entries, taskId,
-                                 IoOptions{{},
-                                           [&]() {
-                                               EXPECT_TRUE(state->submittedOpTypes.empty());
-                                               return Status::OK();
-                                           }})
-                    .ok());
+    IoContext okOptions{""};
+    okOptions.prerequisite = [&]() {
+        EXPECT_TRUE(state->submittedOpTypes.empty());
+        return Status::OK();
+    };
+    ASSERT_TRUE(client->StoreAsync(entries, taskId, okOptions).ok());
     EXPECT_TRUE(client->Wait(taskId, 1000, result).ok());
     EXPECT_EQ(state->submittedOpTypes.size(), 1U);
 }
@@ -932,7 +928,7 @@ TEST(KvClientImplTest, Dispatch_WaitCallbackUsesStoreProtocols)
                         {
                             KVBuffer{MakeCacheKey("store-single"), {}}
     },
-                        taskId, IoOptions{{}})
+                        taskId, IoContext{""})
                     .ok());
     TaskResult result;
     ASSERT_TRUE(client->Wait(taskId, 100, result).ok());
@@ -943,7 +939,7 @@ TEST(KvClientImplTest, Dispatch_WaitCallbackUsesStoreProtocols)
                             KVBuffer{MakeCacheKey("store-batch-0"), {}},
                             KVBuffer{MakeCacheKey("store-batch-1"), {}}
     },
-                        taskId, IoOptions{{}})
+                        taskId, IoContext{""})
                     .ok());
     ASSERT_TRUE(client->Wait(taskId, 100, result).ok());
 
@@ -2520,8 +2516,7 @@ TEST(KvClientImplTest, EveryOperationUsesPerKeyNamespacesAndPreservesCallerOffse
     };
     const std::vector<CacheKey> keys{entries[0].key, entries[1].key, entries[2].key};
     auto resolver = CreateDefaultKeyResolver(config.keyResolution, 6);
-    IoOptions options;
-    options.kvns = "tenant";
+    IoContext options{"tenant"};
     std::vector<ResolvedCacheKey> expected(keys.size());
     for (std::size_t i = 0; i < keys.size(); ++i) {
         ASSERT_TRUE(resolver->Resolve(keys[i], options.kvns, expected[i]).ok());

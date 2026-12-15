@@ -62,13 +62,13 @@ public:
     Status Shutdown() override;
 
     Status QueryAsync(const std::vector<CacheKey>& keys, TaskId& taskId,
-                      const IoOptions& options = {}) override;
+                      const IoContext& options = IoContext{""}) override;
     Status LoadAsync(const std::vector<KVBuffer>& entries, TaskId& taskId,
-                     const IoOptions& options = {}) override;
+                     const IoContext& options = IoContext{""}) override;
     Status StoreAsync(const std::vector<KVBuffer>& entries, TaskId& taskId,
-                      const IoOptions& options = {}) override;
+                      const IoContext& options = IoContext{""}) override;
     Status DeleteAsync(const std::vector<CacheKey>& keys, TaskId& taskId,
-                       const IoOptions& options = {}) override;
+                       const IoContext& options = IoContext{""}) override;
 
     // Probes nids_kv_check for submitted tasks; never consumes the task.
     bool Check(TaskId taskId) override;
@@ -95,6 +95,9 @@ private:
         TaskId taskId{kInvalidTaskId};
         OpType opType{OpType::LOAD};
         std::uint32_t kvnsid{0};
+        // QUERY with IoContext::queryMatchMode == 1: report the longest existing
+        // key prefix (nids_kv_exist_prefix) instead of per-key flags.
+        bool usePrefixExist{false};
         std::function<Status()> prerequisite;
         std::vector<Entry> entries;
         std::vector<std::uint64_t> keys;
@@ -155,11 +158,11 @@ private:
     };
 
     Status SubmitKeys(OpType opType, const std::vector<CacheKey>& keys, TaskId& taskId,
-                      const IoOptions& options);
+                      const IoContext& options);
     Status SubmitEntries(OpType opType, const std::vector<KVBuffer>& entries, TaskId& taskId,
-                         const IoOptions& options);
+                         const IoContext& options);
     // Resolves the request namespace; empty options.kvns falls back to the configured id.
-    std::uint32_t ResolveKvnsid(const IoOptions& options) const;
+    std::uint32_t ResolveKvnsid(const IoContext& options) const;
     // Rejects requests above maxIoCount_; the client never splits a request.
     Status CheckIoCount(std::size_t count, const char* opName) const;
     // Translates one buffer into NIDS arguments, validating the registered region.

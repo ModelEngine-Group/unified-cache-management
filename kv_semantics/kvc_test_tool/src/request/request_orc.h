@@ -37,7 +37,7 @@ inline bool IsKeyOnlyOp(OrcOp op) { return op == OrcOp::EXIST || op == OrcOp::DE
  *  执行时由两者拼回完整 80 位数值串构造 CacheKey */
 struct RequestOrc {
     OrcOp op{OrcOp::GET};
-    std::string ns;  // 经 IoOptions.kvns 传递，须与对端 namespace 名一致
+    std::string ns;  // 经 IoContext.kvns 传递，须与对端 namespace 名一致
     std::uint64_t keyLow64{0};
     std::uint16_t keyHigh16{0};
     std::string rawKey;       // input 原文 key，明细日志用

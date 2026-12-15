@@ -203,7 +203,8 @@ protected:
     }
 
     // Submits one store and returns the wait result.
-    Status StoreAndWait(const std::vector<KVBuffer>& entries, const IoOptions& options = {})
+    Status StoreAndWait(const std::vector<KVBuffer>& entries,
+                        const IoContext& options = IoContext{""})
     {
         TaskId taskId = kInvalidTaskId;
         auto status = client_->StoreAsync(entries, taskId, options);
@@ -357,7 +358,7 @@ TEST_F(KvClientNidsTest, SubmitFailureMarksPendingEntriesCanceled)
 TEST_F(KvClientNidsTest, PrerequisiteFailureCompletesWithoutIo)
 {
     const auto entries = std::vector<KVBuffer>{MakeBuffer(handle(), kBaseAddr, kBlockBytes, 0, 1)};
-    IoOptions options;
+    IoContext options{""};
     options.prerequisite = [] { return Status::Error(StatusCode::INVALID_ARGUMENT, "no event"); };
     TaskId taskId = kInvalidTaskId;
     ASSERT_TRUE(client_->StoreAsync(entries, taskId, options).ok());
@@ -388,8 +389,7 @@ TEST_F(KvClientNidsTest, QueryReportsHitsPrefixAndValueSizes)
     for (std::uint64_t index = 0; index < 4; ++index) {
         keys.emplace_back(CacheKey::FromBytes(MakeBinaryKey(index)));
     }
-    IoOptions options;
-    options.kvns = "tenantA";
+    IoContext options{"tenantA"};
     TaskId taskId = kInvalidTaskId;
     const auto submitStatus = owned->QueryAsync(keys, taskId, options);
     ASSERT_TRUE(submitStatus.ok()) << submitStatus.message;
@@ -410,6 +410,39 @@ TEST_F(KvClientNidsTest, QueryReportsHitsPrefixAndValueSizes)
     ASSERT_NE(call, nullptr);
     EXPECT_EQ(call->op, 2);
     EXPECT_EQ(call->kvnsid, HashNamespace("tenantA"));
+}
+
+TEST_F(KvClientNidsTest, QueryPrefixMatchModeRoutesToExistPrefix)
+{
+    const std::uint8_t bitmap[] = {1, 1, 0, 1};
+    nids_stub_set_exists_bitmap(bitmap, 4);
+
+    std::vector<CacheKey> keys;
+    for (std::uint64_t index = 0; index < 4; ++index) {
+        keys.emplace_back(CacheKey::FromBytes(MakeBinaryKey(index)));
+    }
+    // queryMatchMode 1 (prefix) routes to nids_kv_exist_prefix, which reports only the
+    // longest existing prefix length; no per-key bitmap is expanded and entry statuses
+    // keep their construction placeholders without EXIST/NOT_EXIST information.
+    IoContext options{"tenantA"};
+    options.queryMatchMode = 1U;
+    TaskId taskId = kInvalidTaskId;
+    const auto submitStatus = client_->QueryAsync(keys, taskId, options);
+    ASSERT_TRUE(submitStatus.ok()) << submitStatus.message;
+    TaskResult result;
+    const auto status = client_->Wait(taskId, 1000, result);
+    ASSERT_TRUE(status.ok()) << status.message;
+    ASSERT_TRUE(result.queryResult.has_value());
+    EXPECT_TRUE(result.queryResult->exists.empty());
+    EXPECT_EQ(result.queryResult->prefixHitKeys, 2U);
+    ASSERT_EQ(result.entryStatus.size(), 4U);
+    for (const auto& entry : result.entryStatus) { EXPECT_TRUE(entry.ok()); }
+
+    ASSERT_EQ(nids_stub_call_count(), 1U);
+    const auto* prefixCall = nids_stub_call(0);
+    ASSERT_NE(prefixCall, nullptr);
+    EXPECT_EQ(prefixCall->op, 4);
+    EXPECT_EQ(prefixCall->kvnsid, HashNamespace("tenantA"));
 }
 
 TEST_F(KvClientNidsTest, DeleteMapsBitmapToEntryStatuses)
