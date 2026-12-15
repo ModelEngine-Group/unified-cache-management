@@ -52,6 +52,29 @@ constexpr std::uint64_t kMaxSubmissionWaitMs = 60 * 60 * 1000;
 // defers the wait to nids_kv_destroy.
 constexpr std::size_t kReapQueueCapacity = 64;
 
+// ACL 的当前设备是按线程绑定的。NIDS 的 worker/control/reaper 线程必须各自
+// 绑定一次；device_id<0 时沿用当前线程设备，没有则回退到 0（与 librdma 在
+// 调用方没有 ACL 上下文时的默认设备一致）。
+void BindLoopThreadDevice(runtime::Device& device, std::int32_t configuredDeviceId,
+                          const char* loopName)
+{
+    std::int32_t deviceId = configuredDeviceId;
+    if (deviceId < 0) {
+        const auto initStatus = device.Init();
+        if (!initStatus.ok()) {
+            throw std::runtime_error(std::string(loopName) +
+                                     " cannot initialize ACL: " + initStatus.message);
+        }
+        deviceId = device.CurrentDeviceId();
+        if (deviceId < 0) { deviceId = 0; }
+    }
+    const auto status = device.Setup(deviceId);
+    if (!status.ok()) {
+        throw std::runtime_error(std::string(loopName) + " cannot bind device " +
+                                 std::to_string(deviceId) + ": " + status.message);
+    }
+}
+
 std::uint64_t KeyLow(const BinaryKey& key)
 {
     std::uint64_t value = 0;
@@ -518,13 +541,7 @@ Status KvClientNidsImpl::StoreAsync(const std::vector<KVBuffer>& entries, TaskId
 void KvClientNidsImpl::WorkerLoop()
 {
     runtime::Device device;
-    if (loopDeviceId_ >= 0) {
-        const auto status = device.Setup(loopDeviceId_);
-        if (!status.ok()) {
-            throw std::runtime_error("NIDS worker loop cannot bind device " +
-                                     std::to_string(loopDeviceId_) + ": " + status.message);
-        }
-    }
+    BindLoopThreadDevice(device, loopDeviceId_, "NIDS worker loop");
     auto handler = [this](TaskPtr task) {
         if (task != nullptr) { ProcessTask(task); }
     };
@@ -540,13 +557,7 @@ void KvClientNidsImpl::ControlLoop()
     // exist/delete are synchronous ABI calls; running them here keeps a slow control
     // call from holding up the put_batch/get_batch submissions on the other thread.
     runtime::Device device;
-    if (loopDeviceId_ >= 0) {
-        const auto status = device.Setup(loopDeviceId_);
-        if (!status.ok()) {
-            throw std::runtime_error("NIDS control loop cannot bind device " +
-                                     std::to_string(loopDeviceId_) + ": " + status.message);
-        }
-    }
+    BindLoopThreadDevice(device, loopDeviceId_, "NIDS control loop");
     auto handler = [this](TaskPtr task) {
         if (task != nullptr) { ProcessTask(task); }
     };
@@ -563,13 +574,7 @@ void KvClientNidsImpl::ReaperLoop()
     // both submission threads clean. The loop drains leftovers after stop is set, so
     // nothing queued is postponed to shutdown.
     runtime::Device device;
-    if (loopDeviceId_ >= 0) {
-        const auto status = device.Setup(loopDeviceId_);
-        if (!status.ok()) {
-            throw std::runtime_error("NIDS reaper loop cannot bind device " +
-                                     std::to_string(loopDeviceId_) + ": " + status.message);
-        }
-    }
+    BindLoopThreadDevice(device, loopDeviceId_, "NIDS reap loop");
     auto handler = [this](ReapRequest request) { Reap(request); };
     reapQueue_.ConsumerLoop(stopReaper_, producerMu_, reapCv_, handler);
     ReapRequest pending;
@@ -1021,7 +1026,11 @@ Status KvClientNidsImpl::WaitTask(const TaskPtr& task, Status& resultStatus)
         outCount = 0;
         code = api_.wait(nidsTaskId, NID_KV_WAIT_BLOCK, entryStatuses.data(), capacity, &outCount);
     }
-    if (code != NIDS_KV_SUCCESS) {
+    // A partial failure still carries the per-entry statuses in entryStatuses.
+    // Keep them so "key/data missing" can be distinguished from a transport
+    // error and surfaced as a cache miss instead of an opaque PARTIAL_FAILED.
+    const bool partialWithStatuses = code == NIDS_KV_ERR_PARTIAL_FAILURE && outCount >= count;
+    if (code != NIDS_KV_SUCCESS && !partialWithStatuses) {
         auto status = Status::Error(
             nids::MapNidsError(code),
             "nids_kv_wait failed: " + nids::NidsContext::Instance().ErrorString(code) +
@@ -1043,23 +1052,43 @@ Status KvClientNidsImpl::WaitTask(const TaskPtr& task, Status& resultStatus)
 
     std::vector<Status> mapped(count);
     bool anyEntryFailed = false;
+    bool allEntryFailuresAreMissing = true;
     for (std::size_t index = 0; index < count; ++index) {
         if (index >= outCount) {
             mapped[index] = Status::Error(
                 StatusCode::IO_ERROR, "nids_kv_wait returned fewer entry statuses than submitted");
             anyEntryFailed = true;
+            allEntryFailuresAreMissing = false;
             continue;
         }
         mapped[index] = nids::MakeEntryStatus(api_, entryStatuses[index]);
-        if (!mapped[index].ok()) { anyEntryFailed = true; }
+        if (!mapped[index].ok()) {
+            anyEntryFailed = true;
+            const auto entryCode = mapped[index].code;
+            if (entryCode != StatusCode::ENTRY_KEY_NOT_FOUND &&
+                entryCode != StatusCode::ENTRY_DATA_NOT_EXIST) {
+                allEntryFailuresAreMissing = false;
+            }
+        }
     }
     {
         std::lock_guard<std::mutex> lock{task->mutex};
         // Mirror the ASU path: a batch carrying per-entry failures completes as
         // PARTIAL_FAILED even though the wait call itself succeeded.
         if (anyEntryFailed && task->resultStatus.ok()) {
-            task->resultStatus =
-                Status::Error(StatusCode::PARTIAL_FAILED, "one or more nids entries failed");
+            if (task->opType == OpType::LOAD && allEntryFailuresAreMissing) {
+                // Every failed entry was "key/data not found": this is a cache
+                // miss, not a transport error. Surface NOT_FOUND and mark it
+                // direct so BuildResult does not flatten it into PARTIAL_FAILED;
+                // the store layer can then invalidate the block and let the
+                // caller recompute it.
+                task->resultStatus =
+                    Status::Error(StatusCode::NOT_FOUND, "one or more nids entries are missing");
+                task->directStatus = true;
+            } else {
+                task->resultStatus =
+                    Status::Error(StatusCode::PARTIAL_FAILED, "one or more nids entries failed");
+            }
         }
         for (std::size_t index = 0; index < count; ++index) {
             task->entryStatus[index] = std::move(mapped[index]);
