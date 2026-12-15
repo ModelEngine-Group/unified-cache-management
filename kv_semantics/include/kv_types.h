@@ -247,31 +247,34 @@ struct KeyResolutionConfig {
 };
 
 struct VllmModelOptions {
-    bool useLayerwise{true};
-    std::uint32_t mtpLayers{0};
+    std::string deviceType{"a5"};
+    // GLM-5.3-Flash KDA lookahead width, independent of the physical MTP layer count.
+    std::uint32_t numSpeculativeTokens{0};
+    // Mamba/KDA conv_state cache dtype ("auto"/"bf16"/"bfloat16" -> 2B, "float32"/"fp32" -> 4B).
+    std::string mambaCacheDtype{"auto"};
     std::uint64_t layerwiseMaxTransferBytes{0};
-    bool mainKvStrideSplit{false};
-    bool indexerStrideSplit{false};
-    bool bulkCoalescedMainKv{false};
 };
 
 struct SglangModelOptions {
-    bool useDirectLinker{true};
-    std::string attnBackend{"flashmla"};
-    std::string draftMode{"none"};
-    std::uint32_t draftLayers{0};
+    std::string attentionBackend{"flashmla"};
+    std::string kvLayout;
     std::string draftKvDtype;
+    bool enableEncoderSwaBoundedReplay{false};
 };
 
 struct KvModelConfig {
     std::string name;
     std::string baseKvns;
     std::uint32_t blockSize{0};
-    std::string kvDtype;
-    std::string indexerDtype;
+    std::string kvCacheDtype;
+    std::string indexerKvDtype;
     std::uint32_t ppSize{1};
     std::vector<std::uint32_t> ppLayerCounts;
     std::uint32_t tpSize{1};
+    bool useLayerwise{true};
+
+    // Physical MTP layers included in storage, independent of speculative token count.
+    std::uint32_t mtpLayers{0};
 
     VllmModelOptions vllm;
     SglangModelOptions sglang;
