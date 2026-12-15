@@ -42,8 +42,50 @@ namespace {
 
 class UcmError : public std::runtime_error {
 public:
-    using std::runtime_error::runtime_error;
+    explicit UcmError(const Status& status)
+        : std::runtime_error(status.ToString()), code_{status.Underlying()}
+    {
+    }
+
+    int32_t Code() const noexcept { return code_; }
+
+private:
+    int32_t code_;
 };
+
+py::object ErrorCodeAttr(const py::handle& errorCodeType, std::int32_t code)
+{
+    for (const auto& entry : Status::kErrorEntries) {
+        if (static_cast<std::int32_t>(entry.code) == code) {
+            return errorCodeType.attr(entry.name);
+        }
+    }
+    return py::int_(code);  // unreachable: every Status code has a table row
+}
+
+/* The two class objects the translator below needs, parked here at
+ * module init: pybind11's translators are plain function pointers,
+ * so the translator cannot capture. Raw pointers on purpose -- the
+ * objects live in the module's namespace for as long as the module
+ * does, and plain pointers keep the static(s) free of reference
+ * counting. */
+PyObject* g_ucmErrorType = nullptr;
+PyObject* g_errorCodeType = nullptr;
+
+/* Raises a UcmError instance carrying its status code as the `code`
+ * attribute. Message and args stay the status text, so string-based
+ * handling is unchanged. */
+void TranslateUcmError(std::exception_ptr p)
+{
+    try {
+        if (p) { std::rethrow_exception(p); }
+    } catch (const UcmError& e) {
+        py::object type = py::reinterpret_borrow<py::object>(g_ucmErrorType);
+        py::object value = type(py::str(e.what()));
+        value.attr("code") = ErrorCodeAttr(g_errorCodeType, e.Code());
+        py::set_error(type, value);
+    }
+}
 
 std::vector<bool> ToBoolVector(const py::sequence& sequence, const std::string& key)
 {
@@ -265,7 +307,19 @@ PYBIND11_MODULE(ucm_proxy, m)
     using namespace UC;
     using namespace UC::Proxy;
 
-    py::register_exception<UcmError>(m, "UcmError", PyExc_RuntimeError);
+    py::exception<UcmError> ucmError(m, "UcmError", PyExc_RuntimeError);
+    g_ucmErrorType = ucmError.ptr();
+
+    /* The table in Status as Python enum members: the values callers branch on. */
+    py::enum_<Status::Error> errorCode(m, "ErrorCode", "status error codes carried by UcmError");
+    for (const auto& entry : Status::kErrorEntries) { errorCode.value(entry.name, entry.code); }
+    g_errorCodeType = errorCode.ptr();
+
+    /* Registered after the two classes above, so it runs first --
+     * pybind11 tries translators most-recent-first: TranslateUcmError
+     * handles every UcmError, and the string-only translator that
+     * py::exception registered never gets a turn. */
+    py::register_exception_translator(&TranslateUcmError);
 
     py::class_<Scheduler>(m, "Scheduler")
         .def(
@@ -306,7 +360,7 @@ PYBIND11_MODULE(ucm_proxy, m)
             [](Scheduler& self, const py::object& blockIds) {
                 const std::vector<BlockId> ids = ToBlockIdVector(blockIds);
                 const Status st = WithoutGil([&] { return self.PrepareLoad(ids); });
-                if (st.Failure()) { throw UcmError(st.ToString()); }
+                if (st.Failure()) { throw UcmError(st); }
             },
             py::arg("block_ids"))
         .def(
@@ -321,7 +375,7 @@ PYBIND11_MODULE(ucm_proxy, m)
             [](Scheduler& self, const py::object& blockIds) {
                 const std::vector<BlockId> ids = ToBlockIdVector(blockIds);
                 auto result = WithoutGil([&] { return self.PrepareDump(ids); });
-                if (!result) { throw UcmError(result.Error().ToString()); }
+                if (!result) { throw UcmError(result.Error()); }
                 return py::bytes(reinterpret_cast<const char*>(result.Value().data()),
                                  result.Value().size());
             },
@@ -338,7 +392,7 @@ PYBIND11_MODULE(ucm_proxy, m)
             [](Scheduler& self, const py::object& blockIds) {
                 const std::vector<BlockId> candidates = ToBlockIdVector(blockIds);
                 auto result = WithoutGil([&] { return self.PreparePrefetch(candidates); });
-                if (!result) { throw UcmError(result.Error().ToString()); }
+                if (!result) { throw UcmError(result.Error()); }
                 return ToBlockIdBytes(result.Value());
             },
             py::arg("block_ids"))
@@ -352,7 +406,7 @@ PYBIND11_MODULE(ucm_proxy, m)
         .def("prepare_offload",
              [](Scheduler& self) {
                  auto result = WithoutGil([&] { return self.PrepareOffload(); });
-                 if (!result) { throw UcmError(result.Error().ToString()); }
+                 if (!result) { throw UcmError(result.Error()); }
                  return ToBlockIdBytes(result.Value());
              })
         .def(
@@ -372,7 +426,7 @@ PYBIND11_MODULE(ucm_proxy, m)
                 JobDescriptor job =
                     PackedJob(blockIds, pointers, sizes, offsets, description, prerequisiteHandle);
                 const Status st = WithoutGil([&] { return self.Load(jobId, std::move(job)); });
-                if (st.Failure()) { throw UcmError(st.ToString()); }
+                if (st.Failure()) { throw UcmError(st); }
             },
             py::arg("job_id"), py::arg("block_ids"), py::arg("pointers"), py::arg("sizes"),
             py::arg("offsets"), py::arg("description") = std::string(),
@@ -385,7 +439,7 @@ PYBIND11_MODULE(ucm_proxy, m)
                 JobDescriptor job =
                     PackedJob(blockIds, pointers, sizes, offsets, description, prerequisiteHandle);
                 const Status st = WithoutGil([&] { return self.Dump(jobId, std::move(job)); });
-                if (st.Failure()) { throw UcmError(st.ToString()); }
+                if (st.Failure()) { throw UcmError(st); }
             },
             py::arg("job_id"), py::arg("block_ids"), py::arg("pointers"), py::arg("sizes"),
             py::arg("offsets"), py::arg("description") = std::string(),
@@ -395,7 +449,7 @@ PYBIND11_MODULE(ucm_proxy, m)
             [](Worker& self, std::size_t jobId, const py::object& blockIds) {
                 std::vector<BlockId> ids = ToBlockIdVector(blockIds);
                 const Status st = WithoutGil([&] { return self.Prefetch(jobId, std::move(ids)); });
-                if (st.Failure()) { throw UcmError(st.ToString()); }
+                if (st.Failure()) { throw UcmError(st); }
             },
             py::arg("job_id"), py::arg("block_ids"))
         .def(
@@ -403,7 +457,7 @@ PYBIND11_MODULE(ucm_proxy, m)
             [](Worker& self, std::size_t jobId, const py::object& blockIds) {
                 std::vector<BlockId> ids = ToBlockIdVector(blockIds);
                 const Status st = WithoutGil([&] { return self.Offload(jobId, std::move(ids)); });
-                if (st.Failure()) { throw UcmError(st.ToString()); }
+                if (st.Failure()) { throw UcmError(st); }
             },
             py::arg("job_id"), py::arg("block_ids"))
         .def("get_finished",
@@ -412,7 +466,7 @@ PYBIND11_MODULE(ucm_proxy, m)
             "wait",
             [](Worker& self, std::size_t jobId) {
                 const Status st = WithoutGil([&] { return self.Wait(jobId); });
-                if (st.Failure()) { throw UcmError(st.ToString()); }
+                if (st.Failure()) { throw UcmError(st); }
             },
             py::arg("job_id"));
 
@@ -422,7 +476,7 @@ PYBIND11_MODULE(ucm_proxy, m)
                  const Dict rt = ToDict(runtime);
                  py::gil_scoped_release release;
                  auto result = Assembler::Create(cfg, rt);
-                 if (!result) { throw UcmError(result.Error().ToString()); }
+                 if (!result) { throw UcmError(result.Error()); }
                  return std::move(result.Value());
              }),
              py::arg("config"), py::arg("runtime") = py::dict())

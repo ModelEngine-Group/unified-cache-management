@@ -53,6 +53,15 @@ public:
 #undef X
     };
 
+    static constexpr struct {
+        const char* name;
+        Error code;
+    } kErrorEntries[] = {
+#define X(name, init) {#name, Error::name},
+        UCM_STATUS_ERROR_LIST
+#undef X
+    };
+
 private:
     Error code_;
     std::string message_;
