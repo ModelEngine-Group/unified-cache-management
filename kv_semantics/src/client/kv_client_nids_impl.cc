@@ -316,7 +316,7 @@ KvClientNidsImpl::WaiterScope::~WaiterScope()
     cv_.notify_all();
 }
 
-std::uint32_t KvClientNidsImpl::ResolveKvnsid(const IoOptions& options) const
+std::uint32_t KvClientNidsImpl::ResolveKvnsid(const IoContext& options) const
 {
     if (options.kvns.empty()) { return configuredNamespaceId_; }
     return HashNamespace(options.kvns);
@@ -381,7 +381,7 @@ Status KvClientNidsImpl::BuildEntry(const KVBuffer& buffer, std::uint64_t keyLow
 }
 
 Status KvClientNidsImpl::SubmitEntries(OpType opType, const std::vector<KVBuffer>& entries,
-                                       TaskId& taskId, const IoOptions& options)
+                                       TaskId& taskId, const IoContext& options)
 {
     taskId = kInvalidTaskId;
     if (!initialized_.load()) { return NotInitialized(); }
@@ -414,15 +414,23 @@ Status KvClientNidsImpl::SubmitEntries(OpType opType, const std::vector<KVBuffer
 }
 
 Status KvClientNidsImpl::SubmitKeys(OpType opType, const std::vector<CacheKey>& keys,
-                                    TaskId& taskId, const IoOptions& options)
+                                    TaskId& taskId, const IoContext& options)
 {
     taskId = kInvalidTaskId;
     if (!initialized_.load()) { return NotInitialized(); }
     const auto countStatus = CheckIoCount(keys.size(), "query/delete");
     if (!countStatus.ok()) { return countStatus; }
+    // existPrefix is an optional library symbol; reject prefix queries up front so a
+    // request can never enqueue into a worker that would have to fail without a code.
+    if (opType == OpType::QUERY && options.queryMatchMode == 1U && api_.existPrefix == nullptr) {
+        return Status::Error(StatusCode::UNSUPPORTED,
+                             "prefix exist is requested but the loaded library does not export "
+                             "nids_kv_exist_prefix");
+    }
 
     auto task = std::make_shared<Task>();
     task->opType = opType;
+    task->usePrefixExist = opType == OpType::QUERY && options.queryMatchMode == 1U;
     task->submittedAt = std::chrono::steady_clock::now();
     task->kvnsid = ResolveKvnsid(options);
     task->prerequisite = options.prerequisite;
@@ -484,25 +492,25 @@ Status KvClientNidsImpl::Enqueue(const TaskPtr& task)
 }
 
 Status KvClientNidsImpl::QueryAsync(const std::vector<CacheKey>& keys, TaskId& taskId,
-                                    const IoOptions& options)
+                                    const IoContext& options)
 {
     return SubmitKeys(OpType::QUERY, keys, taskId, options);
 }
 
 Status KvClientNidsImpl::DeleteAsync(const std::vector<CacheKey>& keys, TaskId& taskId,
-                                     const IoOptions& options)
+                                     const IoContext& options)
 {
     return SubmitKeys(OpType::DELETE, keys, taskId, options);
 }
 
 Status KvClientNidsImpl::LoadAsync(const std::vector<KVBuffer>& entries, TaskId& taskId,
-                                   const IoOptions& options)
+                                   const IoContext& options)
 {
     return SubmitEntries(OpType::LOAD, entries, taskId, options);
 }
 
 Status KvClientNidsImpl::StoreAsync(const std::vector<KVBuffer>& entries, TaskId& taskId,
-                                    const IoOptions& options)
+                                    const IoContext& options)
 {
     return SubmitEntries(OpType::STORE, entries, taskId, options);
 }
@@ -651,7 +659,8 @@ void KvClientNidsImpl::ProcessKeyTask(const TaskPtr& task)
     const bool isQuery = task->opType == OpType::QUERY;
     std::vector<Status> statuses(total, Status::OK());
     QueryResult queryResult;
-    if (isQuery) { queryResult.exists.assign(total, 0); }
+    // 前缀查询不展开位图：后端只返回前缀长度，不伪造逐 key 结果
+    if (isQuery && !task->usePrefixExist) { queryResult.exists.assign(total, 0); }
     Status resultStatus = Status::OK();
 
     if (total != 0) {
@@ -667,6 +676,8 @@ void KvClientNidsImpl::ProcessKeyTask(const TaskPtr& task)
 
         std::int32_t code = NIDS_KV_SUCCESS;
         std::uint32_t deletedCount = 0;
+        // API 名进错误消息：prefix 模式失败时按 nids_kv_exist_prefix 报，便于对端定位
+        const char* queryApiName = "nids_kv_exist";
         const auto sendStartedAt = std::chrono::steady_clock::now();
         if (metrics::IsEnabled()) {
             metrics::UpdateStats(
@@ -674,7 +685,20 @@ void KvClientNidsImpl::ProcessKeyTask(const TaskPtr& task)
                 std::chrono::duration<double>(sendStartedAt - task->processingStartedAt).count());
         }
         if (isQuery) {
-            code = api_.exist(task->kvnsid, blockKeys.data(), count, flags.data());
+            if (task->usePrefixExist) {
+                queryApiName = "nids_kv_exist_prefix";
+                std::uint64_t hitCount = 0;
+                code = api_.existPrefix(task->kvnsid, blockKeys.data(), count, &hitCount);
+                if (code == NIDS_KV_SUCCESS) {
+                    // The backend reports only the prefix length; pass it straight through
+                    // without expanding a per-key bitmap (nothing downstream consumes one).
+                    // Out-of-range lengths surface as invalid at the consumers, not clamped
+                    // here.
+                    queryResult.prefixHitKeys = static_cast<std::uint32_t>(hitCount);
+                }
+            } else {
+                code = api_.exist(task->kvnsid, blockKeys.data(), count, flags.data());
+            }
         } else {
             code = api_.remove(task->kvnsid, blockKeys.data(), count, flags.data(), &deletedCount);
         }
@@ -687,7 +711,7 @@ void KvClientNidsImpl::ProcessKeyTask(const TaskPtr& task)
         if (code != NIDS_KV_SUCCESS) {
             resultStatus =
                 Status::Error(nids::MapNidsError(code),
-                              std::string(isQuery ? "nids_kv_exist" : "nids_kv_delete") +
+                              std::string(isQuery ? queryApiName : "nids_kv_delete") +
                                   " failed: " + nids::NidsContext::Instance().ErrorString(code) +
                                   ", entries=" + std::to_string(count) +
                                   " kvnsid=" + std::to_string(task->kvnsid));
@@ -695,7 +719,8 @@ void KvClientNidsImpl::ProcessKeyTask(const TaskPtr& task)
             for (std::size_t index = 1; index < total; ++index) {
                 statuses[index] = Status::Error(StatusCode::CANCELED, kRequestCanceled);
             }
-        } else {
+        } else if (!isQuery || !task->usePrefixExist) {
+            // 只折精确查询与删除；前缀查询成功路径无逐 key 结果可折，statuses 维持构造占位
             for (std::size_t index = 0; index < total; ++index) {
                 if (isQuery) {
                     queryResult.exists[index] = flags[index] == 0 ? 0 : 1;
@@ -720,10 +745,14 @@ void KvClientNidsImpl::ProcessKeyTask(const TaskPtr& task)
     }
 
     if (isQuery) {
-        queryResult.prefixHitKeys = 0;
-        for (const auto exists : queryResult.exists) {
-            if (exists == 0) { break; }
-            ++queryResult.prefixHitKeys;
+        if (!task->usePrefixExist) {
+            // Exact mode counts leading hits from the bitmap; the prefix path assigned
+            // prefixHitKeys straight from the backend-reported length above.
+            queryResult.prefixHitKeys = 0;
+            for (const auto exists : queryResult.exists) {
+                if (exists == 0) { break; }
+                ++queryResult.prefixHitKeys;
+            }
         }
         queryResult.valueSizes.clear();
         if (!valueSizesByKvnsid_.empty()) {

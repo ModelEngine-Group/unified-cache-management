@@ -248,7 +248,7 @@ Status KvClientImpl::Shutdown()
 }
 
 Status KvClientImpl::QueryAsync(const std::vector<CacheKey>& keys, TaskId& taskId,
-                                const IoOptions& options)
+                                const IoContext& options)
 {
     auto status = SubmitAsync(AsuOpType::QUERY, keys, taskId, options);
     RecordSubmit(AsuOpType::QUERY, keys.size(), status);
@@ -257,7 +257,7 @@ Status KvClientImpl::QueryAsync(const std::vector<CacheKey>& keys, TaskId& taskI
 }
 
 Status KvClientImpl::LoadAsync(const std::vector<KVBuffer>& entries, TaskId& taskId,
-                               const IoOptions& options)
+                               const IoContext& options)
 {
     const auto useBatchIo =
         entries.size() > 1 || (entries.size() == 1 && config_.useBatchIoForSingleKey);
@@ -268,7 +268,7 @@ Status KvClientImpl::LoadAsync(const std::vector<KVBuffer>& entries, TaskId& tas
 }
 
 Status KvClientImpl::StoreAsync(const std::vector<KVBuffer>& entries, TaskId& taskId,
-                                const IoOptions& options)
+                                const IoContext& options)
 {
     const auto useBatchIo =
         entries.size() > 1 || (entries.size() == 1 && config_.useBatchIoForSingleKey);
@@ -279,7 +279,7 @@ Status KvClientImpl::StoreAsync(const std::vector<KVBuffer>& entries, TaskId& ta
 }
 
 Status KvClientImpl::DeleteAsync(const std::vector<CacheKey>& keys, TaskId& taskId,
-                                 const IoOptions& options)
+                                 const IoContext& options)
 {
     auto status = SubmitAsync(AsuOpType::DELETE, keys, taskId, options);
     RecordSubmit(AsuOpType::DELETE, keys.size(), status);
@@ -416,7 +416,7 @@ Status KvClientImpl::RegisterRegionsOnce(const std::vector<MemoryRegion>& region
 }
 
 Status KvClientImpl::SubmitAsync(AsuOpType opType, const std::vector<KVBuffer>& entries,
-                                 TaskId& taskId, const IoOptions& options)
+                                 TaskId& taskId, const IoContext& options)
 {
     const auto taskStart = std::chrono::steady_clock::now();
     auto snapshot = GetSnapshot();
@@ -492,7 +492,7 @@ Status KvClientImpl::SubmitAsync(AsuOpType opType, const std::vector<KVBuffer>& 
 }
 
 Status KvClientImpl::SubmitAsync(AsuOpType opType, const std::vector<CacheKey>& keys,
-                                 TaskId& taskId, const IoOptions& options)
+                                 TaskId& taskId, const IoContext& options)
 {
     const auto taskStart = std::chrono::steady_clock::now();
     auto snapshot = GetSnapshot();

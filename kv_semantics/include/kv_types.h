@@ -67,6 +67,7 @@ constexpr std::uint32_t kAlignmentBytes = 512;
 
 constexpr TaskId kInvalidTaskId = 0;
 constexpr MRHandle kInvalidMRHandle = 0;
+constexpr std::uint64_t kInvalidEpoch = static_cast<std::uint64_t>(-1);
 
 enum class StatusCode {
     OK = 0,
@@ -119,12 +120,21 @@ struct Status {
 };
 
 // Per-request namespace and work that must finish before IO dispatch.
-struct IoOptions {
+struct IoContext {
+    explicit IoContext(std::string namespaceName) : kvns(std::move(namespaceName)) {}
     // Base storage namespace for the request. The client may refine it per engine key
     // using cache group, pool, or pipeline stage information.
     std::string kvns;
+
+    std::uint64_t epoch{kInvalidEpoch};
+
+    // 0 : exact match  1: prefix match  2-255: reserved
+    std::uint8_t queryMatchMode{0};
+
     // Runs once on the client worker; captured resources must remain valid until completion.
     std::function<Status()> prerequisite;
+
+    bool HasEpoch() const noexcept { return epoch != kInvalidEpoch; }
 };
 
 struct QueryResult {

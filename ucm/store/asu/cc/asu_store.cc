@@ -257,7 +257,7 @@ kv::TransportConfig BuildTransportConfig(const Config& config, std::size_t index
 // only names the backend still gets these. emplace keeps file values authoritative.
 void ApplyNidsAttrs(const Config& config, kv::KvClientConfig& asuConfig)
 {
-    // AsuStore never passes IoOptions::kvns, so the namespace comes from kv_ns_ids with
+    // AsuStore never passes IoContext::kvns, so the namespace comes from kv_ns_ids with
     // the same selection rule as the transport path. NIDS does not require one.
     if (!config.kvNsIds.empty()) {
         const std::size_t kvNsIndex = config.uniqueId.find("_fawa_wa") == std::string::npos ? 0 : 1;
@@ -623,8 +623,9 @@ private:
                                                "prerequisite event synchronization failed");
             };
         }
-        auto status = store ? client_->StoreAsync(entries.Value(), taskId,
-                                                  kv::IoOptions{{}, std::move(prerequisite)})
+        kv::IoContext ioContext{""};
+        ioContext.prerequisite = std::move(prerequisite);
+        auto status = store ? client_->StoreAsync(entries.Value(), taskId, ioContext)
                             : client_->LoadAsync(entries.Value(), taskId);
         if (!status.ok()) {
             LogAsuStatus("submit task", status);

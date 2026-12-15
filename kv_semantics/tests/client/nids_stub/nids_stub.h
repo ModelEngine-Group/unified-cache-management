@@ -20,7 +20,7 @@ extern "C" {
 
 /* One recorded put/get/exist/delete call. */
 typedef struct NidsStubCall {
-    int32_t op; /* 0 = put, 1 = get, 2 = exist, 3 = delete */
+    int32_t op; /* 0 = put, 1 = get, 2 = exist, 3 = delete, 4 = exist_prefix */
     uint64_t task_id;
     uint32_t kvnsid;
     uint32_t count;
@@ -61,6 +61,9 @@ uint32_t nids_stub_wait_calls(void);
 void nids_stub_set_abi_version(uint32_t version);
 void nids_stub_set_exists_bitmap(const uint8_t* values, uint32_t count);
 void nids_stub_set_deleted_bitmap(const uint8_t* values, uint32_t count);
+/* nids_kv_exist_prefix shares the exist control surface: it reports the leading
+ * run of ones of the exists bitmap as the hit count, and honors the same error
+ * injection and gate. */
 
 uint32_t nids_stub_abi_version(void);
 uint32_t nids_stub_init_calls(void);

@@ -76,7 +76,8 @@ private:
     void WriteExistLog(const Request &request, std::size_t reqIdx,
                        const kv::TaskResult &result);  // 调用侧保证尺寸匹配
     void WriteDeleteLog(const Request &request, std::size_t reqIdx, std::uint64_t notFound,
-                        std::uint64_t failed);
+                        std::uint64_t failed, std::uint64_t deleted,
+                        const std::string &deleteResult);
     bool FinishDelete(const Request &request, std::size_t reqIdx, const kv::TaskResult &result,
                       std::int64_t startNs, std::string &err);
 

@@ -5,7 +5,7 @@ input 的格式：
 - exist / delete: optype ns key
 
 batch 格式：
-- 头行: optype batch ns=x、ns x、nsid=x 或者是 nsid x（nsid 关键字值必须纯数字；数字值均按 nsid 走置换表）
+- 头行: optype batch ns=x、ns x、nsid=x 或者是 nsid x（nsid 关键字值必须纯数字；数字值均按 nsid 走置换表）；exist 批可额外指定 prefix=true / prefix true（前缀匹配，返回最长存在前缀块数），缺省或 prefix=false 为精确匹配，prefix 仅 exist 批合法，其他 op 写 prefix 启动报错
 - get / put 批内行: key offset length value
 - exist / delete 批内行: key
 - 结束行: /batch
@@ -17,7 +17,7 @@ value 是固定字段（op ns key offset length）之后的剩余全部内容，
 
 生成式 batch（批量随机 key，key 由参数生成、批内不写 entry 行）：
 - get / put 头行: optype batch ns=x num=N offset=o length=l key_random_id=seed（ns 也可写 nsid=数字，与手工批头同规则）
-- exist / delete 头行: optype batch ns=x num=N key_random_id=seed（不带 offset/length，多写启动报错；ns 同上可写 nsid=数字）
+- exist / delete 头行: optype batch ns=x num=N key_random_id=seed（不带 offset/length，多写启动报错；ns 同上可写 nsid=数字；exist 批可额外指定 prefix=true|false，语义与手工批头一致）
 - 结束行: /batch
 - key 生成规则：以 key_random_id 为种子初始化 mt19937_64（C++ 标准随机数引擎，跨平台结果一致），每条 key 顺序取两次随机数：第一次低 16 位作 bit64-79、第二次作低 64 位（80 位全宽随机）——同 seed 必得同一 key 序列（可复现），key 天然非连续
 - num 为正整数、不设上限，规模由使用者自行权衡（put/get 每条 entry 独占一块 value 缓冲，条数超过 buffercount 的任务按 build failed 跳过）
@@ -50,7 +50,7 @@ get 任务明细写入 log.get_dir 目录下 log.get_file_name 文件，每个en
 - get 无论entry成败都读回缓冲实际内容——IO前缓冲预填哨兵串unknownvaluebeforegetrequest,,,（未命中时value显示哨兵串即为"没读到数据"标记）
 - value 为接口返回的缓冲实际内容（长度为读回块长：mode1为种子串头+底色填充，mode2为写入value+填充）
 
-put/exist/delete 任务明细写入 log.other_dir 目录下 log.other_file_name 文件：put每个entry一行、格式与get同款（opcode位置为put；value仅成功entry读回，失败以-占位）；exist与delete每任务一行聚合格式，形如 id(任务号), (exist), ns (tenant), all_block_ids[key1,key2] key_high[原文key 高16位,原文key 高16位] prefix_hit_len (前缀命中key数) exist_result [逐key命中结果，1=存在/0=不存在，逗号分隔、与all_block_ids位置一一对应]，delete无前缀命中信息、prefix_hit_len以-占位且无exist_result字段。
+put/exist/delete 任务明细写入 log.other_dir 目录下 log.other_file_name 文件：put每个entry一行、格式与get同款（opcode位置为put；value仅成功entry读回，失败以-占位）；exist与delete每任务一行聚合格式，形如 id(任务号), (exist), ns (tenant), prefix (true|false，前缀/精确匹配开关，缺省为false), all_block_ids[key1,key2] key_high[原文key 高16位,原文key 高16位] prefix_hit_len (前缀命中key数)，prefix=false 精确模式时行尾追加 exist_result [逐key命中结果，1=存在/0=不存在，逗号分隔、与all_block_ids位置一一对应] 与 exist_count_from_tool (命中key总数，该值为工具侧从exist_result位图数出的派生值、非接口透传，_from_tool 即此标记，数数在延迟采样之后不影响延迟统计)（prefix=true 前缀模式接口仅返回前缀长度，无逐key位图、不输出exist_result），delete为 delete_result [逐key删除结果，1=删除成功/0=未删除（key不存在或删除失败），逗号分隔、与all_block_ids位置一一对应] delete_count_from_tool (成功删除key数，工具侧数出的派生值、非接口透传)（注：FAKE backend的删除为幂等语义，key不存在也返回成功，故FAKE链路上delete_result恒为1；0仅出现在后端区分存在性或删除真实失败时）。
 perf=off（缺省）全量记录；perf=on时仅打印失败请求的明细与主日志每batch汇总行（成功批次不打印：get/put为任务级或该entry返回码非0含未命中，exist为任一key未存在，delete为任一key未命中或失败），明细日志文件仍创建，主日志的窗口/P99/总计行与错误告警不受perf影响仍按log.level输出
 
 get 读回不自动比对：读回内容以明细日志 value 字段为准人工核对（首段超过 detail_value_bytes 截断显示）；put 与 get 的 offset 不对称时读回为块中段、与 put 明细显示的块起始内容不对应属正常现象。

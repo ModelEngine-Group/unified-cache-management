@@ -191,27 +191,49 @@ bool IsAllDigits(const std::string &text)
     return std::all_of(text.begin(), text.end(), [](char c) { return c >= '0' && c <= '9'; });
 }
 
-bool ParseBatchHeader(const std::vector<std::string> &fields, std::string &ns)
+/** 手工批头解析：跳过 fields[0]（batch 关键字）逐 token 识别。ns/nsid 同槽位必填且
+ * 唯一（nsid 值必须纯数字，避免名字被静默当 nsid 查表失败）；prefix 可选至多一次，
+ * 值为 true/false，仅 exist 批合法与否由调用方校验（本函数不感知 op） */
+bool ParseBatchHeader(const std::vector<std::string> &fields, std::string &ns, bool &prefix,
+                      bool &hasPrefix)
 {
-    if (fields.size() == 2 && fields[1].rfind("ns=", 0) == 0 && fields[1].size() > 3) {
-        ns = fields[1].substr(3);
+    prefix = false;
+    hasPrefix = false;
+    bool hasNs = false;
+    const auto fillNs = [&ns, &hasNs](std::string value) {
+        if (hasNs || value.empty()) { return false; }
+        ns = std::move(value);
+        hasNs = true;
         return true;
+    };
+    for (std::size_t i = 1; i < fields.size(); ++i) {
+        const std::string &field = fields[i];
+        if (field.rfind("ns=", 0) == 0) {
+            if (!fillNs(field.substr(3))) { return false; }
+        } else if (field.rfind("nsid=", 0) == 0) {
+            auto value = field.substr(5);
+            if (!IsAllDigits(value) || !fillNs(std::move(value))) { return false; }
+        } else if (field == "ns" && i + 1 < fields.size()) {
+            if (!fillNs(fields[i + 1])) { return false; }
+            ++i;
+        } else if (field == "nsid" && i + 1 < fields.size()) {
+            if (!IsAllDigits(fields[i + 1]) || !fillNs(fields[i + 1])) { return false; }
+            ++i;
+        } else if (field == "prefix=true" || field == "prefix=false") {
+            if (hasPrefix) { return false; }
+            prefix = field == "prefix=true";
+            hasPrefix = true;
+        } else if (field == "prefix" && i + 1 < fields.size() &&
+                   (fields[i + 1] == "true" || fields[i + 1] == "false")) {
+            if (hasPrefix) { return false; }
+            prefix = fields[i + 1] == "true";
+            hasPrefix = true;
+            ++i;
+        } else {
+            return false;
+        }
     }
-    if (fields.size() == 3 && fields[1] == "ns" && !fields[2].empty()) {
-        ns = fields[2];
-        return true;
-    }
-    // nsid 关键字：值必须是纯数字（显式 nsid 语义，避免名字被静默当 nsid 查表失败）
-    if (fields.size() == 2 && fields[1].rfind("nsid=", 0) == 0 &&
-        IsAllDigits(fields[1].substr(5))) {
-        ns = fields[1].substr(5);
-        return true;
-    }
-    if (fields.size() == 3 && fields[1] == "nsid" && IsAllDigits(fields[2])) {
-        ns = fields[2];
-        return true;
-    }
-    return false;
+    return hasNs;
 }
 
 bool ParseBatchEntry(OrcOp op, const std::vector<std::string> &fields, const std::string &line,
@@ -368,11 +390,18 @@ bool RequestManager::BeginBatch(OrcOp op, const std::vector<std::string> &fields
 
     std::string ns;
     std::string nsId;
-    if (!ParseBatchHeader(fields, ns)) {
+    bool prefix = false;
+    bool hasPrefix = false;
+    if (!ParseBatchHeader(fields, ns, prefix, hasPrefix)) {
         err = LineErr(lineNo,
                       "invalid batch header (expect: op batch ns=<name|nsid> / ns <name|nsid> / "
-                      "nsid=<id> / nsid <id>, nsid keyword takes numeric value only)",
+                      "nsid=<id> / nsid <id>, nsid keyword takes numeric value only, exist-only "
+                      "optional: prefix=<true|false> / prefix <true|false>)",
                       line);
+        return false;
+    }
+    if (hasPrefix && op != OrcOp::EXIST) {
+        err = LineErr(lineNo, "prefix is valid on exist batches only", line);
         return false;
     }
     if (!ResolveNsField(ns, nsId, lineNo, line, err)) { return false; }
@@ -380,6 +409,7 @@ bool RequestManager::BeginBatch(OrcOp op, const std::vector<std::string> &fields
     batchTask_.op = op;
     batchTask_.ns = ns;
     batchTask_.nsId = nsId;
+    batchTask_.prefix = prefix;
     batchGenerated_ = false;
     inBatch_ = true;
     return true;
@@ -399,6 +429,8 @@ bool RequestManager::BeginGeneratedBatch(OrcOp op, const std::vector<std::string
     bool hasOffset = false;
     bool hasLength = false;
     bool hasRandomId = false;
+    bool prefix = false;
+    bool hasPrefix = false;
     for (const std::string &field : fields) {
         if (field == "batch") { continue; }
         const auto reportKey = [&](const char *what) {
@@ -443,6 +475,16 @@ bool RequestManager::BeginGeneratedBatch(OrcOp op, const std::vector<std::string
                 return false;
             }
             hasRandomId = true;
+        } else if (field.rfind("prefix=", 0) == 0) {
+            const auto value = field.substr(7);
+            if (hasPrefix || (value != "true" && value != "false")) {
+                reportKey(
+                    "invalid or duplicate prefix in generated batch (expect "
+                    "prefix=true|false, exist only)");
+                return false;
+            }
+            prefix = value == "true";
+            hasPrefix = true;
         } else {
             reportKey("unknown key in generated batch");
             return false;
@@ -460,6 +502,10 @@ bool RequestManager::BeginGeneratedBatch(OrcOp op, const std::vector<std::string
                              : "invalid generated batch header (expect: op batch ns=<name> num=<N> "
                                "key_random_id=<seed>, exist/delete takes no offset/length)",
                       line);
+        return false;
+    }
+    if (hasPrefix && op != OrcOp::EXIST) {
+        err = LineErr(lineNo, "prefix is valid on exist batches only", line);
         return false;
     }
     std::string nsId;
@@ -482,6 +528,7 @@ bool RequestManager::BeginGeneratedBatch(OrcOp op, const std::vector<std::string
     batchTask_.op = op;
     batchTask_.ns = ns;
     batchTask_.nsId = nsId;
+    batchTask_.prefix = prefix;
     batchTask_.entries.reserve(static_cast<std::size_t>(num));
     std::mt19937_64 gen(randomId);
     for (std::uint64_t i = 0; i < num; ++i) {

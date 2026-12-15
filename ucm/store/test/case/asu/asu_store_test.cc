@@ -101,7 +101,7 @@ public:
     }
 
     kv::Status QueryAsync(const std::vector<kv::CacheKey>& keys, kv::TaskId& taskId,
-                          const kv::IoOptions& = {}) override
+                          const kv::IoContext& = kv::IoContext{""}) override
     {
         if (!initialized_) { return NotInitialized(); }
         if (!state_->queryStatus.ok()) { return state_->queryStatus; }
@@ -126,14 +126,14 @@ public:
     }
 
     kv::Status LoadAsync(const std::vector<kv::KVBuffer>& entries, kv::TaskId& taskId,
-                         const kv::IoOptions& = {}) override
+                         const kv::IoContext& = kv::IoContext{""}) override
     {
         state_->lastLoadEntries = entries;
         return Submit(entries, taskId);
     }
 
     kv::Status StoreAsync(const std::vector<kv::KVBuffer>& entries, kv::TaskId& taskId,
-                          const kv::IoOptions& options = {}) override
+                          const kv::IoContext& options = kv::IoContext{""}) override
     {
         state_->lastStoreWait = options.prerequisite;
         state_->lastStoreEntries = entries;
@@ -142,7 +142,7 @@ public:
     }
 
     kv::Status DeleteAsync(const std::vector<kv::CacheKey>& keys, kv::TaskId& taskId,
-                           const kv::IoOptions& = {}) override
+                           const kv::IoContext& = kv::IoContext{""}) override
     {
         for (const auto& key : keys) { storedKeys_.erase(key); }
         return Submit(keys.size(), taskId);
@@ -731,7 +731,7 @@ TEST(UCAsuStoreTest, MergesNidsSettingsWhenConfigFileSelectsBackend)
     EXPECT_EQ(clientConfig.attrs.at("nids.main_config_path"), "/tmp/nids-main-from-file.conf");
     ASSERT_EQ(clientConfig.attrs.count("nids.library_path"), 1U);
     EXPECT_EQ(clientConfig.attrs.at("nids.library_path"), "/tmp/librdma-from-yaml.so");
-    // AsuStore does not pass IoOptions::kvns yet, so kv_ns_ids supplies the namespace.
+    // AsuStore does not pass IoContext::kvns yet, so kv_ns_ids supplies the namespace.
     ASSERT_EQ(clientConfig.attrs.count("nids.kv_ns_id"), 1U);
     EXPECT_EQ(clientConfig.attrs.at("nids.kv_ns_id"), "100");
 }
