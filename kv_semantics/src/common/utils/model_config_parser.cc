@@ -148,45 +148,10 @@ Status ParseModelConfigKey(std::string_view key, const std::string& val, KvModel
                          "unrecognized model configuration key: " + std::string(key));
 }
 
-Status ParseNamespaceValueSizes(const std::string& value,
-                                std::unordered_map<std::string, std::size_t>& outSizes,
-                                std::vector<std::string>* outOrder)
-{
-    std::size_t start = 0;
-    while (start <= value.size()) {
-        const std::size_t comma = value.find(',', start);
-        const std::string entry = TrimConfigValue(
-            comma == std::string::npos ? value.substr(start) : value.substr(start, comma - start));
-        if (!entry.empty()) {
-            const std::size_t colon = entry.rfind(':');
-            const std::string namespaceName = colon == std::string::npos
-                                                  ? std::string{}
-                                                  : TrimConfigValue(entry.substr(0, colon));
-            const std::string sizeStr = colon == std::string::npos
-                                            ? std::string{}
-                                            : TrimConfigValue(entry.substr(colon + 1));
-            std::size_t bytes = 0;
-            if (namespaceName.empty() || !TryParseConfigInteger(sizeStr, bytes) || bytes == 0) {
-                return Status::Error(StatusCode::INVALID_ARGUMENT,
-                                     "invalid namespace size: " + entry);
-            }
-            if (!outSizes.emplace(namespaceName, bytes).second) {
-                return Status::Error(StatusCode::INVALID_ARGUMENT,
-                                     "duplicate namespace: " + namespaceName);
-            }
-            if (outOrder != nullptr) { outOrder->push_back(namespaceName); }
-        }
-        if (comma == std::string::npos) { break; }
-        start = comma + 1;
-    }
-    return Status::OK();
-}
-
 }  // namespace
 
 Status ReadKvClientConfigFile(const std::string& configPath, KvClientConfig& outConfig,
-                              const KvClientConfigFieldHandler& handleField,
-                              std::vector<std::string>* outManualOrder)
+                              const KvClientConfigFieldHandler& handleField)
 {
     std::ifstream file(configPath);
     if (!file.is_open()) {
@@ -194,7 +159,6 @@ Status ReadKvClientConfigFile(const std::string& configPath, KvClientConfig& out
     }
 
     outConfig = KvClientConfig{};
-    if (outManualOrder != nullptr) { outManualOrder->clear(); }
     bool hasModelConfig = false;
     bool hasVllmConfig = false;
     bool hasSglangConfig = false;
@@ -219,13 +183,6 @@ Status ReadKvClientConfigFile(const std::string& configPath, KvClientConfig& out
             }
             continue;
         }
-        if (key == "client.namespace_value_sizes") {
-            auto status =
-                ParseNamespaceValueSizes(val, outConfig.namespaceValueSizes, outManualOrder);
-            if (!status.ok()) { return status; }
-            continue;
-        }
-
         if (key.rfind("model.", 0) == 0) {
             hasModelConfig = true;
             if (key.rfind("model.vllm.", 0) == 0) {

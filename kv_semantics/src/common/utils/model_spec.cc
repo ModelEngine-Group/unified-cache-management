@@ -110,6 +110,62 @@ const ModelGeometrySpec* GetModelSpec(std::string_view name)
     return nullptr;
 }
 
+Status ValidateEngineSupport(InferenceEngine engine, const KvModelConfig& modelConfig,
+                             const ModelGeometrySpec& spec)
+{
+    if (engine == InferenceEngine::VLLM_ASCEND) {
+        if (modelConfig.useLayerwise && !spec.vllm.supportsLayerwise) {
+            return Status::Error(StatusCode::UNSUPPORTED,
+                                 "model '" + modelConfig.name +
+                                     "' does not support vllm_ascend layerwise "
+                                     "(set model.use_layerwise=false for bulk mode)");
+        }
+        return Status::OK();
+    }
+
+    if (!spec.sglang.has_value()) {
+        return Status::Error(
+            StatusCode::UNSUPPORTED,
+            "engine 'sglang' is not supported for model '" + modelConfig.name + "'");
+    }
+    if (!spec.sglang->supportsDirectLinker) {
+        return Status::Error(
+            StatusCode::UNSUPPORTED,
+            "model '" + modelConfig.name + "' does not support sglang direct_linker");
+    }
+    return Status::OK();
+}
+
+Status ValidateModelOptions(const KvModelConfig& modelConfig, const ModelGeometrySpec& spec)
+{
+    if (modelConfig.mtpLayers > spec.numNextnPredictLayers) {
+        return Status::Error(StatusCode::INVALID_ARGUMENT,
+                             "model.mtp_layers exceeds model num_nextn_predict_layers");
+    }
+    if (std::holds_alternative<HybridKdaDsaGeometrySpec>(spec.geometry)) {
+        // vLLM-Ascend glm5next/kda.py reserves one of eight recurrent slots for verification.
+        constexpr std::uint32_t kMaxSpeculativeTokens = 7;
+        const auto tokens = modelConfig.vllm.numSpeculativeTokens;
+        const bool mtpEnabled = modelConfig.mtpLayers > 0;
+        const bool speculativeEnabled = tokens > 0;
+        if (mtpEnabled != speculativeEnabled || tokens > kMaxSpeculativeTokens) {
+            return Status::Error(StatusCode::INVALID_ARGUMENT,
+                                 "GLM-5.3-Flash MTP requires model.mtp_layers=1 and "
+                                 "model.vllm.num_speculative_tokens in [1, 7], or both zero");
+        }
+    }
+    if (!modelConfig.sglang.draftKvDtype.empty() && modelConfig.mtpLayers == 0) {
+        return Status::Error(StatusCode::INVALID_ARGUMENT,
+                             "model.sglang.draft_kv_dtype requires model.mtp_layers > 0");
+    }
+    if (!modelConfig.sglang.kvLayout.empty() &&
+        !std::holds_alternative<Dsv4GeometrySpec>(spec.geometry)) {
+        return Status::Error(StatusCode::INVALID_ARGUMENT,
+                             "model.sglang.kv_layout is only supported for DeepSeek-V4.1-Flash");
+    }
+    return Status::OK();
+}
+
 }  // namespace
 
 Status ResolveModelSpec(InferenceEngine engine, const KvModelConfig& modelConfig,
@@ -131,48 +187,11 @@ Status ResolveModelSpec(InferenceEngine engine, const KvModelConfig& modelConfig
                              "model '" + modelConfig.name + "' has no built-in KV layout");
     }
 
-    if (engine == InferenceEngine::VLLM_ASCEND) {
-        if (modelConfig.useLayerwise && !spec->vllm.supportsLayerwise) {
-            return Status::Error(StatusCode::UNSUPPORTED,
-                                 "model '" + modelConfig.name +
-                                     "' does not support vllm_ascend layerwise "
-                                     "(set model.use_layerwise=false for bulk mode)");
-        }
-    } else {
-        if (!spec->sglang.has_value()) {
-            return Status::Error(
-                StatusCode::UNSUPPORTED,
-                "engine 'sglang' is not supported for model '" + modelConfig.name + "'");
-        }
-        if (!spec->sglang->supportsDirectLinker) {
-            return Status::Error(
-                StatusCode::UNSUPPORTED,
-                "model '" + modelConfig.name + "' does not support sglang direct_linker");
-        }
-    }
+    auto status = ValidateEngineSupport(engine, modelConfig, *spec);
+    if (!status.ok()) { return status; }
+    status = ValidateModelOptions(modelConfig, *spec);
+    if (!status.ok()) { return status; }
 
-    if (modelConfig.mtpLayers > spec->numNextnPredictLayers) {
-        return Status::Error(StatusCode::INVALID_ARGUMENT,
-                             "model.mtp_layers exceeds model num_nextn_predict_layers");
-    }
-    if (std::holds_alternative<HybridKdaDsaGeometrySpec>(spec->geometry)) {
-        // vLLM-Ascend glm5next/kda.py reserves one of eight recurrent slots for verification.
-        const auto tokens = modelConfig.vllm.numSpeculativeTokens;
-        if ((modelConfig.mtpLayers > 0) != (tokens > 0) || tokens > 7) {
-            return Status::Error(StatusCode::INVALID_ARGUMENT,
-                                 "GLM-5.3-Flash MTP requires model.mtp_layers=1 and "
-                                 "model.vllm.num_speculative_tokens in [1, 7], or both zero");
-        }
-    }
-    if (!modelConfig.sglang.draftKvDtype.empty() && modelConfig.mtpLayers == 0) {
-        return Status::Error(StatusCode::INVALID_ARGUMENT,
-                             "model.sglang.draft_kv_dtype requires model.mtp_layers > 0");
-    }
-    if (!modelConfig.sglang.kvLayout.empty() &&
-        !std::holds_alternative<Dsv4GeometrySpec>(spec->geometry)) {
-        return Status::Error(StatusCode::INVALID_ARGUMENT,
-                             "model.sglang.kv_layout is only supported for DeepSeek-V4.1-Flash");
-    }
     outSpec = spec;
     return Status::OK();
 }

@@ -118,20 +118,16 @@ TEST(ModelConfigTest, SharedConfigReaderParsesLayoutAndForwardsRuntimeFields)
              << "inference.engine = sglang\n"
              << "model.name = glm-5.2\n"
              << "model.block_size = 64\n"
-             << "client.namespace_value_sizes = first:512, second:256\n"
              << "waitTimeoutMs = 1000\n";
     }
     KvClientConfig cfg;
-    std::vector<std::string> order;
     std::vector<std::pair<std::string, std::string>> fields;
     const auto status = ReadKvClientConfigFile(
-        path, cfg, [&](const auto& key, const auto& value) { fields.emplace_back(key, value); },
-        &order);
+        path, cfg, [&](const auto& key, const auto& value) { fields.emplace_back(key, value); });
     std::remove(path.c_str());
     ASSERT_TRUE(status.ok()) << status.message;
     EXPECT_EQ(cfg.keyResolution.engine, InferenceEngine::SGLANG);
     EXPECT_EQ(cfg.modelConfig.blockSize, 64U);
-    EXPECT_EQ(order, (std::vector<std::string>{"first", "second"}));
     ASSERT_EQ(fields.size(), 2U);
     EXPECT_EQ(fields[0], std::make_pair(std::string("client.client_id"), std::string("42")));
     EXPECT_EQ(fields[1], std::make_pair(std::string("waitTimeoutMs"), std::string("1000")));
@@ -245,8 +241,7 @@ TEST(ModelConfigTest, RejectsInvalidValuesAndUnknownKeys)
           "model.pp_layer_counts=40,,38", "model.pp_layer_counts=40,0", "model.mtp_layers=1x",
           "model.use_layerwise=yes", "model.vllm.unknown=true",
           "model.vllm.main_kv_stride_split=true", "model.vllm.indexer_stride_split=true",
-          "model.vllm.bulk_coalesced_main_kv=true", "model.unknown=1",
-          "client.namespace_value_sizes=a:512,a:1024", "client.namespace_value_sizes=a:0"}) {
+          "model.vllm.bulk_coalesced_main_kv=true", "model.unknown=1"}) {
         std::ofstream(path) << "inference.engine=vllm_ascend\nmodel.name=glm-5.2\n" << field;
         KvClientConfig cfg;
         EXPECT_EQ(ReadKvClientConfigFile(path, cfg).code, StatusCode::INVALID_ARGUMENT) << field;
