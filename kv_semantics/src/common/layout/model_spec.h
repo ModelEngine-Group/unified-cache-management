@@ -24,9 +24,9 @@
 #pragma once
 
 #include <cstdint>
-#include <functional>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <variant>
 #include <vector>
 #include "kv_types.h"
@@ -88,13 +88,17 @@ struct ModelGeometrySpec {
     std::optional<SglangEngineSpec> sglang;
 };
 
-using KvClientConfigFieldHandler =
-    std::function<void(const std::string& key, const std::string& value)>;
+// One parser per configuration. Validate after all fields, including the engine, are known.
+class ModelConfigParser {
+public:
+    Status ParseField(std::string_view key, const std::string& value, KvModelConfig& config);
+    Status Validate(InferenceEngine engine, const KvModelConfig& config) const;
 
-// Reads layout fields and forwards other fields to the runtime's config parser, if supplied.
-// Unrecognized inference.engine values also reach the handler so the runtime can log its fallback.
-Status ReadKvClientConfigFile(const std::string& configPath, KvClientConfig& outConfig,
-                              const KvClientConfigFieldHandler& handleField = {});
+private:
+    bool hasModelConfig_{false};
+    bool hasVllmConfig_{false};
+    bool hasSglangConfig_{false};
+};
 
 // Resolves a built-in model spec and validates requested engine capabilities.
 // Returns StatusCode::UNSUPPORTED when the model, engine, or requested capability is unsupported.

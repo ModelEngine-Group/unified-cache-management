@@ -21,16 +21,21 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  * SOFTWARE.
  * */
-#include <fstream>
-#include <string_view>
 #include "model_spec.h"
 #include "parser_common.h"
 
 namespace kv {
-namespace {
 
-Status ParseModelConfigKey(std::string_view key, const std::string& val, KvModelConfig& modelConfig)
+Status ModelConfigParser::ParseField(std::string_view key, const std::string& val,
+                                     KvModelConfig& modelConfig)
 {
+    hasModelConfig_ = true;
+    if (key.rfind("model.vllm.", 0) == 0) {
+        hasVllmConfig_ = true;
+    } else if (key.rfind("model.sglang.", 0) == 0) {
+        hasSglangConfig_ = true;
+    }
+
     // Common model.* keys.
     if (key == "model.name") {
         modelConfig.name = val;
@@ -148,57 +153,9 @@ Status ParseModelConfigKey(std::string_view key, const std::string& val, KvModel
                          "unrecognized model configuration key: " + std::string(key));
 }
 
-}  // namespace
-
-Status ReadKvClientConfigFile(const std::string& configPath, KvClientConfig& outConfig,
-                              const KvClientConfigFieldHandler& handleField)
+Status ModelConfigParser::Validate(InferenceEngine engine, const KvModelConfig& model) const
 {
-    std::ifstream file(configPath);
-    if (!file.is_open()) {
-        return Status::Error(StatusCode::NOT_FOUND, "failed to open config file: " + configPath);
-    }
-
-    outConfig = KvClientConfig{};
-    bool hasModelConfig = false;
-    bool hasVllmConfig = false;
-    bool hasSglangConfig = false;
-
-    std::string line;
-    while (std::getline(file, line)) {
-        const std::string trimmed = TrimConfigValue(line);
-        if (trimmed.empty() || trimmed[0] == '#') { continue; }
-        const std::size_t eq = trimmed.find('=');
-        if (eq == std::string::npos) { continue; }
-        const std::string key = TrimConfigValue(trimmed.substr(0, eq));
-        const std::string val = TrimConfigValue(trimmed.substr(eq + 1));
-
-        if (key == "inference.engine") {
-            if (val == "vllm_ascend") {
-                outConfig.keyResolution.engine = InferenceEngine::VLLM_ASCEND;
-            } else if (val == "sglang") {
-                outConfig.keyResolution.engine = InferenceEngine::SGLANG;
-            } else {
-                outConfig.keyResolution.engine = InferenceEngine::GENERIC;
-                if (val != "generic" && handleField) { handleField(key, val); }
-            }
-            continue;
-        }
-        if (key.rfind("model.", 0) == 0) {
-            hasModelConfig = true;
-            if (key.rfind("model.vllm.", 0) == 0) {
-                hasVllmConfig = true;
-            } else if (key.rfind("model.sglang.", 0) == 0) {
-                hasSglangConfig = true;
-            }
-            auto status = ParseModelConfigKey(key, val, outConfig.modelConfig);
-            if (!status.ok()) { return status; }
-            continue;
-        }
-        if (handleField) { handleField(key, val); }
-    }
-
-    if (!hasModelConfig) { return Status::OK(); }
-    const auto& model = outConfig.modelConfig;
+    if (!hasModelConfig_) { return Status::OK(); }
     if (model.ppSize > 1 && model.ppLayerCounts.empty()) {
         return Status::Error(StatusCode::INVALID_ARGUMENT,
                              "model.pp_layer_counts is required when model.pp_size > 1");
@@ -207,16 +164,15 @@ Status ReadKvClientConfigFile(const std::string& configPath, KvClientConfig& out
         return Status::Error(StatusCode::INVALID_ARGUMENT,
                              "model.pp_layer_counts length must match model.pp_size");
     }
-    const auto engine = outConfig.keyResolution.engine;
     if (!model.Enabled()) {
         return Status::Error(StatusCode::INVALID_ARGUMENT,
                              "model.name is required when model.* configuration keys are set");
     }
-    if (engine == InferenceEngine::VLLM_ASCEND && hasSglangConfig) {
+    if (engine == InferenceEngine::VLLM_ASCEND && hasSglangConfig_) {
         return Status::Error(StatusCode::INVALID_ARGUMENT,
                              "model.sglang.* keys cannot be set when inference.engine=vllm_ascend");
     }
-    if (engine == InferenceEngine::SGLANG && hasVllmConfig) {
+    if (engine == InferenceEngine::SGLANG && hasVllmConfig_) {
         return Status::Error(StatusCode::INVALID_ARGUMENT,
                              "model.vllm.* keys cannot be set when inference.engine=sglang");
     }
