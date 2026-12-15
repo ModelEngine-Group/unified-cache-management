@@ -103,6 +103,14 @@ class _PreparedPipelineTransfer:
             self.store.Dump(ids, indexes, addresses, prerequisite_handle)
         )
 
+    def dump_layer(
+        self, shard_index: int, addresses: np.ndarray, prerequisite_handle: int
+    ) -> Task:
+        indexes = np.full(self.page_count, shard_index, dtype=np.uint64)
+        return self.task_type(
+            self.store.Dump(self.ids, indexes, addresses, prerequisite_handle)
+        )
+
 
 @dataclass(frozen=True)
 class _PreparedStoreTransfer:
@@ -748,7 +756,7 @@ class UcmDirectStoreAdapter:
                 layout = self._transfer_layout(transfer)
                 addresses = transfer.addresses
                 if addresses is None:
-                    if is_offload or transfer.address_builder is None:
+                    if transfer.address_builder is None:
                         raise ValueError("address/schema mismatch")
                 elif (
                     not isinstance(addresses, np.ndarray)
@@ -786,15 +794,63 @@ class UcmDirectStoreAdapter:
                 raise
         return prepared
 
+    def _prepare_layer_transfers(
+        self, transfers: list[UcmLayerTransfer], *, is_offload: bool
+    ) -> dict[int, list[_PreparedStoreTransfer]]:
+        by_layer: dict[int, list[_PreparedStoreTransfer]] = {}
+        for item in self._prepare_transfers(transfers, is_offload=is_offload):
+            for layer in item.shards_by_layer:
+                by_layer.setdefault(layer, []).append(item)
+        return by_layer
+
     @_record_interface_duration
     def prepare_load(
         self, transfers: list[UcmLayerTransfer]
     ) -> dict[int, list[_PreparedStoreTransfer]]:
-        by_layer: dict[int, list[_PreparedStoreTransfer]] = {}
-        for item in self._prepare_transfers(transfers, is_offload=False):
-            for layer in item.shards_by_layer:
-                by_layer.setdefault(layer, []).append(item)
-        return by_layer
+        return self._prepare_layer_transfers(transfers, is_offload=False)
+
+    def prepare_offload(
+        self, transfers: list[UcmLayerTransfer]
+    ) -> dict[int, list[_PreparedStoreTransfer]]:
+        return self._prepare_layer_transfers(transfers, is_offload=True)
+
+    def submit_prepared_offload_layer(
+        self,
+        prepared: dict[int, list[_PreparedStoreTransfer]],
+        logical_layer: int,
+        prerequisite_handle: int = 0,
+    ) -> tuple[list[_StoreTask], Exception | None]:
+        tasks = []
+        for item in prepared.get(logical_layer, ()):
+            transfer = item.transfer
+            try:
+                for shard in item.shards_by_layer[logical_layer]:
+                    addresses = (
+                        transfer.address_builder(shard)
+                        if transfer.address_builder is not None
+                        else transfer.addresses[shard]
+                    )
+                    if item.prepared_io is not None:
+                        task = item.prepared_io.dump_layer(
+                            shard, addresses, prerequisite_handle
+                        )
+                    else:
+                        options = (
+                            {"prerequisite_handle": prerequisite_handle}
+                            if prerequisite_handle
+                            else {}
+                        )
+                        task = item.store.dump_data(
+                            item.block_ids,
+                            [shard] * len(item.block_ids),
+                            addresses,
+                            **options,
+                        )
+                    tasks.append(_StoreTask(item.store, task, addresses))
+            except Exception as error:  # noqa: BLE001
+                # The waiter owns any handles already submitted for this layer.
+                return tasks, error
+        return tasks, None
 
     def _submit_dump(
         self,
