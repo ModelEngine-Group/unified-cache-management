@@ -78,13 +78,13 @@ def _check_hicache_events(cache):
     cache._all_reduce_attn_groups(counts, minimum)
     load_count, offload_count, save_count = counts.tolist()
     wrapper.drain_loads(load_count)
-    results = wrapper.take_completed_offloads(offload_count)
-    if results:
+    if offload_count:
+        results, receipts = zip(*linker.take_offload_results(offload_count))
         successes = torch.tensor(results, dtype=torch.int, device="cpu")
         cache._all_reduce_attn_groups(successes, minimum)
-        wrapper.commit_completed_offloads(
-            [bool(result) for result in successes.tolist()]
-        )
+        verdicts = [bool(result) for result in successes.tolist()]
+        linker.invalidate_failed_receipts(verdicts, receipts)
+        wrapper.commit_completed_offloads(verdicts)
     if save_count:
         linker.commit_completed_saves(save_count)
 

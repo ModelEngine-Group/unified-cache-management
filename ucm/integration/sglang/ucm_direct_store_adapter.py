@@ -756,7 +756,7 @@ class UcmDirectStoreAdapter:
                 layout = self._transfer_layout(transfer)
                 addresses = transfer.addresses
                 if addresses is None:
-                    if is_offload or transfer.address_builder is None:
+                    if transfer.address_builder is None:
                         raise ValueError("address/schema mismatch")
                 elif (
                     not isinstance(addresses, np.ndarray)
@@ -794,20 +794,25 @@ class UcmDirectStoreAdapter:
                 raise
         return prepared
 
-    @_record_interface_duration
-    def prepare_load(
-        self, transfers: list[UcmLayerTransfer]
+    def _prepare_layer_transfers(
+        self, transfers: list[UcmLayerTransfer], *, is_offload: bool
     ) -> dict[int, list[_PreparedStoreTransfer]]:
         by_layer: dict[int, list[_PreparedStoreTransfer]] = {}
-        for item in self._prepare_transfers(transfers, is_offload=False):
+        for item in self._prepare_transfers(transfers, is_offload=is_offload):
             for layer in item.shards_by_layer:
                 by_layer.setdefault(layer, []).append(item)
         return by_layer
 
+    @_record_interface_duration
+    def prepare_load(
+        self, transfers: list[UcmLayerTransfer]
+    ) -> dict[int, list[_PreparedStoreTransfer]]:
+        return self._prepare_layer_transfers(transfers, is_offload=False)
+
     def prepare_offload(
         self, transfers: list[UcmLayerTransfer]
     ) -> dict[int, list[_PreparedStoreTransfer]]:
-        return self.prepare_load(transfers)
+        return self._prepare_layer_transfers(transfers, is_offload=True)
 
     def submit_prepared_offload_layer(
         self,

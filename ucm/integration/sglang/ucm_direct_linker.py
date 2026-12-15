@@ -134,8 +134,6 @@ class UcmDirectLinker(UnifiedCacheLinker):
     created from the UCM configuration.
     """
 
-    _attn_cp_rank = 0
-
     def __init__(
         self,
         server_args: Any,
@@ -186,7 +184,7 @@ class UcmDirectLinker(UnifiedCacheLinker):
             | _NodeAck
             | None
         ] = Queue()
-        self._offload_results: Queue[bool] = Queue()
+        self._offload_results = Queue()
         self._lookup_progress: OrderedDict[str, _LookupProgress] = OrderedDict()
 
         self._tp_rank = 0
@@ -195,18 +193,19 @@ class UcmDirectLinker(UnifiedCacheLinker):
         self._dp_rank = int(getattr(parallel, "dp_rank", None) or 0)
         self._attn_dp_rank = int(getattr(parallel, "attn_dp_rank", None) or 0)
         self._attn_cp_rank = params.attn_cp_rank
+        self._attn_cp_size = params.attn_cp_size
         tp_group = params.attn_tp_cache_group or params.tp_cache_group
         if torch.distributed.is_available() and torch.distributed.is_initialized():
             self._tp_rank = torch.distributed.get_rank(group=tp_group)
             self._tp_size = torch.distributed.get_world_size(group=tp_group)
         self._lookup_owner = True
         self._dump_ranks = (0,) if self.pool_group.rank_replicated else (self._tp_rank,)
-        self._log_pool_topology(params.attn_cp_size)
+        self._log_pool_topology()
         try:
             self.adapter = adapter or self._create_adapter(params, extra_config)
             self._init_metrics(params, extra_config)
             self.adapter.register_device_pools(self._pool_metadata())
-            self._select_store_ranks(tp_group, params.attn_cp_size)
+            self._select_store_ranks(tp_group, self._attn_cp_size)
             self.layer_done_counter = LayerWiseLoadCounter(self.num_layers)
             if PoolName.MAMBA in self.pools:
                 register = getattr(
@@ -503,7 +502,7 @@ class UcmDirectLinker(UnifiedCacheLinker):
             )
         return tuple(bundles)
 
-    def _log_pool_topology(self, attn_cp_size: int) -> None:
+    def _log_pool_topology(self) -> None:
         logger.info(
             "UCM device-pool topology: linker=%s layers=%d page_size=%d pools=%d "
             "bundles=%d tp=%d/%d cp=%d/%d replicated=%s.",
@@ -515,7 +514,7 @@ class UcmDirectLinker(UnifiedCacheLinker):
             self._tp_rank,
             self._tp_size,
             self._attn_cp_rank,
-            attn_cp_size,
+            self._attn_cp_size,
             self.pool_group.rank_replicated,
         )
         for bundle in self._bundles:
@@ -1393,8 +1392,7 @@ class UcmLayerWiseLinker(UcmDirectLinker):
         self._pinned_pages.update(new_pages)
         self.saver.producer_index += 1
         index = self.saver.producer_index
-        with self._save_lock:
-            self.save_plans[index] = _SavePlan(expanded, new_pages, completion)
+        self.save_plans[index] = _SavePlan(expanded, new_pages, completion)
         return index
 
     def _enqueue_save_layer(self, index: int, layer_id: int) -> None:
@@ -1549,13 +1547,15 @@ class UcmLayerWiseLinker(UcmDirectLinker):
                 if isinstance(pending, _NodeAck):
                     if not pending.receipt.done():
                         break
-                    result = pending.receipt.result()
+                    receipt = pending.receipt
+                    result = receipt.result()
                 else:
                     if pending.result is None:
                         break
+                    receipt = None
                     result = pending.result
                 in_flight.popleft()
-                self._offload_results.put(result)
+                self._offload_results.put((result, receipt))
                 self._offload_queue.task_done()
             if not in_flight and not deferred_layer_puts:
                 next_poll_at = 0.0
@@ -1608,6 +1608,36 @@ class UcmLayerWiseLinker(UcmDirectLinker):
         self._offload_queue.put(_NodeAck(receipt))
         return True
 
+    def pop_completed_offload(self) -> bool:
+        return self._offload_results.get_nowait()[0]
+
+    def take_offload_results(
+        self, count: int
+    ) -> list[tuple[bool, Future[bool] | None]]:
+        return [self._offload_results.get_nowait() for _ in range(count)]
+
+    def invalidate_failed_receipts(
+        self,
+        successes: list[bool],
+        receipts: tuple[Future[bool] | None, ...],
+    ) -> None:
+        if all(successes):
+            return
+
+        failed = {
+            receipt
+            for success, receipt in zip(successes, receipts, strict=True)
+            if not success and receipt is not None
+        }
+        if not failed:
+            return
+
+        self._page_receipts = {
+            page: entry
+            for page, entry in self._page_receipts.items()
+            if entry[1] not in failed
+        }
+
     def filter_free_pages(self, page_ids: list[int]) -> list[int]:
         released = []
         for page_id in page_ids:
@@ -1619,7 +1649,7 @@ class UcmLayerWiseLinker(UcmDirectLinker):
         return released
 
     def has_saved_pages(self) -> bool:
-        return bool(self._page_receipts)
+        return bool(self._page_receipts or self._pinned_pages)
 
     def deferred_source_tokens(self) -> int:
         return len(self._deferred_free) * self.page_size
@@ -1634,11 +1664,10 @@ class UcmLayerWiseLinker(UcmDirectLinker):
 
     def commit_completed_saves(self, count: int) -> None:
         released = set()
-        with self._save_lock:
-            for index in list(self.save_plans)[:count]:
-                plan = self.save_plans.pop(index)
-                self._pinned_pages.difference_update(plan.page_ids)
-                released.update(plan.page_ids & self._deferred_free)
+        for index in list(self.save_plans)[:count]:
+            plan = self.save_plans.pop(index)
+            self._pinned_pages.difference_update(plan.page_ids)
+            released.update(plan.page_ids & self._deferred_free)
         if released:
             self._deferred_free.difference_update(released)
             self.release_source_pages(self.filter_free_pages(sorted(released)))
