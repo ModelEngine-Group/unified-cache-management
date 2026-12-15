@@ -92,11 +92,11 @@ Cache2 优先选择 worker 可用的设备亲和 NUMA 节点。如果设备亲�
 | `cache_numa_binding_enable` | 选填 | bool | 默认 `true` | 启用 Cache2 主机缓冲区的 NUMA 内存放置。设为 `false` 后，普通页和 HugeTLB 页均由操作系统按现有内存策略分配。 |
 | `share_buffer_enable` | 选填 | bool | 兼容旧配置 | Cache2 在每个 Cache 域内统一使用共享控制面和每个 worker 独立的 memfd 数据段。 |
 
-### vLLM Cache2 主机内存容量
+### vLLM 与 SGLang Direct Linker 的 Cache2 主机内存容量
 
-在 YAML 的 `ucm_connector_config` 中可选填 `cache_buffer_capacity_gb_per_rank`，单位为 GiB。
-省略或填 `null` 时，KV 使用下表中的设备默认值，EC 在所有设备上默认每卡 3 GiB。同时启用 KV 和 EC 时，两者的预算相加。显式值须为整数，普通 store 最低为 1，HMA（FA/WA）最低为 2。
-vLLM 静默忽略旧键 `cache_buffer_capacity_gb`。升级时请把旧配置的域总量换算成每 rank 容量，再填写新键。
+在 YAML 的 `ucm_connector_config` 中可选填 `cache_buffer_capacity_gb_per_rank`，单位为 GiB，表示单卡所有 Cache Store 的总预算。
+省略或填 `null` 时，KV 与 SGLang Direct Linker（包含 `Cache` 的内置 `UcmPipelineStore`）使用下表中的设备默认值，vLLM EC 在所有设备上默认每卡 3 GiB。同时启用 KV 和 EC 时，两者的预算相加。显式值须为正整数（vLLM HMA 最低为 2）。
+vLLM 与 SGLang Direct Linker 均静默忽略旧键 `cache_buffer_capacity_gb`。老用户升级时请把旧配置的域总量换算成每 rank 容量，再改填 `cache_buffer_capacity_gb_per_rank`。
 
 | 设备 | 每 rank 默认容量 | 示例单机总量 |
 | --- | ---: | ---: |
@@ -106,10 +106,9 @@ vLLM 静默忽略旧键 `cache_buffer_capacity_gb`。升级时请把旧配置的
 | CUDA | 20 GiB | 8 卡 × 20 GiB = 160 GiB |
 | 其他或未识别设备 | 20 GiB | 按本机实际 worker 数计算 |
 
-每个 store 的本机预算等于它的每 rank 容量乘以该域的本机 worker 数。内置和外部 DP、Dense 和 MoE 都使用这个公式。
-普通 Cache 仍按 DP 副本与主机组成共享域。PP 每个 stage 按自身的本机 worker 数计算。
-FA/WA 在同一批卡上各建一个 store。容量为奇数时 FA 多分 1 GiB。例如每 rank 15 GiB 时，FA 分到 8 GiB，WA 分到 7 GiB。
-原生 Cache2 API 的 `cache_buffer_capacity_gb` 仍表示 store 域总量。
+- **vLLM**：每个 store 的本机预算等于它的每 rank 容量乘以该域的本机 worker 数。内置和外部 DP、Dense 和 MoE 都使用这个公式。普通 Cache 仍按 DP 副本与主机组成共享域；PP 每个 stage 按自身的本机 worker 数计算；FA/WA 在同一批卡上各建一个 store，容量为奇数时 FA 多分 1 GiB（例如每 rank 15 GiB 时，FA 分到 8 GiB，WA 分到 7 GiB）。
+- **SGLang Direct Linker**：共享域本机总预算 `B = 单卡预算 × N`（`rank_replicated=true` 时 `N` 为本域 `local_rank_size`，否则 `N = 1`）。当 worker 创建多个 `store_group` 时，先按单层字节数与 Cache2 槽位校验为每组保留最低容量（总和 `M`），若 `B < M` 在建任何 Store 前直接报错并提示至少需要 `ceil(M / N)` GiB/rank；剩余 `B - M` 按各组 `capacity_pages × page_block_bytes` 权重分配并按最大余数补齐。SGLang HiCache 与纯 `Posix` / 自定义后端不受此配置影响。
+- 原生 Cache2 API 的 `cache_buffer_capacity_gb` 仍表示单个 store 域总量。
 
 ## Posix 容量回收
 

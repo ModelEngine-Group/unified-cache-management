@@ -91,11 +91,11 @@ Cache2 prefers the device affinity node when the worker can use it. When device 
 | `cache_numa_binding_enable` | Optional | bool | Default: `true` | Use Cache2's NUMA placement for host buffers. Set to `false` to use the operating system's existing memory policy for ordinary and HugeTLB pages. |
 | `share_buffer_enable` | Optional | bool | Legacy compatibility | Cache2 always uses a shared control plane and per-worker memfd data segments within each cache domain. |
 
-### vLLM Cache2 host capacity
+### vLLM and SGLang Direct Linker Cache2 host capacity
 
-Set `cache_buffer_capacity_gb_per_rank` in `ucm_connector_config` to specify a GiB budget per worker.
-Omit the key or use `null` for the KV defaults below. EC defaults to 3 GiB per worker on all devices. KV and EC budgets add up when both connectors are enabled. An explicit value must be an integer of at least 1, or at least 2 for HMA (FA/WA).
-vLLM silently ignores the legacy YAML key `cache_buffer_capacity_gb`. When upgrading, convert the old domain budget to a per-rank value and set the new key.
+Set `cache_buffer_capacity_gb_per_rank` in `ucm_connector_config` to specify the total GiB budget per worker across all Cache stores.
+Omit the key or use `null` for the device defaults below (used by vLLM KV and SGLang Direct Linker with stock `UcmPipelineStore` pipelines containing `Cache`). vLLM EC defaults to 3 GiB per worker on all devices, and KV and EC budgets add up when both connectors are enabled. An explicit value must be a positive integer (at least 2 for vLLM HMA FA/WA).
+Both vLLM and SGLang Direct Linker silently ignore the legacy YAML key `cache_buffer_capacity_gb`. When upgrading, convert the old domain budget to a per-rank value and set `cache_buffer_capacity_gb_per_rank`.
 
 | Device | Default per rank | Example host total |
 | --- | ---: | ---: |
@@ -105,10 +105,9 @@ vLLM silently ignores the legacy YAML key `cache_buffer_capacity_gb`. When upgra
 | CUDA | 20 GiB | 8 cards × 20 GiB = 160 GiB |
 | Other or unrecognized | 20 GiB | Depends on the local worker count |
 
-A store's local budget is its per-rank budget multiplied by its local worker count. This applies to built-in and external DP, Dense and MoE.
-Workers in a DP replica share their local Cache domain. With PP, each stage gets the capacity of its own local workers.
-FA and WA share each worker's budget, with FA receiving the extra GiB for odd values. For example, 15 GiB per rank gives FA 8 GiB and WA 7 GiB.
-The native Cache2 API continues to use `cache_buffer_capacity_gb` for the total store capacity.
+- **vLLM**: A store's local budget is its per-rank budget multiplied by its local worker count across built-in and external DP, Dense and MoE. Workers in a DP replica share their local Cache domain; with PP, each stage gets the capacity of its own local workers. FA and WA share each worker's budget, with FA receiving the extra GiB for odd values (for example, 15 GiB per rank gives FA 8 GiB and WA 7 GiB).
+- **SGLang Direct Linker**: The shared domain budget is `B = per_rank × N` (`N` is the local rank count when `rank_replicated=true`, otherwise `1`). Across a worker's `store_group`s, each group first receives its minimum GiB derived from single-layer shard bytes and Cache2's slot requirements (sum `M`). If `B < M`, startup raises `ValueError` before creating any store and reports the minimum required `ceil(M / N)` GiB/rank. The remaining `B - M` GiB is distributed proportionally by `capacity_pages × page_block_bytes` with largest-remainder tie-breaking by group name. SGLang HiCache, pure `Posix`, and custom backends are unaffected.
+- The native Cache2 API continues to use `cache_buffer_capacity_gb` for a single store domain's total capacity.
 
 ## Posix capacity reclamation
 
