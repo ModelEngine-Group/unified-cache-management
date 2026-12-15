@@ -1,3 +1,5 @@
+// Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 #ifndef HAMMING_DIST_TOP_K_TILING_H
 #define HAMMING_DIST_TOP_K_TILING_H
 

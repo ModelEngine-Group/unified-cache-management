@@ -28,6 +28,7 @@ UCM、HLA 和 HMA 的整存整取模式使用请求级异步加载外部 KV。Wo
 | `persist_token_threshold` | 选填 | int | `0` | 当请求长度小于 `persist_token_threshold` 时，UCM 软件不对该请求进行处理。 |
 | `wa_dump_block_wise` | 选填 | bool | `true` | 仅在 FAWA connector 中使用。`true`: 每个 block 的 WA cache 都会被 dump（高频 dump）；`false`: 只 dump 每个 chunk prefill 最后 block 的 WA cache（低频 dump）。 |
 | `load_tokens_threshold` | 选填 | int | `2048` | 设置触发 KV cache 加载的最小 token 阈值，仅在 DeepSeek V4 系列模型生效。当外部命中 tokens 数 > `load_tokens_threshold` 时触发 KV Cache 加载。 |
+| `enable_kv_cache_metadata` | 选填 | bool | 默认 `true` | vLLM 的 FAWA、UCMDirect 和 HLA 在 `Cache\|Posix` 或 `Posix` Store 初始化后导出 KV 布局 JSON。设为 `false` 可关闭导出，已有文件保留，KV 读写不受影响。 |
 | `enable_record_traces` | 选填 | bool | `false` | 用来记录请求信息（时间戳，输入长度，输出长度等信息）。 |
 | `enable_metrics` | 选填 | bool | 默认 `true` | 是否开启 metrics 收集。 |
 | `use_lite` | 选填 | bool | `false` | 是否启用 UCM Lite 功能。不对 KV Cache 数据进行保存和加载，仅对元数据进行保存和查询。仅可用于评估 KV Cache 命中率情况，无加速效果。 |
@@ -60,20 +61,27 @@ UCM、HLA 和 HMA 的整存整取模式使用请求级异步加载外部 KV。Wo
 
 仅适用于包含 Cache 的流水线。Cache2 按 Cache 域规划容量，并在域内本机 worker 间分摊。
 
+Cache2 优先选择 worker 可用的设备亲和 NUMA 节点。如果设备亲和节点未知或不可用，Cache2 按设备编号对 worker 可用的 NUMA 节点做轮询（round-robin）打散分配。
+
+对于外部负载均衡（启动参数包含 `--data-parallel-rank`）和 Qwen3.8-27B 等 Dense 模型，`cache_buffer_capacity_gb` 表示每个 DP 副本的 Cache 容量，单位为 GiB。将该值设为 `160 / 本机 DP 副本数`。
+
 | 配置项 | 是否必填 | 取值类型 | 取值范围 | 配置说明 |
 | --- | --- | --- | --- | --- |
-| `cache_buffer_capacity_gb` | 选填 | int | 默认 `160` | 原生调用方按 Cache 域配置容量，单位 GiB。vLLM 按节点预算分配给本机 DP 域和 FA/WA store，PP stage store 进一步分摊。外部 DP 服务配置每个实例的预算。Cache2 将每个域的容量均分给域内本机 worker。vLLM 对每个 store 分摊的容量低于 1 GiB 时启动报错。 |
+| `cache_buffer_capacity_gb` | 选填 | int | 默认 `160` | 原生调用方按 Cache 域配置容量，单位 GiB。vLLM 内置 MoE DP 按节点预算分配给本机 DP 域。Dense 模型和外部 DP 启动按副本配置容量。vLLM 会在每个副本内按需分摊给 FA/WA store 或本机 PP stage store。Cache2 将每个域的容量均分给域内本机 worker。vLLM 对每个 store 分摊的容量低于 1 GiB 时启动报错。 |
 | `cache_sdma_direct` | 选填 | bool | 依据编译环境变量决定，`PLATFORM=ascend-a3` 时默认 `true`，其他默认 `false` | 启用 SDMA H2D/D2H 传输路径，仅在 A3 设备生效，推荐关闭。 |
 | `cache_io_aggregation` | 选填 | bool | 默认 `false`，仅在 `PLATFORM=ascend` 且模型为 V4 时自动开启 | 启用 IO 聚合 h2d 传输，仅在 A2 设备生效。 |
+| `cache_numa_binding_enable` | 选填 | bool | 默认 `true` | 启用 Cache2 主机缓冲区的 NUMA 内存放置。设为 `false` 后，普通页和 HugeTLB 页均由操作系统按现有内存策略分配。 |
 | `share_buffer_enable` | 选填 | bool | 兼容旧配置 | Cache2 在每个 Cache 域内统一使用共享控制面和每个 worker 独立的 memfd 数据段。 |
 
 ## Posix 容量回收
 
 回收配置不预留磁盘空间。共享存储命名空间必须协调 GC 归属，不能由多个独立实例同时按自身预算回收。
 
+远端文件系统建议专供 UCM KV cache 使用，并按其可用总容量填写 `posix_capacity_gb`。
+
 | 配置项 | 是否必填 | 取值类型 | 取值范围 | 配置说明 |
 | --- | --- | --- | --- | --- |
-| `posix_capacity_gb` | 选填 | int | 默认 `0`，表示不启用 GC；不可超过挂载文件系统可用容量 | 设置磁盘存储的最大容量（GB），当已用容量 >= `posix_capacity_gb * posix_gc_trigger_threshold_ratio` 时触发 GC。多实例部署共享同一文件系统时，只能有一个实例开启 GC，其他实例不要开启。启用流水线并行时，该值会按 `pipeline_parallel_size` 均分，因为每个 stage 独占一个目录；若整除结果为 0，启动时直接报错。 |
+| `posix_capacity_gb` | vLLM `UCMConnector` 的 `Cache\|Posix` 和 `Posix` 必填 | int | `0` 关闭基于容量的 GC。 | UCM 可使用的最大文件系统容量，单位为 GiB。KV cache 估算用量达到 `posix_capacity_gb * posix_gc_trigger_threshold_ratio` 时开始回收，默认阈值为配置容量的 70%。多个 UCM 实例共享文件系统时，只由一个实例开启 GC。启用流水线并行时，该值按 `pipeline_parallel_size` 均分，每个 stage 独占一个目录。正数均分后为 `0` 时，启动会报错。 |
 | `posix_gc_trigger_threshold_ratio` | 条件选填 | float | 默认 `0.7`，范围：0~1。`posix_capacity_gb` 未配置时不填写 | GC 阈值比例，配合 `posix_capacity_gb` 使用。 |
 | `posix_gc_recycle_percent` | 选填 | float | 默认 `0.1`，范围：0~1。`posix_capacity_gb` 未配置时不填写 | 每轮 GC 删除当前容量的比值。 |
 | `posix_gc_max_recycle_count_per_shard` | 选填 | int | 默认 `50000`，>0。不建议修改。`posix_capacity_gb` 未配置时不填写 | 每轮 GC 单目录允许删除的文件数上限。 |

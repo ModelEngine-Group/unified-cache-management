@@ -1,3 +1,5 @@
+// Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 #include "retrieve_task_runner.h"
 #include <chrono>
 #include <functional>

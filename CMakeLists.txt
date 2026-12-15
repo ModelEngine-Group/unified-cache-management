@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 cmake_minimum_required(VERSION 3.18)
 project(unified-cache-management VERSION 1.0.0 LANGUAGES CXX)
 

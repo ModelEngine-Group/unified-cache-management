@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 import torch
 
 if hasattr(torch, "cuda") and torch.cuda.is_available():

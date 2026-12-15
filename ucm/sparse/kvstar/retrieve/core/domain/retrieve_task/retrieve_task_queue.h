@@ -1,3 +1,5 @@
+// Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 #ifndef UCM_SPARSE_KVSTAR_RETRIEVE_RETRIEVE_TASK_QUEUE_H
 #define UCM_SPARSE_KVSTAR_RETRIEVE_RETRIEVE_TASK_QUEUE_H
 
@@ -6,10 +8,9 @@
 #include <list>
 #include <mutex>
 #include <thread>
-#include "status/status.h"
-
 #include "retrieve_task.h"
 #include "retrieve_task_set.h"
+#include "status/status.h"
 #include "task_result.h"
 
 namespace KVStar {

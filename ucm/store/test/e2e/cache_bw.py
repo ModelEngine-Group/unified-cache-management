@@ -290,7 +290,6 @@ def store_config(args, workload, run_id, rank, *, seed=False):
         cache_buffer_capacity_gb=args.cache_capacity_gb,
         cache_load_exclusive_buffer_number=reserved_slots(args),
         cache_fallback_numa_rank=rank,
-        cache_fallback_numa_rank_count=args.workers,
     )
     if args.cache_numa_nodes is not None:
         config["cache_detected_numa_node"] = args.cache_numa_nodes[rank]
@@ -800,7 +799,7 @@ def describe(args, workload):
         "cache_local_rank_size": config["local_rank_size"],
         "cache_copy": args.cache_copy,
         "cache_streams": args.cache_streams,
-        "numa_nodes": args.cache_numa_nodes or "rank-slice; no CPU affinity",
+        "numa_nodes": args.cache_numa_nodes or "round-robin; no CPU affinity",
         "warmup_requests": args.warmup,
         "measured_requests": args.epochs,
         "epoch_interval_ms": args.epoch_interval_ms,

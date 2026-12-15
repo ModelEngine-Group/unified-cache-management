@@ -1,3 +1,5 @@
+// Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 /*!
  * \file hamming_dist_top_k_def.cpp
  * \brief

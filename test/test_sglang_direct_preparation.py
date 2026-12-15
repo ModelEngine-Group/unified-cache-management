@@ -39,7 +39,9 @@ class LayoutPreparationTest(unittest.TestCase):
             get_world_size=lambda **kwargs: 16,
             all_gather_object=Mock(),
         )
-        parallel = types.SimpleNamespace(tp_size=16, pp_size=1, nnodes=2, tp_rank=8)
+        parallel = types.SimpleNamespace(
+            tp_size=16, pp_size=1, nnodes=2, tp_rank=8, pp_rank=0
+        )
         pools = types.SimpleNamespace(entry_map={}, num_layers=1, rank_replicated=True)
         params = types.SimpleNamespace(
             page_size=4,

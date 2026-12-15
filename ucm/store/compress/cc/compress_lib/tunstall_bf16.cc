@@ -1,4 +1,6 @@
-﻿#include "tunstall_bf16.h"  // TunstallCompressDynamic
+﻿// Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+#include "tunstall_bf16.h"  // TunstallCompressDynamic
 #include <cstddef>
 #include <cstdint>
 #include <cstring>

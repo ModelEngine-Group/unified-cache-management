@@ -176,6 +176,7 @@
     docker pull "$IMAGE"
 
     docker run --rm -it \
+        --ulimit nofile=1048576:1048576 \
         --name "$CONTAINER_NAME" \
         --gpus '"device=0,1,2,3,4,5,6,7"' \
         --ipc=host \

@@ -1,10 +1,12 @@
+// Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 #ifndef KVSTAR_RETRIEVE_CLIB_KVSTAR_RETRIEVE_H
 #define KVSTAR_RETRIEVE_CLIB_KVSTAR_RETRIEVE_H
 
 #include <list>
+#include <numeric>  // for std::iota
 #include <string>
 #include <vector>
-#include <numeric> // for std::iota
 #include "retrieve_task/retrieve_task.h"
 #include "retrieve_task/retrieve_task_manager.h"
 #include "template/singleton.h"

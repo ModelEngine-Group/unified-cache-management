@@ -6,8 +6,10 @@ import importlib.metadata
 import logging
 import os
 import sys
+import threading
 import types
 import unittest
+from concurrent.futures import Future
 from unittest.mock import Mock, patch
 
 from common.sglang_utils import load_source
@@ -30,6 +32,31 @@ class PatchSelectionTest(unittest.TestCase):
         self.env = patch.dict(os.environ, {"ENABLE_UCM_PATCH": "1"}, clear=True)
         self.env.start()
         self.addCleanup(self.env.stop)
+
+    def test_compatibility_counter_waits_for_layer_completion(self):
+        counter_cls = load_source(
+            "ucm/integration/sglang/patch/v0520/layerwise_load_counter.py",
+            Future=Future,
+        ).LayerWiseLoadCounter
+        counter = counter_cls(2)
+        index = counter.update_producer()
+        counter.set_consumer(index)
+        finished = threading.Event()
+
+        def consume():
+            counter.wait_until(0)
+            finished.set()
+
+        thread = threading.Thread(target=consume)
+        thread.start()
+        try:
+            self.assertFalse(finished.wait(0.02))
+            counter.complete(index, 0)
+            self.assertTrue(finished.wait(2))
+        finally:
+            counter.complete(index, 0)
+            thread.join(2)
+        self.assertFalse(thread.is_alive())
 
     def test_release_suffixes_select_the_base_patch(self):
         for version, expected in (

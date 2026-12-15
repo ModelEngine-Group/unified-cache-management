@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 file(GLOB_RECURSE UCMMETRICS_CC_SOURCE_FILES "./cc/*.cc")
 add_library(metrics SHARED ${UCMMETRICS_CC_SOURCE_FILES})
 target_include_directories(metrics PUBLIC

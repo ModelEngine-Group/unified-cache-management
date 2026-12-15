@@ -1,3 +1,5 @@
+// Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 #include "kernel_utils.h"
 
 constexpr int32_t ALGIN = 32;

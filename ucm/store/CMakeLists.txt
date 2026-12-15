@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 add_subdirectory(detail)
 add_library(storeintf INTERFACE)
 target_include_directories(storeintf INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})

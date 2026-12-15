@@ -137,11 +137,6 @@ public:
         if (cfg.localRankSize == 0 || cfg.localRankSize > kMaxRanks) {
             return Status::InvalidParam("invalid cache2 local rank size({})", cfg.localRankSize);
         }
-        if (cfg.loadExclusiveBufferNumber % cfg.localRankSize != 0) {
-            return Status::InvalidParam(
-                "cache2 load exclusive buffer number({}) must be divisible by ranks({})",
-                cfg.loadExclusiveBufferNumber, cfg.localRankSize);
-        }
         auto s = ctrl_.Setup(cfg);
         if (s.Failure()) { return s; }
         auto& layout = ctrl_.Layout();
@@ -150,7 +145,9 @@ public:
         slotSize_ = layout.SlotSize();
         shardsPerBlock_ = cfg.blockSize / slotSize_;
         bucketCount_ = layout.BucketCount();
-        reservedSlots_ = cfg.loadExclusiveBufferNumber / rankCount_;
+        // Reserve the same number per rank while meeting the configured total.
+        reservedSlots_ = cfg.loadExclusiveBufferNumber / rankCount_ +
+                         (cfg.loadExclusiveBufferNumber % rankCount_ != 0);
 
         if (cfg.deviceId < 0) { return Status::OK(); }
         if (reservedSlots_ >= slotsPerRank_) {
@@ -169,22 +166,18 @@ public:
         dataOptions.slotSize = slotSize_;
         dataOptions.slotsPerRank = slotsPerRank_;
         dataOptions.setupTimeoutMs = cfg.dataSetupTimeoutMs;
-        dataOptions.deviceNumaNode = cfg.detectedNumaNode;
+        dataOptions.numaBindingEnabled = cfg.numaBindingEnabled;
         /* Derived from the transfer mode: only a path that puts the host
          * segment into a device descriptor needs its device-visible alias. */
         dataOptions.requireHostDeviceAddress = cfg.sdmaDirect;
-        if (cfg.fallbackNumaRank.has_value()) {
-            dataOptions.fallbackNumaRank = static_cast<size_t>(*cfg.fallbackNumaRank);
-        }
-        if (!cfg.detectedNumaNode.has_value() && !cfg.fallbackNumaRank.has_value()) {
-            // Older standalone callers know only their local Cache domain.
-            // vLLM supplies machine-wide hints above, including local DP workers.
-            dataOptions.fallbackNumaRank = myRank_;
-            UC_WARN("cache2 NUMA hints absent; using cache-domain rank={} ranks={}", myRank_,
-                    rankCount_);
-        }
-        if (cfg.fallbackNumaRankCount.has_value()) {
-            dataOptions.fallbackNumaRankCount = static_cast<size_t>(*cfg.fallbackNumaRankCount);
+        if (cfg.numaBindingEnabled) {
+            dataOptions.deviceNumaNode = cfg.detectedNumaNode;
+            dataOptions.fallbackNumaRank =
+                static_cast<size_t>(cfg.fallbackNumaRank.value_or(cfg.deviceId));
+            if (!cfg.detectedNumaNode.has_value() && !cfg.fallbackNumaRank.has_value()) {
+                UC_WARN("cache2 NUMA hints absent; using device_id={} for round-robin placement",
+                        cfg.deviceId);
+            }
         }
         return data_.Setup(layout, dataOptions);
     }

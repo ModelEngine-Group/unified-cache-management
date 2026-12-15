@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 set(ASCEND_ROOT "/usr/local/Ascend/ascend-toolkit/latest" CACHE PATH "Path to Ascend root directory")
 add_library(Ascend::ascendcl UNKNOWN IMPORTED)
 set_target_properties(Ascend::ascendcl PROPERTIES

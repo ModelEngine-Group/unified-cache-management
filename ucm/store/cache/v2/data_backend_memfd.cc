@@ -352,11 +352,11 @@ Status MemfdDataBackend::PrepareLocalMemory(MemFd& mem, PageBacking backing, boo
     /* Try placement before first touch on platforms that use NUMA binding.
      * Restricted containers may reject mbind; keep the inherited memory policy
      * in that case. Touching still precedes registration, which pins the pages. */
-    if (localPlacement_.node < 0) {
-        UC_WARN("memfd segment has no NUMA plan, leaving placement to the kernel: device={}",
-                deviceId_);
-    } else {
-        auto bindStatus = Numa::BindBeforeTouch(mem.Addr(), bytes, localPlacement_);
+    if (localPlacement_.node >= 0) {
+        // Ordinary pages may use other allowed nodes when the preferred node is full.
+        const auto policy =
+            backing == PageBacking::Base ? Numa::MemoryPolicy::Preferred : Numa::MemoryPolicy::Bind;
+        auto bindStatus = Numa::ApplyPolicyBeforeTouch(mem.Addr(), bytes, localPlacement_, policy);
         if (bindStatus.Failure()) {
             if (backing != PageBacking::Base) { return bindStatus; }
             UC_WARN(
@@ -366,6 +366,7 @@ Status MemfdDataBackend::PrepareLocalMemory(MemFd& mem, PageBacking backing, boo
         }
     }
     if (backing != PageBacking::Base) {
+        if (localPlacement_.node < 0) { return mem.Preallocate(); }
         // fallocate instantiates HugeTLB backing under the calling thread's
         // policy. mbind alone only controls faults through the real VMA.
         Numa::ScopedThreadPolicy policy;

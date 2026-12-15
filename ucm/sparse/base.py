@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 """
 UcmSparseBase Class provides interfaces for general sparse attention algorithm implementation in vLLM.
 

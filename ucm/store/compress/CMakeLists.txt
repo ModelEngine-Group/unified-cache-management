@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 file(GLOB_RECURSE UCM_COMPRESSOR_STORE_CC_SOURCE_FILES "./cc/*.cc")
 
 add_library(compressor SHARED ${UCM_COMPRESSOR_STORE_CC_SOURCE_FILES})

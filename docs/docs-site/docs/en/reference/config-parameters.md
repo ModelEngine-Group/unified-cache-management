@@ -28,6 +28,7 @@ Whole-block UCM, HLA, and HMA connectors load external KV asynchronously at the 
 | `persist_token_threshold` | Optional | int | `0` | When request length < `persist_token_threshold`, UCM does not process the request. |
 | `wa_dump_block_wise` | Optional | bool | `true` | Only used in FAWA connector. `true`: every block's WA cache is dumped (high frequency); `false`: only dump last block's WA cache of each chunk prefill (low frequency). |
 | `load_tokens_threshold` | Optional | int | `2048` | Minimum token threshold for triggering KV cache loading. Only effective for DeepSeek V4 series. When external hit tokens > `load_tokens_threshold`, triggers KV Cache loading. |
+| `enable_kv_cache_metadata` | Optional | bool | Default: `true` | vLLM FAWA, UCMDirect and HLA export KV layout JSON after initializing a `Cache\|Posix` or `Posix` Store. Set to `false` to skip export. Existing files and KV reads and writes are unaffected. |
 | `enable_record_traces` | Optional | bool | `false` | Record request information (timestamps, input length, output length, etc.). |
 | `enable_metrics` | Optional | bool | Default: `true` | Whether to enable metrics collection. |
 | `use_lite` | Optional | bool | `false` | Enable UCM Lite. Does not save/load KV Cache data, only saves and queries metadata. Used to evaluate KV Cache hit rate — no acceleration effect. |
@@ -60,20 +61,27 @@ These options configure Posix in a Pipeline. Provide `storage_backends` when Pos
 
 These fields apply to pipelines containing Cache. Cache2 capacity is planned per cache domain and partitioned across its local workers.
 
+Cache2 prefers the device affinity node when the worker can use it. When device affinity is missing or unavailable, Cache2 spreads workers round-robin across the worker's allowed NUMA nodes by device ID.
+
+For external load balancing (launched with `--data-parallel-rank`) and Dense models (e.g. Qwen3.8-27B), `cache_buffer_capacity_gb` is the Cache capacity in GiB per DP replica. Set it to `160 / the number of DP replicas on this node`.
+
 | Parameter | Required | Type | Value Range | Description |
 | --- | --- | --- | --- | --- |
-| `cache_buffer_capacity_gb` | Optional | int | Default: `160` | Cache2 capacity in GiB per cache domain for native callers. vLLM treats it as a node budget, divides it across local DP domains and FA/WA stores, and further partitions PP stage stores. External-DP services supply their per-instance budget. Cache2 divides each domain across its local workers. vLLM rejects per-store capacity splits below 1 GiB. |
+| `cache_buffer_capacity_gb` | Optional | int | Default: `160` | Cache2 capacity in GiB per cache domain for native callers. For vLLM-managed MoE DP, this is the node budget shared across local DP domains. Dense models and external DP launches use a per-replica budget. vLLM splits each replica's budget among FA/WA or local PP stage stores as applicable. Cache2 divides each domain across its local workers. vLLM rejects per-store capacity splits below 1 GiB. |
 | `cache_sdma_direct` | Optional | bool | Depends on build env: `true` when `PLATFORM=ascend-a3`, `false` otherwise | Enable SDMA H2D/D2H transfer. Only effective on A3 devices. Recommended to disable. |
 | `cache_io_aggregation` | Optional | bool | Default: `false`, auto-enabled when `PLATFORM=ascend` and model is V4 | Enable IO aggregation H2D transfer. Only effective on A2 devices. |
+| `cache_numa_binding_enable` | Optional | bool | Default: `true` | Use Cache2's NUMA placement for host buffers. Set to `false` to use the operating system's existing memory policy for ordinary and HugeTLB pages. |
 | `share_buffer_enable` | Optional | bool | Legacy compatibility | Cache2 always uses a shared control plane and per-worker memfd data segments within each cache domain. |
 
 ## Posix capacity reclamation
+
+With vLLM `UCMConnector`, set `posix_capacity_gb` explicitly for `Cache|Posix` and `Posix`. For remote storage, we recommend dedicating the filesystem to UCM KV cache and using its full usable capacity.
 
 Capacity settings do not reserve filesystem space. Coordinate GC ownership for shared namespaces instead of letting independent instances reclaim against separate budgets.
 
 | Parameter | Required | Type | Value Range | Description |
 | --- | --- | --- | --- | --- |
-| `posix_capacity_gb` | Optional | int | Default: `0` (no GC); must not exceed mounted filesystem available capacity | Max disk storage capacity (GB). Triggers GC when used >= `posix_capacity_gb * posix_gc_trigger_threshold_ratio`. In multi-instance deployments sharing the same filesystem, only one instance should enable GC; others should not. With pipeline parallelism, the value is divided by `pipeline_parallel_size` because each stage owns a separate directory, and a split that would round down to 0 is rejected at startup. |
+| `posix_capacity_gb` | Required for the vLLM pipelines above | int | `0` disables capacity-based GC. | Maximum filesystem capacity available to UCM in GiB. GC starts when estimated KV cache usage reaches `posix_capacity_gb * posix_gc_trigger_threshold_ratio` (70% of the configured capacity by default). In multi-instance deployments sharing the same filesystem, only one instance should enable GC. With pipeline parallelism, the value is divided by `pipeline_parallel_size` because each stage owns a separate directory, and a positive value that would round down to 0 is rejected at startup. |
 | `posix_gc_trigger_threshold_ratio` | Conditional | float | Default: `0.7`, 0~1. Not set when `posix_capacity_gb` is not configured | GC trigger threshold ratio. Used with `posix_capacity_gb`. |
 | `posix_gc_recycle_percent` | Optional | float | Default: `0.1`, 0~1. Not set when `posix_capacity_gb` is not configured | Ratio of current capacity deleted per GC round. |
 | `posix_gc_max_recycle_count_per_shard` | Optional | int | Default: `50000`, >0. Not recommended to modify. Not set when `posix_capacity_gb` is not configured | Max file deletion count per directory per GC round. |

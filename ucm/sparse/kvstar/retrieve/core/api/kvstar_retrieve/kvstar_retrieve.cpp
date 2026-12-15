@@ -1,3 +1,5 @@
+// Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 #include "kvstar_retrieve.h"
 #include "logger/logger.h"
 #include "retrieve_task/retrieve_task_manager.h"

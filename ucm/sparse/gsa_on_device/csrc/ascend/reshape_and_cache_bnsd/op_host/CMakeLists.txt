@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 add_ops_compile_options(
         OP_NAME ReshapeAndCacheBnsd
         OPTIONS --cce-auto-sync=off

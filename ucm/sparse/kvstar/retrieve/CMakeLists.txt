@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 # auto detect cuda ------------------------
 if(${RUNTIME_ENVIRONMENT} STREQUAL "cuda")
     if(NOT DEFINED CMAKE_CUDA_COMPILER)

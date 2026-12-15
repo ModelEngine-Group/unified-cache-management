@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 import copy
 import glob
 import math
@@ -44,6 +46,7 @@ from vllm.v1.request import RequestStatus
 
 import ucm.integration.vllm.request_hasher as request_hasher_module
 from ucm.integration.vllm.cache_config import (
+    cache_dp_index,
     cache_rank_count,
     configure_cache_capacity,
     configure_cache_numa,
@@ -53,6 +56,7 @@ from ucm.integration.vllm.device import (
     get_current_device_id,
     get_ucm_worker_torch_device,
 )
+from ucm.integration.vllm.kv_cache_metadata import export_kv_cache_metadata
 from ucm.integration.vllm.metrics import (
     UCM_HAS_PROM_METRICS,
     UCMConnectorStats,
@@ -159,8 +163,19 @@ def build_kv_hash_meta(vllm_config: "VllmConfig", rank_id: int) -> str:
         spec_method = getattr(speculative_config, "method", "") or ""
         spec_tokens = getattr(speculative_config, "num_speculative_tokens", 0)
         spec_info = f":{spec_method}:{spec_tokens}"
+        draft_kv_dtype = getattr(speculative_config, "kv_cache_dtype", None)
+        if draft_kv_dtype is not None:
+            spec_info += f":draft_kv_dtype={draft_kv_dtype}"
     sparse_sfa_c8, sparse_li_c8 = _get_sparse_c8_flags(vllm_config)
     sparse_c8_info = f":sfa_c8={int(sparse_sfa_c8)}:li_c8={int(sparse_li_c8)}"
+    cache_config = getattr(vllm_config, "cache_config", None)
+    kv_dtype = getattr(cache_config, "cache_dtype", None)
+    if kv_dtype in (None, "auto"):
+        kv_dtype = vllm_config.model_config.dtype
+    kv_dtype = str(kv_dtype).removeprefix("torch.")
+    skip_layers = getattr(cache_config, "kv_cache_dtype_skip_layers", None)
+    if skip_layers:
+        kv_dtype += f":kv_cache_dtype_skip_layers={sorted(set(skip_layers))}"
     model_name = vllm_config.model_config.model.rstrip("/").split("/")[-1]
     dcp_size = getattr(vllm_config.parallel_config, "decode_context_parallel_size", 1)
     dcp_info = f":dcp={dcp_size}"
@@ -184,7 +199,7 @@ def build_kv_hash_meta(vllm_config: "VllmConfig", rank_id: int) -> str:
         f"{model_name}:"
         f"{vllm_config.parallel_config.tensor_parallel_size}:"
         f"{vllm_config.model_config.dtype}:{rank_id}"
-        f"{spec_info}{sparse_c8_info}{dcp_info}{layout_info}{transfer_info}"
+        f"{kv_dtype}{spec_info}{sparse_c8_info}{dcp_info}{layout_info}{transfer_info}"
     )
 
 
@@ -1347,13 +1362,9 @@ class MiniMaxM3KVCacheLayout(KVCacheLayout):
     but the same logical copy size as a real sparse-layer Indexer. Direct mode
     flattens only real segments and therefore drops those ghost entries.
 
-    All released M3 implementations allocate each exposed tensor as tightly
-    packed pages. CUDA creates a contiguous raw buffer and changes only the
-    page-internal dimension order; Ascend may align the allocation's base
-    address, but then slices it to the exact byte count before applying a
-    contiguous view. Consequently one page's byte size is also the distance
-    to the next page. This layout intentionally does not implement the padded
-    page mechanisms used by unrelated hybrid-cache models.
+    Pages are dense internally, but their physical stride can exceed their
+    copy length, for example when Ascend interleaves Dense Attention K/V
+    pages or exposes a padded draft KV view.
     """
 
     @classmethod
@@ -1385,14 +1396,27 @@ class MiniMaxM3KVCacheLayout(KVCacheLayout):
         # HND/NHD order does not change this product, so no backend-specific
         # shape decoding is needed to obtain the bytes UCM should copy.
         copy_size = math.prod(int(value) for value in tensor.shape[1:]) * element_size
+        block_stride = int(tensor.stride(0)) * element_size
+        inner_dims = sorted(
+            (int(tensor.stride(dim)), int(size))
+            for dim, size in enumerate(tensor.shape[1:], start=1)
+            if size > 1
+        )
+        packed_stride = 1
+        for stride, size in inner_dims:
+            if stride != packed_stride:
+                raise ValueError(f"MiniMax M3 KV page is not dense: {layer_name}.")
+            packed_stride *= size
+        if copy_size <= 0 or block_stride < copy_size:
+            raise ValueError(f"MiniMax M3 KV block stride is invalid: {layer_name}.")
         # Use the physical block count here rather than kv_cache_config.num_blocks.
         # vLLM may expose an allocation with spare pages; UCM must keep the whole
         # addressable span valid even if the current cache configuration uses less.
         return KVCacheSegment(
             ptr=int(tensor.data_ptr()),
             copy_size=copy_size,
-            block_stride=copy_size,
-            buffer_size=num_blocks * copy_size,
+            block_stride=block_stride,
+            buffer_size=(num_blocks - 1) * block_stride + copy_size,
         )
 
     @staticmethod
@@ -1503,43 +1527,54 @@ class MiniMaxM3KVCacheLayout(KVCacheLayout):
             indexer = collected[layer_id]["indexer"]
             layers.append((attention, indexer[0] if indexer else None))
 
-        attention_sizes = [segment.copy_size for segment in layers[0][0]]
-        # UCM uses the first row's slot sizes as the layerwise schema. Requiring
-        # identical Attention slot counts and sizes prevents later layers from
-        # being interpreted using metadata belonging to a different shape.
-        for layer_id, (attention, _) in zip(layer_ids, layers):
-            sizes = [segment.copy_size for segment in attention]
-            if sizes != attention_sizes:
-                raise ValueError(
-                    "MiniMax M3 layers use incompatible Attention layouts: "
-                    f"expected={attention_sizes}, layer={layer_id}, actual={sizes}."
-                )
+        # Every shard uses the same column widths. Split a wider page at
+        # smaller page boundaries and leave absent segments as null columns.
+        attention_columns = []
+        for slot in range(len(layers[0][0])):
+            ends = sorted({attention[slot].copy_size for attention, _ in layers})
+            attention_columns.append(list(zip([0, *ends[:-1]], ends)))
 
         indexers = [indexer for _, indexer in layers if indexer is not None]
-        if not indexers:
-            # Direct mode can still describe a partial cache mapping containing
-            # only Attention entries. Layerwise M3 mode cannot manufacture its
-            # Indexer slot size without observing at least one sparse layer.
-            if self.use_layerwise:
+        indexer_size = None
+        if self.use_layerwise:
+            if not indexers:
                 raise ValueError(
                     "MiniMax M3 KV cache layout did not find an Indexer cache."
                 )
-            indexer_size = None
-        else:
             indexer_sizes = {indexer.copy_size for indexer in indexers}
             if len(indexer_sizes) != 1:
                 raise ValueError(
-                    f"MiniMax M3 Indexer block sizes differ: {sorted(indexer_sizes)}."
+                    f"MiniMax M3 Indexer block sizes differ: {sorted(indexer_sizes)}. "
+                    "Set use_layerwise: false to use Direct mode."
                 )
             indexer_size = indexers[0].copy_size
 
         rows = []
         for attention, indexer in layers:
             row = list(attention)
+            if self.use_layerwise:
+                row = []
+                for segment, columns in zip(attention, attention_columns):
+                    for start, end in columns:
+                        size = end - start
+                        row.append(
+                            KVCacheSegment(
+                                ptr=segment.ptr + start,
+                                copy_size=size,
+                                block_stride=segment.block_stride,
+                                buffer_size=segment.buffer_size
+                                - segment.copy_size
+                                + size,
+                            )
+                            if end <= segment.copy_size
+                            else self._ghost(size)
+                        )
             if indexer_size is not None:
                 # Sparse layers contribute their real Indexer; dense layers get
                 # a same-sized ghost so every row has the same slot positions.
                 row.append(indexer or self._ghost(indexer_size))
+            elif indexer is not None:
+                row.append(indexer)
             rows.append(row)
         if self.use_layerwise:
             # Preserve the two-dimensional [layer, slot] form consumed by
@@ -1580,7 +1615,7 @@ class MiniMaxM3KVCacheLayout(KVCacheLayout):
             "MiniMax M3 KV cache layout: device=%s, slot_sizes=%s, "
             "indexer_layers=%s/%s",
             getattr(current_platform, "device_type", None),
-            attention_sizes + ([indexer_size] if indexer_size is not None else []),
+            self.tensor_size_list,
             len(indexers),
             len(layers),
         )
@@ -1622,6 +1657,8 @@ class UCMWorkerMetadata(KVConnectorWorkerMetadata):
     dump_succeeded_blocks: set[bytes] = field(default_factory=set)
     # Per-stage dump success while aggregating: a flat set cannot fold per stage.
     dump_succeeded_by_stage: dict[int, set[bytes]] = field(default_factory=dict)
+    # Pipeline layer IDs (e.g. "pipeline/0:PosixStore") locally unhealthy on any worker.
+    unhealthy_layers: set[str] = field(default_factory=set)
 
     def mark_failed(self, req_id: str) -> None:
         """Record a failed load request from this worker."""
@@ -1638,6 +1675,7 @@ class UCMWorkerMetadata(KVConnectorWorkerMetadata):
         self.load_failed_reqs.update(other.load_failed_reqs)
         self.missing_reqs.update(other.missing_reqs)
         self.missing_blocks.update(other.missing_blocks)
+        self.unhealthy_layers.update(other.unhealthy_layers)
         # Every PP stage reports the same keys (data is isolated by directory),
         # so each rule below spans all stages. Stages that dump disjoint keys
         # aggregate in their own subclass (HLAWorkerMetadata).
@@ -1731,6 +1769,18 @@ class UCMDirectConnector(KVConnectorBase_V1):
         self.connector_configs = self.launch_config.get("ucm_connectors", [])
         assert len(self.connector_configs) > 0, "no storage connector name in config."
         store_config = self.connector_configs[0].get("ucm_connector_config", {})
+        if (
+            self.connector_configs[0].get("ucm_connector_name") == "UcmPipelineStore"
+            and store_config.get("store_pipeline") in ("Cache|Posix", "Posix")
+            and store_config.get("posix_capacity_gb") in (None, "")
+        ):
+            raise ValueError(
+                "Set posix_capacity_gb in ucm_connector_config to the maximum "
+                "filesystem capacity available to UCM (GiB). By default, garbage "
+                "collection starts when estimated KV cache usage reaches 70% "
+                "of this value. For remote storage, we recommend dedicating the "
+                "filesystem to UCM KV cache and using its full usable capacity."
+            )
         self._async_load_timeout_s = (
             float(store_config.get("timeout_ms", 30_000)) / 1000
         )
@@ -1774,6 +1824,8 @@ class UCMDirectConnector(KVConnectorBase_V1):
         self._invalid_block_ids: set[int] = set()
         self._async_dump_req_ids: set[str] = set()
         self._pending_dump_tasks: list[PendingDumpTask] = []
+        self._last_reported_unhealthy_layers: set[str] = set()
+        self._bypassed_layers: set[str] = set()
         # Scheduler-side plans waiting to be included in connector metadata.
         self._pending_async_load_dispatches: dict[str, RequestDispatchMeta] = {}
         # Scheduler-side requests whose external load has already been dispatched.
@@ -1846,20 +1898,14 @@ class UCMDirectConnector(KVConnectorBase_V1):
             )
 
     def _set_default_shm_buffer_capacity(self, config: dict[str, Any]) -> None:
-        configure_cache_capacity(config, self._vllm_config.parallel_config)
+        configure_cache_capacity(config, self._vllm_config)
 
     def _get_world_size(self) -> int:
         return cache_rank_count(self._vllm_config.parallel_config)
 
     def _configure_numa_placement(self, config: dict[str, Any]) -> None:
         if self._role == KVConnectorRole.WORKER:
-            configure_cache_numa(
-                config,
-                self.device,
-                self.device_id,
-                self._vllm_config.parallel_config,
-                self.local_rank,
-            )
+            configure_cache_numa(config, self.device, self.device_id)
 
     def _get_mla_dump_slice(self, dump_block_start: int = 0) -> slice:
         """Select this TP rank's MLA records by absolute block position (#1551)."""
@@ -1991,7 +2037,16 @@ class UCMDirectConnector(KVConnectorBase_V1):
                 "layer_count": layer_count,
             }
         logger.info(f"create {name} with config: {config}")
-        return UcmConnectorFactoryV1.create_connector(name, config, module_path)
+        store = UcmConnectorFactoryV1.create_connector(name, config, module_path)
+        if self._role == KVConnectorRole.WORKER and kv_cache_layout is not None:
+            export_kv_cache_metadata(
+                self,
+                "UCMDirect",
+                config,
+                kv_cache_layout,
+                split_kv_first=not isinstance(kv_cache_layout, MiniMaxM3KVCacheLayout),
+            )
+        return store
 
     @property
     def _dp_rank(self) -> int:
@@ -2004,7 +2059,10 @@ class UCMDirectConnector(KVConnectorBase_V1):
         Only the DP0 scheduler does, which is also the only side that needs a
         real block_size.
         """
-        return self._role != KVConnectorRole.WORKER and self._dp_rank == 0
+        return (
+            self._role == KVConnectorRole.SCHEDULER
+            and cache_dp_index(self._vllm_config.parallel_config) == 0
+        )
 
     def _publish_block_size(self, block_size: int, store_suffix: str = "") -> None:
         _worker_publish_block_size(block_size, self._dp_rank, store_suffix)
@@ -2099,12 +2157,29 @@ class UCMDirectConnector(KVConnectorBase_V1):
         layer_start: int,
         layer_count: int,
     ) -> None:
-        pp_size = self._vllm_config.parallel_config.pipeline_parallel_size
+        parallel = self._vllm_config.parallel_config
+        pp_size = parallel.pipeline_parallel_size
         local_ranks = self._get_world_size()
         # DCP reuses the TP/PCP worker grid; it adds no worker axis.
         stage_width = self.tp_size * getattr(
-            self._vllm_config.parallel_config, "prefill_context_parallel_size", 1
+            parallel, "prefill_context_parallel_size", 1
         )
+        stage_ranks = min(stage_width, local_ranks)
+        local_stages = max(1, math.ceil(local_ranks / stage_width))
+        if (
+            getattr(parallel, "distributed_executor_backend", None) == "mp"
+            and getattr(parallel, "nnodes_within_dp", 1) > 1
+        ):
+            # MultiprocExecutor assigns a contiguous rank interval to each host.
+            node_start = parallel.node_rank_within_dp * local_ranks
+            node_end = node_start + local_ranks
+            stage_start = pp_rank * stage_width
+            overlap = min(node_end, stage_start + stage_width) - max(
+                node_start, stage_start
+            )
+            if overlap > 0:
+                stage_ranks = overlap
+            local_stages = (node_end - 1) // stage_width - node_start // stage_width + 1
         if "storage_backends" not in config:
             raise ValueError(
                 "PP stages require a shared Posix backend: set storage_backends "
@@ -2117,10 +2192,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
         # Same signature in the Cache id, so a re-partition cannot reuse the
         # host buffers of the previous layer set.
         config["unique_id"] = f"{self.unique_id}_{stage_name}"
-        config["local_rank_size"] = min(stage_width, local_ranks)
-        # Cache2 is now the only Cache backend. Keep PCP in the stage width
-        # when splitting this node's budget between PP stage stores.
-        local_stages = max(1, math.ceil(local_ranks / stage_width))
+        config["local_rank_size"] = stage_ranks
         capacity = int(config["cache_buffer_capacity_gb"]) // local_stages
         if capacity < 1:
             raise ValueError(
@@ -2557,7 +2629,12 @@ class UCMDirectConnector(KVConnectorBase_V1):
         if req_meta.token_processed < req_meta.num_token_ids:
             start_idx = req_meta.token_processed // self.block_size
             dump_block_start = start_idx
-            end_idx = (req_meta.token_processed + new_tokens) // self.block_size
+            # Lookahead hashes stop one block early when the prompt tail cannot
+            # complete a key; keep the key and block slices on the same end.
+            end_idx = min(
+                (req_meta.token_processed + new_tokens) // self.block_size,
+                len(ucm_block_ids) // self.cp_world_size,
+            )
             dump_ucm_block_ids = ucm_block_ids[
                 start_idx * self.cp_world_size : end_idx * self.cp_world_size
             ]
@@ -3036,13 +3113,33 @@ class UCMDirectConnector(KVConnectorBase_V1):
         self._invalid_block_ids = set()
         return res
 
+    def _get_stores(self) -> list[UcmKVStoreBaseV1]:
+        """Return all store instances owned by this connector."""
+        pp_stores = getattr(self, "_pp_stores", None)
+        if pp_stores:
+            return list(pp_stores)
+        store = getattr(self, "store", None)
+        return [store] if store is not None else []
+
     def build_connector_worker_meta(self) -> UCMWorkerMetadata | None:
         """Return worker events accumulated since the last call."""
+        unhealthy_layers: set[str] = set()
+        for store in self._get_stores():
+            unhealthy_layers.update(store.get_unhealthy_layers())
+        # Keep reporting while unhealthy (level-triggered) and once more on
+        # recovery (non-empty -> empty) so the scheduler always re-enables
+        # bypassed layers even when rank consistency is disabled.
+        has_health_update = bool(unhealthy_layers) or bool(
+            self._last_reported_unhealthy_layers
+        )
         if (
             not self._rank_consistency.enabled
             and not self._connector_worker_meta.load_failed_reqs
+            and not has_health_update
         ):
             return None
+        self._last_reported_unhealthy_layers = set(unhealthy_layers)
+        self._connector_worker_meta.unhealthy_layers = unhealthy_layers
         self._rank_consistency.update_worker_meta(self._connector_worker_meta)
         meta = self._connector_worker_meta
         self._connector_worker_meta = type(meta)(is_mla=meta.is_mla)
@@ -3055,6 +3152,20 @@ class UCMDirectConnector(KVConnectorBase_V1):
             return
         if not isinstance(meta, UCMWorkerMetadata):
             return
+        if meta.unhealthy_layers != self._bypassed_layers:
+            layer_ids = sorted(meta.unhealthy_layers)
+            for store in self._get_stores():
+                store.set_bypassed_layers(layer_ids)
+            if layer_ids:
+                logger.warning(
+                    "Scheduler bypassed lookup for unhealthy worker store layers: %s",
+                    layer_ids,
+                )
+            else:
+                logger.info(
+                    "Scheduler re-enabled lookup for previously bypassed store layers."
+                )
+            self._bypassed_layers = set(meta.unhealthy_layers)
         self._rank_consistency.apply_worker_meta(meta)
         for req_id in meta.load_failed_reqs:
             req_meta = self.requests_meta.get(req_id)
@@ -4049,6 +4160,13 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
 
         return inference_duration_monitor_enabled(extra_config)
 
+    @classmethod
+    def supports_lookahead_block_hashes(
+        cls, kv_transfer_config: "KVTransferConfig"
+    ) -> bool:
+        """UCM keys the trailing block by the drafter's lookahead tokens too."""
+        return True
+
     def __init__(
         self,
         vllm_config: "VllmConfig",
@@ -4060,6 +4178,9 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
             role=role,
             kv_cache_config=kv_cache_config,
         )
+        # vLLM 0.34+ resolves the drafter's hash lookahead from this connector's
+        # capability, so bind it before any inner connector builds its hashers.
+        RequestHasher.configure(getattr(vllm_config, "num_hash_lookahead_tokens", 0))
         enable_ucm_patch = os.getenv("ENABLE_UCM_PATCH")
         vllm_cpu_affinity = os.getenv("VLLM_CPU_AFFINITY")
         if enable_ucm_patch is None or vllm_cpu_affinity is None:

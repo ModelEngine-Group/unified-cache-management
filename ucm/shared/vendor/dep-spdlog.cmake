@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 set(SPDLOG_INSTALL OFF CACHE INTERNAL "" FORCE)
 set(SPDLOG_BUILD_TESTS OFF CACHE INTERNAL "" FORCE)
 set(SPDLOG_BUILD_EXAMPLES OFF CACHE INTERNAL "" FORCE)

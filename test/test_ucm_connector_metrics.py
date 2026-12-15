@@ -821,7 +821,15 @@ def test_yuanrong_store_starts_resource_reporter_only_for_host_store(monkeypatch
 
 
 def test_default_metrics_config_matches_example_yaml():
-    assert DEFAULT_METRICS_CONFIG == _load_example_metrics_config_without_yaml()
+    example = _load_example_metrics_config_without_yaml()
+    assert DEFAULT_METRICS_CONFIG.keys() == example.keys()
+    for key, value in DEFAULT_METRICS_CONFIG.items():
+        if key in ("counter", "gauge", "histogram"):
+            assert sorted(value, key=lambda metric: metric["name"]) == sorted(
+                example[key], key=lambda metric: metric["name"]
+            )
+        else:
+            assert value == example[key]
 
 
 def test_posix_lookup_metrics_record_queries_and_returned_hits():

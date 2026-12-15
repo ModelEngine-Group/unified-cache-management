@@ -9,7 +9,7 @@ import unittest
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Optional
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import yaml
 from common.sglang_utils import load_source
@@ -65,8 +65,15 @@ class HiCacheConfigTest(unittest.TestCase):
         )
 
     def test_yaml_file_preserves_hicache_sizing(self):
-        path = self.write_yaml({"ucm_connectors": [self.connector]})
+        self.connector["ucm_connector_config"]["enable_metrics"] = True
+        launch = {
+            "enable_metrics": False,
+            "metrics_config_path": "/metrics.yaml",
+            "ucm_connectors": [self.connector],
+        }
+        path = self.write_yaml(launch)
         config = self.load({"kv_connector_extra_config": {"UCM_CONFIG_FILE": path}})
+        self.assertEqual(config.launch_config, launch)
         self.assertEqual(config.name, "UcmPipelineStore")
         self.assertEqual(config.module_path, "custom.store")
         self.assertEqual(config.config["storage_backends"], ["/cache-a", "/cache-b"])
@@ -76,6 +83,143 @@ class HiCacheConfigTest(unittest.TestCase):
         self.assertEqual(config.config["device_id"], 3)
         for key in ("tensor_size", "shard_size", "block_size"):
             self.assertEqual(config.config[key], 64)
+
+    def store_with_metrics(self, counters=()):
+        """Load UnifiedCacheStore with its metrics and connector peers faked."""
+
+        class Storage:
+            def register_mem_pool_host(self, pool):
+                self.mem_pool_host = pool
+
+        self.logger = Mock(config={"counter": [{"name": name} for name in counters]})
+        self.create_logger = Mock(return_value=self.logger)
+        self.shutdown = Mock()
+        self.enable_prefetch_wait = Mock()
+        self.record = Mock()
+        return load_source(
+            "ucm/integration/sglang/unifiedcache_store.py",
+            definitions={"UnifiedCacheStore"},
+            HiCacheStorage=Storage,
+            HostKVCache=Storage,
+            UnifiedCacheStoreConfig=Mock(),
+            SglangUcmConnector=Mock(),
+            create_metrics_logger=self.create_logger,
+            shutdown_metrics_logger=self.shutdown,
+            enable_hicache_prefetch_wait_metrics=self.enable_prefetch_wait,
+            record_metrics=self.record,
+            get_model=Mock(return_value=types.SimpleNamespace(model_path="model")),
+            _record_interface_duration=lambda fn: fn,
+        )
+
+    def test_metrics_register_before_store_construction(self):
+        events = []
+        launch = {"enable_metrics": True, "metrics_config_path": "/metrics.yaml"}
+        store_config = types.SimpleNamespace(
+            name="UcmPipelineStore",
+            module_path=None,
+            config={"store_pipeline": "Cache|Posix"},
+            launch_config=launch,
+        )
+        connector = types.SimpleNamespace(store=object())
+
+        def build_store(config, pool, resolved):
+            self.assertIs(resolved, store_config)
+            events.append("store")
+            return connector
+
+        module = self.store_with_metrics(
+            counters=(
+                "hicache_load_requests_total",
+                "hicache_dump_requests_total",
+                "hicache_interface_batch_get_v1_duration_ms",
+            )
+        )
+        module.UnifiedCacheStoreConfig.load_from_config.return_value = store_config
+        module.SglangUcmConnector.from_hicache.side_effect = build_store
+        self.create_logger.side_effect = lambda **kwargs: (
+            events.append("logger") or self.logger
+        )
+        storage_config = types.SimpleNamespace(
+            enable_storage_metrics=True, tp_rank=1, pp_rank=0, dp_rank=2
+        )
+        for module_path, pipeline in ((None, "Cache|Posix"), ("custom.store", None)):
+            with self.subTest(module_path=module_path):
+                store_config.module_path = module_path
+                events.clear()
+                self.enable_prefetch_wait.reset_mock()
+                self.record.reset_mock()
+                backend = module.UnifiedCacheStore(storage_config)
+                backend.register_mem_pool_host(
+                    types.SimpleNamespace(layout="page_first")
+                )
+                # The Store may register UCM metrics itself, so the logger comes first.
+                self.assertEqual(events, ["logger", "store"])
+                self.assertEqual(
+                    self.create_logger.call_args.kwargs,
+                    {
+                        "enabled": True,
+                        "integration": "hicache",
+                        "store_pipeline": pipeline,
+                        "model_name": "model",
+                        "rank_labels": {"tp_rank": 1, "pp_rank": 0, "dp_rank": 2},
+                        "launch_config": launch,
+                    },
+                )
+                self.enable_prefetch_wait.assert_called_once_with(self.logger)
+                self.record.assert_called_once_with(
+                    {"hicache_load_requests_total": 0, "hicache_dump_requests_total": 0}
+                )
+                self.assertTrue(connector.metrics_enabled)
+                self.assertIs(backend.store, connector.store)
+                self.assertIs(backend._metrics_logger, self.logger)
+        # Disabled metrics leave the Store free of metrics hooks.
+        for storage_metrics, logger in ((True, None), (False, self.logger)):
+            with self.subTest(enable_storage_metrics=storage_metrics, logger=logger):
+                self.create_logger.side_effect = None
+                self.create_logger.return_value = logger
+                self.enable_prefetch_wait.reset_mock()
+                self.record.reset_mock()
+                storage_config.enable_storage_metrics = storage_metrics
+                backend = module.UnifiedCacheStore(storage_config)
+                backend.register_mem_pool_host(
+                    types.SimpleNamespace(layout="page_first")
+                )
+                self.assertFalse(connector.metrics_enabled)
+                self.assertFalse(backend._metrics_enabled)
+                self.enable_prefetch_wait.assert_not_called()
+                self.record.assert_not_called()
+                self.assertIs(backend.store, connector.store)
+        self.shutdown.assert_not_called()
+
+    def test_failed_store_creation_releases_metrics_logger(self):
+        launch = {"enable_metrics": True, "metrics_config_path": "/metrics.yaml"}
+        store_config = Mock(name="store_config", launch_config=launch)
+
+        def fail_store(config, pool, resolved):
+            self.assertIs(resolved, store_config)
+            self.assertEqual(
+                self.create_logger.call_args.kwargs["launch_config"], launch
+            )
+            raise RuntimeError("Store failed")
+
+        module = self.store_with_metrics()
+        module.UnifiedCacheStoreConfig.load_from_config.return_value = store_config
+        module.SglangUcmConnector.from_hicache.side_effect = fail_store
+        backend = module.UnifiedCacheStore(
+            types.SimpleNamespace(enable_storage_metrics=True, tp_rank=1, pp_rank=0)
+        )
+        with self.assertRaisesRegex(RuntimeError, "Store failed"):
+            backend.register_mem_pool_host(types.SimpleNamespace(layout="page_first"))
+        self.shutdown.assert_called_once_with(self.logger)
+        self.assertIsNone(backend.connector)
+        self.assertIsNone(backend._metrics_logger)
+        self.assertFalse(backend._metrics_enabled)
+
+        module.SglangUcmConnector.from_hicache.reset_mock()
+        self.create_logger.side_effect = ValueError("invalid metrics config")
+        with self.assertRaisesRegex(ValueError, "invalid metrics config"):
+            backend.register_mem_pool_host(types.SimpleNamespace(layout="page_first"))
+        module.SglangUcmConnector.from_hicache.assert_not_called()
 
     def test_yaml_file_takes_precedence_over_inline_config(self):
         path = self.write_yaml({"ucm_connectors": [self.connector]})

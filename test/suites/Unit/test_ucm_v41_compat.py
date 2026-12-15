@@ -102,6 +102,7 @@ def _load_hma_methods(names):
         "Optional": Optional,
         "UcmKVStoreBaseV1": object,
         "round_up": lambda n, a: (n + a - 1) // a * a,
+        "export_kv_cache_metadata": lambda *_: None,
         "KVCacheGroupMeta": GroupMeta,
         "BlockGeometry": namedtuple("BlockGeometry", "logical physical"),
         "KVCacheGroupLayout": object,

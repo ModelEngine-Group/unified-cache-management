@@ -1,3 +1,5 @@
+// Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 /*!
  * \file reshape_and_cache_bnsd.cpp
  * \brief
