@@ -426,12 +426,13 @@ Status MemfdDataBackend::RegisterSegment(size_t rank)
     void** aliasOut = requireHostDeviceAddress_ ? &deviceAddr : nullptr;
     status = Trans::Buffer::RegisterHostBuffer(segment.mem->Addr(), segment.mem->Size(), aliasOut);
     if (status.Failure()) {
-        UC_ERROR("memfd host register failed: device={} local_rank={} segment={} "
-                 "segment_rank={} bytes={} status={}. In the UCM config, try reducing "
-                 "cache_rank_capacity_gb. Alternatively, reserve HugeTLB pages "
-                 "before restarting the service.",
-                 deviceId_, segment.owner ? rank : ownerRank_, segment.owner ? "local" : "peer",
-                 rank, segment.mem->Size(), status);
+        UC_ERROR(
+            "memfd host register failed: device={} local_rank={} segment={} "
+            "segment_rank={} bytes={} status={}. In the UCM config, try reducing "
+            "cache_rank_capacity_gb. Alternatively, reserve HugeTLB pages "
+            "before restarting the service.",
+            deviceId_, segment.owner ? rank : ownerRank_, segment.owner ? "local" : "peer", rank,
+            segment.mem->Size(), status);
         return status;
     }
     segment.deviceAddr = deviceAddr;
