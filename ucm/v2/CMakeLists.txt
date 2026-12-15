@@ -16,11 +16,18 @@ endif()
 
 install(
     TARGETS
+    metrics
     ucm_proxy
     ucm_store_cache
     ucm_store_posix
     LIBRARY DESTINATION "ucm/_libs"
+    COMPONENT ucm
 )
 
 file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/__init__.py "")
-install(FILES ${CMAKE_CURRENT_BINARY_DIR}/__init__.py DESTINATION "ucm/_libs")
+install(
+    FILES
+    ${CMAKE_CURRENT_BINARY_DIR}/__init__.py
+    DESTINATION "ucm/_libs"
+    COMPONENT ucm
+)
