@@ -21,21 +21,17 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  * SOFTWARE.
  * */
+#include <utility>
 #include "model_spec.h"
 #include "parser_common.h"
 
 namespace kv {
 
-Status ModelConfigParser::ParseField(std::string_view key, const std::string& val,
-                                     KvModelConfig& modelConfig)
-{
-    hasModelConfig_ = true;
-    if (key.rfind("model.vllm.", 0) == 0) {
-        hasVllmConfig_ = true;
-    } else if (key.rfind("model.sglang.", 0) == 0) {
-        hasSglangConfig_ = true;
-    }
+namespace {
 
+Status ParseModelConfigField(const std::string& key, const std::string& val,
+                             KvModelConfig& modelConfig)
+{
     // Common model.* keys.
     if (key == "model.name") {
         modelConfig.name = val;
@@ -150,12 +146,11 @@ Status ModelConfigParser::ParseField(std::string_view key, const std::string& va
     }
 
     return Status::Error(StatusCode::INVALID_ARGUMENT,
-                         "unrecognized model configuration key: " + std::string(key));
+                         "unrecognized model configuration key: " + key);
 }
 
-Status ModelConfigParser::Validate(InferenceEngine engine, const KvModelConfig& model) const
+Status ValidateModelConfig(const KvModelConfig& model)
 {
-    if (!hasModelConfig_) { return Status::OK(); }
     if (model.ppSize > 1 && model.ppLayerCounts.empty()) {
         return Status::Error(StatusCode::INVALID_ARGUMENT,
                              "model.pp_layer_counts is required when model.pp_size > 1");
@@ -168,19 +163,40 @@ Status ModelConfigParser::Validate(InferenceEngine engine, const KvModelConfig& 
         return Status::Error(StatusCode::INVALID_ARGUMENT,
                              "model.name is required when model.* configuration keys are set");
     }
-    if (engine == InferenceEngine::VLLM_ASCEND && hasSglangConfig_) {
-        return Status::Error(StatusCode::INVALID_ARGUMENT,
-                             "model.sglang.* keys cannot be set when inference.engine=vllm_ascend");
+    return Status::OK();
+}
+
+}  // namespace
+
+Status BuildModelConfigFromAttrs(const std::unordered_map<std::string, std::string>& attrs,
+                                 InferenceEngine engine, KvModelConfig& modelConfig)
+{
+    KvModelConfig model;
+    bool hasModelFields = false;
+    for (const auto& [key, value] : attrs) {
+        if (key.rfind("model.", 0) != 0) { continue; }
+        hasModelFields = true;
+        if (engine != InferenceEngine::VLLM_ASCEND && engine != InferenceEngine::SGLANG) {
+            return Status::Error(
+                StatusCode::INVALID_ARGUMENT,
+                "model.* layout configuration requires inference.engine=vllm_ascend or sglang");
+        }
+        if (engine == InferenceEngine::VLLM_ASCEND && key.rfind("model.sglang.", 0) == 0) {
+            return Status::Error(StatusCode::INVALID_ARGUMENT,
+                                 key + " cannot be set when inference.engine=vllm_ascend");
+        }
+        if (engine == InferenceEngine::SGLANG && key.rfind("model.vllm.", 0) == 0) {
+            return Status::Error(StatusCode::INVALID_ARGUMENT,
+                                 key + " cannot be set when inference.engine=sglang");
+        }
+        auto status = ParseModelConfigField(key, value, model);
+        if (!status.ok()) { return status; }
     }
-    if (engine == InferenceEngine::SGLANG && hasVllmConfig_) {
-        return Status::Error(StatusCode::INVALID_ARGUMENT,
-                             "model.vllm.* keys cannot be set when inference.engine=sglang");
+    if (hasModelFields) {
+        auto status = ValidateModelConfig(model);
+        if (!status.ok()) { return status; }
     }
-    if (engine != InferenceEngine::VLLM_ASCEND && engine != InferenceEngine::SGLANG) {
-        return Status::Error(StatusCode::INVALID_ARGUMENT,
-                             "model.* layout configuration requires inference.engine=vllm_ascend "
-                             "or sglang");
-    }
+    modelConfig = std::move(model);
     return Status::OK();
 }
 
