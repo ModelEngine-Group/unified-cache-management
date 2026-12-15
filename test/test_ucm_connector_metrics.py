@@ -2247,20 +2247,34 @@ def test_vllm_dashboard_uses_combined_prefix_cache_hit_rate_breakdown():
     assert "\nor\n" in targets["Posix Store"]
 
     capacity_panel = panels["Store Capacity Watermark"]
-    assert {target["legendFormat"] for target in capacity_panel["targets"]} == {
+    capacity_targets = {
+        target["legendFormat"]: target["expr"] for target in capacity_panel["targets"]
+    }
+    assert set(capacity_targets) == {
         "YuanRong DRAM",
         "YuanRong SSD",
+        "Posix Store",
     }
-    assert capacity_panel["targets"][0]["expr"].startswith("max(")
-    assert capacity_panel["targets"][1]["expr"].startswith("max(")
+    for expr in capacity_targets.values():
+        assert expr.startswith("max(")
+    assert "ucm:posix_store_usage_ratio" in capacity_targets["Posix Store"]
 
     used_panel = panels["Store Used and Capacity"]
-    assert {target["legendFormat"] for target in used_panel["targets"]} == {
+    used_targets = {
+        target["legendFormat"]: target["expr"] for target in used_panel["targets"]
+    }
+    assert set(used_targets) == {
         "YuanRong DRAM used",
         "YuanRong DRAM capacity",
         "YuanRong SSD used",
         "YuanRong SSD capacity",
+        "Posix Store used",
+        "Posix Store capacity",
     }
+    for expr in used_targets.values():
+        assert expr.startswith("max(")
+    assert "ucm:posix_store_used_bytes" in used_targets["Posix Store used"]
+    assert "ucm:posix_store_capacity_bytes" in used_targets["Posix Store capacity"]
     assert "Tier Attribution Diagnostics" not in panels
 
 
