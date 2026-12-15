@@ -94,9 +94,9 @@ Cache2 优先选择 worker 可用的设备亲和 NUMA 节点。如果设备亲�
 
 ### vLLM 与 SGLang Direct Linker 的 Cache2 主机内存容量
 
-在 YAML 的 `ucm_connector_config` 中可选填 `cache_buffer_capacity_gb_per_rank`，单位为 GiB，表示单卡所有 Cache Store 的总预算。
+在 YAML 的 `ucm_connector_config` 中可选填 `cache_rank_capacity_gb`，单位为 GiB，表示单卡所有 Cache Store 的总预算。
 省略或填 `null` 时，KV 与 SGLang Direct Linker（包含 `Cache` 的内置 `UcmPipelineStore`）使用下表中的设备默认值，vLLM EC 在所有设备上默认每卡 3 GiB。同时启用 KV 和 EC 时，两者的预算相加。显式值须为正整数（vLLM HMA 最低为 2）。
-vLLM 与 SGLang Direct Linker 均静默忽略旧键 `cache_buffer_capacity_gb`。老用户升级时请把旧配置的域总量换算成每 rank 容量，再改填 `cache_buffer_capacity_gb_per_rank`。
+vLLM 与 SGLang Direct Linker 检测到旧键 `cache_buffer_capacity_gb` 时，会打印迁移告警并忽略旧值，继续按 `cache_rank_capacity_gb` 或设备默认值计算容量。老用户升级时请把旧配置的域总量换算成每 rank 容量，再改填 `cache_rank_capacity_gb`。
 
 | 设备 | 每 rank 默认容量 | 示例单机总量 |
 | --- | ---: | ---: |

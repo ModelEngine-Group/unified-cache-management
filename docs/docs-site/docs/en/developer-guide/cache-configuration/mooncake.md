@@ -112,7 +112,7 @@ buffer pool is derived from stream count and tensor size, unless
 `host_buf_pool_size` is explicitly set. `replica_num` defaults to 1 and must be
 positive. Replica count is not a persistence policy.
 
-Use `share_buffer_capacity_gb` for the Mooncake stage's shared buffer. If the pipeline also includes Cache2, configure its per-rank budget with `cache_buffer_capacity_gb_per_rank`.
+Use `share_buffer_capacity_gb` for the Mooncake stage's shared buffer. If the pipeline also includes Cache2, configure its per-rank budget with `cache_rank_capacity_gb`.
 
 ## Original GLM deployment commands
 

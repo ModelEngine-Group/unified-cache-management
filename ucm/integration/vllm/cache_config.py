@@ -22,18 +22,18 @@ def configure_cache_capacity(
 ) -> None:
     """Translate a worker's budget into the native store's local domain budget."""
     device_family = get_cache_device_family()
-    capacity = config.pop("cache_buffer_capacity_gb_per_rank", None)
-    source = "explicit_config"
+    capacity = config.pop("cache_rank_capacity_gb", None)
+    source = "configured"
     if capacity is None and store == "EC":
         capacity = _EC_DEFAULT_GIB_PER_RANK
-        source = "ec_default"
+        source = "default"
     elif capacity is None:
         capacity = _DEFAULT_CAPACITY_GIB_PER_RANK.get(device_family, 20)
-        source = "platform_default"
+        source = "default"
     minimum = 2 if store in ("FA", "WA") else 1
     if type(capacity) is not int or capacity < minimum:
         raise ValueError(
-            "cache_buffer_capacity_gb_per_rank must be an integer >= "
+            "cache_rank_capacity_gb must be an integer >= "
             f"{minimum} for the {store} store, got {capacity!r}."
         )
     rank_count = config["local_rank_size"]
@@ -45,28 +45,29 @@ def configure_cache_capacity(
     elif store == "WA":
         per_rank = capacity // 2
 
+    pipeline = config.get("store_pipeline") or "Cache"
+    uses_cache = "Cache" in pipeline.split("|")
+    if uses_cache and config.get("cache_buffer_capacity_gb") is not None:
+        logger.warning_once(
+            "cache_buffer_capacity_gb is deprecated and ignored; configure per-rank "
+            "capacity with cache_rank_capacity_gb instead (using %dGiB(%s) per rank).",
+            capacity,
+            source,
+        )
+
     # Overwrite any obsolete YAML value with the native domain capacity.
     domain_capacity = per_rank * rank_count
     config["cache_buffer_capacity_gb"] = domain_capacity
     device_id = config.get("device_id", -1)
-    pipeline = config.get("store_pipeline") or "Cache"
-    if device_id >= 0 and "Cache" in pipeline.split("|"):
-        parallel = vllm_config.parallel_config
+    if device_id >= 0 and uses_cache:
         logger.info(
-            "Cache capacity planned: platform=%s source=%s dp_index=%s pp_rank=%s "
-            "store=%s unique_id=%s worker_rank=%s device_id=%s local_rank_size=%s "
-            "configured_per_rank_gib=%s effective_per_rank_gib=%s store_capacity_gib=%s.",
+            "Cache capacity: platform=%s per_rank=%dGiB(%s) local_ranks=%d "
+            "store=%s capacity=%dGiB",
             device_family,
-            source,
-            cache_dp_index(parallel),
-            pp_rank,
-            store,
-            config["unique_id"],
-            parallel.rank,
-            device_id,
-            rank_count,
             capacity,
-            per_rank,
+            source,
+            rank_count,
+            store,
             domain_capacity,
         )
 

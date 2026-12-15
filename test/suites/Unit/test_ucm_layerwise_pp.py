@@ -171,7 +171,7 @@ def _make_connector(
     connector_config = {
         "store_pipeline": "Cache|Posix",
         "share_buffer_enable": True,
-        "cache_buffer_capacity_gb_per_rank": per_rank_gib,
+        "cache_rank_capacity_gb": per_rank_gib,
         "posix_capacity_gb": posix_gb,
     }
     if storage_backends is not None:
@@ -412,9 +412,7 @@ def test_configure_pp_store_rejects_zero_buffer_capacity():
     conn = _make_connector(cls, pp_size=2, world_size=8, tp_size=4, per_rank_gib=0)
     config = copy.deepcopy(conn.connector_configs[0]["ucm_connector_config"])
 
-    with pytest.raises(
-        ValueError, match="cache_buffer_capacity_gb_per_rank must be an integer"
-    ):
+    with pytest.raises(ValueError, match="cache_rank_capacity_gb must be an integer"):
         conn._configure_pp_store(config, 0, 0, 4)
 
 

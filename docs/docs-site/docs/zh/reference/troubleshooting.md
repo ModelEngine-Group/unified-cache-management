@@ -125,14 +125,14 @@ unknown store pipeline: <name>
 
 1. 用 `free -h` 检查主机内存。
 2. 用 `df -h /dev/shm` 检查共享内存。
-3. 按本机 worker 数和主机可用内存调整 `cache_buffer_capacity_gb_per_rank`。
+3. 按本机 worker 数和主机可用内存调整 `cache_rank_capacity_gb`。
 4. 按本机实际使用的 worker 数计算容量。KV 和 EC 的预算需要相加。
 
 #### Cache2 主机内存注册失败
 
 出现 `memfd host register failed` 时，查看设备号、内存段所属 rank、字节数和运行时错误码。
 每个 worker 都需要注册自己的内存段（`local`）和同一域内其他 worker 的内存段（`peer`）。
-可以尝试调小对应连接器的 `cache_buffer_capacity_gb_per_rank` 并重启服务。
+可以尝试调小对应连接器的 `cache_rank_capacity_gb` 并重启服务。
 如果仍然失败，请根据错误码排查设备运行时日志。
 
 #### 错误码 -50002（OsApiError）

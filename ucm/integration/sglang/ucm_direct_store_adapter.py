@@ -388,18 +388,18 @@ class UcmDirectStoreAdapter:
     def _resolve_cache_per_rank_capacity(self) -> tuple[int, str, str]:
         device_id = int(self._identity.get("device_id", 0))
         device_family = _get_cache_device_family(device_id)
-        configured = self._store_config.get("cache_buffer_capacity_gb_per_rank", None)
+        configured = self._store_config.get("cache_rank_capacity_gb", None)
         if configured is None:
             capacity = _DEFAULT_CACHE_CAPACITY_GIB_PER_RANK.get(
                 device_family, _DEFAULT_CACHE_FALLBACK_GIB_PER_RANK
             )
-            return capacity, "platform_default", device_family
+            return capacity, "default", device_family
         if type(configured) is not int or configured < 1:
             raise ValueError(
-                "cache_buffer_capacity_gb_per_rank must be a positive integer, "
+                "cache_rank_capacity_gb must be a positive integer, "
                 f"got {configured!r}."
             )
-        return configured, "explicit_config", device_family
+        return configured, "configured", device_family
 
     @staticmethod
     def _group_weights(by_group: dict[str, list[UcmPoolMetadata]]) -> dict[str, int]:
@@ -483,6 +483,14 @@ class UcmDirectStoreAdapter:
             return {}, {}
 
         per_rank_gib, source, device_family = self._resolve_cache_per_rank_capacity()
+        if self._store_config.get("cache_buffer_capacity_gb") is not None:
+            logger.warning(
+                "cache_buffer_capacity_gb is deprecated and ignored; configure "
+                "per-rank capacity with cache_rank_capacity_gb instead "
+                "(using %dGiB(%s) per rank).",
+                per_rank_gib,
+                source,
+            )
         rank_count = self._cache_local_rank_size()
         load_reserve = self._load_exclusive_buffer_number()
         domain_budget = per_rank_gib * rank_count
@@ -508,10 +516,10 @@ class UcmDirectStoreAdapter:
             )
             raise ValueError(
                 f"Cache domain budget {domain_budget} GiB "
-                f"(cache_buffer_capacity_gb_per_rank={per_rank_gib}, "
+                f"(cache_rank_capacity_gb={per_rank_gib}, "
                 f"local_rank_size={rank_count}) is smaller than the minimum "
                 f"required total {min_total} GiB across Store groups "
-                f"({group_mins}). Set cache_buffer_capacity_gb_per_rank to at "
+                f"({group_mins}). Set cache_rank_capacity_gb to at "
                 f"least {required_per_rank} GiB."
             )
 
@@ -523,7 +531,7 @@ class UcmDirectStoreAdapter:
             extra = self._allocate_weighted_budget(
                 remaining,
                 weights,
-                budget_name="cache_buffer_capacity_gb_per_rank",
+                budget_name="cache_rank_capacity_gb",
             )
             capacities = {
                 group: min_by_group[group] + extra[group] for group in min_by_group
@@ -804,7 +812,7 @@ class UcmDirectStoreAdapter:
                 ]
             cache_plan = self._cache_plan_by_group.get(store_group)
             if store_group in self._cache_capacity_by_group:
-                store_config.pop("cache_buffer_capacity_gb_per_rank", None)
+                store_config.pop("cache_rank_capacity_gb", None)
                 store_config["cache_buffer_capacity_gb"] = (
                     self._cache_capacity_by_group[store_group]
                 )
@@ -864,22 +872,13 @@ class UcmDirectStoreAdapter:
             )
             if cache_plan is not None:
                 logger.info(
-                    "SGLang UCM Cache capacity planned: platform=%s device_id=%d "
-                    "dp_rank=%d attn_dp_rank=%d tp_rank=%d group=%s source=%s "
-                    "per_rank_gib=%d local_rank_size=%d domain_budget_gib=%d "
-                    "layer_shard_bytes=%d min_capacity_gib=%d store_capacity_gib=%d.",
+                    "Cache capacity: platform=%s per_rank=%dGiB(%s) local_ranks=%d "
+                    "store=%s capacity=%dGiB",
                     cache_plan.device_family,
-                    store_config["device_id"],
-                    int(self._identity.get("dp_rank", 0)),
-                    int(self._identity.get("attn_dp_rank", 0)),
-                    int(self._identity.get("tp_rank", 0)),
-                    store_group,
-                    cache_plan.source,
                     cache_plan.per_rank_gib,
+                    cache_plan.source,
                     cache_plan.local_rank_size,
-                    cache_plan.domain_budget_gib,
-                    cache_plan.layer_shard_bytes,
-                    cache_plan.min_capacity_gib,
+                    store_group,
                     cache_plan.capacity_gib,
                 )
             logger.info(

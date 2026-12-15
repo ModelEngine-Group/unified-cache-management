@@ -74,7 +74,7 @@ ucm_ec_connector:
 | `ucm_connector_name` | 是 | UCM 存储连接器名称，常用 `UcmPipelineStore` |
 | `store_pipeline` | 否 | 常用 `Cache\|Posix`：共享内存热层 + 磁盘冷层 |
 | `storage_backends` | 否 | 冷层目录，冒号分隔可配置多个 |
-| `cache_buffer_capacity_gb_per_rank` | 否 | 每个 EC worker 的热层容量，单位 GiB。所有设备默认每卡 3 GiB |
+| `cache_rank_capacity_gb` | 否 | 每个 EC worker 的热层容量，单位 GiB。所有设备默认每卡 3 GiB |
 | `chunk_bytes_kb` | 否 | 每个 chunk 的固定字节大小（单位 KiB，正整数，默认 `512`）。建议取 4 KiB（4096 字节）的整数倍以对齐 Posix `O_DIRECT`；过小会放大块数与查找开销，过大会增加尾块落盘填充 |
 
 #### 可选配置：`cache_namespace` 与 `encoder_cache_hidden_dim`
@@ -368,7 +368,7 @@ vllm serve /models/Qwen3.8-27B-w8a8 \
 
 注意事项：
 
-- KV 侧按整个 store 域的容量校验模型的最低需求。可用 `cache_buffer_capacity_gb_per_rank` 调整每 rank 容量；
+- KV 侧按整个 store 域的容量校验模型的最低需求。可用 `cache_rank_capacity_gb` 调整每 rank 容量；
 - EC 侧外存目录应与 KV 侧分开（如 `store/kv` 与 `store/ec`）；
 - 启动成功标志：`UCMHybridLinearAttentionConnector initialized` ×3 + `Initialized UCMECConnector`（SCHEDULER/WORKER 各一条）。
 

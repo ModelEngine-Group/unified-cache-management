@@ -84,7 +84,7 @@ use_layerwise: false
 
 `stream_number` 默认是 4，取值必须在 1 到 32 之间。如果没有显式设置 `host_buf_pool_size`，私有主机缓冲池大小由 stream 数量和张量大小推导。`replica_num` 默认是 1，必须为正数；副本数量不是持久化策略。
 
-`share_buffer_capacity_gb` 配置 Mooncake 阶段的共享缓冲。若流水线也包含 Cache2，使用 `cache_buffer_capacity_gb_per_rank` 为 Cache2 配置每 rank 容量。
+`share_buffer_capacity_gb` 配置 Mooncake 阶段的共享缓冲。若流水线也包含 Cache2，使用 `cache_rank_capacity_gb` 为 Cache2 配置每 rank 容量。
 
 ## 原 GLM 部署命令
 

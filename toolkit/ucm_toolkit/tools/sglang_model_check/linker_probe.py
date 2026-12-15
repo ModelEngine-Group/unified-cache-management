@@ -255,7 +255,7 @@ def probe_linker(
         store_config={
             "storage_backends": config.storage_backends,
             "store_pipeline": "Cache|Posix",
-            "cache_buffer_capacity_gb_per_rank": cache_per_rank_gib,
+            "cache_rank_capacity_gb": cache_per_rank_gib,
         },
         identity=identity,
     )

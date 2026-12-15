@@ -93,9 +93,9 @@ Cache2 prefers the device affinity node when the worker can use it. When device 
 
 ### vLLM and SGLang Direct Linker Cache2 host capacity
 
-Set `cache_buffer_capacity_gb_per_rank` in `ucm_connector_config` to specify the total GiB budget per worker across all Cache stores.
+Set `cache_rank_capacity_gb` in `ucm_connector_config` to specify the total GiB budget per worker across all Cache stores.
 Omit the key or use `null` for the device defaults below (used by vLLM KV and SGLang Direct Linker with stock `UcmPipelineStore` pipelines containing `Cache`). vLLM EC defaults to 3 GiB per worker on all devices, and KV and EC budgets add up when both connectors are enabled. An explicit value must be a positive integer (at least 2 for vLLM HMA FA/WA).
-Both vLLM and SGLang Direct Linker silently ignore the legacy YAML key `cache_buffer_capacity_gb`. When upgrading, convert the old domain budget to a per-rank value and set `cache_buffer_capacity_gb_per_rank`.
+When the legacy YAML key `cache_buffer_capacity_gb` is present, both vLLM and SGLang Direct Linker log a deprecation warning, ignore the legacy value, and continue with `cache_rank_capacity_gb` or the device default. When upgrading, convert the old domain budget to a per-rank value and set `cache_rank_capacity_gb`.
 
 | Device | Default per rank | Example host total |
 | --- | ---: | ---: |

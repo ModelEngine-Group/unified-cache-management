@@ -169,7 +169,7 @@ struct Config {
             return Status::InvalidParam(
                 "Cache2 store buffer of {} bytes is too small for shard size {} bytes. "
                 "Minimum store capacity is {} GiB (local_rank_size={}, min_slots={}). "
-                "In the vLLM UCM config, increase cache_buffer_capacity_gb_per_rank. "
+                "In the UCM config, increase cache_rank_capacity_gb. "
                 "For HMA, FA and WA share this per-rank budget.",
                 bufferCapacity, shardSize, minBufferCapacityGb, localRankSize, minBufferNumber);
         }

@@ -427,8 +427,8 @@ Status MemfdDataBackend::RegisterSegment(size_t rank)
     status = Trans::Buffer::RegisterHostBuffer(segment.mem->Addr(), segment.mem->Size(), aliasOut);
     if (status.Failure()) {
         UC_ERROR("memfd host register failed: device={} local_rank={} segment={} "
-                 "segment_rank={} bytes={} status={}. In the vLLM UCM config, try reducing "
-                 "cache_buffer_capacity_gb_per_rank. Alternatively, reserve HugeTLB pages "
+                 "segment_rank={} bytes={} status={}. In the UCM config, try reducing "
+                 "cache_rank_capacity_gb. Alternatively, reserve HugeTLB pages "
                  "before restarting the service.",
                  deviceId_, segment.owner ? rank : ownerRank_, segment.owner ? "local" : "peer",
                  rank, segment.mem->Size(), status);

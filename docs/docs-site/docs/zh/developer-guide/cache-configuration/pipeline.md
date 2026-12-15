@@ -42,7 +42,7 @@ Cache Store 至少需要容纳 `max(1024, 2 * cache_load_exclusive_buffer_number
 | 原生 Cache，`share_buffer_enable: false` | 每个 worker 32 GiB |
 | 当前 vLLM Connector，启用共享缓冲 | 128 GiB |
 
-vLLM 按每 rank 容量和本机 store 域的 worker 数计算 Cache2 预算。可通过 `cache_buffer_capacity_gb_per_rank` 覆盖设备默认值。为 Cache2 memfd 缓冲及模型分配预留足够的主机内存。
+vLLM 按每 rank 容量和本机 store 域的 worker 数计算 Cache2 预算。可通过 `cache_rank_capacity_gb` 覆盖设备默认值。为 Cache2 memfd 缓冲及模型分配预留足够的主机内存。
 
 ## 存储容量与健康检查
 

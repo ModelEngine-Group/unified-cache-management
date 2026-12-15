@@ -1011,7 +1011,7 @@ class DirectCacheCapacityTest(unittest.TestCase):
         with self.assertLogs(adapter_module.logger, level="INFO") as logs:
             adapter, by_group, factory = self._register(
                 pools,
-                store_config={"cache_buffer_capacity_gb_per_rank": 10},
+                store_config={"cache_rank_capacity_gb": 10},
                 identity={
                     "dp_rank": 1,
                     "attn_dp_rank": 2,
@@ -1027,26 +1027,18 @@ class DirectCacheCapacityTest(unittest.TestCase):
         self.assertEqual(sum(got.values()), 40)
         for cfg in by_group.values():
             self.assertEqual(cfg["local_rank_size"], 4)
-            self.assertNotIn("cache_buffer_capacity_gb_per_rank", cfg)
+            self.assertNotIn("cache_rank_capacity_gb", cfg)
             self.assertGreater(cfg["cache_buffer_capacity_gb"], 0)
 
         joined = "\n".join(logs.output)
-        for token in (
-            "platform=A3",
-            "device_id=5",
-            "dp_rank=1",
-            "attn_dp_rank=2",
-            "tp_rank=3",
-            "group=g0",
-            "source=explicit_config",
-            "per_rank_gib=10",
-            "local_rank_size=4",
-            "domain_budget_gib=40",
-            f"layer_shard_bytes={1 << 20}",
-            "min_capacity_gib=2",
-            "store_capacity_gib=18",
+        for line in (
+            "Cache capacity: platform=A3 per_rank=10GiB(configured) local_ranks=4 store=g0 capacity=18GiB",
+            "Cache capacity: platform=A3 per_rank=10GiB(configured) local_ranks=4 store=g1 capacity=10GiB",
+            "Cache capacity: platform=A3 per_rank=10GiB(configured) local_ranks=4 store=g2 capacity=6GiB",
+            "Cache capacity: platform=A3 per_rank=10GiB(configured) local_ranks=4 store=g3 capacity=6GiB",
         ):
-            self.assertIn(token, joined)
+            self.assertIn(line, joined)
+        self.assertNotIn("deprecated", joined)
 
         # Repeated registration reuses existing stores without calling factory again.
         with (
@@ -1061,7 +1053,7 @@ class DirectCacheCapacityTest(unittest.TestCase):
         # Single store, shared domain N=4.
         _, one, _ = self._register(
             [self._pool("kv", shard_bytes=1 << 20, capacity_pages=100)],
-            store_config={"cache_buffer_capacity_gb_per_rank": 10},
+            store_config={"cache_rank_capacity_gb": 10},
         )
         self.assertEqual(one["kv"]["cache_buffer_capacity_gb"], 40)
 
@@ -1071,7 +1063,7 @@ class DirectCacheCapacityTest(unittest.TestCase):
                 self._pool("fa", shard_bytes=4096, capacity_pages=300),
                 self._pool("wa", shard_bytes=4096, capacity_pages=100),
             ],
-            store_config={"cache_buffer_capacity_gb_per_rank": 10},
+            store_config={"cache_rank_capacity_gb": 10},
             identity={
                 "rank_replicated": False,
                 "tp_size": 8,
@@ -1094,7 +1086,7 @@ class DirectCacheCapacityTest(unittest.TestCase):
         # N=1, B=5, min=1 each (M=3), remaining=2 split 1:1:1 -> g_a +1, g_b +1, g_c +0.
         _, tied, _ = self._register(
             pools,
-            store_config={"cache_buffer_capacity_gb_per_rank": 5},
+            store_config={"cache_rank_capacity_gb": 5},
             identity={"rank_replicated": False},
         )
         expected_tied = {"g_a": 2, "g_b": 2, "g_c": 1}
@@ -1104,7 +1096,7 @@ class DirectCacheCapacityTest(unittest.TestCase):
         )
         _, shuffled, _ = self._register(
             list(reversed(pools)),
-            store_config={"cache_buffer_capacity_gb_per_rank": 5},
+            store_config={"cache_rank_capacity_gb": 5},
             identity={"rank_replicated": False},
         )
         self.assertEqual(
@@ -1115,12 +1107,12 @@ class DirectCacheCapacityTest(unittest.TestCase):
         # Cross-rank consistency: different tp_rank / device_id in same domain match.
         _, rank0, _ = self._register(
             pools,
-            store_config={"cache_buffer_capacity_gb_per_rank": 5},
+            store_config={"cache_rank_capacity_gb": 5},
             identity={"rank_replicated": True, "tp_rank": 0, "device_id": 0},
         )
         _, rank3, _ = self._register(
             list(reversed(pools)),
-            store_config={"cache_buffer_capacity_gb_per_rank": 5},
+            store_config={"cache_rank_capacity_gb": 5},
             identity={"rank_replicated": True, "tp_rank": 3, "device_id": 3},
         )
         self.assertEqual(
@@ -1143,7 +1135,7 @@ class DirectCacheCapacityTest(unittest.TestCase):
         # B == M (2 GiB/rank * 4 = 8 GiB) succeeds directly even with 0 capacity_pages.
         _, exact, factory = self._register(
             pools,
-            store_config={"cache_buffer_capacity_gb_per_rank": 2},
+            store_config={"cache_rank_capacity_gb": 2},
         )
         self.assertEqual(factory.create_connector.call_count, 4)
         self.assertEqual(
@@ -1156,7 +1148,7 @@ class DirectCacheCapacityTest(unittest.TestCase):
         _, half_reserve, _ = self._register(
             pools,
             store_config={
-                "cache_buffer_capacity_gb_per_rank": 1,
+                "cache_rank_capacity_gb": 1,
                 "cache_load_exclusive_buffer_number": 512,
             },
         )
@@ -1173,7 +1165,7 @@ class DirectCacheCapacityTest(unittest.TestCase):
             store_config={
                 "store_pipeline": "Cache|Posix",
                 "storage_backends": ["/cache"],
-                "cache_buffer_capacity_gb_per_rank": 1,
+                "cache_rank_capacity_gb": 1,
             },
             identity={
                 "rank_replicated": True,
@@ -1200,7 +1192,7 @@ class DirectCacheCapacityTest(unittest.TestCase):
         _, high_n, _ = self._register(
             [self._pool("kv", shard_bytes=1 << 20, capacity_pages=10)],
             store_config={
-                "cache_buffer_capacity_gb_per_rank": 1,
+                "cache_rank_capacity_gb": 1,
                 "cache_load_exclusive_buffer_number": 0,
             },
             identity={
@@ -1220,7 +1212,7 @@ class DirectCacheCapacityTest(unittest.TestCase):
                     store_config={
                         "store_pipeline": "Cache|Posix",
                         "storage_backends": ["/cache"],
-                        "cache_buffer_capacity_gb_per_rank": 10,
+                        "cache_rank_capacity_gb": 10,
                     },
                     identity={
                         "rank_replicated": True,
@@ -1253,7 +1245,7 @@ class DirectCacheCapacityTest(unittest.TestCase):
             store_config={
                 "store_pipeline": "Cache|Posix",
                 "storage_backends": ["/cache"],
-                "cache_buffer_capacity_gb_per_rank": 10,
+                "cache_rank_capacity_gb": 10,
             },
             identity={
                 "rank_replicated": True,
@@ -1287,37 +1279,51 @@ class DirectCacheCapacityTest(unittest.TestCase):
                 with self.subTest(family=family, explicit_none=explicit_none):
                     extra = {"cache_buffer_capacity_gb": 999}
                     if explicit_none:
-                        extra["cache_buffer_capacity_gb_per_rank"] = None
-                    _, by_group, _ = self._register(
-                        pool,
-                        store_config=extra,
-                        identity={
-                            "rank_replicated": True,
-                            "tp_size": 2,
-                            "cache_local_rank_size": None,
-                        },
-                        device_family=family,
-                    )
+                        extra["cache_rank_capacity_gb"] = None
+                    with self.assertLogs(adapter_module.logger, level="INFO") as logs:
+                        _, by_group, _ = self._register(
+                            pool,
+                            store_config=extra,
+                            identity={
+                                "rank_replicated": True,
+                                "tp_size": 2,
+                                "cache_local_rank_size": None,
+                            },
+                            device_family=family,
+                        )
                     self.assertEqual(
                         by_group["kv"]["cache_buffer_capacity_gb"],
                         expected_per_rank * 2,
                     )
-                    self.assertNotIn(
-                        "cache_buffer_capacity_gb_per_rank", by_group["kv"]
+                    self.assertNotIn("cache_rank_capacity_gb", by_group["kv"])
+                    joined = "\n".join(logs.output)
+                    self.assertIn(
+                        "cache_buffer_capacity_gb is deprecated and ignored", joined
+                    )
+                    self.assertIn("cache_rank_capacity_gb", joined)
+                    self.assertIn(
+                        f"Cache capacity: platform={family} "
+                        f"per_rank={expected_per_rank}GiB(default) "
+                        f"local_ranks=2 store=kv capacity={expected_per_rank * 2}GiB",
+                        joined,
                     )
 
-        # New key + legacy key: new key wins, legacy overwritten, new key removed.
-        _, both, _ = self._register(
-            pool,
-            store_config={
-                "cache_buffer_capacity_gb": 999,
-                "cache_buffer_capacity_gb_per_rank": 7,
-            },
-            identity={"rank_replicated": False},
-            device_family="A2",
-        )
+        # New key + legacy key: new key wins, legacy warns and is overwritten.
+        with self.assertLogs(adapter_module.logger, level="WARNING") as warn_logs:
+            _, both, _ = self._register(
+                pool,
+                store_config={
+                    "cache_buffer_capacity_gb": 999,
+                    "cache_rank_capacity_gb": 7,
+                },
+                identity={"rank_replicated": False},
+                device_family="A2",
+            )
         self.assertEqual(both["kv"]["cache_buffer_capacity_gb"], 7)
-        self.assertNotIn("cache_buffer_capacity_gb_per_rank", both["kv"])
+        self.assertNotIn("cache_rank_capacity_gb", both["kv"])
+        warn_text = "\n".join(warn_logs.output)
+        self.assertIn("cache_buffer_capacity_gb is deprecated and ignored", warn_text)
+        self.assertIn("using 7GiB(configured) per rank", warn_text)
 
         # Reject bool, float, str, 0, negative.
         for bad in (True, False, 0, -1, 2.0, "10"):
@@ -1329,7 +1335,7 @@ class DirectCacheCapacityTest(unittest.TestCase):
                     store_config={
                         "store_pipeline": "Cache|Posix",
                         "storage_backends": ["/cache"],
-                        "cache_buffer_capacity_gb_per_rank": bad,
+                        "cache_rank_capacity_gb": bad,
                     },
                     identity={"rank_replicated": False},
                 )
@@ -1345,9 +1351,7 @@ class DirectCacheCapacityTest(unittest.TestCase):
                     ),
                     patch.object(Path, "mkdir"),
                 ):
-                    with self.assertRaisesRegex(
-                        ValueError, "cache_buffer_capacity_gb_per_rank"
-                    ):
+                    with self.assertRaisesRegex(ValueError, "cache_rank_capacity_gb"):
                         adapter.register_device_pools(pool)
                 self.assertEqual(factory_fail.create_connector.call_count, 0)
 
@@ -1359,7 +1363,7 @@ class DirectCacheCapacityTest(unittest.TestCase):
         _, small, _ = self._register(
             pools,
             store_config={
-                "cache_buffer_capacity_gb_per_rank": 5,
+                "cache_rank_capacity_gb": 5,
                 "posix_capacity_gb": 100,
             },
             identity={"rank_replicated": False},
@@ -1367,7 +1371,7 @@ class DirectCacheCapacityTest(unittest.TestCase):
         _, large, _ = self._register(
             pools,
             store_config={
-                "cache_buffer_capacity_gb_per_rank": 40,
+                "cache_rank_capacity_gb": 40,
                 "posix_capacity_gb": 100,
             },
             identity={"rank_replicated": False},
@@ -1393,16 +1397,14 @@ class DirectCacheCapacityTest(unittest.TestCase):
                     store_config={
                         "store_pipeline": pipeline,
                         "cache_buffer_capacity_gb": 77,
-                        "cache_buffer_capacity_gb_per_rank": "ignored",
+                        "cache_rank_capacity_gb": "ignored",
                     },
                     connector_name=name,
                     module_path=mod,
                 )
                 self.assertEqual(factory.create_connector.call_count, 1)
                 self.assertEqual(by_group["g0"]["cache_buffer_capacity_gb"], 77)
-                self.assertEqual(
-                    by_group["g0"]["cache_buffer_capacity_gb_per_rank"], "ignored"
-                )
+                self.assertEqual(by_group["g0"]["cache_rank_capacity_gb"], "ignored")
 
     def test_device_family_detection_uses_sglang_or_torch_without_vllm(self):
         # Numeric SoC codes from torch_npu

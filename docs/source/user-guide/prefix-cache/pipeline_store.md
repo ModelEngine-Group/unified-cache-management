@@ -116,7 +116,7 @@ Parameters inside `ucm_connector_config`:
 * **io_direct** (optional, default: `false`):  
   Whether to enable direct I/O. For Posix Store, this bypasses the OS page cache when reading/writing files to disk.
 
-* **cache_buffer_capacity_gb_per_rank** (optional)
+* **cache_rank_capacity_gb** (optional)
   Cache2 host budget in GiB per vLLM worker. KV defaults to 10 on A3, 50 on A5, and 20 on A2, CUDA and other devices. EC defaults to 3 on all devices.
   The store receives this value multiplied by its local worker count.
 

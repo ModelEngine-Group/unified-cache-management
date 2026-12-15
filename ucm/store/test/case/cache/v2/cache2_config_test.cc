@@ -64,7 +64,7 @@ TEST(UCCache2CopyConfigTest, ReportsStoreMinimumAndVllmPerRankSetting)
     EXPECT_NE(message.find("Minimum store capacity is 2 GiB"), std::string::npos);
     EXPECT_NE(message.find("local_rank_size=4"), std::string::npos);
     EXPECT_NE(message.find("min_slots=2048"), std::string::npos);
-    EXPECT_NE(message.find("increase cache_buffer_capacity_gb_per_rank"), std::string::npos);
+    EXPECT_NE(message.find("increase cache_rank_capacity_gb"), std::string::npos);
     EXPECT_NE(message.find("FA and WA"), std::string::npos);
 }
 

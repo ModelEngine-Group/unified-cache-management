@@ -613,7 +613,7 @@ class ECConfigTest(unittest.TestCase):
         config = self.create_store()
         self.assertEqual(config["cache_buffer_capacity_gb"], 12)
 
-        self.config["ucm_connector_config"]["cache_buffer_capacity_gb_per_rank"] = 8
+        self.config["ucm_connector_config"]["cache_rank_capacity_gb"] = 8
         config = self.create_store()
         self.assertEqual(config["cache_buffer_capacity_gb"], 32)
 

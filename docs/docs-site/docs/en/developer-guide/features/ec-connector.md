@@ -74,7 +74,7 @@ ucm_ec_connector:
 | `ucm_connector_name` | Yes | UCM store connector name, typically `UcmPipelineStore` |
 | `store_pipeline` | No | Commonly `Cache\|Posix`: shared-memory hot tier + disk cold tier |
 | `storage_backends` | No | Cold-tier directories; configure several by colon-separating them |
-| `cache_buffer_capacity_gb_per_rank` | No | Hot-tier budget in GiB per EC worker. Defaults to 3 GiB on all devices |
+| `cache_rank_capacity_gb` | No | Hot-tier budget in GiB per EC worker. Defaults to 3 GiB on all devices |
 | `chunk_bytes_kb` | No | Fixed byte size per chunk in KiB (positive integer, default `512`). A multiple of 4 KiB (4096 bytes) is recommended for Posix `O_DIRECT` alignment; too small inflates block counts and lookups, too large increases tail padding on disk |
 
 #### Optional settings: `cache_namespace` and `encoder_cache_hidden_dim`
@@ -368,7 +368,7 @@ vllm serve /models/Qwen3.8-27B-w8a8 \
 
 Notes:
 
-- KV validates the computed store-domain capacity against the model's minimum. Adjust the per-rank budget with `cache_buffer_capacity_gb_per_rank`.
+- KV validates the computed store-domain capacity against the model's minimum. Adjust the per-rank budget with `cache_rank_capacity_gb`.
 - Keep the EC cold-tier directory separate from the KV one (e.g., `store/kv` and `store/ec`);
 - Success markers: `UCMHybridLinearAttentionConnector initialized` ×3 plus `Initialized UCMECConnector` (one for SCHEDULER, one for WORKER).
 

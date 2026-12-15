@@ -159,7 +159,7 @@ persist_token_threshold: 0
 
 * **io_direct** *(optional, default: false)*:
   Whether to enable Direct I/O. For the Posix store, when enabled, reads and writes to disk files bypass the OS page cache.
-* **cache_buffer_capacity_gb_per_rank** (optional)
+* **cache_rank_capacity_gb** (optional)
   Cache2 host budget in GiB per vLLM worker. Defaults to 10 on A3, 50 on A5, and 20 on A2, CUDA and other devices.
   The store receives this value multiplied by its local worker count.
 * **posix_io_engine** *(optional, default: "psync")*

@@ -56,7 +56,7 @@ buffer count is 1024. Initialization reports the minimum required GiB when the
 chosen capacity is too small.
 
 vLLM computes the Cache2 budget from the per-rank capacity and the number of
-local workers in the store domain. Use `cache_buffer_capacity_gb_per_rank`
+local workers in the store domain. Use `cache_rank_capacity_gb`
 to override the device default. Allow host memory for the Cache2 memfd buffer
 and the model's other allocations.
 

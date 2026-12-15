@@ -161,7 +161,7 @@ def test_native_cache_tests_cover_partitioned_implementation():
 )
 def test_cache2_applies_capacity_and_numa_on_all_platforms(platform, monkeypatch):
     monkeypatch.setenv("PLATFORM", platform)
-    config = {"local_rank_size": 8, "cache_buffer_capacity_gb_per_rank": 8}
+    config = {"local_rank_size": 8, "cache_rank_capacity_gb": 8}
     device = Mock()
     device.get_numa_node.return_value = 3
     cache_config.configure_cache_capacity(
@@ -213,19 +213,32 @@ def vllm_config(*, is_moe=True, **parallel_kwargs):
     ],
 )
 @pytest.mark.parametrize("explicit_none", [False, True])
-def test_cache_capacity_uses_device_default_and_ignores_old_key(
+def test_cache_capacity_uses_device_default_and_warns_on_old_key(
     family, ranks, capacity, explicit_none, monkeypatch
 ):
     monkeypatch.setattr(cache_config, "get_cache_device_family", lambda: family)
     config = {"local_rank_size": ranks, "cache_buffer_capacity_gb": "obsolete"}
     if explicit_none:
-        config["cache_buffer_capacity_gb_per_rank"] = None
+        config["cache_rank_capacity_gb"] = None
 
     cache_config.configure_cache_capacity(config, vllm_config())
 
     assert config["cache_buffer_capacity_gb"] == capacity
-    assert "cache_buffer_capacity_gb_per_rank" not in config
-    cache_config.logger.warning.assert_not_called()
+    assert "cache_rank_capacity_gb" not in config
+    cache_config.logger.warning_once.assert_called_once()
+    fmt, *args = cache_config.logger.warning_once.call_args.args
+    warning = fmt % tuple(args)
+    assert "cache_buffer_capacity_gb" in warning
+    assert "cache_rank_capacity_gb" in warning
+    assert (
+        f"({capacity // ranks}GiB(default)" in warning
+        or f"using {capacity // ranks}GiB(default)" in warning
+    )
+
+    cache_config.logger.warning_once.reset_mock()
+    clean_config = {"local_rank_size": ranks}
+    cache_config.configure_cache_capacity(clean_config, vllm_config())
+    assert clean_config["cache_buffer_capacity_gb"] == capacity
     cache_config.logger.warning_once.assert_not_called()
 
 
@@ -234,7 +247,7 @@ def test_cache_capacity_uses_device_default_and_ignores_old_key(
     [(False, False, 1), (True, False, 8), (True, True, 1)],
 )
 def test_cache_capacity_depends_on_domain_workers(is_moe, external_lb, local_dp_size):
-    config = {"local_rank_size": 2, "cache_buffer_capacity_gb_per_rank": 10}
+    config = {"local_rank_size": 2, "cache_rank_capacity_gb": 10}
     cache_config.configure_cache_capacity(
         config,
         vllm_config(
@@ -248,16 +261,14 @@ def test_cache_capacity_depends_on_domain_workers(is_moe, external_lb, local_dp_
 
 @pytest.mark.parametrize("capacity", [True, False, 0, -1, 2.0, "10"])
 def test_cache_capacity_rejects_invalid_per_rank_values(capacity):
-    config = {"local_rank_size": 4, "cache_buffer_capacity_gb_per_rank": capacity}
-    with pytest.raises(
-        ValueError, match="cache_buffer_capacity_gb_per_rank must be an integer"
-    ):
+    config = {"local_rank_size": 4, "cache_rank_capacity_gb": capacity}
+    with pytest.raises(ValueError, match="cache_rank_capacity_gb must be an integer"):
         cache_config.configure_cache_capacity(config, vllm_config())
 
 
 @pytest.mark.parametrize("store", ["FA", "WA"])
 def test_fawa_requires_at_least_two_gib_per_rank(store):
-    config = {"local_rank_size": 4, "cache_buffer_capacity_gb_per_rank": 1}
+    config = {"local_rank_size": 4, "cache_rank_capacity_gb": 1}
     with pytest.raises(ValueError, match=f"integer >= 2 for the {store} store"):
         cache_config.configure_cache_capacity(config, vllm_config(), store=store)
 
@@ -275,19 +286,22 @@ def test_ec_capacity_defaults_to_three_gib_on_all_devices(
         "cache_buffer_capacity_gb": 160,
     }
     if explicit_none:
-        config["cache_buffer_capacity_gb_per_rank"] = None
+        config["cache_rank_capacity_gb"] = None
     cache_config.configure_cache_capacity(config, vllm_config(), store="EC")
 
     assert config["cache_buffer_capacity_gb"] == 12
     fmt, *args = cache_config.logger.info.call_args.args
     message = fmt % tuple(args)
-    assert "source=ec_default" in message
-    assert "effective_per_rank_gib=3 store_capacity_gib=12" in message
+    assert message == (
+        f"Cache capacity: platform={family} per_rank=3GiB(default) "
+        "local_ranks=4 store=EC capacity=12GiB"
+    )
+    cache_config.logger.warning_once.assert_called_once()
 
 
 @pytest.mark.parametrize("store,capacity", [("KV", 60), ("FA", 32), ("WA", 28)])
 def test_cache_capacity_applies_fawa_split_before_multiplying(store, capacity):
-    config = {"local_rank_size": 4, "cache_buffer_capacity_gb_per_rank": 15}
+    config = {"local_rank_size": 4, "cache_rank_capacity_gb": 15}
     cache_config.configure_cache_capacity(config, vllm_config(), store=store)
     assert config["cache_buffer_capacity_gb"] == capacity
 
@@ -307,7 +321,7 @@ def test_cache_capacity_logs_worker_identity_and_domain_budget(
 ):
     config = {
         "local_rank_size": 4,
-        "cache_buffer_capacity_gb_per_rank": 15,
+        "cache_rank_capacity_gb": 15,
         "unique_id": "engine_pp1",
         "device_id": device_id,
         "store_pipeline": pipeline,
@@ -321,10 +335,8 @@ def test_cache_capacity_logs_worker_identity_and_domain_budget(
     if logged:
         fmt, *args = cache_config.logger.info.call_args.args
         assert fmt % tuple(args) == (
-            "Cache capacity planned: platform=unknown source=explicit_config dp_index=2 "
-            "pp_rank=1 store=WA unique_id=engine_pp1 worker_rank=6 device_id=5 "
-            "local_rank_size=4 configured_per_rank_gib=15 effective_per_rank_gib=7 "
-            "store_capacity_gib=28."
+            "Cache capacity: platform=unknown per_rank=15GiB(configured) "
+            "local_ranks=4 store=WA capacity=28GiB"
         )
     else:
         cache_config.logger.info.assert_not_called()
@@ -600,7 +612,7 @@ def test_invalid_device_id_warns_and_clears_fallback_rank(affinity):
 @pytest.mark.parametrize("is_moe,local_dp_size", [(True, 2), (False, 1)])
 @pytest.mark.parametrize("dp_index", [0, 1])
 @pytest.mark.parametrize(
-    "settings,expected", [({}, 12), ({"cache_buffer_capacity_gb_per_rank": 10}, 40)]
+    "settings,expected", [({}, 12), ({"cache_rank_capacity_gb": 10}, 40)]
 )
 def test_ec_store_configures_capacity_and_local_geometry(
     worker, is_moe, local_dp_size, dp_index, settings, expected
