@@ -16,7 +16,9 @@
 # docs/docs-site/docs/en/user-guide/observability/runtime-mode.md
 # runtime_mode: "enabled"             # enabled | disabled (initial value)
 # runtime_control_enabled: true       # false pins runtime_mode
-# runtime_control_file: ""            # explicit path; empty disables polling
+# runtime_control_file: /shared/ucm_runtime.json
+#                                     # optional; omit for the default per-engine temp file
+#                                     # an explicit "" disables polling
 # runtime_control_poll_interval_s: 1.0
 
 ucm_connectors:

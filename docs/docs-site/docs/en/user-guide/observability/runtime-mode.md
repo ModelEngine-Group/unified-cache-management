@@ -123,14 +123,15 @@ The switch is read at the scheduler's UCM lookup decision point (`get_num_new_ma
 
 ## Configuration
 
-Runtime control settings live at the root of the UCM launch config (the YAML file referenced by `kv_connector_extra_config.UCM_CONFIG_FILE`, or inline `kv_connector_extra_config`):
+Runtime control settings are optional and live at the root of the UCM launch config (the YAML file referenced by `kv_connector_extra_config.UCM_CONFIG_FILE`, or inline `kv_connector_extra_config`). If you do not need to change the defaults, omit the whole section:
 
 ```yaml
-# Optional. Defaults are shown.
 runtime_mode: "enabled"              # enabled | disabled; initial mode before a control file exists
 runtime_control_enabled: true        # false pins runtime_mode and disables the HTTP switch
-runtime_control_file: ""             # empty disables polling; omitted uses the per-engine default
 runtime_control_poll_interval_s: 1.0
+# runtime_control_file: /shared/ucm_runtime.json
+#   Omit this option to use the default per-engine temp file.
+#   An explicit empty string ("") disables polling.
 ```
 
 | Option | Default | Meaning |

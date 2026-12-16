@@ -122,14 +122,15 @@ curl -s -X POST 'http://127.0.0.1:8000/v1/ucm/runtime_mode?engine_id=engine-0' \
 
 ## 配置项
 
-以下字段位于 UCM 启动配置（`kv_connector_extra_config.UCM_CONFIG_FILE` 指向的 YAML，或内联的 `kv_connector_extra_config`）根级：
+以下字段是可选的，位于 UCM 启动配置（`kv_connector_extra_config.UCM_CONFIG_FILE` 指向的 YAML，或内联的 `kv_connector_extra_config`）根级。不需要修改默认值时，整段可以省略：
 
 ```yaml
-# 以下均为可选项，展示默认值。
 runtime_mode: "enabled"              # enabled | disabled；控制文件不存在时的初始模式
 runtime_control_enabled: true        # false 会固定 runtime_mode，并禁用 HTTP 开关
-runtime_control_file: ""             # 空字符串关闭轮询；不配置则使用按 engine_id 的默认路径
 runtime_control_poll_interval_s: 1.0
+# runtime_control_file: /shared/ucm_runtime.json
+#   不写本项：使用按 engine_id 的默认临时文件。
+#   显式写空字符串 ""：关闭轮询。
 ```
 
 | 配置项 | 默认值 | 说明 |
