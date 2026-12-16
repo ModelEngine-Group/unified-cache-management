@@ -802,6 +802,18 @@ requests use the `pinned` channel independently of automatic release candidate
 selection, so a SGLang `main-cann*` image can still be requested this way.
 `/ucm-build all` retains the complete formal matrix behavior.
 
+`ucm-developer-wheel.yml` exposes the same Native Wheel Gate through
+`workflow_dispatch` for developers who want to compile an arbitrary repository
+branch without opening a PR. The caller resolves the branch head to an
+immutable commit, then forwards an optional `backends` filter to the Gate. The
+filter is the backend identity carried by each planned Wheel (`cuda`, `cann-a2`,
+`cann-a3`, or `cann-a5`); an empty filter retains the full PR matrix. The Gate
+filters both the build matrix and the Ascend runtime-validation matrix to the
+selected Wheels and fails when a requested backend has no planned Wheel. The
+workflow only uploads Actions artifacts, with no publication channel, and it
+does not call `sync-builders`: source Builders are pinned directly by digest.
+The full matrix behavior of PR and release callers is unchanged.
+
 ## Artifact names
 
 Build inputs and staged results are scoped by run:

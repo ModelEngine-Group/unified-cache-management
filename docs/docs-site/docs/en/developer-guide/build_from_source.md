@@ -41,6 +41,37 @@ Python 3.10 or newer is required by this source tree. Install the engine and
 its device dependencies before building UCM. `--no-build-isolation` below
 uses that environment; it does not install a compatible engine/toolkit for you.
 
+## Build a Wheel with GitHub Actions { #github-actions-wheel }
+
+Developers who only need a build artifact can use the repository's
+**Actions -> UCM Developer Wheel Build -> Run workflow** entry instead of
+preparing a compiler environment locally. The workflow accepts:
+
+| Input | Values | Meaning |
+| --- | --- | --- |
+| Branch | Any branch in the repository, default `develop` | The branch head is resolved to a commit once and that exact commit is built. |
+| Compile type | `all`, `cuda`, `cann-a2`, `cann-a3`, `cann-a5` | `cann-a2`, `cann-a3`, and `cann-a5` select Ascend A2, A3, and A5; `cuda` builds every supported CUDA variant in the selected commit; `all` builds every backend. |
+| Retention days | `1` to `90`, default `14` | How long the run artifacts remain downloadable. |
+
+The workflow uses the selected commit's release metadata and digest-pinned
+Builders, compiles and repairs the Wheels with `auditwheel`, and validates
+Ascend Wheels by installing and importing them in the matching target Runtime.
+It does not publish to PyPI or create a GitHub Release.
+
+Open the completed run and download the `ucm-wheel-<wheel-id>-run-<run-id>`
+artifacts from **Artifacts**. Equivalently, download every Wheel from a run:
+
+```bash
+gh run download <run-id> --repo <owner>/unified-cache-management \
+  --pattern 'ucm-wheel-*' --dir ./ucm-wheels
+```
+
+Each artifact contains the `.whl`, `wheel-result.json`, and the
+`auditwheel-repair.txt` / `auditwheel-show.txt` reports. The
+`ucm-wheel-<wheel-id>-run-<run-id>` name identifies the Python ABI, CPU
+architecture, and backend so the target environment can be matched before
+installation.
+
 ## vLLM on CUDA { #vllm-cuda-platform }
 
 Prepare a vLLM environment for the model and CUDA device you use, then build:

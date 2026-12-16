@@ -1,0 +1,94 @@
+name: UCM Developer Wheel Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: UCM branch whose head commit is built (for example develop or feature/foo)
+        type: string
+        required: true
+        default: develop
+      compile_type:
+        description: Target compile type; all builds every supported backend
+        type: choice
+        options:
+          - all
+          - cuda
+          - cann-a2
+          - cann-a3
+          - cann-a5
+        required: true
+        default: all
+      retention_days:
+        description: Artifact retention in days (1-90)
+        type: number
+        required: false
+        default: 14
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  resolve:
+    name: Resolve branch and compile type
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      source_ref: ${{ steps.resolve.outputs.source_ref }}
+      backends: ${{ steps.resolve.outputs.backends }}
+    steps:
+      - id: resolve
+        name: Resolve the branch head to an immutable commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_BRANCH: ${{ inputs.branch }}
+          COMPILE_TYPE: ${{ inputs.compile_type }}
+          RETENTION_DAYS: ${{ inputs.retention_days }}
+        run: |
+          set -euo pipefail
+          git check-ref-format --branch "${SOURCE_BRANCH}" >/dev/null
+          branch_path="$(jq -rn --arg value "${SOURCE_BRANCH}" '$value | @uri')"
+          source_ref="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${branch_path}" \
+            --jq '.sha')"
+          test -n "${source_ref}"
+          case "${COMPILE_TYPE}" in
+            all) backends="" ;;
+            cuda|cann-a2|cann-a3|cann-a5) backends="${COMPILE_TYPE}" ;;
+            *) echo "Unsupported compile type: ${COMPILE_TYPE}" >&2; exit 2 ;;
+          esac
+          case "${RETENTION_DAYS}" in
+            ''|*[!0-9]*)
+              echo "retention_days must be an integer from 1 to 90" >&2
+              exit 2
+              ;;
+          esac
+          if [ "${RETENTION_DAYS}" -lt 1 ] || [ "${RETENTION_DAYS}" -gt 90 ]; then
+            echo "retention_days must be an integer from 1 to 90" >&2
+            exit 2
+          fi
+          {
+            echo "source_ref=${source_ref}"
+            echo "backends=${backends}"
+          } >>"${GITHUB_OUTPUT}"
+          {
+            echo "### UCM Developer Wheel Build"
+            echo
+            printf -- '- Branch: `%s`\n' "${SOURCE_BRANCH}"
+            printf -- '- Commit: `%s`\n' "${source_ref}"
+            printf -- '- Compile type: `%s`\n' "${COMPILE_TYPE}"
+            echo
+            echo 'Wheels, their metadata, and build evidence are attached to this run as ucm-wheel-<wheel-id>-run-<run-id> artifacts.'
+          } >>"${GITHUB_STEP_SUMMARY}"
+
+  build:
+    name: Native Wheel build
+    needs: resolve
+    permissions:
+      contents: read
+      packages: read
+    uses: ./.github/workflows/_native-wheel-gate.yml
+    with:
+      source_ref: ${{ needs.resolve.outputs.source_ref }}
+      backends: ${{ needs.resolve.outputs.backends }}
+      retention_days: ${{ inputs.retention_days }}
