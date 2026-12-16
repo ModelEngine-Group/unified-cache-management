@@ -4208,36 +4208,36 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
         return True
 
     @staticmethod
-    def _validate_recompute(vllm_config, kv_cache_config, *, request_level=False):
+    def _validate_recompute(
+        vllm_config, kv_cache_config, *, load_async=False, request_level=False
+    ):
+        if (
+            getattr(vllm_config.kv_transfer_config, "kv_load_failure_policy", "fail")
+            != "recompute"
+        ):
+            return
+        if not load_async:
+            raise RuntimeError(
+                "kv_load_failure_policy='recompute' requires async KV loading. "
+                "Use kv_load_failure_policy='fail' for LayerWise, Lite or monitor mode."
+            )
+
         # Block IDs alone cannot identify failed requests across KV groups.
-        supports_failed_recving = request_level and "failed_recving" in getattr(
-            KVConnectorTransferResults, "__dataclass_fields__", {}
-        )
-        if kv_cache_config is not None:
-            kv_cache_groups = kv_cache_config.kv_cache_groups
-            if (
-                kv_cache_groups
-                and len(kv_cache_groups) > 1
-                and not supports_failed_recving
-                and not getattr(
-                    vllm_config.scheduler_config,
-                    "disable_hybrid_kv_cache_manager",
-                    False,
-                )
-                and getattr(
-                    vllm_config.kv_transfer_config,
-                    "kv_load_failure_policy",
-                    "fail",
-                )
-                == "recompute"
-            ):
-                raise RuntimeError(
-                    "UCMConnector does not support "
-                    "kv_load_failure_policy='recompute' with hybrid multi-group "
-                    f"KV cache ({len(kv_cache_groups)} groups): load-failure "
-                    "recompute requires FAWA or HLA Direct with request-level failed_recving support. "
-                    "Use the default kv_load_failure_policy='fail'."
-                )
+        groups = getattr(kv_cache_config, "kv_cache_groups", None)
+        if (
+            groups
+            and len(groups) > 1
+            and not (
+                request_level
+                and "failed_recving"
+                in getattr(KVConnectorTransferResults, "__dataclass_fields__", {})
+            )
+        ):
+            raise RuntimeError(
+                "Multi-group KV cache recompute requires FAWA or HLA Direct "
+                "with request-level failed_recving support. "
+                "Use the default kv_load_failure_policy='fail'."
+            )
 
     def __init__(
         self,
@@ -4398,6 +4398,15 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
         self._validate_recompute(
             vllm_config,
             kv_cache_config,
+            # FAWA and HLA Direct may be selected even with use_layerwise=True.
+            load_async=connector_cls
+            in (
+                UCMDirectConnector,
+                UCMMockConnector,
+                UCMFAWAConnector,
+                UCMHybridLinearAttentionConnector,
+            )
+            or (connector_cls is UCMCPConnector and not use_layerwise),
             request_level=getattr(connector_cls, "supports_failed_recving", False),
         )
         self.connector = connector_cls(vllm_config, role, kv_cache_config)

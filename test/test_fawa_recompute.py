@@ -229,7 +229,9 @@ def test_hla_recompute_checks_final_connector(monkeypatch, mode, protocol, allow
     if allowed:
         assert type(create().connector) is UCMHybridLinearAttentionConnector
     else:
-        with pytest.raises(RuntimeError, match="failed_recving"):
+        with pytest.raises(
+            RuntimeError, match="async" if mode == "layerwise" else "failed_recving"
+        ):
             create()
 
 
@@ -263,3 +265,62 @@ def test_group_failure_drops_stale_metadata_even_for_missing_blocks(cls):
     obj.update_connector_output(SimpleNamespace(kv_connector_worker_meta=meta))
     assert not obj.requests_meta
     assert obj._load_failed_req_ids == {"req"}
+
+
+@pytest.mark.parametrize(
+    "mode,layerwise,policy,allowed",
+    [
+        ("plain", True, "recompute", False),
+        ("plain", False, "recompute", True),
+        ("plain", True, "fail", True),
+        ("cp", True, "recompute", False),
+        ("cp", False, "recompute", True),
+        ("fawa", True, "recompute", True),
+        ("lite", False, "recompute", False),
+        ("monitor", False, "recompute", False),
+    ],
+)
+def test_recompute_requires_async_connector(
+    monkeypatch, mode, layerwise, policy, allowed
+):
+    from ucm.integration.vllm import ucm_connector as ucm
+
+    cfg = test_ucm_connector_metrics._vllm_config(
+        launch_config={
+            "use_layerwise": layerwise,
+            "use_lite": mode == "lite",
+            "use_inference_duration_monitor": mode == "monitor",
+        }
+    )
+    cfg.kv_transfer_config.kv_load_failure_policy = policy
+    cfg.parallel_config.prefill_context_parallel_size = 2 if mode == "cp" else 1
+    cfg.parallel_config.decode_context_parallel_size = 1
+    monkeypatch.setattr(ucm.UCMConnector, "_setup_ucm_metrics", lambda *args: None)
+    monkeypatch.setattr(ucm, "_apply_cuda_indexer_io_config", lambda *args: None)
+    monkeypatch.setattr(
+        UCMFAWAConnector, "can_handle_kv_cache_config", lambda _: mode == "fawa"
+    )
+    monkeypatch.setattr(
+        UCMHybridLinearAttentionConnector, "supports_kv_cache_layout", lambda _: False
+    )
+    monkeypatch.setattr(
+        ucm,
+        "KVConnectorTransferResults",
+        SimpleNamespace(__dataclass_fields__={"failed_recving": object()}),
+    )
+    expected = {"cp": ucm.UCMCPConnector, "fawa": UCMFAWAConnector}.get(
+        mode, ucm.UCMLayerWiseConnector if layerwise else ucm.UCMDirectConnector
+    )
+    monkeypatch.setattr(expected, "__init__", lambda *args: None)
+
+    def create():
+        groups = [object(), object()] if mode == "fawa" else [object()]
+        return ucm.UCMConnector(
+            cfg, ucm.KVConnectorRole.SCHEDULER, SimpleNamespace(kv_cache_groups=groups)
+        )
+
+    if allowed:
+        assert type(create().connector) is expected
+    else:
+        with pytest.raises(RuntimeError, match="async"):
+            create()
