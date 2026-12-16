@@ -26,7 +26,7 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 #include <stdexcept>
-#include <string_view>
+#include <string>
 #include <utility>
 #include <vector>
 #include "proxy_assembler.h"
@@ -194,28 +194,50 @@ decltype(auto) WithoutGil(Call&& call)
     return std::forward<Call>(call)();
 }
 
-/* Read-only view over a bytes or bytearray blob: the one shape every
- * packed array crosses the binding in. The view borrows the caller's
- * buffer and is consumed before the call returns, under the GIL, so a
- * bytearray cannot be resized underneath it. */
-std::string_view AsBlobView(const py::handle& values, const char* what)
-{
-    if (py::isinstance<py::bytes>(values)) { return py::reinterpret_borrow<py::bytes>(values); }
-    if (py::isinstance<py::bytearray>(values)) {
-        return std::string_view(PyByteArray_AS_STRING(values.ptr()),
-                                static_cast<std::size_t>(PyByteArray_GET_SIZE(values.ptr())));
+class BlobView {
+public:
+    BlobView(const py::handle& values, const char* what)
+    {
+        if (::PyObject_GetBuffer(values.ptr(), &buffer_, PyBUF_SIMPLE) != 0) {
+            throw py::type_error(std::string(what) +
+                                 " must be bytes or a C-contiguous numpy array" + FailureReason());
+        }
     }
-    throw py::type_error(std::string(what) + " must be a packed bytes or bytearray blob");
-}
+    ~BlobView() { ::PyBuffer_Release(&buffer_); }
+    BlobView(const BlobView&) = delete;
+    BlobView& operator=(const BlobView&) = delete;
 
-/* Block-id arrays cross the binding as one packed blob: bytes or
- * bytearray holding the 16-byte ids back to back -- a single copy of
- * the caller's b"".join. Anything else is a TypeError. */
+    const char* data() const { return static_cast<const char*>(buffer_.buf); }
+    std::size_t size() const { return static_cast<std::size_t>(buffer_.len); }
+
+private:
+    static std::string FailureReason()
+    {
+        PyObject* type = nullptr;
+        PyObject* value = nullptr;
+        PyObject* trace = nullptr;
+        ::PyErr_Fetch(&type, &value, &trace);
+        std::string reason;
+        if (value != nullptr) {
+            if (PyObject* text = ::PyObject_Str(value)) {
+                if (const char* utf8 = ::PyUnicode_AsUTF8(text)) { reason = utf8; }
+                ::Py_DECREF(text);
+            }
+        }
+        ::Py_XDECREF(type);
+        ::Py_XDECREF(value);
+        ::Py_XDECREF(trace);
+        return reason.empty() ? reason : ": " + reason;
+    }
+
+    Py_buffer buffer_{};
+};
+
 std::vector<BlockId> ToBlockIdVector(const py::handle& ids)
 {
     static_assert(sizeof(BlockId) == 16, "the packed fast path copies raw 16-byte blocks");
 
-    const std::string_view data = AsBlobView(ids, "block ids");
+    const BlobView data(ids, "block ids");
     if (data.size() % sizeof(BlockId) != 0) {
         throw py::value_error("packed block ids: length must be a multiple of 16 bytes");
     }
@@ -247,9 +269,9 @@ JobDescriptor PackedJob(const py::handle& blockIds, const py::handle& pointers,
     std::vector<BlockId> ids = ToBlockIdVector(blockIds);
     const std::size_t n = ids.size();
 
-    const std::string_view pointerData = AsBlobView(pointers, "pointers");
-    const std::string_view sizeData = AsBlobView(sizes, "sizes");
-    const std::string_view offsetData = AsBlobView(offsets, "offsets");
+    const BlobView pointerData(pointers, "pointers");
+    const BlobView sizeData(sizes, "sizes");
+    const BlobView offsetData(offsets, "offsets");
     if (pointerData.size() % sizeof(std::uint64_t) != 0 ||
         sizeData.size() % sizeof(std::uint64_t) != 0 ||
         offsetData.size() % sizeof(std::uint64_t) != 0) {
