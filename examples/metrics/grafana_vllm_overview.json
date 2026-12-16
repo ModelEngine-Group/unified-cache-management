@@ -59,7 +59,7 @@
       "id": 2,
       "type": "stat",
       "title": "请求总数（Total）",
-      "description": "【含义】所选范围内已完成的请求总数，不含运行中和排队中的请求。\n【计算】sum(increase(vllm:e2e_request_latency_seconds_count[$__range]))。\n【判读】这是区间累计值，会随时间范围变化。",
+      "description": "【含义】所选范围内已完成的请求总数，不含运行中和排队中的请求。\n【计算】sum(increase(vllm:e2e_request_latency_seconds_count[$__range]))，四舍五入取整。\n【判读】这是区间累计值，会随时间范围变化。",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -77,7 +77,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum(increase(vllm:e2e_request_latency_seconds_count{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\"}[$__range]))",
+          "expr": "round(sum(increase(vllm:e2e_request_latency_seconds_count{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\"}[$__range])))",
           "legendFormat": "",
           "refId": "A",
           "instant": false,
@@ -115,7 +115,7 @@
             ]
           },
           "unit": "count:",
-          "decimals": 1
+          "decimals": 0
         },
         "overrides": []
       }
@@ -264,7 +264,7 @@
       "id": 53,
       "type": "stat",
       "title": "输入 Token 总量",
-      "description": "【含义】所选范围内服务处理的输入 Token 累计量（Input Tokens）。\n【计算】sum(increase(vllm:prompt_tokens_total[$__range]))。\n【判读】这是区间累计量；单位时间的处理速度见请求吞吐相关卡片。",
+      "description": "【含义】所选范围内服务处理的输入 Token 累计量（Input Tokens）。\n【计算】sum(increase(vllm:prompt_tokens_total[$__range]))，四舍五入取整。\n【判读】这是区间累计量；单位时间的处理速度见请求吞吐相关卡片。",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -282,7 +282,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum(increase(vllm:prompt_tokens_total{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\"}[$__range]))",
+          "expr": "round(sum(increase(vllm:prompt_tokens_total{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\"}[$__range])))",
           "legendFormat": "",
           "refId": "A",
           "instant": false,
@@ -320,7 +320,7 @@
             ]
           },
           "unit": "count:",
-          "decimals": 1
+          "decimals": 0
         },
         "overrides": []
       }
@@ -329,7 +329,7 @@
       "id": 54,
       "type": "stat",
       "title": "输出 Token 总量",
-      "description": "【含义】所选范围内服务生成的输出 Token 累计量（Output Tokens）。\n【计算】sum(increase(vllm:generation_tokens_total[$__range]))。\n【判读】这是区间累计量，不等于当前输出吞吐。",
+      "description": "【含义】所选范围内服务生成的输出 Token 累计量（Output Tokens）。\n【计算】sum(increase(vllm:generation_tokens_total[$__range]))，四舍五入取整。\n【判读】这是区间累计量，不等于当前输出吞吐。",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -347,7 +347,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum(increase(vllm:generation_tokens_total{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\"}[$__range]))",
+          "expr": "round(sum(increase(vllm:generation_tokens_total{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\"}[$__range])))",
           "legendFormat": "",
           "refId": "A",
           "instant": false,
@@ -385,7 +385,7 @@
             ]
           },
           "unit": "count:",
-          "decimals": 1
+          "decimals": 0
         },
         "overrides": []
       }
@@ -1730,7 +1730,7 @@
       "id": 28,
       "type": "piechart",
       "title": "缓存命中分布（选中区间）",
-      "description": "【含义】所选范围内全部被查询 prompt Token 的缓存去向。\n【计算】本地 / 外部 = Σincrease(对应 counter[$__range])；未命中 = clamp_min(queries − 本地 − 外部, 0)。\n【判读】统计单位是 Token，不是请求数；三片共用同一批 queries。",
+      "description": "【含义】所选范围内全部被查询 prompt Token 的缓存去向。\n【计算】本地 / 外部 = Σincrease(对应 counter[$__range])；未命中 = clamp_min(queries − 本地 − 外部, 0)；均四舍五入取整。\n【判读】统计单位是 Token，不是请求数；三片共用同一批 queries。",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -1748,7 +1748,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum(increase(vllm:prefix_cache_hits_total{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\"}[$__range]))",
+          "expr": "round(sum(increase(vllm:prefix_cache_hits_total{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\"}[$__range])))",
           "legendFormat": "本地 HBM 命中",
           "refId": "A",
           "instant": true,
@@ -1760,7 +1760,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum(increase(vllm:external_prefix_cache_hits_total{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\"}[$__range]))",
+          "expr": "round(sum(increase(vllm:external_prefix_cache_hits_total{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\"}[$__range])))",
           "legendFormat": "外部缓存命中",
           "refId": "B",
           "instant": true,
@@ -1772,7 +1772,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "clamp_min(sum(increase(vllm:prefix_cache_queries_total{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\"}[$__range])) - sum(increase(vllm:prefix_cache_hits_total{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\"}[$__range])) - (sum(increase(vllm:external_prefix_cache_hits_total{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\"}[$__range])) or vector(0)), 0)",
+          "expr": "round(clamp_min(sum(increase(vllm:prefix_cache_queries_total{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\"}[$__range])) - sum(increase(vllm:prefix_cache_hits_total{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\"}[$__range])) - (sum(increase(vllm:external_prefix_cache_hits_total{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\"}[$__range])) or vector(0)), 0))",
           "legendFormat": "未命中",
           "refId": "C",
           "instant": true,
@@ -1815,7 +1815,7 @@
           },
           "mappings": [],
           "unit": "count:",
-          "decimals": 1,
+          "decimals": 0,
           "custom": {
             "hideFrom": {
               "legend": false,
@@ -2479,7 +2479,7 @@
       "id": 21,
       "type": "piechart",
       "title": "输入 Token 长度分布（选中区间）",
-      "description": "【含义】所选范围内不同输入 Token 长度区间的请求数与占比。\n【计算】每片 = increase(le=hi[$__range]) − increase(le=lo[$__range])，区间为 (lo,hi]。\n【判读】这是请求数分布，不是 Token 数；颜色与右侧趋势一一对应。",
+      "description": "【含义】所选范围内不同输入 Token 长度区间的请求数与占比。\n【计算】每片 = increase(le=hi[$__range]) − increase(le=lo[$__range])，区间为 (lo,hi]，各片四舍五入取整。\n【判读】这是请求数分布，不是 Token 数；颜色与右侧趋势一一对应。",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -2497,7 +2497,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "(sum(increase(vllm:request_prompt_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=~\"1000(\\\\.0)?\"}[$__range])) or sum(increase(vllm:request_prompt_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=\"+Inf\"}[$__range])))",
+          "expr": "round((sum(increase(vllm:request_prompt_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=~\"1000(\\\\.0)?\"}[$__range])) or sum(increase(vllm:request_prompt_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=\"+Inf\"}[$__range]))))",
           "legendFormat": "≤1k",
           "refId": "A",
           "instant": true,
@@ -2509,7 +2509,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "clamp_min((sum(increase(vllm:request_prompt_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=~\"10000(\\\\.0)?\"}[$__range])) or sum(increase(vllm:request_prompt_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=\"+Inf\"}[$__range]))) - sum(increase(vllm:request_prompt_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=~\"1000(\\\\.0)?\"}[$__range])), 0)",
+          "expr": "round(clamp_min((sum(increase(vllm:request_prompt_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=~\"10000(\\\\.0)?\"}[$__range])) or sum(increase(vllm:request_prompt_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=\"+Inf\"}[$__range]))) - sum(increase(vllm:request_prompt_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=~\"1000(\\\\.0)?\"}[$__range])), 0))",
           "legendFormat": "1k-10k",
           "refId": "B",
           "instant": true,
@@ -2521,7 +2521,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "clamp_min((sum(increase(vllm:request_prompt_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=~\"50000(\\\\.0)?\"}[$__range])) or sum(increase(vllm:request_prompt_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=\"+Inf\"}[$__range]))) - sum(increase(vllm:request_prompt_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=~\"10000(\\\\.0)?\"}[$__range])), 0)",
+          "expr": "round(clamp_min((sum(increase(vllm:request_prompt_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=~\"50000(\\\\.0)?\"}[$__range])) or sum(increase(vllm:request_prompt_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=\"+Inf\"}[$__range]))) - sum(increase(vllm:request_prompt_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=~\"10000(\\\\.0)?\"}[$__range])), 0))",
           "legendFormat": "10k-50k",
           "refId": "C",
           "instant": true,
@@ -2533,7 +2533,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "clamp_min((sum(increase(vllm:request_prompt_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=~\"200000(\\\\.0)?\"}[$__range])) or sum(increase(vllm:request_prompt_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=\"+Inf\"}[$__range]))) - sum(increase(vllm:request_prompt_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=~\"50000(\\\\.0)?\"}[$__range])), 0)",
+          "expr": "round(clamp_min((sum(increase(vllm:request_prompt_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=~\"200000(\\\\.0)?\"}[$__range])) or sum(increase(vllm:request_prompt_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=\"+Inf\"}[$__range]))) - sum(increase(vllm:request_prompt_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=~\"50000(\\\\.0)?\"}[$__range])), 0))",
           "legendFormat": "50k-200k",
           "refId": "D",
           "instant": true,
@@ -2545,7 +2545,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "clamp_min((sum(increase(vllm:request_prompt_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=~\"500000(\\\\.0)?\"}[$__range])) or sum(increase(vllm:request_prompt_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=\"+Inf\"}[$__range]))) - sum(increase(vllm:request_prompt_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=~\"200000(\\\\.0)?\"}[$__range])), 0)",
+          "expr": "round(clamp_min((sum(increase(vllm:request_prompt_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=~\"500000(\\\\.0)?\"}[$__range])) or sum(increase(vllm:request_prompt_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=\"+Inf\"}[$__range]))) - sum(increase(vllm:request_prompt_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=~\"200000(\\\\.0)?\"}[$__range])), 0))",
           "legendFormat": "200k-500k",
           "refId": "E",
           "instant": true,
@@ -2557,7 +2557,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "clamp_min((sum(increase(vllm:request_prompt_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=~\"1000000(\\\\.0)?\"}[$__range])) or sum(increase(vllm:request_prompt_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=\"+Inf\"}[$__range]))) - sum(increase(vllm:request_prompt_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=~\"500000(\\\\.0)?\"}[$__range])), 0)",
+          "expr": "round(clamp_min((sum(increase(vllm:request_prompt_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=~\"1000000(\\\\.0)?\"}[$__range])) or sum(increase(vllm:request_prompt_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=\"+Inf\"}[$__range]))) - sum(increase(vllm:request_prompt_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=~\"500000(\\\\.0)?\"}[$__range])), 0))",
           "legendFormat": "500k-1M",
           "refId": "F",
           "instant": true,
@@ -2569,7 +2569,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "clamp_min(sum(increase(vllm:request_prompt_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=\"+Inf\"}[$__range])) - sum(increase(vllm:request_prompt_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=~\"1000000(\\\\.0)?\"}[$__range])), 0)",
+          "expr": "round(clamp_min(sum(increase(vllm:request_prompt_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=\"+Inf\"}[$__range])) - sum(increase(vllm:request_prompt_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=~\"1000000(\\\\.0)?\"}[$__range])), 0))",
           "legendFormat": ">1M",
           "refId": "G",
           "instant": true,
@@ -2611,7 +2611,7 @@
           },
           "mappings": [],
           "unit": "count:",
-          "decimals": 1,
+          "decimals": 0,
           "min": 0,
           "custom": {
             "hideFrom": {
@@ -3020,7 +3020,7 @@
       "id": 22,
       "type": "piechart",
       "title": "输出 Token 长度分布（选中区间）",
-      "description": "【含义】所选范围内不同输出 Token 长度区间的请求数与占比。\n【计算】每片 = increase(le=hi[$__range]) − increase(le=lo[$__range])，区间为 (lo,hi]；≤1k 细分为 ≤100 / 100–200 / 200–500 / 500–1k。\n【判读】细分边界来自 vLLM 原生 1/2/5 桶；输出变长时可对照 E2E、TPOT 和 KVCache，颜色与右侧趋势一致。",
+      "description": "【含义】所选范围内不同输出 Token 长度区间的请求数与占比。\n【计算】每片 = increase(le=hi[$__range]) − increase(le=lo[$__range])，区间为 (lo,hi]；≤1k 细分为 ≤100 / 100–200 / 200–500 / 500–1k；各片四舍五入取整。\n【判读】细分边界来自 vLLM 原生 1/2/5 桶；输出变长时可对照 E2E、TPOT 和 KVCache，颜色与右侧趋势一致。",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -3038,7 +3038,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "(sum(increase(vllm:request_generation_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=~\"100(\\\\.0)?\"}[$__range])) or sum(increase(vllm:request_generation_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=\"+Inf\"}[$__range])))",
+          "expr": "round((sum(increase(vllm:request_generation_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=~\"100(\\\\.0)?\"}[$__range])) or sum(increase(vllm:request_generation_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=\"+Inf\"}[$__range]))))",
           "legendFormat": "≤100",
           "refId": "A",
           "instant": true,
@@ -3050,7 +3050,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "clamp_min((sum(increase(vllm:request_generation_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=~\"200(\\\\.0)?\"}[$__range])) or sum(increase(vllm:request_generation_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=\"+Inf\"}[$__range]))) - sum(increase(vllm:request_generation_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=~\"100(\\\\.0)?\"}[$__range])), 0)",
+          "expr": "round(clamp_min((sum(increase(vllm:request_generation_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=~\"200(\\\\.0)?\"}[$__range])) or sum(increase(vllm:request_generation_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=\"+Inf\"}[$__range]))) - sum(increase(vllm:request_generation_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=~\"100(\\\\.0)?\"}[$__range])), 0))",
           "legendFormat": "100-200",
           "refId": "B",
           "instant": true,
@@ -3062,7 +3062,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "clamp_min((sum(increase(vllm:request_generation_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=~\"500(\\\\.0)?\"}[$__range])) or sum(increase(vllm:request_generation_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=\"+Inf\"}[$__range]))) - sum(increase(vllm:request_generation_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=~\"200(\\\\.0)?\"}[$__range])), 0)",
+          "expr": "round(clamp_min((sum(increase(vllm:request_generation_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=~\"500(\\\\.0)?\"}[$__range])) or sum(increase(vllm:request_generation_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=\"+Inf\"}[$__range]))) - sum(increase(vllm:request_generation_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=~\"200(\\\\.0)?\"}[$__range])), 0))",
           "legendFormat": "200-500",
           "refId": "C",
           "instant": true,
@@ -3074,7 +3074,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "clamp_min((sum(increase(vllm:request_generation_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=~\"1000(\\\\.0)?\"}[$__range])) or sum(increase(vllm:request_generation_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=\"+Inf\"}[$__range]))) - sum(increase(vllm:request_generation_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=~\"500(\\\\.0)?\"}[$__range])), 0)",
+          "expr": "round(clamp_min((sum(increase(vllm:request_generation_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=~\"1000(\\\\.0)?\"}[$__range])) or sum(increase(vllm:request_generation_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=\"+Inf\"}[$__range]))) - sum(increase(vllm:request_generation_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=~\"500(\\\\.0)?\"}[$__range])), 0))",
           "legendFormat": "500-1k",
           "refId": "D",
           "instant": true,
@@ -3086,7 +3086,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "clamp_min((sum(increase(vllm:request_generation_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=~\"10000(\\\\.0)?\"}[$__range])) or sum(increase(vllm:request_generation_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=\"+Inf\"}[$__range]))) - sum(increase(vllm:request_generation_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=~\"1000(\\\\.0)?\"}[$__range])), 0)",
+          "expr": "round(clamp_min((sum(increase(vllm:request_generation_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=~\"10000(\\\\.0)?\"}[$__range])) or sum(increase(vllm:request_generation_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=\"+Inf\"}[$__range]))) - sum(increase(vllm:request_generation_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=~\"1000(\\\\.0)?\"}[$__range])), 0))",
           "legendFormat": "1k-10k",
           "refId": "E",
           "instant": true,
@@ -3098,7 +3098,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "clamp_min((sum(increase(vllm:request_generation_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=~\"50000(\\\\.0)?\"}[$__range])) or sum(increase(vllm:request_generation_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=\"+Inf\"}[$__range]))) - sum(increase(vllm:request_generation_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=~\"10000(\\\\.0)?\"}[$__range])), 0)",
+          "expr": "round(clamp_min((sum(increase(vllm:request_generation_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=~\"50000(\\\\.0)?\"}[$__range])) or sum(increase(vllm:request_generation_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=\"+Inf\"}[$__range]))) - sum(increase(vllm:request_generation_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=~\"10000(\\\\.0)?\"}[$__range])), 0))",
           "legendFormat": "10k-50k",
           "refId": "F",
           "instant": true,
@@ -3110,7 +3110,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "clamp_min((sum(increase(vllm:request_generation_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=~\"200000(\\\\.0)?\"}[$__range])) or sum(increase(vllm:request_generation_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=\"+Inf\"}[$__range]))) - sum(increase(vllm:request_generation_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=~\"50000(\\\\.0)?\"}[$__range])), 0)",
+          "expr": "round(clamp_min((sum(increase(vllm:request_generation_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=~\"200000(\\\\.0)?\"}[$__range])) or sum(increase(vllm:request_generation_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=\"+Inf\"}[$__range]))) - sum(increase(vllm:request_generation_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=~\"50000(\\\\.0)?\"}[$__range])), 0))",
           "legendFormat": "50k-200k",
           "refId": "G",
           "instant": true,
@@ -3122,7 +3122,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "clamp_min(sum(increase(vllm:request_generation_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=\"+Inf\"}[$__range])) - sum(increase(vllm:request_generation_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=~\"200000(\\\\.0)?\"}[$__range])), 0)",
+          "expr": "round(clamp_min(sum(increase(vllm:request_generation_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=\"+Inf\"}[$__range])) - sum(increase(vllm:request_generation_tokens_bucket{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\", le=~\"200000(\\\\.0)?\"}[$__range])), 0))",
           "legendFormat": ">200k",
           "refId": "H",
           "instant": true,
@@ -3164,7 +3164,7 @@
           },
           "mappings": [],
           "unit": "count:",
-          "decimals": 1,
+          "decimals": 0,
           "min": 0,
           "custom": {
             "hideFrom": {
@@ -4593,7 +4593,7 @@
       "id": 44,
       "type": "piechart",
       "title": "投机 Token 接受分布（选中区间）",
-      "description": "【含义】所选范围内草稿 Token 被接受与未接受的数量。\n【计算】接受 = Σincrease(accepted[$__range])；未接受 = clamp_min(Σincrease(draft[$__range]) − 接受, 0)。\n【判读】接受率高不等于端到端加速；缺少统一草稿轮数来源时不展示每轮平均接受 Token 数。",
+      "description": "【含义】所选范围内草稿 Token 被接受与未接受的数量。\n【计算】接受 = Σincrease(accepted[$__range])；未接受 = clamp_min(Σincrease(draft[$__range]) − 接受, 0)；均四舍五入取整。\n【判读】接受率高不等于端到端加速；缺少统一草稿轮数来源时不展示每轮平均接受 Token 数。",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -4611,7 +4611,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum(increase(vllm:spec_decode_num_accepted_tokens_total{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\"}[$__range]))",
+          "expr": "round(sum(increase(vllm:spec_decode_num_accepted_tokens_total{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\"}[$__range])))",
           "legendFormat": "接受",
           "refId": "A",
           "instant": true,
@@ -4623,7 +4623,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "clamp_min(sum(increase(vllm:spec_decode_num_draft_tokens_total{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\"}[$__range])) - sum(increase(vllm:spec_decode_num_accepted_tokens_total{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\"}[$__range])), 0)",
+          "expr": "round(clamp_min(sum(increase(vllm:spec_decode_num_draft_tokens_total{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\"}[$__range])) - sum(increase(vllm:spec_decode_num_accepted_tokens_total{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\"}[$__range])), 0))",
           "legendFormat": "未接受",
           "refId": "B",
           "instant": true,
@@ -4666,7 +4666,7 @@
           },
           "mappings": [],
           "unit": "count:",
-          "decimals": 1,
+          "decimals": 0,
           "min": 0,
           "custom": {
             "hideFrom": {
@@ -5423,7 +5423,7 @@
       "id": 26,
       "type": "piechart",
       "title": "请求完成原因分布（选中区间）",
-      "description": "【含义】所选范围内已完成请求的 finished_reason 构成。\n【计算】sum by(finished_reason)(increase(request_success_total[$__range]))。\n【判读】stop/length 正常；abort 可能是客户端取消，error 才使用红色。该指标不是 HTTP 状态码分布。",
+      "description": "【含义】所选范围内已完成请求的 finished_reason 构成。\n【计算】sum by(finished_reason)(increase(request_success_total[$__range]))，四舍五入取整。\n【判读】stop/length 正常；abort 可能是客户端取消，error 才使用红色。该指标不是 HTTP 状态码分布。",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -5441,7 +5441,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum by(finished_reason) (increase(vllm:request_success_total{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\"}[$__range]))",
+          "expr": "round(sum by(finished_reason) (increase(vllm:request_success_total{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\"}[$__range])))",
           "legendFormat": "{{finished_reason}}",
           "refId": "A",
           "instant": true,
@@ -5485,7 +5485,7 @@
           },
           "mappings": [],
           "unit": "count:",
-          "decimals": 1,
+          "decimals": 0,
           "custom": {
             "hideFrom": {
               "legend": false,
@@ -5951,7 +5951,7 @@
       "id": 41,
       "type": "table",
       "title": "DP Engine 关键指标（选中区间）",
-      "description": "【含义】每行一个 instance × Engine，用于比较负载、缓存收益和延迟差异。\n【计算】区间量使用 increase[$__range]；TTFT/TPOT/E2E 均值均来自各自直方图 _sum ÷ _count；瞬时值取最后样本。\n【判读】Engine 峰值不能相加代替全局峰值；实例标识保持单行，表格内可查看完整值。",
+      "description": "【含义】每行一个 instance × Engine，用于比较负载、缓存收益和延迟差异。\n【计算】区间量使用 increase[$__range]；TTFT/TPOT/E2E 均值均来自各自直方图 _sum ÷ _count；瞬时值取最后样本；请求数四舍五入取整。\n【判读】Engine 峰值不能相加代替全局峰值；实例标识保持单行，表格内可查看完整值。",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -5969,7 +5969,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum by (instance, engine) (increase(vllm:e2e_request_latency_seconds_count{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\"}[$__range]))",
+          "expr": "round(sum by (instance, engine) (increase(vllm:e2e_request_latency_seconds_count{model_name=~\"$model_name\", job=~\"$job\", instance=~\"$instance\"}[$__range])))",
           "legendFormat": "请求数",
           "refId": "A",
           "instant": true,

@@ -24,6 +24,7 @@
 #include "parser_common.h"
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <limits>
 #include <sstream>
 #include <stdexcept>
@@ -35,6 +36,18 @@ namespace {
 std::uint64_t ParseUnsignedConfigValue(const std::string& value, std::size_t* consumed)
 {
     return std::stoull(value, consumed, 0);
+}
+
+template <typename Integer>
+bool TryParseDecimalInteger(const std::string& text, Integer& value)
+{
+    if (text.empty()) { return false; }
+    Integer parsed{};
+    const auto* end = text.data() + text.size();
+    const auto [rest, error] = std::from_chars(text.data(), end, parsed);
+    if (error != std::errc{} || rest != end) { return false; }
+    value = parsed;
+    return true;
 }
 
 void ApplyTransportEndpointField(NodeEndpoint& endpoint, const std::string& key,
@@ -139,6 +152,30 @@ std::string GetConfigAttr(const TransportConfig& config, std::initializer_list<c
 std::string GetEndpointAttr(const NodeEndpoint* endpoint, std::initializer_list<const char*> names)
 {
     return endpoint == nullptr ? std::string{} : GetAttr(endpoint->attrs, names);
+}
+
+bool TryParseConfigInteger(const std::string& text, std::uint64_t& value)
+{
+    return TryParseDecimalInteger(text, value);
+}
+
+bool TryParseConfigInteger(const std::string& text, std::uint32_t& value)
+{
+    return TryParseDecimalInteger(text, value);
+}
+
+bool TryParseConfigBool(const std::string& text, bool& value)
+{
+    const auto lower = ToLower(text);
+    if (lower == "1" || lower == "true") {
+        value = true;
+        return true;
+    }
+    if (lower == "0" || lower == "false") {
+        value = false;
+        return true;
+    }
+    return false;
 }
 
 Protocol ParseConfigProtocol(std::string value)
