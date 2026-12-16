@@ -157,7 +157,7 @@ printf '{"mode": "disabled"}' > "$CTRL.tmp" && mv "$CTRL.tmp" "$CTRL"
 - The control file accepts JSON `{"mode": "enabled"|"disabled"}`, JSON `{"enabled": true|false}`, or a bare string.
 - Invalid or half-written content is ignored; the previous mode is kept and the file is retried on the next poll tick. The bounded `connector_runtime_mode_control_read_errors_total` counter records failures.
 - If the file disappears, the last observed mode is kept. If the file exists at startup it is applied immediately (before the first poll interval), so a mode set before a restart persists until changed or the file is removed and the engine restarts.
-- Each scheduler process writes `<control_file>.status.d/<pid>.json` with the observed mode, connector name, engine id and liveness heartbeat. Status files from dead processes are ignored automatically. These files are internal; use the GET endpoint instead of parsing them.
+- Each scheduler process writes `<control_file>.status.d/<host>_<pid>.json` with the observed mode, connector name, engine id and liveness heartbeat. Same-host status files from dead processes are ignored immediately; records from another host fall back to heartbeat expiry. These files are internal; use the GET endpoint instead of parsing them.
 
 ## Observability
 

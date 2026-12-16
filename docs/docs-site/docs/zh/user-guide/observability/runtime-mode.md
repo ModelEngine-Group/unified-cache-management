@@ -156,7 +156,7 @@ printf '{"mode": "disabled"}' > "$CTRL.tmp" && mv "$CTRL.tmp" "$CTRL"
 - 控制文件支持 JSON `{"mode": "enabled"|"disabled"}`、`{"enabled": true|false}` 或裸字符串。
 - 非法或只写了一半的内容会被忽略：保持上一次观测到的模式，并在下一次轮询重试；失败会计入 `connector_runtime_mode_control_read_errors_total`。
 - 控制文件消失时保持最后一次观测到的模式。若启动时控制文件已存在，会在第一次轮询间隔之前立即生效，因此重启前设置的模式会保留，直到被修改或删除文件后重启。
-- 每个调度进程会写 `<control_file>.status.d/<pid>.json`，记录观察到的模式、连接器名称、engine id 与存活心跳；已退出进程的状态文件会被自动忽略。这些是内部文件，建议通过 GET 接口查询。
+- 每个调度进程会写 `<control_file>.status.d/<host>_<pid>.json`，记录观察到的模式、连接器名称、engine id 与存活心跳；同一主机上已退出进程的状态文件会被立即忽略，来自其它主机的记录则按心跳过期判断。这些是内部文件，建议通过 GET 接口查询。
 
 ## 可观测性
 

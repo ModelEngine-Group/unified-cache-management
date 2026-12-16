@@ -202,10 +202,21 @@ def runtime_status_dir(control_file: str) -> str:
     return f"{control_file}{STATUS_DIR_SUFFIX}"
 
 
-def runtime_status_file(control_file: str, pid: Optional[int] = None) -> str:
-    """Path of one scheduler process's status/ack record."""
+def runtime_status_file(
+    control_file: str,
+    pid: Optional[int] = None,
+    host: Optional[str] = None,
+) -> str:
+    """Path of one scheduler process's status/ack record.
+
+    The host is part of the file name because a control file can live on a
+    shared filesystem mounted by several hosts; two hosts may legitimately
+    have the same pid.
+    """
     owner = os.getpid() if pid is None else int(pid)
-    return os.path.join(runtime_status_dir(control_file), f"{owner}.json")
+    hostname = socket.gethostname() if host is None else str(host)
+    safe_host = re.sub(r"[^A-Za-z0-9._-]", "_", hostname) or "host"
+    return os.path.join(runtime_status_dir(control_file), f"{safe_host}_{owner}.json")
 
 
 def read_runtime_control_file(control_file: Optional[str]) -> Optional[UCMRuntimeMode]:
@@ -460,7 +471,7 @@ def read_runtime_statuses(
                 ),
             }
         )
-        key = pid if pid > 0 else path
+        key = (str(payload.get("host") or ""), pid) if pid > 0 else path
         previous = records.get(key)
         if previous is None or record["updated_at"] >= previous["updated_at"]:
             records[key] = record
