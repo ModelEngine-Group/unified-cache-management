@@ -126,7 +126,7 @@ The switch is read at the scheduler's UCM lookup decision point (`get_num_new_ma
 Runtime control settings are optional and live at the root of the UCM launch config (the YAML file referenced by `kv_connector_extra_config.UCM_CONFIG_FILE`, or inline `kv_connector_extra_config`). If you do not need to change the defaults, omit the whole section:
 
 ```yaml
-runtime_mode: "enabled"              # enabled | disabled; initial mode before a control file exists
+runtime_mode: "enabled"              # enabled | disabled; startup fallback when no valid control file exists
 runtime_control_enabled: true        # false pins runtime_mode and disables the HTTP switch
 runtime_control_poll_interval_s: 1.0
 # runtime_control_file: /shared/ucm_runtime.json
@@ -136,12 +136,19 @@ runtime_control_poll_interval_s: 1.0
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `runtime_mode` | `enabled` | Initial mode. Used when no control file exists. |
+| `runtime_mode` | `enabled` | Startup fallback mode (not the current mode). Used only when the control file is missing or invalid at engine start. An existing valid control file takes precedence. |
 | `runtime_control_enabled` | `true` | Set to `false` to pin the mode to `runtime_mode`; GET reports `controllable: false`, POST returns 409. |
 | `runtime_control_file` | per-engine temp file | Explicit control-file path. An empty string disables polling (same effect as `runtime_control_enabled: false`). Precedence: this option > `UCM_RUNTIME_CONTROL_FILE` environment variable > `<system temp>/ucm_runtime_control_<engine_id>.json`. |
-| `runtime_control_poll_interval_s` | `1.0` | Scheduler polling interval in seconds. Zero or negative/invalid values fall back to 1.0 (zero itself is accepted for tests and tight polling). |
+| `runtime_control_poll_interval_s` | `1.0` | Scheduler-side polling interval in seconds. Negative or invalid (non-finite) values fall back to `1.0`. `0` is accepted and polls on every scheduler callback; use it only for tests/tight polling, not production. |
 
 `UCM_RUNTIME_CONTROL_FILE` is a process-wide fallback used only when the launch config does not set `runtime_control_file`. Setting it in a shared environment makes all engines on that host use the same file.
+
+### How startup fallback, deletion and polling work
+
+- `runtime_mode` is **not** the current state. At engine start, the scheduler controller first applies an existing, valid control file. Only when that file is absent (or invalid) does it start in `runtime_mode` (default `enabled`).
+- If the control file is **deleted while the engine is running**, the controller keeps the last observed mode; it does **not** revert to `runtime_mode` and does not clear caches. Recreating the file with a valid mode is picked up on the next poll tick. After a restart with no control file, the engine starts in `runtime_mode` again.
+- `runtime_control_poll_interval_s` exists because the API server and engine-core scheduler are separate processes; polling a shared file is the portable way to propagate the switch without adding an RPC channel or port. A larger value lowers the frequency of file checks but delays switch convergence (a `POST` with `wait` shorter than the interval may return `202 pending`). A smaller value makes switches converge faster at the cost of more frequent filesystem checks. **`0` means poll on every scheduler callback** — useful for tests, not recommended in production.
+- Overhead at the default `1.0 s` is negligible: each relevant scheduler callback performs one monotonic-clock check and returns when not due; at most once per interval the controller calls `stat()` on a local file, and only a changed (mtime, size) signature triggers a JSON read and a status write. Worker processes do not poll at all. One small check on the scheduler hot path is the only inference-path cost; the `wait` query parameter controls how long the HTTP request waits and is independent of polling frequency.
 
 ### Control file and status files
 
@@ -157,7 +164,7 @@ printf '{"mode": "disabled"}' > "$CTRL.tmp" && mv "$CTRL.tmp" "$CTRL"
 
 - The control file accepts JSON `{"mode": "enabled"|"disabled"}`, JSON `{"enabled": true|false}`, or a bare string.
 - Invalid or half-written content is ignored; the previous mode is kept and the file is retried on the next poll tick. The bounded `connector_runtime_mode_control_read_errors_total` counter records failures.
-- If the file disappears, the last observed mode is kept. If the file exists at startup it is applied immediately (before the first poll interval), so a mode set before a restart persists until changed or the file is removed and the engine restarts.
+- If the file disappears while running, the last observed mode is kept. If the file exists at startup it is applied immediately (before the first poll interval), so a mode set before a restart persists until the file is changed or removed and the engine restarts.
 - Each scheduler process writes `<control_file>.status.d/<host>_<pid>.json` with the observed mode, connector name, engine id and liveness heartbeat. Same-host status files from dead processes are ignored immediately; records from another host fall back to heartbeat expiry. These files are internal; use the GET endpoint instead of parsing them.
 
 ## Observability

@@ -14,7 +14,7 @@
 # <system temp>/ucm_runtime_control_<engine_id>.json; the engine's HTTP API
 # exposes it as GET/POST /v1/ucm/runtime_mode. See the user guide:
 # docs/docs-site/docs/en/user-guide/observability/runtime-mode.md
-# runtime_mode: "enabled"             # enabled | disabled (initial value)
+# runtime_mode: "enabled"             # enabled | disabled (startup fallback without a valid control file)
 # runtime_control_enabled: true       # false pins runtime_mode
 # runtime_control_file: /shared/ucm_runtime.json
 #                                     # optional; omit for the default per-engine temp file

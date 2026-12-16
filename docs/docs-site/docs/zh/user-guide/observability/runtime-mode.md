@@ -125,7 +125,7 @@ curl -s -X POST 'http://127.0.0.1:8000/v1/ucm/runtime_mode?engine_id=engine-0' \
 以下字段是可选的，位于 UCM 启动配置（`kv_connector_extra_config.UCM_CONFIG_FILE` 指向的 YAML，或内联的 `kv_connector_extra_config`）根级。不需要修改默认值时，整段可以省略：
 
 ```yaml
-runtime_mode: "enabled"              # enabled | disabled；控制文件不存在时的初始模式
+runtime_mode: "enabled"              # enabled | disabled；启动时没有有效控制文件时的兜底模式
 runtime_control_enabled: true        # false 会固定 runtime_mode，并禁用 HTTP 开关
 runtime_control_poll_interval_s: 1.0
 # runtime_control_file: /shared/ucm_runtime.json
@@ -135,12 +135,19 @@ runtime_control_poll_interval_s: 1.0
 
 | 配置项 | 默认值 | 说明 |
 | --- | --- | --- |
-| `runtime_mode` | `enabled` | 初始模式；控制文件不存在时使用。 |
+| `runtime_mode` | `enabled` | **启动兜底模式，不是当前模式**。仅在引擎启动时控制文件不存在或内容无效时使用；启动时已有有效控制文件则以文件内容为准。 |
 | `runtime_control_enabled` | `true` | 设为 `false` 时模式固定为 `runtime_mode`；GET 返回 `controllable: false`，POST 返回 409。 |
 | `runtime_control_file` | 按 engine 的临时文件 | 显式控制文件路径；空字符串关闭轮询（等同 `runtime_control_enabled: false`）。优先级：本项 > `UCM_RUNTIME_CONTROL_FILE` 环境变量 > `<系统临时目录>/ucm_runtime_control_<engine_id>.json`。 |
-| `runtime_control_poll_interval_s` | `1.0` | 调度侧轮询间隔（秒）。负数或非法值回退为 1.0；`0` 允许用于测试或紧密轮询。 |
+| `runtime_control_poll_interval_s` | `1.0` | 调度侧轮询间隔（秒）。负数或非法（非有限）值回退为 `1.0`；`0` 会在每次调度回调时检查，仅用于测试/紧密轮询，不建议生产使用。 |
 
 `UCM_RUNTIME_CONTROL_FILE` 仅当启动配置未设置 `runtime_control_file` 时作为进程级兜底。若在共享环境中设置，它会让该主机上的所有引擎共用同一个控制文件。
+
+### 启动兜底、删除文件与轮询的语义
+
+- `runtime_mode` **不是当前模式**。引擎启动时，调度侧控制器会优先应用已存在且合法的控制文件；只有该文件不存在或无效时，才使用 `runtime_mode`（默认 `enabled`）。
+- 运行中**删除控制文件**时，控制器保持最后一次观察到的模式，**不会**回退到 `runtime_mode`，也不会清空缓存。重新创建内容合法的控制文件后，会在下一次轮询时生效；如果删除后重启引擎且文件仍不存在，才会重新使用 `runtime_mode`。
+- `runtime_control_poll_interval_s` 存在的原因是 API Server 与 EngineCore 调度器是不同进程：通过轮询共享文件传播开关可移植，不需要新增 RPC 通道或端口。调大：文件检查更少，但切换生效更慢（若 `POST` 的 `wait` 小于轮询间隔，可能返回 `202 pending`）。调小：切换收敛更快，但文件检查更频繁。**`0` 表示每次调度回调都检查**，适合测试，不建议生产使用。
+- 默认 `1.0 s` 的开销可以忽略：每次相关调度回调只做一次单调时钟判断，未到间隔直接返回；最多每个间隔对本地文件做一次 `stat()`，只有 `(mtime, size)` 签名变化才读取解析 JSON 并写一次状态文件。worker 进程完全不轮询。推理路径上只增加调度热路径的一次很小的检查；HTTP 的 `wait` 参数只控制请求等待确认的时间，与轮询频率无关。
 
 ### 控制文件与状态文件
 
@@ -156,7 +163,7 @@ printf '{"mode": "disabled"}' > "$CTRL.tmp" && mv "$CTRL.tmp" "$CTRL"
 
 - 控制文件支持 JSON `{"mode": "enabled"|"disabled"}`、`{"enabled": true|false}` 或裸字符串。
 - 非法或只写了一半的内容会被忽略：保持上一次观测到的模式，并在下一次轮询重试；失败会计入 `connector_runtime_mode_control_read_errors_total`。
-- 控制文件消失时保持最后一次观测到的模式。若启动时控制文件已存在，会在第一次轮询间隔之前立即生效，因此重启前设置的模式会保留，直到被修改或删除文件后重启。
+- 控制文件运行时消失会保持最后一次观测到的模式；若启动时控制文件已存在，会在第一次轮询间隔之前立即生效，因此重启前设置的模式会保留，直到控制文件被修改，或文件被删除后引擎重启。
 - 每个调度进程会写 `<control_file>.status.d/<host>_<pid>.json`，记录观察到的模式、连接器名称、engine id 与存活心跳；同一主机上已退出进程的状态文件会被立即忽略，来自其它主机的记录则按心跳过期判断。这些是内部文件，建议通过 GET 接口查询。
 
 ## 可观测性

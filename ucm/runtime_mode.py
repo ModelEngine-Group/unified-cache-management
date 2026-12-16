@@ -235,6 +235,8 @@ def read_runtime_control_file(control_file: Optional[str]) -> Optional[UCMRuntim
 class RuntimeControlSettings:
     """Resolved runtime-mode control configuration."""
 
+    # Startup fallback only: a valid control file that exists when the
+    # controller is created overrides this value immediately.
     initial_mode: UCMRuntimeMode = UCMRuntimeMode.ENABLED
     # ``None`` means polling is disabled and the mode stays ``initial_mode``.
     control_file: Optional[str] = None
@@ -256,6 +258,11 @@ def resolve_runtime_control_settings(
     engine_id: str = "",
 ) -> RuntimeControlSettings:
     """Resolve runtime-mode settings from the UCM launch config.
+
+    ``initial_mode`` (``runtime_mode``) is only a startup fallback. The
+    controller applies an existing valid control file when it is created and
+    falls back to ``initial_mode`` only when that file is missing or invalid.
+    Deleting the file while the engine runs keeps the last observed mode.
 
     Precedence for the control file:
     1. ``runtime_control_file`` in the launch config (empty string disables

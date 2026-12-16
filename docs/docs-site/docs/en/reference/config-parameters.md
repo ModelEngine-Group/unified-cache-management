@@ -33,10 +33,10 @@ Whole-block UCM, HLA, and HMA connectors load external KV asynchronously at the 
 | `enable_metrics` | Optional | bool | Default: `true` | Whether to enable metrics collection. |
 | `use_lite` | Optional | bool | `false` | Enable UCM Lite. Does not save/load KV Cache data, only saves and queries metadata. Used to evaluate KV Cache hit rate — no acceleration effect. |
 | `metrics_config_path` | Optional | string | User-configured | Custom metrics config file path. Enables UCM online monitoring via toolkit. Reference config: `examples/metrics/metrics_configs.yaml`. |
-| `runtime_mode` | Optional | string | Default: `enabled`; values: `enabled`, `disabled` | Initial UCM runtime mode used when no control file exists. See [Runtime mode control](../user-guide/observability/runtime-mode.md). |
+| `runtime_mode` | Optional | string | Default: `enabled`; values: `enabled`, `disabled` | Startup fallback mode used only when the control file is missing or invalid at engine start; an existing valid control file takes precedence. Deleting the file while running keeps the last observed mode. See [Runtime mode control](../user-guide/observability/runtime-mode.md). |
 | `runtime_control_enabled` | Optional | bool | Default: `true` | Set to `false` to pin the engine to `runtime_mode`; the HTTP switch then reports `controllable: false` and rejects changes. |
 | `runtime_control_file` | Optional | string | Default: per-engine temp file | Explicit runtime control file. Empty string disables polling. Precedence: this option > `UCM_RUNTIME_CONTROL_FILE` > `<tempdir>/ucm_runtime_control_<engine_id>.json`. |
-| `runtime_control_poll_interval_s` | Optional | float | Default: `1.0` | Scheduler poll interval in seconds. Negative or non-finite values fall back to `1.0`; `0` allows tight polling. |
+| `runtime_control_poll_interval_s` | Optional | float | Default: `1.0` | Scheduler-side poll interval in seconds. Larger delays switch convergence; smaller increases file checks on the scheduler path. Negative or non-finite values fall back to `1.0`; `0` polls on every scheduler callback (tests only). |
 
 ## Store selection and tasks
 

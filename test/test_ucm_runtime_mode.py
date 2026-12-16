@@ -260,6 +260,15 @@ class TestRuntimeModeController:
         )
         assert controller.refresh() is UCMRuntimeMode.DISABLED
 
+    def test_initial_mode_is_fallback_when_control_file_exists(self, tmp_path):
+        control_file = _control(tmp_path, "enabled")
+        controller = RuntimeModeController(
+            initial_mode=UCMRuntimeMode.DISABLED,
+            control_file=control_file,
+            report_status=False,
+        )
+        assert controller.mode is UCMRuntimeMode.ENABLED
+
     def test_mode_switch_observed_after_poll_interval(self, tmp_path):
         control_file = tmp_path / "ctl.json"
         controller = RuntimeModeController(
