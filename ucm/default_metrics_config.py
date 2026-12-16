@@ -655,6 +655,18 @@ _CONNECTOR_COUNTER_METRICS = [
         "connector_dump_wait_errors_total",
         "Number of connector dump wait failures",
     ),
+    (
+        "connector_runtime_mode_bypassed_requests_total",
+        "Requests answered as full external misses because online runtime mode is disabled",
+    ),
+    (
+        "connector_runtime_mode_transitions_total",
+        "Online runtime mode transitions observed by this connector",
+    ),
+    (
+        "connector_runtime_mode_control_read_errors_total",
+        "Failures reading the online runtime-mode control file",
+    ),
     # -- Multimodal Encoder Cache (EC) connector observability ----------------
     # Exported exclusively by UCMECPromMetrics to avoid duplicate registration
     # when UCMConnector (KV) and UCMECConnector (EC) coexist in one process.
@@ -972,6 +984,11 @@ _STORE_GAUGE_METRICS = [
     ),
 ]
 _CONNECTOR_GAUGE_METRICS = [
+    (
+        "connector_runtime_mode",
+        "Current online runtime mode, where 0 is enabled and 1 is disabled",
+        {"multiprocess_mode": "livemostrecent"},
+    ),
     # -- Multimodal Encoder Cache (EC) connector observability ----------------
     (
         "ec_inflight_saves",

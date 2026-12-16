@@ -242,6 +242,14 @@ def apply_all_patches() -> None:
                 f"({version}); aligning vllm-ascend patch selection to {version}."
             )
             ascend_version = version
+
+        # Runtime on/off via HTTP: wrap the vLLM FastAPI app builder so the
+        # OpenAI API server exposes /v1/ucm/runtime_mode. The hook is lazy and
+        # self-guarding, covering both the <=0.27 api_server module and the
+        # >=0.30 launchers.app module.
+        logger.info("UCM installing runtime mode HTTP control hook...")
+        import ucm.integration.vllm.patch.runtime_mode_http_patch  # noqa: F401
+
         # UCM PATCH: vllm-ascend registers UCMConnector as an alias for the
         # concrete UCMConnectorV1 class used by MultiConnector metrics.
         if ascend_version in {

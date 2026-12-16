@@ -33,6 +33,10 @@ UCM、HLA 和 HMA 的整存整取模式使用请求级异步加载外部 KV。Wo
 | `enable_metrics` | 选填 | bool | 默认 `true` | 是否开启 metrics 收集。 |
 | `use_lite` | 选填 | bool | `false` | 是否启用 UCM Lite 功能。不对 KV Cache 数据进行保存和加载，仅对元数据进行保存和查询。仅可用于评估 KV Cache 命中率情况，无加速效果。 |
 | `metrics_config_path` | 选填 | string | 自行配置 | 指定监控指标配置文件路径，启用后可通过 toolkit 进行 UCM 在线监控。参考配置文件：`examples/metrics/metrics_configs.yaml`。 |
+| `runtime_mode` | 选填 | string | 默认 `enabled`；取值 `enabled`、`disabled` | 控制文件不存在时的 UCM 初始运行模式，详见[运行时开关](../user-guide/observability/runtime-mode.md)。 |
+| `runtime_control_enabled` | 选填 | bool | 默认 `true` | 设为 `false` 会把引擎固定为 `runtime_mode`；此时 HTTP 接口返回 `controllable: false` 并拒绝切换。 |
+| `runtime_control_file` | 选填 | string | 默认按 engine_id 生成临时文件 | 显式指定运行时控制文件；空字符串关闭轮询。优先级：本项 > `UCM_RUNTIME_CONTROL_FILE` > `<临时目录>/ucm_runtime_control_<engine_id>.json`。 |
+| `runtime_control_poll_interval_s` | 选填 | float | 默认 `1.0` | 调度侧轮询间隔（秒）。负数或非有限值回退为 `1.0`；`0` 允许紧密轮询。 |
 
 ## Store 选择与任务设置
 

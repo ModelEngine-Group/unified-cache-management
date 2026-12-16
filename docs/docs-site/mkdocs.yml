@@ -101,6 +101,7 @@ plugins:
             Model Tour: 模型教程
             Operations: 运行与排障
             Verify External Cache: 验证外部缓存
+            Runtime Mode Control: 运行时开关
             Metrics Setup: 接入指标监控
             Storage Health: 存储健康检查
             Trace Mode: Trace 模式
@@ -203,6 +204,7 @@ nav:
       - Operations:
           - user-guide/observability/index.md
           - Verify External Cache: user-guide/observability/verify-cache.md
+          - Runtime Mode Control: user-guide/observability/runtime-mode.md
           - Metrics Setup: user-guide/observability/metrics.md
           - Storage Health: user-guide/observability/health-metrics.md
           - Trace Mode: user-guide/diagnostics/trace-mode.md

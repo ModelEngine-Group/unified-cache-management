@@ -8,6 +8,16 @@
 #
 # Alternatively, you can still use kv_connector_extra_config in KVTransferConfig
 # for backward compatibility.
+#
+# Optional online runtime on/off control (vLLM UCMConnector with
+# ENABLE_UCM_PATCH=1). The control file defaults to
+# <system temp>/ucm_runtime_control_<engine_id>.json; the engine's HTTP API
+# exposes it as GET/POST /v1/ucm/runtime_mode. See the user guide:
+# docs/docs-site/docs/en/user-guide/observability/runtime-mode.md
+# runtime_mode: "enabled"             # enabled | disabled (initial value)
+# runtime_control_enabled: true       # false pins runtime_mode
+# runtime_control_file: ""            # explicit path; empty disables polling
+# runtime_control_poll_interval_s: 1.0
 
 ucm_connectors:
   - ucm_connector_name: "UcmPipelineStore"

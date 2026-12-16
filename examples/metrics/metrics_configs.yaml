@@ -312,6 +312,12 @@ counter:
     documentation: "Number of connector dump submit failures"
   - name: "connector_dump_wait_errors_total"
     documentation: "Number of connector dump wait failures"
+  - name: "connector_runtime_mode_bypassed_requests_total"
+    documentation: "Requests answered as full external misses because online runtime mode is disabled"
+  - name: "connector_runtime_mode_transitions_total"
+    documentation: "Online runtime mode transitions observed by this connector"
+  - name: "connector_runtime_mode_control_read_errors_total"
+    documentation: "Failures reading the online runtime-mode control file"
 
   # -- DramStore client observability -----------------------------------------
   - name: "dramstore_lookup_tasks_submitted_total"
@@ -603,6 +609,9 @@ gauge:
     multiprocess_mode: livemostrecent
 
   # -- Multimodal Encoder Cache (EC) connector observability ----------------
+  - name: "connector_runtime_mode"
+    documentation: "Current online runtime mode, where 0 is enabled and 1 is disabled"
+    multiprocess_mode: "livemostrecent"
   - name: "ec_inflight_saves"
     documentation: "Peak number of in-flight asynchronous EC save tasks observed in a worker step"
     multiprocess_mode: livemostrecent
