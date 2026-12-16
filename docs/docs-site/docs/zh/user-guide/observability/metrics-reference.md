@@ -168,6 +168,7 @@ Posix Store 通过文件系统读写 KV 数据，适合判断**文件后端的�
 | `ucm:posix_store_usage_ratio` | 估算的 Posix 逻辑容量使用率 |
 | `ucm:posix_store_health` | 生效的熔断器状态：1 表示可用，0 表示熔断 |
 | `ucm:posix_gc_running` | 垃圾回收状态：1 表示运行中，0 表示空闲 |
+| `ucm:posix_gc_cycle_removed_files` | 最近一个 GC 检查间隔（`posix_gc_check_interval_sec`，默认 30 秒）内删除的文件数；该间隔没有执行 GC 时为 0；PP 多 stage 时为进程内各 stage 之和 |
 
 #### Histograms
 

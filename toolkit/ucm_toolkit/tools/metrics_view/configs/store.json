@@ -1956,6 +1956,17 @@
       "unit": "gbytes"
     },
     {
+      "name": "Posix GC Removed Files per Cycle",
+      "type": "promql",
+      "expr": "max by (model_name) (ucm:posix_gc_cycle_removed_files{model_name=\"$model_name\", job=~\"$job\", engine=~\"$engine\", worker_rank=~\"$worker_rank\"})",
+      "value": "value",
+      "aggregate": "sum",
+      "group_by": [
+        "model_name"
+      ],
+      "unit": "short"
+    },
+    {
       "name": "Posix / Load Task Duration: {le}",
       "type": "promql",
       "expr": "sum by (le) (rate(ucm:posix_load_task_duration_ms_bucket{model_name=\"$model_name\", job=~\"$job\", engine=~\"$engine\", worker_rank=~\"$worker_rank\"}[$__rate_interval]))",
