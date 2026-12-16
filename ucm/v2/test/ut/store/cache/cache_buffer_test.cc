@@ -644,19 +644,19 @@ TEST_F(CacheBufferTest, WindowOverlapsAreRejected)
 
     /* A write never overlaps a load window. */
     ASSERT_TRUE(scheduler.PrepareLoad(key).Success());
-    EXPECT_EQ(scheduler.PrepareDump(key), Status::InvalidParam());
+    EXPECT_EQ(scheduler.PrepareDump(key), Status::DuplicateKey());
     ASSERT_TRUE(scheduler.FinishLoad(key, true).Success());
 
     /* A write never overlaps a read window either. */
     ASSERT_TRUE(scheduler.PrepareLoad(key).Success());
-    EXPECT_EQ(scheduler.PrepareDump(key), Status::InvalidParam());
+    EXPECT_EQ(scheduler.PrepareDump(key), Status::DuplicateKey());
     ASSERT_TRUE(scheduler.FinishLoad(key, true).Success());
 
     /* Neither a load nor a write overlaps an open write window, and the
      * wrong finish is rejected. */
     ASSERT_TRUE(scheduler.PrepareDump(key).Success());
     EXPECT_EQ(scheduler.PrepareLoad(key), Status::InvalidParam());
-    EXPECT_EQ(scheduler.PrepareDump(key), Status::InvalidParam());
+    EXPECT_EQ(scheduler.PrepareDump(key), Status::DuplicateKey());
     EXPECT_EQ(scheduler.FinishLoad(key, true), Status::InvalidParam());
     ASSERT_TRUE(scheduler.FinishDump(key, true).Success());
 

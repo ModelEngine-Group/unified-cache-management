@@ -200,7 +200,8 @@ public:
 
     void FinishLoad(const std::vector<BlockId>& /*blockIds*/, bool /*success*/) override {}
 
-    Status PrepareDump(const std::vector<BlockId>& /*blockIds*/) override
+    Expected<std::vector<std::uint8_t>> PrepareDump(
+        const std::vector<BlockId>& /*blockIds*/) override
     {
         return Status::Unsupported("mock lower store: PrepareDump");
     }
@@ -265,7 +266,8 @@ public:
 
     void FinishLoad(const std::vector<BlockId>& /*blockIds*/, bool /*success*/) override {}
 
-    Status PrepareDump(const std::vector<BlockId>& /*blockIds*/) override
+    Expected<std::vector<std::uint8_t>> PrepareDump(
+        const std::vector<BlockId>& /*blockIds*/) override
     {
         return Status::Unsupported("filling lower store: PrepareDump");
     }
@@ -394,7 +396,7 @@ public:
         scheduler_.FinishLoad(blockIds, success);
     }
 
-    Status PrepareDump(const std::vector<BlockId>& blockIds) override
+    Expected<std::vector<std::uint8_t>> PrepareDump(const std::vector<BlockId>& blockIds) override
     {
         return scheduler_.PrepareDump(blockIds);
     }
@@ -458,7 +460,10 @@ public:
 
     void FinishLoad(const std::vector<BlockId>& /*blockIds*/, bool /*success*/) override {}
 
-    Status PrepareDump(const std::vector<BlockId>& /*blockIds*/) override { return Status::Ok(); }
+    Expected<std::vector<std::uint8_t>> PrepareDump(const std::vector<BlockId>& blockIds) override
+    {
+        return std::vector<std::uint8_t>(blockIds.size(), 1);
+    }
 
     void FinishDump(const std::vector<BlockId>& blockIds, bool success) override
     {
@@ -588,7 +593,7 @@ TEST(CacheStoreTest, SchedulerServesQueriesThroughTheShell)
     // A published block: the window opens on the metadata plane, the
     // write is staged on the data plane, and the window concludes back
     // on the metadata plane.
-    ASSERT_TRUE(scheduler.PrepareDump({a}).Success());
+    ASSERT_TRUE(scheduler.PrepareDump({a}).HasValue());
     std::vector<std::uint8_t> content(kMb, 0x11);
     JobDescriptor job;
     job.blockIds = {a};
@@ -632,7 +637,7 @@ TEST(CacheStoreTest, DumpStagesThroughTheWorkerAndPublishes)
     // The engine's protocol: the window opens on the metadata plane, the
     // write is staged on the data plane, the window concludes back on the
     // metadata plane.
-    ASSERT_TRUE(scheduler.PrepareDump({a, b}).Success());
+    ASSERT_TRUE(scheduler.PrepareDump({a, b}).HasValue());
     auto invisible = scheduler.Lookup({a, b});
     EXPECT_EQ(invisible.first, (std::vector<std::uint8_t>{0, 0}));
 
@@ -662,7 +667,7 @@ TEST(CacheStoreTest, ADumpedBlockConcludedFalseNeverSurfaces)
 
     const BlockId a = KeyOf(1);
 
-    ASSERT_TRUE(scheduler.PrepareDump({a}).Success());
+    ASSERT_TRUE(scheduler.PrepareDump({a}).HasValue());
     std::vector<std::uint8_t> content(kMb, 0x33);
     JobDescriptor job;
     job.blockIds = {a};
@@ -689,7 +694,7 @@ TEST(CacheStoreTest, AHitIsDeliveredFromThePoolThroughTheShell)
 
     const BlockId a = KeyOf(1);
     // Publish the block through a full write window first.
-    ASSERT_TRUE(scheduler.PrepareDump({a}).Success());
+    ASSERT_TRUE(scheduler.PrepareDump({a}).HasValue());
     std::vector<std::uint8_t> content(kMb, 0x5A);
     JobDescriptor dump;
     dump.blockIds = {a};
@@ -917,7 +922,7 @@ TEST(CacheStoreTest, OffloadFlushesBelowAndTheEvictedBlockReadsBack)
 
     const BlockId p = KeyOf(71);
     std::vector<std::uint8_t> content(16 * kMb, 0x6F);
-    ASSERT_TRUE(scheduler.PrepareDump({p}).Success());
+    ASSERT_TRUE(scheduler.PrepareDump({p}).HasValue());
     JobDescriptor dumpJob;
     dumpJob.blockIds = {p};
     dumpJob.payloads.push_back(BlockPayload{{content.data()}, {16 * kMb}, {0}});
@@ -960,7 +965,7 @@ TEST(CacheStoreTest, OffloadFlushesBelowAndTheEvictedBlockReadsBack)
     std::size_t jobId = 4;
     for (std::uint64_t seed = 101; seed <= 164; ++seed) {
         const BlockId fresh = KeyOf(seed);
-        ASSERT_TRUE(scheduler.PrepareDump({fresh}).Success());
+        ASSERT_TRUE(scheduler.PrepareDump({fresh}).HasValue());
         JobDescriptor job;
         job.blockIds = {fresh};
         job.payloads.push_back(BlockPayload{{content.data()}, {16 * kMb}, {0}});
@@ -1006,7 +1011,7 @@ TEST(CacheStoreTest, TwoWorkersOffloadTheSameSetIntoOneDrain)
 
     const BlockId p = KeyOf(81);
     std::vector<std::uint8_t> content(16 * kMb, 0x7E);
-    ASSERT_TRUE(scheduler.PrepareDump({p}).Success());
+    ASSERT_TRUE(scheduler.PrepareDump({p}).HasValue());
     JobDescriptor dumpJob;
     dumpJob.blockIds = {p};
     dumpJob.payloads.push_back(BlockPayload{{content.data()}, {16 * kMb}, {0}});
@@ -1182,7 +1187,7 @@ TEST(CacheStoreTest, IdSpacesAreIndependentAcrossWorkers)
 
     const BlockId p = KeyOf(51);
     const BlockId q = KeyOf(52);
-    ASSERT_TRUE(scheduler.PrepareDump({p}).Success());
+    ASSERT_TRUE(scheduler.PrepareDump({p}).HasValue());
     std::vector<std::uint8_t> content(kMb, 0x5C);
     JobDescriptor dumpJob;
     dumpJob.blockIds = {p};
@@ -1240,7 +1245,7 @@ TEST(CacheStoreTest, ConcurrentWorkersDriveTheDomain)
     /* Everything on the metadata plane happens on this thread, before the
      * barrier and after the joins; the worker threads stay on their own
      * data planes. */
-    ASSERT_TRUE(scheduler.PrepareDump({p}).Success());
+    ASSERT_TRUE(scheduler.PrepareDump({p}).HasValue());
     std::vector<std::uint8_t> contentP(kMb, 0x66);
     JobDescriptor dumpJob;
     dumpJob.blockIds = {p};
@@ -1248,7 +1253,7 @@ TEST(CacheStoreTest, ConcurrentWorkersDriveTheDomain)
     ASSERT_TRUE(workerA.Dump(1, std::move(dumpJob)).Success());
     EXPECT_TRUE(workerA.Wait(1).Success());
     scheduler.FinishDump({p}, true);
-    ASSERT_TRUE(scheduler.PrepareDump({q}).Success());
+    ASSERT_TRUE(scheduler.PrepareDump({q}).HasValue());
     ASSERT_TRUE(scheduler.PrepareLoad({p}).Success());
 
     std::atomic<bool> go{false};
@@ -1351,7 +1356,7 @@ TEST(CacheStoreTest, MixedTrafficSoak)
     for (int round = 0; round < 50; ++round) {
         /* 1. Overwrite kA with the round's content and publish it. */
         std::vector<std::uint8_t> content(kMb, static_cast<std::uint8_t>(round));
-        ASSERT_TRUE(schedulerA.PrepareDump({kA}).Success());
+        ASSERT_TRUE(schedulerA.PrepareDump({kA}).HasValue());
         JobDescriptor dumpJob;
         dumpJob.blockIds = {kA};
         dumpJob.payloads.push_back(BlockPayload{{content.data()}, {kMb}, {0}});

@@ -495,10 +495,10 @@ Status CacheBuffer::PrepareDump(const BlockId& key)
     Found found;
     if (FindSlot(key, *epoch_, buckets_, slots_, nBucket_, &found)) {
         if (found.lifecycle == kLcDumpReserved) {
-            return Status::InvalidParam("cache buffer: dump on a block inside another window");
+            return Status::DuplicateKey("cache buffer: dump on a block inside another window");
         }
         if (found.lifecycle == kLcLoadReserved || pins_.find(found.slot) != pins_.end()) {
-            return Status::InvalidParam("cache buffer: dump on a block inside a read window");
+            return Status::DuplicateKey("cache buffer: dump on a block inside a read window");
         }
         auto* entry = &static_cast<SlotEntry*>(slots_)[found.slot];
         if (policy_ != nullptr) { policy_->OnReleased(found.slot); }  // leaves the policy view

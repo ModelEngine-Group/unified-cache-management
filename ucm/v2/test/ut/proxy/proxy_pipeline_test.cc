@@ -116,10 +116,11 @@ public:
                         (success ? "ok" : "fail"));
     }
 
-    Status PrepareDump(const std::vector<BlockId>& blockIds) override
+    Expected<std::vector<std::uint8_t>> PrepareDump(const std::vector<BlockId>& blockIds) override
     {
         calls.push_back("prepare_dump:" + std::to_string(blockIds.size()));
-        return planeStatus;
+        if (planeStatus.Failure()) { return planeStatus; }
+        return std::vector<std::uint8_t>(blockIds.size(), 1);
     }
 
     void FinishDump(const std::vector<BlockId>& blockIds, bool success) override
@@ -370,7 +371,9 @@ TEST(ProxySchedulerTest, ForwardsEveryMethodToHead)
     scheduler.Touch(ids);
     EXPECT_EQ(scheduler.PrepareLoad(ids), Status::Ok());
     scheduler.FinishLoad(ids, true);
-    EXPECT_EQ(scheduler.PrepareDump(ids), Status::Ok());
+    auto mask = scheduler.PrepareDump(ids);
+    ASSERT_TRUE(mask.HasValue());
+    EXPECT_EQ(mask.Value(), (std::vector<std::uint8_t>{1, 1, 1}));
     scheduler.FinishDump(ids, false);
 
     EXPECT_EQ(store.calls,
@@ -389,6 +392,9 @@ TEST(ProxySchedulerTest, PropagatesFailureOfTheGatedMethods)
     auto lookup = scheduler.Lookup({BlockId{}});
     EXPECT_EQ(lookup.first, (std::vector<std::uint8_t>{1}));
     EXPECT_EQ(scheduler.PrepareLoad({}), Status::Unsupported());
+    auto refused = scheduler.PrepareDump({BlockId{}});
+    ASSERT_FALSE(refused.HasValue());
+    EXPECT_EQ(refused.Error(), Status::Unsupported());
 }
 
 TEST(ProxySchedulerTest, ForwardsThePrefetchPairToHeadCapability)

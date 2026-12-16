@@ -92,7 +92,7 @@ public:
 
     void FinishLoad(const std::vector<BlockId>& blockIds, bool success) override;
 
-    Status PrepareDump(const std::vector<BlockId>& blockIds) override;
+    Expected<std::vector<std::uint8_t>> PrepareDump(const std::vector<BlockId>& blockIds) override;
 
     void FinishDump(const std::vector<BlockId>& blockIds, bool success) override;
 
