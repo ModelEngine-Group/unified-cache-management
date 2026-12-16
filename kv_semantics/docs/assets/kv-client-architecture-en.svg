@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 700" width="1040" height="700" role="img" aria-labelledby="title desc">
+  <title id="title">KVClient and external M-series KV storage</title>
+  <desc id="desc">A framework storage adapter calls the in-process KVClient through public APIs. Views and routing, asynchronous tasks and results, and memory management and data transfer provide network access to external M-series storage.</desc>
+  <defs>
+    <style>
+      text { font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", Arial, sans-serif; fill: #233c40; }
+      .title { font-size: 25px; font-weight: 600; }
+      .label { font-size: 20px; font-weight: 600; }
+      .name { font-size: 18px; font-weight: 500; }
+      .caption { font-size: 16px; fill: #526b70; }
+      .software { fill: #f8faf9; stroke: #dbe5e2; stroke-width: 1.2; }
+      .client { fill: #e7f3ec; stroke: #76a28d; stroke-width: 1.2; }
+      .api { fill: #087c6c; stroke: #087c6c; stroke-width: 1.2; }
+      .module { fill: #fff; stroke: #aebcc0; stroke-width: 1.2; }
+      .storage { fill: #f5f9fb; stroke: #dbe6ec; stroke-width: 1.2; }
+      .node { fill: #eaf2f7; stroke: #8daab9; stroke-width: 1.2; }
+      .call { fill: none; stroke: #248b79; stroke-width: 1.6; }
+      .io { fill: none; stroke: #557e94; stroke-width: 1.6; }
+    </style>
+    <marker id="call-arrow" markerWidth="8" markerHeight="8" refX="8" refY="4" orient="auto"><path d="M0 0 L8 4 L0 8 Z" fill="#248b79"/></marker>
+    <marker id="io-arrow" markerWidth="8" markerHeight="8" refX="8" refY="4" orient="auto"><path d="M0 0 L8 4 L0 8 Z" fill="#557e94"/></marker>
+  </defs>
+  <rect width="1040" height="700" fill="#fff"/>
+  <text x="40" y="46" class="title">KVClient and external KV storage</text>
+  <rect x="40" y="76" width="960" height="100" rx="8" class="software"/>
+  <text x="64" y="112" class="label">Framework / storage adapter</text>
+  <text x="64" y="145" class="caption">Integration: storage backends for Mooncake, vLLM, SGLang, UCM, and other frameworks</text>
+  <path d="M520 176 V224" class="call" marker-end="url(#call-arrow)"/>
+  <text x="540" y="207" class="caption">Keys, namespaces, data buffers</text>
+  <rect x="40" y="224" width="960" height="242" rx="8" class="client"/>
+  <text x="64" y="260" class="label">KVClient · Client library in the caller process</text>
+  <rect x="64" y="282" width="912" height="52" rx="6" class="api"/>
+  <text x="520" y="315" text-anchor="middle" style="font-size:18px;fill:#fff">Public API: Query / Load / Store / Delete · Async submission and result waiting</text>
+  <rect x="64" y="358" width="288" height="76" rx="6" class="module"/>
+  <text x="208" y="388" text-anchor="middle" class="name">Views and routing</text>
+  <text x="208" y="414" text-anchor="middle" class="caption">Node views and request routing</text>
+  <rect x="376" y="358" width="288" height="76" rx="6" class="module"/>
+  <text x="520" y="388" text-anchor="middle" class="name">Async tasks and results</text>
+  <text x="520" y="414" text-anchor="middle" class="caption">Split requests, merge in input order</text>
+  <rect x="688" y="358" width="288" height="76" rx="6" class="module"/>
+  <text x="832" y="388" text-anchor="middle" class="name">Memory and data transfer</text>
+  <text x="832" y="414" text-anchor="middle" class="caption">Registration, transfer, completion</text>
+  <path d="M520 466 V538" class="io" marker-end="url(#io-arrow)"/>
+  <text x="540" y="508" class="caption">Network KV requests and completions</text>
+  <rect x="40" y="538" width="960" height="132" rx="8" class="storage"/>
+  <text x="64" y="575" class="label">External storage · M-series KV storage nodes</text>
+  <rect x="64" y="596" width="280" height="48" rx="6" class="node"/>
+  <text x="204" y="626" text-anchor="middle" class="name">Storage Node 1</text>
+  <rect x="380" y="596" width="280" height="48" rx="6" class="node"/>
+  <text x="520" y="626" text-anchor="middle" class="name">Storage Node 2</text>
+  <text x="678" y="626" text-anchor="middle" class="name">…</text>
+  <rect x="696" y="596" width="280" height="48" rx="6" class="node"/>
+  <text x="836" y="626" text-anchor="middle" class="name">Storage Node N</text>
+</svg>

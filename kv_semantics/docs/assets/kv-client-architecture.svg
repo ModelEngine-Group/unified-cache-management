@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 700" width="1040" height="700" role="img" aria-labelledby="title desc">
+  <title id="title">KVClient 与外部 M系列 KV 存储</title>
+  <desc id="desc">框架存储适配器通过公开 API 调用进程内 KVClient。KVClient 的核心设计包括视图与路由、异步任务与结果、内存管理与数据传输，通过网络访问外部 M系列 KV 存储节点。</desc>
+  <defs>
+    <style>
+      text { font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", Arial, sans-serif; fill: #233c40; }
+      .title { font-size: 25px; font-weight: 600; }
+      .label { font-size: 20px; font-weight: 600; }
+      .name { font-size: 18px; font-weight: 500; }
+      .caption { font-size: 16px; fill: #526b70; }
+      .software { fill: #f8faf9; stroke: #dbe5e2; stroke-width: 1.2; }
+      .client { fill: #e7f3ec; stroke: #76a28d; stroke-width: 1.2; }
+      .api { fill: #087c6c; stroke: #087c6c; stroke-width: 1.2; }
+      .module { fill: #fff; stroke: #aebcc0; stroke-width: 1.2; }
+      .storage { fill: #f5f9fb; stroke: #dbe6ec; stroke-width: 1.2; }
+      .node { fill: #eaf2f7; stroke: #8daab9; stroke-width: 1.2; }
+      .call { fill: none; stroke: #248b79; stroke-width: 1.6; }
+      .io { fill: none; stroke: #557e94; stroke-width: 1.6; }
+    </style>
+    <marker id="call-arrow" markerWidth="8" markerHeight="8" refX="8" refY="4" orient="auto"><path d="M0 0 L8 4 L0 8 Z" fill="#248b79"/></marker>
+    <marker id="io-arrow" markerWidth="8" markerHeight="8" refX="8" refY="4" orient="auto"><path d="M0 0 L8 4 L0 8 Z" fill="#557e94"/></marker>
+  </defs>
+  <rect width="1040" height="700" fill="#fff"/>
+  <text x="40" y="46" class="title">KVClient 与外部 KV 存储</text>
+  <rect x="40" y="76" width="960" height="100" rx="8" class="software"/>
+  <text x="64" y="112" class="label">调用方框架 / 存储适配器</text>
+  <text x="64" y="145" class="caption">接入位置：Mooncake、vLLM、SGLang、UCM 等框架的存储后端</text>
+  <path d="M520 176 V224" class="call" marker-end="url(#call-arrow)"/>
+  <text x="540" y="207" class="caption">key、namespace、数据缓冲区</text>
+  <rect x="40" y="224" width="960" height="242" rx="8" class="client"/>
+  <text x="64" y="260" class="label">KVClient · 调用方进程内的客户端库</text>
+  <rect x="64" y="282" width="912" height="52" rx="6" class="api"/>
+  <text x="520" y="315" text-anchor="middle" style="font-size:18px;fill:#fff">公开 API：Query / Load / Store / Delete · 异步提交与结果等待</text>
+  <rect x="64" y="358" width="288" height="76" rx="6" class="module"/>
+  <text x="208" y="388" text-anchor="middle" class="name">视图与路由</text>
+  <text x="208" y="414" text-anchor="middle" class="caption">维护节点视图、确定请求路由</text>
+  <rect x="376" y="358" width="288" height="76" rx="6" class="module"/>
+  <text x="520" y="388" text-anchor="middle" class="name">异步任务与结果</text>
+  <text x="520" y="414" text-anchor="middle" class="caption">拆分请求、按输入顺序聚合</text>
+  <rect x="688" y="358" width="288" height="76" rx="6" class="module"/>
+  <text x="832" y="388" text-anchor="middle" class="name">内存管理与数据传输</text>
+  <text x="832" y="414" text-anchor="middle" class="caption">内存注册复用、传输与完成处理</text>
+  <path d="M520 466 V538" class="io" marker-end="url(#io-arrow)"/>
+  <text x="540" y="508" class="caption">网络 KV 请求与完成响应</text>
+  <rect x="40" y="538" width="960" height="132" rx="8" class="storage"/>
+  <text x="64" y="575" class="label">外部存储层 · M系列 KV 存储节点</text>
+  <rect x="64" y="596" width="280" height="48" rx="6" class="node"/>
+  <text x="204" y="626" text-anchor="middle" class="name">Storage Node 1</text>
+  <rect x="380" y="596" width="280" height="48" rx="6" class="node"/>
+  <text x="520" y="626" text-anchor="middle" class="name">Storage Node 2</text>
+  <text x="678" y="626" text-anchor="middle" class="name">…</text>
+  <rect x="696" y="596" width="280" height="48" rx="6" class="node"/>
+  <text x="836" y="626" text-anchor="middle" class="name">Storage Node N</text>
+</svg>
