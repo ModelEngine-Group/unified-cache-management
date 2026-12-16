@@ -1,0 +1,25 @@
+# UCM v2 Configuration File Example
+#
+# This file demonstrates how to configure UCM Connector v2 using YAML.
+# Use this file in vLLM --kv-transfer-config with:
+#   kv_connector="UCMConnector"
+#   kv_connector_module_path="ucm.integration.vllm.v2.ucm_connector"
+#   kv_load_failure_policy="fail"
+#   kv_connector_extra_config={"UCM_CONFIG_FILE": "examples/ucm_config_v2_example.yaml"}
+#
+# Alternatively, pass these keys directly in kv_connector_extra_config.
+
+# Optional Connector v2 settings (omit to use defaults):
+# use_layerwise: true
+# chunk_size: 128
+# load_tokens_threshold: 0
+
+ucm_connectors:
+  - ucm_connector_name: "UCMConnectorV2"
+    ucm_connector_config:
+      store_pipeline: "Cache|Posix"
+      cache_buffer_capacity_gb: 128
+      storage_backends:
+        - "/mnt/test"
+      posix_capacity_gb: 10240
+      posix_io_engine: "psync"

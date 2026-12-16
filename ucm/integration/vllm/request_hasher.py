@@ -14,6 +14,11 @@ try:
 except ImportError:  # pragma: no cover - depends on the installed vLLM version
     generate_block_hash_extra_keys = None
 
+try:
+    from vllm.v1.core.kv_cache_utils import generate_lookahead_block_hash_extra_keys
+except ImportError:  # pragma: no cover - depends on the installed vLLM version
+    generate_lookahead_block_hash_extra_keys = None
+
 
 class RequestHashError(RuntimeError):
     """Raised when UCM cannot safely hash all KV-affecting request semantics."""
@@ -28,14 +33,25 @@ def _request_has_extra_hash_semantics(request: "Request") -> bool:
     )
 
 
-def _validate_request_hash_semantics(request: "Request") -> None:
-    if generate_block_hash_extra_keys is None and _request_has_extra_hash_semantics(
-        request
-    ):
+def _validate_request_hash_semantics(
+    request: "Request", num_hash_lookahead_tokens: int = 0
+) -> None:
+    if not _request_has_extra_hash_semantics(request):
+        return
+    helper = (
+        generate_lookahead_block_hash_extra_keys
+        if num_hash_lookahead_tokens
+        else generate_block_hash_extra_keys
+    )
+    if helper is None:
+        name = (
+            "generate_lookahead_block_hash_extra_keys"
+            if num_hash_lookahead_tokens
+            else "generate_block_hash_extra_keys"
+        )
         raise RequestHashError(
-            "The installed vLLM does not expose "
-            "generate_block_hash_extra_keys(), but this request contains "
-            "KV-affecting semantics beyond token IDs."
+            f"The installed vLLM does not expose {name}(), "
+            "but this request contains KV-affecting semantics beyond token IDs."
         )
 
 
@@ -44,17 +60,29 @@ def _generate_extra_keys(
     start_token_idx: int,
     end_token_idx: int,
     start_mm_idx: int,
+    lookahead_end_token_idx: int | None = None,
 ) -> tuple[tuple[Any, ...] | None, int]:
-    if generate_block_hash_extra_keys is None:
+    helper = (
+        generate_lookahead_block_hash_extra_keys
+        if lookahead_end_token_idx is not None
+        else generate_block_hash_extra_keys
+    )
+    if helper is None:
         return None, start_mm_idx
 
-    try:
-        return generate_block_hash_extra_keys(
+    args = (
+        (
             request,
             start_token_idx,
             end_token_idx,
+            lookahead_end_token_idx,
             start_mm_idx,
         )
+        if lookahead_end_token_idx is not None
+        else (request, start_token_idx, end_token_idx, start_mm_idx)
+    )
+    try:
+        return helper(*args)
     except Exception as exc:
         raise RequestHashError(
             "Failed to generate vLLM block hash extra keys for UCM: "
@@ -125,6 +153,7 @@ class RequestHasher:
         self,
         block_size: int,
         initial_hash: bytes | None = None,
+        num_hash_lookahead_tokens: int = 0,
     ) -> Callable[["Request"], list[bytes]]:
         """Bind a reusable request hasher to one block size and chain root."""
         if block_size <= 0:
@@ -133,23 +162,32 @@ class RequestHasher:
         root = self.seed if initial_hash is None else initial_hash
 
         def hash_request(request: "Request") -> list[bytes]:
-            _validate_request_hash_semantics(request)
+            _validate_request_hash_semantics(request, num_hash_lookahead_tokens)
             token_ids = request.all_token_ids
+            hashable_tokens = len(token_ids) - num_hash_lookahead_tokens
             parent = root
             curr_mm_idx = 0
             block_hashes: list[bytes] = []
 
-            for start in range(0, len(token_ids), block_size):
+            for start in range(0, hashable_tokens, block_size):
                 end = start + block_size
-                if end > len(token_ids):
+                if end > hashable_tokens:
                     break
 
+                lookahead_end = (
+                    end + num_hash_lookahead_tokens
+                    if num_hash_lookahead_tokens
+                    else None
+                )
                 extra_keys, curr_mm_idx = _generate_extra_keys(
                     request,
                     start,
                     end,
                     curr_mm_idx,
+                    lookahead_end,
                 )
+                if lookahead_end is not None:
+                    extra_keys = (extra_keys, tuple(token_ids[end:lookahead_end]))
                 parent = self(
                     (
                         parent,
