@@ -53,7 +53,8 @@ public:
 
     virtual Status PrepareLoad(const std::vector<BlockId>& blockIds) = 0;
     virtual void FinishLoad(const std::vector<BlockId>& blockIds, bool success) = 0;
-    virtual Status PrepareDump(const std::vector<BlockId>& blockIds) = 0;
+    virtual Expected<std::vector<std::uint8_t>> PrepareDump(
+        const std::vector<BlockId>& blockIds) = 0;
     virtual void FinishDump(const std::vector<BlockId>& blockIds, bool success) = 0;
     virtual Expected<std::vector<BlockId>> PreparePrefetch(
         const std::vector<BlockId>& blockIds) = 0;

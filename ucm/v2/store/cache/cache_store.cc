@@ -136,7 +136,7 @@ void CacheStore::FinishLoad(const std::vector<BlockId>& blockIds, bool success)
     scheduler_->FinishLoad(blockIds, success);
 }
 
-Status CacheStore::PrepareDump(const std::vector<BlockId>& blockIds)
+Expected<std::vector<std::uint8_t>> CacheStore::PrepareDump(const std::vector<BlockId>& blockIds)
 {
     return scheduler_->PrepareDump(blockIds);
 }

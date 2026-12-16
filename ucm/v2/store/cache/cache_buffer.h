@@ -307,9 +307,10 @@ public:
      *       overwrite and is invisible to Exist for the duration of the
      *       window.
      * @note Eviction applies as in PrepareLoad.
-     * @note An error is returned when the block is inside a read window
-     *       or a write window: a write never overlaps a read, nor another
-     *       write.
+     * @note DuplicateKey is returned when the block is inside a read
+     *       window or a write window: a write never overlaps a read,
+     *       nor another write. The code is reserved for these window
+     *       conflicts alone.
      * @note A slot entering the reserved state has its fill notification
      *       reset.
      */

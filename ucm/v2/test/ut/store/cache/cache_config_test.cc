@@ -336,7 +336,10 @@ public:
     }
     Status PrepareLoad(const std::vector<BlockId>&) override { return Status::Unsupported(); }
     void FinishLoad(const std::vector<BlockId>&, bool) override {}
-    Status PrepareDump(const std::vector<BlockId>&) override { return Status::Unsupported(); }
+    Expected<std::vector<std::uint8_t>> PrepareDump(const std::vector<BlockId>&) override
+    {
+        return Status::Unsupported();
+    }
     void FinishDump(const std::vector<BlockId>&, bool) override {}
     Status Load(std::size_t, JobDescriptor) override { return Status::Unsupported(); }
     Status Dump(std::size_t, JobDescriptor) override { return Status::Unsupported(); }

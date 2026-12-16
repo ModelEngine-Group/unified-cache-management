@@ -991,10 +991,13 @@ public:
             FillPattern(SliceOf(i), opt_.blockSize, ResidentSeed(i));
         }
         arenaDirty_ = false;
-        Status st = scheduler_.PrepareDump(resident_);
-        if (st.Failure()) { return st; }
+        auto mask = scheduler_.PrepareDump(resident_);
+        if (!mask) { return mask.Error(); }
+        if (mask.Value().size() != resident_.size()) {
+            return Status::General("bench: the dump mask does not cover the resident set");
+        }
         std::vector<std::size_t> ids;
-        st = SubmitJobs(true, jobTemplates_, ids);
+        Status st = SubmitJobs(true, jobTemplates_, ids);
         if (st.Failure()) { return st; }
         st = CompleteJobs(ids);
         if (st.Failure()) { return st; }
@@ -1042,13 +1045,13 @@ public:
 
         PhaseClock clock;
         clock.Begin("prepare", 0, opt_.blocks);
-        Status st = scheduler_.PrepareDump(keys);
+        auto mask = scheduler_.PrepareDump(keys);
         clock.End();
-        if (st.Failure()) { return st; }
+        if (!mask) { return mask.Error(); }
 
         clock.Begin("submit", 0, opt_.blocks);
         std::vector<std::size_t> ids;
-        st = SubmitJobs(true, jobs, ids);
+        Status st = SubmitJobs(true, jobs, ids);
         clock.End();
         if (st.Failure()) { return st; }
 
@@ -1190,13 +1193,13 @@ public:
         }
 
         clock.Begin("prepare-dump", 0, keys.size());
-        Status st = scheduler_.PrepareDump(keys);
+        auto mask = scheduler_.PrepareDump(keys);
         clock.End();
-        if (st.Failure()) { return st; }
+        if (!mask) { return mask.Error(); }
 
         clock.Begin("submit-dump", 0, keys.size());
         std::vector<std::size_t> dumpIds;
-        st = SubmitJobs(true, jobs, dumpIds);
+        Status st = SubmitJobs(true, jobs, dumpIds);
         clock.End();
         if (st.Failure()) { return st; }
 

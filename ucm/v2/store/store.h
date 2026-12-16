@@ -166,26 +166,36 @@ public:
      * @brief Prepares for a write.
      *
      * @param blockIds Block array to write.
-     * @return Status of the preparation.
+     * @return On success, an acceptance mask, same length and order as the
+     *         input: 1 means a write window was opened on the block, 0
+     *         means the block was filtered out; on failure, a status
+     *         code.
      *
-     * @note Blocks currently being read (inside a PrepareLoad..FinishLoad
-     *       window) yield an error
-     * @note After Ok is returned, visible content stays as before this call
-     *       until the corresponding FinishDump, and the written data does not
-     *       become visible early
-     * @note Returns an error when a subsequent write cannot be guaranteed
+     * @note A block is filtered when its write cannot start safely: inside
+     *       another write window (an earlier duplicate of this array
+     *       included), a read window, or a demotion. The caller writes and
+     *       concludes only the accepted (mask-1) blocks -- nothing is lost,
+     *       since concurrent writers of one block carry the same content
+     *       and the window in the way ends on its own.
+     * @note After a 1, visible content stays as before this call until the
+     *       corresponding FinishDump, and the written data does not become
+     *       visible early.
+     * @note An error return concludes every window this call opened with
+     *       failure and may be retried unchanged.
      */
-    virtual Status PrepareDump(const std::vector<BlockId>& /*blockIds*/) = 0;
+    virtual Expected<std::vector<std::uint8_t>> PrepareDump(
+        const std::vector<BlockId>& /*blockIds*/) = 0;
     /**
      * @brief Concludes a write.
      *
-     * @param blockIds Block array that was written.
-     * @param success Whether the write succeeded.
+     * @param blockIds The accepted blocks that were written.
+     * @param success Whether the writes succeeded.
      *
-     * @note Paired one-to-one with PrepareDump: called exactly once after
-     *       PrepareDump returns Ok
-     * @note With success=true, the blocks become visible to Lookup with the
-     *       content written by this job
+     * @note Paired one-to-one with PrepareDump: called exactly once over
+     *       the accepted blocks; a key outside a window this caller opened
+     *       is ignored
+     * @note With success=true, the blocks become visible to Lookup with
+     *       the content written by this job
      * @note With success=false, the blocks are invisible to Lookup from this
      *       point on, regardless of their prior visibility: newly written
      *       blocks stay invisible and overwritten blocks are invalidated; the

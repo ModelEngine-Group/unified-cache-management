@@ -114,12 +114,17 @@ public:
         finishedBatches.emplace_back(blockIds, success);
     }
 
-    Status PrepareDump(const std::vector<BlockId>& blockIds) override
+    Expected<std::vector<std::uint8_t>> PrepareDump(const std::vector<BlockId>& blockIds) override
     {
         ++prepareDumpCalls;
         preparedDumpBatches.push_back(blockIds);
         if (failPrepareDump) { return Status::General("mock lower store: PrepareDump refused"); }
-        return Status::Ok();
+        std::vector<std::uint8_t> mask(blockIds.size(), 1);
+        for (std::size_t i = 0; i < blockIds.size(); ++i) {
+            if (rejectDump.count(blockIds[i]) != 0) { mask[i] = 0; }
+        }
+        if (malformedDumpMask && !mask.empty()) { mask.pop_back(); }
+        return mask;
     }
 
     void FinishDump(const std::vector<BlockId>& blockIds, bool success) override
@@ -146,9 +151,11 @@ public:
     }
 
     std::unordered_set<BlockId> present;
+    std::unordered_set<BlockId> rejectDump;
     bool malformed{false};
     bool malformedPrefix{false};
     bool malformedReverse{false};
+    bool malformedDumpMask{false};
     bool failPrepareLoad{false};
     bool failPrepareDump{false};
     int lookupCalls{0};
@@ -234,7 +241,7 @@ protected:
     /* Publishes a block through a complete write window. */
     void Publish(const BlockId& key)
     {
-        ASSERT_TRUE(scheduler_->PrepareDump({key}).Success());
+        ASSERT_TRUE(scheduler_->PrepareDump({key}).HasValue());
         ConcludeAsWriter(key);
         scheduler_->FinishDump({key}, true);
     }
@@ -431,7 +438,7 @@ TEST(CacheSchedulerNoLowerTest, QueriesWithoutALowerStoreStayLocal)
     CacheScheduler scheduler(std::move(attached.Value()), std::move(policy), std::move(cfg));
 
     const BlockId a = KeyOf(1);
-    ASSERT_TRUE(scheduler.PrepareDump({a}).Success());
+    ASSERT_TRUE(scheduler.PrepareDump({a}).HasValue());
     auto acquired = worker.Value().AcquireDump(a);
     ASSERT_TRUE(acquired.HasValue());
     acquired.Value().Conclude();
@@ -557,7 +564,7 @@ TEST_F(CacheSchedulerTest, ALowerPrepareRefusalRollsBackAndIsRetriable)
     EXPECT_EQ(lower_.finishLoadCalls, 0);
 
     // a's window rolled back: the block is writable again.
-    ASSERT_TRUE(scheduler_->PrepareDump({a}).Success());
+    ASSERT_TRUE(scheduler_->PrepareDump({a}).HasValue());
     ConcludeAsWriter(a);
     scheduler_->FinishDump({a}, true);
 
@@ -586,7 +593,7 @@ TEST_F(CacheSchedulerTest, FailedLoadWindowReleasesTheReservation)
     EXPECT_EQ(res.first, (std::vector<std::uint8_t>{0}));
 
     // The slot is back in circulation: a write window takes it.
-    ASSERT_TRUE(scheduler_->PrepareDump({x}).Success());
+    ASSERT_TRUE(scheduler_->PrepareDump({x}).HasValue());
     ConcludeAsWriter(x);
     scheduler_->FinishDump({x}, true);
     res = scheduler_->Lookup({x});
@@ -601,7 +608,7 @@ TEST_F(CacheSchedulerTest, PreparePrefetchWindowsOnlyTheUnknown)
     const BlockId absent = KeyOf(34);
     Publish(published);
     ASSERT_TRUE(scheduler_->PrepareLoad({filling}).Success());
-    ASSERT_TRUE(scheduler_->PrepareDump({writing}).Success());
+    ASSERT_TRUE(scheduler_->PrepareDump({writing}).HasValue());
 
     // Every form of presence filters its candidate out, and duplicates
     // collapse in first-seen order.
@@ -669,7 +676,7 @@ TEST_F(CacheSchedulerTest, PreparePrefetchWithoutALowerStoreAcceptsNothing)
     EXPECT_TRUE(accepted.Value().empty());
 
     // The block stays free for a plain write.
-    ASSERT_TRUE(headless.PrepareDump({a}).Success());
+    ASSERT_TRUE(headless.PrepareDump({a}).HasValue());
 }
 
 TEST_F(CacheSchedulerTest, ALowerRefusalRollsBackThePrefetchBatch)
@@ -687,7 +694,7 @@ TEST_F(CacheSchedulerTest, ALowerRefusalRollsBackThePrefetchBatch)
     EXPECT_EQ(lower_.finishLoadCalls, 0);
 
     // Every local window rolled back: the blocks are writable again.
-    ASSERT_TRUE(scheduler_->PrepareDump({x}).Success());
+    ASSERT_TRUE(scheduler_->PrepareDump({x}).HasValue());
     ConcludeAsWriter(x);
     scheduler_->FinishDump({x}, true);
 
@@ -717,7 +724,7 @@ TEST_F(CacheSchedulerTest, PrefetchMidBatchFailureRollsBackTheOpenedWindows)
     EXPECT_EQ(lower_.prepareLoadCalls, 63);
 
     // a's window rolled back with b's refusal: a is writable again.
-    ASSERT_TRUE(scheduler_->PrepareDump({a}).Success());
+    ASSERT_TRUE(scheduler_->PrepareDump({a}).HasValue());
     ConcludeAsWriter(a);
     scheduler_->FinishDump({a}, true);
 }
@@ -730,7 +737,7 @@ TEST_F(CacheSchedulerTest, PrepareOffloadWindowsOnlyTheVisible)
     const BlockId absent = KeyOf(44);
     Publish(published);
     ASSERT_TRUE(scheduler_->PrepareLoad({filling}).Success());
-    ASSERT_TRUE(scheduler_->PrepareDump({writing}).Success());
+    ASSERT_TRUE(scheduler_->PrepareDump({writing}).HasValue());
 
     // Every form of incompleteness filters its candidate out, and
     // duplicates collapse in first-seen order.
@@ -760,9 +767,11 @@ TEST_F(CacheSchedulerTest, ADemotingBlockSkipsTheSecondDemotionAndWallsTheWrites
     EXPECT_EQ(first.Value(), (std::vector<BlockId>{x}));
 
     // A demotion window is a read window: a demand read joins it, and a
-    // write never overlaps it.
+    // write on the demoting block is filtered, not failed.
     ASSERT_TRUE(scheduler_->PrepareLoad({x}).Success());
-    EXPECT_EQ(scheduler_->PrepareDump({x}), Status::InvalidParam());
+    auto walled = scheduler_->PrepareDump({x});
+    ASSERT_TRUE(walled.HasValue());
+    EXPECT_EQ(walled.Value(), (std::vector<std::uint8_t>{0}));
 
     // The second demotion of a demoting block is skipped, not an error.
     auto second = scheduler_->PrepareOffload({x, y});
@@ -779,7 +788,7 @@ TEST_F(CacheSchedulerTest, ADemotingBlockSkipsTheSecondDemotionAndWallsTheWrites
     }));
 
     // Both windows concluded: the block is writable again.
-    ASSERT_TRUE(scheduler_->PrepareDump({x}).Success());
+    ASSERT_TRUE(scheduler_->PrepareDump({x}).HasValue());
     ConcludeAsWriter(x);
     scheduler_->FinishDump({x}, true);
 }
@@ -802,7 +811,7 @@ TEST_F(CacheSchedulerTest, PrepareOffloadWithoutALowerStoreAcceptsNothing)
     CacheScheduler headless(std::move(attached.Value()), std::move(policy), std::move(cfg));
 
     const BlockId a = KeyOf(47);
-    ASSERT_TRUE(headless.PrepareDump({a}).Success());
+    ASSERT_TRUE(headless.PrepareDump({a}).HasValue());
     ConcludeAsWriter(a);
     headless.FinishDump({a}, true);
 
@@ -812,7 +821,7 @@ TEST_F(CacheSchedulerTest, PrepareOffloadWithoutALowerStoreAcceptsNothing)
     EXPECT_TRUE(accepted.Value().empty());
 
     // No window opened: the block stays writable.
-    ASSERT_TRUE(headless.PrepareDump({a}).Success());
+    ASSERT_TRUE(headless.PrepareDump({a}).HasValue());
     ConcludeAsWriter(a);
     headless.FinishDump({a}, true);
 }
@@ -834,7 +843,7 @@ TEST_F(CacheSchedulerTest, ALowerDumpRefusalRollsBackTheDemotionBatch)
     EXPECT_EQ(lower_.finishDumpCalls, 0);
 
     // The windows rolled back: the blocks are writable again.
-    ASSERT_TRUE(scheduler_->PrepareDump({x}).Success());
+    ASSERT_TRUE(scheduler_->PrepareDump({x}).HasValue());
     ConcludeAsWriter(x);
     scheduler_->FinishDump({x}, true);
 
@@ -876,7 +885,7 @@ TEST_F(CacheSchedulerTest, FinishOffloadKeepsTheDemotedBlockServable)
     EXPECT_EQ(served.first, (std::vector<std::uint8_t>{1}));
 
     // Both windows are closed: the blocks are writable again.
-    ASSERT_TRUE(scheduler_->PrepareDump({x}).Success());
+    ASSERT_TRUE(scheduler_->PrepareDump({x}).HasValue());
     ConcludeAsWriter(x);
     scheduler_->FinishDump({x}, true);
 }
@@ -918,10 +927,13 @@ TEST_F(CacheSchedulerTest, FinishOffloadConcludesOnlyTheDemotionWindows)
     EXPECT_EQ(lower_.finishedDumpBatches, (std::vector<std::pair<std::vector<BlockId>, bool>>{
                                               {{x}, true}
     }));
-    EXPECT_EQ(scheduler_->PrepareDump({y}), Status::InvalidParam());
+    // y's demand window is a read window: its write is filtered, not failed.
+    auto walled = scheduler_->PrepareDump({y});
+    ASSERT_TRUE(walled.HasValue());
+    EXPECT_EQ(walled.Value(), (std::vector<std::uint8_t>{0}));
 
     scheduler_->FinishLoad({y}, true);
-    ASSERT_TRUE(scheduler_->PrepareDump({y}).Success());
+    ASSERT_TRUE(scheduler_->PrepareDump({y}).HasValue());
     ConcludeAsWriter(y);
     scheduler_->FinishDump({y}, true);
 }
@@ -957,7 +969,7 @@ TEST_F(CacheSchedulerTest, PrepareLoadMidBatchFailureRollsBack)
     const BlockId b = KeyOf(22);
     Publish(a);
     // b sits inside a write window.
-    ASSERT_TRUE(scheduler_->PrepareDump({b}).Success());
+    ASSERT_TRUE(scheduler_->PrepareDump({b}).HasValue());
 
     const Status st = scheduler_->PrepareLoad({a, b});
     ASSERT_FALSE(st.Success());
@@ -967,7 +979,7 @@ TEST_F(CacheSchedulerTest, PrepareLoadMidBatchFailureRollsBack)
 
     // a's window was rolled back: the block is writable again, and its
     // content survives the rollback untouched.
-    ASSERT_TRUE(scheduler_->PrepareDump({a}).Success());
+    ASSERT_TRUE(scheduler_->PrepareDump({a}).HasValue());
     ConcludeAsWriter(a);
     scheduler_->FinishDump({a}, true);
     auto res = scheduler_->Lookup({a});
@@ -986,7 +998,7 @@ TEST_F(CacheSchedulerTest, DumpWindowLifecycleConcludesBothWays)
     const BlockId q = KeyOf(32);
 
     // A new block: reserved, invisible for the window, then published.
-    ASSERT_TRUE(scheduler_->PrepareDump({p}).Success());
+    ASSERT_TRUE(scheduler_->PrepareDump({p}).HasValue());
     auto during = scheduler_->Lookup({p});
     EXPECT_EQ(during.first, (std::vector<std::uint8_t>{0}));
     ConcludeAsWriter(p);
@@ -995,7 +1007,7 @@ TEST_F(CacheSchedulerTest, DumpWindowLifecycleConcludesBothWays)
     EXPECT_EQ(after.first, (std::vector<std::uint8_t>{1}));
 
     // An overwrite: invisible again for the window, then republished.
-    ASSERT_TRUE(scheduler_->PrepareDump({p}).Success());
+    ASSERT_TRUE(scheduler_->PrepareDump({p}).HasValue());
     during = scheduler_->Lookup({p});
     EXPECT_EQ(during.first, (std::vector<std::uint8_t>{0}));
     ConcludeAsWriter(p);
@@ -1004,7 +1016,7 @@ TEST_F(CacheSchedulerTest, DumpWindowLifecycleConcludesBothWays)
     EXPECT_EQ(after.first, (std::vector<std::uint8_t>{1}));
 
     // A failed write leaves its block as never requested.
-    ASSERT_TRUE(scheduler_->PrepareDump({q}).Success());
+    ASSERT_TRUE(scheduler_->PrepareDump({q}).HasValue());
     auto acquired = worker_->AcquireDump(q);
     ASSERT_TRUE(acquired.HasValue());
     // A failed write never concludes: the window is released by its own
@@ -1016,16 +1028,19 @@ TEST_F(CacheSchedulerTest, DumpWindowLifecycleConcludesBothWays)
 
 TEST_F(CacheSchedulerTest, PrepareDumpBatchFailureConcludesOpenedAsFailed)
 {
-    const BlockId a = KeyOf(41);
-    const BlockId b = KeyOf(42);
-    Publish(a);
-    Publish(b);
-    // b sits inside a read window.
-    ASSERT_TRUE(scheduler_->PrepareLoad({b}).Success());
+    // The pool is full and every slot but one is pinned by a read
+    // window: the write of a fresh key finds no victim once the last
+    // unpinned block is re-windowed for overwrite.
+    for (std::uint32_t i = 1; i <= kSlotCount; ++i) { Publish(KeyOf(i)); }
+    for (std::uint32_t i = 1; i < kSlotCount; ++i) {
+        ASSERT_TRUE(scheduler_->PrepareLoad({KeyOf(i)}).Success());
+    }
+    const BlockId a = KeyOf(kSlotCount);
+    const BlockId fresh = KeyOf(300);
 
-    const Status st = scheduler_->PrepareDump({a, b});
-    ASSERT_FALSE(st.Success());
-    EXPECT_EQ(st, Status::InvalidParam());
+    auto refused = scheduler_->PrepareDump({a, fresh});
+    ASSERT_FALSE(refused.HasValue());
+    EXPECT_EQ(refused.Error(), Status::NoSpace());
 
     // a was concluded as a failed write: invalidated, even though the
     // batch never wrote it -- its content was already obsolete the
@@ -1033,10 +1048,117 @@ TEST_F(CacheSchedulerTest, PrepareDumpBatchFailureConcludesOpenedAsFailed)
     auto res = scheduler_->Lookup({a});
     EXPECT_EQ(res.first, (std::vector<std::uint8_t>{0}));
 
-    // b's read window survived the failed write batch untouched.
-    res = scheduler_->Lookup({b});
+    // The read windows survived the failed write batch untouched.
+    res = scheduler_->Lookup({KeyOf(1)});
+    EXPECT_EQ(res.first, (std::vector<std::uint8_t>{1}));
+    for (std::uint32_t i = 1; i < kSlotCount; ++i) { scheduler_->FinishLoad({KeyOf(i)}, true); }
+}
+
+TEST_F(CacheSchedulerTest, PrepareDumpFiltersWindowsAndDuplicates)
+{
+    const BlockId a = KeyOf(61);
+    const BlockId b = KeyOf(62);
+    const BlockId dup = KeyOf(63);
+    Publish(a);
+    Publish(b);
+    // b sits inside a read window.
+    ASSERT_TRUE(scheduler_->PrepareLoad({b}).Success());
+
+    // The first occurrence of dup opens the window; the second runs
+    // into it. a re-windows in place; b's write is dropped.
+    auto mask = scheduler_->PrepareDump({a, b, dup, dup});
+    ASSERT_TRUE(mask.HasValue());
+    EXPECT_EQ(mask.Value(), (std::vector<std::uint8_t>{1, 0, 1, 0}));
+
+    // b's read window survived the filtered write untouched.
+    auto res = scheduler_->Lookup({b});
     EXPECT_EQ(res.first, (std::vector<std::uint8_t>{1}));
     scheduler_->FinishLoad({b}, true);
+
+    // The batch concludes its accepted blocks alone.
+    ConcludeAsWriter(a);
+    ConcludeAsWriter(dup);
+    scheduler_->FinishDump({a, dup}, true);
+    res = scheduler_->Lookup({a, dup});
+    EXPECT_EQ(res.first, (std::vector<std::uint8_t>{1, 1}));
+}
+
+TEST_F(CacheSchedulerTest, PrepareDumpDeduplicatesAcrossBatches)
+{
+    const BlockId x = KeyOf(64);
+    const BlockId y = KeyOf(65);
+
+    // The first batch windows x; the second batch's x is a drop: the
+    // write already in flight owns the block.
+    auto first = scheduler_->PrepareDump({x});
+    ASSERT_TRUE(first.HasValue());
+    EXPECT_EQ(first.Value(), (std::vector<std::uint8_t>{1}));
+    auto second = scheduler_->PrepareDump({x, y});
+    ASSERT_TRUE(second.HasValue());
+    EXPECT_EQ(second.Value(), (std::vector<std::uint8_t>{0, 1}));
+
+    // The second batch concludes y alone; x's window is untouched by a
+    // conclusion that never owned it.
+    ConcludeAsWriter(y);
+    scheduler_->FinishDump({y}, true);
+    auto mid = scheduler_->Lookup({x});
+    EXPECT_EQ(mid.first, (std::vector<std::uint8_t>{0}));
+
+    // A stray conclusion on a key without a window is a no-op.
+    scheduler_->FinishDump({KeyOf(66)}, true);
+
+    // The first batch's own conclusion publishes x.
+    ConcludeAsWriter(x);
+    scheduler_->FinishDump({x}, true);
+    auto after = scheduler_->Lookup({x});
+    EXPECT_EQ(after.first, (std::vector<std::uint8_t>{1}));
+}
+
+TEST_F(CacheSchedulerTest, ALowerDumpFilterNarrowsTheDemotionFlight)
+{
+    const BlockId x = KeyOf(67);
+    const BlockId y = KeyOf(68);
+    Publish(x);
+    Publish(y);
+    lower_.rejectDump.insert(x);
+
+    auto accepted = scheduler_->PrepareOffload({x, y});
+    ASSERT_TRUE(accepted.HasValue());
+    EXPECT_EQ(accepted.Value(), (std::vector<BlockId>{y}));
+    EXPECT_EQ(lower_.preparedDumpBatches, (std::vector<std::vector<BlockId>>{
+                                              {x, y}
+    }));
+
+    // x's local pin went with the refusal: the block is writable again.
+    auto writable = scheduler_->PrepareDump({x});
+    ASSERT_TRUE(writable.HasValue());
+    EXPECT_EQ(writable.Value(), (std::vector<std::uint8_t>{1}));
+    ConcludeAsWriter(x);
+    scheduler_->FinishDump({x}, true);
+
+    // The drain flight carries y alone.
+    scheduler_->FinishOffload({y}, true);
+    EXPECT_EQ(lower_.finishedDumpBatches, (std::vector<std::pair<std::vector<BlockId>, bool>>{
+                                              {{y}, true}
+    }));
+}
+
+TEST_F(CacheSchedulerTest, AMalformedLowerDumpMaskRefusesTheDemotionBatch)
+{
+    const BlockId x = KeyOf(69);
+    Publish(x);
+    lower_.malformedDumpMask = true;
+
+    auto refused = scheduler_->PrepareOffload({x});
+    ASSERT_FALSE(refused.HasValue());
+    EXPECT_EQ(refused.Error(), Status::Unhealthy());
+
+    // The local pin unwound with the refusal: the block is writable again.
+    auto writable = scheduler_->PrepareDump({x});
+    ASSERT_TRUE(writable.HasValue());
+    EXPECT_EQ(writable.Value(), (std::vector<std::uint8_t>{1}));
+    ConcludeAsWriter(x);
+    scheduler_->FinishDump({x}, true);
 }
 
 TEST(CacheSchedulerIsolationTest, AFailedFillWithholdsItsSlotFromTheNextMiss)
@@ -1097,7 +1219,7 @@ TEST(CacheSchedulerIsolationTest, AFailedFillWithholdsItsSlotFromTheNextMiss)
 
         /* Three published blocks leave exactly one slot free. */
         for (const BlockId& key : {a, b, c}) {
-            ASSERT_TRUE(scheduler.PrepareDump({key}).Success());
+            ASSERT_TRUE(scheduler.PrepareDump({key}).HasValue());
             auto acquired = worker.Value().AcquireDump(key);
             ASSERT_TRUE(acquired.HasValue());
             acquired.Value().Conclude();
@@ -1158,7 +1280,7 @@ TEST(CacheSchedulerIsolationTest, AFailedFillWithholdsItsSlotFromTheNextMiss)
         const BlockId fresh = KeyOf(5);
 
         for (const BlockId& key : {a, b, c}) {
-            ASSERT_TRUE(scheduler.PrepareDump({key}).Success());
+            ASSERT_TRUE(scheduler.PrepareDump({key}).HasValue());
             auto acquired = worker.Value().AcquireDump(key);
             ASSERT_TRUE(acquired.HasValue());
             acquired.Value().Conclude();

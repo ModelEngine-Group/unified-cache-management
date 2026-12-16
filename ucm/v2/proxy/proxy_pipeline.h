@@ -224,7 +224,7 @@ public:
         head_->FinishLoad(blockIds, success);
     }
 
-    Status PrepareDump(const std::vector<BlockId>& blockIds) override
+    Expected<std::vector<std::uint8_t>> PrepareDump(const std::vector<BlockId>& blockIds) override
     {
         return head_->PrepareDump(blockIds);
     }

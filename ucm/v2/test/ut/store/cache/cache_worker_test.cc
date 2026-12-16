@@ -253,7 +253,8 @@ public:
         calls.push_back(Call{Call::kFinish, keys, success});
     }
 
-    Status PrepareDump(const std::vector<BlockId>& /*blockIds*/) override
+    Expected<std::vector<std::uint8_t>> PrepareDump(
+        const std::vector<BlockId>& /*blockIds*/) override
     {
         return Status::Unsupported("mock lower store: PrepareDump");
     }

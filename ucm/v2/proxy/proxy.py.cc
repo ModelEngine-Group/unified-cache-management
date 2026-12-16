@@ -320,8 +320,10 @@ PYBIND11_MODULE(ucm_proxy, m)
             "prepare_dump",
             [](Scheduler& self, const py::object& blockIds) {
                 const std::vector<BlockId> ids = ToBlockIdVector(blockIds);
-                const Status st = WithoutGil([&] { return self.PrepareDump(ids); });
-                if (st.Failure()) { throw UcmError(st.ToString()); }
+                auto result = WithoutGil([&] { return self.PrepareDump(ids); });
+                if (!result) { throw UcmError(result.Error().ToString()); }
+                return py::bytes(reinterpret_cast<const char*>(result.Value().data()),
+                                 result.Value().size());
             },
             py::arg("block_ids"))
         .def(

@@ -163,20 +163,29 @@ void CacheScheduler::FinishLoad(const std::vector<BlockId>& blockIds, bool succe
     CacheMetrics::ReportQuarantineSlots(static_cast<double>(buffer_.QuarantineCount()));
 }
 
-Status CacheScheduler::PrepareDump(const std::vector<BlockId>& blockIds)
+Expected<std::vector<std::uint8_t>> CacheScheduler::PrepareDump(
+    const std::vector<BlockId>& blockIds)
 {
+    std::vector<std::uint8_t> mask(blockIds.size(), 1);
+    std::vector<BlockId> opened;
+    opened.reserve(blockIds.size());
     for (std::size_t i = 0; i < blockIds.size(); ++i) {
         const Status st = buffer_.PrepareDump(blockIds[i]);
+        if (st == Status::DuplicateKey()) {
+            mask[i] = 0;
+            continue;
+        }
         if (st.Failure()) {
             // Conclude the windows this batch opened with failure: newly
             // reserved blocks leave as never requested and overwritten
             // blocks are invalidated -- their content was already obsolete
             // the moment this batch re-windowed them for writing.
-            for (std::size_t j = 0; j < i; ++j) { (void)buffer_.FinishDump(blockIds[j], false); }
+            for (const BlockId& key : opened) { (void)buffer_.FinishDump(key, false); }
             return st;
         }
+        opened.push_back(blockIds[i]);
     }
-    return Status::Ok();
+    return mask;
 }
 
 void CacheScheduler::FinishDump(const std::vector<BlockId>& blockIds, bool success)
@@ -236,13 +245,29 @@ Expected<std::vector<BlockId>> CacheScheduler::PrepareOffload(const std::vector<
     // A demoted block is kLcReady, so its window is a plain pin: the
     // local step cannot fail.
     for (const BlockId& key : accepted) { (void)buffer_.PrepareLoad(key); }
-    if (Status st = cfg_.lowerStore->PrepareDump(accepted); st.Failure()) {
+    auto lowerMask = cfg_.lowerStore->PrepareDump(accepted);
+    if (!lowerMask) {
         // Unwind the opened windows; the batch is retriable.
         for (const BlockId& key : accepted) { (void)buffer_.FinishLoad(key, false); }
-        return st;
+        return lowerMask.Error();
     }
-    for (const BlockId& key : accepted) { lowerDumpWindows_.insert(key); }
-    return accepted;
+    if (lowerMask.Value().size() != accepted.size()) {
+        // A malformed mask is a broken tier below, not a verdict to guess.
+        for (const BlockId& key : accepted) { (void)buffer_.FinishLoad(key, false); }
+        return Status::Unhealthy("cache scheduler: malformed lower dump mask");
+    }
+    std::vector<BlockId> forwarded;
+    forwarded.reserve(accepted.size());
+    for (std::size_t i = 0; i < accepted.size(); ++i) {
+        if (lowerMask.Value()[i] != 0) {
+            forwarded.push_back(accepted[i]);
+            lowerDumpWindows_.insert(accepted[i]);
+        } else {
+            // The tier below filtered the key out: un-pin it.
+            (void)buffer_.FinishLoad(accepted[i], false);
+        }
+    }
+    return forwarded;
 }
 
 void CacheScheduler::FinishOffload(const std::vector<BlockId>& blockIds, bool success)
