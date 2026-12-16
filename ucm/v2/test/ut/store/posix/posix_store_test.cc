@@ -139,7 +139,8 @@ protected:
      * the worker, conclude on the scheduler. */
     Status DumpBlock(const BlockId& key, void* data)
     {
-        if (Status st = scheduler_.PrepareDump({key}); st.Failure()) { return st; }
+        auto prepared = scheduler_.PrepareDump({key});
+        if (!prepared) { return prepared.Error(); }
         JobDescriptor job;
         job.blockIds = {key};
         job.payloads.push_back(BlockPayload{{data}, {kBlock}, {0}});
@@ -197,7 +198,7 @@ TEST_F(PosixStoreTest, LookupSeesOnlyTheStableForm)
 {
     const BlockId key = MakeBlock(2);
     std::vector<std::byte> payload(kBlock);
-    ASSERT_EQ(scheduler_.PrepareDump({key}), Status::Ok());
+    ASSERT_TRUE(scheduler_.PrepareDump({key}).HasValue());
     JobDescriptor job;
     job.blockIds = {key};
     job.payloads.push_back(BlockPayload{{payload.data()}, {kBlock}, {0}});
@@ -432,10 +433,18 @@ TEST_F(PosixStoreTest, PrepareLoadAcceptsAnything)
 TEST_F(PosixStoreTest, PrepareDumpAcceptsAnything)
 {
     // The window is closed by design: the write goes to the active form, and
-    // the content-addressed rename is what publishes it -- so this is Ok
-    // whatever the blocks are.
-    EXPECT_EQ(scheduler_.PrepareDump({MakeBlock(9)}), Status::Ok());
-    EXPECT_EQ(scheduler_.PrepareDump({}), Status::Ok());
+    // the content-addressed rename is what publishes it -- so every block
+    // is accepted whatever it is. Only an in-batch duplicate is folded out,
+    // so a job never carries one key twice.
+    auto single = scheduler_.PrepareDump({MakeBlock(9)});
+    ASSERT_TRUE(single.HasValue());
+    EXPECT_EQ(single.Value(), (std::vector<std::uint8_t>{1}));
+    auto repeated = scheduler_.PrepareDump({MakeBlock(9), MakeBlock(9)});
+    ASSERT_TRUE(repeated.HasValue());
+    EXPECT_EQ(repeated.Value(), (std::vector<std::uint8_t>{1, 0}));
+    auto empty = scheduler_.PrepareDump({});
+    ASSERT_TRUE(empty.HasValue());
+    EXPECT_TRUE(empty.Value().empty());
 }
 
 TEST_F(PosixStoreTest, FailedDumpHidesBothStates)
@@ -447,7 +456,7 @@ TEST_F(PosixStoreTest, FailedDumpHidesBothStates)
 
     // A stable block re-dumped and then failed: both forms go.
     ASSERT_EQ(DumpBlock(stabilized, payload.data()), Status::Ok());
-    ASSERT_EQ(scheduler_.PrepareDump({stabilized}), Status::Ok());
+    ASSERT_TRUE(scheduler_.PrepareDump({stabilized}).HasValue());
     JobDescriptor rewrite;
     rewrite.blockIds = {stabilized};
     rewrite.payloads.push_back(BlockPayload{{payload.data()}, {kBlock}, {0}});
@@ -461,7 +470,7 @@ TEST_F(PosixStoreTest, FailedDumpHidesBothStates)
     EXPECT_EQ(wiped.first, std::vector<std::uint8_t>{0});
 
     // An active-only block failed: the residue goes too.
-    ASSERT_EQ(scheduler_.PrepareDump({activeOnly}), Status::Ok());
+    ASSERT_TRUE(scheduler_.PrepareDump({activeOnly}).HasValue());
     JobDescriptor fresh;
     fresh.blockIds = {activeOnly};
     fresh.payloads.push_back(BlockPayload{{payload.data()}, {kBlock}, {0}});
@@ -529,7 +538,7 @@ TEST_F(PosixStoreTest, WorkerRoleHasNoMetadataMachinery)
     // accept, the fire-and-forget conclusions stay silent, and none of
     // it touches a machine.
     EXPECT_EQ(worker_.PrepareLoad({key}), Status::Ok());
-    EXPECT_EQ(worker_.PrepareDump({key}), Status::Ok());
+    ASSERT_TRUE(worker_.PrepareDump({key}).HasValue());
     worker_.Touch({key});
     worker_.FinishLoad({key}, true);
     worker_.FinishDump({key}, true);
@@ -753,7 +762,8 @@ TEST_F(PosixStoreTest, DefaultEngineRoundTrip)
     const BlockId key = MakeBlock(16);
     std::vector<std::byte> payload(kBlock);
     FillPattern(payload.data(), payload.size(), 0xaa);
-    if (Status st = store.PrepareDump({key}); st.Failure()) { FAIL() << st.ToString(); }
+    auto prepared = store.PrepareDump({key});
+    if (!prepared) { FAIL() << prepared.Error().ToString(); }
     JobDescriptor job;
     job.blockIds = {key};
     job.payloads.push_back(BlockPayload{{payload.data()}, {kBlock}, {0}});

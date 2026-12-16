@@ -23,6 +23,7 @@
  * */
 #include "posix_store.h"
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include "logger.h"
 
@@ -129,13 +130,20 @@ void PosixStore::FinishLoad(const std::vector<BlockId>& /*blockIds*/, bool /*suc
     // and the shared storage leaves no cross-process state to release.
 }
 
-Status PosixStore::PrepareDump(const std::vector<BlockId>& /*blockIds*/)
+Expected<std::vector<std::uint8_t>> PosixStore::PrepareDump(const std::vector<BlockId>& blockIds)
 {
     // The window this method would open is left closed on purpose: the
     // write is not destructive. It goes to the block's active form, and
     // content-addressed blocks make a concurrent writer converge with
-    // this one rather than corrupt it.
-    return Status::Ok();
+    // this one rather than corrupt it. The mask folds in-batch
+    // duplicates: a job never carries one key twice.
+    std::vector<std::uint8_t> mask(blockIds.size(), 1);
+    std::unordered_set<BlockId> seen;
+    seen.reserve(blockIds.size());
+    for (std::size_t i = 0; i < blockIds.size(); ++i) {
+        if (!seen.insert(blockIds[i]).second) { mask[i] = 0; }
+    }
+    return mask;
 }
 
 void PosixStore::FinishDump(const std::vector<BlockId>& blockIds, bool success)

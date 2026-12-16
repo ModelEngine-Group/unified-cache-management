@@ -157,24 +157,28 @@ public:
     void FinishLoad(const std::vector<BlockId>& blockIds, bool success);
 
     /**
-     * @brief Opens a write window on every block of the array.
+     * @brief Opens a write window on every block of the array that is
+     *        free to be written.
      *
      * @param blockIds Block array to write.
-     * @return Status of the preparation.
-     * @note Opens the windows one by one; on a mid-batch failure,
-     *       every window this batch opened is concluded with failure
-     *       and the first error is returned.
-     * @note Concluded with failure, a newly reserved block is released
-     *       as never requested and an overwritten block is invalidated:
-     *       its cached content was already obsolete the moment this
-     *       batch re-windowed it for writing.
+     * @return On success, an acceptance mask, same length and order as
+     *         the input: 1 means a write window was opened, 0 means the
+     *         block was filtered; on failure, a status code.
+     * @note A filtered block is inside another window -- a write already
+     *       in flight (an earlier duplicate in this array included), a
+     *       read, or a demotion -- and is skipped, not failed.
+     * @note An error unwinds every window this batch opened with failure:
+     *       newly reserved blocks leave as never requested and overwritten
+     *       blocks are invalidated -- their content was already obsolete
+     *       the moment this batch re-windowed them for writing. The call
+     *       is retriable unchanged.
      */
-    Status PrepareDump(const std::vector<BlockId>& blockIds);
+    Expected<std::vector<std::uint8_t>> PrepareDump(const std::vector<BlockId>& blockIds);
 
     /**
      * @brief Concludes the write windows opened by PrepareDump.
      *
-     * @param blockIds Block array that was written.
+     * @param blockIds The accepted blocks that were written.
      * @param success Whether the writes succeeded.
      * @note Concludes the windows one by one; a per-block failure is a
      *       pairing-discipline violation of the caller and is ignored.
@@ -223,8 +227,10 @@ public:
      * @note Without the store below nothing can be drained and the
      *       accepted array is empty.
      * @note The accepted keys are handed to the lower store's PrepareDump
-     *       in one batch; its refusal unwinds everything this batch
-     *       opened and is returned for a retry.
+     *       in one batch; its mask narrows the flight -- a key it filters
+     *       out loses its local pin and stays out of the returned array
+     *       -- and a failure unwinds everything this batch opened and is
+     *       returned for a retry.
      */
     Expected<std::vector<BlockId>> PrepareOffload(const std::vector<BlockId>& blockIds);
 
