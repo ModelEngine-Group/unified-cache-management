@@ -186,6 +186,7 @@ nav:
       - Model Tour:
           - user-guide/model-tour/index.md
           - "GLM5.2 / GLM5.3": user-guide/model-tour/glm/index.md
+          - GLM-5.3-Flash: user-guide/model-tour/glm53flash/index.md
           - Qwen: user-guide/model-tour/qwen3/index.md
           - DeepSeek: user-guide/model-tour/deepseek/index.md
           - MiniMax: user-guide/model-tour/minimax/index.md
