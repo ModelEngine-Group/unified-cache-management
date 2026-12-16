@@ -1484,3 +1484,278 @@ def test_mla_static_peer_topology_allows_tp_dp_pure_pcp_and_rejects_pp_dcp():
             bad_pcp_with_dcp.kv_transfer_config.kv_connector_extra_config,
             "kv_consumer",
         )
+
+
+def _make_v41_ascend_kv_cache_config(
+    *,
+    fa_block_size: int = 16,
+    swa_block_size: int = 16,
+    prefix_replay_tokens: int = 16,
+):
+    class AscendDeepseekV41Spec:
+        def __init__(
+            self,
+            *,
+            block_size: int,
+            prefix_cacheable: bool,
+            prefix_replay_tokens: int = 0,
+            sliding_window: int | None = None,
+        ):
+            self.model_version = "deepseek_v41"
+            self.block_size = block_size
+            self.real_page_size_bytes = 4096
+            self.page_size_bytes = 4096
+            self.prefix_cacheable = prefix_cacheable
+            self.prefix_replay_tokens = prefix_replay_tokens
+            self.sliding_window = sliding_window
+            self.head_size = 576
+            self.dtype = "torch.bfloat16"
+            self.kv_quant_mode = "int8"
+
+    fa_spec = AscendDeepseekV41Spec(block_size=fa_block_size, prefix_cacheable=True)
+    swa_spec = AscendDeepseekV41Spec(
+        block_size=swa_block_size,
+        prefix_cacheable=False,
+        prefix_replay_tokens=prefix_replay_tokens,
+        sliding_window=128,
+    )
+    fa_layers = [
+        "model.layers.0.self_attn.long_kv_cache",
+        "model.layers.0.self_attn.indexer.k_cache",
+    ]
+    return SimpleNamespace(
+        kv_cache_groups=[
+            SimpleNamespace(
+                layer_names=fa_layers,
+                kv_cache_spec=fa_spec,
+                enable_kv_transfer=True,
+            ),
+            SimpleNamespace(
+                layer_names=["model.layers.1.self_attn.swa_kv_cache"],
+                kv_cache_spec=swa_spec,
+                enable_kv_transfer=False,
+            ),
+        ],
+        kv_cache_tensors=[
+            SimpleNamespace(
+                layers=fa_layers,
+                layer_stride=0,
+                block_stride=4096,
+                offset=0,
+            )
+        ],
+    )
+
+
+def test_fawa_v41_pd_disaggregation_hits_across_heterogeneous_tp_pcp_disables_d_gc_and_guards_mismatch(
+    monkeypatch, tmp_path
+):
+    from ucm.integration.vllm.hma_connector import UCMFAWAConnector
+
+    shared_store = _FakeSharedStore()
+    store_gc_flags: dict[str, list[bool]] = {"kv_producer": [], "kv_consumer": []}
+    current_role = {"value": ""}
+
+    def _create_store(name, cfg, mod_path=None):
+        store_gc_flags[current_role["value"]].append(bool(cfg.get("posix_gc_enable")))
+        return shared_store
+
+    monkeypatch.setattr(
+        "ucm.integration.vllm.ucm_connector.UcmConnectorFactoryV1.create_connector",
+        _create_store,
+    )
+    monkeypatch.setattr(
+        "ucm.integration.vllm.hma_connector.UcmConnectorFactoryV1.create_connector",
+        _create_store,
+    )
+    monkeypatch.setattr(
+        "ucm.integration.vllm.hma_connector._scheduler_read_block_size",
+        lambda **kwargs: 4096,
+    )
+    monkeypatch.setattr(
+        UCMFAWAConnector,
+        "can_handle_kv_cache_config",
+        classmethod(lambda cls, cfg: cfg is not None),
+    )
+    monkeypatch.setattr(
+        UCMFAWAConnector,
+        "can_handle_ascend_kv_cache_config",
+        classmethod(lambda cls, cfg: cfg is not None),
+    )
+
+    kv_cache_cfg = _make_v41_ascend_kv_cache_config(
+        fa_block_size=16, swa_block_size=16, prefix_replay_tokens=16
+    )
+    peer_extra = {
+        "prefill": {"tp_size": 4, "dp_size": 1, "pcp_size": 2, "dcp_size": 1},
+        "decode": {"tp_size": 2, "dp_size": 2, "pcp_size": 1, "dcp_size": 1},
+        "load_tokens_threshold": 0,
+    }
+    p_cfg = _make_vllm_config(
+        model="/mnt/model/DeepSeek-V4.1-Flash",
+        is_mla=True,
+        tp_size=4,
+        dp_size=1,
+        pcp_size=2,
+        dcp_size=1,
+        block_size=16,
+        kv_role="kv_producer",
+        use_layerwise=False,
+        use_decode_offload=False,
+        storage_backend=[str(tmp_path)],
+        extra_config=peer_extra,
+    )
+    p_cfg.model_config.hf_config = SimpleNamespace(compress_ratios=[1, 0])
+    d_cfg = _make_vllm_config(
+        model="/mnt/model/DeepSeek-V4.1-Flash",
+        is_mla=True,
+        tp_size=2,
+        dp_size=2,
+        pcp_size=1,
+        dcp_size=1,
+        block_size=16,
+        kv_role="kv_consumer",
+        use_layerwise=False,
+        use_decode_offload=True,
+        storage_backend=[str(tmp_path)],
+        extra_config=peer_extra,
+    )
+    d_cfg.model_config.hf_config = SimpleNamespace(compress_ratios=[1, 0])
+
+    current_role["value"] = "kv_producer"
+    p_conn = UCMConnector(p_cfg, KVConnectorRole.SCHEDULER, kv_cache_cfg)
+    current_role["value"] = "kv_consumer"
+    d_conn = UCMConnector(d_cfg, KVConnectorRole.SCHEDULER, kv_cache_cfg)
+    try:
+        assert isinstance(p_conn.connector, UCMFAWAConnector)
+        assert isinstance(d_conn.connector, UCMFAWAConnector)
+        assert store_gc_flags["kv_producer"] == [True]
+        assert store_gc_flags["kv_consumer"] == [False]
+        assert (
+            p_conn.connector.request_hasher.meta_bytes
+            == d_conn.connector.request_hasher.meta_bytes
+        )
+
+        # Turn 1 on Prefill: 24 prompt tokens -> dumps block 0 (tokens 0..15).
+        prompt_tokens = list(range(100, 124))
+        p_req = SimpleNamespace(
+            request_id="v41-t1",
+            status=None,
+            all_token_ids=list(prompt_tokens),
+            num_tokens=24,
+            num_prompt_tokens=24,
+            num_computed_tokens=0,
+        )
+        assert p_conn.get_num_new_matched_tokens(p_req, 0) == (0, False)
+        p_meta = p_conn.build_connector_meta(
+            SimpleNamespace(
+                scheduled_new_reqs=[
+                    SimpleNamespace(
+                        req_id="v41-t1",
+                        block_ids=([10, 11], [20, 21]),
+                        num_computed_tokens=0,
+                    )
+                ],
+                scheduled_cached_reqs=SimpleNamespace(
+                    req_ids=[],
+                    new_block_ids=[],
+                    resumed_from_preemption=[],
+                    num_computed_tokens=[],
+                ),
+                num_scheduled_tokens={"v41-t1": 24},
+                finished_req_ids=set(),
+                preempted_req_ids=None,
+            )
+        )
+        shared_store.record_dump(p_meta.request_meta["v41-t1"].dump_keys)
+        assert len(p_meta.request_meta["v41-t1"].dump_keys) == 1
+
+        # Decode node skips external lookup and offloads decode-filled blocks 1 & 2.
+        d_req = SimpleNamespace(
+            request_id="v41-t1",
+            status=None,
+            all_token_ids=list(prompt_tokens),
+            num_tokens=24,
+            num_prompt_tokens=24,
+            num_computed_tokens=24,
+        )
+        lookups_before = shared_store.lookup_calls
+        assert d_conn.get_num_new_matched_tokens(d_req, 0) == (0, False)
+        assert shared_store.lookup_calls == lookups_before
+        d_conn.build_connector_meta(
+            SimpleNamespace(
+                scheduled_new_reqs=[
+                    SimpleNamespace(
+                        req_id="v41-t1",
+                        block_ids=([30, 31], [40, 41]),
+                        num_computed_tokens=24,
+                    )
+                ],
+                scheduled_cached_reqs=SimpleNamespace(
+                    req_ids=[],
+                    new_block_ids=[],
+                    resumed_from_preemption=[],
+                    num_computed_tokens=[],
+                ),
+                num_scheduled_tokens={"v41-t1": 1},
+                finished_req_ids=set(),
+                preempted_req_ids=None,
+            )
+        )
+        d_req.all_token_ids.extend(range(200, 226))  # 50 tokens -> 3 full blocks
+        d_req.num_tokens = len(d_req.all_token_ids)
+        d_meta = d_conn.build_connector_meta(
+            SimpleNamespace(
+                scheduled_new_reqs=[],
+                scheduled_cached_reqs=SimpleNamespace(
+                    req_ids=["v41-t1"],
+                    new_block_ids=[([32, 33], [42, 43])],
+                    resumed_from_preemption=[False],
+                    num_computed_tokens=[47],
+                ),
+                num_scheduled_tokens={"v41-t1": 1},
+                finished_req_ids=set(),
+                preempted_req_ids=None,
+            )
+        )
+        d_dumped = d_meta.request_meta["v41-t1"].dump_keys
+        assert len(d_dumped) == 2
+        shared_store.record_dump(d_dumped)
+
+        # Turn 2 on Prefill hits all 3 full blocks (1 from P + 2 from D = 48 tokens).
+        turn2_tokens = list(d_req.all_token_ids) + [901, 902, 903]
+        p_req2 = SimpleNamespace(
+            request_id="v41-t2",
+            status=None,
+            all_token_ids=turn2_tokens,
+            num_tokens=len(turn2_tokens),
+            num_prompt_tokens=len(turn2_tokens),
+            num_computed_tokens=0,
+        )
+        matched_tokens, load_async = p_conn.get_num_new_matched_tokens(p_req2, 0)
+        assert matched_tokens == 48
+        assert load_async is True
+
+        # Incompatible V4.1 replay/block_size on D MUST be rejected by PDCompatGuard.
+        bad_kv_cfg = _make_v41_ascend_kv_cache_config(
+            fa_block_size=32, swa_block_size=16, prefix_replay_tokens=16
+        )
+        bad_d_cfg = _make_vllm_config(
+            model="/mnt/model/DeepSeek-V4.1-Flash",
+            is_mla=True,
+            tp_size=2,
+            dp_size=2,
+            pcp_size=1,
+            dcp_size=1,
+            block_size=32,
+            kv_role="kv_consumer",
+            use_layerwise=False,
+            use_decode_offload=True,
+            storage_backend=[str(tmp_path)],
+        )
+        bad_d_cfg.model_config.hf_config = SimpleNamespace(compress_ratios=[1, 0])
+        with pytest.raises(ValueError, match="block_size"):
+            UCMConnector(bad_d_cfg, KVConnectorRole.SCHEDULER, bad_kv_cfg)
+    finally:
+        d_conn.shutdown()
+        p_conn.shutdown()

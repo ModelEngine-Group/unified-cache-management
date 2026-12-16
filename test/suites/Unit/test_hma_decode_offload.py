@@ -526,3 +526,159 @@ def test_fawa_final_decode_dump_pins_window_blocks_and_preserves_already_async(h
     assert meta.dump_batch_id == 0
     assert pool.touch_calls == [[20]]
     assert not connector._async_dump_req_ids
+
+
+@pytest.mark.parametrize(
+    ("is_v41_layout", "with_window"),
+    [(True, False), (False, True)],
+    ids=["v41-fa-only", "v4-fa-wa"],
+)
+def test_fawa_kv_consumer_skips_lookup_and_offloads_post_prompt_decode_blocks(
+    hma, is_v41_layout, with_window
+):
+    d_conn = _make_fawa_connector(hma, use_decode_offload=True, with_window=with_window)
+    d_conn.is_v41_layout = is_v41_layout
+    d_conn._is_kv_consumer = True
+
+    # 24 prompt tokens (hash_block_size=16) -> block 0 already dumped by P;
+    # block 1 (tokens 16..31) will be completed on D during decode.
+    req = SimpleNamespace(
+        request_id="req-v41-pd",
+        status=None,
+        all_token_ids=list(range(24)),
+        num_tokens=24,
+        num_prompt_tokens=24,
+        num_computed_tokens=24,
+    )
+    expected_hashes = d_conn.request_block_hasher(
+        SimpleNamespace(all_token_ids=list(range(34)))
+    )
+    assert len(expected_hashes) == 2
+
+    assert d_conn.get_num_new_matched_tokens(req, 0) == (0, False)
+    d_conn._lookup_external_hit_blocks.assert_not_called()
+    d_conn._prefetch_hit_key_hotness.assert_not_called()
+    meta = d_conn.requests_meta["req-v41-pd"]
+    assert meta.next_dump_block == 1
+    assert meta.hbm_hit_block_num == 0
+    assert meta.total_hit_block_num == 0
+
+    # MultiConnector calls update_state_after_alloc(..., num_external_tokens=0)
+    # when Mooncake owns the external recv; must not reset next_dump_block.
+    d_conn.update_state_after_alloc(
+        req,
+        SimpleNamespace(
+            get_block_ids=lambda: ([10, 11], [20, 21]) if with_window else ([10, 11],)
+        ),
+        num_external_tokens=0,
+    )
+    assert meta.next_dump_block == 1
+
+    # First decode step enters scheduled_new_reqs with prompt blocks; must neither
+    # load nor re-dump prompt block 0.
+    prompt_blocks = ([10, 11], [20, 21]) if with_window else ([10, 11],)
+    step0 = d_conn.build_connector_meta(
+        SimpleNamespace(
+            scheduled_new_reqs=[
+                SimpleNamespace(
+                    req_id="req-v41-pd",
+                    block_ids=prompt_blocks,
+                    num_computed_tokens=24,
+                )
+            ],
+            scheduled_cached_reqs=SimpleNamespace(
+                req_ids=[],
+                new_block_ids=[],
+                resumed_from_preemption=[],
+                num_computed_tokens=[],
+            ),
+            num_scheduled_tokens={"req-v41-pd": 1},
+            finished_req_ids=set(),
+            preempted_req_ids=None,
+        )
+    ).request_meta["req-v41-pd"]
+    assert step0.load_keys == []
+    assert step0.dump_keys == []
+
+    # Decode 8 more tokens (total 32 tokens) to complete block 1.
+    req.all_token_ids.extend(range(24, 33))
+    req.num_tokens = len(req.all_token_ids)
+    req.num_computed_tokens = 31
+    new_blk = ([12], [22]) if with_window else ([12],)
+    step_dump = d_conn.build_connector_meta(
+        SimpleNamespace(
+            scheduled_new_reqs=[],
+            scheduled_cached_reqs=SimpleNamespace(
+                req_ids=["req-v41-pd"],
+                new_block_ids=[new_blk],
+                resumed_from_preemption=[False],
+                num_computed_tokens=[31],
+            ),
+            num_scheduled_tokens={"req-v41-pd": 1},
+            finished_req_ids=set(),
+            preempted_req_ids=None,
+        )
+    ).request_meta["req-v41-pd"]
+    assert step_dump.load_keys == []
+    assert step_dump.dump_keys == [expected_hashes[1]]
+    assert step_dump.dump_hash_start == 1
+    assert step_dump.dump_hash_end == 2
+    assert step_dump.dump_vllm_block_ids == (
+        ([11], [20, 21]) if with_window else ([11],)
+    )
+
+    # kv_consumer with use_decode_offload=False is a clean no-op.
+    d_noop = _make_fawa_connector(
+        hma, use_decode_offload=False, with_window=with_window
+    )
+    d_noop.is_v41_layout = is_v41_layout
+    d_noop._is_kv_consumer = True
+    assert d_noop.get_num_new_matched_tokens(req, 0) == (0, False)
+    assert "req-v41-pd" not in d_noop.requests_meta
+    d_noop._lookup_external_hit_blocks.assert_not_called()
+
+
+def test_fawa_kv_consumer_preemption_preserves_next_dump_block_and_never_loads(hma):
+    d_conn = _make_fawa_connector(hma, use_decode_offload=True, with_window=False)
+    d_conn.is_v41_layout = True
+    d_conn._is_kv_consumer = True
+
+    req = SimpleNamespace(
+        request_id="req-preempt",
+        status=None,
+        all_token_ids=list(range(34)),
+        num_tokens=34,
+        num_prompt_tokens=20,
+        num_computed_tokens=20,
+    )
+    assert d_conn.get_num_new_matched_tokens(req, 0) == (0, False)
+    d_conn.requests_meta["req-preempt"].next_dump_block = 2
+    d_conn.requests_meta["req-preempt"].vllm_block_ids = ([10, 11, 12],)
+
+    # Preempt and re-admit: next_dump_block=2 must survive and need_load stays False.
+    req.status = hma.RequestStatus.PREEMPTED
+    assert d_conn.get_num_new_matched_tokens(req, 0) == (0, False)
+    assert d_conn.requests_meta["req-preempt"].next_dump_block == 2
+
+    # Resume with fresh block table and advance to 48 tokens -> only block 2 dumps.
+    req.all_token_ids = list(range(49))
+    req.num_tokens = 49
+    expected_hashes = d_conn.request_block_hasher(req)
+    resumed = d_conn.build_connector_meta(
+        SimpleNamespace(
+            scheduled_new_reqs=[],
+            scheduled_cached_reqs=SimpleNamespace(
+                req_ids=["req-preempt"],
+                new_block_ids=[([50, 51, 52, 53],)],
+                resumed_from_preemption=[True],
+                num_computed_tokens=[47],
+            ),
+            num_scheduled_tokens={"req-preempt": 1},
+            finished_req_ids=set(),
+            preempted_req_ids=None,
+        )
+    ).request_meta["req-preempt"]
+    assert resumed.load_keys == []
+    assert resumed.dump_keys == [expected_hashes[2]]
+    assert resumed.dump_vllm_block_ids == ([52],)
+    assert d_conn.requests_meta["req-preempt"].vllm_block_ids == ([50, 51, 52, 53],)

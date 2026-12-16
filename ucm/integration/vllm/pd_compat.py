@@ -223,7 +223,9 @@ def build_pd_compat_signature(
         ),
         "dcp_size": dcp_size,
         "cp_kv_cache_interleave_size": interleave,
-        "block_size": int(cache_config.block_size),
+        "block_size": int(
+            getattr(connector, "hash_block_size", cache_config.block_size)
+        ),
         "cache_dtype": str(getattr(cache_config, "cache_dtype", "auto")),
         "dtype": str(model_config.dtype),
         "spec_method": spec_method,

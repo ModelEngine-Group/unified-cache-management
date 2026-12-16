@@ -4823,6 +4823,7 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
             UCMDirectConnector,
             UCMLayerWiseConnector,
             UCMCPConnector,
+            UCMFAWAConnector,
         ):
             validate_pd_peer_topology(
                 vllm_config,

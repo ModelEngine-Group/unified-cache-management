@@ -1618,10 +1618,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             ]
         config["unique_id"] = f"{self.unique_id}_fawa_{store_suffix}"
         self._namespace_storage_backends(config, store_suffix)
-        dp_rank = self._vllm_config.parallel_config.data_parallel_rank
-        config["posix_gc_enable"] = (
-            self._role != KVConnectorRole.WORKER and dp_rank == 0
-        )
+        config["posix_gc_enable"] = self._gc_owner
         if config.get("posix_capacity_gb", None) is not None:
             config["posix_capacity_gb"] = int(config["posix_capacity_gb"]) // 2
         return name, module_path, config
@@ -1924,6 +1921,47 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         # allocation's one-shot async dispatch must not suppress this attempt.
         self._pending_async_load_dispatches.pop(request.request_id, None)
         self._async_load_req_ids.discard(request.request_id)
+        if getattr(self, "_is_kv_consumer", False):
+            prev_meta = self.requests_meta.pop(request.request_id, None)
+            if request.status == RequestStatus.PREEMPTED:
+                resumed_req_ids = getattr(self, "_resumed_req_ids", None)
+                if resumed_req_ids is None:
+                    resumed_req_ids = self._resumed_req_ids = set()
+                resumed_req_ids.add(request.request_id)
+            if (
+                not self.use_decode_offload
+                or request.num_tokens <= self.persist_token_threshold
+            ):
+                return 0, False
+            assert self.request_block_hasher is not None
+            try:
+                canonical_hashes = self.request_block_hasher(request)
+            except Exception as e:
+                logger.error(
+                    f"request {request.request_id} hash error. "
+                    f"{type(e).__name__}: {e}"
+                )
+                return 0, False
+            prompt_tokens = getattr(request, "num_prompt_tokens", request.num_tokens)
+            prompt_full_blocks = min(
+                prompt_tokens // self.hash_block_size,
+                len(canonical_hashes),
+            )
+            next_dump_block = prompt_full_blocks
+            if isinstance(prev_meta, FAWARequestMeta):
+                next_dump_block = max(next_dump_block, prev_meta.next_dump_block)
+            self.requests_meta[request.request_id] = FAWARequestMeta(
+                ucm_block_ids=canonical_hashes,
+                hbm_hit_block_num=0,
+                total_hit_block_num=0,
+                num_token_ids=prompt_tokens,
+                token_processed=max(
+                    num_computed_tokens, prompt_full_blocks * self.hash_block_size
+                ),
+                request=request,
+                next_dump_block=next_dump_block,
+            )
+            return 0, False
         if request.request_id in self.requests_meta:
             self.requests_meta.pop(request.request_id)
         if request.status == RequestStatus.PREEMPTED:
@@ -2053,6 +2091,8 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         blocks: "KVCacheBlocks",
         num_external_tokens: int,
     ) -> None:
+        if getattr(self, "_is_kv_consumer", False):
+            return
         req_meta = self.requests_meta.get(request.request_id)
         if not isinstance(req_meta, FAWARequestMeta):
             return
@@ -2305,7 +2345,10 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                     req_meta,
                     scheduler_output.num_scheduled_tokens[request_id],
                     tuple(vllm_block_ids),
-                    need_load=request_id not in self._async_load_req_ids,
+                    need_load=(
+                        not getattr(self, "_is_kv_consumer", False)
+                        and request_id not in self._async_load_req_ids
+                    ),
                     computed_tokens=(
                         getattr(request, "num_computed_tokens", None)
                         if (
@@ -2348,8 +2391,11 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                     req_meta,
                     scheduler_output.num_scheduled_tokens[request_id],
                     new_block_ids,
-                    need_load=resumed_from_preemption
-                    and request_id not in self._async_load_req_ids,
+                    need_load=(
+                        not getattr(self, "_is_kv_consumer", False)
+                        and resumed_from_preemption
+                        and request_id not in self._async_load_req_ids
+                    ),
                     computed_tokens=(
                         cached_computed_tokens[i]
                         if (
