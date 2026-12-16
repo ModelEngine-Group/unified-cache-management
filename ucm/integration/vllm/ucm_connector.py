@@ -59,6 +59,13 @@ from ucm.integration.vllm.metrics import (
     UCMConnectorStats,
     UCMPromMetrics,
 )
+from ucm.integration.vllm.pd_compat import (
+    PDCompatGuard,
+    build_pd_compat_signature,
+    extract_storage_backend_roots,
+    resolve_pd_role,
+    validate_pd_peer_topology,
+)
 from ucm.integration.vllm.rank_consistency import RankConsistencyManager
 from ucm.integration.vllm.request_hasher import RequestHasher
 from ucm.logger import init_logger
@@ -162,23 +169,27 @@ def build_kv_hash_meta(vllm_config: "VllmConfig", rank_id: int) -> str:
     sparse_sfa_c8, sparse_li_c8 = _get_sparse_c8_flags(vllm_config)
     sparse_c8_info = f":sfa_c8={int(sparse_sfa_c8)}:li_c8={int(sparse_li_c8)}"
     model_name = vllm_config.model_config.model.rstrip("/").split("/")[-1]
+    is_mla = bool(getattr(vllm_config.model_config, "is_deepseek_mla", False))
     dcp_size = getattr(vllm_config.parallel_config, "decode_context_parallel_size", 1)
     dcp_info = f":dcp={dcp_size}"
     pcp_size = getattr(vllm_config.parallel_config, "prefill_context_parallel_size", 1)
-    if pcp_size > 1:
+    # MLA latent KV is replicated across TP and pure-PCP (DCP=1) ranks, so keep
+    # those axes out of the MLA namespace for heterogeneous P/D cache sharing.
+    if pcp_size > 1 and not (is_mla and dcp_size == 1):
         # Never reuse objects written with the old PCP*DCP ownership scheme.
         dcp_info += f":cp_v2:pcp={pcp_size}"
-    if pcp_size > 1 or dcp_size > 1:
+    if dcp_size > 1 or (pcp_size > 1 and not is_mla):
         interleave = getattr(
             vllm_config.parallel_config, "cp_kv_cache_interleave_size", 1
         )
         dcp_info += f":interleave={interleave}"
     if dcp_size > 1:
         dcp_info += ":logical_block_v1"
+    tp_namespace = 1 if is_mla else vllm_config.parallel_config.tensor_parallel_size
     layout_info = f":layout={request_hasher_module._layout_source_digest()}"
     return (
         f"{model_name}:"
-        f"{vllm_config.parallel_config.tensor_parallel_size}:"
+        f"{tp_namespace}:"
         f"{vllm_config.model_config.dtype}:{rank_id}"
         f"{spec_info}{sparse_c8_info}{dcp_info}{layout_info}"
     )
@@ -1815,6 +1826,8 @@ class UCMDirectConnector(KVConnectorBase_V1):
         self.chunk_size = self.block_size
         self.blocks_per_chunk = self.chunk_size // self.block_size
         self._other_rank_hashers: list[RequestHasher] = []
+        self._pd_role = resolve_pd_role(vllm_config)
+        self._is_kv_consumer = self._pd_role == "kv_consumer"
 
         defer_scheduler_store = getattr(self, "_defer_scheduler_store", False)
         if role == KVConnectorRole.SCHEDULER:
@@ -1851,6 +1864,19 @@ class UCMDirectConnector(KVConnectorBase_V1):
                 "Decode offload is not supported by %s; disabling it.",
                 type(self).__name__,
             )
+        if self._is_kv_consumer and role == KVConnectorRole.SCHEDULER:
+            if self.use_decode_offload:
+                logger.info(
+                    "%s running in kv_consumer decode-offload mode: skipping "
+                    "external lookup/load and offloading post-prompt decode blocks.",
+                    type(self).__name__,
+                )
+            else:
+                logger.info(
+                    "%s running in kv_consumer mode with use_decode_offload=False: "
+                    "skipping external lookup/load and decode offloading.",
+                    type(self).__name__,
+                )
 
         # invalid block ids due to load errors
         self._invalid_block_ids: set[int] = set()
@@ -2080,10 +2106,14 @@ class UCMDirectConnector(KVConnectorBase_V1):
     def _gc_owner(self) -> bool:
         """Whether this connector's store runs block GC.
 
-        Only the DP0 scheduler does, which is also the only side that needs a
-        real block_size.
+        Only the DP0 scheduler on non-consumer nodes runs GC, which is also the
+        only side that needs a real block_size.
         """
-        return self._role != KVConnectorRole.WORKER and self._dp_rank == 0
+        return (
+            self._role != KVConnectorRole.WORKER
+            and self._dp_rank == 0
+            and not getattr(self, "_is_kv_consumer", False)
+        )
 
     def _publish_block_size(self, block_size: int, store_suffix: str = "") -> None:
         _worker_publish_block_size(block_size, self._dp_rank, store_suffix)
@@ -2212,6 +2242,51 @@ class UCMDirectConnector(KVConnectorBase_V1):
         self._async_load_req_ids.discard(request.request_id)
         assert num_computed_tokens % self.block_size == 0
         hbm_hit_block_num = num_computed_tokens // self.block_size
+        if getattr(self, "_is_kv_consumer", False):
+            prev_meta = None
+            if request.status == RequestStatus.PREEMPTED:
+                prev_meta = self.requests_meta.pop(request.request_id, None)
+                resumed_req_ids = getattr(self, "_resumed_req_ids", None)
+                if resumed_req_ids is None:
+                    resumed_req_ids = self._resumed_req_ids = set()
+                resumed_req_ids.add(request.request_id)
+            if not self.use_decode_offload:
+                return 0, False
+            if self.persist_token_threshold > request.num_tokens:
+                return 0, False
+            if request.request_id not in self.requests_meta:
+                assert self.request_block_hasher is not None
+                try:
+                    ucm_block_ids = self.request_block_hasher(request)
+                except Exception as e:
+                    logger.error(
+                        f"request {request.request_id} hash error. "
+                        f"{type(e).__name__}: {e}"
+                    )
+                    return 0, False
+                prompt_tokens = getattr(
+                    request, "num_prompt_tokens", len(request.all_token_ids)
+                )
+                prompt_full_blocks = min(
+                    prompt_tokens // self.block_size,
+                    len(ucm_block_ids) // self.cp_world_size,
+                )
+                next_dump_block = prompt_full_blocks
+                if prev_meta is not None:
+                    next_dump_block = max(next_dump_block, prev_meta.next_dump_block)
+                self.requests_meta[request.request_id] = RequestMeta(
+                    ucm_block_ids=ucm_block_ids,
+                    hbm_hit_block_num=0,
+                    total_hit_block_num=0,
+                    num_token_ids=prompt_tokens,
+                    token_processed=max(
+                        num_computed_tokens, prompt_full_blocks * self.block_size
+                    ),
+                    request=request,
+                    next_dump_block=next_dump_block,
+                )
+            return 0, False
+
         if request.status == RequestStatus.PREEMPTED:
             self.requests_meta.pop(request.request_id, None)
             resumed_req_ids = getattr(self, "_resumed_req_ids", None)
@@ -2371,6 +2446,8 @@ class UCMDirectConnector(KVConnectorBase_V1):
     def update_state_after_alloc(
         self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int
     ):
+        if getattr(self, "_is_kv_consumer", False):
+            return
         if self.use_layerwise:
             return
 
@@ -2553,11 +2630,15 @@ class UCMDirectConnector(KVConnectorBase_V1):
             resumed_req_ids.discard(request_id)
             req_meta = self.requests_meta.get(request_id)
             if req_meta:
+                req_meta.vllm_block_ids = []
                 requests_dispatch_meta[request_id] = self._generate_dispatch_meta(
                     req_meta,
                     scheduler_output.num_scheduled_tokens[request_id],
                     vllm_block_ids,
-                    need_load=request_id not in self._async_load_req_ids,
+                    need_load=(
+                        not getattr(self, "_is_kv_consumer", False)
+                        and request_id not in self._async_load_req_ids
+                    ),
                     computed_tokens=getattr(request, "num_computed_tokens", None),
                 )
 
@@ -2590,6 +2671,8 @@ class UCMDirectConnector(KVConnectorBase_V1):
                 resumed_req_ids.discard(request_id)
                 req_meta = self.requests_meta.get(request_id)
                 if req_meta:
+                    if resumed_from_preemption:
+                        req_meta.vllm_block_ids = []
                     new_block_ids = []
                     if scheduled_cached_reqs.new_block_ids[i] != None:
                         new_block_ids = scheduled_cached_reqs.new_block_ids[i][0]
@@ -2597,7 +2680,8 @@ class UCMDirectConnector(KVConnectorBase_V1):
                         req_meta,
                         scheduler_output.num_scheduled_tokens[request_id],
                         new_block_ids,
-                        resumed_from_preemption
+                        not getattr(self, "_is_kv_consumer", False)
+                        and resumed_from_preemption
                         and request_id not in self._async_load_req_ids,
                         computed_tokens=(
                             cached_computed_tokens[i]
@@ -2610,11 +2694,14 @@ class UCMDirectConnector(KVConnectorBase_V1):
                 request_id = request.req_id
                 req_meta = self.requests_meta.get(request_id)
                 if req_meta:
+                    if request.resumed_from_preemption:
+                        req_meta.vllm_block_ids = []
                     requests_dispatch_meta[request_id] = self._generate_dispatch_meta(
                         req_meta,
                         scheduler_output.num_scheduled_tokens[request_id],
                         request.new_block_ids[0],
-                        request.resumed_from_preemption
+                        not getattr(self, "_is_kv_consumer", False)
+                        and request.resumed_from_preemption
                         and request_id not in self._async_load_req_ids,
                         computed_tokens=getattr(request, "num_computed_tokens", None),
                     )
@@ -4587,6 +4674,10 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
                     "Use the default kv_load_failure_policy='fail'."
                 )
         self.connector: KVConnectorBase_V1
+        self._pd_compat_guard: Optional[PDCompatGuard] = None
+        raw_extra_config = getattr(
+            vllm_config.kv_transfer_config, "kv_connector_extra_config", None
+        )
         ucm_config = Config(vllm_config.kv_transfer_config)
         self.engine_id = vllm_config.kv_transfer_config.engine_id.rsplit("_dp", 1)[0]
         self.launch_config = ucm_config.get_config()
@@ -4728,6 +4819,34 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
         else:
             self.connector = UCMDirectConnector(vllm_config, role, kv_cache_config)
 
+        if type(self.connector) in (
+            UCMDirectConnector,
+            UCMLayerWiseConnector,
+            UCMCPConnector,
+        ):
+            validate_pd_peer_topology(
+                vllm_config,
+                self.launch_config,
+                self.connector._pd_role,
+                raw_extra_config=raw_extra_config,
+            )
+            if role == KVConnectorRole.SCHEDULER:
+                backend_roots = extract_storage_backend_roots(
+                    self.connector.connector_configs
+                )
+                if backend_roots:
+                    signature = build_pd_compat_signature(
+                        vllm_config,
+                        self.connector,
+                        _get_sparse_c8_flags(vllm_config),
+                    )
+                    self._pd_compat_guard = PDCompatGuard(
+                        backend_roots,
+                        self.connector._pd_role,
+                        signature,
+                    )
+                    self._pd_compat_guard.start()
+
     @property
     def requires_kv_delivery(self) -> bool:
         """UCM is a best-effort cache, not a P/D disaggregation producer.
@@ -4851,14 +4970,17 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
             the number of tokens that can be loaded from the
             external KV cache beyond what is already computed.
         """
+        if self._pd_compat_guard is not None:
+            self._pd_compat_guard.maybe_verify_peers()
         external_hit_tokens, need_load = self.connector.get_num_new_matched_tokens(
             request, num_computed_tokens
         )
-        self._record_prefix_cache_token_metrics(
-            request,
-            num_computed_tokens,
-            external_hit_tokens,
-        )
+        if not getattr(self.connector, "_is_kv_consumer", False):
+            self._record_prefix_cache_token_metrics(
+                request,
+                num_computed_tokens,
+                external_hit_tokens,
+            )
         return external_hit_tokens, need_load
 
     def _record_prefix_cache_token_metrics(
@@ -4921,6 +5043,8 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
         Args:
             scheduler_output (SchedulerOutput): the scheduler output object.
         """
+        if self._pd_compat_guard is not None:
+            self._pd_compat_guard.maybe_verify_peers()
         return self.connector.build_connector_meta(scheduler_output)
 
     @_record_connector_interface_duration
@@ -5045,6 +5169,8 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
         return self.connector.get_transfer_results(finished_req_ids)
 
     def shutdown(self) -> None:
+        if getattr(self, "_pd_compat_guard", None) is not None:
+            self._pd_compat_guard.stop()
         shutdown = getattr(self.connector, "shutdown", None)
         if shutdown is not None:
             shutdown()

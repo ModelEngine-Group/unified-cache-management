@@ -1,0 +1,1486 @@
+"""Unit tests for homogeneous MLA and GQA P/D disaggregation in UCM."""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+import sys
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+from unittest.mock import MagicMock
+
+import numpy as np
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+
+def _install_vllm_stubs() -> None:
+    """Install minimal vLLM/UCM C-ext stubs so ucm_connector can be imported on CPU."""
+    if "vllm.distributed.kv_transfer.kv_connector.v1.base" in sys.modules:
+        return
+
+    def _pkg(name: str, path: Path | None = None) -> ModuleType:
+        parent_name, _, child_name = name.rpartition(".")
+        if parent_name and parent_name not in sys.modules:
+            _pkg(parent_name, path.parent if path is not None else None)
+        m = sys.modules.get(name)
+        if m is None:
+            m = ModuleType(name)
+            m.__path__ = [str(path)] if path is not None else []
+            sys.modules[name] = m
+        if parent_name:
+            setattr(sys.modules[parent_name], child_name, m)
+        return m
+
+    def _mod(name: str, **attrs) -> ModuleType:
+        parent_name, _, child_name = name.rpartition(".")
+        if parent_name and parent_name not in sys.modules:
+            _pkg(parent_name)
+        m = sys.modules.get(name)
+        if m is None:
+            m = ModuleType(name)
+            sys.modules[name] = m
+        for k, v in attrs.items():
+            setattr(m, k, v)
+        if parent_name:
+            setattr(sys.modules[parent_name], child_name, m)
+        return m
+
+    _pkg("ucm", REPO_ROOT / "ucm")
+    _pkg("ucm.integration", REPO_ROOT / "ucm" / "integration")
+    _pkg("ucm.integration.vllm", REPO_ROOT / "ucm" / "integration" / "vllm")
+    _pkg(
+        "ucm.integration.vllm.patch",
+        REPO_ROOT / "ucm" / "integration" / "vllm" / "patch",
+    )
+    _pkg(
+        "ucm.integration.vllm.patch.v0300",
+        REPO_ROOT / "ucm" / "integration" / "vllm" / "patch" / "v0300",
+    )
+
+    class _KVConnectorRole:
+        SCHEDULER = "SCHEDULER"
+        WORKER = "WORKER"
+
+    class _KVConnectorBase_V1:
+        def __init__(self, vllm_config=None, role=None, kv_cache_config=None):
+            self._vllm_config = vllm_config
+            self._role = role
+            self._kv_cache_config = kv_cache_config
+            self._connector_metadata = None
+
+        def bind_connector_metadata(self, metadata):
+            self._connector_metadata = metadata
+
+        def clear_connector_metadata(self):
+            self._connector_metadata = None
+
+        def has_connector_metadata(self):
+            return self._connector_metadata is not None
+
+        def _get_connector_metadata(self):
+            return self._connector_metadata
+
+        def get_kv_connector_stats(self):
+            return None
+
+    class _KVConnectorMetadata:
+        pass
+
+    class _KVConnectorWorkerMetadata:
+        pass
+
+    class _SupportsHMA:
+        pass
+
+    _mod("vllm.config", VllmConfig=object)
+    _mod(
+        "vllm.distributed.kv_transfer.kv_connector.v1.base",
+        KVConnectorBase_V1=_KVConnectorBase_V1,
+        KVConnectorMetadata=_KVConnectorMetadata,
+        KVConnectorRole=_KVConnectorRole,
+        KVConnectorWorkerMetadata=_KVConnectorWorkerMetadata,
+        KVConnectorTransferResults=SimpleNamespace,
+        SupportsHMA=_SupportsHMA,
+    )
+    _mod(
+        "vllm.distributed.kv_transfer.kv_connector.v1.metrics",
+        KVConnectorPromMetrics=object,
+        KVConnectorStats=SimpleNamespace,
+        PromMetric=object,
+        PromMetricT=object,
+    )
+    _mod(
+        "vllm.distributed",
+        get_pcp_group=lambda: SimpleNamespace(rank_in_group=0, world_size=1),
+        get_dcp_group=lambda: SimpleNamespace(rank_in_group=0, world_size=1),
+    )
+    _mod(
+        "vllm.distributed.parallel_state",
+        get_world_group=lambda: SimpleNamespace(rank=0, local_rank=0, world_size=1),
+        get_pp_group=lambda: SimpleNamespace(rank_in_group=0, world_size=1),
+        get_pcp_group=lambda: SimpleNamespace(rank_in_group=0, world_size=1),
+        get_dcp_group=lambda: SimpleNamespace(rank_in_group=0, world_size=1),
+    )
+    _mod(
+        "vllm.model_executor.models.utils",
+        extract_layer_index=lambda name: int(name.split(".")[1]),
+    )
+    _mod(
+        "vllm.platforms",
+        current_platform=SimpleNamespace(
+            device_type="npu", is_cuda=lambda: False, is_cuda_alike=lambda: False
+        ),
+    )
+    _mod("vllm.v1.core.sched.output", SchedulerOutput=object)
+    _mod(
+        "vllm.v1.kv_cache_interface",
+        FullAttentionSpec=type("FullAttentionSpec", (), {}),
+        KVCacheConfig=type("KVCacheConfig", (), {}),
+        KVCacheSpec=type("KVCacheSpec", (), {}),
+        MambaSpec=type("MambaSpec", (), {}),
+        MLAAttentionSpec=type("MLAAttentionSpec", (), {}),
+        SlidingWindowSpec=type("SlidingWindowSpec", (), {}),
+        UniformTypeKVCacheSpecs=type("UniformTypeKVCacheSpecs", (), {}),
+    )
+    _mod("vllm.v1.outputs", KVConnectorOutput=object)
+    _mod(
+        "vllm.v1.request",
+        RequestStatus=SimpleNamespace(
+            PREEMPTED="PREEMPTED", FINISHED_ABORTED="FINISHED_ABORTED"
+        ),
+    )
+
+    if "torch" not in sys.modules:
+        _mod("torch", Tensor=object, dtype=str)
+
+    if "wrapt" not in sys.modules:
+
+        class _ObjectProxy:
+            def __init__(self, wrapped):
+                self.__wrapped__ = wrapped
+
+        _mod(
+            "wrapt",
+            ObjectProxy=_ObjectProxy,
+            register_post_import_hook=lambda *a, **k: None,
+            wrap_function_wrapper=lambda *a, **k: None,
+        )
+
+    if "prometheus_client" not in sys.modules:
+        _mod(
+            "prometheus_client",
+            Counter=MagicMock(),
+            Gauge=MagicMock(),
+            Histogram=MagicMock(),
+        )
+
+    class _NoOpLogger:
+        def info(self, *args, **kwargs):
+            pass
+
+        def info_once(self, *args, **kwargs):
+            pass
+
+        def debug(self, *args, **kwargs):
+            pass
+
+        def warning(self, *args, **kwargs):
+            pass
+
+        def warning_once(self, *args, **kwargs):
+            pass
+
+        def error(self, *args, **kwargs):
+            pass
+
+    class _FakeConfig:
+        def __init__(self, kv_transfer_config):
+            extra = getattr(kv_transfer_config, "kv_connector_extra_config", None)
+            self._config = dict(extra) if isinstance(extra, dict) else {}
+
+        def get_config(self):
+            return self._config
+
+    _mod("ucm.logger", init_logger=lambda name: _NoOpLogger())
+    _mod(
+        "ucm.integration.vllm.device",
+        create_device=lambda *args, **kwargs: None,
+        get_current_device_id=lambda: 0,
+        get_ucm_worker_torch_device=lambda local_rank: f"npu:{local_rank}",
+    )
+    _mod(
+        "ucm.shared.metrics",
+        __path__=[str(REPO_ROOT / "ucm" / "shared" / "metrics")],
+        ucmmetrics=MagicMock(),
+    )
+    _pkg("ucm.store", REPO_ROOT / "ucm" / "store")
+    _mod(
+        "ucm.store.factory_v1",
+        UcmConnectorFactoryV1=type(
+            "UcmConnectorFactoryV1",
+            (),
+            {"create_connector": staticmethod(lambda *a, **k: None)},
+        ),
+    )
+    _mod(
+        "ucm.store.ucmstore_v1",
+        Task=type("Task", (), {}),
+        UcmKVStoreBaseV1=type("UcmKVStoreBaseV1", (), {}),
+    )
+    _mod("ucm.utils", Config=_FakeConfig)
+    _pkg("ucm.sparse", REPO_ROOT / "ucm" / "sparse")
+    _mod("ucm.sparse.state", has_ucm_sparse=lambda *args, **kwargs: False)
+
+
+_install_vllm_stubs()
+
+from ucm.integration.vllm import pd_compat
+from ucm.integration.vllm.patch.v0300.multi_connector_handshake_patch import (
+    _patch_multi_connector_pd_context,
+)
+from ucm.integration.vllm.pd_compat import (
+    PDCompatGuard,
+    build_pd_compat_signature,
+    resolve_pd_role,
+    validate_pd_peer_topology,
+)
+from ucm.integration.vllm.ucm_connector import (
+    KVConnectorRole,
+    RequestStatus,
+    UCMConnector,
+    UCMCPConnector,
+    UCMDirectConnector,
+    UCMLayerWiseConnector,
+    build_kv_hash_meta,
+)
+
+
+class _FakeSharedStore:
+    """In-memory shared KV store simulating a shared backend across P and D."""
+
+    def __init__(self) -> None:
+        self.keys: set[bytes] = set()
+        self.lookup_calls = 0
+        self.dumped_keys: list[bytes] = []
+
+    def lookup_on_prefix(self, block_ids: list[bytes]) -> int:
+        self.lookup_calls += 1
+        hit = -1
+        for i, key in enumerate(block_ids):
+            if key in self.keys:
+                hit = i
+            else:
+                break
+        return hit
+
+    def lookup(self, block_ids: list[bytes]) -> list[bool]:
+        self.lookup_calls += 1
+        return [key in self.keys for key in block_ids]
+
+    def prefetch(self, block_ids: list[bytes]) -> None:
+        pass
+
+    def record_dump(self, block_ids: list[bytes]) -> None:
+        for key in block_ids:
+            self.keys.add(key)
+            self.dumped_keys.append(key)
+
+
+def _make_vllm_config(
+    *,
+    model: str = "/mnt/model/Qwen3-8B",
+    is_mla: bool = False,
+    tp_size: int = 2,
+    pp_size: int = 1,
+    dp_size: int = 1,
+    pcp_size: int = 1,
+    dcp_size: int = 1,
+    interleave: int = 1,
+    block_size: int = 4,
+    dtype: str = "torch.bfloat16",
+    spec_method: str | None = None,
+    spec_tokens: int = 0,
+    cache_dtype: str = "auto",
+    kv_role: str = "kv_both",
+    use_layerwise: bool = True,
+    use_decode_offload: bool = True,
+    storage_backend: str = "/shared/kv",
+    extra_config: dict | None = None,
+    outer_pd_context: dict | None = None,
+):
+    launch_cfg = {
+        "ucm_connectors": [
+            {
+                "ucm_connector_name": "UcmPipelineStore",
+                "ucm_connector_config": {
+                    "store_pipeline": "Cache|Posix",
+                    "storage_backends": storage_backend,
+                    "cache_buffer_capacity_gb": 4,
+                },
+            }
+        ],
+        "use_layerwise": use_layerwise,
+        "use_decode_offload": use_decode_offload,
+        "persist_token_threshold": 0,
+        "enable_event_sync": False,
+        "use_consistency_manager": False,
+    }
+    if extra_config:
+        launch_cfg.update(extra_config)
+
+    ktc = SimpleNamespace(
+        kv_role=kv_role,
+        engine_id=f"eng-{kv_role}-{dp_size}",
+        kv_connector_extra_config=launch_cfg,
+        kv_load_failure_policy="fail",
+    )
+    if outer_pd_context is not None:
+        ktc._ucm_pd_context = outer_pd_context
+
+    spec_cfg = (
+        SimpleNamespace(method=spec_method, num_speculative_tokens=spec_tokens)
+        if spec_method is not None
+        else None
+    )
+    dtype_obj = SimpleNamespace(itemsize=2)
+    dtype_obj.__str__ = lambda self=dtype_obj: dtype  # type: ignore[assignment]
+
+    class _Dtype:
+        itemsize = 2
+
+        def __str__(self) -> str:
+            return dtype
+
+    return SimpleNamespace(
+        model_config=SimpleNamespace(
+            model=model,
+            served_model_name=model.rstrip("/").split("/")[-1],
+            is_deepseek_mla=is_mla,
+            dtype=_Dtype(),
+            hf_config=SimpleNamespace(),
+            hf_text_config=SimpleNamespace(num_hidden_layers=4),
+            get_num_layers=lambda _pc: 4 // pp_size,
+            get_num_kv_heads=lambda _pc: 1 if is_mla else 4 // tp_size,
+            get_head_size=lambda: 64,
+        ),
+        parallel_config=SimpleNamespace(
+            rank=0,
+            tensor_parallel_size=tp_size,
+            pipeline_parallel_size=pp_size,
+            data_parallel_size=dp_size,
+            data_parallel_rank=0,
+            prefill_context_parallel_size=pcp_size,
+            decode_context_parallel_size=dcp_size,
+            cp_kv_cache_interleave_size=interleave,
+            world_size=tp_size * pp_size * pcp_size,
+        ),
+        cache_config=SimpleNamespace(
+            block_size=block_size,
+            cache_dtype=cache_dtype,
+        ),
+        attention_config=SimpleNamespace(indexer_kv_dtype="auto"),
+        additional_config={},
+        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=True),
+        speculative_config=spec_cfg,
+        kv_transfer_config=ktc,
+    )
+
+
+def _simulate_worker_dump_to_shared_store(
+    connector: UCMDirectConnector,
+    metadata,
+    shared_store: _FakeSharedStore,
+    tp_size: int,
+    pcp_size: int = 1,
+    dcp_size: int = 1,
+) -> list[bytes]:
+    """Simulate all worker ranks dumping blocks from scheduler metadata."""
+    dumped: list[bytes] = []
+    vllm_cfg = connector._vllm_config
+    is_cp = isinstance(connector, UCMCPConnector)
+    for req_meta in metadata.request_meta.values():
+        keys, blocks = req_meta.dump_block_ids
+        if not keys:
+            continue
+        if is_cp:
+            topo = connector.cp_topology
+            for pcp_rank in range(pcp_size):
+                for tp_rank in range(tp_size):
+                    if dcp_size == 1:
+                        dcp_rank = 0
+                    elif pcp_size == 1:
+                        dcp_rank = tp_rank % dcp_size
+                    elif dcp_size == pcp_size:
+                        dcp_rank = pcp_rank
+                    else:
+                        dcp_rank = pcp_rank * tp_size + tp_rank
+                    local_keys = topo.local_keys(keys, dcp_rank, blocks)
+                    head_part = topo.head_partition(tp_rank)
+                    for key in local_keys:
+                        if not topo.owns_dump_key(key, tp_rank, pcp_rank):
+                            continue
+                        store_key = key
+                        if head_part != 0 and not connector.is_mla:
+                            hasher = connector._other_rank_hashers[head_part - 1]
+                            store_key = hasher(key)
+                        shared_store.record_dump([store_key])
+                        dumped.append(store_key)
+        else:
+            for tp_rank in range(tp_size):
+                if connector.is_mla:
+                    start = req_meta.dump_block_start
+                    key_slice = slice((tp_rank - start) % tp_size, None, tp_size)
+                    rank_keys = keys[key_slice]
+                else:
+                    rank_keys = keys
+                if not rank_keys:
+                    continue
+                if tp_rank != 0 and not connector.is_mla:
+                    hasher = connector._other_rank_hashers[tp_rank - 1]
+                    store_keys = [hasher(k) for k in rank_keys]
+                else:
+                    store_keys = list(rank_keys)
+                shared_store.record_dump(store_keys)
+                dumped.extend(store_keys)
+    return dumped
+
+
+@pytest.mark.parametrize("is_mla", [False, True], ids=["gqa", "mla"])
+@pytest.mark.parametrize("use_layerwise", [True, False], ids=["layerwise", "direct"])
+def test_homogeneous_pd_mla_and_gqa_decode_offload_hits_on_prefill(
+    monkeypatch, tmp_path, is_mla, use_layerwise
+):
+    shared_store = _FakeSharedStore()
+    monkeypatch.setattr(
+        "ucm.integration.vllm.ucm_connector.UcmConnectorFactoryV1.create_connector",
+        lambda name, cfg, mod_path=None: shared_store,
+    )
+
+    model = "/mnt/model/DeepSeek-V2-Lite" if is_mla else "/mnt/model/Qwen3-8B"
+    p_cfg = _make_vllm_config(
+        model=model,
+        is_mla=is_mla,
+        tp_size=2,
+        dp_size=1,
+        block_size=4,
+        kv_role="kv_producer",
+        use_layerwise=use_layerwise,
+        use_decode_offload=False,
+        storage_backend=str(tmp_path),
+    )
+    d_cfg = _make_vllm_config(
+        model=model,
+        is_mla=is_mla,
+        tp_size=2,
+        dp_size=2,  # Heterogeneous DP size (1P2D) is allowed in homogeneous PD.
+        block_size=4,
+        kv_role="kv_consumer",
+        use_layerwise=use_layerwise,
+        use_decode_offload=True,
+        storage_backend=str(tmp_path),
+    )
+
+    p_conn = UCMConnector(p_cfg, KVConnectorRole.SCHEDULER)
+    d_conn = UCMConnector(d_cfg, KVConnectorRole.SCHEDULER)
+    try:
+        assert d_conn.connector._is_kv_consumer is True
+        assert p_conn.connector._is_kv_consumer is False
+
+        # Turn 1 on Prefill: 6 prompt tokens -> 1 full block [0..3], 2 tail tokens [4..5].
+        prompt_tokens = [10, 11, 12, 13, 14, 15]
+        p_req = SimpleNamespace(
+            request_id="req-t1",
+            status=None,
+            all_token_ids=list(prompt_tokens),
+            num_tokens=6,
+            num_prompt_tokens=6,
+            num_computed_tokens=0,
+            num_output_placeholders=0,
+            max_tokens=1,
+        )
+        assert p_conn.get_num_new_matched_tokens(p_req, 0) == (0, False)
+        p_meta = p_conn.build_connector_meta(
+            SimpleNamespace(
+                scheduled_new_reqs=[
+                    SimpleNamespace(
+                        req_id="req-t1", block_ids=([100, 101],), num_computed_tokens=0
+                    )
+                ],
+                scheduled_cached_reqs=SimpleNamespace(
+                    req_ids=[],
+                    new_block_ids=[],
+                    resumed_from_preemption=[],
+                    num_computed_tokens=[],
+                ),
+                num_scheduled_tokens={"req-t1": 6},
+                finished_req_ids=set(),
+                preempted_req_ids=set(),
+            )
+        )
+        assert len(p_meta.request_meta["req-t1"].dump_block_ids[0]) == 1
+        _simulate_worker_dump_to_shared_store(
+            p_conn.connector, p_meta, shared_store, tp_size=2
+        )
+        keys_after_prefill = set(shared_store.keys)
+
+        # Turn 1 on Decode: kv_consumer MUST NOT lookup store or re-dump block 0.
+        lookup_before_d = shared_store.lookup_calls
+        d_req = SimpleNamespace(
+            request_id="req-t1",
+            status=None,
+            all_token_ids=list(prompt_tokens),
+            num_tokens=6,
+            num_prompt_tokens=6,
+            num_computed_tokens=5,
+            num_output_placeholders=0,
+            max_tokens=8,
+        )
+        assert d_conn.get_num_new_matched_tokens(d_req, 0) == (0, False)
+        assert shared_store.lookup_calls == lookup_before_d
+        assert d_conn.connector.requests_meta["req-t1"].next_dump_block == 1
+
+        # MultiConnector invokes update_state_after_alloc(..., 0) for non-chosen UCM.
+        d_conn.update_state_after_alloc(
+            d_req, SimpleNamespace(get_block_ids=lambda: ([],)), 0
+        )
+        assert d_conn.connector.requests_meta["req-t1"].next_dump_block == 1
+
+        # First decode step after P2P finishes (computed 5 -> 6): no load, no dump of block 0.
+        d_meta_0 = d_conn.build_connector_meta(
+            SimpleNamespace(
+                scheduled_new_reqs=[
+                    SimpleNamespace(
+                        req_id="req-t1", block_ids=([200, 201],), num_computed_tokens=5
+                    )
+                ],
+                scheduled_cached_reqs=SimpleNamespace(
+                    req_ids=[],
+                    new_block_ids=[],
+                    resumed_from_preemption=[],
+                    num_computed_tokens=[],
+                ),
+                num_scheduled_tokens={"req-t1": 1},
+                finished_req_ids=set(),
+                preempted_req_ids=set(),
+            )
+        )
+        assert d_meta_0.request_meta["req-t1"].load_block_ids == ([], [])
+        assert d_meta_0.request_meta["req-t1"].dump_block_ids == ([], [])
+
+        # Decode generates tokens 6..11 (completing block 1 [4..7] during decode
+        # and block 2 [8..11] on request_finished).
+        d_req.all_token_ids.extend([16, 17, 18])
+        d_req.num_computed_tokens = 8
+        d_meta_1 = d_conn.build_connector_meta(
+            SimpleNamespace(
+                scheduled_new_reqs=[],
+                scheduled_cached_reqs=SimpleNamespace(
+                    req_ids=["req-t1"],
+                    new_block_ids=[([202],)],
+                    resumed_from_preemption=[False],
+                    num_computed_tokens=[7],
+                ),
+                num_scheduled_tokens={"req-t1": 1},
+                finished_req_ids=set(),
+                preempted_req_ids=set(),
+            )
+        )
+        assert d_meta_1.request_meta["req-t1"].load_block_ids == ([], [])
+        assert d_meta_1.request_meta["req-t1"].dump_block_ids[1] == [201]
+        assert d_meta_1.request_meta["req-t1"].dump_block_start == 1
+        _simulate_worker_dump_to_shared_store(
+            d_conn.connector, d_meta_1, shared_store, tp_size=2
+        )
+        assert len(shared_store.keys) > len(keys_after_prefill)
+
+        # Decode computes tokens 8..11 and finishes on EOS token 12 -> final block 2 dump.
+        d_req.all_token_ids.extend([19, 20, 21, 22])  # len=13, committed=12
+        d_req.num_computed_tokens = 12
+        d_conn.connector.requests_meta["req-t1"].token_processed = 12
+        assert d_conn.request_finished(d_req, [200, 201, 202, 203]) == (True, None)
+        d_meta_final = d_conn.build_connector_meta(
+            SimpleNamespace(
+                scheduled_new_reqs=[],
+                scheduled_cached_reqs=SimpleNamespace(
+                    req_ids=[],
+                    new_block_ids=[],
+                    resumed_from_preemption=[],
+                    num_computed_tokens=[],
+                ),
+                num_scheduled_tokens={},
+                finished_req_ids={"req-t1"},
+                preempted_req_ids=set(),
+            )
+        )
+        assert d_meta_final.request_meta["req-t1"].dump_block_ids[1] == [202]
+        assert d_meta_final.request_meta["req-t1"].dump_block_start == 2
+        _simulate_worker_dump_to_shared_store(
+            d_conn.connector, d_meta_final, shared_store, tp_size=2
+        )
+
+        # Turn 2 on Prefill: prompt includes all 12 Turn-1 tokens + 3 new follow-up tokens.
+        # P MUST HIT ALL 3 full blocks (block 0 from P + blocks 1 & 2 from D)!
+        turn2_tokens = [10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 90, 91, 92]
+        p_req2 = SimpleNamespace(
+            request_id="req-t2",
+            status=None,
+            all_token_ids=turn2_tokens,
+            num_tokens=len(turn2_tokens),
+            num_prompt_tokens=len(turn2_tokens),
+            num_computed_tokens=0,
+            num_output_placeholders=0,
+            max_tokens=1,
+        )
+        hit_tokens, load_async = p_conn.get_num_new_matched_tokens(p_req2, 0)
+        assert hit_tokens == 12
+        assert load_async is (not use_layerwise)
+    finally:
+        p_conn.shutdown()
+        d_conn.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("is_mla", "pcp_size", "dcp_size"),
+    [
+        (True, 2, 1),
+        (True, 1, 2),
+        (False, 2, 1),
+    ],
+    ids=["mla-pcp2", "mla-dcp2", "gqa-pcp2"],
+)
+def test_homogeneous_pd_cp_connector_hits_across_p_and_d(
+    monkeypatch, tmp_path, is_mla, pcp_size, dcp_size
+):
+    shared_store = _FakeSharedStore()
+    monkeypatch.setattr(
+        "ucm.integration.vllm.ucm_connector.UcmConnectorFactoryV1.create_connector",
+        lambda name, cfg, mod_path=None: shared_store,
+    )
+    model = "/mnt/model/DeepSeek-V2-Lite" if is_mla else "/mnt/model/Qwen3-8B"
+    p_cfg = _make_vllm_config(
+        model=model,
+        is_mla=is_mla,
+        tp_size=2,
+        pcp_size=pcp_size,
+        dcp_size=dcp_size,
+        block_size=4,
+        kv_role="kv_producer",
+        use_layerwise=True,
+        use_decode_offload=False,
+        storage_backend=str(tmp_path),
+    )
+    d_cfg = _make_vllm_config(
+        model=model,
+        is_mla=is_mla,
+        tp_size=2,
+        pcp_size=pcp_size,
+        dcp_size=dcp_size,
+        block_size=4,
+        kv_role="kv_consumer",
+        use_layerwise=True,
+        use_decode_offload=True,
+        storage_backend=str(tmp_path),
+    )
+    p_conn = UCMConnector(p_cfg, KVConnectorRole.SCHEDULER)
+    d_conn = UCMConnector(d_cfg, KVConnectorRole.SCHEDULER)
+    try:
+        assert isinstance(p_conn.connector, UCMCPConnector)
+        assert isinstance(d_conn.connector, UCMCPConnector)
+        logical_bs = 4 * dcp_size
+
+        # Turn 1 prompt = 1.5 logical blocks
+        prompt = list(range(100, 100 + logical_bs + 2))
+        p_req = SimpleNamespace(
+            request_id="cp-1",
+            status=None,
+            all_token_ids=list(prompt),
+            num_tokens=len(prompt),
+            num_prompt_tokens=len(prompt),
+            num_computed_tokens=0,
+            num_output_placeholders=0,
+            max_tokens=1,
+        )
+        assert p_conn.get_num_new_matched_tokens(p_req, 0) == (0, False)
+        p_meta = p_conn.build_connector_meta(
+            SimpleNamespace(
+                scheduled_new_reqs=[
+                    SimpleNamespace(
+                        req_id="cp-1", block_ids=([10, 11],), num_computed_tokens=0
+                    )
+                ],
+                scheduled_cached_reqs=SimpleNamespace(
+                    req_ids=[],
+                    new_block_ids=[],
+                    resumed_from_preemption=[],
+                    num_computed_tokens=[],
+                ),
+                num_scheduled_tokens={"cp-1": len(prompt)},
+                finished_req_ids=set(),
+                preempted_req_ids=set(),
+            )
+        )
+        _simulate_worker_dump_to_shared_store(
+            p_conn.connector,
+            p_meta,
+            shared_store,
+            tp_size=2,
+            pcp_size=pcp_size,
+            dcp_size=dcp_size,
+        )
+
+        # Decode completes logical block 1 (tokens [logical_bs .. 2*logical_bs))
+        d_req = SimpleNamespace(
+            request_id="cp-1",
+            status=None,
+            all_token_ids=list(prompt),
+            num_tokens=len(prompt),
+            num_prompt_tokens=len(prompt),
+            num_computed_tokens=len(prompt) - 1,
+            num_output_placeholders=0,
+            max_tokens=logical_bs,
+        )
+        assert d_conn.get_num_new_matched_tokens(d_req, 0) == (0, False)
+        d_conn.build_connector_meta(
+            SimpleNamespace(
+                scheduled_new_reqs=[
+                    SimpleNamespace(
+                        req_id="cp-1",
+                        block_ids=([20, 21],),
+                        num_computed_tokens=len(prompt) - 1,
+                    )
+                ],
+                scheduled_cached_reqs=SimpleNamespace(
+                    req_ids=[],
+                    new_block_ids=[],
+                    resumed_from_preemption=[],
+                    num_computed_tokens=[],
+                ),
+                num_scheduled_tokens={"cp-1": 1},
+                finished_req_ids=set(),
+                preempted_req_ids=set(),
+            )
+        )
+        # Fill remaining tokens of logical block 1 + 1 extra token
+        needed = 2 * logical_bs - len(prompt) + 1
+        d_req.all_token_ids.extend(range(200, 200 + needed))
+        d_meta_1 = d_conn.build_connector_meta(
+            SimpleNamespace(
+                scheduled_new_reqs=[],
+                scheduled_cached_reqs=SimpleNamespace(
+                    req_ids=["cp-1"],
+                    new_block_ids=[([22],)],
+                    resumed_from_preemption=[False],
+                    num_computed_tokens=[2 * logical_bs - 1],
+                ),
+                num_scheduled_tokens={"cp-1": 1},
+                finished_req_ids=set(),
+                preempted_req_ids=set(),
+            )
+        )
+        assert d_meta_1.request_meta["cp-1"].dump_block_ids[1] == [21]
+        _simulate_worker_dump_to_shared_store(
+            d_conn.connector,
+            d_meta_1,
+            shared_store,
+            tp_size=2,
+            pcp_size=pcp_size,
+            dcp_size=dcp_size,
+        )
+
+        # Turn 2 on Prefill hits BOTH logical block 0 (P) and logical block 1 (D)!
+        turn2_prompt = list(d_req.all_token_ids[: 2 * logical_bs]) + [301, 302, 303]
+        p_req2 = SimpleNamespace(
+            request_id="cp-2",
+            status=None,
+            all_token_ids=turn2_prompt,
+            num_tokens=len(turn2_prompt),
+            num_prompt_tokens=len(turn2_prompt),
+            num_computed_tokens=0,
+            num_output_placeholders=0,
+            max_tokens=1,
+        )
+        hit_tokens, _ = p_conn.get_num_new_matched_tokens(p_req2, 0)
+        assert hit_tokens == 2 * logical_bs
+    finally:
+        p_conn.shutdown()
+        d_conn.shutdown()
+
+
+def test_decode_consumer_preemption_resets_block_table_and_preserves_next_dump_block(
+    monkeypatch, tmp_path
+):
+    shared_store = _FakeSharedStore()
+    monkeypatch.setattr(
+        "ucm.integration.vllm.ucm_connector.UcmConnectorFactoryV1.create_connector",
+        lambda name, cfg, mod_path=None: shared_store,
+    )
+    d_cfg = _make_vllm_config(
+        is_mla=False,
+        tp_size=1,
+        block_size=4,
+        kv_role="kv_consumer",
+        use_layerwise=True,
+        use_decode_offload=True,
+        storage_backend=str(tmp_path),
+    )
+    d_conn = UCMConnector(d_cfg, KVConnectorRole.SCHEDULER)
+    try:
+        req = SimpleNamespace(
+            request_id="req-preempt",
+            status=None,
+            all_token_ids=[0, 1, 2, 3, 4, 5],
+            num_tokens=6,
+            num_prompt_tokens=6,
+            num_computed_tokens=5,
+            num_output_placeholders=0,
+            max_tokens=12,
+        )
+        assert d_conn.get_num_new_matched_tokens(req, 0) == (0, False)
+        d_conn.build_connector_meta(
+            SimpleNamespace(
+                scheduled_new_reqs=[
+                    SimpleNamespace(
+                        req_id="req-preempt",
+                        block_ids=([10, 11],),
+                        num_computed_tokens=5,
+                    )
+                ],
+                scheduled_cached_reqs=SimpleNamespace(
+                    req_ids=[],
+                    new_block_ids=[],
+                    resumed_from_preemption=[],
+                    num_computed_tokens=[],
+                ),
+                num_scheduled_tokens={"req-preempt": 1},
+                finished_req_ids=set(),
+                preempted_req_ids=set(),
+            )
+        )
+        # Complete block 1 [4..7] -> dumps block 1 (vllm block 11), next_dump_block becomes 2.
+        req.all_token_ids.extend([6, 7, 8])
+        meta1 = d_conn.build_connector_meta(
+            SimpleNamespace(
+                scheduled_new_reqs=[],
+                scheduled_cached_reqs=SimpleNamespace(
+                    req_ids=["req-preempt"],
+                    new_block_ids=[([12],)],
+                    resumed_from_preemption=[False],
+                    num_computed_tokens=[7],
+                ),
+                num_scheduled_tokens={"req-preempt": 1},
+                finished_req_ids=set(),
+                preempted_req_ids=set(),
+            )
+        )
+        assert meta1.request_meta["req-preempt"].dump_block_ids[1] == [11]
+        assert d_conn.connector.requests_meta["req-preempt"].next_dump_block == 2
+
+        # Preempt request and re-admit with fresh physical blocks [30, 31, 32, 33].
+        req.status = RequestStatus.PREEMPTED
+        assert d_conn.get_num_new_matched_tokens(req, 0) == (0, False)
+        assert d_conn.connector.requests_meta["req-preempt"].next_dump_block == 2
+
+        req.all_token_ids.extend([9, 10, 11])  # 12 tokens -> block 2 ready
+        meta_resumed = d_conn.build_connector_meta(
+            SimpleNamespace(
+                scheduled_new_reqs=[
+                    SimpleNamespace(
+                        req_id="req-preempt",
+                        block_ids=([30, 31, 32],),
+                        num_computed_tokens=0,
+                    )
+                ],
+                scheduled_cached_reqs=SimpleNamespace(
+                    req_ids=[],
+                    new_block_ids=[],
+                    resumed_from_preemption=[],
+                    num_computed_tokens=[],
+                ),
+                num_scheduled_tokens={"req-preempt": 12},
+                finished_req_ids=set(),
+                preempted_req_ids=set(),
+            )
+        )
+        # Block table MUST NOT contain stale [10, 11, 12]; block 2 must map to new block 32!
+        assert d_conn.connector.requests_meta["req-preempt"].vllm_block_ids == [
+            30,
+            31,
+            32,
+        ]
+        assert meta_resumed.request_meta["req-preempt"].load_block_ids == ([], [])
+        assert meta_resumed.request_meta["req-preempt"].dump_block_ids[1] == [32]
+    finally:
+        d_conn.shutdown()
+
+
+def test_multi_connector_patch_propagates_outer_role_and_rejects_heterogeneous_peer():
+    class _FakeMultiConnector:
+        @classmethod
+        def _get_connector_classes_and_configs(cls, vllm_config):
+            out = []
+            for ktc in vllm_config.kv_transfer_config.kv_connector_extra_config[
+                "connectors"
+            ]:
+                child = copy.copy(vllm_config)
+                child.kv_transfer_config = SimpleNamespace(
+                    kv_role=ktc["kv_role"],
+                    kv_connector_extra_config=ktc["kv_connector_extra_config"],
+                )
+                out.append((object, child))
+            return out
+
+    _patch_multi_connector_pd_context(_FakeMultiConnector)
+
+    # Outer MultiConnector is kv_consumer while inner UCMConnector says kv_both.
+    outer_cfg = SimpleNamespace(
+        kv_transfer_config=SimpleNamespace(
+            kv_role="kv_consumer",
+            kv_connector_extra_config={
+                "connectors": [
+                    {
+                        "kv_connector": "MooncakeConnectorV1",
+                        "kv_role": "kv_consumer",
+                        "kv_connector_extra_config": {
+                            "prefill": {"dp_size": 1, "tp_size": 2},
+                            "decode": {"dp_size": 2, "tp_size": 2},
+                        },
+                    },
+                    {
+                        "kv_connector": "UCMConnector",
+                        "kv_role": "kv_both",
+                        "kv_connector_extra_config": {},
+                    },
+                ]
+            },
+        ),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=2,
+            pipeline_parallel_size=1,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+        ),
+    )
+    entries = _FakeMultiConnector._get_connector_classes_and_configs(outer_cfg)
+    ucm_child_cfg = entries[1][1]
+    assert resolve_pd_role(ucm_child_cfg) == "kv_consumer"
+    # Same TP=2 with different DP (1 vs 2) passes cleanly!
+    validate_pd_peer_topology(ucm_child_cfg, {}, "kv_consumer")
+
+    # Now mismatch prefill tp_size=4 vs decode tp_size=2 -> MUST raise ValueError!
+    outer_cfg.kv_transfer_config.kv_connector_extra_config["connectors"][0][
+        "kv_connector_extra_config"
+    ]["prefill"]["tp_size"] = 4
+    entries_bad = _FakeMultiConnector._get_connector_classes_and_configs(outer_cfg)
+    with pytest.raises(ValueError, match="tp_size\\(prefill=4, decode=2\\)"):
+        validate_pd_peer_topology(entries_bad[1][1], {}, "kv_consumer")
+
+
+@pytest.mark.parametrize(
+    ("base_kwargs", "mismatch_kwargs", "expected_field"),
+    [
+        ({}, {"tp_size": 4}, "tp_size"),
+        ({"is_mla": True}, {"pp_size": 2}, "pp_size"),
+        ({}, {"pp_size": 2}, "pp_size"),
+        ({}, {"block_size": 8}, "block_size"),
+        ({}, {"spec_method": "mtp", "spec_tokens": 1}, "spec_tokens"),
+        ({}, {"use_layerwise": False}, "use_layerwise"),
+        ({}, {"cache_dtype": "int8"}, "sfa_c8"),
+        ({}, {"dtype": "torch.float16"}, "dtype"),
+        ({}, {"pcp_size": 2}, "pcp_size"),
+        ({"is_mla": True}, {"dcp_size": 2}, "dcp_size"),
+        (
+            {"is_mla": True, "dcp_size": 2, "pcp_size": 2, "interleave": 4},
+            {"pcp_size": 1, "interleave": 4},
+            "pcp_size",
+        ),
+        ({}, {"dcp_size": 2}, "dcp_size"),
+        ({}, {"model": "/mnt/model/OtherModel"}, "model_name"),
+    ],
+    ids=[
+        "gqa-tp-mismatch",
+        "mla-pp-mismatch",
+        "gqa-pp-mismatch",
+        "block-size-mismatch",
+        "mtp-mismatch",
+        "layerwise-mismatch",
+        "cache-dtype-mismatch",
+        "dtype-mismatch",
+        "gqa-pcp-mismatch",
+        "mla-dcp-mismatch",
+        "mla-pcp-with-dcp-mismatch",
+        "gqa-dcp-mismatch",
+        "model-mismatch",
+    ],
+)
+def test_pd_compat_guard_raises_on_incompatible_p_and_d_launch_configs(
+    monkeypatch, tmp_path, base_kwargs, mismatch_kwargs, expected_field
+):
+    shared_store = _FakeSharedStore()
+    monkeypatch.setattr(
+        "ucm.integration.vllm.ucm_connector.UcmConnectorFactoryV1.create_connector",
+        lambda name, cfg, mod_path=None: shared_store,
+    )
+    is_mla = base_kwargs.get("is_mla", mismatch_kwargs.get("is_mla", False))
+    base_model = "/mnt/model/DeepSeek-V2-Lite" if is_mla else "/mnt/model/Qwen3-8B"
+    p_kwargs = dict(
+        model=base_model,
+        is_mla=is_mla,
+        tp_size=2,
+        pp_size=1,
+        block_size=4,
+        kv_role="kv_producer",
+        use_layerwise=True,
+        storage_backend=str(tmp_path),
+    )
+    p_kwargs.update(base_kwargs)
+    d_kwargs = dict(p_kwargs)
+    d_kwargs["kv_role"] = "kv_consumer"
+    d_kwargs.update(mismatch_kwargs)
+
+    p_conn = UCMConnector(_make_vllm_config(**p_kwargs), KVConnectorRole.SCHEDULER)
+    try:
+        with pytest.raises(ValueError, match=expected_field):
+            UCMConnector(_make_vllm_config(**d_kwargs), KVConnectorRole.SCHEDULER)
+    finally:
+        p_conn.shutdown()
+
+
+def test_pd_compat_guard_cleans_stale_dead_member_and_catches_race(tmp_path):
+    compat_dir = tmp_path / ".ucm_pd_compat"
+    compat_dir.mkdir()
+    # Stale expired peer file from a dead/old run MUST NOT block fresh startup.
+    stale_file = compat_dir / "member.remote-host.99999.deadbeef.json"
+    stale_file.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "kv_role": "kv_producer",
+                "hostname": "remote-host",
+                "pid": 99999,
+                "updated_at": time.time() - 3600,
+                "signature": {"tp_size": 8},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    guard_p = PDCompatGuard(
+        [str(tmp_path)],
+        "kv_producer",
+        {"tp_size": 2, "block_size": 128},
+        heartbeat_interval_sec=0,
+        recheck_interval_sec=0,
+    )
+    guard_p.start()
+    try:
+        assert not stale_file.exists()
+
+        # Simulate a simultaneous-start mismatched peer appearing after P started.
+        race_peer = compat_dir / "member.remote-host.12345.cafebabe.json"
+        race_peer.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "kv_role": "kv_consumer",
+                    "hostname": "remote-host",
+                    "pid": 12345,
+                    "updated_at": time.time(),
+                    "signature": {"tp_size": 4, "block_size": 128},
+                }
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="tp_size"):
+            guard_p.maybe_verify_peers()
+    finally:
+        guard_p.stop()
+
+
+def test_decode_consumer_noop_when_decode_offload_disabled_and_skips_prefix_metrics(
+    monkeypatch, tmp_path
+):
+    shared_store = _FakeSharedStore()
+    monkeypatch.setattr(
+        "ucm.integration.vllm.ucm_connector.UcmConnectorFactoryV1.create_connector",
+        lambda name, cfg, mod_path=None: shared_store,
+    )
+    d_cfg = _make_vllm_config(
+        model="/mnt/model/Qwen3-8B",
+        is_mla=False,
+        tp_size=2,
+        block_size=4,
+        kv_role="kv_consumer",
+        use_layerwise=True,
+        use_decode_offload=False,
+        storage_backend=str(tmp_path),
+    )
+    d_conn = UCMConnector(d_cfg, KVConnectorRole.SCHEDULER)
+    metrics_mock = MagicMock()
+    monkeypatch.setattr(d_conn, "_record_prefix_cache_token_metrics", metrics_mock)
+    try:
+        req = SimpleNamespace(
+            request_id="req-noop",
+            status=None,
+            all_token_ids=list(range(100, 112)),
+            num_tokens=12,
+            num_prompt_tokens=12,
+            num_computed_tokens=0,
+            num_output_placeholders=0,
+            max_tokens=16,
+        )
+        assert d_conn.get_num_new_matched_tokens(req, 0) == (0, False)
+        assert shared_store.lookup_calls == 0
+        assert "req-noop" not in d_conn.connector.requests_meta
+        metrics_mock.assert_not_called()
+    finally:
+        d_conn.shutdown()
+
+
+def test_worker_role_validates_peer_topology_without_starting_compat_guard(
+    monkeypatch, tmp_path
+):
+    shared_store = _FakeSharedStore()
+    monkeypatch.setattr(
+        "ucm.integration.vllm.ucm_connector.UcmConnectorFactoryV1.create_connector",
+        lambda name, cfg, mod_path=None: shared_store,
+    )
+    ok_cfg = _make_vllm_config(
+        model="/mnt/model/Qwen3-8B",
+        is_mla=False,
+        tp_size=2,
+        block_size=4,
+        kv_role="kv_consumer",
+        use_layerwise=True,
+        storage_backend=str(tmp_path),
+    )
+    worker_conn = UCMConnector(ok_cfg, KVConnectorRole.WORKER)
+    try:
+        assert worker_conn._pd_compat_guard is None
+    finally:
+        worker_conn.shutdown()
+
+    bad_cfg = _make_vllm_config(
+        model="/mnt/model/Qwen3-8B",
+        is_mla=False,
+        tp_size=2,
+        block_size=4,
+        kv_role="kv_consumer",
+        use_layerwise=True,
+        storage_backend=str(tmp_path),
+        extra_config={"prefill": {"tp_size": 4}, "decode": {"tp_size": 2}},
+    )
+    with pytest.raises(ValueError, match="tp_size"):
+        UCMConnector(bad_cfg, KVConnectorRole.WORKER)
+
+
+def test_pd_compat_guard_ignores_standalone_kv_both_pairs_but_checks_mixed_pd(
+    tmp_path,
+):
+    guard_a = PDCompatGuard(
+        [str(tmp_path)],
+        "kv_both",
+        {"tp_size": 2, "block_size": 128},
+        heartbeat_interval_sec=0,
+    )
+    guard_b = PDCompatGuard(
+        [str(tmp_path)],
+        "kv_both",
+        {"tp_size": 4, "block_size": 128},
+        heartbeat_interval_sec=0,
+    )
+    guard_d = PDCompatGuard(
+        [str(tmp_path)],
+        "kv_consumer",
+        {"tp_size": 4, "block_size": 128},
+        heartbeat_interval_sec=0,
+    )
+    guard_a.start()
+    try:
+        # Two standalone kv_both instances are not a P/D pair.
+        guard_b.start()
+        guard_b.stop()
+
+        # A kv_consumer sharing a backend with a mismatched kv_both peer MUST fail.
+        with pytest.raises(ValueError, match="tp_size"):
+            guard_d.start()
+    finally:
+        guard_a.stop()
+
+
+@pytest.mark.parametrize(
+    (
+        "p_tp",
+        "p_dp",
+        "p_pcp",
+        "p_dcp",
+        "d_tp",
+        "d_dp",
+        "d_pcp",
+        "d_dcp",
+        "use_layerwise",
+    ),
+    [
+        (4, 1, 1, 1, 1, 4, 1, 1, True),
+        (4, 1, 1, 1, 2, 2, 1, 1, False),
+        (2, 1, 2, 1, 1, 4, 1, 1, True),
+        (2, 1, 2, 1, 4, 1, 1, 1, False),
+        (4, 1, 1, 2, 2, 2, 1, 2, True),
+    ],
+    ids=[
+        "mla-tp4-to-tp1-layerwise",
+        "mla-tp4-to-tp2-direct",
+        "mla-pcp2-tp2-to-pcp1-tp1-layerwise",
+        "mla-pcp2-tp2-to-pcp1-tp4-direct",
+        "mla-tp4-dcp2-to-tp2-dcp2",
+    ],
+)
+def test_mla_heterogeneous_tp_dp_ep_and_pure_pcp_hits_across_p_and_d(
+    monkeypatch,
+    tmp_path,
+    p_tp,
+    p_dp,
+    p_pcp,
+    p_dcp,
+    d_tp,
+    d_dp,
+    d_pcp,
+    d_dcp,
+    use_layerwise,
+):
+    shared_store = _FakeSharedStore()
+    monkeypatch.setattr(
+        "ucm.integration.vllm.ucm_connector.UcmConnectorFactoryV1.create_connector",
+        lambda name, cfg, mod_path=None: shared_store,
+    )
+    peer_extra = {
+        "prefill": {
+            "tp_size": p_tp,
+            "dp_size": p_dp,
+            "pcp_size": p_pcp,
+            "dcp_size": p_dcp,
+        },
+        "decode": {
+            "tp_size": d_tp,
+            "dp_size": d_dp,
+            "pcp_size": d_pcp,
+            "dcp_size": d_dcp,
+        },
+    }
+    p_cfg = _make_vllm_config(
+        model="/mnt/model/DeepSeek-V2-Lite",
+        is_mla=True,
+        tp_size=p_tp,
+        dp_size=p_dp,
+        pcp_size=p_pcp,
+        dcp_size=p_dcp,
+        block_size=4,
+        kv_role="kv_producer",
+        use_layerwise=use_layerwise,
+        use_decode_offload=False,
+        storage_backend=str(tmp_path),
+        extra_config=peer_extra,
+    )
+    p_cfg.parallel_config.enable_expert_parallel = True
+    d_cfg = _make_vllm_config(
+        model="/mnt/model/DeepSeek-V2-Lite",
+        is_mla=True,
+        tp_size=d_tp,
+        dp_size=d_dp,
+        pcp_size=d_pcp,
+        dcp_size=d_dcp,
+        block_size=4,
+        kv_role="kv_consumer",
+        use_layerwise=use_layerwise,
+        use_decode_offload=True,
+        storage_backend=str(tmp_path),
+        extra_config=peer_extra,
+    )
+    d_cfg.parallel_config.enable_expert_parallel = False
+
+    p_conn = UCMConnector(p_cfg, KVConnectorRole.SCHEDULER)
+    d_conn = UCMConnector(d_cfg, KVConnectorRole.SCHEDULER)
+    try:
+        assert p_conn.connector.request_hasher.meta_bytes == (
+            d_conn.connector.request_hasher.meta_bytes
+        )
+        assert d_conn.connector._is_kv_consumer is True
+
+        logical_bs = 4 * p_dcp
+        prompt_tokens = list(range(10, 10 + logical_bs + 2))
+        p_req = SimpleNamespace(
+            request_id="req-mla-het-t1",
+            status=None,
+            all_token_ids=list(prompt_tokens),
+            num_tokens=len(prompt_tokens),
+            num_prompt_tokens=len(prompt_tokens),
+            num_computed_tokens=0,
+            num_output_placeholders=0,
+            max_tokens=1,
+        )
+        assert p_conn.get_num_new_matched_tokens(p_req, 0) == (0, False)
+        p_meta = p_conn.build_connector_meta(
+            SimpleNamespace(
+                scheduled_new_reqs=[
+                    SimpleNamespace(
+                        req_id="req-mla-het-t1",
+                        block_ids=([100, 101],),
+                        num_computed_tokens=0,
+                    )
+                ],
+                scheduled_cached_reqs=[],
+                num_scheduled_tokens={"req-mla-het-t1": len(prompt_tokens)},
+                finished_req_ids=set(),
+                preempted_req_ids=set(),
+            )
+        )
+        p_dumped = _simulate_worker_dump_to_shared_store(
+            p_conn.connector, p_meta, shared_store, p_tp, pcp_size=p_pcp, dcp_size=p_dcp
+        )
+        assert len(p_dumped) == p_dcp
+
+        # Decode node receives prompt via P2P (0 UCM lookup) and generates enough
+        # tokens to complete 2 additional logical blocks.
+        d_req = SimpleNamespace(
+            request_id="req-mla-het-t1",
+            status=None,
+            all_token_ids=list(prompt_tokens),
+            num_tokens=len(prompt_tokens),
+            num_prompt_tokens=len(prompt_tokens),
+            num_computed_tokens=len(prompt_tokens),
+            num_output_placeholders=0,
+            max_tokens=32,
+        )
+        lookups_before = shared_store.lookup_calls
+        assert d_conn.get_num_new_matched_tokens(d_req, 0) == (0, False)
+        assert shared_store.lookup_calls == lookups_before
+
+        # First decode step enters scheduled_new_reqs with prompt blocks.
+        d_conn.build_connector_meta(
+            SimpleNamespace(
+                scheduled_new_reqs=[
+                    SimpleNamespace(
+                        req_id="req-mla-het-t1",
+                        block_ids=([200, 201],),
+                        num_computed_tokens=len(prompt_tokens),
+                    )
+                ],
+                scheduled_cached_reqs=[],
+                num_scheduled_tokens={"req-mla-het-t1": 1},
+                finished_req_ids=set(),
+                preempted_req_ids=set(),
+            )
+        )
+        # Generate tokens to fill logical blocks 1 and 2 (total 3 * logical_bs tokens).
+        extra_tokens = list(range(500, 500 + 2 * logical_bs - 2))
+        d_req.all_token_ids.extend(extra_tokens)
+        d_req.num_tokens = len(d_req.all_token_ids)
+        d_meta = d_conn.build_connector_meta(
+            SimpleNamespace(
+                scheduled_new_reqs=[],
+                scheduled_cached_reqs=[
+                    SimpleNamespace(
+                        req_id="req-mla-het-t1",
+                        new_block_ids=([202, 203],),
+                        resumed_from_preemption=False,
+                        num_computed_tokens=len(d_req.all_token_ids) - 1,
+                    )
+                ],
+                num_scheduled_tokens={"req-mla-het-t1": 1},
+                finished_req_ids=set(),
+                preempted_req_ids=set(),
+            )
+        )
+        d_dumped = _simulate_worker_dump_to_shared_store(
+            d_conn.connector, d_meta, shared_store, d_tp, pcp_size=d_pcp, dcp_size=d_dcp
+        )
+        assert len(d_dumped) == 2 * d_dcp
+
+        # Turn 2 on Prefill: full prompt + decode completion + new follow-up tokens
+        # MUST hit ALL 3 logical blocks (1 from P + 2 from D) with heterogeneous TP/PCP!
+        turn2_tokens = list(d_req.all_token_ids) + [901, 902, 903]
+        p_req2 = SimpleNamespace(
+            request_id="req-mla-het-t2",
+            status=None,
+            all_token_ids=turn2_tokens,
+            num_tokens=len(turn2_tokens),
+            num_prompt_tokens=len(turn2_tokens),
+            num_computed_tokens=0,
+            num_output_placeholders=0,
+            max_tokens=1,
+        )
+        matched_tokens, _ = p_conn.get_num_new_matched_tokens(p_req2, 0)
+        assert matched_tokens == 3 * logical_bs
+    finally:
+        d_conn.shutdown()
+        p_conn.shutdown()
+
+
+def test_mla_static_peer_topology_allows_tp_dp_pure_pcp_and_rejects_pp_dcp():
+    ok_cfg = _make_vllm_config(
+        model="/mnt/model/DeepSeek-V2-Lite",
+        is_mla=True,
+        tp_size=1,
+        dp_size=8,
+        pcp_size=1,
+        dcp_size=1,
+        kv_role="kv_consumer",
+        extra_config={
+            "prefill": {"tp_size": 4, "dp_size": 1, "pcp_size": 2, "dcp_size": 1},
+            "decode": {"tp_size": 1, "dp_size": 8, "pcp_size": 1, "dcp_size": 1},
+        },
+    )
+    validate_pd_peer_topology(
+        ok_cfg, ok_cfg.kv_transfer_config.kv_connector_extra_config, "kv_consumer"
+    )
+
+    bad_pp = _make_vllm_config(
+        model="/mnt/model/DeepSeek-V2-Lite",
+        is_mla=True,
+        tp_size=1,
+        pp_size=1,
+        kv_role="kv_consumer",
+        extra_config={"prefill": {"pp_size": 2}, "decode": {"pp_size": 1}},
+    )
+    with pytest.raises(ValueError, match="pp_size"):
+        validate_pd_peer_topology(
+            bad_pp, bad_pp.kv_transfer_config.kv_connector_extra_config, "kv_consumer"
+        )
+
+    bad_dcp = _make_vllm_config(
+        model="/mnt/model/DeepSeek-V2-Lite",
+        is_mla=True,
+        tp_size=2,
+        dcp_size=1,
+        kv_role="kv_consumer",
+        extra_config={"prefill": {"dcp_size": 2}, "decode": {"dcp_size": 1}},
+    )
+    with pytest.raises(ValueError, match="dcp_size"):
+        validate_pd_peer_topology(
+            bad_dcp, bad_dcp.kv_transfer_config.kv_connector_extra_config, "kv_consumer"
+        )
+
+    bad_pcp_with_dcp = _make_vllm_config(
+        model="/mnt/model/DeepSeek-V2-Lite",
+        is_mla=True,
+        tp_size=2,
+        pcp_size=1,
+        dcp_size=2,
+        kv_role="kv_consumer",
+        extra_config={
+            "prefill": {"pcp_size": 2, "dcp_size": 2},
+            "decode": {"pcp_size": 1, "dcp_size": 2},
+        },
+    )
+    with pytest.raises(ValueError, match="pcp_size"):
+        validate_pd_peer_topology(
+            bad_pcp_with_dcp,
+            bad_pcp_with_dcp.kv_transfer_config.kv_connector_extra_config,
+            "kv_consumer",
+        )
