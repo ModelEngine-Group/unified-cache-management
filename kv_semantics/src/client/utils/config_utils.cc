@@ -201,6 +201,8 @@ Status KvClientConfig::LoadFromFile(const std::string& configPath, KvClientConfi
                         value);
                 }
             }
+        } else if (key.rfind("model.", 0) == 0) {
+            config.attrs[key] = value;
         } else if (key == "client.useBatchIoForSingleKey" ||
                    key == "client.use_batch_io_for_single_key") {
             config.useBatchIoForSingleKey = ParseClientBool(value);
