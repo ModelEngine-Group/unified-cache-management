@@ -30,7 +30,7 @@ _GIB = 1 << 30
 _DEFAULT_CACHE_CAPACITY_GIB_PER_RANK = {
     "A2": 20,
     "A3": 10,
-    "A5": 50,
+    "A5": 40,
     "CUDA": 20,
 }
 _DEFAULT_CACHE_FALLBACK_GIB_PER_RANK = 20

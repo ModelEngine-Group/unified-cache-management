@@ -1271,7 +1271,7 @@ class DirectCacheCapacityTest(unittest.TestCase):
         for family, expected_per_rank in (
             ("A2", 20),
             ("A3", 10),
-            ("A5", 50),
+            ("A5", 40),
             ("CUDA", 20),
             ("unknown", 20),
         ):

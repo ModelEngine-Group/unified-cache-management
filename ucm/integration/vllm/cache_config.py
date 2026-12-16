@@ -10,7 +10,7 @@ from ucm.logger import init_logger
 logger = init_logger(__name__)
 
 _EC_DEFAULT_GIB_PER_RANK = 3
-_DEFAULT_CAPACITY_GIB_PER_RANK = {"A2": 20, "A3": 10, "A5": 50, "CUDA": 20}
+_DEFAULT_CAPACITY_GIB_PER_RANK = {"A2": 20, "A3": 10, "A5": 40, "CUDA": 20}
 
 
 def configure_cache_capacity(
