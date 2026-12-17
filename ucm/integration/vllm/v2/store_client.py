@@ -61,7 +61,7 @@ def _pack_keys(ucm_keys: tuple[bytes, ...]) -> bytes:
     return b"".join(ucm_keys)
 
 
-def _unpack_keys(blob: bytes | bytearray) -> tuple[bytes, ...]:
+def _unpack_keys(blob: bytes) -> tuple[bytes, ...]:
     return tuple(
         bytes(blob[offset : offset + BLOCK_ID_SIZE])
         for offset in range(0, len(blob), BLOCK_ID_SIZE)
@@ -79,8 +79,8 @@ def _store_config(launch_config: dict[str, Any]) -> dict[str, Any]:
 
 def _pack_transfer_batches(
     transfer_batches: tuple[TransferBatch, ...],
-) -> tuple[bytes, bytes, bytes, bytes]:
-    """Merge per-group transfer matrices along segments and pack to raw bytes."""
+) -> tuple[bytes, np.ndarray, np.ndarray, np.ndarray]:
+    """Merge per-group transfer matrices along segments."""
     ucm_keys = transfer_batches[0].ucm_keys
     if len(transfer_batches) == 1:
         batch = transfer_batches[0]
@@ -99,9 +99,9 @@ def _pack_transfer_batches(
         )
     return (
         _pack_keys(ucm_keys),
-        device_ptrs.tobytes(),
-        byte_sizes.tobytes(),
-        store_offsets.tobytes(),
+        np.ascontiguousarray(device_ptrs, dtype=np.uint64),
+        np.ascontiguousarray(byte_sizes, dtype=np.uint64),
+        np.ascontiguousarray(store_offsets, dtype=np.uint64),
     )
 
 

@@ -460,6 +460,57 @@ def test_store_client_packs_prefetch_and_offload_blobs():
     native_scheduler.finish_offload.assert_called_once_with(b"".join(keys), True)
 
 
+def test_pack_transfer_batches_passes_contiguous_matrices_zero_copy():
+    import numpy as np
+
+    from ucm.integration.vllm.v2.store_client import (
+        TransferBatch,
+        _pack_transfer_batches,
+    )
+
+    device_ptrs = np.asarray([[10, 20], [30, 40]], dtype=np.uint64)
+    byte_sizes = np.broadcast_to(np.asarray([[64, 64]], dtype=np.uint64), (2, 2))
+    store_offsets = np.broadcast_to(np.asarray([[0, 64]], dtype=np.uint64), (2, 2))
+    batch = TransferBatch(
+        ucm_keys=(b"a" * 16, b"b" * 16),
+        device_ptrs=device_ptrs,
+        byte_sizes=byte_sizes,
+        store_offsets=store_offsets,
+    )
+
+    block_ids, pointers, sizes, offsets = _pack_transfer_batches((batch,))
+
+    assert block_ids == b"a" * 16 + b"b" * 16
+    assert pointers is device_ptrs
+    for matrix, source in ((sizes, byte_sizes), (offsets, store_offsets)):
+        np.testing.assert_array_equal(matrix, source)
+        assert matrix.dtype == np.dtype(np.uint64)
+        assert matrix.flags["C_CONTIGUOUS"]
+
+
+def test_pack_transfer_batches_normalizes_foreign_dtypes():
+    import numpy as np
+
+    from ucm.integration.vllm.v2.store_client import (
+        TransferBatch,
+        _pack_transfer_batches,
+    )
+
+    batch = TransferBatch(
+        ucm_keys=(b"a" * 16,),
+        device_ptrs=np.asarray([[7]], dtype=np.int64),
+        byte_sizes=np.asarray([[8]], dtype=np.int64),
+        store_offsets=np.asarray([[9]], dtype=np.int64),
+    )
+
+    _, pointers, sizes, offsets = _pack_transfer_batches((batch,))
+    for matrix in (pointers, sizes, offsets):
+        assert matrix.dtype == np.dtype(np.uint64)
+    np.testing.assert_array_equal(pointers, [[7]])
+    np.testing.assert_array_equal(sizes, [[8]])
+    np.testing.assert_array_equal(offsets, [[9]])
+
+
 def test_prefetch_rejection_and_empty_accept_keep_hit_and_failed_prefetch_falls_back():
     from ucm.integration.vllm.v2.connector_scheduler import (
         JobOperation,
@@ -982,8 +1033,6 @@ def test_offload_runs_without_a_live_request_and_releases_its_pin(success):
 
 
 def test_store_worker_client_packs_batches_and_polls_tuple_completions():
-    import struct
-
     import numpy as np
 
     from ucm.integration.vllm.v2.store_client import (
@@ -1025,9 +1074,9 @@ def test_store_worker_client_packs_batches_and_polls_tuple_completions():
     args, kwargs = client._worker.load.call_args
     assert args[0] == 2
     assert args[1] == b"".join(keys)
-    assert args[2] == struct.pack("<6Q", 10, 20, 100, 30, 40, 500)
-    assert args[3] == struct.pack("<6Q", 64, 64, 32, 64, 64, 32)
-    assert args[4] == struct.pack("<6Q", 0, 64, 128, 0, 64, 128)
+    np.testing.assert_array_equal(args[2], [[10, 20, 100], [30, 40, 500]])
+    np.testing.assert_array_equal(args[3], [[64, 64, 32], [64, 64, 32]])
+    np.testing.assert_array_equal(args[4], [[0, 64, 128], [0, 64, 128]])
     assert kwargs == {"prerequisite_handle": 7}
 
     # Replicated dump shards can submit a strict subset of PreparedJob.ucm_keys.
@@ -1042,9 +1091,9 @@ def test_store_worker_client_packs_batches_and_polls_tuple_completions():
     d_args, d_kwargs = client._worker.dump.call_args
     assert d_args[0] == 1
     assert d_args[1] == keys[1]
-    assert d_args[2] == struct.pack("<2Q", 30, 40)
-    assert d_args[3] == struct.pack("<2Q", 64, 64)
-    assert d_args[4] == struct.pack("<2Q", 0, 64)
+    np.testing.assert_array_equal(d_args[2], [[30, 40]])
+    np.testing.assert_array_equal(d_args[3], [[64, 64]])
+    np.testing.assert_array_equal(d_args[4], [[0, 64]])
     assert d_kwargs == {"prerequisite_handle": 0}
 
     client._worker.get_finished.return_value = [(2, True), (1, True)]
