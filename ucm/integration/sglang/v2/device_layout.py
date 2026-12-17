@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+from array import array
 from dataclasses import dataclass
+from functools import cached_property
 
 import numpy as np
 import torch.distributed as dist
@@ -35,6 +37,10 @@ class LayerLayout:
     pools: tuple
     sizes: tuple[int, ...]
     offsets: tuple[int, ...]
+
+    @cached_property
+    def packed_geometry(self):
+        return array("Q", self.sizes).tobytes(), array("Q", self.offsets).tobytes()
 
 
 class DeviceLayout:
@@ -308,29 +314,46 @@ class PreparedPages:
     # Retain source tensors until the job ends, including a sliced index view.
     transfers: tuple
 
-    def payload_arrays(self, layer=None):
-        """Build addresses and shared geometry without per-page Python objects."""
-        layouts = self.layout.layers if layer is None else (self.layout.layers[layer],)
-        matrices, sizes, offsets = [], [], []
+    @classmethod
+    def merge(cls, pages):
+        first = pages[0]
+        return cls(
+            first.layout,
+            tuple(key for page in pages for key in page.keys),
+            {
+                name: np.concatenate([page.locations[name] for page in pages])
+                for name in first.locations
+            },
+            tuple(transfer for page in pages for transfer in page.transfers),
+        )
+
+    def payload_arrays(self, layer):
+        layout = self.layout.layers[layer]
+        pointers = self._pointers((layout,))
+        if pointers is None:
+            return None
+        return pointers, *layout.packed_geometry
+
+    def _pointers(self, layouts):
+        matrices = []
         for layout in layouts:
             for entry, items in layout.pools:
                 rows = self.locations[entry.name]
                 matrices.append(rows[:, None] * items[None, :, 1] + items[None, :, 0])
-            sizes.extend(layout.sizes)
-            offsets.extend(layout.offsets)
         if not matrices:
             return None
         pointers = (
             matrices[0] if len(matrices) == 1 else np.concatenate(matrices, axis=1)
         )
         pointers = np.ascontiguousarray(pointers, dtype=np.uint64)
-        return pointers, sizes, offsets
+        return pointers
 
     def payloads(self, layer=None):
-        """Build per-page fragments for dump jobs."""
-        arrays = self.payload_arrays(layer)
-        if arrays is None:
+        layouts = self.layout.layers if layer is None else (self.layout.layers[layer],)
+        pointers = self._pointers(layouts)
+        if pointers is None:
             return []
-        pointers, sizes, offsets = arrays
+        sizes = [size for layout in layouts for size in layout.sizes]
+        offsets = [offset for layout in layouts for offset in layout.offsets]
         pointer_rows = pointers.tolist()
         return [BlockPayload(row, sizes, offsets) for row in pointer_rows]

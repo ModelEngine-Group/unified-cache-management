@@ -380,11 +380,7 @@ class UcmDirectLinker(UnifiedCacheLinker):
                             )
                 indices_ready, *forward_events = events
                 indices_ready.synchronize()
-                prepared = [
-                    (section.prepare(transfers), keys)
-                    for sections in pending.values()
-                    for section, transfers, keys in sections
-                ]
+                prepared = self._prepare_load_batch(pending)
                 prerequisite_handle = self._resolve_prerequisite_handle(forward_events)
                 self._load_layers(index, prepared, prerequisite_handle)
                 success = True
@@ -393,6 +389,39 @@ class UcmDirectLinker(UnifiedCacheLinker):
             self.layer_done_counter.fail(index, error)
             return False
         return True
+
+    @staticmethod
+    def _prepare_load_batch(pending):
+        # A Worker job can contain each block only once. Keep conflicting
+        # requests separate so every private destination receives its copy.
+        by_section = {}
+        for sections in pending.values():
+            for section, transfers, keys in sections:
+                pages = section.prepare(transfers)
+                by_section.setdefault(section, []).append((pages, keys))
+
+        prepared = []
+        for requests in by_section.values():
+            if len(requests) == 1:
+                prepared.extend(requests)
+                continue
+            groups = []
+            for pages, keys in requests:
+                blocks = {keys[i : i + 16] for i in range(0, len(keys), 16)}
+                for seen, members in groups:
+                    if seen.isdisjoint(blocks):
+                        seen.update(blocks)
+                        members.append((pages, keys))
+                        break
+                else:
+                    groups.append((blocks, [(pages, keys)]))
+            for _, members in groups:
+                if len(members) == 1:
+                    prepared.extend(members)
+                    continue
+                pages, keys = zip(*members)
+                prepared.append((PreparedPages.merge(pages), b"".join(keys)))
+        return prepared
 
     def _resolve_prerequisite_handle(self, forward_events):
         if not forward_events:

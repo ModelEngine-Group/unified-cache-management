@@ -194,7 +194,7 @@ class StoreTest(unittest.TestCase):
         pointers.__len__ = Mock(return_value=2)
         pointers.tobytes.return_value = blob(11, 12, 21, 22)
         self.assertEqual(
-            store_api.pack_load_arrays((pointers, [4, 8], [0, 4])),
+            store_api.pack_load_arrays((pointers, blob(4, 8), blob(0, 4))),
             (blob(11, 12, 21, 22), blob(4, 8, 4, 8), blob(0, 4, 0, 4)),
         )
         payloads = [

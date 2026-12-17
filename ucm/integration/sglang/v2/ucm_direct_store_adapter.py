@@ -108,8 +108,8 @@ def pack_load_arrays(arrays):
     rows = len(pointers)
     return (
         pointers.tobytes(),
-        (array("Q", sizes) * rows).tobytes(),
-        (array("Q", offsets) * rows).tobytes(),
+        sizes * rows,
+        offsets * rows,
     )
 
 
