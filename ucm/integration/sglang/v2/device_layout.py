@@ -40,7 +40,7 @@ class LayerLayout:
 
     @cached_property
     def packed_geometry(self):
-        return array("Q", self.sizes).tobytes(), array("Q", self.offsets).tobytes()
+        return array("Q", self.sizes), array("Q", self.offsets)
 
 
 class DeviceLayout:
