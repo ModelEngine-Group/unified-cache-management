@@ -120,9 +120,11 @@ void TransManager::TryNextBackend(const std::shared_ptr<Request>& request, Shard
         return;
     }
     // Dump only uses the primary backend, so all writers of a block go through the same path.
+    // Load prefers healthy backends and falls back once to the primary backend if none is healthy.
     auto attempt = request->task.type == TransTask::Type::DUMP
                        ? backendMgr_->PrimaryBackend(shardTask.shard.owner)
-                       : backendMgr_->SelectNextBackend(shardTask.shard.owner, shardTask.attempted);
+                       : backendMgr_->SelectNextBackend(shardTask.shard.owner, shardTask.attempted,
+                                                        /*fallbackToPrimary=*/true);
     if (attempt) {
         shardTask.attempt = attempt.Value();
     } else {

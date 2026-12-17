@@ -233,3 +233,16 @@ class UcmKVStoreBaseV1(ABC):
             ``True`` if the task has finished, ``False`` if still in-flight.
         """
         pass
+
+    def get_unhealthy_layers(self) -> List[str]:
+        """Return identifiers of pipeline layers that are locally unhealthy."""
+        return []
+
+    def set_bypassed_layers(self, layer_ids: List[str]) -> None:
+        """Replace the set of pipeline layers whose lookup/prefetch is bypassed.
+
+        Args:
+            layer_ids: Layer identifiers currently unhealthy on any worker
+                rank. Pass an empty list to re-enable all layers.
+        """
+        pass

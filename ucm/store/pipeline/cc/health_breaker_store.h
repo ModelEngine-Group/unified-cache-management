@@ -24,6 +24,7 @@
 #ifndef UNIFIEDCACHE_PIPELINE_HEALTH_BREAKER_STORE_H
 #define UNIFIEDCACHE_PIPELINE_HEALTH_BREAKER_STORE_H
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <memory>
@@ -46,6 +47,10 @@ public:
     Status Start();
     void Stop();
     bool Enabled() const { return !health_ || health_->Healthy(); }
+    bool LookupEnabled() const
+    {
+        return Enabled() && lookupEnabled_.load(std::memory_order_acquire);
+    }
     size_t FailureCount() const;
     size_t SampleCount() const;
 
@@ -56,6 +61,8 @@ public:
     Expected<ssize_t> LookupOnReverse(const Detail::BlockId* blocks, size_t num) override;
     void Prefetch(const Detail::BlockId* blocks, size_t num) override;
     Status CheckHealth() override;
+    bool IsHealthy() const override { return Enabled(); }
+    void SetLookupEnabled(bool enabled) override;
     Expected<Detail::TaskHandle> Load(Detail::TaskDesc task) override;
     Expected<Detail::TaskHandle> LoadOnToken(
         Detail::TaskDesc task, const std::vector<Detail::TokenFilter>& filter) override;
@@ -73,6 +80,7 @@ private:
     std::string storeId_;
     Detail::StoreHealthConfig config_{};
     std::unique_ptr<Detail::HealthTracker> health_;
+    std::atomic<bool> lookupEnabled_{true};
     std::mutex stopMutex_;
     std::condition_variable stopCv_;
     bool stop_{false};

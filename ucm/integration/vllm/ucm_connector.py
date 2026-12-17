@@ -56,6 +56,7 @@ from ucm.integration.vllm.device import (
     get_current_device_id,
     get_ucm_worker_torch_device,
 )
+from ucm.integration.vllm.kv_cache_metadata import export_kv_cache_metadata
 from ucm.integration.vllm.metrics import (
     UCM_HAS_PROM_METRICS,
     UCMConnectorStats,
@@ -1656,6 +1657,8 @@ class UCMWorkerMetadata(KVConnectorWorkerMetadata):
     dump_succeeded_blocks: set[bytes] = field(default_factory=set)
     # Per-stage dump success while aggregating: a flat set cannot fold per stage.
     dump_succeeded_by_stage: dict[int, set[bytes]] = field(default_factory=dict)
+    # Pipeline layer IDs (e.g. "pipeline/0:PosixStore") locally unhealthy on any worker.
+    unhealthy_layers: set[str] = field(default_factory=set)
 
     def mark_failed(self, req_id: str) -> None:
         """Record a failed load request from this worker."""
@@ -1672,6 +1675,7 @@ class UCMWorkerMetadata(KVConnectorWorkerMetadata):
         self.load_failed_reqs.update(other.load_failed_reqs)
         self.missing_reqs.update(other.missing_reqs)
         self.missing_blocks.update(other.missing_blocks)
+        self.unhealthy_layers.update(other.unhealthy_layers)
         # Every PP stage reports the same keys (data is isolated by directory),
         # so each rule below spans all stages. Stages that dump disjoint keys
         # aggregate in their own subclass (HLAWorkerMetadata).
@@ -1765,6 +1769,18 @@ class UCMDirectConnector(KVConnectorBase_V1):
         self.connector_configs = self.launch_config.get("ucm_connectors", [])
         assert len(self.connector_configs) > 0, "no storage connector name in config."
         store_config = self.connector_configs[0].get("ucm_connector_config", {})
+        if (
+            self.connector_configs[0].get("ucm_connector_name") == "UcmPipelineStore"
+            and store_config.get("store_pipeline") in ("Cache|Posix", "Posix")
+            and store_config.get("posix_capacity_gb") in (None, "")
+        ):
+            raise ValueError(
+                "Set posix_capacity_gb in ucm_connector_config to the maximum "
+                "filesystem capacity available to UCM (GiB). By default, garbage "
+                "collection starts when estimated KV cache usage reaches 70% "
+                "of this value. For remote storage, we recommend dedicating the "
+                "filesystem to UCM KV cache and using its full usable capacity."
+            )
         self._async_load_timeout_s = (
             float(store_config.get("timeout_ms", 30_000)) / 1000
         )
@@ -1808,6 +1824,8 @@ class UCMDirectConnector(KVConnectorBase_V1):
         self._invalid_block_ids: set[int] = set()
         self._async_dump_req_ids: set[str] = set()
         self._pending_dump_tasks: list[PendingDumpTask] = []
+        self._last_reported_unhealthy_layers: set[str] = set()
+        self._bypassed_layers: set[str] = set()
         # Scheduler-side plans waiting to be included in connector metadata.
         self._pending_async_load_dispatches: dict[str, RequestDispatchMeta] = {}
         # Scheduler-side requests whose external load has already been dispatched.
@@ -2019,7 +2037,16 @@ class UCMDirectConnector(KVConnectorBase_V1):
                 "layer_count": layer_count,
             }
         logger.info(f"create {name} with config: {config}")
-        return UcmConnectorFactoryV1.create_connector(name, config, module_path)
+        store = UcmConnectorFactoryV1.create_connector(name, config, module_path)
+        if self._role == KVConnectorRole.WORKER and kv_cache_layout is not None:
+            export_kv_cache_metadata(
+                self,
+                "UCMDirect",
+                config,
+                kv_cache_layout,
+                split_kv_first=not isinstance(kv_cache_layout, MiniMaxM3KVCacheLayout),
+            )
+        return store
 
     @property
     def _dp_rank(self) -> int:
@@ -2602,7 +2629,12 @@ class UCMDirectConnector(KVConnectorBase_V1):
         if req_meta.token_processed < req_meta.num_token_ids:
             start_idx = req_meta.token_processed // self.block_size
             dump_block_start = start_idx
-            end_idx = (req_meta.token_processed + new_tokens) // self.block_size
+            # Lookahead hashes stop one block early when the prompt tail cannot
+            # complete a key; keep the key and block slices on the same end.
+            end_idx = min(
+                (req_meta.token_processed + new_tokens) // self.block_size,
+                len(ucm_block_ids) // self.cp_world_size,
+            )
             dump_ucm_block_ids = ucm_block_ids[
                 start_idx * self.cp_world_size : end_idx * self.cp_world_size
             ]
@@ -3081,13 +3113,33 @@ class UCMDirectConnector(KVConnectorBase_V1):
         self._invalid_block_ids = set()
         return res
 
+    def _get_stores(self) -> list[UcmKVStoreBaseV1]:
+        """Return all store instances owned by this connector."""
+        pp_stores = getattr(self, "_pp_stores", None)
+        if pp_stores:
+            return list(pp_stores)
+        store = getattr(self, "store", None)
+        return [store] if store is not None else []
+
     def build_connector_worker_meta(self) -> UCMWorkerMetadata | None:
         """Return worker events accumulated since the last call."""
+        unhealthy_layers: set[str] = set()
+        for store in self._get_stores():
+            unhealthy_layers.update(store.get_unhealthy_layers())
+        # Keep reporting while unhealthy (level-triggered) and once more on
+        # recovery (non-empty -> empty) so the scheduler always re-enables
+        # bypassed layers even when rank consistency is disabled.
+        has_health_update = bool(unhealthy_layers) or bool(
+            self._last_reported_unhealthy_layers
+        )
         if (
             not self._rank_consistency.enabled
             and not self._connector_worker_meta.load_failed_reqs
+            and not has_health_update
         ):
             return None
+        self._last_reported_unhealthy_layers = set(unhealthy_layers)
+        self._connector_worker_meta.unhealthy_layers = unhealthy_layers
         self._rank_consistency.update_worker_meta(self._connector_worker_meta)
         meta = self._connector_worker_meta
         self._connector_worker_meta = type(meta)(is_mla=meta.is_mla)
@@ -3100,6 +3152,20 @@ class UCMDirectConnector(KVConnectorBase_V1):
             return
         if not isinstance(meta, UCMWorkerMetadata):
             return
+        if meta.unhealthy_layers != self._bypassed_layers:
+            layer_ids = sorted(meta.unhealthy_layers)
+            for store in self._get_stores():
+                store.set_bypassed_layers(layer_ids)
+            if layer_ids:
+                logger.warning(
+                    "Scheduler bypassed lookup for unhealthy worker store layers: %s",
+                    layer_ids,
+                )
+            else:
+                logger.info(
+                    "Scheduler re-enabled lookup for previously bypassed store layers."
+                )
+            self._bypassed_layers = set(meta.unhealthy_layers)
         self._rank_consistency.apply_worker_meta(meta)
         for req_id in meta.load_failed_reqs:
             req_meta = self.requests_meta.get(req_id)
@@ -4094,6 +4160,13 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
 
         return inference_duration_monitor_enabled(extra_config)
 
+    @classmethod
+    def supports_lookahead_block_hashes(
+        cls, kv_transfer_config: "KVTransferConfig"
+    ) -> bool:
+        """UCM keys the trailing block by the drafter's lookahead tokens too."""
+        return True
+
     def __init__(
         self,
         vllm_config: "VllmConfig",
@@ -4105,6 +4178,9 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
             role=role,
             kv_cache_config=kv_cache_config,
         )
+        # vLLM 0.34+ resolves the drafter's hash lookahead from this connector's
+        # capability, so bind it before any inner connector builds its hashers.
+        RequestHasher.configure(getattr(vllm_config, "num_hash_lookahead_tokens", 0))
         enable_ucm_patch = os.getenv("ENABLE_UCM_PATCH")
         vllm_cpu_affinity = os.getenv("VLLM_CPU_AFFINITY")
         if enable_ucm_patch is None or vllm_cpu_affinity is None:

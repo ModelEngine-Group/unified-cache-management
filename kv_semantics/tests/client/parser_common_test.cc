@@ -58,6 +58,36 @@ TEST(ParserCommonTest, SplitConfigValueTrimsAndDropsEmptySegments)
     EXPECT_EQ(SplitConfigValue("a:b::c", ':'), (std::vector<std::string>{"a", "b", "c"}));
 }
 
+TEST(ParserCommonTest, TryParseConfigIntegerRequiresFullDecimalValue)
+{
+    std::uint32_t value = 0;
+    ASSERT_TRUE(TryParseConfigInteger("010", value));
+    EXPECT_EQ(value, 10U);
+    for (const auto* text : {"", "-1", "0x10", "12x", "4294967296"}) {
+        EXPECT_FALSE(TryParseConfigInteger(text, value)) << text;
+        EXPECT_EQ(value, 10U);
+    }
+
+    std::uint64_t wide = 0;
+    ASSERT_TRUE(TryParseConfigInteger("4294967296", wide));
+    EXPECT_EQ(wide, 4294967296ULL);
+}
+
+TEST(ParserCommonTest, TryParseConfigBoolRejectsUnknownValues)
+{
+    bool value = false;
+    for (const auto* text : {"1", "True"}) {
+        ASSERT_TRUE(TryParseConfigBool(text, value));
+        EXPECT_TRUE(value);
+    }
+    EXPECT_FALSE(TryParseConfigBool("yes", value));
+    EXPECT_TRUE(value);
+    for (const auto* text : {"0", "FALSE"}) {
+        ASSERT_TRUE(TryParseConfigBool(text, value));
+        EXPECT_FALSE(value);
+    }
+}
+
 TEST(ParserCommonTest, ParseConfigUint64SupportsRadixPrefixes)
 {
     EXPECT_EQ(ParseConfigUint64("42"), std::uint64_t{42});

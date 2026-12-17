@@ -20,7 +20,7 @@ ucm_connectors:
       storage_backends: "/mnt/ucm-cache"
       io_direct: false
       # cache_buffer_capacity_gb: 256
-      # posix_capacity_gb: 1024
+      posix_capacity_gb:  # 填写存储容量，单位为 GiB
       use_gdr: false
 enable_event_sync: true
 use_layerwise: true
@@ -35,7 +35,7 @@ persist_token_threshold: 0
 
 ## 规划主机内存 { #budget-host-memory }
 
-示例中的容量字段保持注释状态，因此使用运行时默认值；注释中的 256 不是对所有模型生效的固定容量。Cache Store 至少需要容纳 `max(1024, 2 * cache_load_exclusive_buffer_number)` 个 shard，独占缓冲数量默认是 1024。如果容量太小，初始化错误会给出至少需要多少 GiB。
+`cache_buffer_capacity_gb` 保持注释时，使用模型对应的运行时默认值。Cache Store 至少需要容纳 `max(1024, 2 * cache_load_exclusive_buffer_number)` 个 shard，独占缓冲数量默认是 1024。如果容量太小，初始化错误会给出至少需要多少 GiB。
 
 | 未显式设置容量时的分配路径 | 实际默认值 |
 | --- | --- |
@@ -46,6 +46,8 @@ persist_token_threshold: 0
 vLLM Connector 根据模型是否使用 MLA 决定 `share_buffer_enable` 的默认值。正数 `cache_buffer_capacity_gb` 会覆盖原生默认值。共享缓冲需要足够的 `/dev/shm`；非共享 worker 分别分配内存，因此要按同一主机上的 worker 数量汇总预算。模型权重、设备 KV Cache 和其他主机内存开销需要另外计入。
 
 ## 存储容量与健康检查
+
+启动 vLLM 前，将 `posix_capacity_gb` 设为 UCM 可使用的最大文件系统容量，单位为 GiB。默认在 KV cache 估算用量达到配置容量的 70% 时开始回收。远端文件系统建议专供 UCM KV cache 使用，并按其可用总容量填写。
 
 `posix_capacity_gb: 0` 表示不启用基于容量的垃圾回收。正数值提供容量预算，但不会预留文件系统空间。vLLM Connector 将 Posix GC 交给 DP0 scheduler。多个推理实例共用目录时，需要统计它们共同写入的数据；没有验证其他回收归属方案之前，应保留 Posix 的协调设置。
 

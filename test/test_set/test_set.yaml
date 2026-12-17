@@ -22,6 +22,7 @@ test_sets:
               storage_backends: "/mnt/kvcache-local"
               io_direct: false
               cache_buffer_capacity_gb: 32
+              posix_capacity_gb: 0
 
         enable_event_sync: true
       environment:
@@ -55,6 +56,7 @@ test_sets:
               storage_backends: "/mnt/kvcache-local"
               io_direct: false
               cache_buffer_capacity_gb: 32
+              posix_capacity_gb: 0
 
         enable_event_sync: true
       use_layerwise: "true"
@@ -90,6 +92,7 @@ test_sets:
               storage_backends: "/mnt/kvcache-local"
               io_direct: false
               cache_buffer_capacity_gb: 32
+              posix_capacity_gb: 0
 
         enable_event_sync: true
       use_layerwise: "true"
@@ -124,6 +127,7 @@ test_sets:
               storage_backends: "/mnt/kvcache-local"
               io_direct: false
               cache_buffer_capacity_gb: 32
+              posix_capacity_gb: 0
 
         enable_event_sync: true
       use_layerwise: "true"

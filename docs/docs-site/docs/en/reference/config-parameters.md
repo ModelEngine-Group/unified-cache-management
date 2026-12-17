@@ -28,6 +28,7 @@ Whole-block UCM, HLA, and HMA connectors load external KV asynchronously at the 
 | `persist_token_threshold` | Optional | int | `0` | When request length < `persist_token_threshold`, UCM does not process the request. |
 | `wa_dump_block_wise` | Optional | bool | `true` | Only used in FAWA connector. `true`: every block's WA cache is dumped (high frequency); `false`: only dump last block's WA cache of each chunk prefill (low frequency). |
 | `load_tokens_threshold` | Optional | int | `2048` | Minimum token threshold for triggering KV cache loading. Only effective for DeepSeek V4 series. When external hit tokens > `load_tokens_threshold`, triggers KV Cache loading. |
+| `enable_kv_cache_metadata` | Optional | bool | Default: `true` | vLLM FAWA, UCMDirect and HLA export KV layout JSON after initializing a `Cache\|Posix` or `Posix` Store. Set to `false` to skip export. Existing files and KV reads and writes are unaffected. |
 | `enable_record_traces` | Optional | bool | `false` | Record request information (timestamps, input length, output length, etc.). |
 | `enable_metrics` | Optional | bool | Default: `true` | Whether to enable metrics collection. |
 | `use_lite` | Optional | bool | `false` | Enable UCM Lite. Does not save/load KV Cache data, only saves and queries metadata. Used to evaluate KV Cache hit rate — no acceleration effect. |
@@ -54,6 +55,7 @@ These options configure Posix in a Pipeline. Provide `storage_backends` when Pos
 | `posix_data_trans_concurrency` | Optional | int | Default: `128` | Read/write threads per card in `psync` mode. NFS over RDMA: 128/card. Not used in `aio` mode. |
 | `posix_open_concurrency` | Optional | int | Default: `32` | File open threads in `aio` mode. Not applicable in `psync`. |
 | `posix_commit_concurrency` | Optional | int | Default: `4` | File rename threads in `aio` mode. Not applicable in `psync`. |
+| `posix_hotness_concurrency` | Optional | int | Default: `16`, >0. Raised to the backend count if smaller | Worker threads that update file mtime (hotness) in the background. Raise it when `posix_hotness_pending_blocks` stays high or `posix_hotness_dropped_blocks_total` grows. |
 | `posix_lookup_concurrency` | Optional | int | Default: `16` | Threads for checking file existence at mount point. |
 
 ## Cache host-buffer stage
@@ -74,11 +76,13 @@ For external load balancing (launched with `--data-parallel-rank`) and Dense mod
 
 ## Posix capacity reclamation
 
+With vLLM `UCMConnector`, set `posix_capacity_gb` explicitly for `Cache|Posix` and `Posix`. For remote storage, we recommend dedicating the filesystem to UCM KV cache and using its full usable capacity.
+
 Capacity settings do not reserve filesystem space. Coordinate GC ownership for shared namespaces instead of letting independent instances reclaim against separate budgets.
 
 | Parameter | Required | Type | Value Range | Description |
 | --- | --- | --- | --- | --- |
-| `posix_capacity_gb` | Optional | int | Default: `0` (no GC); must not exceed mounted filesystem available capacity | Max disk storage capacity (GB). Triggers GC when used >= `posix_capacity_gb * posix_gc_trigger_threshold_ratio`. In multi-instance deployments sharing the same filesystem, only one instance should enable GC; others should not. With pipeline parallelism, the value is divided by `pipeline_parallel_size` because each stage owns a separate directory, and a split that would round down to 0 is rejected at startup. |
+| `posix_capacity_gb` | Required for the vLLM pipelines above | int | `0` disables capacity-based GC. | Maximum filesystem capacity available to UCM in GiB. GC starts when estimated KV cache usage reaches `posix_capacity_gb * posix_gc_trigger_threshold_ratio` (70% of the configured capacity by default). In multi-instance deployments sharing the same filesystem, only one instance should enable GC. With pipeline parallelism, the value is divided by `pipeline_parallel_size` because each stage owns a separate directory, and a positive value that would round down to 0 is rejected at startup. |
 | `posix_gc_trigger_threshold_ratio` | Conditional | float | Default: `0.7`, 0~1. Not set when `posix_capacity_gb` is not configured | GC trigger threshold ratio. Used with `posix_capacity_gb`. |
 | `posix_gc_recycle_percent` | Optional | float | Default: `0.1`, 0~1. Not set when `posix_capacity_gb` is not configured | Ratio of current capacity deleted per GC round. |
 | `posix_gc_max_recycle_count_per_shard` | Optional | int | Default: `50000`, >0. Not recommended to modify. Not set when `posix_capacity_gb` is not configured | Max file deletion count per directory per GC round. |

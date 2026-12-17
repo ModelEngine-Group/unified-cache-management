@@ -138,14 +138,16 @@ ucm_connectors:
     ucm_connector_config:
       store_pipeline: "Cache|Posix"
       storage_backends: /workspace/storage
-      posix_capacity_gb: 10240
+      posix_capacity_gb:  # Fill in before starting vLLM
       posix_io_engine: "psync"
       posix_data_trans_concurrency: 128
 enable_metrics: true
 YAML
 ```
 
-The Cache and Posix settings follow the repository example, with the storage path matched to the container mount. Host cache capacity is not overridden; see the effective defaults in [Configuration parameters](../../reference/config-parameters.md). `enable_metrics: true` supports the metrics check below.
+Set `posix_capacity_gb` to the maximum filesystem capacity available to UCM, in GiB, before starting vLLM. By default, garbage collection starts when estimated KV cache usage reaches 70% of that capacity. For remote storage, we recommend dedicating the filesystem to UCM KV cache and using its full usable capacity.
+
+See [Configuration parameters](../../reference/config-parameters.md) for host cache defaults. `enable_metrics: true` supports the metrics check below.
 
 ### Start the server {#vllm-start-the-server}
 
@@ -354,14 +356,16 @@ ucm_connectors:
     ucm_connector_config:
       store_pipeline: "Cache|Posix"
       storage_backends: /workspace/storage
-      posix_capacity_gb: 10240
+      posix_capacity_gb:  # Fill in before starting vLLM
       posix_io_engine: "psync"
       posix_data_trans_concurrency: 128
 enable_metrics: true
 YAML
 ```
 
-The Cache and Posix settings follow the repository example, with the storage path matched to the container mount. Host cache capacity is not overridden; see the effective defaults in [Configuration parameters](../../reference/config-parameters.md). `enable_metrics: true` supports the metrics check below.
+Set `posix_capacity_gb` to the maximum filesystem capacity available to UCM, in GiB, before starting vLLM. By default, garbage collection starts when estimated KV cache usage reaches 70% of that capacity. For remote storage, we recommend dedicating the filesystem to UCM KV cache and using its full usable capacity.
+
+See [Configuration parameters](../../reference/config-parameters.md) for host cache defaults. `enable_metrics: true` supports the metrics check below.
 
 ### Start the server {#vllm-ascend-start-the-server}
 

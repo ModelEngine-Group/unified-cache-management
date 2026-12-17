@@ -28,6 +28,7 @@ UCM、HLA 和 HMA 的整存整取模式使用请求级异步加载外部 KV。Wo
 | `persist_token_threshold` | 选填 | int | `0` | 当请求长度小于 `persist_token_threshold` 时，UCM 软件不对该请求进行处理。 |
 | `wa_dump_block_wise` | 选填 | bool | `true` | 仅在 FAWA connector 中使用。`true`: 每个 block 的 WA cache 都会被 dump（高频 dump）；`false`: 只 dump 每个 chunk prefill 最后 block 的 WA cache（低频 dump）。 |
 | `load_tokens_threshold` | 选填 | int | `2048` | 设置触发 KV cache 加载的最小 token 阈值，仅在 DeepSeek V4 系列模型生效。当外部命中 tokens 数 > `load_tokens_threshold` 时触发 KV Cache 加载。 |
+| `enable_kv_cache_metadata` | 选填 | bool | 默认 `true` | vLLM 的 FAWA、UCMDirect 和 HLA 在 `Cache\|Posix` 或 `Posix` Store 初始化后导出 KV 布局 JSON。设为 `false` 可关闭导出，已有文件保留，KV 读写不受影响。 |
 | `enable_record_traces` | 选填 | bool | `false` | 用来记录请求信息（时间戳，输入长度，输出长度等信息）。 |
 | `enable_metrics` | 选填 | bool | 默认 `true` | 是否开启 metrics 收集。 |
 | `use_lite` | 选填 | bool | `false` | 是否启用 UCM Lite 功能。不对 KV Cache 数据进行保存和加载，仅对元数据进行保存和查询。仅可用于评估 KV Cache 命中率情况，无加速效果。 |
@@ -54,6 +55,7 @@ UCM、HLA 和 HMA 的整存整取模式使用请求级异步加载外部 KV。Wo
 | `posix_data_trans_concurrency` | 选填 | int | 默认 `128` | `psync` 模式下单卡对存储的读写线程数。NFS over RDMA 下推荐单卡 128 线程。`aio` 下不读取该值。 |
 | `posix_open_concurrency` | 选填 | int | 默认 `32` | `aio` 下对文件进行 open 操作的线程数。`psync` 下不感知。 |
 | `posix_commit_concurrency` | 选填 | int | 默认 `4` | `aio` 下对文件进行 rename 操作的线程数。`psync` 下不感知。 |
+| `posix_hotness_concurrency` | 选填 | int | 默认 `16`，>0。小于后端数时取后端数 | 后台更新文件 mtime（热度）的线程数。`posix_hotness_pending_blocks` 持续偏高或 `posix_hotness_dropped_blocks_total` 持续增长时调大。 |
 | `posix_lookup_concurrency` | 选填 | int | 默认 `16` | 在挂载点中查找文件是否存在的线程数。 |
 
 ## Cache 主机缓冲阶段
@@ -76,9 +78,11 @@ Cache2 优先选择 worker 可用的设备亲和 NUMA 节点。如果设备亲�
 
 回收配置不预留磁盘空间。共享存储命名空间必须协调 GC 归属，不能由多个独立实例同时按自身预算回收。
 
+远端文件系统建议专供 UCM KV cache 使用，并按其可用总容量填写 `posix_capacity_gb`。
+
 | 配置项 | 是否必填 | 取值类型 | 取值范围 | 配置说明 |
 | --- | --- | --- | --- | --- |
-| `posix_capacity_gb` | 选填 | int | 默认 `0`，表示不启用 GC；不可超过挂载文件系统可用容量 | 设置磁盘存储的最大容量（GB），当已用容量 >= `posix_capacity_gb * posix_gc_trigger_threshold_ratio` 时触发 GC。多实例部署共享同一文件系统时，只能有一个实例开启 GC，其他实例不要开启。启用流水线并行时，该值会按 `pipeline_parallel_size` 均分，因为每个 stage 独占一个目录；若整除结果为 0，启动时直接报错。 |
+| `posix_capacity_gb` | vLLM `UCMConnector` 的 `Cache\|Posix` 和 `Posix` 必填 | int | `0` 关闭基于容量的 GC。 | UCM 可使用的最大文件系统容量，单位为 GiB。KV cache 估算用量达到 `posix_capacity_gb * posix_gc_trigger_threshold_ratio` 时开始回收，默认阈值为配置容量的 70%。多个 UCM 实例共享文件系统时，只由一个实例开启 GC。启用流水线并行时，该值按 `pipeline_parallel_size` 均分，每个 stage 独占一个目录。正数均分后为 `0` 时，启动会报错。 |
 | `posix_gc_trigger_threshold_ratio` | 条件选填 | float | 默认 `0.7`，范围：0~1。`posix_capacity_gb` 未配置时不填写 | GC 阈值比例，配合 `posix_capacity_gb` 使用。 |
 | `posix_gc_recycle_percent` | 选填 | float | 默认 `0.1`，范围：0~1。`posix_capacity_gb` 未配置时不填写 | 每轮 GC 删除当前容量的比值。 |
 | `posix_gc_max_recycle_count_per_shard` | 选填 | int | 默认 `50000`，>0。不建议修改。`posix_capacity_gb` 未配置时不填写 | 每轮 GC 单目录允许删除的文件数上限。 |
