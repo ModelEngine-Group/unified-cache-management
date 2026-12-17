@@ -77,7 +77,7 @@
     该配置启用逐层传输、存储健康检查和指标。
 
     - `persist_token_threshold: 0` 不按请求长度排除短请求，但可复用数据仍需满足缓存块和混合状态对齐要求。
-    - 设置 `share_buffer_enable: false` 后，每个 TP worker 独立拥有 64 GiB 主机缓冲区。TP2 需预留 128 GiB，另加运行时所需内存。如果初始化根据实际 KV 布局报告更大的最小缓冲区容量，应增大容量并配备相应 RAM。
+    - 省略 `cache_rank_capacity_gb` 时，各 TP worker 按设备默认单卡预算自动计算共享域主机缓存容量（例如 Ascend A2 默认 `20 GiB/卡`，TP2 共享域共 `40 GiB`，另加运行时所需内存）。如需调整单卡预算，或初始化根据实际 KV 布局报告更大的最小缓冲区容量时，可显式设置 `cache_rank_capacity_gb` 并配备相应 RAM。
     - Qwen3.8 使用混合注意力布局。UCM 恢复前缀时需要同时恢复注意力 KV 和对应的循环状态。请保持混合 KV Cache 管理器开启，并在下方启动命令中设置 `--mamba-cache-mode align`。
 
     参数定义和默认值见[配置参数](../../../reference/config-parameters.md)。
