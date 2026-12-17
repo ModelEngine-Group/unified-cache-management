@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import re
 from collections import defaultdict
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -32,31 +33,17 @@ def _extract_layer_index(layer_name: str) -> int | None:
 
 
 def _effective_sliding_window(
-    layer_names: list[str],
+    name: str,
     sliding_window: int,
     compress_ratios: list[int] | tuple[int, ...] | None,
 ) -> int:
-    """Return the persisted sliding-window tail in tokens for a window group.
-
-    For DeepSeek-V4 compressor state caches, a restore boundary closes each
-    compression group so only (sliding_window - compress_ratio) overlap tokens
-    remain live (0 when compress_ratio == sliding_window).
-    """
-    if (
-        not compress_ratios
-        or not layer_names
-        or not all(name.endswith(".compressor.state_cache") for name in layer_names)
-    ):
+    """DeepSeek-V4 only persists the overlap left by this layer's compressor."""
+    if not compress_ratios or not name.endswith(".compressor.state_cache"):
         return sliding_window
-    tails = set()
-    for name in layer_names:
-        layer_idx = _extract_layer_index(name)
-        if layer_idx is None or not 0 <= layer_idx < len(compress_ratios):
-            return sliding_window
-        tails.add(max(0, sliding_window - max(1, int(compress_ratios[layer_idx]))))
-    if len(tails) == 1:
-        return tails.pop()
-    return sliding_window
+    idx = _extract_layer_index(name)
+    if idx is None or not 0 <= idx < len(compress_ratios):
+        return sliding_window
+    return max(0, sliding_window - max(1, int(compress_ratios[idx])))
 
 
 def _safe_tokens_per_state(spec) -> int:
@@ -508,18 +495,8 @@ def _group_dcp_size(spec, global_dcp_size: int) -> int:
         return global_dcp_size
 
 
-def _slice_block_tensor(
-    tensor,
-    num_blocks: int,
-    block_id: int,
-    *,
-    token_start: int | None = None,
-    token_end: int | None = None,
-    block_tokens: int | None = None,
-):
-    """Index one logical block (or partial tail window) in a native tensor view."""
-    if not tensor.numel():
-        return None
+def _slice_block_tensor(tensor, num_blocks: int, block_id: int):
+    """Index one logical block in a native tensor view."""
     rows_per_block, remainder = divmod(int(tensor.size(0)), int(num_blocks))
     if remainder != 0 or rows_per_block < 1:
         raise AssertionError(
@@ -530,27 +507,7 @@ def _slice_block_tensor(
         raise AssertionError(
             f"Invalid block_id={block_id} for num_blocks={num_blocks}"
         )
-    page = tensor.narrow(0, block_id * rows_per_block, rows_per_block)
-    if (
-        token_start is None
-        or token_end is None
-        or block_tokens is None
-        or (token_start == 0 and token_end == block_tokens)
-    ):
-        return page
-
-    # Partial sliding-window tail inside a single block.
-    # For NHD/HND pages, locate the token axis matching block_tokens (or per_row).
-    per_row_tokens = block_tokens // rows_per_block
-    token_axis = None
-    for axis in range(1, page.ndim):
-        if int(page.size(axis)) == per_row_tokens:
-            token_axis = axis
-            break
-    if token_axis is None or rows_per_block != 1:
-        # Fallback: verify full page if layout uses compressed/non-standard inner axis.
-        return page
-    return page.narrow(token_axis, token_start, token_end - token_start)
+    return tensor.narrow(0, block_id * rows_per_block, rows_per_block)
 
 
 def snapshot_cold_blocks(
@@ -561,72 +518,59 @@ def snapshot_cold_blocks(
     device_type: str,
     state_blocks: dict[int, int] | None = None,
 ) -> dict[tuple[str, int, int], Any]:
-    """Clone ONLY the blocks allocated to the cold request (avoids full-pool copy)."""
-    from vllm.v1.kv_cache_interface import MambaSpec, UniformTypeKVCacheSpecs
+    """Snapshot allocated pages of prefix-cacheable groups and State hand-offs."""
+    from vllm.v1.kv_cache_interface import MambaSpec
 
     num_blocks = int(worker_config.num_blocks)
     snapshots: dict[tuple[str, int, int], Any] = {}
-    for gid, group in enumerate(worker_config.kv_cache_groups):
+    for gid in _prefix_cacheable_group_ids(worker_config):
+        group = worker_config.kv_cache_groups[gid]
         if not group.layer_names:
             continue
-        spec = group.kv_cache_spec
-        members = (
-            list(spec.kv_cache_specs.values())
-            if isinstance(spec, UniformTypeKVCacheSpecs)
-            else [spec]
-        )
-        is_state = any(isinstance(member, MambaSpec) for member in members)
+        if gid >= len(block_tables):
+            raise AssertionError(f"Missing cold block table for g{gid}")
         unique_blocks = {blk for blk in block_tables[gid] if blk > 0}
         if state_blocks and gid in state_blocks:
             unique_blocks.add(state_blocks[gid])
-        for layer_name in group.layer_names:
-            if layer_name not in views:
+        for name in group.layer_names:
+            spec = _unwrap_layer_spec(group.kv_cache_spec, name)
+            if not spec.has_layer_views and name not in views:
                 continue
+            if name not in views:
+                raise AssertionError(f"Missing cold view for g{gid}:{name}")
             parts = _unwrap_parts(
-                views[layer_name], is_state=is_state, device_type=device_type
+                views[name],
+                is_state=isinstance(spec, MambaSpec),
+                device_type=device_type,
             )
             for part_idx, tensor in enumerate(parts):
                 if not tensor.numel():
                     continue
-                rows_per_block, remainder = divmod(int(tensor.size(0)), num_blocks)
-                if remainder != 0 or rows_per_block < 1:
-                    raise AssertionError(
-                        f"Native tensor leading dim {tensor.size(0)} is not a "
-                        f"multiple of num_blocks={num_blocks}"
-                    )
                 for blk in unique_blocks:
-                    key = (layer_name, part_idx, blk)
-                    if key in snapshots:
-                        continue
-                    page = tensor.narrow(0, blk * rows_per_block, rows_per_block)
-                    snapshots[key] = page.detach().cpu().clone()
+                    page = _slice_block_tensor(tensor, num_blocks, blk)
+                    snapshots[name, part_idx, blk] = page.detach().cpu().clone()
     return snapshots
 
 
-def _slice_single_page(
-    page,
-    *,
-    token_start: int | None,
-    token_end: int | None,
-    block_tokens: int | None,
-):
-    if (
-        token_start is None
-        or token_end is None
-        or block_tokens is None
-        or (token_start == 0 and token_end == block_tokens)
-    ):
-        return page
-    rows_per_block = int(page.size(0))
-    per_row_tokens = block_tokens // rows_per_block
-    token_axis = None
-    for axis in range(1, page.ndim):
-        if int(page.size(axis)) == per_row_tokens:
-            token_axis = axis
-            break
-    if token_axis is None or rows_per_block != 1:
-        return page
-    return page.narrow(token_axis, token_start, token_end - token_start)
+def _page_slices(cold, hot, start, end, span):
+    """Keep live views even when a partial tail crosses multiple kernel rows."""
+    if start is None or (start == 0 and end == span):
+        yield cold, hot
+        return
+    rows = int(hot.size(0))
+    per_row, remainder = divmod(span, rows)
+    axis = next((i for i in range(1, hot.ndim) if hot.size(i) == per_row), None)
+    if remainder or axis is None:
+        # Packed layouts without a token axis require a whole-page comparison.
+        yield cold, hot
+        return
+    for row in range(start // per_row, (end - 1) // per_row + 1):
+        lo = max(0, start - row * per_row)
+        hi = min(per_row, end - row * per_row)
+        yield (
+            cold[row].narrow(axis - 1, lo, hi - lo),
+            hot[row].narrow(axis - 1, lo, hi - lo),
+        )
 
 
 def _tensor_raw_bytes(tensor) -> bytes:
@@ -717,7 +661,155 @@ def verify_unallocated_kv_is_poisoned(
     return checked
 
 
-def verify_cold_vs_hot(
+@dataclass(frozen=True)
+class _RestoreSlice:
+    label: str
+    cold: Any
+    hot: Any
+
+
+class HotLoadCheck:
+    """Match the planned native slices against individual layer waits."""
+
+    def __init__(self, world_rank, poison_byte, require_cold_write):
+        self.rank = world_rank
+        self.marker = bytes([poison_byte])
+        self.require_cold_write = require_cold_write
+        self.layers: dict[str, list[_RestoreSlice]] = defaultdict(list)
+        self.checked: set[str] = set()
+        self.expected_slices = self.expected_bytes = 0
+        self.verified_slices = self.verified_bytes = 0
+
+    def add(self, name, label, cold, hot):
+        self.layers[name].append(_RestoreSlice(label, cold, hot))
+        self.expected_slices += 1
+        self.expected_bytes += cold.numel() * cold.element_size()
+
+    def verify_layer(self, name):
+        # Transient layers and aliases without their own transfer have no plan.
+        if name not in self.layers or name in self.checked:
+            return
+        for item in self.layers[name]:
+            self.verified_bytes += self._compare(item)
+            self.verified_slices += 1
+        self.checked.add(name)
+
+    def _compare(self, item):
+        expected = _tensor_raw_bytes(item.cold)
+        actual = _tensor_raw_bytes(item.hot)
+        if self.require_cold_write and expected.count(self.marker) == len(expected):
+            raise AssertionError(
+                f"[rank {self.rank}] Cold prefill never wrote {item.label}"
+            )
+        if actual != expected:
+            first_diff = next(
+                (i for i, (a, b) in enumerate(zip(actual, expected)) if a != b),
+                min(len(actual), len(expected)),
+            )
+            raise AssertionError(
+                f"[rank {self.rank}] Restored KV mismatch at {item.label}: "
+                f"len={len(actual)}/{len(expected)}, first_diff_byte={first_diff}, "
+                f"untouched_poison_bytes={actual.count(self.marker)}/{len(actual)}"
+            )
+        return len(actual)
+
+    def finish(self) -> tuple[int, int]:
+        if (
+            self.checked != self.layers.keys()
+            or self.verified_slices != self.expected_slices
+            or self.verified_bytes != self.expected_bytes
+        ):
+            raise AssertionError(
+                f"[rank {self.rank}] Incomplete hot reload: "
+                f"missing_layers={sorted(self.layers.keys() - self.checked)}, "
+                f"slices={self.verified_slices}/{self.expected_slices}, "
+                f"bytes={self.verified_bytes}/{self.expected_bytes}"
+            )
+        # A later transfer can overwrite an earlier layer after a successful wait.
+        # Keep the end-of-forward check without double-counting the same slices.
+        return self.verify_restored()
+
+    def verify_restored(self):
+        for items in self.layers.values():
+            for item in items:
+                self._compare(item)
+        return self.expected_slices, self.expected_bytes
+
+
+def _state_pairs(
+    label, spec, cold_table, hot_table, checkpoint, hit_tokens, step_end, required
+):
+    """Restore both hot State slots from the cold boundary checkpoint."""
+    checkpoint_idx = (hit_tokens - 1) // spec.block_size
+    running_idx = (step_end - 1) // spec.block_size
+    if checkpoint is None:
+        if required and spec.mamba_cache_mode == "align":
+            raise AssertionError(f"{label}: No native State hand-off at {hit_tokens}")
+        if checkpoint_idx >= len(cold_table):
+            raise AssertionError(
+                f"{label}: Missing cold State at index {checkpoint_idx}"
+            )
+        checkpoint = cold_table[checkpoint_idx]
+    if checkpoint <= 0:
+        if required:
+            raise AssertionError(f"{label}: Missing cold State checkpoint")
+        return
+
+    seen = set()
+    for role, idx in (("state_ckpt", checkpoint_idx), ("state_run", running_idx)):
+        if idx >= len(hot_table) or hot_table[idx] <= 0:
+            if required:
+                raise AssertionError(f"{label}: Missing hot {role} at index {idx}")
+            continue
+        block = hot_table[idx]
+        if block not in seen:
+            seen.add(block)
+            yield checkpoint, block, None, None, role
+
+
+def _attention_pairs(
+    label, spec, cold_table, hot_table, hit_tokens, window, span, group_dcp, num_blocks
+):
+    """Enumerate logical positions first so a missing table entry cannot hide a hit."""
+    start = 0
+    if window is not None:
+        # Native SWA may free an entire leading page at the window boundary.
+        # A speculative re-prefill may also require additional retained tokens.
+        retained = window
+        if window == getattr(spec, "sliding_window", None):
+            retained = getattr(spec, "num_retained_tokens", window)
+        start = max(0, hit_tokens - max(window, retained))
+        first = start // span
+        if (first + 1) * span <= hit_tokens - retained and (
+            (first < len(cold_table) and cold_table[first] == 0)
+            or (first < len(hot_table) and hot_table[first] == 0)
+        ):
+            start = (first + 1) * span
+    kind = "fa" if window is None else "wa"
+    partial = group_dcp == 1 and _safe_tokens_per_state(spec) == 1
+    seen_cold, seen_hot = set(), set()
+    for idx in range(start // span, (hit_tokens + span - 1) // span):
+        for side, table, seen in (
+            ("cold", cold_table, seen_cold),
+            ("hot", hot_table, seen_hot),
+        ):
+            block = table[idx] if idx < len(table) else None
+            if block is None or not 0 < block < num_blocks:
+                raise AssertionError(
+                    f"{label}:{kind}_{idx}: Missing or invalid {side} block "
+                    f"at index {idx} (block_id={block}, num_blocks={num_blocks})"
+                )
+            if block in seen:
+                raise AssertionError(
+                    f"{label}:{kind}_{idx}: Duplicate {side} block {block}"
+                )
+            seen.add(block)
+        lo = max(0, start - idx * span) if partial else None
+        hi = min(span, hit_tokens - idx * span) if partial else None
+        yield cold_table[idx], hot_table[idx], lo, hi, f"{kind}_{idx}"
+
+
+def plan_hot_load(
     worker_config,
     cold_block_snapshots: dict[tuple[str, int, int], Any],
     cold_tables: tuple[list[int], ...],
@@ -735,192 +827,95 @@ def verify_cold_vs_hot(
     cold_state_blocks: dict[int, int] | None = None,
     draft_layer_names: frozenset[str] = frozenset(),
     draft: bool = False,
-) -> tuple[int, int]:
-    """Compare every engine-native restored hot slice against its cold snapshot."""
-    from vllm.v1.kv_cache_interface import (
-        MambaSpec,
-        SlidingWindowSpec,
-        UniformTypeKVCacheSpecs,
-    )
+    layer_windows: dict[str, int | None] | None = None,
+) -> HotLoadCheck:
+    """Build live tensor views without reading hot bytes before the layer wait."""
+    from vllm.v1.kv_cache_interface import MambaSpec
 
+    plan = HotLoadCheck(world_rank, poison_byte, require_state_targets)
+    cold_parts = defaultdict(set)
+    for name, part_idx, _ in cold_block_snapshots:
+        cold_parts[name].add(part_idx)
     num_blocks = int(worker_config.num_blocks)
-    verified_slices = 0
-    verified_bytes = 0
     for gid in _prefix_cacheable_group_ids(worker_config):
         group = worker_config.kv_cache_groups[gid]
-        # Uniform groups can mix target and draft layers. Only the layers
-        # that have run in this phase have completed their layerwise waits.
-        layer_names = [
-            name for name in group.layer_names if (name in draft_layer_names) == draft
-        ]
-        if not layer_names:
-            continue
-        spec = group.kv_cache_spec
-        member_specs = (
-            list(spec.kv_cache_specs.values())
-            if isinstance(spec, UniformTypeKVCacheSpecs)
-            else [spec]
-        )
-        is_state = any(isinstance(member, MambaSpec) for member in member_specs)
-        sliding_window = None
-        for member in member_specs:
-            win = getattr(member, "sliding_window", None)
-            if win is not None or isinstance(member, SlidingWindowSpec):
-                sliding_window = int(win) if win is not None else None
-                break
-
-        cold_table = cold_tables[gid]
-        hot_table = hot_tables[gid]
-        group_dcp = 1 if is_state else _group_dcp_size(spec, dcp_size)
-        logical_span = int(spec.block_size) * group_dcp
-
-        # List of (cold_block_id, hot_block_id, tok_lo, tok_hi, slot_desc)
-        pairs: list[tuple[int, int, int | None, int | None, str]] = []
-        if is_state:
-            # Both checkpoint and running slots on hot load restore the exact
-            # state snapshot saved at the hit_tokens boundary of the cold run.
-            checkpoint_idx = max(0, (hit_tokens - 1) // logical_span)
-            running_idx = max(0, (hot_load_step_end - 1) // logical_span)
-            cold_ckpt_blk = (cold_state_blocks or {}).get(gid)
-            if cold_ckpt_blk is None:
-                if require_state_targets and any(
-                    getattr(member, "mamba_cache_mode", None) == "align"
-                    for member in member_specs
-                ):
-                    raise AssertionError(
-                        f"[rank {world_rank}] No native State hand-off for g{gid} "
-                        f"at {hit_tokens} tokens"
-                    )
-                if checkpoint_idx >= len(cold_table):
-                    raise AssertionError(
-                        f"[rank {world_rank}] Cold State g{gid} has no table entry "
-                        f"at index {checkpoint_idx}"
-                    )
-                cold_ckpt_blk = cold_table[checkpoint_idx]
-            if require_state_targets and cold_ckpt_blk <= 0:
-                raise AssertionError(
-                    f"[rank {world_rank}] Missing cold State checkpoint "
-                    f"for g{gid} at {hit_tokens} tokens"
-                )
-            if cold_ckpt_blk > 0:
-                seen_hot = set()
-                for role_name, idx in (
-                    ("state_ckpt", checkpoint_idx),
-                    ("state_run", running_idx),
-                ):
-                    if idx >= len(hot_table) or hot_table[idx] <= 0:
-                        if require_state_targets:
-                            raise AssertionError(
-                                f"[rank {world_rank}] Missing hot {role_name} "
-                                f"for g{gid} at block-table index {idx}"
-                            )
-                    else:
-                        hot_blk = hot_table[idx]
-                        if hot_blk not in seen_hot:
-                            seen_hot.add(hot_blk)
-                            pairs.append((cold_ckpt_blk, hot_blk, None, None, role_name))
-        elif sliding_window is not None:
-            effective_window = _effective_sliding_window(
-                group.layer_names, sliding_window, compress_ratios
-            )
-            if effective_window <= 0:
+        for name in group.layer_names:
+            if (name in draft_layer_names) != draft:
                 continue
-            win_start = max(0, hit_tokens - effective_window)
-            first_idx = win_start // logical_span
-            last_idx = (hit_tokens - 1) // logical_span
-            ratio = _safe_tokens_per_state(spec)
-            for idx in range(first_idx, last_idx + 1):
-                c_blk = cold_table[idx]
-                h_blk = hot_table[idx]
-                if c_blk <= 0 or h_blk <= 0:
-                    continue
-                if group_dcp == 1 and int(ratio) == 1:
-                    blk_lo = max(0, win_start - idx * logical_span)
-                    blk_hi = min(logical_span, hit_tokens - idx * logical_span)
-                else:
-                    blk_lo, blk_hi = None, None
-                pairs.append((c_blk, h_blk, blk_lo, blk_hi, f"wa_{idx}"))
-        else:
-            num_hit_blocks = hit_tokens // logical_span
-            for idx in range(num_hit_blocks):
-                c_blk = cold_table[idx]
-                h_blk = hot_table[idx]
-                if c_blk > 0 and h_blk > 0:
-                    pairs.append((c_blk, h_blk, None, None, f"fa_{idx}"))
-
-        for layer_name in layer_names:
-            if layer_name not in hot_views:
-                if require_state_targets and is_state:
-                    raise AssertionError(
-                        f"[rank {world_rank}] Missing State view {layer_name}"
-                    )
+            spec = _unwrap_layer_spec(group.kv_cache_spec, name)
+            if not spec.has_layer_views and name not in hot_views:
                 continue
-            parts = _unwrap_parts(
-                hot_views[layer_name], is_state=is_state, device_type=device_type
-            )
-            if (
-                require_state_targets
-                and is_state
-                and not any(part.numel() for part in parts)
-            ):
-                raise AssertionError(
-                    f"[rank {world_rank}] Empty State view {layer_name}"
+            label = f"g{gid}:{name}"
+            context = f"[rank {world_rank}] {label}"
+            is_state = isinstance(spec, MambaSpec)
+            group_dcp = 1 if is_state else _group_dcp_size(spec, dcp_size)
+            span = int(spec.block_size) * group_dcp
+            if gid >= len(cold_tables) or gid >= len(hot_tables):
+                raise AssertionError(f"{context}: Missing native block table")
+            if is_state:
+                pairs = _state_pairs(
+                    context,
+                    spec,
+                    cold_tables[gid],
+                    hot_tables[gid],
+                    (cold_state_blocks or {}).get(gid),
+                    hit_tokens,
+                    hot_load_step_end,
+                    require_state_targets,
                 )
-            for c_blk, h_blk, tok_lo, tok_hi, slot_desc in pairs:
-                for part_idx, hot_tensor in enumerate(parts):
-                    if not hot_tensor.numel():
+            else:
+                # Merging can copy a window onto full-attention peers. Only the
+                # window comes from before grouping. Use the allocated geometry.
+                window = (layer_windows or {}).get(
+                    name, getattr(spec, "sliding_window", None)
+                )
+                if window is not None:
+                    window = _effective_sliding_window(name, window, compress_ratios)
+                    if window <= 0:
                         continue
-                    cold_page = cold_block_snapshots.get((layer_name, part_idx, c_blk))
-                    if cold_page is None:
+                pairs = _attention_pairs(
+                    context,
+                    spec,
+                    cold_tables[gid],
+                    hot_tables[gid],
+                    hit_tokens,
+                    window,
+                    span,
+                    group_dcp,
+                    num_blocks,
+                )
+            if name not in hot_views:
+                raise AssertionError(f"{context}: Missing native KV view")
+            parts = _unwrap_parts(
+                hot_views[name], is_state=is_state, device_type=device_type
+            )
+            live_parts = {i: part for i, part in enumerate(parts) if part.numel()}
+            if not live_parts:
+                raise AssertionError(f"{context}: Empty native KV view")
+            if cold_parts[name] - live_parts.keys():
+                raise AssertionError(f"{context}: Missing hot KV component")
+            for c_blk, h_blk, lo, hi, slot in pairs:
+                for part_idx, tensor in live_parts.items():
+                    location = f"{label}:p{part_idx}:{slot} (cold_blk={c_blk}, hot_blk={h_blk})"
+                    cold = cold_block_snapshots.get((name, part_idx, c_blk))
+                    if cold is None:
                         raise AssertionError(
-                            f"[rank {world_rank}] Missing cold snapshot for "
-                            f"{layer_name} part={part_idx} block={c_blk}"
+                            f"[rank {world_rank}] Missing cold snapshot for {location}"
                         )
-                    expected_sub = _slice_single_page(
-                        cold_page,
-                        token_start=tok_lo,
-                        token_end=tok_hi,
-                        block_tokens=logical_span,
-                    )
-                    actual_sub = _slice_block_tensor(
-                        hot_tensor,
-                        num_blocks,
-                        h_blk,
-                        token_start=tok_lo,
-                        token_end=tok_hi,
-                        block_tokens=logical_span,
-                    )
-                    expected = _tensor_raw_bytes(expected_sub)
-                    actual = _tensor_raw_bytes(actual_sub)
-                    if require_state_targets and expected.count(
-                        bytes([poison_byte])
-                    ) == len(expected):
+                    hot = _slice_block_tensor(tensor, num_blocks, h_blk)
+                    if hot.shape != cold.shape or hot.dtype != cold.dtype:
                         raise AssertionError(
-                            f"[rank {world_rank}] Cold prefill never wrote "
-                            f"g{gid}:{layer_name}:p{part_idx}:{slot_desc}"
+                            f"[rank {world_rank}] KV shape or dtype changed at {location}"
                         )
-                    verified_slices += 1
-                    verified_bytes += len(expected)
-                    if actual != expected:
-                        poison_count = actual.count(bytes([poison_byte]))
-                        first_diff = next(
-                            (
-                                i
-                                for i, (a, b) in enumerate(zip(actual, expected))
-                                if a != b
-                            ),
-                            min(len(actual), len(expected)),
-                        )
-                        raise AssertionError(
-                            f"[rank {world_rank}] Restored KV mismatch at "
-                            f"g{gid}:{layer_name}:p{part_idx}:{slot_desc} "
-                            f"(cold_blk={c_blk}, hot_blk={h_blk}): "
-                            f"len={len(actual)}/{len(expected)}, "
-                            f"first_diff_byte={first_diff}, "
-                            f"untouched_poison_bytes={poison_count}/{len(actual)}"
-                        )
+                    for expected, actual in _page_slices(cold, hot, lo, hi, span):
+                        plan.add(name, location, expected, actual)
 
-    # Some drafts only expose transient or shared views.
-    if not draft and verified_slices == 0:
-        raise AssertionError(f"[rank {world_rank}] No native KV slices were verified")
-    return verified_slices, verified_bytes
+    # Draft stages may have only transient or shared KV.
+    if not draft and not plan.expected_bytes:
+        raise AssertionError(f"[rank {world_rank}] No native KV slices to verify")
+    return plan
+
+
+def verify_cold_vs_hot(*args, **kwargs) -> tuple[int, int]:
+    """Check an already loaded set of views outside the worker's forward loop."""
+    return plan_hot_load(*args, **kwargs).verify_restored()

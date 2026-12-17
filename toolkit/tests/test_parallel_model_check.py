@@ -80,7 +80,6 @@ class ModelCheckCase:
     pcp: int = 1
     dcp: int = 1
     ep: bool = False
-    prefill: bool = False
     layerwise: bool = False
     pp_partition: str | None = None
     kv_layout: str | None = None
@@ -90,15 +89,14 @@ class ModelCheckCase:
     variant: str = ""
 
 
-# vllm-ascend/docs/source/tutorials/models at v0.34.0. Use pooled Prefill
-# where available. GLM5.2.md covers GLM-5.3 in sections 5.1.4 and 5.2.
+# Parallel layouts from vllm-ascend/docs/source/tutorials/models at v0.34.0.
+# GLM5.2.md covers GLM-5.3 in sections 5.1.4 and 5.2.
 ASCEND_SOC = {"a2": "A2", "a3": "A3", "950dt": "A5"}
 ASCEND_CASES = {
     "a2": (
         ModelCheckCase(
             "glm-5.3",
             tp=2, pp=4, ep=True,
-            prefill=True,
             pp_partition="20,20,20,18",
             flags=(
                 "--quantization", "ascend",
@@ -114,7 +112,6 @@ ASCEND_CASES = {
         ModelCheckCase(
             "glm-5.3-flash",
             tp=1, pcp=8, ep=True,
-            prefill=True,
             flags=(
                 "--quantization", "ascend",
                 "--kv-cache-dtype", "int8",
@@ -139,7 +136,6 @@ ASCEND_CASES = {
         ModelCheckCase(
             "deepseek-v4-flash",
             tp=1, pcp=8, ep=True,
-            prefill=True,
             flags=(
                 "--quantization", "ascend",
                 "--block-size", "32",
@@ -154,7 +150,6 @@ ASCEND_CASES = {
         ModelCheckCase(
             "deepseek-v4.1-flash-w4a8",
             tp=1, pcp=4, ep=True,
-            prefill=True,
             flags=("--quantization", "ascend", "--block-size", "128"),
             speculative_config={"method": "dspark", "num_speculative_tokens": 5},
         ),
@@ -172,7 +167,6 @@ ASCEND_CASES = {
         ModelCheckCase(
             "qwen3.8-flash-next",
             tp=4, pp=2, ep=True,
-            prefill=True,
             flags=(
                 "--quantization", "ascend",
                 "--mamba-cache-mode", "align",
@@ -189,7 +183,7 @@ ASCEND_CASES = {
         ModelCheckCase(
             "glm-5.3",
             tp=1, pp=2, pcp=4, ep=True,
-            prefill=True, layerwise=True,
+            layerwise=True,
             pp_partition="41,37", kv_layout="HND",
             flags=(
                 "--quantization", "ascend",
@@ -205,7 +199,6 @@ ASCEND_CASES = {
         ModelCheckCase(
             "glm-5.3",
             tp=4, pp=2, pcp=1, dcp=4, ep=True,
-            prefill=True,
             pp_partition="41,37", kv_layout="HND",
             variant="1m",
             flags=(
@@ -223,7 +216,6 @@ ASCEND_CASES = {
         ModelCheckCase(
             "glm-5.3-flash",
             tp=1, pcp=8, ep=True,
-            prefill=True,
             flags=(
                 "--quantization", "ascend",
                 "--kv-cache-dtype", "int8",
@@ -238,7 +230,6 @@ ASCEND_CASES = {
         ModelCheckCase(
             "minimax-m3",
             tp=2, pp=4, ep=True,
-            prefill=True,
             pp_partition="16,15,15,14",
             flags=("--quantization", "ascend"),
             speculative_config={
@@ -250,7 +241,6 @@ ASCEND_CASES = {
         ModelCheckCase(
             "minimax-m3.1-flash",
             tp=2, pp=4, ep=True,
-            prefill=True,
             pp_partition="15,15,15,15",
             flags=(
                 "--quantization", "ascend",
@@ -270,7 +260,6 @@ ASCEND_CASES = {
         ModelCheckCase(
             "deepseek-v4-flash",
             tp=1, pcp=8, ep=True,
-            prefill=True,
             flags=(
                 "--quantization", "ascend",
                 "--block-size", "32",
@@ -285,14 +274,13 @@ ASCEND_CASES = {
         ModelCheckCase(
             "deepseek-v4.1-flash-w4a8",
             tp=1, pcp=4, ep=True,
-            prefill=True, layerwise=True,
+            layerwise=True,
             flags=("--quantization", "ascend", "--block-size", "128"),
             speculative_config={"method": "dspark", "num_speculative_tokens": 5},
         ),
         ModelCheckCase(
             "kimi-k3",
             tp=2, pp=4, ep=True,
-            prefill=True,
             pp_partition="25,25,24,19",
             speculative_config={
                 "method": "dspark",
@@ -306,14 +294,12 @@ ASCEND_CASES = {
         ModelCheckCase(
             "qwen3.8-27b",
             tp=2,
-            prefill=True,
             flags=("--quantization", "ascend", "--dtype", "bfloat16"),
             speculative_config={"method": "qwen3_5_mtp", "num_speculative_tokens": 3},
         ),
         ModelCheckCase(
             "qwen3.8-flash-next",
             tp=2, pp=2, ep=True,
-            prefill=True,
             flags=(
                 "--quantization", "ascend",
                 "--mamba-cache-mode", "align",
@@ -330,7 +316,7 @@ ASCEND_CASES = {
         ModelCheckCase(
             "glm-5.3-950dt",
             tp=1, pp=2, pcp=4, ep=True,
-            prefill=True, layerwise=True,
+            layerwise=True,
             pp_partition="42,36", kv_layout="HND",
             flags=(
                 "--quantization", "ascend",
@@ -346,7 +332,6 @@ ASCEND_CASES = {
         ModelCheckCase(
             "glm-5.3-950dt",
             tp=1, pp=2, pcp=4, ep=True,
-            prefill=True,
             pp_partition="42,36", kv_layout="HND",
             variant="1m",
             flags=(
@@ -363,7 +348,7 @@ ASCEND_CASES = {
         ModelCheckCase(
             "glm-5.3-flash-950dt",
             tp=1, pcp=8, ep=True,
-            prefill=True, layerwise=True,
+            layerwise=True,
             flags=(
                 "--quantization", "ascend",
                 "--kv-cache-dtype", "fp8",
@@ -375,7 +360,6 @@ ASCEND_CASES = {
         ModelCheckCase(
             "minimax-m3-950dt",
             tp=4, ep=True,
-            prefill=True,
             flags=(
                 "--quantization", "mxfp8",
                 "--kv-cache-dtype", "fp8",
@@ -391,7 +375,6 @@ ASCEND_CASES = {
         ModelCheckCase(
             "minimax-m3.1-flash-950dt",
             tp=4, pp=2, ep=True,
-            prefill=True,
             flags=(
                 "--quantization", "ascend",
                 "--dtype", "bfloat16",
@@ -409,7 +392,7 @@ ASCEND_CASES = {
         ModelCheckCase(
             "deepseek-v4-flash-950dt",
             tp=1, pcp=4, ep=True,
-            prefill=True, layerwise=True,
+            layerwise=True,
             flags=(
                 "--block-size", "32",
                 "--kv-cache-dtype", "fp8",
@@ -424,7 +407,6 @@ ASCEND_CASES = {
         ModelCheckCase(
             "deepseek-v4.1-flash-950dt",
             tp=1, ep=True,
-            prefill=True,
             flags=("--block-size", "128", "--quantization", "deepseek_v4_fp8"),
             speculative_config={
                 "method": "dspark",
@@ -435,7 +417,6 @@ ASCEND_CASES = {
         ModelCheckCase(
             "kimi-k3-950dt",
             tp=2, pp=4, ep=True,
-            prefill=True,
             pp_partition="24,24,24,21",
             speculative_config={
                 "method": "dspark",
@@ -449,14 +430,12 @@ ASCEND_CASES = {
         ModelCheckCase(
             "qwen3.8-27b-950dt",
             tp=1,
-            prefill=True,
             flags=("--quantization", "ascend", "--kv-cache-dtype", "mxfp8"),
             speculative_config={"method": "qwen3_5_mtp", "num_speculative_tokens": 3},
         ),
         ModelCheckCase(
             "qwen3.8-flash-next-950dt",
             tp=2, ep=True,
-            prefill=True,
             flags=(
                 "--quantization", "ascend",
                 "--mamba-cache-mode", "align",
@@ -483,7 +462,6 @@ CUDA_CASES = {
         ModelCheckCase(
             "glm-5.3-flash",
             tp=4,
-            prefill=True,
             kv_layout="HND", ssm_layout="DS",
             speculative_config={"method": "mtp", "num_speculative_tokens": 5},
         ),
@@ -692,8 +670,6 @@ def test_parallel_roundtrip_matrix(platform, profile, case):
         cmd.extend(["--store-pipeline", pipeline])
     if case.ep:
         cmd.append("--enable-expert-parallel")
-    if case.prefill:
-        cmd.extend(["--kv-role", "kv_producer", "--multi-connector", "pd-first"])
     if case.speculative_config is not None:
         speculative = case.speculative_config.copy()
         if "model" in speculative:

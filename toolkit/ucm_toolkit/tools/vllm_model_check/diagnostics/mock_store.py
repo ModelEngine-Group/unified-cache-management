@@ -52,30 +52,20 @@ class BufferRegistry:
 
     def register_staging(self, worker) -> None:
         """Register live connector-owned staging buffers (e.g. HLA PLE pack buffer)."""
-        candidates = (
-            list(worker.sub_connectors)
-            if hasattr(worker, "sub_connectors")
-            else [worker]
-        )
-        for candidate in candidates:
-            inner = getattr(candidate, "connector", candidate)
-            layout = getattr(inner, "kv_cache_layout", None)
-            if layout is None or not hasattr(layout, "_ple_stage"):
-                continue
+        inner = getattr(worker, "connector", worker)
+        layout = getattr(inner, "kv_cache_layout", None)
+        if not hasattr(layout, "_ple_stage"):
+            return
 
-            def _ple_stage_ranges(bound_layout=layout) -> list[tuple[int, int]]:
-                stage = getattr(bound_layout, "_ple_stage", None)
-                if stage is None or not stage.numel():
-                    return []
-                if stage.device.type != "cpu":
-                    raise ValueError(
-                        "Mock Store cannot register device staging buffers"
-                    )
-                return [
-                    (int(stage.data_ptr()), int(stage.numel() * stage.element_size()))
-                ]
+        def _ple_stage_ranges() -> list[tuple[int, int]]:
+            stage = layout._ple_stage
+            if stage is None or not stage.numel():
+                return []
+            if stage.device.type != "cpu":
+                raise ValueError("Mock Store cannot register device staging buffers")
+            return [(int(stage.data_ptr()), int(stage.numel() * stage.element_size()))]
 
-            self.register_dynamic_provider(_ple_stage_ranges)
+        self.register_dynamic_provider(_ple_stage_ranges)
 
     def register_dynamic_provider(self, provider) -> None:
         """Register a callback returning live (base_ptr, num_bytes) staging buffers."""

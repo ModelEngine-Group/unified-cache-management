@@ -16,7 +16,7 @@ from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 
 from . import native_cache, verifier
 from .parallel import init_groups, inspect_local_coords, worker_handshake
-from .run import _find_ucm_connector, worker_options
+from .run import worker_options
 
 
 @dataclass
@@ -43,7 +43,7 @@ def _build_worker_kv_runtime(
 
     worker = get_kv_transfer_group()
     if connector_version == "v2":
-        _find_ucm_connector(worker).connector_worker._device = None
+        worker.connector_worker._device = None
 
     runner_kv = get_kv_connector(engine, views)
 
@@ -145,6 +145,11 @@ class ModelCheckWorker(WorkerBase):
         specs, self.head_partitions, self.draft_names = native_cache.collect_specs(
             self.vllm_config, self.model, self.args.connector
         )
+        # vLLM can merge full and windowed layers into one FullAttentionSpec.
+        # A stored None explicitly marks a full-attention layer.
+        self.layer_windows = {
+            name: getattr(spec, "sliding_window", None) for name, spec in specs.items()
+        }
         return specs
 
     def set_workload(self, tokens, batch):
@@ -193,7 +198,7 @@ class ModelCheckWorker(WorkerBase):
         else:
             from ucm.store.pipeline.connector import UcmPipelineStore
 
-            inner = _find_ucm_connector(self.runtime.worker).connector
+            inner = self.runtime.worker.connector
             if not isinstance(inner.store, UcmPipelineStore):
                 raise RuntimeError("Native mode requires a real UcmPipelineStore")
             pipeline = inner.connector_configs[0]["ucm_connector_config"][
@@ -232,8 +237,7 @@ class ModelCheckWorker(WorkerBase):
         return worker_handshake(self.runtime.worker, self.coords, self.args)
 
     def connector_chunk_size(self):
-        connector = _find_ucm_connector(self.runtime.worker)
-        return int(connector.connector_worker.layout.spec.chunk_size)
+        return int(self.runtime.worker.connector_worker.layout.spec.chunk_size)
 
     def begin_phase(self, phase, expected_hit):
         self.phase = phase
@@ -273,10 +277,8 @@ class ModelCheckWorker(WorkerBase):
                 )
                 return
 
-    def _verify(self, tables, end, draft):
-        if draft in self.checked:
-            return
-        slices, size = verifier.verify_cold_vs_hot(
+    def _plan_hot_load(self, tables, end, draft):
+        return verifier.plan_hot_load(
             self.config,
             self.cold_snapshots,
             self.cold_tables,
@@ -293,9 +295,13 @@ class ModelCheckWorker(WorkerBase):
             ),
             require_state_targets=self.native_v1,
             cold_state_blocks=self.state_blocks,
+            layer_windows=self.layer_windows,
             draft_layer_names=self.draft_names,
             draft=draft,
         )
+
+    def _finish_hot_load(self, plan, tables, draft):
+        slices, size = plan.finish()
         self.verified_slices += slices
         self.verified_bytes += size
         if self.args.verify_load_guards:
@@ -312,18 +318,26 @@ class ModelCheckWorker(WorkerBase):
 
         connector = get_kv_transfer_group()
         requests = output.model_check_requests
+        plan = None
+        if self.phase == "hot" and draft not in self.checked:
+            for req_id, start, end, tables, _ in requests:
+                if req_id.startswith("hot-") and start == self.expected_hit:
+                    plan = self._plan_hot_load(tables, end, draft)
+                    break
+
         names = [name for name in self.views if (name in self.draft_names) == draft]
         for group in _forward_layers(names, self.native_v1):
             for name in group:
                 connector.wait_for_layer_load(name)
-                if self.prefill is not None and self.phase != "hot":
+                if plan is not None:
+                    # Real attention consumes KV here, before another hook can fix it.
+                    plan.verify_layer(name)
+                elif self.prefill is not None and self.phase != "hot":
                     self.prefill.write_layer(name, requests)
             for name in group:
                 connector.save_kv_layer(name, self.views[name], None)
-        if self.phase == "hot":
-            for req_id, start, end, tables, _ in requests:
-                if req_id.startswith("hot-") and start == self.expected_hit:
-                    self._verify(tables, end, draft)
+        if plan is not None:
+            self._finish_hot_load(plan, tables, draft)
 
     def execute_model(self, scheduler_output):
         from vllm.forward_context import set_forward_context

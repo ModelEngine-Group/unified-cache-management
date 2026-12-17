@@ -37,8 +37,24 @@ export PYTHONPATH="$PWD/toolkit:$PWD${PYTHONPATH:+:$PYTHONPATH}"
 4. `verifier.py` snapshots the cold prefix, including the State checkpoint
    handed off by the Scheduler. Changing token 0 must produce zero external
    hits. For the hot request the harness clears local prefix reuse, fills KV
-   with `0xA5`, checks the exact external hit length, and compares the restored
-   native slices byte for byte against the snapshot.
+   with `0xA5` and checks the exact external hit length.
+5. Before a hot forward, the worker plans the required slices from the native
+   block tables. It keeps each layer's original window even when vLLM merges
+   full and sliding-window layers into one group. Full attention checks the
+   entire hit. Sliding attention permits evicted blocks outside its live tail.
+   Missing, repeated or invalid required attention blocks fail the run.
+6. Each `wait_for_layer_load()` must return with that layer's KV ready for
+   attention. The worker compares the bytes immediately, then checks coverage
+   and reads the slices again at the end of the target or draft forward to
+   catch later overwrites. The reported slice and byte counts include each
+   planned slice once.
+
+Run the CPU verifier regressions with PyTorch, NumPy and pytest. They use
+small synthetic block tables and require no vLLM installation or model files.
+
+```bash
+python -m pytest -q toolkit/tests/test_vllm_model_check_verifier.py
+```
 
 ## Deployment cases
 
@@ -55,9 +71,9 @@ stay at 1. DCP shares TP ranks. The tables show the sizes used by the tests.
 
 The runner enables EP within the replica where requested. It uses local
 processes, short aligned prompts, simulated layer writes and prefix
-caching. A disaggregated Prefill case uses the producer role and a mock P/D
-handshake alongside UCM. Colocated cases use UCM alone. These checks exclude
-cross-replica EP, multi-host transport and device inference.
+caching. All cases use a single UCMConnector with `kv_role=kv_both` to save
+and reload KV. The platform recipes supply the model and parallel settings.
+These checks exclude cross-replica EP, multi-host transport and device inference.
 
 The last PP stage loads the draft model on meta. In vLLM 0.34 it runs the
 target hooks, checks restored target KV, calls `finish_forward()` and collects
@@ -110,7 +126,7 @@ command stay disabled.
 
 | Capability | Selected examples |
 | --- | --- |
-| 9.0 (H200) | GLM-5.3 TP8 MTP5, GLM-5.3-Flash PD Prefill TP4 MTP5, MiniMax-M3 TP8 and TP8+EP, MiniMax-M3.1-Flash TP8, DeepSeek-V4-Flash TP8 DSpark7, DeepSeek-V4.1-Flash TP4, Qwen3.8-Flash-Next TP8+EP MTP3 |
+| 9.0 (H200) | GLM-5.3 TP8 MTP5, GLM-5.3-Flash TP4 MTP5, MiniMax-M3 TP8 and TP8+EP, MiniMax-M3.1-Flash TP8, DeepSeek-V4-Flash TP8 DSpark7, DeepSeek-V4.1-Flash TP4, Qwen3.8-Flash-Next TP8+EP MTP3 |
 | 10.0 (B200 / GB200) | GLM-5.3 TP8 MTP5, GLM-5.3-Flash TP4 MTP5, MiniMax-M3-NVFP4 TP8 EAGLE3/3, MiniMax-M3.1-Flash TP4 DSpark7, Kimi-K3 TP4 PP2 |
 | 10.3 (GB300) | Qwen3.8-27B-FP8 TP4, Qwen3.8-Flash-Next TP4+EP MTP3 |
 
@@ -123,7 +139,7 @@ python -m ucm_toolkit.tools.vllm_model_check.fetch_models \
 ```
 
 This fetches A2/A3 target metadata and writes `<out>/manifest.json`.
-Use `--models` with the following extra aliases for each Prefill profile. Reuse
+Use `--models` with the following extra aliases for each Ascend profile. Reuse
 the same output directory to add them to the existing manifest.
 
 ```bash

@@ -141,15 +141,6 @@ def parse_args(argv: list[str] | None = None):
         help="UCM connector generation to test (default: v1)",
     )
     parser.add_argument(
-        "--multi-connector",
-        choices=("none", "pd-first", "ucm-first"),
-        default="none",
-        help=(
-            "wrap UCMConnector inside vLLM MultiConnector with a sibling P/D "
-            "handshake connector (default: none; 'pd-first' mimics Mooncake + UCM)"
-        ),
-    )
-    parser.add_argument(
         "--model",
         required=True,
         type=Path,
@@ -245,9 +236,6 @@ def parse_args(argv: list[str] | None = None):
     )
     parser.add_argument("--chunk-size", type=int, help="optional v2 UCM chunk size")
     parser.add_argument("--ucm-config", type=Path, help="optional custom UCM YAML")
-    parser.add_argument(
-        "--kv-role", choices=("kv_both", "kv_producer"), default="kv_both"
-    )
     parser.add_argument("--dtype", default="auto")
     parser.add_argument("--quantization", help="model weight quantization")
     parser.add_argument("--kv-cache-dtype", default="auto")
@@ -381,17 +369,6 @@ def parse_args(argv: list[str] | None = None):
                 "Cache|Posix" if args.pp > 1 else "Cache"
             )
     return args
-
-
-def _find_ucm_connector(connector):
-    """Unwrap MultiConnector to locate the UCMConnector child."""
-    if hasattr(connector, "sub_connectors"):
-        for child in connector.sub_connectors:
-            if type(child).__name__ == "UCMConnector" or hasattr(
-                child, "connector_worker"
-            ):
-                return child
-    return connector
 
 
 def _make_request(core, phase, prompt):
@@ -533,7 +510,7 @@ def _roundtrip(core, args, cleanup, backing):
             f"ucm_patched={getattr(splitter, '_ucm_prefill_alignment_patched', False)}",
             flush=True,
         )
-    connector = _find_ucm_connector(scheduler.connector)
+    connector = scheduler.connector
     if args.connector == "v1":
         connector_block = connector.get_block_size() or scheduler.block_size
     else:
@@ -557,27 +534,9 @@ def _roundtrip(core, args, cleanup, backing):
             f"aligned batch {batch} (alignment={alignment})"
         )
     world_size = engine.parallel_config.world_size
-    if args.multi_connector != "none":
-        from .mock_pd_connector import MockPDHandshakeConnector
-
-        sibling = next(
-            c
-            for c in scheduler.connector.sub_connectors
-            if isinstance(c, MockPDHandshakeConnector)
-        )
-        metadata = sibling.received_handshake_metadata or {}
-        if len(metadata) != world_size or {
-            entry.world_rank for entry in metadata.values()
-        } != set(range(world_size)):
-            raise AssertionError("P/D sibling missed worker handshakes")
 
     dcp_dump_ranks = None
-    if (
-        backing is not None
-        and args.connector == "v1"
-        and args.dcp > 1
-        and args.multi_connector == "none"
-    ):
+    if backing is not None and args.connector == "v1" and args.dcp > 1:
         from ucm.integration.vllm.ucm_connector import UCMCPConnector
 
         if (

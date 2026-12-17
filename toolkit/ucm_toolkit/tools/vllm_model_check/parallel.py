@@ -159,17 +159,11 @@ def worker_handshake(worker, coords, args):
     """EngineCore merges these dicts across PP stages and PCP ranks."""
     metadata = worker.get_handshake_metadata()
     if metadata is None:
-        if (
-            not args.expect_reject
-            and args.connector == "v1"
-            and (args.multi_connector != "none" or args.pp > 1)
-        ):
+        if not args.expect_reject and args.connector == "v1" and args.pp > 1:
             raise AssertionError(f"Missing handshake from rank {coords.world_rank}")
         return None
-    children = getattr(metadata, "metadata", ())
-    for item in (metadata, *(children if isinstance(children, tuple) else ())):
-        if getattr(item, "world_rank", coords.world_rank) != coords.world_rank:
-            raise AssertionError(f"Wrong handshake rank for worker {coords.world_rank}")
+    if getattr(metadata, "world_rank", coords.world_rank) != coords.world_rank:
+        raise AssertionError(f"Wrong handshake rank for worker {coords.world_rank}")
 
     if coords.pcp_size > 1 and (
         args.platform.startswith("ascend") or args.connector == "v2"
