@@ -918,13 +918,19 @@ class KVCacheGroupManager:
         group_block_ids: list[list[bytes]],
         lookup_on_prefix: Callable[[list[bytes]], int],
         lookup_all: Callable[[list[bytes]], list[bool]],
-    ) -> tuple[int, int, list[bytes]]:
+    ) -> tuple[int, int, list[bytes], int]:
         """Two-stage HLA lookup using precomputed per-group hashes.
 
         Stage 1 finds the full-attention prefix cap. Stage 2 walks candidate
         LCM boundaries from right to left and accepts only a position where
         every mamba/PLE state group exists. Returns (external_hit_tokens,
-        external_hit_lcm_blocks, mamba_prefetch_hashes for GC heat update).
+        external_hit_lcm_blocks, mamba_prefetch_hashes for GC heat update,
+        fa_cap_tokens).
+
+        fa_cap_tokens is stage 1's cap alone, LCM-aligned. It is returned
+        even when stage 2 finds no state, so a partial-hit caller can probe
+        the tail from it; such a hit still needs the FA tail key and the
+        state at that tail boundary.
         """
         assert len(group_block_ids) == self.num_groups, (
             f"group_block_ids length {len(group_block_ids)} does not match "
@@ -935,21 +941,22 @@ class KVCacheGroupManager:
             f"lcm_block_size={self.lcm_block_size}"
         )
 
-        external_hit_tokens = self.lookup_full_attention_group(
+        fa_cap_tokens = self.lookup_full_attention_group(
             num_computed_tokens,
             group_block_ids,
             lookup_on_prefix,
         )
-        assert external_hit_tokens is not None
-        if external_hit_tokens <= 0:
-            return 0, 0, []
+        assert fa_cap_tokens is not None
+        if fa_cap_tokens <= 0:
+            return 0, 0, [], 0
 
-        total_hit_tokens = num_computed_tokens + external_hit_tokens
+        total_hit_tokens = num_computed_tokens + fa_cap_tokens
         if not self.state_groups:
             return (
-                external_hit_tokens,
-                external_hit_tokens // self.lcm_block_size,
+                fa_cap_tokens,
+                fa_cap_tokens // self.lcm_block_size,
                 [],
+                fa_cap_tokens,
             )
 
         best_pos: Optional[int] = None
@@ -977,10 +984,10 @@ class KVCacheGroupManager:
                     f"{type(e).__name__}: {e}"
                 )
                 _record_counter("connector_lookup_errors_total")
-                return 0, 0, []
+                return 0, 0, [], 0
 
         if best_pos is None:
-            return 0, 0, []
+            return 0, 0, [], fa_cap_tokens
         external_hit_tokens = best_pos - num_computed_tokens
 
         # Collect mamba state hashes for GC heat update.
@@ -1001,6 +1008,7 @@ class KVCacheGroupManager:
             external_hit_tokens,
             external_hit_tokens // self.lcm_block_size,
             mamba_prefetch_hashes,
+            fa_cap_tokens,
         )
 
     def lookup_external_hit_tokens_pp(
@@ -1010,12 +1018,15 @@ class KVCacheGroupManager:
         stage_ids: Callable[[int, list[bytes]], list[bytes]],
         lookup_on_prefix: Callable[[list[bytes]], int],
         lookup_all: Callable[[list[bytes]], list[bool]],
-    ) -> tuple[int, int, list[bytes]]:
+    ) -> tuple[int, int, list[bytes], int]:
         """Find a full-attention and state checkpoint shared by every PP stage.
 
         Each owning stage answers for its own re-keyed blocks: ``stage_ids``
         maps context ids to the given stage's tp0 keys, so the lookup
         callbacks only ever see ids already in one stage's namespace.
+
+        Returns the same four values as ``lookup_external_hit_tokens``;
+        fa_cap_tokens is the smallest full-attention cap across the stages.
         """
         assert len(group_block_ids) == self.num_groups, (
             f"group_block_ids length {len(group_block_ids)} does not match "
@@ -1046,10 +1057,10 @@ class KVCacheGroupManager:
         caps = [future.result() for future in futures]
         caps = [cap for cap in caps if cap is not None]
         if not caps:
-            return 0, 0, []
+            return 0, 0, [], 0
         fa_cap = min(caps)
         if fa_cap <= 0:
-            return 0, 0, []
+            return 0, 0, [], 0
 
         best_pos: Optional[int] = None
         for pos in range(
@@ -1080,9 +1091,9 @@ class KVCacheGroupManager:
                     f"PP state lookup error at position {pos}. {type(e).__name__}: {e}"
                 )
                 _record_counter("connector_lookup_errors_total")
-                return 0, 0, []
+                return 0, 0, [], 0
         if best_pos is None:
-            return 0, 0, []
+            return 0, 0, [], fa_cap
 
         external_hit_tokens = best_pos - num_computed_tokens
         prefetch_hashes: list[bytes] = []
@@ -1101,6 +1112,7 @@ class KVCacheGroupManager:
             external_hit_tokens,
             external_hit_tokens // self.lcm_block_size,
             prefetch_hashes,
+            fa_cap,
         )
 
     def lookup_external_partial_hit(
@@ -2645,7 +2657,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         num_computed_tokens: int,
         group_block_ids: list[list[bytes]],
         request_id: str,
-    ) -> tuple[int, int, list[bytes]]:
+    ) -> tuple[int, int, list[bytes], int]:
         """Dispatch to non-PP or PP-wide common-state lookup."""
         if not self._is_pp:
             return self.group_manager.lookup_external_hit_tokens(
@@ -2917,14 +2929,18 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         else:
             lookup_block_ids = group_ucm_block_ids
 
-        external_hit_tokens, external_hit_lcm_blocks, mamba_prefetch_hashes = (
-            self._lookup_all_stages(
-                num_computed_tokens, lookup_block_ids, request.request_id
-            )
+        (
+            external_hit_tokens,
+            external_hit_lcm_blocks,
+            mamba_prefetch_hashes,
+            fa_cap_tokens,
+        ) = self._lookup_all_stages(
+            num_computed_tokens, lookup_block_ids, request.request_id
         )
         resume_tokens = num_computed_tokens + external_hit_tokens
         group_load_keys: dict[int, bytes] = {}
         if self.group_manager.enable_partial:
+            verified_hit_tokens = external_hit_tokens
             (
                 external_hit_tokens,
                 group_load_keys,
@@ -2932,10 +2948,24 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             ) = self._lookup_all_stages_for_partial_block(
                 request,
                 num_computed_tokens,
-                external_hit_tokens,
+                verified_hit_tokens,
                 recompute_tokens,
                 group_ucm_block_ids,
             )
+            if not group_load_keys and fa_cap_tokens > verified_hit_tokens:
+                (
+                    external_hit_tokens,
+                    group_load_keys,
+                    selected_state_keys,
+                ) = self._lookup_all_stages_for_partial_block(
+                    request,
+                    num_computed_tokens,
+                    fa_cap_tokens,
+                    recompute_tokens,
+                    group_ucm_block_ids,
+                )
+            if not group_load_keys:
+                external_hit_tokens = verified_hit_tokens
             if group_load_keys:
                 resume_tokens = num_computed_tokens + external_hit_tokens
                 external_hit_lcm_blocks = (

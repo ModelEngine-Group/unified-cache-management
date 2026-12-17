@@ -110,6 +110,7 @@ def hla():
             "compute_mamba_align_state_hash_at_boundary",
             "lookup_full_attention_group",
             "lookup_external_hit_tokens",
+            "lookup_external_hit_tokens_pp",
             "lookup_external_partial_hit",
         },
         "HybridLinearAttentionLayout": {
@@ -3659,6 +3660,203 @@ def test_get_num_new_matched_tokens_partial_is_opt_in(hla, partial_enabled):
         0: target[12],
         1: target_states[0],
         2: target_states[1],
+    }
+
+
+def _lookup_connector(hla, manager, available):
+    connector = hla.UCMHybridLinearAttentionConnector()
+    connector.group_manager = manager
+    connector._pending_async_load_dispatches = {}
+    connector._async_load_req_ids = set()
+    connector.persist_token_threshold = 0
+    connector._get_full_hit_recompute_tokens = lambda: 1
+    connector._vllm_config = SimpleNamespace(
+        speculative_config=None, num_hash_lookahead_tokens=0
+    )
+    connector._rank_consistency = SimpleNamespace(
+        lookup_on_prefix=lambda _store, keys: _prefix_lookup(available, keys),
+        lookup_all=lambda _store, keys: [key in available for key in keys],
+    )
+    connector.store = object()
+    connector._is_pp = False
+    connector.enable_record_traces = False
+    connector.is_mla = True
+    connector.tp_size = 1
+    connector.use_layerwise = False
+    connector._prefetch_direct_hit_key_hotness = MagicMock()
+    connector.dcp_world_size = 1
+    connector.pp_size = 1
+    connector._stage_hashers = {}
+    connector.requests_meta = {}
+    return connector
+
+
+def _lookup_request(token_count):
+    request = _hash_request(token_count)
+    request.request_id = "req"
+    request.status = "RUNNING"
+    request.max_tokens = 1
+    return request
+
+
+def test_full_lookup_reports_fa_cap_when_no_lcm_state(hla):
+    manager = _partial_manager(hla)
+    request = _hash_request(24)
+    full_hashes = manager.compute_all_group_block_ids(request)
+    available = {full_hashes[0][0], full_hashes[0][1]}
+
+    miss = manager.lookup_external_hit_tokens(
+        0,
+        full_hashes,
+        lambda keys: _prefix_lookup(available, keys),
+        lambda keys: [key in available for key in keys],
+    )
+    assert miss == (0, 0, [], 16)
+
+    available.update(
+        manager.compute_mamba_align_state_hash(group, 16, full_hashes)
+        for group in manager.state_groups
+    )
+    hit = manager.lookup_external_hit_tokens(
+        0,
+        full_hashes,
+        lambda keys: _prefix_lookup(available, keys),
+        lambda keys: [key in available for key in keys],
+    )
+    assert hit[0] == 16
+    assert hit[1] == 2
+    assert hit[3] == 16
+
+
+def test_pp_full_lookup_reports_fa_cap_when_no_lcm_state(hla):
+    manager = _partial_manager(hla)
+    manager.owner_stages = {0: [0, 1], 1: [0], 2: [1]}
+    manager._owned_group_ids_by_stage = {0: {0, 1}, 1: {0, 2}}
+    manager._full_attn_stages = [0, 1]
+    manager._lookup_pool = SimpleNamespace(
+        submit=lambda fn, *args: SimpleNamespace(result=lambda: fn(*args))
+    )
+    request = _hash_request(24)
+    full_hashes = manager.compute_all_group_block_ids(request)
+
+    def stage_ids(stage, keys):
+        return [f"stage-{stage}:".encode() + key for key in keys]
+
+    available = {
+        staged
+        for stage in (0, 1)
+        for key in full_hashes[0][:2]
+        for staged in stage_ids(stage, [key])
+    }
+
+    hit = manager.lookup_external_hit_tokens_pp(
+        0,
+        full_hashes,
+        stage_ids,
+        lambda keys: _prefix_lookup(available, keys),
+        lambda keys: [key in available for key in keys],
+    )
+
+    assert hit == (0, 0, [], 16)
+
+
+def test_partial_lookup_probes_tail_from_fa_cap_without_lcm_state(hla):
+    manager = _partial_manager(hla)
+    request = _lookup_request(24)
+    full_hashes, partial_hashes = _full_and_tail_hashes(manager, request)
+    state_at_20 = _target_state_keys(manager, 20, full_hashes, partial_hashes[0])
+    available = {
+        full_hashes[0][0],
+        full_hashes[0][1],
+        *partial_hashes[0].values(),
+        *state_at_20,
+    }
+    connector = _lookup_connector(hla, manager, available)
+
+    external, load_async = connector.get_num_new_matched_tokens(request, 0)
+
+    assert external == 20
+    assert load_async
+    meta = connector.requests_meta["req"]
+    assert meta.token_processed == 20
+    assert meta.total_hit_block_num == 3
+    assert meta.group_load_keys == {
+        0: partial_hashes[0][20],
+        1: state_at_20[0],
+        2: state_at_20[1],
+    }
+
+
+def test_fa_cap_without_tail_state_is_not_a_hit(hla):
+    manager = _partial_manager(hla)
+    request = _lookup_request(24)
+    full_hashes, partial_hashes = _full_and_tail_hashes(manager, request)
+    available = {full_hashes[0][0], full_hashes[0][1], *partial_hashes[0].values()}
+    connector = _lookup_connector(hla, manager, available)
+
+    external, load_async = connector.get_num_new_matched_tokens(request, 0)
+
+    assert external == 0
+    assert not load_async
+    meta = connector.requests_meta["req"]
+    assert meta.token_processed == 0
+    assert meta.total_hit_block_num == 0
+    assert meta.group_load_keys == {}
+
+
+def test_partial_disabled_ignores_the_fa_cap(hla):
+    manager = _partial_manager(hla)
+    manager.enable_partial = False
+    request = _lookup_request(24)
+    full_hashes, partial_hashes = _full_and_tail_hashes(manager, request)
+    available = {
+        full_hashes[0][0],
+        full_hashes[0][1],
+        *partial_hashes[0].values(),
+        *_target_state_keys(manager, 20, full_hashes, partial_hashes[0]),
+    }
+    connector = _lookup_connector(hla, manager, available)
+
+    external, load_async = connector.get_num_new_matched_tokens(request, 0)
+
+    assert external == 0
+    assert not load_async
+    meta = connector.requests_meta["req"]
+    assert meta.token_processed == 0
+    assert meta.total_hit_block_num == 0
+    assert meta.group_partial_block_ids == [{}, {}, {}]
+    assert meta.group_load_keys == {}
+
+
+def test_partial_lookup_keeps_the_verified_base_hit(hla):
+    manager = _partial_manager(hla)
+    request = _lookup_request(20)
+    producer = _hash_request(14)
+    full_hashes, partial_hashes = _full_and_tail_hashes(manager, request)
+    producer_full, producer_partial = _full_and_tail_hashes(manager, producer)
+    assert full_hashes[0][0] == producer_full[0][0]
+    producer_states = _partial_state_keys(manager, 12, producer_full, producer_partial)
+    available = {
+        full_hashes[0][0],
+        full_hashes[0][1],
+        *_partial_state_keys(manager, 8, full_hashes, [{}, {}, {}]),
+        *producer_partial[0].values(),
+        *producer_states,
+        *partial_hashes[0].values(),
+        *_target_state_keys(manager, 18, full_hashes, partial_hashes[0]),
+    }
+    connector = _lookup_connector(hla, manager, available)
+
+    external, load_async = connector.get_num_new_matched_tokens(request, 0)
+
+    assert external == 12
+    assert load_async
+    meta = connector.requests_meta["req"]
+    assert meta.token_processed == 12
+    assert meta.group_load_keys == {
+        0: producer_partial[0][12],
+        1: producer_states[0],
+        2: producer_states[1],
     }
 
 
