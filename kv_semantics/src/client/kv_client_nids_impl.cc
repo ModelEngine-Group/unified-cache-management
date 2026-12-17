@@ -835,28 +835,27 @@ void KvClientNidsImpl::ProcessEntryTask(const TaskPtr& task)
             bool abandonedDuringSubmit = false;
             {
                 std::lock_guard<std::mutex> lock{task->mutex};
-                // Wait publishes "abandoned" under the same mutex, so exactly one side
-                // owns the ABI task: if it gave up while the call was in flight, the
-                // reaper consumes it now instead of leaving it until shutdown.
+                // Publish the ID and submitted flag together so Wait cannot time out
+                // after we have assigned it responsibility for consuming the ABI task.
                 if (task->abandoned) {
                     abandonedDuringSubmit = true;
                 } else {
                     task->nidsTaskId = nidsTaskId;
+                    task->submitted = true;
                 }
             }
             if (abandonedDuringSubmit) {
                 EnqueueReap(nidsTaskId, count);
-                return;
+            } else {
+                task->cv.notify_all();
             }
-        } else {
-            failure =
-                Status::Error(nids::MapNidsError(code),
-                              std::string(task->opType == OpType::LOAD ? "nids_kv_get_batch"
-                                                                       : "nids_kv_put_batch") +
-                                  " failed: " + nids::NidsContext::Instance().ErrorString(code) +
-                                  ", entries=" + std::to_string(count) +
-                                  " kvnsid=" + std::to_string(task->kvnsid));
+            return;
         }
+        failure = Status::Error(
+            nids::MapNidsError(code),
+            std::string(task->opType == OpType::LOAD ? "nids_kv_get_batch" : "nids_kv_put_batch") +
+                " failed: " + nids::NidsContext::Instance().ErrorString(code) +
+                ", entries=" + std::to_string(count) + " kvnsid=" + std::to_string(task->kvnsid));
     }
 
     {
@@ -870,8 +869,8 @@ void KvClientNidsImpl::ProcessEntryTask(const TaskPtr& task)
             }
         }
         task->submitted = true;
-        // Without a submitted ABI task there is nothing to wait for.
-        if (task->nidsTaskId == kInvalidTaskId) { task->completed = true; }
+        // Empty batches and failed submissions have no ABI task to wait for.
+        task->completed = true;
     }
     task->cv.notify_all();
 
