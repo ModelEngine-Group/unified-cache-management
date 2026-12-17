@@ -84,6 +84,8 @@ const char* log_level_name(LogLevel level)
 // NOLINTBEGIN(huge_method, huge_cyclomatic_complexity)
 int AgentLogger::init(const char* base_dir, const std::string& component)
 {
+    std::lock_guard guard(lock);
+    // Diagnostics must not re-enter this logger while init holds its file lock.
     if (output.is_open()) { output.close(); }
     output.clear();
     if (!base_dir || base_dir[0] == '\0') { return 0; }
@@ -93,19 +95,19 @@ int AgentLogger::init(const char* base_dir, const std::string& component)
     const auto base_status = std::filesystem::status(base_directory, error);
     if (error) {
         AGENT_LOG(
-            this, ::agent::LogLevel::ERROR,
+            nullptr, ::agent::LogLevel::ERROR,
             "failed to inspect log directory " + base_directory.string() + ": " + error.message());
         if (error == std::errc::no_such_file_or_directory) { return 0; }
         if (is_permission_error(error)) { return 0; }
         return AGENT_LOG_ERR_DIRECTORY_READ_FAILED;
     }
     if (!std::filesystem::exists(base_status)) {
-        AGENT_LOG(this, ::agent::LogLevel::ERROR,
+        AGENT_LOG(nullptr, ::agent::LogLevel::ERROR,
                   "log directory does not exist: " + base_directory.string());
         return 0;
     }
     if (!std::filesystem::is_directory(base_status)) {
-        AGENT_LOG(this, ::agent::LogLevel::ERROR,
+        AGENT_LOG(nullptr, ::agent::LogLevel::ERROR,
                   "log path is not a directory: " + base_directory.string());
         return AGENT_LOG_ERR_PATH_NOT_DIRECTORY;
     }
@@ -113,7 +115,7 @@ int AgentLogger::init(const char* base_dir, const std::string& component)
     const auto directory = base_directory / component;
     const auto status = std::filesystem::status(directory, error);
     if (error && error != std::errc::no_such_file_or_directory) {
-        AGENT_LOG(this, ::agent::LogLevel::ERROR,
+        AGENT_LOG(nullptr, ::agent::LogLevel::ERROR,
                   "failed to inspect component log directory " + directory.string() + ": " +
                       error.message());
         if (is_permission_error(error)) { return AGENT_LOG_ERR_PERMISSION_DENIED; }
@@ -123,14 +125,14 @@ int AgentLogger::init(const char* base_dir, const std::string& component)
         error.clear();
         std::filesystem::create_directory(directory, error);
         if (error) {
-            AGENT_LOG(this, ::agent::LogLevel::ERROR,
+            AGENT_LOG(nullptr, ::agent::LogLevel::ERROR,
                       "failed to create component log directory " + directory.string() + ": " +
                           error.message());
             if (is_permission_error(error)) { return AGENT_LOG_ERR_PERMISSION_DENIED; }
             return AGENT_LOG_ERR_COMPONENT_CREATE_FAILED;
         }
     } else if (!std::filesystem::is_directory(status)) {
-        AGENT_LOG(this, ::agent::LogLevel::ERROR,
+        AGENT_LOG(nullptr, ::agent::LogLevel::ERROR,
                   "component log path is not a directory: " + directory.string());
         return AGENT_LOG_ERR_PATH_NOT_DIRECTORY;
     }
@@ -158,7 +160,7 @@ int AgentLogger::open_next_log(const std::filesystem::path& directory, const std
         }
     }
     if (error) {
-        AGENT_LOG(this, ::agent::LogLevel::ERROR,
+        AGENT_LOG(nullptr, ::agent::LogLevel::ERROR,
                   "failed to inspect log directory " + directory.string() + ": " + error.message());
         if (error == std::errc::no_such_file_or_directory) {
             return AGENT_LOG_ERR_DIRECTORY_NOT_FOUND;
@@ -173,7 +175,7 @@ int AgentLogger::open_next_log(const std::filesystem::path& directory, const std
     while (logs.size() >= 20) {
         std::filesystem::remove(logs.front().second, error);
         if (error) {
-            AGENT_LOG(this, ::agent::LogLevel::ERROR,
+            AGENT_LOG(nullptr, ::agent::LogLevel::ERROR,
                       "failed to remove old log " + logs.front().second.string() + ": " +
                           error.message());
             if (is_permission_error(error)) { return AGENT_LOG_ERR_PERMISSION_DENIED; }
@@ -186,7 +188,8 @@ int AgentLogger::open_next_log(const std::filesystem::path& directory, const std
     output.open(path, std::ios::out | std::ios::trunc);
     if (!output) {
         const int error_number = errno ? errno : EIO;
-        AGENT_LOG(this, ::agent::LogLevel::ERROR, "failed to open log file " + path.string());
+        AGENT_LOG(nullptr, ::agent::LogLevel::ERROR,
+                  "failed to open log file " + path.string());
         if (error_number == EACCES || error_number == EPERM) {
             return AGENT_LOG_ERR_PERMISSION_DENIED;
         }

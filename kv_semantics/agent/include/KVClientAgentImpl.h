@@ -33,6 +33,7 @@ public:
     virtual std::vector<std::string> get_all_ns_names() const = 0;
     virtual int start_view_refresh() = 0;
     virtual int stop_view_refresh() = 0;
+    virtual void shutdown() = 0;
 };
 
 std::unique_ptr<KVClientAgentImpl> create_kv_client_agent();
