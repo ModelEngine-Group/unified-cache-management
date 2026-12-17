@@ -1,5 +1,6 @@
 """Store V2 adapter for the SGLang direct linker."""
 
+import logging
 from array import array
 from collections import OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -9,7 +10,7 @@ from importlib import import_module
 from itertools import count
 from pathlib import Path
 from threading import Lock, RLock
-from time import sleep
+from time import perf_counter, sleep
 
 import yaml
 
@@ -127,6 +128,12 @@ class _LookupProgress:
     hit_pages: int
 
 
+class _TimedLoadCompletion(Future):
+    def set_result(self, result):
+        self.observed_at = perf_counter()
+        super().set_result(result)
+
+
 class UcmStoreAdapter:
     def __init__(self, scheduler, worker, *, device_id, set_device):
         self._scheduler = scheduler
@@ -168,6 +175,7 @@ class UcmStoreAdapter:
             )
             for section, transfers in expanded
         )
+        probes = [] if logger.isEnabledFor(logging.INFO) else None
         with self._scheduler.locked():
             previous = self._lookup_progress.pop(rid, None)
             resume_from = 0
@@ -177,19 +185,22 @@ class UcmStoreAdapter:
                 and previous.page_keys == page_keys[: len(previous.page_keys)]
             ):
                 resume_from = previous.hit_pages
+            restarted_sections = 0
             for (section, _), (_, _, policy, tail_pages) in zip(expanded, policies):
                 end = candidates[-1]
                 if policy == "trailing_pages":
                     candidates = self._lookup_trailing(
+                        probes,
                         section.name,
                         section.block_ids(page_keys[:end]),
                         candidates,
                         tail_pages,
                     )
                 else:
-                    boundary, _ = self._lookup_prefix(
-                        section, page_keys[:end], resume_from
+                    boundary, restarted = self._lookup_prefix(
+                        probes, section, page_keys[:end], resume_from
                     )
+                    restarted_sections += int(restarted)
                     candidates = [end for end in candidates if end <= boundary]
                 if not candidates:
                     break
@@ -198,35 +209,64 @@ class UcmStoreAdapter:
                 self._lookup_progress[rid] = _LookupProgress(page_keys, policies, hit_pages)
                 if len(self._lookup_progress) > _LOOKUP_PROGRESS_MAX_REQUESTS:
                     self._lookup_progress.popitem(last=False)
+        if probes:
+            for section, method, hit_from_lower, hits in probes:
+                logger.info(
+                    "[CacheLookup] request_id=%s section=%s probe=%s "
+                    "hit_from_lower=%s hit_block_ids=%s",
+                    rid,
+                    section,
+                    method,
+                    hit_from_lower,
+                    ",".join(block_id.hex() for block_id in hits),
+                )
+        logger.info(
+            "[CacheLookup] request_id=%s query_pages=%d hit_pages=%d "
+            "resume_from_pages=%d restarted_sections=%d",
+            rid,
+            len(page_keys),
+            hit_pages,
+            resume_from,
+            restarted_sections,
+        )
         return candidates
 
-    def _probe_lookup(self, section, method, block_ids):
-        result, _ = self._scheduler.call(method, b"".join(block_ids))
+    def _probe_lookup(self, probes, section, method, block_ids):
+        result, hit_from_lower = self._scheduler.call(method, b"".join(block_ids))
+        if probes is not None:
+            if method == "lookup":
+                hits = [block_id for block_id, hit in zip(block_ids, result) if hit]
+            elif method == "lookup_on_prefix":
+                hits = block_ids[: result + 1]
+            else:
+                hits = block_ids[result : result + 1] if result >= 0 else ()
+            if hits:
+                probes.append((section, method, hit_from_lower, hits))
         return result
 
-    def _lookup_prefix(self, section, page_keys, resume_from):
+    def _lookup_prefix(self, probes, section, page_keys, resume_from):
         # As in the direct linker, resuming assumes pages before the checked
         # boundary are still present. An earlier eviction can surface at load.
         start = resume_from - 1 if 0 < resume_from <= len(page_keys) else 0
         index = self._probe_lookup(
-            section.name, "lookup_on_prefix", section.block_ids(page_keys[start:])
+            probes, section.name, "lookup_on_prefix", section.block_ids(page_keys[start:])
         )
         restarted = start > 0 and index < 0
         if restarted:
             index = self._probe_lookup(
-                section.name, "lookup_on_prefix", section.block_ids(page_keys)
+                probes, section.name, "lookup_on_prefix", section.block_ids(page_keys)
             )
             start = 0
         return start + index + 1, restarted
 
-    def _lookup_trailing(self, section, block_ids, candidates, tail_pages):
+    def _lookup_trailing(self, probes, section, block_ids, candidates, tail_pages):
         if tail_pages == 1:
             # Other sections or ranks may need an earlier snapshot boundary.
             boundaries = set()
             remaining = len(block_ids)
             while remaining:
                 index = self._probe_lookup(
-                    section, "lookup_on_reverse", block_ids[:remaining]
+                    probes, section, "lookup_on_reverse", block_ids[:remaining]
                 )
                 if index < 0:
                     break
@@ -234,7 +274,7 @@ class UcmStoreAdapter:
                 remaining = index
             return [end for end in candidates if end in boundaries]
 
-        hits = self._probe_lookup(section, "lookup", block_ids)
+        hits = self._probe_lookup(probes, section, "lookup", block_ids)
         missing = [0]
         for hit in hits:
             missing.append(missing[-1] + int(not hit))
@@ -275,16 +315,20 @@ class UcmStoreAdapter:
     def schedule_offload_step(self, step, *args):
         self._io_executor.submit(step, *args)
 
-    def submit_load_layer(self, submissions, prerequisite_handle, jobs):
+    def submit_load_layer(self, submissions, prerequisite_handle, jobs, timings=None):
         # Mutate jobs as submissions succeed so the caller can drain partial
         # batches if a later submission in the same layer fails.
+        queued_at = perf_counter() if timings is not None else None
         self._io_executor.submit(
-            self._submit_load_layer, submissions, prerequisite_handle, jobs
+            self._submit_load_layer, submissions, prerequisite_handle, jobs, timings, queued_at
         ).result()
 
-    def _submit_load_layer(self, submissions, prerequisite_handle, jobs):
+    def _submit_load_layer(self, submissions, prerequisite_handle, jobs, timings, queued_at):
+        if timings is not None:
+            started = perf_counter()
+            timings["io_queue_ms"] = (started - queued_at) * 1000
         for arrays, keys in submissions:
-            completion = Future()
+            completion = _TimedLoadCompletion() if timings is not None else Future()
             self._submit_job(
                 self._worker.load,
                 completion,
@@ -293,11 +337,14 @@ class UcmStoreAdapter:
                 prerequisite_handle=prerequisite_handle,
             )
             jobs.append(completion)
+        if timings is not None:
+            timings["io_submit_ms"] = (perf_counter() - started) * 1000
 
     def submit_dump(
-        self, completion, keys, payloads, prerequisite_handle, resources
+        self, completion, keys, payloads, prerequisite_handle, resources, timings=None
     ):
         arrays = pack_dump_payloads(payloads)
+        queued_at = perf_counter() if timings is not None else None
         self._io_executor.submit(
             self._submit_job,
             self._worker.dump,
@@ -306,6 +353,8 @@ class UcmStoreAdapter:
             *arrays,
             resources=resources,
             prerequisite_handle=prerequisite_handle,
+            timings=timings,
+            queued_at=queued_at,
         ).result()
 
     def submit_offload(self, plan, completion):
@@ -319,13 +368,18 @@ class UcmStoreAdapter:
             completion.set_result(False)
 
     def _submit_job(
-        self, submit, completion, *args, resources=None, **kwargs
+        self, submit, completion, *args, resources=None, timings=None, queued_at=None, **kwargs
     ):
+        if timings is not None:
+            started = perf_counter()
+            timings["io_queue_ms"] = (started - queued_at) * 1000
         with self._worker_lock:
             job_id = next(self._job_ids)
             submit(job_id, *args, **kwargs)
             self._jobs[job_id] = (completion, resources)
             self._schedule_poll()
+        if timings is not None:
+            timings["io_submit_ms"] = (perf_counter() - started) * 1000
 
     def _schedule_poll(self):
         if not self._poll_queued:

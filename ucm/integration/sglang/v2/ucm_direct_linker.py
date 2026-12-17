@@ -6,6 +6,7 @@ Supports replicated DSA and DeepSeek V4 device pools.
 
 import hashlib
 import json
+import logging
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack
@@ -13,6 +14,7 @@ from dataclasses import dataclass
 from functools import partial
 from itertools import count, islice
 from threading import Lock
+from time import perf_counter
 
 import torch
 import torch.distributed as dist
@@ -209,11 +211,23 @@ class UcmDirectLinker(UnifiedCacheLinker):
     def lookup(self, rid, transfers):
         """Intersect restorable boundaries across the requested sections."""
         self._check_open()
+        measure = self._owns_scheduler and logger.isEnabledFor(logging.INFO)
+        started = perf_counter() if measure else None
         expanded = self.layout.expand(transfers)
         if not self._owns_scheduler:
             # Peers contribute every boundary to SGLang's rank intersection.
             return list(range(1, len(expanded[0][1][0].keys) + 1)) if expanded else []
+        expanded_at = perf_counter() if measure else None
         boundaries = self.adapter.lookup(rid, expanded)
+        if measure:
+            finished = perf_counter()
+            logger.info(
+                "[LookupTiming] rid=%s sections=%d hit_pages=%d "
+                "layout_expand_ms=%.3f adapter_lookup_ms=%.3f total_ms=%.3f",
+                rid, len(expanded), max(boundaries, default=0),
+                (expanded_at - started) * 1000, (finished - expanded_at) * 1000,
+                (finished - started) * 1000,
+            )
         return boundaries
 
     def load(self, rid, transfers):
@@ -232,8 +246,15 @@ class UcmDirectLinker(UnifiedCacheLinker):
                 for section, transfers in expanded:
                     keys = b"".join(section.block_ids(transfers[0].keys))
                     if self._cache_group is None:
+                        measure = self._owns_scheduler and logger.isEnabledFor(logging.INFO)
+                        started = perf_counter() if measure else None
                         self.adapter.prepare_load(keys)
                         rollback.callback(self.adapter.finish_load, keys, False)
+                        if measure:
+                            logger.info(
+                                "[LoadTiming] rid=%s blocks=%d prepare_load_ms=%.3f",
+                                rid, len(keys) // 16, (perf_counter() - started) * 1000,
+                            )
                     prepared.append((section, transfers, keys))
                 self._pending_loads[rid] = prepared
                 rollback.pop_all()
@@ -274,12 +295,15 @@ class UcmDirectLinker(UnifiedCacheLinker):
         return index
 
     def _start_group_load(self):
+        measure = self._owns_scheduler and logger.isEnabledFor(logging.INFO)
+        started = perf_counter() if measure else None
         pending = self._pending_loads
         keys = b"".join(keys for sections in pending.values() for _, _, keys in sections)
         keys = self._group_load_keys(bool(pending), keys)
         if keys is None:
             return -1
 
+        plan_done = perf_counter() if measure else None
         windows = b""
         error_message = None
         if self._owns_scheduler:
@@ -289,9 +313,19 @@ class UcmDirectLinker(UnifiedCacheLinker):
                     windows = keys
             except Exception as error:
                 error_message = str(error)
+        open_done = perf_counter() if measure else None
         error_message = self._broadcast_group_result(error_message)
+        broadcast_done = perf_counter() if measure else None
 
         index = self.layer_done_counter.update_producer()
+        if measure:
+            logger.info(
+                "[LoadTiming] batch=%s requests=%d blocks=%d open_ok=%s "
+                "plan_ms=%.3f prepare_load_ms=%.3f open_broadcast_ms=%.3f",
+                index, len(pending), len(keys) // 16, error_message is None,
+                (plan_done - started) * 1000, (open_done - plan_done) * 1000,
+                (broadcast_done - open_done) * 1000,
+            )
         self._group_load_windows[index] = windows
         self._pending_loads = {}
         try:
@@ -370,6 +404,9 @@ class UcmDirectLinker(UnifiedCacheLinker):
 
     def _run_load_batch(self, index, pending, events):
         success = False
+        timings = [] if self._owns_scheduler and logger.isEnabledFor(logging.INFO) else None
+        started = perf_counter() if timings is not None else None
+        indices_done = addresses_done = dependencies_done = None
         try:
             with ExitStack() as windows:
                 if self._cache_group is None:
@@ -380,14 +417,32 @@ class UcmDirectLinker(UnifiedCacheLinker):
                             )
                 indices_ready, *forward_events = events
                 indices_ready.synchronize()
+                if timings is not None:
+                    indices_done = perf_counter()
                 prepared = self._prepare_load_batch(pending)
+                if timings is not None:
+                    addresses_done = perf_counter()
                 prerequisite_handle = self._resolve_prerequisite_handle(forward_events)
-                self._load_layers(index, prepared, prerequisite_handle)
+                if timings is not None:
+                    dependencies_done = perf_counter()
+                self._load_layers(index, prepared, prerequisite_handle, timings)
                 success = True
         except Exception as error:
             logger.exception("UCM V2 load batch %s failed", index)
             self.layer_done_counter.fail(index, error)
             return False
+        finally:
+            if timings is not None:
+                logger.info(
+                    "[LoadTiming] batch=%s requests=%d local_io_ok=%s "
+                    "indices_wait_ms=%s section_address_ms=%s forward_wait_ms=%s "
+                    "total_ms=%.3f layers=%s",
+                    index, len(pending), success,
+                    round((indices_done - started) * 1000, 3) if indices_done else None,
+                    round((addresses_done - indices_done) * 1000, 3) if addresses_done else None,
+                    round((dependencies_done - addresses_done) * 1000, 3) if dependencies_done else None,
+                    (perf_counter() - started) * 1000, timings,
+                )
         return True
 
     @staticmethod
@@ -432,11 +487,12 @@ class UcmDirectLinker(UnifiedCacheLinker):
             forward_done.synchronize()
         return handle
 
-    def _load_layers(self, index, prepared, prerequisite_handle):
+    def _load_layers(self, index, prepared, prerequisite_handle, timings=None):
         layer_jobs = []
         next_complete = 0
         try:
             for layer in range(self.layout.num_layers):
+                layer_started = perf_counter() if timings is not None else None
                 submissions = []
                 for pages, token in prepared:
                     arrays = pages.payload_arrays(layer)
@@ -445,17 +501,24 @@ class UcmDirectLinker(UnifiedCacheLinker):
                 jobs = []
                 layer_jobs.append(jobs)
                 # Wait only for submission. Store I/O continues on the backend.
+                layer_timing = None
+                if timings is not None:
+                    layer_timing = {
+                        "layer": layer,
+                        "address_ms": round((perf_counter() - layer_started) * 1000, 3),
+                    }
+                    timings.append(layer_timing)
                 self.adapter.submit_load_layer(
-                    submissions, prerequisite_handle, jobs
+                    submissions, prerequisite_handle, jobs, layer_timing
                 )
                 while next_complete <= layer and all(
                     job.done() for job in layer_jobs[next_complete]
                 ):
-                    self._publish_load_layer(index, next_complete, layer_jobs)
+                    self._publish_load_layer(index, next_complete, layer_jobs, timings)
                     next_complete += 1
 
             for layer in range(next_complete, len(layer_jobs)):
-                self._publish_load_layer(index, layer, layer_jobs)
+                self._publish_load_layer(index, layer, layer_jobs, timings)
         finally:
             # Keep the load window and the destination pages alive until all
             # accepted jobs finish, including after partial submission failure.
@@ -463,11 +526,16 @@ class UcmDirectLinker(UnifiedCacheLinker):
                 for job in jobs:
                     job.result()
 
-    def _publish_load_layer(self, index, layer, layer_jobs):
+    def _publish_load_layer(self, index, layer, layer_jobs, timings):
         results = [job.result() for job in layer_jobs[layer]]
         if not all(results):
             raise RuntimeError(f"Store load failed for layer {layer}")
         self.layer_done_counter.complete(index, layer)
+        if timings is not None and layer_jobs[layer]:
+            observed = max(job.observed_at for job in layer_jobs[layer])
+            timings[layer]["worker_observed_to_ready_ms"] = round(
+                (perf_counter() - observed) * 1000, 3
+            )
 
     def finish_layer_wise_loading(self, counter_index):
         if counter_index < 0:
@@ -684,12 +752,23 @@ class UcmDirectLinker(UnifiedCacheLinker):
         if keys is None:
             return "Cache group could not plan the same dump batch", None
         if keys:
+            measure = self._owns_scheduler and logger.isEnabledFor(logging.INFO)
+            started = perf_counter() if measure else None
+            opened = False
             try:
                 mask = self.adapter.prepare_dump(keys)
                 if len(mask) != len(keys) // 16 or any(bit > 1 for bit in mask):
                     raise ValueError("Invalid Store prepare_dump acceptance mask")
+                opened = True
             except Exception as error:
                 return str(error), None
+            finally:
+                if measure:
+                    logger.info(
+                        "[DumpTiming] batch=%s blocks=%d open_ok=%s prepare_dump_ms=%.3f",
+                        plan.result.batch_id, len(keys) // 16, opened,
+                        (perf_counter() - started) * 1000,
+                    )
             if 0 not in mask:
                 mask = None
             accepted = plan.apply_mask(mask)
@@ -741,9 +820,12 @@ class UcmDirectLinker(UnifiedCacheLinker):
         result.set_result(False)
 
     def _run_dump_batch(self, prepared, events, result):
+        measure = self._owns_scheduler and logger.isEnabledFor(logging.INFO)
+        started = perf_counter() if measure else None
         try:
             indices_ready, *forward_events = events
             indices_ready.synchronize()
+            indices_done = perf_counter() if measure else None
             jobs = []
             for section, transfers, rows, keys in prepared:
                 pages = section.prepare(transfers)
@@ -751,12 +833,21 @@ class UcmDirectLinker(UnifiedCacheLinker):
                 if len(payloads) != len(pages.keys):
                     raise ValueError("Dump payload count does not match object keys")
                 jobs.append((pages, keys, [payloads[row] for row in rows]))
+            addresses_done = perf_counter() if measure else None
             prerequisite_handle = self._resolve_prerequisite_handle(forward_events)
         except Exception:
             logger.exception("UCM V2 dump payload preparation failed")
             self._abort_dump_batch(prepared, result)
             return
 
+        if measure:
+            logger.info(
+                "[DumpTiming] batch=%s sections=%d indices_wait_ms=%.3f "
+                "address_payload_ms=%.3f forward_wait_ms=%.3f",
+                result.batch_id, len(jobs), (indices_done - started) * 1000,
+                (addresses_done - indices_done) * 1000,
+                (perf_counter() - addresses_done) * 1000,
+            )
         remaining = len(jobs)
         if not remaining:
             result.set_result(False)
@@ -777,20 +868,38 @@ class UcmDirectLinker(UnifiedCacheLinker):
         for pages, keys, payloads in jobs:
             write = Future()
             write.add_done_callback(partial(record_write, keys))
+            timings = {} if measure else None
             try:
                 self.adapter.submit_dump(
-                    write, keys, payloads, prerequisite_handle, (pages, events)
+                    write, keys, payloads, prerequisite_handle, (pages, events), timings
                 )
             except Exception:
                 logger.exception("UCM V2 dump submission failed")
                 write.set_result(False)
+            finally:
+                if measure:
+                    logger.info(
+                        "[DumpTiming] batch=%s blocks=%d io_queue_ms=%s io_submit_ms=%s",
+                        result.batch_id, len(keys) // 16,
+                        timings.get("io_queue_ms"), timings.get("io_submit_ms"),
+                    )
 
     def _finish_dump_window(self, keys, success, batch_id):
+        measure = self._owns_scheduler and logger.isEnabledFor(logging.INFO)
+        started = perf_counter() if measure else None
+        closed = False
         try:
             self.adapter.finish_dump(keys, success)
+            closed = True
         except Exception:
             logger.exception("UCM V2 dump completion failed")
             return False
+        finally:
+            if measure:
+                logger.info(
+                    "[DumpTiming] batch=%s write_ok=%s close_ok=%s finish_dump_ms=%.3f",
+                    batch_id, success, closed, (perf_counter() - started) * 1000,
+                )
         # Commit may wake the topology's drain loop, but its plans do not
         # belong to this node and cannot change the node's dump result.
         self._request_store_offload()
