@@ -16,6 +16,7 @@ class SchedulerDump:
     votes: dict[int, bool] = field(default_factory=dict)
     finished: dict[int, bool] = field(default_factory=dict)
     decision: bool | None = None
+    load_blocks: frozenset[int] = field(default_factory=frozenset)
 
 
 class DumpPublications:
@@ -29,18 +30,23 @@ class DumpPublications:
         self.quarantined: dict[bytes, int] = {}
         self.quarantine_epoch = 0
         self.loading: dict[str, int] = {}
-        self.unresolved_requests: set[str] = set()
+        # A worker can report that its staged files have been discarded before
+        # it reports the load result. Keep that dependency independently.
+        self.load_jobs: dict[int, SchedulerDump] = {}
 
     def can_reserve_keys(self, keys: list[bytes]) -> bool:
         return len(self.jobs) < 128 and self.inflight.isdisjoint(keys)
 
     def reserve(
-        self, request_id: str, keys: list[bytes], loading: bool, recoverable=None
+        self,
+        request_id: str,
+        keys: list[bytes],
+        loading: bool,
+        recoverable=None,
+        *,
+        load_blocks=(),
     ) -> int | None:
-        if request_id in self.loading or (
-            keys
-            and (request_id in self.unresolved_requests or not self.can_reserve_keys(keys))
-        ):
+        if request_id in self.loading or (keys and not self.can_reserve_keys(keys)):
             return None
         generation = int.from_bytes(uuid.uuid4().bytes[:8], "big") or 1
         self.jobs[generation] = SchedulerDump(
@@ -52,11 +58,30 @@ class DumpPublications:
                 for key in (keys if recoverable is None else recoverable)
                 if key in self.quarantined
             },
+            load_blocks=frozenset(load_blocks),
         )
         self.inflight.update(keys)
         if loading:
             self.loading[request_id] = generation
+            self.load_jobs[generation] = self.jobs[generation]
         return generation
+
+    def reset_load(self, request_id: str) -> None:
+        generation = self.loading.pop(request_id, None)
+        if generation is None:
+            return
+        self.load_jobs.pop(generation)
+        if job := self.jobs.get(generation):
+            job.decision = False
+
+    def failed_load(self, request_id, votes, invalid_blocks) -> bool:
+        generation = self.loading.get(request_id)
+        job = self.load_jobs.get(generation)
+        return (
+            job is not None
+            and False in votes.get(generation, {}).values()
+            and not job.load_blocks.isdisjoint(invalid_blocks)
+        )
 
     def prefix(self, keys: list[bytes]) -> list[bytes]:
         for index, key in enumerate(keys):
@@ -71,9 +96,15 @@ class DumpPublications:
 
     def update(self, votes, finished):
         for generation, by_rank in votes.items():
-            if job := self.jobs.get(generation):
+            load_job = self.load_jobs.get(generation)
+            if job := load_job or self.jobs.get(generation):
                 for rank, success in by_rank.items():
                     job.votes[rank] = job.votes.get(rank, True) and success
+                if (
+                    load_job and len(job.votes) == self.ranks and all(job.votes.values())
+                ):
+                    self.loading.pop(job.request_id)
+                    del self.load_jobs[generation]
         for generation, by_rank in finished.items():
             job = self.jobs.get(generation)
             if job is None:
@@ -86,12 +117,11 @@ class DumpPublications:
                     if self.quarantined.get(key) == epoch:
                         del self.quarantined[key]
             self.inflight.difference_update(job.keys)
-            if self.loading.get(job.request_id) == generation:
-                self.loading.pop(job.request_id)
             del self.jobs[generation]
 
     def decisions(self, preempted=(), finished=()) -> dict[int, bool]:
-        self.unresolved_requests.difference_update(finished)
+        for request_id in set(finished).union(preempted):
+            self.reset_load(request_id)
         now = time.monotonic()
         for generation, job in self.jobs.items():
             if job.decision is not None:
@@ -104,14 +134,6 @@ class DumpPublications:
                 job.decision = False
             elif len(job.votes) == self.ranks:
                 job.decision = True
-            if job.decision is not None and self.loading.get(job.request_id) == generation:
-                if (
-                    now >= job.deadline
-                    and len(job.votes) < self.ranks
-                    and job.request_id not in finished
-                ):
-                    self.unresolved_requests.add(job.request_id)
-                self.loading.pop(job.request_id)
         return {
             generation: job.decision
             for generation, job in self.jobs.items()

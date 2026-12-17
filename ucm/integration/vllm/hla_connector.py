@@ -44,6 +44,7 @@ from ucm.integration.vllm.ucm_connector import (
     UCMDirectConnector,
     UCMLiteConnector,
     UCMWorkerMetadata,
+    _full_graph_without_layer_hooks,
     _get_store_gc_block_size,
     _get_store_io_sizes,
     _record_counter,
@@ -4655,7 +4656,9 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
         self._submitted_positions.add(pos)
         self._submitted_group_slots.add(pair_key)
 
-    def _wait_layer_load_pair(self, pair_key: tuple[int, int]) -> None:
+    def _wait_layer_load_pair(
+        self, pair_key: tuple[int, int], *, before_forward_use: bool = True
+    ) -> None:
         """Wait and drop one (group, pair)'s per-request load tasks.
 
         Tasks are keyed by pair, not by layer position: several layers can
@@ -4681,7 +4684,7 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
                     layout = self.kv_cache_layout
                     assert isinstance(layout, HybridLinearAttentionLayout)
                     layout.unpack_ple_blocks(ple_ids)
-                if getattr(self, "_use_staged_dump", False):
+                if before_forward_use and getattr(self, "_use_staged_dump", False):
                     generation = metadata.staged_dumps.get(request_id)
                     staged = self._staged_worker_dumps.get(generation)
                     if staged is not None:
@@ -4931,6 +4934,13 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
         # layer two positions ahead.
         self._submit_layer_load(0)
         self._submit_layer_load(1)
+        if getattr(self, "_use_staged_dump", False) and _full_graph_without_layer_hooks(
+            forward_context, kwargs
+        ):
+            # The FULL graph has no Python hooks. Drive the same pair waits
+            # (including PLE unpack) before replay consumes the buffers.
+            for layer_name in self.layer_order:
+                self.wait_for_layer_load(layer_name)
 
     def _wait_ple_on_same_layer(self, layer_name: str) -> None:
         """Wait PLE when this model layer's hook fired but PLE's did not.
@@ -4972,7 +4982,7 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
             )
         for pair_key in pending:
             self._waited_group_slots.add(pair_key)
-            self._wait_layer_load_pair(pair_key)
+            self._wait_layer_load_pair(pair_key, before_forward_use=False)
         ple_load_ids = getattr(self, "_ple_load_ids", None)
         if not ple_load_ids:
             return
@@ -5035,12 +5045,6 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
     def wait_for_save(self) -> None:
         """Layerwise dump: catch up undumped layers, then the max-pair commit."""
         if self.need_load:
-            if getattr(self, "_use_staged_dump", False):
-                metadata = self._get_connector_metadata()
-                for pair, tasks in self.load_tasks.items():
-                    if pair not in self._waited_group_slots:
-                        for request_id in tasks:
-                            self._mark_load_failed(metadata, request_id)
             self._drain_unwaited_loads()
         if self._connector_metadata:
             self._ensure_dump_plan()

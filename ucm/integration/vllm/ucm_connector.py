@@ -454,6 +454,9 @@ class RequestMeta:
     num_token_ids: int = 0
     vllm_block_ids: list[int] = field(default_factory=list)
     token_processed: int = 0
+    engine_request: "Request | None" = field(default=None, kw_only=True, repr=False)
+    recompute_pending: bool = field(default=False, kw_only=True)
+    deferred_dump_blocks: set[int] = field(default_factory=set, kw_only=True)
 
 
 @dataclass
@@ -2458,14 +2461,20 @@ class UCMDirectConnector(KVConnectorBase_V1):
         # state from its previous load attempt before recording a new one.
         self._pending_async_load_dispatches.pop(request.request_id, None)
         self._async_load_req_ids.discard(request.request_id)
-        assert num_computed_tokens % self.block_size == 0
-        hbm_hit_block_num = num_computed_tokens // self.block_size
         if request.status == RequestStatus.PREEMPTED:
             self.requests_meta.pop(request.request_id, None)
             resumed_req_ids = getattr(self, "_resumed_req_ids", None)
             if resumed_req_ids is None:
                 resumed_req_ids = self._resumed_req_ids = set()
             resumed_req_ids.add(request.request_id)
+
+        req_meta = self.requests_meta.get(request.request_id)
+        if req_meta is not None and req_meta.recompute_pending:
+            # A readmitted request must rebuild the failed suffix locally.
+            return 0, False
+
+        assert num_computed_tokens % self.block_size == 0
+        hbm_hit_block_num = num_computed_tokens // self.block_size
 
         if request.request_id not in self.requests_meta:
             assert self.request_block_hasher is not None
@@ -2597,6 +2606,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
             total_hit_block_num=total_hit_block_num,
             num_token_ids=len(request.all_token_ids),
             token_processed=hbm_hit_block_num * self.block_size + external_hit_tokens,
+            engine_request=request if self._dump_publications is not None else None,
         )
 
         load_async = not self.use_layerwise and external_hit_tokens > 0
@@ -2667,6 +2677,9 @@ class UCMDirectConnector(KVConnectorBase_V1):
         new_tokens: int,
         vllm_block_ids: list[int],
         need_load: bool = True,
+        *,
+        full_block_table: bool = False,
+        computed_tokens: int | None = None,
     ) -> RequestDispatchMeta:
         """
         Request Blocks layout:
@@ -2679,6 +2692,16 @@ class UCMDirectConnector(KVConnectorBase_V1):
         ----------------------------------------------------------------------------------------------------
         |                                         scheduled_block_num                                      |
         """
+
+        if req_meta.recompute_pending:
+            req_meta.recompute_pending = False
+            need_load = False
+            if computed_tokens is not None:
+                # Async admission may acquire a local hit or replay a tail
+                # after update_connector_output captured the rollback.
+                req_meta.token_processed = computed_tokens
+            if full_block_table:
+                req_meta.vllm_block_ids.clear()
 
         hbm_hit_block_num = req_meta.hbm_hit_block_num
         total_hit_block_num = req_meta.total_hit_block_num
@@ -2696,15 +2719,22 @@ class UCMDirectConnector(KVConnectorBase_V1):
             ]
             load_vllm_block_ids = vllm_block_ids[hbm_hit_block_num:total_hit_block_num]
 
-        if req_meta.token_processed < req_meta.num_token_ids:
+        if (
+            req_meta.token_processed < req_meta.num_token_ids
+            or req_meta.deferred_dump_blocks
+        ):
             start_idx = req_meta.token_processed // self.block_size
-            dump_block_start = start_idx
             # Lookahead hashes stop one block early when the prompt tail cannot
             # complete a key; keep the key and block slices on the same end.
             end_idx = min(
                 (req_meta.token_processed + new_tokens) // self.block_size,
                 len(ucm_block_ids) // self.cp_world_size,
             )
+            if req_meta.deferred_dump_blocks:
+                start_idx, end_idx = self._take_deferred_dump_range(
+                    req_meta, start_idx, end_idx
+                )
+            dump_block_start = start_idx
             dump_ucm_block_ids = ucm_block_ids[
                 start_idx * self.cp_world_size : end_idx * self.cp_world_size
             ]
@@ -2724,6 +2754,26 @@ class UCMDirectConnector(KVConnectorBase_V1):
             (dump_ucm_block_ids, dump_vllm_block_ids),
             dump_block_start=dump_block_start,
         )
+
+    def _take_deferred_dump_range(self, req_meta, start, end) -> tuple[int, int]:
+        pending = req_meta.deferred_dump_blocks
+        pending.update(range(start, end))
+        inflight = self._dump_publications.inflight
+        ready = []
+        for block in sorted(pending):
+            if ready and block != ready[-1] + 1:
+                break
+            key_start = block * self.cp_world_size
+            keys = req_meta.ucm_block_ids[key_start : key_start + self.cp_world_size]
+            if not inflight.isdisjoint(keys):
+                if ready:
+                    break
+                continue
+            ready.append(block)
+        if not ready:
+            return end, end
+        pending.difference_update(ready)
+        return ready[0], ready[-1] + 1
 
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput
@@ -2756,6 +2806,8 @@ class UCMDirectConnector(KVConnectorBase_V1):
                     scheduler_output.num_scheduled_tokens[request_id],
                     vllm_block_ids,
                     need_load=request_id not in self._async_load_req_ids,
+                    full_block_table=True,
+                    computed_tokens=getattr(request, "num_computed_tokens", None),
                 )
 
         # for cached request, there are 3 situation:
@@ -2771,6 +2823,9 @@ class UCMDirectConnector(KVConnectorBase_V1):
             # preemption record kept by this connector.
             resume_flags = getattr(
                 scheduled_cached_reqs, "resumed_from_preemption", None
+            )
+            computed_tokens = getattr(
+                scheduled_cached_reqs, "num_computed_tokens", None
             )
             for i, request_id in enumerate(scheduled_cached_reqs.req_ids):
                 if resume_flags is not None:
@@ -2793,6 +2848,10 @@ class UCMDirectConnector(KVConnectorBase_V1):
                         new_block_ids,
                         resumed_from_preemption
                         and request_id not in self._async_load_req_ids,
+                        full_block_table=resumed_from_preemption,
+                        computed_tokens=(
+                            None if computed_tokens is None else computed_tokens[i]
+                        ),
                     )
         else:
             for request in scheduled_cached_reqs:
@@ -2805,6 +2864,8 @@ class UCMDirectConnector(KVConnectorBase_V1):
                         request.new_block_ids[0],
                         request.resumed_from_preemption
                         and request_id not in self._async_load_req_ids,
+                        full_block_table=request.resumed_from_preemption,
+                        computed_tokens=getattr(request, "num_computed_tokens", None),
                     )
 
         # clear finished request
@@ -2853,18 +2914,33 @@ class UCMDirectConnector(KVConnectorBase_V1):
         for request_id, plan in requests_dispatch_meta.items():
             keys, loading = self._publication_plan(plan)
             if keys and not publications.can_reserve_keys(keys):
-                self._clear_publication_plan(plan)
+                self._defer_publication_plan(request_id, plan)
                 keys = []
             if not keys and not loading:
                 continue
             generation = publications.reserve(
-                request_id, keys, loading, self._publication_recovery_keys(keys)
+                request_id,
+                keys,
+                loading,
+                self._publication_recovery_keys(keys),
+                load_blocks=getattr(plan, "load_block_ids", ((), ()))[1],
             )
             if generation is None:
-                self._clear_publication_plan(plan)
+                self._defer_publication_plan(request_id, plan)
             else:
                 stages[request_id] = generation
         return stages, decisions
+
+    def _defer_publication_plan(self, request_id, plan) -> None:
+        req_meta = self.requests_meta.get(request_id)
+        if (
+            getattr(req_meta, "engine_request", None) is not None
+            and plan.dump_block_ids[0]
+        ):
+            start = plan.dump_block_start
+            end = start + len(plan.dump_block_ids[0]) // self.cp_world_size
+            req_meta.deferred_dump_blocks.update(range(start, end))
+        self._clear_publication_plan(plan)
 
     def _publication_plan(self, plan):
         return plan.dump_block_ids[0], bool(plan.load_block_ids[0])
@@ -3106,14 +3182,15 @@ class UCMDirectConnector(KVConnectorBase_V1):
             )
 
     def _vote_staged_dump(self, generation: int | None, success: bool) -> None:
-        if generation is None or generation not in self._staged_worker_dumps:
+        if generation is None:
             return
-        staged = self._staged_worker_dumps[generation]
+        staged = self._staged_worker_dumps.get(generation)
         self._connector_worker_meta.dump_votes[generation] = {
             get_world_group().rank: success
         }
-        staged.vote_sent = True
-        staged.sealed = True
+        if staged is not None:
+            staged.vote_sent = True
+            staged.sealed = True
 
     def _seal_staged_dumps(self, metadata) -> None:
         for request_id, generation in metadata.staged_dumps.items():
@@ -3441,6 +3518,30 @@ class UCMDirectConnector(KVConnectorBase_V1):
             self._rank_consistency.apply_worker_meta(meta)
         for req_id in meta.load_failed_reqs:
             req_meta = self.requests_meta.get(req_id)
+            request = getattr(req_meta, "engine_request", None)
+            if publications is not None and request is not None:
+                failure_policy = getattr(
+                    self._vllm_config.kv_transfer_config, "kv_load_failure_policy", "fail"
+                )
+                if (
+                    failure_policy == "recompute"
+                    and publications.failed_load(
+                        req_id, meta.dump_votes, connector_output.invalid_block_ids or ()
+                    )
+                ):
+                    # vLLM has already handled invalid_block_ids in
+                    # update_from_output. Use its rollback position rather than
+                    # the original HBM hit or the failed forward's end.
+                    computed = request.num_computed_tokens
+                    req_meta.token_processed = computed
+                    req_meta.hbm_hit_block_num = computed // self.block_size
+                    req_meta.total_hit_block_num = req_meta.hbm_hit_block_num
+                    req_meta.recompute_pending = True
+                    req_meta.deferred_dump_blocks.clear()
+                    publications.reset_load(req_id)
+                # With the fail policy, vLLM retires the request. A stale
+                # failure from another generation must not drop its metadata.
+                continue
             if req_id in meta.missing_reqs and req_meta is not None:
                 # for block missing, try to fall back to recompute and continue dump to fix it
                 logger.info(
@@ -3588,6 +3689,19 @@ class UCMDirectConnector(KVConnectorBase_V1):
         if pool is not None:
             pool.shutdown(wait=False, cancel_futures=True)
             self._lookup_pool = None
+
+
+def _full_graph_without_layer_hooks(forward_context, load_kwargs) -> bool:
+    # MRV1 supplies the runtime mode. MRV2 runs FULL replay outside the
+    # forward context and passes attention metadata as a load keyword.
+    return (
+        getattr(getattr(forward_context, "cudagraph_runtime_mode", None), "name", None)
+        == "FULL"
+        or (
+            load_kwargs.get("attn_metadata") is not None
+            and getattr(forward_context, "attn_metadata", None) is None
+        )
+    )
 
 
 class UCMLayerWiseConnector(UCMDirectConnector):
@@ -3747,6 +3861,7 @@ class UCMLayerWiseConnector(UCMDirectConnector):
         self.request_data.clear()
         self._failure_req_ids.clear()
         self.need_load = False
+        self._staged_full_graph = False
         self._layerwise_load_start_by_layer.clear()
         self._layerwise_layer_load_duration_sum_ms = 0.0
         self._layerwise_layer_load_wait_duration_sum_ms = 0.0
@@ -3757,6 +3872,9 @@ class UCMLayerWiseConnector(UCMDirectConnector):
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
         first_layer_load_start = time.perf_counter()
         metadata = self._get_connector_metadata()
+        self._staged_full_graph = getattr(
+            self, "_use_staged_dump", False
+        ) and _full_graph_without_layer_hooks(forward_context, kwargs)
         for request_id, request in metadata.request_meta.items():
             if len(request.load_block_ids[0]) == 0:
                 continue
@@ -3783,6 +3901,16 @@ class UCMLayerWiseConnector(UCMDirectConnector):
                 metadata,
                 first_layer_load_start,
             )
+            if self._staged_full_graph:
+                # Without layer hooks, every dependency must be ready before
+                # replay. Reuse the normal waits to count only actual success.
+                names = {idx: name for name, idx in self.layer_name_to_id.items()}
+                for layer_id in self.layer_ids:
+                    if layer_id not in self.load_tasks:
+                        self._submit_request_load_tasks_for_layer(
+                            layer_id, layer_id - self.first_layer_id, metadata
+                        )
+                    self.wait_for_layer_load(names[layer_id])
 
     def wait_for_layer_load(self, layer_name: str) -> None:
         if not self._connector_metadata:
@@ -3911,7 +4039,11 @@ class UCMLayerWiseConnector(UCMDirectConnector):
         self._poll_pending_dump_tasks()
         if getattr(self, "_use_staged_dump", False) and self._connector_metadata:
             metadata = self._get_connector_metadata()
-            # Drain already submitted loads if a layer hook did not run.
+            if self._staged_full_graph:
+                for layer_id in self.layer_ids:
+                    self._submit_staged_dumps(metadata, layer_id)
+            # A post-forward drain only releases handles. It cannot certify
+            # that the forward saw valid KV, so do not count these as ready.
             for layer_tasks in self.load_tasks.values():
                 for request_id, task in layer_tasks.items():
                     try:
