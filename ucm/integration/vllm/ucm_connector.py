@@ -2415,6 +2415,8 @@ class UCMDirectConnector(KVConnectorBase_V1):
                 repair.hbm_hit_block_num = hbm_hit_block_num
                 repair.total_hit_block_num = hbm_hit_block_num
                 repair.token_processed = num_computed_tokens
+                # Re-admission supplies a full block table. Old IDs may be reused.
+                repair.vllm_block_ids = []
             return 0, False
 
         if request.request_id not in self.requests_meta:

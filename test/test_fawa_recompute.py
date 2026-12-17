@@ -9,7 +9,11 @@ from vllm.v1.request import RequestStatus
 
 from ucm.integration.vllm.hla_connector import UCMHybridLinearAttentionConnector
 from ucm.integration.vllm.hma_connector import UCMFAWAConnector
-from ucm.integration.vllm.ucm_connector import UCMDirectConnector, UCMWorkerMetadata
+from ucm.integration.vllm.ucm_connector import (
+    RequestMeta,
+    UCMDirectConnector,
+    UCMWorkerMetadata,
+)
 
 
 def connector(cls=UCMFAWAConnector):
@@ -162,16 +166,30 @@ def test_layerwise_failure_does_not_disable_lookup():
 def test_direct_missing_recomputes_and_keeps_dump_metadata():
     obj = connector(UCMDirectConnector)
     obj.get_block_size = Mock(return_value=16)
-    obj.requests_meta["req"] = SimpleNamespace(
-        hbm_hit_block_num=1, total_hit_block_num=3
+    obj.cp_world_size = 1
+    repair = RequestMeta(
+        ucm_block_ids=[b"a", b"b", b"c"],
+        hbm_hit_block_num=1,
+        total_hit_block_num=3,
+        num_token_ids=49,
     )
+    obj.requests_meta["req"] = repair
     meta = UCMWorkerMetadata()
     meta.mark_failed("req")
     meta.mark_missing("req", [])
     obj.update_connector_output(SimpleNamespace(kv_connector_worker_meta=meta))
     req = SimpleNamespace(request_id="req", status=None)
     assert obj.get_num_new_matched_tokens(req, 0) == (0, False)
-    assert obj.requests_meta["req"].token_processed == 0
+    assert repair.token_processed == 0
+
+    # Preemption releases block 11 before the first block is complete.
+    first = obj._generate_dispatch_meta(repair, 8, [11])
+    assert first.dump_block_ids == ([], [])
+    req.status = RequestStatus.PREEMPTED
+    assert obj.get_num_new_matched_tokens(req, 0) == (0, False)
+    resumed = obj._generate_dispatch_meta(obj.requests_meta["req"], 16, [22])
+    assert resumed.dump_block_ids == ([b"a"], [22])
+    assert repair.vllm_block_ids == [22]
 
 
 @pytest.mark.parametrize(
