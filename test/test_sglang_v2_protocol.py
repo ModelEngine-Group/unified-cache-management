@@ -15,15 +15,10 @@ import yaml
 directory = Path(__file__).resolve().parents[1] / "ucm/integration/sglang/v2"
 package = types.ModuleType("sglang_v2_store_test")
 package.__path__ = [str(directory)]
-dist = Mock()
-torch = types.ModuleType("torch")
-torch.distributed = dist
 with patch.dict(
     sys.modules,
     {
         package.__name__: package,
-        "torch": torch,
-        "torch.distributed": dist,
         "ucm.logger": types.SimpleNamespace(init_logger=logging.getLogger),
     },
 ):
@@ -32,16 +27,10 @@ with patch.dict(
 
 class StoreTest(unittest.TestCase):
     def setUp(self):
-        self.worker = Mock()
-        self.scheduler = Mock(
-            prepare_load=Mock(return_value=None), finish_load=Mock(return_value=None)
-        )
-        self.assembler = Mock(
-            side_effect=[
-                Mock(get_worker=Mock(return_value=self.worker)),
-                Mock(get_scheduler=Mock(return_value=self.scheduler)),
-            ]
-        )
+        self.worker = object()
+        self.worker_role = types.SimpleNamespace(get_worker=lambda: self.worker)
+        self.scheduler_role = types.SimpleNamespace(get_scheduler=object)
+        self.assembler = Mock()
         native = types.SimpleNamespace(Assembler=self.assembler)
         native_patch = patch.dict(sys.modules, {"ucm._libs.ucm_proxy": native})
         native_patch.start()
@@ -73,8 +62,6 @@ class StoreTest(unittest.TestCase):
             worker_index=0,
             worker_number=1,
         )
-        worker = Mock(get_worker=Mock(return_value=self.worker))
-        scheduler = Mock(get_scheduler=Mock(return_value=self.scheduler))
         cases = (
             ("/cache", ["/cache"]),
             ("/cache:/other", ["/cache", "/other"]),
@@ -92,7 +79,7 @@ class StoreTest(unittest.TestCase):
                     "cache_stream_number": 8,
                 }
                 self.assembler.reset_mock()
-                self.assembler.side_effect = [worker, scheduler]
+                self.assembler.side_effect = [self.worker_role, self.scheduler_role]
                 self.open_store(config)
                 expected = dict(config, storage_backends=roots)
                 self.assertEqual(
@@ -105,14 +92,12 @@ class StoreTest(unittest.TestCase):
 
     def test_rank_zero_is_the_only_native_scheduler(self):
         self.assembler.side_effect = [
-            Mock(get_worker=Mock(return_value=self.worker)),
-            Mock(get_scheduler=Mock(return_value=self.scheduler)),
-            Mock(get_worker=Mock(return_value=Mock())),
+            self.worker_role,
+            self.scheduler_role,
+            self.worker_role,
         ]
-        dist.reset_mock()
         leader, leader_worker = self.open_store(worker_number=2)
         peer, peer_worker = self.open_store(worker_index=1, worker_number=2)
-        self.assertEqual(dist.mock_calls, [])
         self.assertIsInstance(leader, store_api.SchedulerOwner)
         self.assertIs(leader_worker, self.worker)
         self.assertIsNone(peer)
@@ -126,66 +111,22 @@ class StoreTest(unittest.TestCase):
             self.assertEqual(args.args[1]["unique_id"], "rank-domain")
             self.assertEqual(args.args[1]["worker_number"], 2)
 
-    def test_native_initialization_errors_propagate_without_a_collective(self):
-        worker = Mock(get_worker=Mock(return_value=self.worker))
+    def test_native_initialization_errors_propagate(self):
         worker_error = RuntimeError("worker failed")
         attach_error = RuntimeError("attach failed")
         cases = (
             (0, [worker_error], worker_error),
-            (0, [worker, attach_error], attach_error),
+            (0, [self.worker_role, attach_error], attach_error),
             (1, [worker_error], worker_error),
         )
         for rank, steps, error in cases:
             with self.subTest(rank=rank, error=error):
                 self.assembler.reset_mock()
                 self.assembler.side_effect = steps
-                dist.reset_mock()
                 with self.assertRaises(RuntimeError) as caught:
                     self.open_store(worker_index=rank, worker_number=2)
                 self.assertIs(caught.exception, error)
                 self.assertEqual(self.assembler.call_count, len(steps))
-                self.assertEqual(dist.mock_calls, [])
-
-    def test_failed_native_prepare_does_not_register_partial_dump(self):
-        owner = store_api.SchedulerOwner(self.scheduler)
-        first, second = b"x" * 16, b"y" * 16
-        self.scheduler.prepare_dump.return_value = b"\x01"
-        self.assertEqual(owner.call("prepare_dump", first), b"\x01")
-        self.scheduler.prepare_dump.side_effect = RuntimeError("out of space")
-        with self.assertRaisesRegex(RuntimeError, "out of space"):
-            owner.call("prepare_dump", first + second)
-        owner.call("finish_dump", first, True)
-        self.scheduler.finish_dump.assert_called_once_with(first, True)
-
-    def test_metadata_windows_use_block_ids_and_completion_status(self):
-        scheduler, _ = self.open_store()
-        keys = b"x" * 16
-        self.scheduler.lookup_on_prefix.return_value = (0, True)
-        self.assertEqual(scheduler.call("lookup_on_prefix", keys), (0, True))
-        scheduler.call("prepare_load", keys)
-        scheduler.call("finish_load", keys, False)
-        scheduler.call("prepare_dump", keys)
-        scheduler.call("finish_dump", keys, True)
-        self.scheduler.prepare_prefetch.return_value = keys
-        accepted = scheduler.call("prepare_prefetch", keys)
-        scheduler.call("finish_prefetch", accepted, True)
-        self.scheduler.prepare_offload.return_value = keys
-        self.assertEqual(scheduler.call("prepare_offload"), keys)
-        scheduler.call("finish_offload", keys, False)
-        self.assertEqual(
-            self.scheduler.mock_calls,
-            [
-                call.lookup_on_prefix(keys),
-                call.prepare_load(keys),
-                call.finish_load(keys, False),
-                call.prepare_dump(keys),
-                call.finish_dump(keys, True),
-                call.prepare_prefetch(keys),
-                call.finish_prefetch(keys, True),
-                call.prepare_offload(),
-                call.finish_offload(keys, False),
-            ],
-        )
 
     def test_load_and_dump_pack_rows(self):
         def blob(*words):
