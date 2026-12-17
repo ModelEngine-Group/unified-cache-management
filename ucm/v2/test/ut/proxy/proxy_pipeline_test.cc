@@ -59,9 +59,11 @@ public:
     bool prefetchable{false};
     bool offloadable{false};
 
-    /* What Setup observed: the injected lower store and one config key. */
+    /* What Setup observed: the injected lower store and the config keys. */
     Store* setupLower{nullptr};
     std::string setupMarker;
+    std::size_t setupBlockSize{0};
+    bool setupHasBlockSize{false};
     int setupCalls{0};
 
     /* What the plane calls observed. */
@@ -77,6 +79,8 @@ public:
         ++setupCalls;
         config.Get("__ucm_lower_store__", setupLower, Dict::Optional);
         config.Get("marker", setupMarker, Dict::Optional);
+        setupHasBlockSize = config.Contains("block_size");
+        config.Get("block_size", setupBlockSize, Dict::Optional);
         journal_->push_back("setup:" + name_);
         return setupStatus;
     }
@@ -239,6 +243,13 @@ Dict MergedConfig()
     return merged;
 }
 
+Dict MergedConfig(std::int64_t blockSize)
+{
+    Dict merged = MergedConfig();
+    merged.Set("block_size", blockSize);
+    return merged;
+}
+
 /*== Pipeline spec parsing ==*/
 
 TEST(PipelineTest, ParsesAndNormalizesSpec)
@@ -347,6 +358,71 @@ TEST(PipelineTest, TeardownDestroysHeadFirst)
     EXPECT_EQ(*factory.journal,
               (std::vector<std::string>{"setup:tail", "setup:mid", "setup:head", "destroy:head",
                                         "destroy:mid", "destroy:tail"}));
+}
+
+/*== Block-size normalization on the way down ==*/
+
+TEST(PipelineTest, RoundsACarriedBlockSizeUpToTheDirectIoAlignment)
+{
+    MockFactory factory;
+    const std::int64_t unaligned = (std::int64_t{1} << 20) + 512;
+    auto pipeline = Pipeline::Create("cache|posix", MergedConfig(unaligned), factory.Bind());
+    ASSERT_TRUE(pipeline.HasValue());
+    ASSERT_EQ(factory.instances.size(), std::size_t{2});
+
+    /* Every layer -- the tail included -- is configured from the aligned copy. */
+    EXPECT_TRUE(factory.instances[0]->setupHasBlockSize);
+    EXPECT_EQ(factory.instances[0]->setupBlockSize, (std::size_t{1} << 20) + 4096);
+    EXPECT_TRUE(factory.instances[1]->setupHasBlockSize);
+    EXPECT_EQ(factory.instances[1]->setupBlockSize, (std::size_t{1} << 20) + 4096);
+}
+
+TEST(PipelineTest, KeepsAnAlignedBlockSizeAsIs)
+{
+    MockFactory factory;
+    const std::int64_t aligned = std::int64_t{3} << 20;
+    auto pipeline = Pipeline::Create("cache|posix", MergedConfig(aligned), factory.Bind());
+    ASSERT_TRUE(pipeline.HasValue());
+    ASSERT_EQ(factory.instances.size(), std::size_t{2});
+    EXPECT_EQ(factory.instances[0]->setupBlockSize, std::size_t{3} << 20);
+    EXPECT_EQ(factory.instances[1]->setupBlockSize, std::size_t{3} << 20);
+}
+
+TEST(PipelineTest, HandsAMissingBlockSizeThroughUnchanged)
+{
+    MockFactory factory;
+    auto pipeline = Pipeline::Create("cache|posix", MergedConfig(), factory.Bind());
+    ASSERT_TRUE(pipeline.HasValue());
+    ASSERT_EQ(factory.instances.size(), std::size_t{2});
+
+    /* Nothing is injected: a stack that carries no block_size is not one. */
+    EXPECT_FALSE(factory.instances[0]->setupHasBlockSize);
+    EXPECT_FALSE(factory.instances[1]->setupHasBlockSize);
+    EXPECT_EQ(factory.instances[0]->setupMarker, "shared");
+    EXPECT_EQ(factory.instances[1]->setupMarker, "shared");
+}
+
+TEST(PipelineTest, RejectsAnUnalignableBlockSize)
+{
+    MockFactory factory;
+    auto pipeline = Pipeline::Create("cache|posix", MergedConfig(INT64_MAX), factory.Bind());
+    ASSERT_FALSE(pipeline.HasValue());
+    EXPECT_EQ(pipeline.Error(), Status::InvalidParam());
+
+    /* The refusal lands before any layer exists. */
+    EXPECT_TRUE(factory.names.empty());
+    EXPECT_TRUE(factory.instances.empty());
+}
+
+TEST(PipelineTest, RejectsAnInvalidBlockSize)
+{
+    for (const std::int64_t blockSize : {std::int64_t{0}, std::int64_t{-4096}}) {
+        MockFactory factory;
+        auto pipeline = Pipeline::Create("cache|posix", MergedConfig(blockSize), factory.Bind());
+        EXPECT_FALSE(pipeline.HasValue()) << "block_size: " << blockSize;
+        EXPECT_EQ(pipeline.Error(), Status::InvalidParam()) << "block_size: " << blockSize;
+        EXPECT_TRUE(factory.instances.empty()) << "block_size: " << blockSize;
+    }
 }
 
 /*== ProxyScheduler: the metadata plane of the head ==*/

@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
@@ -99,6 +100,21 @@ public:
         auto names = ParseSpec(spec);
         if (!names) { return names.Error(); }
 
+        constexpr std::size_t kDirectIoAlignment = 4096;
+        Dict normalized = merged;
+        std::size_t blockSize{0};
+        normalized.Get("block_size", blockSize, Dict::Optional, Dict::Positive);
+        if (Status st = normalized.Result(); st.Failure()) { return st; }
+        if (blockSize != 0) {
+            const std::size_t aligned =
+                (blockSize + kDirectIoAlignment - 1) & ~(kDirectIoAlignment - 1);
+            if (aligned > static_cast<std::size_t>(INT64_MAX)) {
+                return Status::InvalidParam("pipeline: block size {} supports no {}-byte alignment",
+                                            blockSize, kDirectIoAlignment);
+            }
+            normalized.Set("block_size", static_cast<std::int64_t>(aligned));
+        }
+
         std::unique_ptr<Pipeline> pipeline{new Pipeline()};
         // Pass 1: create every layer, head first; nothing is set up yet.
         for (const auto& name : names.Value()) {
@@ -112,7 +128,7 @@ public:
         // Pass 2: set up bottom-up; a non-tail layer finds the layer
         // below it under the "__ucm_lower_store__" pointer key.
         for (std::size_t i = pipeline->layers_.size(); i-- > 0;) {
-            Dict layerConfig = merged;
+            Dict layerConfig = normalized;
             if (i + 1 < pipeline->layers_.size()) {
                 layerConfig.Set("__ucm_lower_store__", pipeline->layers_[i + 1]->Get());
             }
