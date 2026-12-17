@@ -751,6 +751,7 @@ class OffloadTest(unittest.TestCase):
                 patch.object(
                     self.store, "lookup_on_prefix", return_value=(prefix, lower_hit)
                 ) as query,
+                self.assertLogs(self.module.store_api.logger, level="INFO") as logs,
             ):
                 self.linker._owns_scheduler = True
                 self.assertEqual(self.linker.lookup(rid, transfers), expected)
@@ -758,6 +759,15 @@ class OffloadTest(unittest.TestCase):
                 self.linker._owns_scheduler = False
                 self.assertEqual(self.linker.lookup(rid, transfers), [1, 2, 3])
                 query.assert_called_once()
+
+            self.assertEqual(len(logs.records), 2 if expected else 1)
+            if expected:
+                hit_ids = ",".join(block.hex() for block in blocks[: prefix + 1])
+                self.assertIn(
+                    f"hit_from_lower={lower_hit} hit_block_ids={hit_ids}",
+                    logs.records[0].getMessage(),
+                )
+            self.assertIn(f"hit_pages={len(expected)}", logs.records[-1].getMessage())
 
     def test_lookup_resumes_only_matching_requests_and_rechecks_previous_boundary(self):
         def transfers(keys):
@@ -786,7 +796,13 @@ class OffloadTest(unittest.TestCase):
                     self.linker.cancel_queued_load(case)
                 elif case == "after reset":
                     self.linker.reset()
-                self.assertEqual(self.linker.lookup(case, transfers(second)), expected)
+                with self.assertLogs(self.module.store_api.logger, level="INFO") as logs:
+                    self.assertEqual(self.linker.lookup(case, transfers(second)), expected)
+                resume = 2 if case in ("extension", "evicted boundary") else 0
+                self.assertIn(
+                    f"resume_from_pages={resume} restarted_sections={int(case == 'evicted boundary')}",
+                    logs.records[-1].getMessage(),
+                )
                 self.assertEqual(
                     query.call_args_list,
                     [call(b"".join(block_ids(keys))) for keys in ["ab", *queries]],
