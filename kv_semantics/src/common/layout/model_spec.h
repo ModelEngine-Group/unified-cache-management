@@ -24,7 +24,6 @@
 #pragma once
 
 #include <cstdint>
-#include <optional>
 #include <string>
 #include <unordered_map>
 #include <variant>
@@ -33,19 +32,62 @@
 
 namespace kv {
 
+enum class AscendDeviceType { A2, A3, A5 };
+
+enum class CacheDtype {
+    UNSPECIFIED,
+    BF16,
+    FP16,
+    INT8,
+    C8,
+    FP8,
+    FP8_E4M3,
+    FP4,
+    MXFP4,
+    TURBOQUANT_4BIT_NC
+};
+
+enum class MambaCacheDtype { AUTO, BF16, FP32 };
+
+enum class SglangKvLayout {
+    UNSPECIFIED,
+    V4,
+    V41,
+    V41_NEW,
+    V41_FP4,
+    V41_FP4_NEW,
+    V41_FP8,
+    V41_FP8_NEW,
+    UNIFORM_FP8
+};
+
+enum class SglangAttentionBackend {
+    FLASHMLA,
+    FLASHMLA_KV,
+    FLASHMLA_AUTO,
+    FLASHMLA_SPARSE,
+    FLASHMLA_SPARSE_Q8,
+    FLASHMLA_MEGA,
+    FLASHINFER_SPARSE_MLA,
+    TRITON_SPARSE_MLA,
+    FA3,
+    TILELANG,
+    TRTLLM
+};
+
 struct VllmModelOptions {
-    std::string deviceType{"a5"};
+    AscendDeviceType deviceType{AscendDeviceType::A5};
     // GLM-5.3-Flash KDA lookahead width, independent of the physical MTP layer count.
     std::uint32_t numSpeculativeTokens{0};
     // Mamba/KDA conv_state cache dtype ("auto"/"bf16"/"bfloat16" -> 2B, "float32"/"fp32" -> 4B).
-    std::string mambaCacheDtype{"auto"};
+    MambaCacheDtype mambaCacheDtype{MambaCacheDtype::AUTO};
     std::uint64_t layerwiseMaxTransferBytes{0};
 };
 
 struct SglangModelOptions {
-    std::string attentionBackend{"flashmla"};
-    std::string kvLayout;
-    std::string draftKvDtype;
+    SglangAttentionBackend attentionBackend{SglangAttentionBackend::FLASHMLA};
+    SglangKvLayout kvLayout{SglangKvLayout::UNSPECIFIED};
+    CacheDtype draftKvDtype{CacheDtype::UNSPECIFIED};
     bool enableEncoderSwaBoundedReplay{false};
 };
 
@@ -53,12 +95,12 @@ struct KvModelConfig {
     std::string name;
     std::string baseKvns;
     std::uint32_t blockSize{0};
-    std::string kvCacheDtype;
-    std::string indexerKvDtype;
+    CacheDtype kvCacheDtype{CacheDtype::UNSPECIFIED};
+    CacheDtype indexerKvDtype{CacheDtype::UNSPECIFIED};
     std::uint32_t ppSize{1};
     std::vector<std::uint32_t> ppLayerCounts;
     std::uint32_t tpSize{1};
-    bool useLayerwise{true};
+    bool useLayerwise{false};
 
     // Physical MTP layers included in storage, independent of speculative token count.
     std::uint32_t mtpLayers{0};
@@ -76,7 +118,6 @@ struct VllmEngineSpec {
     std::vector<std::uint32_t> indexerLayerIndices;
 };
 
-// SGLang capability metadata for a built-in model.
 struct SglangEngineSpec {
     bool supportsDirectLinker{false};
 };
@@ -97,6 +138,8 @@ struct HybridKdaDsaGeometrySpec {
     std::uint32_t linearHeadDim{0};
     std::uint32_t linearConvKernelDim{0};
     std::vector<std::uint32_t> fullAttnLayerIds;
+
+    std::uint32_t VllmBlockAlignment() const;
 };
 
 // Compressed KV source layer descriptor for DeepSeek-V4 models.
@@ -108,6 +151,8 @@ struct Dsv4KvSourceSpec {
 
 // Geometry for DeepSeek-V4 multi-ratio compressed + SWA models (e.g. DeepSeek-V4.1-Flash).
 struct Dsv4GeometrySpec {
+    static constexpr std::uint32_t kA5IndexFoldRows = 8;
+
     std::uint32_t headDim{0};
     std::uint32_t indexHeadDim{0};
     std::vector<Dsv4KvSourceSpec> kvSources;
@@ -115,16 +160,16 @@ struct Dsv4GeometrySpec {
 
 using ArchGeometrySpec = std::variant<DsaGeometrySpec, HybridKdaDsaGeometrySpec, Dsv4GeometrySpec>;
 
-// Pure declarative model geometry and supported inference engines (Layer 1).
+// Built-in model dimensions and engine capabilities shared across deployments.
 struct ModelGeometrySpec {
     std::uint32_t numHiddenLayers{0};
     std::uint32_t numNextnPredictLayers{0};
     ArchGeometrySpec geometry;
     VllmEngineSpec vllm;
-    std::optional<SglangEngineSpec> sglang;
+    SglangEngineSpec sglang;
 };
 
-// Ignore unrelated client attributes. Without model.* fields the layout stays disabled.
+// Parse and validate common options. Without model.* fields the layout stays disabled.
 Status BuildModelConfigFromAttrs(const std::unordered_map<std::string, std::string>& attrs,
                                  InferenceEngine engine, KvModelConfig& modelConfig);
 

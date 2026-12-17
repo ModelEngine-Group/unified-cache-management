@@ -31,6 +31,7 @@
 #include <utility>
 #include "device.h"
 #include "kv_metrics/metrics.h"
+#include "kv_offset_map.h"
 #include "kv_types.h"
 #include "logger.h"
 #include "parser_common.h"
@@ -126,15 +127,8 @@ Status KvClientImpl::Init(const KvClientConfig& config)
                                            ? 0U
                                            : ParseConfigUint32(namespaceAttr->second, 0);
 
-    valueSizesByGnsid_.clear();
-    for (const auto& [namespaceName, bytes] : config.namespaceValueSizes) {
-        auto [it, inserted] = valueSizesByGnsid_.emplace(HashNamespace(namespaceName), bytes);
-        if (!inserted && it->second != bytes) {
-            return Status::Error(
-                StatusCode::INVALID_ARGUMENT,
-                "namespace hash collision with conflicting sizes: " + namespaceName);
-        }
-    }
+    auto layoutStatus = InitModelOffsetMaps(config, valueSizesByGnsid_, offsetMaps_);
+    if (!layoutStatus.ok()) { return layoutStatus; }
     config_ = config;
     keyResolver_ = CreateDefaultKeyResolver(config.keyResolution, configuredNamespaceId);
     viewServer_ = viewServerFactory_(config);
@@ -212,6 +206,7 @@ Status KvClientImpl::Shutdown()
         retiredTransports = std::move(retiredTransports_);
         config_ = KvClientConfig{};
         valueSizesByGnsid_.clear();
+        offsetMaps_.clear();
         viewServer_.reset();
         transportConfigs_.clear();
     }
@@ -438,6 +433,7 @@ Status KvClientImpl::SubmitAsync(AsuOpType opType, const std::vector<KVBuffer>& 
     ctx->prerequisite = options.prerequisite;
     ctx->viewSnapshot = snapshot;
     ctx->entries.reserve(entries.size());
+    OffsetMapAligner aligner{offsetMaps_};
     for (const auto& entry : entries) {
         ResolvedKVBuffer resolvedKVBuffer;
         auto status = keyResolver_->Resolve(entry.key, options.kvns, resolvedKVBuffer.key);
@@ -447,6 +443,14 @@ Status KvClientImpl::SubmitAsync(AsuOpType opType, const std::vector<KVBuffer>& 
         }
         resolvedKVBuffer.buffer = entry.buffer;
         resolvedKVBuffer.offset = entry.offset;
+        if (!offsetMaps_.empty()) {
+            status = aligner.AlignEntry(resolvedKVBuffer.key.gnsid, resolvedKVBuffer.offset,
+                                        resolvedKVBuffer.buffer.region.size);
+            if (!status.ok()) {
+                taskId = kInvalidTaskId;
+                return status;
+            }
+        }
         ctx->entries.push_back(std::move(resolvedKVBuffer));
     }
     {
