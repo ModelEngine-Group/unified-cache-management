@@ -143,7 +143,7 @@ def make_v1_connector(*, is_mla=False, tp_rank=0, tp_size=1, pp_rank=0, pp_size=
 
 
 @pytest.mark.parametrize("sizes", [(7, 3, 2), (7, 0, 2)])
-def test_split_mla_v1_round_trip_and_failed_restore(sizes):
+def test_split_mla_v1_round_trip_and_failed_restore(sizes, monkeypatch):
     pool = FakeHostPool(page_size=2, component_sizes=sizes)
     pool.layout = "page_first_kv_split"
     pages = [
@@ -165,12 +165,31 @@ def test_split_mla_v1_round_trip_and_failed_restore(sizes):
                 pointers.append(ctypes.addressof(buf) if buf is not None else 0)
         return pointers, list(sizes) * (len(indices) // pool.page_size)
 
-    pool.get_page_buffer_meta = metadata
+    pool.get_page_buffer_meta = Mock(side_effect=metadata)
     config = SimpleNamespace(
-        model_name="split", is_mla_model=True, tp_rank=0, tp_size=1
+        model_name="split",
+        is_mla_model=True,
+        tp_rank=0,
+        tp_size=1,
+        extra_config={
+            "kv_connector_extra_config": {
+                "ucm_connector_name": "UcmPipelineStore",
+                "ucm_connector_config": {"storage_backends": "."},
+            }
+        },
     )
     store = FakeStore({})
-    connector = SglangUcmConnector(store, pool, config, [])
+    monkeypatch.setattr(
+        "ucm.integration.sglang.ucm_connector.get_world_group",
+        lambda: SimpleNamespace(local_rank=0),
+    )
+    monkeypatch.setattr(
+        "ucm.integration.sglang.ucm_connector.UcmConnectorFactoryV1.create_connector",
+        lambda *args: store,
+    )
+    connector = SglangUcmConnector.from_hicache(config, pool)
+    assert pool.get_page_buffer_meta.call_count == 1
+    assert connector.ucm_store_config.config["tensor_size"] == sum(sizes)
     keys = ["page-1", "page-0"]
     encoded = connector._encode_keys(connector._get_physical_keys(keys))
     indices = torch.tensor([2, 3, 0, 1])

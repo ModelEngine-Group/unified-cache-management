@@ -44,6 +44,7 @@ class UnifiedCacheStoreConfig:
     name: str
     config: Dict[str, Any]
     launch_config: Optional[Dict[str, Any]] = None
+    split_sizes: Optional[tuple[int, ...]] = None
 
     def fixed_size_config(
         self, namespace: str, tensor_size: int, tensors_per_block: int = 1
@@ -94,6 +95,7 @@ class UnifiedCacheStoreConfig:
                 raise ValueError("UCM connector entry must be a mapping.")
             kvc = connectors[0]
 
+        split_sizes = None
         is_logical_pool = getattr(mem_pool_host, "kv_buffer", None) is None
         if is_logical_pool:
             # DeepSeek V4 uses a LogicalHostPool as its KV anchor. It owns only
@@ -105,6 +107,7 @@ class UnifiedCacheStoreConfig:
         elif getattr(mem_pool_host, "layout", None) == "page_first_kv_split":
             indices = torch.arange(mem_pool_host.page_size, dtype=torch.int64)
             _, sizes = mem_pool_host.get_page_buffer_meta(indices)
+            split_sizes = tuple(sizes)
             tensor_size = block_size = sum(sizes)
             if not sizes or min(sizes) < 0 or block_size <= 0:
                 raise ValueError(f"Invalid split MLA page sizes: {sizes}")
@@ -158,8 +161,36 @@ class UnifiedCacheStoreConfig:
             if key in ucm_cfg:
                 launch_config.setdefault(key, ucm_cfg[key])
         return UnifiedCacheStoreConfig(
-            module_path=module_path, name=name, config=cfg, launch_config=launch_config
+            module_path=module_path,
+            name=name,
+            config=cfg,
+            launch_config=launch_config,
+            split_sizes=split_sizes,
         )
+
+
+class _SplitPages:
+    """Pack non-contiguous host segments into one buffer per logical page."""
+
+    def __init__(self, pointers, sizes, page_count):
+        self.pointers = pointers
+        self.sizes = sizes
+        self.buffer = torch.empty(
+            (page_count, sum(sizes)), dtype=torch.uint8, device="cpu"
+        )
+        self.page_pointers = [[page.data_ptr()] for page in self.buffer]
+
+    def copy_segments(self, *, to_buffer: bool):
+        for page, (offset,) in enumerate(self.page_pointers):
+            for i, size in enumerate(self.sizes):
+                if not size:
+                    continue
+                ptr = self.pointers[page * len(self.sizes) + i]
+                if to_buffer:
+                    ctypes.memmove(offset, ptr, size)
+                else:
+                    ctypes.memmove(ptr, offset, size)
+                offset += size
 
 
 class SglangUcmConnector:
@@ -169,6 +200,7 @@ class SglangUcmConnector:
         mem_pool_host: "HostKVCache",
         storage_config: "HiCacheStorageConfig",
         storage_backends: List[str],
+        split_sizes: Optional[tuple[int, ...]] = None,
     ):
         self.store = store
         self.metrics_enabled = False
@@ -193,11 +225,9 @@ class SglangUcmConnector:
             )
 
         self.config_suffix = self._build_config_suffix()
-        self.split_sizes = None
-        if getattr(mem_pool_host, "layout", None) == "page_first_kv_split":
-            _, sizes = mem_pool_host.get_page_buffer_meta(torch.arange(self.page_size))
-            self.split_sizes = tuple(sizes)
-            self.config_suffix += "_mla_split_" + "_".join(map(str, sizes))
+        self.split_sizes = split_sizes
+        if split_sizes is not None:
+            self.config_suffix += "_mla_split_" + "_".join(map(str, split_sizes))
         self.ucm_store_config: Optional[UnifiedCacheStoreConfig] = None
         self.registered_pools: Dict[Any, Any] = {}
         self.pool_components: Dict[Any, List[tuple[Any, int]]] = {}
@@ -222,6 +252,7 @@ class SglangUcmConnector:
             mem_pool_host,
             storage_config,
             ucm_store_config.config["storage_backends"],
+            split_sizes=ucm_store_config.split_sizes,
         )
         connector.ucm_store_config = ucm_store_config
         if getattr(mem_pool_host, "kv_buffer", None) is not None:
@@ -607,59 +638,30 @@ class SglangUcmConnector:
         host_indices: torch.Tensor,
     ):
         if not encoded_keys:
-            return [], [], []
+            return [], [], [], None
 
         shard_index_list = [0] * len(encoded_keys)
-        ptr_list, _ = self.mem_pool_host.get_page_buffer_meta(host_indices)
+        if (
+            self.split_sizes is not None
+            and len(host_indices) != len(encoded_keys) * self.page_size
+        ):
+            raise ValueError("Expected one full split MLA page per key")
+        ptr_list, sizes = self.mem_pool_host.get_page_buffer_meta(host_indices)
+        if self.split_sizes is not None:
+            expected_sizes = self.split_sizes * len(encoded_keys)
+            if len(ptr_list) != len(sizes) or tuple(sizes) != expected_sizes:
+                raise ValueError("Split MLA page metadata changed after registration")
+            if any(size and not ptr for ptr, size in zip(ptr_list, sizes)):
+                raise ValueError("Missing buffer for non-empty split MLA segment")
+            staging = _SplitPages(ptr_list, self.split_sizes, len(encoded_keys))
+            return encoded_keys, shard_index_list, staging.page_pointers, staging
 
         if not self.is_mla:
             ptr_list = [list(p) for p in zip(ptr_list[::2], ptr_list[1::2])]
         else:
             ptr_list = [[p] for p in ptr_list]
 
-        return encoded_keys, shard_index_list, ptr_list
-
-    def _split_page_io(self, keys, host_indices, is_set):
-        if len(host_indices) != len(keys) * self.page_size:
-            raise ValueError("Expected one full split MLA page per key")
-        pointers, sizes = self.mem_pool_host.get_page_buffer_meta(host_indices)
-        if tuple(sizes) != self.split_sizes * len(keys) or len(pointers) != len(sizes):
-            raise ValueError("Split MLA page metadata changed after registration")
-        if any(size and not ptr for ptr, size in zip(pointers, sizes)):
-            raise ValueError("Missing buffer for non-empty split MLA segment")
-
-        page_bytes = sum(self.split_sizes)
-        staging = torch.empty((len(keys), page_bytes), dtype=torch.uint8, device="cpu")
-        page_ptrs = [[page.data_ptr()] for page in staging]
-
-        def copy_segments(to_staging):
-            offset = staging.data_ptr()
-            for ptr, size in zip(pointers, sizes):
-                if size:
-                    if to_staging:
-                        ctypes.memmove(offset, ptr, size)
-                    else:
-                        ctypes.memmove(ptr, offset, size)
-                    offset += size
-
-        store = self._require_primary_store()
-        encoded = self._encode_keys(self._get_physical_keys(keys))
-        if is_set:
-            copy_segments(True)
-        try:
-            with measure_io(
-                self.metrics_enabled, is_set, len(keys), staging.numel
-            ) as io:
-                submit = store.dump_data if is_set else store.load_data
-                task = submit(encoded, [0] * len(keys), page_ptrs)
-                io.submitted = True
-                store.wait(task)
-        except RuntimeError as exc:
-            logger.error("Split MLA storage transfer failed: %s", exc)
-            return [False] * len(keys)
-        if not is_set:
-            copy_segments(False)
-        return [True] * len(keys)
+        return encoded_keys, shard_index_list, ptr_list, None
 
     def batch_get_v1(
         self,
@@ -674,10 +676,8 @@ class SglangUcmConnector:
             # are restored by the accompanying batch_get_v2() transfers.
             return [True] * len(keys)
 
-        if self.split_sizes is not None:
-            return self._split_page_io(keys, host_indices, False)
         encoded_keys = self._encode_keys(self._get_physical_keys(keys))
-        key_list, shard_index_list, ptr_list = self._generate_task(
+        key_list, shard_index_list, ptr_list, staging = self._generate_task(
             encoded_keys, host_indices
         )
 
@@ -686,19 +686,27 @@ class SglangUcmConnector:
             self.metrics_enabled,
             False,
             len(key_list),
-            lambda: len(key_list)
-            * self.mem_pool_host.page_size
-            * self.mem_pool_host.get_size_per_token(),
+            lambda: (
+                staging.buffer.numel()
+                if staging is not None
+                else len(key_list)
+                * self.mem_pool_host.page_size
+                * self.mem_pool_host.get_size_per_token()
+            ),
         ) as io:
-            task = store.load_data(key_list, shard_index_list, ptr_list)
-            io.submitted = True
             try:
+                task = store.load_data(key_list, shard_index_list, ptr_list)
+                io.submitted = True
                 store.wait(task)
             except RuntimeError as e:
+                if not io.submitted and staging is None:
+                    raise
                 io.failed = True
                 logger.error(f"UnifiedCache load KVCache failed: {e}")
                 return [False] * len(keys)
 
+        if staging is not None:
+            staging.copy_segments(to_buffer=False)
         return [True] * len(keys)
 
     def batch_set_v1(
@@ -714,27 +722,33 @@ class SglangUcmConnector:
             # writing v2 sidecars. The logical anchor has no bytes to persist.
             return [True] * len(keys)
 
-        if self.split_sizes is not None:
-            return self._split_page_io(keys, host_indices, True)
         encoded_keys = self._encode_keys(self._get_physical_keys(keys))
-        key_list, shard_index_list, ptr_list = self._generate_task(
+        key_list, shard_index_list, ptr_list, staging = self._generate_task(
             encoded_keys, host_indices
         )
 
         store = self._require_primary_store()
+        if staging is not None:
+            staging.copy_segments(to_buffer=True)
         with measure_io(
             self.metrics_enabled,
             True,
             len(key_list),
-            lambda: len(key_list)
-            * self.mem_pool_host.page_size
-            * self.mem_pool_host.get_size_per_token(),
+            lambda: (
+                staging.buffer.numel()
+                if staging is not None
+                else len(key_list)
+                * self.mem_pool_host.page_size
+                * self.mem_pool_host.get_size_per_token()
+            ),
         ) as io:
-            task = store.dump_data(key_list, shard_index_list, ptr_list)
-            io.submitted = True
             try:
+                task = store.dump_data(key_list, shard_index_list, ptr_list)
+                io.submitted = True
                 store.wait(task)
             except RuntimeError as e:
+                if not io.submitted and staging is None:
+                    raise
                 io.failed = True
                 logger.error(f"UnifiedCache dump KVCache failed: {e}")
                 return [False] * len(keys)
