@@ -38,16 +38,13 @@ def test_async_bulk_load_survives_empty_steps_and_finishes_all_plans(success):
         UCMConnectorMetadata,
     )
     from ucm.integration.vllm.v2.runtime import ParallelRank
-    from ucm.integration.vllm.v2.store_client import PreparedJob
+    from ucm.integration.vllm.v2.store_client import PreparedJob, TransferTask
 
     worker = make_worker(ParallelRank())
     worker.use_layerwise = False
     worker._invalid_vllm_block_ids = set()
     worker._build_transfer_batches = Mock(return_value=(object(),))
-    tasks = [
-        SimpleNamespace(success=None, prerequisite_handle=0),
-        SimpleNamespace(success=None, prerequisite_handle=0),
-    ]
+    tasks = [TransferTask(1, None), TransferTask(3, None)]
     worker._store_worker.load.side_effect = tasks
     plans = tuple(
         SimpleNamespace(prepared_job=PreparedJob(job_id, ())) for job_id in (1, 3)
