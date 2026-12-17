@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum
@@ -27,6 +28,7 @@ from .store_client import (
     JOB_ID_STRIDE,
     PreparedJob,
     StoreSchedulerClient,
+    log_store_failure,
 )
 
 if TYPE_CHECKING:
@@ -254,10 +256,14 @@ class UCMConnectorScheduler:
         if external_hit_tokens > 0 and prefetch_keys:
             try:
                 accepted_keys = self._store_scheduler.prepare_prefetch(prefetch_keys)
-            except Exception:
-                logger.warning(
-                    "UCM PreparePrefetch failed; using demand load for this request",
-                    exc_info=True,
+            except Exception as exc:
+                log_store_failure(
+                    logger,
+                    exc,
+                    "UCM PreparePrefetch failed for request %s; using demand load",
+                    request_id,
+                    client=self._store_scheduler,
+                    level=logging.WARNING,
                 )
             else:
                 if accepted_keys:
@@ -383,8 +389,14 @@ class UCMConnectorScheduler:
                 # must also hit at the new position.
                 if end == previous_end or len(boundary_groups) == 1:
                     break
-        except Exception:
-            logger.warning("UCM lookup failed; recomputing this request", exc_info=True)
+        except Exception as exc:
+            log_store_failure(
+                logger,
+                exc,
+                "UCM lookup failed; recomputing this request",
+                client=self._store_scheduler,
+                level=logging.WARNING,
+            )
             return 0, ()
         if end <= 0:
             if fa_end and boundary_ends:
@@ -437,12 +449,15 @@ class UCMConnectorScheduler:
         job_id = self._allocate_job_id()
         try:
             self._store_scheduler.prepare_load(plan.ucm_keys)
-        except Exception:
-            logger.warning(
-                "UCM PrepareLoad failed for request %s, job %d",
+        except Exception as exc:
+            log_store_failure(
+                logger,
+                exc,
+                "UCM PrepareLoad failed for request %s, job %d, policy %s",
                 request_id,
                 job_id,
-                exc_info=True,
+                plan.restore_policy.value,
+                client=self._store_scheduler,
             )
             return replace(plan, prepared_job=None)
         prepared_job = self._track_prepared_job(
@@ -461,12 +476,16 @@ class UCMConnectorScheduler:
         job_id = self._allocate_job_id()
         try:
             accept_mask = self._store_scheduler.prepare_dump(plan.ucm_keys)
-        except Exception:
-            logger.warning(
-                "UCM PrepareDump failed for request %s, job %d",
+        except Exception as exc:
+            log_store_failure(
+                logger,
+                exc,
+                "UCM PrepareDump failed for request %s, job %d, policy %s",
                 request_id,
                 job_id,
-                exc_info=True,
+                plan.restore_policy.value,
+                client=self._store_scheduler,
+                level=logging.WARNING,
             )
             return None
         keep_mask = np.frombuffer(accept_mask, dtype=np.uint8) != 0
@@ -497,8 +516,14 @@ class UCMConnectorScheduler:
         metadata = UCMConnectorMetadata()
         try:
             offload_keys = self._store_scheduler.prepare_offload()
-        except Exception:
-            logger.warning("UCM PrepareOffload failed; will retry later", exc_info=True)
+        except Exception as exc:
+            log_store_failure(
+                logger,
+                exc,
+                "UCM PrepareOffload failed; will retry later",
+                client=self._store_scheduler,
+                level=logging.WARNING,
+            )
         else:
             if offload_keys:
                 job = self._track_prepared_job(
@@ -594,7 +619,7 @@ class UCMConnectorScheduler:
                 # shared source pins stay held until all workers reach terminal IO.
                 self._store_scheduler.finish_offload(prepared_job.ucm_keys, success)
                 if not success:
-                    logger.warning("UCM offload job %d failed", job_id)
+                    logger.error("UCM offload job %d failed", job_id)
             del self._pending_jobs[job_id]
             if request_id is not None:
                 request_state = self._request_states[request_id]

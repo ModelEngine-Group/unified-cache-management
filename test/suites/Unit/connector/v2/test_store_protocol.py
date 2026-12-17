@@ -164,7 +164,16 @@ def test_store_runtime_hashes_engine_id_for_cache_domain(coordinates, worker_ind
     assert other_domain_id != domain_id
 
 
-def test_cache_worker_uses_largest_complete_record_without_reducing(monkeypatch):
+@pytest.mark.parametrize(
+    ("wa_size", "expected_block_size"),
+    [
+        (8192, 8192),
+        (5000, 5000),
+    ],
+)
+def test_cache_worker_uses_largest_complete_record_without_reducing(
+    monkeypatch, wa_size, expected_block_size
+):
     import torch.distributed as dist
 
     from ucm.integration.vllm.v2 import connector_worker
@@ -181,7 +190,7 @@ def test_cache_worker_uses_largest_complete_record_without_reducing(monkeypatch)
     worker._store_worker = None
     worker._device = None
     layout = Mock(
-        store_sizes_by_policy={RestorePolicy.FA: 4096, RestorePolicy.WA: 8192}
+        store_sizes_by_policy={RestorePolicy.FA: 4096, RestorePolicy.WA: wa_size}
     )
     monkeypatch.setattr(connector_worker, "UCMKVCacheLayout", Mock(return_value=layout))
     client = Mock()
@@ -191,10 +200,12 @@ def test_cache_worker_uses_largest_complete_record_without_reducing(monkeypatch)
     worker.register_kv_caches({})
 
     all_reduce.assert_not_called()
-    worker.context.store_runtime.assert_called_once_with(8192, device_id=0)
+    worker.context.store_runtime.assert_called_once_with(
+        expected_block_size, device_id=0
+    )
     client.assert_called_once_with({}, worker.context.store_runtime.return_value)
     handshake = worker.get_handshake_metadata()
-    assert handshake.cache_block_size == 8192
+    assert handshake.cache_block_size == expected_block_size
 
 
 def test_cache_scheduler_uses_reduced_slot_size_from_handshake(monkeypatch):
@@ -314,6 +325,7 @@ def test_pp_stages_write_disjoint_shards_into_the_same_key(monkeypatch):
                 }
                 layout.build_store_layouts(topology, rank, chunk_size=32)
                 assert layout.store_sizes_by_policy == {RestorePolicy.FA: 704}
+                assert layout.store_sizes_by_group == {0: 640, 1: 64}
                 assert layout.store_offsets_by_group == {0: 0, 1: 640}
                 assert layout.store_layouts[0].shard == UCMShard(tp, 0, pp)
                 assert layout.store_layouts[0].replica_index == pcp
@@ -1111,35 +1123,97 @@ def test_store_worker_client_packs_batches_and_polls_tuple_completions():
 
 
 @pytest.mark.parametrize(
-    ("status", "terminal"),
-    [(None, True), ("General (1):: IO failure", True), ("InvalidParam (2)", False)],
+    ("code_name", "message", "terminal"),
+    [
+        (None, None, True),
+        ("General", "General (-1): IO failure", True),
+        ("InvalidParam", "InvalidParam (-50000): unknown job", False),
+    ],
 )
-def test_wait_consumes_a_single_native_job(status, terminal):
+def test_wait_consumes_a_single_native_job(code_name, message, terminal):
     from ucm.integration.vllm.v2.store_client import (
-        StoreIOError,
         StoreWorkerClient,
         TransferTask,
     )
 
+    class ErrorCode:
+        General = -1
+        InvalidParam = -50000
+
     class UcmError(RuntimeError):
-        pass
+        def __init__(self, msg: str, code: int) -> None:
+            super().__init__(msg)
+            self.code = code
 
     client = object.__new__(StoreWorkerClient)
-    client._proxy = NS(UcmError=UcmError)
+    client._proxy = NS(UcmError=UcmError, ErrorCode=ErrorCode)
     client._worker = Mock()
     task = TransferTask(1, 2, prerequisite_handle=42)
     client._tasks = {2: task}
-    if status is None:
+    if code_name is None:
         client.wait(task)
         client.wait(task)
     else:
-        client._worker.wait.side_effect = UcmError(status)
+        client._worker.wait.side_effect = UcmError(
+            message, getattr(ErrorCode, code_name)
+        )
         with pytest.raises(UcmError):
             client.wait(task)
     client._worker.wait.assert_called_once_with(2)
     assert (2 not in client._tasks) is terminal
     assert (task.success is not None) is terminal
     assert task.prerequisite_handle == 42
+
+
+@pytest.mark.parametrize("layerwise", [False, True])
+def test_load_submission_failure_stops_only_the_failed_request(layerwise):
+    from ucm.integration.vllm.v2.connector_worker import UCMConnectorWorker
+    from ucm.integration.vllm.v2.protocol import RequestMetadata, UCMConnectorMetadata
+    from ucm.integration.vllm.v2.store_client import PreparedJob, StoreIOError
+
+    worker = object.__new__(UCMConnectorWorker)
+    worker.use_layerwise = layerwise
+    worker._device = None
+    worker.layout = NS(layer_ids=(0, 1, 2))
+    worker._async_loads = {}
+    worker._layer_load_tasks = {}
+    worker._completion_metadata = NS(failed_load_request_ids=set())
+    worker._invalid_vllm_block_ids = set()
+    worker._build_transfer_batches = Mock(return_value=(object(),))
+    worker._store_worker = Mock()
+    first_task = object()
+    worker._store_worker.load.side_effect = [
+        first_task,
+        StoreIOError("rejected"),
+        object(),
+        object(),
+        object(),
+    ]
+
+    def plan(job_id):
+        return NS(
+            prepared_job=PreparedJob(job_id, ()),
+            group_ids=(),
+            vllm_block_ids_by_group=(),
+            state_checkpoint_block_ids_by_group=(),
+        )
+
+    first = RequestMetadata("r1", load_plans=(plan(1), plan(3), plan(5)))
+    second = RequestMetadata("r2", load_plans=(plan(7),))
+    metadata = UCMConnectorMetadata(requests={"r1": first, "r2": second})
+    worker.start_load_kv(metadata, None)
+
+    submitted = [c.args[0].job_id for c in worker._store_worker.load.call_args_list]
+    if layerwise:
+        # Failure at layer 1 skips both the last layer and subsequent plans.
+        assert submitted == [1, 1, 7, 7, 7]
+        assert worker._step_failed_loads() == {"r1"}
+        assert worker._layer_load_tasks[0][0] == (first, first_task)
+    else:
+        assert submitted == [1, 3, 7]
+        assert worker._async_loads["r1"].failed
+        assert worker._async_loads["r1"].tasks == [first_task]
+        assert not worker._async_loads["r2"].failed
 
 
 def test_defer_finalize_keeps_load_failure_guard_and_pending_put_work():
