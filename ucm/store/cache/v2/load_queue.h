@@ -487,7 +487,8 @@ private:
         for (;;) {
             auto state = task.bufferHandle->GetState();
             if (state == SlotState::Ready) { break; }
-            if (state == SlotState::Failed || failureSet_->Contains(task.task->id)) {
+            if (state == SlotState::Failed || state == SlotState::DumpPending ||
+                failureSet_->Contains(task.task->id)) {
                 s = Status::Error();
                 break;
             }

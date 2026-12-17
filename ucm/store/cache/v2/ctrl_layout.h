@@ -49,7 +49,7 @@ class CtrlLayout {
 public:
     using BucketLock = SharedMutex;
     struct SlotMeta {
-        enum class State : uint8_t { Loading, Ready, Failed };
+        enum class State : uint8_t { Loading, Ready, Failed, DumpPending };
         /* Hot line: CAS contention point of the pin protocol. */
         alignas(64) std::atomic<size_t> reference{0};
         /* Cache key snapshot: key[0]/key[1] = BlockId (16B), key[2] = offset. */

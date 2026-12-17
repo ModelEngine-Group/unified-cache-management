@@ -196,6 +196,19 @@ class UcmPipelineStore(UcmKVStoreBaseV1):
     def wait(self, task: Task) -> None:
         return self.store_.Wait(task.task_id)
 
+    def supports_staged_dump(self) -> bool:
+        return self.store_.SupportsStagedDump()
+
+    def dump_staged_data(self, block_ids, shard_indices, addrs, event, generation):
+        ids = np.frombuffer(b"".join(block_ids), dtype=np.uint8)
+        indexes = array.array("Q", shard_indices)
+        task_id, ticket = self.store_.DumpStaged(ids, indexes, addrs, event, generation)
+        return UcmPipelineStoreTransTask(task_id), ticket
+
+    def finish_staged_files(self, block_ids, generation, commit):
+        ids = np.frombuffer(b"".join(block_ids), dtype=np.uint8)
+        return self.store_.FinishStagedFiles(ids, generation, commit)
+
     def check(self, task: Task) -> bool:
         return self.store_.Check(task.task_id)
 

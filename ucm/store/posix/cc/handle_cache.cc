@@ -65,23 +65,33 @@ LoadHandleCache::BorrowedFd LoadHandleCache::GetOrOpen(const Detail::BlockId& id
                                                        size_t backendIndex, const std::string& path)
 {
     const Key key{id, backendIndex};
+    const auto matchesPath = [&path](int32_t fd) {
+        struct stat openFile{}, currentFile{};
+        return ::fstat(fd, &openFile) == 0 && ::stat(path.c_str(), &currentFile) == 0 &&
+               openFile.st_dev == currentFile.st_dev && openFile.st_ino == currentFile.st_ino;
+    };
     auto hit = OptimisticGet(key);
-    if (hit.Valid()) {
+    if (hit.Valid() && matchesPath(hit.Fd())) {
         RecordHit();
         return hit;
     }
     RecordMiss();
-    int32_t fd = -1;
+    const auto openPath = [&] {
 #ifdef UCM_ENABLE_TEST_HOOKS
-    auto hook = TestHooks::GetOpenHook();
-    fd = hook ? hook(path, openFlags_, kNewFilePerm)
-              : ::open(path.c_str(), openFlags_, kNewFilePerm);
-#else
-    fd = ::open(path.c_str(), openFlags_, kNewFilePerm);
+        if (auto hook = TestHooks::GetOpenHook()) { return hook(path, openFlags_, kNewFilePerm); }
 #endif
+        return ::open(path.c_str(), openFlags_, kNewFilePerm);
+    };
+    auto fd = openPath();
     if (fd < 0) { return MakeBorrowed(-1, errno, false, kInvalidSlot); }
-    if (slots_.empty()) { return MakeBorrowed(fd, 0, false, kInvalidSlot); }
+    if (slots_.empty() || hit.Valid()) { return MakeBorrowed(fd, 0, false, kInvalidSlot); }
     auto inserted = TryInsert(key, fd);
+    // A concurrent reader may have populated the index with the old inode
+    // while this read was opening the new archive.
+    if (inserted.Cached() && inserted.Fd() != fd && !matchesPath(inserted.Fd())) {
+        fd = openPath();
+        return MakeBorrowed(fd, fd < 0 ? errno : 0, false, kInvalidSlot);
+    }
     if (!inserted.Cached()) { RecordBypass(); }
     return inserted;
 }

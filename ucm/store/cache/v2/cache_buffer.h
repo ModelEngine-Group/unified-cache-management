@@ -94,7 +94,9 @@ public:
         {
             // A moved-from handle no longer owns a slot reference.
             if (buf_ != nullptr) {
-                if (owner_ && GetState() == State::Loading) { buf_->MarkFailed(slotIdx_); }
+                if (owner_ && (GetState() == State::Loading || GetState() == State::DumpPending)) {
+                    buf_->MarkFailed(slotIdx_);
+                }
                 buf_->Release(slotIdx_);
             }
         }
@@ -110,6 +112,12 @@ public:
         // CPU access.
         void* HostMappedData() { return buf_->data_.HostMappedDeviceDataAt(slotIdx_); }
         CtrlLayout::SlotMeta::State GetState() const { return buf_->GetState(slotIdx_); }
+        void MarkDumpPending()
+        {
+            assert(Owner());
+            buf_->ctrl_.Layout().SlotMetaArr()[slotIdx_].state.store(
+                State::DumpPending, std::memory_order_release);
+        }
         void MarkReady()
         {
             if (Owner()) { buf_->MarkReady(slotIdx_); }

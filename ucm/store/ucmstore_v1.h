@@ -67,6 +67,7 @@ public:
      */
     virtual std::string Readme() const = 0;
 
+
     /**
      * @brief Check whether the given blocks exist in storage.
      *
@@ -209,6 +210,12 @@ public:
      *         describing the failure.
      */
     virtual Status Wait(Detail::TaskHandle taskId) = 0;
+
+    virtual bool SupportsStagedDump() const { return false; }
+    virtual Status FinishStagedDump(const Detail::BlockId&, uint64_t, bool)
+    {
+        return Status::Unsupported();
+    }
 
 protected:
     /**

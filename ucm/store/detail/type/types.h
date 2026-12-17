@@ -25,7 +25,10 @@
 #define UNIFIEDCACHE_STORE_DETAIL_TYPE_TYPES_H
 
 #include <array>
+#include <atomic>
 #include <cstdint>
+#include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -52,6 +55,14 @@ struct Shard {
     BlockId owner;            /* Parent block identifier */
     std::size_t index;        /* Shard index inside the block */
     std::vector<void*> addrs; /* Device-side buffer addresses */
+    uint64_t generation{0};   /* Nonzero dumps use an unpublished Posix file. */
+};
+
+// One transfer ticket is completed by Cache after its backend I/O is terminal.
+// The callbacks own the staged slots until the connector decides publication.
+struct DumpTicket {
+    std::atomic<int> result{0};  // pending, success (+1), failure (-1)
+    std::function<void(bool)> release;
 };
 
 /**
@@ -87,6 +98,7 @@ struct TaskDesc : std::vector<Shard> {
     MemoryType memoryType{MemoryType::HBM};
     /** Shared keys requested by every rank may distribute backend fills. */
     bool distributeBackendLoad{false};
+    std::shared_ptr<DumpTicket> dumpTicket;
 };
 
 }  // namespace UC::Detail

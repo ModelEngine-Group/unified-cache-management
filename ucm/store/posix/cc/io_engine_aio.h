@@ -126,7 +126,8 @@ private:
     template <bool dump>
     void OnIoCallback(const TaskPtr& task, WaiterPtr w,
                       std::shared_ptr<LoadHandleCache::BorrowedFd> borrowed, int32_t fd,
-                      size_t shardIndex, uint64_t ino, const Detail::BlockId& id,
+                      size_t shardIndex, uint64_t ino, uint64_t generation,
+                      const Detail::BlockId& id,
                       const AioImpl::Result& result)
     {
         const auto tid = task->id;
@@ -147,9 +148,9 @@ private:
         if constexpr (dump) {
             if (fd >= 0) { ::close(fd); }
             const auto ok = result.error == 0 && !shortIo && !failureSet_.Contains(tid);
-            if (ok && tracker_.MarkDone(id, shardIndex, ino)) {
+            if (generation == 0 && ok && tracker_.MarkDone(id, shardIndex, ino)) {
                 CommitBlock(*task, id, true, ino);
-            } else if (!ok && shardIndex + 1 == nShardPerBlock_) {
+            } else if (generation == 0 && !ok && shardIndex + 1 == nShardPerBlock_) {
                 CommitBlock(*task, id, false);
             }
         }
@@ -161,7 +162,7 @@ private:
     {
         const auto tid = task->id;
         const auto shardIndex = shard.index;
-        const auto last = shardIndex + 1 == nShardPerBlock_;
+        const auto last = shard.generation == 0 && shardIndex + 1 == nShardPerBlock_;
         const auto ino = dump ? InoOf(result.fd) : 0;
         const auto& id = shard.owner;
         auto handleFailure = [this, task, tid, w, last, id](int32_t fd, Status status) {
@@ -202,8 +203,9 @@ private:
         io.length = shardSize_;
         io.buffer = shard.addrs.front();
         io.tag = tid;
-        io.callback = [this, task, w, borrowed, fd, shardIndex, ino, id](AioImpl::Result ioResult) {
-            OnIoCallback<dump>(task, w, borrowed, fd, shardIndex, ino, id, ioResult);
+        io.callback = [this, task, w, borrowed, fd, shardIndex, ino, id,
+                       generation = shard.generation](AioImpl::Result ioResult) {
+            OnIoCallback<dump>(task, w, borrowed, fd, shardIndex, ino, generation, id, ioResult);
         };
         auto status = dump ? aio_.WriteAsync(std::move(io)) : aio_.ReadAsync(std::move(io));
         if (status.Failure()) {
@@ -239,6 +241,7 @@ private:
             task.tag = t->id;
             task.useHandleCache = !dump;
             task.backendIndex = t->backendIndex;
+            task.generation = shard.generation;
             task.callback = [this, t, w, i](BlockOperator::OpenResult result) {
                 OnOpenCallback<dump>(t, w, t->desc[i], std::move(result));
             };
@@ -381,7 +384,9 @@ private:
         failureSet_.Insert(id);
         aio_.CancelTask(id);
         blockOperator_.CancelQueued(id);
-        if (w) { w->Abort(); }
+        // Staged writes retain their Cache slot and temporary file until even
+        // uncancellable I/O has physically finished.
+        if (w && (t->desc.empty() || t->desc.front().generation == 0)) { w->Abort(); }
     }
 };
 

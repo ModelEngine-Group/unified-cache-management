@@ -79,6 +79,7 @@ public:
     const SpaceLayout* GetLayout() const { return &layout_; }
     BackendManager* GetBackendManager() { return &backendMgr_; }
     const BackendManager* GetBackendManager() const { return &backendMgr_; }
+    const BackendManager* GetBackendManager() const { return &backendMgr_; }
 
 private:
     Status LookupOnBackends(const std::function<Status(size_t backendIndex)>& runRound);

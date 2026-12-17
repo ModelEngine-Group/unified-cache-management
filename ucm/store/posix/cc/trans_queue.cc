@@ -156,14 +156,14 @@ void TransQueue::DumpWorker(IoUnit& ios)
     }
     auto s = H2S(ios);
     const auto& backend = (*backends_)[ios.task->backendIndex];
-    if (s.Success()) {
+    if (ios.shard.generation == 0 && s.Success()) {
         if (tracker_.MarkDone(ios.shard.owner, ios.shard.index, ios.ino)) {
             const auto path = layout_->ActivatedFilePath(backend, ios.shard.owner);
             if (ios.ino != 0 && InoOf(path) == ios.ino) {
                 layout_->CommitFile(backend, ios.shard.owner, true);
             }
         }
-    } else if (ios.shard.index + 1 == nShardPerBlock_) {
+    } else if (ios.shard.generation == 0 && ios.shard.index + 1 == nShardPerBlock_) {
         layout_->CommitFile(backend, ios.shard.owner, false);
     }
     if (s.Failure()) [[unlikely]] {
@@ -177,7 +177,9 @@ Status TransQueue::H2S(IoUnit& ios)
 {
     const auto backendIndex = ios.task->backendIndex;
     const auto& backend = (*backends_)[backendIndex];
-    const auto& path = layout_->ActivatedFilePath(backend, ios.shard.owner);
+    const auto path = ios.shard.generation == 0
+                          ? layout_->ActivatedFilePath(backend, ios.shard.owner)
+                          : layout_->StagedFilePath(backend, ios.shard.owner, ios.shard.generation);
     PosixFile file{path};
     auto flags = PosixFile::OpenFlag::CREATE | PosixFile::OpenFlag::WRITE_ONLY;
     if (ioDirect_) { flags |= PosixFile::OpenFlag::DIRECT; }

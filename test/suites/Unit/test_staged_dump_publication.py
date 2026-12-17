@@ -1,0 +1,194 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+import ast
+import importlib.util
+import sys
+import tempfile
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+
+_SOURCE = Path(__file__).resolve().parents[3] / "ucm/integration/vllm/staged_dump.py"
+_SPEC = importlib.util.spec_from_file_location("ucm_staged_dump_test", _SOURCE)
+_MODULE = importlib.util.module_from_spec(_SPEC)
+sys.modules[_SPEC.name] = _MODULE
+_SPEC.loader.exec_module(_MODULE)
+DumpPublications = _MODULE.DumpPublications
+WorkerDump = _MODULE.WorkerDump
+
+
+class Files:
+    def __init__(self, root):
+        self.root = root
+        self.archived = root / "block"
+        self.dram = None
+
+    def staged(self, generation):
+        return self.root / f"block.tmp.{generation}"
+
+    def finish_staged_files(self, keys, generation, commit):
+        assert keys == [b"block"]
+        staged = self.staged(generation)
+        if commit:
+            if not staged.exists():
+                return False
+            staged.replace(self.archived)
+        else:
+            staged.unlink(missing_ok=True)
+        return True
+
+    def load(self):
+        return self.dram if self.dram is not None else self.archived.read_bytes()
+
+
+class Ticket:
+    def __init__(self, files):
+        self.files = files
+        self.io_result = 1
+
+    def result(self):
+        return self.io_result
+
+    def finish(self, commit):
+        if commit:
+            self.files.dram = self.files.archived.read_bytes()
+
+
+class StagedDumpPublicationTest(unittest.TestCase):
+    def test_connector_direct_and_layerwise_preserve_rank_keys_and_shard_indices(self):
+        source = _SOURCE.with_name("ucm_connector.py")
+        tree = ast.parse(source.read_text(encoding="utf-8"))
+        direct = next(node for node in tree.body if getattr(node, "name", "") == "UCMDirectConnector")
+        names = {"_bind_staged_dumps", "_submit_staged_dumps", "_rank_store_block_ids"}
+        namespace = {
+            "WorkerDump": WorkerDump,
+            "PendingDumpTask": lambda *args, **kwargs: (args, kwargs),
+            "UCMConnectorMetadata": object,
+            "time": _MODULE.time,
+            "np": np,
+        }
+        for node in direct.body:
+            if getattr(node, "name", "") in names:
+                exec(compile(ast.Module(body=[node], type_ignores=[]), str(source), "exec"), namespace)
+        for layerwise in (False, True):
+            for mla in (False, True):
+                submitted = []
+
+                def submit(keys, shards, pointers, event, generation):
+                    submitted.append((keys.copy(), shards, pointers.copy(), generation))
+                    return object(), None
+
+                def extract(blocks, layer_first=False):
+                    return np.array([[[101]], [[102]]] if layer_first else [[101, 102]])
+
+                connector = SimpleNamespace(
+                    use_layerwise=layerwise,
+                    layer_ids=[4, 5],
+                    first_layer_id=4,
+                    _is_pp=True,
+                    is_mla=mla,
+                    tp_rank=1,
+                    tp_size=2,
+                    request_hasher=lambda key: key + b".tp1",
+                    _staged_worker_dumps={},
+                    _staged_dump_timeout=10,
+                    _pending_dump_tasks=[],
+                    kv_cache_layout=SimpleNamespace(extract_block_addrs=extract),
+                    store=SimpleNamespace(dump_staged_data=submit),
+                    _get_event_handle=lambda: 0,
+                    _get_rank_dump_blocks=lambda request: ([b"block"], [2]),
+                )
+                connector._rank_store_block_ids = lambda keys: namespace[
+                    "_rank_store_block_ids"
+                ](connector, keys)
+                meta = SimpleNamespace(
+                    dump_decisions={}, staged_dumps={"request": 42}, request_meta={"request": None}
+                )
+                namespace["_bind_staged_dumps"](connector, meta)
+                for layer in ([4, 5, 5] if layerwise else [None]):
+                    namespace["_submit_staged_dumps"](connector, meta, layer)
+                store_key = b"block" if mla else b"block.tp1"
+                self.assertEqual([item[0] for item in submitted], [[store_key]] * len(submitted))
+                self.assertEqual([item[1] for item in submitted], [[0], [1]] if layerwise else [[0]])
+                self.assertEqual({item[3] for item in submitted}, {42})
+
+    def test_nonwriter_failure_prevents_archive_and_does_not_unmask_old_bad_copy(self):
+        scheduler = DumpPublications(2, 10)
+        scheduler.quarantine([b"block"])
+        gen = scheduler.reserve("request", [b"block"], True)
+        scheduler.update({gen: {0: True}}, {})
+        self.assertEqual(scheduler.decisions(), {})
+        with tempfile.TemporaryDirectory() as root:
+            files = Files(Path(root))
+            files.archived.write_bytes(b"old")
+            files.staged(gen).write_bytes(b"bad")
+            scheduler.update({gen: {1: False}}, {})
+            stage = WorkerDump(gen, [b"block"], 2, 0, shards={0}, sealed=True)
+            stage.decision = scheduler.decisions()[gen]
+            self.assertFalse(stage.finish(files))
+            self.assertFalse(files.staged(gen).exists())
+            self.assertEqual(files.archived.read_bytes(), b"old")
+            scheduler.update({}, {gen: {0: False, 1: False}})
+            self.assertEqual(scheduler.prefix([b"block"]), [])
+
+    def test_restored_copy_is_readable_after_dram_eviction(self):
+        scheduler = DumpPublications(2, 10)
+        scheduler.quarantine([b"block"])
+        gen = scheduler.reserve("restored", [b"block"], False)
+        scheduler.update({gen: {0: True, 1: True}}, {})
+        with tempfile.TemporaryDirectory() as root, ThreadPoolExecutor(1) as executor:
+            files = Files(Path(root))
+            files.archived.write_bytes(b"old")
+            ticket = Ticket(files)
+            ticket.io_result = 0
+            stage = WorkerDump(
+                gen, [b"block"], 1, _MODULE.time.monotonic() + 10, sealed=True, tickets={0: ticket}
+            )
+            stage.decision = scheduler.decisions()[gen]
+            stage.advance(files, executor)
+            self.assertIsNone(stage.finalizing)
+            files.staged(gen).write_bytes(b"fixed")
+            stage.shards.add(0)
+            ticket.io_result = 1
+            stage.advance(files, executor)
+            self.assertTrue(stage.finalizing.result(timeout=2))
+            scheduler.update({}, {gen: {0: True}})
+            self.assertEqual(scheduler.prefix([b"block"]), [])
+            scheduler.update({}, {gen: {1: True}})
+            self.assertEqual(scheduler.prefix([b"block"]), [b"block"])
+            self.assertEqual(files.load(), b"fixed")
+            files.dram = None
+            self.assertEqual(files.load(), b"fixed")
+
+    def test_missing_archive_does_not_clear_quarantine(self):
+        scheduler = DumpPublications(1, 10)
+        scheduler.quarantine([b"block"])
+        gen = scheduler.reserve("request", [b"block"], False)
+        scheduler.update({gen: {0: True}}, {})
+        with tempfile.TemporaryDirectory() as root:
+            files = Files(Path(root))
+            files.archived.write_bytes(b"old")
+            stage = WorkerDump(gen, [b"block"], 1, 0, shards={0}, sealed=True)
+            stage.decision = scheduler.decisions()[gen]
+            self.assertFalse(stage.finish(files))
+            scheduler.update({}, {gen: {0: False}})
+            self.assertEqual(scheduler.prefix([b"block"]), [])
+
+    def test_late_read_failure_and_duplicate_writer_keep_fence(self):
+        scheduler = DumpPublications(1, 10)
+        scheduler.quarantine([b"block"])
+        gen = scheduler.reserve("restored", [b"block"], False)
+        self.assertIsNone(scheduler.reserve("duplicate", [b"block"], False))
+        scheduler.update({gen: {0: True}}, {})
+        self.assertTrue(scheduler.decisions()[gen])
+        scheduler.quarantine([b"block"])
+        scheduler.update({}, {gen: {0: True}})
+        self.assertEqual(scheduler.prefix([b"block"]), [])
+        self.assertIsNotNone(scheduler.reserve("next", [b"block"], False))
+
+
+if __name__ == "__main__":
+    unittest.main()
