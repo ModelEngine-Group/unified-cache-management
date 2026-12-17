@@ -26,6 +26,7 @@
 #include <chrono>
 #include <cstring>
 #include <thread>
+#include "logger.h"
 
 namespace UC::Store {
 namespace {
@@ -53,12 +54,12 @@ constexpr uint8_t kKindDump = 2;
 constexpr std::chrono::milliseconds kAttachTimeout{30000};
 constexpr std::chrono::microseconds kAttachPollInterval{200};
 constexpr int kMaxEvictAttempts = 8;
-// A probe that reaches an empty cell re-probes a few times before reporting
-// a miss: an in-flight index rebuild wipes cells to empty, and the budget
-// covers the overlap. An exhausted budget reports the key absent and the
-// caller falls back to the metadata plane, which by then has finished the
-// rebuild.
-constexpr int kFindRetries = 4;
+// A probe that hits an empty cell inside an in-flight rebuild waits the
+// rebuild out at this interval for as long as it takes -- a healthy pass is
+// seconds, so a backoff streak that reaches the heartbeat means the rebuild
+// is stuck, and the heartbeat makes the hung waiter visible.
+constexpr std::chrono::microseconds kFindRetryInterval{200};
+constexpr int kFindStuckLogEvery = 50000;  // 10s of backoff per heartbeat
 
 // Fixed-content hash of a BlockId. Same mix as the std::hash<BlockId>
 // specialization, written out here: the pool layout must stay stable across
@@ -178,14 +179,15 @@ struct Found {
 // key inside a window keeps its bucket valid until the window closes, and each
 // bucket is a single atomic word, so no read can tear.
 //
-// An empty cell proves absence only on a quiescent table: an in-flight
-// rebuild wipes cells to empty, so the epoch is sampled before the probe and
-// re-read at the miss; a change or an odd value means the miss may be an
-// artifact of the rebuild and the probe restarts. A hit needs no epoch check
-// -- slot-level validation is the authority and entry identity is stable
-// across a rebuild. On a weakly ordered machine the epoch read can lag the
-// cell clear for a narrow window; the outcome degrades to the same transient
-// miss the retry budget already covers, never to a wrong hit.
+// An empty cell proves absence only on a quiescent table, so the epoch
+// brackets the probe: a miss that overlaps a rebuild waits the rebuild out,
+// for as long as it takes -- a wait that outlasts any healthy pass logs a
+// heartbeat, so a stuck rebuild stays visible. A hit needs no epoch check --
+// slot validation is the authority and entry identity survives a rebuild.
+// The opening flip is acquire-ordered ahead of the wipe, so on real hardware
+// a wiped cell implies the odd epoch and the wipe is never mistaken for
+// absence; staleness the memory model still allows can at worst surface a
+// transient miss, never a wrong hit.
 bool FindSlot(const BlockId& key, const std::atomic<uint64_t>& epoch,
               std::atomic<uint64_t>* buckets, const void* slots, uint32_t nBucket,
               Found* out) noexcept
@@ -193,7 +195,7 @@ bool FindSlot(const BlockId& key, const std::atomic<uint64_t>& epoch,
     const uint64_t hash = HashOf(key);
     const uint32_t tag = TagOf(hash);
     auto* entries = static_cast<const SlotEntry*>(slots);
-    for (int attempt = 0;; ++attempt) {
+    for (uint64_t waits = 0;;) {
         const uint64_t before = epoch.load(std::memory_order_acquire);
         uint32_t pos = HomeOf(hash, nBucket);
         for (uint32_t steps = 0; steps < nBucket; ++steps) {
@@ -213,7 +215,16 @@ bool FindSlot(const BlockId& key, const std::atomic<uint64_t>& epoch,
         }
         const uint64_t after = epoch.load(std::memory_order_acquire);
         if (before == after && (before & 1) == 0) { return false; }
-        if (attempt >= kFindRetries) { return false; }
+        if ((after & 1) != 0) {
+            if (++waits % kFindStuckLogEvery == 0) {
+                const auto waited =
+                    std::chrono::duration_cast<std::chrono::seconds>(waits * kFindRetryInterval)
+                        .count();
+                UC_WARN_UNLIMITED("cache buffer: index rebuild in flight {}s (epoch {}), key {}",
+                                  waited, after, key.ToString());
+            }
+            std::this_thread::sleep_for(kFindRetryInterval);
+        }
     }
 }
 
@@ -721,7 +732,9 @@ Status CacheBuffer::FreeReservation(uint32_t slot, bool poison)
 Status CacheBuffer::Rebuild()
 {
     auto* entries = static_cast<SlotEntry*>(slots_);
-    epoch_->fetch_add(1, std::memory_order_release);  // odd: table in flux
+    // acq_rel keeps the wipe below ordered after the flip: a wiped cell
+    // implies the odd epoch to every observer.
+    epoch_->fetch_add(1, std::memory_order_acq_rel);  // odd: table in flux
     for (uint32_t b = 0; b < nBucket_; ++b) {
         buckets_[b].store(kBucketEmpty, std::memory_order_relaxed);
     }
