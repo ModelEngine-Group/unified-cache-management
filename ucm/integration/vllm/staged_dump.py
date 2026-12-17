@@ -101,6 +101,12 @@ class DumpPublications:
             if job.decision is not None
         }
 
+    def needs_control_step(self) -> bool:
+        # Stop polling a missing worker forever. Keep its key fenced until
+        # the worker actually reports that the generation has drained.
+        now = time.monotonic()
+        return any(now < job.deadline + self.timeout for job in self.jobs.values())
+
 
 @dataclass
 class WorkerDump:
@@ -140,21 +146,30 @@ class WorkerDump:
                 self.tickets[shard].finish(commit and published)
         return commit and published
 
-    def advance(self, store, executor: ThreadPoolExecutor, force_abort=False):
+    def advance(self, store, executor: ThreadPoolExecutor):
+        expired = time.monotonic() >= self.deadline
+        if expired or self.decision is False:
+            self.sealed = True
         if (
             self.finalizing is not None
             or not self.sealed
             or self.outstanding
             or any(ticket.result() == 0 for ticket in self.tickets.values())
-            or (
-                self.decision is None
-                and not force_abort
-                and time.monotonic() < self.deadline
-            )
+            or (self.decision is None and not expired)
         ):
             return
         self.finalizing = executor.submit(
             self.finish,
             store,
-            force_abort or self.decision is None or time.monotonic() >= self.deadline,
+            self.decision is None or expired,
         )
+
+    def close(self, store) -> None:
+        if self.finalizing is not None:
+            self.finalizing.result()
+            return
+        # At shutdown the caller has already waited for the GPU transfers.
+        # A Cache task can finish its D2H before its Posix I/O releases the slot.
+        for ticket in self.tickets.values():
+            ticket.wait()
+        self.finish(store, force_abort=True)

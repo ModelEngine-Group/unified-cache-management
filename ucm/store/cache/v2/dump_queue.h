@@ -129,7 +129,7 @@ public:
         UC_ERROR("Waiting queue full, submit dump task({}) failed.", task->id);
         Metrics::UpdateStats(NAME_TO_METRIC_ID("cache_dump_queue_full_total"), 1.0);
         failureSet_->Insert(task->id);
-        if (task->desc.dumpTicket) { task->desc.dumpTicket->result.store(-1); }
+        if (task->desc.dumpTicket) { task->desc.dumpTicket->Complete(false); }
         waiter->Done();
     }
     void Close()
@@ -173,10 +173,10 @@ private:
             if (s.Failure()) [[unlikely]] {
                 task->Fail(s);
                 failureSet_->Insert(task->id);
-                if (task->desc.dumpTicket) { task->desc.dumpTicket->result.store(-1); }
+                if (task->desc.dumpTicket) { task->desc.dumpTicket->Complete(false); }
             }
         } else if (task->desc.dumpTicket) {
-            task->desc.dumpTicket->result.store(-1);
+            task->desc.dumpTicket->Complete(false);
         }
         waiter->Done();
     }
@@ -344,7 +344,7 @@ private:
         } else {
             FailOwnedHandles(ctx);
         }
-        ctx.ticket->result.store(success ? 1 : -1, std::memory_order_release);
+        ctx.ticket->Complete(success);
     }
     void BackendWaitStage()
     {
@@ -378,7 +378,7 @@ private:
         while (waiting_.TryPop(pair)) {
             UC_WARN("Cache2 dump task({}) discarded on close.", pair.first->id);
             failureSet_->Insert(pair.first->id);
-            if (pair.first->desc.dumpTicket) { pair.first->desc.dumpTicket->result.store(-1); }
+            if (pair.first->desc.dumpTicket) { pair.first->desc.dumpTicket->Complete(false); }
             pair.second->Done();
         }
     }

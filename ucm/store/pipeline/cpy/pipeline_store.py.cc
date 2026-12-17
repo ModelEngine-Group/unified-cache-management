@@ -356,11 +356,10 @@ PYBIND11_MODULE(ucmpipelinestore, m)
     py::register_exception<StoreUnhealthyError>(m, "StoreUnhealthyError",
                                                 errors.attr("StoreUnhealthyError").ptr());
     py::class_<UC::Detail::DumpTicket, std::shared_ptr<UC::Detail::DumpTicket>>(m, "DumpTicket")
-        .def("result", [](const UC::Detail::DumpTicket& ticket) {
-            return ticket.result.load(std::memory_order_acquire);
-        })
+        .def("result", &UC::Detail::DumpTicket::Result)
+        .def("wait", &UC::Detail::DumpTicket::Wait, py::call_guard<py::gil_scoped_release>())
         .def("finish", [](UC::Detail::DumpTicket& ticket, bool commit) {
-            if (ticket.result.load(std::memory_order_acquire) == 1 && ticket.release) {
+            if (ticket.Result() == 1 && ticket.release) {
                 ticket.release(commit);
                 ticket.release = {};
             }

@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 
 import numpy as np
@@ -188,6 +189,62 @@ class StagedDumpPublicationTest(unittest.TestCase):
         scheduler.update({}, {gen: {0: True}})
         self.assertEqual(scheduler.prefix([b"block"]), [])
         self.assertIsNotNone(scheduler.reserve("next", [b"block"], False))
+
+    def test_control_only_step_drops_staging_without_wait_for_save(self):
+        scheduler = DumpPublications(2, 10)
+        gen = scheduler.reserve("last_request", [b"block"], True)
+        scheduler.update({gen: {0: True, 1: False}}, {})
+        self.assertTrue(scheduler.needs_control_step())
+        decision = scheduler.decisions()[gen]
+        with tempfile.TemporaryDirectory() as root, ThreadPoolExecutor(1) as executor:
+            files = Files(Path(root))
+            files.staged(gen).write_bytes(b"bad")
+            # No wait_for_save call happened on the control-only step.
+            stage = WorkerDump(gen, [b"block"], 1, _MODULE.time.monotonic() + 10)
+            stage.decision = decision
+            stage.advance(files, executor)
+            self.assertFalse(stage.finalizing.result(timeout=2))
+            self.assertFalse(files.staged(gen).exists())
+            self.assertFalse(files.archived.exists())
+            scheduler.update({}, {gen: {0: False}})
+            self.assertTrue(scheduler.needs_control_step())
+            scheduler.update({}, {gen: {1: False}})
+            self.assertFalse(scheduler.needs_control_step())
+
+    def test_stalled_control_expires_without_releasing_the_key(self):
+        scheduler = DumpPublications(2, 10)
+        gen = scheduler.reserve("stalled", [b"block"], True)
+        scheduler.jobs[gen].deadline -= 30
+        self.assertFalse(scheduler.needs_control_step())
+        self.assertFalse(scheduler.decisions()[gen])
+        self.assertEqual(scheduler.prefix([b"block"]), [])
+        scheduler.update({}, {gen: {0: False, 1: False}})
+        self.assertEqual(scheduler.prefix([b"block"]), [b"block"])
+
+    def test_shutdown_waits_for_backend_to_release_staging(self):
+        waiting = Event()
+        completed = Event()
+
+        class PendingTicket(Ticket):
+            def wait(self):
+                waiting.set()
+                if not completed.wait(2):
+                    raise TimeoutError("test did not release pending I/O")
+
+        with tempfile.TemporaryDirectory() as root, ThreadPoolExecutor(1) as executor:
+            files = Files(Path(root))
+            files.staged(7).write_bytes(b"staged")
+            ticket = PendingTicket(files)
+            stage = WorkerDump(7, [b"block"], 1, 0, tickets={0: ticket})
+            closing = executor.submit(stage.close, files)
+            try:
+                self.assertTrue(waiting.wait(2))
+                self.assertTrue(files.staged(7).exists())
+            finally:
+                completed.set()
+            closing.result(timeout=2)
+            self.assertFalse(files.staged(7).exists())
+            self.assertFalse(files.archived.exists())
 
 
 if __name__ == "__main__":

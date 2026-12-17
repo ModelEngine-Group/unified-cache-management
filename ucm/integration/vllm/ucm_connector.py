@@ -3069,7 +3069,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
                     self._connector_worker_meta.mark_failed(request_id)
             self._vote_staged_dump(generation, success)
 
-    def _poll_staged_dumps(self, force_abort=False) -> None:
+    def _poll_staged_dumps(self) -> None:
         if not self._staged_worker_dumps:
             return
         if self._dump_finalize_pool is None:
@@ -3077,7 +3077,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
                 max_workers=1, thread_name_prefix="ucm-dump-publish"
             )
         for generation, staged in tuple(self._staged_worker_dumps.items()):
-            staged.advance(self.store, self._dump_finalize_pool, force_abort)
+            staged.advance(self.store, self._dump_finalize_pool)
             if staged.finalizing is None or not staged.finalizing.done():
                 continue
             try:
@@ -3507,11 +3507,15 @@ class UCMDirectConnector(KVConnectorBase_V1):
         self._release_bound_async_load_event()
         if getattr(self, "_staged_worker_dumps", None):
             self._flush_pending_dump_tasks()
-            for staged in self._staged_worker_dumps.values():
-                staged.sealed = True
-            self._poll_staged_dumps(force_abort=True)
-            if self._dump_finalize_pool is not None:
-                self._dump_finalize_pool.shutdown(wait=True)
+            for generation, staged in self._staged_worker_dumps.items():
+                try:
+                    staged.close(self.store)
+                except Exception as error:
+                    logger.error_limit(f"Could not close staged dump {generation}: {error}")
+            self._staged_worker_dumps.clear()
+        if getattr(self, "_dump_finalize_pool", None) is not None:
+            self._dump_finalize_pool.shutdown(wait=True)
+            self._dump_finalize_pool = None
         # Release the lookup pool so process exit cannot block on it.
         pool = getattr(self, "_lookup_pool", None)
         if pool is not None:
@@ -4604,7 +4608,7 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
 
     def has_pending_push_work(self) -> bool:
         publications = getattr(self.connector, "_dump_publications", None)
-        return publications is not None and bool(publications.jobs)
+        return publications is not None and publications.needs_control_step()
 
     @_record_connector_interface_duration
     def get_block_size(self) -> int:
