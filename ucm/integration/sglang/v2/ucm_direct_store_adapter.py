@@ -96,18 +96,15 @@ def create_store(
 def pack_load_arrays(arrays):
     pointers, sizes, offsets = arrays
     rows = len(pointers)
-    return (
-        pointers.tobytes(),
-        sizes * rows,
-        offsets * rows,
-    )
+    # PreparedPages already provides a C-contiguous uint64 pointer matrix.
+    if rows == 1:
+        return pointers, sizes, offsets
+    return pointers, sizes * rows, offsets * rows
 
 
 def pack_dump_payloads(payloads):
     return tuple(
-        array(
-            "Q", (word for payload in payloads for word in getattr(payload, field))
-        ).tobytes()
+        array("Q", (word for payload in payloads for word in getattr(payload, field)))
         for field in ("pointers", "sizes", "offsets")
     )
 

@@ -10,6 +10,7 @@ from array import array
 from pathlib import Path
 from unittest.mock import Mock, call, patch
 
+import numpy as np
 import yaml
 
 directory = Path(__file__).resolve().parents[1] / "ucm/integration/sglang/v2"
@@ -129,24 +130,31 @@ class StoreTest(unittest.TestCase):
                 self.assertEqual(self.assembler.call_count, len(steps))
 
     def test_load_and_dump_pack_rows(self):
-        def blob(*words):
-            return array("Q", words).tobytes()
-
-        pointers = Mock()
-        pointers.__len__ = Mock(return_value=2)
-        pointers.tobytes.return_value = blob(11, 12, 21, 22)
-        self.assertEqual(
-            store_api.pack_load_arrays((pointers, blob(4, 8), blob(0, 4))),
-            (blob(11, 12, 21, 22), blob(4, 8, 4, 8), blob(0, 4, 0, 4)),
-        )
+        pointers = np.array([[11, 12], [21, 22]], dtype=np.uint64)
+        sizes, offsets = array("Q", [4, 8]), array("Q", [0, 4])
+        single = store_api.pack_load_arrays((pointers[:1], sizes, offsets))
+        self.assertIs(single[1], sizes)
+        self.assertIs(single[2], offsets)
+        load = store_api.pack_load_arrays((pointers, sizes, offsets))
+        self.assertIs(load[0], pointers)
         payloads = [
             types.SimpleNamespace(pointers=[11, 12], sizes=[4, 8], offsets=[0, 4]),
             types.SimpleNamespace(pointers=[21, 22], sizes=[8, 4], offsets=[0, 8]),
         ]
-        self.assertEqual(
-            store_api.pack_dump_payloads(payloads),
-            (blob(11, 12, 21, 22), blob(4, 8, 8, 4), blob(0, 4, 0, 8)),
-        )
+        dump = store_api.pack_dump_payloads(payloads)
+        for buffers, lengths, positions in (
+            (load, [4, 8, 4, 8], [0, 4, 0, 4]),
+            (dump, [4, 8, 8, 4], [0, 4, 0, 8]),
+        ):
+            for buffer, expected in zip(
+                buffers, ([11, 12, 21, 22], lengths, positions)
+            ):
+                view = memoryview(buffer)
+                self.assertTrue(view.c_contiguous)
+                self.assertEqual(view.itemsize, 8)
+                self.assertEqual(
+                    np.frombuffer(view, dtype=np.uint64).tolist(), expected
+                )
 
 
 if __name__ == "__main__":
