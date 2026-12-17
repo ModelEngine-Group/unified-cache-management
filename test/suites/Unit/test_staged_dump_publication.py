@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
@@ -63,7 +64,13 @@ class StagedDumpPublicationTest(unittest.TestCase):
         source = _SOURCE.with_name("ucm_connector.py")
         tree = ast.parse(source.read_text(encoding="utf-8"))
         direct = next(node for node in tree.body if getattr(node, "name", "") == "UCMDirectConnector")
-        names = {"_bind_staged_dumps", "_submit_staged_dumps", "_rank_store_block_ids"}
+        names = {
+            "_bind_staged_dumps",
+            "_rank_store_block_ids",
+            "_staged_dump_geometry",
+            "_submit_staged_dumps",
+            "_submit_staged_rows",
+        }
         namespace = {
             "WorkerDump": WorkerDump,
             "PendingDumpTask": lambda *args, **kwargs: (args, kwargs),
@@ -105,6 +112,12 @@ class StagedDumpPublicationTest(unittest.TestCase):
                 connector._rank_store_block_ids = lambda keys: namespace[
                     "_rank_store_block_ids"
                 ](connector, keys)
+                connector._staged_dump_geometry = lambda request: namespace[
+                    "_staged_dump_geometry"
+                ](connector, request)
+                connector._submit_staged_rows = lambda *args: namespace[
+                    "_submit_staged_rows"
+                ](connector, *args)
                 meta = SimpleNamespace(
                     dump_decisions={}, staged_dumps={"request": 42}, request_meta={"request": None}
                 )
@@ -220,6 +233,8 @@ class StagedDumpPublicationTest(unittest.TestCase):
         self.assertEqual(scheduler.prefix([b"block"]), [])
         scheduler.update({}, {gen: {0: False, 1: False}})
         self.assertEqual(scheduler.prefix([b"block"]), [b"block"])
+        self.assertIsNone(scheduler.reserve("stalled", [b"later"], False))
+        self.assertIsNotNone(scheduler.reserve("recomputed", [b"later"], False))
 
     def test_shutdown_waits_for_backend_to_release_staging(self):
         waiting = Event()
@@ -245,6 +260,100 @@ class StagedDumpPublicationTest(unittest.TestCase):
             closing.result(timeout=2)
             self.assertFalse(files.staged(7).exists())
             self.assertFalse(files.archived.exists())
+
+    def test_two_store_publication_keeps_fence_when_wa_archive_fails(self):
+        scheduler = DumpPublications(1, 10)
+        scheduler.quarantine([b"block"])
+        generation = scheduler.reserve("fawa", [b"block"], True)
+        scheduler.update({generation: {0: True}}, {})
+        with tempfile.TemporaryDirectory() as root:
+            fa_path, wa_path = Path(root) / "fa", Path(root) / "wa"
+            fa_path.mkdir()
+            wa_path.mkdir()
+            fa, wa = Files(fa_path), Files(wa_path)
+            fa.staged(generation).write_bytes(b"valid fa")
+            dump = WorkerDump(
+                generation, [], 0, 0, decision=scheduler.decisions()[generation]
+            )
+            for store in (fa, wa):
+                part = WorkerDump(generation, [b"block"], 1, 0)
+                part.record_submission([b"block"], [0], Ticket(store))
+                dump.additional_stores[store] = part
+            self.assertFalse(dump.finish(fa))
+            self.assertIsNone(fa.dram)
+            self.assertIsNone(wa.dram)
+            scheduler.update({}, {generation: {0: False}})
+            self.assertEqual(scheduler.prefix([b"block"]), [])
+
+    def test_sparse_window_boundary_only_clears_recoverable_key(self):
+        scheduler = DumpPublications(1, 10)
+        scheduler.quarantine([b"interior", b"boundary"])
+        generation = scheduler.reserve(
+            "fawa", [b"interior", b"boundary"], False, recoverable=[b"boundary"]
+        )
+        scheduler.update({generation: {0: True}}, {})
+        self.assertTrue(scheduler.decisions()[generation])
+        scheduler.update({}, {generation: {0: True}})
+        self.assertEqual(scheduler.prefix([b"interior"]), [])
+        self.assertEqual(scheduler.prefix([b"boundary"]), [b"boundary"])
+
+    def test_hla_requires_each_keys_own_shards(self):
+        calls = []
+        store = SimpleNamespace(
+            finish_staged_files=lambda keys, generation, commit: calls.append(commit) or True
+        )
+        dump = WorkerDump(7, [b"attention", b"state"], 2, 0, decision=True)
+        dump.record_submission([b"attention", b"state"], [0, 1], None)
+        self.assertFalse(dump.finish(store))
+        self.assertEqual(calls, [False])
+
+    def test_unsupported_store_skips_dependent_dumps_across_steps(self):
+        source = _SOURCE.with_name("ucm_connector.py")
+        tree = ast.parse(source.read_text(encoding="utf-8"))
+        direct = next(node for node in tree.body if getattr(node, "name", "") == "UCMDirectConnector")
+        method = next(node for node in direct.body if getattr(node, "name", "") == "_skip_unprotected_dumps")
+        namespace = {}
+        exec(compile(ast.Module(body=[method], type_ignores=[]), str(source), "exec"), namespace)
+        connector = SimpleNamespace(
+            _unprotected_load_requests=set(),
+            _publication_plan=lambda plan: (plan.dumps, plan.loading),
+            _clear_publication_plan=lambda plan: plan.dumps.clear(),
+        )
+        for loading in (True, False):
+            dependent = SimpleNamespace(loading=loading, dumps=[b"computed"])
+            independent = SimpleNamespace(loading=False, dumps=[b"recomputed"])
+            namespace["_skip_unprotected_dumps"](
+                connector, {"failed": dependent, "fresh": independent}, ()
+            )
+            self.assertEqual(dependent.dumps, [])
+            self.assertEqual(independent.dumps, [b"recomputed"])
+        namespace["_skip_unprotected_dumps"](connector, {}, {"failed"})
+        self.assertEqual(connector._unprotected_load_requests, set())
+
+    def test_cp_keeps_all_dcp_partitions_fenced_until_each_writer_reports(self):
+        source = _SOURCE.with_name("ucm_connector.py")
+        tree = ast.parse(source.read_text(encoding="utf-8"))
+        node = next(node for node in tree.body if getattr(node, "name", "") == "CPTopology")
+        namespace = {"dataclass": dataclass}
+        exec(compile(ast.Module(body=[node], type_ignores=[]), str(source), "exec"), namespace)
+        topology = namespace["CPTopology"](4, 1, 2, True)
+        shards = [b"rank0", b"rank1"]
+        for partition in range(2):
+            key = topology.local_keys(shards, partition, [1])[0]
+            owners = [
+                rank for rank in range(partition, 4, 2)
+                if topology.owns_dump_key(key, rank, 0)
+            ]
+            self.assertEqual(len(owners), 1)
+        scheduler = DumpPublications(4, 10)
+        scheduler.quarantine(shards)
+        generation = scheduler.reserve("cp", shards, False)
+        scheduler.update({generation: {rank: True for rank in range(4)}}, {})
+        self.assertTrue(scheduler.decisions()[generation])
+        scheduler.update({}, {generation: {rank: True for rank in range(3)}})
+        self.assertEqual(scheduler.prefix(shards), [])
+        scheduler.update({}, {generation: {3: False}})
+        self.assertEqual(scheduler.prefix(shards), [])
 
 
 if __name__ == "__main__":

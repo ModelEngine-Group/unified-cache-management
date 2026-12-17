@@ -1637,6 +1637,7 @@ class PendingDumpTask:
     event_handle: int = 0
     wait_for_save_start_ms: float = 0.0
     staged_dump: "WorkerDump | None" = None
+    store: Any = None
 
 
 @dataclass
@@ -1857,22 +1858,43 @@ class UCMDirectConnector(KVConnectorBase_V1):
         self._staged_worker_dumps = {}
         self._dump_finalize_pool = None
         self._staged_dump_timeout = max(1, self._async_load_timeout_s) * 2
+        pipeline = store_config.get("store_pipeline")
+        backends = store_config.get("storage_backends") or ()
+        if isinstance(backends, str):
+            backends = backends.split(":")
         self._use_staged_dump = (
-            type(self) in (UCMDirectConnector, UCMLayerWiseConnector)
+            self._supports_staged_publication()
             and KVConnectorWorkerMetadata is not object
             and self.connector_configs[0].get("ucm_connector_name") == "UcmPipelineStore"
-            and store_config.get("store_pipeline") == "Cache|Posix"
-            and len(store_config.get("storage_backends", "").split(":")) == 1
+            and (
+                pipeline == "Cache"
+                or (
+                    pipeline in ("Cache|Posix", "Cache|Compress|Posix")
+                    and len(backends) == 1
+                )
+            )
+        )
+        self._unprotected_load_requests = (
+            set()
+            if role == KVConnectorRole.SCHEDULER
+            and self._supports_staged_publication()
+            and not self._use_staged_dump
+            else None
         )
         if self._use_staged_dump and role == KVConnectorRole.SCHEDULER:
             self._dump_publications = DumpPublications(
-                self.tp_size * vllm_config.parallel_config.pipeline_parallel_size,
+                self.tp_size
+                * vllm_config.parallel_config.pipeline_parallel_size
+                * getattr(vllm_config.parallel_config, "prefill_context_parallel_size", 1),
                 self._staged_dump_timeout,
             )
         elif self._use_staged_dump:
             # Also classify confirmed Store misses on MLA, which normally
             # disables rank consistency accounting.
             self._rank_consistency.enabled = True
+
+    def _supports_staged_publication(self) -> bool:
+        return type(self) in (UCMDirectConnector, UCMLayerWiseConnector, UCMCPConnector)
 
     def get_block_size(self) -> int:
         return self.block_size
@@ -2148,7 +2170,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
             getattr(self, "_use_staged_dump", False)
             and not self.store.supports_staged_dump()
         ):
-            raise RuntimeError("The Cache|Posix pipeline does not support staged dumps.")
+            raise RuntimeError("The configured Store pipeline does not support staged dumps.")
 
         if worker_cores:
             try:
@@ -2792,36 +2814,61 @@ class UCMDirectConnector(KVConnectorBase_V1):
         requests_dispatch_meta.update(self._pending_async_load_dispatches)
         self._pending_async_load_dispatches = {}
 
-        staged_dumps = {}
-        dump_decisions = {}
-        publications = getattr(self, "_dump_publications", None)
-        if publications is not None:
-            dump_decisions = publications.decisions(
-                scheduler_output.preempted_req_ids or ()
-            )
-            for request_id, plan in requests_dispatch_meta.items():
-                keys = plan.dump_block_ids[0]
-                loading = bool(plan.load_block_ids[0])
-                if not keys and not loading:
-                    continue
-                if keys and not publications.can_reserve_keys(keys):
-                    plan.dump_block_ids = ([], [])
-                    keys = []
-                if not keys and not loading:
-                    continue
-                generation = publications.reserve(request_id, keys, loading)
-                if generation is None:
-                    plan.dump_block_ids = ([], [])
-                else:
-                    staged_dumps[request_id] = generation
-        self._track_async_dump_requests(requests_dispatch_meta)
-
-        return UCMConnectorMetadata(
-            requests_dispatch_meta,
-            scheduler_output.preempted_req_ids or set(),
-            staged_dumps=staged_dumps,
-            dump_decisions=dump_decisions,
+        if getattr(self, "_unprotected_load_requests", None) is not None:
+            self._skip_unprotected_dumps(requests_dispatch_meta, scheduler_output.finished_req_ids)
+        metadata = UCMConnectorMetadata(
+            requests_dispatch_meta, scheduler_output.preempted_req_ids or set()
         )
+        if getattr(self, "_dump_publications", None) is not None:
+            metadata.staged_dumps, metadata.dump_decisions = self._prepare_dump_publications(
+                requests_dispatch_meta, scheduler_output.preempted_req_ids,
+                scheduler_output.finished_req_ids,
+            )
+        self._track_async_dump_requests(requests_dispatch_meta)
+        return metadata
+
+    def _skip_unprotected_dumps(self, plans, finished):
+        # An unsupported Store cannot safely publish outputs derived from an
+        # external load. Keep the guard across subsequent prefill/decode steps.
+        requests = self._unprotected_load_requests
+        requests.difference_update(finished)
+        for request_id, plan in plans.items():
+            _, loading = self._publication_plan(plan)
+            if loading:
+                requests.add(request_id)
+            if request_id in requests:
+                self._clear_publication_plan(plan)
+
+    def _prepare_dump_publications(self, requests_dispatch_meta, preempted, finished):
+        publications = getattr(self, "_dump_publications", None)
+        if publications is None:
+            return {}, {}
+        decisions = publications.decisions(preempted or (), finished)
+        stages = {}
+        for request_id, plan in requests_dispatch_meta.items():
+            keys, loading = self._publication_plan(plan)
+            if keys and not publications.can_reserve_keys(keys):
+                self._clear_publication_plan(plan)
+                keys = []
+            if not keys and not loading:
+                continue
+            generation = publications.reserve(
+                request_id, keys, loading, self._publication_recovery_keys(keys)
+            )
+            if generation is None:
+                self._clear_publication_plan(plan)
+            else:
+                stages[request_id] = generation
+        return stages, decisions
+
+    def _publication_plan(self, plan):
+        return plan.dump_block_ids[0], bool(plan.load_block_ids[0])
+
+    def _publication_recovery_keys(self, keys):
+        return keys
+
+    def _clear_publication_plan(self, plan):
+        plan.dump_block_ids = ([], [])
 
     def _track_async_dump_requests(
         self,
@@ -2992,14 +3039,36 @@ class UCMDirectConnector(KVConnectorBase_V1):
                 staged.decision = decision
         for request_id, generation in metadata.staged_dumps.items():
             request = metadata.request_meta[request_id]
-            keys, _ = self._get_rank_dump_blocks(request)
-            keys = self._rank_store_block_ids(keys)
+            keys, shard_count = self._staged_dump_geometry(request)
             self._staged_worker_dumps[generation] = WorkerDump(
                 generation,
                 keys,
-                (len(self.layer_ids) if self.use_layerwise else 1) if keys else 0,
+                shard_count,
                 time.monotonic() + self._staged_dump_timeout,
             )
+
+    def _staged_dump_geometry(self, request) -> tuple[list[bytes], int]:
+        keys, _ = self._get_rank_dump_blocks(request)
+        shard_count = len(self.layer_ids) if self.use_layerwise else 1
+        return self._rank_store_block_ids(keys), shard_count if keys else 0
+
+    def _submit_staged_rows(self, staged, request_id, store, keys, indices, ptrs):
+        event = 0
+        try:
+            event = self._get_event_handle()
+            task, ticket = store.dump_staged_data(
+                keys, indices, ptrs, event, staged.generation
+            )
+        except Exception as error:
+            staged.failed = True
+            if event:
+                self.device.destroy_event_handle(event)
+            logger.error_limit(f"Could not submit staged dump {staged.generation}: {error}")
+            return
+        staged.record_submission(keys, indices, ticket)
+        self._pending_dump_tasks.append(
+            PendingDumpTask(task, {request_id}, event, staged_dump=staged, store=store)
+        )
 
     def _submit_staged_dumps(self, metadata, layer_id=None) -> None:
         for request_id, generation in metadata.staged_dumps.items():
@@ -3009,7 +3078,6 @@ class UCMDirectConnector(KVConnectorBase_V1):
             request = metadata.request_meta[request_id]
             _, block_ids = self._get_rank_dump_blocks(request)
             shard = 0
-            event = 0
             try:
                 if layer_id is None:
                     ptrs = self.kv_cache_layout.extract_block_addrs(block_ids)
@@ -3024,22 +3092,12 @@ class UCMDirectConnector(KVConnectorBase_V1):
                             block_ids, layer_first=True
                         )
                     ptrs = np.ascontiguousarray(staged.layer_ptrs[local_row])
-                event = self._get_event_handle()
-                task, ticket = self.store.dump_staged_data(
-                    staged.keys, [shard] * len(block_ids), ptrs, event, generation
-                )
             except Exception as error:
                 staged.failed = True
-                if event:
-                    self.device.destroy_event_handle(event)
                 logger.error_limit(f"Could not submit staged dump {generation}: {error}")
                 continue
-            staged.shards.add(shard)
-            staged.outstanding += 1
-            if ticket is not None:
-                staged.tickets[shard] = ticket
-            self._pending_dump_tasks.append(
-                PendingDumpTask(task, {request_id}, event, staged_dump=staged)
+            self._submit_staged_rows(
+                staged, request_id, self.store, staged.keys, [shard] * len(block_ids), ptrs
             )
 
     def _vote_staged_dump(self, generation: int | None, success: bool) -> None:
@@ -3060,7 +3118,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
                 continue
             success = request_id not in self._connector_worker_meta.load_failed_reqs
             if self.use_layerwise and request.load_block_ids[0]:
-                success = success and len(staged.loaded_shards) == len(self.layer_ids)
+                success = success and self._staged_layer_load_complete(request_id, staged)
                 if not success:
                     self._record_load_error(
                         "connector_load_wait_errors_total",
@@ -3068,6 +3126,9 @@ class UCMDirectConnector(KVConnectorBase_V1):
                     )
                     self._connector_worker_meta.mark_failed(request_id)
             self._vote_staged_dump(generation, success)
+
+    def _staged_layer_load_complete(self, request_id, staged) -> bool:
+        return len(staged.loaded_shards) == len(self.layer_ids)
 
     def _poll_staged_dumps(self) -> None:
         if not self._staged_worker_dumps:
@@ -3124,7 +3185,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
         wait_start_ms = time.perf_counter() * 1000
         try:
             if pending_dump_task.staged_dump is not None:
-                self.store.wait(pending_dump_task.task)
+                (pending_dump_task.store or self.store).wait(pending_dump_task.task)
             else:
                 self._rank_consistency.wait_dump(pending_dump_task.task)
             wait_end_ms = time.perf_counter() * 1000
@@ -3160,7 +3221,8 @@ class UCMDirectConnector(KVConnectorBase_V1):
         remaining_tasks: list[PendingDumpTask] = []
         for pending_dump_task in self._pending_dump_tasks:
             try:
-                if not self.store.check(pending_dump_task.task):
+                store = getattr(pending_dump_task, "store", None) or self.store
+                if not store.check(pending_dump_task.task):
                     remaining_tasks.append(pending_dump_task)
                     continue
             except Exception as e:

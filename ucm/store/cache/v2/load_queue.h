@@ -78,6 +78,7 @@ class LoadQ {
         bool fromCache{false};
         bool firstShard{false};
         double enqueueTp{0};
+        Detail::BlockId cacheKey{};
     };
 
     alignas(64) std::atomic_bool stopDispatch_{false};
@@ -85,6 +86,7 @@ class LoadQ {
     TaskIdSet* failureSet_{nullptr};
     BufferT* buffer_{nullptr};
     StoreV1* backend_{nullptr};
+    bool sharedQuarantine_{false};
     int32_t deviceId_{-1};
     size_t streamNumber_{1};
     bool sdmaDirect_{false};
@@ -113,6 +115,7 @@ public:
         failureSet_ = failureSet;
         buffer_ = buffer;
         backend_ = config.storeBackend;
+        sharedQuarantine_ = backend_ && config.sharedQuarantine;
         deviceId_ = config.deviceId;
         streamNumber_ = config.EffectiveStreamNumber();
         sdmaDirect_ = config.sdmaDirect;
@@ -206,11 +209,18 @@ private:
             auto& shard = task->desc[originalIndex];
             const auto remaining = RemainingTimeout(waiter);
             ShardTask shardTask;
+            const auto view = sharedQuarantine_ ? backend_->GetReadView(shard.owner)
+                                               : Detail::ReadView{shard.owner};
+            if (!view.available) {
+                AbortDispatchedTask(task, waiter, i, Status::NotFound());
+                return;
+            }
+            shardTask.cacheKey = view.cacheKey;
             auto handleRes =
                 task->desc.distributeBackendLoad
-                    ? buffer_->Get(shard.owner, shard.index, true, originalIndex % localRankSize_,
+                    ? buffer_->Get(view.cacheKey, shard.index, true, originalIndex % localRankSize_,
                                    remaining)
-                    : buffer_->Get(shard.owner, shard.index, true, kInvalid, remaining);
+                    : buffer_->Get(view.cacheKey, shard.index, true, kInvalid, remaining);
             if (!handleRes) [[unlikely]] {
                 UC_ERROR(
                     "Failed({}) to acquire cache buffer slot for load task({}) shard({}, "
@@ -280,10 +290,13 @@ private:
         for (const auto i : indexes) {
             auto& shard = task->desc[i];
             if (shard.index + 1 != nShardPerBlock_) {
+                const auto view = sharedQuarantine_ ? backend_->GetReadView(shard.owner)
+                                                   : Detail::ReadView{shard.owner};
+                if (!view.available) { continue; }
                 if (task->desc.distributeBackendLoad) {
-                    buffer_->Prealloc(shard.owner, shard.index + 1, true, i % localRankSize_);
+                    buffer_->Prealloc(view.cacheKey, shard.index + 1, true, i % localRankSize_);
                 } else {
-                    buffer_->Prealloc(shard.owner, shard.index + 1, true);
+                    buffer_->Prealloc(view.cacheKey, shard.index + 1, true);
                 }
             }
         }
@@ -480,7 +493,7 @@ private:
                 return s;
             }
             task.bufferHandle->MarkReady();
-            return Status::OK();
+            return CheckReadView(task);
         }
         const auto readyWaitStartTp = NowTime::Now();
         auto s = Status::OK();
@@ -497,7 +510,13 @@ private:
         const auto readyWaitMs = (NowTime::Now() - readyWaitStartTp) * 1e3;
         Metrics::UpdateStats(NAME_TO_METRIC_ID("cache_shard_ready_wait_ms"), readyWaitMs);
         task.task->totalReadyWaitMs += readyWaitMs;
-        return s;
+        return s.Success() ? CheckReadView(task) : s;
+    }
+    Status CheckReadView(const ShardTask& task) const
+    {
+        if (!sharedQuarantine_) { return Status::OK(); }
+        const auto view = backend_->GetReadView(task.shard->owner);
+        return view.available && view.cacheKey == task.cacheKey ? Status::OK() : Status::NotFound();
     }
     Status ScatterShard(StreamT& stream, ShardTask& task)
     {

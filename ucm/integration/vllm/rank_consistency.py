@@ -104,7 +104,7 @@ class RankConsistencyManager:
         self._missing_blocks: set[bytes] = set()
         self._dump_succeeded_blocks: set[bytes] = set()
         self._load_task_contexts: dict[
-            int, tuple[UcmKVStoreBaseV1, dict[str, list[bytes]]]
+            int, tuple[UcmKVStoreBaseV1, dict[str, list[bytes]], list[bytes]]
         ] = {}
         self._dump_task_contexts: dict[
             int, tuple[UcmKVStoreBaseV1, dict[str, set[bytes]]]
@@ -183,10 +183,12 @@ class RankConsistencyManager:
                 **load_options,
             )
         except Exception as error:
-            if self.enabled and isinstance(error, StoreNotFoundError):
-                self._mark_load_context_missing(request_context)
+            self._record_load_miss(store, request_context, block_ids, error)
             raise
-        self._load_task_contexts[id(task)] = (store, request_context)
+        quarantine_keys = (
+            list(block_ids) if getattr(store, "supports_shared_quarantine", False) is True else []
+        )
+        self._load_task_contexts[id(task)] = (store, request_context, quarantine_keys)
         return task
 
     def wait_load(self, task: Any) -> None:
@@ -194,12 +196,11 @@ class RankConsistencyManager:
         task_key = id(task)
         if task_key not in self._load_task_contexts:
             raise RuntimeError("Load task was not submitted through submit_load().")
-        store, request_context = self._load_task_contexts.pop(task_key)
+        store, request_context, quarantine_keys = self._load_task_contexts.pop(task_key)
         try:
             store.wait(task)
         except Exception as error:
-            if self.enabled and isinstance(error, StoreNotFoundError):
-                self._mark_load_context_missing(request_context)
+            self._record_load_miss(store, request_context, quarantine_keys, error)
             raise
 
     def check_load(self, task: Any) -> bool:
@@ -212,14 +213,26 @@ class RankConsistencyManager:
         task_key = id(task)
         if task_key not in self._load_task_contexts:
             raise RuntimeError("Load task was not submitted through submit_load().")
-        store, request_context = self._load_task_contexts[task_key]
+        store, request_context, quarantine_keys = self._load_task_contexts[task_key]
         try:
             return store.check(task)
         except Exception as error:
             self._load_task_contexts.pop(task_key, None)
-            if self.enabled and isinstance(error, StoreNotFoundError):
-                self._mark_load_context_missing(request_context)
+            self._record_load_miss(store, request_context, quarantine_keys, error)
             raise
+
+    def _record_load_miss(self, store, request_context, store_keys, error) -> None:
+        if not isinstance(error, StoreNotFoundError):
+            return
+        if self.enabled:
+            self._mark_load_context_missing(request_context)
+        if store_keys and getattr(store, "supports_shared_quarantine", False) is True:
+            try:
+                store.quarantine_blocks(store_keys)
+            except Exception as quarantine_error:
+                logger.error_limit(
+                    f"Could not persist shared KV quarantine: {quarantine_error}"
+                )
 
     def submit_dump(
         self,

@@ -168,6 +168,10 @@ private:
     {
         constexpr const auto mode = S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH;
         const auto& backend = (*backends_)[task.backendIndex];
+        if (!task.activated && !layout_->GetReadView(backend, task.id).available) {
+            if (task.callback) { task.callback(OpenResult{-1, ENOENT, {}}); }
+            return;
+        }
         const auto path =
             task.generation != 0
                 ? layout_->StagedFilePath(backend, task.id, task.generation)

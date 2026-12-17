@@ -216,6 +216,8 @@ public:
     {
         return Status::Unsupported();
     }
+    virtual Detail::ReadView GetReadView(const Detail::BlockId& key) const { return {key}; }
+    virtual Status QuarantineBlock(const Detail::BlockId&, uint64_t) { return Status::OK(); }
 
 protected:
     /**

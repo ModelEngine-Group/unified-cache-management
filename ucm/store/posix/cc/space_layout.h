@@ -43,6 +43,13 @@ struct FileInfo {
 
 class SpaceLayout {
 private:
+    struct Quarantine {
+        uint64_t epoch{0};
+        uint64_t readable{1};
+    };
+    bool sharedQuarantine_{false};
+    std::string QuarantinePath(const std::string& backend, const Detail::BlockId& key) const;
+    Quarantine ReadQuarantine(const std::string& backend, const Detail::BlockId& key) const;
     std::vector<std::string> shards_;
     bool dataDirShard_;
     size_t dataDirShardBytes_;
@@ -55,7 +62,11 @@ public:
     std::string StagedFilePath(const std::string& backend, const Detail::BlockId& blockId,
                                uint64_t generation) const;
     Status FinishStagedFile(const std::string& backend, const Detail::BlockId& blockId,
-                            uint64_t generation, bool commit) const;
+                            uint64_t generation, bool commit, uint64_t quarantineEpoch = 0) const;
+    uint64_t QuarantineEpoch(const std::string& backend, const Detail::BlockId& key) const;
+    Detail::ReadView GetReadView(const std::string& backend, const Detail::BlockId& key) const;
+    Status QuarantineBlock(const std::string& backend, const Detail::BlockId& key,
+                           uint64_t epoch) const;
     Status CommitFile(const std::string& backend, const Detail::BlockId& blockId,
                       bool success) const;
     Status RemoveFile(const std::string& backend, const Detail::BlockId& blockId) const;

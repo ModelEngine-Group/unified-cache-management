@@ -29,6 +29,7 @@
 #include <fmt/ranges.h>
 #include <memory>
 #include <random>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include "posix_file.h"
@@ -56,6 +57,13 @@ inline std::string DataFileName(const Detail::BlockId& blockId)
     return fmt::format("{:02x}", fmt::join(blockId, ""));
 }
 
+static Status SyncParent(const std::string& path)
+{
+    PosixFile dir{path.substr(0, path.find_last_of('/'))};
+    auto status = dir.Open(O_RDONLY | O_DIRECTORY);
+    return status.Success() ? dir.Sync() : status;
+}
+
 std::vector<std::string> GenerateHexStrings(const size_t n)
 {
     if (n == 0) [[unlikely]] { return {}; }
@@ -77,6 +85,7 @@ std::vector<std::string> GenerateHexStrings(const size_t n)
 
 Status SpaceLayout::Setup(const Config& config)
 {
+    sharedQuarantine_ = config.sharedQuarantine;
     dataDirShardBytes_ = config.dataDirShardBytes;
     dataDirShard_ = dataDirShardBytes_ > 0;
     shards_ = RelativeRoots();
@@ -117,11 +126,103 @@ std::string SpaceLayout::StagedFilePath(const std::string& backend, const Detail
 }
 
 Status SpaceLayout::FinishStagedFile(const std::string& backend, const Detail::BlockId& blockId,
-                                     uint64_t generation, bool commit) const
+                                     uint64_t generation, bool commit, uint64_t quarantineEpoch) const
 {
     PosixFile staged{StagedFilePath(backend, blockId, generation)};
     if (!commit) { return staged.Remove(); }
-    return staged.Rename(ArchivedFilePath(backend, blockId));
+    const auto archive = ArchivedFilePath(backend, blockId);
+    if (!sharedQuarantine_) { return staged.Rename(archive); }
+    PosixFile marker{QuarantinePath(backend, blockId)};
+    auto status = marker.Open(PosixFile::OpenFlag::READ_WRITE);
+    if (status == Status::NotFound() && quarantineEpoch == 0) { return staged.Rename(archive); }
+    if (status.Failure()) { return status; }
+    if (::flock(marker.Handle(), LOCK_EX) != 0) {
+        return Status::OsApiError("could not lock shared quarantine");
+    }
+    Quarantine record{0, 0};
+    status = marker.Read(&record, sizeof(record), 0);
+    if (status.Failure()) { return status; }
+    if (record.epoch != quarantineEpoch) {
+        return Status::InvalidParam("shared quarantine changed during staged dump");
+    }
+    status = staged.Open(O_RDONLY);
+    if (status.Failure()) { return status; }
+    status = staged.Sync();
+    if (status.Failure()) { return status; }
+    status = staged.Rename(archive);
+    if (status.Failure()) { return status; }
+    status = SyncParent(archive);
+    if (status.Failure() || record.readable) { return status; }
+    record.readable = 1;
+    status = marker.Write(&record, sizeof(record), 0);
+    return status.Success() ? marker.Sync() : status;
+}
+
+std::string SpaceLayout::QuarantinePath(const std::string& backend,
+                                       const Detail::BlockId& key) const
+{
+    return ActivatedFilePath(backend, key) + ".quarantine";
+}
+
+SpaceLayout::Quarantine SpaceLayout::ReadQuarantine(const std::string& backend,
+                                                    const Detail::BlockId& key) const
+{
+    if (!sharedQuarantine_) { return {}; }
+    PosixFile marker{QuarantinePath(backend, key)};
+    auto status = marker.Open(PosixFile::OpenFlag::READ_ONLY);
+    if (status == Status::NotFound()) { return {}; }
+    if (status.Failure() || ::flock(marker.Handle(), LOCK_SH) != 0) { return {0, 0}; }
+    Quarantine record{0, 0};
+    if (marker.Read(&record, sizeof(record), 0).Failure() || record.epoch == 0) {
+        return {0, 0};
+    }
+    return record;
+}
+
+uint64_t SpaceLayout::QuarantineEpoch(const std::string& backend, const Detail::BlockId& key) const
+{
+    return ReadQuarantine(backend, key).epoch;
+}
+
+Detail::ReadView SpaceLayout::GetReadView(const std::string& backend,
+                                         const Detail::BlockId& key) const
+{
+    const auto record = ReadQuarantine(backend, key);
+    if (record.epoch == 0) { return {key, record.readable == 1}; }
+    // Keep the recovered record so other processes cannot hit their old slot.
+    auto cacheKey = key;
+    for (size_t i = 0; i < sizeof(record.epoch); ++i) {
+        cacheKey[i] ^= static_cast<std::byte>((record.epoch >> (8 * i)) & 0xff);
+    }
+    return {cacheKey, record.readable == 1};
+}
+
+Status SpaceLayout::QuarantineBlock(const std::string& backend, const Detail::BlockId& key,
+                                    uint64_t epoch) const
+{
+    if (!sharedQuarantine_) { return Status::OK(); }
+    if (epoch == 0) { return Status::InvalidParam("invalid shared quarantine epoch"); }
+    PosixFile marker{QuarantinePath(backend, key)};
+    auto status = marker.Open(PosixFile::OpenFlag::READ_WRITE | PosixFile::OpenFlag::CREATE);
+    if (status.Failure()) { return status; }
+    if (::flock(marker.Handle(), LOCK_EX) != 0) {
+        return Status::OsApiError("could not lock shared quarantine");
+    }
+    Quarantine previous{0, 0};
+    if (marker.Read(&previous, sizeof(previous), 0).Success() &&
+        previous.epoch != 0 && !previous.readable) {
+        return Status::OK();
+    }
+    if (previous.epoch != 0) {
+        const uint64_t blocked = 0;
+        status = marker.Write(&blocked, sizeof(blocked), sizeof(previous.epoch));
+        if (status.Failure()) { return status; }
+    }
+    const Quarantine record{epoch, 0};
+    status = marker.Write(&record, sizeof(record), 0);
+    if (status.Failure()) { return status; }
+    status = marker.Sync();
+    return status.Success() ? SyncParent(marker.Path()) : status;
 }
 
 Status SpaceLayout::CommitFile(const std::string& backend, const Detail::BlockId& blockId,
@@ -130,6 +231,11 @@ Status SpaceLayout::CommitFile(const std::string& backend, const Detail::BlockId
     const auto& activated = ActivatedFilePath(backend, blockId);
     auto s = Status::OK();
     if (success) {
+        const auto record = ReadQuarantine(backend, blockId);
+        if (record.epoch != 0 || !record.readable) {
+            PosixFile{activated}.Remove();
+            return Status::InvalidParam("a quarantined archive requires a staged replacement");
+        }
         const auto& archived = ArchivedFilePath(backend, blockId);
         s = PosixFile{activated}.Rename(archived);
     }

@@ -37,11 +37,13 @@ template <typename BufferT = Buffer>
 class BufferManager {
     BufferT buffer_;
     StoreV1* backend_{nullptr};
+    bool sharedQuarantine_{false};
 
 public:
     Status Setup(const Config& config)
     {
         backend_ = config.storeBackend;
+        sharedQuarantine_ = backend_ && config.sharedQuarantine;
         return buffer_.Setup(config);
     }
     BufferT* GetTransBuffer() { return &buffer_; }
@@ -54,7 +56,7 @@ public:
         indexes.reserve(num);
         StopWatch sw;
         for (size_t i = 0; i < num; ++i) {
-            if (buffer_.Exist(blocks[i], 0)) {
+            if (ReadableCacheBlock(blocks[i])) {
                 hits[i] = true;
             } else {
                 misses.push_back(blocks[i]);
@@ -82,7 +84,7 @@ public:
         missIdx.reserve(num);
         StopWatch sw;
         for (size_t i = 0; i < num; ++i) {
-            if (!buffer_.Exist(blocks[i], 0)) {
+            if (!ReadableCacheBlock(blocks[i])) {
                 missBlocks.push_back(blocks[i]);
                 missIdx.push_back(i);
             }
@@ -105,7 +107,7 @@ public:
         StopWatch sw;
         ssize_t bufferHitIdx = -1;
         for (ssize_t i = static_cast<ssize_t>(num) - 1; i >= 0; --i) {
-            if (buffer_.Exist(blocks[i], 0)) {
+            if (ReadableCacheBlock(blocks[i])) {
                 bufferHitIdx = i;
                 break;
             }
@@ -131,6 +133,13 @@ public:
     }
 
 private:
+    bool ReadableCacheBlock(const Detail::BlockId& key)
+    {
+        const auto view =
+            sharedQuarantine_ ? backend_->GetReadView(key) : Detail::ReadView{key};
+        return view.available && buffer_.Exist(view.cacheKey, 0);
+    }
+
     void ReportLookupStats(const StopWatch& sw, size_t hits, size_t misses)
     {
         Metrics::UpdateStats(NAME_TO_METRIC_ID("cache_lookup_duration_ms"),

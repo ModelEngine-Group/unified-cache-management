@@ -10,6 +10,7 @@
 #include "global_config.h"
 #include "memory_pool.h"
 #include "template/spsc_ring_queue.h"
+#include "template/hashset.h"
 #include "thread/latch.h"
 #include "thread/thread_pool.h"
 #include "trans_task.h"
@@ -31,6 +32,7 @@ class CompressorAction {
 
 private:
     StoreV1* backend_{nullptr};
+    HashSet<Detail::TaskHandle>* failures_{nullptr};
     size_t shardSize_{0};
     FixedRatio ratio{R1};
     DataType dataType{DT_INVALID};
@@ -58,12 +60,13 @@ private:
 
 public:
     ~CompressorAction();
-    Status Setup(const Config& config);
+    Status Setup(const Config& config, HashSet<Detail::TaskHandle>* failures);
     void Push(TaskPtr task, WaiterPtr waiter);
 
 private:
-    void Compress_Dump(CompressTask& ios);
-    void Compress_Load(CompressTask& ios);
+    void Execute(CompressTask& task, bool dump);
+    Status Compress_Dump(CompressTask& ios);
+    Status Compress_Load(CompressTask& ios);
 
     void DispatchStage();
     void DispatchOneTask(TaskPair&& pair);

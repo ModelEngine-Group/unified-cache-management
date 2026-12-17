@@ -29,19 +29,29 @@ class DumpPublications:
         self.quarantined: dict[bytes, int] = {}
         self.quarantine_epoch = 0
         self.loading: dict[str, int] = {}
+        self.unresolved_requests: set[str] = set()
 
     def can_reserve_keys(self, keys: list[bytes]) -> bool:
         return len(self.jobs) < 128 and self.inflight.isdisjoint(keys)
 
-    def reserve(self, request_id: str, keys: list[bytes], loading: bool) -> int | None:
-        if request_id in self.loading or (keys and not self.can_reserve_keys(keys)):
+    def reserve(
+        self, request_id: str, keys: list[bytes], loading: bool, recoverable=None
+    ) -> int | None:
+        if request_id in self.loading or (
+            keys
+            and (request_id in self.unresolved_requests or not self.can_reserve_keys(keys))
+        ):
             return None
         generation = int.from_bytes(uuid.uuid4().bytes[:8], "big") or 1
         self.jobs[generation] = SchedulerDump(
             request_id,
             tuple(keys),
             time.monotonic() + self.timeout,
-            {key: self.quarantined[key] for key in keys if key in self.quarantined},
+            {
+                key: self.quarantined[key]
+                for key in (keys if recoverable is None else recoverable)
+                if key in self.quarantined
+            },
         )
         self.inflight.update(keys)
         if loading:
@@ -80,7 +90,8 @@ class DumpPublications:
                 self.loading.pop(job.request_id)
             del self.jobs[generation]
 
-    def decisions(self, preempted=()) -> dict[int, bool]:
+    def decisions(self, preempted=(), finished=()) -> dict[int, bool]:
+        self.unresolved_requests.difference_update(finished)
         now = time.monotonic()
         for generation, job in self.jobs.items():
             if job.decision is not None:
@@ -94,6 +105,12 @@ class DumpPublications:
             elif len(job.votes) == self.ranks:
                 job.decision = True
             if job.decision is not None and self.loading.get(job.request_id) == generation:
+                if (
+                    now >= job.deadline
+                    and len(job.votes) < self.ranks
+                    and job.request_id not in finished
+                ):
+                    self.unresolved_requests.add(job.request_id)
                 self.loading.pop(job.request_id)
         return {
             generation: job.decision
@@ -116,35 +133,80 @@ class WorkerDump:
     deadline: float
     outstanding: int = 0
     shards: set[int] = field(default_factory=set)
+    rows_by_key: dict[bytes, set[int]] = field(default_factory=dict)
     tickets: dict[int, Any] = field(default_factory=dict)
     failed: bool = False
-    loaded_shards: set[int] = field(default_factory=set)
+    loaded_shards: set[int | tuple[int, int]] = field(default_factory=set)
     vote_sent: bool = False
     sealed: bool = False
     decision: bool | None = None
     finalizing: Future | None = None
     layer_ptrs: Any = None
+    additional_stores: dict[Any, "WorkerDump"] = field(default_factory=dict)
+
+    def _parts(self, store):
+        yield store, self
+        yield from self.additional_stores.items()
+
+    def record_submission(self, keys, indices, ticket):
+        self.shards.update(indices)
+        for key, shard in zip(keys, indices):
+            self.rows_by_key.setdefault(key, set()).add(shard)
+        self.outstanding += 1
+        if ticket is not None:
+            self.tickets[(min(indices), len(self.tickets))] = ticket
 
     def finish(self, store, force_abort: bool = False) -> bool:
+        parts = tuple(self._parts(store))
         commit = (
             not force_abort
             and self.decision is True
-            and not self.failed
-            and len(self.shards) == self.expected_shards
-            and all(ticket.result() == 1 for ticket in self.tickets.values())
+            and all(
+                not part.failed
+                and len(part.shards) == part.expected_shards
+                and (
+                    not part.rows_by_key
+                    or all(
+                        len(part.rows_by_key.get(key, ())) == part.expected_shards
+                        for key in part.keys
+                    )
+                )
+                and all(ticket.result() == 1 for ticket in part.tickets.values())
+                for _, part in parts
+            )
         )
         published = False
+        error = None
         try:
-            published = not self.keys or store.finish_staged_files(
-                self.keys, self.generation, commit
-            )
-            if commit and not published:
-                store.finish_staged_files(self.keys, self.generation, False)
+            all_finalized = True
+            for part_store, part in parts:
+                if part.keys:
+                    try:
+                        finalized = part_store.finish_staged_files(
+                            part.keys, self.generation, commit
+                        )
+                        all_finalized = all_finalized and finalized
+                    except Exception as failure:
+                        error = failure
+                        all_finalized = False
+            published = commit and all_finalized
         finally:
-            # Publish the first shard last, because Cache lookup probes it.
-            for shard in sorted(self.tickets, reverse=True):
-                self.tickets[shard].finish(commit and published)
-        return commit and published
+            try:
+                if commit and not published:
+                    for part_store, part in parts:
+                        if part.keys:
+                            try:
+                                part_store.finish_staged_files(part.keys, self.generation, False)
+                            except Exception as failure:
+                                error = error or failure
+            finally:
+                for _, part in parts:
+                    # Publish the first shard last, because Cache lookup probes it.
+                    for shard in sorted(part.tickets, reverse=True):
+                        part.tickets[shard].finish(published)
+        if error is not None:
+            raise error
+        return published
 
     def advance(self, store, executor: ThreadPoolExecutor):
         expired = time.monotonic() >= self.deadline
@@ -153,8 +215,10 @@ class WorkerDump:
         if (
             self.finalizing is not None
             or not self.sealed
-            or self.outstanding
-            or any(ticket.result() == 0 for ticket in self.tickets.values())
+            or any(
+                part.outstanding or any(ticket.result() == 0 for ticket in part.tickets.values())
+                for _, part in self._parts(store)
+            )
             or (self.decision is None and not expired)
         ):
             return
@@ -170,6 +234,7 @@ class WorkerDump:
             return
         # At shutdown the caller has already waited for the GPU transfers.
         # A Cache task can finish its D2H before its Posix I/O releases the slot.
-        for ticket in self.tickets.values():
-            ticket.wait()
+        for _, part in self._parts(store):
+            for ticket in part.tickets.values():
+                ticket.wait()
         self.finish(store, force_abort=True)

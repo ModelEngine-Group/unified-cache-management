@@ -21,6 +21,7 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  * SOFTWARE.
  * */
+#include <iterator>
 #include <list>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
@@ -305,10 +306,15 @@ public:
     }
     bool SupportsStagedDump() const
     {
-        return !stores_.empty() && stores_.size() <= 2 &&
-               stores_.front()->Readme() == "PosixStore" &&
-               stores_.front()->SupportsStagedDump() &&
-               (stores_.size() == 1 || stores_.back()->Readme() == "CacheStore");
+        if (IsCacheOnly()) { return true; }
+        if (stores_.empty() || stores_.size() > 3 ||
+            stores_.front()->Readme() != "PosixStore" ||
+            !stores_.front()->SupportsStagedDump()) {
+            return false;
+        }
+        if (stores_.size() == 1) { return true; }
+        return stores_.back()->Readme() == "CacheStore" &&
+               (stores_.size() == 2 || std::next(stores_.begin())->get()->Readme() == "Compressor");
     }
     py::tuple DumpStaged(const pybind11::buffer& ids, const pybind11::buffer& indexes,
                          const pybind11::buffer& addrs, uintptr_t prerequisite, uint64_t generation)
@@ -319,7 +325,7 @@ public:
         desc.prerequisiteHandle = prerequisite;
         for (auto& shard : desc) { shard.generation = generation; }
         std::shared_ptr<Detail::DumpTicket> ticket;
-        if (stores_.size() == 2) {
+        if (stores_.back()->Readme() == "CacheStore") {
             ticket = std::make_shared<Detail::DumpTicket>();
             desc.dumpTicket = ticket;
         }
@@ -330,6 +336,7 @@ public:
     bool FinishStagedFiles(const pybind11::buffer& ids, uint64_t generation, bool commit)
     {
         if (!SupportsStagedDump()) { ThrowError(Status::Unsupported()); }
+        if (IsCacheOnly()) { return true; }
         BufferArrayView<Detail::BlockId> keys{ids};
         pybind11::gil_scoped_release release;
         bool success = true;
@@ -338,6 +345,23 @@ public:
             if (status.Failure()) { success = false; }
         }
         return success;
+    }
+    void QuarantineBlocks(const pybind11::buffer& ids, uint64_t epoch)
+    {
+        if (stores_.empty() || stores_.front()->Readme() != "PosixStore") {
+            ThrowError(Status::Unsupported());
+        }
+        BufferArrayView<Detail::BlockId> keys{ids};
+        pybind11::gil_scoped_release release;
+        for (size_t i = 0; i < keys.num; ++i) {
+            ThrowIfFailed(stores_.front()->QuarantineBlock(*keys[i], epoch));
+        }
+    }
+
+private:
+    bool IsCacheOnly() const
+    {
+        return stores_.size() == 1 && stores_.front()->Readme() == "CacheStore";
     }
 };
 
@@ -382,6 +406,7 @@ PYBIND11_MODULE(ucmpipelinestore, m)
     s.def("SupportsStagedDump", &PipelineStore::SupportsStagedDump);
     s.def("DumpStaged", &PipelineStore::DumpStaged);
     s.def("FinishStagedFiles", &PipelineStore::FinishStagedFiles);
+    s.def("QuarantineBlocks", &PipelineStore::QuarantineBlocks);
     s.def("GetUnhealthyLayers", &PipelineStore::GetUnhealthyLayers);
     s.def("SetBypassedLayers", &PipelineStore::SetBypassedLayers);
 }

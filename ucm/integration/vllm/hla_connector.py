@@ -111,6 +111,12 @@ class HLAWorkerMetadata(UCMWorkerMetadata):
         self.missing_reqs.update(other.missing_reqs)
         self.missing_blocks.update(other.missing_blocks)
         self.unhealthy_layers.update(other.unhealthy_layers)
+        for target, source in (
+            (self.dump_votes, other.dump_votes),
+            (self.dump_publications, other.dump_publications),
+        ):
+            for generation, ranks in source.items():
+                target.setdefault(generation, {}).update(ranks)
         # Stage keys are disjoint, so the MLA union already spans stages.
         if self.is_mla:
             self.dump_succeeded_blocks.update(other.dump_succeeded_blocks)
@@ -136,6 +142,7 @@ class HLAPendingLoad:
     # Submitted block count (MLA + state tasks), captured before draining
     # so completed stats are independent of per-task failures.
     num_blocks: int = 0
+    load_generation: int | None = None
 
 
 def layer_name_to_kv_cache_spec(
@@ -2315,6 +2322,74 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
     transfer pipeline.
     """
 
+    def _supports_staged_publication(self) -> bool:
+        return True
+
+    def _publication_plan(self, plan):
+        keys, loading = super()._publication_plan(plan)
+        if self._is_pp and keys:
+            cache = {}
+            keys = [
+                key
+                for stage in range(self._vllm_config.parallel_config.pipeline_parallel_size)
+                for key in self._stage_ids(stage, keys, cache)
+            ]
+        return keys, loading
+
+    def _staged_dump_geometry(self, request):
+        _, keys, _, _ = self._keep_owned(
+            *self._scope_blocks(
+                *request.dump_block_ids,
+                request.dump_group_ids,
+                request.dump_full_attn_count,
+                is_dump=True,
+            )
+        )
+        return keys, self.kv_cache_layout.num_slots if keys else 0
+
+    def _submit_hla_staged_rows(self, keys, shards, rows):
+        if not getattr(self, "_use_staged_dump", False):
+            return False
+        metadata = self._get_connector_metadata()
+        for request_id, generation in metadata.staged_dumps.items():
+            part = self._staged_worker_dumps[generation]
+            if part.failed or part.sealed or not part.keys:
+                continue
+            owned = set(part.keys)
+            # Group by shard so Cache can publish all block-zero slots last.
+            for shard in set(shards):
+                selected = [
+                    i for i, key in enumerate(keys) if key in owned and shards[i] == shard
+                ]
+                if not selected:
+                    continue
+                self._submit_staged_rows(
+                    part, request_id, self.store,
+                    [keys[i] for i in selected], [shard] * len(selected),
+                    np.ascontiguousarray(rows[selected]),
+                )
+        return True
+
+    def _publication_lookup(self, keys, exact=False):
+        publications = getattr(self, "_dump_publications", None)
+        if publications is None:
+            if exact:
+                return self._rank_consistency.lookup_all(self.store, keys)
+            return self._rank_consistency.lookup_on_prefix(self.store, keys)
+        if not exact:
+            keys = publications.prefix(keys)
+            return self._rank_consistency.lookup_on_prefix(self.store, keys) if keys else -1
+        eligible = [
+            i for i, key in enumerate(keys)
+            if key not in publications.inflight and key not in publications.quarantined
+        ]
+        result = [False] * len(keys)
+        if eligible:
+            hits = self._rank_consistency.lookup_all(self.store, [keys[i] for i in eligible])
+            for i, hit in zip(eligible, hits):
+                result[i] = hit
+        return result
+
     @classmethod
     def supports_kv_cache_layout(cls, kv_cache_config) -> bool:
         if kv_cache_config is None:
@@ -2584,24 +2659,30 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         request_id: str,
     ) -> tuple[int, int, list[bytes]]:
         """Dispatch to non-PP or PP-wide common-state lookup."""
+        def prefix(keys):
+            if getattr(self, "_dump_publications", None) is not None:
+                return self._publication_lookup(keys)
+            return self._rank_consistency.lookup_on_prefix(self.store, keys)
+
+        def exact(keys):
+            if getattr(self, "_dump_publications", None) is not None:
+                return self._publication_lookup(keys, exact=True)
+            return self._rank_consistency.lookup_all(self.store, keys)
+
         if not self._is_pp:
             return self.group_manager.lookup_external_hit_tokens(
                 num_computed_tokens,
                 group_block_ids,
-                lambda block_ids: self._rank_consistency.lookup_on_prefix(
-                    self.store, block_ids
-                ),
-                lambda hashes: self._rank_consistency.lookup_all(self.store, hashes),
+                prefix,
+                exact,
             )
         cache = self._stage_id_cache.setdefault(request_id, {})
         return self.group_manager.lookup_external_hit_tokens_pp(
             num_computed_tokens,
             group_block_ids,
             lambda stage, block_ids: self._stage_ids(stage, block_ids, cache),
-            lambda block_ids: self._rank_consistency.lookup_on_prefix(
-                self.store, block_ids
-            ),
-            lambda hashes: self._rank_consistency.lookup_all(self.store, hashes),
+            prefix,
+            exact,
         )
 
     def _lookup_all_stages_for_partial_block(
@@ -2613,6 +2694,8 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         group_block_ids: list[list[bytes]],
     ) -> tuple[int, dict[int, bytes], list[bytes]]:
         def lookup_all(block_ids):
+            if getattr(self, "_dump_publications", None) is not None:
+                return self._publication_lookup(block_ids, exact=True)
             return self._rank_consistency.lookup_all(self.store, block_ids)
 
         if not self._is_pp:
@@ -3383,10 +3466,17 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 dump_blocks.append(block_id)
                 dispatch.dump_group_ids.append(gid)
 
-        return UCMConnectorMetadata(
-            requests_dispatch_meta,
-            scheduler_output.preempted_req_ids or set(),
+        if getattr(self, "_unprotected_load_requests", None) is not None:
+            self._skip_unprotected_dumps(requests_dispatch_meta, scheduler_output.finished_req_ids)
+        metadata = UCMConnectorMetadata(
+            requests_dispatch_meta, scheduler_output.preempted_req_ids or set()
         )
+        if getattr(self, "_dump_publications", None) is not None:
+            metadata.staged_dumps, metadata.dump_decisions = self._prepare_dump_publications(
+                requests_dispatch_meta, scheduler_output.preempted_req_ids,
+                scheduler_output.finished_req_ids,
+            )
+        return metadata
 
     def _scope_blocks(self, ucm_ids, vllm_ids, group_ids, full_attn_count, is_dump):
         """Rank-scope block IDs for dump or load, after the PP stage mapping.
@@ -3766,6 +3856,8 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             shard_size_override=shard_size,
             block_size_override=block_size,
         )
+        if getattr(self, "_use_staged_dump", False) and not self.store.supports_staged_dump():
+            raise RuntimeError("The configured HLA Store does not support staged dumps.")
         if worker_cores:
             try:
                 os.sched_setaffinity(0, worker_cores)
@@ -4059,6 +4151,9 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         }
         planned_req_ids = {data[0] for data in self.request_data}
         self._finished_async_load_req_ids.update(async_load_req_ids - planned_req_ids)
+        if getattr(self, "_use_staged_dump", False):
+            for request_id in async_load_req_ids - planned_req_ids:
+                self._vote_staged_dump(metadata.staged_dumps.get(request_id), True)
         if not self.need_load or not self.layer_order:
             return
 
@@ -4080,6 +4175,8 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 )
                 continue
             pending = HLAPendingLoad(request_id)
+            if getattr(self, "_use_staged_dump", False):
+                pending.load_generation = metadata.staged_dumps.get(request_id)
             # _keep_owned may have dropped groups, so recount from the plan.
             mla_count = 0
             if self.is_mla:
@@ -4146,6 +4243,8 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 if pending.failed:
                     self._failed_hla_loads.add(request_id)
                     self._connector_worker_meta.mark_failed(request_id)
+                if getattr(self, "_use_staged_dump", False):
+                    self._vote_staged_dump(pending.load_generation, not pending.failed)
 
     def _poll_pending_hla_loads(self, *, wait_all: bool = False) -> set[str]:
         finished = set(self._finished_async_load_req_ids)
@@ -4173,6 +4272,8 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 continue
 
             self._pending_hla_loads.pop(request_id, None)
+            if getattr(self, "_use_staged_dump", False):
+                self._vote_staged_dump(pending.load_generation, not pending.failed)
             if pending.event_handle:
                 self._release_async_load_event(pending.event_handle)
             finished.add(request_id)
@@ -4254,6 +4355,11 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             event_handle = 0
             try:
                 ptrs = layout.extract_block_addrs(scoped_vllm_ids, scoped_group_ids)
+                if getattr(self, "_use_staged_dump", False):
+                    self._submit_hla_staged_rows(
+                        scoped_ucm_ids, [0] * len(scoped_ucm_ids), ptrs
+                    )
+                    return
                 event_handle = self._get_event_handle()
                 save_start_time = time.perf_counter() * 1000
                 task = self._rank_consistency.submit_dump(
@@ -4292,6 +4398,11 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 }
             )
         finally:
+            if getattr(self, "_use_staged_dump", False):
+                # HLA does not defer freeing request blocks. Only wait for D2H;
+                # the Cache ticket tracks the remaining backend I/O separately.
+                self._flush_pending_dump_tasks()
+                self._seal_staged_dumps(self._get_connector_metadata())
             self._dump_tasks.clear()
             self._dump_plan = None
             self._dumped_layers.clear()
@@ -4310,7 +4421,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
     def shutdown(self) -> None:
         if self._pending_hla_loads:
             self._poll_pending_hla_loads(wait_all=True)
-        self._release_bound_async_load_event()
+        super().shutdown()
         if self.group_manager is not None:
             self.group_manager.shutdown()
 
@@ -4570,7 +4681,23 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
                     layout = self.kv_cache_layout
                     assert isinstance(layout, HybridLinearAttentionLayout)
                     layout.unpack_ple_blocks(ple_ids)
+                if getattr(self, "_use_staged_dump", False):
+                    generation = metadata.staged_dumps.get(request_id)
+                    staged = self._staged_worker_dumps.get(generation)
+                    if staged is not None:
+                        staged.loaded_shards.add(pair_key)
         self._load_bytes_total += self._load_bytes_by_pair.pop(pair_key, 0)
+
+    def _staged_layer_load_complete(self, request_id, staged) -> bool:
+        groups = {
+            gid for rid, _, _, _, gids in self.request_data if rid == request_id for gid in gids
+        }
+        expected = {
+            (self.layer_to_group[name], self.layer_to_slot[name])
+            for name in self.layer_order
+            if self.layer_to_group[name] in groups
+        }
+        return expected.issubset(staged.loaded_shards)
 
     def _record_load_bytes(self) -> None:
         if self._load_bytes_recorded:
@@ -4618,6 +4745,10 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
             if layer_name == getattr(layout, "ple_layer_name", None):
                 layout.pack_ple_blocks(sel_vllm)
             ptrs = layout.extract_layer_addrs(layer_name, sel_vllm)
+            if getattr(self, "_use_staged_dump", False):
+                self._submit_hla_staged_rows(sel_ucm, [slot] * len(sel_ucm), ptrs)
+                self._dumped_group_slots.add(pair_key)
+                return
             event_handle = self._get_event_handle()
             task = self._rank_consistency.submit_dump(
                 self.store,
@@ -4687,6 +4818,9 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
         if not hole_ids:
             return
         addrs = np.zeros((len(hole_ids), layout.width), dtype=np.uint64)
+        if getattr(self, "_use_staged_dump", False):
+            self._submit_hla_staged_rows(hole_ids, hole_slots, addrs)
+            return
         try:
             event_handle = self._get_event_handle()
             task = self._rank_consistency.submit_dump(
@@ -4743,6 +4877,9 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
             sel_vllm = [scoped_vllm_ids[i] for i in selected]
             addrs[selected] = layout.extract_layer_addrs(commit_layer, sel_vllm)
             save_bytes += len(selected) * layout.layer_column_bytes[commit_layer]
+        if getattr(self, "_use_staged_dump", False):
+            self._submit_hla_staged_rows(scoped_ucm_ids, [self._max_slot] * len(scoped_ucm_ids), addrs)
+            return
         try:
             event_handle = self._get_event_handle()
             task = self._rank_consistency.submit_dump(
@@ -4898,6 +5035,12 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
     def wait_for_save(self) -> None:
         """Layerwise dump: catch up undumped layers, then the max-pair commit."""
         if self.need_load:
+            if getattr(self, "_use_staged_dump", False):
+                metadata = self._get_connector_metadata()
+                for pair, tasks in self.load_tasks.items():
+                    if pair not in self._waited_group_slots:
+                        for request_id in tasks:
+                            self._mark_load_failed(metadata, request_id)
             self._drain_unwaited_loads()
         if self._connector_metadata:
             self._ensure_dump_plan()
@@ -4915,6 +5058,9 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
             self._submit_unowned_slot_dumps()
             self._submit_commit_dump()
         self._wait_dump_tasks()
+        if getattr(self, "_use_staged_dump", False) and self._connector_metadata:
+            self._flush_pending_dump_tasks()
+            self._seal_staged_dumps(self._get_connector_metadata())
 
         self._record_load_bytes()
         if not self.is_save:

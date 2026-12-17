@@ -147,6 +147,50 @@ TEST_F(UCPosixSpaceManagerTest, ShardScansIgnoreSharedFilesystemProbe)
     EXPECT_EQ(candidates.front().blockId, block);
 }
 
+TEST_F(UCPosixSpaceManagerTest, SharedQuarantineSurvivesReopenAndRejectsOldRepair)
+{
+    using namespace UC::PosixStore;
+    Config config;
+    config.dataDirShardBytes = 0;
+    config.sharedQuarantine = true;
+    config.storageBackends.push_back(Path());
+    SpaceLayout writer;
+    ASSERT_TRUE(writer.Setup(config).Success());
+    ASSERT_TRUE(writer.InitBackend(Path(), true).Success());
+
+    const auto key = UC::Detail::RandomBlockId();
+    const auto archive = writer.ArchivedFilePath(Path(), key);
+    constexpr auto create = PosixFile::OpenFlag::CREATE | PosixFile::OpenFlag::READ_WRITE;
+    ASSERT_TRUE(PosixFile{archive}.Open(create).Success());
+    ASSERT_TRUE(PosixFile{writer.StagedFilePath(Path(), key, 11)}.Open(create).Success());
+    ASSERT_TRUE(writer.QuarantineBlock(Path(), key, 37).Success());
+    EXPECT_FALSE(writer.FinishStagedFile(Path(), key, 11, true, 0).Success());
+    ASSERT_TRUE(writer.FinishStagedFile(Path(), key, 11, false).Success());
+
+    SpaceLayout reopened;
+    ASSERT_TRUE(reopened.Setup(config).Success());
+    const auto hidden = reopened.GetReadView(Path(), key);
+    EXPECT_FALSE(hidden.available);
+    EXPECT_NE(hidden.cacheKey, key);
+    EXPECT_EQ(reopened.CountFilesInShard(Path(), "data"), 1U);
+
+    constexpr char value = 'R';
+    {
+        PosixFile staged{writer.StagedFilePath(Path(), key, 12)};
+        ASSERT_TRUE(staged.Open(create).Success());
+        ASSERT_TRUE(staged.Write(&value, sizeof(value), 0).Success());
+    }
+    ASSERT_TRUE(writer.FinishStagedFile(Path(), key, 12, true, 37).Success());
+    const auto restored = reopened.GetReadView(Path(), key);
+    EXPECT_TRUE(restored.available);
+    EXPECT_EQ(restored.cacheKey, hidden.cacheKey);
+    PosixFile file{archive};
+    ASSERT_TRUE(file.Open(PosixFile::OpenFlag::READ_ONLY).Success());
+    char read = 0;
+    ASSERT_TRUE(file.Read(&read, sizeof(read), 0).Success());
+    EXPECT_EQ(read, value);
+}
+
 TEST_F(UCPosixSpaceManagerTest, Lookup)
 {
     using namespace UC::PosixStore;

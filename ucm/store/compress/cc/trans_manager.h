@@ -40,10 +40,12 @@ public:
     {
         timeoutMs_ = config.timeoutMs;
         shardSize_ = config.shardSize;
-        return compress_action.Setup(config);
+        return compress_action.Setup(config, &failureSet_);
     }
 
 protected:
+    Status FailureStatus(const TaskPtr& task) const override { return task->status; }
+
     void Dispatch(TaskPtr t, WaiterPtr w) override
     {
         const auto id = t->id;
