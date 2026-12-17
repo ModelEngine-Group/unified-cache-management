@@ -66,6 +66,8 @@ class GroupStoreLayout:
     # Store offsets within the complete policy object.
     chunk_segment_offsets: np.ndarray
     whole_chunk_nbytes: int
+    # Segment byte size -> count across all shards, before rank-local slicing.
+    segment_size_counts: dict[int, int]
 
     @property
     def group(self) -> UCMKVCacheGroupSpec:
@@ -154,6 +156,7 @@ class GroupStoreLayout:
             np.cumsum(chunk_segment_bytes).reshape(chunk_segment_bytes.shape)
             - chunk_segment_bytes
         )
+        sizes, counts = np.unique(chunk_segment_bytes, return_counts=True)
         local_segment_slice = slice(
             local_segment_start, local_segment_start + local_segment_count
         )
@@ -173,6 +176,7 @@ class GroupStoreLayout:
                 + np.uint64(group_store_offset)
             ),
             whole_chunk_nbytes=int(chunk_segment_bytes.sum()),
+            segment_size_counts=dict(zip(sizes.tolist(), counts.tolist(), strict=True)),
         )
 
     def dump_chunk_mask(self, token_starts: np.ndarray) -> np.ndarray | None:
