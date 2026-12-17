@@ -25,7 +25,12 @@
 #define UNIFIEDCACHE_STORE_DETAIL_TYPE_TYPES_H
 
 #include <array>
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <functional>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -52,6 +57,35 @@ struct Shard {
     BlockId owner;            /* Parent block identifier */
     std::size_t index;        /* Shard index inside the block */
     std::vector<void*> addrs; /* Device-side buffer addresses */
+    uint64_t generation{0};   /* Nonzero dumps use an unpublished Posix file. */
+};
+
+// One transfer ticket is completed by Cache after its backend I/O is terminal.
+// The callbacks own the staged slots until the connector decides publication.
+struct DumpTicket {
+    std::function<void(bool)> release;
+
+    int Result() const { return result_.load(std::memory_order_acquire); }
+
+    void Complete(bool success)
+    {
+        {
+            std::lock_guard lock{mutex_};
+            result_.store(success ? 1 : -1, std::memory_order_release);
+        }
+        ready_.notify_all();
+    }
+
+    void Wait()
+    {
+        std::unique_lock lock{mutex_};
+        ready_.wait(lock, [this] { return Result() != 0; });
+    }
+
+private:
+    std::atomic<int> result_{0};
+    std::mutex mutex_;
+    std::condition_variable ready_;
 };
 
 /**
@@ -87,6 +121,7 @@ struct TaskDesc : std::vector<Shard> {
     MemoryType memoryType{MemoryType::HBM};
     /** Shared keys requested by every rank may distribute backend fills. */
     bool distributeBackendLoad{false};
+    std::shared_ptr<DumpTicket> dumpTicket;
 };
 
 }  // namespace UC::Detail

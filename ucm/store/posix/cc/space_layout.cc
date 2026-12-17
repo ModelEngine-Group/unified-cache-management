@@ -110,6 +110,20 @@ std::string SpaceLayout::ActivatedFilePath(const std::string& backend,
     return ArchivedFilePath(backend, blockId) + ACTIVATED_FILE_EXTENSION;
 }
 
+std::string SpaceLayout::StagedFilePath(const std::string& backend, const Detail::BlockId& blockId,
+                                        uint64_t generation) const
+{
+    return ActivatedFilePath(backend, blockId) + "." + std::to_string(generation);
+}
+
+Status SpaceLayout::FinishStagedFile(const std::string& backend, const Detail::BlockId& blockId,
+                                     uint64_t generation, bool commit) const
+{
+    PosixFile staged{StagedFilePath(backend, blockId, generation)};
+    if (!commit) { return staged.Remove(); }
+    return staged.Rename(ArchivedFilePath(backend, blockId));
+}
+
 Status SpaceLayout::CommitFile(const std::string& backend, const Detail::BlockId& blockId,
                                bool success) const
 {

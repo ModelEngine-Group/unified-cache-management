@@ -22,6 +22,7 @@
  * SOFTWARE.
  * */
 #include <algorithm>
+#include <cstdio>
 #include <fcntl.h>
 #include <string>
 #include <thread>
@@ -95,6 +96,26 @@ TEST_F(UCPosixHandleCacheTest, SameBlockOnAnotherBackendOpensItsOwnFd)
     char ch = 0;
     EXPECT_EQ(::pread(b.Fd(), &ch, 1, 0), 1);
     EXPECT_EQ(ch, '1');
+}
+
+TEST_F(UCPosixHandleCacheTest, ArchivedReplacementDoesNotReuseOldDescriptor)
+{
+    UC::PosixStore::LoadHandleCache cache;
+    ASSERT_EQ(cache.Setup(8, false), UC::Status::OK());
+    auto id = MakeId(25);
+    auto archived = MakeFile(Path(), "block.bin", 'A');
+    auto staged = MakeFile(Path(), "block.tmp.2", 'B');
+    auto old = cache.GetOrOpen(id, 0, archived);
+    ASSERT_TRUE(old.Valid());
+    ASSERT_EQ(::rename(staged.c_str(), archived.c_str()), 0);
+
+    auto current = cache.GetOrOpen(id, 0, archived);
+    ASSERT_TRUE(current.Valid());
+    char byte = 0;
+    ASSERT_EQ(::pread(current.Fd(), &byte, 1, 0), 1);
+    EXPECT_EQ(byte, 'B');
+    ASSERT_EQ(::pread(old.Fd(), &byte, 1, 0), 1);
+    EXPECT_EQ(byte, 'A');
 }
 
 TEST_F(UCPosixHandleCacheTest, CapacityZeroAlwaysUncached)

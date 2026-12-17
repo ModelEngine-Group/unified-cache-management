@@ -303,6 +303,49 @@ public:
         }
         ThrowIfFailed(status);
     }
+    bool SupportsStagedDump() const
+    {
+        if (IsCacheOnly()) { return true; }
+        return !stores_.empty() && stores_.size() <= 2 &&
+               stores_.front()->Readme() == "PosixStore" &&
+               stores_.front()->SupportsStagedDump() &&
+               (stores_.size() == 1 || stores_.back()->Readme() == "CacheStore");
+    }
+    py::tuple DumpStaged(const pybind11::buffer& ids, const pybind11::buffer& indexes,
+                         const pybind11::buffer& addrs, uintptr_t prerequisite, uint64_t generation)
+    {
+        if (!SupportsStagedDump() || generation == 0) { ThrowError(Status::Unsupported()); }
+        auto desc = MakeTaskDesc(ids, indexes, addrs);
+        desc.brief = "Staged dump";
+        desc.prerequisiteHandle = prerequisite;
+        for (auto& shard : desc) { shard.generation = generation; }
+        std::shared_ptr<Detail::DumpTicket> ticket;
+        if (stores_.back()->Readme() == "CacheStore") {
+            ticket = std::make_shared<Detail::DumpTicket>();
+            desc.dumpTicket = ticket;
+        }
+        auto res = StoreBack()->Dump(std::move(desc));
+        if (!res) { ThrowError(res.Error()); }
+        return py::make_tuple(res.Value(), ticket);
+    }
+    bool FinishStagedFiles(const pybind11::buffer& ids, uint64_t generation, bool commit)
+    {
+        if (!SupportsStagedDump()) { ThrowError(Status::Unsupported()); }
+        if (IsCacheOnly()) { return true; }
+        BufferArrayView<Detail::BlockId> keys{ids};
+        pybind11::gil_scoped_release release;
+        bool success = true;
+        for (size_t i = 0; i < keys.num; ++i) {
+            const auto status = stores_.front()->FinishStagedDump(*keys[i], generation, commit);
+            if (status.Failure()) { success = false; }
+        }
+        return success;
+    }
+private:
+    bool IsCacheOnly() const
+    {
+        return stores_.size() == 1 && stores_.front()->Readme() == "CacheStore";
+    }
 };
 
 }  // namespace UC::PipelineStore
@@ -319,6 +362,15 @@ PYBIND11_MODULE(ucmpipelinestore, m)
                                                errors.attr("StoreNotFoundError").ptr());
     py::register_exception<StoreUnhealthyError>(m, "StoreUnhealthyError",
                                                 errors.attr("StoreUnhealthyError").ptr());
+    py::class_<UC::Detail::DumpTicket, std::shared_ptr<UC::Detail::DumpTicket>>(m, "DumpTicket")
+        .def("result", &UC::Detail::DumpTicket::Result)
+        .def("wait", &UC::Detail::DumpTicket::Wait, py::call_guard<py::gil_scoped_release>())
+        .def("finish", [](UC::Detail::DumpTicket& ticket, bool commit) {
+            if (ticket.Result() == 1 && ticket.release) {
+                ticket.release(commit);
+                ticket.release = {};
+            }
+        });
     auto s = py::class_<PipelineStore, std::unique_ptr<PipelineStore>>(m, "PipelineStore");
     s.def(py::init<>());
     s.def("Stack", &PipelineStore::Stack);
@@ -334,6 +386,9 @@ PYBIND11_MODULE(ucmpipelinestore, m)
           py::arg("addrs").noconvert(), py::arg("prerequisite_handle") = 0);
     s.def("Check", &PipelineStore::Check);
     s.def("Wait", &PipelineStore::Wait);
+    s.def("SupportsStagedDump", &PipelineStore::SupportsStagedDump);
+    s.def("DumpStaged", &PipelineStore::DumpStaged);
+    s.def("FinishStagedFiles", &PipelineStore::FinishStagedFiles);
     s.def("GetUnhealthyLayers", &PipelineStore::GetUnhealthyLayers);
     s.def("SetBypassedLayers", &PipelineStore::SetBypassedLayers);
 }

@@ -28,6 +28,7 @@ from ucm.integration.vllm.cache_config import configure_cache_capacity
 from ucm.integration.vllm.device import create_device
 from ucm.integration.vllm.kv_cache_metadata import export_kv_cache_metadata
 from ucm.integration.vllm.request_hasher import RequestHasher
+from ucm.integration.vllm.staged_dump import WorkerDump
 from ucm.integration.vllm.ucm_connector import (
     KVConnectorTransferResults,
     UCMDirectConnector,
@@ -863,6 +864,8 @@ class UCMFAWAConnectorMetadata(KVConnectorMetadata):
     request_meta: dict[str, FAWARequestDispatchMeta] = field(default_factory=dict)
     # Preempted requests whose old dump notification can be retired.
     preempted_req_ids: set[str] = field(default_factory=set)
+    staged_dumps: dict[str, int] = field(default_factory=dict, kw_only=True)
+    dump_decisions: dict[int, bool] = field(default_factory=dict, kw_only=True)
 
 
 @dataclass
@@ -885,6 +888,7 @@ class FAWAPendingLoad:
     failed: bool = False
     successful_bytes: int = 0
     event_handle: int = 0
+    load_generation: int | None = None
 
 
 @dataclass
@@ -935,6 +939,41 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
     DEFAULT_HASH_BLOCK_SIZE = 256
     ASCEND_SUPPORTED_VLLM_BLOCK_SIZES = frozenset({32, 64, 128})
     ASCEND_C4_COMPRESS_RATIO = 4
+
+    def _supports_staged_publication(self) -> bool:
+        return True
+
+    def _publication_plan(self, plan):
+        return plan.dump_keys, bool(plan.load_keys)
+
+    def _clear_publication_plan(self, plan):
+        plan.dump_keys = []
+
+    def _publication_recovery_keys(self, keys):
+        # Sparse WA writes refresh only the last boundary. A successful FA
+        # write alone cannot clear a key that was quarantined for a WA miss.
+        return keys[-1:] if self.window_group_ids and not self.wa_dump_block_wise else keys
+
+    def _staged_dump_geometry(self, request):
+        # The scoped FA and WA key sets are resolved separately by wait_for_save.
+        return [], 0
+
+    def _submit_fawa_staged_rows(self, metadata, store, keys, rows, by_request):
+        for request_id, generation in metadata.staged_dumps.items():
+            owned = by_request.get(request_id)
+            if not owned:
+                continue
+            staged = self._staged_worker_dumps[generation]
+            selected = [i for i, key in enumerate(keys) if key in owned]
+            if not selected:
+                continue
+            scoped = [keys[i] for i in selected]
+            part = WorkerDump(generation, scoped, 1, staged.deadline)
+            staged.additional_stores[store] = part
+            self._submit_staged_rows(
+                part, request_id, store, scoped, [0] * len(scoped),
+                np.ascontiguousarray(rows[selected]),
+            )
 
     def __init__(
         self,
@@ -1916,6 +1955,10 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         self.store = self._create_fa_store(self.group_layouts, store_cores)
         self.fa_store = self.store
         self.wa_store = self._create_wa_store(self.group_layouts, store_cores)
+        if getattr(self, "_use_staged_dump", False) and not all(
+            store.supports_staged_dump() for store in self._get_stores()
+        ):
+            raise RuntimeError("The FA and WA stores must support staged dumps.")
 
         if worker_cores:
             try:
@@ -1965,6 +2008,11 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             raise RuntimeError("FA store is not initialized.")
         if self.window_group_ids and self.wa_store is None:
             raise RuntimeError("WA store is not initialized.")
+        publications = getattr(self, "_dump_publications", None)
+        if publications is not None:
+            external_keys = publications.prefix(external_keys)
+            if not external_keys:
+                return 0
         fa_hit_blocks = (
             self._rank_consistency.lookup_on_prefix(self.fa_store, external_keys) + 1
         )
@@ -2416,12 +2464,20 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         requests_dispatch_meta.update(self._pending_async_load_dispatches)
         self._pending_async_load_dispatches = {}
 
+        if getattr(self, "_unprotected_load_requests", None) is not None:
+            self._skip_unprotected_dumps(requests_dispatch_meta, scheduler_output.finished_req_ids)
+        metadata = UCMFAWAConnectorMetadata(requests_dispatch_meta, preempted_req_ids)
+        if getattr(self, "_dump_publications", None) is not None:
+            metadata.staged_dumps, metadata.dump_decisions = self._prepare_dump_publications(
+                requests_dispatch_meta, preempted_req_ids, scheduler_output.finished_req_ids
+            )
+
         self._async_dump_req_ids.update(
             request_id
             for request_id, dispatch in requests_dispatch_meta.items()
             if dispatch.dump_keys
         )
-        return UCMFAWAConnectorMetadata(requests_dispatch_meta, preempted_req_ids)
+        return metadata
 
     def _submit_load_task(
         self,
@@ -2642,6 +2698,8 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                 continue
 
             pending = FAWAPendingLoad(request_id=request_id)
+            if getattr(self, "_use_staged_dump", False):
+                pending.load_generation = metadata.staged_dumps.get(request_id)
             try:
                 if self.fa_store is None:
                     raise RuntimeError("FA store is not initialized.")
@@ -2709,6 +2767,8 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                         self._finished_async_load_req_ids.add(request_id)
                         self._failed_fawa_loads.add(request_id)
                         self._connector_worker_meta.mark_failed(request_id)
+                        if getattr(self, "_use_staged_dump", False):
+                            self._vote_staged_dump(pending.load_generation, False)
                         # No submitted task ever referenced the event.
                         if pending.event_handle:
                             self._release_async_load_event(pending.event_handle)
@@ -2762,6 +2822,8 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             pending.tasks = remaining
             if not remaining:
                 self._pending_fawa_loads.pop(request_id, None)
+                if getattr(self, "_use_staged_dump", False):
+                    self._vote_staged_dump(pending.load_generation, not pending.failed)
                 # Drained: the lazy WaitEvents have run; release the event.
                 if pending.event_handle:
                     self._release_async_load_event(pending.event_handle)
@@ -2917,6 +2979,24 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                         )
                     )
 
+        if getattr(self, "_use_staged_dump", False):
+            if fa_dump_keys:
+                self._submit_fawa_staged_rows(
+                    metadata, self.fa_store, fa_dump_keys, np.vstack(fa_ptr_rows),
+                    fa_dump_blocks_by_request,
+                )
+            if wa_dump_keys:
+                self._submit_fawa_staged_rows(
+                    metadata, self.wa_store, wa_dump_keys, np.vstack(wa_ptr_rows),
+                    wa_dump_blocks_by_request,
+                )
+            for request_id, generation in metadata.staged_dumps.items():
+                if not metadata.request_meta[request_id].load_async:
+                    self._vote_staged_dump(
+                        generation, request_id not in self._connector_worker_meta.load_failed_reqs
+                    )
+            return
+
         if fa_dump_keys:
             event_handle = self._get_event_handle()
             fa_ptrs = np.vstack(fa_ptr_rows)
@@ -3036,6 +3116,8 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         # a running request's sliding-window blocks may also be recycled by the
         # next allocate_slots() call.
         self._drain_best_effort_dump_tasks()
+        if getattr(self, "_use_staged_dump", False):
+            self._flush_pending_dump_tasks()
         preempted_req_ids = (
             kv_connector_metadata
             if isinstance(kv_connector_metadata, set)
@@ -3067,6 +3149,8 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                 f"{sorted(self._failed_fawa_loads)}"
             )
         finished_dumps = finished_req_ids & self._async_dump_req_ids
+        if getattr(self, "_use_staged_dump", False):
+            self._flush_pending_dump_tasks(finished_dumps)
         self._drain_best_effort_dump_tasks(finished_dumps)
         self._rank_consistency.finish_dump(finished_dumps)
         self._async_dump_req_ids.difference_update(finished_dumps)
@@ -3086,7 +3170,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
     def shutdown(self) -> None:
         if self._pending_fawa_loads:
             self._poll_pending_fawa_loads(wait_all=True)
-        self._release_bound_async_load_event()
+        super().shutdown()
 
 
 class UCMFAWALiteConnector(UCMLiteConnector):

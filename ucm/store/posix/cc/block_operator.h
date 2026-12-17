@@ -61,6 +61,7 @@ public:
         uint64_t tag{0};
         bool useHandleCache{false};
         size_t backendIndex{0};
+        uint64_t generation{0};
         // Called when a worker takes the task; returning false skips the open.
         std::function<bool()> onStart;
     };
@@ -167,8 +168,11 @@ private:
     {
         constexpr const auto mode = S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH;
         const auto& backend = (*backends_)[task.backendIndex];
-        const auto path = task.activated ? layout_->ActivatedFilePath(backend, task.id)
-                                         : layout_->ArchivedFilePath(backend, task.id);
+        const auto path =
+            task.generation != 0
+                ? layout_->StagedFilePath(backend, task.id, task.generation)
+                : (task.activated ? layout_->ActivatedFilePath(backend, task.id)
+                                  : layout_->ArchivedFilePath(backend, task.id));
         const auto shouldStart = !task.onStart || task.onStart();
         if (shouldStart) {
             OpenResult result{-1, 0, {}};

@@ -52,6 +52,10 @@ public:
     Status InitBackend(const std::string& backend, bool create) const;
     std::string ArchivedFilePath(const std::string& backend, const Detail::BlockId& blockId) const;
     std::string ActivatedFilePath(const std::string& backend, const Detail::BlockId& blockId) const;
+    std::string StagedFilePath(const std::string& backend, const Detail::BlockId& blockId,
+                               uint64_t generation) const;
+    Status FinishStagedFile(const std::string& backend, const Detail::BlockId& blockId,
+                            uint64_t generation, bool commit) const;
     Status CommitFile(const std::string& backend, const Detail::BlockId& blockId,
                       bool success) const;
     Status RemoveFile(const std::string& backend, const Detail::BlockId& blockId) const;

@@ -66,6 +66,7 @@ class DumpQ {
         Detail::TaskHandle taskHandle{};
         Detail::TaskHandle backendTaskHandle{};
         std::vector<Handle> bufferHandles{};
+        std::shared_ptr<Detail::DumpTicket> ticket;
     };
 
     alignas(64) std::atomic_bool stop_{false};
@@ -128,6 +129,7 @@ public:
         UC_ERROR("Waiting queue full, submit dump task({}) failed.", task->id);
         Metrics::UpdateStats(NAME_TO_METRIC_ID("cache_dump_queue_full_total"), 1.0);
         failureSet_->Insert(task->id);
+        if (task->desc.dumpTicket) { task->desc.dumpTicket->Complete(false); }
         waiter->Done();
     }
     void Close()
@@ -171,7 +173,10 @@ private:
             if (s.Failure()) [[unlikely]] {
                 task->Fail(s);
                 failureSet_->Insert(task->id);
+                if (task->desc.dumpTicket) { task->desc.dumpTicket->Complete(false); }
             }
+        } else if (task->desc.dumpTicket) {
+            task->desc.dumpTicket->Complete(false);
         }
         waiter->Done();
     }
@@ -181,6 +186,7 @@ private:
         if (s.Failure()) [[unlikely]] { return s; }
         DumpCtx ctx;
         ctx.taskHandle = task->id;
+        ctx.ticket = task->desc.dumpTicket;
         ctx.bufferHandles.reserve(task->desc.size());
         Detail::TaskDesc backendDesc;
         backendDesc.brief = "Cache2Backend";
@@ -190,7 +196,10 @@ private:
         if (ctx.bufferHandles.empty()) { return Status::OK(); }
         s = CompleteD2h(stream, task, ctx, copiedShards);
         if (s.Failure()) [[unlikely]] { return s; }
-        if (backend_ == nullptr || backendDesc.empty()) { return Status::OK(); }
+        if (backend_ == nullptr || backendDesc.empty()) {
+            FinishStagedTransfer(ctx, true);
+            return Status::OK();
+        }
         return SubmitBackendDump(task, ctx, std::move(backendDesc));
     }
     Status WaitPrerequisite(StreamT& stream, const TaskPtr& task)
@@ -220,10 +229,21 @@ private:
                 return handleRes.Error();
             }
             auto handle = std::move(handleRes).Value();
-            if (!handle.Owner()) { continue; }
+            if (!handle.Owner()) {
+                if (!ctx.ticket) { continue; }
+                if (copiedShards > 0) { stream.Synchronize(); }
+                FailOwnedHandles(ctx);
+                return Status::DuplicateKey();
+            }
             ctx.bufferHandles.push_back(std::move(handle));
             auto& pinned = ctx.bufferHandles.back();
+            if (ctx.ticket) { pinned.MarkDumpPending(); }
             const auto hostAccessible = pinned.HostAccessible();
+            if (ctx.ticket && backend_ != nullptr && !hostAccessible) {
+                if (copiedShards > 0) { stream.Synchronize(); }
+                FailOwnedHandles(ctx);
+                return Status::InvalidParam("staged dump requires a host-accessible slot");
+            }
             if (pinned.GetState() != SlotState::Ready) {
                 /* SDMA Direct feeds device descriptors, so the host side has to
                  * be the device-visible alias rather than the CPU address. */
@@ -243,7 +263,8 @@ private:
                 ++copiedShards;
             }
             if (backend_ != nullptr && hostAccessible) {
-                backendDesc.push_back(Detail::Shard{shard.owner, shard.index, {pinned.Data()}});
+                backendDesc.push_back(
+                    Detail::Shard{shard.owner, shard.index, {pinned.Data()}, shard.generation});
             }
         }
         Metrics::UpdateStats(NAME_TO_METRIC_ID("cache_dump_mkbuf_duration_ms"),
@@ -264,7 +285,9 @@ private:
             Metrics::UpdateStats(NAME_TO_METRIC_ID("cache_d2h_duration_ms"),
                                  (NowTime::Now() - startTp) * 1e3);
         }
-        for (auto& handle : ctx.bufferHandles) { handle.MarkReady(); }
+        if (!ctx.ticket) {
+            for (auto& handle : ctx.bufferHandles) { handle.MarkReady(); }
+        }
         return Status::OK();
     }
     Status SubmitBackendDump(const TaskPtr& task, DumpCtx& ctx, Detail::TaskDesc&& backendDesc)
@@ -303,6 +326,26 @@ private:
     {
         for (auto& handle : ctx.bufferHandles) { handle.MarkFailed(); }
     }
+    void FinishStagedTransfer(DumpCtx& ctx, bool success)
+    {
+        if (!ctx.ticket) { return; }
+        if (success) {
+            auto handles = std::make_shared<std::vector<Handle>>(std::move(ctx.bufferHandles));
+            ctx.ticket->release = [handles](bool publish) {
+                for (auto& handle : *handles) {
+                    if (publish) {
+                        handle.MarkReady();
+                    } else {
+                        handle.MarkFailed();
+                    }
+                }
+                handles->clear();
+            };
+        } else {
+            FailOwnedHandles(ctx);
+        }
+        ctx.ticket->Complete(success);
+    }
     void BackendWaitStage()
     {
         auto nameStatus = CpuAffinity::SetCurrentThreadName("ucm_dump_wait");
@@ -315,6 +358,7 @@ private:
             if (ctx.backendTaskHandle == 0) { return; }
             const auto startTp = NowTime::Now();
             auto s = backend_->Wait(ctx.backendTaskHandle);
+            FinishStagedTransfer(ctx, s.Success());
             Metrics::UpdateStats(NAME_TO_METRIC_ID("cache_dump_backend_wait_duration_ms"),
                                  (NowTime::Now() - startTp) * 1e3);
             if (s.Failure()) [[unlikely]] {
@@ -334,6 +378,7 @@ private:
         while (waiting_.TryPop(pair)) {
             UC_WARN("Cache2 dump task({}) discarded on close.", pair.first->id);
             failureSet_->Insert(pair.first->id);
+            if (pair.first->desc.dumpTicket) { pair.first->desc.dumpTicket->Complete(false); }
             pair.second->Done();
         }
     }
@@ -350,6 +395,7 @@ private:
         while (dumping_.TryPop(ctx)) {
             if (ctx.backendTaskHandle == 0) { continue; }
             auto s = backend_->Wait(ctx.backendTaskHandle);
+            FinishStagedTransfer(ctx, s.Success());
             if (s.Failure()) [[unlikely]] {
                 UC_ERROR("Failed({}) to wait backend({}) for dump task({}).", s,
                          ctx.backendTaskHandle, ctx.taskHandle);

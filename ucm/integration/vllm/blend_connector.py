@@ -140,6 +140,9 @@ class UCMBlendConnector(UCMDirectConnector):
             )
 
         super().__init__(vllm_config, role)
+        if role == KVConnectorRole.SCHEDULER and self._allows_unstaged_load_guard():
+            # Chunk reuse driven by Blend has no staged publication adapter.
+            self._unprotected_load_requests = set()
         ucm_sparse_config = self.launch_config.get("ucm_sparse_config", [])
         self.blend_stage = BlendStage.BUILD_PREFIX_CACHE
         self.req2rag_load_chunks: dict[str, list[ChunkMetaData]] = {}
@@ -507,6 +510,8 @@ class UCMBlendConnector(UCMDirectConnector):
         # clear finished request
         for request_id in scheduler_output.finished_req_ids:
             self.requests_meta.pop(request_id, None)
+        if getattr(self, "_unprotected_load_requests", None) is not None:
+            self._skip_unprotected_dumps(requests_dispatch_meta, scheduler_output.finished_req_ids)
 
         return UCMBlendConnectorMetadata(requests_dispatch_meta)
 

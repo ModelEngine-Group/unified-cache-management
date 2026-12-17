@@ -24,6 +24,9 @@
 #include <algorithm>
 #include <cstdint>
 #include <fmt/ranges.h>
+#include <mutex>
+#include <unordered_map>
+#include <unordered_set>
 #include "logger/logger.h"
 #include "metrics_api.h"
 #include "posix_file.h"
@@ -34,6 +37,17 @@
 namespace UC::PosixStore {
 
 class PosixStore : public StoreV1 {
+    struct StagedBlock {
+        uint64_t generation;
+        std::unordered_set<size_t> submitted{};
+        size_t outstanding{0};
+        bool failed{false};
+        bool finalizing{false};
+    };
+    std::mutex stagedMutex_;
+    std::unordered_map<Detail::BlockId, StagedBlock, Detail::BlockIdHasher> stagedBlocks_;
+    std::unordered_map<Detail::TaskHandle, std::vector<Detail::BlockId>> stagedTasks_;
+    size_t shardsPerBlock_{0};
     SpaceManager spaceMgr_;
     TransManager transMgr_;
     bool transEnable_{false};
@@ -51,6 +65,7 @@ public:
         if (s.Failure()) [[unlikely]] { return s; }
         transEnable_ = config.deviceId >= 0;
         if (transEnable_) {
+            shardsPerBlock_ = config.blockSize / config.shardSize;
             s = transMgr_.Setup(config, spaceMgr_.GetLayout(), spaceMgr_.GetBackendManager());
             if (s.Failure()) [[unlikely]] { return s; }
         }
@@ -61,6 +76,43 @@ public:
         return Status::OK();
     }
     std::string Readme() const override { return "PosixStore"; }
+    bool SupportsStagedDump() const override
+    {
+        return spaceMgr_.GetBackendManager()->BackendCount() == 1;
+    }
+    Status FinishStagedDump(const Detail::BlockId& key, uint64_t generation, bool commit) override
+    {
+        if (!SupportsStagedDump() || generation == 0) { return Status::Unsupported(); }
+        {
+            std::lock_guard lock{stagedMutex_};
+            const auto found = stagedBlocks_.find(key);
+            if (found != stagedBlocks_.end()) {
+                auto& block = found->second;
+                if (block.generation != generation || block.outstanding || block.finalizing) {
+                    return Status::InvalidParam("staged dump still active");
+                }
+                if (commit && (block.failed || block.submitted.size() != shardsPerBlock_)) {
+                    return Status::InvalidParam("staged dump is incomplete");
+                }
+                block.finalizing = true;
+            } else if (commit) {
+                return Status::NotFound();
+            }
+        }
+        const auto& backends = spaceMgr_.GetBackendManager()->Backends();
+        const auto status =
+            spaceMgr_.GetLayout()->FinishStagedFile(backends.front(), key, generation, commit);
+        if (status.Failure()) {
+            UC_ERROR("Failed({}) to finalize staged dump generation({}), commit={}.", status,
+                     generation, commit);
+        }
+        std::lock_guard lock{stagedMutex_};
+        const auto found = stagedBlocks_.find(key);
+        if (found != stagedBlocks_.end() && found->second.generation == generation) {
+            stagedBlocks_.erase(found);
+        }
+        return status;
+    }
     Expected<std::vector<uint8_t>> Lookup(const Detail::BlockId* blocks, size_t num) override
     {
         RecordLookupQueries(num);
@@ -121,6 +173,9 @@ public:
     Expected<Detail::TaskHandle> Dump(Detail::TaskDesc task) override
     {
         if (!transEnable_) { return Status::Error("transfer is not enable"); }
+        if (!task.empty() && task.front().generation != 0) {
+            return SubmitStaged(std::move(task));
+        }
         auto res = transMgr_.Submit({TransTask::Type::DUMP, std::move(task)});
         if (!res) [[unlikely]] {
             UC_ERROR("Failed({}) to submit dump task({}).", res.Error(), task.brief);
@@ -136,6 +191,14 @@ public:
     Status Wait(Detail::TaskHandle taskId) override
     {
         auto s = transMgr_.Wait(taskId);
+        {
+            std::lock_guard lock{stagedMutex_};
+            const auto found = stagedTasks_.find(taskId);
+            if (found != stagedTasks_.end()) {
+                CompleteStaged(found->second, s.Success());
+                stagedTasks_.erase(found);
+            }
+        }
         if (s.Failure() && s != Status::StoreUnhealthy()) [[unlikely]] {
             UC_ERROR("Failed({}) to wait task({}).", s, taskId);
         }
@@ -143,6 +206,45 @@ public:
     }
 
 private:
+    Expected<Detail::TaskHandle> SubmitStaged(Detail::TaskDesc task)
+    {
+        if (!SupportsStagedDump()) { return Status::Unsupported(); }
+        std::vector<Detail::BlockId> keys;
+        keys.reserve(task.size());
+        {
+            std::lock_guard lock{stagedMutex_};
+            for (const auto& shard : task) {
+                auto& block =
+                    stagedBlocks_.try_emplace(shard.owner, StagedBlock{shard.generation})
+                        .first->second;
+                if (shard.generation != block.generation || block.finalizing ||
+                    shard.index >= shardsPerBlock_ || !block.submitted.insert(shard.index).second) {
+                    CompleteStaged(keys, false);
+                    return Status::InvalidParam("conflicting staged dump shard");
+                }
+                ++block.outstanding;
+                keys.push_back(shard.owner);
+            }
+        }
+        auto result = transMgr_.Submit({TransTask::Type::DUMP, std::move(task)});
+        std::lock_guard lock{stagedMutex_};
+        if (result) {
+            stagedTasks_.emplace(result.Value(), std::move(keys));
+        } else {
+            CompleteStaged(keys, false);
+        }
+        return result;
+    }
+
+    void CompleteStaged(const std::vector<Detail::BlockId>& keys, bool success)
+    {
+        for (const auto& key : keys) {
+            auto& block = stagedBlocks_.at(key);
+            --block.outstanding;
+            block.failed |= !success;
+        }
+    }
+
     static void RecordLookupQueries(size_t count)
     {
         UC::Metrics::UpdateStats(NAME_TO_METRIC_ID("posix_lookup_query_blocks_total"),
