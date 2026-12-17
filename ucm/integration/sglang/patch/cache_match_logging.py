@@ -120,11 +120,17 @@ def install_cache_match_logging() -> None:
 
 
 def _install_prefetch_match_logging(log_match):
-    try:
-        policy = importlib.import_module("sglang.srt.managers.schedule_policy")
-        adder = policy.PrefillAdder
-        original = adder.add_one_req
-    except (ImportError, AttributeError):
+    for module_name in (
+        "sglang.srt.managers.scheduler_components.prefill_admission",
+        "sglang.srt.managers.schedule_policy",
+    ):
+        try:
+            adder = importlib.import_module(module_name).PrefillAdder
+            original = adder.add_one_req
+            break
+        except (ImportError, AttributeError):
+            continue
+    else:
         logger.warning(
             "SGLang prefill admission unavailable; prefetch match logging skipped."
         )

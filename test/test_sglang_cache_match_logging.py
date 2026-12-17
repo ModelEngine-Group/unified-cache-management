@@ -71,8 +71,9 @@ def test_startup_logs_effective_modes(
     )
 
 
+@pytest.mark.parametrize("legacy_layout", [False, True])
 def test_prefetch_match_logs_clipped_span_only_after_admission(
-    setup_patch, caplog, monkeypatch
+    setup_patch, caplog, monkeypatch, legacy_layout
 ):
     module, _, Wrapper, _, req = setup_patch
     wrapper = Wrapper()
@@ -92,11 +93,18 @@ def test_prefetch_match_logs_clipped_span_only_after_admission(
 
     importer = module.importlib.import_module
     original_module = importer.return_value
-    importer.side_effect = lambda name: (
-        types.SimpleNamespace(PrefillAdder=Adder)
-        if name.endswith(".schedule_policy")
-        else original_module
-    )
+
+    def import_module(name):
+        if name.endswith(".scheduler_components.prefill_admission"):
+            if legacy_layout:
+                raise ModuleNotFoundError(name)
+            return types.SimpleNamespace(PrefillAdder=Adder)
+        if name.endswith(".schedule_policy"):
+            assert legacy_layout
+            return types.SimpleNamespace(PrefillAdder=Adder)
+        return original_module
+
+    importer.side_effect = import_module
     monkeypatch.delattr(Wrapper.match, "_ucm_cache_match_logging")
     module.install_cache_match_logging()
 

@@ -3,7 +3,7 @@
 import logging
 import threading
 import types
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from concurrent.futures import Future
 from queue import Empty, Queue
 from unittest.mock import Mock
@@ -62,18 +62,60 @@ def test_record_transfer_events_accepts_sglang_layouts(linker, layout):
     assert linker._record_transfer_events() == expected
 
 
-def test_async_lookup_submits_without_waiting_and_reset_drains(linker, monkeypatch):
-    monkeypatch.setattr(linker_module, "Future", Future, raising=False)
-    monkeypatch.setattr(linker_module, "Empty", Empty, raising=False)
-    linker._closed = False
-    linker._metrics_logger = None
-    linker._lookup_queue, linker._lookup_thread = Queue(), None
-    linker._load_queue, linker._offload_queue = Queue(), Queue()
-    linker._completed_loads, linker._offload_results = Queue(), Queue()
-    linker._load_results = {}
-    linker.layer_done_counter = Mock()
-    linker._load_thread, linker._offload_thread = Mock(), Mock()
+def init_linker(linker, monkeypatch, load_mode, async_lookup):
+    config = {"load_mode": load_mode, "prefetch_async_lookup": async_lookup}
+    parse = Mock(return_value=(load_mode, "timeout", async_lookup, {}))
+    pools = types.SimpleNamespace(entry_map={}, num_layers=1, rank_replicated=False)
+    for name, value in {
+        "Future": Future,
+        "Empty": Empty,
+        "Queue": Queue,
+        "OrderedDict": OrderedDict,
+        "deque": deque,
+        "get_startup_linker_config": lambda: config,
+        "parse_linker_load_options": parse,
+        "resolve_hybrid_device_pool_group": lambda **kwargs: pools,
+        "get_parallel": lambda: types.SimpleNamespace(tp_size=1),
+        "torch": types.SimpleNamespace(distributed=Mock(is_available=lambda: False)),
+        "LayerWiseLoadCounter": Mock(),
+        "PoolName": types.SimpleNamespace(KV="kv", MAMBA="mamba"),
+    }.items():
+        monkeypatch.setattr(linker_module, name, value, raising=False)
+    linker._init_metrics = Mock()
+    linker.adapter.register_device_pools = Mock()
     linker.adapter.close = Mock()
+    params = Mock(page_size=64, attn_cp_rank=0, attn_cp_size=1)
+    linker.__init__(None, params, components=[], adapter=linker.adapter)
+    parse.assert_called_once_with(config)
+
+
+@pytest.mark.parametrize(
+    "load_mode, async_lookup, enabled",
+    [
+        ("layer_wise", True, False),
+        ("prefetch", False, False),
+        ("prefetch", True, True),
+        (None, None, True),
+    ],
+)
+def test_lookup_worker_follows_startup_options(
+    linker, monkeypatch, load_mode, async_lookup, enabled
+):
+    linker.load_mode = "prefetch"
+    linker.prefetch_async_lookup = True
+    init_linker(linker, monkeypatch, load_mode, async_lookup)
+    try:
+        if enabled:
+            assert linker._lookup_thread.is_alive()
+        else:
+            assert linker._lookup_thread is None
+            assert linker.submit_lookup("disabled", transfers()) is None
+    finally:
+        linker.close()
+
+
+def test_async_lookup_submits_without_waiting_and_reset_drains(linker, monkeypatch):
+    init_linker(linker, monkeypatch, "prefetch", True)
     started = threading.Event()
     release = threading.Event()
     draining = threading.Event()

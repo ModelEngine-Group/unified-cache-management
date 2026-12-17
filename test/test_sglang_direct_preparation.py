@@ -74,6 +74,11 @@ class LayoutPreparationTest(unittest.TestCase):
                 side_effect=create_adapter,
             ),
             patch.object(linker_module.threading, "Thread"),
+            patch.object(
+                linker_module.UcmDirectLinker,
+                "_async_lookup_enabled",
+                return_value=False,
+            ),
             patch.object(linker_module.UcmDirectLinker, "_build_pool_bundles"),
             patch.object(linker_module.UcmDirectLinker, "_build_layer_pointer_layouts"),
             patch.object(linker_module.UcmDirectLinker, "_log_pool_topology"),
