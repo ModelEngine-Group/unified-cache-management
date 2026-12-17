@@ -7,6 +7,7 @@ import tempfile
 import types
 import unittest
 from array import array
+from concurrent.futures import Future
 from pathlib import Path
 from unittest.mock import Mock, call, patch
 
@@ -54,6 +55,49 @@ class StoreTest(unittest.TestCase):
             device_id=3,
             **topology,
         )
+
+    def test_wait_fallback(self):
+        class UcmError(Exception):
+            def __init__(self, code):
+                super().__init__(code)
+                self.code = code
+
+        proxy = sys.modules["ucm._libs.ucm_proxy"]
+        proxy.UcmError = UcmError
+        proxy.ErrorCode = types.SimpleNamespace(InvalidParam="invalid")
+        for error, recovered, waits in (
+            (UcmError("transfer"), False, 1),
+            (UcmError("invalid"), True, 1),
+            (UcmError("invalid"), False, 2),
+            (RuntimeError("unexpected"), False, 2),
+        ):
+            with self.subTest(error=error, recovered=recovered):
+                worker = Mock()
+                worker.wait.side_effect = error
+                worker.get_finished.side_effect = [
+                    RuntimeError("poll"),
+                    [(1, True)] if recovered else [],
+                ]
+                adapter = store_api.UcmStoreAdapter(
+                    None, worker, device_id=0, set_device=None
+                )
+                completion = Future()
+                buffers = object()
+                try:
+                    with self.assertLogs(store_api.logger, level="ERROR") as logs:
+                        adapter._submit_job(
+                            "load", worker.load, completion, resources=buffers
+                        )
+                        self.assertEqual(completion.result(timeout=2), recovered)
+                    self.assertEqual(worker.wait.call_args_list, [call(1)] * waits)
+                    self.assertEqual(
+                        adapter._unconfirmed_resources, [buffers] if waits == 2 else []
+                    )
+                    self.assertIn("operation=load job_id=1", logs.output[1])
+                    self.assertIn(str(error), logs.output[1])
+                finally:
+                    adapter.close()
+                self.assertFalse(adapter._unconfirmed_resources)
 
     def test_worker_creates_domain_before_scheduler_attaches(self):
         facts = dict(

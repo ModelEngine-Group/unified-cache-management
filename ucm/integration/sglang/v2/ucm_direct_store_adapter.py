@@ -38,6 +38,16 @@ class SchedulerOwner:
             return getattr(self.scheduler, method)(*args)
 
 
+def _load_proxy():
+    try:
+        return import_module("ucm._libs.ucm_proxy")
+    except ModuleNotFoundError as error:
+        if error.name not in {"ucm._libs", "ucm._libs.ucm_proxy"}:
+            raise
+        # In-tree builds can put the extension directly on PYTHONPATH.
+        return import_module("ucm_proxy")
+
+
 def create_store(
     extra_config,
     *,
@@ -67,13 +77,7 @@ def create_store(
         "worker_index": worker_index,
         "worker_number": worker_number,
     }
-    try:
-        assembler = import_module("ucm._libs.ucm_proxy").Assembler
-    except ModuleNotFoundError as error:
-        if error.name not in {"ucm._libs", "ucm._libs.ucm_proxy"}:
-            raise
-        # In-tree builds can put the extension directly on PYTHONPATH.
-        assembler = import_module("ucm_proxy").Assembler
+    assembler = _load_proxy().Assembler
     # The local Worker makes the Cache region available to rank 0's scheduler.
     # Let native initialization errors reach SGLang's process supervisor.
     worker = assembler(config, dict(facts, llm_role="worker")).get_worker()
@@ -122,6 +126,8 @@ class UcmStoreAdapter:
         self._worker = worker
         self._lookup_progress = OrderedDict()
         self._jobs = {}
+        self._retry_wait = set()
+        self._unconfirmed_resources = []
         self._job_ids = count(1)
         self._poll_queued = False
         self._worker_lock = Lock()
@@ -335,9 +341,12 @@ class UcmStoreAdapter:
     def _poll_jobs(self):
         completed = []
         with self._worker_lock:
+            retry = self._retry_wait
+            self._retry_wait = set()
             try:
                 for job_id, success in self._worker.get_finished():
                     operation, completion, resources = self._jobs.pop(job_id)
+                    retry.discard(job_id)
                     if not success:
                         logger.error(
                             "UCM V2 Store job failed: operation=%s job_id=%s",
@@ -345,22 +354,39 @@ class UcmStoreAdapter:
                             job_id,
                         )
                     completed.append((completion, resources, success))
+                drain = retry
             except Exception:
                 logger.exception(
                     "UCM V2 completion polling failed; draining accepted jobs"
                 )
-                for job_id in tuple(self._jobs):
-                    operation, completion, resources = self._jobs.pop(job_id)
+                drain = tuple(self._jobs)
+            if drain:
+                proxy = _load_proxy()
+                for job_id in drain:
+                    operation, completion, resources = self._jobs[job_id]
                     try:
                         self._worker.wait(job_id)
                         success = True
-                    except Exception:
+                    except Exception as error:
                         logger.exception(
                             "UCM V2 Store job wait failed: operation=%s job_id=%s",
                             operation,
                             job_id,
                         )
+                        # Only a native transfer error confirms consumption.
+                        # Recheck once via get_finished, then a blocking wait.
+                        if (
+                            not isinstance(error, proxy.UcmError)
+                            or error.code == proxy.ErrorCode.InvalidParam
+                        ):
+                            if job_id not in retry:
+                                self._retry_wait.add(job_id)
+                                continue
+                            # An unknown job may never report again. Keep its
+                            # buffers alive until Worker teardown.
+                            self._unconfirmed_resources.append(resources)
                         success = False
+                    del self._jobs[job_id]
                     completed.append((completion, resources, success))
         # Keep payload resources alive through completion and release the
         # Worker lock before running callbacks.
@@ -377,3 +403,4 @@ class UcmStoreAdapter:
         self._io_executor.shutdown()
         self._scheduler = None
         self._worker = None
+        self._unconfirmed_resources.clear()
