@@ -6,7 +6,7 @@ import re
 import time
 import uuid
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from functools import wraps
@@ -60,9 +60,11 @@ from ucm.integration.vllm.metrics import (
     UCMPromMetrics,
 )
 from ucm.integration.vllm.pd_compat import (
-    PDCompatGuard,
+    UCM_PD_SIGNATURE_PARAM,
+    attach_pd_signature_to_txfer_params,
     build_pd_compat_signature,
-    extract_storage_backend_roots,
+    diff_pd_compat_signatures,
+    ensure_multi_connector_txfer_params_merge,
     resolve_pd_role,
     validate_pd_peer_topology,
 )
@@ -4674,7 +4676,9 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
                     "Use the default kv_load_failure_policy='fail'."
                 )
         self.connector: KVConnectorBase_V1
-        self._pd_compat_guard: Optional[PDCompatGuard] = None
+        self._pd_signature: Optional[dict[str, Any]] = None
+        self._verified_pd_peers: set[str] = set()
+        self._incompatible_pd_peer_logged: set[tuple[str, tuple[str, ...]]] = set()
         raw_extra_config = getattr(
             vllm_config.kv_transfer_config, "kv_connector_extra_config", None
         )
@@ -4832,21 +4836,12 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
                 raw_extra_config=raw_extra_config,
             )
             if role == KVConnectorRole.SCHEDULER:
-                backend_roots = extract_storage_backend_roots(
-                    self.connector.connector_configs
+                self._pd_signature = build_pd_compat_signature(
+                    vllm_config,
+                    self.connector,
+                    _get_sparse_c8_flags(vllm_config),
                 )
-                if backend_roots:
-                    signature = build_pd_compat_signature(
-                        vllm_config,
-                        self.connector,
-                        _get_sparse_c8_flags(vllm_config),
-                    )
-                    self._pd_compat_guard = PDCompatGuard(
-                        backend_roots,
-                        self.connector._pd_role,
-                        signature,
-                    )
-                    self._pd_compat_guard.start()
+                ensure_multi_connector_txfer_params_merge()
 
     @property
     def requires_kv_delivery(self) -> bool:
@@ -4952,6 +4947,50 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
             per_engine_labelvalues,
         )
 
+    def _is_pd_peer_compatible(self, request: "Request") -> bool:
+        """Verify peer signature carried in kv_transfer_params on kv_consumer.
+
+        Caches verified remote_engine_ids like Mooncake does; incompatible peers
+        are never cached so restarting the producer with a compatible config
+        recovers automatically without restarting the decode engine.
+        """
+        if not getattr(self.connector, "_is_kv_consumer", False):
+            return True
+        local_sig = getattr(self, "_pd_signature", None)
+        if local_sig is None:
+            return True
+        params = getattr(request, "kv_transfer_params", None)
+        if not isinstance(params, Mapping) or UCM_PD_SIGNATURE_PARAM not in params:
+            return True
+        remote_engine_id = str(params.get("remote_engine_id") or "")
+        if remote_engine_id and remote_engine_id in self._verified_pd_peers:
+            return True
+        peer_sig = params.get(UCM_PD_SIGNATURE_PARAM)
+        if not isinstance(peer_sig, Mapping):
+            return True
+        diffs = diff_pd_compat_signatures(local_sig, peer_sig)
+        if not diffs:
+            if remote_engine_id:
+                self._verified_pd_peers.add(remote_engine_id)
+            return True
+        log_key = (remote_engine_id, tuple(diffs))
+        if log_key not in self._incompatible_pd_peer_logged:
+            self._incompatible_pd_peer_logged.add(log_key)
+            logger.error(
+                "Incompatible P/D launch configuration detected from prefill "
+                "peer '%s': decode offload skipped for its requests because "
+                "KV cache blocks cannot hit across nodes. Mismatched fields: "
+                "%s. Align model, parallelism (GQA: TP/PP/PCP/DCP; MLA: "
+                "PP/DCP and PCP when DCP>1), block_size, dtype, cache "
+                "quantization, speculative config, and connector layout.",
+                remote_engine_id or "<unknown>",
+                ", ".join(diffs),
+            )
+        requests_meta = getattr(self.connector, "requests_meta", None)
+        if isinstance(requests_meta, dict):
+            requests_meta.pop(request.request_id, None)
+        return False
+
     @_record_connector_interface_duration
     def get_num_new_matched_tokens(
         self,
@@ -4971,8 +5010,8 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
             the number of tokens that can be loaded from the
             external KV cache beyond what is already computed.
         """
-        if self._pd_compat_guard is not None:
-            self._pd_compat_guard.maybe_verify_peers()
+        if not self._is_pd_peer_compatible(request):
+            return 0, False
         external_hit_tokens, need_load = self.connector.get_num_new_matched_tokens(
             request, num_computed_tokens
         )
@@ -5044,8 +5083,6 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
         Args:
             scheduler_output (SchedulerOutput): the scheduler output object.
         """
-        if self._pd_compat_guard is not None:
-            self._pd_compat_guard.maybe_verify_peers()
         return self.connector.build_connector_meta(scheduler_output)
 
     @_record_connector_interface_duration
@@ -5146,10 +5183,22 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
         block_ids: tuple[list[int], ...],
     ) -> tuple[bool, dict[str, object] | None]:
         if isinstance(self.connector, SupportsHMA):
-            return self.connector.request_finished_all_groups(request, block_ids)
-        if block_ids:
-            return self.connector.request_finished(request, block_ids[0])
-        return self.connector.request_finished(request, [])
+            delay_free, txfer_params = self.connector.request_finished_all_groups(
+                request, block_ids
+            )
+        elif block_ids:
+            delay_free, txfer_params = self.connector.request_finished(
+                request, block_ids[0]
+            )
+        else:
+            delay_free, txfer_params = self.connector.request_finished(request, [])
+        txfer_params = attach_pd_signature_to_txfer_params(
+            request,
+            txfer_params,
+            getattr(self, "_pd_signature", None),
+            getattr(self.connector, "_is_kv_consumer", False),
+        )
+        return delay_free, txfer_params
 
     @_record_connector_interface_duration
     def request_finished(
@@ -5157,7 +5206,14 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
         request: "Request",
         block_ids: list[int],
     ) -> tuple[bool, dict[str, object] | None]:
-        return self.connector.request_finished(request, block_ids)
+        delay_free, txfer_params = self.connector.request_finished(request, block_ids)
+        txfer_params = attach_pd_signature_to_txfer_params(
+            request,
+            txfer_params,
+            getattr(self, "_pd_signature", None),
+            getattr(self.connector, "_is_kv_consumer", False),
+        )
+        return delay_free, txfer_params
 
     @_record_connector_interface_duration
     def get_finished(
@@ -5170,8 +5226,6 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
         return self.connector.get_transfer_results(finished_req_ids)
 
     def shutdown(self) -> None:
-        if getattr(self, "_pd_compat_guard", None) is not None:
-            self._pd_compat_guard.stop()
         shutdown = getattr(self.connector, "shutdown", None)
         if shutdown is not None:
             shutdown()

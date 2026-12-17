@@ -3,10 +3,7 @@
 from __future__ import annotations
 
 import copy
-import json
-import os
 import sys
-import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -241,13 +238,13 @@ def _install_vllm_stubs() -> None:
 
 _install_vllm_stubs()
 
-from ucm.integration.vllm import pd_compat
 from ucm.integration.vllm.patch.v0300.multi_connector_handshake_patch import (
     _patch_multi_connector_pd_context,
 )
 from ucm.integration.vllm.pd_compat import (
-    PDCompatGuard,
-    build_pd_compat_signature,
+    UCM_PD_SIGNATURE_PARAM,
+    patch_ascend_multi_connector_merge_txfer_params,
+    patch_multi_connector_merge_txfer_params,
     resolve_pd_role,
     validate_pd_peer_topology,
 )
@@ -1019,7 +1016,7 @@ def test_multi_connector_patch_propagates_outer_role_and_rejects_heterogeneous_p
         "model-mismatch",
     ],
 )
-def test_pd_compat_guard_raises_on_incompatible_p_and_d_launch_configs(
+def test_pd_txfer_params_handshake_logs_error_and_skips_offload_without_crashing_decode(
     monkeypatch, tmp_path, base_kwargs, mismatch_kwargs, expected_field
 ):
     shared_store = _FakeSharedStore()
@@ -1027,6 +1024,9 @@ def test_pd_compat_guard_raises_on_incompatible_p_and_d_launch_configs(
         "ucm.integration.vllm.ucm_connector.UcmConnectorFactoryV1.create_connector",
         lambda name, cfg, mod_path=None: shared_store,
     )
+    err_logger = MagicMock()
+    monkeypatch.setattr("ucm.integration.vllm.ucm_connector.logger", err_logger)
+
     is_mla = base_kwargs.get("is_mla", mismatch_kwargs.get("is_mla", False))
     base_model = "/mnt/model/DeepSeek-V2-Lite" if is_mla else "/mnt/model/Qwen3-8B"
     p_kwargs = dict(
@@ -1045,62 +1045,149 @@ def test_pd_compat_guard_raises_on_incompatible_p_and_d_launch_configs(
     d_kwargs.update(mismatch_kwargs)
 
     p_conn = UCMConnector(_make_vllm_config(**p_kwargs), KVConnectorRole.SCHEDULER)
+    d_conn = UCMConnector(_make_vllm_config(**d_kwargs), KVConnectorRole.SCHEDULER)
     try:
-        with pytest.raises(ValueError, match=expected_field):
-            UCMConnector(_make_vllm_config(**d_kwargs), KVConnectorRole.SCHEDULER)
+        # No filesystem marker directory should ever be created.
+        assert not (tmp_path / ".ucm_pd_compat").exists()
+
+        # P attaches ucm_pd_signature on remote-decode prefill completion.
+        p_req = SimpleNamespace(
+            request_id="req-bad",
+            kv_transfer_params={"do_remote_decode": True, "do_remote_prefill": False},
+        )
+        _, p_txfer = p_conn.request_finished(p_req, [10])
+        assert p_txfer is not None and UCM_PD_SIGNATURE_PARAM in p_txfer
+
+        # Non-remote-decode requests do not attach ucm_pd_signature.
+        standalone_req = SimpleNamespace(
+            request_id="req-local", kv_transfer_params=None
+        )
+        _, standalone_txfer = p_conn.request_finished(standalone_req, [10])
+        assert standalone_txfer is None
+
+        # Proxy forwards P's kv_transfer_params to D: D stays alive, logs ERROR
+        # with the exact mismatched field, skips decode offload, and does NOT
+        # cache the incompatible engine id.
+        d_req = SimpleNamespace(
+            request_id="req-bad",
+            status=None,
+            all_token_ids=list(range(10, 22)),
+            num_tokens=12,
+            num_prompt_tokens=12,
+            num_computed_tokens=12,
+            kv_transfer_params={
+                "do_remote_prefill": True,
+                "remote_engine_id": "p-bad-1",
+                **p_txfer,
+            },
+        )
+        assert d_conn.get_num_new_matched_tokens(d_req, 0) == (0, False)
+        assert "req-bad" not in d_conn.connector.requests_meta
+        assert "p-bad-1" not in d_conn._verified_pd_peers
+        assert err_logger.error.call_count == 1
+        logged_args = " ".join(str(a) for a in err_logger.error.call_args.args)
+        assert expected_field in logged_args
+
+        # A second request from the same incompatible peer still skips offload
+        # without spamming duplicate error logs.
+        d_req2 = SimpleNamespace(**vars(d_req))
+        d_req2.request_id = "req-bad-2"
+        assert d_conn.get_num_new_matched_tokens(d_req2, 0) == (0, False)
+        assert "req-bad-2" not in d_conn.connector.requests_meta
+        assert err_logger.error.call_count == 1
+
+        # Restarting P with a compatible config (new engine id) succeeds on the
+        # SAME running D instance without restarting D.
+        good_p_kwargs = dict(d_kwargs)
+        good_p_kwargs["kv_role"] = "kv_producer"
+        good_p_conn = UCMConnector(
+            _make_vllm_config(**good_p_kwargs), KVConnectorRole.SCHEDULER
+        )
+        try:
+            _, good_txfer = good_p_conn.request_finished(p_req, [10])
+            d_req_good = SimpleNamespace(
+                request_id="req-good",
+                status=None,
+                all_token_ids=list(range(10, 22)),
+                num_tokens=12,
+                num_prompt_tokens=12,
+                num_computed_tokens=12,
+                kv_transfer_params={
+                    "do_remote_prefill": True,
+                    "remote_engine_id": "p-good-2",
+                    **good_txfer,
+                },
+            )
+            assert d_conn.get_num_new_matched_tokens(d_req_good, 0) == (0, False)
+            assert "p-good-2" in d_conn._verified_pd_peers
+            assert "req-good" in d_conn.connector.requests_meta
+        finally:
+            good_p_conn.shutdown()
     finally:
+        d_conn.shutdown()
         p_conn.shutdown()
 
 
-def test_pd_compat_guard_cleans_stale_dead_member_and_catches_race(tmp_path):
-    compat_dir = tmp_path / ".ucm_pd_compat"
-    compat_dir.mkdir()
-    # Stale expired peer file from a dead/old run MUST NOT block fresh startup.
-    stale_file = compat_dir / "member.remote-host.99999.deadbeef.json"
-    stale_file.write_text(
-        json.dumps(
-            {
-                "version": 1,
-                "kv_role": "kv_producer",
-                "hostname": "remote-host",
-                "pid": 99999,
-                "updated_at": time.time() - 3600,
-                "signature": {"tp_size": 8},
-            }
+def test_multi_connector_txfer_params_merge_patch_for_mooncake_and_ucm():
+    class _FakeBaseMultiConnector:
+        def __init__(self, connectors):
+            self._connectors = connectors
+            self._extra_async_saves = {}
+            self._requests_to_connector = {}
+
+        def request_finished(self, request, blocks):
+            raise AssertionError("original should be replaced")
+
+    class _FakeAscendMultiConnector(_FakeBaseMultiConnector):
+        def __init__(self, connectors, all_support_hma=True):
+            super().__init__(connectors)
+            self._all_support_hma = all_support_hma
+
+        def request_finished_all_groups(self, request, block_ids):
+            raise RuntimeError("Only one connector can produce KV transfer params")
+
+    patch_multi_connector_merge_txfer_params(_FakeBaseMultiConnector)
+    patch_ascend_multi_connector_merge_txfer_params(_FakeAscendMultiConnector)
+
+    mooncake = SimpleNamespace(
+        request_finished=lambda req, blks: (
+            True,
+            {"remote_engine_id": "p1", "remote_host": "10.0.0.1"},
         ),
-        encoding="utf-8",
+        request_finished_all_groups=lambda req, blks: (
+            True,
+            {"remote_engine_id": "p1", "remote_host": "10.0.0.1"},
+        ),
+    )
+    ucm = SimpleNamespace(
+        request_finished=lambda req, blks: (
+            False,
+            {UCM_PD_SIGNATURE_PARAM: {"model_name": "DeepSeek-V4.1"}},
+        ),
+        request_finished_all_groups=lambda req, blks: (
+            True,
+            {UCM_PD_SIGNATURE_PARAM: {"model_name": "DeepSeek-V4.1"}},
+        ),
     )
 
-    guard_p = PDCompatGuard(
-        [str(tmp_path)],
-        "kv_producer",
-        {"tp_size": 2, "block_size": 128},
-        heartbeat_interval_sec=0,
-        recheck_interval_sec=0,
-    )
-    guard_p.start()
-    try:
-        assert not stale_file.exists()
+    mc = _FakeAscendMultiConnector([mooncake, ucm], all_support_hma=True)
+    req = SimpleNamespace(request_id="req-merge")
+    delay_free, merged = mc.request_finished_all_groups(req, ([1, 2], [3, 4]))
+    assert delay_free is True
+    assert mc._extra_async_saves["req-merge"] == 1
+    assert merged == {
+        "remote_engine_id": "p1",
+        "remote_host": "10.0.0.1",
+        UCM_PD_SIGNATURE_PARAM: {"model_name": "DeepSeek-V4.1"},
+    }
 
-        # Simulate a simultaneous-start mismatched peer appearing after P started.
-        race_peer = compat_dir / "member.remote-host.12345.cafebabe.json"
-        race_peer.write_text(
-            json.dumps(
-                {
-                    "version": 1,
-                    "kv_role": "kv_consumer",
-                    "hostname": "remote-host",
-                    "pid": 12345,
-                    "updated_at": time.time(),
-                    "signature": {"tp_size": 4, "block_size": 128},
-                }
-            ),
-            encoding="utf-8",
-        )
-        with pytest.raises(ValueError, match="tp_size"):
-            guard_p.maybe_verify_peers()
-    finally:
-        guard_p.stop()
+    # Key clashes across sibling connectors must still raise RuntimeError.
+    clashing = SimpleNamespace(
+        request_finished_all_groups=lambda req, blks: (False, {"remote_host": "x"})
+    )
+    mc_clash = _FakeAscendMultiConnector([mooncake, clashing], all_support_hma=True)
+    with pytest.raises(RuntimeError, match="Key clash"):
+        mc_clash.request_finished_all_groups(req, ([1],))
 
 
 def test_decode_consumer_noop_when_decode_offload_disabled_and_skips_prefix_metrics(
@@ -1162,7 +1249,7 @@ def test_worker_role_validates_peer_topology_without_starting_compat_guard(
     )
     worker_conn = UCMConnector(ok_cfg, KVConnectorRole.WORKER)
     try:
-        assert worker_conn._pd_compat_guard is None
+        assert worker_conn._pd_signature is None
     finally:
         worker_conn.shutdown()
 
@@ -1178,40 +1265,6 @@ def test_worker_role_validates_peer_topology_without_starting_compat_guard(
     )
     with pytest.raises(ValueError, match="tp_size"):
         UCMConnector(bad_cfg, KVConnectorRole.WORKER)
-
-
-def test_pd_compat_guard_ignores_standalone_kv_both_pairs_but_checks_mixed_pd(
-    tmp_path,
-):
-    guard_a = PDCompatGuard(
-        [str(tmp_path)],
-        "kv_both",
-        {"tp_size": 2, "block_size": 128},
-        heartbeat_interval_sec=0,
-    )
-    guard_b = PDCompatGuard(
-        [str(tmp_path)],
-        "kv_both",
-        {"tp_size": 4, "block_size": 128},
-        heartbeat_interval_sec=0,
-    )
-    guard_d = PDCompatGuard(
-        [str(tmp_path)],
-        "kv_consumer",
-        {"tp_size": 4, "block_size": 128},
-        heartbeat_interval_sec=0,
-    )
-    guard_a.start()
-    try:
-        # Two standalone kv_both instances are not a P/D pair.
-        guard_b.start()
-        guard_b.stop()
-
-        # A kv_consumer sharing a backend with a mismatched kv_both peer MUST fail.
-        with pytest.raises(ValueError, match="tp_size"):
-            guard_d.start()
-    finally:
-        guard_a.stop()
 
 
 @pytest.mark.parametrize(
@@ -1736,11 +1789,33 @@ def test_fawa_v41_pd_disaggregation_hits_across_heterogeneous_tp_pcp_disables_d_
         assert matched_tokens == 48
         assert load_async is True
 
-        # Incompatible V4.1 replay/block_size on D MUST be rejected by PDCompatGuard.
+        # Verify P -> D kv_transfer_params handshake on V4.1: compatible P is
+        # cached, while incompatible V4.1 P (block_size=32) logs ERROR and skips
+        # decode offload without crashing D.
+        p_req.kv_transfer_params = {"do_remote_decode": True}
+        _, p_txfer = p_conn.request_finished_all_groups(p_req, ([10, 11], [20, 21]))
+        assert p_txfer is not None and UCM_PD_SIGNATURE_PARAM in p_txfer
+        d_req_ok = SimpleNamespace(
+            request_id="v41-ok",
+            status=None,
+            all_token_ids=list(prompt_tokens),
+            num_tokens=24,
+            num_prompt_tokens=24,
+            num_computed_tokens=24,
+            kv_transfer_params={
+                "do_remote_prefill": True,
+                "remote_engine_id": "v41-p-ok",
+                **p_txfer,
+            },
+        )
+        assert d_conn.get_num_new_matched_tokens(d_req_ok, 0) == (0, False)
+        assert "v41-p-ok" in d_conn._verified_pd_peers
+        assert "v41-ok" in d_conn.connector.requests_meta
+
         bad_kv_cfg = _make_v41_ascend_kv_cache_config(
             fa_block_size=32, swa_block_size=16, prefix_replay_tokens=16
         )
-        bad_d_cfg = _make_vllm_config(
+        bad_p_cfg = _make_vllm_config(
             model="/mnt/model/DeepSeek-V4.1-Flash",
             is_mla=True,
             tp_size=2,
@@ -1748,14 +1823,42 @@ def test_fawa_v41_pd_disaggregation_hits_across_heterogeneous_tp_pcp_disables_d_
             pcp_size=1,
             dcp_size=1,
             block_size=32,
-            kv_role="kv_consumer",
+            kv_role="kv_producer",
             use_layerwise=False,
-            use_decode_offload=True,
+            use_decode_offload=False,
             storage_backend=[str(tmp_path)],
         )
-        bad_d_cfg.model_config.hf_config = SimpleNamespace(compress_ratios=[1, 0])
-        with pytest.raises(ValueError, match="block_size"):
-            UCMConnector(bad_d_cfg, KVConnectorRole.SCHEDULER, bad_kv_cfg)
+        bad_p_cfg.model_config.hf_config = SimpleNamespace(compress_ratios=[1, 0])
+        current_role["value"] = "kv_producer"
+        bad_p_conn = UCMConnector(bad_p_cfg, KVConnectorRole.SCHEDULER, bad_kv_cfg)
+        err_logger = MagicMock()
+        monkeypatch.setattr("ucm.integration.vllm.ucm_connector.logger", err_logger)
+        try:
+            _, bad_txfer = bad_p_conn.request_finished_all_groups(
+                p_req, ([10, 11], [20, 21])
+            )
+            d_req_bad = SimpleNamespace(
+                request_id="v41-bad",
+                status=None,
+                all_token_ids=list(prompt_tokens),
+                num_tokens=24,
+                num_prompt_tokens=24,
+                num_computed_tokens=24,
+                kv_transfer_params={
+                    "do_remote_prefill": True,
+                    "remote_engine_id": "v41-p-bad",
+                    **bad_txfer,
+                },
+            )
+            assert d_conn.get_num_new_matched_tokens(d_req_bad, 0) == (0, False)
+            assert "v41-bad" not in d_conn.connector.requests_meta
+            assert "v41-p-bad" not in d_conn._verified_pd_peers
+            assert err_logger.error.call_count == 1
+            assert "block_size" in " ".join(
+                str(a) for a in err_logger.error.call_args.args
+            )
+        finally:
+            bad_p_conn.shutdown()
     finally:
         d_conn.shutdown()
         p_conn.shutdown()
