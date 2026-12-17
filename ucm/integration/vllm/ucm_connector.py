@@ -3691,19 +3691,6 @@ class UCMDirectConnector(KVConnectorBase_V1):
             self._lookup_pool = None
 
 
-def _full_graph_without_layer_hooks(forward_context, load_kwargs) -> bool:
-    # MRV1 supplies the runtime mode. MRV2 runs FULL replay outside the
-    # forward context and passes attention metadata as a load keyword.
-    return (
-        getattr(getattr(forward_context, "cudagraph_runtime_mode", None), "name", None)
-        == "FULL"
-        or (
-            load_kwargs.get("attn_metadata") is not None
-            and getattr(forward_context, "attn_metadata", None) is None
-        )
-    )
-
-
 class UCMLayerWiseConnector(UCMDirectConnector):
     """
     This Connector means overlap:
@@ -3861,7 +3848,6 @@ class UCMLayerWiseConnector(UCMDirectConnector):
         self.request_data.clear()
         self._failure_req_ids.clear()
         self.need_load = False
-        self._staged_full_graph = False
         self._layerwise_load_start_by_layer.clear()
         self._layerwise_layer_load_duration_sum_ms = 0.0
         self._layerwise_layer_load_wait_duration_sum_ms = 0.0
@@ -3872,9 +3858,6 @@ class UCMLayerWiseConnector(UCMDirectConnector):
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
         first_layer_load_start = time.perf_counter()
         metadata = self._get_connector_metadata()
-        self._staged_full_graph = getattr(
-            self, "_use_staged_dump", False
-        ) and _full_graph_without_layer_hooks(forward_context, kwargs)
         for request_id, request in metadata.request_meta.items():
             if len(request.load_block_ids[0]) == 0:
                 continue
@@ -3901,16 +3884,6 @@ class UCMLayerWiseConnector(UCMDirectConnector):
                 metadata,
                 first_layer_load_start,
             )
-            if self._staged_full_graph:
-                # Without layer hooks, every dependency must be ready before
-                # replay. Reuse the normal waits to count only actual success.
-                names = {idx: name for name, idx in self.layer_name_to_id.items()}
-                for layer_id in self.layer_ids:
-                    if layer_id not in self.load_tasks:
-                        self._submit_request_load_tasks_for_layer(
-                            layer_id, layer_id - self.first_layer_id, metadata
-                        )
-                    self.wait_for_layer_load(names[layer_id])
 
     def wait_for_layer_load(self, layer_name: str) -> None:
         if not self._connector_metadata:
@@ -4039,9 +4012,6 @@ class UCMLayerWiseConnector(UCMDirectConnector):
         self._poll_pending_dump_tasks()
         if getattr(self, "_use_staged_dump", False) and self._connector_metadata:
             metadata = self._get_connector_metadata()
-            if self._staged_full_graph:
-                for layer_id in self.layer_ids:
-                    self._submit_staged_dumps(metadata, layer_id)
             # A post-forward drain only releases handles. It cannot certify
             # that the forward saw valid KV, so do not count these as ready.
             for layer_tasks in self.load_tasks.values():

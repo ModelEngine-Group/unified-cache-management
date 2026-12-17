@@ -44,7 +44,6 @@ from ucm.integration.vllm.ucm_connector import (
     UCMDirectConnector,
     UCMLiteConnector,
     UCMWorkerMetadata,
-    _full_graph_without_layer_hooks,
     _get_store_gc_block_size,
     _get_store_io_sizes,
     _record_counter,
@@ -4934,13 +4933,6 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
         # layer two positions ahead.
         self._submit_layer_load(0)
         self._submit_layer_load(1)
-        if getattr(self, "_use_staged_dump", False) and _full_graph_without_layer_hooks(
-            forward_context, kwargs
-        ):
-            # The FULL graph has no Python hooks. Drive the same pair waits
-            # (including PLE unpack) before replay consumes the buffers.
-            for layer_name in self.layer_order:
-                self.wait_for_layer_load(layer_name)
 
     def _wait_ple_on_same_layer(self, layer_name: str) -> None:
         """Wait PLE when this model layer's hook fired but PLE's did not.

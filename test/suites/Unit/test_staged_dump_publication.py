@@ -29,10 +29,6 @@ def connector_methods(filename, class_name, methods, **symbols):
     tree = ast.parse(source.read_text(encoding="utf-8"))
     cls = next(node for node in tree.body if getattr(node, "name", "") == class_name)
     module = ast.parse("from __future__ import annotations")
-    module.body.extend(
-        node for node in tree.body
-        if getattr(node, "name", "") == "_full_graph_without_layer_hooks"
-    )
     module.body.extend(node for node in cls.body if getattr(node, "name", "") in methods)
     namespace = {"time": _MODULE.time, "logger": Mock(), "ucmmetrics": Mock(), **symbols}
     exec(compile(module, str(source), "exec"), namespace)
@@ -349,69 +345,49 @@ class StagedDumpPublicationTest(unittest.TestCase):
         self.assertFalse(decisions[old])
         self.assertEqual(scheduler.prefix([b"C"]), [])
 
-    def test_layerwise_full_graph_loads_before_replay_and_backfills_saves(self):
+    def test_layerwise_hook_wait_counts_and_save_drain_does_not(self):
         names = {"start_load_kv", "wait_for_layer_load", "wait_for_save"}
         methods = connector_methods("ucm_connector.py", "UCMLayerWiseConnector", names)
         request = SimpleNamespace(load_block_ids=([b"A", b"B"], [11, 12]),
                                   dump_block_ids=([b"C", b"D"], [13, 14]))
         meta = SimpleNamespace(request_meta={"r": request}, staged_dumps={"r": 7})
-        for mode in ("mrv1_full", "mrv2_full", "piecewise"):
-            with self.subTest(mode=mode):
-                dump = WorkerDump(7, [b"C", b"D"], 3, _MODULE.time.monotonic() + 10)
-                connector = SimpleNamespace(
-                    need_load=False, request_data=[], is_mla=True, tp_rank=0, tp_size=1,
-                    first_layer_id=4, layer_ids=[4, 5, 6],
-                    layer_name_to_id={"first": 4, "second": 5, "third": 6},
-                    load_tasks=defaultdict(dict), _failure_req_ids=set(),
-                    _get_connector_metadata=lambda: meta, _connector_metadata=meta,
-                    kv_cache_layout=SimpleNamespace(
-                        extract_block_addrs=Mock(), shard_size=16
-                    ),
-                    _rank_consistency=SimpleNamespace(wait_load=Mock()),
-                    _connector_worker_meta=SimpleNamespace(mark_failed=Mock()),
-                    _use_staged_dump=True, _staged_worker_dumps={7: dump},
-                    _layerwise_load_bytes=0, _layerwise_layer_load_wait_duration_sum_ms=0,
-                    _non_negative_ms=lambda duration: duration,
-                    _record_layerwise_load_duration=lambda *args: False,
-                    _layerwise_save_bytes=0, _pending_dump_tasks=[],
-                    _poll_pending_dump_tasks=Mock(), _submit_staged_dumps=Mock(),
-                    _seal_staged_dumps=Mock(), _async_dump_req_ids=set(),
-                )
-                for name in names:
-                    setattr(connector, name, methods[name].__get__(connector))
+        dump = WorkerDump(7, [b"C", b"D"], 3, _MODULE.time.monotonic() + 10)
+        connector = SimpleNamespace(
+            need_load=False, request_data=[], is_mla=True, tp_rank=0, tp_size=1,
+            first_layer_id=4, layer_ids=[4, 5, 6],
+            layer_name_to_id={"first": 4, "second": 5, "third": 6},
+            load_tasks=defaultdict(dict), _failure_req_ids=set(),
+            _get_connector_metadata=lambda: meta, _connector_metadata=meta,
+            kv_cache_layout=SimpleNamespace(
+                extract_block_addrs=Mock(), shard_size=16
+            ),
+            _rank_consistency=SimpleNamespace(wait_load=Mock()),
+            _connector_worker_meta=SimpleNamespace(mark_failed=Mock()),
+            _use_staged_dump=True, _staged_worker_dumps={7: dump},
+            _layerwise_load_bytes=0, _layerwise_layer_load_wait_duration_sum_ms=0,
+            _non_negative_ms=lambda duration: duration,
+            _record_layerwise_load_duration=lambda *args: False,
+            _layerwise_save_bytes=0, _pending_dump_tasks=[],
+            _poll_pending_dump_tasks=Mock(), _submit_staged_dumps=Mock(),
+            _seal_staged_dumps=Mock(), _async_dump_req_ids=set(),
+        )
+        for name in names:
+            setattr(connector, name, methods[name].__get__(connector))
 
-                def submit(layer_id, *_):
-                    connector.load_tasks[layer_id]["r"] = layer_id
+        def submit(layer_id, *_):
+            connector.load_tasks[layer_id]["r"] = layer_id
 
-                connector._submit_request_load_tasks_for_layer = submit
-                context = SimpleNamespace(
-                    cudagraph_runtime_mode=SimpleNamespace(
-                        name="FULL" if mode == "mrv1_full" else "PIECEWISE"
-                    ),
-                    attn_metadata=None if mode == "mrv2_full" else {},
-                )
-                kwargs = {"attn_metadata": {}} if mode == "mrv2_full" else {}
-                connector.start_load_kv(context, **kwargs)
-                if mode == "piecewise":
-                    self.assertEqual(dump.loaded_shards, set())
-                    connector.wait_for_layer_load("first")
-                    self.assertEqual(dump.loaded_shards, {4})
-                else:
-                    self.assertEqual(dump.loaded_shards, {4, 5, 6})
-                connector.wait_for_save()
-                if mode == "piecewise":
-                    # The second task completed in the drain, after forward.
-                    self.assertEqual(dump.loaded_shards, {4})
-                    connector._submit_staged_dumps.assert_not_called()
-                else:
-                    self.assertEqual(
-                        [call.args[1] for call in connector._submit_staged_dumps.call_args_list],
-                        [4, 5, 6],
-                    )
-                connector._seal_staged_dumps.assert_called_once_with(meta)
+        connector._submit_request_load_tasks_for_layer = submit
+        connector.start_load_kv(SimpleNamespace())
+        self.assertEqual(dump.loaded_shards, set())
+        connector.wait_for_layer_load("first")
+        self.assertEqual(dump.loaded_shards, {4})
+        connector.wait_for_save()
+        self.assertEqual(dump.loaded_shards, {4})
+        connector._submit_staged_dumps.assert_not_called()
+        connector._seal_staged_dumps.assert_called_once_with(meta)
 
-    def test_hla_full_graph_waits_each_pair_once_and_late_drain_cannot_vote_ready(self):
-        graph = connector_methods("ucm_connector.py", "UCMLayerWiseConnector", set())
+    def test_hla_late_drain_does_not_count_as_ready(self):
         names = {
             "start_load_kv", "wait_for_layer_load", "_wait_layer_load_pair",
             "_wait_ple_on_same_layer", "_drain_unwaited_loads",
@@ -419,57 +395,47 @@ class StagedDumpPublicationTest(unittest.TestCase):
         methods = connector_methods(
             "hla_connector.py", "UCMHybridLinearAttentionLayerWiseConnector", names,
             UCMConnectorMetadata=SimpleNamespace, HybridLinearAttentionLayout=SimpleNamespace,
-            _full_graph_without_layer_hooks=graph["_full_graph_without_layer_hooks"],
         )
-        for full in (False, True):
-            with self.subTest(full=full):
-                dump = WorkerDump(7, [], 0, _MODULE.time.monotonic() + 10)
-                meta = SimpleNamespace(staged_dumps={"r": 7})
-                connector = SimpleNamespace(
-                    _get_connector_metadata=lambda: meta, _connector_metadata=meta,
-                    _reset_transfer_state=Mock(), _prepare_load_plan=Mock(), need_load=True,
-                    layer_order=["first", "shared", "ple"],
-                    layer_pos={"first": 0, "shared": 1, "ple": 2},
-                    layer_to_group={"first": 0, "shared": 0, "ple": 1},
-                    layer_to_slot={"first": 0, "shared": 0, "ple": 0},
-                    layer_name_to_id={"first": 4, "shared": 4, "ple": 4},
-                    kv_cache_layout=SimpleNamespace(
-                        ple_layer_name="ple", unpack_ple_blocks=Mock()
-                    ),
-                    device=SimpleNamespace(synchronize=Mock()),
-                    _record_load_bytes=Mock(), _waited_layers=set(),
-                    _waited_group_slots=set(), _use_staged_dump=True,
-                    load_tasks={}, _load_bytes_by_pair={}, _load_bytes_total=0,
-                    _ple_load_ids=defaultdict(dict), _staged_worker_dumps={7: dump},
-                    _rank_consistency=SimpleNamespace(wait_load=Mock()),
-                )
-                for name in names:
-                    setattr(connector, name, methods[name].__get__(connector))
-                submitted = set()
+        dump = WorkerDump(7, [], 0, _MODULE.time.monotonic() + 10)
+        meta = SimpleNamespace(staged_dumps={"r": 7})
+        connector = SimpleNamespace(
+            _get_connector_metadata=lambda: meta, _connector_metadata=meta,
+            _reset_transfer_state=Mock(), _prepare_load_plan=Mock(), need_load=True,
+            layer_order=["first", "shared", "ple"],
+            layer_pos={"first": 0, "shared": 1, "ple": 2},
+            layer_to_group={"first": 0, "shared": 0, "ple": 1},
+            layer_to_slot={"first": 0, "shared": 0, "ple": 0},
+            layer_name_to_id={"first": 4, "shared": 4, "ple": 4},
+            kv_cache_layout=SimpleNamespace(
+                ple_layer_name="ple", unpack_ple_blocks=Mock()
+            ),
+            device=SimpleNamespace(synchronize=Mock()),
+            _record_load_bytes=Mock(), _waited_layers=set(),
+            _waited_group_slots=set(), _use_staged_dump=True,
+            load_tasks={}, _load_bytes_by_pair={}, _load_bytes_total=0,
+            _ple_load_ids=defaultdict(dict), _staged_worker_dumps={7: dump},
+            _rank_consistency=SimpleNamespace(wait_load=Mock()),
+        )
+        for name in names:
+            setattr(connector, name, methods[name].__get__(connector))
+        submitted = set()
 
-                def submit(pos):
-                    if pos >= len(connector.layer_order):
-                        return
-                    pair = (int(pos == 2), 0)
-                    if pair not in submitted:
-                        submitted.add(pair)
-                        connector.load_tasks[pair] = {"r": pair}
-                        if pos == 2:
-                            connector._ple_load_ids[pair]["r"] = [12]
+        def submit(pos):
+            if pos >= len(connector.layer_order):
+                return
+            pair = (int(pos == 2), 0)
+            if pair not in submitted:
+                submitted.add(pair)
+                connector.load_tasks[pair] = {"r": pair}
+                if pos == 2:
+                    connector._ple_load_ids[pair]["r"] = [12]
 
-                connector._submit_layer_load = submit
-                context = SimpleNamespace(cudagraph_runtime_mode=SimpleNamespace(
-                    name="FULL" if full else "PIECEWISE"
-                ))
-                connector.start_load_kv(context)
-                if full:
-                    self.assertEqual(dump.loaded_shards, {(0, 0), (1, 0)})
-                    self.assertEqual(connector._rank_consistency.wait_load.call_count, 2)
-                    connector.kv_cache_layout.unpack_ple_blocks.assert_called_once_with([12])
-                else:
-                    connector._drain_unwaited_loads()
-                    connector._rank_consistency.wait_load.assert_called_once_with((0, 0))
-                    self.assertEqual(dump.loaded_shards, set())
+        connector._submit_layer_load = submit
+        connector.start_load_kv(SimpleNamespace())
+        connector._drain_unwaited_loads()
+        connector._rank_consistency.wait_load.assert_called_once_with((0, 0))
+        self.assertEqual(dump.loaded_shards, set())
+        connector.kv_cache_layout.unpack_ple_blocks.assert_not_called()
 
     def test_shutdown_waits_for_backend_to_release_staging(self):
         waiting = Event()
