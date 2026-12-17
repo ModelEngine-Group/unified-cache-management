@@ -3530,6 +3530,11 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         keeping both sides in the stage's TP0 namespace lets the Scheduler
         filter a missing block reported by any rank of that stage.
 
+        Only the Store keys carry the dcp shard. Rank consistency keeps the
+        pre-shard stage ids: the Scheduler looks up dcp rank 0's keys, so a
+        shard missing on any dcp rank has to mark the logical block, or the
+        next lookup hits it again and reloads the missing shard.
+
         Under pure PCP, dumps (and TP=1 loads, which need the pcp_rank
         KDA namespace) delegate to ``_scope_blocks_pcp``.
         """
@@ -3537,14 +3542,21 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             stage_ids = ucm_ids
         else:
             stage_ids = [self._stage_hasher(block_id) for block_id in ucm_ids]
-        stage_ids = self._scope_blocks_dcp(stage_ids, group_ids)
         if getattr(self, "pcp_world_size", 1) > 1 and (is_dump or self.tp_size == 1):
-            return self._scope_blocks_pcp(
-                stage_ids, vllm_ids, group_ids, full_attn_count, is_dump
-            )
-        return self._scope_blocks_tp(
-            stage_ids, vllm_ids, group_ids, full_attn_count, is_dump
+            scope = self._scope_blocks_pcp
+        else:
+            scope = self._scope_blocks_tp
+        dcp_ids = self._scope_blocks_dcp(stage_ids, group_ids)
+        context_ids, scoped, scoped_vllm, scoped_groups = scope(
+            dcp_ids, vllm_ids, group_ids, full_attn_count, is_dump
         )
+        if dcp_ids is not stage_ids:
+            # The scoping slices both id lists identically, so one more pass
+            # over the pre-shard ids gives the matching context ids.
+            context_ids = scope(
+                stage_ids, vllm_ids, group_ids, full_attn_count, is_dump
+            )[0]
+        return context_ids, scoped, scoped_vllm, scoped_groups
 
     def _scope_blocks_dcp(
         self, stage_ids: list[bytes], group_ids: list[int]

@@ -2599,7 +2599,8 @@ def _dcp_scope_connector(
 
 def test_scope_blocks_dcp_derives_full_attention_keys_per_rank(hla):
     """dcp rank 0 keeps the scheduler's logical keys; every other rank derives
-    its own shard keys, while state entries stay untouched."""
+    its own shard keys, while state entries stay untouched. The ids reported
+    to rank consistency stay logical on every dcp rank."""
     ucm = [b"a", b"b", b"s0", b"s1"]
     vllm = [1, 2, 3, 4]
     groups = [0, 0, 1, 1]
@@ -2609,10 +2610,24 @@ def test_scope_blocks_dcp_derives_full_attention_keys_per_rank(hla):
             ucm, vllm, groups, 0, False
         )
         expected = ucm if dcp_rank == 0 else [b"dcp1:a", b"dcp1:b", b"s0", b"s1"]
-        assert context == expected
+        assert context == ucm
         assert scoped == expected
         assert scoped_vllm == vllm
         assert scoped_groups == groups
+
+
+def test_scope_blocks_dcp_reports_logical_ids_to_rank_consistency(hla):
+    """A shard missing on a non-zero dcp rank must mark the logical block the
+    Scheduler looks up, so the reported ids never carry the dcp shard."""
+    connector = _dcp_scope_connector(hla, 1, 2, 1, 2)
+    context, scoped, scoped_vllm, scoped_groups = connector._scope_blocks(
+        [b"a", b"s0"], [1, 2], [0, 1], 1, False
+    )
+
+    assert context == [b"a", b"s0"]
+    assert scoped == [b"dcp1:a", b"rk:s0"]
+    assert scoped_vllm == [1, 2]
+    assert scoped_groups == [0, 1]
 
 
 def test_scope_blocks_dcp_requires_one_group_id_per_block(hla):
@@ -2654,15 +2669,15 @@ def test_scope_blocks_dcp_mla_dump_spreads_replicas_within_each_shard(hla):
 def test_scope_blocks_dcp_non_mla_keys_stack_on_the_rank_namespace(hla):
     """T=4, D=2 non-MLA: the dcp shard hasher runs first, then the unchanged
     per-TP-rank namespace; rank 0 keeps the scheduler's logical keys. The
-    context ids stay in the dcp namespace."""
+    context ids stay logical for rank consistency."""
     ucm = [b"a", b"s0"]
     vllm, groups = [1, 2], [0, 1]
     expected = {
         # (tp_rank, dcp_rank): (context ids, store keys)
         (0, 0): (ucm, ucm),
-        (1, 1): ([b"dcp1:a", b"s0"], [b"rk:dcp1:a", b"rk:s0"]),
+        (1, 1): (ucm, [b"rk:dcp1:a", b"rk:s0"]),
         (2, 0): (ucm, [b"rk:a", b"rk:s0"]),
-        (3, 1): ([b"dcp1:a", b"s0"], [b"rk:dcp1:a", b"rk:s0"]),
+        (3, 1): (ucm, [b"rk:dcp1:a", b"rk:s0"]),
     }
     for (tp_rank, dcp_rank), (context_ids, keys) in expected.items():
         connector = _dcp_scope_connector(hla, tp_rank, 4, dcp_rank, 2, is_mla=False)
@@ -3141,9 +3156,7 @@ def test_worker_metadata_rebuild_keeps_dcp_world_size(hla):
         ]
         connector._rank_consistency = SimpleNamespace(
             enabled=True,
-            update_worker_meta=lambda meta: meta.dump_succeeded_blocks.update(
-                dumped
-            ),
+            update_worker_meta=lambda meta: meta.dump_succeeded_blocks.update(dumped),
         )
         return connector
 
