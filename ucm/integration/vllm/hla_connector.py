@@ -20,16 +20,13 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 from vllm.distributed.parallel_state import get_pp_group
 from vllm.platforms import current_platform
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
-    KVCacheSpec,
-    MambaSpec,
-    UniformTypeKVCacheSpecs,
-)
+from vllm.v1 import kv_cache_interface
+from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
 from vllm.v1.request import RequestStatus
 
 from ucm.integration.vllm.cache_config import configure_cache_capacity
 from ucm.integration.vllm.device import create_device
+from ucm.integration.vllm.kv_cache_compat import GroupSpec
 from ucm.integration.vllm.kv_cache_metadata import export_kv_cache_metadata
 from ucm.integration.vllm.request_hasher import RequestHasher
 from ucm.integration.vllm.ucm_connector import (
@@ -63,6 +60,12 @@ if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
+
+FullAttentionSpec = getattr(kv_cache_interface, "FullAttentionSpec", ())
+UniformTypeKVCacheSpecs = (
+    GroupSpec,
+    getattr(kv_cache_interface, "UniformTypeKVCacheSpecs", ()),
+)
 
 logger = init_logger(__name__)
 
@@ -170,7 +173,9 @@ def is_mamba_align_kv_cache_spec(spec: KVCacheSpec) -> bool:
     if isinstance(spec, UniformTypeKVCacheSpecs):
         sample = next(iter(spec.kv_cache_specs.values()))
         return is_mamba_align_kv_cache_spec(sample)
-    return isinstance(spec, MambaSpec) and spec.mamba_cache_mode == "align"
+    return getattr(spec, "is_mamba_align", False) or (
+        isinstance(spec, MambaSpec) and spec.mamba_cache_mode == "align"
+    )
 
 
 def participates_in_prefix_caching(spec: KVCacheSpec) -> bool:
@@ -2335,7 +2340,9 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             else:
                 specs = [specs]
             for spec in specs:
-                has_full_attention |= isinstance(spec, FullAttentionSpec)
+                has_full_attention |= isinstance(spec, FullAttentionSpec) or getattr(
+                    spec, "is_full_attention", False
+                )
                 has_mamba_align |= is_mamba_align_kv_cache_spec(spec)
             if has_full_attention and has_mamba_align:
                 return True
@@ -4444,7 +4451,10 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
             name
             for name in self.layer_order
             if any(
-                isinstance(spec, FullAttentionSpec)
+                (
+                    isinstance(spec, FullAttentionSpec)
+                    or getattr(spec, "is_full_attention", False)
+                )
                 and participates_in_prefix_caching(spec)
                 and not is_mamba_align_kv_cache_spec(spec)
                 and (
