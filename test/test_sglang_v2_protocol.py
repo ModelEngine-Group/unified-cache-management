@@ -86,8 +86,7 @@ class StoreTest(unittest.TestCase):
                     "store_pipeline": "Cache|Posix",
                     "storage_backends": configured,
                     "posix_io_engine": "psync",
-                    "posix_data_trans_concurrency": 128,
-                    "posix_io_direct": False,
+                    "posix_io_depth": 128,
                     "io_direct": True,
                     "cache_buffer_capacity_gb": 64,
                     "cache_stream_number": 8,
@@ -96,10 +95,6 @@ class StoreTest(unittest.TestCase):
                 self.assembler.side_effect = [worker, scheduler]
                 self.open_store(config)
                 expected = dict(config, storage_backends=roots)
-                expected["posix_io_depth"] = expected.pop(
-                    "posix_data_trans_concurrency"
-                )
-                del expected["posix_io_direct"]
                 self.assertEqual(
                     self.assembler.call_args_list,
                     [

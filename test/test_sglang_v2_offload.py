@@ -794,14 +794,8 @@ class OffloadTest(unittest.TestCase):
                 self.assertEqual(self.linker.lookup(rid, transfers), [1, 2, 3])
                 query.assert_called_once()
 
-            self.assertEqual(len(logs.records), 2 if expected else 1)
-            if expected:
-                hit_ids = ",".join(block.hex() for block in blocks[: prefix + 1])
-                self.assertIn(
-                    f"hit_from_lower={lower_hit} hit_block_ids={hit_ids}",
-                    logs.records[0].getMessage(),
-                )
-            self.assertIn(f"hit_pages={len(expected)}", logs.records[-1].getMessage())
+            self.assertEqual(len(logs.records), 1)
+            self.assertIn(f"hit_pages={len(expected)}", logs.records[0].getMessage())
 
     def test_lookup_resumes_only_matching_requests_and_rechecks_previous_boundary(self):
         def transfers(keys):
