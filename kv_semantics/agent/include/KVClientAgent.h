@@ -27,6 +27,8 @@ struct KVClientAgentConfig {
     int view_refresh_interval = KV_VIEW_REFRESH_INTERVAL_DEFAULT;
     int view_fetch_timeout = KV_VIEW_FETCH_TIMEOUT_DEFAULT;
     int view_fallback_delay = KV_VIEW_FALLBACK_DELAY_DEFAULT;
+    // Disable to poll DPUs after the initial MON subscription.
+    bool enable_mon_subscription = true;
 };
 
 struct KVClientNodeView {

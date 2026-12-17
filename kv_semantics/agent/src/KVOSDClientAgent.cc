@@ -21,6 +21,7 @@
 #include <thread>
 #include <utility>
 #include <vector>
+#include <boost/asio/steady_timer.hpp>
 #include "KVClientAgentImpl.h"
 #include "common/async/context_pool.h"
 #include "common/ceph_argparse.h"
@@ -31,6 +32,8 @@
 #include "include/ceph_assert.h"
 #include "include/ceph_fs.h"
 #include "include/encoding.h"
+#include "messages/PaxosServiceMessage.h"
+#include "messages/MMonGetOSDMap.h"
 #include "messages/MOSDMap.h"
 #include "mon/MonClient.h"
 #include "msg/Dispatcher.h"
@@ -90,6 +93,7 @@ public:
         if (quiesced) { return -ESHUTDOWN; }
         if (initialized) { return -EALREADY; }
         logger = agent_logger;
+        enable_mon_subscription = config.enable_mon_subscription;
 
         CephInitParameters params(CEPH_ENTITY_TYPE_CLIENT);
         if (!params.name.from_str(config.client_name)) { return -EINVAL; }
@@ -110,12 +114,14 @@ public:
         if (r < 0) { return r; }
         messenger.reset(Messenger::create_client_messenger(context.get(), "kv-client-agent"));
         if (!messenger) { return -ENOMEM; }
+        messenger->set_socket_priority(SOCKET_PRIORITY_MIN_DELAY);
         monc->set_messenger(messenger.get());
         messenger->set_auth_client(monc.get());
         messenger->add_dispatcher_tail(this);
         messenger->start();
         messenger_started = true;
-        monc->set_want_keys(CEPH_ENTITY_TYPE_MON | CEPH_ENTITY_TYPE_OSD);
+        monc->set_want_keys(CEPH_ENTITY_TYPE_MON |
+                            (enable_mon_subscription ? 0 : CEPH_ENTITY_TYPE_OSD));
         r = monc->init();
         if (r < 0) { return r; }
         monc_started = true;
@@ -124,9 +130,11 @@ public:
         if (r < 0) { return r; }
         // 等待 OSD rotating key 就绪, 否则首次连接 OSD Agent 时
         // CephX 认证会因缺少 rotating key 被拒绝, 导致连接 reset.
-        r = monc->wait_auth_rotating(
-            context->_conf.get_val<std::chrono::seconds>("client_mount_timeout").count());
-        if (r < 0) { return r; }
+        if (!enable_mon_subscription) {
+            r = monc->wait_auth_rotating(
+                context->_conf.get_val<std::chrono::seconds>("client_mount_timeout").count());
+            if (r < 0) { return r; }
+        }
 
         // 保存配置参数供 view refresher 使用
         view_refresh_interval_cfg = std::chrono::seconds(config.view_refresh_interval > 0
@@ -149,6 +157,13 @@ public:
         std::lock_guard guard(lock);
         if (!initialized) { return -ENOTCONN; }
         if (started) { return -EALREADY; }
+        if (enable_mon_subscription) {
+            periodic_timer.emplace(pool->get_io_context());
+            start_mon_subscription_locked();
+            schedule_periodic_tasks_locked();
+            started = true;
+            return 0;
+        }
         // ① 一次性订阅 OSDMap (MON 推送首次 OSDMap 后不再持续推送)
         monc->sub_want("osdmap", 0, CEPH_SUBSCRIBE_ONETIME);
         monc->renew_subs();
@@ -295,6 +310,13 @@ public:
 
     int start_view_refresh() override
     {
+        if (enable_mon_subscription) {
+            std::lock_guard guard(lock);
+            if (quiesced || !started) { return -ENOTCONN; }
+            if (mon_subscribed) { return -EALREADY; }
+            start_mon_subscription_locked();
+            return 0;
+        }
         // start() 中已自动启动, 此方法供独立调用场景使用
         if (view_refresher && view_refresher->running.load()) { return -EALREADY; }
         // 正常流程中 start() 已调用 start_view_refresher, 此处不应再调
@@ -303,6 +325,15 @@ public:
 
     int stop_view_refresh() override
     {
+        if (enable_mon_subscription) {
+            std::lock_guard guard(lock);
+            if (mon_subscribed) {
+                mon_subscribed = false;
+                ++mon_sub_id;
+                monc->sub_unwant("osdmap");
+            }
+            return 0;
+        }
         stop_view_refresher();
         return 0;
     }
@@ -311,10 +342,11 @@ public:
     void shutdown() override
     {
         // Stop producers before closing the connections they use.
-        stop_view_refresher();
+        stop_view_refresh();
         {
             std::lock_guard guard(lock);
             quiesced = true;
+            periodic_timer.reset();
         }
         if (monc_started) {
             monc->shutdown();
@@ -432,6 +464,61 @@ private:
         return osds;
     }
 
+    void start_mon_subscription_locked()
+    {
+        mon_subscribed = true;
+        const auto local = osdmap.get_epoch();
+        monc->sub_want("osdmap", local ? local + 1 : 0, 0);
+        monc->renew_subs();
+        check_osdmap_version_locked();  // Recover immediately if the first push is lost.
+    }
+
+    void schedule_periodic_tasks_locked()
+    {
+        periodic_timer->expires_after(view_refresh_interval_cfg);
+        periodic_timer->async_wait([this](const boost::system::error_code& ec) {
+            if (ec == boost::asio::error::operation_aborted) { return; }
+            std::lock_guard guard(lock);
+            if (quiesced) { return; }
+            if (ec) {
+                AGENT_LOG(logger, LogLevel::WARNING, "Periodic timer failed: " + ec.message());
+            } else if (mon_subscribed) {
+                check_osdmap_version_locked();
+            }
+            schedule_periodic_tasks_locked();
+        });
+    }
+
+    void check_osdmap_version_locked()
+    {
+        monc->get_version("osdmap", [this, sub_id = mon_sub_id](boost::system::error_code ec,
+                                                                version_t newest, version_t oldest) {
+            std::lock_guard guard(lock);
+            if (sub_id != mon_sub_id) { return; }
+            if (ec) {
+                AGENT_LOG(logger, LogLevel::WARNING,
+                          "Failed to query MON OSDMap version: " + ec.message());
+                return;
+            }
+            // A MON push may have advanced the local epoch since the query was sent.
+            const auto local = osdmap.get_epoch();
+            const bool full = local == 0 || local + 1 < oldest;
+            AGENT_LOG(logger, LogLevel::INFO,
+                      "MON OSDMap check: local=" + std::to_string(local) +
+                          " oldest=" + std::to_string(oldest) + " newest=" + std::to_string(newest) +
+                          " action=" + (newest <= local ? "none" : full ? "full" : "incremental"));
+            if (newest <= local) { return; }
+
+            auto request = ceph::make_message<MMonGetOSDMap>();
+            if (full) {
+                request->request_full(newest, newest);
+            } else {
+                request->request_inc(local + 1, newest);
+            }
+            monc->send_mon_message(std::move(request));
+        });
+    }
+
     // --- Connection failure notification ---
 
     // 连接被 reset/refused 时清除 pending fetch 并唤醒 refresher,
@@ -461,8 +548,14 @@ private:
     {
         std::lock_guard guard(lock);
         if (quiesced) { return 0; }
+        if (enable_mon_subscription &&
+            (!mon_subscribed || !osdmap_message->get_source().is_mon())) {
+            return 0;
+        }
 
-        for (epoch_t epoch = osdmap.get_epoch() + 1; epoch <= osdmap_message->get_last(); ++epoch) {
+        const auto local = osdmap.get_epoch();
+        const auto first = std::max(local + 1, osdmap_message->get_first());
+        for (epoch_t epoch = first; epoch <= osdmap_message->get_last(); ++epoch) {
             auto full = osdmap_message->maps.find(epoch);
             if (full != osdmap_message->maps.end()) {
                 osdmap.decode(full->second);
@@ -476,6 +569,9 @@ private:
             }
         }
 
+        if (mon_subscribed && osdmap.get_epoch() > local) {
+            monc->sub_got("osdmap", osdmap.get_epoch());
+        }
         AGENT_LOG(logger, LogLevel::INFO,
                   "applied OSD map epoch " + std::to_string(osdmap.get_epoch()) + " up " +
                       std::to_string(osdmap.get_num_up_osds()) + "/" +
@@ -901,6 +997,10 @@ private:
     bool quiesced = false;
 
     // 视图刷新
+    bool enable_mon_subscription = true;
+    bool mon_subscribed = false;
+    uint64_t mon_sub_id = 0;
+    std::optional<boost::asio::steady_timer> periodic_timer;
     std::unique_ptr<ViewRefresherState> view_refresher;
     std::chrono::seconds view_refresh_interval_cfg{KV_VIEW_REFRESH_INTERVAL_DEFAULT};
     std::chrono::seconds view_fetch_timeout_cfg{KV_VIEW_FETCH_TIMEOUT_DEFAULT};

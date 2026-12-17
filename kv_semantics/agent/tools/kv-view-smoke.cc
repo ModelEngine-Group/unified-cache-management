@@ -64,6 +64,14 @@ bool parse_options(int argc, char** argv, Options& opts)
             opts.config.client_key = value;
         } else if (key == "--ns") {
             opts.ns = value;
+        } else if (key == "--enable-mon-subscription") {
+            if (value == "1" || value == "true") {
+                opts.config.enable_mon_subscription = true;
+            } else if (value == "0" || value == "false") {
+                opts.config.enable_mon_subscription = false;
+            } else {
+                return false;
+            }
         } else if (key == "--log-dir") {
             opts.log_dir = argv[i];
         } else {
@@ -151,6 +159,7 @@ int main(int argc, char** argv)
         std::cerr << "Usage: kv-view-smoke --mon-host <hosts> --client-name <name> "
                      "--client-key <key> --ns <name> [--runtime <seconds; 0=continuous>] "
                      "[--print-interval-ms <positive milliseconds; default 250>] "
+                     "[--enable-mon-subscription <1|0|true|false; default 1>] "
                      "[--view-refresh-interval <seconds>] [--view-fetch-timeout <seconds>] "
                      "[--view-fallback-delay <seconds>] [--log-dir <directory>]\n";
         return EXIT_FAILURE;
@@ -164,16 +173,19 @@ int main(int argc, char** argv)
     } else {
         std::cout << opts.runtime << 's';
     }
-    std::cout << " refresh="
-              << (config.view_refresh_interval ? config.view_refresh_interval
-                                               : KV_VIEW_REFRESH_INTERVAL_DEFAULT)
-              << "s fetch_timeout="
-              << (config.view_fetch_timeout ? config.view_fetch_timeout
-                                            : KV_VIEW_FETCH_TIMEOUT_DEFAULT)
-              << "s fallback="
-              << (config.view_fallback_delay ? config.view_fallback_delay
-                                             : KV_VIEW_FALLBACK_DELAY_DEFAULT)
-              << "s print_interval=" << opts.print_interval_ms << "ms" << std::endl;
+    const auto interval = config.view_refresh_interval ? config.view_refresh_interval
+                                                       : KV_VIEW_REFRESH_INTERVAL_DEFAULT;
+    if (config.enable_mon_subscription) {
+        std::cout << " mode=mon_subscription version_check_interval=" << interval << 's';
+    } else {
+        std::cout << " mode=dpu_polling poll_interval=" << interval << "s fetch_timeout="
+                  << (config.view_fetch_timeout ? config.view_fetch_timeout
+                                                : KV_VIEW_FETCH_TIMEOUT_DEFAULT)
+                  << "s fallback_delay="
+                  << (config.view_fallback_delay ? config.view_fallback_delay
+                                                 : KV_VIEW_FALLBACK_DELAY_DEFAULT) << 's';
+    }
+    std::cout << " print_interval=" << opts.print_interval_ms << "ms" << std::endl;
 
     agent::KVClientAgent client;
     if (const int rc = client.init(config, opts.log_dir); rc != 0) {
@@ -187,12 +199,16 @@ int main(int argc, char** argv)
     std::cout << "[agent] started; observing initial OSDMap and background refresh" << std::endl;
 
     using namespace std::chrono;
-    const auto deadline = steady_clock::now() + seconds(opts.runtime);
+    const auto started = steady_clock::now();
+    const auto deadline = started + seconds(opts.runtime);
+    auto last_change = started;
     const std::string ns(opts.ns);
     uint64_t last_epoch = 0;
     uint64_t epoch_advances = 0;
     View previous;
     while (!stop_requested) {
+        const auto now = steady_clock::now();
+        const auto elapsed_ms = duration_cast<milliseconds>(now - started).count();
         const auto epoch = client.get_epoch();
         if (epoch != 0) {
             View view;
@@ -203,10 +219,16 @@ int main(int argc, char** argv)
             // Skip samples that straddle a refresh of the Agent's cached map.
             if (client.get_epoch() == epoch && (epoch != last_epoch || view != previous)) {
                 if (last_epoch == 0) {
-                    std::cout << "[ready] initial OSDMap received epoch=" << epoch << '\n';
+                    std::cout << "[ready] initial OSDMap received epoch=" << epoch
+                              << " elapsed_ms=" << elapsed_ms << '\n';
                 } else if (epoch > last_epoch) {
                     ++epoch_advances;
+                    std::cout << "[advance] elapsed_ms=" << elapsed_ms << " from=" << last_epoch
+                              << " to=" << epoch << " delta=" << epoch - last_epoch
+                              << " interval_ms=" << duration_cast<milliseconds>(now - last_change).count()
+                              << '\n';
                 }
+                last_change = now;
                 print_view(ns, epoch, view, previous, last_epoch == 0);
                 std::cout << std::flush;
                 previous = std::move(view);
