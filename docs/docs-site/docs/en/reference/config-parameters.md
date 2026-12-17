@@ -43,6 +43,26 @@ Select `ucm_connector_name` in `ucm_connectors[]`; the following fields belong i
 | `store_pipeline` | **Required for Pipeline Store** | string | See valid values below | Registered pipeline name; set it explicitly in vLLM YAML. SGLang selects `Posix` in its adapter. |
 | `timeout_ms` | Optional | int | Default: `30000` | Cache transfer and Posix I/O task timeout in milliseconds. Place it inside `ucm_connector_config`, not at YAML root. |
 
+## ASU client and namespaces
+
+Use one Connector and one client configuration per process. All live ASU Stores across threads share the first successfully initialized `KvClient`. Each Store registers its own buffers and selects its namespace independently. The client shuts down when the last reference is released.
+
+Set `kv_ns_ids` under `ucm_connector_config` for `store_pipeline: ASU`.
+
+- Omit it to use `kv_ns_id` from the transport configuration file, or `0` if unset.
+- A nonempty string such as `"100"` selects one namespace for all Stores.
+- For FAWA, use a dictionary of strings with distinct namespace names. A single name or repeated names leave FA and WA in the same namespace.
+
+```yaml
+kv_ns_ids:
+  fa: "100"
+  wa: "101"
+```
+
+Full Attention uses the suffix `fa`, and Sliding Window Attention (SWA) uses the suffix `wa`.
+
+Integer lists are no longer accepted. Quote numeric names in YAML. ASU hashes each name to a physical ID, so migrating from `[100]` to `"100"` changes the ID from `100` to `3487791290`. Expect a cold cache and check for hash collisions before deployment.
+
 ## Posix filesystem stage
 
 These options configure Posix in a Pipeline. Provide `storage_backends` when Posix is used.

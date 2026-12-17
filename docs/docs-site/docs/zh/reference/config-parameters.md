@@ -43,6 +43,26 @@ UCM、HLA 和 HMA 的整存整取模式使用请求级异步加载外部 KV。Wo
 | `store_pipeline` | **Pipeline Store 必填** | string | 见下方可选值 | 已注册的管线名称；在 vLLM YAML 中显式设置。SGLang 适配器会选择 `Posix`。 |
 | `timeout_ms` | 选填 | int | 默认 `30000` | 缓存传输与 Posix I/O 任务的超时时间（毫秒）。配置在 `ucm_connector_config` 内，不能放在 YAML 根节点。 |
 
+## ASU 客户端与命名空间
+
+每个进程使用一个 Connector 和一套客户端配置。所有存活的 ASU Store 跨线程共享首次初始化成功的 `KvClient`。每个 Store 独立注册缓冲区并选择命名空间。最后一个引用释放时，客户端关闭。
+
+使用 `store_pipeline: ASU` 时，在 `ucm_connector_config` 下配置 `kv_ns_ids`。
+
+- 省略该字段时，使用 transport 配置文件中的 `kv_ns_id`，未设置时使用 `0`。
+- 非空字符串（如 `"100"`）让所有 Store 使用同一个命名空间。
+- FAWA 应使用键和值均为字符串的字典，为 FA 和 WA 指定不同的名称。使用单值或重复名称会使两者共用同一个命名空间，无法隔离数据。
+
+```yaml
+kv_ns_ids:
+  fa: "100"
+  wa: "101"
+```
+
+Full Attention 对应后缀 `fa`，Sliding Window Attention（SWA）对应后缀 `wa`。
+
+不再接受整数列表。数字名称在 YAML 中要加引号。ASU 对名称进行哈希得到物理 ID，因此从 `[100]` 迁移到 `"100"` 后，物理 ID 从 `100` 变为 `3487791290`。请预留冷缓存预热时间，并在部署前检查哈希冲突。
+
 ## Posix 文件系统阶段
 
 以下为 Pipeline 中 Posix 阶段的参数；包含 Posix 时需提供 `storage_backends`。

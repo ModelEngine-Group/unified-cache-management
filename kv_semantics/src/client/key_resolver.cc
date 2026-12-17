@@ -153,7 +153,7 @@ Status KeyResolver::Resolve(const CacheKey& input, std::string_view baseKvns,
     ResolvedCacheKey resolvedKey;
     if (const auto* bytes = input.TryGetBinaryKey()) {
         resolvedKey.keyBytes = *bytes;
-        resolvedKey.gnsid = configuredNamespaceId_;
+        resolvedKey.gnsid = baseKvns.empty() ? configuredNamespaceId_ : HashNamespace(baseKvns);
     } else {
         ParsedKey parsed;
         auto status = ParseEngineKey(*input.TryGetStringKey(), parsed);
