@@ -55,6 +55,7 @@ def load_linker(*, mamba=False):
     modules["sglang.srt.utils"].get_device_module = lambda: device_module
     group = types.SimpleNamespace(rank_replicated=False)
     modules[names[6]].resolve_hybrid_device_pool_group = lambda **kwargs: group
+
     class Counter(Mock):
         def __init__(self, *args, **kwargs):
             super().__init__()
@@ -105,7 +106,8 @@ def load_linker(*, mamba=False):
         device_layout.fingerprint = lambda _: "a" * 64
         store_api = importlib.import_module("v2_offload_test.ucm_direct_store_adapter")
         store_api.create_store = lambda config, **kwargs: (
-            config["store"], config["store"]
+            config["store"],
+            config["store"],
         )
         store_api.pack_load_arrays = lambda arrays: (arrays,)
         store_api.pack_dump_payloads = lambda payloads: (payloads,)
@@ -199,10 +201,7 @@ class Store:
         results = []
         with self.lock:
             if self.auto_finish:
-                results = [
-                    (job_id, True)
-                    for job_id in self.active
-                ]
+                results = [(job_id, True) for job_id in self.active]
                 self.active.clear()
                 return results
             while True:
@@ -294,7 +293,9 @@ class OffloadTest(unittest.TestCase):
             return config["store"], config["store"]
 
         with (
-            patch.object(self.module.store_api, "create_store", side_effect=create_store),
+            patch.object(
+                self.module.store_api, "create_store", side_effect=create_store
+            ),
             patch.object(
                 self.module,
                 "fingerprint",
@@ -372,7 +373,9 @@ class OffloadTest(unittest.TestCase):
 
         with (
             patch.object(self.module, "dist") as dist,
-            patch.object(self.store, "prepare_dump", wraps=self.store.prepare_dump) as prepare,
+            patch.object(
+                self.store, "prepare_dump", wraps=self.store.prepare_dump
+            ) as prepare,
         ):
             dist.get_world_size.return_value = 2
             dist.get_global_rank.return_value = 3
@@ -381,7 +384,9 @@ class OffloadTest(unittest.TestCase):
             prepare.assert_not_called()
             self.linker.num_completed_offloads()
             prepare.assert_called_once_with(keys + peer_keys)
-            dist.broadcast_object_list.assert_called_once_with([[(None, None)]], src=3, group=group)
+            dist.broadcast_object_list.assert_called_once_with(
+                [[(None, None)]], src=3, group=group
+            )
             job_id, _ = self.next_job("put")
             self.store.finish(job_id)
             self.assertTrue(self.linker._offload_results[0].result(timeout=2))
@@ -516,7 +521,9 @@ class OffloadTest(unittest.TestCase):
             with (
                 self.subTest(case=case),
                 patch.object(self.module, "dist") as dist,
-                patch.object(self.store, "prepare_dump", wraps=self.store.prepare_dump) as prepare,
+                patch.object(
+                    self.store, "prepare_dump", wraps=self.store.prepare_dump
+                ) as prepare,
             ):
                 if case == "prepare failed":
                     prepare.side_effect = RuntimeError("could not open window")
@@ -566,18 +573,22 @@ class OffloadTest(unittest.TestCase):
             ):
                 self.assertTrue(self.linker.offload((pages,)))
                 plan = self.linker._pending_group_dumps[0]
-                message = [(
-                    (plan.result.batch_id, plan.signature),
-                    hashlib.sha256(first + second).digest(),
-                    (None, b"\x00\x01"),
-                )]
+                message = [
+                    (
+                        (plan.result.batch_id, plan.signature),
+                        hashlib.sha256(first + second).digest(),
+                        (None, b"\x00\x01"),
+                    )
+                ]
                 if not owner:
                     dist.broadcast_object_list.side_effect = (
                         lambda values, **kwargs: values.__setitem__(0, message)
                     )
                 self.linker.num_completed_offloads()
                 if owner:
-                    self.assertEqual(dist.broadcast_object_list.call_args.args[0], [message])
+                    self.assertEqual(
+                        dist.broadcast_object_list.call_args.args[0], [message]
+                    )
                 job_id, _ = self.next_job("put")
                 self.assertEqual(dump.call_args.args[1:], (second, ["B"]))
                 self.store.finish(job_id)
@@ -625,17 +636,25 @@ class OffloadTest(unittest.TestCase):
         ):
             peer = case.startswith("peer ")
             writes = case in (
-                "owner replica", "owner shard", "owner sees peer failure",
-                "owner commit failed", "peer shard",
+                "owner replica",
+                "owner shard",
+                "owner sees peer failure",
+                "owner commit failed",
+                "peer shard",
             )
             success = writes or case == "peer replica"
             group_success = success and case != "owner sees peer failure"
             self.linker._owns_scheduler = not peer
-            self.linker.layout.shared_shards = case not in ("owner replica", "peer replica")
+            self.linker.layout.shared_shards = case not in (
+                "owner replica",
+                "peer replica",
+            )
             with (
                 self.subTest(case=case),
                 patch.object(self.module, "dist") as dist,
-                patch.object(self.store, "prepare_dump", wraps=self.store.prepare_dump) as prepare,
+                patch.object(
+                    self.store, "prepare_dump", wraps=self.store.prepare_dump
+                ) as prepare,
                 patch.object(self.store, "dump", wraps=self.store.dump) as dump,
             ):
                 dist.get_global_rank.return_value = 3
@@ -649,7 +668,9 @@ class OffloadTest(unittest.TestCase):
                     wraps=self.linker._record_transfer_events,
                 ) as record:
                     if case == "peer plan failed":
-                        record.side_effect = RuntimeError("failed to record dump events")
+                        record.side_effect = RuntimeError(
+                            "failed to record dump events"
+                        )
                     self.assertTrue(self.linker.offload(transfers))
                 node = self.linker._offload_results[-1]
                 plan = self.linker._pending_group_dumps[0]
@@ -667,8 +688,11 @@ class OffloadTest(unittest.TestCase):
                         else digest
                     )
                     error = (
-                        "could not open window" if case == "peer sees prepare failure" else None
+                        "could not open window"
+                        if case == "peer sees prepare failure"
+                        else None
                     )
+
                     def receive_owner_plan(values, *, src, group):
                         self.assertEqual(values, [None])
                         self.assertEqual(src, 3)
@@ -683,7 +707,9 @@ class OffloadTest(unittest.TestCase):
                     dist.broadcast_object_list.assert_called_once()
                 else:
                     prepare.assert_called_once_with(keys)
-                    error = "could not open window" if case == "prepare failed" else None
+                    error = (
+                        "could not open window" if case == "prepare failed" else None
+                    )
                     dist.broadcast_object_list.assert_called_once_with(
                         [[(batch, digest, (error, None))]], src=3, group=group
                     )
@@ -716,17 +742,23 @@ class OffloadTest(unittest.TestCase):
                 with patch.object(
                     self.store,
                     "finish_dump",
-                    side_effect=reject_commit if case == "owner commit failed" else finish_dump,
+                    side_effect=(
+                        reject_commit if case == "owner commit failed" else finish_dump
+                    ),
                 ):
                     expected = (
-                        success if peer else group_success and case != "owner commit failed"
+                        success
+                        if peer
+                        else group_success and case != "owner commit failed"
                     )
                     self.assertEqual(self.linker.pop_completed_offload(), expected)
                 if writes and not peer:
                     self.assertEqual(
                         self.store.commits[commit_count:], [(keys, expected)]
                     )
-                self.assertEqual(node.reserved_keys, keys if success and not peer else b"")
+                self.assertEqual(
+                    node.reserved_keys, keys if success and not peer else b""
+                )
                 self.assertFalse(self.store.put_tokens)
                 dist.reduce.assert_called_once()
                 self.assertEqual(
@@ -739,7 +771,9 @@ class OffloadTest(unittest.TestCase):
         self.linker._cache_group = None
 
     def test_lookup_only_probes_store_on_cache_group_owner(self):
-        transfers = (types.SimpleNamespace(keys=("a", "b", "c"), hit_policy="all_pages"),)
+        transfers = (
+            types.SimpleNamespace(keys=("a", "b", "c"), hit_policy="all_pages"),
+        )
         blocks = (b"a" * 16, b"b" * 16, b"c" * 16)
         self.linker.layout.name = "FA"
         self.linker.layout.block_ids.return_value = blocks
@@ -796,8 +830,12 @@ class OffloadTest(unittest.TestCase):
                     self.linker.cancel_queued_load(case)
                 elif case == "after reset":
                     self.linker.reset()
-                with self.assertLogs(self.module.store_api.logger, level="INFO") as logs:
-                    self.assertEqual(self.linker.lookup(case, transfers(second)), expected)
+                with self.assertLogs(
+                    self.module.store_api.logger, level="INFO"
+                ) as logs:
+                    self.assertEqual(
+                        self.linker.lookup(case, transfers(second)), expected
+                    )
                 resume = 2 if case in ("extension", "evicted boundary") else 0
                 self.assertIn(
                     f"resume_from_pages={resume} restarted_sections={int(case == 'evicted boundary')}",
@@ -818,15 +856,22 @@ class OffloadTest(unittest.TestCase):
                 key.encode() * 16 for key in keys
             )
         state = types.SimpleNamespace(keys=("b",), hit_policy="trailing_pages")
-        layout.expand.side_effect = lambda transfers: [(layout, transfers), (snapshot, (state,))]
+        layout.expand.side_effect = lambda transfers: [
+            (layout, transfers),
+            (snapshot, (state,)),
+        ]
         initial = (types.SimpleNamespace(keys=("a", "b"), hit_policy="all_pages"),)
-        extended = (types.SimpleNamespace(keys=("a", "b", "c"), hit_policy="all_pages"),)
+        extended = (
+            types.SimpleNamespace(keys=("a", "b", "c"), hit_policy="all_pages"),
+        )
         with (
             patch.object(
                 self.store, "lookup_on_prefix", side_effect=[(1, False), (1, False)]
             ) as prefix,
             patch.object(
-                self.store, "lookup_on_reverse", create=True,
+                self.store,
+                "lookup_on_reverse",
+                create=True,
                 side_effect=[(1, False), (-1, False), (2, False), (0, False)],
             ) as reverse,
         ):
@@ -866,7 +911,9 @@ class OffloadTest(unittest.TestCase):
             load_worker.assert_not_called()
             prepare.assert_called_once_with(keys)
             finish.assert_not_called()
-            dist.all_reduce.side_effect = lambda verdict, **kw: verdict.__setitem__(0, 0)
+            dist.all_reduce.side_effect = lambda verdict, **kw: verdict.__setitem__(
+                0, 0
+            )
             self.assertFalse(self.linker.finish_layer_wise_loading(index))
             finish.assert_called_once_with(keys, False)
             dist.all_gather_object.assert_called_once()
@@ -893,16 +940,21 @@ class OffloadTest(unittest.TestCase):
                 patch.object(self.module, "torch") as torch,
                 patch.object(self.module, "dist") as dist,
             ):
-                peer = [int(not peer_keys), *self.module._plan_digest_vote(
-                    bytes([bool(peer_keys)]) + peer_keys
-                )]
+                peer = [
+                    int(not peer_keys),
+                    *self.module._plan_digest_vote(
+                        bytes([bool(peer_keys)]) + peer_keys
+                    ),
+                ]
                 torch.tensor.side_effect = lambda values, **kwargs: VoteTensor(values)
                 dist.all_reduce.side_effect = lambda votes, **kwargs: votes.__setitem__(
                     slice(None), [min(a, b) for a, b in zip(votes, peer)]
                 )
                 dist.get_world_size.return_value = 2
-                dist.all_gather_object.side_effect = lambda plans, local, **kwargs: plans.__setitem__(
-                    slice(None), [local, (bool(peer_keys), peer_keys)]
+                dist.all_gather_object.side_effect = (
+                    lambda plans, local, **kwargs: plans.__setitem__(
+                        slice(None), [local, (bool(peer_keys), peer_keys)]
+                    )
                 )
                 self.assertEqual(self.linker._group_load_keys(active, keys), expected)
                 dist.all_reduce.assert_called_once()
@@ -918,12 +970,16 @@ class OffloadTest(unittest.TestCase):
                 self.subTest(close_error=close_error),
                 patch.object(self.module, "dist") as dist,
                 patch.object(self.module, "torch") as torch,
-                patch.object(self.store, "finish_load", side_effect=close_error) as finish,
+                patch.object(
+                    self.store, "finish_load", side_effect=close_error
+                ) as finish,
             ):
                 self.linker._group_load_windows[7] = b"k" * 16
                 dist.get_global_rank.return_value = 3
-                torch.tensor.side_effect = lambda values, **kwargs: types.SimpleNamespace(
-                    item=lambda: int(values[0])
+                torch.tensor.side_effect = (
+                    lambda values, **kwargs: types.SimpleNamespace(
+                        item=lambda: int(values[0])
+                    )
                 )
                 self.linker._load_batches[7] = Future()
                 self.linker._load_batches[7].set_result(True)
@@ -933,17 +989,30 @@ class OffloadTest(unittest.TestCase):
                 self.assertNotIn(7, self.linker._group_load_windows)
                 finish.assert_called_once_with(b"k" * 16, True)
                 dist.broadcast.assert_called_once()
-                self.assertEqual(dist.broadcast.call_args.kwargs, {"src": 3, "group": group})
+                self.assertEqual(
+                    dist.broadcast.call_args.kwargs, {"src": 3, "group": group}
+                )
                 dist.all_gather_object.assert_not_called()
         self.linker._cache_group = None
 
     def test_other_parallel_axes_skip_idle_dump_plan_gather(self):
         group = object()
-        for axis in ("pp_size", "attn_cp_size", "attn_dcp_size", "dp_size", "attn_dp_size"):
-            with self.subTest(axis=axis), patch.object(self.module, "get_parallel") as parallel:
+        for axis in (
+            "pp_size",
+            "attn_cp_size",
+            "attn_dcp_size",
+            "dp_size",
+            "attn_dp_size",
+        ):
+            with (
+                self.subTest(axis=axis),
+                patch.object(self.module, "get_parallel") as parallel,
+            ):
                 params = types.SimpleNamespace(**vars(self.params))
                 config = types.SimpleNamespace()
-                setattr(params if axis in ("pp_size", "attn_cp_size") else config, axis, 2)
+                setattr(
+                    params if axis in ("pp_size", "attn_cp_size") else config, axis, 2
+                )
                 parallel.return_value = config
                 linker = self.module.UcmDirectLinker(
                     None, params, components=(), extra_config={"store": self.store}
@@ -986,9 +1055,13 @@ class OffloadTest(unittest.TestCase):
 
         event = Mock()
         event.synchronize.side_effect = RuntimeError("event failed")
-        self.linker.record_transfer_ready = lambda: types.SimpleNamespace(events=[event])
+        self.linker.record_transfer_ready = lambda: types.SimpleNamespace(
+            events=[event]
+        )
         with (
-            patch.object(self.store, "prepare_dump", side_effect=prepare_on_caller) as call,
+            patch.object(
+                self.store, "prepare_dump", side_effect=prepare_on_caller
+            ) as call,
             self.assertLogs(self.module.logger, level="ERROR"),
         ):
             transfers = (types.SimpleNamespace(keys=("page",)),)
@@ -1001,11 +1074,17 @@ class OffloadTest(unittest.TestCase):
         self.assertTrue(self.store.submissions.empty())
 
     def test_dump_writes_each_block_once_without_a_request(self):
-        pages = Mock(keys=("page", "page"), payloads=Mock(return_value=[object(), object()]))
+        pages = Mock(
+            keys=("page", "page"), payloads=Mock(return_value=[object(), object()])
+        )
         key = b"x" * 16
-        section = Mock(prepare=Mock(return_value=pages), block_ids=Mock(return_value=(key, key)))
+        section = Mock(
+            prepare=Mock(return_value=pages), block_ids=Mock(return_value=(key, key))
+        )
         transfers = (types.SimpleNamespace(keys=pages.keys),)
-        with patch.object(self.linker.layout, "expand", return_value=[(section, transfers)]):
+        with patch.object(
+            self.linker.layout, "expand", return_value=[(section, transfers)]
+        ):
             self.assertTrue(self.linker.offload(transfers))
         result = self.linker._offload_results[-1]
         job_id, _ = self.next_job("put")
@@ -1027,7 +1106,9 @@ class OffloadTest(unittest.TestCase):
         ):
             pages = Mock(keys=("page",), payloads=Mock(return_value=[payload]))
             section = types.SimpleNamespace(
-                name=name, prepare=Mock(return_value=pages), block_ids=Mock(return_value=(key,))
+                name=name,
+                prepare=Mock(return_value=pages),
+                block_ids=Mock(return_value=(key,)),
             )
             sections.append((section, (types.SimpleNamespace(keys=pages.keys),)))
         transfers = tuple(group[0] for _, group in sections)
@@ -1052,8 +1133,10 @@ class OffloadTest(unittest.TestCase):
                 [item.kwargs["prerequisite_handle"] for item in dump.call_args_list],
                 [42, 42],
             )
-            self.assertEqual([item.args[2] for item in dump.call_args_list],
-                             [[first_payload], [second_payload]])
+            self.assertEqual(
+                [item.args[2] for item in dump.call_args_list],
+                [[first_payload], [second_payload]],
+            )
             self.store.finish(first_id)
             self.store.finish(second_id, False)
             self.assertFalse(result.result(timeout=2))
@@ -1079,10 +1162,15 @@ class OffloadTest(unittest.TestCase):
 
         groups = self.linker._prepare_load_batch(pending)
         self.assertEqual(
-            [(keys, pages.locations["kv"].tolist(), pages.transfers)
-             for pages, keys in groups],
-            [(b"x" * 16 + b"y" * 16, [1, 3], ("a", "c")),
-             (b"x" * 16, [2], ("b",)), (b"z" * 16, [4], ("d",))],
+            [
+                (keys, pages.locations["kv"].tolist(), pages.transfers)
+                for pages, keys in groups
+            ],
+            [
+                (b"x" * 16 + b"y" * 16, [1, 3], ("a", "c")),
+                (b"x" * 16, [2], ("b",)),
+                (b"z" * 16, [4], ("d",)),
+            ],
         )
 
     def test_failed_layer_load_concludes_the_open_window_with_failure(self):
@@ -1094,7 +1182,9 @@ class OffloadTest(unittest.TestCase):
         self.linker.layer_done_counter.fail = Mock()
         with (
             patch.object(self.store, "finish_load") as finish,
-            patch.object(self.linker, "_load_layers", side_effect=RuntimeError("load failed")),
+            patch.object(
+                self.linker, "_load_layers", side_effect=RuntimeError("load failed")
+            ),
             self.assertLogs(self.module.logger, level="ERROR"),
         ):
             pending = {"r": [(section, (), b"x" * 16)]}
@@ -1170,9 +1260,7 @@ class OffloadTest(unittest.TestCase):
         try:
             self.assertTrue(entered.wait(timeout=2))
             jobs = []
-            self.linker.adapter.submit_load_layer(
-                [([], b"x" * 16)], 0, jobs
-            )
+            self.linker.adapter.submit_load_layer([([], b"x" * 16)], 0, jobs)
             get_id, _ = self.next_job("get")
             self.store.finish(get_id)
             self.assertTrue(jobs[0].result(timeout=2))
@@ -1228,9 +1316,7 @@ class OffloadTest(unittest.TestCase):
             try:
                 self.assertTrue(entered.wait(timeout=2))
                 jobs = []
-                self.linker.adapter.submit_load_layer(
-                    [([], b"x" * 16)], 0, jobs
-                )
+                self.linker.adapter.submit_load_layer([([], b"x" * 16)], 0, jobs)
                 (get_result,) = jobs
                 get_id, _ = self.next_job("get")
                 self.store.finish(get_id)
@@ -1264,9 +1350,7 @@ class OffloadTest(unittest.TestCase):
         self.linker.num_completed_offloads()
         disk_id, _ = self.next_job("disk")
         jobs = []
-        self.linker.adapter.submit_load_layer(
-            [([], b"x" * 16)], 0, jobs
-        )
+        self.linker.adapter.submit_load_layer([([], b"x" * 16)], 0, jobs)
         (get_result,) = jobs
         get_id, _ = self.next_job("get")
         self.assertNotEqual(get_id, disk_id)
@@ -1351,6 +1435,7 @@ class OffloadTest(unittest.TestCase):
         self.store.receipt_error = False
         self.store.finish_offload("unreleased", False)
         self.linker._store_offload_error = None
+
 
 if __name__ == "__main__":
     unittest.main()
