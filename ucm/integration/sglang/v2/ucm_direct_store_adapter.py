@@ -333,6 +333,7 @@ class UcmStoreAdapter:
         for arrays, keys in submissions:
             completion = Future()
             self._submit_job(
+                "load",
                 self._worker.load,
                 completion,
                 keys,
@@ -345,6 +346,7 @@ class UcmStoreAdapter:
         arrays = pack_dump_payloads(payloads)
         self._io_executor.submit(
             self._submit_job,
+            "dump",
             self._worker.dump,
             completion,
             keys,
@@ -358,16 +360,18 @@ class UcmStoreAdapter:
 
     def _submit_offload(self, plan, completion):
         try:
-            self._submit_job(self._worker.offload, completion, plan)
+            self._submit_job("offload", self._worker.offload, completion, plan)
         except Exception:
             logger.exception("UCM V2 Store offload submission failed")
             completion.set_result(False)
 
-    def _submit_job(self, submit, completion, *args, resources=None, **kwargs):
+    def _submit_job(
+        self, operation, submit, completion, *args, resources=None, **kwargs
+    ):
         with self._worker_lock:
             job_id = next(self._job_ids)
             submit(job_id, *args, **kwargs)
-            self._jobs[job_id] = (completion, resources)
+            self._jobs[job_id] = (operation, completion, resources)
             self._schedule_poll()
 
     def _schedule_poll(self):
@@ -380,19 +384,30 @@ class UcmStoreAdapter:
         with self._worker_lock:
             try:
                 for job_id, success in self._worker.get_finished():
-                    completion, resources = self._jobs.pop(job_id)
+                    operation, completion, resources = self._jobs.pop(job_id)
+                    if not success:
+                        logger.error(
+                            "UCM V2 Store job failed: operation=%s job_id=%s",
+                            operation,
+                            job_id,
+                        )
                     completed.append((completion, resources, success))
             except Exception:
                 logger.exception(
                     "UCM V2 completion polling failed; draining accepted jobs"
                 )
                 for job_id in tuple(self._jobs):
+                    operation, completion, resources = self._jobs.pop(job_id)
                     try:
                         self._worker.wait(job_id)
                         success = True
                     except Exception:
+                        logger.exception(
+                            "UCM V2 Store job wait failed: operation=%s job_id=%s",
+                            operation,
+                            job_id,
+                        )
                         success = False
-                    completion, resources = self._jobs.pop(job_id)
                     completed.append((completion, resources, success))
         # Keep payload resources alive through completion and release the
         # Worker lock before running callbacks.
