@@ -134,8 +134,14 @@ class StoreSchedulerClient(_StoreBinding):
     def finish_load(self, ucm_keys: tuple[bytes, ...], success: bool) -> None:
         self._scheduler.finish_load(_pack_keys(ucm_keys), success)
 
-    def prepare_dump(self, ucm_keys: tuple[bytes, ...]) -> None:
-        self._scheduler.prepare_dump(_pack_keys(ucm_keys))
+    def prepare_dump(self, ucm_keys: tuple[bytes, ...]) -> bytes:
+        mask = self._scheduler.prepare_dump(_pack_keys(ucm_keys))
+        if len(mask) != len(ucm_keys):
+            raise RuntimeError(
+                f"Store PrepareDump returned {len(mask)} mask bytes for "
+                f"{len(ucm_keys)} keys"
+            )
+        return mask
 
     def finish_dump(self, ucm_keys: tuple[bytes, ...], success: bool) -> None:
         self._scheduler.finish_dump(_pack_keys(ucm_keys), success)

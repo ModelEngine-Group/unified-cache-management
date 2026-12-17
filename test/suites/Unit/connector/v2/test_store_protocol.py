@@ -452,9 +452,15 @@ def test_store_client_packs_prefetch_and_offload_blobs():
     keys = (b"a" * 16, b"b" * 16)
     native_scheduler.prepare_prefetch.return_value = keys[1]
     native_scheduler.prepare_offload.return_value = b"".join(keys)
+    native_scheduler.prepare_dump.return_value = b"\x00\x01"
 
     assert client.prepare_prefetch(keys) == (keys[1],)
     native_scheduler.prepare_prefetch.assert_called_once_with(b"".join(keys))
+    assert client.prepare_dump(keys) == b"\x00\x01"
+    native_scheduler.prepare_dump.assert_called_once_with(b"".join(keys))
+    native_scheduler.prepare_dump.return_value = b"\x01"
+    with pytest.raises(RuntimeError, match="mask bytes"):
+        client.prepare_dump(keys)
     assert client.prepare_offload() == keys
     client.finish_offload(keys, True)
     native_scheduler.finish_offload.assert_called_once_with(b"".join(keys), True)
@@ -655,6 +661,7 @@ def test_load_failure_only_invalidates_dump_jobs_in_the_same_output():
     scheduler = object.__new__(UCMConnectorScheduler)
     scheduler.context = NS(use_layerwise=True, num_hash_lookahead_tokens=0)
     store = scheduler._store_scheduler = Mock()
+    store.prepare_dump.side_effect = lambda keys: b"\x01" * len(keys)
     scheduler._pending_jobs = {}
     scheduler._undispatched_prefetch_jobs = {}
     scheduler._has_unscheduled_offload = False
@@ -704,6 +711,7 @@ def test_plans_prepare_separately_without_filtering_dump_keys():
     scheduler = object.__new__(UCMConnectorScheduler)
     scheduler.context = NS(use_layerwise=True, num_hash_lookahead_tokens=0)
     store = scheduler._store_scheduler = Mock()
+    store.prepare_dump.side_effect = lambda keys: b"\x01" * len(keys)
     scheduler._pending_jobs = {}
     scheduler._undispatched_prefetch_jobs = {}
     scheduler._job_ids = count(1, 2)
@@ -956,6 +964,7 @@ def test_offload_runs_without_a_live_request_and_releases_its_pin(success):
     scheduler = object.__new__(UCMConnectorScheduler)
     scheduler.context = NS(use_layerwise=True, num_hash_lookahead_tokens=0)
     store = scheduler._store_scheduler = Mock()
+    store.prepare_dump.side_effect = lambda keys: b"\x01" * len(keys)
     scheduler._pending_jobs = {}
     scheduler._undispatched_prefetch_jobs = {}
     scheduler._job_ids = count(1, 2)
@@ -1298,6 +1307,7 @@ def test_async_dump_pins_blocks_until_all_ranks_complete(success):
     scheduler = object.__new__(UCMConnectorScheduler)
     scheduler.context = NS(use_layerwise=True, num_hash_lookahead_tokens=0)
     store = scheduler._store_scheduler = Mock()
+    store.prepare_dump.side_effect = lambda keys: b"\x01" * len(keys)
     scheduler._pending_jobs = {}
     scheduler._undispatched_prefetch_jobs = {}
     scheduler._has_unscheduled_offload = False
@@ -1319,7 +1329,7 @@ def test_async_dump_pins_blocks_until_all_ranks_complete(success):
     )
 
     with pytest.raises(RuntimeError, match="GPU block pool"):
-        scheduler._prepare_plan_job("r", plan, JobOperation.DUMP)
+        scheduler._prepare_dump_plan("r", plan)
     store.prepare_dump.assert_not_called()
 
     pool = FakeBlockPool(12)
@@ -1328,12 +1338,14 @@ def test_async_dump_pins_blocks_until_all_ranks_complete(success):
     scheduler.bind_gpu_block_pool(pool)
 
     # A failed PrepareDump must not pin any GPU blocks.
-    store.prepare_dump.side_effect = [StoreIOError("full"), None]
-    assert scheduler._prepare_plan_job("r", plan, JobOperation.DUMP) is None
+    store.prepare_dump.side_effect = [StoreIOError("full"), b"\x01"]
+    assert scheduler._prepare_dump_plan("r", plan) is None
     assert not pool.touched_ids
     assert not scheduler.has_pending_block_frees()
 
-    prepared = scheduler._prepare_plan_job("r", plan, JobOperation.DUMP)
+    prepared_plan = scheduler._prepare_dump_plan("r", plan)
+    assert prepared_plan is not None
+    prepared = prepared_plan.prepared_job
     assert prepared is not None
     assert pool.touched_ids == [[2, 5, 9]]
     assert [pool.blocks[bid].ref_cnt for bid in (2, 5, 9)] == [2, 2, 2]
@@ -1779,7 +1791,9 @@ def test_scheduler_lookahead_bounds_lookup_dump_and_eagle_drop_fallback():
     scheduler._store_scheduler = Mock()
     scheduler._store_scheduler.lookup_on_prefix.return_value = (0, False)
     scheduler._store_scheduler.lookup_on_reverse.return_value = (0, False)
-    scheduler._store_scheduler.prepare_dump.return_value = None
+    scheduler._store_scheduler.prepare_dump.side_effect = lambda keys: b"\x01" * len(
+        keys
+    )
     pool = NS(blocks=[NS(ref_cnt=1) for _ in range(32)], touch=Mock())
     scheduler.bind_gpu_block_pool(pool)
 
@@ -1917,3 +1931,80 @@ def test_update_state_after_alloc_logs_request_hit_once_per_cycle(caplog):
     assert "hbm_hit_tokens=128" in hit_logs[0]
     assert "external_hit_tokens=256" in hit_logs[0]
     assert "async_load=True" in hit_logs[0]
+
+
+def test_prepare_dump_acceptance_mask_filters_plan_pins_and_finish_keys():
+    import numpy as np
+
+    from ucm.integration.vllm.v2.connector_scheduler import (
+        RequestState,
+        UCMConnectorScheduler,
+        UCMDispatchPlan,
+    )
+    from ucm.integration.vllm.v2.connector_worker import JobResult, UCMWorkerMetadata
+    from ucm.integration.vllm.v2.kv_cache_spec import RestorePolicy
+    from ucm.integration.vllm.v2.runtime import ParallelRank
+
+    scheduler = object.__new__(UCMConnectorScheduler)
+    scheduler.context = NS(use_layerwise=True, num_hash_lookahead_tokens=0)
+    store = scheduler._store_scheduler = Mock()
+    scheduler._pending_jobs = {}
+    scheduler._undispatched_prefetch_jobs = {}
+    scheduler._has_unscheduled_offload = False
+    scheduler._job_ids = count(1, 2)
+    rank = ParallelRank()
+    scheduler._expected_worker_ranks = {rank}
+    state = RequestState(
+        NS(request_id="r", num_computed_tokens=0), num_preemptions=0, num_tokens=384
+    )
+    scheduler._request_states = {"r": state}
+    blocks = [NS(block_id=i) for i in range(13)]
+    pinned, freed = [], []
+    scheduler.bind_gpu_block_pool(
+        NS(blocks=blocks, touch=pinned.extend, free_blocks=freed.extend)
+    )
+
+    k0, k1, k2 = b"0" * 16, b"1" * 16, b"2" * 16
+    plan = UCMDispatchPlan(
+        restore_policy=RestorePolicy.FA,
+        ucm_keys=(k0, k1, k2),
+        token_starts=np.array([0, 128, 256], dtype=np.uint64),
+        vllm_block_ids_by_group=(
+            np.array([1, 2, 3, 4, 5, 6], dtype=np.uint64),
+            np.array([10, 11, 12], dtype=np.uint64),
+        ),
+        group_ids=(0, 1),
+    )
+
+    # All-zero mask drops the dump plan without pinning blocks or tracking a job.
+    store.prepare_dump.return_value = b"\x00\x00\x00"
+    assert scheduler._prepare_dump_plan("r", plan) is None
+    assert not pinned
+    assert not scheduler._pending_jobs
+    assert state.pending_job_count == 0
+
+    # Partial mask keeps only accepted chunks, pins only their GPU blocks,
+    # and passes only mask-1 keys to FinishDump.
+    store.prepare_dump.return_value = b"\x00\x01\x00"
+    prepared_plan = scheduler._prepare_dump_plan("r", plan)
+    assert prepared_plan is not None
+    assert prepared_plan.ucm_keys == (k1,)
+    assert prepared_plan.token_starts.tolist() == [128]
+    assert [arr.tolist() for arr in prepared_plan.vllm_block_ids_by_group] == [
+        [3, 4],
+        [11],
+    ]
+    assert prepared_plan.prepared_job is not None
+    assert prepared_plan.prepared_job.ucm_keys == (k1,)
+    assert pinned == [blocks[3], blocks[4], blocks[11]]
+
+    scheduler.update_connector_output(
+        NS(
+            kv_connector_worker_meta=UCMWorkerMetadata(
+                job_results={JobResult(prepared_plan.prepared_job.job_id, rank, True)}
+            )
+        )
+    )
+    store.finish_dump.assert_called_once_with((k1,), True)
+    assert freed == [blocks[11], blocks[4], blocks[3]]
+    assert not scheduler._pending_jobs
