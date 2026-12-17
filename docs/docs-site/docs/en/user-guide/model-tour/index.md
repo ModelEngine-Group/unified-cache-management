@@ -5,6 +5,7 @@ Choose a model family. GLM, Qwen, DeepSeek and MiniMax have UCM deployment and A
 | Model family | Tutorials and resources |
 | --- | --- |
 | [GLM](glm/index.md) | GLM-4.7-W8A8-floatmtp: Docker deployment with UCM on vLLM-Ascend |
+| [GLM-5.3-Flash](glm53flash/index.md) | GLM-5.3-Flash-w8a8-mxfp8: Two-node 1P1D deployment with UCM on vLLM-Ascend (A5 950DT) |
 | [Qwen](qwen3/index.md) | Qwen3.8-27B-w8a8: Docker deployment with UCM on vLLM-Ascend (Atlas 800 A2) |
 | [DeepSeek](deepseek/index.md) | DeepSeek-V4-Flash-w8a8-mtp: Docker deployment with UCM on vLLM-Ascend (Atlas 800 A2) |
 | [MiniMax](minimax/index.md) | MiniMax-M2.7-w8a8-QuaRot: Docker deployment with UCM on vLLM-Ascend |
