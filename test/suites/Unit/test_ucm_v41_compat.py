@@ -118,11 +118,17 @@ def _load_hma_methods(names):
             info_once=lambda *_args: None, info=lambda *_args: None
         ),
     }
+    ucm_nodes = ast.parse(UCM_PATH.read_text(encoding="utf-8-sig")).body
     store_helpers = [
-        n
-        for n in ast.parse(UCM_PATH.read_text(encoding="utf-8-sig")).body
-        if getattr(n, "name", None) == "_get_store_gc_block_size"
+        n for n in ucm_nodes if getattr(n, "name", None) == "_get_store_gc_block_size"
     ]
+    if "get_num_new_matched_tokens" in names:
+        direct = next(
+            n for n in ucm_nodes if getattr(n, "name", None) == "UCMDirectConnector"
+        )
+        store_helpers.extend(
+            n for n in direct.body if getattr(n, "name", None) == "_skip_failed_load"
+        )
     store_module = ast.Module(body=store_helpers, type_ignores=[])
     exec(compile(store_module, str(UCM_PATH), "exec"), namespace)
     exec(compile(module, str(HMA_PATH), "exec"), namespace)
@@ -1617,6 +1623,9 @@ class UCMV41CompatibilityTest(unittest.TestCase):
                 num_preemptions=num_preemptions,
                 num_tokens=num_tokens,
                 all_token_ids=list(range(num_tokens)),
+            )
+            self_obj._skip_failed_load = types.MethodType(
+                methods["_skip_failed_load"], self_obj
             )
             method = types.MethodType(methods["get_num_new_matched_tokens"], self_obj)
             self_obj._lookup_external_hit_blocks = types.MethodType(

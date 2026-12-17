@@ -932,6 +932,8 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
     loaded.
     """
 
+    supports_failed_recving = True
+
     DEFAULT_HASH_BLOCK_SIZE = 256
     ASCEND_SUPPORTED_VLLM_BLOCK_SIZES = frozenset({32, 64, 128})
     ASCEND_C4_COMPRESS_RATIO = 4
@@ -2037,6 +2039,8 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             if resumed_req_ids is None:
                 resumed_req_ids = self._resumed_req_ids = set()
             resumed_req_ids.add(request.request_id)
+        if self._skip_failed_load(request.request_id):
+            return 0, False
         wa_hbm_hit_block_num = num_computed_tokens // self.hash_block_size
         wa_computed_tokens = wa_hbm_hit_block_num * self.hash_block_size
 
@@ -2408,6 +2412,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                 )
 
         for request_id in scheduler_output.finished_req_ids:
+            self._clear_load_failure(request_id)
             self.requests_meta.pop(request_id, None)
             self._pending_async_load_dispatches.pop(request_id, None)
             self._async_load_req_ids.discard(request_id)
