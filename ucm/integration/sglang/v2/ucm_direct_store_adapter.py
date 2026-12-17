@@ -10,7 +10,7 @@ from importlib import import_module
 from itertools import count
 from pathlib import Path
 from threading import Lock, RLock
-from time import perf_counter, sleep
+from time import sleep
 
 import yaml
 
@@ -58,7 +58,9 @@ def create_store(
     config = dict(document["ucm_connectors"][0]["ucm_connector_config"])
     storage_backends = config.get("storage_backends")
     if isinstance(storage_backends, str):
-        config["storage_backends"] = [path for path in storage_backends.split(":") if path]
+        config["storage_backends"] = [
+            path for path in storage_backends.split(":") if path
+        ]
     # Accept YAML written for the SGLang branch before the upstream renames.
     for previous, current in (
         ("posix_shard_bytes", "data_dir_shard_bytes"),
@@ -92,7 +94,9 @@ def create_store(
     worker = assembler(config, dict(facts, llm_role="worker")).get_worker()
     scheduler = None
     if worker_index == 0:
-        native_scheduler = assembler(config, dict(facts, llm_role="scheduler")).get_scheduler()
+        native_scheduler = assembler(
+            config, dict(facts, llm_role="scheduler")
+        ).get_scheduler()
         scheduler = SchedulerOwner(native_scheduler)
     logger.info(
         "SGLang UCM V2 Store initialized: store_id=%s device_id=%s "
@@ -116,7 +120,9 @@ def pack_load_arrays(arrays):
 
 def pack_dump_payloads(payloads):
     return tuple(
-        array("Q", (word for payload in payloads for word in getattr(payload, field))).tobytes()
+        array(
+            "Q", (word for payload in payloads for word in getattr(payload, field))
+        ).tobytes()
         for field in ("pointers", "sizes", "offsets")
     )
 
@@ -126,12 +132,6 @@ class _LookupProgress:
     page_keys: tuple[str, ...]
     section_policies: tuple[tuple[str, str, str, int], ...]
     hit_pages: int
-
-
-class _TimedLoadCompletion(Future):
-    def set_result(self, result):
-        self.observed_at = perf_counter()
-        super().set_result(result)
 
 
 class UcmStoreAdapter:
@@ -169,9 +169,11 @@ class UcmStoreAdapter:
                 section.name,
                 section.identity,
                 transfers[0].hit_policy,
-                len(transfers[0].keys)
-                if transfers[0].hit_policy == "trailing_pages"
-                else 0,
+                (
+                    len(transfers[0].keys)
+                    if transfers[0].hit_policy == "trailing_pages"
+                    else 0
+                ),
             )
             for section, transfers in expanded
         )
@@ -206,7 +208,9 @@ class UcmStoreAdapter:
                     break
             hit_pages = candidates[-1] if candidates else 0
             if candidates:
-                self._lookup_progress[rid] = _LookupProgress(page_keys, policies, hit_pages)
+                self._lookup_progress[rid] = _LookupProgress(
+                    page_keys, policies, hit_pages
+                )
                 if len(self._lookup_progress) > _LOOKUP_PROGRESS_MAX_REQUESTS:
                     self._lookup_progress.popitem(last=False)
         if probes:
@@ -249,7 +253,10 @@ class UcmStoreAdapter:
         # boundary are still present. An earlier eviction can surface at load.
         start = resume_from - 1 if 0 < resume_from <= len(page_keys) else 0
         index = self._probe_lookup(
-            probes, section.name, "lookup_on_prefix", section.block_ids(page_keys[start:])
+            probes,
+            section.name,
+            "lookup_on_prefix",
+            section.block_ids(page_keys[start:]),
         )
         restarted = start > 0 and index < 0
         if restarted:
@@ -315,20 +322,16 @@ class UcmStoreAdapter:
     def schedule_offload_step(self, step, *args):
         self._io_executor.submit(step, *args)
 
-    def submit_load_layer(self, submissions, prerequisite_handle, jobs, timings=None):
+    def submit_load_layer(self, submissions, prerequisite_handle, jobs):
         # Mutate jobs as submissions succeed so the caller can drain partial
         # batches if a later submission in the same layer fails.
-        queued_at = perf_counter() if timings is not None else None
         self._io_executor.submit(
-            self._submit_load_layer, submissions, prerequisite_handle, jobs, timings, queued_at
+            self._submit_load_layer, submissions, prerequisite_handle, jobs
         ).result()
 
-    def _submit_load_layer(self, submissions, prerequisite_handle, jobs, timings, queued_at):
-        if timings is not None:
-            started = perf_counter()
-            timings["io_queue_ms"] = (started - queued_at) * 1000
+    def _submit_load_layer(self, submissions, prerequisite_handle, jobs):
         for arrays, keys in submissions:
-            completion = _TimedLoadCompletion() if timings is not None else Future()
+            completion = Future()
             self._submit_job(
                 self._worker.load,
                 completion,
@@ -337,14 +340,9 @@ class UcmStoreAdapter:
                 prerequisite_handle=prerequisite_handle,
             )
             jobs.append(completion)
-        if timings is not None:
-            timings["io_submit_ms"] = (perf_counter() - started) * 1000
 
-    def submit_dump(
-        self, completion, keys, payloads, prerequisite_handle, resources, timings=None
-    ):
+    def submit_dump(self, completion, keys, payloads, prerequisite_handle, resources):
         arrays = pack_dump_payloads(payloads)
-        queued_at = perf_counter() if timings is not None else None
         self._io_executor.submit(
             self._submit_job,
             self._worker.dump,
@@ -353,8 +351,6 @@ class UcmStoreAdapter:
             *arrays,
             resources=resources,
             prerequisite_handle=prerequisite_handle,
-            timings=timings,
-            queued_at=queued_at,
         ).result()
 
     def submit_offload(self, plan, completion):
@@ -367,19 +363,12 @@ class UcmStoreAdapter:
             logger.exception("UCM V2 Store offload submission failed")
             completion.set_result(False)
 
-    def _submit_job(
-        self, submit, completion, *args, resources=None, timings=None, queued_at=None, **kwargs
-    ):
-        if timings is not None:
-            started = perf_counter()
-            timings["io_queue_ms"] = (started - queued_at) * 1000
+    def _submit_job(self, submit, completion, *args, resources=None, **kwargs):
         with self._worker_lock:
             job_id = next(self._job_ids)
             submit(job_id, *args, **kwargs)
             self._jobs[job_id] = (completion, resources)
             self._schedule_poll()
-        if timings is not None:
-            timings["io_submit_ms"] = (perf_counter() - started) * 1000
 
     def _schedule_poll(self):
         if not self._poll_queued:
@@ -394,7 +383,9 @@ class UcmStoreAdapter:
                     completion, resources = self._jobs.pop(job_id)
                     completed.append((completion, resources, success))
             except Exception:
-                logger.exception("UCM V2 completion polling failed; draining accepted jobs")
+                logger.exception(
+                    "UCM V2 completion polling failed; draining accepted jobs"
+                )
                 for job_id in tuple(self._jobs):
                     try:
                         self._worker.wait(job_id)

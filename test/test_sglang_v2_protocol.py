@@ -33,7 +33,9 @@ with patch.dict(
 class StoreTest(unittest.TestCase):
     def setUp(self):
         self.worker = Mock()
-        self.scheduler = Mock(prepare_load=Mock(return_value=None), finish_load=Mock(return_value=None))
+        self.scheduler = Mock(
+            prepare_load=Mock(return_value=None), finish_load=Mock(return_value=None)
+        )
         self.assembler = Mock(
             side_effect=[
                 Mock(get_worker=Mock(return_value=self.worker)),
@@ -94,7 +96,9 @@ class StoreTest(unittest.TestCase):
                 self.assembler.side_effect = [worker, scheduler]
                 self.open_store(config)
                 expected = dict(config, storage_backends=roots)
-                expected["posix_io_depth"] = expected.pop("posix_data_trans_concurrency")
+                expected["posix_io_depth"] = expected.pop(
+                    "posix_data_trans_concurrency"
+                )
                 del expected["posix_io_direct"]
                 self.assertEqual(
                     self.assembler.call_args_list,
@@ -118,8 +122,10 @@ class StoreTest(unittest.TestCase):
         self.assertIs(leader_worker, self.worker)
         self.assertIsNone(peer)
         self.assertIsNotNone(peer_worker)
-        roles = [(args.args[1]["worker_index"], args.args[1]["llm_role"])
-                 for args in self.assembler.call_args_list]
+        roles = [
+            (args.args[1]["worker_index"], args.args[1]["llm_role"])
+            for args in self.assembler.call_args_list
+        ]
         self.assertEqual(roles, [(0, "worker"), (0, "scheduler"), (1, "worker")])
         for args in self.assembler.call_args_list:
             self.assertEqual(args.args[1]["unique_id"], "rank-domain")
