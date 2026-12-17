@@ -238,7 +238,10 @@ class PrometheusStatsLogger:
 
     def shutdown(self):
         self.is_running = False
-        self.thread.join()
+        thread = getattr(self, "thread", None)
+        if thread is not None:
+            thread.join()
+            self.thread = None
 
     def __del__(self):
         try:

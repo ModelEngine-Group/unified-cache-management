@@ -56,6 +56,7 @@ from ucm.integration.vllm.device import (
     get_current_device_id,
     get_ucm_worker_torch_device,
 )
+from ucm.integration.vllm.kv_cache_metadata import export_kv_cache_metadata
 from ucm.integration.vllm.metrics import (
     UCM_HAS_PROM_METRICS,
     UCMConnectorStats,
@@ -2036,7 +2037,16 @@ class UCMDirectConnector(KVConnectorBase_V1):
                 "layer_count": layer_count,
             }
         logger.info(f"create {name} with config: {config}")
-        return UcmConnectorFactoryV1.create_connector(name, config, module_path)
+        store = UcmConnectorFactoryV1.create_connector(name, config, module_path)
+        if self._role == KVConnectorRole.WORKER and kv_cache_layout is not None:
+            export_kv_cache_metadata(
+                self,
+                "UCMDirect",
+                config,
+                kv_cache_layout,
+                split_kv_first=not isinstance(kv_cache_layout, MiniMaxM3KVCacheLayout),
+            )
+        return store
 
     @property
     def _dp_rank(self) -> int:
@@ -2619,7 +2629,12 @@ class UCMDirectConnector(KVConnectorBase_V1):
         if req_meta.token_processed < req_meta.num_token_ids:
             start_idx = req_meta.token_processed // self.block_size
             dump_block_start = start_idx
-            end_idx = (req_meta.token_processed + new_tokens) // self.block_size
+            # Lookahead hashes stop one block early when the prompt tail cannot
+            # complete a key; keep the key and block slices on the same end.
+            end_idx = min(
+                (req_meta.token_processed + new_tokens) // self.block_size,
+                len(ucm_block_ids) // self.cp_world_size,
+            )
             dump_ucm_block_ids = ucm_block_ids[
                 start_idx * self.cp_world_size : end_idx * self.cp_world_size
             ]
@@ -4145,6 +4160,13 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
 
         return inference_duration_monitor_enabled(extra_config)
 
+    @classmethod
+    def supports_lookahead_block_hashes(
+        cls, kv_transfer_config: "KVTransferConfig"
+    ) -> bool:
+        """UCM keys the trailing block by the drafter's lookahead tokens too."""
+        return True
+
     def __init__(
         self,
         vllm_config: "VllmConfig",
@@ -4156,6 +4178,9 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
             role=role,
             kv_cache_config=kv_cache_config,
         )
+        # vLLM 0.34+ resolves the drafter's hash lookahead from this connector's
+        # capability, so bind it before any inner connector builds its hashers.
+        RequestHasher.configure(getattr(vllm_config, "num_hash_lookahead_tokens", 0))
         enable_ucm_patch = os.getenv("ENABLE_UCM_PATCH")
         vllm_cpu_affinity = os.getenv("VLLM_CPU_AFFINITY")
         if enable_ucm_patch is None or vllm_cpu_affinity is None:
