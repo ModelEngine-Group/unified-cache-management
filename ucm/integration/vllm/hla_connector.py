@@ -109,6 +109,9 @@ class HLAWorkerMetadata(UCMWorkerMetadata):
 
     dcp_world_size: int = 1
 
+    def fresh(self) -> "HLAWorkerMetadata":
+        return type(self)(is_mla=self.is_mla, dcp_world_size=self.dcp_world_size)
+
     def aggregate(self, other: Any) -> Any:
         assert isinstance(other, HLAWorkerMetadata)
         assert self.is_mla == other.is_mla

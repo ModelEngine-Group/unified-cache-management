@@ -249,6 +249,7 @@ def hla():
         "_acquire_async_load_event",
         "_release_async_load_event",
         "_release_bound_async_load_event",
+        "build_connector_worker_meta",
     }
     base_nodes.extend(
         node
@@ -289,6 +290,8 @@ def hla():
         "RequestHasher": _FakeMetaHasher,
         "KVConnectorWorkerMetadata": object,
         "RequestStatus": SimpleNamespace(PREEMPTED="PREEMPTED"),
+        # build_connector_worker_meta stamps the reporting stage on the meta.
+        "get_pp_group": lambda: SimpleNamespace(rank_in_group=0),
         "export_kv_cache_metadata": MagicMock(),
         "UcmConnectorFactoryV1": SimpleNamespace(
             create_connector=lambda name, config, module_path: config
@@ -3122,6 +3125,36 @@ def test_worker_metadata_under_dcp_unions_dump_success_across_ranks(hla):
     assert plain.aggregate(same_stage).dump_succeeded_blocks == {b"k0"}
     with pytest.raises(AssertionError):
         plain.aggregate(hla.HLAWorkerMetadata(is_mla=False, dcp_world_size=2))
+
+
+def test_worker_metadata_rebuild_keeps_dcp_world_size(hla):
+    """Every reporting round must aggregate as DCP, not only the first."""
+
+    def reporting_rank(dumped):
+        connector = hla.UCMHybridLinearAttentionConnector()
+        connector._connector_worker_meta = hla.HLAWorkerMetadata(
+            is_mla=False, dcp_world_size=2
+        )
+        connector._last_reported_unhealthy_layers = set()
+        connector._get_stores = lambda: [
+            SimpleNamespace(get_unhealthy_layers=lambda: set())
+        ]
+        connector._rank_consistency = SimpleNamespace(
+            enabled=True,
+            update_worker_meta=lambda meta: meta.dump_succeeded_blocks.update(
+                dumped
+            ),
+        )
+        return connector
+
+    rank0 = reporting_rank({b"K"})
+    rank1 = reporting_rank({b"H1(K)"})
+    for _ in range(2):
+        first = rank0.build_connector_worker_meta()
+        second = rank1.build_connector_worker_meta()
+        assert first.dcp_world_size == 2
+        assert second.dcp_world_size == 2
+        assert first.aggregate(second).dump_succeeded_blocks == {b"K", b"H1(K)"}
 
 
 @pytest.fixture

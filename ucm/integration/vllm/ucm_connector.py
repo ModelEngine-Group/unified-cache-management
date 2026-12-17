@@ -1669,6 +1669,9 @@ class UCMWorkerMetadata(KVConnectorWorkerMetadata):
         self.missing_reqs.add(req_id)
         self.missing_blocks.update(rank0_block_ids)
 
+    def fresh(self) -> "UCMWorkerMetadata":
+        return type(self)(is_mla=self.is_mla)
+
     def aggregate(self, other: Any) -> Any:
         assert isinstance(other, UCMWorkerMetadata)
         assert self.is_mla == other.is_mla
@@ -3141,7 +3144,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
         self._connector_worker_meta.unhealthy_layers = unhealthy_layers
         self._rank_consistency.update_worker_meta(self._connector_worker_meta)
         meta = self._connector_worker_meta
-        self._connector_worker_meta = type(meta)(is_mla=meta.is_mla)
+        self._connector_worker_meta = meta.fresh()
         meta.pp_rank = get_pp_group().rank_in_group
         return meta
 
