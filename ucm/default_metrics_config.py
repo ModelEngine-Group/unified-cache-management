@@ -235,6 +235,19 @@ _STORE_COUNTER_METRICS = [
         "Number of Posix read, write, or AIO completion failures",
     ),
     (
+        "posix_hotness_touched_blocks_total",
+        "Number of hotness touches (utime) issued by Posix hotness workers",
+    ),
+    (
+        "posix_hotness_dropped_blocks_total",
+        "Number of hotness touches dropped because the Posix hotness queue was full",
+    ),
+    (
+        "posix_hotness_deduped_blocks_total",
+        "Number of hotness touches merged into a block already waiting in the Posix "
+        "hotness queue",
+    ),
+    (
         "posix_handle_cache_hit_total",
         "Number of Posix load handle-cache hits",
     ),
@@ -825,6 +838,17 @@ _STORE_GAUGE_METRICS = [
     (
         "posix_gc_running",
         "Posix garbage collection state, where 1 is running and 0 is idle",
+        {"multiprocess_mode": 'livemostrecent'},
+    ),
+    (
+        "posix_gc_cycle_removed_files",
+        "Files removed by the Posix GC check of the latest interval, 0 if none ran",
+        {"multiprocess_mode": 'livemostrecent'},
+    ),
+    (
+        "posix_hotness_pending_blocks",
+        "Posix hotness backlog in blocks, summed over all Posix stores in the process: "
+        "queued touches plus blocks in utime batches not yet finished",
         {"multiprocess_mode": 'livemostrecent'},
     ),
     (

@@ -158,6 +158,9 @@ Posix Store 通过文件系统读写 KV 数据，适合判断**文件后端的�
 | `ucm:posix_h2s_bytes_total` | 从主机缓冲写入 Posix 存储的累计字节数[^posix-bytes] |
 | `ucm:posix_lookup_query_blocks_total` | 提交给 Posix Lookup 的块总数 |
 | `ucm:posix_lookup_hit_blocks_total` | Posix Lookup 找到的块数 |
+| `ucm:posix_hotness_touched_blocks_total` | 热度更新 worker 执行的 utime 次数（按块计） |
+| `ucm:posix_hotness_dropped_blocks_total` | 热度队列已满而被丢弃的热度更新块数 |
+| `ucm:posix_hotness_deduped_blocks_total` | 块已在热度队列中等待、因而被合并掉的热度更新次数 |
 
 #### Gauges
 
@@ -168,6 +171,8 @@ Posix Store 通过文件系统读写 KV 数据，适合判断**文件后端的�
 | `ucm:posix_store_usage_ratio` | 估算的 Posix 逻辑容量使用率 |
 | `ucm:posix_store_health` | 生效的熔断器状态：1 表示可用，0 表示熔断 |
 | `ucm:posix_gc_running` | 垃圾回收状态：1 表示运行中，0 表示空闲 |
+| `ucm:posix_gc_cycle_removed_files` | 最近一个 GC 检查间隔（`posix_gc_check_interval_sec`，默认 30 秒）内删除的文件数；该间隔没有执行 GC 时为 0；PP 多 stage 时为进程内各 stage 之和 |
+| `ucm:posix_hotness_pending_blocks` | 热度更新积压块数，为进程内所有 Posix Store 之和：待分发队列加上尚未完成的 utime 批次（含超时后被线程池分离的 worker 仍持有的批次）；每个 Store 达到 655360 后开始丢弃 |
 
 #### Histograms
 
