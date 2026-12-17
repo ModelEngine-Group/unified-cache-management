@@ -1046,6 +1046,29 @@ class OffloadTest(unittest.TestCase):
             self.store.commits, [(b"x" * 16, True), (b"y" * 16, False)]
         )
 
+    def test_load_merges_disjoint_requests_and_keeps_conflicting_destinations(self):
+        section, other = Mock(), Mock()
+        pending = {}
+        for rid, layout, key, row in (
+            ("a", section, b"x", 1),
+            ("b", section, b"x", 2),
+            ("c", section, b"y", 3),
+            ("d", other, b"z", 4),
+        ):
+            pages = self.module.PreparedPages(
+                layout, (key,), {"kv": np.array([row])}, (rid,)
+            )
+            pending[rid] = [(layout, pages, key * 16)]
+            layout.prepare.side_effect = lambda value: value
+
+        groups = self.linker._prepare_load_batch(pending)
+        self.assertEqual(
+            [(keys, pages.locations["kv"].tolist(), pages.transfers)
+             for pages, keys in groups],
+            [(b"x" * 16 + b"y" * 16, [1, 3], ("a", "c")),
+             (b"x" * 16, [2], ("b",)), (b"z" * 16, [4], ("d",))],
+        )
+
     def test_failed_layer_load_concludes_the_open_window_with_failure(self):
         section = Mock(
             prepare=Mock(return_value=Mock(keys=("page",))),
