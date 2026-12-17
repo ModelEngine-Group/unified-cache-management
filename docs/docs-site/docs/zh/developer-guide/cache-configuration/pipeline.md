@@ -36,12 +36,6 @@ persist_token_threshold: 0
 
 Cache Store 至少需要容纳 `max(1024, 2 * cache_load_exclusive_buffer_number)` 个 shard，独占缓冲数量默认是 1024。如果容量太小，初始化错误会给出至少需要多少 GiB。
 
-| 未显式设置容量时的分配路径 | 实际默认值 |
-| --- | --- |
-| 原生 Cache，启用共享缓冲 | 256 GiB |
-| 原生 Cache，`share_buffer_enable: false` | 每个 worker 32 GiB |
-| 当前 vLLM Connector，启用共享缓冲 | 128 GiB |
-
 vLLM 按每 rank 容量和本机 store 域的 worker 数计算 Cache2 预算。可通过 `cache_rank_capacity_gb` 覆盖设备默认值。为 Cache2 memfd 缓冲及模型分配预留足够的主机内存。
 
 ## 存储容量与健康检查
