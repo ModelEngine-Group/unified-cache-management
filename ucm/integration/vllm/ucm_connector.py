@@ -3487,6 +3487,15 @@ class UCMLayerWiseConnector(UCMDirectConnector):
             total_vllm_block_ids.extend(vllm_block_ids)
 
         if dump_request_ids:
+            pending = self._pending_dump_tasks
+            # Earlier batches have already reached wait_for_save().
+            if pending and pending[-1].wait_for_save_start_ms <= 0:
+                try:
+                    self._wait_pending_dump_task(pending.pop())
+                except Exception as e:
+                    logger.error_limit(
+                        f"wait for dump kv cache failed. {type(e).__name__}: {e}"
+                    )
             submitted = self._submit_layerwise_dump_task(
                 layer_id,
                 total_ucm_block_ids,
