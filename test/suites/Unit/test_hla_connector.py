@@ -333,6 +333,7 @@ def direct_load_connector(hla):
     connector._prepare_load_plan = lambda _: None
     connector.request_data = [("req", unscoped, scoped, blocks, groups)]
     connector.is_mla = True
+    connector.dcp_world_size = 1
     connector.need_load = True
     connector.layer_order = ["mla", "state"]
     connector.store = object()
@@ -450,6 +451,25 @@ def test_gqa_direct_load_keeps_all_rank_scoped_keys_in_one_task(direct_load_conn
     assert call.args[2] == [b"kv0", b"kv1", b"state@1", b"state@1"]
     assert call.kwargs == {"distribute_backend_load": False}
     connector._rank_consistency.wait_load.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "dcp_world_size,expected", [(1, [True, False]), (2, [False, False])]
+)
+def test_direct_load_disables_distribution_under_dcp(
+    direct_load_connector, dcp_world_size, expected
+):
+    connector = direct_load_connector
+    connector.dcp_world_size = dcp_world_size
+    connector._state_group_ids = {1}
+    connector._rank_consistency = SimpleNamespace(
+        submit_load=MagicMock(return_value=object()), wait_load=MagicMock()
+    )
+
+    connector.start_load_kv(SimpleNamespace())
+
+    calls = connector._rank_consistency.submit_load.call_args_list
+    assert [call.kwargs["distribute_backend_load"] for call in calls] == expected
 
 
 @pytest.mark.parametrize("layerwise", [False, True])
@@ -686,13 +706,21 @@ def test_async_direct_load_event_failure_does_not_stop_batch(direct_load_connect
 
 
 @pytest.mark.parametrize(
-    "is_mla,group_id,expected", [(True, 0, True), (True, 1, False), (False, 0, False)]
+    "is_mla,group_id,dcp_world_size,expected",
+    [
+        (True, 0, 1, True),
+        # DCP re-keys full attention per dcp rank: private keys, no sharing.
+        (True, 0, 2, False),
+        (True, 1, 1, False),
+        (False, 0, 1, False),
+    ],
 )
 def test_layerwise_load_distributes_only_shared_mla_group(
-    hla, is_mla, group_id, expected
+    hla, is_mla, group_id, dcp_world_size, expected
 ):
     connector = hla.UCMHybridLinearAttentionLayerWiseConnector()
     connector.is_mla = is_mla
+    connector.dcp_world_size = dcp_world_size
     connector.layer_order = ["layer"]
     connector.layer_to_group = {"layer": group_id}
     connector.layer_to_slot = {"layer": 0}

@@ -4171,9 +4171,11 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 ):
                     mla_count += 1
             # Load metadata puts shared MLA keys before rank-scoped state keys.
-            # A task with private keys cannot assign fills to other ranks.
+            # A task with private keys cannot assign fills to other ranks. DCP
+            # re-keys full attention per dcp rank, so those keys are private
+            # too and every rank must fill its own shard.
             for start, end, distribute_load in (
-                (0, mla_count, True),
+                (0, mla_count, self.dcp_world_size == 1),
                 (mla_count, len(scoped_ucm), False),
             ):
                 if start == end:
@@ -4279,9 +4281,11 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 ):
                     mla_count += 1
             # Load metadata puts shared MLA keys before rank-scoped state keys.
-            # A task with private keys cannot assign fills to other ranks.
+            # A task with private keys cannot assign fills to other ranks. DCP
+            # re-keys full attention per dcp rank, so those keys are private
+            # too and every rank must fill its own shard.
             for start, end, distribute_load in (
-                (0, mla_count, True),
+                (0, mla_count, self.dcp_world_size == 1),
                 (mla_count, len(scoped_ucm), False),
             ):
                 if start == end:
@@ -4718,8 +4722,12 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
                     sel_scoped,
                     [slot] * len(sel_scoped),
                     ptrs,
+                    # DCP re-keys full attention per dcp rank, so those keys
+                    # are private and every rank must fill its own shard.
                     distribute_backend_load=(
-                        self.is_mla and gid not in self._state_group_ids
+                        self.is_mla
+                        and gid not in self._state_group_ids
+                        and self.dcp_world_size == 1
                     ),
                 )
                 self.load_tasks[pair_key][request_id] = task
