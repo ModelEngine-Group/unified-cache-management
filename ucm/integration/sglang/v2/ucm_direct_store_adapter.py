@@ -1,6 +1,5 @@
 """Store V2 adapter for the SGLang direct linker."""
 
-import logging
 from array import array
 from collections import OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -61,20 +60,6 @@ def create_store(
         config["storage_backends"] = [
             path for path in storage_backends.split(":") if path
         ]
-    # Accept YAML written for the SGLang branch before the upstream renames.
-    for previous, current in (
-        ("posix_shard_bytes", "data_dir_shard_bytes"),
-        ("posix_data_trans_concurrency", "posix_io_depth"),
-        ("posix_io_direct", "io_direct"),
-        ("posix_io_timeout_ms", "timeout_ms"),
-        ("posix_open_threads", "posix_open_concurrency"),
-        ("posix_hotness_refresh", "posix_hotness_enable"),
-        ("posix_lookup_threads", "posix_lookup_concurrency"),
-        ("posix_hotness_refresh_threads", "posix_refresh_concurrency"),
-        ("posix_finalize_threads", "posix_commit_concurrency"),
-    ):
-        if previous in config:
-            config.setdefault(current, config.pop(previous))
     facts = {
         "unique_id": unique_id,
         "block_size": block_size,
@@ -177,7 +162,6 @@ class UcmStoreAdapter:
             )
             for section, transfers in expanded
         )
-        probes = [] if logger.isEnabledFor(logging.INFO) else None
         with self._scheduler.locked():
             previous = self._lookup_progress.pop(rid, None)
             resume_from = 0
@@ -192,15 +176,13 @@ class UcmStoreAdapter:
                 end = candidates[-1]
                 if policy == "trailing_pages":
                     candidates = self._lookup_trailing(
-                        probes,
-                        section.name,
                         section.block_ids(page_keys[:end]),
                         candidates,
                         tail_pages,
                     )
                 else:
                     boundary, restarted = self._lookup_prefix(
-                        probes, section, page_keys[:end], resume_from
+                        section, page_keys[:end], resume_from
                     )
                     restarted_sections += int(restarted)
                     candidates = [end for end in candidates if end <= boundary]
@@ -213,17 +195,6 @@ class UcmStoreAdapter:
                 )
                 if len(self._lookup_progress) > _LOOKUP_PROGRESS_MAX_REQUESTS:
                     self._lookup_progress.popitem(last=False)
-        if probes:
-            for section, method, hit_from_lower, hits in probes:
-                logger.info(
-                    "[CacheLookup] request_id=%s section=%s probe=%s "
-                    "hit_from_lower=%s hit_block_ids=%s",
-                    rid,
-                    section,
-                    method,
-                    hit_from_lower,
-                    ",".join(block_id.hex() for block_id in hits),
-                )
         logger.info(
             "[CacheLookup] request_id=%s query_pages=%d hit_pages=%d "
             "resume_from_pages=%d restarted_sections=%d",
@@ -235,53 +206,38 @@ class UcmStoreAdapter:
         )
         return candidates
 
-    def _probe_lookup(self, probes, section, method, block_ids):
-        result, hit_from_lower = self._scheduler.call(method, b"".join(block_ids))
-        if probes is not None:
-            if method == "lookup":
-                hits = [block_id for block_id, hit in zip(block_ids, result) if hit]
-            elif method == "lookup_on_prefix":
-                hits = block_ids[: result + 1]
-            else:
-                hits = block_ids[result : result + 1] if result >= 0 else ()
-            if hits:
-                probes.append((section, method, hit_from_lower, hits))
+    def _probe_lookup(self, method, block_ids):
+        result, _ = self._scheduler.call(method, b"".join(block_ids))
         return result
 
-    def _lookup_prefix(self, probes, section, page_keys, resume_from):
+    def _lookup_prefix(self, section, page_keys, resume_from):
         # As in the direct linker, resuming assumes pages before the checked
         # boundary are still present. An earlier eviction can surface at load.
         start = resume_from - 1 if 0 < resume_from <= len(page_keys) else 0
         index = self._probe_lookup(
-            probes,
-            section.name,
             "lookup_on_prefix",
             section.block_ids(page_keys[start:]),
         )
         restarted = start > 0 and index < 0
         if restarted:
-            index = self._probe_lookup(
-                probes, section.name, "lookup_on_prefix", section.block_ids(page_keys)
-            )
+            index = self._probe_lookup("lookup_on_prefix", section.block_ids(page_keys))
             start = 0
         return start + index + 1, restarted
 
-    def _lookup_trailing(self, probes, section, block_ids, candidates, tail_pages):
+    def _lookup_trailing(self, block_ids, candidates, tail_pages):
         if tail_pages == 1:
             # Other sections or ranks may need an earlier snapshot boundary.
             boundaries = set()
             remaining = len(block_ids)
             while remaining:
-                index = self._probe_lookup(
-                    probes, section, "lookup_on_reverse", block_ids[:remaining]
-                )
+                index = self._probe_lookup("lookup_on_reverse", block_ids[:remaining])
                 if index < 0:
                     break
                 boundaries.add(index + 1)
                 remaining = index
             return [end for end in candidates if end in boundaries]
 
-        hits = self._probe_lookup(probes, section, "lookup", block_ids)
+        hits = self._probe_lookup("lookup", block_ids)
         missing = [0]
         for hit in hits:
             missing.append(missing[-1] + int(not hit))
