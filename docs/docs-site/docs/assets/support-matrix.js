@@ -13,7 +13,7 @@
       empty: "No compatibility entries for these selections.",
       failed: "The compatibility data could not be loaded.",
       count: (n) => `${n} compatible ${n === 1 ? "model" : "models"}`,
-      hicacheScope: "HiCache is expected to work with models that SGLang can serve on H100. Coverage depends on the model variant and serving configuration.",
+      hicacheScope: "HiCache compatibility on H100 depends on the model variant and serving configuration.",
       moreVersions: "Other engine versions",
     },
     zh: {
@@ -25,7 +25,7 @@
       empty: "当前筛选条件下暂无适配记录。",
       failed: "无法加载兼容性数据。",
       count: (n) => `${n} 个适配模型`,
-      hicacheScope: "HiCache 理论上兼容 SGLang 能在 H100 上运行的模型，具体取决于模型变体及部署配置。",
+      hicacheScope: "HiCache 在 H100 上的兼容性取决于模型变体及部署配置。",
       moreVersions: "更多引擎版本",
     },
   };
@@ -47,11 +47,11 @@
     return !entry.devices || entry.devices.includes(device.id);
   }
 
-  function deviceVersions(models, device, mode, defaultVersion) {
+  function deviceVersions(models, device, mode, defaultVersions) {
     const matches = new Map();
     for (const model of models) {
       if (!supportsDevice(model, device, mode)) continue;
-      const versions = model.versions?.[mode] ?? [{version: defaultVersion}];
+      const versions = model.versions?.[mode] ?? defaultVersions.map((version) => ({version}));
       const compatible = versions
         .filter((entry) => !entry.ucmMax && supportsVersionDevice(entry, device))
         .map((entry) => ({...entry, parallel: entry.parallel ?? model.parallel}));
@@ -92,13 +92,14 @@
         if (!supportsDevice(model, device, mode)) continue;
         for (const entry of model.versions?.[mode] ?? []) {
           if (!entry.ucmMax || !supportsVersionDevice(entry, device)) continue;
+          const ucmOperator = entry.ucmMaxExclusive ? "<" : "≤";
           const name = cell("th", model.name);
           name.scope = "row";
           body ??= familyBody(table, family, 3);
           body.insertRow().append(
             name,
             cell("td", device.label),
-            cell("td", `${engineNames[mode]} ${entry.version} (UCM ≤ ${entry.ucmMax})`),
+            cell("td", `${engineNames[mode]} ${entry.version} (UCM ${ucmOperator} ${entry.ucmMax})`),
           );
         }
       }
