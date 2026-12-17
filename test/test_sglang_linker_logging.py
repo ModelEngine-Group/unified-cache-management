@@ -1,6 +1,7 @@
 """Request logging without SGLang, GPUs, native UCM or metrics exporters."""
 
 import logging
+import sys
 import threading
 import types
 from collections import OrderedDict, deque
@@ -62,9 +63,28 @@ def test_record_transfer_events_accepts_sglang_layouts(linker, layout):
     assert linker._record_transfer_events() == expected
 
 
+def test_legacy_linker_skips_async_config_imports(linker, monkeypatch):
+    monkeypatch.setattr(linker_module, "UnifiedCacheLinker", object)
+    for name in ("linker_config", "linker_factory"):
+        monkeypatch.setitem(
+            sys.modules, f"sglang.srt.mem_cache.unified_cache.{name}", None
+        )
+    assert not linker._async_lookup_enabled()
+
+
 def init_linker(linker, monkeypatch, load_mode, async_lookup):
     config = {"load_mode": load_mode, "prefetch_async_lookup": async_lookup}
     parse = Mock(return_value=(load_mode, "timeout", async_lookup, {}))
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.mem_cache.unified_cache.linker_config",
+        types.SimpleNamespace(parse_linker_load_options=parse),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.mem_cache.unified_cache.linker_factory",
+        types.SimpleNamespace(get_startup_linker_config=lambda: config),
+    )
     pools = types.SimpleNamespace(entry_map={}, num_layers=1, rank_replicated=False)
     for name, value in {
         "Future": Future,
@@ -72,8 +92,7 @@ def init_linker(linker, monkeypatch, load_mode, async_lookup):
         "Queue": Queue,
         "OrderedDict": OrderedDict,
         "deque": deque,
-        "get_startup_linker_config": lambda: config,
-        "parse_linker_load_options": parse,
+        "UnifiedCacheLinker": types.SimpleNamespace(prefetch_async_lookup=False),
         "resolve_hybrid_device_pool_group": lambda **kwargs: pools,
         "get_parallel": lambda: types.SimpleNamespace(tp_size=1),
         "torch": types.SimpleNamespace(distributed=Mock(is_available=lambda: False)),

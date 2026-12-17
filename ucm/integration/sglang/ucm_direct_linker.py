@@ -27,8 +27,6 @@ from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
     DevicePoolEntry,
     resolve_hybrid_device_pool_group,
 )
-from sglang.srt.mem_cache.unified_cache.linker_config import parse_linker_load_options
-from sglang.srt.mem_cache.unified_cache.linker_factory import get_startup_linker_config
 from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
     LayerWiseLoadCounter,
     UnifiedCacheLinker,
@@ -272,6 +270,17 @@ class UcmDirectLinker(UnifiedCacheLinker):
             raise
 
     def _async_lookup_enabled(self) -> bool:
+        # Older SGLang releases lack the async option and its config helpers.
+        if not hasattr(UnifiedCacheLinker, "prefetch_async_lookup"):
+            return False
+
+        from sglang.srt.mem_cache.unified_cache.linker_config import (
+            parse_linker_load_options,
+        )
+        from sglang.srt.mem_cache.unified_cache.linker_factory import (
+            get_startup_linker_config,
+        )
+
         # The dynamic factory assigns these options only after construction.
         load_mode, _, async_lookup, _ = parse_linker_load_options(
             get_startup_linker_config()
