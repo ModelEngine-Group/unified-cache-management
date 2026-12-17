@@ -140,7 +140,7 @@ class UCMBlendConnector(UCMDirectConnector):
             )
 
         super().__init__(vllm_config, role)
-        if role == KVConnectorRole.SCHEDULER:
+        if role == KVConnectorRole.SCHEDULER and self._allows_unstaged_load_guard():
             # Chunk reuse driven by Blend has no staged publication adapter.
             self._unprotected_load_requests = set()
         ucm_sparse_config = self.launch_config.get("ucm_sparse_config", [])

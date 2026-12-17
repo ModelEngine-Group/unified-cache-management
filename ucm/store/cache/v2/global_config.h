@@ -50,7 +50,6 @@ namespace UC::Cache2 {
 
 struct Config {
     StoreV1* storeBackend{};
-    bool sharedQuarantine{false};
     std::string uniqueId{};
     int32_t deviceId{-1};
     std::vector<size_t> tensorSizes{};
@@ -100,7 +99,6 @@ struct Config {
     {
         Config config;
         dict.Get("store_backend", config.storeBackend);
-        dict.Get("posix_shared_quarantine", config.sharedQuarantine);
         dict.Get("unique_id", config.uniqueId);
         dict.GetNumber("device_id", config.deviceId);
         size_t tensorSize = 0;

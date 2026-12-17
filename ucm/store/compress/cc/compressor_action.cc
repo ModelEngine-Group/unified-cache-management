@@ -1,9 +1,7 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 #include "compressor_action.h"
-#include <algorithm>
 #include <chrono>
-#include <exception>
 #include <pthread.h>
 #include <queue>
 #include "logger/logger.h"
@@ -15,10 +13,9 @@ CompressorAction::~CompressorAction()
     // 后续改多线程需要在这销毁线程
 }
 
-Status CompressorAction::Setup(const Config& config, HashSet<Detail::TaskHandle>* failures)
+Status CompressorAction::Setup(const Config& config)
 {
     backend_ = config.storeBackend;
-    failures_ = failures;
     shardSize_ = config.shardSize;
     decompressThreadNum = config.decompressThreadNum;
 
@@ -34,14 +31,13 @@ Status CompressorAction::Setup(const Config& config, HashSet<Detail::TaskHandle>
     }
 
     // init thread pool
-    if (!dump_pool_.SetNWorker(std::max<size_t>(1, config.streamNumber / 2))
-             .SetWorkerFn([this](auto& ct, auto&) { Execute(ct, true); })
-             .Run() ||
-        !load_pool_.SetNWorker(std::max<size_t>(1, decompressThreadNum))
-             .SetWorkerFn([this](auto& ct, auto&) { Execute(ct, false); })
-             .Run()) {
-        return Status::Error("Failed to start compressor workers.");
-    }
+    dump_pool_.SetNWorker(config.streamNumber >> 1)
+        .SetWorkerFn([this](auto& ct, auto&) { Compress_Dump(ct); })
+        .Run();
+
+    load_pool_.SetNWorker(decompressThreadNum)
+        .SetWorkerFn([this](auto& ct, auto&) { Compress_Load(ct); })
+        .Run();
 
     UC_DEBUG("Compressor Setup OK | load_threads: {}, shard_size: {} B", decompressThreadNum,
              shardSize_);
@@ -63,60 +59,112 @@ void CompressorAction::Push(TaskPtr task, WaiterPtr waiter)
     }
 }
 
-void CompressorAction::Execute(CompressTask& ct, bool dump)
+void CompressorAction::Compress_Load(CompressTask& ct)
 {
-    try {
-        ct.task->status = dump ? Compress_Dump(ct) : Compress_Load(ct);
-    } catch (const std::exception& error) {
-        ct.task->status = Status::Error(error.what());
-    }
-    if (ct.task->status.Failure()) { failures_->Insert(ct.task->id); }
-    ct.waiter->Done();
-}
-
-Status CompressorAction::Compress_Load(CompressTask& ct)
-{
-    auto result = backend_->Load(ct.task->desc);
-    if (!result) { return result.Error(); }
-    const auto status = backend_->Wait(result.Value());
-    if (status.Failure() || ratio == R1) { return status; }
-    for (const auto& shard : ct.task->desc) {
-        const auto error =
-            TunstallDecompressBF16Inplace(static_cast<uint8_t*>(shard.addrs[0]), shardSize_ / 2);
-        if (error != 0) {
-            UC_ERROR("Failed to decompress cache shard({}): {}.", shard.index, error);
-            return Status::NotFound();
-        }
-    }
-    return Status::OK();
-}
-
-Status CompressorAction::Compress_Dump(CompressTask& ct)
-{
-    if (ct.task->desc.empty()) { return Status::OK(); }
+    UC_DEBUG("COMPRESS LOAD START | task_id: {}", ct.task->id);
     if (ratio == R1) {
-        auto result = backend_->Dump(std::move(ct.task->desc));
-        return result ? backend_->Wait(result.Value()) : result.Error();
+        auto result = backend_->Load(std::move(ct.task->desc));
+        backend_->Wait(result.Value());
+    } else {
+        auto result = backend_->Load(ct.task->desc);
+        if (result.Value() > 0) { backend_->Wait(result.Value()); }
+
+        const auto& shards = ct.task->desc;
+        UC_DEBUG("COMPRESS LOAD | shards_count: {}", shards.size());
+
+        for (size_t i = 0; i < shards.size(); ++i) {
+            if (ratio == R200) {
+                size_t n_bf16 = shardSize_ >> 1;
+                int err = TunstallDecompressBF16Inplace(static_cast<uint8_t*>(shards[i].addrs[0]),
+                                                        n_bf16);
+                if (err != 0) {
+                    UC_ERROR("COMPRESS LOAD FAILED | shard: {}, error: {}", shards[i].index, err);
+                    continue;
+                }
+                UC_DEBUG("COMPRESS LOAD | shard: {}, done, decompressed_size: {}", shards[i].index,
+                         shardSize_);
+            } else {
+                UC_ERROR("COMPRESS LOAD FAILED | shard: {}, unsupported ratio", shards[i].index);
+            }
+        }
     }
 
-    const auto& desc = ct.task->desc;
-    MemoryPool buffers(shardSize_ + 4096, desc.size());
-    Detail::TaskDesc backendDesc;
-    backendDesc.brief = desc.brief;
-    backendDesc.memoryType = Detail::TaskDesc::MemoryType::DDR;
-    backendDesc.reserve(desc.size());
-    for (const auto& shard : desc) {
-        auto* compressed = static_cast<uint8_t*>(buffers.allocate());
-        auto* input = static_cast<const uint16_t*>(shard.addrs[0]);
-        const auto error = TunstallCompressBF16(compressed, input, shardSize_ / 2);
-        if (error != 0) {
-            UC_ERROR("Failed to compress cache shard({}): {}.", shard.index, error);
-            return Status::Error();
+    ct.waiter->Done();
+    UC_DEBUG("COMPRESS LOAD END | task_id: {}", ct.task->id);
+}
+
+void CompressorAction::Compress_Dump(CompressTask& ct)
+{
+    UC_DEBUG("COMPRESS DUMP START | task_id: {}", ct.task->id);
+
+    if (ratio == R1) {
+        const auto n = ct.task->desc.size();
+        if (n > 0) { backend_->Dump(std::move(ct.task->desc)); }
+    } else {
+        const auto& desc = ct.task->desc;
+        if (desc.empty()) {
+            UC_ERROR("COMPRESS DUMP FAILED | task_id: {}, desc is empty", ct.task->id);
+            ct.waiter->Done();
+            return;
         }
-        backendDesc.push_back({shard.owner, shard.index, {compressed}, shard.generation});
+
+        size_t srcSize = shardSize_;
+        size_t compBufSize = srcSize + 4096;
+
+        Detail::TaskDesc backendDesc;
+        backendDesc.brief = ct.task->desc.brief;
+        backendDesc.memoryType = Detail::TaskDesc::MemoryType::DDR;
+        std::vector<void*> blockToFree;
+        std::unique_ptr<MemoryPool> dump_memoryPool_ =
+            std::make_unique<MemoryPool>(compBufSize, ct.task->desc.size());
+
+        for (const UC::Detail::Shard& s : desc) {
+            UC_DEBUG("COMPRESS DUMP | task_id: {}, shard: {}, compressing...", ct.task->id,
+                     s.index);
+
+            uint8_t* compBuf = static_cast<uint8_t*>(dump_memoryPool_->allocate());
+            uint16_t* src = static_cast<uint16_t*>(s.addrs[0]);
+
+            size_t compBytes = 0;
+            bool ok = true;
+            if (ratio == R200) {
+                size_t n_bf16 = shardSize_ >> 1;
+                int err = TunstallCompressBF16(compBuf, src, n_bf16);
+                if (err != 0) [[unlikely]] {
+                    UC_ERROR("COMPRESS DUMP FAILED | task_id: {}, shard: {}, error: {}",
+                             ct.task->id, s.index, err);
+                    ok = false;
+                }
+                compBytes = n_bf16;
+            } else {
+                UC_ERROR("COMPRESS DUMP FAILED | task_id: {}, shard: {}, unsupported ratio",
+                         ct.task->id, s.index);
+                ok = false;
+            }
+
+            if (!ok) {
+                dump_memoryPool_->deallocate({compBuf});
+                continue;
+            }
+
+            std::vector<void*> _addrs{static_cast<void*>(compBuf)};
+
+            backendDesc.push_back(Detail::Shard{s.owner, s.index, _addrs});
+
+            UC_DEBUG("COMPRESS DUMP | shard: {}, done, compressed_size: {}", s.index, compBytes);
+            blockToFree.push_back(static_cast<void*>(compBuf));
+        }
+
+        auto res = backend_->Dump(std::move(backendDesc));
+
+        if (!blockToFree.empty() && res.Value() > 0) {
+            backend_->Wait(res.Value());
+            dump_memoryPool_->deallocate(blockToFree);
+        }
     }
-    auto result = backend_->Dump(std::move(backendDesc));
-    return result ? backend_->Wait(result.Value()) : result.Error();
+
+    ct.waiter->Done();
+    UC_DEBUG("COMPRESS DUMP END | task_id: {}", ct.task->id);
 }
 
 }  // namespace UC::Compressor

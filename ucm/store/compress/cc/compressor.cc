@@ -83,11 +83,6 @@ Status Compressor::Setup(const Detail::Dictionary& config)
 
 std::string Compressor::Readme() const { return "Compressor"; }
 
-Detail::ReadView Compressor::GetReadView(const Detail::BlockId& key) const
-{
-    return impl_->backend->GetReadView(key);
-}
-
 Expected<std::vector<uint8_t>> Compressor::Lookup(const Detail::BlockId* blocks, size_t num)
 {
     auto res = impl_->backend->Lookup(blocks, num);

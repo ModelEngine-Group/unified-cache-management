@@ -73,7 +73,6 @@ class DumpQ {
     TaskIdSet* failureSet_{nullptr};
     BufferT* buffer_{nullptr};
     StoreV1* backend_{nullptr};
-    bool sharedQuarantine_{false};
     int32_t deviceId_{-1};
     size_t streamNumber_{1};
     bool sdmaDirect_{false};
@@ -99,7 +98,6 @@ public:
         failureSet_ = failureSet;
         buffer_ = buffer;
         backend_ = config.storeBackend;
-        sharedQuarantine_ = backend_ && config.sharedQuarantine;
         deviceId_ = config.deviceId;
         streamNumber_ = config.EffectiveStreamNumber();
         sdmaDirect_ = config.sdmaDirect;
@@ -221,10 +219,8 @@ private:
         if (backend_ != nullptr) { backendDesc.reserve(task->desc.size()); }
         for (auto& shard : task->desc) {
             const auto remaining = RemainingTimeout(waiter);
-            const auto view = sharedQuarantine_ ? backend_->GetReadView(shard.owner)
-                                               : Detail::ReadView{shard.owner};
             auto handleRes =
-                buffer_->Get(view.cacheKey, shard.index, false, kInvalid, remaining, true);
+                buffer_->Get(shard.owner, shard.index, false, kInvalid, remaining, true);
             if (!handleRes) [[unlikely]] {
                 UC_ERROR("Failed({}) to acquire cache buffer slot for dump task({}) shard({}).",
                          handleRes.Error(), task->id, shard.index);

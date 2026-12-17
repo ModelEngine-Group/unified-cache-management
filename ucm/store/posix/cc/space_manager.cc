@@ -180,9 +180,7 @@ Status SpaceManager::LookupOnBackends(const std::function<Status(size_t backendI
 
 uint8_t SpaceManager::LookupBlock(const Detail::BlockId* block, size_t backendIndex)
 {
-    const auto& backend = backendMgr_.Backends()[backendIndex];
-    if (!layout_.GetReadView(backend, *block).available) { return false; }
-    const auto& path = layout_.ArchivedFilePath(backend, *block);
+    const auto& path = layout_.ArchivedFilePath(backendMgr_.Backends()[backendIndex], *block);
     PosixFile file{path};
     constexpr auto mode =
         PosixFile::AccessMode::EXIST | PosixFile::AccessMode::READ | PosixFile::AccessMode::WRITE;

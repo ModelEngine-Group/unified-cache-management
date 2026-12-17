@@ -39,11 +39,6 @@ namespace UC::Detail {
 using BlockId = std::array<std::byte, 16>; /* 16-byte block hash */
 using TaskHandle = std::size_t;            /* Opaque task token (0 = invalid) */
 
-struct ReadView {
-    BlockId cacheKey;
-    bool available{true};
-};
-
 /**
  * @brief Hasher of BlockId
  */

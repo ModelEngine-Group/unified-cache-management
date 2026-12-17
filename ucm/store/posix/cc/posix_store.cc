@@ -39,7 +39,6 @@ namespace UC::PosixStore {
 class PosixStore : public StoreV1 {
     struct StagedBlock {
         uint64_t generation;
-        uint64_t quarantineEpoch{0};
         std::unordered_set<size_t> submitted{};
         size_t outstanding{0};
         bool failed{false};
@@ -81,20 +80,9 @@ public:
     {
         return spaceMgr_.GetBackendManager()->BackendCount() == 1;
     }
-    Detail::ReadView GetReadView(const Detail::BlockId& key) const override
-    {
-        return spaceMgr_.GetLayout()->GetReadView(
-            spaceMgr_.GetBackendManager()->Backends().front(), key);
-    }
-    Status QuarantineBlock(const Detail::BlockId& key, uint64_t epoch) override
-    {
-        return spaceMgr_.GetLayout()->QuarantineBlock(
-            spaceMgr_.GetBackendManager()->Backends().front(), key, epoch);
-    }
     Status FinishStagedDump(const Detail::BlockId& key, uint64_t generation, bool commit) override
     {
         if (!SupportsStagedDump() || generation == 0) { return Status::Unsupported(); }
-        uint64_t quarantineEpoch = 0;
         {
             std::lock_guard lock{stagedMutex_};
             const auto found = stagedBlocks_.find(key);
@@ -107,14 +95,13 @@ public:
                     return Status::InvalidParam("staged dump is incomplete");
                 }
                 block.finalizing = true;
-                quarantineEpoch = block.quarantineEpoch;
             } else if (commit) {
                 return Status::NotFound();
             }
         }
         const auto& backends = spaceMgr_.GetBackendManager()->Backends();
-        const auto status = spaceMgr_.GetLayout()->FinishStagedFile(
-            backends.front(), key, generation, commit, quarantineEpoch);
+        const auto status =
+            spaceMgr_.GetLayout()->FinishStagedFile(backends.front(), key, generation, commit);
         if (status.Failure()) {
             UC_ERROR("Failed({}) to finalize staged dump generation({}), commit={}.", status,
                      generation, commit);
@@ -224,21 +211,13 @@ private:
         if (!SupportsStagedDump()) { return Status::Unsupported(); }
         std::vector<Detail::BlockId> keys;
         keys.reserve(task.size());
-        std::vector<uint64_t> epochs;
-        epochs.reserve(task.size());
-        const auto& backend = spaceMgr_.GetBackendManager()->Backends().front();
-        for (const auto& shard : task) {
-            epochs.push_back(spaceMgr_.GetLayout()->QuarantineEpoch(backend, shard.owner));
-        }
         {
             std::lock_guard lock{stagedMutex_};
-            for (size_t i = 0; i < task.size(); ++i) {
-                const auto& shard = task[i];
+            for (const auto& shard : task) {
                 auto& block =
-                    stagedBlocks_.try_emplace(shard.owner, StagedBlock{shard.generation, epochs[i]})
+                    stagedBlocks_.try_emplace(shard.owner, StagedBlock{shard.generation})
                         .first->second;
-                if (shard.generation != block.generation || epochs[i] != block.quarantineEpoch ||
-                    block.finalizing ||
+                if (shard.generation != block.generation || block.finalizing ||
                     shard.index >= shardsPerBlock_ || !block.submitted.insert(shard.index).second) {
                     CompleteStaged(keys, false);
                     return Status::InvalidParam("conflicting staged dump shard");
@@ -291,7 +270,6 @@ private:
         inConfig.Get("io_direct", config.ioDirect);
         inConfig.GetNumber("posix_aio_queue_depth", config.aioQueueDepth);
         inConfig.GetNumber("posix_load_handle_cache_size", config.loadHandleCacheSize);
-        inConfig.Get("posix_shared_quarantine", config.sharedQuarantine);
         inConfig.Get("cpu_affinity_cores", config.cpuAffinityCores);
         inConfig.GetNumber("posix_data_trans_concurrency", config.dataTransConcurrency);
         inConfig.GetNumber("posix_lookup_concurrency", config.lookupConcurrency);
@@ -334,9 +312,6 @@ private:
     {
         if (config.storageBackends.empty()) {
             return Status::InvalidParam("invalid storage backends");
-        }
-        if (config.sharedQuarantine && config.storageBackends.size() != 1) {
-            return Status::InvalidParam("shared quarantine requires one Posix backend");
         }
         if (config.deviceId < -1) {
             return Status::InvalidParam("invalid device({})", config.deviceId);

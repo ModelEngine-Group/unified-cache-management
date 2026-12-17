@@ -41,7 +41,6 @@ struct Config {
     bool ioDirect{true};
     size_t aioQueueDepth{1024};
     size_t loadHandleCacheSize{0};
-    bool sharedQuarantine{false};
     std::vector<ssize_t> cpuAffinityCores{};
     size_t dataTransConcurrency{128};
     size_t lookupConcurrency{16};

@@ -14,8 +14,6 @@ ucm_connectors:
     ucm_connector_config:
       store_pipeline: "Cache|Posix"
       storage_backends: "/mnt/test"
-      # Enable across all engines sharing one Posix backend to persist bad-key isolation.
-      # posix_shared_quarantine: true
       # Cache capacity in GiB per DP replica for external load balancing
       # (launched with --data-parallel-rank) and Dense models (e.g. Qwen3.8-27B).
       # Set it to 160 / the number of DP replicas on this node.

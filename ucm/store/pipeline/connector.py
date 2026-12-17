@@ -23,7 +23,6 @@
 # SOFTWARE.
 #
 import array
-import uuid
 import copy
 import ctypes
 import importlib
@@ -97,14 +96,8 @@ class UcmPipelineStore(UcmKVStoreBaseV1):
 
     def __init__(self, config: Dict[str, object]) -> None:
         super().__init__(config)
-        pipeline = config["store_pipeline"]
-        self.supports_shared_quarantine = config.get("posix_shared_quarantine", False) is True
-        if self.supports_shared_quarantine and pipeline not in (
-            "Cache|Posix", "Cache|Compress|Posix", "Posix"
-        ):
-            raise ValueError("Shared quarantine requires a supported Posix pipeline.")
         self.store_ = ucmpipelinestore.PipelineStore()
-        builder = UcmPipelineStoreBuilder.get(pipeline)
+        builder = UcmPipelineStoreBuilder.get(config["store_pipeline"])
         if builder is None:
             raise ValueError(f"unknown store pipeline: {config['store_pipeline']}")
         builder(config, self.store_)
@@ -215,11 +208,6 @@ class UcmPipelineStore(UcmKVStoreBaseV1):
     def finish_staged_files(self, block_ids, generation, commit):
         ids = np.frombuffer(b"".join(block_ids), dtype=np.uint8)
         return self.store_.FinishStagedFiles(ids, generation, commit)
-
-    def quarantine_blocks(self, block_ids):
-        ids = np.frombuffer(b"".join(block_ids), dtype=np.uint8)
-        epoch = int.from_bytes(uuid.uuid4().bytes[:8], "big") or 1
-        self.store_.QuarantineBlocks(ids, epoch)
 
     def check(self, task: Task) -> bool:
         return self.store_.Check(task.task_id)

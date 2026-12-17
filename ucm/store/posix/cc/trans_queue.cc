@@ -209,7 +209,6 @@ Status TransQueue::S2H(IoUnit& ios)
 {
     const auto backendIndex = ios.task->backendIndex;
     const auto& backend = (*backends_)[backendIndex];
-    if (!layout_->GetReadView(backend, ios.shard.owner).available) { return Status::NotFound(); }
     const auto& path = layout_->ArchivedFilePath(backend, ios.shard.owner);
     auto borrowed = loadHandles_.GetOrOpen(ios.shard.owner, backendIndex, path);
     if (!borrowed.Valid()) [[unlikely]] {

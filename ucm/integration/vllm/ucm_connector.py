@@ -1869,7 +1869,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
             and (
                 pipeline == "Cache"
                 or (
-                    pipeline in ("Cache|Posix", "Cache|Compress|Posix")
+                    pipeline == "Cache|Posix"
                     and len(backends) == 1
                 )
             )
@@ -1879,6 +1879,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
             if role == KVConnectorRole.SCHEDULER
             and self._supports_staged_publication()
             and not self._use_staged_dump
+            and self._allows_unstaged_load_guard()
             else None
         )
         if self._use_staged_dump and role == KVConnectorRole.SCHEDULER:
@@ -1895,6 +1896,10 @@ class UCMDirectConnector(KVConnectorBase_V1):
 
     def _supports_staged_publication(self) -> bool:
         return type(self) in (UCMDirectConnector, UCMLayerWiseConnector, UCMCPConnector)
+
+    def _allows_unstaged_load_guard(self) -> bool:
+        config = self.connector_configs[0].get("ucm_connector_config", {})
+        return config.get("store_pipeline") != "Cache|Compress|Posix"
 
     def get_block_size(self) -> int:
         return self.block_size

@@ -23,7 +23,6 @@ public:
     Expected<Detail::TaskHandle> Dump(Detail::TaskDesc task) override;
     Expected<bool> Check(Detail::TaskHandle taskId) override;
     Status Wait(Detail::TaskHandle taskId) override;
-    Detail::ReadView GetReadView(const Detail::BlockId& key) const override;
 
 private:
     std::shared_ptr<CompressorImpl> impl_;

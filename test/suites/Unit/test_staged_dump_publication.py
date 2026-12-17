@@ -330,6 +330,25 @@ class StagedDumpPublicationTest(unittest.TestCase):
         namespace["_skip_unprotected_dumps"](connector, {}, {"failed"})
         self.assertEqual(connector._unprotected_load_requests, set())
 
+    def test_compressed_pipeline_keeps_its_existing_dump_policy(self):
+        source = _SOURCE.with_name("ucm_connector.py")
+        tree = ast.parse(source.read_text(encoding="utf-8"))
+        direct = next(node for node in tree.body if getattr(node, "name", "") == "UCMDirectConnector")
+        guard = next(
+            node
+            for node in direct.body
+            if getattr(node, "name", "") == "_allows_unstaged_load_guard"
+        )
+        namespace = {}
+        exec(compile(ast.Module(body=[guard], type_ignores=[]), str(source), "exec"), namespace)
+        config = {"store_pipeline": "Cache|Compress|Posix"}
+        connector = SimpleNamespace(
+            connector_configs=[{"ucm_connector_config": config}]
+        )
+        self.assertFalse(namespace["_allows_unstaged_load_guard"](connector))
+        config["store_pipeline"] = "Mooncake"
+        self.assertTrue(namespace["_allows_unstaged_load_guard"](connector))
+
     def test_cp_keeps_all_dcp_partitions_fenced_until_each_writer_reports(self):
         source = _SOURCE.with_name("ucm_connector.py")
         tree = ast.parse(source.read_text(encoding="utf-8"))

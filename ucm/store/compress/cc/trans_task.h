@@ -27,7 +27,6 @@
 #include <atomic>
 #include <cstdint>
 #include <string>
-#include "status/status.h"
 #include "type/types.h"
 
 namespace UC::Compressor {
@@ -40,7 +39,6 @@ public:
     Detail::TaskHandle id{0};
     Type type{Type::DUMP};
     Detail::TaskDesc desc;
-    Status status{Status::OK()};
 
 public:
     TransTask(Type type, Detail::TaskDesc desc) : id{NextId()}, type{type}, desc{std::move(desc)} {}

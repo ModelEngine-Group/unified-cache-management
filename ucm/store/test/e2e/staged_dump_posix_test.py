@@ -23,8 +23,7 @@ SHARD_SIZE = 4096
 
 
 def create_store(
-    directory, pipeline, engine, layout, shards, device_id=0, unique_id=None, ranks=1,
-    shared_quarantine=False,
+    directory, pipeline, engine, layout, shards, device_id=0, unique_id=None, ranks=1
 ):
     return UcmPipelineStore(
         {
@@ -34,14 +33,12 @@ def create_store(
             "posix_capacity_gb": 1,
             "posix_gc_enable": False,
             "posix_load_handle_cache_size": 16,
-            "posix_shared_quarantine": shared_quarantine,
             "device_id": device_id,
             "local_rank_size": ranks,
             "tensor_layout": layout,
             "share_buffer_enable": layout == "mla",
             "unique_id": unique_id or secrets.token_hex(8),
             "tensor_size_list": [SHARD_SIZE],
-            "compress_ratio": 32,
             "block_size": SHARD_SIZE * shards,
             "shard_size": SHARD_SIZE,
             "cache_buffer_capacity_gb": 1,
@@ -125,40 +122,6 @@ def run(engine, layout, shards):
         cold = create_store(root, "Cache|Posix", engine, layout, shards)
         read_cold_cache(cold, key, shards, 19)
         del cold, posix
-
-
-def run_shared_quarantine(engine, pipeline):
-    with tempfile.TemporaryDirectory() as root:
-        writer = create_store(root, pipeline, engine, "mla", 2, shared_quarantine=True)
-        reader = create_store(root, pipeline, engine, "mla", 2, shared_quarantine=True)
-        posix = create_store(root, "Posix", engine, "mla", 2, shared_quarantine=True)
-        key = secrets.token_bytes(16)
-        seed = stage(writer, key, 1, 3, 2)
-        assert writer.finish_staged_files([key], 1, True)
-        for ticket in reversed(seed):
-            ticket.finish(True)
-        read_cold_cache(reader, key, 2, 3)
-        read_posix(posix, key, 2, 3)
-
-        obsolete = stage(writer, key, 2, 7, 2)
-        writer.quarantine_blocks([key])
-        assert not reader.lookup([key])[0], "an independent Cache still served the old key"
-        assert not posix.lookup([key])[0]
-        assert not writer.finish_staged_files([key], 2, True)
-        assert writer.finish_staged_files([key], 2, False)
-        for ticket in obsolete:
-            ticket.finish(False)
-
-        restarted = create_store(root, pipeline, engine, "mla", 2, shared_quarantine=True)
-        assert not restarted.lookup([key])[0], "quarantine did not survive Store restart"
-        healed = stage(writer, key, 3, 19, 2)
-        assert writer.finish_staged_files([key], 3, True)
-        for ticket in reversed(healed):
-            ticket.finish(True)
-        assert reader.lookup([key])[0]
-        read_cold_cache(reader, key, 2, 19)
-        read_cold_cache(restarted, key, 2, 19)
-        read_posix(posix, key, 2, 19)
 
 
 def serve_rank(pipe, root, engine, layout, shards, device_id, key, cache_id):
@@ -328,18 +291,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--engine", choices=("aio", "psync"), required=True)
     parser.add_argument("--devices", type=int, nargs=2, metavar=("RANK0", "RANK1"))
-    parser.add_argument(
-        "--shared-quarantine",
-        choices=("Cache|Posix", "Cache|Compress|Posix"),
-        metavar="PIPELINE",
-        help="verify durable quarantine and recovery across independent Store instances",
-    )
     args = parser.parse_args()
     if args.devices is not None and args.devices[0] % 2 == args.devices[1] % 2:
         parser.error("use CUDA_VISIBLE_DEVICES to map the test GPUs to local CUDA indices 0 and 1")
-    if args.shared_quarantine:
-        run_shared_quarantine(args.engine, args.shared_quarantine)
-        raise SystemExit(0)
     for tensor_layout in ("mla", "gqa"):
         for shard_count in (1, 2):
             if args.devices is None:
