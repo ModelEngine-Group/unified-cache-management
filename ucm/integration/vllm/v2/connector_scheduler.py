@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from itertools import count
 from typing import TYPE_CHECKING
+
+import numpy as np
 
 from ucm.integration.vllm.request_hasher import RequestHasher
 from ucm.logger import init_logger
@@ -25,6 +28,7 @@ from .store_client import (
     JOB_ID_STRIDE,
     PreparedJob,
     StoreSchedulerClient,
+    log_store_failure,
 )
 
 if TYPE_CHECKING:
@@ -72,6 +76,24 @@ def _dump_plan_block_ids(plan: UCMDispatchPlan) -> tuple[int, ...]:
             if block_id > 0:
                 seen.setdefault(block_id, None)
     return tuple(seen)
+
+
+def _filter_dump_plan(plan: UCMDispatchPlan, keep_mask: np.ndarray) -> UCMDispatchPlan:
+    """Narrow a dump plan to the chunks accepted by Store PrepareDump."""
+    chunk_count = len(plan.ucm_keys)
+    return replace(
+        plan,
+        ucm_keys=tuple(
+            key for key, keep in zip(plan.ucm_keys, keep_mask, strict=True) if keep
+        ),
+        token_starts=plan.token_starts[keep_mask],
+        vllm_block_ids_by_group=tuple(
+            np.asarray(group_block_ids, dtype=np.uint64)
+            .reshape(chunk_count, -1)[keep_mask]
+            .reshape(-1)
+            for group_block_ids in plan.vllm_block_ids_by_group
+        ),
+    )
 
 
 @dataclass
@@ -234,10 +256,14 @@ class UCMConnectorScheduler:
         if external_hit_tokens > 0 and prefetch_keys:
             try:
                 accepted_keys = self._store_scheduler.prepare_prefetch(prefetch_keys)
-            except Exception:
-                logger.warning(
-                    "UCM PreparePrefetch failed; using demand load for this request",
-                    exc_info=True,
+            except Exception as exc:
+                log_store_failure(
+                    logger,
+                    exc,
+                    "UCM PreparePrefetch failed for request %s; using demand load",
+                    request_id,
+                    client=self._store_scheduler,
+                    level=logging.WARNING,
                 )
             else:
                 if accepted_keys:
@@ -363,8 +389,14 @@ class UCMConnectorScheduler:
                 # must also hit at the new position.
                 if end == previous_end or len(boundary_groups) == 1:
                     break
-        except Exception:
-            logger.warning("UCM lookup failed; recomputing this request", exc_info=True)
+        except Exception as exc:
+            log_store_failure(
+                logger,
+                exc,
+                "UCM lookup failed; recomputing this request",
+                client=self._store_scheduler,
+                level=logging.WARNING,
+            )
             return 0, ()
         if end <= 0:
             if fa_end and boundary_ends:
@@ -411,46 +443,69 @@ class UCMConnectorScheduler:
             self._undispatched_prefetch_jobs[prepared_job.job_id] = pending_job
         return prepared_job
 
-    def _prepare_plan_job(
-        self,
-        request_id: str,
-        plan: UCMDispatchPlan,
-        operation: JobOperation,
-    ) -> PreparedJob | None:
-        ucm_keys = plan.ucm_keys
-        pinned_block_ids: tuple[int, ...] = ()
-        if operation is JobOperation.DUMP:
-            pinned_block_ids = _dump_plan_block_ids(plan)
-            if pinned_block_ids and self._gpu_block_pool is None:
-                raise RuntimeError(
-                    "GPU block pool must be bound before scheduling async dump jobs"
-                )
+    def _prepare_load_plan(
+        self, request_id: str, plan: UCMDispatchPlan
+    ) -> UCMDispatchPlan:
         job_id = self._allocate_job_id()
         try:
-            if operation is JobOperation.LOAD:
-                self._store_scheduler.prepare_load(ucm_keys)
-            else:
-                self._store_scheduler.prepare_dump(ucm_keys)
-        except Exception:
-            logger.warning(
-                "UCM Prepare%s failed for request %s, job %d",
-                operation.value,
+            self._store_scheduler.prepare_load(plan.ucm_keys)
+        except Exception as exc:
+            log_store_failure(
+                logger,
+                exc,
+                "UCM PrepareLoad failed for request %s, job %d, policy %s",
                 request_id,
                 job_id,
-                exc_info=True,
+                plan.restore_policy.value,
+                client=self._store_scheduler,
+            )
+            return replace(plan, prepared_job=None)
+        prepared_job = self._track_prepared_job(
+            job_id, JobOperation.LOAD, request_id, plan.ucm_keys
+        )
+        return replace(plan, prepared_job=prepared_job)
+
+    def _prepare_dump_plan(
+        self, request_id: str, plan: UCMDispatchPlan
+    ) -> UCMDispatchPlan | None:
+        pinned_block_ids = _dump_plan_block_ids(plan)
+        if pinned_block_ids and self._gpu_block_pool is None:
+            raise RuntimeError(
+                "GPU block pool must be bound before scheduling async dump jobs"
+            )
+        job_id = self._allocate_job_id()
+        try:
+            accept_mask = self._store_scheduler.prepare_dump(plan.ucm_keys)
+        except Exception as exc:
+            log_store_failure(
+                logger,
+                exc,
+                "UCM PrepareDump failed for request %s, job %d, policy %s",
+                request_id,
+                job_id,
+                plan.restore_policy.value,
+                client=self._store_scheduler,
+                level=logging.WARNING,
             )
             return None
+        keep_mask = np.frombuffer(accept_mask, dtype=np.uint8) != 0
+        if not keep_mask.any():
+            return None
+        if not keep_mask.all():
+            plan = _filter_dump_plan(plan, keep_mask)
+            pinned_block_ids = _dump_plan_block_ids(plan)
         if pinned_block_ids:
             self._gpu_block_pool.touch(
                 [self._gpu_block_pool.blocks[block_id] for block_id in pinned_block_ids]
             )
-        return self._track_prepared_job(
+        prepared_job = self._track_prepared_job(
             job_id,
-            operation,
+            JobOperation.DUMP,
             request_id,
-            ucm_keys,
+            plan.ucm_keys,
             pinned_block_ids=pinned_block_ids,
         )
+        return replace(plan, prepared_job=prepared_job)
 
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput
@@ -461,8 +516,14 @@ class UCMConnectorScheduler:
         metadata = UCMConnectorMetadata()
         try:
             offload_keys = self._store_scheduler.prepare_offload()
-        except Exception:
-            logger.warning("UCM PrepareOffload failed; will retry later", exc_info=True)
+        except Exception as exc:
+            log_store_failure(
+                logger,
+                exc,
+                "UCM PrepareOffload failed; will retry later",
+                client=self._store_scheduler,
+                level=logging.WARNING,
+            )
         else:
             if offload_keys:
                 job = self._track_prepared_job(
@@ -558,7 +619,7 @@ class UCMConnectorScheduler:
                 # shared source pins stay held until all workers reach terminal IO.
                 self._store_scheduler.finish_offload(prepared_job.ucm_keys, success)
                 if not success:
-                    logger.warning("UCM offload job %d failed", job_id)
+                    logger.error("UCM offload job %d failed", job_id)
             del self._pending_jobs[job_id]
             if request_id is not None:
                 request_state = self._request_states[request_id]
@@ -678,13 +739,7 @@ class UCMConnectorScheduler:
             scheduled_tokens=scheduled_tokens,
         )
         load_plans = tuple(
-            replace(
-                plan,
-                prepared_job=self._prepare_plan_job(
-                    request_id, plan, JobOperation.LOAD
-                ),
-            )
-            for plan in load_plans
+            self._prepare_load_plan(request_id, plan) for plan in load_plans
         )
         if any(plan.prepared_job is None for plan in load_plans):
             # Report the missing KV and acknowledge any loads already prepared.
@@ -699,13 +754,9 @@ class UCMConnectorScheduler:
             request_state, block_tables, dump_start_token, dump_end_token, is_load=False
         ) + self._state_dump_plans(request_state, state_offloads)
         dump_plans = tuple(
-            replace(
-                plan,
-                prepared_job=self._prepare_plan_job(
-                    request_id, plan, JobOperation.DUMP
-                ),
-            )
+            prepared_plan
             for plan in dump_plans
+            if (prepared_plan := self._prepare_dump_plan(request_id, plan)) is not None
         )
         return RequestMetadata(request_id, load_plans, dump_plans)
 

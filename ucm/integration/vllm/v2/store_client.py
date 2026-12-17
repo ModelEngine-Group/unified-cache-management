@@ -9,6 +9,7 @@ double-consume.
 from __future__ import annotations
 
 import importlib
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from itertools import count
@@ -24,6 +25,21 @@ JOB_ID_STRIDE = 2
 
 class StoreIOError(RuntimeError):
     """Raised when waiting on a transfer task that has already completed failed."""
+
+
+def log_store_failure(
+    logger: Any,
+    exc: BaseException,
+    message: str,
+    *args: Any,
+    client: _StoreBinding,
+    level: int = logging.ERROR,
+) -> None:
+    """Log Store runtime errors concisely; keep tracebacks for unexpected bugs."""
+    if isinstance(exc, StoreIOError) or isinstance(exc, client._proxy.UcmError):
+        logger.log(level, f"{message}: %s", *args, exc, stacklevel=2)
+    else:
+        logger.error(message, *args, exc_info=True, stacklevel=2)
 
 
 @dataclass(frozen=True)
@@ -134,8 +150,14 @@ class StoreSchedulerClient(_StoreBinding):
     def finish_load(self, ucm_keys: tuple[bytes, ...], success: bool) -> None:
         self._scheduler.finish_load(_pack_keys(ucm_keys), success)
 
-    def prepare_dump(self, ucm_keys: tuple[bytes, ...]) -> None:
-        self._scheduler.prepare_dump(_pack_keys(ucm_keys))
+    def prepare_dump(self, ucm_keys: tuple[bytes, ...]) -> bytes:
+        mask = self._scheduler.prepare_dump(_pack_keys(ucm_keys))
+        if len(mask) != len(ucm_keys):
+            raise RuntimeError(
+                f"Store PrepareDump returned {len(mask)} mask bytes for "
+                f"{len(ucm_keys)} keys"
+            )
+        return mask
 
     def finish_dump(self, ucm_keys: tuple[bytes, ...], success: bool) -> None:
         self._scheduler.finish_dump(_pack_keys(ucm_keys), success)
@@ -251,7 +273,7 @@ class StoreWorkerClient(_StoreBinding):
             except self._proxy.UcmError as exc:
                 # Native Wait consumes a known job even on transfer failure.
                 # InvalidParam can instead mean that no completion was consumed.
-                if str(exc).split(" ", 1)[0] != "InvalidParam":
+                if exc.code != self._proxy.ErrorCode.InvalidParam:
                     self._complete_task(task.io_job_id, False)
                 raise
             self._complete_task(task.io_job_id, True)

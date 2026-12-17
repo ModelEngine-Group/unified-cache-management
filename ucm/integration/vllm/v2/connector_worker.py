@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import logging
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
-from itertools import chain
+from itertools import chain, product
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -27,6 +28,7 @@ from .store_client import (
     StoreWorkerClient,
     TransferBatch,
     TransferTask,
+    log_store_failure,
 )
 
 if TYPE_CHECKING:
@@ -146,11 +148,14 @@ class UCMConnectorWorker:
         for task in device_tasks:
             try:
                 self._wait_transfer(task)
-            except Exception:
-                logger.warning(
-                    "UCM task drain failed for job %d",
+            except Exception as exc:
+                log_store_failure(
+                    logger,
+                    exc,
+                    "UCM task drain failed for job %d, io_job %d",
+                    task.job_id,
                     task.io_job_id,
-                    exc_info=True,
+                    client=self._store_worker,
                 )
 
     def unregister_kv_caches(self) -> None:
@@ -162,9 +167,12 @@ class UCMConnectorWorker:
         try:
             if self._store_worker is not None:
                 self._store_worker.close()
-        except Exception:
-            logger.warning(
-                "UCM store worker close failed during shutdown", exc_info=True
+        except Exception as exc:
+            log_store_failure(
+                logger,
+                exc,
+                "UCM store worker close failed during shutdown",
+                client=self._store_worker,
             )
         finally:
             self._layer_load_tasks.clear()
@@ -200,6 +208,8 @@ class UCMConnectorWorker:
             self._cache_block_size = max(
                 self.layout.store_sizes_by_policy.values(), default=0
             )
+            if self._parallel_rank == ParallelRank():
+                self.layout.log_store_layout(self._cache_block_size)
             device_id = get_current_device_id() if self._device is not None else 0
             self._store_worker = StoreWorkerClient(
                 self.context.launch_config,
@@ -271,18 +281,28 @@ class UCMConnectorWorker:
             self._prefetch_offload_tasks[prefetch_job.job_id] = (
                 self._store_worker.prefetch(prefetch_job)
             )
-        except Exception:
-            logger.warning(
-                "UCM prefetch submission failed; falling back for this request",
-                exc_info=True,
+        except Exception as exc:
+            log_store_failure(
+                logger,
+                exc,
+                "UCM prefetch submission failed for job %d; falling back for this request",
+                prefetch_job.job_id,
+                client=self._store_worker,
+                level=logging.WARNING,
             )
             self._report_job_result(prefetch_job.job_id, False)
 
     def _execute_offload(self, job: PreparedJob) -> None:
         try:
             self._prefetch_offload_tasks[job.job_id] = self._store_worker.offload(job)
-        except Exception:
-            logger.warning("UCM offload submission failed", exc_info=True)
+        except Exception as exc:
+            log_store_failure(
+                logger,
+                exc,
+                "UCM offload submission failed for job %d",
+                job.job_id,
+                client=self._store_worker,
+            )
             self._report_job_result(job.job_id, False)
 
     def _submit_load(
@@ -333,49 +353,73 @@ class UCMConnectorWorker:
             for request_metadata in connector_metadata.requests.values():
                 if request_metadata.prefetch_job is not None:
                     self._execute_prefetch(request_metadata.prefetch_job)
+                if not request_metadata.load_plans:
+                    continue
                 if not self.use_layerwise:
-                    if not request_metadata.load_plans:
-                        continue
                     self._async_loads[request_metadata.request_id] = AsyncLoad(
                         request_metadata, failed=request_metadata.prepare_load_failed
                     )
                     if request_metadata.prepare_load_failed:
                         continue
-                    try:
-                        for load_plan in request_metadata.load_plans:
+                    for load_plan in request_metadata.load_plans:
+                        try:
                             self._submit_load(request_metadata, load_plan)
-                    except Exception:
-                        logger.warning(
-                            "UCM load submission failed for request %s",
-                            request_metadata.request_id,
-                            exc_info=True,
-                        )
-                        self._async_loads[request_metadata.request_id].failed = True
+                        except Exception as exc:
+                            job_id = (
+                                load_plan.prepared_job.job_id
+                                if load_plan.prepared_job is not None
+                                else None
+                            )
+                            log_store_failure(
+                                logger,
+                                exc,
+                                "UCM load submission failed for request %s, job %s",
+                                request_metadata.request_id,
+                                job_id,
+                                client=self._store_worker,
+                            )
+                            self._async_loads[request_metadata.request_id].failed = True
+                            break
                     continue
                 if request_metadata.request_id in failed_loads:
                     continue
-                try:
-                    for load_plan in request_metadata.load_plans:
-                        for layer_id in self.layout.layer_ids:
-                            self._submit_load(request_metadata, load_plan, layer_id)
-                except Exception:
-                    logger.warning(
-                        "UCM layerwise load submission failed for request %s",
-                        request_metadata.request_id,
-                        exc_info=True,
-                    )
-                    self._mark_load_failed(request_metadata)
+                for load_plan, layer_id in product(
+                    request_metadata.load_plans, self.layout.layer_ids
+                ):
+                    try:
+                        self._submit_load(request_metadata, load_plan, layer_id)
+                    except Exception as exc:
+                        job_id = (
+                            load_plan.prepared_job.job_id
+                            if load_plan.prepared_job is not None
+                            else None
+                        )
+                        log_store_failure(
+                            logger,
+                            exc,
+                            "UCM layerwise load submission failed for request %s, job %s, layer %d",
+                            request_metadata.request_id,
+                            job_id,
+                            layer_id,
+                            client=self._store_worker,
+                        )
+                        self._mark_load_failed(request_metadata)
+                        break
 
     def _wait_layer_load(self, layer_id: int) -> None:
         for request_metadata, task in self._layer_load_tasks.pop(layer_id, ()):
             try:
                 self._wait_transfer(task)
-            except Exception:
-                logger.warning(
-                    "UCM load wait failed for request %s, job %d",
+            except Exception as exc:
+                log_store_failure(
+                    logger,
+                    exc,
+                    "UCM load wait failed for request %s, job %d, io_job %d, layer %d",
                     request_metadata.request_id,
+                    task.job_id,
                     task.io_job_id,
-                    exc_info=True,
+                    layer_id,
+                    client=self._store_worker,
                 )
                 self._mark_load_failed(request_metadata)
 
@@ -467,14 +511,27 @@ class UCMConnectorWorker:
             try:
                 for group_batches in batch_groups:
                     self._submit_dump(dump_job, group_batches, is_layerwise=use_sub_job)
-            except Exception:
+            except Exception as exc:
                 self._failed_dump_jobs.add(dump_job.job_id)
-                logger.warning(
-                    "UCM dump submission failed for request %s, job %d",
-                    request_metadata.request_id,
-                    dump_job.job_id,
-                    exc_info=True,
-                )
+                if layer_id is not None:
+                    log_store_failure(
+                        logger,
+                        exc,
+                        "UCM dump submission failed for request %s, job %d, layer %d",
+                        request_metadata.request_id,
+                        dump_job.job_id,
+                        layer_id,
+                        client=self._store_worker,
+                    )
+                else:
+                    log_store_failure(
+                        logger,
+                        exc,
+                        "UCM dump submission failed for request %s, job %d",
+                        request_metadata.request_id,
+                        dump_job.job_id,
+                        client=self._store_worker,
+                    )
 
     def _submit_dump(
         self,
@@ -559,6 +616,12 @@ class UCMConnectorWorker:
             success = not load.failed and all(task.success for task in load.tasks)
             for task in load.tasks:
                 self._release_transfer_event(task)
+                if not task.success:
+                    logger.error(
+                        "UCM async load failed for request %s, job %d",
+                        request_id,
+                        task.job_id,
+                    )
             if not success:
                 self._mark_load_failed(load.metadata)
             for plan in load.metadata.load_plans:
@@ -573,7 +636,7 @@ class UCMConnectorWorker:
             for task in dump.tasks:
                 self._release_transfer_event(task)
             if not success:
-                logger.warning("UCM async dump failed for job %d", job_id)
+                logger.error("UCM async dump failed for job %d", job_id)
             self._report_job_result(job_id, success)
             del self._async_dumps[job_id]
         for job_id, task in tuple(self._prefetch_offload_tasks.items()):
