@@ -23,15 +23,19 @@
  * */
 #include "asu/cc/asu_store.cc"
 #include <array>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <gtest/gtest.h>
 #include <limits>
 #include <memory>
+#include <mutex>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -63,15 +67,20 @@ kv::MRHandle MakeTestMrHandle(std::uintptr_t value)
 
 struct FakeKvClientState {
     std::vector<UC::AsuStore::Config> initConfigs;
+    std::vector<kv::KvClientConfig> effectiveConfigs;
     std::vector<kv::KVBuffer> lastLoadEntries;
     std::vector<kv::KVBuffer> lastStoreEntries;
     std::vector<kv::MemoryRegion> registeredRegions;
     std::size_t registrationCalls{0};
     std::size_t shutdownCalls{0};
     std::function<kv::Status()> lastStoreWait;
+    bool lastLoadHasPrerequisite{false};
     bool failRegistration{false};
     bool failInit{false};
     bool omitRegisteredHandle{false};
+    std::vector<std::string> queryNamespaces;
+    std::vector<std::string> loadNamespaces;
+    std::vector<std::string> storeNamespaces;
     kv::Status queryStatus{kv::Status::OK()};
     kv::Status submitStatus{kv::Status::OK()};
     kv::Status waitStatus{kv::Status::OK()};
@@ -86,7 +95,7 @@ public:
 
     kv::Status Init(const kv::KvClientConfig& config) override
     {
-        (void)config;
+        state_->effectiveConfigs.emplace_back(config);
         if (state_->failInit) { return NotInitialized(); }
         initialized_ = true;
         return kv::Status::OK();
@@ -100,9 +109,10 @@ public:
     }
 
     kv::Status QueryAsync(const std::vector<kv::CacheKey>& keys, kv::TaskId& taskId,
-                          const kv::IoOptions& = {}) override
+                          const kv::IoOptions& options = {}) override
     {
         if (!initialized_) { return NotInitialized(); }
+        state_->queryNamespaces.emplace_back(options.kvns);
         if (!state_->queryStatus.ok()) { return state_->queryStatus; }
         if (state_->queryDelay.count() != 0) { std::this_thread::sleep_for(state_->queryDelay); }
 
@@ -125,8 +135,10 @@ public:
     }
 
     kv::Status LoadAsync(const std::vector<kv::KVBuffer>& entries, kv::TaskId& taskId,
-                         const kv::IoOptions& = {}) override
+                         const kv::IoOptions& options = {}) override
     {
+        state_->loadNamespaces.emplace_back(options.kvns);
+        state_->lastLoadHasPrerequisite = static_cast<bool>(options.prerequisite);
         state_->lastLoadEntries = entries;
         return Submit(entries, taskId);
     }
@@ -134,6 +146,7 @@ public:
     kv::Status StoreAsync(const std::vector<kv::KVBuffer>& entries, kv::TaskId& taskId,
                           const kv::IoOptions& options = {}) override
     {
+        state_->storeNamespaces.emplace_back(options.kvns);
         state_->lastStoreWait = options.prerequisite;
         state_->lastStoreEntries = entries;
         for (const auto& entry : entries) { storedKeys_.emplace(entry.key); }
@@ -257,7 +270,6 @@ UC::Detail::Dictionary MakeBaseConfig()
     config.SetNumber("asu_client_max_inflight_tasks", std::uint64_t{16});
     config.SetNumber("asu_transport_max_inflight_tasks", std::uint64_t{16});
     config.Set("asu_trans_provider_backend", std::string{"fake"});
-    config.Set("kv_ns_ids", std::vector<ssize_t>{100});
     return config;
 }
 
@@ -516,10 +528,10 @@ TEST_F(AsuStoreMetricsTest, WaitCountsCallsTimeoutsAndTaskResultErrors)
 TEST_F(AsuStoreMetricsTest, DisabledStoreDoesNotEmitNativeSamplesWithActiveCollector)
 {
     UC::AsuStore::AsuStore disabled;
-    auto disabledState = UseFakeClient(disabled);
+    UseFakeClient(disabled);
     config.Set("enable_metrics", false);
     ASSERT_TRUE(disabled.Setup(config).Success());
-    disabledState->queryStatus = kv::Status::Error(kv::StatusCode::TIMEOUT, "query timeout");
+    state->queryStatus = kv::Status::Error(kv::StatusCode::TIMEOUT, "query timeout");
     ASSERT_TRUE(disabled.Lookup(blocks.data(), blocks.size()).HasValue());
     ASSERT_TRUE(disabled.LookupOnPrefix(blocks.data(), blocks.size()).HasValue());
     ASSERT_TRUE(disabled.LookupOnReverse(blocks.data(), blocks.size()).HasValue());
@@ -531,6 +543,7 @@ TEST_F(AsuStoreMetricsTest, DisabledStoreDoesNotEmitNativeSamplesWithActiveColle
     for (const auto& [name, value] : counters) { EXPECT_NE(name.find("asu_"), 0U) << name; }
     for (const auto& [name, value] : histograms) { EXPECT_NE(name.find("asu_"), 0U) << name; }
     // A different enabled instance still publishes through the same collector.
+    state->queryStatus = kv::Status::OK();
     ASSERT_TRUE(store.Lookup(blocks.data(), blocks.size()).HasValue());
     Read();
     EXPECT_EQ(Count("asu_lookup_requests_total"), 1);
@@ -569,37 +582,53 @@ TEST(UCAsuStoreTest, TransportModeRejectsMultipleAsus)
     ASSERT_TRUE(status.Failure());
 }
 
+using NamespaceMap = std::unordered_map<std::string, std::string>;
+
 TEST(UCAsuStoreTest, ParsesKvNamespaces)
 {
-    {
+    auto config = MakeBaseConfig();
+    config.Set("asu_ids", std::vector<ssize_t>{1001});
+    const auto check = [&](const std::string& expected) {
         UC::AsuStore::AsuStore store;
-        auto state = UseFakeClient(store);
-        auto config = MakeBaseConfig();
-        config.Set("asu_ids", std::vector<ssize_t>{1001});
+        const auto state = UseFakeClient(store);
         ASSERT_TRUE(store.Setup(config).Success());
-        ASSERT_FALSE(state->initConfigs.empty());
-        EXPECT_EQ(state->initConfigs.back().kvNsIds, std::vector<std::uint32_t>{100U});
-        auto transportConfig = UC::AsuStore::BuildTransportConfig(state->initConfigs.back(), 0);
-        EXPECT_EQ(transportConfig.attrs.at("kv_ns_id"), "100");
-    }
-
-    const std::vector<std::pair<std::string, std::uint32_t>> cases{
-        {"fa", 100U},
-        {"wa", 101U}
+        const auto block =
+            UC::Test::Detail::TypesHelper::MakeBlockId("a2b2c3d4e5f6789012345678901234ab");
+        ASSERT_TRUE(store.Lookup(&block, 1).HasValue());
+        EXPECT_EQ(state->queryNamespaces, std::vector<std::string>{expected});
     };
-    for (const auto& [suffix, expected] : cases) {
-        UC::AsuStore::AsuStore store;
-        auto state = UseFakeClient(store);
-        auto config = MakeBaseConfig();
-        config.Set("asu_ids", std::vector<ssize_t>{1001});
-        config.Set("unique_id", std::string{"engine_fawa_"} + suffix);
-        config.Set("kv_ns_ids", std::vector<ssize_t>{100, 101});
-        ASSERT_TRUE(store.Setup(config).Success());
-        ASSERT_FALSE(state->initConfigs.empty());
-        EXPECT_EQ(state->initConfigs.back().kvNsIds, (std::vector<std::uint32_t>{100U, 101U}));
-        auto transportConfig = UC::AsuStore::BuildTransportConfig(state->initConfigs.back(), 0);
-        EXPECT_EQ(transportConfig.attrs.at("kv_ns_id"), std::to_string(expected));
+    check("");
+    config.Set("kv_ns_ids", std::string{"100"});
+    check("100");
+    config.Set("kv_ns_ids", NamespaceMap{
+                                {"fa", "100"},
+                                {"wa", "101"}
+    });
+    config.Set("unique_id", std::string{"prod_fawa_fa"});
+    check("100");
+    config.Set("unique_id", std::string{"prod_fawa_wa"});
+    check("101");
+}
+
+TEST(UCAsuStoreTest, RejectsInvalidNamespaceBeforeClientInit)
+{
+    UC::AsuStore::AsuStore store;
+    const auto state = UseFakeClient(store);
+    auto config = MakeBaseConfig();
+    config.Set("asu_ids", std::vector<ssize_t>{1001});
+    config.Set("kv_ns_ids", std::string{});
+    EXPECT_TRUE(store.Setup(config).Failure());
+    config.Set("kv_ns_ids", std::vector<ssize_t>{100, 101});
+    EXPECT_TRUE(store.Setup(config).Failure());
+    config.Set("kv_ns_ids", NamespaceMap{
+                                {"fa", "100"},
+                                {"wa", ""   }
+    });
+    for (const auto* id : {"fa", "engine_", "engine_missing", "engine_wa"}) {
+        config.Set("unique_id", std::string{id});
+        EXPECT_TRUE(store.Setup(config).Failure()) << id;
     }
+    EXPECT_TRUE(state->initConfigs.empty());
 }
 
 TEST(UCAsuStoreTest, PropagatesWaitTimeout)
@@ -758,26 +787,6 @@ TEST(UCAsuStoreTest, PropagatesFakeBackendCompleteImmediately)
     EXPECT_EQ(transportConfig.attrs.at("fake_backend.complete_immediately"), "true");
 }
 
-TEST(UCAsuStoreTest, RejectsMissingKvNamespaces)
-{
-    UC::AsuStore::AsuStore store;
-    auto config = MakeBaseConfig();
-    config.Set("asu_ids", std::vector<ssize_t>{1001});
-    config.Set("kv_ns_ids", std::vector<ssize_t>{});
-
-    EXPECT_TRUE(store.Setup(config).Failure());
-}
-
-TEST(UCAsuStoreTest, RejectsUnexpectedKvNamespaceCount)
-{
-    UC::AsuStore::AsuStore store;
-    auto config = MakeBaseConfig();
-    config.Set("asu_ids", std::vector<ssize_t>{1001});
-    config.Set("kv_ns_ids", std::vector<ssize_t>{100, 101});
-
-    EXPECT_TRUE(store.Setup(config).Failure());
-}
-
 TEST(UCAsuStoreTest, RejectsInvalidAsuIds)
 {
     for (const auto& asuIds : std::vector<std::vector<ssize_t>>{
@@ -921,11 +930,10 @@ TEST(UCAsuStoreTest, SchedulerTransportsUseDeviceZero)
     }
 }
 
-TEST(UCAsuStoreTest, PropagatesKvNamespaceToEveryTransport)
+TEST(UCAsuStoreTest, BuildsEveryTransportWithoutNamespaceOverride)
 {
     UC::AsuStore::Config config;
     config.asuIds = {1001, 1002};
-    config.kvNsIds = {100};
     config.deviceId = 3;
     config.localIp = "192.168.0.3";
     config.transProviderType = kv::TransProviderType::FAKE;
@@ -934,9 +942,7 @@ TEST(UCAsuStoreTest, PropagatesKvNamespaceToEveryTransport)
         auto transportConfig = UC::AsuStore::BuildTransportConfig(config, index);
         EXPECT_EQ(transportConfig.deviceId, 3);
         EXPECT_EQ(transportConfig.attrs.at("localIp"), "192.168.0.3");
-        auto iter = transportConfig.attrs.find("kv_ns_id");
-        ASSERT_NE(iter, transportConfig.attrs.end());
-        EXPECT_EQ(iter->second, "100");
+        EXPECT_EQ(transportConfig.attrs.count("kv_ns_id"), 0U);
     }
 }
 
@@ -1780,6 +1786,270 @@ TEST(UCAsuStoreTest, RejectsInvalidKvCacheConfigBeforeClientInit)
 }
 
 namespace {
+
+UC::Detail::Dictionary MakeSharedConfig(const std::string& side)
+{
+    auto config = MakeBaseConfig();
+    config.Set("enable_metrics", false);
+    config.Set("unique_id", "engine_fawa_" + side);
+    config.Set("asu_ids", std::vector<ssize_t>{1001});
+    config.Set("kv_ns_ids", NamespaceMap{
+                                {"fa", "fa-ns"},
+                                {"wa", "wa-ns"}
+    });
+    return config;
+}
+
+UC::Detail::TaskDesc MakeSharedTask(std::uintptr_t addr)
+{
+    const auto block =
+        UC::Test::Detail::TypesHelper::MakeBlockId("a2b2c3d4e5f6789012345678901234ab");
+    return MakeTask(block, reinterpret_cast<void*>(addr));
+}
+
+TEST(UCAsuSharedClientTest, SharesOneLifetimeAndKeepsRangesAndNamespacesLocal)
+{
+    auto fa = std::make_unique<UC::AsuStore::AsuStore>();
+    auto wa = std::make_unique<UC::AsuStore::AsuStore>();
+    const auto state = UseFakeClient(*fa);
+    const auto waState = UseFakeClient(*wa);
+    auto faConfig = MakeSharedConfig("fa");
+    faConfig.Set("gpu_kv_buffer_addrs", std::vector<ssize_t>{0x1000});
+    faConfig.Set("gpu_kv_buffer_sizes", std::vector<ssize_t>{4096});
+    ASSERT_TRUE(fa->Setup(faConfig).Success());
+    ASSERT_EQ(state->registrationCalls, 1U);
+    auto waConfig = MakeSharedConfig("wa");
+    waConfig.Set("gpu_kv_buffer_addrs", std::vector<ssize_t>{0x1800});
+    waConfig.Set("gpu_kv_buffer_sizes", std::vector<ssize_t>{4096});
+    ASSERT_TRUE(wa->Setup(waConfig).Success());
+    EXPECT_TRUE(waState->initConfigs.empty());
+    EXPECT_EQ(state->effectiveConfigs.size(), 1U);
+    EXPECT_EQ(state->registrationCalls, 2U);
+    ASSERT_EQ(state->registeredRegions.size(), 2U);
+    EXPECT_EQ(state->registeredRegions[0].addr, 0x1000U);
+    EXPECT_EQ(state->registeredRegions[1].addr, 0x1800U);
+    EXPECT_FALSE(wa->Load(MakeSharedTask(0x1000)).HasValue());
+    EXPECT_FALSE(fa->Load(MakeSharedTask(0x2000)).HasValue());
+
+    auto task = MakeSharedTask(0x1800);
+    task.prerequisiteHandle = 1;
+    std::uintptr_t handle = 1;
+    for (auto* store : {fa.get(), wa.get()}) {
+        auto dump = store->Dump(task);
+        ASSERT_TRUE(dump.HasValue());
+        EXPECT_TRUE(state->lastStoreWait);
+        EXPECT_TRUE(store->Wait(dump.Value()).Success());
+        auto load = store->Load(task);
+        ASSERT_TRUE(load.HasValue());
+        EXPECT_FALSE(state->lastLoadHasPrerequisite);
+        ASSERT_EQ(state->lastLoadEntries.size(), 1U);
+        EXPECT_EQ(state->lastLoadEntries.front().buffer.handle, MakeTestMrHandle(handle++));
+        EXPECT_TRUE(store->Wait(load.Value()).Success());
+    }
+    const std::vector<std::string> expected{"fa-ns", "wa-ns"};
+    EXPECT_EQ(state->loadNamespaces, expected);
+    EXPECT_EQ(state->storeNamespaces, expected);
+    const auto block = task.front().owner;
+    EXPECT_TRUE(fa->Lookup(&block, 1).HasValue());
+    fa.reset();
+    EXPECT_EQ(state->shutdownCalls, 0U);
+    EXPECT_TRUE(wa->Lookup(&block, 1).HasValue());
+    EXPECT_EQ(state->queryNamespaces, expected);
+    wa.reset();
+    EXPECT_EQ(state->shutdownCalls, 1U);
+    EXPECT_EQ(waState->shutdownCalls, 0U);
+}
+
+TEST(UCAsuSharedClientTest, ConcurrentStoresWithDifferentSuffixesShareUntilLastRelease)
+{
+    constexpr std::size_t count = 8;
+    NamespaceMap rules;
+    for (std::size_t i = 0; i < count; ++i) {
+        rules.emplace(std::to_string(i), "ns-" + std::to_string(i));
+    }
+    std::array<std::unique_ptr<UC::AsuStore::AsuStore>, count> stores;
+    std::array<std::shared_ptr<FakeKvClientState>, count> states;
+    std::array<bool, count> success{};
+    std::mutex mutex;
+    std::condition_variable start;
+    std::size_t ready = 0;
+    std::vector<std::thread> threads;
+    for (std::size_t i = 0; i < count; ++i) {
+        stores[i] = std::make_unique<UC::AsuStore::AsuStore>();
+        states[i] = UseFakeClient(*stores[i]);
+        threads.emplace_back([&, i] {
+            auto config = MakeSharedConfig(std::to_string(i));
+            config.Set("kv_ns_ids", rules);
+            {
+                std::unique_lock<std::mutex> lock(mutex);
+                if (++ready == count) { start.notify_all(); }
+                start.wait(lock, [&] { return ready == count; });
+            }
+            success[i] = stores[i]->Setup(config).Success();
+        });
+    }
+    for (auto& thread : threads) { thread.join(); }
+    std::size_t factories = 0;
+    std::size_t inits = 0;
+    std::shared_ptr<FakeKvClientState> owner;
+    for (std::size_t i = 0; i < count; ++i) {
+        ASSERT_TRUE(success[i]);
+        factories += states[i]->initConfigs.size();
+        inits += states[i]->effectiveConfigs.size();
+        if (!states[i]->effectiveConfigs.empty()) { owner = states[i]; }
+    }
+    EXPECT_EQ(factories, 1U);
+    ASSERT_EQ(inits, 1U);
+    for (auto& store : stores) {
+        EXPECT_EQ(owner->shutdownCalls, 0U);
+        store.reset();
+    }
+    EXPECT_EQ(owner->shutdownCalls, 1U);
+}
+
+TEST(UCAsuSharedClientTest, InvalidSetupLeavesExistingStoreUsable)
+{
+    UC::AsuStore::AsuStore fa, wa;
+    const auto state = UseFakeClient(fa);
+    const auto waState = UseFakeClient(wa);
+    ASSERT_TRUE(fa.Setup(MakeSharedConfig("fa")).Success());
+    auto config = MakeSharedConfig("wa");
+    config.Set("kv_ns_ids", NamespaceMap{
+                                {"fa", "fa-ns"}
+    });
+    EXPECT_TRUE(wa.Setup(config).Failure());
+    const auto block = MakeSharedTask(0x1000).front().owner;
+    EXPECT_TRUE(fa.Lookup(&block, 1).HasValue());
+    ASSERT_TRUE(wa.Setup(MakeSharedConfig("wa")).Success());
+    EXPECT_TRUE(waState->initConfigs.empty());
+    EXPECT_EQ(state->shutdownCalls, 0U);
+}
+
+TEST(UCAsuSharedClientTest, FirstClientSettingsSurviveDifferentStoreSettings)
+{
+    UC::AsuStore::AsuStore wa, fa;
+    const auto state = UseFakeClient(wa);
+    const auto faState = UseFakeClient(fa);
+    ASSERT_TRUE(wa.Setup(MakeSharedConfig("wa")).Success());
+    auto faConfig = MakeSharedConfig("fa");
+    faConfig.Set("asu_client_id", std::string{"different-client"});
+    ASSERT_TRUE(fa.Setup(faConfig).Success());
+    EXPECT_TRUE(faState->initConfigs.empty());
+    ASSERT_EQ(state->effectiveConfigs.size(), 1U);
+    EXPECT_EQ(state->effectiveConfigs.front().clientId, "asu-store-test");
+}
+
+struct TemporaryAsuDirectory {
+    const std::filesystem::path path{
+        std::filesystem::temp_directory_path() /
+        ("asu-shared-client-" + std::to_string(getpid()) + "-" +
+         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()))};
+
+    TemporaryAsuDirectory()
+    {
+        if (!std::filesystem::create_directory(path)) {
+            throw std::runtime_error("ASU test directory already exists: " + path.string());
+        }
+    }
+
+    TemporaryAsuDirectory(const TemporaryAsuDirectory&) = delete;
+    TemporaryAsuDirectory& operator=(const TemporaryAsuDirectory&) = delete;
+
+    ~TemporaryAsuDirectory()
+    {
+        std::error_code error;
+        std::filesystem::remove_all(path, error);
+    }
+};
+
+TEST(UCAsuSharedClientTest, LoadsClientFileOnceAndPreservesTransportNamespaces)
+{
+    TemporaryAsuDirectory directory;
+    const auto path = directory.path / "client.conf";
+    {
+        std::ofstream file{path};
+        ASSERT_TRUE(file.is_open());
+        file << "transport.asuIds=501,502\n"
+                "transport.kv_ns_id=999\n"
+                "asuInfo.501=127.0.0.1:19001:tcp\n"
+                "asuInfo.502=127.0.0.2:19002:tcp\n";
+    }
+    auto faConfig = MakeSharedConfig("fa");
+    faConfig.Set("asu_trans_provider_backend", std::string{"aicpu"});
+    faConfig.Set("asu_config_path", path.string());
+    auto waConfig = faConfig;
+    waConfig.Set("unique_id", std::string{"engine_fawa_wa"});
+
+    const auto block = MakeSharedTask(0x1000).front().owner;
+    {
+        UC::AsuStore::AsuStore fa, wa;
+        const auto state = UseFakeClient(fa);
+        const auto waState = UseFakeClient(wa);
+        ASSERT_TRUE(fa.Setup(faConfig).Success());
+        ASSERT_TRUE(std::filesystem::remove(path));
+        ASSERT_TRUE(wa.Setup(waConfig).Success());
+        EXPECT_TRUE(waState->initConfigs.empty());
+        ASSERT_EQ(state->effectiveConfigs.size(), 1U);
+        const auto& settings = state->effectiveConfigs.front();
+        ASSERT_EQ(settings.transportConfigs.size(), 2U);
+        for (const auto& transport : settings.transportConfigs) {
+            EXPECT_EQ(transport.attrs.at("kv_ns_id"), "999");
+        }
+        EXPECT_TRUE(fa.Lookup(&block, 1).HasValue());
+        EXPECT_TRUE(wa.Lookup(&block, 1).HasValue());
+        EXPECT_EQ(state->queryNamespaces, (std::vector<std::string>{"fa-ns", "wa-ns"}));
+    }
+    UC::AsuStore::AsuStore fresh;
+    UseFakeClient(fresh);
+    EXPECT_EQ(fresh.Setup(faConfig), UC::Status::NotFound());
+}
+
+TEST(UCAsuSharedClientTest, FailedInitAllowsRetry)
+{
+    UC::AsuStore::AsuStore failed, retry;
+    const auto state = UseFakeClient(failed);
+    state->failInit = true;
+    const auto config = MakeSharedConfig("fa");
+    EXPECT_TRUE(failed.Setup(config).Failure());
+    EXPECT_EQ(state->effectiveConfigs.size(), 1U);
+    const auto retryState = UseFakeClient(retry);
+    ASSERT_TRUE(retry.Setup(config).Success());
+    EXPECT_EQ(retryState->effectiveConfigs.size(), 1U);
+}
+
+TEST(UCAsuSharedClientTest, FailedWaRegistrationReleasesItsReferenceAndKeepsSubmittedTasks)
+{
+    auto fa = std::make_unique<UC::AsuStore::AsuStore>();
+    const auto state = UseFakeClient(*fa);
+    auto faConfig = MakeSharedConfig("fa");
+    faConfig.Set("gpu_kv_buffer_addrs", std::vector<ssize_t>{0x1000});
+    faConfig.Set("gpu_kv_buffer_sizes", std::vector<ssize_t>{512});
+    ASSERT_TRUE(fa->Setup(faConfig).Success());
+    auto submitted = fa->Dump(MakeSharedTask(0x1000));
+    ASSERT_TRUE(submitted.HasValue()) << submitted.Error().ToString();
+    state->failRegistration = true;
+
+    auto waConfig = MakeSharedConfig("wa");
+    waConfig.Set("gpu_kv_buffer_addrs", std::vector<ssize_t>{0x3000});
+    waConfig.Set("gpu_kv_buffer_sizes", std::vector<ssize_t>{512});
+    UC::AsuStore::AsuStore failed;
+    const auto failedState = UseFakeClient(failed);
+    EXPECT_TRUE(failed.Setup(waConfig).Failure());
+    EXPECT_EQ(state->registrationCalls, 2U);
+    EXPECT_TRUE(failedState->initConfigs.empty());
+    state->failRegistration = false;
+    {
+        UC::AsuStore::AsuStore retry;
+        const auto retryState = UseFakeClient(retry);
+        ASSERT_TRUE(retry.Setup(waConfig).Success());
+        EXPECT_TRUE(retryState->initConfigs.empty());
+        EXPECT_EQ(state->registrationCalls, 3U);
+    }
+    EXPECT_EQ(state->shutdownCalls, 0U);
+    EXPECT_TRUE(fa->Wait(submitted.Value()).Success());
+    fa.reset();
+    EXPECT_EQ(state->shutdownCalls, 1U);
+}
 
 // Re-exec each lifecycle scenario to isolate process-wide backend ownership.
 // This also permits shuffled/repeated runs.

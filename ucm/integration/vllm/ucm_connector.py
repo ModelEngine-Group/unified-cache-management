@@ -1702,6 +1702,8 @@ class UCMDirectConnector(KVConnectorBase_V1):
     cross-rank consistency metadata.
     """
 
+    supports_failed_recving = False
+
     @staticmethod
     def _consistency_manager_enabled(launch_config: dict, is_mla: bool) -> bool:
         return launch_config.get("use_consistency_manager", not is_mla)
@@ -1830,6 +1832,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
         self._pending_async_load_dispatches: dict[str, RequestDispatchMeta] = {}
         # Scheduler-side requests whose external load has already been dispatched.
         self._async_load_req_ids: set[str] = set()
+        self._load_failed_req_ids: set[str] = set()
         # Worker-side tasks that outlive the metadata step that submitted them.
         self._pending_load_tasks: dict[str, PendingLoadTask] = {}
         self._bound_async_load_event = 0
@@ -2379,6 +2382,12 @@ class UCMDirectConnector(KVConnectorBase_V1):
                     "UCM all-rank hotness update failed. " f"{type(e).__name__}: {e}"
                 )
 
+    def _skip_failed_load(self, request_id: str) -> bool:
+        return request_id in getattr(self, "_load_failed_req_ids", ())
+
+    def _clear_load_failure(self, request_id: str) -> None:
+        getattr(self, "_load_failed_req_ids", set()).discard(request_id)
+
     def get_num_new_matched_tokens(
         self,
         request: "Request",
@@ -2390,12 +2399,25 @@ class UCMDirectConnector(KVConnectorBase_V1):
         self._async_load_req_ids.discard(request.request_id)
         assert num_computed_tokens % self.block_size == 0
         hbm_hit_block_num = num_computed_tokens // self.block_size
+        skip_load = self._skip_failed_load(request.request_id)
         if request.status == RequestStatus.PREEMPTED:
-            self.requests_meta.pop(request.request_id, None)
+            if not skip_load:
+                self.requests_meta.pop(request.request_id, None)
             resumed_req_ids = getattr(self, "_resumed_req_ids", None)
             if resumed_req_ids is None:
                 resumed_req_ids = self._resumed_req_ids = set()
             resumed_req_ids.add(request.request_id)
+
+        if skip_load:
+            # Missing blocks can still be repaired by dumping the recomputed KV.
+            repair = self.requests_meta.get(request.request_id)
+            if repair is not None:
+                repair.hbm_hit_block_num = hbm_hit_block_num
+                repair.total_hit_block_num = hbm_hit_block_num
+                repair.token_processed = num_computed_tokens
+                # Re-admission supplies a full block table. Old IDs may be reused.
+                repair.vllm_block_ids = []
+            return 0, False
 
         if request.request_id not in self.requests_meta:
             assert self.request_block_hasher is not None
@@ -2739,6 +2761,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
 
         # clear finished request
         for request_id in scheduler_output.finished_req_ids:
+            self._clear_load_failure(request_id)
             self.requests_meta.pop(request_id, None)
             self._pending_async_load_dispatches.pop(request_id, None)
             self._async_load_req_ids.discard(request_id)
@@ -3148,8 +3171,26 @@ class UCMDirectConnector(KVConnectorBase_V1):
 
     def update_connector_output(self, connector_output: KVConnectorOutput):
         meta = getattr(connector_output, "kv_connector_worker_meta", None)
-        if meta is None:
-            return
+        if not getattr(self, "use_layerwise", False):
+            failed = set(getattr(connector_output, "failed_recving", None) or ())
+            failed.update(getattr(meta, "load_failed_reqs", None) or ())
+            if failed:
+                # A cancelled request can report failure after finished cleanup.
+                # Duplicate reports must not clear an existing recovery marker.
+                if not hasattr(self, "_load_failed_req_ids"):
+                    self._load_failed_req_ids = set()
+                self._load_failed_req_ids.update(
+                    failed.intersection(self.requests_meta)
+                )
+                for req_id in failed:
+                    self._pending_async_load_dispatches.pop(req_id, None)
+                    self._async_load_req_ids.discard(req_id)
+                    if (
+                        self.supports_failed_recving
+                        or not isinstance(meta, UCMWorkerMetadata)
+                        or req_id not in meta.load_failed_reqs
+                    ):
+                        self.requests_meta.pop(req_id, None)
         if not isinstance(meta, UCMWorkerMetadata):
             return
         if meta.unhealthy_layers != self._bypassed_layers:
@@ -3189,6 +3230,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
         request: "Request",
         block_ids: list[int],
     ) -> tuple[bool, dict[str, Any] | None]:
+        self._clear_load_failure(request.request_id)
         if request.request_id in self._async_dump_req_ids:
             self._async_dump_req_ids.discard(request.request_id)
             return True, None
@@ -4167,6 +4209,38 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
         """UCM keys the trailing block by the drafter's lookahead tokens too."""
         return True
 
+    @staticmethod
+    def _validate_recompute(
+        vllm_config, kv_cache_config, *, load_async=False, request_level=False
+    ):
+        if (
+            getattr(vllm_config.kv_transfer_config, "kv_load_failure_policy", "fail")
+            != "recompute"
+        ):
+            return
+        if not load_async:
+            raise RuntimeError(
+                "kv_load_failure_policy='recompute' requires async KV loading. "
+                "Use kv_load_failure_policy='fail' for LayerWise, Lite or monitor mode."
+            )
+
+        # Block IDs alone cannot identify failed requests across KV groups.
+        groups = getattr(kv_cache_config, "kv_cache_groups", None)
+        if (
+            groups
+            and len(groups) > 1
+            and not (
+                request_level
+                and "failed_recving"
+                in getattr(KVConnectorTransferResults, "__dataclass_fields__", {})
+            )
+        ):
+            raise RuntimeError(
+                "Multi-group KV cache recompute requires FAWA or HLA Direct "
+                "with request-level failed_recving support. "
+                "Use the default kv_load_failure_policy='fail'."
+            )
+
     def __init__(
         self,
         vllm_config: "VllmConfig",
@@ -4190,33 +4264,6 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
                 f"device_type={getattr(current_platform, 'device_type', None)!r}, "
                 f"role={role}, pid={os.getpid()}"
             )
-        # Hybrid multi-group KV + load-failure recompute is unsupported: UCM
-        # reports invalid block ids on load failure, and the vLLM scheduler
-        # cannot recompute them across multiple KV cache groups.
-        if kv_cache_config is not None:
-            kv_cache_groups = kv_cache_config.kv_cache_groups
-            if (
-                kv_cache_groups
-                and len(kv_cache_groups) > 1
-                and not getattr(
-                    vllm_config.scheduler_config,
-                    "disable_hybrid_kv_cache_manager",
-                    False,
-                )
-                and getattr(
-                    vllm_config.kv_transfer_config,
-                    "kv_load_failure_policy",
-                    "fail",
-                )
-                == "recompute"
-            ):
-                raise RuntimeError(
-                    "UCMConnector does not support "
-                    "kv_load_failure_policy='recompute' with hybrid multi-group "
-                    f"KV cache ({len(kv_cache_groups)} groups): load-failure "
-                    "recompute is not implemented for multi-group models. "
-                    "Use the default kv_load_failure_policy='fail'."
-                )
         self.connector: KVConnectorBase_V1
         ucm_config = Config(vllm_config.kv_transfer_config)
         self.engine_id = vllm_config.kv_transfer_config.engine_id.rsplit("_dp", 1)[0]
@@ -4238,6 +4285,7 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
         )
 
         if use_lite:
+            self._validate_recompute(vllm_config, kv_cache_config)
             from ucm.integration.vllm.hla_connector import (
                 UCMHLALiteConnector,
                 UCMHybridLinearAttentionConnector,
@@ -4265,6 +4313,7 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
             else False
         )
         if use_inference_duration_monitor:
+            self._validate_recompute(vllm_config, kv_cache_config)
             from ucm.integration.vllm.inference_duration_monitor_connector import (
                 UCMInferenceDurationMonitorConnector,
             )
@@ -4334,23 +4383,35 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
                 use_hybrid_linear_attention_layerwise = False
 
         if is_fawa:
-            self.connector = UCMFAWAConnector(vllm_config, role, kv_cache_config)
+            connector_cls = UCMFAWAConnector
         elif use_ratio_rate:
-            self.connector = UCMMockConnector(vllm_config, role, kv_cache_config)
+            connector_cls = UCMMockConnector
         elif use_hybrid_linear_attention_layerwise:
-            self.connector = UCMHybridLinearAttentionLayerWiseConnector(
-                vllm_config, role, kv_cache_config
-            )
+            connector_cls = UCMHybridLinearAttentionLayerWiseConnector
         elif use_hybrid_linear_attention:
-            self.connector = UCMHybridLinearAttentionConnector(
-                vllm_config, role, kv_cache_config
-            )
+            connector_cls = UCMHybridLinearAttentionConnector
         elif use_cp_parallel:
-            self.connector = UCMCPConnector(vllm_config, role, kv_cache_config)
+            connector_cls = UCMCPConnector
         elif use_layerwise:
-            self.connector = UCMLayerWiseConnector(vllm_config, role, kv_cache_config)
+            connector_cls = UCMLayerWiseConnector
         else:
-            self.connector = UCMDirectConnector(vllm_config, role, kv_cache_config)
+            connector_cls = UCMDirectConnector
+
+        self._validate_recompute(
+            vllm_config,
+            kv_cache_config,
+            # FAWA and HLA Direct may be selected even with use_layerwise=True.
+            load_async=connector_cls
+            in (
+                UCMDirectConnector,
+                UCMMockConnector,
+                UCMFAWAConnector,
+                UCMHybridLinearAttentionConnector,
+            )
+            or (connector_cls is UCMCPConnector and not use_layerwise),
+            request_level=getattr(connector_cls, "supports_failed_recving", False),
+        )
+        self.connector = connector_cls(vllm_config, role, kv_cache_config)
 
     @property
     def requires_kv_delivery(self) -> bool:
