@@ -27,6 +27,7 @@ extra_javascript:
   - assets/manifest.js
   - assets/install.js
   - assets/readthedocs.js
+  - assets/tabs-toc.js
 
 theme:
   name: material
@@ -125,6 +126,7 @@ plugins:
             Benchmark: 基准测试
             AISBench: AISBench
             GLM-5.3 on A2-8 with PD Disaggregation: GLM-5.3 + A2-8机PD分离
+            GLM5.3 1P1D on A5-4 with PD Disaggregation: GLM5.3 + A5四机1P1D
             Toolkit: 工具集
             Precheck: 环境预检
             POSIX AIO: 存储读写测试
@@ -183,7 +185,7 @@ nav:
       - Support Matrix: user-guide/support-matrix/index.md
       - Model Tour:
           - user-guide/model-tour/index.md
-          - GLM: user-guide/model-tour/glm/index.md
+          - "GLM5.2 / GLM5.3": user-guide/model-tour/glm/index.md
           - Qwen: user-guide/model-tour/qwen3/index.md
           - DeepSeek: user-guide/model-tour/deepseek/index.md
           - MiniMax: user-guide/model-tour/minimax/index.md
@@ -236,6 +238,7 @@ nav:
   - Benchmark:
       - AISBench: benchmark/aisbench.md
       - GLM-5.3 on A2-8 with PD Disaggregation: benchmark/pd-disaggregation.md
+      - GLM5.3 1P1D on A5-4 with PD Disaggregation: benchmark/glm53-1p1d-a5.md
   - Toolkit:
       - toolkit/index.md
       - Precheck: toolkit/user/precheck.md
