@@ -987,6 +987,7 @@ TEST(KvClientImplTest, GlmBulkQueryStoreAndLoadUseTheSameLayout)
     auto client = CreateKvClient(MakeFactory(state), MakeProviderFactory(state));
     auto config = MakeConfig({10});
     config.keyResolution.engine = InferenceEngine::VLLM_ASCEND;
+    config.enableOffsetMapping = true;
     config.attrs = {
         {"model.name",             "glm-5.3"},
         {"model.base_kvns",        "cache"  },
@@ -1032,7 +1033,7 @@ TEST(KvClientImplTest, SglangIndexerReadsOnlyAlignWithModelLayout)
     const MemoryRegion region{MemoryType::HOST, reinterpret_cast<uintptr_t>(data.data()),
                               data.size()};
     const struct {
-        bool useModel;
+        bool enableMapping;
         int alignment;
         std::uint32_t expectedOffset;
     } cases[] = {
@@ -1041,22 +1042,21 @@ TEST(KvClientImplTest, SglangIndexerReadsOnlyAlignWithModelLayout)
         {true,  512,  17408    },
         {true,  1024, 18432    }
     };
-    for (const auto& [useModel, alignment, expectedOffset] : cases) {
+    for (const auto& [enableMapping, alignment, expectedOffset] : cases) {
         SCOPED_TRACE(expectedOffset);
         auto state = std::make_shared<TestState>();
-        auto client = CreateKvClient(MakeFactory(state));
+        auto client = CreateKvClient(MakeFactory(state), MakeProviderFactory(state));
         auto config = MakeConfig({10});
         config.keyResolution.engine = InferenceEngine::SGLANG;
         config.offsetAlignmentBytes = alignment;
-        if (useModel) {
-            config.attrs = {
-                {"model.name",             "glm-5.2" },
-                {"model.base_kvns",        "cache"   },
-                {"model.block_size",       "64"      },
-                {"model.kv_cache_dtype",   "fp8_e4m3"},
-                {"model.indexer_kv_dtype", "fp8_e4m3"}
-            };
-        }
+        config.enableOffsetMapping = enableMapping;
+        config.attrs = {
+            {"model.name",             "glm-5.2" },
+            {"model.base_kvns",        "cache"   },
+            {"model.block_size",       "64"      },
+            {"model.kv_cache_dtype",   "fp8_e4m3"},
+            {"model.indexer_kv_dtype", "fp8_e4m3"}
+        };
         ASSERT_TRUE(client->Init(config).ok());
 
         std::vector<RegisteredMemory> memory;
@@ -1075,7 +1075,7 @@ TEST(KvClientImplTest, SglangIndexerReadsOnlyAlignWithModelLayout)
         EXPECT_EQ(state->submittedEntries[0].offset, expectedOffset);
         EXPECT_EQ(state->submittedEntries[0].buffer.region.size, data.size());
 
-        if (useModel) {
+        if (enableMapping) {
             // Reject the entire batch before enqueueing, even for an identity map.
             auto invalid = entry;
             ++invalid.offset;

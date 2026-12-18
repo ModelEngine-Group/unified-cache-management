@@ -217,9 +217,9 @@ Status ParseModelConfigField(const std::string& key, const std::string& val,
 
 Status ValidateModelConfig(const KvModelConfig& model)
 {
-    if (!model.Enabled()) {
+    if (model.name.empty()) {
         return Status::Error(StatusCode::INVALID_ARGUMENT,
-                             "model.name is required when model.* configuration keys are set");
+                             "model.name is required when offset mapping is enabled");
     }
     if (model.baseKvns.empty()) {
         return Status::Error(StatusCode::INVALID_ARGUMENT, "model.base_kvns is required");
@@ -244,10 +244,8 @@ Status BuildModelConfigFromAttrs(const std::unordered_map<std::string, std::stri
                                  InferenceEngine engine, KvModelConfig& modelConfig)
 {
     KvModelConfig model;
-    bool hasModelFields = false;
     for (const auto& [key, value] : attrs) {
         if (key.rfind("model.", 0) != 0) { continue; }
-        hasModelFields = true;
         if (engine == InferenceEngine::VLLM_ASCEND && key.rfind("model.sglang.", 0) == 0) {
             return Status::Error(StatusCode::INVALID_ARGUMENT,
                                  key + " cannot be set when inference.engine=vllm_ascend");
@@ -259,10 +257,8 @@ Status BuildModelConfigFromAttrs(const std::unordered_map<std::string, std::stri
         auto status = ParseModelConfigField(key, value, model);
         if (!status.ok()) { return status; }
     }
-    if (hasModelFields) {
-        auto status = ValidateModelConfig(model);
-        if (!status.ok()) { return status; }
-    }
+    auto status = ValidateModelConfig(model);
+    if (!status.ok()) { return status; }
     modelConfig = std::move(model);
     return Status::OK();
 }

@@ -110,10 +110,14 @@ const ModelGeometrySpec* GetModelSpec(std::string_view name)
 }
 
 bool Is16BitCache(CacheDtype dtype)
-{ return dtype == CacheDtype::BF16 || dtype == CacheDtype::FP16; }
+{
+    return dtype == CacheDtype::BF16 || dtype == CacheDtype::FP16;
+}
 
 bool IsSglangFp8(CacheDtype dtype)
-{ return dtype == CacheDtype::FP8 || dtype == CacheDtype::FP8_E4M3; }
+{
+    return dtype == CacheDtype::FP8 || dtype == CacheDtype::FP8_E4M3;
+}
 
 Status ValidateVllmDsa(const KvModelConfig& cfg)
 {
@@ -190,13 +194,12 @@ Status ValidateVllmOptions(const KvModelConfig& cfg, const ModelGeometrySpec& sp
     if (const auto* dsv4 = std::get_if<Dsv4GeometrySpec>(&spec.geometry)) {
         return ValidateVllmDsv4(cfg, *dsv4, spec.numHiddenLayers);
     }
-    const auto* hybrid = std::get_if<HybridKdaDsaGeometrySpec>(&spec.geometry);
-    const auto alignment = hybrid ? hybrid->VllmBlockAlignment() : kVllmKernelBlockSize;
-    if (cfg.blockSize % alignment != 0) {
+    if (cfg.blockSize % kVllmKernelBlockSize != 0) {
         return Status::Error(StatusCode::INVALID_ARGUMENT,
                              "vllm_ascend requires model.block_size to be a multiple of " +
-                                 std::to_string(alignment) + " for " + cfg.name);
+                                 std::to_string(kVllmKernelBlockSize) + " for " + cfg.name);
     }
+    const auto* hybrid = std::get_if<HybridKdaDsaGeometrySpec>(&spec.geometry);
     const auto main = cfg.kvCacheDtype;
     const bool packed =
         main == CacheDtype::INT8 || main == CacheDtype::C8 || main == CacheDtype::FP8;
@@ -370,9 +373,6 @@ Status ValidateModelOptions(InferenceEngine engine, const KvModelConfig& modelCo
 }
 
 }  // namespace
-
-std::uint32_t HybridKdaDsaGeometrySpec::VllmBlockAlignment() const
-{ return std::lcm(kVllmKernelBlockSize, indexKpool * 16U); }
 
 Status ResolveModelSpec(InferenceEngine engine, const KvModelConfig& modelConfig,
                         const ModelGeometrySpec*& outSpec)

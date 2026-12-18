@@ -224,18 +224,21 @@ EOF
 | `transport.device_id` | Local ACL logical device ID (providers such as `AICPU` and `FAKE` prefer the device already bound to the calling thread and fall back to this value when unbound). On multi-NPU nodes, bind each worker to its local NPU before initializing its Mooncake client. |
 | `transport.fake_backend.*` | Used only by the `FAKE` provider (fields must carry the `transport.` prefix when loaded directly by the SDK). With `complete_immediately=false`, `FAKE` reads and writes files under `path` as `asu-<gnsid>/<key-hash>.bin`, where `<gnsid>` is the decimal `XXH32` hash of the resolved namespace, `latency_us` is the simulated delay in microseconds, and `worker_threads` is the background file I/O thread count. Setting `true` skips file I/O and reports misses for all lookups. |
 | `client.namespace_value_sizes` | Optional fixed object byte sizes (`namespace:bytes`, comma-separated) for single-object reads that automatically allocate destination buffers. Standard inference engine KV cache transfers supply target lengths and do not need this setting. |
-| `client.offset_alignment` | Offset alignment in bytes for model layouts (default 512). Set to 0 to preserve the supplied offsets. Without a model layout, KVClient always preserves the supplied offsets. |
 
-For GLM-5.2 and GLM-5.3, match the model settings in [kv_test_aicpu.conf](../../../kv_test/kv_test_aicpu.conf) to your engine configuration and set `model.base_kvns` to the Mooncake tenant name. KVClient computes namespace sizes at initialization. Do not reuse cached data after changing the layout or alignment.
-
-With vLLM-Ascend v0.30.0, GLM-5.2 and GLM-5.3 use SFA caches. BF16 and FP16 transfers keep NoPE and RoPE separate even when the block size increases.
-
-For **SGLang**, set `inference.engine=sglang` in `$SDK_CONFIG`. With model layout enabled, KVClient includes a single 4096-byte warmup slice in `model.base_kvns`. If you configure namespace sizes manually without a model and disable the Mooncake memory pool (`global_segment_size=0`), include the warmup object under the tenant name (`default` or the configured `tenant_id`).
+For **SGLang**, change `inference.engine` to `sglang` in `$SDK_CONFIG`. Some SGLang versions write and read back a 4096-byte warmup object during startup; if the Mooncake memory pool is disabled (for example, `global_segment_size=0`), also configure the fixed size for the tenant's default namespace (`default` for the default tenant, or substitute `tenant_id` from the Mooncake configuration):
 
 ```ini
 inference.engine=sglang
 client.namespace_value_sizes=default:4096
 ```
+
+### 4.3 Model Layout and Offset Alignment
+
+Model offset mapping is disabled by default. When disabled, KVClient ignores `model.*`, preserves caller offsets and uses manually configured namespace sizes. Keep it disabled if the caller already aligns offsets. To compute namespace sizes and map offsets from the model layout, set `client.enable_offset_mapping=true` and supply the model settings.
+
+With mapping enabled, `client.offset_alignment` sets the alignment of each slice start in bytes (default 512). Setting it to 0 preserves the original offsets while retaining namespace size calculation and slice boundary checks.
+
+For GLM-5.2 and GLM-5.3, match the model settings in [kv_test_aicpu.conf](../../../kv_test/kv_test_aicpu.conf) to your engine configuration and set `model.base_kvns` to the Mooncake tenant name. KVClient computes namespace sizes at initialization. Do not reuse cached data after changing the layout or alignment.
 
 ## 5. Enabling ExternalStore and Starting the Service
 

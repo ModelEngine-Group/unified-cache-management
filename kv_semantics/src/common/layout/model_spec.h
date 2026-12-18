@@ -107,8 +107,6 @@ struct KvModelConfig {
 
     VllmModelOptions vllm;
     SglangModelOptions sglang;
-
-    bool Enabled() const noexcept { return !name.empty(); }
 };
 
 // vLLM-Ascend capability and layout metadata for a built-in model.
@@ -138,8 +136,6 @@ struct HybridKdaDsaGeometrySpec {
     std::uint32_t linearHeadDim{0};
     std::uint32_t linearConvKernelDim{0};
     std::vector<std::uint32_t> fullAttnLayerIds;
-
-    std::uint32_t VllmBlockAlignment() const;
 };
 
 // Compressed KV source layer descriptor for DeepSeek-V4 models.
@@ -169,7 +165,7 @@ struct ModelGeometrySpec {
     SglangEngineSpec sglang;
 };
 
-// Parse and validate common options. Without model.* fields the layout stays disabled.
+// Parse and validate the model configuration for offset mapping.
 Status BuildModelConfigFromAttrs(const std::unordered_map<std::string, std::string>& attrs,
                                  InferenceEngine engine, KvModelConfig& modelConfig);
 

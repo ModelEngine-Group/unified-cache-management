@@ -204,17 +204,16 @@ TEST(ModelSpecTest, RejectsUnknownModelAndInvalidOptions)
               StatusCode::INVALID_ARGUMENT);
 }
 
-TEST(ModelConfigTest, IgnoresUnrelatedAttrsAndResetsPreviousModel)
+TEST(ModelConfigTest, RejectsMissingModelNameWithOnlyUnrelatedAttrs)
 {
     KvModelConfig model;
-    model.name = "glm-5.2";
-    ASSERT_TRUE(BuildModelConfigFromAttrs(
-                    {
-                        {"view.config_path", "file"}
+    const auto status = BuildModelConfigFromAttrs(
+        {
+            {"view.config_path", "file"}
     },
-                    InferenceEngine::GENERIC, model)
-                    .ok());
-    EXPECT_FALSE(model.Enabled());
+        InferenceEngine::GENERIC, model);
+    EXPECT_EQ(status.code, StatusCode::INVALID_ARGUMENT);
+    EXPECT_NE(status.message.find("model.name"), std::string::npos);
 }
 
 TEST(ModelConfigTest, LoadFromFileKeepsLastModelValueForLayout)
