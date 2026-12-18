@@ -1005,7 +1005,7 @@ TEST(KvClientImplTest, GlmBulkQueryStoreAndLoadUseTheSameLayout)
     ASSERT_TRUE(client->QueryAsync({key}, id, options).ok());
     ASSERT_TRUE(client->Wait(id, 1000, result).ok());
     ASSERT_TRUE(result.queryResult.has_value());
-    EXPECT_EQ(result.queryResult->valueSizes, std::vector<std::size_t>{6904320U});
+    EXPECT_EQ(result.queryResult->valueSizes, std::vector<std::size_t>{6898944U});
 
     // Start at layer 1. The preceding 256-byte indexer scale needs 256 bytes of padding.
     std::vector<std::byte> bytes(83968);

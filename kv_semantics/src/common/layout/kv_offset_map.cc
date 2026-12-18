@@ -61,6 +61,7 @@ Status BuildOffsetMaps(const std::vector<NamespaceSlicePlan>& plans, std::uint32
             rawOffset += length;
         }
 
+        entryMap.logicalSizeBytes = rawOffset;
         built.emplace(gnsid, std::move(entryMap));
     }
 
@@ -105,7 +106,7 @@ Status InitModelOffsetMaps(const KvClientConfig& config,
                                  outOffsetMaps);
     if (!status.ok()) { return status; }
     for (const auto& [gnsid, nsMap] : outOffsetMaps) {
-        valueSizesByGnsid.emplace(gnsid, nsMap.valueSizeBytes);
+        valueSizesByGnsid.emplace(gnsid, nsMap.logicalSizeBytes);
     }
     return Status::OK();
 }

@@ -41,7 +41,8 @@ struct OffsetMapEntry {
 // Maps each unpadded slice offset to its ASU byte offset and expected length.
 struct NamespaceOffsetMap {
     std::string namespaceName;
-    std::size_t valueSizeBytes{0};
+    std::size_t valueSizeBytes{0};    // ASU object size including alignment padding.
+    std::size_t logicalSizeBytes{0};  // Sum of the original slice lengths.
     // Identity maps still need entries to validate slice boundaries and lengths.
     std::unordered_map<std::uint32_t, OffsetMapEntry> offsetMap;
 };

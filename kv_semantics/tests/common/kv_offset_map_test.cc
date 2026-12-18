@@ -207,6 +207,7 @@ TEST(KvOffsetMapTest, Glm52VllmAscendLayerwiseMatchesExactLayout)
     const auto& nsMap = mapsByGnsid.at(HashNamespace("tenant-a"));
     EXPECT_EQ(nsMap.namespaceName, "tenant-a");
     EXPECT_EQ(nsMap.valueSizeBytes, 6904320U);
+    EXPECT_EQ(nsMap.logicalSizeBytes, 6898944U);
     EXPECT_EQ(nsMap.offsetMap.size(), 120U);
 
     ExpectSlices(mapsByGnsid, "tenant-a", GlmVllmSlices(0, 78, {83968}, {16384, 256}));
@@ -727,7 +728,9 @@ TEST(KvOffsetMapTest, ModelLayoutAloneDeterminesNamespaceSizes)
     EXPECT_EQ(sizes.count(HashNamespace("extra")), 0U);
     EXPECT_EQ(sizes.at(HashNamespace("tenant-a")), 4096U);
     EXPECT_EQ(sizes.at(HashNamespace("tenant-a_k_pp0")), 3274752U);
-    EXPECT_EQ(sizes.at(HashNamespace("tenant-a_indexer_pp0")), 678656U);
+    const auto indexer = HashNamespace("tenant-a_indexer_pp0");
+    EXPECT_EQ(sizes.at(indexer), 78U * 8448U);
+    EXPECT_EQ(maps.at(indexer).valueSizeBytes, 678656U);
 
     std::remove(path.c_str());
 }
