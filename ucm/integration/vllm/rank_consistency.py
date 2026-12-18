@@ -34,7 +34,8 @@ class RankConsistencyTracker:
 
     Marked blocks are excluded from external lookups: valid_prefix truncates
     prefix lookups, while membership checks let exact lookups mask only marked
-    keys. A reported rank0 dump success clears the mark (clear_dumped).
+    keys. A reported rank0 dump success clears the mark (clear_dumped),
+    unless some rank reported that block's dump as failed.
 
     The tracker is a performance guard, not a correctness mechanism: a spurious
     clear costs at most one extra "hit -> load NotFound -> re-mark" round. The
@@ -103,6 +104,7 @@ class RankConsistencyManager:
         self._missing_reqs: set[str] = set()
         self._missing_blocks: set[bytes] = set()
         self._dump_succeeded_blocks: set[bytes] = set()
+        self._dump_failed_blocks: set[bytes] = set()
         self._load_task_contexts: dict[
             int, tuple[UcmKVStoreBaseV1, dict[str, list[bytes]]]
         ] = {}
@@ -294,16 +296,20 @@ class RankConsistencyManager:
         worker_meta.missing_reqs.update(self._missing_reqs)
         worker_meta.missing_blocks.update(self._missing_blocks)
         worker_meta.dump_succeeded_blocks.update(self._dump_succeeded_blocks)
+        worker_meta.dump_failed_blocks.update(self._dump_failed_blocks)
         self._missing_reqs.clear()
         self._missing_blocks.clear()
         self._dump_succeeded_blocks.clear()
+        self._dump_failed_blocks.clear()
 
     def apply_worker_meta(self, worker_meta: Any) -> None:
         """Apply reported dump successes and load misses on the scheduler."""
         if self._tracker is None:
             return
         total_before = len(self._tracker)
-        cleared = self._tracker.clear_dumped(worker_meta.dump_succeeded_blocks)
+        cleared = self._tracker.clear_dumped(
+            worker_meta.dump_succeeded_blocks - worker_meta.dump_failed_blocks
+        )
         added = self._tracker.mark_missing(worker_meta.missing_blocks)
         total_after = len(self._tracker)
         if added or cleared:
@@ -330,3 +336,4 @@ class RankConsistencyManager:
             self._dump_failed_blocks_by_request.setdefault(request_id, set()).update(
                 request_block_ids
             )
+            self._dump_failed_blocks.update(request_block_ids)
