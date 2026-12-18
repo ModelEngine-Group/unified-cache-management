@@ -65,39 +65,31 @@ class StoreTest(unittest.TestCase):
         proxy = sys.modules["ucm._libs.ucm_proxy"]
         proxy.UcmError = UcmError
         proxy.ErrorCode = types.SimpleNamespace(InvalidParam="invalid")
-        for error, recovered, waits in (
-            (UcmError("transfer"), False, 1),
-            (UcmError("invalid"), True, 1),
-            (UcmError("invalid"), False, 2),
-            (RuntimeError("unexpected"), False, 2),
+        for waits, reports, expected in (
+            ([UcmError("transfer")], [], False),
+            ([UcmError("invalid")], [[(1, True)]], True),
+            ([UcmError("invalid")], [[]], False),
+            ([RuntimeError("interrupted"), None], [], True),
+            ([RuntimeError("unexpected")] * 2, [RuntimeError("poll again")], False),
         ):
-            with self.subTest(error=error, recovered=recovered):
+            with self.subTest(waits=waits, expected=expected):
                 worker = Mock()
-                worker.wait.side_effect = error
-                worker.get_finished.side_effect = [
-                    RuntimeError("poll"),
-                    [(1, True)] if recovered else [],
-                ]
+                worker.wait.side_effect = waits
+                worker.get_finished.side_effect = [RuntimeError("poll"), *reports]
                 adapter = store_api.UcmStoreAdapter(
                     None, worker, device_id=0, set_device=None
                 )
                 completion = Future()
-                buffers = object()
                 try:
                     with self.assertLogs(store_api.logger, level="ERROR") as logs:
-                        adapter._submit_job(
-                            "load", worker.load, completion, resources=buffers
-                        )
-                        self.assertEqual(completion.result(timeout=2), recovered)
-                    self.assertEqual(worker.wait.call_args_list, [call(1)] * waits)
-                    self.assertEqual(
-                        adapter._unconfirmed_resources, [buffers] if waits == 2 else []
-                    )
-                    self.assertIn("operation=load job_id=1", logs.output[1])
-                    self.assertIn(str(error), logs.output[1])
+                        adapter.submit_offload("plan", completion)
+                        self.assertEqual(completion.result(timeout=2), expected)
+                    self.assertEqual(worker.wait.call_args_list, [call(1)] * len(waits))
+                    self.assertEqual(worker.get_finished.call_count, 1 + len(reports))
+                    self.assertIn("operation=offload job_id=1", logs.output[1])
+                    self.assertIn(str(waits[0]), logs.output[1])
                 finally:
                     adapter.close()
-                self.assertFalse(adapter._unconfirmed_resources)
 
     def test_worker_creates_domain_before_scheduler_attaches(self):
         facts = dict(

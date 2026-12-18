@@ -80,41 +80,24 @@ class DeviceLayout:
         self.has_shared_shards = any(
             section.shared_shards for section in self.sections.values()
         )
-        devices = {section.device for section in self.sections.values()}
-        if len(devices) != 1:
-            raise ValueError("Store v2 requires all buffers on one device per rank")
-        self.device_id = devices.pop().index
-        if self.device_id is None:
-            raise ValueError("Store v2 requires an indexed accelerator device")
         self.num_layers = group.num_layers
         self.section_sizes = {s.name: s.total_size for s in self.sections.values()}
         self.identity = fingerprint(
             {source: s.identity for source, s in self.sections.items()}
         )
 
-    def expand(self, transfers, **kwargs):
+    def resolve_sections(self, transfers, **kwargs):
         by_name = {
             transfer.name: transfer
             for transfer in self.group.resolve_transfers(transfers, **kwargs)
         }
-        sections = []
-        for section in self.sections.values():
-            selected = tuple(
-                by_name[entry.name]
-                for entry in section.entries
-                if entry.name in by_name
-            )
-            if not selected:
-                continue
-            keys = selected[0].keys
-            if len(selected) != len(section.entries) or any(
-                t.keys != keys for t in selected
-            ):
-                raise ValueError(
-                    f"Pools in section {section.name} must share logical pages"
-                )
-            sections.append((section, selected))
-        return sections
+        # SGLang resolves all pools sharing an index source together, in the
+        # same page order. Page interleaving is disabled for dynamic linkers.
+        return [
+            (section, tuple(by_name[entry.name] for entry in section.entries))
+            for section in self.sections.values()
+            if section.entries[0].name in by_name
+        ]
 
 
 class SectionLayout:
@@ -134,7 +117,6 @@ class SectionLayout:
         self.entries = entries
         self.layers = []
         facts = []
-        devices = set()
         offset = 0
         covered = {entry.name: set() for entry in self.entries}
         for layer in range(num_layers):
@@ -155,7 +137,6 @@ class SectionLayout:
                         covered[entry.name].add(fragment)
                         base, stride, size = component[index]
                         buffer = entry.components[component_id][index]
-                        devices.add(buffer.device)
                         if not buffer.is_contiguous():
                             raise ValueError(
                                 "Store v2 requires contiguous physical buffers"
@@ -182,9 +163,6 @@ class SectionLayout:
                 raise ValueError(
                     "Pool layer mapping does not cover every physical buffer"
                 )
-        if len(devices) != 1:
-            raise ValueError(f"Store v2 requires section {name} on one device")
-        self.device = devices.pop()
         self.total_size = offset
         self.identity = fingerprint((namespace, model_identity, page_size, facts))
         self.shared_shards = bool(
@@ -207,10 +185,9 @@ class SectionLayout:
             sizes["local_rank_bytes"] += local[5]
             sizes["stored_object_bytes"] += stored[5]
         logger.info(
-            "SGLang UCM V2 device layout: section=%s device=%s "
+            "SGLang UCM V2 device layout: section=%s "
             "section_object_bytes=%d shared_shards=%s pools=%s",
             self.name,
-            self.device,
             self.total_size,
             self.shared_shards,
             pool_bytes,
@@ -284,7 +261,7 @@ class SectionLayout:
     def prepare(self, transfers):
         """Snapshot shared indices once, then interpret each pool's row geometry."""
         snapshots, locations = {}, {}
-        keys = tuple(transfers[0].keys)
+        page_count = len(transfers[0].keys)
         for entry, transfer in zip(self.entries, transfers):
             indices = transfer.host_indices
             if indices is None:
@@ -293,10 +270,10 @@ class SectionLayout:
             if source not in snapshots:
                 snapshots[source] = indices.detach().cpu()
             rows = entry.prepare_locations(snapshots[source])
-            if len(rows) != len(keys):
+            if len(rows) != page_count:
                 raise ValueError("Device page count does not match object keys")
             locations[entry.name] = np.asarray(rows, dtype=np.uint64)
-        return PreparedPages(self, keys, locations, transfers)
+        return PreparedPages(self, locations)
 
 
 @dataclass
@@ -309,22 +286,17 @@ class BlockPayload:
 @dataclass
 class PreparedPages:
     layout: SectionLayout
-    keys: tuple[str, ...]
     locations: dict
-    # Retain source tensors until the job ends, including a sliced index view.
-    transfers: tuple
 
     @classmethod
     def merge(cls, pages):
         first = pages[0]
         return cls(
             first.layout,
-            tuple(key for page in pages for key in page.keys),
             {
                 name: np.concatenate([page.locations[name] for page in pages])
                 for name in first.locations
             },
-            tuple(transfer for page in pages for transfer in page.transfers),
         )
 
     def payload_arrays(self, layer):

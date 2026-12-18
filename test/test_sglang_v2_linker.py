@@ -4,7 +4,7 @@ import hashlib
 import importlib
 import logging
 import sys
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from queue import Empty, Queue
@@ -31,7 +31,7 @@ def section(name="FA", shared=False):
     layout.name = name
     layout.block_ids.side_effect = block_ids
     layout.prepare.side_effect = lambda items: SimpleNamespace(
-        keys=items[0].keys, payloads=lambda: list(items[0].keys)
+        payloads=lambda: list(items[0].keys)
     )
     return layout
 
@@ -82,7 +82,6 @@ def api():
     with patch.dict(sys.modules, modules):
         adapter = importlib.import_module(f"{package}.ucm_direct_store_adapter")
         linker = importlib.import_module(f"{package}.ucm_direct_linker")
-    linker.DeviceLayout = lambda group, *args, **kw: group
     adapter.pack_load_arrays = lambda arrays: (arrays,)
     adapter.pack_dump_payloads = lambda payloads: (payloads,)
 
@@ -181,11 +180,11 @@ def make(api, store, request):
         layout = section(shared=shared)
         layout.num_layers = 1
         layout.section_sizes = {"FA": 8192}
-        layout.device_id = 3
+        api.get_device_module.return_value.current_device.return_value = 3
         layout.has_shared_shards = shared
         layout.rank_replicated = not shared
         layout.entries = (SimpleNamespace(name="mamba"),) if mamba else ()
-        layout.expand.side_effect = lambda items, **kw: (
+        layout.resolve_sections.side_effect = lambda items, **kw: (
             [(layout, items)] if items else []
         )
         params = SimpleNamespace(
@@ -201,9 +200,10 @@ def make(api, store, request):
         )
         api.get_parallel = lambda: SimpleNamespace(**parallel)
         api.dist.get_rank.return_value = rank
-        linker = api.UcmDirectLinker(
-            None, params, components=(), extra_config={"store": store}
-        )
+        with patch.object(api, "DeviceLayout", return_value=layout):
+            linker = api.UcmDirectLinker(
+                None, params, components=(), extra_config={"store": store}
+            )
         linker.record_transfer_ready = Mock(
             return_value=SimpleNamespace(indices_ready=Mock(), forward_done=None)
         )
@@ -240,6 +240,7 @@ def test_cache_domains_and_mamba_counter(make, store):
     for dp, adp, rank in [(0, 0, 0), (0, 0, 1), (1, 0, 0), (0, 1, 0)]:
         linker = make(rank, dp_rank=dp, attn_dp_rank=adp, mamba=True)
         linker.registration.assert_called_once_with(linker.layer_done_counter)
+        assert store.facts["device_id"] == 3
         assert store.facts["worker_index"] == rank
         assert store.facts["worker_number"] == 2
         domains.append(store.facts["unique_id"])
@@ -292,7 +293,7 @@ def test_resume(linker, store, case, keys, answers, queries, hits, caplog):
 
 def test_sparse_snapshot_rechecked_after_resume(linker, store):
     state = section("MAMBA")
-    linker.layout.expand.side_effect = lambda items: [
+    linker.layout.resolve_sections.side_effect = lambda items: [
         (linker.layout, items),
         (state, transfers("b", "trailing_pages")),
     ]
@@ -361,6 +362,95 @@ def test_empty_owner_loads_peer_blocks(make, api, store, failure):
     assert not linker._group_load_windows
 
 
+@pytest.mark.parametrize(
+    "shared,failure",
+    [(False, None), (True, None), (True, "peer"), (False, "owner"), (True, "close")],
+)
+def test_tp_load_verdict(make, api, store, shared, failure):
+    owner, peer = make(0, shared=shared), make(1, shared=shared)
+    votes = []
+
+    def reduce(value, *, dst, op, group):
+        store.finish_load.assert_not_called()
+        assert dst == 3 and op == api.dist.ReduceOp.MIN
+        votes.append(bool(value.item()))
+        # Only the destination can use the reduced tensor.
+        value.fill(all(votes) if group is owner._cache_group else not votes[-1])
+
+    api.dist.reduce.side_effect = reduce
+    if failure == "close":
+        store.finish_load.side_effect = RuntimeError("finish failed")
+    for linker, role in ((peer, "peer"), (owner, "owner")):
+        batch = Future()
+        batch.set_result(failure != role)
+        linker._load_batches[0] = batch
+        linker._group_load_windows[0] = X if linker is owner else b""
+        linker.layer_done_counter.finish.return_value = True
+
+    peer_ok = peer.finish_layer_wise_loading(0)
+    owner_ok = owner.finish_layer_wise_loading(0)
+    assert votes == [failure != "peer", failure != "owner"]
+    assert peer_ok == (failure != "peer")
+    assert owner_ok == (failure is None)
+    store.finish_load.assert_called_once_with(X, all(votes))
+    assert not owner._group_load_windows and not peer._group_load_windows
+    api.dist.all_reduce.assert_not_called()
+    api.dist.broadcast.assert_not_called()
+    api.dist.broadcast_object_list.assert_not_called()
+    api.dist.barrier.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "method,rank,shared",
+    [("reset", 0, False), ("close", 1, False), ("close", 0, False), ("reset", 0, True)],
+)
+def test_tp_load_teardown(make, api, store, method, rank, shared):
+    linker = make(rank, shared=shared)
+    linker.reset()
+    # Shared shards have two existing dump barriers even without a load.
+    assert api.dist.barrier.call_count == (2 if shared else 0)
+    api.dist.barrier.reset_mock()
+    batch = Future()
+    landed = method != "reset"
+    batch.set_result(landed)
+    linker._load_batches[0] = batch
+    linker._group_load_windows[0] = b"" if rank else X
+    linker.layer_done_counter.finish.return_value = True
+
+    def barrier(*, group):
+        assert group is linker._cache_group
+        assert not linker._group_load_windows
+        if rank:
+            store.finish_load.assert_not_called()
+        else:
+            store.finish_load.assert_called_once_with(X, landed)
+
+    api.dist.barrier.side_effect = barrier
+    getattr(linker, method)()
+    api.dist.reduce.assert_called_once()
+    assert api.dist.barrier.call_count == (2 if shared else 1)
+    api.dist.broadcast.assert_not_called()
+
+
+def test_resolve_sections_preserves_pool_order_and_partial_loads(api):
+    kv, draft, state = (SimpleNamespace(name=n) for n in ("kv", "draft", "mamba"))
+    fa = SimpleNamespace(entries=(draft, kv))
+    mamba = SimpleNamespace(entries=(state,))
+    layout = api.DeviceLayout.__new__(api.DeviceLayout)
+    layout.sections = {"kv": fa, "mamba": mamba}
+    layout.group = Mock()
+    layout.group.resolve_transfers.return_value = [kv, state, draft]
+    assert layout.resolve_sections([kv, state]) == [
+        (fa, (draft, kv)),
+        (mamba, (state,)),
+    ]
+
+    layout.group.resolve_transfers.return_value = [state]
+    options = dict(allow_partial=True, allow_missing_kv=True)
+    assert layout.resolve_sections([state], **options) == [(mamba, (state,))]
+    layout.group.resolve_transfers.assert_called_with([state], **options)
+
+
 def test_merge_reads_keeps_conflicting_destinations(api, linker):
     fa, other = Mock(), Mock()
     pending = {}
@@ -370,18 +460,18 @@ def test_merge_reads_keeps_conflicting_destinations(api, linker):
         ("c", fa, Y, 3),
         ("d", other, Y, 4),
     ]:
-        pages = api.PreparedPages(layout, (key,), {"kv": np.array([row])}, (rid,))
+        pages = api.PreparedPages(layout, {"kv": np.array([row])})
         layout.prepare.side_effect = lambda value: value
         pending[rid] = [(layout, pages, key)]
     assert [
-        (keys, p.locations["kv"].tolist(), p.transfers)
+        (keys, p.locations["kv"].tolist(), p.layout)
         for p, keys in linker._prepare_load_batch(pending)
-    ] == [(X + Y, [1, 3], ("a", "c")), (X, [2], ("b",)), (Y, [4], ("d",))]
+    ] == [(X + Y, [1, 3], fa), (X, [2], fa), (Y, [4], other)]
 
 
 @pytest.mark.parametrize("success", [True, False])
 def test_layer_ready_after_worker_completion(linker, store, success):
-    pages = SimpleNamespace(keys=("x",), payload_arrays=lambda *args: "arrays")
+    pages = SimpleNamespace(payload_arrays=lambda *args: "arrays")
     linker.layout.prepare.side_effect = None
     linker.layout.prepare.return_value = pages
     with ThreadPoolExecutor(1) as executor:
@@ -395,6 +485,34 @@ def test_layer_ready_after_worker_completion(linker, store, success):
         assert batch.result(timeout=2) == success
     store.finish_load.assert_called_once_with(X, success)
     assert linker.layer_done_counter.complete.called == success
+
+
+def test_load_drains_partial_submission_before_closing(linker, store):
+    pending = Future()
+    submitted = Event()
+
+    def fail_after_submit(submissions, handle, jobs):
+        jobs.append(pending)
+        submitted.set()
+        raise RuntimeError("submission failed")
+
+    linker.adapter.submit_load_layer = fail_after_submit
+    linker.layout.prepare.side_effect = None
+    linker.layout.prepare.return_value = SimpleNamespace(
+        payload_arrays=lambda layer: "arrays"
+    )
+    with ThreadPoolExecutor(1) as executor:
+        batch = executor.submit(
+            linker._run_load_batch, 0, {"r": [(linker.layout, (), X)]}, [Mock()]
+        )
+        try:
+            assert submitted.wait(timeout=2)
+            store.finish_load.assert_not_called()
+        finally:
+            pending.set_exception(RuntimeError("later job failed"))
+        assert not batch.result(timeout=2)
+    store.finish_load.assert_called_once_with(X, False)
+    assert str(linker.layer_done_counter.fail.call_args.args[1]) == "submission failed"
 
 
 @pytest.mark.parametrize("rank", [None, 0, 1])
@@ -603,24 +721,28 @@ def test_dump_dependency_failure(linker, store):
     assert store.submissions.empty()
 
 
-def test_independent_section_results(linker, store):
+@pytest.mark.parametrize("handle", [42, 0])
+def test_independent_section_results(linker, store, handle):
     other = section("MAMBA")
-    other.prepare.side_effect = lambda items: SimpleNamespace(
-        keys=("y",), payloads=lambda: [[1, 2]]
-    )
-    linker.layout.expand.side_effect = lambda items, **kw: [
+    other.prepare.side_effect = lambda items: SimpleNamespace(payloads=lambda: [[1, 2]])
+    linker.layout.resolve_sections.side_effect = lambda items, **kw: [
         (linker.layout, items),
         (other, transfers("y")),
     ]
     ready = linker.record_transfer_ready.return_value
-    ready.forward_done = SimpleNamespace(cuda_event=42)
+    ready.forward_done = Mock(cuda_event=handle)
+    submit_dump = Mock(wraps=linker.adapter.submit_dump)
+    linker.adapter.submit_dump = submit_dump
     node = enqueue(linker)
     for key, payload in [(X, ["x"]), (Y, [[1, 2]])]:
         job, data = store.take("dump")
-        assert data == (key, payload, 42)
+        assert data == (key, payload, handle)
         store.finish(job, key == X)
     ready.indices_ready.synchronize.assert_called_once()
     assert not node.result(timeout=2)
+    expected_event = ready.forward_done if handle else None
+    assert all(call.args[-1] is expected_event for call in submit_dump.call_args_list)
+    assert ready.forward_done.synchronize.call_count == (0 if handle else 1)
     assert not linker.pop_completed_offload()
     store.finish_dump.assert_has_calls([call(X, True), call(Y, False)], any_order=True)
 
