@@ -77,7 +77,7 @@ ucm_ec_connector:
     posix_capacity_gb: 10240
     posix_io_engine: "psync"
     posix_data_trans_concurrency: 128
-    cache_buffer_capacity_gb: 32
+    cache_rank_capacity_gb: 3
   encoder_cache_config:
     chunk_bytes_kb: 512
     enable_epd_disaggregate: false
@@ -212,7 +212,7 @@ num_chunks                  = num_full_chunks + (1 if tail_bytes else 0)
 - **StoreV1 assembly (`create_ucm_ec_store`)**:
   - Sets `tensor_size_list = [layout.chunk_bytes]` and derives 4096-byte aligned `shard_size` / `block_size` via `_get_store_io_sizes()`;
   - Computes `gc_block_size` via `_get_store_gc_block_size()` (exact `chunk_bytes` for `YuanRong|Posix`, aligned `block_size` otherwise) and grants `posix_gc_enable=True` exclusively to `gc_owner` (DP0 Scheduler);
-  - Injects `share_buffer_enable=True`, `use_gdr=False`, `local_rank_size = cache_rank_count(parallel_config)`, NUMA affinity, and DP-partitioned `cache_buffer_capacity_gb` (default 160 GB) on a shallow copy without mutating user YAML.
+  - Injects `share_buffer_enable=True`, `use_gdr=False`, `local_rank_size = cache_rank_count(parallel_config)`, NUMA affinity, and the per-rank budget multiplied by the local EC worker count on a shallow copy without mutating user YAML.
 
 ---
 

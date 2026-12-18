@@ -37,6 +37,7 @@ def connector():
         "_non_negative_ms",
         "wait_for_save",
         "_generate_dispatch_meta",
+        "_clear_load_failure",
     }
     cls.body = [
         n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in methods
@@ -204,7 +205,12 @@ def real_worker(enabled=True):
 
 
 def report(manager):
-    meta = NS(missing_reqs=set(), missing_blocks=set(), dump_succeeded_blocks=set())
+    meta = NS(
+        missing_reqs=set(),
+        missing_blocks=set(),
+        dump_succeeded_blocks=set(),
+        dump_failed_blocks=set(),
+    )
     manager.update_worker_meta(meta)
     return meta
 
