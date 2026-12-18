@@ -222,7 +222,7 @@ def _build_v41_hash_meta(
     # owner, not the CUDA value/scale segments. Never reuse files
     # written by the old Ascend C4 adapter or a GPU deployment.
     is_ascend_v41 = any(
-        type(inner).__name__.startswith("Ascend")
+        type(getattr(inner, "source", inner)).__name__.startswith("Ascend")
         and getattr(inner, "model_version", None) == "deepseek_v41"
         for group in kv_cache_config.kv_cache_groups
         for inner in (
@@ -742,7 +742,9 @@ def _ascend_v41_whole_page_sizes(kv_cache_config) -> dict[str, int]:
         specs = list(nested.values()) if nested else [spec]
         if not all(getattr(s, "prefix_cacheable", True) for s in specs):
             if not all(
-                any(cls.__name__ == "CircularBufferSpec" for cls in type(s).__mro__)
+                getattr(s, "is_circular", False)
+                or getattr(s, "rebuilt_by_replay", False)
+                or any(cls.__name__ == "CircularBufferSpec" for cls in type(s).__mro__)
                 or (
                     getattr(s, "sliding_window", None) is not None
                     and not getattr(s, "prefix_cacheable", True)
@@ -1180,9 +1182,15 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             for group in kv_cache_groups
             for spec in cls._specs_for_group(group)
         }
-        # GPU FAWA is currently selected for DeepSeek-V4 style MLA+SWA layouts.
+        # HY V4 Flash also combines MLA with a sliding-window manager. Only
+        # DeepSeek's compressed window layout belongs to the FAWA connector.
         DS_V4_REQUIRED_SPECS = frozenset({"SlidingWindowMLASpec"})
-        gpu_support = DS_V4_REQUIRED_SPECS.issubset(spec_names)
+        gpu_support = DS_V4_REQUIRED_SPECS.issubset(spec_names) or any(
+            getattr(spec, "is_window_mla", False)
+            and getattr(spec, "model_version", None) in ("deepseek_v4", "deepseek_v41")
+            for group in kv_cache_groups
+            for spec in cls._specs_for_group(group)
+        )
         if gpu_support:
             return True
         return cls.can_handle_ascend_kv_cache_config(kv_cache_config)
@@ -1202,7 +1210,13 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             for spec in cls._specs_for_group(group)
         }
         ASCEND_REQUIRED_SPECS = frozenset({"AscendSlidingWindowMLASpec"})
-        npu_support = ASCEND_REQUIRED_SPECS.issubset(spec_names)
+        npu_support = ASCEND_REQUIRED_SPECS.issubset(spec_names) or any(
+            getattr(spec, "is_window_mla", False)
+            and getattr(spec, "model_version", None) in ("deepseek_v4", "deepseek_v41")
+            and type(spec.source).__name__.startswith("Ascend")
+            for group in kv_cache_groups
+            for spec in cls._specs_for_group(group)
+        )
         return npu_support
 
     @classmethod
