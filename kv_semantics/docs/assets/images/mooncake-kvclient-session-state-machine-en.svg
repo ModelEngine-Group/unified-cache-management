@@ -1,0 +1,103 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1240" height="828" viewBox="0 0 1240 828">
+<defs>
+  <filter id="shadow" x="-4%" y="-6%" width="108%" height="118%">
+    <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#0f172a" flood-opacity="0.08"/>
+  </filter>
+  <linearGradient id="gSlate" x1="0" y1="0" x2="0" y2="1">
+    <stop offset="0%" stop-color="#f8fafc"/><stop offset="100%" stop-color="#e2e8f0"/>
+  </linearGradient>
+  <linearGradient id="gBlue" x1="0" y1="0" x2="0" y2="1">
+    <stop offset="0%" stop-color="#eff6ff"/><stop offset="100%" stop-color="#dbeafe"/>
+  </linearGradient>
+  <linearGradient id="gIndigo" x1="0" y1="0" x2="0" y2="1">
+    <stop offset="0%" stop-color="#eef2ff"/><stop offset="100%" stop-color="#e0e7ff"/>
+  </linearGradient>
+  <linearGradient id="gAmber" x1="0" y1="0" x2="0" y2="1">
+    <stop offset="0%" stop-color="#fffbeb"/><stop offset="100%" stop-color="#fef3c7"/>
+  </linearGradient>
+  <marker id="arrSlate" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+    <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#475569"/>
+  </marker>
+  <marker id="arrBlue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+    <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#2563eb"/>
+  </marker>
+  <marker id="arrIndigo" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+    <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#4f46e5"/>
+  </marker>
+  <marker id="arrAmber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+    <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#d97706"/>
+  </marker>
+  <marker id="arrEmerald" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+    <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#059669"/>
+  </marker>
+  <marker id="arrRose" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+    <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#e11d48"/>
+  </marker>
+</defs>
+<rect width="100%" height="100%" fill="#ffffff"/>
+<text x="36" y="48" font-family="Microsoft YaHei, PingFang SC, Segoe UI, sans-serif" font-size="28" font-weight="700" fill="#0f172a" text-anchor="start">Layered range put session state machine and teardown routing</text>
+<text x="36" y="78" font-family="Microsoft YaHei, PingFang SC, Segoe UI, sans-serif" font-size="14" fill="#475569" text-anchor="start">PutSessionEntry tracks native and external integrity independently; first range error per target halts further writes to it.</text>
+<rect x="240" y="104" width="760" height="62" rx="10" fill="url(#gBlue)" stroke="#2563eb" stroke-width="1.8" filter="url(#shadow)"/>
+<text x="620" y="130" font-family="Microsoft YaHei, PingFang SC, Segoe UI, sans-serif" font-size="17" font-weight="700" fill="#0f172a" text-anchor="middle">batch_put_session_start</text>
+<text x="620" y="154" font-family="Microsoft YaHei, PingFang SC, Segoe UI, sans-serif" font-size="13" fill="#334155" text-anchor="middle">Allocate native memory replicas and create PutSessionEntry (registered Device / Host buffers)</text>
+<path d="M 460 166 L 460 194 L 310 194 L 310 226" fill="none" stroke="#2563eb" stroke-width="2" marker-end="url(#arrBlue)"/>
+<text x="348" y="187" font-family="Microsoft YaHei, PingFang SC, Segoe UI, sans-serif" font-size="12.5" font-weight="600" fill="#1e40af" text-anchor="middle">Memory replicas allocated</text>
+<path d="M 780 166 L 780 194 L 930 194 L 930 226" fill="none" stroke="#d97706" stroke-width="2" marker-end="url(#arrAmber)"/>
+<text x="794" y="187" font-family="Microsoft YaHei, PingFang SC, Segoe UI, sans-serif" font-size="12.5" font-weight="600" fill="#92400e" text-anchor="start">Alloc failed / no memory replica (external enabled)</text>
+<rect x="60" y="228" width="500" height="114" rx="10" fill="#eff6ff" stroke="#2563eb" stroke-width="2" filter="url(#shadow)"/>
+<rect x="78" y="242" width="152" height="22" rx="11.0" fill="#dbeafe"/>
+<text x="154.0" y="257.32" font-family="Microsoft YaHei, PingFang SC, Segoe UI, sans-serif" font-size="12" font-weight="600" fill="#1e40af" text-anchor="middle">DUAL-WRITE · OK</text>
+<text x="310" y="286" font-family="Microsoft YaHei, PingFang SC, Segoe UI, sans-serif" font-size="12.5" font-weight="600" fill="#0f172a" text-anchor="middle">external_only = false  |  native_error = ∅  |  external_error = ∅</text>
+<text x="310" y="316" font-family="Microsoft YaHei, PingFang SC, Segoe UI, sans-serif" font-size="12.5" fill="#334155" text-anchor="middle">batch_put_from_multi_buffer_ranges writes both targets concurrently</text>
+<rect x="680" y="228" width="500" height="114" rx="10" fill="#fffbeb" stroke="#d97706" stroke-width="2" filter="url(#shadow)"/>
+<rect x="698" y="242" width="142" height="22" rx="11.0" fill="#fef3c7"/>
+<text x="769.0" y="257.32" font-family="Microsoft YaHei, PingFang SC, Segoe UI, sans-serif" font-size="12" font-weight="600" fill="#92400e" text-anchor="middle">EXTERNAL-ONLY</text>
+<text x="930" y="286" font-family="Microsoft YaHei, PingFang SC, Segoe UI, sans-serif" font-size="13.5" font-weight="600" fill="#0f172a" text-anchor="middle">external_only = true  |  external_error = ∅</text>
+<text x="930" y="316" font-family="Microsoft YaHei, PingFang SC, Segoe UI, sans-serif" font-size="13.5" fill="#334155" text-anchor="middle">Skips native writes; submits BatchPutExternalRangesAsync only</text>
+<path d="M 210 342 L 210 404" fill="none" stroke="#d97706" stroke-width="2" marker-end="url(#arrAmber)"/>
+<text x="126" y="378" font-family="Microsoft YaHei, PingFang SC, Segoe UI, sans-serif" font-size="12.5" font-weight="600" fill="#b45309" text-anchor="middle">Native range fails</text>
+<path d="M 420 342 L 420 372 L 590 372 L 590 404" fill="none" stroke="#4f46e5" stroke-width="2" marker-end="url(#arrIndigo)"/>
+<text x="506" y="364" font-family="Microsoft YaHei, PingFang SC, Segoe UI, sans-serif" font-size="12.5" font-weight="600" fill="#3730a3" text-anchor="middle">External range fails</text>
+<path d="M 1030 342 L 1030 404" fill="none" stroke="#e11d48" stroke-width="2" marker-end="url(#arrRose)"/>
+<text x="1108" y="378" font-family="Microsoft YaHei, PingFang SC, Segoe UI, sans-serif" font-size="12.5" font-weight="600" fill="#be123c" text-anchor="middle">External range fails</text>
+<rect x="40" y="406" width="360" height="122" rx="10" fill="#fff7ed" stroke="#ea580c" stroke-width="1.8" filter="url(#shadow)"/>
+<rect x="56" y="420" width="196" height="22" rx="11.0" fill="#ffedd5"/>
+<text x="154.0" y="435.14" font-family="Microsoft YaHei, PingFang SC, Segoe UI, sans-serif" font-size="11.5" font-weight="600" fill="#9a3412" text-anchor="middle">NATIVE FAILED · EXT OK</text>
+<text x="220" y="464" font-family="Microsoft YaHei, PingFang SC, Segoe UI, sans-serif" font-size="13" font-weight="600" fill="#0f172a" text-anchor="middle">native_error = E1  |  external_error = ∅</text>
+<text x="220" y="490" font-family="Microsoft YaHei, PingFang SC, Segoe UI, sans-serif" font-size="13" fill="#475569" text-anchor="middle">Stops later native ranges; writes external only</text>
+<text x="220" y="513" font-family="Microsoft YaHei, PingFang SC, Segoe UI, sans-serif" font-size="12.5" fill="#9a3412" text-anchor="middle">Returns external bytes written</text>
+<rect x="440" y="406" width="360" height="122" rx="10" fill="#eef2ff" stroke="#4f46e5" stroke-width="1.8" filter="url(#shadow)"/>
+<rect x="456" y="420" width="208" height="22" rx="11.0" fill="#e0e7ff"/>
+<text x="560.0" y="435.14" font-family="Microsoft YaHei, PingFang SC, Segoe UI, sans-serif" font-size="11.5" font-weight="600" fill="#3730a3" text-anchor="middle">EXTERNAL FAILED · NAT OK</text>
+<text x="620" y="464" font-family="Microsoft YaHei, PingFang SC, Segoe UI, sans-serif" font-size="13" font-weight="600" fill="#0f172a" text-anchor="middle">native_error = ∅  |  external_error = E2</text>
+<text x="620" y="490" font-family="Microsoft YaHei, PingFang SC, Segoe UI, sans-serif" font-size="13" fill="#475569" text-anchor="middle">Logs WARNING; halts external, writes native</text>
+<text x="620" y="513" font-family="Microsoft YaHei, PingFang SC, Segoe UI, sans-serif" font-size="12.5" fill="#3730a3" text-anchor="middle">Returns native bytes written</text>
+<rect x="840" y="406" width="360" height="122" rx="10" fill="#fff1f2" stroke="#e11d48" stroke-width="1.8" filter="url(#shadow)"/>
+<rect x="856" y="420" width="124" height="22" rx="11.0" fill="#ffe4e6"/>
+<text x="918.0" y="435.14" font-family="Microsoft YaHei, PingFang SC, Segoe UI, sans-serif" font-size="11.5" font-weight="600" fill="#9f1239" text-anchor="middle">BOTH FAILED</text>
+<text x="1020" y="464" font-family="Microsoft YaHei, PingFang SC, Segoe UI, sans-serif" font-size="13" font-weight="600" fill="#0f172a" text-anchor="middle">Both destinations have latched errors</text>
+<text x="1020" y="490" font-family="Microsoft YaHei, PingFang SC, Segoe UI, sans-serif" font-size="13" fill="#475569" text-anchor="middle">Subsequent ranges return error immediately</text>
+<text x="1020" y="513" font-family="Microsoft YaHei, PingFang SC, Segoe UI, sans-serif" font-size="12.5" fill="#9f1239" text-anchor="middle">Prefers native_error, else external_error</text>
+<path d="M 800 467 L 838 467" fill="none" stroke="#e11d48" stroke-width="2" marker-end="url(#arrRose)"/>
+<path d="M 220 528 L 220 554 L 930 554 L 930 530" fill="none" stroke="#e11d48" stroke-width="1.8" stroke-dasharray="5,4" marker-end="url(#arrRose)"/>
+<text x="575" y="547" font-family="Microsoft YaHei, PingFang SC, Segoe UI, sans-serif" font-size="12" font-weight="600" fill="#be123c" text-anchor="middle">Second destination fails → transitions to BOTH FAILED</text>
+<rect x="40" y="576" width="1160" height="226" rx="12" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.8" filter="url(#shadow)"/>
+<text x="620" y="608" font-family="Microsoft YaHei, PingFang SC, Segoe UI, sans-serif" font-size="13.5" font-weight="700" fill="#0f172a" text-anchor="middle">Session teardown (batch_put_session_end / revoke): set writable = false, wait via wait_session_put_idle until inflight_transfers == 0</text>
+<rect x="64" y="630" width="356" height="150" rx="10" fill="#ecfdf5" stroke="#10b981" stroke-width="1.8"/>
+<rect x="80" y="644" width="246" height="22" rx="11.0" fill="#d1fae5"/>
+<text x="203.0" y="659.14" font-family="Microsoft YaHei, PingFang SC, Segoe UI, sans-serif" font-size="11.5" font-weight="600" fill="#065f46" text-anchor="middle">End · Native OK (Dual / Ext Fail)</text>
+<text x="242" y="702" font-family="Microsoft YaHei, PingFang SC, Segoe UI, sans-serif" font-size="13" font-weight="600" fill="#0f172a" text-anchor="middle">Commit native memory replicas via BatchPutEnd</text>
+<text x="242" y="734" font-family="Microsoft YaHei, PingFang SC, Segoe UI, sans-serif" font-size="13" fill="#334155" text-anchor="middle">Returns BatchPutEnd result (OK on success)</text>
+<rect x="442" y="630" width="356" height="150" rx="10" fill="#fff7ed" stroke="#ea580c" stroke-width="1.8"/>
+<rect x="458" y="644" width="271" height="22" rx="11.0" fill="#ffedd5"/>
+<text x="593.5" y="659.14" font-family="Microsoft YaHei, PingFang SC, Segoe UI, sans-serif" font-size="11.5" font-weight="600" fill="#9a3412" text-anchor="middle">End · Failed Native (Nat / Both Fail)</text>
+<text x="620" y="690" font-family="Microsoft YaHei, PingFang SC, Segoe UI, sans-serif" font-size="13" font-weight="600" fill="#0f172a" text-anchor="middle">collect_failed_native_puts removes from End</text>
+<text x="620" y="718" font-family="Microsoft YaHei, PingFang SC, Segoe UI, sans-serif" font-size="13" fill="#334155" text-anchor="middle">Revokes partial replicas via revoke_put_replicas</text>
+<text x="620" y="746" font-family="Microsoft YaHei, PingFang SC, Segoe UI, sans-serif" font-size="12.5" fill="#9a3412" text-anchor="middle">External OK → OK; both failed → native_error</text>
+<rect x="820" y="630" width="356" height="150" rx="10" fill="#f1f5f9" stroke="#64748b" stroke-width="1.8"/>
+<rect x="836" y="644" width="224" height="22" rx="11.0" fill="#e2e8f0"/>
+<text x="948.0" y="659.14" font-family="Microsoft YaHei, PingFang SC, Segoe UI, sans-serif" font-size="11.5" font-weight="600" fill="#334155" text-anchor="middle">External-Only / session_revoke</text>
+<text x="998" y="690" font-family="Microsoft YaHei, PingFang SC, Segoe UI, sans-serif" font-size="13" font-weight="600" fill="#0f172a" text-anchor="middle">external_only: erase local session only</text>
+<text x="998" y="718" font-family="Microsoft YaHei, PingFang SC, Segoe UI, sans-serif" font-size="12.5" fill="#334155" text-anchor="middle">(End + external_error → error; else OK)</text>
+<text x="998" y="746" font-family="Microsoft YaHei, PingFang SC, Segoe UI, sans-serif" font-size="12.5" fill="#475569" text-anchor="middle">Dual revoke: revoke_put_replicas → native status</text>
+</svg>
