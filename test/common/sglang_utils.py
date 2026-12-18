@@ -90,7 +90,12 @@ linker_module = load_source(
     create_metrics_logger=metrics_module.create_metrics_logger,
     **{
         name: getattr(adapter_module, name)
-        for name in ("UcmDirectStoreAdapter", "UcmLayerTransfer", "UcmPoolMetadata")
+        for name in (
+            "DsaSharedLayout",
+            "UcmDirectStoreAdapter",
+            "UcmLayerTransfer",
+            "UcmPoolMetadata",
+        )
     },
 )
 pipeline_module = load_source(
