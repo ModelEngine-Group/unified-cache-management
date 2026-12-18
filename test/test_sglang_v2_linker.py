@@ -318,24 +318,48 @@ def test_cancel_load(linker, store):
 
 
 @pytest.mark.parametrize(
-    "local,peer,expected,gather",
-    [(Y + X + Y, X + Y, X + Y, False), (b"", b"", None, False), (b"", Y, Y, True)],
+    "rank,case",
+    [(rank, case) for rank in (0, 1) for case in ("empty", "success", "open failure")]
+    + [(1, "mismatch")],
 )
-def test_tp_load_plan(make, api, local, peer, expected, gather):
-    linker = make(0)
+def test_tp_load_open(make, api, store, rank, case):
+    linker = make(rank)
+    active = case in ("success", "open failure")
+    error = "open failed" if case == "open failure" else None
+    if active or case == "mismatch":
+        linker._pending_loads["r"] = [(None, None, X + Y + X)]
+    if error:
+        store.prepare_load.side_effect = RuntimeError(error)
 
-    def reduce(votes, **kwargs):
-        other = [int(not peer), *api._plan_digest_vote(bytes([bool(peer)]) + peer)]
-        votes[:] = np.minimum(votes, other)
+    def broadcast(message, **kwargs):
+        if rank:
+            assert message == [None]
+            message[:] = [(active, error)]
+        else:
+            assert message == [(active, error)]
 
-    def collect(plans, plan, **kwargs):
-        plans[:] = [plan, (bool(peer), peer)]
+    api.dist.broadcast_object_list.side_effect = broadcast
+    linker.layer_done_counter.update_producer.return_value = 0
+    with patch.object(linker._load_executor, "submit") as submit:
+        batch = Future()
+        batch.set_result(True)
+        submit.return_value = batch
+        if case == "mismatch":
+            with pytest.raises(RuntimeError, match="disagree"):
+                linker.start_layer_wise_loading()
+        else:
+            assert linker.start_layer_wise_loading() == (0 if active else -1)
+            if active:
+                assert linker.finish_layer_wise_loading(0) == (error is None)
+        assert submit.call_count == int(case == "success")
 
-    api.dist.all_reduce.side_effect = reduce
-    api.dist.all_gather_object.side_effect = collect
-    assert linker._group_load_keys(bool(local), local) == expected
-    assert api.dist.all_gather_object.call_count == int(gather)
-    api.dist.all_reduce.assert_called_once()
+    if active and not rank:
+        store.prepare_load.assert_called_once_with(X + Y)
+    else:
+        store.prepare_load.assert_not_called()
+    api.dist.broadcast_object_list.assert_called_once()
+    api.dist.all_reduce.assert_not_called()
+    api.dist.all_gather_object.assert_not_called()
 
 
 @pytest.mark.parametrize("failure", [None, "peer", "close"])
