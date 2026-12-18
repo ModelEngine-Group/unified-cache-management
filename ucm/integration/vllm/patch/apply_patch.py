@@ -309,6 +309,7 @@ def apply_all_patches() -> None:
 
         if (int(major), int(minor)) >= (0, 30):
             import ucm.integration.vllm.patch.v0300.multi_connector_handshake_patch
+            import ucm.integration.vllm.patch.v0300.vllm.ucm_connector_name_lookup_patch  # noqa: F401
 
         # vllm_ascend patches
         # Disable CpuAlloc.bind_memory BEFORE any cpu_binding_patch so that
