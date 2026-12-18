@@ -117,7 +117,10 @@ if(BUILD_KV_CLIENT_PROVIDER_AIV)
     target_compile_definitions(kv_transport PRIVATE UCM_ASU_ENABLE_AIV_PROVIDER=1)
 endif()
 
-file(GLOB_RECURSE KV_CLIENT_SOURCES CONFIGURE_DEPENDS client/*.cc)
+file(GLOB_RECURSE KV_CLIENT_SOURCES CONFIGURE_DEPENDS
+    client/*.cc
+    common/layout/*.cc
+)
 add_library(kv_client SHARED ${KV_CLIENT_SOURCES})
 target_include_directories(kv_client
     PUBLIC
@@ -126,6 +129,7 @@ target_include_directories(kv_client
 target_include_directories(kv_client
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/common/utils
+        ${CMAKE_CURRENT_SOURCE_DIR}/common/layout
         ${CMAKE_CURRENT_SOURCE_DIR}/common/ds
         ${CMAKE_CURRENT_SOURCE_DIR}/common/logger
         ${CMAKE_CURRENT_SOURCE_DIR}/common/runtime

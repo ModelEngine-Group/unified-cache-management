@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import numpy as np
+import yaml
 from common.sglang_utils import adapter_module, linker_module, pipeline_module
 
 
@@ -291,6 +292,96 @@ class LayoutPreparationTest(unittest.TestCase):
             names, [bundle.name for bundle in linker._build_pool_bundles()]
         )
 
+    def test_asu_namespaces_follow_v41_bundle_layout(self):
+        kv_ns_ids = {"swa1": "100", "swa2": "101", "c1": "102", "c2": "103"}
+
+        def pool(group, name, sizes):
+            return adapter_module.UcmPoolMetadata(
+                name=f"{group}:{name}",
+                pool_name=name,
+                source_pool="swa" if name == "swa" else "kv",
+                store_group=group,
+                page_size=256,
+                layer_schemas=((0, tuple((size, 0) for size in sizes)),),
+                device_buffers=((100, 4096),),
+            )
+
+        groups = {
+            "c2": ("deepseek_v4_c2_83584x3", "deepseek_v4_c2", (74880, 8704)),
+            "swa1": ("swa_149760x37", "swa", (149760,)),
+            "c1": ("deepseek_v4_c1_167168x1", "deepseek_v4_c1", (149760, 17408)),
+            "swa2": ("swa_299520x3", "swa", (149760, 149760)),
+        }
+
+        def make_adapter():
+            return adapter_module.UcmDirectStoreAdapter(
+                connector_name="UcmPipelineStore",
+                module_path=None,
+                store_config={
+                    "store_pipeline": "ASU",
+                    "storage_backends": "/mnt/ucm-cache",
+                    "kv_ns_ids": kv_ns_ids,
+                },
+                identity={},
+            )
+
+        for active in (set(groups), {"swa1", "c1", "c2"}, {"c1", "c2"}):
+            pools = []
+            expected = {}
+            for suffix, (group, name, sizes) in groups.items():
+                if suffix not in active:
+                    continue
+                expected[group] = suffix
+                if name == "swa":
+                    pools.append(pool(group, name, sizes))
+                else:
+                    pools.append(pool(group, name, sizes[:1]))
+                    pools.append(pool(group, name + "_indexer", sizes[1:]))
+            with (
+                self.subTest(active=active),
+                patch.object(
+                    adapter_module, "UcmConnectorFactoryV1", create=True
+                ) as factory,
+                patch.object(Path, "mkdir"),
+            ):
+                make_adapter().register_device_pools(pools)
+                calls = factory.create_connector.call_args_list
+                self.assertEqual(len(calls), len(expected))
+                for call in calls:
+                    config = call.args[1]
+                    group = Path(config["storage_backends"][0]).name
+                    self.assertEqual(config["kv_ns_ids"], kv_ns_ids)
+                    self.assertRegex(
+                        config["unique_id"], r"^[0-9a-f]{32}_" + expected[group] + "$"
+                    )
+
+        swa = pool("first", "swa", (512,))
+        other = pool("second", "swa", (1024,))
+        with (
+            patch.object(
+                adapter_module, "UcmConnectorFactoryV1", create=True
+            ) as factory,
+            patch.object(Path, "mkdir"),
+        ):
+            with self.assertRaisesRegex(ValueError, "Duplicate Store suffix swa1"):
+                make_adapter().register_device_pools([swa, other])
+
+            # Missing rules must reach AsuStore for native validation.
+            adapter = make_adapter()
+            del adapter._store_config["kv_ns_ids"]["swa1"]
+            factory.create_connector.reset_mock()
+            adapter.register_device_pools([swa])
+            factory.create_connector.assert_called_once()
+            config = factory.create_connector.call_args.args[1]
+            self.assertNotIn("swa1", config["kv_ns_ids"])
+            self.assertTrue(config["unique_id"].endswith("_swa1"))
+
+            adapter = make_adapter()
+            adapter._store_config["kv_ns_ids"] = "100"
+            adapter.register_device_pools([swa])
+            config = factory.create_connector.call_args.args[1]
+            self.assertRegex(config["unique_id"], r"^[0-9a-f]{32}_swa1$")
+
     def test_registered_backend_paths_use_group_names(self):
         adapter = self.adapter()
         del adapter._ensure_store_schema
@@ -338,6 +429,9 @@ class LayoutPreparationTest(unittest.TestCase):
             for group in adapter._stores
         }
         self.assertEqual(adapter._backend_paths_by_group, expected)
+        for group, config in zip(adapter._stores, configs):
+            suffix = "_swa1" if group == "swa_8x2" else ""
+            self.assertRegex(config["unique_id"], r"^[0-9a-f]{32}" + suffix + "$")
         self.assertEqual(
             {
                 group: config["storage_backends"]

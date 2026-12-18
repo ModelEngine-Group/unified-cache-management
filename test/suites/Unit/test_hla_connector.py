@@ -235,6 +235,8 @@ def hla():
         if isinstance(node, ast.ClassDef) and node.name == "UCMDirectConnector"
     )
     direct_methods = {
+        "_skip_failed_load",
+        "_clear_load_failure",
         "_poll_load_task",
         "_acquire_async_load_event",
         "_release_async_load_event",

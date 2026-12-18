@@ -10,6 +10,7 @@ file(GLOB KV_TEST_SOURCE_FILES CONFIGURE_DEPENDS
 add_executable(kv.test ${KV_TEST_SOURCE_FILES})
 target_include_directories(kv.test PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/common/utils
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/common/layout
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/common/ds
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/common
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/client
