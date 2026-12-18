@@ -249,24 +249,25 @@
     if (!row.visible) wrapper.hidden = true;
     wrapper.appendChild(element("div", "ucm-selector__label", messages[name]));
     var options = element("div", "ucm-selector__options");
-    options.setAttribute("role", "radiogroup");
+    options.setAttribute("role", row.multiple ? "group" : "radiogroup");
     options.setAttribute("aria-label", messages[name]);
     row.options.forEach(function (option) {
       var labelText = option.label;
       var optionLabel = element("label", "ucm-selector__option");
       var input = element("input", "ucm-selector__input");
-      input.type = "radio";
+      input.type = row.multiple ? "checkbox" : "radio";
       input.name = "ucm-selector-" + name;
       input.value = option.value;
       input.dataset.selectorOption = option.value;
       input.setAttribute("aria-label", labelText);
-      input.checked = option.value === selected;
+      input.checked = row.multiple ? selected.includes(option.value) : option.value === selected;
       input.disabled = option.disabled;
-      optionLabel.title = labelText;
+      optionLabel.title = option.title || labelText;
       if (input.checked) optionLabel.classList.add("ucm-selector__option--selected");
       if (input.disabled) optionLabel.classList.add("ucm-selector__option--disabled");
       input.addEventListener("change", function () {
-        if (input.checked) onSelect(name, option.value);
+        if (row.multiple) onSelect(name, option.value, input.checked);
+        else if (input.checked) onSelect(name, option.value);
       });
       optionLabel.appendChild(input);
       var optionText = element("span", "ucm-selector__option-text", labelText);
@@ -352,6 +353,7 @@
     chartDownloadCommand: chartDownloadCommand,
     buildSelectorModel: buildSelectorModel,
     deriveSelection: deriveSelection,
+    renderRow: renderRow,
     renderSelector: renderSelector,
     commandBlock: commandBlock,
     initialize: initialize,

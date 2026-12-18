@@ -171,6 +171,9 @@
   {% if page and page.file.src_uri in ["en/user-guide/quick_start/index.md", "zh/user-guide/quick_start/index.md"] %}
     <script src="{{ 'assets/quickstart.js' | url }}"></script>
   {% endif %}
+  {% if page and page.file.src_uri in ["en/user-guide/support-matrix/index.md", "zh/user-guide/support-matrix/index.md"] %}
+    <script src="{{ 'assets/support-matrix.js' | url }}"></script>
+  {% endif %}
   {% if page and '/blog/' in ('/' + page.file.src_uri) %}
     <script src="{{ 'assets/blog.js' | url }}"></script>
   {% endif %}

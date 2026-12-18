@@ -89,6 +89,100 @@ html[data-rtd-navigation="header"] readthedocs-flyout {
   --matrix-pending-fg: #f3d79c;
 }
 
+.ucm-matrix-filters {
+  margin: 1.2rem 0 0.75rem;
+  border: 1px solid var(--md-default-fg-color--lightest);
+  border-radius: 0.5rem;
+  padding: 0.4rem 0.8rem;
+}
+
+.ucm-matrix-filters .ucm-selector__label {
+  border-inline-end: 0;
+}
+
+.ucm-matrix-filters .ucm-selector__options {
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.3rem;
+  padding-block: 0.23rem;
+}
+
+.ucm-matrix-filters .ucm-selector__option {
+  flex: 0 0 auto;
+  min-height: 1.6rem;
+  border: 1px solid var(--ucm-install-border);
+  border-radius: 0.4rem;
+  background: var(--md-default-bg-color);
+}
+
+.ucm-matrix-filters .ucm-selector__option--selected {
+  border-color: var(--ucm-install-accent);
+  background: var(--ucm-install-accent-soft) !important;
+  color: var(--ucm-install-accent) !important;
+}
+
+.ucm-matrix-model-select {
+  width: min(100%, 18rem);
+  min-height: 1.8rem;
+  padding: 0.2rem 0.55rem;
+  border: 1px solid var(--md-default-fg-color--lighter);
+  border-radius: 0.4rem;
+  color: var(--md-default-fg-color);
+  background: var(--md-default-bg-color);
+  font: inherit;
+}
+
+.ucm-matrix-summary {
+  color: var(--md-default-fg-color--light);
+  font-size: 0.72rem;
+}
+
+.md-typeset details[data-matrix-history][hidden] {
+  display: none;
+}
+
+.md-typeset details.ucm-matrix-versions {
+  width: fit-content;
+  margin: 0 auto;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  font-size: inherit;
+}
+
+.md-typeset details.ucm-matrix-versions > summary {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  width: fit-content;
+  margin: 0 auto;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-weight: inherit;
+  cursor: pointer;
+}
+
+.md-typeset details.ucm-matrix-versions > summary::before,
+.md-typeset details.ucm-matrix-versions > summary::after {
+  content: none;
+}
+
+.ucm-matrix-version-arrow {
+  flex: none;
+  width: 0.32rem;
+  height: 0.32rem;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: translateY(-0.08rem) rotate(45deg);
+}
+
+.ucm-matrix-versions[open] .ucm-matrix-version-arrow {
+  transform: translateY(0.08rem) rotate(225deg);
+}
+
 .ucm-matrix-legend {
   display: flex;
   flex-wrap: wrap;
