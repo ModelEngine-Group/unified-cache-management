@@ -13,3 +13,8 @@ paths:
     # Remove this ignore when upgrading to a version with native queue support.
     ignore:
       - '^unexpected key "queue" for "concurrency" section\. expected one of "cancel-in-progress", "group"$'
+  .github/workflows/release-operations.yml:
+    # These GitHub activity types are missing from actionlint v1.7.7.
+    ignore:
+      - '^invalid activity type "(typed|untyped|field_added|field_removed|status_changed)" for "issues" Webhook event\.'
+      - '^invalid activity type "(milestoned|demilestoned)" for "pull_request_target" Webhook event\.'

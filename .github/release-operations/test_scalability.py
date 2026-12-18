@@ -79,6 +79,35 @@ class NativeStateContracts(unittest.TestCase):
         self.assertEqual(checklists, ["issues?state=all&labels=release&milestone=1"])
         self.assertFalse(any("/comments" in path for _, path in self.api.calls))
 
+    def test_deleted_requirement_refreshes_its_milestone(self):
+        self.assertIn("| #4 |", self.api.items[1]["body"])
+        issue = self.api.items.pop(4)
+        self.controller.handle({"action": "deleted", "issue": issue}, "issues")
+        self.assertNotIn("| #4 |", self.api.items[1]["body"])
+        self.assertNotIn(("GET", "issues/4"), self.api.calls)
+
+    def test_issue_status_change_picks_up_a_new_pr_link(self):
+        pr = self.api.add_pr(90, "")
+        self.api.native_links[3] = [(90, REPOSITORY)]
+        self.controller.handle(
+            {"action": "status_changed", "issue": self.api.items[3]}, "issues"
+        )
+        self.assertEqual(pr["milestone"]["number"], 1)
+
+    def test_pr_milestone_event_can_route_using_the_removed_milestone(self):
+        pr = self.api.add_pr(90, "")
+        self.controller.handle(
+            {
+                "action": "demilestoned",
+                "pull_request": pr,
+                "milestone": self.api.milestones[0],
+            },
+            "pull_request_target",
+        )
+        self.assertIn(
+            ("LIST", "issues?state=all&labels=release&milestone=1"), self.api.calls
+        )
+
     def test_demilestoned_event_refreshes_previous_total(self):
         issue = self.api.items[4]
         issue["milestone"] = None

@@ -4,9 +4,38 @@ on:
   issue_comment:
     types: [created]
   issues:
-    types: [opened, edited, labeled, milestoned, demilestoned, closed, reopened]
+    types:
+      - opened
+      - edited
+      - labeled
+      - milestoned
+      - demilestoned
+      - closed
+      - reopened
+      - unlabeled
+      - assigned
+      - unassigned
+      - deleted
+      - typed
+      - untyped
+      - field_added
+      - field_removed
+      - status_changed
   pull_request_target:
-    types: [opened, edited, reopened, closed, ready_for_review, converted_to_draft]
+    types:
+      - opened
+      - edited
+      - reopened
+      - closed
+      - ready_for_review
+      - converted_to_draft
+      - synchronize
+      - milestoned
+      - demilestoned
+      - labeled
+      - unlabeled
+      - assigned
+      - unassigned
   schedule:
     - cron: '*/15 * * * *'
   workflow_dispatch:
