@@ -1,19 +1,17 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-# Base: ecf722988bd50f776e3d53f30370e27d6deead16
-# Target: e30683b8a2f7287a51bf7af9a2cea720eec4bd6d
+# Base: 3d99dbda991a969b5cced92dc2d02b54e27b63b7
 
 diff --git a/ucm/integration/vllm/hla_asu_connector.py b/ucm/integration/vllm/hla_asu_connector.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..6b677256dab5a8d8aac9ed2ce5390415114d1f83
+index 0000000000000000000000000000000000000000..55d5a98cfd9015fab7f54b12390f7ab173c1b8a6
 --- /dev/null
 +++ b/ucm/integration/vllm/hla_asu_connector.py
-@@ -0,0 +1,311 @@
+@@ -0,0 +1,344 @@
 +# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 +"""Opt-in personal-branch GLM/ASU compact format. StoreV1 is unchanged."""
 +
 +import copy
 +import math
-+from pathlib import Path
 +
 +from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 +from vllm.v1.kv_cache_interface import MambaSpec, UniformTypeKVCacheSpecs
@@ -98,10 +96,15 @@ index 0000000000000000000000000000000000000000..6b677256dab5a8d8aac9ed2ce5390415
 +            raise ValueError(
 +                "Configure compact ASU via inline settings, not asu_config_path."
 +            )
-+        nsids = config.get("kv_ns_ids", [])
-+        if len(nsids) != 2 or nsids[0] == nsids[1]:
++        namespaces = config.get("kv_ns_ids")
++        if (
++            not isinstance(namespaces, dict)
++            or set(namespaces) != {"attention", "state"}
++            or any(not isinstance(ns, str) or not ns for ns in namespaces.values())
++            or namespaces["attention"] == namespaces["state"]
++        ):
 +            raise ValueError(
-+                "kv_ns_ids must be [attention_nsid, state_nsid], distinct."
++                "kv_ns_ids must map attention and state to distinct nonempty strings."
 +            )
 +        # Ascend can rewrite attention specs on workers (e.g. FP8 pages).
 +        # The scheduler's pre-rewrite spec is not the persistent wire format.
@@ -207,18 +210,11 @@ index 0000000000000000000000000000000000000000..6b677256dab5a8d8aac9ed2ce5390415
 +        layout = self.compact_layout
 +        stores = {}
 +        base = self.connector_configs[0]
-+        for index, kind in enumerate(("attention", "state")):
++        for kind in ("attention", "state"):
 +            config = copy.deepcopy(base["ucm_connector_config"])
-+            nsids = config["kv_ns_ids"]
-+            config["kv_ns_ids"] = [nsids[index]]
-+            config["unique_id"] = f"{self.unique_id}_hla_asu_{kind}_v1"
-+            config["asu_client_id"] = (
-+                f"{config.get('asu_client_id', 'ucm-asu-store')}_{kind}_v1"
-+            )
-+            if config.get("asu_fake_backend_path"):
-+                config["asu_fake_backend_path"] = str(
-+                    Path(config["asu_fake_backend_path"]) / "hla-compact-v1" / kind
-+                )
++            # ASU selects kv_ns_ids by the final suffix. Client settings, including
++            # the fake backend path, must agree across both Stores in this process.
++            config["unique_id"] = f"{self.unique_id}_hla_asu_compact_v1_{kind}"
 +            config["device_id"] = (
 +                self.device_id if self._role == KVConnectorRole.WORKER else -1
 +            )
@@ -251,7 +247,7 @@ index 0000000000000000000000000000000000000000..6b677256dab5a8d8aac9ed2ce5390415
 +                    "[HLA_ASU] store.create.failed %s kind=%s nsid=%s",
 +                    self._trace_context,
 +                    kind,
-+                    config["kv_ns_ids"][0],
++                    config["kv_ns_ids"][kind],
 +                )
 +                raise
 +        self._compact_stores = stores
@@ -267,7 +263,11 @@ index 0000000000000000000000000000000000000000..6b677256dab5a8d8aac9ed2ce5390415
 +                else len(group.names) * sum(self.compact_layout.sizes["state"])
 +            )
 +
-+    def _lookup_all_stages(self, num_computed_tokens, group_block_ids, request_id):
++    def _get_stores(self):
++        # Health reporting and lookup bypass operate on the underlying pipelines.
++        return list(self._compact_stores.values())
++
++    def _query_views(self):
 +        manager = self.group_manager
 +        attn_gid = manager.full_attn_groups[0].group_id
 +        attn = _QueryView(
@@ -278,13 +278,45 @@ index 0000000000000000000000000000000000000000..6b677256dab5a8d8aac9ed2ce5390415
 +            self._compact_stores["state"],
 +            [group.group_id for group in manager.state_groups],
 +        )
-+        result = manager.lookup_external_hit_tokens(
++        return attn, state
++
++    def _lookup_all_stages(self, num_computed_tokens, group_block_ids, request_id):
++        attn, state = self._query_views()
++        return self.group_manager.lookup_external_hit_tokens(
 +            num_computed_tokens,
 +            group_block_ids,
 +            lambda keys: self._rank_consistency.lookup_on_prefix(attn, keys),
 +            lambda keys: self._rank_consistency.lookup_all(state, keys),
 +        )
-+        return result
++
++    def _lookup_all_stages_for_partial_block(
++        self,
++        request,
++        num_computed_tokens,
++        base_external_tokens,
++        recompute_tokens,
++        group_block_ids,
++    ):
++        attn, state = self._query_views()
++
++        def lookup_all(keys):
++            # Non-PP HLA probes one Attention key followed by one key per state
++            # group. Keep canonical keys for rank consistency in both lookups.
++            if len(keys) != 1 + len(state.gids):
++                raise ValueError("Unexpected compact ASU partial lookup group count.")
++            hits = self._rank_consistency.lookup_all(attn, keys[:1])
++            if not hits[0]:
++                return [False] * len(keys)
++            return hits + self._rank_consistency.lookup_all(state, keys[1:])
++
++        return self.group_manager.lookup_external_partial_hit(
++            request,
++            num_computed_tokens,
++            base_external_tokens,
++            group_block_ids,
++            lookup_all,
++            recompute_tokens=recompute_tokens,
++        )
 +
 +    def _prepare_load_plan(self, metadata):
 +        super()._prepare_load_plan(metadata)
@@ -569,58 +601,55 @@ index 0000000000000000000000000000000000000000..4633bd2cf8c3879069b3a048abe23320
 +            return True
 +        return ready
 diff --git a/ucm/integration/vllm/ucm_connector.py b/ucm/integration/vllm/ucm_connector.py
-index de6d8970a54553ca3f5f2beaad56bf132f7df466..aed8fb4f3983acf2ac890864b01dd35b04784553 100644
+index f55fc66a58bb0ae51a6ddc5704739ddf588799af..6e5b0f6b20adb70f7d26f11f33529b7f9f5f0e1d 100644
 --- a/ucm/integration/vllm/ucm_connector.py
 +++ b/ucm/integration/vllm/ucm_connector.py
-@@ -1,3 +1,5 @@
-+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-+
- import copy
- import glob
- import math
-@@ -4110,6 +4112,11 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
-         self._setup_ucm_metrics(vllm_config, role)
-         logger.info(f"self.launch_config: {self.launch_config}")
+@@ -4284,6 +4284,10 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
+             else False
+         )
  
-+        if self.launch_config.get("hla_asu_compact", False) and self.launch_config.get(
-+            "use_lite", False
-+        ):
++        use_hla_asu = bool(self.launch_config and self.launch_config.get("hla_asu_compact"))
++        if use_hla_asu and use_lite:
 +            raise ValueError("hla_asu_compact cannot be combined with lite mode.")
 +
-         use_lite = (
-             self.launch_config.get("use_lite", False)
-             if self.launch_config is not None
-@@ -4144,6 +4151,10 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
+         if use_lite:
+             self._validate_recompute(vllm_config, kv_cache_config)
+             from ucm.integration.vllm.hla_connector import (
+@@ -4313,6 +4317,8 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
              else False
          )
          if use_inference_duration_monitor:
-+            if self.launch_config.get("hla_asu_compact", False):
-+                raise ValueError(
-+                    "hla_asu_compact cannot be combined with monitor mode."
-+                )
++            if use_hla_asu:
++                raise ValueError("hla_asu_compact cannot be combined with monitor mode.")
+             self._validate_recompute(vllm_config, kv_cache_config)
              from ucm.integration.vllm.inference_duration_monitor_connector import (
                  UCMInferenceDurationMonitorConnector,
-             )
-@@ -4212,7 +4223,17 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
+@@ -4382,7 +4388,15 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
                  logger.warning(layerwise_fallback_log)
                  use_hybrid_linear_attention_layerwise = False
  
 -        if is_fawa:
-+        if self.launch_config.get("hla_asu_compact", False):
-+            if not use_hybrid_linear_attention or is_fawa or use_ratio_rate:
++        if use_hla_asu:
++            if not use_hybrid_linear_attention or use_ratio_rate:
 +                raise ValueError("hla_asu_compact requires a real HLA connector.")
 +            from ucm.integration.vllm.hla_asu_connector import (
 +                UCMAsuHybridLinearAttentionConnector,
 +            )
 +
-+            self.connector = UCMAsuHybridLinearAttentionConnector(
-+                vllm_config, role, kv_cache_config
-+            )
++            connector_cls = UCMAsuHybridLinearAttentionConnector
 +        elif is_fawa:
-             self.connector = UCMFAWAConnector(vllm_config, role, kv_cache_config)
+             connector_cls = UCMFAWAConnector
          elif use_ratio_rate:
-             self.connector = UCMMockConnector(vllm_config, role, kv_cache_config)
-@@ -4582,13 +4603,17 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
+             connector_cls = UCMMockConnector
+@@ -4408,6 +4422,7 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
+                 UCMFAWAConnector,
+                 UCMHybridLinearAttentionConnector,
+             )
++            or (use_hla_asu and not use_hybrid_linear_attention_layerwise)
+             or (connector_cls is UCMCPConnector and not use_layerwise),
+             request_level=getattr(connector_cls, "supports_failed_recving", False),
+         )
+@@ -4764,13 +4779,17 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
  
      @_record_connector_interface_duration
      def get_handshake_metadata(self) -> Optional[dict]:

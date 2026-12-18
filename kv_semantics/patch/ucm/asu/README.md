@@ -3,12 +3,13 @@
 # UCM ASU HLA Patches
 
 These patches use the raw Git diff format used in `kv_semantics/patch` and are
-applied with `git apply`. They package the two commits from `br_HlaForAsu` and
-exclude the PP extension in `br_HlaPP`.
+applied with `git apply`. They adapt the two commits from `br_HlaForAsu` to the
+baseline below and exclude the PP extension in `br_HlaPP`.
 
 ## Baseline and Application Order
 
-UCM baseline commit: `ecf722988bd50f776e3d53f30370e27d6deead16`.
+UCM baseline commit: `3d99dbda991a969b5cced92dc2d02b54e27b63b7`.
+The source commits identify the original implementation before adaptation.
 
 | Patch | Source commit | Contents |
 | --- | --- | --- |
@@ -20,7 +21,7 @@ remain on the development branch; patch usage is documented here.
 Required error diagnostics are retained, while routine diagnostic logs are removed.
 Apply only the first patch for non-layerwise operation. Layerwise operation
 requires applying the first patch followed by the second.
-The development branch already includes these changes; do not apply them again there.
+Do not apply these patches over the original implementation.
 
 ## Application
 
@@ -67,11 +68,25 @@ Set the following inside `ucm_connector_config` for the single `UcmPipelineStore
 
 ```yaml
 store_pipeline: ASU
-kv_ns_ids: [101, 102]  # Example: Attention and KDA namespaces
+kv_ns_ids:
+  attention: "101"
+  state: "102"
 ```
 
-Each underlying Store receives one nsid. The two Stores currently use separate
-clients and memory registrations.
+Use exactly the case-sensitive keys `attention` and `state` with distinct,
+nonempty string values. Both Stores receive the same dictionary. ASU selects
+the namespace by the final `_attention` or `_state` suffix of each Store's
+`unique_id`. The Stores register their buffers separately and share one live
+KvClient per process (#1939). The first successful initialization determines
+client settings, including `asu_client_id` and `asu_fake_backend_path`.
+
+Replace the legacy integer list `[101, 102]` on all readers and writers together.
+KvClient hashes namespace strings with XXH32, seed 5381. The example above
+selects physical ID `1384650386` for Attention and `2006585211` for KDA.
+Check for physical ID collisions, provision the resulting IDs and plan for a
+cold cache after migration. The upstream hash metadata also includes KV cache
+dtype information (#1883), which changes the keys used by older deployments.
+
 Create each real ASU namespace with the fixed value size required by the selected
 mode. Do not reuse a namespace sized for the old unified page layout.
 Layerwise Attention entries are also smaller than non-layerwise entries;
@@ -107,7 +122,10 @@ worker format. This prevents differences between Ascend scheduler and worker
 Attention specs from producing different lookup and save keys.
 Lookup checks the contiguous Attention prefix first, then all KDA layer entries
 at the same LCM boundary. If an entry is missing, it searches earlier boundaries
-for a complete checkpoint.
+for a complete checkpoint. When native HLA enables partial prefix hits (#1916),
+both modes also probe sub-block boundaries after the full hit. A boundary is
+usable only when every Attention and KDA entry at that boundary is present
+and passes rank consistency checks.
 Rank consistency retains the parent connector's failed-entry handling. Keys
 include group, format fingerprint, and layer information, with TP rank isolation.
 When loading the same checkpoint into multiple physical slots, destinations are
@@ -121,12 +139,18 @@ earlier indexer hook does not submit the combined entry.
 results, and releases events. It sends neither null padding columns nor Posix
 shard commits.
 
-The two modes use separate key domains and fake backend directories:
+Both Stores use the configured `asu_fake_backend_path` unchanged. Namespace IDs
+separate the Stores and the following key domains separate the two modes.
 
-| Mode | Key domain | Directories under `asu_fake_backend_path` |
-| --- | --- | --- |
-| Non-layerwise | `UCM_ASU_COMPACT_V1` | `hla-compact-v1/attention`, `hla-compact-v1/state` |
-| Layerwise | `UCM_ASU_LAYERWISE_V1` | `layerwise-v1/attention`, `layerwise-v1/state` |
+| Mode | Key domain |
+| --- | --- |
+| Non-layerwise | `UCM_ASU_COMPACT_V1` |
+| Layerwise | `UCM_ASU_LAYERWISE_V1` |
+
+Both pipelines participate in worker health reporting and scheduler lookup
+bypass (#1926). For multi-group Direct loads, `kv_load_failure_policy: recompute`
+requires vLLM request-level `failed_recving` support (#1943). Layerwise loads
+require `kv_load_failure_policy: fail`.
 
 Normal operation emits no additional per-entry diagnostic logs. Error logs
 include rank/device, operation, Store type, task ID, first wire key, group/block
@@ -144,11 +168,6 @@ The two modes save checkpoints at different times, so their block hit counts
 need not be identical. File existence or successful IO alone does not establish
 data correctness. Integrity under concurrent processes or interrupted writes
 still depends on the real ASU backend's per-entry atomicity contract.
-CPU tests remain on the development branch and are not packaged in these patches;
-they do not replace NPU/ASU device validation.
-
-During export, both patches were checked and applied sequentially from the
-baseline in an isolated Git index using `git apply --cached --check` and
-`git apply --cached`. At each step, implementation files matched the corresponding
-source commit, while the test and documentation trees remained at the baseline.
-Neither the working source tree nor the real Git index was modified by that validation.
+CPU tests from the original development branch require the namespace migration
+above. They are not packaged in these patches and do not replace NPU/ASU
+device validation.
