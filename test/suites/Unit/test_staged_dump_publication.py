@@ -243,31 +243,33 @@ class StagedDumpPublicationTest(unittest.TestCase):
         scheduler.jobs[gen].deadline -= 30
         self.assertFalse(scheduler.needs_control_step())
         self.assertFalse(scheduler.decisions()[gen])
+        self.assertNotIn("stalled", scheduler.loading)
         self.assertEqual(scheduler.prefix([b"block"]), [])
+        self.assertIsNone(scheduler.reserve("stalled", [b"block"], False))
         scheduler.update({}, {gen: {0: False, 1: False}})
         self.assertEqual(scheduler.prefix([b"block"]), [b"block"])
-        self.assertIsNone(scheduler.reserve("stalled", [b"later"], False))
-        self.assertIsNotNone(scheduler.reserve("recomputed", [b"later"], False))
+        self.assertIsNotNone(scheduler.reserve("stalled", [b"later"], False))
+        self.assertIsNotNone(scheduler.reserve("recomputed", [b"other"], False))
 
-    def test_late_load_success_reopens_request_after_staging_was_discarded(self):
+    def test_timeout_does_not_keep_a_load_failure_open(self):
+        scheduler = DumpPublications(2, 10)
+        old = scheduler.reserve("r", [b"C"], True, load_blocks=[11])
+        scheduler.jobs[old].deadline -= 20
+        self.assertFalse(scheduler.decisions()[old])
+        self.assertFalse(scheduler.failed_load("r", {old: {0: False}}))
+
+    def test_timeout_releases_request_before_receipts_arrive(self):
         scheduler = DumpPublications(2, 10)
         old = scheduler.reserve("r", [b"C"], True)
         scheduler.update({old: {0: True}}, {})
         scheduler.jobs[old].deadline -= 20
         self.assertFalse(scheduler.decisions()[old])
+        self.assertNotIn("r", scheduler.loading)
+        self.assertEqual(scheduler.prefix([b"C"]), [])
+        self.assertIsNone(scheduler.reserve("r", [b"C"], False))
+        self.assertIsNotNone(scheduler.reserve("r", [b"E"], False))
         scheduler.update({}, {old: {0: False, 1: False}})
         self.assertNotIn(old, scheduler.jobs)
-        self.assertIsNone(scheduler.reserve("r", [b"E"], False))
-        methods = connector_methods(
-            "ucm_connector.py", "UCMDirectConnector", {"_vote_staged_dump"},
-            get_world_group=lambda: SimpleNamespace(rank=1),
-        )
-        worker = SimpleNamespace(
-            _staged_worker_dumps={}, _connector_worker_meta=SimpleNamespace(dump_votes={})
-        )
-        methods["_vote_staged_dump"](worker, old, True)
-        scheduler.update(worker._connector_worker_meta.dump_votes, {})
-        self.assertIsNotNone(scheduler.reserve("r", [b"E"], False))
         self.assertNotIn(old, scheduler.decisions())
 
     def test_recompute_reuses_request_with_new_generation_and_preserves_old_fence(self):
@@ -305,20 +307,21 @@ class StagedDumpPublicationTest(unittest.TestCase):
         for name in names:
             setattr(connector, name, methods[name].__get__(connector))
         old = scheduler.reserve("r", [b"C", b"D"], True, load_blocks=[11, 12])
-        scheduler.jobs[old].deadline -= 20
-        self.assertFalse(scheduler.decisions()[old])
 
-        def report(votes):
+        def report(votes, invalid_block_ids=()):
             connector.update_connector_output(SimpleNamespace(
-                invalid_block_ids={12},
+                invalid_block_ids=invalid_block_ids,
                 kv_connector_worker_meta=SimpleNamespace(
                     unhealthy_layers=set(), missing_blocks={b"B"},
                     dump_votes=votes, dump_publications={}, load_failed_reqs={"r"},
                 ),
             ))
 
-        report({old + 1: {0: False}})
+        report({old + 1: {0: False}}, {12})
         self.assertFalse(request.recompute_pending)
+        self.assertIn("r", scheduler.loading)
+        # The failed generation's own vote is enough. vLLM's invalid blocks
+        # do not have to overlap this generation's load blocks.
         report({old: {0: False}})
         self.assertIs(connector.requests_meta["r"], request)
         self.assertEqual(request.token_processed, 2)

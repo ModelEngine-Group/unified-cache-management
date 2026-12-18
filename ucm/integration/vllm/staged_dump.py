@@ -66,22 +66,24 @@ class DumpPublications:
             self.load_jobs[generation] = self.jobs[generation]
         return generation
 
+    def _release_load(self, request_id: str, generation: int) -> None:
+        if self.loading.get(request_id) != generation:
+            return
+        self.loading.pop(request_id, None)
+        self.load_jobs.pop(generation, None)
+
     def reset_load(self, request_id: str) -> None:
-        generation = self.loading.pop(request_id, None)
+        generation = self.loading.get(request_id)
         if generation is None:
             return
-        self.load_jobs.pop(generation)
+        self._release_load(request_id, generation)
         if job := self.jobs.get(generation):
             job.decision = False
 
-    def failed_load(self, request_id, votes, invalid_blocks) -> bool:
+    def failed_load(self, request_id, votes) -> bool:
         generation = self.loading.get(request_id)
         job = self.load_jobs.get(generation)
-        return (
-            job is not None
-            and False in votes.get(generation, {}).values()
-            and not job.load_blocks.isdisjoint(invalid_blocks)
-        )
+        return job is not None and False in votes.get(generation, {}).values()
 
     def prefix(self, keys: list[bytes]) -> list[bytes]:
         for index, key in enumerate(keys):
@@ -131,7 +133,10 @@ class DumpPublications:
                 or now >= job.deadline
                 or False in job.votes.values()
             ):
+                # The request can open another generation. This generation's
+                # keys stay inflight until its receipts arrive.
                 job.decision = False
+                self._release_load(job.request_id, generation)
             elif len(job.votes) == self.ranks:
                 job.decision = True
         return {

@@ -3514,9 +3514,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
                 )
                 if (
                     failure_policy == "recompute"
-                    and publications.failed_load(
-                        req_id, meta.dump_votes, connector_output.invalid_block_ids or ()
-                    )
+                    and publications.failed_load(req_id, meta.dump_votes)
                 ):
                     # vLLM has already handled invalid_block_ids in
                     # update_from_output. Use its rollback position rather than
