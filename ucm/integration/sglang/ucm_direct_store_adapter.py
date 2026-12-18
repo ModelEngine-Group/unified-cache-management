@@ -645,9 +645,7 @@ class UcmDirectStoreAdapter:
                     sum(size for _, size in prepared.device_buffers),
                 )
                 pool_names = {member.pool_name for member in members}
-                suffix = self._store_suffix(
-                    pool_names, prepared.layer_tensor_size_list
-                )
+                suffix = self._store_suffix(pool_names, prepared.layer_tensor_size_list)
                 if suffix is not None:
                     if suffix in suffixes:
                         raise ValueError(f"Duplicate Store suffix {suffix} for {group}")
