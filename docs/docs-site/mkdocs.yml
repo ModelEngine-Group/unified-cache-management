@@ -28,6 +28,7 @@ extra_javascript:
   - assets/install.js
   - assets/readthedocs.js
   - assets/tabs-toc.js
+  - assets/model_tour_toc.js
 
 theme:
   name: material
@@ -169,6 +170,8 @@ markdown_extensions:
       emoji_generator: !!python/name:material.extensions.emoji.to_svg
 
 extra:
+  version:
+    provider: readthedocs
   social:
     - icon: fontawesome/brands/github
       link: https://github.com/ModelEngine-Group/unified-cache-management
@@ -185,8 +188,7 @@ nav:
       - Support Matrix: user-guide/support-matrix/index.md
       - Model Tour:
           - user-guide/model-tour/index.md
-          - "GLM5.2 / GLM5.3": user-guide/model-tour/glm/index.md
-          - GLM-5.3-Flash: user-guide/model-tour/glm53flash/index.md
+          - GLM: user-guide/model-tour/glm/index.md
           - Qwen: user-guide/model-tour/qwen3/index.md
           - DeepSeek: user-guide/model-tour/deepseek/index.md
           - MiniMax: user-guide/model-tour/minimax/index.md
