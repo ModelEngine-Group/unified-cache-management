@@ -33,6 +33,7 @@ def _load_hash_helpers():
         (HASHER_PATH, "RequestHasher"),
         (UCM_PATH, "_get_sparse_c8_flags"),
         (UCM_PATH, "build_kv_hash_meta"),
+        (HMA_PATH, "_get_compress_ratios"),
         (HMA_PATH, "_build_v41_hash_meta"),
     ):
         tree = ast.parse(path.read_text(encoding="utf-8-sig"))
@@ -67,6 +68,7 @@ def _load_hma_methods(names):
         for n in tree.body
         if getattr(n, "name", None)
         in (
+            "_get_compress_ratios",
             "_v41_whole_page_sizes",
             "_ascend_v41_whole_page_sizes",
             "select_transfer_views",
@@ -866,7 +868,7 @@ class UCMV41CompatibilityTest(unittest.TestCase):
         for marker in (
             b"kv_layout=v41_packed_v3",
             b"ascend_v41_page_transfer=v1",
-            b"transfer_layout=v4",
+            b"transfer_layout=v5",
             b"placement=",
         ):
             self.assertIn(marker, explicit.meta_bytes)
@@ -918,9 +920,30 @@ class UCMV41CompatibilityTest(unittest.TestCase):
         spec.state_content_size_bytes = 528
         self.assertNotEqual(fingerprint, hasher(_hash_config(), kv_config).meta_bytes)
         spec.state_content_size_bytes = 584
-        spec.prefix_replay_tokens = 128
-        self.assertNotEqual(fingerprint, hasher(_hash_config(), kv_config).meta_bytes)
-        spec.prefix_replay_tokens = 0
+        # Bounded replay on SWA must not change the persistent FA hash namespace
+        # so a bounded-replay Prefill node hits FA blocks dumped by a non-replay
+        # Decode node.
+        swa_spec = types.SimpleNamespace(
+            block_size=64,
+            tokens_per_state=1,
+            state_content_size_bytes=584,
+            sliding_window=2048,
+            prefix_cacheable=True,
+            prefix_replay_tokens=0,
+        )
+        swa_group = types.SimpleNamespace(kv_cache_spec=swa_spec, layer_names=("swa0",))
+        kv_with_swa = types.SimpleNamespace(
+            kv_cache_groups=[group, swa_group],
+            kv_cache_tensors=[
+                types.SimpleNamespace(
+                    layers=["swa0"], layer_stride=16384, block_stride=16384, offset=0
+                )
+            ],
+        )
+        self.assertEqual(fingerprint, hasher(_hash_config(), kv_with_swa).meta_bytes)
+        swa_spec.prefix_cacheable = False
+        swa_spec.prefix_replay_tokens = 128
+        self.assertEqual(fingerprint, hasher(_hash_config(), kv_with_swa).meta_bytes)
         kv_config.kv_cache_tensors = [
             types.SimpleNamespace(
                 layers=["l0"], layer_stride=37440, block_stride=37440, offset=0
@@ -971,7 +994,7 @@ class UCMV41CompatibilityTest(unittest.TestCase):
             "deepseek:1:bfloat16:0:sfa_c8=0:li_c8=0:dcp=1:layout=test-layout"
             ":kv_layout=v41_packed_v3:cache_dtype=fp8_ds_mla:block_size=64"
             ":compress_ratios=1,2"
-            ":transfer_layout=v4:((64, True, 0, True, "
+            ":transfer_layout=v5:((64, "
             "(('l0', 2, 584, 'uint8', 'fp8'),)),)"
         )
         meta = namespace["_build_v41_hash_meta"](config, 0, kv_config)
@@ -1739,10 +1762,13 @@ class UCMV41CompatibilityTest(unittest.TestCase):
                 resumed_req_ids=set(),
                 num_computed_tokens=[computed],
             )
-            dispatch = methods["build_connector_meta"](connector, output).request_meta[
-                "req"
-            ]
-            self.assertEqual(dispatch.dump_keys, expected)
+            request_meta = methods["build_connector_meta"](
+                connector, output
+            ).request_meta
+            if expected:
+                self.assertEqual(request_meta["req"].dump_keys, expected)
+            else:
+                self.assertNotIn("req", request_meta)
             self.assertEqual(request.token_processed, computed + 64)
 
     def test_async_resume_uses_full_snapshot_then_appends_cached_blocks(self):

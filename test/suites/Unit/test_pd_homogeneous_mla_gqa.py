@@ -1543,6 +1543,7 @@ def _make_v41_ascend_kv_cache_config(
     fa_block_size: int = 16,
     swa_block_size: int = 16,
     prefix_replay_tokens: int = 16,
+    swa_bounded_replay: bool = True,
 ):
     class AscendDeepseekV41Spec:
         def __init__(
@@ -1567,14 +1568,32 @@ def _make_v41_ascend_kv_cache_config(
     fa_spec = AscendDeepseekV41Spec(block_size=fa_block_size, prefix_cacheable=True)
     swa_spec = AscendDeepseekV41Spec(
         block_size=swa_block_size,
-        prefix_cacheable=False,
-        prefix_replay_tokens=prefix_replay_tokens,
+        prefix_cacheable=not swa_bounded_replay,
+        prefix_replay_tokens=prefix_replay_tokens if swa_bounded_replay else 0,
         sliding_window=128,
     )
     fa_layers = [
         "model.layers.0.self_attn.long_kv_cache",
         "model.layers.0.self_attn.indexer.k_cache",
     ]
+    swa_layers = ["model.layers.1.self_attn.swa_kv_cache"]
+    kv_cache_tensors = [
+        SimpleNamespace(
+            layers=fa_layers,
+            layer_stride=0,
+            block_stride=4096,
+            offset=0,
+        )
+    ]
+    if not swa_bounded_replay:
+        kv_cache_tensors.append(
+            SimpleNamespace(
+                layers=swa_layers,
+                layer_stride=0,
+                block_stride=4096,
+                offset=0,
+            )
+        )
     return SimpleNamespace(
         kv_cache_groups=[
             SimpleNamespace(
@@ -1583,19 +1602,12 @@ def _make_v41_ascend_kv_cache_config(
                 enable_kv_transfer=True,
             ),
             SimpleNamespace(
-                layer_names=["model.layers.1.self_attn.swa_kv_cache"],
+                layer_names=swa_layers,
                 kv_cache_spec=swa_spec,
-                enable_kv_transfer=False,
+                enable_kv_transfer=not swa_bounded_replay,
             ),
         ],
-        kv_cache_tensors=[
-            SimpleNamespace(
-                layers=fa_layers,
-                layer_stride=0,
-                block_stride=4096,
-                offset=0,
-            )
-        ],
+        kv_cache_tensors=kv_cache_tensors,
     )
 
 
@@ -1959,3 +1971,312 @@ def test_layerwise_decode_offload_wait_for_save_shares_single_event_handle():
     worker._poll_pending_dump_tasks()
     assert worker._dump_event_refs == {}
     worker.device.destroy_event_handle.assert_called_once_with(777)
+
+
+def test_fawa_v41_asymmetric_bounded_replay_pd_hits_skips_wa_and_rejects_reverse(
+    monkeypatch, tmp_path
+):
+    """P with bounded replay ON (FA-only) must hit D with bounded replay OFF (FA+WA),
+    D must automatically skip WA dump/pin, and the reverse direction must be rejected.
+    """
+    import numpy as np
+
+    from ucm.integration.vllm.hma_connector import UCMFAWAConnector
+
+    shared_fa_store = _FakeSharedStore()
+    shared_wa_store = _FakeSharedStore()
+
+    def _create_store(name, cfg, mod_path=None):
+        backends = cfg.get("storage_backends") or []
+        if any(str(b).rstrip("/\\").endswith("wa") for b in backends):
+            return shared_wa_store
+        return shared_fa_store
+
+    monkeypatch.setattr(
+        "ucm.integration.vllm.ucm_connector.UcmConnectorFactoryV1.create_connector",
+        _create_store,
+    )
+    monkeypatch.setattr(
+        "ucm.integration.vllm.hma_connector.UcmConnectorFactoryV1.create_connector",
+        _create_store,
+    )
+    monkeypatch.setattr(
+        "ucm.integration.vllm.hma_connector._scheduler_read_block_size",
+        lambda **kwargs: 4096,
+    )
+    monkeypatch.setattr(
+        UCMFAWAConnector,
+        "can_handle_kv_cache_config",
+        classmethod(lambda cls, cfg: cfg is not None),
+    )
+    monkeypatch.setattr(
+        UCMFAWAConnector,
+        "can_handle_ascend_kv_cache_config",
+        classmethod(lambda cls, cfg: cfg is not None),
+    )
+
+    p_kv_cfg = _make_v41_ascend_kv_cache_config(
+        fa_block_size=16,
+        swa_block_size=16,
+        prefix_replay_tokens=16,
+        swa_bounded_replay=True,
+    )
+    d_kv_cfg = _make_v41_ascend_kv_cache_config(
+        fa_block_size=16,
+        swa_block_size=16,
+        prefix_replay_tokens=0,
+        swa_bounded_replay=False,
+    )
+    extra = {"load_tokens_threshold": 0}
+    p_cfg = _make_vllm_config(
+        model="/mnt/model/DeepSeek-V4.1",
+        is_mla=True,
+        tp_size=4,
+        dp_size=1,
+        pcp_size=1,
+        dcp_size=1,
+        block_size=16,
+        kv_role="kv_producer",
+        use_layerwise=False,
+        use_decode_offload=False,
+        storage_backend=[str(tmp_path)],
+        extra_config=extra,
+    )
+    p_cfg.model_config.hf_config = SimpleNamespace(compress_ratios=[1, 0])
+    d_cfg = _make_vllm_config(
+        model="/mnt/model/DeepSeek-V4.1",
+        is_mla=True,
+        tp_size=2,
+        dp_size=2,
+        pcp_size=1,
+        dcp_size=1,
+        block_size=16,
+        kv_role="kv_consumer",
+        use_layerwise=False,
+        use_decode_offload=True,
+        storage_backend=[str(tmp_path)],
+        extra_config=extra,
+    )
+    d_cfg.model_config.hf_config = SimpleNamespace(compress_ratios=[1, 0])
+
+    p_conn = UCMConnector(p_cfg, KVConnectorRole.SCHEDULER, p_kv_cfg)
+    d_conn = UCMConnector(d_cfg, KVConnectorRole.SCHEDULER, d_kv_cfg)
+    try:
+        assert p_conn.connector.window_group_ids == []
+        assert p_conn.connector.wa_store is None
+        assert d_conn.connector.window_group_ids == [1]
+        assert d_conn.connector.wa_store is shared_wa_store
+        assert (
+            p_conn.connector.request_hasher.meta_bytes
+            == d_conn.connector.request_hasher.meta_bytes
+        )
+        assert (
+            p_conn.connector.request_hasher.seed == d_conn.connector.request_hasher.seed
+        )
+        assert p_conn._pd_signature["fawa_has_wa_store"] is False
+        assert d_conn._pd_signature["fawa_has_wa_store"] is True
+
+        # Turn 1 on Prefill (bounded replay ON): dumps FA block 0 and emits
+        # _ucm_pd_signature with fawa_has_wa_store=False.
+        prompt_tokens = list(range(100, 124))
+        p_req = SimpleNamespace(
+            request_id="v41-asym",
+            status=None,
+            all_token_ids=list(prompt_tokens),
+            num_tokens=24,
+            num_prompt_tokens=24,
+            num_computed_tokens=0,
+            kv_transfer_params={"do_remote_decode": True},
+        )
+        assert p_conn.get_num_new_matched_tokens(p_req, 0) == (0, False)
+        p_meta = p_conn.build_connector_meta(
+            SimpleNamespace(
+                scheduled_new_reqs=[
+                    SimpleNamespace(
+                        req_id="v41-asym",
+                        block_ids=([10, 11], [20, 21]),
+                        num_computed_tokens=0,
+                    )
+                ],
+                scheduled_cached_reqs=SimpleNamespace(
+                    req_ids=[],
+                    new_block_ids=[],
+                    resumed_from_preemption=[],
+                    num_computed_tokens=[],
+                ),
+                num_scheduled_tokens={"v41-asym": 24},
+                finished_req_ids=set(),
+                preempted_req_ids=None,
+            )
+        )
+        shared_fa_store.record_dump(p_meta.request_meta["v41-asym"].dump_keys)
+        _, p_txfer = p_conn.request_finished_all_groups(p_req, ([10, 11], [20, 21]))
+        assert p_txfer is not None
+        assert p_txfer[UCM_PD_SIGNATURE_PARAM]["fawa_has_wa_store"] is False
+
+        # Decode (bounded replay OFF) receives P's signature: handshake passes,
+        # peer is recorded as no-WA, and req_meta.dump_wa becomes False.
+        d_req = SimpleNamespace(
+            request_id="v41-asym",
+            status=None,
+            all_token_ids=list(prompt_tokens),
+            num_tokens=24,
+            num_prompt_tokens=24,
+            num_computed_tokens=24,
+            kv_transfer_params={
+                "do_remote_prefill": True,
+                "remote_engine_id": "v41-p-replay",
+                **p_txfer,
+            },
+        )
+        assert d_conn.get_num_new_matched_tokens(d_req, 0) == (0, False)
+        assert "v41-p-replay" in d_conn._verified_pd_peers
+        assert "v41-p-replay" in d_conn._no_wa_pd_peers
+        assert d_conn.connector.requests_meta["v41-asym"].dump_wa is False
+
+        # Pin spy confirms WA blocks are NOT pinned when dump_wa=False.
+        pin_calls = []
+        d_conn.connector._pin_dump_blocks = lambda block_ids: (
+            pin_calls.append(block_ids) or 99
+        )
+        d_conn.build_connector_meta(
+            SimpleNamespace(
+                scheduled_new_reqs=[
+                    SimpleNamespace(
+                        req_id="v41-asym",
+                        block_ids=([30, 31], [40, 41]),
+                        num_computed_tokens=24,
+                    )
+                ],
+                scheduled_cached_reqs=SimpleNamespace(
+                    req_ids=[],
+                    new_block_ids=[],
+                    resumed_from_preemption=[],
+                    num_computed_tokens=[],
+                ),
+                num_scheduled_tokens={"v41-asym": 1},
+                finished_req_ids=set(),
+                preempted_req_ids=None,
+            )
+        )
+        d_req.all_token_ids.extend(range(200, 226))  # 50 tokens -> 3 full blocks
+        d_req.num_tokens = len(d_req.all_token_ids)
+        d_meta = d_conn.build_connector_meta(
+            SimpleNamespace(
+                scheduled_new_reqs=[],
+                scheduled_cached_reqs=SimpleNamespace(
+                    req_ids=["v41-asym"],
+                    new_block_ids=[([32, 33], [42, 43])],
+                    resumed_from_preemption=[False],
+                    num_computed_tokens=[47],
+                ),
+                num_scheduled_tokens={"v41-asym": 1},
+                finished_req_ids=set(),
+                preempted_req_ids=None,
+            )
+        )
+        dispatch = d_meta.request_meta["v41-asym"]
+        assert dispatch.dump_wa is False
+        assert dispatch.dump_vllm_block_ids[1] == []
+        assert pin_calls == []
+        assert d_meta.dump_batch_id is None
+        assert len(dispatch.dump_keys) == 2
+
+        # Worker-side wait_for_save() must dump ONLY to fa_store, never wa_store.
+        worker = object.__new__(UCMFAWAConnector)
+        worker.fa_group_ids = [0]
+        worker.window_group_ids = [1]
+        worker.fa_store = object()
+        worker.wa_store = object()
+        worker.is_ascend_v41_layout = False
+        worker._pending_dump_tasks = []
+        worker._async_dump_req_ids = set()
+        worker._pending_async_load_tasks = []
+        worker._dump_tp_rank = 0
+        worker.dump_owner_size = 1
+        worker.dump_owner_rank = 0
+        worker.hash_block_size = 16
+        worker.wa_dump_block_wise = True
+        worker.file_size = {"FA": 4096, "WA": 4096}
+        worker.group_metas = d_conn.connector.group_metas
+        worker.group_layouts = {
+            0: SimpleNamespace(
+                extract_addrs=lambda blocks, **kw: np.zeros(
+                    (len(blocks), 1), dtype=np.uint64
+                ),
+                shard_size=4096,
+            ),
+            1: SimpleNamespace(
+                extract_addrs=MagicMock(
+                    side_effect=AssertionError("WA layout must not be extracted")
+                ),
+                shard_size=4096,
+            ),
+        }
+        worker._get_event_handle = lambda: 0
+        worker.device = SimpleNamespace(destroy_event_handle=lambda h: None)
+        worker._record_counter = lambda *a, **kw: None
+        worker._register_dump_batch = lambda *a, **kw: None
+        submitted_stores = []
+        worker._submit_dump_task = lambda label, store, keys, ptrs, ev, by_req: (
+            submitted_stores.append((label, store, list(keys)))
+            or SimpleNamespace(key_count=len(keys))
+        )
+        worker.bind_connector_metadata(d_meta)
+        worker.wait_for_save()
+        assert len(submitted_stores) == 1
+        assert submitted_stores[0][0] == "FA"
+        assert submitted_stores[0][1] is worker.fa_store
+        assert submitted_stores[0][2] == dispatch.dump_keys
+
+        shared_fa_store.record_dump(dispatch.dump_keys)
+
+        # Turn 2 on Prefill (bounded replay ON) hits all 3 full blocks (48 tokens).
+        turn2_tokens = list(d_req.all_token_ids) + [901, 902, 903]
+        p_req2 = SimpleNamespace(
+            request_id="v41-asym-t2",
+            status=None,
+            all_token_ids=turn2_tokens,
+            num_tokens=len(turn2_tokens),
+            num_prompt_tokens=len(turn2_tokens),
+            num_computed_tokens=0,
+        )
+        assert p_conn.get_num_new_matched_tokens(p_req2, 0) == (48, True)
+
+        # Reverse direction: P needs WA (bounded replay OFF), D is FA-only
+        # (bounded replay ON). Handshake MUST reject on fawa_has_wa_store.
+        rev_p_conn = UCMConnector(p_cfg, KVConnectorRole.SCHEDULER, d_kv_cfg)
+        rev_d_conn = UCMConnector(d_cfg, KVConnectorRole.SCHEDULER, p_kv_cfg)
+        err_logger = MagicMock()
+        monkeypatch.setattr("ucm.integration.vllm.ucm_connector.logger", err_logger)
+        try:
+            _, rev_txfer = rev_p_conn.request_finished_all_groups(
+                p_req, ([10, 11], [20, 21])
+            )
+            assert rev_txfer[UCM_PD_SIGNATURE_PARAM]["fawa_has_wa_store"] is True
+            rev_d_req = SimpleNamespace(
+                request_id="v41-rev-bad",
+                status=None,
+                all_token_ids=list(prompt_tokens),
+                num_tokens=24,
+                num_prompt_tokens=24,
+                num_computed_tokens=24,
+                kv_transfer_params={
+                    "do_remote_prefill": True,
+                    "remote_engine_id": "v41-p-wa",
+                    **rev_txfer,
+                },
+            )
+            assert rev_d_conn.get_num_new_matched_tokens(rev_d_req, 0) == (0, False)
+            assert "v41-rev-bad" not in rev_d_conn.connector.requests_meta
+            assert "v41-p-wa" not in rev_d_conn._verified_pd_peers
+            assert err_logger.error.call_count == 1
+            assert "fawa_has_wa_store" in " ".join(
+                str(a) for a in err_logger.error.call_args.args
+            )
+        finally:
+            rev_d_conn.shutdown()
+            rev_p_conn.shutdown()
+    finally:
+        d_conn.shutdown()
+        p_conn.shutdown()

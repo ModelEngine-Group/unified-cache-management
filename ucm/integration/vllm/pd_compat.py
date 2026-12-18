@@ -222,15 +222,37 @@ def build_pd_compat_signature(
         signature["tp_size"] = int(parallel.tensor_parallel_size)
     if not mla_pure_pcp_agnostic:
         signature["pcp_size"] = pcp_size
+    if hasattr(connector, "window_group_ids") and hasattr(connector, "fa_group_ids"):
+        has_wa = bool(connector.window_group_ids)
+        signature["fawa_has_wa_store"] = has_wa
+        if has_wa:
+            signature["fawa_wa_file_size"] = int(
+                getattr(connector, "file_size", {}).get("WA", 0)
+            )
     return signature
 
 
 def diff_pd_compat_signatures(
     mine: Mapping[str, Any], peer: Mapping[str, Any]
 ) -> list[str]:
-    """Return human-readable field mismatches between two P/D signatures."""
+    """Return human-readable field mismatches between two P/D signatures.
+
+    ``mine`` is the decode (kv_consumer) signature and ``peer`` is the prefill
+    (kv_producer) signature. For FAWA/V4.1, bounded replay on prefill
+    (``peer["fawa_has_wa_store"] == False``) paired with decode without bounded
+    replay (``mine["fawa_has_wa_store"] == True``) is compatible because prefill
+    only reads FA records and replays SWA; the reverse direction is rejected.
+    """
+    allow_asymmetric_fawa_replay = (
+        mine.get("fawa_has_wa_store") is True and peer.get("fawa_has_wa_store") is False
+    )
     diffs: list[str] = []
     for key in sorted(set(mine) | set(peer)):
+        if allow_asymmetric_fawa_replay and key in (
+            "fawa_has_wa_store",
+            "fawa_wa_file_size",
+        ):
+            continue
         my_val = mine.get(key, _UNSET)
         peer_val = peer.get(key, _UNSET)
         if my_val != peer_val:

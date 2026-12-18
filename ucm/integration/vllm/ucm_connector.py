@@ -5222,15 +5222,27 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
         if not isinstance(params, Mapping) or UCM_PD_SIGNATURE_PARAM not in params:
             return True
         remote_engine_id = str(params.get("remote_engine_id") or "")
+        no_wa_peers = getattr(self, "_no_wa_pd_peers", None)
+        if no_wa_peers is None:
+            no_wa_peers = self._no_wa_pd_peers = set()
         if remote_engine_id and remote_engine_id in self._verified_pd_peers:
+            if remote_engine_id in no_wa_peers and hasattr(
+                self.connector, "_skip_wa_dump_req_ids"
+            ):
+                self.connector._skip_wa_dump_req_ids.add(request.request_id)
             return True
         peer_sig = params.get(UCM_PD_SIGNATURE_PARAM)
         if not isinstance(peer_sig, Mapping):
             return True
         diffs = diff_pd_compat_signatures(local_sig, peer_sig)
         if not diffs:
+            peer_no_wa = peer_sig.get("fawa_has_wa_store") is False
             if remote_engine_id:
                 self._verified_pd_peers.add(remote_engine_id)
+                if peer_no_wa:
+                    no_wa_peers.add(remote_engine_id)
+            if peer_no_wa and hasattr(self.connector, "_skip_wa_dump_req_ids"):
+                self.connector._skip_wa_dump_req_ids.add(request.request_id)
             return True
         log_key = (remote_engine_id, tuple(diffs))
         if log_key not in self._incompatible_pd_peer_logged:

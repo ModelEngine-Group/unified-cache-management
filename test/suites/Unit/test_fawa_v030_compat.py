@@ -149,6 +149,21 @@ def test_scheduler_worker_keys_follow_layout_not_package_version(
     assert seeds() == after
     worker.whole_page_sizes = {"page": 77824}
     assert seeds() != after
+    if is_v41:
+        # Toggling SWA bounded replay (prefix_cacheable / prefix_replay_tokens)
+        # must preserve the persistent FA seed across P and D nodes.
+        before_swa_toggle = seeds()
+        for group_id, group in enumerate(worker._kv_cache_config.kv_cache_groups):
+            nested = getattr(group.kv_cache_spec, "kv_cache_specs", None)
+            specs = list(nested.values()) if nested else [group.kv_cache_spec]
+            if any(getattr(s, "sliding_window", None) is not None for s in specs):
+                for s in specs:
+                    s.prefix_cacheable = False
+                    s.prefix_replay_tokens = 128
+                group.enable_kv_transfer = False
+                worker.group_metas[group_id].tail_tokens = 0
+                worker.group_metas[group_id].tail_blocks = 0
+        assert seeds() == before_swa_toggle
 
 
 @pytest.mark.parametrize("width", [640, 608])

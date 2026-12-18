@@ -80,18 +80,22 @@ def _ascend_fawa_hash_suffix(
     """
     cache = vllm_config.cache_config
     ratios = _get_compress_ratios(vllm_config.model_config.hf_config)
+    excluded_layers: set[str] = set()
     groups = []
     for group_id, meta in sorted(group_metas.items()):
-        if not meta.tail_tokens:
-            continue
         group = kv_cache_config.kv_cache_groups[group_id]
         spec = group.kv_cache_spec
         nested = getattr(spec, "kv_cache_specs", None)
         spec = next(iter(nested.values())) if nested else spec
+        # Keep the FA hash independent of SWA bounded-replay settings: bounded
+        # replay toggles SWA between transient and persistent WA without
+        # changing FA page bytes.
+        if not meta.tail_tokens or getattr(spec, "sliding_window", None) is not None:
+            excluded_layers.update(group.layer_names)
+            continue
         scale_dim = getattr(spec, "scale_dim", 0)
         groups.append(
             (
-                group_id,
                 tuple(group.layer_names),
                 meta.token_block_size,
                 meta.tail_blocks,
@@ -108,9 +112,16 @@ def _ascend_fawa_hash_suffix(
                 getattr(spec, "cache_sparse_li_c4", False),
             )
         )
-    pages = tuple(sorted(whole_page_sizes.items()))
+    groups.sort(key=lambda entry: entry[0])
+    pages = tuple(
+        sorted(
+            (name, size)
+            for name, size in whole_page_sizes.items()
+            if name not in excluded_layers
+        )
+    )
     return (
-        ":ascend_fawa=v2"
+        ":ascend_fawa=v3"
         f":cache_dtype={cache.cache_dtype}:block_size={cache.block_size}"
         f":compress_ratios={ratios!r}:groups={tuple(groups)!r}:pages={pages!r}"
     )
@@ -180,11 +191,30 @@ def _build_v41_hash_meta(
     ):
         layout_info += ":ascend_v41_page_transfer=v1"
     tensors = getattr(kv_cache_config, "kv_cache_tensors", ())
-    has_placement = bool(tensors) and hasattr(tensors[0], "layer_stride")
-    groups = []
+    fa_groups = []
+    fa_layer_names: set[str] = set()
     for group in kv_cache_config.kv_cache_groups:
+        if not getattr(group, "enable_kv_transfer", True):
+            continue
         spec = group.kv_cache_spec
         nested = getattr(spec, "kv_cache_specs", None)
+        specs = list(nested.values()) if nested else [spec]
+        # Exclude transient compressor rings and SWA groups so FA keys depend
+        # only on persistent FA page geometry, not SWA bounded-replay policy.
+        if not all(getattr(s, "prefix_cacheable", True) for s in specs):
+            continue
+        if any(getattr(s, "sliding_window", None) is not None for s in specs):
+            continue
+        fa_groups.append((group, spec, nested))
+        fa_layer_names.update(group.layer_names)
+    fa_tensors = [
+        t
+        for t in tensors
+        if not fa_layer_names or any(layer in fa_layer_names for layer in t.layers)
+    ]
+    has_placement = bool(fa_tensors) and hasattr(fa_tensors[0], "layer_stride")
+    groups = []
+    for group, spec, nested in fa_groups:
         layers = []
         for name in sorted(group.layer_names):
             if has_placement:
@@ -200,19 +230,12 @@ def _build_v41_hash_meta(
                     str(getattr(inner, "kv_quant_mode", None)),
                 )
             )
-        groups.append(
-            (
-                spec.block_size,
-                getattr(spec, "prefix_cacheable", True),
-                getattr(spec, "prefix_replay_tokens", 0),
-                getattr(group, "enable_kv_transfer", True),
-                tuple(layers),
-            )
-        )
-    layout_info += f":transfer_layout=v4:{tuple(groups)!r}"
+        groups.append((spec.block_size, tuple(layers)))
+    layout_info += f":transfer_layout=v5:{tuple(groups)!r}"
     if has_placement:
         placement = tuple(
-            (tuple(t.layers), t.layer_stride, t.block_stride, t.offset) for t in tensors
+            (tuple(t.layers), t.layer_stride, t.block_stride, t.offset)
+            for t in fa_tensors
         )
         layout_info += f":placement={placement!r}"
     return build_kv_hash_meta(vllm_config, rank_id) + layout_info
@@ -769,6 +792,8 @@ class FAWARequestMeta:
     request: Optional["Request"] = None
     # Decode offload only: the first canonical block not yet sent to dump.
     next_dump_block: int = 0
+    # False on kv_consumer when the prefill peer uses bounded replay (FA-only).
+    dump_wa: bool = True
 
 
 @dataclass
@@ -784,6 +809,7 @@ class FAWARequestDispatchMeta:
     dump_hash_end: int = 0
     dump_vllm_block_ids: tuple[list[int], ...] = field(default_factory=tuple)
     load_async: bool = field(default=False, kw_only=True)
+    dump_wa: bool = field(default=True, kw_only=True)
 
 
 @dataclass
@@ -907,6 +933,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         self.fa_store: Optional[UcmKVStoreBaseV1] = None
         self.wa_store: Optional[UcmKVStoreBaseV1] = None
         self.requests_meta: dict[str, FAWARequestMeta] = {}
+        self._skip_wa_dump_req_ids: set[str] = set()
         self.wa_dump_block_wise = self.launch_config.get("wa_dump_block_wise", True)
 
         # PCP expands the dump-ownership domain: with PCP>1 and DCP=1 every
@@ -1923,6 +1950,11 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         self._async_load_req_ids.discard(request.request_id)
         if getattr(self, "_is_kv_consumer", False):
             prev_meta = self.requests_meta.pop(request.request_id, None)
+            skip_wa_set = getattr(self, "_skip_wa_dump_req_ids", None)
+            dump_wa = True
+            if skip_wa_set is not None and request.request_id in skip_wa_set:
+                skip_wa_set.discard(request.request_id)
+                dump_wa = False
             if request.status == RequestStatus.PREEMPTED:
                 resumed_req_ids = getattr(self, "_resumed_req_ids", None)
                 if resumed_req_ids is None:
@@ -1950,6 +1982,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             next_dump_block = prompt_full_blocks
             if isinstance(prev_meta, FAWARequestMeta):
                 next_dump_block = max(next_dump_block, prev_meta.next_dump_block)
+                dump_wa = dump_wa and prev_meta.dump_wa
             self.requests_meta[request.request_id] = FAWARequestMeta(
                 ucm_block_ids=canonical_hashes,
                 hbm_hit_block_num=0,
@@ -1960,6 +1993,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                 ),
                 request=request,
                 next_dump_block=next_dump_block,
+                dump_wa=dump_wa,
             )
             return 0, False
         if request.request_id in self.requests_meta:
@@ -1980,11 +2014,8 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         skip_external_load = request.num_tokens <= (
             wa_computed_tokens + self.load_tokens_threshold
         )
-        if (
-            skip_external_load
-            and not self.use_decode_offload
-            and wa_hbm_hit_block_num <= 0
-        ):
+        use_decode_offload = getattr(self, "use_decode_offload", False)
+        if skip_external_load and not use_decode_offload and wa_hbm_hit_block_num <= 0:
             return 0, False
 
         assert self.request_block_hasher is not None
@@ -2072,7 +2103,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             total_hit_block_num=total_hit_block_num,
             num_token_ids=request.num_tokens,
             token_processed=num_total_hit_tokens,
-            request=request if self.use_decode_offload else None,
+            request=request if getattr(self, "use_decode_offload", False) else None,
             next_dump_block=total_hit_block_num,
         )
         logger.info_once(
@@ -2284,12 +2315,16 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             dump_end = computed_end_token // self.hash_block_size
         dump_block_keys: list[bytes] = []
         dump_vllm_block_ids: list[list[int]] = []
+        dump_wa = getattr(req_meta, "dump_wa", True)
         if dump_end > dump_start:
             dump_block_keys = req_meta.ucm_block_ids[dump_start:dump_end]
             window_boundary_token_idx = (
                 np.arange(dump_start + 1, dump_end + 1) * self.hash_block_size - 1
             )
             for group_id, group_block_ids in enumerate(all_group_block_ids):
+                if not dump_wa and group_id in self.window_group_ids:
+                    dump_vllm_block_ids.append([])
+                    continue
                 dump_vllm_block_ids.append(
                     self._slice_group_block_ids(
                         group_id,
@@ -2309,6 +2344,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             dump_hash_start=dump_start,
             dump_hash_end=dump_end,
             dump_vllm_block_ids=tuple(dump_vllm_block_ids),
+            dump_wa=dump_wa,
         )
 
     def build_connector_meta(
@@ -2458,11 +2494,14 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             if dispatch.load_keys or dispatch.dump_keys:
                 requests_dispatch_meta[request_id] = dispatch
 
+        skip_wa_set = getattr(self, "_skip_wa_dump_req_ids", None)
         for request_id in scheduler_output.finished_req_ids:
             self.requests_meta.pop(request_id, None)
             self._pending_async_load_dispatches.pop(request_id, None)
             self._async_load_req_ids.discard(request_id)
             resumed_req_ids.discard(request_id)
+            if skip_wa_set is not None:
+                skip_wa_set.discard(request_id)
 
         requests_dispatch_meta.update(self._pending_async_load_dispatches)
         self._pending_async_load_dispatches = {}
@@ -2478,14 +2517,16 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                 requests_dispatch_meta.setdefault(req_id, dispatch)
             pending_final.clear()
 
-        has_dumps = any(
-            dispatch.dump_keys for dispatch in requests_dispatch_meta.values()
+        has_wa_dumps = any(
+            dispatch.dump_keys and dispatch.dump_wa
+            for dispatch in requests_dispatch_meta.values()
         )
         dump_batch_id = None
-        if has_dumps:
+        if has_wa_dumps:
             window_block_ids = (
                 block_id
                 for dispatch in requests_dispatch_meta.values()
+                if dispatch.dump_keys and dispatch.dump_wa
                 for group_id, group_block_ids in enumerate(dispatch.dump_vllm_block_ids)
                 if group_id in self.window_group_ids
                 for block_id in group_block_ids
@@ -2564,11 +2605,16 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                         all_group_block_ids.append(group_blocks)
                     if blocks_complete:
                         dump_vllm_block_ids = [
-                            self._slice_group_block_ids(
-                                group_id,
-                                group_blocks,
-                                window_boundary_token_idx,
-                                fetch_wa_block_wise=self.wa_dump_block_wise,
+                            (
+                                []
+                                if not req_meta.dump_wa
+                                and group_id in self.window_group_ids
+                                else self._slice_group_block_ids(
+                                    group_id,
+                                    group_blocks,
+                                    window_boundary_token_idx,
+                                    fetch_wa_block_wise=self.wa_dump_block_wise,
+                                )
                             )
                             for group_id, group_blocks in enumerate(all_group_block_ids)
                         ]
@@ -2587,6 +2633,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                             dump_hash_start=dump_start,
                             dump_hash_end=dump_end,
                             dump_vllm_block_ids=tuple(dump_vllm_block_ids),
+                            dump_wa=getattr(req_meta, "dump_wa", True),
                         )
                         return True, None
 
@@ -3024,7 +3071,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                             )[key_slice],
                         )
                     )
-                if not self.window_group_ids:
+                if not self.window_group_ids or not getattr(request, "dump_wa", True):
                     continue
                 if self.wa_dump_block_wise:
                     if tp_dump_keys:
@@ -3074,7 +3121,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                         request.dump_vllm_block_ids,
                     )
                 )
-                if not self.window_group_ids:
+                if not self.window_group_ids or not getattr(request, "dump_wa", True):
                     continue
                 if self.wa_dump_block_wise:
                     wa_dump_blocks_by_request[request_id] = set(request.dump_keys)
