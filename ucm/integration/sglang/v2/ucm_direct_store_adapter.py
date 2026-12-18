@@ -299,7 +299,9 @@ class UcmStoreAdapter:
             )
             jobs.append(completion)
 
-    def submit_dump(self, completion, keys, payloads, prerequisite_handle, forward_done):
+    def submit_dump(
+        self, completion, keys, payloads, prerequisite_handle, forward_done
+    ):
         arrays = pack_dump_payloads(payloads)
         self._io_executor.submit(
             self._submit_job,
