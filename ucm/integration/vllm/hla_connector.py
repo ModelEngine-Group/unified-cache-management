@@ -105,6 +105,9 @@ class HLAWorkerMetadata(UCMWorkerMetadata):
     The stages dump disjoint key namespaces, so non-MLA dump success is the
     intersection inside a stage, unioned across stages. Under DCP every rank
     dumps its own shard keys, so a stage is the union of its ranks there too.
+
+    Dump failures union as well: a rank that failed to write its shard keeps
+    the scheduler's missing mark for the logical block.
     """
 
     dcp_world_size: int = 1
@@ -120,6 +123,7 @@ class HLAWorkerMetadata(UCMWorkerMetadata):
         self.load_failed_reqs.update(other.load_failed_reqs)
         self.missing_reqs.update(other.missing_reqs)
         self.missing_blocks.update(other.missing_blocks)
+        self.dump_failed_blocks.update(other.dump_failed_blocks)
         self.unhealthy_layers.update(other.unhealthy_layers)
         # Stage keys are disjoint, so the MLA union already spans stages.
         # DCP ranks write disjoint shard keys, so they union as well.

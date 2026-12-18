@@ -3170,6 +3170,147 @@ def test_worker_metadata_rebuild_keeps_dcp_world_size(hla):
         assert first.aggregate(second).dump_succeeded_blocks == {b"K", b"H1(K)"}
 
 
+def _rank_consistency_types():
+    """Load the real consistency classes without importing torch or vLLM."""
+    source = ast.parse(
+        (ROOT / "ucm/integration/vllm/rank_consistency.py").read_text(
+            encoding="utf-8-sig"
+        )
+    )
+    module = ast.parse("from __future__ import annotations")
+    module.body.extend(node for node in source.body if isinstance(node, ast.ClassDef))
+    namespace = {
+        "Any": Any,
+        "logger": MagicMock(),
+        "StoreNotFoundError": type("StoreNotFoundError", (Exception,), {}),
+        "StoreUnhealthyError": type("StoreUnhealthyError", (Exception,), {}),
+        "UcmKVStoreBaseV1": object,
+    }
+    exec(compile(module, "rank_consistency.py", "exec"), namespace)
+    return namespace
+
+
+def test_partial_dump_failure_keeps_the_logical_block_masked(hla):
+    """A shard that fails to re-dump must not unmask its logical block.
+
+    Every DCP rank reports the pre-shard id ``K``, so the aggregated dump
+    success is a union: rank 0 writing ``K`` must not clear the mask while a
+    rank that holds write responsibility for ``K`` reports a failure. Ranks
+    that never write ``K`` (TP/PCP/MLA dedup) report neither success nor
+    failure and must not count as failures.
+    """
+    types = _rank_consistency_types()
+    manager = types["RankConsistencyManager"]
+    key = b"K"
+    shards = [key, b"H1(K)", b"H2(K)"]
+    skipped = object()
+
+    class DumpStore:
+        """Store whose dump task fails with the configured error."""
+
+        def __init__(self, error):
+            self.error = error
+
+        def dump_data(self, block_ids, shard_indices, ptrs, event_handle):
+            return SimpleNamespace(error=self.error)
+
+        def wait(self, task):
+            if task.error is not None:
+                raise task.error
+
+    def report(outcomes):
+        """Aggregate one reporting round of the three DCP ranks."""
+        metas = []
+        for shard, outcome in zip(shards, outcomes):
+            meta = hla.HLAWorkerMetadata(is_mla=False, dcp_world_size=2, pp_rank=0)
+            if outcome is not skipped:
+                worker = manager(is_scheduler=False)
+                task = worker.submit_dump(
+                    DumpStore(outcome), {"r": {key}}, [shard], [0], None, 0
+                )
+                try:
+                    worker.wait_dump(task)
+                except Exception:
+                    # The connector logs the failure and still finishes.
+                    pass
+                worker.finish_dump({"r"})
+                worker.update_worker_meta(meta)
+            metas.append(meta)
+        merged = metas[0]
+        for other in metas[1:]:
+            merged = merged.aggregate(other)
+        return merged
+
+    scheduler = manager(is_scheduler=True)
+    hit_store = SimpleNamespace(
+        lookup_on_prefix=lambda block_ids: 0,
+        lookup=lambda block_ids: [True] * len(block_ids),
+    )
+
+    # rank 1 lost its shard: loading it reports NotFound for the logical id.
+    loader = manager(is_scheduler=False)
+    task = loader.submit_load(
+        SimpleNamespace(
+            load_data=lambda *args, **kwargs: object(),
+            wait=MagicMock(side_effect=types["StoreNotFoundError"]("shard gone")),
+        ),
+        {"r": [key]},
+        [key],
+        [0],
+        None,
+    )
+    with pytest.raises(types["StoreNotFoundError"]):
+        loader.wait_load(task)
+    masked = hla.HLAWorkerMetadata(is_mla=False, dcp_world_size=2, pp_rank=0)
+    loader.update_worker_meta(masked)
+    scheduler.apply_worker_meta(masked)
+    assert scheduler.lookup_on_prefix(hit_store, [key]) == -1
+
+    # Partial re-dump failures keep the mask, round after round.
+    for failure in (
+        types["StoreUnhealthyError"]("shard write failed"),
+        OSError("shard write failed"),
+    ):
+        merged = report([None, failure, skipped])
+        assert merged.dump_succeeded_blocks == {key}
+        assert merged.dump_failed_blocks == {key}
+        scheduler.apply_worker_meta(merged)
+        assert scheduler.lookup_on_prefix(hit_store, [key]) == -1
+        assert scheduler.lookup_all(hit_store, [key]) == [False]
+
+    # Every rank that writes K succeeds; the rank that never writes it is not
+    # a failure, so the hit comes back.
+    merged = report([None, None, skipped])
+    assert merged.dump_succeeded_blocks == {key}
+    assert merged.dump_failed_blocks == set()
+    scheduler.apply_worker_meta(merged)
+    assert scheduler.lookup_on_prefix(hit_store, [key]) == 0
+    assert scheduler.lookup_all(hit_store, [key]) == [True]
+
+
+def test_worker_metadata_unions_dump_failures(hla):
+    """A dump failure on any rank or stage survives aggregation."""
+    rank0 = hla.UCMWorkerMetadata(
+        is_mla=False, dump_succeeded_blocks={b"K"}, dump_failed_blocks=set()
+    )
+    rank1 = hla.UCMWorkerMetadata(
+        is_mla=False, dump_succeeded_blocks=set(), dump_failed_blocks={b"K"}
+    )
+    merged = rank0.aggregate(rank1)
+    assert merged.dump_succeeded_blocks == set()
+    assert merged.dump_failed_blocks == {b"K"}
+
+    dcp0 = hla.HLAWorkerMetadata(
+        is_mla=False, dcp_world_size=2, pp_rank=0, dump_succeeded_blocks={b"K"}
+    )
+    dcp1 = hla.HLAWorkerMetadata(
+        is_mla=False, dcp_world_size=2, pp_rank=0, dump_failed_blocks={b"K"}
+    )
+    merged = dcp0.aggregate(dcp1)
+    assert merged.dump_succeeded_blocks == {b"K"}
+    assert merged.dump_failed_blocks == {b"K"}
+
+
 @pytest.fixture
 def cuda_blhnc_layout(hla):
     """GLM-5.3-Flash geometry with one shared allocation and distinct block IDs."""
