@@ -2341,7 +2341,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                 # New-request metadata contains the complete block table, including
                 # rows already seeded by an asynchronous external-prefix load.
                 req_meta.vllm_block_ids = tuple([] for _ in self.group_metas)
-                requests_dispatch_meta[request_id] = self._generate_dispatch_meta(
+                dispatch = self._generate_dispatch_meta(
                     req_meta,
                     scheduler_output.num_scheduled_tokens[request_id],
                     tuple(vllm_block_ids),
@@ -2358,6 +2358,8 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                         else None
                     ),
                 )
+                if dispatch.load_keys or dispatch.dump_keys:
+                    requests_dispatch_meta[request_id] = dispatch
 
         scheduled_cached_reqs = scheduler_output.scheduled_cached_reqs
         # 0.34+ carries no resume field: a resumed request is re-admitted
@@ -2368,6 +2370,9 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         cached_computed_tokens = getattr(
             scheduled_cached_reqs, "num_computed_tokens", None
         )
+        use_decode_offload = getattr(self, "use_decode_offload", False)
+        is_kv_consumer = getattr(self, "_is_kv_consumer", False)
+        num_scheduled_tokens = scheduler_output.num_scheduled_tokens
         for i, request_id in enumerate(scheduled_cached_reqs.req_ids):
             if resume_flags is not None:
                 resumed_from_preemption = resume_flags[i]
@@ -2379,35 +2384,79 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                 resumed_from_preemption = request_id in resumed_req_ids
             resumed_req_ids.discard(request_id)
             req_meta = self.requests_meta.get(request_id)
-            if req_meta:
-                new_block_ids = scheduled_cached_reqs.new_block_ids[i]
-                if new_block_ids is None:
-                    new_block_ids = tuple([] for _ in self.group_metas)
+            if not req_meta:
+                continue
+            raw_new_block_ids = scheduled_cached_reqs.new_block_ids[i]
+            if not resumed_from_preemption and not self.prefix_replay_tokens:
+                if not req_meta.vllm_block_ids:
+                    req_meta.vllm_block_ids = tuple([] for _ in self.group_metas)
+                if raw_new_block_ids is not None:
+                    if len(raw_new_block_ids) != len(req_meta.vllm_block_ids):
+                        raise RuntimeError(
+                            f"FAWA dispatch metadata expected "
+                            f"{len(req_meta.vllm_block_ids)} KV cache groups, "
+                            f"got {len(raw_new_block_ids)}."
+                        )
+                    for group_id, block_ids in enumerate(raw_new_block_ids):
+                        if block_ids:
+                            req_meta.vllm_block_ids[group_id].extend(block_ids)
+                if not use_decode_offload:
+                    if req_meta.token_processed >= req_meta.num_token_ids:
+                        continue
                 else:
-                    new_block_ids = tuple(new_block_ids)
+                    computed_start = (
+                        cached_computed_tokens[i]
+                        if cached_computed_tokens is not None
+                        else (
+                            getattr(req_meta.request, "num_computed_tokens", None)
+                            if req_meta.request is not None
+                            else None
+                        )
+                    )
+                    if computed_start is None:
+                        computed_start = req_meta.token_processed
+                    computed_end = computed_start + num_scheduled_tokens[request_id]
+                    num_hashed = len(req_meta.ucm_block_ids)
+                    need_hash = (
+                        req_meta.request is not None
+                        and len(req_meta.request.all_token_ids)
+                        >= (num_hashed + 1) * self.hash_block_size
+                    )
+                    if not need_hash and min(
+                        computed_end // self.hash_block_size, num_hashed
+                    ) <= max(req_meta.total_hit_block_num, req_meta.next_dump_block):
+                        req_meta.token_processed = computed_end
+                        continue
+                # Fast-path already appended raw_new_block_ids above.
+                new_block_ids = tuple([] for _ in self.group_metas)
+            else:
+                new_block_ids = (
+                    tuple([] for _ in self.group_metas)
+                    if raw_new_block_ids is None
+                    else tuple(raw_new_block_ids)
+                )
                 if resumed_from_preemption:
                     req_meta.vllm_block_ids = tuple([] for _ in self.group_metas)
-                requests_dispatch_meta[request_id] = self._generate_dispatch_meta(
-                    req_meta,
-                    scheduler_output.num_scheduled_tokens[request_id],
-                    new_block_ids,
-                    need_load=(
-                        not getattr(self, "_is_kv_consumer", False)
-                        and resumed_from_preemption
-                        and request_id not in self._async_load_req_ids
-                    ),
-                    computed_tokens=(
-                        cached_computed_tokens[i]
-                        if (
-                            (
-                                self.prefix_replay_tokens
-                                or getattr(self, "use_decode_offload", False)
-                            )
-                            and cached_computed_tokens is not None
-                        )
-                        else None
-                    ),
-                )
+            dispatch = self._generate_dispatch_meta(
+                req_meta,
+                num_scheduled_tokens[request_id],
+                new_block_ids,
+                need_load=(
+                    not is_kv_consumer
+                    and resumed_from_preemption
+                    and request_id not in self._async_load_req_ids
+                ),
+                computed_tokens=(
+                    cached_computed_tokens[i]
+                    if (
+                        (self.prefix_replay_tokens or use_decode_offload)
+                        and cached_computed_tokens is not None
+                    )
+                    else None
+                ),
+            )
+            if dispatch.load_keys or dispatch.dump_keys:
+                requests_dispatch_meta[request_id] = dispatch
 
         for request_id in scheduler_output.finished_req_ids:
             self.requests_meta.pop(request_id, None)
@@ -2742,6 +2791,8 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         metadata = self._get_connector_metadata()
         if not isinstance(metadata, UCMFAWAConnectorMetadata):
             raise RuntimeError(f"Unexpected FAWA metadata type: {type(metadata)}")
+        if not metadata.request_meta:
+            return
 
         # Sync loads share a prerequisite released below. Async requests
         # retain the event from metadata binding until their tasks drain.
@@ -2917,13 +2968,18 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         if self.window_group_ids and self.wa_store is None:
             raise RuntimeError("WA store is not initialized.")
 
-        self._reap_dump_batches()
+        if getattr(self, "_dump_batches", None):
+            self._reap_dump_batches()
+        if not metadata.request_meta and metadata.dump_batch_id is None:
+            return
 
         dump_plans = {
             request_id: request
             for request_id, request in metadata.request_meta.items()
             if request.dump_keys
         }
+        if not dump_plans and metadata.dump_batch_id is None:
+            return
         # Completion is aggregated across workers, including ranks that own
         # no keys for a given request.
         self._async_dump_req_ids.update(dump_plans)
@@ -3094,6 +3150,16 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         finished_req_ids: set[str],
     ) -> tuple[set[str] | None, set[str] | None]:
         # Worker side method
+        if (
+            not finished_req_ids
+            and not getattr(self, "_pending_fawa_loads", None)
+            and not getattr(self, "_finished_async_load_req_ids", None)
+            and not getattr(self, "_failed_fawa_loads", None)
+            and not getattr(self, "_dump_batches", None)
+            and not getattr(self, "_finished_dump_req_ids", None)
+            and not getattr(self, "_async_dump_req_ids", None)
+        ):
+            return None, None
         if (
             getattr(self, "use_decode_offload", False)
             and not getattr(self, "_wait_for_save_called", True)

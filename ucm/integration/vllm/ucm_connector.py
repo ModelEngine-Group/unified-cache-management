@@ -75,6 +75,7 @@ from ucm.metrics_config import (
     MULTIPROC_CONSUMER,
     VLLM_CONNECTOR_CONSUMER,
     consumer_enabled,
+    dynamic_label_bases,
     get_vllm_connector_metric_definitions,
     load_launch_metrics_config,
     setup_ucm_metrics,
@@ -317,6 +318,8 @@ def _record_connector_interface_duration(func):
 
     @wraps(func)
     def wrapper(*args, **kwargs):
+        if args and not getattr(args[0], "_metrics_enabled", True):
+            return func(*args, **kwargs)
         start = time.perf_counter()
         try:
             return func(*args, **kwargs)
@@ -2633,7 +2636,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
             req_meta = self.requests_meta.get(request_id)
             if req_meta:
                 req_meta.vllm_block_ids = []
-                requests_dispatch_meta[request_id] = self._generate_dispatch_meta(
+                dispatch = self._generate_dispatch_meta(
                     req_meta,
                     scheduler_output.num_scheduled_tokens[request_id],
                     vllm_block_ids,
@@ -2643,12 +2646,21 @@ class UCMDirectConnector(KVConnectorBase_V1):
                     ),
                     computed_tokens=getattr(request, "num_computed_tokens", None),
                 )
+                if dispatch.load_block_ids[0] or dispatch.dump_block_ids[0]:
+                    requests_dispatch_meta[request_id] = dispatch
 
         # for cached request, there are 3 situation:
         # 1. chunked prefill: we only need dump
         # 2. resumed: we need to handle like new request
-        # 3. TODO decode stage: nothing happened
+        # 3. decode stage: skip dispatch allocation unless a block boundary is crossed
         scheduled_cached_reqs = scheduler_output.scheduled_cached_reqs
+        is_kv_consumer = getattr(self, "_is_kv_consumer", False)
+        use_decode_offload = self.use_decode_offload
+        block_size = self.block_size
+        cp_world_size = self.cp_world_size
+        num_scheduled_tokens = scheduler_output.num_scheduled_tokens
+        requests_meta_get = self.requests_meta.get
+
         if not isinstance(scheduled_cached_reqs, list):
             # >= 0.9.2
             # 0.34+ carries no resume field: a resumed request is re-admitted
@@ -2658,55 +2670,152 @@ class UCMDirectConnector(KVConnectorBase_V1):
             resume_flags = getattr(
                 scheduled_cached_reqs, "resumed_from_preemption", None
             )
+            has_resumed_set = hasattr(scheduled_cached_reqs, "resumed_req_ids")
+            resumed_set = (
+                scheduled_cached_reqs.resumed_req_ids if has_resumed_set else None
+            )
+            has_any_resumed = bool(
+                (resume_flags is not None and any(resume_flags))
+                or resumed_set
+                or resumed_req_ids
+            )
             cached_computed_tokens = getattr(
                 scheduled_cached_reqs, "num_computed_tokens", None
             )
+            cached_new_blocks = scheduled_cached_reqs.new_block_ids
             for i, request_id in enumerate(scheduled_cached_reqs.req_ids):
-                if resume_flags is not None:
-                    resumed_from_preemption = resume_flags[i]
-                elif hasattr(scheduled_cached_reqs, "resumed_req_ids"):
-                    resumed_from_preemption = (
-                        request_id in scheduled_cached_reqs.resumed_req_ids
-                    )
+                if has_any_resumed:
+                    if resume_flags is not None:
+                        resumed_from_preemption = resume_flags[i]
+                    elif resumed_set is not None:
+                        resumed_from_preemption = request_id in resumed_set
+                    else:
+                        resumed_from_preemption = request_id in resumed_req_ids
+                    if resumed_req_ids:
+                        resumed_req_ids.discard(request_id)
                 else:
-                    resumed_from_preemption = request_id in resumed_req_ids
-                resumed_req_ids.discard(request_id)
-                req_meta = self.requests_meta.get(request_id)
-                if req_meta:
-                    if resumed_from_preemption:
-                        req_meta.vllm_block_ids = []
-                    new_block_ids = []
-                    if scheduled_cached_reqs.new_block_ids[i] != None:
-                        new_block_ids = scheduled_cached_reqs.new_block_ids[i][0]
-                    requests_dispatch_meta[request_id] = self._generate_dispatch_meta(
-                        req_meta,
-                        scheduler_output.num_scheduled_tokens[request_id],
-                        new_block_ids,
-                        not getattr(self, "_is_kv_consumer", False)
-                        and resumed_from_preemption
-                        and request_id not in self._async_load_req_ids,
-                        computed_tokens=(
-                            cached_computed_tokens[i]
-                            if cached_computed_tokens is not None
-                            else None
-                        ),
-                    )
+                    resumed_from_preemption = False
+                req_meta = requests_meta_get(request_id)
+                if req_meta is None:
+                    continue
+                raw_new = cached_new_blocks[i]
+                new_block_ids = raw_new[0] if raw_new is not None else None
+                computed = (
+                    cached_computed_tokens[i]
+                    if cached_computed_tokens is not None
+                    else None
+                )
+                if not resumed_from_preemption:
+                    if not use_decode_offload:
+                        if req_meta.token_processed >= req_meta.num_token_ids:
+                            if new_block_ids:
+                                req_meta.vllm_block_ids.extend(new_block_ids)
+                            continue
+                    else:
+                        request = req_meta.request
+                        if request is None:
+                            if req_meta.token_processed >= req_meta.num_token_ids:
+                                if new_block_ids:
+                                    req_meta.vllm_block_ids.extend(new_block_ids)
+                                continue
+                        else:
+                            c_tokens = (
+                                computed
+                                if computed is not None
+                                else getattr(request, "num_computed_tokens", None)
+                            )
+                            prev_processed = (
+                                req_meta.token_processed
+                                if c_tokens is None
+                                else c_tokens
+                            )
+                            next_processed = (
+                                prev_processed + num_scheduled_tokens[request_id]
+                            )
+                            hashed_blocks = len(req_meta.ucm_block_ids) // cp_world_size
+                            if (
+                                len(request.all_token_ids)
+                                < (hashed_blocks + 1) * block_size
+                                and min(next_processed // block_size, hashed_blocks)
+                                <= req_meta.next_dump_block
+                            ):
+                                if new_block_ids:
+                                    req_meta.vllm_block_ids.extend(new_block_ids)
+                                req_meta.token_processed = next_processed
+                                continue
+                else:
+                    req_meta.vllm_block_ids = []
+                dispatch = self._generate_dispatch_meta(
+                    req_meta,
+                    num_scheduled_tokens[request_id],
+                    new_block_ids if new_block_ids is not None else [],
+                    not is_kv_consumer
+                    and resumed_from_preemption
+                    and request_id not in self._async_load_req_ids,
+                    computed_tokens=computed,
+                )
+                if dispatch.load_block_ids[0] or dispatch.dump_block_ids[0]:
+                    requests_dispatch_meta[request_id] = dispatch
         else:
             for request in scheduled_cached_reqs:
                 request_id = request.req_id
-                req_meta = self.requests_meta.get(request_id)
-                if req_meta:
-                    if request.resumed_from_preemption:
-                        req_meta.vllm_block_ids = []
-                    requests_dispatch_meta[request_id] = self._generate_dispatch_meta(
-                        req_meta,
-                        scheduler_output.num_scheduled_tokens[request_id],
-                        request.new_block_ids[0],
-                        not getattr(self, "_is_kv_consumer", False)
-                        and request.resumed_from_preemption
-                        and request_id not in self._async_load_req_ids,
-                        computed_tokens=getattr(request, "num_computed_tokens", None),
-                    )
+                req_meta = requests_meta_get(request_id)
+                if req_meta is None:
+                    continue
+                resumed_from_preemption = request.resumed_from_preemption
+                new_block_ids = request.new_block_ids[0]
+                computed = getattr(request, "num_computed_tokens", None)
+                if not resumed_from_preemption:
+                    if not use_decode_offload:
+                        if req_meta.token_processed >= req_meta.num_token_ids:
+                            if new_block_ids:
+                                req_meta.vllm_block_ids.extend(new_block_ids)
+                            continue
+                    else:
+                        req_obj = req_meta.request
+                        if req_obj is None:
+                            if req_meta.token_processed >= req_meta.num_token_ids:
+                                if new_block_ids:
+                                    req_meta.vllm_block_ids.extend(new_block_ids)
+                                continue
+                        else:
+                            c_tokens = (
+                                computed
+                                if computed is not None
+                                else getattr(req_obj, "num_computed_tokens", None)
+                            )
+                            prev_processed = (
+                                req_meta.token_processed
+                                if c_tokens is None
+                                else c_tokens
+                            )
+                            next_processed = (
+                                prev_processed + num_scheduled_tokens[request_id]
+                            )
+                            hashed_blocks = len(req_meta.ucm_block_ids) // cp_world_size
+                            if (
+                                len(req_obj.all_token_ids)
+                                < (hashed_blocks + 1) * block_size
+                                and min(next_processed // block_size, hashed_blocks)
+                                <= req_meta.next_dump_block
+                            ):
+                                if new_block_ids:
+                                    req_meta.vllm_block_ids.extend(new_block_ids)
+                                req_meta.token_processed = next_processed
+                                continue
+                else:
+                    req_meta.vllm_block_ids = []
+                dispatch = self._generate_dispatch_meta(
+                    req_meta,
+                    num_scheduled_tokens[request_id],
+                    new_block_ids,
+                    not is_kv_consumer
+                    and resumed_from_preemption
+                    and request_id not in self._async_load_req_ids,
+                    computed_tokens=computed,
+                )
+                if dispatch.load_block_ids[0] or dispatch.dump_block_ids[0]:
+                    requests_dispatch_meta[request_id] = dispatch
 
         # clear finished request
         for request_id in scheduler_output.finished_req_ids:
@@ -2749,6 +2858,8 @@ class UCMDirectConnector(KVConnectorBase_V1):
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
         metadata = self._get_connector_metadata()
         assert isinstance(metadata, UCMConnectorMetadata)
+        if not metadata.request_meta:
+            return
 
         request_to_task: dict[str, Task] = {}
         is_load = False
@@ -2942,13 +3053,16 @@ class UCMDirectConnector(KVConnectorBase_V1):
             self._release_dump_event_handle(pending_dump_task)
 
     def _release_dump_event_handle(self, pending_dump_task: PendingDumpTask) -> None:
-        if (
-            self.enable_event_sync
-            and pending_dump_task.event_handle
-            and self.device is not None
-        ):
-            self.device.destroy_event_handle(pending_dump_task.event_handle)
+        event_handle = pending_dump_task.event_handle
+        if self.enable_event_sync and event_handle and self.device is not None:
             pending_dump_task.event_handle = 0
+            event_refs = getattr(self, "_dump_event_refs", None)
+            if event_refs and event_handle in event_refs:
+                if event_refs[event_handle] > 1:
+                    event_refs[event_handle] -= 1
+                    return
+                event_refs.pop(event_handle, None)
+            self.device.destroy_event_handle(event_handle)
 
     def _poll_pending_dump_tasks(self) -> None:
         remaining_tasks: list[PendingDumpTask] = []
@@ -3011,11 +3125,15 @@ class UCMDirectConnector(KVConnectorBase_V1):
     def wait_for_save(self) -> None:
         # TODO support PP
         self._wait_for_save_called = True
-        wait_for_save_start_ms = time.perf_counter() * 1000
-        self._poll_pending_dump_tasks()
-
         metadata = self._get_connector_metadata()
         assert isinstance(metadata, UCMConnectorMetadata)
+        if not self._pending_dump_tasks and not metadata.request_meta:
+            return
+        wait_for_save_start_ms = time.perf_counter() * 1000
+        if self._pending_dump_tasks:
+            self._poll_pending_dump_tasks()
+        if not metadata.request_meta:
+            return
         metadata_dump_request_ids = {
             request_id
             for request_id, request in metadata.request_meta.items()
@@ -3269,8 +3387,13 @@ class UCMDirectConnector(KVConnectorBase_V1):
 
     def build_connector_worker_meta(self) -> UCMWorkerMetadata | None:
         """Return worker events accumulated since the last call."""
+        has_rc_updates = (
+            self._rank_consistency.has_pending_updates()
+            if hasattr(self._rank_consistency, "has_pending_updates")
+            else self._rank_consistency.enabled
+        )
         if (
-            not self._rank_consistency.enabled
+            not has_rc_updates
             and not self._connector_worker_meta.load_failed_reqs
             and not self._connector_worker_meta.completed_dump_batches
         ):
@@ -3470,6 +3593,13 @@ class UCMDirectConnector(KVConnectorBase_V1):
         finished_req_ids: set[str],
     ) -> tuple[Optional[set[str]], Optional[set[str]]]:
         if (
+            not finished_req_ids
+            and not self._pending_dump_tasks
+            and not getattr(self, "_pending_load_tasks", None)
+            and not getattr(self, "_finished_async_load_req_ids", None)
+        ):
+            return None, None
+        if (
             getattr(self, "use_decode_offload", False)
             and not getattr(self, "_wait_for_save_called", True)
             and getattr(self, "_connector_metadata", None) is not None
@@ -3485,7 +3615,9 @@ class UCMDirectConnector(KVConnectorBase_V1):
                 self.wait_for_save()
 
         finished_recving = self._poll_pending_load_tasks()
-        async_finished_req_ids = finished_req_ids & self._async_dump_req_ids
+        async_finished_req_ids = (
+            finished_req_ids & self._async_dump_req_ids if finished_req_ids else set()
+        )
 
         if async_finished_req_ids:
             remaining_tasks: list[PendingDumpTask] = []
@@ -3501,8 +3633,8 @@ class UCMDirectConnector(KVConnectorBase_V1):
                     remaining_tasks.append(pending_dump_task)
             self._pending_dump_tasks = remaining_tasks
 
-        self._rank_consistency.finish_dump(async_finished_req_ids)
-        self._async_dump_req_ids.difference_update(async_finished_req_ids)
+            self._rank_consistency.finish_dump(async_finished_req_ids)
+            self._async_dump_req_ids.difference_update(async_finished_req_ids)
 
         return async_finished_req_ids or None, finished_recving or None
 
@@ -3753,6 +3885,53 @@ class UCMLayerWiseConnector(UCMDirectConnector):
         self._layerwise_layer_load_duration_sum_ms += duration_ms
         return True
 
+    def _get_step_dump_plan(
+        self, metadata: "UCMConnectorMetadata"
+    ) -> tuple[list[bytes], list[int], set[str], dict[str, set[bytes]]] | tuple[()]:
+        """Build and cache this rank's layerwise dump plan once per step."""
+        cached = getattr(self, "_step_dump_plan", None)
+        if cached is not None:
+            return cached
+        if not metadata.request_meta:
+            self._step_dump_plan = ()
+            return ()
+        total_ucm_block_ids: list[bytes] = []
+        total_vllm_block_ids: list[int] = []
+        dump_request_ids: set[str] = set()
+        block_ids_by_request: dict[str, set[bytes]] = {}
+        need_rank_hash = (
+            not self.is_mla and self.tp_rank % getattr(self, "tp_size", 1) != 0
+        )
+        for request_id, request in metadata.request_meta.items():
+            if not request.dump_block_ids[0]:
+                continue
+            ucm_block_ids, vllm_block_ids = self._get_rank_dump_blocks(request)
+            if not ucm_block_ids:
+                continue
+            dump_request_ids.add(request_id)
+            block_ids_by_request[request_id] = set(ucm_block_ids)
+            store_block_ids = (
+                [self.request_hasher(block_id) for block_id in ucm_block_ids]
+                if need_rank_hash
+                else ucm_block_ids
+            )
+            total_ucm_block_ids.extend(store_block_ids)
+            total_vllm_block_ids.extend(vllm_block_ids)
+        plan: (
+            tuple[list[bytes], list[int], set[str], dict[str, set[bytes]]] | tuple[()]
+        ) = (
+            (
+                total_ucm_block_ids,
+                total_vllm_block_ids,
+                dump_request_ids,
+                block_ids_by_request,
+            )
+            if dump_request_ids
+            else ()
+        )
+        self._step_dump_plan = plan
+        return plan
+
     def _submit_layerwise_dump_task(
         self,
         layer_id: int,
@@ -3764,25 +3943,40 @@ class UCMLayerWiseConnector(UCMDirectConnector):
         if not dump_request_ids:
             return False
 
-        metadata = self._get_connector_metadata()
-        block_ids_by_request = {
-            request_id: set(
-                self._get_rank_dump_blocks(metadata.request_meta[request_id])[0]
-            )
-            for request_id in dump_request_ids
-        }
+        plan = getattr(self, "_step_dump_plan", None)
+        if plan and plan[2] == dump_request_ids:
+            block_ids_by_request = plan[3]
+        else:
+            metadata = self._get_connector_metadata()
+            block_ids_by_request = {
+                request_id: set(
+                    self._get_rank_dump_blocks(metadata.request_meta[request_id])[0]
+                )
+                for request_id in dump_request_ids
+            }
         local_layer_id = layer_id - self.first_layer_id
         if self.dump_total_ptrs is None:
             self.dump_total_ptrs = self.kv_cache_layout.extract_block_addrs(
                 total_vllm_block_ids, layer_first=True
             )
 
+        shared_event_handle = getattr(self, "_shared_dump_event_handle", None)
         event_handle = 0
+        owns_shared_ref = False
         try:
             layer_ptrs = np.ascontiguousarray(self.dump_total_ptrs[local_layer_id])
             shard_id = local_layer_id if self._is_pp else layer_id
             shard_indexs = [shard_id] * len(total_ucm_block_ids)
-            event_handle = self._get_event_handle()
+            if shared_event_handle is not None:
+                event_handle = shared_event_handle
+                if event_handle:
+                    event_refs = getattr(self, "_dump_event_refs", None)
+                    if event_refs is None:
+                        event_refs = self._dump_event_refs = {}
+                    event_refs[event_handle] = event_refs.get(event_handle, 0) + 1
+                    owns_shared_ref = True
+            else:
+                event_handle = self._get_event_handle()
             task = self._rank_consistency.submit_dump(
                 self.store,
                 block_ids_by_request,
@@ -3807,8 +4001,21 @@ class UCMLayerWiseConnector(UCMDirectConnector):
                 f"submit dump task for layer {layer_id} failed. {type(e).__name__}: {e}"
             )
             self._record_counter("connector_dump_submit_errors_total")
-            if self.enable_event_sync and event_handle and self.device is not None:
-                self.device.destroy_event_handle(event_handle)
+            if (
+                getattr(self, "enable_event_sync", False)
+                and event_handle
+                and getattr(self, "device", None) is not None
+            ):
+                if owns_shared_ref:
+                    event_refs = getattr(self, "_dump_event_refs", None)
+                    if event_refs and event_refs.get(event_handle, 1) > 1:
+                        event_refs[event_handle] -= 1
+                    else:
+                        if event_refs:
+                            event_refs.pop(event_handle, None)
+                        self.device.destroy_event_handle(event_handle)
+                else:
+                    self.device.destroy_event_handle(event_handle)
             return False
 
     def _submit_request_load_tasks_for_layer(
@@ -3864,21 +4071,29 @@ class UCMLayerWiseConnector(UCMDirectConnector):
         super().bind_connector_metadata(connector_metadata)
         # vLLM may defer start_load_kv until after forward on steps without
         # synchronous loads. Reset batch state before any attention hooks run.
-        self._dumped_layer_ids.clear()
-        self.load_tasks.clear()
-        self.request_data.clear()
-        self._failure_req_ids.clear()
+        if self._dumped_layer_ids:
+            self._dumped_layer_ids.clear()
+        if self.load_tasks:
+            self.load_tasks.clear()
+        if self.request_data:
+            self.request_data.clear()
+        if self._failure_req_ids:
+            self._failure_req_ids.clear()
         self.need_load = False
-        self._layerwise_load_start_by_layer.clear()
+        if self._layerwise_load_start_by_layer:
+            self._layerwise_load_start_by_layer.clear()
         self._layerwise_layer_load_duration_sum_ms = 0.0
         self._layerwise_layer_load_wait_duration_sum_ms = 0.0
         self._layerwise_load_bytes = 0
         self._layerwise_save_bytes = 0
         self.dump_total_ptrs = None
+        self._step_dump_plan = None
 
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
-        first_layer_load_start = time.perf_counter()
         metadata = self._get_connector_metadata()
+        if not metadata.request_meta:
+            return
+        first_layer_load_start = time.perf_counter()
         for request_id, request in metadata.request_meta.items():
             if len(request.load_block_ids[0]) == 0:
                 continue
@@ -3980,9 +4195,9 @@ class UCMLayerWiseConnector(UCMDirectConnector):
         if not self._connector_metadata:
             return
         metadata = self._get_connector_metadata()
+        if not metadata.request_meta:
+            return
 
-        total_ucm_block_ids, total_vllm_block_ids = [], []
-        dump_request_ids: set[str] = set()
         layer_id = self.layer_name_to_id[layer_name]
         if layer_id in self._dumped_layer_ids:
             logger.debug(
@@ -3991,23 +4206,9 @@ class UCMLayerWiseConnector(UCMDirectConnector):
             )
             return
 
-        for request_id, request in metadata.request_meta.items():
-            if len(request.dump_block_ids[0]) == 0:
-                continue
-
-            ucm_block_ids, vllm_block_ids = self._get_rank_dump_blocks(request)
-            if not ucm_block_ids:
-                continue
-            dump_request_ids.add(request_id)
-            store_block_ids = ucm_block_ids
-            if self.tp_rank % self.tp_size != 0 and not self.is_mla:
-                store_block_ids = [
-                    self.request_hasher(block_id) for block_id in ucm_block_ids
-                ]
-            total_ucm_block_ids.extend(store_block_ids)
-            total_vllm_block_ids.extend(vllm_block_ids)
-
-        if dump_request_ids:
+        plan = self._get_step_dump_plan(metadata)
+        if plan:
+            total_ucm_block_ids, total_vllm_block_ids, dump_request_ids, _ = plan
             submitted = self._submit_layerwise_dump_task(
                 layer_id,
                 total_ucm_block_ids,
@@ -4019,29 +4220,54 @@ class UCMLayerWiseConnector(UCMDirectConnector):
 
     def wait_for_save(self) -> None:
         self._wait_for_save_called = True
-        if self.use_decode_offload and self._connector_metadata:
-            metadata = self._get_connector_metadata()
-            has_dump = any(
-                len(self._get_rank_dump_blocks(request)[0]) > 0
-                for request in metadata.request_meta.values()
-            )
-            if has_dump:
-                # A decode-only step replays a captured graph and skips the
-                # per-layer hooks. Dump the layers that no hook has handled.
-                for layer_name, layer_id in self.layer_name_to_id.items():
-                    if layer_id not in self._dumped_layer_ids:
-                        self.save_kv_layer(layer_name, None, None)
+        metadata = self._get_connector_metadata() if self._connector_metadata else None
+        has_request_meta = bool(metadata and metadata.request_meta)
+        if (
+            not has_request_meta
+            and not self._pending_dump_tasks
+            and self._layerwise_save_bytes == 0
+            and self.dump_total_ptrs is None
+        ):
+            return
+        if self.use_decode_offload and has_request_meta:
+            plan = self._get_step_dump_plan(metadata)
+            if plan:
+                undumped_layers = [
+                    layer_name
+                    for layer_name, layer_id in self.layer_name_to_id.items()
+                    if layer_id not in self._dumped_layer_ids
+                ]
+                if undumped_layers:
+                    # A decode-only step replays a captured graph and skips the
+                    # per-layer hooks. Share one stream event across all layers.
+                    shared_event = (
+                        self._get_event_handle()
+                        if getattr(self, "enable_event_sync", False)
+                        else 0
+                    )
+                    self._shared_dump_event_handle = shared_event
+                    try:
+                        for layer_name in undumped_layers:
+                            self.save_kv_layer(layer_name, None, None)
+                    finally:
+                        self._shared_dump_event_handle = None
+                    if (
+                        shared_event
+                        and not getattr(self, "_dump_event_refs", {}).get(shared_event)
+                        and getattr(self, "device", None) is not None
+                    ):
+                        self.device.destroy_event_handle(shared_event)
 
-        wait_for_save_start_ms = time.perf_counter() * 1000
-        for pending_dump_task in self._pending_dump_tasks:
-            if pending_dump_task.wait_for_save_start_ms <= 0:
-                pending_dump_task.wait_for_save_start_ms = wait_for_save_start_ms
-        self._poll_pending_dump_tasks()
+        if self._pending_dump_tasks:
+            wait_for_save_start_ms = time.perf_counter() * 1000
+            for pending_dump_task in self._pending_dump_tasks:
+                if pending_dump_task.wait_for_save_start_ms <= 0:
+                    pending_dump_task.wait_for_save_start_ms = wait_for_save_start_ms
+            self._poll_pending_dump_tasks()
         if self._layerwise_save_bytes > 0:
             ucmmetrics.update_stats({"save_bytes_total": self._layerwise_save_bytes})
             self._layerwise_save_bytes = 0
-        if self._connector_metadata:
-            metadata = self._get_connector_metadata()
+        if has_request_meta:
             self._async_dump_req_ids.update(
                 request_id
                 for request_id, request in metadata.request_meta.items()
@@ -4860,9 +5086,17 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
         return self.connector.get_block_size()
 
     def _setup_ucm_metrics(self, vllm_config: "VllmConfig", role: KVConnectorRole):
+        self._metrics_enabled = False
         self._vllm_metrics_enabled = False
         self._vllm_metric_definitions = []
+        self._vllm_metric_defs_by_name = {}
+        self._vllm_metric_dynamic_bases = []
         self._metrics_dispatcher = None
+        self._stats_flush_interval_s = max(
+            float(self.launch_config.get("metrics_flush_interval_s", 1.0)), 0.0
+        )
+        self._last_stats_flush_s: Optional[float] = None
+        self._force_next_stats_flush = False
 
         metrics_config_path = self.launch_config.get("metrics_config_path", "")
         self.metrics_config = load_launch_metrics_config(self.launch_config)
@@ -4870,6 +5104,7 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
             consumer_enabled(self.metrics_config, MULTIPROC_CONSUMER)
             or consumer_enabled(self.metrics_config, VLLM_CONNECTOR_CONSUMER)
         ):
+            self._metrics_enabled = True
             setup_ucm_metrics(self.metrics_config)
             self._metrics_dispatcher = get_metrics_dispatcher(self.metrics_config)
         if (
@@ -4896,6 +5131,13 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
             self._vllm_metric_definitions = get_vllm_connector_metric_definitions(
                 self.metrics_config
             )
+            self._vllm_metric_defs_by_name = {
+                definition.name: definition
+                for definition in self._vllm_metric_definitions
+            }
+            self._vllm_metric_dynamic_bases = dynamic_label_bases(
+                self._vllm_metric_definitions
+            )
             self._vllm_metrics_enabled = bool(self._vllm_metric_definitions)
 
     @_record_connector_interface_duration
@@ -4904,16 +5146,33 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
             return None
         if self._metrics_dispatcher is None:
             return None
+        flush_interval_s = getattr(self, "_stats_flush_interval_s", 0.0)
+        if flush_interval_s > 0.0:
+            last_flush = getattr(self, "_last_stats_flush_s", None)
+            force_flush = getattr(self, "_force_next_stats_flush", False)
+            now = time.monotonic()
+            if (
+                last_flush is not None
+                and not force_flush
+                and (now - last_flush) < flush_interval_s
+            ):
+                return None
+            self._last_stats_flush_s = now
+            self._force_next_stats_flush = False
         self._metrics_dispatcher.drain_to_consumers()
         counter_stats, gauge_stats, histogram_stats = (
             self._metrics_dispatcher.get_stats_and_clear(VLLM_CONNECTOR_CONSUMER)
         )
+        if not counter_stats and not gauge_stats and not histogram_stats:
+            return None
         stats = UCMConnectorStats.from_ucm_snapshot(
             counter_stats,
             gauge_stats,
             histogram_stats,
             worker_rank=self._worker_rank,
             metric_definitions=self._vllm_metric_definitions,
+            definitions_by_name=getattr(self, "_vllm_metric_defs_by_name", None),
+            dynamic_bases=getattr(self, "_vllm_metric_dynamic_bases", None),
         )
         return None if stats.is_empty() else stats
 
@@ -5083,6 +5342,8 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
         Args:
             scheduler_output (SchedulerOutput): the scheduler output object.
         """
+        if getattr(scheduler_output, "finished_req_ids", None):
+            self._force_next_stats_flush = True
         return self.connector.build_connector_meta(scheduler_output)
 
     @_record_connector_interface_duration
@@ -5220,9 +5481,13 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
         self,
         finished_req_ids: set[str],
     ) -> tuple[Optional[set[str]], Optional[set[str]]]:
+        if finished_req_ids:
+            self._force_next_stats_flush = True
         return self.connector.get_finished(finished_req_ids)
 
     def get_transfer_results(self, finished_req_ids: set[str]):
+        if finished_req_ids:
+            self._force_next_stats_flush = True
         return self.connector.get_transfer_results(finished_req_ids)
 
     def shutdown(self) -> None:

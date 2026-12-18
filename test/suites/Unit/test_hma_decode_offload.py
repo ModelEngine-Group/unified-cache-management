@@ -188,7 +188,7 @@ def test_fawa_decode_offload_dumps_fa_and_wa_blocks_filled_by_output_tokens(
     # so block 1 (tokens 16..31) is computed on step 7 and hashed on step 8.
     for step in range(10):
         new_blocks = ([12], [22]) if step == 8 else None
-        meta = connector.build_connector_meta(
+        dispatch = connector.build_connector_meta(
             SimpleNamespace(
                 scheduled_new_reqs=[],
                 scheduled_cached_reqs=SimpleNamespace(
@@ -200,8 +200,12 @@ def test_fawa_decode_offload_dumps_fa_and_wa_blocks_filled_by_output_tokens(
                 finished_req_ids=set(),
                 preempted_req_ids=None,
             )
-        ).request_meta["req"]
-        decode_dumps.append((meta.dump_keys, meta.dump_vllm_block_ids))
+        ).request_meta.get("req")
+        decode_dumps.append(
+            ([], ())
+            if dispatch is None
+            else (dispatch.dump_keys, dispatch.dump_vllm_block_ids)
+        )
         request.all_token_ids.append(24 + step)
 
     expected = [([], ())] * 10
@@ -250,8 +254,12 @@ def test_fawa_decode_offload_tracks_short_prompt_and_resets_on_rejected_alloc(hm
                 finished_req_ids=set(),
                 preempted_req_ids=None,
             )
-        ).request_meta["short"]
-        dumps.append((dispatch.dump_keys, dispatch.dump_vllm_block_ids))
+        ).request_meta.get("short")
+        dumps.append(
+            ([], ())
+            if dispatch is None
+            else (dispatch.dump_keys, dispatch.dump_vllm_block_ids)
+        )
     assert dumps == [([], ())] * 5 + [([expected_block0], ([10],))] + [([], ())]
 
     # Rejected external load resets next_dump_block back to hbm_hit_block_num.
@@ -338,8 +346,8 @@ def test_fawa_decode_offload_syncs_computed_tokens_after_mtp_rejection(hma):
             finished_req_ids=set(),
             preempted_req_ids=None,
         )
-    ).request_meta["req"]
-    assert step2.dump_keys == []
+    )
+    assert "req" not in step2.request_meta
     assert connector.requests_meta["req"].token_processed == 15
 
     # Step starting at 15 with 3 tokens computes token 15 -> dumps block 0.
@@ -596,9 +604,8 @@ def test_fawa_kv_consumer_skips_lookup_and_offloads_post_prompt_decode_blocks(
             finished_req_ids=set(),
             preempted_req_ids=None,
         )
-    ).request_meta["req-v41-pd"]
-    assert step0.load_keys == []
-    assert step0.dump_keys == []
+    )
+    assert "req-v41-pd" not in step0.request_meta
 
     # Decode 8 more tokens (total 32 tokens) to complete block 1.
     req.all_token_ids.extend(range(24, 33))

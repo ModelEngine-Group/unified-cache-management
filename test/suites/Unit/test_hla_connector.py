@@ -2810,8 +2810,12 @@ def test_hla_decode_offload_dumps_full_attn_and_mamba_state_with_async_lag(
                 finished_req_ids=set(),
                 preempted_req_ids=set(),
             )
-        ).request_meta["req"]
-        dumps.append((dispatch.dump_block_ids, dispatch.dump_group_ids))
+        ).request_meta.get("req")
+        dumps.append(
+            (([], []), [])
+            if dispatch is None
+            else (dispatch.dump_block_ids, dispatch.dump_group_ids)
+        )
         request.all_token_ids.append(24 + step)
 
     expected = [(([], []), [])] * 10
@@ -2903,12 +2907,13 @@ def test_hla_decode_offload_boundary_state_offloads_past_prompt(
             boundary_state_offloads={"req": [(1, 99, 12)]}
         ),
     )
-    dispatch = state_connector.build_connector_meta(output).request_meta["req"]
+    meta = state_connector.build_connector_meta(output)
     if use_decode_offload:
+        dispatch = meta.request_meta["req"]
         assert dispatch.dump_block_ids == ([b"fa2", b"checkpoint"], [12, 99])
         assert dispatch.dump_group_ids == [0, 1]
     else:
-        assert dispatch.dump_block_ids == ([], [])
+        assert "req" not in meta.request_meta
 
 
 def test_hla_decode_offload_discards_rejected_mtp_state_boundary(hla, state_connector):
@@ -2964,8 +2969,8 @@ def test_hla_decode_offload_discards_rejected_mtp_state_boundary(hla, state_conn
             finished_req_ids=set(),
             preempted_req_ids=set(),
         )
-    ).request_meta["req"]
-    assert step1.dump_block_ids == ([], [])
+    )
+    assert "req" not in step1.request_meta
     assert req_meta.pending_state_boundary == 16
     assert req_meta.token_processed == 16
 

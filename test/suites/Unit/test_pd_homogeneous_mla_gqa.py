@@ -568,8 +568,7 @@ def test_homogeneous_pd_mla_and_gqa_decode_offload_hits_on_prefill(
                 preempted_req_ids=set(),
             )
         )
-        assert d_meta_0.request_meta["req-t1"].load_block_ids == ([], [])
-        assert d_meta_0.request_meta["req-t1"].dump_block_ids == ([], [])
+        assert "req-t1" not in d_meta_0.request_meta
 
         # Decode generates tokens 6..11 (completing block 1 [4..7] during decode
         # and block 2 [8..11] on request_finished).
@@ -1862,3 +1861,101 @@ def test_fawa_v41_pd_disaggregation_hits_across_heterogeneous_tp_pcp_disables_d_
     finally:
         d_conn.shutdown()
         p_conn.shutdown()
+
+
+def test_rank_consistency_has_pending_updates_and_idle_worker_meta_returns_none():
+    from ucm.integration.vllm.rank_consistency import RankConsistencyManager
+    from ucm.integration.vllm.ucm_connector import (
+        UCMDirectConnector,
+        UCMWorkerMetadata,
+    )
+
+    rc = RankConsistencyManager(is_scheduler=False, use_consistency_manager=True)
+    assert rc.has_pending_updates() is False
+
+    worker = object.__new__(UCMDirectConnector)
+    worker._rank_consistency = rc
+    worker._connector_worker_meta = UCMWorkerMetadata(is_mla=False)
+
+    # Idle decode step must return None so KVConnectorOutput.is_empty() stays True.
+    assert worker.build_connector_worker_meta() is None
+
+    rc._dump_succeeded_blocks.add(b"blk-1")
+    assert rc.has_pending_updates() is True
+    meta = worker.build_connector_worker_meta()
+    assert meta is not None
+    assert meta.dump_succeeded_blocks == {b"blk-1"}
+    assert rc.has_pending_updates() is False
+    assert worker.build_connector_worker_meta() is None
+
+
+def test_layerwise_decode_offload_wait_for_save_shares_single_event_handle():
+    import numpy as np
+
+    from ucm.integration.vllm.ucm_connector import (
+        RequestDispatchMeta,
+        UCMConnectorMetadata,
+        UCMLayerWiseConnector,
+    )
+
+    worker = object.__new__(UCMLayerWiseConnector)
+    worker.use_decode_offload = True
+    worker.use_layerwise = True
+    worker.is_mla = True
+    worker.tp_rank = 0
+    worker.tp_size = 2
+    worker.cp_world_size = 1
+    worker._is_pp = False
+    worker.first_layer_id = 0
+    worker.layer_name_to_id = {"layer.0": 0, "layer.1": 1, "layer.2": 2}
+    worker._dumped_layer_ids = set()
+    worker.load_tasks = {}
+    worker.request_data = []
+    worker._failure_req_ids = set()
+    worker._layerwise_load_start_by_layer = {}
+    worker._layerwise_save_bytes = 0
+    worker._pending_dump_tasks = []
+    worker._async_dump_req_ids = set()
+    worker._dump_event_refs = {}
+    worker.dump_total_ptrs = None
+    worker._step_dump_plan = None
+    worker.enable_event_sync = True
+    worker._dump_tp_rank = 0
+    worker._kv_cache_config = None
+    worker.device = SimpleNamespace(
+        get_event_handle=MagicMock(return_value=777),
+        destroy_event_handle=MagicMock(),
+    )
+    worker.kv_cache_layout = SimpleNamespace(
+        shard_size=128,
+        extract_block_addrs=MagicMock(
+            return_value=np.zeros((3, 1, 2), dtype=np.uint64)
+        ),
+    )
+    task_done = {"ready": False}
+    worker.store = SimpleNamespace(check=lambda task: task_done["ready"])
+    worker._rank_consistency = SimpleNamespace(
+        submit_dump=MagicMock(side_effect=lambda *a, **kw: object()),
+        wait_dump=MagicMock(),
+    )
+
+    meta = UCMConnectorMetadata(
+        request_meta={
+            "req-1": RequestDispatchMeta(
+                load_block_ids=([], []), dump_block_ids=([b"k0"], [10])
+            )
+        }
+    )
+    worker.bind_connector_metadata(meta)
+    worker.wait_for_save()
+
+    # All 3 layers share ONE event handle; none destroyed until all 3 complete.
+    assert worker.device.get_event_handle.call_count == 1
+    assert worker._rank_consistency.submit_dump.call_count == 3
+    assert worker._dump_event_refs == {777: 3}
+    assert worker.device.destroy_event_handle.call_count == 0
+
+    task_done["ready"] = True
+    worker._poll_pending_dump_tasks()
+    assert worker._dump_event_refs == {}
+    worker.device.destroy_event_handle.assert_called_once_with(777)

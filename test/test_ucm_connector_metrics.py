@@ -1788,7 +1788,8 @@ def _decode_step(connector, new_block_ids=None):
         preempted_req_ids=None,
     )
     metadata = connector.build_connector_meta(scheduler_output)
-    return metadata.request_meta["req"].dump_block_ids
+    dispatch = metadata.request_meta.get("req")
+    return ([], []) if dispatch is None else dispatch.dump_block_ids
 
 
 @pytest.mark.parametrize("use_decode_offload", [True, False])
@@ -1933,9 +1934,7 @@ def test_cp_connector_decode_offload_dcp_incremental_hashes_and_worker_dedup(
     )
     assert len(full_hashes) == 4
     if not use_decode_offload:
-        assert all(
-            meta.request_meta["req"].dump_block_ids == ([], []) for meta in decode_metas
-        )
+        assert all("req" not in meta.request_meta for meta in decode_metas)
         return
 
     assert scheduler.requests_meta["req"].ucm_block_ids == full_hashes
@@ -1943,7 +1942,7 @@ def test_cp_connector_decode_offload_dcp_incremental_hashes_and_worker_dedup(
     assert dump_meta.request_meta["req"].dump_block_ids == (full_hashes[2:4], [11])
     for step, meta in enumerate(decode_metas):
         if step != 8:
-            assert meta.request_meta["req"].dump_block_ids == ([], [])
+            assert "req" not in meta.request_meta
 
     # Worker side: TP=4, PCP=1, DCP=2, MLA=True -> 2 DCP shards, each owned by
     # exactly 1 of its 2 TP replicas; non-owner ranks skip wait_for_save backfill.
@@ -2139,8 +2138,8 @@ def test_decode_offload_syncs_token_processed_after_mtp_rejection():
             finished_req_ids=set(),
             preempted_req_ids=None,
         )
-    ).request_meta["req"]
-    assert step1.dump_block_ids == ([], [])
+    )
+    assert "req" not in step1.request_meta
     assert connector.requests_meta["req"].token_processed == 15
 
     # Next step starts from rolled-back num_computed_tokens=13 with 2 tokens (13..14).
@@ -2161,8 +2160,8 @@ def test_decode_offload_syncs_token_processed_after_mtp_rejection():
             finished_req_ids=set(),
             preempted_req_ids=None,
         )
-    ).request_meta["req"]
-    assert step2.dump_block_ids == ([], [])
+    )
+    assert "req" not in step2.request_meta
     assert connector.requests_meta["req"].token_processed == 15
 
     # Once real computed_tokens reaches 15 and computes token 15, block 0 dumps.
@@ -4631,3 +4630,128 @@ def test_fawa_pinned_and_unpinned_dump_batch_lifecycle():
     assert meta is not None
     assert meta.completed_dump_batches == {7: 1}
     assert worker.build_connector_worker_meta() is None
+
+
+def test_ucm_connector_stats_flush_interval_batches_and_flushes_on_finish(monkeypatch):
+    from ucm.metrics_config import MetricDefinition
+
+    _reset_fakes()
+    now = {"t": 100.0}
+    monkeypatch.setattr(ucm_connector_module.time, "monotonic", lambda: now["t"])
+
+    defn = MetricDefinition(
+        name="save_bytes_total",
+        metric_type="counter",
+        documentation="Saved bytes",
+        vllm_connector_enabled=True,
+    )
+    pending = {"bytes": 100.0}
+
+    class FakeDispatcher:
+        def __init__(self):
+            self.drains = 0
+
+        def drain_to_consumers(self):
+            self.drains += 1
+
+        def get_stats_and_clear(self, consumer):
+            val = pending["bytes"]
+            pending["bytes"] = 0.0
+            return ({"save_bytes_total": val} if val else {}, {}, {})
+
+    dispatcher = FakeDispatcher()
+    conn = object.__new__(UCMConnector)
+    conn._metrics_enabled = True
+    conn._vllm_metrics_enabled = True
+    conn._metrics_dispatcher = dispatcher
+    conn._worker_rank = 0
+    conn._vllm_metric_definitions = [defn]
+    conn._vllm_metric_defs_by_name = {"save_bytes_total": defn}
+    conn._vllm_metric_dynamic_bases = []
+    conn._stats_flush_interval_s = 1.0
+    conn._last_stats_flush_s = None
+    conn._force_next_stats_flush = False
+    conn.connector = SimpleNamespace(
+        get_finished=lambda req_ids: (None, None),
+        get_transfer_results=lambda req_ids: None,
+    )
+
+    # First call flushes immediately.
+    first = conn.get_kv_connector_stats()
+    assert isinstance(first, UCMConnectorStats)
+    assert first.data["counters_by_rank"]["0"]["save_bytes_total"] == 100.0
+    assert dispatcher.drains == 1
+
+    # Within interval, returns None without draining.
+    pending["bytes"] = 200.0
+    now["t"] = 100.4
+    assert conn.get_kv_connector_stats() is None
+    assert dispatcher.drains == 1
+
+    # Finishing a request forces immediate flush on next stats poll.
+    conn.get_finished({"req-done"})
+    forced = conn.get_kv_connector_stats()
+    assert isinstance(forced, UCMConnectorStats)
+    assert forced.data["counters_by_rank"]["0"]["save_bytes_total"] == 200.0
+    assert dispatcher.drains == 2
+
+    # After interval elapses, next poll flushes again.
+    pending["bytes"] = 300.0
+    now["t"] = 101.5
+    periodic = conn.get_kv_connector_stats()
+    assert isinstance(periodic, UCMConnectorStats)
+    assert periodic.data["counters_by_rank"]["0"]["save_bytes_total"] == 300.0
+    assert dispatcher.drains == 3
+
+    # Disabling metrics skips _record_connector_interface_duration updates.
+    before_updates = len(fake_ucmmetrics.updated)
+    conn._metrics_enabled = False
+    conn.get_finished(set())
+    assert len(fake_ucmmetrics.updated) == before_updates
+
+
+def test_metrics_dispatcher_and_stats_zero_copy_swap_isolation():
+    from ucm.metrics_config import VLLM_CONNECTOR_CONSUMER
+    from ucm.metrics_dispatcher import MetricsDispatcher
+
+    _reset_fakes()
+    config = _metrics_config()
+    dispatcher = MetricsDispatcher(config)
+    fake_ucmmetrics.snapshot = (
+        {"load_bytes_total": 64.0},
+        {"test_health": 0.5},
+        {"load_duration": ([1, 0, 0], 5.0)},
+    )
+    dispatcher.drain_to_consumers()
+    snap1 = dispatcher.get_stats_and_clear(VLLM_CONNECTOR_CONSUMER)
+
+    fake_ucmmetrics.snapshot = (
+        {"load_bytes_total": 128.0},
+        {"test_health": 0.9},
+        {"load_duration": ([0, 1, 0], 10.0)},
+    )
+    dispatcher.drain_to_consumers()
+    snap2 = dispatcher.get_stats_and_clear(VLLM_CONNECTOR_CONSUMER)
+    assert snap1 == (
+        {"load_bytes_total": 64.0},
+        {"test_health": 0.5},
+        {"load_duration": ([1, 0, 0], 5.0)},
+    )
+    assert snap2 == (
+        {"load_bytes_total": 128.0},
+        {"test_health": 0.9},
+        {"load_duration": ([0, 1, 0], 10.0)},
+    )
+
+    defs = get_vllm_connector_metric_definitions(config)
+    stats = UCMConnectorStats.from_ucm_snapshot(
+        {"load_bytes_total": 64.0}, {}, {}, worker_rank=0, metric_definitions=defs
+    )
+    cloned = stats.clone_and_reset()
+    stats.aggregate(
+        UCMConnectorStats.from_ucm_snapshot(
+            {"load_bytes_total": 256.0}, {}, {}, worker_rank=0, metric_definitions=defs
+        )
+    )
+    assert cloned.data["counters_by_rank"]["0"] == {"load_bytes_total": 64.0}
+    assert stats.data["counters_by_rank"]["0"] == {"load_bytes_total": 256.0}

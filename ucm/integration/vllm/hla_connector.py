@@ -3049,7 +3049,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             if req_meta is None:
                 continue
             assert isinstance(req_meta, HLARequestMeta)
-            requests_dispatch_meta[request_id] = self._generate_hla_dispatch_meta(
+            dispatch = self._generate_hla_dispatch_meta(
                 req_meta,
                 scheduler_output.num_scheduled_tokens[request_id],
                 request.block_ids,
@@ -3059,6 +3059,8 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 use_boundary_state_offloads=use_boundary_state_offloads,
                 computed_tokens=getattr(request, "num_computed_tokens", None),
             )
+            if dispatch.load_block_ids[0] or dispatch.dump_block_ids[0]:
+                requests_dispatch_meta[request_id] = dispatch
 
         # Same three situations as the parent: chunked prefill (dump only),
         # resumed (load + dump), decode (no-op).
@@ -3092,7 +3094,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 new_block_ids = (
                     empty_per_group if raw_new_block_ids is None else raw_new_block_ids
                 )
-                requests_dispatch_meta[request_id] = self._generate_hla_dispatch_meta(
+                dispatch = self._generate_hla_dispatch_meta(
                     req_meta,
                     scheduler_output.num_scheduled_tokens[request_id],
                     new_block_ids,
@@ -3107,6 +3109,8 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                         else None
                     ),
                 )
+                if dispatch.load_block_ids[0] or dispatch.dump_block_ids[0]:
+                    requests_dispatch_meta[request_id] = dispatch
         else:
             for request in scheduled_cached_reqs:
                 request_id = request.req_id
@@ -3114,7 +3118,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 if req_meta is None:
                     continue
                 assert isinstance(req_meta, HLARequestMeta)
-                requests_dispatch_meta[request_id] = self._generate_hla_dispatch_meta(
+                dispatch = self._generate_hla_dispatch_meta(
                     req_meta,
                     scheduler_output.num_scheduled_tokens[request_id],
                     request.new_block_ids,
@@ -3125,6 +3129,8 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                     use_boundary_state_offloads=use_boundary_state_offloads,
                     computed_tokens=getattr(request, "num_computed_tokens", None),
                 )
+                if dispatch.load_block_ids[0] or dispatch.dump_block_ids[0]:
+                    requests_dispatch_meta[request_id] = dispatch
 
         for request_id in scheduler_output.finished_req_ids:
             self.requests_meta.pop(request_id, None)
@@ -3753,6 +3759,8 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         metadata = self._get_connector_metadata()
         assert isinstance(metadata, UCMConnectorMetadata)
         self._reset_transfer_state()
+        if not metadata.request_meta:
+            return
         self._prepare_load_plan(metadata)
 
         # The direct scheduler emits load-only metadata for async requests.
@@ -4009,6 +4017,16 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         self, finished_req_ids: set[str]
     ) -> tuple[set[str] | None, set[str] | None]:
         if (
+            not finished_req_ids
+            and not getattr(self, "_pending_hla_loads", None)
+            and not getattr(self, "_finished_async_load_req_ids", None)
+            and not getattr(self, "_failed_hla_loads", None)
+            and not getattr(self, "_dump_batches", None)
+            and not getattr(self, "_finished_dump_req_ids", None)
+            and not getattr(self, "_async_dump_req_ids", None)
+        ):
+            return None, None
+        if (
             getattr(self, "use_decode_offload", False)
             and not getattr(self, "_wait_for_save_called", True)
             and getattr(self, "_connector_metadata", None) is not None
@@ -4065,8 +4083,12 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         task's writes land — no deferred commit layers, no per-layer catch-up.
         """
         self._wait_for_save_called = True
-        self._reap_dump_batches()
-        if not self._connector_metadata:
+        if getattr(self, "_dump_batches", None):
+            self._reap_dump_batches()
+        if not self._connector_metadata or (
+            not self._connector_metadata.request_meta
+            and getattr(self._connector_metadata, "dump_batch_id", None) is None
+        ):
             self._dump_plan = None
             return
         try:
@@ -4741,6 +4763,8 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
         metadata = self._get_connector_metadata()
         assert isinstance(metadata, UCMConnectorMetadata)
         self._reset_transfer_state()
+        if not metadata.request_meta:
+            return
         self._prepare_load_plan(metadata)
 
         if not self.need_load or not self.layer_order:
@@ -4846,7 +4870,11 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
         attn_metadata: "AttentionMetadata",
         **kwargs,
     ) -> None:
-        if not self._connector_metadata or layer_name in self._dumped_layers:
+        if (
+            not self._connector_metadata
+            or not self._connector_metadata.request_meta
+            or layer_name in self._dumped_layers
+        ):
             return
         window_id = getattr(self, "_checkpoint_to_window", {}).get(layer_name)
         if window_id is None:
@@ -4859,22 +4887,50 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
     def wait_for_save(self) -> None:
         """Layerwise dump: catch up undumped layers, submit commit, register batch."""
         self._wait_for_save_called = True
-        self._reap_dump_batches()
-        if self.need_load:
+        if getattr(self, "_dump_batches", None):
+            self._reap_dump_batches()
+        if getattr(self, "need_load", False):
             self._drain_unwaited_loads()
-        if self._connector_metadata:
-            self._ensure_dump_plan()
-            # Dump every layer not yet dumped (hooks that never fired,
-            # e.g. full-graph decode steps).
-            for layer_name in self.layer_order:
-                if layer_name in self._dumped_layers:
-                    continue
-                if layer_name in self._deferred_dump_layers:
-                    self._dumped_layers.add(layer_name)
-                    continue
-                self._submit_layer_dump(layer_name)
+        metadata = self._connector_metadata
+        if not metadata or (
+            not metadata.request_meta
+            and getattr(metadata, "dump_batch_id", None) is None
+        ):
+            if hasattr(self, "_record_load_bytes"):
+                self._record_load_bytes()
+            if (
+                getattr(self, "is_save", False)
+                and getattr(self, "_save_bytes_total", 0) > 0
+            ):
+                ucmmetrics.update_stats({"save_bytes_total": self._save_bytes_total})
+                self._save_bytes_total = 0
+            if getattr(self, "_dump_tasks", None):
+                self._dump_tasks.clear()
+            self._dump_plan = None
+            if getattr(self, "_dumped_layers", None):
+                self._dumped_layers.clear()
+            if getattr(self, "_dumped_group_slots", None):
+                self._dumped_group_slots.clear()
+            if getattr(self, "_submitted_group_slots", None):
+                self._submitted_group_slots.clear()
+            if getattr(self, "_waited_group_slots", None):
+                self._waited_group_slots.clear()
+            self.is_save = False
+            return
+        if metadata.request_meta:
+            plan = self._ensure_dump_plan()
+            if plan[0]:
+                # Dump every layer not yet dumped (hooks that never fired,
+                # e.g. full-graph decode steps).
+                for layer_name in self.layer_order:
+                    if layer_name in self._dumped_layers:
+                        continue
+                    if layer_name in self._deferred_dump_layers:
+                        self._dumped_layers.add(layer_name)
+                        continue
+                    self._submit_layer_dump(layer_name)
 
-        if self._dump_plan is not None:
+        if self._dump_plan is not None and self._dump_plan[0]:
             self._submit_unowned_slot_dumps()
             self._submit_commit_dump()
 
