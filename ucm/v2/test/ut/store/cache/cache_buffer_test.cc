@@ -413,7 +413,7 @@ TEST_F(CacheBufferTest, FreedSlotWaitsBehindOtherFreeSlots)
     EXPECT_EQ(slotE, 0);
 }
 
-TEST_F(CacheBufferTest, DumpWindowsPublishOverwriteAndInvalidate)
+TEST_F(CacheBufferTest, DumpWindowsPublishFilterAndInvalidate)
 {
     SetUpPool(4, kSlotSize);
     auto created = CacheBuffer::Create(meta_, data_, 4, kSlotSize);
@@ -433,33 +433,28 @@ TEST_F(CacheBufferTest, DumpWindowsPublishOverwriteAndInvalidate)
     ASSERT_TRUE(scheduler.FinishLoad(key, true).Success());
     EXPECT_TRUE(scheduler.Exist(key));
 
-    /* Overwrite dump: the block turns invisible and its notification
-     * resets for the new write. */
-    ASSERT_TRUE(scheduler.PrepareDump(key).Success());
-    EXPECT_FALSE(scheduler.Exist(key));
-    auto writing = worker.AcquireDump(key);
-    ASSERT_TRUE(writing.HasValue());
-    std::memcpy(writing->Data(), PatternOf(2).data(), kSlotSize);
-    writing->Conclude();
-    ASSERT_TRUE(scheduler.FinishDump(key, true).Success());
+    /* A re-dump of a published block opens no window: the block never
+     * stops being visible or readable. */
+    EXPECT_EQ(scheduler.PrepareDump(key), Status::DuplicateKey());
     EXPECT_TRUE(scheduler.Exist(key));
     auto reading = worker.AcquireLoad(key);
     ASSERT_TRUE(reading.HasValue());
     EXPECT_EQ(reading->GetState(), HandleState::Ready);
-    EXPECT_EQ(std::memcmp(reading->Data(), PatternOf(2).data(), kSlotSize), 0);
+    EXPECT_EQ(std::memcmp(reading->Data(), PatternOf(1).data(), kSlotSize), 0);
 
-    /* A failed overwrite invalidates the block regardless of its prior
-     * visibility. A failed write never concludes: the window is
-     * released by its own false conclusion alone. */
-    ASSERT_TRUE(scheduler.PrepareDump(key).Success());
-    auto overwriting = worker.AcquireDump(key);
-    ASSERT_TRUE(overwriting.HasValue());
-    ASSERT_TRUE(scheduler.FinishDump(key, false).Success());
-    EXPECT_FALSE(scheduler.Exist(key));
-    EXPECT_EQ(worker.AcquireLoad(key).Error(), Status::NotFound());
+    /* A failed write invalidates its fresh block. A failed write never
+     * concludes: the window is released by its own false conclusion
+     * alone. */
+    const BlockId doomed = KeyOf(2);
+    ASSERT_TRUE(scheduler.PrepareDump(doomed).Success());
+    auto staged = worker.AcquireDump(doomed);
+    ASSERT_TRUE(staged.HasValue());
+    ASSERT_TRUE(scheduler.FinishDump(doomed, false).Success());
+    EXPECT_FALSE(scheduler.Exist(doomed));
+    EXPECT_EQ(worker.AcquireLoad(doomed).Error(), Status::NotFound());
 
     /* A fresh block dumped through a write window publishes likewise. */
-    const BlockId fresh = KeyOf(2);
+    const BlockId fresh = KeyOf(3);
     ASSERT_TRUE(scheduler.PrepareDump(fresh).Success());
     auto writing2 = worker.AcquireDump(fresh);
     ASSERT_TRUE(writing2.HasValue());
@@ -467,6 +462,30 @@ TEST_F(CacheBufferTest, DumpWindowsPublishOverwriteAndInvalidate)
     writing2->Conclude();
     ASSERT_TRUE(scheduler.FinishDump(fresh, true).Success());
     EXPECT_TRUE(scheduler.Exist(fresh));
+}
+
+TEST_F(CacheBufferTest, APublishedBlockSurvivesARedumpPreparation)
+{
+    SetUpPool(2, kSlotSize);
+    auto created = CacheBuffer::Create(meta_, data_, 2, kSlotSize);
+    ASSERT_TRUE(created.HasValue());
+    CacheBuffer& scheduler = *created;
+    auto opened = CacheBuffer::Open(meta_, data_);
+    ASSERT_TRUE(opened.HasValue());
+    CacheBuffer& worker = *opened;
+
+    const BlockId key = KeyOf(1);
+    Publish(scheduler, worker, key);
+
+    /* The re-dump preparation opens no window: a read flow that saw the
+     * block reads it right through the call. */
+    EXPECT_EQ(scheduler.PrepareDump(key), Status::DuplicateKey());
+    ASSERT_TRUE(scheduler.PrepareLoad(key).Success());
+    auto reading = worker.AcquireLoad(key);
+    ASSERT_TRUE(reading.HasValue());
+    EXPECT_EQ(reading->GetState(), HandleState::Ready);
+    ASSERT_TRUE(scheduler.FinishLoad(key, true).Success());
+    EXPECT_TRUE(scheduler.Exist(key));
 }
 
 TEST_F(CacheBufferTest, AWriteWindowAdmitsManyWriters)
@@ -1295,28 +1314,27 @@ TEST_F(CacheBufferTest, DrainClaimAcceptsOnlyAPublishedBlock)
 TEST_F(CacheBufferTest, SlotReuseClearsAStaleDrainClaim)
 {
     SetUpPool(4, kSlotSize);
-    auto created = CacheBuffer::Create(meta_, data_, 4, kSlotSize);
-    ASSERT_TRUE(created.HasValue());
-    CacheBuffer& scheduler = *created;
-    auto opened = CacheBuffer::Open(meta_, data_);
+    ASSERT_TRUE(CacheBuffer::Create(meta_, data_, 4, kSlotSize).HasValue());
+    auto policy = MakeLru();
+    ASSERT_TRUE(policy != nullptr);
+    auto opened = CacheBuffer::Open(meta_, data_, policy.get(), 0);
     ASSERT_TRUE(opened.HasValue());
-    CacheBuffer& worker = *opened;
+    CacheBuffer& scheduler = *opened;
+    auto attached = CacheBuffer::Open(meta_, data_);
+    ASSERT_TRUE(attached.HasValue());
+    CacheBuffer& worker = *attached;
 
-    /* A claim whose block is then torn down without a release: the
-     * write window invalidates the block and frees the slot. */
+    /* A claim whose block is then evicted without a release: the pinned
+     * fillers occupy the rest of the pool, so the next reservation
+     * evicts the block as the only unpinned victim. */
     const BlockId abandoned = KeyOf(1);
     Publish(scheduler, worker, abandoned);
-    /* Fillers occupy the other slots, so the pool is full. */
     for (uint64_t seed = 3; seed <= 5; ++seed) {
         ASSERT_TRUE(scheduler.PrepareLoad(KeyOf(seed)).Success());
     }
     EXPECT_TRUE(worker.ClaimDrain(abandoned));
-    ASSERT_TRUE(scheduler.PrepareDump(abandoned).Success());
-    ASSERT_TRUE(scheduler.FinishDump(abandoned, false).Success());
-    EXPECT_FALSE(scheduler.Exist(abandoned));
 
-    /* The pool is full, so the next reservation takes the freed slot
-     * back; the claim of its previous life must not survive. */
+    /* The slot's reuse must not inherit the claim of its previous life. */
     const BlockId fresh = KeyOf(2);
     Publish(scheduler, worker, fresh);
     EXPECT_TRUE(worker.ClaimDrain(fresh));

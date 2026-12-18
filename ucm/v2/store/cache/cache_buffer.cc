@@ -508,17 +508,10 @@ Status CacheBuffer::PrepareDump(const BlockId& key)
         if (found.lifecycle == kLcDumpReserved) {
             return Status::DuplicateKey("cache buffer: dump on a block inside another window");
         }
-        if (found.lifecycle == kLcLoadReserved || pins_.find(found.slot) != pins_.end()) {
-            return Status::DuplicateKey("cache buffer: dump on a block inside a read window");
+        if (found.lifecycle == kLcReady) {
+            return Status::DuplicateKey("cache buffer: dump on a published block");
         }
-        auto* entry = &static_cast<SlotEntry*>(slots_)[found.slot];
-        if (policy_ != nullptr) { policy_->OnReleased(found.slot); }  // leaves the policy view
-        const uint32_t round = NotifyRound(entry->notify.load(std::memory_order_relaxed)) + 1;
-        entry->notify.store(PackNotify(round, 0, static_cast<uint32_t>(HandleState::Pending)),
-                            std::memory_order_relaxed);
-        entry->lifecycle.store(kLcDumpReserved, std::memory_order_release);
-        Pin(found.slot, kKindDump);
-        return Status::Ok();
+        return Status::DuplicateKey("cache buffer: dump on a block inside a read window");
     }
     return ReserveNew(key, kKindDump);
 }

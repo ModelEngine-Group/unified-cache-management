@@ -581,28 +581,24 @@ TEST_F(CacheWorkerTest, DumpWithoutAWriteWindowIsRejected)
     EXPECT_TRUE(worker_->GetFinished().empty());
 }
 
-TEST_F(CacheWorkerTest, AnOverwriteHidesTheBlockUntilConcluded)
+TEST_F(CacheWorkerTest, ARedumpOfAPublishedBlockOpensNoWindow)
 {
     const BlockId a = KeyOf(1);
+    std::vector<std::uint8_t> content = Pattern(0xC2);
 
     // The first content, published through a full write window.
     ASSERT_TRUE(driver_->PrepareDump(a).Success());
     auto first = driver_->AcquireDump(a);
     ASSERT_TRUE(first.HasValue());
+    std::memcpy(first.Value().Data(), content.data(), kSlotSize);
     first.Value().Conclude();
     driver_->FinishDump(a, true);
     EXPECT_TRUE(driver_->Exist(a));
 
-    // The overwrite: invisible for the window's duration, the new content
-    // after its conclusion.
-    ASSERT_TRUE(driver_->PrepareDump(a).Success());
-    EXPECT_FALSE(driver_->Exist(a));
-    std::vector<std::uint8_t> content = Pattern(0xC2);
-    ASSERT_TRUE(worker_->Dump(1, Job({a}, {FullPayload(content.data())})).Success());
-    EXPECT_TRUE(worker_->Wait(1).Success());
-    driver_->FinishDump(a, true);
+    // The re-dump is refused with no window opened: the block never
+    // hides and its published content stays readable.
+    EXPECT_EQ(driver_->PrepareDump(a), Status::DuplicateKey());
     EXPECT_TRUE(driver_->Exist(a));
-
     auto read = driver_->AcquireLoad(a);
     ASSERT_TRUE(read.HasValue());
     EXPECT_EQ(read.Value().GetState(), CacheBuffer::HandleState::Ready);

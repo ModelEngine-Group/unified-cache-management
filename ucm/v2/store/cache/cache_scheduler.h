@@ -164,14 +164,13 @@ public:
      * @return On success, an acceptance mask, same length and order as
      *         the input: 1 means a write window was opened, 0 means the
      *         block was filtered; on failure, a status code.
-     * @note A filtered block is inside another window -- a write already
-     *       in flight (an earlier duplicate in this array included), a
-     *       read, or a demotion -- and is skipped, not failed.
+     * @note A filtered block is already present -- inside another window
+     *       (a write already in flight, an earlier duplicate in this
+     *       array included, a read, or a demotion) or published -- and
+     *       is skipped, not failed.
      * @note An error unwinds every window this batch opened with failure:
-     *       newly reserved blocks leave as never requested and overwritten
-     *       blocks are invalidated -- their content was already obsolete
-     *       the moment this batch re-windowed them for writing. The call
-     *       is retriable unchanged.
+     *       newly reserved blocks leave as never requested. The call is
+     *       retriable unchanged.
      */
     Expected<std::vector<std::uint8_t>> PrepareDump(const std::vector<BlockId>& blockIds);
 
