@@ -26,6 +26,7 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -87,6 +88,8 @@ struct TaskDesc : std::vector<Shard> {
     MemoryType memoryType{MemoryType::HBM};
     /** Shared keys requested by every rank may distribute backend fills. */
     bool distributeBackendLoad{false};
+    /** Optional host staging memory retained by outstanding IO attempts. */
+    std::shared_ptr<void> bufferOwner;
 };
 
 }  // namespace UC::Detail

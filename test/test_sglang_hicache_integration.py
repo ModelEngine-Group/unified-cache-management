@@ -1,3 +1,4 @@
+import ctypes
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -139,6 +140,103 @@ def make_v1_connector(*, is_mla=False, tp_rank=0, tp_size=1, pp_rank=0, pp_size=
     store = FakeStore({})
     value = SglangUcmConnector(store, host_pool, storage_config, [])
     return value, store
+
+
+@pytest.mark.parametrize("sizes", [(7, 3, 2), (7, 0, 2)])
+def test_split_mla_v1_round_trip_and_failed_restore(sizes, monkeypatch):
+    pool = FakeHostPool(page_size=2, component_sizes=sizes)
+    pool.layout = "page_first_kv_split"
+    pages = [
+        [bytes([10 * page + segment + 1]) * size for segment, size in enumerate(sizes)]
+        for page in range(2)
+    ]
+    buffers = [
+        [
+            ctypes.create_string_buffer(data, len(data)) if data else None
+            for data in page
+        ]
+        for page in pages
+    ]
+
+    def metadata(indices):
+        pointers = []
+        for slot in indices[:: pool.page_size].tolist():
+            for buf in buffers[slot // pool.page_size]:
+                pointers.append(ctypes.addressof(buf) if buf is not None else 0)
+        return pointers, list(sizes) * (len(indices) // pool.page_size)
+
+    pool.get_page_buffer_meta = Mock(side_effect=metadata)
+    config = SimpleNamespace(
+        model_name="split",
+        is_mla_model=True,
+        tp_rank=0,
+        tp_size=1,
+        extra_config={
+            "kv_connector_extra_config": {
+                "ucm_connector_name": "UcmPipelineStore",
+                "ucm_connector_config": {"storage_backends": "."},
+            }
+        },
+    )
+    store = FakeStore({})
+    monkeypatch.setattr(
+        "ucm.integration.sglang.ucm_connector.get_world_group",
+        lambda: SimpleNamespace(local_rank=0),
+    )
+    monkeypatch.setattr(
+        "ucm.integration.sglang.ucm_connector.UcmConnectorFactoryV1.create_connector",
+        lambda *args: store,
+    )
+    connector = SglangUcmConnector.from_hicache(config, pool)
+    assert pool.get_page_buffer_meta.call_count == 1
+    assert connector.ucm_store_config.config["tensor_size"] == sum(sizes)
+    keys = ["page-1", "page-0"]
+    encoded = connector._encode_keys(connector._get_physical_keys(keys))
+    indices = torch.tensor([2, 3, 0, 1])
+    objects = {}
+
+    store.allocate_staging_buffer = lambda n: torch.empty(n, dtype=torch.uint8)
+
+    def dump(blocks, shards, pointers, *, buffer_owner):
+        assert buffer_owner.data_ptr() == pointers[0][0]
+        assert buffer_owner.numel() == len(blocks) * sum(sizes)
+        assert blocks == encoded and shards == [0, 0]
+        if store.wait_error is not None:
+            assert buffer_owner.data_ptr() != store.pending_buffer.data_ptr()
+            return
+        for block, (ptr,) in zip(blocks, pointers, strict=True):
+            objects[block] = ctypes.string_at(ptr, sum(sizes))
+
+    def load(blocks, shards, pointers, *, buffer_owner):
+        assert buffer_owner.data_ptr() == pointers[0][0]
+        if store.wait_error is not None:
+            store.pending_buffer = buffer_owner
+        for block, (ptr,) in zip(blocks, pointers, strict=True):
+            ctypes.memmove(ptr, objects[block], sum(sizes))
+
+    store.dump_data = dump
+    store.load_data = load
+    assert connector.batch_set_v1(keys, indices) == [True, True]
+    assert [objects[key] for key in encoded] == [
+        b"".join(page) for page in reversed(pages)
+    ]
+    for page in buffers:
+        for buf in page:
+            if buf is not None:
+                ctypes.memset(buf, 0, len(buf))
+
+    store.wait_error = RuntimeError("incomplete read")
+    assert connector.batch_get_v1(keys, indices) == [False, False]
+    # A late IO completion must only touch staging, never the returned host pages.
+    ctypes.memset(store.pending_buffer.data_ptr(), 1, store.pending_buffer.numel())
+    assert all(not any(buf.raw) for page in buffers for buf in page if buf is not None)
+    assert connector.batch_set_v1(keys, indices) == [False, False]
+    del store.pending_buffer
+    store.wait_error = None
+    assert connector.batch_get_v1(keys, indices) == [True, True]
+    assert [
+        [buf.raw if buf is not None else b"" for buf in page] for page in buffers
+    ] == pages
 
 
 def test_v1_non_mla_round_trip_uses_physical_keys_and_paired_pointers():
@@ -304,7 +402,9 @@ def test_logical_anchor_defers_store_creation_to_v2_pool(monkeypatch, tmp_path):
     assert len(stores) == 1
 
 
-@pytest.mark.parametrize("layout", ["page_first", "page_first_direct"])
+@pytest.mark.parametrize(
+    "layout", ["page_first", "page_first_direct", "page_first_kv_split"]
+)
 def test_store_unwraps_host_pool_group_to_physical_kv_anchor(monkeypatch, layout):
     anchor_pool = FakeHostPool(page_size=2, component_sizes=[64, 64])
     anchor_pool.layout = layout
@@ -323,7 +423,7 @@ def test_store_unwraps_host_pool_group_to_physical_kv_anchor(monkeypatch, layout
         return connector
 
     monkeypatch.setattr(SglangUcmConnector, "from_hicache", classmethod(from_hicache))
-    value = UnifiedCacheStore(storage_config=SimpleNamespace())
+    value = UnifiedCacheStore(storage_config=SimpleNamespace(is_mla_model=True))
 
     value.register_mem_pool_host(host_pool_group)
 
@@ -341,7 +441,7 @@ def test_store_rejects_unsupported_host_layout():
     )
     value = UnifiedCacheStore(storage_config=SimpleNamespace())
 
-    with pytest.raises(ValueError, match="page_first or page_first_direct"):
+    with pytest.raises(ValueError, match="layer_first"):
         value.register_mem_pool_host(host_pool_group)
 
 

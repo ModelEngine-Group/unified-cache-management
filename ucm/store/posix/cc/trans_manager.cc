@@ -135,6 +135,7 @@ void TransManager::TryNextBackend(const std::shared_ptr<Request>& request, Shard
     }
     Detail::TaskDesc desc{shardTask.shard};
     desc.brief = request->task.desc.brief;
+    desc.bufferOwner = request->task.desc.bufferOwner;
     TransTask task{request->task.type, std::move(desc)};
     task.backendIndex = shardTask.attempt.index;
     // check status in callback, if need retry then call TryNextBackend
@@ -143,7 +144,9 @@ void TransManager::TryNextBackend(const std::shared_ptr<Request>& request, Shard
         if (callbacks->stopped) { return; }
         shardTask.result = status;
         const auto retry = backendMgr_->ShouldRetry(shardTask.attempt, status);
-        if (retry && request->task.type == TransTask::Type::LOAD) {
+        // A timed-out worker may still write to staging. Do not reuse it for a retry.
+        const bool stagingBusy = request->task.desc.bufferOwner && status == Status::Timeout();
+        if (retry && request->task.type == TransTask::Type::LOAD && !stagingBusy) {
             // A queued timeout is not the backend's fault, so the retry may pick it again.
             if (status == Status::TimeoutInQueue()) { shardTask.attempted.pop_back(); }
             TryNextBackend(request, shardTask);

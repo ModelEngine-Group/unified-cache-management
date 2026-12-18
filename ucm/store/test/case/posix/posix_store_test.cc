@@ -451,6 +451,54 @@ TEST_F(UCPosixStoreTest, AioMissingLoadReturnsNotFound)
     EXPECT_EQ(store.Wait(handle.Value()), UC::Status::NotFound());
 }
 
+TEST_F(UCPosixStoreTest, PsyncTimeoutRetainsStagingUntilWorkerReturns)
+{
+    using namespace UC::PosixStore;
+    const auto root = std::filesystem::absolute(std::filesystem::path{Path()} / "shared");
+    const auto backup = std::filesystem::path{Path()} / "backup";
+    std::filesystem::create_directories(root);
+    std::filesystem::create_directory_symlink(root, backup);
+    auto config = MakePsyncConfig(root.string());
+    config.Set("storage_backends", std::vector<std::string>{root.string(), backup.string()});
+    config.SetNumber("timeout_ms", size_t(3000));
+    PosixStore store;
+    ASSERT_EQ(store.Setup(config), UC::Status::OK());
+    auto block = UC::Test::Detail::TypesHelper::MakeBlockIdRandomly();
+    while (UC::Detail::BlockIdHasher{}(block) % 2 != 0) {
+        block = UC::Test::Detail::TypesHelper::MakeBlockIdRandomly();
+    }
+    std::weak_ptr<void> owner;
+    {
+        // The primary stalls. A retry on the other mount would return NotFound.
+        StallingOpenHook hook{false, root.string() + "/"};
+        std::shared_ptr<void> buffer = MakeAlignedBuffer(0);
+        ASSERT_NE(buffer, nullptr);
+        auto desc = MakeDumpDesc("StalledLoad", block, buffer.get());
+        owner = buffer;
+        desc.bufferOwner = std::move(buffer);
+        auto handle = store.Load(std::move(desc));
+        ASSERT_TRUE(handle.HasValue());
+        ASSERT_TRUE(hook.WaitEntered());
+        // Bound the test even if timeout notification regresses while open is blocked.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        for (;;) {
+            auto ready = store.Check(handle.Value());
+            ASSERT_TRUE(ready.HasValue());
+            if (ready.Value()) { break; }
+            ASSERT_LT(std::chrono::steady_clock::now(), deadline);
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        EXPECT_EQ(store.Wait(handle.Value()), UC::Status::Timeout());
+        EXPECT_FALSE(owner.expired());
+    }
+    // The hook has released the detached worker. It can now drop its reference.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!owner.expired() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    EXPECT_TRUE(owner.expired());
+}
+
 TEST_F(UCPosixStoreTest, PsyncTruncatedLoadReturnsNotFound)
 {
     using namespace UC::PosixStore;
