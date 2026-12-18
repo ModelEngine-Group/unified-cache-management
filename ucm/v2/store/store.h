@@ -171,12 +171,14 @@ public:
      *         means the block was filtered out; on failure, a status
      *         code.
      *
-     * @note A block is filtered when its write cannot start safely: inside
-     *       another write window (an earlier duplicate of this array
-     *       included), a read window, or a demotion. The caller writes and
-     *       concludes only the accepted (mask-1) blocks -- nothing is lost,
-     *       since concurrent writers of one block carry the same content
-     *       and the window in the way ends on its own.
+     * @note A block is filtered when its write cannot start safely --
+     *       it is inside another write window (an earlier duplicate of
+     *       this array included), a read window, or a demotion -- or
+     *       when it is already published in this Store: content
+     *       addressing makes the rewrite redundant. The caller writes
+     *       and concludes only the accepted (mask-1) blocks -- nothing
+     *       is lost, since concurrent writers of one block carry the
+     *       same content and the window in the way ends on its own.
      * @note After a 1, visible content stays as before this call until the
      *       corresponding FinishDump, and the written data does not become
      *       visible early.
@@ -196,9 +198,7 @@ public:
      *       is ignored
      * @note With success=true, the blocks become visible to Lookup with
      *       the content written by this job
-     * @note With success=false, the blocks are invisible to Lookup from this
-     *       point on, regardless of their prior visibility: newly written
-     *       blocks stay invisible and overwritten blocks are invalidated; the
+     * @note With success=false, the blocks leave as never requested: the
      *       Store never presents the content of this write
      */
     virtual void FinishDump(const std::vector<BlockId>& /*blockIds*/, bool /*success*/) = 0;

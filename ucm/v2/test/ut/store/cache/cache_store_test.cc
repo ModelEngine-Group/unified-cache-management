@@ -1350,11 +1350,11 @@ TEST(CacheStoreTest, MixedTrafficSoak)
     ASSERT_TRUE(workerA.Setup(workerADict).Success());
     ASSERT_TRUE(schedulerA.Setup(schedulerADict).Success());
 
-    const BlockId kA = KeyOf(7000);  // rewritten every round
-    BlockId lastFill;                // filled last round, read back this round
+    BlockId lastFill;  // filled last round, read back this round
     bool haveLastFill = false;
     for (int round = 0; round < 50; ++round) {
-        /* 1. Overwrite kA with the round's content and publish it. */
+        /* 1. Dump this round's own block and publish it. */
+        const BlockId kA = KeyOf(7000 + round);
         std::vector<std::uint8_t> content(kMb, static_cast<std::uint8_t>(round));
         ASSERT_TRUE(schedulerA.PrepareDump({kA}).HasValue());
         JobDescriptor dumpJob;
@@ -1364,7 +1364,7 @@ TEST(CacheStoreTest, MixedTrafficSoak)
         EXPECT_TRUE(workerA.Wait(1).Success());
         schedulerA.FinishDump({kA}, true);
 
-        /* 2. Read kA -- and last round's fill -- back in one multi-block
+        /* 2. Read it -- and last round's fill -- back in one multi-block
          * hit job. */
         const std::vector<BlockId> readKeys =
             haveLastFill ? std::vector<BlockId>{kA, lastFill} : std::vector<BlockId>{kA};

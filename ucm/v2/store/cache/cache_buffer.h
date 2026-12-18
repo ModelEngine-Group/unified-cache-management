@@ -229,8 +229,7 @@ public:
     /**
      * @brief Checks whether the block is visible in this pool.
      * @note True if and only if the block is present with published
-     *       content; a block whose slot is being filled -- newly reserved
-     *       or reserved for overwrite -- is not visible.
+     *       content; a newly reserved slot being filled is not visible.
      */
     bool Exist(const BlockId& key);
     /**
@@ -303,14 +302,12 @@ public:
      *       paired FinishDump, and the written data does not become
      *       visible early.
      * @note A new block reserves a free slot and stays invisible to Exist
-     *       until the window concludes; an existing block is reserved for
-     *       overwrite and is invisible to Exist for the duration of the
-     *       window.
+     *       until the window concludes.
      * @note Eviction applies as in PrepareLoad.
-     * @note DuplicateKey is returned when the block is inside a read
-     *       window or a write window: a write never overlaps a read,
-     *       nor another write. The code is reserved for these window
-     *       conflicts alone.
+     * @note DuplicateKey is returned when the block is already present:
+     *       inside a read window or a write window, or published. A
+     *       write never overlaps a read nor another write, and a
+     *       published block is never re-windowed.
      * @note A slot entering the reserved state has its fill notification
      *       reset.
      */
@@ -326,10 +323,8 @@ public:
      *       the content written by this window once the fill
      *       notification is concluded by the writing Worker; a success
      *       claim without it frees the reservation instead.
-     * @note With success=false, the block is invisible to Exist from this
-     *       point on regardless of its prior visibility: a newly written
-     *       block stays invisible and an overwritten block is invalidated;
-     *       the pool never presents the content of this write.
+     * @note With success=false, the block leaves as never requested: the
+     *       pool never presents the content of this write.
      */
     Status FinishDump(const BlockId& key, bool success);
 
