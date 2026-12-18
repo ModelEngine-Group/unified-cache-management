@@ -157,6 +157,9 @@ class UcmPipelineStore(UcmKVStoreBaseV1):
         task_id = self.store_.Dump(ids, indexes, addrs)
         return UcmPipelineStoreTransTask(task_id)
 
+    def allocate_staging_buffer(self, nbytes: int):
+        return ucmpipelinestore.StagingBuffer(nbytes)
+
     def load_data(
         self,
         block_ids: List[bytes],
@@ -165,6 +168,7 @@ class UcmPipelineStore(UcmKVStoreBaseV1):
         prerequisite_handle: int = 0,
         *,
         distribute_backend_load: bool = False,
+        buffer_owner=None,
     ) -> Task:
         ids = np.frombuffer(b"".join(block_ids), dtype=np.uint8)
         indexes = array.array("Q", shard_index)
@@ -172,8 +176,9 @@ class UcmPipelineStore(UcmKVStoreBaseV1):
             addrs = dst_addr
         else:
             addrs = np.array(dst_addr, dtype=np.uint64)
+        kwargs = {"buffer": buffer_owner} if buffer_owner is not None else {}
         task_id = self.store_.Load(
-            ids, indexes, addrs, prerequisite_handle, distribute_backend_load
+            ids, indexes, addrs, prerequisite_handle, distribute_backend_load, **kwargs
         )
         return UcmPipelineStoreTransTask(task_id)
 
@@ -183,6 +188,8 @@ class UcmPipelineStore(UcmKVStoreBaseV1):
         shard_index: List[int],
         src_addr: List[List[int]] | np.ndarray,
         prerequisite_handle: int = 0,
+        *,
+        buffer_owner=None,
     ) -> Task:
         ids = np.frombuffer(b"".join(block_ids), dtype=np.uint8)
         indexes = array.array("Q", shard_index)
@@ -190,7 +197,8 @@ class UcmPipelineStore(UcmKVStoreBaseV1):
             addrs = src_addr
         else:
             addrs = np.array(src_addr, dtype=np.uint64)
-        task_id = self.store_.Dump(ids, indexes, addrs, prerequisite_handle)
+        kwargs = {"buffer": buffer_owner} if buffer_owner is not None else {}
+        task_id = self.store_.Dump(ids, indexes, addrs, prerequisite_handle, **kwargs)
         return UcmPipelineStoreTransTask(task_id)
 
     def wait(self, task: Task) -> None:

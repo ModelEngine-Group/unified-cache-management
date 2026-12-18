@@ -21,7 +21,9 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  * SOFTWARE.
  * */
+#include <cstdlib>
 #include <list>
+#include <memory>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 #include <stdexcept>
@@ -38,6 +40,18 @@ namespace py = pybind11;
 namespace UC::PipelineStore {
 
 constexpr Detail::TaskHandle UNHEALTHY_DUMP_TASK = 0;
+
+// The final reference may be dropped on a native IO thread without the GIL.
+struct StagingBuffer {
+    explicit StagingBuffer(size_t bytes)
+    {
+        void* ptr = nullptr;
+        if (posix_memalign(&ptr, 4096, bytes) != 0) { throw std::bad_alloc(); }
+        data = std::shared_ptr<void>(ptr, std::free);
+    }
+    uintptr_t DataPtr() const { return reinterpret_cast<uintptr_t>(data.get()); }
+    std::shared_ptr<void> data;
+};
 
 class StoreNotFoundError : public std::runtime_error {
 public:
@@ -265,21 +279,25 @@ public:
     }
     Detail::TaskHandle Load(const pybind11::buffer& ids, const pybind11::buffer& indexes,
                             const pybind11::buffer& addrs, uintptr_t prerequisite_handle = 0,
-                            bool distribute_backend_load = false)
+                            bool distribute_backend_load = false,
+                            const StagingBuffer* buffer = nullptr)
     {
         auto desc = MakeTaskDesc(ids, indexes, addrs);
         desc.brief = "Load";
         desc.prerequisiteHandle = prerequisite_handle;
         desc.distributeBackendLoad = distribute_backend_load;
+        if (buffer) { desc.bufferOwner = buffer->data; }
         auto res = StoreBack()->Load(std::move(desc));
         if (res) { return res.Value(); }
         ThrowError(res.Error());
     }
     Detail::TaskHandle Dump(const pybind11::buffer& ids, const pybind11::buffer& indexes,
-                            const pybind11::buffer& addrs, uintptr_t prerequisite_handle = 0)
+                            const pybind11::buffer& addrs, uintptr_t prerequisite_handle = 0,
+                            const StagingBuffer* buffer = nullptr)
     {
         auto desc = MakeTaskDesc(ids, indexes, addrs);
         desc.brief = "Dump";
+        if (buffer) { desc.bufferOwner = buffer->data; }
         desc.prerequisiteHandle = prerequisite_handle;
         auto res = StoreBack()->Dump(desc);
         if (res) { return res.Value(); }
@@ -319,6 +337,9 @@ PYBIND11_MODULE(ucmpipelinestore, m)
                                                errors.attr("StoreNotFoundError").ptr());
     py::register_exception<StoreUnhealthyError>(m, "StoreUnhealthyError",
                                                 errors.attr("StoreUnhealthyError").ptr());
+    py::class_<StagingBuffer>(m, "StagingBuffer")
+        .def(py::init<size_t>())
+        .def("data_ptr", &StagingBuffer::DataPtr);
     auto s = py::class_<PipelineStore, std::unique_ptr<PipelineStore>>(m, "PipelineStore");
     s.def(py::init<>());
     s.def("Stack", &PipelineStore::Stack);
@@ -329,9 +350,10 @@ PYBIND11_MODULE(ucmpipelinestore, m)
     s.def("Prefetch", &PipelineStore::Prefetch, py::arg("ids").noconvert());
     s.def("Load", &PipelineStore::Load, py::arg("ids").noconvert(), py::arg("indexes").noconvert(),
           py::arg("addrs").noconvert(), py::arg("prerequisite_handle") = 0,
-          py::arg("distribute_backend_load") = false);
+          py::arg("distribute_backend_load") = false, py::arg("buffer") = py::none());
     s.def("Dump", &PipelineStore::Dump, py::arg("ids").noconvert(), py::arg("indexes").noconvert(),
-          py::arg("addrs").noconvert(), py::arg("prerequisite_handle") = 0);
+          py::arg("addrs").noconvert(), py::arg("prerequisite_handle") = 0,
+          py::arg("buffer") = py::none());
     s.def("Check", &PipelineStore::Check);
     s.def("Wait", &PipelineStore::Wait);
     s.def("GetUnhealthyLayers", &PipelineStore::GetUnhealthyLayers);

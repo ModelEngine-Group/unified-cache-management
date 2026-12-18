@@ -195,12 +195,22 @@ def test_split_mla_v1_round_trip_and_failed_restore(sizes, monkeypatch):
     indices = torch.tensor([2, 3, 0, 1])
     objects = {}
 
-    def dump(blocks, shards, pointers):
+    store.allocate_staging_buffer = lambda n: torch.empty(n, dtype=torch.uint8)
+
+    def dump(blocks, shards, pointers, *, buffer_owner):
+        assert buffer_owner.data_ptr() == pointers[0][0]
+        assert buffer_owner.numel() == len(blocks) * sum(sizes)
         assert blocks == encoded and shards == [0, 0]
+        if store.wait_error is not None:
+            assert buffer_owner.data_ptr() != store.pending_buffer.data_ptr()
+            return
         for block, (ptr,) in zip(blocks, pointers, strict=True):
             objects[block] = ctypes.string_at(ptr, sum(sizes))
 
-    def load(blocks, shards, pointers):
+    def load(blocks, shards, pointers, *, buffer_owner):
+        assert buffer_owner.data_ptr() == pointers[0][0]
+        if store.wait_error is not None:
+            store.pending_buffer = buffer_owner
         for block, (ptr,) in zip(blocks, pointers, strict=True):
             ctypes.memmove(ptr, objects[block], sum(sizes))
 
@@ -217,7 +227,11 @@ def test_split_mla_v1_round_trip_and_failed_restore(sizes, monkeypatch):
 
     store.wait_error = RuntimeError("incomplete read")
     assert connector.batch_get_v1(keys, indices) == [False, False]
+    # A late IO completion must only touch staging, never the returned host pages.
+    ctypes.memset(store.pending_buffer.data_ptr(), 1, store.pending_buffer.numel())
     assert all(not any(buf.raw) for page in buffers for buf in page if buf is not None)
+    assert connector.batch_set_v1(keys, indices) == [False, False]
+    del store.pending_buffer
     store.wait_error = None
     assert connector.batch_get_v1(keys, indices) == [True, True]
     assert [

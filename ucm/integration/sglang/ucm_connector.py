@@ -172,13 +172,14 @@ class UnifiedCacheStoreConfig:
 class _SplitPages:
     """Pack non-contiguous host segments into one buffer per logical page."""
 
-    def __init__(self, pointers, sizes, page_count):
+    def __init__(self, store, pointers, sizes, page_count):
         self.pointers = pointers
         self.sizes = sizes
-        self.buffer = torch.empty(
-            (page_count, sum(sizes)), dtype=torch.uint8, device="cpu"
-        )
-        self.page_pointers = [[page.data_ptr()] for page in self.buffer]
+        stride = sum(sizes)
+        self.nbytes = page_count * stride
+        self.buffer = store.allocate_staging_buffer(self.nbytes)
+        base = self.buffer.data_ptr()
+        self.page_pointers = [[base + i * stride] for i in range(page_count)]
 
     def copy_segments(self, *, to_buffer: bool):
         for page, (offset,) in enumerate(self.page_pointers):
@@ -653,7 +654,8 @@ class SglangUcmConnector:
                 raise ValueError("Split MLA page metadata changed after registration")
             if any(size and not ptr for ptr, size in zip(ptr_list, sizes)):
                 raise ValueError("Missing buffer for non-empty split MLA segment")
-            staging = _SplitPages(ptr_list, self.split_sizes, len(encoded_keys))
+            store = self._require_primary_store()
+            staging = _SplitPages(store, ptr_list, self.split_sizes, len(encoded_keys))
             return encoded_keys, shard_index_list, staging.page_pointers, staging
 
         if not self.is_mla:
@@ -687,7 +689,7 @@ class SglangUcmConnector:
             False,
             len(key_list),
             lambda: (
-                staging.buffer.numel()
+                staging.nbytes
                 if staging is not None
                 else len(key_list)
                 * self.mem_pool_host.page_size
@@ -695,7 +697,8 @@ class SglangUcmConnector:
             ),
         ) as io:
             try:
-                task = store.load_data(key_list, shard_index_list, ptr_list)
+                kwargs = {"buffer_owner": staging.buffer} if staging is not None else {}
+                task = store.load_data(key_list, shard_index_list, ptr_list, **kwargs)
                 io.submitted = True
                 store.wait(task)
             except RuntimeError as e:
@@ -735,7 +738,7 @@ class SglangUcmConnector:
             True,
             len(key_list),
             lambda: (
-                staging.buffer.numel()
+                staging.nbytes
                 if staging is not None
                 else len(key_list)
                 * self.mem_pool_host.page_size
@@ -743,7 +746,8 @@ class SglangUcmConnector:
             ),
         ) as io:
             try:
-                task = store.dump_data(key_list, shard_index_list, ptr_list)
+                kwargs = {"buffer_owner": staging.buffer} if staging is not None else {}
+                task = store.dump_data(key_list, shard_index_list, ptr_list, **kwargs)
                 io.submitted = True
                 store.wait(task)
             except RuntimeError as e:
