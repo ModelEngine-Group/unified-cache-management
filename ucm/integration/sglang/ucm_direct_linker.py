@@ -186,6 +186,10 @@ class UcmDirectLinker(UnifiedCacheLinker):
         ] = Queue()
         self._offload_results = Queue()
         self._lookup_progress: OrderedDict[str, _LookupProgress] = OrderedDict()
+        self._lookup_queue: Queue[
+            tuple[Future[list[int]], str, list[PoolTransfer]] | None
+        ] = Queue()
+        self._lookup_thread: threading.Thread | None = None
 
         self._tp_rank = 0
         parallel = get_parallel()
@@ -232,10 +236,18 @@ class UcmDirectLinker(UnifiedCacheLinker):
                 daemon=True,
                 name=f"ucm-offload-tp{self._tp_rank}",
             )
+            if self._async_lookup_enabled():
+                self._lookup_thread = threading.Thread(
+                    target=self._lookup_worker,
+                    daemon=True,
+                    name=f"ucm-lookup-tp{self._tp_rank}",
+                )
+                self._lookup_thread.start()
             self._load_thread.start()
             self._offload_thread.start()
         except Exception:
             for thread_name, queue in (
+                ("_lookup_thread", self._lookup_queue),
                 ("_load_thread", self._load_queue),
                 ("_offload_thread", self._offload_queue),
             ):
@@ -256,6 +268,28 @@ class UcmDirectLinker(UnifiedCacheLinker):
                 self.pool_group.rank_replicated,
             )
             raise
+
+    def _async_lookup_enabled(self) -> bool:
+        # Older SGLang releases lack the async option and its config helpers.
+        if not hasattr(UnifiedCacheLinker, "prefetch_async_lookup"):
+            return False
+
+        from sglang.srt.mem_cache.unified_cache.linker_config import (
+            parse_linker_load_options,
+        )
+        from sglang.srt.mem_cache.unified_cache.linker_factory import (
+            get_startup_linker_config,
+        )
+
+        # The dynamic factory assigns these options only after construction.
+        load_mode, _, async_lookup, _ = parse_linker_load_options(
+            get_startup_linker_config()
+        )
+        if load_mode is None:
+            load_mode = self.load_mode
+        if async_lookup is None:
+            async_lookup = self.prefetch_async_lookup
+        return load_mode == "prefetch" and async_lookup
 
     def _init_metrics(self, params, extra_config):
         launch_config = dict(getattr(self.adapter, "launch_config", {}))
@@ -704,8 +738,40 @@ class UcmDirectLinker(UnifiedCacheLinker):
     def _expand(self, transfers: list[PoolTransfer], **kwargs) -> list[PoolTransfer]:
         return self.pool_group.resolve_transfers(transfers, **kwargs)
 
+    def submit_lookup(
+        self, rid: str, transfers: list[PoolTransfer], peer_hint: object | None = None
+    ) -> Future[list[int]] | None:
+        """Probe the configured UCM store. Peer routing hints are ignored."""
+        if self._closed or self._lookup_thread is None:
+            return None
+        if not self._lookup_thread.is_alive():
+            return None
+        future: Future[list[int]] = Future()
+        self._lookup_queue.put((future, rid, list(transfers)))
+        return future
+
+    def _lookup_worker(self) -> None:
+        while True:
+            task = self._lookup_queue.get()
+            try:
+                if task is None:
+                    return
+                future, rid, transfers = task
+                if not future.set_running_or_notify_cancel():
+                    continue
+                try:
+                    # Only the scheduler owns incremental lookup progress.
+                    result = self.lookup(rid, transfers, track_progress=False)
+                    future.set_result(result)
+                except BaseException as error:
+                    future.set_exception(error)
+            finally:
+                self._lookup_queue.task_done()
+
     @_record_interface_duration
-    def lookup(self, rid: str, transfers: list[PoolTransfer]) -> list[int]:
+    def lookup(
+        self, rid: str, transfers: list[PoolTransfer], *, track_progress: bool = True
+    ) -> list[int]:
         expanded = self._expand(transfers)
         if not expanded:
             return []
@@ -736,7 +802,7 @@ class UcmDirectLinker(UnifiedCacheLinker):
             )
             for transfer in lookup_transfers
         )
-        previous = self._lookup_progress.get(rid)
+        previous = self._lookup_progress.get(rid) if track_progress else None
         resume_from_pages = 0
         if (
             previous is not None
@@ -781,6 +847,8 @@ class UcmDirectLinker(UnifiedCacheLinker):
                 else:
                     values["lookup_errors_total"] = 1
                 self._record_metrics(**values)
+        if not track_progress:
+            return result
         self._lookup_progress[rid] = _LookupProgress(
             tuple(page_keys), transfer_keys, result[-1] if result else 0
         )
@@ -856,7 +924,13 @@ class UcmDirectLinker(UnifiedCacheLinker):
     def _record_transfer_events(self) -> list[object]:
         record_ready = getattr(self, "record_transfer_ready", None)
         if record_ready is not None:
-            return record_ready().events
+            ready = record_ready()
+            if hasattr(ready, "indices_ready"):
+                events = [ready.indices_ready]
+                if ready.forward_done is not None:
+                    events.append(ready.forward_done)
+                return events
+            return ready.events
 
         # Fall back when this SGLang build has no record_transfer_ready helper.
         indices_ready = device_module.Event()
@@ -1276,6 +1350,7 @@ class UcmDirectLinker(UnifiedCacheLinker):
                 return
 
     def reset(self) -> None:
+        self._lookup_queue.join()
         self._lookup_progress.clear()
         self._record_metrics(load_cancelled_requests_total=len(self._pending_loads))
         self._pending_loads.clear()
@@ -1298,6 +1373,9 @@ class UcmDirectLinker(UnifiedCacheLinker):
             shutdown_metrics_logger(self._metrics_logger)
 
     def _stop_workers(self) -> None:
+        if self._lookup_thread is not None:
+            self._lookup_queue.put(None)
+            self._lookup_thread.join()
         self._load_queue.put(None)
         self._offload_queue.put(None)
         self._load_thread.join()

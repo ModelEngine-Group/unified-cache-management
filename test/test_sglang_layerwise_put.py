@@ -48,6 +48,7 @@ def pipeline():
         linker._load_queue, linker._completed_loads = Queue(), Queue()
         linker._pending_loads = {}
         linker._lookup_progress = {}
+        linker._lookup_queue, linker._lookup_thread = Queue(), None
         linker._load_results = {}
         linker._offload_queue, linker._offload_results = Queue(), Queue()
         linker.layer_done_counter = Mock()
