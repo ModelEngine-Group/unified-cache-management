@@ -194,6 +194,9 @@ def make(api, store, request):
             pp_rank=0,
             pp_size=parallel.get("pp_size", 1),
             attn_cp_rank=0,
+            attn_cp_cache_group=(
+                object() if parallel.get("attn_cp_size", 1) > 1 else None
+            ),
             attn_cp_size=parallel.get("attn_cp_size", 1),
             req_to_token_pool=Mock() if legacy_counter else SimpleNamespace(),
             token_to_kv_pool_allocator=SimpleNamespace(get_kvcache=lambda: layout),
@@ -326,12 +329,21 @@ def test_cancel_load(linker, store):
 
 
 @pytest.mark.parametrize(
-    "rank,case",
-    [(rank, case) for rank in (0, 1) for case in ("empty", "success", "open failure")]
-    + [(1, "mismatch")],
+    "rank,case,axis",
+    [
+        (rank, case, None)
+        for rank in (0, 1)
+        for case in ("empty", "success", "open failure")
+    ]
+    + [(1, "mismatch", None)]
+    + [
+        (rank, "success", axis)
+        for rank in (0, 1)
+        for axis in ("dp_size", "attn_dp_size", "attn_dcp_size", "attn_cp_size")
+    ],
 )
-def test_tp_load_open(make, api, store, rank, case):
-    linker = make(rank)
+def test_group_load_open(make, api, store, rank, case, axis):
+    linker = make(rank, **({axis: 2} if axis else {}))
     active = case in ("success", "open failure")
     error = "open failed" if case == "open failure" else None
     if active or case == "mismatch":
@@ -368,30 +380,6 @@ def test_tp_load_open(make, api, store, rank, case):
     api.dist.broadcast_object_list.assert_called_once()
     api.dist.all_reduce.assert_not_called()
     api.dist.all_gather_object.assert_not_called()
-
-
-@pytest.mark.parametrize("failure", [None, "peer", "close"])
-def test_empty_owner_loads_peer_blocks(make, api, store, failure):
-    linker = make(0, dp_size=2)
-
-    def gather(plans, local, **kwargs):
-        assert local == (False, b"")
-        plans[:] = [local, (True, X)]
-
-    api.dist.all_gather_object.side_effect = gather
-    linker.layer_done_counter.update_producer.return_value = 0
-    index = linker.start_layer_wise_loading()
-    store.prepare_load.assert_called_once_with(X)
-    store.finish_load.assert_not_called()
-    assert store.submissions.empty()
-    if failure == "peer":
-        api.dist.all_reduce.side_effect = lambda votes, **kw: votes.fill(0)
-    if failure == "close":
-        store.finish_load.side_effect = RuntimeError("finish failed")
-    assert linker.finish_layer_wise_loading(index) == (failure is None)
-    store.finish_load.assert_called_once_with(X, failure != "peer")
-    assert api.dist.broadcast.call_count == int(failure != "peer")
-    assert not linker._group_load_windows
 
 
 @pytest.mark.parametrize(
@@ -669,18 +657,24 @@ def test_shared_dump(make, api, store, rank, case):
 
 
 @pytest.mark.parametrize(
-    "axis", ["pp_size", "attn_cp_size", "attn_dcp_size", "dp_size", "attn_dp_size"]
+    "axis", ["dp_size", "attn_dp_size", "attn_dcp_size", "attn_cp_size"]
 )
-def test_idle_group_skips_plan_gather(make, api, axis):
+def test_group_dump_single_broadcast(make, api, store, axis):
     linker = make(0, shared=True, **{axis: 2})
     assert linker.num_completed_offloads() == 0
-    api.dist.all_reduce.assert_called_once()
+    api.dist.broadcast_object_list.assert_not_called()
+    nodes = [enqueue(linker) for _ in range(17)]
+    linker.num_completed_offloads()
+    api.dist.broadcast_object_list.assert_called_once()
+    api.dist.all_reduce.assert_not_called()
     api.dist.all_gather_object.assert_not_called()
+    store.auto_finish = True
+    for node in nodes:
+        node.result(timeout=5)
 
 
 def test_cp_failure_reaches_tp_owner_before_commit(make, api, store):
-    linker = make(0, shared=True)
-    linker._dump_cp_group = object()
+    linker = make(0, shared=True, attn_cp_size=2)
     node = enqueue(linker)
     linker.num_completed_offloads()
     store.finish(store.take("dump")[0])
@@ -695,41 +689,6 @@ def test_cp_failure_reaches_tp_owner_before_commit(make, api, store):
     assert not linker.pop_completed_offload()
     assert not api.dist.reduce.call_args.args[0].item()
     store.finish_dump.assert_called_once_with(X, False)
-
-
-@pytest.mark.parametrize("rank", [0, 1])
-def test_group_dump_empty_peer(make, store, api, rank):
-    linker = make(rank, dp_size=2)
-    dist = api.dist
-    assert linker.num_completed_offloads() == 0
-    dist.all_gather_object.assert_not_called()
-
-    def gather(output, local, **kwargs):
-        assert local == ([b""] if rank else [X])
-        output[:] = [[X], [b"" if rank else Y]]
-
-    dist.all_gather_object.side_effect = gather
-    if rank:
-
-        def receive(values, **kw):
-            values[0] = [(None, None)]
-
-        dist.broadcast_object_list.side_effect = receive
-    node = enqueue(linker)
-    linker.num_completed_offloads()
-    if rank:
-        store.prepare_dump.assert_not_called()
-        assert store.submissions.empty()
-    else:
-        store.prepare_dump.assert_called_once_with(X + Y)
-        store.finish(store.take("dump")[0])
-        dist.reduce.side_effect = lambda votes, **kw: votes.fill(0)
-    assert node.result(timeout=2)
-    store.finish_dump.assert_not_called()
-    assert linker.pop_completed_offload() == bool(rank)
-    dist.reduce.assert_called_once()
-    if not rank:
-        store.finish_dump.assert_called_once_with(X + Y, False)
 
 
 @pytest.mark.parametrize("rank", [None, 0])
