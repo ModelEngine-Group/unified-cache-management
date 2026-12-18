@@ -48,6 +48,7 @@ import ucm.integration.vllm.request_hasher as request_hasher_module
 from ucm.integration.vllm.cache_config import (
     cache_dp_index,
     cache_rank_count,
+    cache_stage_rank_count,
     configure_cache_capacity,
     configure_cache_numa,
 )
@@ -1655,6 +1656,7 @@ class UCMWorkerMetadata(KVConnectorWorkerMetadata):
     missing_reqs: set[str] = field(default_factory=set)
     missing_blocks: set[bytes] = field(default_factory=set)
     dump_succeeded_blocks: set[bytes] = field(default_factory=set)
+    dump_failed_blocks: set[bytes] = field(default_factory=set)
     # Per-stage dump success while aggregating: a flat set cannot fold per stage.
     dump_succeeded_by_stage: dict[int, set[bytes]] = field(default_factory=dict)
     # Pipeline layer IDs (e.g. "pipeline/0:PosixStore") locally unhealthy on any worker.
@@ -1668,6 +1670,9 @@ class UCMWorkerMetadata(KVConnectorWorkerMetadata):
         self.missing_reqs.add(req_id)
         self.missing_blocks.update(rank0_block_ids)
 
+    def fresh(self) -> "UCMWorkerMetadata":
+        return type(self)(is_mla=self.is_mla)
+
     def aggregate(self, other: Any) -> Any:
         assert isinstance(other, UCMWorkerMetadata)
         assert self.is_mla == other.is_mla
@@ -1675,6 +1680,7 @@ class UCMWorkerMetadata(KVConnectorWorkerMetadata):
         self.load_failed_reqs.update(other.load_failed_reqs)
         self.missing_reqs.update(other.missing_reqs)
         self.missing_blocks.update(other.missing_blocks)
+        self.dump_failed_blocks.update(other.dump_failed_blocks)
         self.unhealthy_layers.update(other.unhealthy_layers)
         # Every PP stage reports the same keys (data is isolated by directory),
         # so each rule below spans all stages. Stages that dump disjoint keys
@@ -1901,7 +1907,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
             )
 
     def _set_default_shm_buffer_capacity(self, config: dict[str, Any]) -> None:
-        configure_cache_capacity(config, self._vllm_config)
+        configure_cache_capacity(config)
 
     def _get_world_size(self) -> int:
         return cache_rank_count(self._vllm_config.parallel_config)
@@ -1958,14 +1964,15 @@ class UCMDirectConnector(KVConnectorBase_V1):
         config.setdefault("share_buffer_enable", self.is_mla)
         config["local_rank_size"] = self._get_world_size()
         self._configure_numa_placement(config)
-        self._set_default_shm_buffer_capacity(config)
         if "storage_backends" in config:
             backends = [path for path in config["storage_backends"].split(":")]
             config["storage_backends"] = backends
         config["unique_id"] = f"{self.unique_id}"
         config["tensor_layout"] = "mla" if self.is_mla else "gqa"
+        config["device_id"] = (
+            self.device_id if self._role == KVConnectorRole.WORKER else -1
+        )
         if self._role == KVConnectorRole.WORKER:
-            config["device_id"] = self.device_id
             tensor_size_list = kv_cache_layout.tensor_size_list * self.blocks_per_chunk
             logical_shard_size = kv_cache_layout.shard_size * self.blocks_per_chunk
             logical_block_size = kv_cache_layout.block_size * self.blocks_per_chunk
@@ -2039,6 +2046,8 @@ class UCMDirectConnector(KVConnectorBase_V1):
                 "layer_start": layer_start,
                 "layer_count": layer_count,
             }
+        else:
+            self._set_default_shm_buffer_capacity(config)
         logger.info(f"create {name} with config: {config}")
         store = UcmConnectorFactoryV1.create_connector(name, config, module_path)
         if self._role == KVConnectorRole.WORKER and kv_cache_layout is not None:
@@ -2162,27 +2171,6 @@ class UCMDirectConnector(KVConnectorBase_V1):
     ) -> None:
         parallel = self._vllm_config.parallel_config
         pp_size = parallel.pipeline_parallel_size
-        local_ranks = self._get_world_size()
-        # DCP reuses the TP/PCP worker grid; it adds no worker axis.
-        stage_width = self.tp_size * getattr(
-            parallel, "prefill_context_parallel_size", 1
-        )
-        stage_ranks = min(stage_width, local_ranks)
-        local_stages = max(1, math.ceil(local_ranks / stage_width))
-        if (
-            getattr(parallel, "distributed_executor_backend", None) == "mp"
-            and getattr(parallel, "nnodes_within_dp", 1) > 1
-        ):
-            # MultiprocExecutor assigns a contiguous rank interval to each host.
-            node_start = parallel.node_rank_within_dp * local_ranks
-            node_end = node_start + local_ranks
-            stage_start = pp_rank * stage_width
-            overlap = min(node_end, stage_start + stage_width) - max(
-                node_start, stage_start
-            )
-            if overlap > 0:
-                stage_ranks = overlap
-            local_stages = (node_end - 1) // stage_width - node_start // stage_width + 1
         if "storage_backends" not in config:
             raise ValueError(
                 "PP stages require a shared Posix backend: set storage_backends "
@@ -2195,15 +2183,8 @@ class UCMDirectConnector(KVConnectorBase_V1):
         # Same signature in the Cache id, so a re-partition cannot reuse the
         # host buffers of the previous layer set.
         config["unique_id"] = f"{self.unique_id}_{stage_name}"
-        config["local_rank_size"] = stage_ranks
-        capacity = int(config["cache_buffer_capacity_gb"]) // local_stages
-        if capacity < 1:
-            raise ValueError(
-                f"cache_buffer_capacity_gb="
-                f"{config['cache_buffer_capacity_gb']} is too small for "
-                f"{local_stages} PP stage(s) on this node; set at least {local_stages}GB."
-            )
-        config["cache_buffer_capacity_gb"] = capacity
+        config["local_rank_size"] = cache_stage_rank_count(parallel, pp_rank)
+        configure_cache_capacity(config)
         if config.get("posix_capacity_gb", 0):
             capacity = int(config["posix_capacity_gb"]) // pp_size
             if capacity < 1:
@@ -2233,7 +2214,6 @@ class UCMDirectConnector(KVConnectorBase_V1):
             config = copy.deepcopy(self.connector_configs[0]["ucm_connector_config"])
             config.setdefault("share_buffer_enable", self.is_mla)
             config["tensor_layout"] = "mla" if self.is_mla else "gqa"
-            self._set_default_shm_buffer_capacity(config)
             # vLLM versions publish either (PP, flattened worker rank)
             # or (PP, PCP, TP). Select the all-zero worker coordinates in
             # this stage, without collapsing the other workers' metadata.
@@ -2276,6 +2256,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
                     )
             layer_start = stage_meta.pop("layer_start")
             layer_count = stage_meta.pop("layer_count")
+            config["device_id"] = -1
             self._configure_pp_store(config, pp_rank, layer_start, layer_count)
             config.update(stage_meta)
             config.update(
@@ -3165,7 +3146,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
         self._connector_worker_meta.unhealthy_layers = unhealthy_layers
         self._rank_consistency.update_worker_meta(self._connector_worker_meta)
         meta = self._connector_worker_meta
-        self._connector_worker_meta = type(meta)(is_mla=meta.is_mla)
+        self._connector_worker_meta = meta.fresh()
         meta.pp_rank = get_pp_group().rank_in_group
         return meta
 
@@ -3402,6 +3383,9 @@ class UCMLayerWiseConnector(UCMDirectConnector):
             for request_id in dump_request_ids
         }
         local_layer_id = layer_id - self.first_layer_id
+        # Failed requests change the batch address order after earlier layers saved.
+        if self._failure_req_ids:
+            self.dump_total_ptrs = None
         if self.dump_total_ptrs is None:
             self.dump_total_ptrs = self.kv_cache_layout.extract_block_addrs(
                 total_vllm_block_ids, layer_first=True
@@ -3622,7 +3606,10 @@ class UCMLayerWiseConnector(UCMDirectConnector):
             return
 
         for request_id, request in metadata.request_meta.items():
-            if len(request.dump_block_ids[0]) == 0:
+            if (
+                request_id in self._failure_req_ids
+                or len(request.dump_block_ids[0]) == 0
+            ):
                 continue
 
             ucm_block_ids, vllm_block_ids = self._get_rank_dump_blocks(request)
@@ -3647,7 +3634,33 @@ class UCMLayerWiseConnector(UCMDirectConnector):
             if submitted:
                 self._dumped_layer_ids.add(layer_id)
 
+    def _dspark_draft_layers(self) -> dict[int, str]:
+        speculative = getattr(self._vllm_config, "speculative_config", None)
+        if getattr(speculative, "method", None) != "dspark" or not isinstance(
+            self.kv_cache_layout, MiniMaxM3KVCacheLayout
+        ):
+            return {}
+        target_layers = self.kv_cache_layout.num_hidden_layers
+        return {
+            layer_id: name
+            for name, layer_id in self.layer_name_to_id.items()
+            if layer_id >= target_layers
+        }
+
+    def finish_forward(self) -> None:
+        super().finish_forward()
+        # Draft context KV updates bypass attention hooks. Complete their loads
+        # before the drafter consumes the restored prefix.
+        for layer_id, name in sorted(self._dspark_draft_layers().items()):
+            if self.load_tasks.get(layer_id):
+                self.wait_for_layer_load(name)
+
     def wait_for_save(self) -> None:
+        # ModelRunner V2 defers final saves until after DSpark has populated its
+        # context KV. These layers have no save_kv_layer attention hooks.
+        for layer_id, name in sorted(self._dspark_draft_layers().items()):
+            if layer_id not in self._dumped_layer_ids:
+                self.save_kv_layer(name, None, None)
         wait_for_save_start_ms = time.perf_counter() * 1000
         for pending_dump_task in self._pending_dump_tasks:
             if pending_dump_task.wait_for_save_start_ms <= 0:
@@ -3661,7 +3674,8 @@ class UCMLayerWiseConnector(UCMDirectConnector):
             self._async_dump_req_ids.update(
                 request_id
                 for request_id, request in metadata.request_meta.items()
-                if len(request.dump_block_ids[0]) > 0
+                if request_id not in self._failure_req_ids
+                and len(request.dump_block_ids[0]) > 0
             )
 
         self.dump_total_ptrs = None
@@ -4687,6 +4701,9 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
             **kwargs: additional arguments for the save operation.
         """
         self.connector.save_kv_layer(layer_name, kv_layer, attn_metadata, **kwargs)
+
+    def finish_forward(self) -> None:
+        self.connector.finish_forward()
 
     @_record_connector_interface_duration
     def wait_for_save(self) -> None:
