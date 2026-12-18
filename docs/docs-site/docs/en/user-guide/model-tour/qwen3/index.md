@@ -62,7 +62,6 @@
           storage_backends: /data/ucm/cache
           posix_io_engine: psync
           io_direct: false
-          cache_buffer_capacity_gb: 64
           share_buffer_enable: false
           use_gdr: false
 
@@ -78,7 +77,7 @@
     This configuration enables layerwise transfers, storage health checks and metrics.
 
     - `persist_token_threshold: 0` does not exclude short requests, although reusable data still needs to satisfy cache-block and hybrid-state alignment.
-    - With `share_buffer_enable: false`, each TP worker owns a 64 GiB host buffer. Budget 128 GiB for TP2 plus the rest of the runtime. If initialization reports a larger minimum buffer capacity for the actual KV layout, increase the capacity and provision the corresponding host RAM.
+    - When `cache_rank_capacity_gb` is omitted, each TP worker uses the device default per-rank host-cache budget to compute the shared domain total (for example, `20 GiB` per rank on Ascend A2 gives `40 GiB` for TP2, plus the rest of the runtime). Set `cache_rank_capacity_gb` explicitly and provision corresponding host RAM if you need a different budget or if initialization reports a larger minimum buffer capacity for the actual KV layout.
     - Qwen3.8 uses a hybrid attention layout. UCM needs both attention KV and the matching recurrent state to resume a prefix. Keep the hybrid KV cache manager enabled and set `--mamba-cache-mode align` in the serving command below.
 
     For parameter definitions and defaults, see [Configuration Parameters](../../../reference/config-parameters.md).
@@ -202,7 +201,6 @@
           store_pipeline: "Cache|Posix"
           storage_backends: "/data/ucm/cache"
           io_direct: false
-          cache_buffer_capacity_gb: 64
           posix_capacity_gb: 0
           use_gdr: false
 
@@ -215,7 +213,6 @@
     ```
 
     - `Cache|Posix` transfers KV data through host memory and persists it under `/data/ucm/cache`.
-    - `cache_buffer_capacity_gb: 64` sets the host cache buffer budget.
     - `posix_capacity_gb: 0` disables capacity-based Posix garbage collection; it does not disable filesystem writes.
 
     For parameter definitions, see [Configuration Parameters](../../../reference/config-parameters.md).

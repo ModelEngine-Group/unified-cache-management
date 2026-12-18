@@ -77,7 +77,7 @@ ucm_ec_connector:
     posix_capacity_gb: 10240
     posix_io_engine: "psync"
     posix_data_trans_concurrency: 128
-    cache_buffer_capacity_gb: 32
+    cache_rank_capacity_gb: 3
   encoder_cache_config:
     chunk_bytes_kb: 512
     enable_epd_disaggregate: false
@@ -212,7 +212,7 @@ num_chunks                 = num_full_chunks + (1 if tail_bytes else 0)
 - **StoreV1 组装（`create_ucm_ec_store`）**：
   - `tensor_size_list = [layout.chunk_bytes]`，经 `_get_store_io_sizes(chunk_bytes, chunk_bytes)` 做 4096 字节对齐得到 `shard_size` / `block_size`；
   - `gc_block_size` 经 `_get_store_gc_block_size()` 推导（`YuanRong|Posix` 使用原始 `chunk_bytes`，其余使用对齐后的 `block_size`），仅 `gc_owner`（DP0 Scheduler）开启 `posix_gc_enable=True`；
-  - 注入 `share_buffer_enable=True`、`use_gdr=False`、`local_rank_size = cache_rank_count(parallel_config)`、NUMA 亲和性及分摊后的 `cache_buffer_capacity_gb`（默认 160GB 按本机 DP/Store 分摊），浅拷贝不修改用户 YAML。
+  - 注入 `share_buffer_enable=True`、`use_gdr=False`、`local_rank_size = cache_rank_count(parallel_config)`、NUMA 亲和性及按单卡预算乘以本机 EC worker 数计算的容量，浅拷贝不修改用户 YAML。
 
 ---
 

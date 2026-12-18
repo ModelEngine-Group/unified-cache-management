@@ -231,23 +231,31 @@ def probe_linker(
         pp_rank=parallel.pp_rank,
         pp_size=config.pp_size,
     )
-    # Cache requires at least 2048 shards with its default load reserve.
-    # Summing all entries per layer is a conservative bound for grouped stores.
-    layer_bytes = {}
+    # Cache requires at least 2048 shards per store group with its default load
+    # reserve, plus one usable slot beyond each rank's reserved load slots.
+    rank_count = config.tp_size if group.rank_replicated else 1
+    min_slots = max(2048, rank_count * ((1024 + rank_count - 1) // rank_count + 1))
+    group_layer_bytes: dict[str, dict[int, int]] = {}
     for item in metadata:
+        by_layer = group_layer_bytes.setdefault(item.store_group, {})
         for layer, schema in item.layer_schemas:
-            layer_bytes[layer] = layer_bytes.get(layer, 0) + sum(
-                size for size, _ in schema
-            )
+            by_layer[layer] = by_layer.get(layer, 0) + sum(size for size, _ in schema)
     gib = 1 << 30
-    cache_gib = max(1, (max(layer_bytes.values(), default=0) * 2048 + gib - 1) // gib)
+    min_total_gib = (
+        sum(
+            max(1, (max(by_layer.values(), default=0) * min_slots + gib - 1) // gib)
+            for by_layer in group_layer_bytes.values()
+        )
+        or 1
+    )
+    cache_per_rank_gib = max(1, (min_total_gib + rank_count - 1) // rank_count)
     adapter = UcmDirectStoreAdapter(
         connector_name=config.connector_name,
         module_path=config.connector_module_path,
         store_config={
             "storage_backends": config.storage_backends,
             "store_pipeline": "Cache|Posix",
-            "cache_buffer_capacity_gb": cache_gib,
+            "cache_rank_capacity_gb": cache_per_rank_gib,
         },
         identity=identity,
     )
