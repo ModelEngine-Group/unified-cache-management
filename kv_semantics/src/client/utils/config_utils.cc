@@ -187,6 +187,16 @@ Status KvClientConfig::LoadFromFile(const std::string& configPath, KvClientConfi
                                          "duplicate namespace: " + namespaceName);
                 }
             }
+        } else if (key == "client.enable_offset_mapping") {
+            if (!TryParseConfigBool(value, config.enableOffsetMapping)) {
+                return Status::Error(StatusCode::INVALID_ARGUMENT,
+                                     "invalid client.enable_offset_mapping: " + value);
+            }
+        } else if (key == "client.offset_alignment") {
+            if (!TryParseConfigInteger(value, config.offsetAlignmentBytes)) {
+                return Status::Error(StatusCode::INVALID_ARGUMENT,
+                                     "invalid client.offset_alignment: " + value);
+            }
         } else if (key == "inference.engine") {
             if (value == "vllm_ascend") {
                 config.keyResolution.engine = InferenceEngine::VLLM_ASCEND;
