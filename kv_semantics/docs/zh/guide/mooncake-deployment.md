@@ -223,10 +223,10 @@ EOF
 | `view.config_path`、`transport.asu_ids`、`asu_info.<id>` | 配置 ASU 节点列表与通信端点，客户端与视图文件中的节点 ID 须一致。FAKE 示例中使用 ID `1` 和占位 TCP 端点构造视图；Mooncake 自身的传输协议仍由原 Mooncake 配置决定。 |
 | `transport.device_id` | 本地 ACL 逻辑卡号（如 AICPU 和 FAKE 均优先沿用调用线程已绑定的设备，未绑定时回退到该配置值）。多卡部署时，worker 应在完成本地 NPU 绑定后再初始化 Mooncake Client。 |
 | `transport.fake_backend.*` | 仅 `FAKE` Provider 使用（SDK 直接加载配置时须带 `transport.` 前缀）。`complete_immediately=false` 会在 `path` 下按 `asu-<gnsid>/<key-hash>.bin`（`<gnsid>` 为解析后 namespace 的 `XXH32` 十进制哈希值）实际读写文件，`latency_us` 为模拟延迟微秒数，`worker_threads` 为后台文件 I/O 线程数；设为 `true` 则跳过文件 I/O 且查询始终返回未命中。 |
-| `client.namespace_value_sizes` | ???????????可选项，格式为 `namespace:bytes`（多项用逗号分隔），为需要自动分配接收缓冲区的单对象读取提供固定字节数。推理引擎常规 KV Cache 读写均已指定目标长度，无需配置此项。 |
+| `client.namespace_value_sizes` | 可选项，格式为 `namespace:bytes`（多项用逗号分隔），为需要自动分配接收缓冲区的单对象读取提供固定字节数。推理引擎常规 KV Cache 读写均已指定目标长度，无需配置此项。 |
 | `client.offset_alignment` | 模型布局的偏移对齐字节数，默认 512，设为 0 时保留原始偏移。未配置模型布局时，KVClient 始终保留原始偏移。 |
 
-使用 GLM-5.2 或 GLM-5.3 时，参照 [kv_test_aicpu.conf](../../../kv_test/kv_test_aicpu.conf) 填写与推理引擎一致的模型参数，将 `model.base_kvns` 设为 Mooncake 租户名。KVClient 初始化时自动计算各命名空间的容量，并校验手动填写的对应容量。更换布局或对齐值后，请勿复用旧缓存。
+使用 GLM-5.2 或 GLM-5.3 时，参照 [kv_test_aicpu.conf](../../../kv_test/kv_test_aicpu.conf) 填写与推理引擎一致的模型参数，将 `model.base_kvns` 设为 Mooncake 租户名。KVClient 初始化时自动计算各命名空间的容量。更换布局或对齐值后，请勿复用旧缓存。
 
 vLLM-Ascend v0.30.0 的 GLM-5.2 和 GLM-5.3 使用 SFA 缓存。BF16 和 FP16 的 NoPE 与 RoPE 分别传输。增大 `block_size` 不会使这两个张量合并。
 
