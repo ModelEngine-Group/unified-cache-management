@@ -2135,7 +2135,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             f"load blocks: {total_hit_block_num - wa_hbm_hit_block_num}, "
             f"dump blocks: {len(canonical_hashes) - total_hit_block_num}, "
         )
-        return external_hit_tokens, external_hit_tokens > 0
+        return external_hit_tokens, self.use_prefetch and external_hit_tokens > 0
 
     def update_state_after_alloc(
         self,
@@ -2165,6 +2165,10 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         # Seed the accumulated rows without appending them twice when the
         # load-only metadata is generated below.
         req_meta.vllm_block_ids = block_ids
+        if not self.use_prefetch:
+            # Sync loads follow the regular scheduling path; the seeding and
+            # the rejected-lookup bookkeeping above are all that is needed.
+            return
         async_meta = self._generate_dispatch_meta(
             req_meta,
             0,

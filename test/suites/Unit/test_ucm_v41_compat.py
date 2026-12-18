@@ -1603,6 +1603,7 @@ class UCMV41CompatibilityTest(unittest.TestCase):
             self_obj = types.SimpleNamespace(
                 _pending_async_load_dispatches={},
                 _async_load_req_ids=set(),
+                use_prefetch=True,
                 hash_block_size=32,
                 is_v41_layout=is_v41,
                 persist_token_threshold=persist_threshold,
@@ -1981,6 +1982,7 @@ class UCMV41CompatibilityTest(unittest.TestCase):
                     prefix_replay_tokens=0,
                     _pending_async_load_dispatches={},
                     _async_load_req_ids=set(),
+                    use_prefetch=True,
                     _async_dump_req_ids=set(),
                     hash_block_size=64,
                     transient_group_ids=set(),

@@ -19,11 +19,12 @@ Root fields configure engine integration; fields inside `ucm_connector_config` c
 
 These fields belong at the YAML root. Descriptions identify model- or engine-specific restrictions.
 
-Whole-block UCM, HLA, and HMA connectors load external KV asynchronously at the request level. Workers poll the Store and block to drain a task that's still pending after `ucm_connector_config.timeout_ms`. The polling threshold defaults to 30 seconds, and `0` disables the timeout-triggered wait.
+Whole-block UCM connectors and HLA Direct load external KV asynchronously at the request level by default (CP requires `use_layerwise: false`); HMA (FAWA) connectors enable it with `use_prefetch: true`. Workers poll the Store and block to drain a task that's still pending after `ucm_connector_config.timeout_ms`. The polling threshold defaults to 30 seconds, and `0` disables the timeout-triggered wait.
 
 | Parameter | Required | Type | Value Range | Description |
 | --- | --- | --- | --- | --- |
-| `use_layerwise` | Optional | bool | Default: `true` | Enable layer-wise (per-layer) load/save mode. Recommended `true`; DeepSeek V4 series recommends `false`. |
+| `use_layerwise` | Optional | bool | Default: `true` | Enable layer-wise (per-layer) load/save mode. Recommended `true`; DeepSeek V4 series recommends `false`. Ignored with a warning on fixed-mode connectors (FAWA, hit-ratio Mock) and Lite/monitor paths. |
+| `use_prefetch` | Optional | bool | Default: `false`; `true` for Direct, Mock and HLA Direct, and for CP with `use_layerwise: false` | Request-level prefetch (request-async loading): KV loads are submitted right after HBM block allocation and requests resume once loads finish. Effective for direct-mode connectors (Direct, HLA Direct, FAWA, Mock); layerwise mode and Lite/monitor paths ignore it with a warning. `kv_load_failure_policy='recompute'` requires async loading. |
 | `enable_event_sync` | Optional | bool | Default: `true` | Performance optimization switch. Recommended to enable. |
 | `persist_token_threshold` | Optional | int | `0` | When request length < `persist_token_threshold`, UCM does not process the request. |
 | `wa_dump_block_wise` | Optional | bool | `true` | Only used in FAWA connector. `true`: every block's WA cache is dumped (high frequency); `false`: only dump last block's WA cache of each chunk prefill (low frequency). |
