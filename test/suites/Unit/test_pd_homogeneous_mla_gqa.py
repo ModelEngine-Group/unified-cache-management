@@ -2280,3 +2280,507 @@ def test_fawa_v41_asymmetric_bounded_replay_pd_hits_skips_wa_and_rejects_reverse
     finally:
         d_conn.shutdown()
         p_conn.shutdown()
+
+
+def test_fawa_fa_only_dump_batch_stays_async_on_handle_preemptions_while_unpinned_wa_waits():
+    """FA-only dump batches (dump_batch_id=None, has_unpinned_recyclable_blocks=False)
+    must NOT host-wait on empty handle_preemptions(), whereas unpinned WA batches
+    and explicitly preempted batches MUST host-wait.
+    """
+    from ucm.integration.vllm.hma_connector import (
+        UCMFAWAConnector,
+        UCMFAWAConnectorMetadata,
+    )
+    from ucm.integration.vllm.ucm_connector import UCMWorkerMetadata
+
+    worker = object.__new__(UCMFAWAConnector)
+    worker._dump_batches = []
+    worker._async_dump_req_ids = set()
+    worker._finished_dumping_req_ids = set()
+    worker._connector_worker_meta = UCMWorkerMetadata(is_mla=True)
+    worker.device = None
+    worker._record_counter = lambda *a, **kw: None
+    waited_tasks: list[str] = []
+    worker._rank_consistency = SimpleNamespace(
+        wait_dump=lambda task: waited_tasks.append(task),
+        finish_dump=lambda reqs: None,
+    )
+
+    in_flight_store = SimpleNamespace(check=lambda task: False)
+    fa_task = SimpleNamespace(
+        label="FA", store=in_flight_store, task="fa-task", key_count=2, event_handle=0
+    )
+    wa_unpinned_task = SimpleNamespace(
+        label="WA",
+        store=in_flight_store,
+        task="wa-unpinned",
+        key_count=1,
+        event_handle=0,
+    )
+    wa_pinned_task = SimpleNamespace(
+        label="WA",
+        store=in_flight_store,
+        task="wa-pinned",
+        key_count=1,
+        event_handle=0,
+    )
+
+    # 1) FA-only batch: dump_batch_id=None, has_unpinned_recyclable_blocks=False.
+    worker._register_dump_batch(
+        ("req-fa",), [fa_task], None, has_unpinned_recyclable_blocks=False
+    )
+    worker.handle_preemptions(UCMFAWAConnectorMetadata({}, set(), dump_batch_id=None))
+    assert waited_tasks == []
+    assert len(worker._dump_batches) == 1
+
+    # Explicitly preempting req-fa drains it synchronously.
+    worker.handle_preemptions(
+        UCMFAWAConnectorMetadata({}, {"req-fa"}, dump_batch_id=None)
+    )
+    assert waited_tasks == ["fa-task"]
+    assert worker._dump_batches == []
+
+    # 2) Unpinned WA batch: must host-wait even with empty preempted_req_ids.
+    waited_tasks.clear()
+    worker._register_dump_batch(
+        ("req-wa-unpinned",),
+        [wa_unpinned_task],
+        None,
+        has_unpinned_recyclable_blocks=True,
+    )
+    worker.handle_preemptions(UCMFAWAConnectorMetadata({}, set(), dump_batch_id=None))
+    assert waited_tasks == ["wa-unpinned"]
+    assert worker._dump_batches == []
+
+    # 3) Pinned WA batch: stays async on empty preempted_req_ids.
+    waited_tasks.clear()
+    worker._register_dump_batch(
+        ("req-wa-pinned",),
+        [wa_pinned_task],
+        7,
+        has_unpinned_recyclable_blocks=False,
+    )
+    worker.handle_preemptions(UCMFAWAConnectorMetadata({}, set(), dump_batch_id=None))
+    assert waited_tasks == []
+    assert len(worker._dump_batches) == 1
+
+
+def test_kv_consumer_disables_rank_consistency_and_skips_worker_meta(
+    monkeypatch, tmp_path
+):
+    shared_store = _FakeSharedStore()
+    monkeypatch.setattr(
+        "ucm.integration.vllm.ucm_connector.UcmConnectorFactoryV1.create_connector",
+        lambda name, cfg, mod_path=None: shared_store,
+    )
+    p_cfg = _make_vllm_config(
+        model="/mnt/model/Qwen3-8B",
+        is_mla=False,
+        tp_size=2,
+        block_size=4,
+        kv_role="kv_producer",
+        use_layerwise=True,
+        storage_backend=str(tmp_path),
+        extra_config={"use_consistency_manager": True},
+    )
+    d_cfg = _make_vllm_config(
+        model="/mnt/model/Qwen3-8B",
+        is_mla=False,
+        tp_size=2,
+        block_size=4,
+        kv_role="kv_consumer",
+        use_layerwise=True,
+        use_decode_offload=True,
+        storage_backend=str(tmp_path),
+        extra_config={"use_consistency_manager": True},
+    )
+    p_sched = UCMConnector(p_cfg, KVConnectorRole.SCHEDULER)
+    d_sched = UCMConnector(d_cfg, KVConnectorRole.SCHEDULER)
+    d_worker = UCMConnector(d_cfg, KVConnectorRole.WORKER)
+    try:
+        assert p_sched.connector._rank_consistency.enabled is True
+        assert d_sched.connector._rank_consistency.enabled is False
+        assert d_worker.connector._rank_consistency.enabled is False
+        # Even after a dump finishes on D worker, worker_meta stays None.
+        d_worker.connector._rank_consistency.finish_dump({"req-1"})
+        assert d_worker.build_connector_worker_meta() is None
+    finally:
+        d_worker.shutdown()
+        d_sched.shutdown()
+        p_sched.shutdown()
+
+
+def test_pd_prompt_tail_hash_handoff_skips_prompt_rehash_and_matches_p_keys(
+    monkeypatch, tmp_path
+):
+    """P passes only the last full prompt block hash in kv_transfer_params; D
+    skips O(L) prompt hashing on admission and produces identical decode keys.
+    """
+    from ucm.integration.vllm.hma_connector import UCMFAWAConnector
+    from ucm.integration.vllm.pd_compat import UCM_PD_PROMPT_HASH_PARAM
+
+    shared_store = _FakeSharedStore()
+    monkeypatch.setattr(
+        "ucm.integration.vllm.ucm_connector.UcmConnectorFactoryV1.create_connector",
+        lambda name, cfg, mod_path=None: shared_store,
+    )
+    monkeypatch.setattr(
+        "ucm.integration.vllm.hma_connector.UcmConnectorFactoryV1.create_connector",
+        lambda name, cfg, mod_path=None: shared_store,
+    )
+    monkeypatch.setattr(
+        "ucm.integration.vllm.hma_connector._scheduler_read_block_size",
+        lambda **kwargs: 4096,
+    )
+    monkeypatch.setattr(
+        UCMFAWAConnector,
+        "can_handle_kv_cache_config",
+        classmethod(lambda cls, cfg: cfg is not None),
+    )
+    monkeypatch.setattr(
+        UCMFAWAConnector,
+        "can_handle_ascend_kv_cache_config",
+        classmethod(lambda cls, cfg: cfg is not None),
+    )
+
+    p_kv_cfg = _make_v41_ascend_kv_cache_config(
+        fa_block_size=16, swa_block_size=16, prefix_replay_tokens=16
+    )
+    d_kv_cfg = _make_v41_ascend_kv_cache_config(
+        fa_block_size=16,
+        swa_block_size=16,
+        prefix_replay_tokens=0,
+        swa_bounded_replay=False,
+    )
+    extra = {"load_tokens_threshold": 0, "decode_dump_step_interval": 1}
+    p_cfg = _make_vllm_config(
+        model="/mnt/model/DeepSeek-V4.1",
+        is_mla=True,
+        tp_size=4,
+        block_size=16,
+        kv_role="kv_producer",
+        use_layerwise=False,
+        use_decode_offload=False,
+        storage_backend=[str(tmp_path)],
+        extra_config=extra,
+    )
+    p_cfg.model_config.hf_config = SimpleNamespace(compress_ratios=[1, 0])
+    d_cfg = _make_vllm_config(
+        model="/mnt/model/DeepSeek-V4.1",
+        is_mla=True,
+        tp_size=2,
+        dp_size=2,
+        block_size=16,
+        kv_role="kv_consumer",
+        use_layerwise=False,
+        use_decode_offload=True,
+        storage_backend=[str(tmp_path)],
+        extra_config=extra,
+    )
+    d_cfg.model_config.hf_config = SimpleNamespace(compress_ratios=[1, 0])
+
+    p_conn = UCMConnector(p_cfg, KVConnectorRole.SCHEDULER, p_kv_cfg)
+    d_conn = UCMConnector(d_cfg, KVConnectorRole.SCHEDULER, d_kv_cfg)
+    try:
+        # 5 full prompt blocks + 4 remainder tokens = 84 tokens.
+        prompt_tokens = list(range(1000, 1084))
+        p_req = SimpleNamespace(
+            request_id="handoff-t1",
+            status=None,
+            all_token_ids=list(prompt_tokens),
+            num_tokens=len(prompt_tokens),
+            num_prompt_tokens=len(prompt_tokens),
+            num_computed_tokens=0,
+            kv_transfer_params={"do_remote_decode": True},
+        )
+        assert p_conn.get_num_new_matched_tokens(p_req, 0) == (0, False)
+        p_meta = p_conn.build_connector_meta(
+            SimpleNamespace(
+                scheduled_new_reqs=[
+                    SimpleNamespace(
+                        req_id="handoff-t1",
+                        block_ids=(list(range(10, 16)), list(range(20, 26))),
+                        num_computed_tokens=0,
+                    )
+                ],
+                scheduled_cached_reqs=SimpleNamespace(
+                    req_ids=[],
+                    new_block_ids=[],
+                    resumed_from_preemption=[],
+                    num_computed_tokens=[],
+                ),
+                num_scheduled_tokens={"handoff-t1": len(prompt_tokens)},
+                finished_req_ids=set(),
+                preempted_req_ids=None,
+            )
+        )
+        shared_store.record_dump(p_meta.request_meta["handoff-t1"].dump_keys)
+        _, p_txfer = p_conn.request_finished_all_groups(
+            p_req, (list(range(10, 16)), list(range(20, 26)))
+        )
+        assert p_txfer is not None and UCM_PD_PROMPT_HASH_PARAM in p_txfer
+        assert p_txfer[UCM_PD_PROMPT_HASH_PARAM]["num_blocks"] == 5
+        assert p_txfer[UCM_PD_PROMPT_HASH_PARAM]["block_size"] == 16
+
+        # Spy on D's request_block_hasher: admission must invoke it ZERO times.
+        orig_hasher = d_conn.connector.request_block_hasher
+        hasher_calls: list[tuple[int, int]] = []
+
+        def _spy_hasher(req, prev=None):
+            hasher_calls.append(
+                (len(req.all_token_ids), 0 if prev is None else len(prev))
+            )
+            return orig_hasher(req, prev)
+
+        d_conn.connector.request_block_hasher = _spy_hasher
+        d_req = SimpleNamespace(
+            request_id="handoff-t1",
+            status=None,
+            all_token_ids=list(prompt_tokens),
+            num_tokens=len(prompt_tokens),
+            num_prompt_tokens=len(prompt_tokens),
+            num_computed_tokens=len(prompt_tokens),
+            kv_transfer_params={
+                "do_remote_prefill": True,
+                "remote_engine_id": "p-handoff",
+                **p_txfer,
+            },
+        )
+        assert d_conn.get_num_new_matched_tokens(d_req, 0) == (0, False)
+        assert hasher_calls == []
+        assert len(d_conn.connector.requests_meta["handoff-t1"].ucm_block_ids) == 5
+
+        # Decode 2 more full blocks (30 tokens -> 114 total -> 7 full blocks).
+        d_conn.build_connector_meta(
+            SimpleNamespace(
+                scheduled_new_reqs=[
+                    SimpleNamespace(
+                        req_id="handoff-t1",
+                        block_ids=(list(range(30, 36)), list(range(40, 46))),
+                        num_computed_tokens=len(prompt_tokens),
+                    )
+                ],
+                scheduled_cached_reqs=SimpleNamespace(
+                    req_ids=[],
+                    new_block_ids=[],
+                    resumed_from_preemption=[],
+                    num_computed_tokens=[],
+                ),
+                num_scheduled_tokens={"handoff-t1": 1},
+                finished_req_ids=set(),
+                preempted_req_ids=None,
+            )
+        )
+        d_req.all_token_ids.extend(range(2000, 2030))
+        d_req.num_tokens = len(d_req.all_token_ids)
+        d_meta = d_conn.build_connector_meta(
+            SimpleNamespace(
+                scheduled_new_reqs=[],
+                scheduled_cached_reqs=SimpleNamespace(
+                    req_ids=["handoff-t1"],
+                    new_block_ids=[([36, 37], [46, 47])],
+                    resumed_from_preemption=[False],
+                    num_computed_tokens=[111],
+                ),
+                num_scheduled_tokens={"handoff-t1": 1},
+                finished_req_ids=set(),
+                preempted_req_ids=None,
+            )
+        )
+        # Hasher was called only incrementally from prev_len=5 (not from 0).
+        assert hasher_calls == [(114, 5)]
+        d_dumped = d_meta.request_meta["handoff-t1"].dump_keys
+        assert len(d_dumped) == 2
+        shared_store.record_dump(d_dumped)
+
+        # Turn 2 on P hits all 7 full blocks (112 tokens) -> bit-identical keys.
+        p_req2 = SimpleNamespace(
+            request_id="handoff-t2",
+            status=None,
+            all_token_ids=list(d_req.all_token_ids) + [9991, 9992],
+            num_tokens=len(d_req.all_token_ids) + 2,
+            num_prompt_tokens=len(d_req.all_token_ids) + 2,
+            num_computed_tokens=0,
+        )
+        assert p_conn.get_num_new_matched_tokens(p_req2, 0) == (112, True)
+    finally:
+        d_conn.shutdown()
+        p_conn.shutdown()
+
+
+def test_kv_consumer_fa_decode_dump_coalesces_steps_and_flushes_on_interval_or_finish(
+    monkeypatch, tmp_path
+):
+    """FA-only decode dumps on kv_consumer coalesce across decode_dump_step_interval
+    steps, return empty metadata during cooldown, flush accumulated blocks on
+    interval expiry or request_finished, and never defer active WA dumps.
+    """
+    from ucm.integration.vllm.hma_connector import UCMFAWAConnector
+
+    shared_store = _FakeSharedStore()
+    monkeypatch.setattr(
+        "ucm.integration.vllm.ucm_connector.UcmConnectorFactoryV1.create_connector",
+        lambda name, cfg, mod_path=None: shared_store,
+    )
+    monkeypatch.setattr(
+        "ucm.integration.vllm.hma_connector.UcmConnectorFactoryV1.create_connector",
+        lambda name, cfg, mod_path=None: shared_store,
+    )
+    monkeypatch.setattr(
+        "ucm.integration.vllm.hma_connector._scheduler_read_block_size",
+        lambda **kwargs: 4096,
+    )
+    monkeypatch.setattr(
+        UCMFAWAConnector,
+        "can_handle_kv_cache_config",
+        classmethod(lambda cls, cfg: cfg is not None),
+    )
+    monkeypatch.setattr(
+        UCMFAWAConnector,
+        "can_handle_ascend_kv_cache_config",
+        classmethod(lambda cls, cfg: cfg is not None),
+    )
+
+    kv_cfg = _make_v41_ascend_kv_cache_config(
+        fa_block_size=16, swa_block_size=16, prefix_replay_tokens=16
+    )
+    d_cfg = _make_vllm_config(
+        model="/mnt/model/DeepSeek-V4.1",
+        is_mla=True,
+        tp_size=2,
+        block_size=16,
+        kv_role="kv_consumer",
+        use_layerwise=False,
+        use_decode_offload=True,
+        storage_backend=[str(tmp_path)],
+        extra_config={"decode_dump_step_interval": 4},
+    )
+    d_cfg.model_config.hf_config = SimpleNamespace(compress_ratios=[1, 0])
+    d_conn = UCMConnector(d_cfg, KVConnectorRole.SCHEDULER, kv_cfg)
+    try:
+        assert d_conn.connector.decode_dump_step_interval == 4
+        req = SimpleNamespace(
+            request_id="coal-1",
+            status=None,
+            all_token_ids=list(range(20)),
+            num_tokens=20,
+            num_prompt_tokens=20,
+            num_computed_tokens=20,
+        )
+        assert d_conn.get_num_new_matched_tokens(req, 0) == (0, False)
+        # Admission step (no decode block ready yet -> cooldown stays 0).
+        d_conn.build_connector_meta(
+            SimpleNamespace(
+                scheduled_new_reqs=[
+                    SimpleNamespace(
+                        req_id="coal-1",
+                        block_ids=([10, 11], [20, 21]),
+                        num_computed_tokens=20,
+                    )
+                ],
+                scheduled_cached_reqs=SimpleNamespace(
+                    req_ids=[],
+                    new_block_ids=[],
+                    resumed_from_preemption=[],
+                    num_computed_tokens=[],
+                ),
+                num_scheduled_tokens={"coal-1": 1},
+                finished_req_ids=set(),
+                preempted_req_ids=None,
+            )
+        )
+
+        # Step 1: block 1 completes (32 tokens) -> cooldown==0 flushes immediately.
+        req.all_token_ids.extend(range(20, 34))
+        req.num_tokens = len(req.all_token_ids)
+        m1 = d_conn.build_connector_meta(
+            SimpleNamespace(
+                scheduled_new_reqs=[],
+                scheduled_cached_reqs=SimpleNamespace(
+                    req_ids=["coal-1"],
+                    new_block_ids=[([12], [22])],
+                    resumed_from_preemption=[False],
+                    num_computed_tokens=[31],
+                ),
+                num_scheduled_tokens={"coal-1": 1},
+                finished_req_ids=set(),
+                preempted_req_ids=None,
+            )
+        )
+        assert len(m1.request_meta["coal-1"].dump_keys) == 1
+        assert m1.dump_batch_id is None
+
+        # Steps 2, 3, 4 (cooldown = 3, 2, 1): even as blocks 2 and 3 complete,
+        # metadata stays empty and new block IDs are still accumulated.
+        for step_idx, (tok_end, new_fa, new_wa, comp) in enumerate(
+            [
+                (50, [13], [23], 47),
+                (54, None, None, 51),
+                (66, [14], [24], 63),
+            ],
+            start=2,
+        ):
+            req.all_token_ids.extend(range(len(req.all_token_ids), tok_end))
+            req.num_tokens = len(req.all_token_ids)
+            meta = d_conn.build_connector_meta(
+                SimpleNamespace(
+                    scheduled_new_reqs=[],
+                    scheduled_cached_reqs=SimpleNamespace(
+                        req_ids=["coal-1"],
+                        new_block_ids=[
+                            (new_fa, new_wa) if new_fa is not None else None
+                        ],
+                        resumed_from_preemption=[False],
+                        num_computed_tokens=[comp],
+                    ),
+                    num_scheduled_tokens={"coal-1": 1},
+                    finished_req_ids=set(),
+                    preempted_req_ids=None,
+                )
+            )
+            assert meta.request_meta == {}, f"step {step_idx} should be deferred"
+
+        # Step 5 (cooldown == 0): flushes BOTH accumulated blocks (2 & 3) in one batch.
+        req.all_token_ids.append(66)
+        req.num_tokens = len(req.all_token_ids)
+        m5 = d_conn.build_connector_meta(
+            SimpleNamespace(
+                scheduled_new_reqs=[],
+                scheduled_cached_reqs=SimpleNamespace(
+                    req_ids=["coal-1"],
+                    new_block_ids=[None],
+                    resumed_from_preemption=[False],
+                    num_computed_tokens=[65],
+                ),
+                num_scheduled_tokens={"coal-1": 1},
+                finished_req_ids=set(),
+                preempted_req_ids=None,
+            )
+        )
+        assert len(m5.request_meta["coal-1"].dump_keys) == 2
+
+        # Finishing during cooldown flushes block 4 immediately on next step.
+        req.all_token_ids.extend(range(len(req.all_token_ids), 82))
+        req.num_tokens = len(req.all_token_ids)
+        req.num_computed_tokens = 81
+        delay_free, _ = d_conn.request_finished_all_groups(
+            req, ([10, 11, 12, 13, 14, 15], [20, 21, 22, 23, 24, 25])
+        )
+        assert delay_free is True
+        m6 = d_conn.build_connector_meta(
+            SimpleNamespace(
+                scheduled_new_reqs=[],
+                scheduled_cached_reqs=SimpleNamespace(
+                    req_ids=[],
+                    new_block_ids=[],
+                    resumed_from_preemption=[],
+                    num_computed_tokens=[],
+                ),
+                num_scheduled_tokens={},
+                finished_req_ids={"coal-1"},
+                preempted_req_ids=None,
+            )
+        )
+        assert len(m6.request_meta["coal-1"].dump_keys) == 1
+    finally:
+        d_conn.shutdown()

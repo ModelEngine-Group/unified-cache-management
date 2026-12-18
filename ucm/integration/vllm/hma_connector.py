@@ -24,6 +24,7 @@ except ImportError:  # Older vLLM versions do not expose this helper.
 
 from ucm.integration.vllm.cache_config import configure_cache_capacity
 from ucm.integration.vllm.device import create_device
+from ucm.integration.vllm.pd_compat import seed_hashes_from_pd_prompt_handoff
 from ucm.integration.vllm.request_hasher import RequestHasher
 from ucm.integration.vllm.ucm_connector import (
     KVConnectorTransferResults,
@@ -1966,8 +1967,21 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             ):
                 return 0, False
             assert self.request_block_hasher is not None
+            seeded_hashes = seed_hashes_from_pd_prompt_handoff(
+                request, self.hash_block_size, 1
+            )
             try:
-                canonical_hashes = self.request_block_hasher(request)
+                if seeded_hashes is not None:
+                    if (
+                        len(request.all_token_ids)
+                        >= (len(seeded_hashes) + 1) * self.hash_block_size
+                    ):
+                        seeded_hashes.extend(
+                            self.request_block_hasher(request, seeded_hashes)
+                        )
+                    canonical_hashes = seeded_hashes
+                else:
+                    canonical_hashes = self.request_block_hasher(request)
             except Exception as e:
                 logger.error(
                     f"request {request.request_id} hash error. "
@@ -2409,6 +2423,17 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         use_decode_offload = getattr(self, "use_decode_offload", False)
         is_kv_consumer = getattr(self, "_is_kv_consumer", False)
         num_scheduled_tokens = scheduler_output.num_scheduled_tokens
+        pending_final = getattr(self, "_pending_final_dump_dispatches", None)
+        decode_dump_cooldown = getattr(self, "_decode_dump_cooldown", 0)
+        # Coalesce FA-only decode dumps on kv_consumer across steps so high-rate
+        # decode workloads keep most steps empty; flush immediately when a
+        # finished request already triggers a non-empty dispatch this step.
+        defer_fa_decode_dumps = (
+            is_kv_consumer
+            and use_decode_offload
+            and decode_dump_cooldown > 0
+            and not pending_final
+        )
         for i, request_id in enumerate(scheduled_cached_reqs.req_ids):
             if resume_flags is not None:
                 resumed_from_preemption = resume_flags[i]
@@ -2423,7 +2448,9 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             if not req_meta:
                 continue
             raw_new_block_ids = scheduled_cached_reqs.new_block_ids[i]
-            if not resumed_from_preemption and not self.prefix_replay_tokens:
+            if not resumed_from_preemption and (
+                is_kv_consumer or not self.prefix_replay_tokens
+            ):
                 if not req_meta.vllm_block_ids:
                     req_meta.vllm_block_ids = tuple([] for _ in self.group_metas)
                 if raw_new_block_ids is not None:
@@ -2452,6 +2479,12 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                     if computed_start is None:
                         computed_start = req_meta.token_processed
                     computed_end = computed_start + num_scheduled_tokens[request_id]
+                    if defer_fa_decode_dumps and (
+                        not self.window_group_ids
+                        or not getattr(req_meta, "dump_wa", True)
+                    ):
+                        req_meta.token_processed = computed_end
+                        continue
                     num_hashed = len(req_meta.ucm_block_ids)
                     need_hash = (
                         req_meta.request is not None
@@ -2511,13 +2544,25 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             for request_id, dispatch in requests_dispatch_meta.items()
             if dispatch.dump_keys
         )
-        pending_final = getattr(self, "_pending_final_dump_dispatches", None)
         if pending_final:
             for req_id, dispatch in pending_final.items():
                 requests_dispatch_meta.setdefault(req_id, dispatch)
             pending_final.clear()
 
-        has_wa_dumps = any(
+        step_interval = getattr(self, "decode_dump_step_interval", 1)
+        if is_kv_consumer and use_decode_offload and step_interval > 1:
+            if defer_fa_decode_dumps:
+                self._decode_dump_cooldown = decode_dump_cooldown - 1
+            elif any(
+                dispatch.dump_keys
+                and (
+                    not self.window_group_ids or not getattr(dispatch, "dump_wa", True)
+                )
+                for dispatch in requests_dispatch_meta.values()
+            ):
+                self._decode_dump_cooldown = step_interval - 1
+
+        has_wa_dumps = bool(self.window_group_ids) and any(
             dispatch.dump_keys and dispatch.dump_wa
             for dispatch in requests_dispatch_meta.values()
         )
@@ -3183,7 +3228,14 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         if fa_dump_keys or wa_dump_keys:
             ucmmetrics.update_stats({"save_bytes_total": save_bytes})
 
-        self._register_dump_batch(dump_request_ids, dump_tasks, metadata.dump_batch_id)
+        self._register_dump_batch(
+            dump_request_ids,
+            dump_tasks,
+            metadata.dump_batch_id,
+            has_unpinned_recyclable_blocks=bool(
+                wa_dump_keys and metadata.dump_batch_id is None
+            ),
+        )
 
     def handle_preemptions(
         self, kv_connector_metadata: UCMFAWAConnectorMetadata | set[str]

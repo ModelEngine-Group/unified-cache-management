@@ -4140,7 +4140,12 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                     self._record_counter("connector_dump_submit_errors_total")
 
             self._register_dump_batch(
-                tuple(dump_request_ids), dump_tasks, dump_batch_id
+                tuple(dump_request_ids),
+                dump_tasks,
+                dump_batch_id,
+                has_unpinned_recyclable_blocks=bool(
+                    dump_tasks and dump_batch_id is None
+                ),
             )
         finally:
             self._dump_tasks.clear()
@@ -4944,7 +4949,12 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
         )
         self._async_dump_req_ids.update(dump_request_ids)
         self._register_dump_batch(
-            dump_request_ids, list(self._dump_tasks), dump_batch_id
+            dump_request_ids,
+            list(self._dump_tasks),
+            dump_batch_id,
+            has_unpinned_recyclable_blocks=bool(
+                self._dump_tasks and dump_batch_id is None
+            ),
         )
 
         self._record_load_bytes()

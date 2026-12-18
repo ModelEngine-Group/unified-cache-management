@@ -78,6 +78,11 @@ def hma():
     module = ast.fix_missing_locations(
         ast.Module(body=[future, *nodes], type_ignores=[])
     )
+    pd_compat_ns = runpy.run_path(str(ROOT / "ucm/integration/vllm/pd_compat.py"))
+    seed_hashes_from_pd_prompt_handoff = pd_compat_ns[
+        "seed_hashes_from_pd_prompt_handoff"
+    ]
+
     namespace = {
         "__name__": __name__,
         "dataclass": dataclass,
@@ -88,6 +93,7 @@ def hma():
         "np": np,
         "logger": MagicMock(),
         "ucmmetrics": MagicMock(),
+        "seed_hashes_from_pd_prompt_handoff": seed_hashes_from_pd_prompt_handoff,
         "RequestStatus": SimpleNamespace(
             PREEMPTED="PREEMPTED", FINISHED_ABORTED="FINISHED_ABORTED"
         ),

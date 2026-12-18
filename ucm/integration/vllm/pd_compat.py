@@ -13,6 +13,7 @@ if TYPE_CHECKING:
 _PD_ROLES = ("kv_producer", "kv_consumer")
 _UNSET = "<unset>"
 UCM_PD_SIGNATURE_PARAM = "ucm_pd_signature"
+UCM_PD_PROMPT_HASH_PARAM = "ucm_pd_prompt_hash"
 
 
 def _as_positive_int(value: Any) -> Optional[int]:
@@ -260,13 +261,96 @@ def diff_pd_compat_signatures(
     return diffs
 
 
+def build_pd_prompt_hash_handoff(
+    request: Any,
+    req_meta: Any,
+    block_size: int,
+    cp_world_size: int = 1,
+) -> Optional[dict[str, Any]]:
+    """Build a JSON-safe tail-hash summary of full prompt blocks for P->D handoff.
+
+    Carries only the last full prompt block's hash so the decode node can resume
+    incremental decode hashing in O(1) without rehashing the entire prompt.
+    """
+    if (
+        req_meta is None
+        or block_size <= 0
+        or cp_world_size != 1
+        or getattr(request, "mm_features", None)
+    ):
+        return None
+    ucm_block_ids = getattr(req_meta, "ucm_block_ids", None)
+    if not ucm_block_ids:
+        return None
+    prompt_tokens = getattr(request, "num_prompt_tokens", None)
+    if prompt_tokens is None:
+        prompt_tokens = getattr(request, "num_tokens", 0)
+    prompt_full_blocks = int(prompt_tokens) // block_size
+    if prompt_full_blocks <= 0 or prompt_full_blocks > len(ucm_block_ids):
+        return None
+    last_hash = ucm_block_ids[prompt_full_blocks - 1]
+    if not isinstance(last_hash, (bytes, bytearray)) or not last_hash:
+        return None
+    return {
+        "num_blocks": prompt_full_blocks,
+        "block_size": block_size,
+        "last_hash": bytes(last_hash).hex(),
+    }
+
+
+def seed_hashes_from_pd_prompt_handoff(
+    request: Any,
+    block_size: int,
+    cp_world_size: int = 1,
+) -> Optional[list[bytes]]:
+    """Reconstruct a placeholder prompt-hash prefix ending at P's tail block hash.
+
+    Decode nodes never load or dump prompt blocks `[0, num_blocks)`, and
+    `RequestHasher.make_request_block_hasher` only reads `len(prev)` and
+    `prev[-1]` when extending the hash chain into decode blocks.
+    """
+    if block_size <= 0 or cp_world_size != 1 or getattr(request, "mm_features", None):
+        return None
+    params = getattr(request, "kv_transfer_params", None)
+    if not isinstance(params, Mapping):
+        return None
+    handoff = params.get(UCM_PD_PROMPT_HASH_PARAM)
+    if not isinstance(handoff, Mapping):
+        return None
+    if handoff.get("block_size") != block_size:
+        return None
+    prompt_tokens = getattr(request, "num_prompt_tokens", None)
+    if prompt_tokens is None:
+        prompt_tokens = getattr(request, "num_tokens", 0)
+    expected_blocks = int(prompt_tokens) // block_size
+    num_blocks = handoff.get("num_blocks")
+    if (
+        not isinstance(num_blocks, int)
+        or isinstance(num_blocks, bool)
+        or num_blocks <= 0
+        or num_blocks != expected_blocks
+    ):
+        return None
+    last_hash_hex = handoff.get("last_hash")
+    if not isinstance(last_hash_hex, str) or not last_hash_hex:
+        return None
+    try:
+        last_hash = bytes.fromhex(last_hash_hex)
+    except ValueError:
+        return None
+    if not last_hash:
+        return None
+    return [b""] * (num_blocks - 1) + [last_hash]
+
+
 def attach_pd_signature_to_txfer_params(
     request: Any,
     txfer_params: Optional[dict[str, Any]],
     local_signature: Optional[Mapping[str, Any]],
     is_kv_consumer: bool,
+    prompt_hash_handoff: Optional[Mapping[str, Any]] = None,
 ) -> Optional[dict[str, Any]]:
-    """Attach UCM's P/D signature on remote-decode prefill responses."""
+    """Attach UCM's P/D signature and optional prompt tail hash on remote-decode responses."""
     if is_kv_consumer or local_signature is None:
         return txfer_params
     req_params = getattr(request, "kv_transfer_params", None)
@@ -274,6 +358,8 @@ def attach_pd_signature_to_txfer_params(
         return txfer_params
     merged = dict(txfer_params) if txfer_params is not None else {}
     merged[UCM_PD_SIGNATURE_PARAM] = dict(local_signature)
+    if prompt_hash_handoff is not None:
+        merged[UCM_PD_PROMPT_HASH_PARAM] = dict(prompt_hash_handoff)
     return merged
 
 

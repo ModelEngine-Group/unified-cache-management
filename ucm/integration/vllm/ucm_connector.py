@@ -63,9 +63,11 @@ from ucm.integration.vllm.pd_compat import (
     UCM_PD_SIGNATURE_PARAM,
     attach_pd_signature_to_txfer_params,
     build_pd_compat_signature,
+    build_pd_prompt_hash_handoff,
     diff_pd_compat_signatures,
     ensure_multi_connector_txfer_params_merge,
     resolve_pd_role,
+    seed_hashes_from_pd_prompt_handoff,
     validate_pd_peer_topology,
 )
 from ucm.integration.vllm.rank_consistency import RankConsistencyManager
@@ -1665,9 +1667,12 @@ class DumpBatch:
 
     request_ids: tuple[str, ...]
     tasks: list[Any]
-    # None means recyclable blocks (FAWA window / HLA state) are not pinned,
-    # so handle_preemptions must host-wait before vLLM can reuse those blocks.
     dump_batch_id: Optional[int] = None
+    # True only when this batch dumps recyclable blocks (FAWA window / HLA state)
+    # without block-pool pinning, so handle_preemptions must host-wait before
+    # vLLM can recycle those blocks on the next step. FA-only batches leave this
+    # False so they stay fully async unless explicitly preempted.
+    has_unpinned_recyclable_blocks: bool = False
 
 
 @dataclass
@@ -1848,16 +1853,30 @@ class UCMDirectConnector(KVConnectorBase_V1):
             )
             self._connector_worker_meta = UCMWorkerMetadata(is_mla=self.is_mla)
 
+        # Decode nodes (kv_consumer) never perform external lookups or loads, so
+        # cross-rank missing-block tracking and worker->scheduler dump_succeeded
+        # reporting are unused overhead on D.
         self._rank_consistency = RankConsistencyManager(
             is_scheduler=role == KVConnectorRole.SCHEDULER,
-            use_consistency_manager=self._consistency_manager_enabled(
-                self.launch_config, self.is_mla
+            use_consistency_manager=(
+                not self._is_kv_consumer
+                and self._consistency_manager_enabled(self.launch_config, self.is_mla)
             ),
         )
 
         self.persist_token_threshold = self.launch_config.get(
             "persist_token_threshold", 0
         )
+        self.decode_dump_step_interval = max(
+            1,
+            int(
+                self.launch_config.get(
+                    "decode_dump_step_interval",
+                    8 if self._is_kv_consumer else 1,
+                )
+            ),
+        )
+        self._decode_dump_cooldown = 0
         decode_offload_configured = bool(
             self.launch_config.get("use_decode_offload", False)
         )
@@ -2261,8 +2280,21 @@ class UCMDirectConnector(KVConnectorBase_V1):
                 return 0, False
             if request.request_id not in self.requests_meta:
                 assert self.request_block_hasher is not None
+                seeded_hashes = seed_hashes_from_pd_prompt_handoff(
+                    request, self.block_size, self.cp_world_size
+                )
                 try:
-                    ucm_block_ids = self.request_block_hasher(request)
+                    if seeded_hashes is not None:
+                        if (
+                            len(request.all_token_ids)
+                            >= (len(seeded_hashes) + 1) * self.block_size
+                        ):
+                            seeded_hashes.extend(
+                                self.request_block_hasher(request, seeded_hashes)
+                            )
+                        ucm_block_ids = seeded_hashes
+                    else:
+                        ucm_block_ids = self.request_block_hasher(request)
                 except Exception as e:
                     logger.error(
                         f"request {request.request_id} hash error. "
@@ -2546,7 +2578,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
             ]
             load_vllm_block_ids = vllm_block_ids[hbm_hit_block_num:total_hit_block_num]
 
-        if self.use_decode_offload and req_meta.request is not None:
+        if getattr(self, "use_decode_offload", False) and req_meta.request is not None:
             request = req_meta.request
             next_hash_tokens = (
                 len(ucm_block_ids) // self.cp_world_size + 1
@@ -2655,11 +2687,22 @@ class UCMDirectConnector(KVConnectorBase_V1):
         # 3. decode stage: skip dispatch allocation unless a block boundary is crossed
         scheduled_cached_reqs = scheduler_output.scheduled_cached_reqs
         is_kv_consumer = getattr(self, "_is_kv_consumer", False)
-        use_decode_offload = self.use_decode_offload
-        block_size = self.block_size
-        cp_world_size = self.cp_world_size
-        num_scheduled_tokens = scheduler_output.num_scheduled_tokens
+        use_decode_offload = getattr(self, "use_decode_offload", False)
+        block_size = getattr(self, "block_size", 0)
+        cp_world_size = getattr(self, "cp_world_size", 1)
+        num_scheduled_tokens = getattr(scheduler_output, "num_scheduled_tokens", None)
         requests_meta_get = self.requests_meta.get
+        pending_final = getattr(self, "_pending_final_dump_dispatches", None)
+        decode_dump_cooldown = getattr(self, "_decode_dump_cooldown", 0)
+        # Coalesce kv_consumer decode dumps across steps to keep most high-rate
+        # decode steps empty; flush immediately when a finished request already
+        # requires a non-empty dispatch this step.
+        defer_decode_dumps = (
+            is_kv_consumer
+            and use_decode_offload
+            and decode_dump_cooldown > 0
+            and not pending_final
+        )
 
         if not isinstance(scheduled_cached_reqs, list):
             # >= 0.9.2
@@ -2732,6 +2775,11 @@ class UCMDirectConnector(KVConnectorBase_V1):
                             next_processed = (
                                 prev_processed + num_scheduled_tokens[request_id]
                             )
+                            if defer_decode_dumps:
+                                if new_block_ids:
+                                    req_meta.vllm_block_ids.extend(new_block_ids)
+                                req_meta.token_processed = next_processed
+                                continue
                             hashed_blocks = len(req_meta.ucm_block_ids) // cp_world_size
                             if (
                                 len(request.all_token_ids)
@@ -2792,6 +2840,11 @@ class UCMDirectConnector(KVConnectorBase_V1):
                             next_processed = (
                                 prev_processed + num_scheduled_tokens[request_id]
                             )
+                            if defer_decode_dumps:
+                                if new_block_ids:
+                                    req_meta.vllm_block_ids.extend(new_block_ids)
+                                req_meta.token_processed = next_processed
+                                continue
                             hashed_blocks = len(req_meta.ucm_block_ids) // cp_world_size
                             if (
                                 len(req_obj.all_token_ids)
@@ -2831,7 +2884,6 @@ class UCMDirectConnector(KVConnectorBase_V1):
 
         self._track_async_dump_requests(requests_dispatch_meta)
 
-        pending_final = getattr(self, "_pending_final_dump_dispatches", None)
         if pending_final:
             # Final dumps were already registered with delay_free_blocks=True in
             # request_finished(); merge after _track_async_dump_requests so the
@@ -2839,6 +2891,13 @@ class UCMDirectConnector(KVConnectorBase_V1):
             for req_id, dispatch in pending_final.items():
                 requests_dispatch_meta.setdefault(req_id, dispatch)
             pending_final.clear()
+
+        step_interval = getattr(self, "decode_dump_step_interval", 1)
+        if is_kv_consumer and use_decode_offload and step_interval > 1:
+            if defer_decode_dumps:
+                self._decode_dump_cooldown = decode_dump_cooldown - 1
+            elif requests_dispatch_meta:
+                self._decode_dump_cooldown = step_interval - 1
 
         return UCMConnectorMetadata(
             requests_dispatch_meta,
@@ -3277,6 +3336,8 @@ class UCMDirectConnector(KVConnectorBase_V1):
         request_ids: tuple[str, ...],
         tasks: list[Any],
         dump_batch_id: Optional[int],
+        *,
+        has_unpinned_recyclable_blocks: Optional[bool] = None,
     ) -> None:
         """Track a step's submitted async dump tasks on the worker.
 
@@ -3284,7 +3345,19 @@ class UCMDirectConnector(KVConnectorBase_V1):
         for a report from every worker, including a rank whose slice is empty.
         """
         if tasks or dump_batch_id is not None:
-            self._dump_batches.append(DumpBatch(request_ids, tasks, dump_batch_id))
+            unpinned_recyclable = (
+                dump_batch_id is None
+                if has_unpinned_recyclable_blocks is None
+                else has_unpinned_recyclable_blocks
+            )
+            self._dump_batches.append(
+                DumpBatch(
+                    request_ids,
+                    tasks,
+                    dump_batch_id,
+                    unpinned_recyclable,
+                )
+            )
 
     def _reap_dump_batches(
         self,
@@ -3297,15 +3370,15 @@ class UCMDirectConnector(KVConnectorBase_V1):
         Batches are polled unless ``wait_all`` is True or ``preempted_req_ids``
         is given. The preemption hook passes it right before vLLM may reuse
         freed blocks, so a batch is host-waited there if it holds a preempted
-        request, whose blocks are freed at once, or if its recyclable blocks
-        are not pinned. Dump failures are logged and counted instead of raised.
+        request, whose blocks are freed at once, or if it holds unpinned
+        recyclable blocks. Dump failures are logged and counted instead of raised.
         """
         in_flight_batches: list[DumpBatch] = []
         for batch in self._dump_batches:
             host_wait = wait_all or (
                 preempted_req_ids is not None
                 and (
-                    batch.dump_batch_id is None
+                    batch.has_unpinned_recyclable_blocks
                     or not preempted_req_ids.isdisjoint(batch.request_ids)
                 )
             )
@@ -5455,6 +5528,12 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
         request: "Request",
         block_ids: tuple[list[int], ...],
     ) -> tuple[bool, dict[str, object] | None]:
+        requests_meta = getattr(self.connector, "requests_meta", None)
+        req_meta = (
+            requests_meta.get(request.request_id)
+            if isinstance(requests_meta, dict)
+            else None
+        )
         if isinstance(self.connector, SupportsHMA):
             delay_free, txfer_params = self.connector.request_finished_all_groups(
                 request, block_ids
@@ -5465,11 +5544,18 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
             )
         else:
             delay_free, txfer_params = self.connector.request_finished(request, [])
+        prompt_hash_handoff = build_pd_prompt_hash_handoff(
+            request,
+            req_meta,
+            self.get_block_size(),
+            getattr(self.connector, "cp_world_size", 1),
+        )
         txfer_params = attach_pd_signature_to_txfer_params(
             request,
             txfer_params,
             getattr(self, "_pd_signature", None),
             getattr(self.connector, "_is_kv_consumer", False),
+            prompt_hash_handoff=prompt_hash_handoff,
         )
         return delay_free, txfer_params
 
@@ -5479,12 +5565,25 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
         request: "Request",
         block_ids: list[int],
     ) -> tuple[bool, dict[str, object] | None]:
+        requests_meta = getattr(self.connector, "requests_meta", None)
+        req_meta = (
+            requests_meta.get(request.request_id)
+            if isinstance(requests_meta, dict)
+            else None
+        )
         delay_free, txfer_params = self.connector.request_finished(request, block_ids)
+        prompt_hash_handoff = build_pd_prompt_hash_handoff(
+            request,
+            req_meta,
+            self.get_block_size(),
+            getattr(self.connector, "cp_world_size", 1),
+        )
         txfer_params = attach_pd_signature_to_txfer_params(
             request,
             txfer_params,
             getattr(self, "_pd_signature", None),
             getattr(self.connector, "_is_kv_consumer", False),
+            prompt_hash_handoff=prompt_hash_handoff,
         )
         return delay_free, txfer_params
 

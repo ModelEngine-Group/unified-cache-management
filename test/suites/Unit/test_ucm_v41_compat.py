@@ -1675,7 +1675,7 @@ class UCMV41CompatibilityTest(unittest.TestCase):
                         request_meta={"req": request}, dump_batch_id=None
                     ),
                     _reap_dump_batches=lambda: None,
-                    _register_dump_batch=lambda *_args: None,
+                    _register_dump_batch=lambda *_args, **_kwargs: None,
                     _get_mla_dump_slice=lambda start, rank=rank, size=tp_size: slice(
                         (rank - start) % size, None, size
                     ),
