@@ -1656,6 +1656,7 @@ class UCMWorkerMetadata(KVConnectorWorkerMetadata):
     missing_reqs: set[str] = field(default_factory=set)
     missing_blocks: set[bytes] = field(default_factory=set)
     dump_succeeded_blocks: set[bytes] = field(default_factory=set)
+    dump_failed_blocks: set[bytes] = field(default_factory=set)
     # Per-stage dump success while aggregating: a flat set cannot fold per stage.
     dump_succeeded_by_stage: dict[int, set[bytes]] = field(default_factory=dict)
     # Pipeline layer IDs (e.g. "pipeline/0:PosixStore") locally unhealthy on any worker.
@@ -1669,6 +1670,9 @@ class UCMWorkerMetadata(KVConnectorWorkerMetadata):
         self.missing_reqs.add(req_id)
         self.missing_blocks.update(rank0_block_ids)
 
+    def fresh(self) -> "UCMWorkerMetadata":
+        return type(self)(is_mla=self.is_mla)
+
     def aggregate(self, other: Any) -> Any:
         assert isinstance(other, UCMWorkerMetadata)
         assert self.is_mla == other.is_mla
@@ -1676,6 +1680,7 @@ class UCMWorkerMetadata(KVConnectorWorkerMetadata):
         self.load_failed_reqs.update(other.load_failed_reqs)
         self.missing_reqs.update(other.missing_reqs)
         self.missing_blocks.update(other.missing_blocks)
+        self.dump_failed_blocks.update(other.dump_failed_blocks)
         self.unhealthy_layers.update(other.unhealthy_layers)
         # Every PP stage reports the same keys (data is isolated by directory),
         # so each rule below spans all stages. Stages that dump disjoint keys
@@ -3141,7 +3146,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
         self._connector_worker_meta.unhealthy_layers = unhealthy_layers
         self._rank_consistency.update_worker_meta(self._connector_worker_meta)
         meta = self._connector_worker_meta
-        self._connector_worker_meta = type(meta)(is_mla=meta.is_mla)
+        self._connector_worker_meta = meta.fresh()
         meta.pp_rank = get_pp_group().rank_in_group
         return meta
 
