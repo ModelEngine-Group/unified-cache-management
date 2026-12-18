@@ -473,6 +473,20 @@ class UcmDirectLinker(UnifiedCacheLinker):
             result.set_result(True)
             self._offload_results.append(result)
             return True
+
+        plan = self._build_dump_plan(transfers, result)
+        if plan is None:
+            return False
+        if self._uses_group_dump:
+            self._pending_group_dumps.append(plan)
+        elif plan.failed:
+            result.set_result(False)
+        else:
+            self._queue_prepared_dump(plan, self._prepare_dump_window(plan, plan.keys))
+        self._offload_results.append(result)
+        return True
+
+    def _build_dump_plan(self, transfers, result):
         prepared = []
         full_keys = b""
         eligible = False
@@ -501,7 +515,7 @@ class UcmDirectLinker(UnifiedCacheLinker):
             plan_failed = True
 
         if not eligible and not plan_failed and self._cache_group is None:
-            return False
+            return None
         # A rank that cannot resolve the logical transfer still reports its
         # failure through the wrapper so all ranks advance the same batch.
         plan_failed |= (
@@ -526,15 +540,7 @@ class UcmDirectLinker(UnifiedCacheLinker):
             keys = full_keys
         else:
             keys = b"".join(section_keys for _, _, _, section_keys in prepared)
-        plan = _DumpPlan(prepared, events, result, keys, plan_failed, signature)
-        if self._uses_group_dump:
-            self._pending_group_dumps.append(plan)
-        elif plan_failed:
-            result.set_result(False)
-        else:
-            self._queue_prepared_dump(plan, self._prepare_dump_window(plan, keys))
-        self._offload_results.append(result)
-        return True
+        return _DumpPlan(prepared, events, result, keys, plan_failed, signature)
 
     @property
     def _uses_group_dump(self):
@@ -599,7 +605,7 @@ class UcmDirectLinker(UnifiedCacheLinker):
             if 0 not in mask:
                 mask = None
             accepted = plan.apply_mask(mask)
-            if self._uses_group_dump or self._replicated_group_dump:
+            if self._cache_group is not None:
                 plan.result.reserved_keys = accepted
             return None, mask
         return None, None
@@ -801,34 +807,32 @@ class UcmDirectLinker(UnifiedCacheLinker):
     def pop_completed_offload(self):
         result = self._offload_results.popleft()
         success = result.result()
-        if self._coordinated_puts:
-            if self._uses_group_dump or self._dump_cp_group is not None:
-                # The non-PP wrapper agrees on the completed prefix before pop.
-                # It reduces these return values again to publish the nodes.
-                verdict = torch.tensor([success], dtype=torch.int, device="cpu")
-                if self._dump_cp_group is not None:
-                    dist.all_reduce(
-                        verdict, op=dist.ReduceOp.MIN, group=self._dump_cp_group
-                    )
-                if self._uses_group_dump:
-                    dist.reduce(
-                        verdict,
-                        dst=dist.get_global_rank(self._cache_group, 0),
-                        op=dist.ReduceOp.MIN,
-                        group=self._cache_group,
-                    )
-                    if not self._owns_scheduler:
-                        return success
-                success = bool(verdict.item())
-            return self._finish_coordinated_dump(result, success)
-        if self._replicated_group_dump:
+        if self._uses_group_dump or self._dump_cp_group is not None:
+            success = self._reduce_dump_success(success)
+        if self._coordinated_puts or self._replicated_group_dump:
             return self._finish_coordinated_dump(result, success)
         for keys, written in result.write_results:
             success &= self._finish_dump_window(keys, written, result.batch_id)
         return success
 
+    def _reduce_dump_success(self, success):
+        # The wrapper reduces final results after the owner closes the window.
+        verdict = torch.tensor([success], dtype=torch.int, device="cpu")
+        if self._dump_cp_group is not None:
+            dist.all_reduce(verdict, op=dist.ReduceOp.MIN, group=self._dump_cp_group)
+        if self._uses_group_dump:
+            dist.reduce(
+                verdict,
+                dst=dist.get_global_rank(self._cache_group, 0),
+                op=dist.ReduceOp.MIN,
+                group=self._cache_group,
+            )
+            if not self._owns_scheduler:
+                return success
+        return bool(verdict.item())
+
     def _finish_coordinated_dump(self, result, success):
-        if self._uses_group_dump or self._replicated_group_dump:
+        if self._cache_group is not None:
             if result.reserved_keys:
                 return self._finish_dump_window(
                     result.reserved_keys, success, result.batch_id

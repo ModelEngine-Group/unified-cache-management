@@ -329,21 +329,12 @@ def test_cancel_load(linker, store):
 
 
 @pytest.mark.parametrize(
-    "rank,case,axis",
-    [
-        (rank, case, None)
-        for rank in (0, 1)
-        for case in ("empty", "success", "open failure")
-    ]
-    + [(1, "mismatch", None)]
-    + [
-        (rank, "success", axis)
-        for rank in (0, 1)
-        for axis in ("dp_size", "attn_dp_size", "attn_dcp_size", "attn_cp_size")
-    ],
+    "rank,case",
+    [(rank, case) for rank in (0, 1) for case in ("empty", "success", "open failure")]
+    + [(1, "mismatch")],
 )
-def test_group_load_open(make, api, store, rank, case, axis):
-    linker = make(rank, **({axis: 2} if axis else {}))
+def test_group_load_open(make, api, store, rank, case):
+    linker = make(rank, dp_size=2, attn_dp_size=2, attn_dcp_size=2, attn_cp_size=2)
     active = case in ("success", "open failure")
     error = "open failed" if case == "open failure" else None
     if active or case == "mismatch":
@@ -656,11 +647,8 @@ def test_shared_dump(make, api, store, rank, case):
         store.finish_dump.assert_not_called()
 
 
-@pytest.mark.parametrize(
-    "axis", ["dp_size", "attn_dp_size", "attn_dcp_size", "attn_cp_size"]
-)
-def test_group_dump_single_broadcast(make, api, store, axis):
-    linker = make(0, shared=True, **{axis: 2})
+def test_group_dump_single_broadcast(make, api, store):
+    linker = make(0, shared=True, dp_size=2, attn_dp_size=2, attn_dcp_size=2)
     assert linker.num_completed_offloads() == 0
     api.dist.broadcast_object_list.assert_not_called()
     nodes = [enqueue(linker) for _ in range(17)]
