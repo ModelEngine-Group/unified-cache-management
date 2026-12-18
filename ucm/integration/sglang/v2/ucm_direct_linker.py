@@ -101,8 +101,9 @@ class UcmDirectLinker(UnifiedCacheLinker):
         # replica's cache axes (TP, attention TP, attention CP, PP) must run
         # on one host. Enforcement is deferred: cross-node cache groups are
         # not supported yet and may misbehave.
+        kvcache = params.token_to_kv_pool_allocator.get_kvcache()
         pool_group = resolve_hybrid_device_pool_group(
-            kvcache=params.token_to_kv_pool_allocator.get_kvcache(),
+            kvcache=kvcache,
             page_size=self.page_size,
             params=params,
             components=components,
@@ -169,9 +170,19 @@ class UcmDirectLinker(UnifiedCacheLinker):
         )
         self.layer_done_counter = LayerWiseLoadCounter(self.layout.num_layers)
         if PoolName.MAMBA in self.pools:
-            params.req_to_token_pool.register_layer_transfer_counter(
-                self.layer_done_counter
+            register = getattr(
+                params.req_to_token_pool, "register_layer_transfer_counter", None
             )
+            if callable(register):
+                register(self.layer_done_counter)
+            elif not callable(
+                getattr(kvcache, "register_layer_transfer_counter", None)
+            ):
+                raise RuntimeError(
+                    "SGLang provides no layer transfer counter registration"
+                )
+            # Newer SGLang registers the KV pool and configures the Mamba
+            # layer router in its cache registry after constructing the linker.
         self._pending_loads = {}
         self._load_batches = {}
         self._group_load_windows = {}

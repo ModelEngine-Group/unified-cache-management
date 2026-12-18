@@ -176,7 +176,7 @@ def store():
 
 @pytest.fixture
 def make(api, store, request):
-    def build(rank=None, shared=False, mamba=False, **parallel):
+    def build(rank=None, shared=False, mamba=False, legacy_counter=True, **parallel):
         layout = section(shared=shared)
         layout.num_layers = 1
         layout.section_sizes = {"FA": 8192}
@@ -195,7 +195,7 @@ def make(api, store, request):
             pp_size=parallel.get("pp_size", 1),
             attn_cp_rank=0,
             attn_cp_size=parallel.get("attn_cp_size", 1),
-            req_to_token_pool=Mock(),
+            req_to_token_pool=Mock() if legacy_counter else SimpleNamespace(),
             token_to_kv_pool_allocator=SimpleNamespace(get_kvcache=lambda: layout),
         )
         api.get_parallel = lambda: SimpleNamespace(**parallel)
@@ -207,7 +207,9 @@ def make(api, store, request):
         linker.record_transfer_ready = Mock(
             return_value=SimpleNamespace(indices_ready=Mock(), forward_done=None)
         )
-        linker.registration = params.req_to_token_pool.register_layer_transfer_counter
+        linker.registration = getattr(
+            params.req_to_token_pool, "register_layer_transfer_counter", None
+        )
 
         def cleanup():
             store.auto_finish = True
@@ -246,6 +248,12 @@ def test_cache_domains_and_mamba_counter(make, store):
         domains.append(store.facts["unique_id"])
     assert domains[0] == domains[1]
     assert len(set(domains)) == 3
+
+
+def test_mamba_counter_registration_deferred_to_sglang_registry(make):
+    linker = make(mamba=True, legacy_counter=False)
+    assert linker.layer_done_counter is not None
+    linker.layout.register_layer_transfer_counter.assert_not_called()
 
 
 @pytest.mark.parametrize("boundary", [-1, 0, 1])
