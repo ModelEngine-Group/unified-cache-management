@@ -238,7 +238,7 @@ Model offset mapping is disabled by default. When disabled, KVClient ignores `mo
 
 With mapping enabled, `client.offset_alignment` sets the alignment of each slice start in bytes (default 512). Setting it to 0 preserves the original offsets while retaining namespace size calculation and slice boundary checks.
 
-For GLM-5.2 and GLM-5.3, match the model settings in [kv_test_aicpu.conf](../../../kv_test/kv_test_aicpu.conf) to your engine configuration and set `model.base_kvns` to the Mooncake tenant name. KVClient computes namespace sizes at initialization. Do not reuse cached data after changing the layout or alignment.
+When enabling offset mapping, match the model settings in [kv_test_aicpu.conf](../../../kv_test/kv_test_aicpu.conf) to your engine configuration and set `model.base_kvns` to the Mooncake tenant name. KVClient computes namespace sizes at initialization. Do not reuse cached data after changing the layout or alignment.
 
 ## 5. Enabling ExternalStore and Starting the Service
 
