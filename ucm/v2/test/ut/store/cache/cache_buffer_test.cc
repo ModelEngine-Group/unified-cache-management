@@ -1097,13 +1097,15 @@ TEST_F(CacheBufferTest, RebuildsStayTransparentToConcurrentReaders)
     ASSERT_TRUE(scheduler.PrepareLoad(survivor).Success());
 
     std::atomic<bool> stop{false};
+    std::atomic<int> misses{0};
     std::vector<std::thread> readers;
     for (int i = 0; i < kReaders; ++i) {
         readers.emplace_back([&] {
             while (!stop.load()) {
                 auto acquired = worker.AcquireLoad(survivor);
                 if (!acquired.HasValue()) {
-                    continue; /* a transient miss during a rebuild is legal */
+                    ++misses; /* FindSlot rides rebuilds out: never legal */
+                    continue;
                 }
                 LoadHandle handle = *acquired;
                 EXPECT_EQ(handle.GetState(), HandleState::Ready);
@@ -1120,12 +1122,63 @@ TEST_F(CacheBufferTest, RebuildsStayTransparentToConcurrentReaders)
     stop.store(true);
     for (auto& reader : readers) { reader.join(); }
 
+    /* The pinned survivor survives every rebuild: no miss is legal. */
+    EXPECT_EQ(misses.load(), 0);
+
     /* With the churn over, the survivor is found with its data intact. */
     auto finalAcquire = worker.AcquireLoad(survivor);
     ASSERT_TRUE(finalAcquire.HasValue());
     EXPECT_EQ(finalAcquire->GetState(), HandleState::Ready);
     EXPECT_EQ(std::memcmp(finalAcquire->Data(), pattern.data(), kSlotSize), 0);
     ASSERT_TRUE(scheduler.FinishLoad(survivor, true).Success());
+}
+
+TEST_F(CacheBufferTest, ExistWaitsOutAnInFlightRebuild)
+{
+    SetUpPool(8, kSlotSize);
+    auto created = CacheBuffer::Create(meta_, data_, 8, kSlotSize);
+    ASSERT_TRUE(created.HasValue());
+    CacheBuffer& scheduler = *created;
+    auto attached = CacheBuffer::Open(meta_, data_);
+    ASSERT_TRUE(attached.HasValue());
+    CacheBuffer& worker = *attached;
+
+    /* One published key, one absent: absence demands a quiescent table. */
+    const BlockId present = KeyOf(3);
+    Publish(scheduler, worker, present);
+    const BlockId absent = KeyOf(4);
+
+    /* The header epoch word, as the churn test reads it. */
+    auto* headerEpoch = reinterpret_cast<std::atomic<uint64_t>*>(meta_ + sizeof(uint64_t));
+    ASSERT_EQ(headerEpoch->load(std::memory_order_relaxed), 0);
+    headerEpoch->store(1, std::memory_order_release); /* odd: table in flux */
+
+    /* A hit is immediate even mid-rebuild: it never consults the epoch. */
+    EXPECT_TRUE(worker.Exist(present));
+
+    std::atomic<bool> flipPending{false};
+    std::thread rebuilder([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds{100});
+        /* Released before the flip: seeing the quiescent epoch implies
+         * seeing the flag. */
+        flipPending.store(true, std::memory_order_release);
+        headerEpoch->store(2, std::memory_order_release); /* even: quiescent */
+    });
+
+    /* The absent verdict waits the window out: it lands with the flip,
+     * never before it. */
+    const auto start = std::chrono::steady_clock::now();
+    EXPECT_FALSE(worker.Exist(absent));
+    EXPECT_GE(std::chrono::duration_cast<std::chrono::milliseconds>(
+                  std::chrono::steady_clock::now() - start)
+                  .count(),
+              50);
+    EXPECT_TRUE(flipPending.load(std::memory_order_acquire));
+    rebuilder.join();
+
+    /* The window is over: both verdicts are immediate again. */
+    EXPECT_TRUE(worker.Exist(present));
+    EXPECT_FALSE(worker.Exist(absent));
 }
 
 TEST_F(CacheBufferTest, StaleOwnerCannotCorruptTheNextRound)
