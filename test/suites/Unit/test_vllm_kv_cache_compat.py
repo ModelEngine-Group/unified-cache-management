@@ -24,7 +24,9 @@ def connector_methods(module, names, **namespace):
             methods.append(node)
     source = ast.Module(body=methods, type_ignores=[])
     # Only the selected definitions from the repository's connector files.
-    exec("from __future__ import annotations\n" + ast.unparse(source), namespace)  # noqa: S102
+    exec(
+        "from __future__ import annotations\n" + ast.unparse(source), namespace
+    )  # noqa: S102
     return NS(**namespace)
 
 

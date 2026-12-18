@@ -19,8 +19,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 )
 from vllm.distributed.parallel_state import get_pp_group
 from vllm.platforms import current_platform
-from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1 import kv_cache_interface
+from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
 from vllm.v1.request import RequestStatus
 
@@ -167,7 +167,9 @@ def layer_name_to_kv_cache_spec(
 
 def block_size_from_kv_cache_spec(spec: KVCacheSpec) -> int:
     """Token block size used for KV scheduling / hashing for one group spec."""
-    if isinstance(spec, UniformTypeKVCacheSpecs) and not hasattr(spec, "manager_config"):
+    if isinstance(spec, UniformTypeKVCacheSpecs) and not hasattr(
+        spec, "manager_config"
+    ):
         return next(iter(spec.kv_cache_specs.values())).block_size
     return spec.block_size
 
