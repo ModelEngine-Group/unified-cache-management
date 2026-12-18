@@ -167,8 +167,11 @@ struct Config {
             const size_t minBufferCapacityGb =
                 (minBufferNumber * shardSize + (size_t(1) << 30) - 1) >> 30;
             return Status::InvalidParam(
-                "too small buffer({}) on shard({}), please set cache_buffer_capacity_gb >= {}GB",
-                bufferCapacity, shardSize, minBufferCapacityGb);
+                "Cache2 store buffer of {} bytes is too small for shard size {} bytes. "
+                "Minimum store capacity is {} GiB (local_rank_size={}, min_slots={}). "
+                "In the UCM config, increase cache_rank_capacity_gb. "
+                "For HMA, FA and WA share this per-rank budget.",
+                bufferCapacity, shardSize, minBufferCapacityGb, localRankSize, minBufferNumber);
         }
         if (waitingQueueDepth <= 1 || runningQueueDepth <= 1) {
             return Status::InvalidParam("invalid queue depth({},{})", waitingQueueDepth,

@@ -107,15 +107,22 @@ unknown store pipeline: <name>
 #### Error Code -50001 (OutOfMemory)
 
 **Common causes**:
-- `cache_buffer_capacity_gb` is set too large for available `/dev/shm`
+- The computed Cache2 capacity exceeds available host memory.
 - Multiple DP instances on the same node each allocate their own CacheStore buffer
 - MLA models require more shared memory
 
 **Solution**:
 1. Check system memory: `free -h`
 2. Check shared memory: `df -h /dev/shm`
-3. Set a positive explicit `cache_buffer_capacity_gb` appropriate to the host. Without one, native Cache Store uses 256 GiB with shared buffers or 32 GiB per unshared worker; the vLLM shared-buffer path supplies 128 GiB. Account for every unshared worker on the host.
-4. When running multiple DP instances on one node, reduce the value proportionally
+3. Adjust `cache_rank_capacity_gb` based on the local worker count and available host memory.
+4. Count each local worker once per connector. KV and EC have separate budgets.
+
+#### Cache2 host memory registration failed
+
+For `memfd host register failed`, check the device, segment rank, size and runtime status code.
+A worker registers both its own segment (`local`) and other workers' segments (`peer`) in the same domain.
+Try lowering `cache_rank_capacity_gb` for the affected connector and restart.
+If registration still fails, check the device runtime logs for the reported status code.
 
 #### Error Code -50002 (OsApiError)
 

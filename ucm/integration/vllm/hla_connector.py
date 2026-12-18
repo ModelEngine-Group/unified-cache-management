@@ -24,7 +24,10 @@ from vllm.v1 import kv_cache_interface
 from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
 from vllm.v1.request import RequestStatus
 
-from ucm.integration.vllm.cache_config import configure_cache_capacity
+from ucm.integration.vllm.cache_config import (
+    cache_stage_rank_count,
+    configure_cache_capacity,
+)
 from ucm.integration.vllm.device import create_device
 from ucm.integration.vllm.kv_cache_compat import GroupSpec
 from ucm.integration.vllm.kv_cache_metadata import export_kv_cache_metadata
@@ -2320,6 +2323,8 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
     transfer pipeline.
     """
 
+    supports_failed_recving = True
+
     @classmethod
     def supports_kv_cache_layout(cls, kv_cache_config) -> bool:
         if kv_cache_config is None:
@@ -2752,6 +2757,8 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             if resumed_req_ids is None:
                 resumed_req_ids = self._resumed_req_ids = set()
             resumed_req_ids.add(request.request_id)
+        if self._skip_failed_load(request.request_id):
+            return 0, False
         assert self.group_manager is not None, (
             "get_num_new_matched_tokens must be called on the scheduler-side "
             "connector, where the group manager is initialized."
@@ -3342,6 +3349,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 )
 
         for request_id in scheduler_output.finished_req_ids:
+            self._clear_load_failure(request_id)
             self.requests_meta.pop(request_id, None)
             self._stage_id_cache.pop(request_id, None)
             self._pending_async_load_dispatches.pop(request_id, None)
@@ -3590,6 +3598,9 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         config["local_rank_size"] = self._get_world_size()
         config["unique_id"] = f"{self.unique_id}{unique_id_suffix}"
         self._configure_numa_placement(config)
+        config["device_id"] = (
+            self.device_id if self._role == KVConnectorRole.WORKER else -1
+        )
         if self._role == KVConnectorRole.WORKER and getattr(self, "_is_pp", False):
             self._configure_host_cache_for_stage(config)
         else:
@@ -3598,7 +3609,6 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             backends = [path for path in config["storage_backends"].split(":")]
             config["storage_backends"] = backends
         if self._role == KVConnectorRole.WORKER:
-            config["device_id"] = self.device_id
             tensor_size_list = _normalize_tensor_size_list(
                 tensor_size_list_override
                 if tensor_size_list_override is not None
@@ -3679,17 +3689,13 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         Stages share one storage directory and differ by key, but their host
         caches cannot: each stage holds a different layer set, so block sizes
         differ, and a re-partition must not reuse the buffers of the previous
-        layer set. The node's budget is split between the stages on it.
+        layer set. Each stage gets the budget of its local workers.
         """
-        stage_width = self.tp_size * getattr(self, "pcp_world_size", 1)
-        local_ranks = self._get_world_size()
         config["unique_id"] = f"{self.unique_id}_pp{self.pp_rank}"
-        config["local_rank_size"] = min(stage_width, local_ranks)
-        configure_cache_capacity(
-            config,
-            self._vllm_config,
-            stores_per_dp=math.ceil(local_ranks / stage_width),
+        config["local_rank_size"] = cache_stage_rank_count(
+            self._vllm_config.parallel_config, self.pp_rank
         )
+        configure_cache_capacity(config)
 
     def _register_common(
         self, kv_caches: dict[str, torch.Tensor]
@@ -4312,6 +4318,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         request: "Request",
         block_ids: tuple[list[int], ...],
     ) -> tuple[bool, dict[str, object] | None]:
+        self._clear_load_failure(request.request_id)
         return False, None
 
     def shutdown(self) -> None:
@@ -4330,6 +4337,8 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
     linear-attention layers, whose empty save-hook names are not needed.
     ``wait_for_save`` backfills the tail and handles the max-pair commit.
     """
+
+    supports_failed_recving = False
 
     @classmethod
     def layerwise_engine_config_error(cls, vllm_config) -> Optional[str]:

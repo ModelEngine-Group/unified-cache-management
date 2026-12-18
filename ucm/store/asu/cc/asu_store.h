@@ -26,7 +26,6 @@ struct Config {
     std::vector<ssize_t> asuPorts;
     std::string localIp;
     std::string asuNamePrefix{"asu"};
-    std::vector<std::uint32_t> kvNsIds;
     std::uint64_t waitTimeoutMs{100};
     std::uint64_t queryTimeoutMs{500};
     std::uint64_t maxErrorCount{2};

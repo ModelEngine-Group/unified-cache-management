@@ -934,6 +934,8 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
     loaded.
     """
 
+    supports_failed_recving = True
+
     DEFAULT_HASH_BLOCK_SIZE = 256
     ASCEND_SUPPORTED_VLLM_BLOCK_SIZES = frozenset({32, 64, 128})
     ASCEND_C4_COMPRESS_RATIO = 4
@@ -1707,13 +1709,6 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             config["posix_capacity_gb"] = int(config["posix_capacity_gb"]) // 2
         return name, module_path, config
 
-    def _set_default_shm_buffer_capacity(self, config: dict[str, object]) -> None:
-        configure_cache_capacity(
-            config,
-            self._vllm_config,
-            stores_per_dp=2,
-        )
-
     @staticmethod
     def _namespace_storage_backends(
         config: dict[str, object],
@@ -1768,10 +1763,13 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         name, module_path, config = self._base_store_config(store_suffix)
         config["local_rank_size"] = self._get_world_size()
         self._configure_numa_placement(config)
+        config["device_id"] = (
+            self.device_id if self._role == KVConnectorRole.WORKER else -1
+        )
         if label == "WA":
             # WA loads one boundary snapshot per request.
             config.setdefault("cache_load_exclusive_buffer_number", 512)
-        self._set_default_shm_buffer_capacity(config)
+        configure_cache_capacity(config, store=label)
         if label == "FA":
             config.setdefault("cache_io_aggregation", True)
         else:
@@ -1779,7 +1777,6 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         if self._role == KVConnectorRole.WORKER:
             if tensor_size_list is None:
                 raise RuntimeError(f"Worker FAWA {label} store needs tensor sizes.")
-            config["device_id"] = self.device_id
             group_ids = self.fa_group_ids if label == "FA" else self.window_group_ids
             buffer_addrs, buffer_sizes = self._store_gpu_buffers(group_ids)
             config["gpu_kv_buffer_addrs"] = buffer_addrs
@@ -2048,6 +2045,8 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             if resumed_req_ids is None:
                 resumed_req_ids = self._resumed_req_ids = set()
             resumed_req_ids.add(request.request_id)
+        if self._skip_failed_load(request.request_id):
+            return 0, False
         wa_hbm_hit_block_num = num_computed_tokens // self.hash_block_size
         wa_computed_tokens = wa_hbm_hit_block_num * self.hash_block_size
 
@@ -2419,6 +2418,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                 )
 
         for request_id in scheduler_output.finished_req_ids:
+            self._clear_load_failure(request_id)
             self.requests_meta.pop(request_id, None)
             self._pending_async_load_dispatches.pop(request_id, None)
             self._async_load_req_ids.discard(request_id)
