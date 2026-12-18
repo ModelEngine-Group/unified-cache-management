@@ -7,7 +7,7 @@ Supports replicated DSA and DeepSeek V4 device pools.
 import hashlib
 import json
 from collections import deque
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import ExitStack
 from dataclasses import dataclass
 from functools import partial
@@ -157,12 +157,13 @@ class UcmDirectLinker(UnifiedCacheLinker):
                 self.layout.section_sizes,
             )
         )[:32]
+        device_module = get_device_module()
         self.adapter = UcmStoreAdapter.from_config(
             extra_config,
             unique_id=unique_id,
             block_size=max(self.layout.section_sizes.values()),
-            device_id=self.layout.device_id,
-            set_device=get_device_module().set_device,
+            device_id=device_module.current_device(),
+            set_device=device_module.set_device,
             worker_index=worker_index,
             worker_number=worker_number,
         )
@@ -208,7 +209,7 @@ class UcmDirectLinker(UnifiedCacheLinker):
     def lookup(self, rid, transfers):
         """Intersect restorable boundaries across the requested sections."""
         self._check_open()
-        expanded = self.layout.expand(transfers)
+        expanded = self.layout.resolve_sections(transfers)
         if not self._owns_scheduler:
             # Peers contribute every boundary to SGLang's rank intersection.
             return list(range(1, len(expanded[0][1][0].keys) + 1)) if expanded else []
@@ -218,7 +219,7 @@ class UcmDirectLinker(UnifiedCacheLinker):
     def load(self, rid, transfers):
         self._check_open()
         self.adapter.forget_lookup(rid)
-        expanded = self.layout.expand(
+        expanded = self.layout.resolve_sections(
             transfers, allow_partial=True, allow_missing_kv=True
         )
         if not expanded:
@@ -455,16 +456,13 @@ class UcmDirectLinker(UnifiedCacheLinker):
 
             for layer in range(next_complete, len(layer_jobs)):
                 self._publish_load_layer(index, layer, layer_jobs)
-        finally:
-            # Keep the load window and the destination pages alive until all
-            # accepted jobs finish, including after partial submission failure.
-            for jobs in layer_jobs:
-                for job in jobs:
-                    job.result()
+        except BaseException:
+            # Drain partial submissions without masking the original error.
+            wait(job for jobs in layer_jobs[next_complete:] for job in jobs)
+            raise
 
     def _publish_load_layer(self, index, layer, layer_jobs):
-        results = [job.result() for job in layer_jobs[layer]]
-        if not all(results):
+        if not all(job.result() for job in layer_jobs[layer]):
             raise RuntimeError(f"Store load failed for layer {layer}")
         self.layer_done_counter.complete(index, layer)
 
@@ -477,11 +475,24 @@ class UcmDirectLinker(UnifiedCacheLinker):
             return landed
 
         verdict = torch.tensor([landed], dtype=torch.int, device="cpu")
-        dist.all_reduce(verdict, op=dist.ReduceOp.MIN, group=self._cache_group)
+        if self._tp_only:
+            # Only the owner needs the group verdict to close the window.
+            # SGLang finish_loads reduces our return values, including close errors.
+            dist.reduce(
+                verdict,
+                dst=dist.get_global_rank(self._cache_group, 0),
+                op=dist.ReduceOp.MIN,
+                group=self._cache_group,
+            )
+            if not self._owns_scheduler:
+                self._group_load_windows.pop(counter_index)
+                return landed
+        else:
+            dist.all_reduce(verdict, op=dist.ReduceOp.MIN, group=self._cache_group)
         success = bool(verdict.item())
         closed = self._finish_group_load_window(counter_index, success)
-        if not success:
-            return False
+        if self._tp_only or not success:
+            return success and closed
         # The I/O verdict is already agreed. Only rank 0 can report a failure
         # while closing a successful read window.
         verdict = torch.tensor([closed], dtype=torch.int, device="cpu")
@@ -524,7 +535,7 @@ class UcmDirectLinker(UnifiedCacheLinker):
         eligible = False
         plan_failed = False
         try:
-            expanded = self.layout.expand(transfers, allow_partial=True)
+            expanded = self.layout.resolve_sections(transfers, allow_partial=True)
             eligible = bool(expanded)
             if self._uses_group_dump and self._tp_only:
                 full_keys = b"".join(
@@ -760,21 +771,18 @@ class UcmDirectLinker(UnifiedCacheLinker):
             indices_ready.synchronize()
             jobs = []
             for section, transfers, rows, keys in prepared:
-                pages = section.prepare(transfers)
-                payloads = pages.payloads()
-                if len(payloads) != len(pages.keys):
+                payloads = section.prepare(transfers).payloads()
+                if len(payloads) != len(transfers[0].keys):
                     raise ValueError("Dump payload count does not match object keys")
-                jobs.append((pages, keys, [payloads[row] for row in rows]))
+                jobs.append((keys, [payloads[row] for row in rows]))
             prerequisite_handle = self._resolve_prerequisite_handle(forward_events)
+            forward_done = forward_events[0] if prerequisite_handle else None
         except Exception:
             logger.exception("UCM V2 dump payload preparation failed")
             self._abort_dump_batch(prepared, result)
             return
 
         remaining = len(jobs)
-        if not remaining:
-            result.set_result(False)
-            return
         success = True
         completion_lock = Lock()
 
@@ -788,12 +796,12 @@ class UcmDirectLinker(UnifiedCacheLinker):
                 if remaining == 0:
                     result.set_result(success)
 
-        for pages, keys, payloads in jobs:
+        for keys, payloads in jobs:
             write = Future()
             write.add_done_callback(partial(record_write, keys))
             try:
                 self.adapter.submit_dump(
-                    write, keys, payloads, prerequisite_handle, (pages, events)
+                    write, keys, payloads, prerequisite_handle, forward_done
                 )
             except Exception:
                 logger.exception("UCM V2 dump submission failed")
@@ -955,6 +963,7 @@ class UcmDirectLinker(UnifiedCacheLinker):
 
     def reset(self):
         self.adapter.clear_lookups()
+        sync_tp_loads = self._tp_only and bool(self._group_load_windows)
         for index in tuple(self._load_batches):
             self.finish_layer_wise_loading(index)
         if self._group_load_windows:
@@ -962,6 +971,10 @@ class UcmDirectLinker(UnifiedCacheLinker):
             dist.barrier(group=self._cache_group)
             for index in tuple(self._group_load_windows):
                 self._finish_group_load_window(index, False)
+        if sync_tp_loads and not self._uses_group_dump:
+            # Reset/close bypass finish_loads. Shared shards already synchronize
+            # below before committing dumps; replicas need a fence here.
+            dist.barrier(group=self._cache_group)
         while self._pending_group_dumps:
             self._pending_group_dumps.popleft().result.set_result(False)
         if self._coordinated_puts:

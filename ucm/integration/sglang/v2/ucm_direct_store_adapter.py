@@ -126,8 +126,6 @@ class UcmStoreAdapter:
         self._worker = worker
         self._lookup_progress = OrderedDict()
         self._jobs = {}
-        self._retry_wait = set()
-        self._unconfirmed_resources = []
         self._job_ids = count(1)
         self._poll_queued = False
         self._worker_lock = Lock()
@@ -301,7 +299,7 @@ class UcmStoreAdapter:
             )
             jobs.append(completion)
 
-    def submit_dump(self, completion, keys, payloads, prerequisite_handle, resources):
+    def submit_dump(self, completion, keys, payloads, prerequisite_handle, forward_done):
         arrays = pack_dump_payloads(payloads)
         self._io_executor.submit(
             self._submit_job,
@@ -310,7 +308,7 @@ class UcmStoreAdapter:
             completion,
             keys,
             *arrays,
-            resources=resources,
+            resources=forward_done,
             prerequisite_handle=prerequisite_handle,
         ).result()
 
@@ -338,15 +336,47 @@ class UcmStoreAdapter:
             self._poll_queued = True
             self._io_executor.submit(self._poll_jobs)
 
+    def _drain_jobs(self, completed):
+        """Called under the Worker lock only after polling failed."""
+        proxy = _load_proxy()
+        for job_id in tuple(self._jobs):
+            operation, completion, resources = self._jobs[job_id]
+            for _ in range(2):
+                try:
+                    self._worker.wait(job_id)
+                    success = True
+                except Exception as error:
+                    logger.exception(
+                        "UCM V2 Store job wait failed: operation=%s job_id=%s",
+                        operation,
+                        job_id,
+                    )
+                    if not isinstance(error, proxy.UcmError):
+                        # Python may have interrupted Wait before it blocked.
+                        continue
+                    if error.code == proxy.ErrorCode.InvalidParam:
+                        break  # Unknown job: recheck reports instead of waiting again.
+                    success = False
+                del self._jobs[job_id]
+                completed.append((completion, resources, success))
+                break
+
+        if self._jobs:
+            try:
+                reported = dict(self._worker.get_finished())
+            except Exception:
+                logger.exception("UCM V2 completion recheck failed")
+                reported = {}
+            for job_id, (_, completion, resources) in self._jobs.items():
+                completed.append((completion, resources, reported.get(job_id, False)))
+            self._jobs.clear()
+
     def _poll_jobs(self):
         completed = []
         with self._worker_lock:
-            retry = self._retry_wait
-            self._retry_wait = set()
             try:
                 for job_id, success in self._worker.get_finished():
                     operation, completion, resources = self._jobs.pop(job_id)
-                    retry.discard(job_id)
                     if not success:
                         logger.error(
                             "UCM V2 Store job failed: operation=%s job_id=%s",
@@ -354,40 +384,11 @@ class UcmStoreAdapter:
                             job_id,
                         )
                     completed.append((completion, resources, success))
-                drain = retry
             except Exception:
                 logger.exception(
                     "UCM V2 completion polling failed; draining accepted jobs"
                 )
-                drain = tuple(self._jobs)
-            if drain:
-                proxy = _load_proxy()
-                for job_id in drain:
-                    operation, completion, resources = self._jobs[job_id]
-                    try:
-                        self._worker.wait(job_id)
-                        success = True
-                    except Exception as error:
-                        logger.exception(
-                            "UCM V2 Store job wait failed: operation=%s job_id=%s",
-                            operation,
-                            job_id,
-                        )
-                        # Only a native transfer error confirms consumption.
-                        # Recheck once via get_finished, then a blocking wait.
-                        if (
-                            not isinstance(error, proxy.UcmError)
-                            or error.code == proxy.ErrorCode.InvalidParam
-                        ):
-                            if job_id not in retry:
-                                self._retry_wait.add(job_id)
-                                continue
-                            # An unknown job may never report again. Keep its
-                            # buffers alive until Worker teardown.
-                            self._unconfirmed_resources.append(resources)
-                        success = False
-                    del self._jobs[job_id]
-                    completed.append((completion, resources, success))
+                self._drain_jobs(completed)
         # Keep payload resources alive through completion and release the
         # Worker lock before running callbacks.
         for completion, _resources, success in completed:
@@ -403,4 +404,3 @@ class UcmStoreAdapter:
         self._io_executor.shutdown()
         self._scheduler = None
         self._worker = None
-        self._unconfirmed_resources.clear()
