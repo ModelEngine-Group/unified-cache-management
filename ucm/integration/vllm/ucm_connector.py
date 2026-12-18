@@ -3402,6 +3402,9 @@ class UCMLayerWiseConnector(UCMDirectConnector):
             for request_id in dump_request_ids
         }
         local_layer_id = layer_id - self.first_layer_id
+        # Failed requests change the batch address order after earlier layers saved.
+        if self._failure_req_ids:
+            self.dump_total_ptrs = None
         if self.dump_total_ptrs is None:
             self.dump_total_ptrs = self.kv_cache_layout.extract_block_addrs(
                 total_vllm_block_ids, layer_first=True
@@ -3622,7 +3625,10 @@ class UCMLayerWiseConnector(UCMDirectConnector):
             return
 
         for request_id, request in metadata.request_meta.items():
-            if len(request.dump_block_ids[0]) == 0:
+            if (
+                request_id in self._failure_req_ids
+                or len(request.dump_block_ids[0]) == 0
+            ):
                 continue
 
             ucm_block_ids, vllm_block_ids = self._get_rank_dump_blocks(request)
@@ -3687,7 +3693,8 @@ class UCMLayerWiseConnector(UCMDirectConnector):
             self._async_dump_req_ids.update(
                 request_id
                 for request_id, request in metadata.request_meta.items()
-                if len(request.dump_block_ids[0]) > 0
+                if request_id not in self._failure_req_ids
+                and len(request.dump_block_ids[0]) > 0
             )
 
         self.dump_total_ptrs = None
