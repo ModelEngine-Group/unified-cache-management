@@ -4655,9 +4655,7 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
         self._submitted_positions.add(pos)
         self._submitted_group_slots.add(pair_key)
 
-    def _wait_layer_load_pair(
-        self, pair_key: tuple[int, int], *, before_forward_use: bool = True
-    ) -> None:
+    def _wait_layer_load_pair(self, pair_key: tuple[int, int]) -> None:
         """Wait and drop one (group, pair)'s per-request load tasks.
 
         Tasks are keyed by pair, not by layer position: several layers can
@@ -4683,23 +4681,7 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
                     layout = self.kv_cache_layout
                     assert isinstance(layout, HybridLinearAttentionLayout)
                     layout.unpack_ple_blocks(ple_ids)
-                if before_forward_use and getattr(self, "_use_staged_dump", False):
-                    generation = metadata.staged_dumps.get(request_id)
-                    staged = self._staged_worker_dumps.get(generation)
-                    if staged is not None:
-                        staged.loaded_shards.add(pair_key)
         self._load_bytes_total += self._load_bytes_by_pair.pop(pair_key, 0)
-
-    def _staged_layer_load_complete(self, request_id, staged) -> bool:
-        groups = {
-            gid for rid, _, _, _, gids in self.request_data if rid == request_id for gid in gids
-        }
-        expected = {
-            (self.layer_to_group[name], self.layer_to_slot[name])
-            for name in self.layer_order
-            if self.layer_to_group[name] in groups
-        }
-        return expected.issubset(staged.loaded_shards)
 
     def _record_load_bytes(self) -> None:
         if self._load_bytes_recorded:
@@ -4974,7 +4956,7 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
             )
         for pair_key in pending:
             self._waited_group_slots.add(pair_key)
-            self._wait_layer_load_pair(pair_key, before_forward_use=False)
+            self._wait_layer_load_pair(pair_key)
         ple_load_ids = getattr(self, "_ple_load_ids", None)
         if not ple_load_ids:
             return

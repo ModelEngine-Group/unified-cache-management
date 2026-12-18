@@ -345,7 +345,7 @@ class StagedDumpPublicationTest(unittest.TestCase):
         self.assertFalse(decisions[old])
         self.assertEqual(scheduler.prefix([b"C"]), [])
 
-    def test_layerwise_hook_wait_counts_and_save_drain_does_not(self):
+    def test_layerwise_save_does_not_wait_unhooked_loads(self):
         names = {"start_load_kv", "wait_for_layer_load", "wait_for_save"}
         methods = connector_methods("ucm_connector.py", "UCMLayerWiseConnector", names)
         request = SimpleNamespace(load_block_ids=([b"A", b"B"], [11, 12]),
@@ -379,15 +379,14 @@ class StagedDumpPublicationTest(unittest.TestCase):
 
         connector._submit_request_load_tasks_for_layer = submit
         connector.start_load_kv(SimpleNamespace())
-        self.assertEqual(dump.loaded_shards, set())
         connector.wait_for_layer_load("first")
-        self.assertEqual(dump.loaded_shards, {4})
         connector.wait_for_save()
-        self.assertEqual(dump.loaded_shards, {4})
+        self.assertEqual(connector._rank_consistency.wait_load.call_count, 1)
+        self.assertIn(5, connector.load_tasks)
         connector._submit_staged_dumps.assert_not_called()
         connector._seal_staged_dumps.assert_called_once_with(meta)
 
-    def test_hla_late_drain_does_not_count_as_ready(self):
+    def test_hla_late_drain_waits_submitted_pair(self):
         names = {
             "start_load_kv", "wait_for_layer_load", "_wait_layer_load_pair",
             "_wait_ple_on_same_layer", "_drain_unwaited_loads",
@@ -434,7 +433,6 @@ class StagedDumpPublicationTest(unittest.TestCase):
         connector.start_load_kv(SimpleNamespace())
         connector._drain_unwaited_loads()
         connector._rank_consistency.wait_load.assert_called_once_with((0, 0))
-        self.assertEqual(dump.loaded_shards, set())
         connector.kv_cache_layout.unpack_ple_blocks.assert_not_called()
 
     def test_shutdown_waits_for_backend_to_release_staging(self):

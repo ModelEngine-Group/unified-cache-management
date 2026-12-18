@@ -158,7 +158,6 @@ class WorkerDump:
     rows_by_key: dict[bytes, set[int]] = field(default_factory=dict)
     tickets: dict[int, Any] = field(default_factory=dict)
     failed: bool = False
-    loaded_shards: set[int | tuple[int, int]] = field(default_factory=set)
     vote_sent: bool = False
     sealed: bool = False
     decision: bool | None = None

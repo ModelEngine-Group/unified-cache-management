@@ -3199,18 +3199,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
             if staged.vote_sent or request.load_async:
                 continue
             success = request_id not in self._connector_worker_meta.load_failed_reqs
-            if self.use_layerwise and request.load_block_ids[0]:
-                success = success and self._staged_layer_load_complete(request_id, staged)
-                if not success:
-                    self._record_load_error(
-                        "connector_load_wait_errors_total",
-                        request.load_block_ids[1] + request.dump_block_ids[1],
-                    )
-                    self._connector_worker_meta.mark_failed(request_id)
             self._vote_staged_dump(generation, success)
-
-    def _staged_layer_load_complete(self, request_id, staged) -> bool:
-        return len(staged.loaded_shards) == len(self.layer_ids)
 
     def _poll_staged_dumps(self) -> None:
         if not self._staged_worker_dumps:
@@ -3915,10 +3904,6 @@ class UCMLayerWiseConnector(UCMDirectConnector):
                 self._connector_worker_meta.mark_failed(request_id)
                 self._failure_req_ids.add(request_id)
             else:
-                if getattr(self, "_use_staged_dump", False):
-                    generation = metadata.staged_dumps.get(request_id)
-                    if staged := self._staged_worker_dumps.get(generation):
-                        staged.loaded_shards.add(current_layer_id)
                 self._layerwise_load_bytes += (
                     len(metadata.request_meta[request_id].load_block_ids[0])
                     * self.kv_cache_layout.shard_size
@@ -4011,17 +3996,7 @@ class UCMLayerWiseConnector(UCMDirectConnector):
                 pending_dump_task.wait_for_save_start_ms = wait_for_save_start_ms
         self._poll_pending_dump_tasks()
         if getattr(self, "_use_staged_dump", False) and self._connector_metadata:
-            metadata = self._get_connector_metadata()
-            # A post-forward drain only releases handles. It cannot certify
-            # that the forward saw valid KV, so do not count these as ready.
-            for layer_tasks in self.load_tasks.values():
-                for request_id, task in layer_tasks.items():
-                    try:
-                        self._rank_consistency.wait_load(task)
-                    except Exception:
-                        self._connector_worker_meta.mark_failed(request_id)
-            self.load_tasks.clear()
-            self._seal_staged_dumps(metadata)
+            self._seal_staged_dumps(self._get_connector_metadata())
         if self._layerwise_save_bytes > 0:
             ucmmetrics.update_stats({"save_bytes_total": self._layerwise_save_bytes})
             self._layerwise_save_bytes = 0
