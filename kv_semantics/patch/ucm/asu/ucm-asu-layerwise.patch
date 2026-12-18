@@ -1,12 +1,11 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-# Base: e30683b8a2f7287a51bf7af9a2cea720eec4bd6d
-# Target: 37d6f66fb311575a85450e8c4df12fa27715b65b
+# Base: 3d99dbda991a969b5cced92dc2d02b54e27b63b7 + ucm-asu-compact.patch
 
 diff --git a/ucm/integration/vllm/hla_asu_connector.py b/ucm/integration/vllm/hla_asu_connector.py
-index 6b677256dab5a8d8aac9ed2ce5390415114d1f83..05de937e606a1a57fc6882b89333ee061849a410 100644
+index 55d5a98cfd9015fab7f54b12390f7ab173c1b8a6..f695921977ce665db0e9058034513442f17f369f 100644
 --- a/ucm/integration/vllm/hla_asu_connector.py
 +++ b/ucm/integration/vllm/hla_asu_connector.py
-@@ -10,6 +10,7 @@ from vllm.v1.kv_cache_interface import MambaSpec, UniformTypeKVCacheSpecs
+@@ -9,6 +9,7 @@ from vllm.v1.kv_cache_interface import MambaSpec, UniformTypeKVCacheSpecs
  
  from ucm.integration.vllm.hla_asu_layout import (
      CompactGroup,
@@ -14,7 +13,7 @@ index 6b677256dab5a8d8aac9ed2ce5390415114d1f83..05de937e606a1a57fc6882b89333ee06
      CompactLayout,
      CompactStoreRouter,
  )
-@@ -50,6 +51,7 @@ class _QueryView:
+@@ -49,6 +50,7 @@ class _QueryView:
  
  class UCMAsuHybridLinearAttentionConnector(UCMHybridLinearAttentionConnector):
      _requires_worker_handshake = True
@@ -22,7 +21,7 @@ index 6b677256dab5a8d8aac9ed2ce5390415114d1f83..05de937e606a1a57fc6882b89333ee06
  
      @staticmethod
      def _consistency_manager_enabled(launch_config, is_mla):
-@@ -73,7 +75,11 @@ class UCMAsuHybridLinearAttentionConnector(UCMHybridLinearAttentionConnector):
+@@ -72,7 +74,11 @@ class UCMAsuHybridLinearAttentionConnector(UCMHybridLinearAttentionConnector):
          model_type = getattr(vllm_config.model_config.hf_text_config, "model_type", "")
          if model_type not in ("glm5_next", "glm5_next_text"):
              raise ValueError("hla_asu_compact supports only GLM-5.3-Flash.")
@@ -35,7 +34,7 @@ index 6b677256dab5a8d8aac9ed2ce5390415114d1f83..05de937e606a1a57fc6882b89333ee06
              raise ValueError("hla_asu_compact requires use_layerwise: false.")
          if len(self.connector_configs) != 1:
              raise ValueError("hla_asu_compact requires exactly one connector config.")
-@@ -97,6 +103,8 @@ class UCMAsuHybridLinearAttentionConnector(UCMHybridLinearAttentionConnector):
+@@ -101,6 +107,8 @@ class UCMAsuHybridLinearAttentionConnector(UCMHybridLinearAttentionConnector):
          # The scheduler's pre-rewrite spec is not the persistent wire format.
          if role == KVConnectorRole.SCHEDULER:
              return
@@ -44,7 +43,7 @@ index 6b677256dab5a8d8aac9ed2ce5390415114d1f83..05de937e606a1a57fc6882b89333ee06
          self.compact_layout = self._make_compact_layout(kv_cache_config)
  
      def get_handshake_metadata(self):
-@@ -104,6 +112,7 @@ class UCMAsuHybridLinearAttentionConnector(UCMHybridLinearAttentionConnector):
+@@ -108,6 +116,7 @@ class UCMAsuHybridLinearAttentionConnector(UCMHybridLinearAttentionConnector):
          return {
              "hla_asu_compact": {
                  "format": layout.format_id.hex(),
@@ -52,7 +51,7 @@ index 6b677256dab5a8d8aac9ed2ce5390415114d1f83..05de937e606a1a57fc6882b89333ee06
                  "groups": {
                      gid: (group.kind, group.names, group.sizes)
                      for gid, group in layout.groups.items()
-@@ -120,11 +129,14 @@ class UCMAsuHybridLinearAttentionConnector(UCMHybridLinearAttentionConnector):
+@@ -124,11 +133,14 @@ class UCMAsuHybridLinearAttentionConnector(UCMHybridLinearAttentionConnector):
              if self.compact_layout.format_id.hex() != payload["format"]:
                  raise ValueError("Compact ASU worker wire format changed after setup.")
              return
@@ -72,25 +71,20 @@ index 6b677256dab5a8d8aac9ed2ce5390415114d1f83..05de937e606a1a57fc6882b89333ee06
          )
          self.compact_layout.format_id = bytes.fromhex(payload["format"])
          self.store = self._create_store(None)
-@@ -202,12 +214,17 @@ class UCMAsuHybridLinearAttentionConnector(UCMHybridLinearAttentionConnector):
-             nsids = config["kv_ns_ids"]
-             config["kv_ns_ids"] = [nsids[index]]
-             config["unique_id"] = f"{self.unique_id}_hla_asu_{kind}_v1"
-+            mode = "layerwise-v1" if self._asu_layerwise else "hla-compact-v1"
-+            if self._asu_layerwise:
-+                config["unique_id"] += "_layerwise"
-             config["asu_client_id"] = (
-                 f"{config.get('asu_client_id', 'ucm-asu-store')}_{kind}_v1"
-             )
-+            if self._asu_layerwise:
-+                config["asu_client_id"] += "_layerwise"
-             if config.get("asu_fake_backend_path"):
-                 config["asu_fake_backend_path"] = str(
--                    Path(config["asu_fake_backend_path"]) / "hla-compact-v1" / kind
-+                    Path(config["asu_fake_backend_path"]) / mode / kind
-                 )
+@@ -201,11 +213,12 @@ class UCMAsuHybridLinearAttentionConnector(UCMHybridLinearAttentionConnector):
+         layout = self.compact_layout
+         stores = {}
+         base = self.connector_configs[0]
++        mode = "layerwise" if self._asu_layerwise else "compact"
+         for kind in ("attention", "state"):
+             config = copy.deepcopy(base["ucm_connector_config"])
+             # ASU selects kv_ns_ids by the final suffix. Client settings, including
+             # the fake backend path, must agree across both Stores in this process.
+-            config["unique_id"] = f"{self.unique_id}_hla_asu_compact_v1_{kind}"
++            config["unique_id"] = f"{self.unique_id}_hla_asu_{mode}_v1_{kind}"
              config["device_id"] = (
                  self.device_id if self._role == KVConnectorRole.WORKER else -1
+             )
 diff --git a/ucm/integration/vllm/hla_asu_layerwise_connector.py b/ucm/integration/vllm/hla_asu_layerwise_connector.py
 new file mode 100644
 index 0000000000000000000000000000000000000000..e60acabc5e8af5de1e80540d7276de377527c756
@@ -470,23 +464,23 @@ index 4633bd2cf8c3879069b3a048abe23320d38b8319..24e31367c1c043fe62503d7c68681be5
          task = CompactTask(trace_id=self._sequence, operation=operation)
          try:
 diff --git a/ucm/integration/vllm/ucm_connector.py b/ucm/integration/vllm/ucm_connector.py
-index aed8fb4f3983acf2ac890864b01dd35b04784553..f1c094c72c100084391865d455ef8d835a9f1d61 100644
+index 6e5b0f6b20adb70f7d26f11f33529b7f9f5f0e1d..2752b2d4af291f543235a28f2c0b38b3b24dafbb 100644
 --- a/ucm/integration/vllm/ucm_connector.py
 +++ b/ucm/integration/vllm/ucm_connector.py
-@@ -4211,7 +4211,11 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
+@@ -4376,7 +4376,11 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
              and use_layerwise
              and self.launch_config.get("hybrid_linear_attention_layerwise", True)
          )
 -        if use_hybrid_linear_attention and uses_packed_hla_layout(kv_cache_config):
 +        if (
 +            use_hybrid_linear_attention
++            and not use_hla_asu
 +            and uses_packed_hla_layout(kv_cache_config)
-+            and not self.launch_config.get("hla_asu_compact", False)
 +        ):
              if use_hybrid_linear_attention_layerwise:
                  logger.warning("Packed block-first HLA uses whole-block transfers.")
                  use_hybrid_linear_attention_layerwise = False
-@@ -4229,10 +4233,16 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
+@@ -4394,8 +4398,15 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
              from ucm.integration.vllm.hla_asu_connector import (
                  UCMAsuHybridLinearAttentionConnector,
              )
@@ -494,14 +488,12 @@ index aed8fb4f3983acf2ac890864b01dd35b04784553..f1c094c72c100084391865d455ef8d83
 +                UCMAsuHybridLinearAttentionLayerWiseConnector,
 +            )
  
--            self.connector = UCMAsuHybridLinearAttentionConnector(
--                vllm_config, role, kv_cache_config
-+            asu_connector = (
+-            connector_cls = UCMAsuHybridLinearAttentionConnector
++            connector_cls = (
 +                UCMAsuHybridLinearAttentionLayerWiseConnector
 +                if use_hybrid_linear_attention_layerwise
 +                else UCMAsuHybridLinearAttentionConnector
-             )
-+            self.connector = asu_connector(vllm_config, role, kv_cache_config)
++            )
          elif is_fawa:
-             self.connector = UCMFAWAConnector(vllm_config, role, kv_cache_config)
+             connector_cls = UCMFAWAConnector
          elif use_ratio_rate:
