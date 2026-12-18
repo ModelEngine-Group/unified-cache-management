@@ -11,7 +11,7 @@ from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import ExitStack
 from dataclasses import dataclass
 from functools import partial
-from itertools import count, islice
+from itertools import count
 from threading import Lock
 
 import torch
@@ -33,20 +33,6 @@ from .device_layout import DeviceLayout, PreparedPages, fingerprint
 from .ucm_direct_store_adapter import UcmStoreAdapter
 
 logger = init_logger(__name__)
-_DUMP_PLAN_LIMIT = 16
-_PLAN_DIGEST_WORDS = 8
-_DUMP_PLAN_WIDTH = 1 + 2 * _PLAN_DIGEST_WORDS
-
-
-def _plan_digest_vote(plan):
-    digest = hashlib.sha256(plan).digest()
-    words = [int.from_bytes(digest[i : i + 4], "big") for i in range(0, len(digest), 4)]
-    return (*words, *(-word for word in words))
-
-
-def _plan_votes_match(votes):
-    low, negative_high = votes[:_PLAN_DIGEST_WORDS], votes[_PLAN_DIGEST_WORDS:]
-    return all(a == -b for a, b in zip(low, negative_high))
 
 
 class _DumpResult(Future):
@@ -120,30 +106,18 @@ class UcmDirectLinker(UnifiedCacheLinker):
         self._owns_scheduler = worker_index == 0
         extra_config = extra_config or {}
         parallel = get_parallel()
-        self._tp_only = (
-            params.pp_size == params.attn_cp_size == 1
-            and all(
-                (getattr(parallel, dimension, 1) or 1) == 1
-                for dimension in ("dp_size", "attn_dp_size", "attn_dcp_size")
-            )
-            and not any(
-                getattr(entry, "dcp_sharded", False)
-                or getattr(entry, "placement", None) is not None
-                for entry in self.layout.entries
-            )
-        )
-        self._replicated_group_dump = (
-            self._cache_group is not None
-            and self._tp_only
-            and not self.layout.has_shared_shards
-        )
-        self._coordinated_puts = self.layout.has_shared_shards or (
-            self._cache_group is not None and not self._replicated_group_dump
-        )
         self._dump_cp_group = (
             getattr(params, "attn_cp_cache_group", None)
             if params.attn_cp_size > 1
             else None
+        )
+        # An attention TP group shares logical keys. Only physical shards
+        # and cross-CP writes require a group verdict before publication.
+        self._coordinated_puts = (
+            self.layout.has_shared_shards or self._dump_cp_group is not None
+        )
+        self._replicated_group_dump = (
+            self._cache_group is not None and not self._coordinated_puts
         )
         unique_id = fingerprint(
             (
@@ -286,44 +260,30 @@ class UcmDirectLinker(UnifiedCacheLinker):
 
     def _start_group_load(self):
         pending = self._pending_loads
-        keys = None
-        if not self._tp_only or self._owns_scheduler:
-            keys = b"".join(
-                keys for sections in pending.values() for _, _, keys in sections
-            )
-            if self._tp_only:
-                keys = (
-                    b"".join(
-                        dict.fromkeys(keys[i : i + 16] for i in range(0, len(keys), 16))
-                    )
-                    if pending
-                    else None
-                )
-            else:
-                keys = self._group_load_keys(bool(pending), keys)
-                if keys is None:
-                    return -1
-
         windows = b""
-        error_message = None
+        outcome = None
         if self._owns_scheduler:
+            error_message = None
             try:
+                keys = b"".join(
+                    dict.fromkeys(
+                        data[i : i + 16]
+                        for sections in pending.values()
+                        for _, _, data in sections
+                        for i in range(0, len(data), 16)
+                    )
+                )
                 if keys:
                     self.adapter.prepare_load(keys)
                     windows = keys
             except Exception as error:
                 error_message = str(error)
-        if self._tp_only:
-            # Pure TP uses the wrapper's same-batch admission invariant.
-            active, error_message = self._broadcast_group_result(
-                (keys is not None, error_message) if self._owns_scheduler else None
-            )
-            if active != bool(pending):
-                raise RuntimeError("Pure TP ranks disagree on whether a load is queued")
-            if not active:
-                return -1
-        else:
-            error_message = self._broadcast_group_result(error_message)
+            outcome = (bool(pending), error_message)
+        active, error_message = self._broadcast_group_result(outcome)
+        if active != bool(pending):
+            raise RuntimeError("Cache group ranks disagree on whether a load is queued")
+        if not active:
+            return -1
 
         index = self.layer_done_counter.update_producer()
         self._group_load_windows[index] = windows
@@ -331,16 +291,10 @@ class UcmDirectLinker(UnifiedCacheLinker):
         try:
             if error_message is not None:
                 raise RuntimeError(error_message)
-            if pending:
-                events = self._record_transfer_events()
-                batch = self._load_executor.submit(
-                    self._run_load_batch, index, pending, events
-                )
-            else:
-                for layer in range(self.layout.num_layers):
-                    self.layer_done_counter.complete(index, layer)
-                batch = Future()
-                batch.set_result(True)
+            events = self._record_transfer_events()
+            batch = self._load_executor.submit(
+                self._run_load_batch, index, pending, events
+            )
             self._load_batches[index] = batch
         except Exception as error:
             logger.exception("UCM V2 could not start group load")
@@ -349,18 +303,6 @@ class UcmDirectLinker(UnifiedCacheLinker):
             future.set_result(False)
             self._load_batches[index] = future
         return index
-
-    def _group_load_keys(self, active, keys):
-        # The wrapper can still admit or allocate a request on only some ranks.
-        plans = [None] * dist.get_world_size(self._cache_group)
-        dist.all_gather_object(plans, (active, keys), group=self._cache_group)
-        if not any(active for active, _ in plans):
-            return None
-        return b"".join(
-            dict.fromkeys(
-                keys[i : i + 16] for _, keys in plans for i in range(0, len(keys), 16)
-            )
-        )
 
     def _record_transfer_events(self):
         record_ready = getattr(self, "record_transfer_ready", None)
@@ -490,33 +432,19 @@ class UcmDirectLinker(UnifiedCacheLinker):
             return landed
 
         verdict = torch.tensor([landed], dtype=torch.int, device="cpu")
-        if self._tp_only:
-            # Only the owner needs the group verdict to close the window.
-            # SGLang finish_loads reduces our return values, including close errors.
-            dist.reduce(
-                verdict,
-                dst=dist.get_global_rank(self._cache_group, 0),
-                op=dist.ReduceOp.MIN,
-                group=self._cache_group,
-            )
-            if not self._owns_scheduler:
-                self._group_load_windows.pop(counter_index)
-                return landed
-        else:
-            dist.all_reduce(verdict, op=dist.ReduceOp.MIN, group=self._cache_group)
-        success = bool(verdict.item())
-        closed = self._finish_group_load_window(counter_index, success)
-        if self._tp_only or not success:
-            return success and closed
-        # The I/O verdict is already agreed. Only rank 0 can report a failure
-        # while closing a successful read window.
-        verdict = torch.tensor([closed], dtype=torch.int, device="cpu")
-        dist.broadcast(
+        # SGLang reduces the returned results across attention groups.
+        dist.reduce(
             verdict,
-            src=dist.get_global_rank(self._cache_group, 0),
+            dst=dist.get_global_rank(self._cache_group, 0),
+            op=dist.ReduceOp.MIN,
             group=self._cache_group,
         )
-        return bool(verdict.item())
+        if not self._owns_scheduler:
+            self._group_load_windows.pop(counter_index)
+            return landed
+        success = bool(verdict.item())
+        closed = self._finish_group_load_window(counter_index, success)
+        return success and closed
 
     def _finish_group_load_window(self, counter_index, success):
         keys = self._group_load_windows.pop(counter_index)
@@ -552,7 +480,7 @@ class UcmDirectLinker(UnifiedCacheLinker):
         try:
             expanded = self.layout.resolve_sections(transfers, allow_partial=True)
             eligible = bool(expanded)
-            if self._uses_group_dump and self._tp_only:
+            if self._uses_group_dump:
                 full_keys = b"".join(
                     dict.fromkeys(
                         key
@@ -579,7 +507,7 @@ class UcmDirectLinker(UnifiedCacheLinker):
         plan_failed |= (
             not eligible
             or (self._replicated_group_dump and not prepared)
-            or (self._uses_group_dump and self._tp_only and not full_keys)
+            or (self._uses_group_dump and not full_keys)
         )
         events = ()
         if prepared:
@@ -588,7 +516,6 @@ class UcmDirectLinker(UnifiedCacheLinker):
             except Exception:
                 logger.exception("UCM V2 could not record dump dependencies")
                 plan_failed = True
-        keys = b"".join(section_keys for _, _, _, section_keys in prepared)
         signature = b""
         if self._uses_group_dump:
             logical_pages = [
@@ -596,8 +523,9 @@ class UcmDirectLinker(UnifiedCacheLinker):
                 for transfer in transfers
             ]
             signature = hashlib.sha256(json.dumps(logical_pages).encode()).digest()
-            if self._tp_only:
-                keys = full_keys
+            keys = full_keys
+        else:
+            keys = b"".join(section_keys for _, _, _, section_keys in prepared)
         plan = _DumpPlan(prepared, events, result, keys, plan_failed, signature)
         if self._uses_group_dump:
             self._pending_group_dumps.append(plan)
@@ -621,9 +549,9 @@ class UcmDirectLinker(UnifiedCacheLinker):
         )
         return message[0]
 
-    def _prepare_tp_group_dumps(self):
+    def _prepare_group_dumps(self):
         # SGLang queues the same logical batches on each TP rank in the same step.
-        pending = list(islice(self._pending_group_dumps, _DUMP_PLAN_LIMIT))
+        pending = list(self._pending_group_dumps)
         if not pending:
             return
 
@@ -656,68 +584,6 @@ class UcmDirectLinker(UnifiedCacheLinker):
                     None,
                 )
             self._queue_prepared_dump(plan, outcome)
-
-    def _prepare_group_dumps(self):
-        pending = list(islice(self._pending_group_dumps, _DUMP_PLAN_LIMIT))
-        count = len(pending)
-        votes = [count, -count]
-        for plan in pending:
-            logical_batch = plan.result.batch_id.to_bytes(8, "big") + plan.signature
-            votes.extend(
-                (
-                    int(not plan.failed),
-                    *_plan_digest_vote(logical_batch),
-                )
-            )
-        votes.extend([0] * ((_DUMP_PLAN_LIMIT - count) * _DUMP_PLAN_WIDTH))
-        reduced = torch.tensor(votes, dtype=torch.int64, device="cpu")
-        dist.all_reduce(reduced, op=dist.ReduceOp.MIN, group=self._cache_group)
-        minimum, negative_maximum, *agreements = reduced.tolist()
-        if minimum != -negative_maximum:
-            raise RuntimeError(
-                "Cache group ranks queued different numbers of dump batches"
-            )
-        if not minimum:
-            return
-
-        agreed_keys = []
-        for index, plan in enumerate(pending):
-            start = index * _DUMP_PLAN_WIDTH
-            valid, *digests = agreements[start : start + _DUMP_PLAN_WIDTH]
-            if not _plan_votes_match(digests):
-                raise RuntimeError(
-                    "Cache group ranks queued different logical dump batches"
-                )
-            agreed_keys.append(plan.keys if valid else None)
-
-        prepare_any = any(keys is not None for keys in agreed_keys)
-        if prepare_any:
-            local_keys = [keys or b"" for keys in agreed_keys]
-            peer_keys = [None] * dist.get_world_size(self._cache_group)
-            dist.all_gather_object(peer_keys, local_keys, group=self._cache_group)
-            # Shared shards may appear on several ranks. Interpret the mask
-            # against the same ordered union on every rank.
-            for i, peers in enumerate(zip(*peer_keys)):
-                if agreed_keys[i] is not None:
-                    keys = b"".join(
-                        dict.fromkeys(
-                            peer[j : j + 16]
-                            for peer in peers
-                            for j in range(0, len(peer), 16)
-                        )
-                    )
-                    agreed_keys[i] = pending[i].keys = keys
-
-        outcomes = None
-        if self._owns_scheduler or not prepare_any:
-            outcomes = [
-                self._prepare_dump_window(plan, keys)
-                for plan, keys in zip(pending, agreed_keys)
-            ]
-        if prepare_any:
-            outcomes = self._broadcast_group_result(outcomes)
-        for outcome in outcomes:
-            self._queue_prepared_dump(self._pending_group_dumps.popleft(), outcome)
 
     def _prepare_dump_window(self, plan, keys) -> tuple[str | None, bytes | None]:
         """Return the error and optional mask. Omit the mask when all blocks were accepted."""
@@ -923,10 +789,7 @@ class UcmDirectLinker(UnifiedCacheLinker):
 
     def num_completed_offloads(self):
         if self._uses_group_dump:
-            if self._tp_only:
-                self._prepare_tp_group_dumps()
-            else:
-                self._prepare_group_dumps()
+            self._prepare_group_dumps()
         self._request_store_offload()
         completed = 0
         for result in self._offload_results:
@@ -978,7 +841,7 @@ class UcmDirectLinker(UnifiedCacheLinker):
 
     def reset(self):
         self.adapter.clear_lookups()
-        sync_tp_loads = self._tp_only and bool(self._group_load_windows)
+        sync_loads = bool(self._group_load_windows)
         for index in tuple(self._load_batches):
             self.finish_layer_wise_loading(index)
         if self._group_load_windows:
@@ -986,7 +849,7 @@ class UcmDirectLinker(UnifiedCacheLinker):
             dist.barrier(group=self._cache_group)
             for index in tuple(self._group_load_windows):
                 self._finish_group_load_window(index, False)
-        if sync_tp_loads and not self._uses_group_dump:
+        if sync_loads and not self._uses_group_dump:
             # Reset/close bypass finish_loads. Shared shards already synchronize
             # below before committing dumps; replicas need a fence here.
             dist.barrier(group=self._cache_group)
