@@ -52,7 +52,21 @@ class GroupSpec(_View):
     """Equivalent of a legacy uniform spec, retaining every layer's geometry."""
 
     def __init__(self, group):
+        from vllm.v1.core.single_type_kv_cache_manager import (
+            FullAttentionManager,
+            MambaManager,
+        )
+
         super().__init__(group)
+        # PP projection retains the global policy even on workers with no layers.
+        self.is_mamba_align = (
+            issubclass(group.manager_cls, MambaManager)
+            and group.manager_config.params.enable_prefix_caching
+        )
+        self.is_full_attention = (
+            issubclass(group.manager_cls, FullAttentionManager)
+            and group.enable_kv_transfer
+        )
         self.kv_cache_specs = {
             name: LayerSpec(spec, group) for name, spec in group.kv_cache_specs.items()
         }

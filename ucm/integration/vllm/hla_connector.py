@@ -167,24 +167,24 @@ def layer_name_to_kv_cache_spec(
 
 def block_size_from_kv_cache_spec(spec: KVCacheSpec) -> int:
     """Token block size used for KV scheduling / hashing for one group spec."""
-    if isinstance(spec, UniformTypeKVCacheSpecs):
+    if isinstance(spec, UniformTypeKVCacheSpecs) and not hasattr(spec, "manager_config"):
         return next(iter(spec.kv_cache_specs.values())).block_size
     return spec.block_size
 
 
 def is_mamba_align_kv_cache_spec(spec: KVCacheSpec) -> bool:
+    if hasattr(spec, "is_mamba_align"):
+        return spec.is_mamba_align
     if isinstance(spec, UniformTypeKVCacheSpecs):
         sample = next(iter(spec.kv_cache_specs.values()))
         return is_mamba_align_kv_cache_spec(sample)
-    return getattr(spec, "is_mamba_align", False) or (
-        isinstance(spec, MambaSpec) and spec.mamba_cache_mode == "align"
-    )
+    return isinstance(spec, MambaSpec) and spec.mamba_cache_mode == "align"
 
 
 def participates_in_prefix_caching(spec: KVCacheSpec) -> bool:
     """Read HLA prefix-cache eligibility, excluding transient GLM indexer state."""
     if isinstance(spec, UniformTypeKVCacheSpecs):
-        return all(
+        return getattr(spec, "prefix_cacheable", True) and all(
             participates_in_prefix_caching(inner)
             for inner in spec.kv_cache_specs.values()
         )
@@ -2340,7 +2340,9 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         has_mamba_align = False
         for group in kv_cache_config.kv_cache_groups:
             specs = group.kv_cache_spec
-            if isinstance(specs, UniformTypeKVCacheSpecs):
+            if isinstance(specs, UniformTypeKVCacheSpecs) and not hasattr(
+                specs, "manager_config"
+            ):
                 specs = specs.kv_cache_specs.values()
             else:
                 specs = [specs]

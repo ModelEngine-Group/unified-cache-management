@@ -1,5 +1,6 @@
 """CPU-only contract tests for the connector's vLLM group adapter."""
 
+import ast
 import runpy
 import sys
 import unittest
@@ -10,6 +11,21 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[3]
 compat = runpy.run_path(str(ROOT / "ucm/integration/vllm/kv_cache_compat.py"))
 adapt = compat["connector_cache_config"]
+
+
+def connector_methods(module, names, **namespace):
+    """Exercise production routing helpers without importing GPU dependencies."""
+    path = ROOT / "ucm/integration/vllm" / (module + ".py")
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    methods = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name in names:
+            node.decorator_list = []
+            methods.append(node)
+    source = ast.Module(body=methods, type_ignores=[])
+    # Only the selected definitions from the repository's connector files.
+    exec("from __future__ import annotations\n" + ast.unparse(source), namespace)  # noqa: S102
+    return NS(**namespace)
 
 
 class TestCacheConfig(unittest.TestCase):
@@ -54,6 +70,96 @@ class TestCacheConfig(unittest.TestCase):
         cfg = NS(kv_cache_groups=[NS(kv_cache_spec=NS(block_size=16))])
         self.assertIs(adapt(cfg), cfg)
         self.assertIsNone(adapt(None))
+
+    def test_projected_empty_mamba_group_keeps_id_and_lite_block_size(self):
+        hla = connector_methods(
+            "hla_connector",
+            {
+                "state_group_ids",
+                "group_state_flags",
+                "is_mamba_align_kv_cache_spec",
+                "block_size_from_kv_cache_spec",
+                "supports_kv_cache_layout",
+                "_compute_hla_block_data_size",
+                "participates_in_prefix_caching",
+            },
+            UniformTypeKVCacheSpecs=compat["GroupSpec"],
+            FullAttentionSpec=(),
+            MambaSpec=self.layouts.MambaSpec,
+            current_platform=NS(device_type="npu"),
+            is_cuda_blnhc_layout=lambda _: False,
+            is_npu_layer_major_blnhc=lambda _: False,
+            _BLNHC_UNHASHED_ROLES=(),
+            UCMHLALiteConnector=NS(is_glm53_flash_architecture=lambda _: False),
+        )
+        fa = self.group("FullAttentionManager")
+        local = self.group("MambaManager", enable_prefix_caching=True)
+        local.kv_cache_specs = {"m": self.layouts.MambaSpec()}
+        remote = self.group("MambaManager", enable_prefix_caching=True)
+        remote.kv_cache_specs = {}
+        remote.block_size = 256
+        cfg = adapt(NS(kv_cache_groups=[fa, local, remote]))
+        self.assertTrue(hla.supports_kv_cache_layout(None, cfg))
+        self.assertEqual(hla.state_group_ids(cfg), {1, 2})
+        empty = cfg.kv_cache_groups[2].kv_cache_spec
+        self.assertEqual(empty.kv_cache_specs, {})
+        self.assertEqual(hla.block_size_from_kv_cache_spec(empty), 256)
+        hf = NS(
+            num_full_attn_layers=1,
+            num_linear_layers=2,
+            head_dim=64,
+            num_key_value_heads=1,
+        )
+        engine = NS(
+            model_config=NS(hf_text_config=hf),
+            parallel_config=NS(tensor_parallel_size=1),
+            speculative_config=None,
+        )
+        self.assertEqual(
+            hla._compute_hla_block_data_size(engine, cfg, False), 256 * 2 * 64 * 2
+        )
+        remote.manager_config.params.enable_prefix_caching = False
+        remote.prefix_cacheable = False
+        cfg = adapt(NS(kv_cache_groups=[fa, remote]))
+        self.assertEqual(hla.state_group_ids(cfg), set())
+        self.assertFalse(
+            hla.participates_in_prefix_caching(cfg.kv_cache_groups[1].kv_cache_spec)
+        )
+
+    def test_fawa_requires_deepseek_window_layout(self):
+        hma = connector_methods(
+            "hma_connector",
+            {
+                "can_handle_kv_cache_config",
+                "can_handle_ascend_kv_cache_config",
+                "_specs_for_group",
+            },
+        )
+        cls = NS(_specs_for_group=hma._specs_for_group)
+        cls.can_handle_ascend_kv_cache_config = lambda cfg: (
+            hma.can_handle_ascend_kv_cache_config(cls, cfg)
+        )
+        legacy = NS(
+            layer_names=["a"], kv_cache_spec=type("SlidingWindowMLASpec", (), {})()
+        )
+        self.assertTrue(
+            hma.can_handle_kv_cache_config(cls, NS(kv_cache_groups=[legacy]))
+        )
+        for name in ("MLAAttentionSpec", "AscendMLAAttentionSpec"):
+            layout = type(name, (self.layouts.MLAAttentionSpec,), {})
+            for version in (None, "hy_v4_flash", "deepseek_v4", "deepseek_v41"):
+                group = self.group(
+                    "SlidingWindowManager", sliding_window=512, rebuilt_by_replay=False
+                )
+                group.layer_names = ["a"]
+                group.kv_cache_specs["a"] = layout(model_version=version)
+                cfg = adapt(NS(kv_cache_groups=[group]))
+                expected = version in ("deepseek_v4", "deepseek_v41")
+                self.assertEqual(hma.can_handle_kv_cache_config(cls, cfg), expected)
+                self.assertEqual(
+                    cls.can_handle_ascend_kv_cache_config(cfg),
+                    expected and name.startswith("Ascend"),
+                )
 
     def test_per_layer_geometry_and_original_group_ids(self):
         fa = self.group("FullAttentionManager")

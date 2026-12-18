@@ -1182,10 +1182,12 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             for group in kv_cache_groups
             for spec in cls._specs_for_group(group)
         }
-        # GPU FAWA is currently selected for DeepSeek-V4 style MLA+SWA layouts.
+        # HY V4 Flash also combines MLA with a sliding-window manager. Only
+        # DeepSeek's compressed window layout belongs to the FAWA connector.
         DS_V4_REQUIRED_SPECS = frozenset({"SlidingWindowMLASpec"})
         gpu_support = DS_V4_REQUIRED_SPECS.issubset(spec_names) or any(
             getattr(spec, "is_window_mla", False)
+            and getattr(spec, "model_version", None) in ("deepseek_v4", "deepseek_v41")
             for group in kv_cache_groups
             for spec in cls._specs_for_group(group)
         )
@@ -1210,6 +1212,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         ASCEND_REQUIRED_SPECS = frozenset({"AscendSlidingWindowMLASpec"})
         npu_support = ASCEND_REQUIRED_SPECS.issubset(spec_names) or any(
             getattr(spec, "is_window_mla", False)
+            and getattr(spec, "model_version", None) in ("deepseek_v4", "deepseek_v41")
             and type(spec.source).__name__.startswith("Ascend")
             for group in kv_cache_groups
             for spec in cls._specs_for_group(group)
