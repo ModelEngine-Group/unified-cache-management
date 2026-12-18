@@ -270,6 +270,18 @@ class UcmDirectStoreAdapter:
             )
         return capacities
 
+    @staticmethod
+    def _store_suffix(
+        pool_names: set[str], tensor_size_list: tuple[int, ...]
+    ) -> str | None:
+        if pool_names == {"swa"}:
+            return f"swa{len(tensor_size_list)}"
+        if "deepseek_v4_c1" in pool_names:
+            return "c1"
+        if "deepseek_v4_c2" in pool_names:
+            return "c2"
+        return None
+
     @_record_interface_duration
     def register_device_pools(self, pools: list[UcmPoolMetadata]) -> None:
         for pool in pools:
@@ -282,6 +294,7 @@ class UcmDirectStoreAdapter:
         by_group: dict[str, list[UcmPoolMetadata]] = {}
         for pool in self._pool_metadata.values():
             by_group.setdefault(pool.store_group, []).append(pool)
+        suffixes: set[str] = set()
         self._gc_capacity_by_group = self._estimate_gc_capacities(by_group)
         self._backend_paths_by_group = self._prepare_backend_paths(by_group)
         for group, members in by_group.items():
@@ -331,12 +344,19 @@ class UcmDirectStoreAdapter:
                     for size, _ in schemas_by_member[member.name][layers[0]]
                 )
                 layer_shard_size = sum(layer_tensor_size_list)
+                pool_names = {member.pool_name for member in members}
+                suffix = self._store_suffix(pool_names, layer_tensor_size_list)
+                if suffix is not None:
+                    if suffix in suffixes:
+                        raise ValueError(f"Duplicate Store suffix {suffix} for {group}")
+                    suffixes.add(suffix)
                 self._ensure_store_schema(
                     group,
                     schema,
                     device_buffers,
                     shard_size=layer_shard_size,
                     tensor_size_list=layer_tensor_size_list,
+                    suffix=suffix,
                 )
             except Exception:
                 logger.exception(
@@ -444,6 +464,7 @@ class UcmDirectStoreAdapter:
         *,
         shard_size: int,
         tensor_size_list: tuple[int, ...],
+        suffix: str | None = None,
     ) -> UcmKVStoreBaseV1:
         with self._store_lock:
             existing_schema = self._schemas.get(store_group)
@@ -496,6 +517,8 @@ class UcmDirectStoreAdapter:
                 tensor_size_list=tuple(tensor_size_list),
                 block_size=payload_size,
             )
+            if suffix is not None:
+                store_config["unique_id"] += f"_{suffix}"
             store_config["tensor_layout"] = "sglang_l1"
             store_config["tensor_size_list"] = tensor_size_list
             # CacheStore treats a scalar tensor_size as higher priority than
