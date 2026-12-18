@@ -563,11 +563,8 @@ TEST_F(CacheSchedulerTest, ALowerPrepareRefusalRollsBackAndIsRetriable)
     EXPECT_EQ(lower_.preparedBatches, (std::vector<std::vector<BlockId>>{{x}}));
     EXPECT_EQ(lower_.finishLoadCalls, 0);
 
-    // a's window rolled back: the block is writable again.
-    ASSERT_TRUE(scheduler_->PrepareDump({a}).HasValue());
-    ConcludeAsWriter(a);
-    scheduler_->FinishDump({a}, true);
-
+    // a's window rolled back onto a published block: the retry reads it
+    // as a hit again.
     lower_.failPrepareLoad = false;
     ASSERT_TRUE(scheduler_->PrepareLoad({a, x}).Success());
     EXPECT_EQ(lower_.prepareLoadCalls, 2);
@@ -787,10 +784,17 @@ TEST_F(CacheSchedulerTest, ADemotingBlockSkipsTheSecondDemotionAndWallsTheWrites
                                               {{y}, true}
     }));
 
-    // Both windows concluded: the block is writable again.
-    ASSERT_TRUE(scheduler_->PrepareDump({x}).HasValue());
-    ConcludeAsWriter(x);
-    scheduler_->FinishDump({x}, true);
+    // Both windows concluded: the demotion flight is open to x again.
+    auto again = scheduler_->PrepareOffload({x});
+    ASSERT_TRUE(again.HasValue());
+    EXPECT_EQ(again.Value(), (std::vector<BlockId>{x}));
+    EXPECT_EQ(lower_.preparedDumpBatches, (std::vector<std::vector<BlockId>>{{x}, {y}, {x}}));
+    scheduler_->FinishOffload({x}, true);
+    EXPECT_EQ(lower_.finishedDumpBatches, (std::vector<std::pair<std::vector<BlockId>, bool>>{
+                                              {{x}, true},
+                                              {{y}, true},
+                                              {{x}, true}
+    }));
 }
 
 TEST_F(CacheSchedulerTest, PrepareOffloadWithoutALowerStoreAcceptsNothing)
@@ -820,10 +824,13 @@ TEST_F(CacheSchedulerTest, PrepareOffloadWithoutALowerStoreAcceptsNothing)
     ASSERT_TRUE(accepted.HasValue());
     EXPECT_TRUE(accepted.Value().empty());
 
-    // No window opened: the block stays writable.
-    ASSERT_TRUE(headless.PrepareDump({a}).HasValue());
-    ConcludeAsWriter(a);
-    headless.FinishDump({a}, true);
+    // No window opened: the block stays published -- a re-dump is
+    // filtered, never windowed.
+    auto redump = headless.PrepareDump({a});
+    ASSERT_TRUE(redump.HasValue());
+    EXPECT_EQ(redump.Value(), (std::vector<std::uint8_t>{0}));
+    auto res = headless.Lookup({a});
+    EXPECT_EQ(res.first, (std::vector<std::uint8_t>{1}));
 }
 
 TEST_F(CacheSchedulerTest, ALowerDumpRefusalRollsBackTheDemotionBatch)
@@ -842,12 +849,7 @@ TEST_F(CacheSchedulerTest, ALowerDumpRefusalRollsBackTheDemotionBatch)
     }));
     EXPECT_EQ(lower_.finishDumpCalls, 0);
 
-    // The windows rolled back: the blocks are writable again.
-    ASSERT_TRUE(scheduler_->PrepareDump({x}).HasValue());
-    ConcludeAsWriter(x);
-    scheduler_->FinishDump({x}, true);
-
-    // The retry demotes both blocks.
+    // The rollback left no window behind: the retry demotes both blocks.
     lower_.failPrepareDump = false;
     auto retry = scheduler_->PrepareOffload({x, y});
     ASSERT_TRUE(retry.HasValue());
@@ -884,10 +886,11 @@ TEST_F(CacheSchedulerTest, FinishOffloadKeepsTheDemotedBlockServable)
     auto served = scheduler_->Lookup({y});
     EXPECT_EQ(served.first, (std::vector<std::uint8_t>{1}));
 
-    // Both windows are closed: the blocks are writable again.
-    ASSERT_TRUE(scheduler_->PrepareDump({x}).HasValue());
-    ConcludeAsWriter(x);
-    scheduler_->FinishDump({x}, true);
+    // Both windows are closed: the blocks stay servable, their re-dumps
+    // filtered.
+    auto redump = scheduler_->PrepareDump({x, y});
+    ASSERT_TRUE(redump.HasValue());
+    EXPECT_EQ(redump.Value(), (std::vector<std::uint8_t>{0, 0}));
 }
 
 TEST_F(CacheSchedulerTest, ADemotingBlockSurvivesPoolPressure)
@@ -933,9 +936,13 @@ TEST_F(CacheSchedulerTest, FinishOffloadConcludesOnlyTheDemotionWindows)
     EXPECT_EQ(walled.Value(), (std::vector<std::uint8_t>{0}));
 
     scheduler_->FinishLoad({y}, true);
-    ASSERT_TRUE(scheduler_->PrepareDump({y}).HasValue());
-    ConcludeAsWriter(y);
-    scheduler_->FinishDump({y}, true);
+    // y's read window closed on its own: the block stays readable, its
+    // re-dump filtered.
+    auto redump = scheduler_->PrepareDump({y});
+    ASSERT_TRUE(redump.HasValue());
+    EXPECT_EQ(redump.Value(), (std::vector<std::uint8_t>{0}));
+    auto res = scheduler_->Lookup({y});
+    EXPECT_EQ(res.first, (std::vector<std::uint8_t>{1}));
 }
 
 TEST_F(CacheSchedulerTest, FinishOffloadReleasesTheDrainFlight)
@@ -977,11 +984,11 @@ TEST_F(CacheSchedulerTest, PrepareLoadMidBatchFailureRollsBack)
     // Nothing reached below: the forward waits for every local window.
     EXPECT_EQ(lower_.prepareLoadCalls, 0);
 
-    // a's window was rolled back: the block is writable again, and its
-    // content survives the rollback untouched.
-    ASSERT_TRUE(scheduler_->PrepareDump({a}).HasValue());
-    ConcludeAsWriter(a);
-    scheduler_->FinishDump({a}, true);
+    // a's window was rolled back: the published block stays readable,
+    // its content untouched by the failed batch.
+    auto redump = scheduler_->PrepareDump({a});
+    ASSERT_TRUE(redump.HasValue());
+    EXPECT_EQ(redump.Value(), (std::vector<std::uint8_t>{0}));
     auto res = scheduler_->Lookup({a});
     EXPECT_EQ(res.first, (std::vector<std::uint8_t>{1}));
 
@@ -1006,12 +1013,11 @@ TEST_F(CacheSchedulerTest, DumpWindowLifecycleConcludesBothWays)
     auto after = scheduler_->Lookup({p});
     EXPECT_EQ(after.first, (std::vector<std::uint8_t>{1}));
 
-    // An overwrite: invisible again for the window, then republished.
-    ASSERT_TRUE(scheduler_->PrepareDump({p}).HasValue());
-    during = scheduler_->Lookup({p});
-    EXPECT_EQ(during.first, (std::vector<std::uint8_t>{0}));
-    ConcludeAsWriter(p);
-    scheduler_->FinishDump({p}, true);
+    // A re-dump of the published p: filtered, never re-windowed -- the
+    // block stays visible the whole time.
+    auto redump = scheduler_->PrepareDump({p});
+    ASSERT_TRUE(redump.HasValue());
+    EXPECT_EQ(redump.Value(), (std::vector<std::uint8_t>{0}));
     after = scheduler_->Lookup({p});
     EXPECT_EQ(after.first, (std::vector<std::uint8_t>{1}));
 
@@ -1028,29 +1034,28 @@ TEST_F(CacheSchedulerTest, DumpWindowLifecycleConcludesBothWays)
 
 TEST_F(CacheSchedulerTest, PrepareDumpBatchFailureConcludesOpenedAsFailed)
 {
-    // The pool is full and every slot but one is pinned by a read
-    // window: the write of a fresh key finds no victim once the last
-    // unpinned block is re-windowed for overwrite.
+    // The pool is full and one slot short of fully pinned: the batch's
+    // first fresh key takes the last unpinned block as its victim, and
+    // the second finds none.
     for (std::uint32_t i = 1; i <= kSlotCount; ++i) { Publish(KeyOf(i)); }
     for (std::uint32_t i = 1; i < kSlotCount; ++i) {
         ASSERT_TRUE(scheduler_->PrepareLoad({KeyOf(i)}).Success());
     }
-    const BlockId a = KeyOf(kSlotCount);
-    const BlockId fresh = KeyOf(300);
+    const BlockId taken = KeyOf(300);
+    const BlockId refused = KeyOf(301);
 
-    auto refused = scheduler_->PrepareDump({a, fresh});
-    ASSERT_FALSE(refused.HasValue());
-    EXPECT_EQ(refused.Error(), Status::NoSpace());
+    auto res = scheduler_->PrepareDump({taken, refused});
+    ASSERT_FALSE(res.HasValue());
+    EXPECT_EQ(res.Error(), Status::NoSpace());
 
-    // a was concluded as a failed write: invalidated, even though the
-    // batch never wrote it -- its content was already obsolete the
-    // moment the batch re-windowed it.
-    auto res = scheduler_->Lookup({a});
-    EXPECT_EQ(res.first, (std::vector<std::uint8_t>{0}));
+    // taken's window was concluded as a failed write: it leaves as
+    // never requested, even though the batch never wrote it.
+    auto missed = scheduler_->Lookup({taken});
+    EXPECT_EQ(missed.first, (std::vector<std::uint8_t>{0}));
 
     // The read windows survived the failed write batch untouched.
-    res = scheduler_->Lookup({KeyOf(1)});
-    EXPECT_EQ(res.first, (std::vector<std::uint8_t>{1}));
+    auto kept = scheduler_->Lookup({KeyOf(1)});
+    EXPECT_EQ(kept.first, (std::vector<std::uint8_t>{1}));
     for (std::uint32_t i = 1; i < kSlotCount; ++i) { scheduler_->FinishLoad({KeyOf(i)}, true); }
 }
 
@@ -1065,22 +1070,52 @@ TEST_F(CacheSchedulerTest, PrepareDumpFiltersWindowsAndDuplicates)
     ASSERT_TRUE(scheduler_->PrepareLoad({b}).Success());
 
     // The first occurrence of dup opens the window; the second runs
-    // into it. a re-windows in place; b's write is dropped.
+    // into it. a is published and b is inside a read window: both
+    // writes are dropped.
     auto mask = scheduler_->PrepareDump({a, b, dup, dup});
     ASSERT_TRUE(mask.HasValue());
-    EXPECT_EQ(mask.Value(), (std::vector<std::uint8_t>{1, 0, 1, 0}));
+    EXPECT_EQ(mask.Value(), (std::vector<std::uint8_t>{0, 0, 1, 0}));
 
     // b's read window survived the filtered write untouched.
     auto res = scheduler_->Lookup({b});
     EXPECT_EQ(res.first, (std::vector<std::uint8_t>{1}));
     scheduler_->FinishLoad({b}, true);
 
-    // The batch concludes its accepted blocks alone.
-    ConcludeAsWriter(a);
+    // The batch concludes its accepted blocks alone; a never left.
     ConcludeAsWriter(dup);
-    scheduler_->FinishDump({a, dup}, true);
+    scheduler_->FinishDump({dup}, true);
     res = scheduler_->Lookup({a, dup});
     EXPECT_EQ(res.first, (std::vector<std::uint8_t>{1, 1}));
+}
+
+TEST_F(CacheSchedulerTest, RedumpPlansKeepPublishedBlocksReadable)
+{
+    const BlockId a = KeyOf(72);
+    const BlockId b = KeyOf(73);
+    Publish(a);
+
+    // The re-dump of a is filtered; the fresh b opens its window.
+    auto mask = scheduler_->PrepareDump({a, b});
+    ASSERT_TRUE(mask.HasValue());
+    EXPECT_EQ(mask.Value(), (std::vector<std::uint8_t>{0, 1}));
+
+    // The read path of a flows right through the write plan: lookup,
+    // window, fill-free read and conclusion, all while b is in flight.
+    auto res = scheduler_->Lookup({a});
+    EXPECT_EQ(res.first, (std::vector<std::uint8_t>{1}));
+    ASSERT_TRUE(scheduler_->PrepareLoad({a}).Success());
+    auto read = worker_->AcquireLoad(a);
+    ASSERT_TRUE(read.HasValue());
+    EXPECT_EQ(read->GetState(), CacheBuffer::HandleState::Ready);
+    scheduler_->FinishLoad({a}, true);
+    res = scheduler_->Lookup({a});
+    EXPECT_EQ(res.first, (std::vector<std::uint8_t>{1}));
+
+    // The accepted block concludes alone.
+    ConcludeAsWriter(b);
+    scheduler_->FinishDump({b}, true);
+    res = scheduler_->Lookup({b});
+    EXPECT_EQ(res.first, (std::vector<std::uint8_t>{1}));
 }
 
 TEST_F(CacheSchedulerTest, PrepareDumpDeduplicatesAcrossBatches)
@@ -1129,12 +1164,13 @@ TEST_F(CacheSchedulerTest, ALowerDumpFilterNarrowsTheDemotionFlight)
                                               {x, y}
     }));
 
-    // x's local pin went with the refusal: the block is writable again.
-    auto writable = scheduler_->PrepareDump({x});
-    ASSERT_TRUE(writable.HasValue());
-    EXPECT_EQ(writable.Value(), (std::vector<std::uint8_t>{1}));
-    ConcludeAsWriter(x);
-    scheduler_->FinishDump({x}, true);
+    // x's local pin went with the refusal: the block stays a published
+    // hit, its re-dump filtered.
+    auto redump = scheduler_->PrepareDump({x});
+    ASSERT_TRUE(redump.HasValue());
+    EXPECT_EQ(redump.Value(), (std::vector<std::uint8_t>{0}));
+    auto res = scheduler_->Lookup({x});
+    EXPECT_EQ(res.first, (std::vector<std::uint8_t>{1}));
 
     // The drain flight carries y alone.
     scheduler_->FinishOffload({y}, true);
@@ -1153,12 +1189,13 @@ TEST_F(CacheSchedulerTest, AMalformedLowerDumpMaskRefusesTheDemotionBatch)
     ASSERT_FALSE(refused.HasValue());
     EXPECT_EQ(refused.Error(), Status::Unhealthy());
 
-    // The local pin unwound with the refusal: the block is writable again.
-    auto writable = scheduler_->PrepareDump({x});
-    ASSERT_TRUE(writable.HasValue());
-    EXPECT_EQ(writable.Value(), (std::vector<std::uint8_t>{1}));
-    ConcludeAsWriter(x);
-    scheduler_->FinishDump({x}, true);
+    // The local pin unwound with the refusal: the block stays a
+    // published hit, its re-dump filtered.
+    auto redump = scheduler_->PrepareDump({x});
+    ASSERT_TRUE(redump.HasValue());
+    EXPECT_EQ(redump.Value(), (std::vector<std::uint8_t>{0}));
+    auto res = scheduler_->Lookup({x});
+    EXPECT_EQ(res.first, (std::vector<std::uint8_t>{1}));
 }
 
 TEST(CacheSchedulerIsolationTest, AFailedFillWithholdsItsSlotFromTheNextMiss)

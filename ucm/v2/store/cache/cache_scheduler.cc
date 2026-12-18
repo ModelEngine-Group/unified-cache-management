@@ -177,9 +177,7 @@ Expected<std::vector<std::uint8_t>> CacheScheduler::PrepareDump(
         }
         if (st.Failure()) {
             // Conclude the windows this batch opened with failure: newly
-            // reserved blocks leave as never requested and overwritten
-            // blocks are invalidated -- their content was already obsolete
-            // the moment this batch re-windowed them for writing.
+            // reserved blocks leave as never requested.
             for (const BlockId& key : opened) { (void)buffer_.FinishDump(key, false); }
             return st;
         }
