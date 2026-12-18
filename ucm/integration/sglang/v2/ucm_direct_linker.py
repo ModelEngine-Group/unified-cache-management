@@ -275,12 +275,23 @@ class UcmDirectLinker(UnifiedCacheLinker):
 
     def _start_group_load(self):
         pending = self._pending_loads
-        keys = b"".join(
-            keys for sections in pending.values() for _, _, keys in sections
-        )
-        keys = self._group_load_keys(bool(pending), keys)
-        if keys is None:
-            return -1
+        keys = None
+        if not self._tp_only or self._owns_scheduler:
+            keys = b"".join(
+                keys for sections in pending.values() for _, _, keys in sections
+            )
+            if self._tp_only:
+                keys = (
+                    b"".join(
+                        dict.fromkeys(keys[i : i + 16] for i in range(0, len(keys), 16))
+                    )
+                    if pending
+                    else None
+                )
+            else:
+                keys = self._group_load_keys(bool(pending), keys)
+                if keys is None:
+                    return -1
 
         windows = b""
         error_message = None
@@ -291,7 +302,17 @@ class UcmDirectLinker(UnifiedCacheLinker):
                     windows = keys
             except Exception as error:
                 error_message = str(error)
-        error_message = self._broadcast_group_result(error_message)
+        if self._tp_only:
+            # Pure TP uses the wrapper's same-batch admission invariant.
+            active, error_message = self._broadcast_group_result(
+                (keys is not None, error_message) if self._owns_scheduler else None
+            )
+            if active != bool(pending):
+                raise RuntimeError("Pure TP ranks disagree on whether a load is queued")
+            if not active:
+                return -1
+        else:
+            error_message = self._broadcast_group_result(error_message)
 
         index = self.layer_done_counter.update_producer()
         self._group_load_windows[index] = windows
@@ -319,23 +340,6 @@ class UcmDirectLinker(UnifiedCacheLinker):
         return index
 
     def _group_load_keys(self, active, keys):
-        if self._tp_only:
-            # Packed replicated pools and TP shards share logical Block IDs.
-            # Compare the set, since the order of local reads is immaterial.
-            blocks = {keys[i : i + 16] for i in range(0, len(keys), 16)}
-            unique = b"".join(sorted(blocks))
-            votes = torch.tensor(
-                [int(not active), *_plan_digest_vote(bytes([active]) + unique)],
-                dtype=torch.int64,
-                device="cpu",
-            )
-            dist.all_reduce(votes, op=dist.ReduceOp.MIN, group=self._cache_group)
-            idle, *digest = votes.tolist()
-            if idle:
-                return None
-            if _plan_votes_match(digest):
-                return unique
-
         # The wrapper can still admit or allocate a request on only some ranks.
         plans = [None] * dist.get_world_size(self._cache_group)
         dist.all_gather_object(plans, (active, keys), group=self._cache_group)
