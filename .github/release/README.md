@@ -814,6 +814,12 @@ workflow only uploads Actions artifacts, with no publication channel, and it
 does not call `sync-builders`: source Builders are pinned directly by digest.
 The full matrix behavior of PR and release callers is unchanged.
 
+The Gate declares `retention_days` as a `number` input, and a reusable
+workflow only creates its jobs when such an input receives a JSON number. Job
+outputs and `workflow_dispatch` inputs are strings, so the caller forwards the
+validated value as `fromJSON(needs.resolve.outputs.retention_days)`; passing
+`inputs.retention_days` directly leaves the run with no Gate jobs.
+
 ## Artifact names
 
 Build inputs and staged results are scoped by run:

@@ -37,6 +37,7 @@ jobs:
     outputs:
       source_ref: ${{ steps.resolve.outputs.source_ref }}
       backends: ${{ steps.resolve.outputs.backends }}
+      retention_days: ${{ steps.resolve.outputs.retention_days }}
     steps:
       - id: resolve
         name: Resolve the branch head to an immutable commit
@@ -63,6 +64,8 @@ jobs:
               exit 2
               ;;
           esac
+          # Strip leading zeros so the value stays valid JSON for fromJSON().
+          RETENTION_DAYS=$((10#${RETENTION_DAYS}))
           if [ "${RETENTION_DAYS}" -lt 1 ] || [ "${RETENTION_DAYS}" -gt 90 ]; then
             echo "retention_days must be an integer from 1 to 90" >&2
             exit 2
@@ -70,7 +73,10 @@ jobs:
           {
             echo "source_ref=${source_ref}"
             echo "backends=${backends}"
+            echo "retention_days=${RETENTION_DAYS}"
           } >>"${GITHUB_OUTPUT}"
+          # Backticks in these format strings are literal Markdown.
+          # shellcheck disable=SC2016
           {
             echo "### UCM Developer Wheel Build"
             echo
@@ -91,4 +97,7 @@ jobs:
     with:
       source_ref: ${{ needs.resolve.outputs.source_ref }}
       backends: ${{ needs.resolve.outputs.backends }}
-      retention_days: ${{ inputs.retention_days }}
+      # Job outputs are strings. A reusable workflow only starts its jobs when
+      # a number input receives a JSON number, so forward the validated value
+      # through fromJSON() instead of the raw dispatch input.
+      retention_days: ${{ fromJSON(needs.resolve.outputs.retention_days) }}

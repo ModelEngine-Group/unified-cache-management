@@ -1135,13 +1135,21 @@ def test_developer_wheel_workflow_selects_branch_and_compile_type() -> None:
     assert "@uri" in resolve
     assert "cuda|cann-a2|cann-a3|cann-a5" in resolve
     assert 'echo "source_ref=${source_ref}"' in resolve
+    # The Gate declares retention_days as a number input. Reusable jobs are
+    # only created for a JSON number, so the validated string output is
+    # converted with fromJSON() instead of forwarding the dispatch input.
+    assert 'echo "retention_days=${RETENTION_DAYS}"' in resolve
+    assert "RETENTION_DAYS=$((10#${RETENTION_DAYS}))" in resolve
+    assert workflow["jobs"]["resolve"]["outputs"]["retention_days"] == (
+        "${{ steps.resolve.outputs.retention_days }}"
+    )
     build = workflow["jobs"]["build"]
     assert build["uses"] == "./.github/workflows/_native-wheel-gate.yml"
-    assert build["with"]["source_ref"] == (
-        "${{ needs.resolve.outputs.source_ref }}"
-    )
+    assert build["with"]["source_ref"] == ("${{ needs.resolve.outputs.source_ref }}")
     assert build["with"]["backends"] == "${{ needs.resolve.outputs.backends }}"
-    assert build["with"]["retention_days"] == "${{ inputs.retention_days }}"
+    assert build["with"]["retention_days"] == (
+        "${{ fromJSON(needs.resolve.outputs.retention_days) }}"
+    )
     assert "secrets." not in yaml.safe_dump(workflow)
 
 
@@ -1161,7 +1169,7 @@ def test_native_wheel_gate_filters_build_and_validation_matrices_by_backend() ->
     assert "select(($wanted | index($wheel.backend)) != null)" in run
     assert "($wheel_matrix.include | map(.id)) as $selected" in run
     assert "select(.wheel_id as $id | $selected | index($id))" in run
-    assert "select(.platform_arg | startswith(\"ascend\"))" in run
+    assert 'select(.platform_arg | startswith("ascend"))' in run
     # Existing PR callers keep the complete matrix by leaving the filter empty.
     pull_request = _load("pull-request.yml")
     caller = pull_request["jobs"]["native-wheel-build"]
