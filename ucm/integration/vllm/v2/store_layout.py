@@ -1,7 +1,8 @@
-"""Compile complete distributed blocks into a ready-to-use group store layout."""
+"""Compile stage-local transfers for independently keyed group shards."""
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -51,7 +52,7 @@ def shard_replicas(
 
 @dataclass(frozen=True)
 class GroupStoreLayout:
-    """Final local IO sizes and offsets within a complete distributed chunk."""
+    """Final local IO sizes and offsets within one logical shard."""
 
     spec: UCMKVCacheSpec
     group_id: int
@@ -61,12 +62,13 @@ class GroupStoreLayout:
     replica_count: int
     # Matrices: [blocks in this chunk/window, local segments].
     # HBM offsets are relative to each segment's local block base.
-    segment_byte_offsets_in_block: np.ndarray
-    chunk_segment_bytes: np.ndarray
-    # Store offsets within the complete policy object.
-    chunk_segment_offsets: np.ndarray
-    whole_chunk_nbytes: int
-    # Segment byte size -> count across all shards, before rank-local slicing.
+    local_hbm_offsets: np.ndarray
+    local_segment_bytes: np.ndarray
+    # Store offsets within the shard object.
+    local_store_offsets: np.ndarray
+    shards: tuple[tuple[int, int], ...]
+    shard_chunk_nbytes: int
+    # Segment byte size -> count across PP stages in one shard.
     segment_size_counts: dict[int, int]
 
     @property
@@ -82,39 +84,12 @@ class GroupStoreLayout:
         parallel_topology: ParallelTopology,
         parallel_rank: ParallelRank,
         metadata_by_stage: Mapping[int, GroupLayoutMetadata],
-        *,
-        group_store_offset: int = 0,
     ) -> GroupStoreLayout:
-        """Assemble a full block, expand to a chunk, then create the final layout."""
+        """Pack all blocks of a PP stage together in each logical shard."""
         group_spec = kv_cache_spec.groups[group_id]
         blocks_per_chunk = kv_cache_spec.blocks_per_chunk[group_id]
         if group_spec.restore_policy is None or blocks_per_chunk <= 0:
             raise ValueError(f"KV cache group {group_id} is not stored")
-        global_block_sizes, global_states_per_block = [], []
-        local_segment_start, local_segment_count, local_shard = 0, 0, None
-        replica_index: int | None = None
-        replica_count = 0
-        owners = {
-            shard: replicas
-            for pp_rank, metadata in metadata_by_stage.items()
-            for shard, replicas in shard_replicas(
-                parallel_topology,
-                pp_rank,
-                metadata.tp_shards,
-                group_spec.dcp_sharded,
-                state_shard_ranks=metadata.state_shard_ranks,
-            ).items()
-        }
-        for ucm_shard, replica_ranks in sorted(owners.items()):
-            metadata = metadata_by_stage[ucm_shard.pp_rank]
-            if parallel_rank in replica_ranks:
-                local_segment_start = len(global_block_sizes)
-                local_segment_count = len(metadata.sizes)
-                local_shard = ucm_shard
-                replica_index = replica_ranks.index(parallel_rank)
-                replica_count = len(replica_ranks)
-            global_block_sizes.extend(metadata.sizes)
-            global_states_per_block.extend(metadata.states_per_block)
         block_token_span = group_spec.block_token_span
         block_token_counts = np.full(
             blocks_per_chunk, block_token_span, dtype=np.uint64
@@ -130,36 +105,79 @@ class GroupStoreLayout:
             and kv_cache_spec.chunk_size < block_token_span
         ):
             block_token_counts[0] = kv_cache_spec.chunk_size
-        block_segment_bytes = np.asarray(global_block_sizes, dtype=np.uint64)
-        block_segment_states = np.asarray(global_states_per_block, dtype=np.uint64)
-        for token_count in block_token_counts:
-            if token_count != block_token_span:
-                if not all(
-                    meta.supports_partial_tokens for meta in metadata_by_stage.values()
-                ):
+        shards = ()
+        local_shard = replica_index = None
+        replica_count = 0
+        local_segment_bytes = local_store_offsets = local_hbm_offsets = np.empty(
+            (blocks_per_chunk, 0), dtype=np.uint64
+        )
+        shard_chunk_nbytes = 0
+        segment_counts: Counter[int] = Counter()
+        for pp_rank, metadata in sorted(metadata_by_stage.items()):
+            owners = shard_replicas(
+                parallel_topology,
+                pp_rank,
+                metadata.tp_shards,
+                group_spec.dcp_sharded,
+                state_shard_ranks=metadata.state_shard_ranks,
+            )
+            stage_shards = tuple(
+                (shard.head_shard, shard.dcp_shard) for shard in owners
+            )
+            if shards and stage_shards != shards:
+                raise ValueError(
+                    f"PP stages disagree on shards for KV group {group_id}"
+                )
+            shards = stage_shards
+
+            block_segment_bytes = np.asarray(metadata.sizes, dtype=np.uint64)
+            if block_token_counts[0] != block_token_span:
+                if not metadata.supports_partial_tokens:
                     raise ValueError(
                         f"KV cache group {group_id} requires whole-block access: "
-                        f"its KV layout is not token-contiguous for {int(token_count)}-token slices"
+                        f"its KV layout is not token-contiguous for {int(block_token_counts[0])}-token slices"
                     )
-                if (
-                    token_count * block_segment_states % np.uint64(block_token_span)
-                ).any():
+                states = np.asarray(metadata.states_per_block, dtype=np.uint64)
+                if (block_token_counts[0] * states % np.uint64(block_token_span)).any():
                     raise ValueError(
                         f"Token ranges must align with stored states in group {group_id}"
                     )
-        chunk_segment_bytes = (
-            block_token_counts[:, None]
-            * block_segment_bytes[None, :]
-            // np.uint64(block_token_span)
-        )
-        chunk_segment_offsets = (
-            np.cumsum(chunk_segment_bytes).reshape(chunk_segment_bytes.shape)
-            - chunk_segment_bytes
-        )
-        sizes, counts = np.unique(chunk_segment_bytes, return_counts=True)
-        local_segment_slice = slice(
-            local_segment_start, local_segment_start + local_segment_count
-        )
+            # Rows are blocks, columns are segments. A partial first block
+            # contributes only the bytes covered by the requested tokens.
+            stage_segment_bytes = (
+                block_token_counts[:, None]
+                * block_segment_bytes
+                // np.uint64(block_token_span)
+            )
+            unique, counts = np.unique(stage_segment_bytes, return_counts=True)
+            segment_counts.update(
+                dict(zip(unique.tolist(), counts.tolist(), strict=True))
+            )
+            if pp_rank == parallel_rank.pp_rank:
+                for shard, ranks in owners.items():
+                    if parallel_rank in ranks:
+                        local_shard = shard
+                        replica_index = ranks.index(parallel_rank)
+                        replica_count = len(ranks)
+                        break
+                local_segment_bytes = stage_segment_bytes
+                # Earlier PP stages occupy the prefix of this shard. Within
+                # this stage, flatten in block-major order to get segment ends.
+                stage_offset = np.uint64(shard_chunk_nbytes)
+                segment_ends = np.cumsum(stage_segment_bytes).reshape(
+                    stage_segment_bytes.shape
+                )
+                local_store_offsets = stage_offset + segment_ends - stage_segment_bytes
+
+                # HBM offsets start at each segment's block base. A sliding
+                # window may skip the first block's leading tokens.
+                local_hbm_offsets = (
+                    block_token_offsets[:, None]
+                    * block_segment_bytes
+                    // np.uint64(block_token_span)
+                )
+            shard_chunk_nbytes += int(stage_segment_bytes.sum())
+
         return cls(
             spec=kv_cache_spec,
             group_id=group_id,
@@ -167,16 +185,12 @@ class GroupStoreLayout:
             shard=local_shard,
             replica_index=replica_index,
             replica_count=replica_count,
-            segment_byte_offsets_in_block=block_token_offsets[:, None]
-            * block_segment_bytes[local_segment_slice][None, :]
-            // np.uint64(block_token_span),
-            chunk_segment_bytes=chunk_segment_bytes[:, local_segment_slice].copy(),
-            chunk_segment_offsets=(
-                chunk_segment_offsets[:, local_segment_slice]
-                + np.uint64(group_store_offset)
-            ),
-            whole_chunk_nbytes=int(chunk_segment_bytes.sum()),
-            segment_size_counts=dict(zip(sizes.tolist(), counts.tolist(), strict=True)),
+            local_hbm_offsets=local_hbm_offsets,
+            local_segment_bytes=local_segment_bytes,
+            local_store_offsets=local_store_offsets,
+            shards=shards,
+            shard_chunk_nbytes=shard_chunk_nbytes,
+            segment_size_counts=dict(segment_counts),
         )
 
     def dump_chunk_mask(self, token_starts: np.ndarray) -> np.ndarray | None:
@@ -206,12 +220,12 @@ class GroupStoreLayout:
             )
         chunk_count = len(token_starts)
         segment_columns = slice(None) if segment_mask is None else segment_mask
-        segment_byte_sizes = self.chunk_segment_bytes[:, segment_columns]
+        segment_byte_sizes = self.local_segment_bytes[:, segment_columns]
         blocks_per_chunk = self.spec.blocks_per_chunk[self.group_id]
         device_ptrs = self.group_layout.resolve_ptrs(
             vllm_block_ids, segment_mask=segment_mask
         ).reshape(chunk_count, blocks_per_chunk, segment_byte_sizes.shape[1])
-        device_ptrs += self.segment_byte_offsets_in_block[:, segment_columns]
+        device_ptrs += self.local_hbm_offsets[:, segment_columns]
         if not self.group.is_sliding_window:
             device_ptrs += self.group_layout.tokens_to_bytes(
                 np.asarray(token_starts, dtype=np.uint64)
@@ -222,7 +236,7 @@ class GroupStoreLayout:
         transfer_shape = (chunk_count, segment_byte_sizes.size)
         return (
             np.broadcast_to(
-                self.chunk_segment_offsets[:, segment_columns].reshape(-1),
+                self.local_store_offsets[:, segment_columns].reshape(-1),
                 transfer_shape,
             ),
             device_ptrs.reshape(transfer_shape),

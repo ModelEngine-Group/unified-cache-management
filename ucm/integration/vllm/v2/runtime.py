@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from collections.abc import Iterable, Sequence
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
@@ -25,11 +25,11 @@ from .engine_compat import (
     shared_kv_cache_layers,
 )
 from .kv_cache_spec import (
-    RestorePolicy,
     UCMKVCacheSpec,
     is_block_first_layout,
     parse_kv_cache_config,
 )
+from .store_client import BLOCK_ID_SIZE
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -40,7 +40,7 @@ logger = init_logger(__name__)
 
 
 # Development format revision; compatibility with old records is not maintained.
-UCM_CHUNK_ID_VERSION = 7
+UCM_CHUNK_ID_VERSION = 9
 UCM_CONNECTOR_V2_NAME = "UCMConnectorV2"
 _CONNECTOR_LAUNCH_KEYS = (
     "chunk_size",
@@ -96,19 +96,20 @@ class UCMStorageHandshake(KVConnectorHandshakeMetadata):
     rank: ParallelRank
     cache_block_size: int
     spec: UCMKVCacheSpec | None = None
-
-
-def make_common_ucm_chunk_ids(chunk_hashes: Iterable[bytes]) -> tuple[bytes, ...]:
-    """Keep the first 15 bytes of each chained MD5 digest."""
-    return tuple(value[:15] for value in chunk_hashes)
+    shards_by_group: tuple[tuple[int, tuple[tuple[int, int], ...]], ...] = ()
 
 
 def make_ucm_chunk_ids(
-    common_ucm_chunk_ids: Sequence[bytes],
-    restore_policy: RestorePolicy = RestorePolicy.FA,
+    chunk_hashes: Sequence[bytes],
+    *,
+    group_id: int,
+    head_shard: int = 0,
+    dcp_shard: int = 0,
 ) -> tuple[bytes, ...]:
-    """Append the restore policy to the common MD5 prefix."""
-    return tuple(value + restore_policy.tag for value in common_ucm_chunk_ids)
+    """Keep 13 digest bytes and append one byte per logical shard coordinate."""
+    suffix = bytes((group_id, head_shard, dcp_shard))
+    prefix_size = BLOCK_ID_SIZE - len(suffix)
+    return tuple(digest[:prefix_size] + suffix for digest in chunk_hashes)
 
 
 def _parse_launch_config(raw_config: dict[str, Any]) -> dict[str, Any]:

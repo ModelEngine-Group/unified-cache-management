@@ -42,18 +42,6 @@ class RestorePolicy(Enum):
     WA = "WA"  # sliding-window groups that store a window tail
     STATE = "State"  # mamba state snapshot groups
 
-    @property
-    def tag(self) -> bytes:
-        """Policy ID stored in a chunk key's final byte."""
-        return _RESTORE_POLICY_TAGS[self]
-
-
-_RESTORE_POLICY_TAGS = {
-    RestorePolicy.FA: b"\x00",
-    RestorePolicy.WA: b"\x01",
-    RestorePolicy.STATE: b"\x02",
-}
-
 
 _SLIDING_KINDS = frozenset(
     (KVCacheSpecKind.SLIDING_WINDOW, KVCacheSpecKind.SLIDING_WINDOW_MLA)

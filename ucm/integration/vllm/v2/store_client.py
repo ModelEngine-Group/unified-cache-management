@@ -18,8 +18,8 @@ from typing import Any
 import numpy as np
 
 BLOCK_ID_SIZE = 16
-# Scheduler jobs use odd IDs; each Worker allocates even IDs for layerwise IO.
-# Bulk IO uses the Scheduler job ID directly. Completion queues are Worker-local.
+# Scheduler jobs use odd IDs; each Worker allocates even IDs for sub-jobs.
+# Single-submit bulk IO uses the Scheduler job ID directly. Completion queues are Worker-local.
 JOB_ID_STRIDE = 2
 
 
@@ -137,6 +137,14 @@ class StoreSchedulerClient(_StoreBinding):
     def __init__(self, launch_config: dict[str, Any], runtime: dict[str, Any]) -> None:
         super().__init__(launch_config, runtime)
         self._scheduler = self._assembler.get_scheduler()
+
+    def lookup(self, ucm_keys: tuple[bytes, ...]) -> tuple[bytes, bool]:
+        hits, from_lower = self._scheduler.lookup(_pack_keys(ucm_keys))
+        if len(hits) != len(ucm_keys):
+            raise RuntimeError(
+                f"Store Lookup returned {len(hits)} hit bytes for {len(ucm_keys)} keys"
+            )
+        return hits, from_lower
 
     def lookup_on_prefix(self, ucm_keys: tuple[bytes, ...]) -> tuple[int, bool]:
         return self._scheduler.lookup_on_prefix(_pack_keys(ucm_keys))

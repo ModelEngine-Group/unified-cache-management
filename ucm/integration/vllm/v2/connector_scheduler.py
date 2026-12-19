@@ -21,7 +21,6 @@ from .protocol import RequestMetadata, UCMConnectorMetadata, UCMDispatchPlan
 from .runtime import (
     ParallelRank,
     UCMStorageHandshake,
-    make_common_ucm_chunk_ids,
     make_ucm_chunk_ids,
 )
 from .store_client import (
@@ -40,6 +39,7 @@ if TYPE_CHECKING:
     from .runtime import UCMRuntimeContext
 
 logger = init_logger(__name__)
+BOUNDARY_LOOKUP_WINDOW = 8
 
 
 class JobOperation(Enum):
@@ -63,37 +63,50 @@ class PendingJob:
     pinned_block_ids: tuple[int, ...] = ()
 
 
-def _dump_plan_block_ids(plan: UCMDispatchPlan) -> tuple[int, ...]:
-    """Collect unique non-null physical GPU block IDs read by one dump plan."""
+def _dump_plan_block_ids(
+    plan: UCMDispatchPlan, blocks_per_chunk: Sequence[int]
+) -> tuple[int, ...]:
+    """Pin the union of accepted chunk rows per group, in block table order."""
     seen: dict[int, None] = {}
-    for group_block_ids in plan.vllm_block_ids_by_group:
-        block_ids = (
-            group_block_ids.tolist()
-            if hasattr(group_block_ids, "tolist")
-            else group_block_ids
-        )
-        for block_id in block_ids:
+    for group_id, ids in zip(plan.group_ids, plan.vllm_block_ids_by_group, strict=True):
+        selections = [
+            s.chunk_indices for s in plan.shard_plans if s.group_id == group_id
+        ]
+        if not selections:
+            continue
+        if all(selection is not None for selection in selections):
+            rows = np.unique(np.concatenate(selections))
+            ids = (
+                np.asarray(ids)
+                .reshape(len(plan.token_starts), blocks_per_chunk[group_id])[rows]
+                .reshape(-1)
+            )
+        for block_id in ids:
             if block_id > 0:
-                seen.setdefault(block_id, None)
+                seen.setdefault(int(block_id), None)
     return tuple(seen)
 
 
 def _filter_dump_plan(plan: UCMDispatchPlan, keep_mask: np.ndarray) -> UCMDispatchPlan:
-    """Narrow a dump plan to the chunks accepted by Store PrepareDump."""
-    chunk_count = len(plan.ucm_keys)
-    return replace(
-        plan,
-        ucm_keys=tuple(
-            key for key, keep in zip(plan.ucm_keys, keep_mask, strict=True) if keep
-        ),
-        token_starts=plan.token_starts[keep_mask],
-        vllm_block_ids_by_group=tuple(
-            np.asarray(group_block_ids, dtype=np.uint64)
-            .reshape(chunk_count, -1)[keep_mask]
-            .reshape(-1)
-            for group_block_ids in plan.vllm_block_ids_by_group
-        ),
-    )
+    """PrepareDump returns shard-major verdicts. Keep parent block tables intact."""
+    accepted = []
+    start = 0
+    for shard in plan.shard_plans:
+        end = start + len(shard.ucm_keys)
+        mask = keep_mask[start:end]
+        start = end
+        if mask.all():
+            accepted.append(shard)
+        elif mask.any():
+            rows = np.flatnonzero(mask)
+            accepted.append(
+                replace(
+                    shard,
+                    chunk_indices=rows,
+                    ucm_keys=tuple(shard.ucm_keys[i] for i in rows),
+                )
+            )
+    return replace(plan, shard_plans=tuple(accepted))
 
 
 @dataclass
@@ -110,7 +123,7 @@ class RequestState:
     hbm_hit_tokens: int = 0
     external_hit_tokens: int = 0
     num_tokens: int = 0
-    common_chunk_hashes: tuple[bytes, ...] = ()
+    chunk_hashes: tuple[bytes, ...] = ()
     # Cleared after the first scheduled step builds its initial Get plans.
     # JobResult records actual IO completion and success independently.
     needs_load: bool = False
@@ -131,6 +144,10 @@ class UCMConnectorScheduler:
         # CacheStore joins the worker-led domain after receiving its slot size.
         self._store_scheduler: StoreSchedulerClient | None = None
         self.groups_by_policy = groups_by_restore_policy(self.spec)
+        self.shards_by_group: dict[int, tuple[tuple[int, int], ...]] = {}
+        self.shards_by_policy: dict[RestorePolicy, tuple[tuple[int, int, int], ...]] = (
+            {}
+        )
         self._recompute_tokens = recompute_tokens
         self._chunk_hasher = RequestHasher(
             context.fingerprint
@@ -179,33 +196,69 @@ class UCMConnectorScheduler:
     def set_xfer_handshake_metadata(
         self, metadata: Mapping[int | tuple[int, ...], UCMStorageHandshake]
     ) -> None:
-        if self._store_scheduler is None:
-            block_size = max(worker.cache_block_size for worker in metadata.values())
-            shared_spec = next(iter(metadata.values())).spec
-            if shared_spec is not None:
-                self.spec = shared_spec
-                self.groups_by_policy = groups_by_restore_policy(self.spec)
-                self._chunk_hasher = RequestHasher(
-                    self.context.fingerprint
-                ).make_request_block_hasher(
-                    self.spec.chunk_size,
-                    num_hash_lookahead_tokens=self.context.num_hash_lookahead_tokens,
-                )
-            self._store_scheduler = StoreSchedulerClient(
-                self.context.launch_config,
-                self.context.store_runtime(block_size),
+        if self._store_scheduler is not None:
+            return
+
+        first = next(iter(metadata.values()))
+        block_size = first.cache_block_size
+        for worker in metadata.values():
+            if (
+                worker.shards_by_group != first.shards_by_group
+                or worker.cache_block_size != block_size
+            ):
+                raise ValueError("Workers disagree on shard keys or cache block size")
+
+        spec = first.spec if first.spec is not None else self.spec
+        shards_by_group = dict(first.shards_by_group)
+        groups_by_policy = groups_by_restore_policy(spec)
+        shards_by_policy = {}
+        for policy, groups in groups_by_policy.items():
+            shards = []
+            for group in groups:
+                group_id = group.group_id
+                group_shards = shards_by_group.get(group_id)
+                if not group_shards:
+                    raise ValueError(f"Missing shards for KV group {group_id}")
+                for head, dcp in group_shards:
+                    shard = (group_id, head, dcp)
+                    if not all(0 <= coord <= 255 for coord in shard):
+                        raise ValueError(
+                            f"Shard coordinates (group, head, dcp) must fit one byte each: {shard}"
+                        )
+                    shards.append(shard)
+            shards_by_policy[policy] = tuple(shards)
+
+        chunk_hasher = self._chunk_hasher
+        if spec.chunk_size != self.spec.chunk_size:
+            chunk_hasher = RequestHasher(
+                self.context.fingerprint
+            ).make_request_block_hasher(
+                spec.chunk_size,
+                num_hash_lookahead_tokens=self.context.num_hash_lookahead_tokens,
             )
-            store_cfg = self.context.launch_config.get(
-                "store_config", self.context.launch_config
-            )
-            logger.info(
-                "UCM scheduler store initialized: workers=%d, cache_block_size=%d, "
-                "chunk_size=%d, store_pipeline=%s",
-                len(metadata),
-                block_size,
-                self.spec.chunk_size,
-                store_cfg.get("store_pipeline"),
-            )
+        store_scheduler = StoreSchedulerClient(
+            self.context.launch_config,
+            self.context.store_runtime(block_size),
+        )
+
+        self.spec = spec
+        self.groups_by_policy = groups_by_policy
+        self._chunk_hasher = chunk_hasher
+        self.shards_by_group = shards_by_group
+        self.shards_by_policy = shards_by_policy
+        self._store_scheduler = store_scheduler
+
+        store_cfg = self.context.launch_config.get(
+            "store_config", self.context.launch_config
+        )
+        logger.info(
+            "UCM scheduler store initialized: workers=%d, cache_block_size=%d, "
+            "chunk_size=%d, store_pipeline=%s",
+            len(metadata),
+            block_size,
+            self.spec.chunk_size,
+            store_cfg.get("store_pipeline"),
+        )
 
     def on_new_request(self, request: Request) -> None:
         if self._store_scheduler is None:
@@ -231,9 +284,7 @@ class UCMConnectorScheduler:
             request_state.logged_hit = False
             request_state.prefetch_failed = False
             request_state.num_tokens = len(request.all_token_ids)
-            request_state.common_chunk_hashes = make_common_ucm_chunk_ids(
-                self._chunk_hasher(request)
-            )
+            request_state.chunk_hashes = tuple(self._chunk_hasher(request))
             request_state.num_preemptions = request.num_preemptions
             if request.num_preemptions > 0:
                 logger.info(
@@ -246,7 +297,7 @@ class UCMConnectorScheduler:
         if request.skip_reading_external_kv or request_state.prefetch_failed:
             return 0, False
         hit_tokens, prefetch_keys = self._lookup_hit_tokens(
-            request_state.common_chunk_hashes,
+            request_state.chunk_hashes,
             request_state.num_tokens,
             num_computed_tokens,
         )
@@ -324,43 +375,60 @@ class UCMConnectorScheduler:
                 )
                 request_state.needs_load = False
 
-    def _lookup_key_groups(
-        self,
-        common_chunk_hashes: Sequence[bytes],
-    ) -> dict[RestorePolicy, tuple[bytes, ...]]:
-        return {
-            policy: make_ucm_chunk_ids(common_chunk_hashes, policy)
-            for policy in self.groups_by_policy
-        }
+    def _lookup_keys(
+        self, hashes: Sequence[bytes], policy: RestorePolicy
+    ) -> tuple[bytes, ...]:
+        """Transpose shard-major key columns so each chunk occupies adjacent slots."""
+        columns = [
+            make_ucm_chunk_ids(hashes, group_id=group, head_shard=head, dcp_shard=dcp)
+            for group, head, dcp in self.shards_by_policy[policy]
+        ]
+        return tuple(key for row in zip(*columns) for key in row)
+
+    def _lookup_boundary_end(
+        self, hashes: Sequence[bytes], policy: RestorePolicy, end: int
+    ) -> tuple[int, bool]:
+        width = len(self.shards_by_policy[policy])
+        if width == 1:
+            index, lower = self._store_scheduler.lookup_on_reverse(
+                self._lookup_keys(hashes[:end], policy)
+            )
+            return index + 1, lower
+        while end:
+            start = max(0, end - BOUNDARY_LOOKUP_WINDOW)
+            keys = self._lookup_keys(hashes[start:end], policy)
+            hits, lower = self._store_scheduler.lookup(keys)
+            rows = np.frombuffer(hits, dtype=np.uint8).reshape(end - start, width)
+            complete = np.flatnonzero(rows.all(axis=1))
+            if complete.size:
+                return start + int(complete[-1]) + 1, lower
+            end = start
+        return 0, False
 
     def _lookup_hit_tokens(
         self,
-        common_chunk_hashes: Sequence[bytes],
+        chunk_hashes: Sequence[bytes],
         num_tokens: int,
         hbm_hit_tokens: int,
     ) -> tuple[int, tuple[bytes, ...]]:
         """Find the combined hit boundary across tiers and keys needing prefetch.
 
-        Store v2 LookupOnPrefix / LookupOnReverse report the combined hit across
-        hot and lower tiers; their boolean flag indicates whether any block in
-        that hit came from a lower tier and should be prefetched before loading.
+        Lookup returns a lower-tier flag for the whole batch. PreparePrefetch
+        skips already resident keys in the final prefix and boundary.
         """
         chunk_size = self.spec.chunk_size
         first_chunk_index = hbm_hit_tokens // chunk_size
         max_end = min(
             max(num_tokens - self._recompute_tokens, 0) // chunk_size,
-            len(common_chunk_hashes),
+            len(chunk_hashes),
         )
         if not self.groups_by_policy or max_end <= first_chunk_index:
             return 0, ()
-        key_groups = self._lookup_key_groups(
-            common_chunk_hashes[first_chunk_index:max_end]
-        )
-        fa_keys = key_groups.get(RestorePolicy.FA, ())
+        hashes = chunk_hashes[first_chunk_index:max_end]
+        fa_width = len(self.shards_by_policy.get(RestorePolicy.FA, ()))
+        fa_keys = self._lookup_keys(hashes, RestorePolicy.FA) if fa_width else ()
         boundary_groups = tuple(
-            (policy, keys)
-            for policy, keys in key_groups.items()
-            if policy is not RestorePolicy.FA
+            policy for policy in self.shards_by_policy if policy is not RestorePolicy.FA
         )
         end = max_end - first_chunk_index
         fa_end = 0
@@ -370,18 +438,15 @@ class UCMConnectorScheduler:
         try:
             if fa_keys:
                 index, fa_from_lower = self._store_scheduler.lookup_on_prefix(fa_keys)
-                end = index + 1
+                end = (index + 1) // fa_width
                 if self.context.drop_eagle_block and end > 0:
                     end -= 1
                 fa_end = end
             while end and boundary_groups:
                 previous_end = end
-                for policy, keys in boundary_groups:
-                    index, from_lower = self._store_scheduler.lookup_on_reverse(
-                        keys[:end]
-                    )
+                for policy in boundary_groups:
+                    end, from_lower = self._lookup_boundary_end(hashes, policy, end)
                     boundary_from_lower[policy] = from_lower
-                    end = index + 1
                     boundary_ends[policy.value] = end
                     if end == 0:
                         break
@@ -410,10 +475,10 @@ class UCMConnectorScheduler:
             return 0, ()
         prefetch_keys: list[bytes] = []
         if fa_keys and fa_from_lower:
-            prefetch_keys.extend(fa_keys[:end])
-        for policy, keys in boundary_groups:
+            prefetch_keys.extend(fa_keys[: end * fa_width])
+        for policy in boundary_groups:
             if boundary_from_lower.get(policy, False):
-                prefetch_keys.append(keys[end - 1])
+                prefetch_keys.extend(self._lookup_keys(hashes[end - 1 : end], policy))
         hit_tokens = (first_chunk_index + end) * chunk_size - hbm_hit_tokens
         return hit_tokens, tuple(prefetch_keys)
 
@@ -448,7 +513,8 @@ class UCMConnectorScheduler:
     ) -> UCMDispatchPlan:
         job_id = self._allocate_job_id()
         try:
-            self._store_scheduler.prepare_load(plan.ucm_keys)
+            keys = plan.all_ucm_keys
+            self._store_scheduler.prepare_load(keys)
         except Exception as exc:
             log_store_failure(
                 logger,
@@ -461,21 +527,23 @@ class UCMConnectorScheduler:
             )
             return replace(plan, prepared_job=None)
         prepared_job = self._track_prepared_job(
-            job_id, JobOperation.LOAD, request_id, plan.ucm_keys
+            job_id, JobOperation.LOAD, request_id, keys
         )
         return replace(plan, prepared_job=prepared_job)
 
     def _prepare_dump_plan(
         self, request_id: str, plan: UCMDispatchPlan
     ) -> UCMDispatchPlan | None:
-        pinned_block_ids = _dump_plan_block_ids(plan)
-        if pinned_block_ids and self._gpu_block_pool is None:
+        if self._gpu_block_pool is None and _dump_plan_block_ids(
+            plan, self.spec.blocks_per_chunk
+        ):
             raise RuntimeError(
                 "GPU block pool must be bound before scheduling async dump jobs"
             )
         job_id = self._allocate_job_id()
         try:
-            accept_mask = self._store_scheduler.prepare_dump(plan.ucm_keys)
+            keys = plan.all_ucm_keys
+            accept_mask = self._store_scheduler.prepare_dump(keys)
         except Exception as exc:
             log_store_failure(
                 logger,
@@ -493,7 +561,8 @@ class UCMConnectorScheduler:
             return None
         if not keep_mask.all():
             plan = _filter_dump_plan(plan, keep_mask)
-            pinned_block_ids = _dump_plan_block_ids(plan)
+            keys = plan.all_ucm_keys
+        pinned_block_ids = _dump_plan_block_ids(plan, self.spec.blocks_per_chunk)
         if pinned_block_ids:
             self._gpu_block_pool.touch(
                 [self._gpu_block_pool.blocks[block_id] for block_id in pinned_block_ids]
@@ -502,7 +571,7 @@ class UCMConnectorScheduler:
             job_id,
             JobOperation.DUMP,
             request_id,
-            plan.ucm_keys,
+            keys,
             pinned_block_ids=pinned_block_ids,
         )
         return replace(plan, prepared_job=prepared_job)
@@ -687,7 +756,8 @@ class UCMConnectorScheduler:
         return _build_state_dump_plans(
             self.spec,
             self.groups_by_policy,
-            request_state.common_chunk_hashes,
+            request_state.chunk_hashes,
+            shards_by_group=self.shards_by_group,
             num_tokens=hashable_tokens,
             matched_prefix_tokens=(
                 request_state.hbm_hit_tokens + request_state.external_hit_tokens
@@ -774,10 +844,11 @@ class UCMConnectorScheduler:
         return _build_dispatch_plans(
             self.spec,
             self.groups_by_policy,
-            request_state.common_chunk_hashes,
+            request_state.chunk_hashes,
             block_tables,
             token_start,
             token_end,
+            shards_by_group=self.shards_by_group,
             is_load=is_load,
             scheduled_tokens=scheduled_tokens,
         )
