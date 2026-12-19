@@ -36,6 +36,27 @@ python -m pip install "setuptools>=64" wheel "cmake>=3.18"
 
 当前源码要求 Python 3.10 或更新版本。构建 UCM 前先安装引擎及其设备依赖。下面的 `--no-build-isolation` 会使用当前环境，不会自动准备兼容的引擎或工具链。
 
+## 使用 GitHub Actions 构建 Wheel { #github-actions-wheel }
+
+只需要构建产物的开发者可以使用仓库的 **Actions -> UCM Developer Wheel Build -> Run workflow**，无需在本地准备编译环境。工作流输入如下：
+
+| 输入 | 取值 | 含义 |
+| --- | --- | --- |
+| Branch | 仓库中的任意分支，默认 `develop` | 分支头只解析一次为提交；后续构建始终使用该固定提交。 |
+| Compile type | `all`、`cuda`、`cann-a2`、`cann-a3`、`cann-a5` | `cann-a2`、`cann-a3`、`cann-a5` 分别选择昇腾 A2、A3、A5；`cuda` 构建所选提交支持的全部 CUDA 变体；`all` 构建全部后端。 |
+| Retention days | `1` 到 `90`，默认 `14` | 运行产物可下载的保留天数。 |
+
+工作流使用所选提交的发布元数据和摘要固定的 Builder，编译 Wheel 并通过 `auditwheel` 修复；昇腾 Wheel 还会在匹配的目标 Runtime 中执行安装和导入验证。该工作流不会上传 PyPI，也不会创建 GitHub Release。
+
+构建完成后，打开对应的运行记录，在 **Artifacts** 中下载 `ucm-wheel-<wheel-id>-run-<run-id>` 产物。也可以用下面命令下载同一次运行的全部 Wheel：
+
+```bash
+gh run download <run-id> --repo <owner>/unified-cache-management \
+  --pattern 'ucm-wheel-*' --dir ./ucm-wheels
+```
+
+每个产物都包含 `.whl`、`wheel-result.json`，以及 `auditwheel-repair.txt`、`auditwheel-show.txt` 报告。`ucm-wheel-<wheel-id>-run-<run-id>` 名称标明了 Python ABI、CPU 架构和后端，安装前可据此匹配目标环境。
+
 ## vLLM（CUDA） { #vllm-cuda-platform }
 
 为所用模型和 CUDA 设备准备好 vLLM 环境，然后构建：

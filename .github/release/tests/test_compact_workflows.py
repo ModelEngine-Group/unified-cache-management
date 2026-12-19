@@ -936,6 +936,7 @@ def test_native_wheel_gate_uses_source_builders_without_publication() -> None:
     assert set(workflow["on"]) == {"workflow_call"}
     assert set(workflow["on"]["workflow_call"]["inputs"]) == {
         "source_ref",
+        "backends",
         "retention_days",
     }
     assert workflow["permissions"] == {"contents": "read", "packages": "read"}
@@ -1113,3 +1114,63 @@ def test_draft_retention_runs_separately_on_completed_trusted_tags():
     for option in ("--current-tag", "--dry-run", "--report", "--inventory"):
         assert option in commands
     assert "continue-on-error" not in yaml.safe_dump(job)
+
+
+def test_developer_wheel_workflow_selects_branch_and_compile_type() -> None:
+    workflow = _load("ucm-developer-wheel.yml")
+    assert workflow["permissions"] == {"contents": "read", "packages": "read"}
+    dispatch = workflow["on"]["workflow_dispatch"]["inputs"]
+    assert dispatch["branch"]["required"] is True
+    assert dispatch["branch"]["default"] == "develop"
+    assert dispatch["compile_type"]["options"] == [
+        "all",
+        "cuda",
+        "cann-a2",
+        "cann-a3",
+        "cann-a5",
+    ]
+    assert dispatch["retention_days"]["default"] == 14
+    resolve = workflow["jobs"]["resolve"]["steps"][0]["run"]
+    assert "git check-ref-format --branch" in resolve
+    assert "@uri" in resolve
+    assert "cuda|cann-a2|cann-a3|cann-a5" in resolve
+    assert 'echo "source_ref=${source_ref}"' in resolve
+    # The Gate declares retention_days as a number input. Reusable jobs are
+    # only created for a JSON number, so the validated string output is
+    # converted with fromJSON() instead of forwarding the dispatch input.
+    assert 'echo "retention_days=${RETENTION_DAYS}"' in resolve
+    assert "RETENTION_DAYS=$((10#${RETENTION_DAYS}))" in resolve
+    assert workflow["jobs"]["resolve"]["outputs"]["retention_days"] == (
+        "${{ steps.resolve.outputs.retention_days }}"
+    )
+    build = workflow["jobs"]["build"]
+    assert build["uses"] == "./.github/workflows/_native-wheel-gate.yml"
+    assert build["with"]["source_ref"] == ("${{ needs.resolve.outputs.source_ref }}")
+    assert build["with"]["backends"] == "${{ needs.resolve.outputs.backends }}"
+    assert build["with"]["retention_days"] == (
+        "${{ fromJSON(needs.resolve.outputs.retention_days) }}"
+    )
+    assert "secrets." not in yaml.safe_dump(workflow)
+
+
+def test_native_wheel_gate_filters_build_and_validation_matrices_by_backend() -> None:
+    workflow = _load("_native-wheel-gate.yml")
+    inputs = workflow["on"]["workflow_call"]["inputs"]
+    assert inputs["backends"]["required"] is False
+    assert inputs["backends"]["default"] == ""
+    plan = next(
+        step
+        for step in workflow["jobs"]["plan-wheels"]["steps"]
+        if step.get("id") == "plan"
+    )
+    assert plan["env"]["BACKENDS"] == "${{ inputs.backends }}"
+    run = plan["run"]
+    assert "No Wheel task is available for requested backend" in run
+    assert "select(($wanted | index($wheel.backend)) != null)" in run
+    assert "($wheel_matrix.include | map(.id)) as $selected" in run
+    assert "select(.wheel_id as $id | $selected | index($id))" in run
+    assert 'select(.platform_arg | startswith("ascend"))' in run
+    # Existing PR callers keep the complete matrix by leaving the filter empty.
+    pull_request = _load("pull-request.yml")
+    caller = pull_request["jobs"]["native-wheel-build"]
+    assert "backends" not in caller["with"]
