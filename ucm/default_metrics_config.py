@@ -663,10 +663,6 @@ _CONNECTOR_COUNTER_METRICS = [
         "connector_runtime_mode_transitions_total",
         "Online runtime mode transitions observed by this connector",
     ),
-    (
-        "connector_runtime_mode_control_read_errors_total",
-        "Failures reading the online runtime-mode control file",
-    ),
     # -- Multimodal Encoder Cache (EC) connector observability ----------------
     # Exported exclusively by UCMECPromMetrics to avoid duplicate registration
     # when UCMConnector (KV) and UCMECConnector (EC) coexist in one process.
