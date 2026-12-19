@@ -25,10 +25,11 @@
 """Mount UCM's runtime mode control endpoint on the vLLM OpenAI API server.
 
 The vLLM API server runs in a different process from the engine-core
-scheduler.  This module therefore only exposes HTTP; the endpoint writes the
-same control file that the scheduler-side UCM connector polls (see
-``ucm/runtime_mode.py``), and reads the scheduler status records for the
-effective mode.
+scheduler.  This module exposes an HTTP endpoint on the API server and adds
+two utility methods (``ucm_get_runtime_mode`` / ``ucm_set_runtime_mode``) to
+``EngineCore``.  HTTP requests are forwarded over vLLM's existing EngineCore
+utility RPC to the in-memory switch owned by the scheduler-side UCM connector;
+no control or status files are used.
 
 The FastAPI app builder moved between vLLM releases:
 
@@ -43,9 +44,8 @@ code.  Route installation is idempotent in case both hooks see the same
 function.
 """
 
-import asyncio
 import functools
-from typing import Any, Optional
+from typing import Any
 
 from ucm.integration.vllm.patch.utils import when_imported
 from ucm.logger import init_logger
@@ -54,9 +54,10 @@ logger = init_logger(__name__)
 
 ROUTE_STATE_MARK = "_ucm_runtime_mode_http_installed"
 _PATCH_MARK = "_ucm_runtime_mode_http_patched"
+_ENGINE_CORE_PATCH_MARK = "_ucm_runtime_mode_engine_core_patched"
 
 
-def install_runtime_mode_http_routes(app: Any, args: Any = None, service: Any = None):
+def install_runtime_mode_http_routes(app: Any, service: Any = None):
     """Attach GET/POST ``/v1/ucm/runtime_mode`` to a FastAPI app.
 
     Imports FastAPI lazily so importing this patch module does not require a
@@ -68,27 +69,20 @@ def install_runtime_mode_http_routes(app: Any, args: Any = None, service: Any = 
     from fastapi import APIRouter, Request
     from fastapi.responses import JSONResponse
 
-    from ucm.runtime_mode_http import (
-        DEFAULT_WAIT_S,
-        ROUTE_PATH,
-        RuntimeModeHttpService,
-    )
+    from ucm.runtime_mode_http import ROUTE_PATH, RuntimeModeHttpService
 
     if service is None:
-        service = RuntimeModeHttpService(args=args)
+        service = RuntimeModeHttpService()
     router = APIRouter()
 
     @router.get(ROUTE_PATH)
-    async def get_runtime_mode(engine_id: Optional[str] = None):
-        status_code, body = await asyncio.to_thread(service.get_state, engine_id)
+    async def get_runtime_mode(request: Request):
+        engine_client = getattr(request.app.state, "engine_client", None)
+        status_code, body = await service.get_state(engine_client)
         return JSONResponse(status_code=status_code, content=body)
 
     @router.post(ROUTE_PATH)
-    async def set_runtime_mode(
-        request: Request,
-        engine_id: Optional[str] = None,
-        wait: float = DEFAULT_WAIT_S,
-    ):
+    async def set_runtime_mode(request: Request):
         try:
             payload = await request.json()
         except Exception:
@@ -96,9 +90,8 @@ def install_runtime_mode_http_routes(app: Any, args: Any = None, service: Any = 
                 status_code=400,
                 content={"detail": "request body must be valid JSON"},
             )
-        status_code, body = await asyncio.to_thread(
-            service.set_mode, payload, engine_id, wait
-        )
+        engine_client = getattr(request.app.state, "engine_client", None)
+        status_code, body = await service.set_mode(payload, engine_client)
         return JSONResponse(status_code=status_code, content=body)
 
     app.include_router(router)
@@ -114,9 +107,8 @@ def _patch_build_app_module(module: Any) -> None:
     @functools.wraps(original)
     def build_app(*args, **kwargs):
         app = original(*args, **kwargs)
-        vllm_args = args[0] if args else kwargs.get("args")
         try:
-            install_runtime_mode_http_routes(app, vllm_args)
+            install_runtime_mode_http_routes(app)
         except Exception:
             # The control API is an optional management surface: never let a
             # failure here prevent the engine API server from starting.
@@ -134,6 +126,65 @@ def _patch_build_app_module(module: Any) -> None:
     )
 
 
+def _patch_engine_core_module(module: Any) -> None:
+    """Expose the scheduler-side runtime switch as EngineCore utility methods."""
+    from ucm.runtime_mode import UCMRuntimeMode
+
+    engine_core_cls = getattr(module, "EngineCore", None)
+    if engine_core_cls is None or getattr(
+        engine_core_cls, _ENGINE_CORE_PATCH_MARK, False
+    ):
+        return
+
+    def _ucm_connector(engine_core: Any) -> Any:
+        scheduler = getattr(engine_core, "scheduler", None)
+        return getattr(scheduler, "connector", None)
+
+    def _unsupported_state(connector: Any) -> dict[str, Any]:
+        return {
+            "engine_id": getattr(connector, "engine_id", None),
+            "mode": UCMRuntimeMode.ENABLED.value,
+            "enabled": True,
+            "supported": False,
+            "connector": type(connector).__name__ if connector is not None else None,
+        }
+
+    def ucm_get_runtime_mode(self) -> dict[str, Any]:
+        connector = _ucm_connector(self)
+        getter = getattr(connector, "get_runtime_mode_state", None)
+        if not callable(getter):
+            return _unsupported_state(connector)
+        return getter()
+
+    def ucm_set_runtime_mode(self, enabled: bool) -> dict[str, Any]:
+        connector = _ucm_connector(self)
+        setter = getattr(connector, "set_runtime_mode", None)
+        if not callable(setter):
+            state = _unsupported_state(connector)
+            state.update(
+                {
+                    "applied": False,
+                    "detail": "the vLLM engine on this core is not using a "
+                    "controllable UCMConnector",
+                }
+            )
+            return state
+        if not isinstance(enabled, bool):
+            state = ucm_get_runtime_mode(self)
+            state.update({"applied": False, "detail": "'enabled' must be a boolean"})
+            return state
+        return setter(enabled)
+
+    engine_core_cls.ucm_get_runtime_mode = ucm_get_runtime_mode
+    engine_core_cls.ucm_set_runtime_mode = ucm_set_runtime_mode
+    setattr(engine_core_cls, _ENGINE_CORE_PATCH_MARK, True)
+    logger.info(
+        "UCM patched %s.EngineCore for in-memory runtime mode control",
+        getattr(module, "__name__", "<unknown module>"),
+    )
+
+
+when_imported("vllm.v1.engine.core")(_patch_engine_core_module)
 when_imported("vllm.entrypoints.openai.api_server")(_patch_build_app_module)
 when_imported("vllm.entrypoints.launchers.app")(_patch_build_app_module)
 # The >=0.30 entry module imports ``build_app`` by name; hooking it as well

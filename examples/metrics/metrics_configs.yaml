@@ -316,8 +316,6 @@ counter:
     documentation: "Requests answered as full external misses because online runtime mode is disabled"
   - name: "connector_runtime_mode_transitions_total"
     documentation: "Online runtime mode transitions observed by this connector"
-  - name: "connector_runtime_mode_control_read_errors_total"
-    documentation: "Failures reading the online runtime-mode control file"
 
   # -- DramStore client observability -----------------------------------------
   - name: "dramstore_lookup_tasks_submitted_total"
