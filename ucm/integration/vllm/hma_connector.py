@@ -2040,7 +2040,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                 "seeded_prompt_hash=%s, block_hash_cache_size=%s",
                 dump_wa,
                 getattr(self, "skip_wa_dump", False),
-                self.window_group_ids,
+                tuple(self.window_group_ids),
                 getattr(self, "decode_dump_step_interval", 1),
                 seeded_hashes is not None,
                 getattr(self, "block_hash_cache_size", 0),
@@ -3101,6 +3101,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
 
         if getattr(self, "_dump_batches", None):
             self._reap_dump_batches()
+            self._dump_batches_reaped_this_step = True
         if not metadata.request_meta and metadata.dump_batch_id is None:
             return
 
@@ -3294,9 +3295,10 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             and not getattr(self, "_finished_async_load_req_ids", None)
             and not getattr(self, "_failed_fawa_loads", None)
             and not getattr(self, "_dump_batches", None)
-            and not getattr(self, "_finished_dump_req_ids", None)
+            and not getattr(self, "_finished_dumping_req_ids", None)
             and not getattr(self, "_async_dump_req_ids", None)
         ):
+            self._dump_batches_reaped_this_step = False
             return None, None
         if (
             getattr(self, "use_decode_offload", False)
@@ -3327,7 +3329,15 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                 "version lacks KVConnectorTransferResults.failed_recving: "
                 f"{sorted(self._failed_fawa_loads)}"
             )
-        finished_dumps = self._collect_finished_dump_reqs(finished_req_ids)
+        reap_batches = not (
+            getattr(self, "_dump_batches_reaped_this_step", False)
+            and not finished_req_ids
+            and not getattr(self, "_finished_dumping_req_ids", None)
+        )
+        self._dump_batches_reaped_this_step = False
+        finished_dumps = self._collect_finished_dump_reqs(
+            finished_req_ids, reap_batches=reap_batches
+        )
         finished_sending = finished_dumps - pending_async_loads - finished_recving
         return finished_sending or None, finished_recving or None
 

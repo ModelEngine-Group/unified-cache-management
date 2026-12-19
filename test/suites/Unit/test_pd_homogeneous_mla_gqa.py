@@ -3000,3 +3000,160 @@ def test_fawa_skip_wa_dump_static_config_disables_wa_without_proxy_metadata(
     finally:
         d_conn.shutdown()
         p_conn.shutdown()
+
+
+def test_fawa_info_once_args_hashable_and_noop_layer_hooks_and_single_reap_per_step(
+    monkeypatch, tmp_path
+):
+    """Covers three decode hot-path fixes:
+    1. FAWA kv_consumer info_once passes only hashable arguments (no list).
+    2. Non-layerwise connectors bypass per-layer timing decorators while
+       UCMLayerWiseConnector keeps them.
+    3. get_finished(set()) after wait_for_save() does not call store.check()
+       a second time in the same step when no request is finishing.
+    """
+    from functools import lru_cache
+
+    import ucm.integration.vllm.hma_connector as hma_mod
+    import ucm.integration.vllm.ucm_connector as ucm_mod
+    from ucm.integration.vllm.hma_connector import (
+        FAWADumpTask,
+        UCMFAWAConnector,
+        UCMFAWAConnectorMetadata,
+    )
+
+    shared_store = _FakeSharedStore()
+    monkeypatch.setattr(
+        "ucm.integration.vllm.ucm_connector.UcmConnectorFactoryV1.create_connector",
+        lambda name, cfg, mod_path=None: shared_store,
+    )
+    monkeypatch.setattr(
+        "ucm.integration.vllm.hma_connector.UcmConnectorFactoryV1.create_connector",
+        lambda name, cfg, mod_path=None: shared_store,
+    )
+    monkeypatch.setattr(
+        "ucm.integration.vllm.hma_connector._scheduler_read_block_size",
+        lambda **kwargs: 4096,
+    )
+    monkeypatch.setattr(
+        UCMFAWAConnector,
+        "can_handle_kv_cache_config",
+        classmethod(lambda cls, cfg: cfg is not None),
+    )
+    monkeypatch.setattr(
+        UCMFAWAConnector,
+        "can_handle_ascend_kv_cache_config",
+        classmethod(lambda cls, cfg: cfg is not None),
+    )
+
+    # 1. Verify lru_cache-backed info_once succeeds (raises TypeError on list args).
+    seen_logs: list[tuple] = []
+
+    @lru_cache(maxsize=64)
+    def _strict_info_once(msg, *args):
+        seen_logs.append((msg, args))
+
+    monkeypatch.setattr(hma_mod.logger, "info_once", _strict_info_once)
+
+    d_kv_cfg = _make_v41_ascend_kv_cache_config(
+        fa_block_size=16,
+        swa_block_size=16,
+        prefix_replay_tokens=0,
+        swa_bounded_replay=False,
+    )
+    d_cfg = _make_vllm_config(
+        model="/mnt/model/DeepSeek-V4.1",
+        is_mla=True,
+        tp_size=2,
+        block_size=16,
+        kv_role="kv_consumer",
+        use_layerwise=False,
+        use_decode_offload=True,
+        storage_backend=[str(tmp_path)],
+        extra_config={"skip_wa_dump": True},
+    )
+    d_cfg.model_config.hf_config = SimpleNamespace(compress_ratios=[1, 0])
+    d_conn = UCMConnector(d_cfg, KVConnectorRole.SCHEDULER, d_kv_cfg)
+
+    lw_cfg = _make_vllm_config(
+        model="/mnt/model/Qwen3-32B",
+        is_mla=False,
+        tp_size=2,
+        block_size=16,
+        kv_role="kv_producer",
+        use_layerwise=True,
+        storage_backend=str(tmp_path),
+    )
+    lw_conn = UCMConnector(lw_cfg, KVConnectorRole.SCHEDULER)
+    try:
+        req = SimpleNamespace(
+            request_id="hashable-log-1",
+            status=None,
+            all_token_ids=list(range(20)),
+            num_tokens=20,
+            num_prompt_tokens=20,
+            num_computed_tokens=20,
+        )
+        assert d_conn.get_num_new_matched_tokens(req, 0) == (0, False)
+        assert any("FAWA kv_consumer decode offload active" in m for m, _ in seen_logs)
+
+        # 2. Non-layerwise FAWA bypasses per-layer timing wrapper; layerwise keeps it.
+        metric_calls: list[dict] = []
+        monkeypatch.setattr(
+            ucm_mod.ucmmetrics, "update_stats", lambda d: metric_calls.append(dict(d))
+        )
+        d_conn._metrics_enabled = True
+        lw_conn._metrics_enabled = True
+        d_conn.wait_for_layer_load("layer.0")
+        d_conn.save_kv_layer("layer.0", None, None)
+        assert metric_calls == []
+
+        assert lw_conn.wait_for_layer_load.__name__ == "wait_for_layer_load"
+        assert lw_conn.save_kv_layer.__name__ == "save_kv_layer"
+
+        # 3. Single store.check() per step between wait_for_save() and get_finished().
+        checks = 0
+
+        class _CountingStore:
+            def check(self, task):
+                nonlocal checks
+                checks += 1
+                return False
+
+            def wait(self, task):
+                return None
+
+        worker = d_conn.connector
+        worker.fa_store = _CountingStore()
+        worker.wa_store = None
+        worker.device = None
+        worker._dump_batches = []
+        worker._finished_dumping_req_ids = set()
+        worker._async_dump_req_ids = {"req-in-flight"}
+        worker._register_dump_batch(
+            ("req-in-flight",),
+            [FAWADumpTask("FA", worker.fa_store, object(), 1, 0)],
+            dump_batch_id=None,
+            has_unpinned_recyclable_blocks=False,
+        )
+
+        worker.bind_connector_metadata(UCMFAWAConnectorMetadata({}, set()))
+        worker.wait_for_save()
+        assert checks == 1
+        # Same step, no finished requests -> skips duplicate store.check().
+        assert worker.get_finished(set()) == (None, None)
+        assert checks == 1
+
+        # Direct get_finished() without prior wait_for_save() still polls.
+        assert worker.get_finished(set()) == (None, None)
+        assert checks == 2
+
+        # With a finished request, get_finished() polls even right after wait_for_save().
+        worker.bind_connector_metadata(UCMFAWAConnectorMetadata({}, set()))
+        worker.wait_for_save()
+        assert checks == 3
+        assert worker.get_finished({"req-in-flight"}) == (None, None)
+        assert checks == 4
+    finally:
+        lw_conn.shutdown()
+        d_conn.shutdown()

@@ -315,6 +315,19 @@ def _record_counter(name: str, value: float = 1.0) -> None:
     ucmmetrics.update_stats({name: value})
 
 
+def _noop_wait_for_layer_load(layer_name: str) -> None:
+    return None
+
+
+def _noop_save_kv_layer(
+    layer_name: str,
+    kv_layer: torch.Tensor,
+    attn_metadata: "AttentionMetadata",
+    **kwargs,
+) -> None:
+    return None
+
+
 def _record_connector_interface_duration(func):
     metric_name = f"connector_{func.__name__}_duration_ms"
 
@@ -3059,6 +3072,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
     def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:
         self._release_bound_async_load_event()
         self._wait_for_save_called = False
+        self._dump_batches_reaped_this_step = False
         super().bind_connector_metadata(connector_metadata)
         if self._needs_async_load_event(connector_metadata) and self.enable_event_sync:
             # Record after KV block initialization, before MRV2 enqueues forward.
@@ -3446,11 +3460,16 @@ class UCMDirectConnector(KVConnectorBase_V1):
             self._async_dump_req_ids.difference_update(preempted_req_ids)
             self._finished_dumping_req_ids.difference_update(preempted_req_ids)
 
-    def _collect_finished_dump_reqs(self, finished_req_ids: set[str]) -> set[str]:
+    def _collect_finished_dump_reqs(
+        self, finished_req_ids: set[str], *, reap_batches: bool = True
+    ) -> set[str]:
         """Reap completed dumps and return finished requests whose dumps ended."""
-        self._reap_dump_batches()
+        if reap_batches:
+            self._reap_dump_batches()
         tracked_finished = finished_req_ids & self._async_dump_req_ids
         self._finished_dumping_req_ids.update(tracked_finished)
+        if not self._finished_dumping_req_ids:
+            return set()
         dumping_req_ids = {
             request_id
             for batch in self._dump_batches
@@ -5128,6 +5147,20 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
             self.connector = UCMLayerWiseConnector(vllm_config, role, kv_cache_config)
         else:
             self.connector = UCMDirectConnector(vllm_config, role, kv_cache_config)
+
+        # Bypass per-layer timing wrappers when the selected connector does not
+        # implement layerwise hooks (avoids ~100 empty perf_counter + stats calls
+        # per decode step on FAWA / Direct / CP / non-layerwise HLA).
+        if (
+            getattr(type(self.connector), "wait_for_layer_load", None)
+            is UCMDirectConnector.wait_for_layer_load
+        ):
+            self.wait_for_layer_load = _noop_wait_for_layer_load  # type: ignore[method-assign]
+        if (
+            getattr(type(self.connector), "save_kv_layer", None)
+            is UCMDirectConnector.save_kv_layer
+        ):
+            self.save_kv_layer = _noop_save_kv_layer  # type: ignore[method-assign]
 
         if type(self.connector) in (
             UCMDirectConnector,
