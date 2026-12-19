@@ -3130,9 +3130,9 @@ class UCMDirectConnector(KVConnectorBase_V1):
         finally:
             self._release_dump_event_handle(pending_dump_task)
 
-    def _release_dump_event_handle(self, pending_dump_task: PendingDumpTask) -> None:
+    def _release_dump_event_handle(self, pending_dump_task: Any) -> None:
         event_handle = pending_dump_task.event_handle
-        if self.enable_event_sync and event_handle and self.device is not None:
+        if event_handle and self.device is not None:
             pending_dump_task.event_handle = 0
             event_refs = getattr(self, "_dump_event_refs", None)
             if event_refs and event_handle in event_refs:
@@ -3430,8 +3430,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
                         )
                         self._record_counter("connector_dump_wait_errors_total")
                     finally:
-                        if dump_task.event_handle and self.device is not None:
-                            self.device.destroy_event_handle(dump_task.event_handle)
+                        self._release_dump_event_handle(dump_task)
                 else:
                     in_flight_tasks.append(dump_task)
 

@@ -155,7 +155,11 @@ def hla():
             "_wait_window_load",
             "_wait_layer_load_pair",
             "_wait_ple_on_same_layer",
+            "_acquire_dump_event_handle",
+            "_track_dump_event_ref",
             "_submit_layer_dump",
+            "_submit_unowned_slot_dumps",
+            "_submit_commit_dump",
             "_drain_unwaited_loads",
             "wait_for_layer_load",
             "save_kv_layer",
@@ -245,6 +249,7 @@ def hla():
         "build_connector_worker_meta",
         "_register_dump_batch",
         "_reap_dump_batches",
+        "_release_dump_event_handle",
         "_handle_pinned_preemptions",
         "_collect_finished_dump_reqs",
         "request_finished",
@@ -3539,3 +3544,321 @@ def test_hla_layerwise_ple_dump_allocates_fresh_stage_and_keeps_it_alive(
     assert stage2.data_ptr() != stage1.data_ptr()
     assert bytes(stage1.buf) == b"AAAA\x00\x00\x00\x00"
     assert bytes(stage2.buf) == b"CCCC\x00\x00\x00\x00"
+
+
+def test_hla_layerwise_shares_single_dump_event_and_releases_once(hla):
+    layout = hla.HybridLinearAttentionLayout.__new__(hla.HybridLinearAttentionLayout)
+    layout.width = 2
+    layout.group_pairs = {0: {0, 1}, 1: {0}}
+    layout.layer_column_bytes = {"fa0": 8, "fa1": 8, "state0": 8}
+    layout.extract_layer_addrs = lambda layer_name, block_ids: np.ones(
+        (len(block_ids), 2), dtype=np.uint64
+    )
+
+    connector = hla.UCMHybridLinearAttentionLayerWiseConnector()
+    connector.kv_cache_layout = layout
+    connector.layer_order = ["fa0", "state0", "fa1"]
+    connector.layer_to_group = {"fa0": 0, "state0": 1, "fa1": 0}
+    connector.layer_to_slot = {"fa0": 0, "state0": 0, "fa1": 1}
+    connector._max_slot = 1
+    connector._group_commit_layer = {0: "fa1"}
+    connector._deferred_dump_layers = {"fa1"}
+    connector._dumped_layers = set()
+    connector._dumped_group_slots = set()
+    connector._submitted_group_slots = set()
+    connector._waited_group_slots = set()
+    connector._dump_tasks = []
+    connector._dump_batches = []
+    connector._async_dump_req_ids = set()
+    connector._finished_dumping_req_ids = set()
+    connector._connector_worker_meta = hla.UCMWorkerMetadata()
+    connector._save_bytes_total = 0
+    connector.is_save = False
+    connector.need_load = False
+    connector._state_group_ids = {1}
+    connector._record_load_bytes = lambda: None
+
+    events_created = []
+    events_destroyed = []
+    submitted_events = []
+    done_flags = {}
+
+    def _next_event():
+        handle = 500 + len(events_created)
+        events_created.append(handle)
+        return handle
+
+    def _submit(store, req_blocks, keys, shards, ptrs, event):
+        task_id = f"task-{len(submitted_events)}"
+        submitted_events.append(event)
+        done_flags[task_id] = False
+        return task_id
+
+    connector._get_event_handle = _next_event
+    connector.device = SimpleNamespace(
+        destroy_event_handle=lambda h: events_destroyed.append(h)
+    )
+    connector.store = SimpleNamespace(check=lambda task: done_flags[task])
+    connector._rank_consistency = SimpleNamespace(
+        enabled=False,
+        submit_dump=_submit,
+        wait_dump=lambda task: None,
+        finish_dump=lambda req_ids: None,
+        update_worker_meta=lambda meta: None,
+    )
+
+    # Full-graph decode catch-up: fa0 + state0 + commit all share ONE event.
+    connector._connector_metadata = hla.UCMConnectorMetadata(
+        request_meta={"req-1": object()}, dump_batch_id=None
+    )
+    connector._dump_plan = (
+        [b"fa-k", b"st-k"],
+        [1, 2],
+        [0, 1],
+        {"req-1"},
+        {"req-1": [b"fa-k", b"st-k"]},
+    )
+    connector._ensure_dump_plan = lambda: connector._dump_plan
+    connector.wait_for_save()
+
+    assert events_created == [500]
+    assert submitted_events == [500, 500, 500]
+    assert events_destroyed == []
+    assert len(connector._dump_batches) == 1
+    assert connector._dump_batches[0].has_unpinned_recyclable_blocks is True
+
+    # Completing two of three tasks must NOT destroy the shared event yet.
+    done_flags["task-0"] = True
+    done_flags["task-1"] = True
+    connector._reap_dump_batches()
+    assert events_destroyed == []
+
+    # Completing the last task destroys the shared event exactly once.
+    done_flags["task-2"] = True
+    connector._reap_dump_batches()
+    assert events_destroyed == [500]
+
+    # Checkpoint-window save_kv_layer() also shares ONE event across layers in a window.
+    events_created.clear()
+    events_destroyed.clear()
+    submitted_events.clear()
+    done_flags.clear()
+    connector._dumped_layers = set()
+    connector._dumped_group_slots = set()
+    connector._dump_tasks = []
+    connector._dump_batches = []
+    connector.checkpoint_windows = [["fa0", "state0"]]
+    connector._checkpoint_to_window = {"state0": 0}
+    connector._connector_metadata = hla.UCMConnectorMetadata(
+        request_meta={"req-2": object()}, dump_batch_id=None
+    )
+    connector._dump_plan = (
+        [b"fa-k2", b"st-k2"],
+        [1, 2],
+        [0, 1],
+        {"req-2"},
+        {"req-2": [b"fa-k2", b"st-k2"]},
+    )
+    connector.save_kv_layer("state0", None, None)
+    assert events_created == [500]
+    assert submitted_events == [500, 500]
+    assert events_destroyed == []
+    connector._register_dump_batch(("req-2",), list(connector._dump_tasks), None)
+    done_flags["task-0"] = True
+    connector._reap_dump_batches()
+    assert events_destroyed == []
+    done_flags["task-1"] = True
+    connector._reap_dump_batches()
+    assert events_destroyed == [500]
+
+
+def test_hla_fa_only_dump_skips_pin_and_marks_non_recyclable(hla, state_connector):
+    pool = _FakeHLABlockPool()
+    state_connector.bind_gpu_block_pool(pool)
+    state_connector._num_workers = 2
+    state_connector.group_manager.lcm_block_size = 8
+    state_connector.requests_meta = {
+        "req": hla.HLARequestMeta(
+            hbm_hit_block_num=0,
+            total_hit_block_num=0,
+            num_token_ids=4,
+            token_processed=0,
+            group_ucm_block_ids=[[b"fa0"], [b""]],
+            group_vllm_block_ids=[[], []],
+        )
+    }
+    output = SimpleNamespace(
+        scheduled_new_reqs=[
+            SimpleNamespace(
+                req_id="req",
+                block_ids=([1], [11]),
+                num_computed_tokens=0,
+            )
+        ],
+        scheduled_cached_reqs=SimpleNamespace(req_ids=[]),
+        num_scheduled_tokens={"req": 4},
+        finished_req_ids=set(),
+        preempted_req_ids=set(),
+    )
+
+    metadata = state_connector.build_connector_meta(output)
+
+    assert metadata.request_meta["req"].dump_block_ids == ([b"fa0"], [1])
+    assert metadata.dump_batch_id is None
+    assert pool.touch_calls == []
+    assert state_connector.has_pending_push_work() is False
+
+
+def test_hla_get_finished_skips_duplicate_reap_after_wait_for_save(
+    hla, direct_load_connector
+):
+    connector = direct_load_connector
+    connector._state_group_ids = {1}
+    connector._connector_metadata = hla.UCMConnectorMetadata(
+        request_meta={"req-1": object()}, dump_batch_id=None
+    )
+    connector._get_connector_metadata = lambda: connector._connector_metadata
+    connector._dump_tasks = []
+    connector._dump_plan = None
+    connector._dumped_layers = set()
+    connector._dumped_group_slots = set()
+    connector._submitted_group_slots = set()
+    connector._waited_group_slots = set()
+    connector.is_save = False
+    connector._connector_worker_meta = hla.UCMWorkerMetadata()
+    connector._get_event_handle = lambda: 77
+    connector.device = SimpleNamespace(destroy_event_handle=lambda h: None)
+    check_calls = []
+    connector.store = SimpleNamespace(
+        check=lambda task: (check_calls.append(task), False)[1]
+    )
+    connector._rank_consistency = SimpleNamespace(
+        enabled=False,
+        submit_dump=lambda store, req_blocks, keys, shards, ptrs, event: "t-fa",
+        wait_dump=lambda task: None,
+        finish_dump=lambda req_ids: None,
+        update_worker_meta=lambda meta: None,
+    )
+    connector._ensure_dump_plan = lambda: (
+        [b"fa-0"],
+        [10],
+        [0],
+        {"req-1"},
+        {"req-1": [b"fa-0"]},
+    )
+
+    connector.wait_for_save()
+    assert len(connector._dump_batches) == 1
+    assert connector._dump_batches[0].has_unpinned_recyclable_blocks is False
+
+    # Same-step get_finished(set()) must skip duplicate store.check().
+    assert connector.get_finished(set()) == (None, None)
+    assert check_calls == []
+
+    # Next step (or finishing request) polls normally.
+    assert connector.get_finished({"req-1"}) == (None, None)
+    assert check_calls == ["t-fa"]
+
+
+def test_hla_decode_dump_step_interval_coalesces_fa_without_deferring_state(hla):
+    fa_group = hla.GroupInfo(
+        group_id=0,
+        block_size=4,
+        layer_names=("fa0",),
+        seed=b"s0",
+        is_mamba_align=False,
+    )
+    st_group = hla.GroupInfo(
+        group_id=1,
+        block_size=8,
+        layer_names=("st0",),
+        seed=b"s1",
+        is_mamba_align=True,
+    )
+    connector = hla.UCMHybridLinearAttentionConnector()
+    connector.enable_pin_blocks = True
+    connector._gpu_block_pool = None
+    connector._next_dump_batch_id = 0
+    connector._pinned_dump_batches = {}
+    connector.bind_gpu_block_pool(_FakeHLABlockPool())
+    connector._num_workers = 1
+    connector.use_decode_offload = True
+    connector.decode_dump_step_interval = 3
+    connector.is_mla = True
+    connector._async_load_req_ids = set()
+    connector._async_dump_req_ids = set()
+    connector._pending_async_load_dispatches = {}
+    connector._stage_id_cache = {}
+    connector._rank_consistency = SimpleNamespace(enabled=False)
+
+    def _compute_all(request, existing):
+        fa_n = len(request.all_token_ids) // 4
+        new_fa = [f"fa{i}".encode() for i in range(len(existing[0]), fa_n)]
+        return [new_fa, []]
+
+    connector.group_manager = SimpleNamespace(
+        num_groups=2,
+        groups_by_id=[fa_group, st_group],
+        full_attn_groups=[fa_group],
+        lcm_block_size=8,
+        compute_all_group_block_ids=_compute_all,
+        compute_mamba_align_state_hash=lambda *args, **kwargs: b"st-hash",
+    )
+
+    req = SimpleNamespace(
+        request_id="req-1",
+        all_token_ids=list(range(8)),
+        num_prompt_tokens=4,
+        num_computed_tokens=4,
+    )
+    connector.requests_meta = {
+        "req-1": hla.HLARequestMeta(
+            hbm_hit_block_num=0,
+            total_hit_block_num=0,
+            num_token_ids=4,
+            token_processed=4,
+            group_ucm_block_ids=[[b"fa0"], []],
+            group_vllm_block_ids=[[1, 2, 3, 4], [10, 11]],
+            request=req,
+            group_next_dump_block=[1, 0],
+        )
+    }
+
+    def _step(computed_tokens, scheduled_tokens, total_tokens):
+        req.all_token_ids = list(range(total_tokens))
+        req.num_computed_tokens = computed_tokens
+        return connector.build_connector_meta(
+            SimpleNamespace(
+                scheduled_new_reqs=[],
+                scheduled_cached_reqs=SimpleNamespace(
+                    req_ids=["req-1"],
+                    new_block_ids=[None],
+                    num_computed_tokens=[computed_tokens],
+                    resumed_from_preemption=[False],
+                ),
+                num_scheduled_tokens={"req-1": scheduled_tokens},
+                finished_req_ids=set(),
+                preempted_req_ids=set(),
+            )
+        )
+
+    # Step 1 (4 -> 8): lands on LCM state boundary (8), must flush immediately.
+    meta1 = _step(4, 4, 8)
+    assert b"st-hash" in meta1.request_meta["req-1"].dump_block_ids[0]
+    assert b"fa1" in meta1.request_meta["req-1"].dump_block_ids[0]
+
+    # Step 2 (8 -> 12): FA-only block fa2 dumps and arms cooldown = 2.
+    meta2 = _step(8, 4, 12)
+    assert meta2.request_meta["req-1"].dump_block_ids == ([b"fa2"], [3])
+    assert meta2.dump_batch_id is None
+    assert connector._decode_dump_cooldown == 2
+
+    # Step 3 (12 -> 13) with 16 tokens ready: FA dump is deferred during cooldown.
+    meta3 = _step(12, 1, 16)
+    assert meta3.request_meta == {}
+    assert connector._decode_dump_cooldown == 1
+
+    # Step 4 (13 -> 16): lands on LCM state boundary (16), never deferred!
+    meta4 = _step(13, 3, 16)
+    assert b"fa3" in meta4.request_meta["req-1"].dump_block_ids[0]
+    assert b"st-hash" in meta4.request_meta["req-1"].dump_block_ids[0]
