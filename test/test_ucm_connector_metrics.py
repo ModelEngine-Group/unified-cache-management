@@ -390,6 +390,7 @@ def _install_stubs():
     _install_module(
         "ucm.integration.vllm.device",
         create_device=lambda *args, **kwargs: None,
+        get_cache_device_family=lambda: "unknown",
         get_current_device_id=lambda: 0,
         get_ucm_worker_torch_device=lambda local_rank: f"cuda:{local_rank}",
     )
