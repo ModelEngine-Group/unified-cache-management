@@ -1,7 +1,7 @@
 """Prefetch can outlive a worker step without delaying synchronous saves."""
 
 from types import SimpleNamespace
-from unittest.mock import Mock, call
+from unittest.mock import Mock
 
 import pytest
 
@@ -176,7 +176,11 @@ def test_async_get_dispatches_without_forward_and_cancel_keeps_its_window(
     scheduler._chunk_hasher = Mock(return_value=(b"a" * 16,))
     scheduler._lookup_hit_tokens = Mock(return_value=(128, ()))
     scheduler.load_threshold_tokens = 0
-    plan = UCMDispatchPlan(RestorePolicy.FA, (b"a" * 16,), np.array([0]), (), ())
+    from ucm.integration.vllm.v2.protocol import UCMShardPlan
+
+    plan = UCMDispatchPlan(
+        RestorePolicy.FA, np.array([0]), (), (), (UCMShardPlan(0, 0, 0, (b"a" * 16,)),)
+    )
     scheduler.build_dispatch_plans = Mock(return_value=(plan,))
     request = SimpleNamespace(
         request_id="r",
