@@ -904,6 +904,68 @@ TEST(CacheStoreTest, TwoTierPrefetchStagesFromBelowThroughTheCapability)
     EXPECT_TRUE(again.Value().empty());
 }
 
+TEST(CacheStoreTest, TwoTierPrefetchStopsAtTheWindowBudget)
+{
+    const std::string id = UniqueTestName("ut.cache-store.tier-prefetch-budget");
+    /* Declaration order is the destruction order: the terminal outlives
+     * the lower domain, whose instances outlive the facade routing to
+     * them, which outlives the upper domain whose reactor drives it. */
+    FillingLowerStore terminal;
+    CacheStore workerB;
+    CacheStore schedulerB;
+    Dict workerBDict = MakeDomainDict(id + ".b", "worker");
+    workerBDict.Set("__ucm_lower_store__", static_cast<Store*>(&terminal));
+    Dict schedulerBDict = MakeDomainDict(id + ".b", "scheduler");
+    schedulerBDict.Set("__ucm_lower_store__", static_cast<Store*>(&terminal));
+    ASSERT_TRUE(workerB.Setup(workerBDict).Success());
+    ASSERT_TRUE(schedulerB.Setup(schedulerBDict).Success());
+    TieredLowerFacade facade(schedulerB, workerB);
+    CacheStore workerA;
+    CacheStore schedulerA;
+    Dict workerADict = MakeDomainDict(id + ".a", "worker");
+    workerADict.Set("__ucm_lower_store__", static_cast<Store*>(&facade));
+    workerADict.Set("cache_prefetch_window_ratio", 1.0 / 1024);
+    Dict schedulerADict = MakeDomainDict(id + ".a", "scheduler");
+    schedulerADict.Set("__ucm_lower_store__", static_cast<Store*>(&facade));
+    schedulerADict.Set("cache_prefetch_window_ratio", 1.0 / 1024);
+    ASSERT_TRUE(workerA.Setup(workerADict).Success());
+    ASSERT_TRUE(schedulerA.Setup(schedulerADict).Success());
+
+    const BlockId x = KeyOf(61);
+    const BlockId y = KeyOf(62);
+    Prefetchable* head = schedulerA.AsPrefetchable();
+    ASSERT_TRUE(head != nullptr);
+    Prefetchable* legs = workerA.AsPrefetchable();
+    ASSERT_TRUE(legs != nullptr);
+
+    // The one-window budget windows the first candidate only; the tail
+    // is left for a later call.
+    terminal.defer = true;  // hold the recursive fill at the bottom
+    auto accepted = head->PreparePrefetch({x, y});
+    ASSERT_TRUE(accepted.HasValue());
+    EXPECT_EQ(accepted.Value(), (std::vector<BlockId>{x}));
+    ASSERT_TRUE(legs->Prefetch(1, accepted.Value()).Success());
+    /* The deferred fill must sit in the terminal before the pipeline can
+     * be probed or released. */
+    for (int spin = 0; !terminal.HasPendingFill(); ++spin) {
+        ASSERT_LT(spin, 2000);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+
+    terminal.Poke();  // the terminal fills B's slot, B relays into A's slot
+    EXPECT_TRUE(workerA.Wait(1).Success());
+    head->FinishPrefetch(accepted.Value(), true);
+    auto visible = schedulerA.Lookup({x});
+    EXPECT_EQ(visible.first, (std::vector<std::uint8_t>{1}));
+
+    // The refused tail never staged; the demand path stays free to
+    // window it -- the budget bounds prefetch alone.
+    auto missed = schedulerA.Lookup({y});
+    EXPECT_EQ(missed.first, (std::vector<std::uint8_t>{0}));
+    ASSERT_TRUE(schedulerA.PrepareLoad({y}).Success());
+    schedulerA.FinishLoad({y}, false);
+}
+
 TEST(CacheStoreTest, OffloadFlushesBelowAndTheEvictedBlockReadsBack)
 {
     const std::string id = UniqueTestName("ut.cache-store.offload-e2e");

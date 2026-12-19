@@ -48,10 +48,11 @@ struct CacheConfig {
     std::size_t blockTotalNumber;           /* Total number of blocks in the shared cache. */
     std::string replacementPolicy{"clock"}; /* Policy for slot replacement and reuse. */
     bool forceHugePage{false};              /* Whether to force-enable huge pages. */
-    std::string dmaEngine{};         /* DMA engine kind name; empty selects the build's default. */
-    std::size_t nDmaStream{16};      /* Number of concurrent DMA streams. */
-    std::size_t tierBatchSize{1024}; /* Blocks per lower-tier transfer sub-batch. */
-    std::int64_t isolationMs{60000}; /* Isolation window of a failed fill's slot; 0 disables it. */
+    std::string dmaEngine{};          /* DMA engine kind name; empty selects the build's default. */
+    std::size_t nDmaStream{16};       /* Number of concurrent DMA streams. */
+    std::size_t tierBatchSize{1024};  /* Blocks per lower-tier transfer sub-batch. */
+    std::int64_t isolationMs{60000};  /* Isolation window of a failed fill's slot; 0 disables it. */
+    double prefetchWindowRatio{0.25}; /* Prefetch windows may pin; 0 disables prefetch. */
 
     static Expected<CacheConfig> From(const Dict& dict)
     {
@@ -75,6 +76,8 @@ struct CacheConfig {
         dict.Get("cache_stream_number", cfg.nDmaStream, Dict::Optional, Dict::Positive);
         dict.Get("cache_tier_batch_size", cfg.tierBatchSize, Dict::Optional, Dict::Positive);
         dict.Get("cache_isolation_ms", cfg.isolationMs, Dict::Optional, Dict::Range(0, 86400000));
+        dict.Get("cache_prefetch_window_ratio", cfg.prefetchWindowRatio, Dict::Optional,
+                 Dict::Range(0.0, 1.0));
 
         if (auto st = dict.Result(); st.Failure()) { return st; }
 

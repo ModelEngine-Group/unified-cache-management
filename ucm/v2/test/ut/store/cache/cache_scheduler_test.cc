@@ -726,6 +726,89 @@ TEST_F(CacheSchedulerTest, PrefetchMidBatchFailureRollsBackTheOpenedWindows)
     scheduler_->FinishDump({a}, true);
 }
 
+TEST_F(CacheSchedulerTest, PreparePrefetchStopsAtTheWindowBudget)
+{
+    std::vector<BlockId> candidates;
+    for (std::uint64_t seed = 1; seed <= 17; ++seed) { candidates.push_back(KeyOf(300 + seed)); }
+    // The default budget is a quarter of the pool: sixteen windows.
+    auto accepted = scheduler_->PreparePrefetch(candidates);
+    ASSERT_TRUE(accepted.HasValue());
+    EXPECT_EQ(accepted.Value(),
+              (std::vector<BlockId>(candidates.begin(), candidates.begin() + 16)));
+    EXPECT_EQ(lower_.preparedBatches, (std::vector<std::vector<BlockId>>{std::vector<BlockId>(
+                                          candidates.begin(), candidates.begin() + 16)}));
+
+    // The budget is spent: the seventeenth candidate stays out.
+    auto more = scheduler_->PreparePrefetch({candidates[16]});
+    ASSERT_TRUE(more.HasValue());
+    EXPECT_TRUE(more.Value().empty());
+    EXPECT_EQ(lower_.prepareLoadCalls, 1);
+
+    // Concluding the windows releases the budget: the same candidates
+    // stage the first-seen run again.
+    scheduler_->FinishPrefetch(accepted.Value(), false);
+    auto retry = scheduler_->PreparePrefetch(candidates);
+    ASSERT_TRUE(retry.HasValue());
+    EXPECT_EQ(retry.Value(), (std::vector<BlockId>(candidates.begin(), candidates.begin() + 16)));
+}
+
+TEST_F(CacheSchedulerTest, DemandReadsJoiningAPrefetchWindowDoNotSpendItsBudget)
+{
+    std::vector<BlockId> held;
+    for (std::uint64_t seed = 1; seed <= 15; ++seed) { held.push_back(KeyOf(400 + seed)); }
+    auto accepted = scheduler_->PreparePrefetch(held);
+    ASSERT_TRUE(accepted.HasValue());
+    EXPECT_EQ(accepted.Value().size(), std::size_t{15});
+
+    // A demand read joins the first window: the shared fill spends no
+    // budget of its own.
+    ASSERT_TRUE(scheduler_->PrepareLoad({held[0]}).Success());
+    EXPECT_EQ(lower_.preparedBatches.back(), (std::vector<BlockId>{held[0]}));
+
+    // The join leaves one share: a fresh candidate fits.
+    const BlockId extra = KeyOf(500);
+    auto within = scheduler_->PreparePrefetch({extra});
+    ASSERT_TRUE(within.HasValue());
+    EXPECT_EQ(within.Value(), (std::vector<BlockId>{extra}));
+
+    // Closing the demand side changes nothing -- the window still
+    // holds its share...
+    scheduler_->FinishLoad({held[0]}, true);
+    auto still = scheduler_->PreparePrefetch({KeyOf(501)});
+    ASSERT_TRUE(still.HasValue());
+    EXPECT_TRUE(still.Value().empty());
+
+    // ...and the prefetch conclusions give every share back.
+    scheduler_->FinishPrefetch(accepted.Value(), false);
+    scheduler_->FinishPrefetch({extra}, false);
+    auto again = scheduler_->PreparePrefetch({KeyOf(502)});
+    ASSERT_TRUE(again.HasValue());
+    EXPECT_EQ(again.Value(), (std::vector<BlockId>{KeyOf(502)}));
+}
+
+TEST_F(CacheSchedulerTest, FinishPrefetchOutsideTheWindowsLeavesTheBudgetAlone)
+{
+    std::vector<BlockId> held;
+    for (std::uint64_t seed = 1; seed <= 16; ++seed) { held.push_back(KeyOf(600 + seed)); }
+    auto accepted = scheduler_->PreparePrefetch(held);
+    ASSERT_TRUE(accepted.HasValue());
+    EXPECT_EQ(accepted.Value().size(), std::size_t{16});  // the whole budget
+
+    // A conclusion for a key that was never windowed is a pairing
+    // discipline violation: the budget account ignores it.
+    scheduler_->FinishPrefetch({KeyOf(700)}, true);
+
+    auto refused = scheduler_->PreparePrefetch({KeyOf(701)});
+    ASSERT_TRUE(refused.HasValue());
+    EXPECT_TRUE(refused.Value().empty());
+
+    // The real conclusions give the budget back.
+    scheduler_->FinishPrefetch(accepted.Value(), false);
+    auto freed = scheduler_->PreparePrefetch({KeyOf(701)});
+    ASSERT_TRUE(freed.HasValue());
+    EXPECT_EQ(freed.Value(), (std::vector<BlockId>{KeyOf(701)}));
+}
+
 TEST_F(CacheSchedulerTest, PrepareOffloadWindowsOnlyTheVisible)
 {
     const BlockId published = KeyOf(41);

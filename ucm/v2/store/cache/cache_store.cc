@@ -53,6 +53,7 @@ void ShowConfig(const CacheConfig& cfg)
     UC_INFO_UNLIMITED("Set {}::DmaStreamNumber to {}.", ns, cfg.nDmaStream);
     UC_INFO_UNLIMITED("Set {}::TierBatchSize to {}.", ns, cfg.tierBatchSize);
     UC_INFO_UNLIMITED("Set {}::IsolationMs to {}.", ns, cfg.isolationMs);
+    UC_INFO_UNLIMITED("Set {}::PrefetchWindowRatio to {}.", ns, cfg.prefetchWindowRatio);
 }
 
 }  // namespace

@@ -22,6 +22,8 @@
  * SOFTWARE.
  * */
 #include "cache_scheduler.h"
+#include <algorithm>
+#include <cmath>
 #include <unordered_set>
 #include "cache_metrics.h"
 
@@ -31,6 +33,10 @@ CacheScheduler::CacheScheduler(CacheBuffer&& buffer, std::unique_ptr<Replacement
                                CacheConfig cfg) noexcept
     : cfg_{std::move(cfg)}, policy_{std::move(policy)}, buffer_{std::move(buffer)}
 {
+    prefetchBudget_ =
+        std::min(static_cast<std::size_t>(std::ceil(cfg_.prefetchWindowRatio *
+                                                    static_cast<double>(cfg_.blockTotalNumber))),
+                 cfg_.blockTotalNumber);
 }
 
 std::pair<std::vector<std::uint8_t>, bool> CacheScheduler::Lookup(
@@ -200,8 +206,10 @@ Expected<std::vector<BlockId>> CacheScheduler::PreparePrefetch(const std::vector
     std::vector<BlockId> accepted;
     std::unordered_set<BlockId> seen;
     seen.reserve(blockIds.size());
+    const std::size_t room = prefetchBudget_ - std::min(prefetchWindows_.size(), prefetchBudget_);
     for (const BlockId& key : blockIds) {
         if (buffer_.Present(key) || !seen.insert(key).second) { continue; }
+        if (accepted.size() >= room) { continue; }
         accepted.push_back(key);
     }
     if (cfg_.lowerStore == nullptr) { return std::vector<BlockId>{}; }
@@ -218,12 +226,18 @@ Expected<std::vector<BlockId>> CacheScheduler::PreparePrefetch(const std::vector
         for (const BlockId& key : accepted) { (void)buffer_.FinishLoad(key, false); }
         return st;
     }
-    for (const BlockId& key : accepted) { ++lowerWindows_[key]; }
+    for (const BlockId& key : accepted) {
+        ++lowerWindows_[key];
+        prefetchWindows_.insert(key);
+    }
+    CacheMetrics::ReportPrefetchWindows(static_cast<double>(prefetchWindows_.size()));
     return accepted;
 }
 
 void CacheScheduler::FinishPrefetch(const std::vector<BlockId>& blockIds, bool success)
 {
+    for (const BlockId& key : blockIds) { (void)prefetchWindows_.erase(key); }
+    CacheMetrics::ReportPrefetchWindows(static_cast<double>(prefetchWindows_.size()));
     FinishLoad(blockIds, success);
 }
 

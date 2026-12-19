@@ -185,7 +185,8 @@ public:
     void FinishDump(const std::vector<BlockId>& blockIds, bool success);
 
     /**
-     * @brief Opens a read window on every candidate the pool still lacks.
+     * @brief Opens a read window on every candidate the pool still lacks,
+     *        within the prefetch window budget.
      *
      * @param blockIds Candidate array; duplicates collapse in first-seen
      *                 order.
@@ -193,6 +194,8 @@ public:
      * @note A candidate known to the pool in any form -- visible, filling,
      *       or being written -- is skipped: this pool's presence is the
      *       whole filter.
+     * @note The windows in flight are capped at a fraction of the pool:
+     *       a candidate beyond the cap is left out of the accepted array.
      * @note Without the store below nothing can be staged and the
      *       accepted array is empty.
      * @note The accepted keys are handed to the lower store's PrepareLoad
@@ -209,6 +212,8 @@ public:
      * @param success Whether the staging succeeded.
      * @note A prefetch window is a read window: this conclusion is
      *       FinishLoad's own.
+     * @note Each concluded key also gives its budget share back; a key
+     *       without a prefetch window leaves the budget alone.
      */
     void FinishPrefetch(const std::vector<BlockId>& blockIds, bool success);
 
@@ -258,6 +263,11 @@ private:
      * the set is both the below-forwarding account and the demotion
      * mark the preparation filters on. */
     std::unordered_set<BlockId> lowerDumpWindows_;
+    /* The keys with a prefetch window in flight; at most one per key (a
+     * known key is never a candidate), so the set is the budget account
+     * the preparation admits against. */
+    std::unordered_set<BlockId> prefetchWindows_;
+    std::size_t prefetchBudget_{0};  // the window count prefetchWindows_ may hold
 };
 
 }  // namespace UC::Store

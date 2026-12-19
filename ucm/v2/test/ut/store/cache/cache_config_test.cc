@@ -61,6 +61,7 @@ Dict MakeDict(const std::string& omitted = {})
         dict.Set("cache_tier_batch_size", std::int64_t{512});
     }
     if (omitted != "cache_isolation_ms") { dict.Set("cache_isolation_ms", std::int64_t{120000}); }
+    if (omitted != "cache_prefetch_window_ratio") { dict.Set("cache_prefetch_window_ratio", 0.5); }
     return dict;
 }
 
@@ -93,6 +94,7 @@ TEST(CacheConfigTest, FromAcceptsFullConfig)
     EXPECT_EQ(cfg.nDmaStream, std::size_t{8});
     EXPECT_EQ(cfg.tierBatchSize, std::size_t{512});
     EXPECT_EQ(cfg.isolationMs, std::int64_t{120000});
+    EXPECT_DOUBLE_EQ(cfg.prefetchWindowRatio, 0.5);
 }
 
 TEST(CacheConfigTest, FromAcceptsAllRoles)
@@ -127,6 +129,7 @@ TEST(CacheConfigTest, FromAppliesDefaultsWhenOptionalKeysAbsent)
     EXPECT_EQ(cfg.nDmaStream, std::size_t{16});
     EXPECT_EQ(cfg.tierBatchSize, std::size_t{1024});
     EXPECT_EQ(cfg.isolationMs, std::int64_t{60000});
+    EXPECT_DOUBLE_EQ(cfg.prefetchWindowRatio, 0.25);
     EXPECT_EQ(cfg.blockTotalNumber, (std::size_t{128} << 30) / std::size_t{kMb});
 }
 
@@ -312,6 +315,36 @@ TEST(CacheConfigTest, FromReadsZeroIsolationWindow)
     auto res = CacheConfig::From(dict);
     ASSERT_TRUE(res.HasValue());
     EXPECT_EQ(res.Value().isolationMs, std::int64_t{0});
+}
+
+TEST(CacheConfigTest, FromRejectsBadPrefetchWindowRatio)
+{
+    /* Below zero and past one are refused. */
+    Dict dict = MakeDict();
+    dict.Set("cache_prefetch_window_ratio", -0.1);
+    ASSERT_FALSE(CacheConfig::From(dict).HasValue());
+    dict.Set("cache_prefetch_window_ratio", 1.5);
+    ASSERT_FALSE(CacheConfig::From(dict).HasValue());
+    /* A value of the wrong type is refused. */
+    dict.Set("cache_prefetch_window_ratio", std::string("0.25"));
+    auto res = CacheConfig::From(dict);
+    ASSERT_FALSE(res.HasValue());
+    EXPECT_EQ(res.Error(), Status::InvalidParam());
+}
+
+TEST(CacheConfigTest, FromReadsThePrefetchWindowRatioEndpoints)
+{
+    /* Both endpoints are legal: zero disables prefetch, one leaves the
+     * pool itself as the only ceiling. */
+    Dict dict = MakeDict();
+    dict.Set("cache_prefetch_window_ratio", 0.0);
+    auto off = CacheConfig::From(dict);
+    ASSERT_TRUE(off.HasValue());
+    EXPECT_DOUBLE_EQ(off.Value().prefetchWindowRatio, 0.0);
+    dict.Set("cache_prefetch_window_ratio", 1.0);
+    auto full = CacheConfig::From(dict);
+    ASSERT_TRUE(full.HasValue());
+    EXPECT_DOUBLE_EQ(full.Value().prefetchWindowRatio, 1.0);
 }
 
 /*== Assembler-injected lower-tier wiring ==*/
