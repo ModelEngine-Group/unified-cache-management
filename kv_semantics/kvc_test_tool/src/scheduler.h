@@ -79,17 +79,19 @@ private:
     bool buildTaskRequest(const OrcTask &task, int testmode, const std::vector<std::size_t> &owned,
                           Request &request, std::string &err);
 
-    /** 单任务字节量超整秒预算时直接放行（否则永远凑不齐）；false=中断放弃，调用方退出 */
+    /** 单任务字节量超整秒预算时直接放行（否则永远凑不齐）；false=停止请求，调用方退出 */
     bool WaitForRateLimit(std::uint64_t bytes);
 
     void WorkerLoop(int workerId, int testmode);  // 绑核失败广播全员退出（fail-fast）
     void EnterBarrier();
 
-    /** false=中断放弃等待（块未领走），调用方应退出 */
+    /** false=停止请求（块未领走），调用方应退出 */
     bool AcquireBuffers(std::size_t count, std::vector<std::size_t> &owned);
     /** 非阻塞版：池内空闲块不足 count 时立即返回 false，不等待 */
     bool TryAcquireBuffers(std::size_t count, std::vector<std::size_t> &owned);
     void ReleaseBuffers(const std::vector<std::size_t> &owned);
+    bool StopRequested() const;
+    void SignalExitLocked();
     void BroadcastExit();
     void BindThreadToCore(int core);  // Linux 平台；失败抛异常
     void RecordFail(const std::string &message);
@@ -112,13 +114,14 @@ private:
     // 步号→请求序号（只数 IO 请求，sleep 不占号）；明细日志 id 与失败记录 task N 共用此编号
     std::vector<std::size_t> reqSeqByStep_;
     std::atomic<std::size_t> cursor_{0};  // 段推进时在 barrierMutex_ 内重置
-    // segIndex_ / barrierArrived_ / barrierGen_ / exiting_ / rounds_ 由 barrierMutex_ 保护
+    // segIndex_ / barrierArrived_ / barrierGen_ / rounds_ 由 barrierMutex_ 保护
     std::mutex barrierMutex_;
     std::condition_variable barrierCv_;
+    std::condition_variable stopCv_;
     std::size_t segIndex_{0};
     int barrierArrived_{0};
     int barrierGen_{0};
-    bool exiting_{false};
+    std::atomic<bool> exiting_{false};
     int rounds_{0};
     int runtimeSecs_{0};
     int loopLimit_{0};
