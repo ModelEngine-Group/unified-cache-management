@@ -125,12 +125,23 @@ class RequestHasher:
         self,
         block_size: int,
         initial_hash: bytes | None = None,
+        cache_size: int = 0,
     ) -> Callable[["Request"], list[bytes]]:
-        """Bind a reusable request hasher to one block size and chain root."""
+        """Bind a reusable request hasher to one block size and chain root.
+
+        When ``cache_size > 0``, caches ``(parent_hash, block_tokens[, extra_keys])``
+        transitions in a bounded LRU map so repeated multi-turn prompts and
+        shared prefixes skip redundant pickling and MD5 hashing.
+        """
         if block_size <= 0:
             raise ValueError(f"block_size must be positive, got {block_size}.")
+        if cache_size < 0:
+            raise ValueError(f"cache_size must be non-negative, got {cache_size}.")
 
         root = self.seed if initial_hash is None else initial_hash
+        hot_cache: dict[tuple[Any, ...], bytes] | None = {} if cache_size > 0 else None
+        cold_cache: dict[tuple[Any, ...], bytes] = {}
+        gen_cap = max(1, (cache_size + 1) // 2) if cache_size > 0 else 0
 
         def hash_request(
             request: "Request",
@@ -141,8 +152,15 @@ class RequestHasher:
             With ``prev_block_hashes``, continue that chain and return only
             the hashes of the full blocks after it.
             """
+            nonlocal hot_cache, cold_cache
             _validate_request_hash_semantics(request)
             token_ids = request.all_token_ids
+            has_extra = bool(
+                getattr(request, "mm_features", None)
+                or getattr(request, "lora_request", None) is not None
+                or getattr(request, "cache_salt", None)
+                or getattr(request, "prompt_embeds", None) is not None
+            )
             parent = root
             first_start = 0
             if prev_block_hashes:
@@ -156,19 +174,42 @@ class RequestHasher:
                 if end > len(token_ids):
                     break
 
-                extra_keys, curr_mm_idx = _generate_extra_keys(
-                    request,
-                    start,
-                    end,
-                    curr_mm_idx,
-                )
-                parent = self(
-                    (
-                        parent,
-                        tuple(token_ids[start:end]),
-                        extra_keys,
+                if has_extra:
+                    extra_keys, curr_mm_idx = _generate_extra_keys(
+                        request,
+                        start,
+                        end,
+                        curr_mm_idx,
                     )
-                )
+                else:
+                    extra_keys = None
+                block_tokens = tuple(token_ids[start:end])
+                if hot_cache is not None:
+                    cache_key: tuple[Any, ...] | None = (
+                        (parent, block_tokens)
+                        if extra_keys is None
+                        else (parent, block_tokens, extra_keys)
+                    )
+                    try:
+                        cached = hot_cache.get(cache_key)
+                        if cached is not None:
+                            parent = cached
+                            block_hashes.append(parent)
+                            continue
+                        cached = cold_cache.get(cache_key)
+                    except TypeError:
+                        cached = None
+                        cache_key = None
+                    if cached is None:
+                        cached = self((parent, block_tokens, extra_keys))
+                    if cache_key is not None:
+                        if len(hot_cache) >= gen_cap:
+                            cold_cache = hot_cache
+                            hot_cache = {}
+                        hot_cache[cache_key] = cached
+                    parent = cached
+                else:
+                    parent = self((parent, block_tokens, extra_keys))
                 block_hashes.append(parent)
 
             return block_hashes

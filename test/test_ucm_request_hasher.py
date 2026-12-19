@@ -496,3 +496,91 @@ def test_namespace_isolation_and_reproducibility_across_instances(
     request = _request(range(16))
     result = left(request) == right(request)
     assert result is expect_equal
+
+
+def test_block_hash_cache_matches_uncached_and_skips_rehash_on_multiturn():
+    """Cached block hasher produces identical keys across multi-turn prompts and
+    incremental decode continuation while skipping MD5/pickle on cached blocks."""
+    hash_calls = 0
+
+    class _CountingHasher(RequestHasher):
+        def __call__(self, input_data) -> bytes:
+            nonlocal hash_calls
+            hash_calls += 1
+            return super().__call__(input_data)
+
+    uncached = RequestHasher(_META).make_request_block_hasher(4, cache_size=0)
+    counting = _CountingHasher(_META)
+    hash_calls = 0
+    cached = counting.make_request_block_hasher(4, cache_size=64)
+
+    # Turn 1: 3 full prompt blocks + 1 decode block appended incrementally.
+    turn1 = _request(range(12))
+    t1_prompt_hashes = cached(turn1)
+    assert t1_prompt_hashes == uncached(turn1)
+    assert hash_calls == 3
+
+    turn1.all_token_ids.extend(range(12, 16))
+    t1_decode_hashes = cached(turn1, t1_prompt_hashes)
+    assert t1_prompt_hashes + t1_decode_hashes == uncached(turn1)
+    assert hash_calls == 4
+
+    # Turn 2: replays all 4 Turn-1 blocks (including decode output) + 2 new blocks.
+    # Only the 2 new blocks should invoke the underlying hasher.
+    turn2 = _request(range(24))
+    t2_hashes = cached(turn2)
+    assert t2_hashes == uncached(turn2)
+    assert hash_calls == 6
+
+    # Shared prefix with a diverging suffix reuses the first 2 blocks only.
+    branch = _request(list(range(8)) + [900, 901, 902, 903])
+    branch_hashes = cached(branch)
+    assert branch_hashes == uncached(branch)
+    assert hash_calls == 7
+
+
+def test_block_hash_cache_lru_eviction_and_extra_semantics_isolation():
+    """LRU eviction keeps hot entries, respects capacity, and isolates extra keys."""
+    hash_calls = 0
+
+    class _CountingHasher(RequestHasher):
+        def __call__(self, input_data) -> bytes:
+            nonlocal hash_calls
+            hash_calls += 1
+            return super().__call__(input_data)
+
+    uncached = RequestHasher(_META).make_request_block_hasher(4, cache_size=0)
+    counting = _CountingHasher(_META)
+    hash_calls = 0
+    cached = counting.make_request_block_hasher(4, cache_size=2)
+
+    req_a = _request([1, 2, 3, 4])
+    req_b = _request([5, 6, 7, 8])
+    req_c = _request([9, 10, 11, 12])
+
+    assert cached(req_a) == uncached(req_a)
+    assert cached(req_b) == uncached(req_b)
+    assert hash_calls == 2
+
+    # Touch req_a so req_b becomes least-recently used, then insert req_c.
+    assert cached(req_a) == uncached(req_a)
+    assert hash_calls == 2
+    assert cached(req_c) == uncached(req_c)
+    assert hash_calls == 3
+
+    # req_a stays cached; req_b was evicted and must recompute.
+    assert cached(req_a) == uncached(req_a)
+    assert hash_calls == 3
+    assert cached(req_b) == uncached(req_b)
+    assert hash_calls == 4
+
+    # Multimodal / LoRA / salt requests stay isolated and exact when cached.
+    mm_cached = RequestHasher(_META).make_request_block_hasher(4, cache_size=16)
+    img_a = _request(range(8), mm_features=[_mm_feature("img-a", offset=4, length=4)])
+    img_b = _request(range(8), mm_features=[_mm_feature("img-b", offset=4, length=4)])
+    assert mm_cached(img_a) == uncached(img_a)
+    assert mm_cached(img_b) == uncached(img_b)
+    assert mm_cached(img_a) != mm_cached(img_b)
+
+    with pytest.raises(ValueError, match="non-negative"):
+        RequestHasher(_META).make_request_block_hasher(4, cache_size=-1)

@@ -2784,3 +2784,219 @@ def test_kv_consumer_fa_decode_dump_coalesces_steps_and_flushes_on_interval_or_f
         assert len(m6.request_meta["coal-1"].dump_keys) == 1
     finally:
         d_conn.shutdown()
+
+
+def test_fawa_skip_wa_dump_static_config_disables_wa_without_proxy_metadata(
+    monkeypatch, tmp_path
+):
+    """Static skip_wa_dump=True on kv_consumer disables WA store creation,
+    enables FA-only coalescing, and matches bounded-replay P FA hashes even
+    when the PD proxy never forwards kv_transfer_params from P to D.
+    """
+    from ucm.integration.vllm.hma_connector import UCMFAWAConnector
+    from ucm.integration.vllm.pd_compat import diff_pd_compat_signatures
+
+    created_store_suffixes: list[str] = []
+    shared_store = _FakeSharedStore()
+
+    def _create_store(name, cfg, mod_path=None):
+        created_store_suffixes.append(str(cfg.get("unique_id", "")))
+        return shared_store
+
+    monkeypatch.setattr(
+        "ucm.integration.vllm.ucm_connector.UcmConnectorFactoryV1.create_connector",
+        _create_store,
+    )
+    monkeypatch.setattr(
+        "ucm.integration.vllm.hma_connector.UcmConnectorFactoryV1.create_connector",
+        _create_store,
+    )
+    monkeypatch.setattr(
+        "ucm.integration.vllm.hma_connector._scheduler_read_block_size",
+        lambda **kwargs: 4096,
+    )
+    monkeypatch.setattr(
+        UCMFAWAConnector,
+        "can_handle_kv_cache_config",
+        classmethod(lambda cls, cfg: cfg is not None),
+    )
+    monkeypatch.setattr(
+        UCMFAWAConnector,
+        "can_handle_ascend_kv_cache_config",
+        classmethod(lambda cls, cfg: cfg is not None),
+    )
+
+    p_kv_cfg = _make_v41_ascend_kv_cache_config(
+        fa_block_size=16,
+        swa_block_size=16,
+        prefix_replay_tokens=16,
+        swa_bounded_replay=True,
+    )
+    d_kv_cfg = _make_v41_ascend_kv_cache_config(
+        fa_block_size=16,
+        swa_block_size=16,
+        prefix_replay_tokens=0,
+        swa_bounded_replay=False,
+    )
+
+    # Reject skip_wa_dump=True on kv_producer (fail fast against misconfig).
+    bad_p_cfg = _make_vllm_config(
+        model="/mnt/model/DeepSeek-V4.1",
+        is_mla=True,
+        tp_size=2,
+        block_size=16,
+        kv_role="kv_producer",
+        use_layerwise=False,
+        storage_backend=[str(tmp_path)],
+        extra_config={"skip_wa_dump": True},
+    )
+    bad_p_cfg.model_config.hf_config = SimpleNamespace(compress_ratios=[1, 0])
+    with pytest.raises(ValueError, match="skip_wa_dump"):
+        UCMConnector(bad_p_cfg, KVConnectorRole.SCHEDULER, d_kv_cfg)
+
+    p_cfg = _make_vllm_config(
+        model="/mnt/model/DeepSeek-V4.1",
+        is_mla=True,
+        tp_size=2,
+        block_size=16,
+        kv_role="kv_producer",
+        use_layerwise=False,
+        storage_backend=[str(tmp_path)],
+    )
+    p_cfg.model_config.hf_config = SimpleNamespace(compress_ratios=[1, 0])
+
+    d_cfg = _make_vllm_config(
+        model="/mnt/model/DeepSeek-V4.1",
+        is_mla=True,
+        tp_size=2,
+        block_size=16,
+        kv_role="kv_consumer",
+        use_layerwise=False,
+        use_decode_offload=True,
+        storage_backend=[str(tmp_path)],
+        extra_config={"skip_wa_dump": True, "decode_dump_step_interval": 4},
+    )
+    d_cfg.model_config.hf_config = SimpleNamespace(compress_ratios=[1, 0])
+
+    created_store_suffixes.clear()
+    p_conn = UCMConnector(p_cfg, KVConnectorRole.SCHEDULER, p_kv_cfg)
+    d_conn = UCMConnector(d_cfg, KVConnectorRole.SCHEDULER, d_kv_cfg)
+    try:
+        assert d_conn.connector.skip_wa_dump is True
+        assert d_conn.connector.window_group_ids == []
+        assert d_conn.connector.wa_store is None
+        assert not any("fawa_wa" in uid for uid in created_store_suffixes)
+        assert d_conn._pd_signature["fawa_has_wa_store"] is False
+        assert (
+            diff_pd_compat_signatures(d_conn._pd_signature, p_conn._pd_signature) == []
+        )
+        assert (
+            d_conn.connector.request_hasher.seed == p_conn.connector.request_hasher.seed
+        )
+
+        # Simulate a D-first / concurrent proxy: kv_transfer_params carries NO
+        # ucm_pd_signature and NO ucm_pd_prompt_hash.
+        req = SimpleNamespace(
+            request_id="static-skip-wa-1",
+            status=None,
+            all_token_ids=list(range(20)),
+            num_tokens=20,
+            num_prompt_tokens=20,
+            num_computed_tokens=20,
+            kv_transfer_params={"do_remote_prefill": True, "metaserver": "http://x"},
+        )
+        assert d_conn.get_num_new_matched_tokens(req, 0) == (0, False)
+        assert d_conn.connector.requests_meta["static-skip-wa-1"].dump_wa is False
+
+        d_conn.build_connector_meta(
+            SimpleNamespace(
+                scheduled_new_reqs=[
+                    SimpleNamespace(
+                        req_id="static-skip-wa-1",
+                        block_ids=([10, 11], [20, 21]),
+                        num_computed_tokens=20,
+                    )
+                ],
+                scheduled_cached_reqs=SimpleNamespace(
+                    req_ids=[],
+                    new_block_ids=[],
+                    resumed_from_preemption=[],
+                    num_computed_tokens=[],
+                ),
+                num_scheduled_tokens={"static-skip-wa-1": 1},
+                finished_req_ids=set(),
+                preempted_req_ids=None,
+            )
+        )
+
+        # Complete block 1 -> flushes FA-only with dump_wa=False and no dump_batch_id.
+        req.all_token_ids.extend(range(20, 34))
+        req.num_tokens = len(req.all_token_ids)
+        m1 = d_conn.build_connector_meta(
+            SimpleNamespace(
+                scheduled_new_reqs=[],
+                scheduled_cached_reqs=SimpleNamespace(
+                    req_ids=["static-skip-wa-1"],
+                    new_block_ids=[([12], [22])],
+                    resumed_from_preemption=[False],
+                    num_computed_tokens=[31],
+                ),
+                num_scheduled_tokens={"static-skip-wa-1": 1},
+                finished_req_ids=set(),
+                preempted_req_ids=None,
+            )
+        )
+        dispatch = m1.request_meta["static-skip-wa-1"]
+        assert len(dispatch.dump_keys) == 1
+        assert dispatch.dump_wa is False
+        assert dispatch.dump_vllm_block_ids[1] == []
+        assert m1.dump_batch_id is None
+
+        # Next step inside cooldown is deferred (coalescing active without signature).
+        req.all_token_ids.extend(range(34, 50))
+        req.num_tokens = len(req.all_token_ids)
+        m2 = d_conn.build_connector_meta(
+            SimpleNamespace(
+                scheduled_new_reqs=[],
+                scheduled_cached_reqs=SimpleNamespace(
+                    req_ids=["static-skip-wa-1"],
+                    new_block_ids=[([13], [23])],
+                    resumed_from_preemption=[False],
+                    num_computed_tokens=[47],
+                ),
+                num_scheduled_tokens={"static-skip-wa-1": 1},
+                finished_req_ids=set(),
+                preempted_req_ids=None,
+            )
+        )
+        assert m2.request_meta == {}
+
+        # Final flush succeeds even when transient SWA group has fewer blocks
+        # than the FA group (e.g. SWA retired old blocks).
+        req.all_token_ids.extend(range(50, 66))
+        req.num_tokens = len(req.all_token_ids)
+        req.num_computed_tokens = 65
+        delay_free, _ = d_conn.request_finished_all_groups(
+            req, ([10, 11, 12, 13, 14], [24])
+        )
+        assert delay_free is True
+        m3 = d_conn.build_connector_meta(
+            SimpleNamespace(
+                scheduled_new_reqs=[],
+                scheduled_cached_reqs=SimpleNamespace(
+                    req_ids=[],
+                    new_block_ids=[],
+                    resumed_from_preemption=[],
+                    num_computed_tokens=[],
+                ),
+                num_scheduled_tokens={},
+                finished_req_ids={"static-skip-wa-1"},
+                preempted_req_ids=None,
+            )
+        )
+        assert len(m3.request_meta["static-skip-wa-1"].dump_keys) == 2
+        assert m3.request_meta["static-skip-wa-1"].dump_vllm_block_ids[1] == []
+        assert m3.dump_batch_id is None
+    finally:
+        d_conn.shutdown()
+        p_conn.shutdown()

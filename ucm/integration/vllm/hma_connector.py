@@ -926,6 +926,13 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         self._pending_fawa_loads: dict[str, FAWAPendingLoad] = {}
         self._failed_fawa_loads: set[str] = set()
 
+        self.skip_wa_dump = bool(self.launch_config.get("skip_wa_dump", False))
+        if self.skip_wa_dump and not self._is_kv_consumer:
+            raise ValueError(
+                "skip_wa_dump=True is only supported on kv_consumer (decode) "
+                "nodes when prefill uses SWA bounded replay."
+            )
+
         # The maximum token block size across all groups, used for aligning the number of computed tokens in the scheduler.
         self.max_token_block_size = 0
         self._init_group_metas()
@@ -1006,6 +1013,9 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             f"window_groups={self.window_group_ids}, "
             f"hash_block_size={self.hash_block_size}, "
             f"transient_group_ids={sorted(self.transient_group_ids)}, "
+            f"skip_wa_dump={self.skip_wa_dump}, "
+            f"decode_dump_step_interval={self.decode_dump_step_interval}, "
+            f"block_hash_cache_size={self.block_hash_cache_size}, "
             f"is_v41_layout={self.is_v41_layout}, "
             f"is_ascend_v41_layout={self.is_ascend_v41_layout}, "
             f"ascend_base_block_size={self.ascend_base_block_size}, "
@@ -1361,6 +1371,15 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                 tail_tokens = self.hash_block_size
                 self.fa_group_ids.append(group_id)
             else:
+                if getattr(self, "skip_wa_dump", False):
+                    # Static decode-side WA opt-out (e.g. V4.1 P uses bounded
+                    # replay behind a proxy that does not forward P->D metadata):
+                    # omit WA groups so no WA store, pin, or dump is created.
+                    self.transient_group_ids.add(group_id)
+                    self.group_metas[group_id] = KVCacheGroupMeta(
+                        group_id, kv_cache_spec.block_size, 0, 0
+                    )
+                    continue
                 tensor_name = group.layer_names[0]
                 if self.is_ascend_v41_layout or tensor_name.split(".")[-1] in [
                     "swa_cache"
@@ -1647,13 +1666,17 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         config["unique_id"] = f"{self.unique_id}_fawa_{store_suffix}"
         self._namespace_storage_backends(config, store_suffix)
         config["posix_gc_enable"] = self._gc_owner
-        if config.get("posix_capacity_gb", None) is not None:
+        if (
+            getattr(self, "window_group_ids", (0,)) != []
+            and config.get("posix_capacity_gb", None) is not None
+        ):
             config["posix_capacity_gb"] = int(config["posix_capacity_gb"]) // 2
         return name, module_path, config
 
     def _set_default_shm_buffer_capacity(self, config: dict[str, object]) -> None:
+        stores_per_dp = 1 if getattr(self, "window_group_ids", (0,)) == [] else 2
         configure_cache_capacity(
-            config, self._vllm_config.parallel_config, stores_per_dp=2
+            config, self._vllm_config.parallel_config, stores_per_dp=stores_per_dp
         )
 
     @staticmethod
@@ -1952,7 +1975,9 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         if getattr(self, "_is_kv_consumer", False):
             prev_meta = self.requests_meta.pop(request.request_id, None)
             skip_wa_set = getattr(self, "_skip_wa_dump_req_ids", None)
-            dump_wa = True
+            dump_wa = bool(self.window_group_ids) and not getattr(
+                self, "skip_wa_dump", False
+            )
             if skip_wa_set is not None and request.request_id in skip_wa_set:
                 skip_wa_set.discard(request.request_id)
                 dump_wa = False
@@ -2008,6 +2033,17 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                 request=request,
                 next_dump_block=next_dump_block,
                 dump_wa=dump_wa,
+            )
+            logger.info_once(
+                "FAWA kv_consumer decode offload active: dump_wa=%s, "
+                "skip_wa_dump=%s, window_groups=%s, decode_dump_step_interval=%s, "
+                "seeded_prompt_hash=%s, block_hash_cache_size=%s",
+                dump_wa,
+                getattr(self, "skip_wa_dump", False),
+                self.window_group_ids,
+                getattr(self, "decode_dump_step_interval", 1),
+                seeded_hashes is not None,
+                getattr(self, "block_hash_cache_size", 0),
             )
             return 0, False
         if request.request_id in self.requests_meta:
@@ -2628,6 +2664,9 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                     all_group_block_ids: list[list[int]] = []
                     blocks_complete = True
                     for group_id, group_meta in self.group_metas.items():
+                        if group_id in self.transient_group_ids:
+                            all_group_block_ids.append([])
+                            continue
                         req_blocks = (
                             req_meta.vllm_block_ids[group_id]
                             if group_id < len(req_meta.vllm_block_ids)

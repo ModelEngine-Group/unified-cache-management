@@ -1877,6 +1877,9 @@ class UCMDirectConnector(KVConnectorBase_V1):
             ),
         )
         self._decode_dump_cooldown = 0
+        self.block_hash_cache_size = max(
+            0, int(self.launch_config.get("block_hash_cache_size", 32768))
+        )
         decode_offload_configured = bool(
             self.launch_config.get("use_decode_offload", False)
         )
@@ -1976,7 +1979,9 @@ class UCMDirectConnector(KVConnectorBase_V1):
     def _bind_request_block_hasher(self) -> None:
         if self._role == KVConnectorRole.SCHEDULER:
             self.request_block_hasher = self.request_hasher.make_request_block_hasher(
-                self.hash_block_size, self._seed
+                self.hash_block_size,
+                self._seed,
+                cache_size=getattr(self, "block_hash_cache_size", 0),
             )
 
     def _set_default_shm_buffer_capacity(self, config: dict[str, Any]) -> None:
@@ -4550,7 +4555,9 @@ class UCMCPConnector(UCMLayerWiseConnector):
         # Replicated indexer data covers the whole logical block. Every shard
         # key must depend on all its tokens, including later DCP partitions.
         logical_hasher = self.request_hasher.make_request_block_hasher(
-            self.block_size, self._seed
+            self.block_size,
+            self._seed,
+            cache_size=getattr(self, "block_hash_cache_size", 0),
         )
         shard_count = self.cp_world_size
         hasher = self.request_hasher
@@ -5293,6 +5300,14 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
             return True
         params = getattr(request, "kv_transfer_params", None)
         if not isinstance(params, Mapping) or UCM_PD_SIGNATURE_PARAM not in params:
+            logger.info_once(
+                "UCM kv_consumer did not receive %r in kv_transfer_params "
+                "(expected for D-first, concurrent, or filtering PD proxies); "
+                "skipping per-peer signature handshake. For FAWA/V4.1 when "
+                "prefill uses SWA bounded replay, set skip_wa_dump=True on "
+                "decode so WA dumping and pinning are disabled statically.",
+                UCM_PD_SIGNATURE_PARAM,
+            )
             return True
         remote_engine_id = str(params.get("remote_engine_id") or "")
         no_wa_peers = getattr(self, "_no_wa_pd_peers", None)
