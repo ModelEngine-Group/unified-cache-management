@@ -43,6 +43,26 @@ Select `ucm_connector_name` in `ucm_connectors[]`; the following fields belong i
 | `store_pipeline` | **Required for Pipeline Store** | string | See valid values below | Registered pipeline name; set it explicitly in vLLM YAML. SGLang selects `Posix` in its adapter. |
 | `timeout_ms` | Optional | int | Default: `30000` | Cache transfer and Posix I/O task timeout in milliseconds. Place it inside `ucm_connector_config`, not at YAML root. |
 
+## ASU client and namespaces
+
+Use one Connector and one client configuration per process. All live ASU Stores across threads share the first successfully initialized `KvClient`. Each Store registers its own buffers and selects its namespace independently. The client shuts down when the last reference is released.
+
+Set `kv_ns_ids` under `ucm_connector_config` for `store_pipeline: ASU`.
+
+- Omit it to use `kv_ns_id` from the transport configuration file, or `0` if unset.
+- A nonempty string such as `"100"` selects one namespace for all Stores.
+- For FAWA, use a dictionary of strings with distinct namespace names. A single name or repeated names leave FA and WA in the same namespace.
+
+```yaml
+kv_ns_ids:
+  fa: "100"
+  wa: "101"
+```
+
+Full Attention uses the suffix `fa`, and Sliding Window Attention (SWA) uses the suffix `wa`.
+
+Integer lists are no longer accepted. Quote numeric names in YAML. ASU hashes each name to a physical ID, so migrating from `[100]` to `"100"` changes the ID from `100` to `3487791290`. Expect a cold cache and check for hash collisions before deployment.
+
 ## Posix filesystem stage
 
 These options configure Posix in a Pipeline. Provide `storage_backends` when Posix is used.
@@ -64,15 +84,30 @@ These fields apply to pipelines containing Cache. Cache2 capacity is planned per
 
 Cache2 prefers the device affinity node when the worker can use it. When device affinity is missing or unavailable, Cache2 spreads workers round-robin across the worker's allowed NUMA nodes by device ID.
 
-For external load balancing (launched with `--data-parallel-rank`) and Dense models (e.g. Qwen3.8-27B), `cache_buffer_capacity_gb` is the Cache capacity in GiB per DP replica. Set it to `160 / the number of DP replicas on this node`.
-
 | Parameter | Required | Type | Value Range | Description |
 | --- | --- | --- | --- | --- |
-| `cache_buffer_capacity_gb` | Optional | int | Default: `160` | Cache2 capacity in GiB per cache domain for native callers. For vLLM-managed MoE DP, this is the node budget shared across local DP domains. Dense models and external DP launches use a per-replica budget. vLLM splits each replica's budget among FA/WA or local PP stage stores as applicable. Cache2 divides each domain across its local workers. vLLM rejects per-store capacity splits below 1 GiB. |
+| `cache_rank_capacity_gb` | Optional | int | Positive integer (at least `2` for vLLM HMA); omit or `null` for device defaults (A2/CUDA `20`, A3 `10`, A5 `40`, vLLM EC `3`) | Total host-memory budget in GiB per worker (rank) across all Cache stores. Each shared domain's total capacity is this per-rank budget multiplied by the domain's local worker count, split across stores when multiple stores exist; see details below. |
 | `cache_sdma_direct` | Optional | bool | Depends on build env: `true` when `PLATFORM=ascend-a3`, `false` otherwise | Enable SDMA H2D/D2H transfer. Only effective on A3 devices. Recommended to disable. |
 | `cache_io_aggregation` | Optional | bool | Default: `false`, auto-enabled when `PLATFORM=ascend` and model is V4 | Enable IO aggregation H2D transfer. Only effective on A2 devices. |
 | `cache_numa_binding_enable` | Optional | bool | Default: `true` | Use Cache2's NUMA placement for host buffers. Set to `false` to use the operating system's existing memory policy for ordinary and HugeTLB pages. |
 | `share_buffer_enable` | Optional | bool | Legacy compatibility | Cache2 always uses a shared control plane and per-worker memfd data segments within each cache domain. |
+
+### vLLM and SGLang Direct Linker Cache2 host capacity
+
+Set `cache_rank_capacity_gb` in `ucm_connector_config` to specify the total GiB budget per worker across all Cache stores.
+Omit the key or use `null` for the device defaults below (used by vLLM KV and SGLang Direct Linker with stock `UcmPipelineStore` pipelines containing `Cache`). vLLM EC defaults to 3 GiB per worker on all devices, and KV and EC budgets add up when both connectors are enabled. An explicit value must be a positive integer (at least 2 for vLLM HMA FA/WA).
+When the legacy YAML key `cache_buffer_capacity_gb` is present, both vLLM and SGLang Direct Linker log a deprecation warning, ignore the legacy value, and continue with `cache_rank_capacity_gb` or the device default. When upgrading, convert the old domain budget to a per-rank value and set `cache_rank_capacity_gb`.
+
+| Device | Default per rank | Example host total |
+| --- | ---: | ---: |
+| Ascend A2 | 20 GiB | 8 cards × 20 GiB = 160 GiB |
+| Ascend A3 | 10 GiB | 16 cards (e.g. DP8 × TP2) × 10 GiB = 160 GiB |
+| Ascend A5 | 40 GiB | 8 cards × 40 GiB = 320 GiB |
+| CUDA | 20 GiB | 8 cards × 20 GiB = 160 GiB |
+| Other or unrecognized | 20 GiB | Depends on the local worker count |
+
+- **vLLM**: A store's local budget is its per-rank budget multiplied by its local worker count across built-in and external DP, Dense and MoE. Workers in a DP replica share their local Cache domain; with PP, each stage gets the capacity of its own local workers. FA and WA share each worker's budget, with FA receiving the extra GiB for odd values (for example, 15 GiB per rank gives FA 8 GiB and WA 7 GiB).
+- **SGLang Direct Linker**: The shared domain budget is `B = per_rank × N` (`N` is the local rank count when `rank_replicated=true`, otherwise `1`). Across a worker's `store_group`s, each group first receives its minimum GiB derived from single-layer shard bytes and Cache2's slot requirements (sum `M`). If `B < M`, startup raises `ValueError` before creating any store and reports the minimum required `ceil(M / N)` GiB/rank. The remaining `B - M` GiB is distributed proportionally by `capacity_pages × page_block_bytes` with largest-remainder tie-breaking by group name. SGLang HiCache, pure `Posix`, and custom backends are unaffected.
 
 ## Posix capacity reclamation
 

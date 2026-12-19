@@ -2390,17 +2390,22 @@ TEST(KvClientImplTest, StringKeysUseXxh64WithAsuSeedAndLittleEndianEncoding)
     }
 }
 
-TEST(KvClientImplTest, BinaryKeysPreserveBytesAndUseTheConfiguredNamespace)
+TEST(KvClientImplTest, BinaryKeysPreserveBytesAndUseRequestNamespaceOrConfiguredDefault)
 {
     const BinaryKey bytes{std::byte{1}, std::byte{2}, std::byte{3}};
     for (auto engine :
          {InferenceEngine::GENERIC, InferenceEngine::VLLM_ASCEND, InferenceEngine::SGLANG}) {
         auto resolver = CreateDefaultKeyResolver({engine}, 6);
-        for (const auto* kvns : {"", "tenant"}) {
+        for (const auto& [kvns, gnsid] : std::vector<std::pair<std::string, std::uint32_t>>{
+                 {"",       6U         },
+                 {"tenant", 463994117U },
+                 {"100",    3487791290U},
+                 {"0100",   2281143408U}
+        }) {
             ResolvedCacheKey result;
             ASSERT_TRUE(resolver->Resolve(CacheKey::FromBytes(bytes), kvns, result).ok());
             EXPECT_EQ(result.keyBytes, bytes);
-            EXPECT_EQ(result.gnsid, 6U);
+            EXPECT_EQ(result.gnsid, gnsid);
         }
     }
     EXPECT_EQ(BaseNamespaceGnsid(""), 0xa3316a09U);
@@ -2503,6 +2508,12 @@ TEST(KvClientImplTest, BinaryRequestsUseTheNamespaceFromTransportConfig)
     ASSERT_TRUE(client->Wait(task, 100, result).ok());
     ASSERT_EQ(state->submittedNamespaceGroups.size(), 1U);
     EXPECT_EQ(state->submittedNamespaceGroups[0].first, 6U);
+
+    state->submittedNamespaceGroups.clear();
+    ASSERT_TRUE(client->QueryAsync({MakeCacheKey("k1")}, task, IoOptions{"100", {}}).ok());
+    ASSERT_TRUE(client->Wait(task, 100, result).ok());
+    ASSERT_EQ(state->submittedNamespaceGroups.size(), 1U);
+    EXPECT_EQ(state->submittedNamespaceGroups[0].first, 3487791290U);
 }
 
 TEST(KvClientImplTest, EveryOperationUsesPerKeyNamespacesAndPreservesCallerOffsets)

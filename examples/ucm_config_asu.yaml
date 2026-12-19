@@ -19,10 +19,19 @@ ucm_connectors:
       asu_trans_provider_backend: "aiv"
       # 0 creates one provider per transport; 1 shares one provider within this client process.
       asu_shared_provider: 0
-
-      # Non-FAWA models use one ASU namespace. For DeepSeek V4 / FAWA,
-      # replace this with: kv_ns_ids: [100, 101]  # [FA, WA]
-      kv_ns_ids: [100]
+      # Use one Connector and one client configuration per process. All live
+      # Stores share the first successfully initialized client across threads.
+      # For a single Store, quote numeric names. Migrating from [100] to "100"
+      # hashes the text to a different physical ID. Expect a cold cache.
+      kv_ns_ids: "100"
+      # For FAWA, replace the scalar above with distinct names. A single
+      # name or repeated names give FA and WA no namespace isolation.
+      # kv_ns_ids:
+      #   fa: "100"
+      #   wa: "101"
+      # Keys match the nonempty text after the last '_' in unique_id
+      # exactly (case-sensitive, no wildcards or '_' in the suffix).
+      # Omitting kv_ns_ids uses the transport's configured kv_ns_id or 0.
 
       # cpu ip where mock server runs
       # Multi-ASU example: asu_ips: ["223.223.8.11", "223.223.8.12"]

@@ -52,7 +52,8 @@ Prefix Cache integration status by model. All three engine columns describe comp
 <tr class="ucm-matrix-family"><th colspan="4" scope="rowgroup">Kimi</th></tr>
 <tr><th scope="row">Kimi-K2.5</th><td><span class="ucm-matrix-status ucm-matrix-status--supported">Supported</span></td><td><span class="ucm-matrix-status ucm-matrix-status--supported">Supported</span></td><td><span class="ucm-matrix-status ucm-matrix-status--unsupported">Unsupported</span></td></tr>
 <tr><th scope="row">Kimi-K2.7</th><td><span class="ucm-matrix-status ucm-matrix-status--supported">Supported</span></td><td><span class="ucm-matrix-status ucm-matrix-status--supported">Supported</span></td><td><span class="ucm-matrix-status ucm-matrix-status--unsupported">Unsupported</span></td></tr>
-<tr><th scope="row">Kimi-K3</th><td><span class="ucm-matrix-status ucm-matrix-status--unverified">Unverified</span></td><td><span class="ucm-matrix-status ucm-matrix-status--unverified">Unverified</span></td><td><span class="ucm-matrix-status ucm-matrix-status--unsupported">Unsupported</span></td></tr>
+<tr><th scope="row">Kimi-K3</th><td><span class="ucm-matrix-status ucm-matrix-status--supported">Supported</span></td><td><span class="ucm-matrix-status ucm-matrix-status--supported">Supported</span></td><td><span class="ucm-matrix-status ucm-matrix-status--unsupported">Unsupported</span></td></tr>
+<tr><th scope="row">Kimi-K3.1-Pro</th><td><span class="ucm-matrix-status ucm-matrix-status--supported">Supported</span></td><td><span class="ucm-matrix-status ucm-matrix-status--supported">Supported</span></td><td><span class="ucm-matrix-status ucm-matrix-status--unsupported">Unsupported</span></td></tr>
 </tbody>
 </table>
 </div>
@@ -81,11 +82,11 @@ Per-model support for parallel strategies and their vLLM flags: DP (`--data-para
 <tr><th scope="row">Qwen2.5</th><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td></tr>
 <tr><th scope="row">Qwen3</th><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td></tr>
 <tr><th scope="row">Qwen3-MoE</th><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td></tr>
-<tr><th scope="row">Qwen3-Next</th><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>❌</td></tr>
-<tr><th scope="row">Qwen3.5</th><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>❌</td></tr>
-<tr><th scope="row">Qwen3.6</th><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>❌</td></tr>
-<tr><th scope="row">Qwen3.8</th><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>❌</td></tr>
-<tr><th scope="row">Qwen3.8-Flash-Next</th><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>❌</td></tr>
+<tr><th scope="row">Qwen3-Next</th><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td></tr>
+<tr><th scope="row">Qwen3.5</th><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td></tr>
+<tr><th scope="row">Qwen3.6</th><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td></tr>
+<tr><th scope="row">Qwen3.8</th><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td></tr>
+<tr><th scope="row">Qwen3.8-Flash-Next</th><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td></tr>
 </tbody>
 <tbody>
 <tr class="ucm-matrix-family"><th colspan="6" scope="rowgroup">GLM</th></tr>
@@ -94,7 +95,7 @@ Per-model support for parallel strategies and their vLLM flags: DP (`--data-para
 <tr><th scope="row">GLM-5.1</th><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td></tr>
 <tr><th scope="row">GLM-5.2</th><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td></tr>
 <tr><th scope="row">GLM-5.3</th><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td></tr>
-<tr><th scope="row">GLM-5.3-Flash</th><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>❌</td></tr>
+<tr><th scope="row">GLM-5.3-Flash</th><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td></tr>
 </tbody>
 <tbody>
 <tr class="ucm-matrix-family"><th colspan="6" scope="rowgroup">MiniMax</th></tr>
@@ -107,7 +108,8 @@ Per-model support for parallel strategies and their vLLM flags: DP (`--data-para
 <tr class="ucm-matrix-family"><th colspan="6" scope="rowgroup">Kimi</th></tr>
 <tr><th scope="row">Kimi-K2.5</th><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td></tr>
 <tr><th scope="row">Kimi-K2.7</th><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td></tr>
-<tr><th scope="row">Kimi-K3</th><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>❌</td></tr>
+<tr><th scope="row">Kimi-K3</th><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td></tr>
+<tr><th scope="row">Kimi-K3.1-Pro</th><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td></tr>
 </tbody>
 </table>
 </div>

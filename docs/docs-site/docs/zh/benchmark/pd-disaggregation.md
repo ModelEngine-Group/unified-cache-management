@@ -11,7 +11,7 @@
 精度测试用于验证 UCM 接入后模型输出结果是否与原生 vLLM-Ascend 保持一致。测试覆盖 AI2 Reasoning Challenge – Challenge Set（ARC-C）、AI2 Reasoning Challenge – Easy Set（ARC-E）、Graduate-Level Google-Proof Q&A Benchmark（GPQA）、C-Eval、Grade School Math 8K（GSM8K）五个数据集，分别记录原生与 UCM 各两轮结果。从对比图可见，UCM 在各数据集上的精度与原生基本持平，差异处于正常波动范围内，未出现系统性下降，说明启用 UCM 未对模型推理正确性产生实质影响。
 
 <p align="center">
-  <img src="../../assets/images/doc_glm53_fig_acc_grouped.png" width="90%" />
+  <img src="../../../assets/images/doc_glm53_fig_acc_grouped.png" width="90%" />
 </p>
 
 ### 性能测试
@@ -23,7 +23,7 @@
 2. **200 请求数的选取依据**：请求规模显著超出 HBM 可容纳的 20 条请求上限，使 HBM 前缀缓存被完全击穿、prefix hit rate 归零，从而单独考察仅由 UCM 外部存储层提供命中时的性能表现。
 
 <p align="center">
-  <img src="../../assets/images/doc_glm53_fig_20and200req_subplots.png" width="90%" />
+  <img src="../../../assets/images/doc_glm53_fig_20and200req_subplots.png" width="90%" />
 </p>
 
 图中可以看出，UCM 的收益主要体现在 TTFT 与单卡吞吐上，TPOT 则基本持平。具体而言：
@@ -35,7 +35,7 @@
 命中率具体数值对比如下：
 
 <p align="center">
-  <img src="../../assets/images/doc_glm53_fig_hitrate_2cases.png" width="70%" />
+  <img src="../../../assets/images/doc_glm53_fig_hitrate_2cases.png" width="70%" />
 </p>
 
 如图可得如下分析：

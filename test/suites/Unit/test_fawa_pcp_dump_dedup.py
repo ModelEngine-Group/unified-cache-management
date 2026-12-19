@@ -378,7 +378,11 @@ def test_fawa_preempted_request_finished_before_next_schedule(owns_dump):
         _async_load_req_ids=set(),
         _async_dump_req_ids={"aborted"},
     )
-    for name in ("request_finished", "request_finished_all_groups"):
+    for name in (
+        "request_finished",
+        "request_finished_all_groups",
+        "_clear_load_failure",
+    ):
         method = _load_class_method(UCM_PATH, "UCMDirectConnector", name)
         setattr(scheduler, name, types.MethodType(method, scheduler))
 
@@ -440,7 +444,11 @@ def test_preempted_fawa_dump_cannot_send_after_receive(cancel_before_load_comple
         _async_load_req_ids={"resumed"},
         _async_dump_req_ids=set(old_dump_ids),
     )
-    for name in ("request_finished", "request_finished_all_groups"):
+    for name in (
+        "request_finished",
+        "request_finished_all_groups",
+        "_clear_load_failure",
+    ):
         method = _load_class_method(UCM_PATH, "UCMDirectConnector", name)
         setattr(scheduler, name, types.MethodType(method, scheduler))
     metadata = methods["build_connector_meta"](

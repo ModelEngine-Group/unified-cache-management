@@ -118,11 +118,17 @@ def _load_hma_methods(names):
             info_once=lambda *_args: None, info=lambda *_args: None
         ),
     }
+    ucm_nodes = ast.parse(UCM_PATH.read_text(encoding="utf-8-sig")).body
     store_helpers = [
-        n
-        for n in ast.parse(UCM_PATH.read_text(encoding="utf-8-sig")).body
-        if getattr(n, "name", None) == "_get_store_gc_block_size"
+        n for n in ucm_nodes if getattr(n, "name", None) == "_get_store_gc_block_size"
     ]
+    if "get_num_new_matched_tokens" in names:
+        direct = next(
+            n for n in ucm_nodes if getattr(n, "name", None) == "UCMDirectConnector"
+        )
+        store_helpers.extend(
+            n for n in direct.body if getattr(n, "name", None) == "_skip_failed_load"
+        )
     store_module = ast.Module(body=store_helpers, type_ignores=[])
     exec(compile(store_module, str(UCM_PATH), "exec"), namespace)
     exec(compile(module, str(HMA_PATH), "exec"), namespace)
@@ -1187,6 +1193,7 @@ class UCMV41CompatibilityTest(unittest.TestCase):
 
     def test_v41_store_uses_per_segment_sizes_even_with_legacy_tensor_size(self):
         method = _load_hma_methods({"_create_store"})["_create_store"]
+        method.__globals__["configure_cache_capacity"] = lambda *_args, **_kwargs: None
         method.__globals__["KVConnectorRole"] = types.SimpleNamespace(WORKER="worker")
         method.__globals__["UcmConnectorFactoryV1"] = types.SimpleNamespace(
             create_connector=lambda _name, config, _path: config
@@ -1199,7 +1206,7 @@ class UCMV41CompatibilityTest(unittest.TestCase):
                 None,
                 {"tensor_size": 584},
             ),
-            _set_default_shm_buffer_capacity=lambda _config: None,
+            _vllm_config=None,
             _get_world_size=lambda: 1,
             _configure_numa_placement=lambda _config: None,
             _summarize_store_config=lambda config: config,
@@ -1223,6 +1230,7 @@ class UCMV41CompatibilityTest(unittest.TestCase):
 
     def test_wa_load_reserve_default_preserves_fa_and_explicit_configuration(self):
         method = _load_hma_methods({"_create_store"})["_create_store"]
+        method.__globals__["configure_cache_capacity"] = lambda *_args, **_kwargs: None
         method.__globals__["KVConnectorRole"] = types.SimpleNamespace(WORKER="worker")
         method.__globals__["UcmConnectorFactoryV1"] = types.SimpleNamespace(
             create_connector=lambda _name, config, _path: config
@@ -1249,7 +1257,7 @@ class UCMV41CompatibilityTest(unittest.TestCase):
                     _base_store_config=lambda _suffix: ("fake", None, dict(supplied)),
                     _get_world_size=lambda: 1,
                     _configure_numa_placement=lambda _config: None,
-                    _set_default_shm_buffer_capacity=lambda _config: None,
+                    _vllm_config=None,
                     _summarize_store_config=lambda config: config,
                     _publish_block_size=lambda *_args, **_kwargs: None,
                     device_id=0,
@@ -1617,6 +1625,9 @@ class UCMV41CompatibilityTest(unittest.TestCase):
                 num_preemptions=num_preemptions,
                 num_tokens=num_tokens,
                 all_token_ids=list(range(num_tokens)),
+            )
+            self_obj._skip_failed_load = types.MethodType(
+                methods["_skip_failed_load"], self_obj
             )
             method = types.MethodType(methods["get_num_new_matched_tokens"], self_obj)
             self_obj._lookup_external_hit_blocks = types.MethodType(
