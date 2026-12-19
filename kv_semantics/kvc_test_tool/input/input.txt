@@ -28,6 +28,11 @@ exist batch ns=tenant
 2222222222222222
 3333333333333333
 /batch
+exist batch ns=tenant prefix=true
+1111111111111111
+2222222222222222
+3333333333333333
+/batch
 exist batch ns=tenant num=4 key_random_id=42
 /batch
 

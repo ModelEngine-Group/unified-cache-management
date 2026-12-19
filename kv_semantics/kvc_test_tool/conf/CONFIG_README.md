@@ -26,7 +26,7 @@
 |---|---|---|
 | `testmode` | 2 | 输入文件类型。1：input 不带 value；2：input 带 value |
 | `ns_id_to_name` | 未预置（可配键） | 数字 nsid → ns 名置换表，值形 `[{1542551,ns_1},{18544135,ns_2}]`（多对，对间逗号可省略；`[]` 显式空表；id 纯数字，name 非空且不含 `{}[],`，重复 id 启动报错）。input 的 ns 字段为纯数字时视为 nsid：必须在表内命中，input 加载后立即置换为对应 ns 名（对齐按 ns 名派生 kvnsid 的后端）；未配置该键或命中失败时 input 解析直接报错并指出出错行；非数字 ns 名直通不变。详见 `input/README.md` |
-| `runtime` | 0 | 运行时长（秒）。0：循环模式，以 loop 为准，跑完 loop 圈即停；>0：限时模式，到达时间后退出（长稳测试用大秒值：86400=24h、604800=7d；任务流跑完一圈而时间未到则从头循环再跑，跑满即停） |
+| `runtime` | 0 | 注入时长（秒）。0：循环模式，以 loop 为准，跑完 loop 圈即停；>0：从 worker 启动开始计时，期限前循环执行任务流，到时停止提交新请求和 sleep 停顿，等待已提交任务返回后退出。实际进程退出时间还取决于在飞任务回收和断链耗时（长稳测试用大秒值：86400=24h、604800=7d） |
 | `loop` | 1 | 请求循环执行次数。runtime = 0 时生效，此时 loop 需大于 0 |
 | `ratelimit_mb` | 0（可配键） | 注入流量限速（MB/s）。0：不限速；>0：秒级时间窗控制——窗口内提交字节（任务 entry length 总和）达上限后阻塞等到下一秒再发；适配长稳测试的注入速率控制 |
 | `p99_interval_s` | 10（可配键） | 时延分位行打印间隔（秒）。0：禁用；>0：每 n 秒打印 total 与分接口（exist/put/get/delete）的 avg 与 P50/P90/P95/P99/P99.9/P99.99/P99.999（口径为滚动最近样本，每执行器每接口保留最近 8192 个任务级样本；测试结束的 Run summary 另发全程精确分位） |
@@ -67,8 +67,8 @@
 | `log.level` | info | 日志最低级别：trace\|debug\|info\|warn\|error\|critical\|off（off 全关） |
 | `log.console` | on | 是否打印到控制台（主日志与 get/other 明细同款生效）：on 打印 / off 仅落盘 |
 | `log.pattern` | （见文件） | 日志格式（值不能以空白接 `#`；TT_ 为 kvcTestTool 标识前缀，%n 为 logger 名 main/get/other，%L 缩写级别、%^ %$ 包裹彩色范围——仅终端生效，%P 进程号 %t 线程号 %s:%#,%! 调用点文件名:行号,函数名；语法同 spdlog pattern） |
-| `log.max_file_size` | 10485760 | 单文件大小上限（字节），写满滚动 |
-| `log.max_files` | 4 | 滚动保留个数（不含活跃文件；0 不清理） |
+| `log.max_file_size` | 10485760 | 单文件大小上限（字节），写入将超出上限时按 `log.max_files` 处理 |
+| `log.max_files` | 4 | 滚动保留个数（不含活跃文件）；0 不生成滚动备份文件，写入将超出 `log.max_file_size` 时清空原文件并从头覆盖写，原有日志被清理，需搭配 `log.max_file_size` 使用 |
 | `log.async_queue_size` | 8192 | 异步队列长度（满则阻塞） |
 | `log.async_flush_interval_ms` | 100 | 周期刷盘间隔（毫秒） |
 
