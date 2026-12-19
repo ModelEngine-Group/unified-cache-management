@@ -15,11 +15,9 @@ from ucm.logger import init_logger
 
 from .group_layout import GroupLayoutMetadata, KVCacheGroupLayout
 from .kv_cache_spec import (
-    RestorePolicy,
     UCMKVCacheGroupSpec,
     UCMKVCacheSpec,
     _select_chunk_size,
-    groups_by_restore_policy,
     is_block_first_layout,
     parse_layer_specs,
 )
@@ -138,6 +136,7 @@ class UCMKVCacheLayout:
                 previous = stored_specs.setdefault(group.group_id, group)
                 if (
                     group.block_token_span != previous.block_token_span
+                    or group.dcp_sharded != previous.dcp_sharded
                     or group.restore_policy != previous.restore_policy
                     or group.tail_tokens != previous.tail_tokens
                 ):
@@ -162,58 +161,42 @@ class UCMKVCacheLayout:
                 ),
                 groups=groups,
             )
-        # Every stage advances past the groups owned by other stages too.
         self.store_layouts: dict[int, GroupStoreLayout] = {}
-        self.store_offsets_by_group: dict[int, int] = {}
-        self.store_sizes_by_group: dict[int, int] = {}
+        self.shards_by_group: dict[int, tuple[tuple[int, int], ...]] = {}
+        self.shard_sizes_by_group: dict[int, int] = {}
         self.segment_sizes_by_group: dict[int, dict[int, int]] = {}
-        self.store_sizes_by_policy: dict[RestorePolicy, int] = {}
-        for restore_policy, group_specs in groups_by_restore_policy(self.spec).items():
-            store_size = 0
-            for group in group_specs:
-                group_id = group.group_id
-                layout = GroupStoreLayout.build(
-                    self.spec,
-                    group_id,
-                    self.group_layouts.get(group_id),
-                    topology,
-                    rank,
-                    groups_by_id[group_id],
-                    group_store_offset=store_size,
-                )
-                self.store_offsets_by_group[group_id] = store_size
-                self.store_sizes_by_group[group_id] = layout.whole_chunk_nbytes
-                self.segment_sizes_by_group[group_id] = layout.segment_size_counts
-                store_size += layout.whole_chunk_nbytes
-                if layout.group_layout is not None:
-                    self.store_layouts[group_id] = layout
-            self.store_sizes_by_policy[restore_policy] = store_size
+        for group_id, metadata in sorted(groups_by_id.items()):
+            layout = GroupStoreLayout.build(
+                self.spec,
+                group_id,
+                self.group_layouts.get(group_id),
+                topology,
+                rank,
+                metadata,
+            )
+            self.shards_by_group[group_id] = layout.shards
+            self.shard_sizes_by_group[group_id] = layout.shard_chunk_nbytes
+            self.segment_sizes_by_group[group_id] = layout.segment_size_counts
+            if layout.group_layout is not None:
+                self.store_layouts[group_id] = layout
+        self.cache_block_size = max(self.shard_sizes_by_group.values(), default=0)
 
     def log_store_layout(self, block_size: int) -> None:
-        """Report global policy objects before any Store-side alignment."""
-        for policy, groups in groups_by_restore_policy(self.spec).items():
-            size = self.store_sizes_by_policy[policy]
+        """Report one object per logical shard before Store-side alignment."""
+        for group_id, size in self.shard_sizes_by_group.items():
+            segments = self.segment_sizes_by_group[group_id]
             logger.info(
-                "UCM Store policy=%s, size_bytes=%d, block_size=%d, "
-                "padding_bytes=%d, utilization=%.2f%%",
-                policy.value,
+                "UCM Store policy=%s, group_id=%d, num_shards=%d, shard_size_bytes=%d, "
+                "block_size=%d, padding_bytes=%d, utilization=%.2f%%, blocks_per_chunk=%d, "
+                "segments_per_shard=%d, segment_sizes=%s",
+                self.spec.groups[group_id].restore_policy.value,
+                group_id,
+                len(self.shards_by_group[group_id]),
                 size,
                 block_size,
                 block_size - size,
                 100 * size / block_size,
+                self.spec.blocks_per_chunk[group_id],
+                sum(segments.values()),
+                segments,
             )
-            for group in groups:
-                group_id = group.group_id
-                segment_sizes = self.segment_sizes_by_group[group_id]
-                logger.info(
-                    "UCM Store policy=%s, group_id=%d, size_bytes=%d, "
-                    "offset_bytes=%d, blocks_per_chunk=%d, "
-                    "segments_per_chunk=%d, segment_sizes=%s",
-                    policy.value,
-                    group_id,
-                    self.store_sizes_by_group[group_id],
-                    self.store_offsets_by_group[group_id],
-                    self.spec.blocks_per_chunk[group_id],
-                    sum(segment_sizes.values()),
-                    segment_sizes,
-                )

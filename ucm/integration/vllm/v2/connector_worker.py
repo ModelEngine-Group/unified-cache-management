@@ -58,7 +58,7 @@ class AsyncDump:
 def _group_transfer_batches(
     transfer_batches: tuple[TransferBatch, ...],
 ) -> tuple[tuple[TransferBatch, ...], ...]:
-    """Split dump batches only when groups select different replica key subsets."""
+    """Combine targets only when they share the exact same ordered keys."""
     if len(transfer_batches) <= 1:
         return (transfer_batches,) if transfer_batches else ()
     grouped: dict[tuple[bytes, ...], list[TransferBatch]] = {}
@@ -205,9 +205,7 @@ class UCMConnectorWorker:
         if self._store_worker is None:
             from ucm.integration.vllm.device import get_current_device_id
 
-            self._cache_block_size = max(
-                self.layout.store_sizes_by_policy.values(), default=0
-            )
+            self._cache_block_size = self.layout.cache_block_size
             if self._parallel_rank == ParallelRank():
                 self.layout.log_store_layout(self._cache_block_size)
             device_id = get_current_device_id() if self._device is not None else 0
@@ -236,6 +234,7 @@ class UCMConnectorWorker:
             rank=self._parallel_rank,
             cache_block_size=self._cache_block_size,
             spec=self.spec if self.parallel_topology.pp_size > 1 else None,
+            shards_by_group=tuple(sorted(self.layout.shards_by_group.items())),
         )
 
     def _mark_load_failed(self, request_metadata: RequestMetadata) -> None:
@@ -321,24 +320,27 @@ class UCMConnectorWorker:
             raise RuntimeError("Load plan is missing its prepared Load job")
         # MRV2 may still be zeroing blocks or copying Mamba state on the
         # compute stream. Load must wait before writing those device ranges.
-        event_handle = self._acquire_transfer_event()
-        try:
-            load_task = self._store_worker.load(
-                load_job,
-                transfer_batches,
-                is_layerwise=layer_id is not None,
-                prerequisite_handle=event_handle,
-            )
-        except Exception:
-            # A rejected submission starts no IO and has no event consumer.
-            self._release_event_handle(event_handle)
-            raise
-        if layer_id is not None:
-            self._layer_load_tasks.setdefault(layer_id, []).append(
-                (request_metadata, load_task)
-            )
-        else:
-            self._async_loads[request_metadata.request_id].tasks.append(load_task)
+        batch_groups = _group_transfer_batches(transfer_batches)
+        use_sub_job = layer_id is not None or len(batch_groups) > 1
+        for group_batches in batch_groups:
+            event_handle = self._acquire_transfer_event()
+            try:
+                load_task = self._store_worker.load(
+                    load_job,
+                    group_batches,
+                    is_layerwise=use_sub_job,
+                    prerequisite_handle=event_handle,
+                )
+            except Exception:
+                # A rejected submission starts no IO and has no event consumer.
+                self._release_event_handle(event_handle)
+                raise
+            if layer_id is not None:
+                self._layer_load_tasks.setdefault(layer_id, []).append(
+                    (request_metadata, load_task)
+                )
+            else:
+                self._async_loads[request_metadata.request_id].tasks.append(load_task)
 
     def start_load_kv(
         self,
@@ -672,7 +674,10 @@ class UCMConnectorWorker:
         layer_id: int | None = None,
     ) -> tuple[TransferBatch, ...]:
         """Resolve one prepared plan into this rank's device-to-store ranges."""
-        ucm_keys = dispatch_plan.ucm_keys
+        shards = {
+            (p.group_id, p.head_shard, p.dcp_shard): p
+            for p in dispatch_plan.shard_plans
+        }
         transfer_batches = []
         # A State plan restores the same source ranges to running and checkpoint
         # targets in one Submit. Both targets stay under this plan's single job.
@@ -687,31 +692,38 @@ class UCMConnectorWorker:
             store_layout = self.layout.store_layouts.get(group_id)
             if store_layout is None:
                 continue
+            shard = store_layout.shard
+            plan = shards.get((group_id, shard.head_shard, shard.dcp_shard))
+            if plan is None or not plan.ucm_keys:
+                continue
             segment_mask = store_layout.group_layout.segment_mask(layer_id)
             if segment_mask is not None and not segment_mask.any():
                 continue
-            batch_keys = ucm_keys
-            batch_block_ids = group_block_ids
+            batch_keys = plan.ucm_keys
+            indices = plan.chunk_indices
             batch_token_starts = dispatch_plan.token_starts
+            if indices is not None:
+                batch_token_starts = batch_token_starts[indices]
             if is_dump:
-                chunk_mask = store_layout.dump_chunk_mask(batch_token_starts)
-                if chunk_mask is not None:
-                    if not chunk_mask.any():
+                mask = store_layout.dump_chunk_mask(batch_token_starts)
+                if mask is not None:
+                    if not mask.any():
                         continue
                     batch_keys = tuple(
-                        key
-                        for key, keep in zip(ucm_keys, chunk_mask, strict=True)
-                        if keep
+                        key for key, keep in zip(batch_keys, mask, strict=True) if keep
                     )
-                    batch_token_starts = np.asarray(
-                        batch_token_starts, dtype=np.uint64
-                    )[chunk_mask]
-                    blocks_per_chunk = self.spec.blocks_per_chunk[group_id]
-                    batch_block_ids = (
-                        np.asarray(group_block_ids, dtype=np.uint64)
-                        .reshape(len(ucm_keys), blocks_per_chunk)[chunk_mask]
-                        .reshape(-1)
-                    )
+                    indices = mask if indices is None else indices[mask]
+                    batch_token_starts = batch_token_starts[mask]
+            batch_block_ids = group_block_ids
+            if indices is not None:
+                batch_block_ids = (
+                    np.asarray(group_block_ids, dtype=np.uint64)
+                    .reshape(
+                        len(dispatch_plan.token_starts),
+                        self.spec.blocks_per_chunk[group_id],
+                    )[indices]
+                    .reshape(-1)
+                )
             store_offsets, device_ptrs, byte_sizes = (
                 store_layout.resolve_transfer_ranges(
                     batch_block_ids,

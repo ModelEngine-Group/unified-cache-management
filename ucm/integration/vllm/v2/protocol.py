@@ -16,6 +16,17 @@ from .store_client import PreparedJob
 
 
 @dataclass(frozen=True)
+class UCMShardPlan:
+    """Keys for one shard, optionally restricted to rows of the parent plan."""
+
+    group_id: int
+    head_shard: int
+    dcp_shard: int
+    ucm_keys: tuple[bytes, ...]
+    chunk_indices: np.ndarray | None = None
+
+
+@dataclass(frozen=True)
 class UCMDispatchPlan:
     """Consecutive UCM chunks of one request for one restore policy.
 
@@ -25,16 +36,20 @@ class UCMDispatchPlan:
     """
 
     restore_policy: RestorePolicy
-    ucm_keys: tuple[bytes, ...]
-    # First token of each UCM chunk (uint64), one per UCM key.
+    # First token of each UCM chunk (uint64), shared by all shards.
     token_starts: np.ndarray
     # Block-major IDs for the explicitly named native groups below.
     vllm_block_ids_by_group: tuple[np.ndarray, ...]
     group_ids: tuple[int, ...]
+    shard_plans: tuple[UCMShardPlan, ...]
     prepared_job: PreparedJob | None = None
     # State loads share the running target's keys, Prepare and job with this
     # checkpoint target. Empty for other loads and all dumps.
     state_checkpoint_block_ids_by_group: tuple[np.ndarray, ...] = ()
+
+    @property
+    def all_ucm_keys(self) -> tuple[bytes, ...]:
+        return tuple(key for shard in self.shard_plans for key in shard.ucm_keys)
 
 
 @dataclass(frozen=True)

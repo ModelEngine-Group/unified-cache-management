@@ -8,15 +8,37 @@ from collections.abc import Mapping, Sequence
 import numpy as np
 
 from .kv_cache_spec import RestorePolicy, UCMKVCacheGroupSpec, UCMKVCacheSpec
-from .protocol import UCMDispatchPlan
+from .protocol import UCMDispatchPlan, UCMShardPlan
 from .runtime import make_ucm_chunk_ids
+
+ShardsByGroup = Mapping[int, tuple[tuple[int, int], ...]]
+
+
+def _build_shard_plans(
+    groups: Sequence[UCMKVCacheGroupSpec],
+    hashes: Sequence[bytes],
+    shards_by_group: ShardsByGroup,
+) -> tuple[UCMShardPlan, ...]:
+    return tuple(
+        UCMShardPlan(
+            group.group_id,
+            head,
+            dcp,
+            make_ucm_chunk_ids(
+                hashes, group_id=group.group_id, head_shard=head, dcp_shard=dcp
+            ),
+        )
+        for group in groups
+        for head, dcp in shards_by_group[group.group_id]
+    )
 
 
 def build_state_dump_plans(
     spec: UCMKVCacheSpec,
     groups_by_policy: Mapping[RestorePolicy, tuple[UCMKVCacheGroupSpec, ...]],
-    common_chunk_hashes: Sequence[bytes],
+    chunk_hashes: Sequence[bytes],
     *,
+    shards_by_group: ShardsByGroup,
     num_tokens: int,
     matched_prefix_tokens: int,
     offloads: Sequence[tuple[int, int, int]],
@@ -40,17 +62,19 @@ def build_state_dump_plans(
 
     plans: list[UCMDispatchPlan] = []
     for boundary_token, blocks_by_group in sorted(blocks_by_boundary.items()):
-        # One State object contains every participating State group.
+        # One State boundary requires every participating State group.
         if any(group_id not in blocks_by_group for group_id in group_ids):
             continue
         chunk_index = boundary_token // chunk_size - 1
-        ucm_keys = make_ucm_chunk_ids(
-            (common_chunk_hashes[chunk_index],), RestorePolicy.STATE
+        shard_plans = _build_shard_plans(
+            state_groups,
+            (chunk_hashes[chunk_index],),
+            shards_by_group,
         )
         plans.append(
             UCMDispatchPlan(
                 restore_policy=RestorePolicy.STATE,
-                ucm_keys=ucm_keys,
+                shard_plans=shard_plans,
                 token_starts=np.asarray([chunk_index * chunk_size], dtype=np.uint64),
                 vllm_block_ids_by_group=tuple(
                     np.asarray([blocks_by_group[group_id]], dtype=np.uint64)
@@ -65,11 +89,12 @@ def build_state_dump_plans(
 def build_dispatch_plans(
     spec: UCMKVCacheSpec,
     groups_by_policy: Mapping[RestorePolicy, tuple[UCMKVCacheGroupSpec, ...]],
-    common_chunk_hashes: Sequence[bytes],
+    chunk_hashes: Sequence[bytes],
     block_tables: Sequence[Sequence[int]],
     token_start: int,
     token_end: int,
     *,
+    shards_by_group: ShardsByGroup,
     is_load: bool,
     scheduled_tokens: int = 0,
 ) -> tuple[UCMDispatchPlan, ...]:
@@ -101,8 +126,9 @@ def build_dispatch_plans(
                 _build_state_load_plan(
                     spec,
                     groups,
-                    common_chunk_hashes,
+                    chunk_hashes,
                     block_tables,
+                    shards_by_group=shards_by_group,
                     chunk_index=end_chunk_index - 1,
                     checkpoint_token_index=end_chunk_index * chunk_size - 1,
                     running_token_index=token_end + scheduled_tokens - 1,
@@ -120,8 +146,9 @@ def build_dispatch_plans(
                 spec,
                 restore_policy,
                 groups,
-                common_chunk_hashes,
+                chunk_hashes,
                 block_tables,
+                shards_by_group=shards_by_group,
                 start_chunk_index=start_chunk_index,
                 end_chunk_index=end_chunk_index,
             )
@@ -132,16 +159,19 @@ def build_dispatch_plans(
 def _build_state_load_plan(
     spec: UCMKVCacheSpec,
     groups: Sequence[UCMKVCacheGroupSpec],
-    common_chunk_hashes: Sequence[bytes],
+    chunk_hashes: Sequence[bytes],
     block_tables: Sequence[Sequence[int]],
     *,
+    shards_by_group: ShardsByGroup,
     chunk_index: int,
     checkpoint_token_index: int,
     running_token_index: int,
 ) -> UCMDispatchPlan:
     """Restore one State snapshot into its checkpoint and, on sync loads, running slot."""
-    ucm_keys = make_ucm_chunk_ids(
-        (common_chunk_hashes[chunk_index],), RestorePolicy.STATE
+    shard_plans = _build_shard_plans(
+        groups,
+        (chunk_hashes[chunk_index],),
+        shards_by_group,
     )
     token_starts = np.asarray([chunk_index * spec.chunk_size], dtype=np.uint64)
     running_block_ids = tuple(
@@ -162,7 +192,7 @@ def _build_state_load_plan(
         )
     return UCMDispatchPlan(
         restore_policy=RestorePolicy.STATE,
-        ucm_keys=ucm_keys,
+        shard_plans=shard_plans,
         token_starts=token_starts,
         vllm_block_ids_by_group=running_block_ids,
         group_ids=tuple(group.group_id for group in groups),
@@ -174,16 +204,19 @@ def _build_attention_dispatch_plan(
     spec: UCMKVCacheSpec,
     restore_policy: RestorePolicy,
     groups: Sequence[UCMKVCacheGroupSpec],
-    common_chunk_hashes: Sequence[bytes],
+    chunk_hashes: Sequence[bytes],
     block_tables: Sequence[Sequence[int]],
     *,
+    shards_by_group: ShardsByGroup,
     start_chunk_index: int,
     end_chunk_index: int,
 ) -> UCMDispatchPlan:
     """Build block-major dispatch ranges for one FA or WA restore policy."""
     chunk_size = spec.chunk_size
-    ucm_keys = make_ucm_chunk_ids(
-        common_chunk_hashes[start_chunk_index:end_chunk_index], restore_policy
+    shard_plans = _build_shard_plans(
+        groups,
+        chunk_hashes[start_chunk_index:end_chunk_index],
+        shards_by_group,
     )
     token_starts = np.arange(start_chunk_index, end_chunk_index, dtype=np.uint64) * (
         np.uint64(chunk_size)
@@ -200,7 +233,7 @@ def _build_attention_dispatch_plan(
     )
     return UCMDispatchPlan(
         restore_policy=restore_policy,
-        ucm_keys=ucm_keys,
+        shard_plans=shard_plans,
         token_starts=token_starts,
         vllm_block_ids_by_group=block_ids_by_group,
         group_ids=tuple(group.group_id for group in groups),
