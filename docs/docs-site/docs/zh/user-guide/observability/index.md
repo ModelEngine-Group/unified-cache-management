@@ -5,6 +5,7 @@
 | 当前问题 | 操作入口 |
 | --- | --- |
 | 配置是否真正启用了外部复用？ | [验证外部缓存](verify-cache.md) |
+| 服务运行期间怎样在线开关 UCM？ | [运行时开关（Runtime Mode Control）](runtime-mode.md) |
 | 怎样采集和查看运行指标？ | [接入指标监控](metrics.md) |
 | 后端为何停止接收缓存操作？ | [存储健康检查](health-metrics.md) |
 | 上线前怎样分析前缀复用机会？ | [Trace 模式](../diagnostics/trace-mode.md) |

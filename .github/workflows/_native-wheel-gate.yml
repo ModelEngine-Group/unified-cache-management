@@ -4,9 +4,14 @@ on:
   workflow_call:
     inputs:
       source_ref:
-        description: Exact PR merge commit to compile
+        description: Immutable commit to compile
         type: string
         required: true
+      backends:
+        description: Space-separated Wheel backends to build; empty builds every backend
+        type: string
+        required: false
+        default: ""
       retention_days:
         description: Retention for diagnostic Gate artifacts
         type: number
@@ -179,6 +184,8 @@ jobs:
           path: input/selection
       - id: plan
         name: Bind source Builders and generate Wheel tasks
+        env:
+          BACKENDS: ${{ inputs.backends }}
         run: |
           set -euo pipefail
           mkdir -p out/plan
@@ -192,8 +199,33 @@ jobs:
             --runtime-selection input/selection/runtime-selection.json \
             --builder-catalog out/plan/builder-catalog.json --route pr \
             --output out/plan/release-plan.json >/dev/null
-          ascend_matrix="$(jq -c '{include: [.runtime_validation_matrix.include[] | select(.platform_arg | startswith("ascend"))]}' out/plan/release-plan.json)"
           wheel_matrix="$(jq -ce '.wheel_matrix' out/plan/release-plan.json)"
+          if [ -n "${BACKENDS}" ]; then
+            read -r -a requested_backends <<<"${BACKENDS}"
+            for backend in "${requested_backends[@]}"; do
+              jq -e --arg backend "${backend}" \
+                'any(.wheels[]; .backend == $backend)' \
+                out/plan/release-plan.json >/dev/null || {
+                  echo "No Wheel task is available for requested backend ${backend}" >&2
+                  exit 1
+                }
+            done
+            wheel_matrix="$(jq -ce --arg backends "${BACKENDS}" '
+              ($backends | split(" ") | map(select(length > 0))) as $wanted
+              | {include: [
+                  .wheel_matrix.include[] as $entry
+                  | (.wheels[] | select(.id == $entry.id)) as $wheel
+                  | select(($wanted | index($wheel.backend)) != null)
+                  | $entry
+                ]}' out/plan/release-plan.json)"
+          fi
+          ascend_matrix="$(jq -c --argjson wheel_matrix "${wheel_matrix}" '
+            ($wheel_matrix.include | map(.id)) as $selected
+            | {include: [
+                .runtime_validation_matrix.include[]
+                | select(.platform_arg | startswith("ascend"))
+                | select(.wheel_id as $id | $selected | index($id))
+              ]}' out/plan/release-plan.json)"
           test "$(jq '.include | length' <<<"${wheel_matrix}")" -gt 0
           artifact="ucm-native-wheel-plan-run-${GITHUB_RUN_ID}"
           {

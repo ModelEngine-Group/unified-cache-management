@@ -1,0 +1,161 @@
+# 运行时开关（Runtime Mode Control）
+
+在 vLLM 引擎中部署 UCM 之后，可以通过引擎的 HTTP 接口在线开启或关闭 UCM 的外部缓存逻辑，无需重启服务。开关状态是调度侧进程内的内存状态：HTTP 处理函数通过 vLLM 已有的 EngineCore utility RPC 把请求转发给 EngineCore 调度进程，**不读取也不写入任何控制文件或状态文件**。
+
+它适合在故障时快速把 UCM 移出请求路径、对比开启/关闭 UCM 时的延迟，或者在不改部署配置的情况下做维护。关闭 UCM 不会删除外部缓存中的数据。
+
+## 前置条件
+
+- 引擎使用 vLLM v1 引擎，并通过 `--kv-transfer-config` 选择 UCM 的 `UCMConnector`。
+- 启动引擎前设置了 `ENABLE_UCM_PATCH=1`（见 [vLLM 快速开始](../quick_start/index.md)），使 UCM 补丁钩子在 API Server 和 EngineCore 进程中生效。
+- API Server 持有连接到 EngineCore 的 vLLM engine client（标准 `vllm serve` 部署即满足）。
+
+不需要共享文件路径、额外端口或后台轮询进程。
+
+接口挂载在 vLLM 现有的 OpenAI API Server 上：
+
+```text
+GET  /v1/ucm/runtime_mode
+POST /v1/ucm/runtime_mode
+```
+
+路径以 `/v1` 开头，因此 vLLM 的 `--api-key` / `VLLM_API_KEY` 鉴权对它会照常生效。配置了 API Key 时，请在下面命令中加上 `-H "Authorization: Bearer $VLLM_API_KEY"`。
+
+## 查询当前状态
+
+```bash
+curl -s http://127.0.0.1:8000/v1/ucm/runtime_mode
+```
+
+返回示例：
+
+```json
+{
+  "engine_id": "engine-0",
+  "engine_ids": ["engine-0"],
+  "engine_count": 1,
+  "mode": "enabled",
+  "enabled": true,
+  "supported": true,
+  "connector": "UCMDirectConnector",
+  "connectors": ["UCMDirectConnector"],
+  "engines": [
+    {
+      "engine_id": "engine-0",
+      "mode": "enabled",
+      "enabled": true,
+      "supported": true,
+      "connector": "UCMDirectConnector"
+    }
+  ]
+}
+```
+
+`GET` 会实时询问该 engine client 管理的每个 EngineCore 调度进程并返回结果，不经过任何中间缓存或确认文件。
+
+| 字段 | 含义 |
+| --- | --- |
+| `mode`、`enabled` | 调度侧聚合后的当前模式；各 EngineCore 调度进程报告不一致时为 `null`。 |
+| `supported` | 所有 EngineCore 调度进程的 UCM 连接器都支持该开关时为 `true`。 |
+| `connector`、`connectors` | 调度侧上报的内部 UCM 连接器类名。 |
+| `engine_id`、`engine_ids`、`engine_count` | 本次调用触达的引擎标识与 EngineCore 调度进程数量。 |
+| `engines` | 每个调度进程的状态：`engine_id`、`mode`、`enabled`、`supported`、`connector`。 |
+
+## 关闭或开启 UCM
+
+```bash
+# 关闭 UCM：之后的新调度决策按外部缓存未命中处理。
+curl -s -X POST http://127.0.0.1:8000/v1/ucm/runtime_mode \
+  -H 'Content-Type: application/json' \
+  -d '{"enabled": false}'
+
+# 重新开启 UCM。
+curl -s -X POST http://127.0.0.1:8000/v1/ucm/runtime_mode \
+  -H 'Content-Type: application/json' \
+  -d '{"enabled": true}'
+```
+
+`{"mode": "enabled"}` / `{"mode": "disabled"}`（以及 `on` / `off` 等别名）与 `{"enabled": true}` / `{"enabled": false}` 等价。同时提供两个字段时，只有取值一致才会被接受。
+
+`POST` 通过 EngineCore utility RPC 同步执行，收到响应时所有调度侧连接器的内存状态都已经更新：
+
+- **200** 且 `"applied": true`：切换已生效；响应还包含 `changed`、`previous_mode`，以及切换后的完整 `GET` 状态字段。
+- **400**：请求体非法或字段冲突。
+- **409** 且 `"applied": false`：当前连接器不支持该开关；响应包含当前状态和 `supported: false`。
+- **503**：vLLM engine client 不可用、EngineCore RPC 失败或超时（10 秒）。
+
+## 配置项
+
+该功能只有以下一个配置项：
+
+```yaml
+runtime_mode: "enabled"   # enabled | disabled；默认 enabled
+```
+
+它位于 UCM 启动配置的根级（`kv_connector_extra_config.UCM_CONFIG_FILE` 指向的 YAML，或内联 `kv_connector_extra_config`）。
+
+- `runtime_mode` 是引擎启动时调度侧开关的初始状态，也是唯一配置项。
+- 运行状态只保存在内存中。通过 `POST` 修改的状态不会持久化，引擎重启后恢复为 `runtime_mode`。
+- 不存在 `runtime_control_enabled`、`runtime_control_file`、`runtime_control_poll_interval_s` 参数，也不存在 `UCM_RUNTIME_CONTROL_FILE` 环境变量。
+- 不使用控制文件、状态文件或发现目录。
+
+## 行为与切换语义
+
+开关在调度侧 `UCMConnector.get_num_new_matched_tokens()` 决策点被读取：
+
+- **`disabled`**：跳过 UCM 外部查询，直接返回 `(0, False)`；vLLM 走正常本地计算路径，不规划 UCM 加载或卸载。该请求此前残留的调度侧计划（例如抢占总试留下的计划）会在返回未命中前被清理。
+- **`enabled`**：恢复正常 UCM 行为，新的调度决策重新执行外部查询、加载与卸载规划。
+- **在途工作不受影响**：已经规划并下发到 connector metadata 的加载/卸载继续由 worker 按 metadata 正常执行；只有切换之后的新决策使用新模式。
+- **不会清理缓存**：关闭不会清空外部存储，也不会关闭 Store，更不会改变 vLLM 自身的 HBM 前缀缓存。
+- 同步 RPC 返回后，下一次调度决策即使用新模式。
+
+## 实现方式
+
+```text
+vLLM API Server 进程
+  curl -> GET/POST /v1/ucm/runtime_mode
+        -> RuntimeModeHttpService
+        -> engine_client.engine_core.call_utility_async(
+               "ucm_get_runtime_mode" / "ucm_set_runtime_mode", ...)
+                           |
+                   vLLM 已有的 EngineCore utility RPC 通道
+                           v
+EngineCore / Scheduler 进程
+  EngineCore.ucm_get_runtime_mode() / ucm_set_runtime_mode()
+        -> scheduler.connector.get_runtime_mode_state() / set_runtime_mode()
+        -> UCMConnector 进程内开关状态
+```
+
+- 补丁在 `vllm.v1.engine.core.EngineCore` 上增加 `ucm_get_runtime_mode` 与 `ucm_set_runtime_mode` 两个 utility 方法。
+- 对于管理多个 EngineCore 的数据并行 client，服务会逐个调用 `core_engines` 中的 EngineCore 并聚合结果。
+- API Server 侧继续通过 `when_imported` 包装 vLLM 的 `build_app`：vLLM ≤ 0.27 使用 `vllm.entrypoints.openai.api_server.build_app`，vLLM ≥ 0.30 使用 `vllm.entrypoints.launchers.app.build_app`（同时覆盖 `api_server.entry` 的 import 绑定）。路由安装幂等，安装失败不会阻止引擎启动。
+
+## 可观测性
+
+默认指标配置（`ucm/default_metrics_config.py`、`examples/metrics/metrics_configs.yaml`）已注册：
+
+| 指标 | 类型 | 含义 |
+| --- | --- | --- |
+| `connector_runtime_mode` | gauge | 当前模式：`0` = enabled，`1` = disabled |
+| `connector_runtime_mode_bypassed_requests_total` | counter | 因关闭而按外部缓存完全未命中处理的请求数 |
+| `connector_runtime_mode_transitions_total` | counter | 调度侧连接器观察到的模式切换次数 |
+
+调度侧还会记录每次切换的日志（`UCM runtime mode switched ENABLED -> DISABLED`）；启动时若连接器不支持该开关会打印 warning。
+
+## 范围与限制
+
+- 开关只作用于调度侧 UCM 外部缓存决策，不会停用模型、vLLM、Store 健康检查，也不会删除数据。
+- 支持设置 `supports_runtime_mode_control = True` 的 `UCMConnector` 门面路径：direct、layer-wise、CP、mock、FAWA、HLA。`use_lite`、`use_inference_duration_monitor` 以及 `UCMPDConnector` 占位连接器报告 `supported: false`，`POST` 返回 409。
+- 仅提供 `enabled` / `disabled` 二元开关，不提供 `lite` 或 shadow 评估模式。
+- 开关状态是进程内内存状态，不是分布式共识，也不跨重启持久化；重启后按配置的 `runtime_mode` 重新初始化。
+- 需要 API Server 的 engine client 所管理的 vLLM v1 EngineCore；engine client 或 EngineCore RPC 不可用时接口返回 503。
+
+## 故障排查
+
+| 现象 | 检查项 |
+| --- | --- |
+| GET 返回 503 | 确认 vLLM API Server 使用标准 engine client，且其 `engine_client.engine_core` 可达、EngineCore 正在运行。 |
+| GET 返回 404 | 路由未挂载；确认 `ENABLE_UCM_PATCH=1`，且 vLLM API Server 布局属于上述支持的模块路径。 |
+| `supported: false` / POST 返回 409 | 所选内部连接器未实现调度侧门控（见“范围与限制”）；请使用标准 `UCMConnector` direct/layer-wise 部署。 |
+| POST 返回 503 | EngineCore RPC 失败或超时；检查 API Server 日志及 EngineCore 是否仍在运行。 |
+| 重启后模式恢复旧值 | 符合预期：开关只在内存中，启动值来自 `runtime_mode`。 |

@@ -33,6 +33,7 @@ UCM、HLA 和 HMA 的整存整取模式使用请求级异步加载外部 KV。Wo
 | `enable_metrics` | 选填 | bool | 默认 `true` | 是否开启 metrics 收集。 |
 | `use_lite` | 选填 | bool | `false` | 是否启用 UCM Lite 功能。不对 KV Cache 数据进行保存和加载，仅对元数据进行保存和查询。仅可用于评估 KV Cache 命中率情况，无加速效果。 |
 | `metrics_config_path` | 选填 | string | 自行配置 | 指定监控指标配置文件路径，启用后可通过 toolkit 进行 UCM 在线监控。参考配置文件：`examples/metrics/metrics_configs.yaml`。 |
+| `runtime_mode` | 选填 | string | 默认 `enabled`；取值 `enabled`、`disabled` | 内存中在线 UCM 运行时开关的初始状态（该功能唯一的配置项）。运行中通过 HTTP 接口切换，状态不持久化，不使用控制文件或状态文件。详见[运行时开关](../user-guide/observability/runtime-mode.md)。 |
 
 ## Store 选择与任务设置
 

@@ -5,6 +5,7 @@ First establish that requests complete, then verify external reuse, then investi
 | Question | Guide |
 | --- | --- |
 | Is external reuse actually enabled? | [Verify external cache](verify-cache.md) |
+| How do I switch UCM on or off while the engine is running? | [Runtime mode control](runtime-mode.md) |
 | How do I collect and view metrics? | [Metrics setup](metrics.md) |
 | Why has a backend stopped accepting cache work? | [Storage health](health-metrics.md) |
 | How can I estimate prefix reuse opportunities? | [Trace mode](../diagnostics/trace-mode.md) |
