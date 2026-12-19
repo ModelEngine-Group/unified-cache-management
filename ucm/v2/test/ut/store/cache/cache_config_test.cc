@@ -62,6 +62,9 @@ Dict MakeDict(const std::string& omitted = {})
     }
     if (omitted != "cache_isolation_ms") { dict.Set("cache_isolation_ms", std::int64_t{120000}); }
     if (omitted != "cache_prefetch_window_ratio") { dict.Set("cache_prefetch_window_ratio", 0.5); }
+    if (omitted != "cache_load_exclusive_buffer_number") {
+        dict.Set("cache_load_exclusive_buffer_number", std::int64_t{512});
+    }
     return dict;
 }
 
@@ -95,6 +98,7 @@ TEST(CacheConfigTest, FromAcceptsFullConfig)
     EXPECT_EQ(cfg.tierBatchSize, std::size_t{512});
     EXPECT_EQ(cfg.isolationMs, std::int64_t{120000});
     EXPECT_DOUBLE_EQ(cfg.prefetchWindowRatio, 0.5);
+    EXPECT_EQ(cfg.loadExclusiveNum, std::size_t{512});
 }
 
 TEST(CacheConfigTest, FromAcceptsAllRoles)
@@ -130,6 +134,7 @@ TEST(CacheConfigTest, FromAppliesDefaultsWhenOptionalKeysAbsent)
     EXPECT_EQ(cfg.tierBatchSize, std::size_t{1024});
     EXPECT_EQ(cfg.isolationMs, std::int64_t{60000});
     EXPECT_DOUBLE_EQ(cfg.prefetchWindowRatio, 0.25);
+    EXPECT_EQ(cfg.loadExclusiveNum, std::size_t{1024});
     EXPECT_EQ(cfg.blockTotalNumber, (std::size_t{128} << 30) / std::size_t{kMb});
 }
 
@@ -345,6 +350,28 @@ TEST(CacheConfigTest, FromReadsThePrefetchWindowRatioEndpoints)
     auto full = CacheConfig::From(dict);
     ASSERT_TRUE(full.HasValue());
     EXPECT_DOUBLE_EQ(full.Value().prefetchWindowRatio, 1.0);
+}
+
+TEST(CacheConfigTest, FromReadsZeroLoadExclusiveBufferNumber)
+{
+    /* Zero is legal: it keeps every claimable slot open to every path. */
+    Dict dict = MakeDict();
+    dict.Set("cache_load_exclusive_buffer_number", std::int64_t{0});
+    auto res = CacheConfig::From(dict);
+    ASSERT_TRUE(res.HasValue());
+    EXPECT_EQ(res.Value().loadExclusiveNum, std::size_t{0});
+}
+
+TEST(CacheConfigTest, FromRejectsBadLoadExclusiveBufferNumber)
+{
+    /* A negative or mistyped value is refused. */
+    Dict dict = MakeDict();
+    dict.Set("cache_load_exclusive_buffer_number", std::int64_t{-1});
+    ASSERT_FALSE(CacheConfig::From(dict).HasValue());
+    dict.Set("cache_load_exclusive_buffer_number", std::string("1024"));
+    auto res = CacheConfig::From(dict);
+    ASSERT_FALSE(res.HasValue());
+    EXPECT_EQ(res.Error(), Status::InvalidParam());
 }
 
 /*== Assembler-injected lower-tier wiring ==*/

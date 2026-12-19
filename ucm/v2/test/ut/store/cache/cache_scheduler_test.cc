@@ -706,14 +706,32 @@ TEST_F(CacheSchedulerTest, ALowerRefusalRollsBackThePrefetchBatch)
 
 TEST_F(CacheSchedulerTest, PrefetchMidBatchFailureRollsBackTheOpenedWindows)
 {
+    /* The reserve off: the exhaustion below is the buffer's own. */
+    auto created = ReplacementPolicyRegistry::Instance().Create("clock");
+    ASSERT_TRUE(created.HasValue());
+    auto policy = std::unique_ptr<ReplacementPolicy>(*created);
+    auto attached = CacheBuffer::Open(meta_, data_, policy.get(), 0);
+    ASSERT_TRUE(attached.HasValue());
+    CacheConfig cfg;
+    cfg.uniqueId = "ut.cache-scheduler.unreserved";
+    cfg.llmRole = "scheduler";
+    cfg.nWorker = 1;
+    cfg.workerIndex = 0;
+    cfg.deviceId = 0;
+    cfg.blockSize = kSlotSize;
+    cfg.blockTotalNumber = kSlotCount;
+    cfg.loadExclusiveNum = 0;
+    cfg.lowerStore = &lower_;
+    CacheScheduler dut(std::move(attached.Value()), std::move(policy), std::move(cfg));
+
     // 63 pinned reservations leave exactly one free slot: the first
     // candidate takes it, the second finds no victim.
     for (uint64_t seed = 1; seed <= 63; ++seed) {
-        ASSERT_TRUE(scheduler_->PrepareLoad({KeyOf(200 + seed)}).Success());
+        ASSERT_TRUE(dut.PrepareLoad({KeyOf(200 + seed)}).Success());
     }
     const BlockId a = KeyOf(300);
     const BlockId b = KeyOf(301);
-    auto refused = scheduler_->PreparePrefetch({a, b});
+    auto refused = dut.PreparePrefetch({a, b});
     ASSERT_FALSE(refused.HasValue());
     EXPECT_EQ(refused.Error(), Status::NoSpace());
     // The forward below waits for every local window: nothing from this
@@ -721,9 +739,9 @@ TEST_F(CacheSchedulerTest, PrefetchMidBatchFailureRollsBackTheOpenedWindows)
     EXPECT_EQ(lower_.prepareLoadCalls, 63);
 
     // a's window rolled back with b's refusal: a is writable again.
-    ASSERT_TRUE(scheduler_->PrepareDump({a}).HasValue());
+    ASSERT_TRUE(dut.PrepareDump({a}).HasValue());
     ConcludeAsWriter(a);
-    scheduler_->FinishDump({a}, true);
+    dut.FinishDump({a}, true);
 }
 
 TEST_F(CacheSchedulerTest, PreparePrefetchStopsAtTheWindowBudget)
@@ -750,6 +768,60 @@ TEST_F(CacheSchedulerTest, PreparePrefetchStopsAtTheWindowBudget)
     auto retry = scheduler_->PreparePrefetch(candidates);
     ASSERT_TRUE(retry.HasValue());
     EXPECT_EQ(retry.Value(), (std::vector<BlockId>(candidates.begin(), candidates.begin() + 16)));
+}
+
+TEST_F(CacheSchedulerTest, PreparePrefetchStopsAtTheLoadExclusiveReserve)
+{
+    // Thirty-one demand pins leave one slot of headroom.
+    for (std::uint64_t seed = 1; seed <= 31; ++seed) {
+        ASSERT_TRUE(scheduler_->PrepareLoad({KeyOf(800 + seed)}).Success());
+    }
+    std::vector<BlockId> candidates;
+    for (std::uint64_t seed = 1; seed <= 3; ++seed) { candidates.push_back(KeyOf(900 + seed)); }
+    auto accepted = scheduler_->PreparePrefetch(candidates);
+    ASSERT_TRUE(accepted.HasValue());
+    EXPECT_EQ(accepted.Value(), (std::vector<BlockId>{candidates[0]}));
+    EXPECT_EQ(lower_.preparedBatches.back(), (std::vector<BlockId>{candidates[0]}));
+
+    // The demand path still windows below the reserve.
+    ASSERT_TRUE(scheduler_->PrepareLoad({KeyOf(950)}).Success());
+    FillAsWorker(KeyOf(950));
+    scheduler_->FinishLoad({KeyOf(950)}, true);
+
+    // The refused tail is retriable once the window above concludes.
+    scheduler_->FinishPrefetch(accepted.Value(), false);
+    auto staged = scheduler_->PreparePrefetch({candidates[1], candidates[2]});
+    ASSERT_TRUE(staged.HasValue());
+    EXPECT_EQ(staged.Value(), (std::vector<BlockId>{candidates[1]}));
+}
+
+TEST_F(CacheSchedulerTest, PrepareDumpStopsAtTheLoadExclusiveReserve)
+{
+    // Thirty demand pins leave two slots of headroom.
+    for (std::uint64_t seed = 1; seed <= 30; ++seed) {
+        ASSERT_TRUE(scheduler_->PrepareLoad({KeyOf(1000 + seed)}).Success());
+    }
+    const BlockId present = KeyOf(1100);
+    ASSERT_TRUE(scheduler_->PrepareDump({present}).HasValue());
+    ConcludeAsWriter(present);
+    scheduler_->FinishDump({present}, true);
+
+    // The published key takes no new slot; two fresh keys window, the
+    // third is filtered.
+    const BlockId a = KeyOf(1101);
+    const BlockId b = KeyOf(1102);
+    const BlockId c = KeyOf(1103);
+    auto mask = scheduler_->PrepareDump({present, a, b, c});
+    ASSERT_TRUE(mask.HasValue());
+    EXPECT_EQ(mask.Value(), (std::vector<std::uint8_t>{0, 1, 1, 0}));
+
+    ASSERT_TRUE(scheduler_->PrepareLoad({KeyOf(1200)}).Success());
+
+    // c is retriable once the batch's own windows unwind.
+    scheduler_->FinishDump({a, b}, false);
+    auto retry = scheduler_->PrepareDump({c});
+    ASSERT_TRUE(retry.HasValue());
+    EXPECT_EQ(retry.Value(), (std::vector<std::uint8_t>{1}));
 }
 
 TEST_F(CacheSchedulerTest, DemandReadsJoiningAPrefetchWindowDoNotSpendItsBudget)
@@ -1117,29 +1189,52 @@ TEST_F(CacheSchedulerTest, DumpWindowLifecycleConcludesBothWays)
 
 TEST_F(CacheSchedulerTest, PrepareDumpBatchFailureConcludesOpenedAsFailed)
 {
+    /* The reserve off: the exhaustion below is the buffer's own. */
+    auto created = ReplacementPolicyRegistry::Instance().Create("clock");
+    ASSERT_TRUE(created.HasValue());
+    auto policy = std::unique_ptr<ReplacementPolicy>(*created);
+    auto attached = CacheBuffer::Open(meta_, data_, policy.get(), 0);
+    ASSERT_TRUE(attached.HasValue());
+    CacheConfig cfg;
+    cfg.uniqueId = "ut.cache-scheduler.unreserved-dump";
+    cfg.llmRole = "scheduler";
+    cfg.nWorker = 1;
+    cfg.workerIndex = 0;
+    cfg.deviceId = 0;
+    cfg.blockSize = kSlotSize;
+    cfg.blockTotalNumber = kSlotCount;
+    cfg.loadExclusiveNum = 0;
+    cfg.lowerStore = &lower_;
+    CacheScheduler dut(std::move(attached.Value()), std::move(policy), std::move(cfg));
+    auto publish = [&dut, this](const BlockId& key) {
+        ASSERT_TRUE(dut.PrepareDump({key}).HasValue());
+        ConcludeAsWriter(key);
+        dut.FinishDump({key}, true);
+    };
+
     // The pool is full and one slot short of fully pinned: the batch's
     // first fresh key takes the last unpinned block as its victim, and
     // the second finds none.
-    for (std::uint32_t i = 1; i <= kSlotCount; ++i) { Publish(KeyOf(i)); }
+    for (std::uint32_t i = 1; i <= kSlotCount; ++i) { publish(KeyOf(i)); }
     for (std::uint32_t i = 1; i < kSlotCount; ++i) {
-        ASSERT_TRUE(scheduler_->PrepareLoad({KeyOf(i)}).Success());
+        ASSERT_TRUE(dut.PrepareLoad({KeyOf(i)}).Success());
     }
     const BlockId taken = KeyOf(300);
     const BlockId refused = KeyOf(301);
 
-    auto res = scheduler_->PrepareDump({taken, refused});
+    auto res = dut.PrepareDump({taken, refused});
     ASSERT_FALSE(res.HasValue());
     EXPECT_EQ(res.Error(), Status::NoSpace());
 
     // taken's window was concluded as a failed write: it leaves as
     // never requested, even though the batch never wrote it.
-    auto missed = scheduler_->Lookup({taken});
+    auto missed = dut.Lookup({taken});
     EXPECT_EQ(missed.first, (std::vector<std::uint8_t>{0}));
 
     // The read windows survived the failed write batch untouched.
-    auto kept = scheduler_->Lookup({KeyOf(1)});
+    auto kept = dut.Lookup({KeyOf(1)});
     EXPECT_EQ(kept.first, (std::vector<std::uint8_t>{1}));
-    for (std::uint32_t i = 1; i < kSlotCount; ++i) { scheduler_->FinishLoad({KeyOf(i)}, true); }
+    for (std::uint32_t i = 1; i < kSlotCount; ++i) { dut.FinishLoad({KeyOf(i)}, true); }
 }
 
 TEST_F(CacheSchedulerTest, PrepareDumpFiltersWindowsAndDuplicates)

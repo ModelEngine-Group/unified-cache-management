@@ -966,6 +966,43 @@ TEST(CacheStoreTest, TwoTierPrefetchStopsAtTheWindowBudget)
     schedulerA.FinishLoad({y}, false);
 }
 
+TEST(CacheStoreTest, LoadExclusiveReserveBoundsPrefetchAndDumpAlone)
+{
+    const std::string id = UniqueTestName("ut.cache-store.load-exclusive");
+    /* Sixty-four-megabyte blocks give sixteen slots: the default reserve
+     * clamps to eight, small enough to pin past by hand. */
+    FillingLowerStore terminal;
+    CacheStore worker;
+    CacheStore scheduler;  // declared last: destroyed first
+    Dict workerDict = MakeDomainDict(id, "worker", 1, "clock", 1, 64 * kMb);
+    workerDict.Set("__ucm_lower_store__", static_cast<Store*>(&terminal));
+    Dict schedulerDict = MakeDomainDict(id, "scheduler", 1, "clock", 1, 64 * kMb);
+    schedulerDict.Set("__ucm_lower_store__", static_cast<Store*>(&terminal));
+    ASSERT_TRUE(worker.Setup(workerDict).Success());
+    ASSERT_TRUE(scheduler.Setup(schedulerDict).Success());
+
+    /* Nine demand windows leave seven claimable slots, one below the reserve. */
+    std::vector<BlockId> held;
+    for (int i = 0; i < 9; ++i) { held.push_back(KeyOf(500 + i)); }
+    ASSERT_TRUE(scheduler.PrepareLoad(held).Success());
+
+    Prefetchable* head = scheduler.AsPrefetchable();
+    ASSERT_TRUE(head != nullptr);
+    auto refused = head->PreparePrefetch({KeyOf(600)});
+    ASSERT_TRUE(refused.HasValue());
+    EXPECT_TRUE(refused.Value().empty());
+
+    auto filtered = scheduler.PrepareDump({KeyOf(602)});
+    ASSERT_TRUE(filtered.HasValue());
+    EXPECT_EQ(filtered.Value(), (std::vector<std::uint8_t>{0}));
+
+    // The tenth window still opens.
+    ASSERT_TRUE(scheduler.PrepareLoad({KeyOf(601)}).Success());
+
+    scheduler.FinishLoad(held, false);
+    scheduler.FinishLoad({KeyOf(601)}, false);
+}
+
 TEST(CacheStoreTest, OffloadFlushesBelowAndTheEvictedBlockReadsBack)
 {
     const std::string id = UniqueTestName("ut.cache-store.offload-e2e");

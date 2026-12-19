@@ -24,6 +24,7 @@
 #include "cache_scheduler.h"
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <unordered_set>
 #include "cache_metrics.h"
 
@@ -37,6 +38,14 @@ CacheScheduler::CacheScheduler(CacheBuffer&& buffer, std::unique_ptr<Replacement
         std::min(static_cast<std::size_t>(std::ceil(cfg_.prefetchWindowRatio *
                                                     static_cast<double>(cfg_.blockTotalNumber))),
                  cfg_.blockTotalNumber);
+    loadExclusiveSlots_ = std::min(cfg_.loadExclusiveNum, cfg_.blockTotalNumber / 2);
+}
+
+std::size_t CacheScheduler::ClaimableHeadroom() const
+{
+    if (loadExclusiveSlots_ == 0) { return std::numeric_limits<std::size_t>::max(); }
+    const std::size_t claimable = buffer_.ClaimableSlots();
+    return claimable - std::min(claimable, loadExclusiveSlots_);
 }
 
 std::pair<std::vector<std::uint8_t>, bool> CacheScheduler::Lookup(
@@ -175,7 +184,16 @@ Expected<std::vector<std::uint8_t>> CacheScheduler::PrepareDump(
     std::vector<std::uint8_t> mask(blockIds.size(), 1);
     std::vector<BlockId> opened;
     opened.reserve(blockIds.size());
+    std::size_t spare = ClaimableHeadroom();
     for (std::size_t i = 0; i < blockIds.size(); ++i) {
+        // Only a fresh key spends the headroom.
+        if (!buffer_.Present(blockIds[i])) {
+            if (spare == 0) {
+                mask[i] = 0;
+                continue;
+            }
+            --spare;
+        }
         const Status st = buffer_.PrepareDump(blockIds[i]);
         if (st == Status::DuplicateKey()) {
             mask[i] = 0;
@@ -207,9 +225,10 @@ Expected<std::vector<BlockId>> CacheScheduler::PreparePrefetch(const std::vector
     std::unordered_set<BlockId> seen;
     seen.reserve(blockIds.size());
     const std::size_t room = prefetchBudget_ - std::min(prefetchWindows_.size(), prefetchBudget_);
+    const std::size_t spare = ClaimableHeadroom();
     for (const BlockId& key : blockIds) {
         if (buffer_.Present(key) || !seen.insert(key).second) { continue; }
-        if (accepted.size() >= room) { continue; }
+        if (accepted.size() >= room || accepted.size() >= spare) { continue; }
         accepted.push_back(key);
     }
     if (cfg_.lowerStore == nullptr) { return std::vector<BlockId>{}; }
