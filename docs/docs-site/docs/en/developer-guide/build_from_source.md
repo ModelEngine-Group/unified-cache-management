@@ -50,13 +50,15 @@ preparing a compiler environment locally. The workflow accepts:
 | Input | Values | Meaning |
 | --- | --- | --- |
 | Branch | Any branch in the repository, default `develop` | The branch head is resolved to a commit once and that exact commit is built. |
-| Compile type | `all`, `cuda`, `cann-a2`, `cann-a3`, `cann-a5` | `cann-a2`, `cann-a3`, and `cann-a5` select Ascend A2, A3, and A5; `cuda` builds every supported CUDA variant in the selected commit; `all` builds every backend. |
+| Compile type | `all`, `cuda`, `cann-a2`, `cann-a3`, `cann-a5` | `cuda` builds every supported CUDA variant for `amd64` (`x86_64`) only; `cann-a2`, `cann-a3`, and `cann-a5` select Ascend A2, A3, and A5 for `arm64` (`aarch64`) only; `all` applies both rules. |
 | Retention days | `1` to `90`, default `14` | How long the run artifacts remain downloadable. |
 
 The workflow uses the selected commit's release metadata and digest-pinned
 Builders, compiles and repairs the Wheels with `auditwheel`, and validates
 Ascend Wheels by installing and importing them in the matching target Runtime.
-It does not publish to PyPI or create a GitHub Release.
+Only the architectures required by the compile-type rule are built: CUDA uses
+`amd64` and Ascend CANN uses `arm64`. It does not publish to PyPI or create a
+GitHub Release.
 
 Open the completed run and download the `ucm-wheel-<wheel-id>-run-<run-id>`
 artifacts from **Artifacts**. Equivalently, download every Wheel from a run:

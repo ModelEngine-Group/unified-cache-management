@@ -43,10 +43,10 @@ python -m pip install "setuptools>=64" wheel "cmake>=3.18"
 | 输入 | 取值 | 含义 |
 | --- | --- | --- |
 | Branch | 仓库中的任意分支，默认 `develop` | 分支头只解析一次为提交；后续构建始终使用该固定提交。 |
-| Compile type | `all`、`cuda`、`cann-a2`、`cann-a3`、`cann-a5` | `cann-a2`、`cann-a3`、`cann-a5` 分别选择昇腾 A2、A3、A5；`cuda` 构建所选提交支持的全部 CUDA 变体；`all` 构建全部后端。 |
+| Compile type | `all`、`cuda`、`cann-a2`、`cann-a3`、`cann-a5` | `cuda` 只构建 `amd64`（`x86_64`）的全部 CUDA 变体；`cann-a2`、`cann-a3`、`cann-a5` 分别选择昇腾 A2、A3、A5，且只构建 `arm64`（`aarch64`）；`all` 同时应用两种规则。 |
 | Retention days | `1` 到 `90`，默认 `14` | 运行产物可下载的保留天数。 |
 
-工作流使用所选提交的发布元数据和摘要固定的 Builder，编译 Wheel 并通过 `auditwheel` 修复；昇腾 Wheel 还会在匹配的目标 Runtime 中执行安装和导入验证。该工作流不会上传 PyPI，也不会创建 GitHub Release。
+工作流使用所选提交的发布元数据和摘要固定的 Builder，编译 Wheel 并通过 `auditwheel` 修复；昇腾 Wheel 还会在匹配的目标 Runtime 中执行安装和导入验证。构建架构遵循编译类型规则：CUDA 只构建 `amd64`，昇腾 CANN 只构建 `arm64`。该工作流不会上传 PyPI，也不会创建 GitHub Release。
 
 构建完成后，打开对应的运行记录，在 **Artifacts** 中下载 `ucm-wheel-<wheel-id>-run-<run-id>` 产物。也可以用下面命令下载同一次运行的全部 Wheel：
 

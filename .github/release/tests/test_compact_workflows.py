@@ -1134,6 +1134,7 @@ def test_developer_wheel_workflow_selects_branch_and_compile_type() -> None:
     assert "git check-ref-format --branch" in resolve
     assert "@uri" in resolve
     assert "cuda|cann-a2|cann-a3|cann-a5" in resolve
+    assert 'all) backends="cuda cann-a2 cann-a3 cann-a5" ;;' in resolve
     assert 'echo "source_ref=${source_ref}"' in resolve
     # The Gate declares retention_days as a number input. Reusable jobs are
     # only created for a JSON number, so the validated string output is
@@ -1153,11 +1154,23 @@ def test_developer_wheel_workflow_selects_branch_and_compile_type() -> None:
     assert "secrets." not in yaml.safe_dump(workflow)
 
 
-def test_native_wheel_gate_filters_build_and_validation_matrices_by_backend() -> None:
+def test_native_wheel_gate_filters_build_and_validation_matrices_by_backend_and_architecture() -> None:
     workflow = _load("_native-wheel-gate.yml")
     inputs = workflow["on"]["workflow_call"]["inputs"]
     assert inputs["backends"]["required"] is False
     assert inputs["backends"]["default"] == ""
+    inspect = next(
+        step
+        for step in workflow["jobs"]["inspect-runtimes"]["steps"]
+        if step.get("id") == "inspect"
+    )
+    assert inspect["env"]["BACKENDS"] == "${{ inputs.backends }}"
+    inspect_run = inspect["run"]
+    assert "cuda) architecture=amd64 ;;" in inspect_run
+    assert "cann-a2|cann-a3|cann-a5) architecture=arm64 ;;" in inspect_run
+    assert 'inspect_args+=(--architecture "${architecture}")' in inspect_run
+    assert "inspect_args+=(--architecture amd64)" in inspect_run
+    assert '"${inspect_args[@]}"' in inspect_run
     plan = next(
         step
         for step in workflow["jobs"]["plan-wheels"]["steps"]
@@ -1166,6 +1179,13 @@ def test_native_wheel_gate_filters_build_and_validation_matrices_by_backend() ->
     assert plan["env"]["BACKENDS"] == "${{ inputs.backends }}"
     run = plan["run"]
     assert "No Wheel task is available for requested backend" in run
+    assert "cuda) architecture=amd64 ;;" in run
+    assert "cann-a2|cann-a3|cann-a5) architecture=arm64 ;;" in run
+    assert "any(.wheels[]; .backend == $backend and .cpu_arch == $architecture)" in run
+    assert "def required_architecture:" in run
+    assert 'if . == "cuda" then "amd64"' in run
+    assert 'elif startswith("cann-") then "arm64"' in run
+    assert "select($wheel.cpu_arch == ($wheel.backend | required_architecture))" in run
     assert "select(($wanted | index($wheel.backend)) != null)" in run
     assert "($wheel_matrix.include | map(.id)) as $selected" in run
     assert "select(.wheel_id as $id | $selected | index($id))" in run

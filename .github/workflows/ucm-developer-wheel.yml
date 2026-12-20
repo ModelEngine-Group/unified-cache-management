@@ -9,7 +9,7 @@ on:
         required: true
         default: develop
       compile_type:
-        description: Target compile type; all builds every supported backend
+        description: Target compile type; cuda builds amd64, cann builds arm64, all builds both rules
         type: choice
         options:
           - all
@@ -54,7 +54,7 @@ jobs:
             --jq '.sha')"
           test -n "${source_ref}"
           case "${COMPILE_TYPE}" in
-            all) backends="" ;;
+            all) backends="cuda cann-a2 cann-a3 cann-a5" ;;
             cuda|cann-a2|cann-a3|cann-a5) backends="${COMPILE_TYPE}" ;;
             *) echo "Unsupported compile type: ${COMPILE_TYPE}" >&2; exit 2 ;;
           esac

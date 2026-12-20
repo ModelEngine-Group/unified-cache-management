@@ -805,14 +805,17 @@ selection, so a SGLang `main-cann*` image can still be requested this way.
 `ucm-developer-wheel.yml` exposes the same Native Wheel Gate through
 `workflow_dispatch` for developers who want to compile an arbitrary repository
 branch without opening a PR. The caller resolves the branch head to an
-immutable commit, then forwards an optional `backends` filter to the Gate. The
-filter is the backend identity carried by each planned Wheel (`cuda`, `cann-a2`,
-`cann-a3`, or `cann-a5`); an empty filter retains the full PR matrix. The Gate
-filters both the build matrix and the Ascend runtime-validation matrix to the
-selected Wheels and fails when a requested backend has no planned Wheel. The
-workflow only uploads Actions artifacts, with no publication channel, and it
-does not call `sync-builders`: source Builders are pinned directly by digest.
-The full matrix behavior of PR and release callers is unchanged.
+immutable commit, then forwards the selected `backends` to the Gate. The
+compile-type rule is `cuda` on `amd64` and `cann-a2`, `cann-a3`, `cann-a5` on
+`arm64`; `all` requests every backend and applies both rules. The Gate derives
+the Runtime architectures to inspect from those backends, filters both the
+build matrix and the Ascend runtime-validation matrix by the requested backend
+and its required architecture, and fails when a requested backend has no
+planned Wheel for that architecture. An empty `backends` filter still retains
+the full amd64 PR matrix, so PR and release callers keep their existing
+behavior. The workflow only uploads Actions artifacts, with no publication
+channel, and it does not call `sync-builders`: source Builders are pinned
+directly by digest.
 
 The Gate declares `retention_days` as a `number` input, and a reusable
 workflow only creates its jobs when such an input receives a JSON number. Job

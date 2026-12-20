@@ -8,7 +8,7 @@ on:
         type: string
         required: true
       backends:
-        description: Space-separated Wheel backends to build; empty builds every backend
+        description: Space-separated Wheel backends; empty keeps the amd64 PR matrix. cuda builds amd64, cann builds arm64
         type: string
         required: false
         default: ""
@@ -49,6 +49,7 @@ jobs:
         name: Select and inspect Runtime manifests
         env:
           GH_TOKEN: ${{ github.token }}
+          BACKENDS: ${{ inputs.backends }}
         run: |
           set -euo pipefail
           mkdir -p out/inputs
@@ -59,12 +60,31 @@ jobs:
             --output out/inputs/runtime-candidates.json >/dev/null
           jq -er '.references[]' out/inputs/runtime-candidates.json \
             >out/inputs/runtime-refs.txt
-          # The PR Gate compiles one architecture only (amd64) to keep the matrix
-          # small; every Runtime is still validated across the full version/
-          # variant range, and arm64 coverage happens on release.
+          inspect_args=()
+          if [ -n "${BACKENDS}" ]; then
+            read -r -a requested_backends <<<"${BACKENDS}"
+            architectures=()
+            for backend in "${requested_backends[@]}"; do
+              case "${backend}" in
+                cuda) architecture=amd64 ;;
+                cann-a2|cann-a3|cann-a5) architecture=arm64 ;;
+                *) echo "Unsupported backend: ${backend}" >&2; exit 2 ;;
+              esac
+              if [[ " ${architectures[*]} " != *" ${architecture} "* ]]; then
+                architectures+=("${architecture}")
+              fi
+            done
+            for architecture in "${architectures[@]}"; do
+              inspect_args+=(--architecture "${architecture}")
+            done
+          else
+            # The PR Gate compiles one architecture only (amd64) to keep the
+            # matrix small; release callers still cover both architectures.
+            inspect_args+=(--architecture amd64)
+          fi
           PYTHONPATH=.github/release python -m ucm_release runtime inspect \
             --references-file out/inputs/runtime-refs.txt \
-            --architecture amd64 \
+            "${inspect_args[@]}" \
             --output out/inputs/runtime-inspection.json >/dev/null
           artifact="ucm-native-wheel-inputs-run-${GITHUB_RUN_ID}"
           {
@@ -203,19 +223,30 @@ jobs:
           if [ -n "${BACKENDS}" ]; then
             read -r -a requested_backends <<<"${BACKENDS}"
             for backend in "${requested_backends[@]}"; do
-              jq -e --arg backend "${backend}" \
-                'any(.wheels[]; .backend == $backend)' \
+              case "${backend}" in
+                cuda) architecture=amd64 ;;
+                cann-a2|cann-a3|cann-a5) architecture=arm64 ;;
+                *) echo "Unsupported backend: ${backend}" >&2; exit 2 ;;
+              esac
+              jq -e --arg backend "${backend}" --arg architecture "${architecture}" \
+                'any(.wheels[]; .backend == $backend and .cpu_arch == $architecture)' \
                 out/plan/release-plan.json >/dev/null || {
-                  echo "No Wheel task is available for requested backend ${backend}" >&2
+                  echo "No Wheel task is available for requested backend ${backend} on ${architecture}" >&2
                   exit 1
                 }
             done
             wheel_matrix="$(jq -ce --arg backends "${BACKENDS}" '
+              def required_architecture:
+                if . == "cuda" then "amd64"
+                elif startswith("cann-") then "arm64"
+                else error("unsupported backend: \(.)")
+                end;
               ($backends | split(" ") | map(select(length > 0))) as $wanted
               | {include: [
                   .wheel_matrix.include[] as $entry
                   | (.wheels[] | select(.id == $entry.id)) as $wheel
                   | select(($wanted | index($wheel.backend)) != null)
+                  | select($wheel.cpu_arch == ($wheel.backend | required_architecture))
                   | $entry
                 ]}' out/plan/release-plan.json)"
           fi
