@@ -18,8 +18,8 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-# ---------- 构建选项：第三方依赖获取方式（ON=联网 FetchContent 拉取；OFF=使用本目录下预置源码目录） ----------
-option(DOWNLOAD_DEPENDENCE "download deps via FetchContent." ON)
+# ---------- 构建选项：第三方依赖缺失时是否允许联网获取 ----------
+option(DOWNLOAD_DEPENDENCE "Download missing dependencies via FetchContent." ON)
 
 # ---------- 编译选项：与主工程 kv_semantics 保持一致 ----------
 # FLAGS_PUBLIC：告警与安全加固（-Wall -Werror 视告警为错误、-fPIC、链接期 relro/now）
@@ -42,8 +42,52 @@ endif()
 # 跨架构可移植的库（fmt/spdlog 均满足）；新增依赖前必须确认 arm64/x86_64 均可编译。
 set(KVC_TT_VENDOR_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../cmake/vendor)
 list(APPEND CMAKE_MODULE_PATH ${KVC_TT_VENDOR_DIR})
-include(${KVC_TT_VENDOR_DIR}/dep-fmt.cmake)
-include(${KVC_TT_VENDOR_DIR}/dep-spdlog.cmake)
+include(FetchContent)
+
+set(FMT_INSTALL OFF CACHE INTERNAL "" FORCE)
+set(FMT_BUILD_TESTS OFF CACHE INTERNAL "" FORCE)
+set(FMT_BUILD_EXAMPLES OFF CACHE INTERNAL "" FORCE)
+set(SPDLOG_INSTALL OFF CACHE INTERNAL "" FORCE)
+set(SPDLOG_BUILD_TESTS OFF CACHE INTERNAL "" FORCE)
+set(SPDLOG_BUILD_EXAMPLES OFF CACHE INTERNAL "" FORCE)
+set(SPDLOG_FMT_EXTERNAL ON CACHE INTERNAL "" FORCE)
+
+function(kvc_tt_add_dependency name header)
+    string(TOUPPER "${name}" upper_name)
+    set(configured_source "${FETCHCONTENT_SOURCE_DIR_${upper_name}}")
+    set(source "")
+    if(configured_source)
+        get_filename_component(source "${configured_source}" ABSOLUTE BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
+        if(NOT EXISTS "${source}/CMakeLists.txt" OR NOT EXISTS "${source}/${header}")
+            message(FATAL_ERROR "Invalid FETCHCONTENT_SOURCE_DIR_${upper_name}: ${source}")
+        endif()
+    else()
+        foreach(candidate IN ITEMS
+            "${CMAKE_CURRENT_SOURCE_DIR}/${name}"
+            "${FETCHCONTENT_BASE_DIR}/${name}-src"
+            "${CMAKE_CURRENT_SOURCE_DIR}/build/_deps/${name}-src"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../${name}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../build-kv/_deps/${name}-src"
+        )
+            if(EXISTS "${candidate}/CMakeLists.txt" AND EXISTS "${candidate}/${header}")
+                get_filename_component(source "${candidate}" ABSOLUTE)
+                break()
+            endif()
+        endforeach()
+    endif()
+
+    if(source)
+        message(STATUS "Using local ${name} source: ${source}")
+        add_subdirectory("${source}" "${FETCHCONTENT_BASE_DIR}/${name}-build")
+    elseif(DOWNLOAD_DEPENDENCE AND NOT FETCHCONTENT_FULLY_DISCONNECTED)
+        include("${KVC_TT_VENDOR_DIR}/dep-${name}.cmake")
+    else()
+        message(FATAL_ERROR "Local ${name} source not found; provide ${name}/ or FETCHCONTENT_SOURCE_DIR_${upper_name}")
+    endif()
+endfunction()
+
+kvc_tt_add_dependency(fmt include/fmt/format.h)
+kvc_tt_add_dependency(spdlog include/spdlog/async.h)
 
 # ---------- 系统库：线程支持（src/worker 并发模块需要 pthread） ----------
 find_package(Threads REQUIRED)
