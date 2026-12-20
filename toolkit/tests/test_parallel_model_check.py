@@ -660,9 +660,8 @@ def test_parallel_roundtrip_matrix(platform, profile, case):
         "--pp", str(case.pp),
         "--pcp", str(case.pcp),
         "--dcp", str(case.dcp),
-        "--tokens", os.environ.get("UCM_MODEL_CHECK_TOKENS", "4096"),
-        "--max-num-batched-tokens", os.environ.get("UCM_MODEL_CHECK_BATCH_TOKENS", "2048"),
-        "--auto-align-chunks", os.environ.get("UCM_MODEL_CHECK_AUTO_ALIGN_CHUNKS", "4"),
+        "--tokens", os.environ.get("UCM_MODEL_CHECK_TOKENS", "32783"),
+        "--max-num-batched-tokens", os.environ.get("UCM_MODEL_CHECK_BATCH_TOKENS", "8192"),
         "--use-layerwise" if case.layerwise else "--no-use-layerwise",
         *case.flags,
     ]

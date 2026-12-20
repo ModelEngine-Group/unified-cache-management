@@ -107,22 +107,13 @@ def make_engine(args, store_root: Path):
         name.startswith(("DeepseekV41", "Glm5Next", "MiniMaxM3", "Qwen3_5", "Qwen4Exp"))
         for name in architectures
     )
-    if getattr(args, "auto_align_chunks", 0) > 0:
-        model_max_pos = (
-            model_config.get("max_position_embeddings")
-            or model_config.get("text_config", {}).get("max_position_embeddings")
-            or 24576
-        )
-        # Leave room for aligned chunks before the native planner resolves their size.
-        prompt_headroom = 24576
-        if args.platform in ("ascend-sim", "ascend") and (
-            "DeepseekV4ForCausalLM" in architectures
-        ):
-            # Ascend FAWA can resolve an 8192-token scheduler alignment.
-            prompt_headroom = max(prompt_headroom, args.auto_align_chunks * 8192)
-        max_model_len = min(int(model_max_pos), max(args.tokens, prompt_headroom) + 16)
-    else:
-        max_model_len = args.tokens + 16
+    model_max_pos = (
+        model_config.get("max_position_embeddings")
+        or model_config.get("text_config", {}).get("max_position_embeddings")
+    )
+    max_model_len = args.tokens + 16
+    if model_max_pos is not None:
+        max_model_len = min(int(model_max_pos), max_model_len)
     max_num_batched_tokens = min(args.max_num_batched_tokens, max_model_len)
     engine_kwargs = dict(
         model=str(args.model.resolve()),
@@ -615,12 +606,3 @@ def allocate_views(engine, worker_config, kv_device):
         if any(tensor.device != kv_device for tensor in tensors):
             raise RuntimeError(f"Native allocator placed {name} outside {kv_device}")
     return views
-
-
-def set_workload(engine, tokens, batch):
-    """Use the same prompt limit and in-flight batch budget on all ranks."""
-    engine.model_config.max_model_len = tokens + 16
-    scheduler = engine.scheduler_config
-    scheduler.max_num_batched_tokens = batch
-    if scheduler.max_num_scheduled_tokens is not None:
-        scheduler.max_num_scheduled_tokens = batch

@@ -15,6 +15,10 @@ from unittest.mock import patch
 from uuid import uuid4
 
 
+DEFAULT_TOKENS = 32 * 1024 + 15
+DEFAULT_BATCH_TOKENS = 8 * 1024
+
+
 class _ExpectedRejectNotTriggeredError(AssertionError):
     """Raised when --expect-reject succeeded unexpectedly; never self-matched."""
 
@@ -42,43 +46,23 @@ def resolve_schedule_plan(
     requested_batch: int,
     hit_alignment: int,
     prefix_percent: int | None,
-    auto_align_chunks: int,
     max_model_len: int,
-) -> tuple[int, int, int, int]:
-    """Resolve (effective_tokens, effective_batch, prefix_len, expected_hit).
+) -> tuple[int, int, int]:
+    """Resolve (effective_tokens, effective_batch, expected_hit).
 
-    When auto_align_chunks > 0, size the prompt to an exact multiple of
-    (auto_align_chunks * hit_alignment) and set the per-step batch budget to
-    one chunk. A null prefix_percent selects the last aligned replay boundary
-    before the final prompt token, as used by non-speculative Mamba prefill.
+    Caps the prompt to max_model_len - 16 so decode and lookahead tokens fit
+    even when a model's max_position_embeddings is smaller than the default
+    32K + tail workload. A null prefix_percent selects the last aligned replay
+    boundary before the final prompt token.
     """
-    effective_tokens = requested_tokens
-    effective_batch = requested_batch
-    if auto_align_chunks > 0:
-        unit = auto_align_chunks * hit_alignment
-        if requested_tokens >= unit:
-            effective_tokens = (requested_tokens // unit) * unit
-        else:
-            effective_tokens = unit
-        if effective_tokens + 1 > max_model_len:
-            raise ValueError(
-                f"Auto-aligned prompt effective_tokens={effective_tokens} exceeds "
-                f"max_model_len={max_model_len} "
-                f"(hit_alignment={hit_alignment}, auto_align_chunks={auto_align_chunks}); "
-                "increase --tokens or reduce --auto-align-chunks"
-            )
-        effective_batch = effective_tokens // auto_align_chunks
-        if prefix_percent is not None:
-            hit_chunks = max(
-                1,
-                min(
-                    auto_align_chunks - 1,
-                    round(auto_align_chunks * prefix_percent / 100),
-                ),
-            )
-            prefix_len = hit_chunks * effective_batch
-            return effective_tokens, effective_batch, prefix_len, prefix_len
-
+    max_prompt_tokens = max_model_len - 16
+    if max_prompt_tokens <= hit_alignment:
+        raise ValueError(
+            f"max_model_len={max_model_len} is too small for "
+            f"hit_alignment={hit_alignment}"
+        )
+    effective_tokens = min(requested_tokens, max_prompt_tokens)
+    effective_batch = min(requested_batch, max_model_len)
     if prefix_percent is None:
         prefix_len = (effective_tokens - 1) // hit_alignment * hit_alignment
     else:
@@ -89,31 +73,20 @@ def resolve_schedule_plan(
     if expected_hit <= 0:
         raise ValueError(
             f"Prompt tokens={effective_tokens} too short for "
-            f"hit_alignment={hit_alignment}; increase --tokens or pass "
-            "--auto-align-chunks 4"
+            f"hit_alignment={hit_alignment}; increase --tokens"
         )
-    return effective_tokens, effective_batch, prefix_len, expected_hit
+    return effective_tokens, effective_batch, expected_hit
 
 
-def verify_aligned_prefill_steps(
+def verify_prefill_steps(
     step_ends: list[int],
     *,
     total_tokens: int,
     batch_tokens: int,
-    prefix_tokens: int,
+    expected_hit: int,
     has_mamba_layers: bool,
     has_state_checkpoint: bool,
 ) -> None:
-    if not has_mamba_layers:
-        expected = list(range(batch_tokens, total_tokens + 1, batch_tokens))
-        if step_ends != expected:
-            raise AssertionError(
-                f"Cold prefill step boundaries drifted from auto-aligned chunks: "
-                f"expected={expected}, actual={step_ends}"
-            )
-        return
-
-    # The native scheduler can split a batch to save a reusable state.
     if (
         not step_ends
         or step_ends[-1] != total_tokens
@@ -126,9 +99,11 @@ def verify_aligned_prefill_steps(
             f"Cold prefill did not advance to {total_tokens} tokens in steps of "
             f"at most {batch_tokens}: {step_ends}"
         )
-    if prefix_tokens not in step_ends and not has_state_checkpoint:
+    if total_tokens > batch_tokens and len(step_ends) < 2:
+        raise AssertionError("Expected multi-step chunked prefill")
+    if has_mamba_layers and expected_hit not in step_ends and not has_state_checkpoint:
         raise AssertionError(
-            f"Cold prefill missed checkpoint {prefix_tokens}: {step_ends}"
+            f"Cold prefill missed checkpoint {expected_hit}: {step_ends}"
         )
 
 
@@ -177,14 +152,14 @@ def parse_args(argv: list[str] | None = None):
     parser.add_argument(
         "--tokens",
         type=token_count,
-        default=4096,
-        help="prompt length in tokens (default: 4096; supports K suffix)",
+        default=DEFAULT_TOKENS,
+        help=f"prompt length in tokens (default: {DEFAULT_TOKENS}, 32K + 15; supports K suffix)",
     )
     parser.add_argument(
         "--max-num-batched-tokens",
         type=token_count,
-        default=2048,
-        help="scheduler token budget per step (default: 2048)",
+        default=DEFAULT_BATCH_TOKENS,
+        help=f"scheduler token budget per step (default: {DEFAULT_BATCH_TOKENS})",
     )
     prefix = parser.add_mutually_exclusive_group()
     prefix.add_argument(
@@ -200,16 +175,6 @@ def parse_args(argv: list[str] | None = None):
         action="store_const",
         const=None,
         help="share the last aligned prefix before the final prompt token",
-    )
-    parser.add_argument(
-        "--auto-align-chunks",
-        type=int,
-        default=0,
-        metavar="N",
-        help=(
-            "when >= 2, auto-size prompt tokens and per-step batch budget to N "
-            "aligned chunks of the real runtime hit_alignment (0 disables)"
-        ),
     )
     parser.add_argument("--block-size", type=int, help="native vLLM block size")
     parser.add_argument("--kv-mib", type=int, help="per-rank KV pool budget in MiB")
@@ -306,8 +271,6 @@ def parse_args(argv: list[str] | None = None):
         parser.error("--model must point to a local model directory with config.json")
     if args.prefix_percent is not None and not 1 <= args.prefix_percent <= 99:
         parser.error("--prefix-percent must be in [1, 99]")
-    if args.auto_align_chunks != 0 and args.auto_align_chunks < 2:
-        parser.error("--auto-align-chunks must be 0 (disabled) or >= 2")
     if args.partial_miss:
         if args.connector != "v1" or args.ucm_config or args.expect_reject:
             parser.error("--partial-miss requires the default v1 mock Store")
@@ -520,18 +483,17 @@ def _roundtrip(core, args, cleanup, backing):
         config.cache_hit_alignment_tokens or 1,
         int(connector_block),
     )
-    tokens, batch, prefix, expected_hit = resolve_schedule_plan(
+    tokens, batch, expected_hit = resolve_schedule_plan(
         requested_tokens=args.tokens,
         requested_batch=args.max_num_batched_tokens,
         hit_alignment=alignment,
         prefix_percent=args.prefix_percent,
-        auto_align_chunks=args.auto_align_chunks,
         max_model_len=engine.model_config.max_model_len,
     )
     if scheduler.max_num_scheduled_tokens != batch:
         raise AssertionError(
             f"Scheduler budget {scheduler.max_num_scheduled_tokens} differs from "
-            f"aligned batch {batch} (alignment={alignment})"
+            f"batch {batch} (alignment={alignment})"
         )
     world_size = engine.parallel_config.world_size
 
@@ -547,23 +509,20 @@ def _roundtrip(core, args, cleanup, backing):
     _observe_schedule(core, cleanup, dcp_dump_ranks)
     print(
         f"EngineCore: ranks={world_size}, groups=gloo, tokens={tokens}, batch={batch}, "
-        f"prefix={prefix}, expected_hit={expected_hit}, alignment={alignment}",
+        f"expected_hit={expected_hit}, alignment={alignment}",
         flush=True,
     )
     vocab = engine.model_config.get_vocab_size()
     cold = [(index * 17 + 3) % vocab for index in range(tokens)]
     ends, results = _run_phase(core, args, "cold", cold, expected_hit)
-    if args.auto_align_chunks:
-        verify_aligned_prefill_steps(
-            ends,
-            total_tokens=tokens,
-            batch_tokens=batch,
-            prefix_tokens=expected_hit,
-            has_mamba_layers=config.has_mamba_layers,
-            has_state_checkpoint=any(item["state_checkpoint"] for item in results),
-        )
-    elif tokens > batch and len(ends) < 2:
-        raise AssertionError("Expected multi-step chunked prefill")
+    verify_prefill_steps(
+        ends,
+        total_tokens=tokens,
+        batch_tokens=batch,
+        expected_hit=expected_hit,
+        has_mamba_layers=config.has_mamba_layers,
+        has_state_checkpoint=any(item["state_checkpoint"] for item in results),
+    )
 
     audit = None
     if backing is not None:
@@ -581,7 +540,7 @@ def _roundtrip(core, args, cleanup, backing):
     _run_phase(core, args, "negative", negative, expected_hit)
 
     # A lookahead hash also covers the draft's following tokens.
-    shared = prefix + engine.num_hash_lookahead_tokens
+    shared = expected_hit + engine.num_hash_lookahead_tokens
     if shared >= tokens:
         raise ValueError("The shared prefix and draft lookahead leave no suffix")
     hot = cold[:shared] + [

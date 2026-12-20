@@ -238,3 +238,52 @@ def test_worker_checks_before_next_wait_even_after_spec_merge(restore, monkeypat
     worker._run_layers(output, draft=False)
     assert worker.checked == {False}
     assert (worker.verified_slices, worker.verified_bytes) == (5, 18)
+
+
+def test_default_32k_tail_schedule_and_max_model_len_cap():
+    from ucm_toolkit.tools.vllm_model_check import run
+
+    for alignment in (16, 128, 1024, 8192):
+        tokens, batch, hit = run.resolve_schedule_plan(
+            requested_tokens=run.DEFAULT_TOKENS,
+            requested_batch=run.DEFAULT_BATCH_TOKENS,
+            hit_alignment=alignment,
+            prefix_percent=75,
+            max_model_len=run.DEFAULT_TOKENS + 16,
+        )
+        assert (tokens, batch, hit) == (32783, 8192, 24576)
+
+    assert run.resolve_schedule_plan(
+        requested_tokens=run.DEFAULT_TOKENS,
+        requested_batch=run.DEFAULT_BATCH_TOKENS,
+        hit_alignment=8192,
+        prefix_percent=None,
+        max_model_len=run.DEFAULT_TOKENS + 16,
+    ) == (32783, 8192, 32768)
+
+    # Cap to max_position_embeddings - 16 when the model context is smaller than 32K.
+    assert run.resolve_schedule_plan(
+        requested_tokens=run.DEFAULT_TOKENS,
+        requested_batch=run.DEFAULT_BATCH_TOKENS,
+        hit_alignment=128,
+        prefix_percent=75,
+        max_model_len=16384,
+    ) == (16368, 8192, 12160)
+
+    run.verify_prefill_steps(
+        [8192, 16384, 24576, 32768, 32783],
+        total_tokens=32783,
+        batch_tokens=8192,
+        expected_hit=24576,
+        has_mamba_layers=False,
+        has_state_checkpoint=False,
+    )
+    with pytest.raises(AssertionError, match="missed checkpoint"):
+        run.verify_prefill_steps(
+            [8192, 16384, 24000, 32192, 32783],
+            total_tokens=32783,
+            batch_tokens=8192,
+            expected_hit=24576,
+            has_mamba_layers=True,
+            has_state_checkpoint=False,
+        )

@@ -152,9 +152,6 @@ class ModelCheckWorker(WorkerBase):
         }
         return specs
 
-    def set_workload(self, tokens, batch):
-        native_cache.set_workload(self.vllm_config, tokens, batch)
-
     def initialize_from_config(self, config):
         from vllm.distributed.kv_transfer.kv_transfer_state import (
             ensure_kv_transfer_initialized,

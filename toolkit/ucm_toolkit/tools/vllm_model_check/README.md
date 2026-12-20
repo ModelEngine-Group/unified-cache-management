@@ -187,9 +187,9 @@ export UCM_MODEL_CHECK_CUDA_CAPABILITY=10.0
 python -m pytest -vs toolkit/tests/test_parallel_model_check.py -k minimax
 ```
 
-The defaults are 4096 tokens, a 2048-token batch budget and four aligned
-chunks. Override them with `UCM_MODEL_CHECK_TOKENS`,
-`UCM_MODEL_CHECK_BATCH_TOKENS` and `UCM_MODEL_CHECK_AUTO_ALIGN_CHUNKS`.
+The defaults are 32783 tokens (`32K + 15`, capped to `max_position_embeddings - 16`)
+and an 8192-token batch budget. Override them with `UCM_MODEL_CHECK_TOKENS` and
+`UCM_MODEL_CHECK_BATCH_TOKENS`.
 
 ### CPU KV with the native Store
 
@@ -262,7 +262,7 @@ For example, run an async Load diagnostic with local A2 metadata.
 python -m ucm_toolkit.tools.vllm_model_check.run \
   --platform ascend-sim --ascend-soc A2 --connector v1 --store mock \
   --model "$UCM_V2_MODEL_ROOT/ascend/qwen3.8-27b" --trust-remote-code \
-  --tp 2 --quantization ascend --dtype bfloat16 --auto-align-chunks 4 \
+  --tp 2 --quantization ascend --dtype bfloat16 \
   --no-use-layerwise --load-delay-polls 4
 ```
 
