@@ -1154,7 +1154,9 @@ def test_developer_wheel_workflow_selects_branch_and_compile_type() -> None:
     assert "secrets." not in yaml.safe_dump(workflow)
 
 
-def test_native_wheel_gate_filters_build_and_validation_matrices_by_backend_and_architecture() -> None:
+def test_native_wheel_gate_filters_build_and_validation_matrices_by_backend_and_architecture() -> (
+    None
+):
     workflow = _load("_native-wheel-gate.yml")
     inputs = workflow["on"]["workflow_call"]["inputs"]
     assert inputs["backends"]["required"] is False
