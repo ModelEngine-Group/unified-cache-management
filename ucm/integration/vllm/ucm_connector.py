@@ -1336,7 +1336,7 @@ class MiniMaxM3KVCacheLayout(KVCacheLayout):
     MiniMax M3 has two independently allocated cache roles per transformer
     layer. Every layer has an Attention cache, while only sparse-attention
     layers have an Indexer cache. In the released M3 configuration, layers
-    0-2 are dense and layers 3-59 are sparse; in M3.1 all 60 layers are
+    0-2 are dense and layers 3-59 are sparse; in MiniMax-M3.1-Flash all 60 layers are
     sparse, so no ghost Indexer slots appear. vLLM passes both roles through
     the connector's ``kvcaches`` mapping as separate entries. The
     ``index_cache`` path component is the stable discriminator between them.
@@ -1353,7 +1353,7 @@ class MiniMaxM3KVCacheLayout(KVCacheLayout):
       tensors, so UCM must describe two segments for every Attention page.
 
     The Indexer entry is a block-first 3D tensor (M3) or 4D tensor with a
-    per-rank index-head axis (M3.1). CUDA exposes the tensor
+    per-rank index-head axis (MiniMax-M3.1-Flash). CUDA exposes the tensor
     directly; vLLM-Ascend wraps it in a singleton tuple. The Indexer remains a
     separate UCM segment because it has its own allocation and block stride.
 
