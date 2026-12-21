@@ -50,7 +50,7 @@ cmake --build build -j
 ## 说明
 
 - `src/` 下源文件由 GLOB 自动收集（CONFIGURE_DEPENDS），新增/删除 `.cc`、`.cpp` 文件无需修改 CMakeLists。
-- 第三方依赖（fmt / spdlog）复用父工程 `cmake/vendor/dep-*.cmake`，默认 FetchContent 在线拉取，版本与 kv_semantics 一致；离线时 `-DDOWNLOAD_DEPENDENCE=OFF` 并在本目录放置 `fmt/`、`spdlog/` 源码。
+- 第三方依赖（fmt / spdlog）优先使用 `FETCHCONTENT_SOURCE_DIR_FMT` / `FETCHCONTENT_SOURCE_DIR_SPDLOG` 指定的源码、本目录预置的 `fmt/`、`spdlog/` 或本地 FetchContent 源码缓存（含 `../build-kv/_deps/`）。各依赖缺失时分别通过父工程 `cmake/vendor/dep-*.cmake` 在线拉取锁定版本。离线时可设置 `-DDOWNLOAD_DEPENDENCE=OFF`，并准备两份依赖源码。
 - 编译选项与主工程一致：`-Wall -Werror`，Debug 为 `-O0 -g`，Release 为 `-O2` + 栈保护。
 - 构建产物在 `build/`（已 gitignore）。
 

@@ -15,8 +15,8 @@
 #   bash scripts/clean-build.sh
 #
 # 清理后重建：bash scripts/build-kv-link.sh（缺省 CPU 模式；NPU 链路加 --mode npu）。
-# 注意：kvcTestTool 侧首次重建需联网重新拉取 fmt / spdlog（FetchContent），无外网
-# 机器改用离线方式（见 sop/0 构建节）。
+# 注意：kvcTestTool 优先复用本地预置的 fmt / spdlog 源码，清理后缺失依赖时需联网获取
+# 或准备离线源码（见 sop/0 构建节）。
 # ============================================================================
 
 # ---- 解释器检测（须在 set 之前：Ubuntu 的 sh 是 dash，不支持 BASH_SOURCE；
@@ -50,4 +50,4 @@ done
 echo
 echo "===== 清理完成 ====="
 echo "重建执行：bash scripts/build-kv-link.sh（缺省 CPU 模式；NPU 链路加 --mode npu）"
-echo "注意：kvcTestTool 侧首次重建需联网重新拉取 fmt / spdlog（FetchContent）"
+echo "注意：kvcTestTool 优先复用本地 fmt / spdlog 源码，缺失时需联网获取"

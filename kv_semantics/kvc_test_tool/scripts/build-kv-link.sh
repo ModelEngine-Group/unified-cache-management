@@ -203,8 +203,8 @@ else
     cmake --build "${KV_SEMANTICS_ROOT}/build-kv" --target kv_client -j6
 fi
 
-# ---- 步骤 2/2：构建 kvcTestTool（链接 build-kv 预构建产物；首次配置需联网拉取
-# fmt/spdlog）。npu 模式走 CMakeLists 正式开关 KVC_TT_ENABLE_ASCEND=ON（编译宏、
+# ---- 步骤 2/2：构建 kvcTestTool（链接 build-kv 预构建产物；fmt/spdlog 优先复用本地源码，
+# 缺失时联网获取）。npu 模式走 CMakeLists 正式开关 KVC_TT_ENABLE_ASCEND=ON（编译宏、
 # CANN 头文件路径、libascendcl 显式链接三联动，根目录经 KVC_TT_ASCEND_ROOT 显式
 # 传入——不依赖环境变量穿透 CMake 缓存，配置显式可追溯）；真 NPU 内存分配为 NIDS
 # 链路验证的必备条件（RegisterRegions 仅接受 DEVICE 内存）----
