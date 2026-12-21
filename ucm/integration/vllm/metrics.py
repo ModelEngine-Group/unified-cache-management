@@ -220,12 +220,15 @@ if UCM_HAS_PROM_METRICS:
             metric_types: dict[type[PromMetric], type[PromMetricT]],
             labelnames: list[str],
             per_engine_labelvalues: dict[int, list[object]],
+            *,
+            definitions: list[MetricDefinition] | None = None,
         ):
             super().__init__(
                 vllm_config, metric_types, labelnames, per_engine_labelvalues
             )
-            config = _metrics_config_from_vllm_config(vllm_config)
-            definitions = get_vllm_connector_metric_definitions(config)
+            if definitions is None:
+                config = _metrics_config_from_vllm_config(vllm_config)
+                definitions = get_vllm_connector_metric_definitions(config)
             self._definitions = {
                 definition.name: definition for definition in definitions
             }
