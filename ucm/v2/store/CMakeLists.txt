@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 add_library(ucm_store INTERFACE)
 target_include_directories(ucm_store INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})
 

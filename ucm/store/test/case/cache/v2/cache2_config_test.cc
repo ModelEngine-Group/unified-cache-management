@@ -43,8 +43,41 @@ TEST(UCCache2CopyConfigTest, DefaultsFollowRuntime)
     const auto config = UC::Cache2::Config::From(MakeWorkerConfig());
 
     EXPECT_EQ(config.bufferCapacity, 160ULL << 30);
+    EXPECT_TRUE(config.numaBindingEnabled);
     EXPECT_FALSE(config.ioAggregation);
     EXPECT_EQ(config.sdmaDirect, bool(UCM_RUNTIME_ASCEND_SDMA_DIRECT));
+    EXPECT_TRUE(config.Validate().Success());
+}
+
+TEST(UCCache2CopyConfigTest, ReportsStoreMinimumAndVllmPerRankSetting)
+{
+    auto config = UC::Cache2::Config::From(MakeWorkerConfig());
+    config.shardSize = 1ULL << 20;
+    config.blockSize = config.shardSize;
+    config.bufferCapacity = 1ULL << 30;
+    config.loadExclusiveBufferNumber = 1024;
+    config.localRankSize = 4;
+    const auto status = config.Validate();
+
+    ASSERT_TRUE(status.Failure());
+    const auto message = status.ToString();
+    EXPECT_NE(message.find("Minimum store capacity is 2 GiB"), std::string::npos);
+    EXPECT_NE(message.find("local_rank_size=4"), std::string::npos);
+    EXPECT_NE(message.find("min_slots=2048"), std::string::npos);
+    EXPECT_NE(message.find("increase cache_rank_capacity_gb"), std::string::npos);
+    EXPECT_NE(message.find("FA and WA"), std::string::npos);
+}
+
+TEST(UCCache2CopyConfigTest, DisabledNumaBindingIgnoresPlacementHints)
+{
+    auto dict = MakeWorkerConfig();
+    dict.SetNumber("cache_detected_numa_node", -1);
+    dict.SetNumber("cache_fallback_numa_rank", -1);
+    EXPECT_TRUE(UC::Cache2::Config::From(dict).Validate().Failure());
+
+    dict.Set("cache_numa_binding_enable", false);
+    const auto config = UC::Cache2::Config::From(dict);
+    EXPECT_FALSE(config.numaBindingEnabled);
     EXPECT_TRUE(config.Validate().Success());
 }
 

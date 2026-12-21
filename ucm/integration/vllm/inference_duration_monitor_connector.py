@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 """No-I/O vLLM connector for forward and per-layer block-window timing."""
 
 import time

@@ -121,6 +121,32 @@ TEST_F(UCPosixSpaceManagerTest, ShardFilePath)
     ASSERT_EQ(PosixFile{archived}.Access(PosixFile::AccessMode::EXIST), UC::Status::OK());
 }
 
+TEST_F(UCPosixSpaceManagerTest, ShardScansIgnoreSharedFilesystemProbe)
+{
+    using namespace UC::PosixStore;
+    Config config;
+    config.dataDirShardBytes = 0;
+    config.storageBackends.push_back(Path());
+    SpaceLayout layout;
+    ASSERT_TRUE(layout.Setup(config).Success());
+    ASSERT_TRUE(layout.InitBackend(Path(), true).Success());
+    const auto block = UC::Test::Detail::TypesHelper::MakeBlockIdRandomly();
+    const auto probe = UC::Test::Detail::TypesHelper::MakeBlockIdRandomly();
+    const auto blockFile = layout.ArchivedFilePath(Path(), block);
+    const auto probeFile = layout.ArchivedFilePath(Path(), probe) + SHARED_FS_PROBE_EXTENSION;
+    for (const auto& file : {blockFile, probeFile}) {
+        ASSERT_EQ(PosixFile{file}.Open(PosixFile::OpenFlag::CREATE), UC::Status::OK());
+    }
+
+    EXPECT_EQ(layout.CountFilesInShard(Path(), "data"), 1U);
+    const auto oldest = layout.GetOldestFiles(Path(), "data", 1.0, 10);
+    ASSERT_EQ(oldest.size(), 1U);
+    EXPECT_EQ(oldest.front().blockId, block);
+    const auto candidates = layout.GetColdestCandidates(Path(), "data", 1.0, 10);
+    ASSERT_EQ(candidates.size(), 1U);
+    EXPECT_EQ(candidates.front().blockId, block);
+}
+
 TEST_F(UCPosixSpaceManagerTest, Lookup)
 {
     using namespace UC::PosixStore;
@@ -199,6 +225,116 @@ TEST_F(UCPosixSpaceManagerTest, PrimaryBackendFailsWhenUnhealthy)
     attempt = backendMgr.PrimaryBackend(block);
     ASSERT_FALSE(attempt.HasValue());
     EXPECT_EQ(attempt.Error(), UC::Status::StoreUnhealthy());
+}
+
+TEST_F(UCPosixSpaceManagerTest, LookupBypassBlocksLookupsWithoutMutatingLocalHealth)
+{
+    using namespace UC::PosixStore;
+    SpaceManager spaceMgr;
+    Config config;
+    config.dataDirShardBytes = 0;
+    config.storageBackends.push_back(Path());
+    ASSERT_TRUE(spaceMgr.Setup(config).Success());
+
+    auto block = UC::Test::Detail::TypesHelper::MakeBlockIdRandomly();
+    auto archived = spaceMgr.GetLayout()->ArchivedFilePath(Path(), block);
+    ASSERT_EQ(PosixFile{archived}.Open(PosixFile::OpenFlag::CREATE), UC::Status::OK());
+
+    ASSERT_EQ(spaceMgr.LookupOnPrefix(&block, 1).Value(), 0);
+    ASSERT_EQ(spaceMgr.LookupOnReverse(&block, 1).Value(), 0);
+    ASSERT_EQ(spaceMgr.Lookup(&block, 1).Value(), (std::vector<uint8_t>{true}));
+
+    auto* backendMgr = spaceMgr.GetBackendManager();
+    backendMgr->SetLookupEnabled(false);
+    EXPECT_EQ(backendMgr->CheckHealth(), UC::Status::OK());
+    EXPECT_FALSE(backendMgr->LookupEnabled());
+    EXPECT_EQ(spaceMgr.LookupOnPrefix(&block, 1).Value(), -1);
+    EXPECT_EQ(spaceMgr.LookupOnReverse(&block, 1).Value(), -1);
+    EXPECT_EQ(spaceMgr.Lookup(&block, 1).Value(), (std::vector<uint8_t>{false}));
+
+    backendMgr->SetLookupEnabled(true);
+    EXPECT_EQ(backendMgr->CheckHealth(), UC::Status::OK());
+    EXPECT_TRUE(backendMgr->LookupEnabled());
+    EXPECT_EQ(spaceMgr.LookupOnPrefix(&block, 1).Value(), 0);
+    EXPECT_EQ(spaceMgr.LookupOnReverse(&block, 1).Value(), 0);
+    EXPECT_EQ(spaceMgr.Lookup(&block, 1).Value(), (std::vector<uint8_t>{true}));
+}
+
+TEST_F(UCPosixSpaceManagerTest, SelectNextBackendFallsBackOnceToPrimaryWhenAllUnhealthy)
+{
+    using namespace UC::PosixStore;
+    Config config;
+    config.dataDirShardBytes = 0;
+    config.storageBackends = {Path(), Path() + "./"};
+    SpaceLayout layout;
+    ASSERT_TRUE(layout.Setup(config).Success());
+    BackendManager backendMgr;
+    ASSERT_TRUE(backendMgr.Setup(config, &layout).Success());
+    const auto& backends = backendMgr.Backends();
+
+    auto block = UC::Test::Detail::TypesHelper::MakeBlockIdRandomly();
+    while (backendMgr.GetBackendForBlock(block).Value() != backends[1]) {
+        block = UC::Test::Detail::TypesHelper::MakeBlockIdRandomly();
+    }
+
+    // Trip primary backend (index 1); backend 0 remains healthy.
+    auto primary = backendMgr.PrimaryBackend(block);
+    ASSERT_TRUE(primary.HasValue());
+    ASSERT_EQ(primary.Value().index, 1);
+    for (size_t i = 0; i < config.backendHealth.passiveFailureThreshold; ++i) {
+        backendMgr.RecordResult(primary.Value(), UC::Status::Error());
+    }
+    std::vector<std::string> attempted;
+    auto selected = backendMgr.SelectNextBackend(block, attempted, /*fallbackToPrimary=*/true);
+    ASSERT_TRUE(selected.HasValue());
+    EXPECT_EQ(selected.Value().index, 0);
+
+    // Trip the remaining healthy backend (index 0) so none is healthy.
+    for (size_t i = 0; i < config.backendHealth.passiveFailureThreshold; ++i) {
+        backendMgr.RecordResult(selected.Value(), UC::Status::Error());
+    }
+    EXPECT_EQ(backendMgr.CheckHealth(), UC::Status::StoreUnhealthy());
+
+    // Without fallback (Lookup/GC), SelectNextBackend fails fast.
+    attempted.clear();
+    EXPECT_EQ(backendMgr.SelectNextBackend(block, attempted).Error(), UC::Status::StoreUnhealthy());
+    EXPECT_TRUE(attempted.empty());
+
+    // With fallback (Load), SelectNextBackend tries primary once, then stops.
+    auto fallback = backendMgr.SelectNextBackend(block, attempted, /*fallbackToPrimary=*/true);
+    ASSERT_TRUE(fallback.HasValue());
+    EXPECT_EQ(fallback.Value().index, 1);
+    ASSERT_EQ(attempted.size(), 1);
+    EXPECT_EQ(attempted[0], backends[1]);
+    EXPECT_EQ(backendMgr.SelectNextBackend(block, attempted, /*fallbackToPrimary=*/true).Error(),
+              UC::Status::StoreUnhealthy());
+}
+
+TEST_F(UCPosixSpaceManagerTest, ShouldRetryRetriesNotFoundWithoutRecordingFailure)
+{
+    using namespace UC::PosixStore;
+    Config config;
+    config.dataDirShardBytes = 0;
+    config.storageBackends = {Path(), Path() + "./"};
+    config.backendHealth.passiveFailureThreshold = 2;
+    SpaceLayout layout;
+    ASSERT_TRUE(layout.Setup(config).Success());
+    BackendManager backendMgr;
+    ASSERT_TRUE(backendMgr.Setup(config, &layout).Success());
+
+    auto block = UC::Test::Detail::TypesHelper::MakeBlockIdRandomly();
+    auto primary = backendMgr.PrimaryBackend(block);
+    ASSERT_TRUE(primary.HasValue());
+
+    for (size_t i = 0; i < config.backendHealth.passiveFailureThreshold + 2; ++i) {
+        EXPECT_TRUE(backendMgr.ShouldRetry(primary.Value(), UC::Status::NotFound()));
+    }
+    EXPECT_TRUE(backendMgr.PrimaryBackend(block).HasValue());
+
+    for (size_t i = 0; i < config.backendHealth.passiveFailureThreshold + 2; ++i) {
+        EXPECT_FALSE(backendMgr.ShouldRetry(primary.Value(), UC::Status::NoSpace()));
+    }
+    EXPECT_TRUE(backendMgr.PrimaryBackend(block).HasValue());
 }
 
 TEST_F(UCPosixSpaceManagerTest, PrefetchTouchesFileThroughBatchPool)

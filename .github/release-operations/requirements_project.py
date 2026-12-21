@@ -1,6 +1,44 @@
-"""Mirror requirement Milestones in the version board's single-select field."""
+"""Find version views and mirror requirement Milestones on the board."""
+
+import shlex
 
 from syntax import OperationError
+
+
+def requirements_view_urls(api, project_id):
+    urls = {}
+    after = None
+    while True:
+        project = api.graphql(
+            """query($project:ID!,$after:String){
+              node(id:$project){... on ProjectV2{
+                url
+                views(first:100,after:$after){
+                  nodes{name number layout filter}
+                  pageInfo{hasNextPage endCursor}
+                }
+              }}
+            }""",
+            project=project_id,
+            after=after,
+        )["node"]
+        if not project or "views" not in project:
+            raise OperationError("Requirements Project views are unavailable")
+        page = project["views"]
+        for view in page["nodes"]:
+            if view["layout"] != "TABLE_LAYOUT":
+                continue
+            try:
+                filters = shlex.split(view.get("filter") or "")
+            except ValueError:
+                continue
+            name = view["name"]
+            milestones = {term for term in filters if term.startswith("milestone:")}
+            if milestones == {f"milestone:{name}"}:
+                urls.setdefault(name, f"{project['url']}/views/{view['number']}")
+        if not page["pageInfo"]["hasNextPage"]:
+            return urls
+        after = page["pageInfo"]["endCursor"]
 
 
 def sync_requirements_project(api, project, issues):

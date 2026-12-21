@@ -1,3 +1,5 @@
+// Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 #pragma GCC diagnostic push
 #include <pybind11/functional.h>
 #include <pybind11/pybind11.h>

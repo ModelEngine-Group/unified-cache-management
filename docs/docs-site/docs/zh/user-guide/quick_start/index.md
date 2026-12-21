@@ -30,6 +30,8 @@ hide:
 
 准备两张可用设备，与下方 `--tensor-parallel-size 2` 对应，宿主机需安装匹配的驱动。将 `Qwen/Qwen2.5-14B-Instruct` 模型文件放入宿主机的 `<path_to_your_models>` 目录，并准备可写的 `<path_to_your_storage>` 缓存目录。两种镜像都将它们挂载到 `/workspace/model`、`/workspace/storage`，工作目录统一为 `/workspace`。
 
+下方两种 Docker 启动方式都将每进程打开文件描述符的软、硬限制设为 `1048576`。进入容器后，在启动 vLLM 的 shell 中用 `ulimit -Sn` 和 `ulimit -Hn` 分别确认软、硬限制。多节点部署时，在每个节点创建容器时应用相同设置。如果宿主机上限低于此值，或负载需要更高上限，参见[文件描述符耗尽](../../reference/troubleshooting.md#open-file-limit)。
+
 ### 选择镜像方式
 
 === "vLLM 标准镜像"
@@ -45,6 +47,7 @@ hide:
     ```bash
     docker pull --platform {{ docker_platform }} "{{ standard_image }}"
     docker run --rm -it \
+        --ulimit nofile=1048576:1048576 \
         --platform {{ docker_platform }} \
         --entrypoint /bin/bash \
         --workdir /workspace \
@@ -93,6 +96,7 @@ hide:
     ```bash
     docker pull --platform {{ docker_platform }} "{{ image }}"
     docker run --rm -it \
+        --ulimit nofile=1048576:1048576 \
         --platform {{ docker_platform }} \
         --entrypoint /bin/bash \
         --workdir /workspace \
@@ -133,14 +137,16 @@ ucm_connectors:
     ucm_connector_config:
       store_pipeline: "Cache|Posix"
       storage_backends: /workspace/storage
-      posix_capacity_gb: 10240
+      posix_capacity_gb:  # 启动 vLLM 前填写
       posix_io_engine: "psync"
       posix_data_trans_concurrency: 128
 enable_metrics: true
 YAML
 ```
 
-配置沿用仓库示例的 Cache 与 Posix 设置，只将存储路径对应到容器挂载目录。未显式设置主机缓存容量，实际默认值见[配置参数](../../reference/config-parameters.md)。`enable_metrics: true` 用于下方的指标检查。
+启动 vLLM 前，将 `posix_capacity_gb` 设为 UCM 可使用的最大文件系统容量，单位为 GiB。默认在 KV cache 估算用量达到配置容量的 70% 时开始回收。远端文件系统建议专供 UCM KV cache 使用，并按其可用总容量填写。
+
+主机缓存容量默认值见[配置参数](../../reference/config-parameters.md)。`enable_metrics: true` 用于下方的指标检查。
 
 ### 启动服务 {#vllm-_2}
 
@@ -261,6 +267,8 @@ curl --fail http://127.0.0.1:7800/metrics | grep '^ucm:'
 
     #### 在容器内安装 UCM {#vllm-ascend-wheel}
 
+    提供 `cann-a2`、`cann-a3`、`cann-a5` 的版本按芯片安装。例如，原先使用 `uc-manager[cann910-a3]` 或 `uc-manager[cann921-a3]` 的脚本，升级时统一改为 `uc-manager[cann-a3]`。新旧后端都向 `ucm/` 写入文件，请在新的虚拟环境中安装。固定旧版本时继续使用对应发布页的命令。
+
     上一步进入容器后，执行以下命令安装对应的 UCM 后端<span data-requires="toolkit" hidden>及 Toolkit</span>。工具用法见 [Toolkit 指南](../../toolkit/index.md)。
 
     <div data-command-template markdown="1">
@@ -343,14 +351,16 @@ ucm_connectors:
     ucm_connector_config:
       store_pipeline: "Cache|Posix"
       storage_backends: /workspace/storage
-      posix_capacity_gb: 10240
+      posix_capacity_gb:  # 启动 vLLM 前填写
       posix_io_engine: "psync"
       posix_data_trans_concurrency: 128
 enable_metrics: true
 YAML
 ```
 
-配置沿用仓库示例的 Cache 与 Posix 设置，只将存储路径对应到容器挂载目录。未显式设置主机缓存容量，实际默认值见[配置参数](../../reference/config-parameters.md)。`enable_metrics: true` 用于下方的指标检查。
+启动 vLLM 前，将 `posix_capacity_gb` 设为 UCM 可使用的最大文件系统容量，单位为 GiB。默认在 KV cache 估算用量达到配置容量的 70% 时开始回收。远端文件系统建议专供 UCM KV cache 使用，并按其可用总容量填写。
+
+主机缓存容量默认值见[配置参数](../../reference/config-parameters.md)。`enable_metrics: true` 用于下方的指标检查。
 
 ### 启动服务 {#vllm-ascend-_3}
 

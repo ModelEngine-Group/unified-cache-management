@@ -21,6 +21,7 @@ USAGE EXAMPLE:
                     "ucm_connector_config": {
                         "store_pipeline": "Cache|Posix",
                         "storage_backends": ["/tmp/ucm_cache"],
+                        "posix_capacity_gb": 0,
                     },
                 }
             ]
@@ -75,6 +76,7 @@ class VLLMServerManager:
                         "ucm_connector_config": {
                             "store_pipeline": "Cache|Posix",
                             "storage_backends": ["/tmp/ucm_cache"],
+                            "posix_capacity_gb": 0,
                         },
                     }
                 ]
@@ -113,7 +115,8 @@ class VLLMServerManager:
                 - ucm_connectors: List of connector configurations
                   Example: [{"ucm_connector_name": "UcmPipelineStore",
                              "ucm_connector_config": {"store_pipeline": "Cache|Posix",
-                                                      "storage_backends": ["/tmp/ucm_cache"]}}]
+                                                      "storage_backends": ["/tmp/ucm_cache"],
+                                                      "posix_capacity_gb": 0}}]
             enable_prefix_caching: Whether to enable vLLM prefix caching (HBM cache)
             max_model_len: Maximum model context length
             max_num_batched_tokens: Maximum number of batched tokens (default: 2047)
@@ -323,7 +326,10 @@ class SGLangServerManager:
         page_size: int = 128,
         startup_timeout: float = 600.0,
         additional_args: Optional[List[str]] = None,
+        log_path: Optional[str] = None,
     ):
+        self.log_path = log_path
+        self._log_file = None
         self.model_path = model_path
         self.storage_path = storage_path
         self.port = port
@@ -349,6 +355,8 @@ class SGLangServerManager:
                 "ucm_connector_name": "UcmPipelineStore",
                 "ucm_connector_config": {
                     "storage_backends": self.storage_path,
+                    # Ascend driver-mapped Host memory fails with O_DIRECT.
+                    "io_direct": False,
                 },
             },
         }
@@ -393,10 +401,12 @@ class SGLangServerManager:
             "Starting SGLang server: %s",
             " ".join(shlex.quote(arg) for arg in cmd),
         )
+        if self.log_path:
+            self._log_file = open(self.log_path, "w", encoding="utf-8")
         self._process = subprocess.Popen(
             cmd,
-            stdout=sys.stdout,
-            stderr=sys.stdout,
+            stdout=self._log_file if self._log_file else sys.stdout,
+            stderr=subprocess.STDOUT,
             text=True,
             bufsize=1,
             start_new_session=os.name != "nt",
@@ -456,6 +466,11 @@ class SGLangServerManager:
                 self._process.wait(timeout=10)
         finally:
             self._process = None
+            if self._log_file:
+                self._log_file.close()
+                self._log_file = None
+                with open(self.log_path, encoding="utf-8", errors="replace") as log:
+                    print(log.read(), flush=True)
 
     def __enter__(self) -> "SGLangServerManager":
         self.start()

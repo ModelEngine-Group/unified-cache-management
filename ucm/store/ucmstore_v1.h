@@ -137,6 +137,21 @@ public:
     virtual Status CheckHealth() { return Status::OK(); }
 
     /**
+     * @brief Check whether this store is healthy according to its local health state.
+     *
+     * Must be a lightweight in-memory check without performing probe I/O.
+     */
+    virtual bool IsHealthy() const { return true; }
+
+    /**
+     * @brief Enable or disable lookup and prefetch on this store.
+     *
+     * Used by the scheduler to bypass unhealthy layers reported by workers without
+     * mutating local health tracker or probe state.
+     */
+    virtual void SetLookupEnabled(bool enabled) { (void)enabled; }
+
+    /**
      * @brief Start an asynchronous load (storage → device) transfer.
      *
      * @param task Description of shards to be loaded.

@@ -95,73 +95,6 @@ def _plan(
     )
 
 
-@pytest.fixture
-def cann_fallback_plan():
-    document = _plan()
-    for wheel in document["wheels"]:
-        if wheel["backend"].startswith("cann-"):
-            wheel["builder"]["source_image"] = wheel["builder"]["source_image"].replace(
-                "9.0.1-", "9.0.1-beta.2-"
-            )
-    return document
-
-
-def test_fallback_matrix_covers_every_runtime_member(cann_fallback_plan) -> None:
-    document = cann_fallback_plan
-    image = next(
-        image
-        for image in document["images"]
-        if image["runtime"]["accelerator_runtime"].startswith("cann-")
-    )
-    second = copy.deepcopy(image)
-    second["id"] += "-openeuler"
-    second["runtime"]["image_reference"] = (
-        "quay.io/ascend/vllm-ascend@sha256:" + "d" * 64
-    )
-    document["images"].append(second)
-
-    selected = planner.fallback_runtime_matrix(document)["include"]
-    expected = [
-        image
-        for image in document["images"]
-        if image["runtime"]["accelerator_runtime"].startswith("cann-")
-    ]
-    assert [
-        (item["wheel_id"], item["runtime_image"], item["runner"]) for item in selected
-    ] == [
-        (image["wheel_id"], image["runtime"]["image_reference"], image["runner"])
-        for image in expected
-    ]
-    assert all("id" not in item for item in selected)
-    assert {item["runtime_cann_version"] for item in selected} == {"9.0.1"}
-    assert {item["builder_cann_version"] for item in selected} == {"9.0.1-beta.2"}
-
-
-@pytest.mark.parametrize("version", ["9.0.1", "9.0.1-beta.2"])
-def test_exact_cann_versions_need_no_fallback_matrix(cann_fallback_plan, version):
-    document = cann_fallback_plan
-    for image in document["images"]:
-        if image["runtime"]["accelerator_runtime"].startswith("cann-"):
-            image["runtime"]["accelerator_runtime"] = "cann-" + version
-    for wheel in document["wheels"]:
-        wheel["builder"]["source_image"] = wheel["builder"]["source_image"].replace(
-            "9.0.1-beta.2-", version + "-"
-        )
-    assert planner.fallback_runtime_matrix(document) == {"include": []}
-
-
-@pytest.mark.parametrize("version", ["9.1.0", "9.0.1-beta.1"])
-def test_fallback_matrix_rejects_unapproved_substitution(cann_fallback_plan, version):
-    image = next(
-        image
-        for image in cann_fallback_plan["images"]
-        if image["runtime"]["accelerator_runtime"].startswith("cann-")
-    )
-    image["runtime"]["accelerator_runtime"] = "cann-" + version
-    with pytest.raises(ValueError, match="unsupported CANN Builder substitution"):
-        planner.fallback_runtime_matrix(cann_fallback_plan)
-
-
 def _write_wheel_fixture(
     path: Path,
     metadata_tag: str,
@@ -202,6 +135,8 @@ def _wheel_result_task(cpu_arch: str) -> dict[str, str]:
     return {
         "id": f"cuda130-cp312-{cpu_arch}",
         "dist_name": "uc-manager-cuda-cu130",
+        "backend": "cuda",
+        "host_libraries": [],
         "wheel_version": "0.7.60rc1",
         "python_abi": "cp312",
         "cpu_arch": cpu_arch,
@@ -361,6 +296,32 @@ def _opaque_pin_inputs(
     return formal, fixture
 
 
+def test_shared_ascend_wheel_runs_in_each_distinct_target_image() -> None:
+    formal, fixture = _opaque_pin_inputs(
+        "vllm-ascend", "cann-a2", ["newer", "older", "alias"]
+    )
+    newer, older, alias = fixture["runtime_probe"]["probes"]
+    older["accelerator_runtime"] = alias["accelerator_runtime"] = "cann-9.1.0"
+    newer.update(accelerator_runtime="cann-9.2.1", runtime_digest="sha256:" + "e" * 64)
+    newer["image_reference"] = f"{newer['repository']}@{newer['runtime_digest']}"
+
+    selection = upstream.resolve_upstreams(formal, tag_fixture=fixture)
+    plan = planner.resolve_plan(
+        formal,
+        runtime_selection=selection,
+        builder_catalog=_builder_catalog(formal, selection),
+        route="release",
+    )
+
+    (wheel,) = plan["wheels"]
+    assert builders.source_cann_version(wheel["builder"]["source_image"]) == "9.1.0"
+    checks = plan["runtime_validation_matrix"]["include"]
+    assert {check["wheel_id"] for check in checks} == {wheel["id"]}
+    assert sorted(check["runtime_image"] for check in checks) == sorted(
+        [older["image_reference"], newer["image_reference"]]
+    )
+
+
 @pytest.mark.parametrize(
     ("product_id", "backend", "tag"),
     [
@@ -467,29 +428,22 @@ def test_opaque_pin_rejects_probed_platform_before_builder_resolution(
 def test_plan_projects_runtime_referenced_distributions_from_platform_policy() -> None:
     plan = _plan()
 
-    assert plan["publish"]["pypi"]["distributions"] == [
-        "release-org-uc-manager-cann901-a2",
-        "release-org-uc-manager-cann901-a3",
-        "release-org-uc-manager-cann901-a5",
-        "release-org-uc-manager-cuda-cu129",
-        "release-org-ucm-toolkit",
-    ]
-    assert {item["dist_name"] for item in plan["wheels"]} == set(
-        plan["publish"]["pypi"]["distributions"]
-    ) - {plan["toolkit_package"]["distribution"]}
-    assert plan["meta_package"]["extras"]["toolkit"] == (
-        f"{plan['toolkit_package']['distribution']}=={plan['version']}"
-    )
-    assert plan["meta_package"] == {
-        "distribution": "release-org-uc-manager",
-        "version": "0.7.60rc1",
-        "extras": {
-            "cann901-a2": "release-org-uc-manager-cann901-a2==0.7.60rc1",
-            "cann901-a3": "release-org-uc-manager-cann901-a3==0.7.60rc1",
-            "cann901-a5": "release-org-uc-manager-cann901-a5==0.7.60rc1",
-            "cu129": "release-org-uc-manager-cuda-cu129==0.7.60rc1",
-            "toolkit": "release-org-ucm-toolkit==0.7.60rc1",
-        },
+    meta = plan["meta_package"]
+    assert meta["distribution"] == "release-org-uc-manager"
+    assert meta["version"] == plan["version"]
+    expected = {
+        chip: f"{meta['distribution']}-{chip}"
+        for chip in ("cann-a2", "cann-a3", "cann-a5")
+    }
+    expected["cu129"] = f"{meta['distribution']}-cuda-cu129"
+    expected["toolkit"] = plan["toolkit_package"]["distribution"]
+    assert set(plan["publish"]["pypi"]["distributions"]) == set(expected.values())
+    assert meta["extras"] == {
+        extra: f"{distribution}=={meta['version']}"
+        for extra, distribution in expected.items()
+    }
+    assert {w["dist_name"] for w in plan["wheels"]} == set(expected.values()) - {
+        expected["toolkit"]
     }
     assert all(
         wheel["target_platform_tag"].startswith("manylinux_")

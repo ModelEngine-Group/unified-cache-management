@@ -3,7 +3,7 @@
 
 [English](../../en/guide/mooncake-deployment.md)
 
-已有的推理服务通过 Mooncake Store 读写 KV Cache。启用外部存储后端（`kvclient`）后，推理引擎继续使用原有的 Mooncake connector，由每个 Mooncake Client 在进程内加载 KVClient SDK：
+已有的推理服务通过 Mooncake Store 读写 KV Cache。启用外部存储后，推理引擎继续使用原有的 Mooncake connector，由每个 Mooncake Client 在进程内加载 KVClient 插件：
 
 - **写入（Put）**：同时向 Mooncake 原生存储和 KVClient 提交写入，逐 key 合并结果；任一路完整写入成功即返回成功。
 - **查询与读取（Exist / Get）**：优先查询 Mooncake Master，对象缺失或副本未就绪时自动转向 KVClient 查询与读取。
@@ -75,23 +75,11 @@ git -C "$MC_SRC" submodule update --init extern/pybind11
 
 CMake 配置阶段默认会联网拉取第三方依赖（KVClient 的 `fmt`/`spdlog`/`zlib` 及 Mooncake 的 `yalantinglibs`），请确保构建节点具备网络访问或已配置镜像源（如 Mooncake 支持通过 `ASCEND_GITHUB_MIRROR_URLS` 指定 GitHub 镜像前缀）。
 
-## 2. 编译 KVClient 和 Mooncake
+## 2. 编译 Mooncake 和 KVClient
 
-先编译 KVClient SDK，Mooncake 在配置和链接阶段需要其头文件与 `libkv_client.so`。KVClient 的传输 Provider 在编译期通过 `-DBUILD_KV_CLIENT_PROVIDER_*` 选择（下文示例开启 `FAKE`；使用 `AICPU` 或 `AIV` 时的编译参数与附加依赖见 [KVClient 构建环境](../../en/guide/kv-test.md#build-and-environment)）：
+### 2.1 编译 Mooncake
 
-```bash
-cmake -S "$SDK_SRC" -B "$SDK_BUILD" -G Ninja \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DRUNTIME_ENVIRONMENT=ascend \
-  -DASCEND_ROOT="$ASCEND_ROOT" \
-  -DBUILD_KV_CLIENT_PROVIDER_FAKE=ON \
-  -DBUILD_KV_CLIENT_PROVIDER_AICPU=OFF \
-  -DBUILD_KV_CLIENT_PROVIDER_AIV=OFF \
-  -DBUILD_UNIT_TESTS=OFF
-cmake --build "$SDK_BUILD" --target kv_client --parallel 8
-```
-
-Mooncake 接入 KVClient 需要开启 `STORE_USE_KVCLIENT=ON`，并指定 `KVCLIENT_INCLUDE_DIR` 与 `KVCLIENT_LIBRARY`。以下为使用 C++ Store 与 Ascend Direct 的编译示例；若已有部署启用了其他传输后端或元数据服务，可沿用原有构建选项并补齐上述配置（以及 `-DBUILD_SHARED_LIBS=ON`），各选项及依赖要求详见 [Mooncake 源码构建文档](https://github.com/nrj868/Mooncake/blob/develop/docs/source/getting_started/build.md)：
+按部署所需的传输后端和元数据服务配置编译 Mooncake。以下示例使用 C++ Store、Ascend Direct 和动态库。[Mooncake 源码构建文档](https://github.com/nrj868/Mooncake/blob/develop/docs/source/getting_started/build.md)
 
 ```bash
 cmake -S "$MC_SRC" -B "$MC_BUILD" -G Ninja \
@@ -102,16 +90,40 @@ cmake -S "$MC_SRC" -B "$MC_BUILD" -G Ninja \
   -DUSE_TENT=OFF -DUSE_ETCD=OFF -DUSE_REDIS=OFF \
   -DYLT_ENABLE_IBV=OFF -DENABLE_DEBUG_SYMBOLS=OFF \
   -DBUILD_UNIT_TESTS=OFF -DBUILD_BENCHMARK=OFF -DBUILD_EXAMPLES=OFF \
-  -DCMAKE_POLICY_DEFAULT_CMP0169=OLD -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
-  -DSTORE_USE_KVCLIENT=ON \
-  -DKVCLIENT_INCLUDE_DIR="$SDK_SRC/include" \
-  -DKVCLIENT_LIBRARY="$SDK_BUILD/src/libkv_client.so"
+  -DCMAKE_POLICY_DEFAULT_CMP0169=OLD -DCMAKE_POLICY_VERSION_MINIMUM=3.5
 cmake --build "$MC_BUILD" --target mooncake_master store engine --parallel 8
+```
+
+### 2.2 编译 KVClient 和 Mooncake 插件
+
+开启 `BUILD_MOONCAKE_PLUGIN`，将 `MOONCAKE_PLUGIN_INCLUDE_DIR` 设为 `external_store_plugin.h` 所在目录。
+
+| Mooncake 来源 | 头文件目录 |
+| --- | --- |
+| 第 2.1 节使用的源码 | `$MC_SRC/mooncake-store/include/storage/external` |
+| 原生安装 | `<Mooncake 安装前缀>/include/mooncake_store` |
+| 带 Store 的 Python wheel | `<site-packages>/mooncake/include` |
+
+下例使用源码中的头文件并启用 `FAKE` Provider。`AICPU` 和 `AIV` 的编译选项与依赖见 [KVClient 构建环境](../../en/guide/kv-test.md#build-and-environment)。
+
+```bash
+cmake -S "$SDK_SRC" -B "$SDK_BUILD" -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DBUILD_MOONCAKE_PLUGIN=ON \
+  -DMOONCAKE_PLUGIN_INCLUDE_DIR="$MC_SRC/mooncake-store/include/storage/external" \
+  -DRUNTIME_ENVIRONMENT=ascend \
+  -DASCEND_ROOT="$ASCEND_ROOT" \
+  -DBUILD_KV_CLIENT_PROVIDER_FAKE=ON \
+  -DBUILD_KV_CLIENT_PROVIDER_AICPU=OFF \
+  -DBUILD_KV_CLIENT_PROVIDER_AIV=OFF \
+  -DBUILD_UNIT_TESTS=OFF
+cmake --build "$SDK_BUILD" --parallel 8
+cmake --install "$SDK_BUILD" --component ucm --prefix "$CODE_ROOT/install"
 ```
 
 ## 3. 更新 Python 环境中的 Mooncake 包
 
-以下步骤用于**原地更新已安装 `mooncake-transfer-engine` 的 Python 环境**，将本次编译的 Python 扩展、Mooncake 动态库、`mooncake_master` 以及三个 KVClient SDK 动态库安装到同一目录，并通过 `patchelf` 将 `RPATH` 设为 `$ORIGIN`。若第 2 节调整了 Mooncake 构建选项，请参考 Mooncake 文档并按实际编译产物调整下方 `artifacts` 中的 Mooncake 库列表：
+以下步骤用于**原地更新已安装 `mooncake-transfer-engine` 的 Python 环境**，将本次编译的 Python 扩展、Mooncake 动态库、`mooncake_master` 安装到同一目录，并通过 `patchelf` 将 `RPATH` 设为 `$ORIGIN`。若第 2.1 节调整了 Mooncake 构建选项，请参考 Mooncake 文档并按实际编译产物调整下方 `artifacts` 中的 Mooncake 库列表：
 
 ```bash
 MC_PY_DIR="$("$PYTHON" -c 'import sysconfig; print(sysconfig.get_path("platlib") + "/mooncake")')"
@@ -126,9 +138,6 @@ artifacts=(
   "$MC_BUILD/mooncake-transfer-engine/src/transport/ascend_transport/ascend_transport.so"
   "$MC_BUILD/mooncake-store/src/libmooncake_store.so"
   "$MC_BUILD/mooncake-store/src/mooncake_master"
-  "$SDK_BUILD/src/libkv_client.so"
-  "$SDK_BUILD/src/libkv_transport.so"
-  "$SDK_BUILD/metrics/libkv_metrics.so"
 )
 
 (
@@ -144,7 +153,7 @@ artifacts=(
 )
 ```
 
-校验安装：使用同一个 Python 解释器导入 Store，核对进程实际映射的动态库路径：
+使用同一个 Python 解释器检查 Mooncake 的安装路径。
 
 ```bash
 "$PYTHON" - <<'PY'
@@ -153,15 +162,14 @@ from mooncake import _store, engine
 from mooncake.store import MooncakeDistributedStore
 
 print(_store.__file__, engine.__file__, sep="\n")
-names = {"libmooncake_store.so", "libkv_client.so", "libkv_transport.so", "libkv_metrics.so"}
 paths = {line.split()[-1] for line in Path("/proc/self/maps").read_text().splitlines()}
 for path in sorted(paths):
-    if Path(path).name in names:
+    if Path(path).name == "libmooncake_store.so":
         print(path)
 PY
 ```
 
-输出的 `_store`、`engine`、`libmooncake_store.so` 以及三个 `libkv_*.so` 均应位于 `$MC_PY_DIR` 目录下。
+输出路径应位于 `$MC_PY_DIR` 目录下。客户端在第 5 节初始化 Store 时加载 KVClient 插件。
 
 ## 4. 配置 KVClient
 
@@ -231,9 +239,11 @@ client.namespace_value_sizes=default:4096
 Mooncake Master 可沿用原有的启动方式、监听地址和端口。
 将以下环境变量加入**创建进程内 Mooncake Client（`RealClient`）的推理进程启动脚本**中；多节点部署时须传递给每个 worker（若采用独立 Store Client 守护进程配合 IPC `DummyClient` 的部署形态，则须配置在独立 Store Client 守护进程侧）：
 
+第 2.2 节将插件和三个 SDK 依赖库一起安装到 `$CODE_ROOT/install/` 下的平台库目录。将 `MC_EXTERNAL_STORE_PLUGIN` 设为插件在该 worker 上的实际绝对路径。下例的 `CMAKE_INSTALL_LIBDIR` 为 `lib`，若配置为 `lib64` 等其他目录，请使用对应路径。
+
 ```bash
 export SDK_CONFIG="${SDK_CONFIG:-$HOME/kvclient-mooncake/run/kvclient.conf}"  # 替换为该 worker 上的实际路径
-export MC_EXTERNAL_STORE_BACKEND=kvclient
+export MC_EXTERNAL_STORE_PLUGIN="${CODE_ROOT:-$HOME/kvclient-mooncake}/install/lib/libkvclient_mooncake_plugin.so"
 export MC_EXTERNAL_STORE_OPTIONS="{\"config_path\":\"$SDK_CONFIG\"}"
 ```
 
@@ -255,7 +265,7 @@ fi
 
 1. **检查初始化日志**：启动推理服务并完成 Mooncake Store 初始化后，确认 worker 日志中出现外部后端初始化成功的记录，且无配置加载或内存注册报错：
    ```text
-   External store backend initialized successfully: kvclient
+   Initialized external store: .../libkvclient_mooncake_plugin.so
    ```
 2. **验证缓存卸载与读回**：
    - 发送推理请求触发 KV Cache 写入；若采用第 4 节的 `FAKE` 示例，可执行 `find "$FAKE_STORE_DIR" -type f -name '*.bin'`，确认在 `asu-<gnsid>/` 子目录下生成了以 `<16位十六进制哈希>.bin` 命名的缓存对象文件。

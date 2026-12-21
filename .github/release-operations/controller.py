@@ -33,8 +33,9 @@ from presentation import (
     report_result,
     update_attention,
 )
-from requirements_project import sync_requirements_project
+from requirements_project import requirements_view_urls, sync_requirements_project
 from syntax import (
+    PENDING_REQUIREMENTS,
     OperationError,
     bind_entries,
     clear_pending_requirements,
@@ -183,6 +184,7 @@ class Controller(
         self._repository_labels = None
         self._checklists = {}
         self._milestone_items = {}
+        self._requirements_views = None
         self._archives = {}
         try:
             yield
@@ -561,6 +563,20 @@ class Controller(
         report_result("Release plan applied", result)
         return state
 
+    def requirements_view(self, version):
+        project = self.config.get("requirements_project")
+        if not project:
+            return None
+        if self._requirements_views is None:
+            try:
+                self._requirements_views = requirements_view_urls(
+                    self.api, project["id"]
+                )
+            except (OperationError, subprocess.TimeoutExpired) as error:
+                print(f"Requirements Project views unavailable: {error}")
+                self._requirements_views = {}
+        return self._requirements_views.get(version)
+
     def refresh_release_body(self, source, state, rows):
         original = source["body"]
         warnings = [
@@ -577,10 +593,10 @@ class Controller(
             print(f"Cannot refresh PR references for #{source['number']}: {error}")
             warnings.append(f"Checklist requires attention · {error}")
             body = original
-        view = self.config.get("requirements_project", {}).get("views", {})
-        patched = release_body(
-            body, state, self.repository, requirements_view=view.get(state["version"])
-        )
+        view = None
+        if f"### {PENDING_REQUIREMENTS}" in body.splitlines():
+            view = self.requirements_view(state["version"])
+        patched = release_body(body, state, self.repository, requirements_view=view)
         _, attention = checklist_region(original, "attention")
         pin_warning = None
         if any(line.startswith(PIN_WARNING_PREFIX) for line in attention.splitlines()):

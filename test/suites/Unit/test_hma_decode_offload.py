@@ -36,6 +36,8 @@ def hma():
         if isinstance(node, ast.ClassDef) and node.name == "UCMDirectConnector"
     )
     direct_methods = {
+        "_skip_failed_load",
+        "_clear_load_failure",
         "has_pending_push_work",
         "has_pending_block_frees",
         "_pin_dump_blocks",
@@ -47,8 +49,12 @@ def hma():
         node
         for node in connector_tree.body
         if isinstance(node, (ast.ClassDef, ast.FunctionDef))
-        and node.name in {"_finished_decode_offload_tokens", "DumpBatch"}
+        and node.name
+        in {"_finished_decode_offload_tokens", "DumpBatch", "UCMWorkerMetadata"}
     ]
+    for node in base_nodes:
+        if getattr(node, "name", None) == "UCMWorkerMetadata":
+            node.bases = []
     base_nodes.extend(
         node
         for node in direct_class.body

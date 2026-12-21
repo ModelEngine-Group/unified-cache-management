@@ -863,26 +863,7 @@ def _raw_builder_candidates(
 
     ascend = _require_mapping(families.get("ascend"), "Ascend Builder family")
     ascend_repositories = _source_repositories(ascend, "Ascend Builder family")
-    ascend_manylinux = _require_string(ascend, "manylinux", "Ascend Builder family")
-    _manylinux_floor(ascend_manylinux)
-    raw_manylinux_by_runtime = ascend.get("manylinux_by_runtime", {})
-    manylinux_by_runtime = _require_mapping(
-        raw_manylinux_by_runtime, "Ascend Builder family manylinux_by_runtime"
-    )
-    for configured_runtime, configured_manylinux in manylinux_by_runtime.items():
-        if (
-            not isinstance(configured_runtime, str)
-            or re.fullmatch(r"cann-[0-9]+\.[0-9]+\.[0-9]+", configured_runtime) is None
-        ):
-            raise ValueError(
-                "Ascend Builder family manylinux_by_runtime has invalid runtime"
-            )
-        if not isinstance(configured_manylinux, str):
-            raise ValueError(
-                f"Ascend Builder family manylinux_by_runtime[{configured_runtime!r}] "
-                "must be a string"
-            )
-        _manylinux_floor(configured_manylinux)
+    baselines = _require_mapping(ascend.get("baselines"), "Ascend Builder baselines")
     seen_ascend: set[tuple[str, str]] = set()
     variant_by_token = {"910b": "a2", "a3": "a3", "950": "a5"}
     for architecture, repository in ascend_repositories.items():
@@ -906,20 +887,19 @@ def _raw_builder_candidates(
                     file=sys.stderr,
                 )
                 continue
-            selected_manylinux = str(
-                manylinux_by_runtime.get(runtime_value, ascend_manylinux)
-            )
-            if match.group("manylinux") != selected_manylinux:
-                continue
             variant = variant_by_token[match.group("variant")]
             python_abi = "cp" + match.group("python").replace(".", "")
+            baseline = baselines.get(python_abi)
+            if not isinstance(baseline, dict) or baseline["manylinux"] != match.group(
+                "manylinux"
+            ):
+                continue
             if not any(
                 accelerator == "ascend"
                 and requested_variant == variant
                 and requested_python == python_abi
                 and requested_architecture == architecture
-                and runtime.cann_match_kind(runtime_value, requested_runtime)
-                is not None
+                and runtime_value == requested_runtime
                 for (
                     accelerator,
                     requested_runtime,
@@ -985,42 +965,11 @@ def _build_for_probe(
         dict(candidate)
         for candidate in candidates
         if candidate["accelerator"] == accelerator
-        and (
-            runtime.cann_match_kind(candidate["accelerator_runtime"], runtime_value)
-            is not None
-            if accelerator == "ascend"
-            else candidate["accelerator_runtime"] == runtime_value
-        )
+        and candidate["accelerator_runtime"] == runtime_value
         and candidate["variant"] == variant
         and candidate["cpu_arch"] == architecture
         and candidate["python_abi"] in {"*", python_abi}
     ]
-    if accelerator == "ascend" and matches:
-        exact = [
-            item
-            for item in matches
-            if runtime.cann_match_kind(item["accelerator_runtime"], runtime_value)
-            == "exact"
-        ]
-        if exact:
-            matches = exact
-        else:
-            latest = max(
-                runtime.parse_cann_version(item["accelerator_runtime"])
-                for item in matches
-            )
-            matches = [
-                item
-                for item in matches
-                if runtime.parse_cann_version(item["accelerator_runtime"]) == latest
-            ]
-    if matches:
-        lowest_floor = min(_manylinux_floor(item["manylinux"]) for item in matches)
-        matches = [
-            item
-            for item in matches
-            if _manylinux_floor(item["manylinux"]) == lowest_floor
-        ]
     if len(matches) != 1:
         detail = [
             f"{item['source_image']}@{item['source_image_digest']} "
@@ -1033,19 +982,9 @@ def _build_for_probe(
             f"found {len(matches)}: {detail}"
         )
     raw = matches[0]
+    build_id = f"{build_group}-{python_abi}-{architecture}"
     if accelerator == "ascend":
-        selection_rule = (
-            "exact version"
-            if runtime.cann_match_kind(raw["accelerator_runtime"], runtime_value)
-            == "exact"
-            else "same-base latest suffix"
-        )
-        print(
-            f"Ascend Builder selection: target {runtime_value}/{variant}/{python_abi} "
-            f"linux/{architecture} -> {raw['source_image']}@{raw['source_image_digest']} "
-            f"({raw['accelerator_runtime']}, {raw['manylinux']}, {selection_rule})",
-            file=sys.stderr,
-        )
+        build_id = f"{build_group}-{python_abi}-{raw['manylinux']}-{architecture}"
     families = _require_mapping(release.get("builder_families"), "Builder families")
     family = _require_mapping(
         families.get(accelerator), f"Builder family {accelerator}"
@@ -1057,7 +996,7 @@ def _build_for_probe(
         raise ValueError(f"Builder family {accelerator}: required_commands is invalid")
     required = required_files(family, variant)
     build: dict[str, object] = {
-        "id": f"{build_group}-{python_abi}-{architecture}",
+        "id": build_id,
         # A UCM Wheel is determined by its native capability, not the Runtime
         # product consuming it.  Keeping this value product-neutral lets vLLM
         # and SGLang share an identical CUDA/CANN build task.
@@ -1095,15 +1034,36 @@ def resolve_probe_builds(
 ) -> list[dict[str, object]]:
     """Resolve raw mirror Builders for already-probed Runtime members."""
 
+    backends = _require_mapping(release.get("backends"), "platform backends")
+    families = _require_mapping(release.get("builder_families"), "Builder families")
+    ascend = _require_mapping(families.get("ascend"), "Ascend Builder family")
+    baselines = _require_mapping(ascend.get("baselines"), "Ascend Builder baselines")
+    build_inputs = {}
+    for probe in probes:
+        backend = _require_string(probe, "backend", "runtime probe")
+        if _require_mapping(backends.get(backend), backend).get("status") == "blocked":
+            continue
+        key = runtime.wheel_capability(probe)
+        if key in build_inputs:
+            continue
+        build_input = dict(probe)
+        accelerator, variant, _ = runtime.wheel_variant(probe)
+        if accelerator == "ascend":
+            abi = str(probe["python_abi"])
+            baseline = baselines.get(abi)
+            if not isinstance(baseline, dict) or variant not in baseline["variants"]:
+                raise ValueError(f"no Ascend build baseline for {variant}/{abi}")
+            build_input["accelerator_runtime"] = baseline["toolkit"]
+        build_inputs[key] = build_input
     required = {
         (
-            runtime.wheel_variant(probe)[0],
-            _require_string(probe, "accelerator_runtime", "runtime probe"),
-            runtime.wheel_variant(probe)[1],
-            _require_string(probe, "python_abi", "runtime probe"),
-            _require_string(probe, "cpu_arch", "runtime probe"),
+            runtime.wheel_variant(item)[0],
+            str(item["accelerator_runtime"]),
+            runtime.wheel_variant(item)[1],
+            str(item["python_abi"]),
+            str(item["cpu_arch"]),
         )
-        for probe in probes
+        for item in build_inputs.values()
     }
     raw_candidates = _raw_builder_candidates(
         release,
@@ -1115,13 +1075,7 @@ def resolve_probe_builds(
         digest_loader=digest_loader,
     )
     builds: dict[str, dict[str, object]] = {}
-    backends = _require_mapping(release.get("backends"), "platform backends")
-    for raw_probe in probes:
-        probe = _require_mapping(raw_probe, "runtime probe")
-        backend = _require_string(probe, "backend", "runtime probe")
-        backend_policy = _require_mapping(backends.get(backend), f"backend {backend}")
-        if backend_policy.get("status") == "blocked":
-            continue
+    for probe in build_inputs.values():
         build = _build_for_probe(probe, raw_candidates, release)
         existing = builds.get(str(build["id"]))
         if existing is not None and existing != build:

@@ -64,7 +64,7 @@ You may directly edit the example file at:
 
 `unified-cache-management/examples/ucm_config_example.yaml`
 
-A minimal configuration looks like this:
+Set `posix_capacity_gb` to the maximum filesystem capacity available to UCM, in GiB, before starting vLLM. For remote storage, we recommend dedicating the filesystem to UCM KV cache and using its full usable capacity.
 
 ```yaml
 ucm_connectors:
@@ -75,8 +75,7 @@ ucm_connectors:
         enabled: true
       storage_backends: "/mnt/test"
       io_direct: false
-      # cache_buffer_capacity_gb: 256
-      # posix_capacity_gb: 1024
+      posix_capacity_gb:  # Fill in before starting vLLM
       use_gdr: false
 enable_event_sync: true
 use_layerwise: true
@@ -117,19 +116,11 @@ Parameters inside `ucm_connector_config`:
 * **io_direct** (optional, default: `false`):  
   Whether to enable direct I/O. For Posix Store, this bypasses the OS page cache when reading/writing files to disk.
 
-* **cache_buffer_capacity_gb** *(optional, default: 256)*  
-  The capacity of the Cache Store host-side buffer in GB.  
-  The default value of 256 GB is sufficient in most cases.  
-  When using models like MLA, make sure `/dev/shm` has enough space,  
-  or set this parameter to a smaller value.  
-  Note: when multiple data-parallel instances run on the same node,  
-  each creates its own Cache Store buffer.
+* **cache_rank_capacity_gb** (optional)
+  Cache2 host budget in GiB per vLLM worker. KV defaults to 10 on A3, 50 on A5, and 20 on A2, CUDA and other devices. EC defaults to 3 on all devices.
+  The store receives this value multiplied by its local worker count.
 
-* **posix_capacity_gb** *(optional, default: 0)*  
-  The maximum storage capacity in GB for the Posix Store.  
-  When set to a value greater than 0, garbage collection (GC) is enabled  
-  and will recycle disk space when the threshold is reached.  
-  When set to 0 (default), no capacity limit or GC is applied.
+* **posix_capacity_gb** is required with `Cache|Posix` or `Posix` in vLLM `UCMConnector`. By default, garbage collection starts when estimated KV cache usage reaches 70% of the configured capacity. Set `0` to disable capacity-based GC.
 
 * **posix_io_engine** *(optional, default: "psync")*  
   I/O engine type for the Posix Store. Supported values: `"psync"` (pread/pwrite), `"aio"` (libaio).
@@ -219,8 +210,7 @@ ucm_connectors:
         enabled: true
       storage_backends: "/mnt/test"
       io_direct: false
-      # cache_buffer_capacity_gb: 256
-      # posix_capacity_gb: 1024
+      posix_capacity_gb:  # Fill in before starting vLLM
       use_gdr: false
 enable_event_sync: true
 use_layerwise: true

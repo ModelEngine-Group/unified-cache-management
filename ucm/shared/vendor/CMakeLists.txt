@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 include(dep-fmt.cmake)
 include(dep-spdlog.cmake)
 include(dep-pybind11.cmake)

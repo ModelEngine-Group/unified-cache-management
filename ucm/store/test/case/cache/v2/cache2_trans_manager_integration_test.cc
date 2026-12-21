@@ -21,6 +21,9 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  * SOFTWARE.
  * */
+#include <chrono>
+#include <cstring>
+#include <thread>
 #include "cache/v2/buffer_manager.h"
 #include "cache/v2/trans_manager.h"
 #include "detail/data_generator.h"
@@ -88,6 +91,91 @@ TEST_F(UCCache2TransManagerIntegrationTest, DumpThenLoad)
     ASSERT_EQ(s, UC::Status::OK());
     ASSERT_EQ(data1.Compare(data2), 0);
     finish.Wait();
+}
+
+TEST_F(UCCache2TransManagerIntegrationTest, OverwriteDumpUpdatesCachedData)
+{
+    using namespace UC::Cache2;
+    UC::Test::Detail::MockStore backend;
+    std::atomic<size_t> dumpCount{0};
+    EXPECT_CALL(backend, Dump).Times(2).WillRepeatedly(testing::Invoke([&] {
+        dumpCount.fetch_add(1, std::memory_order_release);
+        return NextId();
+    }));
+    UC::Latch finishFirst{};
+    finishFirst.Up();
+    UC::Latch finishSecond{};
+    finishSecond.Up();
+    std::atomic<size_t> waitCount{0};
+    EXPECT_CALL(backend, Wait).Times(2).WillRepeatedly(testing::Invoke([&] {
+        if (waitCount.fetch_add(1, std::memory_order_relaxed) == 0) {
+            finishFirst.Done();
+        } else {
+            finishSecond.Done();
+        }
+        return UC::Status::OK();
+    }));
+
+    Config config;
+    config.localRankSize = 1;
+    config.fallbackNumaRank = 0;
+    config.storeBackend = &backend;
+    constexpr size_t tensorSize = 32768;
+    config.tensorSizes = {tensorSize};
+    config.shardSize = tensorSize;
+    config.blockSize = config.shardSize;
+    config.deviceId = 0;
+    config.bufferCapacity = config.shardSize * 2049;
+    config.uniqueId = rd.RandomString(10);
+
+    BufferManager<> buffer;
+    ASSERT_EQ(buffer.Setup(config), UC::Status::OK());
+    TransManager<> transMgr;
+    ASSERT_EQ(transMgr.Setup(config, buffer.GetTransBuffer()), UC::Status::OK());
+
+    const auto block = UC::Test::Detail::TypesHelper::MakeBlockIdRandomly();
+    UC::Test::Detail::DataGenerator data1{1, config.blockSize};
+    data1.Generate();
+    std::memset(data1.Buffer(), 0x11, data1.Size());
+    UC::Detail::TaskDesc desc1;
+    desc1.brief = "DumpFirst";
+    desc1.push_back(UC::Detail::Shard{block, 0, {data1.Buffer()}});
+    auto handle1 = transMgr.Submit({Task::Type::DUMP, desc1});
+    ASSERT_TRUE(handle1.HasValue());
+    ASSERT_EQ(transMgr.Wait(handle1.Value()), UC::Status::OK());
+    finishFirst.Wait();
+
+    // BackendWaitStage releases the first dump's slot handle shortly after backend.Wait returns.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    UC::Test::Detail::DataGenerator data2{1, config.blockSize};
+    data2.Generate();
+    std::memset(data2.Buffer(), 0x22, data2.Size());
+    ASSERT_NE(data1.Compare(data2), 0);
+    while (dumpCount.load(std::memory_order_acquire) < 2 &&
+           std::chrono::steady_clock::now() < deadline) {
+        UC::Detail::TaskDesc desc2;
+        desc2.brief = "DumpOverwrite";
+        desc2.push_back(UC::Detail::Shard{block, 0, {data2.Buffer()}});
+        auto handle2 = transMgr.Submit({Task::Type::DUMP, desc2});
+        ASSERT_TRUE(handle2.HasValue());
+        ASSERT_EQ(transMgr.Wait(handle2.Value()), UC::Status::OK());
+        if (dumpCount.load(std::memory_order_acquire) < 2) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+    ASSERT_EQ(dumpCount.load(std::memory_order_acquire), 2);
+    ASSERT_TRUE(finishSecond.WaitFor(5000));
+
+    UC::Test::Detail::DataGenerator loaded{1, config.blockSize};
+    loaded.Generate();
+    std::memset(loaded.Buffer(), 0x00, loaded.Size());
+    UC::Detail::TaskDesc loadDesc;
+    loadDesc.brief = "LoadAfterOverwrite";
+    loadDesc.push_back(UC::Detail::Shard{block, 0, {loaded.Buffer()}});
+    auto loadHandle = transMgr.Submit({Task::Type::LOAD, loadDesc});
+    ASSERT_TRUE(loadHandle.HasValue());
+    ASSERT_EQ(transMgr.Wait(loadHandle.Value()), UC::Status::OK());
+    ASSERT_EQ(data2.Compare(loaded), 0);
 }
 
 TEST_F(UCCache2TransManagerIntegrationTest, BackendNotFoundIsPreserved)

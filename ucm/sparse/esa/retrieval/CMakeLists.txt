@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 # 添加编译目标
 pybind11_add_module(retrieval_backend cpy/retrieval_backend.cpp)
 

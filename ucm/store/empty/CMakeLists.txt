@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 file(GLOB_RECURSE UCM_EMPTY_STORE_CC_SOURCE_FILES "./cc/*.cc")
 add_library(emptystore SHARED ${UCM_EMPTY_STORE_CC_SOURCE_FILES})
 target_include_directories(emptystore PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/cc)

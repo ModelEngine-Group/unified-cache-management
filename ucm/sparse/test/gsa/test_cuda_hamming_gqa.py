@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 import torch
 
 from ucm.sparse.gsa_on_device.csrc.cuda.ham_dist import hamming

@@ -1,3 +1,5 @@
+// Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 #include "hamming_dist_top_k_tiling.h"
 #include "hamming_dist_top_k.h"
 #include "hamming_dist_top_k_split.h"

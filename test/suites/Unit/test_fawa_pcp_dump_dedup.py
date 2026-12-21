@@ -295,7 +295,7 @@ def _run_wait_for_save(owner_rank, owner_size, *, wa_block_wise):
         file_size={"FA": 1, "WA": 1},
         _get_connector_metadata=lambda: metadata,
         _reap_dump_batches=lambda: None,
-        _register_dump_batch=lambda req_ids, tasks, batch_id: connector._dump_batches.append(
+        _register_dump_batch=lambda req_ids, tasks, batch_id, **_kwargs: connector._dump_batches.append(
             NS(request_ids=req_ids, tasks=tasks, dump_batch_id=batch_id)
         ),
         _extract_fa_ptr=extract_fa,
@@ -385,7 +385,12 @@ def test_fawa_preempted_request_finished_before_next_schedule(owns_dump):
         _async_dump_req_ids={"aborted"},
         _gpu_block_pool=None,
     )
-    for name in ("request_finished", "request_finished_all_groups", "_pin_dump_blocks"):
+    for name in (
+        "request_finished",
+        "request_finished_all_groups",
+        "_pin_dump_blocks",
+        "_clear_load_failure",
+    ):
         method = _load_class_method(UCM_PATH, "UCMDirectConnector", name)
         setattr(scheduler, name, types.MethodType(method, scheduler))
 
@@ -464,7 +469,12 @@ def test_preempted_fawa_dump_cannot_send_after_receive(cancel_before_load_comple
         _async_dump_req_ids=set(old_dump_ids),
         _gpu_block_pool=None,
     )
-    for name in ("request_finished", "request_finished_all_groups", "_pin_dump_blocks"):
+    for name in (
+        "request_finished",
+        "request_finished_all_groups",
+        "_pin_dump_blocks",
+        "_clear_load_failure",
+    ):
         method = _load_class_method(UCM_PATH, "UCMDirectConnector", name)
         setattr(scheduler, name, types.MethodType(method, scheduler))
     metadata = methods["build_connector_meta"](

@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 # Build and install ucm_custom_ops so that in Python you can:
 #   import ucm_custom_ops
 #   torch.ops._C_ucm.npu_reshape_and_cache_bnsd(...)

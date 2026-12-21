@@ -10,6 +10,7 @@ file(GLOB KV_TEST_SOURCE_FILES CONFIGURE_DEPENDS
 add_executable(kv.test ${KV_TEST_SOURCE_FILES})
 target_include_directories(kv.test PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/common/utils
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/common/layout
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/common/ds
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/common
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/client
@@ -22,3 +23,10 @@ target_link_libraries(kv.test PRIVATE
     gtest
 )
 gtest_discover_tests(kv.test)
+
+if(TARGET kvclient_mooncake_plugin AND BUILD_KV_CLIENT_PROVIDER_FAKE AND RUNTIME_ENVIRONMENT STREQUAL "simu")
+    set(MOONCAKE_BUILD_DIR "" CACHE PATH "Matching Mooncake Store build for the plugin integration test")
+    if(MOONCAKE_BUILD_DIR)
+        add_subdirectory(mooncake)
+    endif()
+endif()

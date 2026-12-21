@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 function(find_reachable_git_url OUT_REACHABLE_URL IN_URL_LIST)
     find_program(GIT_EXECUTABLE git)
     if(NOT GIT_EXECUTABLE)

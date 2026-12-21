@@ -30,6 +30,8 @@ Select the engine, version and environment below to display its complete integra
 
 Prepare two available devices for `--tensor-parallel-size 2` and a matching host driver. Place the `Qwen/Qwen2.5-14B-Instruct` model files in `<path_to_your_models>` on the host and prepare a writable `<path_to_your_storage>` cache directory. Both images mount these at `/workspace/model` and `/workspace/storage`, with `/workspace` as the working directory.
 
+Both Docker commands below set the soft and hard limits for open file descriptors to `1048576` per process. In the container shell that will start vLLM, check the soft and hard limits with `ulimit -Sn` and `ulimit -Hn`, respectively. For a multi-node deployment, apply the setting when creating the container on each node. If the host ceiling is lower or your workload needs a higher limit, see [File descriptor exhaustion](../../reference/troubleshooting.md#open-file-limit).
+
 ### Choose an image
 
 === "Standard vLLM image"
@@ -45,6 +47,7 @@ Prepare two available devices for `--tensor-parallel-size 2` and a matching host
     ```bash
     docker pull --platform {{ docker_platform }} "{{ standard_image }}"
     docker run --rm -it \
+        --ulimit nofile=1048576:1048576 \
         --platform {{ docker_platform }} \
         --entrypoint /bin/bash \
         --workdir /workspace \
@@ -93,6 +96,7 @@ Prepare two available devices for `--tensor-parallel-size 2` and a matching host
     ```bash
     docker pull --platform {{ docker_platform }} "{{ image }}"
     docker run --rm -it \
+        --ulimit nofile=1048576:1048576 \
         --platform {{ docker_platform }} \
         --entrypoint /bin/bash \
         --workdir /workspace \
@@ -134,14 +138,16 @@ ucm_connectors:
     ucm_connector_config:
       store_pipeline: "Cache|Posix"
       storage_backends: /workspace/storage
-      posix_capacity_gb: 10240
+      posix_capacity_gb:  # Fill in before starting vLLM
       posix_io_engine: "psync"
       posix_data_trans_concurrency: 128
 enable_metrics: true
 YAML
 ```
 
-The Cache and Posix settings follow the repository example, with the storage path matched to the container mount. Host cache capacity is not overridden; see the effective defaults in [Configuration parameters](../../reference/config-parameters.md). `enable_metrics: true` supports the metrics check below.
+Set `posix_capacity_gb` to the maximum filesystem capacity available to UCM, in GiB, before starting vLLM. By default, garbage collection starts when estimated KV cache usage reaches 70% of that capacity. For remote storage, we recommend dedicating the filesystem to UCM KV cache and using its full usable capacity.
+
+See [Configuration parameters](../../reference/config-parameters.md) for host cache defaults. `enable_metrics: true` supports the metrics check below.
 
 ### Start the server {#vllm-start-the-server}
 
@@ -265,6 +271,8 @@ Prepare two available devices for `--tensor-parallel-size 2` and a matching host
 
     #### Install UCM inside the container {#vllm-ascend-wheel}
 
+    For releases offering `cann-a2`, `cann-a3` and `cann-a5`, choose the extra for your chip. For example, replace either `uc-manager[cann910-a3]` or `uc-manager[cann921-a3]` with `uc-manager[cann-a3]`. Upgrade in a fresh virtual environment because both backend packages install files under `ucm/`. For older pinned releases, use the command shown for that release.
+
     After entering the container, install the matching UCM backend<span data-requires="toolkit" hidden> and Toolkit</span> with the following commands. See the [Toolkit guide](../../toolkit/index.md) for tool usage.
 
     <div data-command-template markdown="1">
@@ -348,14 +356,16 @@ ucm_connectors:
     ucm_connector_config:
       store_pipeline: "Cache|Posix"
       storage_backends: /workspace/storage
-      posix_capacity_gb: 10240
+      posix_capacity_gb:  # Fill in before starting vLLM
       posix_io_engine: "psync"
       posix_data_trans_concurrency: 128
 enable_metrics: true
 YAML
 ```
 
-The Cache and Posix settings follow the repository example, with the storage path matched to the container mount. Host cache capacity is not overridden; see the effective defaults in [Configuration parameters](../../reference/config-parameters.md). `enable_metrics: true` supports the metrics check below.
+Set `posix_capacity_gb` to the maximum filesystem capacity available to UCM, in GiB, before starting vLLM. By default, garbage collection starts when estimated KV cache usage reaches 70% of that capacity. For remote storage, we recommend dedicating the filesystem to UCM KV cache and using its full usable capacity.
+
+See [Configuration parameters](../../reference/config-parameters.md) for host cache defaults. `enable_metrics: true` supports the metrics check below.
 
 ### Start the server {#vllm-ascend-start-the-server}
 

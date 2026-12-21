@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 """UCM implementation of SGLang's direct L1 external-cache linker.
 
 This module owns the SGLang side only: it materializes device-pool views,
@@ -8,11 +10,12 @@ layer-ready and completion queues. Store setup and I/O stay in the adapter.
 from __future__ import annotations
 
 import hashlib
+import logging
 import threading
 import time
 from collections import OrderedDict, deque
 from concurrent.futures import Future
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from queue import Empty, Queue
 from typing import Any
 
@@ -31,17 +34,26 @@ from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
 from sglang.srt.runtime_context import get_model, get_parallel
 from sglang.srt.utils import freeze_gc, get_device_module
 
+from ucm.integration.sglang.metrics import (
+    LinkerOperation,
+    _record_interface_duration,
+    create_metrics_logger,
+    finish_timing,
+    record_metrics,
+    shutdown_metrics_logger,
+    start_timing,
+)
 from ucm.integration.sglang.ucm_direct_store_adapter import (
     UcmDirectStoreAdapter,
     UcmLayerTransfer,
     UcmPoolMetadata,
 )
-from ucm.logger import init_logger
 
-logger = init_logger(__name__)
+logger = logging.getLogger(__name__)
 device_module = get_device_module()
 _LOOKUP_PROGRESS_MAX_REQUESTS = 128
 _OFFLOAD_POLL_INTERVAL_S = 0.005
+_LAYERWISE_POLL_INTERVAL_S = 0.001
 
 
 def _pool_group_name(pools: tuple[str, ...], shard_bytes: int, shard_count: int) -> str:
@@ -91,6 +103,20 @@ class _PendingOffload:
     transfers: list[UcmLayerTransfer]
     ready_events: list[object]
     result: bool | None = None
+    observation: LinkerOperation | None = None
+    timings: dict = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class _NodeAck:
+    receipt: Future[bool]
+
+
+@dataclass(frozen=True)
+class _LayerPut:
+    save_index: int
+    layer_id: int
+    ready_event: object
 
 
 @dataclass
@@ -98,6 +124,7 @@ class _PrefetchLoad:
     transfers: list[PoolTransfer]
     ready_events: list[object]
     future: Future[bool]
+    observation: LinkerOperation | None = None
 
 
 class UcmDirectLinker(UnifiedCacheLinker):
@@ -118,6 +145,8 @@ class UcmDirectLinker(UnifiedCacheLinker):
         adapter: UcmDirectStoreAdapter | None = None,
     ):
         del server_args
+        self._metrics_logger = None
+        self._metrics_enabled = False
         self.forward_stream = forward_stream
         self.page_size = params.page_size
         self._kv_allocator = params.token_to_kv_pool_allocator
@@ -138,7 +167,9 @@ class UcmDirectLinker(UnifiedCacheLinker):
         # Scheduler-owned state; workers receive batches through _load_queue.
         self._pending_loads: dict[str, list[PoolTransfer]] = {}
         self._load_queue: Queue[
-            tuple[int, dict[str, list[PoolTransfer]], list[object]]
+            tuple[
+                int, dict[str, list[PoolTransfer]], list[object], LinkerOperation | None
+            ]
             | _PrefetchLoad
             | None
         ] = Queue()
@@ -147,10 +178,13 @@ class UcmDirectLinker(UnifiedCacheLinker):
             UnifiedCacheLinker, "finish_layer_wise_loading"
         )
         self._load_results: dict[int, Future[bool]] = {}
-        self._offload_queue: Queue[tuple[list[PoolTransfer], list[object]] | None] = (
-            Queue()
-        )
-        self._offload_results: Queue[bool] = Queue()
+        self._offload_queue: Queue[
+            tuple[list[PoolTransfer], list[object], LinkerOperation | None]
+            | _LayerPut
+            | _NodeAck
+            | None
+        ] = Queue()
+        self._offload_results = Queue()
         self._lookup_progress: OrderedDict[str, _LookupProgress] = OrderedDict()
 
         self._tp_rank = 0
@@ -158,6 +192,8 @@ class UcmDirectLinker(UnifiedCacheLinker):
         self._tp_size = parallel.tp_size
         self._dp_rank = int(getattr(parallel, "dp_rank", None) or 0)
         self._attn_dp_rank = int(getattr(parallel, "attn_dp_rank", None) or 0)
+        self._attn_cp_rank = params.attn_cp_rank
+        self._attn_cp_size = params.attn_cp_size
         tp_group = params.attn_tp_cache_group or params.tp_cache_group
         if torch.distributed.is_available() and torch.distributed.is_initialized():
             self._tp_rank = torch.distributed.get_rank(group=tp_group)
@@ -167,9 +203,51 @@ class UcmDirectLinker(UnifiedCacheLinker):
         self._log_pool_topology()
         try:
             self.adapter = adapter or self._create_adapter(params, extra_config)
+            self._init_metrics(params, extra_config)
             self.adapter.register_device_pools(self._pool_metadata())
-            self._select_store_ranks(tp_group, params.attn_cp_size)
+            self._select_store_ranks(tp_group, self._attn_cp_size)
+            self.layer_done_counter = LayerWiseLoadCounter(self.num_layers)
+            if PoolName.MAMBA in self.pools:
+                register = getattr(
+                    params.req_to_token_pool, "register_layer_transfer_counter", None
+                )
+                if callable(register):
+                    register(self.layer_done_counter)
+                elif not callable(
+                    getattr(self._kv_cache, "register_layer_transfer_counter", None)
+                ):
+                    raise RuntimeError(
+                        "SGLang provides no layer transfer counter registration"
+                    )
+                # New SGLang registers the KV pool in its cache registry after
+                # constructing the linker, including Mamba layer-router setup.
+
+            self._load_thread = threading.Thread(
+                target=self._load_worker,
+                daemon=True,
+                name=f"ucm-load-tp{self._tp_rank}",
+            )
+            self._offload_thread = threading.Thread(
+                target=self._offload_worker,
+                daemon=True,
+                name=f"ucm-offload-tp{self._tp_rank}",
+            )
+            self._load_thread.start()
+            self._offload_thread.start()
         except Exception:
+            for thread_name, queue in (
+                ("_load_thread", self._load_queue),
+                ("_offload_thread", self._offload_queue),
+            ):
+                thread = getattr(self, thread_name, None)
+                if thread is not None and thread.is_alive():
+                    queue.put(None)
+                    thread.join()
+            try:
+                if hasattr(self, "adapter"):
+                    self.adapter.close()
+            finally:
+                shutdown_metrics_logger(self._metrics_logger)
             logger.exception(
                 "UCM linker initialization failed: layers=%d tp=%d/%d replicated=%s.",
                 self.num_layers,
@@ -179,32 +257,43 @@ class UcmDirectLinker(UnifiedCacheLinker):
             )
             raise
 
-        self.layer_done_counter = LayerWiseLoadCounter(self.num_layers)
-        if PoolName.MAMBA in self.pools:
-            register = getattr(
-                params.req_to_token_pool, "register_layer_transfer_counter", None
+    def _init_metrics(self, params, extra_config):
+        launch_config = dict(getattr(self.adapter, "launch_config", {}))
+        for key in ("enable_metrics", "metrics_config_path"):
+            if key in (extra_config or {}):
+                launch_config[key] = extra_config[key]
+        parallel = get_parallel()
+        dp_attention = getattr(parallel, "enable_dp_attention", False)
+        self._metrics_logger = create_metrics_logger(
+            enabled=getattr(params, "enable_metrics", False),
+            integration="linker",
+            store_pipeline=getattr(self.adapter, "store_pipeline", None),
+            model_name=getattr(get_model(), "model_path", ""),
+            rank_labels={
+                # Attention DP ranks name the cache replica; plain DP keeps the
+                # worker rank, matching UnifiedCacheStore and SGLang metrics.
+                "dp_rank": self._attn_dp_rank if dp_attention else self._dp_rank,
+                "tp_rank": parallel.attn_tp_rank if dp_attention else parallel.tp_rank,
+                "pp_rank": parallel.pp_rank,
+            },
+            launch_config=launch_config,
+        )
+        self._metrics_enabled = self._metrics_logger is not None
+        self.adapter.metrics_enabled = self._metrics_enabled
+        if self._metrics_enabled:
+            # Initialize counter series so queue-depth differences and zero-error
+            # rates exist before the first completion, without fabricating samples.
+            record_metrics(
+                {
+                    item["name"]: 0
+                    for item in self._metrics_logger.config.get("counter", [])
+                    if item["name"].startswith("linker_")
+                }
             )
-            if callable(register):
-                register(self.layer_done_counter)
-            elif not callable(
-                getattr(self._kv_cache, "register_layer_transfer_counter", None)
-            ):
-                raise RuntimeError(
-                    "SGLang provides no layer transfer counter registration"
-                )
-            # New SGLang registers the KV pool in its cache registry after
-            # constructing the linker, including Mamba layer-router setup.
 
-        self._load_thread = threading.Thread(
-            target=self._load_worker, daemon=True, name=f"ucm-load-tp{self._tp_rank}"
-        )
-        self._offload_thread = threading.Thread(
-            target=self._offload_worker,
-            daemon=True,
-            name=f"ucm-offload-tp{self._tp_rank}",
-        )
-        self._load_thread.start()
-        self._offload_thread.start()
+    def _record_metrics(self, **values):
+        if self._metrics_enabled:
+            record_metrics({f"linker_{key}": value for key, value in values.items()})
 
     def _select_store_ranks(self, tp_group: Any, attn_cp_size: int) -> None:
         """Find shared-Cache peers for lookup deduplication and dump partitioning."""
@@ -415,14 +504,17 @@ class UcmDirectLinker(UnifiedCacheLinker):
 
     def _log_pool_topology(self) -> None:
         logger.info(
-            "UCM device-pool topology: layers=%d page_size=%d pools=%d bundles=%d "
-            "tp=%d/%d replicated=%s.",
+            "UCM device-pool topology: linker=%s layers=%d page_size=%d pools=%d "
+            "bundles=%d tp=%d/%d cp=%d/%d replicated=%s.",
+            type(self).__name__,
             self.num_layers,
             self.page_size,
             len(self.pools),
             len(self._bundles),
             self._tp_rank,
             self._tp_size,
+            self._attn_cp_rank,
+            self._attn_cp_size,
             self.pool_group.rank_replicated,
         )
         for bundle in self._bundles:
@@ -550,12 +642,14 @@ class UcmDirectLinker(UnifiedCacheLinker):
                         )
                     prepared_locations.append(locations_by_pool[entry.name])
 
+                page_count = len(page_keys)
+
                 def build_addresses(
                     layer_index,
                     rows=None,
                     bundle=bundle,
                     locations=tuple(prepared_locations),
-                    page_count=len(page_keys),
+                    page_count=page_count,
                 ):
                     layer = bundle.layers[layer_index]
                     if rows is None:
@@ -583,7 +677,7 @@ class UcmDirectLinker(UnifiedCacheLinker):
                     addresses = np.empty(
                         (
                             len(bundle.layers),
-                            len(page_keys),
+                            page_count,
                             len(bundle.tensor_size_list),
                         ),
                         dtype=np.uint64,
@@ -610,6 +704,7 @@ class UcmDirectLinker(UnifiedCacheLinker):
     def _expand(self, transfers: list[PoolTransfer], **kwargs) -> list[PoolTransfer]:
         return self.pool_group.resolve_transfers(transfers, **kwargs)
 
+    @_record_interface_duration
     def lookup(self, rid: str, transfers: list[PoolTransfer]) -> list[int]:
         expanded = self._expand(transfers)
         if not expanded:
@@ -625,6 +720,7 @@ class UcmDirectLinker(UnifiedCacheLinker):
             # SGLang intersects each rank's restorable-boundary set. Supplying
             # every boundary is neutral while the local host owner probes its
             # shared Cache/Posix view.
+            self._record_metrics(lookup_skipped_total=1)
             return list(range(1, len(page_keys) + 1))
         lookup_transfers = self._page_transfers(expanded, for_io=False)
         if not lookup_transfers:
@@ -653,12 +749,14 @@ class UcmDirectLinker(UnifiedCacheLinker):
             )
         ):
             resume_from_pages = previous.hit_pages
+        lookup_succeeded = False
         try:
             result = self.adapter.lookup(
                 lookup_transfers,
                 page_keys,
                 resume_from_pages=resume_from_pages,
             )
+            lookup_succeeded = True
         except Exception:
             logger.exception(
                 "[dp_rank=%d attn_dp_rank=%d tp_rank=%d] "
@@ -670,6 +768,19 @@ class UcmDirectLinker(UnifiedCacheLinker):
                 len(page_keys) * self.page_size,
             )
             raise
+        finally:
+            if self._metrics_enabled:
+                values = {
+                    "lookup_requests_total": 1,
+                    "lookup_resumed_total": int(resume_from_pages > 0),
+                }
+                if lookup_succeeded:
+                    # Local restorable boundary, not final cross-rank token reuse.
+                    values["lookup_query_pages_total"] = len(page_keys)
+                    values["lookup_hit_pages_total"] = result[-1] if result else 0
+                else:
+                    values["lookup_errors_total"] = 1
+                self._record_metrics(**values)
         self._lookup_progress[rid] = _LookupProgress(
             tuple(page_keys), transfer_keys, result[-1] if result else 0
         )
@@ -678,6 +789,7 @@ class UcmDirectLinker(UnifiedCacheLinker):
             self._lookup_progress.popitem(last=False)
         return result
 
+    @_record_interface_duration
     def load(self, rid: str, transfers: list[PoolTransfer]) -> bool:
         self._lookup_progress.pop(rid, None)
         try:
@@ -707,6 +819,7 @@ class UcmDirectLinker(UnifiedCacheLinker):
             )
             raise RuntimeError(f"UCM load for rid={rid} is already queued.")
         self._pending_loads[rid] = expanded
+        self._record_metrics(load_requests_total=1)
         return True
 
     def prefetch(self, transfers: list[PoolTransfer]) -> Future[bool] | None:
@@ -719,11 +832,15 @@ class UcmDirectLinker(UnifiedCacheLinker):
         self._freeze_gc_once()
         ready_events = self._record_transfer_events()
         future: Future[bool] = Future()
-        self._load_queue.put(_PrefetchLoad(expanded, ready_events, future))
+        observation = LinkerOperation.begin(self._metrics_enabled, "prefetch")
+        self._load_queue.put(_PrefetchLoad(expanded, ready_events, future, observation))
         return future
 
     def cancel_queued_load(self, rid: str) -> bool:
-        return self._pending_loads.pop(rid, None) is not None
+        cancelled = self._pending_loads.pop(rid, None) is not None
+        if cancelled:
+            self._record_metrics(load_cancelled_requests_total=1)
+        return cancelled
 
     def num_completed_loads(self) -> int:
         return self._completed_loads.qsize()
@@ -751,10 +868,21 @@ class UcmDirectLinker(UnifiedCacheLinker):
             events.append(forward_done)
         return events
 
-    def _wait_transfer_events(self, events: list[object]) -> int:
+    def _wait_transfer_events(
+        self, events: list[object], *, measure_load_indices: bool = False
+    ) -> int:
         # Address preparation reads indices on CPU. Only the dependency on
         # earlier device-page use can be delegated to Cache's copy streams.
-        events[0].synchronize()
+        timings = {}
+        start_timing(
+            timings,
+            "load_indices_sync_duration_ms",
+            measure_load_indices and self._metrics_enabled,
+        )
+        try:
+            events[0].synchronize()
+        finally:
+            finish_timing(timings, "load_indices_sync_duration_ms")
         if len(events) == 1:
             return 0
         forward_done = events[1]
@@ -765,6 +893,7 @@ class UcmDirectLinker(UnifiedCacheLinker):
         forward_done.synchronize()
         return 0
 
+    @_record_interface_duration
     def start_layer_wise_loading(self) -> int:
         if not self._pending_loads:
             return -1
@@ -775,9 +904,11 @@ class UcmDirectLinker(UnifiedCacheLinker):
         if self._requires_load_finish:
             self._load_results[counter_index] = Future()
         ready_events = self._record_transfer_events()
-        self._load_queue.put((counter_index, pending, ready_events))
+        observation = LinkerOperation.begin(self._metrics_enabled, "load")
+        self._load_queue.put((counter_index, pending, ready_events, observation))
         return counter_index
 
+    @_record_interface_duration
     def finish_layer_wise_loading(self, counter_index: int) -> bool:
         if counter_index < 0:
             return True
@@ -801,12 +932,24 @@ class UcmDirectLinker(UnifiedCacheLinker):
                     counter_index = -1
                     pending = {"prefetch": task.transfers}
                     ready_events = task.ready_events
+                    observation = task.observation
                 else:
-                    counter_index, pending, ready_events = task
+                    counter_index, pending, ready_events, observation = task
+                if observation is not None:
+                    observation.start()
                 landed = True
                 active_layer = -1
+                timings = {}
+                prepare_metric = (
+                    "prefetch_prepare_duration_ms"
+                    if prefetch
+                    else "load_prepare_duration_ms"
+                )
                 try:
-                    prerequisite_handle = self._wait_transfer_events(ready_events)
+                    start_timing(timings, prepare_metric, self._metrics_enabled)
+                    prerequisite_handle = self._wait_transfer_events(
+                        ready_events, measure_load_indices=True
+                    )
                     page_transfers = [
                         transfer
                         for request in pending.values()
@@ -815,42 +958,61 @@ class UcmDirectLinker(UnifiedCacheLinker):
                         )
                     ]
                     prepared_transfers = self.adapter.prepare_load(page_transfers)
+                    finish_timing(timings, prepare_metric)
                     # Keep submitting without blocking on an earlier layer.
                     # Reap ready layers between submissions so the first layer
                     # can start computing before the entire batch is submitted.
                     in_flight: dict[int, list[Any]] = {}
                     next_complete = 0
+
+                    def complete_layer(layer):
+                        self.adapter.wait(in_flight.pop(layer))
+                        finish_timing(
+                            timings,
+                            "load_layer_duration_ms",
+                            timing_key=layer,
+                        )
+                        if not prefetch:
+                            self.layer_done_counter.complete(counter_index, layer)
+                            self._record_metrics(load_ready_layers_total=1)
+
                     try:
                         for layer in range(self.num_layers):
                             active_layer = layer
+                            start_timing(
+                                timings,
+                                layer,
+                                self._metrics_enabled,
+                            )
                             in_flight[layer] = self.adapter.submit_prepared_load_layer(
                                 prepared_transfers,
                                 layer,
                                 prerequisite_handle=prerequisite_handle,
                             )
                             while next_complete <= layer:
+                                # complete_layer() pops the layer before
+                                # waiting; tracking it here lets the cleanup
+                                # below finish its timing if that wait raises.
                                 active_layer = next_complete
                                 tasks = in_flight[next_complete]
                                 if not all(self.adapter.check(t) for t in tasks):
                                     break
-                                self.adapter.wait(in_flight.pop(next_complete))
-                                if not prefetch:
-                                    self.layer_done_counter.complete(
-                                        counter_index, next_complete
-                                    )
+                                complete_layer(next_complete)
                                 next_complete += 1
 
                         while next_complete < self.num_layers:
                             active_layer = next_complete
-                            self.adapter.wait(in_flight.pop(next_complete))
-                            if not prefetch:
-                                self.layer_done_counter.complete(
-                                    counter_index, next_complete
-                                )
+                            complete_layer(next_complete)
                             next_complete += 1
                     finally:
                         # A failed submit or wait must not leave prefetched
                         # tasks writing into device slots after this batch ends.
+                        if active_layer not in in_flight:
+                            finish_timing(
+                                timings,
+                                "load_layer_duration_ms",
+                                timing_key=active_layer,
+                            )
                         for drain_layer, tasks in in_flight.items():
                             try:
                                 self.adapter.wait(tasks)
@@ -865,6 +1027,12 @@ class UcmDirectLinker(UnifiedCacheLinker):
                                     list(pending),
                                     counter_index,
                                     drain_layer,
+                                )
+                            finally:
+                                finish_timing(
+                                    timings,
+                                    "load_layer_duration_ms",
+                                    timing_key=drain_layer,
                                 )
                 except BaseException as error:
                     landed = False
@@ -883,6 +1051,9 @@ class UcmDirectLinker(UnifiedCacheLinker):
                         list(pending),
                     )
                 finally:
+                    finish_timing(timings, prepare_metric)
+                    if observation is not None:
+                        observation.finish(landed)
                     if prefetch:
                         task.future.set_result(landed)
                     elif self._requires_load_finish:
@@ -954,6 +1125,7 @@ class UcmDirectLinker(UnifiedCacheLinker):
             )
         return selected
 
+    @_record_interface_duration
     def offload(
         self, transfers: list[PoolTransfer], session_id: str | None = None
     ) -> bool:
@@ -966,61 +1138,93 @@ class UcmDirectLinker(UnifiedCacheLinker):
         self._freeze_gc_once()
         selected = self._partition_offload(expanded)
         if not selected:
+            self._record_metrics(offload_skipped_total=1)
             # Empty ranks still occupy their position in the node-result FIFO.
-            self._offload_queue.put(([], []))
+            self._offload_queue.put(([], [], None))
             return True
         ready_events = self._record_transfer_events()
-        self._offload_queue.put((selected, ready_events))
+        observation = LinkerOperation.begin(self._metrics_enabled, "offload")
+        self._offload_queue.put((selected, ready_events, observation))
         return True
 
+    def _submit_node_offload(
+        self,
+        pending: _PendingOffload,
+        expanded: list[PoolTransfer],
+        ready_events: list[object],
+        observation: LinkerOperation | None,
+    ) -> None:
+        if not expanded:
+            pending.result = True
+            return
+        pending.observation = observation
+        if observation is not None:
+            observation.start()
+        timings = pending.timings
+        try:
+            start_timing(timings, "offload_prepare_duration_ms", self._metrics_enabled)
+            prerequisite_handle = self._wait_transfer_events(ready_events)
+            pending.transfers = self._page_transfers(expanded, for_io=True)
+            finish_timing(timings, "offload_prepare_duration_ms")
+            start_timing(timings, "offload_io_duration_ms", self._metrics_enabled)
+            pending.tasks = self.adapter.submit_offload(
+                pending.transfers, prerequisite_handle=prerequisite_handle
+            )
+        except BaseException:
+            finish_timing(timings, "offload_prepare_duration_ms")
+            finish_timing(timings, "offload_io_duration_ms")
+            if observation is not None:
+                observation.finish(False)
+            logger.exception(
+                "UCM offload submit failed tp_rank=%d node=%d",
+                self._tp_rank,
+                pending.sequence,
+            )
+            pending.result = False
+        else:
+            # Keep address arrays and events alive until the tasks are reaped.
+            pending.ready_events = ready_events
+
+    def _poll_node_offload(self, pending: _PendingOffload) -> None:
+        try:
+            completed = all(self.adapter.check(t) for t in pending.tasks)
+        except BaseException:
+            logger.exception(
+                "UCM offload check failed tp_rank=%d node=%d",
+                self._tp_rank,
+                pending.sequence,
+            )
+            # An error may leave native tasks active. Wait reaps
+            # every handle before tree locks are released.
+            pending.result = False
+            completed = True
+        if not completed:
+            return
+        if pending.result is None:
+            pending.result = True
+        try:
+            # Check does not consume a task handle. Wait obtains its
+            # final status and releases it after Check reports done.
+            self.adapter.wait(pending.tasks)
+        except BaseException:
+            logger.exception(
+                "UCM offload failed tp_rank=%d node=%d",
+                self._tp_rank,
+                pending.sequence,
+            )
+            pending.result = False
+        finish_timing(pending.timings, "offload_io_duration_ms")
+        if pending.observation is not None:
+            pending.observation.finish(pending.result)
+        pending.tasks = []
+        pending.transfers = []
+        pending.ready_events = []
+
     def _offload_worker(self) -> None:
-        # Submit nodes without waiting for earlier Store tasks. Reap completed
-        # tasks independently, then publish results in SGLang's node order.
         in_flight: deque[_PendingOffload] = deque()
         no_task = object()
         next_poll_at = 0.0
         sequence = 0
-
-        def submit(task: tuple[list[PoolTransfer], list[object]]) -> None:
-            nonlocal sequence
-            sequence += 1
-            expanded, ready_events = task
-            if not expanded:
-                in_flight.append(_PendingOffload(sequence, [], [], [], result=True))
-                return
-            transfers: list[UcmLayerTransfer] = []
-            try:
-                prerequisite_handle = self._wait_transfer_events(ready_events)
-                transfers = self._page_transfers(expanded, for_io=True)
-                tasks = self.adapter.submit_offload(
-                    transfers, prerequisite_handle=prerequisite_handle
-                )
-            except BaseException:
-                logger.exception(
-                    "UCM offload submit failed tp_rank=%d node=%d",
-                    self._tp_rank,
-                    sequence,
-                )
-                in_flight.append(
-                    _PendingOffload(
-                        sequence=sequence,
-                        tasks=[],
-                        transfers=transfers,
-                        ready_events=[],
-                        result=False,
-                    )
-                )
-                return
-
-            # Keep address arrays alive until every native task is reaped.
-            in_flight.append(
-                _PendingOffload(
-                    sequence=sequence,
-                    tasks=tasks,
-                    transfers=transfers,
-                    ready_events=ready_events,
-                )
-            )
 
         while True:
             try:
@@ -1039,43 +1243,15 @@ class UcmDirectLinker(UnifiedCacheLinker):
                 return
 
             if task is not no_task:
-                submit(task)
+                sequence += 1
+                pending = _PendingOffload(sequence, [], [], [])
+                in_flight.append(pending)
+                self._submit_node_offload(pending, *task)
 
-            now = time.perf_counter()
-            if in_flight and now >= next_poll_at:
+            if in_flight and time.perf_counter() >= next_poll_at:
                 for pending in in_flight:
-                    if pending.result is not None:
-                        continue
-                    try:
-                        completed = all(self.adapter.check(t) for t in pending.tasks)
-                    except BaseException:
-                        logger.exception(
-                            "UCM offload check failed tp_rank=%d node=%d",
-                            self._tp_rank,
-                            pending.sequence,
-                        )
-                        # An error may leave native tasks active. Wait reaps
-                        # every handle before tree locks are released.
-                        pending.result = False
-                        completed = True
-                    if not completed:
-                        continue
                     if pending.result is None:
-                        pending.result = True
-                    try:
-                        # Check does not consume a task handle. Wait obtains its
-                        # final status and releases it after Check reports done.
-                        self.adapter.wait(pending.tasks)
-                    except BaseException:
-                        logger.exception(
-                            "UCM offload failed tp_rank=%d node=%d",
-                            self._tp_rank,
-                            pending.sequence,
-                        )
-                        pending.result = False
-                    pending.tasks = []
-                    pending.transfers = []
-                    pending.ready_events = []
+                        self._poll_node_offload(pending)
                 next_poll_at = time.perf_counter() + _OFFLOAD_POLL_INTERVAL_S
 
             while in_flight and in_flight[0].result is not None:
@@ -1101,6 +1277,7 @@ class UcmDirectLinker(UnifiedCacheLinker):
 
     def reset(self) -> None:
         self._lookup_progress.clear()
+        self._record_metrics(load_cancelled_requests_total=len(self._pending_loads))
         self._pending_loads.clear()
         self._load_queue.join()
         self._load_results.clear()
@@ -1114,8 +1291,399 @@ class UcmDirectLinker(UnifiedCacheLinker):
             return
         self._closed = True
         self.reset()
+        self._stop_workers()
+        try:
+            self.adapter.close()
+        finally:
+            shutdown_metrics_logger(self._metrics_logger)
+
+    def _stop_workers(self) -> None:
         self._load_queue.put(None)
         self._offload_queue.put(None)
         self._load_thread.join()
         self._offload_thread.join()
-        self.adapter.close()
+
+
+@dataclass
+class _SavePlan:
+    transfers: list[PoolTransfer]
+    page_ids: set[int]
+    completion: Future[bool]
+    queued_layers: set[int] = field(default_factory=set)
+    pending_layer_count: int = 0
+    forward_success: bool | None = None
+    failed: bool = False
+    settled: bool = False
+    prepared: dict | None = None
+
+
+class LayerwiseSaver:
+    def __init__(self, linker: UcmLayerWiseLinker):
+        self._linker = linker
+        self.producer_index = -1
+        self.consumer_index = -1
+
+    def save_layer(self, layer_id: int) -> None:
+        self._linker._enqueue_save_layer(self.consumer_index, layer_id)
+
+
+class UcmLayerWiseLinker(UcmDirectLinker):
+    def __init__(self, *args, **kwargs):
+        self.saver = LayerwiseSaver(self)
+        self.save_plans: dict[int, _SavePlan] = {}
+        self._save_lock = threading.Lock()
+        self.put_wait_queue = Queue()
+        # Source-page bookkeeping is accessed only by the cache-owning thread.
+        self._page_receipts: dict[int, tuple[str, Future[bool]]] = {}
+        self._pinned_pages: set[int] = set()
+        self._deferred_free: set[int] = set()
+        self.release_source_pages = None
+        self._accept_saves = True
+        super().__init__(*args, **kwargs)
+        self._save_owner = self._tp_rank == self._dump_ranks[0]
+        self._save_layers = frozenset(
+            layer for bundle in self._bundles for layer in bundle.layers
+        )
+        self.put_wait_thread = threading.Thread(
+            target=self._put_wait_worker,
+            daemon=True,
+            name=f"ucm-put-wait-tp{self._tp_rank}",
+        )
+        self.put_wait_thread.start()
+
+    def begin_layerwise_save(self, transfers: list[PoolTransfer]) -> int:
+        if not self._accept_saves:
+            return -1
+        completion = Future()
+        page_keys = {}
+        by_pool: dict[PoolName, list[PoolTransfer]] = {}
+        for transfer in transfers:
+            slots = transfer.device_indices.reshape(-1, self.page_size)
+            page_ids = (slots[:, 0] // self.page_size).tolist()
+            page_keys.update(zip(page_ids, transfer.keys, strict=True))
+            if self._save_owner:
+                for item in self._expand([transfer]):
+                    by_pool.setdefault(item.name, []).append(item)
+
+        expanded = []
+        merged_indices = {}
+        for items in by_pool.values():
+            if len(items) == 1:
+                expanded.append(items[0])
+                continue
+            # DSA KV and Indexer often refer to the same request slot tensors.
+            sources = tuple(id(item.host_indices) for item in items)
+            if sources not in merged_indices:
+                merged_indices[sources] = torch.cat(
+                    [item.host_indices for item in items]
+                )
+            expanded.append(
+                replace(
+                    items[0],
+                    keys=[key for item in items for key in item.keys],
+                    host_indices=merged_indices[sources],
+                )
+            )
+        if not page_keys:
+            return -1
+        new_pages = set(page_keys)
+        for page_id, key in page_keys.items():
+            self._page_receipts[page_id] = (key, completion)
+        self._pinned_pages.update(new_pages)
+        self.saver.producer_index += 1
+        index = self.saver.producer_index
+        self.save_plans[index] = _SavePlan(expanded, new_pages, completion)
+        return index
+
+    def _enqueue_save_layer(self, index: int, layer_id: int) -> None:
+        if index < 0 or layer_id not in self._save_layers:
+            return
+        plan = self.save_plans[index]
+        event = None
+        if self._save_owner:
+            event = device_module.Event()
+            event.record()
+        with self._save_lock:
+            plan.queued_layers.add(layer_id)
+            plan.pending_layer_count += 1
+        self._offload_queue.put(_LayerPut(index, layer_id, event))
+
+    def finish_forward(self, save_index: int, success: bool) -> None:
+        with self._save_lock:
+            plan = self.save_plans[save_index]
+            plan.forward_success = success
+            result = self._save_result(plan)
+        if result is not None:
+            plan.completion.set_result(result)
+
+    def _save_result(self, plan: _SavePlan) -> bool | None:
+        # Called with the state lock held. Future callbacks run outside it.
+        if plan.settled or plan.forward_success is None or plan.pending_layer_count:
+            return None
+        plan.settled = True
+        return (
+            plan.forward_success
+            and not plan.failed
+            and plan.queued_layers == self._save_layers
+        )
+
+    def _finish_save_layer(self, index: int, success: bool) -> None:
+        with self._save_lock:
+            plan = self.save_plans[index]
+            plan.failed |= not success
+            plan.pending_layer_count -= 1
+            result = self._save_result(plan)
+        if result is not None:
+            plan.completion.set_result(result)
+
+    def _try_submit_layer(self, work: _LayerPut) -> bool:
+        if not self._save_owner:
+            self._finish_save_layer(work.save_index, True)
+            return True
+        plan = self.save_plans[work.save_index]
+        event = work.ready_event
+        if plan.prepared is None:
+            try:
+                transfers = self._page_transfers(
+                    plan.transfers, for_io=True, lazy_addresses=True
+                )
+                plan.prepared = self.adapter.prepare_offload(transfers)
+            except Exception:
+                logger.exception(
+                    "UCM layerwise address preparation failed batch=%d", work.save_index
+                )
+                plan.prepared = {}
+        if work.layer_id not in plan.prepared:
+            self._finish_save_layer(work.save_index, False)
+            return True
+        try:
+            handle = 0
+            if self.adapter.supports_transfer_prerequisite:
+                handle = int(getattr(event, "cuda_event", 0) or 0)
+            if not handle and not event.query():
+                return False
+            tasks, error = self.adapter.submit_prepared_offload_layer(
+                plan.prepared, work.layer_id, prerequisite_handle=handle
+            )
+        except Exception:
+            logger.exception(
+                "UCM layerwise PUT failed batch=%d layer=%d",
+                work.save_index,
+                work.layer_id,
+            )
+            self._finish_save_layer(work.save_index, False)
+            return True
+        if error is not None:
+            logger.error(
+                "UCM layerwise PUT submit failed batch=%d layer=%d",
+                work.save_index,
+                work.layer_id,
+                exc_info=error,
+            )
+        if tasks:
+            self.put_wait_queue.put((work, tasks, error is None))
+        else:
+            self._finish_save_layer(work.save_index, False)
+        return True
+
+    def _offload_worker(self) -> None:
+        in_flight: deque[_PendingOffload | _NodeAck] = deque()
+        deferred_layer_puts: deque[_LayerPut] = deque()
+        no_task = object()
+        next_poll_at = 0.0
+        sequence = 0
+
+        def submit_or_defer_layer(work: _LayerPut) -> bool:
+            if not self._try_submit_layer(work):
+                deferred_layer_puts.append(work)
+                return False
+            self._offload_queue.task_done()
+            return True
+
+        while True:
+            try:
+                task = (
+                    self._offload_queue.get(
+                        timeout=max(0.0, next_poll_at - time.perf_counter())
+                    )
+                    if in_flight or deferred_layer_puts
+                    else self._offload_queue.get()
+                )
+            except Empty:
+                task = no_task
+            if task is None:
+                self._offload_queue.task_done()
+                return
+
+            if isinstance(task, _LayerPut):
+                if not submit_or_defer_layer(task):
+                    next_poll_at = min(
+                        next_poll_at, time.perf_counter() + _LAYERWISE_POLL_INTERVAL_S
+                    )
+            elif task is not no_task:
+                sequence += 1
+                if isinstance(task, _NodeAck):
+                    in_flight.append(task)
+                else:
+                    pending = _PendingOffload(sequence, [], [], [])
+                    in_flight.append(pending)
+                    self._submit_node_offload(pending, *task)
+
+            now = time.perf_counter()
+            if (in_flight or deferred_layer_puts) and now >= next_poll_at:
+                for _ in range(len(deferred_layer_puts)):
+                    submit_or_defer_layer(deferred_layer_puts.popleft())
+                for pending in in_flight:
+                    if isinstance(pending, _PendingOffload) and pending.result is None:
+                        self._poll_node_offload(pending)
+                next_poll_at = time.perf_counter() + (
+                    _LAYERWISE_POLL_INTERVAL_S
+                    if deferred_layer_puts
+                    else _OFFLOAD_POLL_INTERVAL_S
+                )
+
+            while in_flight:
+                pending = in_flight[0]
+                if isinstance(pending, _NodeAck):
+                    if not pending.receipt.done():
+                        break
+                    receipt = pending.receipt
+                    result = receipt.result()
+                else:
+                    if pending.result is None:
+                        break
+                    receipt = None
+                    result = pending.result
+                in_flight.popleft()
+                self._offload_results.put((result, receipt))
+                self._offload_queue.task_done()
+            if not in_flight and not deferred_layer_puts:
+                next_poll_at = 0.0
+
+    def _put_wait_worker(self) -> None:
+        while (item := self.put_wait_queue.get()) is not None:
+            work, tasks, success = item
+            try:
+                self.adapter.wait(tasks)
+            except Exception:
+                logger.exception(
+                    "UCM layerwise PUT wait failed batch=%d layer=%d",
+                    work.save_index,
+                    work.layer_id,
+                )
+                success = False
+            self._finish_save_layer(work.save_index, success)
+            self.put_wait_queue.task_done()
+            del item, work, tasks
+        self.put_wait_queue.task_done()
+
+    def offload(
+        self, transfers: list[PoolTransfer], session_id: str | None = None
+    ) -> bool:
+        if not self._accept_saves:
+            return False
+        kv = next(
+            (transfer for transfer in transfers if transfer.name == PoolName.KV), None
+        )
+        if kv is None or not kv.keys or not self._page_receipts:
+            return super().offload(transfers, session_id)
+        slots = kv.device_indices.reshape(-1, self.page_size)
+        page_ids = (slots[:, 0] // self.page_size).tolist()
+        receipt: Future[bool] | None = None
+        matched = 0
+        for key, page_id in zip(kv.keys, page_ids, strict=True):
+            entry = self._page_receipts.get(page_id)
+            if entry is None or entry[0] != key:
+                continue
+            if receipt is None:
+                receipt = entry[1]
+            elif receipt is not entry[1]:
+                return False
+            matched += 1
+        if receipt is None:
+            return super().offload(transfers, session_id)
+        if matched != len(kv.keys):
+            return False
+        self._freeze_gc_once()
+        self._offload_queue.put(_NodeAck(receipt))
+        return True
+
+    def pop_completed_offload(self) -> bool:
+        return self._offload_results.get_nowait()[0]
+
+    def take_offload_results(
+        self, count: int
+    ) -> list[tuple[bool, Future[bool] | None]]:
+        return [self._offload_results.get_nowait() for _ in range(count)]
+
+    def invalidate_failed_receipts(
+        self,
+        successes: list[bool],
+        receipts: tuple[Future[bool] | None, ...],
+    ) -> None:
+        if all(successes):
+            return
+
+        failed = {
+            receipt
+            for success, receipt in zip(successes, receipts, strict=True)
+            if not success and receipt is not None
+        }
+        if not failed:
+            return
+
+        self._page_receipts = {
+            page: entry
+            for page, entry in self._page_receipts.items()
+            if entry[1] not in failed
+        }
+
+    def filter_free_pages(self, page_ids: list[int]) -> list[int]:
+        released = []
+        for page_id in page_ids:
+            if page_id in self._pinned_pages:
+                self._deferred_free.add(page_id)
+                continue
+            self._page_receipts.pop(page_id, None)
+            released.append(page_id)
+        return released
+
+    def has_saved_pages(self) -> bool:
+        return bool(self._page_receipts or self._pinned_pages)
+
+    def deferred_source_tokens(self) -> int:
+        return len(self._deferred_free) * self.page_size
+
+    def num_completed_saves(self) -> int:
+        count = 0
+        for plan in self.save_plans.values():
+            if not plan.completion.done():
+                break
+            count += 1
+        return count
+
+    def commit_completed_saves(self, count: int) -> None:
+        released = set()
+        for index in list(self.save_plans)[:count]:
+            plan = self.save_plans.pop(index)
+            self._pinned_pages.difference_update(plan.page_ids)
+            released.update(plan.page_ids & self._deferred_free)
+        if released:
+            self._deferred_free.difference_update(released)
+            self.release_source_pages(self.filter_free_pages(sorted(released)))
+
+    def reset(self) -> None:
+        self._accept_saves = False
+        for index, plan in self.save_plans.items():
+            if plan.forward_success is None:
+                self.finish_forward(index, False)
+        super().reset()
+        self.put_wait_queue.join()
+        self.commit_completed_saves(len(self.save_plans))
+        self._page_receipts.clear()
+        self._accept_saves = not self._closed
+
+    def _stop_workers(self) -> None:
+        super()._stop_workers()
+        self.put_wait_queue.put(None)
+        self.put_wait_thread.join()

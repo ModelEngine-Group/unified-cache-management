@@ -19,8 +19,7 @@ ucm_connectors:
         enabled: true
       storage_backends: "/mnt/ucm-cache"
       io_direct: false
-      # cache_buffer_capacity_gb: 256
-      # posix_capacity_gb: 1024
+      posix_capacity_gb:  # 填写存储容量，单位为 GiB
       use_gdr: false
 enable_event_sync: true
 use_layerwise: true
@@ -35,17 +34,13 @@ persist_token_threshold: 0
 
 ## 规划主机内存 { #budget-host-memory }
 
-示例中的容量字段保持注释状态，因此使用运行时默认值；注释中的 256 不是对所有模型生效的固定容量。Cache Store 至少需要容纳 `max(1024, 2 * cache_load_exclusive_buffer_number)` 个 shard，独占缓冲数量默认是 1024。如果容量太小，初始化错误会给出至少需要多少 GiB。
+Cache Store 至少需要容纳 `max(1024, 2 * cache_load_exclusive_buffer_number)` 个 shard，独占缓冲数量默认是 1024。如果容量太小，初始化错误会给出至少需要多少 GiB。
 
-| 未显式设置容量时的分配路径 | 实际默认值 |
-| --- | --- |
-| 原生 Cache，启用共享缓冲 | 256 GiB |
-| 原生 Cache，`share_buffer_enable: false` | 每个 worker 32 GiB |
-| 当前 vLLM Connector，启用共享缓冲 | 128 GiB |
-
-vLLM Connector 根据模型是否使用 MLA 决定 `share_buffer_enable` 的默认值。正数 `cache_buffer_capacity_gb` 会覆盖原生默认值。共享缓冲需要足够的 `/dev/shm`；非共享 worker 分别分配内存，因此要按同一主机上的 worker 数量汇总预算。模型权重、设备 KV Cache 和其他主机内存开销需要另外计入。
+vLLM 按每 rank 容量和本机 store 域的 worker 数计算 Cache2 预算。可通过 `cache_rank_capacity_gb` 覆盖设备默认值。为 Cache2 memfd 缓冲及模型分配预留足够的主机内存。
 
 ## 存储容量与健康检查
+
+启动 vLLM 前，将 `posix_capacity_gb` 设为 UCM 可使用的最大文件系统容量，单位为 GiB。默认在 KV cache 估算用量达到配置容量的 70% 时开始回收。远端文件系统建议专供 UCM KV cache 使用，并按其可用总容量填写。
 
 `posix_capacity_gb: 0` 表示不启用基于容量的垃圾回收。正数值提供容量预算，但不会预留文件系统空间。vLLM Connector 将 Posix GC 交给 DP0 scheduler。多个推理实例共用目录时，需要统计它们共同写入的数据；没有验证其他回收归属方案之前，应保留 Posix 的协调设置。
 
@@ -53,7 +48,7 @@ vLLM Connector 根据模型是否使用 MLA 决定 `share_buffer_enable` 的默�
 
 ## 流水线并行
 
-当 `pipeline_parallel_size > 1` 时，分层 connector 会为每个 PP stage 分配独立的
+当 `pipeline_parallel_size > 1` 时，connector 会为每个 PP stage 分配独立的
 store，而不是共用一个命名空间：
 
 | | 示例（PP=2，后端 `/data/ucm`，engine id `3f9c1a`，共 8 层） |
@@ -73,9 +68,8 @@ stage 1 都是 4 层，`block_size` 与 `shard_size` 完全一致，旧文件可
 写进目录（以及 Cache id）后，旧数据直接不可达，从而避免这种错配。每个 worker 都
 会通过握手发布自己的层分配，调度侧据此生成完全一致的目录名。
 
-**预算拆分。** 一个节点上存在多个 stage 时，`cache_buffer_capacity_gb` 按节点内的
-stage 数均分，`posix_capacity_gb` 按完整的 `pipeline_parallel_size` 均分。若均分结果
-向下取整为 0，启动会直接报错，而不是静默回退到原生默认值。
+**预算拆分。** 每个 stage 的 Cache2 容量等于每 rank 容量乘以它的本机 worker 数。
+Direct 路径的 Posix 磁盘预算仍按完整的 `pipeline_parallel_size` 均分。
 
 **几何信息来自握手。** 每个 worker 通过握手发布本 stage 真实的 block 与 shard
 大小，调度侧据此建立对应的 store。原先"单层大小 × 模型总层数"的估算方式已移除，
@@ -102,9 +96,7 @@ stage；其余 stage 再由一个 connector 自有的线程池并发查询，线
 为部分复用。stage 级加载错误仍会通过 `get_block_ids_with_load_errors()` 上报，作为
 兜底。
 
-**适用范围。** 该能力仅覆盖分层 connector + 各 stage 均可访问的共享 Posix 后端。
-非 Posix 后端与直连（非分层）connector 不在支持范围内，上下文并行与 PP 组合会在
-启动时被拒绝。
+**适用范围。** PP 要求各 stage 均可访问的共享 Posix 后端，非 Posix 后端不在支持范围内。
 
 **从平铺布局升级。** 旧版本写入的数据直接位于配置的根目录下，而不是 stage 子目录；
 最早一版 PP 则写在 `pp_<rank>`（不带层后缀）下。升级后这两种布局都不会被命中，

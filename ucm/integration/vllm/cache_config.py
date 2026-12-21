@@ -1,64 +1,78 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 """Cache capacity, domain geometry and worker-local NUMA hints for KV and EC."""
 
 from typing import Any
 
+from ucm.integration.vllm.device import get_cache_device_family
 from ucm.logger import init_logger
 
 logger = init_logger(__name__)
 
+_EC_DEFAULT_GIB_PER_RANK = 3
+_DEFAULT_CAPACITY_GIB_PER_RANK = {"A2": 20, "A3": 10, "A5": 40, "CUDA": 20}
+
 
 def configure_cache_capacity(
-    config: dict[str, Any], parallel: Any, stores_per_dp: int = 1
+    config: dict[str, Any],
+    *,
+    store: str = "KV",
 ) -> None:
-    """Split the node budget across local DP domains and their Cache stores.
+    """Translate a worker's budget into the native store's local domain budget."""
+    device_family = get_cache_device_family()
+    capacity = config.pop("cache_rank_capacity_gb", None)
+    source = "configured"
+    if capacity is None and store == "EC":
+        capacity = _EC_DEFAULT_GIB_PER_RANK
+        source = "default"
+    elif capacity is None:
+        capacity = _DEFAULT_CAPACITY_GIB_PER_RANK.get(device_family, 20)
+        source = "default"
+    minimum = 2 if store in ("FA", "WA") else 1
+    if type(capacity) is not int or capacity < minimum:
+        raise ValueError(
+            "cache_rank_capacity_gb must be an integer >= "
+            f"{minimum} for the {store} store, got {capacity!r}."
+        )
+    rank_count = config["local_rank_size"]
+    if rank_count <= 0:
+        raise ValueError(f"Invalid Cache local_rank_size={rank_count}.")
+    per_rank = capacity
+    if store == "FA":
+        per_rank = (capacity + 1) // 2
+    elif store == "WA":
+        per_rank = capacity // 2
 
-    Pure external LB exposes one DP per service, not the physical node's DP
-    count. Keep its per-DP capacity and ask the deployer to divide the budget.
-    """
-    capacity = config.get("cache_buffer_capacity_gb")
-    if capacity is None:
-        capacity = 160
-    capacity = int(capacity)
-    # Zero selects the C++ Cache default; never pass a rounded-down zero back.
-    if capacity == 0:
-        capacity = 160
-    external_lb = bool(getattr(parallel, "data_parallel_external_lb", False))
-    local_dp_size = (
-        1 if external_lb else int(getattr(parallel, "data_parallel_size_local", 1))
-    )
-    if local_dp_size <= 0 or stores_per_dp <= 0:
-        raise ValueError(
-            f"Invalid Cache capacity partition: local_dp_size={local_dp_size}, "
-            f"stores_per_dp={stores_per_dp}."
-        )
-    divisor = local_dp_size * stores_per_dp
-    per_store = capacity // divisor
-    if per_store < 1:
-        raise ValueError(
-            f"cache_buffer_capacity_gb={capacity} is too small for "
-            f"local_dp_size={local_dp_size}, stores_per_dp={stores_per_dp}, "
-            f"set at least {divisor}GB."
-        )
-    if external_lb:
+    pipeline = config.get("store_pipeline") or "Cache"
+    uses_cache = "Cache" in pipeline.split("|")
+    if uses_cache and config.get("cache_buffer_capacity_gb") is not None:
         logger.warning_once(
-            "External DP load balancing: UCM cannot determine the physical "
-            "node's DP count. cache_buffer_capacity_gb applies to each DP "
-            "instance independently (FA/WA stores split it internally). "
-            "If multiple DP instances share a node, manually set "
-            "cache_buffer_capacity_gb = target node Cache capacity / actual "
-            "local DP count. Otherwise total Cache allocations may exceed "
-            "the node budget and initialization may fail."
+            "cache_buffer_capacity_gb is deprecated and ignored; configure per-rank "
+            "capacity with cache_rank_capacity_gb instead (using %dGiB(%s) per rank).",
+            capacity,
+            source,
         )
-    config["cache_buffer_capacity_gb"] = per_store
-    logger.info(
-        "Cache capacity: configured=%sGB, local_dp_size=%s, stores_per_dp=%s, "
-        "per_store=%sGB, external_lb=%s.",
-        capacity,
-        local_dp_size,
-        stores_per_dp,
-        per_store,
-        external_lb,
-    )
+
+    # Overwrite any obsolete YAML value with the native domain capacity.
+    domain_capacity = per_rank * rank_count
+    config["cache_buffer_capacity_gb"] = domain_capacity
+    device_id = config.get("device_id", -1)
+    if device_id >= 0 and uses_cache:
+        logger.info(
+            "Cache capacity: platform=%s per_rank=%dGiB(%s) local_ranks=%d "
+            "store=%s capacity=%dGiB",
+            device_family,
+            capacity,
+            source,
+            rank_count,
+            store,
+            domain_capacity,
+        )
+
+
+def cache_dp_index(parallel: Any) -> int:
+    """Return the DP replica index from before independent engine setup."""
+    return getattr(parallel, "data_parallel_index", parallel.data_parallel_rank)
 
 
 def cache_rank_count(parallel: Any) -> int:
@@ -71,34 +85,65 @@ def cache_rank_count(parallel: Any) -> int:
     return count
 
 
-def configure_cache_numa(
-    config: dict[str, Any], device: Any, device_id: int, parallel: Any, local_rank: int
-) -> None:
-    """Pass real affinity, or the worker's position among all local DP workers.
+def cache_stage_rank_count(parallel: Any, pp_rank: int) -> int:
+    """Count the stage workers belonging to the local Cache domain."""
+    local_ranks = cache_rank_count(parallel)
+    # DCP reuses the TP/PCP grid without adding workers.
+    stage_width = parallel.tensor_parallel_size * getattr(
+        parallel, "prefill_context_parallel_size", 1
+    )
+    if (
+        getattr(parallel, "distributed_executor_backend", None) == "mp"
+        and getattr(parallel, "nnodes_within_dp", 1) > 1
+    ):
+        # MultiprocExecutor assigns each host a contiguous rank interval.
+        node_start = parallel.node_rank_within_dp * local_ranks
+        stage_start = pp_rank * stage_width
+        overlap = min(node_start + local_ranks, stage_start + stage_width) - max(
+            node_start, stage_start
+        )
+        if overlap > 0:
+            return overlap
+    return min(stage_width, local_ranks)
 
-    The C++ store intersects online memory nodes with the process's allowed
-    nodes. Do not synthesize affinity from CPU numbers or use the Cache-domain
-    rank as the fallback rank when local DP metadata is available.
+
+def _fallback_numa_rank(device_id: int) -> int:
+    """Resolve the device index used for round-robin NUMA fallback.
+
+    Prefer the physical device ID when the platform exposes it so fallback
+    placement spreads across all usable NUMA nodes even when an external
+    launcher or Ray isolates visible devices per process, without depending on
+    vLLM's DP/TP/PP/PCP metadata.
     """
+    rank = int(device_id)
+    try:
+        from vllm.platforms import current_platform
+
+        physical_id = current_platform.visible_device_id_to_physical_device_id(rank)
+        if physical_id is not None:
+            rank = int(physical_id)
+    except Exception:
+        pass
+    if rank < 0:
+        raise ValueError(f"Invalid fallback NUMA device id: {rank}.")
+    return rank
+
+
+def configure_cache_numa(config: dict[str, Any], device: Any, device_id: int) -> None:
+    """Pass device affinity and the device index used if that node is unavailable."""
+    if not config.get("cache_numa_binding_enable", True):
+        return
     node = device.get_numa_node(device_id)
     if node is not None:
         config["cache_detected_numa_node"] = node
+    try:
+        rank = _fallback_numa_rank(device_id)
+    except (TypeError, ValueError) as error:
+        config.pop("cache_fallback_numa_rank", None)
+        logger.warning(
+            "NUMA fallback device index unavailable for device %s: %s",
+            device_id,
+            error,
+        )
         return
-    local_dp_rank = getattr(parallel, "data_parallel_rank_local", None)
-    local_dp_size = int(getattr(parallel, "data_parallel_size_local", 0))
-    if local_dp_rank is not None and local_dp_size > 0:
-        local_workers = cache_rank_count(parallel)
-        rank = int(local_dp_rank) * local_workers + local_rank
-        count = local_dp_size * local_workers
-    else:
-        model_size = parallel.pipeline_parallel_size * parallel.tensor_parallel_size
-        rank = (
-            int(parallel.data_parallel_index) * model_size + parallel.rank % model_size
-        )
-        count = int(parallel.world_size)
-    if not 0 <= rank < count:
-        raise ValueError(
-            f"Invalid fallback NUMA worker geometry: rank={rank}, count={count}."
-        )
     config["cache_fallback_numa_rank"] = rank
-    config["cache_fallback_numa_rank_count"] = count

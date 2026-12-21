@@ -15,7 +15,7 @@ from presentation import (
     checklist_region,
     release_body,
 )
-from requirements_project import sync_requirements_project
+from requirements_project import requirements_view_urls, sync_requirements_project
 from syntax import (
     REQUIREMENT_TEMPLATE,
     OperationError,
@@ -81,6 +81,53 @@ PENDING_PLAN = (
 
 
 class ParserContracts(unittest.TestCase):
+    def test_project_view_requires_table_and_matching_milestone(self):
+        class ProjectAPI:
+            def graphql(self, query, **variables):
+                after = variables["after"]
+                nodes = (
+                    [
+                        {
+                            "name": "0.10.1",
+                            "layout": "BOARD_LAYOUT",
+                            "filter": 'milestone:"0.10.1"',
+                            "number": 1,
+                        },
+                        {
+                            "name": "0.10.1",
+                            "layout": "TABLE_LAYOUT",
+                            "filter": 'milestone:"0.11.0"',
+                            "number": 4,
+                        },
+                    ]
+                    if after is None
+                    else [
+                        {
+                            "name": "0.10.1",
+                            "layout": "TABLE_LAYOUT",
+                            "filter": 'is:issue label:requirement milestone:"0.10.1"',
+                            "number": 5,
+                        }
+                    ]
+                )
+                return {
+                    "node": {
+                        "url": "https://example.com/project",
+                        "views": {
+                            "nodes": nodes,
+                            "pageInfo": {
+                                "hasNextPage": after is None,
+                                "endCursor": "next",
+                            },
+                        },
+                    }
+                }
+
+        self.assertEqual(
+            requirements_view_urls(ProjectAPI(), "PROJECT"),
+            {"0.10.1": "https://example.com/project/views/5"},
+        )
+
     def test_project_adds_moves_and_clears_a_requirement_version(self):
         project = {"id": "PROJECT", "version_field_id": "VERSION"}
         options = [{"name": "0.12.0", "id": "v12"}, {"name": "0.13.0", "id": "v13"}]
@@ -948,6 +995,20 @@ class MemoryGitHub:
 
 
 class RepositoryOperations(unittest.TestCase):
+    def test_release_init_links_existing_version_view_without_config_mapping(self):
+        self.api.items[1]["body"] = PENDING_PLAN
+        self.controller.config["requirements_project"] = {"id": "PROJECT"}
+        view = "https://example.com/project/views/5"
+        with (
+            patch(
+                "controller.requirements_view_urls", return_value={"0.12.0": view}
+            ) as lookup,
+            patch("controller.sync_requirements_project"),
+        ):
+            self.initialize()
+        lookup.assert_called_once_with(self.api, "PROJECT")
+        self.assertIn(f"Requirements for 0.12.0 →]({view})", self.api.items[1]["body"])
+
     def test_pending_commands_clear_input_keep_template_and_refresh_overview(self):
         self.api.items[1]["body"] = PENDING_PLAN
         self.api.add_pr(10, "")

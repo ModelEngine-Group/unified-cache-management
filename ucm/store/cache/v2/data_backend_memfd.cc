@@ -139,7 +139,7 @@ Status MemfdDataBackend::BindLocal(size_t rank)
     if (rank >= segments_.size()) { return Status::InvalidParam("rank({}) out of range", rank); }
     auto status = CreateLocalSegment(rank);
     if (status.Failure()) { return status; }
-    status = RegisterSegment(segments_[rank]);
+    status = RegisterSegment(rank);
     if (status.Failure()) { return status; }
     ownerRank_ = rank;
     status = StartFdServer();
@@ -221,7 +221,7 @@ Status MemfdDataBackend::ImportPeer(size_t rank, uint64_t handle)
     segment.touchPageSize = PageSizeOf(segment.pageBacking, systemPageSize_);
     /* The owner already placed and touched this segment. Platforms that need
      * host registration apply it in this process's device context here. */
-    status = RegisterSegment(segment);
+    status = RegisterSegment(rank);
     if (status.Failure()) { return status; }
     UC_INFO("memfd peer segment: owner={} device={} rank={} bytes={} page_backing={}", ownerRank_,
             deviceId_, rank, segment.mem->Size(), PageBackingName(segment.pageBacking));
@@ -352,11 +352,11 @@ Status MemfdDataBackend::PrepareLocalMemory(MemFd& mem, PageBacking backing, boo
     /* Try placement before first touch on platforms that use NUMA binding.
      * Restricted containers may reject mbind; keep the inherited memory policy
      * in that case. Touching still precedes registration, which pins the pages. */
-    if (localPlacement_.node < 0) {
-        UC_WARN("memfd segment has no NUMA plan, leaving placement to the kernel: device={}",
-                deviceId_);
-    } else {
-        auto bindStatus = Numa::BindBeforeTouch(mem.Addr(), bytes, localPlacement_);
+    if (localPlacement_.node >= 0) {
+        // Ordinary pages may use other allowed nodes when the preferred node is full.
+        const auto policy =
+            backing == PageBacking::Base ? Numa::MemoryPolicy::Preferred : Numa::MemoryPolicy::Bind;
+        auto bindStatus = Numa::ApplyPolicyBeforeTouch(mem.Addr(), bytes, localPlacement_, policy);
         if (bindStatus.Failure()) {
             if (backing != PageBacking::Base) { return bindStatus; }
             UC_WARN(
@@ -366,6 +366,7 @@ Status MemfdDataBackend::PrepareLocalMemory(MemFd& mem, PageBacking backing, boo
         }
     }
     if (backing != PageBacking::Base) {
+        if (localPlacement_.node < 0) { return mem.Preallocate(); }
         // fallocate instantiates HugeTLB backing under the calling thread's
         // policy. mbind alone only controls faults through the real VMA.
         Numa::ScopedThreadPolicy policy;
@@ -407,8 +408,9 @@ Expected<MemfdDataBackend::PageBacking> MemfdDataBackend::PageBackingOf(int32_t 
                     static_cast<uint64_t>(fileSystem.f_type), fileSystem.f_bsize));
 }
 
-Status MemfdDataBackend::RegisterSegment(Segment& segment)
+Status MemfdDataBackend::RegisterSegment(size_t rank)
 {
+    auto& segment = segments_[rank];
     /* Registration acts on the process's current device context, which nothing
      * else here establishes; without it a standalone store could register the
      * segment against the wrong device, or get an unusable SDMA alias. */
@@ -424,8 +426,13 @@ Status MemfdDataBackend::RegisterSegment(Segment& segment)
     void** aliasOut = requireHostDeviceAddress_ ? &deviceAddr : nullptr;
     status = Trans::Buffer::RegisterHostBuffer(segment.mem->Addr(), segment.mem->Size(), aliasOut);
     if (status.Failure()) {
-        UC_ERROR("memfd host register failed: device={} bytes={} status={}", deviceId_,
-                 segment.mem->Size(), status);
+        UC_ERROR(
+            "memfd host register failed: device={} local_rank={} segment={} "
+            "segment_rank={} bytes={} status={}. In the UCM config, try reducing "
+            "cache_rank_capacity_gb. Alternatively, reserve HugeTLB pages "
+            "before restarting the service.",
+            deviceId_, segment.owner ? rank : ownerRank_, segment.owner ? "local" : "peer", rank,
+            segment.mem->Size(), status);
         return status;
     }
     segment.deviceAddr = deviceAddr;

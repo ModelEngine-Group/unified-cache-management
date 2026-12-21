@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 if(NOT (RUNTIME_ENVIRONMENT STREQUAL "ascend"
         OR RUNTIME_ENVIRONMENT STREQUAL "ascend-a3"
         OR RUNTIME_ENVIRONMENT STREQUAL "simu"))

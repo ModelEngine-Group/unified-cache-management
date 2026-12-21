@@ -117,7 +117,7 @@ unknown store pipeline: <name>
 
 **常见原因**：
 
-- `cache_buffer_capacity_gb` 超出可用 `/dev/shm` 容量。
+- Cache2 计算出的本机容量超出可用主机内存。
 - 同节点多个 DP 实例分别分配 CacheStore buffer。
 - MLA 模型需要更多共享内存。
 
@@ -125,8 +125,15 @@ unknown store pipeline: <name>
 
 1. 用 `free -h` 检查主机内存。
 2. 用 `df -h /dev/shm` 检查共享内存。
-3. 根据主机容量显式设置正数 `cache_buffer_capacity_gb`。省略时，原生 Cache Store 的共享 buffer 默认为 256 GiB，非共享模式默认为每个 worker 32 GiB；vLLM 共享 buffer 路径会提供 128 GiB。非共享模式需计入主机上的每个 worker。
-4. 同节点运行多个 DP 实例时，按实例数量分配容量预算。
+3. 按本机 worker 数和主机可用内存调整 `cache_rank_capacity_gb`。
+4. 按本机实际使用的 worker 数计算容量。KV 和 EC 的预算需要相加。
+
+#### Cache2 主机内存注册失败
+
+出现 `memfd host register failed` 时，查看设备号、内存段所属 rank、字节数和运行时错误码。
+每个 worker 都需要注册自己的内存段（`local`）和同一域内其他 worker 的内存段（`peer`）。
+可以尝试调小对应连接器的 `cache_rank_capacity_gb` 并重启服务。
+如果仍然失败，请根据错误码排查设备运行时日志。
 
 #### 错误码 -50002（OsApiError）
 
@@ -154,8 +161,8 @@ unknown store pipeline: <name>
 **处理方法**：
 
 1. 用 `df -h <storage_backends_path>` 检查空间。
-2. 将 `posix_capacity_gb` 设在本部署可用的容量预算内，为文件系统的其他用户预留空间。
-3. `posix_capacity_gb > 0` 时自动启用 GC，确认设置符合预期。
+2. 将 `posix_capacity_gb` 设为 UCM 可使用的最大文件系统容量，单位为 GiB。远端文件系统建议专供 UCM KV cache 使用，并按其可用总容量填写。
+3. 确认回收阈值。容量设为正数时，默认在 KV cache 估算用量达到配置容量的 70% 时开始回收。
 
 #### 错误码 -50010（Timeout）
 
@@ -220,6 +227,31 @@ submit dump task failed. <error>
    [UC][D] Posix task(...) dispatching.
    ```
 3. 按[错误码参考](error-codes.md)定位具体错误。
+
+#### 文件描述符耗尽 {#open-file-limit}
+
+如果 Posix Store 日志出现 `Failed(24) to do open on block(...)` 或 `Too many open files`，Linux 的错误码 `24`（`EMFILE`）表示报错进程已达到打开文件描述符的软限制。
+
+对于 Docker 部署，在每个节点的 `docker run` 命令中加入 `--ulimit nofile=1048576:1048576`。先在运行 Docker 的 Linux 宿主机上用以下任一方式查看 `fs.nr_open`，确认它至少为 `1048576`。参见 [vLLM (CUDA) 快速开始](../user-guide/quick_start/index.md#vllm)。
+
+```bash
+# 将上限读入变量并打印
+nofile_max=$(cat /proc/sys/fs/nr_open)
+printf '%s\n' "$nofile_max"
+
+# 也可以直接查询该值
+sysctl -n fs.nr_open
+```
+
+如果当前值低于 `1048576`，由宿主机管理员执行以下命令临时调高。
+
+```bash
+sudo sysctl -w fs.nr_open=1048576
+```
+
+在使用 systemd 的宿主机上，如需重启后继续生效，可在 `/etc/sysctl.d/99-ucm-nofile.conf` 中保存 `fs.nr_open = 1048576`。
+
+用更新后的 `docker run` 命令重新创建容器。在容器内查看服务进程的 `/proc/<PID>/limits`，确认 `Max open files` 一行的软、硬限制。负载需要更高的值时，可按需提高 `--ulimit` 的数值，硬限制仍受宿主机 `fs.nr_open` 约束。
 
 ---
 

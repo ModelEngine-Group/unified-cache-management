@@ -390,6 +390,7 @@ def _install_stubs():
     _install_module(
         "ucm.integration.vllm.device",
         create_device=lambda *args, **kwargs: None,
+        get_cache_device_family=lambda: "cuda",
         get_current_device_id=lambda: 0,
         get_ucm_worker_torch_device=lambda local_rank: f"cuda:{local_rank}",
     )
@@ -821,7 +822,15 @@ def test_yuanrong_store_starts_resource_reporter_only_for_host_store(monkeypatch
 
 
 def test_default_metrics_config_matches_example_yaml():
-    assert DEFAULT_METRICS_CONFIG == _load_example_metrics_config_without_yaml()
+    example = _load_example_metrics_config_without_yaml()
+    assert DEFAULT_METRICS_CONFIG.keys() == example.keys()
+    for key, value in DEFAULT_METRICS_CONFIG.items():
+        if key in ("counter", "gauge", "histogram"):
+            assert sorted(value, key=lambda metric: metric["name"]) == sorted(
+                example[key], key=lambda metric: metric["name"]
+            )
+        else:
+            assert value == example[key]
 
 
 def test_posix_lookup_metrics_record_queries_and_returned_hits():
@@ -3166,6 +3175,8 @@ def test_layerwise_wait_for_save_records_completion_start():
 def layerwise_connector(request):
     _reset_fakes()
     connector = object.__new__(UCMLayerWiseConnector)
+    connector._vllm_config = SimpleNamespace(speculative_config=None)
+    connector._is_pp = True
     connector.first_layer_id = request.param
     connector.layer_ids = [request.param, request.param + 1]
     connector.layer_name_to_id = {
@@ -3181,6 +3192,7 @@ def layerwise_connector(request):
     connector._layerwise_load_bytes = 0
     connector._layerwise_save_bytes = 0
     connector.need_load = False
+    connector.cp_world_size = 1
     connector.tp_rank = 0
     connector.tp_size = 8
     connector.is_mla = True
@@ -3189,7 +3201,7 @@ def layerwise_connector(request):
         shard_size=64, extract_block_addrs=lambda *args, **kwargs: [[101], [102]]
     )
     connector._rank_consistency = SimpleNamespace(
-        submit_load=Mock(side_effect=lambda *args: object()), wait_load=Mock()
+        submit_load=Mock(side_effect=lambda *args, **kwargs: object()), wait_load=Mock()
     )
     connector._connector_worker_meta = SimpleNamespace(mark_failed=Mock())
     connector._record_load_error = Mock()
@@ -3385,6 +3397,7 @@ def test_layerwise_records_per_layer_load_duration_and_batch_sum():
 def test_layerwise_records_save_bytes_once():
     _reset_fakes()
     connector = object.__new__(UCMLayerWiseConnector)
+    connector._vllm_config = SimpleNamespace(speculative_config=None)
     connector._pending_dump_tasks = []
     connector._poll_pending_dump_tasks = lambda: None
     connector._layerwise_save_bytes = 512
@@ -3406,11 +3419,11 @@ def test_hybrid_layerwise_records_load_bytes_once():
     )
 
     connector = object.__new__(UCMHybridLinearAttentionLayerWiseConnector)
-    connector._layerwise_load_bytes = 768
-    connector._layerwise_load_bytes_recorded = False
+    connector._load_bytes_total = 768
+    connector._load_bytes_recorded = False
 
-    connector._record_layerwise_load_bytes()
-    connector._record_layerwise_load_bytes()
+    connector._record_load_bytes()
+    connector._record_load_bytes()
 
     assert fake_ucmmetrics.updated == [{"load_bytes_total": 768}]
 
@@ -3423,19 +3436,25 @@ def test_hybrid_layerwise_records_save_bytes_once():
 
     connector = object.__new__(UCMHybridLinearAttentionLayerWiseConnector)
     connector.is_save = True
-    connector._dump_transfer_data = ([], [], {}, {"req-1"})
+    connector.need_load = False
+    connector._dump_plan = None
+    connector._dump_tasks = []
+    connector._dumped_layers = set()
+    connector._dumped_group_slots = set()
+    connector._submitted_group_slots = set()
+    connector._waited_group_slots = set()
+    connector._load_bytes_total = 0
+    connector._load_bytes_recorded = False
     connector._connector_metadata = None
-    connector.commit_row_id = 0
-    connector.row_ids = []
-    connector.dump_tasks = {}
-    connector._layerwise_save_bytes = 896
+    connector._save_bytes_total = 896
     connector._rank_consistency = SimpleNamespace(finish_dump=lambda request_ids: None)
     connector.enable_event_sync = False
 
     connector.wait_for_save()
+    connector.wait_for_save()
 
     assert fake_ucmmetrics.updated == [{"save_bytes_total": 896}]
-    assert connector._layerwise_save_bytes == 0
+    assert connector._save_bytes_total == 0
     assert connector.is_save is False
 
 
@@ -4044,6 +4063,8 @@ def test_fawa_records_submitted_save_bytes():
     )
 
     connector = object.__new__(UCMFAWAConnector)
+    connector.dump_owner_size = 1
+    connector._async_dump_req_ids = set()
     request = SimpleNamespace(
         dump_keys=[b"key"],
         dump_hash_start=0,
@@ -4755,3 +4776,57 @@ def test_metrics_dispatcher_and_stats_zero_copy_swap_isolation():
     )
     assert cloned.data["counters_by_rank"]["0"] == {"load_bytes_total": 64.0}
     assert stats.data["counters_by_rank"]["0"] == {"load_bytes_total": 256.0}
+
+
+def test_layerwise_failed_load_filters_dump_keys_and_rebuilds_addresses(
+    layerwise_connector,
+    monkeypatch,
+):
+    connector = layerwise_connector
+    monkeypatch.setattr(
+        sys.modules["numpy"], "ascontiguousarray", lambda row: row, raising=False
+    )
+    connector.bind_connector_metadata(
+        SimpleNamespace(
+            request_meta={
+                "failed": RequestDispatchMeta(
+                    load_block_ids=([b"old-bad"], [1]),
+                    dump_block_ids=([b"new-bad"], [11]),
+                ),
+                "healthy": RequestDispatchMeta(
+                    load_block_ids=([b"old-good"], [2]),
+                    dump_block_ids=([b"new-good"], [22]),
+                ),
+            }
+        )
+    )
+    connector._get_rank_dump_blocks = lambda req: req.dump_block_ids
+    connector._is_pp = True
+    connector._get_event_handle = lambda: 0
+    connector._rank_consistency.submit_dump = Mock(return_value=object())
+    connector.kv_cache_layout.extract_block_addrs = Mock(
+        side_effect=lambda blocks, **kwargs: [
+            [100 * layer + block for block in blocks] for layer in range(2)
+        ]
+    )
+    first, second = connector.layer_name_to_id
+    connector.save_kv_layer(first, None, None)
+    assert connector.dump_total_ptrs == [[11, 22], [111, 122]]
+
+    connector.start_load_kv(None)
+    connector._rank_consistency.wait_load.side_effect = [
+        RuntimeError("prefix load failed"),
+        None,
+    ]
+    connector.wait_for_layer_load(first)
+    assert connector._failure_req_ids == {"failed"}
+
+    connector.save_kv_layer(second, None, None)
+    call = connector._rank_consistency.submit_dump.call_args.args
+    assert call[1] == {"healthy": {b"new-good"}}
+    assert call[2] == [b"new-good"]
+    assert call[3] == [1]
+    assert list(call[4]) == [122]
+    assert connector.kv_cache_layout.extract_block_addrs.call_args.args == ([22],)
+    connector.wait_for_save()
+    assert connector._async_dump_req_ids == {"healthy"}

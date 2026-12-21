@@ -33,6 +33,7 @@
 #include <string>
 #include <thread>
 #include <tuple>
+#include <utility>
 #include <vector>
 #include "gc_lease.h"
 #include "global_config.h"
@@ -50,6 +51,10 @@ struct ShardTaskResult {
     bool scanned{false};
     size_t files{0};
     bool limited{false};
+    // Victims kept because their mtime changed after they were picked.
+    size_t changed{0};
+    // Victims deleted by this task.
+    size_t removed{0};
     std::vector<FileInfo> candidates;
     std::mutex attemptMutex;
     std::optional<BackendManager::BackendAttempt> attempt;
@@ -61,7 +66,7 @@ struct ShardTaskContext {
     std::string shard;
     std::shared_ptr<Latch> waiter;
     std::shared_ptr<ShardTaskResult> result;
-    std::shared_ptr<const std::vector<Detail::BlockId>> victims;
+    std::shared_ptr<const std::vector<FileInfo>> victims;
 };
 
 class ShardGarbageCollector {
@@ -81,8 +86,13 @@ private:
     std::vector<std::shared_ptr<ShardTaskResult>> RunShardTasks(
         std::vector<ShardTaskContext> tasks);
     void ProcessTask(ShardTaskContext& ctx);
-    void RemoveFiles(const std::vector<Detail::BlockId>& blocks, const std::string& backend,
-                     const ShardTaskResult& result);
+    // Returns how many files were removed and how many were kept because their mtime changed.
+    std::pair<size_t, size_t> RemoveFiles(const std::vector<FileInfo>& files,
+                                          const std::string& backend,
+                                          const ShardTaskResult& result);
+    // Logs the files kept because their mtime changed, and adds the removed files to
+    // cycleRemoved_.
+    void ReportRemoved(const std::vector<std::shared_ptr<ShardTaskResult>>& results);
     void OnTaskTimeout(const ShardTaskContext& ctx, ssize_t tid);
     void GCCheckLoop();
     void StopBackgroundCheck();
@@ -96,6 +106,10 @@ private:
     std::mutex gcCheckMtx_;
     std::condition_variable gcCheckCv_;
     std::atomic<bool> stop_{false};
+    // Files removed in the running GC cycle. Only the GC check thread touches it.
+    size_t cycleRemoved_{0};
+    // Files removed in the latest finished check interval, read by the process-wide report.
+    std::atomic<size_t> lastIntervalRemoved_{0};
     GcLease lease_;
     bool leaseEnable_{false};
 };

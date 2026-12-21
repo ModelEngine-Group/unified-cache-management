@@ -420,6 +420,8 @@ Status AioImpl::SubmitIo(iocb* cb)
             std::this_thread::sleep_for(std::chrono::microseconds(200));
             continue;
         }
+        if (eno == ENOENT || eno == ESTALE) { return Status::NotFound(); }
+        if (eno == ENOSPC || eno == EDQUOT) { return Status::NoSpace(); }
         return Status::OsApiError(std::string(strerror(eno)));
     }
 }

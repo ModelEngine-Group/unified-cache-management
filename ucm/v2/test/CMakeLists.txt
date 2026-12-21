@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 file(GLOB_RECURSE UCM_TEST_CC_SOURCES CONFIGURE_DEPENDS "*.cc")
 list(FILTER UCM_TEST_CC_SOURCES EXCLUDE REGEX "fixtures/stub_store\\.cc$")
 add_executable(ucm_test ${UCM_TEST_CC_SOURCES})

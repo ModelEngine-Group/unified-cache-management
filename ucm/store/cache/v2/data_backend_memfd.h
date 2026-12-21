@@ -96,7 +96,7 @@ private:
     static const char* PageBackingName(PageBacking backing);
     static size_t PageSizeOf(PageBacking backing, size_t systemPageSize);
     Status PrepareLocalMemory(MemFd& mem, PageBacking backing, bool& canRetry);
-    Status RegisterSegment(Segment& segment);
+    Status RegisterSegment(size_t rank);
     /* memfd name, and the abstract socket a peer uses to fetch the fd. */
     std::string SegmentName(size_t rank) const;
     std::string SocketName(size_t rank) const;

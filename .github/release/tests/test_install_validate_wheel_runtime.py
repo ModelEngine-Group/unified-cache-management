@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -23,7 +24,9 @@ def _run_install(
         json.dumps(
             {
                 "distribution": distribution,
+                "sha256": hashlib.sha256(wheel.read_bytes()).hexdigest(),
                 "version": "0.2.0",
+                "required_runtime_libraries": ["libruntime.so"],
                 "external_libraries": ["libruntime.so", "libascend_hal.so"],
                 "deferred_external_libraries": ["libascend_hal.so"],
                 "dependencies": ["wrapt==1.17.2"],
@@ -100,6 +103,7 @@ def test_local_wheel_validation_uses_native_pinned_runtime_and_propagates_failur
     assert "EXPECTED_UCM_VERSION=0.2.0" in run
     assert "EXPECTED_WHEEL_GLIBC_FLOOR=GLIBC_2.34" in run
     assert 'EXPECTED_RUNTIME_REQUIREMENTS=["wrapt==1.17.2"]' in run
+    assert 'REQUIRED_RUNTIME_LIBRARIES=["libruntime.so"]' in run
     assert 'DEFERRED_EXTERNAL_LIBRARIES=["libascend_hal.so"]' in run
 
 

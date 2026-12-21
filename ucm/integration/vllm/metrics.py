@@ -1,3 +1,6 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+import copy
 import math
 from dataclasses import dataclass, field
 from typing import Any

@@ -1,3 +1,5 @@
+// Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 #include "compressor.h"
 #include <shared_mutex>
 #include "logger/logger.h"

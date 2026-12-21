@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 file(GLOB_RECURSE UCM_CACHE_STORE_SOURCES "./v2/*.cc")
 add_library(cachestore SHARED ${UCM_CACHE_STORE_SOURCES})
 target_link_libraries(cachestore PUBLIC storeintf trans infra_logger metrics)

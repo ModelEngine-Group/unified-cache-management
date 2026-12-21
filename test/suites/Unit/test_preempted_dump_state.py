@@ -36,7 +36,9 @@ def connector():
         "_poll_pending_dump_tasks",
         "_non_negative_ms",
         "wait_for_save",
+        "_rank_store_block_ids",
         "_generate_dispatch_meta",
+        "_clear_load_failure",
     }
     cls.body = [
         n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in methods
@@ -191,6 +193,7 @@ def real_worker(enabled=True):
     w.enable_event_sync = False
     w.device = None
     w.tp_rank = 0
+    w.tp_size = 1
     w.is_mla = False
     w.block_data_size = 1
     ptr = Mock()
@@ -204,7 +207,12 @@ def real_worker(enabled=True):
 
 
 def report(manager):
-    meta = NS(missing_reqs=set(), missing_blocks=set(), dump_succeeded_blocks=set())
+    meta = NS(
+        missing_reqs=set(),
+        missing_blocks=set(),
+        dump_succeeded_blocks=set(),
+        dump_failed_blocks=set(),
+    )
     manager.update_worker_meta(meta)
     return meta
 

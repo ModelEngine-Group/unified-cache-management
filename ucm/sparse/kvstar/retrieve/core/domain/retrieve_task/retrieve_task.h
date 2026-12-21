@@ -1,21 +1,18 @@
+// Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 #ifndef UCM_SPARSE_KVSTAR_RETRIEVE_RETRIEVE_TASK_H
 #define UCM_SPARSE_KVSTAR_RETRIEVE_RETRIEVE_TASK_H
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
-#include <optional>
-#include "retrieve_task_waiter.h"
 #include "computation_task.h"
+#include "retrieve_task_waiter.h"
 
 namespace KVStar {
 
-enum DeviceType {
-    CPU = 0,
-    NPU,
-    GPU,
-    TYPE_END
-};
+enum DeviceType { CPU = 0, NPU, GPU, TYPE_END };
 
 struct RetrieveTask {
     PlainTensor queryGroup;

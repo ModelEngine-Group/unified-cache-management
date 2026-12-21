@@ -144,6 +144,41 @@ def test_tokens_per_state_geometry_matches_compress_ratio(ratio):
     )
 
 
+@pytest.mark.parametrize("ratio", [4, 128])
+def test_native_num_states_without_legacy_helper(detection, ratio):
+    detection(False)
+    runtime_spec = SimpleNamespace(
+        block_size=32 * ratio,
+        tokens_per_state=ratio,
+        num_states=32,
+        sliding_window=None,
+    )
+    worker_spec = nested(attention=runtime_spec, indexer=runtime_spec)
+    expected = BlockGeometry(32 * ratio, 32)
+    assert geometry(runtime_spec) == expected
+    assert geometry(worker_spec) == expected
+
+    if ratio == 4:
+        connector = SYMBOLS["UCMFAWAConnector"]
+        for role_spec in (runtime_spec, worker_spec):
+            config = SimpleNamespace(
+                kv_cache_groups=[
+                    SimpleNamespace(
+                        kv_cache_spec=role_spec, layer_names=["attention", "indexer"]
+                    )
+                ]
+            )
+            assert connector._get_ascend_base_block_size(config) == 32
+
+
+def test_inconsistent_native_num_states_are_rejected(detection):
+    detection(False)
+    runtime_spec = SimpleNamespace(block_size=128, tokens_per_state=4, num_states=128)
+
+    with pytest.raises(ValueError, match="Inconsistent Ascend block geometry"):
+        geometry(runtime_spec)
+
+
 def test_nested_mixed_geometry_reports_layers():
     group = nested(
         **{

@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field

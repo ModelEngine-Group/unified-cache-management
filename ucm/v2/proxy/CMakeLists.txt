@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 file(GLOB_RECURSE UCM_PROXY_CORE_SOURCE_FILES CONFIGURE_DEPENDS "*.cc")
 list(FILTER UCM_PROXY_CORE_SOURCE_FILES EXCLUDE REGEX "proxy\\.py\\.cc$")
 

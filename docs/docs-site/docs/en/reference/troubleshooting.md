@@ -107,15 +107,22 @@ unknown store pipeline: <name>
 #### Error Code -50001 (OutOfMemory)
 
 **Common causes**:
-- `cache_buffer_capacity_gb` is set too large for available `/dev/shm`
+- The computed Cache2 capacity exceeds available host memory.
 - Multiple DP instances on the same node each allocate their own CacheStore buffer
 - MLA models require more shared memory
 
 **Solution**:
 1. Check system memory: `free -h`
 2. Check shared memory: `df -h /dev/shm`
-3. Set a positive explicit `cache_buffer_capacity_gb` appropriate to the host. Without one, native Cache Store uses 256 GiB with shared buffers or 32 GiB per unshared worker; the vLLM shared-buffer path supplies 128 GiB. Account for every unshared worker on the host.
-4. When running multiple DP instances on one node, reduce the value proportionally
+3. Adjust `cache_rank_capacity_gb` based on the local worker count and available host memory.
+4. Count each local worker once per connector. KV and EC have separate budgets.
+
+#### Cache2 host memory registration failed
+
+For `memfd host register failed`, check the device, segment rank, size and runtime status code.
+A worker registers both its own segment (`local`) and other workers' segments (`peer`) in the same domain.
+Try lowering `cache_rank_capacity_gb` for the affected connector and restart.
+If registration still fails, check the device runtime logs for the reported status code.
 
 #### Error Code -50002 (OsApiError)
 
@@ -139,8 +146,8 @@ unknown store pipeline: <name>
 
 **Solution**:
 1. Check disk space: `df -h <storage_backends_path>`
-2. Set `posix_capacity_gb` within the capacity budget available to this deployment; leave space for other users of the filesystem.
-3. GC is automatically enabled when `posix_capacity_gb > 0` — verify it is set correctly
+2. Set `posix_capacity_gb` to the maximum filesystem capacity available to UCM, in GiB. For remote storage, use a filesystem dedicated to UCM KV cache and enter its full usable capacity.
+3. Check the GC threshold. With a positive capacity and default settings, GC starts when estimated KV cache usage reaches 70% of the configured capacity.
 
 #### Error Code -50010 (Timeout)
 
@@ -199,6 +206,31 @@ submit dump task failed. <error>
    [UC][D] Posix task(...) dispatching.
    ```
 3. Check if the error code matches one from the [error code reference](error-codes.md)
+
+#### File descriptor exhaustion {#open-file-limit}
+
+If the Posix Store logs `Failed(24) to do open on block(...)` or `Too many open files`, Linux error `24` (`EMFILE`) indicates that the failing process reached its soft limit for open file descriptors.
+
+For Docker deployments, add `--ulimit nofile=1048576:1048576` to `docker run` on each node. On the Linux host running Docker, use either method below to check that `fs.nr_open` is at least `1048576`. See [Quickstart for vLLM (CUDA)](../user-guide/quick_start/index.md#vllm).
+
+```bash
+# Read the ceiling into a variable and print it
+nofile_max=$(cat /proc/sys/fs/nr_open)
+printf '%s\n' "$nofile_max"
+
+# Or query the value directly
+sysctl -n fs.nr_open
+```
+
+If the current value is below `1048576`, an administrator can run the following command on the host to raise it temporarily.
+
+```bash
+sudo sysctl -w fs.nr_open=1048576
+```
+
+On a host that uses systemd, save `fs.nr_open = 1048576` in `/etc/sysctl.d/99-ucm-nofile.conf` to keep the setting after a reboot.
+
+Recreate the container with the updated `docker run` command. Inside the container, check the soft and hard limits in the `Max open files` row of `/proc/<PID>/limits` for the service process. If the workload needs more file descriptors, you can set a higher `--ulimit` value up to the host’s `fs.nr_open` ceiling.
 
 ---
 

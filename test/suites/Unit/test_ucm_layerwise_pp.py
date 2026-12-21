@@ -1,4 +1,4 @@
-"""CPU-only checks for the PP-aware layer-wise connector store wiring.
+"""CPU-only checks for the PP-aware connector store wiring.
 
 Like test_hla_connector.py, extract the reviewed methods from
 ucm_connector.py with AST so the tests run without torch, vLLM or NPU
@@ -13,7 +13,6 @@ harness (pynvml, evaluator configs) which these tests do not need.
 
 import ast
 import copy
-import math
 import posixpath
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -26,12 +25,13 @@ import pytest
 ROOT = Path(__file__).resolve().parents[3]
 CONNECTOR_PATH = ROOT / "ucm/integration/vllm/ucm_connector.py"
 
-CLASS_NAME = "UCMLayerWiseConnector"
+CLASS_NAME = "UCMDirectConnector"
 METHODS = {
     "_pp_stage_name",
     "_pp_stage_paths",
     "_configure_pp_store",
     "_lookup_all_stages",
+    "_rank_store_block_ids",
     "_get_lookup_pool",
     "shutdown",
     "get_handshake_metadata",
@@ -85,7 +85,7 @@ def _load_connector_class(existing=(BACKEND,)):
     nodes = []
     for node in ast.parse(CONNECTOR_PATH.read_text(encoding="utf-8-sig")).body:
         if isinstance(node, ast.ClassDef) and node.name == CLASS_NAME:
-            node.bases = [ast.Name(id=DIRECT_CLASS, ctx=ast.Load())]
+            node.bases = []
             node.body = [
                 item for item in node.body if getattr(item, "name", None) in METHODS
             ]
@@ -96,12 +96,22 @@ def _load_connector_class(existing=(BACKEND,)):
     factory = MagicMock()
     fake_os = FakeOs(existing)
     logger = MagicMock()
+    cache_config = CONNECTOR_PATH.with_name("cache_config.py")
+    capacity_names = {
+        "cache_rank_count",
+        "cache_stage_rank_count",
+        "configure_cache_capacity",
+    }
+    nodes[:0] = [
+        node
+        for node in ast.parse(cache_config.read_text(encoding="utf-8")).body
+        if isinstance(node, ast.FunctionDef) and node.name in capacity_names
+    ]
     namespace = {
         "__name__": __name__,
-        DIRECT_CLASS: _load_direct_class(),
         "Any": Any,
         "Optional": Optional,
-        "math": math,
+        "get_cache_device_family": lambda: "unknown",
         "os": fake_os,
         "copy": copy,
         "logger": logger,
@@ -152,7 +162,7 @@ def _make_connector(
     tp_size: int = 4,
     is_mla: bool = False,
     gc_owner: bool = False,
-    buffer_gb: int = 128,
+    per_rank_gib: int = 16,
     posix_gb: int = 0,
     store_name: str = "UcmPipelineStore",
     module_path: Optional[str] = None,
@@ -161,7 +171,7 @@ def _make_connector(
     connector_config = {
         "store_pipeline": "Cache|Posix",
         "share_buffer_enable": True,
-        "cache_buffer_capacity_gb": buffer_gb,
+        "cache_rank_capacity_gb": per_rank_gib,
         "posix_capacity_gb": posix_gb,
     }
     if storage_backends is not None:
@@ -176,17 +186,17 @@ def _make_connector(
 
     conn = cls.__new__(cls)
     conn._vllm_config = SimpleNamespace(
-        parallel_config=SimpleNamespace(pipeline_parallel_size=pp_size)
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_size=pp_size,
+            tensor_parallel_size=tp_size,
+            world_size=world_size,
+        )
     )
-    conn._get_world_size = lambda: world_size
     conn.tp_size = tp_size
     conn.is_mla = is_mla
     conn.unique_id = "engine"
     conn._gc_owner = gc_owner
     conn.connector_configs = [entry]
-    conn._set_default_shm_buffer_capacity = lambda config: config.setdefault(
-        "cache_buffer_capacity_gb", buffer_gb
-    )
     return conn
 
 
@@ -291,12 +301,97 @@ def test_configure_pp_store_splits_budget_per_stage():
 
     conn._configure_pp_store(config, 1, 4, 4)
 
-    # 8 ranks on the node / tp 4 = 2 stages share the node buffer budget.
+    # Each stage gets 16 GiB for each of its four local workers.
     assert config["cache_buffer_capacity_gb"] == 64
     # Disk capacity is split across all PP stages, not just the local ones.
     assert config["posix_capacity_gb"] == 512
     assert config["storage_backends"] == [f"{BACKEND}/pp_1_l4-4"]
     assert config["local_rank_size"] == 4
+
+
+@pytest.mark.parametrize(
+    "node_rank,pp_rank,local_stage_ranks", [(0, 0, 4), (0, 1, 2), (1, 1, 2), (1, 2, 4)]
+)
+def test_configure_pp_store_counts_only_stage_workers_on_the_node(
+    node_rank, pp_rank, local_stage_ranks
+):
+    cls, _, _ = _load_connector_class()
+    conn = _make_connector(cls, pp_size=3, world_size=6, tp_size=2)
+    parallel = conn._vllm_config.parallel_config
+    parallel.prefill_context_parallel_size = 2
+    parallel.distributed_executor_backend = "mp"
+    parallel.nnodes_within_dp = 2
+    parallel.node_rank_within_dp = node_rank
+    config = copy.deepcopy(conn.connector_configs[0]["ucm_connector_config"])
+
+    conn._configure_pp_store(config, pp_rank, pp_rank * 4, 4)
+
+    assert config["local_rank_size"] == local_stage_ranks
+    assert config["cache_buffer_capacity_gb"] == local_stage_ranks * 16
+
+
+def test_hla_pp_store_uses_only_its_workers_on_a_split_stage():
+    cls, _, _ = _load_connector_class()
+    conn = _make_connector(cls, pp_size=3, world_size=6, tp_size=4)
+    parallel = conn._vllm_config.parallel_config
+    parallel.distributed_executor_backend = "mp"
+    parallel.nnodes_within_dp = 2
+    parallel.node_rank_within_dp = 1
+    conn.pp_rank = 1
+    config = copy.deepcopy(conn.connector_configs[0]["ucm_connector_config"])
+
+    hla_path = CONNECTOR_PATH.with_name("hla_connector.py")
+    hla_class = next(
+        node
+        for node in ast.parse(hla_path.read_text(encoding="utf-8")).body
+        if isinstance(node, ast.ClassDef)
+        and node.name == "UCMHybridLinearAttentionConnector"
+    )
+    method = next(
+        node
+        for node in hla_class.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "_configure_host_cache_for_stage"
+    )
+    scope = cls._configure_pp_store.__globals__.copy()
+    exec(
+        compile(ast.Module(body=[method], type_ignores=[]), str(hla_path), "exec"),
+        scope,
+    )
+    scope[method.name](conn, config)
+
+    assert config["local_rank_size"] == 2
+    assert config["cache_buffer_capacity_gb"] == 32
+    assert config["unique_id"] == "engine_pp1"
+
+
+def test_configure_pp_store_counts_odd_local_stage_workers():
+    cls, _, _ = _load_connector_class()
+    conn = _make_connector(cls, pp_size=5, world_size=5, tp_size=4)
+    parallel = conn._vllm_config.parallel_config
+    parallel.distributed_executor_backend = "mp"
+    parallel.nnodes_within_dp = 4
+    parallel.node_rank_within_dp = 1
+    config = copy.deepcopy(conn.connector_configs[0]["ucm_connector_config"])
+
+    conn._configure_pp_store(config, 1, 8, 8)
+
+    assert config["local_rank_size"] == 3
+
+
+def test_configure_pp_store_uses_stage_workers_on_middle_node():
+    cls, _, _ = _load_connector_class()
+    conn = _make_connector(cls, pp_size=5, world_size=10, tp_size=6, per_rank_gib=12)
+    parallel = conn._vllm_config.parallel_config
+    parallel.distributed_executor_backend = "mp"
+    parallel.nnodes_within_dp = 3
+    parallel.node_rank_within_dp = 1
+    config = copy.deepcopy(conn.connector_configs[0]["ucm_connector_config"])
+
+    conn._configure_pp_store(config, 2, 8, 4)
+
+    assert config["local_rank_size"] == 6
+    assert config["cache_buffer_capacity_gb"] == 72
 
 
 def test_configure_pp_store_namespaces_cache_id_by_layer_allocation():
@@ -314,10 +409,10 @@ def test_configure_pp_store_namespaces_cache_id_by_layer_allocation():
 
 def test_configure_pp_store_rejects_zero_buffer_capacity():
     cls, _, _ = _load_connector_class()
-    conn = _make_connector(cls, pp_size=2, world_size=8, tp_size=4, buffer_gb=1)
+    conn = _make_connector(cls, pp_size=2, world_size=8, tp_size=4, per_rank_gib=0)
     config = copy.deepcopy(conn.connector_configs[0]["ucm_connector_config"])
 
-    with pytest.raises(ValueError, match="cache_buffer_capacity_gb=1 is too small"):
+    with pytest.raises(ValueError, match="cache_rank_capacity_gb must be an integer"):
         conn._configure_pp_store(config, 0, 0, 4)
 
 
@@ -341,7 +436,7 @@ def test_configure_pp_store_requires_storage_backends():
 
 def test_configure_pp_store_splits_domain_budget_with_legacy_share_flag_disabled():
     cls, _, _ = _load_connector_class()
-    conn = _make_connector(cls, buffer_gb=8)
+    conn = _make_connector(cls, per_rank_gib=1)
     config = copy.deepcopy(conn.connector_configs[0]["ucm_connector_config"])
     config["share_buffer_enable"] = False
 
@@ -504,7 +599,7 @@ def _store_with_hit(hit: int):
 
 
 def _lookup_connector(hits: list[int]):
-    """Build a layer-wise connector whose stage stores report the hit indices."""
+    """Build a connector whose stage stores report the hit indices."""
     cls, _, _ = _load_connector_class()
     connector = cls.__new__(cls)
     stores = [_store_with_hit(hit) for hit in hits]
@@ -515,6 +610,8 @@ def _lookup_connector(hits: list[int]):
     connector._lookup_one_stage = lambda store, block_ids: store.lookup_on_prefix(
         block_ids
     )
+    # shutdown() releases the async-load event, which this fixture never binds.
+    connector._release_bound_async_load_event = lambda: None
     return connector
 
 
@@ -630,6 +727,7 @@ def test_lookup_propagates_store_errors():
     )
     connector.store = _store_with_hit(3)
     connector._pp_stores = [_store_with_hit(3), SimpleNamespace(lookup_on_prefix=boom)]
+    connector._release_bound_async_load_event = lambda: None
 
     try:
         with pytest.raises(OSError, match="posix lookup failed"):
@@ -701,3 +799,124 @@ def test_cp_connector_accepts_pp_and_reaches_layerwise_parent():
     config = SimpleNamespace(parallel_config=SimpleNamespace(pipeline_parallel_size=2))
     with pytest.raises(ParentReached, match="layerwise parent reached"):
         namespace["CPUnderTest"](config, None)
+
+
+# --------------------------------------------------------------------------
+# Store keys follow the TP rank, not the global rank
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "tp_size,global_rank,is_mla,rekeyed",
+    [
+        (2, 0, False, False),  # stage 0, TP rank 0
+        (2, 1, False, True),  # stage 0, TP rank 1
+        (2, 2, False, False),  # stage 1, TP rank 0: global rank 2 must not re-key
+        (2, 3, False, True),  # stage 1, TP rank 1
+        (1, 1, False, False),  # stage 1 with TP=1
+        (2, 3, True, False),  # MLA keys are shared by every rank
+    ],
+)
+def test_store_keys_follow_tp_rank_not_global_rank(
+    tp_size, global_rank, is_mla, rekeyed
+):
+    cls, _, _ = _load_connector_class()
+    connector = cls.__new__(cls)
+    connector.tp_size = tp_size
+    connector.tp_rank = global_rank
+    connector.is_mla = is_mla
+    connector.request_hasher = lambda block_id: b"rank-" + block_id
+    keys = [b"a", b"b"]
+
+    store_keys = connector._rank_store_block_ids(keys)
+
+    assert store_keys == ([b"rank-a", b"rank-b"] if rekeyed else keys)
+
+
+def test_dspark_draft_shards_load_and_save_without_attention_hooks():
+    tree = ast.parse(CONNECTOR_PATH.read_text(encoding="utf-8-sig"))
+    cls = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "UCMLayerWiseConnector"
+    )
+    cls.bases = [ast.copy_location(ast.Name(id="Base", ctx=ast.Load()), cls)]
+    cls.body = [
+        node
+        for node in cls.body
+        if getattr(node, "name", None)
+        in {"_dspark_draft_layers", "finish_forward", "wait_for_save"}
+    ]
+    base = type("Base", (), {"finish_forward": lambda self: None})
+    layout_type = type("MiniMaxM3KVCacheLayout", (), {})
+    namespace = {
+        "Base": base,
+        "MiniMaxM3KVCacheLayout": layout_type,
+        "time": SimpleNamespace(perf_counter=lambda: 1),
+        "ucmmetrics": MagicMock(),
+    }
+    exec(
+        compile(ast.Module(body=[cls], type_ignores=[]), "<dspark>", "exec"), namespace
+    )
+    connector = namespace["UCMLayerWiseConnector"]()
+    connector._vllm_config = SimpleNamespace(
+        speculative_config=SimpleNamespace(method="dspark")
+    )
+    connector.kv_cache_layout = layout_type()
+    connector.kv_cache_layout.num_hidden_layers = 60
+    connector.layer_name_to_id = {
+        f"model.layers.{layer_id}.self_attn.attn": layer_id
+        for layer_id in range(30, 65)
+    }
+    connector.load_tasks = {60: {"req": object()}}
+    loaded = []
+
+    def wait(name):
+        layer_id = connector.layer_name_to_id[name]
+        loaded.append(layer_id)
+        connector.load_tasks.pop(layer_id)
+        if layer_id < 64:
+            connector.load_tasks[layer_id + 1] = {"req": object()}
+
+    connector.wait_for_layer_load = wait
+    connector.finish_forward()
+    assert loaded == list(range(60, 65))
+    assert not connector.load_tasks
+
+    connector._dumped_layer_ids = set(range(30, 60))
+    saved = []
+
+    def save(name, *args):
+        layer_id = connector.layer_name_to_id[name]
+        saved.append(layer_id)
+        connector._dumped_layer_ids.add(layer_id)
+
+    connector.save_kv_layer = save
+    connector._pending_dump_tasks = []
+    connector._poll_pending_dump_tasks = lambda: None
+    connector._layerwise_save_bytes = 0
+    connector._connector_metadata = None
+    connector.wait_for_save()
+    connector.wait_for_save()
+    assert saved == list(range(60, 65))
+    assert connector._dumped_layer_ids == set(range(30, 65))
+
+
+def test_dispatcher_forwards_finish_forward():
+    tree = ast.parse(CONNECTOR_PATH.read_text(encoding="utf-8-sig"))
+    cls = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "UCMConnector"
+    )
+    method = next(
+        node for node in cls.body if getattr(node, "name", None) == "finish_forward"
+    )
+    namespace = {}
+    exec(
+        compile(ast.Module(body=[method], type_ignores=[]), "<dispatch>", "exec"),
+        namespace,
+    )
+    child = SimpleNamespace(finish_forward=MagicMock())
+    namespace["finish_forward"](SimpleNamespace(connector=child))
+    child.finish_forward.assert_called_once_with()

@@ -117,7 +117,10 @@ if(BUILD_KV_CLIENT_PROVIDER_AIV)
     target_compile_definitions(kv_transport PRIVATE UCM_ASU_ENABLE_AIV_PROVIDER=1)
 endif()
 
-file(GLOB_RECURSE KV_CLIENT_SOURCES CONFIGURE_DEPENDS client/*.cc)
+file(GLOB_RECURSE KV_CLIENT_SOURCES CONFIGURE_DEPENDS
+    client/*.cc
+    common/layout/*.cc
+)
 add_library(kv_client SHARED ${KV_CLIENT_SOURCES})
 target_include_directories(kv_client
     PUBLIC
@@ -126,6 +129,7 @@ target_include_directories(kv_client
 target_include_directories(kv_client
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/common/utils
+        ${CMAKE_CURRENT_SOURCE_DIR}/common/layout
         ${CMAKE_CURRENT_SOURCE_DIR}/common/ds
         ${CMAKE_CURRENT_SOURCE_DIR}/common/logger
         ${CMAKE_CURRENT_SOURCE_DIR}/common/runtime
@@ -136,8 +140,31 @@ target_link_libraries(kv_client PUBLIC kv_transport pthread)
 target_link_libraries(kv_client PRIVATE kv_metrics)
 target_compile_definitions(kv_client PRIVATE SPDLOG_FMT_EXTERNAL)
 
-set(INSTALL_REL_PATH "kv_semantics/src")
-set_target_properties(kv_client PROPERTIES INSTALL_RPATH "$ORIGIN")
-set_target_properties(kv_transport PROPERTIES INSTALL_RPATH "$ORIGIN")
-install(TARGETS kv_client kv_transport LIBRARY DESTINATION ${INSTALL_REL_PATH} COMPONENT ucm)
-install(TARGETS kv_client kv_transport LIBRARY DESTINATION ucm/store/asu COMPONENT ucm)
+set_target_properties(kv_client kv_transport PROPERTIES INSTALL_RPATH "$ORIGIN")
+install(TARGETS kv_client kv_transport
+        LIBRARY DESTINATION "${KV_CLIENT_INSTALL_LIBDIR}" COMPONENT ucm)
+
+if(BUILD_MOONCAKE_PLUGIN)
+    # find_path skips the prefix search when its cache entry is empty.
+    if(MOONCAKE_PLUGIN_INCLUDE_DIR STREQUAL "")
+        unset(MOONCAKE_PLUGIN_INCLUDE_DIR CACHE)
+    endif()
+    find_path(MOONCAKE_PLUGIN_INCLUDE_DIR
+        NAMES external_store_plugin.h
+        PATH_SUFFIXES mooncake_store
+        DOC "Directory containing Mooncake's external_store_plugin.h")
+    if(NOT EXISTS "${MOONCAKE_PLUGIN_INCLUDE_DIR}/external_store_plugin.h")
+        message(FATAL_ERROR
+            "The Mooncake plugin requires external_store_plugin.h. "
+            "Set MOONCAKE_PLUGIN_INCLUDE_DIR to its directory or set BUILD_MOONCAKE_PLUGIN=OFF.")
+    endif()
+
+    add_library(kvclient_mooncake_plugin SHARED mooncake/kvclient_plugin.cc)
+    target_include_directories(kvclient_mooncake_plugin PRIVATE "${MOONCAKE_PLUGIN_INCLUDE_DIR}")
+    target_link_libraries(kvclient_mooncake_plugin PRIVATE kv_client)
+    set_target_properties(kvclient_mooncake_plugin PROPERTIES INSTALL_RPATH "$ORIGIN")
+    install(TARGETS kvclient_mooncake_plugin
+            LIBRARY DESTINATION "${KV_CLIENT_INSTALL_LIBDIR}" COMPONENT ucm)
+    install(FILES ../kv_test/mooncake.env.example
+            DESTINATION "${KV_CLIENT_INSTALL_LIBDIR}" COMPONENT ucm)
+endif()

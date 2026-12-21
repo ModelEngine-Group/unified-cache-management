@@ -1,3 +1,5 @@
+// Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 #ifndef ATB_KV_LOG_H
 #define ATB_KV_LOG_H
 #include <ctime>

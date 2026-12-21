@@ -209,6 +209,7 @@ def _install_vllm_stubs() -> None:
     _mod(
         "ucm.integration.vllm.device",
         create_device=lambda *args, **kwargs: None,
+        get_cache_device_family=lambda: "npu",
         get_current_device_id=lambda: 0,
         get_ucm_worker_torch_device=lambda local_rank: f"npu:{local_rank}",
     )
@@ -320,6 +321,7 @@ def _make_vllm_config(
                     "store_pipeline": "Cache|Posix",
                     "storage_backends": storage_backend,
                     "cache_buffer_capacity_gb": 4,
+                    "posix_capacity_gb": 100,
                 },
             }
         ],

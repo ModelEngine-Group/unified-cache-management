@@ -28,6 +28,7 @@ UCM、HLA 和 HMA 的整存整取模式使用请求级异步加载外部 KV。Wo
 | `persist_token_threshold` | 选填 | int | `0` | 当请求长度小于 `persist_token_threshold` 时，UCM 软件不对该请求进行处理。 |
 | `wa_dump_block_wise` | 选填 | bool | `true` | 仅在 FAWA connector 中使用。`true`: 每个 block 的 WA cache 都会被 dump（高频 dump）；`false`: 只 dump 每个 chunk prefill 最后 block 的 WA cache（低频 dump）。 |
 | `load_tokens_threshold` | 选填 | int | `2048` | 设置触发 KV cache 加载的最小 token 阈值，仅在 DeepSeek V4 系列模型生效。当外部命中 tokens 数 > `load_tokens_threshold` 时触发 KV Cache 加载。 |
+| `enable_kv_cache_metadata` | 选填 | bool | 默认 `true` | vLLM 的 FAWA、UCMDirect 和 HLA 在 `Cache\|Posix` 或 `Posix` Store 初始化后导出 KV 布局 JSON。设为 `false` 可关闭导出，已有文件保留，KV 读写不受影响。 |
 | `enable_record_traces` | 选填 | bool | `false` | 用来记录请求信息（时间戳，输入长度，输出长度等信息）。 |
 | `enable_metrics` | 选填 | bool | 默认 `true` | 是否开启 metrics 收集。 |
 | `use_lite` | 选填 | bool | `false` | 是否启用 UCM Lite 功能。不对 KV Cache 数据进行保存和加载，仅对元数据进行保存和查询。仅可用于评估 KV Cache 命中率情况，无加速效果。 |
@@ -42,6 +43,26 @@ UCM、HLA 和 HMA 的整存整取模式使用请求级异步加载外部 KV。Wo
 | `store_pipeline` | **Pipeline Store 必填** | string | 见下方可选值 | 已注册的管线名称；在 vLLM YAML 中显式设置。SGLang 适配器会选择 `Posix`。 |
 | `timeout_ms` | 选填 | int | 默认 `30000` | 缓存传输与 Posix I/O 任务的超时时间（毫秒）。配置在 `ucm_connector_config` 内，不能放在 YAML 根节点。 |
 
+## ASU 客户端与命名空间
+
+每个进程使用一个 Connector 和一套客户端配置。所有存活的 ASU Store 跨线程共享首次初始化成功的 `KvClient`。每个 Store 独立注册缓冲区并选择命名空间。最后一个引用释放时，客户端关闭。
+
+使用 `store_pipeline: ASU` 时，在 `ucm_connector_config` 下配置 `kv_ns_ids`。
+
+- 省略该字段时，使用 transport 配置文件中的 `kv_ns_id`，未设置时使用 `0`。
+- 非空字符串（如 `"100"`）让所有 Store 使用同一个命名空间。
+- FAWA 应使用键和值均为字符串的字典，为 FA 和 WA 指定不同的名称。使用单值或重复名称会使两者共用同一个命名空间，无法隔离数据。
+
+```yaml
+kv_ns_ids:
+  fa: "100"
+  wa: "101"
+```
+
+Full Attention 对应后缀 `fa`，Sliding Window Attention（SWA）对应后缀 `wa`。
+
+不再接受整数列表。数字名称在 YAML 中要加引号。ASU 对名称进行哈希得到物理 ID，因此从 `[100]` 迁移到 `"100"` 后，物理 ID 从 `100` 变为 `3487791290`。请预留冷缓存预热时间，并在部署前检查哈希冲突。
+
 ## Posix 文件系统阶段
 
 以下为 Pipeline 中 Posix 阶段的参数；包含 Posix 时需提供 `storage_backends`。
@@ -54,26 +75,50 @@ UCM、HLA 和 HMA 的整存整取模式使用请求级异步加载外部 KV。Wo
 | `posix_data_trans_concurrency` | 选填 | int | 默认 `128` | `psync` 模式下单卡对存储的读写线程数。NFS over RDMA 下推荐单卡 128 线程。`aio` 下不读取该值。 |
 | `posix_open_concurrency` | 选填 | int | 默认 `32` | `aio` 下对文件进行 open 操作的线程数。`psync` 下不感知。 |
 | `posix_commit_concurrency` | 选填 | int | 默认 `4` | `aio` 下对文件进行 rename 操作的线程数。`psync` 下不感知。 |
+| `posix_hotness_concurrency` | 选填 | int | 默认 `16`，>0。小于后端数时取后端数 | 后台更新文件 mtime（热度）的线程数。`posix_hotness_pending_blocks` 持续偏高或 `posix_hotness_dropped_blocks_total` 持续增长时调大。 |
 | `posix_lookup_concurrency` | 选填 | int | 默认 `16` | 在挂载点中查找文件是否存在的线程数。 |
 
 ## Cache 主机缓冲阶段
 
 仅适用于包含 Cache 的流水线。Cache2 按 Cache 域规划容量，并在域内本机 worker 间分摊。
 
+Cache2 优先选择 worker 可用的设备亲和 NUMA 节点。如果设备亲和节点未知或不可用，Cache2 按设备编号对 worker 可用的 NUMA 节点做轮询（round-robin）打散分配。
+
+
 | 配置项 | 是否必填 | 取值类型 | 取值范围 | 配置说明 |
 | --- | --- | --- | --- | --- |
-| `cache_buffer_capacity_gb` | 选填 | int | 默认 `160` | 原生调用方按 Cache 域配置容量，单位 GiB。vLLM 按节点预算分配给本机 DP 域和 FA/WA store，PP stage store 进一步分摊。外部 DP 服务配置每个实例的预算。Cache2 将每个域的容量均分给域内本机 worker。vLLM 对每个 store 分摊的容量低于 1 GiB 时启动报错。 |
+| `cache_rank_capacity_gb` | 选填 | int | 正整数（vLLM HMA 最低为 `2`）；省略或 `null` 时使用设备默认值（A2/CUDA `20`、A3 `10`、A5 `40`，vLLM EC 统一 `3`） | 单个 worker（单卡）所有 Cache Store 的主机内存总预算，单位为 GiB。共享域总容量按单卡预算乘以本域本机 worker 数计算，多 Store 时先按规则在各 Store 间分配；详见下方说明。 |
 | `cache_sdma_direct` | 选填 | bool | 依据编译环境变量决定，`PLATFORM=ascend-a3` 时默认 `true`，其他默认 `false` | 启用 SDMA H2D/D2H 传输路径，仅在 A3 设备生效，推荐关闭。 |
 | `cache_io_aggregation` | 选填 | bool | 默认 `false`，仅在 `PLATFORM=ascend` 且模型为 V4 时自动开启 | 启用 IO 聚合 h2d 传输，仅在 A2 设备生效。 |
+| `cache_numa_binding_enable` | 选填 | bool | 默认 `true` | 启用 Cache2 主机缓冲区的 NUMA 内存放置。设为 `false` 后，普通页和 HugeTLB 页均由操作系统按现有内存策略分配。 |
 | `share_buffer_enable` | 选填 | bool | 兼容旧配置 | Cache2 在每个 Cache 域内统一使用共享控制面和每个 worker 独立的 memfd 数据段。 |
+
+### vLLM 与 SGLang Direct Linker 的 Cache2 主机内存容量
+
+在 YAML 的 `ucm_connector_config` 中可选填 `cache_rank_capacity_gb`，单位为 GiB，表示单卡所有 Cache Store 的总预算。
+省略或填 `null` 时，KV 与 SGLang Direct Linker（包含 `Cache` 的内置 `UcmPipelineStore`）使用下表中的设备默认值，vLLM EC 在所有设备上默认每卡 3 GiB。同时启用 KV 和 EC 时，两者的预算相加。显式值须为正整数（vLLM HMA 最低为 2）。
+vLLM 与 SGLang Direct Linker 检测到旧键 `cache_buffer_capacity_gb` 时，会打印迁移告警并忽略旧值，继续按 `cache_rank_capacity_gb` 或设备默认值计算容量。老用户升级时请把旧配置的域总量换算成每 rank 容量，再改填 `cache_rank_capacity_gb`。
+
+| 设备 | 每 rank 默认容量 | 示例单机总量 |
+| --- | ---: | ---: |
+| Ascend A2 | 20 GiB | 8 卡 × 20 GiB = 160 GiB |
+| Ascend A3 | 10 GiB | 16 卡（如 DP8 × TP2）× 10 GiB = 160 GiB |
+| Ascend A5 | 40 GiB | 8 卡 × 40 GiB = 320 GiB |
+| CUDA | 20 GiB | 8 卡 × 20 GiB = 160 GiB |
+| 其他或未识别设备 | 20 GiB | 按本机实际 worker 数计算 |
+
+- **vLLM**：每个 store 的本机预算等于它的每 rank 容量乘以该域的本机 worker 数。内置和外部 DP、Dense 和 MoE 都使用这个公式。普通 Cache 仍按 DP 副本与主机组成共享域；PP 每个 stage 按自身的本机 worker 数计算；FA/WA 在同一批卡上各建一个 store，容量为奇数时 FA 多分 1 GiB（例如每 rank 15 GiB 时，FA 分到 8 GiB，WA 分到 7 GiB）。
+- **SGLang Direct Linker**：共享域本机总预算 `B = 单卡预算 × N`（`rank_replicated=true` 时 `N` 为本域 `local_rank_size`，否则 `N = 1`）。当 worker 创建多个 `store_group` 时，先按单层字节数与 Cache2 槽位校验为每组保留最低容量（总和 `M`），若 `B < M` 在建任何 Store 前直接报错并提示至少需要 `ceil(M / N)` GiB/rank；剩余 `B - M` 按各组 `capacity_pages × page_block_bytes` 权重分配并按最大余数补齐。SGLang HiCache 与纯 `Posix` / 自定义后端不受此配置影响。
 
 ## Posix 容量回收
 
 回收配置不预留磁盘空间。共享存储命名空间必须协调 GC 归属，不能由多个独立实例同时按自身预算回收。
 
+远端文件系统建议专供 UCM KV cache 使用，并按其可用总容量填写 `posix_capacity_gb`。
+
 | 配置项 | 是否必填 | 取值类型 | 取值范围 | 配置说明 |
 | --- | --- | --- | --- | --- |
-| `posix_capacity_gb` | 选填 | int | 默认 `0`，表示不启用 GC；不可超过挂载文件系统可用容量 | 设置磁盘存储的最大容量（GB），当已用容量 >= `posix_capacity_gb * posix_gc_trigger_threshold_ratio` 时触发 GC。多实例部署共享同一文件系统时，只能有一个实例开启 GC，其他实例不要开启。启用流水线并行时，该值会按 `pipeline_parallel_size` 均分，因为每个 stage 独占一个目录；若整除结果为 0，启动时直接报错。 |
+| `posix_capacity_gb` | vLLM `UCMConnector` 的 `Cache\|Posix` 和 `Posix` 必填 | int | `0` 关闭基于容量的 GC。 | UCM 可使用的最大文件系统容量，单位为 GiB。KV cache 估算用量达到 `posix_capacity_gb * posix_gc_trigger_threshold_ratio` 时开始回收，默认阈值为配置容量的 70%。多个 UCM 实例共享文件系统时，只由一个实例开启 GC。启用流水线并行时，该值按 `pipeline_parallel_size` 均分，每个 stage 独占一个目录。正数均分后为 `0` 时，启动会报错。 |
 | `posix_gc_trigger_threshold_ratio` | 条件选填 | float | 默认 `0.7`，范围：0~1。`posix_capacity_gb` 未配置时不填写 | GC 阈值比例，配合 `posix_capacity_gb` 使用。 |
 | `posix_gc_recycle_percent` | 选填 | float | 默认 `0.1`，范围：0~1。`posix_capacity_gb` 未配置时不填写 | 每轮 GC 删除当前容量的比值。 |
 | `posix_gc_max_recycle_count_per_shard` | 选填 | int | 默认 `50000`，>0。不建议修改。`posix_capacity_gb` 未配置时不填写 | 每轮 GC 单目录允许删除的文件数上限。 |

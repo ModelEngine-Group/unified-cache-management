@@ -412,7 +412,8 @@ bool FakeTransProvider::StoreBytes(NodeId nodeId, const BinaryKey& key, std::uin
     const auto path = KeyPath(config_.storePath, nodeId, key);
     std::fstream output(path, std::ios::binary | std::ios::in | std::ios::out);
     if (!output) {
-        std::ofstream create(path, std::ios::binary);
+        // Create the file without truncating data written by another rank.
+        std::ofstream create(path, std::ios::binary | std::ios::app);
         create.close();
         output.open(path, std::ios::binary | std::ios::in | std::ios::out);
     }

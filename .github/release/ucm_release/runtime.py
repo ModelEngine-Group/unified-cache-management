@@ -31,7 +31,6 @@ __all__ = [
     "aggregate_runtime_probes",
     "build_receipt",
     "cann_installation_version",
-    "cann_match_kind",
     "cann_version",
     "image_publication_targets",
     "inspect_runtime_references",
@@ -740,30 +739,6 @@ def cann_version(value: object, context: str = "CANN version") -> str:
     )
     parse_cann_version(text)
     return text
-
-
-def cann_match_kind(
-    source_version: str, requested_version: str
-) -> Literal["exact", "suffix-fallback"] | None:
-    """Classify a complete source version against a Runtime requirement.
-
-    Exact matching uses Version equality, including equivalent suffix spellings.
-    Only a bare X.Y.Z requirement admits a suffixed source with the same numeric
-    release. Other valid pairs return None; malformed versions raise ValueError.
-    Either input may carry the ``cann-`` capability prefix.
-    """
-
-    actual = parse_cann_version(source_version)
-    requested = parse_cann_version(requested_version)
-    if actual == requested:
-        return "exact"
-    if (
-        re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", requested_version.removeprefix("cann-"))
-        is not None
-        and actual.release == requested.release
-    ):
-        return "suffix-fallback"
-    return None
 
 
 def cann_installation_version(facts: Mapping[str, str]) -> str:
@@ -1714,6 +1689,15 @@ def wheel_variant(probe: Mapping[str, object]) -> tuple[str, str, str]:
         return "cuda", "default", f"cu{version.replace('.', '')}"
     if backend.startswith("cann-"):
         variant = backend.removeprefix("cann-")
-        version = accelerator_runtime.removeprefix("cann-")
-        return "ascend", variant, f"cann{version.replace('.', '')}-{variant}"
+        return "ascend", variant, backend
     raise ValueError(f"unsupported runtime backend {backend!r}")
+
+
+def wheel_capability(member: Mapping[str, object]) -> tuple[str, str, str, str]:
+    """Look up the build for a target member under the configured ABI baseline."""
+    return (
+        wheel_variant(member)[2],
+        str(member["soc_version"]),
+        str(member["python_abi"]),
+        str(member["cpu_arch"]),
+    )

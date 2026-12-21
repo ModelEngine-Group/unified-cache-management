@@ -1,3 +1,5 @@
+// Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 #include "select_topk_block.h"
 #include <algorithm>
 #include <cmath>

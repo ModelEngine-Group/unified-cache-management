@@ -35,6 +35,7 @@
 #include <numeric>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include "kv_client.h"
 #include "kv_metrics/ucm_metrics_backend.h"
@@ -45,7 +46,7 @@
 
 namespace UC::AsuStore {
 
-enum class TensorLayout { MLA, GQA, HMA };
+enum class TensorLayout { MLA, GQA, HMA, SGLANG_L1 };
 
 namespace {
 
@@ -77,6 +78,7 @@ TensorLayout ParseTensorLayout(const std::string& layout)
 {
     if (layout == "gqa") { return TensorLayout::GQA; }
     if (layout == "hma") { return TensorLayout::HMA; }
+    if (layout == "sglang_l1") { return TensorLayout::SGLANG_L1; }
     return TensorLayout::MLA;
 }
 
@@ -179,6 +181,40 @@ void ReadClientAttr(const Detail::Dictionary& inConfig, const std::string& yamlK
     if (TryGetStringLike(inConfig, yamlKey, value)) { config.clientAttrs[attrKey] = value; }
 }
 
+Status ResolveNamespace(const Detail::Dictionary& inConfig, const std::string& uniqueId,
+                        std::string& kvns)
+{
+    if (!inConfig.Contains("kv_ns_ids")) {
+        kvns.clear();
+        return Status::OK();
+    }
+    try {
+        inConfig.Get("kv_ns_ids", kvns);
+    } catch (const std::bad_any_cast&) {
+        std::unordered_map<std::string, std::string> rules;
+        try {
+            inConfig.Get("kv_ns_ids", rules);
+        } catch (const std::bad_any_cast&) {
+            return Status::InvalidParam("kv_ns_ids must be a string or a dictionary of strings");
+        }
+        const auto pos = uniqueId.rfind('_');
+        if (pos == std::string::npos || pos + 1 == uniqueId.size()) {
+            return Status::InvalidParam(
+                "kv_ns_ids dictionary requires a nonempty suffix after '_' in unique_id");
+        }
+        const auto it = rules.find(uniqueId.substr(pos + 1));
+        if (it == rules.end()) {
+            return Status::InvalidParam("No kv_ns_ids rule matches unique_id '{}'", uniqueId);
+        }
+        kvns = it->second;
+    }
+    if (kvns.empty()) { return Status::InvalidParam("kv_ns_ids namespace must not be empty"); }
+    return Status::OK();
+}
+
+std::mutex sharedClientMu;
+std::weak_ptr<kv::KvClient> sharedClient;
+
 }  // namespace
 
 kv::TransportConfig BuildTransportConfig(const Config& config, std::size_t index)
@@ -195,9 +231,6 @@ kv::TransportConfig BuildTransportConfig(const Config& config, std::size_t index
     transportConfig.maxInflightBytes = config.maxInflightBytes;
     transportConfig.providerType = config.transProviderType;
 
-    // Set for all backends including fake
-    const auto kvNsIndex = config.uniqueId.find("_fawa_wa") == std::string::npos ? 0 : 1;
-    transportConfig.attrs["kv_ns_id"] = std::to_string(config.kvNsIds[kvNsIndex]);
     if (!config.localIp.empty()) { transportConfig.attrs["localIp"] = config.localIp; }
     transportConfig.attrs["sc"] = config.sc ? "true" : "false";
 
@@ -274,21 +307,14 @@ public:
     void SetClientFactory(ClientFactory factory) { clientFactory_ = std::move(factory); }
 #endif
 
-    ~AsuStore() override
-    {
-        // Stop this client's writers, but retain the worker-wide metrics backend.
-        // Other stores (and later recreations) may still use its cached bindings.
-        if (client_) {
-            auto status = client_->Shutdown();
-            if (!status.ok()) { UC_ERROR("Failed to shutdown ASU client: {}.", status.message); }
-        }
-    }
-
     Status Setup(const Detail::Dictionary& inConfig) override
     {
         auto config = ParseConfig(inConfig);
         NormalizeAsuShardConfig(config);
-        auto status = CheckConfig(config);
+        std::string kvns;
+        auto status = ResolveNamespace(inConfig, config.uniqueId, kvns);
+        if (status.Failure()) { return status; }
+        status = CheckConfig(config);
         if (status.Failure()) { return status; }
 
         if (config.enableMetrics) {
@@ -299,18 +325,9 @@ public:
 
         tensorLayout_ = ParseTensorLayout(config.tensorLayout);
         config_ = std::move(config);
-        client_ = CreateClient(config_);
-
-        auto asuConfig = BuildKvClientConfig(config_);
-        auto asuStatus = config_.configPath.empty()
-                             ? kv::Status::OK()
-                             : kv::KvClientConfig::LoadFromFile(config_.configPath, asuConfig);
-        if (asuStatus.ok()) { asuStatus = client_->Init(asuConfig); }
-        if (!asuStatus.ok()) {
-            UC_ERROR("Failed to init ASU client: {}.", asuStatus.message);
-            client_.reset();
-            return ConvertStatus(asuStatus);
-        }
+        kvns_ = std::move(kvns);
+        status = AcquireClient(config_, client_);
+        if (status.Failure()) { return status; }
 
         if (config_.deviceId >= 0 && !config_.gpuKvBufferAddrs.empty()) {
             std::vector<KVCacheRegistration> registrations;
@@ -321,7 +338,6 @@ public:
             }
             status = RegisterKVCaches(registrations.data(), registrations.size());
             if (status.Failure()) {
-                LogAsuStatus("shutdown after registration failure", client_->Shutdown());
                 client_.reset();
                 return status;
             }
@@ -429,6 +445,30 @@ public:
     }
 
 private:
+    Status AcquireClient(const Config& config, std::shared_ptr<kv::KvClient>& client)
+    {
+        std::lock_guard<std::mutex> lock(sharedClientMu);
+        client = sharedClient.lock();
+        if (client) { return Status::OK(); }
+
+        auto created = CreateClient(config);
+        auto asuConfig = BuildKvClientConfig(config);
+        auto status = config.configPath.empty()
+                          ? kv::Status::OK()
+                          : kv::KvClientConfig::LoadFromFile(config.configPath, asuConfig);
+        if (status.ok()) { status = created->Init(asuConfig); }
+        if (!status.ok()) {
+            UC_ERROR("Failed to init ASU client: {}.", status.message);
+            return ConvertStatus(status);
+        }
+        client.reset(created.release(), [](kv::KvClient* client) {
+            LogAsuStatus("shutdown client", client->Shutdown());
+            delete client;
+        });
+        sharedClient = client;
+        return Status::OK();
+    }
+
     Status RegisterKVCaches(const KVCacheRegistration* registrations, std::size_t count)
     {
         if (!client_) { return Status::Error("ASU client is not initialized"); }
@@ -545,9 +585,9 @@ private:
                                                "prerequisite event synchronization failed");
             };
         }
-        auto status = store ? client_->StoreAsync(entries.Value(), taskId,
-                                                  kv::IoOptions{{}, std::move(prerequisite)})
-                            : client_->LoadAsync(entries.Value(), taskId);
+        const kv::IoOptions options{kvns_, std::move(prerequisite)};
+        auto status = store ? client_->StoreAsync(entries.Value(), taskId, options)
+                            : client_->LoadAsync(entries.Value(), taskId, options);
         if (!status.ok()) {
             LogAsuStatus("submit task", status);
             return ConvertStatus(status);
@@ -576,7 +616,6 @@ private:
         inConfig.GetNumbers("asu_ports", config.asuPorts);
         inConfig.Get("asu_local_ip", config.localIp);
         inConfig.Get("asu_name_prefix", config.asuNamePrefix);
-        inConfig.GetNumbers("kv_ns_ids", config.kvNsIds);
         inConfig.GetNumber("asu_wait_timeout_ms", config.waitTimeoutMs);
         inConfig.GetNumber("asu_query_timeout_ms", config.queryTimeoutMs);
         inConfig.GetNumber("asu_max_error_count", config.maxErrorCount);
@@ -652,8 +691,9 @@ private:
         const auto shardsPerBlock = config.blockSize / config.shardSize;
         std::size_t alignedShardSize = 0;
         for (auto& tensorSize : config.tensorSizes) {
-            tensorSize = AlignUp(tensorSize, kv::kAlignmentBytes);
-            alignedShardSize += tensorSize;
+            const auto alignedSize = AlignUp(tensorSize, kv::kAlignmentBytes);
+            if (config.tensorLayout != "sglang_l1") { tensorSize = alignedSize; }
+            alignedShardSize += alignedSize;
         }
         config.shardSize = alignedShardSize;
         config.blockSize = alignedShardSize * shardsPerBlock;
@@ -711,15 +751,6 @@ private:
             })) {
             return Status::InvalidParam("asu_ports values must be in range [1, 65535]");
         }
-        if (config.configPath.empty()) {
-            const auto expectedKvNsCount = config.uniqueId.find("_fawa_") == std::string::npos
-                                               ? std::size_t{1}
-                                               : std::size_t{2};
-            if (config.kvNsIds.size() != expectedKvNsCount) {
-                return Status::InvalidParam("kv_ns_ids must contain exactly {} value(s)",
-                                            expectedKvNsCount);
-            }
-        }
         if (config.transProviderType == kv::TransProviderType::UNSUPPORTED) {
             return Status::Unsupported();
         }
@@ -751,7 +782,8 @@ private:
                 "asu_trans_provider_backend=fake does not support asu_config_path");
         }
         if (!config.tensorLayout.empty() && config.tensorLayout != "mla" &&
-            config.tensorLayout != "gqa" && config.tensorLayout != "hma") {
+            config.tensorLayout != "gqa" && config.tensorLayout != "hma" &&
+            config.tensorLayout != "sglang_l1") {
             return Status::InvalidParam("invalid tensor_layout({})", config.tensorLayout);
         }
         if (config.maxErrorCount == 0 ||
@@ -830,6 +862,17 @@ private:
         return offsets;
     }
 
+    std::vector<std::size_t> BuildSglangL1TensorOffsets(std::size_t shardIndex) const
+    {
+        std::vector<std::size_t> offsets(config_.tensorSizes.size());
+        auto offset = shardIndex * config_.shardSize;
+        for (std::size_t index = 0; index < config_.tensorSizes.size(); ++index) {
+            offsets[index] = offset;
+            offset += AlignUp(config_.tensorSizes[index], kv::kAlignmentBytes);
+        }
+        return offsets;
+    }
+
     std::vector<std::size_t> BuildGqaTensorOffsets(std::size_t shardIndex) const
     {
         std::vector<std::size_t> offsets(config_.tensorSizes.size());
@@ -876,6 +919,7 @@ private:
             case TensorLayout::MLA: return BuildMlaTensorOffsets(shardIndex);
             case TensorLayout::GQA: return BuildGqaTensorOffsets(shardIndex);
             case TensorLayout::HMA: return BuildHmaTensorOffsets(shardIndex);
+            case TensorLayout::SGLANG_L1: return BuildSglangL1TensorOffsets(shardIndex);
         }
         throw std::logic_error("unhandled ASU tensor layout");
     }
@@ -883,7 +927,7 @@ private:
     AsuStatus Query(const std::vector<kv::CacheKey>& keys, kv::QueryResult& result) const
     {
         kv::TaskId taskId = kv::kInvalidTaskId;
-        auto status = client_->QueryAsync(keys, taskId);
+        auto status = client_->QueryAsync(keys, taskId, kv::IoOptions{kvns_, {}});
         if (!status.ok()) { return status; }
 
         kv::TaskResult taskResult;
@@ -944,9 +988,13 @@ private:
                 return Status::InvalidParam("invalid tensor addr count({})", shard.addrs.size());
             }
             const auto tensorOffsets = BuildTensorOffsets(shard.index);
+            const auto key = MakeAsuKey(shard.owner);
             for (std::size_t tensorIndex = 0; tensorIndex < shard.addrs.size(); ++tensorIndex) {
+                // HLA uses null columns for cache types not owned by this group.
+                // Keep the original column offsets when omitting those entries.
+                if (shard.addrs[tensorIndex] == nullptr) { continue; }
                 kv::KVBuffer entry;
-                entry.key = MakeAsuKey(shard.owner);
+                entry.key = key;
                 entry.buffer.region.memoryType = kv::MemoryType::DEVICE;
                 entry.buffer.region.addr =
                     reinterpret_cast<std::uint64_t>(shard.addrs[tensorIndex]);
@@ -960,6 +1008,9 @@ private:
                 entries.emplace_back(std::move(entry));
             }
         }
+        if (!task.empty() && entries.empty()) {
+            return Status::InvalidParam("ASU KV task has no non-null buffers");
+        }
         return entries;
     }
 
@@ -972,7 +1023,7 @@ private:
         UC_INFO("Set AsuStore::UseBatchIoForSingleKey to {}.", config.useBatchIoForSingleKey);
         UC_INFO("Set AsuStore::AsuIds to {}.", config.asuIds);
         UC_INFO("Set AsuStore::AsuIps to {}.", config.asuIps);
-        UC_INFO("Set AsuStore::KvNsIds to {}.", config.kvNsIds);
+        UC_INFO("Set AsuStore::KvNs to {}.", kvns_);
         UC_INFO("Set AsuStore::ShardSize to {}.", config.shardSize);
         UC_INFO("Set AsuStore::BlockSize to {}.", config.blockSize);
         UC_INFO("Set AsuStore::TensorSizes to {}.", config.tensorSizes);
@@ -1006,7 +1057,8 @@ private:
 
     Config config_;
     TensorLayout tensorLayout_{TensorLayout::MLA};
-    std::unique_ptr<kv::KvClient> client_;
+    std::shared_ptr<kv::KvClient> client_;
+    std::string kvns_;
     mutable std::mutex persistentRegionsMu_;
     std::vector<RegisteredPersistentRegion> persistentRegions_;
 #ifdef ASU_BUILD_TESTS

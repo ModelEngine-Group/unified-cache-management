@@ -143,25 +143,30 @@ install-only Runtime image verifies its glibc floor, installs the Wheel, and
 runs `import ucm` before publication. Every runtime member resolves exactly one
 Wheel ID. Zero or ambiguous matches fail instead of guessing.
 
-Ascend Builder selection first filters SoC, Python ABI, native architecture and
-the configured manylinux policy. An exact complete CANN version wins. Only a
-bare Runtime version such as `9.2.0` may fall back to the highest parseable
-suffixed version with the same `X.Y.Z`, for example `9.2.0-beta.2`. Version
-ordering uses `packaging.Version`, not Registry order or creation time. A Runtime
-that explicitly reports a suffix requires that exact version. A selected
-Builder's verification or build failure never triggers an older-version retry.
+Ascend extras are `cann-a2`, `cann-a3` and `cann-a5`. Each Wheel is built once
+per chip, Python ABI, manylinux floor and CPU architecture. The Ascend
+`baselines` in `platforms.yaml` select the compiler Toolkit, platform tag and
+host-provided driver libraries for that ABI. Both PR and release builds resolve
+the exact Toolkit tag and pin its native member digest. Every target image
+keeps its probed CANN version and links to the shared Wheel ID.
 
-`accelerator_runtime` continues to describe the target Runtime requirement and
-therefore the Wheel's existing identity. The complete source Builder version is
-owned by `source_image`, with its native member pinned by `source_image_digest`;
-`checks.accelerator_runtime` is derived from that source for actual Toolkit
-verification. Ascend PRs select the current upstream source before reusing a
-checked GHCR mirror with the same source, digest and recipe revision.
+The native PR gate and the release pipeline install the same audited Wheel in
+each distinct selected Ascend image member. They check its SHA-256, glibc,
+dependencies and native loading. Each target must resolve the wheel's direct
+CANN libraries. The target Toolkit supplies their transitive dependencies,
+which can differ between Toolkit versions. A missing dependency reported by
+`ldd` still fails unless the Wheel audit identifies it as host-provided.
+After index publication, pip's installation
+report must match the planned filename and hash in each member. A fork uses
+its owner-prefixed distributions on TestPyPI.
 
-The Native Wheel Gate installs and loads each suffix-fallback Wheel in every
-matching Runtime member before passing. It reuses the release installation
-validator without publishing images. These checks cover glibc, dependencies and
-native loading; they do not exercise NPU operations or FFTS transfers.
+Before the first official release of a shared Wheel, a new target CANN version,
+or a compiler baseline change, test the candidate file on each affected chip
+and CANN version. Record the Wheel hash, image digest, driver version and
+results. On A2 exercise host registration, FFTS aggregated copies and HIXL
+P2P. On A3 exercise SDMA Direct, HIXL P2P and a write/read through drampool.
+On A5 exercise memfd registration and asynchronous ACL copies. Synchronize and
+compare the returned data for both host-to-device and device-to-host transfers.
 
 The explicit `-openeuler` Runtime Tag suffix is retained as an OS hint for
 Release mapping and final-image validation. OS hints never participate in the
@@ -289,7 +294,7 @@ stages:
 1. version, Tag, Profile, and Fork target preflight passes, then every configured
    Runtime selector resolves to published Registry Tags;
 2. `release-open` records the in-progress Release;
-3. every repaired Wheel passes one matching native-architecture Runtime before
+3. every repaired Wheel passes its planned native-architecture Runtimes before
    any Release asset or PyPI upload;
 4. backend Wheels (plus the example config and Chart when `chart_oci` is enabled)
    are uploaded and the state
@@ -462,6 +467,24 @@ Official Docker Hub resolves as follows:
 
 An invalid or unauthorized supplied credential can still fail authentication or
 readback; `present` does not mean it has been accepted by the external service.
+
+### 4. Configure release exception approval
+
+An exact version Milestone and its Release Checklist trigger the normal release
+check. An RC with no exact version Milestone can proceed automatically. A Stable
+tag with no matching Milestone, or a Stable or RC tag with a matching Milestone
+but no Release Checklist, needs approval.
+
+In **Settings → Environments**, create `release-exception` and configure
+**Required reviewers** with the users or teams that can approve such a release.
+Tag deployment restrictions, if configured, must permit the applicable release
+tags. Without reviewers, the workflow stops and explains the missing setup.
+Reviewers open the Actions run, select **Review deployments**, select
+`release-exception`, and approve or reject the pending job.
+
+Exception releases still verify delivery against the original tag and commit.
+Only a release that passed the normal check updates the Checklist and closes the
+Milestone.
 
 ## Fork preview setup
 
