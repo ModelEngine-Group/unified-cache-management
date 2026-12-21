@@ -127,6 +127,7 @@ class HLAWorkerMetadata(UCMWorkerMetadata):
         self.missing_reqs.update(other.missing_reqs)
         self.missing_blocks.update(other.missing_blocks)
         self.dump_failed_blocks.update(other.dump_failed_blocks)
+        self.load_failed_dump_blocks.update(other.load_failed_dump_blocks)
         self.unhealthy_layers.update(other.unhealthy_layers)
         # Stage keys are disjoint, so the MLA union already spans stages.
         # DCP ranks write disjoint shard keys, so they union as well.
@@ -3491,6 +3492,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             self._stage_id_cache.pop(request_id, None)
             self._pending_async_load_dispatches.pop(request_id, None)
             self._async_load_req_ids.discard(request_id)
+            getattr(self, "_last_dump_keys_by_request", {}).pop(request_id, None)
             resumed_req_ids.discard(request_id)
 
         requests_dispatch_meta.update(self._pending_async_load_dispatches)
@@ -3535,6 +3537,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 dump_blocks.append(block_id)
                 dispatch.dump_group_ids.append(gid)
 
+        self._remember_dump_keys(requests_dispatch_meta)
         return UCMConnectorMetadata(
             requests_dispatch_meta,
             scheduler_output.preempted_req_ids or set(),

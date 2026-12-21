@@ -1657,6 +1657,8 @@ class UCMWorkerMetadata(KVConnectorWorkerMetadata):
     missing_blocks: set[bytes] = field(default_factory=set)
     dump_succeeded_blocks: set[bytes] = field(default_factory=set)
     dump_failed_blocks: set[bytes] = field(default_factory=set)
+    # Rank0 / lookup hashes dumped by a request whose load failed.
+    load_failed_dump_blocks: set[bytes] = field(default_factory=set)
     # Per-stage dump success while aggregating: a flat set cannot fold per stage.
     dump_succeeded_by_stage: dict[int, set[bytes]] = field(default_factory=dict)
     # Pipeline layer IDs (e.g. "pipeline/0:PosixStore") locally unhealthy on any worker.
@@ -1681,6 +1683,7 @@ class UCMWorkerMetadata(KVConnectorWorkerMetadata):
         self.missing_reqs.update(other.missing_reqs)
         self.missing_blocks.update(other.missing_blocks)
         self.dump_failed_blocks.update(other.dump_failed_blocks)
+        self.load_failed_dump_blocks.update(other.load_failed_dump_blocks)
         self.unhealthy_layers.update(other.unhealthy_layers)
         # Every PP stage reports the same keys (data is isolated by directory),
         # so each rule below spans all stages. Stages that dump disjoint keys
@@ -1845,6 +1848,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
             use_consistency_manager=self._consistency_manager_enabled(
                 self.launch_config, self.is_mla
             ),
+            dp_rank=self._dp_rank,
         )
 
         self.persist_token_threshold = self.launch_config.get(
@@ -1865,6 +1869,8 @@ class UCMDirectConnector(KVConnectorBase_V1):
         # Scheduler-side requests whose external load has already been dispatched.
         self._async_load_req_ids: set[str] = set()
         self._load_failed_req_ids: set[str] = set()
+        # Last dump lookup hashes dispatched for each request.
+        self._last_dump_keys_by_request: dict[str, set[bytes]] = {}
         # Worker-side tasks that outlive the metadata step that submitted them.
         self._pending_load_tasks: dict[str, PendingLoadTask] = {}
         self._bound_async_load_event = 0
@@ -2778,6 +2784,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
             self.requests_meta.pop(request_id, None)
             self._pending_async_load_dispatches.pop(request_id, None)
             self._async_load_req_ids.discard(request_id)
+            getattr(self, "_last_dump_keys_by_request", {}).pop(request_id, None)
             resumed_req_ids.discard(request_id)
 
         # Async loads are intentionally absent from scheduled request lists.
@@ -2786,11 +2793,24 @@ class UCMDirectConnector(KVConnectorBase_V1):
         self._pending_async_load_dispatches = {}
 
         self._track_async_dump_requests(requests_dispatch_meta)
+        self._remember_dump_keys(requests_dispatch_meta)
 
         return UCMConnectorMetadata(
             requests_dispatch_meta,
             scheduler_output.preempted_req_ids or set(),
         )
+
+    def _remember_dump_keys(self, requests_dispatch_meta: dict[str, Any]) -> None:
+        remembered = getattr(self, "_last_dump_keys_by_request", None)
+        if remembered is None:
+            remembered = self._last_dump_keys_by_request = {}
+        for request_id, dispatch_meta in requests_dispatch_meta.items():
+            dump_keys = getattr(dispatch_meta, "dump_keys", None)
+            if dump_keys is None:
+                dump_block_ids = getattr(dispatch_meta, "dump_block_ids", None)
+                dump_keys = dump_block_ids[0] if dump_block_ids else ()
+            if dump_keys:
+                remembered[request_id] = set(dump_keys)
 
     def _track_async_dump_requests(
         self,
@@ -3172,6 +3192,9 @@ class UCMDirectConnector(KVConnectorBase_V1):
             not self._rank_consistency.enabled
             and not self._connector_worker_meta.load_failed_reqs
             and not has_health_update
+            and not self._rank_consistency._dump_succeeded_blocks
+            and not self._rank_consistency._dump_failed_blocks
+            and not self._rank_consistency._dump_keys_since_meta
         ):
             return None
         self._last_reported_unhealthy_layers = set(unhealthy_layers)
@@ -3220,6 +3243,9 @@ class UCMDirectConnector(KVConnectorBase_V1):
                     "Scheduler re-enabled lookup for previously bypassed store layers."
                 )
             self._bypassed_layers = set(meta.unhealthy_layers)
+        remembered = getattr(self, "_last_dump_keys_by_request", {})
+        for req_id in getattr(meta, "load_failed_reqs", ()) or ():
+            meta.load_failed_dump_blocks.update(remembered.get(req_id, ()))
         self._rank_consistency.apply_worker_meta(meta)
         for req_id in meta.load_failed_reqs:
             req_meta = self.requests_meta.get(req_id)

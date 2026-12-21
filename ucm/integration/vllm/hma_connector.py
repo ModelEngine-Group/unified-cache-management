@@ -2437,6 +2437,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             self.requests_meta.pop(request_id, None)
             self._pending_async_load_dispatches.pop(request_id, None)
             self._async_load_req_ids.discard(request_id)
+            getattr(self, "_last_dump_keys_by_request", {}).pop(request_id, None)
             resumed_req_ids.discard(request_id)
 
         requests_dispatch_meta.update(self._pending_async_load_dispatches)
@@ -2447,6 +2448,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             for request_id, dispatch in requests_dispatch_meta.items()
             if dispatch.dump_keys
         )
+        self._remember_dump_keys(requests_dispatch_meta)
         return UCMFAWAConnectorMetadata(requests_dispatch_meta, preempted_req_ids)
 
     def _submit_load_task(

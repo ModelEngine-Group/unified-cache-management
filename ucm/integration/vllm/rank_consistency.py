@@ -87,24 +87,99 @@ class RankConsistencyTracker:
         return block_ids
 
 
+class BadDumpTracker:
+    """Scheduler-side keys dumped after a load failure.
+
+    These keys stay invisible to lookup until a later successful rewrite.
+    The dump that wrote the bad KV may itself report success; that completion
+    only retires the in-flight bad write and does not restore lookup hits.
+    """
+
+    _MAX_BAD_DUMP_BLOCKS = 2_000_000
+
+    def __init__(self) -> None:
+        self._bad: set[bytes] = set()
+        self._pending: set[bytes] = set()
+
+    def mark(self, block_ids: set[bytes], completed: set[bytes]) -> int:
+        added = 0
+        evicted = 0
+        for block_id in block_ids:
+            if block_id not in self._bad:
+                if len(self._bad) >= self._MAX_BAD_DUMP_BLOCKS:
+                    evicted_id = self._bad.pop()
+                    self._pending.discard(evicted_id)
+                    evicted += 1
+                self._bad.add(block_id)
+                added += 1
+            if block_id in completed:
+                self._pending.discard(block_id)
+            else:
+                self._pending.add(block_id)
+        if evicted:
+            logger.warning_limit(
+                "Bad dump tracker reached its %d-block limit; "
+                "evicted %d bad dump records",
+                self._MAX_BAD_DUMP_BLOCKS,
+                evicted,
+            )
+        return added
+
+    def note_completion(self, block_ids: set[bytes]) -> None:
+        self._pending -= block_ids
+
+    def clear_rewritten(self, block_ids: set[bytes], pending_before: set[bytes]) -> int:
+        cleared = 0
+        for block_id in block_ids:
+            if block_id not in self._bad or block_id in pending_before:
+                continue
+            self._bad.discard(block_id)
+            self._pending.discard(block_id)
+            cleared += 1
+        return cleared
+
+    def pending_snapshot(self) -> set[bytes]:
+        return set(self._pending)
+
+    def __len__(self) -> int:
+        return len(self._bad)
+
+    def __contains__(self, block_id: bytes) -> bool:
+        return block_id in self._bad
+
+    def valid_prefix(self, block_ids: list[bytes]) -> list[bytes]:
+        for index, block_id in enumerate(block_ids):
+            if block_id in self._bad:
+                return block_ids[:index]
+        return block_ids
+
+
 class RankConsistencyManager:
     """Adds cross-rank consistency handling around Store operations."""
+
+    _HASH_SAMPLE_LIMIT = 4
 
     def __init__(
         self,
         *,
         is_scheduler: bool,
         use_consistency_manager: bool = True,
+        dp_rank: int = 0,
     ) -> None:
         """Configure scheduler filtering and worker-side dump accounting."""
         self.enabled = use_consistency_manager
+        self.dp_rank = dp_rank
         self._tracker = (
             RankConsistencyTracker() if is_scheduler and self.enabled else None
         )
+        # Load-failure dump isolation is independent of the optional missing-block
+        # consistency guard, including MLA/CP paths that leave that guard off.
+        self._bad_dumps = BadDumpTracker() if is_scheduler else None
         self._missing_reqs: set[str] = set()
         self._missing_blocks: set[bytes] = set()
         self._dump_succeeded_blocks: set[bytes] = set()
         self._dump_failed_blocks: set[bytes] = set()
+        self._dump_keys_since_meta: dict[str, set[bytes]] = {}
         self._load_task_contexts: dict[
             int, tuple[UcmKVStoreBaseV1, dict[str, list[bytes]]]
         ] = {}
@@ -114,41 +189,49 @@ class RankConsistencyManager:
         self._dump_blocks_by_request: dict[str, set[bytes]] = {}
         self._dump_failed_blocks_by_request: dict[str, set[bytes]] = {}
 
-    def lookup_on_prefix(self, store: UcmKVStoreBaseV1, block_ids: list[bytes]) -> int:
-        """Exclude known-missing blocks before forwarding a prefix lookup."""
-        if not self.enabled:
-            return store.lookup_on_prefix(block_ids)
+    def _filter_lookup_prefix(self, block_ids: list[bytes]) -> list[bytes]:
+        if self._bad_dumps is not None:
+            block_ids = self._bad_dumps.valid_prefix(block_ids)
         if self._tracker is not None:
             block_ids = self._tracker.valid_prefix(block_ids)
+        return block_ids
+
+    def _is_hidden_lookup_key(self, block_id: bytes) -> bool:
+        if self._bad_dumps is not None and block_id in self._bad_dumps:
+            return True
+        return self._tracker is not None and block_id in self._tracker
+
+    def lookup_on_prefix(self, store: UcmKVStoreBaseV1, block_ids: list[bytes]) -> int:
+        """Exclude known-missing and bad-dump blocks before a prefix lookup."""
+        block_ids = self._filter_lookup_prefix(block_ids)
         if not block_ids:
             return -1
         return store.lookup_on_prefix(block_ids)
 
     def lookup_on_reverse(self, store: UcmKVStoreBaseV1, block_ids: list[bytes]) -> int:
-        """Exclude known-missing blocks before forwarding a reverse lookup.
+        """Exclude known-missing and bad-dump blocks before a reverse lookup.
 
-        A known-missing block is treated as a miss so the reverse scan
-        continues to the left.  At most one re-query per known-missing hit
-        is issued; in practice the inconsistent set is small.
+        A hidden block is treated as a miss so the reverse scan continues to
+        the left. At most one re-query per hidden hit is issued.
         """
-        if not self.enabled:
-            return store.lookup_on_reverse(block_ids)
-        if self._tracker is None or not block_ids:
+        if not block_ids:
             return store.lookup_on_reverse(block_ids)
         result = store.lookup_on_reverse(block_ids)
-        while result >= 0 and block_ids[result] in self._tracker:
+        if self._tracker is None and self._bad_dumps is None:
+            return result
+        while result >= 0 and self._is_hidden_lookup_key(block_ids[result]):
             if result == 0:
                 return -1
             result = store.lookup_on_reverse(block_ids[:result])
         return result
 
     def lookup_all(self, store: UcmKVStoreBaseV1, block_ids: list[bytes]) -> list[bool]:
-        """Mask known-missing blocks after forwarding an exact lookup."""
+        """Mask known-missing and bad-dump blocks after an exact lookup."""
         results = store.lookup(block_ids)
-        if self._tracker is None:
+        if self._tracker is None and self._bad_dumps is None:
             return results
         return [
-            False if block_id in self._tracker else result
+            False if self._is_hidden_lookup_key(block_id) else result
             for block_id, result in zip(block_ids, results)
         ]
 
@@ -233,16 +316,15 @@ class RankConsistencyManager:
         event_handle: int,
     ) -> Any:
         """Track submitted blocks and the Store used by each dump task."""
-        request_context = (
-            {
-                request_id: set(request_block_ids)
-                for request_id, request_block_ids in block_ids_by_request.items()
-            }
-            if self.enabled
-            else {}
-        )
+        request_context = {
+            request_id: set(request_block_ids)
+            for request_id, request_block_ids in block_ids_by_request.items()
+        }
         for request_id, request_block_ids in request_context.items():
             self._dump_blocks_by_request.setdefault(request_id, set()).update(
+                request_block_ids
+            )
+            self._dump_keys_since_meta.setdefault(request_id, set()).update(
                 request_block_ids
             )
         try:
@@ -270,8 +352,6 @@ class RankConsistencyManager:
 
     def finish_dump(self, request_ids: set[str]) -> None:
         """Queue successful blocks for reporting to scheduler."""
-        if not self.enabled:
-            return
         pending_request_ids = {
             request_id
             for _, request_context in self._dump_task_contexts.values()
@@ -289,27 +369,57 @@ class RankConsistencyManager:
             )
             self._dump_succeeded_blocks.update(block_ids - failed_block_ids)
 
+    def failed_load_dump_blocks(self, failed_reqs: set[str]) -> set[bytes]:
+        """Return dump keys submitted for requests whose load failed."""
+        block_ids: set[bytes] = set()
+        for request_id in failed_reqs:
+            block_ids.update(self._dump_keys_since_meta.get(request_id, ()))
+        return block_ids
+
     def update_worker_meta(self, worker_meta: Any) -> None:
         """Move worker events into metadata that will be sent to scheduler."""
-        if not self.enabled:
-            return
-        worker_meta.missing_reqs.update(self._missing_reqs)
-        worker_meta.missing_blocks.update(self._missing_blocks)
+        if self.enabled:
+            worker_meta.missing_reqs.update(self._missing_reqs)
+            worker_meta.missing_blocks.update(self._missing_blocks)
+            self._missing_reqs.clear()
+            self._missing_blocks.clear()
         worker_meta.dump_succeeded_blocks.update(self._dump_succeeded_blocks)
         worker_meta.dump_failed_blocks.update(self._dump_failed_blocks)
-        self._missing_reqs.clear()
-        self._missing_blocks.clear()
+        failed_reqs = set(getattr(worker_meta, "load_failed_reqs", ()) or ())
+        if failed_reqs:
+            worker_meta.load_failed_dump_blocks.update(
+                self.failed_load_dump_blocks(failed_reqs)
+            )
         self._dump_succeeded_blocks.clear()
         self._dump_failed_blocks.clear()
+        self._dump_keys_since_meta.clear()
 
     def apply_worker_meta(self, worker_meta: Any) -> None:
-        """Apply reported dump successes and load misses on the scheduler."""
+        """Apply reported dump successes, load misses, and bad dumps."""
+        succeeded = set(getattr(worker_meta, "dump_succeeded_blocks", ()) or ())
+        succeeded -= set(getattr(worker_meta, "dump_failed_blocks", ()) or ())
+        failed = set(getattr(worker_meta, "dump_failed_blocks", ()) or ())
+        newly_bad = set(getattr(worker_meta, "load_failed_dump_blocks", ()) or ())
+        if self._bad_dumps is not None:
+            pending_before = self._bad_dumps.pending_snapshot()
+            self._bad_dumps.note_completion(succeeded | failed)
+            cleared_bad = self._bad_dumps.clear_rewritten(succeeded, pending_before)
+            added_bad = self._bad_dumps.mark(newly_bad, succeeded | failed)
+            if added_bad or cleared_bad:
+                logger.warning(
+                    "Bad dump lookup filter changed after worker metadata "
+                    "aggregation: dp_rank=%d, added=%d, cleared=%d, total=%d, "
+                    "samples=%s",
+                    self.dp_rank,
+                    added_bad,
+                    cleared_bad,
+                    len(self._bad_dumps),
+                    self._hash_samples(sorted(newly_bad)),
+                )
         if self._tracker is None:
             return
         total_before = len(self._tracker)
-        cleared = self._tracker.clear_dumped(
-            worker_meta.dump_succeeded_blocks - worker_meta.dump_failed_blocks
-        )
+        cleared = self._tracker.clear_dumped(succeeded)
         added = self._tracker.mark_missing(worker_meta.missing_blocks)
         total_after = len(self._tracker)
         if added or cleared:
@@ -321,6 +431,18 @@ class RankConsistencyManager:
                 total_before,
                 total_after,
             )
+
+    @staticmethod
+    def _hash_samples(block_ids: Any) -> list[str]:
+        samples: list[str] = []
+        for block_id in block_ids:
+            if len(samples) >= RankConsistencyManager._HASH_SAMPLE_LIMIT:
+                break
+            if isinstance(block_id, (bytes, bytearray)):
+                samples.append(block_id.hex()[:16])
+            else:
+                samples.append(str(block_id)[:16])
+        return samples
 
     def _mark_load_context_missing(
         self, block_ids_by_request: dict[str, list[bytes]]

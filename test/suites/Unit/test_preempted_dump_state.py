@@ -26,6 +26,8 @@ def connector():
     )
     methods = {
         "build_connector_meta",
+        "_remember_dump_keys",
+        "_rank_store_block_ids",
         "_track_async_dump_requests",
         "_flush_pending_dump_tasks",
         "handle_preemptions",
@@ -192,6 +194,7 @@ def real_worker(enabled=True):
     w.enable_event_sync = False
     w.device = None
     w.tp_rank = 0
+    w.tp_size = 1
     w.is_mla = False
     w.block_data_size = 1
     ptr = Mock()
@@ -249,7 +252,7 @@ def test_real_consistency_preemption_preserves_other_request(enabled, outcome, p
     assert not w._pending_dump_tasks
     assert not w._rank_consistency._dump_task_contexts
     first = report(w._rank_consistency)
-    success = enabled and outcome == "success"
+    success = outcome == "success"
     assert first.dump_succeeded_blocks == ({b"r"} if success else set())
     assert "r" not in w._rank_consistency._dump_blocks_by_request
     w._poll_pending_load_tasks.return_value = set()
