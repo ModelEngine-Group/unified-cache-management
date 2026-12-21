@@ -91,7 +91,6 @@ linker_module = load_source(
     **{
         name: getattr(adapter_module, name)
         for name in (
-            "DsaSharedLayout",
             "UcmDirectStoreAdapter",
             "UcmLayerTransfer",
             "UcmPoolMetadata",

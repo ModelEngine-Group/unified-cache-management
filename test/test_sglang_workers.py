@@ -34,6 +34,7 @@ class LoadWorkerTest(unittest.TestCase):
         obj = object.__new__(linker_module.UcmDirectLinker)
         obj._metrics_enabled = metrics
         obj.num_layers = 4
+        obj._layer_split_enabled = owned_layers is not None
         obj._owned_layers = owned_layers
         obj._dp_rank = obj._attn_dp_rank = obj._tp_rank = 0
         obj._requires_load_finish = True

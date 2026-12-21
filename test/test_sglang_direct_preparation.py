@@ -25,7 +25,7 @@ class LayoutPreparationTest(unittest.TestCase):
             identity={},
         )
 
-        def create_adapter(config, identity, *, shared_dsa_layout):
+        def create_adapter(config, identity):
             adapter._identity = identity
             return adapter
 
@@ -140,7 +140,7 @@ class LayoutPreparationTest(unittest.TestCase):
                         identity={},
                     )
 
-                    def create_adapter(config, identity, *, shared_dsa_layout):
+                    def create_adapter(config, identity):
                         adapter._identity = identity
                         return adapter
 
@@ -852,17 +852,37 @@ class LayoutPreparationTest(unittest.TestCase):
         np.testing.assert_array_equal(calls[0][2], transfer.addresses.reshape(4, 1))
 
     def test_split_asu_page_uses_global_shards_with_local_addresses(self):
-        layout = adapter_module.DsaSharedLayout(4, (8, 16), "kv_24x4")
+        linker = object.__new__(linker_module.UcmDirectLinker)
+        linker.num_layers = 4
+        linker.pools = {
+            name: types.SimpleNamespace(
+                name=name, indices_from_pool="kv", layer_mapping={2: 0, 3: 1}
+            )
+            for name in ("indexer", "kv")
+        }
+        linker._entry_layer_schema = lambda entry, layer: (
+            (8 if entry.name == "indexer" else 16, 0),
+        )
+        self.assertEqual(linker._build_pool_bundles()[0].name, "kv_24x2")
+        linker._layer_split_enabled = True
+        (bundle,) = linker._build_pool_bundles()
+        self.assertEqual(bundle.name, "kv_24x4")
+        self.assertEqual(bundle.layers, (2, 3))
+
         adapter = adapter_module.UcmDirectStoreAdapter(
             connector_name="UcmPipelineStore",
             module_path=None,
             store_config={"store_pipeline": "ASU"},
-            identity={"rank_replicated": True},
-            shared_dsa_layout=layout,
+            identity={
+                "rank_replicated": True,
+                "layer_split_enabled": True,
+                "num_layers": 4,
+                "tensor_size_list": (8, 16),
+            },
         )
         addresses = np.arange(8, dtype=np.uint64).reshape(2, 2, 2)
         transfer = self.transfer(
-            store_group="kv_24x2",
+            store_group=bundle.name,
             pools=("indexer", "kv"),
             layers=(2, 3),
             shard_size=24,
@@ -876,7 +896,7 @@ class LayoutPreparationTest(unittest.TestCase):
             store_config={"store_pipeline": "ASU"},
             identity={"rank_replicated": True},
         )
-        full_page = replace(transfer, store_group="kv_24x4")
+        full_page = replace(transfer, store_group="kv_24x4", layers=(0, 1, 2, 3))
         self.assertEqual(adapter._block_ids(transfer), replica._block_ids(full_page))
 
         native = types.SimpleNamespace(

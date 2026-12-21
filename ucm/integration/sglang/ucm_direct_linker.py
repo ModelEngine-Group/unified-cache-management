@@ -44,7 +44,6 @@ from ucm.integration.sglang.metrics import (
     start_timing,
 )
 from ucm.integration.sglang.ucm_direct_store_adapter import (
-    DsaSharedLayout,
     UcmDirectStoreAdapter,
     UcmLayerTransfer,
     UcmPoolMetadata,
@@ -137,8 +136,8 @@ class UcmDirectLinker(UnifiedCacheLinker):
 
     _attn_cp_rank = 0
 
-    # None denotes an unsplit pool.
-    _owned_layers: tuple[int, ...] | None = None
+    _layer_split_enabled = False
+    _owned_layers: tuple[int, ...]
 
     def __init__(
         self,
@@ -158,7 +157,8 @@ class UcmDirectLinker(UnifiedCacheLinker):
         self._kv_allocator = params.token_to_kv_pool_allocator
         kvcache = self._kv_allocator.get_kvcache()
         self._kv_cache = kvcache
-        if getattr(kvcache, "layer_shard_enabled", False):
+        self._layer_split_enabled = bool(getattr(kvcache, "layer_shard_enabled", False))
+        if self._layer_split_enabled:
             from ucm.integration.sglang.dsa_layer_split import build_device_pool_group
 
             if kvcache.start_layer != 0:
@@ -227,7 +227,7 @@ class UcmDirectLinker(UnifiedCacheLinker):
             self._init_metrics(params, extra_config)
             self.adapter.register_device_pools(self._pool_metadata())
             self._select_store_ranks(tp_group, self._attn_cp_size)
-            if self._owned_layers is None:
+            if not self._layer_split_enabled:
                 self.layer_done_counter = LayerWiseLoadCounter(self.num_layers)
             else:
                 from ucm.integration.sglang.dsa_layer_split import (
@@ -405,9 +405,9 @@ class UcmDirectLinker(UnifiedCacheLinker):
             "attn_cp_size": params.attn_cp_size,
             "rank_replicated": self.pool_group.rank_replicated,
             "device_id": int(device_module.current_device()),
+            "layer_split_enabled": self._layer_split_enabled,
         }
-        shared_dsa_layout = None
-        if self._owned_layers is not None:
+        if self._layer_split_enabled:
             if (
                 set(self.pools) != {PoolName.KV, PoolName.INDEXER}
                 or len(self._bundles) != 1
@@ -417,18 +417,9 @@ class UcmDirectLinker(UnifiedCacheLinker):
                     "UCM DSA layer split requires uniform KV and Indexer shards."
                 )
             bundle = self._bundles[0]
-            shared_dsa_layout = DsaSharedLayout(
-                num_layers=self.num_layers,
-                tensor_size_list=bundle.tensor_size_list,
-                block_id_group=_pool_group_name(
-                    tuple(str(entry.name) for entry in bundle.entries),
-                    bundle.shard_size,
-                    self.num_layers,
-                ),
-            )
-        return UcmDirectStoreAdapter.from_config(
-            extra_config or {}, identity, shared_dsa_layout=shared_dsa_layout
-        )
+            identity["num_layers"] = self.num_layers
+            identity["tensor_size_list"] = bundle.tensor_size_list
+        return UcmDirectStoreAdapter.from_config(extra_config or {}, identity)
 
     def _pool_metadata(self) -> list[UcmPoolMetadata]:
         metadata = []
@@ -514,7 +505,11 @@ class UcmDirectLinker(UnifiedCacheLinker):
                 by_schema.setdefault(schema, []).append(layer)
             for tensor_sizes, schema_layers in sorted(by_schema.items()):
                 shard_size = sum(tensor_sizes)
-                name = _pool_group_name(pool_names, shard_size, len(schema_layers))
+                # LayerSplit ranks share a full-model block but register local layers.
+                shard_count = (
+                    self.num_layers if self._layer_split_enabled else len(schema_layers)
+                )
+                name = _pool_group_name(pool_names, shard_size, shard_count)
                 bundles.append(
                     _PoolBundle(
                         name,
@@ -978,8 +973,7 @@ class UcmDirectLinker(UnifiedCacheLinker):
             self._load_results.pop(counter_index, None)
 
     def _load_worker(self) -> None:
-        owned_layers = self._owned_layers
-        layer_split = owned_layers is not None
+        layer_split = self._layer_split_enabled
         while True:
             task = self._load_queue.get()
             try:
@@ -1037,7 +1031,11 @@ class UcmDirectLinker(UnifiedCacheLinker):
                             self._record_metrics(load_ready_layers_total=1)
 
                     try:
-                        layers = owned_layers if layer_split else range(self.num_layers)
+                        layers = (
+                            self._owned_layers
+                            if layer_split
+                            else range(self.num_layers)
+                        )
                         for layer in layers:
                             active_layer = layer
                             start_timing(
@@ -1359,7 +1357,7 @@ class UcmDirectLinker(UnifiedCacheLinker):
             self.adapter.close()
         finally:
             shutdown_metrics_logger(self._metrics_logger)
-            if self._owned_layers is not None:
+            if self._layer_split_enabled:
                 self.layer_done_counter.close()
 
     def _stop_workers(self) -> None:

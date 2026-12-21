@@ -149,15 +149,6 @@ class _GroupCachePlan:
 
 
 @dataclass(frozen=True)
-class DsaSharedLayout:
-    """Full-model ASU page layout shared by the DSA layer owners."""
-
-    num_layers: int
-    tensor_size_list: tuple[int, ...]
-    block_id_group: str
-
-
-@dataclass(frozen=True)
 class UcmPoolMetadata:
     name: str
     pool_name: str
@@ -284,7 +275,6 @@ class UcmDirectStoreAdapter:
         module_path: str | None,
         store_config: dict[str, Any],
         identity: dict[str, Any],
-        shared_dsa_layout: DsaSharedLayout | None = None,
     ) -> None:
         self._connector_name = connector_name
         self.metrics_enabled = False
@@ -298,7 +288,7 @@ class UcmDirectStoreAdapter:
             if connector_name == "UcmPipelineStore" and not module_path
             else None
         )
-        self._shared_dsa_layout = shared_dsa_layout
+        self._layer_split_enabled = self._identity.get("layer_split_enabled", False)
         # Forward GPU events only for the stock Cache|Posix pipeline. Custom
         # Stores and other pipelines use the CPU-wait fallback.
         self.supports_transfer_prerequisite = (
@@ -324,8 +314,6 @@ class UcmDirectStoreAdapter:
         cls,
         config: dict[str, Any],
         identity: dict[str, Any],
-        *,
-        shared_dsa_layout: DsaSharedLayout | None = None,
     ) -> "UcmDirectStoreAdapter":
         config_file = config.get("UCM_CONFIG_FILE")
         if not config_file:
@@ -361,7 +349,6 @@ class UcmDirectStoreAdapter:
             module_path=connector.get("ucm_connector_module_path"),
             store_config=store_config,
             identity=identity,
-            shared_dsa_layout=shared_dsa_layout,
         )
         # Metrics options live beside ucm_connectors, never in a Store config.
         # Explicit linker options override the YAML, including false values.
@@ -819,11 +806,10 @@ class UcmDirectStoreAdapter:
                     f"group={store_group} shard_size={shard_size} "
                     f"block_size={payload_size}."
                 )
-            layout = self._shared_dsa_layout
-            if layout is not None:
-                shared_block_size = layout.num_layers * shard_size
+            if self._layer_split_enabled:
+                shared_block_size = self._identity["num_layers"] * shard_size
                 if (
-                    tuple(tensor_size_list) != layout.tensor_size_list
+                    tuple(tensor_size_list) != self._identity["tensor_size_list"]
                     or payload_size > shared_block_size
                 ):
                     raise ValueError(
@@ -940,10 +926,7 @@ class UcmDirectStoreAdapter:
         self, transfer: UcmLayerTransfer, page_keys: Iterable[str] | None = None
     ) -> list[bytes]:
         keys = transfer.page_keys if page_keys is None else page_keys
-        group = transfer.store_group
-        if self._shared_dsa_layout is not None:
-            group = self._shared_dsa_layout.block_id_group
-        prefix = f"{self._block_identity_prefix}|{group}|"
+        prefix = f"{self._block_identity_prefix}|{transfer.store_group}|"
         return [hashlib.md5(f"{prefix}{key}".encode("utf-8")).digest() for key in keys]
 
     @staticmethod
@@ -1143,11 +1126,11 @@ class UcmDirectStoreAdapter:
                 ):
                     raise ValueError("address/schema mismatch")
                 block_ids = self._block_ids(transfer)
-                if self._shared_dsa_layout is None:
+                if not self._layer_split_enabled:
                     shard_indexes = tuple(range(len(transfer.layers)))
                 else:
                     shard_indexes = transfer.layers
-                    layer_count = self._shared_dsa_layout.num_layers
+                    layer_count = self._identity["num_layers"]
                     if any(not 0 <= layer < layer_count for layer in shard_indexes):
                         raise ValueError("DSA layer is outside the shared ASU page.")
                 prepared.append(

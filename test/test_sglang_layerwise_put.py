@@ -44,6 +44,7 @@ def pipeline(request):
         linker._metrics_logger = None
         linker.page_size = 4
         linker._tp_rank, linker._dump_ranks = owner.rank, (0,)
+        linker._layer_split_enabled = owner.owned_layers is not None
         linker._owned_layers = owner.owned_layers
         layers = (0, 1) if owner.owned_layers is None else owner.owned_layers
         linker._bundles = [SimpleNamespace(layers=layers)] if layers else []
