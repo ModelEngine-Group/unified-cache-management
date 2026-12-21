@@ -171,13 +171,12 @@ def test_store_runtime_hashes_engine_id_for_cache_domain(coordinates, worker_ind
         (5000, 5000),
     ],
 )
-def test_cache_worker_uses_largest_complete_record_without_reducing(
+def test_cache_worker_reports_largest_shard_without_reducing(
     monkeypatch, wa_size, expected_block_size
 ):
     import torch.distributed as dist
 
     from ucm.integration.vllm.v2 import connector_worker
-    from ucm.integration.vllm.v2.kv_cache_spec import RestorePolicy
     from ucm.integration.vllm.v2.runtime import ParallelRank, ParallelTopology
 
     worker = object.__new__(connector_worker.UCMConnectorWorker)
@@ -190,7 +189,8 @@ def test_cache_worker_uses_largest_complete_record_without_reducing(
     worker._store_worker = None
     worker._device = None
     layout = Mock(
-        store_sizes_by_policy={RestorePolicy.FA: 4096, RestorePolicy.WA: wa_size}
+        cache_block_size=wa_size,
+        shards_by_group={0: ((0, 0), (1, 0)), 1: ((0, 0),)},
     )
     monkeypatch.setattr(connector_worker, "UCMKVCacheLayout", Mock(return_value=layout))
     client = Mock()
@@ -206,31 +206,67 @@ def test_cache_worker_uses_largest_complete_record_without_reducing(
     client.assert_called_once_with({}, worker.context.store_runtime.return_value)
     handshake = worker.get_handshake_metadata()
     assert handshake.cache_block_size == expected_block_size
+    assert dict(handshake.shards_by_group) == layout.shards_by_group
 
 
-def test_cache_scheduler_uses_reduced_slot_size_from_handshake(monkeypatch):
+@pytest.mark.parametrize("initial_chunk_size", [64, 128])
+def test_cache_scheduler_uses_reduced_slot_size_from_handshake(
+    monkeypatch, initial_chunk_size
+):
     from ucm.integration.vllm.v2 import connector_scheduler
-    from ucm.integration.vllm.v2.kv_cache_spec import UCMKVCacheSpec
-    from ucm.integration.vllm.v2.runtime import ParallelRank, UCMStorageHandshake
+    from ucm.integration.vllm.v2.kv_cache_spec import (
+        KVCacheSpecKind,
+        RestorePolicy,
+        UCMKVCacheGroupSpec,
+        UCMKVCacheSpec,
+    )
+    from ucm.integration.vllm.v2.runtime import (
+        ParallelRank,
+        ParallelTopology,
+        UCMStorageHandshake,
+    )
 
-    scheduler = object.__new__(connector_scheduler.UCMConnectorScheduler)
-    scheduler.context = NS(
+    context = NS(
         launch_config={},
         store_runtime=Mock(),
         fingerprint="pp",
         num_hash_lookahead_tokens=0,
+        spec=UCMKVCacheSpec((), initial_chunk_size, "cpu"),
+        parallel_topology=ParallelTopology(pp_size=2),
     )
-    scheduler._store_scheduler = None
-    shared_spec = UCMKVCacheSpec((), 128, "cpu")
+    scheduler = connector_scheduler.UCMConnectorScheduler(context)
+    original_hasher = scheduler._chunk_hasher
+    group = UCMKVCacheGroupSpec(0, 128, frozenset({KVCacheSpecKind.FULL_ATTENTION}))
+    shared_spec = UCMKVCacheSpec((group,), 128, "cpu")
     client = Mock()
     monkeypatch.setattr(connector_scheduler, "StoreSchedulerClient", client)
-    scheduler.set_xfer_handshake_metadata(
-        {
-            (0, 0): UCMStorageHandshake(ParallelRank(), 8192, shared_spec),
-            (1, 0): UCMStorageHandshake(ParallelRank(pp_rank=1), 8192, shared_spec),
-        }
-    )
+    first = UCMStorageHandshake(ParallelRank(), 8192, shared_spec, ((0, ((0, 0),)),))
+    second = replace(first, rank=ParallelRank(pp_rank=1))
+    with pytest.raises(ValueError, match="disagree"):
+        scheduler.set_xfer_handshake_metadata(
+            {0: first, 1: replace(second, shards_by_group=())}
+        )
+    with pytest.raises(ValueError, match="Missing shards"):
+        scheduler.set_xfer_handshake_metadata({0: replace(first, shards_by_group=())})
+    with pytest.raises(ValueError, match="one byte"):
+        scheduler.set_xfer_handshake_metadata(
+            {0: replace(first, shards_by_group=((0, ((256, 0),)),))}
+        )
+    assert scheduler.spec is context.spec
+    assert scheduler._chunk_hasher is original_hasher
+    assert not scheduler.groups_by_policy
+    assert not scheduler.shards_by_group
+    assert not scheduler.shards_by_policy
+    client.assert_not_called()
 
+    scheduler.set_xfer_handshake_metadata({0: first, 1: second})
+    if initial_chunk_size == shared_spec.chunk_size:
+        assert scheduler._chunk_hasher is original_hasher
+    else:
+        assert scheduler._chunk_hasher is not original_hasher
+    scheduler.set_xfer_handshake_metadata({0: first, 1: second})
+    assert scheduler.shards_by_policy == {RestorePolicy.FA: ((0, 0, 0),)}
+    assert scheduler.shards_by_group == {0: ((0, 0),)}
     scheduler.context.store_runtime.assert_called_once_with(8192)
     client.assert_called_once_with({}, scheduler.context.store_runtime.return_value)
     assert scheduler.spec == shared_spec
@@ -241,9 +277,7 @@ def test_pp_stages_write_disjoint_shards_into_the_same_key(monkeypatch):
     import torch.distributed as dist
     from vllm.distributed import parallel_state
 
-    from ucm.integration.vllm.v2 import kv_cache_layout
     from ucm.integration.vllm.v2.connector_scheduler import UCMDispatchPlan
-    from ucm.integration.vllm.v2.connector_worker import UCMConnectorWorker
     from ucm.integration.vllm.v2.group_layout import GroupLayoutMetadata
     from ucm.integration.vllm.v2.kv_cache_spec import (
         KVCacheSpecKind,
@@ -251,11 +285,18 @@ def test_pp_stages_write_disjoint_shards_into_the_same_key(monkeypatch):
         UCMKVCacheGroupSpec,
         UCMKVCacheSpec,
     )
+    from ucm.integration.vllm.v2.protocol import (
+        JobResult,
+        RequestMetadata,
+        UCMConnectorMetadata,
+        UCMShardPlan,
+    )
     from ucm.integration.vllm.v2.runtime import (
         ParallelRank,
         ParallelTopology,
         make_ucm_chunk_ids,
     )
+    from ucm.integration.vllm.v2.store_client import PreparedJob
     from ucm.integration.vllm.v2.store_layout import UCMShard
 
     topology = ParallelTopology(tp_size=2, pp_size=2, pcp_size=2)
@@ -297,49 +338,60 @@ def test_pp_stages_write_disjoint_shards_into_the_same_key(monkeypatch):
         output[:] = reports
 
     monkeypatch.setattr(dist, "all_gather_object", gather)
-    keys = make_ucm_chunk_ids((b"a" * 15, b"b" * 15), RestorePolicy.FA)
+
+    hashes = (b"a" * 16, b"b" * 16)
+    shards_by_group = {0: ((0, 0), (1, 0)), 1: ((0, 0),)}
+    shards = tuple(
+        UCMShardPlan(
+            g, h, d, make_ucm_chunk_ids(hashes, group_id=g, head_shard=h, dcp_shard=d)
+        )
+        for g, coords in shards_by_group.items()
+        for h, d in coords
+    )
     plan = UCMDispatchPlan(
         RestorePolicy.FA,
-        keys,
         np.array([0, 32], dtype=np.uint64),
         (np.array([1, 2, 3, 4]), np.array([5, 6, 7, 8])),
         (0, 1),
+        shards,
     )
-    ranges = {key: [] for key in keys}
+    ranges = {key: [] for key in plan.all_ucm_keys}
+    assert len(ranges) == 6
     for pp, stage in enumerate(pp_metadata):
         for tp in range(topology.tp_size):
             for pcp in range(topology.pcp_size):
                 rank = ParallelRank(tp_rank=tp, pp_rank=pp, pcp_rank=pcp)
-                layout = object.__new__(kv_cache_layout.UCMKVCacheLayout)
-                layout.spec = spec
-                layout.group_layouts = {
-                    gid: NS(
-                        export_metadata=Mock(return_value=metadata),
-                        segment_mask=lambda _: None,
-                        resolve_ptrs=lambda ids, **_: np.asarray(ids, dtype=np.uint64)[
-                            :, None
-                        ],
-                        tokens_to_bytes=lambda starts, *_: starts[:, None],
-                    )
-                    for gid, metadata in stage.items()
-                }
-                layout.build_store_layouts(topology, rank, chunk_size=32)
-                assert layout.store_sizes_by_policy == {RestorePolicy.FA: 704}
-                assert layout.store_sizes_by_group == {0: 640, 1: 64}
-                assert layout.store_offsets_by_group == {0: 0, 1: 640}
+                worker = _shard_worker(monkeypatch, topology, rank, spec, stage)
+                layout = worker.layout
+                assert layout.cache_block_size == 320
+                assert layout.shard_sizes_by_group == {0: 320, 1: 64}
+                assert layout.shards_by_group == shards_by_group
                 assert layout.store_layouts[0].shard == UCMShard(tp, 0, pp)
                 assert layout.store_layouts[0].replica_index == pcp
                 assert layout.store_layouts[0].replica_count == 2
                 if pp == 1:
                     assert layout.store_layouts[1].replica_index == pcp * 2 + tp
                     assert layout.store_layouts[1].replica_count == 4
-                worker = object.__new__(UCMConnectorWorker)
-                worker.spec = spec
-                worker.layout = layout
+                if pp == 0:
+                    missing = replace(
+                        plan,
+                        group_ids=(1,),
+                        vllm_block_ids_by_group=plan.vllm_block_ids_by_group[1:],
+                        shard_plans=shards[2:],
+                        prepared_job=PreparedJob(1, shards[2].ucm_keys),
+                    )
+                    worker.wait_for_save(
+                        UCMConnectorMetadata(
+                            requests={"r": RequestMetadata("r", dump_plans=(missing,))}
+                        )
+                    )
+                    assert worker.build_connector_worker_meta().job_results == {
+                        JobResult(1, rank, True)
+                    }
                 batches = worker._build_transfer_batches(plan, is_dump=True)
-                expected_keys_by_batch = [(keys[pcp],)]
+                expected_keys_by_batch = [(shards[tp].ucm_keys[pcp],)]
                 if pp == 1 and pcp == 0:
-                    expected_keys_by_batch.append((keys[tp],))
+                    expected_keys_by_batch.append((shards[2].ucm_keys[tp],))
                 assert [batch.ucm_keys for batch in batches] == expected_keys_by_batch
                 for batch in batches:
                     for key, offsets, sizes in zip(
@@ -352,22 +404,17 @@ def test_pp_stages_write_disjoint_shards_into_the_same_key(monkeypatch):
                             (int(offset), int(size))
                             for offset, size in zip(offsets, sizes, strict=True)
                         )
-    assert (
-        sorted(ranges[keys[0]])
-        == sorted(ranges[keys[1]])
-        == [
-            (0, 64),
-            (64, 96),
-            (160, 64),
-            (224, 96),
-            (320, 64),
-            (384, 96),
-            (480, 64),
-            (544, 96),
-            (640, 32),
-            (672, 32),
-        ]
-    )
+    for shard in shards:
+        expected = (
+            [(0, 64), (64, 64), (128, 96), (224, 96)]
+            if shard.group_id == 0
+            else [(0, 32), (32, 32)]
+        )
+        for key in shard.ucm_keys:
+            assert sorted(ranges[key]) == expected
+    reports[0][0] = (spec.groups[0], replace(pp_metadata[0][0], tp_shards=1))
+    with pytest.raises(ValueError, match="disagree on shards"):
+        layout.build_store_layouts(topology, rank, chunk_size=32)
 
 
 def test_lookup_checks_boundary_keys_only_within_the_fa_hit():
@@ -380,8 +427,11 @@ def test_lookup_checks_boundary_keys_only_within_the_fa_hit():
     scheduler._recompute_tokens = 1
     fa, wa, state = RestorePolicy
     scheduler.groups_by_policy = {fa: (), wa: (), state: ()}
-    hashes = (b"a" * 15, b"b" * 15, b"c" * 15, b"d" * 15)
-    groups = scheduler._lookup_key_groups(hashes)
+    hashes = (b"a" * 16, b"b" * 16, b"c" * 16, b"d" * 16)
+    scheduler.shards_by_policy = {
+        p: ((i, 0, 0),) for i, p in enumerate(scheduler.groups_by_policy)
+    }
+    groups = {p: scheduler._lookup_keys(hashes, p) for p in scheduler.groups_by_policy}
     available = set(groups[fa][:3])
     available.update(groups[wa][i] for i in (0, 2))
     available.update(groups[state][:2])
@@ -432,8 +482,11 @@ def test_combined_tier_lookup_only_prefetches_final_shared_boundary():
     scheduler._recompute_tokens = 1
     fa, wa = RestorePolicy.FA, RestorePolicy.WA
     scheduler.groups_by_policy = {fa: (), wa: ()}
-    hashes = (b"a" * 15, b"b" * 15, b"c" * 15)
-    groups = scheduler._lookup_key_groups(hashes)
+    hashes = (b"a" * 16, b"b" * 16, b"c" * 16)
+    scheduler.shards_by_policy = {
+        p: ((i, 0, 0),) for i, p in enumerate(scheduler.groups_by_policy)
+    }
+    groups = {p: scheduler._lookup_keys(hashes, p) for p in scheduler.groups_by_policy}
     fa_keys = groups[fa]
     boundary_keys = groups[wa]
     store = scheduler._store_scheduler = Mock()
@@ -466,6 +519,12 @@ def test_store_client_packs_prefetch_and_offload_blobs():
     native_scheduler.prepare_offload.return_value = b"".join(keys)
     native_scheduler.prepare_dump.return_value = b"\x00\x01"
 
+    native_scheduler.lookup.return_value = (bytes([0, 1]), True)
+    assert client.lookup(keys) == (bytes([0, 1]), True)
+    native_scheduler.lookup.assert_called_once_with(b"".join(keys))
+    native_scheduler.lookup.return_value = (bytes(1), False)
+    with pytest.raises(RuntimeError, match="hit bytes"):
+        client.lookup(keys)
     assert client.prepare_prefetch(keys) == (keys[1],)
     native_scheduler.prepare_prefetch.assert_called_once_with(b"".join(keys))
     assert client.prepare_dump(keys) == b"\x00\x01"
@@ -623,7 +682,7 @@ def test_resume_does_not_wait_for_old_load_and_dump_results():
     store.finish_dump.assert_not_called()
     assert scheduler._request_states["r"] is state
     assert state.num_preemptions == request.num_preemptions
-    assert len(state.common_chunk_hashes) == 2
+    assert len(state.chunk_hashes) == 2
     scheduler.update_state_after_alloc(request, 128)
     scheduler.update_connector_output(
         NS(
@@ -731,11 +790,24 @@ def test_plans_prepare_separately_without_filtering_dump_keys():
         NS(request_id="r", num_computed_tokens=0), num_preemptions=0, num_tokens=256
     )
     scheduler._request_states = {"r": state}
+    from ucm.integration.vllm.v2.protocol import UCMShardPlan
+
+    scheduler.spec = NS(blocks_per_chunk=())
     plans = (
         UCMDispatchPlan(
-            RestorePolicy.FA, (b"a" * 16, b"b" * 16), np.array([0, 128]), (), ()
+            RestorePolicy.FA,
+            np.array([0, 128]),
+            (),
+            (),
+            (UCMShardPlan(0, 0, 0, (b"a" * 16, b"b" * 16)),),
         ),
-        UCMDispatchPlan(RestorePolicy.WA, (b"w" * 16,), np.array([128]), (), ()),
+        UCMDispatchPlan(
+            RestorePolicy.WA,
+            np.array([128]),
+            (),
+            (),
+            (UCMShardPlan(1, 0, 0, (b"w" * 16,)),),
+        ),
     )
     scheduler.build_dispatch_plans = Mock(return_value=plans)
     scheduler._state_dump_plans = Mock(return_value=())
@@ -1216,6 +1288,39 @@ def test_load_submission_failure_stops_only_the_failed_request(layerwise):
         assert not worker._async_loads["r2"].failed
 
 
+def test_sync_prepare_failure_reports_all_loaded_groups_without_group_zero():
+    from ucm.integration.vllm.v2.connector_worker import UCMConnectorWorker
+    from ucm.integration.vllm.v2.protocol import (
+        RequestMetadata,
+        UCMConnectorMetadata,
+        UCMWorkerMetadata,
+    )
+
+    worker = object.__new__(UCMConnectorWorker)
+    worker.use_layerwise = True
+    worker._dump_submitted_layer_ids = set()
+    worker._failed_dump_jobs = set()
+    worker._completion_metadata = UCMWorkerMetadata()
+    worker._invalid_vllm_block_ids = set()
+
+    attention = NS(
+        group_ids=(1,),
+        vllm_block_ids_by_group=((0, 10, 11),),
+        state_checkpoint_block_ids_by_group=(),
+    )
+    state = NS(
+        group_ids=(2, 4),
+        vllm_block_ids_by_group=((20,), (40,)),
+        state_checkpoint_block_ids_by_group=((21,), (41,)),
+    )
+    request = RequestMetadata(
+        "r", load_plans=(attention, state), prepare_load_failed=True
+    )
+    worker.begin_step(UCMConnectorMetadata(requests={"r": request}))
+
+    assert worker.get_block_ids_with_load_errors() == {10, 11, 20, 21, 40, 41}
+
+
 def test_defer_finalize_keeps_load_failure_guard_and_pending_put_work():
     from ucm.integration.vllm.v2.connector_scheduler import (
         JobOperation,
@@ -1340,7 +1445,6 @@ def test_async_dump_pins_blocks_until_all_ranks_complete(success):
     import numpy as np
 
     from ucm.integration.vllm.v2.connector_scheduler import (
-        JobOperation,
         RequestState,
         UCMConnectorScheduler,
         UCMDispatchPlan,
@@ -1391,9 +1495,15 @@ def test_async_dump_pins_blocks_until_all_ranks_complete(success):
     scheduler._expected_worker_ranks = {rank0, rank1}
     scheduler._request_states = {"r": RequestState(NS(request_id="r"))}
 
+    from ucm.integration.vllm.v2.protocol import UCMShardPlan
+
+    scheduler.spec = NS(blocks_per_chunk=(4, 1))
     plan = UCMDispatchPlan(
         restore_policy=RestorePolicy.FA,
-        ucm_keys=(b"a" * 16,),
+        shard_plans=(
+            UCMShardPlan(0, 0, 0, (b"a" * 16,)),
+            UCMShardPlan(1, 0, 0, (b"b" * 16,)),
+        ),
         token_starts=np.array([0], dtype=np.uint64),
         vllm_block_ids_by_group=(
             np.array([0, 2, 5, 2], dtype=np.uint64),
@@ -1412,7 +1522,7 @@ def test_async_dump_pins_blocks_until_all_ranks_complete(success):
     scheduler.bind_gpu_block_pool(pool)
 
     # A failed PrepareDump must not pin any GPU blocks.
-    store.prepare_dump.side_effect = [StoreIOError("full"), b"\x01"]
+    store.prepare_dump.side_effect = [StoreIOError("full"), b"\x01\x01"]
     assert scheduler._prepare_dump_plan("r", plan) is None
     assert not pool.touched_ids
     assert not scheduler.has_pending_block_frees()
@@ -1447,7 +1557,7 @@ def test_async_dump_pins_blocks_until_all_ranks_complete(success):
     assert scheduler.has_pending_block_frees()
 
     report(rank1, True)
-    store.finish_dump.assert_called_once_with(plan.ucm_keys, success)
+    store.finish_dump.assert_called_once_with(plan.all_ucm_keys, success)
     # Tail-first release order after all ranks report terminal IO.
     assert pool.freed_ids[-1] == [9, 5, 2]
     assert [pool.blocks[bid].ref_cnt for bid in (2, 5, 9)] == [0, 0, 0]
@@ -1862,6 +1972,11 @@ def test_scheduler_lookahead_bounds_lookup_dump_and_eagle_drop_fallback():
         drop_eagle_block=False,
     )
     scheduler = UCMConnectorScheduler(ctx)
+    scheduler.shards_by_group = {0: ((0, 0),), 1: ((0, 0),)}
+    scheduler.shards_by_policy = {
+        RestorePolicy.FA: ((0, 0, 0),),
+        RestorePolicy.STATE: ((1, 0, 0),),
+    }
     scheduler._store_scheduler = Mock()
     scheduler._store_scheduler.lookup_on_prefix.return_value = (0, False)
     scheduler._store_scheduler.lookup_on_reverse.return_value = (0, False)
@@ -1886,7 +2001,7 @@ def test_scheduler_lookahead_bounds_lookup_dump_and_eagle_drop_fallback():
     scheduler.on_new_request(request)
     assert scheduler.get_num_new_matched_tokens(request, 0) == (128, True)
     state = scheduler._request_states["req-1"]
-    assert len(state.common_chunk_hashes) == 1
+    assert len(state.chunk_hashes) == 1
 
     # Dump planning for a full 256-token prefill must clamp to the 1 hashable chunk
     # for both FA and State offloads (skipping un-hashable boundary 256).
@@ -1901,9 +2016,9 @@ def test_scheduler_lookahead_bounds_lookup_dump_and_eagle_drop_fallback():
         RestorePolicy.FA,
         RestorePolicy.STATE,
     ]
-    assert len(meta.dump_plans[0].ucm_keys) == 1
+    assert len(meta.dump_plans[0].all_ucm_keys) == 1
     assert list(meta.dump_plans[0].token_starts) == [0]
-    assert len(meta.dump_plans[1].ucm_keys) == 1
+    assert len(meta.dump_plans[1].all_ucm_keys) == 1
     assert list(meta.dump_plans[1].token_starts) == [0]
 
     # Fallback when disable_lookahead_block_hashes=True: drop 1 trailing chunk.
@@ -1911,10 +2026,11 @@ def test_scheduler_lookahead_bounds_lookup_dump_and_eagle_drop_fallback():
         ctx, fingerprint="fp-drop", num_hash_lookahead_tokens=0, drop_eagle_block=True
     )
     fallback_sched = UCMConnectorScheduler(fallback_ctx)
+    fallback_sched.shards_by_policy = scheduler.shards_by_policy
     fallback_sched._store_scheduler = Mock()
     fallback_sched._store_scheduler.lookup_on_prefix.return_value = (2, False)
     fallback_sched._store_scheduler.lookup_on_reverse.return_value = (1, False)
-    hashes = tuple(bytes([i]) * 15 for i in range(4))
+    hashes = tuple(bytes([i]) * 16 for i in range(4))
     assert fallback_sched._lookup_hit_tokens(hashes, 513, 0) == (256, ())
     # State lookup saw only the 2 chunks left after dropping chunk 2.
     assert len(fallback_sched._store_scheduler.lookup_on_reverse.call_args.args[0]) == 2
@@ -2007,15 +2123,17 @@ def test_update_state_after_alloc_logs_request_hit_once_per_cycle(caplog):
     assert "async_load=True" in hit_logs[0]
 
 
-def test_prepare_dump_acceptance_mask_filters_plan_pins_and_finish_keys():
+def test_prepare_dump_acceptance_mask_filters_plan_pins_and_finish_keys(monkeypatch):
     import numpy as np
 
     from ucm.integration.vllm.v2.connector_scheduler import (
         RequestState,
         UCMConnectorScheduler,
         UCMDispatchPlan,
+        _dump_plan_block_ids,
+        _filter_dump_plan,
     )
-    from ucm.integration.vllm.v2.connector_worker import JobResult, UCMWorkerMetadata
+    from ucm.integration.vllm.v2.connector_worker import JobResult
     from ucm.integration.vllm.v2.kv_cache_spec import RestorePolicy
     from ucm.integration.vllm.v2.runtime import ParallelRank
 
@@ -2026,8 +2144,7 @@ def test_prepare_dump_acceptance_mask_filters_plan_pins_and_finish_keys():
     scheduler._undispatched_prefetch_jobs = {}
     scheduler._has_unscheduled_offload = False
     scheduler._job_ids = count(1, 2)
-    rank = ParallelRank()
-    scheduler._expected_worker_ranks = {rank}
+    scheduler._expected_worker_ranks = {ParallelRank(), ParallelRank(1)}
     state = RequestState(
         NS(request_id="r", num_computed_tokens=0), num_preemptions=0, num_tokens=384
     )
@@ -2038,10 +2155,32 @@ def test_prepare_dump_acceptance_mask_filters_plan_pins_and_finish_keys():
         NS(blocks=blocks, touch=pinned.extend, free_blocks=freed.extend)
     )
 
+    from ucm.integration.vllm.v2.group_layout import GroupLayoutMetadata
+    from ucm.integration.vllm.v2.kv_cache_spec import (
+        KVCacheSpecKind,
+        UCMKVCacheGroupSpec,
+        UCMKVCacheSpec,
+    )
+    from ucm.integration.vllm.v2.protocol import (
+        RequestMetadata,
+        UCMConnectorMetadata,
+        UCMShardPlan,
+    )
+    from ucm.integration.vllm.v2.runtime import ParallelTopology
+
+    groups = tuple(
+        UCMKVCacheGroupSpec(i, b, frozenset({KVCacheSpecKind.FULL_ATTENTION}))
+        for i, b in enumerate((64, 128))
+    )
+    scheduler.spec = UCMKVCacheSpec(groups, 128, "cpu")
     k0, k1, k2 = b"0" * 16, b"1" * 16, b"2" * 16
     plan = UCMDispatchPlan(
         restore_policy=RestorePolicy.FA,
-        ucm_keys=(k0, k1, k2),
+        shard_plans=(
+            UCMShardPlan(0, 0, 0, (b"x" * 16, b"y" * 16, b"z" * 16)),
+            UCMShardPlan(0, 1, 0, (k0, k1, k2)),
+            UCMShardPlan(1, 0, 0, (b"a" * 16, b"b" * 16, b"c" * 16)),
+        ),
         token_starts=np.array([0, 128, 256], dtype=np.uint64),
         vllm_block_ids_by_group=(
             np.array([1, 2, 3, 4, 5, 6], dtype=np.uint64),
@@ -2050,8 +2189,18 @@ def test_prepare_dump_acceptance_mask_filters_plan_pins_and_finish_keys():
         group_ids=(0, 1),
     )
 
+    # The two shards of group 0 select disjoint rows. Neither needs chunk 1.
+    mask = np.array([1, 0, 0, 0, 0, 1, 0, 0, 0], dtype=bool)
+    filtered = _filter_dump_plan(plan, mask)
+    assert _dump_plan_block_ids(filtered, scheduler.spec.blocks_per_chunk) == (
+        1,
+        2,
+        5,
+        6,
+    )
+
     # All-zero mask drops the dump plan without pinning blocks or tracking a job.
-    store.prepare_dump.return_value = b"\x00\x00\x00"
+    store.prepare_dump.return_value = bytes(9)
     assert scheduler._prepare_dump_plan("r", plan) is None
     assert not pinned
     assert not scheduler._pending_jobs
@@ -2059,26 +2208,354 @@ def test_prepare_dump_acceptance_mask_filters_plan_pins_and_finish_keys():
 
     # Partial mask keeps only accepted chunks, pins only their GPU blocks,
     # and passes only mask-1 keys to FinishDump.
-    store.prepare_dump.return_value = b"\x00\x01\x00"
+    store.prepare_dump.return_value = bytes([0, 0, 0, 0, 1, 0, 0, 0, 0])
     prepared_plan = scheduler._prepare_dump_plan("r", plan)
     assert prepared_plan is not None
-    assert prepared_plan.ucm_keys == (k1,)
-    assert prepared_plan.token_starts.tolist() == [128]
-    assert [arr.tolist() for arr in prepared_plan.vllm_block_ids_by_group] == [
-        [3, 4],
-        [11],
-    ]
+    assert prepared_plan.all_ucm_keys == (k1,)
+    assert prepared_plan.token_starts is plan.token_starts
+    assert prepared_plan.vllm_block_ids_by_group is plan.vllm_block_ids_by_group
+    assert prepared_plan.shard_plans[0].chunk_indices.tolist() == [1]
     assert prepared_plan.prepared_job is not None
     assert prepared_plan.prepared_job.ucm_keys == (k1,)
-    assert pinned == [blocks[3], blocks[4], blocks[11]]
+    assert pinned == [blocks[3], blocks[4]]
 
-    scheduler.update_connector_output(
-        NS(
-            kv_connector_worker_meta=UCMWorkerMetadata(
-                job_results={JobResult(prepared_plan.prepared_job.job_id, rank, True)}
-            )
-        )
+    meta = UCMConnectorMetadata(
+        requests={"r": RequestMetadata("r", dump_plans=(prepared_plan,))}
     )
+    for tp in range(2):
+        rank = ParallelRank(tp)
+        worker = _shard_worker(
+            monkeypatch,
+            ParallelTopology(tp_size=2),
+            rank,
+            scheduler.spec,
+            {
+                0: GroupLayoutMetadata((64,), (64,), True, 2),
+                1: GroupLayoutMetadata((64,), (128,), True, 1),
+            },
+        )
+        worker.wait_for_save(meta)
+        native = worker._store_worker._worker
+        if tp == 0:
+            native.dump.assert_not_called()
+        else:
+            store.finish_dump.assert_not_called()
+            assert not freed
+            native.dump.assert_called_once()
+            assert native.dump.call_args.args[1] == k1
+            assert native.dump.call_args.args[2].tolist() == [[3, 4]]
+            native.get_finished.return_value = [
+                (prepared_plan.prepared_job.job_id, True)
+            ]
+            worker.poll_finished()
+        result = worker.build_connector_worker_meta()
+        assert result.job_results == {
+            JobResult(prepared_plan.prepared_job.job_id, rank, True)
+        }
+        scheduler.update_connector_output(NS(kv_connector_worker_meta=result))
     store.finish_dump.assert_called_once_with((k1,), True)
-    assert freed == [blocks[11], blocks[4], blocks[3]]
+    assert freed == [blocks[4], blocks[3]]
     assert not scheduler._pending_jobs
+
+
+def test_shard_keys_append_coordinates_without_rehashing():
+    from ucm.integration.vllm.v2.runtime import make_ucm_chunk_ids
+
+    hashes = (bytes(range(16)), bytes(range(1, 17)))
+    keys = make_ucm_chunk_ids(hashes, group_id=255, head_shard=16, dcp_shard=7)
+    assert keys == tuple(h[:13] + bytes((255, 16, 7)) for h in hashes)
+    assert all(len(key) == 16 for key in keys)
+
+
+def _lookup_scheduler(shards_by_policy):
+    from ucm.integration.vllm.v2.connector_scheduler import UCMConnectorScheduler
+
+    scheduler = object.__new__(UCMConnectorScheduler)
+    scheduler.context = NS(drop_eagle_block=False)
+    scheduler.spec = NS(chunk_size=128)
+    scheduler._recompute_tokens = 1
+    scheduler.shards_by_policy = shards_by_policy
+    scheduler.groups_by_policy = dict.fromkeys(shards_by_policy)
+    scheduler._store_scheduler = Mock()
+    return scheduler
+
+
+def test_dcp_prefix_stops_at_first_incomplete_chunk_before_eagle_drop():
+    from ucm.integration.vllm.v2.kv_cache_spec import RestorePolicy
+    from ucm.integration.vllm.v2.runtime import make_ucm_chunk_ids
+
+    fa = RestorePolicy.FA
+    scheduler = _lookup_scheduler({fa: tuple((0, 0, i) for i in range(4))})
+    hashes = tuple(bytes([i]) * 16 for i in range(3))
+    keys = tuple(
+        make_ucm_chunk_ids((h,), group_id=0, dcp_shard=d)[0]
+        for h in hashes
+        for d in range(4)
+    )
+    scheduler._store_scheduler.lookup_on_prefix.return_value = (5, True)
+    assert scheduler._lookup_hit_tokens(hashes, 385, 0) == (128, keys[:4])
+    scheduler._store_scheduler.lookup_on_prefix.assert_called_once_with(keys)
+    scheduler.context.drop_eagle_block = True
+    assert scheduler._lookup_hit_tokens(hashes, 385, 0) == (0, ())
+
+
+def test_boundary_lookup_intersects_shards_and_prefetches_only_shared_boundary():
+    from ucm.integration.vllm.v2.kv_cache_spec import RestorePolicy
+
+    state, wa = RestorePolicy.STATE, RestorePolicy.WA
+    scheduler = _lookup_scheduler(
+        {state: ((2, 0, 0), (2, 1, 0), (3, 0, 0)), wa: ((4, 0, 0), (4, 1, 0))}
+    )
+    hashes = tuple(bytes([i]) * 16 for i in range(20))
+    keys = scheduler._lookup_keys(hashes, state)
+    windows = scheduler._lookup_keys(hashes, wa)
+    # State shard 0 hits boundaries 2 and 4, the others hit 2 and 3.
+    available = set(
+        keys[3:6] + (keys[9], keys[7], keys[8]) + windows[2:4] + windows[6:8]
+    )
+    lookup = scheduler._store_scheduler.lookup
+    lookup.side_effect = lambda batch: (bytes(k in available for k in batch), True)
+    assert scheduler._lookup_boundary_end(hashes, state, 4) == (2, True)
+    # State now reaches 3, but WA needs 2 or 4. Both must settle on 2.
+    available.update(keys[6:9])
+    assert scheduler._lookup_hit_tokens(hashes[:4], 513, 0) == (
+        256,
+        keys[3:6] + windows[2:4],
+    )
+    lookup.reset_mock()
+    available.update(keys[51:54])
+    assert scheduler._lookup_boundary_end(hashes, state, 20) == (18, True)
+    lookup.assert_called_once_with(keys[36:])
+    available.difference_update(keys[51:54])
+    assert scheduler._lookup_boundary_end(hashes, state, 20) == (3, True)
+
+    available.clear()
+    lookup.reset_mock()
+    assert scheduler._lookup_boundary_end(hashes, state, 20) == (0, False)
+    assert lookup.call_args_list == [
+        call(keys[36:]),
+        call(keys[12:36]),
+        call(keys[:12]),
+    ]
+
+
+@pytest.mark.parametrize("dcp", [1, 2, 4, 8])
+def test_glm53_flash_mtp3_shard_layout(dcp):
+    from ucm.integration.vllm.v2.group_layout import GroupLayoutMetadata
+    from ucm.integration.vllm.v2.kv_cache_layout import UCMKVCacheLayout
+    from ucm.integration.vllm.v2.kv_cache_spec import KVCacheSpecKind as Kind
+    from ucm.integration.vllm.v2.kv_cache_spec import (
+        UCMKVCacheGroupSpec,
+        UCMKVCacheSpec,
+    )
+    from ucm.integration.vllm.v2.runtime import ParallelRank, ParallelTopology
+
+    groups = (
+        UCMKVCacheGroupSpec(0, 640, frozenset({Kind.MLA_ATTENTION}), dcp_size=dcp),
+        UCMKVCacheGroupSpec(1, 4, frozenset(), is_persistent=False),
+        *(
+            UCMKVCacheGroupSpec(i, 640, frozenset({Kind.MAMBA}), dcp_sharded=False)
+            for i in (2, 3, 4)
+        ),
+    )
+    layout = object.__new__(UCMKVCacheLayout)
+    layout.spec = UCMKVCacheSpec(groups, 640 * dcp, "npu")
+    metadata = {0: GroupLayoutMetadata((655360, 40960) * 12, (640, 160) * 12, True, 1)}
+    for g, layers in enumerate((12, 11, 11), 2):
+        metadata[g] = GroupLayoutMetadata((561152,) * layers, (1,) * layers, False, 8)
+    layout.group_layouts = {
+        g: NS(export_metadata=Mock(return_value=m)) for g, m in metadata.items()
+    }
+    layout.build_store_layouts(
+        ParallelTopology(tp_size=8, dcp_size=dcp), ParallelRank()
+    )
+    assert layout.cache_block_size == 8355840
+    assert layout.shards_by_group[0] == tuple((0, i) for i in range(dcp))
+    assert layout.shard_sizes_by_group == {
+        0: 8355840,
+        2: 561152 * 12,
+        3: 561152 * 11,
+        4: 561152 * 11,
+    }
+    for g in (2, 3, 4):
+        assert layout.shards_by_group[g] == tuple((i, 0) for i in range(8))
+
+
+def _shard_worker(monkeypatch, topology, rank, spec, groups):
+    """Use the real planner, layout, and packing with synthetic device addresses."""
+    import numpy as np
+
+    from ucm.integration.vllm.v2 import connector_worker
+    from ucm.integration.vllm.v2.kv_cache_layout import UCMKVCacheLayout
+    from ucm.integration.vllm.v2.store_client import StoreWorkerClient
+
+    monkeypatch.setattr(connector_worker, "create_device", lambda: None)
+    context = NS(spec=spec, parallel_topology=topology, rank=rank, use_layerwise=False)
+    worker = connector_worker.UCMConnectorWorker(context, None, num_hidden_layers=1)
+    layout = worker.layout = object.__new__(UCMKVCacheLayout)
+    layout.spec = spec
+    layout.group_layouts = {
+        g: NS(
+            export_metadata=Mock(return_value=meta),
+            segment_mask=lambda _: None,
+            resolve_ptrs=lambda ids, segment_mask, n=len(meta.sizes): np.repeat(
+                np.asarray(ids, dtype=np.uint64)[:, None], n, axis=1
+            ),
+            tokens_to_bytes=lambda starts, *_: starts[:, None],
+        )
+        for g, meta in groups.items()
+    }
+    layout.build_store_layouts(topology, rank, chunk_size=spec.chunk_size)
+    client = worker._store_worker = object.__new__(StoreWorkerClient)
+    client._worker = Mock()
+    client._proxy = NS(UcmError=RuntimeError)
+    client._tasks = {}
+    client._sub_job_ids = count(2, 2)
+    return worker
+
+
+def test_filtered_replica_rotation_preserves_absolute_chunks(monkeypatch):
+    import numpy as np
+
+    from ucm.integration.vllm.v2.connector_scheduler import _filter_dump_plan
+    from ucm.integration.vllm.v2.dispatch_planner import build_dispatch_plans
+    from ucm.integration.vllm.v2.group_layout import GroupLayoutMetadata
+    from ucm.integration.vllm.v2.kv_cache_spec import (
+        KVCacheSpecKind,
+        UCMKVCacheGroupSpec,
+        UCMKVCacheSpec,
+        groups_by_restore_policy,
+    )
+    from ucm.integration.vllm.v2.runtime import ParallelRank, ParallelTopology
+
+    topology = ParallelTopology(tp_size=8, dcp_size=4)
+    group = UCMKVCacheGroupSpec(
+        0, 16, frozenset({KVCacheSpecKind.MLA_ATTENTION}), dcp_size=4
+    )
+    spec = UCMKVCacheSpec((group,), 64, "cpu")
+    hashes = tuple(bytes([i]) * 16 for i in range(6))
+    shards = {0: tuple((0, i) for i in range(4))}
+    (plan,) = build_dispatch_plans(
+        spec,
+        groups_by_restore_policy(spec),
+        hashes,
+        ([10, 11, 12, 13, 14, 15],),
+        64,
+        384,
+        is_load=False,
+        shards_by_group=shards,
+    )
+    accepted = _filter_dump_plan(plan, np.array([1, 0, 1, 1, 0] * 4, dtype=bool))
+    for tp in range(8):
+        worker = _shard_worker(
+            monkeypatch,
+            topology,
+            ParallelRank(tp),
+            spec,
+            {0: GroupLayoutMetadata((64,), (16,), True, 1)},
+        )
+        (batch,) = worker._build_transfer_batches(accepted, is_dump=True)
+        keys = plan.shard_plans[tp % 4].ucm_keys
+        assert batch.ucm_keys == ((keys[3],) if tp < 4 else (keys[0], keys[2]))
+        assert batch.device_ptrs[:, 0].tolist() == ([14] if tp < 4 else [11, 13])
+
+
+@pytest.mark.parametrize("fail_second_load", [False, True])
+def test_bulk_state_groups_share_targets_but_not_io_ids(monkeypatch, fail_second_load):
+    from ucm.integration.vllm.v2.dispatch_planner import (
+        build_dispatch_plans,
+        build_state_dump_plans,
+    )
+    from ucm.integration.vllm.v2.group_layout import GroupLayoutMetadata
+    from ucm.integration.vllm.v2.kv_cache_spec import (
+        KVCacheSpecKind,
+        UCMKVCacheGroupSpec,
+        UCMKVCacheSpec,
+        groups_by_restore_policy,
+    )
+    from ucm.integration.vllm.v2.protocol import (
+        JobResult,
+        RequestMetadata,
+        UCMConnectorMetadata,
+    )
+    from ucm.integration.vllm.v2.runtime import ParallelRank, ParallelTopology
+    from ucm.integration.vllm.v2.store_client import PreparedJob
+
+    groups = tuple(
+        UCMKVCacheGroupSpec(
+            i, 16, frozenset({KVCacheSpecKind.MAMBA}), dcp_sharded=False
+        )
+        for i in range(2)
+    )
+    spec = UCMKVCacheSpec(groups, 16, "cpu")
+    worker = _shard_worker(
+        monkeypatch,
+        ParallelTopology(),
+        ParallelRank(),
+        spec,
+        {
+            0: GroupLayoutMetadata((64, 32), (1, 1), False, 1),
+            1: GroupLayoutMetadata((32,), (1,), False, 1),
+        },
+    )
+    args = (spec, groups_by_restore_policy(spec), (b"a" * 16,))
+    shards = worker.layout.shards_by_group
+    (load,) = build_dispatch_plans(
+        *args,
+        ([1, 2], [3, 4]),
+        0,
+        16,
+        is_load=True,
+        scheduled_tokens=1,
+        shards_by_group=shards,
+    )
+    (dump,) = build_state_dump_plans(
+        *args,
+        num_tokens=16,
+        matched_prefix_tokens=0,
+        offloads=[(0, 1, 16), (1, 3, 16)],
+        shards_by_group=shards,
+    )
+    assert load.all_ucm_keys == dump.all_ucm_keys
+    load = replace(load, prepared_job=PreparedJob(1, load.all_ucm_keys))
+    dump = replace(dump, prepared_job=PreparedJob(3, dump.all_ucm_keys))
+    meta = UCMConnectorMetadata(requests={"r": RequestMetadata("r", (load,), (dump,))})
+    worker.begin_step(meta)
+    if fail_second_load:
+        native = worker._store_worker._worker
+        native.load.side_effect = [None, RuntimeError("second submission failed")]
+        worker._acquire_transfer_event = Mock(side_effect=[41, 42])
+        worker._release_event_handle = Mock()
+        worker.start_load_kv(meta, None)
+        worker._release_event_handle.assert_called_once_with(42)
+        assert set(worker._store_worker._tasks) == {2}
+        native.get_finished.return_value = [(2, True)]
+        worker.poll_finished()
+        assert worker._release_event_handle.call_args_list == [call(42), call(41)]
+        assert worker.build_connector_worker_meta().job_results == {
+            JobResult(1, ParallelRank(), False)
+        }
+        return
+    worker.start_load_kv(meta, None)
+    worker.wait_for_save(meta)
+    native = worker._store_worker._worker
+    calls = native.load.call_args_list + native.dump.call_args_list
+    assert [c.args[0] for c in calls] == [2, 4, 6, 8]
+    assert [c.args[1] for c in calls] == list(load.all_ucm_keys) * 2
+    assert [c.args[2].tolist() for c in calls] == [
+        [[2, 2, 1, 1]],
+        [[4, 3]],
+        [[1, 1]],
+        [[3]],
+    ]
+    assert [c.args[4].tolist() for c in calls] == [
+        [[0, 64, 0, 64]],
+        [[0, 0]],
+        [[0, 64]],
+        [[0]],
+    ]
+    native.get_finished.return_value = [(i, True) for i in (2, 4, 6, 8)]
+    worker.poll_finished()
+    assert worker.build_connector_worker_meta().job_results == {
+        JobResult(i, ParallelRank(), True) for i in (1, 3)
+    }

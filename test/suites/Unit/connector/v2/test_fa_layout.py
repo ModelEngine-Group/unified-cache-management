@@ -103,7 +103,6 @@ def test_full_chunk_transfer_ranges(fa_cache, layer_id):
     from ucm.integration.vllm.v2 import (
         ParallelRank,
         ParallelTopology,
-        RestorePolicy,
         UCMKVCacheLayout,
         parse_kv_cache_config,
     )
@@ -160,10 +159,10 @@ def test_full_chunk_transfer_ranges(fa_cache, layer_id):
                     row.append((offset, page.data_ptr(), page_bytes))
                 offset += page_bytes
         expected_rows.append(row)
-        assert layout.store_sizes_by_policy == {RestorePolicy.FA: offset}
+        assert layout.shard_sizes_by_group == {0: offset}
 
     expected = np.asarray(expected_rows, dtype=np.uint64)
-    assert layout.store_offsets_by_group == {0: 0}
+    assert layout.cache_block_size == offset
     np.testing.assert_array_equal(offsets, expected[:, :, 0])
     np.testing.assert_array_equal(ptrs, expected[:, :, 1])
     np.testing.assert_array_equal(sizes, expected[:, :, 2])
