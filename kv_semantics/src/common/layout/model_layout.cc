@@ -28,6 +28,7 @@
 #include <unordered_set>
 #include <utility>
 #include "key_resolver.h"
+#include "kv_types.h"
 #include "model_spec.h"
 namespace kv {
 namespace {
@@ -37,7 +38,6 @@ constexpr std::uint64_t kMaxProtocolOffset = std::numeric_limits<std::uint32_t>:
 
 std::uint64_t AlignUp(std::uint64_t value, std::uint32_t alignment)
 {
-    if (alignment <= 1) { return value; }
     const std::uint64_t rem = value % alignment;
     return rem == 0 ? value : value + (static_cast<std::uint64_t>(alignment) - rem);
 }
@@ -276,8 +276,8 @@ Status ComputeModelLayout(InferenceEngine engine, const KvModelConfig& modelConf
                                                   : ExpandSglangLayout(*spec, modelConfig, plans);
 }
 
-Status ComputeNamespaceSize(const NamespaceSlicePlan& plan, std::uint32_t alignment,
-                            std::size_t& valueSize, std::vector<std::uint32_t>* sliceOffsets)
+Status ComputeNamespaceSize(const NamespaceSlicePlan& plan, std::size_t& valueSize,
+                            std::vector<std::uint32_t>* sliceOffsets)
 {
     if (plan.namespaceName.empty() || plan.sliceLengths.empty()) {
         return Status::Error(StatusCode::INVALID_ARGUMENT,
@@ -298,7 +298,7 @@ Status ComputeNamespaceSize(const NamespaceSlicePlan& plan, std::uint32_t alignm
         if (sliceOffsets != nullptr) {
             sliceOffsets->push_back(static_cast<std::uint32_t>(offset));
         }
-        offset += i + 1 == plan.sliceLengths.size() ? length : AlignUp(length, alignment);
+        offset += i + 1 == plan.sliceLengths.size() ? length : AlignUp(length, kAlignmentBytes);
         if (offset > kMaxProtocolOffset) {
             return Status::Error(
                 StatusCode::INVALID_ARGUMENT,

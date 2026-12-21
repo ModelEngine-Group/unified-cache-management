@@ -1034,21 +1034,17 @@ TEST(KvClientImplTest, SglangIndexerReadsOnlyAlignWithModelLayout)
                               data.size()};
     const struct {
         bool enableMapping;
-        int alignment;
         std::uint32_t expectedOffset;
     } cases[] = {
-        {false, 512,  rawOffset},
-        {true,  0,    rawOffset},
-        {true,  512,  17408    },
-        {true,  1024, 18432    }
+        {false, rawOffset},
+        {true,  17408U   }
     };
-    for (const auto& [enableMapping, alignment, expectedOffset] : cases) {
+    for (const auto& [enableMapping, expectedOffset] : cases) {
         SCOPED_TRACE(expectedOffset);
         auto state = std::make_shared<TestState>();
         auto client = CreateKvClient(MakeFactory(state), MakeProviderFactory(state));
         auto config = MakeConfig({10});
         config.keyResolution.engine = InferenceEngine::SGLANG;
-        config.offsetAlignmentBytes = alignment;
         config.enableOffsetMapping = enableMapping;
         config.attrs = {
             {"model.name",             "glm-5.2" },
@@ -1148,7 +1144,6 @@ TEST(KvClientImplTest, Config_LoadFromFileProvidesClientInitConfig)
         std::ofstream configFile{kConfigPath};
         ASSERT_TRUE(configFile.is_open());
         configFile << "client.client_id=file-init-test\n";
-        configFile << "client.offset_alignment=0\n";
         configFile << "client.namespace_value_sizes=cache:8448\n";
         configFile << "client.asu_shared_provider=1\n";
         configFile << "client.hash_table.type=RING_HASH\n";
@@ -1180,7 +1175,6 @@ TEST(KvClientImplTest, Config_LoadFromFileProvidesClientInitConfig)
 
     ASSERT_TRUE(status.ok()) << status.message;
     EXPECT_EQ(config.clientId, "file-init-test");
-    EXPECT_EQ(config.offsetAlignmentBytes, 0);
     ASSERT_EQ(config.namespaceValueSizes.count("cache"), 1U);
     EXPECT_EQ(config.namespaceValueSizes.at("cache"), 8448U);
     EXPECT_EQ(config.sharedProviderMode, SharedProviderMode::SHARED);
