@@ -442,6 +442,11 @@ void CacheBuffer::Touch(const BlockId& key)
 
 std::size_t CacheBuffer::QuarantineCount() const { return quarantine_.size(); }
 
+std::size_t CacheBuffer::ClaimableSlots() const
+{
+    return nSlot_ - quarantine_.size() - pins_.size();
+}
+
 Status CacheBuffer::PrepareLoad(const BlockId& key)
 {
     Found found;

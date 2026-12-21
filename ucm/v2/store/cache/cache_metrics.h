@@ -50,6 +50,8 @@ inline void ReportPrefetchBlocksReader(double value)
     UC_REPORT("cache.prefetch.blocks.reader", value);
 }
 
+inline void ReportPrefetchWindows(double value) { UC_REPORT("cache.prefetch.windows", value); }
+
 inline void ReportOffloadBlocks(double value) { UC_REPORT("cache.offload.blocks", value); }
 
 inline void ReportQuarantineSlots(double value) { UC_REPORT("cache.quarantine.slots", value); }

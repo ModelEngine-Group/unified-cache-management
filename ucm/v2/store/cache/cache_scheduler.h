@@ -140,6 +140,7 @@ public:
      *       filling -- are then handed, duplicates included, to the
      *       lower store's PrepareLoad; its refusal concludes this
      *       batch's pool windows the same way and is returned.
+     * @note The load-exclusive reserve never bounds this path.
      */
     Status PrepareLoad(const std::vector<BlockId>& blockIds);
 
@@ -166,8 +167,9 @@ public:
      *         block was filtered; on failure, a status code.
      * @note A filtered block is already present -- inside another window
      *       (a write already in flight, an earlier duplicate in this
-     *       array included, a read, or a demotion) or published -- and
-     *       is skipped, not failed.
+     *       array included, a read, or a demotion) or published -- or
+     *       would spend the reserve; either way it is skipped, not
+     *       failed.
      * @note An error unwinds every window this batch opened with failure:
      *       newly reserved blocks leave as never requested. The call is
      *       retriable unchanged.
@@ -185,7 +187,8 @@ public:
     void FinishDump(const std::vector<BlockId>& blockIds, bool success);
 
     /**
-     * @brief Opens a read window on every candidate the pool still lacks.
+     * @brief Opens a read window on every candidate the pool still lacks,
+     *        within the prefetch window budget.
      *
      * @param blockIds Candidate array; duplicates collapse in first-seen
      *                 order.
@@ -193,6 +196,9 @@ public:
      * @note A candidate known to the pool in any form -- visible, filling,
      *       or being written -- is skipped: this pool's presence is the
      *       whole filter.
+     * @note The windows in flight are capped at a fraction of the pool:
+     *       a candidate beyond the cap is left out of the accepted array.
+     * @note The reserve bounds this path the same way.
      * @note Without the store below nothing can be staged and the
      *       accepted array is empty.
      * @note The accepted keys are handed to the lower store's PrepareLoad
@@ -209,6 +215,8 @@ public:
      * @param success Whether the staging succeeded.
      * @note A prefetch window is a read window: this conclusion is
      *       FinishLoad's own.
+     * @note Each concluded key also gives its budget share back; a key
+     *       without a prefetch window leaves the budget alone.
      */
     void FinishPrefetch(const std::vector<BlockId>& blockIds, bool success);
 
@@ -246,6 +254,9 @@ public:
     void FinishOffload(const std::vector<BlockId>& blockIds, bool success);
 
 private:
+    /* Claimable slots beyond the reserve; unbounded with the reserve off. */
+    std::size_t ClaimableHeadroom() const;
+
     CacheConfig cfg_;  // the lower store: the source the queries combine
     // Destroyed before the policy (reverse declaration order); the buffer
     // holds a raw alias of the policy and never dereferences it at death.
@@ -258,6 +269,12 @@ private:
      * the set is both the below-forwarding account and the demotion
      * mark the preparation filters on. */
     std::unordered_set<BlockId> lowerDumpWindows_;
+    /* The keys with a prefetch window in flight; at most one per key (a
+     * known key is never a candidate), so the set is the budget account
+     * the preparation admits against. */
+    std::unordered_set<BlockId> prefetchWindows_;
+    std::size_t prefetchBudget_{0};      // the window count prefetchWindows_ may hold
+    std::size_t loadExclusiveSlots_{0};  // the reserve, clamped to half the pool
 };
 
 }  // namespace UC::Store
