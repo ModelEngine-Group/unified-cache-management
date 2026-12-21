@@ -9,6 +9,10 @@ import pytest
 
 @pytest.fixture
 def patched_ascend():
+    return _load_ascend_patch("v0300")
+
+
+def _load_ascend_patch(version):
     hooks = {}
     utils = ModuleType("ucm.integration.vllm.patch.utils")
 
@@ -25,7 +29,7 @@ def patched_ascend():
     logger.init_logger = MagicMock(return_value=MagicMock())
     path = (
         Path(__file__).parents[3]
-        / "ucm/integration/vllm/patch/v0300/vllm_ascend"
+        / f"ucm/integration/vllm/patch/{version}/vllm_ascend"
         / "mamba_block_aligned_split_patch.py"
     )
     spec = importlib.util.spec_from_file_location("ucm_mamba_split_test", path)
@@ -57,6 +61,7 @@ def _scheduler(role="kv_both", sparse=True):
         None
         if role is None
         else SimpleNamespace(
+            kv_role=role,
             is_kv_consumer=role in ("kv_both", "kv_consumer"),
             is_kv_producer=role in ("kv_both", "kv_producer"),
         )
@@ -252,3 +257,44 @@ def test_kpool_tail_stop_keeps_checkpoint_rule_on_032(patched_ascend):
     )
     scheduler = _kpool_scheduler([_mamba_manager(False)])
     assert _split_points(ascend, scheduler, 1800) == [0, 1280, 1664, 1800]
+
+
+def _checkpoint_position(
+    num_tokens, block_size, drop_eagle_block, num_hash_lookahead_tokens=0
+):
+    reserved = block_size if drop_eagle_block else max(1, num_hash_lookahead_tokens)
+    return max(num_tokens - reserved, 0) // block_size * block_size
+
+
+@pytest.fixture
+def ascend_034():
+    ascend, _, module = _load_ascend_patch("v0340")
+    ascend._using_kv_store = lambda config: False
+    module.get_mamba_prefill_checkpoint_position = _checkpoint_position
+    return ascend
+
+
+@pytest.mark.parametrize(
+    "prompt,role,drop,lookahead,expected",
+    [
+        (11443, "kv_both", False, 1, 10880),
+        (5120, "kv_both", False, 1, 4480),
+        (5121, "kv_both", False, 2, 4480),
+        (11443, "kv_both", True, 0, 10240),
+        (11443, "kv_producer", True, 0, 10880),
+    ],
+)
+def test_kpool_checkpoint_on_034(ascend_034, prompt, role, drop, lookahead, expected):
+    scheduler = _scheduler(role)
+    scheduler.mamba_partial_cache_hit = False
+    scheduler.use_eagle = True
+    scheduler.use_eagle_block_drop = drop
+    scheduler.num_hash_lookahead_tokens = lookahead
+    assert _split_points(ascend_034, scheduler, prompt) == [0, expected, prompt]
+
+
+def test_kpool_partial_hit_on_034(ascend_034):
+    scheduler = _kpool_scheduler([_mamba_manager(True)])
+    scheduler.use_eagle = True
+    scheduler.use_eagle_block_drop = True
+    assert _split_points(ascend_034, scheduler, 1800) == [0, 1280, 1664, 1800]
