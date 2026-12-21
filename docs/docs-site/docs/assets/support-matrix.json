@@ -8,7 +8,7 @@
     {"id": "h100", "label": "H100", "platform": "nvidia"},
     {"id": "a2", "label": "A2", "platform": "ascend"},
     {"id": "a3", "label": "A3", "platform": "ascend"},
-    {"id": "950pr", "label": "A5 950PR", "platform": "ascend", "modes": ["vllm-ascend"], "models": ["DeepSeek V4 Flash", "DeepSeek V4.1 Flash", "GLM-5.2", "GLM-5.3", "GLM-5.3-Flash", "MiniMax-M3", "MiniMax-M3.1", "Kimi-K3"]},
+    {"id": "950pr", "label": "A5 950PR", "platform": "ascend", "modes": ["vllm-ascend"], "models": ["DeepSeek V4 Flash", "DeepSeek V4.1 Flash", "GLM-5.2", "GLM-5.3", "GLM-5.3-Flash", "MiniMax-M3", "MiniMax-M3.1"]},
     {"id": "950dt", "label": "A5 950DT", "platform": "ascend", "modes": ["vllm-ascend"], "models": ["DeepSeek V4 Flash", "DeepSeek V4.1 Flash", "GLM-5.2", "GLM-5.3", "GLM-5.3-Flash", "MiniMax-M3", "MiniMax-M3.1", "Kimi-K3", "Kimi-K3.1-Pro"]}
   ],
   "models": {
@@ -144,7 +144,7 @@
           "vllm-ascend": [{"version": "≤ 0.30.0", "ucmMax": "0.10.0", "ucmMaxExclusive": true, "devices": ["a2", "a3"]}]
         }
       },
-      {"name": "Kimi-K3", "status": {"vllm-ascend": "supported"}, "parallel": ["dp", "tp", "pp", "pcp", "dcp"], "devices": ["950pr", "950dt"],
+      {"name": "Kimi-K3", "status": {"vllm-ascend": "supported"}, "parallel": ["dp", "tp", "pp", "pcp", "dcp"], "devices": ["950dt"],
         "versions": {
           "vllm-ascend": [{"version": "0.34.0rc1"}]
         }
