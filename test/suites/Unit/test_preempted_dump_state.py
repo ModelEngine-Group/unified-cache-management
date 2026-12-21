@@ -26,6 +26,9 @@ def connector():
     )
     methods = {
         "build_connector_meta",
+        "_record_meta_preemptions",
+        "_retire_finished_req_id",
+        "_queue_final_dump_dispatch",
         "_should_defer_decode_dump",
         "_update_decode_dump_cooldown",
         "_track_async_dump_requests",
@@ -47,11 +50,15 @@ def connector():
     ]
     cls.bases = []
     cls.decorator_list = []
+    iter_cached = next(
+        n for n in tree.body if getattr(n, "name", None) == "_iter_cached_reqs"
+    )
     module = ast.Module(
         body=[
             ast.ImportFrom(
                 module="__future__", names=[ast.alias(name="annotations")], level=0
             ),
+            iter_cached,
             cls,
         ],
         type_ignores=[],

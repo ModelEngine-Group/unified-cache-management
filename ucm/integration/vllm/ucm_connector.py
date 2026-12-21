@@ -301,6 +301,52 @@ def _get_store_gc_block_size(
 _SHM_DIR = "/dev/shm"
 
 
+def _iter_cached_reqs(
+    scheduled_cached_reqs: Any,
+    resumed_req_ids: set[str],
+) -> Iterable[tuple[str, bool, Any, Optional[int]]]:
+    """Normalize vLLM cached-request batches across list and CachedRequestData."""
+    if isinstance(scheduled_cached_reqs, list):
+        for request in scheduled_cached_reqs:
+            yield (
+                request.req_id,
+                request.resumed_from_preemption,
+                request.new_block_ids,
+                getattr(request, "num_computed_tokens", None),
+            )
+        return
+    req_ids = scheduled_cached_reqs.req_ids
+    if not req_ids:
+        return
+    resume_flags = getattr(scheduled_cached_reqs, "resumed_from_preemption", None)
+    resumed_set = getattr(scheduled_cached_reqs, "resumed_req_ids", None)
+    has_any_resumed = bool(
+        (resume_flags is not None and any(resume_flags))
+        or resumed_set
+        or resumed_req_ids
+    )
+    cached_computed_tokens = getattr(scheduled_cached_reqs, "num_computed_tokens", None)
+    cached_new_blocks = scheduled_cached_reqs.new_block_ids
+    for i, request_id in enumerate(req_ids):
+        if has_any_resumed:
+            if resume_flags is not None:
+                resumed = resume_flags[i]
+            elif resumed_set is not None:
+                resumed = request_id in resumed_set
+            else:
+                resumed = request_id in resumed_req_ids
+            if resumed_req_ids:
+                resumed_req_ids.discard(request_id)
+        else:
+            resumed = False
+        yield (
+            request_id,
+            resumed,
+            cached_new_blocks[i],
+            cached_computed_tokens[i] if cached_computed_tokens is not None else None,
+        )
+
+
 def _drop_null_vllm_blocks(
     ucm_block_ids: list[bytes],
     vllm_block_ids: list[int],
@@ -2924,26 +2970,14 @@ class UCMDirectConnector(KVConnectorBase_V1):
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput
     ) -> KVConnectorMetadata:
-        # Workers drain the old saves before executing this step. Retire only
-        # that generation's notification; dispatch below may register new saves.
-        self._async_dump_req_ids.difference_update(
-            scheduler_output.preempted_req_ids or set()
+        preempted_req_ids, resumed_req_ids = self._record_meta_preemptions(
+            scheduler_output, exclude_finished=False
         )
-        # vLLM reports a preemption only in the step that frees the blocks.
-        # Keep the ids across steps: newer releases no longer flag the resumed
-        # request on CachedRequestData.
-        resumed_req_ids = getattr(self, "_resumed_req_ids", None)
-        if resumed_req_ids is None:
-            resumed_req_ids = self._resumed_req_ids = set()
-        resumed_req_ids.update(scheduler_output.preempted_req_ids or ())
 
         requests_dispatch_meta = {}
         # for new request, we need to load and dump
         for request in scheduler_output.scheduled_new_reqs:
             request_id, vllm_block_ids = request.req_id, request.block_ids[0]
-            # A resumed request is re-admitted here. Its complete block table is
-            # already handled by need_load=True; retire the record so the next
-            # decode step is not mistaken for another resume.
             resumed_req_ids.discard(request_id)
             req_meta = self.requests_meta.get(request_id)
             if req_meta:
@@ -2961,11 +2995,6 @@ class UCMDirectConnector(KVConnectorBase_V1):
                 if dispatch.load_block_ids[0] or dispatch.dump_block_ids[0]:
                     requests_dispatch_meta[request_id] = dispatch
 
-        # for cached request, there are 3 situation:
-        # 1. chunked prefill: we only need dump
-        # 2. resumed: we need to handle like new request
-        # 3. decode stage: skip dispatch allocation unless a block boundary is crossed
-        scheduled_cached_reqs = scheduler_output.scheduled_cached_reqs
         is_kv_consumer = getattr(self, "_is_kv_consumer", False)
         use_decode_offload = getattr(self, "use_decode_offload", False)
         block_size = getattr(self, "block_size", 0)
@@ -2975,67 +3004,16 @@ class UCMDirectConnector(KVConnectorBase_V1):
         pending_final = getattr(self, "_pending_final_dump_dispatches", None)
         defer_decode_dumps = self._should_defer_decode_dump(pending_final)
 
-        if not isinstance(scheduled_cached_reqs, list):
-            # >= 0.9.2
-            resume_flags = getattr(
-                scheduled_cached_reqs, "resumed_from_preemption", None
-            )
-            resumed_set = getattr(scheduled_cached_reqs, "resumed_req_ids", None)
-            has_any_resumed = bool(
-                (resume_flags is not None and any(resume_flags))
-                or resumed_set
-                or resumed_req_ids
-            )
-            cached_computed_tokens = getattr(
-                scheduled_cached_reqs, "num_computed_tokens", None
-            )
-            cached_new_blocks = scheduled_cached_reqs.new_block_ids
-            cached_entries = []
-            for i, request_id in enumerate(scheduled_cached_reqs.req_ids):
-                if has_any_resumed:
-                    if resume_flags is not None:
-                        resumed_from_preemption = resume_flags[i]
-                    elif resumed_set is not None:
-                        resumed_from_preemption = request_id in resumed_set
-                    else:
-                        resumed_from_preemption = request_id in resumed_req_ids
-                    if resumed_req_ids:
-                        resumed_req_ids.discard(request_id)
-                else:
-                    resumed_from_preemption = False
-                raw_new = cached_new_blocks[i]
-                cached_entries.append(
-                    (
-                        request_id,
-                        resumed_from_preemption,
-                        raw_new[0] if raw_new is not None else None,
-                        (
-                            cached_computed_tokens[i]
-                            if cached_computed_tokens is not None
-                            else None
-                        ),
-                    )
-                )
-        else:
-            cached_entries = [
-                (
-                    request.req_id,
-                    request.resumed_from_preemption,
-                    request.new_block_ids[0],
-                    getattr(request, "num_computed_tokens", None),
-                )
-                for request in scheduled_cached_reqs
-            ]
-
         for (
             request_id,
             resumed_from_preemption,
-            new_block_ids,
+            raw_new,
             computed,
-        ) in cached_entries:
+        ) in _iter_cached_reqs(scheduler_output.scheduled_cached_reqs, resumed_req_ids):
             req_meta = requests_meta_get(request_id)
             if req_meta is None:
                 continue
+            new_block_ids = raw_new[0] if raw_new is not None else None
             if not resumed_from_preemption:
                 req_obj = req_meta.request if use_decode_offload else None
                 if req_obj is None:
@@ -3082,13 +3060,8 @@ class UCMDirectConnector(KVConnectorBase_V1):
             if dispatch.load_block_ids[0] or dispatch.dump_block_ids[0]:
                 requests_dispatch_meta[request_id] = dispatch
 
-        # clear finished request
         for request_id in scheduler_output.finished_req_ids:
-            self._clear_load_failure(request_id)
-            self.requests_meta.pop(request_id, None)
-            self._pending_async_load_dispatches.pop(request_id, None)
-            self._async_load_req_ids.discard(request_id)
-            resumed_req_ids.discard(request_id)
+            self._retire_finished_req_id(request_id, resumed_req_ids)
 
         # Async loads are intentionally absent from scheduled request lists.
         # Dispatch their transfer plans independently of model-forward work.
@@ -3113,10 +3086,44 @@ class UCMDirectConnector(KVConnectorBase_V1):
             ),
         )
 
-        return UCMConnectorMetadata(
-            requests_dispatch_meta,
-            scheduler_output.preempted_req_ids or set(),
-        )
+        return UCMConnectorMetadata(requests_dispatch_meta, preempted_req_ids)
+
+    def _record_meta_preemptions(
+        self,
+        scheduler_output: SchedulerOutput,
+        *,
+        exclude_finished: bool = True,
+    ) -> tuple[set[str], set[str]]:
+        preempted_req_ids = set(scheduler_output.preempted_req_ids or ())
+        if exclude_finished:
+            preempted_req_ids.difference_update(scheduler_output.finished_req_ids)
+        self._async_dump_req_ids.difference_update(preempted_req_ids)
+        resumed_req_ids = getattr(self, "_resumed_req_ids", None)
+        if resumed_req_ids is None:
+            resumed_req_ids = self._resumed_req_ids = set()
+        resumed_req_ids.update(preempted_req_ids)
+        return preempted_req_ids, resumed_req_ids
+
+    def _retire_finished_req_id(
+        self, request_id: str, resumed_req_ids: set[str]
+    ) -> Optional[RequestMeta]:
+        self._clear_load_failure(request_id)
+        req_meta = self.requests_meta.pop(request_id, None)
+        self._pending_async_load_dispatches.pop(request_id, None)
+        self._async_load_req_ids.discard(request_id)
+        resumed_req_ids.discard(request_id)
+        return req_meta
+
+    def _queue_final_dump_dispatch(self, request_id: str, dispatch: Any = None) -> None:
+        if dispatch is not None:
+            pending_final = getattr(self, "_pending_final_dump_dispatches", None)
+            if pending_final is None:
+                pending_final = self._pending_final_dump_dispatches = {}
+            pending_final[request_id] = dispatch
+        delay_free_reqs = getattr(self, "_delay_free_req_ids", None)
+        if delay_free_reqs is None:
+            delay_free_reqs = self._delay_free_req_ids = set()
+        delay_free_reqs.add(request_id)
 
     def _should_defer_decode_dump(self, pending_final: Any) -> bool:
         """Whether pure-decode dumps should wait out the step-coalescing cooldown."""
@@ -3899,27 +3906,18 @@ class UCMDirectConnector(KVConnectorBase_V1):
                             * self.cp_world_size
                         ]
                         req_meta.next_dump_block = end_idx
-                        pending_final = getattr(
-                            self, "_pending_final_dump_dispatches", None
+                        self._queue_final_dump_dispatch(
+                            request.request_id,
+                            RequestDispatchMeta(
+                                ([], []),
+                                (dump_ucm_block_ids, dump_vllm_block_ids),
+                                dump_block_start=start_idx,
+                            ),
                         )
-                        if pending_final is None:
-                            pending_final = self._pending_final_dump_dispatches = {}
-                        pending_final[request.request_id] = RequestDispatchMeta(
-                            ([], []),
-                            (dump_ucm_block_ids, dump_vllm_block_ids),
-                            dump_block_start=start_idx,
-                        )
-                        delay_free_reqs = getattr(self, "_delay_free_req_ids", None)
-                        if delay_free_reqs is None:
-                            delay_free_reqs = self._delay_free_req_ids = set()
-                        delay_free_reqs.add(request.request_id)
                         return True, None
 
         if already_async:
-            delay_free_reqs = getattr(self, "_delay_free_req_ids", None)
-            if delay_free_reqs is None:
-                delay_free_reqs = self._delay_free_req_ids = set()
-            delay_free_reqs.add(request.request_id)
+            self._queue_final_dump_dispatch(request.request_id)
             return True, None
         return False, None
 

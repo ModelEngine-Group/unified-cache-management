@@ -24,7 +24,7 @@ Whole-block UCM, HLA, and HMA connectors load external KV asynchronously at the 
 | Parameter | Required | Type | Value Range | Description |
 | --- | --- | --- | --- | --- |
 | `use_layerwise` | Optional | bool | Default: `true` | Enable layer-wise (per-layer) load/save mode. Recommended `true`; DeepSeek V4 series recommends `false`. |
-| `use_decode_offload` | Optional | bool | Default: `false` | Enable incremental KV cache offloading for full blocks generated during the decode stage. Supported on Direct, LayerWise, CP (PCP/DCP), HMA (FAWA), and HLA connectors (including `kv_consumer` decode nodes in P/D disaggregation). |
+| `use_decode_offload` | Optional | bool | Default: `false` | Enable incremental KV cache offloading for full blocks generated during the decode stage. Supports all models supported by UCM in P/D co-located deployments, and currently supports DeepSeek-V4.1-Flash only in P/D disaggregation. |
 | `enable_event_sync` | Optional | bool | Default: `true` | Performance optimization switch. Recommended to enable. |
 | `persist_token_threshold` | Optional | int | `0` | When request length < `persist_token_threshold`, UCM does not process the request. |
 | `wa_dump_block_wise` | Optional | bool | `true` | Only used in FAWA connector. `true`: every block's WA cache is dumped (high frequency); `false`: only dump last block's WA cache of each chunk prefill (low frequency). |

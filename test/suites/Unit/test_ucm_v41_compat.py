@@ -81,7 +81,21 @@ def _load_hma_methods(names):
             "FAWAPendingLoad",
         )
     ]
-    module = ast.Module(body=helpers + nodes, type_ignores=[])
+    ucm_tree = ast.parse(UCM_PATH.read_text(encoding="utf-8-sig"))
+    ucm_helpers = [
+        n for n in ucm_tree.body if getattr(n, "name", None) == "_iter_cached_reqs"
+    ]
+    module = ast.Module(
+        body=[
+            ast.ImportFrom(
+                module="__future__", names=[ast.alias(name="annotations")], level=0
+            ),
+            *ucm_helpers,
+            *helpers,
+            *nodes,
+        ],
+        type_ignores=[],
+    )
     ast.fix_missing_locations(module)
 
     class GroupMeta:
@@ -1939,6 +1953,11 @@ class UCMV41CompatibilityTest(unittest.TestCase):
             _async_load_req_ids=set(),
             _async_dump_req_ids=set(),
             _pin_dump_blocks=lambda *_: None,
+            _record_meta_preemptions=lambda out, **_kw: (
+                set(out.preempted_req_ids or ()),
+                set(),
+            ),
+            _retire_finished_req_id=lambda *_args: None,
             _should_defer_decode_dump=lambda *_: False,
             _update_decode_dump_cooldown=lambda *_: None,
             hash_block_size=64,
@@ -2020,6 +2039,11 @@ class UCMV41CompatibilityTest(unittest.TestCase):
                     _pin_dump_blocks=lambda *_: None,
                     hash_block_size=64,
                     transient_group_ids=set(),
+                    _record_meta_preemptions=lambda out, **_kw: (
+                        set(out.preempted_req_ids or ()),
+                        set(),
+                    ),
+                    _retire_finished_req_id=lambda *_args: None,
                     _should_defer_decode_dump=lambda *_: False,
                     _update_decode_dump_cooldown=lambda *_: None,
                     window_group_ids=[1],

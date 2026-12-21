@@ -243,6 +243,7 @@ def hla():
         "_get_store_gc_block_size",
         "_record_counter",
         "_finished_decode_offload_tokens",
+        "_iter_cached_reqs",
     }
     connector_tree = ast.parse(connector_path.read_text(encoding="utf-8-sig"))
     base_nodes = [
@@ -262,6 +263,9 @@ def hla():
     direct_methods = {
         "_skip_failed_load",
         "_clear_load_failure",
+        "_record_meta_preemptions",
+        "_retire_finished_req_id",
+        "_queue_final_dump_dispatch",
         "_should_defer_decode_dump",
         "_update_decode_dump_cooldown",
         "_poll_load_task",

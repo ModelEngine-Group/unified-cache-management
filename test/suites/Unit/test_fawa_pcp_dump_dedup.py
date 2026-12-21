@@ -390,6 +390,9 @@ def test_fawa_preempted_request_finished_before_next_schedule(owns_dump):
         "request_finished_all_groups",
         "_pin_dump_blocks",
         "_clear_load_failure",
+        "_record_meta_preemptions",
+        "_retire_finished_req_id",
+        "_queue_final_dump_dispatch",
         "_should_defer_decode_dump",
         "_update_decode_dump_cooldown",
     ):
@@ -477,6 +480,9 @@ def test_preempted_fawa_dump_cannot_send_after_receive(cancel_before_load_comple
         "request_finished_all_groups",
         "_pin_dump_blocks",
         "_clear_load_failure",
+        "_record_meta_preemptions",
+        "_retire_finished_req_id",
+        "_queue_final_dump_dispatch",
         "_should_defer_decode_dump",
         "_update_decode_dump_cooldown",
     ):

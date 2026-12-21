@@ -50,6 +50,7 @@ from ucm.integration.vllm.ucm_connector import (
     _finished_decode_offload_tokens,
     _get_store_gc_block_size,
     _get_store_io_sizes,
+    _iter_cached_reqs,
     _record_counter,
     _scheduler_read_block_size,
     _short_list,
@@ -3629,18 +3630,9 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         use_boundary_state_offloads = boundary_offloads is not None
         self._use_boundary_state_offloads = use_boundary_state_offloads
 
-        # A request cancelled after a forced preemption can already be waiting
-        # for its dump completion. Let get_finished report it after the drain.
-        preempted_req_ids = set(scheduler_output.preempted_req_ids or ()).difference(
-            scheduler_output.finished_req_ids
+        preempted_req_ids, resumed_req_ids = self._record_meta_preemptions(
+            scheduler_output
         )
-        # vLLM reports a preemption only in the step that frees the blocks.
-        # Newer releases no longer flag the resumed request on CachedRequestData.
-        resumed_req_ids = getattr(self, "_resumed_req_ids", None)
-        if resumed_req_ids is None:
-            resumed_req_ids = self._resumed_req_ids = set()
-        resumed_req_ids.update(preempted_req_ids)
-        self._async_dump_req_ids.difference_update(preempted_req_ids)
         for request_id in preempted_req_ids:
             req_meta = self.requests_meta.get(request_id)
             if req_meta is not None:
@@ -3654,9 +3646,6 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
 
         for request in scheduler_output.scheduled_new_reqs:
             request_id = request.req_id
-            # A resumed request is re-admitted here; its complete block table is
-            # already handled by incoming_block_ids_are_full=True. Retire the
-            # record so the next decode step is not mistaken for another resume.
             resumed_req_ids.discard(request_id)
             req_meta = self.requests_meta.get(request_id)
             if req_meta is None:
@@ -3680,9 +3669,6 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             if dispatch.load_block_ids[0] or dispatch.dump_block_ids[0]:
                 requests_dispatch_meta[request_id] = dispatch
 
-        # Same three situations as the parent: chunked prefill (dump only),
-        # resumed (load + dump), decode (no-op).
-        scheduled_cached_reqs = scheduler_output.scheduled_cached_reqs
         pending_final = getattr(self, "_pending_final_dump_dispatches", None)
         defer_fa_decode_dumps = self._should_defer_decode_dump(pending_final) and (
             defer_decode_state or not boundary_offloads
@@ -3693,146 +3679,98 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             full_attn_groups = [g for g in groups_by_id if g.is_full_attention]
         lcm_block_size = getattr(self.group_manager, "lcm_block_size", 0)
         num_scheduled_tokens = scheduler_output.num_scheduled_tokens
-        if not isinstance(scheduled_cached_reqs, list):
-            # 0.34+ carries no resume field: a resumed request is re-admitted
-            # through scheduled_new_reqs and handled above. Honour the field
-            # when the scheduler still provides it, otherwise fall back to the
-            # preemption record kept by this connector.
-            resume_flags = getattr(
-                scheduled_cached_reqs, "resumed_from_preemption", None
-            )
-            cached_computed_tokens = getattr(
-                scheduled_cached_reqs, "num_computed_tokens", None
-            )
-            for i, request_id in enumerate(scheduled_cached_reqs.req_ids):
-                if resume_flags is not None:
-                    resumed_from_preemption = resume_flags[i]
-                elif hasattr(scheduled_cached_reqs, "resumed_req_ids"):
-                    resumed_from_preemption = (
-                        request_id in scheduled_cached_reqs.resumed_req_ids
-                    )
-                else:
-                    resumed_from_preemption = request_id in resumed_req_ids
-                resumed_req_ids.discard(request_id)
-                req_meta = self.requests_meta.get(request_id)
-                if req_meta is None:
-                    continue
-                assert isinstance(req_meta, HLARequestMeta)
-                raw_new_block_ids = scheduled_cached_reqs.new_block_ids[i]
-                new_tokens = num_scheduled_tokens[request_id]
-                if not resumed_from_preemption:
-                    if raw_new_block_ids is not None:
-                        for gid in range(num_groups):
-                            incoming = (
-                                raw_new_block_ids[gid]
-                                if gid < len(raw_new_block_ids)
-                                else None
-                            )
-                            if not incoming:
-                                continue
-                            existing = req_meta.group_vllm_block_ids[gid]
-                            suffix_len = len(incoming)
-                            if all(block_id == 0 for block_id in incoming) or existing[
-                                -suffix_len:
-                            ] != list(incoming):
-                                existing.extend(incoming)
-                    if not use_decode_offload:
-                        if req_meta.token_processed >= req_meta.num_token_ids:
-                            req_meta.token_processed += new_tokens
+        for (
+            request_id,
+            resumed_from_preemption,
+            raw_new_block_ids,
+            computed,
+        ) in _iter_cached_reqs(scheduler_output.scheduled_cached_reqs, resumed_req_ids):
+            req_meta = self.requests_meta.get(request_id)
+            if req_meta is None:
+                continue
+            assert isinstance(req_meta, HLARequestMeta)
+            new_tokens = num_scheduled_tokens[request_id]
+            if not resumed_from_preemption:
+                if raw_new_block_ids is not None:
+                    for gid in range(num_groups):
+                        incoming = (
+                            raw_new_block_ids[gid]
+                            if gid < len(raw_new_block_ids)
+                            else None
+                        )
+                        if not incoming:
                             continue
-                    elif req_meta.request is not None:
-                        computed_start = (
-                            cached_computed_tokens[i]
-                            if cached_computed_tokens is not None
-                            else getattr(req_meta.request, "num_computed_tokens", None)
-                        )
-                        if computed_start is None:
-                            computed_start = req_meta.token_processed
-                        computed_end = computed_start + new_tokens
-                        has_state_work = req_meta.pending_state_boundary > 0 or (
-                            lcm_block_size > 0
-                            and computed_end > computed_start
-                            and computed_end % lcm_block_size == 0
-                        )
-                        if not has_state_work:
-                            next_dump_blocks = req_meta.group_next_dump_block
-                            if (
-                                defer_fa_decode_dumps
-                                and computed_start >= req_meta.num_token_ids
-                                and len(next_dump_blocks) == num_groups
-                            ):
-                                req_meta.token_processed = computed_end
-                                continue
-                            total_req_tokens = len(req_meta.request.all_token_ids)
-                            if len(next_dump_blocks) == num_groups and not any(
-                                total_req_tokens
-                                >= (len(req_meta.group_ucm_block_ids[g.group_id]) + 1)
-                                * g.block_size
-                                or min(
-                                    computed_end // g.block_size,
-                                    len(req_meta.group_ucm_block_ids[g.group_id]),
-                                )
-                                > next_dump_blocks[g.group_id]
-                                for g in full_attn_groups
-                            ):
-                                req_meta.token_processed = computed_end
-                                continue
-                    new_block_ids = empty_per_group
-                else:
-                    new_block_ids = (
-                        empty_per_group
-                        if raw_new_block_ids is None
-                        else raw_new_block_ids
+                        existing = req_meta.group_vllm_block_ids[gid]
+                        suffix_len = len(incoming)
+                        if all(block_id == 0 for block_id in incoming) or existing[
+                            -suffix_len:
+                        ] != list(incoming):
+                            existing.extend(incoming)
+                if not use_decode_offload:
+                    if req_meta.token_processed >= req_meta.num_token_ids:
+                        req_meta.token_processed += new_tokens
+                        continue
+                elif req_meta.request is not None:
+                    computed_start = (
+                        computed
+                        if computed is not None
+                        else getattr(req_meta.request, "num_computed_tokens", None)
                     )
-                dispatch = self._generate_hla_dispatch_meta(
-                    req_meta,
-                    new_tokens,
-                    new_block_ids,
-                    resumed_from_preemption
-                    and request_id not in self._async_load_req_ids,
-                    request_id=request_id,
-                    incoming_block_ids_are_full=resumed_from_preemption,
-                    use_boundary_state_offloads=use_boundary_state_offloads,
-                    computed_tokens=(
-                        cached_computed_tokens[i]
-                        if cached_computed_tokens is not None
-                        else None
-                    ),
-                    defer_decode_state=defer_decode_state,
+                    if computed_start is None:
+                        computed_start = req_meta.token_processed
+                    computed_end = computed_start + new_tokens
+                    has_state_work = req_meta.pending_state_boundary > 0 or (
+                        lcm_block_size > 0
+                        and computed_end > computed_start
+                        and computed_end % lcm_block_size == 0
+                    )
+                    if not has_state_work:
+                        next_dump_blocks = req_meta.group_next_dump_block
+                        if (
+                            defer_fa_decode_dumps
+                            and computed_start >= req_meta.num_token_ids
+                            and len(next_dump_blocks) == num_groups
+                        ):
+                            req_meta.token_processed = computed_end
+                            continue
+                        total_req_tokens = len(req_meta.request.all_token_ids)
+                        if len(next_dump_blocks) == num_groups and not any(
+                            total_req_tokens
+                            >= (len(req_meta.group_ucm_block_ids[g.group_id]) + 1)
+                            * g.block_size
+                            or min(
+                                computed_end // g.block_size,
+                                len(req_meta.group_ucm_block_ids[g.group_id]),
+                            )
+                            > next_dump_blocks[g.group_id]
+                            for g in full_attn_groups
+                        ):
+                            req_meta.token_processed = computed_end
+                            continue
+                new_block_ids = empty_per_group
+            else:
+                new_block_ids = (
+                    empty_per_group if raw_new_block_ids is None else raw_new_block_ids
                 )
-                if dispatch.load_block_ids[0] or dispatch.dump_block_ids[0]:
-                    requests_dispatch_meta[request_id] = dispatch
-        else:
-            for request in scheduled_cached_reqs:
-                request_id = request.req_id
-                req_meta = self.requests_meta.get(request_id)
-                if req_meta is None:
-                    continue
-                assert isinstance(req_meta, HLARequestMeta)
-                dispatch = self._generate_hla_dispatch_meta(
-                    req_meta,
-                    scheduler_output.num_scheduled_tokens[request_id],
-                    request.new_block_ids,
-                    request.resumed_from_preemption
-                    and request_id not in self._async_load_req_ids,
-                    request_id=request_id,
-                    incoming_block_ids_are_full=request.resumed_from_preemption,
-                    use_boundary_state_offloads=use_boundary_state_offloads,
-                    computed_tokens=getattr(request, "num_computed_tokens", None),
-                    defer_decode_state=defer_decode_state,
-                )
-                if dispatch.load_block_ids[0] or dispatch.dump_block_ids[0]:
-                    requests_dispatch_meta[request_id] = dispatch
+            dispatch = self._generate_hla_dispatch_meta(
+                req_meta,
+                new_tokens,
+                new_block_ids,
+                resumed_from_preemption and request_id not in self._async_load_req_ids,
+                request_id=request_id,
+                incoming_block_ids_are_full=resumed_from_preemption,
+                use_boundary_state_offloads=use_boundary_state_offloads,
+                computed_tokens=computed,
+                defer_decode_state=defer_decode_state,
+            )
+            if dispatch.load_block_ids[0] or dispatch.dump_block_ids[0]:
+                requests_dispatch_meta[request_id] = dispatch
 
         for request_id in scheduler_output.finished_req_ids:
-            self._clear_load_failure(request_id)
-            req_meta = self.requests_meta.pop(request_id, None)
+            req_meta = self._retire_finished_req_id(request_id, resumed_req_ids)
             if req_meta is not None:
                 self._release_deferred_state_checkpoints(req_meta)
             self._stage_id_cache.pop(request_id, None)
-            self._pending_async_load_dispatches.pop(request_id, None)
-            self._async_load_req_ids.discard(request_id)
-            resumed_req_ids.discard(request_id)
 
         requests_dispatch_meta.update(self._pending_async_load_dispatches)
         self._pending_async_load_dispatches = {}
@@ -5156,18 +5094,16 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                         )
 
                 if dump_ucm_block_ids:
-                    pending_final = getattr(
-                        self, "_pending_final_dump_dispatches", None
-                    )
-                    if pending_final is None:
-                        pending_final = self._pending_final_dump_dispatches = {}
-                    pending_final[request.request_id] = HLARequestDispatchMeta(
-                        load_block_ids=([], []),
-                        dump_block_ids=(dump_ucm_block_ids, dump_vllm_block_ids),
-                        load_full_attn_count=0,
-                        dump_full_attn_count=dump_full_attn_count,
-                        load_group_ids=[],
-                        dump_group_ids=dump_group_ids,
+                    self._queue_final_dump_dispatch(
+                        request.request_id,
+                        HLARequestDispatchMeta(
+                            load_block_ids=([], []),
+                            dump_block_ids=(dump_ucm_block_ids, dump_vllm_block_ids),
+                            load_full_attn_count=0,
+                            dump_full_attn_count=dump_full_attn_count,
+                            load_group_ids=[],
+                            dump_group_ids=dump_group_ids,
+                        ),
                     )
                     if final_pinned_blocks:
                         pending_final_pinned = getattr(
@@ -5178,17 +5114,10 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                                 {}
                             )
                         pending_final_pinned[request.request_id] = final_pinned_blocks
-                    delay_free_reqs = getattr(self, "_delay_free_req_ids", None)
-                    if delay_free_reqs is None:
-                        delay_free_reqs = self._delay_free_req_ids = set()
-                    delay_free_reqs.add(request.request_id)
                     return True, None
 
         if already_async:
-            delay_free_reqs = getattr(self, "_delay_free_req_ids", None)
-            if delay_free_reqs is None:
-                delay_free_reqs = self._delay_free_req_ids = set()
-            delay_free_reqs.add(request.request_id)
+            self._queue_final_dump_dispatch(request.request_id)
             return True, None
         return False, None
 

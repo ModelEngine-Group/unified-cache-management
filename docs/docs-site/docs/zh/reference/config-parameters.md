@@ -24,7 +24,7 @@ UCM、HLA 和 HMA 的整存整取模式使用请求级异步加载外部 KV。Wo
 | 配置项 | 是否必填 | 取值类型 | 取值范围 | 配置说明 |
 | --- | --- | --- | --- | --- |
 | `use_layerwise` | 选填 | bool | 默认 `true` | 是否启用分层（逐层）加载和保存模式。推荐设置为 `true`，DeepSeek v4 系列模型推荐设置为 `false`。 |
-| `use_decode_offload` | 选填 | bool | 默认 `false` | 是否启用 decode 阶段新生成完整块的增量 KV cache 落盘。支持 Direct、LayerWise、CP（PCP/DCP）、HMA（FAWA）与 HLA 连接器（含 PD 分离中的 `kv_consumer` Decode 节点）。 |
+| `use_decode_offload` | 选填 | bool | 默认 `false` | 是否启用 decode 阶段新生成完整块的增量 KV cache 落盘。PD 混布场景支持 UCM 支持的全部模型；PD 分离场景当前仅支持 DeepSeek-V4.1-Flash。 |
 | `enable_event_sync` | 选填 | bool | 默认 `true` | 性能优化开关，推荐开启。 |
 | `persist_token_threshold` | 选填 | int | `0` | 当请求长度小于 `persist_token_threshold` 时，UCM 软件不对该请求进行处理。 |
 | `wa_dump_block_wise` | 选填 | bool | `true` | 仅在 FAWA connector 中使用。`true`: 每个 block 的 WA cache 都会被 dump（高频 dump）；`false`: 只 dump 每个 chunk prefill 最后 block 的 WA cache（低频 dump）。 |
