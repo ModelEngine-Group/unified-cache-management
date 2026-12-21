@@ -130,12 +130,25 @@ def patch_mamba_block_aligned_split(mod):
                     self, request.num_tokens, block_size
                 )
             else:
-                last_cache_position = (
-                    request.num_tokens - request.num_tokens % block_size
+                # Stop at the last whole-block boundary the read path can
+                # actually use: one whose hash needs no lookahead tokens that do
+                # not exist yet, and never at the prompt's last token (always
+                # recomputed for logits). That is the same boundary the partial
+                # branch stops at; stopping one block later would materialize a
+                # state page no read can use and leave the one below it missing.
+                last_cache_position = _whole_block_checkpoint_position(
+                    self, request.num_tokens, block_size
                 )
-                if self.use_eagle and not mod._skips_eagle_block_drop(
-                    kv_transfer_config
-                ):
+                # Back the split off only when the read path really drops the
+                # trailing block. Lookahead hashes prove the boundary token, so
+                # the scheduler clears ``use_eagle_block_drop`` and the
+                # coordinator keeps that block (see kv_cache_coordinator_patch);
+                # ``use_eagle`` alone still means "a drafter needs hidden states"
+                # and would end the prefill one block short of what the read path
+                # looks at. The mamba state groups then report no hit and the
+                # hybrid hit collapses to 0.
+                drop_active = getattr(self, "use_eagle_block_drop", self.use_eagle)
+                if drop_active and not mod._skips_eagle_block_drop(kv_transfer_config):
                     last_cache_position = max(last_cache_position - block_size, 0)
             scheduled_end = num_computed_tokens + num_new_tokens
             if scheduled_end < last_cache_position:
