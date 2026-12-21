@@ -575,7 +575,7 @@ bool Scheduler::buildTaskRequest(const OrcTask &task, int testmode,
     request.nsId = task.nsId;
     request.prefix = task.prefix;
     request.keys.reserve(task.entries.size());
-    request.keyHighs.reserve(task.entries.size());
+    request.keyParts.reserve(task.entries.size());
     request.rawKeys.reserve(task.entries.size());
     request.entries.reserve(task.entries.size());
 
@@ -587,8 +587,7 @@ bool Scheduler::buildTaskRequest(const OrcTask &task, int testmode,
     for (std::size_t index = 0; index < task.entries.size(); ++index) {
         const RequestOrc &orc = task.entries[index];
 
-        // key 以完整 80 位数值串走 KeyResolver 字符串分支（请求级 ns 才生效）：bit64-79 一并
-        // 参与哈希，低位相同高位不同的 key 不再碰撞；生成式批 keyHigh16=0 时串与 64 位口径一致
+        // 完整 key 以字符串形式提交，使请求级 namespace 参与 KeyResolver 解析。
         const unsigned __int128 fullKey =
             (static_cast<unsigned __int128>(orc.keyHigh16) << 64) | orc.keyLow64;
         kv::CacheKey key = kv::CacheKey::FromString(fmt::format("{}", fullKey));
@@ -596,7 +595,7 @@ bool Scheduler::buildTaskRequest(const OrcTask &task, int testmode,
         // exist/delete 走 keys-only 接口：不占数据缓冲块、无基准与读回
         if (IsKeyOnlyOp(task.op)) {
             request.keys.emplace_back(key);
-            request.keyHighs.emplace_back(orc.keyHigh16);
+            request.keyParts.push_back({orc.keyHigh16, orc.keyLow64});
             request.rawKeys.emplace_back(orc.rawKey);
             continue;
         }
@@ -631,7 +630,7 @@ bool Scheduler::buildTaskRequest(const OrcTask &task, int testmode,
         entry.offset = orc.offset;
 
         request.keys.emplace_back(key);
-        request.keyHighs.emplace_back(orc.keyHigh16);
+        request.keyParts.push_back({orc.keyHigh16, orc.keyLow64});
         request.rawKeys.emplace_back(orc.rawKey);
         request.entries.emplace_back(entry);
     }

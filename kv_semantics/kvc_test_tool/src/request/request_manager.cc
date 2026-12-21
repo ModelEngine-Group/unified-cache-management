@@ -59,7 +59,6 @@ bool ParseUint32(const std::string &text, std::uint32_t &value)  // 0 合法（o
     return true;
 }
 
-/** key 解析为 unsigned __int128，有效宽 80 位：低 64 位（keyLow64）与 bit64-79（keyHigh16） */
 bool ParseKey128(const std::string &text, unsigned __int128 &value)
 {
     if (text.empty() || text.size() > 25) { return false; }  // >25 位十进制必超 2^80
@@ -134,7 +133,7 @@ std::string TextAfterTokens(const std::string &text, std::size_t tokenCount)
 
 std::uint64_t KeyLow(const unsigned __int128 key) { return static_cast<std::uint64_t>(key); }
 
-std::uint16_t KeyHigh16(const unsigned __int128 key)  // bit64-79，testmode=1 的 value 生成用
+std::uint16_t KeyHigh16(const unsigned __int128 key)
 {
     return static_cast<std::uint16_t>(key >> 64);
 }
@@ -245,7 +244,7 @@ bool ParseBatchEntry(OrcOp op, const std::vector<std::string> &fields, const std
 }
 
 /**
- * kv 协议约束前置校验：key 低 64 位非全 0（协议拒绝全 0 CacheKey）；offset 512 对齐、
+ * kv 协议约束前置校验：key 非全 0；offset 512 对齐、
  * length 非 0 且不超 24 位仅对 get/put 校验。length 有意不校验 512 对齐——支持
  * 非 512 整数倍下发，是否接受由对端协议层按其版本裁决
  */
@@ -537,8 +536,7 @@ bool RequestManager::BeginGeneratedBatch(OrcOp op, const std::vector<std::string
         entry.ns = ns;
         entry.offset = offset;
         entry.length = length;
-        // 两次取值顺序固定（先高位后低位，逐条语句避免二元运算符操作数求值顺序未指定导致
-        // 跨平台序列漂移）；bit64-79 与低 64 位全宽随机，全 0 整体重取（协议约束）
+        // 固定随机数取值顺序以保持序列可复现，全 0 时重取。
         std::uint64_t keyHigh = 0;
         std::uint64_t keyLow = 0;
         do {

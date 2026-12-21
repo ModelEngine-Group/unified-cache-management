@@ -56,9 +56,8 @@ std::vector<std::uint8_t> BuildValueBlock(const RequestOrc &entry, int testmode,
             std::snprintf(timeBuf.data() + secLen, timeBuf.size() - secLen, ".%03d", millis);
         }
     }
-    const std::string seed = std::to_string(entry.keyLow64) + " " +
-                             std::to_string(entry.keyHigh16) + " " + std::to_string(entry.offset) +
-                             " " + std::to_string(entry.length) + " " + timeBuf.data();
+    const std::string seed = entry.rawKey + " " + std::to_string(entry.offset) + " " +
+                             std::to_string(entry.length) + " " + timeBuf.data();
     const std::size_t prefix = std::min(seed.size(), static_cast<std::size_t>(entry.length));
     return std::vector<std::uint8_t>(seed.begin(), seed.begin() + prefix);
 }

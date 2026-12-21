@@ -31,20 +31,25 @@
 #include "kv_client.h"
 #include "request/request_orc.h"
 
-/** 单个测试任务的执行数据包（由单 key 行或一个 batch 组装，组装在 Scheduler） */
-struct Request {
-    std::string ns;                       // 经 IoContext.kvns 传递，须与对端 namespace 名一致
-    std::string nsId;                     // input 原始数字 nsid（经 test conf ns_id_to_name 置换
-                                          // 来源时非空，ns 为文字时为空），仅用于逐行日志回显
-    std::vector<kv::CacheKey> keys;       // 完整 80 位 key 的十进制串构造
-    std::vector<std::uint16_t> keyHighs;  // bit64-79，与 keys 逐项对应（明细日志回显用）
-    std::vector<std::string> rawKeys;     // input 原文 key，与 keys 逐项对应
-    std::vector<kv::KVBuffer> entries;    // 绑定已注册 buffer 与 offset
-    bool prefix{false};  // exist 批前缀开关：true 前缀匹配、false 精确匹配（缺省），
-                         // 仅 QUERY 提交时经 IoContext 下发
+struct KeyParts {
+    std::uint16_t high{0};
+    std::uint64_t low{0};
 };
 
-/** 按 testmode 生成待写入的 value 前缀（不补齐，尺寸 ≤ entry.length）：mode1 以 key 分量
+/** 单个测试任务的执行数据包（由单 key 行或一个 batch 组装，组装在 Scheduler） */
+struct Request {
+    std::string ns;                     // 经 IoContext.kvns 传递，须与对端 namespace 名一致
+    std::string nsId;                   // input 原始数字 nsid（经 test conf ns_id_to_name 置换
+                                        // 来源时非空，ns 为文字时为空），仅用于逐行日志回显
+    std::vector<kv::CacheKey> keys;     // 完整 80 位 key 的十进制串构造
+    std::vector<KeyParts> keyParts;     // 与 keys 逐项对应（明细日志回显用）
+    std::vector<std::string> rawKeys;   // input 原文 key，与 keys 逐项对应
+    std::vector<kv::KVBuffer> entries;  // 绑定已注册 buffer 与 offset
+    bool prefix{false};                 // exist 批前缀开关：true 前缀匹配、false 精确匹配（缺省），
+                                        // 仅 QUERY 提交时经 IoContext 下发
+};
+
+/** 按 testmode 生成待写入的 value 前缀（不补齐，尺寸 ≤ entry.length）：mode1 以原文 key、
  *  offset/length/毫秒时间戳拼种子串只写一次；mode2 用行尾 value 字段（超长截断，空则不写保持底色）
  */
 std::vector<std::uint8_t> BuildValueBlock(const RequestOrc &entry, int testmode,
