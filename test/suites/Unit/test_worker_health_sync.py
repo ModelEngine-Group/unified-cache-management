@@ -395,14 +395,17 @@ def test_rank_consistency_enabled_combines_dump_and_health_sync(connector_module
     w1 = _make_direct_worker(ucm_conn, w1_store, consistency_enabled=True, is_mla=False)
     sched = _make_direct_scheduler(ucm_conn, sched_store, consistency_enabled=True)
 
-    w0._rank_consistency._dump_succeeded_blocks.update({b"b0", b"b1"})
-    w1._rank_consistency._dump_succeeded_blocks.update({b"b0"})
+    common = ("FA", "req", b"b0")
+    w0._rank_consistency._dump_succeeded_blocks.update(
+        {common, ("FA", "req", b"b1")}
+    )
+    w1._rank_consistency._dump_succeeded_blocks.add(common)
 
     agg = _aggregate_worker_metas(
         [w0.build_connector_worker_meta(), w1.build_connector_worker_meta()]
     )
     assert agg is not None
-    assert agg.dump_succeeded_blocks == {b"b0"}
+    assert agg.dump_succeeded_blocks == {common}
     assert agg.unhealthy_layers == {"pipeline/0:PosixStore"}
 
     sched.update_connector_output(SimpleNamespace(kv_connector_worker_meta=agg))

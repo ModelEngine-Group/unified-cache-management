@@ -207,7 +207,7 @@ def real_worker(enabled=True):
     return w, types
 
 
-def report(manager):
+def report(manager, *, keep_dump_records=False):
     meta = NS(
         missing_reqs=set(),
         missing_blocks=set(),
@@ -215,6 +215,8 @@ def report(manager):
         dump_failed_blocks=set(),
     )
     manager.update_worker_meta(meta)
+    if not keep_dump_records:
+        meta.dump_succeeded_blocks = {key for _, _, key in meta.dump_succeeded_blocks}
     return meta
 
 
@@ -338,8 +340,9 @@ def test_old_dump_success_does_not_clear_new_load_miss():
     task = w._rank_consistency.submit_load(store, {"r": [b"key"]}, [b"key"], [0], None)
     with pytest.raises(types["StoreNotFoundError"]):
         w._rank_consistency.wait_load(task)
-    meta = report(w._rank_consistency)
-    assert meta.dump_succeeded_blocks == meta.missing_blocks == {b"key"}
+    meta = report(w._rank_consistency, keep_dump_records=True)
+    assert meta.dump_succeeded_blocks == {("FA", "r", b"key")}
+    assert meta.missing_blocks == {b"key"}
     scheduler.apply_worker_meta(meta)
     assert b"key" in scheduler._tracker
     assert report(w._rank_consistency).dump_succeeded_blocks == set()

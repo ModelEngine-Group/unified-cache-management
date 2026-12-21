@@ -1996,7 +1996,9 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         # form a prefix. Search only inside the FA-contiguous hit range and use
         # the latest boundary that exists.
         wa_keys = external_keys[:fa_hit_blocks]
-        reverse_idx = self._rank_consistency.lookup_on_reverse(self.wa_store, wa_keys)
+        reverse_idx = self._rank_consistency.lookup_on_reverse(
+            self.wa_store, wa_keys, "WA"
+        )
         if reverse_idx < 0:
             return 0
         return reverse_idx + 1
@@ -2448,7 +2450,10 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             for request_id, dispatch in requests_dispatch_meta.items()
             if dispatch.dump_keys
         )
-        self._remember_dump_keys(requests_dispatch_meta)
+        self._remember_dump_keys(
+            requests_dispatch_meta,
+            self.wa_dump_block_wise if self.window_group_ids else None,
+        )
         return UCMFAWAConnectorMetadata(requests_dispatch_meta, preempted_req_ids)
 
     def _submit_load_task(
@@ -2540,6 +2545,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             shard_indices,
             ptrs,
             event_handle,
+            store_kind=label,
         )
         return FAWADumpTask(
             label=label,

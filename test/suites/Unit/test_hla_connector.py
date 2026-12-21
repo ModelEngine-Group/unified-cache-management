@@ -3290,8 +3290,8 @@ def test_partial_dump_failure_keeps_the_logical_block_masked(hla):
         OSError("shard write failed"),
     ):
         merged = report([None, failure, skipped])
-        assert merged.dump_succeeded_blocks == {key}
-        assert merged.dump_failed_blocks == {key}
+        assert merged.dump_succeeded_blocks == {("FA", "r", key)}
+        assert merged.dump_failed_blocks == {("FA", "r", key)}
         scheduler.apply_worker_meta(merged)
         assert scheduler.lookup_on_prefix(hit_store, [key]) == -1
         assert scheduler.lookup_all(hit_store, [key]) == [False]
@@ -3299,7 +3299,7 @@ def test_partial_dump_failure_keeps_the_logical_block_masked(hla):
     # Every rank that writes K succeeds; the rank that never writes it is not
     # a failure, so the hit comes back.
     merged = report([None, None, skipped])
-    assert merged.dump_succeeded_blocks == {key}
+    assert merged.dump_succeeded_blocks == {("FA", "r", key)}
     assert merged.dump_failed_blocks == set()
     scheduler.apply_worker_meta(merged)
     assert scheduler.lookup_on_prefix(hit_store, [key]) == 0

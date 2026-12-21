@@ -1655,12 +1655,14 @@ class UCMWorkerMetadata(KVConnectorWorkerMetadata):
     load_failed_reqs: set[str] = field(default_factory=set)
     missing_reqs: set[str] = field(default_factory=set)
     missing_blocks: set[bytes] = field(default_factory=set)
-    dump_succeeded_blocks: set[bytes] = field(default_factory=set)
-    dump_failed_blocks: set[bytes] = field(default_factory=set)
-    # Rank0 / lookup hashes dumped by a request whose load failed.
-    load_failed_dump_blocks: set[bytes] = field(default_factory=set)
+    # Dump records carry the store kind, request ID, and rank0 / lookup hash.
+    dump_succeeded_blocks: set[tuple[str, str, bytes]] = field(default_factory=set)
+    dump_failed_blocks: set[tuple[str, str, bytes]] = field(default_factory=set)
+    load_failed_dump_blocks: set[tuple[str, str, bytes]] = field(default_factory=set)
     # Per-stage dump success while aggregating: a flat set cannot fold per stage.
-    dump_succeeded_by_stage: dict[int, set[bytes]] = field(default_factory=dict)
+    dump_succeeded_by_stage: dict[int, set[tuple[str, str, bytes]]] = field(
+        default_factory=dict
+    )
     # Pipeline layer IDs (e.g. "pipeline/0:PosixStore") locally unhealthy on any worker.
     unhealthy_layers: set[str] = field(default_factory=set)
 
@@ -1870,7 +1872,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
         self._async_load_req_ids: set[str] = set()
         self._load_failed_req_ids: set[str] = set()
         # Last dump lookup hashes dispatched for each request.
-        self._last_dump_keys_by_request: dict[str, set[bytes]] = {}
+        self._last_dump_keys_by_request: dict[str, set[tuple[str, str, bytes]]] = {}
         # Worker-side tasks that outlive the metadata step that submitted them.
         self._pending_load_tasks: dict[str, PendingLoadTask] = {}
         self._bound_async_load_event = 0
@@ -2800,7 +2802,9 @@ class UCMDirectConnector(KVConnectorBase_V1):
             scheduler_output.preempted_req_ids or set(),
         )
 
-    def _remember_dump_keys(self, requests_dispatch_meta: dict[str, Any]) -> None:
+    def _remember_dump_keys(
+        self, requests_dispatch_meta: dict[str, Any], wa_block_wise: bool | None = None
+    ) -> None:
         remembered = getattr(self, "_last_dump_keys_by_request", None)
         if remembered is None:
             remembered = self._last_dump_keys_by_request = {}
@@ -2810,7 +2814,12 @@ class UCMDirectConnector(KVConnectorBase_V1):
                 dump_block_ids = getattr(dispatch_meta, "dump_block_ids", None)
                 dump_keys = dump_block_ids[0] if dump_block_ids else ()
             if dump_keys:
-                remembered[request_id] = set(dump_keys)
+                remembered[request_id] = {("FA", request_id, key) for key in dump_keys}
+                if wa_block_wise is not None:
+                    wa_keys = dump_keys if wa_block_wise else dump_keys[-1:]
+                    remembered[request_id].update(
+                        ("WA", request_id, key) for key in wa_keys
+                    )
 
     def _track_async_dump_requests(
         self,
