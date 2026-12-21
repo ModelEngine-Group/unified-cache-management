@@ -1251,6 +1251,7 @@ class UCMV41CompatibilityTest(unittest.TestCase):
             device_id=0,
             file_size={"FA": 4096},
             fa_group_ids=(0,),
+            window_group_ids=(1,),
             _store_gpu_buffers=lambda groups: ([8192], [65536]),
             is_v41_layout=True,
             is_mla=False,
