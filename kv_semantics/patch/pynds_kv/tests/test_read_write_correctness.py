@@ -22,6 +22,12 @@ parser.add_argument(
     "--nds_config_path", type=str, default=None, help="NDS 配置文件路径"
 )
 parser.add_argument(
+    "--agent_config_path",
+    type=str,
+    default=None,
+    help="集群 Agent 配置文件路径；缺省为当前工作目录下 conf/agent.conf",
+)
+parser.add_argument(
     "--nsid",
     type=int,
     default=3618096867,
@@ -162,7 +168,12 @@ def run_correctness_test():
 
     nds_config_path = args.nds_config_path
 
-    ret = pynds_kv.init(buf, TOTAL_SIZE, nds_config_path)
+    ret = pynds_kv.init(
+        buf,
+        TOTAL_SIZE,
+        nds_config_path,
+        agent_config_path=args.agent_config_path,
+    )
     print(f"    init() 返回值: {ret}")
     if ret != 0:
         print("!!! 初始化失败")

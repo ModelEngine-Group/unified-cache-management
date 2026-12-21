@@ -452,6 +452,7 @@ NDS_ERROR_T nds_kv_get_single(NDS_REQ *req);
 NDS_ERROR_T nds_kv_put_single(NDS_REQ *req);
 CODE_SET nds_kv_wait(uint64_t task_id, uint32_t total_blocks);
 void nds_kv_get_nds_config(const char *path_nds_config);
+void nds_kv_get_agent_config(const char *path_agent_config);
 
 #define MAX_CONNS_PER_DPU 100
 #define VNODE_PER_DPU 50   // 每个物理节点的虚拟节点数, dpu个数

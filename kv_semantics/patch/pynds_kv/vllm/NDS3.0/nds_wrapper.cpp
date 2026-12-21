@@ -560,13 +560,14 @@ static inline uint64_t next_task_id()
 // 读/写线程池已全部移除，conf 中的 get_threads / put_threads / put_core_start 键
 // 随之废弃（不再读取，保留键仅为兼容旧 conf 文件）。
 
-// init / initMulti 共享的初始化前导：加载 nds config、NDS_WRAP_DEBUG 调试开关、wrapper conf
-static void initPreamble(const char* path_nds_config)
+// init / initMulti 共享的初始化前导：加载 nds config、agent config、调试开关、wrapper conf
+static void initPreamble(const char* path_nds_config, const char* path_agent_config)
 {
     const char* config_path = path_nds_config;
     if (config_path == nullptr || strcmp(config_path, "") == 0) { config_path = "nds_config.conf"; }
 
     nds_kv_get_nds_config(config_path);
+    nds_kv_get_agent_config(path_agent_config);
 
     const char* env = std::getenv("NDS_WRAP_DEBUG");
     g_nds_wrapper_debug_enabled = (env != nullptr && std::atoi(env) != 0);
@@ -576,6 +577,12 @@ static void initPreamble(const char* path_nds_config)
 
 int32_t NDS::initMulti(std::vector<void*> memAddrs, std::vector<uint64_t> lengths,
                        const char* path_nds_config)
+{
+    return NDS::initMulti(std::move(memAddrs), std::move(lengths), path_nds_config, nullptr);
+}
+
+int32_t NDS::initMulti(std::vector<void*> memAddrs, std::vector<uint64_t> lengths,
+                       const char* path_nds_config, const char* path_agent_config)
 {
     if (memAddrs.empty()) {
         NDS_ERROR_PRINT("initMulti: memAddrs is empty\n");
@@ -609,7 +616,7 @@ int32_t NDS::initMulti(std::vector<void*> memAddrs, std::vector<uint64_t> length
         }
     }
 
-    initPreamble(path_nds_config);
+    initPreamble(path_nds_config, path_agent_config);
 
     // 注册全部 MR。SDK 端访问语义（NDS_client.c）：对 *kv_cache 解引用一次后当
     // 【连续 kv_mr[] 数组】访问（mrs[i].addr），而不是访问 kv_mr* 指针数组。
@@ -667,8 +674,14 @@ int32_t NDS::initMulti(std::vector<void*> memAddrs, std::vector<uint64_t> length
 
 int32_t NDS::init(void* memAddr, uint64_t length, const char* path_nds_config)
 {
+    return NDS::init(memAddr, length, path_nds_config, nullptr);
+}
+
+int32_t NDS::init(void* memAddr, uint64_t length, const char* path_nds_config,
+                  const char* path_agent_config)
+{
     // 单 buffer 即单元素 initMulti（与原实现行为一致：成功返回 0，失败打印并返回 -1）
-    return NDS::initMulti({memAddr}, {length}, path_nds_config);
+    return NDS::initMulti({memAddr}, {length}, path_nds_config, path_agent_config);
 }
 
 int32_t NDS::isExists(std::vector<uint64_t> blockIdLows, std::vector<uint16_t> blockIdHighs,

@@ -35,6 +35,24 @@ def main():
 
         assert pynds_kv.init(storage, len(storage)) == 0
         assert pynds_kv.init_multi([storage], [len(storage)]) == 0
+        assert (
+            pynds_kv.init(
+                storage,
+                len(storage),
+                "/tmp/nds_config.conf",
+                "/tmp/agent.conf",
+            )
+            == 0
+        )
+        assert (
+            pynds_kv.init_multi(
+                [storage],
+                [len(storage)],
+                nds_config_path="/tmp/nds_config.conf",
+                agent_config_path="/tmp/agent.conf",
+            )
+            == 0
+        )
         assert pynds_kv.batchPut(block_ids, blocks, offsets, lengths, nsids) == 0
         assert pynds_kv.is_exists(block_ids, nsid) == 2
         assert pynds_kv.is_exists(block_ids, nsid + 1) == 0
