@@ -3157,3 +3157,132 @@ def test_fawa_info_once_args_hashable_and_noop_layer_hooks_and_single_reap_per_s
     finally:
         lw_conn.shutdown()
         d_conn.shutdown()
+
+
+def test_has_pending_block_frees_forwarding_and_fawa_finish_only_wa_worker_dump(
+    monkeypatch, tmp_path
+):
+    """Verify UCMConnector.has_pending_block_frees() forwarding and FAWA worker
+    handling of a finish-only WA tail dispatch (dump_fa=False, dump_wa_tail_only=True).
+    """
+    import ucm.integration.vllm.hma_connector as hma_mod
+    import ucm.integration.vllm.ucm_connector as ucm_mod
+
+    FAWARequestDispatchMeta = hma_mod.FAWARequestDispatchMeta
+    UCMFAWAConnector = hma_mod.UCMFAWAConnector
+    UCMFAWAConnectorMetadata = hma_mod.UCMFAWAConnectorMetadata
+
+    shared_store = _FakeSharedStore()
+    monkeypatch.setattr(
+        "ucm.integration.vllm.ucm_connector.UcmConnectorFactoryV1.create_connector",
+        lambda name, cfg, mod_path=None: shared_store,
+    )
+    monkeypatch.setattr(
+        "ucm.integration.vllm.hma_connector.UcmConnectorFactoryV1.create_connector",
+        lambda name, cfg, mod_path=None: shared_store,
+    )
+    monkeypatch.setattr(
+        "ucm.integration.vllm.hma_connector._scheduler_read_block_size",
+        lambda **kwargs: 4096,
+    )
+    monkeypatch.setattr(
+        UCMFAWAConnector,
+        "can_handle_kv_cache_config",
+        classmethod(lambda cls, cfg: cfg is not None),
+    )
+    monkeypatch.setattr(
+        UCMFAWAConnector,
+        "can_handle_ascend_kv_cache_config",
+        classmethod(lambda cls, cfg: cfg is not None),
+    )
+
+    kv_cfg = _make_v41_ascend_kv_cache_config(
+        fa_block_size=16,
+        swa_block_size=16,
+        prefix_replay_tokens=0,
+        swa_bounded_replay=False,
+    )
+    vllm_cfg = _make_vllm_config(
+        model="/mnt/model/DeepSeek-V4.1",
+        is_mla=True,
+        tp_size=1,
+        block_size=16,
+        kv_role="kv_both",
+        use_layerwise=False,
+        use_decode_offload=True,
+        storage_backend=[str(tmp_path)],
+        extra_config={
+            "decode_dump_step_interval": 1,
+            "decode_dump_state_on_finish_only": True,
+        },
+    )
+    vllm_cfg.model_config.hf_config = SimpleNamespace(compress_ratios=[1, 0])
+    sched = ucm_mod.UCMConnector(vllm_cfg, KVConnectorRole.SCHEDULER, kv_cfg)
+    try:
+        inner = sched.connector
+        assert sched.has_pending_block_frees() is False
+        assert inner.decode_dump_state_on_finish_only is True
+
+        inner._delay_free_req_ids.add("req-1")
+        assert sched.has_pending_block_frees() is True
+        sched.update_connector_output(
+            SimpleNamespace(kv_connector_worker_meta=None, finished_sending={"req-1"})
+        )
+        assert sched.has_pending_block_frees() is False
+
+        # Verify FAWA worker wait_for_save skips FA store and writes 1 WA tail
+        # snapshot when dump_fa=False and dump_wa_tail_only=True even if
+        # wa_dump_block_wise=True.
+        fa_dumps: list[list[bytes]] = []
+        wa_dumps: list[list[bytes]] = []
+
+        class _DumpRecorder:
+            def __init__(self, sink):
+                self._sink = sink
+
+            def dump_data(self, keys, shards, ptrs, event):
+                self._sink.append(list(keys))
+                return object()
+
+            def check(self, task):
+                return True
+
+            def wait(self, task):
+                return None
+
+        inner.fa_store = _DumpRecorder(fa_dumps)
+        inner.wa_store = _DumpRecorder(wa_dumps)
+        inner.wa_dump_block_wise = True
+        inner.dump_owner_size = 1
+        inner.dump_owner_rank = 0
+        inner.file_size = {"FA": 16, "WA": 16}
+        inner.device = None
+        inner._get_event_handle = lambda: 0
+        inner._extract_wa_ptr = lambda keys, vllm_ids: np.ones(
+            (len(keys), 1), dtype=np.uint64
+        )
+        inner._dump_batches = []
+        inner._finished_dumping_req_ids = set()
+        inner._async_dump_req_ids = set()
+        inner.bind_connector_metadata(
+            UCMFAWAConnectorMetadata(
+                {
+                    "req-1": FAWARequestDispatchMeta(
+                        dump_keys=[b"k1"],
+                        dump_hash_start=1,
+                        dump_hash_end=2,
+                        dump_vllm_block_ids=([], [20, 21]),
+                        dump_fa=False,
+                        dump_wa=True,
+                        dump_wa_tail_only=True,
+                    )
+                },
+                set(),
+                dump_batch_id=None,
+            )
+        )
+        inner.wait_for_save()
+        assert fa_dumps == []
+        assert wa_dumps == [[b"k1"]]
+    finally:
+        sched.shutdown()

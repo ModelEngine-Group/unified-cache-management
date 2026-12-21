@@ -131,6 +131,8 @@ def hla():
             "_setup_cp_scoping",
             "_make_other_rank_hashers",
             "_append_mamba_align_state_block",
+            "_defer_state_checkpoint",
+            "_release_deferred_state_checkpoints",
             "_generate_hla_dispatch_meta",
             "update_state_after_alloc",
             "build_connector_meta",
@@ -244,6 +246,7 @@ def hla():
         "_release_bound_async_load_event",
         "bind_gpu_block_pool",
         "has_pending_push_work",
+        "has_pending_block_frees",
         "_pin_dump_blocks",
         "update_connector_output",
         "build_connector_worker_meta",
@@ -3783,6 +3786,7 @@ def test_hla_decode_dump_step_interval_coalesces_fa_without_deferring_state(hla)
     connector.bind_gpu_block_pool(_FakeHLABlockPool())
     connector._num_workers = 1
     connector.use_decode_offload = True
+    connector.decode_dump_state_on_finish_only = False
     connector.decode_dump_step_interval = 3
     connector.is_mla = True
     connector._async_load_req_ids = set()
@@ -3862,3 +3866,292 @@ def test_hla_decode_dump_step_interval_coalesces_fa_without_deferring_state(hla)
     meta4 = _step(13, 3, 16)
     assert b"fa3" in meta4.request_meta["req-1"].dump_block_ids[0]
     assert b"st-hash" in meta4.request_meta["req-1"].dump_block_ids[0]
+
+
+def test_hla_decode_state_deferred_until_finish_sliding_pin_and_handoff(hla):
+    fa_group = hla.GroupInfo(
+        group_id=0,
+        block_size=4,
+        layer_names=("fa0",),
+        seed=b"s0",
+        is_mamba_align=False,
+    )
+    st_group = hla.GroupInfo(
+        group_id=1,
+        block_size=8,
+        layer_names=("st0",),
+        seed=b"s1",
+        is_mamba_align=True,
+    )
+    pool = _FakeHLABlockPool()
+    connector = hla.UCMHybridLinearAttentionConnector()
+    connector.enable_pin_blocks = True
+    connector._gpu_block_pool = None
+    connector._next_dump_batch_id = 0
+    connector._pinned_dump_batches = {}
+    connector.bind_gpu_block_pool(pool)
+    connector._num_workers = 1
+    connector.use_decode_offload = True
+    connector.decode_dump_state_on_finish_only = True
+    connector.decode_dump_step_interval = 1
+    connector.is_mla = True
+    connector._async_load_req_ids = set()
+    connector._async_dump_req_ids = set()
+    connector._pending_async_load_dispatches = {}
+    connector._stage_id_cache = {}
+    connector._rank_consistency = SimpleNamespace(
+        enabled=False, apply_worker_meta=lambda meta: None
+    )
+
+    def _compute_all(request, existing):
+        fa_n = len(request.all_token_ids) // 4
+        new_fa = [f"fa{i}".encode() for i in range(len(existing[0]), fa_n)]
+        return [new_fa, []]
+
+    connector.group_manager = SimpleNamespace(
+        num_groups=2,
+        groups_by_id=[fa_group, st_group],
+        full_attn_groups=[fa_group],
+        lcm_block_size=8,
+        compute_all_group_block_ids=_compute_all,
+        compute_mamba_align_state_hash=lambda group, boundary, hashes: (
+            f"st@{boundary}".encode()
+        ),
+    )
+
+    req = SimpleNamespace(
+        request_id="req-1",
+        all_token_ids=list(range(8)),
+        num_prompt_tokens=4,
+        num_computed_tokens=4,
+    )
+    connector.requests_meta = {
+        "req-1": hla.HLARequestMeta(
+            hbm_hit_block_num=0,
+            total_hit_block_num=0,
+            num_token_ids=4,
+            token_processed=4,
+            group_ucm_block_ids=[[b"fa0"], []],
+            group_vllm_block_ids=[[1, 2, 3, 4, 5], [10, 11, 12]],
+            request=req,
+            group_next_dump_block=[1, 0],
+        )
+    }
+
+    def _step(computed_tokens, scheduled_tokens, total_tokens, boundary_offloads=None):
+        req.all_token_ids = list(range(total_tokens))
+        req.num_computed_tokens = computed_tokens
+        block_state = (
+            SimpleNamespace(boundary_state_offloads=boundary_offloads)
+            if boundary_offloads is not None
+            else None
+        )
+        return connector.build_connector_meta(
+            SimpleNamespace(
+                scheduled_new_reqs=[],
+                scheduled_cached_reqs=SimpleNamespace(
+                    req_ids=["req-1"],
+                    new_block_ids=[None],
+                    num_computed_tokens=[computed_tokens],
+                    resumed_from_preemption=[False],
+                ),
+                num_scheduled_tokens={"req-1": scheduled_tokens},
+                finished_req_ids=set(),
+                preempted_req_ids=set(),
+                kv_connector_block_state=block_state,
+            )
+        )
+
+    # Decode boundary 1 (token 8): state block 10 is pinned locally, NOT dumped!
+    meta1 = _step(4, 4, 8, boundary_offloads={"req-1": [(1, 10, 8)]})
+    assert meta1.request_meta["req-1"].dump_block_ids == ([b"fa1"], [2])
+    assert meta1.dump_batch_id is None
+    assert pool.blocks[10].ref_cnt == 2
+    assert connector.has_pending_block_frees() is False
+
+    # Decode boundary 2 (token 16): block 10 is released, block 11 pinned, NOT dumped!
+    meta2 = _step(8, 8, 16, boundary_offloads={"req-1": [(1, 11, 16)]})
+    assert meta2.request_meta["req-1"].dump_block_ids == ([b"fa2", b"fa3"], [3, 4])
+    assert meta2.dump_batch_id is None
+    assert pool.blocks[10].ref_cnt == 1
+    assert pool.blocks[11].ref_cnt == 2
+
+    # Request finishes at token 18: promotes ONLY latest checkpoint (block 11 @ 16).
+    req.all_token_ids = list(range(18))
+    req.num_computed_tokens = 18
+    assert connector.request_finished_all_groups(
+        req, ([1, 2, 3, 4, 5], [10, 11, 12])
+    ) == (True, None)
+    assert connector.has_pending_block_frees() is True
+    assert connector.has_pending_push_work() is True
+
+    # Next build_connector_meta adopts block 11 WITHOUT double-touching it.
+    meta_final = connector.build_connector_meta(
+        SimpleNamespace(
+            scheduled_new_reqs=[],
+            scheduled_cached_reqs=SimpleNamespace(
+                req_ids=[],
+                new_block_ids=[],
+                num_computed_tokens=[],
+                resumed_from_preemption=[],
+            ),
+            num_scheduled_tokens={},
+            finished_req_ids={"req-1"},
+            preempted_req_ids=set(),
+        )
+    )
+    assert meta_final.request_meta["req-1"].dump_block_ids == ([b"st@16"], [11])
+    assert meta_final.dump_batch_id == 0
+    assert pool.blocks[11].ref_cnt == 2  # adopted once, NOT double-touched!
+
+    # Worker completion unpins block 11 and clears delay_free -> no pending frees.
+    worker_meta = hla.UCMWorkerMetadata(completed_dump_batches={0: 1})
+    connector.update_connector_output(
+        SimpleNamespace(
+            kv_connector_worker_meta=worker_meta, finished_sending={"req-1"}
+        )
+    )
+    assert pool.blocks[11].ref_cnt == 1
+    assert connector.has_pending_block_frees() is False
+    assert connector.has_pending_push_work() is False
+
+
+def test_hla_deferred_state_checkpoint_released_on_preemption_and_abort(hla):
+    fa_group = hla.GroupInfo(group_id=0, block_size=4, layer_names=("fa0",), seed=b"s0")
+    st_group = hla.GroupInfo(
+        group_id=1, block_size=8, layer_names=("st0",), seed=b"s1", is_mamba_align=True
+    )
+    pool = _FakeHLABlockPool()
+    connector = hla.UCMHybridLinearAttentionConnector()
+    connector.enable_pin_blocks = True
+    connector._gpu_block_pool = None
+    connector._next_dump_batch_id = 0
+    connector._pinned_dump_batches = {}
+    connector.bind_gpu_block_pool(pool)
+    connector._num_workers = 1
+    connector.use_decode_offload = True
+    connector.decode_dump_state_on_finish_only = True
+    connector.is_mla = True
+    connector._async_load_req_ids = set()
+    connector._async_dump_req_ids = set()
+    connector._pending_async_load_dispatches = {}
+    connector._stage_id_cache = {}
+    connector.group_manager = SimpleNamespace(
+        num_groups=2,
+        groups_by_id=[fa_group, st_group],
+        full_attn_groups=[fa_group],
+        lcm_block_size=8,
+    )
+
+    meta_p = hla.HLARequestMeta(num_token_ids=4, token_processed=8)
+    meta_a = hla.HLARequestMeta(num_token_ids=4, token_processed=8)
+    connector._defer_state_checkpoint(meta_p, 1, 8, 10)
+    connector._defer_state_checkpoint(meta_a, 1, 8, 11)
+    assert pool.blocks[10].ref_cnt == 2
+    assert pool.blocks[11].ref_cnt == 2
+    connector.requests_meta = {"req-preempt": meta_p, "req-abort": meta_a}
+
+    connector.build_connector_meta(
+        SimpleNamespace(
+            scheduled_new_reqs=[],
+            scheduled_cached_reqs=SimpleNamespace(
+                req_ids=[],
+                new_block_ids=[],
+                num_computed_tokens=[],
+                resumed_from_preemption=[],
+            ),
+            num_scheduled_tokens={},
+            finished_req_ids={"req-abort"},
+            preempted_req_ids={"req-preempt"},
+        )
+    )
+    assert pool.blocks[10].ref_cnt == 1
+    assert pool.blocks[11].ref_cnt == 1
+    assert meta_p.deferred_state_checkpoints == {}
+
+
+def test_hla_layerwise_ple_records_fresh_event_after_pack_ple_blocks(hla):
+    layout = hla.HybridLinearAttentionLayout.__new__(hla.HybridLinearAttentionLayout)
+    layout.width = 1
+    layout.group_pairs = {0: {0, 1}, 1: {0}}
+    layout.ple_layer_name = "ple0"
+    layout.layer_column_bytes = {"fa0": 8, "ple0": 8, "fa1": 8}
+    events_log = []
+
+    def _pack_ple(block_ids):
+        events_log.append(("pack_ple", list(block_ids)))
+        return object()
+
+    layout.pack_ple_blocks = _pack_ple
+    layout.extract_layer_addrs = lambda layer_name, block_ids: np.ones(
+        (len(block_ids), 1), dtype=np.uint64
+    )
+
+    connector = hla.UCMHybridLinearAttentionLayerWiseConnector()
+    connector.kv_cache_layout = layout
+    connector.layer_order = ["fa0", "ple0", "fa1"]
+    connector.layer_to_group = {"fa0": 0, "ple0": 1, "fa1": 0}
+    connector.layer_to_slot = {"fa0": 0, "ple0": 0, "fa1": 1}
+    connector._max_slot = 1
+    connector._group_commit_layer = {0: "fa1"}
+    connector._deferred_dump_layers = {"fa1"}
+    connector._dumped_layers = set()
+    connector._dumped_group_slots = set()
+    connector._submitted_group_slots = set()
+    connector._waited_group_slots = set()
+    connector._dump_tasks = []
+    connector._dump_batches = []
+    connector._async_dump_req_ids = set()
+    connector._finished_dumping_req_ids = set()
+    connector._connector_worker_meta = hla.UCMWorkerMetadata()
+    connector._save_bytes_total = 0
+    connector.is_save = False
+    connector.need_load = False
+    connector._state_group_ids = {1}
+    connector._record_load_bytes = lambda: None
+
+    next_handle = [700]
+    submitted = []
+
+    def _get_event():
+        h = next_handle[0]
+        next_handle[0] += 1
+        events_log.append(("record_event", h))
+        return h
+
+    connector._get_event_handle = _get_event
+    connector.device = SimpleNamespace(destroy_event_handle=lambda h: None)
+    connector.store = SimpleNamespace(check=lambda task: True)
+    connector._rank_consistency = SimpleNamespace(
+        enabled=False,
+        submit_dump=lambda store, req_blocks, keys, shards, ptrs, event: (
+            submitted.append((keys[0], event)),
+            f"t-{len(submitted)}",
+        )[1],
+        wait_dump=lambda task: None,
+        finish_dump=lambda req_ids: None,
+        update_worker_meta=lambda meta: None,
+    )
+    connector._connector_metadata = hla.UCMConnectorMetadata(
+        request_meta={"req-1": object()}, dump_batch_id=None
+    )
+    connector._dump_plan = (
+        [b"fa-k", b"ple-k"],
+        [1, 2],
+        [0, 1],
+        {"req-1"},
+        {"req-1": [b"fa-k", b"ple-k"]},
+    )
+    connector._ensure_dump_plan = lambda: connector._dump_plan
+    connector.wait_for_save()
+
+    # Shared event 700 is recorded before loop; pack_ple runs BEFORE PLE's fresh event 701.
+    assert events_log == [
+        ("record_event", 700),
+        ("pack_ple", [2]),
+        ("record_event", 701),
+    ]
+    # fa0 and commit share 700; ple0 uses fresh 701.
+    assert submitted[0][1] == 700
+    assert submitted[1] == (b"ple-k", 701)
+    assert submitted[2][1] == 700

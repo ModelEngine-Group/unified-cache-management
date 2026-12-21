@@ -84,6 +84,12 @@ class HLARequestMeta(RequestMeta):
     # Decode offload only: an LCM boundary just landed on whose state block is
     # still intact in MambaManager for at most one async-scheduling lag step.
     pending_state_boundary: int = 0
+    # Decode offload (state-on-finish-only): latest post-prompt state checkpoint
+    # per state group held pinned in HBM without dumping until request finish.
+    # Maps gid -> (boundary_tokens, vllm_block_id, pinned_kv_block).
+    deferred_state_checkpoints: dict[int, tuple[int, int, Any]] = field(
+        default_factory=dict
+    )
 
 
 @dataclass
@@ -2776,6 +2782,48 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             dst_vllm_block_ids.append(vllm_block_id)
             dst_group_ids.append(gid)
 
+    def _defer_state_checkpoint(
+        self,
+        req_meta: "HLARequestMeta",
+        gid: int,
+        boundary: int,
+        vllm_block_id: int,
+    ) -> None:
+        """Keep only the latest post-prompt state block pinned until finish."""
+        pool = getattr(self, "_gpu_block_pool", None)
+        if pool is None or vllm_block_id <= 0:
+            return
+        existing = req_meta.deferred_state_checkpoints.get(gid)
+        if existing is not None:
+            old_boundary, old_block_id, old_block = existing
+            if old_boundary > boundary:
+                return
+            if old_boundary == boundary and old_block_id == vllm_block_id:
+                return
+        block = pool.blocks[vllm_block_id]
+        if block.is_null:
+            return
+        pool.touch([block])
+        ucmmetrics.update_stats({"connector_dump_pinned_blocks_total": 1.0})
+        if existing is not None:
+            pool.free_blocks([existing[2]])
+            ucmmetrics.update_stats({"connector_dump_unpinned_blocks_total": 1.0})
+        req_meta.deferred_state_checkpoints[gid] = (boundary, vllm_block_id, block)
+
+    def _release_deferred_state_checkpoints(self, req_meta: "HLARequestMeta") -> None:
+        """Unpin any deferred post-prompt state checkpoints held by a request."""
+        checkpoints = getattr(req_meta, "deferred_state_checkpoints", None)
+        if not checkpoints:
+            return
+        blocks = [entry[2] for entry in checkpoints.values()]
+        checkpoints.clear()
+        pool = getattr(self, "_gpu_block_pool", None)
+        if pool is not None and blocks:
+            pool.free_blocks(blocks)
+            ucmmetrics.update_stats(
+                {"connector_dump_unpinned_blocks_total": float(len(blocks))}
+            )
+
     def _generate_hla_dispatch_meta(
         self,
         req_meta: "HLARequestMeta",
@@ -2786,6 +2834,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         incoming_block_ids_are_full: bool = False,
         use_boundary_state_offloads: bool = False,
         computed_tokens: Optional[int] = None,
+        defer_decode_state: bool = False,
     ) -> HLARequestDispatchMeta:
         """Build a flat (ucm, vllm) block id pair list across all groups."""
         assert self.group_manager is not None
@@ -2944,6 +2993,22 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                                 continue
                             if use_boundary_state_offloads and group.is_mamba_align:
                                 continue
+                            if (
+                                defer_decode_state
+                                and state_boundary > req_meta.num_token_ids
+                            ):
+                                state_idx = max(
+                                    (state_boundary - 1) // group.block_size, 0
+                                )
+                                group_blocks = req_meta.group_vllm_block_ids[gid]
+                                if state_idx < len(group_blocks):
+                                    self._defer_state_checkpoint(
+                                        req_meta,
+                                        gid,
+                                        state_boundary,
+                                        group_blocks[state_idx],
+                                    )
+                                continue
                             self._append_mamba_align_state_block(
                                 dump_ucm_block_ids,
                                 dump_vllm_block_ids,
@@ -3041,6 +3106,16 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             resumed_req_ids = self._resumed_req_ids = set()
         resumed_req_ids.update(preempted_req_ids)
         self._async_dump_req_ids.difference_update(preempted_req_ids)
+        for request_id in preempted_req_ids:
+            req_meta = self.requests_meta.get(request_id)
+            if req_meta is not None:
+                self._release_deferred_state_checkpoints(req_meta)
+        use_decode_offload = getattr(self, "use_decode_offload", False)
+        defer_decode_state = (
+            use_decode_offload
+            and getattr(self, "decode_dump_state_on_finish_only", True)
+            and getattr(self, "_gpu_block_pool", None) is not None
+        )
 
         for request in scheduler_output.scheduled_new_reqs:
             request_id = request.req_id
@@ -3061,6 +3136,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 incoming_block_ids_are_full=True,
                 use_boundary_state_offloads=use_boundary_state_offloads,
                 computed_tokens=getattr(request, "num_computed_tokens", None),
+                defer_decode_state=defer_decode_state,
             )
             if dispatch.load_block_ids[0] or dispatch.dump_block_ids[0]:
                 requests_dispatch_meta[request_id] = dispatch
@@ -3068,7 +3144,6 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         # Same three situations as the parent: chunked prefill (dump only),
         # resumed (load + dump), decode (no-op).
         scheduled_cached_reqs = scheduler_output.scheduled_cached_reqs
-        use_decode_offload = getattr(self, "use_decode_offload", False)
         pending_final = getattr(self, "_pending_final_dump_dispatches", None)
         decode_dump_cooldown = getattr(self, "_decode_dump_cooldown", 0)
         step_interval = getattr(self, "decode_dump_step_interval", 1)
@@ -3077,7 +3152,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             and step_interval > 1
             and decode_dump_cooldown > 0
             and not pending_final
-            and not boundary_offloads
+            and (defer_decode_state or not boundary_offloads)
         )
         groups_by_id = self.group_manager.groups_by_id
         full_attn_groups = getattr(self.group_manager, "full_attn_groups", None)
@@ -3190,6 +3265,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                         if cached_computed_tokens is not None
                         else None
                     ),
+                    defer_decode_state=defer_decode_state,
                 )
                 if dispatch.load_block_ids[0] or dispatch.dump_block_ids[0]:
                     requests_dispatch_meta[request_id] = dispatch
@@ -3210,12 +3286,15 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                     incoming_block_ids_are_full=request.resumed_from_preemption,
                     use_boundary_state_offloads=use_boundary_state_offloads,
                     computed_tokens=getattr(request, "num_computed_tokens", None),
+                    defer_decode_state=defer_decode_state,
                 )
                 if dispatch.load_block_ids[0] or dispatch.dump_block_ids[0]:
                     requests_dispatch_meta[request_id] = dispatch
 
         for request_id in scheduler_output.finished_req_ids:
-            self.requests_meta.pop(request_id, None)
+            req_meta = self.requests_meta.pop(request_id, None)
+            if req_meta is not None:
+                self._release_deferred_state_checkpoints(req_meta)
             self._stage_id_cache.pop(request_id, None)
             self._pending_async_load_dispatches.pop(request_id, None)
             self._async_load_req_ids.discard(request_id)
@@ -3240,6 +3319,13 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                     not self.use_decode_offload and boundary > req_meta.num_token_ids
                 ):
                     continue
+                if defer_decode_state and boundary > req_meta.num_token_ids:
+                    self._defer_state_checkpoint(req_meta, gid, boundary, block_id)
+                    if lcm_block_size > 0:
+                        req_meta.next_dump_block = max(
+                            req_meta.next_dump_block, boundary // lcm_block_size
+                        )
+                    continue
                 key = self.group_manager.compute_mamba_align_state_hash(
                     group, boundary, req_meta.group_ucm_block_ids
                 )
@@ -3261,9 +3347,13 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             if dispatch.dump_block_ids[0]
         )
 
+        pre_pinned_blocks: list[Any] = []
+        pending_final_pinned = getattr(self, "_pending_final_pinned_blocks", None)
         if pending_final:
             for req_id, dispatch in pending_final.items():
                 requests_dispatch_meta.setdefault(req_id, dispatch)
+                if pending_final_pinned:
+                    pre_pinned_blocks.extend(pending_final_pinned.pop(req_id, ()))
             pending_final.clear()
 
         state_block_ids = [
@@ -3284,7 +3374,9 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 self._decode_dump_cooldown = step_interval - 1
 
         dump_batch_id = (
-            self._pin_dump_blocks(state_block_ids) if state_block_ids else None
+            self._pin_dump_blocks(state_block_ids, pre_pinned_blocks=pre_pinned_blocks)
+            if (state_block_ids or pre_pinned_blocks)
+            else None
         )
 
         return UCMConnectorMetadata(
@@ -4353,6 +4445,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 dump_full_attn_count = len(dump_ucm_block_ids) if self.is_mla else 0
 
                 state_boundary = req_meta.pending_state_boundary
+                dumped_state_gids: set[int] = set()
                 if (
                     state_boundary > 0
                     and state_boundary == safe_tokens
@@ -4373,6 +4466,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                                 req_meta.group_vllm_block_ids[gid] = list(
                                     block_ids[gid]
                                 )
+                            before_len = len(dump_ucm_block_ids)
                             self._append_mamba_align_state_block(
                                 dump_ucm_block_ids,
                                 dump_vllm_block_ids,
@@ -4383,8 +4477,45 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                                 state_boundary,
                                 "dump",
                             )
+                            if len(dump_ucm_block_ids) > before_len:
+                                dumped_state_gids.add(gid)
                         req_meta.next_dump_block = state_boundary // lcm_block_size
                         req_meta.pending_state_boundary = 0
+
+                final_pinned_blocks: list[Any] = []
+                deferred_checkpoints = getattr(
+                    req_meta, "deferred_state_checkpoints", None
+                )
+                if deferred_checkpoints:
+                    pool = getattr(self, "_gpu_block_pool", None)
+                    stale_blocks: list[Any] = []
+                    for gid, (boundary, block_id, pinned_block) in list(
+                        deferred_checkpoints.items()
+                    ):
+                        if gid in dumped_state_gids or boundary > safe_tokens:
+                            stale_blocks.append(pinned_block)
+                            continue
+                        group = groups_by_id[gid]
+                        key = self.group_manager.compute_mamba_align_state_hash(
+                            group, boundary, req_meta.group_ucm_block_ids
+                        )
+                        if key is None:
+                            stale_blocks.append(pinned_block)
+                            continue
+                        dump_ucm_block_ids.append(key)
+                        dump_vllm_block_ids.append(block_id)
+                        dump_group_ids.append(gid)
+                        final_pinned_blocks.append(pinned_block)
+                    deferred_checkpoints.clear()
+                    if pool is not None and stale_blocks:
+                        pool.free_blocks(stale_blocks)
+                        ucmmetrics.update_stats(
+                            {
+                                "connector_dump_unpinned_blocks_total": float(
+                                    len(stale_blocks)
+                                )
+                            }
+                        )
 
                 if dump_ucm_block_ids:
                     pending_final = getattr(
@@ -4400,9 +4531,26 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                         load_group_ids=[],
                         dump_group_ids=dump_group_ids,
                     )
+                    if final_pinned_blocks:
+                        pending_final_pinned = getattr(
+                            self, "_pending_final_pinned_blocks", None
+                        )
+                        if pending_final_pinned is None:
+                            pending_final_pinned = self._pending_final_pinned_blocks = (
+                                {}
+                            )
+                        pending_final_pinned[request.request_id] = final_pinned_blocks
+                    delay_free_reqs = getattr(self, "_delay_free_req_ids", None)
+                    if delay_free_reqs is None:
+                        delay_free_reqs = self._delay_free_req_ids = set()
+                    delay_free_reqs.add(request.request_id)
                     return True, None
 
         if already_async:
+            delay_free_reqs = getattr(self, "_delay_free_req_ids", None)
+            if delay_free_reqs is None:
+                delay_free_reqs = self._delay_free_req_ids = set()
+            delay_free_reqs.add(request.request_id)
             return True, None
         return False, None
 
@@ -4410,6 +4558,21 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         if self._pending_hla_loads:
             self._poll_pending_hla_loads(wait_all=True)
         self._reap_dump_batches(wait_all=True)
+        for req_meta in getattr(self, "requests_meta", {}).values():
+            if isinstance(req_meta, HLARequestMeta):
+                self._release_deferred_state_checkpoints(req_meta)
+        pending_final_pinned = getattr(self, "_pending_final_pinned_blocks", None)
+        if pending_final_pinned:
+            pool = getattr(self, "_gpu_block_pool", None)
+            all_blocks = [
+                blk for blocks in pending_final_pinned.values() for blk in blocks
+            ]
+            pending_final_pinned.clear()
+            if pool is not None and all_blocks:
+                pool.free_blocks(all_blocks)
+                ucmmetrics.update_stats(
+                    {"connector_dump_unpinned_blocks_total": float(len(all_blocks))}
+                )
         self._release_bound_async_load_event()
         if self.group_manager is not None:
             self.group_manager.shutdown()
@@ -4726,7 +4889,12 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
                 else None
             )
             ptrs = layout.extract_layer_addrs(layer_name, sel_vllm)
-            event_handle, is_shared_event = self._acquire_dump_event_handle()
+            # pack_ple_blocks enqueues zero_()/copy_() on the compute stream
+            # after any pre-loop shared event, so record a fresh event for PLE.
+            if ple_stage is not None:
+                event_handle, is_shared_event = self._get_event_handle(), False
+            else:
+                event_handle, is_shared_event = self._acquire_dump_event_handle()
             task = self._rank_consistency.submit_dump(
                 self.store,
                 block_ids_by_request,

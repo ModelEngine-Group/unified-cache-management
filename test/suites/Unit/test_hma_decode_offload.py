@@ -36,9 +36,12 @@ def hma():
         if isinstance(node, ast.ClassDef) and node.name == "UCMDirectConnector"
     )
     direct_methods = {
+        "has_pending_push_work",
+        "has_pending_block_frees",
         "_pin_dump_blocks",
         "_reap_dump_batches",
         "_collect_finished_dump_reqs",
+        "update_connector_output",
     }
     base_nodes = [
         node
@@ -216,11 +219,41 @@ def test_fawa_decode_offload_dumps_fa_and_wa_blocks_filled_by_output_tokens(
 
     expected = [([], ())] * 10
     if use_decode_offload:
-        expected[8] = ([expected_hashes[1]], ([11], [20, 21]))
+        # Default decode_dump_state_on_finish_only=True defers WA to finish.
+        expected[8] = ([expected_hashes[1]], ([11], []))
         assert "req" in connector._async_dump_req_ids
     else:
         assert "req" not in connector._async_dump_req_ids
     assert decode_dumps == expected
+
+    if use_decode_offload:
+        # On request finish, the single final WA snapshot is flushed with dump_fa=False.
+        delay_free, _ = connector.request_finished_all_groups(
+            request, ([10, 11, 12], [20, 21, 22])
+        )
+        assert delay_free is True
+        assert connector.has_pending_block_frees() is True
+        final_meta = connector.build_connector_meta(
+            SimpleNamespace(
+                scheduled_new_reqs=[],
+                scheduled_cached_reqs=SimpleNamespace(
+                    req_ids=[], new_block_ids=[], resumed_from_preemption=[]
+                ),
+                num_scheduled_tokens={},
+                finished_req_ids={"req"},
+                preempted_req_ids=None,
+            )
+        )
+        final_dispatch = final_meta.request_meta["req"]
+        assert final_dispatch.dump_fa is False
+        assert final_dispatch.dump_wa is True
+        assert final_dispatch.dump_wa_tail_only is True
+        assert final_dispatch.dump_keys == [expected_hashes[1]]
+        assert final_dispatch.dump_vllm_block_ids == ([], [20, 21])
+        connector.update_connector_output(
+            SimpleNamespace(kv_connector_worker_meta=None, finished_sending={"req"})
+        )
+        assert connector.has_pending_block_frees() is False
 
 
 def test_fawa_decode_offload_tracks_short_prompt_and_resets_on_rejected_alloc(hma):
@@ -636,9 +669,34 @@ def test_fawa_kv_consumer_skips_lookup_and_offloads_post_prompt_decode_blocks(
     assert step_dump.dump_keys == [expected_hashes[1]]
     assert step_dump.dump_hash_start == 1
     assert step_dump.dump_hash_end == 2
-    assert step_dump.dump_vllm_block_ids == (
-        ([11], [20, 21]) if with_window else ([11],)
-    )
+    assert step_dump.dump_vllm_block_ids == (([11], []) if with_window else ([11],))
+    assert step_dump.dump_wa is False
+
+    if with_window:
+        req.num_computed_tokens = 32
+        delay_free, _ = d_conn.request_finished_all_groups(
+            req, ([10, 11, 12], [20, 21, 22])
+        )
+        assert delay_free is True
+        fin = d_conn.build_connector_meta(
+            SimpleNamespace(
+                scheduled_new_reqs=[],
+                scheduled_cached_reqs=SimpleNamespace(
+                    req_ids=[],
+                    new_block_ids=[],
+                    resumed_from_preemption=[],
+                    num_computed_tokens=[],
+                ),
+                num_scheduled_tokens={},
+                finished_req_ids={"req-v41-pd"},
+                preempted_req_ids=None,
+            )
+        ).request_meta["req-v41-pd"]
+        assert fin.dump_fa is False
+        assert fin.dump_wa is True
+        assert fin.dump_wa_tail_only is True
+        assert fin.dump_keys == [expected_hashes[1]]
+        assert fin.dump_vllm_block_ids == ([], [20, 21])
 
     # kv_consumer with use_decode_offload=False is a clean no-op.
     d_noop = _make_fawa_connector(

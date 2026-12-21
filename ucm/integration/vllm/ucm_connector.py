@@ -1880,16 +1880,6 @@ class UCMDirectConnector(KVConnectorBase_V1):
         self.persist_token_threshold = self.launch_config.get(
             "persist_token_threshold", 0
         )
-        self.decode_dump_step_interval = max(
-            1,
-            int(
-                self.launch_config.get(
-                    "decode_dump_step_interval",
-                    8 if self._is_kv_consumer else 1,
-                )
-            ),
-        )
-        self._decode_dump_cooldown = 0
         self.block_hash_cache_size = max(
             0, int(self.launch_config.get("block_hash_cache_size", 32768))
         )
@@ -1898,6 +1888,19 @@ class UCMDirectConnector(KVConnectorBase_V1):
         )
         self.use_decode_offload = (
             decode_offload_configured and self._supports_decode_offload()
+        )
+        self.decode_dump_step_interval = max(
+            1,
+            int(
+                self.launch_config.get(
+                    "decode_dump_step_interval",
+                    8 if self.use_decode_offload else 1,
+                )
+            ),
+        )
+        self._decode_dump_cooldown = 0
+        self.decode_dump_state_on_finish_only = bool(
+            self.launch_config.get("decode_dump_state_on_finish_only", True)
         )
         if decode_offload_configured and not self.use_decode_offload:
             logger.warning(
@@ -1921,6 +1924,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
         # invalid block ids due to load errors
         self._invalid_block_ids: set[int] = set()
         self._async_dump_req_ids: set[str] = set()
+        self._delay_free_req_ids: set[str] = set()
         self._pending_dump_tasks: list[PendingDumpTask] = []
         # Scheduler-side plans waiting to be included in connector metadata.
         self._pending_async_load_dispatches: dict[str, RequestDispatchMeta] = {}
@@ -2712,12 +2716,13 @@ class UCMDirectConnector(KVConnectorBase_V1):
         requests_meta_get = self.requests_meta.get
         pending_final = getattr(self, "_pending_final_dump_dispatches", None)
         decode_dump_cooldown = getattr(self, "_decode_dump_cooldown", 0)
-        # Coalesce kv_consumer decode dumps across steps to keep most high-rate
-        # decode steps empty; flush immediately when a finished request already
+        step_interval = getattr(self, "decode_dump_step_interval", 1)
+        # Coalesce pure-decode dumps across steps to keep most high-rate decode
+        # steps empty; flush immediately when a finished request already
         # requires a non-empty dispatch this step.
         defer_decode_dumps = (
-            is_kv_consumer
-            and use_decode_offload
+            use_decode_offload
+            and step_interval > 1
             and decode_dump_cooldown > 0
             and not pending_final
         )
@@ -2793,7 +2798,10 @@ class UCMDirectConnector(KVConnectorBase_V1):
                             next_processed = (
                                 prev_processed + num_scheduled_tokens[request_id]
                             )
-                            if defer_decode_dumps:
+                            if (
+                                defer_decode_dumps
+                                and prev_processed >= req_meta.num_token_ids
+                            ):
                                 if new_block_ids:
                                     req_meta.vllm_block_ids.extend(new_block_ids)
                                 req_meta.token_processed = next_processed
@@ -2858,7 +2866,10 @@ class UCMDirectConnector(KVConnectorBase_V1):
                             next_processed = (
                                 prev_processed + num_scheduled_tokens[request_id]
                             )
-                            if defer_decode_dumps:
+                            if (
+                                defer_decode_dumps
+                                and prev_processed >= req_meta.num_token_ids
+                            ):
                                 if new_block_ids:
                                     req_meta.vllm_block_ids.extend(new_block_ids)
                                 req_meta.token_processed = next_processed
@@ -2910,11 +2921,13 @@ class UCMDirectConnector(KVConnectorBase_V1):
                 requests_dispatch_meta.setdefault(req_id, dispatch)
             pending_final.clear()
 
-        step_interval = getattr(self, "decode_dump_step_interval", 1)
-        if is_kv_consumer and use_decode_offload and step_interval > 1:
+        if use_decode_offload and step_interval > 1:
             if defer_decode_dumps:
                 self._decode_dump_cooldown = decode_dump_cooldown - 1
-            elif requests_dispatch_meta:
+            elif any(
+                dispatch.dump_block_ids[0]
+                for dispatch in requests_dispatch_meta.values()
+            ):
                 self._decode_dump_cooldown = step_interval - 1
 
         return UCMConnectorMetadata(
@@ -3316,31 +3329,54 @@ class UCMDirectConnector(KVConnectorBase_V1):
             )
 
     def has_pending_push_work(self) -> bool:
-        """Keep the engine stepping until every pinned dump batch is released."""
-        return bool(self._pinned_dump_batches)
+        """Keep the engine stepping until every pinned or final dump is released."""
+        return bool(self._pinned_dump_batches) or bool(
+            getattr(self, "_pending_final_dump_dispatches", None)
+        )
 
-    def _pin_dump_blocks(self, block_ids: Iterable[int]) -> Optional[int]:
+    def has_pending_block_frees(self) -> bool:
+        """Report async block frees in flight so the scheduler avoids premature preemption."""
+        return (
+            any(blocks for blocks, _ in self._pinned_dump_batches.values())
+            or bool(getattr(self, "_delay_free_req_ids", None))
+            or bool(getattr(self, "_pending_final_dump_dispatches", None))
+        )
+
+    def _pin_dump_blocks(
+        self,
+        block_ids: Iterable[int],
+        *,
+        pre_pinned_blocks: Iterable["KVCacheBlock"] = (),
+    ) -> Optional[int]:
         """Pin recyclable vLLM blocks for one step's async dumps.
 
         Returns a batch id even when ``block_ids`` has no pinnable blocks so
         workers know pinning is active for this step and do not host-wait
-        non-preempted dumps.
+        non-preempted dumps. ``pre_pinned_blocks`` adopts already-touched
+        blocks into the batch without touching them a second time.
         """
         if self._gpu_block_pool is None:
             return None
+        newly_pinned: list["KVCacheBlock"] = []
         pinned_blocks: list["KVCacheBlock"] = []
         seen: set[int] = set()
+        for block in pre_pinned_blocks:
+            if block.is_null or block.block_id in seen:
+                continue
+            seen.add(block.block_id)
+            pinned_blocks.append(block)
         for block_id in block_ids:
             if block_id in seen:
                 continue
             seen.add(block_id)
             block = self._gpu_block_pool.blocks[block_id]
             if not block.is_null:
+                newly_pinned.append(block)
                 pinned_blocks.append(block)
-        if pinned_blocks:
-            self._gpu_block_pool.touch(pinned_blocks)
+        if newly_pinned:
+            self._gpu_block_pool.touch(newly_pinned)
             ucmmetrics.update_stats(
-                {"connector_dump_pinned_blocks_total": float(len(pinned_blocks))}
+                {"connector_dump_pinned_blocks_total": float(len(newly_pinned))}
             )
         dump_batch_id = self._next_dump_batch_id
         self._next_dump_batch_id += 1
@@ -3501,6 +3537,11 @@ class UCMDirectConnector(KVConnectorBase_V1):
         return meta
 
     def update_connector_output(self, connector_output: KVConnectorOutput):
+        finished_sending = getattr(connector_output, "finished_sending", None)
+        if finished_sending:
+            delay_free = getattr(self, "_delay_free_req_ids", None)
+            if delay_free:
+                delay_free.difference_update(finished_sending)
         meta = getattr(connector_output, "kv_connector_worker_meta", None)
         if meta is None:
             return
@@ -3609,9 +3650,17 @@ class UCMDirectConnector(KVConnectorBase_V1):
                             (dump_ucm_block_ids, dump_vllm_block_ids),
                             dump_block_start=start_idx,
                         )
+                        delay_free_reqs = getattr(self, "_delay_free_req_ids", None)
+                        if delay_free_reqs is None:
+                            delay_free_reqs = self._delay_free_req_ids = set()
+                        delay_free_reqs.add(request.request_id)
                         return True, None
 
         if already_async:
+            delay_free_reqs = getattr(self, "_delay_free_req_ids", None)
+            if delay_free_reqs is None:
+                delay_free_reqs = self._delay_free_req_ids = set()
+            delay_free_reqs.add(request.request_id)
             return True, None
         return False, None
 
@@ -5668,6 +5717,10 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
 
     def has_pending_push_work(self) -> bool:
         has_pending = getattr(self.connector, "has_pending_push_work", None)
+        return bool(has_pending()) if has_pending is not None else False
+
+    def has_pending_block_frees(self) -> bool:
+        has_pending = getattr(self.connector, "has_pending_block_frees", None)
         return bool(has_pending()) if has_pending is not None else False
 
     @_record_connector_interface_duration
