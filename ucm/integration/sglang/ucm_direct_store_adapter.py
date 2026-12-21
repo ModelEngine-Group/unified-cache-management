@@ -26,6 +26,127 @@ from ucm.store.ucmstore_v1 import Task, UcmKVStoreBaseV1
 
 logger = logging.getLogger(__name__)
 
+_GIB = 1 << 30
+_DEFAULT_CACHE_CAPACITY_GIB_PER_RANK = {
+    "A2": 20,
+    "A3": 10,
+    "A5": 40,
+    "CUDA": 20,
+}
+_DEFAULT_CACHE_FALLBACK_GIB_PER_RANK = 20
+_DEFAULT_LOAD_EXCLUSIVE_BUFFER_NUMBER = 1024
+
+
+def _ceil_div(numerator: int, denominator: int) -> int:
+    return (numerator + denominator - 1) // denominator
+
+
+def _classify_ascend_device_family(value: object) -> str | None:
+    if type(value) is int:
+        if 220 <= value <= 225:
+            return "A2"
+        if 250 <= value <= 256:
+            return "A3"
+        if value == 260:
+            return "A5"
+        return None
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if "ascend950" in normalized or "950" in normalized:
+            return "A5"
+        if "910_93" in normalized or "910c" in normalized:
+            return "A3"
+        if "910b" in normalized:
+            return "A2"
+        if normalized in ("a2", "a3", "a5"):
+            return normalized.upper()
+    return None
+
+
+def _get_cache_device_family(device_id: int = 0) -> str:
+    """Detect the accelerator family using SGLang/PyTorch runtime info only."""
+    sglang_is_npu = False
+    sglang_is_cuda = False
+    try:
+        from sglang.srt.utils import is_cuda, is_npu
+
+        sglang_is_npu = bool(is_npu())
+        sglang_is_cuda = bool(is_cuda())
+    except Exception:
+        pass
+
+    npu_mod = None
+    try:
+        import torch_npu  # type: ignore[import-not-found]
+
+        candidate = getattr(torch_npu, "npu", None)
+        if candidate is not None and (
+            sglang_is_npu or getattr(candidate, "is_available", lambda: True)()
+        ):
+            npu_mod = candidate
+    except Exception:
+        pass
+    if npu_mod is None:
+        try:
+            import torch
+
+            candidate = getattr(torch, "npu", None)
+            if candidate is not None and (
+                sglang_is_npu or getattr(candidate, "is_available", lambda: False)()
+            ):
+                npu_mod = candidate
+        except Exception:
+            pass
+
+    if npu_mod is not None or sglang_is_npu:
+        if npu_mod is not None:
+            for getter in (
+                lambda: npu_mod.get_soc_version(),
+                lambda: npu_mod.get_device_name(device_id),
+                lambda: npu_mod.get_device_name(),
+            ):
+                try:
+                    family = _classify_ascend_device_family(getter())
+                    if family is not None:
+                        return family
+                except Exception:
+                    continue
+        return "unknown"
+
+    if sglang_is_cuda:
+        return "CUDA"
+
+    try:
+        import torch
+
+        cuda_mod = getattr(torch, "cuda", None)
+        if cuda_mod is not None and cuda_mod.is_available():
+            return "CUDA"
+    except Exception:
+        pass
+
+    return "unknown"
+
+
+@dataclass(frozen=True)
+class _PreparedGroupRegistration:
+    group: str
+    members: tuple[UcmPoolMetadata, ...]
+    page_size: int
+    schema: tuple[tuple[int, int], ...]
+    device_buffers: tuple[tuple[int, int], ...]
+    layer_tensor_size_list: tuple[int, ...]
+    layer_shard_size: int
+
+
+@dataclass(frozen=True)
+class _GroupCachePlan:
+    device_family: str
+    source: str
+    per_rank_gib: int
+    local_rank_size: int
+    capacity_gib: int
+
 
 @dataclass(frozen=True)
 class UcmPoolMetadata:
@@ -103,6 +224,14 @@ class _PreparedPipelineTransfer:
             self.store.Dump(ids, indexes, addresses, prerequisite_handle)
         )
 
+    def dump_layer(
+        self, shard_index: int, addresses: np.ndarray, prerequisite_handle: int
+    ) -> Task:
+        indexes = np.full(self.page_count, shard_index, dtype=np.uint64)
+        return self.task_type(
+            self.store.Dump(self.ids, indexes, addresses, prerequisite_handle)
+        )
+
 
 @dataclass(frozen=True)
 class _PreparedStoreTransfer:
@@ -169,6 +298,8 @@ class UcmDirectStoreAdapter:
         self._pool_metadata: dict[str, UcmPoolMetadata] = {}
         self._backend_paths_by_group: dict[str, list[str]] = {}
         self._gc_capacity_by_group: dict[str, int] = {}
+        self._cache_capacity_by_group: dict[str, int] = {}
+        self._cache_plan_by_group: dict[str, _GroupCachePlan] = {}
         self._store_lock = threading.Lock()
 
     @classmethod
@@ -219,6 +350,90 @@ class UcmDirectStoreAdapter:
         }
         return adapter
 
+    def _uses_stock_cache_pipeline(self) -> bool:
+        if self._connector_name != "UcmPipelineStore" or self._module_path:
+            return False
+        pipeline = self._store_config.get("store_pipeline")
+        return isinstance(pipeline, str) and "Cache" in pipeline.split("|")
+
+    def _cache_local_rank_size(self) -> int:
+        if self._identity.get("rank_replicated", False):
+            raw = self._identity.get("cache_local_rank_size")
+            if raw is None:
+                raw = self._identity.get("tp_size", 1)
+            rank_count = int(raw)
+        else:
+            rank_count = 1
+        if rank_count <= 0:
+            raise ValueError(f"Invalid Cache local_rank_size={rank_count}.")
+        return rank_count
+
+    def _load_exclusive_buffer_number(self) -> int:
+        raw = self._store_config.get(
+            "cache_load_exclusive_buffer_number",
+            _DEFAULT_LOAD_EXCLUSIVE_BUFFER_NUMBER,
+        )
+        if raw is None:
+            return _DEFAULT_LOAD_EXCLUSIVE_BUFFER_NUMBER
+        if type(raw) is not int or raw < 0:
+            raise ValueError(
+                "cache_load_exclusive_buffer_number must be a non-negative integer, "
+                f"got {raw!r}."
+            )
+        return raw
+
+    def _resolve_cache_per_rank_capacity(self) -> tuple[int, str, str]:
+        device_id = int(self._identity.get("device_id", 0))
+        device_family = _get_cache_device_family(device_id)
+        configured = self._store_config.get("cache_rank_capacity_gb", None)
+        if configured is None:
+            capacity = _DEFAULT_CACHE_CAPACITY_GIB_PER_RANK.get(
+                device_family, _DEFAULT_CACHE_FALLBACK_GIB_PER_RANK
+            )
+            return capacity, "default", device_family
+        if type(configured) is not int or configured < 1:
+            raise ValueError(
+                "cache_rank_capacity_gb must be a positive integer, "
+                f"got {configured!r}."
+            )
+        return configured, "configured", device_family
+
+    @staticmethod
+    def _group_weights(by_group: dict[str, list[UcmPoolMetadata]]) -> dict[str, int]:
+        weights: dict[str, int] = {}
+        for group, members in sorted(by_group.items()):
+            ordered_members = sorted(
+                members, key=lambda item: getattr(item, "name", "")
+            )
+            pages = ordered_members[0].capacity_pages
+            block_bytes = sum(
+                int(size)
+                for member in ordered_members
+                for _, schema in member.layer_schemas
+                for size, _ in schema
+            )
+            weights[group] = pages * block_bytes
+        return weights
+
+    @staticmethod
+    def _allocate_weighted_budget(
+        total: int, weights: dict[str, int], *, budget_name: str
+    ) -> dict[str, int]:
+        weight_total = sum(weights.values())
+        if weight_total <= 0 or any(weight < 0 for weight in weights.values()):
+            raise ValueError(
+                f"Cannot split {budget_name}: Store groups have no positive "
+                "estimated pool capacity. Check pool capacity_pages and layer_schemas."
+            )
+        capacities = {
+            group: total * weight // weight_total for group, weight in weights.items()
+        }
+        leftover = total - sum(capacities.values())
+        order = sorted(weights, key=lambda g: (-(total * weights[g] % weight_total), g))
+        for group in order[:leftover]:
+            capacities[group] += 1
+        return capacities
+
     def _estimate_gc_capacities(
         self, by_group: dict[str, list[UcmPoolMetadata]]
     ) -> dict[str, int]:
@@ -230,29 +445,10 @@ class UcmDirectStoreAdapter:
         if not total or not by_group:
             return {}
 
-        weights: dict[str, int] = {}
-        for group, members in sorted(by_group.items()):
-            pages = members[0].capacity_pages
-            block_bytes = sum(
-                int(size)
-                for member in members
-                for _, schema in member.layer_schemas
-                for size, _ in schema
-            )
-            weights[group] = pages * block_bytes
-        weight_total = sum(weights.values())
-        if weight_total <= 0:
-            raise ValueError(
-                "Cannot split posix_capacity_gb: Store groups have no positive "
-                "estimated pool capacity. Check pool capacity_pages and layer_schemas."
-            )
-        capacities = {
-            group: total * weight // weight_total for group, weight in weights.items()
-        }
-        leftover = total - sum(capacities.values())
-        order = sorted(weights, key=lambda g: (-(total * weights[g] % weight_total), g))
-        for group in order[:leftover]:
-            capacities[group] += 1
+        weights = self._group_weights(by_group)
+        capacities = self._allocate_weighted_budget(
+            total, weights, budget_name="posix_capacity_gb"
+        )
         for group in weights:
             logger.info(
                 "SGLang UCM GC capacity group=%s estimated_bytes=%d capacity_gb=%d",
@@ -261,6 +457,140 @@ class UcmDirectStoreAdapter:
                 capacities[group],
             )
         return capacities
+
+    @staticmethod
+    def _store_suffix(
+        pool_names: set[str], tensor_size_list: tuple[int, ...]
+    ) -> str | None:
+        if pool_names == {"swa"}:
+            return f"swa{len(tensor_size_list)}"
+        if "deepseek_v4_c1" in pool_names:
+            return "c1"
+        if "deepseek_v4_c2" in pool_names:
+            return "c2"
+        return None
+
+    def _plan_cache_capacities(
+        self,
+        by_group: dict[str, list[UcmPoolMetadata]],
+        shard_sizes_by_group: dict[str, int],
+    ) -> tuple[dict[str, int], dict[str, _GroupCachePlan]]:
+        """Plan per-group Cache2 domain capacities from the worker's per-rank budget."""
+        if not self._uses_stock_cache_pipeline() or not by_group:
+            return {}, {}
+
+        per_rank_gib, source, device_family = self._resolve_cache_per_rank_capacity()
+        if self._store_config.get("cache_buffer_capacity_gb") is not None:
+            logger.warning(
+                "cache_buffer_capacity_gb is deprecated and ignored; configure "
+                "per-rank capacity with cache_rank_capacity_gb instead "
+                "(using %dGiB(%s) per rank).",
+                per_rank_gib,
+                source,
+            )
+        rank_count = self._cache_local_rank_size()
+        load_reserve = self._load_exclusive_buffer_number()
+        domain_budget = per_rank_gib * rank_count
+
+        # Match Cache2's global_config.h domain slot minimum and cache_buffer.h
+        # per-rank load-reserve minimum so every group starts cleanly.
+        domain_min_slots = max(1024, 2 * load_reserve)
+        per_rank_min_slots = _ceil_div(load_reserve, rank_count) + 1
+        min_slots = max(domain_min_slots, rank_count * per_rank_min_slots)
+
+        min_by_group: dict[str, int] = {}
+        for group in sorted(by_group):
+            shard_size = shard_sizes_by_group[group]
+            if shard_size <= 0:
+                raise ValueError(f"UCM store group {group} has no valid fragments.")
+            min_by_group[group] = _ceil_div(min_slots * shard_size, _GIB)
+
+        min_total = sum(min_by_group.values())
+        if domain_budget < min_total:
+            required_per_rank = _ceil_div(min_total, rank_count)
+            group_mins = ", ".join(
+                f"{group}={min_gib} GiB" for group, min_gib in min_by_group.items()
+            )
+            raise ValueError(
+                f"Cache domain budget {domain_budget} GiB "
+                f"(cache_rank_capacity_gb={per_rank_gib}, "
+                f"local_rank_size={rank_count}) is smaller than the minimum "
+                f"required total {min_total} GiB across Store groups "
+                f"({group_mins}). Set cache_rank_capacity_gb to at "
+                f"least {required_per_rank} GiB."
+            )
+
+        remaining = domain_budget - min_total
+        if remaining == 0:
+            capacities = dict(min_by_group)
+        else:
+            weights = self._group_weights(by_group)
+            extra = self._allocate_weighted_budget(
+                remaining,
+                weights,
+                budget_name="cache_rank_capacity_gb",
+            )
+            capacities = {
+                group: min_by_group[group] + extra[group] for group in min_by_group
+            }
+
+        plans = {
+            group: _GroupCachePlan(
+                device_family=device_family,
+                source=source,
+                per_rank_gib=per_rank_gib,
+                local_rank_size=rank_count,
+                capacity_gib=capacities[group],
+            )
+            for group in min_by_group
+        }
+        return capacities, plans
+
+    @staticmethod
+    def _prepare_group_registration(
+        group: str, members: list[UcmPoolMetadata]
+    ) -> _PreparedGroupRegistration:
+        ordered_members = tuple(sorted(members, key=lambda item: item.name))
+        schemas_by_member = {
+            member.name: dict(member.layer_schemas) for member in ordered_members
+        }
+        layer_sets = {tuple(schemas) for schemas in schemas_by_member.values()}
+        if len(layer_sets) != 1:
+            raise ValueError("inconsistent logical layers")
+        layers = next(iter(layer_sets), ())
+        if not layers:
+            raise ValueError("no logical layers")
+        page_sizes = {member.page_size for member in ordered_members}
+        if len(page_sizes) != 1:
+            raise ValueError(f"inconsistent page sizes: {sorted(page_sizes)}")
+        schema = tuple(
+            (int(size), 0)
+            for layer in layers
+            for member in ordered_members
+            for size, _ in schemas_by_member[member.name][layer]
+        )
+        device_buffers = tuple(
+            dict.fromkeys(
+                buffer for member in ordered_members for buffer in member.device_buffers
+            )
+        )
+        if not device_buffers:
+            raise ValueError("no device buffers")
+        layer_tensor_size_list = tuple(
+            int(size)
+            for member in ordered_members
+            for size, _ in schemas_by_member[member.name][layers[0]]
+        )
+        layer_shard_size = sum(layer_tensor_size_list)
+        return _PreparedGroupRegistration(
+            group=group,
+            members=ordered_members,
+            page_size=next(iter(page_sizes)),
+            schema=schema,
+            device_buffers=device_buffers,
+            layer_tensor_size_list=layer_tensor_size_list,
+            layer_shard_size=layer_shard_size,
+        )
 
     @_record_interface_duration
     def register_device_pools(self, pools: list[UcmPoolMetadata]) -> None:
@@ -274,36 +604,33 @@ class UcmDirectStoreAdapter:
         by_group: dict[str, list[UcmPoolMetadata]] = {}
         for pool in self._pool_metadata.values():
             by_group.setdefault(pool.store_group, []).append(pool)
-        self._gc_capacity_by_group = self._estimate_gc_capacities(by_group)
-        self._backend_paths_by_group = self._prepare_backend_paths(by_group)
+        suffixes: set[str] = set()
+        prepared_groups: list[_PreparedGroupRegistration] = []
+        shard_sizes_by_group: dict[str, int] = {}
         for group, members in by_group.items():
             try:
-                ordered_members = sorted(members, key=lambda item: item.name)
-                schemas_by_member = {
-                    member.name: dict(member.layer_schemas) for member in members
-                }
-                layer_sets = {tuple(schemas) for schemas in schemas_by_member.values()}
-                if len(layer_sets) != 1:
-                    raise ValueError("inconsistent logical layers")
-                layers = next(iter(layer_sets), ())
-                if not layers:
-                    raise ValueError("no logical layers")
-                page_sizes = {member.page_size for member in members}
-                if len(page_sizes) != 1:
-                    raise ValueError(f"inconsistent page sizes: {sorted(page_sizes)}")
-                schema = tuple(
-                    (int(size), 0)
-                    for layer in layers
-                    for member in ordered_members
-                    for size, _ in schemas_by_member[member.name][layer]
+                prepared = self._prepare_group_registration(group, members)
+            except Exception:
+                logger.exception(
+                    "Failed to register UCM pool group=%s source=%s pools=%s.",
+                    group,
+                    members[0].source_pool,
+                    [member.pool_name for member in members],
                 )
-                device_buffers = tuple(
-                    dict.fromkeys(
-                        buffer for member in members for buffer in member.device_buffers
-                    )
-                )
-                if not device_buffers:
-                    raise ValueError("no device buffers")
+                raise
+            prepared_groups.append(prepared)
+            shard_sizes_by_group[group] = prepared.layer_shard_size
+
+        self._gc_capacity_by_group = self._estimate_gc_capacities(by_group)
+        self._cache_capacity_by_group, self._cache_plan_by_group = (
+            self._plan_cache_capacities(by_group, shard_sizes_by_group)
+        )
+        self._backend_paths_by_group = self._prepare_backend_paths(by_group)
+
+        for prepared in prepared_groups:
+            group = prepared.group
+            members = prepared.members
+            try:
                 logger.info(
                     "UCM register pool group=%s source=%s pools=%s page_size=%d "
                     "tensors=%d page_block_bytes=%d buffers=%d "
@@ -311,24 +638,25 @@ class UcmDirectStoreAdapter:
                     group,
                     members[0].source_pool,
                     [member.pool_name for member in members],
-                    next(iter(page_sizes)),
-                    len(schema),
-                    sum(size for size, _ in schema),
-                    len(device_buffers),
-                    sum(size for _, size in device_buffers),
+                    prepared.page_size,
+                    len(prepared.schema),
+                    sum(size for size, _ in prepared.schema),
+                    len(prepared.device_buffers),
+                    sum(size for _, size in prepared.device_buffers),
                 )
-                layer_tensor_size_list = tuple(
-                    size
-                    for member in ordered_members
-                    for size, _ in schemas_by_member[member.name][layers[0]]
-                )
-                layer_shard_size = sum(layer_tensor_size_list)
+                pool_names = {member.pool_name for member in members}
+                suffix = self._store_suffix(pool_names, prepared.layer_tensor_size_list)
+                if suffix is not None:
+                    if suffix in suffixes:
+                        raise ValueError(f"Duplicate Store suffix {suffix} for {group}")
+                    suffixes.add(suffix)
                 self._ensure_store_schema(
                     group,
-                    schema,
-                    device_buffers,
-                    shard_size=layer_shard_size,
-                    tensor_size_list=layer_tensor_size_list,
+                    prepared.schema,
+                    prepared.device_buffers,
+                    shard_size=prepared.layer_shard_size,
+                    tensor_size_list=prepared.layer_tensor_size_list,
+                    suffix=suffix,
                 )
             except Exception:
                 logger.exception(
@@ -436,6 +764,7 @@ class UcmDirectStoreAdapter:
         *,
         shard_size: int,
         tensor_size_list: tuple[int, ...],
+        suffix: str | None = None,
     ) -> UcmKVStoreBaseV1:
         with self._store_lock:
             existing_schema = self._schemas.get(store_group)
@@ -473,6 +802,12 @@ class UcmDirectStoreAdapter:
                 store_config["posix_capacity_gb"] = self._gc_capacity_by_group[
                     store_group
                 ]
+            cache_plan = self._cache_plan_by_group.get(store_group)
+            if store_group in self._cache_capacity_by_group:
+                store_config.pop("cache_rank_capacity_gb", None)
+                store_config["cache_buffer_capacity_gb"] = (
+                    self._cache_capacity_by_group[store_group]
+                )
             store_config["storage_backends"] = list(
                 self._backend_paths_by_group[store_group]
             )
@@ -488,6 +823,8 @@ class UcmDirectStoreAdapter:
                 tensor_size_list=tuple(tensor_size_list),
                 block_size=payload_size,
             )
+            if suffix is not None:
+                store_config["unique_id"] += f"_{suffix}"
             store_config["tensor_layout"] = "sglang_l1"
             store_config["tensor_size_list"] = tensor_size_list
             # CacheStore treats a scalar tensor_size as higher priority than
@@ -521,14 +858,21 @@ class UcmDirectStoreAdapter:
             ]
             store_config["gpu_kv_buffer_sizes"] = [size for _, size in device_buffers]
             store_config["local_rank_size"] = (
-                int(
-                    self._identity.get(
-                        "cache_local_rank_size", self._identity.get("tp_size", 1)
-                    )
-                )
-                if self._identity.get("rank_replicated", False)
-                else 1
+                cache_plan.local_rank_size
+                if cache_plan is not None
+                else self._cache_local_rank_size()
             )
+            if cache_plan is not None:
+                logger.info(
+                    "Cache capacity: platform=%s per_rank=%dGiB(%s) local_ranks=%d "
+                    "store=%s capacity=%dGiB",
+                    cache_plan.device_family,
+                    cache_plan.per_rank_gib,
+                    cache_plan.source,
+                    cache_plan.local_rank_size,
+                    store_group,
+                    cache_plan.capacity_gib,
+                )
             logger.info(
                 "Creating SGLang UCM Store group=%s fragments=%d "
                 "page_shard_bytes=%d page_block_bytes=%d layers=%d buffers=%d.",
@@ -748,7 +1092,7 @@ class UcmDirectStoreAdapter:
                 layout = self._transfer_layout(transfer)
                 addresses = transfer.addresses
                 if addresses is None:
-                    if is_offload or transfer.address_builder is None:
+                    if transfer.address_builder is None:
                         raise ValueError("address/schema mismatch")
                 elif (
                     not isinstance(addresses, np.ndarray)
@@ -786,15 +1130,63 @@ class UcmDirectStoreAdapter:
                 raise
         return prepared
 
+    def _prepare_layer_transfers(
+        self, transfers: list[UcmLayerTransfer], *, is_offload: bool
+    ) -> dict[int, list[_PreparedStoreTransfer]]:
+        by_layer: dict[int, list[_PreparedStoreTransfer]] = {}
+        for item in self._prepare_transfers(transfers, is_offload=is_offload):
+            for layer in item.shards_by_layer:
+                by_layer.setdefault(layer, []).append(item)
+        return by_layer
+
     @_record_interface_duration
     def prepare_load(
         self, transfers: list[UcmLayerTransfer]
     ) -> dict[int, list[_PreparedStoreTransfer]]:
-        by_layer: dict[int, list[_PreparedStoreTransfer]] = {}
-        for item in self._prepare_transfers(transfers, is_offload=False):
-            for layer in item.shards_by_layer:
-                by_layer.setdefault(layer, []).append(item)
-        return by_layer
+        return self._prepare_layer_transfers(transfers, is_offload=False)
+
+    def prepare_offload(
+        self, transfers: list[UcmLayerTransfer]
+    ) -> dict[int, list[_PreparedStoreTransfer]]:
+        return self._prepare_layer_transfers(transfers, is_offload=True)
+
+    def submit_prepared_offload_layer(
+        self,
+        prepared: dict[int, list[_PreparedStoreTransfer]],
+        logical_layer: int,
+        prerequisite_handle: int = 0,
+    ) -> tuple[list[_StoreTask], Exception | None]:
+        tasks = []
+        for item in prepared.get(logical_layer, ()):
+            transfer = item.transfer
+            try:
+                for shard in item.shards_by_layer[logical_layer]:
+                    addresses = (
+                        transfer.address_builder(shard)
+                        if transfer.address_builder is not None
+                        else transfer.addresses[shard]
+                    )
+                    if item.prepared_io is not None:
+                        task = item.prepared_io.dump_layer(
+                            shard, addresses, prerequisite_handle
+                        )
+                    else:
+                        options = (
+                            {"prerequisite_handle": prerequisite_handle}
+                            if prerequisite_handle
+                            else {}
+                        )
+                        task = item.store.dump_data(
+                            item.block_ids,
+                            [shard] * len(item.block_ids),
+                            addresses,
+                            **options,
+                        )
+                    tasks.append(_StoreTask(item.store, task, addresses))
+            except Exception as error:  # noqa: BLE001
+                # The waiter owns any handles already submitted for this layer.
+                return tasks, error
+        return tasks, None
 
     def _submit_dump(
         self,

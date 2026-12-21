@@ -32,7 +32,9 @@ def load_cpu_module(relative_path, **bindings):
     return module
 
 
-cache_config = load_cpu_module("ucm/integration/vllm/cache_config.py")
+cache_config = load_cpu_module(
+    "ucm/integration/vllm/cache_config.py", get_cache_device_family=lambda: "unknown"
+)
 
 
 def connector_type():
@@ -159,16 +161,14 @@ def test_native_cache_tests_cover_partitioned_implementation():
 )
 def test_cache2_applies_capacity_and_numa_on_all_platforms(platform, monkeypatch):
     monkeypatch.setenv("PLATFORM", platform)
-    config = {"cache_buffer_capacity_gb": 128, "share_buffer_enable": True}
+    config = {"local_rank_size": 8, "cache_rank_capacity_gb": 8}
     device = Mock()
     device.get_numa_node.return_value = 3
-    cache_config.configure_cache_capacity(
-        config, vllm_config(data_parallel_size_local=2)
-    )
+    cache_config.configure_cache_capacity(config)
     cache_config.configure_cache_numa(config, device, 0)
     assert config == {
         "cache_buffer_capacity_gb": 64,
-        "share_buffer_enable": True,
+        "local_rank_size": 8,
         "cache_detected_numa_node": 3,
         "cache_fallback_numa_rank": 0,
     }
@@ -184,6 +184,8 @@ def parallel(**kwargs):
                 "local_world_size": 8,
                 "tensor_parallel_size": 8,
                 "pipeline_parallel_size": 1,
+                "rank": 0,
+                "data_parallel_rank": 0,
                 "data_parallel_rank_local": 0,
                 "data_parallel_size_local": 1,
             },
@@ -198,81 +200,128 @@ def vllm_config(*, is_moe=True, **parallel_kwargs):
     )
 
 
-@pytest.mark.parametrize("shared", [False, True])
-@pytest.mark.parametrize("dp_size", [1, 2, 4])
-def test_cache_capacity_is_a_node_budget_for_gqa_and_mla(shared, dp_size):
-    config = {"cache_buffer_capacity_gb": 128, "share_buffer_enable": shared}
-    cache_config.configure_cache_capacity(
-        config, vllm_config(data_parallel_size_local=dp_size)
-    )
-    assert config["cache_buffer_capacity_gb"] == 128 // dp_size
-    assert config["cache_buffer_capacity_gb"] * dp_size == 128
-    cache_config.logger.warning_once.assert_not_called()
-
-
-@pytest.mark.parametrize("shared", [False, True])
-def test_cache_capacity_uses_160gb_default_before_dp_division(shared):
-    config = {"share_buffer_enable": shared}
-    cache_config.configure_cache_capacity(
-        config, vllm_config(data_parallel_size_local=2)
-    )
-    assert config["cache_buffer_capacity_gb"] == 160 // 2
-
-
-def test_cache_capacity_rounds_down_without_exceeding_node_budget():
-    config = {"cache_buffer_capacity_gb": 128}
-    cache_config.configure_cache_capacity(
-        config, vllm_config(data_parallel_size_local=3)
-    )
-    assert config["cache_buffer_capacity_gb"] == 42
-
-
-def test_cache_capacity_zero_keeps_cpp_default_before_dp_division():
-    config = {"cache_buffer_capacity_gb": 0, "share_buffer_enable": True}
-    cache_config.configure_cache_capacity(
-        config, vllm_config(data_parallel_size_local=2)
-    )
-    assert config["cache_buffer_capacity_gb"] == 80
-
-
-def test_hybrid_lb_uses_local_dp_size_not_global_dp_size():
-    config = {"cache_buffer_capacity_gb": 128}
-    cache_config.configure_cache_capacity(
-        config,
-        vllm_config(
-            data_parallel_size=8,
-            data_parallel_size_local=2,
-            data_parallel_hybrid_lb=True,
-        ),
-    )
-    assert config["cache_buffer_capacity_gb"] == 64
-    cache_config.logger.warning_once.assert_not_called()
-
-
-@pytest.mark.parametrize("stores", [1, 2])
 @pytest.mark.parametrize(
-    "launch",
+    "family,ranks,capacity",
     [
-        {"data_parallel_external_lb": True, "data_parallel_size_local": 4},
-        {"distributed_executor_backend": "external_launcher"},
-        {"is_moe": False},
-        {"is_moe": False, "data_parallel_size_local": 4},
+        ("A2", 8, 160),
+        ("A3", 16, 160),
+        ("A5", 8, 320),
+        ("CUDA", 8, 160),
+        ("unknown", 4, 80),
     ],
 )
-def test_independent_dp_keeps_per_replica_budget_and_warns(stores, launch):
-    config = {"cache_buffer_capacity_gb": 40}
-    cache_config.configure_cache_capacity(
-        config,
-        vllm_config(**launch),
-        stores_per_dp=stores,
-    )
-    assert config["cache_buffer_capacity_gb"] == 40 // stores
+@pytest.mark.parametrize("explicit_none", [False, True])
+def test_cache_capacity_uses_device_default_and_warns_on_old_key(
+    family, ranks, capacity, explicit_none, monkeypatch
+):
+    monkeypatch.setattr(cache_config, "get_cache_device_family", lambda: family)
+    config = {"local_rank_size": ranks, "cache_buffer_capacity_gb": "obsolete"}
+    if explicit_none:
+        config["cache_rank_capacity_gb"] = None
+
+    cache_config.configure_cache_capacity(config)
+
+    assert config["cache_buffer_capacity_gb"] == capacity
+    assert "cache_rank_capacity_gb" not in config
     cache_config.logger.warning_once.assert_called_once()
-    message = cache_config.logger.warning_once.call_args.args[0]
-    assert "Qwen3.8-27B" in message
-    assert "--data-parallel-rank" in message
-    assert "Cache capacity in GiB per DP replica" in message
-    assert "160 / the number of DP replicas on this node" in message
+    fmt, *args = cache_config.logger.warning_once.call_args.args
+    warning = fmt % tuple(args)
+    assert "cache_buffer_capacity_gb" in warning
+    assert "cache_rank_capacity_gb" in warning
+    assert (
+        f"({capacity // ranks}GiB(default)" in warning
+        or f"using {capacity // ranks}GiB(default)" in warning
+    )
+
+    cache_config.logger.warning_once.reset_mock()
+    clean_config = {"local_rank_size": ranks}
+    cache_config.configure_cache_capacity(clean_config)
+    assert clean_config["cache_buffer_capacity_gb"] == capacity
+    cache_config.logger.warning_once.assert_not_called()
+
+
+def test_cache_capacity_depends_on_domain_workers():
+    config = {"local_rank_size": 2, "cache_rank_capacity_gb": 10}
+    cache_config.configure_cache_capacity(config)
+    assert config["cache_buffer_capacity_gb"] == 20
+
+
+@pytest.mark.parametrize("capacity", [True, False, 0, -1, 2.0, "10"])
+def test_cache_capacity_rejects_invalid_per_rank_values(capacity):
+    config = {"local_rank_size": 4, "cache_rank_capacity_gb": capacity}
+    with pytest.raises(ValueError, match="cache_rank_capacity_gb must be an integer"):
+        cache_config.configure_cache_capacity(config)
+
+
+@pytest.mark.parametrize("store", ["FA", "WA"])
+def test_fawa_requires_at_least_two_gib_per_rank(store):
+    config = {"local_rank_size": 4, "cache_rank_capacity_gb": 1}
+    with pytest.raises(ValueError, match=f"integer >= 2 for the {store} store"):
+        cache_config.configure_cache_capacity(config, store=store)
+
+
+@pytest.mark.parametrize("family", ["A2", "A3", "A5", "CUDA", "unknown"])
+@pytest.mark.parametrize("explicit_none", [False, True])
+def test_ec_capacity_defaults_to_three_gib_on_all_devices(
+    family, explicit_none, monkeypatch
+):
+    monkeypatch.setattr(cache_config, "get_cache_device_family", lambda: family)
+    config = {
+        "local_rank_size": 4,
+        "unique_id": "engine.ec.dp0",
+        "device_id": 0,
+        "cache_buffer_capacity_gb": 160,
+    }
+    if explicit_none:
+        config["cache_rank_capacity_gb"] = None
+    cache_config.configure_cache_capacity(config, store="EC")
+
+    assert config["cache_buffer_capacity_gb"] == 12
+    fmt, *args = cache_config.logger.info.call_args.args
+    message = fmt % tuple(args)
+    assert message == (
+        f"Cache capacity: platform={family} per_rank=3GiB(default) "
+        "local_ranks=4 store=EC capacity=12GiB"
+    )
+    cache_config.logger.warning_once.assert_called_once()
+
+
+@pytest.mark.parametrize("store,capacity", [("KV", 60), ("FA", 32), ("WA", 28)])
+def test_cache_capacity_applies_fawa_split_before_multiplying(store, capacity):
+    config = {"local_rank_size": 4, "cache_rank_capacity_gb": 15}
+    cache_config.configure_cache_capacity(config, store=store)
+    assert config["cache_buffer_capacity_gb"] == capacity
+
+
+@pytest.mark.parametrize(
+    "device_id,pipeline,logged",
+    [
+        (5, "Cache|Posix", True),
+        (5, None, True),
+        (5, "", True),
+        (-1, "Cache|Posix", False),
+        (5, "Posix", False),
+    ],
+)
+def test_cache_capacity_logs_worker_identity_and_domain_budget(
+    device_id, pipeline, logged
+):
+    config = {
+        "local_rank_size": 4,
+        "cache_rank_capacity_gb": 15,
+        "unique_id": "engine_pp1",
+        "device_id": device_id,
+        "store_pipeline": pipeline,
+    }
+    cache_config.configure_cache_capacity(config, store="WA")
+    if logged:
+        fmt, *args = cache_config.logger.info.call_args.args
+        assert fmt % tuple(args) == (
+            "Cache capacity: platform=unknown per_rank=15GiB(configured) "
+            "local_ranks=4 store=WA capacity=28GiB"
+        )
+    else:
+        cache_config.logger.info.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -335,70 +384,6 @@ def test_posix_gc_owner_uses_original_dp_index(role, dp_index, owner):
         assert config["posix_gc_enable"] is owner
 
 
-@pytest.mark.parametrize("dp_size", [0, -1])
-def test_invalid_local_dp_size_is_rejected(dp_size):
-    with pytest.raises(ValueError, match="Invalid Cache capacity partition"):
-        cache_config.configure_cache_capacity(
-            {"cache_buffer_capacity_gb": 128},
-            vllm_config(data_parallel_size_local=dp_size),
-        )
-
-
-def test_tiny_capacity_does_not_round_to_zero_and_activate_cpp_default():
-    with pytest.raises(ValueError, match="set at least 4GB"):
-        cache_config.configure_cache_capacity(
-            {"cache_buffer_capacity_gb": 2},
-            vllm_config(data_parallel_size_local=2),
-            stores_per_dp=2,
-        )
-
-
-@pytest.mark.parametrize(
-    "hma,capacity,dp_size,is_moe,expected",
-    [
-        (False, 128, 2, True, 64),
-        (False, None, 2, True, 80),
-        (False, 0, 2, True, 80),
-        (True, 128, 2, True, 32),
-        (True, None, 8, True, 10),
-        (True, 160, 8, True, 10),
-        (True, 0, 8, True, 10),
-        (False, 40, 1, False, 40),
-        (True, 40, 1, False, 20),
-    ],
-)
-@pytest.mark.parametrize("shared", [False, True])
-def test_connector_capacity_hooks_divide_dp_and_fawa_once(
-    hma, capacity, dp_size, is_moe, expected, shared
-):
-    relative = "hma_connector.py" if hma else "ucm_connector.py"
-    path = ROOT / "ucm/integration/vllm" / relative
-    source = ast.parse(path.read_text(encoding="utf-8"))
-    method = next(
-        node
-        for node in ast.walk(source)
-        if isinstance(node, ast.FunctionDef)
-        and node.name == "_set_default_shm_buffer_capacity"
-    )
-    namespace = {
-        "Any": object,
-        "configure_cache_capacity": cache_config.configure_cache_capacity,
-    }
-    exec(
-        compile(ast.Module(body=[method], type_ignores=[]), str(path), "exec"),
-        namespace,
-    )
-    connector = NS(
-        _vllm_config=vllm_config(is_moe=is_moe, data_parallel_size_local=dp_size)
-    )
-    config = {"share_buffer_enable": shared}
-    if capacity is not None:
-        config["cache_buffer_capacity_gb"] = capacity
-    namespace[method.name](connector, config)
-    assert config["cache_buffer_capacity_gb"] == expected
-    assert cache_config.logger.warning_once.called is (not is_moe)
-
-
 @pytest.mark.parametrize("world,local,count", [(8, 8, 8), (16, 8, 8), (8, 16, 8)])
 def test_cache_domain_counts_only_local_workers(world, local, count):
     assert (
@@ -430,8 +415,7 @@ def npu_device(monkeypatch):
     platforms = ModuleType("vllm.platforms")
     platforms.current_platform = NS(visible_device_id_to_physical_device_id=Mock())
     ascend_utils = ModuleType("vllm_ascend.utils")
-    ascend_utils.AscendDeviceType = NS(A5="A5")
-    ascend_utils.get_ascend_device_type = Mock(return_value="A5")
+    ascend_utils.get_ascend_device_type = Mock(return_value=NS(name="A5"))
     torch = ModuleType("torch")
     torch.device = object
     monkeypatch.setitem(sys.modules, "torch", torch)
@@ -441,6 +425,49 @@ def npu_device(monkeypatch):
     monkeypatch.setitem(sys.modules, "vllm_ascend.utils", ascend_utils)
     device_module = load_cpu_module("ucm/integration/vllm/device.py")
     return device_module.NpuDevice(), platforms.current_platform, ascend_utils
+
+
+@pytest.mark.parametrize(
+    "device_type,is_cuda,ascend_module,family",
+    [
+        ("npu", False, "vllm_ascend.device.device_config", "A3"),
+        ("npu", False, "vllm_ascend.utils", "A5"),
+        ("npu", False, None, "unknown"),
+        ("cuda", True, None, "CUDA"),
+        ("cuda", False, None, "cuda"),
+        ("cpu", False, None, "cpu"),
+    ],
+)
+def test_device_family_detection(
+    npu_device, monkeypatch, device_type, is_cuda, ascend_module, family
+):
+    device, platform, _ = npu_device
+    platform.device_type = device_type
+    platform.is_cuda = lambda: is_cuda
+    monkeypatch.delitem(sys.modules, "vllm_ascend.utils")
+    if ascend_module:
+        module = ModuleType(ascend_module)
+        module.get_ascend_device_type = lambda: NS(name=family)
+        monkeypatch.setitem(sys.modules, ascend_module, module)
+    assert device.get_numa_node.__globals__["get_cache_device_family"]() == family
+
+
+def test_failed_device_probe_does_not_disable_a5_numa_or_capacity(npu_device):
+    device, platform, ascend_utils = npu_device
+    platform.device_type = "npu"
+    get_family = device.get_numa_node.__globals__["get_cache_device_family"]
+    ascend_utils.get_ascend_device_type.side_effect = [
+        RuntimeError("device not ready"),
+        NS(name="A5"),
+        NS(name="A5"),
+    ]
+    device._get_topo_numa_node = Mock(return_value=3)
+    device._get_device_map_info = Mock(return_value=None)
+
+    assert get_family() == "unknown"
+    assert device.get_numa_node(0) == 3
+    device._get_topo_numa_node.assert_called_once_with(0)
+    assert get_family() == "A5"
 
 
 def test_950dt_numa_uses_topo_affinity_for_all_eight_npus(npu_device):
@@ -492,7 +519,7 @@ def test_950dt_numa_uses_visible_device_map_if_conversion_fails(
 
 def test_non_a5_numa_keeps_pci_probe(npu_device, monkeypatch):
     device, _, ascend_utils = npu_device
-    ascend_utils.get_ascend_device_type.return_value = "A2"
+    ascend_utils.get_ascend_device_type.return_value = NS(name="A2")
     monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "7")
     device_map = {7: NS(numa_id=2)}
     device._get_device_map_info = Mock(return_value=device_map)
@@ -564,12 +591,13 @@ def test_invalid_device_id_warns_and_clears_fallback_rank(affinity):
 
 
 @pytest.mark.parametrize("worker", [False, True])
-@pytest.mark.parametrize(
-    "is_moe,local_dp_size,expected", [(True, 2, 80), (False, 1, 160)]
-)
+@pytest.mark.parametrize("is_moe,local_dp_size", [(True, 2), (False, 1)])
 @pytest.mark.parametrize("dp_index", [0, 1])
+@pytest.mark.parametrize(
+    "settings,expected", [({}, 12), ({"cache_rank_capacity_gb": 10}, 40)]
+)
 def test_ec_store_configures_capacity_and_local_geometry(
-    worker, is_moe, local_dp_size, expected, dp_index
+    worker, is_moe, local_dp_size, dp_index, settings, expected
 ):
     path = ROOT / "ucm/integration/vllm/ec/store_adapter.py"
     method = next(
@@ -615,13 +643,13 @@ def test_ec_store_configures_capacity_and_local_geometry(
         layout=NS(chunk_bytes=4096),
         ec_config={
             "ucm_connector_name": "UcmPipelineStore",
-            "ucm_connector_config": {},
+            "ucm_connector_config": settings,
             "encoder_cache_config": {},
         },
         device_id=5 if worker else -1,
     )
     assert config["cache_buffer_capacity_gb"] == expected
-    assert cache_config.logger.warning_once.called is (not is_moe)
+    assert cache_config.logger.info.called is worker
     assert config["local_rank_size"] == 4
     gc_owner = not worker and dp_index == 0
     assert config["posix_gc_enable"] is gc_owner

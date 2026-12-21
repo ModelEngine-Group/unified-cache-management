@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import numpy as np
+import yaml
 from common.sglang_utils import adapter_module, linker_module, pipeline_module
 
 
@@ -291,6 +292,96 @@ class LayoutPreparationTest(unittest.TestCase):
             names, [bundle.name for bundle in linker._build_pool_bundles()]
         )
 
+    def test_asu_namespaces_follow_v41_bundle_layout(self):
+        kv_ns_ids = {"swa1": "100", "swa2": "101", "c1": "102", "c2": "103"}
+
+        def pool(group, name, sizes):
+            return adapter_module.UcmPoolMetadata(
+                name=f"{group}:{name}",
+                pool_name=name,
+                source_pool="swa" if name == "swa" else "kv",
+                store_group=group,
+                page_size=256,
+                layer_schemas=((0, tuple((size, 0) for size in sizes)),),
+                device_buffers=((100, 4096),),
+            )
+
+        groups = {
+            "c2": ("deepseek_v4_c2_83584x3", "deepseek_v4_c2", (74880, 8704)),
+            "swa1": ("swa_149760x37", "swa", (149760,)),
+            "c1": ("deepseek_v4_c1_167168x1", "deepseek_v4_c1", (149760, 17408)),
+            "swa2": ("swa_299520x3", "swa", (149760, 149760)),
+        }
+
+        def make_adapter():
+            return adapter_module.UcmDirectStoreAdapter(
+                connector_name="UcmPipelineStore",
+                module_path=None,
+                store_config={
+                    "store_pipeline": "ASU",
+                    "storage_backends": "/mnt/ucm-cache",
+                    "kv_ns_ids": kv_ns_ids,
+                },
+                identity={},
+            )
+
+        for active in (set(groups), {"swa1", "c1", "c2"}, {"c1", "c2"}):
+            pools = []
+            expected = {}
+            for suffix, (group, name, sizes) in groups.items():
+                if suffix not in active:
+                    continue
+                expected[group] = suffix
+                if name == "swa":
+                    pools.append(pool(group, name, sizes))
+                else:
+                    pools.append(pool(group, name, sizes[:1]))
+                    pools.append(pool(group, name + "_indexer", sizes[1:]))
+            with (
+                self.subTest(active=active),
+                patch.object(
+                    adapter_module, "UcmConnectorFactoryV1", create=True
+                ) as factory,
+                patch.object(Path, "mkdir"),
+            ):
+                make_adapter().register_device_pools(pools)
+                calls = factory.create_connector.call_args_list
+                self.assertEqual(len(calls), len(expected))
+                for call in calls:
+                    config = call.args[1]
+                    group = Path(config["storage_backends"][0]).name
+                    self.assertEqual(config["kv_ns_ids"], kv_ns_ids)
+                    self.assertRegex(
+                        config["unique_id"], r"^[0-9a-f]{32}_" + expected[group] + "$"
+                    )
+
+        swa = pool("first", "swa", (512,))
+        other = pool("second", "swa", (1024,))
+        with (
+            patch.object(
+                adapter_module, "UcmConnectorFactoryV1", create=True
+            ) as factory,
+            patch.object(Path, "mkdir"),
+        ):
+            with self.assertRaisesRegex(ValueError, "Duplicate Store suffix swa1"):
+                make_adapter().register_device_pools([swa, other])
+
+            # Missing rules must reach AsuStore for native validation.
+            adapter = make_adapter()
+            del adapter._store_config["kv_ns_ids"]["swa1"]
+            factory.create_connector.reset_mock()
+            adapter.register_device_pools([swa])
+            factory.create_connector.assert_called_once()
+            config = factory.create_connector.call_args.args[1]
+            self.assertNotIn("swa1", config["kv_ns_ids"])
+            self.assertTrue(config["unique_id"].endswith("_swa1"))
+
+            adapter = make_adapter()
+            adapter._store_config["kv_ns_ids"] = "100"
+            adapter.register_device_pools([swa])
+            config = factory.create_connector.call_args.args[1]
+            self.assertRegex(config["unique_id"], r"^[0-9a-f]{32}_swa1$")
+
     def test_registered_backend_paths_use_group_names(self):
         adapter = self.adapter()
         del adapter._ensure_store_schema
@@ -338,6 +429,9 @@ class LayoutPreparationTest(unittest.TestCase):
             for group in adapter._stores
         }
         self.assertEqual(adapter._backend_paths_by_group, expected)
+        for group, config in zip(adapter._stores, configs):
+            suffix = "_swa1" if group == "swa_8x2" else ""
+            self.assertRegex(config["unique_id"], r"^[0-9a-f]{32}" + suffix + "$")
         self.assertEqual(
             {
                 group: config["storage_backends"]
@@ -824,6 +918,557 @@ class LayoutPreparationTest(unittest.TestCase):
         self.assertEqual(set(prepared), {0, 1, 2, 3})
         self.assertEqual([x.transfer.store_group for x in prepared[0]], ["g"])
         self.assertEqual([x.transfer.store_group for x in prepared[1]], ["other"])
+
+
+class DirectCacheCapacityTest(unittest.TestCase):
+    @staticmethod
+    def _pool(
+        group: str,
+        *,
+        shard_bytes: int = 1 << 20,
+        layers: tuple[int, ...] = (0, 1),
+        capacity_pages: int = 100,
+        pool_name: str | None = None,
+    ):
+        name = pool_name or group
+        return adapter_module.UcmPoolMetadata(
+            name=f"{group}:{name}",
+            pool_name=name,
+            source_pool="kv",
+            store_group=group,
+            page_size=4,
+            layer_schemas=tuple((layer, ((shard_bytes, 0),)) for layer in layers),
+            device_buffers=((100, 4096),),
+            capacity_pages=capacity_pages,
+        )
+
+    def _register(
+        self,
+        pools,
+        *,
+        store_config: dict | None = None,
+        identity: dict | None = None,
+        connector_name: str = "UcmPipelineStore",
+        module_path: str | None = None,
+        device_family: str = "unknown",
+    ):
+        cfg = {
+            "store_pipeline": "Cache|Posix",
+            "storage_backends": ["/cache"],
+        }
+        if store_config is not None:
+            cfg.update(store_config)
+        ident = {
+            "model": "deepseek-v4.1",
+            "rank_replicated": True,
+            "cache_local_rank_size": 4,
+            "tp_size": 4,
+            "tp_rank": 0,
+            "dp_rank": 0,
+            "attn_dp_rank": 0,
+            "device_id": 0,
+        }
+        if identity is not None:
+            ident.update(identity)
+        adapter = adapter_module.UcmDirectStoreAdapter(
+            connector_name=connector_name,
+            module_path=module_path,
+            store_config=cfg,
+            identity=ident,
+        )
+        created: list[dict] = []
+
+        def create_connector(name, config, mod_path):
+            created.append(config)
+            return object()
+
+        factory = Mock()
+        factory.create_connector.side_effect = create_connector
+        with (
+            patch.object(
+                adapter_module,
+                "_get_cache_device_family",
+                return_value=device_family,
+            ),
+            patch.object(adapter_module, "UcmConnectorFactoryV1", factory, create=True),
+            patch.object(Path, "mkdir"),
+        ):
+            adapter.register_device_pools(pools)
+        by_group = {
+            Path(config["storage_backends"][0]).name: config for config in created
+        }
+        return adapter, by_group, factory
+
+    def test_four_store_worked_example_and_log_fields(self):
+        # 10 GiB/rank * 4 ranks = 40 GiB; 4 stores with 1 MiB/layer (min 2 GiB each, M=8);
+        # remaining 32 GiB split 4:2:1:1 -> 16, 8, 4, 4 -> final 18, 10, 6, 6 GiB.
+        pools = [
+            self._pool("g0", shard_bytes=1 << 20, layers=(0, 1), capacity_pages=400),
+            self._pool("g1", shard_bytes=1 << 20, layers=(0, 1), capacity_pages=200),
+            self._pool("g2", shard_bytes=1 << 20, layers=(0, 1), capacity_pages=100),
+            self._pool("g3", shard_bytes=1 << 20, layers=(0, 1), capacity_pages=100),
+        ]
+        with self.assertLogs(adapter_module.logger, level="INFO") as logs:
+            adapter, by_group, factory = self._register(
+                pools,
+                store_config={"cache_rank_capacity_gb": 10},
+                identity={
+                    "dp_rank": 1,
+                    "attn_dp_rank": 2,
+                    "tp_rank": 3,
+                    "device_id": 5,
+                },
+                device_family="A3",
+            )
+        self.assertEqual(factory.create_connector.call_count, 4)
+        got = {g: cfg["cache_buffer_capacity_gb"] for g, cfg in by_group.items()}
+        self.assertEqual(got, {"g0": 18, "g1": 10, "g2": 6, "g3": 6})
+        self.assertEqual(adapter._cache_capacity_by_group, got)
+        self.assertEqual(sum(got.values()), 40)
+        for cfg in by_group.values():
+            self.assertEqual(cfg["local_rank_size"], 4)
+            self.assertNotIn("cache_rank_capacity_gb", cfg)
+            self.assertGreater(cfg["cache_buffer_capacity_gb"], 0)
+
+        joined = "\n".join(logs.output)
+        for line in (
+            "Cache capacity: platform=A3 per_rank=10GiB(configured) local_ranks=4 store=g0 capacity=18GiB",
+            "Cache capacity: platform=A3 per_rank=10GiB(configured) local_ranks=4 store=g1 capacity=10GiB",
+            "Cache capacity: platform=A3 per_rank=10GiB(configured) local_ranks=4 store=g2 capacity=6GiB",
+            "Cache capacity: platform=A3 per_rank=10GiB(configured) local_ranks=4 store=g3 capacity=6GiB",
+        ):
+            self.assertIn(line, joined)
+        self.assertNotIn("deprecated", joined)
+
+        # Repeated registration reuses existing stores without calling factory again.
+        with (
+            patch.object(adapter_module, "_get_cache_device_family", return_value="A3"),
+            patch.object(adapter_module, "UcmConnectorFactoryV1", factory, create=True),
+            patch.object(Path, "mkdir"),
+        ):
+            adapter.register_device_pools(pools)
+        self.assertEqual(factory.create_connector.call_count, 4)
+
+    def test_single_and_two_stores_and_remainder_tie_and_shuffle_and_cross_rank(self):
+        # Single store, shared domain N=4.
+        _, one, _ = self._register(
+            [self._pool("kv", shard_bytes=1 << 20, capacity_pages=100)],
+            store_config={"cache_rank_capacity_gb": 10},
+        )
+        self.assertEqual(one["kv"]["cache_buffer_capacity_gb"], 40)
+
+        # Two stores, uneven split.
+        _, two, _ = self._register(
+            [
+                self._pool("fa", shard_bytes=4096, capacity_pages=300),
+                self._pool("wa", shard_bytes=4096, capacity_pages=100),
+            ],
+            store_config={"cache_rank_capacity_gb": 10},
+            identity={
+                "rank_replicated": False,
+                "tp_size": 8,
+                "cache_local_rank_size": 8,
+            },
+        )
+        # N=1, B=10, min=1 each (M=2), remaining=8 split 3:1 -> 6, 2 -> 7, 3.
+        self.assertEqual(
+            {g: cfg["cache_buffer_capacity_gb"] for g, cfg in two.items()},
+            {"fa": 7, "wa": 3},
+        )
+        self.assertTrue(all(cfg["local_rank_size"] == 1 for cfg in two.values()))
+
+        # Remainder tie breaks by ascending group name, independent of input order.
+        pools = [
+            self._pool("g_c", shard_bytes=4096, capacity_pages=10),
+            self._pool("g_b", shard_bytes=4096, capacity_pages=10),
+            self._pool("g_a", shard_bytes=4096, capacity_pages=10),
+        ]
+        # N=1, B=5, min=1 each (M=3), remaining=2 split 1:1:1 -> g_a +1, g_b +1, g_c +0.
+        _, tied, _ = self._register(
+            pools,
+            store_config={"cache_rank_capacity_gb": 5},
+            identity={"rank_replicated": False},
+        )
+        expected_tied = {"g_a": 2, "g_b": 2, "g_c": 1}
+        self.assertEqual(
+            {g: cfg["cache_buffer_capacity_gb"] for g, cfg in tied.items()},
+            expected_tied,
+        )
+        _, shuffled, _ = self._register(
+            list(reversed(pools)),
+            store_config={"cache_rank_capacity_gb": 5},
+            identity={"rank_replicated": False},
+        )
+        self.assertEqual(
+            {g: cfg["cache_buffer_capacity_gb"] for g, cfg in shuffled.items()},
+            expected_tied,
+        )
+
+        # Cross-rank consistency: different tp_rank / device_id in same domain match.
+        _, rank0, _ = self._register(
+            pools,
+            store_config={"cache_rank_capacity_gb": 5},
+            identity={"rank_replicated": True, "tp_rank": 0, "device_id": 0},
+        )
+        _, rank3, _ = self._register(
+            list(reversed(pools)),
+            store_config={"cache_rank_capacity_gb": 5},
+            identity={"rank_replicated": True, "tp_rank": 3, "device_id": 3},
+        )
+        self.assertEqual(
+            {g: cfg["cache_buffer_capacity_gb"] for g, cfg in rank0.items()},
+            {g: cfg["cache_buffer_capacity_gb"] for g, cfg in rank3.items()},
+        )
+
+    def test_load_reserve_and_single_layer_shard_minimum_and_budget_bounds(self):
+        # Multi-layer block (32 layers * 1 MiB = 32 MiB) still uses single-layer 1 MiB.
+        pools = [
+            self._pool(
+                f"g{i}",
+                shard_bytes=1 << 20,
+                layers=tuple(range(32)),
+                capacity_pages=0,
+            )
+            for i in range(4)
+        ]
+        # Default L=1024 -> 2048 * 1 MiB = 2 GiB/group -> M = 8 GiB.
+        # B == M (2 GiB/rank * 4 = 8 GiB) succeeds directly even with 0 capacity_pages.
+        _, exact, factory = self._register(
+            pools,
+            store_config={"cache_rank_capacity_gb": 2},
+        )
+        self.assertEqual(factory.create_connector.call_count, 4)
+        self.assertEqual(
+            {g: cfg["cache_buffer_capacity_gb"] for g, cfg in exact.items()},
+            {"g0": 2, "g1": 2, "g2": 2, "g3": 2},
+        )
+
+        # Explicit L=512 -> 1024 * 1 MiB = 1 GiB/group -> M = 4 GiB.
+        # B == M (1 GiB/rank * 4 = 4 GiB) succeeds.
+        _, half_reserve, _ = self._register(
+            pools,
+            store_config={
+                "cache_rank_capacity_gb": 1,
+                "cache_load_exclusive_buffer_number": 512,
+            },
+        )
+        self.assertEqual(
+            {g: cfg["cache_buffer_capacity_gb"] for g, cfg in half_reserve.items()},
+            {"g0": 1, "g1": 1, "g2": 1, "g3": 1},
+        )
+
+        # B < M (1 GiB/rank * 4 = 4 GiB < 8 GiB): fails before any Store is created.
+        factory_fail = Mock()
+        adapter = adapter_module.UcmDirectStoreAdapter(
+            connector_name="UcmPipelineStore",
+            module_path=None,
+            store_config={
+                "store_pipeline": "Cache|Posix",
+                "storage_backends": ["/cache"],
+                "cache_rank_capacity_gb": 1,
+            },
+            identity={
+                "rank_replicated": True,
+                "cache_local_rank_size": 4,
+                "tp_size": 4,
+            },
+        )
+        with (
+            patch.object(adapter_module, "_get_cache_device_family", return_value="A3"),
+            patch.object(
+                adapter_module, "UcmConnectorFactoryV1", factory_fail, create=True
+            ),
+            patch.object(Path, "mkdir"),
+        ):
+            with self.assertRaisesRegex(
+                ValueError,
+                r"4 GiB.*local_rank_size=4.*8 GiB.*g0=2 GiB.*at least 2 GiB",
+            ):
+                adapter.register_device_pools(pools)
+        self.assertEqual(factory_fail.create_connector.call_count, 0)
+
+        # High-N boundary where N * (ceil(L / N) + 1) exceeds max(1024, 2 * L):
+        # L=0, N=2048 -> min_slots=max(1024, 2048*1)=2048 -> 1 MiB shard needs 2 GiB.
+        _, high_n, _ = self._register(
+            [self._pool("kv", shard_bytes=1 << 20, capacity_pages=10)],
+            store_config={
+                "cache_rank_capacity_gb": 1,
+                "cache_load_exclusive_buffer_number": 0,
+            },
+            identity={
+                "rank_replicated": True,
+                "cache_local_rank_size": 2048,
+                "tp_size": 2048,
+            },
+        )
+        self.assertEqual(high_n["kv"]["cache_buffer_capacity_gb"], 2048)
+
+        # Invalid local_rank_size N <= 0 fails before creating any Store.
+        for bad_n in (0, -2):
+            with self.subTest(bad_n=bad_n):
+                adapter_bad_n = adapter_module.UcmDirectStoreAdapter(
+                    connector_name="UcmPipelineStore",
+                    module_path=None,
+                    store_config={
+                        "store_pipeline": "Cache|Posix",
+                        "storage_backends": ["/cache"],
+                        "cache_rank_capacity_gb": 10,
+                    },
+                    identity={
+                        "rank_replicated": True,
+                        "cache_local_rank_size": bad_n,
+                        "tp_size": 4,
+                    },
+                )
+                with (
+                    patch.object(
+                        adapter_module, "_get_cache_device_family", return_value="A3"
+                    ),
+                    patch.object(
+                        adapter_module,
+                        "UcmConnectorFactoryV1",
+                        factory_fail,
+                        create=True,
+                    ),
+                    patch.object(Path, "mkdir"),
+                ):
+                    with self.assertRaisesRegex(
+                        ValueError, "Invalid Cache local_rank_size"
+                    ):
+                        adapter_bad_n.register_device_pools(pools)
+                self.assertEqual(factory_fail.create_connector.call_count, 0)
+
+        # B > M with zero total weight raises before creating any Store.
+        adapter_zero = adapter_module.UcmDirectStoreAdapter(
+            connector_name="UcmPipelineStore",
+            module_path=None,
+            store_config={
+                "store_pipeline": "Cache|Posix",
+                "storage_backends": ["/cache"],
+                "cache_rank_capacity_gb": 10,
+            },
+            identity={
+                "rank_replicated": True,
+                "cache_local_rank_size": 4,
+                "tp_size": 4,
+            },
+        )
+        with (
+            patch.object(adapter_module, "_get_cache_device_family", return_value="A3"),
+            patch.object(
+                adapter_module, "UcmConnectorFactoryV1", factory_fail, create=True
+            ),
+            patch.object(Path, "mkdir"),
+        ):
+            with self.assertRaisesRegex(
+                ValueError, "no positive estimated pool capacity"
+            ):
+                adapter_zero.register_device_pools(pools)
+        self.assertEqual(factory_fail.create_connector.call_count, 0)
+
+    def test_platform_defaults_legacy_keys_and_invalid_values(self):
+        pool = [self._pool("kv", shard_bytes=4096, capacity_pages=100)]
+        for family, expected_per_rank in (
+            ("A2", 20),
+            ("A3", 10),
+            ("A5", 40),
+            ("CUDA", 20),
+            ("unknown", 20),
+        ):
+            for explicit_none in (False, True):
+                with self.subTest(family=family, explicit_none=explicit_none):
+                    extra = {"cache_buffer_capacity_gb": 999}
+                    if explicit_none:
+                        extra["cache_rank_capacity_gb"] = None
+                    with self.assertLogs(adapter_module.logger, level="INFO") as logs:
+                        _, by_group, _ = self._register(
+                            pool,
+                            store_config=extra,
+                            identity={
+                                "rank_replicated": True,
+                                "tp_size": 2,
+                                "cache_local_rank_size": None,
+                            },
+                            device_family=family,
+                        )
+                    self.assertEqual(
+                        by_group["kv"]["cache_buffer_capacity_gb"],
+                        expected_per_rank * 2,
+                    )
+                    self.assertNotIn("cache_rank_capacity_gb", by_group["kv"])
+                    joined = "\n".join(logs.output)
+                    self.assertIn(
+                        "cache_buffer_capacity_gb is deprecated and ignored", joined
+                    )
+                    self.assertIn("cache_rank_capacity_gb", joined)
+                    self.assertIn(
+                        f"Cache capacity: platform={family} "
+                        f"per_rank={expected_per_rank}GiB(default) "
+                        f"local_ranks=2 store=kv capacity={expected_per_rank * 2}GiB",
+                        joined,
+                    )
+
+        # New key + legacy key: new key wins, legacy warns and is overwritten.
+        with self.assertLogs(adapter_module.logger, level="WARNING") as warn_logs:
+            _, both, _ = self._register(
+                pool,
+                store_config={
+                    "cache_buffer_capacity_gb": 999,
+                    "cache_rank_capacity_gb": 7,
+                },
+                identity={"rank_replicated": False},
+                device_family="A2",
+            )
+        self.assertEqual(both["kv"]["cache_buffer_capacity_gb"], 7)
+        self.assertNotIn("cache_rank_capacity_gb", both["kv"])
+        warn_text = "\n".join(warn_logs.output)
+        self.assertIn("cache_buffer_capacity_gb is deprecated and ignored", warn_text)
+        self.assertIn("using 7GiB(configured) per rank", warn_text)
+
+        # Reject bool, float, str, 0, negative.
+        for bad in (True, False, 0, -1, 2.0, "10"):
+            with self.subTest(bad=bad):
+                factory_fail = Mock()
+                adapter = adapter_module.UcmDirectStoreAdapter(
+                    connector_name="UcmPipelineStore",
+                    module_path=None,
+                    store_config={
+                        "store_pipeline": "Cache|Posix",
+                        "storage_backends": ["/cache"],
+                        "cache_rank_capacity_gb": bad,
+                    },
+                    identity={"rank_replicated": False},
+                )
+                with (
+                    patch.object(
+                        adapter_module, "_get_cache_device_family", return_value="A2"
+                    ),
+                    patch.object(
+                        adapter_module,
+                        "UcmConnectorFactoryV1",
+                        factory_fail,
+                        create=True,
+                    ),
+                    patch.object(Path, "mkdir"),
+                ):
+                    with self.assertRaisesRegex(ValueError, "cache_rank_capacity_gb"):
+                        adapter.register_device_pools(pool)
+                self.assertEqual(factory_fail.create_connector.call_count, 0)
+
+    def test_posix_allocation_independent_and_non_cache_backends_skip_validation(self):
+        pools = [
+            self._pool("g0", shard_bytes=4096, capacity_pages=300),
+            self._pool("g1", shard_bytes=4096, capacity_pages=100),
+        ]
+        _, small, _ = self._register(
+            pools,
+            store_config={
+                "cache_rank_capacity_gb": 5,
+                "posix_capacity_gb": 100,
+            },
+            identity={"rank_replicated": False},
+        )
+        _, large, _ = self._register(
+            pools,
+            store_config={
+                "cache_rank_capacity_gb": 40,
+                "posix_capacity_gb": 100,
+            },
+            identity={"rank_replicated": False},
+        )
+        self.assertEqual(
+            {g: cfg["posix_capacity_gb"] for g, cfg in small.items()},
+            {g: cfg["posix_capacity_gb"] for g, cfg in large.items()},
+        )
+        self.assertEqual(
+            {g: cfg["posix_capacity_gb"] for g, cfg in small.items()},
+            {"g0": 75, "g1": 25},
+        )
+
+        # Pure Posix and custom backends skip Cache capacity validation and mutation.
+        for name, mod, pipeline in (
+            ("UcmPipelineStore", None, "Posix"),
+            ("UcmPipelineStore", "custom.pipeline", "Cache|Posix"),
+            ("CustomStore", None, "Cache|Posix"),
+        ):
+            with self.subTest(name=name, mod=mod, pipeline=pipeline):
+                _, by_group, factory = self._register(
+                    [self._pool("g0", shard_bytes=4096, capacity_pages=0)],
+                    store_config={
+                        "store_pipeline": pipeline,
+                        "cache_buffer_capacity_gb": 77,
+                        "cache_rank_capacity_gb": "ignored",
+                    },
+                    connector_name=name,
+                    module_path=mod,
+                )
+                self.assertEqual(factory.create_connector.call_count, 1)
+                self.assertEqual(by_group["g0"]["cache_buffer_capacity_gb"], 77)
+                self.assertEqual(by_group["g0"]["cache_rank_capacity_gb"], "ignored")
+
+    def test_device_family_detection_uses_sglang_or_torch_without_vllm(self):
+        # Numeric SoC codes from torch_npu
+        for soc, expected in ((222, "A2"), (251, "A3"), (260, "A5")):
+            with self.subTest(soc=soc):
+                fake_npu = types.ModuleType("torch_npu")
+                fake_npu.npu = types.SimpleNamespace(
+                    is_available=lambda: True,
+                    get_soc_version=lambda: soc,
+                )
+                with patch.dict(
+                    sys.modules,
+                    {"torch_npu": fake_npu, "sglang.srt.utils": None},
+                ):
+                    self.assertEqual(
+                        adapter_module._get_cache_device_family(0), expected
+                    )
+
+        # String device names fallback when get_soc_version raises
+        for dev_name, expected in (
+            ("Ascend910B3", "A2"),
+            ("Ascend910_9391", "A3"),
+            ("Ascend950DT", "A5"),
+        ):
+            with self.subTest(dev_name=dev_name):
+                fake_npu = types.ModuleType("torch_npu")
+                fake_npu.npu = types.SimpleNamespace(
+                    is_available=lambda: True,
+                    get_soc_version=Mock(side_effect=RuntimeError("no soc")),
+                    get_device_name=lambda *_args: dev_name,
+                )
+                with patch.dict(
+                    sys.modules,
+                    {"torch_npu": fake_npu, "sglang.srt.utils": None},
+                ):
+                    self.assertEqual(
+                        adapter_module._get_cache_device_family(0), expected
+                    )
+
+        # CUDA fallback via torch.cuda when no NPU is available
+        fake_torch = types.ModuleType("torch")
+        fake_torch.cuda = types.SimpleNamespace(is_available=lambda: True)
+        with patch.dict(
+            sys.modules,
+            {
+                "torch_npu": None,
+                "torch": fake_torch,
+                "sglang.srt.utils": None,
+            },
+        ):
+            self.assertEqual(adapter_module._get_cache_device_family(0), "CUDA")
+
+        # Unknown when neither NPU nor CUDA is available
+        fake_torch_cpu = types.ModuleType("torch")
+        fake_torch_cpu.cuda = types.SimpleNamespace(is_available=lambda: False)
+        with patch.dict(
+            sys.modules,
+            {
+                "torch_npu": None,
+                "torch": fake_torch_cpu,
+                "sglang.srt.utils": None,
+            },
+        ):
+            self.assertEqual(adapter_module._get_cache_device_family(0), "unknown")
 
 
 if __name__ == "__main__":

@@ -28,6 +28,7 @@
 #include <deque>
 #include <mutex>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 #include "backend_manager.h"
 #include "thread/thread_pool.h"
@@ -41,7 +42,7 @@ public:
     HotnessTracker(const HotnessTracker&) = delete;
     HotnessTracker& operator=(const HotnessTracker&) = delete;
     ~HotnessTracker();
-    Status Setup(const SpaceLayout* layout, const BackendManager* backendMgr);
+    Status Setup(const SpaceLayout* layout, const BackendManager* backendMgr, size_t concurrency);
     void Touch(const Detail::BlockId& blockId);
 
 private:
@@ -50,15 +51,26 @@ private:
         std::vector<Detail::BlockId> blocks;
     };
 
+    using BlockSet = std::unordered_set<Detail::BlockId, Detail::BlockIdHasher>;
+
     void DispatchLoop();
+    void PushBatches(const BackendManager::BackendAttempt& attempt,
+                     std::vector<Detail::BlockId>& blocks);
+    void ReportBacklog(size_t dropped, size_t deduped);
     void TouchBatch(const Batch& batch);
     const SpaceLayout* layout_{nullptr};
     const BackendManager* backendMgr_{nullptr};
-    std::deque<Detail::BlockId> produceQueue_;
+    size_t nWorker_{1};
+    // Blocks touched since the dispatcher last took them. A set, so a repeat of a block that is
+    // already waiting here is dropped at the source.
+    BlockSet produceQueue_;
     std::mutex queueMtx_;
-    // Blocks in produceQueue_ plus blocks in queued or running batches.
+    // Blocks in produceQueue_ plus blocks in batches whose worker has not returned yet, including
+    // workers the pool detached on timeout.
     std::atomic<size_t> pendingBlocks_{0};
     std::atomic<size_t> droppedBlocks_{0};
+    // Touches merged into a block already in produceQueue_, since the last report.
+    std::atomic<size_t> dedupedBlocks_{0};
     std::atomic<bool> stop_{false};
     ThreadPool<Batch> utimeSrv_;
     std::thread dispatcher_;

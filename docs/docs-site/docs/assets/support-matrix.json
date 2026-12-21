@@ -54,18 +54,20 @@
           "vllm-ascend": [{"version": "0.34.0rc1"}]
         }
       },
-      {"name": "Qwen3-Next", "status": {"vllm": "supported", "vllm-ascend": "supported", "hicache": "supported"}, "parallel": ["dp", "tp", "pp", "pcp"],
+      {"name": "Qwen3-Next", "status": {"vllm": "supported", "vllm-ascend": "supported", "hicache": "supported"}, "parallel": ["dp", "tp", "pp", "pcp", "dcp"],
         "versions": {
           "vllm-ascend": [{"version": "0.23.0", "ucmMax": "0.8.1"}]
         }
       },
-      {"name": "Qwen3.8", "status": {"vllm": "supported", "vllm-ascend": "supported", "hicache": "supported"}, "parallel": ["dp", "tp", "pp", "pcp"],
+      {"name": "Qwen3.5", "status": {"vllm": "supported", "vllm-ascend": "supported"}, "parallel": ["dp", "tp", "pp", "pcp", "dcp"]},
+      {"name": "Qwen3.6", "status": {"vllm": "supported", "vllm-ascend": "supported"}, "parallel": ["dp", "tp", "pp", "pcp", "dcp"]},
+      {"name": "Qwen3.8", "status": {"vllm": "supported", "vllm-ascend": "supported", "hicache": "supported"}, "parallel": ["dp", "tp", "pp", "pcp", "dcp"],
         "versions": {
           "vllm": [{"version": "0.34.0"}],
           "vllm-ascend": [{"version": "0.34.0rc1"}]
         }
       },
-      {"name": "Qwen3.8-Flash-Next", "status": {"vllm": "supported", "vllm-ascend": "supported", "hicache": "supported"}, "parallel": ["dp", "tp", "pp", "pcp"], "devices": ["h100", "a3"],
+      {"name": "Qwen3.8-Flash-Next", "status": {"vllm": "supported", "vllm-ascend": "supported", "hicache": "supported"}, "parallel": ["dp", "tp", "pp", "pcp", "dcp"], "devices": ["h100", "a3"],
         "versions": {
           "vllm": [{"version": "0.32.0"}],
           "vllm-ascend": [{"version": "0.32.0rc1"}]
@@ -100,7 +102,7 @@
           "vllm-ascend": [{"version": "0.30.0"}, {"version": "0.32.0rc1"}, {"version": "0.34.0rc1"}]
         }
       },
-      {"name": "GLM-5.3-Flash", "status": {"vllm": "supported", "vllm-ascend": "supported", "hicache": "supported"}, "parallel": ["dp", "tp", "pp", "pcp"],
+      {"name": "GLM-5.3-Flash", "status": {"vllm": "supported", "vllm-ascend": "supported", "hicache": "supported"}, "parallel": ["dp", "tp", "pp", "pcp", "dcp"],
         "versions": {
           "vllm": [{"version": "0.33.0"}, {"version": "0.34.0"}],
           "vllm-ascend": [{"version": "0.30.0"}, {"version": "0.32.0rc1"}, {"version": "0.34.0rc1"}]
@@ -142,12 +144,12 @@
           "vllm-ascend": [{"version": "≤ 0.30.0", "ucmMax": "0.10.0", "ucmMaxExclusive": true, "devices": ["a2", "a3"]}]
         }
       },
-      {"name": "Kimi-K3", "status": {"vllm-ascend": "supported"}, "parallel": ["dp", "tp", "pp", "pcp"], "devices": ["950pr", "950dt"],
+      {"name": "Kimi-K3", "status": {"vllm-ascend": "supported"}, "parallel": ["dp", "tp", "pp", "pcp", "dcp"], "devices": ["950pr", "950dt"],
         "versions": {
           "vllm-ascend": [{"version": "0.34.0rc1"}]
         }
       },
-      {"name": "Kimi-K3.1-Pro", "status": {"vllm-ascend": "supported"}, "parallel": ["dp", "tp", "pp", "pcp"], "devices": ["950dt"],
+      {"name": "Kimi-K3.1-Pro", "status": {"vllm-ascend": "supported"}, "parallel": ["dp", "tp", "pp", "pcp", "dcp"], "devices": ["950dt"],
         "versions": {
           "vllm-ascend": [{"version": "0.34.0rc1"}]
         }
