@@ -2772,13 +2772,20 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                         if group_id in self.transient_group_ids:
                             all_group_block_ids.append([])
                             continue
+                        fin_blocks = (
+                            block_ids[group_id] if group_id < len(block_ids) else []
+                        )
+                        if group_id in self.window_group_ids:
+                            # Use the finish-callback WA table directly: vLLM
+                            # zeroes evicted sliding-window slots and trims
+                            # lookahead tails, so req_meta's older table may
+                            # contain freed block IDs.
+                            all_group_block_ids.append(fin_blocks)
+                            continue
                         req_blocks = (
                             req_meta.vllm_block_ids[group_id]
                             if group_id < len(req_meta.vllm_block_ids)
                             else []
-                        )
-                        fin_blocks = (
-                            block_ids[group_id] if group_id < len(block_ids) else []
                         )
                         group_blocks = (
                             fin_blocks
@@ -2788,7 +2795,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                         needed_block = int(
                             window_boundary_token_idx[-1] // group_meta.token_block_size
                         )
-                        if len(group_blocks) <= needed_block:
+                        if has_fa_dump and len(group_blocks) <= needed_block:
                             blocks_complete = False
                             break
                         all_group_block_ids.append(group_blocks)
@@ -2797,9 +2804,21 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                         wa_slices_by_group: dict[int, list[int]] = {}
                         if need_final_wa:
                             for group_id in self.window_group_ids:
+                                group_meta = self.group_metas[group_id]
+                                if group_meta.tail_tokens == 0:
+                                    wa_slices_by_group[group_id] = []
+                                    continue
+                                fin_blocks = all_group_block_ids[group_id]
+                                needed_block = int(
+                                    window_boundary_token_idx[-1]
+                                    // group_meta.token_block_size
+                                )
+                                if len(fin_blocks) <= needed_block:
+                                    need_final_wa = False
+                                    break
                                 sliced = self._slice_group_block_ids(
                                     group_id,
-                                    all_group_block_ids[group_id],
+                                    fin_blocks,
                                     window_boundary_token_idx,
                                     fetch_wa_block_wise=(
                                         self.wa_dump_block_wise and not use_wa_tail_only

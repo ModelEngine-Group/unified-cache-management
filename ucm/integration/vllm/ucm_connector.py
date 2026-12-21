@@ -4474,23 +4474,27 @@ class UCMLayerWiseConnector(UCMDirectConnector):
                 if undumped_layers:
                     # A decode-only step replays a captured graph and skips the
                     # per-layer hooks. Share one stream event across all layers.
-                    shared_event = (
-                        self._get_event_handle()
-                        if getattr(self, "enable_event_sync", False)
-                        else 0
-                    )
+                    shared_event = self._get_event_handle()
+                    event_refs = None
+                    if shared_event:
+                        event_refs = getattr(self, "_dump_event_refs", None)
+                        if event_refs is None:
+                            event_refs = self._dump_event_refs = {}
+                        event_refs[shared_event] = event_refs.get(shared_event, 0) + 1
                     self._shared_dump_event_handle = shared_event
                     try:
                         for layer_name in undumped_layers:
                             self.save_kv_layer(layer_name, None, None)
                     finally:
                         self._shared_dump_event_handle = None
-                    if (
-                        shared_event
-                        and not getattr(self, "_dump_event_refs", {}).get(shared_event)
-                        and getattr(self, "device", None) is not None
-                    ):
-                        self.device.destroy_event_handle(shared_event)
+                        if shared_event and event_refs is not None:
+                            remaining = event_refs.get(shared_event, 1) - 1
+                            if remaining > 0:
+                                event_refs[shared_event] = remaining
+                            else:
+                                event_refs.pop(shared_event, None)
+                                if getattr(self, "device", None) is not None:
+                                    self.device.destroy_event_handle(shared_event)
         elif has_request_meta:
             # ModelRunner V2 defers final saves until after DSpark has populated its
             # context KV. These layers have no save_kv_layer attention hooks.

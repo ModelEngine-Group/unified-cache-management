@@ -629,6 +629,11 @@ class KVCacheGroupManager:
                 (base_seed, packed_hla_store_format(kv_cache_config, npu_packed))
             )
 
+        tp_size = getattr(
+            getattr(vllm_config, "parallel_config", None),
+            "tensor_parallel_size",
+            1,
+        )
         for group_id, group in enumerate(kv_cache_config.kv_cache_groups):
             spec = group.kv_cache_spec
             block_size = block_size_from_kv_cache_spec(spec, vllm_config)
@@ -644,7 +649,12 @@ class KVCacheGroupManager:
             is_mamba_align, is_ple = group_state_flags(
                 kv_cache_config, group, role=role
             )
-            seed = request_hasher((group_namespace, base_seed, group_id))
+            if is_mamba_align or is_ple:
+                # Recurrent/PLE state is TP-sharded even when full-attention is
+                # MLA (whose base_seed folds TP to 1), so preserve TP isolation.
+                seed = request_hasher((group_namespace, base_seed, group_id, tp_size))
+            else:
+                seed = request_hasher((group_namespace, base_seed, group_id))
             info = GroupInfo(
                 group_id=group_id,
                 block_size=block_size,
@@ -3497,6 +3507,15 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                     gid,
                 )
                 req_meta.group_next_dump_block[gid] = end_blk
+            if prev_processed < req_meta.num_token_ids:
+                self._append_partial_tail_attention_dump(
+                    dump_ucm_block_ids,
+                    dump_vllm_block_ids,
+                    dump_group_ids,
+                    req_meta,
+                    prev_processed,
+                    min(new_processed, req_meta.num_token_ids),
+                )
             dump_full_attn_count = len(dump_ucm_block_ids) if self.is_mla else 0
 
             # Pass 2: legacy Mamba and PLE state at an LCM boundary. A step
@@ -3666,7 +3685,11 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 computed_tokens=getattr(request, "num_computed_tokens", None),
                 defer_decode_state=defer_decode_state,
             )
-            if dispatch.load_block_ids[0] or dispatch.dump_block_ids[0]:
+            if (
+                not use_decode_offload
+                or dispatch.load_block_ids[0]
+                or dispatch.dump_block_ids[0]
+            ):
                 requests_dispatch_meta[request_id] = dispatch
 
         pending_final = getattr(self, "_pending_final_dump_dispatches", None)
@@ -3724,7 +3747,14 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                         and computed_end > computed_start
                         and computed_end % lcm_block_size == 0
                     )
-                    if not has_state_work:
+                    has_partial_prompt_tail = (
+                        getattr(self.group_manager, "enable_partial", False)
+                        and computed_start < req_meta.num_token_ids
+                        and min(computed_end, req_meta.num_token_ids)
+                        % self.group_manager.prefix_match_unit
+                        == 0
+                    )
+                    if not has_state_work and not has_partial_prompt_tail:
                         next_dump_blocks = req_meta.group_next_dump_block
                         if (
                             defer_fa_decode_dumps
@@ -3763,7 +3793,11 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 computed_tokens=computed,
                 defer_decode_state=defer_decode_state,
             )
-            if dispatch.load_block_ids[0] or dispatch.dump_block_ids[0]:
+            if (
+                not use_decode_offload
+                or dispatch.load_block_ids[0]
+                or dispatch.dump_block_ids[0]
+            ):
                 requests_dispatch_meta[request_id] = dispatch
 
         for request_id in scheduler_output.finished_req_ids:
@@ -5651,8 +5685,6 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
         metadata = self._get_connector_metadata()
         assert isinstance(metadata, UCMConnectorMetadata)
         self._reset_transfer_state()
-        if not metadata.request_meta:
-            return
         self._prepare_load_plan(metadata)
 
         if not self.need_load or not self.layer_order:
@@ -5796,8 +5828,7 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
     def wait_for_save(self) -> None:
         """Layerwise dump: catch up undumped layers, submit commit, register batch."""
         self._wait_for_save_called = True
-        if getattr(self, "_dump_batches", None):
-            self._reap_dump_batches()
+        self._reap_dump_batches()
         self._dump_batches_reaped_this_step = True
         if getattr(self, "need_load", False):
             self._drain_unwaited_loads()
