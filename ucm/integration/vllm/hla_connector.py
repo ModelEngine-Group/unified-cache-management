@@ -3035,7 +3035,9 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             group_load_keys=group_load_keys,
         )
 
-        return external_hit_tokens, not self.use_layerwise and external_hit_tokens > 0
+        return external_hit_tokens, (
+            self.use_prefetch and not self.use_layerwise and external_hit_tokens > 0
+        )
 
     def update_state_after_alloc(
         self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int
@@ -3064,7 +3066,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                     accepted_blocks * self.group_manager.lcm_block_size
                 )
                 req_meta.group_load_keys = {}
-        if self.use_layerwise or num_external_tokens <= 0:
+        if self.use_layerwise or not self.use_prefetch or num_external_tokens <= 0:
             return
 
         # Async allocation schedules no tokens, so the state table ends at
