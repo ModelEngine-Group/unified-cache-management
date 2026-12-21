@@ -1,4 +1,4 @@
-"""Device-pool and layer-ready hooks for UCM's DSA layer split."""
+"""Device-pool and prefetch hooks for UCM's DSA layer split."""
 
 from functools import wraps
 
@@ -46,15 +46,19 @@ class DsaLayerSplitLoadCounter(LayerWiseLoadCounter):
         self.pool = pool
         first_owned_layer = layers[0] - pool.start_layer
         self.owned_layers = range(first_owned_layer, first_owned_layer + len(layers))
-        broadcast = pool._broadcast_tensor_from_owner
-        self._original_broadcast = broadcast
+        prefetch = pool.prefetch_kv_buffer
+        self._original_prefetch = prefetch
 
-        @wraps(broadcast)
-        def wait_before_broadcast(tensor, layer_id, *args, **kwargs):
-            self.wait_until(layer_id - pool.start_layer)
-            return broadcast(tensor, layer_id, *args, **kwargs)
+        @wraps(prefetch)
+        def prefetch_with_counter(layer_id):
+            # Let SGLang wait on the dedicated broadcast path after its early returns.
+            return prefetch(
+                layer_id,
+                layer_transfer_counter=self,
+                layer_transfer_idx=layer_id - pool.start_layer,
+            )
 
-        self._broadcast = pool._broadcast_tensor_from_owner = wait_before_broadcast
+        self._prefetch = pool.prefetch_kv_buffer = prefetch_with_counter
 
     def complete(self, index: int, layer: int) -> None:
         super().complete(index, layer - self.owned_layers.start)
@@ -75,5 +79,5 @@ class DsaLayerSplitLoadCounter(LayerWiseLoadCounter):
                 self.futures.pop(index, None)
 
     def close(self):
-        if self.pool._broadcast_tensor_from_owner is self._broadcast:
-            self.pool._broadcast_tensor_from_owner = self._original_broadcast
+        if self.pool.prefetch_kv_buffer is self._prefetch:
+            self.pool.prefetch_kv_buffer = self._original_prefetch

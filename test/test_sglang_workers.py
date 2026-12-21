@@ -311,10 +311,16 @@ class LoadWorkerTest(unittest.TestCase):
             LayerWiseLoadCounter=counters.LayerWiseLoadCounter,
         )
         broadcast = Mock()
+
+        def prefetch(layer_id, layer_transfer_counter=None, layer_transfer_idx=None):
+            if layer_transfer_counter is not None and layer_transfer_idx is not None:
+                layer_transfer_counter.wait_until(layer_transfer_idx)
+            broadcast("kv", layer_id)
+
         pool = types.SimpleNamespace(
             layer_num=5,
             start_layer=0,
-            _broadcast_tensor_from_owner=broadcast,
+            prefetch_kv_buffer=prefetch,
         )
         counter = split.DsaLayerSplitLoadCounter(pool, (2, 3))
         batch = counter.update_producer()
@@ -324,29 +330,50 @@ class LoadWorkerTest(unittest.TestCase):
         with patch.object(
             Future, "result", side_effect=AssertionError("unexpected wait")
         ):
-            pool._broadcast_tensor_from_owner("kv", 1)
+            pool.prefetch_kv_buffer(1)
         broadcast.assert_called_once_with("kv", 1)
         broadcast.reset_mock()
         with (
             patch.object(futures[0], "result", side_effect=RuntimeError("not ready")),
             self.assertRaisesRegex(RuntimeError, "not ready"),
         ):
-            pool._broadcast_tensor_from_owner("kv", 2)
+            pool.prefetch_kv_buffer(2)
         broadcast.assert_not_called()
         counter.complete(batch, 2)
         self.assertTrue(futures[0].done())
         self.assertFalse(futures[1].done())
-        pool._broadcast_tensor_from_owner("kv", 2)
+        pool.prefetch_kv_buffer(2)
         broadcast.assert_called_once_with("kv", 2)
         self.assertIn(batch, counter.futures)
         counter.complete(batch, 3)
         self.assertIn(batch, counter.futures)
-        pool._broadcast_tensor_from_owner("kv", 3)
+        pool.prefetch_kv_buffer(3)
         broadcast.assert_called_with("kv", 3)
         self.assertNotIn(batch, counter.futures)
         self.assertTrue(counter.finish(batch))
         counter.close()
-        self.assertIs(pool._broadcast_tensor_from_owner, broadcast)
+        self.assertIs(pool.prefetch_kv_buffer, prefetch)
+
+    def test_split_prefetch_passes_counter_and_pool_index_without_waiting(self):
+        counters = load_source(
+            "ucm/integration/sglang/patch/v0520/layerwise_load_counter.py",
+            Future=Future,
+        )
+        split = load_source(
+            "ucm/integration/sglang/dsa_layer_split.py",
+            wraps=wraps,
+            LayerWiseLoadCounter=counters.LayerWiseLoadCounter,
+        )
+        prefetch = Mock()
+        pool = types.SimpleNamespace(start_layer=4, prefetch_kv_buffer=prefetch)
+        counter = split.DsaLayerSplitLoadCounter(pool, (6, 7))
+        self.addCleanup(counter.close)
+        with patch.object(counter, "wait_until") as wait:
+            pool.prefetch_kv_buffer(6)
+            prefetch.assert_called_once_with(
+                6, layer_transfer_counter=counter, layer_transfer_idx=2
+            )
+            wait.assert_not_called()
 
     def test_forward_event_is_passed_to_every_layer(self):
         events = self.run_worker(forward_event=True, supports_prerequisite=True)
