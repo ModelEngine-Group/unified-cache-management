@@ -22,6 +22,7 @@
  * SOFTWARE.
  * */
 #include "cache_store.h"
+#include <algorithm>
 #include <new>
 #include <string>
 #include "cache_buffer.h"
@@ -53,6 +54,10 @@ void ShowConfig(const CacheConfig& cfg)
     UC_INFO_UNLIMITED("Set {}::DmaStreamNumber to {}.", ns, cfg.nDmaStream);
     UC_INFO_UNLIMITED("Set {}::TierBatchSize to {}.", ns, cfg.tierBatchSize);
     UC_INFO_UNLIMITED("Set {}::IsolationMs to {}.", ns, cfg.isolationMs);
+    UC_INFO_UNLIMITED("Set {}::PrefetchWindowRatio to {}.", ns, cfg.prefetchWindowRatio);
+    UC_INFO_UNLIMITED("Set {}::LoadExclusiveBufferNumber to {} ({} effective).", ns,
+                      cfg.loadExclusiveNum,
+                      std::min(cfg.loadExclusiveNum, cfg.blockTotalNumber / 2));
 }
 
 }  // namespace

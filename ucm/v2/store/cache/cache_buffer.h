@@ -252,6 +252,12 @@ public:
     std::size_t QuarantineCount() const;
 
     /**
+     * @brief Counts the slots a new window could still claim: a free
+     *        one directly, a published one by replacement.
+     */
+    std::size_t ClaimableSlots() const;
+
+    /**
      * @brief Opens a read window on the block.
      *
      * @return Status of the preparation.
