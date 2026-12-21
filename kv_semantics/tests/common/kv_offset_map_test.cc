@@ -776,6 +776,11 @@ TEST(KvOffsetMapTest, InitWithoutModelKeepsManualNamespaceSizes)
     EXPECT_TRUE(maps.empty());
     ASSERT_EQ(sizes.size(), 1U);
     EXPECT_EQ(sizes.at(gnsid), 8192U);
+
+    OffsetMapAligner aligner{maps};
+    std::uint32_t offset = 512;
+    ASSERT_TRUE(aligner.AlignEntry(gnsid, offset, 4096).ok());
+    EXPECT_EQ(offset, 512U);
 }
 
 TEST(KvOffsetMapTest, FirstLookupAcceptsBothGnsidExtremes)
