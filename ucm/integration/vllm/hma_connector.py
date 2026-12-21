@@ -1695,7 +1695,9 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         self._namespace_storage_backends(config, store_suffix)
         config["posix_gc_enable"] = self._gc_owner
         if config.get("posix_capacity_gb", None) is not None:
-            config["posix_capacity_gb"] = int(config["posix_capacity_gb"]) // 2
+            config["posix_capacity_gb"] = int(config["posix_capacity_gb"]) // (
+                2 if self.window_group_ids else 1
+            )
         return name, module_path, config
 
     @staticmethod
@@ -1758,7 +1760,9 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         if label == "WA":
             # WA loads one boundary snapshot per request.
             config.setdefault("cache_load_exclusive_buffer_number", 512)
-        configure_cache_capacity(config, store=label)
+        configure_cache_capacity(
+            config, store=label, wa_store=bool(self.window_group_ids)
+        )
         if label == "FA":
             config.setdefault("cache_io_aggregation", True)
         else:
