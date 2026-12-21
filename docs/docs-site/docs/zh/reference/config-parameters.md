@@ -6,11 +6,13 @@
 
 ```yaml
 ucm_connectors:
-  - ucm_connector_name: UcmPipelineStore
+  - ucm_connector_name: "UcmPipelineStore"
     ucm_connector_config:
       store_pipeline: "Cache|Posix"
-      storage_backends: /mnt/ucm-cache
-enable_metrics: true
+      storage_backends: "/data/ucm/cache"
+      posix_capacity_gb: 10240
+      posix_io_engine: "psync"
+      posix_data_trans_concurrency: 32
 ```
 
 根级字段控制引擎 Connector，`ucm_connector_config` 内字段由所选 Store 读取。只为实际使用的阶段设置参数，未列出的后端选项参见各后端指南。
