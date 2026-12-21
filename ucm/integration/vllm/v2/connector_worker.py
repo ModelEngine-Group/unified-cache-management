@@ -243,15 +243,13 @@ class UCMConnectorWorker:
         if not self.use_layerwise:
             return
         self._step_failed_loads().add(request_id)
-        # vLLM 0.34.0 single-group invalid_block_ids uses group 0's block table.
         self._invalid_vllm_block_ids.update(
             int(block_id)
             for load_plan in request_metadata.load_plans
-            for group_id, group_block_ids in chain(
-                zip(load_plan.group_ids, load_plan.vllm_block_ids_by_group),
-                zip(load_plan.group_ids, load_plan.state_checkpoint_block_ids_by_group),
+            for group_block_ids in chain(
+                load_plan.vllm_block_ids_by_group,
+                load_plan.state_checkpoint_block_ids_by_group,
             )
-            if group_id == 0
             for block_id in group_block_ids
             if block_id != 0
         )

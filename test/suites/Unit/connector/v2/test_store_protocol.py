@@ -1288,6 +1288,39 @@ def test_load_submission_failure_stops_only_the_failed_request(layerwise):
         assert not worker._async_loads["r2"].failed
 
 
+def test_sync_prepare_failure_reports_all_loaded_groups_without_group_zero():
+    from ucm.integration.vllm.v2.connector_worker import UCMConnectorWorker
+    from ucm.integration.vllm.v2.protocol import (
+        RequestMetadata,
+        UCMConnectorMetadata,
+        UCMWorkerMetadata,
+    )
+
+    worker = object.__new__(UCMConnectorWorker)
+    worker.use_layerwise = True
+    worker._dump_submitted_layer_ids = set()
+    worker._failed_dump_jobs = set()
+    worker._completion_metadata = UCMWorkerMetadata()
+    worker._invalid_vllm_block_ids = set()
+
+    attention = NS(
+        group_ids=(1,),
+        vllm_block_ids_by_group=((0, 10, 11),),
+        state_checkpoint_block_ids_by_group=(),
+    )
+    state = NS(
+        group_ids=(2, 4),
+        vllm_block_ids_by_group=((20,), (40,)),
+        state_checkpoint_block_ids_by_group=((21,), (41,)),
+    )
+    request = RequestMetadata(
+        "r", load_plans=(attention, state), prepare_load_failed=True
+    )
+    worker.begin_step(UCMConnectorMetadata(requests={"r": request}))
+
+    assert worker.get_block_ids_with_load_errors() == {10, 11, 20, 21, 40, 41}
+
+
 def test_defer_finalize_keeps_load_failure_guard_and_pending_put_work():
     from ucm.integration.vllm.v2.connector_scheduler import (
         JobOperation,
