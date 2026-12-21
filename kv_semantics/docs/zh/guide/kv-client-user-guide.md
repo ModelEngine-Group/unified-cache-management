@@ -246,7 +246,7 @@ return status.ok() ? cleanupStatus : status;
 | `KVBuffer.offset` | ASU value 内的远端偏移，不是本地 region 内偏移 |
 | `KVBuffer.mrKey` | 客户端根据注册句柄填充，调用方不应手动设置 |
 | 内存范围 | 每项数据的地址范围必须完整位于对应注册区域内；注册句柄不能跨客户端使用 |
-| 对齐 | 设备数据地址、长度和 offset 按协议保持 512 字节对齐，长度非零且实际分配容量足够 |
+| 对齐 | 只有发送给 ASU 的远端偏移（`KVBuffer.offset`，启用模型偏移映射时以映射后的值为准）必须按 512 字节对齐。本地缓冲区地址（`buffer.region.addr`）和传输长度（`buffer.region.size`）无需按 512 字节对齐。传输长度必须非零且不能超过缓冲区的实际容量。 |
 | 注销 | `UnregisterRegions()` 不等待其他在途任务，调用前需确认所有引用任务已结束 |
 
 **超时返回后的缓冲区可以回收或复用。** Client/Server 协议保证底层不再对该任务内存进行远端读写，无需额外轮询，也无需保留到客户端关闭。如果同一内存区域还被其他任务引用，仍须等待那些任务结束后才能注销。
@@ -561,7 +561,7 @@ export UC_LOGGER_LEVEL=debug
 | `TIMEOUT` | 任务等待、传输处理或发送阶段的超时 | 检查服务端是否收到请求、客户端是否收到完成结果；TaskId 已移除，不要再次等待 |
 | `PARTIAL_FAILED` | `entryStatus[i]` 与原始输入 | 区分实际失败、服务端结果和后续未派发的 `CANCELED` |
 | `BUFFER_NOT_REGISTERED` | 注册句柄所属客户端、地址覆盖范围 | 确认内存由当前客户端注册，设备 ID 正确，且未提前注销 |
-| `BUFFER_NOT_SUPPORTED` / `INVALID_ARGUMENT` | 内存类型、长度、512 字节对齐、非零 key | 按协议修正参数，声明的内存长度不能超过实际分配容量 |
+| `BUFFER_NOT_SUPPORTED` / `INVALID_ARGUMENT` | 内存类型、传输长度、远端偏移（`KVBuffer.offset`）是否按 512 字节对齐、非零 key | 按协议修正参数，声明的长度不能超过缓冲区的实际容量 |
 | 写入后读取 miss | key、namespace、路由成员及参数 | 检查所有 worker 的一致性；注意字符串和二进制 key 的 namespace 来源不同 |
 | FAKE 一致性失败 | `complete_immediately`、目录、seed、长度 | 关闭立即完成，读写使用同一数据目录和生成参数 |
 | 视图未生效 | 刷新日志、版本号和新节点配置 | 编辑视图文件不会主动触发刷新；同一节点 ID 的地址变化需重新初始化客户端 |
