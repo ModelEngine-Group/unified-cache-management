@@ -1284,7 +1284,6 @@ class UcmDirectStoreAdapter:
         is_offload: bool,
         logical_layer: int | None = None,
         prerequisite_handle: int = 0,
-        on_submit_error: Callable[[Exception], None] | None = None,
     ) -> list[_StoreTask]:
         tasks: list[_StoreTask] = []
         for item in prepared:
@@ -1335,9 +1334,7 @@ class UcmDirectStoreAdapter:
                         self._finish_io_stats(stats, "submit")
                         raise
                     tasks.append(_StoreTask(item.store, task, addresses, stats))
-            except BaseException as error:
-                if on_submit_error is not None:
-                    on_submit_error(error)
+            except BaseException:
                 # A later layer, batch or group can fail after earlier tasks
                 # started. Reap those handles before their device buffers can
                 # be reused by the caller.
@@ -1366,15 +1363,12 @@ class UcmDirectStoreAdapter:
         prepared: dict[int, list[_PreparedStoreTransfer]],
         logical_layer: int,
         prerequisite_handle: int = 0,
-        *,
-        on_submit_error: Callable[[Exception], None] | None = None,
     ) -> list[_StoreTask]:
         return self._submit_prepared(
             prepared.get(logical_layer, []),
             is_offload=False,
             logical_layer=logical_layer,
             prerequisite_handle=prerequisite_handle,
-            on_submit_error=on_submit_error,
         )
 
     @_record_interface_duration

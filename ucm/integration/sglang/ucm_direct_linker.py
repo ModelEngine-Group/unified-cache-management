@@ -11,8 +11,6 @@ from __future__ import annotations
 
 import hashlib
 import logging
-import os
-import signal
 import threading
 import time
 from collections import OrderedDict, deque
@@ -1007,16 +1005,6 @@ class UcmDirectLinker(UnifiedCacheLinker):
                     if prefetch
                     else "load_prepare_duration_ms"
                 )
-                split_layer_wise = layer_split and not prefetch
-                reported_failure = False
-
-                def report_failure(error: BaseException) -> None:
-                    nonlocal reported_failure
-                    if split_layer_wise and not reported_failure:
-                        reported_failure = True
-                        self.layer_done_counter.fail(counter_index, error)
-                        self._report_layer_split_failure(error)
-
                 try:
                     start_timing(timings, prepare_metric, self._metrics_enabled)
                     prerequisite_handle = self._wait_transfer_events(
@@ -1048,9 +1036,6 @@ class UcmDirectLinker(UnifiedCacheLinker):
                             self.layer_done_counter.complete(counter_index, layer)
                             self._record_metrics(load_ready_layers_total=1)
 
-                    submit_options = (
-                        {"on_submit_error": report_failure} if split_layer_wise else {}
-                    )
                     try:
                         layers = owned_layers if layer_split else range(self.num_layers)
                         for layer in layers:
@@ -1064,7 +1049,6 @@ class UcmDirectLinker(UnifiedCacheLinker):
                                 prepared_transfers,
                                 layer,
                                 prerequisite_handle=prerequisite_handle,
-                                **submit_options,
                             )
                             if layer_split:
                                 # Submit all owned layers before waiting in model order.
@@ -1083,9 +1067,6 @@ class UcmDirectLinker(UnifiedCacheLinker):
                         while in_flight:
                             active_layer = next(iter(in_flight))
                             complete_layer(active_layer)
-                    except BaseException as error:
-                        report_failure(error)
-                        raise
                     finally:
                         # A failed submit or wait must not leave prefetched
                         # tasks writing into device slots after this batch ends.
@@ -1118,9 +1099,7 @@ class UcmDirectLinker(UnifiedCacheLinker):
                                 )
                 except BaseException as error:
                     landed = False
-                    if split_layer_wise:
-                        report_failure(error)
-                    elif not prefetch:
+                    if not prefetch:
                         self.layer_done_counter.fail(counter_index, error)
                     logger.exception(
                         "[dp_rank=%d attn_dp_rank=%d tp_rank=%d] "
@@ -1146,14 +1125,6 @@ class UcmDirectLinker(UnifiedCacheLinker):
                         self._completed_loads.put(list(pending))
             finally:
                 self._load_queue.task_done()
-
-    def _report_layer_split_failure(self, error: BaseException) -> None:
-        logger.error("UCM DSA layer split GET failed: %s", error)
-        # A peer may already be waiting in the CP broadcast.
-        try:
-            os.kill(os.getppid(), getattr(signal, "SIGQUIT", signal.SIGTERM))
-        except OSError:
-            logger.exception("Could not notify the SGLang worker supervisor")
 
     def _partition_offload(self, expanded: list[PoolTransfer]) -> list[PoolTransfer]:
         # Empty transfers cannot be dumped or supply a tail key for owner selection.

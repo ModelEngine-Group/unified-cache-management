@@ -35,9 +35,6 @@ class LoadWorkerTest(unittest.TestCase):
         obj._metrics_enabled = metrics
         obj.num_layers = 4
         obj._owned_layers = owned_layers
-        obj._report_layer_split_failure = lambda error: events.append(
-            ("fatal", str(error))
-        )
         obj._dp_rank = obj._attn_dp_rank = obj._tp_rank = 0
         obj._requires_load_finish = True
         obj._load_queue = queue.Queue()
@@ -52,10 +49,7 @@ class LoadWorkerTest(unittest.TestCase):
             fail=lambda batch, error: events.append(("fail", str(error))),
         )
 
-        def submit(prepared, layer, prerequisite_handle=0, *, on_submit_error=None):
-            self.assertEqual(
-                on_submit_error is not None, owned_layers is not None and not prefetch
-            )
+        def submit(prepared, layer, prerequisite_handle=0):
             self.assertIn(("indices_ready", None), events)
             if forward_event:
                 if supports_prerequisite and handle:
@@ -66,10 +60,7 @@ class LoadWorkerTest(unittest.TestCase):
                     self.assertEqual(prerequisite_handle, 0)
             events.append(("submit", layer))
             if layer == fail_submit:
-                error = RuntimeError("submit failed")
-                if on_submit_error is not None:
-                    on_submit_error(error)
-                raise error
+                raise RuntimeError("submit failed")
             submitted.append(layer)
             return [layer]
 
@@ -246,22 +237,19 @@ class LoadWorkerTest(unittest.TestCase):
             ],
         )
 
-    def test_split_failure_signals_only_for_layerwise_get(self):
+    def test_split_failure_drains_before_reporting_load_result(self):
         for failure, message, drain_layer in (
             ({"fail_submit": 3}, "submit failed", 2),
             ({"fail_wait": 2}, "wait failed", 3),
         ):
             with self.subTest(failure=message):
                 events = self.run_worker(owned_layers=(2, 3), **failure)
-                self.assertEqual(events.count(("fatal", message)), 1)
-                self.assertLess(
-                    events.index(("fatal", message)),
-                    events.index(("wait", drain_layer)),
+                self.assertEqual(
+                    events[-3:],
+                    [("wait", drain_layer), ("fail", message), ("result", False)],
                 )
-                self.assertEqual(events[-1], ("result", False))
 
                 events = self.run_worker(owned_layers=(2, 3), prefetch=True, **failure)
-                self.assertNotIn(("fatal", message), events)
                 self.assertNotIn(("fail", message), events)
                 self.assertEqual(
                     events[-2:], [("wait", drain_layer), ("result", False)]
@@ -300,7 +288,28 @@ class LoadWorkerTest(unittest.TestCase):
             self.assertFalse(entries[0].rows_are_pages)
             self.assertTrue(entries[1].rows_are_pages)
 
-    def test_split_counter_reclaims_batch_after_last_owned_layer(self):
+    def test_split_counter_delegates_wait_to_native_counter(self):
+        class NativeCounter:
+            def __init__(self, num_layers):
+                self.num_layers = num_layers
+
+            def wait_until(self, threshold):
+                wait(threshold)
+
+        wait = Mock()
+        split = load_source(
+            "ucm/integration/sglang/dsa_layer_split.py",
+            wraps=wraps,
+            LayerWiseLoadCounter=NativeCounter,
+        )
+        pool = types.SimpleNamespace(start_layer=0, prefetch_kv_buffer=Mock())
+        counter = split.DsaLayerSplitLoadCounter(pool, (2, 3))
+        self.addCleanup(counter.close)
+        counter.wait_until(1)
+        counter.wait_until(3)
+        wait.assert_called_once_with(1)
+
+    def test_split_legacy_counter_reclaims_batch_after_last_owned_layer(self):
         counters = load_source(
             "ucm/integration/sglang/patch/v0520/layerwise_load_counter.py",
             Future=Future,
@@ -333,12 +342,6 @@ class LoadWorkerTest(unittest.TestCase):
             pool.prefetch_kv_buffer(1)
         broadcast.assert_called_once_with("kv", 1)
         broadcast.reset_mock()
-        with (
-            patch.object(futures[0], "result", side_effect=RuntimeError("not ready")),
-            self.assertRaisesRegex(RuntimeError, "not ready"),
-        ):
-            pool.prefetch_kv_buffer(2)
-        broadcast.assert_not_called()
         counter.complete(batch, 2)
         self.assertTrue(futures[0].done())
         self.assertFalse(futures[1].done())
@@ -351,6 +354,16 @@ class LoadWorkerTest(unittest.TestCase):
         broadcast.assert_called_with("kv", 3)
         self.assertNotIn(batch, counter.futures)
         self.assertTrue(counter.finish(batch))
+
+        # The v0.5.21 counter propagates GET failures during the forward.
+        broadcast.reset_mock()
+        failed_batch = counter.update_producer()
+        counter.set_consumer(failed_batch)
+        counter.fail(failed_batch, RuntimeError("GET failed"))
+        with self.assertRaisesRegex(RuntimeError, "GET failed"):
+            pool.prefetch_kv_buffer(2)
+        broadcast.assert_not_called()
+        self.assertFalse(counter.finish(failed_batch))
         counter.close()
         self.assertIs(pool.prefetch_kv_buffer, prefetch)
 

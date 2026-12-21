@@ -3,10 +3,7 @@
 from functools import wraps
 
 from sglang.srt.mem_cache.hicache_storage import PoolName
-
-from ucm.integration.sglang.patch.v0520.layerwise_load_counter import (
-    LayerWiseLoadCounter,
-)
+from sglang.srt.mem_cache.unified_cache.unified_cache_linker import LayerWiseLoadCounter
 
 
 def build_device_pool_group(pool, page_size, layers):
@@ -64,19 +61,8 @@ class DsaLayerSplitLoadCounter(LayerWiseLoadCounter):
         super().complete(index, layer - self.owned_layers.start)
 
     def wait_until(self, threshold):
-        if threshold not in self.owned_layers:
-            return
-        with self._lock:
-            index = self.consumer_index
-            futures = self.futures.get(index)
-        if futures is None:
-            return
-        local_index = threshold - self.owned_layers.start
-        futures[local_index].result()
-        if local_index == len(futures) - 1:
-            # The GET worker completes owned layers in order.
-            with self._lock:
-                self.futures.pop(index, None)
+        if threshold in self.owned_layers:
+            super().wait_until(threshold - self.owned_layers.start)
 
     def close(self):
         if self.pool.prefetch_kv_buffer is self._prefetch:
