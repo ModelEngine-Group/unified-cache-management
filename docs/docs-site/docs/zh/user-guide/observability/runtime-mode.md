@@ -31,19 +31,12 @@ curl -s http://127.0.0.1:8000/v1/ucm/runtime_mode
 
 ```json
 {
-  "engine_id": "engine-0",
-  "engine_ids": ["engine-0"],
-  "engine_count": 1,
   "mode": "enabled",
-  "enabled": true,
   "supported": true,
-  "connector": "UCMDirectConnector",
-  "connectors": ["UCMDirectConnector"],
   "engines": [
     {
       "engine_id": "engine-0",
       "mode": "enabled",
-      "enabled": true,
       "supported": true,
       "connector": "UCMDirectConnector"
     }
@@ -55,11 +48,9 @@ curl -s http://127.0.0.1:8000/v1/ucm/runtime_mode
 
 | 字段 | 含义 |
 | --- | --- |
-| `mode`、`enabled` | 调度侧聚合后的当前模式；各 EngineCore 调度进程报告不一致时为 `null`。 |
+| `mode` | 调度侧聚合后的当前模式；各 EngineCore 调度进程报告不一致时为 `null`。 |
 | `supported` | 所有 EngineCore 调度进程的 UCM 连接器都支持该开关时为 `true`。 |
-| `connector`、`connectors` | 调度侧上报的内部 UCM 连接器类名。 |
-| `engine_id`、`engine_ids`、`engine_count` | 本次调用触达的引擎标识与 EngineCore 调度进程数量。 |
-| `engines` | 每个调度进程的状态：`engine_id`、`mode`、`enabled`、`supported`、`connector`。 |
+| `engines` | 每个调度进程的状态：`engine_id`、`mode`、`supported`、`connector`；数组长度即本次调用触达的 EngineCore 调度进程数量。 |
 
 ## 关闭或开启 UCM
 

@@ -197,31 +197,16 @@ def _aggregate_states(states: list[Any]) -> dict[str, Any]:
             {
                 "engine_id": raw.get("engine_id"),
                 "mode": mode,
-                "enabled": enabled,
                 "supported": bool(raw.get("supported", False)),
                 "connector": raw.get("connector"),
             }
         )
 
     modes = {entry["mode"] for entry in engines}
-    connectors = sorted({entry["connector"] for entry in engines if entry["connector"]})
-    engine_ids = sorted(
-        {str(entry["engine_id"]) for entry in engines if entry["engine_id"]}
-    )
     unique_mode = next(iter(modes)) if len(modes) == 1 else None
     return {
-        "engine_id": engine_ids[0] if len(engine_ids) == 1 else None,
-        "engine_ids": engine_ids,
-        "engine_count": len(engines),
         "mode": unique_mode,
-        "enabled": (
-            (unique_mode == UCMRuntimeMode.ENABLED.value)
-            if unique_mode is not None
-            else None
-        ),
         "supported": all(entry["supported"] for entry in engines),
-        "connector": connectors[0] if len(connectors) == 1 else None,
-        "connectors": connectors,
         "engines": engines,
     }
 

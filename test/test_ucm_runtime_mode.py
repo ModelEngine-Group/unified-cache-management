@@ -249,17 +249,13 @@ class TestRuntimeModeHttpService:
         status, body = asyncio.run(service.get_state())
         assert status == 200
         assert core.calls == [(ENGINE_GET_METHOD, ())]
-        assert body["engine_id"] == "engine-0"
-        assert body["engine_count"] == 1
+        assert set(body) == {"mode", "supported", "engines"}
         assert body["mode"] == "enabled"
-        assert body["enabled"] is True
         assert body["supported"] is True
-        assert body["connector"] == "UCMDirectConnector"
         assert body["engines"] == [
             {
                 "engine_id": "engine-0",
                 "mode": "enabled",
-                "enabled": True,
                 "supported": True,
                 "connector": "UCMDirectConnector",
             }
@@ -274,14 +270,12 @@ class TestRuntimeModeHttpService:
         assert body["changed"] is True
         assert body["previous_mode"] == "enabled"
         assert body["mode"] == "disabled"
-        assert body["enabled"] is False
         assert core.state["enabled"] is False
         assert core.calls[-1] == (ENGINE_SET_METHOD, (False,))
 
         status, body = asyncio.run(service.get_state())
         assert status == 200
         assert body["mode"] == "disabled"
-        assert body["enabled"] is False
 
     def test_set_mode_round_trip_and_idempotence(self):
         core = FakeEngineCore()
@@ -333,7 +327,7 @@ class TestRuntimeModeHttpService:
         status, body = asyncio.run(service.get_state())
         assert status == 200
         assert body["supported"] is False
-        assert body["enabled"] is True
+        assert body["mode"] == "enabled"
         status, body = asyncio.run(service.set_mode({"enabled": False}))
         assert status == 409
         assert body["applied"] is False
@@ -347,16 +341,20 @@ class TestRuntimeModeHttpService:
         service = RuntimeModeHttpService(FakeEngineClient(core))
         status, body = asyncio.run(service.get_state())
         assert status == 200
-        assert body["engine_count"] == 2
-        assert body["engine_ids"] == ["engine-0", "engine-1"]
+        assert [state["engine_id"] for state in body["engines"]] == [
+            "engine-0",
+            "engine-1",
+        ]
         assert body["mode"] == "enabled"
 
         status, body = asyncio.run(service.set_mode({"enabled": False}))
         assert status == 200
         assert body["applied"] is True
         assert body["mode"] == "disabled"
-        assert body["engine_count"] == 2
-        assert [state["enabled"] for state in body["engines"]] == [False, False]
+        assert [state["mode"] for state in body["engines"]] == [
+            "disabled",
+            "disabled",
+        ]
         assert {call[0] for call in core.calls if call[1] == ENGINE_SET_METHOD} == {
             0,
             1,
@@ -373,7 +371,6 @@ class TestRuntimeModeHttpService:
         status, body = asyncio.run(service.get_state())
         assert status == 200
         assert body["mode"] is None
-        assert body["enabled"] is None
         assert len(body["engines"]) == 2
 
     def test_missing_call_utility_api_returns_503(self):
@@ -675,22 +672,21 @@ class TestRuntimeModeHttpRoutes:
         client = TestClient(app)
         response = client.get(ROUTE_PATH)
         assert response.status_code == 200
-        assert response.json()["enabled"] is True
+        assert response.json()["mode"] == "enabled"
 
         response = client.post(ROUTE_PATH, json={"enabled": False})
         assert response.status_code == 200
         assert response.json()["applied"] is True
-        assert response.json()["enabled"] is False
+        assert response.json()["mode"] == "disabled"
         assert response.json()["changed"] is True
 
         response = client.get(ROUTE_PATH)
         assert response.status_code == 200
-        assert response.json()["enabled"] is False
         assert response.json()["mode"] == "disabled"
 
         response = client.post(ROUTE_PATH, json={"mode": "enabled"})
         assert response.status_code == 200
-        assert response.json()["enabled"] is True
+        assert response.json()["mode"] == "enabled"
 
         response = client.post(ROUTE_PATH, json={"unknown": 1})
         assert response.status_code == 400
@@ -736,4 +732,4 @@ class TestRuntimeModeHttpRoutes:
         client = TestClient(app)
         response = client.get(ROUTE_PATH)
         assert response.status_code == 200
-        assert response.json()["enabled"] is True
+        assert response.json()["mode"] == "enabled"

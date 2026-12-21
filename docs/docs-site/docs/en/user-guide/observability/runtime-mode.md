@@ -31,19 +31,12 @@ Example response:
 
 ```json
 {
-  "engine_id": "engine-0",
-  "engine_ids": ["engine-0"],
-  "engine_count": 1,
   "mode": "enabled",
-  "enabled": true,
   "supported": true,
-  "connector": "UCMDirectConnector",
-  "connectors": ["UCMDirectConnector"],
   "engines": [
     {
       "engine_id": "engine-0",
       "mode": "enabled",
-      "enabled": true,
       "supported": true,
       "connector": "UCMDirectConnector"
     }
@@ -55,11 +48,9 @@ Example response:
 
 | Field | Meaning |
 | --- | --- |
-| `mode`, `enabled` | Aggregated scheduler-side mode. `null` while EngineCore schedulers report different modes. |
+| `mode` | Aggregated scheduler-side mode. `null` while EngineCore schedulers report different modes. |
 | `supported` | `true` only when every EngineCore scheduler's UCM connector implements the switch. |
-| `connector`, `connectors` | Inner UCM connector class name(s) reported by the scheduler(s). |
-| `engine_id`, `engine_ids`, `engine_count` | Engine identifiers and the number of EngineCore schedulers reached by this call. |
-| `engines` | Per-scheduler state: `engine_id`, `mode`, `enabled`, `supported`, `connector`. |
+| `engines` | Per-scheduler state: `engine_id`, `mode`, `supported`, `connector`. Its length is the number of EngineCore schedulers reached by this call. |
 
 ## Turn UCM off or on
 
