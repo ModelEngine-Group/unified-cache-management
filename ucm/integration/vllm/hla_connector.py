@@ -3800,18 +3800,24 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             ):
                 requests_dispatch_meta[request_id] = dispatch
 
-        for request_id in scheduler_output.finished_req_ids:
-            req_meta = self._retire_finished_req_id(request_id, resumed_req_ids)
-            if req_meta is not None:
-                self._release_deferred_state_checkpoints(req_meta)
-            self._stage_id_cache.pop(request_id, None)
-
         requests_dispatch_meta.update(self._pending_async_load_dispatches)
         self._pending_async_load_dispatches = {}
+
+        pre_pinned_blocks: list[Any] = []
+        pending_final_pinned = getattr(self, "_pending_final_pinned_blocks", None)
+        if pending_final:
+            for req_id, dispatch in pending_final.items():
+                requests_dispatch_meta.setdefault(req_id, dispatch)
+                if pending_final_pinned:
+                    pre_pinned_blocks.extend(pending_final_pinned.pop(req_id, ()))
+            pending_final.clear()
+
+        finished_req_ids = scheduler_output.finished_req_ids
         for request_id, offloads in (boundary_offloads or {}).items():
             req_meta = self.requests_meta.get(request_id)
             if req_meta is None:
                 continue
+            is_finished = request_id in finished_req_ids
             # Multiple offers for one prefix share a Store key. Use the last
             # snapshot and preserve the full-attention prefix of the dump list.
             checkpoints = {
@@ -3827,7 +3833,11 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                     not self.use_decode_offload and boundary > req_meta.num_token_ids
                 ):
                     continue
-                if defer_decode_state and boundary > req_meta.num_token_ids:
+                if (
+                    defer_decode_state
+                    and not is_finished
+                    and boundary > req_meta.num_token_ids
+                ):
                     self._defer_state_checkpoint(req_meta, gid, boundary, block_id)
                     if lcm_block_size > 0:
                         req_meta.next_dump_block = max(
@@ -3853,24 +3863,28 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                     )
                 dispatch = requests_dispatch_meta[request_id]
                 dump_keys, dump_blocks = dispatch.dump_block_ids
+                if any(
+                    existing_key == key and existing_gid == gid
+                    for existing_key, existing_gid in zip(
+                        dump_keys, dispatch.dump_group_ids
+                    )
+                ):
+                    continue
                 dump_keys.append(key)
                 dump_blocks.append(block_id)
                 dispatch.dump_group_ids.append(gid)
+
+        for request_id in finished_req_ids:
+            req_meta = self._retire_finished_req_id(request_id, resumed_req_ids)
+            if req_meta is not None:
+                self._release_deferred_state_checkpoints(req_meta)
+            self._stage_id_cache.pop(request_id, None)
 
         self._async_dump_req_ids.update(
             request_id
             for request_id, dispatch in requests_dispatch_meta.items()
             if dispatch.dump_block_ids[0]
         )
-
-        pre_pinned_blocks: list[Any] = []
-        pending_final_pinned = getattr(self, "_pending_final_pinned_blocks", None)
-        if pending_final:
-            for req_id, dispatch in pending_final.items():
-                requests_dispatch_meta.setdefault(req_id, dispatch)
-                if pending_final_pinned:
-                    pre_pinned_blocks.extend(pending_final_pinned.pop(req_id, ()))
-            pending_final.clear()
 
         state_block_ids = [
             vllm_block_id
