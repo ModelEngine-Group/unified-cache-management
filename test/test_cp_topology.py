@@ -549,17 +549,26 @@ class SyncLoadPatchTests(unittest.TestCase):
             def __init__(self, requests):
                 self.request_meta = requests
 
+        class FawaMetadata:
+            def __init__(self, requests):
+                self.request_meta = requests
+
         class Multi:
             def __init__(self, children):
                 self.metadata = children
 
         single = ModuleType("ucm.integration.vllm.ucm_connector")
         single.UCMConnectorMetadata = Metadata
+        hma = ModuleType("ucm.integration.vllm.hma_connector")
+        hma.UCMFAWAConnectorMetadata = FawaMetadata
         multi = ModuleType(
             "vllm.distributed.kv_transfer.kv_connector.v1.multi_connector"
         )
         multi.MultiKVConnectorMetadata = Multi
-        with patch.dict(sys.modules, {single.__name__: single, multi.__name__: multi}):
+        with patch.dict(
+            sys.modules,
+            {single.__name__: single, hma.__name__: hma, multi.__name__: multi},
+        ):
             check = namespace["_has_ucm_sync_load"]
             sync = Metadata(
                 {"r": SimpleNamespace(load_block_ids=([b"k"], [1]), load_async=False)}
@@ -570,10 +579,24 @@ class SyncLoadPatchTests(unittest.TestCase):
             empty = Metadata(
                 {"r": SimpleNamespace(load_block_ids=([], []), load_async=False)}
             )
+            fawa_sync = FawaMetadata(
+                {"r": SimpleNamespace(load_keys=[b"k"], load_async=False)}
+            )
+            fawa_async = FawaMetadata(
+                {"r": SimpleNamespace(load_keys=[b"k"], load_async=True)}
+            )
+            fawa_empty = FawaMetadata(
+                {"r": SimpleNamespace(load_keys=[], load_async=False)}
+            )
             self.assertTrue(check(sync))
             self.assertTrue(check(Multi([asynchronous, sync])))
+            self.assertTrue(check(Multi([asynchronous, fawa_sync])))
             self.assertFalse(check(asynchronous))
             self.assertFalse(check(empty))
+            # FAWA dispatch plans use load_keys instead of load_block_ids.
+            self.assertTrue(check(fawa_sync))
+            self.assertFalse(check(fawa_async))
+            self.assertFalse(check(fawa_empty))
             self.assertFalse(check(object()))
 
             class Scheduler:
@@ -593,6 +616,9 @@ class SyncLoadPatchTests(unittest.TestCase):
                 (sync, False, True),
                 (asynchronous, False, False),
                 (empty, False, False),
+                (fawa_sync, False, True),
+                (fawa_async, False, False),
+                (fawa_empty, False, False),
                 (object(), False, False),
                 (asynchronous, True, True),
             ]:

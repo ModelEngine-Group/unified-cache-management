@@ -19,11 +19,12 @@ enable_metrics: true
 
 以下字段写在 YAML 根级，模型或引擎特定限制在说明中标出。
 
-UCM、HLA 和 HMA 的整存整取模式使用请求级异步加载外部 KV。Worker 轮询 Store 任务，达到 `ucm_connector_config.timeout_ms` 后仍未完成时，会阻塞等待该任务的 I/O 排空。轮询阈值默认为 30 秒，设为 `0` 可关闭超时触发的等待。
+UCM 整存整取 connector 与 HLA direct 默认使用请求级异步加载外部 KV（CP 需 `use_layerwise: false`）；HMA（FAWA）需设置 `use_prefetch: true` 开启。Worker 轮询 Store 任务，达到 `ucm_connector_config.timeout_ms` 后仍未完成时，会阻塞等待该任务的 I/O 排空。轮询阈值默认为 30 秒，设为 `0` 可关闭超时触发的等待。
 
 | 配置项 | 是否必填 | 取值类型 | 取值范围 | 配置说明 |
 | --- | --- | --- | --- | --- |
-| `use_layerwise` | 选填 | bool | 默认 `true` | 是否启用分层（逐层）加载和保存模式。推荐设置为 `true`，DeepSeek v4 系列模型推荐设置为 `false`。 |
+| `use_layerwise` | 选填 | bool | 默认 `true` | 是否启用分层（逐层）加载和保存模式。推荐设置为 `true`，DeepSeek v4 系列模型推荐设置为 `false`。固定模式 connector（FAWA、hit_ratio Mock）及 Lite/monitor 路径会忽略该选项并告警。 |
+| `use_prefetch` | 选填 | bool | 默认 `false`；Direct/Mock/HLA direct 默认 `true`，CP 需 `use_layerwise: false` | 请求级预取（请求异步加载）：HBM 块分配后立即下发 KV 加载，请求在加载完成后恢复。仅 direct 模式 connector（Direct、HLA direct、FAWA、Mock）生效；layerwise 模式与 Lite/monitor 路径忽略并告警。`kv_load_failure_policy='recompute'` 要求异步加载。 |
 | `use_decode_offload` | 选填 | bool | 默认 `false` | 是否启用 decode 阶段新生成完整块的增量 KV cache 落盘。PD 混布场景支持 UCM 支持的全部模型；PD 分离场景当前仅支持 DeepSeek-V4.1-Flash。 |
 | `enable_event_sync` | 选填 | bool | 默认 `true` | 性能优化开关，推荐开启。 |
 | `persist_token_threshold` | 选填 | int | `0` | 当请求长度小于 `persist_token_threshold` 时，UCM 软件不对该请求进行处理。 |
