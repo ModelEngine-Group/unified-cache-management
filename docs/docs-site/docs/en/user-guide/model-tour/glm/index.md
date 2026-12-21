@@ -1383,18 +1383,20 @@
 
     === "GLM-5.3-Flash"
 
-        Deploy `GLM-5.3-Flash` with UCM on vLLM using a prebuilt Docker image on NVIDIA H100.
+        <span id="h100-glm-5-3-flash"></span>
 
-        <h3>1. Start the Docker container</h2>
+        Deploy `GLM-5.3-Flash` with UCM on vLLM 0.35.0 using a prebuilt Docker image on 8 × NVIDIA H100 80GB.
+
+        <h3>1. Start the Docker container</h3>
 
         Set `MODEL_PATH` to the local model directory and copy a CUDA **UCM image** reference supporting this model and H100 from [Quickstart](../../quick_start/index.md#vllm) into `IMAGE`. Run on the **host**:
 
         ```bash
-        export MODEL_PATH=/data/weights/GLM-5.3-Flash
+        export MODEL_PATH=/mnt/model/GLM-5.3-Flash
         export IMAGE='<full CUDA UCM image reference from Quickstart>'
-        export CONTAINER_NAME=glm53flash-ucm-h100
+        export CONTAINER_NAME=h100-ucm
 
-        mkdir -p /data/ucm/cache /data/ucm/log
+        mkdir -p /data/ucm/GLM-5.3-Flash/cache /data/ucm/GLM-5.3-Flash/log
         docker pull "$IMAGE"
 
         docker run --rm -it \
@@ -1403,73 +1405,64 @@
             --gpus '"device=0,1,2,3,4,5,6,7"' \
             --ipc=host \
             --network=host \
-            -v "$MODEL_PATH:/data/weights/GLM-5.3-Flash:ro" \
+            -v "$MODEL_PATH:/mnt/model/GLM-5.3-Flash:ro" \
             -v /data/ucm:/data/ucm \
             --workdir /workspace \
             --entrypoint /bin/bash \
             "$IMAGE"
         ```
 
-        <h3>2. Configure UCM</h2>
+        <h3>2. Configure UCM</h3>
 
         Run **inside the container** to create `/workspace/ucm_config_example.yaml`:
 
         ```bash
-        mkdir -p /data/ucm/cache /data/ucm/log
+        mkdir -p /data/ucm/GLM-5.3-Flash/cache /data/ucm/GLM-5.3-Flash/log
 
         cat > /workspace/ucm_config_example.yaml <<'EOF'
         ucm_connectors:
           - ucm_connector_name: "UcmPipelineStore"
             ucm_connector_config:
               store_pipeline: "Cache|Posix"
-              storage_backends: "/data/ucm/cache"
+              storage_backends: "/data/ucm/GLM-5.3-Flash/cache"
               posix_capacity_gb: 10240
               posix_io_engine: "psync"
-              posix_data_trans_concurrency: 32
+              posix_data_trans_concurrency: 128
         EOF
         ```
 
-        - `Cache|Posix` transfers KV data through host memory and persists it under `/data/ucm/cache`.
+        - `Cache|Posix` transfers KV data through host memory and persists it under `/data/ucm/GLM-5.3-Flash/cache`.
         - `posix_capacity_gb: 10240` sets the UCM-visible filesystem capacity in GiB; garbage collection starts when estimated KV cache usage reaches about 70% of it.
-        - `posix_io_engine: "psync"` selects synchronous I/O; `posix_data_trans_concurrency: 32` limits concurrent Posix transfer tasks.
+        - `posix_io_engine: "psync"` selects synchronous I/O; `posix_data_trans_concurrency: 128` limits concurrent Posix transfer tasks.
 
         For parameter definitions, see [Configuration Parameters](../../../reference/config-parameters.md).
 
-        <h3>3. Launch the service</h2>
+        <h3>3. Launch the service</h3>
 
         Run **inside the container**:
 
         ```bash
-        export MODEL_PATH=/data/weights/GLM-5.3-Flash
+        export PLATFORM=cuda
         export ENABLE_UCM_PATCH=1
-        export UCM_LOG_PATH=/data/ucm/log
+        export UCM_LOG_PATH=/data/ucm/GLM-5.3-Flash/log
+        export UC_LOGGER_LEVEL=info
+        export VLLM_ENGINE_READY_TIMEOUT_S=3600
+        export VLLM_SERVER_DEV_MODE=1
 
-        vllm serve "$MODEL_PATH" \
-            --host 0.0.0.0 \
-            --port 7800 \
-            --data-parallel-size 1 \
-            --tensor-parallel-size 8 \
-            --served-model-name glm \
-            --max-model-len 133120 \
-            --max-num-seqs 8 \
-            --max-num-batched-tokens 8192 \
-            --trust-remote-code \
-            --gpu-memory-utilization 0.90 \
-            --enable-prefix-caching \
-            --block-size 128 \
-            --enable-auto-tool-choice \
-            --tool-call-parser glm47 \
-            --reasoning-parser glm47 \
-            --speculative-config '{"method":"mtp","num_speculative_tokens":1}' \
-            --enforce-eager \
-            --kv-transfer-config '{
-                "kv_connector": "UCMConnector",
-                "kv_connector_module_path": "ucm.integration.vllm.ucm_connector",
-                "kv_role": "kv_both",
-                "kv_connector_extra_config": {
-                    "UCM_CONFIG_FILE": "/workspace/ucm_config_example.yaml"
-                }
-            }'
+        KVT='{"kv_connector":"UCMConnector","kv_connector_module_path":"ucm.integration.vllm.ucm_connector","kv_role":"kv_both","kv_connector_extra_config":{"UCM_CONFIG_FILE":"/workspace/ucm_config_example.yaml"}}'
+
+        vllm serve /mnt/model/GLM-5.3-Flash \
+          --host 0.0.0.0 --port 9000 \
+          --served-model-name zai-org/GLM-5.3-Flash \
+          --tensor-parallel-size 8 \
+          --tool-call-parser glm47 \
+          --enable-auto-tool-choice \
+          --reasoning-parser glm47 \
+          --no-enable-flashinfer-autotune \
+          --limit-mm-per-prompt '{"image": 0, "video": 0}' \
+          --language-model-only \
+          --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+          --kv-transfer-config "$KVT"
         ```
 
         `--kv-transfer-config` connects vLLM to UCM and specifies the configuration file created above:
@@ -1481,18 +1474,18 @@
         | `kv_role` | `kv_both` enables both cache loading and saving. |
         | `kv_connector_extra_config.UCM_CONFIG_FILE` | Points to `/workspace/ucm_config_example.yaml`. |
 
-        <h3>4. Call the API</h2>
+        <h3>4. Call the API</h3>
 
         Once the service is ready, open a **second host terminal**:
 
         ```bash
-        curl --fail http://127.0.0.1:7800/health
-        curl --fail http://127.0.0.1:7800/v1/models
+        curl --fail http://127.0.0.1:9000/health
+        curl --fail http://127.0.0.1:9000/v1/models
 
-        curl --fail-with-body http://127.0.0.1:7800/v1/chat/completions \
+        curl --fail-with-body http://127.0.0.1:9000/v1/chat/completions \
             -H 'Content-Type: application/json' \
             -d '{
-                "model": "glm",
+                "model": "zai-org/GLM-5.3-Flash",
                 "messages": [
                     {
                         "role": "user",
@@ -1504,4 +1497,129 @@
             }'
         ```
 
-        Expect HTTP 200, `glm` in the model list, and a chat completion response containing the `choices` field.
+        Expect HTTP 200, `zai-org/GLM-5.3-Flash` in the model list, and a chat completion response containing the `choices` field.
+
+    === "GLM-5.3-W4A8"
+
+        <span id="h100-glm-5-3-w4a8"></span>
+
+        Deploy `GLM-5.3-W4A8` with UCM on vLLM 0.35.0 using a prebuilt Docker image on 8 × NVIDIA H100 80GB.
+
+        <h3>1. Start the Docker container</h3>
+
+        Set `MODEL_PATH` to the local model directory and copy a CUDA **UCM image** reference supporting this model and H100 from [Quickstart](../../quick_start/index.md#vllm) into `IMAGE`. Run on the **host**:
+
+        ```bash
+        export MODEL_PATH=/mnt/model/GLM-5.3-W4A8
+        export IMAGE='<full CUDA UCM image reference from Quickstart>'
+        export CONTAINER_NAME=h100-ucm
+
+        mkdir -p /data/ucm/GLM-5.3-W4A8/cache /data/ucm/GLM-5.3-W4A8/log
+        docker pull "$IMAGE"
+
+        docker run --rm -it \
+            --ulimit nofile=1048576:1048576 \
+            --name "$CONTAINER_NAME" \
+            --gpus '"device=0,1,2,3,4,5,6,7"' \
+            --ipc=host \
+            --network=host \
+            -v "$MODEL_PATH:/mnt/model/GLM-5.3-W4A8:ro" \
+            -v /data/ucm:/data/ucm \
+            --workdir /workspace \
+            --entrypoint /bin/bash \
+            "$IMAGE"
+        ```
+
+        <h3>2. Configure UCM</h3>
+
+        Run **inside the container** to create `/workspace/ucm_config_example.yaml`:
+
+        ```bash
+        mkdir -p /data/ucm/GLM-5.3-W4A8/cache /data/ucm/GLM-5.3-W4A8/log
+
+        cat > /workspace/ucm_config_example.yaml <<'EOF'
+        ucm_connectors:
+          - ucm_connector_name: "UcmPipelineStore"
+            ucm_connector_config:
+              store_pipeline: "Cache|Posix"
+              storage_backends: "/data/ucm/GLM-5.3-W4A8/cache"
+              posix_capacity_gb: 10240
+              posix_io_engine: "psync"
+              posix_data_trans_concurrency: 128
+        EOF
+        ```
+
+        - `Cache|Posix` transfers KV data through host memory and persists it under `/data/ucm/GLM-5.3-W4A8/cache`.
+        - `posix_capacity_gb: 10240` sets the UCM-visible filesystem capacity in GiB; garbage collection starts when estimated KV cache usage reaches about 70% of it.
+        - `posix_io_engine: "psync"` selects synchronous I/O; `posix_data_trans_concurrency: 128` limits concurrent Posix transfer tasks.
+
+        For parameter definitions, see [Configuration Parameters](../../../reference/config-parameters.md).
+
+        <h3>3. Launch the service</h3>
+
+        Run **inside the container**:
+
+        ```bash
+        export PLATFORM=cuda
+        export ENABLE_UCM_PATCH=1
+        export UCM_LOG_PATH=/data/ucm/GLM-5.3-W4A8/log
+        export UC_LOGGER_LEVEL=info
+        export VLLM_DEEP_GEMM_WARMUP=skip
+        export VLLM_ENGINE_READY_TIMEOUT_S=3600
+        export VLLM_SERVER_DEV_MODE=1
+
+        SPEC='{"method":"mtp","num_speculative_tokens":5}'
+        KVT='{"kv_connector":"UCMConnector","kv_connector_module_path":"ucm.integration.vllm.ucm_connector","kv_role":"kv_both","kv_connector_extra_config":{"UCM_CONFIG_FILE":"/workspace/ucm_config_example.yaml"}}'
+
+        vllm serve /mnt/model/GLM-5.3-W4A8 \
+          --host 0.0.0.0 --port 9000 \
+          --served-model-name zai-org/GLM-5.3 \
+          --tensor-parallel-size 8 \
+          --enable-expert-parallel \
+          --trust-remote-code \
+          --max-model-len 262144 \
+          --max-num-seqs 4 \
+          --gpu-memory-utilization 0.92 \
+          --kv-cache-dtype fp8_ds_mla \
+          --tool-call-parser glm47 \
+          --enable-auto-tool-choice \
+          --reasoning-parser glm47 \
+          --no-enable-flashinfer-autotune \
+          --speculative-config "$SPEC" \
+          --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+          --kv-transfer-config "$KVT"
+        ```
+
+        `--kv-transfer-config` connects vLLM to UCM and specifies the configuration file created above:
+
+        | Field | Purpose |
+        | --- | --- |
+        | `kv_connector` | Selects `UCMConnector`. |
+        | `kv_connector_module_path` | Specifies the connector module: `ucm.integration.vllm.ucm_connector`. |
+        | `kv_role` | `kv_both` enables both cache loading and saving. |
+        | `kv_connector_extra_config.UCM_CONFIG_FILE` | Points to `/workspace/ucm_config_example.yaml`. |
+
+        <h3>4. Call the API</h3>
+
+        Once the service is ready, open a **second host terminal**:
+
+        ```bash
+        curl --fail http://127.0.0.1:9000/health
+        curl --fail http://127.0.0.1:9000/v1/models
+
+        curl --fail-with-body http://127.0.0.1:9000/v1/chat/completions \
+            -H 'Content-Type: application/json' \
+            -d '{
+                "model": "zai-org/GLM-5.3",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "Explain the role of KV cache in large language model inference."
+                    }
+                ],
+                "max_completion_tokens": 1024,
+                "temperature": 0
+            }'
+        ```
+
+        Expect HTTP 200, `zai-org/GLM-5.3` in the model list, and a chat completion response containing the `choices` field.

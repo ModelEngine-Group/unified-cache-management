@@ -108,14 +108,35 @@
     if (section.hidden) section.open = false;
   }
 
+  function appendVersions(container, items, prefix) {
+    if (prefix) container.append(document.createTextNode(prefix));
+    items.forEach((item, index) => {
+      if (index > 0) container.append(document.createTextNode(" · "));
+      if (item.href) {
+        const link = document.createElement("a");
+        link.href = item.href;
+        link.textContent = item.version;
+        container.append(link);
+      } else {
+        container.append(document.createTextNode(item.version));
+      }
+    });
+  }
+
   function versionCell(versions, engine, text) {
     const perLine = 3;
-    const firstLine = `${engine} ${versions.slice(0, perLine).join(" · ")}`;
-    if (versions.length <= perLine) return cell("td", firstLine);
+    const firstItems = versions.slice(0, perLine);
+    const firstLine = `${engine} ${firstItems.map((item) => item.version).join(" · ")}`;
+    if (versions.length <= perLine) {
+      const node = document.createElement("td");
+      appendVersions(node, firstItems, `${engine} `);
+      return node;
+    }
 
     const details = document.createElement("details");
     details.className = "ucm-matrix-versions";
-    const summary = cell("summary", firstLine);
+    const summary = document.createElement("summary");
+    appendVersions(summary, firstItems, `${engine} `);
     summary.setAttribute("aria-label", `${firstLine}. ${text.moreVersions}`);
     const arrow = document.createElement("span");
     arrow.className = "ucm-matrix-version-arrow";
@@ -123,7 +144,9 @@
     summary.append(arrow);
     details.append(summary);
     for (let offset = perLine; offset < versions.length; offset += perLine) {
-      details.append(cell("div", versions.slice(offset, offset + perLine).join(" · ")));
+      const line = document.createElement("div");
+      appendVersions(line, versions.slice(offset, offset + perLine));
+      details.append(line);
     }
     const node = document.createElement("td");
     node.append(details);
@@ -184,12 +207,14 @@
       }
       const matchingVersions = new Map();
       for (const [model, entries] of eligible.get(state.device) || []) {
-        const versions = new Set();
+        const versions = new Map();
         for (const entry of entries) {
           if (!isSglang && !state.strategy.every((strategy) => entry.parallel?.includes(strategy))) continue;
-          versions.add(entry.version);
+          if (!versions.has(entry.version) || entry.href) {
+            versions.set(entry.version, {version: entry.version, href: entry.href});
+          }
         }
-        if (versions.size) matchingVersions.set(model, [...versions]);
+        if (versions.size) matchingVersions.set(model, [...versions.values()]);
       }
       if (!matchingVersions.has(state.model)) state.model = "";
       const strategyOptions = strategies.map((value) => ({
