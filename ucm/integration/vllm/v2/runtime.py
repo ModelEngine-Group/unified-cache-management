@@ -44,6 +44,7 @@ UCM_CHUNK_ID_VERSION = 9
 UCM_CONNECTOR_V2_NAME = "UCMConnectorV2"
 _CONNECTOR_LAUNCH_KEYS = (
     "chunk_size",
+    "use_prefetch",
     "use_layerwise",
     "load_tokens_threshold",
     "store_module",
@@ -137,9 +138,14 @@ def _parse_launch_config(raw_config: dict[str, Any]) -> dict[str, Any]:
     for key in _CONNECTOR_LAUNCH_KEYS:
         if key not in launch_config and key in connector_config:
             launch_config[key] = connector_config[key]
-    launch_config["store_config"] = {
+    store_config = {
         key: value for key, value in connector_config.items() if value is not None
     }
+    # v1 accepts colon-separated paths. Native Posix expects a list.
+    backends = store_config.get("storage_backends")
+    if isinstance(backends, str):
+        store_config["storage_backends"] = backends.split(":")
+    launch_config["store_config"] = store_config
     return launch_config
 
 
@@ -317,6 +323,7 @@ class UCMRuntimeContext:
     rank: ParallelRank | None
     parallel_topology: ParallelTopology
     launch_config: dict[str, Any]
+    use_prefetch: bool
     use_layerwise: bool
     spec: UCMKVCacheSpec
     fingerprint: str
@@ -405,6 +412,7 @@ class UCMRuntimeContext:
         )
         model_dtype = str(vllm_config.model_config.dtype).rsplit(".", 1)[-1]
         block_first = is_block_first_layout(kv_cache_config, device_type)
+        use_prefetch = bool(launch_config.get("use_prefetch", True))
         use_layerwise = bool(
             launch_config.get(
                 "use_layerwise", device_type != "cuda" and not block_first
@@ -438,13 +446,14 @@ class UCMRuntimeContext:
         )
         logger.info(
             "UCM fingerprint=%s model=%s device=%s dtype=%s chunk_size=%d "
-            "topology=%s layerwise=%s lookahead=%d",
+            "topology=%s prefetch=%s layerwise=%s lookahead=%d",
             fingerprint,
             vllm_config.model_config.model,
             device_type,
             model_dtype,
             spec.chunk_size,
             parallel_topology,
+            use_prefetch,
             use_layerwise,
             num_hash_lookahead_tokens,
         )
@@ -456,6 +465,7 @@ class UCMRuntimeContext:
             rank=rank,
             parallel_topology=parallel_topology,
             launch_config=launch_config,
+            use_prefetch=use_prefetch,
             use_layerwise=use_layerwise,
             spec=spec,
             fingerprint=fingerprint,

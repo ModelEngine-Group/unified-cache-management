@@ -90,7 +90,7 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
         self.connector_scheduler.on_new_request(request)
 
     def may_load_async(self, request: Request) -> bool:
-        return not self.context.use_layerwise and not request.skip_reading_external_kv
+        return False
 
     def bind_gpu_block_pool(self, gpu_block_pool: BlockPool) -> None:
         if self.connector_scheduler is not None:
@@ -175,13 +175,7 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
 
     def get_transfer_results(self, finished_req_ids):
         self.connector_worker.poll_finished()
-        finished = self.connector_worker.take_finished_loads()
-        return KVConnectorTransferResults(
-            finished_recving=set(finished),
-            failed_recving={
-                request_id for request_id, success in finished.items() if not success
-            },
-        )
+        return KVConnectorTransferResults()
 
     def build_connector_worker_meta(self):
         return self.connector_worker.build_connector_worker_meta()
@@ -190,15 +184,7 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
         return self.connector_worker.get_block_ids_with_load_errors()
 
     def update_state_after_alloc(self, request, blocks, num_external_tokens):
-        self.connector_scheduler.update_state_after_alloc(
-            request,
-            num_external_tokens,
-            block_tables=(
-                blocks.get_block_ids()
-                if not self.context.use_layerwise and num_external_tokens > 0
-                else ()
-            ),
-        )
+        self.connector_scheduler.update_state_after_alloc(request, num_external_tokens)
 
     def request_finished_all_groups(self, request, block_ids):
         self.connector_scheduler.request_finished(request.request_id)
