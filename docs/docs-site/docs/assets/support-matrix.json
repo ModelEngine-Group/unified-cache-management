@@ -36,13 +36,13 @@
       },
       {"name": "DeepSeek V4 Flash", "status": {"vllm": "supported", "vllm-ascend": "supported", "hicache": "supported", "linker": "supported"}, "parallel": ["dp", "tp", "pcp"],
         "versions": {
-          "vllm": [{"version": "0.33.0"}, {"version": "0.34.0"}],
+          "vllm": [{"version": "0.33.0"}, {"version": "0.34.0"}, {"version": "0.35.0", "href": "../model-tour/deepseek/#h100-deepseek-v4-flash-0731"}],
           "vllm-ascend": [{"version": "0.30.0"}, {"version": "0.32.0rc1"}, {"version": "0.34.0rc1"}]
         }
       },
       {"name": "DeepSeek V4.1 Flash", "status": {"vllm": "supported", "vllm-ascend": "supported", "hicache": "supported", "linker": "supported"}, "parallel": ["dp", "tp", "pcp"],
         "versions": {
-          "vllm": [{"version": "0.33.0"}, {"version": "0.34.0"}],
+          "vllm": [{"version": "0.33.0"}, {"version": "0.34.0"}, {"version": "0.35.0", "href": "../model-tour/deepseek/#h100-deepseek-v4-1-flash-1017"}],
           "vllm-ascend": [{"version": "0.30.0"}, {"version": "0.32.0rc1"}, {"version": "0.34.0rc1"}]
         }
       }
@@ -98,13 +98,13 @@
       },
       {"name": "GLM-5.3", "status": {"vllm": "supported", "vllm-ascend": "supported", "linker": "supported", "hicache": "supported"}, "parallel": ["dp", "tp", "pp", "pcp", "dcp"],
         "versions": {
-          "vllm": [{"version": "0.33.0"}, {"version": "0.34.0"}],
+          "vllm": [{"version": "0.33.0"}, {"version": "0.34.0"}, {"version": "0.35.0", "href": "../model-tour/glm/#h100-glm-5-3-w4a8"}],
           "vllm-ascend": [{"version": "0.30.0"}, {"version": "0.32.0rc1"}, {"version": "0.34.0rc1"}]
         }
       },
       {"name": "GLM-5.3-Flash", "status": {"vllm": "supported", "vllm-ascend": "supported", "hicache": "supported"}, "parallel": ["dp", "tp", "pp", "pcp", "dcp"],
         "versions": {
-          "vllm": [{"version": "0.33.0"}, {"version": "0.34.0"}],
+          "vllm": [{"version": "0.33.0"}, {"version": "0.34.0"}, {"version": "0.35.0", "href": "../model-tour/glm/#h100-glm-5-3-flash"}],
           "vllm-ascend": [{"version": "0.30.0"}, {"version": "0.32.0rc1"}, {"version": "0.34.0rc1"}]
         }
       }
