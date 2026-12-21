@@ -3818,9 +3818,11 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         self._pending_async_load_dispatches = {}
 
         pre_pinned_blocks: list[Any] = []
+        final_req_ids: set[str] = set()
         pending_final_pinned = getattr(self, "_pending_final_pinned_blocks", None)
         if pending_final:
             for req_id, dispatch in pending_final.items():
+                final_req_ids.add(req_id)
                 requests_dispatch_meta.setdefault(req_id, dispatch)
                 if pending_final_pinned:
                     pre_pinned_blocks.extend(pending_final_pinned.pop(req_id, ()))
@@ -3897,7 +3899,9 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         self._async_dump_req_ids.update(
             request_id
             for request_id, dispatch in requests_dispatch_meta.items()
-            if dispatch.dump_block_ids[0]
+            if request_id not in finished_req_ids
+            and request_id not in final_req_ids
+            and dispatch.dump_block_ids[0]
         )
 
         state_block_ids = [
