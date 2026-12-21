@@ -856,6 +856,7 @@ class FAWARequestDispatchMeta:
     dump_hash_end: int = 0
     dump_vllm_block_ids: tuple[list[int], ...] = field(default_factory=tuple)
     load_async: bool = field(default=False, kw_only=True)
+    dump_generation: int = field(default=0, kw_only=True)
 
 
 @dataclass
@@ -1016,6 +1017,9 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         self.dump_owner_rank = (
             self.tp_rank % self.tp_size
         ) + self.tp_size * self.pcp_rank
+        if role == KVConnectorRole.WORKER:
+            # Dump owners write disjoint keys, so success must union by writer.
+            self._connector_worker_meta.dump_sharded = self.dump_owner_size > 1
         logger.info(
             "FAWA dump ownership: tp_rank=%s, pcp_rank=%s, " "dump_owner_rank=%s/%s",
             self.tp_rank,
@@ -2546,6 +2550,9 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             ptrs,
             event_handle,
             store_kind=label,
+            generations_by_request=self._dump_generations_by_request(
+                block_ids_by_request
+            ),
         )
         return FAWADumpTask(
             label=label,

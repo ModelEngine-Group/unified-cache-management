@@ -408,3 +408,58 @@ def test_rank_consistency_enabled_combines_dump_and_health_sync(connector_module
 
     sched.update_connector_output(SimpleNamespace(kv_connector_worker_meta=agg))
     assert sched_store.bypass_calls == [["pipeline/0:PosixStore"]]
+
+
+def test_sharded_dump_success_unions_disjoint_writers(connector_modules):
+    ucm_conn, _, _, _ = connector_modules
+    rank0 = ucm_conn.UCMWorkerMetadata(
+        is_mla=False,
+        dump_sharded=True,
+        dump_succeeded_blocks={("FA", "r", b"s0", 2)},
+    )
+    rank1 = ucm_conn.UCMWorkerMetadata(
+        is_mla=False,
+        dump_sharded=True,
+        dump_succeeded_blocks={("FA", "r", b"s1", 2)},
+    )
+    assert rank0.aggregate(rank1).dump_succeeded_blocks == {
+        ("FA", "r", b"s0", 2),
+        ("FA", "r", b"s1", 2),
+    }
+
+
+def test_head_partition_dump_success_still_intersects(connector_modules):
+    ucm_conn, _, _, _ = connector_modules
+    rank0 = ucm_conn.UCMWorkerMetadata(
+        is_mla=False,
+        dump_succeeded_blocks={("FA", "r", b"k", 2), ("FA", "r", b"z", 2)},
+    )
+    rank1 = ucm_conn.UCMWorkerMetadata(
+        is_mla=False,
+        dump_succeeded_blocks={("FA", "r", b"k", 2)},
+    )
+    assert rank0.aggregate(rank1).dump_succeeded_blocks == {("FA", "r", b"k", 2)}
+
+
+def test_pp_stages_intersect_sharded_dump_success(connector_modules):
+    ucm_conn, _, _, _ = connector_modules
+    stage0_rank0 = ucm_conn.UCMWorkerMetadata(
+        is_mla=False,
+        dump_sharded=True,
+        pp_rank=0,
+        dump_succeeded_blocks={("FA", "r", b"s0", 2)},
+    )
+    stage0_rank1 = ucm_conn.UCMWorkerMetadata(
+        is_mla=False,
+        dump_sharded=True,
+        pp_rank=0,
+        dump_succeeded_blocks={("FA", "r", b"s1", 2)},
+    )
+    stage1 = ucm_conn.UCMWorkerMetadata(
+        is_mla=False,
+        dump_sharded=True,
+        pp_rank=1,
+        dump_succeeded_blocks={("FA", "r", b"s0", 2)},
+    )
+    merged = stage0_rank0.aggregate(stage0_rank1).aggregate(stage1)
+    assert merged.dump_succeeded_blocks == {("FA", "r", b"s0", 2)}

@@ -466,6 +466,9 @@ class RequestDispatchMeta:
     # Keep this keyword-only so adding the optional async flag does not change
     # positional constructor semantics for connector-specific subclasses.
     load_async: bool = field(default=False, kw_only=True)
+    # Scheduler dump generation carried with this dispatch so a later
+    # re-dispatch of the same request cannot rewrite an older completion.
+    dump_generation: int = field(default=0, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -1650,17 +1653,21 @@ class UCMWorkerMetadata(KVConnectorWorkerMetadata):
     """Worker-to-scheduler metadata for load failures and Dump success."""
 
     is_mla: bool = False
+    # True when ranks dump disjoint keys (DCP shards, PCP/TP dump owners).
+    dump_sharded: bool = False
     # PP stage that produced this metadata; dump success aggregates per stage.
     pp_rank: int = 0
     load_failed_reqs: set[str] = field(default_factory=set)
     missing_reqs: set[str] = field(default_factory=set)
     missing_blocks: set[bytes] = field(default_factory=set)
-    # Dump records carry the store kind, request ID, and rank0 / lookup hash.
-    dump_succeeded_blocks: set[tuple[str, str, bytes]] = field(default_factory=set)
-    dump_failed_blocks: set[tuple[str, str, bytes]] = field(default_factory=set)
-    load_failed_dump_blocks: set[tuple[str, str, bytes]] = field(default_factory=set)
+    # Dump records carry store kind, request ID, lookup hash, and dispatch generation.
+    dump_succeeded_blocks: set[tuple[str, str, bytes, int]] = field(default_factory=set)
+    dump_failed_blocks: set[tuple[str, str, bytes, int]] = field(default_factory=set)
+    load_failed_dump_blocks: set[tuple[str, str, bytes, int]] = field(
+        default_factory=set
+    )
     # Per-stage dump success while aggregating: a flat set cannot fold per stage.
-    dump_succeeded_by_stage: dict[int, set[tuple[str, str, bytes]]] = field(
+    dump_succeeded_by_stage: dict[int, set[tuple[str, str, bytes, int]]] = field(
         default_factory=dict
     )
     # Pipeline layer IDs (e.g. "pipeline/0:PosixStore") locally unhealthy on any worker.
@@ -1675,11 +1682,12 @@ class UCMWorkerMetadata(KVConnectorWorkerMetadata):
         self.missing_blocks.update(rank0_block_ids)
 
     def fresh(self) -> "UCMWorkerMetadata":
-        return type(self)(is_mla=self.is_mla)
+        return type(self)(is_mla=self.is_mla, dump_sharded=self.dump_sharded)
 
     def aggregate(self, other: Any) -> Any:
         assert isinstance(other, UCMWorkerMetadata)
         assert self.is_mla == other.is_mla
+        assert self.dump_sharded == other.dump_sharded
 
         self.load_failed_reqs.update(other.load_failed_reqs)
         self.missing_reqs.update(other.missing_reqs)
@@ -1690,12 +1698,13 @@ class UCMWorkerMetadata(KVConnectorWorkerMetadata):
         # Every PP stage reports the same keys (data is isolated by directory),
         # so each rule below spans all stages. Stages that dump disjoint keys
         # aggregate in their own subclass (HLAWorkerMetadata).
-        if not self.is_mla:
-            # blocks should be dumped by all ranks
+        if not self.is_mla and not self.dump_sharded:
+            # Same lookup key must succeed on every required head partition.
             self.dump_succeeded_blocks.intersection_update(other.dump_succeeded_blocks)
             return self
-        # Each rank dumps a slice of the blocks, so a stage is the union of its
-        # ranks, while every stage holds its own layers of a block: intersect.
+        # MLA slices, DCP shards, and dump-owner ranks write disjoint keys, so a
+        # stage is the union of its ranks. Every PP stage still holds its own
+        # layers of a block, so stages intersect.
         by_stage = self.dump_succeeded_by_stage
         if not by_stage:
             by_stage[self.pp_rank] = set(self.dump_succeeded_blocks)
@@ -1871,8 +1880,10 @@ class UCMDirectConnector(KVConnectorBase_V1):
         # Scheduler-side requests whose external load has already been dispatched.
         self._async_load_req_ids: set[str] = set()
         self._load_failed_req_ids: set[str] = set()
-        # Last dump lookup hashes dispatched for each request.
-        self._last_dump_keys_by_request: dict[str, set[tuple[str, str, bytes]]] = {}
+        # Last dump lookup hashes dispatched for each request, with generation.
+        self._last_dump_keys_by_request: dict[str, set[tuple[str, str, bytes, int]]] = (
+            {}
+        )
         # Worker-side tasks that outlive the metadata step that submitted them.
         self._pending_load_tasks: dict[str, PendingLoadTask] = {}
         self._bound_async_load_event = 0
@@ -2474,7 +2485,9 @@ class UCMDirectConnector(KVConnectorBase_V1):
         # lookup, or HBM hit boundary moved) do a full prefix lookup from
         # hbm_hit_block_num. If the last previously-hit block is no longer
         # fully present (a partial cross-rank hit cannot be loaded either),
-        # fall back to that same full lookup.
+        # fall back to that same full lookup. Recheck the skipped external
+        # prefix first: a later bad dump can hide a middle block that resume
+        # would otherwise keep treating as a hit.
         lookup_start_block_num = hbm_hit_block_num
         resume_from_last_hit = False
         if request.request_id in self.requests_meta:
@@ -2483,8 +2496,12 @@ class UCMDirectConnector(KVConnectorBase_V1):
                 req_meta.hbm_hit_block_num <= hbm_hit_block_num
                 and req_meta.total_hit_block_num > hbm_hit_block_num
             ):
-                lookup_start_block_num = req_meta.total_hit_block_num - 1
-                resume_from_last_hit = True
+                skipped_start = hbm_hit_block_num * self.cp_world_size
+                skipped_end = (req_meta.total_hit_block_num - 1) * self.cp_world_size
+                skipped_prefix = ucm_block_ids[skipped_start:skipped_end]
+                if self._rank_consistency.can_skip_lookup_prefix(skipped_prefix):
+                    lookup_start_block_num = req_meta.total_hit_block_num - 1
+                    resume_from_last_hit = True
 
         external_block_ids = ucm_block_ids[
             lookup_start_block_num * self.cp_world_size :
@@ -2809,21 +2826,40 @@ class UCMDirectConnector(KVConnectorBase_V1):
         if remembered is None:
             remembered = self._last_dump_keys_by_request = {}
         dispatched: set[tuple[str, str, bytes]] = set()
+        pending_remembered: dict[str, set[tuple[str, str, bytes]]] = {}
         for request_id, dispatch_meta in requests_dispatch_meta.items():
             dump_keys = getattr(dispatch_meta, "dump_keys", None)
             if dump_keys is None:
                 dump_block_ids = getattr(dispatch_meta, "dump_block_ids", None)
                 dump_keys = dump_block_ids[0] if dump_block_ids else ()
             if dump_keys:
-                remembered[request_id] = {("FA", request_id, key) for key in dump_keys}
+                writes = {("FA", request_id, key) for key in dump_keys}
                 if wa_block_wise is not None:
                     wa_keys = dump_keys if wa_block_wise else dump_keys[-1:]
-                    remembered[request_id].update(
-                        ("WA", request_id, key) for key in wa_keys
-                    )
-                dispatched.update(remembered[request_id])
+                    writes.update(("WA", request_id, key) for key in wa_keys)
+                pending_remembered[request_id] = writes
+                dispatched.update(writes)
+        generation = 0
         if dispatched:
-            self._rank_consistency.remember_dump_keys(dispatched)
+            generation = self._rank_consistency.remember_dump_keys(dispatched)
+        for request_id, writes in pending_remembered.items():
+            requests_dispatch_meta[request_id].dump_generation = generation
+            remembered[request_id] = {
+                (store, req_id, key, generation) for store, req_id, key in writes
+            }
+
+    def _dump_generations_by_request(
+        self, request_ids: set[str] | dict[str, Any]
+    ) -> dict[str, int]:
+        metadata = self._get_connector_metadata()
+        request_meta = getattr(metadata, "request_meta", None) or {}
+        generations: dict[str, int] = {}
+        for request_id in request_ids:
+            request = request_meta.get(request_id)
+            generations[request_id] = (
+                getattr(request, "dump_generation", 0) if request is not None else 0
+            )
+        return generations
 
     def _track_async_dump_requests(
         self,
@@ -3141,6 +3177,9 @@ class UCMDirectConnector(KVConnectorBase_V1):
                     shard_indexs,
                     total_ptrs,
                     event_handle,
+                    generations_by_request=self._dump_generations_by_request(
+                        dump_request_ids
+                    ),
                 )
             except Exception as e:
                 logger.error(f"dump kv cache failed. {type(e).__name__}: {e}")
@@ -3475,6 +3514,9 @@ class UCMLayerWiseConnector(UCMDirectConnector):
                 shard_indexs,
                 layer_ptrs,
                 event_handle,
+                generations_by_request=self._dump_generations_by_request(
+                    dump_request_ids
+                ),
             )
             self._pending_dump_tasks.append(
                 PendingDumpTask(
@@ -3935,6 +3977,11 @@ class UCMCPConnector(UCMLayerWiseConnector):
             )
         self.block_size *= self.cp_world_size
         self._bind_request_block_hasher()
+        if role == KVConnectorRole.WORKER:
+            # DCP local_keys() and PCP owns_dump_key() assign disjoint writers.
+            self._connector_worker_meta.dump_sharded = (
+                self.dcp_world_size > 1 or self.pcp_world_size > 1
+            )
         logger.info("Init UCMCPConnector.")
 
     def _bind_request_block_hasher(self) -> None:

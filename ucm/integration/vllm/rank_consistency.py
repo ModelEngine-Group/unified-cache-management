@@ -28,6 +28,7 @@ from ucm.store.ucmstore_v1 import UcmKVStoreBaseV1
 
 logger = init_logger(__name__)
 DumpKey = tuple[str, str, bytes]  # Store kind, request ID, lookup hash.
+DumpReport = tuple[str, str, bytes, int]  # DumpKey plus dispatch generation.
 
 
 class RankConsistencyTracker:
@@ -101,21 +102,54 @@ class BadDumpTracker:
     def __init__(self) -> None:
         self._bad: set[tuple[str, bytes]] = set()
         self._blocked_generation: dict[tuple[str, bytes], int] = {}
+        # Latest rewrite dispatched for a hidden (store, key). At most one.
+        self._repair_candidates: dict[tuple[str, bytes], tuple[DumpKey, int]] = {}
 
-    def mark(self, writes: set[DumpKey], generations: dict[DumpKey, int]) -> int:
+    def _drop_block(self, block_id: tuple[str, bytes]) -> None:
+        self._bad.discard(block_id)
+        self._blocked_generation.pop(block_id, None)
+        self._repair_candidates.pop(block_id, None)
+
+    def note_repair_dispatch(self, writes: set[DumpKey], generation: int) -> None:
+        """Keep only the latest rewrite candidate for each already hidden key."""
+        for dump_key in writes:
+            store_kind, _, key = dump_key
+            block_id = (store_kind, key)
+            if block_id in self._bad:
+                self._repair_candidates[block_id] = (dump_key, generation)
+
+    def candidate_generation(self, dump_key: DumpKey) -> int | None:
+        store_kind, _, key = dump_key
+        candidate = self._repair_candidates.get((store_kind, key))
+        if candidate is None or candidate[0] != dump_key:
+            return None
+        return candidate[1]
+
+    def mark(
+        self,
+        writes: set[DumpKey],
+        generations: dict[DumpKey, int],
+        fallback_generation: int | None = None,
+    ) -> int:
         added = 0
         evicted = 0
         for dump_key in writes:
             store_kind, _, key = dump_key
             block_id = (store_kind, key)
-            generation = generations.get(dump_key, 0)
+            generation = generations.get(dump_key)
+            if generation is None:
+                generation = fallback_generation
             if block_id not in self._bad:
                 if len(self._bad) >= self._MAX_BAD_DUMP_BLOCKS:
                     evicted_id = self._bad.pop()
-                    self._blocked_generation.pop(evicted_id, None)
+                    self._drop_block(evicted_id)
                     evicted += 1
                 self._bad.add(block_id)
                 added += 1
+            # A newer bad write invalidates any in-flight repair candidate.
+            self._repair_candidates.pop(block_id, None)
+            if generation is None:
+                continue
             previous = self._blocked_generation.get(block_id)
             if previous is None or generation > previous:
                 self._blocked_generation[block_id] = generation
@@ -137,13 +171,14 @@ class BadDumpTracker:
             block_id = (store_kind, key)
             if block_id not in self._bad:
                 continue
-            generation = generations.get(dump_key)
-            if generation is None:
+            candidate = self._repair_candidates.get(block_id)
+            if candidate is None or candidate[0] != dump_key:
                 continue
-            if generation <= self._blocked_generation.get(block_id, 0):
+            generation = generations.get(dump_key, candidate[1])
+            blocked = self._blocked_generation.get(block_id)
+            if blocked is None or generation <= blocked:
                 continue
-            self._bad.discard(block_id)
-            self._blocked_generation.pop(block_id, None)
+            self._drop_block(block_id)
             cleared += 1
         return cleared
 
@@ -182,20 +217,19 @@ class RankConsistencyManager:
         # consistency guard, including MLA/CP paths that leave that guard off.
         self._bad_dumps = BadDumpTracker() if is_scheduler else None
         self._dump_generation = 0
-        self._dump_dispatch_generation: dict[DumpKey, int] = {}
         self._missing_reqs: set[str] = set()
         self._missing_blocks: set[bytes] = set()
-        self._dump_succeeded_blocks: set[DumpKey] = set()
-        self._dump_failed_blocks: set[DumpKey] = set()
-        self._dump_keys_since_meta: dict[str, set[DumpKey]] = {}
+        self._dump_succeeded_blocks: set[DumpReport] = set()
+        self._dump_failed_blocks: set[DumpReport] = set()
+        self._dump_keys_since_meta: dict[str, set[DumpReport]] = {}
         self._load_task_contexts: dict[
             int, tuple[UcmKVStoreBaseV1, dict[str, list[bytes]]]
         ] = {}
         self._dump_task_contexts: dict[
-            int, tuple[UcmKVStoreBaseV1, dict[str, set[DumpKey]]]
+            int, tuple[UcmKVStoreBaseV1, dict[str, set[DumpReport]]]
         ] = {}
-        self._dump_blocks_by_request: dict[str, set[DumpKey]] = {}
-        self._dump_failed_blocks_by_request: dict[str, set[DumpKey]] = {}
+        self._dump_blocks_by_request: dict[str, set[DumpReport]] = {}
+        self._dump_failed_blocks_by_request: dict[str, set[DumpReport]] = {}
 
     def _filter_lookup_prefix(self, block_ids: list[bytes]) -> list[bytes]:
         if self._bad_dumps is not None:
@@ -208,6 +242,10 @@ class RankConsistencyManager:
         if self._bad_dumps is not None and (store_kind, block_id) in self._bad_dumps:
             return True
         return self._tracker is not None and block_id in self._tracker
+
+    def can_skip_lookup_prefix(self, block_ids: list[bytes]) -> bool:
+        """Return whether every key in a skipped lookup prefix is still visible."""
+        return self._filter_lookup_prefix(block_ids) == block_ids
 
     def lookup_on_prefix(self, store: UcmKVStoreBaseV1, block_ids: list[bytes]) -> int:
         """Exclude known-missing and bad-dump blocks before a prefix lookup."""
@@ -325,10 +363,24 @@ class RankConsistencyManager:
         ptrs: Any,
         event_handle: int,
         store_kind: str = "FA",
+        dump_generation: int = 0,
+        generations_by_request: dict[str, int] | None = None,
     ) -> Any:
         """Track submitted blocks and the Store used by each dump task."""
         request_context = {
-            request_id: {(store_kind, request_id, key) for key in request_block_ids}
+            request_id: {
+                (
+                    store_kind,
+                    request_id,
+                    key,
+                    (
+                        generations_by_request.get(request_id, dump_generation)
+                        if generations_by_request is not None
+                        else dump_generation
+                    ),
+                )
+                for key in request_block_ids
+            }
             for request_id, request_block_ids in block_ids_by_request.items()
         }
         for request_id, request_block_ids in request_context.items():
@@ -381,9 +433,9 @@ class RankConsistencyManager:
             self._dump_succeeded_blocks.update(block_ids - failed_block_ids)
             self._dump_failed_blocks.update(failed_block_ids)
 
-    def failed_load_dump_blocks(self, failed_reqs: set[str]) -> set[DumpKey]:
+    def failed_load_dump_blocks(self, failed_reqs: set[str]) -> set[DumpReport]:
         """Return dump keys submitted for requests whose load failed."""
-        block_ids: set[DumpKey] = set()
+        block_ids: set[DumpReport] = set()
         for request_id in failed_reqs:
             block_ids.update(self._dump_keys_since_meta.get(request_id, ()))
         return block_ids
@@ -406,30 +458,61 @@ class RankConsistencyManager:
         self._dump_failed_blocks.clear()
         self._dump_keys_since_meta.clear()
 
-    def remember_dump_keys(self, writes: set[DumpKey]) -> None:
-        """Assign one dump generation to every key dispatched in this step."""
+    def remember_dump_keys(self, writes: set[DumpKey]) -> int:
+        """Assign one dump generation and record repair candidates for hidden keys."""
         if self._bad_dumps is None or not writes:
-            return
+            return self._dump_generation
         self._dump_generation += 1
         generation = self._dump_generation
-        for write in writes:
-            self._dump_dispatch_generation[write] = generation
+        self._bad_dumps.note_repair_dispatch(writes, generation)
+        return generation
+
+    @staticmethod
+    def _dump_identity(record: tuple) -> DumpKey:
+        return record[0], record[1], record[2]
+
+    def _generations_from_reports(self, records: set) -> dict[DumpKey, int]:
+        """Prefer the generation carried by the dump task over the latest dispatch."""
+        generations: dict[DumpKey, int] = {}
+        for record in records:
+            identity = self._dump_identity(record)
+            if len(record) > 3:
+                generation = record[3]
+            else:
+                generation = (
+                    None
+                    if self._bad_dumps is None
+                    else self._bad_dumps.candidate_generation(identity)
+                )
+                if generation is None:
+                    continue
+            previous = generations.get(identity)
+            if previous is None or generation > previous:
+                generations[identity] = generation
+        return generations
 
     def apply_worker_meta(self, worker_meta: Any) -> None:
         """Apply reported dump successes, load misses, and bad dumps."""
         succeeded = set(getattr(worker_meta, "dump_succeeded_blocks", ()) or ())
         failed = set(getattr(worker_meta, "dump_failed_blocks", ()) or ())
         newly_bad = set(getattr(worker_meta, "load_failed_dump_blocks", ()) or ())
-        failed_keys = {(store, key) for store, _, key in failed}
+        succeeded_ids = {self._dump_identity(record) for record in succeeded}
+        failed_ids = {self._dump_identity(record) for record in failed}
+        newly_bad_ids = {self._dump_identity(record) for record in newly_bad}
+        failed_keys = {(store, key) for store, _, key in failed_ids}
         if self._bad_dumps is not None and (newly_bad or self._bad_dumps):
-            added_bad = self._bad_dumps.mark(newly_bad, self._dump_dispatch_generation)
+            added_bad = self._bad_dumps.mark(
+                newly_bad_ids,
+                self._generations_from_reports(newly_bad),
+                fallback_generation=self._dump_generation or None,
+            )
             cleared_bad = self._bad_dumps.clear_rewritten(
                 {
                     write
-                    for write in succeeded
+                    for write in succeeded_ids
                     if (write[0], write[2]) not in failed_keys
                 },
-                self._dump_dispatch_generation,
+                self._generations_from_reports(succeeded),
             )
             if added_bad or cleared_bad:
                 logger.warning(
@@ -440,16 +523,13 @@ class RankConsistencyManager:
                     added_bad,
                     cleared_bad,
                     len(self._bad_dumps),
-                    self._hash_samples(sorted({key for _, _, key in newly_bad})),
+                    self._hash_samples(sorted({key for _, _, key in newly_bad_ids})),
                 )
-        if self._bad_dumps is not None:
-            for write in succeeded | failed:
-                self._dump_dispatch_generation.pop(write, None)
         if self._tracker is None:
             return
         total_before = len(self._tracker)
         cleared = self._tracker.clear_dumped(
-            {key for _, _, key in succeeded} - {key for _, key in failed_keys}
+            {key for _, _, key in succeeded_ids} - {key for _, key in failed_keys}
         )
         added = self._tracker.mark_missing(worker_meta.missing_blocks)
         total_after = len(self._tracker)
@@ -484,7 +564,7 @@ class RankConsistencyManager:
             self._missing_blocks.update(block_ids)
 
     def _record_dump_failure(
-        self, block_ids_by_request: dict[str, set[DumpKey]]
+        self, block_ids_by_request: dict[str, set[DumpReport]]
     ) -> None:
         """Accumulate blocks covered by a failed dump task."""
         for request_id, request_block_ids in block_ids_by_request.items():

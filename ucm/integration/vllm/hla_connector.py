@@ -4493,6 +4493,9 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                     [0] * len(scoped_ucm_ids),
                     ptrs,
                     event_handle,
+                    generations_by_request=self._dump_generations_by_request(
+                        block_ids_by_request
+                    ),
                 )
             except Exception as e:
                 logger.error(f"dump kv cache failed. {type(e).__name__}: {e}")
@@ -4877,6 +4880,9 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
                 [slot] * len(sel_ucm),
                 ptrs,
                 event_handle,
+                generations_by_request=self._dump_generations_by_request(
+                    block_ids_by_request
+                ),
             )
             self._dump_tasks.append(
                 PendingDumpTask(
@@ -4947,6 +4953,9 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
                 hole_slots,
                 addrs,
                 event_handle,
+                generations_by_request=self._dump_generations_by_request(
+                    block_ids_by_request
+                ),
             )
             self._dump_tasks.append(
                 PendingDumpTask(
@@ -5003,6 +5012,9 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
                 [self._max_slot] * len(scoped_ucm_ids),
                 np.ascontiguousarray(addrs),
                 event_handle,
+                generations_by_request=self._dump_generations_by_request(
+                    block_ids_by_request
+                ),
             )
             self._dump_tasks.append(
                 PendingDumpTask(

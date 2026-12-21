@@ -27,6 +27,7 @@ def connector():
     methods = {
         "build_connector_meta",
         "_remember_dump_keys",
+        "_dump_generations_by_request",
         "_rank_store_block_ids",
         "_track_async_dump_requests",
         "_flush_pending_dump_tasks",
@@ -216,7 +217,7 @@ def report(manager, *, keep_dump_records=False):
     )
     manager.update_worker_meta(meta)
     if not keep_dump_records:
-        meta.dump_succeeded_blocks = {key for _, _, key in meta.dump_succeeded_blocks}
+        meta.dump_succeeded_blocks = {record[2] for record in meta.dump_succeeded_blocks}
     return meta
 
 
@@ -341,7 +342,7 @@ def test_old_dump_success_does_not_clear_new_load_miss():
     with pytest.raises(types["StoreNotFoundError"]):
         w._rank_consistency.wait_load(task)
     meta = report(w._rank_consistency, keep_dump_records=True)
-    assert meta.dump_succeeded_blocks == {("FA", "r", b"key")}
+    assert meta.dump_succeeded_blocks == {("FA", "r", b"key", 0)}
     assert meta.missing_blocks == {b"key"}
     scheduler.apply_worker_meta(meta)
     assert b"key" in scheduler._tracker
