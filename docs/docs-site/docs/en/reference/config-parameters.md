@@ -33,6 +33,7 @@ Whole-block UCM, HLA, and HMA connectors load external KV asynchronously at the 
 | `enable_metrics` | Optional | bool | Default: `true` | Whether to enable metrics collection. |
 | `use_lite` | Optional | bool | `false` | Enable UCM Lite. Does not save/load KV Cache data, only saves and queries metadata. Used to evaluate KV Cache hit rate — no acceleration effect. |
 | `metrics_config_path` | Optional | string | User-configured | Custom metrics config file path. Enables UCM online monitoring via toolkit. Reference config: `examples/metrics/metrics_configs.yaml`. |
+| `runtime_mode` | Optional | string | Default: `enabled`; values: `enabled`, `disabled` | Initial state of the in-memory online UCM runtime switch (the only configuration option for the feature). Runtime changes are made through the HTTP API and are not persisted; no control or status files are used. See [Runtime mode control](../user-guide/observability/runtime-mode.md). |
 
 ## Store selection and tasks
 
