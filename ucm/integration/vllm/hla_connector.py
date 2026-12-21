@@ -103,19 +103,31 @@ class HLAWorkerMetadata(UCMWorkerMetadata):
     """Worker metadata of stages that share one store and differ by key.
 
     The stages dump disjoint key namespaces, so non-MLA dump success is the
-    intersection inside a stage, unioned across stages.
+    intersection inside a stage, unioned across stages. Under DCP every rank
+    dumps its own shard keys, so a stage is the union of its ranks there too.
+
+    Dump failures union as well: a rank that failed to write its shard keeps
+    the scheduler's missing mark for the logical block.
     """
+
+    dcp_world_size: int = 1
+
+    def fresh(self) -> "HLAWorkerMetadata":
+        return type(self)(is_mla=self.is_mla, dcp_world_size=self.dcp_world_size)
 
     def aggregate(self, other: Any) -> Any:
         assert isinstance(other, HLAWorkerMetadata)
         assert self.is_mla == other.is_mla
+        assert self.dcp_world_size == other.dcp_world_size
 
         self.load_failed_reqs.update(other.load_failed_reqs)
         self.missing_reqs.update(other.missing_reqs)
         self.missing_blocks.update(other.missing_blocks)
+        self.dump_failed_blocks.update(other.dump_failed_blocks)
         self.unhealthy_layers.update(other.unhealthy_layers)
         # Stage keys are disjoint, so the MLA union already spans stages.
-        if self.is_mla:
+        # DCP ranks write disjoint shard keys, so they union as well.
+        if self.is_mla or self.dcp_world_size > 1:
             self.dump_succeeded_blocks.update(other.dump_succeeded_blocks)
             return self
         by_stage = self.dump_succeeded_by_stage
@@ -162,11 +174,33 @@ def layer_name_to_kv_cache_spec(
     return out
 
 
-def block_size_from_kv_cache_spec(spec: KVCacheSpec) -> int:
-    """Token block size used for KV scheduling / hashing for one group spec."""
+def block_size_from_kv_cache_spec(
+    spec: KVCacheSpec, vllm_config: Optional["VllmConfig"] = None
+) -> int:
+    """Token block size used for KV scheduling / hashing for one group spec.
+
+    DCP shards the token dimension of ``dcp_sharded`` specs across ranks: one
+    scheduler block covers ``block_size * dcp`` tokens while every rank still
+    stores one ``block_size``-token page. Mamba state is never sharded and
+    keeps its own block size. Without a config the per-rank size is returned.
+    """
+    dcp_world_size = getattr(
+        getattr(vllm_config, "parallel_config", None),
+        "decode_context_parallel_size",
+        1,
+    )
     if isinstance(spec, UniformTypeKVCacheSpecs):
-        return next(iter(spec.kv_cache_specs.values())).block_size
-    return spec.block_size
+        inner_specs = spec.kv_cache_specs.values()
+        block_size = next(iter(inner_specs)).block_size
+        sharded = any(
+            bool(getattr(inner, "dcp_sharded", False)) for inner in inner_specs
+        )
+    else:
+        block_size = spec.block_size
+        sharded = bool(getattr(spec, "dcp_sharded", False))
+    if sharded and dcp_world_size > 1:
+        return block_size * dcp_world_size
+    return block_size
 
 
 def is_mamba_align_kv_cache_spec(spec: KVCacheSpec) -> bool:
@@ -549,12 +583,17 @@ class KVCacheGroupManager:
     def __init__(
         self,
         kv_cache_config: "KVCacheConfig",
+        vllm_config: Optional["VllmConfig"],
         request_hasher: "RequestHasher",
         base_seed: bytes,
         context: Optional[SchedulerContext] = None,
-        resolved_hash_block_size: Optional[int] = None,
     ) -> None:
         self.request_hasher = request_hasher
+        self.dcp_world_size = getattr(
+            getattr(vllm_config, "parallel_config", None),
+            "decode_context_parallel_size",
+            1,
+        )
         self.groups_by_id: list[GroupInfo] = []
         self.full_attn_groups: list[GroupInfo] = []
         self.state_groups: list[GroupInfo] = []
@@ -574,7 +613,7 @@ class KVCacheGroupManager:
 
         for group_id, group in enumerate(kv_cache_config.kv_cache_groups):
             spec = group.kv_cache_spec
-            block_size = block_size_from_kv_cache_spec(spec)
+            block_size = block_size_from_kv_cache_spec(spec, vllm_config)
             if context is not None:
                 # Under PP the config is stage 0's; the roles arrive by handshake.
                 role = context.role_by_gid.get(group_id, "")
@@ -638,10 +677,7 @@ class KVCacheGroupManager:
                 f"state groups."
             )
 
-        resolved_match_unit = getattr(kv_cache_config, "hash_block_size", None)
-        if resolved_match_unit is None:
-            # 0.30 keeps the resolved granularity off KVCacheConfig.
-            resolved_match_unit = resolved_hash_block_size
+        resolved_match_unit = _resolve_hash_block_size(kv_cache_config, vllm_config)
         # hash_block_size when vLLM accepted fine-grained hits, else the
         # scheduler block size; off means no sub-block chunk boundary exists.
         engine_hit_alignment = getattr(
@@ -658,7 +694,13 @@ class KVCacheGroupManager:
             and engine_partial_on
             and self.state_groups
             and all(g.block_size % resolved_match_unit == 0 for g in cached_groups)
-            and all(g.block_size == self.lcm_block_size for g in cached_groups)
+            # Under DCP the full-attention block spans bs*D tokens while the
+            # state groups keep bs, so a sub-block boundary is still a valid
+            # state checkpoint at the match unit.
+            and (
+                self.dcp_world_size > 1
+                or all(g.block_size == self.lcm_block_size for g in cached_groups)
+            )
             # PLE state is keyed like mamba-align; only raw_key/compressed
             # roles stay out of fine-grained hits.
             and all(g.is_mamba_align or g.is_ple for g in self.state_groups)
@@ -883,13 +925,19 @@ class KVCacheGroupManager:
         group_block_ids: list[list[bytes]],
         lookup_on_prefix: Callable[[list[bytes]], int],
         lookup_all: Callable[[list[bytes]], list[bool]],
-    ) -> tuple[int, int, list[bytes]]:
+    ) -> tuple[int, int, list[bytes], int]:
         """Two-stage HLA lookup using precomputed per-group hashes.
 
         Stage 1 finds the full-attention prefix cap. Stage 2 walks candidate
         LCM boundaries from right to left and accepts only a position where
         every mamba/PLE state group exists. Returns (external_hit_tokens,
-        external_hit_lcm_blocks, mamba_prefetch_hashes for GC heat update).
+        external_hit_lcm_blocks, mamba_prefetch_hashes for GC heat update,
+        fa_cap_tokens).
+
+        fa_cap_tokens is stage 1's cap alone, LCM-aligned. It is returned
+        even when stage 2 finds no state, so a partial-hit caller can probe
+        the tail from it; such a hit still needs the FA tail key and the
+        state at that tail boundary.
         """
         assert len(group_block_ids) == self.num_groups, (
             f"group_block_ids length {len(group_block_ids)} does not match "
@@ -900,21 +948,22 @@ class KVCacheGroupManager:
             f"lcm_block_size={self.lcm_block_size}"
         )
 
-        external_hit_tokens = self.lookup_full_attention_group(
+        fa_cap_tokens = self.lookup_full_attention_group(
             num_computed_tokens,
             group_block_ids,
             lookup_on_prefix,
         )
-        assert external_hit_tokens is not None
-        if external_hit_tokens <= 0:
-            return 0, 0, []
+        assert fa_cap_tokens is not None
+        if fa_cap_tokens <= 0:
+            return 0, 0, [], 0
 
-        total_hit_tokens = num_computed_tokens + external_hit_tokens
+        total_hit_tokens = num_computed_tokens + fa_cap_tokens
         if not self.state_groups:
             return (
-                external_hit_tokens,
-                external_hit_tokens // self.lcm_block_size,
+                fa_cap_tokens,
+                fa_cap_tokens // self.lcm_block_size,
                 [],
+                fa_cap_tokens,
             )
 
         best_pos: Optional[int] = None
@@ -942,10 +991,10 @@ class KVCacheGroupManager:
                     f"{type(e).__name__}: {e}"
                 )
                 _record_counter("connector_lookup_errors_total")
-                return 0, 0, []
+                return 0, 0, [], 0
 
         if best_pos is None:
-            return 0, 0, []
+            return 0, 0, [], fa_cap_tokens
         external_hit_tokens = best_pos - num_computed_tokens
 
         # Collect mamba state hashes for GC heat update.
@@ -966,6 +1015,7 @@ class KVCacheGroupManager:
             external_hit_tokens,
             external_hit_tokens // self.lcm_block_size,
             mamba_prefetch_hashes,
+            fa_cap_tokens,
         )
 
     def lookup_external_hit_tokens_pp(
@@ -975,12 +1025,15 @@ class KVCacheGroupManager:
         stage_ids: Callable[[int, list[bytes]], list[bytes]],
         lookup_on_prefix: Callable[[list[bytes]], int],
         lookup_all: Callable[[list[bytes]], list[bool]],
-    ) -> tuple[int, int, list[bytes]]:
+    ) -> tuple[int, int, list[bytes], int]:
         """Find a full-attention and state checkpoint shared by every PP stage.
 
         Each owning stage answers for its own re-keyed blocks: ``stage_ids``
         maps context ids to the given stage's tp0 keys, so the lookup
         callbacks only ever see ids already in one stage's namespace.
+
+        Returns the same four values as ``lookup_external_hit_tokens``;
+        fa_cap_tokens is the smallest full-attention cap across the stages.
         """
         assert len(group_block_ids) == self.num_groups, (
             f"group_block_ids length {len(group_block_ids)} does not match "
@@ -1011,10 +1064,10 @@ class KVCacheGroupManager:
         caps = [future.result() for future in futures]
         caps = [cap for cap in caps if cap is not None]
         if not caps:
-            return 0, 0, []
+            return 0, 0, [], 0
         fa_cap = min(caps)
         if fa_cap <= 0:
-            return 0, 0, []
+            return 0, 0, [], 0
 
         best_pos: Optional[int] = None
         for pos in range(
@@ -1045,9 +1098,9 @@ class KVCacheGroupManager:
                     f"PP state lookup error at position {pos}. {type(e).__name__}: {e}"
                 )
                 _record_counter("connector_lookup_errors_total")
-                return 0, 0, []
+                return 0, 0, [], 0
         if best_pos is None:
-            return 0, 0, []
+            return 0, 0, [], fa_cap
 
         external_hit_tokens = best_pos - num_computed_tokens
         prefetch_hashes: list[bytes] = []
@@ -1066,6 +1119,7 @@ class KVCacheGroupManager:
             external_hit_tokens,
             external_hit_tokens // self.lcm_block_size,
             prefetch_hashes,
+            fa_cap,
         )
 
     def lookup_external_partial_hit(
@@ -2380,7 +2434,12 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 )
         if role == KVConnectorRole.WORKER:
             # Dump success aggregates per stage here; see HLAWorkerMetadata.
-            self._connector_worker_meta = HLAWorkerMetadata(is_mla=self.is_mla)
+            self._connector_worker_meta = HLAWorkerMetadata(
+                is_mla=self.is_mla,
+                dcp_world_size=getattr(
+                    vllm_config.parallel_config, "decode_context_parallel_size", 1
+                ),
+            )
         self._skip_null_vllm_blocks = True
         self._stage_hasher = None
         self._stage_hashers: dict[int, Optional[RequestHasher]] = {}
@@ -2395,12 +2454,10 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         self.group_manager: Optional[KVCacheGroupManager] = None
         if role == KVConnectorRole.SCHEDULER and not self._is_pp:
             self.group_manager = KVCacheGroupManager(
-                kv_cache_config=kv_cache_config,
-                request_hasher=self.request_hasher,
-                base_seed=self._seed,
-                resolved_hash_block_size=_resolve_hash_block_size(
-                    kv_cache_config, vllm_config
-                ),
+                kv_cache_config,
+                vllm_config,
+                self.request_hasher,
+                self._seed,
             )
             lcm_block_size = self.group_manager.lcm_block_size
             self.block_size = lcm_block_size
@@ -2459,11 +2516,16 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         logger.info(f"{type(self).__name__} initialized")
 
     def _setup_cp_scoping(self, vllm_config: "VllmConfig") -> None:
-        """Create the pure-PCP hashers; the scoping policy lives in ``_scope_blocks_pcp``.
+        """Create the PCP/DCP hashers; the scoping policy lives in ``_scope_blocks*``.
 
-        The pcp size comes from ``parallel_config`` (the scheduler process
-        never initializes the PCP group); ``rank_in_group`` is worker-only.
+        The cp sizes come from ``parallel_config`` (the scheduler process
+        never initializes the CP groups); ``rank_in_group`` is worker-only.
         The scheduler also gets its pcp rank shards for the heat refresh.
+
+        DCP shards the token dimension of the full-attention cache: the
+        scheduler hashes one logical block per ``bs * dcp`` tokens, and every
+        worker re-keys the full-attention entries into its own dcp rank's
+        namespace. State entries are not sharded and keep the TP/PCP keys.
         """
         parallel_config = vllm_config.parallel_config
         self.pcp_world_size = getattr(
@@ -2471,11 +2533,26 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         )
         self.pcp_rank = 0
         self._pcp_shard_hasher = None
-        if getattr(parallel_config, "decode_context_parallel_size", 1) > 1:
-            raise ValueError(
-                "Decode context parallelism is not supported for the "
-                "current model. Set decode_context_parallel_size=1."
-            )
+        self.dcp_world_size = getattr(
+            parallel_config, "decode_context_parallel_size", 1
+        )
+        self.dcp_rank = 0
+        self._dcp_shard_hasher = None
+        if self.dcp_world_size > 1 and self._role == KVConnectorRole.WORKER:
+            # Local import: the PCP branch below binds RequestHasher too, so
+            # the name is function-local for the whole method.
+            from vllm.distributed import get_dcp_group
+
+            from ucm.integration.vllm.request_hasher import RequestHasher
+
+            self.dcp_rank = get_dcp_group().rank_in_group
+            if self.dcp_rank > 0:
+                # Rank-independent meta: the TP replicas of one dcp position
+                # must derive the same shard keys, so the dump slices they
+                # write complement each other. The logical block keys being
+                # hashed already carry the model and config namespace, DCP
+                # size included.
+                self._dcp_shard_hasher = RequestHasher(f"dcp_rank={self.dcp_rank}")
         if self.pcp_world_size == 1:
             return
         if self._role == KVConnectorRole.WORKER:
@@ -2587,7 +2664,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         num_computed_tokens: int,
         group_block_ids: list[list[bytes]],
         request_id: str,
-    ) -> tuple[int, int, list[bytes]]:
+    ) -> tuple[int, int, list[bytes], int]:
         """Dispatch to non-PP or PP-wide common-state lookup."""
         if not self._is_pp:
             return self.group_manager.lookup_external_hit_tokens(
@@ -2712,12 +2789,10 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 roles[gid].add(role)
 
         self.group_manager = KVCacheGroupManager(
-            kv_cache_config=self._kv_cache_config,
-            request_hasher=self.request_hasher,
-            base_seed=self._seed,
-            resolved_hash_block_size=_resolve_hash_block_size(
-                self._kv_cache_config, getattr(self, "_vllm_config", None)
-            ),
+            self._kv_cache_config,
+            getattr(self, "_vllm_config", None),
+            self.request_hasher,
+            self._seed,
             context=SchedulerContext(
                 role_by_gid={
                     gid: ("" if len(values) > 1 else next(iter(values)))
@@ -2735,6 +2810,57 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             None,
             block_size_override=sum(block_sizes) // len(block_sizes),
         )
+
+    def _update_hit_key_hotness(
+        self,
+        group_block_ids: list[list[bytes]],
+        total_hit_tokens: int,
+        state_keys: list[bytes],
+        group_load_keys: dict[int, bytes],
+    ) -> None:
+        """Refresh the GC hotness of every rank's keys over the hit range.
+
+        The scheduler lookup only reads the stage-0 rank-0 keys from the first
+        block outside local HBM onward. Everything else in the hit range is
+        refreshed here so the store GC keeps the blocks the connector still
+        trusts: the HBM prefix, the other TP/PCP ranks, the other PP stages
+        and the other DCP shards.
+
+        The base update takes the keys shared by every TP rank as they are
+        and derives the other TP/PCP ranks and PP stages for the keys that
+        have a per-rank namespace: state, and non-MLA full attention. MLA
+        full attention is shared, so only its stage and DCP shard keys are
+        added.
+        """
+        full_attn_group_ids = {
+            group.group_id for group in self.group_manager.full_attn_groups
+        }
+        full_attn_keys = [
+            key for gid, key in group_load_keys.items() if gid in full_attn_group_ids
+        ]
+        for group in self.group_manager.full_attn_groups:
+            ids = group_block_ids[group.group_id]
+            hit_blocks = math.ceil(total_hit_tokens / group.block_size)
+            full_attn_keys.extend(ids[:hit_blocks])
+
+        shared_keys: list[bytes] = []
+        per_rank_keys = list(state_keys)
+        if not self.is_mla:
+            per_rank_keys.extend(full_attn_keys)
+        for pp_rank in range(self.pp_size):
+            stage_hasher = self._stage_hashers.get(pp_rank)
+            stage_keys = (
+                full_attn_keys
+                if stage_hasher is None
+                else [stage_hasher(key) for key in full_attn_keys]
+            )
+            target = shared_keys if self.is_mla else per_rank_keys
+            if self.is_mla:
+                target.extend(stage_keys)
+            for dcp_rank in range(1, self.dcp_world_size):
+                shard_hasher = RequestHasher(f"dcp_rank={dcp_rank}")
+                target.extend(shard_hasher(key) for key in stage_keys)
+        self._prefetch_direct_hit_key_hotness(shared_keys, per_rank_keys)
 
     def get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int
@@ -2810,14 +2936,18 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         else:
             lookup_block_ids = group_ucm_block_ids
 
-        external_hit_tokens, external_hit_lcm_blocks, mamba_prefetch_hashes = (
-            self._lookup_all_stages(
-                num_computed_tokens, lookup_block_ids, request.request_id
-            )
+        (
+            external_hit_tokens,
+            external_hit_lcm_blocks,
+            mamba_prefetch_hashes,
+            fa_cap_tokens,
+        ) = self._lookup_all_stages(
+            num_computed_tokens, lookup_block_ids, request.request_id
         )
         resume_tokens = num_computed_tokens + external_hit_tokens
         group_load_keys: dict[int, bytes] = {}
         if self.group_manager.enable_partial:
+            verified_hit_tokens = external_hit_tokens
             (
                 external_hit_tokens,
                 group_load_keys,
@@ -2825,10 +2955,24 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             ) = self._lookup_all_stages_for_partial_block(
                 request,
                 num_computed_tokens,
-                external_hit_tokens,
+                verified_hit_tokens,
                 recompute_tokens,
                 group_ucm_block_ids,
             )
+            if not group_load_keys and fa_cap_tokens > verified_hit_tokens:
+                (
+                    external_hit_tokens,
+                    group_load_keys,
+                    selected_state_keys,
+                ) = self._lookup_all_stages_for_partial_block(
+                    request,
+                    num_computed_tokens,
+                    fa_cap_tokens,
+                    recompute_tokens,
+                    group_ucm_block_ids,
+                )
+            if not group_load_keys:
+                external_hit_tokens = verified_hit_tokens
             if group_load_keys:
                 resume_tokens = num_computed_tokens + external_hit_tokens
                 external_hit_lcm_blocks = (
@@ -2854,27 +2998,13 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
 
         total_hit_block_num = hbm_hit_block_num + external_hit_lcm_blocks
 
-        # GC heat update for all hit blocks across ranks.
-        total_hit_tokens = resume_tokens
-        hbm_hit_full_attn = num_computed_tokens // primary_full_attn.block_size
-        total_hit_full_attn = math.ceil(total_hit_tokens / primary_full_attn.block_size)
-        all_hit_full_attn = primary_block_ids[0:total_hit_full_attn]
-        hbm_full_attn = primary_block_ids[0:hbm_hit_full_attn]
-        full_attn_group_ids = {
-            group.group_id for group in self.group_manager.full_attn_groups
-        }
-        selected_full_attn = [
-            key
-            for gid, key in group_load_keys.items()
-            if gid in full_attn_group_ids and key not in all_hit_full_attn
-        ]
-        # Full-attn has per-rank keys only for non-MLA at TP > 1.
-        per_rank_hashes = [*mamba_prefetch_hashes, *selected_full_attn]
-        if not self.is_mla and self.tp_size > 1:
-            per_rank_hashes = all_hit_full_attn + per_rank_hashes
-        # Use the base connector's best-effort hotness update. It refreshes
-        # rank 0 as well as other ranks and isolates prefetch failures.
-        self._prefetch_direct_hit_key_hotness(hbm_full_attn, per_rank_hashes)
+        # GC heat update for every rank's keys over the whole hit range.
+        self._update_hit_key_hotness(
+            group_ucm_block_ids,
+            resume_tokens,
+            mamba_prefetch_hashes,
+            group_load_keys,
+        )
 
         # No post-lookup workaround needed: pre-lookup truncation already
         # ensures the mamba state at total_hit_tokens is verified.
@@ -3404,6 +3534,11 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         keeping both sides in the stage's TP0 namespace lets the Scheduler
         filter a missing block reported by any rank of that stage.
 
+        Only the Store keys carry the dcp shard. Rank consistency keeps the
+        pre-shard stage ids: the Scheduler looks up dcp rank 0's keys, so a
+        shard missing on any dcp rank has to mark the logical block, or the
+        next lookup hits it again and reloads the missing shard.
+
         Under pure PCP, dumps (and TP=1 loads, which need the pcp_rank
         KDA namespace) delegate to ``_scope_blocks_pcp``.
         """
@@ -3412,12 +3547,43 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         else:
             stage_ids = [self._stage_hasher(block_id) for block_id in ucm_ids]
         if getattr(self, "pcp_world_size", 1) > 1 and (is_dump or self.tp_size == 1):
-            return self._scope_blocks_pcp(
-                stage_ids, vllm_ids, group_ids, full_attn_count, is_dump
-            )
-        return self._scope_blocks_tp(
-            stage_ids, vllm_ids, group_ids, full_attn_count, is_dump
+            scope = self._scope_blocks_pcp
+        else:
+            scope = self._scope_blocks_tp
+        dcp_ids = self._scope_blocks_dcp(stage_ids, group_ids)
+        context_ids, scoped, scoped_vllm, scoped_groups = scope(
+            dcp_ids, vllm_ids, group_ids, full_attn_count, is_dump
         )
+        if dcp_ids is not stage_ids:
+            # The scoping slices both id lists identically, so one more pass
+            # over the pre-shard ids gives the matching context ids.
+            context_ids = scope(
+                stage_ids, vllm_ids, group_ids, full_attn_count, is_dump
+            )[0]
+        return context_ids, scoped, scoped_vllm, scoped_groups
+
+    def _scope_blocks_dcp(
+        self, stage_ids: list[bytes], group_ids: list[int]
+    ) -> list[bytes]:
+        """Re-key full-attention entries into this rank's dcp namespace.
+
+        The scheduler's key is dcp rank 0's key; every other dcp rank derives
+        its own from it, so one logical block has one file per dcp rank. State
+        entries are not sharded by DCP and keep the TP/PCP keys.
+        """
+        hasher = getattr(self, "_dcp_shard_hasher", None)
+        if hasher is None:
+            return stage_ids
+        if len(group_ids) != len(stage_ids):
+            raise RuntimeError(
+                "DCP scoping needs one group id per block id: "
+                f"blocks={len(stage_ids)}, groups={len(group_ids)}"
+            )
+        state_ids = getattr(self, "_state_group_ids", None) or set()
+        return [
+            block_id if gid in state_ids else hasher(block_id)
+            for block_id, gid in zip(stage_ids, group_ids)
+        ]
 
     def _scope_blocks_tp(self, ucm_ids, vllm_ids, group_ids, full_attn_count, is_dump):
         """Rank-scope block IDs by TP rank.
@@ -3442,15 +3608,20 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             kda_scoped = kda_ucm
         else:
             kda_scoped = [self.request_hasher(b) for b in kda_ucm]
-        if is_dump and n and self.tp_size > 1:
-            # Spread the TP-replicated MLA dump across ranks; slices are
-            # disjoint and their union is the whole MLA block list.
-            rank = self.tp_rank % self.tp_size
-            start = n * rank // self.tp_size
-            end = n * (rank + 1) // self.tp_size
-            mla_ucm = mla_ucm[start:end]
-            mla_vllm = mla_vllm[start:end]
-            mla_groups = mla_groups[start:end]
+        if is_dump and n:
+            # Spread the replicated MLA dump across the ranks that hold
+            # identical bytes; slices are disjoint and their union is the
+            # whole MLA block list. DCP borrows TP ranks, so those replicas
+            # are the TP ranks of one dcp position, not every TP rank.
+            dcp = getattr(self, "dcp_world_size", 1)
+            replica = self.tp_rank % self.tp_size // dcp
+            replica_count = self.tp_size // dcp
+            if replica_count > 1:
+                start = n * replica // replica_count
+                end = n * (replica + 1) // replica_count
+                mla_ucm = mla_ucm[start:end]
+                mla_vllm = mla_vllm[start:end]
+                mla_groups = mla_groups[start:end]
         return (
             mla_ucm + kda_ucm,
             mla_ucm + kda_scoped,
@@ -3459,7 +3630,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         )
 
     def _scope_blocks_pcp(self, ucm_ids, vllm_ids, group_ids, full_attn_count, is_dump):
-        """Rank-scope block IDs under pure PCP (entered from ``_scope_blocks``).
+        """Rank-scope block IDs under PCP (entered from ``_scope_blocks``).
 
         PCP replicates the gathered caches across ranks, so keys and loads
         match the non-CP path and only dump responsibility changes:
@@ -3468,9 +3639,15 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         position's PCP ranks).  Exception (TP=1): every PCP rank stores
         its full KDA section under a pcp_rank namespace -- self-consistent
         whether the state is head-sharded or replicated.
+
+        Under DCP the full-attention entries already carry this rank's dcp
+        shard key, so their only replicas are the TP ranks of one dcp
+        position (DCP == PCP) or none (DCP == tp_size * pcp_world_size).
+        State entries are not dcp-sharded and keep the PCP replicas.
         """
         pcp_world_size = getattr(self, "pcp_world_size", 1)
         pcp_rank = getattr(self, "pcp_rank", 0)
+        dcp_world_size = getattr(self, "dcp_world_size", 1)
         is_rank0 = self.tp_rank % self.tp_size == 0
         if not self.is_mla:
             if self.tp_size == 1:
@@ -3492,7 +3669,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                     if shard_hasher is None:
                         raise RuntimeError("PCP with TP=1 requires _pcp_shard_hasher")
                     st_scoped = [shard_hasher(b) for b in st_ucm]
-                if is_dump and fa_ucm:
+                if is_dump and fa_ucm and dcp_world_size == 1:
                     count = len(fa_ucm)
                     start = count * pcp_rank // pcp_world_size
                     end = count * (pcp_rank + 1) // pcp_world_size
@@ -3509,14 +3686,31 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             # the PCP-replicated bytes across this TP position's PCP ranks.
             scoped = ucm_ids if is_rank0 else [self.request_hasher(b) for b in ucm_ids]
             if is_dump:
-                count = len(ucm_ids)
+                if dcp_world_size == 1:
+                    count = len(ucm_ids)
+                    start = count * pcp_rank // pcp_world_size
+                    end = count * (pcp_rank + 1) // pcp_world_size
+                    return (
+                        ucm_ids[start:end],
+                        scoped[start:end],
+                        vllm_ids[start:end],
+                        group_ids[start:end],
+                    )
+                # DCP shards full attention, so every (TP, dcp) key has one
+                # writer; only the state entries stay PCP-replicated.
+                state_ids = getattr(self, "_state_group_ids", None) or set()
+                state_index = [i for i, gid in enumerate(group_ids) if gid in state_ids]
+                count = len(state_index)
                 start = count * pcp_rank // pcp_world_size
                 end = count * (pcp_rank + 1) // pcp_world_size
+                keep = [
+                    i for i, gid in enumerate(group_ids) if gid not in state_ids
+                ] + state_index[start:end]
                 return (
-                    ucm_ids[start:end],
-                    scoped[start:end],
-                    vllm_ids[start:end],
-                    group_ids[start:end],
+                    [ucm_ids[i] for i in keep],
+                    [scoped[i] for i in keep],
+                    [vllm_ids[i] for i in keep],
+                    [group_ids[i] for i in keep],
                 )
             return ucm_ids, scoped, vllm_ids, group_ids
 
@@ -3551,11 +3745,20 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 kda_vllm = kda_vllm[start:end]
                 kda_groups = kda_groups[start:end]
         if is_dump and n:
-            # Spread the replicated MLA dump across the
-            # ``tp_size x pcp_world_size`` worker grid; slices are disjoint
-            # and their union is the whole MLA block list.
-            grid = self.tp_size * pcp_world_size
-            rank = pcp_rank * self.tp_size + self.tp_rank % self.tp_size
+            # Spread the replicated MLA dump over the ranks that hold the same
+            # latent content; slices are disjoint and their union is the whole
+            # MLA block list. Without DCP that is the tp x pcp grid. With
+            # DCP == PCP one dcp position is replicated across the TP ranks
+            # only; with DCP == tp * pcp every rank is its own dcp position.
+            if dcp_world_size == 1:
+                grid = self.tp_size * pcp_world_size
+                rank = pcp_rank * self.tp_size + self.tp_rank % self.tp_size
+            elif dcp_world_size == pcp_world_size:
+                grid = self.tp_size
+                rank = self.tp_rank % self.tp_size
+            else:
+                grid = 1
+                rank = 0
             start = n * rank // grid
             end = n * (rank + 1) // grid
             mla_ucm = mla_ucm[start:end]
@@ -3987,9 +4190,11 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 ):
                     mla_count += 1
             # Load metadata puts shared MLA keys before rank-scoped state keys.
-            # A task with private keys cannot assign fills to other ranks.
+            # A task with private keys cannot assign fills to other ranks. DCP
+            # re-keys full attention per dcp rank, so those keys are private
+            # too and every rank must fill its own shard.
             for start, end, distribute_load in (
-                (0, mla_count, True),
+                (0, mla_count, self.dcp_world_size == 1),
                 (mla_count, len(scoped_ucm), False),
             ):
                 if start == end:
@@ -4095,9 +4300,11 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 ):
                     mla_count += 1
             # Load metadata puts shared MLA keys before rank-scoped state keys.
-            # A task with private keys cannot assign fills to other ranks.
+            # A task with private keys cannot assign fills to other ranks. DCP
+            # re-keys full attention per dcp rank, so those keys are private
+            # too and every rank must fill its own shard.
             for start, end, distribute_load in (
-                (0, mla_count, True),
+                (0, mla_count, self.dcp_world_size == 1),
                 (mla_count, len(scoped_ucm), False),
             ):
                 if start == end:
@@ -4534,8 +4741,12 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
                     sel_scoped,
                     [slot] * len(sel_scoped),
                     ptrs,
+                    # DCP re-keys full attention per dcp rank, so those keys
+                    # are private and every rank must fill its own shard.
                     distribute_backend_load=(
-                        self.is_mla and gid not in self._state_group_ids
+                        self.is_mla
+                        and gid not in self._state_group_ids
+                        and self.dcp_world_size == 1
                     ),
                 )
                 self.load_tasks[pair_key][request_id] = task
@@ -4981,9 +5192,10 @@ class UCMHLALiteConnector(UCMLiteConnector, SupportsHMA):
             raise RuntimeError("UCMHLALiteConnector requires kv_cache_config.")
         super().__init__(vllm_config, role, kv_cache_config)
         self.group_manager = KVCacheGroupManager(
-            kv_cache_config=kv_cache_config,
-            request_hasher=self.request_hasher,
-            base_seed=self._seed,
+            kv_cache_config,
+            vllm_config,
+            self.request_hasher,
+            self._seed,
         )
         self.block_size = self.group_manager.lcm_block_size
         self.hash_block_size = self.group_manager.lcm_block_size
