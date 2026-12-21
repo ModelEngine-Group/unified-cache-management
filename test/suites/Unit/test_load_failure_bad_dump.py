@@ -58,11 +58,16 @@ def _fa(request, *keys):
     return {("FA", request, key) for key in keys}
 
 
+def _dispatch(scheduler, writes):
+    scheduler.remember_dump_keys(writes)
+
+
 def test_failed_dump_is_hidden_until_later_rewrite():
     scheduler = _scheduler()
     store = _HitStore()
     keys = [b"c", b"d"]
 
+    _dispatch(scheduler, _fa("bad", *keys))
     scheduler.apply_worker_meta(
         _meta(
             load_failed_dump_blocks=_fa("bad", *keys),
@@ -72,6 +77,7 @@ def test_failed_dump_is_hidden_until_later_rewrite():
     assert scheduler.lookup_on_prefix(store, keys) == -1
     assert scheduler.lookup_all(store, keys) == [False, False]
 
+    _dispatch(scheduler, _fa("good", *keys))
     scheduler.apply_worker_meta(_meta(dump_succeeded_blocks=_fa("good", *keys)))
     assert scheduler.lookup_on_prefix(store, keys) == 1
     assert scheduler.lookup_all(store, keys) == [True, True]
@@ -81,23 +87,67 @@ def test_overlapping_bad_dump_successes_do_not_restore_lookup():
     scheduler = _scheduler()
     store = _HitStore()
 
-    for meta in (
-        _meta(load_failed_dump_blocks=_fa("a", b"c")),
-        _meta(load_failed_dump_blocks=_fa("b", b"c")),
-        _meta(dump_succeeded_blocks=_fa("a", b"c")),
-        _meta(dump_succeeded_blocks=_fa("b", b"c")),
-    ):
-        scheduler.apply_worker_meta(meta)
-        assert scheduler.lookup_on_prefix(store, [b"c"]) == -1
+    _dispatch(scheduler, _fa("a", b"c"))
+    scheduler.apply_worker_meta(_meta(load_failed_dump_blocks=_fa("a", b"c")))
+    assert scheduler.lookup_on_prefix(store, [b"c"]) == -1
 
+    _dispatch(scheduler, _fa("b", b"c"))
+    scheduler.apply_worker_meta(_meta(load_failed_dump_blocks=_fa("b", b"c")))
+    assert scheduler.lookup_on_prefix(store, [b"c"]) == -1
+
+    scheduler.apply_worker_meta(_meta(dump_succeeded_blocks=_fa("a", b"c")))
+    assert scheduler.lookup_on_prefix(store, [b"c"]) == -1
+    scheduler.apply_worker_meta(_meta(dump_succeeded_blocks=_fa("b", b"c")))
+    assert scheduler.lookup_on_prefix(store, [b"c"]) == -1
+
+    _dispatch(scheduler, _fa("good", b"c"))
     scheduler.apply_worker_meta(_meta(dump_succeeded_blocks=_fa("good", b"c")))
     assert scheduler.lookup_on_prefix(store, [b"c"]) == 0
+
+
+def test_unsubmitted_failed_dump_unblocks_after_later_rewrite():
+    scheduler = _scheduler()
+    store = _HitStore()
+
+    # Scheduler backup can hide a planned dump that the worker never submitted.
+    _dispatch(scheduler, _fa("a", b"k"))
+    scheduler.apply_worker_meta(_meta(load_failed_dump_blocks=_fa("a", b"k")))
+    assert scheduler.lookup_on_prefix(store, [b"k"]) == -1
+
+    _dispatch(scheduler, _fa("b", b"k"))
+    scheduler.apply_worker_meta(_meta(dump_succeeded_blocks=_fa("b", b"k")))
+    assert scheduler.lookup_on_prefix(store, [b"k"]) == 0
+
+    _dispatch(scheduler, _fa("c", b"k"))
+    scheduler.apply_worker_meta(_meta(dump_succeeded_blocks=_fa("c", b"k")))
+    assert scheduler.lookup_on_prefix(store, [b"k"]) == 0
+
+
+def test_late_success_from_earlier_dump_does_not_restore_lookup():
+    scheduler = _scheduler()
+    store = _HitStore()
+
+    _dispatch(scheduler, _fa("a", b"k"))
+    _dispatch(scheduler, _fa("b", b"k"))
+    scheduler.apply_worker_meta(_meta(load_failed_dump_blocks=_fa("b", b"k")))
+    assert scheduler.lookup_on_prefix(store, [b"k"]) == -1
+
+    scheduler.apply_worker_meta(_meta(dump_succeeded_blocks=_fa("b", b"k")))
+    assert scheduler.lookup_on_prefix(store, [b"k"]) == -1
+
+    scheduler.apply_worker_meta(_meta(dump_succeeded_blocks=_fa("a", b"k")))
+    assert scheduler.lookup_on_prefix(store, [b"k"]) == -1
+
+    _dispatch(scheduler, _fa("c", b"k"))
+    scheduler.apply_worker_meta(_meta(dump_succeeded_blocks=_fa("c", b"k")))
+    assert scheduler.lookup_on_prefix(store, [b"k"]) == 0
 
 
 def test_bad_dump_filter_works_when_rank_consistency_is_off():
     scheduler = _scheduler(enabled=False)
     store = _HitStore()
 
+    _dispatch(scheduler, _fa("bad", b"c"))
     scheduler.apply_worker_meta(_meta(load_failed_dump_blocks=_fa("bad", b"c")))
     assert scheduler.lookup_on_prefix(store, [b"a", b"c"]) == 0
     assert scheduler.lookup_on_reverse(store, [b"a", b"c"]) == 0
@@ -123,6 +173,7 @@ def test_worker_reports_dump_keys_for_failed_load():
 def test_prefix_lookup_stops_at_first_bad_dump():
     scheduler = _scheduler()
     store = _HitStore()
+    _dispatch(scheduler, _fa("bad", b"c"))
     scheduler.apply_worker_meta(
         _meta(
             load_failed_dump_blocks=_fa("bad", b"c"),
@@ -159,6 +210,9 @@ def test_sparse_wa_boundary_stays_hidden_until_wa_is_rewritten():
         ("b", [b"k", b"z"], b"z", False),
         ("c", [b"k"], b"k", False),
     ):
+        dispatched = {("FA", request, key) for key in fa_keys}
+        dispatched.add(("WA", request, wa_key))
+        _dispatch(scheduler, dispatched)
         for kind, keys in (("FA", fa_keys), ("WA", [wa_key])):
             task = worker.submit_dump(
                 store, {request: set(keys)}, keys, [0] * len(keys), None, 0, kind

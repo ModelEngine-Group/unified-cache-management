@@ -2808,6 +2808,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
         remembered = getattr(self, "_last_dump_keys_by_request", None)
         if remembered is None:
             remembered = self._last_dump_keys_by_request = {}
+        dispatched: set[tuple[str, str, bytes]] = set()
         for request_id, dispatch_meta in requests_dispatch_meta.items():
             dump_keys = getattr(dispatch_meta, "dump_keys", None)
             if dump_keys is None:
@@ -2820,6 +2821,9 @@ class UCMDirectConnector(KVConnectorBase_V1):
                     remembered[request_id].update(
                         ("WA", request_id, key) for key in wa_keys
                     )
+                dispatched.update(remembered[request_id])
+        if dispatched:
+            self._rank_consistency.remember_dump_keys(dispatched)
 
     def _track_async_dump_requests(
         self,

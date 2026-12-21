@@ -92,29 +92,33 @@ class BadDumpTracker:
     """Scheduler-side keys dumped after a load failure.
 
     These keys stay invisible to lookup until a later successful rewrite.
-    The dump that wrote the bad KV may itself report success; that completion
-    only retires the in-flight bad write and does not restore lookup hits.
+    A rewrite restores lookup only when its dump generation is newer than
+    the generation recorded for the bad write.
     """
 
     _MAX_BAD_DUMP_BLOCKS = 2_000_000
 
     def __init__(self) -> None:
         self._bad: set[tuple[str, bytes]] = set()
-        self._pending: dict[tuple[str, bytes], set[str]] = {}
+        self._blocked_generation: dict[tuple[str, bytes], int] = {}
 
-    def mark(self, writes: set[DumpKey]) -> int:
+    def mark(self, writes: set[DumpKey], generations: dict[DumpKey, int]) -> int:
         added = 0
         evicted = 0
-        for store_kind, request_id, key in writes:
+        for dump_key in writes:
+            store_kind, _, key = dump_key
             block_id = (store_kind, key)
+            generation = generations.get(dump_key, 0)
             if block_id not in self._bad:
                 if len(self._bad) >= self._MAX_BAD_DUMP_BLOCKS:
                     evicted_id = self._bad.pop()
-                    self._pending.pop(evicted_id, None)
+                    self._blocked_generation.pop(evicted_id, None)
                     evicted += 1
                 self._bad.add(block_id)
                 added += 1
-            self._pending.setdefault(block_id, set()).add(request_id)
+            previous = self._blocked_generation.get(block_id)
+            if previous is None or generation > previous:
+                self._blocked_generation[block_id] = generation
         if evicted:
             logger.warning_limit(
                 "Bad dump tracker reached its %d-block limit; "
@@ -124,21 +128,22 @@ class BadDumpTracker:
             )
         return added
 
-    def note_completion(self, writes: set[DumpKey]) -> None:
-        for store_kind, request_id, key in writes:
-            block_id = (store_kind, key)
-            pending = self._pending.get(block_id)
-            if pending is not None:
-                pending.discard(request_id)
-                if not pending:
-                    del self._pending[block_id]
-
-    def clear_rewritten(self, block_ids: set[tuple[str, bytes]]) -> int:
+    def clear_rewritten(
+        self, writes: set[DumpKey], generations: dict[DumpKey, int]
+    ) -> int:
         cleared = 0
-        for block_id in block_ids:
-            if block_id not in self._bad or block_id in self._pending:
+        for dump_key in writes:
+            store_kind, _, key = dump_key
+            block_id = (store_kind, key)
+            if block_id not in self._bad:
+                continue
+            generation = generations.get(dump_key)
+            if generation is None:
+                continue
+            if generation <= self._blocked_generation.get(block_id, 0):
                 continue
             self._bad.discard(block_id)
+            self._blocked_generation.pop(block_id, None)
             cleared += 1
         return cleared
 
@@ -176,6 +181,8 @@ class RankConsistencyManager:
         # Load-failure dump isolation is independent of the optional missing-block
         # consistency guard, including MLA/CP paths that leave that guard off.
         self._bad_dumps = BadDumpTracker() if is_scheduler else None
+        self._dump_generation = 0
+        self._dump_dispatch_generation: dict[DumpKey, int] = {}
         self._missing_reqs: set[str] = set()
         self._missing_blocks: set[bytes] = set()
         self._dump_succeeded_blocks: set[DumpKey] = set()
@@ -399,6 +406,15 @@ class RankConsistencyManager:
         self._dump_failed_blocks.clear()
         self._dump_keys_since_meta.clear()
 
+    def remember_dump_keys(self, writes: set[DumpKey]) -> None:
+        """Assign one dump generation to every key dispatched in this step."""
+        if self._bad_dumps is None or not writes:
+            return
+        self._dump_generation += 1
+        generation = self._dump_generation
+        for write in writes:
+            self._dump_dispatch_generation[write] = generation
+
     def apply_worker_meta(self, worker_meta: Any) -> None:
         """Apply reported dump successes, load misses, and bad dumps."""
         succeeded = set(getattr(worker_meta, "dump_succeeded_blocks", ()) or ())
@@ -406,12 +422,15 @@ class RankConsistencyManager:
         newly_bad = set(getattr(worker_meta, "load_failed_dump_blocks", ()) or ())
         failed_keys = {(store, key) for store, _, key in failed}
         if self._bad_dumps is not None and (newly_bad or self._bad_dumps):
-            added_bad = self._bad_dumps.mark(newly_bad)
-            # Keep writes that finish this round pending until we check repairs.
+            added_bad = self._bad_dumps.mark(newly_bad, self._dump_dispatch_generation)
             cleared_bad = self._bad_dumps.clear_rewritten(
-                {(store, key) for store, _, key in succeeded} - failed_keys
+                {
+                    write
+                    for write in succeeded
+                    if (write[0], write[2]) not in failed_keys
+                },
+                self._dump_dispatch_generation,
             )
-            self._bad_dumps.note_completion(succeeded | failed)
             if added_bad or cleared_bad:
                 logger.warning(
                     "Bad dump lookup filter changed after worker metadata "
@@ -423,6 +442,9 @@ class RankConsistencyManager:
                     len(self._bad_dumps),
                     self._hash_samples(sorted({key for _, _, key in newly_bad})),
                 )
+        if self._bad_dumps is not None:
+            for write in succeeded | failed:
+                self._dump_dispatch_generation.pop(write, None)
         if self._tracker is None:
             return
         total_before = len(self._tracker)
