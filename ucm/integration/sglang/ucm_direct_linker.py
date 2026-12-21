@@ -139,7 +139,7 @@ class UcmDirectLinker(UnifiedCacheLinker):
 
     _attn_cp_rank = 0
 
-    # None is an unsplit pool. An empty tuple is a split rank with no layers.
+    # None denotes an unsplit pool.
     _owned_layers: tuple[int, ...] | None = None
 
     def __init__(
@@ -221,7 +221,7 @@ class UcmDirectLinker(UnifiedCacheLinker):
         if torch.distributed.is_available() and torch.distributed.is_initialized():
             self._tp_rank = torch.distributed.get_rank(group=tp_group)
             self._tp_size = torch.distributed.get_world_size(group=tp_group)
-        self._lookup_owner = self._owned_layers != ()
+        self._lookup_owner = True
         self._dump_ranks = (0,) if self.pool_group.rank_replicated else (self._tp_rank,)
         self._log_pool_topology()
         try:
@@ -409,7 +409,7 @@ class UcmDirectLinker(UnifiedCacheLinker):
             "device_id": int(device_module.current_device()),
         }
         shared_dsa_layout = None
-        if self._owned_layers:
+        if self._owned_layers is not None:
             if (
                 set(self.pools) != {PoolName.KV, PoolName.INDEXER}
                 or len(self._bundles) != 1
@@ -762,12 +762,6 @@ class UcmDirectLinker(UnifiedCacheLinker):
         return result
 
     def _expand(self, transfers: list[PoolTransfer], **kwargs) -> list[PoolTransfer]:
-        if self._owned_layers == ():
-            return [
-                transfer
-                for transfer in transfers
-                if transfer.name == PoolName.KV and transfer.keys
-            ]
         return self.pool_group.resolve_transfers(transfers, **kwargs)
 
     @_record_interface_duration
@@ -1162,8 +1156,6 @@ class UcmDirectLinker(UnifiedCacheLinker):
             logger.exception("Could not notify the SGLang worker supervisor")
 
     def _partition_offload(self, expanded: list[PoolTransfer]) -> list[PoolTransfer]:
-        if self._owned_layers == ():
-            return []
         # Empty transfers cannot be dumped or supply a tail key for owner selection.
         if not all(transfer.keys for transfer in expanded):
             expanded = [transfer for transfer in expanded if transfer.keys]
@@ -1442,9 +1434,7 @@ class UcmLayerWiseLinker(UcmDirectLinker):
         self.release_source_pages = None
         self._accept_saves = True
         super().__init__(*args, **kwargs)
-        self._save_owner = (
-            self._owned_layers != () and self._tp_rank == self._dump_ranks[0]
-        )
+        self._save_owner = self._tp_rank == self._dump_ranks[0]
         self._save_layers = frozenset(
             layer for bundle in self._bundles for layer in bundle.layers
         )

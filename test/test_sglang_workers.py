@@ -267,12 +267,6 @@ class LoadWorkerTest(unittest.TestCase):
                     events[-2:], [("wait", drain_layer), ("result", False)]
                 )
 
-    def test_empty_split_keeps_load_completion_order_without_store_tasks(self):
-        self.assertEqual(
-            self.run_worker(owned_layers=()),
-            [("indices_ready", None), ("result", True)],
-        )
-
     def test_split_pool_excludes_placeholders_and_preserves_global_layers(self):
         split = load_source(
             "ucm/integration/sglang/dsa_layer_split.py",
@@ -305,8 +299,6 @@ class LoadWorkerTest(unittest.TestCase):
                 self.assertEqual(entry.layer_mapping, {3: 0, 4: 1})
             self.assertFalse(entries[0].rows_are_pages)
             self.assertTrue(entries[1].rows_are_pages)
-            split.build_device_pool_group(pool, 64, ())
-            group.assert_called_with([], 5, 64, rank_replicated=True)
 
     def test_split_counter_reclaims_batch_after_last_owned_layer(self):
         counters = load_source(
@@ -355,13 +347,6 @@ class LoadWorkerTest(unittest.TestCase):
         self.assertTrue(counter.finish(batch))
         counter.close()
         self.assertIs(pool._broadcast_tensor_from_owner, broadcast)
-
-        empty_counter = split.DsaLayerSplitLoadCounter(pool, ())
-        self.addCleanup(empty_counter.close)
-        empty_batch = empty_counter.update_producer()
-        self.assertEqual(empty_batch, 0)
-        self.assertNotIn(empty_batch, empty_counter.futures)
-        self.assertTrue(empty_counter.finish(empty_batch))
 
     def test_forward_event_is_passed_to_every_layer(self):
         events = self.run_worker(forward_event=True, supports_prerequisite=True)
