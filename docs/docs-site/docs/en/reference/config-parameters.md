@@ -6,11 +6,13 @@ This structure is for vLLM UCM YAML. The SGLang entry format is in its [quicksta
 
 ```yaml
 ucm_connectors:
-  - ucm_connector_name: UcmPipelineStore
+  - ucm_connector_name: "UcmPipelineStore"
     ucm_connector_config:
       store_pipeline: "Cache|Posix"
-      storage_backends: /mnt/ucm-cache
-enable_metrics: true
+      storage_backends: "/data/ucm/cache"
+      posix_capacity_gb: 10240
+      posix_io_engine: "psync"
+      posix_data_trans_concurrency: 32
 ```
 
 Root fields configure engine integration; fields inside `ucm_connector_config` configure the selected Store. Configure only stages in use; backend guides describe other settings.
