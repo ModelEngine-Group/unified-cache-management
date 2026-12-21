@@ -1335,13 +1335,15 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         self.is_v41_layout |= compressed_ratios.issubset({0, 1, 2}) and bool(
             compressed_ratios & {1, 2}
         )
-        raw_skip_wa = self.launch_config.get("skip_wa_dump")
+        launch_config = getattr(self, "launch_config", None) or {}
+        is_kv_consumer = getattr(self, "_is_kv_consumer", False)
+        raw_skip_wa = launch_config.get("skip_wa_dump")
         self.skip_wa_dump = (
-            bool(self._is_kv_consumer and self.is_v41_layout)
+            bool(is_kv_consumer and self.is_v41_layout)
             if raw_skip_wa is None
             else bool(raw_skip_wa)
         )
-        if self.skip_wa_dump and not self._is_kv_consumer:
+        if self.skip_wa_dump and not is_kv_consumer:
             raise ValueError(
                 "skip_wa_dump=True is only supported on kv_consumer (decode) "
                 "nodes when prefill uses SWA bounded replay."
