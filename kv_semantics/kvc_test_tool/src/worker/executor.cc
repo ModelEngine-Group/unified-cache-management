@@ -73,19 +73,22 @@ void LogTaskResult(const kv::TaskResult &result, const char *opName)
     }
 }
 
-/** 组装 exist/delete 聚合明细行的两个 key 字段 */
-void BuildAggKeyFields(const Request &request, std::string &rawKeys, std::string &highs)
+void BuildAggKeyFields(const Request &request, std::string &rawKeys, std::string &highs,
+                       std::string &highLows)
 {
     for (std::size_t i = 0; i < request.keys.size(); ++i) {
-        const std::uint16_t keyHigh = (i < request.keyHighs.size()) ? request.keyHighs[i] : 0;
+        const KeyParts parts = (i < request.keyParts.size()) ? request.keyParts[i] : KeyParts{};
+        const std::string high = std::to_string(parts.high);
         const std::string rawKey =
             (i < request.rawKeys.size()) ? request.rawKeys[i] : std::string("-");
         if (i != 0) {
             rawKeys += ',';
             highs += ',';
+            highLows += ',';
         }
         rawKeys += rawKey;
-        highs += rawKey + " " + std::to_string(keyHigh);
+        highs += rawKey + " " + high;
+        highLows += high + " " + std::to_string(parts.low);
     }
 }
 
@@ -288,10 +291,10 @@ bool Executor::WritePutGetLog(const Request &request, std::size_t reqIdx,
         // perf 模式仅打印失败请求（含未命中），成功跳过
         if (perf_ && batchCode == 0 && entryCode == 0) { continue; }
 
-        const std::uint16_t keyHigh = (i < request.keyHighs.size()) ? request.keyHighs[i] : 0;
+        const KeyParts parts = (i < request.keyParts.size()) ? request.keyParts[i] : KeyParts{};
         const std::string rawKey =
             (i < request.rawKeys.size()) ? request.rawKeys[i] : std::string("-");
-        const std::string keyHighStr = std::to_string(keyHigh);
+        const std::string keyHighStr = std::to_string(parts.high);
         const std::string offsetStr = std::to_string(entries[i].offset);
         const std::size_t len = rawKey.size() + offsetStr.size();  // 两十进制串位数和，纯显示用途
 
@@ -339,7 +342,8 @@ bool Executor::WritePutGetLog(const Request &request, std::size_t reqIdx,
             "), return batch code (" + batchCodeStr + "), key code (" + std::to_string(entryCode) +
             "), inputkey (" + rawKey + "), key+offset (" + rawKey + " " + keyHighStr + " " +
             offsetStr + "), offset (" + offsetStr + "), len (" + std::to_string(len) + "), tail (" +
-            tail + "), value (" + value + ")";
+            tail + "), value (" + value + "), key_high2_low8 (" + keyHighStr + " " +
+            std::to_string(parts.low) + ")";
         if (isGet) {
             LOG_INFO_GET("{}", line);
         } else {
@@ -364,7 +368,8 @@ void Executor::WriteExistLog(const Request &request, std::size_t reqIdx,
 
     std::string rawKeys;
     std::string highs;
-    BuildAggKeyFields(request, rawKeys, highs);
+    std::string highLows;
+    BuildAggKeyFields(request, rawKeys, highs, highLows);
     // 精确模式才有逐 key 位图：exist_result 与 all_block_ids 逗号分隔位置一一对应
     // （FinishQuery 已校验 size 相等）；前缀模式接口只返回前缀长度，无该字段
     std::string tail;
@@ -382,11 +387,11 @@ void Executor::WriteExistLog(const Request &request, std::size_t reqIdx,
         tail = " exist_result [" + exists + "] exist_count_from_tool (" + std::to_string(hitCount) +
                ")";
     }
-    const std::string line = "id(" + std::to_string(reqIdx) + "), (exist), ns (" +
-                             NsDisplay(request) + "), prefix (" +
-                             (request.prefix ? "true" : "false") + "), all_block_ids[" + rawKeys +
-                             "] key_high[" + highs + "] prefix_hit_len (" +
-                             std::to_string(result.queryResult->prefixHitKeys) + ")" + tail;
+    const std::string line =
+        "id(" + std::to_string(reqIdx) + "), (exist), ns (" + NsDisplay(request) + "), prefix (" +
+        (request.prefix ? "true" : "false") + "), all_block_ids[" + rawKeys + "] key_high[" +
+        highs + "] prefix_hit_len (" + std::to_string(result.queryResult->prefixHitKeys) + ")" +
+        tail + " key_high2_low8[" + highLows + "]";
     LOG_INFO_OTHER("{}", line);
 }
 
@@ -399,11 +404,13 @@ void Executor::WriteDeleteLog(const Request &request, std::size_t reqIdx, std::u
 
     std::string rawKeys;
     std::string highs;
-    BuildAggKeyFields(request, rawKeys, highs);
+    std::string highLows;
+    BuildAggKeyFields(request, rawKeys, highs, highLows);
     const std::string line = "id(" + std::to_string(reqIdx) + "), (delete), ns (" +
                              NsDisplay(request) + "), all_block_ids[" + rawKeys + "] key_high[" +
                              highs + "] delete_result [" + deleteResult +
-                             "] delete_count_from_tool (" + std::to_string(deleted) + ")";
+                             "] delete_count_from_tool (" + std::to_string(deleted) +
+                             ") key_high2_low8[" + highLows + "]";
     LOG_INFO_OTHER("{}", line);
 }
 
