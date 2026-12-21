@@ -2030,7 +2030,15 @@ def test_scheduler_lookahead_bounds_lookup_dump_and_eagle_drop_fallback():
     assert len(fallback_sched._store_scheduler.lookup_on_reverse.call_args.args[0]) == 2
 
 
-def test_parse_launch_config_validates_ucm_connector_v2_name():
+@pytest.mark.parametrize(
+    "backends, expected_paths",
+    [
+        ("/mnt/test", ["/mnt/test"]),
+        ("/mnt/a:/mnt/b", ["/mnt/a", "/mnt/b"]),
+        (["/mnt/a", "/mnt/b"], ["/mnt/a", "/mnt/b"]),
+    ],
+)
+def test_parse_launch_config_storage_backends(backends, expected_paths):
     from ucm.integration.vllm.v2.runtime import (
         UCM_CONNECTOR_V2_NAME,
         _parse_launch_config,
@@ -2044,7 +2052,7 @@ def test_parse_launch_config_validates_ucm_connector_v2_name():
                     "ucm_connector_name": UCM_CONNECTOR_V2_NAME,
                     "ucm_connector_config": {
                         "store_pipeline": "Cache|Posix",
-                        "storage_backends": ["/mnt/test"],
+                        "storage_backends": backends,
                         "load_tokens_threshold": 256,
                         "chunk_size": None,
                     },
@@ -2057,9 +2065,16 @@ def test_parse_launch_config_validates_ucm_connector_v2_name():
     assert "ucm_connectors" not in parsed
     assert parsed["store_config"] == {
         "store_pipeline": "Cache|Posix",
-        "storage_backends": ["/mnt/test"],
+        "storage_backends": expected_paths,
         "load_tokens_threshold": 256,
     }
+
+
+def test_parse_launch_config_validates_ucm_connector_v2_name():
+    from ucm.integration.vllm.v2.runtime import (
+        UCM_CONNECTOR_V2_NAME,
+        _parse_launch_config,
+    )
 
     for bad_config in (
         {},

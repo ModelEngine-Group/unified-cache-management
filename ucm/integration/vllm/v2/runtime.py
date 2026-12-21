@@ -138,9 +138,14 @@ def _parse_launch_config(raw_config: dict[str, Any]) -> dict[str, Any]:
     for key in _CONNECTOR_LAUNCH_KEYS:
         if key not in launch_config and key in connector_config:
             launch_config[key] = connector_config[key]
-    launch_config["store_config"] = {
+    store_config = {
         key: value for key, value in connector_config.items() if value is not None
     }
+    # v1 accepts colon-separated paths. Native Posix expects a list.
+    backends = store_config.get("storage_backends")
+    if isinstance(backends, str):
+        store_config["storage_backends"] = backends.split(":")
+    launch_config["store_config"] = store_config
     return launch_config
 
 

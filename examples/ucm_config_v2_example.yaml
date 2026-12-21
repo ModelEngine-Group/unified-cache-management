@@ -23,7 +23,7 @@ ucm_connectors:
     ucm_connector_config:
       store_pipeline: "Cache|Posix"
       cache_buffer_capacity_gb: 128
-      storage_backends:
-        - "/mnt/test"
+      # Separate multiple paths with ":" or use a YAML list.
+      storage_backends: "/mnt/test"
       posix_capacity_gb: 10240
       posix_io_engine: "psync"
