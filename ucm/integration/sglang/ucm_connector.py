@@ -1,9 +1,9 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-import ctypes
 import hashlib
 import logging
 import re
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -49,7 +49,7 @@ class UnifiedCacheStoreConfig:
     def fixed_size_config(
         self, namespace: str, tensor_size: int, tensors_per_block: int = 1
     ) -> Dict[str, Any]:
-        """Build an isolated fixed-size Posix configuration for one v2 pool."""
+        """Build an isolated fixed-size Posix configuration for one pool or segment."""
         cfg = dict(self.config)
         safe_namespace = re.sub(r"[^A-Za-z0-9_.-]", "_", namespace)
         storage_backends = []
@@ -169,30 +169,6 @@ class UnifiedCacheStoreConfig:
         )
 
 
-class _SplitPages:
-    """Pack non-contiguous host segments into one buffer per logical page."""
-
-    def __init__(self, pointers, sizes, page_count):
-        self.pointers = pointers
-        self.sizes = sizes
-        self.buffer = torch.empty(
-            (page_count, sum(sizes)), dtype=torch.uint8, device="cpu"
-        )
-        self.page_pointers = [[page.data_ptr()] for page in self.buffer]
-
-    def copy_segments(self, *, to_buffer: bool):
-        for page, (offset,) in enumerate(self.page_pointers):
-            for i, size in enumerate(self.sizes):
-                if not size:
-                    continue
-                ptr = self.pointers[page * len(self.sizes) + i]
-                if to_buffer:
-                    ctypes.memmove(offset, ptr, size)
-                else:
-                    ctypes.memmove(ptr, offset, size)
-                offset += size
-
-
 class SglangUcmConnector:
     def __init__(
         self,
@@ -255,7 +231,22 @@ class SglangUcmConnector:
             split_sizes=ucm_store_config.split_sizes,
         )
         connector.ucm_store_config = ucm_store_config
-        if getattr(mem_pool_host, "kv_buffer", None) is not None:
+        if connector.split_sizes is not None:
+            connector.registered_pools["kv"] = mem_pool_host
+            configs = []
+            for index, size in enumerate(connector.split_sizes):
+                if not size:
+                    continue
+                cfg = ucm_store_config.fixed_size_config(
+                    f"kv_split_{index}_{size}", size
+                )
+                # Segment addresses and lengths may not meet O_DIRECT alignment.
+                cfg.setdefault("io_direct", False)
+                configs.append(cfg)
+            connector._register_components(
+                "kv", configs, [size for size in connector.split_sizes if size]
+            )
+        elif getattr(mem_pool_host, "kv_buffer", None) is not None:
             connector.store = UcmConnectorFactoryV1.create_connector(
                 ucm_store_config.name,
                 ucm_store_config.config,
@@ -320,13 +311,7 @@ class SglangUcmConnector:
                 raise ValueError("Mamba hybrid pool has no non-empty components")
             namespace = f"{pool_value}_flat_{total_size}"
             cfg = self.ucm_store_config.fixed_size_config(namespace, total_size)
-            store = UcmConnectorFactoryV1.create_connector(
-                self.ucm_store_config.name,
-                cfg,
-                self.ucm_store_config.module_path,
-            )
-            self.pool_components[pool_name] = [(store, total_size)]
-            self.pool_component_sizes[pool_name] = [total_size]
+            self._register_components(pool_name, [cfg], [total_size])
             self.flattened_pools.add(pool_name)
             return
 
@@ -345,12 +330,24 @@ class SglangUcmConnector:
         cfg = self.ucm_store_config.fixed_size_config(
             namespace, component_size, component_count
         )
-        store = UcmConnectorFactoryV1.create_connector(
-            self.ucm_store_config.name,
-            cfg,
-            self.ucm_store_config.module_path,
-        )
-        self.pool_components[pool_name] = [(store, component_size)]
+        self._register_components(pool_name, [cfg], component_sizes)
+
+    def _register_components(self, pool_name, configs, component_sizes):
+        """Publish the pool only after all fixed-size stores are ready."""
+        config = self.ucm_store_config
+        components = []
+        with ExitStack() as cleanup:
+            for cfg in configs:
+                size = cfg["tensor_size"]
+                store = UcmConnectorFactoryV1.create_connector(
+                    config.name, cfg, config.module_path
+                )
+                components.append((store, size))
+                close = getattr(store, "close", None)
+                if callable(close):
+                    cleanup.callback(close)
+            cleanup.pop_all()
+        self.pool_components[pool_name] = components
         self.pool_component_sizes[pool_name] = component_sizes
 
     def _pool_is_replicated(self, pool_name: Any) -> bool:
@@ -389,29 +386,28 @@ class SglangUcmConnector:
         )
         return self._encode_key(physical)
 
-    def _transfer_meta(self, transfer: "PoolTransfer"):
-        host_pool = self.registered_pools.get(transfer.name)
+    def _transfer_meta(self, pool_name, keys, host_indices):
+        host_pool = self.registered_pools.get(pool_name)
         if host_pool is None:
-            raise ValueError(f"Unregistered UCM hybrid pool: {transfer.name}")
-        keys = list(transfer.keys or [])
+            raise ValueError(f"Unregistered UCM hybrid pool: {pool_name}")
+        keys = list(keys or [])
         if not keys:
             return keys, [], []
         page_size = int(getattr(host_pool, "page_size", 1) or 1)
-        if transfer.host_indices is None or len(transfer.host_indices) != (
-            len(keys) * page_size
-        ):
+        if host_indices is None or len(host_indices) != (len(keys) * page_size):
             raise ValueError(
-                f"Hybrid pool {transfer.name} expects "
-                f"{len(keys) * page_size} host indices"
+                f"Hybrid pool {pool_name} expects {len(keys) * page_size} host indices"
             )
-        ptrs, sizes = host_pool.get_page_buffer_meta(transfer.host_indices)
+        ptrs, sizes = host_pool.get_page_buffer_meta(host_indices)
+        if len(ptrs) != len(sizes):
+            raise ValueError("Host pool returned mismatched pointer and size metadata")
         page_ptrs, page_sizes = self._flatten_page_meta(ptrs, sizes, len(keys))
-        expected = self.pool_component_sizes[transfer.name]
+        expected = self.pool_component_sizes[pool_name]
         for sizes_for_page in page_sizes:
             actual = [int(size) for size in sizes_for_page if int(size) > 0]
             if actual != expected:
                 raise ValueError(
-                    f"Hybrid pool {transfer.name} component sizes changed: "
+                    f"Hybrid pool {pool_name} component sizes changed: "
                     f"expected {expected}, got {actual}"
                 )
         page_ptrs = [
@@ -419,6 +415,24 @@ class SglangUcmConnector:
             for ptrs_for_page, sizes_for_page in zip(page_ptrs, page_sizes)
         ]
         return keys, page_ptrs, page_sizes
+
+    @staticmethod
+    def _pool_io(stores, keys, shards, page_ptrs, is_set, io):
+        if len(stores) == 1:
+            store = stores[0]
+            submit = store.dump_data if is_set else store.load_data
+            task = submit(keys, shards, page_ptrs)
+            io.submitted = True
+            store.wait(task)
+            return
+
+        # Drain all submitted segments even if a later submission or wait fails.
+        with ExitStack() as pending:
+            for i, store in enumerate(stores):
+                submit = store.dump_data if is_set else store.load_data
+                task = submit(keys, shards, [[page[i]] for page in page_ptrs])
+                pending.callback(store.wait, task)
+            io.submitted = True
 
     def batch_io_v2(
         self, transfers: List["PoolTransfer"], is_set: bool
@@ -434,9 +448,11 @@ class SglangUcmConnector:
                 page_results = self._batch_io_flattened_pool(transfer, is_set)
                 results[transfer.name] = page_results
                 continue
-            keys, page_ptrs, page_sizes = self._transfer_meta(transfer)
+            keys, page_ptrs, page_sizes = self._transfer_meta(
+                transfer.name, transfer.keys, transfer.host_indices
+            )
             page_results = [True] * len(keys)
-            store, _ = self.pool_components[transfer.name][0]
+            stores = [store for store, _ in self.pool_components[transfer.name]]
             encoded = [self._component_key(key, transfer.name, 0) for key in keys]
             try:
                 with measure_io(
@@ -445,13 +461,9 @@ class SglangUcmConnector:
                     len(keys),
                     lambda: sum(sum(page) for page in page_sizes),
                 ) as io:
-                    task = (
-                        store.dump_data(encoded, [0] * len(keys), page_ptrs)
-                        if is_set
-                        else store.load_data(encoded, [0] * len(keys), page_ptrs)
+                    self._pool_io(
+                        stores, encoded, [0] * len(keys), page_ptrs, is_set, io
                     )
-                    io.submitted = True
-                    store.wait(task)
             except RuntimeError as exc:
                 logger.error(
                     "UnifiedCache %s failed for pool %s: %s",
@@ -503,13 +515,7 @@ class SglangUcmConnector:
             with measure_io(
                 self.metrics_enabled, is_set, len(keys), lambda: sum(actual_sizes)
             ) as io:
-                task = (
-                    store.dump_data(encoded, [0] * len(keys), pointers)
-                    if is_set
-                    else store.load_data(encoded, [0] * len(keys), pointers)
-                )
-                io.submitted = True
-                store.wait(task)
+                self._pool_io([store], encoded, [0] * len(keys), pointers, is_set, io)
         except RuntimeError as exc:
             logger.error(
                 "UnifiedCache %s failed for flattened pool %s: %s",
@@ -627,10 +633,12 @@ class SglangUcmConnector:
             and getattr(self.mem_pool_host, "kv_buffer", None) is None
         )
 
-    def _require_primary_store(self):
+    def _primary_stores(self):
+        if self.split_sizes is not None:
+            return [store for store, _ in self.pool_components["kv"]]
         if self.store is None:
             raise RuntimeError("UnifiedCache primary KV store is not initialized")
-        return self.store
+        return [self.store]
 
     def _generate_task(
         self,
@@ -638,30 +646,25 @@ class SglangUcmConnector:
         host_indices: torch.Tensor,
     ):
         if not encoded_keys:
-            return [], [], [], None
+            return [], [], []
 
         shard_index_list = [0] * len(encoded_keys)
-        if (
-            self.split_sizes is not None
-            and len(host_indices) != len(encoded_keys) * self.page_size
-        ):
-            raise ValueError("Expected one full split MLA page per key")
-        ptr_list, sizes = self.mem_pool_host.get_page_buffer_meta(host_indices)
         if self.split_sizes is not None:
-            expected_sizes = self.split_sizes * len(encoded_keys)
-            if len(ptr_list) != len(sizes) or tuple(sizes) != expected_sizes:
+            _, ptr_list, page_sizes = self._transfer_meta(
+                "kv", encoded_keys, host_indices
+            )
+            if any(tuple(sizes) != self.split_sizes for sizes in page_sizes):
                 raise ValueError("Split MLA page metadata changed after registration")
-            if any(size and not ptr for ptr, size in zip(ptr_list, sizes)):
+            if any(not ptr for page in ptr_list for ptr in page):
                 raise ValueError("Missing buffer for non-empty split MLA segment")
-            staging = _SplitPages(ptr_list, self.split_sizes, len(encoded_keys))
-            return encoded_keys, shard_index_list, staging.page_pointers, staging
-
+            return encoded_keys, shard_index_list, ptr_list
+        ptr_list, _ = self.mem_pool_host.get_page_buffer_meta(host_indices)
         if not self.is_mla:
             ptr_list = [list(p) for p in zip(ptr_list[::2], ptr_list[1::2])]
         else:
             ptr_list = [[p] for p in ptr_list]
 
-        return encoded_keys, shard_index_list, ptr_list, None
+        return encoded_keys, shard_index_list, ptr_list
 
     def batch_get_v1(
         self,
@@ -677,36 +680,32 @@ class SglangUcmConnector:
             return [True] * len(keys)
 
         encoded_keys = self._encode_keys(self._get_physical_keys(keys))
-        key_list, shard_index_list, ptr_list, staging = self._generate_task(
+        key_list, shard_index_list, ptr_list = self._generate_task(
             encoded_keys, host_indices
         )
 
-        store = self._require_primary_store()
+        stores = self._primary_stores()
         with measure_io(
             self.metrics_enabled,
             False,
             len(key_list),
             lambda: (
-                staging.buffer.numel()
-                if staging is not None
+                len(key_list) * sum(self.split_sizes)
+                if self.split_sizes is not None
                 else len(key_list)
                 * self.mem_pool_host.page_size
                 * self.mem_pool_host.get_size_per_token()
             ),
         ) as io:
             try:
-                task = store.load_data(key_list, shard_index_list, ptr_list)
-                io.submitted = True
-                store.wait(task)
+                self._pool_io(stores, key_list, shard_index_list, ptr_list, False, io)
             except RuntimeError as e:
-                if not io.submitted and staging is None:
+                if not io.submitted and self.split_sizes is None:
                     raise
                 io.failed = True
                 logger.error(f"UnifiedCache load KVCache failed: {e}")
                 return [False] * len(keys)
 
-        if staging is not None:
-            staging.copy_segments(to_buffer=False)
         return [True] * len(keys)
 
     def batch_set_v1(
@@ -723,31 +722,27 @@ class SglangUcmConnector:
             return [True] * len(keys)
 
         encoded_keys = self._encode_keys(self._get_physical_keys(keys))
-        key_list, shard_index_list, ptr_list, staging = self._generate_task(
+        key_list, shard_index_list, ptr_list = self._generate_task(
             encoded_keys, host_indices
         )
 
-        store = self._require_primary_store()
-        if staging is not None:
-            staging.copy_segments(to_buffer=True)
+        stores = self._primary_stores()
         with measure_io(
             self.metrics_enabled,
             True,
             len(key_list),
             lambda: (
-                staging.buffer.numel()
-                if staging is not None
+                len(key_list) * sum(self.split_sizes)
+                if self.split_sizes is not None
                 else len(key_list)
                 * self.mem_pool_host.page_size
                 * self.mem_pool_host.get_size_per_token()
             ),
         ) as io:
             try:
-                task = store.dump_data(key_list, shard_index_list, ptr_list)
-                io.submitted = True
-                store.wait(task)
+                self._pool_io(stores, key_list, shard_index_list, ptr_list, True, io)
             except RuntimeError as e:
-                if not io.submitted and staging is None:
+                if not io.submitted and self.split_sizes is None:
                     raise
                 io.failed = True
                 logger.error(f"UnifiedCache dump KVCache failed: {e}")
@@ -761,9 +756,8 @@ class SglangUcmConnector:
         if self.is_mla and self.tp_rank != 0:
             return True
 
-        store = self._require_primary_store()
-        result = store.lookup(self._encode_keys([self._get_physical_key(key)]))
-        return result[0] == 1
+        encoded = self._encode_keys([self._get_physical_key(key)])
+        return all(store.lookup(encoded)[0] == 1 for store in self._primary_stores())
 
     def batch_exists(
         self, keys: List[str], extra_info: Optional["HiCacheStorageExtraInfo"] = None
@@ -776,7 +770,12 @@ class SglangUcmConnector:
             return len(keys)
 
         encoded_keys = self._encode_keys(self._get_physical_keys(keys))
-        return self._require_primary_store().lookup_on_prefix(encoded_keys) + 1
+        return (
+            min(
+                store.lookup_on_prefix(encoded_keys) for store in self._primary_stores()
+            )
+            + 1
+        )
 
     def get_stats(self):
         return None

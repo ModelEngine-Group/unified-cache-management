@@ -142,8 +142,9 @@ def make_v1_connector(*, is_mla=False, tp_rank=0, tp_size=1, pp_rank=0, pp_size=
     return value, store
 
 
-@pytest.mark.parametrize("sizes", [(7, 3, 2), (7, 0, 2)])
-def test_split_mla_v1_round_trip_and_failed_restore(sizes, monkeypatch):
+@pytest.mark.parametrize("sizes", [(7, 3, 2), (7, 0, 2), (7, 7, 2)])
+def test_split_mla_v1_multi_store(sizes, monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
     pool = FakeHostPool(page_size=2, component_sizes=sizes)
     pool.layout = "page_first_kv_split"
     pages = [
@@ -178,51 +179,113 @@ def test_split_mla_v1_round_trip_and_failed_restore(sizes, monkeypatch):
             }
         },
     )
-    store = FakeStore({})
+    stores = []
+
+    class SegmentStore(FakeStore):
+        def __init__(self, cfg):
+            super().__init__(cfg)
+            self.data = {}
+            self.wait = Mock(wraps=self.wait)
+
+        def dump_data(self, keys, shards, pointers):
+            task = super().dump_data(keys, shards, pointers)
+            for key, (ptr,) in zip(keys, pointers, strict=True):
+                self.data[key] = ctypes.string_at(ptr, self.config["tensor_size"])
+            return task
+
+        def load_data(self, keys, shards, pointers):
+            task = super().load_data(keys, shards, pointers)
+            for key, (ptr,) in zip(keys, pointers, strict=True):
+                ctypes.memmove(ptr, self.data[key], self.config["tensor_size"])
+            return task
+
+    def create_store(name, cfg, module_path):
+        stores.append(SegmentStore(cfg))
+        return stores[-1]
+
     monkeypatch.setattr(
         "ucm.integration.sglang.ucm_connector.get_world_group",
         lambda: SimpleNamespace(local_rank=0),
     )
     monkeypatch.setattr(
         "ucm.integration.sglang.ucm_connector.UcmConnectorFactoryV1.create_connector",
-        lambda *args: store,
+        create_store,
     )
     connector = SglangUcmConnector.from_hicache(config, pool)
     assert pool.get_page_buffer_meta.call_count == 1
-    assert connector.ucm_store_config.config["tensor_size"] == sum(sizes)
+    segments = [i for i, size in enumerate(sizes) if size]
+    assert connector.registered_pools["kv"] is pool
+    assert connector.pool_component_sizes["kv"] == [sizes[i] for i in segments]
+    assert connector.pool_components["kv"] == [
+        (store, sizes[i]) for i, store in zip(segments, stores, strict=True)
+    ]
+    assert len(stores) == len(segments)
+    assert len({s.config["storage_backends"][0] for s in stores}) == len(segments)
     keys = ["page-1", "page-0"]
     encoded = connector._encode_keys(connector._get_physical_keys(keys))
     indices = torch.tensor([2, 3, 0, 1])
-    objects = {}
-
-    def dump(blocks, shards, pointers):
-        assert blocks == encoded and shards == [0, 0]
-        for block, (ptr,) in zip(blocks, pointers, strict=True):
-            objects[block] = ctypes.string_at(ptr, sum(sizes))
-
-    def load(blocks, shards, pointers):
-        for block, (ptr,) in zip(blocks, pointers, strict=True):
-            ctypes.memmove(ptr, objects[block], sum(sizes))
-
-    store.dump_data = dump
-    store.load_data = load
+    pointers, lengths = metadata(indices)
+    with monkeypatch.context() as patch:
+        pointers[0] = 0
+        patch.setattr(pool, "get_page_buffer_meta", lambda _: (pointers, lengths))
+        with pytest.raises(ValueError, match="Missing buffer"):
+            connector.batch_get_v1(keys, indices)
+        if 0 in sizes:
+            # Moving a zero-length slot preserves the list of non-empty sizes.
+            lengths[0], lengths[1] = lengths[1], lengths[0]
+            with pytest.raises(ValueError, match="metadata changed"):
+                connector.batch_set_v1(keys, indices)
     assert connector.batch_set_v1(keys, indices) == [True, True]
-    assert [objects[key] for key in encoded] == [
-        b"".join(page) for page in reversed(pages)
-    ]
+    for i, store in zip(segments, stores, strict=True):
+        assert store.config["tensor_size"] == sizes[i] == store.config["shard_size"]
+        expected = [[ctypes.addressof(page[i])] for page in reversed(buffers)]
+        assert store.dump_calls == [(encoded, [0, 0], expected)]
+        assert [store.data[key] for key in encoded] == [
+            page[i] for page in reversed(pages)
+        ]
+
+    assert connector.batch_exists(keys) == 2
+    stores[-1].objects.remove(encoded[1])
+    assert connector.exists(keys[0])
+    assert not connector.exists(keys[1])
+    assert connector.batch_exists(keys) == 1
+    stores[-1].objects.add(encoded[1])
+
     for page in buffers:
         for buf in page:
             if buf is not None:
                 ctypes.memset(buf, 0, len(buf))
-
-    store.wait_error = RuntimeError("incomplete read")
-    assert connector.batch_get_v1(keys, indices) == [False, False]
-    assert all(not any(buf.raw) for page in buffers for buf in page if buf is not None)
-    store.wait_error = None
     assert connector.batch_get_v1(keys, indices) == [True, True]
     assert [
         [buf.raw if buf is not None else b"" for buf in page] for page in buffers
     ] == pages
+
+    # A failed wait must not prevent other submitted tasks from being drained.
+    stores[-1].wait_error = RuntimeError("incomplete read")
+    assert connector.batch_get_v1(keys, indices) == [False, False]
+    assert all(store.wait.call_count == 3 for store in stores)
+    stores[-1].wait_error = None
+    stores[-1].dump_data = Mock(side_effect=RuntimeError("submit failed"))
+    assert connector.batch_set_v1(keys, indices) == [False, False]
+    assert all(store.wait.call_count == 4 for store in stores[:-1])
+    assert stores[-1].wait.call_count == 3
+    connector.close()
+    assert all(store.closed for store in stores)
+
+    stores.clear()
+
+    def fail_second_store(*args):
+        if stores:
+            raise RuntimeError("store creation failed")
+        return create_store(*args)
+
+    monkeypatch.setattr(
+        "ucm.integration.sglang.ucm_connector.UcmConnectorFactoryV1.create_connector",
+        fail_second_store,
+    )
+    with pytest.raises(RuntimeError, match="store creation failed"):
+        SglangUcmConnector.from_hicache(config, pool)
+    assert stores[0].closed
 
 
 def test_v1_non_mla_round_trip_uses_physical_keys_and_paired_pointers():
