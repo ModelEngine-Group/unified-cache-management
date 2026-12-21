@@ -36,6 +36,7 @@ Example response:
   "engines": [
     {
       "engine_id": "engine-0",
+      "dp_rank": 0,
       "mode": "enabled",
       "supported": true,
       "connector": "UCMDirectConnector"
@@ -50,7 +51,7 @@ Example response:
 | --- | --- |
 | `mode` | Aggregated scheduler-side mode. `null` while EngineCore schedulers report different modes. |
 | `supported` | `true` only when every EngineCore scheduler's UCM connector implements the switch. |
-| `engines` | Per-scheduler state: `engine_id`, `mode`, `supported`, `connector`. Its length is the number of EngineCore schedulers reached by this call. |
+| `engines` | Per-scheduler state: `engine_id`, `dp_rank`, `mode`, `supported`, `connector`. Its length is the number of EngineCore schedulers reached by this call. |
 
 ## Turn UCM off or on
 
@@ -118,8 +119,25 @@ EngineCore / Scheduler process
 ```
 
 - The patch adds `ucm_get_runtime_mode` and `ucm_set_runtime_mode` methods to `vllm.v1.engine.core.EngineCore`.
-- For data-parallel clients that manage multiple EngineCores, the service calls each `core_engines` entry and aggregates the results.
 - The API-server hook wraps vLLM's `build_app`: vLLM <= 0.27 uses `vllm.entrypoints.openai.api_server.build_app`, and vLLM >= 0.30 uses `vllm.entrypoints.launchers.app.build_app` (also covering the `api_server.entry` import binding). Route installation is idempotent and an installation failure never blocks engine startup.
+
+## Data parallelism and other parallel topologies
+
+`engines` has one entry per scheduler-side EngineCore managed by this API server's engine client (`engine_client.engine_core.core_engines`), not per GPU/worker. Each entry's `dp_rank` is that EngineCore's global data-parallel rank. `engine_id` is UCM's normalized engine id (the `_dp<N>` suffix appended by vLLM is removed), so two DP replicas can share the same `engine_id`; use `dp_rank` to identify them. The top-level `mode` is the common mode of all entries (`null` if they disagree), and `supported` is the AND of all entries' `supported` flags.
+
+The scope of a request is this API server's engine client, not the whole cluster:
+
+- **DP with internal load balancing (pure internal LB)**: the API server's client manages every DP EngineCore (`core_engines` contains all DP ranks, including remotely connected cores). `GET` lists all of them and `POST` fans the switch out to all of them, so one API-server endpoint controls the whole DP group.
+- **DP with hybrid or external load balancing**: vLLM makes each client manage only its local/subset EngineCores (`local_engines_only`). `GET`/`POST` on one API server then affects only the EngineCores listed in that response; send the same request to every API server to switch all replicas. `mode` and `supported` describe only that response's `engines` subset.
+
+The service does not discover other API servers or open new control paths; it sends the RPC to each `core_engines` entry of the engine client handling the HTTP request.
+
+**PP / PCP / DCP** are parallel axes inside one EngineCore scheduler (workers of the same DP replica), so they do not add `engines` entries and need no separate switch:
+
+- The gate is on the outer `UCMConnector` facade's `get_num_new_matched_tokens()`, before any inner connector lookup. PCP/DCP use `UCMCPConnector` (a subclass of `UCMLayerWiseConnector` → `UCMDirectConnector`) and inherit `supports_runtime_mode_control = True`; the same is true for the direct, layer-wise, mock, FAWA, and HLA paths. `use_lite`, inference-duration monitor, and the `UCMPDConnector` placeholder remain `supported: false`.
+- **PP**: the scheduler still holds the single outer UCMConnector; per-stage worker work is already expressed in connector metadata. After a switch to `disabled`, new scheduler lookups return `(0, False)` and plan no new UCM loads/dumps; in-flight metadata-driven work continues. No worker-side switch is needed.
+- **PCP / DCP**: the mode gate sits above the PCP/DCP key scoping, block layout, and sharding code. Switching modes does not change the topology, hashing, or cache layout; it only lets the scheduler skip the external lookup before those inner paths are entered.
+- This analysis is code-path based plus CPU unit tests (including multi-EngineCore fan-out and the connector support flags). A real multi-GPU/NPU PP/PCP/DCP end-to-end run is still recommended before production.
 
 ## Observability
 

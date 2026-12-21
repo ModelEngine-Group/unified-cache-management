@@ -36,6 +36,7 @@ curl -s http://127.0.0.1:8000/v1/ucm/runtime_mode
   "engines": [
     {
       "engine_id": "engine-0",
+      "dp_rank": 0,
       "mode": "enabled",
       "supported": true,
       "connector": "UCMDirectConnector"
@@ -50,7 +51,7 @@ curl -s http://127.0.0.1:8000/v1/ucm/runtime_mode
 | --- | --- |
 | `mode` | 调度侧聚合后的当前模式；各 EngineCore 调度进程报告不一致时为 `null`。 |
 | `supported` | 所有 EngineCore 调度进程的 UCM 连接器都支持该开关时为 `true`。 |
-| `engines` | 每个调度进程的状态：`engine_id`、`mode`、`supported`、`connector`；数组长度即本次调用触达的 EngineCore 调度进程数量。 |
+| `engines` | 每个调度进程的状态：`engine_id`、`dp_rank`、`mode`、`supported`、`connector`；数组长度即本次调用触达的 EngineCore 调度进程数量。 |
 
 ## 关闭或开启 UCM
 
@@ -118,8 +119,25 @@ EngineCore / Scheduler 进程
 ```
 
 - 补丁在 `vllm.v1.engine.core.EngineCore` 上增加 `ucm_get_runtime_mode` 与 `ucm_set_runtime_mode` 两个 utility 方法。
-- 对于管理多个 EngineCore 的数据并行 client，服务会逐个调用 `core_engines` 中的 EngineCore 并聚合结果。
 - API Server 侧继续通过 `when_imported` 包装 vLLM 的 `build_app`：vLLM ≤ 0.27 使用 `vllm.entrypoints.openai.api_server.build_app`，vLLM ≥ 0.30 使用 `vllm.entrypoints.launchers.app.build_app`（同时覆盖 `api_server.entry` 的 import 绑定）。路由安装幂等，安装失败不会阻止引擎启动。
+
+## 数据并行与其他并行拓扑
+
+`engines` 的每个条目对应本 API Server 的 engine client（`engine_client.engine_core.core_engines`）所管理的一个调度侧 EngineCore，而不是每张 GPU 或每个 worker。条目的 `dp_rank` 是该 EngineCore 的全局数据并行 rank；`engine_id` 是 UCM 归一化后的引擎 id（已移除 vLLM 追加的 `_dp<N>` 后缀），因此两个 DP 副本可能具有相同 `engine_id`，请用 `dp_rank` 区分。顶层 `mode` 是所有条目的共同模式（不一致时为 `null`），`supported` 是所有条目 `supported` 的逻辑与。
+
+一次请求的作用范围是该 API Server 的 engine client，而不是整个集群：
+
+- **内部负载均衡（pure internal LB）的 DP**：API Server 的 client 管理全部 DP EngineCore（`core_engines` 包含全部 DP rank，包括远端连接的 EngineCore）。`GET` 会列出全部条目，`POST` 会扇出到全部 EngineCore，因此调用一个 API Server 的接口即可切换整个 DP 组。
+- **hybrid 或外部负载均衡的 DP**：vLLM 让每个 client 只管理本机/本组 EngineCore（`local_engines_only`）。此时某个 API Server 的 `GET`/`POST` 只影响该次响应中 `engines` 列出的 EngineCore；需要对每个 API Server 调用同一接口才能切换全部副本。`mode` 与 `supported` 也只描述这次响应 `engines` 子集的状态。
+
+服务不会发现其他 API Server，也不会新开控制通道；它只向处理该 HTTP 请求的 engine client 的每个 `core_engines` 条目发送 RPC。
+
+**PP / PCP / DCP** 是同一个 EngineCore 调度器内部的并行维度（同一 DP 副本的 worker），不会增加 `engines` 条目，也不需要单独的开关：
+
+- 门控位于外层 `UCMConnector` 门面的 `get_num_new_matched_tokens()`，在任何内部连接器 lookup 之前执行。PCP/DCP 使用 `UCMCPConnector`（`UCMLayerWiseConnector` → `UCMDirectConnector` 的子类），继承 `supports_runtime_mode_control = True`；direct、layer-wise、mock、FAWA、HLA 路径同样如此。`use_lite`、inference duration monitor 与 `UCMPDConnector` 占位连接器仍为 `supported: false`。
+- **PP**：调度器仍只有一个外层 UCMConnector；各 stage 的 worker 工作已经体现在 connector metadata 中。切换为 `disabled` 后，新的调度 lookup 返回 `(0, False)`，不再规划新的 UCM 加载/卸载；在途的 metadata 驱动任务继续执行，不需要 worker 侧开关。
+- **PCP / DCP**：模式门控位于 PCP/DCP 的 key scoping、block 布局和分片代码之上。切换模式不会改动拓扑、hash 或 cache 布局，只是让调度器在进入这些内部路径之前跳过外部查询。
+- 上述结论来自代码路径分析以及 CPU 单元测试（包括多 EngineCore 扇出与连接器支持标志）；在投入生产前仍建议做一次真实多 GPU/NPU 的 PP/PCP/DCP 端到端验证。
 
 ## 可观测性
 

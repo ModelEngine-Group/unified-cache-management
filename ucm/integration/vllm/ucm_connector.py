@@ -4492,12 +4492,23 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
             {"connector_runtime_mode": mode_gauge_value(self._runtime_mode)}
         )
 
+    def _runtime_mode_dp_rank(self) -> Optional[int]:
+        vllm_config = getattr(self, "_vllm_config", None)
+        parallel = getattr(vllm_config, "parallel_config", None)
+        if parallel is None:
+            return None
+        try:
+            return int(cache_dp_index(parallel))
+        except (AttributeError, TypeError, ValueError):
+            return None
+
     def get_runtime_mode_state(self) -> dict:
         """Return the scheduler-side runtime switch state for EngineCore RPC."""
         connector = getattr(self, "connector", None)
         mode = getattr(self, "_runtime_mode", UCMRuntimeMode.ENABLED)
         return {
             "engine_id": getattr(self, "engine_id", None),
+            "dp_rank": self._runtime_mode_dp_rank(),
             "mode": mode.value,
             "enabled": mode is UCMRuntimeMode.ENABLED,
             "supported": bool(getattr(self, "_runtime_mode_supported", False)),

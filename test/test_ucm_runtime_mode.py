@@ -164,6 +164,7 @@ class TestModeFromPayload:
 def _enabled_state(**overrides):
     state = {
         "engine_id": "engine-0",
+        "dp_rank": 0,
         "mode": "enabled",
         "enabled": True,
         "supported": True,
@@ -255,6 +256,7 @@ class TestRuntimeModeHttpService:
         assert body["engines"] == [
             {
                 "engine_id": "engine-0",
+                "dp_rank": 0,
                 "mode": "enabled",
                 "supported": True,
                 "connector": "UCMDirectConnector",
@@ -336,7 +338,10 @@ class TestRuntimeModeHttpService:
 
     def test_multi_core_set_reaches_every_core_and_aggregates(self):
         core = FakeMultiCore(
-            [_enabled_state(engine_id="engine-0"), _enabled_state(engine_id="engine-1")]
+            [
+                _enabled_state(engine_id="engine-0", dp_rank=0),
+                _enabled_state(engine_id="engine-1", dp_rank=1),
+            ]
         )
         service = RuntimeModeHttpService(FakeEngineClient(core))
         status, body = asyncio.run(service.get_state())
@@ -345,6 +350,7 @@ class TestRuntimeModeHttpService:
             "engine-0",
             "engine-1",
         ]
+        assert [state["dp_rank"] for state in body["engines"]] == [0, 1]
         assert body["mode"] == "enabled"
 
         status, body = asyncio.run(service.set_mode({"enabled": False}))
@@ -363,8 +369,13 @@ class TestRuntimeModeHttpService:
     def test_multi_core_disagreement_reports_null_mode(self):
         core = FakeMultiCore(
             [
-                _enabled_state(engine_id="engine-0"),
-                _enabled_state(engine_id="engine-1", mode="disabled", enabled=False),
+                _enabled_state(engine_id="engine-0", dp_rank=0),
+                _enabled_state(
+                    engine_id="engine-1",
+                    dp_rank=1,
+                    mode="disabled",
+                    enabled=False,
+                ),
             ]
         )
         service = RuntimeModeHttpService(FakeEngineClient(core))
@@ -436,11 +447,14 @@ def _request(request_id="req-1"):
     return SimpleNamespace(request_id=request_id, num_tokens=64)
 
 
-def _facade(inner, launch_config=None, role=None):
+def _facade(inner, launch_config=None, role=None, dp_rank=0):
     facade = object.__new__(UCMConnector)
     facade.connector = inner
     facade.launch_config = {} if launch_config is None else launch_config
     facade.engine_id = "engine-0"
+    facade._vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(data_parallel_rank=dp_rank)
+    )
     facade._setup_runtime_mode_control(
         KVConnectorRole.SCHEDULER if role is None else role
     )
@@ -453,6 +467,7 @@ class TestConnectorFacadeRuntimeMode:
         facade = _facade(inner)
         assert facade.get_runtime_mode_state() == {
             "engine_id": "engine-0",
+            "dp_rank": 0,
             "mode": "enabled",
             "enabled": True,
             "supported": True,
@@ -461,6 +476,10 @@ class TestConnectorFacadeRuntimeMode:
         assert facade.get_num_new_matched_tokens(_request(), 0) == (16, False)
         assert inner.lookup_calls == [("req-1", 0)]
         assert inner.bypassed == []
+
+    def test_state_exposes_data_parallel_rank(self):
+        facade = _facade(DummyInnerConnector(), dp_rank=3)
+        assert facade.get_runtime_mode_state()["dp_rank"] == 3
 
     def test_runtime_mode_disabled_initial_state_gates_lookup(self):
         inner = DummyInnerConnector()
@@ -571,6 +590,20 @@ class TestConnectorFacadeRuntimeMode:
         assert UCMDirectConnector.supports_runtime_mode_control is True
         assert UCMPDConnector.supports_runtime_mode_control is False
         assert UCMConnector is not None
+
+    def test_parallel_connector_subclasses_inherit_support_flag(self):
+        from ucm.integration.vllm.ucm_connector import (
+            UCMMockConnector,
+            UCMCPConnector,
+            UCMLayerWiseConnector,
+        )
+
+        for connector_cls in (
+            UCMMockConnector,
+            UCMCPConnector,
+            UCMLayerWiseConnector,
+        ):
+            assert connector_cls.supports_runtime_mode_control is True
 
 
 # ---------------------------------------------------------------------------

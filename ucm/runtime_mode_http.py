@@ -196,6 +196,7 @@ def _aggregate_states(states: list[Any]) -> dict[str, Any]:
         engines.append(
             {
                 "engine_id": raw.get("engine_id"),
+                "dp_rank": raw.get("dp_rank"),
                 "mode": mode,
                 "supported": bool(raw.get("supported", False)),
                 "connector": raw.get("connector"),
