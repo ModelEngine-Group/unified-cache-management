@@ -3280,6 +3280,23 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 {"connector_dump_unpinned_blocks_total": float(len(blocks))}
             )
 
+    def _on_missing_load_fallback(self, req_meta: RequestMeta) -> None:
+        """Reset HLA per-group dump cursors when missing-block fallback recomputes."""
+        if not isinstance(req_meta, HLARequestMeta):
+            return
+        if self.group_manager is not None:
+            req_meta.group_next_dump_block = [
+                req_meta.token_processed // group.block_size
+                for group in self.group_manager.groups_by_id
+            ]
+        req_meta.pending_state_boundary = 0
+        req_meta.group_load_keys = {}
+        self._release_deferred_state_checkpoints(req_meta)
+
+    def _on_req_meta_discarded(self, req_meta: RequestMeta) -> None:
+        if isinstance(req_meta, HLARequestMeta):
+            self._release_deferred_state_checkpoints(req_meta)
+
     def _append_partial_tail_attention_dump(
         self,
         dst_ucm_block_ids: list[bytes],
@@ -3667,14 +3684,8 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         # resumed (load + dump), decode (no-op).
         scheduled_cached_reqs = scheduler_output.scheduled_cached_reqs
         pending_final = getattr(self, "_pending_final_dump_dispatches", None)
-        decode_dump_cooldown = getattr(self, "_decode_dump_cooldown", 0)
-        step_interval = getattr(self, "decode_dump_step_interval", 1)
-        defer_fa_decode_dumps = (
-            use_decode_offload
-            and step_interval > 1
-            and decode_dump_cooldown > 0
-            and not pending_final
-            and (defer_decode_state or not boundary_offloads)
+        defer_fa_decode_dumps = self._should_defer_decode_dump(pending_final) and (
+            defer_decode_state or not boundary_offloads
         )
         groups_by_id = self.group_manager.groups_by_id
         full_attn_groups = getattr(self.group_manager, "full_attn_groups", None)
@@ -3897,14 +3908,14 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             )
             if groups_by_id[gid].is_state_hash
         ]
-        if use_decode_offload and step_interval > 1:
-            if defer_fa_decode_dumps:
-                self._decode_dump_cooldown = decode_dump_cooldown - 1
-            elif not state_block_ids and any(
+        self._update_decode_dump_cooldown(
+            defer_fa_decode_dumps,
+            not state_block_ids
+            and any(
                 dispatch.dump_block_ids[0]
                 for dispatch in requests_dispatch_meta.values()
-            ):
-                self._decode_dump_cooldown = step_interval - 1
+            ),
+        )
 
         dump_batch_id = (
             self._pin_dump_blocks(state_block_ids, pre_pinned_blocks=pre_pinned_blocks)

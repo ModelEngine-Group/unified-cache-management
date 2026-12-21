@@ -144,6 +144,9 @@ def hla():
             "_append_mamba_align_state_block",
             "_defer_state_checkpoint",
             "_release_deferred_state_checkpoints",
+            "_on_missing_load_fallback",
+            "_on_req_meta_discarded",
+            "get_block_size",
             "_append_partial_tail_attention_dump",
             "_reconcile_retained_hbm_partial_hit",
             "_lookup_all_stages",
@@ -259,6 +262,8 @@ def hla():
     direct_methods = {
         "_skip_failed_load",
         "_clear_load_failure",
+        "_should_defer_decode_dump",
+        "_update_decode_dump_cooldown",
         "_poll_load_task",
         "_acquire_async_load_event",
         "_release_async_load_event",
@@ -3105,6 +3110,7 @@ def _hotness_setup(hla, available_for, is_mla=True, pp_size=1, stage_hashers=Non
     connector.is_mla = is_mla
     connector.tp_size = 2
     connector.use_layerwise = False
+    connector.supports_failed_recving = True
     connector.dcp_world_size = 2
     connector.requests_meta = {}
     hotness = MagicMock()
@@ -5108,6 +5114,79 @@ def test_hla_layerwise_ple_records_fresh_event_after_pack_ple_blocks(hla):
     assert submitted[2][1] == 700
 
 
+def test_hla_missing_load_fallback_resets_group_dump_cursors_and_releases_deferred_pin(
+    hla,
+):
+    groups = [
+        SimpleNamespace(
+            group_id=0, block_size=16, is_full_attention=True, is_state_hash=False
+        ),
+        SimpleNamespace(
+            group_id=1, block_size=32, is_full_attention=False, is_state_hash=True
+        ),
+    ]
+    freed_blocks = []
+    pool = SimpleNamespace(free_blocks=lambda blocks: freed_blocks.extend(blocks))
+    connector = hla.UCMHybridLinearAttentionConnector()
+    connector.group_manager = SimpleNamespace(
+        groups_by_id=groups, lcm_block_size=32, num_groups=2
+    )
+    connector._gpu_block_pool = pool
+    connector._rank_consistency = SimpleNamespace(apply_worker_meta=lambda meta: None)
+    connector._pinned_dump_batches = {}
+    connector._pending_async_load_dispatches = {}
+    connector._async_load_req_ids = set()
+    connector._bypassed_layers = set()
+    connector._get_stores = lambda: []
+    connector.use_layerwise = True
+
+    missing_meta = hla.HLARequestMeta(
+        ucm_block_ids=[b"k0", b"k1", b"k2"],
+        hbm_hit_block_num=1,
+        total_hit_block_num=3,
+        num_token_ids=96,
+        token_processed=96,
+        next_dump_block=3,
+        group_next_dump_block=[6, 3],
+        pending_state_boundary=96,
+        group_load_keys={0: [b"k0"]},
+        deferred_state_checkpoints={1: (64, 11, "pin-missing")},
+    )
+    fatal_meta = hla.HLARequestMeta(
+        ucm_block_ids=[b"k0"],
+        hbm_hit_block_num=0,
+        total_hit_block_num=1,
+        num_token_ids=32,
+        token_processed=32,
+        next_dump_block=1,
+        group_next_dump_block=[2, 1],
+        deferred_state_checkpoints={1: (32, 12, "pin-fatal")},
+    )
+    connector.requests_meta = {"r-missing": missing_meta, "r-fatal": fatal_meta}
+
+    worker_meta = hla.UCMWorkerMetadata(
+        load_failed_reqs={"r-missing", "r-fatal"},
+        missing_reqs={"r-missing"},
+    )
+    connector.update_connector_output(
+        SimpleNamespace(
+            finished_sending=None,
+            failed_recving=None,
+            kv_connector_worker_meta=worker_meta,
+        )
+    )
+
+    assert missing_meta.total_hit_block_num == 1
+    assert missing_meta.token_processed == 32
+    assert missing_meta.next_dump_block == 1
+    assert missing_meta.group_next_dump_block == [2, 1]
+    assert missing_meta.pending_state_boundary == 0
+    assert missing_meta.group_load_keys == {}
+    assert missing_meta.deferred_state_checkpoints == {}
+    assert "r-fatal" not in connector.requests_meta
+    assert set(freed_blocks) == {"pin-missing", "pin-fatal"}
+
+
 def _partial_manager(hla):
     hasher = runpy.run_path(ROOT / "ucm/integration/vllm/request_hasher.py")[
         "RequestHasher"
@@ -5378,6 +5457,7 @@ def test_get_num_new_matched_tokens_partial_is_opt_in(hla, partial_enabled):
     connector.is_mla = True
     connector.tp_size = 1
     connector.use_layerwise = False
+    connector.supports_failed_recving = True
     connector._prefetch_direct_hit_key_hotness = MagicMock()
     connector.dcp_world_size = 1
     connector.pp_size = 1
@@ -5428,6 +5508,7 @@ def _lookup_connector(hla, manager, available):
     connector.is_mla = True
     connector.tp_size = 1
     connector.use_layerwise = False
+    connector.supports_failed_recving = True
     connector._prefetch_direct_hit_key_hotness = MagicMock()
     connector.dcp_world_size = 1
     connector.pp_size = 1
@@ -5652,6 +5733,7 @@ def test_retained_hbm_partial_hit_uses_engine_dump_boundary(hla, state_connector
     connector._async_load_req_ids = set()
     connector._pending_async_load_dispatches = {}
     connector.use_layerwise = False
+    connector.supports_failed_recving = True
     blocks = SimpleNamespace(get_block_ids=lambda: req_meta.group_vllm_block_ids)
 
     # The engine keeps its local 6-token hit and cancels the external load.

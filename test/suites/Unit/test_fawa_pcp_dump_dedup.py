@@ -390,6 +390,8 @@ def test_fawa_preempted_request_finished_before_next_schedule(owns_dump):
         "request_finished_all_groups",
         "_pin_dump_blocks",
         "_clear_load_failure",
+        "_should_defer_decode_dump",
+        "_update_decode_dump_cooldown",
     ):
         method = _load_class_method(UCM_PATH, "UCMDirectConnector", name)
         setattr(scheduler, name, types.MethodType(method, scheduler))
@@ -426,6 +428,7 @@ def test_fawa_preempted_request_finished_before_next_schedule(owns_dump):
     )
     for name in (
         "_reap_dump_batches",
+        "_release_dump_event_handle",
         "_handle_pinned_preemptions",
         "_collect_finished_dump_reqs",
     ):
@@ -474,6 +477,8 @@ def test_preempted_fawa_dump_cannot_send_after_receive(cancel_before_load_comple
         "request_finished_all_groups",
         "_pin_dump_blocks",
         "_clear_load_failure",
+        "_should_defer_decode_dump",
+        "_update_decode_dump_cooldown",
     ):
         method = _load_class_method(UCM_PATH, "UCMDirectConnector", name)
         setattr(scheduler, name, types.MethodType(method, scheduler))
@@ -533,6 +538,7 @@ def test_preempted_fawa_dump_cannot_send_after_receive(cancel_before_load_comple
     methods["logger"] = Mock()
     for name in (
         "_reap_dump_batches",
+        "_release_dump_event_handle",
         "_handle_pinned_preemptions",
         "_collect_finished_dump_reqs",
     ):
@@ -570,3 +576,45 @@ def test_preempted_fawa_dump_cannot_send_after_receive(cancel_before_load_comple
     assert later.finished_sending == {"other"}
     assert not later.finished_recving
     assert not worker.get_transfer_results({"other"}).finished_sending
+
+
+def test_fawa_wait_for_save_registers_batch_on_extract_failure_without_leaking_event():
+    methods = _load_hma_methods({"wait_for_save"})
+    methods["UCMFAWAConnectorMetadata"] = NS
+    methods["ucmmetrics"] = NS(update_stats=lambda _stats: None)
+    metadata = NS(request_meta=_requests(), dump_batch_id=77)
+    registered = []
+    event_calls = []
+
+    connector = NS(
+        fa_group_ids=[0],
+        window_group_ids=[1],
+        group_metas={1: NS(tail_blocks=WA_TAIL_BLOCKS)},
+        fa_store=object(),
+        wa_store=object(),
+        wa_dump_block_wise=True,
+        dump_owner_rank=0,
+        dump_owner_size=1,
+        _dump_batches=[],
+        _async_dump_req_ids=set(),
+        file_size={"FA": 1, "WA": 1},
+        _get_connector_metadata=lambda: metadata,
+        _reap_dump_batches=lambda: None,
+        _register_dump_batch=lambda req_ids, tasks, batch_id, **kw: registered.append(
+            (req_ids, list(tasks), batch_id, kw)
+        ),
+        _extract_fa_ptr=lambda *args, **kwargs: (_ for _ in ()).throw(
+            RuntimeError("bad block ptr")
+        ),
+        _extract_wa_ptr=lambda *args, **kwargs: np.zeros((1, 1), dtype=np.uint64),
+        _get_event_handle=lambda: event_calls.append(1) or 1,
+        _submit_dump_task=lambda *args, **kwargs: NS(key_count=1),
+    )
+
+    with pytest.raises(RuntimeError, match="bad block ptr"):
+        methods["wait_for_save"](connector)
+
+    assert len(registered) == 1
+    assert registered[0][1] == []
+    assert registered[0][2] == 77
+    assert event_calls == []

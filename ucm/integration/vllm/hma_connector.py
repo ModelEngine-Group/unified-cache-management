@@ -27,7 +27,6 @@ except ImportError:  # Older vLLM versions do not expose this helper.
 from ucm.integration.vllm.cache_config import configure_cache_capacity
 from ucm.integration.vllm.device import create_device
 from ucm.integration.vllm.kv_cache_metadata import export_kv_cache_metadata
-from ucm.integration.vllm.pd_compat import seed_hashes_from_pd_prompt_handoff
 from ucm.integration.vllm.request_hasher import RequestHasher
 from ucm.integration.vllm.ucm_connector import (
     KVConnectorTransferResults,
@@ -1009,22 +1008,15 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         self._pending_fawa_loads: dict[str, FAWAPendingLoad] = {}
         self._failed_fawa_loads: set[str] = set()
 
-        self.skip_wa_dump = bool(self.launch_config.get("skip_wa_dump", False))
-        if self.skip_wa_dump and not self._is_kv_consumer:
-            raise ValueError(
-                "skip_wa_dump=True is only supported on kv_consumer (decode) "
-                "nodes when prefill uses SWA bounded replay."
-            )
-
         # The maximum token block size across all groups, used for aligning the number of computed tokens in the scheduler.
         self.max_token_block_size = 0
+        self.skip_wa_dump = False
         self._init_group_metas()
         self._init_fawa_request_hasher(vllm_config, role)
         self._bind_request_block_hasher()
         self.fa_store: Optional[UcmKVStoreBaseV1] = None
         self.wa_store: Optional[UcmKVStoreBaseV1] = None
         self.requests_meta: dict[str, FAWARequestMeta] = {}
-        self._skip_wa_dump_req_ids: set[str] = set()
         self.wa_dump_block_wise = self.launch_config.get("wa_dump_block_wise", True)
 
         # PCP expands the dump-ownership domain: with PCP>1 and DCP=1 every
@@ -1343,6 +1335,17 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         self.is_v41_layout |= compressed_ratios.issubset({0, 1, 2}) and bool(
             compressed_ratios & {1, 2}
         )
+        raw_skip_wa = self.launch_config.get("skip_wa_dump")
+        self.skip_wa_dump = (
+            bool(self._is_kv_consumer and self.is_v41_layout)
+            if raw_skip_wa is None
+            else bool(raw_skip_wa)
+        )
+        if self.skip_wa_dump and not self._is_kv_consumer:
+            raise ValueError(
+                "skip_wa_dump=True is only supported on kv_consumer (decode) "
+                "nodes when prefill uses SWA bounded replay."
+            )
         if self.is_ascend_v41_layout:
             parallel = getattr(self._vllm_config, "parallel_config", None)
             if any(
@@ -2094,13 +2097,9 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         self._async_load_req_ids.discard(request.request_id)
         if getattr(self, "_is_kv_consumer", False):
             prev_meta = self.requests_meta.pop(request.request_id, None)
-            skip_wa_set = getattr(self, "_skip_wa_dump_req_ids", None)
             dump_wa = bool(self.window_group_ids) and not getattr(
                 self, "skip_wa_dump", False
             )
-            if skip_wa_set is not None and request.request_id in skip_wa_set:
-                skip_wa_set.discard(request.request_id)
-                dump_wa = False
             if request.status == RequestStatus.PREEMPTED:
                 resumed_req_ids = getattr(self, "_resumed_req_ids", None)
                 if resumed_req_ids is None:
@@ -2112,21 +2111,8 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             ):
                 return 0, False
             assert self.request_block_hasher is not None
-            seeded_hashes = seed_hashes_from_pd_prompt_handoff(
-                request, self.hash_block_size, 1
-            )
             try:
-                if seeded_hashes is not None:
-                    if (
-                        len(request.all_token_ids)
-                        >= (len(seeded_hashes) + 1) * self.hash_block_size
-                    ):
-                        seeded_hashes.extend(
-                            self.request_block_hasher(request, seeded_hashes)
-                        )
-                    canonical_hashes = seeded_hashes
-                else:
-                    canonical_hashes = self.request_block_hasher(request)
+                canonical_hashes = self.request_block_hasher(request)
             except Exception as e:
                 logger.error(
                     f"request {request.request_id} hash error. "
@@ -2162,12 +2148,11 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             logger.info_once(
                 "FAWA kv_consumer decode offload active: dump_wa=%s, "
                 "skip_wa_dump=%s, window_groups=%s, decode_dump_step_interval=%s, "
-                "seeded_prompt_hash=%s, block_hash_cache_size=%s",
+                "block_hash_cache_size=%s",
                 dump_wa,
                 getattr(self, "skip_wa_dump", False),
                 tuple(self.window_group_ids),
                 getattr(self, "decode_dump_step_interval", 1),
-                seeded_hashes is not None,
                 getattr(self, "block_hash_cache_size", 0),
             )
             return 0, False
@@ -2602,18 +2587,8 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         is_kv_consumer = getattr(self, "_is_kv_consumer", False)
         num_scheduled_tokens = getattr(scheduler_output, "num_scheduled_tokens", {})
         pending_final = getattr(self, "_pending_final_dump_dispatches", None)
-        decode_dump_cooldown = getattr(self, "_decode_dump_cooldown", 0)
-        step_interval = getattr(self, "decode_dump_step_interval", 1)
         wa_on_finish_only = getattr(self, "decode_dump_state_on_finish_only", True)
-        # Coalesce FA-only decode dumps across steps so high-rate decode
-        # workloads keep most steps empty; flush immediately when a finished
-        # request already triggers a non-empty dispatch this step.
-        defer_fa_decode_dumps = (
-            use_decode_offload
-            and step_interval > 1
-            and decode_dump_cooldown > 0
-            and not pending_final
-        )
+        defer_fa_decode_dumps = self._should_defer_decode_dump(pending_final)
         for i, request_id in enumerate(scheduled_cached_reqs.req_ids):
             if resume_flags is not None:
                 resumed_from_preemption = resume_flags[i]
@@ -2712,15 +2687,12 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             if dispatch.load_keys or dispatch.dump_keys:
                 requests_dispatch_meta[request_id] = dispatch
 
-        skip_wa_set = getattr(self, "_skip_wa_dump_req_ids", None)
         for request_id in scheduler_output.finished_req_ids:
             self._clear_load_failure(request_id)
             self.requests_meta.pop(request_id, None)
             self._pending_async_load_dispatches.pop(request_id, None)
             self._async_load_req_ids.discard(request_id)
             resumed_req_ids.discard(request_id)
-            if skip_wa_set is not None:
-                skip_wa_set.discard(request_id)
 
         requests_dispatch_meta.update(self._pending_async_load_dispatches)
         self._pending_async_load_dispatches = {}
@@ -2735,17 +2707,17 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                 requests_dispatch_meta.setdefault(req_id, dispatch)
             pending_final.clear()
 
-        if use_decode_offload and step_interval > 1:
-            if defer_fa_decode_dumps:
-                self._decode_dump_cooldown = decode_dump_cooldown - 1
-            elif any(
+        self._update_decode_dump_cooldown(
+            defer_fa_decode_dumps,
+            any(
                 dispatch.dump_keys
                 and (
-                    not self.window_group_ids or not getattr(dispatch, "dump_wa", True)
+                    not getattr(self, "window_group_ids", ())
+                    or not getattr(dispatch, "dump_wa", True)
                 )
                 for dispatch in requests_dispatch_meta.values()
-            ):
-                self._decode_dump_cooldown = step_interval - 1
+            ),
+        )
 
         has_wa_dumps = bool(getattr(self, "window_group_ids", ())) and any(
             dispatch.dump_keys and dispatch.dump_wa
@@ -3329,167 +3301,180 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         wa_ptr_rows: list[np.ndarray] = []
         fa_dump_blocks_by_request: dict[str, set[bytes]] = {}
         wa_dump_blocks_by_request: dict[str, set[bytes]] = {}
+        dump_tasks: list[FAWADumpTask] = []
         save_bytes = 0
-        if self.dump_owner_size > 1:
-            # Split FA rows by canonical block index. Block-wise WA follows the same
-            # owner key slice (TP*PCP dedup domain); chunk-wise WA assigns one final
-            # boundary per request.
-            wa_dump_ring_idx = 0
-            for request_id, request in dump_plans.items():
-                key_slice = self._get_mla_dump_slice(request.dump_hash_start)
-                tp_dump_keys = request.dump_keys[key_slice]
-                if getattr(request, "dump_fa", True) and tp_dump_keys:
-                    fa_dump_blocks_by_request[request_id] = set(tp_dump_keys)
-                    fa_dump_vllm_block_ids = tuple(
-                        (
-                            group_block_ids[key_slice]
-                            if group_id in self.fa_group_ids
-                            else group_block_ids
-                        )
-                        for group_id, group_block_ids in enumerate(
-                            request.dump_vllm_block_ids
-                        )
-                    )
-
-                    fa_dump_keys.extend(tp_dump_keys)
-                    fa_ptr_rows.append(
-                        self._extract_fa_ptr(
-                            tp_dump_keys,
-                            request.dump_hash_start,
-                            request.dump_hash_end,
-                            fa_dump_vllm_block_ids,
-                            hash_positions=np.arange(
-                                request.dump_hash_start, request.dump_hash_end
-                            )[key_slice],
-                        )
-                    )
-                if not self.window_group_ids or not getattr(request, "dump_wa", True):
-                    continue
-                wa_block_wise = self.wa_dump_block_wise and not getattr(
-                    request, "dump_wa_tail_only", False
-                )
-                if wa_block_wise:
-                    if tp_dump_keys:
-                        wa_dump_blocks_by_request[request_id] = set(tp_dump_keys)
-                        wa_dump_vllm_block_ids = tuple(
+        try:
+            if self.dump_owner_size > 1:
+                # Split FA rows by canonical block index. Block-wise WA follows the same
+                # owner key slice (TP*PCP dedup domain); chunk-wise WA assigns one final
+                # boundary per request.
+                wa_dump_ring_idx = 0
+                for request_id, request in dump_plans.items():
+                    key_slice = self._get_mla_dump_slice(request.dump_hash_start)
+                    tp_dump_keys = request.dump_keys[key_slice]
+                    if getattr(request, "dump_fa", True) and tp_dump_keys:
+                        fa_dump_blocks_by_request[request_id] = set(tp_dump_keys)
+                        fa_dump_vllm_block_ids = tuple(
                             (
-                                np.asarray(group_block_ids)
-                                .reshape(-1, self.group_metas[group_id].tail_blocks)[
-                                    key_slice
-                                ]
-                                .reshape(-1)
-                                .tolist()
-                                if group_id in self.window_group_ids
+                                group_block_ids[key_slice]
+                                if group_id in self.fa_group_ids
                                 else group_block_ids
                             )
                             for group_id, group_block_ids in enumerate(
                                 request.dump_vllm_block_ids
                             )
                         )
-                        wa_dump_keys.extend(tp_dump_keys)
-                        wa_ptr_rows.append(
-                            self._extract_wa_ptr(
+
+                        fa_dump_keys.extend(tp_dump_keys)
+                        fa_ptr_rows.append(
+                            self._extract_fa_ptr(
                                 tp_dump_keys,
-                                wa_dump_vllm_block_ids,
+                                request.dump_hash_start,
+                                request.dump_hash_end,
+                                fa_dump_vllm_block_ids,
+                                hash_positions=np.arange(
+                                    request.dump_hash_start, request.dump_hash_end
+                                )[key_slice],
                             )
                         )
-                elif wa_dump_ring_idx % self.dump_owner_size == self.dump_owner_rank:
-                    request_wa_dump_keys = request.dump_keys[-1:]
-                    wa_dump_blocks_by_request[request_id] = set(request_wa_dump_keys)
-                    wa_dump_keys.extend(request_wa_dump_keys)
-                    wa_ptr_rows.append(
-                        self._extract_wa_ptr(
-                            request_wa_dump_keys,
-                            request.dump_vllm_block_ids,
-                        )
+                    if not self.window_group_ids or not getattr(
+                        request, "dump_wa", True
+                    ):
+                        continue
+                    wa_block_wise = self.wa_dump_block_wise and not getattr(
+                        request, "dump_wa_tail_only", False
                     )
-                wa_dump_ring_idx += 1
-        else:
-            for request_id, request in dump_plans.items():
-                if getattr(request, "dump_fa", True):
-                    fa_dump_blocks_by_request[request_id] = set(request.dump_keys)
-                    fa_dump_keys.extend(request.dump_keys)
-                    fa_ptr_rows.append(
-                        self._extract_fa_ptr(
-                            request.dump_keys,
-                            request.dump_hash_start,
-                            request.dump_hash_end,
-                            request.dump_vllm_block_ids,
+                    if wa_block_wise:
+                        if tp_dump_keys:
+                            wa_dump_blocks_by_request[request_id] = set(tp_dump_keys)
+                            wa_dump_vllm_block_ids = tuple(
+                                (
+                                    np.asarray(group_block_ids)
+                                    .reshape(
+                                        -1, self.group_metas[group_id].tail_blocks
+                                    )[key_slice]
+                                    .reshape(-1)
+                                    .tolist()
+                                    if group_id in self.window_group_ids
+                                    else group_block_ids
+                                )
+                                for group_id, group_block_ids in enumerate(
+                                    request.dump_vllm_block_ids
+                                )
+                            )
+                            wa_dump_keys.extend(tp_dump_keys)
+                            wa_ptr_rows.append(
+                                self._extract_wa_ptr(
+                                    tp_dump_keys,
+                                    wa_dump_vllm_block_ids,
+                                )
+                            )
+                    elif (
+                        wa_dump_ring_idx % self.dump_owner_size == self.dump_owner_rank
+                    ):
+                        request_wa_dump_keys = request.dump_keys[-1:]
+                        wa_dump_blocks_by_request[request_id] = set(
+                            request_wa_dump_keys
                         )
-                    )
-                if not self.window_group_ids or not getattr(request, "dump_wa", True):
-                    continue
-                wa_block_wise = self.wa_dump_block_wise and not getattr(
-                    request, "dump_wa_tail_only", False
-                )
-                if wa_block_wise:
-                    wa_dump_blocks_by_request[request_id] = set(request.dump_keys)
-                    wa_dump_keys.extend(request.dump_keys)
-                    wa_ptr_rows.append(
-                        self._extract_wa_ptr(
-                            request.dump_keys,
-                            request.dump_vllm_block_ids,
+                        wa_dump_keys.extend(request_wa_dump_keys)
+                        wa_ptr_rows.append(
+                            self._extract_wa_ptr(
+                                request_wa_dump_keys,
+                                request.dump_vllm_block_ids,
+                            )
                         )
-                    )
-                else:
-                    request_wa_dump_keys = request.dump_keys[-1:]
-                    wa_dump_blocks_by_request[request_id] = set(request_wa_dump_keys)
-                    wa_dump_keys.extend(request_wa_dump_keys)
-                    wa_ptr_rows.append(
-                        self._extract_wa_ptr(
-                            request_wa_dump_keys,
-                            request.dump_vllm_block_ids,
+                    wa_dump_ring_idx += 1
+            else:
+                for request_id, request in dump_plans.items():
+                    if getattr(request, "dump_fa", True):
+                        fa_dump_blocks_by_request[request_id] = set(request.dump_keys)
+                        fa_dump_keys.extend(request.dump_keys)
+                        fa_ptr_rows.append(
+                            self._extract_fa_ptr(
+                                request.dump_keys,
+                                request.dump_hash_start,
+                                request.dump_hash_end,
+                                request.dump_vllm_block_ids,
+                            )
                         )
+                    if not self.window_group_ids or not getattr(
+                        request, "dump_wa", True
+                    ):
+                        continue
+                    wa_block_wise = self.wa_dump_block_wise and not getattr(
+                        request, "dump_wa_tail_only", False
                     )
+                    if wa_block_wise:
+                        wa_dump_blocks_by_request[request_id] = set(request.dump_keys)
+                        wa_dump_keys.extend(request.dump_keys)
+                        wa_ptr_rows.append(
+                            self._extract_wa_ptr(
+                                request.dump_keys,
+                                request.dump_vllm_block_ids,
+                            )
+                        )
+                    else:
+                        request_wa_dump_keys = request.dump_keys[-1:]
+                        wa_dump_blocks_by_request[request_id] = set(
+                            request_wa_dump_keys
+                        )
+                        wa_dump_keys.extend(request_wa_dump_keys)
+                        wa_ptr_rows.append(
+                            self._extract_wa_ptr(
+                                request_wa_dump_keys,
+                                request.dump_vllm_block_ids,
+                            )
+                        )
 
-        dump_tasks: list[FAWADumpTask] = []
-        if fa_dump_keys:
-            event_handle = self._get_event_handle()
-            fa_ptrs = np.vstack(fa_ptr_rows)
-            try:
-                fa_dump_task = self._submit_dump_task(
-                    "FA",
-                    self.fa_store,
-                    fa_dump_keys,
-                    fa_ptrs,
-                    event_handle,
-                    fa_dump_blocks_by_request,
-                )
-                dump_tasks.append(fa_dump_task)
-                save_bytes += fa_dump_task.key_count * self.file_size["FA"]
-            except Exception as e:
-                self.device.destroy_event_handle(event_handle)
-                logger.error(f"dump FAWA kv cache failed. {type(e).__name__}: {e}")
-                self._record_counter("connector_dump_submit_errors_total")
-        if wa_dump_keys:
-            event_handle = self._get_event_handle()
-            window_ptrs = np.vstack(wa_ptr_rows)
-            try:
-                wa_dump_task = self._submit_dump_task(
-                    "WA",
-                    self.wa_store,
-                    wa_dump_keys,
-                    window_ptrs,
-                    event_handle,
-                    wa_dump_blocks_by_request,
-                )
-                dump_tasks.append(wa_dump_task)
-                save_bytes += wa_dump_task.key_count * self.file_size["WA"]
-            except Exception as e:
-                self.device.destroy_event_handle(event_handle)
-                logger.error(f"dump FAWA WA kv cache failed. {type(e).__name__}: {e}")
-                self._record_counter("connector_dump_submit_errors_total")
-        if fa_dump_keys or wa_dump_keys:
-            ucmmetrics.update_stats({"save_bytes_total": save_bytes})
-
-        self._register_dump_batch(
-            dump_request_ids,
-            dump_tasks,
-            metadata.dump_batch_id,
-            has_unpinned_recyclable_blocks=bool(
-                wa_dump_keys and metadata.dump_batch_id is None
-            ),
-        )
+            if fa_dump_keys:
+                fa_ptrs = np.vstack(fa_ptr_rows)
+                event_handle = self._get_event_handle()
+                try:
+                    fa_dump_task = self._submit_dump_task(
+                        "FA",
+                        self.fa_store,
+                        fa_dump_keys,
+                        fa_ptrs,
+                        event_handle,
+                        fa_dump_blocks_by_request,
+                    )
+                    dump_tasks.append(fa_dump_task)
+                    save_bytes += fa_dump_task.key_count * self.file_size["FA"]
+                except Exception as e:
+                    self.device.destroy_event_handle(event_handle)
+                    logger.error(f"dump FAWA kv cache failed. {type(e).__name__}: {e}")
+                    self._record_counter("connector_dump_submit_errors_total")
+            if wa_dump_keys:
+                window_ptrs = np.vstack(wa_ptr_rows)
+                event_handle = self._get_event_handle()
+                try:
+                    wa_dump_task = self._submit_dump_task(
+                        "WA",
+                        self.wa_store,
+                        wa_dump_keys,
+                        window_ptrs,
+                        event_handle,
+                        wa_dump_blocks_by_request,
+                    )
+                    dump_tasks.append(wa_dump_task)
+                    save_bytes += wa_dump_task.key_count * self.file_size["WA"]
+                except Exception as e:
+                    self.device.destroy_event_handle(event_handle)
+                    logger.error(
+                        f"dump FAWA WA kv cache failed. {type(e).__name__}: {e}"
+                    )
+                    self._record_counter("connector_dump_submit_errors_total")
+            if fa_dump_keys or wa_dump_keys:
+                ucmmetrics.update_stats({"save_bytes_total": save_bytes})
+        finally:
+            self._register_dump_batch(
+                dump_request_ids,
+                dump_tasks,
+                metadata.dump_batch_id,
+                has_unpinned_recyclable_blocks=bool(
+                    wa_dump_keys and metadata.dump_batch_id is None
+                ),
+            )
 
     def handle_preemptions(
         self, kv_connector_metadata: UCMFAWAConnectorMetadata | set[str]

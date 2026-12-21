@@ -3,10 +3,6 @@
 from dataclasses import dataclass
 
 from ucm.integration.vllm.patch.utils import when_imported
-from ucm.integration.vllm.pd_compat import (
-    patch_ascend_multi_connector_merge_txfer_params,
-    patch_multi_connector_merge_txfer_params,
-)
 from ucm.logger import init_logger
 
 logger = init_logger(__name__)
@@ -48,17 +44,10 @@ def _patch_multi_connector_pd_context(cls) -> None:
     cls._ucm_pd_context_patched = True
 
 
-@when_imported("vllm_ascend.distributed.kv_transfer.ascend_multi_connector")
-def patch_ascend_multi_connector_txfer_params(mod):
-    if hasattr(mod, "AscendMultiConnector"):
-        patch_ascend_multi_connector_merge_txfer_params(mod.AscendMultiConnector)
-
-
 @when_imported("vllm.distributed.kv_transfer.kv_connector.v1.multi_connector")
 def patch_multi_connector_handshake(mod):
     cls = mod.MultiConnector
     _patch_multi_connector_pd_context(cls)
-    patch_multi_connector_merge_txfer_params(cls)
     if hasattr(mod, "MultiKVConnectorHandshakeMetadata") and hasattr(
         cls, "_sub_connector_handshake_metadata"
     ):

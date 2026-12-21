@@ -1939,6 +1939,8 @@ class UCMV41CompatibilityTest(unittest.TestCase):
             _async_load_req_ids=set(),
             _async_dump_req_ids=set(),
             _pin_dump_blocks=lambda *_: None,
+            _should_defer_decode_dump=lambda *_: False,
+            _update_decode_dump_cooldown=lambda *_: None,
             hash_block_size=64,
             transient_group_ids={1},
             window_group_ids=[],
@@ -2018,6 +2020,8 @@ class UCMV41CompatibilityTest(unittest.TestCase):
                     _pin_dump_blocks=lambda *_: None,
                     hash_block_size=64,
                     transient_group_ids=set(),
+                    _should_defer_decode_dump=lambda *_: False,
+                    _update_decode_dump_cooldown=lambda *_: None,
                     window_group_ids=[1],
                     group_metas={
                         0: types.SimpleNamespace(token_block_size=64),

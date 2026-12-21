@@ -26,6 +26,8 @@ def connector():
     )
     methods = {
         "build_connector_meta",
+        "_should_defer_decode_dump",
+        "_update_decode_dump_cooldown",
         "_track_async_dump_requests",
         "_flush_pending_dump_tasks",
         "handle_preemptions",

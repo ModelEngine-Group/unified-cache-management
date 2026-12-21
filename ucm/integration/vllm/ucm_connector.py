@@ -65,14 +65,7 @@ from ucm.integration.vllm.metrics import (
     UCMPromMetrics,
 )
 from ucm.integration.vllm.pd_compat import (
-    UCM_PD_SIGNATURE_PARAM,
-    attach_pd_signature_to_txfer_params,
-    build_pd_compat_signature,
-    build_pd_prompt_hash_handoff,
-    diff_pd_compat_signatures,
-    ensure_multi_connector_txfer_params_merge,
     resolve_pd_role,
-    seed_hashes_from_pd_prompt_handoff,
     validate_pd_peer_topology,
 )
 from ucm.integration.vllm.rank_consistency import RankConsistencyManager
@@ -2562,21 +2555,8 @@ class UCMDirectConnector(KVConnectorBase_V1):
                 return 0, False
             if request.request_id not in self.requests_meta:
                 assert self.request_block_hasher is not None
-                seeded_hashes = seed_hashes_from_pd_prompt_handoff(
-                    request, self.block_size, self.cp_world_size
-                )
                 try:
-                    if seeded_hashes is not None:
-                        if (
-                            len(request.all_token_ids)
-                            >= (len(seeded_hashes) + 1) * self.block_size
-                        ):
-                            seeded_hashes.extend(
-                                self.request_block_hasher(request, seeded_hashes)
-                            )
-                        ucm_block_ids = seeded_hashes
-                    else:
-                        ucm_block_ids = self.request_block_hasher(request)
+                    ucm_block_ids = self.request_block_hasher(request)
                 except Exception as e:
                     logger.error(
                         f"request {request.request_id} hash error. "
@@ -2993,31 +2973,14 @@ class UCMDirectConnector(KVConnectorBase_V1):
         num_scheduled_tokens = getattr(scheduler_output, "num_scheduled_tokens", None)
         requests_meta_get = self.requests_meta.get
         pending_final = getattr(self, "_pending_final_dump_dispatches", None)
-        decode_dump_cooldown = getattr(self, "_decode_dump_cooldown", 0)
-        step_interval = getattr(self, "decode_dump_step_interval", 1)
-        # Coalesce pure-decode dumps across steps to keep most high-rate decode
-        # steps empty; flush immediately when a finished request already
-        # requires a non-empty dispatch this step.
-        defer_decode_dumps = (
-            use_decode_offload
-            and step_interval > 1
-            and decode_dump_cooldown > 0
-            and not pending_final
-        )
+        defer_decode_dumps = self._should_defer_decode_dump(pending_final)
 
         if not isinstance(scheduled_cached_reqs, list):
             # >= 0.9.2
-            # 0.34+ carries no resume field: a resumed request is re-admitted
-            # through scheduled_new_reqs and handled above. Honour the field
-            # when the scheduler still provides it, otherwise fall back to the
-            # preemption record kept by this connector.
             resume_flags = getattr(
                 scheduled_cached_reqs, "resumed_from_preemption", None
             )
-            has_resumed_set = hasattr(scheduled_cached_reqs, "resumed_req_ids")
-            resumed_set = (
-                scheduled_cached_reqs.resumed_req_ids if has_resumed_set else None
-            )
+            resumed_set = getattr(scheduled_cached_reqs, "resumed_req_ids", None)
             has_any_resumed = bool(
                 (resume_flags is not None and any(resume_flags))
                 or resumed_set
@@ -3027,6 +2990,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
                 scheduled_cached_reqs, "num_computed_tokens", None
             )
             cached_new_blocks = scheduled_cached_reqs.new_block_ids
+            cached_entries = []
             for i, request_id in enumerate(scheduled_cached_reqs.req_ids):
                 if has_any_resumed:
                     if resume_flags is not None:
@@ -3039,143 +3003,84 @@ class UCMDirectConnector(KVConnectorBase_V1):
                         resumed_req_ids.discard(request_id)
                 else:
                     resumed_from_preemption = False
-                req_meta = requests_meta_get(request_id)
-                if req_meta is None:
-                    continue
                 raw_new = cached_new_blocks[i]
-                new_block_ids = raw_new[0] if raw_new is not None else None
-                computed = (
-                    cached_computed_tokens[i]
-                    if cached_computed_tokens is not None
-                    else None
+                cached_entries.append(
+                    (
+                        request_id,
+                        resumed_from_preemption,
+                        raw_new[0] if raw_new is not None else None,
+                        (
+                            cached_computed_tokens[i]
+                            if cached_computed_tokens is not None
+                            else None
+                        ),
+                    )
                 )
-                if not resumed_from_preemption:
-                    if not use_decode_offload:
-                        if req_meta.token_processed >= req_meta.num_token_ids:
-                            if new_block_ids:
-                                req_meta.vllm_block_ids.extend(new_block_ids)
-                            continue
-                    else:
-                        request = req_meta.request
-                        if request is None:
-                            if req_meta.token_processed >= req_meta.num_token_ids:
-                                if new_block_ids:
-                                    req_meta.vllm_block_ids.extend(new_block_ids)
-                                continue
-                        else:
-                            c_tokens = (
-                                computed
-                                if computed is not None
-                                else getattr(request, "num_computed_tokens", None)
-                            )
-                            prev_processed = (
-                                req_meta.token_processed
-                                if c_tokens is None
-                                else c_tokens
-                            )
-                            next_processed = (
-                                prev_processed + num_scheduled_tokens[request_id]
-                            )
-                            if (
-                                defer_decode_dumps
-                                and prev_processed >= req_meta.num_token_ids
-                            ):
-                                if new_block_ids:
-                                    req_meta.vllm_block_ids.extend(new_block_ids)
-                                req_meta.token_processed = next_processed
-                                continue
-                            hashed_blocks = len(req_meta.ucm_block_ids) // cp_world_size
-                            if (
-                                len(request.all_token_ids)
-                                < (hashed_blocks + 1) * block_size
-                                and min(next_processed // block_size, hashed_blocks)
-                                <= req_meta.next_dump_block
-                            ):
-                                if new_block_ids:
-                                    req_meta.vllm_block_ids.extend(new_block_ids)
-                                req_meta.token_processed = next_processed
-                                continue
-                else:
-                    req_meta.vllm_block_ids = []
-                dispatch = self._generate_dispatch_meta(
-                    req_meta,
-                    num_scheduled_tokens[request_id],
-                    new_block_ids if new_block_ids is not None else [],
-                    not is_kv_consumer
-                    and resumed_from_preemption
-                    and request_id not in self._async_load_req_ids,
-                    computed_tokens=computed,
-                )
-                if dispatch.load_block_ids[0] or dispatch.dump_block_ids[0]:
-                    requests_dispatch_meta[request_id] = dispatch
         else:
-            for request in scheduled_cached_reqs:
-                request_id = request.req_id
-                req_meta = requests_meta_get(request_id)
-                if req_meta is None:
-                    continue
-                resumed_from_preemption = request.resumed_from_preemption
-                new_block_ids = request.new_block_ids[0]
-                computed = getattr(request, "num_computed_tokens", None)
-                if not resumed_from_preemption:
-                    if not use_decode_offload:
-                        if req_meta.token_processed >= req_meta.num_token_ids:
-                            if new_block_ids:
-                                req_meta.vllm_block_ids.extend(new_block_ids)
-                            continue
-                    else:
-                        req_obj = req_meta.request
-                        if req_obj is None:
-                            if req_meta.token_processed >= req_meta.num_token_ids:
-                                if new_block_ids:
-                                    req_meta.vllm_block_ids.extend(new_block_ids)
-                                continue
-                        else:
-                            c_tokens = (
-                                computed
-                                if computed is not None
-                                else getattr(req_obj, "num_computed_tokens", None)
-                            )
-                            prev_processed = (
-                                req_meta.token_processed
-                                if c_tokens is None
-                                else c_tokens
-                            )
-                            next_processed = (
-                                prev_processed + num_scheduled_tokens[request_id]
-                            )
-                            if (
-                                defer_decode_dumps
-                                and prev_processed >= req_meta.num_token_ids
-                            ):
-                                if new_block_ids:
-                                    req_meta.vllm_block_ids.extend(new_block_ids)
-                                req_meta.token_processed = next_processed
-                                continue
-                            hashed_blocks = len(req_meta.ucm_block_ids) // cp_world_size
-                            if (
-                                len(req_obj.all_token_ids)
-                                < (hashed_blocks + 1) * block_size
-                                and min(next_processed // block_size, hashed_blocks)
-                                <= req_meta.next_dump_block
-                            ):
-                                if new_block_ids:
-                                    req_meta.vllm_block_ids.extend(new_block_ids)
-                                req_meta.token_processed = next_processed
-                                continue
-                else:
-                    req_meta.vllm_block_ids = []
-                dispatch = self._generate_dispatch_meta(
-                    req_meta,
-                    num_scheduled_tokens[request_id],
-                    new_block_ids,
-                    not is_kv_consumer
-                    and resumed_from_preemption
-                    and request_id not in self._async_load_req_ids,
-                    computed_tokens=computed,
+            cached_entries = [
+                (
+                    request.req_id,
+                    request.resumed_from_preemption,
+                    request.new_block_ids[0],
+                    getattr(request, "num_computed_tokens", None),
                 )
-                if dispatch.load_block_ids[0] or dispatch.dump_block_ids[0]:
-                    requests_dispatch_meta[request_id] = dispatch
+                for request in scheduled_cached_reqs
+            ]
+
+        for (
+            request_id,
+            resumed_from_preemption,
+            new_block_ids,
+            computed,
+        ) in cached_entries:
+            req_meta = requests_meta_get(request_id)
+            if req_meta is None:
+                continue
+            if not resumed_from_preemption:
+                req_obj = req_meta.request if use_decode_offload else None
+                if req_obj is None:
+                    if req_meta.token_processed >= req_meta.num_token_ids:
+                        if new_block_ids:
+                            req_meta.vllm_block_ids.extend(new_block_ids)
+                        continue
+                else:
+                    c_tokens = (
+                        computed
+                        if computed is not None
+                        else getattr(req_obj, "num_computed_tokens", None)
+                    )
+                    prev_processed = (
+                        req_meta.token_processed if c_tokens is None else c_tokens
+                    )
+                    next_processed = prev_processed + num_scheduled_tokens[request_id]
+                    if defer_decode_dumps and prev_processed >= req_meta.num_token_ids:
+                        if new_block_ids:
+                            req_meta.vllm_block_ids.extend(new_block_ids)
+                        req_meta.token_processed = next_processed
+                        continue
+                    hashed_blocks = len(req_meta.ucm_block_ids) // cp_world_size
+                    if (
+                        len(req_obj.all_token_ids) < (hashed_blocks + 1) * block_size
+                        and min(next_processed // block_size, hashed_blocks)
+                        <= req_meta.next_dump_block
+                    ):
+                        if new_block_ids:
+                            req_meta.vllm_block_ids.extend(new_block_ids)
+                        req_meta.token_processed = next_processed
+                        continue
+            else:
+                req_meta.vllm_block_ids = []
+            dispatch = self._generate_dispatch_meta(
+                req_meta,
+                num_scheduled_tokens[request_id],
+                new_block_ids if new_block_ids is not None else [],
+                not is_kv_consumer
+                and resumed_from_preemption
+                and request_id not in self._async_load_req_ids,
+                computed_tokens=computed,
+            )
+            if dispatch.load_block_ids[0] or dispatch.dump_block_ids[0]:
+                requests_dispatch_meta[request_id] = dispatch
 
         # clear finished request
         for request_id in scheduler_output.finished_req_ids:
@@ -3200,19 +3105,36 @@ class UCMDirectConnector(KVConnectorBase_V1):
                 requests_dispatch_meta.setdefault(req_id, dispatch)
             pending_final.clear()
 
-        if use_decode_offload and step_interval > 1:
-            if defer_decode_dumps:
-                self._decode_dump_cooldown = decode_dump_cooldown - 1
-            elif any(
+        self._update_decode_dump_cooldown(
+            defer_decode_dumps,
+            any(
                 dispatch.dump_block_ids[0]
                 for dispatch in requests_dispatch_meta.values()
-            ):
-                self._decode_dump_cooldown = step_interval - 1
+            ),
+        )
 
         return UCMConnectorMetadata(
             requests_dispatch_meta,
             scheduler_output.preempted_req_ids or set(),
         )
+
+    def _should_defer_decode_dump(self, pending_final: Any) -> bool:
+        """Whether pure-decode dumps should wait out the step-coalescing cooldown."""
+        return (
+            getattr(self, "use_decode_offload", False)
+            and getattr(self, "decode_dump_step_interval", 1) > 1
+            and getattr(self, "_decode_dump_cooldown", 0) > 0
+            and not pending_final
+        )
+
+    def _update_decode_dump_cooldown(self, deferred: bool, emitted_dump: bool) -> None:
+        step_interval = getattr(self, "decode_dump_step_interval", 1)
+        if not getattr(self, "use_decode_offload", False) or step_interval <= 1:
+            return
+        if deferred:
+            self._decode_dump_cooldown = getattr(self, "_decode_dump_cooldown", 0) - 1
+        elif emitted_dump:
+            self._decode_dump_cooldown = step_interval - 1
 
     def _track_async_dump_requests(
         self,
@@ -3703,7 +3625,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
             host_wait = wait_all or (
                 preempted_req_ids is not None
                 and (
-                    batch.has_unpinned_recyclable_blocks
+                    getattr(batch, "has_unpinned_recyclable_blocks", True)
                     or not preempted_req_ids.isdisjoint(batch.request_ids)
                 )
             )
@@ -3852,7 +3774,11 @@ class UCMDirectConnector(KVConnectorBase_V1):
                         or not isinstance(meta, UCMWorkerMetadata)
                         or req_id not in meta.load_failed_reqs
                     ):
-                        self.requests_meta.pop(req_id, None)
+                        removed = self.requests_meta.pop(req_id, None)
+                        if removed is not None:
+                            on_discard = getattr(self, "_on_req_meta_discarded", None)
+                            if on_discard is not None:
+                                on_discard(removed)
         if not isinstance(meta, UCMWorkerMetadata):
             return
         unhealthy_layers = getattr(meta, "unhealthy_layers", None)
@@ -3886,10 +3812,17 @@ class UCMDirectConnector(KVConnectorBase_V1):
                     req_meta.hbm_hit_block_num * self.get_block_size()
                 )
                 req_meta.next_dump_block = req_meta.hbm_hit_block_num
+                on_missing = getattr(self, "_on_missing_load_fallback", None)
+                if on_missing is not None:
+                    on_missing(req_meta)
             else:
                 # for other failure, pop metadata so won't dump for the request
                 logger.info(f"Request {req_id} failed to load, skip caching.")
-                self.requests_meta.pop(req_id, None)
+                removed = self.requests_meta.pop(req_id, None)
+                if removed is not None:
+                    on_discard = getattr(self, "_on_req_meta_discarded", None)
+                    if on_discard is not None:
+                        on_discard(removed)
         for dump_batch_id, num_reports in meta.completed_dump_batches.items():
             batch = self._pinned_dump_batches.get(dump_batch_id)
             if batch is None:
@@ -5227,12 +5160,6 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
                 f"role={role}, pid={os.getpid()}"
             )
         self.connector: KVConnectorBase_V1
-        self._pd_signature: Optional[dict[str, Any]] = None
-        self._verified_pd_peers: set[str] = set()
-        self._incompatible_pd_peer_logged: set[tuple[str, tuple[str, ...]]] = set()
-        raw_extra_config = getattr(
-            vllm_config.kv_transfer_config, "kv_connector_extra_config", None
-        )
         ucm_config = Config(vllm_config.kv_transfer_config)
         self.engine_id = vllm_config.kv_transfer_config.engine_id.rsplit("_dp", 1)[0]
         self.launch_config = ucm_config.get_config()
@@ -5401,19 +5328,7 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
             UCMCPConnector,
             UCMFAWAConnector,
         ):
-            validate_pd_peer_topology(
-                vllm_config,
-                self.launch_config,
-                self.connector._pd_role,
-                raw_extra_config=raw_extra_config,
-            )
-            if role == KVConnectorRole.SCHEDULER:
-                self._pd_signature = build_pd_compat_signature(
-                    vllm_config,
-                    self.connector,
-                    _get_sparse_c8_flags(vllm_config),
-                )
-                ensure_multi_connector_txfer_params_merge()
+            validate_pd_peer_topology(vllm_config, self.connector._pd_role)
 
     @property
     def requires_kv_delivery(self) -> bool:
@@ -5552,70 +5467,6 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
             per_engine_labelvalues,
         )
 
-    def _is_pd_peer_compatible(self, request: "Request") -> bool:
-        """Verify peer signature carried in kv_transfer_params on kv_consumer.
-
-        Caches verified remote_engine_ids like Mooncake does; incompatible peers
-        are never cached so restarting the producer with a compatible config
-        recovers automatically without restarting the decode engine.
-        """
-        if not getattr(self.connector, "_is_kv_consumer", False):
-            return True
-        local_sig = getattr(self, "_pd_signature", None)
-        if local_sig is None:
-            return True
-        params = getattr(request, "kv_transfer_params", None)
-        if not isinstance(params, Mapping) or UCM_PD_SIGNATURE_PARAM not in params:
-            logger.info_once(
-                "UCM kv_consumer did not receive %r in kv_transfer_params "
-                "(expected for D-first, concurrent, or filtering PD proxies); "
-                "skipping per-peer signature handshake. For FAWA/V4.1 when "
-                "prefill uses SWA bounded replay, set skip_wa_dump=True on "
-                "decode so WA dumping and pinning are disabled statically.",
-                UCM_PD_SIGNATURE_PARAM,
-            )
-            return True
-        remote_engine_id = str(params.get("remote_engine_id") or "")
-        no_wa_peers = getattr(self, "_no_wa_pd_peers", None)
-        if no_wa_peers is None:
-            no_wa_peers = self._no_wa_pd_peers = set()
-        if remote_engine_id and remote_engine_id in self._verified_pd_peers:
-            if remote_engine_id in no_wa_peers and hasattr(
-                self.connector, "_skip_wa_dump_req_ids"
-            ):
-                self.connector._skip_wa_dump_req_ids.add(request.request_id)
-            return True
-        peer_sig = params.get(UCM_PD_SIGNATURE_PARAM)
-        if not isinstance(peer_sig, Mapping):
-            return True
-        diffs = diff_pd_compat_signatures(local_sig, peer_sig)
-        if not diffs:
-            peer_no_wa = peer_sig.get("fawa_has_wa_store") is False
-            if remote_engine_id:
-                self._verified_pd_peers.add(remote_engine_id)
-                if peer_no_wa:
-                    no_wa_peers.add(remote_engine_id)
-            if peer_no_wa and hasattr(self.connector, "_skip_wa_dump_req_ids"):
-                self.connector._skip_wa_dump_req_ids.add(request.request_id)
-            return True
-        log_key = (remote_engine_id, tuple(diffs))
-        if log_key not in self._incompatible_pd_peer_logged:
-            self._incompatible_pd_peer_logged.add(log_key)
-            logger.error(
-                "Incompatible P/D launch configuration detected from prefill "
-                "peer '%s': decode offload skipped for its requests because "
-                "KV cache blocks cannot hit across nodes. Mismatched fields: "
-                "%s. Align model, parallelism (GQA: TP/PP/PCP/DCP; MLA: "
-                "PP/DCP and PCP when DCP>1), block_size, dtype, cache "
-                "quantization, speculative config, and connector layout.",
-                remote_engine_id or "<unknown>",
-                ", ".join(diffs),
-            )
-        requests_meta = getattr(self.connector, "requests_meta", None)
-        if isinstance(requests_meta, dict):
-            requests_meta.pop(request.request_id, None)
-        return False
-
     @_record_connector_interface_duration
     def get_num_new_matched_tokens(
         self,
@@ -5635,8 +5486,6 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
             the number of tokens that can be loaded from the
             external KV cache beyond what is already computed.
         """
-        if not self._is_pd_peer_compatible(request):
-            return 0, False
         external_hit_tokens, need_load = self.connector.get_num_new_matched_tokens(
             request, num_computed_tokens
         )
@@ -5812,36 +5661,11 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
         request: "Request",
         block_ids: tuple[list[int], ...],
     ) -> tuple[bool, dict[str, object] | None]:
-        requests_meta = getattr(self.connector, "requests_meta", None)
-        req_meta = (
-            requests_meta.get(request.request_id)
-            if isinstance(requests_meta, dict)
-            else None
-        )
         if isinstance(self.connector, SupportsHMA):
-            delay_free, txfer_params = self.connector.request_finished_all_groups(
-                request, block_ids
-            )
-        elif block_ids:
-            delay_free, txfer_params = self.connector.request_finished(
-                request, block_ids[0]
-            )
-        else:
-            delay_free, txfer_params = self.connector.request_finished(request, [])
-        prompt_hash_handoff = build_pd_prompt_hash_handoff(
-            request,
-            req_meta,
-            self.get_block_size(),
-            getattr(self.connector, "cp_world_size", 1),
-        )
-        txfer_params = attach_pd_signature_to_txfer_params(
-            request,
-            txfer_params,
-            getattr(self, "_pd_signature", None),
-            getattr(self.connector, "_is_kv_consumer", False),
-            prompt_hash_handoff=prompt_hash_handoff,
-        )
-        return delay_free, txfer_params
+            return self.connector.request_finished_all_groups(request, block_ids)
+        if block_ids:
+            return self.connector.request_finished(request, block_ids[0])
+        return self.connector.request_finished(request, [])
 
     @_record_connector_interface_duration
     def request_finished(
@@ -5849,27 +5673,7 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
         request: "Request",
         block_ids: list[int],
     ) -> tuple[bool, dict[str, object] | None]:
-        requests_meta = getattr(self.connector, "requests_meta", None)
-        req_meta = (
-            requests_meta.get(request.request_id)
-            if isinstance(requests_meta, dict)
-            else None
-        )
-        delay_free, txfer_params = self.connector.request_finished(request, block_ids)
-        prompt_hash_handoff = build_pd_prompt_hash_handoff(
-            request,
-            req_meta,
-            self.get_block_size(),
-            getattr(self.connector, "cp_world_size", 1),
-        )
-        txfer_params = attach_pd_signature_to_txfer_params(
-            request,
-            txfer_params,
-            getattr(self, "_pd_signature", None),
-            getattr(self.connector, "_is_kv_consumer", False),
-            prompt_hash_handoff=prompt_hash_handoff,
-        )
-        return delay_free, txfer_params
+        return self.connector.request_finished(request, block_ids)
 
     @_record_connector_interface_duration
     def get_finished(
