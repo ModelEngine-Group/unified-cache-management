@@ -11,8 +11,8 @@ class _View:
         return getattr(object.__getattribute__(self, "source"), name)
 
 
-class LayerSpec(_View):
-    """Keep the physical layout intact while exposing its owning group's policy."""
+class _PolicyView(_View):
+    """Apply the same manager policy on every PP stage, including empty groups."""
 
     def __init__(self, spec, group):
         super().__init__(spec)
@@ -22,54 +22,57 @@ class LayerSpec(_View):
             MambaManager,
             SlidingWindowManager,
         )
-        from vllm.v1.kv_cache_interface import MambaSpec, MLAAttentionSpec
 
         manager = group.manager_cls
         params = group.manager_config.params
-        self.prefix_cacheable = group.prefix_cacheable
+        is_mamba = issubclass(manager, MambaManager)
+        self.is_mamba_align = is_mamba and params.enable_prefix_caching
+        # MambaManager inherits prefix_cacheable=True even without checkpoints.
+        self.prefix_cacheable = group.prefix_cacheable and (
+            not is_mamba or self.is_mamba_align
+        )
         self.prefix_replay_tokens = group.prefix_replay_tokens
         self.is_full_attention = (
             issubclass(manager, FullAttentionManager) and group.enable_kv_transfer
         )
         self.is_circular = issubclass(manager, CircularBufferManager)
-        self.is_mamba_align = (
-            isinstance(spec, MambaSpec)
-            and issubclass(manager, MambaManager)
-            and params.enable_prefix_caching
-        )
         self.sliding_window = None
-        self.is_window_mla = False
         self.rebuilt_by_replay = False
         if issubclass(manager, SlidingWindowManager):
             self.sliding_window = params.sliding_window
             self.rebuilt_by_replay = params.rebuilt_by_replay
-            self.is_window_mla = isinstance(spec, MLAAttentionSpec) or type(
-                spec
-            ).__name__ in {"AscendSlidingWindowMLASpec", "SlidingWindowMLASpec"}
 
 
-class GroupSpec(_View):
+class LayerSpec(_PolicyView):
+    def __init__(self, spec, group):
+        super().__init__(spec, group)
+        from vllm.v1.kv_cache_interface import MambaSpec, MLAAttentionSpec
+
+        self.is_mamba_align &= isinstance(spec, MambaSpec)
+        self.is_window_mla = self.sliding_window is not None and (
+            isinstance(spec, MLAAttentionSpec)
+            or type(spec).__name__
+            in {"AscendSlidingWindowMLASpec", "SlidingWindowMLASpec"}
+        )
+
+
+class GroupSpec(_PolicyView):
     """Equivalent of a legacy uniform spec, retaining every layer's geometry."""
 
     def __init__(self, group):
-        from vllm.v1.core.single_type_kv_cache_manager import (
-            FullAttentionManager,
-            MambaManager,
-        )
-
-        super().__init__(group)
-        # PP projection retains the global policy even on workers with no layers.
-        self.is_mamba_align = (
-            issubclass(group.manager_cls, MambaManager)
-            and group.manager_config.params.enable_prefix_caching
-        )
-        self.is_full_attention = (
-            issubclass(group.manager_cls, FullAttentionManager)
-            and group.enable_kv_transfer
-        )
+        super().__init__(group, group)
         self.kv_cache_specs = {
             name: LayerSpec(spec, group) for name, spec in group.kv_cache_specs.items()
         }
+
+        # Cross-stage classification must never add remote layers to local I/O.
+        distinct = getattr(group, "distinct_specs", ())
+        self.routing_specs = (
+            tuple(LayerSpec(spec, group) for spec in distinct)
+            if distinct
+            else tuple(self.kv_cache_specs.values())
+        )
+        self.is_window_mla = any(s.is_window_mla for s in self.routing_specs)
 
 
 class _Group(_View):

@@ -4621,8 +4621,16 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
         specs = layer_name_to_kv_cache_spec(self._kv_cache_config)
         num_hidden_layers = getattr(layout, "num_hidden_layers", 0)
         eagle_layers: set[str] = set()
-        for cache_group in self._kv_cache_config.kv_cache_groups:
-            if not getattr(cache_group, "is_eagle_group", False):
+        compilation = getattr(
+            getattr(self, "_vllm_config", None), "compilation_config", None
+        )
+        modules = getattr(compilation, "static_forward_context", None) or {}
+        draft_groups = set(
+            getattr(self._kv_cache_config, "dspark_draft_only_group_ids", ()) or ()
+        )
+        for gid, cache_group in enumerate(self._kv_cache_config.kv_cache_groups):
+            if gid in draft_groups:
+                eagle_layers.update(cache_group.layer_names)
                 continue
             draft_layers = {
                 name
@@ -4632,11 +4640,14 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
                     or getattr(spec, "non_causal_multi_token_decode", False)
                     for spec in specs.get(name, [])
                 )
+                or getattr(modules.get(name), "is_draft_layer", False)
                 or _is_embedded_mtp_layer(layout, name, num_hidden_layers)
             }
             if draft_layers:
                 eagle_layers |= draft_layers
-            elif not num_hidden_layers:
+            elif not num_hidden_layers and getattr(
+                cache_group, "is_eagle_group", False
+            ):
                 # Old-style flag-only draft group: the layout carries no draft
                 # metadata, so the whole group moves, as it did before.
                 eagle_layers |= set(cache_group.layer_names)

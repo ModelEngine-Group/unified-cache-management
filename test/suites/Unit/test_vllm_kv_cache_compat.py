@@ -129,7 +129,7 @@ class TestCacheConfig(unittest.TestCase):
             hla._compute_hla_block_data_size(engine, cfg, False), 256 * 2 * 64 * 2
         )
         remote.manager_config.params.enable_prefix_caching = False
-        remote.prefix_cacheable = False
+        self.assertTrue(remote.prefix_cacheable)
         cfg = adapt(NS(kv_cache_groups=[fa, remote]))
         self.assertEqual(hla.state_group_ids(cfg), set())
         self.assertFalse(
@@ -170,6 +170,37 @@ class TestCacheConfig(unittest.TestCase):
                     cls.can_handle_ascend_kv_cache_config(cfg),
                     expected and name.startswith("Ascend"),
                 )
+                # A stage with no local window layers must make the same routing
+                # decision, without registering any remote layer for local IO.
+                group.distinct_specs = tuple(group.kv_cache_specs.values())
+                group.kv_cache_specs = {}
+                group.layer_names = []
+                projected = adapt(NS(kv_cache_groups=[group]))
+                view = projected.kv_cache_groups[0]
+                self.assertEqual(hma._specs_for_group(view), [])
+                self.assertEqual(view.kv_cache_spec.sliding_window, 512)
+                self.assertTrue(view.kv_cache_spec.is_window_mla)
+                self.assertEqual(
+                    hma.can_handle_kv_cache_config(cls, projected), expected
+                )
+                self.assertEqual(
+                    cls.can_handle_ascend_kv_cache_config(projected),
+                    expected and name.startswith("Ascend"),
+                )
+
+    def test_empty_transient_groups_retain_manager_policy(self):
+        ring = self.group("CircularBufferManager")
+        window = self.group(
+            "SlidingWindowManager", sliding_window=128, rebuilt_by_replay=True
+        )
+        for group in (ring, window):
+            group.kv_cache_specs = {}
+            group.prefix_cacheable = False
+        cfg = adapt(NS(kv_cache_groups=[ring, window]))
+        circular, rebuilt = [g.kv_cache_spec for g in cfg.kv_cache_groups]
+        self.assertTrue(circular.is_circular)
+        self.assertTrue(rebuilt.rebuilt_by_replay)
+        self.assertEqual(rebuilt.sliding_window, 128)
 
     def test_per_layer_geometry_and_original_group_ids(self):
         fa = self.group("FullAttentionManager")
@@ -222,5 +253,10 @@ class TestCacheConfig(unittest.TestCase):
                 g.kv_cache_spec.kv_cache_specs["a"] for g in cfg.kv_cache_groups
             ]
             self.assertEqual(mamba.is_mamba_align, enabled)
+            self.assertTrue(state.prefix_cacheable)
+            self.assertEqual(mamba.prefix_cacheable, enabled)
+            self.assertEqual(
+                cfg.kv_cache_groups[0].kv_cache_spec.prefix_cacheable, enabled
+            )
             self.assertTrue(circular.is_circular)
             self.assertFalse(circular.prefix_cacheable)
