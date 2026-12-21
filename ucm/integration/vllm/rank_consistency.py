@@ -461,7 +461,9 @@ class RankConsistencyManager:
             self._missing_reqs.add(request_id)
             self._missing_blocks.update(block_ids)
 
-    def _record_dump_failure(self, block_ids_by_request: dict[str, set[DumpKey]]) -> None:
+    def _record_dump_failure(
+        self, block_ids_by_request: dict[str, set[DumpKey]]
+    ) -> None:
         """Accumulate blocks covered by a failed dump task."""
         for request_id, request_block_ids in block_ids_by_request.items():
             self._dump_failed_blocks_by_request.setdefault(request_id, set()).update(

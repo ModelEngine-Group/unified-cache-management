@@ -396,9 +396,7 @@ def test_rank_consistency_enabled_combines_dump_and_health_sync(connector_module
     sched = _make_direct_scheduler(ucm_conn, sched_store, consistency_enabled=True)
 
     common = ("FA", "req", b"b0")
-    w0._rank_consistency._dump_succeeded_blocks.update(
-        {common, ("FA", "req", b"b1")}
-    )
+    w0._rank_consistency._dump_succeeded_blocks.update({common, ("FA", "req", b"b1")})
     w1._rank_consistency._dump_succeeded_blocks.add(common)
 
     agg = _aggregate_worker_metas(
