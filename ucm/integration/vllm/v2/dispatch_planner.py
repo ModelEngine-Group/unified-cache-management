@@ -167,7 +167,7 @@ def _build_state_load_plan(
     checkpoint_token_index: int,
     running_token_index: int,
 ) -> UCMDispatchPlan:
-    """Restore one State snapshot into its checkpoint and, on sync loads, running slot."""
+    """Restore one State snapshot into its checkpoint and running slot."""
     shard_plans = _build_shard_plans(
         groups,
         (chunk_hashes[chunk_index],),
@@ -178,18 +178,13 @@ def _build_state_load_plan(
         _select_state_block_id(group, block_tables[group.group_id], running_token_index)
         for group in groups
     )
-    # Async loads have no scheduled tokens yet (running_token_index ==
-    # checkpoint_token_index), so only the checkpoint block is allocated; MRV2
-    # copies it into the running slot on the next step. Sync/layerwise loads run
-    # after MRV2's pre-copy and must restore both slots with one pin.
-    checkpoint_block_ids = ()
-    if running_token_index != checkpoint_token_index:
-        checkpoint_block_ids = tuple(
-            _select_state_block_id(
-                group, block_tables[group.group_id], checkpoint_token_index
-            )
-            for group in groups
+    # MRV2 has already run its pre-copy. Restore both slots with one pin.
+    checkpoint_block_ids = tuple(
+        _select_state_block_id(
+            group, block_tables[group.group_id], checkpoint_token_index
         )
+        for group in groups
+    )
     return UCMDispatchPlan(
         restore_policy=RestorePolicy.STATE,
         shard_plans=shard_plans,

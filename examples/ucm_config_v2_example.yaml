@@ -10,6 +10,10 @@
 # Alternatively, pass these keys directly in kv_connector_extra_config.
 
 # Optional Connector v2 settings (omit to use defaults):
+# Prefetch SSD hits into DRAM before scheduling. False reads them on demand.
+# use_prefetch: true
+# Load into HBM synchronously, waiting per layer (true) or before forward (false).
+# Defaults to true on Ascend except block-first. CUDA and block-first require false.
 # use_layerwise: true
 # chunk_size: 128
 # load_tokens_threshold: 0
@@ -19,7 +23,7 @@ ucm_connectors:
     ucm_connector_config:
       store_pipeline: "Cache|Posix"
       cache_buffer_capacity_gb: 128
-      storage_backends:
-        - "/mnt/test"
+      # Separate multiple paths with ":" or use a YAML list.
+      storage_backends: "/mnt/test"
       posix_capacity_gb: 10240
       posix_io_engine: "psync"

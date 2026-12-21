@@ -128,8 +128,6 @@ class RequestState:
     # JobResult records actual IO completion and success independently.
     needs_load: bool = False
     logged_hit: bool = False
-    # Allocation can enqueue a load before this request enters a forward batch.
-    async_load: RequestMetadata | None = None
 
 
 class UCMConnectorScheduler:
@@ -271,7 +269,7 @@ class UCMConnectorScheduler:
     def get_num_new_matched_tokens(
         self, request: Request, num_computed_tokens: int
     ) -> tuple[int | None, bool]:
-        """Return external hit tokens and their platform's HBM load mode."""
+        """Defer scheduling during prefetch, then load hits synchronously."""
         request_id = str(request.request_id)
         request_state = self._request_states[request_id]
         if request_state.prefetch_job_id is not None:
@@ -304,7 +302,7 @@ class UCMConnectorScheduler:
         external_hit_tokens = (
             hit_tokens if hit_tokens > self.load_threshold_tokens else 0
         )
-        if external_hit_tokens > 0 and prefetch_keys:
+        if self.context.use_prefetch and external_hit_tokens > 0 and prefetch_keys:
             try:
                 accepted_keys = self._store_scheduler.prepare_prefetch(prefetch_keys)
             except Exception as exc:
@@ -332,21 +330,16 @@ class UCMConnectorScheduler:
                         external_hit_tokens,
                     )
                     return None, False
-        return (
-            external_hit_tokens,
-            external_hit_tokens > 0 and not self.context.use_layerwise,
-        )
+        return external_hit_tokens, False
 
     def update_state_after_alloc(
         self,
         request: Request,
         num_external_tokens: int,
-        block_tables: Sequence[Sequence[int]] = (),
     ) -> None:
         request_state = self._request_states[str(request.request_id)]
         if request_state.num_preemptions is not None and not request_state.logged_hit:
             request_state.logged_hit = True
-            async_load = not self.context.use_layerwise and num_external_tokens > 0
             preemption_suffix = (
                 f", preemptions={request_state.num_preemptions}"
                 if request_state.num_preemptions
@@ -354,26 +347,16 @@ class UCMConnectorScheduler:
             )
             logger.info(
                 "UCM request %s matched: total_tokens=%d, hbm_hit_tokens=%d, "
-                "external_hit_tokens=%d, async_load=%s%s",
+                "external_hit_tokens=%d%s",
                 request.request_id,
                 request_state.num_tokens,
                 request_state.hbm_hit_tokens,
                 num_external_tokens,
-                async_load,
                 preemption_suffix,
             )
-        # Async requests receive a second allocation callback after loading.
-        # Keep the adopted hit boundary for subsequent Dump planning.
-        if not self.context.use_layerwise and num_external_tokens == 0:
-            return
         if request_state.num_preemptions is not None:
             request_state.external_hit_tokens = num_external_tokens
             request_state.needs_load = num_external_tokens > 0
-            if not self.context.use_layerwise and request_state.needs_load:
-                request_state.async_load = self._build_request_plan(
-                    str(request.request_id), request_state, block_tables, 0
-                )
-                request_state.needs_load = False
 
     def _lookup_keys(
         self, hashes: Sequence[bytes], policy: RestorePolicy
@@ -610,7 +593,6 @@ class UCMConnectorScheduler:
                 or request_state.num_preemptions
                 != request_state.request.num_preemptions
                 or request_state.finished
-                or request_state.async_load is not None
             ):
                 continue
             block_tables = block_state.get_block_ids(request_id)
@@ -624,11 +606,6 @@ class UCMConnectorScheduler:
             )
             if scheduled_tokens > 0:
                 request_state.needs_load = False
-        for request_id, request_state in tuple(self._request_states.items()):
-            if request_state.async_load is not None:
-                metadata.requests[request_id] = request_state.async_load
-                request_state.async_load = None
-                self._close_finished_request(request_id, request_state)
         for pending_job in self._undispatched_prefetch_jobs.values():
             request_id = pending_job.request_id
             metadata.requests[request_id] = replace(
@@ -696,7 +673,7 @@ class UCMConnectorScheduler:
                 self._close_finished_request(request_id, request_state)
 
     def _close_finished_request(self, request_id: str, state: RequestState) -> None:
-        if state.finished and state.async_load is None and state.pending_job_count == 0:
+        if state.finished and state.pending_job_count == 0:
             del self._request_states[request_id]
 
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
@@ -732,13 +709,7 @@ class UCMConnectorScheduler:
         self._complete_ready_jobs()
 
     def has_pending_push_work(self) -> bool:
-        return bool(
-            self._has_unscheduled_offload
-            or self._pending_jobs
-            or any(
-                state.async_load is not None for state in self._request_states.values()
-            )
-        )
+        return bool(self._has_unscheduled_offload or self._pending_jobs)
 
     def shutdown(self) -> None:
         # An unacknowledged parent can still have Worker subjobs in flight.
@@ -783,9 +754,7 @@ class UCMConnectorScheduler:
             step_start_token + scheduled_tokens,
             request_state.num_tokens,
         )
-        should_load = request_state.needs_load and (
-            scheduled_tokens > 0 or not self.context.use_layerwise
-        )
+        should_load = request_state.needs_load and scheduled_tokens > 0
         load_end_token = (
             request_state.hbm_hit_tokens + request_state.external_hit_tokens
         )
@@ -818,8 +787,6 @@ class UCMConnectorScheduler:
                 load_plans=load_plans,
                 prepare_load_failed=True,
             )
-        if not self.context.use_layerwise and should_load:
-            return RequestMetadata(request_id, load_plans=load_plans)
         dump_plans = self.build_dispatch_plans(
             request_state, block_tables, dump_start_token, dump_end_token, is_load=False
         ) + self._state_dump_plans(request_state, state_offloads)

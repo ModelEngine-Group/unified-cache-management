@@ -20,8 +20,7 @@ def make_worker(rank):
     worker._device = None
     worker._store_worker = Mock()
     worker._prefetch_offload_tasks = {}
-    worker._async_loads = {}
-    worker._finished_loads = {}
+    worker._invalid_vllm_block_ids = set()
     worker._layer_load_tasks = {}
     worker._step_dumps = {}
     worker._async_dumps = {}
@@ -32,87 +31,51 @@ def make_worker(rank):
 
 
 @pytest.mark.parametrize("success", [True, False])
-def test_async_bulk_load_survives_empty_steps_and_finishes_all_plans(success):
+def test_bulk_load_waits_for_all_plans_before_forward(success):
     from ucm.integration.vllm.v2.connector_scheduler import (
         RequestMetadata,
         UCMConnectorMetadata,
     )
     from ucm.integration.vllm.v2.runtime import ParallelRank
-    from ucm.integration.vllm.v2.store_client import PreparedJob, TransferTask
+    from ucm.integration.vllm.v2.store_client import (
+        PreparedJob,
+        StoreIOError,
+        TransferTask,
+    )
 
     worker = make_worker(ParallelRank())
-    worker.use_layerwise = False
-    worker._invalid_vllm_block_ids = set()
     worker._build_transfer_batches = Mock(return_value=(object(),))
     tasks = [TransferTask(1, None), TransferTask(3, None)]
     worker._store_worker.load.side_effect = tasks
     plans = tuple(
-        SimpleNamespace(prepared_job=PreparedJob(job_id, ())) for job_id in (1, 3)
+        SimpleNamespace(
+            prepared_job=PreparedJob(job_id, ()),
+            vllm_block_ids_by_group=((job_id,),),
+            state_checkpoint_block_ids_by_group=(),
+        )
+        for job_id in (1, 3)
     )
     request = RequestMetadata("r", load_plans=plans)
     metadata = UCMConnectorMetadata(requests={"r": request})
+    if not success:
+        worker._store_worker.wait.side_effect = [StoreIOError("failed"), None]
     worker.begin_step(metadata)
     worker.start_load_kv(metadata, None)
+    assert [c.args[0] for c in worker._store_worker.wait.call_args_list] == tasks
+    assert worker.get_block_ids_with_load_errors() == (set() if success else {1, 3})
+    worker.finish_forward(metadata)
     worker.wait_for_save(metadata)
-    worker._store_worker.wait.assert_not_called()
-    assert worker.build_connector_worker_meta() is None
-
-    tasks[0].success = success
-    empty = UCMConnectorMetadata()
-    worker.begin_step(empty)
-    worker.wait_for_save(empty)
-    worker.poll_finished()
-    assert worker.take_finished_loads() == {}
-    assert worker.build_connector_worker_meta() is None
-
-    tasks[1].success = True
-    worker.poll_finished()
-    assert worker.take_finished_loads() == {"r": success}
     results = worker.build_connector_worker_meta()
     assert {(r.job_id, r.success) for r in results.job_results} == {
         (1, success),
         (3, success),
     }
     assert results.failed_load_request_ids == (set() if success else {"r"})
-    assert not worker.get_block_ids_with_load_errors()
-    worker.poll_finished()
-    assert worker.take_finished_loads() == {}
-    assert worker.build_connector_worker_meta() is None
-
-
-def test_rejected_async_submit_drains_accepted_jobs_before_reporting_failure():
-    from ucm.integration.vllm.v2.connector_scheduler import (
-        RequestMetadata,
-        UCMConnectorMetadata,
-    )
-    from ucm.integration.vllm.v2.runtime import ParallelRank
-    from ucm.integration.vllm.v2.store_client import PreparedJob, StoreIOError
-
-    worker = make_worker(ParallelRank())
-    worker.use_layerwise = False
-    worker._build_transfer_batches = Mock(return_value=(object(),))
-    task = SimpleNamespace(success=None, prerequisite_handle=0)
-    worker._store_worker.load.side_effect = [task, StoreIOError("rejected")]
-    plans = tuple(
-        SimpleNamespace(prepared_job=PreparedJob(job_id, ())) for job_id in (1, 3)
-    )
-    metadata = UCMConnectorMetadata(
-        requests={"r": RequestMetadata("r", load_plans=plans)}
-    )
-    worker.start_load_kv(metadata, None)
-    worker.poll_finished()
-    assert worker.take_finished_loads() == {}
-    task.success = True
-    worker.poll_finished()
-    assert worker.take_finished_loads() == {"r": False}
-    assert {r.job_id for r in worker.build_connector_worker_meta().job_results} == {
-        1,
-        3,
-    }
+    assert not worker._layer_load_tasks
 
 
 @pytest.mark.parametrize("prepare_failed", [True, False])
-def test_async_load_without_local_io_still_reports_receiving(prepare_failed):
+def test_load_without_local_io_reports_prepare_result(prepare_failed):
     from ucm.integration.vllm.v2.connector_scheduler import (
         RequestMetadata,
         UCMConnectorMetadata,
@@ -121,13 +84,14 @@ def test_async_load_without_local_io_still_reports_receiving(prepare_failed):
     from ucm.integration.vllm.v2.store_client import PreparedJob
 
     worker = make_worker(ParallelRank())
-    worker.use_layerwise = False
     worker._build_transfer_batches = Mock(return_value=())
     request = RequestMetadata(
         "r",
         load_plans=(
             SimpleNamespace(
-                prepared_job=None if prepare_failed else PreparedJob(1, ())
+                prepared_job=None if prepare_failed else PreparedJob(1, ()),
+                vllm_block_ids_by_group=((11,),),
+                state_checkpoint_block_ids_by_group=(),
             ),
         ),
         prepare_load_failed=prepare_failed,
@@ -135,33 +99,30 @@ def test_async_load_without_local_io_still_reports_receiving(prepare_failed):
     metadata = UCMConnectorMetadata(requests={"r": request})
     worker.begin_step(metadata)
     worker.start_load_kv(metadata, None)
-    worker.poll_finished()
+    worker.finish_forward(metadata)
     worker._store_worker.load.assert_not_called()
-    assert worker.take_finished_loads() == {"r": not prepare_failed}
-    assert not worker._async_loads
+    result = worker.build_connector_worker_meta()
+    if prepare_failed:
+        assert result.failed_load_request_ids == {"r"}
+        assert worker.get_block_ids_with_load_errors() == {11}
+    else:
+        assert {(r.job_id, r.success) for r in result.job_results} == {(1, True)}
 
 
 @pytest.mark.parametrize("prepare_fails", [True, False])
-def test_async_get_dispatches_without_forward_and_cancel_keeps_its_window(
+def test_disabled_prefetch_loads_on_demand_and_keeps_window_until_all_ranks_finish(
     prepare_fails,
 ):
     from itertools import count
 
-    import numpy as np
-
-    from ucm.integration.vllm.v2.connector_scheduler import (
-        UCMConnectorScheduler,
-        UCMDispatchPlan,
-    )
+    from ucm.integration.vllm.v2.connector_scheduler import UCMConnectorScheduler
     from ucm.integration.vllm.v2.connector_worker import JobResult, UCMWorkerMetadata
     from ucm.integration.vllm.v2.kv_cache_spec import RestorePolicy
     from ucm.integration.vllm.v2.runtime import ParallelRank
     from ucm.integration.vllm.v2.store_client import StoreIOError
 
     scheduler = object.__new__(UCMConnectorScheduler)
-    scheduler.context = SimpleNamespace(
-        use_layerwise=False, num_hash_lookahead_tokens=0
-    )
+    scheduler.context = SimpleNamespace(use_prefetch=False, num_hash_lookahead_tokens=0)
     store = scheduler._store_scheduler = Mock()
     store.prepare_offload.return_value = ()
     if prepare_fails:
@@ -174,41 +135,48 @@ def test_async_get_dispatches_without_forward_and_cancel_keeps_its_window(
     rank0, rank1 = ParallelRank(), ParallelRank(tp_rank=1)
     scheduler._expected_worker_ranks = {rank0, rank1}
     scheduler._chunk_hasher = Mock(return_value=(b"a" * 16,))
-    scheduler._lookup_hit_tokens = Mock(return_value=(128, ()))
     scheduler.load_threshold_tokens = 0
-    from ucm.integration.vllm.v2.protocol import UCMShardPlan
-
-    plan = UCMDispatchPlan(
-        RestorePolicy.FA, np.array([0]), (), (), (UCMShardPlan(0, 0, 0, (b"a" * 16,)),)
-    )
-    scheduler.build_dispatch_plans = Mock(return_value=(plan,))
+    scheduler._recompute_tokens = 1
+    scheduler.spec = SimpleNamespace(chunk_size=128)
+    group = SimpleNamespace(group_id=0, block_token_span=128)
+    scheduler.groups_by_policy = {RestorePolicy.STATE: (group,)}
+    scheduler.shards_by_group = {0: ((0, 0),)}
+    scheduler.shards_by_policy = {RestorePolicy.STATE: ((0, 0, 0),)}
+    store.lookup_on_reverse.return_value = (0, True)
     request = SimpleNamespace(
         request_id="r",
         num_preemptions=0,
-        all_token_ids=range(257),
+        all_token_ids=range(129),
         skip_reading_external_kv=False,
         num_computed_tokens=0,
     )
     scheduler.on_new_request(request)
-    assert scheduler.get_num_new_matched_tokens(request, 0) == (128, True)
-    scheduler.update_state_after_alloc(request, 128, ((1,),))
-    state = scheduler._request_states["r"]
-    scheduler.update_state_after_alloc(request, 0)
-    assert state.external_hit_tokens == 128 and not state.needs_load
-    scheduler.request_finished("r")
-    assert "r" in scheduler._request_states
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (128, False)
+    store.prepare_prefetch.assert_not_called()
+    scheduler.update_state_after_alloc(request, 128)
+    store.prepare_load.assert_not_called()
+    request.num_computed_tokens = 128
     output = SimpleNamespace(
-        kv_connector_block_state=SimpleNamespace(req_ids=()),
-        num_scheduled_tokens={},
+        kv_connector_block_state=SimpleNamespace(
+            req_ids=("r",),
+            get_block_ids=lambda _: ((1, 2),),
+            boundary_state_offloads={},
+        ),
+        num_scheduled_tokens={"r": 1},
     )
     metadata = scheduler.build_connector_meta(output).requests["r"]
     assert metadata.prepare_load_failed == prepare_fails
-    assert metadata.load_plans and not metadata.dump_plans
-    assert not scheduler.build_connector_meta(output).requests
+    (plan,) = metadata.load_plans
+    assert plan.vllm_block_ids_by_group[0].tolist() == [2]
+    assert plan.state_checkpoint_block_ids_by_group[0].tolist() == [1]
+    keys = store.lookup_on_reverse.call_args.args[0]
+    store.prepare_load.assert_called_once_with(keys)
+    assert not metadata.dump_plans
+    scheduler.request_finished("r")
     if prepare_fails:
         assert "r" not in scheduler._request_states
     else:
-        job_id = metadata.load_plans[0].prepared_job.job_id
+        job_id = plan.prepared_job.job_id
         for rank in (rank0, rank1):
             scheduler.update_connector_output(
                 SimpleNamespace(
@@ -219,7 +187,7 @@ def test_async_get_dispatches_without_forward_and_cancel_keeps_its_window(
             )
             if rank == rank0:
                 store.finish_load.assert_not_called()
-        store.finish_load.assert_called_once_with((b"a" * 16,), True)
+        store.finish_load.assert_called_once_with(keys, True)
         assert "r" not in scheduler._request_states
 
 
