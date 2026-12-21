@@ -39,7 +39,6 @@
 namespace kv::test {
 namespace {
 
-
 KvModelConfig MakeGlm52VllmConfig(bool useLayerwise)
 {
     KvModelConfig cfg;
