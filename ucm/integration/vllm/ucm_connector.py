@@ -4348,6 +4348,9 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
         self._setup_ucm_metrics(vllm_config, role)
         logger.info(f"self.launch_config: {self.launch_config}")
 
+        from ucm.integration.vllm.kv_cache_compat import connector_cache_config
+
+        kv_cache_config = connector_cache_config(kv_cache_config)
         use_lite = (
             self.launch_config.get("use_lite", False)
             if self.launch_config is not None

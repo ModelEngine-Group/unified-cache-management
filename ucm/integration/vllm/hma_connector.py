@@ -222,7 +222,7 @@ def _build_v41_hash_meta(
     # owner, not the CUDA value/scale segments. Never reuse files
     # written by the old Ascend C4 adapter or a GPU deployment.
     is_ascend_v41 = any(
-        type(inner).__name__.startswith("Ascend")
+        type(getattr(inner, "source", inner)).__name__.startswith("Ascend")
         and getattr(inner, "model_version", None) == "deepseek_v41"
         for group in kv_cache_config.kv_cache_groups
         for inner in (
@@ -742,7 +742,9 @@ def _ascend_v41_whole_page_sizes(kv_cache_config) -> dict[str, int]:
         specs = list(nested.values()) if nested else [spec]
         if not all(getattr(s, "prefix_cacheable", True) for s in specs):
             if not all(
-                any(cls.__name__ == "CircularBufferSpec" for cls in type(s).__mro__)
+                getattr(s, "is_circular", False)
+                or getattr(s, "rebuilt_by_replay", False)
+                or any(cls.__name__ == "CircularBufferSpec" for cls in type(s).__mro__)
                 or (
                     getattr(s, "sliding_window", None) is not None
                     and not getattr(s, "prefix_cacheable", True)
@@ -1120,6 +1122,8 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         physical row count directly. An explicit convention takes precedence.
         """
         nested = getattr(spec, "kv_cache_specs", None)
+        if not nested and getattr(spec, "routing_specs", ()):
+            nested = dict(enumerate(spec.routing_specs))
         if nested:
             layers_by_geometry: dict[BlockGeometry, list[str]] = {}
             for layer_name, member in nested.items():
@@ -1178,11 +1182,17 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         spec_names = {
             type(spec).__name__
             for group in kv_cache_groups
-            for spec in cls._specs_for_group(group)
+            for spec in cls._specs_for_group(group, global_layout=True)
         }
-        # GPU FAWA is currently selected for DeepSeek-V4 style MLA+SWA layouts.
+        # HY V4 Flash also combines MLA with a sliding-window manager. Only
+        # DeepSeek's compressed window layout belongs to the FAWA connector.
         DS_V4_REQUIRED_SPECS = frozenset({"SlidingWindowMLASpec"})
-        gpu_support = DS_V4_REQUIRED_SPECS.issubset(spec_names)
+        gpu_support = DS_V4_REQUIRED_SPECS.issubset(spec_names) or any(
+            getattr(spec, "is_window_mla", False)
+            and getattr(spec, "model_version", None) in ("deepseek_v4", "deepseek_v41")
+            for group in kv_cache_groups
+            for spec in cls._specs_for_group(group, global_layout=True)
+        )
         if gpu_support:
             return True
         return cls.can_handle_ascend_kv_cache_config(kv_cache_config)
@@ -1199,10 +1209,16 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         spec_names = {
             type(spec).__name__
             for group in kv_cache_groups
-            for spec in cls._specs_for_group(group)
+            for spec in cls._specs_for_group(group, global_layout=True)
         }
         ASCEND_REQUIRED_SPECS = frozenset({"AscendSlidingWindowMLASpec"})
-        npu_support = ASCEND_REQUIRED_SPECS.issubset(spec_names)
+        npu_support = ASCEND_REQUIRED_SPECS.issubset(spec_names) or any(
+            getattr(spec, "is_window_mla", False)
+            and getattr(spec, "model_version", None) in ("deepseek_v4", "deepseek_v41")
+            and type(getattr(spec, "source", spec)).__name__.startswith("Ascend")
+            for group in kv_cache_groups
+            for spec in cls._specs_for_group(group, global_layout=True)
+        )
         return npu_support
 
     @classmethod
@@ -1218,7 +1234,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         c4_block_sizes = set()
         for group in kv_cache_config.kv_cache_groups:
             kv_cache_spec = group.kv_cache_spec
-            for spec in cls._specs_for_group(group):
+            for spec in cls._specs_for_group(group, global_layout=True):
                 if (
                     getattr(spec, "sliding_window", None) is None
                     and cls.ascend_compression_ratio(spec)
@@ -1252,7 +1268,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         ) and any(
             getattr(spec, "model_version", None) == "deepseek_v41"
             for group in groups
-            for spec in self._specs_for_group(group)
+            for spec in self._specs_for_group(group, global_layout=True)
         )
         if self.can_handle_ascend_kv_cache_config(self._kv_cache_config):
             self.is_ascend_layout = True
@@ -1522,8 +1538,10 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         self.file_size["WA"] = round_up(self.file_size["WA"], 4096)
 
     @staticmethod
-    def _specs_for_group(group) -> list[object]:
+    def _specs_for_group(group, *, global_layout=False) -> list[object]:
         spec = group.kv_cache_spec
+        if global_layout and hasattr(spec, "routing_specs"):
+            return list(spec.routing_specs)
         nested = getattr(spec, "kv_cache_specs", None)
         if nested:
             missing = [name for name in group.layer_names if name not in nested]
@@ -3209,6 +3227,8 @@ class UCMFAWALiteConnector(UCMLiteConnector):
             nested = getattr(spec, "kv_cache_specs", None)
             inner = next(iter(nested.values())) if nested else spec
             window = getattr(inner, "sliding_window", None)
+            if not nested and getattr(spec, "routing_specs", ()):
+                inner = spec.routing_specs[0]
             cr = UCMFAWAConnector.ascend_compression_ratio(inner) or 1
             cr = max(cr, 1)
             bs_g = spec.block_size

@@ -1808,7 +1808,8 @@ def test_checkpoint_windows_are_empty_for_a_linear_only_stage(hla):
     assert connector._checkpoint_to_window == {}
 
 
-def test_flash_next_layer_order_keeps_ple_before_checkpoint_and_mtp_last(hla):
+@pytest.mark.parametrize("marker", ["legacy", "context", "dspark", "spec"])
+def test_flash_next_layer_order_keeps_ple_before_checkpoint_and_mtp_last(hla, marker):
     connector = hla.UCMHybridLinearAttentionLayerWiseConnector()
     names = ["full3", "linear2", "ple2", "mtp_full"]
     layout = SimpleNamespace(
@@ -1825,7 +1826,18 @@ def test_flash_next_layer_order_keeps_ple_before_checkpoint_and_mtp_last(hla):
         layer_name_to_slot={name: 0 for name in names},
     )
     mtp_group = group(FullAttentionSpec(), "mtp_full")
-    mtp_group.is_eagle_group = True
+    if marker == "legacy":
+        mtp_group.is_eagle_group = True
+    elif marker == "context":
+        connector._vllm_config = SimpleNamespace(
+            compilation_config=SimpleNamespace(
+                static_forward_context={
+                    "mtp_full": SimpleNamespace(is_draft_layer=True)
+                }
+            )
+        )
+    elif marker == "spec":
+        mtp_group.kv_cache_spec.is_draft = True
     connector._kv_cache_config = SimpleNamespace(
         kv_cache_groups=[
             group(MambaSpec(mamba_cache_mode="align"), "linear2", "ple2"),
@@ -1833,6 +1845,8 @@ def test_flash_next_layer_order_keeps_ple_before_checkpoint_and_mtp_last(hla):
             mtp_group,
         ]
     )
+    if marker == "dspark":
+        connector._kv_cache_config.dspark_draft_only_group_ids = (2,)
 
     def register_common(_kv_caches):
         connector.layer_to_group = {
@@ -1900,7 +1914,8 @@ def test_flash_next_layer_order_keeps_target_layers_when_stage_owns_no_draft(hla
     assert connector.layer_order == ["full1", "linear2", "ple2", "mtp_full"]
 
 
-def test_flash_next_layer_order_keeps_target_layers_in_a_mixed_mtp_group(hla):
+@pytest.mark.parametrize("legacy", [True, False])
+def test_flash_next_layer_order_keeps_target_layers_in_a_mixed_mtp_group(hla, legacy):
     connector = hla.UCMHybridLinearAttentionLayerWiseConnector()
     linear_names = [
         "linear0",
@@ -1934,7 +1949,8 @@ def test_flash_next_layer_order_keeps_target_layers_in_a_mixed_mtp_group(hla):
     )
     # The eagle flag covers the target attention layers too.
     mixed_group = group(FullAttentionSpec(), "full3", "full7", "mtp_full", "mtp_index")
-    mixed_group.is_eagle_group = True
+    if legacy:
+        mixed_group.is_eagle_group = True
     connector._kv_cache_config = SimpleNamespace(
         kv_cache_groups=[
             *[

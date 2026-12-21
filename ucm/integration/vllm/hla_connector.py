@@ -19,13 +19,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 )
 from vllm.distributed.parallel_state import get_pp_group
 from vllm.platforms import current_platform
+from vllm.v1 import kv_cache_interface
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
-    KVCacheSpec,
-    MambaSpec,
-    UniformTypeKVCacheSpecs,
-)
+from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
 from vllm.v1.request import RequestStatus
 
 from ucm.integration.vllm.cache_config import (
@@ -33,6 +29,7 @@ from ucm.integration.vllm.cache_config import (
     configure_cache_capacity,
 )
 from ucm.integration.vllm.device import create_device
+from ucm.integration.vllm.kv_cache_compat import GroupSpec
 from ucm.integration.vllm.kv_cache_metadata import export_kv_cache_metadata
 from ucm.integration.vllm.request_hasher import RequestHasher
 from ucm.integration.vllm.ucm_connector import (
@@ -66,6 +63,12 @@ if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
+
+FullAttentionSpec = getattr(kv_cache_interface, "FullAttentionSpec", ())
+UniformTypeKVCacheSpecs = (
+    GroupSpec,
+    getattr(kv_cache_interface, "UniformTypeKVCacheSpecs", ()),
+)
 
 logger = init_logger(__name__)
 
@@ -189,7 +192,10 @@ def block_size_from_kv_cache_spec(
         "decode_context_parallel_size",
         1,
     )
-    if isinstance(spec, UniformTypeKVCacheSpecs):
+    # A projected v0.35 group retains both fields even with no local layers.
+    if isinstance(spec, UniformTypeKVCacheSpecs) and not hasattr(
+        spec, "manager_config"
+    ):
         inner_specs = spec.kv_cache_specs.values()
         block_size = next(iter(inner_specs)).block_size
         sharded = any(
@@ -204,6 +210,8 @@ def block_size_from_kv_cache_spec(
 
 
 def is_mamba_align_kv_cache_spec(spec: KVCacheSpec) -> bool:
+    if hasattr(spec, "is_mamba_align"):
+        return spec.is_mamba_align
     if isinstance(spec, UniformTypeKVCacheSpecs):
         sample = next(iter(spec.kv_cache_specs.values()))
         return is_mamba_align_kv_cache_spec(sample)
@@ -213,7 +221,7 @@ def is_mamba_align_kv_cache_spec(spec: KVCacheSpec) -> bool:
 def participates_in_prefix_caching(spec: KVCacheSpec) -> bool:
     """Read HLA prefix-cache eligibility, excluding transient GLM indexer state."""
     if isinstance(spec, UniformTypeKVCacheSpecs):
-        return all(
+        return getattr(spec, "prefix_cacheable", True) and all(
             participates_in_prefix_caching(inner)
             for inner in spec.kv_cache_specs.values()
         )
@@ -2389,12 +2397,16 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         has_mamba_align = False
         for group in kv_cache_config.kv_cache_groups:
             specs = group.kv_cache_spec
-            if isinstance(specs, UniformTypeKVCacheSpecs):
+            if isinstance(specs, UniformTypeKVCacheSpecs) and not hasattr(
+                specs, "manager_config"
+            ):
                 specs = specs.kv_cache_specs.values()
             else:
                 specs = [specs]
             for spec in specs:
-                has_full_attention |= isinstance(spec, FullAttentionSpec)
+                has_full_attention |= isinstance(spec, FullAttentionSpec) or getattr(
+                    spec, "is_full_attention", False
+                )
                 has_mamba_align |= is_mamba_align_kv_cache_spec(spec)
             if has_full_attention and has_mamba_align:
                 return True
@@ -4611,8 +4623,16 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
         specs = layer_name_to_kv_cache_spec(self._kv_cache_config)
         num_hidden_layers = getattr(layout, "num_hidden_layers", 0)
         eagle_layers: set[str] = set()
-        for cache_group in self._kv_cache_config.kv_cache_groups:
-            if not getattr(cache_group, "is_eagle_group", False):
+        compilation = getattr(
+            getattr(self, "_vllm_config", None), "compilation_config", None
+        )
+        modules = getattr(compilation, "static_forward_context", None) or {}
+        draft_groups = set(
+            getattr(self._kv_cache_config, "dspark_draft_only_group_ids", ()) or ()
+        )
+        for gid, cache_group in enumerate(self._kv_cache_config.kv_cache_groups):
+            if gid in draft_groups:
+                eagle_layers.update(cache_group.layer_names)
                 continue
             draft_layers = {
                 name
@@ -4622,11 +4642,14 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
                     or getattr(spec, "non_causal_multi_token_decode", False)
                     for spec in specs.get(name, [])
                 )
+                or getattr(modules.get(name), "is_draft_layer", False)
                 or _is_embedded_mtp_layer(layout, name, num_hidden_layers)
             }
             if draft_layers:
                 eagle_layers |= draft_layers
-            elif not num_hidden_layers:
+            elif not num_hidden_layers and getattr(
+                cache_group, "is_eagle_group", False
+            ):
                 # Old-style flag-only draft group: the layout carries no draft
                 # metadata, so the whole group moves, as it did before.
                 eagle_layers |= set(cache_group.layer_names)
@@ -4662,7 +4685,10 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
             name
             for name in self.layer_order
             if any(
-                isinstance(spec, FullAttentionSpec)
+                (
+                    isinstance(spec, FullAttentionSpec)
+                    or getattr(spec, "is_full_attention", False)
+                )
                 and participates_in_prefix_caching(spec)
                 and not is_mamba_align_kv_cache_spec(spec)
                 and (
