@@ -232,6 +232,14 @@ inference.engine=sglang
 client.namespace_value_sizes=default:4096
 ```
 
+### 4.3 Model Layout and Offset Alignment
+
+Model offset mapping is disabled by default. When disabled, KVClient ignores `model.*`, preserves caller offsets and uses manually configured namespace sizes. Keep it disabled if the caller already aligns offsets. To compute namespace sizes and map offsets from the model layout, set `client.enable_offset_mapping=true` and supply the model settings.
+
+When mapping is enabled, KVClient aligns the start of each slice to 512 bytes. It adds no padding after the last slice.
+
+When enabling offset mapping, match the model settings in [kv_test_aicpu.conf](../../../kv_test/kv_test_aicpu.conf) to your engine configuration and set `model.base_kvns` to the Mooncake tenant name. KVClient computes namespace sizes at initialization. Do not reuse cached data after changing the layout.
+
 ## 5. Enabling ExternalStore and Starting the Service
 
 ### 5.1 Startup Environment
