@@ -10,6 +10,10 @@
 # Alternatively, pass these keys directly in kv_connector_extra_config.
 
 # Optional Connector v2 settings (omit to use defaults):
+# Prefetch SSD hits into DRAM before scheduling. False reads them on demand.
+# use_prefetch: true
+# Load into HBM synchronously, waiting per layer (true) or before forward (false).
+# Defaults to true on Ascend except block-first. CUDA and block-first require false.
 # use_layerwise: true
 # chunk_size: 128
 # load_tokens_threshold: 0

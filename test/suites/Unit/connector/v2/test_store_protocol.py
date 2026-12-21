@@ -58,7 +58,7 @@ def test_connector_sets_recompute_tokens_from_graph_mode(
         ("cuda", {"use_layerwise": False}, False, False),
         ("cuda", {"use_layerwise": True}, False, True),
         ("npu", {}, True, False),
-        ("npu", {"use_layerwise": True}, True, False),
+        ("npu", {"use_layerwise": True, "use_prefetch": False}, True, False),
         ("npu", {"use_layerwise": False}, False, False),
     ],
 )
@@ -109,6 +109,7 @@ def test_runtime_resolves_layerwise_mode(
     context = runtime.UCMRuntimeContext.from_vllm_config(
         config, KVConnectorRole.SCHEDULER, NS(kv_cache_layout="LBHNC")
     )
+    assert context.use_prefetch is launch_config.get("use_prefetch", True)
     assert context.use_layerwise is expected
     assert logger.warning.call_count == int(warn)
 
@@ -139,6 +140,7 @@ def test_store_runtime_hashes_engine_id_for_cache_domain(coordinates, worker_ind
         rank=rank,
         parallel_topology=topology,
         launch_config={},
+        use_prefetch=True,
         use_layerwise=True,
         spec=NS(),
         fingerprint="",
@@ -598,7 +600,7 @@ def test_prefetch_rejection_and_empty_accept_keep_hit_and_failed_prefetch_falls_
     from ucm.integration.vllm.v2.store_client import StoreIOError
 
     scheduler = object.__new__(UCMConnectorScheduler)
-    scheduler.context = NS(use_layerwise=True, num_hash_lookahead_tokens=0)
+    scheduler.context = NS(use_prefetch=True, num_hash_lookahead_tokens=0)
     store = scheduler._store_scheduler = Mock()
     store.prepare_prefetch.side_effect = [StoreIOError("no space"), (), (b"fa" * 8,)]
     scheduler._job_ids = count(1, 2)
@@ -655,7 +657,7 @@ def test_resume_does_not_wait_for_old_load_and_dump_results():
     from ucm.integration.vllm.v2.runtime import ParallelRank
 
     scheduler = object.__new__(UCMConnectorScheduler)
-    scheduler.context = NS(use_layerwise=True, num_hash_lookahead_tokens=0)
+    scheduler.context = NS(use_prefetch=True, num_hash_lookahead_tokens=0)
     store = scheduler._store_scheduler = Mock()
     request = NS(
         request_id="r",
@@ -701,7 +703,7 @@ def test_skip_reading_external_kv_does_not_prepare_prefetch():
     from ucm.integration.vllm.v2.connector_scheduler import UCMConnectorScheduler
 
     scheduler = object.__new__(UCMConnectorScheduler)
-    scheduler.context = NS(use_layerwise=True, num_hash_lookahead_tokens=0)
+    scheduler.context = NS(use_prefetch=True, num_hash_lookahead_tokens=0)
     store = scheduler._store_scheduler = Mock()
     scheduler._request_states = {}
     scheduler._chunk_hasher = Mock(return_value=(b"a" * 16,))
@@ -730,7 +732,7 @@ def test_load_failure_only_invalidates_dump_jobs_in_the_same_output():
     from ucm.integration.vllm.v2.runtime import ParallelRank
 
     scheduler = object.__new__(UCMConnectorScheduler)
-    scheduler.context = NS(use_layerwise=True, num_hash_lookahead_tokens=0)
+    scheduler.context = NS(use_prefetch=True, num_hash_lookahead_tokens=0)
     store = scheduler._store_scheduler = Mock()
     store.prepare_dump.side_effect = lambda keys: b"\x01" * len(keys)
     scheduler._pending_jobs = {}
@@ -780,7 +782,7 @@ def test_plans_prepare_separately_without_filtering_dump_keys():
     from ucm.integration.vllm.v2.kv_cache_spec import RestorePolicy
 
     scheduler = object.__new__(UCMConnectorScheduler)
-    scheduler.context = NS(use_layerwise=True, num_hash_lookahead_tokens=0)
+    scheduler.context = NS(use_prefetch=True, num_hash_lookahead_tokens=0)
     store = scheduler._store_scheduler = Mock()
     store.prepare_dump.side_effect = lambda keys: b"\x01" * len(keys)
     scheduler._pending_jobs = {}
@@ -849,10 +851,11 @@ def test_bulk_transfer_submits_each_plan_with_its_own_job():
     worker._failed_dump_jobs = set()
     worker._completion_metadata = NS(failed_load_request_ids=set())
     worker._layer_load_tasks = {}
-    worker._async_loads = {}
     worker._device = None
     worker._store_worker = Mock()
-    worker._wait_layer_load = Mock()
+    worker._store_worker.load.side_effect = [
+        NS(prerequisite_handle=0) for _ in range(2)
+    ]
     worker._submit_dump = Mock()
     jobs = tuple(
         PreparedJob(i, (key,))
@@ -864,8 +867,7 @@ def test_bulk_transfer_submits_each_plan_with_its_own_job():
 
     worker.start_load_kv(UCMConnectorMetadata(requests={"r": request}), None)
     worker._submit_request_dumps(request)
-    worker._wait_layer_load.assert_not_called()
-    assert len(worker._async_loads["r"].tasks) == 2
+    assert worker._store_worker.wait.call_count == 2
     assert worker._store_worker.load.call_args_list == [
         call(
             plan.prepared_job, (plan.batch,), is_layerwise=False, prerequisite_handle=0
@@ -936,7 +938,6 @@ def test_dump_reports_failure_after_async_completion(failure):
     worker._failed_dump_jobs = set()
     worker._completion_metadata = UCMWorkerMetadata()
     worker._layer_load_tasks = {}
-    worker._async_loads = {}
     worker._prefetch_offload_tasks = {}
     worker._step_dumps = {}
     worker._async_dumps = {}
@@ -1046,7 +1047,7 @@ def test_offload_runs_without_a_live_request_and_releases_its_pin(success):
     from ucm.integration.vllm.v2.runtime import ParallelRank
 
     scheduler = object.__new__(UCMConnectorScheduler)
-    scheduler.context = NS(use_layerwise=True, num_hash_lookahead_tokens=0)
+    scheduler.context = NS(use_prefetch=True, num_hash_lookahead_tokens=0)
     store = scheduler._store_scheduler = Mock()
     store.prepare_dump.side_effect = lambda keys: b"\x01" * len(keys)
     scheduler._pending_jobs = {}
@@ -1097,7 +1098,6 @@ def test_offload_runs_without_a_live_request_and_releases_its_pin(success):
         worker._device = None
         worker._layer_load_tasks = {}
         worker._prefetch_offload_tasks = {}
-        worker._async_loads = {}
         worker._async_dumps = {}
         worker._completion_metadata = UCMWorkerMetadata()
         worker._store_worker = Mock()
@@ -1247,17 +1247,16 @@ def test_load_submission_failure_stops_only_the_failed_request(layerwise):
     worker.use_layerwise = layerwise
     worker._device = None
     worker.layout = NS(layer_ids=(0, 1, 2))
-    worker._async_loads = {}
     worker._layer_load_tasks = {}
     worker._completion_metadata = NS(failed_load_request_ids=set())
     worker._invalid_vllm_block_ids = set()
     worker._build_transfer_batches = Mock(return_value=(object(),))
     worker._store_worker = Mock()
-    first_task = object()
+    first_task = NS(prerequisite_handle=0)
     worker._store_worker.load.side_effect = [
         first_task,
         StoreIOError("rejected"),
-        object(),
+        NS(prerequisite_handle=0),
         object(),
         object(),
     ]
@@ -1283,12 +1282,13 @@ def test_load_submission_failure_stops_only_the_failed_request(layerwise):
         assert worker._layer_load_tasks[0][0] == (first, first_task)
     else:
         assert submitted == [1, 3, 7]
-        assert worker._async_loads["r1"].failed
-        assert worker._async_loads["r1"].tasks == [first_task]
-        assert not worker._async_loads["r2"].failed
+        assert worker._step_failed_loads() == {"r1"}
+        assert worker._store_worker.wait.call_count == 2
+        assert not worker._layer_load_tasks
 
 
-def test_sync_prepare_failure_reports_all_loaded_groups_without_group_zero():
+@pytest.mark.parametrize("layerwise", [True, False])
+def test_sync_prepare_failure_reports_all_loaded_groups_without_group_zero(layerwise):
     from ucm.integration.vllm.v2.connector_worker import UCMConnectorWorker
     from ucm.integration.vllm.v2.protocol import (
         RequestMetadata,
@@ -1297,7 +1297,7 @@ def test_sync_prepare_failure_reports_all_loaded_groups_without_group_zero():
     )
 
     worker = object.__new__(UCMConnectorWorker)
-    worker.use_layerwise = True
+    worker.use_layerwise = layerwise
     worker._dump_submitted_layer_ids = set()
     worker._failed_dump_jobs = set()
     worker._completion_metadata = UCMWorkerMetadata()
@@ -1407,7 +1407,6 @@ def test_defer_finalize_keeps_load_failure_guard_and_pending_put_work():
 def test_unregister_kv_caches_drains_inflight_device_tasks():
     from ucm.integration.vllm.v2.connector_worker import (
         AsyncDump,
-        AsyncLoad,
         UCMConnectorWorker,
     )
     from ucm.integration.vllm.v2.store_client import StoreIOError, TransferTask
@@ -1420,7 +1419,7 @@ def test_unregister_kv_caches_drains_inflight_device_tasks():
     worker._async_dumps = {5: AsyncDump(tasks=[dump_task])}
     ok_task = TransferTask(1, None)
     failed_task = TransferTask(3, None)
-    worker._async_loads = {"r": AsyncLoad(NS(), tasks=[ok_task, failed_task])}
+    worker._layer_load_tasks[0] = [(NS(), ok_task), (NS(), failed_task)]
     worker._store_worker = Mock()
 
     def wait(task):
@@ -1432,9 +1431,9 @@ def test_unregister_kv_caches_drains_inflight_device_tasks():
     worker._store_worker.wait.side_effect = wait
     worker.unregister_kv_caches()
     assert worker._store_worker.wait.call_args_list == [
-        call(dump_task),
         call(ok_task),
         call(failed_task),
+        call(dump_task),
     ]
     assert dump_task.success is True
     assert ok_task.success is True and failed_task.success is False
@@ -1483,7 +1482,7 @@ def test_async_dump_pins_blocks_until_all_ranks_complete(success):
             self.freed_ids.append(ids)
 
     scheduler = object.__new__(UCMConnectorScheduler)
-    scheduler.context = NS(use_layerwise=True, num_hash_lookahead_tokens=0)
+    scheduler.context = NS(use_prefetch=True, num_hash_lookahead_tokens=0)
     store = scheduler._store_scheduler = Mock()
     store.prepare_dump.side_effect = lambda keys: b"\x01" * len(keys)
     scheduler._pending_jobs = {}
@@ -1593,7 +1592,6 @@ def test_async_layerwise_dump_survives_defer_finalize_and_drains_partial_submit(
     worker._dump_submitted_layer_ids = set()
     worker._failed_dump_jobs = set()
     worker._layer_load_tasks = {}
-    worker._async_loads = {}
     worker._prefetch_offload_tasks = {}
     worker._step_dumps = {}
     worker._async_dumps = {}
@@ -1690,7 +1688,6 @@ def test_mixed_replica_dump_groups_split_into_distinct_sub_jobs():
     worker._dump_submitted_layer_ids = set()
     worker._failed_dump_jobs = set()
     worker._layer_load_tasks = {}
-    worker._async_loads = {}
     worker._prefetch_offload_tasks = {}
     worker._step_dumps = {}
     worker._async_dumps = {}
@@ -1731,14 +1728,10 @@ def test_mixed_replica_dump_groups_split_into_distinct_sub_jobs():
     }
 
 
-def test_may_load_async_respects_layerwise_mode_and_skip_flag():
+def test_connector_always_loads_synchronously():
     from ucm.integration.vllm.v2.ucm_connector import UCMConnector
 
     connector = object.__new__(UCMConnector)
-    connector.context = NS(use_layerwise=False)
-    assert connector.may_load_async(NS(skip_reading_external_kv=False)) is True
-    assert connector.may_load_async(NS(skip_reading_external_kv=True)) is False
-    connector.context = NS(use_layerwise=True)
     assert connector.may_load_async(NS(skip_reading_external_kv=False)) is False
 
 
@@ -1965,6 +1958,7 @@ def test_scheduler_lookahead_bounds_lookup_dump_and_eagle_drop_fallback():
         rank=None,
         parallel_topology=ParallelTopology(),
         launch_config={},
+        use_prefetch=True,
         use_layerwise=False,
         spec=spec,
         fingerprint="fp-lookahead",
@@ -1999,7 +1993,7 @@ def test_scheduler_lookahead_bounds_lookup_dump_and_eagle_drop_fallback():
         num_computed_tokens=0,
     )
     scheduler.on_new_request(request)
-    assert scheduler.get_num_new_matched_tokens(request, 0) == (128, True)
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (128, False)
     state = scheduler._request_states["req-1"]
     assert len(state.chunk_hashes) == 1
 
@@ -2101,14 +2095,12 @@ def test_update_state_after_alloc_logs_request_hit_once_per_cycle(caplog):
     )
 
     scheduler = object.__new__(UCMConnectorScheduler)
-    scheduler.context = NS(use_layerwise=False)
-    scheduler._build_request_plan = Mock(return_value=NS())
     request = NS(request_id="req-hit", num_preemptions=0)
     state = RequestState(request, num_preemptions=0, num_tokens=512, hbm_hit_tokens=128)
     scheduler._request_states = {"req-hit": state}
 
     with caplog.at_level(logging.INFO):
-        scheduler.update_state_after_alloc(request, 256, ((1, 2),))
+        scheduler.update_state_after_alloc(request, 256)
         scheduler.update_state_after_alloc(request, 0)
 
     hit_logs = [
@@ -2120,7 +2112,6 @@ def test_update_state_after_alloc_logs_request_hit_once_per_cycle(caplog):
     assert "total_tokens=512" in hit_logs[0]
     assert "hbm_hit_tokens=128" in hit_logs[0]
     assert "external_hit_tokens=256" in hit_logs[0]
-    assert "async_load=True" in hit_logs[0]
 
 
 def test_prepare_dump_acceptance_mask_filters_plan_pins_and_finish_keys(monkeypatch):
@@ -2138,7 +2129,7 @@ def test_prepare_dump_acceptance_mask_filters_plan_pins_and_finish_keys(monkeypa
     from ucm.integration.vllm.v2.runtime import ParallelRank
 
     scheduler = object.__new__(UCMConnectorScheduler)
-    scheduler.context = NS(use_layerwise=True, num_hash_lookahead_tokens=0)
+    scheduler.context = NS(use_prefetch=True, num_hash_lookahead_tokens=0)
     store = scheduler._store_scheduler = Mock()
     scheduler._pending_jobs = {}
     scheduler._undispatched_prefetch_jobs = {}
@@ -2527,10 +2518,9 @@ def test_bulk_state_groups_share_targets_but_not_io_ids(monkeypatch, fail_second
         worker._acquire_transfer_event = Mock(side_effect=[41, 42])
         worker._release_event_handle = Mock()
         worker.start_load_kv(meta, None)
-        worker._release_event_handle.assert_called_once_with(42)
-        assert set(worker._store_worker._tasks) == {2}
-        native.get_finished.return_value = [(2, True)]
-        worker.poll_finished()
+        native.wait.assert_called_once_with(2)
+        assert not worker._store_worker._tasks
+        worker.finish_forward(meta)
         assert worker._release_event_handle.call_args_list == [call(42), call(41)]
         assert worker.build_connector_worker_meta().job_results == {
             JobResult(1, ParallelRank(), False)
@@ -2554,7 +2544,7 @@ def test_bulk_state_groups_share_targets_but_not_io_ids(monkeypatch, fail_second
         [[0, 64]],
         [[0]],
     ]
-    native.get_finished.return_value = [(i, True) for i in (2, 4, 6, 8)]
+    native.get_finished.return_value = [(i, True) for i in (6, 8)]
     worker.poll_finished()
     assert worker.build_connector_worker_meta().job_results == {
         JobResult(i, ParallelRank(), True) for i in (1, 3)
