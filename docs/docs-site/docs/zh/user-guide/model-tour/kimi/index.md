@@ -9,6 +9,8 @@ vLLM Ascend 已发布的 Moonshot AI Kimi 模型教程。
 | Kimi-K2-Thinking | [官方指南](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/Kimi-K2-Thinking.html) |
 | Kimi-K2.5 | [官方指南](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/Kimi-K2.5.html) |
 | Kimi-K2.6 | [官方指南](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/Kimi-K2.6.html) |
+| Kimi-K3 | [官方指南](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/Kimi-K3.html) |
+| Kimi-K3.1-Pro | [官方指南](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/Kimi-K3.1-Pro.html) |
 
 ## 为该模型启用 UCM
 

@@ -106,6 +106,14 @@ class TestCacheConfig(unittest.TestCase):
         empty = cfg.kv_cache_groups[2].kv_cache_spec
         self.assertEqual(empty.kv_cache_specs, {})
         self.assertEqual(hla.block_size_from_kv_cache_spec(empty), 256)
+        dcp = NS(parallel_config=NS(decode_context_parallel_size=2))
+        self.assertEqual(hla.block_size_from_kv_cache_spec(empty, dcp), 256)
+        fa.kv_cache_specs = {}
+        fa.dcp_sharded = True
+        projected = adapt(NS(kv_cache_groups=[fa])).kv_cache_groups[0]
+        self.assertEqual(
+            hla.block_size_from_kv_cache_spec(projected.kv_cache_spec, dcp), 256
+        )
         hf = NS(
             num_full_attn_layers=1,
             num_linear_layers=2,
