@@ -542,9 +542,7 @@ Status BuildSwaNamespaceRemaps(InferenceEngine engine, const KvModelConfig& cfg,
 {
     remapper.remapBySourceGnsid.clear();
     const auto* geom = std::get_if<Dsv4GeometrySpec>(&spec.geometry);
-    if (engine != InferenceEngine::VLLM_ASCEND || !geom) {
-        return Status::OK();
-    }
+    if (engine != InferenceEngine::VLLM_ASCEND || !geom) { return Status::OK(); }
 
     const auto sliceBytes = VllmSwaSliceBytes(*geom, cfg);
     const auto layers = spec.numHiddenLayers + cfg.mtpLayers;
