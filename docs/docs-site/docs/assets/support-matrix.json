@@ -117,14 +117,14 @@
       },
       {"name": "MiniMax-M3", "status": {"vllm": "supported", "vllm-ascend": "supported", "hicache": "supported"}, "parallel": ["dp", "tp", "pp", "pcp", "dcp"],
         "versions": {
-          "vllm": [{"version": "0.32.0"}, {"version": "0.34.0"}],
+          "vllm": [{"version": "0.32.0"}, {"version": "0.34.0", "href": "../model-tour/vllm/minimax/#h100-minimax-m3"}],
           "vllm-ascend": [{"version": "0.32.0rc1"}, {"version": "0.34.0rc1"}, {"version": "0.34.0rc1", "devices": ["a3"], "href": "../model-tour/vllm/minimax/#a3-minimax-m3-w8a8"}]
         }
       },
       {"name": "MiniMax-M3.1-Flash", "status": {"vllm": "supported", "hicache": "supported", "vllm-ascend": "supported"}, "parallel": ["dp", "tp", "pp", "pcp", "dcp"],
         "versions": {
-          "vllm": [{"version": "0.32.0"}, {"version": "0.34.0"}],
-          "vllm-ascend": [{"version": "0.32.0rc1"}, {"version": "0.34.0rc1"}]
+          "vllm": [{"version": "0.32.0"}, {"version": "0.34.0", "href": "../model-tour/vllm/minimax/#h100-minimax-m3-1-flash"}],
+          "vllm-ascend": [{"version": "0.32.0rc1"}, {"version": "0.34.0rc1"}, {"version": "0.34.0rc1", "devices": ["a3"], "href": "../model-tour/vllm/minimax/#a3-minimax-m3-1-flash-w4a8"}]
         }
       }
     ],

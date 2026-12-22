@@ -984,6 +984,8 @@
 
     === "MiniMax-M3"
 
+        <span id="h100-minimax-m3"></span>
+
         使用两台各配备 8 张 NVIDIA H100 的主机部署 MiniMax-M3。vLLM 跨节点使用 TP16，并通过 EAGLE3 每次推测 3 个 token。
 
         <h2>1. 启动 Docker 容器</h2>
@@ -1167,6 +1169,8 @@
         预期返回 HTTP 200，模型列表包含 `/models/MiniMax-M3`，Chat Completions 响应包含 `choices` 字段。
 
     === "MiniMax-M3.1-Flash"
+
+        <span id="h100-minimax-m3-1-flash"></span>
 
         使用 vLLM 在单机 8 卡 H100 上部署 MiniMax-M3.1-Flash，使用 TP8 和 FP8 KV 缓存。
 

@@ -984,6 +984,8 @@
 
     === "MiniMax-M3"
 
+        <span id="h100-minimax-m3"></span>
+
         Deploy MiniMax-M3 on two hosts with eight NVIDIA H100 GPUs each. vLLM uses TP16 across both hosts and EAGLE3 with three speculative tokens per step.
 
         <h2>1. Start the Docker container</h2>
@@ -1167,6 +1169,8 @@
         Expect HTTP 200, `/models/MiniMax-M3` in the model list, and a chat completion response containing the `choices` field.
 
     === "MiniMax-M3.1-Flash"
+
+        <span id="h100-minimax-m3-1-flash"></span>
 
         Serve MiniMax-M3.1-Flash with vLLM on eight H100 GPUs in one host using TP8 and FP8 KV cache.
 
