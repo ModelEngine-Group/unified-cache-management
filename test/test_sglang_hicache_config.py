@@ -12,11 +12,12 @@ from typing import Any, Dict, Optional
 from unittest.mock import Mock, patch
 
 import yaml
-from common.sglang_utils import load_source
+from common.sglang_utils import budget_module, load_source
 
 config_module = load_source(
     "ucm/integration/sglang/ucm_connector.py",
     definitions={"_load_extra_config_from_yaml", "UnifiedCacheStoreConfig"},
+    allocate_weighted_budget=budget_module.allocate_weighted_budget,
     re=re,
     dataclass=dataclass,
     Path=Path,
@@ -47,6 +48,30 @@ class HiCacheConfigTest(unittest.TestCase):
                 "posix_io_engine": "psync",
             },
         }
+
+    def test_split_store_configs_preserve_segment_indices_and_gc_budget(self):
+        config = config_module.UnifiedCacheStoreConfig(
+            module_path="custom.store",
+            name="UcmPipelineStore",
+            config={"storage_backends": [str(self.root)], "posix_capacity_gb": 10},
+            split_sizes=(90, 0, 9, 1),
+        )
+        stores = config.split_store_configs()
+        self.assertEqual([cfg["posix_capacity_gb"] for cfg in stores], [8, 1, 1])
+        self.assertEqual([cfg["tensor_size"] for cfg in stores], [90, 9, 1])
+        self.assertEqual(
+            [Path(cfg["storage_backends"][0]).name for cfg in stores],
+            ["kv_split_0_90", "kv_split_2_9", "kv_split_3_1"],
+        )
+        self.assertTrue(all(cfg["io_direct"] is False for cfg in stores))
+        self.assertNotIn("io_direct", config.config)
+        self.assertEqual(config.config["posix_capacity_gb"], 10)
+
+        config.config["io_direct"] = True
+        config.config["posix_gc_enable"] = False
+        for cfg in config.split_store_configs():
+            self.assertTrue(cfg["io_direct"])
+            self.assertEqual(cfg["posix_capacity_gb"], 10)
 
     def write_yaml(self, document, name="ucm_config.yaml"):
         path = self.root / name

@@ -74,8 +74,10 @@ def load_source(relative_path, definitions=None, **dependencies):
 metrics_module = load_source(
     "ucm/integration/sglang/metrics.py", contextmanager=contextmanager, time=time
 )
+budget_module = load_source("ucm/integration/sglang/store_budget.py")
 adapter_module = load_source(
     "ucm/integration/sglang/ucm_direct_store_adapter.py",
+    allocate_weighted_budget=budget_module.allocate_weighted_budget,
     _record_interface_duration=metrics_module._record_interface_duration,
     record_metrics=metrics_module.record_metrics,
 )
