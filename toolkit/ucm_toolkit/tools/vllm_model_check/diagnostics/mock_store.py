@@ -21,6 +21,8 @@ from unittest.mock import patch
 
 import numpy as np
 
+from ucm.store.ucmstore_v1 import UcmKVStoreBaseV1
+
 
 class BufferRegistry:
     """Tracks valid host pointer ranges belonging to allocated native KV views."""
@@ -278,7 +280,7 @@ class _StoreTask:
             raise self.error
 
 
-class MockStoreV1:
+class MockStoreV1(UcmKVStoreBaseV1):
     """Drop-in UcmKVStoreBaseV1 implementation backed by SharedFileByteStore."""
 
     supports_distributed_backend_load = False
@@ -319,6 +321,12 @@ class MockStoreV1:
 
     def cc_store(self) -> int:
         return 0
+
+    def load(self, block_ids, offset, dst_tensor):
+        raise NotImplementedError("MockStoreV1 supports only the data-pointer API")
+
+    def dump(self, block_ids, offset, src_tensor):
+        raise NotImplementedError("MockStoreV1 supports only the data-pointer API")
 
     def lookup(self, block_ids: list[bytes]) -> list[bool]:
         return [

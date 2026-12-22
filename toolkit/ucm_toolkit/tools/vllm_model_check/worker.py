@@ -174,6 +174,10 @@ class ModelCheckWorker(WorkerBase):
 
             buffers = BufferRegistry()
             self.backing = open_mock_store(self.args, self.cleanup, self.rank, buffers)
+        else:
+            native_cache.raise_cache_capacity_to_store_minimum(
+                self.vllm_config, config, label=f"rank {self.rank}"
+            )
         ensure_kv_transfer_initialized(self.vllm_config, config)
         self.cleanup.callback(ensure_kv_transfer_shutdown)
         self.views = native_cache.allocate_views(self.vllm_config, config, self.device)
@@ -319,7 +323,7 @@ class ModelCheckWorker(WorkerBase):
         plan = None
         if self.phase == "hot" and draft not in self.checked:
             for req_id, start, end, tables, _ in requests:
-                if req_id.startswith("hot-") and start == self.expected_hit:
+                if req_id.startswith("hot-") and start <= self.expected_hit < end:
                     plan = self._plan_hot_load(tables, end, draft)
                     break
 

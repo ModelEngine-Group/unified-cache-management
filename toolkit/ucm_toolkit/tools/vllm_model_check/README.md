@@ -217,16 +217,23 @@ on the host and uses a CPU device adapter. The native Cache queues transfer
 bytes using `SimuStream` and host memcpy. This covers Store IO and restored
 bytes. Hardware streams, device events and DMA require a separate device run.
 
+### Card-less limits
+
+A card-less run keeps the host's real SoC: an A2 host cannot simulate the A3 or
+950DT profiles, and the runner refuses the mismatch. MoE models with expert
+parallelism need an HCCL backend when the token dispatcher is built, which pure
+Gloo groups cannot provide, so those cases need real NPUs.
+
 ### Native Store settings
 
 The default pipeline is `Cache` for PP1 and `Cache|Posix` for PP>1, where the Scheduler queries
 other stages through shared Posix storage. Set
 `UCM_MODEL_CHECK_STORE_PIPELINE='Cache|Posix'` or pass
 `--store-pipeline 'Cache|Posix'` to include Posix on PP1. The generated config
-uses a per-run temporary directory and the Connector's default Cache budget
+uses a per-run temporary directory and a Cache budget raised automatically to the minimum Cache2 accepts for the model's shard size (2048 slots; override with `UCM_MODEL_CHECK_CACHE_MIN_SLOTS`)
 (160 GiB per node in this checkout). Set `TMPDIR` to choose a filesystem with
-enough space. To change the budget, set `cache_buffer_capacity_gb` in a custom
-`--ucm-config` with the same supported pipelines. Each store must still fit
+enough space. To change the budget, set `cache_rank_capacity_gb` in a custom
+`--ucm-config` with the same supported pipelines (`cache_buffer_capacity_gb` is deprecated and ignored). Each store must still fit
 its minimum shard count after the budget is split across stages. Enable event
 sync for hardware KV. Use isolated storage for a cold start.
 

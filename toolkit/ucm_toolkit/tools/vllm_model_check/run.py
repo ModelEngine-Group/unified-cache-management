@@ -46,13 +46,16 @@ def resolve_schedule_plan(
     hit_alignment: int,
     prefix_percent: int | None,
     max_model_len: int,
+    num_hash_lookahead_tokens: int = 0,
+    drop_eagle_block: bool = False,
 ) -> tuple[int, int, int]:
     """Resolve (effective_tokens, effective_batch, expected_hit).
 
     Caps the prompt to max_model_len - 16 so decode and lookahead tokens fit
     even when a model's max_position_embeddings is smaller than the default
-    32K + tail workload. A null prefix_percent selects the last aligned replay
-    boundary before the final prompt token.
+    32K + tail workload. A null prefix_percent selects the replay boundary the
+    engine itself can reuse, mirroring
+    vllm.v1.kv_cache_interface.get_mamba_prefill_checkpoint_position.
     """
     max_prompt_tokens = max_model_len - 16
     if max_prompt_tokens <= hit_alignment:
@@ -63,7 +66,14 @@ def resolve_schedule_plan(
     effective_tokens = min(requested_tokens, max_prompt_tokens)
     effective_batch = min(requested_batch, max_model_len)
     if prefix_percent is None:
-        prefix_len = (effective_tokens - 1) // hit_alignment * hit_alignment
+        proof_limit = (
+            effective_tokens
+            if drop_eagle_block
+            else effective_tokens - max(1, num_hash_lookahead_tokens)
+        )
+        prefix_len = max(proof_limit // hit_alignment * hit_alignment, 0)
+        if drop_eagle_block:
+            prefix_len = max(prefix_len - hit_alignment, 0)
     else:
         prefix_len = max(hit_alignment, effective_tokens * prefix_percent // 100)
     expected_hit = (
@@ -100,9 +110,13 @@ def verify_prefill_steps(
         )
     if total_tokens > batch_tokens and len(step_ends) < 2:
         raise AssertionError("Expected multi-step chunked prefill")
-    if has_mamba_layers and expected_hit not in step_ends and not has_state_checkpoint:
+    if has_mamba_layers and not has_state_checkpoint:
         raise AssertionError(
-            f"Cold prefill missed checkpoint {expected_hit}: {step_ends}"
+            f"Cold prefill missed checkpoint {expected_hit}: the engine handed off "
+            f"no reusable Mamba state at the expected hit boundary (step ends: "
+            f"{step_ends}). It only registers one at the prompt-tail checkpoint, "
+            f"so use --prefix-at-replay-boundary or a --prefix-percent that "
+            f"lands on that boundary."
         )
 
 
@@ -458,6 +472,20 @@ def _run_phase(core, args, phase, prompt, expected_hit):
     return ends, results
 
 
+def _scheduler_drops_eagle_checkpoint(scheduler) -> bool:
+    """Whether the engine registers Mamba checkpoints one block earlier."""
+    coordinator = getattr(
+        getattr(scheduler, "kv_cache_manager", None), "coordinator", None
+    )
+    managers = getattr(coordinator, "single_type_managers", ()) or ()
+    if any(
+        bool(getattr(manager, "drop_eagle_checkpoint_block", False))
+        for manager in managers
+    ):
+        return True
+    return bool(getattr(scheduler, "use_eagle_block_drop", False))
+
+
 def _roundtrip(core, args, cleanup, backing):
     from math import lcm
 
@@ -488,6 +516,18 @@ def _roundtrip(core, args, cleanup, backing):
         hit_alignment=alignment,
         prefix_percent=args.prefix_percent,
         max_model_len=engine.model_config.max_model_len,
+        num_hash_lookahead_tokens=engine.num_hash_lookahead_tokens,
+        drop_eagle_block=bool(config.has_mamba_layers)
+        and _scheduler_drops_eagle_checkpoint(scheduler),
+    )
+    expected_hit, _predicted_ends = _snap_expected_hit(
+        scheduler,
+        core,
+        tokens,
+        batch,
+        alignment,
+        expected_hit,
+        engine.model_config.get_vocab_size(),
     )
     if scheduler.max_num_scheduled_tokens != batch:
         raise AssertionError(
@@ -732,3 +772,44 @@ if __name__ == "__mp_main__" and "UCM_MODEL_CHECK_LAUNCH" in os.environ:
     _bootstrap(worker_options())
 elif __name__ == "__main__":
     main()
+
+
+def _snap_expected_hit(scheduler, core, tokens, batch, alignment, expected_hit, vocab):
+    """Lower the expected hit to a boundary the scheduler will actually reach."""
+    prompt = [(index * 17 + 3) % vocab for index in range(tokens)]
+    ends = []
+    try:
+        request = _make_request(core, "cold", prompt)
+        computed = 0
+        request.num_computed_tokens = 0
+        while computed < tokens:
+            num_new = min(tokens - computed, batch)
+            if getattr(scheduler, "need_mamba_block_aligned_split", False):
+                num_new = scheduler._mamba_block_aligned_split(request, num_new)
+            reserve = getattr(scheduler, "_reserve_prefill_lookahead", None)
+            if reserve is not None:
+                num_new = reserve(request, computed, num_new)
+            if num_new <= 0:
+                return expected_hit, ends
+            computed += num_new
+            request.num_computed_tokens = computed
+            ends.append(computed)
+    except Exception as exc:
+        print("EngineCore: step prediction failed: " + str(exc), flush=True)
+        return expected_hit, ends
+    if expected_hit in ends:
+        return expected_hit, ends
+    reachable = [end for end in ends if end <= expected_hit and end % alignment == 0]
+    if not reachable:
+        return expected_hit, ends
+    snapped = max(reachable)
+    print(
+        "EngineCore: expected_hit "
+        + str(expected_hit)
+        + " is not a step end "
+        + str(ends)
+        + "; using "
+        + str(snapped),
+        flush=True,
+    )
+    return snapped, ends
