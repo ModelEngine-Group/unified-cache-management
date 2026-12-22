@@ -6,7 +6,7 @@
 
     ## 1. Start the Docker container
 
-    Set `MODEL_PATH` to the local model directory and copy an A2-compatible **UCM image** reference from [Quickstart](../../quick_start/index.md#vllm-ascend) into `IMAGE`. Run on the **host**:
+    Set `MODEL_PATH` to the local model directory and copy an A2-compatible **UCM image** reference from [Quickstart](../../../quick_start/index.md#vllm-ascend) into `IMAGE`. Run on the **host**:
 
     ```bash
     export MODEL_PATH=/data/weights/Qwen3.8-27B-w8a8
@@ -68,7 +68,7 @@
     - `posix_io_engine: "psync"` selects synchronous I/O; `posix_data_trans_concurrency: 32` limits concurrent Posix transfer tasks.
     - Qwen3.8 uses a hybrid attention layout. UCM needs both attention KV and the matching recurrent state to resume a prefix. Keep the hybrid KV cache manager enabled and set `--mamba-cache-mode align` in the serving command below.
 
-    For parameter definitions and defaults, see [Configuration Parameters](../../../reference/config-parameters.md).
+    For parameter definitions and defaults, see [Configuration Parameters](../../../../reference/config-parameters.md).
 
     ## 3. Launch the service
 
@@ -153,7 +153,7 @@
 
     <h2>1. Start the Docker container</h2>
 
-    Set `MODEL_PATH` to the local model directory and copy an A3-compatible **UCM image** reference from [Quickstart](../../quick_start/index.md#vllm-ascend) into `IMAGE`. Run on the **host**:
+    Set `MODEL_PATH` to the local model directory and copy an A3-compatible **UCM image** reference from [Quickstart](../../../quick_start/index.md#vllm-ascend) into `IMAGE`. Run on the **host**:
 
     ```bash
     export MODEL_PATH=/data/weights/Qwen3.8-27B-w8a8
@@ -223,7 +223,7 @@
     - `posix_io_engine: "psync"` selects synchronous I/O; `posix_data_trans_concurrency: 32` limits concurrent Posix transfer tasks.
     - Qwen3.8 uses a hybrid attention layout. UCM needs both attention KV and the matching recurrent state to resume a prefix. Keep the hybrid KV cache manager enabled and set `--mamba-cache-mode align` in the serving command below.
 
-    For parameter definitions and defaults, see [Configuration Parameters](../../../reference/config-parameters.md).
+    For parameter definitions and defaults, see [Configuration Parameters](../../../../reference/config-parameters.md).
 
     <h2>3. Launch the service</h2>
 
@@ -308,7 +308,7 @@
 
     <h2>1. Start the Docker container</h2>
 
-    Set `MODEL_PATH` to the local model directory. The [Quickstart](../../quick_start/index.md#vllm-ascend) selector does not list A5, so `IMAGE` is set to the A5 **UCM image** published with UCM v0.11.0rc1. Run on the **host**:
+    Set `MODEL_PATH` to the local model directory. The [Quickstart](../../../quick_start/index.md#vllm-ascend) selector does not list A5, so `IMAGE` is set to the A5 **UCM image** published with UCM v0.11.0rc1. Run on the **host**:
 
     ```bash
     export MODEL_PATH=/data/weights/Qwen3.8-27B-w8a8c8-mxfp8
@@ -360,7 +360,7 @@
     - `posix_io_engine: "psync"` selects synchronous I/O; `posix_data_trans_concurrency: 32` limits concurrent Posix transfer tasks.
     - Qwen3.8 uses a hybrid attention layout. UCM needs both attention KV and the matching recurrent state to resume a prefix. Keep the hybrid KV cache manager enabled and set `--mamba-cache-mode align` in the serving command below.
 
-    For parameter definitions and defaults, see [Configuration Parameters](../../../reference/config-parameters.md).
+    For parameter definitions and defaults, see [Configuration Parameters](../../../../reference/config-parameters.md).
 
     <h2>3. Launch the service</h2>
 
@@ -449,7 +449,7 @@
 
     <h2>1. Start the Docker container</h2>
 
-    Set `MODEL_PATH` to the local model directory and copy a CUDA **UCM image** reference supporting this model and H100 from [Quickstart](../../quick_start/index.md#vllm) into `IMAGE`. Run on the **host**:
+    Set `MODEL_PATH` to the local model directory and copy a CUDA **UCM image** reference supporting this model and H100 from [Quickstart](../../../quick_start/index.md#vllm) into `IMAGE`. Run on the **host**:
 
     ```bash
     export MODEL_PATH=/data/weights/Qwen3.8-27B
@@ -494,7 +494,7 @@
     - `posix_capacity_gb: 10240` sets the UCM-visible filesystem capacity in GiB; garbage collection starts when estimated KV cache usage reaches about 70% of it.
     - `posix_io_engine: "psync"` selects synchronous I/O; `posix_data_trans_concurrency: 32` limits concurrent Posix transfer tasks.
 
-    For parameter definitions, see [Configuration Parameters](../../../reference/config-parameters.md).
+    For parameter definitions, see [Configuration Parameters](../../../../reference/config-parameters.md).
 
     <h2>3. Launch the service</h2>
 

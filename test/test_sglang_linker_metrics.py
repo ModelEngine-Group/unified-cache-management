@@ -10,6 +10,7 @@ import sys
 import textwrap
 import types
 import unittest
+from concurrent.futures import Future
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -286,6 +287,27 @@ class LinkerMetricsTest(unittest.TestCase):
         self.assertEqual(self.total("linker_lookup_query_pages_total"), 4)
         self.assertEqual(self.total("linker_lookup_hit_pages_total"), 4)
         self.assertEqual(obj._lookup_progress["r"].hit_pages, 4)
+
+    def test_async_lookup_times_execution_without_queue_wait_or_progress(self):
+        obj, transfers = self.lookup_linker()
+        obj._closed = False
+        obj._lookup_thread = Mock(is_alive=lambda: True)
+        obj._lookup_queue = queue.Queue()
+
+        def lookup(*args, **kwargs):
+            self.now += 0.25
+            return [2, 4]
+
+        obj.adapter.lookup.side_effect = lookup
+        with patch.object(linker_module, "Future", Future, create=True):
+            future = obj.submit_lookup("r", transfers)
+        self.now += 10
+        obj._lookup_queue.put(None)
+        obj._lookup_worker()
+
+        self.assertEqual(future.result(timeout=0), [2, 4])
+        self.assertEqual(self.total("linker_interface_lookup_duration_ms"), 250)
+        self.assertNotIn("r", obj._lookup_progress)
 
     def test_disabled_lookup_preserves_result_without_clock_or_samples(self):
         obj, transfers = self.lookup_linker()

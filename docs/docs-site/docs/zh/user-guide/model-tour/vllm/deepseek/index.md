@@ -8,7 +8,7 @@
 
         ## 1. 启动 Docker 容器
 
-        将 `MODEL_PATH` 设为本地模型目录，从[快速开始](../../quick_start/index.md#vllm-ascend)复制支持 DeepSeek V4 的 A2 兼容 **UCM 镜像**地址到 `IMAGE`，在**宿主机**执行：
+        将 `MODEL_PATH` 设为本地模型目录，从[快速开始](../../../quick_start/index.md#vllm-ascend)复制支持 DeepSeek V4 的 A2 兼容 **UCM 镜像**地址到 `IMAGE`，在**宿主机**执行：
 
         ```bash
         export MODEL_PATH=/data/weights/DeepSeek-V4-Flash-w8a8-mtp
@@ -70,7 +70,7 @@
         - `posix_capacity_gb: 10240` 设置 UCM 可使用的文件系统容量（GiB），预计 KV 缓存用量达到约 70% 时开始垃圾回收。
         - `posix_io_engine: "psync"` 使用同步 I/O 引擎，`posix_data_trans_concurrency: 32` 限制并发传输任务数。
 
-        参数定义见[配置参数](../../../reference/config-parameters.md)。
+        参数定义见[配置参数](../../../../reference/config-parameters.md)。
 
         ## 3. 启动在线服务
 
@@ -159,13 +159,248 @@
 
         预期返回 HTTP 200，模型列表包含 `dsv4`，Chat Completions 响应包含 `choices` 字段。
 
-    === "DeepSeek-V4-Flash-0731-w8a8"
+    === "DeepSeek-V4-Flash-0731-w8a8（单机 8 卡）"
+
+        <span id="a2-deepseek-v4-flash-0731"></span>
+
+        本节使用预构建 Docker 镜像，在单个 Atlas 800 A2 节点（8 卡 TP8）上通过 vLLM-Ascend 0.34.0rc1 部署 [DeepSeek-V4-Flash-0731-w8a8](https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4-Flash-0731-w8a8) 并接入 UCM（同时提供 Connector v1 与 Connector v2 配置）。
+
+        <h3>1. 启动 Docker 容器</h3>
+
+        将 `MODEL_PATH` 设为本地模型目录，并从[快速开始](../../../quick_start/index.md#vllm-ascend)复制支持该模型的 A2 兼容 **UCM 镜像**引用填入 `IMAGE`。在**宿主机**执行：
+
+        ```bash
+        export MODEL_PATH=/data/weights/DeepSeek-V4-Flash-0731-w8a8
+        export IMAGE='<A2 UCM 镜像完整引用，来自快速开始>'
+        export CONTAINER_NAME=dsv40731w8a8-ucm-a2-single
+
+        mkdir -p /data/ucm/cache /data/ucm/log
+        docker pull "$IMAGE"
+
+        docker run --rm -it \
+            --name "$CONTAINER_NAME" \
+            --network host \
+            --ipc=host \
+            --device /dev/davinci0 \
+            --device /dev/davinci1 \
+            --device /dev/davinci2 \
+            --device /dev/davinci3 \
+            --device /dev/davinci4 \
+            --device /dev/davinci5 \
+            --device /dev/davinci6 \
+            --device /dev/davinci7 \
+            --device /dev/davinci_manager \
+            --device /dev/devmm_svm \
+            --device /dev/hisi_hdc \
+            -v /usr/local/dcmi:/usr/local/dcmi:ro \
+            -v /usr/local/Ascend/driver/tools/hccn_tool:/usr/local/Ascend/driver/tools/hccn_tool:ro \
+            -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi:ro \
+            -v /usr/local/Ascend/driver:/usr/local/Ascend/driver:ro \
+            -v /etc/ascend_install.info:/etc/ascend_install.info:ro \
+            -v /etc/hccn.conf:/etc/hccn.conf:ro \
+            -v "$MODEL_PATH:/data/weights/DeepSeek-V4-Flash-0731-w8a8:ro" \
+            -v /data/ucm:/data/ucm \
+            -e ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 \
+            -e ENABLE_UCM_PATCH=1 \
+            -e UCM_LOG_PATH=/data/ucm/log \
+            --workdir /workspace \
+            --entrypoint /bin/bash \
+            "$IMAGE"
+        ```
+
+        <h3>2. 配置 UCM</h3>
+
+        在**容器内**执行，按所用连接器版本创建 UCM 配置文件：
+
+        === "Connector v1"
+
+            ```bash
+            cat > /workspace/ucm_config_example.yaml <<'EOF'
+            ucm_connectors:
+              - ucm_connector_name: "UcmPipelineStore"
+                ucm_connector_config:
+                  store_pipeline: "Cache|Posix"
+                  storage_backends: "/data/ucm/cache"
+                  posix_capacity_gb: 10240
+                  posix_io_engine: "psync"
+                  posix_data_trans_concurrency: 32
+            EOF
+            ```
+
+        === "Connector v2"
+
+            ```bash
+            cat > /workspace/ucm_config_v2.yaml <<'EOF'
+            chunk_size: 512
+            ucm_connectors:
+              - ucm_connector_name: "UCMConnectorV2"
+                ucm_connector_config:
+                  store_pipeline: "Cache|Posix"
+                  cache_buffer_capacity_gb: 128
+                  storage_backends: "/data/ucm/cache"
+                  posix_capacity_gb: 10240
+                  posix_io_engine: "psync"
+            EOF
+            ```
+
+        - `Cache|Posix` 通过主机内存传输 KV 数据，并将其持久化到 `/data/ucm/cache`。
+        - `posix_capacity_gb: 10240` 设置 UCM 可使用的文件系统容量（GiB），预计 KV 缓存用量达到约 70% 时开始垃圾回收。
+        - `posix_io_engine: "psync"` 使用同步 I/O 引擎。Connector v2 额外通过 `chunk_size: 512` 指定逻辑 chunk 粒度，并通过 `cache_buffer_capacity_gb: 128` 配置主机内存缓存容量（GiB）。
+
+        参数定义见[配置参数](../../../../reference/config-parameters.md)。
+
+        <h3>3. 启动在线服务</h3>
+
+        在**容器内**执行：
+
+        === "Connector v1"
+
+            ```bash
+            export MODEL_PATH=/data/weights/DeepSeek-V4-Flash-0731-w8a8
+            export ENABLE_UCM_PATCH=1
+            export UCM_LOG_PATH=/data/ucm/log
+            export UC_LOGGER_LEVEL=info
+
+            export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+            export HCCL_BUFFSIZE=1024
+            export TASK_QUEUE_ENABLE=1
+            export HCCL_OP_EXPANSION_MODE=AIV
+            export OMP_NUM_THREADS=10
+            export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+            export VLLM_RPC_TIMEOUT=3600000
+            export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
+            export HCCL_EXEC_TIMEOUT=3600
+            export HCCL_CONNECT_TIMEOUT=1200
+            export VLLM_ENGINE_READY_TIMEOUT_S=3600
+
+            vllm serve "$MODEL_PATH" \
+                --host 0.0.0.0 \
+                --port 7800 \
+                --served-model-name dsv4 \
+                --max-model-len 131072 \
+                --max-num-batched-tokens 8192 \
+                --gpu-memory-utilization 0.9 \
+                --max-num-seqs 128 \
+                --data-parallel-size 1 \
+                --tensor-parallel-size 8 \
+                --enable-expert-parallel \
+                --tokenizer-mode deepseek_v4 \
+                --tool-call-parser deepseek_v4 \
+                --enable-auto-tool-choice \
+                --reasoning-parser deepseek_v4 \
+                --no-disable-hybrid-kv-cache-manager \
+                --model-loader-extra-config '{"enable_multithread_load":true,"num_threads":128}' \
+                --quantization ascend \
+                --block-size 128 \
+                --attention_config.indexer_kv_dtype int8 \
+                --speculative-config '{"method":"dspark","num_speculative_tokens":7,"enforce_eager":true}' \
+                --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+                --enable-prefix-caching \
+                --kv-transfer-config '{
+                    "kv_connector": "UCMConnector",
+                    "kv_connector_module_path": "ucm.integration.vllm.ucm_connector",
+                    "kv_role": "kv_both",
+                    "kv_connector_extra_config": {
+                        "UCM_CONFIG_FILE": "/workspace/ucm_config_example.yaml"
+                    }
+                }'
+            ```
+
+        === "Connector v2"
+
+            ```bash
+            export MODEL_PATH=/data/weights/DeepSeek-V4-Flash-0731-w8a8
+            export ENABLE_UCM_PATCH=1
+            export UCM_LOG_PATH=/data/ucm/log
+            export UC_LOGGER_LEVEL=info
+
+            export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+            export HCCL_BUFFSIZE=1024
+            export TASK_QUEUE_ENABLE=1
+            export HCCL_OP_EXPANSION_MODE=AIV
+            export OMP_NUM_THREADS=10
+            export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+            export VLLM_RPC_TIMEOUT=3600000
+            export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
+            export HCCL_EXEC_TIMEOUT=3600
+            export HCCL_CONNECT_TIMEOUT=1200
+            export VLLM_ENGINE_READY_TIMEOUT_S=3600
+
+            vllm serve "$MODEL_PATH" \
+                --host 0.0.0.0 \
+                --port 7800 \
+                --served-model-name dsv4 \
+                --max-model-len 131072 \
+                --max-num-batched-tokens 8192 \
+                --gpu-memory-utilization 0.9 \
+                --max-num-seqs 128 \
+                --data-parallel-size 1 \
+                --tensor-parallel-size 8 \
+                --enable-expert-parallel \
+                --tokenizer-mode deepseek_v4 \
+                --tool-call-parser deepseek_v4 \
+                --enable-auto-tool-choice \
+                --reasoning-parser deepseek_v4 \
+                --no-disable-hybrid-kv-cache-manager \
+                --model-loader-extra-config '{"enable_multithread_load":true,"num_threads":128}' \
+                --quantization ascend \
+                --block-size 128 \
+                --attention_config.indexer_kv_dtype int8 \
+                --speculative-config '{"method":"dspark","num_speculative_tokens":7,"enforce_eager":true}' \
+                --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+                --enable-prefix-caching \
+                --kv-transfer-config '{
+                    "kv_connector": "UCMConnector",
+                    "kv_connector_module_path": "ucm.integration.vllm.v2.ucm_connector",
+                    "kv_role": "kv_both",
+                    "kv_load_failure_policy": "fail",
+                    "kv_connector_extra_config": {
+                        "UCM_CONFIG_FILE": "/workspace/ucm_config_v2.yaml"
+                    }
+                }'
+            ```
+
+        `--kv-transfer-config` 用于将 vLLM 接入 UCM，并指定上一步创建的配置文件：
+
+        | 字段 | 作用 |
+        | --- | --- |
+        | `kv_connector` | 选择 `UCMConnector`。 |
+        | `kv_connector_module_path` | Connector v1 使用 `ucm.integration.vllm.ucm_connector`，Connector v2 使用 `ucm.integration.vllm.v2.ucm_connector`。 |
+        | `kv_role` | `kv_both` 同时启用缓存加载和保存。 |
+        | `kv_connector_extra_config.UCM_CONFIG_FILE` | 指向 `/workspace/ucm_config_example.yaml`（v1）或 `/workspace/ucm_config_v2.yaml`（v2）。 |
+
+        <h3>4. 调用 API</h3>
+
+        服务就绪后，打开**第二个宿主机终端**：
+
+        ```bash
+        curl --fail http://127.0.0.1:7800/health
+        curl --fail http://127.0.0.1:7800/v1/models
+
+        curl --fail-with-body http://127.0.0.1:7800/v1/chat/completions \
+            -H 'Content-Type: application/json' \
+            -d '{
+                "model": "dsv4",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "Explain the role of KV cache in large language model inference."
+                    }
+                ],
+                "max_completion_tokens": 1024,
+                "temperature": 0
+            }'
+        ```
+
+        预期返回 HTTP 200，模型列表包含 `dsv4`，Chat Completions 响应包含 `choices` 字段。
+
+    === "DeepSeek-V4-Flash-0731-w8a8（2P2D）"
 
         本节使用预构建 Docker 镜像，在 Atlas 800 A2 上通过 vLLM-Ascend 部署 [DeepSeek-V4-Flash-0731-w8a8](https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4-Flash-0731-w8a8) 并接入 UCM。服务以 2P2D PD 分离架构部署在四个 A2 节点（2 Prefill + 2 Decode）。
 
         <h3>1. 启动 Docker 容器</h3>
 
-        将 `MODEL_PATH` 设为本地模型目录，并从[快速开始](../../quick_start/index.md#vllm-ascend)复制支持该模型的 A2 兼容 **UCM 镜像**引用填入 `IMAGE`。在**每个节点**的宿主机执行：
+        将 `MODEL_PATH` 设为本地模型目录，并从[快速开始](../../../quick_start/index.md#vllm-ascend)复制支持该模型的 A2 兼容 **UCM 镜像**引用填入 `IMAGE`。在**每个节点**的宿主机执行：
 
         ```bash
         export MODEL_PATH=/data/weights/DeepSeek-V4-Flash-0731-w8a8
@@ -227,7 +462,7 @@
         - `posix_capacity_gb: 10240` 设置 UCM 可使用的文件系统容量（GiB），预计 KV 缓存用量达到约 70% 时开始垃圾回收。
         - `posix_io_engine: "psync"` 使用同步 I/O 引擎，`posix_data_trans_concurrency: 32` 限制并发传输任务数。
 
-        参数定义见[配置参数](../../../reference/config-parameters.md)。
+        参数定义见[配置参数](../../../../reference/config-parameters.md)。
 
         <h3>3. 启动在线服务</h3>
 
@@ -488,11 +723,13 @@
 
     === "DeepSeek-V4.1-Flash-1017-w4a8"
 
-        本节在单个 Atlas 800 A2 节点（8 卡承载完整权重）上通过 vLLM-Ascend 部署 [DeepSeek-V4.1-Flash-1017-w4a8](https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4.1-Flash-1017-w4a8) 并接入 UCM，与测试时的单机部署方式一致；服务参数参考 [官方指南](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/DeepSeek-V4.1-Flash.html)。
+        <span id="a2-deepseek-v4-1-flash-1017"></span>
+
+        本节在单个 Atlas 800 A2 节点（8 卡承载完整权重）上通过 vLLM-Ascend 部署 [DeepSeek-V4.1-Flash-1017-w4a8](https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4.1-Flash-1017-w4a8) 并接入 UCM（同时提供 Connector v1 与 Connector v2 配置），与测试时的单机部署方式一致；服务参数参考 [官方指南](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/DeepSeek-V4.1-Flash.html)。
 
         <h3>1. 启动 Docker 容器</h3>
 
-        将 `MODEL_PATH` 设为本地模型目录，并从[快速开始](../../quick_start/index.md#vllm-ascend)复制支持该模型的 A2 兼容 **UCM 镜像**引用填入 `IMAGE`。在**宿主机**执行：
+        将 `MODEL_PATH` 设为本地模型目录，并从[快速开始](../../../quick_start/index.md#vllm-ascend)复制支持该模型的 A2 兼容 **UCM 镜像**引用填入 `IMAGE`。在**宿主机**执行：
 
         ```bash
         export MODEL_PATH=/data/weights/DeepSeek-V4.1-Flash-1017-w4a8
@@ -535,102 +772,183 @@
 
         <h3>2. 配置 UCM</h3>
 
-        在**容器内**执行，创建 `/workspace/ucm_config_example.yaml`：
+        在**容器内**执行，按所用连接器版本创建 UCM 配置文件：
 
-        ```bash
-        cat > /workspace/ucm_config_example.yaml <<'EOF'
-        ucm_connectors:
-          - ucm_connector_name: "UcmPipelineStore"
-            ucm_connector_config:
-              store_pipeline: "Cache|Posix"
-              storage_backends: "/data/ucm/cache"
-              posix_capacity_gb: 10240
-              posix_io_engine: "psync"
-              posix_data_trans_concurrency: 32
-        EOF
-        ```
+        === "Connector v1"
+
+            ```bash
+            cat > /workspace/ucm_config_example.yaml <<'EOF'
+            ucm_connectors:
+              - ucm_connector_name: "UcmPipelineStore"
+                ucm_connector_config:
+                  store_pipeline: "Cache|Posix"
+                  storage_backends: "/data/ucm/cache"
+                  posix_capacity_gb: 10240
+                  posix_io_engine: "psync"
+                  posix_data_trans_concurrency: 32
+            EOF
+            ```
+
+        === "Connector v2"
+
+            ```bash
+            cat > /workspace/ucm_config_v2.yaml <<'EOF'
+            ucm_connectors:
+              - ucm_connector_name: "UCMConnectorV2"
+                ucm_connector_config:
+                  store_pipeline: "Cache|Posix"
+                  cache_buffer_capacity_gb: 128
+                  storage_backends: "/data/ucm/cache"
+                  posix_capacity_gb: 10240
+                  posix_io_engine: "psync"
+            EOF
+            ```
 
         - `Cache|Posix` 通过主机内存传输 KV 数据，并将其持久化到 `/data/ucm/cache`。
         - `posix_capacity_gb: 10240` 设置 UCM 可使用的文件系统容量（GiB），预计 KV 缓存用量达到约 70% 时开始垃圾回收。
-        - `posix_io_engine: "psync"` 使用同步 I/O 引擎，`posix_data_trans_concurrency: 32` 限制并发传输任务数。
+        - `posix_io_engine: "psync"` 使用同步 I/O 引擎；Connector v1 使用 `posix_data_trans_concurrency: 32` 限制并发传输任务数，Connector v2 使用 `cache_buffer_capacity_gb: 128` 配置主机内存缓存容量（GiB）。
 
-        参数定义见[配置参数](../../../reference/config-parameters.md)。
+        参数定义见[配置参数](../../../../reference/config-parameters.md)。
 
         <h3>3. 启动在线服务</h3>
 
         在**容器内**执行：
 
-        ```bash
-        export MODEL_PATH=/data/weights/DeepSeek-V4.1-Flash-1017-w4a8
-        export ENABLE_UCM_PATCH=1
-        export UCM_LOG_PATH=/data/ucm/log
-        export UC_LOGGER_LEVEL=info
+        === "Connector v1"
 
-        nic_name="<NIC_NAME>"
-        local_ip="<LOCAL_IP>"
+            ```bash
+            export MODEL_PATH=/data/weights/DeepSeek-V4.1-Flash-1017-w4a8
+            export ENABLE_UCM_PATCH=1
+            export UCM_LOG_PATH=/data/ucm/log
+            export UC_LOGGER_LEVEL=info
 
-        export HCCL_IF_IP="$local_ip"
-        export GLOO_SOCKET_IFNAME="$nic_name"
-        export TP_SOCKET_IFNAME="$nic_name"
-        export HCCL_SOCKET_IFNAME="$nic_name"
-        export HCCL_BUFFSIZE=1024
-        export HCCL_CONNECT_TIMEOUT=1200
-        export HCCL_INTRA_ROCE_ENABLE=1
-        export VLLM_ENGINE_READY_TIMEOUT_S=36000
-        export VLLM_USE_V2_MODEL_RUNNER=1
-        export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-        export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+            nic_name="<NIC_NAME>"
+            local_ip="<LOCAL_IP>"
 
-        vllm serve "$MODEL_PATH" \
-            --host 0.0.0.0 \
-            --port 7800 \
-            --data-parallel-size 1 \
-            --tensor-parallel-size 8 \
-            --enable-expert-parallel \
-            --seed 1024 \
-            --served-model-name dsv41 \
-            --max-model-len 1048576 \
-            --max-num-batched-tokens 8192 \
-            --max-num-seqs 32 \
-            --async-scheduling \
-            --block-size 128 \
-            --enable-prefix-caching \
-            --trust-remote-code \
-            --tokenizer-mode deepseek_v41 \
-            --reasoning-parser deepseek_v41 \
-            --tool-call-parser deepseek_v41 \
-            --enable-auto-tool-choice \
-            --safetensors-load-strategy lazy \
-            --gpu-memory-utilization 0.9 \
-            --quantization ascend \
-            --speculative-config '{"num_speculative_tokens":5,"method":"dspark","enforce_eager":true}' \
-            --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
-            --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
-            --additional-config '{
-                "ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":false},
-                "enable_cpu_binding":true,
-                "enable_flashcomm1":true,
-                "enable_shared_expert_dp":true
-            }' \
-            --kv-transfer-config '{
-                "kv_connector": "UCMConnector",
-                "kv_connector_module_path": "ucm.integration.vllm.ucm_connector",
-                "kv_role": "kv_both",
-                "kv_connector_extra_config": {
-                    "UCM_CONFIG_FILE": "/workspace/ucm_config_example.yaml"
-                }
-            }'
+            export HCCL_IF_IP="$local_ip"
+            export GLOO_SOCKET_IFNAME="$nic_name"
+            export TP_SOCKET_IFNAME="$nic_name"
+            export HCCL_SOCKET_IFNAME="$nic_name"
+            export HCCL_BUFFSIZE=1024
+            export HCCL_CONNECT_TIMEOUT=1200
+            export HCCL_INTRA_ROCE_ENABLE=1
+            export VLLM_ENGINE_READY_TIMEOUT_S=36000
+            export VLLM_USE_V2_MODEL_RUNNER=1
+            export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+            export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 
-        ```
+            vllm serve "$MODEL_PATH" \
+                --host 0.0.0.0 \
+                --port 7800 \
+                --data-parallel-size 1 \
+                --tensor-parallel-size 8 \
+                --enable-expert-parallel \
+                --seed 1024 \
+                --served-model-name dsv41 \
+                --max-model-len 1048576 \
+                --max-num-batched-tokens 8192 \
+                --max-num-seqs 32 \
+                --async-scheduling \
+                --block-size 128 \
+                --enable-prefix-caching \
+                --trust-remote-code \
+                --tokenizer-mode deepseek_v41 \
+                --reasoning-parser deepseek_v41 \
+                --tool-call-parser deepseek_v41 \
+                --enable-auto-tool-choice \
+                --safetensors-load-strategy lazy \
+                --gpu-memory-utilization 0.9 \
+                --quantization ascend \
+                --speculative-config '{"num_speculative_tokens":5,"method":"dspark","enforce_eager":true}' \
+                --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+                --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
+                --additional-config '{
+                    "ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":false},
+                    "enable_cpu_binding":true,
+                    "enable_flashcomm1":true,
+                    "enable_shared_expert_dp":true
+                }' \
+                --kv-transfer-config '{
+                    "kv_connector": "UCMConnector",
+                    "kv_connector_module_path": "ucm.integration.vllm.ucm_connector",
+                    "kv_role": "kv_both",
+                    "kv_connector_extra_config": {
+                        "UCM_CONFIG_FILE": "/workspace/ucm_config_example.yaml"
+                    }
+                }'
+            ```
+
+        === "Connector v2"
+
+            ```bash
+            export MODEL_PATH=/data/weights/DeepSeek-V4.1-Flash-1017-w4a8
+            export ENABLE_UCM_PATCH=1
+            export UCM_LOG_PATH=/data/ucm/log
+            export UC_LOGGER_LEVEL=info
+
+            export VLLM_USE_V2_MODEL_RUNNER=1
+            export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+            export HCCL_BUFFSIZE=1024
+            export HCCL_CONNECT_TIMEOUT=1200
+            export HCCL_EXEC_TIMEOUT=3600
+            export HCCL_OP_EXPANSION_MODE=AIV
+            export TASK_QUEUE_ENABLE=1
+            export OMP_NUM_THREADS=10
+            export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+            export VLLM_ENGINE_READY_TIMEOUT_S=36000
+            export VLLM_RPC_TIMEOUT=3600000
+            export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
+
+            vllm serve "$MODEL_PATH" \
+                --host 0.0.0.0 \
+                --port 7800 \
+                --data-parallel-size 1 \
+                --tensor-parallel-size 8 \
+                --enable-expert-parallel \
+                --seed 1024 \
+                --served-model-name dsv41 \
+                --max-model-len 131072 \
+                --max-num-batched-tokens 8192 \
+                --max-num-seqs 128 \
+                --async-scheduling \
+                --block-size 128 \
+                --enable-prefix-caching \
+                --trust-remote-code \
+                --tokenizer-mode deepseek_v41 \
+                --reasoning-parser deepseek_v41 \
+                --tool-call-parser deepseek_v41 \
+                --enable-auto-tool-choice \
+                --model-loader-extra-config '{"enable_multithread_load":true,"num_threads":128}' \
+                --gpu-memory-utilization 0.9 \
+                --quantization ascend \
+                --speculative-config '{"num_speculative_tokens":5,"method":"dspark","enforce_eager":true}' \
+                --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+                --engram-config '{"cpu_offload":true,"dp_shared_memory":false}' \
+                --additional-config '{
+                    "ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":false},
+                    "enable_cpu_binding":true,
+                    "enable_flashcomm1":true,
+                    "enable_shared_expert_dp":true
+                }' \
+                --kv-transfer-config '{
+                    "kv_connector": "UCMConnector",
+                    "kv_connector_module_path": "ucm.integration.vllm.v2.ucm_connector",
+                    "kv_role": "kv_both",
+                    "kv_load_failure_policy": "fail",
+                    "kv_connector_extra_config": {
+                        "UCM_CONFIG_FILE": "/workspace/ucm_config_v2.yaml"
+                    }
+                }'
+            ```
 
         `--kv-transfer-config` 用于将 vLLM 接入 UCM，并指定上一步创建的配置文件：
 
         | 字段 | 作用 |
         | --- | --- |
         | `kv_connector` | 选择 `UCMConnector`。 |
-        | `kv_connector_module_path` | 指定 Connector 模块：`ucm.integration.vllm.ucm_connector`。 |
+        | `kv_connector_module_path` | Connector v1 使用 `ucm.integration.vllm.ucm_connector`，Connector v2 使用 `ucm.integration.vllm.v2.ucm_connector`。 |
         | `kv_role` | `kv_both` 同时启用缓存加载和保存。 |
-        | `kv_connector_extra_config.UCM_CONFIG_FILE` | 指向 `/workspace/ucm_config_example.yaml`。 |
+        | `kv_connector_extra_config.UCM_CONFIG_FILE` | 指向 `/workspace/ucm_config_example.yaml`（v1）或 `/workspace/ucm_config_v2.yaml`（v2）。 |
 
         <h3>4. 调用 API</h3>
 
@@ -679,7 +997,7 @@
 
         <h3>1. 启动 Docker 容器</h2>
 
-        将 `MODEL_PATH` 设为本地模型目录，从[快速开始](../../quick_start/index.md#vllm-ascend)复制支持 DeepSeek V4.1 的 A3 兼容 **UCM 镜像**地址到 `IMAGE`，在**宿主机**执行：
+        将 `MODEL_PATH` 设为本地模型目录，从[快速开始](../../../quick_start/index.md#vllm-ascend)复制支持 DeepSeek V4.1 的 A3 兼容 **UCM 镜像**地址到 `IMAGE`，在**宿主机**执行：
 
         ```bash
         export MODEL_PATH=/data/weights/DeepSeek-V4.1-Flash-1017-w4a8
@@ -749,7 +1067,7 @@
         - `posix_capacity_gb: 10240` 设置 UCM 可使用的文件系统容量（GiB），预计 KV 缓存用量达到约 70% 时开始垃圾回收。
         - `posix_io_engine: "psync"` 使用同步 I/O 引擎，`posix_data_trans_concurrency: 32` 限制并发传输任务数。
 
-        参数定义见[配置参数](../../../reference/config-parameters.md)。
+        参数定义见[配置参数](../../../../reference/config-parameters.md)。
 
         <h3>3. 启动在线服务</h2>
 
@@ -852,7 +1170,7 @@
 
         <h3>1. 启动 Docker 容器</h3>
 
-        将 `MODEL_PATH` 设为本地模型目录，并从[快速开始](../../quick_start/index.md#vllm-ascend)复制支持该模型的 A3 兼容 **UCM 镜像**引用填入 `IMAGE`。在**宿主机**执行：
+        将 `MODEL_PATH` 设为本地模型目录，并从[快速开始](../../../quick_start/index.md#vllm-ascend)复制支持该模型的 A3 兼容 **UCM 镜像**引用填入 `IMAGE`。在**宿主机**执行：
 
         ```bash
         export MODEL_PATH=/data/weights/DeepSeek-V4-Flash-w8a8-mtp
@@ -922,7 +1240,7 @@
         - `posix_capacity_gb: 10240` 设置 UCM 可使用的文件系统容量（GiB），预计 KV 缓存用量达到约 70% 时开始垃圾回收。
         - `posix_io_engine: "psync"` 使用同步 I/O 引擎，`posix_data_trans_concurrency: 32` 限制并发传输任务数。
 
-        参数定义见[配置参数](../../../reference/config-parameters.md)。
+        参数定义见[配置参数](../../../../reference/config-parameters.md)。
 
         <h3>3. 启动在线服务</h3>
 
@@ -1073,7 +1391,7 @@
             - `posix_capacity_gb: 10240` 设置 UCM 可使用的文件系统容量（GiB），预计 KV 缓存用量达到约 70% 时开始垃圾回收。
             - `posix_io_engine: "psync"` 使用同步 I/O 引擎，`posix_data_trans_concurrency: 32` 限制并发传输任务数。
 
-            参数定义见[配置参数](../../../reference/config-parameters.md)。
+            参数定义见[配置参数](../../../../reference/config-parameters.md)。
 
             <h3>3. 启动在线服务</h2>
 
@@ -1297,7 +1615,7 @@
                 }'
             ```
 
-            响应应包含 `choices`。按[验证外部缓存](../../observability/verify-cache.md)检查 UCM 命中。
+            响应应包含 `choices`。按[验证外部缓存](../../../observability/verify-cache.md)检查 UCM 命中。
 
     === "DeepSeek-V4-Flash-0731"
 
@@ -1357,7 +1675,7 @@
             - `posix_capacity_gb: 10240` 设置 UCM 可使用的文件系统容量（GiB），预计 KV 缓存用量达到约 70% 时开始垃圾回收。
             - `posix_io_engine: "psync"` 使用同步 I/O 引擎，`posix_data_trans_concurrency: 32` 限制并发传输任务数。
 
-            参数定义见[配置参数](../../../reference/config-parameters.md)。
+            参数定义见[配置参数](../../../../reference/config-parameters.md)。
 
             <h3>3. 启动在线服务</h3>
 
@@ -1592,7 +1910,7 @@
                 }'
             ```
 
-            响应应包含 `choices`。按[验证外部缓存](../../observability/verify-cache.md)检查 UCM 命中。
+            响应应包含 `choices`。按[验证外部缓存](../../../observability/verify-cache.md)检查 UCM 命中。
 
     === "DeepSeek-V4.1-Flash"
 
@@ -1650,7 +1968,7 @@
         - `posix_capacity_gb: 10240` 设置 UCM 可使用的文件系统容量（GiB），预计 KV 缓存用量达到约 70% 时开始垃圾回收。
         - `posix_io_engine: "psync"` 使用同步 I/O 引擎，`posix_data_trans_concurrency: 32` 限制并发传输任务数。
 
-        参数定义见[配置参数](../../../reference/config-parameters.md)。
+        参数定义见[配置参数](../../../../reference/config-parameters.md)。
 
         <h3>3. 启动在线服务</h3>
 
@@ -1886,7 +2204,7 @@
 
         <h3>1. 启动 Docker 容器</h3>
 
-        将 `MODEL_PATH` 设为本地模型目录，从[快速开始](../../quick_start/index.md#vllm)复制支持该模型和 H100 的 CUDA **UCM 镜像**地址到 `IMAGE`，在**宿主机**执行：
+        将 `MODEL_PATH` 设为本地模型目录，从[快速开始](../../../quick_start/index.md#vllm)复制支持该模型和 H100 的 CUDA **UCM 镜像**地址到 `IMAGE`，在**宿主机**执行：
 
         ```bash
         export MODEL_PATH=/mnt/model/DeepSeek-V4-Flash-0731
@@ -1931,7 +2249,7 @@
         - `posix_capacity_gb: 10240` 设置 UCM 可使用的文件系统容量（GiB），预计 KV 缓存用量达到约 70% 时开始垃圾回收。
         - `posix_io_engine: "psync"` 使用同步 I/O 引擎，`posix_data_trans_concurrency: 128` 限制并发传输任务数。
 
-        参数定义见[配置参数](../../../reference/config-parameters.md)。
+        参数定义见[配置参数](../../../../reference/config-parameters.md)。
 
         <h3>3. 启动在线服务</h3>
 
@@ -2011,7 +2329,7 @@
 
         <h3>1. 启动 Docker 容器</h3>
 
-        将 `MODEL_PATH` 设为本地模型目录，从[快速开始](../../quick_start/index.md#vllm)复制支持该模型和 H100 的 CUDA **UCM 镜像**地址到 `IMAGE`，在**宿主机**执行：
+        将 `MODEL_PATH` 设为本地模型目录，从[快速开始](../../../quick_start/index.md#vllm)复制支持该模型和 H100 的 CUDA **UCM 镜像**地址到 `IMAGE`，在**宿主机**执行：
 
         ```bash
         export MODEL_PATH=/mnt/model/DeepSeek-V4.1-Flash-1017
@@ -2056,7 +2374,7 @@
         - `posix_capacity_gb: 10240` 设置 UCM 可使用的文件系统容量（GiB），预计 KV 缓存用量达到约 70% 时开始垃圾回收。
         - `posix_io_engine: "psync"` 使用同步 I/O 引擎，`posix_data_trans_concurrency: 128` 限制并发传输任务数。
 
-        参数定义见[配置参数](../../../reference/config-parameters.md)。
+        参数定义见[配置参数](../../../../reference/config-parameters.md)。
 
         <h3>3. 启动在线服务</h3>
 

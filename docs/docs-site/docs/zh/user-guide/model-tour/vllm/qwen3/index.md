@@ -6,7 +6,7 @@
 
     ## 1. 启动 Docker 容器
 
-    将 `MODEL_PATH` 设为本地模型目录，从[快速开始](../../quick_start/index.md#vllm-ascend)复制 A2 兼容的 **UCM 镜像**地址到 `IMAGE`，在**宿主机**执行：
+    将 `MODEL_PATH` 设为本地模型目录，从[快速开始](../../../quick_start/index.md#vllm-ascend)复制 A2 兼容的 **UCM 镜像**地址到 `IMAGE`，在**宿主机**执行：
 
     ```bash
     export MODEL_PATH=/data/weights/Qwen3.8-27B-w8a8
@@ -68,7 +68,7 @@
     - `posix_io_engine: "psync"` 使用同步 I/O 引擎，`posix_data_trans_concurrency: 32` 限制并发传输任务数。
     - Qwen3.8 使用混合注意力布局。UCM 恢复前缀时需要同时恢复注意力 KV 和对应的循环状态。请保持混合 KV Cache 管理器开启，并在下方启动命令中设置 `--mamba-cache-mode align`。
 
-    参数定义和默认值见[配置参数](../../../reference/config-parameters.md)。
+    参数定义和默认值见[配置参数](../../../../reference/config-parameters.md)。
 
     ## 3. 启动在线服务
 
@@ -153,7 +153,7 @@
 
     <h2>1. 启动 Docker 容器</h2>
 
-    将 `MODEL_PATH` 设为本地模型目录，从[快速开始](../../quick_start/index.md#vllm-ascend)复制 A3 兼容的 **UCM 镜像**地址到 `IMAGE`，在**宿主机**执行：
+    将 `MODEL_PATH` 设为本地模型目录，从[快速开始](../../../quick_start/index.md#vllm-ascend)复制 A3 兼容的 **UCM 镜像**地址到 `IMAGE`，在**宿主机**执行：
 
     ```bash
     export MODEL_PATH=/data/weights/Qwen3.8-27B-w8a8
@@ -223,7 +223,7 @@
     - `posix_io_engine: "psync"` 使用同步 I/O 引擎，`posix_data_trans_concurrency: 32` 限制并发传输任务数。
     - Qwen3.8 使用混合注意力布局。UCM 恢复前缀时需要同时恢复注意力 KV 和对应的循环状态。请保持混合 KV Cache 管理器开启，并在下方启动命令中设置 `--mamba-cache-mode align`。
 
-    参数定义和默认值见[配置参数](../../../reference/config-parameters.md)。
+    参数定义和默认值见[配置参数](../../../../reference/config-parameters.md)。
 
     <h2>3. 启动在线服务</h2>
 
@@ -308,7 +308,7 @@
 
     <h2>1. 启动 Docker 容器</h2>
 
-    将 `MODEL_PATH` 设为本地模型目录。[快速开始](../../quick_start/index.md#vllm-ascend)的选择器不列出 A5，因此 `IMAGE` 直接使用 UCM v0.11.0rc1 发布的 A5 **UCM 镜像**，在**宿主机**执行：
+    将 `MODEL_PATH` 设为本地模型目录。[快速开始](../../../quick_start/index.md#vllm-ascend)的选择器不列出 A5，因此 `IMAGE` 直接使用 UCM v0.11.0rc1 发布的 A5 **UCM 镜像**，在**宿主机**执行：
 
     ```bash
     export MODEL_PATH=/data/weights/Qwen3.8-27B-w8a8c8-mxfp8
@@ -360,7 +360,7 @@
     - `posix_io_engine: "psync"` 使用同步 I/O 引擎，`posix_data_trans_concurrency: 32` 限制并发传输任务数。
     - Qwen3.8 使用混合注意力布局。UCM 恢复前缀时需要同时恢复注意力 KV 和对应的循环状态。请保持混合 KV Cache 管理器开启，并在下方启动命令中设置 `--mamba-cache-mode align`。
 
-    参数定义与默认值见[配置参数](../../../reference/config-parameters.md)。
+    参数定义与默认值见[配置参数](../../../../reference/config-parameters.md)。
 
     <h2>3. 启动在线服务</h2>
 
@@ -449,7 +449,7 @@
 
     <h2>1. 启动 Docker 容器</h2>
 
-    将 `MODEL_PATH` 设为本地模型目录，从[快速开始](../../quick_start/index.md#vllm)复制支持该模型和 H100 的 CUDA **UCM 镜像**地址到 `IMAGE`，在**宿主机**执行：
+    将 `MODEL_PATH` 设为本地模型目录，从[快速开始](../../../quick_start/index.md#vllm)复制支持该模型和 H100 的 CUDA **UCM 镜像**地址到 `IMAGE`，在**宿主机**执行：
 
     ```bash
     export MODEL_PATH=/data/weights/Qwen3.8-27B
@@ -494,7 +494,7 @@
     - `posix_capacity_gb: 10240` 设置 UCM 可使用的文件系统容量（GiB），预计 KV 缓存用量达到约 70% 时开始垃圾回收。
     - `posix_io_engine: "psync"` 使用同步 I/O 引擎，`posix_data_trans_concurrency: 32` 限制并发传输任务数。
 
-    参数定义见[配置参数](../../../reference/config-parameters.md)。
+    参数定义见[配置参数](../../../../reference/config-parameters.md)。
 
     <h2>3. 启动在线服务</h2>
 
