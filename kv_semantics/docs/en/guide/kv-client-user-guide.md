@@ -252,7 +252,7 @@ Applications allocate and own buffers; registration does not allocate payload me
 | `KVBuffer.offset` | Remote offset within the ASU value, not a local region offset |
 | `KVBuffer.mrKey` | Filled from the registration handle by the client; callers should not set it |
 | Memory range | Each entry must lie entirely within its registered region; handles cannot cross clients |
-| Alignment | Device addresses, lengths, and offsets must follow 512-byte protocol alignment; length must be nonzero and fit actual allocation |
+| Alignment | Only the remote offset sent to ASU (`KVBuffer.offset` after any model offset mapping) must be 512-byte aligned. The local buffer address (`buffer.region.addr`) and transfer length (`buffer.region.size`) need no 512-byte alignment. The transfer length must be nonzero and must fit within the actual buffer capacity. |
 | Unregistration | `UnregisterRegions()` does not wait for in-flight tasks; finish all referencing tasks first |
 
 **Buffers can be reclaimed or reused after a timeout returns.** The Client/Server protocol guarantees no subsequent remote reads or writes to that task's memory. No extra polling or retention until shutdown is needed. If other tasks reference the same region, finish those tasks before unregistering it.
@@ -582,7 +582,7 @@ export UC_LOGGER_LEVEL=debug
 | `TIMEOUT` | Task wait, transport, send timeout | Check request receipt and completion; TaskId is removed, so do not wait again |
 | `PARTIAL_FAILED` | `entryStatus[i]` against original input | Distinguish actual failures, server results, and undispatched `CANCELED` entries |
 | `BUFFER_NOT_REGISTERED` | Handle owner, address coverage | Register with this client, use the right device, avoid early unregistration |
-| `BUFFER_NOT_SUPPORTED` / `INVALID_ARGUMENT` | Type, length, alignment, nonzero key | Follow protocol limits and actual allocation capacity |
+| `BUFFER_NOT_SUPPORTED` / `INVALID_ARGUMENT` | Memory type, transfer length, 512-byte alignment of the remote offset (`KVBuffer.offset`), nonzero key | Follow protocol limits and keep the declared length within the actual buffer capacity |
 | Read misses after Store | Keys, namespaces, membership, routing | Check worker consistency and string versus binary namespace sources |
 | FAKE consistency failure | Immediate completion, directory, seed, size | Disable immediate completion; use matching storage and generation settings |
 | View changes ineffective | Refresh logs, versions, new-node settings | File edits do not trigger refresh; reinitialize for existing-node address changes |
