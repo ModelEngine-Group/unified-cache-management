@@ -134,6 +134,11 @@ class UcmDirectLinker(UnifiedCacheLinker):
     created from the UCM configuration.
     """
 
+    _attn_cp_rank = 0
+
+    _layer_split_enabled = False
+    _owned_layers: tuple[int, ...]
+
     def __init__(
         self,
         server_args: Any,
@@ -152,12 +157,28 @@ class UcmDirectLinker(UnifiedCacheLinker):
         self._kv_allocator = params.token_to_kv_pool_allocator
         kvcache = self._kv_allocator.get_kvcache()
         self._kv_cache = kvcache
-        self.pool_group = resolve_hybrid_device_pool_group(
-            kvcache=kvcache,
-            page_size=self.page_size,
-            params=params,
-            components=components,
-        )
+        self._layer_split_enabled = bool(getattr(kvcache, "layer_shard_enabled", False))
+        if self._layer_split_enabled:
+            from ucm.integration.sglang.dsa_layer_split import build_device_pool_group
+
+            if kvcache.start_layer != 0:
+                raise ValueError(
+                    "UCM DSA layer split requires zero-based model layers."
+                )
+            if getattr(params, "mtp_draft_device_pools", ()):
+                raise ValueError("UCM DSA layer split cannot transfer MTP draft pools.")
+            start, end = kvcache._owned_local_layer_range()
+            self._owned_layers = tuple(range(start, end))
+            self.pool_group = build_device_pool_group(
+                kvcache, self.page_size, self._owned_layers
+            )
+        else:
+            self.pool_group = resolve_hybrid_device_pool_group(
+                kvcache=kvcache,
+                page_size=self.page_size,
+                params=params,
+                components=components,
+            )
         self.pools = self.pool_group.entry_map
         self.num_layers = self.pool_group.num_layers
         self._bundles = self._build_pool_bundles()
@@ -186,6 +207,10 @@ class UcmDirectLinker(UnifiedCacheLinker):
         ] = Queue()
         self._offload_results = Queue()
         self._lookup_progress: OrderedDict[str, _LookupProgress] = OrderedDict()
+        self._lookup_queue: Queue[
+            tuple[Future[list[int]], str, list[PoolTransfer]] | None
+        ] = Queue()
+        self._lookup_thread: threading.Thread | None = None
 
         self._tp_rank = 0
         parallel = get_parallel()
@@ -206,7 +231,22 @@ class UcmDirectLinker(UnifiedCacheLinker):
             self._init_metrics(params, extra_config)
             self.adapter.register_device_pools(self._pool_metadata())
             self._select_store_ranks(tp_group, self._attn_cp_size)
-            self.layer_done_counter = LayerWiseLoadCounter(self.num_layers)
+            if not self._layer_split_enabled:
+                self.layer_done_counter = LayerWiseLoadCounter(self.num_layers)
+            else:
+                from ucm.integration.sglang.dsa_layer_split import (
+                    DsaLayerSplitLoadCounter,
+                )
+
+                self.layer_done_counter = DsaLayerSplitLoadCounter(
+                    kvcache, self._owned_layers
+                )
+                logger.info(
+                    "UCM DSA layer split: cp_rank=%d/%d owned_layers=%s",
+                    params.attn_cp_rank,
+                    params.attn_cp_size,
+                    self._owned_layers,
+                )
             if PoolName.MAMBA in self.pools:
                 register = getattr(
                     params.req_to_token_pool, "register_layer_transfer_counter", None
@@ -232,10 +272,18 @@ class UcmDirectLinker(UnifiedCacheLinker):
                 daemon=True,
                 name=f"ucm-offload-tp{self._tp_rank}",
             )
+            if self._async_lookup_enabled():
+                self._lookup_thread = threading.Thread(
+                    target=self._lookup_worker,
+                    daemon=True,
+                    name=f"ucm-lookup-tp{self._tp_rank}",
+                )
+                self._lookup_thread.start()
             self._load_thread.start()
             self._offload_thread.start()
         except Exception:
             for thread_name, queue in (
+                ("_lookup_thread", self._lookup_queue),
                 ("_load_thread", self._load_queue),
                 ("_offload_thread", self._offload_queue),
             ):
@@ -256,6 +304,28 @@ class UcmDirectLinker(UnifiedCacheLinker):
                 self.pool_group.rank_replicated,
             )
             raise
+
+    def _async_lookup_enabled(self) -> bool:
+        # Older SGLang releases lack the async option and its config helpers.
+        if not hasattr(UnifiedCacheLinker, "prefetch_async_lookup"):
+            return False
+
+        from sglang.srt.mem_cache.unified_cache.linker_config import (
+            parse_linker_load_options,
+        )
+        from sglang.srt.mem_cache.unified_cache.linker_factory import (
+            get_startup_linker_config,
+        )
+
+        # The dynamic factory assigns these options only after construction.
+        load_mode, _, async_lookup, _ = parse_linker_load_options(
+            get_startup_linker_config()
+        )
+        if load_mode is None:
+            load_mode = self.load_mode
+        if async_lookup is None:
+            async_lookup = self.prefetch_async_lookup
+        return load_mode == "prefetch" and async_lookup
 
     def _init_metrics(self, params, extra_config):
         launch_config = dict(getattr(self.adapter, "launch_config", {}))
@@ -369,7 +439,20 @@ class UcmDirectLinker(UnifiedCacheLinker):
             "attn_cp_size": params.attn_cp_size,
             "rank_replicated": self.pool_group.rank_replicated,
             "device_id": int(device_module.current_device()),
+            "layer_split_enabled": self._layer_split_enabled,
         }
+        if self._layer_split_enabled:
+            if (
+                set(self.pools) != {PoolName.KV, PoolName.INDEXER}
+                or len(self._bundles) != 1
+                or len(self._bundles[0].tensor_size_list) != 2
+            ):
+                raise ValueError(
+                    "UCM DSA layer split requires uniform KV and Indexer shards."
+                )
+            bundle = self._bundles[0]
+            identity["num_layers"] = self.num_layers
+            identity["tensor_size_list"] = bundle.tensor_size_list
         return UcmDirectStoreAdapter.from_config(extra_config or {}, identity)
 
     def _pool_metadata(self) -> list[UcmPoolMetadata]:
@@ -456,7 +539,11 @@ class UcmDirectLinker(UnifiedCacheLinker):
                 by_schema.setdefault(schema, []).append(layer)
             for tensor_sizes, schema_layers in sorted(by_schema.items()):
                 shard_size = sum(tensor_sizes)
-                name = _pool_group_name(pool_names, shard_size, len(schema_layers))
+                # LayerSplit ranks share a full-model block but register local layers.
+                shard_count = (
+                    self.num_layers if self._layer_split_enabled else len(schema_layers)
+                )
+                name = _pool_group_name(pool_names, shard_size, shard_count)
                 bundles.append(
                     _PoolBundle(
                         name,
@@ -704,8 +791,40 @@ class UcmDirectLinker(UnifiedCacheLinker):
     def _expand(self, transfers: list[PoolTransfer], **kwargs) -> list[PoolTransfer]:
         return self.pool_group.resolve_transfers(transfers, **kwargs)
 
+    def submit_lookup(
+        self, rid: str, transfers: list[PoolTransfer], peer_hint: object | None = None
+    ) -> Future[list[int]] | None:
+        """Probe the configured UCM store. Peer routing hints are ignored."""
+        if self._closed or self._lookup_thread is None:
+            return None
+        if not self._lookup_thread.is_alive():
+            return None
+        future: Future[list[int]] = Future()
+        self._lookup_queue.put((future, rid, list(transfers)))
+        return future
+
+    def _lookup_worker(self) -> None:
+        while True:
+            task = self._lookup_queue.get()
+            try:
+                if task is None:
+                    return
+                future, rid, transfers = task
+                if not future.set_running_or_notify_cancel():
+                    continue
+                try:
+                    # Only the scheduler owns incremental lookup progress.
+                    result = self.lookup(rid, transfers, track_progress=False)
+                    future.set_result(result)
+                except BaseException as error:
+                    future.set_exception(error)
+            finally:
+                self._lookup_queue.task_done()
+
     @_record_interface_duration
-    def lookup(self, rid: str, transfers: list[PoolTransfer]) -> list[int]:
+    def lookup(
+        self, rid: str, transfers: list[PoolTransfer], *, track_progress: bool = True
+    ) -> list[int]:
         expanded = self._expand(transfers)
         if not expanded:
             return []
@@ -736,7 +855,7 @@ class UcmDirectLinker(UnifiedCacheLinker):
             )
             for transfer in lookup_transfers
         )
-        previous = self._lookup_progress.get(rid)
+        previous = self._lookup_progress.get(rid) if track_progress else None
         resume_from_pages = 0
         if (
             previous is not None
@@ -781,6 +900,8 @@ class UcmDirectLinker(UnifiedCacheLinker):
                 else:
                     values["lookup_errors_total"] = 1
                 self._record_metrics(**values)
+        if not track_progress:
+            return result
         self._lookup_progress[rid] = _LookupProgress(
             tuple(page_keys), transfer_keys, result[-1] if result else 0
         )
@@ -856,7 +977,13 @@ class UcmDirectLinker(UnifiedCacheLinker):
     def _record_transfer_events(self) -> list[object]:
         record_ready = getattr(self, "record_transfer_ready", None)
         if record_ready is not None:
-            return record_ready().events
+            ready = record_ready()
+            if hasattr(ready, "indices_ready"):
+                events = [ready.indices_ready]
+                if ready.forward_done is not None:
+                    events.append(ready.forward_done)
+                return events
+            return ready.events
 
         # Fall back when this SGLang build has no record_transfer_ready helper.
         indices_ready = device_module.Event()
@@ -920,6 +1047,7 @@ class UcmDirectLinker(UnifiedCacheLinker):
             self._load_results.pop(counter_index, None)
 
     def _load_worker(self) -> None:
+        layer_split = self._layer_split_enabled
         while True:
             task = self._load_queue.get()
             try:
@@ -977,7 +1105,12 @@ class UcmDirectLinker(UnifiedCacheLinker):
                             self._record_metrics(load_ready_layers_total=1)
 
                     try:
-                        for layer in range(self.num_layers):
+                        layers = (
+                            self._owned_layers
+                            if layer_split
+                            else range(self.num_layers)
+                        )
+                        for layer in layers:
                             active_layer = layer
                             start_timing(
                                 timings,
@@ -989,6 +1122,9 @@ class UcmDirectLinker(UnifiedCacheLinker):
                                 layer,
                                 prerequisite_handle=prerequisite_handle,
                             )
+                            if layer_split:
+                                # Submit all owned layers before waiting in model order.
+                                continue
                             while next_complete <= layer:
                                 # complete_layer() pops the layer before
                                 # waiting; tracking it here lets the cleanup
@@ -1000,10 +1136,9 @@ class UcmDirectLinker(UnifiedCacheLinker):
                                 complete_layer(next_complete)
                                 next_complete += 1
 
-                        while next_complete < self.num_layers:
-                            active_layer = next_complete
-                            complete_layer(next_complete)
-                            next_complete += 1
+                        while in_flight:
+                            active_layer = next(iter(in_flight))
+                            complete_layer(active_layer)
                     finally:
                         # A failed submit or wait must not leave prefetched
                         # tasks writing into device slots after this batch ends.
@@ -1058,7 +1193,7 @@ class UcmDirectLinker(UnifiedCacheLinker):
                         task.future.set_result(landed)
                     elif self._requires_load_finish:
                         self._load_results[counter_index].set_result(landed)
-                    else:
+                    elif landed or not layer_split:
                         self._completed_loads.put(list(pending))
             finally:
                 self._load_queue.task_done()
@@ -1276,6 +1411,7 @@ class UcmDirectLinker(UnifiedCacheLinker):
                 return
 
     def reset(self) -> None:
+        self._lookup_queue.join()
         self._lookup_progress.clear()
         self._record_metrics(load_cancelled_requests_total=len(self._pending_loads))
         self._pending_loads.clear()
@@ -1296,8 +1432,13 @@ class UcmDirectLinker(UnifiedCacheLinker):
             self.adapter.close()
         finally:
             shutdown_metrics_logger(self._metrics_logger)
+            if self._layer_split_enabled:
+                self.layer_done_counter.close()
 
     def _stop_workers(self) -> None:
+        if self._lookup_thread is not None:
+            self._lookup_queue.put(None)
+            self._lookup_thread.join()
         self._load_queue.put(None)
         self._offload_queue.put(None)
         self._load_thread.join()

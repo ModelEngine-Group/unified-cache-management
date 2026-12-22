@@ -75,6 +75,11 @@ class LayoutPreparationTest(unittest.TestCase):
                 side_effect=create_adapter,
             ),
             patch.object(linker_module.threading, "Thread"),
+            patch.object(
+                linker_module.UcmDirectLinker,
+                "_async_lookup_enabled",
+                return_value=False,
+            ),
             patch.object(linker_module.UcmDirectLinker, "_build_pool_bundles"),
             patch.object(linker_module.UcmDirectLinker, "_build_layer_pointer_layouts"),
             patch.object(linker_module.UcmDirectLinker, "_log_pool_topology"),
@@ -850,6 +855,92 @@ class LayoutPreparationTest(unittest.TestCase):
         self.assertEqual(calls[0][0], adapter._block_ids(transfer) * 2)
         self.assertEqual(calls[0][1], [0, 0, 1, 1])
         np.testing.assert_array_equal(calls[0][2], transfer.addresses.reshape(4, 1))
+
+    def test_split_asu_page_uses_global_shards_with_local_addresses(self):
+        linker = object.__new__(linker_module.UcmDirectLinker)
+        linker.num_layers = 4
+        linker.pools = {
+            name: types.SimpleNamespace(
+                name=name, indices_from_pool="kv", layer_mapping={2: 0, 3: 1}
+            )
+            for name in ("indexer", "kv")
+        }
+        linker._entry_layer_schema = lambda entry, layer: (
+            (8 if entry.name == "indexer" else 16, 0),
+        )
+        self.assertEqual(linker._build_pool_bundles()[0].name, "kv_24x2")
+        linker._layer_split_enabled = True
+        (bundle,) = linker._build_pool_bundles()
+        self.assertEqual(bundle.name, "kv_24x4")
+        self.assertEqual(bundle.layers, (2, 3))
+
+        adapter = adapter_module.UcmDirectStoreAdapter(
+            connector_name="UcmPipelineStore",
+            module_path=None,
+            store_config={"store_pipeline": "ASU"},
+            identity={
+                "rank_replicated": True,
+                "layer_split_enabled": True,
+                "num_layers": 4,
+                "tensor_size_list": (8, 16),
+            },
+        )
+        addresses = np.arange(8, dtype=np.uint64).reshape(2, 2, 2)
+        transfer = self.transfer(
+            store_group=bundle.name,
+            pools=("indexer", "kv"),
+            layers=(2, 3),
+            shard_size=24,
+            tensor_size_list=(8, 16),
+            addresses=addresses,
+            fragments=((8, 0), (16, 0)) * 2,
+        )
+        replica = adapter_module.UcmDirectStoreAdapter(
+            connector_name="UcmPipelineStore",
+            module_path=None,
+            store_config={"store_pipeline": "ASU"},
+            identity={"rank_replicated": True},
+        )
+        full_page = replace(transfer, store_group="kv_24x4", layers=(0, 1, 2, 3))
+        self.assertEqual(adapter._block_ids(transfer), replica._block_ids(full_page))
+
+        native = types.SimpleNamespace(
+            Dump=Mock(return_value=1), Load=Mock(return_value=2)
+        )
+        store = object.__new__(pipeline_module.UcmPipelineStore)
+        store.store_ = native
+        factory = Mock(return_value=store)
+        adapter._backend_paths_by_group[transfer.store_group] = ["cache"]
+        with (
+            patch.dict(sys.modules, {"ucm.store.pipeline.connector": pipeline_module}),
+            patch.object(Path, "mkdir"),
+            patch.object(
+                adapter_module,
+                "UcmConnectorFactoryV1",
+                types.SimpleNamespace(create_connector=factory),
+                create=True,
+            ),
+        ):
+            adapter.submit_offload([transfer])
+            self.assertEqual(factory.call_args.args[1]["block_size"], 4 * 24)
+            np.testing.assert_array_equal(native.Dump.call_args.args[1], [2, 2, 3, 3])
+            np.testing.assert_array_equal(
+                native.Dump.call_args.args[2], addresses.reshape(4, 2)
+            )
+
+            lazy = replace(
+                transfer, addresses=None, address_builder=lambda row: addresses[row]
+            )
+            put = adapter.prepare_offload([lazy])
+            _, error = adapter.submit_prepared_offload_layer(put, 3)
+            self.assertIsNone(error)
+            np.testing.assert_array_equal(native.Dump.call_args.args[1], [3, 3])
+            np.testing.assert_array_equal(native.Dump.call_args.args[2], addresses[1])
+
+            get = adapter.prepare_load([lazy])
+            adapter.submit_prepared_load_layer(get, 2)
+            np.testing.assert_array_equal(native.Load.call_args.args[1], [2, 2])
+            np.testing.assert_array_equal(native.Load.call_args.args[2], addresses[0])
 
     def test_custom_pipeline_stores_keep_their_public_methods(self):
         calls, dumped = [], []

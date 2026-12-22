@@ -32,7 +32,8 @@ def kv(keys, first_page):
 
 
 @pytest.fixture
-def pipeline():
+def pipeline(request):
+    owner = SimpleNamespace(rank=0, owned_layers=getattr(request, "param", None))
     gate = Event()
     submitted, waited, ordinary_dumps, freed = Queue(), [], [], []
     ready_events = Queue()
@@ -42,12 +43,16 @@ def pipeline():
         linker._metrics_enabled = False
         linker._metrics_logger = None
         linker.page_size = 4
-        linker._tp_rank, linker._dump_ranks = 0, (0,)
-        linker._bundles = [SimpleNamespace(layers=(0, 1))]
+        linker._tp_rank, linker._dump_ranks = owner.rank, (0,)
+        linker._layer_split_enabled = owner.owned_layers is not None
+        linker._owned_layers = owner.owned_layers
+        layers = (0, 1) if owner.owned_layers is None else owner.owned_layers
+        linker._bundles = [SimpleNamespace(layers=layers)] if layers else []
         linker._closed = False
         linker._load_queue, linker._completed_loads = Queue(), Queue()
         linker._pending_loads = {}
         linker._lookup_progress = {}
+        linker._lookup_queue, linker._lookup_thread = Queue(), None
         linker._load_results = {}
         linker._offload_queue, linker._offload_results = Queue(), Queue()
         linker.layer_done_counter = Mock()
@@ -89,7 +94,9 @@ def pipeline():
         linker = linker_module.UcmLayerWiseLinker()
         linker.adapter = SimpleNamespace(
             supports_transfer_prerequisite=True,
-            prepare_offload=Mock(side_effect=lambda keys: {0: keys, 1: keys}),
+            prepare_offload=Mock(
+                side_effect=lambda keys: dict.fromkeys(linker._save_layers, keys)
+            ),
             submit_prepared_offload_layer=submit,
             wait=wait,
             submit_offload=lambda keys, **_: ordinary_dumps.append(keys) or [],
@@ -129,6 +136,20 @@ def queue_layers(pipeline, index, *layers, event=None):
     for layer in layers:
         linker.saver.save_layer(layer)
     linker.saver.consumer_index = -1
+
+
+@pytest.mark.parametrize("pipeline", [(2, 3), ()], indirect=True)
+def test_split_save_plan_only_waits_for_owned_layers(pipeline):
+    linker = pipeline.linker
+    owned_layers = linker._owned_layers
+    transfers = [kv("a", 1)]
+    index = linker.begin_layerwise_save(transfers)
+    assert linker.offload(transfers)
+    queue_layers(pipeline, index, 0, 1, 2, 3)
+    linker.finish_forward(index, True)
+    pipeline.gate.set()
+    assert linker._offload_results.get(timeout=2)[0] is True
+    assert pipeline.waited == [(("a",), layer) for layer in owned_layers]
 
 
 def test_wait_thread_does_not_block_submissions_and_releases_sources(pipeline):

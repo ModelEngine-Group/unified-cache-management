@@ -188,11 +188,17 @@ nav:
       - Support Matrix: user-guide/support-matrix/index.md
       - Model Tour:
           - user-guide/model-tour/index.md
-          - GLM: user-guide/model-tour/glm/index.md
-          - Qwen: user-guide/model-tour/qwen3/index.md
-          - DeepSeek: user-guide/model-tour/deepseek/index.md
-          - MiniMax: user-guide/model-tour/minimax/index.md
-          - Kimi: user-guide/model-tour/kimi/index.md
+          - vLLM/vLLM-Ascend:
+              - user-guide/model-tour/vllm/index.md
+              - GLM: user-guide/model-tour/vllm/glm/index.md
+              - Qwen: user-guide/model-tour/vllm/qwen3/index.md
+              - DeepSeek: user-guide/model-tour/vllm/deepseek/index.md
+              - MiniMax: user-guide/model-tour/vllm/minimax/index.md
+              - Kimi: user-guide/model-tour/vllm/kimi/index.md
+          - SGLang:
+              - user-guide/model-tour/sglang/index.md
+              - GLM: user-guide/model-tour/sglang/glm/index.md
+              - DeepSeek: user-guide/model-tour/sglang/deepseek/index.md
       - Deployment:
           - user-guide/frameworks/index.md
           - Helm Deployment: user-guide/frameworks/kubernetes/deploy.md
