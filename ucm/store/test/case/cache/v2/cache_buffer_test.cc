@@ -912,5 +912,11 @@ TEST(Cache2BufferOptimisticTest, PinnedHitPreventsSlotReconfigurationUntilReleas
     ::operator delete(memory, std::align_val_t{64});
 }
 
+TEST_F(Cache2BufferTest, ReportsSlotSizeAndRankCapacityBytes)
+{
+    EXPECT_EQ(buffer_.SlotSize(), 4096U);
+    EXPECT_EQ(buffer_.RankCapacityBytes(), kSlotsPerRank * 4096U);
+}
+
 }  // namespace
 }  // namespace UC::Cache2

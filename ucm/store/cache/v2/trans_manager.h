@@ -23,6 +23,8 @@
  * */
 #pragma once
 
+#include <atomic>
+#include <cstddef>
 #include "cache_buffer.h"
 #include "dump_queue.h"
 #include "global_config.h"
@@ -34,20 +36,74 @@
 
 namespace UC::Cache2 {
 
-template <typename LoadQT = LoadQ<>, typename DumpQT = DumpQ<>>
+// Tracks the combined worker-partition capacity of all active Cache2 stores in
+// this process (e.g. FA + WA) so the process-scoped gauge stays additive and
+// matches cache_dump_bytes_total.
+class RankCapacityRegistration {
+    size_t bytes_{0};
+
+    static std::atomic<size_t>& ActiveTotalBytes() noexcept
+    {
+        static std::atomic<size_t> total{0};
+        return total;
+    }
+
+public:
+    RankCapacityRegistration() = default;
+    ~RankCapacityRegistration() { Reset(); }
+    RankCapacityRegistration(const RankCapacityRegistration&) = delete;
+    RankCapacityRegistration& operator=(const RankCapacityRegistration&) = delete;
+
+    size_t Register(size_t bytes) noexcept
+    {
+        auto& total = ActiveTotalBytes();
+        if (bytes == bytes_) { return total.load(std::memory_order_relaxed); }
+        if (bytes_ > 0) { total.fetch_sub(bytes_, std::memory_order_relaxed); }
+        bytes_ = bytes;
+        if (bytes_ > 0) { return total.fetch_add(bytes_, std::memory_order_relaxed) + bytes_; }
+        return total.load(std::memory_order_relaxed);
+    }
+
+    void Reset() noexcept
+    {
+        if (bytes_ == 0) { return; }
+        ActiveTotalBytes().fetch_sub(bytes_, std::memory_order_relaxed);
+        bytes_ = 0;
+    }
+
+    size_t Bytes() const noexcept { return bytes_; }
+    static size_t ProcessTotalBytes() noexcept
+    {
+        return ActiveTotalBytes().load(std::memory_order_relaxed);
+    }
+};
+
+template <typename LoadQT = LoadQ<>, typename DumpQT = DumpQ<>, typename BufferT = Buffer>
 class TransManager : public Detail::TaskWrapper<Task, Detail::TaskHandle> {
     size_t shardSize_{0};
+    // Declared before queues so worker threads join before capacity is released.
+    RankCapacityRegistration rankCapacity_;
     LoadQT loadQ_;
     DumpQT dumpQ_;
 
 public:
-    Status Setup(const Config& config, Buffer* buffer)
+    Status Setup(const Config& config, BufferT* buffer)
     {
         timeoutMs_ = config.timeoutMs;
         shardSize_ = config.shardSize;
         auto s = loadQ_.Setup(config, &failureSet_, buffer);
         if (s.Failure()) [[unlikely]] { return s; }
-        return dumpQ_.Setup(config, &failureSet_, buffer);
+        s = dumpQ_.Setup(config, &failureSet_, buffer);
+        if (s.Failure()) [[unlikely]] { return s; }
+        const auto rankCapacityBytes = buffer != nullptr ? buffer->RankCapacityBytes() : size_t{0};
+        if (rankCapacityBytes > 0) {
+            const auto totalCapacityBytes = rankCapacity_.Register(rankCapacityBytes);
+            Metrics::UpdateStats(NAME_TO_METRIC_ID("cache_store_capacity_bytes"),
+                                 static_cast<double>(totalCapacityBytes));
+        } else {
+            rankCapacity_.Reset();
+        }
+        return Status::OK();
     }
 
 protected:
@@ -58,7 +114,8 @@ protected:
             t->type == Task::Type::LOAD || t->type == Task::Type::LOAD_ON_TOKEN;
         const auto shards = t->desc.size();
         const auto bytes = shardSize_ * shards;
-        w->SetEpilog([t, isLoad, shards, bytes, tp = w->startTp] {
+        const auto hasRankCapacity = rankCapacity_.Bytes() > 0;
+        w->SetEpilog([t, isLoad, shards, bytes, hasRankCapacity, tp = w->startTp] {
             auto cost = NowTime::Now() - tp;
             auto costMs = cost * 1e3;
             auto bwGbps = cost > 0 ? static_cast<double>(bytes) / cost / 1e9 : 0.0;
@@ -80,6 +137,14 @@ protected:
                                      static_cast<double>(shards));
                 Metrics::UpdateStats(NAME_TO_METRIC_ID("cache_dump_bytes_total"),
                                      static_cast<double>(bytes));
+            }
+            if (hasRankCapacity) {
+                // Refresh on completion because GetAllStatsAndClear() clears gauges.
+                const auto totalCapacityBytes = RankCapacityRegistration::ProcessTotalBytes();
+                if (totalCapacityBytes > 0) {
+                    Metrics::UpdateStats(NAME_TO_METRIC_ID("cache_store_capacity_bytes"),
+                                         static_cast<double>(totalCapacityBytes));
+                }
             }
         });
         if (isLoad) {

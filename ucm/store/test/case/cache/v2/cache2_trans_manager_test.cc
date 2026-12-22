@@ -42,19 +42,20 @@ using UC::Cache2::TaskPtr;
 using UC::Cache2::WaiterPtr;
 using UC::Test::Detail::TypesHelper;
 
-template <typename Tag>
+template <typename Tag, typename BufferT = UC::Cache2::Buffer>
 class FakeQueue {
 public:
     static inline TaskIdSet* lastFailureSet{nullptr};
-    static inline UC::Cache2::Buffer* lastBuffer{nullptr};
+    static inline BufferT* lastBuffer{nullptr};
+    static inline UC::Status setupStatus{UC::Status::OK()};
     static inline std::vector<std::pair<TaskPtr, WaiterPtr>> submitted;
     static inline std::function<void(const TaskPtr&, const WaiterPtr&)> action;
 
-    UC::Status Setup(const UC::Cache2::Config&, TaskIdSet* failureSet, UC::Cache2::Buffer* buffer)
+    UC::Status Setup(const UC::Cache2::Config&, TaskIdSet* failureSet, BufferT* buffer)
     {
         lastFailureSet = failureSet;
         lastBuffer = buffer;
-        return UC::Status::OK();
+        return setupStatus;
     }
     void Submit(TaskPtr task, WaiterPtr waiter)
     {
@@ -65,17 +66,27 @@ public:
     {
         lastFailureSet = nullptr;
         lastBuffer = nullptr;
+        setupStatus = UC::Status::OK();
         submitted.clear();
         action = nullptr;
     }
+};
+
+struct FakeCapacityBuffer {
+    size_t rankCapacityBytes{0};
+    size_t RankCapacityBytes() const { return rankCapacityBytes; }
 };
 
 struct LoadTag {};
 struct DumpTag {};
 using FakeLoadQueue = FakeQueue<LoadTag>;
 using FakeDumpQueue = FakeQueue<DumpTag>;
+using FakeCapacityLoadQueue = FakeQueue<LoadTag, FakeCapacityBuffer>;
+using FakeCapacityDumpQueue = FakeQueue<DumpTag, FakeCapacityBuffer>;
 
 using TestedManager = UC::Cache2::TransManager<FakeLoadQueue, FakeDumpQueue>;
+using TestedCapacityManager =
+    UC::Cache2::TransManager<FakeCapacityLoadQueue, FakeCapacityDumpQueue, FakeCapacityBuffer>;
 
 UC::Detail::TaskDesc MakeDesc(size_t shards)
 {
@@ -105,11 +116,14 @@ protected:
         UC::Metrics::CreateStats("cache_load_bytes_total", "counter");
         UC::Metrics::CreateStats("cache_dump_bytes_total", "counter");
         UC::Metrics::CreateStats("cache_dump_shards_total", "counter");
+        UC::Metrics::CreateStats("cache_store_capacity_bytes", "gauge");
     }
     void SetUp() override
     {
         FakeLoadQueue::Reset();
         FakeDumpQueue::Reset();
+        FakeCapacityLoadQueue::Reset();
+        FakeCapacityDumpQueue::Reset();
         UC::Metrics::GetAllStatsAndClear();
         UC::Cache2::Config config;
         config.timeoutMs = 30000;
@@ -273,6 +287,96 @@ TEST_F(UCCache2TransManagerTest, WaitTimesOutWhenQueueStalls)
     });
     EXPECT_EQ(mgr.Wait(handle.Value()), UC::Status::Timeout());
     completer.join();
+}
+
+TEST_F(UCCache2TransManagerTest, SetupAndEpilogReportRankCapacityBytes)
+{
+    constexpr size_t rankCapacityBytes = 64ULL << 20;
+    FakeCapacityBuffer buffer{rankCapacityBytes};
+    TestedCapacityManager mgr;
+    UC::Cache2::Config config;
+    config.timeoutMs = 30000;
+    config.shardSize = 4096;
+    ASSERT_TRUE(mgr.Setup(config, &buffer).Success());
+
+    auto setupStats = UC::Metrics::GetAllStatsAndClear();
+    const auto& setupGauges = std::get<1>(setupStats);
+    EXPECT_EQ(setupGauges.at("cache_store_capacity_bytes"),
+              static_cast<double>(rankCapacityBytes));
+
+    FakeCapacityDumpQueue::action = [](const TaskPtr&, const WaiterPtr& waiter) {
+        waiter->Up();
+        waiter->Done();
+    };
+    auto handle = mgr.Submit({Task::Type::DUMP, MakeDesc(2)});
+    ASSERT_TRUE(handle.HasValue());
+    EXPECT_EQ(mgr.Wait(handle.Value()), UC::Status::OK());
+
+    auto dumpStats = UC::Metrics::GetAllStatsAndClear();
+    const auto& dumpGauges = std::get<1>(dumpStats);
+    EXPECT_EQ(dumpGauges.at("cache_store_capacity_bytes"),
+              static_cast<double>(rankCapacityBytes));
+}
+
+TEST_F(UCCache2TransManagerTest, MultipleManagersAggregateAndReleaseRankCapacityBytes)
+{
+    constexpr size_t faCapacityBytes = 32ULL << 20;
+    constexpr size_t waCapacityBytes = 48ULL << 20;
+    FakeCapacityBuffer faBuffer{faCapacityBytes};
+    FakeCapacityBuffer waBuffer{waCapacityBytes};
+    UC::Cache2::Config config;
+    config.timeoutMs = 30000;
+    config.shardSize = 4096;
+
+    {
+        TestedCapacityManager faMgr;
+        ASSERT_TRUE(faMgr.Setup(config, &faBuffer).Success());
+        auto stats = UC::Metrics::GetAllStatsAndClear();
+        EXPECT_EQ(std::get<1>(stats).at("cache_store_capacity_bytes"),
+                  static_cast<double>(faCapacityBytes));
+
+        {
+            TestedCapacityManager waMgr;
+            ASSERT_TRUE(waMgr.Setup(config, &waBuffer).Success());
+            stats = UC::Metrics::GetAllStatsAndClear();
+            EXPECT_EQ(std::get<1>(stats).at("cache_store_capacity_bytes"),
+                      static_cast<double>(faCapacityBytes + waCapacityBytes));
+
+            FakeCapacityLoadQueue::action = [](const TaskPtr&, const WaiterPtr& waiter) {
+                waiter->Up();
+                waiter->Done();
+            };
+            auto handle = faMgr.Submit({Task::Type::LOAD, MakeDesc(1)});
+            ASSERT_TRUE(handle.HasValue());
+            EXPECT_EQ(faMgr.Wait(handle.Value()), UC::Status::OK());
+            stats = UC::Metrics::GetAllStatsAndClear();
+            EXPECT_EQ(std::get<1>(stats).at("cache_store_capacity_bytes"),
+                      static_cast<double>(faCapacityBytes + waCapacityBytes));
+        }
+
+        auto handle = faMgr.Submit({Task::Type::LOAD, MakeDesc(1)});
+        ASSERT_TRUE(handle.HasValue());
+        EXPECT_EQ(faMgr.Wait(handle.Value()), UC::Status::OK());
+        stats = UC::Metrics::GetAllStatsAndClear();
+        EXPECT_EQ(std::get<1>(stats).at("cache_store_capacity_bytes"),
+                  static_cast<double>(faCapacityBytes));
+    }
+    EXPECT_EQ(UC::Cache2::RankCapacityRegistration::ProcessTotalBytes(), 0U);
+}
+
+TEST_F(UCCache2TransManagerTest, FailedSetupDoesNotRegisterRankCapacityBytes)
+{
+    FakeCapacityBuffer buffer{16ULL << 20};
+    FakeCapacityDumpQueue::setupStatus = UC::Status::Error("dump setup failed");
+    TestedCapacityManager mgr;
+    UC::Cache2::Config config;
+    config.timeoutMs = 30000;
+    config.shardSize = 4096;
+    EXPECT_TRUE(mgr.Setup(config, &buffer).Failure());
+
+    auto stats = UC::Metrics::GetAllStatsAndClear();
+    EXPECT_EQ(std::get<1>(stats).count("cache_store_capacity_bytes"), 0U);
+    EXPECT_EQ(UC::Cache2::RankCapacityRegistration::ProcessTotalBytes(), 0U);
 }
 
 }  // namespace

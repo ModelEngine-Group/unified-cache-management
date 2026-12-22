@@ -1231,6 +1231,9 @@ def test_prom_health_gauges_use_latest_value_across_processes():
         {0: ["model-a", "0"]},
     )
 
+    assert FakeGauge.created["ucm:cache_store_capacity_bytes"].kwargs == {
+        "multiprocess_mode": "livemostrecent"
+    }
     assert FakeGauge.created["ucm:posix_store_health"].kwargs == {
         "multiprocess_mode": "livemostrecent"
     }

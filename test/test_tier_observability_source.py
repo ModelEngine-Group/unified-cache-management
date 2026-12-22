@@ -37,6 +37,20 @@ class TierObservabilitySourceTest(unittest.TestCase):
         self.assertIn('"cache_posix_load_success_shards_total"', source)
         self.assertNotIn("tpSize", source)
 
+    def test_cache_exports_per_worker_capacity_bytes(self):
+        buffer_source = (REPO_ROOT / "ucm/store/cache/v2/cache_buffer.h").read_text(
+            encoding="utf-8"
+        )
+        trans_source = (REPO_ROOT / "ucm/store/cache/v2/trans_manager.h").read_text(
+            encoding="utf-8"
+        )
+
+        self.assertIn("slotsPerRank_ * slotSize_", buffer_source)
+        self.assertIn("RankCapacityBytes()", buffer_source)
+        self.assertIn('"cache_store_capacity_bytes"', trans_source)
+        self.assertIn("buffer->RankCapacityBytes()", trans_source)
+        self.assertIn("RankCapacityRegistration", trans_source)
+
     def test_posix_gc_exports_logical_capacity(self):
         source = (REPO_ROOT / "ucm/store/posix/cc/shard_gc.cc").read_text(
             encoding="utf-8"
