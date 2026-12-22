@@ -117,10 +117,6 @@ def validate_pd_peer_topology(
             pd_role == "kv_consumer" and p_val is not None and p_val != local_axes[axis]
         ):
             diffs.append(f"{axis}(decode_local={local_axes[axis]}, prefill={p_val})")
-        elif (
-            pd_role == "kv_producer" and d_val is not None and d_val != local_axes[axis]
-        ):
-            diffs.append(f"{axis}(prefill_local={local_axes[axis]}, decode={d_val})")
 
     if diffs:
         req_desc = (

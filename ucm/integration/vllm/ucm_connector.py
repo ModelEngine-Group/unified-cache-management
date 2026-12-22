@@ -5408,11 +5408,16 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
         ):
             self.save_kv_layer = _noop_save_kv_layer  # type: ignore[method-assign]
 
-        if type(self.connector) in (
-            UCMDirectConnector,
-            UCMLayerWiseConnector,
-            UCMCPConnector,
-            UCMFAWAConnector,
+        if (
+            getattr(self.connector, "_is_kv_consumer", False)
+            and getattr(self.connector, "use_decode_offload", False)
+            and type(self.connector)
+            in (
+                UCMDirectConnector,
+                UCMLayerWiseConnector,
+                UCMCPConnector,
+                UCMFAWAConnector,
+            )
         ):
             validate_pd_peer_topology(vllm_config, self.connector._pd_role)
 
