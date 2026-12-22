@@ -130,12 +130,15 @@ class OffloadWriteTrackerTest(unittest.TestCase):
         obj = object.__new__(linker_module.UcmDirectLinker)
         obj._closed = False
         obj._gc_frozen = True
+        obj._layer_split_enabled = False
         obj._metrics_enabled = False
         obj._metrics_logger = None
         obj._tp_rank = 0
         obj._dp_rank = 0
         obj._attn_dp_rank = 0
         obj._dump_ranks = (0,)
+        obj._lookup_queue = queue.Queue()
+        obj._lookup_thread = None
         obj._lookup_progress = collections.OrderedDict()
         obj._pending_loads = {}
         obj._load_results = {}
