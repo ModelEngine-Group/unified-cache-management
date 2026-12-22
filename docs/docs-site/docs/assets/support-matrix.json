@@ -109,6 +109,7 @@
             {"version": "0.30.0", "devices": ["a2"], "href": "../model-tour/vllm/glm/#a2-glm-5-3-flash-w8a8-0-30-0"},
             {"version": "0.32.0rc1", "devices": ["a2"], "href": "../model-tour/vllm/glm/#a2-glm-5-3-flash-w8a8-0-32-0rc1"},
             {"version": "0.34.0rc1", "devices": ["a2"], "href": "../model-tour/vllm/glm/#a2-glm-5-3-flash-w8a8-0-34-0rc1"},
+            {"version": "0.35.0rc1", "devices": ["a2"], "href": "../model-tour/vllm/glm/#a2-glm-5-3-flash-0-35-0rc1"},
             {"version": "0.30.0", "devices": ["a3"], "href": "../model-tour/vllm/glm/#a3-glm-5-3-flash-w8a8-0-30-0"},
             {"version": "0.32.0rc1", "devices": ["a3"], "href": "../model-tour/vllm/glm/#a3-glm-5-3-flash-w8a8-0-32-0rc1"},
             {"version": "0.34.0rc1", "devices": ["a3"], "href": "../model-tour/vllm/glm/#a3-glm-5-3-flash-w8a8-0-34-0rc1"},
