@@ -337,13 +337,13 @@ bool Executor::WritePutGetLog(const Request &request, std::size_t reqIdx,
         }
 
         // value/tail 为二进制转字符串，可能含 '{' '}' 字节，必须作参数而非格式串
-        const std::string line =
-            idPrefix + "(" + std::string(opcode) + "), ns (" + NsDisplay(request) +
-            "), return batch code (" + batchCodeStr + "), key code (" + std::to_string(entryCode) +
-            "), inputkey (" + rawKey + "), key+offset (" + rawKey + " " + keyHighStr + " " +
-            offsetStr + "), offset (" + offsetStr + "), len (" + std::to_string(len) + "), tail (" +
-            tail + "), value (" + value + "), key_high2_low8 (" + keyHighStr + " " +
-            std::to_string(parts.low) + ")";
+        const std::string line = idPrefix + "(" + std::string(opcode) + "), ns (" +
+                                 NsDisplay(request) + "), return batch code (" + batchCodeStr +
+                                 "), key code (" + std::to_string(entryCode) + "), inputkey (" +
+                                 rawKey + "), key+offset (" + rawKey + " " + offsetStr +
+                                 "), offset (" + offsetStr + "), len (" + std::to_string(len) +
+                                 "), tail (" + tail + "), value (" + value + "), key_high2_low8 (" +
+                                 keyHighStr + " " + std::to_string(parts.low) + ")";
         if (isGet) {
             LOG_INFO_GET("{}", line);
         } else {
