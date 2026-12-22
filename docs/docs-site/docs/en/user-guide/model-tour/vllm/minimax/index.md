@@ -526,6 +526,8 @@
 
     === "MiniMax-M3.1-Flash"
 
+        <span id="a5-minimax-m3-1-flash"></span>
+
         <h2 id="a5-0">Single-node deployment</h2>
 
         Deploy [MiniMax-M3.1-Flash-W8A8-MXFP8](https://www.modelscope.cn/models/Eco-Tech/Minimax-M3.1-Flash-w8a8-mxfp8) with UCM on vLLM-Ascend using a prebuilt Docker image on Ascend 950DT.

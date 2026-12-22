@@ -526,6 +526,8 @@
 
     === "MiniMax-M3.1-Flash"
 
+        <span id="a5-minimax-m3-1-flash"></span>
+
         <h2 id="a5-0">单机部署</h2>
 
         本教程使用预构建 Docker 镜像，在 Ascend 950DT 上通过 vLLM-Ascend 部署 [MiniMax-M3.1-Flash-W8A8-MXFP8](https://www.modelscope.cn/models/Eco-Tech/Minimax-M3.1-Flash-w8a8-mxfp8) 并接入 UCM。
