@@ -14,7 +14,6 @@ import yaml
 from sglang.srt.distributed.parallel_state import get_world_group
 
 from ucm.integration.sglang.metrics import measure_io
-from ucm.integration.sglang.store_budget import allocate_weighted_budget
 from ucm.store.factory_v1 import UcmConnectorFactoryV1
 
 if TYPE_CHECKING:
@@ -47,6 +46,24 @@ class UnifiedCacheStoreConfig:
     launch_config: Optional[Dict[str, Any]] = None
     split_sizes: Optional[tuple[int, ...]] = None
 
+    @staticmethod
+    def _allocate_weighted_budget(
+        total: int, weights: Dict[str, int]
+    ) -> Dict[str, int]:
+        """Divide the GC budget by segment size, breaking remainder ties by index key."""
+        weight_total = sum(weights.values())
+        if weight_total <= 0 or any(weight < 0 for weight in weights.values()):
+            raise ValueError("Invalid split KV segment sizes for GC allocation")
+        capacities = {
+            segment: total * weight // weight_total
+            for segment, weight in weights.items()
+        }
+        leftover = total - sum(capacities.values())
+        order = sorted(weights, key=lambda s: (-(total * weights[s] % weight_total), s))
+        for segment in order[:leftover]:
+            capacities[segment] += 1
+        return capacities
+
     def split_gc_capacities(self) -> Dict[str, int]:
         """Share one Posix GC budget across the non-empty segments of a KV page."""
         total = int(self.config.get("posix_capacity_gb") or 0)
@@ -62,9 +79,7 @@ class UnifiedCacheStoreConfig:
                 f"Split KV GC requires posix_capacity_gb >= {len(weights)} "
                 "to allocate at least 1 GiB per non-empty segment"
             )
-        capacities = allocate_weighted_budget(
-            total, weights, budget_name="posix_capacity_gb"
-        )
+        capacities = self._allocate_weighted_budget(total, weights)
         # A zero allocation disables Posix GC. Borrow one GiB from the
         # largest allocation for each segment rounded down to zero.
         for segment, capacity in capacities.items():

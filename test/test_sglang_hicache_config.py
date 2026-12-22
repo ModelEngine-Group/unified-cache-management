@@ -12,12 +12,11 @@ from typing import Any, Dict, Optional
 from unittest.mock import Mock, patch
 
 import yaml
-from common.sglang_utils import budget_module, load_source
+from common.sglang_utils import load_source
 
 config_module = load_source(
     "ucm/integration/sglang/ucm_connector.py",
     definitions={"_load_extra_config_from_yaml", "UnifiedCacheStoreConfig"},
-    allocate_weighted_budget=budget_module.allocate_weighted_budget,
     re=re,
     dataclass=dataclass,
     Path=Path,
@@ -48,6 +47,17 @@ class HiCacheConfigTest(unittest.TestCase):
                 "posix_io_engine": "psync",
             },
         }
+
+    def test_split_gc_distributes_remainder_by_weight_then_index(self):
+        config = config_module.UnifiedCacheStoreConfig(
+            module_path="custom.store",
+            name="UcmPipelineStore",
+            config={"posix_capacity_gb": 7},
+            split_sizes=(2, 0, 1, 1),
+        )
+        self.assertEqual(config.split_gc_capacities(), {"0": 3, "2": 2, "3": 2})
+        config.config["posix_capacity_gb"] = 6
+        self.assertEqual(config.split_gc_capacities(), {"0": 3, "2": 2, "3": 1})
 
     def test_split_store_configs_preserve_segment_indices_and_gc_budget(self):
         config = config_module.UnifiedCacheStoreConfig(

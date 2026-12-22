@@ -21,7 +21,6 @@ from ucm.integration.sglang.metrics import (
     _record_interface_duration,
     record_metrics,
 )
-from ucm.integration.sglang.store_budget import allocate_weighted_budget
 from ucm.store.factory_v1 import UcmConnectorFactoryV1
 from ucm.store.ucmstore_v1 import Task, UcmKVStoreBaseV1
 
@@ -425,6 +424,25 @@ class UcmDirectStoreAdapter:
             weights[group] = pages * block_bytes
         return weights
 
+    @staticmethod
+    def _allocate_weighted_budget(
+        total: int, weights: dict[str, int], *, budget_name: str
+    ) -> dict[str, int]:
+        weight_total = sum(weights.values())
+        if weight_total <= 0 or any(weight < 0 for weight in weights.values()):
+            raise ValueError(
+                f"Cannot split {budget_name}: Store groups have no positive "
+                "estimated pool capacity. Check pool capacity_pages and layer_schemas."
+            )
+        capacities = {
+            group: total * weight // weight_total for group, weight in weights.items()
+        }
+        leftover = total - sum(capacities.values())
+        order = sorted(weights, key=lambda g: (-(total * weights[g] % weight_total), g))
+        for group in order[:leftover]:
+            capacities[group] += 1
+        return capacities
+
     def _estimate_gc_capacities(
         self, by_group: dict[str, list[UcmPoolMetadata]]
     ) -> dict[str, int]:
@@ -437,7 +455,7 @@ class UcmDirectStoreAdapter:
             return {}
 
         weights = self._group_weights(by_group)
-        capacities = allocate_weighted_budget(
+        capacities = self._allocate_weighted_budget(
             total, weights, budget_name="posix_capacity_gb"
         )
         for group in weights:
@@ -516,7 +534,7 @@ class UcmDirectStoreAdapter:
             capacities = dict(min_by_group)
         else:
             weights = self._group_weights(by_group)
-            extra = allocate_weighted_budget(
+            extra = self._allocate_weighted_budget(
                 remaining,
                 weights,
                 budget_name="cache_rank_capacity_gb",
