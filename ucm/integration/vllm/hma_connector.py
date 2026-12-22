@@ -1915,6 +1915,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             f"{self._summarize_store_config(config)}"
         )
         store = UcmConnectorFactoryV1.create_connector(name, config, module_path)
+        self._record_cache_capacity(label, config)
         if self._role == KVConnectorRole.WORKER:
             export_kv_cache_metadata(self, label, config)
         return store

@@ -3849,3 +3849,63 @@ def test_layerwise_failed_load_filters_dump_keys_and_rebuilds_addresses(
     assert connector.kv_cache_layout.extract_block_addrs.call_args.args == ([22],)
     connector.wait_for_save()
     assert connector._async_dump_req_ids == {"healthy"}
+
+
+def test_connector_reports_cache_store_capacity_bytes_for_workers_only():
+    from ucm.integration.vllm.cache_config import worker_cache_capacity_bytes
+    from ucm.metrics_config import MetricDefinition
+
+    gib = 1 << 30
+    assert (
+        worker_cache_capacity_bytes(
+            {
+                "store_pipeline": "Cache|Posix",
+                "cache_buffer_capacity_gb": 160,
+                "local_rank_size": 8,
+            }
+        )
+        == 20 * gib
+    )
+    assert (
+        worker_cache_capacity_bytes(
+            {
+                "store_pipeline": "Posix",
+                "cache_buffer_capacity_gb": 160,
+                "local_rank_size": 8,
+            }
+        )
+        == 0
+    )
+
+    cap_def = MetricDefinition(
+        name="cache_store_capacity_bytes",
+        metric_type="gauge",
+        documentation="Configured Cache Store partition capacity in bytes for this worker",
+    )
+    dispatcher = SimpleNamespace(
+        drain_to_consumers=lambda: None,
+        get_stats_and_clear=lambda _consumer: ({}, {}, {}),
+    )
+    inner = SimpleNamespace(
+        _cache_capacity_bytes_by_store={"FA": 10 * gib, "WA": 10 * gib}
+    )
+
+    worker = object.__new__(UCMConnector)
+    worker._vllm_metrics_enabled = True
+    worker._metrics_dispatcher = dispatcher
+    worker._worker_rank = 0
+    worker._vllm_metric_definitions = [cap_def]
+    worker.connector = inner
+    stats = worker.get_kv_connector_stats()
+    assert stats is not None
+    assert stats.data["gauges_by_rank"]["0"]["cache_store_capacity_bytes"] == float(
+        20 * gib
+    )
+
+    scheduler = object.__new__(UCMConnector)
+    scheduler._vllm_metrics_enabled = True
+    scheduler._metrics_dispatcher = dispatcher
+    scheduler._worker_rank = "scheduler"
+    scheduler._vllm_metric_definitions = [cap_def]
+    scheduler.connector = inner
+    assert scheduler.get_kv_connector_stats() is None

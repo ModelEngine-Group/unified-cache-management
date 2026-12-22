@@ -285,8 +285,6 @@ public:
     size_t MyRank() const { return myRank_; }
     size_t RankCount() const { return rankCount_; }
     size_t SlotsPerRank() const { return slotsPerRank_; }
-    size_t SlotSize() const { return slotSize_; }
-    size_t RankCapacityBytes() const { return slotsPerRank_ * slotSize_; }
     size_t BucketCount() const { return bucketCount_; }
 
 private:

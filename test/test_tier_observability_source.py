@@ -38,18 +38,28 @@ class TierObservabilitySourceTest(unittest.TestCase):
         self.assertNotIn("tpSize", source)
 
     def test_cache_exports_per_worker_capacity_bytes(self):
-        buffer_source = (REPO_ROOT / "ucm/store/cache/v2/cache_buffer.h").read_text(
+        cache_config_source = (
+            REPO_ROOT / "ucm/integration/vllm/cache_config.py"
+        ).read_text(encoding="utf-8")
+        connector_source = (
+            REPO_ROOT / "ucm/integration/vllm/ucm_connector.py"
+        ).read_text(encoding="utf-8")
+        hma_source = (REPO_ROOT / "ucm/integration/vllm/hma_connector.py").read_text(
+            encoding="utf-8"
+        )
+        hla_source = (REPO_ROOT / "ucm/integration/vllm/hla_connector.py").read_text(
             encoding="utf-8"
         )
         trans_source = (REPO_ROOT / "ucm/store/cache/v2/trans_manager.h").read_text(
             encoding="utf-8"
         )
 
-        self.assertIn("slotsPerRank_ * slotSize_", buffer_source)
-        self.assertIn("RankCapacityBytes()", buffer_source)
-        self.assertIn('"cache_store_capacity_bytes"', trans_source)
-        self.assertIn("buffer->RankCapacityBytes()", trans_source)
-        self.assertIn("RankCapacityRegistration", trans_source)
+        self.assertIn("def worker_cache_capacity_bytes(", cache_config_source)
+        self.assertIn('"cache_store_capacity_bytes"', connector_source)
+        self.assertIn("self._record_cache_capacity(", connector_source)
+        self.assertIn("self._record_cache_capacity(label, config)", hma_source)
+        self.assertIn('self._record_cache_capacity("KV", config)', hla_source)
+        self.assertNotIn("cache_store_capacity_bytes", trans_source)
 
     def test_posix_gc_exports_logical_capacity(self):
         source = (REPO_ROOT / "ucm/store/posix/cc/shard_gc.cc").read_text(

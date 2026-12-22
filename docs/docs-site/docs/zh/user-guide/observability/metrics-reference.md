@@ -116,7 +116,7 @@ Cache Store 利用主机缓冲衔接设备与下层存储，适合判断**加载
 
 | 指标 | 说明 |
 | -------------------------------- | ------------------------------------------------------------------------------------------------------- |
-| `ucm:cache_store_capacity_bytes` | 当前 worker 分配的 Cache Store 分区容量（`slotsPerRank * slotSize`），单位字节；跨 worker 求和即为 Cache 层总容量 |
+| `ucm:cache_store_capacity_bytes` | 当前 worker 配置的 Cache Store 分区容量（`cache_buffer_capacity_gb * 1 GiB / local_rank_size`），单位字节；跨 worker 求和即为 Cache 层总容量 |
 
 #### Histograms
 

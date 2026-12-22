@@ -780,7 +780,7 @@ _CONNECTOR_COUNTER_METRICS = [
 _STORE_GAUGE_METRICS = [
     (
         "cache_store_capacity_bytes",
-        "Allocated Cache Store partition capacity in bytes for this worker",
+        "Configured Cache Store partition capacity in bytes for this worker",
         {"multiprocess_mode": "livemostrecent"},
     ),
     (
