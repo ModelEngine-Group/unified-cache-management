@@ -8,7 +8,7 @@
 
         ## 1. Start the Docker container
 
-        Set `MODEL_PATH` to the local model directory and copy an A2-compatible **UCM image** reference supporting DeepSeek V4 from [Quickstart](../../quick_start/index.md#vllm-ascend) into `IMAGE`. Run on the **host**:
+        Set `MODEL_PATH` to the local model directory and copy an A2-compatible **UCM image** reference supporting DeepSeek V4 from [Quickstart](../../../quick_start/index.md#vllm-ascend) into `IMAGE`. Run on the **host**:
 
         ```bash
         export MODEL_PATH=/data/weights/DeepSeek-V4-Flash-w8a8-mtp
@@ -70,7 +70,7 @@
         - `posix_capacity_gb: 10240` sets the UCM-visible filesystem capacity in GiB; garbage collection starts when estimated KV cache usage reaches about 70% of it.
         - `posix_io_engine: "psync"` selects synchronous I/O; `posix_data_trans_concurrency: 32` limits concurrent Posix transfer tasks.
 
-        For parameter definitions, see [Configuration Parameters](../../../reference/config-parameters.md).
+        For parameter definitions, see [Configuration Parameters](../../../../reference/config-parameters.md).
 
         ## 3. Launch the service
 
@@ -167,7 +167,7 @@
 
         <h3>1. Start the Docker container</h3>
 
-        Set `MODEL_PATH` to the local model directory and copy an A2-compatible **UCM image** reference supporting this model from [Quickstart](../../quick_start/index.md#vllm-ascend) into `IMAGE`. Run on the **host**:
+        Set `MODEL_PATH` to the local model directory and copy an A2-compatible **UCM image** reference supporting this model from [Quickstart](../../../quick_start/index.md#vllm-ascend) into `IMAGE`. Run on the **host**:
 
         ```bash
         export MODEL_PATH=/data/weights/DeepSeek-V4-Flash-0731-w8a8
@@ -247,7 +247,7 @@
         - `posix_capacity_gb: 10240` sets the UCM-visible filesystem capacity in GiB; garbage collection starts when estimated KV cache usage reaches about 70% of it.
         - `posix_io_engine: "psync"` selects synchronous I/O. Connector v2 additionally sets `chunk_size: 512` for logical chunk granularity and `cache_buffer_capacity_gb: 128` for host memory cache capacity in GiB.
 
-        For parameter definitions, see [Configuration Parameters](../../../reference/config-parameters.md).
+        For parameter definitions, see [Configuration Parameters](../../../../reference/config-parameters.md).
 
         <h3>3. Launch the service</h3>
 
@@ -400,7 +400,7 @@
 
         <h3>1. Start the Docker container</h3>
 
-        Set `MODEL_PATH` to the local model directory and copy an A2-compatible **UCM image** reference supporting this model from [Quickstart](../../quick_start/index.md#vllm-ascend) into `IMAGE`. Run on **every node**:
+        Set `MODEL_PATH` to the local model directory and copy an A2-compatible **UCM image** reference supporting this model from [Quickstart](../../../quick_start/index.md#vllm-ascend) into `IMAGE`. Run on **every node**:
 
         ```bash
         export MODEL_PATH=/data/weights/DeepSeek-V4-Flash-0731-w8a8
@@ -462,7 +462,7 @@
         - `posix_capacity_gb: 10240` sets the UCM-visible filesystem capacity in GiB; garbage collection starts when estimated KV cache usage reaches about 70% of it.
         - `posix_io_engine: "psync"` selects synchronous I/O; `posix_data_trans_concurrency: 32` limits concurrent Posix transfer tasks.
 
-        For parameter definitions, see [Configuration Parameters](../../../reference/config-parameters.md).
+        For parameter definitions, see [Configuration Parameters](../../../../reference/config-parameters.md).
 
         <h3>3. Launch the service</h3>
 
@@ -729,7 +729,7 @@
 
         <h3>1. Start the Docker container</h3>
 
-        Set `MODEL_PATH` to the local model directory and copy an A2-compatible **UCM image** reference supporting this model from [Quickstart](../../quick_start/index.md#vllm-ascend) into `IMAGE`. Run on the **host**:
+        Set `MODEL_PATH` to the local model directory and copy an A2-compatible **UCM image** reference supporting this model from [Quickstart](../../../quick_start/index.md#vllm-ascend) into `IMAGE`. Run on the **host**:
 
         ```bash
         export MODEL_PATH=/data/weights/DeepSeek-V4.1-Flash-1017-w4a8
@@ -808,7 +808,7 @@
         - `posix_capacity_gb: 10240` sets the UCM-visible filesystem capacity in GiB; garbage collection starts when estimated KV cache usage reaches about 70% of it.
         - `posix_io_engine: "psync"` selects synchronous I/O. Connector v1 uses `posix_data_trans_concurrency: 32` to limit concurrent Posix transfer tasks; Connector v2 uses `cache_buffer_capacity_gb: 128` to configure host memory cache capacity in GiB.
 
-        For parameter definitions, see [Configuration Parameters](../../../reference/config-parameters.md).
+        For parameter definitions, see [Configuration Parameters](../../../../reference/config-parameters.md).
 
         <h3>3. Launch the service</h3>
 
@@ -997,7 +997,7 @@
 
         <h3>1. Start the Docker container</h2>
 
-        Set `MODEL_PATH` to the local model directory and copy an A3-compatible **UCM image** reference supporting DeepSeek V4.1 from [Quickstart](../../quick_start/index.md#vllm-ascend) into `IMAGE`. Run on the **host**:
+        Set `MODEL_PATH` to the local model directory and copy an A3-compatible **UCM image** reference supporting DeepSeek V4.1 from [Quickstart](../../../quick_start/index.md#vllm-ascend) into `IMAGE`. Run on the **host**:
 
         ```bash
         export MODEL_PATH=/data/weights/DeepSeek-V4.1-Flash-1017-w4a8
@@ -1067,7 +1067,7 @@
         - `posix_capacity_gb: 10240` sets the UCM-visible filesystem capacity in GiB; garbage collection starts when estimated KV cache usage reaches about 70% of it.
         - `posix_io_engine: "psync"` selects synchronous I/O; `posix_data_trans_concurrency: 32` limits concurrent Posix transfer tasks.
 
-        For parameter definitions, see [Configuration Parameters](../../../reference/config-parameters.md).
+        For parameter definitions, see [Configuration Parameters](../../../../reference/config-parameters.md).
 
         <h3>3. Launch the service</h2>
 
@@ -1170,7 +1170,7 @@
 
         <h3>1. Start the Docker container</h3>
 
-        Set `MODEL_PATH` to the local model directory and copy an A3-compatible **UCM image** reference supporting this model from [Quickstart](../../quick_start/index.md#vllm-ascend) into `IMAGE`. Run on the **host**:
+        Set `MODEL_PATH` to the local model directory and copy an A3-compatible **UCM image** reference supporting this model from [Quickstart](../../../quick_start/index.md#vllm-ascend) into `IMAGE`. Run on the **host**:
 
         ```bash
         export MODEL_PATH=/data/weights/DeepSeek-V4-Flash-w8a8-mtp
@@ -1240,7 +1240,7 @@
         - `posix_capacity_gb: 10240` sets the UCM-visible filesystem capacity in GiB; garbage collection starts when estimated KV cache usage reaches about 70% of it.
         - `posix_io_engine: "psync"` selects synchronous I/O; `posix_data_trans_concurrency: 32` limits concurrent Posix transfer tasks.
 
-        For parameter definitions, see [Configuration Parameters](../../../reference/config-parameters.md).
+        For parameter definitions, see [Configuration Parameters](../../../../reference/config-parameters.md).
 
         <h3>3. Launch the service</h3>
 
@@ -1339,7 +1339,7 @@
 
         <h3>1. Start the Docker container</h2>
 
-        Set `MODEL_PATH` to the local model directory. The [Quickstart](../../quick_start/index.md#vllm-ascend) selector does not list A5, so `IMAGE` is set to the A5 **UCM image** published with UCM v0.11.0rc1. Run on the **host**:
+        Set `MODEL_PATH` to the local model directory. The [Quickstart](../../../quick_start/index.md#vllm-ascend) selector does not list A5, so `IMAGE` is set to the A5 **UCM image** published with UCM v0.11.0rc1. Run on the **host**:
 
         ```bash
         export MODEL_PATH=/data/weights/DeepSeek-V4.1-Flash-1017
@@ -1389,7 +1389,7 @@
         - `posix_capacity_gb: 10240` sets the UCM-visible filesystem capacity in GiB; garbage collection starts when estimated KV cache usage reaches about 70% of it.
         - `posix_io_engine: "psync"` selects synchronous I/O; `posix_data_trans_concurrency: 32` limits concurrent Posix transfer tasks.
 
-        For parameter definitions, see [Configuration Parameters](../../../reference/config-parameters.md).
+        For parameter definitions, see [Configuration Parameters](../../../../reference/config-parameters.md).
 
         <h3>3. Launch the service</h2>
 
@@ -1541,7 +1541,7 @@
         - `posix_capacity_gb: 10240` sets the UCM-visible filesystem capacity in GiB; garbage collection starts when estimated KV cache usage reaches about 70% of it.
         - `posix_io_engine: "psync"` selects synchronous I/O; `posix_data_trans_concurrency: 32` limits concurrent Posix transfer tasks.
 
-        For parameter definitions, see [Configuration Parameters](../../../reference/config-parameters.md).
+        For parameter definitions, see [Configuration Parameters](../../../../reference/config-parameters.md).
 
         <h3>3. Launch the service</h3>
 
@@ -1710,7 +1710,7 @@
         - `posix_capacity_gb: 10240` sets the UCM-visible filesystem capacity in GiB; garbage collection starts when estimated KV cache usage reaches about 70% of it.
         - `posix_io_engine: "psync"` selects synchronous I/O; `posix_data_trans_concurrency: 32` limits concurrent Posix transfer tasks.
 
-        For parameter definitions, see [Configuration Parameters](../../../reference/config-parameters.md).
+        For parameter definitions, see [Configuration Parameters](../../../../reference/config-parameters.md).
 
         <h3>3. Launch the service</h3>
 
@@ -1946,7 +1946,7 @@
 
         <h3>1. Start the Docker container</h3>
 
-        Set `MODEL_PATH` to the local model directory and copy a CUDA **UCM image** reference supporting this model and H100 from [Quickstart](../../quick_start/index.md#vllm) into `IMAGE`. Run on the **host**:
+        Set `MODEL_PATH` to the local model directory and copy a CUDA **UCM image** reference supporting this model and H100 from [Quickstart](../../../quick_start/index.md#vllm) into `IMAGE`. Run on the **host**:
 
         ```bash
         export MODEL_PATH=/mnt/model/DeepSeek-V4-Flash-0731
@@ -1991,7 +1991,7 @@
         - `posix_capacity_gb: 10240` sets the UCM-visible filesystem capacity in GiB; garbage collection starts when estimated KV cache usage reaches about 70% of it.
         - `posix_io_engine: "psync"` selects synchronous I/O; `posix_data_trans_concurrency: 128` limits concurrent Posix transfer tasks.
 
-        For parameter definitions, see [Configuration Parameters](../../../reference/config-parameters.md).
+        For parameter definitions, see [Configuration Parameters](../../../../reference/config-parameters.md).
 
         <h3>3. Launch the service</h3>
 
@@ -2071,7 +2071,7 @@
 
         <h3>1. Start the Docker container</h3>
 
-        Set `MODEL_PATH` to the local model directory and copy a CUDA **UCM image** reference supporting this model and H100 from [Quickstart](../../quick_start/index.md#vllm) into `IMAGE`. Run on the **host**:
+        Set `MODEL_PATH` to the local model directory and copy a CUDA **UCM image** reference supporting this model and H100 from [Quickstart](../../../quick_start/index.md#vllm) into `IMAGE`. Run on the **host**:
 
         ```bash
         export MODEL_PATH=/mnt/model/DeepSeek-V4.1-Flash-1017
@@ -2116,7 +2116,7 @@
         - `posix_capacity_gb: 10240` sets the UCM-visible filesystem capacity in GiB; garbage collection starts when estimated KV cache usage reaches about 70% of it.
         - `posix_io_engine: "psync"` selects synchronous I/O; `posix_data_trans_concurrency: 128` limits concurrent Posix transfer tasks.
 
-        For parameter definitions, see [Configuration Parameters](../../../reference/config-parameters.md).
+        For parameter definitions, see [Configuration Parameters](../../../../reference/config-parameters.md).
 
         <h3>3. Launch the service</h3>
 

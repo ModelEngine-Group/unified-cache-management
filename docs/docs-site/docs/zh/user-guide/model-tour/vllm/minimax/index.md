@@ -1,17 +1,21 @@
-# Qwen 系列模型
+# MiniMax 系列模型
 
 === "A2"
 
-    本教程使用预构建 Docker 镜像，在 Atlas 800 A2 上通过 vLLM-Ascend 部署 [Qwen3.8-27B-w8a8](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8) 并接入 UCM。
+    本教程使用预构建 Docker 镜像，在 Atlas 800 A2 上通过 vLLM-Ascend 部署 [MiniMax-M2.7-w8a8-QuaRot](https://www.modelscope.ai/models/vllm-ascend/MiniMax-M2.7-w8a8-QuaRot) 并接入 UCM。
 
     ## 1. 启动 Docker 容器
 
-    将 `MODEL_PATH` 设为本地模型目录，从[快速开始](../../quick_start/index.md#vllm-ascend)复制 A2 兼容的 **UCM 镜像**地址到 `IMAGE`，在**宿主机**执行：
+    将 `MODEL_PATH` 设为本地模型目录，从[快速开始](../../../quick_start/index.md#vllm-ascend)复制支持 MiniMax-M2.7 且匹配 Ascend 硬件的 **UCM 镜像**地址到 `IMAGE`，在**宿主机**执行；其中 `sysctl` 命令需要 root 权限，会修改宿主机内核参数：
 
     ```bash
-    export MODEL_PATH=/data/weights/Qwen3.8-27B-w8a8
-    export IMAGE='<full A2 UCM image reference from Quickstart>'
-    export CONTAINER_NAME=qwen38-ucm
+    export MODEL_PATH=/data/weights/MiniMax-M2.7-w8a8-QuaRot
+    export IMAGE='<full Ascend UCM image reference from Quickstart>'
+    export CONTAINER_NAME=minimax27-ucm
+
+    sysctl -w vm.swappiness=0
+    sysctl -w kernel.numa_balancing=0
+    sysctl -w kernel.sched_migration_cost_ns=50000
 
     mkdir -p /data/ucm/cache /data/ucm/log
     docker pull "$IMAGE"
@@ -34,12 +38,12 @@
         -v /usr/local/dcmi:/usr/local/dcmi:ro \
         -v /usr/local/Ascend/driver/tools/hccn_tool:/usr/local/Ascend/driver/tools/hccn_tool:ro \
         -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi:ro \
-        -v /usr/local/Ascend/driver/lib64:/usr/local/Ascend/driver/lib64:ro \
-        -v /usr/local/Ascend/driver/version.info:/usr/local/Ascend/driver/version.info:ro \
+        -v /usr/local/Ascend/driver:/usr/local/Ascend/driver:ro \
         -v /etc/ascend_install.info:/etc/ascend_install.info:ro \
-        -v "$MODEL_PATH:/data/weights/Qwen3.8-27B-w8a8:ro" \
+        -v /etc/hccn.conf:/etc/hccn.conf:ro \
+        -v "$MODEL_PATH:/data/weights/MiniMax-M2.7-w8a8-QuaRot:ro" \
         -v /data/ucm:/data/ucm \
-        -e ASCEND_RT_VISIBLE_DEVICES=0,1 \
+        -e ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 \
         -e ENABLE_UCM_PATCH=1 \
         -e UCM_LOG_PATH=/data/ucm/log \
         --workdir /workspace \
@@ -52,7 +56,7 @@
     在**容器内**执行，创建 `/workspace/ucm_config_example.yaml`：
 
     ```bash
-    cat > /workspace/ucm_config_example.yaml <<'YAML'
+    cat > /workspace/ucm_config_example.yaml <<'EOF'
     ucm_connectors:
       - ucm_connector_name: "UcmPipelineStore"
         ucm_connector_config:
@@ -61,47 +65,48 @@
           posix_capacity_gb: 10240
           posix_io_engine: "psync"
           posix_data_trans_concurrency: 32
-    YAML
+    EOF
     ```
 
+    - `Cache|Posix` 通过主机内存传输 KV 数据，并将其持久化到 `/data/ucm/cache`。
     - `posix_capacity_gb: 10240` 设置 UCM 可使用的文件系统容量（GiB），预计 KV 缓存用量达到约 70% 时开始垃圾回收。
     - `posix_io_engine: "psync"` 使用同步 I/O 引擎，`posix_data_trans_concurrency: 32` 限制并发传输任务数。
-    - Qwen3.8 使用混合注意力布局。UCM 恢复前缀时需要同时恢复注意力 KV 和对应的循环状态。请保持混合 KV Cache 管理器开启，并在下方启动命令中设置 `--mamba-cache-mode align`。
 
-    参数定义和默认值见[配置参数](../../../reference/config-parameters.md)。
+    参数定义见[配置参数](../../../../reference/config-parameters.md)。
 
     ## 3. 启动在线服务
 
-    服务参数参考 [vLLM-Ascend 官方指南](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/Qwen3.8-27B.html)。
+    服务参数参考 [vLLM-Ascend 官方指南](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/MiniMax-M2.html)。
 
     在**容器内**执行：
 
     ```bash
-    export MODEL_PATH=/data/weights/Qwen3.8-27B-w8a8
-    export ASCEND_RT_VISIBLE_DEVICES=0,1
+    export MODEL_PATH=/data/weights/MiniMax-M2.7-w8a8-QuaRot
+
     export HCCL_BUFFSIZE=512
+    export HCCL_OP_EXPANSION_MODE=AIV
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+
     export ENABLE_UCM_PATCH=1
     export UCM_LOG_PATH=/data/ucm/log
+    export UC_LOGGER_LEVEL=info
 
     vllm serve "$MODEL_PATH" \
+        --served-model-name MiniMax-M2.7 \
         --host 0.0.0.0 \
         --port 7800 \
-        --data-parallel-size 1 \
-        --tensor-parallel-size 2 \
-        --quantization ascend \
-        --served-model-name qwen3.8 \
-        --max-num-seqs 32 \
-        --max-model-len 131072 \
-        --max-num-batched-tokens 16384 \
         --trust-remote-code \
-        --enable-prefix-caching \
-        --block-size 128 \
-        --mamba-cache-mode align \
+        --tensor-parallel-size 8 \
+        --quantization ascend \
+        --enable-expert-parallel \
+        --max-num-seqs 32 \
+        --seed 1024 \
+        --max-num-batched-tokens 32768 \
         --gpu-memory-utilization 0.85 \
-        --speculative-config '{"method":"mtp","num_speculative_tokens":3,"enforce_eager":true}' \
+        --enable-prefix-caching \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --additional-config '{"enable_cpu_binding":true}' \
+        --model-loader-extra-config '{"enable_multithread_load":true,"num_threads":16}' \
         --kv-transfer-config '{
             "kv_connector": "UCMConnector",
             "kv_connector_module_path": "ucm.integration.vllm.ucm_connector",
@@ -132,33 +137,32 @@
     curl --fail-with-body http://127.0.0.1:7800/v1/chat/completions \
         -H 'Content-Type: application/json' \
         -d '{
-            "model": "qwen3.8",
+            "model": "MiniMax-M2.7",
             "messages": [
                 {
                     "role": "user",
                     "content": "Explain the role of KV cache in large language model inference."
                 }
             ],
-            "max_completion_tokens": 512,
-            "temperature": 0,
-            "chat_template_kwargs": {"enable_thinking": false}
+            "max_completion_tokens": 1024,
+            "temperature": 0
         }'
     ```
 
-    预期返回 HTTP 200，模型列表包含 `qwen3.8`，生成文本位于 `choices[0].message.content`。
+    预期返回 HTTP 200，模型列表包含 `MiniMax-M2.7`，Chat Completions 响应包含 `choices` 字段。
 
 === "A3"
 
-    本教程使用预构建 Docker 镜像，在 Atlas 800I A3 上通过 vLLM-Ascend 部署 [Qwen3.8-27B-w8a8](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8) 并接入 UCM。
+    本教程使用预构建 Docker 镜像，在 Atlas 800I A3 上通过 vLLM-Ascend 部署 [MiniMax-M3.1-Flash-W4A8](https://www.modelscope.cn/models/vllm-ascend/MiniMax-M3.1-Flash-W4A8) 并接入 UCM。
 
     <h2>1. 启动 Docker 容器</h2>
 
-    将 `MODEL_PATH` 设为本地模型目录，从[快速开始](../../quick_start/index.md#vllm-ascend)复制 A3 兼容的 **UCM 镜像**地址到 `IMAGE`，在**宿主机**执行：
+    将 `MODEL_PATH` 设为本地模型目录，从[快速开始](../../../quick_start/index.md#vllm-ascend)复制支持 MiniMax-M3.1-Flash 且适配 Atlas 800I A3 的 **UCM 镜像**地址到 `IMAGE`，在**宿主机**执行：
 
     ```bash
-    export MODEL_PATH=/data/weights/Qwen3.8-27B-w8a8
+    export MODEL_PATH=/data/weights/MiniMax-M3.1-Flash-W4A8
     export IMAGE='<full A3 UCM image reference from Quickstart>'
-    export CONTAINER_NAME=qwen38-ucm-a3
+    export CONTAINER_NAME=minimax31flash-ucm-a3
 
     mkdir -p /data/ucm/cache /data/ucm/log
     docker pull "$IMAGE"
@@ -189,12 +193,12 @@
         -v /usr/local/dcmi:/usr/local/dcmi:ro \
         -v /usr/local/Ascend/driver/tools/hccn_tool:/usr/local/Ascend/driver/tools/hccn_tool:ro \
         -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi:ro \
-        -v /usr/local/Ascend/driver/lib64:/usr/local/Ascend/driver/lib64:ro \
-        -v /usr/local/Ascend/driver/version.info:/usr/local/Ascend/driver/version.info:ro \
+        -v /usr/local/Ascend/driver:/usr/local/Ascend/driver:ro \
         -v /etc/ascend_install.info:/etc/ascend_install.info:ro \
-        -v "$MODEL_PATH:/data/weights/Qwen3.8-27B-w8a8:ro" \
+        -v /etc/hccn.conf:/etc/hccn.conf:ro \
+        -v "$MODEL_PATH:/data/weights/MiniMax-M3.1-Flash-W4A8:ro" \
         -v /data/ucm:/data/ucm \
-        -e ASCEND_RT_VISIBLE_DEVICES=0,1 \
+        -e ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15 \
         -e ENABLE_UCM_PATCH=1 \
         -e UCM_LOG_PATH=/data/ucm/log \
         --workdir /workspace \
@@ -207,7 +211,7 @@
     在**容器内**执行，创建 `/workspace/ucm_config_example.yaml`：
 
     ```bash
-    cat > /workspace/ucm_config_example.yaml <<'YAML'
+    cat > /workspace/ucm_config_example.yaml <<'EOF'
     ucm_connectors:
       - ucm_connector_name: "UcmPipelineStore"
         ucm_connector_config:
@@ -216,47 +220,68 @@
           posix_capacity_gb: 10240
           posix_io_engine: "psync"
           posix_data_trans_concurrency: 32
-    YAML
+    EOF
     ```
 
+    - `Cache|Posix` 通过主机内存传输 KV 数据，并将其持久化到 `/data/ucm/cache`。
     - `posix_capacity_gb: 10240` 设置 UCM 可使用的文件系统容量（GiB），预计 KV 缓存用量达到约 70% 时开始垃圾回收。
     - `posix_io_engine: "psync"` 使用同步 I/O 引擎，`posix_data_trans_concurrency: 32` 限制并发传输任务数。
-    - Qwen3.8 使用混合注意力布局。UCM 恢复前缀时需要同时恢复注意力 KV 和对应的循环状态。请保持混合 KV Cache 管理器开启，并在下方启动命令中设置 `--mamba-cache-mode align`。
 
-    参数定义和默认值见[配置参数](../../../reference/config-parameters.md)。
+    参数定义见[配置参数](../../../../reference/config-parameters.md)。
 
     <h2>3. 启动在线服务</h2>
 
-    服务参数参考 [vLLM-Ascend 官方指南](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/Qwen3.8-27B.html)。
+    服务参数参考 [vLLM-Ascend 官方指南](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/MiniMax-M3.1-Flash.html)。按官方 A3 示例要求，将 `HCCL_IF_IP` 设为当前节点的主机通信 IP。
 
     在**容器内**执行：
 
     ```bash
-    export MODEL_PATH=/data/weights/Qwen3.8-27B-w8a8
-    export ASCEND_RT_VISIBLE_DEVICES=0,1
-    export HCCL_BUFFSIZE=512
-    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+    export MODEL_PATH=/data/weights/MiniMax-M3.1-Flash-W4A8
     export ENABLE_UCM_PATCH=1
     export UCM_LOG_PATH=/data/ucm/log
+    export UC_LOGGER_LEVEL=info
+
+    export VLLM_USE_V2_MODEL_RUNNER=1
+    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+    export HCCL_BUFFSIZE=1024
+    export HCCL_IF_BASE_PORT=61000
+    export HCCL_OP_EXPANSION_MODE="AIV"
+    export HCCL_IF_IP="<host communication IP>"
 
     vllm serve "$MODEL_PATH" \
         --host 0.0.0.0 \
         --port 7800 \
-        --data-parallel-size 1 \
-        --tensor-parallel-size 2 \
-        --quantization ascend \
-        --served-model-name qwen3.8 \
-        --max-num-seqs 32 \
-        --max-model-len 131072 \
-        --max-num-batched-tokens 16384 \
+        --served-model-name minimax-m3.1-flash \
         --trust-remote-code \
+        --max-model-len 133000 \
+        --tensor-parallel-size 4 \
+        --data-parallel-size 4 \
+        --enable-expert-parallel \
+        --max-num-seqs 32 \
+        --disable-hybrid-kv-cache-manager \
+        --gpu-memory-utilization 0.92 \
+        --quantization ascend \
+        --reasoning-parser minimax_m3 \
+        --enable-auto-tool-choice \
+        --tool-call-parser minimax_m3 \
+        --limit-mm-per-prompt '{"image":1,"video":0}' \
+        --enable-chunked-prefill \
         --enable-prefix-caching \
-        --block-size 128 \
-        --mamba-cache-mode align \
-        --gpu-memory-utilization 0.85 \
-        --speculative-config '{"method":"mtp","num_speculative_tokens":3,"enforce_eager":true}' \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
-        --additional-config '{"enable_cpu_binding":true}' \
+        --additional-config '{
+            "enable_cpu_binding": true,
+            "enable_flashcomm1": true,
+            "multistream_overlap_shared_expert": true,
+            "enable_shared_expert_dp": true,
+            "weight_nz_mode": 1
+        }' \
+        --speculative-config '{
+            "method":"dspark",
+            "num_speculative_tokens":7,
+            "enforce_eager":false,
+            "kv_cache_dtype":"bfloat16"
+        }' \
+        --safetensors-load-strategy prefetch \
         --kv-transfer-config '{
             "kv_connector": "UCMConnector",
             "kv_connector_module_path": "ucm.integration.vllm.ucm_connector",
@@ -287,33 +312,32 @@
     curl --fail-with-body http://127.0.0.1:7800/v1/chat/completions \
         -H 'Content-Type: application/json' \
         -d '{
-            "model": "qwen3.8",
+            "model": "minimax-m3.1-flash",
             "messages": [
                 {
                     "role": "user",
                     "content": "Explain the role of KV cache in large language model inference."
                 }
             ],
-            "max_completion_tokens": 512,
-            "temperature": 0,
-            "chat_template_kwargs": {"enable_thinking": false}
+            "max_completion_tokens": 1024,
+            "temperature": 0
         }'
     ```
 
-    预期返回 HTTP 200，模型列表包含 `qwen3.8`，生成文本位于 `choices[0].message.content`。
+    预期返回 HTTP 200，模型列表包含 `minimax-m3.1-flash`，Chat Completions 响应包含 `choices` 字段。
 
 === "A5"
 
-    本教程使用预构建 Docker 镜像，在 Ascend 950DT 上通过 vLLM-Ascend 部署 [Qwen3.8-27B-w8a8c8-mxfp8](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8c8-mxfp8) 并接入 UCM。
+    本教程使用预构建 Docker 镜像，在 Ascend 950DT 上通过 vLLM-Ascend 部署 [MiniMax-M3.1-Flash-W8A8-MXFP8](https://www.modelscope.cn/models/Eco-Tech/Minimax-M3.1-Flash-w8a8-mxfp8) 并接入 UCM。
 
     <h2>1. 启动 Docker 容器</h2>
 
-    将 `MODEL_PATH` 设为本地模型目录。[快速开始](../../quick_start/index.md#vllm-ascend)的选择器不列出 A5，因此 `IMAGE` 直接使用 UCM v0.11.0rc1 发布的 A5 **UCM 镜像**，在**宿主机**执行：
+    将 `MODEL_PATH` 设为本地模型目录。[快速开始](../../../quick_start/index.md#vllm-ascend)的选择器不列出 A5，因此 `IMAGE` 直接使用 UCM v0.11.0rc1 发布的 A5 **UCM 镜像**，在**宿主机**执行：
 
     ```bash
-    export MODEL_PATH=/data/weights/Qwen3.8-27B-w8a8c8-mxfp8
+    export MODEL_PATH=/data/weights/MiniMax-M3.1-Flash-W8A8-MXFP8
     export IMAGE=docker.io/unifiedcachemanager/vllm-ascend:v0.30.0-a5-ucm-0.11.0rc1
-    export CONTAINER_NAME=qwen38-ucm-a5
+    export CONTAINER_NAME=minimax31flash-ucm-a5
 
     mkdir -p /data/ucm/cache /data/ucm/log
     docker pull "$IMAGE"
@@ -321,14 +345,14 @@
     docker run --rm -it \
         --name "$CONTAINER_NAME" \
         --network host \
-        --shm-size=1g \
+        --shm-size=100g \
         -e ASCEND_VISIBLE_DEVICES=0-7 \
         -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
         -v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json \
         -v /etc/hixlep/:/etc/hixlep/ \
         -v /usr/local/sbin:/usr/local/sbin \
         -v /lib/route.conf:/lib/route.conf \
-        -v "$MODEL_PATH:/data/weights/Qwen3.8-27B-w8a8c8-mxfp8:ro" \
+        -v "$MODEL_PATH:/data/weights/MiniMax-M3.1-Flash-W8A8-MXFP8:ro" \
         -v /data/ucm:/data/ucm \
         -e ENABLE_UCM_PATCH=1 \
         -e UCM_LOG_PATH=/data/ucm/log \
@@ -344,7 +368,7 @@
     在**容器内**执行，创建 `/workspace/ucm_config_example.yaml`：
 
     ```bash
-    cat > /workspace/ucm_config_example.yaml <<'YAML'
+    cat > /workspace/ucm_config_example.yaml <<'EOF'
     ucm_connectors:
       - ucm_connector_name: "UcmPipelineStore"
         ucm_connector_config:
@@ -353,51 +377,63 @@
           posix_capacity_gb: 10240
           posix_io_engine: "psync"
           posix_data_trans_concurrency: 32
-    YAML
+    EOF
     ```
 
+    - `Cache|Posix` 通过主机内存传输 KV 数据，并将其持久化到 `/data/ucm/cache`。
     - `posix_capacity_gb: 10240` 设置 UCM 可使用的文件系统容量（GiB），预计 KV 缓存用量达到约 70% 时开始垃圾回收。
     - `posix_io_engine: "psync"` 使用同步 I/O 引擎，`posix_data_trans_concurrency: 32` 限制并发传输任务数。
-    - Qwen3.8 使用混合注意力布局。UCM 恢复前缀时需要同时恢复注意力 KV 和对应的循环状态。请保持混合 KV Cache 管理器开启，并在下方启动命令中设置 `--mamba-cache-mode align`。
 
-    参数定义与默认值见[配置参数](../../../reference/config-parameters.md)。
+    参数定义见[配置参数](../../../../reference/config-parameters.md)。
 
     <h2>3. 启动在线服务</h2>
 
-    服务参数参考 [vLLM-Ascend 官方指南](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/Qwen3.8-27B.html)。
+    服务参数参考 [vLLM-Ascend 官方指南](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/MiniMax-M3.1-Flash.html)。
 
     在**容器内**执行：
 
     ```bash
-    export MODEL_PATH=/data/weights/Qwen3.8-27B-w8a8c8-mxfp8
+    export MODEL_PATH=/data/weights/MiniMax-M3.1-Flash-W8A8-MXFP8
     export ENABLE_UCM_PATCH=1
     export UCM_LOG_PATH=/data/ucm/log
     export UC_LOGGER_LEVEL=info
 
-    export HCCL_BUFFSIZE=512
+    export VLLM_USE_V2_MODEL_RUNNER=1
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+    export HCCL_BUFFSIZE=1024
+    export HCCL_OP_EXPANSION_MODE="CCU_SCHED"
 
     vllm serve "$MODEL_PATH" \
         --host 0.0.0.0 \
         --port 7800 \
-        --data-parallel-size 1 \
-        --tensor-parallel-size 1 \
-        --quantization ascend \
-        --kv-cache-dtype mxfp8 \
-        --served-model-name qwen3.8 \
-        --max-num-seqs 32 \
-        --max-model-len 262144 \
-        --max-num-batched-tokens 16384 \
+        --served-model-name minimax-m3.1-flash \
         --trust-remote-code \
+        --max-model-len 133000 \
+        --tensor-parallel-size 4 \
+        --data-parallel-size 2 \
+        --enable-expert-parallel \
+        --max-num-seqs 32 \
+        --disable-hybrid-kv-cache-manager \
+        --gpu-memory-utilization 0.92 \
+        --quantization ascend \
+        --reasoning-parser minimax_m3 \
+        --limit-mm-per-prompt '{"image":1,"video":0}' \
+        --enable-chunked-prefill \
         --enable-prefix-caching \
-        --mamba-cache-mode align \
-        --gpu-memory-utilization 0.85 \
-        --enable-auto-tool-choice \
-        --tool-call-parser qwen3_coder \
-        --reasoning-parser qwen3 \
-        --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3}' \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
-        --additional-config '{"enable_cpu_binding":true,"enable_flashcomm1":true}' \
+        --additional-config '{
+            "enable_cpu_binding": true,
+            "enable_flashcomm1": true,
+            "multistream_overlap_shared_expert": false,
+            "enable_shared_expert_dp": true
+        }' \
+        --speculative-config '{
+            "method":"dspark",
+            "num_speculative_tokens":7,
+            "enforce_eager":true,
+            "kv_cache_dtype":"bfloat16"
+        }' \
+        --safetensors-load-strategy prefetch \
         --kv-transfer-config '{
             "kv_connector": "UCMConnector",
             "kv_connector_module_path": "ucm.integration.vllm.ucm_connector",
@@ -428,33 +464,32 @@
     curl --fail-with-body http://127.0.0.1:7800/v1/chat/completions \
         -H 'Content-Type: application/json' \
         -d '{
-            "model": "qwen3.8",
+            "model": "minimax-m3.1-flash",
             "messages": [
                 {
                     "role": "user",
                     "content": "Explain the role of KV cache in large language model inference."
                 }
             ],
-            "max_completion_tokens": 512,
-            "temperature": 0,
-            "chat_template_kwargs": {"enable_thinking": false}
+            "max_completion_tokens": 1024,
+            "temperature": 0
         }'
     ```
 
-    预期返回 HTTP 200，模型列表包含 `qwen3.8`，生成文本位于 `choices[0].message.content`。
+    预期返回 HTTP 200，模型列表包含 `minimax-m3.1-flash`，Chat Completions 响应包含 `choices` 字段。
 
 === "H100"
 
-    本教程使用预构建 Docker 镜像，在 NVIDIA H100 上通过 vLLM 部署 `Qwen3.8-27B` 并接入 UCM。
+    本教程使用预构建 Docker 镜像，在 NVIDIA H100 上通过 vLLM 部署 `MiniMax-M3` 并接入 UCM。
 
     <h2>1. 启动 Docker 容器</h2>
 
-    将 `MODEL_PATH` 设为本地模型目录，从[快速开始](../../quick_start/index.md#vllm)复制支持该模型和 H100 的 CUDA **UCM 镜像**地址到 `IMAGE`，在**宿主机**执行：
+    将 `MODEL_PATH` 设为本地模型目录，从[快速开始](../../../quick_start/index.md#vllm)复制支持该模型和 H100 的 CUDA **UCM 镜像**地址到 `IMAGE`，在**宿主机**执行：
 
     ```bash
-    export MODEL_PATH=/data/weights/Qwen3.8-27B
+    export MODEL_PATH=/data/weights/MiniMax-M3
     export IMAGE='<full CUDA UCM image reference from Quickstart>'
-    export CONTAINER_NAME=qwen38-ucm-h100
+    export CONTAINER_NAME=minimax3-ucm-h100
 
     mkdir -p /data/ucm/cache /data/ucm/log
     docker pull "$IMAGE"
@@ -464,7 +499,7 @@
         --gpus '"device=0,1,2,3,4,5,6,7"' \
         --ipc=host \
         --network=host \
-        -v "$MODEL_PATH:/data/weights/Qwen3.8-27B:ro" \
+        -v "$MODEL_PATH:/data/weights/MiniMax-M3:ro" \
         -v /data/ucm:/data/ucm \
         --workdir /workspace \
         --entrypoint /bin/bash \
@@ -494,14 +529,14 @@
     - `posix_capacity_gb: 10240` 设置 UCM 可使用的文件系统容量（GiB），预计 KV 缓存用量达到约 70% 时开始垃圾回收。
     - `posix_io_engine: "psync"` 使用同步 I/O 引擎，`posix_data_trans_concurrency: 32` 限制并发传输任务数。
 
-    参数定义见[配置参数](../../../reference/config-parameters.md)。
+    参数定义见[配置参数](../../../../reference/config-parameters.md)。
 
     <h2>3. 启动在线服务</h2>
 
     在**容器内**执行：
 
     ```bash
-    export MODEL_PATH=/data/weights/Qwen3.8-27B
+    export MODEL_PATH=/data/weights/MiniMax-M3
     export ENABLE_UCM_PATCH=1
     export UCM_LOG_PATH=/data/ucm/log
 
@@ -509,21 +544,19 @@
         --host 0.0.0.0 \
         --port 7800 \
         --data-parallel-size 1 \
-        --tensor-parallel-size 2 \
-        --dtype bfloat16 \
-        --served-model-name qwen3.8 \
-        --max-num-seqs 32 \
-        --max-model-len 131072 \
-        --max-num-batched-tokens 16384 \
+        --tensor-parallel-size 4 \
+        --served-model-name minimax-m3 \
         --trust-remote-code \
+        --max-model-len 32768 \
+        --max-num-seqs 8 \
+        --max-num-batched-tokens 8192 \
+        --gpu-memory-utilization 0.90 \
         --enable-prefix-caching \
         --block-size 128 \
-        --mamba-cache-mode align \
-        --gpu-memory-utilization 0.85 \
-        --language-model-only \
-        --reasoning-parser qwen3 \
-        --speculative-config '{"method":"mtp","num_speculative_tokens":3,"enforce_eager":true}' \
-        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+        --enable-auto-tool-choice \
+        --tool-call-parser minimax_m3 \
+        --reasoning-parser minimax_m3 \
+        --enforce-eager \
         --kv-transfer-config '{
             "kv_connector": "UCMConnector",
             "kv_connector_module_path": "ucm.integration.vllm.ucm_connector",
@@ -554,17 +587,16 @@
     curl --fail-with-body http://127.0.0.1:7800/v1/chat/completions \
         -H 'Content-Type: application/json' \
         -d '{
-            "model": "qwen3.8",
+            "model": "minimax-m3",
             "messages": [
                 {
                     "role": "user",
                     "content": "Explain the role of KV cache in large language model inference."
                 }
             ],
-            "max_completion_tokens": 512,
-            "temperature": 0,
-            "chat_template_kwargs": {"enable_thinking": false}
+            "max_completion_tokens": 1024,
+            "temperature": 0
         }'
     ```
 
-    预期返回 HTTP 200，模型列表包含 `qwen3.8`，生成文本位于 `choices[0].message.content`。
+    预期返回 HTTP 200，模型列表包含 `minimax-m3`，Chat Completions 响应包含 `choices` 字段。

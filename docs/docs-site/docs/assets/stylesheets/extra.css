@@ -849,3 +849,40 @@ html[data-rtd-navigation="header"] readthedocs-flyout {
     padding: 0.9rem 1rem 1rem;
   }
 }
+
+/* Keep the SGLang launch commands and their options in one tab panel. */
+.md-typeset .tabbed-set:has(> .tabbed-content > .tabbed-block > p > [id$="-hicache"]) {
+  border: 1px solid var(--md-default-fg-color);
+  border-radius: 0.2rem;
+
+  & > .tabbed-labels {
+    margin: 0;
+    padding: 0;
+    box-shadow: inset 0 -1px var(--md-default-fg-color--lightest);
+  }
+
+  & > .tabbed-labels::before {
+    background-color: var(--md-default-fg-color);
+  }
+
+  & > .tabbed-labels > label {
+    color: var(--md-default-fg-color--light);
+    padding: 0.65em 1.25em;
+  }
+
+  & > .tabbed-labels > label:hover,
+  & > input:first-of-type:checked ~ .tabbed-labels > label:first-child,
+  & > input:nth-of-type(2):checked ~ .tabbed-labels > label:nth-child(2) {
+    color: var(--md-default-fg-color);
+  }
+
+  & > .tabbed-content {
+    padding: 0 0.6rem 0.6rem;
+    min-width: 0;
+  }
+
+  & > .tabbed-content > .tabbed-block > p > span[id] {
+    display: block;
+    scroll-margin-top: 7rem;
+  }
+}
