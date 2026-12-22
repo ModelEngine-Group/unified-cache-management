@@ -1,6 +1,6 @@
 # AISBench性能测试——使用UCM的GLM5.3+A5四机1P1D
 
-本文记录在 A5 四机（每节点八卡，共 4 节点）上，以 1P1D（单 Prefill 实例 + 单 Decode 实例）PD 分离架构部署 GLM5.3 并启用 UCM 后，使用 AISBench 进行性能测试的基线。部署方式参照[模型教程](../user-guide/model-tour/glm/index.md)的 A5 小节，指标定义见 [AISBench](aisbench.md)。
+本文记录在 A5 四机（每节点八卡，共 4 节点）上，以 1P1D（单 Prefill 实例 + 单 Decode 实例）PD 分离架构部署 GLM5.3 并启用 UCM 后，使用 AISBench 进行性能测试的基线。部署方式参照[模型教程](../user-guide/model-tour/vllm/glm/index.md)的 A5 小节，指标定义见 [AISBench](aisbench.md)。
 
 ## 基准测试结果
 

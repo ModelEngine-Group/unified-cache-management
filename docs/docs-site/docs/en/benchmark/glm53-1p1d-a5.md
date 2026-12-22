@@ -1,6 +1,6 @@
 # AISBench Performance Test — GLM5.3 + A5 4-Node 1P1D PD Disaggregation with UCM
 
-This page records the AISBench performance baseline for GLM5.3 deployed with 1P1D (one Prefill instance plus one Decode instance) prefill-decode disaggregation and UCM on four A5 nodes (eight devices per node). The deployment follows the A5 section of the [model tutorial](../user-guide/model-tour/glm/index.md); metric definitions are in [AISBench](aisbench.md).
+This page records the AISBench performance baseline for GLM5.3 deployed with 1P1D (one Prefill instance plus one Decode instance) prefill-decode disaggregation and UCM on four A5 nodes (eight devices per node). The deployment follows the A5 section of the [model tutorial](../user-guide/model-tour/vllm/glm/index.md); metric definitions are in [AISBench](aisbench.md).
 
 ## Benchmark Results
 

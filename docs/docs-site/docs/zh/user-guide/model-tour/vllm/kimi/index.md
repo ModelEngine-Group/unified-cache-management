@@ -1,20 +1,18 @@
 # Kimi
 
-Moonshot AI Kimi model tutorials currently published by vLLM Ascend.
+vLLM Ascend 已发布的 Moonshot AI Kimi 模型教程。
 
-The [support matrix](../../support-matrix/index.md) lists Kimi-K3 and Kimi-K3.1-Pro on A5 950DT,
-with vLLM-Ascend 0.34.0rc1. This page covers exactly those combinations. An official engine tutorial establishes engine usage; it does not
-independently verify UCM external-cache behavior for that model.
+[支持矩阵](../../../support-matrix/index.md)列出 Kimi-K3 与 Kimi-K3.1-Pro 支持 A5 950DT，对应 vLLM-Ascend 0.34.0rc1。本页只覆盖这些组合。官方引擎教程说明引擎的使用方式，并不单独证明该模型的 UCM 外部缓存行为已经通过验证。
 
 === "A5 950DT"
 
     === "Kimi-K3"
 
-        Deploy `Kimi-K3` with UCM on vLLM-Ascend using a prebuilt Docker image on 950DT products. The validated mixed deployment spans four nodes with eight devices per node (DP4/TP8). Kimi K3 requires Model Runner V2, so keep `VLLM_USE_V2_MODEL_RUNNER=1` on every node.
+        本教程使用预构建 Docker 镜像，在 950DT 产品上通过 vLLM-Ascend 部署 `Kimi-K3` 并接入 UCM。已验证的混合部署跨 4 个节点，每个节点 8 张卡（DP4/TP8）。Kimi K3 只支持 Model Runner V2，因此每个节点都要设置 `VLLM_USE_V2_MODEL_RUNNER=1`。
 
-        ## 1. Start the Docker container
+        ## 1. 启动 Docker 容器
 
-        Set `MODEL_PATH` to the local model directory and copy a 950DT-compatible **UCM image** reference from [Quickstart](../../quick_start/index.md#vllm-ascend) into `IMAGE`. Run on **every node**:
+        将 `MODEL_PATH` 设为本地模型目录，从[快速开始](../../../quick_start/index.md#vllm-ascend)复制 950DT 兼容的 **UCM 镜像**地址到 `IMAGE`，在**每个节点**执行：
 
         ```bash
         export MODEL_PATH=/data/weights/Kimi-K3
@@ -55,9 +53,9 @@ independently verify UCM external-cache behavior for that model.
             "$IMAGE"
         ```
 
-        ## 2. Configure UCM
+        ## 2. 配置 UCM
 
-        Run **inside the container** to create `/workspace/ucm_config_example.yaml`:
+        在**容器内**执行，创建 `/workspace/ucm_config_example.yaml`：
 
         ```bash
         cat > /workspace/ucm_config_example.yaml <<'EOF'
@@ -72,20 +70,20 @@ independently verify UCM external-cache behavior for that model.
         EOF
         ```
 
-        - `Cache|Posix` transfers KV data through host memory and persists it under `/data/ucm/cache`.
-        - `posix_capacity_gb: 10240` sets the UCM-visible filesystem capacity in GiB; garbage collection starts when estimated KV cache usage reaches about 70% of it.
-        - `posix_io_engine: "psync"` selects synchronous I/O; `posix_data_trans_concurrency: 32` limits concurrent Posix transfer tasks.
+        - `Cache|Posix` 通过主机内存传输 KV 数据，并持久化到 `/data/ucm/cache`。
+        - `posix_capacity_gb: 10240` 设置 UCM 可使用的文件系统容量（GiB），预计 KV 缓存用量达到约 70% 时开始垃圾回收。
+        - `posix_io_engine: "psync"` 使用同步 I/O 引擎，`posix_data_trans_concurrency: 32` 限制并发传输任务数。
 
-        For parameter definitions, see [Configuration Parameters](../../../reference/config-parameters.md).
+        参数定义见[配置参数](../../../../reference/config-parameters.md)。
 
-        ## 3. Launch the service
+        ## 3. 启动在线服务
 
-        For serving parameters, refer to the [official vLLM-Ascend guide](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/Kimi-K3.html). Start Node 0 first, then the worker nodes.
+        服务参数参考 [vLLM-Ascend 官方指南](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/Kimi-K3.html)。先启动 Node 0，再启动各 worker 节点。
 
         **Node 0**
 
         ```bash
-        # Values that must be adapted to the target environment.
+        # 需要按目标环境修改的取值。
         export MODEL_PATH=<YOUR_MODEL_PATH>
         export LOCAL_IP=<NODE0_LOCAL_IP>
         export NIC_NAME=<NODE0_NIC_NAME>
@@ -147,7 +145,7 @@ independently verify UCM external-cache behavior for that model.
 
         **Nodes 1-3**
 
-        Set `LOCAL_IP` and `NIC_NAME` to the current node, `NODE0_IP` to Node 0, and `DP_START_RANK` to `1`, `2`, or `3`.
+        把 `LOCAL_IP`、`NIC_NAME` 设为当前节点，`NODE0_IP` 设为 Node 0，`DP_START_RANK` 设为 `1`、`2` 或 `3`。
 
         ```bash
         export MODEL_PATH=<YOUR_MODEL_PATH>
@@ -213,18 +211,18 @@ independently verify UCM external-cache behavior for that model.
             }'
         ```
 
-        `--kv-transfer-config` connects vLLM to UCM and specifies the configuration file created above:
+        `--kv-transfer-config` 用于将 vLLM 接入 UCM，并指定上一步创建的配置文件：
 
-        | Field | Purpose |
+        | 字段 | 作用 |
         | --- | --- |
-        | `kv_connector` | Selects `UCMConnector`. |
-        | `kv_connector_module_path` | Specifies the connector module: `ucm.integration.vllm.ucm_connector`. |
-        | `kv_role` | `kv_both` enables both cache loading and saving. |
-        | `kv_connector_extra_config.UCM_CONFIG_FILE` | Points to `/workspace/ucm_config_example.yaml`. |
+        | `kv_connector` | 选择 `UCMConnector`。 |
+        | `kv_connector_module_path` | 指定 Connector 模块：`ucm.integration.vllm.ucm_connector`。 |
+        | `kv_role` | `kv_both` 同时启用缓存加载与保存。 |
+        | `kv_connector_extra_config.UCM_CONFIG_FILE` | 指向 `/workspace/ucm_config_example.yaml`。 |
 
-        ## 4. Call the API
+        ## 4. 调用 API
 
-        Once all four DP ranks are ready, open a **second host terminal** and send the request to the Node 0 API endpoint:
+        4 个 DP rank 全部就绪后，打开**第二个宿主机终端**，向 Node 0 的 API 端点发送请求：
 
         ```bash
         curl --fail http://<NODE0_LOCAL_IP>:<SERVICE_PORT>/v1/models
@@ -244,15 +242,15 @@ independently verify UCM external-cache behavior for that model.
             }'
         ```
 
-        Expect HTTP 200 and a chat completion response containing the `choices` field. Nodes 1 through 3 are headless workers and do not accept HTTP requests directly.
+        预期返回 HTTP 200，响应中包含 `choices` 字段。Node 1 到 Node 3 是 headless worker，不直接接收 HTTP 请求。
 
     === "Kimi-K3.1-Pro"
 
-        Deploy `Kimi-K3.1-Pro` with UCM on vLLM-Ascend using a prebuilt Docker image on 950DT products. Kimi K3.1 Pro runs as a PD-disaggregated cluster: one four-node Prefill instance and one four-node Decode instance.
+        本教程使用预构建 Docker 镜像，在 950DT 产品上通过 vLLM-Ascend 部署 `Kimi-K3.1-Pro` 并接入 UCM。Kimi K3.1 Pro 以 PD 分离集群部署：1 个 4 节点 Prefill 实例 + 1 个 4 节点 Decode 实例。
 
-        ## 1. Start the Docker container
+        ## 1. 启动 Docker 容器
 
-        Set `MODEL_PATH` to the local model directory and copy a 950DT-compatible **UCM image** reference from [Quickstart](../../quick_start/index.md#vllm-ascend) into `IMAGE`. Run on **every node**:
+        将 `MODEL_PATH` 设为本地模型目录，从[快速开始](../../../quick_start/index.md#vllm-ascend)复制 950DT 兼容的 **UCM 镜像**地址到 `IMAGE`，在**每个节点**执行：
 
         ```bash
         export MODEL_PATH=/data/weights/Kimi-K3.1-Pro-w4a8-mxfp
@@ -293,9 +291,9 @@ independently verify UCM external-cache behavior for that model.
             "$IMAGE"
         ```
 
-        ## 2. Configure UCM
+        ## 2. 配置 UCM
 
-        Run **inside the container** to create `/workspace/ucm_config_example.yaml`:
+        在**容器内**执行，创建 `/workspace/ucm_config_example.yaml`：
 
         ```bash
         cat > /workspace/ucm_config_example.yaml <<'EOF'
@@ -310,18 +308,18 @@ independently verify UCM external-cache behavior for that model.
         EOF
         ```
 
-        - `Cache|Posix` transfers KV data through host memory and persists it under `/data/ucm/cache`.
-        - `posix_capacity_gb: 10240` sets the UCM-visible filesystem capacity in GiB; garbage collection starts when estimated KV cache usage reaches about 70% of it.
-        - `posix_io_engine: "psync"` selects synchronous I/O; `posix_data_trans_concurrency: 32` limits concurrent Posix transfer tasks.
+        - `Cache|Posix` 通过主机内存传输 KV 数据，并持久化到 `/data/ucm/cache`。
+        - `posix_capacity_gb: 10240` 设置 UCM 可使用的文件系统容量（GiB），预计 KV 缓存用量达到约 70% 时开始垃圾回收。
+        - `posix_io_engine: "psync"` 使用同步 I/O 引擎，`posix_data_trans_concurrency: 32` 限制并发传输任务数。
 
-        For parameter definitions, see [Configuration Parameters](../../../reference/config-parameters.md).
+        参数定义见[配置参数](../../../../reference/config-parameters.md)。
 
-        ## 3. Launch the service
+        ## 3. 启动在线服务
 
-        The [official guide](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/Kimi-K3.1-Pro.html) provides one Prefill template and one Decode template, each using `MooncakeConnectorV2`. Keep those templates and add UCM to both:
+        [官方指南](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/Kimi-K3.1-Pro.html)提供 Prefill 与 Decode 两份模板，均使用 `MooncakeConnectorV2`。保持模板不变，在两侧都接入 UCM：
 
-        - Export `ENABLE_UCM_PATCH=1` and `UCM_LOG_PATH=/data/ucm/log` on every Prefill and Decode node.
-        - Set the outer `kv_connector` to `MultiConnector` and append the UCM connector to the `connectors` list, after the `MooncakeConnectorV2` entry:
+        - 在每个 Prefill、Decode 节点导出 `ENABLE_UCM_PATCH=1` 和 `UCM_LOG_PATH=/data/ucm/log`。
+        - 把外层 `kv_connector` 改为 `MultiConnector`，并在 `connectors` 列表中于 `MooncakeConnectorV2` 之后追加 UCM 连接器：
 
         ```json
         {
@@ -334,11 +332,11 @@ independently verify UCM external-cache behavior for that model.
         }
         ```
 
-        The outer `kv_role` stays `kv_producer` on Prefill and `kv_consumer` on Decode. For the chaining pattern and the proxy, see [PD disaggregation](../../capabilities/pd-disaggregation/index.md).
+        外层 `kv_role` 仍为 Prefill 的 `kv_producer` 与 Decode 的 `kv_consumer`。连接器串联方式与 Proxy 请参考 [PD 分离](../../../capabilities/pd-disaggregation/index.md)。
 
-        ## 4. Call the API
+        ## 4. 调用 API
 
-        Once the Prefill and Decode engines and the proxy are ready, open a **second host terminal** and send the request to the proxy:
+        Prefill、Decode 引擎与 Proxy 全部就绪后，打开**第二个宿主机终端**，向 Proxy 发送请求：
 
         ```bash
         export SERVICE_URL="http://<PROXY_IP>:<PROXY_PORT>"
@@ -359,4 +357,4 @@ independently verify UCM external-cache behavior for that model.
             }'
         ```
 
-        Expect HTTP 200 and a chat completion response containing the `choices` field.
+        预期返回 HTTP 200，响应中包含 `choices` 字段。
