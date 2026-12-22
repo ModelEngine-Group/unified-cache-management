@@ -160,7 +160,7 @@
 
         Deploy [GLM-5.2-w4a8c8](https://www.modelscope.cn/models/Eco-Tech/GLM-5.2-w4a8c8) with UCM on vLLM-Ascend 0.34.0rc1 using a prebuilt Docker image on a single Atlas 800 A2 node (8 cards, TP8). Both Connector v1 and Connector v2 configurations are provided.
 
-        <h3>1. Start the Docker container</h3>
+        ## 1. Start the Docker container
 
         Set `MODEL_PATH` to the local model directory and copy an A2-compatible **UCM image** reference supporting this model from [Quickstart](../../../quick_start/index.md#vllm-ascend) into `IMAGE`. Run on the **host**:
 
@@ -203,7 +203,7 @@
             "$IMAGE"
         ```
 
-        <h3>2. Configure UCM</h3>
+        ## 2. Configure UCM
 
         Run **inside the container** to create the UCM configuration file for your chosen connector version:
 
@@ -243,7 +243,7 @@
 
         For parameter definitions, see [Configuration Parameters](../../../../reference/config-parameters.md).
 
-        <h3>3. Launch the service</h3>
+        ## 3. Launch the service
 
         Run **inside the container**:
 
@@ -371,7 +371,7 @@
         | `kv_role` | `kv_both` enables both cache loading and saving. |
         | `kv_connector_extra_config.UCM_CONFIG_FILE` | Points to `/workspace/ucm_config_example.yaml` (v1) or `/workspace/ucm_config_v2.yaml` (v2). |
 
-        <h3>4. Call the API</h3>
+        ## 4. Call the API
 
         Once the service is ready, open a **second host terminal**:
 
@@ -402,7 +402,7 @@
 
         Deploy `GLM-5.3-Flash-w4a8` with UCM on vLLM-Ascend 0.34.0rc1 using a prebuilt Docker image on a single Atlas 800 A2 node (8 cards, TP8). Both Connector v1 and Connector v2 configurations are provided.
 
-        <h3>1. Start the Docker container</h3>
+        ## 1. Start the Docker container
 
         Set `MODEL_PATH` to the local model directory and copy an A2-compatible **UCM image** reference supporting this model from [Quickstart](../../../quick_start/index.md#vllm-ascend) into `IMAGE`. Run on the **host**:
 
@@ -445,7 +445,7 @@
             "$IMAGE"
         ```
 
-        <h3>2. Configure UCM</h3>
+        ## 2. Configure UCM
 
         Run **inside the container** to create the UCM configuration file for your chosen connector version:
 
@@ -485,7 +485,7 @@
 
         For parameter definitions, see [Configuration Parameters](../../../../reference/config-parameters.md).
 
-        <h3>3. Launch the service</h3>
+        ## 3. Launch the service
 
         Run **inside the container**:
 
@@ -599,7 +599,7 @@
         | `kv_role` | `kv_both` enables both cache loading and saving. |
         | `kv_connector_extra_config.UCM_CONFIG_FILE` | Points to `/workspace/ucm_config_example.yaml` (v1) or `/workspace/ucm_config_v2.yaml` (v2). |
 
-        <h3>4. Call the API</h3>
+        ## 4. Call the API
 
         Once the service is ready, open a **second host terminal**:
 
@@ -628,7 +628,7 @@
 
         Deploy [GLM-5.3-Flash-w8a8](https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-Flash-w8a8) with UCM on vLLM-Ascend on Atlas 800 A2. Per the [official guide](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/GLM5.3-Flash.html), this checkpoint runs on two A2 nodes with DP2 (one DP rank per node, TP8 inside each node), so the steps run on **every node**.
 
-        <h3>1. Start the Docker container</h3>
+        ## 1. Start the Docker container
 
         Set `MODEL_PATH` to the local model directory and copy an A2-compatible **UCM image** reference supporting this model from [Quickstart](../../../quick_start/index.md#vllm-ascend) into `IMAGE`. Run on **every node**:
 
@@ -671,7 +671,7 @@
             "$IMAGE"
         ```
 
-        <h3>2. Configure UCM</h3>
+        ## 2. Configure UCM
 
         Run **inside the container** to create `/workspace/ucm_config_example.yaml`:
 
@@ -694,7 +694,7 @@
 
         For parameter definitions, see [Configuration Parameters](../../../../reference/config-parameters.md).
 
-        <h3>3. Launch the service</h3>
+        ## 3. Launch the service
 
         For serving parameters, refer to the [official vLLM-Ascend guide](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/GLM5.3-Flash.html).
 
@@ -829,7 +829,7 @@
         | `kv_role` | `kv_both` enables both cache loading and saving. |
         | `kv_connector_extra_config.UCM_CONFIG_FILE` | Points to `/workspace/ucm_config_example.yaml`. |
 
-        <h3>4. Call the API</h3>
+        ## 4. Call the API
 
         Once the service is ready, open a **second host terminal**:
 
@@ -872,7 +872,7 @@
 
         Deploy [GLM-5.3-w8a8c8](https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-w8a8c8) with UCM on vLLM-Ascend on Atlas 800 A2. Per the [official guide](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/GLM5.2.html), this checkpoint runs on four A2 nodes with DP4 (one DP rank per node, TP8 inside each node), so the steps run on **every node**.
 
-        <h3>1. Start the Docker container</h3>
+        ## 1. Start the Docker container
 
         Set `MODEL_PATH` to the local model directory and copy an A2-compatible **UCM image** reference supporting this model from [Quickstart](../../../quick_start/index.md#vllm-ascend) into `IMAGE`. Run on **every node**:
 
@@ -915,7 +915,7 @@
             "$IMAGE"
         ```
 
-        <h3>2. Configure UCM</h3>
+        ## 2. Configure UCM
 
         Run **inside the container** to create `/workspace/ucm_config_example.yaml`:
 
@@ -938,7 +938,7 @@
 
         For parameter definitions, see [Configuration Parameters](../../../../reference/config-parameters.md).
 
-        <h3>3. Launch the service</h3>
+        ## 3. Launch the service
 
         For serving parameters, refer to the [official vLLM-Ascend guide](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/GLM5.2.html).
 
@@ -1101,7 +1101,7 @@
         | `kv_role` | `kv_both` enables both cache loading and saving. |
         | `kv_connector_extra_config.UCM_CONFIG_FILE` | Points to `/workspace/ucm_config_example.yaml`. |
 
-        <h3>4. Call the API</h3>
+        ## 4. Call the API
 
         Once the service is ready, open a **second host terminal**:
 
@@ -1124,7 +1124,7 @@
 
         Expect HTTP 200, `glm` in the model list, and a chat completion response containing the `choices` field.
 
-        <h3>5. Performance test data</h3>
+        ## 5. Performance test data
 
         - Source: Data only | Test points: 6
         - Image v0.32.0rc1: baseline v0.10.0 | deployment: 4 nodes, 32 cards | 6 test points
@@ -1146,7 +1146,7 @@
 
         Deploy [GLM-5.3-Flash-w8a8](https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-Flash-w8a8) with UCM on vLLM-Ascend using a prebuilt Docker image on Atlas 800I A3.
 
-        <h3>1. Start the Docker container</h2>
+        ## 1. Start the Docker container
 
         Set `MODEL_PATH` to the local model directory and copy an A3-compatible **UCM image** reference from [Quickstart](../../../quick_start/index.md#vllm-ascend) into `IMAGE`. Run on the **host**:
 
@@ -1197,7 +1197,7 @@
             "$IMAGE"
         ```
 
-        <h3>2. Configure UCM</h2>
+        ## 2. Configure UCM
 
         Run **inside the container** to create `/workspace/ucm_config_example.yaml`:
 
@@ -1220,7 +1220,7 @@
 
         For parameter definitions, see [Configuration Parameters](../../../../reference/config-parameters.md).
 
-        <h3>3. Launch the service</h2>
+        ## 3. Launch the service
 
         For serving parameters, refer to the [official vLLM-Ascend guide](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/GLM5.3-Flash.html).
 
@@ -1280,7 +1280,7 @@
         | `kv_role` | `kv_both` enables both cache loading and saving. |
         | `kv_connector_extra_config.UCM_CONFIG_FILE` | Points to `/workspace/ucm_config_example.yaml`. |
 
-        <h3>4. Call the API</h2>
+        ## 4. Call the API
 
         Once the service is ready, open a **second host terminal**:
 
@@ -1311,7 +1311,7 @@
 
         Deploy [GLM-5.3-Flash-w8a8-mxfp8](https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-Flash-w8a8-mxfp8) with UCM on vLLM-Ascend using a prebuilt Docker image on Ascend 950DT.
 
-        <h3>1. Start the Docker container</h2>
+        ## 1. Start the Docker container
 
         Set `MODEL_PATH` to the local model directory. The [Quickstart](../../../quick_start/index.md#vllm-ascend) selector does not list A5, so `IMAGE` is set to the A5 **UCM image** published with UCM v0.11.0rc1. Run on the **host**:
 
@@ -1344,7 +1344,7 @@
 
         This command requires [Ascend Docker Runtime](https://docs.vllm.ai/projects/ascend/en/latest/getting_started/installation.html#installation-ascend-docker-runtime) on the host. It reads `ASCEND_VISIBLE_DEVICES`, mounts the driver and binds the selected devices to the container, so no `/dev/davinci*` device is mapped manually.
 
-        <h3>2. Configure UCM</h2>
+        ## 2. Configure UCM
 
         Run **inside the container** to create `/workspace/ucm_config_example.yaml`:
 
@@ -1367,7 +1367,7 @@
 
         For parameter definitions, see [Configuration Parameters](../../../../reference/config-parameters.md).
 
-        <h3>3. Launch the service</h3>
+        ## 3. Launch the service
 
         This is a 1P1D PD-disaggregated deployment on two 950DT nodes: the Prefill node runs one PCP8/TP1 engine and the Decode node runs eight DP8/TP1 engines (API ports 8000-8007).
 
@@ -1537,7 +1537,7 @@
         | `kv_role` | `kv_both` enables both cache loading and saving. |
         | `kv_connector_extra_config.UCM_CONFIG_FILE` | Points to `/workspace/ucm_config_example.yaml`. |
 
-        <h3>4. Call the API</h3>
+        ## 4. Call the API
 
         Once Prefill, Decode, and the proxy are ready, open a **second host terminal**:
 
@@ -1563,7 +1563,7 @@
 
         Expect HTTP 200, `glm` in the model list, and a chat completion response containing the `choices` field.
 
-        <h3>5. Performance test data</h3>
+        ## 5. Performance test data
 
         - Source: Both | Test points: 6
         - Image v0.30.0: baseline v0.10.0 | deployment: 2-node 1P1D | 6 test points
@@ -2379,7 +2379,7 @@
 
         Deploy `GLM-5.3-Flash` with UCM on vLLM 0.35.0 using a prebuilt Docker image on 8 × NVIDIA H100 80GB.
 
-        <h3>1. Start the Docker container</h3>
+        ## 1. Start the Docker container
 
         Set `MODEL_PATH` to the local model directory and copy a CUDA **UCM image** reference supporting this model and H100 from [Quickstart](../../../quick_start/index.md#vllm) into `IMAGE`. Run on the **host**:
 
@@ -2404,7 +2404,7 @@
             "$IMAGE"
         ```
 
-        <h3>2. Configure UCM</h3>
+        ## 2. Configure UCM
 
         Run **inside the container** to create `/workspace/ucm_config_example.yaml`:
 
@@ -2429,7 +2429,7 @@
 
         For parameter definitions, see [Configuration Parameters](../../../../reference/config-parameters.md).
 
-        <h3>3. Launch the service</h3>
+        ## 3. Launch the service
 
         Run **inside the container**:
 
@@ -2466,7 +2466,7 @@
         | `kv_role` | `kv_both` enables both cache loading and saving. |
         | `kv_connector_extra_config.UCM_CONFIG_FILE` | Points to `/workspace/ucm_config_example.yaml`. |
 
-        <h3>4. Call the API</h3>
+        ## 4. Call the API
 
         Once the service is ready, open a **second host terminal**:
 
@@ -2497,7 +2497,7 @@
 
         Deploy `GLM-5.3-W4A8` with UCM on vLLM 0.35.0 using a prebuilt Docker image on 8 × NVIDIA H100 80GB.
 
-        <h3>1. Start the Docker container</h3>
+        ## 1. Start the Docker container
 
         Set `MODEL_PATH` to the local model directory and copy a CUDA **UCM image** reference supporting this model and H100 from [Quickstart](../../../quick_start/index.md#vllm) into `IMAGE`. Run on the **host**:
 
@@ -2522,7 +2522,7 @@
             "$IMAGE"
         ```
 
-        <h3>2. Configure UCM</h3>
+        ## 2. Configure UCM
 
         Run **inside the container** to create `/workspace/ucm_config_example.yaml`:
 
@@ -2547,7 +2547,7 @@
 
         For parameter definitions, see [Configuration Parameters](../../../../reference/config-parameters.md).
 
-        <h3>3. Launch the service</h3>
+        ## 3. Launch the service
 
         Run **inside the container**:
 
@@ -2591,7 +2591,7 @@
         | `kv_role` | `kv_both` enables both cache loading and saving. |
         | `kv_connector_extra_config.UCM_CONFIG_FILE` | Points to `/workspace/ucm_config_example.yaml`. |
 
-        <h3>4. Call the API</h3>
+        ## 4. Call the API
 
         Once the service is ready, open a **second host terminal**:
 

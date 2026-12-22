@@ -160,7 +160,7 @@
 
         本节使用预构建 Docker 镜像，在单个 Atlas 800 A2 节点（8 卡 TP8）上通过 vLLM-Ascend 0.34.0rc1 部署 [GLM-5.2-w4a8c8](https://www.modelscope.cn/models/Eco-Tech/GLM-5.2-w4a8c8) 并接入 UCM（同时提供 Connector v1 与 Connector v2 配置）。
 
-        <h3>1. 启动 Docker 容器</h3>
+        ## 1. 启动 Docker 容器
 
         将 `MODEL_PATH` 设为本地模型目录，并从[快速开始](../../../quick_start/index.md#vllm-ascend)复制支持该模型的 A2 兼容 **UCM 镜像**引用填入 `IMAGE`。在**宿主机**执行：
 
@@ -203,7 +203,7 @@
             "$IMAGE"
         ```
 
-        <h3>2. 配置 UCM</h3>
+        ## 2. 配置 UCM
 
         在**容器内**执行，按所用连接器版本创建 UCM 配置文件：
 
@@ -243,7 +243,7 @@
 
         参数定义见[配置参数](../../../../reference/config-parameters.md)。
 
-        <h3>3. 启动在线服务</h3>
+        ## 3. 启动在线服务
 
         在**容器内**执行：
 
@@ -371,7 +371,7 @@
         | `kv_role` | `kv_both` 同时启用缓存加载和保存。 |
         | `kv_connector_extra_config.UCM_CONFIG_FILE` | 指向 `/workspace/ucm_config_example.yaml`（v1）或 `/workspace/ucm_config_v2.yaml`（v2）。 |
 
-        <h3>4. 调用 API</h3>
+        ## 4. 调用 API
 
         服务就绪后，打开**第二个宿主机终端**：
 
@@ -402,7 +402,7 @@
 
         本节使用预构建 Docker 镜像，在单个 Atlas 800 A2 节点（8 卡 TP8）上通过 vLLM-Ascend 0.34.0rc1 部署 `GLM-5.3-Flash-w4a8` 并接入 UCM（同时提供 Connector v1 与 Connector v2 配置）。
 
-        <h3>1. 启动 Docker 容器</h3>
+        ## 1. 启动 Docker 容器
 
         将 `MODEL_PATH` 设为本地模型目录，并从[快速开始](../../../quick_start/index.md#vllm-ascend)复制支持该模型的 A2 兼容 **UCM 镜像**引用填入 `IMAGE`。在**宿主机**执行：
 
@@ -445,7 +445,7 @@
             "$IMAGE"
         ```
 
-        <h3>2. 配置 UCM</h3>
+        ## 2. 配置 UCM
 
         在**容器内**执行，按所用连接器版本创建 UCM 配置文件：
 
@@ -485,7 +485,7 @@
 
         参数定义见[配置参数](../../../../reference/config-parameters.md)。
 
-        <h3>3. 启动在线服务</h3>
+        ## 3. 启动在线服务
 
         在**容器内**执行：
 
@@ -599,7 +599,7 @@
         | `kv_role` | `kv_both` 同时启用缓存加载和保存。 |
         | `kv_connector_extra_config.UCM_CONFIG_FILE` | 指向 `/workspace/ucm_config_example.yaml`（v1）或 `/workspace/ucm_config_v2.yaml`（v2）。 |
 
-        <h3>4. 调用 API</h3>
+        ## 4. 调用 API
 
         服务就绪后，打开**第二个宿主机终端**：
 
@@ -628,7 +628,7 @@
 
         本节在 Atlas 800 A2 上通过 vLLM-Ascend 部署 [GLM-5.3-Flash-w8a8](https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-Flash-w8a8) 并接入 UCM。按[官方指南](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/GLM5.3-Flash.html)，该权重需两个 A2 节点以 DP2（每节点 1 个 DP rank、节点内 TP8）部署，以下步骤在**每个节点**执行。
 
-        <h3>1. 启动 Docker 容器</h3>
+        ## 1. 启动 Docker 容器
 
         将 `MODEL_PATH` 设为本地模型目录，并从[快速开始](../../../quick_start/index.md#vllm-ascend)复制支持该模型的 A2 兼容 **UCM 镜像**引用填入 `IMAGE`。在**每个节点**的宿主机执行：
 
@@ -671,7 +671,7 @@
             "$IMAGE"
         ```
 
-        <h3>2. 配置 UCM</h3>
+        ## 2. 配置 UCM
 
         在**容器内**执行，创建 `/workspace/ucm_config_example.yaml`：
 
@@ -694,7 +694,7 @@
 
         参数定义见[配置参数](../../../../reference/config-parameters.md)。
 
-        <h3>3. 启动在线服务</h3>
+        ## 3. 启动在线服务
 
         服务参数参考 [vLLM-Ascend 官方指南](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/GLM5.3-Flash.html)。
 
@@ -829,7 +829,7 @@
         | `kv_role` | `kv_both` 同时启用缓存加载和保存。 |
         | `kv_connector_extra_config.UCM_CONFIG_FILE` | 指向 `/workspace/ucm_config_example.yaml`。 |
 
-        <h3>4. 调用 API</h3>
+        ## 4. 调用 API
 
         服务就绪后，打开**第二个宿主机终端**：
 
@@ -872,7 +872,7 @@
 
         本节在 Atlas 800 A2 上通过 vLLM-Ascend 部署 [GLM-5.3-w8a8c8](https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-w8a8c8) 并接入 UCM。按[官方指南](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/GLM5.2.html)，该权重需四个 A2 节点以 DP4（每节点 1 个 DP rank、节点内 TP8）部署，以下步骤在**每个节点**执行。
 
-        <h3>1. 启动 Docker 容器</h3>
+        ## 1. 启动 Docker 容器
 
         将 `MODEL_PATH` 设为本地模型目录，并从[快速开始](../../../quick_start/index.md#vllm-ascend)复制支持该模型的 A2 兼容 **UCM 镜像**引用填入 `IMAGE`。在**每个节点**的宿主机执行：
 
@@ -915,7 +915,7 @@
             "$IMAGE"
         ```
 
-        <h3>2. 配置 UCM</h3>
+        ## 2. 配置 UCM
 
         在**容器内**执行，创建 `/workspace/ucm_config_example.yaml`：
 
@@ -938,7 +938,7 @@
 
         参数定义见[配置参数](../../../../reference/config-parameters.md)。
 
-        <h3>3. 启动在线服务</h3>
+        ## 3. 启动在线服务
 
         服务参数参考 [vLLM-Ascend 官方指南](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/GLM5.2.html)。
 
@@ -1101,7 +1101,7 @@
         | `kv_role` | `kv_both` 同时启用缓存加载和保存。 |
         | `kv_connector_extra_config.UCM_CONFIG_FILE` | 指向 `/workspace/ucm_config_example.yaml`。 |
 
-        <h3>4. 调用 API</h3>
+        ## 4. 调用 API
 
         服务就绪后，打开**第二个宿主机终端**：
 
@@ -1124,7 +1124,7 @@
 
         预期返回 HTTP 200，模型列表包含 `glm`，Chat Completions 响应包含 `choices` 字段。
 
-        <h3>5. 性能测试数据</h3>
+        ## 5. 性能测试数据
 
         - 来源：仅数据　｜　测试点：6 条
         - 镜像 v0.32.0rc1：基线 v0.10.0 ｜ 部署 4机32卡 ｜ 6 条
@@ -1146,7 +1146,7 @@
 
         本教程使用预构建 Docker 镜像，在 Atlas 800I A3 上通过 vLLM-Ascend 部署 [GLM-5.3-Flash-w8a8](https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-Flash-w8a8) 并接入 UCM。
 
-        <h3>1. 启动 Docker 容器</h2>
+        ## 1. 启动 Docker 容器
 
         将 `MODEL_PATH` 设为本地模型目录，从[快速开始](../../../quick_start/index.md#vllm-ascend)复制适配 A3 的 **UCM 镜像**地址到 `IMAGE`，在**宿主机**执行：
 
@@ -1197,7 +1197,7 @@
             "$IMAGE"
         ```
 
-        <h3>2. 配置 UCM</h2>
+        ## 2. 配置 UCM
 
         在**容器内**执行，创建 `/workspace/ucm_config_example.yaml`：
 
@@ -1220,7 +1220,7 @@
 
         参数定义见[配置参数](../../../../reference/config-parameters.md)。
 
-        <h3>3. 启动在线服务</h2>
+        ## 3. 启动在线服务
 
         服务参数参考 [vLLM-Ascend 官方指南](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/GLM5.3-Flash.html)。
 
@@ -1280,7 +1280,7 @@
         | `kv_role` | `kv_both` 同时启用缓存加载和保存。 |
         | `kv_connector_extra_config.UCM_CONFIG_FILE` | 指向 `/workspace/ucm_config_example.yaml`。 |
 
-        <h3>4. 调用 API</h2>
+        ## 4. 调用 API
 
         服务就绪后，打开**第二个宿主机终端**：
 
@@ -1311,7 +1311,7 @@
 
         本教程使用预构建 Docker 镜像，在 Ascend 950DT 上通过 vLLM-Ascend 部署 [GLM-5.3-Flash-w8a8-mxfp8](https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-Flash-w8a8-mxfp8) 并接入 UCM。
 
-        <h3>1. 启动 Docker 容器</h2>
+        ## 1. 启动 Docker 容器
 
         将 `MODEL_PATH` 设为本地模型目录。[快速开始](../../../quick_start/index.md#vllm-ascend)的选择器不列出 A5，因此 `IMAGE` 直接使用 UCM v0.11.0rc1 发布的 A5 **UCM 镜像**，在**宿主机**执行：
 
@@ -1344,7 +1344,7 @@
 
         该命令要求**宿主机**已安装 [Ascend Docker Runtime](https://docs.vllm.ai/projects/vllm-ascend-cn/zh-cn/latest/getting_started/installation.html#installation-ascend-docker-runtime)。它会读取 `ASCEND_VISIBLE_DEVICES`，挂载驱动并将选中的设备绑定到容器，因此无需手动映射 `/dev/davinci*` 设备。
 
-        <h3>2. 配置 UCM</h2>
+        ## 2. 配置 UCM
 
         在**容器内**执行，创建 `/workspace/ucm_config_example.yaml`：
 
@@ -1367,7 +1367,7 @@
 
         参数定义见[配置参数](../../../../reference/config-parameters.md)。
 
-        <h3>3. 启动在线服务</h3>
+        ## 3. 启动在线服务
 
         采用 1P1D PD 分离部署，两个 950DT 节点：Prefill 为 1 个 PCP8/TP1 引擎，Decode 为 8 个 DP8/TP1 引擎（API 端口 8000-8007）。
 
@@ -1537,7 +1537,7 @@
         | `kv_role` | `kv_both` 同时启用缓存加载和保存。 |
         | `kv_connector_extra_config.UCM_CONFIG_FILE` | 指向 `/workspace/ucm_config_example.yaml`。 |
 
-        <h3>4. 调用 API</h3>
+        ## 4. 调用 API
 
         待 Prefill、Decode 与代理就绪后，在**第二个宿主机终端**执行：
 
@@ -1563,7 +1563,7 @@
 
         预期返回 HTTP 200，模型列表包含 `glm`，Chat Completions 响应包含 `choices` 字段。
 
-        <h3>5. 性能测试数据</h3>
+        ## 5. 性能测试数据
 
         - 来源：双方　｜　测试点：6 条
         - 镜像 v0.30.0：基线 v0.10.0 ｜ 部署 双机1P1D ｜ 6 条
@@ -2379,7 +2379,7 @@
 
         本教程使用预构建 Docker 镜像，在 8 × NVIDIA H100 80GB 上通过 vLLM 0.35.0 部署 `GLM-5.3-Flash` 并接入 UCM。
 
-        <h3>1. 启动 Docker 容器</h3>
+        ## 1. 启动 Docker 容器
 
         将 `MODEL_PATH` 设为本地模型目录，从[快速开始](../../../quick_start/index.md#vllm)复制支持该模型和 H100 的 CUDA **UCM 镜像**地址到 `IMAGE`，在**宿主机**执行：
 
@@ -2404,7 +2404,7 @@
             "$IMAGE"
         ```
 
-        <h3>2. 配置 UCM</h3>
+        ## 2. 配置 UCM
 
         在**容器内**执行，创建 `/workspace/ucm_config_example.yaml`：
 
@@ -2429,7 +2429,7 @@
 
         参数定义见[配置参数](../../../../reference/config-parameters.md)。
 
-        <h3>3. 启动在线服务</h3>
+        ## 3. 启动在线服务
 
         在**容器内**执行：
 
@@ -2466,7 +2466,7 @@
         | `kv_role` | `kv_both` 同时启用缓存加载和保存。 |
         | `kv_connector_extra_config.UCM_CONFIG_FILE` | 指向 `/workspace/ucm_config_example.yaml`。 |
 
-        <h3>4. 调用 API</h3>
+        ## 4. 调用 API
 
         服务就绪后，打开**第二个宿主机终端**：
 
@@ -2497,7 +2497,7 @@
 
         本教程使用预构建 Docker 镜像，在 8 × NVIDIA H100 80GB 上通过 vLLM 0.35.0 部署 `GLM-5.3-W4A8` 并接入 UCM。
 
-        <h3>1. 启动 Docker 容器</h3>
+        ## 1. 启动 Docker 容器
 
         将 `MODEL_PATH` 设为本地模型目录，从[快速开始](../../../quick_start/index.md#vllm)复制支持该模型和 H100 的 CUDA **UCM 镜像**地址到 `IMAGE`，在**宿主机**执行：
 
@@ -2522,7 +2522,7 @@
             "$IMAGE"
         ```
 
-        <h3>2. 配置 UCM</h3>
+        ## 2. 配置 UCM
 
         在**容器内**执行，创建 `/workspace/ucm_config_example.yaml`：
 
@@ -2547,7 +2547,7 @@
 
         参数定义见[配置参数](../../../../reference/config-parameters.md)。
 
-        <h3>3. 启动在线服务</h3>
+        ## 3. 启动在线服务
 
         在**容器内**执行：
 
@@ -2591,7 +2591,7 @@
         | `kv_role` | `kv_both` 同时启用缓存加载和保存。 |
         | `kv_connector_extra_config.UCM_CONFIG_FILE` | 指向 `/workspace/ucm_config_example.yaml`。 |
 
-        <h3>4. 调用 API</h3>
+        ## 4. 调用 API
 
         服务就绪后，打开**第二个宿主机终端**：
 
