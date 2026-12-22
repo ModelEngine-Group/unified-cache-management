@@ -3174,6 +3174,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             0,
             tuple([] for _ in block_ids),
             need_load=True,
+            need_dump=False,
             request_id=request.request_id,
         )
         dispatch.load_async = True
@@ -3363,6 +3364,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         new_tokens: int,
         new_vllm_block_ids_per_group: tuple[list[int], ...],
         need_load: bool = True,
+        need_dump: bool = True,
         request_id: str = "",
         incoming_block_ids_are_full: bool = False,
         use_boundary_state_offloads: bool = False,
@@ -3465,7 +3467,9 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         else:
             load_full_attn_count = 0
 
-        if self.use_decode_offload and req_meta.request is not None:
+        if not need_dump:
+            dump_full_attn_count = 0
+        elif self.use_decode_offload and req_meta.request is not None:
             request = req_meta.request
             total_req_tokens = len(request.all_token_ids)
             if any(
