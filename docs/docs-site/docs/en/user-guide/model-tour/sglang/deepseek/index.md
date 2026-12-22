@@ -8,8 +8,7 @@
 
         Deploy `DeepSeek-V4-Flash-0731` with UCM on SGLang using a prebuilt Docker image on 8 × NVIDIA H100 80GB.
 
-        The launch flags follow the H100 single-node FP4 High Throughput recipe in the [SGLang Cookbook](https://lmsysorg.mintlify.app/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=h100&variant=flash-official&quant=fp4&strategy=high-throughput&nodes=single). The cookbook marks this combination as unverified.
-
+        The launch flags follow the H100 single-node FP4 High Throughput recipe in the [SGLang Cookbook](https://lmsysorg.mintlify.app/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=h100&variant=flash-official&quant=fp4&strategy=high-throughput&nodes=single).
         <h3>1. Start the Docker container</h3>
 
         Set `MODEL_PATH` to the local model directory and copy an SGLang CUDA **UCM image** reference supporting this model and H100 from [Quickstart](../../../quick_start/index.md#sglang-image) into `IMAGE`. Run on the **host**:
@@ -188,7 +187,7 @@
 
         Deploy `DeepSeek-V4.1-Flash-1017` with UCM on SGLang using a prebuilt Docker image on 8 × NVIDIA H100 80GB.
 
-        This example adapts the single-node FP4 High Throughput recipe for V4 Flash Official from the [SGLang Cookbook](https://lmsysorg.mintlify.app/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=h100&variant=flash-official&quant=fp4&strategy=high-throughput&nodes=single). It has not been verified on V4.1.
+        This example adapts the single-node FP4 High Throughput recipe for V4 Flash Official from the [SGLang Cookbook](https://lmsysorg.mintlify.app/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=h100&variant=flash-official&quant=fp4&strategy=high-throughput&nodes=single).
 
         <h3>1. Start the Docker container</h3>
 

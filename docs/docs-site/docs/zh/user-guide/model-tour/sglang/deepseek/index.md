@@ -8,7 +8,7 @@
 
         本教程使用预构建 Docker 镜像，在 8 × NVIDIA H100 80GB 上通过 SGLang 部署 `DeepSeek-V4-Flash-0731` 并接入 UCM。
 
-        启动参数参考 [SGLang Cookbook](https://lmsysorg.mintlify.app/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=h100&variant=flash-official&quant=fp4&strategy=high-throughput&nodes=single) 的 H100 单机 FP4 高吞吐配置。Cookbook 将该组合标为未验证。
+        启动参数参考 [SGLang Cookbook](https://lmsysorg.mintlify.app/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=h100&variant=flash-official&quant=fp4&strategy=high-throughput&nodes=single) 的 H100 单机 FP4 高吞吐配置。
 
         <h3>1. 启动 Docker 容器</h3>
 
@@ -188,7 +188,7 @@
 
         本教程使用预构建 Docker 镜像，在 8 × NVIDIA H100 80GB 上通过 SGLang 部署 `DeepSeek-V4.1-Flash-1017` 并接入 UCM。
 
-        本示例沿用 [SGLang Cookbook](https://lmsysorg.mintlify.app/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=h100&variant=flash-official&quant=fp4&strategy=high-throughput&nodes=single) 的 V4 Flash Official 单机 FP4 高吞吐配置，尚未在 V4.1 上验证。
+        本示例沿用 [SGLang Cookbook](https://lmsysorg.mintlify.app/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=h100&variant=flash-official&quant=fp4&strategy=high-throughput&nodes=single) 的 V4 Flash Official 单机 FP4 高吞吐配置。
 
         <h3>1. 启动 Docker 容器</h3>
 
