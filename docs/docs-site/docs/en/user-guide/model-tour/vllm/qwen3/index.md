@@ -1,21 +1,17 @@
-# MiniMax Model Family
+# Qwen Model Family
 
 === "A2"
 
-    Deploy [MiniMax-M2.7-w8a8-QuaRot](https://www.modelscope.ai/models/vllm-ascend/MiniMax-M2.7-w8a8-QuaRot) with UCM on vLLM-Ascend using a prebuilt Docker image on Atlas 800 A2.
+    Deploy [Qwen3.8-27B-w8a8](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8) with UCM on vLLM-Ascend using a prebuilt Docker image on Atlas 800 A2.
 
     ## 1. Start the Docker container
 
-    Set `MODEL_PATH` to the local model directory and copy a **UCM image** reference supporting MiniMax-M2.7 and your Ascend hardware from [Quickstart](../../quick_start/index.md#vllm-ascend) into `IMAGE`. Run on the **host**; the `sysctl` commands require root privileges and change host kernel settings:
+    Set `MODEL_PATH` to the local model directory and copy an A2-compatible **UCM image** reference from [Quickstart](../../../quick_start/index.md#vllm-ascend) into `IMAGE`. Run on the **host**:
 
     ```bash
-    export MODEL_PATH=/data/weights/MiniMax-M2.7-w8a8-QuaRot
-    export IMAGE='<full Ascend UCM image reference from Quickstart>'
-    export CONTAINER_NAME=minimax27-ucm
-
-    sysctl -w vm.swappiness=0
-    sysctl -w kernel.numa_balancing=0
-    sysctl -w kernel.sched_migration_cost_ns=50000
+    export MODEL_PATH=/data/weights/Qwen3.8-27B-w8a8
+    export IMAGE='<full A2 UCM image reference from Quickstart>'
+    export CONTAINER_NAME=qwen38-ucm
 
     mkdir -p /data/ucm/cache /data/ucm/log
     docker pull "$IMAGE"
@@ -38,12 +34,12 @@
         -v /usr/local/dcmi:/usr/local/dcmi:ro \
         -v /usr/local/Ascend/driver/tools/hccn_tool:/usr/local/Ascend/driver/tools/hccn_tool:ro \
         -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi:ro \
-        -v /usr/local/Ascend/driver:/usr/local/Ascend/driver:ro \
+        -v /usr/local/Ascend/driver/lib64:/usr/local/Ascend/driver/lib64:ro \
+        -v /usr/local/Ascend/driver/version.info:/usr/local/Ascend/driver/version.info:ro \
         -v /etc/ascend_install.info:/etc/ascend_install.info:ro \
-        -v /etc/hccn.conf:/etc/hccn.conf:ro \
-        -v "$MODEL_PATH:/data/weights/MiniMax-M2.7-w8a8-QuaRot:ro" \
+        -v "$MODEL_PATH:/data/weights/Qwen3.8-27B-w8a8:ro" \
         -v /data/ucm:/data/ucm \
-        -e ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 \
+        -e ASCEND_RT_VISIBLE_DEVICES=0,1 \
         -e ENABLE_UCM_PATCH=1 \
         -e UCM_LOG_PATH=/data/ucm/log \
         --workdir /workspace \
@@ -56,7 +52,7 @@
     Run **inside the container** to create `/workspace/ucm_config_example.yaml`:
 
     ```bash
-    cat > /workspace/ucm_config_example.yaml <<'EOF'
+    cat > /workspace/ucm_config_example.yaml <<'YAML'
     ucm_connectors:
       - ucm_connector_name: "UcmPipelineStore"
         ucm_connector_config:
@@ -65,48 +61,47 @@
           posix_capacity_gb: 10240
           posix_io_engine: "psync"
           posix_data_trans_concurrency: 32
-    EOF
+    YAML
     ```
 
-    - `Cache|Posix` transfers KV data through host memory and persists it under `/data/ucm/cache`.
     - `posix_capacity_gb: 10240` sets the UCM-visible filesystem capacity in GiB; garbage collection starts when estimated KV cache usage reaches about 70% of it.
     - `posix_io_engine: "psync"` selects synchronous I/O; `posix_data_trans_concurrency: 32` limits concurrent Posix transfer tasks.
+    - Qwen3.8 uses a hybrid attention layout. UCM needs both attention KV and the matching recurrent state to resume a prefix. Keep the hybrid KV cache manager enabled and set `--mamba-cache-mode align` in the serving command below.
 
-    For parameter definitions, see [Configuration Parameters](../../../reference/config-parameters.md).
+    For parameter definitions and defaults, see [Configuration Parameters](../../../../reference/config-parameters.md).
 
     ## 3. Launch the service
 
-    For serving parameters, refer to the [official vLLM-Ascend guide](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/MiniMax-M2.html).
+    For serving parameters, refer to the [official vLLM-Ascend guide](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/Qwen3.8-27B.html).
 
     Run **inside the container**:
 
     ```bash
-    export MODEL_PATH=/data/weights/MiniMax-M2.7-w8a8-QuaRot
-
+    export MODEL_PATH=/data/weights/Qwen3.8-27B-w8a8
+    export ASCEND_RT_VISIBLE_DEVICES=0,1
     export HCCL_BUFFSIZE=512
-    export HCCL_OP_EXPANSION_MODE=AIV
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-
     export ENABLE_UCM_PATCH=1
     export UCM_LOG_PATH=/data/ucm/log
-    export UC_LOGGER_LEVEL=info
 
     vllm serve "$MODEL_PATH" \
-        --served-model-name MiniMax-M2.7 \
         --host 0.0.0.0 \
         --port 7800 \
-        --trust-remote-code \
-        --tensor-parallel-size 8 \
+        --data-parallel-size 1 \
+        --tensor-parallel-size 2 \
         --quantization ascend \
-        --enable-expert-parallel \
+        --served-model-name qwen3.8 \
         --max-num-seqs 32 \
-        --seed 1024 \
-        --max-num-batched-tokens 32768 \
-        --gpu-memory-utilization 0.85 \
+        --max-model-len 131072 \
+        --max-num-batched-tokens 16384 \
+        --trust-remote-code \
         --enable-prefix-caching \
+        --block-size 128 \
+        --mamba-cache-mode align \
+        --gpu-memory-utilization 0.85 \
+        --speculative-config '{"method":"mtp","num_speculative_tokens":3,"enforce_eager":true}' \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --additional-config '{"enable_cpu_binding":true}' \
-        --model-loader-extra-config '{"enable_multithread_load":true,"num_threads":16}' \
         --kv-transfer-config '{
             "kv_connector": "UCMConnector",
             "kv_connector_module_path": "ucm.integration.vllm.ucm_connector",
@@ -137,32 +132,33 @@
     curl --fail-with-body http://127.0.0.1:7800/v1/chat/completions \
         -H 'Content-Type: application/json' \
         -d '{
-            "model": "MiniMax-M2.7",
+            "model": "qwen3.8",
             "messages": [
                 {
                     "role": "user",
                     "content": "Explain the role of KV cache in large language model inference."
                 }
             ],
-            "max_completion_tokens": 1024,
-            "temperature": 0
+            "max_completion_tokens": 512,
+            "temperature": 0,
+            "chat_template_kwargs": {"enable_thinking": false}
         }'
     ```
 
-    Expect HTTP 200, `MiniMax-M2.7` in the model list, and a chat completion response containing the `choices` field.
+    Expect HTTP 200, `qwen3.8` in the model list, and generated text under `choices[0].message.content`.
 
 === "A3"
 
-    Deploy [MiniMax-M3.1-Flash-W4A8](https://www.modelscope.cn/models/vllm-ascend/MiniMax-M3.1-Flash-W4A8) with UCM on vLLM-Ascend using a prebuilt Docker image on Atlas 800I A3.
+    Deploy [Qwen3.8-27B-w8a8](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8) with UCM on vLLM-Ascend using a prebuilt Docker image on Atlas 800I A3.
 
     <h2>1. Start the Docker container</h2>
 
-    Set `MODEL_PATH` to the local model directory and copy an A3-compatible **UCM image** reference supporting MiniMax-M3.1-Flash from [Quickstart](../../quick_start/index.md#vllm-ascend) into `IMAGE`. Run on the **host**:
+    Set `MODEL_PATH` to the local model directory and copy an A3-compatible **UCM image** reference from [Quickstart](../../../quick_start/index.md#vllm-ascend) into `IMAGE`. Run on the **host**:
 
     ```bash
-    export MODEL_PATH=/data/weights/MiniMax-M3.1-Flash-W4A8
+    export MODEL_PATH=/data/weights/Qwen3.8-27B-w8a8
     export IMAGE='<full A3 UCM image reference from Quickstart>'
-    export CONTAINER_NAME=minimax31flash-ucm-a3
+    export CONTAINER_NAME=qwen38-ucm-a3
 
     mkdir -p /data/ucm/cache /data/ucm/log
     docker pull "$IMAGE"
@@ -193,12 +189,12 @@
         -v /usr/local/dcmi:/usr/local/dcmi:ro \
         -v /usr/local/Ascend/driver/tools/hccn_tool:/usr/local/Ascend/driver/tools/hccn_tool:ro \
         -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi:ro \
-        -v /usr/local/Ascend/driver:/usr/local/Ascend/driver:ro \
+        -v /usr/local/Ascend/driver/lib64:/usr/local/Ascend/driver/lib64:ro \
+        -v /usr/local/Ascend/driver/version.info:/usr/local/Ascend/driver/version.info:ro \
         -v /etc/ascend_install.info:/etc/ascend_install.info:ro \
-        -v /etc/hccn.conf:/etc/hccn.conf:ro \
-        -v "$MODEL_PATH:/data/weights/MiniMax-M3.1-Flash-W4A8:ro" \
+        -v "$MODEL_PATH:/data/weights/Qwen3.8-27B-w8a8:ro" \
         -v /data/ucm:/data/ucm \
-        -e ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15 \
+        -e ASCEND_RT_VISIBLE_DEVICES=0,1 \
         -e ENABLE_UCM_PATCH=1 \
         -e UCM_LOG_PATH=/data/ucm/log \
         --workdir /workspace \
@@ -211,7 +207,7 @@
     Run **inside the container** to create `/workspace/ucm_config_example.yaml`:
 
     ```bash
-    cat > /workspace/ucm_config_example.yaml <<'EOF'
+    cat > /workspace/ucm_config_example.yaml <<'YAML'
     ucm_connectors:
       - ucm_connector_name: "UcmPipelineStore"
         ucm_connector_config:
@@ -220,68 +216,47 @@
           posix_capacity_gb: 10240
           posix_io_engine: "psync"
           posix_data_trans_concurrency: 32
-    EOF
+    YAML
     ```
 
-    - `Cache|Posix` transfers KV data through host memory and persists it under `/data/ucm/cache`.
     - `posix_capacity_gb: 10240` sets the UCM-visible filesystem capacity in GiB; garbage collection starts when estimated KV cache usage reaches about 70% of it.
     - `posix_io_engine: "psync"` selects synchronous I/O; `posix_data_trans_concurrency: 32` limits concurrent Posix transfer tasks.
+    - Qwen3.8 uses a hybrid attention layout. UCM needs both attention KV and the matching recurrent state to resume a prefix. Keep the hybrid KV cache manager enabled and set `--mamba-cache-mode align` in the serving command below.
 
-    For parameter definitions, see [Configuration Parameters](../../../reference/config-parameters.md).
+    For parameter definitions and defaults, see [Configuration Parameters](../../../../reference/config-parameters.md).
 
     <h2>3. Launch the service</h2>
 
-    For serving parameters, refer to the [official vLLM-Ascend guide](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/MiniMax-M3.1-Flash.html). Set `HCCL_IF_IP` to the host communication IP of the current node, as required by the official A3 example.
+    For serving parameters, refer to the [official vLLM-Ascend guide](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/Qwen3.8-27B.html).
 
     Run **inside the container**:
 
     ```bash
-    export MODEL_PATH=/data/weights/MiniMax-M3.1-Flash-W4A8
+    export MODEL_PATH=/data/weights/Qwen3.8-27B-w8a8
+    export ASCEND_RT_VISIBLE_DEVICES=0,1
+    export HCCL_BUFFSIZE=512
+    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export ENABLE_UCM_PATCH=1
     export UCM_LOG_PATH=/data/ucm/log
-    export UC_LOGGER_LEVEL=info
-
-    export VLLM_USE_V2_MODEL_RUNNER=1
-    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-    export HCCL_BUFFSIZE=1024
-    export HCCL_IF_BASE_PORT=61000
-    export HCCL_OP_EXPANSION_MODE="AIV"
-    export HCCL_IF_IP="<host communication IP>"
 
     vllm serve "$MODEL_PATH" \
         --host 0.0.0.0 \
         --port 7800 \
-        --served-model-name minimax-m3.1-flash \
-        --trust-remote-code \
-        --max-model-len 133000 \
-        --tensor-parallel-size 4 \
-        --data-parallel-size 4 \
-        --enable-expert-parallel \
-        --max-num-seqs 32 \
-        --disable-hybrid-kv-cache-manager \
-        --gpu-memory-utilization 0.92 \
+        --data-parallel-size 1 \
+        --tensor-parallel-size 2 \
         --quantization ascend \
-        --reasoning-parser minimax_m3 \
-        --enable-auto-tool-choice \
-        --tool-call-parser minimax_m3 \
-        --limit-mm-per-prompt '{"image":1,"video":0}' \
-        --enable-chunked-prefill \
+        --served-model-name qwen3.8 \
+        --max-num-seqs 32 \
+        --max-model-len 131072 \
+        --max-num-batched-tokens 16384 \
+        --trust-remote-code \
         --enable-prefix-caching \
+        --block-size 128 \
+        --mamba-cache-mode align \
+        --gpu-memory-utilization 0.85 \
+        --speculative-config '{"method":"mtp","num_speculative_tokens":3,"enforce_eager":true}' \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
-        --additional-config '{
-            "enable_cpu_binding": true,
-            "enable_flashcomm1": true,
-            "multistream_overlap_shared_expert": true,
-            "enable_shared_expert_dp": true,
-            "weight_nz_mode": 1
-        }' \
-        --speculative-config '{
-            "method":"dspark",
-            "num_speculative_tokens":7,
-            "enforce_eager":false,
-            "kv_cache_dtype":"bfloat16"
-        }' \
-        --safetensors-load-strategy prefetch \
+        --additional-config '{"enable_cpu_binding":true}' \
         --kv-transfer-config '{
             "kv_connector": "UCMConnector",
             "kv_connector_module_path": "ucm.integration.vllm.ucm_connector",
@@ -312,32 +287,33 @@
     curl --fail-with-body http://127.0.0.1:7800/v1/chat/completions \
         -H 'Content-Type: application/json' \
         -d '{
-            "model": "minimax-m3.1-flash",
+            "model": "qwen3.8",
             "messages": [
                 {
                     "role": "user",
                     "content": "Explain the role of KV cache in large language model inference."
                 }
             ],
-            "max_completion_tokens": 1024,
-            "temperature": 0
+            "max_completion_tokens": 512,
+            "temperature": 0,
+            "chat_template_kwargs": {"enable_thinking": false}
         }'
     ```
 
-    Expect HTTP 200, `minimax-m3.1-flash` in the model list, and a chat completion response containing the `choices` field.
+    Expect HTTP 200, `qwen3.8` in the model list, and generated text under `choices[0].message.content`.
 
 === "A5"
 
-    Deploy [MiniMax-M3.1-Flash-W8A8-MXFP8](https://www.modelscope.cn/models/Eco-Tech/Minimax-M3.1-Flash-w8a8-mxfp8) with UCM on vLLM-Ascend using a prebuilt Docker image on Ascend 950DT.
+    Deploy [Qwen3.8-27B-w8a8c8-mxfp8](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8c8-mxfp8) with UCM on vLLM-Ascend using a prebuilt Docker image on Ascend 950DT.
 
     <h2>1. Start the Docker container</h2>
 
-    Set `MODEL_PATH` to the local model directory. The [Quickstart](../../quick_start/index.md#vllm-ascend) selector does not list A5, so `IMAGE` is set to the A5 **UCM image** published with UCM v0.11.0rc1. Run on the **host**:
+    Set `MODEL_PATH` to the local model directory. The [Quickstart](../../../quick_start/index.md#vllm-ascend) selector does not list A5, so `IMAGE` is set to the A5 **UCM image** published with UCM v0.11.0rc1. Run on the **host**:
 
     ```bash
-    export MODEL_PATH=/data/weights/MiniMax-M3.1-Flash-W8A8-MXFP8
+    export MODEL_PATH=/data/weights/Qwen3.8-27B-w8a8c8-mxfp8
     export IMAGE=docker.io/unifiedcachemanager/vllm-ascend:v0.30.0-a5-ucm-0.11.0rc1
-    export CONTAINER_NAME=minimax31flash-ucm-a5
+    export CONTAINER_NAME=qwen38-ucm-a5
 
     mkdir -p /data/ucm/cache /data/ucm/log
     docker pull "$IMAGE"
@@ -345,14 +321,14 @@
     docker run --rm -it \
         --name "$CONTAINER_NAME" \
         --network host \
-        --shm-size=100g \
+        --shm-size=1g \
         -e ASCEND_VISIBLE_DEVICES=0-7 \
         -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
         -v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json \
         -v /etc/hixlep/:/etc/hixlep/ \
         -v /usr/local/sbin:/usr/local/sbin \
         -v /lib/route.conf:/lib/route.conf \
-        -v "$MODEL_PATH:/data/weights/MiniMax-M3.1-Flash-W8A8-MXFP8:ro" \
+        -v "$MODEL_PATH:/data/weights/Qwen3.8-27B-w8a8c8-mxfp8:ro" \
         -v /data/ucm:/data/ucm \
         -e ENABLE_UCM_PATCH=1 \
         -e UCM_LOG_PATH=/data/ucm/log \
@@ -368,7 +344,7 @@
     Run **inside the container** to create `/workspace/ucm_config_example.yaml`:
 
     ```bash
-    cat > /workspace/ucm_config_example.yaml <<'EOF'
+    cat > /workspace/ucm_config_example.yaml <<'YAML'
     ucm_connectors:
       - ucm_connector_name: "UcmPipelineStore"
         ucm_connector_config:
@@ -377,63 +353,51 @@
           posix_capacity_gb: 10240
           posix_io_engine: "psync"
           posix_data_trans_concurrency: 32
-    EOF
+    YAML
     ```
 
-    - `Cache|Posix` transfers KV data through host memory and persists it under `/data/ucm/cache`.
     - `posix_capacity_gb: 10240` sets the UCM-visible filesystem capacity in GiB; garbage collection starts when estimated KV cache usage reaches about 70% of it.
     - `posix_io_engine: "psync"` selects synchronous I/O; `posix_data_trans_concurrency: 32` limits concurrent Posix transfer tasks.
+    - Qwen3.8 uses a hybrid attention layout. UCM needs both attention KV and the matching recurrent state to resume a prefix. Keep the hybrid KV cache manager enabled and set `--mamba-cache-mode align` in the serving command below.
 
-    For parameter definitions, see [Configuration Parameters](../../../reference/config-parameters.md).
+    For parameter definitions and defaults, see [Configuration Parameters](../../../../reference/config-parameters.md).
 
     <h2>3. Launch the service</h2>
 
-    For serving parameters, refer to the [official vLLM-Ascend guide](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/MiniMax-M3.1-Flash.html).
+    For serving parameters, refer to the [official vLLM-Ascend guide](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/Qwen3.8-27B.html).
 
     Run **inside the container**:
 
     ```bash
-    export MODEL_PATH=/data/weights/MiniMax-M3.1-Flash-W8A8-MXFP8
+    export MODEL_PATH=/data/weights/Qwen3.8-27B-w8a8c8-mxfp8
     export ENABLE_UCM_PATCH=1
     export UCM_LOG_PATH=/data/ucm/log
     export UC_LOGGER_LEVEL=info
 
-    export VLLM_USE_V2_MODEL_RUNNER=1
+    export HCCL_BUFFSIZE=512
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-    export HCCL_BUFFSIZE=1024
-    export HCCL_OP_EXPANSION_MODE="CCU_SCHED"
 
     vllm serve "$MODEL_PATH" \
         --host 0.0.0.0 \
         --port 7800 \
-        --served-model-name minimax-m3.1-flash \
-        --trust-remote-code \
-        --max-model-len 133000 \
-        --tensor-parallel-size 4 \
-        --data-parallel-size 2 \
-        --enable-expert-parallel \
-        --max-num-seqs 32 \
-        --disable-hybrid-kv-cache-manager \
-        --gpu-memory-utilization 0.92 \
+        --data-parallel-size 1 \
+        --tensor-parallel-size 1 \
         --quantization ascend \
-        --reasoning-parser minimax_m3 \
-        --limit-mm-per-prompt '{"image":1,"video":0}' \
-        --enable-chunked-prefill \
+        --kv-cache-dtype mxfp8 \
+        --served-model-name qwen3.8 \
+        --max-num-seqs 32 \
+        --max-model-len 262144 \
+        --max-num-batched-tokens 16384 \
+        --trust-remote-code \
         --enable-prefix-caching \
+        --mamba-cache-mode align \
+        --gpu-memory-utilization 0.85 \
+        --enable-auto-tool-choice \
+        --tool-call-parser qwen3_coder \
+        --reasoning-parser qwen3 \
+        --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3}' \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
-        --additional-config '{
-            "enable_cpu_binding": true,
-            "enable_flashcomm1": true,
-            "multistream_overlap_shared_expert": false,
-            "enable_shared_expert_dp": true
-        }' \
-        --speculative-config '{
-            "method":"dspark",
-            "num_speculative_tokens":7,
-            "enforce_eager":true,
-            "kv_cache_dtype":"bfloat16"
-        }' \
-        --safetensors-load-strategy prefetch \
+        --additional-config '{"enable_cpu_binding":true,"enable_flashcomm1":true}' \
         --kv-transfer-config '{
             "kv_connector": "UCMConnector",
             "kv_connector_module_path": "ucm.integration.vllm.ucm_connector",
@@ -464,32 +428,33 @@
     curl --fail-with-body http://127.0.0.1:7800/v1/chat/completions \
         -H 'Content-Type: application/json' \
         -d '{
-            "model": "minimax-m3.1-flash",
+            "model": "qwen3.8",
             "messages": [
                 {
                     "role": "user",
                     "content": "Explain the role of KV cache in large language model inference."
                 }
             ],
-            "max_completion_tokens": 1024,
-            "temperature": 0
+            "max_completion_tokens": 512,
+            "temperature": 0,
+            "chat_template_kwargs": {"enable_thinking": false}
         }'
     ```
 
-    Expect HTTP 200, `minimax-m3.1-flash` in the model list, and a chat completion response containing the `choices` field.
+    Expect HTTP 200, `qwen3.8` in the model list, and generated text under `choices[0].message.content`.
 
 === "H100"
 
-    Deploy `MiniMax-M3` with UCM on vLLM using a prebuilt Docker image on NVIDIA H100.
+    Deploy `Qwen3.8-27B` with UCM on vLLM using a prebuilt Docker image on NVIDIA H100.
 
     <h2>1. Start the Docker container</h2>
 
-    Set `MODEL_PATH` to the local model directory and copy a CUDA **UCM image** reference supporting this model and H100 from [Quickstart](../../quick_start/index.md#vllm) into `IMAGE`. Run on the **host**:
+    Set `MODEL_PATH` to the local model directory and copy a CUDA **UCM image** reference supporting this model and H100 from [Quickstart](../../../quick_start/index.md#vllm) into `IMAGE`. Run on the **host**:
 
     ```bash
-    export MODEL_PATH=/data/weights/MiniMax-M3
+    export MODEL_PATH=/data/weights/Qwen3.8-27B
     export IMAGE='<full CUDA UCM image reference from Quickstart>'
-    export CONTAINER_NAME=minimax3-ucm-h100
+    export CONTAINER_NAME=qwen38-ucm-h100
 
     mkdir -p /data/ucm/cache /data/ucm/log
     docker pull "$IMAGE"
@@ -499,7 +464,7 @@
         --gpus '"device=0,1,2,3,4,5,6,7"' \
         --ipc=host \
         --network=host \
-        -v "$MODEL_PATH:/data/weights/MiniMax-M3:ro" \
+        -v "$MODEL_PATH:/data/weights/Qwen3.8-27B:ro" \
         -v /data/ucm:/data/ucm \
         --workdir /workspace \
         --entrypoint /bin/bash \
@@ -529,14 +494,14 @@
     - `posix_capacity_gb: 10240` sets the UCM-visible filesystem capacity in GiB; garbage collection starts when estimated KV cache usage reaches about 70% of it.
     - `posix_io_engine: "psync"` selects synchronous I/O; `posix_data_trans_concurrency: 32` limits concurrent Posix transfer tasks.
 
-    For parameter definitions, see [Configuration Parameters](../../../reference/config-parameters.md).
+    For parameter definitions, see [Configuration Parameters](../../../../reference/config-parameters.md).
 
     <h2>3. Launch the service</h2>
 
     Run **inside the container**:
 
     ```bash
-    export MODEL_PATH=/data/weights/MiniMax-M3
+    export MODEL_PATH=/data/weights/Qwen3.8-27B
     export ENABLE_UCM_PATCH=1
     export UCM_LOG_PATH=/data/ucm/log
 
@@ -544,19 +509,21 @@
         --host 0.0.0.0 \
         --port 7800 \
         --data-parallel-size 1 \
-        --tensor-parallel-size 4 \
-        --served-model-name minimax-m3 \
+        --tensor-parallel-size 2 \
+        --dtype bfloat16 \
+        --served-model-name qwen3.8 \
+        --max-num-seqs 32 \
+        --max-model-len 131072 \
+        --max-num-batched-tokens 16384 \
         --trust-remote-code \
-        --max-model-len 32768 \
-        --max-num-seqs 8 \
-        --max-num-batched-tokens 8192 \
-        --gpu-memory-utilization 0.90 \
         --enable-prefix-caching \
         --block-size 128 \
-        --enable-auto-tool-choice \
-        --tool-call-parser minimax_m3 \
-        --reasoning-parser minimax_m3 \
-        --enforce-eager \
+        --mamba-cache-mode align \
+        --gpu-memory-utilization 0.85 \
+        --language-model-only \
+        --reasoning-parser qwen3 \
+        --speculative-config '{"method":"mtp","num_speculative_tokens":3,"enforce_eager":true}' \
+        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --kv-transfer-config '{
             "kv_connector": "UCMConnector",
             "kv_connector_module_path": "ucm.integration.vllm.ucm_connector",
@@ -587,16 +554,17 @@
     curl --fail-with-body http://127.0.0.1:7800/v1/chat/completions \
         -H 'Content-Type: application/json' \
         -d '{
-            "model": "minimax-m3",
+            "model": "qwen3.8",
             "messages": [
                 {
                     "role": "user",
                     "content": "Explain the role of KV cache in large language model inference."
                 }
             ],
-            "max_completion_tokens": 1024,
-            "temperature": 0
+            "max_completion_tokens": 512,
+            "temperature": 0,
+            "chat_template_kwargs": {"enable_thinking": false}
         }'
     ```
 
-    Expect HTTP 200, `minimax-m3` in the model list, and a chat completion response containing the `choices` field.
+    Expect HTTP 200, `qwen3.8` in the model list, and generated text under `choices[0].message.content`.

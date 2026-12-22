@@ -1,14 +1,14 @@
-# GLM 系列模型
+# GLM Model Family
 
 === "A2"
 
     === "GLM-4.7-W8A8-floatmtp"
 
-        本教程使用预构建 Docker 镜像，在 Atlas 800 A2 上通过 vLLM-Ascend 部署 [GLM-4.7-W8A8-floatmtp](https://www.modelscope.cn/models/Eco-Tech/GLM-4.7-W8A8-floatmtp) 并接入 UCM。
+        Deploy [GLM-4.7-W8A8-floatmtp](https://www.modelscope.cn/models/Eco-Tech/GLM-4.7-W8A8-floatmtp) with UCM on vLLM-Ascend using a prebuilt Docker image on Atlas 800 A2.
 
-        ## 1. 启动 Docker 容器
+        ## 1. Start the Docker container
 
-        将 `MODEL_PATH` 设为本地模型目录，从[快速开始](../../quick_start/index.md#vllm-ascend)复制支持 GLM-4.7 且匹配 Ascend 硬件的 **UCM 镜像**地址到 `IMAGE`，在**宿主机**执行：
+        Set `MODEL_PATH` to the local model directory and copy a **UCM image** reference supporting GLM-4.7 and your Ascend hardware from [Quickstart](../../../quick_start/index.md#vllm-ascend) into `IMAGE`. Run on the **host**:
 
         ```bash
         export MODEL_PATH=/data/weights/GLM-4.7-W8A8-floatmtp
@@ -49,9 +49,9 @@
             "$IMAGE"
         ```
 
-        ## 2. 配置 UCM
+        ## 2. Configure UCM
 
-        在**容器内**执行，创建 `/workspace/ucm_config_example.yaml`：
+        Run **inside the container** to create `/workspace/ucm_config_example.yaml`:
 
         ```bash
         cat > /workspace/ucm_config_example.yaml <<'EOF'
@@ -66,17 +66,17 @@
         EOF
         ```
 
-        - `Cache|Posix` 通过主机内存传输 KV 数据，并将其持久化到 `/data/ucm/cache`。
-        - `posix_capacity_gb: 10240` 设置 UCM 可使用的文件系统容量（GiB），预计 KV 缓存用量达到约 70% 时开始垃圾回收。
-        - `posix_io_engine: "psync"` 使用同步 I/O 引擎，`posix_data_trans_concurrency: 32` 限制并发传输任务数。
+        - `Cache|Posix` transfers KV data through host memory and persists it under `/data/ucm/cache`.
+        - `posix_capacity_gb: 10240` sets the UCM-visible filesystem capacity in GiB; garbage collection starts when estimated KV cache usage reaches about 70% of it.
+        - `posix_io_engine: "psync"` selects synchronous I/O; `posix_data_trans_concurrency: 32` limits concurrent Posix transfer tasks.
 
-        参数定义见[配置参数](../../../reference/config-parameters.md)。
+        For parameter definitions, see [Configuration Parameters](../../../../reference/config-parameters.md).
 
-        ## 3. 启动在线服务
+        ## 3. Launch the service
 
-        服务参数参考 [vLLM-Ascend 官方指南](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/GLM4.x.html)。
+        For serving parameters, refer to the [official vLLM-Ascend guide](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/GLM4.x.html).
 
-        在**容器内**执行：
+        Run **inside the container**:
 
         ```bash
         export MODEL_PATH=/data/weights/GLM-4.7-W8A8-floatmtp
@@ -120,18 +120,18 @@
             }'
         ```
 
-        `--kv-transfer-config` 用于将 vLLM 接入 UCM，并指定上一步创建的配置文件：
+        `--kv-transfer-config` connects vLLM to UCM and specifies the configuration file created above:
 
-        | 字段 | 作用 |
+        | Field | Purpose |
         | --- | --- |
-        | `kv_connector` | 选择 `UCMConnector`。 |
-        | `kv_connector_module_path` | 指定 Connector 模块：`ucm.integration.vllm.ucm_connector`。 |
-        | `kv_role` | `kv_both` 同时启用缓存加载和保存。 |
-        | `kv_connector_extra_config.UCM_CONFIG_FILE` | 指向 `/workspace/ucm_config_example.yaml`。 |
+        | `kv_connector` | Selects `UCMConnector`. |
+        | `kv_connector_module_path` | Specifies the connector module: `ucm.integration.vllm.ucm_connector`. |
+        | `kv_role` | `kv_both` enables both cache loading and saving. |
+        | `kv_connector_extra_config.UCM_CONFIG_FILE` | Points to `/workspace/ucm_config_example.yaml`. |
 
-        ## 4. 调用 API
+        ## 4. Call the API
 
-        服务就绪后，打开**第二个宿主机终端**：
+        Once the service is ready, open a **second host terminal**:
 
         ```bash
         curl --fail http://127.0.0.1:7800/health
@@ -152,21 +152,21 @@
             }'
         ```
 
-        预期返回 HTTP 200，模型列表包含 `glm`，Chat Completions 响应包含 `choices` 字段。
+        Expect HTTP 200, `glm` in the model list, and a chat completion response containing the `choices` field.
 
     === "GLM-5.2-w4a8c8"
 
         <span id="a2-glm-5-2-w4a8c8"></span>
 
-        本节使用预构建 Docker 镜像，在单个 Atlas 800 A2 节点（8 卡 TP8）上通过 vLLM-Ascend 0.34.0rc1 部署 [GLM-5.2-w4a8c8](https://www.modelscope.cn/models/Eco-Tech/GLM-5.2-w4a8c8) 并接入 UCM（同时提供 Connector v1 与 Connector v2 配置）。
+        Deploy [GLM-5.2-w4a8c8](https://www.modelscope.cn/models/Eco-Tech/GLM-5.2-w4a8c8) with UCM on vLLM-Ascend 0.34.0rc1 using a prebuilt Docker image on a single Atlas 800 A2 node (8 cards, TP8). Both Connector v1 and Connector v2 configurations are provided.
 
-        <h3>1. 启动 Docker 容器</h3>
+        <h3>1. Start the Docker container</h3>
 
-        将 `MODEL_PATH` 设为本地模型目录，并从[快速开始](../../quick_start/index.md#vllm-ascend)复制支持该模型的 A2 兼容 **UCM 镜像**引用填入 `IMAGE`。在**宿主机**执行：
+        Set `MODEL_PATH` to the local model directory and copy an A2-compatible **UCM image** reference supporting this model from [Quickstart](../../../quick_start/index.md#vllm-ascend) into `IMAGE`. Run on the **host**:
 
         ```bash
         export MODEL_PATH=/data/weights/GLM-5.2-w4a8c8
-        export IMAGE='<A2 UCM 镜像完整引用，来自快速开始>'
+        export IMAGE='<full A2 UCM image reference from Quickstart>'
         export CONTAINER_NAME=glm52w4a8c8-ucm-a2
 
         mkdir -p /data/ucm/cache /data/ucm/log
@@ -203,9 +203,9 @@
             "$IMAGE"
         ```
 
-        <h3>2. 配置 UCM</h3>
+        <h3>2. Configure UCM</h3>
 
-        在**容器内**执行，按所用连接器版本创建 UCM 配置文件：
+        Run **inside the container** to create the UCM configuration file for your chosen connector version:
 
         === "Connector v1"
 
@@ -237,15 +237,15 @@
             EOF
             ```
 
-        - `Cache|Posix` 通过主机内存传输 KV 数据，并将其持久化到 `/data/ucm/cache`。
-        - `posix_capacity_gb: 10240` 设置 UCM 可使用的文件系统容量（GiB），预计 KV 缓存用量达到约 70% 时开始垃圾回收。
-        - `posix_io_engine: "psync"` 使用同步 I/O 引擎；Connector v1 使用 `posix_data_trans_concurrency: 32` 限制并发传输任务数，Connector v2 使用 `cache_buffer_capacity_gb: 128` 配置主机内存缓存容量（GiB）。
+        - `Cache|Posix` transfers KV data through host memory and persists it under `/data/ucm/cache`.
+        - `posix_capacity_gb: 10240` sets the UCM-visible filesystem capacity in GiB; garbage collection starts when estimated KV cache usage reaches about 70% of it.
+        - `posix_io_engine: "psync"` selects synchronous I/O. Connector v1 uses `posix_data_trans_concurrency: 32` to limit concurrent Posix transfer tasks; Connector v2 uses `cache_buffer_capacity_gb: 128` to configure host memory cache capacity in GiB.
 
-        参数定义见[配置参数](../../../reference/config-parameters.md)。
+        For parameter definitions, see [Configuration Parameters](../../../../reference/config-parameters.md).
 
-        <h3>3. 启动在线服务</h3>
+        <h3>3. Launch the service</h3>
 
-        在**容器内**执行：
+        Run **inside the container**:
 
         === "Connector v1"
 
@@ -362,18 +362,18 @@
                 }'
             ```
 
-        `--kv-transfer-config` 用于将 vLLM 接入 UCM，并指定上一步创建的配置文件：
+        `--kv-transfer-config` connects vLLM to UCM and specifies the configuration file created above:
 
-        | 字段 | 作用 |
+        | Field | Purpose |
         | --- | --- |
-        | `kv_connector` | 选择 `UCMConnector`。 |
-        | `kv_connector_module_path` | Connector v1 使用 `ucm.integration.vllm.ucm_connector`，Connector v2 使用 `ucm.integration.vllm.v2.ucm_connector`。 |
-        | `kv_role` | `kv_both` 同时启用缓存加载和保存。 |
-        | `kv_connector_extra_config.UCM_CONFIG_FILE` | 指向 `/workspace/ucm_config_example.yaml`（v1）或 `/workspace/ucm_config_v2.yaml`（v2）。 |
+        | `kv_connector` | Selects `UCMConnector`. |
+        | `kv_connector_module_path` | Uses `ucm.integration.vllm.ucm_connector` for Connector v1 or `ucm.integration.vllm.v2.ucm_connector` for Connector v2. |
+        | `kv_role` | `kv_both` enables both cache loading and saving. |
+        | `kv_connector_extra_config.UCM_CONFIG_FILE` | Points to `/workspace/ucm_config_example.yaml` (v1) or `/workspace/ucm_config_v2.yaml` (v2). |
 
-        <h3>4. 调用 API</h3>
+        <h3>4. Call the API</h3>
 
-        服务就绪后，打开**第二个宿主机终端**：
+        Once the service is ready, open a **second host terminal**:
 
         ```bash
         curl --fail http://127.0.0.1:7800/health
@@ -394,21 +394,21 @@
             }'
         ```
 
-        预期返回 HTTP 200，模型列表包含 `glm52`，Chat Completions 响应包含 `choices` 字段。
+        Expect HTTP 200, `glm52` in the model list, and a chat completion response containing the `choices` field.
 
     === "GLM-5.3-Flash-w4a8"
 
         <span id="a2-glm-5-3-flash-w4a8"></span>
 
-        本节使用预构建 Docker 镜像，在单个 Atlas 800 A2 节点（8 卡 TP8）上通过 vLLM-Ascend 0.34.0rc1 部署 `GLM-5.3-Flash-w4a8` 并接入 UCM（同时提供 Connector v1 与 Connector v2 配置）。
+        Deploy `GLM-5.3-Flash-w4a8` with UCM on vLLM-Ascend 0.34.0rc1 using a prebuilt Docker image on a single Atlas 800 A2 node (8 cards, TP8). Both Connector v1 and Connector v2 configurations are provided.
 
-        <h3>1. 启动 Docker 容器</h3>
+        <h3>1. Start the Docker container</h3>
 
-        将 `MODEL_PATH` 设为本地模型目录，并从[快速开始](../../quick_start/index.md#vllm-ascend)复制支持该模型的 A2 兼容 **UCM 镜像**引用填入 `IMAGE`。在**宿主机**执行：
+        Set `MODEL_PATH` to the local model directory and copy an A2-compatible **UCM image** reference supporting this model from [Quickstart](../../../quick_start/index.md#vllm-ascend) into `IMAGE`. Run on the **host**:
 
         ```bash
         export MODEL_PATH=/data/weights/GLM-5.3-Flash-w4a8
-        export IMAGE='<A2 UCM 镜像完整引用，来自快速开始>'
+        export IMAGE='<full A2 UCM image reference from Quickstart>'
         export CONTAINER_NAME=glm53flashw4a8-ucm-a2
 
         mkdir -p /data/ucm/cache /data/ucm/log
@@ -445,9 +445,9 @@
             "$IMAGE"
         ```
 
-        <h3>2. 配置 UCM</h3>
+        <h3>2. Configure UCM</h3>
 
-        在**容器内**执行，按所用连接器版本创建 UCM 配置文件：
+        Run **inside the container** to create the UCM configuration file for your chosen connector version:
 
         === "Connector v1"
 
@@ -479,15 +479,15 @@
             EOF
             ```
 
-        - `Cache|Posix` 通过主机内存传输 KV 数据，并将其持久化到 `/data/ucm/cache`。
-        - `posix_capacity_gb: 10240` 设置 UCM 可使用的文件系统容量（GiB），预计 KV 缓存用量达到约 70% 时开始垃圾回收。
-        - `posix_io_engine: "psync"` 使用同步 I/O 引擎；Connector v1 使用 `posix_data_trans_concurrency: 32` 限制并发传输任务数，Connector v2 使用 `cache_buffer_capacity_gb: 128` 配置主机内存缓存容量（GiB）。
+        - `Cache|Posix` transfers KV data through host memory and persists it under `/data/ucm/cache`.
+        - `posix_capacity_gb: 10240` sets the UCM-visible filesystem capacity in GiB; garbage collection starts when estimated KV cache usage reaches about 70% of it.
+        - `posix_io_engine: "psync"` selects synchronous I/O. Connector v1 uses `posix_data_trans_concurrency: 32` to limit concurrent Posix transfer tasks; Connector v2 uses `cache_buffer_capacity_gb: 128` to configure host memory cache capacity in GiB.
 
-        参数定义见[配置参数](../../../reference/config-parameters.md)。
+        For parameter definitions, see [Configuration Parameters](../../../../reference/config-parameters.md).
 
-        <h3>3. 启动在线服务</h3>
+        <h3>3. Launch the service</h3>
 
-        在**容器内**执行：
+        Run **inside the container**:
 
         === "Connector v1"
 
@@ -590,18 +590,18 @@
                 }'
             ```
 
-        `--kv-transfer-config` 用于将 vLLM 接入 UCM，并指定上一步创建的配置文件：
+        `--kv-transfer-config` connects vLLM to UCM and specifies the configuration file created above:
 
-        | 字段 | 作用 |
+        | Field | Purpose |
         | --- | --- |
-        | `kv_connector` | 选择 `UCMConnector`。 |
-        | `kv_connector_module_path` | Connector v1 使用 `ucm.integration.vllm.ucm_connector`，Connector v2 使用 `ucm.integration.vllm.v2.ucm_connector`。 |
-        | `kv_role` | `kv_both` 同时启用缓存加载和保存。 |
-        | `kv_connector_extra_config.UCM_CONFIG_FILE` | 指向 `/workspace/ucm_config_example.yaml`（v1）或 `/workspace/ucm_config_v2.yaml`（v2）。 |
+        | `kv_connector` | Selects `UCMConnector`. |
+        | `kv_connector_module_path` | Uses `ucm.integration.vllm.ucm_connector` for Connector v1 or `ucm.integration.vllm.v2.ucm_connector` for Connector v2. |
+        | `kv_role` | `kv_both` enables both cache loading and saving. |
+        | `kv_connector_extra_config.UCM_CONFIG_FILE` | Points to `/workspace/ucm_config_example.yaml` (v1) or `/workspace/ucm_config_v2.yaml` (v2). |
 
-        <h3>4. 调用 API</h3>
+        <h3>4. Call the API</h3>
 
-        服务就绪后，打开**第二个宿主机终端**：
+        Once the service is ready, open a **second host terminal**:
 
         ```bash
         curl --fail http://127.0.0.1:7800/health
@@ -622,19 +622,19 @@
             }'
         ```
 
-        预期返回 HTTP 200，模型列表包含 `glm53`，Chat Completions 响应包含 `choices` 字段。
+        Expect HTTP 200, `glm53` in the model list, and a chat completion response containing the `choices` field.
 
     === "GLM-5.3-Flash-w8a8"
 
-        本节在 Atlas 800 A2 上通过 vLLM-Ascend 部署 [GLM-5.3-Flash-w8a8](https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-Flash-w8a8) 并接入 UCM。按[官方指南](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/GLM5.3-Flash.html)，该权重需两个 A2 节点以 DP2（每节点 1 个 DP rank、节点内 TP8）部署，以下步骤在**每个节点**执行。
+        Deploy [GLM-5.3-Flash-w8a8](https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-Flash-w8a8) with UCM on vLLM-Ascend on Atlas 800 A2. Per the [official guide](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/GLM5.3-Flash.html), this checkpoint runs on two A2 nodes with DP2 (one DP rank per node, TP8 inside each node), so the steps run on **every node**.
 
-        <h3>1. 启动 Docker 容器</h3>
+        <h3>1. Start the Docker container</h3>
 
-        将 `MODEL_PATH` 设为本地模型目录，并从[快速开始](../../quick_start/index.md#vllm-ascend)复制支持该模型的 A2 兼容 **UCM 镜像**引用填入 `IMAGE`。在**每个节点**的宿主机执行：
+        Set `MODEL_PATH` to the local model directory and copy an A2-compatible **UCM image** reference supporting this model from [Quickstart](../../../quick_start/index.md#vllm-ascend) into `IMAGE`. Run on **every node**:
 
         ```bash
         export MODEL_PATH=/data/weights/GLM-5.3-Flash-w8a8
-        export IMAGE='<A2 UCM 镜像完整引用，来自快速开始>'
+        export IMAGE='<full A2 UCM image reference from Quickstart>'
         export CONTAINER_NAME=glm53flashw8a8-ucm-a2
 
         mkdir -p /data/ucm/cache /data/ucm/log
@@ -671,9 +671,9 @@
             "$IMAGE"
         ```
 
-        <h3>2. 配置 UCM</h3>
+        <h3>2. Configure UCM</h3>
 
-        在**容器内**执行，创建 `/workspace/ucm_config_example.yaml`：
+        Run **inside the container** to create `/workspace/ucm_config_example.yaml`:
 
         ```bash
         cat > /workspace/ucm_config_example.yaml <<'EOF'
@@ -688,17 +688,17 @@
         EOF
         ```
 
-        - `Cache|Posix` 通过主机内存传输 KV 数据，并将其持久化到 `/data/ucm/cache`。
-        - `posix_capacity_gb: 10240` 设置 UCM 可使用的文件系统容量（GiB），预计 KV 缓存用量达到约 70% 时开始垃圾回收。
-        - `posix_io_engine: "psync"` 使用同步 I/O 引擎，`posix_data_trans_concurrency: 32` 限制并发传输任务数。
+        - `Cache|Posix` transfers KV data through host memory and persists it under `/data/ucm/cache`.
+        - `posix_capacity_gb: 10240` sets the UCM-visible filesystem capacity in GiB; garbage collection starts when estimated KV cache usage reaches about 70% of it.
+        - `posix_io_engine: "psync"` selects synchronous I/O; `posix_data_trans_concurrency: 32` limits concurrent Posix transfer tasks.
 
-        参数定义见[配置参数](../../../reference/config-parameters.md)。
+        For parameter definitions, see [Configuration Parameters](../../../../reference/config-parameters.md).
 
-        <h3>3. 启动在线服务</h3>
+        <h3>3. Launch the service</h3>
 
-        服务参数参考 [vLLM-Ascend 官方指南](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/GLM5.3-Flash.html)。
+        For serving parameters, refer to the [official vLLM-Ascend guide](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/GLM5.3-Flash.html).
 
-        在**每个节点**的容器内执行：
+        Run **inside the container** on **every node**:
 
         ```bash
         ```bash
@@ -820,18 +820,18 @@
         ```
         ```
 
-        `--kv-transfer-config` 用于将 vLLM 接入 UCM，并指定上一步创建的配置文件：
+        `--kv-transfer-config` connects vLLM to UCM and specifies the configuration file created above:
 
-        | 字段 | 作用 |
+        | Field | Purpose |
         | --- | --- |
-        | `kv_connector` | 选择 `UCMConnector`。 |
-        | `kv_connector_module_path` | 指定 Connector 模块：`ucm.integration.vllm.ucm_connector`。 |
-        | `kv_role` | `kv_both` 同时启用缓存加载和保存。 |
-        | `kv_connector_extra_config.UCM_CONFIG_FILE` | 指向 `/workspace/ucm_config_example.yaml`。 |
+        | `kv_connector` | Selects `UCMConnector`. |
+        | `kv_connector_module_path` | Specifies the connector module: `ucm.integration.vllm.ucm_connector`. |
+        | `kv_role` | `kv_both` enables both cache loading and saving. |
+        | `kv_connector_extra_config.UCM_CONFIG_FILE` | Points to `/workspace/ucm_config_example.yaml`. |
 
-        <h3>4. 调用 API</h3>
+        <h3>4. Call the API</h3>
 
-        服务就绪后，打开**第二个宿主机终端**：
+        Once the service is ready, open a **second host terminal**:
 
         ```bash
         curl --fail http://127.0.0.1:7800/health
@@ -850,16 +850,16 @@
             }'
         ```
 
-        预期返回 HTTP 200，模型列表包含 `glm`，Chat Completions 响应包含 `choices` 字段。
+        Expect HTTP 200, `glm` in the model list, and a chat completion response containing the `choices` field.
 
-        ## 5. 性能测试数据
+        ## 5. Performance test data
 
-        - 来源：仅数据　｜　测试点：6 条
-        - 镜像 v0.32.0rc1：基线 v0.10.0 ｜ 部署 双机16卡 ｜ 6 条
+        - Source: Data only | Test points: 6
+        - Image v0.32.0rc1: baseline v0.10.0 | deployment: 2 nodes, 16 cards | 6 test points
 
-        **镜像 v0.32.0rc1**
+        **Image v0.32.0rc1**
 
-        | 输入 | 输出 | 请求 | 并发 | TTFT基线(ms) | TTFT-UCM(ms) | TTFT提升 | TPOT基线(ms) | TPOT-UCM(ms) | TPOT提升 | 吞吐基线(TPS) | 吞吐UCM(TPS) | 吞吐提升 |
+        | Input | Output | Requests | Concurrency | TTFT baseline (ms) | TTFT-UCM (ms) | TTFT gain | TPOT baseline (ms) | TPOT-UCM (ms) | TPOT gain | Throughput baseline (TPS) | Throughput UCM (TPS) | Throughput gain |
         |---|---|---|---|---|---|---|---|---|---|---|---|---|
         | 32768 | 512 | 10 | 128 | 3,513.2 | 3,761.2 | -7.1% | 21.10 | 21.00 | +0.5% | 1,319.6 | 1,345.8 | +2.0% |
         | 32768 | 512 | 128 | 128 | 193,772.4 | 38,584.6 | +80.1% | 278.60 | 73.00 | +73.8% | 661.3 | 2,751.2 | +316.1% |
@@ -870,15 +870,15 @@
 
     === "GLM-5.3-w8a8c8"
 
-        本节在 Atlas 800 A2 上通过 vLLM-Ascend 部署 [GLM-5.3-w8a8c8](https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-w8a8c8) 并接入 UCM。按[官方指南](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/GLM5.2.html)，该权重需四个 A2 节点以 DP4（每节点 1 个 DP rank、节点内 TP8）部署，以下步骤在**每个节点**执行。
+        Deploy [GLM-5.3-w8a8c8](https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-w8a8c8) with UCM on vLLM-Ascend on Atlas 800 A2. Per the [official guide](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/GLM5.2.html), this checkpoint runs on four A2 nodes with DP4 (one DP rank per node, TP8 inside each node), so the steps run on **every node**.
 
-        <h3>1. 启动 Docker 容器</h3>
+        <h3>1. Start the Docker container</h3>
 
-        将 `MODEL_PATH` 设为本地模型目录，并从[快速开始](../../quick_start/index.md#vllm-ascend)复制支持该模型的 A2 兼容 **UCM 镜像**引用填入 `IMAGE`。在**每个节点**的宿主机执行：
+        Set `MODEL_PATH` to the local model directory and copy an A2-compatible **UCM image** reference supporting this model from [Quickstart](../../../quick_start/index.md#vllm-ascend) into `IMAGE`. Run on **every node**:
 
         ```bash
         export MODEL_PATH=/data/weights/GLM-5.3-w8a8c8
-        export IMAGE='<A2 UCM 镜像完整引用，来自快速开始>'
+        export IMAGE='<full A2 UCM image reference from Quickstart>'
         export CONTAINER_NAME=glm53w8a8c8-ucm-a2
 
         mkdir -p /data/ucm/cache /data/ucm/log
@@ -915,9 +915,9 @@
             "$IMAGE"
         ```
 
-        <h3>2. 配置 UCM</h3>
+        <h3>2. Configure UCM</h3>
 
-        在**容器内**执行，创建 `/workspace/ucm_config_example.yaml`：
+        Run **inside the container** to create `/workspace/ucm_config_example.yaml`:
 
         ```bash
         cat > /workspace/ucm_config_example.yaml <<'EOF'
@@ -932,17 +932,17 @@
         EOF
         ```
 
-        - `Cache|Posix` 通过主机内存传输 KV 数据，并将其持久化到 `/data/ucm/cache`。
-        - `posix_capacity_gb: 10240` 设置 UCM 可使用的文件系统容量（GiB），预计 KV 缓存用量达到约 70% 时开始垃圾回收。
-        - `posix_io_engine: "psync"` 使用同步 I/O 引擎，`posix_data_trans_concurrency: 32` 限制并发传输任务数。
+        - `Cache|Posix` transfers KV data through host memory and persists it under `/data/ucm/cache`.
+        - `posix_capacity_gb: 10240` sets the UCM-visible filesystem capacity in GiB; garbage collection starts when estimated KV cache usage reaches about 70% of it.
+        - `posix_io_engine: "psync"` selects synchronous I/O; `posix_data_trans_concurrency: 32` limits concurrent Posix transfer tasks.
 
-        参数定义见[配置参数](../../../reference/config-parameters.md)。
+        For parameter definitions, see [Configuration Parameters](../../../../reference/config-parameters.md).
 
-        <h3>3. 启动在线服务</h3>
+        <h3>3. Launch the service</h3>
 
-        服务参数参考 [vLLM-Ascend 官方指南](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/GLM5.2.html)。
+        For serving parameters, refer to the [official vLLM-Ascend guide](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/GLM5.2.html).
 
-        在**每个节点**的容器内执行：
+        Run **inside the container** on **every node**:
 
         ```bash
         ```bash
@@ -1092,18 +1092,18 @@
         ```
         ```
 
-        `--kv-transfer-config` 用于将 vLLM 接入 UCM，并指定上一步创建的配置文件：
+        `--kv-transfer-config` connects vLLM to UCM and specifies the configuration file created above:
 
-        | 字段 | 作用 |
+        | Field | Purpose |
         | --- | --- |
-        | `kv_connector` | 选择 `UCMConnector`。 |
-        | `kv_connector_module_path` | 指定 Connector 模块：`ucm.integration.vllm.ucm_connector`。 |
-        | `kv_role` | `kv_both` 同时启用缓存加载和保存。 |
-        | `kv_connector_extra_config.UCM_CONFIG_FILE` | 指向 `/workspace/ucm_config_example.yaml`。 |
+        | `kv_connector` | Selects `UCMConnector`. |
+        | `kv_connector_module_path` | Specifies the connector module: `ucm.integration.vllm.ucm_connector`. |
+        | `kv_role` | `kv_both` enables both cache loading and saving. |
+        | `kv_connector_extra_config.UCM_CONFIG_FILE` | Points to `/workspace/ucm_config_example.yaml`. |
 
-        <h3>4. 调用 API</h3>
+        <h3>4. Call the API</h3>
 
-        服务就绪后，打开**第二个宿主机终端**：
+        Once the service is ready, open a **second host terminal**:
 
         ```bash
         curl --fail http://127.0.0.1:7800/health
@@ -1122,16 +1122,16 @@
             }'
         ```
 
-        预期返回 HTTP 200，模型列表包含 `glm`，Chat Completions 响应包含 `choices` 字段。
+        Expect HTTP 200, `glm` in the model list, and a chat completion response containing the `choices` field.
 
-        <h3>5. 性能测试数据</h3>
+        <h3>5. Performance test data</h3>
 
-        - 来源：仅数据　｜　测试点：6 条
-        - 镜像 v0.32.0rc1：基线 v0.10.0 ｜ 部署 4机32卡 ｜ 6 条
+        - Source: Data only | Test points: 6
+        - Image v0.32.0rc1: baseline v0.10.0 | deployment: 4 nodes, 32 cards | 6 test points
 
-        **镜像 v0.32.0rc1**
+        **Image v0.32.0rc1**
 
-        | 输入 | 输出 | 请求 | 并发 | TTFT基线(ms) | TTFT-UCM(ms) | TTFT提升 | TPOT基线(ms) | TPOT-UCM(ms) | TPOT提升 | 吞吐基线(TPS) | 吞吐UCM(TPS) | 吞吐提升 |
+        | Input | Output | Requests | Concurrency | TTFT baseline (ms) | TTFT-UCM (ms) | TTFT gain | TPOT baseline (ms) | TPOT-UCM (ms) | TPOT gain | Throughput baseline (TPS) | Throughput UCM (TPS) | Throughput gain |
         |---|---|---|---|---|---|---|---|---|---|---|---|---|
         | 32768 | 512 | 10 | 128 | 34,107.2 | 17,140.2 | +49.7% | 53.00 | 26.80 | +49.4% | 167.0 | 333.8 | +99.9% |
         | 32768 | 512 | 128 | 128 | 326,258.4 | 102,361.3 | +68.6% | 404.20 | 203.60 | +49.6% | 184.3 | 418.9 | +127.2% |
@@ -1144,11 +1144,11 @@
 
     === "GLM-5.3-Flash-w8a8"
 
-        本教程使用预构建 Docker 镜像，在 Atlas 800I A3 上通过 vLLM-Ascend 部署 [GLM-5.3-Flash-w8a8](https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-Flash-w8a8) 并接入 UCM。
+        Deploy [GLM-5.3-Flash-w8a8](https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-Flash-w8a8) with UCM on vLLM-Ascend using a prebuilt Docker image on Atlas 800I A3.
 
-        <h3>1. 启动 Docker 容器</h2>
+        <h3>1. Start the Docker container</h2>
 
-        将 `MODEL_PATH` 设为本地模型目录，从[快速开始](../../quick_start/index.md#vllm-ascend)复制适配 A3 的 **UCM 镜像**地址到 `IMAGE`，在**宿主机**执行：
+        Set `MODEL_PATH` to the local model directory and copy an A3-compatible **UCM image** reference from [Quickstart](../../../quick_start/index.md#vllm-ascend) into `IMAGE`. Run on the **host**:
 
         ```bash
         export MODEL_PATH=/data/weights/GLM-5.3-Flash-w8a8
@@ -1197,9 +1197,9 @@
             "$IMAGE"
         ```
 
-        <h3>2. 配置 UCM</h2>
+        <h3>2. Configure UCM</h2>
 
-        在**容器内**执行，创建 `/workspace/ucm_config_example.yaml`：
+        Run **inside the container** to create `/workspace/ucm_config_example.yaml`:
 
         ```bash
         cat > /workspace/ucm_config_example.yaml <<'EOF'
@@ -1214,17 +1214,17 @@
         EOF
         ```
 
-        - `Cache|Posix` 通过主机内存传输 KV 数据，并将其持久化到 `/data/ucm/cache`。
-        - `posix_capacity_gb: 10240` 设置 UCM 可使用的文件系统容量（GiB），预计 KV 缓存用量达到约 70% 时开始垃圾回收。
-        - `posix_io_engine: "psync"` 使用同步 I/O 引擎，`posix_data_trans_concurrency: 32` 限制并发传输任务数。
+        - `Cache|Posix` transfers KV data through host memory and persists it under `/data/ucm/cache`.
+        - `posix_capacity_gb: 10240` sets the UCM-visible filesystem capacity in GiB; garbage collection starts when estimated KV cache usage reaches about 70% of it.
+        - `posix_io_engine: "psync"` selects synchronous I/O; `posix_data_trans_concurrency: 32` limits concurrent Posix transfer tasks.
 
-        参数定义见[配置参数](../../../reference/config-parameters.md)。
+        For parameter definitions, see [Configuration Parameters](../../../../reference/config-parameters.md).
 
-        <h3>3. 启动在线服务</h2>
+        <h3>3. Launch the service</h2>
 
-        服务参数参考 [vLLM-Ascend 官方指南](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/GLM5.3-Flash.html)。
+        For serving parameters, refer to the [official vLLM-Ascend guide](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/GLM5.3-Flash.html).
 
-        在**容器内**执行：
+        Run **inside the container**:
 
         ```bash
         export MODEL_PATH=/data/weights/GLM-5.3-Flash-w8a8
@@ -1269,20 +1269,20 @@
             }'
         ```
 
-        `--compilation-config` 中加入了 `"mode": "NONE"`，这是 [UCM v0.10.0 发布说明](https://github.com/ModelEngine-Group/unified-cache-management/releases/tag/v0.10.0)针对 GLM-5.3-Flash 启用 Layerwise 加载时推荐的配置；未设置时，UCM 会自动回退到非 Layerwise 加载。
+        `--compilation-config` adds `"mode": "NONE"`. This is the setting recommended for Layerwise loading with GLM-5.3-Flash in the [UCM v0.10.0 release notes](https://github.com/ModelEngine-Group/unified-cache-management/releases/tag/v0.10.0); without it, UCM falls back to non-Layerwise loading.
 
-        `--kv-transfer-config` 用于将 vLLM 接入 UCM，并指定上一步创建的配置文件：
+        `--kv-transfer-config` connects vLLM to UCM and specifies the configuration file created above:
 
-        | 字段 | 作用 |
+        | Field | Purpose |
         | --- | --- |
-        | `kv_connector` | 选择 `UCMConnector`。 |
-        | `kv_connector_module_path` | 指定 Connector 模块：`ucm.integration.vllm.ucm_connector`。 |
-        | `kv_role` | `kv_both` 同时启用缓存加载和保存。 |
-        | `kv_connector_extra_config.UCM_CONFIG_FILE` | 指向 `/workspace/ucm_config_example.yaml`。 |
+        | `kv_connector` | Selects `UCMConnector`. |
+        | `kv_connector_module_path` | Specifies the connector module: `ucm.integration.vllm.ucm_connector`. |
+        | `kv_role` | `kv_both` enables both cache loading and saving. |
+        | `kv_connector_extra_config.UCM_CONFIG_FILE` | Points to `/workspace/ucm_config_example.yaml`. |
 
-        <h3>4. 调用 API</h2>
+        <h3>4. Call the API</h2>
 
-        服务就绪后，打开**第二个宿主机终端**：
+        Once the service is ready, open a **second host terminal**:
 
         ```bash
         curl --fail http://127.0.0.1:7800/health
@@ -1303,17 +1303,17 @@
             }'
         ```
 
-        预期返回 HTTP 200，模型列表包含 `glm`，Chat Completions 响应包含 `choices` 字段。
+        Expect HTTP 200, `glm` in the model list, and a chat completion response containing the `choices` field.
 
 === "A5"
 
     === "GLM-5.3-Flash-w8a8-mxfp8"
 
-        本教程使用预构建 Docker 镜像，在 Ascend 950DT 上通过 vLLM-Ascend 部署 [GLM-5.3-Flash-w8a8-mxfp8](https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-Flash-w8a8-mxfp8) 并接入 UCM。
+        Deploy [GLM-5.3-Flash-w8a8-mxfp8](https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-Flash-w8a8-mxfp8) with UCM on vLLM-Ascend using a prebuilt Docker image on Ascend 950DT.
 
-        <h3>1. 启动 Docker 容器</h2>
+        <h3>1. Start the Docker container</h2>
 
-        将 `MODEL_PATH` 设为本地模型目录。[快速开始](../../quick_start/index.md#vllm-ascend)的选择器不列出 A5，因此 `IMAGE` 直接使用 UCM v0.11.0rc1 发布的 A5 **UCM 镜像**，在**宿主机**执行：
+        Set `MODEL_PATH` to the local model directory. The [Quickstart](../../../quick_start/index.md#vllm-ascend) selector does not list A5, so `IMAGE` is set to the A5 **UCM image** published with UCM v0.11.0rc1. Run on the **host**:
 
         ```bash
         export MODEL_PATH=/data/weights/GLM-5.3-Flash-w8a8-mxfp8
@@ -1342,11 +1342,11 @@
             "$IMAGE"
         ```
 
-        该命令要求**宿主机**已安装 [Ascend Docker Runtime](https://docs.vllm.ai/projects/vllm-ascend-cn/zh-cn/latest/getting_started/installation.html#installation-ascend-docker-runtime)。它会读取 `ASCEND_VISIBLE_DEVICES`，挂载驱动并将选中的设备绑定到容器，因此无需手动映射 `/dev/davinci*` 设备。
+        This command requires [Ascend Docker Runtime](https://docs.vllm.ai/projects/ascend/en/latest/getting_started/installation.html#installation-ascend-docker-runtime) on the host. It reads `ASCEND_VISIBLE_DEVICES`, mounts the driver and binds the selected devices to the container, so no `/dev/davinci*` device is mapped manually.
 
-        <h3>2. 配置 UCM</h2>
+        <h3>2. Configure UCM</h2>
 
-        在**容器内**执行，创建 `/workspace/ucm_config_example.yaml`：
+        Run **inside the container** to create `/workspace/ucm_config_example.yaml`:
 
         ```bash
         cat > /workspace/ucm_config_example.yaml <<'EOF'
@@ -1361,19 +1361,19 @@
         EOF
         ```
 
-        - `Cache|Posix` 通过主机内存传输 KV 数据，并将其持久化到 `/data/ucm/cache`。
-        - `posix_capacity_gb: 10240` 设置 UCM 可使用的文件系统容量（GiB），预计 KV 缓存用量达到约 70% 时开始垃圾回收。
-        - `posix_io_engine: "psync"` 使用同步 I/O 引擎，`posix_data_trans_concurrency: 32` 限制并发传输任务数。
+        - `Cache|Posix` transfers KV data through host memory and persists it under `/data/ucm/cache`.
+        - `posix_capacity_gb: 10240` sets the UCM-visible filesystem capacity in GiB; garbage collection starts when estimated KV cache usage reaches about 70% of it.
+        - `posix_io_engine: "psync"` selects synchronous I/O; `posix_data_trans_concurrency: 32` limits concurrent Posix transfer tasks.
 
-        参数定义见[配置参数](../../../reference/config-parameters.md)。
+        For parameter definitions, see [Configuration Parameters](../../../../reference/config-parameters.md).
 
-        <h3>3. 启动在线服务</h3>
+        <h3>3. Launch the service</h3>
 
-        采用 1P1D PD 分离部署，两个 950DT 节点：Prefill 为 1 个 PCP8/TP1 引擎，Decode 为 8 个 DP8/TP1 引擎（API 端口 8000-8007）。
+        This is a 1P1D PD-disaggregated deployment on two 950DT nodes: the Prefill node runs one PCP8/TP1 engine and the Decode node runs eight DP8/TP1 engines (API ports 8000-8007).
 
-        服务参数参考 [vLLM-Ascend 官方指南](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/GLM5.3-Flash.html)。
+        For serving parameters, refer to the [official vLLM-Ascend guide](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/GLM5.3-Flash.html).
 
-        **节点 P（Prefill）** - 在 Prefill 节点的容器内执行：
+        **Node P (Prefill)** - run inside the container on the Prefill node:
 
         ```bash
         nic_name="<NIC_NAME>"
@@ -1448,7 +1448,7 @@
           }'
         ```
 
-        **节点 D（Decode）** - 在 Decode 节点的容器内执行：
+        **Node D (Decode)** - run inside the container on the Decode node:
 
         ```bash
         set -e
@@ -1512,7 +1512,7 @@
         wait
         ```
 
-        **PD 代理** - 待所有端点就绪后，启动负载均衡代理：
+        **PD proxy** - once all endpoints are healthy, start the proxy:
 
         ```bash
         P0_IP="<PREFILL_NODE_IP>"
@@ -1525,21 +1525,21 @@
             --decoder-ports 8000 8001 8002 8003 8004 8005 8006 8007
         ```
 
-        Prefill 侧通过 `MultiConnector` 将 `UCMConnector` 与 `MooncakeConnectorV2` 串联。请求统一走 `<PROXY_IP>:8000` 的代理。
+        The Prefill `kv-transfer-config` chains `UCMConnector` with `MooncakeConnectorV2` through `MultiConnector`. Requests go through the proxy at `<PROXY_IP>:8000`.
 
 
-        `--kv-transfer-config` 用于将 vLLM 接入 UCM，并指定上一步创建的配置文件：
+        `--kv-transfer-config` connects vLLM to UCM and specifies the configuration file created above:
 
-        | 字段 | 作用 |
+        | Field | Purpose |
         | --- | --- |
-        | `kv_connector` | 选择 `UCMConnector`。 |
-        | `kv_connector_module_path` | 指定 Connector 模块：`ucm.integration.vllm.ucm_connector`。 |
-        | `kv_role` | `kv_both` 同时启用缓存加载和保存。 |
-        | `kv_connector_extra_config.UCM_CONFIG_FILE` | 指向 `/workspace/ucm_config_example.yaml`。 |
+        | `kv_connector` | Selects `UCMConnector`. |
+        | `kv_connector_module_path` | Specifies the connector module: `ucm.integration.vllm.ucm_connector`. |
+        | `kv_role` | `kv_both` enables both cache loading and saving. |
+        | `kv_connector_extra_config.UCM_CONFIG_FILE` | Points to `/workspace/ucm_config_example.yaml`. |
 
-        <h3>4. 调用 API</h3>
+        <h3>4. Call the API</h3>
 
-        待 Prefill、Decode 与代理就绪后，在**第二个宿主机终端**执行：
+        Once Prefill, Decode, and the proxy are ready, open a **second host terminal**:
 
         ```bash
         export SERVICE_URL="http://<PROXY_IP>:8000"
@@ -1561,16 +1561,16 @@
             }'
         ```
 
-        预期返回 HTTP 200，模型列表包含 `glm`，Chat Completions 响应包含 `choices` 字段。
+        Expect HTTP 200, `glm` in the model list, and a chat completion response containing the `choices` field.
 
-        <h3>5. 性能测试数据</h3>
+        <h3>5. Performance test data</h3>
 
-        - 来源：双方　｜　测试点：6 条
-        - 镜像 v0.30.0：基线 v0.10.0 ｜ 部署 双机1P1D ｜ 6 条
+        - Source: Both | Test points: 6
+        - Image v0.30.0: baseline v0.10.0 | deployment: 2-node 1P1D | 6 test points
 
-        **镜像 v0.30.0**
+        **Image v0.30.0**
 
-        | 输入 | 输出 | 请求 | 并发 | TTFT基线(ms) | TTFT-UCM(ms) | TTFT提升 | TPOT基线(ms) | TPOT-UCM(ms) | TPOT提升 | 吞吐基线(TPS) | 吞吐UCM(TPS) | 吞吐提升 |
+        | Input | Output | Requests | Concurrency | TTFT baseline (ms) | TTFT-UCM (ms) | TTFT gain | TPOT baseline (ms) | TPOT-UCM (ms) | TPOT gain | Throughput baseline (TPS) | Throughput UCM (TPS) | Throughput gain |
         |---|---|---|---|---|---|---|---|---|---|---|---|---|
         | 32768 | 512 | 10 | 200 | 2,021.8 | 2,253.1 | -11.4% | 73.10 | 82.80 | -13.3% | 446.8 | 404.3 | -9.5% |
         | 32768 | 512 | 200 | 200 | 234,498.2 | 68,802.4 | +70.7% | 307.20 | 122.70 | +60.1% | 746.5 | 1,710.1 | +129.1% |
@@ -1581,11 +1581,11 @@
 
     === "GLM-5.3-W8A8C8-mxfp8"
 
-        本节在 Ascend 950DT 上通过 vLLM-Ascend 部署 [GLM-5.3-W8A8C8-mxfp8](https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-W8A8C8-mxfp8) 并接入 UCM。按[官方指南](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/GLM5.2.html)，该权重需两个 950DT 节点以 PP2/TP8 部署，以下步骤在**每个节点**执行。
+        Deploy [GLM-5.3-W8A8C8-mxfp8](https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-W8A8C8-mxfp8) with UCM on vLLM-Ascend on Ascend 950DT. Per the [official guide](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/GLM5.2.html), this checkpoint runs on two 950DT nodes in a PP2/TP8 topology, so the steps run on **every node**.
 
-        <h3>1. 启动 Docker 容器</h3>
+        <h3>1. Start the Docker container</h3>
 
-        将 `MODEL_PATH` 设为本地模型目录。`IMAGE` 使用 UCM v0.11.0rc1 发布的 A5 **UCM 镜像**。在**每个节点**的宿主机执行：
+        Set `MODEL_PATH` to the local model directory. `IMAGE` is the A5 **UCM image** published with UCM v0.11.0rc1. Run on **every node**:
 
         ```bash
         export MODEL_PATH=/data/weights/GLM-5.3-W8A8C8-mxfp8
@@ -1612,11 +1612,11 @@
             "$IMAGE"
         ```
 
-        该命令要求**宿主机**已安装 [Ascend Docker Runtime](https://docs.vllm.ai/projects/vllm-ascend-cn/zh-cn/latest/getting_started/installation.html#installation-ascend-docker-runtime)。它会读取 `ASCEND_VISIBLE_DEVICES`，挂载驱动并将选中的设备绑定到容器，因此无需手动映射 `/dev/davinci*` 设备。
+        This command requires [Ascend Docker Runtime](https://docs.vllm.ai/projects/ascend/en/latest/getting_started/installation.html#installation-ascend-docker-runtime) on the host. It reads `ASCEND_VISIBLE_DEVICES`, mounts the driver and binds the selected devices to the container, so no `/dev/davinci*` device is mapped manually.
 
-        <h3>2. 配置 UCM</h3>
+        <h3>2. Configure UCM</h3>
 
-        在**容器内**执行，创建 `/workspace/ucm_config_example.yaml`：
+        Run **inside the container** to create `/workspace/ucm_config_example.yaml`:
 
         ```bash
         cat > /workspace/ucm_config_example.yaml <<'EOF'
@@ -1631,17 +1631,17 @@
         EOF
         ```
 
-        - `Cache|Posix` 通过主机内存传输 KV 数据，并将其持久化到 `/data/ucm/cache`。
-        - `posix_capacity_gb: 10240` 设置 UCM 可使用的文件系统容量（GiB），预计 KV 缓存用量达到约 70% 时开始垃圾回收。
-        - `posix_io_engine: "psync"` 使用同步 I/O 引擎，`posix_data_trans_concurrency: 32` 限制并发传输任务数。
+        - `Cache|Posix` transfers KV data through host memory and persists it under `/data/ucm/cache`.
+        - `posix_capacity_gb: 10240` sets the UCM-visible filesystem capacity in GiB; garbage collection starts when estimated KV cache usage reaches about 70% of it.
+        - `posix_io_engine: "psync"` selects synchronous I/O; `posix_data_trans_concurrency: 32` limits concurrent Posix transfer tasks.
 
-        参数定义见[配置参数](../../../reference/config-parameters.md)。
+        For parameter definitions, see [Configuration Parameters](../../../../reference/config-parameters.md).
 
-        <h3>3. 启动在线服务</h3>
+        <h3>3. Launch the service</h3>
 
-        服务参数参考 [vLLM-Ascend 官方指南](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/GLM5.2.html)。
+        For serving parameters, refer to the [official vLLM-Ascend guide](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/GLM5.2.html).
 
-        在**每个节点**的容器内执行：
+        Run **inside the container** on **every node**:
 
         ```bash
         ```bash
@@ -1801,18 +1801,18 @@
         ```
         ```
 
-        `--kv-transfer-config` 用于将 vLLM 接入 UCM，并指定上一步创建的配置文件：
+        `--kv-transfer-config` connects vLLM to UCM and specifies the configuration file created above:
 
-        | 字段 | 作用 |
+        | Field | Purpose |
         | --- | --- |
-        | `kv_connector` | 选择 `UCMConnector`。 |
-        | `kv_connector_module_path` | 指定 Connector 模块：`ucm.integration.vllm.ucm_connector`。 |
-        | `kv_role` | `kv_both` 同时启用缓存加载和保存。 |
-        | `kv_connector_extra_config.UCM_CONFIG_FILE` | 指向 `/workspace/ucm_config_example.yaml`。 |
+        | `kv_connector` | Selects `UCMConnector`. |
+        | `kv_connector_module_path` | Specifies the connector module: `ucm.integration.vllm.ucm_connector`. |
+        | `kv_role` | `kv_both` enables both cache loading and saving. |
+        | `kv_connector_extra_config.UCM_CONFIG_FILE` | Points to `/workspace/ucm_config_example.yaml`. |
 
-        <h3>4. 调用 API</h3>
+        <h3>4. Call the API</h3>
 
-        服务就绪后，打开**第二个宿主机终端**：
+        Once the service is ready, open a **second host terminal**:
 
         ```bash
         curl --fail http://127.0.0.1:7800/health
@@ -1831,16 +1831,16 @@
             }'
         ```
 
-        预期返回 HTTP 200，模型列表包含 `glm`，Chat Completions 响应包含 `choices` 字段。
+        Expect HTTP 200, `glm` in the model list, and a chat completion response containing the `choices` field.
 
-        <h3>5. 性能测试数据</h3>
+        <h3>5. Performance test data</h3>
 
-        - 来源：仅数据　｜　测试点：6 条
-        - 镜像 v0.32.0rc1：基线 v0.10.0 ｜ 部署 双机16卡 ｜ 6 条
+        - Source: Data only | Test points: 6
+        - Image v0.32.0rc1: baseline v0.10.0 | deployment: 2 nodes, 16 cards | 6 test points
 
-        **镜像 v0.32.0rc1**
+        **Image v0.32.0rc1**
 
-        | 输入 | 输出 | 请求 | 并发 | TTFT基线(ms) | TTFT-UCM(ms) | TTFT提升 | TPOT基线(ms) | TPOT-UCM(ms) | TPOT提升 | 吞吐基线(TPS) | 吞吐UCM(TPS) | 吞吐提升 |
+        | Input | Output | Requests | Concurrency | TTFT baseline (ms) | TTFT-UCM (ms) | TTFT gain | TPOT baseline (ms) | TPOT-UCM (ms) | TPOT gain | Throughput baseline (TPS) | Throughput UCM (TPS) | Throughput gain |
         |---|---|---|---|---|---|---|---|---|---|---|---|---|
         | 32768 | 512 | 10 | 200 | 2,917.2 | 3,165.5 | -8.5% | 46.90 | 47.70 | -1.7% | 772.2 | 753.9 | -2.4% |
         | 32768 | 512 | 200 | 200 | 473,238.7 | 165,086.1 | +65.1% | 169.60 | 62.50 | +63.1% | 429.4 | 1,171.4 | +172.8% |
@@ -1855,11 +1855,11 @@
 
         <span id="h100-glm-5-3-flash"></span>
 
-        本教程使用预构建 Docker 镜像，在 8 × NVIDIA H100 80GB 上通过 vLLM 0.35.0 部署 `GLM-5.3-Flash` 并接入 UCM。
+        Deploy `GLM-5.3-Flash` with UCM on vLLM 0.35.0 using a prebuilt Docker image on 8 × NVIDIA H100 80GB.
 
-        <h3>1. 启动 Docker 容器</h3>
+        <h3>1. Start the Docker container</h3>
 
-        将 `MODEL_PATH` 设为本地模型目录，从[快速开始](../../quick_start/index.md#vllm)复制支持该模型和 H100 的 CUDA **UCM 镜像**地址到 `IMAGE`，在**宿主机**执行：
+        Set `MODEL_PATH` to the local model directory and copy a CUDA **UCM image** reference supporting this model and H100 from [Quickstart](../../../quick_start/index.md#vllm) into `IMAGE`. Run on the **host**:
 
         ```bash
         export MODEL_PATH=/mnt/model/GLM-5.3-Flash
@@ -1882,9 +1882,9 @@
             "$IMAGE"
         ```
 
-        <h3>2. 配置 UCM</h3>
+        <h3>2. Configure UCM</h3>
 
-        在**容器内**执行，创建 `/workspace/ucm_config_example.yaml`：
+        Run **inside the container** to create `/workspace/ucm_config_example.yaml`:
 
         ```bash
         mkdir -p /data/ucm/GLM-5.3-Flash/cache /data/ucm/GLM-5.3-Flash/log
@@ -1901,15 +1901,15 @@
         EOF
         ```
 
-        - `Cache|Posix` 通过主机内存传输 KV 数据，并将其持久化到 `/data/ucm/GLM-5.3-Flash/cache`。
-        - `posix_capacity_gb: 10240` 设置 UCM 可使用的文件系统容量（GiB），预计 KV 缓存用量达到约 70% 时开始垃圾回收。
-        - `posix_io_engine: "psync"` 使用同步 I/O 引擎，`posix_data_trans_concurrency: 128` 限制并发传输任务数。
+        - `Cache|Posix` transfers KV data through host memory and persists it under `/data/ucm/GLM-5.3-Flash/cache`.
+        - `posix_capacity_gb: 10240` sets the UCM-visible filesystem capacity in GiB; garbage collection starts when estimated KV cache usage reaches about 70% of it.
+        - `posix_io_engine: "psync"` selects synchronous I/O; `posix_data_trans_concurrency: 128` limits concurrent Posix transfer tasks.
 
-        参数定义见[配置参数](../../../reference/config-parameters.md)。
+        For parameter definitions, see [Configuration Parameters](../../../../reference/config-parameters.md).
 
-        <h3>3. 启动在线服务</h3>
+        <h3>3. Launch the service</h3>
 
-        在**容器内**执行：
+        Run **inside the container**:
 
         ```bash
         export PLATFORM=cuda
@@ -1935,18 +1935,18 @@
           --kv-transfer-config "$KVT"
         ```
 
-        `--kv-transfer-config` 用于将 vLLM 接入 UCM，并指定上一步创建的配置文件：
+        `--kv-transfer-config` connects vLLM to UCM and specifies the configuration file created above:
 
-        | 字段 | 作用 |
+        | Field | Purpose |
         | --- | --- |
-        | `kv_connector` | 选择 `UCMConnector`。 |
-        | `kv_connector_module_path` | 指定 Connector 模块：`ucm.integration.vllm.ucm_connector`。 |
-        | `kv_role` | `kv_both` 同时启用缓存加载和保存。 |
-        | `kv_connector_extra_config.UCM_CONFIG_FILE` | 指向 `/workspace/ucm_config_example.yaml`。 |
+        | `kv_connector` | Selects `UCMConnector`. |
+        | `kv_connector_module_path` | Specifies the connector module: `ucm.integration.vllm.ucm_connector`. |
+        | `kv_role` | `kv_both` enables both cache loading and saving. |
+        | `kv_connector_extra_config.UCM_CONFIG_FILE` | Points to `/workspace/ucm_config_example.yaml`. |
 
-        <h3>4. 调用 API</h3>
+        <h3>4. Call the API</h3>
 
-        服务就绪后，打开**第二个宿主机终端**：
+        Once the service is ready, open a **second host terminal**:
 
         ```bash
         curl --fail http://127.0.0.1:9000/health
@@ -1967,17 +1967,17 @@
             }'
         ```
 
-        预期返回 HTTP 200，模型列表包含 `zai-org/GLM-5.3-Flash`，Chat Completions 响应包含 `choices` 字段。
+        Expect HTTP 200, `zai-org/GLM-5.3-Flash` in the model list, and a chat completion response containing the `choices` field.
 
     === "GLM-5.3-W4A8"
 
         <span id="h100-glm-5-3-w4a8"></span>
 
-        本教程使用预构建 Docker 镜像，在 8 × NVIDIA H100 80GB 上通过 vLLM 0.35.0 部署 `GLM-5.3-W4A8` 并接入 UCM。
+        Deploy `GLM-5.3-W4A8` with UCM on vLLM 0.35.0 using a prebuilt Docker image on 8 × NVIDIA H100 80GB.
 
-        <h3>1. 启动 Docker 容器</h3>
+        <h3>1. Start the Docker container</h3>
 
-        将 `MODEL_PATH` 设为本地模型目录，从[快速开始](../../quick_start/index.md#vllm)复制支持该模型和 H100 的 CUDA **UCM 镜像**地址到 `IMAGE`，在**宿主机**执行：
+        Set `MODEL_PATH` to the local model directory and copy a CUDA **UCM image** reference supporting this model and H100 from [Quickstart](../../../quick_start/index.md#vllm) into `IMAGE`. Run on the **host**:
 
         ```bash
         export MODEL_PATH=/mnt/model/GLM-5.3-W4A8
@@ -2000,9 +2000,9 @@
             "$IMAGE"
         ```
 
-        <h3>2. 配置 UCM</h3>
+        <h3>2. Configure UCM</h3>
 
-        在**容器内**执行，创建 `/workspace/ucm_config_example.yaml`：
+        Run **inside the container** to create `/workspace/ucm_config_example.yaml`:
 
         ```bash
         mkdir -p /data/ucm/GLM-5.3-W4A8/cache /data/ucm/GLM-5.3-W4A8/log
@@ -2019,15 +2019,15 @@
         EOF
         ```
 
-        - `Cache|Posix` 通过主机内存传输 KV 数据，并将其持久化到 `/data/ucm/GLM-5.3-W4A8/cache`。
-        - `posix_capacity_gb: 10240` 设置 UCM 可使用的文件系统容量（GiB），预计 KV 缓存用量达到约 70% 时开始垃圾回收。
-        - `posix_io_engine: "psync"` 使用同步 I/O 引擎，`posix_data_trans_concurrency: 128` 限制并发传输任务数。
+        - `Cache|Posix` transfers KV data through host memory and persists it under `/data/ucm/GLM-5.3-W4A8/cache`.
+        - `posix_capacity_gb: 10240` sets the UCM-visible filesystem capacity in GiB; garbage collection starts when estimated KV cache usage reaches about 70% of it.
+        - `posix_io_engine: "psync"` selects synchronous I/O; `posix_data_trans_concurrency: 128` limits concurrent Posix transfer tasks.
 
-        参数定义见[配置参数](../../../reference/config-parameters.md)。
+        For parameter definitions, see [Configuration Parameters](../../../../reference/config-parameters.md).
 
-        <h3>3. 启动在线服务</h3>
+        <h3>3. Launch the service</h3>
 
-        在**容器内**执行：
+        Run **inside the container**:
 
         ```bash
         export PLATFORM=cuda
@@ -2060,18 +2060,18 @@
           --kv-transfer-config "$KVT"
         ```
 
-        `--kv-transfer-config` 用于将 vLLM 接入 UCM，并指定上一步创建的配置文件：
+        `--kv-transfer-config` connects vLLM to UCM and specifies the configuration file created above:
 
-        | 字段 | 作用 |
+        | Field | Purpose |
         | --- | --- |
-        | `kv_connector` | 选择 `UCMConnector`。 |
-        | `kv_connector_module_path` | 指定 Connector 模块：`ucm.integration.vllm.ucm_connector`。 |
-        | `kv_role` | `kv_both` 同时启用缓存加载和保存。 |
-        | `kv_connector_extra_config.UCM_CONFIG_FILE` | 指向 `/workspace/ucm_config_example.yaml`。 |
+        | `kv_connector` | Selects `UCMConnector`. |
+        | `kv_connector_module_path` | Specifies the connector module: `ucm.integration.vllm.ucm_connector`. |
+        | `kv_role` | `kv_both` enables both cache loading and saving. |
+        | `kv_connector_extra_config.UCM_CONFIG_FILE` | Points to `/workspace/ucm_config_example.yaml`. |
 
-        <h3>4. 调用 API</h3>
+        <h3>4. Call the API</h3>
 
-        服务就绪后，打开**第二个宿主机终端**：
+        Once the service is ready, open a **second host terminal**:
 
         ```bash
         curl --fail http://127.0.0.1:9000/health
@@ -2092,4 +2092,4 @@
             }'
         ```
 
-        预期返回 HTTP 200，模型列表包含 `zai-org/GLM-5.3`，Chat Completions 响应包含 `choices` 字段。
+        Expect HTTP 200, `zai-org/GLM-5.3` in the model list, and a chat completion response containing the `choices` field.

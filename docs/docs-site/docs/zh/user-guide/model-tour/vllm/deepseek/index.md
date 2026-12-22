@@ -8,7 +8,7 @@
 
         ## 1. 启动 Docker 容器
 
-        将 `MODEL_PATH` 设为本地模型目录，从[快速开始](../../quick_start/index.md#vllm-ascend)复制支持 DeepSeek V4 的 A2 兼容 **UCM 镜像**地址到 `IMAGE`，在**宿主机**执行：
+        将 `MODEL_PATH` 设为本地模型目录，从[快速开始](../../../quick_start/index.md#vllm-ascend)复制支持 DeepSeek V4 的 A2 兼容 **UCM 镜像**地址到 `IMAGE`，在**宿主机**执行：
 
         ```bash
         export MODEL_PATH=/data/weights/DeepSeek-V4-Flash-w8a8-mtp
@@ -70,7 +70,7 @@
         - `posix_capacity_gb: 10240` 设置 UCM 可使用的文件系统容量（GiB），预计 KV 缓存用量达到约 70% 时开始垃圾回收。
         - `posix_io_engine: "psync"` 使用同步 I/O 引擎，`posix_data_trans_concurrency: 32` 限制并发传输任务数。
 
-        参数定义见[配置参数](../../../reference/config-parameters.md)。
+        参数定义见[配置参数](../../../../reference/config-parameters.md)。
 
         ## 3. 启动在线服务
 
@@ -167,7 +167,7 @@
 
         <h3>1. 启动 Docker 容器</h3>
 
-        将 `MODEL_PATH` 设为本地模型目录，并从[快速开始](../../quick_start/index.md#vllm-ascend)复制支持该模型的 A2 兼容 **UCM 镜像**引用填入 `IMAGE`。在**宿主机**执行：
+        将 `MODEL_PATH` 设为本地模型目录，并从[快速开始](../../../quick_start/index.md#vllm-ascend)复制支持该模型的 A2 兼容 **UCM 镜像**引用填入 `IMAGE`。在**宿主机**执行：
 
         ```bash
         export MODEL_PATH=/data/weights/DeepSeek-V4-Flash-0731-w8a8
@@ -247,7 +247,7 @@
         - `posix_capacity_gb: 10240` 设置 UCM 可使用的文件系统容量（GiB），预计 KV 缓存用量达到约 70% 时开始垃圾回收。
         - `posix_io_engine: "psync"` 使用同步 I/O 引擎。Connector v2 额外通过 `chunk_size: 512` 指定逻辑 chunk 粒度，并通过 `cache_buffer_capacity_gb: 128` 配置主机内存缓存容量（GiB）。
 
-        参数定义见[配置参数](../../../reference/config-parameters.md)。
+        参数定义见[配置参数](../../../../reference/config-parameters.md)。
 
         <h3>3. 启动在线服务</h3>
 
@@ -400,7 +400,7 @@
 
         <h3>1. 启动 Docker 容器</h3>
 
-        将 `MODEL_PATH` 设为本地模型目录，并从[快速开始](../../quick_start/index.md#vllm-ascend)复制支持该模型的 A2 兼容 **UCM 镜像**引用填入 `IMAGE`。在**每个节点**的宿主机执行：
+        将 `MODEL_PATH` 设为本地模型目录，并从[快速开始](../../../quick_start/index.md#vllm-ascend)复制支持该模型的 A2 兼容 **UCM 镜像**引用填入 `IMAGE`。在**每个节点**的宿主机执行：
 
         ```bash
         export MODEL_PATH=/data/weights/DeepSeek-V4-Flash-0731-w8a8
@@ -462,7 +462,7 @@
         - `posix_capacity_gb: 10240` 设置 UCM 可使用的文件系统容量（GiB），预计 KV 缓存用量达到约 70% 时开始垃圾回收。
         - `posix_io_engine: "psync"` 使用同步 I/O 引擎，`posix_data_trans_concurrency: 32` 限制并发传输任务数。
 
-        参数定义见[配置参数](../../../reference/config-parameters.md)。
+        参数定义见[配置参数](../../../../reference/config-parameters.md)。
 
         <h3>3. 启动在线服务</h3>
 
@@ -729,7 +729,7 @@
 
         <h3>1. 启动 Docker 容器</h3>
 
-        将 `MODEL_PATH` 设为本地模型目录，并从[快速开始](../../quick_start/index.md#vllm-ascend)复制支持该模型的 A2 兼容 **UCM 镜像**引用填入 `IMAGE`。在**宿主机**执行：
+        将 `MODEL_PATH` 设为本地模型目录，并从[快速开始](../../../quick_start/index.md#vllm-ascend)复制支持该模型的 A2 兼容 **UCM 镜像**引用填入 `IMAGE`。在**宿主机**执行：
 
         ```bash
         export MODEL_PATH=/data/weights/DeepSeek-V4.1-Flash-1017-w4a8
@@ -808,7 +808,7 @@
         - `posix_capacity_gb: 10240` 设置 UCM 可使用的文件系统容量（GiB），预计 KV 缓存用量达到约 70% 时开始垃圾回收。
         - `posix_io_engine: "psync"` 使用同步 I/O 引擎；Connector v1 使用 `posix_data_trans_concurrency: 32` 限制并发传输任务数，Connector v2 使用 `cache_buffer_capacity_gb: 128` 配置主机内存缓存容量（GiB）。
 
-        参数定义见[配置参数](../../../reference/config-parameters.md)。
+        参数定义见[配置参数](../../../../reference/config-parameters.md)。
 
         <h3>3. 启动在线服务</h3>
 
@@ -997,7 +997,7 @@
 
         <h3>1. 启动 Docker 容器</h2>
 
-        将 `MODEL_PATH` 设为本地模型目录，从[快速开始](../../quick_start/index.md#vllm-ascend)复制支持 DeepSeek V4.1 的 A3 兼容 **UCM 镜像**地址到 `IMAGE`，在**宿主机**执行：
+        将 `MODEL_PATH` 设为本地模型目录，从[快速开始](../../../quick_start/index.md#vllm-ascend)复制支持 DeepSeek V4.1 的 A3 兼容 **UCM 镜像**地址到 `IMAGE`，在**宿主机**执行：
 
         ```bash
         export MODEL_PATH=/data/weights/DeepSeek-V4.1-Flash-1017-w4a8
@@ -1067,7 +1067,7 @@
         - `posix_capacity_gb: 10240` 设置 UCM 可使用的文件系统容量（GiB），预计 KV 缓存用量达到约 70% 时开始垃圾回收。
         - `posix_io_engine: "psync"` 使用同步 I/O 引擎，`posix_data_trans_concurrency: 32` 限制并发传输任务数。
 
-        参数定义见[配置参数](../../../reference/config-parameters.md)。
+        参数定义见[配置参数](../../../../reference/config-parameters.md)。
 
         <h3>3. 启动在线服务</h2>
 
@@ -1170,7 +1170,7 @@
 
         <h3>1. 启动 Docker 容器</h3>
 
-        将 `MODEL_PATH` 设为本地模型目录，并从[快速开始](../../quick_start/index.md#vllm-ascend)复制支持该模型的 A3 兼容 **UCM 镜像**引用填入 `IMAGE`。在**宿主机**执行：
+        将 `MODEL_PATH` 设为本地模型目录，并从[快速开始](../../../quick_start/index.md#vllm-ascend)复制支持该模型的 A3 兼容 **UCM 镜像**引用填入 `IMAGE`。在**宿主机**执行：
 
         ```bash
         export MODEL_PATH=/data/weights/DeepSeek-V4-Flash-w8a8-mtp
@@ -1240,7 +1240,7 @@
         - `posix_capacity_gb: 10240` 设置 UCM 可使用的文件系统容量（GiB），预计 KV 缓存用量达到约 70% 时开始垃圾回收。
         - `posix_io_engine: "psync"` 使用同步 I/O 引擎，`posix_data_trans_concurrency: 32` 限制并发传输任务数。
 
-        参数定义见[配置参数](../../../reference/config-parameters.md)。
+        参数定义见[配置参数](../../../../reference/config-parameters.md)。
 
         <h3>3. 启动在线服务</h3>
 
@@ -1339,7 +1339,7 @@
 
         <h3>1. 启动 Docker 容器</h2>
 
-        将 `MODEL_PATH` 设为本地模型目录。[快速开始](../../quick_start/index.md#vllm-ascend)的选择器不列出 A5，因此 `IMAGE` 直接使用 UCM v0.11.0rc1 发布的 A5 **UCM 镜像**，在**宿主机**执行：
+        将 `MODEL_PATH` 设为本地模型目录。[快速开始](../../../quick_start/index.md#vllm-ascend)的选择器不列出 A5，因此 `IMAGE` 直接使用 UCM v0.11.0rc1 发布的 A5 **UCM 镜像**，在**宿主机**执行：
 
         ```bash
         export MODEL_PATH=/data/weights/DeepSeek-V4.1-Flash-1017
@@ -1389,7 +1389,7 @@
         - `posix_capacity_gb: 10240` 设置 UCM 可使用的文件系统容量（GiB），预计 KV 缓存用量达到约 70% 时开始垃圾回收。
         - `posix_io_engine: "psync"` 使用同步 I/O 引擎，`posix_data_trans_concurrency: 32` 限制并发传输任务数。
 
-        参数定义见[配置参数](../../../reference/config-parameters.md)。
+        参数定义见[配置参数](../../../../reference/config-parameters.md)。
 
         <h3>3. 启动在线服务</h2>
 
@@ -1541,7 +1541,7 @@
         - `posix_capacity_gb: 10240` 设置 UCM 可使用的文件系统容量（GiB），预计 KV 缓存用量达到约 70% 时开始垃圾回收。
         - `posix_io_engine: "psync"` 使用同步 I/O 引擎，`posix_data_trans_concurrency: 32` 限制并发传输任务数。
 
-        参数定义见[配置参数](../../../reference/config-parameters.md)。
+        参数定义见[配置参数](../../../../reference/config-parameters.md)。
 
         <h3>3. 启动在线服务</h3>
 
@@ -1710,7 +1710,7 @@
         - `posix_capacity_gb: 10240` 设置 UCM 可使用的文件系统容量（GiB），预计 KV 缓存用量达到约 70% 时开始垃圾回收。
         - `posix_io_engine: "psync"` 使用同步 I/O 引擎，`posix_data_trans_concurrency: 32` 限制并发传输任务数。
 
-        参数定义见[配置参数](../../../reference/config-parameters.md)。
+        参数定义见[配置参数](../../../../reference/config-parameters.md)。
 
         <h3>3. 启动在线服务</h3>
 
@@ -1946,7 +1946,7 @@
 
         <h3>1. 启动 Docker 容器</h3>
 
-        将 `MODEL_PATH` 设为本地模型目录，从[快速开始](../../quick_start/index.md#vllm)复制支持该模型和 H100 的 CUDA **UCM 镜像**地址到 `IMAGE`，在**宿主机**执行：
+        将 `MODEL_PATH` 设为本地模型目录，从[快速开始](../../../quick_start/index.md#vllm)复制支持该模型和 H100 的 CUDA **UCM 镜像**地址到 `IMAGE`，在**宿主机**执行：
 
         ```bash
         export MODEL_PATH=/mnt/model/DeepSeek-V4-Flash-0731
@@ -1991,7 +1991,7 @@
         - `posix_capacity_gb: 10240` 设置 UCM 可使用的文件系统容量（GiB），预计 KV 缓存用量达到约 70% 时开始垃圾回收。
         - `posix_io_engine: "psync"` 使用同步 I/O 引擎，`posix_data_trans_concurrency: 128` 限制并发传输任务数。
 
-        参数定义见[配置参数](../../../reference/config-parameters.md)。
+        参数定义见[配置参数](../../../../reference/config-parameters.md)。
 
         <h3>3. 启动在线服务</h3>
 
@@ -2071,7 +2071,7 @@
 
         <h3>1. 启动 Docker 容器</h3>
 
-        将 `MODEL_PATH` 设为本地模型目录，从[快速开始](../../quick_start/index.md#vllm)复制支持该模型和 H100 的 CUDA **UCM 镜像**地址到 `IMAGE`，在**宿主机**执行：
+        将 `MODEL_PATH` 设为本地模型目录，从[快速开始](../../../quick_start/index.md#vllm)复制支持该模型和 H100 的 CUDA **UCM 镜像**地址到 `IMAGE`，在**宿主机**执行：
 
         ```bash
         export MODEL_PATH=/mnt/model/DeepSeek-V4.1-Flash-1017
@@ -2116,7 +2116,7 @@
         - `posix_capacity_gb: 10240` 设置 UCM 可使用的文件系统容量（GiB），预计 KV 缓存用量达到约 70% 时开始垃圾回收。
         - `posix_io_engine: "psync"` 使用同步 I/O 引擎，`posix_data_trans_concurrency: 128` 限制并发传输任务数。
 
-        参数定义见[配置参数](../../../reference/config-parameters.md)。
+        参数定义见[配置参数](../../../../reference/config-parameters.md)。
 
         <h3>3. 启动在线服务</h3>
 

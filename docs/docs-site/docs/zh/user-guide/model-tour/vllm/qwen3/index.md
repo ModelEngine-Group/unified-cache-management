@@ -1,12 +1,12 @@
-# Qwen Model Family
+# Qwen 系列模型
 
 === "A2"
 
-    Deploy [Qwen3.8-27B-w8a8](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8) with UCM on vLLM-Ascend using a prebuilt Docker image on Atlas 800 A2.
+    本教程使用预构建 Docker 镜像，在 Atlas 800 A2 上通过 vLLM-Ascend 部署 [Qwen3.8-27B-w8a8](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8) 并接入 UCM。
 
-    ## 1. Start the Docker container
+    ## 1. 启动 Docker 容器
 
-    Set `MODEL_PATH` to the local model directory and copy an A2-compatible **UCM image** reference from [Quickstart](../../quick_start/index.md#vllm-ascend) into `IMAGE`. Run on the **host**:
+    将 `MODEL_PATH` 设为本地模型目录，从[快速开始](../../../quick_start/index.md#vllm-ascend)复制 A2 兼容的 **UCM 镜像**地址到 `IMAGE`，在**宿主机**执行：
 
     ```bash
     export MODEL_PATH=/data/weights/Qwen3.8-27B-w8a8
@@ -47,9 +47,9 @@
         "$IMAGE"
     ```
 
-    ## 2. Configure UCM
+    ## 2. 配置 UCM
 
-    Run **inside the container** to create `/workspace/ucm_config_example.yaml`:
+    在**容器内**执行，创建 `/workspace/ucm_config_example.yaml`：
 
     ```bash
     cat > /workspace/ucm_config_example.yaml <<'YAML'
@@ -64,17 +64,17 @@
     YAML
     ```
 
-    - `posix_capacity_gb: 10240` sets the UCM-visible filesystem capacity in GiB; garbage collection starts when estimated KV cache usage reaches about 70% of it.
-    - `posix_io_engine: "psync"` selects synchronous I/O; `posix_data_trans_concurrency: 32` limits concurrent Posix transfer tasks.
-    - Qwen3.8 uses a hybrid attention layout. UCM needs both attention KV and the matching recurrent state to resume a prefix. Keep the hybrid KV cache manager enabled and set `--mamba-cache-mode align` in the serving command below.
+    - `posix_capacity_gb: 10240` 设置 UCM 可使用的文件系统容量（GiB），预计 KV 缓存用量达到约 70% 时开始垃圾回收。
+    - `posix_io_engine: "psync"` 使用同步 I/O 引擎，`posix_data_trans_concurrency: 32` 限制并发传输任务数。
+    - Qwen3.8 使用混合注意力布局。UCM 恢复前缀时需要同时恢复注意力 KV 和对应的循环状态。请保持混合 KV Cache 管理器开启，并在下方启动命令中设置 `--mamba-cache-mode align`。
 
-    For parameter definitions and defaults, see [Configuration Parameters](../../../reference/config-parameters.md).
+    参数定义和默认值见[配置参数](../../../../reference/config-parameters.md)。
 
-    ## 3. Launch the service
+    ## 3. 启动在线服务
 
-    For serving parameters, refer to the [official vLLM-Ascend guide](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/Qwen3.8-27B.html).
+    服务参数参考 [vLLM-Ascend 官方指南](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/Qwen3.8-27B.html)。
 
-    Run **inside the container**:
+    在**容器内**执行：
 
     ```bash
     export MODEL_PATH=/data/weights/Qwen3.8-27B-w8a8
@@ -112,18 +112,18 @@
         }'
     ```
 
-    `--kv-transfer-config` connects vLLM to UCM and specifies the configuration file created above:
+    `--kv-transfer-config` 用于将 vLLM 接入 UCM，并指定上一步创建的配置文件：
 
-    | Field | Purpose |
+    | 字段 | 作用 |
     | --- | --- |
-    | `kv_connector` | Selects `UCMConnector`. |
-    | `kv_connector_module_path` | Specifies the connector module: `ucm.integration.vllm.ucm_connector`. |
-    | `kv_role` | `kv_both` enables both cache loading and saving. |
-    | `kv_connector_extra_config.UCM_CONFIG_FILE` | Points to `/workspace/ucm_config_example.yaml`. |
+    | `kv_connector` | 选择 `UCMConnector`。 |
+    | `kv_connector_module_path` | 指定 Connector 模块：`ucm.integration.vllm.ucm_connector`。 |
+    | `kv_role` | `kv_both` 同时启用缓存加载和保存。 |
+    | `kv_connector_extra_config.UCM_CONFIG_FILE` | 指向 `/workspace/ucm_config_example.yaml`。 |
 
-    ## 4. Call the API
+    ## 4. 调用 API
 
-    Once the service is ready, open a **second host terminal**:
+    服务就绪后，打开**第二个宿主机终端**：
 
     ```bash
     curl --fail http://127.0.0.1:7800/health
@@ -145,15 +145,15 @@
         }'
     ```
 
-    Expect HTTP 200, `qwen3.8` in the model list, and generated text under `choices[0].message.content`.
+    预期返回 HTTP 200，模型列表包含 `qwen3.8`，生成文本位于 `choices[0].message.content`。
 
 === "A3"
 
-    Deploy [Qwen3.8-27B-w8a8](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8) with UCM on vLLM-Ascend using a prebuilt Docker image on Atlas 800I A3.
+    本教程使用预构建 Docker 镜像，在 Atlas 800I A3 上通过 vLLM-Ascend 部署 [Qwen3.8-27B-w8a8](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8) 并接入 UCM。
 
-    <h2>1. Start the Docker container</h2>
+    <h2>1. 启动 Docker 容器</h2>
 
-    Set `MODEL_PATH` to the local model directory and copy an A3-compatible **UCM image** reference from [Quickstart](../../quick_start/index.md#vllm-ascend) into `IMAGE`. Run on the **host**:
+    将 `MODEL_PATH` 设为本地模型目录，从[快速开始](../../../quick_start/index.md#vllm-ascend)复制 A3 兼容的 **UCM 镜像**地址到 `IMAGE`，在**宿主机**执行：
 
     ```bash
     export MODEL_PATH=/data/weights/Qwen3.8-27B-w8a8
@@ -202,9 +202,9 @@
         "$IMAGE"
     ```
 
-    <h2>2. Configure UCM</h2>
+    <h2>2. 配置 UCM</h2>
 
-    Run **inside the container** to create `/workspace/ucm_config_example.yaml`:
+    在**容器内**执行，创建 `/workspace/ucm_config_example.yaml`：
 
     ```bash
     cat > /workspace/ucm_config_example.yaml <<'YAML'
@@ -219,17 +219,17 @@
     YAML
     ```
 
-    - `posix_capacity_gb: 10240` sets the UCM-visible filesystem capacity in GiB; garbage collection starts when estimated KV cache usage reaches about 70% of it.
-    - `posix_io_engine: "psync"` selects synchronous I/O; `posix_data_trans_concurrency: 32` limits concurrent Posix transfer tasks.
-    - Qwen3.8 uses a hybrid attention layout. UCM needs both attention KV and the matching recurrent state to resume a prefix. Keep the hybrid KV cache manager enabled and set `--mamba-cache-mode align` in the serving command below.
+    - `posix_capacity_gb: 10240` 设置 UCM 可使用的文件系统容量（GiB），预计 KV 缓存用量达到约 70% 时开始垃圾回收。
+    - `posix_io_engine: "psync"` 使用同步 I/O 引擎，`posix_data_trans_concurrency: 32` 限制并发传输任务数。
+    - Qwen3.8 使用混合注意力布局。UCM 恢复前缀时需要同时恢复注意力 KV 和对应的循环状态。请保持混合 KV Cache 管理器开启，并在下方启动命令中设置 `--mamba-cache-mode align`。
 
-    For parameter definitions and defaults, see [Configuration Parameters](../../../reference/config-parameters.md).
+    参数定义和默认值见[配置参数](../../../../reference/config-parameters.md)。
 
-    <h2>3. Launch the service</h2>
+    <h2>3. 启动在线服务</h2>
 
-    For serving parameters, refer to the [official vLLM-Ascend guide](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/Qwen3.8-27B.html).
+    服务参数参考 [vLLM-Ascend 官方指南](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/Qwen3.8-27B.html)。
 
-    Run **inside the container**:
+    在**容器内**执行：
 
     ```bash
     export MODEL_PATH=/data/weights/Qwen3.8-27B-w8a8
@@ -267,18 +267,18 @@
         }'
     ```
 
-    `--kv-transfer-config` connects vLLM to UCM and specifies the configuration file created above:
+    `--kv-transfer-config` 用于将 vLLM 接入 UCM，并指定上一步创建的配置文件：
 
-    | Field | Purpose |
+    | 字段 | 作用 |
     | --- | --- |
-    | `kv_connector` | Selects `UCMConnector`. |
-    | `kv_connector_module_path` | Specifies the connector module: `ucm.integration.vllm.ucm_connector`. |
-    | `kv_role` | `kv_both` enables both cache loading and saving. |
-    | `kv_connector_extra_config.UCM_CONFIG_FILE` | Points to `/workspace/ucm_config_example.yaml`. |
+    | `kv_connector` | 选择 `UCMConnector`。 |
+    | `kv_connector_module_path` | 指定 Connector 模块：`ucm.integration.vllm.ucm_connector`。 |
+    | `kv_role` | `kv_both` 同时启用缓存加载和保存。 |
+    | `kv_connector_extra_config.UCM_CONFIG_FILE` | 指向 `/workspace/ucm_config_example.yaml`。 |
 
-    <h2>4. Call the API</h2>
+    <h2>4. 调用 API</h2>
 
-    Once the service is ready, open a **second host terminal**:
+    服务就绪后，打开**第二个宿主机终端**：
 
     ```bash
     curl --fail http://127.0.0.1:7800/health
@@ -300,15 +300,15 @@
         }'
     ```
 
-    Expect HTTP 200, `qwen3.8` in the model list, and generated text under `choices[0].message.content`.
+    预期返回 HTTP 200，模型列表包含 `qwen3.8`，生成文本位于 `choices[0].message.content`。
 
 === "A5"
 
-    Deploy [Qwen3.8-27B-w8a8c8-mxfp8](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8c8-mxfp8) with UCM on vLLM-Ascend using a prebuilt Docker image on Ascend 950DT.
+    本教程使用预构建 Docker 镜像，在 Ascend 950DT 上通过 vLLM-Ascend 部署 [Qwen3.8-27B-w8a8c8-mxfp8](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8c8-mxfp8) 并接入 UCM。
 
-    <h2>1. Start the Docker container</h2>
+    <h2>1. 启动 Docker 容器</h2>
 
-    Set `MODEL_PATH` to the local model directory. The [Quickstart](../../quick_start/index.md#vllm-ascend) selector does not list A5, so `IMAGE` is set to the A5 **UCM image** published with UCM v0.11.0rc1. Run on the **host**:
+    将 `MODEL_PATH` 设为本地模型目录。[快速开始](../../../quick_start/index.md#vllm-ascend)的选择器不列出 A5，因此 `IMAGE` 直接使用 UCM v0.11.0rc1 发布的 A5 **UCM 镜像**，在**宿主机**执行：
 
     ```bash
     export MODEL_PATH=/data/weights/Qwen3.8-27B-w8a8c8-mxfp8
@@ -337,11 +337,11 @@
         "$IMAGE"
     ```
 
-    This command requires [Ascend Docker Runtime](https://docs.vllm.ai/projects/ascend/en/latest/getting_started/installation.html#installation-ascend-docker-runtime) on the host. It reads `ASCEND_VISIBLE_DEVICES`, mounts the driver and binds the selected devices to the container, so no `/dev/davinci*` device is mapped manually.
+    该命令要求**宿主机**已安装 [Ascend Docker Runtime](https://docs.vllm.ai/projects/vllm-ascend-cn/zh-cn/latest/getting_started/installation.html#installation-ascend-docker-runtime)。它会读取 `ASCEND_VISIBLE_DEVICES`，挂载驱动并将选中的设备绑定到容器，因此无需手动映射 `/dev/davinci*` 设备。
 
-    <h2>2. Configure UCM</h2>
+    <h2>2. 配置 UCM</h2>
 
-    Run **inside the container** to create `/workspace/ucm_config_example.yaml`:
+    在**容器内**执行，创建 `/workspace/ucm_config_example.yaml`：
 
     ```bash
     cat > /workspace/ucm_config_example.yaml <<'YAML'
@@ -356,17 +356,17 @@
     YAML
     ```
 
-    - `posix_capacity_gb: 10240` sets the UCM-visible filesystem capacity in GiB; garbage collection starts when estimated KV cache usage reaches about 70% of it.
-    - `posix_io_engine: "psync"` selects synchronous I/O; `posix_data_trans_concurrency: 32` limits concurrent Posix transfer tasks.
-    - Qwen3.8 uses a hybrid attention layout. UCM needs both attention KV and the matching recurrent state to resume a prefix. Keep the hybrid KV cache manager enabled and set `--mamba-cache-mode align` in the serving command below.
+    - `posix_capacity_gb: 10240` 设置 UCM 可使用的文件系统容量（GiB），预计 KV 缓存用量达到约 70% 时开始垃圾回收。
+    - `posix_io_engine: "psync"` 使用同步 I/O 引擎，`posix_data_trans_concurrency: 32` 限制并发传输任务数。
+    - Qwen3.8 使用混合注意力布局。UCM 恢复前缀时需要同时恢复注意力 KV 和对应的循环状态。请保持混合 KV Cache 管理器开启，并在下方启动命令中设置 `--mamba-cache-mode align`。
 
-    For parameter definitions and defaults, see [Configuration Parameters](../../../reference/config-parameters.md).
+    参数定义与默认值见[配置参数](../../../../reference/config-parameters.md)。
 
-    <h2>3. Launch the service</h2>
+    <h2>3. 启动在线服务</h2>
 
-    For serving parameters, refer to the [official vLLM-Ascend guide](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/Qwen3.8-27B.html).
+    服务参数参考 [vLLM-Ascend 官方指南](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/Qwen3.8-27B.html)。
 
-    Run **inside the container**:
+    在**容器内**执行：
 
     ```bash
     export MODEL_PATH=/data/weights/Qwen3.8-27B-w8a8c8-mxfp8
@@ -408,18 +408,18 @@
         }'
     ```
 
-    `--kv-transfer-config` connects vLLM to UCM and specifies the configuration file created above:
+    `--kv-transfer-config` 用于将 vLLM 接入 UCM，并指定上一步创建的配置文件：
 
-    | Field | Purpose |
+    | 字段 | 作用 |
     | --- | --- |
-    | `kv_connector` | Selects `UCMConnector`. |
-    | `kv_connector_module_path` | Specifies the connector module: `ucm.integration.vllm.ucm_connector`. |
-    | `kv_role` | `kv_both` enables both cache loading and saving. |
-    | `kv_connector_extra_config.UCM_CONFIG_FILE` | Points to `/workspace/ucm_config_example.yaml`. |
+    | `kv_connector` | 选择 `UCMConnector`。 |
+    | `kv_connector_module_path` | 指定 Connector 模块：`ucm.integration.vllm.ucm_connector`。 |
+    | `kv_role` | `kv_both` 同时启用缓存加载和保存。 |
+    | `kv_connector_extra_config.UCM_CONFIG_FILE` | 指向 `/workspace/ucm_config_example.yaml`。 |
 
-    <h2>4. Call the API</h2>
+    <h2>4. 调用 API</h2>
 
-    Once the service is ready, open a **second host terminal**:
+    服务就绪后，打开**第二个宿主机终端**：
 
     ```bash
     curl --fail http://127.0.0.1:7800/health
@@ -441,15 +441,15 @@
         }'
     ```
 
-    Expect HTTP 200, `qwen3.8` in the model list, and generated text under `choices[0].message.content`.
+    预期返回 HTTP 200，模型列表包含 `qwen3.8`，生成文本位于 `choices[0].message.content`。
 
 === "H100"
 
-    Deploy `Qwen3.8-27B` with UCM on vLLM using a prebuilt Docker image on NVIDIA H100.
+    本教程使用预构建 Docker 镜像，在 NVIDIA H100 上通过 vLLM 部署 `Qwen3.8-27B` 并接入 UCM。
 
-    <h2>1. Start the Docker container</h2>
+    <h2>1. 启动 Docker 容器</h2>
 
-    Set `MODEL_PATH` to the local model directory and copy a CUDA **UCM image** reference supporting this model and H100 from [Quickstart](../../quick_start/index.md#vllm) into `IMAGE`. Run on the **host**:
+    将 `MODEL_PATH` 设为本地模型目录，从[快速开始](../../../quick_start/index.md#vllm)复制支持该模型和 H100 的 CUDA **UCM 镜像**地址到 `IMAGE`，在**宿主机**执行：
 
     ```bash
     export MODEL_PATH=/data/weights/Qwen3.8-27B
@@ -471,9 +471,9 @@
         "$IMAGE"
     ```
 
-    <h2>2. Configure UCM</h2>
+    <h2>2. 配置 UCM</h2>
 
-    Run **inside the container** to create `/workspace/ucm_config_example.yaml`:
+    在**容器内**执行，创建 `/workspace/ucm_config_example.yaml`：
 
     ```bash
     mkdir -p /data/ucm/cache /data/ucm/log
@@ -490,15 +490,15 @@
     EOF
     ```
 
-    - `Cache|Posix` transfers KV data through host memory and persists it under `/data/ucm/cache`.
-    - `posix_capacity_gb: 10240` sets the UCM-visible filesystem capacity in GiB; garbage collection starts when estimated KV cache usage reaches about 70% of it.
-    - `posix_io_engine: "psync"` selects synchronous I/O; `posix_data_trans_concurrency: 32` limits concurrent Posix transfer tasks.
+    - `Cache|Posix` 通过主机内存传输 KV 数据，并将其持久化到 `/data/ucm/cache`。
+    - `posix_capacity_gb: 10240` 设置 UCM 可使用的文件系统容量（GiB），预计 KV 缓存用量达到约 70% 时开始垃圾回收。
+    - `posix_io_engine: "psync"` 使用同步 I/O 引擎，`posix_data_trans_concurrency: 32` 限制并发传输任务数。
 
-    For parameter definitions, see [Configuration Parameters](../../../reference/config-parameters.md).
+    参数定义见[配置参数](../../../../reference/config-parameters.md)。
 
-    <h2>3. Launch the service</h2>
+    <h2>3. 启动在线服务</h2>
 
-    Run **inside the container**:
+    在**容器内**执行：
 
     ```bash
     export MODEL_PATH=/data/weights/Qwen3.8-27B
@@ -534,18 +534,18 @@
         }'
     ```
 
-    `--kv-transfer-config` connects vLLM to UCM and specifies the configuration file created above:
+    `--kv-transfer-config` 用于将 vLLM 接入 UCM，并指定上一步创建的配置文件：
 
-    | Field | Purpose |
+    | 字段 | 作用 |
     | --- | --- |
-    | `kv_connector` | Selects `UCMConnector`. |
-    | `kv_connector_module_path` | Specifies the connector module: `ucm.integration.vllm.ucm_connector`. |
-    | `kv_role` | `kv_both` enables both cache loading and saving. |
-    | `kv_connector_extra_config.UCM_CONFIG_FILE` | Points to `/workspace/ucm_config_example.yaml`. |
+    | `kv_connector` | 选择 `UCMConnector`。 |
+    | `kv_connector_module_path` | 指定 Connector 模块：`ucm.integration.vllm.ucm_connector`。 |
+    | `kv_role` | `kv_both` 同时启用缓存加载和保存。 |
+    | `kv_connector_extra_config.UCM_CONFIG_FILE` | 指向 `/workspace/ucm_config_example.yaml`。 |
 
-    <h2>4. Call the API</h2>
+    <h2>4. 调用 API</h2>
 
-    Once the service is ready, open a **second host terminal**:
+    服务就绪后，打开**第二个宿主机终端**：
 
     ```bash
     curl --fail http://127.0.0.1:7800/health
@@ -567,4 +567,4 @@
         }'
     ```
 
-    Expect HTTP 200, `qwen3.8` in the model list, and generated text under `choices[0].message.content`.
+    预期返回 HTTP 200，模型列表包含 `qwen3.8`，生成文本位于 `choices[0].message.content`。

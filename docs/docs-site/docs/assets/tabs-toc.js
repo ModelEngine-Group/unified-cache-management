@@ -2,6 +2,25 @@
 // Material's content tabs do not switch panels when navigating to an anchor
 // inside an inactive tab (e.g. a TOC entry for another tab's section).
 (function () {
+  // Pair the configuration and launch panels within the same model.
+  function syncIntegration(target) {
+    var match = target.id.match(/^(h100-.+?)(-config)?-(hicache|linker)$/);
+    if (!match) return;
+    var peerId = match[1] + (match[2] ? "-" : "-config-") + match[3];
+    var peer = document.getElementById(peerId);
+    if (peer) activateTabsFor(peer);
+  }
+
+  document.addEventListener("change", function (event) {
+    var input = event.target;
+    if (!input.matches(".tabbed-set > input[type=radio]:checked")) return;
+    var tabs = input.parentElement;
+    var index = Array.from(tabs.querySelectorAll(":scope > input[type=radio]")).indexOf(input);
+    var block = tabs.querySelectorAll(":scope > .tabbed-content > .tabbed-block")[index];
+    var anchor = block && block.querySelector(":scope > p > span[id]");
+    if (anchor) syncIntegration(anchor);
+  });
+
   "use strict";
 
   function activateTabsFor(target) {
@@ -31,6 +50,7 @@
       return;
     }
     activateTabsFor(target);
+    syncIntegration(target);
     window.requestAnimationFrame(function () {
       target.scrollIntoView({ behavior: "smooth", block: "start" });
     });

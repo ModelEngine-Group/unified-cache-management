@@ -1,12 +1,12 @@
-# MiniMax 系列模型
+# MiniMax Model Family
 
 === "A2"
 
-    本教程使用预构建 Docker 镜像，在 Atlas 800 A2 上通过 vLLM-Ascend 部署 [MiniMax-M2.7-w8a8-QuaRot](https://www.modelscope.ai/models/vllm-ascend/MiniMax-M2.7-w8a8-QuaRot) 并接入 UCM。
+    Deploy [MiniMax-M2.7-w8a8-QuaRot](https://www.modelscope.ai/models/vllm-ascend/MiniMax-M2.7-w8a8-QuaRot) with UCM on vLLM-Ascend using a prebuilt Docker image on Atlas 800 A2.
 
-    ## 1. 启动 Docker 容器
+    ## 1. Start the Docker container
 
-    将 `MODEL_PATH` 设为本地模型目录，从[快速开始](../../quick_start/index.md#vllm-ascend)复制支持 MiniMax-M2.7 且匹配 Ascend 硬件的 **UCM 镜像**地址到 `IMAGE`，在**宿主机**执行；其中 `sysctl` 命令需要 root 权限，会修改宿主机内核参数：
+    Set `MODEL_PATH` to the local model directory and copy a **UCM image** reference supporting MiniMax-M2.7 and your Ascend hardware from [Quickstart](../../../quick_start/index.md#vllm-ascend) into `IMAGE`. Run on the **host**; the `sysctl` commands require root privileges and change host kernel settings:
 
     ```bash
     export MODEL_PATH=/data/weights/MiniMax-M2.7-w8a8-QuaRot
@@ -51,9 +51,9 @@
         "$IMAGE"
     ```
 
-    ## 2. 配置 UCM
+    ## 2. Configure UCM
 
-    在**容器内**执行，创建 `/workspace/ucm_config_example.yaml`：
+    Run **inside the container** to create `/workspace/ucm_config_example.yaml`:
 
     ```bash
     cat > /workspace/ucm_config_example.yaml <<'EOF'
@@ -68,17 +68,17 @@
     EOF
     ```
 
-    - `Cache|Posix` 通过主机内存传输 KV 数据，并将其持久化到 `/data/ucm/cache`。
-    - `posix_capacity_gb: 10240` 设置 UCM 可使用的文件系统容量（GiB），预计 KV 缓存用量达到约 70% 时开始垃圾回收。
-    - `posix_io_engine: "psync"` 使用同步 I/O 引擎，`posix_data_trans_concurrency: 32` 限制并发传输任务数。
+    - `Cache|Posix` transfers KV data through host memory and persists it under `/data/ucm/cache`.
+    - `posix_capacity_gb: 10240` sets the UCM-visible filesystem capacity in GiB; garbage collection starts when estimated KV cache usage reaches about 70% of it.
+    - `posix_io_engine: "psync"` selects synchronous I/O; `posix_data_trans_concurrency: 32` limits concurrent Posix transfer tasks.
 
-    参数定义见[配置参数](../../../reference/config-parameters.md)。
+    For parameter definitions, see [Configuration Parameters](../../../../reference/config-parameters.md).
 
-    ## 3. 启动在线服务
+    ## 3. Launch the service
 
-    服务参数参考 [vLLM-Ascend 官方指南](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/MiniMax-M2.html)。
+    For serving parameters, refer to the [official vLLM-Ascend guide](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/MiniMax-M2.html).
 
-    在**容器内**执行：
+    Run **inside the container**:
 
     ```bash
     export MODEL_PATH=/data/weights/MiniMax-M2.7-w8a8-QuaRot
@@ -117,18 +117,18 @@
         }'
     ```
 
-    `--kv-transfer-config` 用于将 vLLM 接入 UCM，并指定上一步创建的配置文件：
+    `--kv-transfer-config` connects vLLM to UCM and specifies the configuration file created above:
 
-    | 字段 | 作用 |
+    | Field | Purpose |
     | --- | --- |
-    | `kv_connector` | 选择 `UCMConnector`。 |
-    | `kv_connector_module_path` | 指定 Connector 模块：`ucm.integration.vllm.ucm_connector`。 |
-    | `kv_role` | `kv_both` 同时启用缓存加载和保存。 |
-    | `kv_connector_extra_config.UCM_CONFIG_FILE` | 指向 `/workspace/ucm_config_example.yaml`。 |
+    | `kv_connector` | Selects `UCMConnector`. |
+    | `kv_connector_module_path` | Specifies the connector module: `ucm.integration.vllm.ucm_connector`. |
+    | `kv_role` | `kv_both` enables both cache loading and saving. |
+    | `kv_connector_extra_config.UCM_CONFIG_FILE` | Points to `/workspace/ucm_config_example.yaml`. |
 
-    ## 4. 调用 API
+    ## 4. Call the API
 
-    服务就绪后，打开**第二个宿主机终端**：
+    Once the service is ready, open a **second host terminal**:
 
     ```bash
     curl --fail http://127.0.0.1:7800/health
@@ -149,15 +149,15 @@
         }'
     ```
 
-    预期返回 HTTP 200，模型列表包含 `MiniMax-M2.7`，Chat Completions 响应包含 `choices` 字段。
+    Expect HTTP 200, `MiniMax-M2.7` in the model list, and a chat completion response containing the `choices` field.
 
 === "A3"
 
-    本教程使用预构建 Docker 镜像，在 Atlas 800I A3 上通过 vLLM-Ascend 部署 [MiniMax-M3.1-Flash-W4A8](https://www.modelscope.cn/models/vllm-ascend/MiniMax-M3.1-Flash-W4A8) 并接入 UCM。
+    Deploy [MiniMax-M3.1-Flash-W4A8](https://www.modelscope.cn/models/vllm-ascend/MiniMax-M3.1-Flash-W4A8) with UCM on vLLM-Ascend using a prebuilt Docker image on Atlas 800I A3.
 
-    <h2>1. 启动 Docker 容器</h2>
+    <h2>1. Start the Docker container</h2>
 
-    将 `MODEL_PATH` 设为本地模型目录，从[快速开始](../../quick_start/index.md#vllm-ascend)复制支持 MiniMax-M3.1-Flash 且适配 Atlas 800I A3 的 **UCM 镜像**地址到 `IMAGE`，在**宿主机**执行：
+    Set `MODEL_PATH` to the local model directory and copy an A3-compatible **UCM image** reference supporting MiniMax-M3.1-Flash from [Quickstart](../../../quick_start/index.md#vllm-ascend) into `IMAGE`. Run on the **host**:
 
     ```bash
     export MODEL_PATH=/data/weights/MiniMax-M3.1-Flash-W4A8
@@ -206,9 +206,9 @@
         "$IMAGE"
     ```
 
-    <h2>2. 配置 UCM</h2>
+    <h2>2. Configure UCM</h2>
 
-    在**容器内**执行，创建 `/workspace/ucm_config_example.yaml`：
+    Run **inside the container** to create `/workspace/ucm_config_example.yaml`:
 
     ```bash
     cat > /workspace/ucm_config_example.yaml <<'EOF'
@@ -223,17 +223,17 @@
     EOF
     ```
 
-    - `Cache|Posix` 通过主机内存传输 KV 数据，并将其持久化到 `/data/ucm/cache`。
-    - `posix_capacity_gb: 10240` 设置 UCM 可使用的文件系统容量（GiB），预计 KV 缓存用量达到约 70% 时开始垃圾回收。
-    - `posix_io_engine: "psync"` 使用同步 I/O 引擎，`posix_data_trans_concurrency: 32` 限制并发传输任务数。
+    - `Cache|Posix` transfers KV data through host memory and persists it under `/data/ucm/cache`.
+    - `posix_capacity_gb: 10240` sets the UCM-visible filesystem capacity in GiB; garbage collection starts when estimated KV cache usage reaches about 70% of it.
+    - `posix_io_engine: "psync"` selects synchronous I/O; `posix_data_trans_concurrency: 32` limits concurrent Posix transfer tasks.
 
-    参数定义见[配置参数](../../../reference/config-parameters.md)。
+    For parameter definitions, see [Configuration Parameters](../../../../reference/config-parameters.md).
 
-    <h2>3. 启动在线服务</h2>
+    <h2>3. Launch the service</h2>
 
-    服务参数参考 [vLLM-Ascend 官方指南](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/MiniMax-M3.1-Flash.html)。按官方 A3 示例要求，将 `HCCL_IF_IP` 设为当前节点的主机通信 IP。
+    For serving parameters, refer to the [official vLLM-Ascend guide](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/MiniMax-M3.1-Flash.html). Set `HCCL_IF_IP` to the host communication IP of the current node, as required by the official A3 example.
 
-    在**容器内**执行：
+    Run **inside the container**:
 
     ```bash
     export MODEL_PATH=/data/weights/MiniMax-M3.1-Flash-W4A8
@@ -292,18 +292,18 @@
         }'
     ```
 
-    `--kv-transfer-config` 用于将 vLLM 接入 UCM，并指定上一步创建的配置文件：
+    `--kv-transfer-config` connects vLLM to UCM and specifies the configuration file created above:
 
-    | 字段 | 作用 |
+    | Field | Purpose |
     | --- | --- |
-    | `kv_connector` | 选择 `UCMConnector`。 |
-    | `kv_connector_module_path` | 指定 Connector 模块：`ucm.integration.vllm.ucm_connector`。 |
-    | `kv_role` | `kv_both` 同时启用缓存加载和保存。 |
-    | `kv_connector_extra_config.UCM_CONFIG_FILE` | 指向 `/workspace/ucm_config_example.yaml`。 |
+    | `kv_connector` | Selects `UCMConnector`. |
+    | `kv_connector_module_path` | Specifies the connector module: `ucm.integration.vllm.ucm_connector`. |
+    | `kv_role` | `kv_both` enables both cache loading and saving. |
+    | `kv_connector_extra_config.UCM_CONFIG_FILE` | Points to `/workspace/ucm_config_example.yaml`. |
 
-    <h2>4. 调用 API</h2>
+    <h2>4. Call the API</h2>
 
-    服务就绪后，打开**第二个宿主机终端**：
+    Once the service is ready, open a **second host terminal**:
 
     ```bash
     curl --fail http://127.0.0.1:7800/health
@@ -324,15 +324,15 @@
         }'
     ```
 
-    预期返回 HTTP 200，模型列表包含 `minimax-m3.1-flash`，Chat Completions 响应包含 `choices` 字段。
+    Expect HTTP 200, `minimax-m3.1-flash` in the model list, and a chat completion response containing the `choices` field.
 
 === "A5"
 
-    本教程使用预构建 Docker 镜像，在 Ascend 950DT 上通过 vLLM-Ascend 部署 [MiniMax-M3.1-Flash-W8A8-MXFP8](https://www.modelscope.cn/models/Eco-Tech/Minimax-M3.1-Flash-w8a8-mxfp8) 并接入 UCM。
+    Deploy [MiniMax-M3.1-Flash-W8A8-MXFP8](https://www.modelscope.cn/models/Eco-Tech/Minimax-M3.1-Flash-w8a8-mxfp8) with UCM on vLLM-Ascend using a prebuilt Docker image on Ascend 950DT.
 
-    <h2>1. 启动 Docker 容器</h2>
+    <h2>1. Start the Docker container</h2>
 
-    将 `MODEL_PATH` 设为本地模型目录。[快速开始](../../quick_start/index.md#vllm-ascend)的选择器不列出 A5，因此 `IMAGE` 直接使用 UCM v0.11.0rc1 发布的 A5 **UCM 镜像**，在**宿主机**执行：
+    Set `MODEL_PATH` to the local model directory. The [Quickstart](../../../quick_start/index.md#vllm-ascend) selector does not list A5, so `IMAGE` is set to the A5 **UCM image** published with UCM v0.11.0rc1. Run on the **host**:
 
     ```bash
     export MODEL_PATH=/data/weights/MiniMax-M3.1-Flash-W8A8-MXFP8
@@ -361,11 +361,11 @@
         "$IMAGE"
     ```
 
-    该命令要求**宿主机**已安装 [Ascend Docker Runtime](https://docs.vllm.ai/projects/vllm-ascend-cn/zh-cn/latest/getting_started/installation.html#installation-ascend-docker-runtime)。它会读取 `ASCEND_VISIBLE_DEVICES`，挂载驱动并将选中的设备绑定到容器，因此无需手动映射 `/dev/davinci*` 设备。
+    This command requires [Ascend Docker Runtime](https://docs.vllm.ai/projects/ascend/en/latest/getting_started/installation.html#installation-ascend-docker-runtime) on the host. It reads `ASCEND_VISIBLE_DEVICES`, mounts the driver and binds the selected devices to the container, so no `/dev/davinci*` device is mapped manually.
 
-    <h2>2. 配置 UCM</h2>
+    <h2>2. Configure UCM</h2>
 
-    在**容器内**执行，创建 `/workspace/ucm_config_example.yaml`：
+    Run **inside the container** to create `/workspace/ucm_config_example.yaml`:
 
     ```bash
     cat > /workspace/ucm_config_example.yaml <<'EOF'
@@ -380,17 +380,17 @@
     EOF
     ```
 
-    - `Cache|Posix` 通过主机内存传输 KV 数据，并将其持久化到 `/data/ucm/cache`。
-    - `posix_capacity_gb: 10240` 设置 UCM 可使用的文件系统容量（GiB），预计 KV 缓存用量达到约 70% 时开始垃圾回收。
-    - `posix_io_engine: "psync"` 使用同步 I/O 引擎，`posix_data_trans_concurrency: 32` 限制并发传输任务数。
+    - `Cache|Posix` transfers KV data through host memory and persists it under `/data/ucm/cache`.
+    - `posix_capacity_gb: 10240` sets the UCM-visible filesystem capacity in GiB; garbage collection starts when estimated KV cache usage reaches about 70% of it.
+    - `posix_io_engine: "psync"` selects synchronous I/O; `posix_data_trans_concurrency: 32` limits concurrent Posix transfer tasks.
 
-    参数定义见[配置参数](../../../reference/config-parameters.md)。
+    For parameter definitions, see [Configuration Parameters](../../../../reference/config-parameters.md).
 
-    <h2>3. 启动在线服务</h2>
+    <h2>3. Launch the service</h2>
 
-    服务参数参考 [vLLM-Ascend 官方指南](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/MiniMax-M3.1-Flash.html)。
+    For serving parameters, refer to the [official vLLM-Ascend guide](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/MiniMax-M3.1-Flash.html).
 
-    在**容器内**执行：
+    Run **inside the container**:
 
     ```bash
     export MODEL_PATH=/data/weights/MiniMax-M3.1-Flash-W8A8-MXFP8
@@ -444,18 +444,18 @@
         }'
     ```
 
-    `--kv-transfer-config` 用于将 vLLM 接入 UCM，并指定上一步创建的配置文件：
+    `--kv-transfer-config` connects vLLM to UCM and specifies the configuration file created above:
 
-    | 字段 | 作用 |
+    | Field | Purpose |
     | --- | --- |
-    | `kv_connector` | 选择 `UCMConnector`。 |
-    | `kv_connector_module_path` | 指定 Connector 模块：`ucm.integration.vllm.ucm_connector`。 |
-    | `kv_role` | `kv_both` 同时启用缓存加载和保存。 |
-    | `kv_connector_extra_config.UCM_CONFIG_FILE` | 指向 `/workspace/ucm_config_example.yaml`。 |
+    | `kv_connector` | Selects `UCMConnector`. |
+    | `kv_connector_module_path` | Specifies the connector module: `ucm.integration.vllm.ucm_connector`. |
+    | `kv_role` | `kv_both` enables both cache loading and saving. |
+    | `kv_connector_extra_config.UCM_CONFIG_FILE` | Points to `/workspace/ucm_config_example.yaml`. |
 
-    <h2>4. 调用 API</h2>
+    <h2>4. Call the API</h2>
 
-    服务就绪后，打开**第二个宿主机终端**：
+    Once the service is ready, open a **second host terminal**:
 
     ```bash
     curl --fail http://127.0.0.1:7800/health
@@ -476,15 +476,15 @@
         }'
     ```
 
-    预期返回 HTTP 200，模型列表包含 `minimax-m3.1-flash`，Chat Completions 响应包含 `choices` 字段。
+    Expect HTTP 200, `minimax-m3.1-flash` in the model list, and a chat completion response containing the `choices` field.
 
 === "H100"
 
-    本教程使用预构建 Docker 镜像，在 NVIDIA H100 上通过 vLLM 部署 `MiniMax-M3` 并接入 UCM。
+    Deploy `MiniMax-M3` with UCM on vLLM using a prebuilt Docker image on NVIDIA H100.
 
-    <h2>1. 启动 Docker 容器</h2>
+    <h2>1. Start the Docker container</h2>
 
-    将 `MODEL_PATH` 设为本地模型目录，从[快速开始](../../quick_start/index.md#vllm)复制支持该模型和 H100 的 CUDA **UCM 镜像**地址到 `IMAGE`，在**宿主机**执行：
+    Set `MODEL_PATH` to the local model directory and copy a CUDA **UCM image** reference supporting this model and H100 from [Quickstart](../../../quick_start/index.md#vllm) into `IMAGE`. Run on the **host**:
 
     ```bash
     export MODEL_PATH=/data/weights/MiniMax-M3
@@ -506,9 +506,9 @@
         "$IMAGE"
     ```
 
-    <h2>2. 配置 UCM</h2>
+    <h2>2. Configure UCM</h2>
 
-    在**容器内**执行，创建 `/workspace/ucm_config_example.yaml`：
+    Run **inside the container** to create `/workspace/ucm_config_example.yaml`:
 
     ```bash
     mkdir -p /data/ucm/cache /data/ucm/log
@@ -525,15 +525,15 @@
     EOF
     ```
 
-    - `Cache|Posix` 通过主机内存传输 KV 数据，并将其持久化到 `/data/ucm/cache`。
-    - `posix_capacity_gb: 10240` 设置 UCM 可使用的文件系统容量（GiB），预计 KV 缓存用量达到约 70% 时开始垃圾回收。
-    - `posix_io_engine: "psync"` 使用同步 I/O 引擎，`posix_data_trans_concurrency: 32` 限制并发传输任务数。
+    - `Cache|Posix` transfers KV data through host memory and persists it under `/data/ucm/cache`.
+    - `posix_capacity_gb: 10240` sets the UCM-visible filesystem capacity in GiB; garbage collection starts when estimated KV cache usage reaches about 70% of it.
+    - `posix_io_engine: "psync"` selects synchronous I/O; `posix_data_trans_concurrency: 32` limits concurrent Posix transfer tasks.
 
-    参数定义见[配置参数](../../../reference/config-parameters.md)。
+    For parameter definitions, see [Configuration Parameters](../../../../reference/config-parameters.md).
 
-    <h2>3. 启动在线服务</h2>
+    <h2>3. Launch the service</h2>
 
-    在**容器内**执行：
+    Run **inside the container**:
 
     ```bash
     export MODEL_PATH=/data/weights/MiniMax-M3
@@ -567,18 +567,18 @@
         }'
     ```
 
-    `--kv-transfer-config` 用于将 vLLM 接入 UCM，并指定上一步创建的配置文件：
+    `--kv-transfer-config` connects vLLM to UCM and specifies the configuration file created above:
 
-    | 字段 | 作用 |
+    | Field | Purpose |
     | --- | --- |
-    | `kv_connector` | 选择 `UCMConnector`。 |
-    | `kv_connector_module_path` | 指定 Connector 模块：`ucm.integration.vllm.ucm_connector`。 |
-    | `kv_role` | `kv_both` 同时启用缓存加载和保存。 |
-    | `kv_connector_extra_config.UCM_CONFIG_FILE` | 指向 `/workspace/ucm_config_example.yaml`。 |
+    | `kv_connector` | Selects `UCMConnector`. |
+    | `kv_connector_module_path` | Specifies the connector module: `ucm.integration.vllm.ucm_connector`. |
+    | `kv_role` | `kv_both` enables both cache loading and saving. |
+    | `kv_connector_extra_config.UCM_CONFIG_FILE` | Points to `/workspace/ucm_config_example.yaml`. |
 
-    <h2>4. 调用 API</h2>
+    <h2>4. Call the API</h2>
 
-    服务就绪后，打开**第二个宿主机终端**：
+    Once the service is ready, open a **second host terminal**:
 
     ```bash
     curl --fail http://127.0.0.1:7800/health
@@ -599,4 +599,4 @@
         }'
     ```
 
-    预期返回 HTTP 200，模型列表包含 `minimax-m3`，Chat Completions 响应包含 `choices` 字段。
+    Expect HTTP 200, `minimax-m3` in the model list, and a chat completion response containing the `choices` field.
