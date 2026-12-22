@@ -48,6 +48,82 @@ def setup_patch(caplog):
     return module, Linker, Wrapper, original, req
 
 
+@pytest.mark.parametrize(
+    "load_mode, async_lookup, expected_lookup",
+    [
+        ("prefetch", True, "async"),
+        ("prefetch", False, "sync"),
+        ("layer_wise", True, "sync"),
+    ],
+)
+def test_startup_logs_effective_modes(
+    setup_patch, caplog, monkeypatch, load_mode, async_lookup, expected_lookup
+):
+    _, _, wrapper, _, _ = setup_patch
+    monkeypatch.setattr(wrapper, "load_mode", load_mode, raising=False)
+    monkeypatch.setattr(wrapper, "prefetch_async_lookup", async_lookup, raising=False)
+    wrapper()
+    assert len(caplog.records) == 1
+    assert (
+        caplog.records[0]
+        .getMessage()
+        .endswith(f"[CacheConfig] load_mode={load_mode} lookup_mode={expected_lookup}")
+    )
+
+
+@pytest.mark.parametrize("legacy_layout", [False, True])
+def test_prefetch_match_logs_clipped_span_only_after_admission(
+    setup_patch, caplog, monkeypatch, legacy_layout
+):
+    module, _, Wrapper, _, req = setup_patch
+    wrapper = Wrapper()
+    wrapper.load_mode = "prefetch"
+    monkeypatch.setattr(Wrapper, "_finish_prefetch", Mock(), raising=False)
+
+    class Adder:
+        tree_cache = types.SimpleNamespace(linker=wrapper)
+
+        def __init__(self):
+            self.can_run_list = []
+
+        def add_one_req(self, request, admit):
+            if admit:
+                self.can_run_list.append(request)
+            return admit
+
+    importer = module.importlib.import_module
+    original_module = importer.return_value
+
+    def import_module(name):
+        if name.endswith(".scheduler_components.prefill_admission"):
+            if legacy_layout:
+                raise ModuleNotFoundError(name)
+            return types.SimpleNamespace(PrefillAdder=Adder)
+        if name.endswith(".schedule_policy"):
+            assert legacy_layout
+            return types.SimpleNamespace(PrefillAdder=Adder)
+        return original_module
+
+    importer.side_effect = import_module
+    monkeypatch.delattr(Wrapper.match, "_ucm_cache_match_logging")
+    module.install_cache_match_logging()
+
+    req.prefix_len = 3072
+    req.storage_hit_start = 2048
+    req.storage_hit_length = 1792
+    adder = Adder()
+    assert adder.add_one_req(req, False) is False
+    assert not caplog.records
+    assert adder.add_one_req(req, True) is True
+    assert adder.add_one_req(req, True) is True
+    assert len(caplog.records) == 1
+    assert (
+        caplog.records[0]
+        .getMessage()
+        .endswith("hit_hbm_tokens=2048 hit_external_tokens=1024")
+    )
+
+
 @pytest.mark.parametrize("hbm, external", [(2048, 1792), (0, 0), (4030, 0)])
 def test_summary_uses_returned_match_not_local_lookup(
     setup_patch, caplog, hbm, external
