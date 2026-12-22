@@ -101,6 +101,7 @@
               --host 0.0.0.0 \
               --port 7800 \
               --enable-hierarchical-cache \
+              --hicache-ratio 2.0 \
               --hicache-mem-layout page_first \
               --hicache-write-policy write_through \
               --hicache-storage-backend dynamic \
@@ -113,6 +114,8 @@
                 "kv_connector_extra_config": {"UCM_CONFIG_FILE": "/workspace/ucm_hicache.yaml"}
               }'
             ```
+
+            `--hicache-ratio 2.0` 将主机 KV 缓存池容量设为设备端 KV 缓存池容量的两倍。请根据可用主机内存调整该值。若使用 `--hicache-size` 指定每个 rank 的容量（GB），则以该值为准。详见 [SGLang HiCache 容量配置](https://docs.sglang.io/docs/advanced_features/hicache_design#related-parameters)。
 
             `--hicache-storage-backend-extra-config` 用于将 HiCache 接入 UCM，并指定上一步创建的配置文件：
 
@@ -281,6 +284,7 @@
               --port 7800 \
               --mem-fraction-static 0.85 \
               --enable-hierarchical-cache \
+              --hicache-ratio 2.0 \
               --hicache-mem-layout page_first \
               --hicache-write-policy write_through \
               --hicache-storage-backend dynamic \
@@ -293,6 +297,8 @@
                 "kv_connector_extra_config": {"UCM_CONFIG_FILE": "/workspace/ucm_hicache.yaml"}
               }'
             ```
+
+            `--hicache-ratio 2.0` 将主机 KV 缓存池容量设为设备端 KV 缓存池容量的两倍。请根据可用主机内存调整该值。若使用 `--hicache-size` 指定每个 rank 的容量（GB），则以该值为准。详见 [SGLang HiCache 容量配置](https://docs.sglang.io/docs/advanced_features/hicache_design#related-parameters)。
 
             `--hicache-storage-backend-extra-config` 用于将 HiCache 接入 UCM，并指定上一步创建的配置文件：
 
