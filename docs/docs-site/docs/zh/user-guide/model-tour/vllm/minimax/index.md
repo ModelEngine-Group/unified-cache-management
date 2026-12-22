@@ -526,6 +526,8 @@
 
     === "MiniMax-M3.1-Flash"
 
+        <span id="a5-minimax-m3-1-flash"></span>
+
         <h2 id="a5-0">单机部署</h2>
 
         本教程使用预构建 Docker 镜像，在 Ascend 950DT 上通过 vLLM-Ascend 部署 [MiniMax-M3.1-Flash-W8A8-MXFP8](https://www.modelscope.cn/models/Eco-Tech/Minimax-M3.1-Flash-w8a8-mxfp8) 并接入 UCM。
@@ -984,6 +986,8 @@
 
     === "MiniMax-M3"
 
+        <span id="h100-minimax-m3"></span>
+
         使用两台各配备 8 张 NVIDIA H100 的主机部署 MiniMax-M3。vLLM 跨节点使用 TP16，并通过 EAGLE3 每次推测 3 个 token。
 
         <h2>1. 启动 Docker 容器</h2>
@@ -1167,6 +1171,8 @@
         预期返回 HTTP 200，模型列表包含 `/models/MiniMax-M3`，Chat Completions 响应包含 `choices` 字段。
 
     === "MiniMax-M3.1-Flash"
+
+        <span id="h100-minimax-m3-1-flash"></span>
 
         使用 vLLM 在单机 8 卡 H100 上部署 MiniMax-M3.1-Flash，使用 TP8 和 FP8 KV 缓存。
 
