@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import math
 import os
 import sys
 from contextlib import ExitStack
@@ -53,6 +54,7 @@ def build_kv_transfer_config(args, store_root: Path):
     else:
         raise ValueError(f"Unsupported connector version: {args.connector}")
 
+    _apply_posix_capacity(extra, store_root, getattr(args, "pp", 1))
     return KVTransferConfig(
         kv_connector="UCMConnector",
         kv_connector_module_path=module_path,
@@ -181,6 +183,10 @@ def make_engine(args, store_root: Path):
 
 def install_ascend_worker(engine) -> None:
     from vllm_ascend.ascend_config import init_ascend_config
+
+    # Register Ascend KV-cache dtypes (int8, mxfp8, native fp8) in this process.
+    # The real Ascend worker imports this module; ModelCheckWorker does not.
+    from vllm_ascend.core import kv_cache_dtype_handlers  # noqa: F401
     from vllm_ascend.utils import (
         adapt_patch,
         register_ascend_customop,
@@ -196,6 +202,51 @@ def install_ascend_worker(engine) -> None:
     ops.register_dummy_fusion_op()
     register_ascend_customop(engine)
     init_ascend_config(engine)
+
+
+class _HostBackendStub:
+    """Answers the HCCL comm-name lookup when a host group has no NPU backend."""
+
+    def get_hccl_comm_name(self, local_rank):
+        return f"ucm_model_check_host_{local_rank}"
+
+
+class _HostGroupProxy:
+    """Process-group view that answers _get_backend() for a missing NPU backend.
+
+    torch.distributed.get_rank() only accepts registered process groups, so
+    callers unwrap the proxy through host_get_rank() while it is installed.
+    """
+
+    def __init__(self, group):
+        self._group = group
+
+    def _get_backend(self, device):
+        try:
+            return self._group._get_backend(device)
+        except (RuntimeError, AttributeError):
+            return _HostBackendStub()
+
+    def __getattr__(self, name):
+        return getattr(self._group, name)
+
+
+def _unwrap_host_group(group):
+    return group._group if isinstance(group, _HostGroupProxy) else group
+
+
+class _HostCoordinatorProxy:
+    """Group-coordinator view whose device group tolerates a missing NPU backend."""
+
+    def __init__(self, coordinator):
+        self._coordinator = coordinator
+
+    @property
+    def device_group(self):
+        return _HostGroupProxy(self._coordinator.device_group)
+
+    def __getattr__(self, name):
+        return getattr(self._coordinator, name)
 
 
 def make_model(engine, *, allow_kpool_host_stub: bool = False):
@@ -321,6 +372,88 @@ def make_model(engine, *, allow_kpool_host_stub: bool = False):
                 # model construction only and restore immediately afterward.
                 model_patches.enter_context(
                     patch.object(ascend_ps._MC2, "device_group", None)
+                )
+
+            # MoE token dispatchers ask their process group for an NPU backend
+            # and an HCCL comm name while the model is built. Host Gloo groups
+            # have neither, so answer with a placeholder: the model lives on
+            # meta and no MoE forward ever runs. Every hook is feature-detected,
+            # so a vllm-ascend layout change skips that hook and warns instead of
+            # breaking every Ascend case at model build.
+            try:
+                from vllm_ascend.ops.fused_moe import token_dispatcher as ascend_td
+            except ImportError:
+                ascend_td = None
+
+            dispatcher = getattr(ascend_td, "MoETokenDispatcher", None)
+            ep_group = getattr(dispatcher, "ep_group", None)
+            host_ep_group = ep_group if isinstance(ep_group, property) else None
+            host_mc2_group = getattr(ascend_td, "get_mc2_group", None)
+            if not callable(host_mc2_group):
+                host_mc2_group = None
+
+            if host_ep_group is not None:
+
+                def host_ep_group_property(self):
+                    return _HostGroupProxy(host_ep_group.fget(self))
+
+                model_patches.enter_context(
+                    patch.object(
+                        dispatcher,
+                        "ep_group",
+                        property(host_ep_group_property),
+                    )
+                )
+            if host_mc2_group is not None:
+
+                def host_mc2_coordinator():
+                    return _HostCoordinatorProxy(host_mc2_group())
+
+                model_patches.enter_context(
+                    patch.object(ascend_td, "get_mc2_group", host_mc2_coordinator)
+                )
+            if host_ep_group is not None or host_mc2_group is not None:
+                host_get_rank = torch.distributed.get_rank
+                model_patches.enter_context(
+                    patch.object(
+                        torch.distributed,
+                        "get_rank",
+                        lambda group=None: host_get_rank(_unwrap_host_group(group)),
+                    )
+                )
+            elif int(os.environ.get("RANK", "0")) == 0:
+                print(
+                    "[rank 0] Note: MoE host stub skipped: token_dispatcher "
+                    "exposes no ep_group property or get_mc2_group",
+                    flush=True,
+                )
+
+            # The real MRV2 runner seeds the MC2 token capacity before
+            # load_model; ModelCheckWorker has no runner, so the MoE dispatcher
+            # would otherwise divide None by the TP size.
+            try:
+                from vllm_ascend.ascend_forward_context import (
+                    set_mc2_tokens_capacity,
+                )
+            except ImportError:
+                set_mc2_tokens_capacity = None
+            if set_mc2_tokens_capacity is None:
+                if int(os.environ.get("RANK", "0")) == 0:
+                    print(
+                        "[rank 0] Note: MC2 token capacity not seeded: "
+                        "ascend_forward_context.set_mc2_tokens_capacity missing",
+                        flush=True,
+                    )
+            else:
+                spec_tokens = getattr(
+                    getattr(engine, "speculative_config", None),
+                    "num_speculative_tokens",
+                    0,
+                )
+                set_mc2_tokens_capacity(
+                    engine,
+                    engine.scheduler_config.max_num_seqs,
+                    1 + int(spec_tokens or 0),
                 )
 
             if (
@@ -605,3 +738,76 @@ def allocate_views(engine, worker_config, kv_device):
         if any(tensor.device != kv_device for tensor in tensors):
             raise RuntimeError(f"Native allocator placed {name} outside {kv_device}")
     return views
+
+
+def raise_cache_capacity_to_store_minimum(vllm_config, kv_cache_config, label=""):
+    """Lift the generated Cache budget to what Cache2 accepts.
+
+    Cache2 needs at least UCM_MODEL_CHECK_CACHE_MIN_SLOTS (default 2048) slots
+    of the largest per-rank block shard in the node's shared buffer. The UCM
+    default budget is per platform family and does not look at the model, so
+    large shards are rejected at Store setup. Every participant in the domain
+    must agree, so the scheduler-side executor applies the same floor before
+    the Scheduler builds its own Store. Only the generated launch config is
+    adjusted; a custom --ucm-config is left untouched.
+    """
+    transfer = getattr(vllm_config, "kv_transfer_config", None)
+    extra = getattr(transfer, "kv_connector_extra_config", None)
+    connectors = extra.get("ucm_connectors") if isinstance(extra, dict) else None
+    if not connectors:
+        return
+    num_blocks = int(getattr(kv_cache_config, "num_blocks", 0) or 0)
+    if num_blocks <= 0:
+        return
+    shards = [
+        int(tensor.size) // num_blocks
+        for tensor in getattr(kv_cache_config, "kv_cache_tensors", ())
+        if not getattr(tensor, "host_resident", False)
+    ]
+    if not shards:
+        return
+    min_slots = int(os.environ.get("UCM_MODEL_CHECK_CACHE_MIN_SLOTS", "2048"))
+    parallel = vllm_config.parallel_config
+    ranks = max(
+        1,
+        int(parallel.tensor_parallel_size)
+        * int(parallel.pipeline_parallel_size)
+        * int(getattr(parallel, "prefill_context_parallel_size", 1) or 1),
+    )
+    shard = max(shards)
+    per_rank_gib = math.ceil(min_slots * shard / ranks / (1 << 30))
+    for entry in connectors:
+        store_config = (
+            entry.get("ucm_connector_config") if isinstance(entry, dict) else None
+        )
+        if not isinstance(store_config, dict):
+            continue
+        pipeline = str(store_config.get("store_pipeline", "Cache")).split("|")
+        if "Cache" not in pipeline:
+            continue
+        current = store_config.get("cache_rank_capacity_gb")
+        if not isinstance(current, int) or current < per_rank_gib:
+            store_config["cache_rank_capacity_gb"] = per_rank_gib
+            print(
+                f"[{label}] Cache capacity set to {per_rank_gib} GiB per rank "
+                f"(shard={shard} bytes, min_slots={min_slots}, ranks={ranks})",
+                flush=True,
+            )
+
+
+def _apply_posix_capacity(extra, store_root, pp_size):
+    """Size the Posix stage so UCM can run its garbage collection."""
+    connectors = extra.get("ucm_connectors") if isinstance(extra, dict) else None
+    if not connectors:
+        return
+    connector = connectors[0]
+    if connector.get("ucm_connector_name") != "UcmPipelineStore":
+        return
+    config = connector.setdefault("ucm_connector_config", {})
+    if "Posix" not in str(config.get("store_pipeline", "")):
+        return
+    import shutil
+
+    store_root.mkdir(parents=True, exist_ok=True)
+    free_gib = int(shutil.disk_usage(store_root).free // (1 << 30))
+    config["posix_capacity_gb"] = max(free_gib, max(int(pp_size), 1))
