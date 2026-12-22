@@ -86,6 +86,7 @@ def init_builtin_tools() -> None:
     from .tools.posix_aio import PosixAioTool
     from .tools.precheck import PrecheckTool
     from .tools.sglang_model_check import SglangModelCheckTool
+    from .tools.vllm_model_check import VllmModelCheckTool
 
     register(DevSandboxTool())
     register(KVCacheCheckTool())
@@ -94,3 +95,4 @@ def init_builtin_tools() -> None:
     register(NicMonitorTool())
     register(PrecheckTool())
     register(SglangModelCheckTool())
+    register(VllmModelCheckTool())
