@@ -396,11 +396,11 @@
 
         Expect HTTP 200, `glm52` in the model list, and a chat completion response containing the `choices` field.
 
-    === "GLM-5.3-Flash-w8a8"
+    === "GLM-5.3-Flash"
 
         <span id="a2-glm-5-3-flash-w8a8"></span>
 
-        Deploy [GLM-5.3-Flash-w8a8](https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-Flash-w8a8) with UCM on vLLM-Ascend on Atlas 800 A2. Per the [official guide](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/GLM5.3-Flash.html), this checkpoint runs on two A2 nodes with DP2 (one DP rank per node, TP8 inside each node), so the steps run on **every node**. Step 3 lists the launch command per vLLM-Ascend version (0.30.0, 0.32.0rc1, 0.34.0rc1); pick the tab that matches your image.
+        Deploy GLM-5.3-Flash with UCM on vLLM-Ascend on Atlas 800 A2. For vLLM-Ascend 0.30.0, 0.32.0rc1, and 0.34.0rc1, the [official guide](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/GLM5.3-Flash.html) uses [GLM-5.3-Flash-w8a8](https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-Flash-w8a8) across two A2 nodes with DP2 (one DP rank per node, TP8 inside each node); for 0.35.0rc1, a single-node 8-card TP8 recipe using [`GLM-5.3-Flash-w4a8`](https://www.modelscope.cn/models/macdoor/GLM-5.3-Flash-w4a8) is provided. Pick the tab that matches your vLLM-Ascend version (0.30.0, 0.32.0rc1, 0.34.0rc1, 0.35.0rc1).
 
         === "vLLM-Ascend 0.30.0"
 
@@ -2012,6 +2012,261 @@
             ```
 
             Expect HTTP 200, `glm` in the model list, and a chat completion response containing the `choices` field.
+
+        === "vLLM-Ascend 0.35.0rc1"
+
+            <span id="a2-glm-5-3-flash-0-35-0rc1"></span>
+
+            Deploy [`GLM-5.3-Flash-w4a8`](https://www.modelscope.cn/models/macdoor/GLM-5.3-Flash-w4a8) with UCM on a single Atlas 800 A2 node (8 cards, TP8). This checkpoint is an Ascend 910B-oriented W4A8 quantization of GLM-5.3-Flash. The Connector v1 recipe below has been validated on **vLLM-Ascend nightly v0.35.0rc** with **UCM `develop` built from source**; Connector v2 configuration is also listed below, though this validation covered Connector v1 only.
+
+            ## 1. Start the Docker container
+
+            The validated setup starts from a standard vLLM-Ascend nightly v0.35.0rc container and builds UCM from the official `develop` source inside the container. Set `MODEL_PATH` to the local W4A8 checkpoint directory, `UCM_SOURCE` to a local UCM source checkout, and `IMAGE` to the full vLLM-Ascend nightly v0.35.0rc image reference for Atlas 800 A2. Run on the **host**:
+
+            ```bash
+            export MODEL_PATH=/data/weights/GLM-5.3-Flash-w4a8
+            export UCM_SOURCE=/path/to/unified-cache-management
+            export IMAGE='<full vLLM-Ascend nightly v0.35.0rc image reference for Atlas 800 A2>'
+            export CONTAINER_NAME=glm53flashw4a8-ucm-a2
+
+            mkdir -p /data/ucm/cache /data/ucm/log
+            docker pull "$IMAGE"
+
+            docker run --rm -it \
+                --name "$CONTAINER_NAME" \
+                --network host \
+                --ipc=host \
+                --device /dev/davinci0 \
+                --device /dev/davinci1 \
+                --device /dev/davinci2 \
+                --device /dev/davinci3 \
+                --device /dev/davinci4 \
+                --device /dev/davinci5 \
+                --device /dev/davinci6 \
+                --device /dev/davinci7 \
+                --device /dev/davinci_manager \
+                --device /dev/devmm_svm \
+                --device /dev/hisi_hdc \
+                -v /usr/local/dcmi:/usr/local/dcmi:ro \
+                -v /usr/local/Ascend/driver/tools/hccn_tool:/usr/local/Ascend/driver/tools/hccn_tool:ro \
+                -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi:ro \
+                -v /usr/local/Ascend/driver:/usr/local/Ascend/driver:ro \
+                -v /etc/ascend_install.info:/etc/ascend_install.info:ro \
+                -v /etc/hccn.conf:/etc/hccn.conf:ro \
+                -v "$MODEL_PATH:/data/weights/GLM-5.3-Flash-w4a8:ro" \
+                -v "$UCM_SOURCE:/workspace/unified-cache-management" \
+                -v /data/ucm:/data/ucm \
+                -e ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 \
+                -e ENABLE_UCM_PATCH=1 \
+                -e UCM_LOG_PATH=/data/ucm/log \
+                --workdir /workspace \
+                --entrypoint /bin/bash \
+                "$IMAGE"
+            ```
+
+            Then build and install UCM from source **inside the container**:
+
+            ```bash
+            cd /workspace/unified-cache-management
+            export PLATFORM=ascend
+            python -m pip install -v -e . --no-build-isolation
+            python -c 'import ucm; print(ucm.__file__)'
+            ```
+
+            `PLATFORM=ascend` selects the Atlas A2 build target. Use a UCM `develop` revision that includes the hybrid linear-attention connector. See [Build and Install UCM from Source](../../../../developer-guide/build_from_source.md) for build dependencies and network requirements. The editable install lasts for the lifetime of the container; cached KV data under `/data/ucm` persists independently on the host.
+
+            ## 2. Configure UCM
+
+            Run **inside the container** to create the UCM configuration file for your chosen connector version:
+
+            === "Connector v1"
+
+                ```bash
+                cat > /workspace/ucm_config_example.yaml <<'EOF'
+                ucm_connectors:
+                  - ucm_connector_name: "UcmPipelineStore"
+                    ucm_connector_config:
+                      store_pipeline: "Cache|Posix"
+                      storage_backends: "/data/ucm/cache"
+                      posix_capacity_gb: 10240
+                      posix_io_engine: "psync"
+                      posix_data_trans_concurrency: 32
+                EOF
+                ```
+
+            === "Connector v2"
+
+                ```bash
+                cat > /workspace/ucm_config_v2.yaml <<'EOF'
+                ucm_connectors:
+                  - ucm_connector_name: "UCMConnectorV2"
+                    ucm_connector_config:
+                      store_pipeline: "Cache|Posix"
+                      cache_buffer_capacity_gb: 128
+                      storage_backends: "/data/ucm/cache"
+                      posix_capacity_gb: 10240
+                      posix_io_engine: "psync"
+                EOF
+                ```
+
+            - `Cache|Posix` transfers KV data through host memory and persists it to `/data/ucm/cache`.
+            - `posix_capacity_gb: 10240` sets the filesystem capacity (GiB) available to UCM; garbage collection is expected to start when KV cache usage reaches roughly 70%.
+            - `posix_io_engine: "psync"` selects the synchronous I/O engine; Connector v1 uses `posix_data_trans_concurrency: 32` to limit concurrent transfer tasks, while Connector v2 uses `cache_buffer_capacity_gb: 128` to set host-memory cache capacity (GiB).
+
+            !!! note "Size `posix_capacity_gb` to your actual filesystem"
+                `posix_capacity_gb` must fit inside the available POSIX filesystem while remaining large enough for UCM garbage collection. During validation of this checkpoint at `--max-model-len 65536`, `128` GiB was rejected with `Minimum recommended: 479GB`; reserving `1024` GiB on a 2 TiB filesystem worked. The example value `10240` GiB assumes that much actual usable space—do not copy it verbatim onto a smaller disk.
+
+            See [Configuration Parameters](../../../../reference/config-parameters.md) for parameter definitions.
+
+            ## 3. Start the online service
+
+            Run **inside the container**:
+
+            === "Connector v1"
+
+                ```bash
+                export MODEL_PATH=/data/weights/GLM-5.3-Flash-w4a8
+                export ENABLE_UCM_PATCH=1
+                export UCM_LOG_PATH=/data/ucm/log
+                export UC_LOGGER_LEVEL=info
+
+                export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+                export HCCL_BUFFSIZE=1024
+                export TASK_QUEUE_ENABLE=1
+                export HCCL_OP_EXPANSION_MODE=AIV
+                export OMP_NUM_THREADS=10
+                export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+                export VLLM_RPC_TIMEOUT=3600000
+                export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
+                export HCCL_EXEC_TIMEOUT=3600
+                export HCCL_CONNECT_TIMEOUT=1200
+                export VLLM_ENGINE_READY_TIMEOUT_S=3600
+
+                vllm serve "$MODEL_PATH" \
+                    --host 0.0.0.0 \
+                    --port 7800 \
+                    --served-model-name glm53 \
+                    --max-model-len 65536 \
+                    --max-num-batched-tokens 8192 \
+                    --max-num-seqs 64 \
+                    --gpu-memory-utilization 0.85 \
+                    --data-parallel-size 1 \
+                    --tensor-parallel-size 8 \
+                    --enable-expert-parallel \
+                    --seed 1024 \
+                    --safetensors-load-strategy prefetch \
+                    --trust-remote-code \
+                    --quantization ascend \
+                    --limit-mm-per-prompt '{"image":1,"video":0}' \
+                    --speculative-config '{"num_speculative_tokens":3,"method":"deepseek_mtp","enforce_eager":true}' \
+                    --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[4,8,16,32,64,96,128]}' \
+                    --api-server-count 1 \
+                    --enable-prefix-caching \
+                    --kv-transfer-config '{
+                        "kv_connector": "UCMConnector",
+                        "kv_connector_module_path": "ucm.integration.vllm.ucm_connector",
+                        "kv_role": "kv_both",
+                        "kv_connector_extra_config": {
+                            "UCM_CONFIG_FILE": "/workspace/ucm_config_example.yaml"
+                        }
+                    }'
+                ```
+
+            === "Connector v2"
+
+                ```bash
+                export MODEL_PATH=/data/weights/GLM-5.3-Flash-w4a8
+                export ENABLE_UCM_PATCH=1
+                export UCM_LOG_PATH=/data/ucm/log
+                export UC_LOGGER_LEVEL=info
+
+                export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+                export HCCL_BUFFSIZE=1024
+                export TASK_QUEUE_ENABLE=1
+                export HCCL_OP_EXPANSION_MODE=AIV
+                export OMP_NUM_THREADS=10
+                export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+                export VLLM_RPC_TIMEOUT=3600000
+                export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
+                export HCCL_EXEC_TIMEOUT=3600
+                export HCCL_CONNECT_TIMEOUT=1200
+                export VLLM_ENGINE_READY_TIMEOUT_S=3600
+
+                vllm serve "$MODEL_PATH" \
+                    --host 0.0.0.0 \
+                    --port 7800 \
+                    --served-model-name glm53 \
+                    --max-model-len 65536 \
+                    --max-num-batched-tokens 8192 \
+                    --max-num-seqs 64 \
+                    --gpu-memory-utilization 0.85 \
+                    --data-parallel-size 1 \
+                    --tensor-parallel-size 8 \
+                    --enable-expert-parallel \
+                    --seed 1024 \
+                    --safetensors-load-strategy prefetch \
+                    --trust-remote-code \
+                    --quantization ascend \
+                    --limit-mm-per-prompt '{"image":1,"video":0}' \
+                    --speculative-config '{"num_speculative_tokens":3,"method":"deepseek_mtp","enforce_eager":true}' \
+                    --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[4,8,16,32,64,96,128]}' \
+                    --api-server-count 1 \
+                    --enable-prefix-caching \
+                    --kv-transfer-config '{
+                        "kv_connector": "UCMConnector",
+                        "kv_connector_module_path": "ucm.integration.vllm.v2.ucm_connector",
+                        "kv_role": "kv_both",
+                        "kv_load_failure_policy": "fail",
+                        "kv_connector_extra_config": {
+                            "UCM_CONFIG_FILE": "/workspace/ucm_config_v2.yaml"
+                        }
+                    }'
+                ```
+
+            `--kv-transfer-config` connects vLLM to UCM and specifies the configuration file created above:
+
+            | Field | Purpose |
+            | --- | --- |
+            | `kv_connector` | Selects `UCMConnector`. |
+            | `kv_connector_module_path` | Uses `ucm.integration.vllm.ucm_connector` for Connector v1 or `ucm.integration.vllm.v2.ucm_connector` for Connector v2. |
+            | `kv_role` | `kv_both` enables both cache loading and saving. |
+            | `kv_connector_extra_config.UCM_CONFIG_FILE` | Points to `/workspace/ucm_config_example.yaml` (v1) or `/workspace/ucm_config_v2.yaml` (v2). |
+
+            ## 4. Call the API
+
+            Once the service is ready, open a **second host terminal**:
+
+            ```bash
+            curl --fail http://127.0.0.1:7800/health
+            curl --fail http://127.0.0.1:7800/v1/models
+
+            curl --fail-with-body http://127.0.0.1:7800/v1/chat/completions \
+                -H 'Content-Type: application/json' \
+                -d '{
+                    "model": "glm53",
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": "Explain the role of KV cache in large language model inference."
+                        }
+                    ],
+                    "max_completion_tokens": 1024,
+                    "temperature": 0
+                }'
+            ```
+
+            Expect HTTP 200, `glm53` in the model list, and a chat completion response containing the `choices` field.
+
+            **Verification notes**
+
+            The Connector v1 recipe above was verified end-to-end on a single Atlas 800 A2 node (8×Ascend 910B3, 64 GiB HBM per NPU) with vLLM-Ascend nightly v0.35.0rc and UCM `develop` commit `73d05e0255a99caf8f117a09089b86b3b28ca07a`:
+
+            - A cold 6297-token prompt returned HTTP 200 with no HBM or external cache hits; UCM then asynchronously persisted 9 logical blocks (396 shards) to Posix, increasing `save_bytes_total` by 253,460,480 bytes.
+            - After terminating all vLLM processes with `SIGKILL` while keeping the same external cache directory and restarting the server, replaying the identical prompt returned HTTP 200. `ucm_hit_tokens_total` increased by 5760 (91.47% of 6297), `posix_s2h_bytes_total` increased by 264,601,600 bytes, and `cache_posix_load_success_shards_total` increased by 915; the final answer matched the cold run.
+            - UCM metrics are exposed at `/metrics`. These figures document one functional cache-reuse check and do not represent a performance benchmark or full evaluation. While the final answer matched under this launch configuration, free-form reasoning traces are not guaranteed to be bitwise identical across restarts.
+
+            !!! note "Observed behavior on v0.35 nightly"
+                UCM may log that no version-specific patch list exists for vLLM 0.35.0 and may normalize the `vllm-ascend` package metadata differently from the source revision. On this stack, UCM still initialized `UCMHybridLinearAttentionLayerWiseConnector` and completed external cache reuse as reported above. When HugeTLB memory is unavailable, UCM falls back to base pages with non-fatal warnings; ensure the container has sufficient host memory for the shared cache buffer.
 
         The Prefill `kv-transfer-config` chains `UCMConnector` with `MooncakeConnectorV2` through `MultiConnector`; the Decode side stays unaware of UCM. In 3.2 requests go through the proxy at `<PROXY_IP>:8081`.
 
