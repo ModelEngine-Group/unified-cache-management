@@ -5,7 +5,10 @@ from __future__ import annotations
 import importlib.metadata
 import inspect
 
-from ucm.integration.sglang.patch.apply_patch import patch_package_for
+from ucm.integration.sglang.patch.apply_patch import (
+    normalize_sglang_release,
+    patch_package_for,
+)
 from ucm.integration.sglang.patch.v0520 import server_args_patch
 from ucm.logger import init_logger
 
@@ -52,4 +55,10 @@ def apply() -> None:
         unified_cache_linker.LayerWiseLoadCounter = LayerWiseLoadCounter
     server_args_patch.apply()
     registry_patch.apply()
+    # SGLang 0.5.22 replaced cache_unfinished_disagg_prefill with
+    # checkpoint_disagg_prefill and removed the chunked argument.
+    if normalize_sglang_release(version) == "0.5.21":
+        from . import pd_backend_patch
+
+        pd_backend_patch.apply()
     logger.info("Applied UCM SGLang dynamic linker patch for %s.", version)

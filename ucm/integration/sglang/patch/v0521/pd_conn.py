@@ -11,12 +11,22 @@ import time
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 
+import numpy as np
 import torch
 import zmq
 from sglang.srt.disaggregation.base import KVArgs, KVPoll
-from sglang.srt.disaggregation.common.conn import CommonKVManager
+from sglang.srt.disaggregation.base.conn import KVTransferDestination
+from sglang.srt.disaggregation.common.conn import (
+    CommonKVBootstrapServer,
+    CommonKVManager,
+    CommonKVReceiver,
+    CommonKVSender,
+    KVTransferError,
+)
 from sglang.srt.disaggregation.utils import DisaggregationMode
 from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
+from sglang.srt.mem_cache.radix_cache import RadixKey
+from sglang.srt.mem_cache.utils import get_storage_hash_str
 from sglang.srt.utils.network import NetworkAddress
 
 from ucm.integration.sglang.offload_write_tracker import OffloadWriteTracker
@@ -436,3 +446,255 @@ class UcmKVManager(CommonKVManager):
         for state in self.prefill_rooms.values():
             state.cancel_handoff()
         self._zmq_ctx.destroy(linger=0)
+
+
+class _UcmRequest:
+    _ucm_failure_reason: str | None = None
+
+    def failure_exception(self):
+        manager = self.kv_mgr
+        self.conclude_state = KVPoll.Failed
+        with manager.failure_lock:
+            reason = manager.failure_records.pop(self.bootstrap_room, None)
+        if self._ucm_failure_reason is None:
+            self._ucm_failure_reason = reason
+        reason = self._ucm_failure_reason
+        raise KVTransferError(
+            self.bootstrap_room,
+            reason or "UCM PD failed on another rank",
+            is_from_another_rank=reason is None,
+        )
+
+
+class UcmKVSender(_UcmRequest, CommonKVSender):
+    def failure_exception(self):
+        self.clear()
+        super().failure_exception()
+
+    def set_request(self, req):
+        cache = self.kv_mgr.kv_args.tree_cache
+        key = RadixKey(req.origin_input_ids, req.extra_key, cache_salt=req.cache_salt)
+        key, _ = key.maybe_to_bigram_view(cache.tree_core.is_eagle)
+        self.page_hashes = get_storage_hash_str(
+            key.page_aligned(cache.page_size), None, page_size=cache.page_size
+        )
+
+    def pop_decode_prefix_len(self):
+        self.prefix_len = super().pop_decode_prefix_len()
+        return self.prefix_len
+
+    def send(self, kv_indices, state_indices=None, num_kv_tokens=None):
+        mgr, room = self.kv_mgr, self.bootstrap_room
+        state = mgr.prefill_rooms.get(room)
+        kv_indices, indices, last, skip = self._prepare_send_indices(kv_indices)
+        self._early_send_wait_event = None
+        page = mgr.kv_args.page_size
+        has_tail = bool(last and num_kv_tokens and num_kv_tokens % page)
+
+        def record_tail(target_state):
+            tail_key = f"pd_tmp_{room}_tail"
+            start = int(kv_indices[-1]) * page
+            slots = torch.arange(start, start + page, device=mgr.kv_args.device)
+            tail_future = mgr.write_tracker.submit_offload(
+                [PoolTransfer(PoolName.KV, device_indices=slots, keys=[tail_key])]
+            )
+            if tail_future is None:
+                # Failing to enqueue breaks cross-rank pending_offloads FIFO alignment;
+                # fail fast instead of aborting a single room with a drifted queue.
+                raise RuntimeError(
+                    f"UCM PD tail offload was not queued for room={room}"
+                )
+            entry = _OffloadChunk(
+                indices.start, [tail_key], None, tail_future, last, None
+            )
+            target_state.chunks.append(entry)
+            return entry
+
+        if skip:
+            # Dummy CP ranks return skip=True on the last chunk in SGLang, but
+            # check_hicache_events() still all-reduces pending_offloads across
+            # attn_cp_cpu_group. Enqueue the tail in lockstep so CP0 can settle.
+            if has_tail and len(kv_indices) and getattr(mgr, "is_dummy_cp_rank", False):
+                dummy_state = mgr.prefill_rooms.setdefault(room, _PrefillRoom())
+                record_tail(dummy_state)
+                if not dummy_state.aborted:
+                    mgr.update_status(room, KVPoll.Transferring)
+            return
+
+        if state is not None and state.aborted:
+            # Keep wrapper.pending_offloads aligned across TP ranks even when an
+            # asynchronous ABORT arrived locally before this send().
+            if has_tail:
+                record_tail(state)
+            return
+        if state is None:
+            raise RuntimeError("UCM PD send started before its handshake")
+        if mgr.is_mla_backend and mgr.attn_tp_rank != 0:
+            if has_tail:
+                record_tail(state)
+                mgr.update_status(room, KVPoll.Transferring)
+                return
+            mgr.update_status(room, KVPoll.Success if last else KVPoll.Transferring)
+            return
+
+        offset = self.prefix_len // page + indices.start
+        keys = self.page_hashes[offset : offset + len(kv_indices) - int(has_tail)]
+        chunk = len(state.chunks)
+        # Enqueue and register tail before validating hashes or calling wait_keys()
+        # so cross-rank pending_offloads stays aligned and abort waits for tail I/O.
+        entry = record_tail(state) if has_tail else None
+        if len(keys) != len(kv_indices) - int(has_tail):
+            mgr.abort_prefill(room, "Missing UCM PD content hashes")
+            return
+        try:
+            full = mgr.write_tracker.wait_keys(keys)
+        except Exception as error:
+            reason = (
+                f"UCM PD Prefill PC full-page confirmation submission failed "
+                f"room={room} chunk={chunk}: {error}"
+            )
+            logger.exception("%s", reason)
+            mgr.abort_prefill(room, reason)
+            return
+        if entry is not None:
+            entry.keys = [*keys, *entry.keys]
+            entry.full = full
+            entry.aux_index = self.aux_index
+        else:
+            state.chunks.append(
+                _OffloadChunk(indices.start, keys, full, None, last, self.aux_index)
+            )
+        mgr.update_status(room, KVPoll.Transferring)
+
+    def poll(self):
+        if self.conclude_state is not None:
+            return self.conclude_state
+        mgr, room = self.kv_mgr, self.bootstrap_room
+        mgr.pump_control()
+        status = mgr.check_status(room)
+        if status == KVPoll.Bootstrapping:
+            state = mgr.accept_prefill(room)
+            if state.aborted:
+                return mgr.poll_prefill(room, state)
+            timeout = self._check_bootstrap_timeout()
+            return mgr.check_status(room) if timeout is None else timeout
+        state = mgr.prefill_rooms.get(room)
+        return mgr.poll_prefill(room, state) if state is not None else status
+
+    def abort(self):
+        mgr, room = self.kv_mgr, self.bootstrap_room
+        mgr.prefill_rooms.setdefault(room, _PrefillRoom())
+        mgr.abort_prefill(room, "Prefill aborted UCM PD")
+
+    def clear(self):
+        self.kv_mgr.prefill_rooms.pop(self.bootstrap_room, None)
+        super().clear()
+
+
+class UcmKVReceiver(_UcmRequest, CommonKVReceiver):
+    def _register_kv_args(self):
+        return True
+
+    def init(self, prefill_dp_rank):
+        super().init(prefill_dp_rank)
+        if self.conclude_state == KVPoll.Failed:
+            return
+        info = self.prefill_info
+        if (
+            info.pp_size != 1
+            or len(self.target_cp_ranks) != 1
+            or info.enable_dsa_cache_layer_split
+            or (
+                not self.kv_mgr.is_mla_backend
+                and info.attn_tp_size != self.kv_mgr.attn_tp_size
+            )
+        ):
+            self.kv_mgr.abort_decode(
+                self.bootstrap_room, "Unsupported UCM PD rank mapping"
+            )
+
+    def send_metadata(
+        self,
+        kv_indices,
+        aux_index=None,
+        state_indices=None,
+        decode_prefix_len=None,
+        destination=KVTransferDestination.DEVICE,
+    ):
+        mgr, room = self.kv_mgr, self.bootstrap_room
+        if destination != KVTransferDestination.DEVICE or aux_index is None:
+            mgr.abort_decode(room, "UCM PD requires device KV and host metadata")
+            return
+        page = mgr.kv_args.page_size
+        device = mgr.kv_args.device
+        pages = torch.as_tensor(
+            np.asarray(kv_indices), device=device, dtype=torch.int64
+        )
+        slots = pages[:, None] * page + torch.arange(page, device=device)
+        mgr.decode_rooms[room] = _DecodeRoom(slots, aux_index)
+        self.init_time = time.time()
+        self._ucm_peers = set()
+        try:
+            controls = [
+                (info["rank_ip"], info["rank_port"]) for info in self.bootstrap_infos
+            ]
+            subscribers = set(controls)
+            if mgr.is_mla_backend:
+                owner = self._get_bootstrap_info_from_server(
+                    self.prefill_dp_rank, self.target_cp_ranks[0], 0, 0
+                )
+                if owner is None:
+                    raise RuntimeError("UCM PD write owner could not be located")
+                subscribers = {(owner["rank_ip"], owner["rank_port"])}
+            for peer in set(controls) | subscribers:
+                self._ucm_peers.add(peer)
+                mgr._send(
+                    peer,
+                    b"HANDSHAKE",
+                    room,
+                    {
+                        "ip": mgr.local_ip,
+                        "port": mgr.rank_port,
+                        "prefix": decode_prefix_len or 0,
+                        "control": peer in controls,
+                        "controls": self.required_dst_info_num,
+                        "subscribe": peer in subscribers,
+                        "subscribers": mgr.attn_tp_size if mgr.is_mla_backend else 1,
+                    },
+                )
+        except Exception as error:
+            logger.exception("UCM PD handshake failed for room %s", room)
+            mgr.abort_decode(room, str(error))
+
+    def poll(self):
+        if self.conclude_state is not None:
+            return self.conclude_state
+        mgr, room = self.kv_mgr, self.bootstrap_room
+        mgr.pump_control()
+        status = mgr.poll_decode(room)
+        if status not in (KVPoll.Success, KVPoll.Failed) and self.init_time is not None:
+            timeout = self._check_waiting_timeout()
+            return KVPoll.Transferring if timeout is None else timeout
+        return status
+
+    def _send_abort_notification(self, *, force_arm=False):
+        mgr, room = self.kv_mgr, self.bootstrap_room
+        with mgr.failure_lock:
+            reason = mgr.failure_records.get(room)
+        reason = self._ucm_failure_reason or reason or "Decode aborted UCM PD"
+        state = mgr.decode_rooms.get(room)
+        if state is not None:
+            state.cancel_handoff()
+        for peer in getattr(self, "_ucm_peers", ()):
+            try:
+                mgr._send(peer, b"ABORT", room, {"reason": reason})
+            except zmq.ZMQError:
+                logger.warning("Could not notify Prefill of UCM PD abort: %s", peer)
+
+    def clear(self):
+        self.kv_mgr.decode_rooms.pop(self.bootstrap_room, None)
+        super().clear()
+
+
+class UcmKVBootstrapServer(CommonKVBootstrapServer):
+    pass
