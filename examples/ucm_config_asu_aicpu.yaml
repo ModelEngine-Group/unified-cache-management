@@ -5,6 +5,7 @@ ucm_connectors:
   - ucm_connector_name: "UcmPipelineStore"
     ucm_connector_config:
       store_pipeline: "ASU"
+      # tp_rank and tp_size are reserved for the connector. Omit both from YAML.
       asu_mode: "client"
       # Use batch Load/Store protocol even for a single entry (default: true).
       # Set false to use single-key protocol for single-entry requests.

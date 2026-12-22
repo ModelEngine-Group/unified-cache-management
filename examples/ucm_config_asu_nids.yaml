@@ -11,6 +11,7 @@ ucm_connectors:
   - ucm_connector_name: "UcmPipelineStore"
     ucm_connector_config:
       store_pipeline: "ASU"
+      # tp_rank and tp_size are reserved for the connector. Omit both from YAML.
       asu_mode: "client"
       # "asu" (default) keeps the transport path; "nids" selects the librdma.so client.
       asu_backend: "nids"

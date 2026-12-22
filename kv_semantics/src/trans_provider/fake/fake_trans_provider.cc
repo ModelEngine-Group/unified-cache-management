@@ -30,6 +30,7 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -37,7 +38,9 @@
 #include <shared_mutex>
 #include <sstream>
 #include <stdexcept>
+#include <sys/file.h>
 #include <thread>
+#include <unistd.h>
 #include <utility>
 #include <vector>
 #include "logger.h"
@@ -112,6 +115,71 @@ std::filesystem::path AsuRoot(const std::string& storePath, NodeId nodeId)
 std::filesystem::path KeyPath(const std::string& storePath, NodeId nodeId, const BinaryKey& key)
 {
     return AsuRoot(storePath, nodeId) / KeyFileName(key);
+}
+
+// Keep the lock file across deletes so all processes lock the same inode.
+class BucketLock {
+public:
+    BucketLock(const std::filesystem::path& root, const BinaryKey& key, int mode)
+    {
+        const auto path = root / (std::to_string(KeyHash(key) % kKeyLockCount) + ".lock");
+        fd_ = ::open(path.string().c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+        if (fd_ >= 0 && ::flock(fd_, mode) != 0) {
+            ::close(fd_);
+            fd_ = -1;
+        }
+    }
+
+    ~BucketLock()
+    {
+        if (fd_ >= 0) { ::close(fd_); }
+    }
+    BucketLock(const BucketLock&) = delete;
+    BucketLock& operator=(const BucketLock&) = delete;
+    explicit operator bool() const { return fd_ >= 0; }
+
+private:
+    int fd_{-1};
+};
+
+std::filesystem::path MetaPath(std::filesystem::path path)
+{
+    return path.replace_extension(".meta");
+}
+
+struct Range {
+    std::uint64_t begin;
+    std::uint64_t end;
+};
+
+using Ranges = std::vector<Range>;
+
+// Each record describes a written half-open byte range, sorted and merged.
+Ranges ReadRanges(const std::filesystem::path& path)
+{
+    std::ifstream input(MetaPath(path), std::ios::binary);
+    Ranges ranges;
+    Range range;
+    while (input.read(reinterpret_cast<char*>(&range), sizeof(range))) { ranges.push_back(range); }
+    return ranges;
+}
+
+bool WriteRanges(const std::filesystem::path& path, Ranges& ranges, Range added)
+{
+    auto first = ranges.begin();
+    while (first != ranges.end() && first->end < added.begin) { ++first; }
+    auto last = first;
+    while (last != ranges.end() && last->begin <= added.end) {
+        added.begin = std::min(added.begin, last->begin);
+        added.end = std::max(added.end, last->end);
+        ++last;
+    }
+    ranges.insert(ranges.erase(first, last), added);
+
+    std::ofstream output(MetaPath(path), std::ios::binary);
+    output.write(reinterpret_cast<const char*>(ranges.data()), ranges.size() * sizeof(Range));
+    output.close();
+    return output.good();
 }
 
 void PackCqeHeader(std::uint32_t* flagBuffer, std::uint16_t cid, std::uint16_t status)
@@ -410,7 +478,10 @@ bool FakeTransProvider::StoreBytes(NodeId nodeId, const BinaryKey& key, std::uin
 
     std::filesystem::create_directories(AsuRoot(config_.storePath, nodeId));
     const auto path = KeyPath(config_.storePath, nodeId, key);
+    BucketLock lock(path.parent_path(), key, LOCK_EX);
+    if (!lock) { return false; }
     std::fstream output(path, std::ios::binary | std::ios::in | std::ios::out);
+    auto ranges = output ? ReadRanges(path) : Ranges{};
     if (!output) {
         std::ofstream create(path, std::ios::binary);
         create.close();
@@ -428,7 +499,8 @@ bool FakeTransProvider::StoreBytes(NodeId nodeId, const BinaryKey& key, std::uin
         return false;
     }
     output.write(buffer.data(), static_cast<std::streamsize>(buffer.size()));
-    return output.good();
+    output.close();
+    return output.good() && WriteRanges(path, ranges, {offset, std::uint64_t{offset} + length});
 }
 
 bool FakeTransProvider::LoadBytes(NodeId nodeId, const BinaryKey& key, std::uint32_t offset,
@@ -441,6 +513,15 @@ bool FakeTransProvider::LoadBytes(NodeId nodeId, const BinaryKey& key, std::uint
         return false;
     }
     const auto path = KeyPath(config_.storePath, nodeId, key);
+    BucketLock lock(path.parent_path(), key, LOCK_SH);
+    if (!lock) { return false; }
+    const auto ranges = ReadRanges(path);
+    const auto end = std::uint64_t{offset} + length;
+    if (std::none_of(ranges.begin(), ranges.end(), [&](const Range& range) {
+            return range.begin <= offset && end <= range.end;
+        })) {
+        return false;
+    }
     std::ifstream input(path, std::ios::binary);
     if (!input) {
         KV_ERROR("ASU fake backend failed to open load file nodeId={} key={} path={}.", nodeId,
@@ -456,6 +537,7 @@ bool FakeTransProvider::LoadBytes(NodeId nodeId, const BinaryKey& key, std::uint
             std::fill(buffer.begin() + readCount, buffer.end(), 0);
         }
     }
+    if (!input) { return false; }
     const auto copyStatus =
         trans_->HostToDevice(buffer.data(), reinterpret_cast<void*>(addr), length);
     if (!copyStatus.ok()) {
@@ -472,6 +554,12 @@ bool FakeTransProvider::DeleteKey(NodeId nodeId, const BinaryKey& key)
 {
     std::unique_lock<std::shared_mutex> keyLock(KeyMutex(key));
     std::error_code errorCode;
+    const auto path = KeyPath(config_.storePath, nodeId, key);
+    if (!std::filesystem::exists(path.parent_path(), errorCode)) { return !errorCode; }
+    BucketLock lock(path.parent_path(), key, LOCK_EX);
+    if (!lock) { return false; }
+    std::filesystem::remove(MetaPath(path), errorCode);
+    if (errorCode) { return false; }
     std::filesystem::remove(KeyPath(config_.storePath, nodeId, key), errorCode);
     return !errorCode;
 }

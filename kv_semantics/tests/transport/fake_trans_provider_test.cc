@@ -200,6 +200,43 @@ TEST(FakeTransProviderTest, ImmediateCompletionReportsAllQueriedKeysMissing)
     }
 }
 
+TEST(FakeTransProviderTest, LoadsOnlyWrittenByteRanges)
+{
+    const auto path = std::filesystem::temp_directory_path() /
+                      ("asu-fake-ranges-" +
+                       std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    FakeTransProviderConfig config;
+    config.storePath = path.string();
+    FakeTransProvider first(config);
+    FakeTransProvider second(config);
+    const BinaryKey key{};
+    std::array<char, 300> source{};
+    std::array<char, 300> target{};
+    source.fill('a');
+    const auto src = reinterpret_cast<std::uint64_t>(source.data());
+    const auto dst = reinterpret_cast<std::uint64_t>(target.data());
+
+    ASSERT_TRUE(first.StoreBytes(1, key, 200, src + 200, 100));
+    EXPECT_TRUE(second.ExistsKey(1, key));
+    EXPECT_TRUE(second.LoadBytes(1, key, 200, dst + 200, 100));
+    ASSERT_TRUE(second.StoreBytes(1, key, 0, src, 100));
+    EXPECT_FALSE(first.LoadBytes(1, key, 100, dst, 100));
+    EXPECT_FALSE(first.LoadBytes(1, key, 0, dst, 300));
+    EXPECT_EQ(target.front(), 0);
+    source[99] = 'b';
+    ASSERT_TRUE(first.StoreBytes(1, key, 99, src + 99, 101));
+    EXPECT_TRUE(second.LoadBytes(1, key, 0, dst, 300));
+    EXPECT_EQ(target, source);
+
+    auto meta = path / "asu-1" / FakeBackendKeyFileName(key);
+    meta.replace_extension(".meta");
+    ASSERT_TRUE(second.DeleteKey(1, key));
+    EXPECT_FALSE(std::filesystem::exists(meta));
+    EXPECT_FALSE(first.ExistsKey(1, key));
+    std::error_code errorCode;
+    std::filesystem::remove_all(path, errorCode);
+}
+
 TEST(FakeTransProviderTest, NamespaceIsolatesStoreLoadQueryAndDeleteForTheSameKey)
 {
     const auto path = std::filesystem::temp_directory_path() /
