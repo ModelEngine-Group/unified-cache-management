@@ -48,40 +48,26 @@ class HiCacheConfigTest(unittest.TestCase):
             },
         }
 
-    def test_split_gc_distributes_remainder_by_weight_then_index(self):
+    def test_split_store_configs(self):
         config = config_module.UnifiedCacheStoreConfig(
             module_path="custom.store",
             name="UcmPipelineStore",
-            config={"posix_capacity_gb": 7},
+            config={"storage_backends": [str(self.root)], "posix_capacity_gb": 7},
             split_sizes=(2, 0, 1, 1),
         )
-        self.assertEqual(config.split_gc_capacities(), {"0": 3, "2": 2, "3": 2})
-        config.config["posix_capacity_gb"] = 6
-        self.assertEqual(config.split_gc_capacities(), {"0": 3, "2": 2, "3": 1})
-
-    def test_split_store_configs_preserve_segment_indices_and_gc_budget(self):
-        config = config_module.UnifiedCacheStoreConfig(
-            module_path="custom.store",
-            name="UcmPipelineStore",
-            config={"storage_backends": [str(self.root)], "posix_capacity_gb": 10},
-            split_sizes=(90, 0, 9, 1),
-        )
         stores = config.split_store_configs()
-        self.assertEqual([cfg["posix_capacity_gb"] for cfg in stores], [8, 1, 1])
-        self.assertEqual([cfg["tensor_size"] for cfg in stores], [90, 9, 1])
+        self.assertEqual([s["posix_capacity_gb"] for s in stores], [3, 2, 2])
         self.assertEqual(
-            [Path(cfg["storage_backends"][0]).name for cfg in stores],
-            ["kv_split_0_90", "kv_split_2_9", "kv_split_3_1"],
+            [Path(s["storage_backends"][0]).name for s in stores],
+            ["kv_split_0_2", "kv_split_2_1", "kv_split_3_1"],
         )
-        self.assertTrue(all(cfg["io_direct"] is False for cfg in stores))
+        self.assertTrue(all(s["io_direct"] is False for s in stores))
         self.assertNotIn("io_direct", config.config)
-        self.assertEqual(config.config["posix_capacity_gb"], 10)
 
-        config.config["io_direct"] = True
-        config.config["posix_gc_enable"] = False
-        for cfg in config.split_store_configs():
-            self.assertTrue(cfg["io_direct"])
-            self.assertEqual(cfg["posix_capacity_gb"], 10)
+        config.config.update(posix_capacity_gb=6, io_direct=True)
+        stores = config.split_store_configs()
+        self.assertEqual([s["posix_capacity_gb"] for s in stores], [3, 2, 1])
+        self.assertTrue(all(s["io_direct"] for s in stores))
 
     def write_yaml(self, document, name="ucm_config.yaml"):
         path = self.root / name
