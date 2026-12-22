@@ -1,11 +1,15 @@
-.ucm-install {
+.ucm-install,
+.ucm-matrix-filters {
   --ucm-install-accent: #00796b;
   --ucm-install-accent-soft: color-mix(in srgb, var(--ucm-install-accent) 10%, transparent);
   --ucm-install-border: var(--md-default-fg-color--lightest);
+}
+
+.ucm-install {
   margin-block: 1.25rem 2rem;
 }
 
-[data-md-color-scheme="slate"] .ucm-install {
+[data-md-color-scheme="slate"] :is(.ucm-install, .ucm-matrix-filters) {
   --ucm-install-accent: #72d8ca;
 }
 

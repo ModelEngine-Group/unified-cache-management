@@ -16,7 +16,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Callable, List, Optional
+from typing import Any, Callable, Iterable, List, Optional
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -129,8 +129,11 @@ def hla():
             "_finalize_glm53_ascend_columns",
             "_finalize_layout_arrays",
             "_extract_group_addrs",
+            "_bind_ple_stage",
+            "pack_ple_blocks",
         },
         "UCMHybridLinearAttentionConnector": {
+            "_supports_decode_offload",
             "_scope_blocks",
             "_scope_blocks_pcp",
             "_scope_blocks_tp",
@@ -139,6 +142,11 @@ def hla():
             "_setup_stage_scoping",
             "_make_other_rank_hashers",
             "_append_mamba_align_state_block",
+            "_defer_state_checkpoint",
+            "_release_deferred_state_checkpoints",
+            "_on_missing_load_fallback",
+            "_on_req_meta_discarded",
+            "get_block_size",
             "_append_partial_tail_attention_dump",
             "_reconcile_retained_hbm_partial_hit",
             "_lookup_all_stages",
@@ -152,8 +160,10 @@ def hla():
             "start_load_kv",
             "_start_load_kv_async",
             "_poll_pending_hla_loads",
+            "handle_preemptions",
             "get_finished",
             "get_transfer_results",
+            "wait_for_save",
             "request_finished_all_groups",
             "shutdown",
             "_mark_load_failed",
@@ -167,7 +177,11 @@ def hla():
             "_wait_window_load",
             "_wait_layer_load_pair",
             "_wait_ple_on_same_layer",
+            "_acquire_dump_event_handle",
+            "_track_dump_event_ref",
             "_submit_layer_dump",
+            "_submit_unowned_slot_dumps",
+            "_submit_commit_dump",
             "_drain_unwaited_loads",
             "wait_for_layer_load",
             "save_kv_layer",
@@ -218,6 +232,8 @@ def hla():
         "KVCacheSegment",
         "RequestMeta",
         "RequestDispatchMeta",
+        "DumpBatchTask",
+        "DumpBatch",
         "PendingLoadTask",
         "UCMConnectorMetadata",
         "UCMWorkerMetadata",
@@ -226,6 +242,8 @@ def hla():
         "_get_store_io_sizes",
         "_get_store_gc_block_size",
         "_record_counter",
+        "_finished_decode_offload_tokens",
+        "_iter_cached_reqs",
     }
     connector_tree = ast.parse(connector_path.read_text(encoding="utf-8-sig"))
     base_nodes = [
@@ -235,7 +253,7 @@ def hla():
         and node.name in connector_names
     ]
     for node in base_nodes:
-        if node.name == "UCMConnectorMetadata":
+        if node.name in ("UCMConnectorMetadata", "UCMWorkerMetadata"):
             node.bases = []
     direct_class = next(
         node
@@ -245,11 +263,28 @@ def hla():
     direct_methods = {
         "_skip_failed_load",
         "_clear_load_failure",
+        "_record_meta_preemptions",
+        "_retire_finished_req_id",
+        "_queue_final_dump_dispatch",
+        "_should_defer_decode_dump",
+        "_update_decode_dump_cooldown",
         "_poll_load_task",
         "_acquire_async_load_event",
         "_release_async_load_event",
         "_release_bound_async_load_event",
+        "bind_gpu_block_pool",
+        "has_pending_push_work",
+        "has_pending_block_frees",
+        "_pin_dump_blocks",
+        "update_connector_output",
+        "_get_stores",
         "build_connector_worker_meta",
+        "_register_dump_batch",
+        "_reap_dump_batches",
+        "_release_dump_event_handle",
+        "_handle_pinned_preemptions",
+        "_collect_finished_dump_reqs",
+        "request_finished",
     }
     base_nodes.extend(
         node
@@ -266,7 +301,9 @@ def hla():
         "defaultdict": defaultdict,
         "dataclass": dataclass,
         "field": field,
+        "Any": Any,
         "Callable": Callable,
+        "Iterable": Iterable,
         "List": List,
         "Optional": Optional,
         # Stand-in for the engine's transfer-results type so the async
@@ -289,7 +326,9 @@ def hla():
         # reach for at call time.
         "RequestHasher": _FakeMetaHasher,
         "KVConnectorWorkerMetadata": object,
-        "RequestStatus": SimpleNamespace(PREEMPTED="PREEMPTED"),
+        "RequestStatus": SimpleNamespace(
+            PREEMPTED="PREEMPTED", FINISHED_ABORTED="FINISHED_ABORTED"
+        ),
         # build_connector_worker_meta stamps the reporting stage on the meta.
         "get_pp_group": lambda: SimpleNamespace(rank_in_group=0),
         "export_kv_cache_metadata": MagicMock(),
@@ -310,9 +349,36 @@ def hla():
     exec(compile(module, str(HLA_PATH), "exec"), namespace)
     for name in direct_methods:
         setattr(namespace["UCMHybridLinearAttentionConnector"], name, namespace[name])
+        setattr(
+            namespace["UCMHybridLinearAttentionLayerWiseConnector"],
+            name,
+            namespace[name],
+        )
     namespace["UCMHybridLinearAttentionLayerWiseConnector"]._mark_load_failed = (
         namespace["UCMHybridLinearAttentionConnector"]._mark_load_failed
     )
+    namespace["UCMHybridLinearAttentionLayerWiseConnector"]._supports_decode_offload = (
+        classmethod(
+            namespace[
+                "UCMHybridLinearAttentionConnector"
+            ]._supports_decode_offload.__func__
+        )
+    )
+    namespace["UCMHybridLinearAttentionConnector"].use_decode_offload = False
+    namespace["UCMHybridLinearAttentionLayerWiseConnector"].handle_preemptions = (
+        namespace["UCMHybridLinearAttentionConnector"].handle_preemptions
+    )
+    namespace["UCMHybridLinearAttentionLayerWiseConnector"].get_finished = namespace[
+        "UCMHybridLinearAttentionConnector"
+    ].get_finished
+    namespace["UCMHybridLinearAttentionLayerWiseConnector"].shutdown = namespace[
+        "UCMHybridLinearAttentionConnector"
+    ].shutdown
+    namespace[
+        "UCMHybridLinearAttentionLayerWiseConnector"
+    ].request_finished_all_groups = namespace[
+        "UCMHybridLinearAttentionConnector"
+    ].request_finished_all_groups
     return SimpleNamespace(**namespace)
 
 
@@ -336,17 +402,23 @@ def direct_load_connector(hla):
     connector._prepare_load_plan = lambda _: None
     connector.request_data = [("req", unscoped, scoped, blocks, groups)]
     connector.is_mla = True
+    connector._state_group_ids = {1}
     connector.dcp_world_size = 1
     connector.need_load = True
     connector.layer_order = ["mla", "state"]
     connector.store = object()
     connector._failure_req_ids = set()
     connector._invalid_block_ids = set()
-    connector._connector_worker_meta = SimpleNamespace(mark_failed=MagicMock())
+    connector._connector_worker_meta = SimpleNamespace(
+        mark_failed=MagicMock(), completed_dump_batches={}
+    )
     connector._load_bytes_total = 0
     connector._pending_hla_loads = {}
     connector._failed_hla_loads = set()
     connector._finished_async_load_req_ids = set()
+    connector._async_dump_req_ids = set()
+    connector._dump_batches = []
+    connector._finished_dumping_req_ids = set()
     connector._async_load_timeout_s = 30
     connector._kv_cache_config = None
     connector.device = SimpleNamespace(synchronize=MagicMock())
@@ -1282,9 +1354,17 @@ def state_connector(hla):
     )
     connector._pending_async_load_dispatches = {}
     connector._async_load_req_ids = set()
+    connector._async_dump_req_ids = set()
     connector._pending_hla_loads = {}
     connector._failed_hla_loads = set()
     connector._finished_async_load_req_ids = set()
+    connector.enable_pin_blocks = True
+    connector._gpu_block_pool = None
+    connector._next_dump_batch_id = 0
+    connector._pinned_dump_batches = {}
+    connector._num_workers = 1
+    # These tests exercise the request-async load dispatch path.
+    connector.use_prefetch = True
     return connector
 
 
@@ -1806,7 +1886,8 @@ def test_checkpoint_windows_are_empty_for_a_linear_only_stage(hla):
     assert connector._checkpoint_to_window == {}
 
 
-def test_flash_next_layer_order_keeps_ple_before_checkpoint_and_mtp_last(hla):
+@pytest.mark.parametrize("marker", ["legacy", "context", "dspark", "spec"])
+def test_flash_next_layer_order_keeps_ple_before_checkpoint_and_mtp_last(hla, marker):
     connector = hla.UCMHybridLinearAttentionLayerWiseConnector()
     names = ["full3", "linear2", "ple2", "mtp_full"]
     layout = SimpleNamespace(
@@ -1823,7 +1904,18 @@ def test_flash_next_layer_order_keeps_ple_before_checkpoint_and_mtp_last(hla):
         layer_name_to_slot={name: 0 for name in names},
     )
     mtp_group = group(FullAttentionSpec(), "mtp_full")
-    mtp_group.is_eagle_group = True
+    if marker == "legacy":
+        mtp_group.is_eagle_group = True
+    elif marker == "context":
+        connector._vllm_config = SimpleNamespace(
+            compilation_config=SimpleNamespace(
+                static_forward_context={
+                    "mtp_full": SimpleNamespace(is_draft_layer=True)
+                }
+            )
+        )
+    elif marker == "spec":
+        mtp_group.kv_cache_spec.is_draft = True
     connector._kv_cache_config = SimpleNamespace(
         kv_cache_groups=[
             group(MambaSpec(mamba_cache_mode="align"), "linear2", "ple2"),
@@ -1831,6 +1923,8 @@ def test_flash_next_layer_order_keeps_ple_before_checkpoint_and_mtp_last(hla):
             mtp_group,
         ]
     )
+    if marker == "dspark":
+        connector._kv_cache_config.dspark_draft_only_group_ids = (2,)
 
     def register_common(_kv_caches):
         connector.layer_to_group = {
@@ -1898,7 +1992,8 @@ def test_flash_next_layer_order_keeps_target_layers_when_stage_owns_no_draft(hla
     assert connector.layer_order == ["full1", "linear2", "ple2", "mtp_full"]
 
 
-def test_flash_next_layer_order_keeps_target_layers_in_a_mixed_mtp_group(hla):
+@pytest.mark.parametrize("legacy", [True, False])
+def test_flash_next_layer_order_keeps_target_layers_in_a_mixed_mtp_group(hla, legacy):
     connector = hla.UCMHybridLinearAttentionLayerWiseConnector()
     linear_names = [
         "linear0",
@@ -1932,7 +2027,8 @@ def test_flash_next_layer_order_keeps_target_layers_in_a_mixed_mtp_group(hla):
     )
     # The eagle flag covers the target attention layers too.
     mixed_group = group(FullAttentionSpec(), "full3", "full7", "mtp_full", "mtp_index")
-    mixed_group.is_eagle_group = True
+    if legacy:
+        mixed_group.is_eagle_group = True
     connector._kv_cache_config = SimpleNamespace(
         kv_cache_groups=[
             *[
@@ -2146,19 +2242,24 @@ def test_wait_for_save_submits_tail_without_checkpoint(hla):
     connector._submitted_group_slots = set()
     connector._waited_group_slots = set()
     connector._dump_tasks = []
+    connector._async_dump_req_ids = set()
+    connector._dump_batches = []
+    connector._finished_dumping_req_ids = set()
     connector.is_save = False
     connector._ensure_dump_plan = MagicMock()
     dumped = []
     connector._submit_layer_dump = lambda name: dumped.append(name)
     connector._submit_unowned_slot_dumps = MagicMock()
     connector._submit_commit_dump = MagicMock()
-    connector._wait_dump_tasks = MagicMock()
+    connector._reap_dump_batches = MagicMock()
+    connector._register_dump_batch = MagicMock()
     connector._record_load_bytes = MagicMock()
 
     connector.wait_for_save()
 
     assert dumped == ["tail0", "tail1"]
-    connector._wait_dump_tasks.assert_called_once_with()
+    connector._reap_dump_batches.assert_called_once_with()
+    connector._register_dump_batch.assert_called_once_with((), [], None)
 
 
 def test_checkpoint_save_batches_window_and_defers_commit_layers(hla):
@@ -3031,6 +3132,7 @@ def _hotness_setup(hla, available_for, is_mla=True, pp_size=1, stage_hashers=Non
     connector.is_mla = is_mla
     connector.tp_size = 2
     connector.use_layerwise = False
+    connector.supports_failed_recving = True
     connector.dcp_world_size = 2
     connector.requests_meta = {}
     hotness = MagicMock()
@@ -3578,6 +3680,31 @@ def test_cuda_blhnc_rejects_overlapping_group_ranges(cuda_blhnc_layout):
         layout._build_layout(tensors)
 
 
+class _FakeHLABlock:
+    def __init__(self, block_id: int):
+        self.block_id = block_id
+        self.ref_cnt = 1
+        self.is_null = block_id == 0
+
+
+class _FakeHLABlockPool:
+    def __init__(self, num_blocks: int = 32):
+        self.blocks = [_FakeHLABlock(i) for i in range(num_blocks)]
+        self.null_block = self.blocks[0]
+        self.touch_calls = []
+        self.free_calls = []
+
+    def touch(self, blocks):
+        self.touch_calls.append([b.block_id for b in blocks])
+        for block in blocks:
+            block.ref_cnt += 1
+
+    def free_blocks(self, blocks):
+        self.free_calls.append([b.block_id for b in blocks])
+        for block in blocks:
+            block.ref_cnt -= 1
+
+
 def _partial_manager(hla):
     hasher = runpy.run_path(ROOT / "ucm/integration/vllm/request_hasher.py")[
         "RequestHasher"
@@ -3848,6 +3975,8 @@ def test_get_num_new_matched_tokens_partial_is_opt_in(hla, partial_enabled):
     connector.is_mla = True
     connector.tp_size = 1
     connector.use_layerwise = False
+    connector.supports_failed_recving = True
+    connector.use_prefetch = True
     connector._prefetch_direct_hit_key_hotness = MagicMock()
     connector.dcp_world_size = 1
     connector.pp_size = 1
@@ -3898,6 +4027,7 @@ def _lookup_connector(hla, manager, available):
     connector.is_mla = True
     connector.tp_size = 1
     connector.use_layerwise = False
+    connector.supports_failed_recving = True
     connector._prefetch_direct_hit_key_hotness = MagicMock()
     connector.dcp_world_size = 1
     connector.pp_size = 1
@@ -4122,6 +4252,7 @@ def test_retained_hbm_partial_hit_uses_engine_dump_boundary(hla, state_connector
     connector._async_load_req_ids = set()
     connector._pending_async_load_dispatches = {}
     connector.use_layerwise = False
+    connector.supports_failed_recving = True
     blocks = SimpleNamespace(get_block_ids=lambda: req_meta.group_vllm_block_ids)
 
     # The engine keeps its local 6-token hit and cancels the external load.

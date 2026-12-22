@@ -390,6 +390,7 @@ def _install_stubs():
     _install_module(
         "ucm.integration.vllm.device",
         create_device=lambda *args, **kwargs: None,
+        get_cache_device_family=lambda: "cuda",
         get_current_device_id=lambda: 0,
         get_ucm_worker_torch_device=lambda local_rank: f"cuda:{local_rank}",
     )
@@ -1670,6 +1671,7 @@ def test_direct_connector_poll_records_zero_completion_wait_duration():
 def test_request_async_alloc_dispatches_load_without_scheduled_forward(layerwise):
     connector = object.__new__(UCMDirectConnector)
     connector.use_layerwise = layerwise
+    connector.use_prefetch = True
     connector.block_size = 16
     connector.cp_world_size = 1
     connector.requests_meta = {

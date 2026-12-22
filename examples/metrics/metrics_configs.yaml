@@ -312,6 +312,10 @@ counter:
     documentation: "Number of connector dump submit failures"
   - name: "connector_dump_wait_errors_total"
     documentation: "Number of connector dump wait failures"
+  - name: "connector_dump_pinned_blocks_total"
+    documentation: "Number of vLLM KV cache blocks pinned while async dumps are in flight"
+  - name: "connector_dump_unpinned_blocks_total"
+    documentation: "Number of vLLM KV cache blocks unpinned after async dumps complete"
 
   # -- DramStore client observability -----------------------------------------
   - name: "dramstore_lookup_tasks_submitted_total"
