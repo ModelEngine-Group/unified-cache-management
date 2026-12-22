@@ -141,6 +141,118 @@ def make_v1_connector(*, is_mla=False, tp_rank=0, tp_size=1, pp_rank=0, pp_size=
     return value, store
 
 
+def test_split_gc_capacity_limits():
+    config = UnifiedCacheStoreConfig(
+        module_path=None,
+        name="FakePosix",
+        config={"posix_capacity_gb": 2},
+        split_sizes=(7, 7, 2),
+    )
+    with pytest.raises(ValueError, match="posix_capacity_gb >= 3"):
+        config.split_gc_capacities()
+    config.config["posix_gc_enable"] = False
+    assert config.split_gc_capacities() == {}
+    config.config = {"posix_capacity_gb": 0}
+    assert config.split_gc_capacities() == {}
+
+
+@pytest.mark.parametrize(
+    "sizes, budget, expected",
+    [
+        ((7, 3, 2), None, [None, None, None]),
+        ((7, 0, 2), 90, [70, 20]),
+        ((7, 7, 2), 128, [56, 56, 16]),
+        ((100, 1, 1), 10, [8, 1, 1]),
+    ],
+)
+def test_split_mla_v1_multi_store(sizes, budget, expected, monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    pool = FakeHostPool(page_size=2, component_sizes=sizes)
+    pool.layout = "page_first_kv_split"
+    cfg = {"storage_backends": "."}
+    if budget is not None:
+        cfg["posix_capacity_gb"] = budget
+    config = SimpleNamespace(
+        model_name="split",
+        is_mla_model=True,
+        tp_rank=0,
+        tp_size=1,
+        extra_config={
+            "kv_connector_extra_config": {
+                "ucm_connector_name": "UcmPipelineStore",
+                "ucm_connector_config": cfg,
+            }
+        },
+    )
+    stores = []
+
+    def create_store(name, config, module_path):
+        store = FakeStore(config)
+        store.wait = Mock(wraps=store.wait)
+        stores.append(store)
+        return store
+
+    module = "ucm.integration.sglang.ucm_connector"
+    monkeypatch.setattr(
+        f"{module}.get_world_group", lambda: SimpleNamespace(local_rank=0)
+    )
+    factory = f"{module}.UcmConnectorFactoryV1.create_connector"
+    monkeypatch.setattr(factory, create_store)
+    connector = SglangUcmConnector.from_hicache(config, pool)
+    assert [s.config.get("posix_capacity_gb") for s in stores] == expected
+
+    keys = ["page-0", "page-1"]
+    encoded = connector._encode_keys(connector._get_physical_keys(keys))
+    indices = torch.arange(4)
+    assert connector.batch_set_v1(keys, indices) == [True, True]
+
+    # Restore into reversed host pages, preserving the original key order.
+    source, lengths = pool.get_page_buffer_meta(indices)
+    width = len(sizes)
+    ptrs = source[width:] + source[:width]
+    pool.get_page_buffer_meta = Mock(return_value=(ptrs, lengths))
+    assert connector.batch_get_v1(keys, indices) == [True, True]
+    segments = [i for i, size in enumerate(sizes) if size]
+    for i, store in zip(segments, stores, strict=True):
+        assert store.config["tensor_size"] == sizes[i] == store.config["shard_size"]
+        pointers = [[source[i]], [source[width + i]]]
+        assert store.dump_calls == [(encoded, [0, 0], pointers)]
+        assert store.load_calls == [(encoded, [0, 0], pointers[::-1])]
+
+    assert connector.batch_exists(keys) == 2
+    stores[-1].objects.remove(encoded[1])
+    assert connector.exists(keys[0]) and not connector.exists(keys[1])
+    assert connector.batch_exists(keys) == 1
+    stores[-1].objects.add(encoded[1])
+
+    # A failed wait or submission must still drain the other submitted tasks.
+    stores[-1].wait_error = RuntimeError("incomplete read")
+    assert connector.batch_get_v1(keys, indices) == [False, False]
+    assert all(s.wait.call_count == 3 for s in stores)
+    stores[-1].dump_data = Mock(side_effect=RuntimeError("submit failed"))
+    assert connector.batch_set_v1(keys, indices) == [False, False]
+    assert all(s.wait.call_count == 4 for s in stores[:-1])
+    assert stores[-1].wait.call_count == 3
+
+    ptrs[0] = 0
+    with pytest.raises(ValueError, match="Missing buffer"):
+        connector.batch_get_v1(keys, indices)
+    if 0 in sizes:
+        lengths[0], lengths[1] = lengths[1], lengths[0]
+        with pytest.raises(ValueError, match="metadata changed"):
+            connector.batch_set_v1(keys, indices)
+    connector.close()
+    assert all(s.closed for s in stores)
+
+    first = FakeStore({})
+    monkeypatch.setattr(
+        factory, Mock(side_effect=[first, RuntimeError("store creation failed")])
+    )
+    with pytest.raises(RuntimeError, match="store creation failed"):
+        SglangUcmConnector.from_hicache(config, pool)
+    assert first.closed
+
+
 def test_v1_non_mla_round_trip_uses_physical_keys_and_paired_pointers():
     value, store = make_v1_connector(tp_rank=1, tp_size=2)
     keys = ["page-0", "page-1"]
@@ -304,7 +416,9 @@ def test_logical_anchor_defers_store_creation_to_v2_pool(monkeypatch, tmp_path):
     assert len(stores) == 1
 
 
-@pytest.mark.parametrize("layout", ["page_first", "page_first_direct"])
+@pytest.mark.parametrize(
+    "layout", ["page_first", "page_first_direct", "page_first_kv_split"]
+)
 def test_store_unwraps_host_pool_group_to_physical_kv_anchor(monkeypatch, layout):
     anchor_pool = FakeHostPool(page_size=2, component_sizes=[64, 64])
     anchor_pool.layout = layout
@@ -323,7 +437,7 @@ def test_store_unwraps_host_pool_group_to_physical_kv_anchor(monkeypatch, layout
         return connector
 
     monkeypatch.setattr(SglangUcmConnector, "from_hicache", classmethod(from_hicache))
-    value = UnifiedCacheStore(storage_config=SimpleNamespace())
+    value = UnifiedCacheStore(storage_config=SimpleNamespace(is_mla_model=True))
 
     value.register_mem_pool_host(host_pool_group)
 
@@ -341,7 +455,7 @@ def test_store_rejects_unsupported_host_layout():
     )
     value = UnifiedCacheStore(storage_config=SimpleNamespace())
 
-    with pytest.raises(ValueError, match="page_first or page_first_direct"):
+    with pytest.raises(ValueError, match="layer_first"):
         value.register_mem_pool_host(host_pool_group)
 
 
