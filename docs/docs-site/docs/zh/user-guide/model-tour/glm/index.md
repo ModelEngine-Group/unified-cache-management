@@ -837,277 +837,514 @@
 
 === "A5"
 
+    === "GLM-5.3-w4a4c8-mxfp4"
+
+        === "v0.35.0rc1"
+
+            <span id="a5-glm-5-3-w4a4c8-mxfp4-v0350rc1"></span>
+
+            在单机 8 卡 Ascend A5（950PR 或 950DT）上部署 `GLM-5.3-w4a4c8-mxfp4`，采用 TP8 + EP。服务名为 `glm`。
+
+            <h3>1. 启动 Docker 容器</h3>
+
+            在安装了 Ascend Docker Runtime 的宿主机上，将 `MODEL_PATH` 设为本地权重目录，将 `IMAGE` 替换为包含 UCM 和 vLLM-Ascend v0.35.0rc1 的 A5 镜像地址。
+
+            ```bash
+            export MODEL_PATH=/data/weights/GLM-5.3-w4a4c8-mxfp4
+            export IMAGE='<A5 UCM image with vLLM-Ascend v0.35.0rc1>'
+            export CONTAINER_NAME=a5-glm-5-3-w4a4c8-mxfp4-v0350rc1
+
+            mkdir -p /data/ucm/cache /data/ucm/log
+            docker pull "$IMAGE"
+
+            docker run --rm -it \
+                --name "$CONTAINER_NAME" \
+                --network host \
+                --shm-size=512g \
+                -e ASCEND_VISIBLE_DEVICES=0-7 \
+                -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
+                -v /usr/local/sbin:/usr/local/sbin \
+                -v /usr/local/sbin/npu-smi:/usr/local/sbin/npu-smi \
+                -v "$MODEL_PATH:/share/models/GLM-5.3-w4a4c8-mxfp4:ro" \
+                -v /data/ucm:/data/ucm \
+                -e ENABLE_UCM_PATCH=1 \
+                -e UCM_LOG_PATH=/data/ucm/log \
+                --workdir /workspace \
+                --entrypoint /bin/bash \
+                "$IMAGE"
+            ```
+
+            <h3>2. 配置 UCM</h3>
+
+            在容器内创建配置文件，按缓存盘可用空间调整 `posix_capacity_gb`。
+
+            ```bash
+            cat > /workspace/ucm_config.yaml <<'EOF'
+            ucm_connectors:
+              - ucm_connector_name: "UcmPipelineStore"
+                ucm_connector_config:
+                  store_pipeline: "Cache|Posix"
+                  storage_backends: "/data/ucm/cache"
+                  posix_capacity_gb: 10240
+                  posix_io_engine: "psync"
+                  posix_data_trans_concurrency: 32
+            EOF
+            ```
+
+            <h3>3. 启动在线服务</h3>
+
+            在同一容器内执行以下命令。
+
+            ```bash
+            LOG_FILE="/workspace/vllm_glm53_$(date +%Y%m%d_%H%M%S).log"
+
+            export ENABLE_UCM_PATCH=1
+            export VLLM_SERVER_DEV_MODE=1
+            export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+            export HCCL_OP_EXPANSION_MODE="AIV"
+            export HCCL_BUFFSIZE=400
+            export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+            export TASK_QUEUE_ENABLE=1
+            export VLLM_ASCEND_ENABLE_FLASHCOMM1=1
+            export VLLM_ASCEND_ENABLE_PREFETCH_MLP=1
+
+            vllm serve /share/models/GLM-5.3-w4a4c8-mxfp4 \
+              --host 0.0.0.0 \
+              --port 8000 \
+              --served-model-name glm \
+              --trust-remote-code \
+              --tokenizer-mode auto \
+              --quantization ascend \
+              --kv-cache-dtype fp8 \
+              --attention-config '{"indexer_kv_dtype":"fp8"}' \
+              --gpu-memory-utilization 0.9 \
+              --enable-prefix-caching \
+              --max-model-len 135000 \
+              --max-num-batched-tokens 16384 \
+              --max-num-seqs 20 \
+              --api-server-count 1 \
+              --additional-config '{"enable_flashcomm1":true,"enable_cpu_binding":true,"multistream_overlap_shared_expert":true}' \
+              --enable-expert-parallel \
+              --tensor-parallel-size 8 \
+              --tool-call-parser glm47 \
+              --enable-auto-tool-choice \
+              --reasoning-parser glm47 \
+              --kv-transfer-config \
+                '{
+                    "kv_connector": "UCMConnector",
+                    "kv_connector_module_path": "ucm.integration.vllm.ucm_connector",
+                    "kv_role": "kv_both",
+                    "kv_connector_extra_config": {
+                            "UCM_CONFIG_FILE":"/workspace/ucm_config.yaml"
+                    }
+                }' \
+                2>&1 | tee "$LOG_FILE"
+            ```
+
+            <h3>4. 调用 API</h3>
+
+            服务就绪后，在宿主机另开终端，检查服务状态并发送请求。
+
+            ```bash
+            curl --fail http://127.0.0.1:8000/health
+            curl --fail-with-body http://127.0.0.1:8000/v1/chat/completions \
+                -H 'Content-Type: application/json' \
+                -d '{
+                    "model": "glm",
+                    "messages": [{"role": "user", "content": "Explain KV cache reuse."}],
+                    "max_completion_tokens": 1024,
+                    "temperature": 0
+                }'
+            ```
+
+            响应应包含 `choices`。按[验证外部缓存](../../observability/verify-cache.md)检查 UCM 命中。
+
     === "GLM-5.3-Flash-w8a8-mxfp8"
 
-        本教程使用预构建 Docker 镜像，在 Ascend 950DT 上通过 vLLM-Ascend 部署 [GLM-5.3-Flash-w8a8-mxfp8](https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-Flash-w8a8-mxfp8) 并接入 UCM。
+        === "v0.34.0rc1"
 
-        <h3>1. 启动 Docker 容器</h2>
+            本教程使用预构建 Docker 镜像，在 Ascend 950DT 上通过 vLLM-Ascend 部署 [GLM-5.3-Flash-w8a8-mxfp8](https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-Flash-w8a8-mxfp8) 并接入 UCM。
 
-        将 `MODEL_PATH` 设为本地模型目录。[快速开始](../../quick_start/index.md#vllm-ascend)的选择器不列出 A5，因此 `IMAGE` 直接使用 UCM v0.11.0rc1 发布的 A5 **UCM 镜像**，在**宿主机**执行：
+            <h3>1. 启动 Docker 容器</h2>
 
-        ```bash
-        export MODEL_PATH=/data/weights/GLM-5.3-Flash-w8a8-mxfp8
-        export IMAGE=docker.io/unifiedcachemanager/vllm-ascend:v0.30.0-a5-ucm-0.11.0rc1
-        export CONTAINER_NAME=glm53flash-ucm-a5
+            在宿主机上设置本地权重目录和包含 UCM 与 vLLM-Ascend v0.34.0rc1 的 A5 镜像地址。
 
-        mkdir -p /data/ucm/cache /data/ucm/log
-        docker pull "$IMAGE"
+            ```bash
+            export MODEL_PATH=/data/weights/GLM-5.3-Flash-w8a8-mxfp8
+            export IMAGE='<A5 UCM image with vLLM-Ascend v0.34.0rc1>'
+            export CONTAINER_NAME=glm53flash-ucm-a5
 
-        docker run --rm -it \
-            --name "$CONTAINER_NAME" \
-            --network host \
-            --shm-size=1g \
-            -e ASCEND_VISIBLE_DEVICES=0-7 \
-            -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
-            -v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json \
-            -v /etc/hixlep/:/etc/hixlep/ \
-            -v /usr/local/sbin:/usr/local/sbin \
-            -v /lib/route.conf:/lib/route.conf \
-            -v "$MODEL_PATH:/data/weights/GLM-5.3-Flash-w8a8-mxfp8:ro" \
-            -v /data/ucm:/data/ucm \
-            -e ENABLE_UCM_PATCH=1 \
-            -e UCM_LOG_PATH=/data/ucm/log \
-            --workdir /workspace \
-            --entrypoint /bin/bash \
-            "$IMAGE"
-        ```
+            mkdir -p /data/ucm/cache /data/ucm/log
+            docker pull "$IMAGE"
 
-        该命令要求**宿主机**已安装 [Ascend Docker Runtime](https://docs.vllm.ai/projects/vllm-ascend-cn/zh-cn/latest/getting_started/installation.html#installation-ascend-docker-runtime)。它会读取 `ASCEND_VISIBLE_DEVICES`，挂载驱动并将选中的设备绑定到容器，因此无需手动映射 `/dev/davinci*` 设备。
+            docker run --rm -it \
+                --name "$CONTAINER_NAME" \
+                --network host \
+                --shm-size=1g \
+                -e ASCEND_VISIBLE_DEVICES=0-7 \
+                -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
+                -v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json \
+                -v /etc/hixlep/:/etc/hixlep/ \
+                -v /usr/local/sbin:/usr/local/sbin \
+                -v /lib/route.conf:/lib/route.conf \
+                -v "$MODEL_PATH:/data/weights/GLM-5.3-Flash-w8a8-mxfp8:ro" \
+                -v /data/ucm:/data/ucm \
+                -e ENABLE_UCM_PATCH=1 \
+                -e UCM_LOG_PATH=/data/ucm/log \
+                --workdir /workspace \
+                --entrypoint /bin/bash \
+                "$IMAGE"
+            ```
 
-        <h3>2. 配置 UCM</h2>
+            该命令要求**宿主机**已安装 [Ascend Docker Runtime](https://docs.vllm.ai/projects/vllm-ascend-cn/zh-cn/latest/getting_started/installation.html#installation-ascend-docker-runtime)。它会读取 `ASCEND_VISIBLE_DEVICES`，挂载驱动并将选中的设备绑定到容器，因此无需手动映射 `/dev/davinci*` 设备。
 
-        在**容器内**执行，创建 `/workspace/ucm_config_example.yaml`：
+            <h3>2. 配置 UCM</h2>
 
-        ```bash
-        cat > /workspace/ucm_config_example.yaml <<'EOF'
-        ucm_connectors:
-          - ucm_connector_name: "UcmPipelineStore"
-            ucm_connector_config:
-              store_pipeline: "Cache|Posix"
-              storage_backends: "/data/ucm/cache"
-              posix_capacity_gb: 10240
-              posix_io_engine: "psync"
-              posix_data_trans_concurrency: 32
-        EOF
-        ```
+            在**容器内**执行，创建 `/workspace/ucm_config_example.yaml`：
 
-        - `Cache|Posix` 通过主机内存传输 KV 数据，并将其持久化到 `/data/ucm/cache`。
-        - `posix_capacity_gb: 10240` 设置 UCM 可使用的文件系统容量（GiB），预计 KV 缓存用量达到约 70% 时开始垃圾回收。
-        - `posix_io_engine: "psync"` 使用同步 I/O 引擎，`posix_data_trans_concurrency: 32` 限制并发传输任务数。
+            ```bash
+            cat > /workspace/ucm_config_example.yaml <<'EOF'
+            ucm_connectors:
+              - ucm_connector_name: "UcmPipelineStore"
+                ucm_connector_config:
+                  store_pipeline: "Cache|Posix"
+                  storage_backends: "/data/ucm/cache"
+                  posix_capacity_gb: 10240
+                  posix_io_engine: "psync"
+                  posix_data_trans_concurrency: 32
+            EOF
+            ```
 
-        参数定义见[配置参数](../../../reference/config-parameters.md)。
+            - `Cache|Posix` 通过主机内存传输 KV 数据，并将其持久化到 `/data/ucm/cache`。
+            - `posix_capacity_gb: 10240` 设置 UCM 可使用的文件系统容量（GiB），预计 KV 缓存用量达到约 70% 时开始垃圾回收。
+            - `posix_io_engine: "psync"` 使用同步 I/O 引擎，`posix_data_trans_concurrency: 32` 限制并发传输任务数。
 
-        <h3>3. 启动在线服务</h3>
+            参数定义见[配置参数](../../../reference/config-parameters.md)。
 
-        采用 1P1D PD 分离部署，两个 950DT 节点：Prefill 为 1 个 PCP8/TP1 引擎，Decode 为 8 个 DP8/TP1 引擎（API 端口 8000-8007）。
+            <h3>3. 启动在线服务</h3>
 
-        服务参数参考 [vLLM-Ascend 官方指南](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/GLM5.3-Flash.html)。
+            采用 1P1D PD 分离部署，两个 950DT 节点：Prefill 为 1 个 PCP8/TP1 引擎，Decode 为 8 个 DP8/TP1 引擎（API 端口 8000-8007）。
 
-        **节点 P（Prefill）** - 在 Prefill 节点的容器内执行：
+            服务参数参考 [vLLM-Ascend 官方指南](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/GLM5.3-Flash.html)。
 
-        ```bash
-        nic_name="<NIC_NAME>"
-        local_ip="<PREFILL_NODE_IP>"
-        MODEL_PATH=/data/weights/GLM-5.3-Flash-w8a8-mxfp8
+            **节点 P（Prefill）** - 在 Prefill 节点的容器内执行：
 
-        export VLLM_USE_V2_MODEL_RUNNER=1
-        export HCCL_IF_IP=$local_ip
-        export GLOO_SOCKET_IFNAME=$nic_name
-        export TP_SOCKET_IFNAME=$nic_name
-        export HCCL_SOCKET_IFNAME=$nic_name
-        export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-        export HCCL_BUFFSIZE=3072
-        export HCCL_OP_EXPANSION_MODE="AIV"
-        export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
-        export ENABLE_UCM_PATCH=1
-        export UCM_LOG_PATH=/data/ucm/log
-        export UC_LOGGER_LEVEL=info
+            ```bash
+            nic_name="<NIC_NAME>"
+            local_ip="<PREFILL_NODE_IP>"
+            MODEL_PATH=/data/weights/GLM-5.3-Flash-w8a8-mxfp8
 
-        vllm serve "$MODEL_PATH" \
-          --host 0.0.0.0 \
-          --port 8000 \
-          --tensor-parallel-size 1 \
-          --prefill-context-parallel-size 8 \
-          --enable-expert-parallel \
-          --seed 1024 \
-          --served-model-name glm \
-          --safetensors-load-strategy prefetch \
-          --kv-cache-dtype fp8 \
-          --attention-config.indexer_kv_dtype fp8 \
-          --max-num-seqs 32 \
-          --max-model-len 1048576 \
-          --max-num-batched-tokens 32768 \
-          --trust-remote-code \
-          --quantization ascend \
-          --tool-call-parser glm47 \
-          --enable-auto-tool-choice \
-          --reasoning-parser glm47 \
-          --enable-prefix-caching \
-          --limit-mm-per-prompt '{"image": 7, "video": 0}' \
-          --gpu-memory-utilization 0.95 \
-          --enforce-eager \
-          --use-replayssm \
-          --speculative-config '{"num_speculative_tokens": 5, "method": "deepseek_mtp"}' \
-          --additional-config '{"enable_cpu_binding": true, "enable_fused_mc2": 2}' \
-          --kv-transfer-config '{
-              "kv_connector": "MultiConnector",
-              "kv_role": "kv_producer",
-              "engine_id": "0",
-              "kv_connector_extra_config": {
-                  "connectors": [
-                      {
-                          "kv_connector": "MooncakeConnectorV2",
-                          "kv_role": "kv_producer",
-                          "engine_id": "0",
-                          "kv_port": "30100",
-                          "kv_connector_extra_config": {
-                              "prefill": {"dp_size": 1, "tp_size": 1, "pcp_size": 8},
-                              "decode": {"dp_size": 8, "tp_size": 1, "pcp_size": 1}
+            export VLLM_USE_V2_MODEL_RUNNER=1
+            export HCCL_IF_IP=$local_ip
+            export GLOO_SOCKET_IFNAME=$nic_name
+            export TP_SOCKET_IFNAME=$nic_name
+            export HCCL_SOCKET_IFNAME=$nic_name
+            export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+            export HCCL_BUFFSIZE=3072
+            export HCCL_OP_EXPANSION_MODE="AIV"
+            export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+            export ENABLE_UCM_PATCH=1
+            export UCM_LOG_PATH=/data/ucm/log
+            export UC_LOGGER_LEVEL=info
+
+            vllm serve "$MODEL_PATH" \
+              --host 0.0.0.0 \
+              --port 8000 \
+              --tensor-parallel-size 1 \
+              --prefill-context-parallel-size 8 \
+              --enable-expert-parallel \
+              --seed 1024 \
+              --served-model-name glm \
+              --safetensors-load-strategy prefetch \
+              --kv-cache-dtype fp8 \
+              --attention-config.indexer_kv_dtype fp8 \
+              --max-num-seqs 32 \
+              --max-model-len 1048576 \
+              --max-num-batched-tokens 32768 \
+              --trust-remote-code \
+              --quantization ascend \
+              --tool-call-parser glm47 \
+              --enable-auto-tool-choice \
+              --reasoning-parser glm47 \
+              --enable-prefix-caching \
+              --limit-mm-per-prompt '{"image": 7, "video": 0}' \
+              --gpu-memory-utilization 0.95 \
+              --enforce-eager \
+              --use-replayssm \
+              --speculative-config '{"num_speculative_tokens": 5, "method": "deepseek_mtp"}' \
+              --additional-config '{"enable_cpu_binding": true, "enable_fused_mc2": 2}' \
+              --kv-transfer-config '{
+                  "kv_connector": "MultiConnector",
+                  "kv_role": "kv_producer",
+                  "engine_id": "0",
+                  "kv_connector_extra_config": {
+                      "connectors": [
+                          {
+                              "kv_connector": "MooncakeConnectorV2",
+                              "kv_role": "kv_producer",
+                              "engine_id": "0",
+                              "kv_port": "30100",
+                              "kv_connector_extra_config": {
+                                  "prefill": {"dp_size": 1, "tp_size": 1, "pcp_size": 8},
+                                  "decode": {"dp_size": 8, "tp_size": 1, "pcp_size": 1}
+                              }
+                          },
+                          {
+                              "kv_connector": "UCMConnector",
+                              "kv_role": "kv_both",
+                              "kv_connector_module_path": "ucm.integration.vllm.ucm_connector",
+                              "kv_connector_extra_config": {
+                                  "UCM_CONFIG_FILE": "/workspace/ucm_config_example.yaml"
+                              }
                           }
-                      },
-                      {
-                          "kv_connector": "UCMConnector",
-                          "kv_role": "kv_both",
-                          "kv_connector_module_path": "ucm.integration.vllm.ucm_connector",
-                          "kv_connector_extra_config": {
-                              "UCM_CONFIG_FILE": "/workspace/ucm_config_example.yaml"
-                          }
-                      }
-                  ]
-              }
-          }'
-        ```
+                      ]
+                  }
+              }'
+            ```
 
-        **节点 D（Decode）** - 在 Decode 节点的容器内执行：
+            **节点 D（Decode）** - 在 Decode 节点的容器内执行：
 
-        ```bash
-        set -e
-        nic_name="<NIC_NAME>"
-        local_ip="<DECODE_NODE_IP>"
-        MODEL_PATH=/data/weights/GLM-5.3-Flash-w8a8-mxfp8
+            ```bash
+            set -e
+            nic_name="<NIC_NAME>"
+            local_ip="<DECODE_NODE_IP>"
+            MODEL_PATH=/data/weights/GLM-5.3-Flash-w8a8-mxfp8
 
-        export VLLM_USE_V2_MODEL_RUNNER=1
-        export HCCL_IF_IP=$local_ip
-        export GLOO_SOCKET_IFNAME=$nic_name
-        export TP_SOCKET_IFNAME=$nic_name
-        export HCCL_SOCKET_IFNAME=$nic_name
-        export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-        export HCCL_BUFFSIZE=2048
-        export HCCL_OP_EXPANSION_MODE="AIV"
+            export VLLM_USE_V2_MODEL_RUNNER=1
+            export HCCL_IF_IP=$local_ip
+            export GLOO_SOCKET_IFNAME=$nic_name
+            export TP_SOCKET_IFNAME=$nic_name
+            export HCCL_SOCKET_IFNAME=$nic_name
+            export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+            export HCCL_BUFFSIZE=2048
+            export HCCL_OP_EXPANSION_MODE="AIV"
 
-        for local_rank in 0 1 2 3 4 5 6 7; do
-          export ASCEND_RT_VISIBLE_DEVICES="$local_rank"
-          vllm serve "$MODEL_PATH" \
-            --host 0.0.0.0 \
-            --port "$((8000 + local_rank))" \
-            --data-parallel-size 8 \
-            --data-parallel-rank "$local_rank" \
-            --data-parallel-address "$local_ip" \
-            --data-parallel-rpc-port 12325 \
-            --tensor-parallel-size 1 \
-            --prefill-context-parallel-size 1 \
-            --enable-expert-parallel \
-            --seed 1024 \
-            --served-model-name glm \
-            --safetensors-load-strategy prefetch \
-            --kv-cache-dtype fp8 \
-            --attention-config.indexer_kv_dtype fp8 \
-            --max-num-seqs 60 \
-            --max-model-len 1048576 \
-            --max-num-batched-tokens 360 \
-            --trust-remote-code \
-            --quantization ascend \
-            --tool-call-parser glm47 \
-            --enable-auto-tool-choice \
-            --reasoning-parser glm47 \
-            --enable-prefix-caching \
-            --limit-mm-per-prompt '{"image": 7, "video": 0}' \
-            --gpu-memory-utilization 0.95 \
-            --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
-            --use-replayssm \
-            --speculative-config '{"num_speculative_tokens": 5, "method": "deepseek_mtp"}' \
-            --additional-config '{"enable_fused_mc2": 0, "multistream_overlap_shared_expert": true, "scheduler_config": {"recompute_scheduler_enable": true}, "ascend_compilation_config": {"enable_npugraph_ex": true, "enable_static_kernel": false, "enable_super_kernel": false}}' \
-            --kv-transfer-config '{
-                "kv_connector": "MooncakeConnectorV2",
-                "kv_role": "kv_consumer",
-                "engine_id": "1",
-                "kv_port": "30800",
-                "kv_connector_extra_config": {
-                    "prefill": {"dp_size": 1, "tp_size": 1, "pcp_size": 8},
-                    "decode": {"dp_size": 8, "tp_size": 1, "pcp_size": 1}
-                }
-            }' &
-          sleep 3
-        done
-        wait
-        ```
-
-        **PD 代理** - 待所有端点就绪后，启动负载均衡代理：
-
-        ```bash
-        P0_IP="<PREFILL_NODE_IP>"
-        D0_IP="<DECODE_NODE_IP>"
-
-        python3 /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py \
-            --host 0.0.0.0 --port 8000 \
-            --prefiller-hosts "$P0_IP" --prefiller-ports 8000 \
-            --decoder-hosts "$D0_IP" "$D0_IP" "$D0_IP" "$D0_IP" "$D0_IP" "$D0_IP" "$D0_IP" "$D0_IP" \
-            --decoder-ports 8000 8001 8002 8003 8004 8005 8006 8007
-        ```
-
-        Prefill 侧通过 `MultiConnector` 将 `UCMConnector` 与 `MooncakeConnectorV2` 串联。请求统一走 `<PROXY_IP>:8000` 的代理。
-
-
-        `--kv-transfer-config` 用于将 vLLM 接入 UCM，并指定上一步创建的配置文件：
-
-        | 字段 | 作用 |
-        | --- | --- |
-        | `kv_connector` | 选择 `UCMConnector`。 |
-        | `kv_connector_module_path` | 指定 Connector 模块：`ucm.integration.vllm.ucm_connector`。 |
-        | `kv_role` | `kv_both` 同时启用缓存加载和保存。 |
-        | `kv_connector_extra_config.UCM_CONFIG_FILE` | 指向 `/workspace/ucm_config_example.yaml`。 |
-
-        <h3>4. 调用 API</h3>
-
-        待 Prefill、Decode 与代理就绪后，在**第二个宿主机终端**执行：
-
-        ```bash
-        export SERVICE_URL="http://<PROXY_IP>:8000"
-
-        curl --fail "$SERVICE_URL/v1/models"
-
-        curl --fail-with-body "$SERVICE_URL/v1/chat/completions" \
-            -H 'Content-Type: application/json' \
-            -d '{
-                "model": "glm",
-                "messages": [
-                    {
-                        "role": "user",
-                        "content": "Explain the role of KV cache in large language model inference."
+            for local_rank in 0 1 2 3 4 5 6 7; do
+              export ASCEND_RT_VISIBLE_DEVICES="$local_rank"
+              vllm serve "$MODEL_PATH" \
+                --host 0.0.0.0 \
+                --port "$((8000 + local_rank))" \
+                --data-parallel-size 8 \
+                --data-parallel-rank "$local_rank" \
+                --data-parallel-address "$local_ip" \
+                --data-parallel-rpc-port 12325 \
+                --tensor-parallel-size 1 \
+                --prefill-context-parallel-size 1 \
+                --enable-expert-parallel \
+                --seed 1024 \
+                --served-model-name glm \
+                --safetensors-load-strategy prefetch \
+                --kv-cache-dtype fp8 \
+                --attention-config.indexer_kv_dtype fp8 \
+                --max-num-seqs 60 \
+                --max-model-len 1048576 \
+                --max-num-batched-tokens 360 \
+                --trust-remote-code \
+                --quantization ascend \
+                --tool-call-parser glm47 \
+                --enable-auto-tool-choice \
+                --reasoning-parser glm47 \
+                --enable-prefix-caching \
+                --limit-mm-per-prompt '{"image": 7, "video": 0}' \
+                --gpu-memory-utilization 0.95 \
+                --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
+                --use-replayssm \
+                --speculative-config '{"num_speculative_tokens": 5, "method": "deepseek_mtp"}' \
+                --additional-config '{"enable_fused_mc2": 0, "multistream_overlap_shared_expert": true, "scheduler_config": {"recompute_scheduler_enable": true}, "ascend_compilation_config": {"enable_npugraph_ex": true, "enable_static_kernel": false, "enable_super_kernel": false}}' \
+                --kv-transfer-config '{
+                    "kv_connector": "MooncakeConnectorV2",
+                    "kv_role": "kv_consumer",
+                    "engine_id": "1",
+                    "kv_port": "30800",
+                    "kv_connector_extra_config": {
+                        "prefill": {"dp_size": 1, "tp_size": 1, "pcp_size": 8},
+                        "decode": {"dp_size": 8, "tp_size": 1, "pcp_size": 1}
                     }
-                ],
-                "max_completion_tokens": 1024,
-                "temperature": 0
-            }'
-        ```
+                }' &
+              sleep 3
+            done
+            wait
+            ```
 
-        预期返回 HTTP 200，模型列表包含 `glm`，Chat Completions 响应包含 `choices` 字段。
+            **PD 代理** - 待所有端点就绪后，启动负载均衡代理：
 
-        <h3>5. 性能测试数据</h3>
+            ```bash
+            P0_IP="<PREFILL_NODE_IP>"
+            D0_IP="<DECODE_NODE_IP>"
 
-        - 来源：双方　｜　测试点：6 条
-        - 镜像 v0.30.0：基线 v0.10.0 ｜ 部署 双机1P1D ｜ 6 条
+            python3 /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py \
+                --host 0.0.0.0 --port 8000 \
+                --prefiller-hosts "$P0_IP" --prefiller-ports 8000 \
+                --decoder-hosts "$D0_IP" "$D0_IP" "$D0_IP" "$D0_IP" "$D0_IP" "$D0_IP" "$D0_IP" "$D0_IP" \
+                --decoder-ports 8000 8001 8002 8003 8004 8005 8006 8007
+            ```
 
-        **镜像 v0.30.0**
+            Prefill 侧通过 `MultiConnector` 将 `UCMConnector` 与 `MooncakeConnectorV2` 串联。请求统一走 `<PROXY_IP>:8000` 的代理。
 
-        | 输入 | 输出 | 请求 | 并发 | TTFT基线(ms) | TTFT-UCM(ms) | TTFT提升 | TPOT基线(ms) | TPOT-UCM(ms) | TPOT提升 | 吞吐基线(TPS) | 吞吐UCM(TPS) | 吞吐提升 |
-        |---|---|---|---|---|---|---|---|---|---|---|---|---|
-        | 32768 | 512 | 10 | 200 | 2,021.8 | 2,253.1 | -11.4% | 73.10 | 82.80 | -13.3% | 446.8 | 404.3 | -9.5% |
-        | 32768 | 512 | 200 | 200 | 234,498.2 | 68,802.4 | +70.7% | 307.20 | 122.70 | +60.1% | 746.5 | 1,710.1 | +129.1% |
-        | 65536 | 512 | 15 | 128 | 5,883.1 | 6,083.5 | -3.4% | 106.90 | 114.60 | -7.2% | 850.3 | 838.5 | -1.4% |
-        | 65536 | 512 | 100 | 128 | 243,516.5 | 70,372.6 | +71.1% | 352.60 | 134.10 | +62.0% | 711.7 | 1,845.6 | +159.3% |
-        | 131072 | 512 | 5 | 64 | 4,239.2 | 4,486.2 | -5.8% | 83.00 | 77.30 | +6.9% | 803.8 | 794.1 | -1.2% |
-        | 131072 | 512 | 64 | 64 | 300,092.8 | 92,200.7 | +69.3% | 338.50 | 140.90 | +58.4% | 784.0 | 1,970.9 | +151.4% |
+
+            `--kv-transfer-config` 用于将 vLLM 接入 UCM，并指定上一步创建的配置文件：
+
+            | 字段 | 作用 |
+            | --- | --- |
+            | `kv_connector` | 选择 `UCMConnector`。 |
+            | `kv_connector_module_path` | 指定 Connector 模块：`ucm.integration.vllm.ucm_connector`。 |
+            | `kv_role` | `kv_both` 同时启用缓存加载和保存。 |
+            | `kv_connector_extra_config.UCM_CONFIG_FILE` | 指向 `/workspace/ucm_config_example.yaml`。 |
+
+            <h3>4. 调用 API</h3>
+
+            待 Prefill、Decode 与代理就绪后，在**第二个宿主机终端**执行：
+
+            ```bash
+            export SERVICE_URL="http://<PROXY_IP>:8000"
+
+            curl --fail "$SERVICE_URL/v1/models"
+
+            curl --fail-with-body "$SERVICE_URL/v1/chat/completions" \
+                -H 'Content-Type: application/json' \
+                -d '{
+                    "model": "glm",
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": "Explain the role of KV cache in large language model inference."
+                        }
+                    ],
+                    "max_completion_tokens": 1024,
+                    "temperature": 0
+                }'
+            ```
+
+            预期返回 HTTP 200，模型列表包含 `glm`，Chat Completions 响应包含 `choices` 字段。
+
+            <h3>5. 性能测试数据</h3>
+
+            - 来源：双方　｜　测试点：6 条
+            - 镜像 v0.30.0：基线 v0.10.0 ｜ 部署 双机1P1D ｜ 6 条
+
+            **镜像 v0.30.0**
+
+            | 输入 | 输出 | 请求 | 并发 | TTFT基线(ms) | TTFT-UCM(ms) | TTFT提升 | TPOT基线(ms) | TPOT-UCM(ms) | TPOT提升 | 吞吐基线(TPS) | 吞吐UCM(TPS) | 吞吐提升 |
+            |---|---|---|---|---|---|---|---|---|---|---|---|---|
+            | 32768 | 512 | 10 | 200 | 2,021.8 | 2,253.1 | -11.4% | 73.10 | 82.80 | -13.3% | 446.8 | 404.3 | -9.5% |
+            | 32768 | 512 | 200 | 200 | 234,498.2 | 68,802.4 | +70.7% | 307.20 | 122.70 | +60.1% | 746.5 | 1,710.1 | +129.1% |
+            | 65536 | 512 | 15 | 128 | 5,883.1 | 6,083.5 | -3.4% | 106.90 | 114.60 | -7.2% | 850.3 | 838.5 | -1.4% |
+            | 65536 | 512 | 100 | 128 | 243,516.5 | 70,372.6 | +71.1% | 352.60 | 134.10 | +62.0% | 711.7 | 1,845.6 | +159.3% |
+            | 131072 | 512 | 5 | 64 | 4,239.2 | 4,486.2 | -5.8% | 83.00 | 77.30 | +6.9% | 803.8 | 794.1 | -1.2% |
+            | 131072 | 512 | 64 | 64 | 300,092.8 | 92,200.7 | +69.3% | 338.50 | 140.90 | +58.4% | 784.0 | 1,970.9 | +151.4% |
+
+        === "v0.35.0rc1"
+
+            <span id="a5-glm-5-3-flash-w8a8-mxfp8-v0350rc1"></span>
+
+            在单机 8 卡 Ascend A5（950PR 或 950DT）上部署 `GLM-5.3-Flash-w8a8-mxfp8`，采用 TP8 + EP。服务名为 `glm`。
+
+            <h3>1. 启动 Docker 容器</h3>
+
+            在安装了 Ascend Docker Runtime 的宿主机上，将 `MODEL_PATH` 设为本地权重目录，将 `IMAGE` 替换为包含 UCM 和 vLLM-Ascend v0.35.0rc1 的 A5 镜像地址。
+
+            ```bash
+            export MODEL_PATH=/data/weights/GLM-5.3-Flash-w8a8-mxfp8
+            export IMAGE='<A5 UCM image with vLLM-Ascend v0.35.0rc1>'
+            export CONTAINER_NAME=a5-glm-5-3-flash-w8a8-mxfp8-v0350rc1
+
+            mkdir -p /data/ucm/cache /data/ucm/log
+            docker pull "$IMAGE"
+
+            docker run --rm -it \
+                --name "$CONTAINER_NAME" \
+                --network host \
+                --shm-size=512g \
+                -e ASCEND_VISIBLE_DEVICES=0-7 \
+                -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
+                -v /usr/local/sbin:/usr/local/sbin \
+                -v /usr/local/sbin/npu-smi:/usr/local/sbin/npu-smi \
+                -v "$MODEL_PATH:/share/models/GLM-5.3-Flash-w8a8-mxfp8:ro" \
+                -v /data/ucm:/data/ucm \
+                -e ENABLE_UCM_PATCH=1 \
+                -e UCM_LOG_PATH=/data/ucm/log \
+                --workdir /workspace \
+                --entrypoint /bin/bash \
+                "$IMAGE"
+            ```
+
+            <h3>2. 配置 UCM</h3>
+
+            在容器内创建配置文件，按缓存盘可用空间调整 `posix_capacity_gb`。
+
+            ```bash
+            cat > /workspace/ucm_config.yaml <<'EOF'
+            ucm_connectors:
+              - ucm_connector_name: "UcmPipelineStore"
+                ucm_connector_config:
+                  store_pipeline: "Cache|Posix"
+                  storage_backends: "/data/ucm/cache"
+                  posix_capacity_gb: 10240
+                  posix_io_engine: "psync"
+                  posix_data_trans_concurrency: 32
+            EOF
+            ```
+
+            <h3>3. 启动在线服务</h3>
+
+            在同一容器内执行以下命令。
+
+            ```bash
+            LOG_FILE="/workspace/vllm_glm53f_$(date +%Y%m%d_%H%M%S).log"
+
+            export ENABLE_UCM_PATCH=1
+            export VLLM_SERVER_DEV_MODE=1
+            export VLLM_USE_V2_MODEL_RUNNER=1
+            export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+            export HCCL_BUFFSIZE=1024
+
+            vllm serve /share/models/GLM-5.3-Flash-w8a8-mxfp8 \
+              --host 0.0.0.0 \
+              --port 8000 \
+              --data-parallel-size 1 \
+              --tensor-parallel-size 8 \
+              --enable-expert-parallel \
+              --seed 1024 \
+              --quantization ascend \
+              --kv-cache-dtype fp8 \
+              --served-model-name glm \
+              --max-num-seqs 32 \
+              --max-model-len 132096 \
+              --max-num-batched-tokens 8192 \
+              --trust-remote-code \
+              --gpu-memory-utilization 0.9 \
+              --limit-mm-per-prompt '{"image":1,"video":0}' \
+              --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1,2,4,8,16,32,64,96,128]}' \
+              --speculative-config '{"num_speculative_tokens": 3, "method": "deepseek_mtp", "enforce_eager": true}' \
+              --kv-transfer-config \
+                '{
+                    "kv_connector": "UCMConnector",
+                    "kv_connector_module_path": "ucm.integration.vllm.ucm_connector",
+                    "kv_role": "kv_both",
+                    "kv_connector_extra_config": {
+                            "UCM_CONFIG_FILE":"/workspace/ucm_config.yaml"
+                    }
+                }' \
+                2>&1 | tee "$LOG_FILE"
+            ```
+
+            <h3>4. 调用 API</h3>
+
+            服务就绪后，在宿主机另开终端，检查服务状态并发送请求。
+
+            ```bash
+            curl --fail http://127.0.0.1:8000/health
+            curl --fail-with-body http://127.0.0.1:8000/v1/chat/completions \
+                -H 'Content-Type: application/json' \
+                -d '{
+                    "model": "glm",
+                    "messages": [{"role": "user", "content": "Explain KV cache reuse."}],
+                    "max_completion_tokens": 1024,
+                    "temperature": 0
+                }'
+            ```
+
+            响应应包含 `choices`。按[验证外部缓存](../../observability/verify-cache.md)检查 UCM 命中。
 
     === "GLM-5.3-W8A8C8-mxfp8"
 
