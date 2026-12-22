@@ -152,12 +152,12 @@
       },
       {"name": "Kimi-K3", "status": {"vllm-ascend": "supported"}, "parallel": ["dp", "tp", "pp", "pcp", "dcp"], "devices": ["950dt"],
         "versions": {
-          "vllm-ascend": [{"version": "0.34.0rc1"}]
+          "vllm-ascend": [{"version": "0.34.0rc1", "href": "../model-tour/vllm/kimi/#950dt-kimi-k3"}]
         }
       },
       {"name": "Kimi-K3.1-Pro", "status": {"vllm-ascend": "supported"}, "parallel": ["dp", "tp", "pp", "pcp", "dcp"], "devices": ["950dt"],
         "versions": {
-          "vllm-ascend": [{"version": "0.34.0rc1"}]
+          "vllm-ascend": [{"version": "0.34.0rc1", "href": "../model-tour/vllm/kimi/#950dt-kimi-k3-1-pro"}]
         }
       }
     ]
