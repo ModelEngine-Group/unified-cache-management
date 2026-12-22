@@ -81,7 +81,21 @@ def _load_hma_methods(names):
             "FAWAPendingLoad",
         )
     ]
-    module = ast.Module(body=helpers + nodes, type_ignores=[])
+    ucm_tree = ast.parse(UCM_PATH.read_text(encoding="utf-8-sig"))
+    ucm_helpers = [
+        n for n in ucm_tree.body if getattr(n, "name", None) == "_iter_cached_reqs"
+    ]
+    module = ast.Module(
+        body=[
+            ast.ImportFrom(
+                module="__future__", names=[ast.alias(name="annotations")], level=0
+            ),
+            *ucm_helpers,
+            *helpers,
+            *nodes,
+        ],
+        type_ignores=[],
+    )
     ast.fix_missing_locations(module)
 
     class GroupMeta:
@@ -1066,7 +1080,7 @@ class UCMV41CompatibilityTest(unittest.TestCase):
         for marker in (
             b"kv_layout=v41_packed_v3",
             b"ascend_v41_page_transfer=v1",
-            b"transfer_layout=v4",
+            b"transfer_layout=v5",
             b"placement=",
         ):
             self.assertIn(marker, explicit.meta_bytes)
@@ -1118,9 +1132,30 @@ class UCMV41CompatibilityTest(unittest.TestCase):
         spec.state_content_size_bytes = 528
         self.assertNotEqual(fingerprint, hasher(_hash_config(), kv_config).meta_bytes)
         spec.state_content_size_bytes = 584
-        spec.prefix_replay_tokens = 128
-        self.assertNotEqual(fingerprint, hasher(_hash_config(), kv_config).meta_bytes)
-        spec.prefix_replay_tokens = 0
+        # Bounded replay on SWA must not change the persistent FA hash namespace
+        # so a bounded-replay Prefill node hits FA blocks dumped by a non-replay
+        # Decode node.
+        swa_spec = types.SimpleNamespace(
+            block_size=64,
+            tokens_per_state=1,
+            state_content_size_bytes=584,
+            sliding_window=2048,
+            prefix_cacheable=True,
+            prefix_replay_tokens=0,
+        )
+        swa_group = types.SimpleNamespace(kv_cache_spec=swa_spec, layer_names=("swa0",))
+        kv_with_swa = types.SimpleNamespace(
+            kv_cache_groups=[group, swa_group],
+            kv_cache_tensors=[
+                types.SimpleNamespace(
+                    layers=["swa0"], layer_stride=16384, block_stride=16384, offset=0
+                )
+            ],
+        )
+        self.assertEqual(fingerprint, hasher(_hash_config(), kv_with_swa).meta_bytes)
+        swa_spec.prefix_cacheable = False
+        swa_spec.prefix_replay_tokens = 128
+        self.assertEqual(fingerprint, hasher(_hash_config(), kv_with_swa).meta_bytes)
         kv_config.kv_cache_tensors = [
             types.SimpleNamespace(
                 layers=["l0"], layer_stride=37440, block_stride=37440, offset=0
@@ -1171,7 +1206,7 @@ class UCMV41CompatibilityTest(unittest.TestCase):
             "deepseek:1:bfloat16:0:sfa_c8=0:li_c8=0:dcp=1:layout=test-layout"
             ":kv_layout=v41_packed_v3:cache_dtype=fp8_ds_mla:block_size=64"
             ":compress_ratios=1,2"
-            ":transfer_layout=v4:((64, True, 0, True, "
+            ":transfer_layout=v5:((64, "
             "(('l0', 2, 584, 'uint8', 'fp8'),)),)"
         )
         meta = namespace["_build_v41_hash_meta"](config, 0, kv_config)
@@ -1866,9 +1901,10 @@ class UCMV41CompatibilityTest(unittest.TestCase):
                         lookup_on_prefix=lambda _store, keys: len(keys) - 1
                     ),
                     _get_connector_metadata=lambda: types.SimpleNamespace(
-                        request_meta={"req": request}
+                        request_meta={"req": request}, dump_batch_id=None
                     ),
-                    _poll_completed_dump_tasks=lambda: None,
+                    _reap_dump_batches=lambda: None,
+                    _register_dump_batch=lambda *_args, **_kwargs: None,
                     _get_mla_dump_slice=lambda start, rank=rank, size=tp_size: slice(
                         (rank - start) % size, None, size
                     ),
@@ -1880,7 +1916,7 @@ class UCMV41CompatibilityTest(unittest.TestCase):
                     dump_owner_size=tp_size,
                     dump_owner_rank=rank,
                     _async_dump_req_ids=set(),
-                    tp_dump_tasks={},
+                    _dump_batches=[],
                     file_size={"FA": 4096, "WA": 0},
                 )
                 self.assertIsNone(methods["_create_wa_store"](connector, None))
@@ -1898,8 +1934,12 @@ class UCMV41CompatibilityTest(unittest.TestCase):
                 "_slice_group_block_ids",
             }
         )
-        methods["UCMFAWAConnectorMetadata"] = lambda requests, preempted: (
-            types.SimpleNamespace(request_meta=requests, preempted_req_ids=preempted)
+        methods["UCMFAWAConnectorMetadata"] = (
+            lambda requests, preempted, dump_batch_id=None: types.SimpleNamespace(
+                request_meta=requests,
+                preempted_req_ids=preempted,
+                dump_batch_id=dump_batch_id,
+            )
         )
         request = types.SimpleNamespace(
             ucm_block_ids=[bytes([i]) for i in range(8)],
@@ -1914,6 +1954,14 @@ class UCMV41CompatibilityTest(unittest.TestCase):
             _pending_async_load_dispatches={},
             _async_load_req_ids=set(),
             _async_dump_req_ids=set(),
+            _pin_dump_blocks=lambda *_: None,
+            _record_meta_preemptions=lambda out, **_kw: (
+                set(out.preempted_req_ids or ()),
+                set(),
+            ),
+            _retire_finished_req_id=lambda *_args: None,
+            _should_defer_decode_dump=lambda *_: False,
+            _update_decode_dump_cooldown=lambda *_: None,
             hash_block_size=64,
             transient_group_ids={1},
             window_group_ids=[],
@@ -1950,10 +1998,13 @@ class UCMV41CompatibilityTest(unittest.TestCase):
                 resumed_req_ids=set(),
                 num_computed_tokens=[computed],
             )
-            dispatch = methods["build_connector_meta"](connector, output).request_meta[
-                "req"
-            ]
-            self.assertEqual(dispatch.dump_keys, expected)
+            request_meta = methods["build_connector_meta"](
+                connector, output
+            ).request_meta
+            if expected:
+                self.assertEqual(request_meta["req"].dump_keys, expected)
+            else:
+                self.assertNotIn("req", request_meta)
             self.assertEqual(request.token_processed, computed + 64)
 
     def test_async_resume_uses_full_snapshot_then_appends_cached_blocks(self):
@@ -1965,8 +2016,12 @@ class UCMV41CompatibilityTest(unittest.TestCase):
                 "_slice_group_block_ids",
             }
         )
-        methods["UCMFAWAConnectorMetadata"] = lambda requests, preempted: (
-            types.SimpleNamespace(request_meta=requests, preempted_req_ids=preempted)
+        methods["UCMFAWAConnectorMetadata"] = (
+            lambda requests, preempted, dump_batch_id=None: types.SimpleNamespace(
+                request_meta=requests,
+                preempted_req_ids=preempted,
+                dump_batch_id=dump_batch_id,
+            )
         )
         for block_wise in (False, True):
             with self.subTest(block_wise=block_wise):
@@ -1984,8 +2039,16 @@ class UCMV41CompatibilityTest(unittest.TestCase):
                     _async_load_req_ids=set(),
                     use_prefetch=True,
                     _async_dump_req_ids=set(),
+                    _pin_dump_blocks=lambda *_: None,
                     hash_block_size=64,
                     transient_group_ids=set(),
+                    _record_meta_preemptions=lambda out, **_kw: (
+                        set(out.preempted_req_ids or ()),
+                        set(),
+                    ),
+                    _retire_finished_req_id=lambda *_args: None,
+                    _should_defer_decode_dump=lambda *_: False,
+                    _update_decode_dump_cooldown=lambda *_: None,
                     window_group_ids=[1],
                     group_metas={
                         0: types.SimpleNamespace(token_block_size=64),

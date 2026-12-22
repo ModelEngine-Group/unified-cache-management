@@ -655,6 +655,14 @@ _CONNECTOR_COUNTER_METRICS = [
         "connector_dump_wait_errors_total",
         "Number of connector dump wait failures",
     ),
+    (
+        "connector_dump_pinned_blocks_total",
+        "Number of vLLM KV cache blocks pinned while async dumps are in flight",
+    ),
+    (
+        "connector_dump_unpinned_blocks_total",
+        "Number of vLLM KV cache blocks unpinned after async dumps complete",
+    ),
     # -- Multimodal Encoder Cache (EC) connector observability ----------------
     # Exported exclusively by UCMECPromMetrics to avoid duplicate registration
     # when UCMConnector (KV) and UCMECConnector (EC) coexist in one process.
