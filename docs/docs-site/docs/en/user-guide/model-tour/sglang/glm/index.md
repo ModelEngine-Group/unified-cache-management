@@ -114,6 +114,7 @@
               --host 0.0.0.0 \
               --port 7800 \
               --enable-hierarchical-cache \
+              --hicache-ratio 2.0 \
               --hicache-mem-layout page_first \
               --hicache-write-policy write_through \
               --hicache-storage-backend dynamic \
@@ -126,6 +127,8 @@
                 "kv_connector_extra_config": {"UCM_CONFIG_FILE": "/workspace/ucm_hicache.yaml"}
               }'
             ```
+
+            `--hicache-ratio 2.0` sets the host KV cache pool to twice the size of the device KV cache pool. Adjust the ratio to fit available host memory. Setting `--hicache-size` in GB per rank overrides the ratio. See [SGLang HiCache sizing](https://docs.sglang.io/docs/advanced_features/hicache_design#related-parameters).
 
             `--hicache-storage-backend-extra-config` connects HiCache to UCM using the configuration file from the previous step.
 
