@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 """Export the byte layout of vLLM KV caches after Posix Store setup."""
 
 import hashlib

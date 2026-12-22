@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 """Layout of each Store V2 object for replicated DSA/DeepSeek V4 and Mamba.
 
 Object fragments are ordered by logical layer, pool, component and physical

@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 """Pure chunk-window and block-table planning for FA, WA and State groups."""
 
 from __future__ import annotations

@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 """Wire data structures exchanged between ConnectorScheduler and ConnectorWorker."""
 
 from __future__ import annotations

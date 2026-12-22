@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 """Registered HBM geometry and block/layer addressing, without chunk rules.
 
 Each column describes a physical segment. StoreLayout chooses token ranges,
