@@ -37,38 +37,26 @@ def _request_has_extra_hash_semantics(request: "Request") -> bool:
     )
 
 
-def _validate_request_hash_semantics(request: "Request") -> None:
-    if generate_block_hash_extra_keys is None and _request_has_extra_hash_semantics(
-        request
-    ):
-        raise RequestHashError(
-            "The installed vLLM does not expose "
-            "generate_block_hash_extra_keys(), but this request contains "
-            "KV-affecting semantics beyond token IDs."
+def _validate_request_hash_semantics(
+    request: "Request", num_hash_lookahead_tokens: int = 0
+) -> None:
+    if not _request_has_extra_hash_semantics(request):
+        return
+    helper = (
+        generate_lookahead_block_hash_extra_keys
+        if num_hash_lookahead_tokens
+        else generate_block_hash_extra_keys
+    )
+    if helper is None:
+        name = (
+            "generate_lookahead_block_hash_extra_keys"
+            if num_hash_lookahead_tokens
+            else "generate_block_hash_extra_keys"
         )
-
-
-def _generate_extra_keys(
-    request: "Request",
-    start_token_idx: int,
-    end_token_idx: int,
-    start_mm_idx: int,
-) -> tuple[tuple[Any, ...] | None, int]:
-    if generate_block_hash_extra_keys is None:
-        return None, start_mm_idx
-
-    try:
-        return generate_block_hash_extra_keys(
-            request,
-            start_token_idx,
-            end_token_idx,
-            start_mm_idx,
-        )
-    except Exception as exc:
         raise RequestHashError(
-            "Failed to generate vLLM block hash extra keys for UCM: "
-            f"{type(exc).__name__}: {exc}"
-        ) from exc
+            f"The installed vLLM does not expose {name}(), "
+            "but this request contains KV-affecting semantics beyond token IDs."
+        )
 
 
 def _generate_extra_keys_with_lookahead(
@@ -78,28 +66,27 @@ def _generate_extra_keys_with_lookahead(
     start_mm_idx: int,
     num_hash_lookahead_tokens: int,
 ) -> tuple[tuple[Any, ...] | None, int]:
-    """Extra keys for one block, covering the drafter's lookahead tokens.
+    """Include the drafter's lookahead tokens in both full and partial keys."""
+    try:
+        if not num_hash_lookahead_tokens:
+            if generate_block_hash_extra_keys is None:
+                return None, start_mm_idx
+            return generate_block_hash_extra_keys(
+                request, start_token_idx, end_token_idx, start_mm_idx
+            )
 
-    A block's hash only proves the drafter's KV at its last position once the
-    tokens that position reads ahead are part of it, which is what lets vLLM
-    reuse the trailing block instead of dropping it. Falls back to the plain
-    block keys when lookahead hashing is off or the installed vLLM lacks it.
-    """
-    if (
-        not num_hash_lookahead_tokens
-        or generate_lookahead_block_hash_extra_keys is None
-    ):
-        return _generate_extra_keys(
-            request, start_token_idx, end_token_idx, start_mm_idx
-        )
-    hash_end_token_idx = end_token_idx + num_hash_lookahead_tokens
-    extra_keys, mm_idx = generate_lookahead_block_hash_extra_keys(
-        request, start_token_idx, end_token_idx, hash_end_token_idx, start_mm_idx
-    )
-    return (
-        (extra_keys, *request.all_token_ids[end_token_idx:hash_end_token_idx]),
-        mm_idx,
-    )
+        hash_end = end_token_idx + num_hash_lookahead_tokens
+        extra_keys, mm_idx = None, start_mm_idx
+        if generate_lookahead_block_hash_extra_keys is not None:
+            extra_keys, mm_idx = generate_lookahead_block_hash_extra_keys(
+                request, start_token_idx, end_token_idx, hash_end, start_mm_idx
+            )
+        return (extra_keys, *request.all_token_ids[end_token_idx:hash_end]), mm_idx
+    except Exception as exc:
+        raise RequestHashError(
+            "Failed to generate vLLM block hash extra keys for UCM: "
+            f"{type(exc).__name__}: {exc}"
+        ) from exc
 
 
 def _collect_layout_classes() -> list[type]:
@@ -196,7 +183,7 @@ class RequestHasher:
                 f"end_token={end_token} exceeds request length={len(token_ids)} "
                 f"minus num_hash_lookahead_tokens={lookahead}."
             )
-        _validate_request_hash_semantics(request)
+        _validate_request_hash_semantics(request, lookahead)
 
         parent = parent_hash
         curr_mm_idx = 0
@@ -221,43 +208,101 @@ class RequestHasher:
         self,
         block_size: int,
         initial_hash: bytes | None = None,
+        num_hash_lookahead_tokens: int | None = None,
+        cache_size: int = 0,
     ) -> Callable[["Request"], list[bytes]]:
-        """Bind a reusable request hasher to one block size and chain root."""
+        """Bind a reusable request hasher to one block size and chain root.
+
+        When ``cache_size > 0``, caches ``(parent_hash, block_tokens[, extra_keys])``
+        transitions in a bounded LRU map so repeated multi-turn prompts and
+        shared prefixes skip redundant pickling and MD5 hashing.
+        """
         if block_size <= 0:
             raise ValueError(f"block_size must be positive, got {block_size}.")
+        if cache_size < 0:
+            raise ValueError(f"cache_size must be non-negative, got {cache_size}.")
 
         root = self.seed if initial_hash is None else initial_hash
+        hot_cache: dict[tuple[Any, ...], bytes] | None = {} if cache_size > 0 else None
+        cold_cache: dict[tuple[Any, ...], bytes] = {}
+        gen_cap = max(1, (cache_size + 1) // 2) if cache_size > 0 else 0
 
-        def hash_request(request: "Request") -> list[bytes]:
-            _validate_request_hash_semantics(request)
+        def hash_request(
+            request: "Request",
+            prev_block_hashes: list[bytes] | None = None,
+        ) -> list[bytes]:
+            """Hash the full blocks of a request.
+
+            With ``prev_block_hashes``, continue that chain and return only
+            the hashes of the full blocks after it.
+            """
+            nonlocal hot_cache, cold_cache
+            lookahead = (
+                self.num_hash_lookahead_tokens
+                if num_hash_lookahead_tokens is None
+                else num_hash_lookahead_tokens
+            )
+            _validate_request_hash_semantics(request, lookahead)
             token_ids = request.all_token_ids
-            lookahead = self.num_hash_lookahead_tokens
+            has_extra = bool(
+                getattr(request, "mm_features", None)
+                or getattr(request, "lora_request", None) is not None
+                or getattr(request, "cache_salt", None)
+                or getattr(request, "prompt_embeds", None) is not None
+            )
             # A block's hash needs the tokens its drafter KV reads ahead, so the
             # last `lookahead` tokens cannot complete one.
             num_tokens = len(token_ids) - lookahead
             parent = root
+            first_start = 0
+            if prev_block_hashes:
+                parent = prev_block_hashes[-1]
+                first_start = len(prev_block_hashes) * block_size
             curr_mm_idx = 0
             block_hashes: list[bytes] = []
 
-            for start in range(0, len(token_ids), block_size):
+            for start in range(first_start, len(token_ids), block_size):
                 end = start + block_size
                 if end > num_tokens:
                     break
 
-                extra_keys, curr_mm_idx = _generate_extra_keys_with_lookahead(
-                    request,
-                    start,
-                    end,
-                    curr_mm_idx,
-                    lookahead,
-                )
-                parent = self(
-                    (
-                        parent,
-                        tuple(token_ids[start:end]),
-                        extra_keys,
+                if has_extra or lookahead:
+                    extra_keys, curr_mm_idx = _generate_extra_keys_with_lookahead(
+                        request,
+                        start,
+                        end,
+                        curr_mm_idx,
+                        lookahead,
                     )
-                )
+                else:
+                    extra_keys = None
+                block_tokens = tuple(token_ids[start:end])
+                if hot_cache is not None:
+                    cache_key: tuple[Any, ...] | None = (
+                        (parent, block_tokens)
+                        if extra_keys is None
+                        else (parent, block_tokens, extra_keys)
+                    )
+                    try:
+                        cached = hot_cache.get(cache_key)
+                        if cached is not None:
+                            parent = cached
+                            block_hashes.append(parent)
+                            continue
+                        cached = cold_cache.get(cache_key)
+                    except TypeError:
+                        cached = None
+                        cache_key = None
+                    if cached is None:
+                        cached = self((parent, block_tokens, extra_keys))
+                    if cache_key is not None:
+                        if len(hot_cache) >= gen_cap:
+                            cold_cache = hot_cache
+                            hot_cache = {}
+                        hot_cache[cache_key] = cached
+                    parent = cached
+                else:
+                    parent = self((parent, block_tokens, extra_keys))
                 block_hashes.append(parent)
 
             return block_hashes

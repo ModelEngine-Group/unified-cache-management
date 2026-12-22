@@ -32,6 +32,7 @@ target_include_directories(kv-test
         ../src/trans
         ../src/common
         ../src/common/utils
+        ../src/common/layout
         ../src/common/ds
         ../src/client
 )
