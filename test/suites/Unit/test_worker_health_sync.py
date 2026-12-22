@@ -366,18 +366,10 @@ def test_fawa_applies_unhealthy_layer_across_fa_and_wa_stores(connector_modules)
     assert s_wa.bypass_calls == [["pipeline/0:PosixStore"]]
 
 
-def test_hla_worker_metadata_aggregates_unhealthy_layers(connector_modules):
-    _, _, hla_conn, _ = connector_modules
-    m0 = hla_conn.HLAWorkerMetadata(
-        is_mla=False,
-        pp_rank=0,
-        unhealthy_layers={"pipeline/0:PosixStore"},
-    )
-    m1 = hla_conn.HLAWorkerMetadata(
-        is_mla=False,
-        pp_rank=1,
-        unhealthy_layers={"pipeline/1:MooncakeStore"},
-    )
+def test_worker_metadata_aggregates_unhealthy_layers(connector_modules):
+    ucm_conn, _, _, _ = connector_modules
+    m0 = ucm_conn.UCMWorkerMetadata(unhealthy_layers={"pipeline/0:PosixStore"})
+    m1 = ucm_conn.UCMWorkerMetadata(unhealthy_layers={"pipeline/1:MooncakeStore"})
     merged = m0.aggregate(m1)
     assert merged.unhealthy_layers == {
         "pipeline/0:PosixStore",
@@ -395,15 +387,22 @@ def test_rank_consistency_enabled_combines_dump_and_health_sync(connector_module
     w1 = _make_direct_worker(ucm_conn, w1_store, consistency_enabled=True, is_mla=False)
     sched = _make_direct_scheduler(ucm_conn, sched_store, consistency_enabled=True)
 
-    w0._rank_consistency._dump_succeeded_blocks.update({b"b0", b"b1"})
-    w1._rank_consistency._dump_succeeded_blocks.update({b"b0"})
+    b0, b1 = ("FA", b"b0", 1), ("FA", b"b1", 1)
+    w0._rank_consistency._dump_succeeded_blocks.update({b0, b1})
+    w1._rank_consistency._dump_succeeded_blocks.update({b0})
+    w1._rank_consistency._dump_failed_blocks.update({b1})
+    sched._rank_consistency._tracker.mark_missing({b"b0", b"b1"})
 
     agg = _aggregate_worker_metas(
         [w0.build_connector_worker_meta(), w1.build_connector_worker_meta()]
     )
     assert agg is not None
-    assert agg.dump_succeeded_blocks == {b"b0"}
+    assert agg.dump_succeeded_blocks == {b0}
+    assert agg.dump_failed_blocks == {b1}
     assert agg.unhealthy_layers == {"pipeline/0:PosixStore"}
 
     sched.update_connector_output(SimpleNamespace(kv_connector_worker_meta=agg))
     assert sched_store.bypass_calls == [["pipeline/0:PosixStore"]]
+    # Only the block that no rank failed to dump becomes visible again.
+    assert b"b0" not in sched._rank_consistency._tracker
+    assert b"b1" in sched._rank_consistency._tracker

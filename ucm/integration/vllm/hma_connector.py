@@ -903,6 +903,8 @@ class UCMFAWAConnectorMetadata(KVConnectorMetadata):
     # Set when the scheduler holds a block-pool reference on the window blocks
     # this step dumps. Each worker must report the id once its dumps finish.
     dump_batch_id: Optional[int] = None
+    # Identifies this step's dumps; 0 when the step dispatches none.
+    dump_generation: int = 0
 
 
 @dataclass
@@ -1065,6 +1067,9 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             self.dump_owner_rank,
             self.dump_owner_size,
         )
+        if role == KVConnectorRole.WORKER and self.dump_owner_size > 1:
+            # Each owner writes a different key, so owner successes are unioned.
+            self._connector_worker_meta.writer_group = self.dump_owner_rank
 
         # If the number of external hit blocks is small, it's possible that the load overhead is larger than the compute of a few blocks.
         # In that case, we can skip loading and directly compute the missed blocks, which can be faster.
@@ -2067,7 +2072,9 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         # form a prefix. Search only inside the FA-contiguous hit range and use
         # the latest boundary that exists.
         wa_keys = external_keys[:fa_hit_blocks]
-        reverse_idx = self._rank_consistency.lookup_on_reverse(self.wa_store, wa_keys)
+        reverse_idx = self._rank_consistency.lookup_on_reverse(
+            self.wa_store, wa_keys, "WA"
+        )
         if reverse_idx < 0:
             return 0
         return reverse_idx + 1
@@ -2730,7 +2737,19 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             requests_dispatch_meta,
             preempted_req_ids,
             dump_batch_id=dump_batch_id,
+            dump_generation=self._record_dump_dispatch(requests_dispatch_meta),
         )
+
+    def _dump_lookup_keys(
+        self, request_id: str, dispatch_meta: FAWARequestDispatchMeta
+    ) -> set[tuple[str, bytes]]:
+        dump_keys = dispatch_meta.dump_keys
+        keys = {("FA", key) for key in dump_keys}
+        if self.window_group_ids:
+            # Chunk-wise WA persists only the final boundary of the step.
+            wa_keys = dump_keys if self.wa_dump_block_wise else dump_keys[-1:]
+            keys.update(("WA", key) for key in wa_keys)
+        return keys
 
     def request_finished_all_groups(
         self,
@@ -2996,6 +3015,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             shard_indices,
             ptrs,
             event_handle,
+            store_kind=label,
         )
         return FAWADumpTask(
             label=label,

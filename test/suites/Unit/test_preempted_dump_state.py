@@ -32,6 +32,8 @@ def connector():
         "_should_defer_decode_dump",
         "_update_decode_dump_cooldown",
         "_track_async_dump_requests",
+        "_record_dump_dispatch",
+        "_dump_lookup_keys",
         "_flush_pending_dump_tasks",
         "handle_preemptions",
         "get_finished",
@@ -79,6 +81,7 @@ def connector():
     obj._async_dump_req_ids = {"r", "other"}
     obj._pending_dump_tasks = []
     obj._rank_consistency = Mock()
+    obj._rank_consistency.record_dump_dispatch.return_value = 0
     obj._poll_pending_load_tasks = Mock(return_value={"r"})
     obj._wait_pending_dump_task = Mock()
     obj.requests_meta = {}
@@ -88,9 +91,10 @@ def connector():
 
 
 class Metadata:
-    def __init__(self, plans, preempted):
+    def __init__(self, plans, preempted, dump_generation=0):
         self.request_meta = plans
         self.preempted_req_ids = preempted
+        self.dump_generation = dump_generation
 
 
 def schedule(obj, new_dump=False):
@@ -210,6 +214,7 @@ def real_worker(enabled=True):
     ptr.reshape.return_value = ptr
     w.kv_cache_layout = NS(extract_block_addrs=lambda ids: ptr)
     w._get_rank_dump_blocks = lambda plan: plan.dump_block_ids
+    w._rank_store_block_ids = lambda keys: keys
     w._get_event_handle = lambda: 0
     w._get_connector_metadata = lambda: w.metadata
     return w, types
@@ -221,9 +226,15 @@ def report(manager):
         missing_blocks=set(),
         dump_succeeded_blocks=set(),
         dump_failed_blocks=set(),
+        load_failed_reqs=set(),
     )
     manager.update_worker_meta(meta)
     return meta
+
+
+def dumped(*keys):
+    """FA dump records of steps bound without a scheduler generation."""
+    return {("FA", key, 0) for key in keys}
 
 
 def submit_plans(w, plans):
@@ -260,13 +271,15 @@ def test_real_consistency_preemption_preserves_other_request(enabled, outcome, p
     assert not w._pending_dump_tasks
     assert not w._rank_consistency._dump_task_contexts
     first = report(w._rank_consistency)
-    success = enabled and outcome == "success"
-    assert first.dump_succeeded_blocks == ({b"r"} if success else set())
+    # Dump results are reported whether or not rank consistency is enabled.
+    success = outcome == "success"
+    assert first.dump_succeeded_blocks == (dumped(b"r") if success else set())
+    assert first.dump_failed_blocks == (set() if success else dumped(b"r"))
     assert "r" not in w._rank_consistency._dump_blocks_by_request
     w._poll_pending_load_tasks.return_value = set()
     assert w.get_finished({"other"}) == ({"other"}, None)
     assert report(w._rank_consistency).dump_succeeded_blocks == (
-        {b"other"} if success else set()
+        dumped(b"other") if success else set()
     )
     assert not w._rank_consistency._dump_blocks_by_request
     assert not w._rank_consistency._dump_failed_blocks_by_request
@@ -316,19 +329,18 @@ def test_queued_old_steps_then_preemption_and_resumed_save(same_step_resume):
         if index == 2:
             assert "r" not in w._async_dump_req_ids
             assert all(t.done for t in w.store.tasks)
-            assert report(w._rank_consistency).dump_succeeded_blocks == {
-                b"old1",
-                b"old2",
-            }
+            assert report(w._rank_consistency).dump_succeeded_blocks == dumped(
+                b"old1", b"old2"
+            )
         w.metadata = metadata
         w.wait_for_save()
         assert w.get_finished(set()) == (None, None)
     assert s.request_finished(NS(request_id="r"), [1]) == (True, None)
     assert w.get_finished({"r"}) == ({"r"}, None)
-    assert report(w._rank_consistency).dump_succeeded_blocks == {b"new"}
+    assert report(w._rank_consistency).dump_succeeded_blocks == dumped(b"new")
     assert s.request_finished(NS(request_id="other"), [1]) == (True, None)
     assert w.get_finished({"other"}) == ({"other"}, None)
-    assert report(w._rank_consistency).dump_succeeded_blocks == {b"other"}
+    assert report(w._rank_consistency).dump_succeeded_blocks == dumped(b"other")
     assert all(t.waits == 1 for t in w.store.tasks)
     assert not w._pending_dump_tasks
     assert not w._async_dump_req_ids
@@ -347,7 +359,8 @@ def test_old_dump_success_does_not_clear_new_load_miss():
     with pytest.raises(types["StoreNotFoundError"]):
         w._rank_consistency.wait_load(task)
     meta = report(w._rank_consistency)
-    assert meta.dump_succeeded_blocks == meta.missing_blocks == {b"key"}
+    assert meta.dump_succeeded_blocks == dumped(b"key")
+    assert meta.missing_blocks == {b"key"}
     scheduler.apply_worker_meta(meta)
     assert b"key" in scheduler._tracker
     assert report(w._rank_consistency).dump_succeeded_blocks == set()
@@ -364,8 +377,8 @@ def test_preemption_does_not_drain_unrelated_pending_save():
     assert not unrelated.done
     assert [pending.task for pending in w._pending_dump_tasks] == [unrelated]
     assert w._async_dump_req_ids == {"other"}
-    assert report(w._rank_consistency).dump_succeeded_blocks == {b"r"}
+    assert report(w._rank_consistency).dump_succeeded_blocks == dumped(b"r")
     w._poll_pending_load_tasks.return_value = set()
     assert w.get_finished({"other"}) == ({"other"}, None)
     assert unrelated.waits == 1
-    assert report(w._rank_consistency).dump_succeeded_blocks == {b"other"}
+    assert report(w._rank_consistency).dump_succeeded_blocks == dumped(b"other")

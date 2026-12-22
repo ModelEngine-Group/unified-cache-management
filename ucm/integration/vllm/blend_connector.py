@@ -508,7 +508,10 @@ class UCMBlendConnector(UCMDirectConnector):
         for request_id in scheduler_output.finished_req_ids:
             self.requests_meta.pop(request_id, None)
 
-        return UCMBlendConnectorMetadata(requests_dispatch_meta)
+        return UCMBlendConnectorMetadata(
+            requests_dispatch_meta,
+            dump_generation=self._record_dump_dispatch(requests_dispatch_meta),
+        )
 
     def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:
         """

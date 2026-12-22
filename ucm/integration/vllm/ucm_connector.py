@@ -1734,6 +1734,8 @@ class UCMConnectorMetadata(KVConnectorMetadata):
     # Set when the scheduler holds a block-pool reference on recyclable blocks
     # this step dumps. Each worker reports the id once its dumps finish.
     dump_batch_id: Optional[int] = None
+    # Identifies this step's dumps; 0 when the step dispatches none.
+    dump_generation: int = 0
 
 
 @dataclass
@@ -1781,22 +1783,30 @@ class PendingLoadTask:
 
 @dataclass
 class UCMWorkerMetadata(KVConnectorWorkerMetadata):
-    """Worker-to-scheduler metadata for load failures and Dump success."""
+    """Worker-to-scheduler metadata for load failures and dump results."""
 
     is_mla: bool = False
     # PP stage that produced this metadata; dump success aggregates per stage.
     pp_rank: int = 0
+    # Dump generation of the step whose load results this metadata carries.
+    dump_generation: int = 0
     load_failed_reqs: set[str] = field(default_factory=set)
     missing_reqs: set[str] = field(default_factory=set)
     missing_blocks: set[bytes] = field(default_factory=set)
-    dump_succeeded_blocks: set[bytes] = field(default_factory=set)
-    dump_failed_blocks: set[bytes] = field(default_factory=set)
-    # Per-stage dump success while aggregating: a flat set cannot fold per stage.
-    dump_succeeded_by_stage: dict[int, set[bytes]] = field(default_factory=dict)
+    # (Store kind, block ID, dump generation). Ranks in one writer group must
+    # all succeed on a key; different writer groups are merged. See aggregate().
+    dump_succeeded_blocks: set[tuple[str, bytes, int]] = field(default_factory=set)
+    dump_failed_blocks: set[tuple[str, bytes, int]] = field(default_factory=set)
     # Dump batch id -> number of workers that finished the batch's dumps.
     completed_dump_batches: dict[int, int] = field(default_factory=dict)
     # Pipeline layer IDs (e.g. "pipeline/0:PosixStore") locally unhealthy on any worker.
     unhealthy_layers: set[str] = field(default_factory=set)
+    # Ranks that write the same lookup keys share a group and must agree.
+    writer_group: int = 0
+    # HLA PP stages key a block differently, so their dump successes are unioned.
+    stage_keys_disjoint: bool = False
+    _success_by_writer: dict = field(default_factory=dict, repr=False, compare=False)
+    _success_folded: bool = field(default=False, repr=False, compare=False)
 
     def mark_failed(self, req_id: str) -> None:
         """Record a failed load request from this worker."""
@@ -1807,12 +1817,59 @@ class UCMWorkerMetadata(KVConnectorWorkerMetadata):
         self.missing_blocks.update(rank0_block_ids)
 
     def fresh(self) -> "UCMWorkerMetadata":
-        return type(self)(is_mla=self.is_mla)
+        return type(self)(
+            is_mla=self.is_mla,
+            writer_group=self.writer_group,
+            stage_keys_disjoint=self.stage_keys_disjoint,
+        )
+
+    def _success_buckets(self) -> dict:
+        """Successes this rank contributes, or nothing if it reported no dump."""
+        if self._success_folded:
+            return self._success_by_writer
+        if not self.dump_succeeded_blocks and not self.dump_failed_blocks:
+            return {}
+        return {(self.pp_rank, self.writer_group): set(self.dump_succeeded_blocks)}
+
+    def _fold_success(self, buckets: dict) -> None:
+        for bucket, records in buckets.items():
+            current = self._success_by_writer.get(bucket)
+            self._success_by_writer[bucket] = (
+                set(records) if current is None else current & records
+            )
+
+    def _publish_success(self) -> None:
+        by_stage: dict[int, set] = {}
+        for (pp_rank, _writer), records in self._success_by_writer.items():
+            stage = by_stage.get(pp_rank)
+            by_stage[pp_rank] = set(records) if stage is None else stage | records
+        if not by_stage:
+            self.dump_succeeded_blocks = set()
+            return
+        merged = None
+        for records in by_stage.values():
+            if merged is None:
+                merged = set(records)
+            elif self.stage_keys_disjoint:
+                merged |= records
+            else:
+                merged &= records
+        self.dump_succeeded_blocks = merged
 
     def aggregate(self, other: Any) -> Any:
         assert isinstance(other, UCMWorkerMetadata)
         assert self.is_mla == other.is_mla
+        assert self.stage_keys_disjoint == other.stage_keys_disjoint
 
+        if not self._success_folded:
+            initial = self._success_buckets()
+            self._success_by_writer = {}
+            self._success_folded = True
+            self._fold_success(initial)
+        self._fold_success(other._success_buckets())
+        self._publish_success()
+
+        self.dump_generation = max(self.dump_generation, other.dump_generation)
         self.load_failed_reqs.update(other.load_failed_reqs)
         self.missing_reqs.update(other.missing_reqs)
         self.missing_blocks.update(other.missing_blocks)
@@ -1822,20 +1879,6 @@ class UCMWorkerMetadata(KVConnectorWorkerMetadata):
             )
         self.dump_failed_blocks.update(other.dump_failed_blocks)
         self.unhealthy_layers.update(other.unhealthy_layers)
-        # Every PP stage reports the same keys (data is isolated by directory),
-        # so each rule below spans all stages. Stages that dump disjoint keys
-        # aggregate in their own subclass (HLAWorkerMetadata).
-        if not self.is_mla:
-            # blocks should be dumped by all ranks
-            self.dump_succeeded_blocks.intersection_update(other.dump_succeeded_blocks)
-            return self
-        # Each rank dumps a slice of the blocks, so a stage is the union of its
-        # ranks, while every stage holds its own layers of a block: intersect.
-        by_stage = self.dump_succeeded_by_stage
-        if not by_stage:
-            by_stage[self.pp_rank] = set(self.dump_succeeded_blocks)
-        by_stage.setdefault(other.pp_rank, set()).update(other.dump_succeeded_blocks)
-        self.dump_succeeded_blocks = set.intersection(*by_stage.values())
         return self
 
 
@@ -1995,7 +2038,10 @@ class UCMDirectConnector(KVConnectorBase_V1):
             self.request_hasher = RequestHasher(
                 build_kv_hash_meta(vllm_config, self.tp_rank % self.tp_size)
             )
-            self._connector_worker_meta = UCMWorkerMetadata(is_mla=self.is_mla)
+            self._connector_worker_meta = UCMWorkerMetadata(
+                is_mla=self.is_mla,
+                writer_group=(self.tp_rank % self.tp_size) if self.is_mla else 0,
+            )
 
         # Decode nodes (kv_consumer) never perform external lookups or loads, so
         # cross-rank missing-block tracking and worker->scheduler dump_succeeded
@@ -2006,6 +2052,8 @@ class UCMDirectConnector(KVConnectorBase_V1):
                 not self._is_kv_consumer
                 and self._consistency_manager_enabled(self.launch_config, self.is_mla)
             ),
+            # Older engines never return worker metadata to the scheduler.
+            track_bad_dumps=KVConnectorWorkerMetadata is not object,
         )
 
         self.persist_token_threshold = self.launch_config.get(
@@ -2718,7 +2766,8 @@ class UCMDirectConnector(KVConnectorBase_V1):
         # lookup, or HBM hit boundary moved) do a full prefix lookup from
         # hbm_hit_block_num. If the last previously-hit block is no longer
         # fully present (a partial cross-rank hit cannot be loaded either),
-        # fall back to that same full lookup.
+        # fall back to that same full lookup. The same applies when a block in
+        # the skipped range has been hidden since the previous lookup.
         lookup_start_block_num = hbm_hit_block_num
         resume_from_last_hit = False
         if request.request_id in self.requests_meta:
@@ -2727,8 +2776,15 @@ class UCMDirectConnector(KVConnectorBase_V1):
                 req_meta.hbm_hit_block_num <= hbm_hit_block_num
                 and req_meta.total_hit_block_num > hbm_hit_block_num
             ):
-                lookup_start_block_num = req_meta.total_hit_block_num - 1
-                resume_from_last_hit = True
+                skipped = ucm_block_ids[
+                    hbm_hit_block_num
+                    * self.cp_world_size : (req_meta.total_hit_block_num - 1)
+                    * self.cp_world_size
+                ]
+                visible = self._rank_consistency.visible_prefix(skipped)
+                if len(visible) == len(skipped):
+                    lookup_start_block_num = req_meta.total_hit_block_num - 1
+                    resume_from_last_hit = True
 
         external_block_ids = ucm_block_ids[
             lookup_start_block_num * self.cp_world_size :
@@ -3118,7 +3174,26 @@ class UCMDirectConnector(KVConnectorBase_V1):
             ),
         )
 
-        return UCMConnectorMetadata(requests_dispatch_meta, preempted_req_ids)
+        return UCMConnectorMetadata(
+            requests_dispatch_meta,
+            preempted_req_ids,
+            dump_generation=self._record_dump_dispatch(requests_dispatch_meta),
+        )
+
+    def _record_dump_dispatch(self, requests_dispatch_meta: dict[str, Any]) -> int:
+        """Register this step's dumps so a failed load can hide their keys."""
+        return self._rank_consistency.record_dump_dispatch(
+            {
+                request_id: self._dump_lookup_keys(request_id, dispatch_meta)
+                for request_id, dispatch_meta in requests_dispatch_meta.items()
+            }
+        )
+
+    def _dump_lookup_keys(
+        self, request_id: str, dispatch_meta: Any
+    ) -> set[tuple[str, bytes]]:
+        """Return the (Store kind, key) pairs lookup would use for a dump."""
+        return {("FA", block_id) for block_id in dispatch_meta.dump_block_ids[0]}
 
     def _record_meta_preemptions(
         self,
@@ -3323,6 +3398,9 @@ class UCMDirectConnector(KVConnectorBase_V1):
         self._wait_for_save_called = False
         self._dump_batches_reaped_this_step = False
         super().bind_connector_metadata(connector_metadata)
+        self._rank_consistency.bind_step(
+            getattr(connector_metadata, "dump_generation", 0)
+        )
         if self._needs_async_load_event(connector_metadata) and self.enable_event_sync:
             # Record after KV block initialization, before MRV2 enqueues forward.
             # If recording fails, leave the synchronization fallback at submission.
@@ -3506,6 +3584,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
                 )
             except Exception as e:
                 logger.error(f"dump kv cache failed. {type(e).__name__}: {e}")
+                self._rank_consistency.fail_dump(block_ids_by_request)
                 if self.enable_event_sync and event_handle and self.device is not None:
                     self.device.destroy_event_handle(event_handle)
                 return
@@ -3777,6 +3856,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
             and not self._connector_worker_meta.load_failed_reqs
             and not self._connector_worker_meta.completed_dump_batches
             and not has_health_update
+            and not self._rank_consistency.has_dump_report
         ):
             return None
         self._last_reported_unhealthy_layers = set(unhealthy_layers)
@@ -4245,6 +4325,7 @@ class UCMLayerWiseConnector(UCMDirectConnector):
             logger.error(
                 f"submit dump task for layer {layer_id} failed. {type(e).__name__}: {e}"
             )
+            self._rank_consistency.fail_dump(block_ids_by_request)
             self._record_counter("connector_dump_submit_errors_total")
             if (
                 getattr(self, "enable_event_sync", False)
@@ -4631,6 +4712,21 @@ class CPTopology:
         # have separate keys, so they must never be deduplicated together.
         return 0, 1
 
+    def dump_writer_group(self, tp_rank: int, pcp_rank: int, dcp_rank: int) -> int:
+        """Ranks that must all succeed on the same lookup key share a group."""
+        if not 0 <= dcp_rank < self.dcp_size:
+            raise ValueError("DCP rank outside DCP group")
+        if self.is_mla:
+            # MLA slices are disjoint across the TP/PCP/DCP grid.
+            return (
+                dcp_rank * self.tp_size * self.pcp_size
+                + pcp_rank * self.tp_size
+                + tp_rank
+            )
+        replica, _count = self.dump_replica(tp_rank, pcp_rank)
+        # Head partitions that share a lookup key intersect; DCP shards union.
+        return dcp_rank * self.pcp_size + replica
+
     def owns_dump_key(self, key: bytes, tp_rank: int, pcp_rank: int) -> bool:
         replica, count = self.dump_replica(tp_rank, pcp_rank)
         return int.from_bytes(key, "big") % count == replica
@@ -4720,6 +4816,12 @@ class UCMCPConnector(UCMLayerWiseConnector):
         # the hash namespace (MLA namespaces collapse to zero).
         self._dump_tp_rank = self.tp_rank % self.tp_size
         self.tp_rank = self.cp_topology.head_partition(self.tp_rank % self.tp_size)
+        if role == KVConnectorRole.WORKER:
+            self._connector_worker_meta.writer_group = (
+                self.cp_topology.dump_writer_group(
+                    self._dump_tp_rank, self.pcp_rank, self.dcp_rank
+                )
+            )
         # Hash a private config view: DCP spanning PCP is not TP // DCP.
         hash_config = copy.copy(vllm_config)
         hash_config.parallel_config = copy.copy(parallel)

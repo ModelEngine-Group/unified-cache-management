@@ -140,6 +140,8 @@ def hla():
             "_scope_blocks_dcp",
             "_setup_cp_scoping",
             "_setup_stage_scoping",
+            "_stage_ids",
+            "_dump_lookup_keys",
             "_make_other_rank_hashers",
             "_append_mamba_align_state_block",
             "_defer_state_checkpoint",
@@ -201,7 +203,6 @@ def hla():
             "GroupInfo",
             "HLARequestMeta",
             "HLARequestDispatchMeta",
-            "HLAWorkerMetadata",
             "HLAPendingLoad",
         }:
             nodes.append(node)
@@ -354,6 +355,10 @@ def hla():
             name,
             namespace[name],
         )
+    # Most tests drive dispatch without a scheduler-side dump tracker.
+    namespace["UCMHybridLinearAttentionConnector"]._record_dump_dispatch = (
+        lambda self, requests_dispatch_meta: 0
+    )
     namespace["UCMHybridLinearAttentionLayerWiseConnector"]._mark_load_failed = (
         namespace["UCMHybridLinearAttentionConnector"]._mark_load_failed
     )
@@ -3222,56 +3227,6 @@ def test_hit_key_hotness_expands_every_pp_stage(hla):
     assert per_rank == _partial_state_keys(manager, 8, full_hashes, partial_hashes)
 
 
-def test_worker_metadata_under_dcp_unions_dump_success_across_ranks(hla):
-    """DCP ranks write disjoint shard keys, so dump success unions instead of
-    intersecting inside a PP stage."""
-    rank0 = hla.HLAWorkerMetadata(
-        is_mla=False, dcp_world_size=2, pp_rank=0, dump_succeeded_blocks={b"k0"}
-    )
-    rank1 = hla.HLAWorkerMetadata(
-        is_mla=False, dcp_world_size=2, pp_rank=0, dump_succeeded_blocks={b"k1"}
-    )
-    assert rank0.aggregate(rank1).dump_succeeded_blocks == {b"k0", b"k1"}
-
-    plain = hla.HLAWorkerMetadata(
-        is_mla=False, pp_rank=0, dump_succeeded_blocks={b"k0", b"k1"}
-    )
-    same_stage = hla.HLAWorkerMetadata(
-        is_mla=False, pp_rank=0, dump_succeeded_blocks={b"k0"}
-    )
-    assert plain.aggregate(same_stage).dump_succeeded_blocks == {b"k0"}
-    with pytest.raises(AssertionError):
-        plain.aggregate(hla.HLAWorkerMetadata(is_mla=False, dcp_world_size=2))
-
-
-def test_worker_metadata_rebuild_keeps_dcp_world_size(hla):
-    """Every reporting round must aggregate as DCP, not only the first."""
-
-    def reporting_rank(dumped):
-        connector = hla.UCMHybridLinearAttentionConnector()
-        connector._connector_worker_meta = hla.HLAWorkerMetadata(
-            is_mla=False, dcp_world_size=2
-        )
-        connector._last_reported_unhealthy_layers = set()
-        connector._get_stores = lambda: [
-            SimpleNamespace(get_unhealthy_layers=lambda: set())
-        ]
-        connector._rank_consistency = SimpleNamespace(
-            enabled=True,
-            update_worker_meta=lambda meta: meta.dump_succeeded_blocks.update(dumped),
-        )
-        return connector
-
-    rank0 = reporting_rank({b"K"})
-    rank1 = reporting_rank({b"H1(K)"})
-    for _ in range(2):
-        first = rank0.build_connector_worker_meta()
-        second = rank1.build_connector_worker_meta()
-        assert first.dcp_world_size == 2
-        assert second.dcp_world_size == 2
-        assert first.aggregate(second).dump_succeeded_blocks == {b"K", b"H1(K)"}
-
-
 def _rank_consistency_types():
     """Load the real consistency classes without importing torch or vLLM."""
     source = ast.parse(
@@ -3295,8 +3250,8 @@ def _rank_consistency_types():
 def test_partial_dump_failure_keeps_the_logical_block_masked(hla):
     """A shard that fails to re-dump must not unmask its logical block.
 
-    Every DCP rank reports the pre-shard id ``K``, so the aggregated dump
-    success is a union: rank 0 writing ``K`` must not clear the mask while a
+    Every DCP rank reports the pre-shard id ``K``, so ranks that write ``K``
+    must all succeed. Rank 0 writing ``K`` must not clear the mask while a
     rank that holds write responsibility for ``K`` reports a failure. Ranks
     that never write ``K`` (TP/PCP/MLA dedup) report neither success nor
     failure and must not count as failures.
@@ -3324,7 +3279,7 @@ def test_partial_dump_failure_keeps_the_logical_block_masked(hla):
         """Aggregate one reporting round of the three DCP ranks."""
         metas = []
         for shard, outcome in zip(shards, outcomes):
-            meta = hla.HLAWorkerMetadata(is_mla=False, dcp_world_size=2, pp_rank=0)
+            meta = hla.UCMWorkerMetadata(is_mla=False)
             if outcome is not skipped:
                 worker = manager(is_scheduler=False)
                 task = worker.submit_dump(
@@ -3363,7 +3318,7 @@ def test_partial_dump_failure_keeps_the_logical_block_masked(hla):
     )
     with pytest.raises(types["StoreNotFoundError"]):
         loader.wait_load(task)
-    masked = hla.HLAWorkerMetadata(is_mla=False, dcp_world_size=2, pp_rank=0)
+    masked = hla.UCMWorkerMetadata(is_mla=False)
     loader.update_worker_meta(masked)
     scheduler.apply_worker_meta(masked)
     assert scheduler.lookup_on_prefix(hit_store, [key]) == -1
@@ -3374,8 +3329,8 @@ def test_partial_dump_failure_keeps_the_logical_block_masked(hla):
         OSError("shard write failed"),
     ):
         merged = report([None, failure, skipped])
-        assert merged.dump_succeeded_blocks == {key}
-        assert merged.dump_failed_blocks == {key}
+        assert merged.dump_succeeded_blocks == set()
+        assert merged.dump_failed_blocks == {("FA", key, 0)}
         scheduler.apply_worker_meta(merged)
         assert scheduler.lookup_on_prefix(hit_store, [key]) == -1
         assert scheduler.lookup_all(hit_store, [key]) == [False]
@@ -3383,34 +3338,38 @@ def test_partial_dump_failure_keeps_the_logical_block_masked(hla):
     # Every rank that writes K succeeds; the rank that never writes it is not
     # a failure, so the hit comes back.
     merged = report([None, None, skipped])
-    assert merged.dump_succeeded_blocks == {key}
+    assert merged.dump_succeeded_blocks == {("FA", key, 0)}
     assert merged.dump_failed_blocks == set()
     scheduler.apply_worker_meta(merged)
     assert scheduler.lookup_on_prefix(hit_store, [key]) == 0
     assert scheduler.lookup_all(hit_store, [key]) == [True]
 
 
-def test_worker_metadata_unions_dump_failures(hla):
-    """A dump failure on any rank or stage survives aggregation."""
-    rank0 = hla.UCMWorkerMetadata(
-        is_mla=False, dump_succeeded_blocks={b"K"}, dump_failed_blocks=set()
-    )
+def test_worker_metadata_unions_dump_results(hla):
+    """Ranks that write the same key must all succeed before it is restored."""
+    done, lost = ("FA", b"K", 1), ("FA", b"H1(K)", 1)
+    rank0 = hla.UCMWorkerMetadata(dump_succeeded_blocks={done, lost})
     rank1 = hla.UCMWorkerMetadata(
-        is_mla=False, dump_succeeded_blocks=set(), dump_failed_blocks={b"K"}
+        dump_succeeded_blocks={done}, dump_failed_blocks={lost}, dump_generation=1
     )
     merged = rank0.aggregate(rank1)
-    assert merged.dump_succeeded_blocks == set()
-    assert merged.dump_failed_blocks == {b"K"}
+    assert merged.dump_succeeded_blocks == {done}
+    assert merged.dump_failed_blocks == {lost}
+    assert merged.dump_generation == 1
 
-    dcp0 = hla.HLAWorkerMetadata(
-        is_mla=False, dcp_world_size=2, pp_rank=0, dump_succeeded_blocks={b"K"}
-    )
-    dcp1 = hla.HLAWorkerMetadata(
-        is_mla=False, dcp_world_size=2, pp_rank=0, dump_failed_blocks={b"K"}
-    )
-    merged = dcp0.aggregate(dcp1)
-    assert merged.dump_succeeded_blocks == {b"K"}
-    assert merged.dump_failed_blocks == {b"K"}
+
+def test_dump_lookup_keys_cover_every_pp_stage(hla):
+    """Stages key one block differently, and lookup checks all of them."""
+    connector = hla.UCMHybridLinearAttentionConnector()
+    connector._stage_id_cache = {}
+    dispatch = SimpleNamespace(dump_block_ids=([b"K"], [1]))
+    connector._stage_hashers = {}
+    assert connector._dump_lookup_keys("r", dispatch) == {("FA", b"K")}
+    connector._stage_hashers = {0: None, 1: lambda key: b"s1:" + key}
+    assert connector._dump_lookup_keys("r", dispatch) == {
+        ("FA", b"K"),
+        ("FA", b"s1:K"),
+    }
 
 
 @pytest.fixture

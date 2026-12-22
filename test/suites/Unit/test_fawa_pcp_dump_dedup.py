@@ -371,7 +371,7 @@ def test_fawa_preempted_request_finished_before_next_schedule(owns_dump):
     }
     methods = _load_hma_methods(worker_methods | {"build_connector_meta"})
     methods["UCMFAWAConnectorMetadata"] = (
-        lambda plans, preempted, dump_batch_id=None: NS(
+        lambda plans, preempted, dump_batch_id=None, **_: NS(
             request_meta=plans,
             preempted_req_ids=preempted,
             dump_batch_id=dump_batch_id,
@@ -379,6 +379,7 @@ def test_fawa_preempted_request_finished_before_next_schedule(owns_dump):
     )
     methods["KVConnectorTransferResults"] = NS
     scheduler = NS(
+        _record_dump_dispatch=lambda plans: 0,
         requests_meta={},
         _pending_async_load_dispatches={},
         _async_load_req_ids=set(),
@@ -460,7 +461,7 @@ def test_preempted_fawa_dump_cannot_send_after_receive(cancel_before_load_comple
     }
     methods = _load_hma_methods(method_names)
     methods["UCMFAWAConnectorMetadata"] = (
-        lambda plans, preempted, dump_batch_id=None: NS(
+        lambda plans, preempted, dump_batch_id=None, **_: NS(
             request_meta=plans,
             preempted_req_ids=preempted,
             dump_batch_id=dump_batch_id,
@@ -469,6 +470,7 @@ def test_preempted_fawa_dump_cannot_send_after_receive(cancel_before_load_comple
     methods["KVConnectorTransferResults"] = NS
     old_dump_ids = {"resumed", "other"}
     scheduler = NS(
+        _record_dump_dispatch=lambda plans: 0,
         requests_meta={},
         _pending_async_load_dispatches={"resumed": NS(dump_keys=[], load_async=True)},
         _async_load_req_ids={"resumed"},

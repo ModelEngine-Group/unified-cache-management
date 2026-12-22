@@ -43,7 +43,6 @@ from ucm.integration.vllm.ucm_connector import (
     UCMConnectorMetadata,
     UCMDirectConnector,
     UCMLiteConnector,
-    UCMWorkerMetadata,
     _finished_decode_offload_tokens,
     _get_store_gc_block_size,
     _get_store_io_sizes,
@@ -112,53 +111,6 @@ class HLARequestDispatchMeta(RequestDispatchMeta):
     dump_full_attn_count: int = 0
     load_group_ids: list[int] = field(default_factory=list)
     dump_group_ids: list[int] = field(default_factory=list)
-
-
-@dataclass
-class HLAWorkerMetadata(UCMWorkerMetadata):
-    """Worker metadata of stages that share one store and differ by key.
-
-    The stages dump disjoint key namespaces, so non-MLA dump success is the
-    intersection inside a stage, unioned across stages. Under DCP every rank
-    dumps its own shard keys, so a stage is the union of its ranks there too.
-
-    Dump failures union as well: a rank that failed to write its shard keeps
-    the scheduler's missing mark for the logical block.
-    """
-
-    dcp_world_size: int = 1
-
-    def fresh(self) -> "HLAWorkerMetadata":
-        return type(self)(is_mla=self.is_mla, dcp_world_size=self.dcp_world_size)
-
-    def aggregate(self, other: Any) -> Any:
-        assert isinstance(other, HLAWorkerMetadata)
-        assert self.is_mla == other.is_mla
-        assert self.dcp_world_size == other.dcp_world_size
-
-        self.load_failed_reqs.update(other.load_failed_reqs)
-        self.missing_reqs.update(other.missing_reqs)
-        self.missing_blocks.update(other.missing_blocks)
-        for dump_batch_id, num_reports in other.completed_dump_batches.items():
-            self.completed_dump_batches[dump_batch_id] = (
-                self.completed_dump_batches.get(dump_batch_id, 0) + num_reports
-            )
-        self.dump_failed_blocks.update(other.dump_failed_blocks)
-        self.unhealthy_layers.update(other.unhealthy_layers)
-        # Stage keys are disjoint, so the MLA union already spans stages.
-        # DCP ranks write disjoint shard keys, so they union as well.
-        if self.is_mla or self.dcp_world_size > 1:
-            self.dump_succeeded_blocks.update(other.dump_succeeded_blocks)
-            return self
-        by_stage = self.dump_succeeded_by_stage
-        if not by_stage:
-            by_stage[self.pp_rank] = set(self.dump_succeeded_blocks)
-        if other.pp_rank in by_stage:
-            by_stage[other.pp_rank].intersection_update(other.dump_succeeded_blocks)
-        else:
-            by_stage[other.pp_rank] = set(other.dump_succeeded_blocks)
-        self.dump_succeeded_blocks = set().union(*by_stage.values())
-        return self
 
 
 @dataclass
@@ -2514,19 +2466,15 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                     f"(got store_pipeline={pipeline!r}, "
                     f"storage_backends={backends!r})."
                 )
-        if role == KVConnectorRole.WORKER:
-            # Dump success aggregates per stage here; see HLAWorkerMetadata.
-            self._connector_worker_meta = HLAWorkerMetadata(
-                is_mla=self.is_mla,
-                dcp_world_size=getattr(
-                    vllm_config.parallel_config, "decode_context_parallel_size", 1
-                ),
-            )
         self._skip_null_vllm_blocks = True
         self._stage_hasher = None
         self._stage_hashers: dict[int, Optional[RequestHasher]] = {}
         self._setup_cp_scoping(vllm_config)
         self._setup_stage_scoping(vllm_config)
+        meta = getattr(self, "_connector_worker_meta", None)
+        if meta is not None:
+            meta.stage_keys_disjoint = self._is_pp
+            meta.writer_group = self._dump_writer_group()
         self._state_group_ids = (
             state_group_ids(kv_cache_config) if kv_cache_config is not None else set()
         )
@@ -2597,6 +2545,26 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         self._failed_hla_loads: set[str] = set()
 
         logger.info(f"{type(self).__name__} initialized")
+
+    def _dump_writer_group(self) -> int:
+        """Ranks that report the same lookup keys share a writer group."""
+        tp_rank = self.tp_rank % self.tp_size
+        pcp_rank = getattr(self, "pcp_rank", 0)
+        pcp_size = getattr(self, "pcp_world_size", 1)
+        dcp_size = getattr(self, "dcp_world_size", 1)
+        if not self.is_mla:
+            # TP and DCP ranks report the same logical key. PCP dump slices differ.
+            return pcp_rank
+        if pcp_size > 1:
+            if dcp_size == 1:
+                return pcp_rank * self.tp_size + tp_rank
+            if dcp_size == pcp_size:
+                return tp_rank
+            return 0
+        if dcp_size > 1 and self.tp_size % dcp_size == 0:
+            replica_count = self.tp_size // dcp_size
+            return 0 if replica_count <= 1 else tp_rank // dcp_size
+        return tp_rank if self.tp_size > 1 else 0
 
     def _setup_cp_scoping(self, vllm_config: "VllmConfig") -> None:
         """Create the PCP/DCP hashers; the scoping policy lives in ``_scope_blocks*``.
@@ -3931,7 +3899,19 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             requests_dispatch_meta,
             preempted_req_ids,
             dump_batch_id=dump_batch_id,
+            dump_generation=self._record_dump_dispatch(requests_dispatch_meta),
         )
+
+    def _dump_lookup_keys(
+        self, request_id: str, dispatch_meta: HLARequestDispatchMeta
+    ) -> set[tuple[str, bytes]]:
+        # Every PP stage writes, looks up and reports its own key for a block.
+        cache = self._stage_id_cache.get(request_id, {})
+        return {
+            ("FA", key)
+            for stage in self._stage_hashers or (0,)
+            for key in self._stage_ids(stage, dispatch_meta.dump_block_ids[0], cache)
+        }
 
     def _scope_blocks(self, ucm_ids, vllm_ids, group_ids, full_attn_count, is_dump):
         """Rank-scope block IDs for dump or load, after the PP stage mapping.
@@ -4958,6 +4938,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                     if event_handle and self.device is not None:
                         self.device.destroy_event_handle(event_handle)
                     self._record_counter("connector_dump_submit_errors_total")
+                    self._rank_consistency.fail_dump(block_ids_by_request)
 
             state_gids = getattr(self, "_state_group_ids", None)
             has_state_dumps = (
@@ -5590,6 +5571,7 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
                 f"submit layer dump task for {layer_name} failed. "
                 f"{type(e).__name__}: {e}"
             )
+            self._rank_consistency.fail_dump(block_ids_by_request)
 
     def _submit_unowned_slot_dumps(self) -> None:
         """Null-fill shard indexes a group never writes.
@@ -5663,6 +5645,7 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
             logger.error(
                 f"submit unowned slot dump task failed. {type(e).__name__}: {e}"
             )
+            self._rank_consistency.fail_dump(block_ids_by_request)
 
     def _submit_commit_dump(self) -> None:
         """One ordered write of the max-pair shard for every dumped block.
@@ -5726,6 +5709,7 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
                 self.device.destroy_event_handle(event_handle)
             self._record_counter("connector_dump_submit_errors_total")
             logger.error(f"submit commit dump task failed. {type(e).__name__}: {e}")
+            self._rank_consistency.fail_dump(block_ids_by_request)
 
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
         metadata = self._get_connector_metadata()

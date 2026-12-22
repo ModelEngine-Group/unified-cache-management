@@ -1630,7 +1630,7 @@ class UCMV41CompatibilityTest(unittest.TestCase):
                     return min(prefix, len(keys) - 1)
 
                 @staticmethod
-                def lookup_on_reverse(_store, keys):
+                def lookup_on_reverse(_store, keys, _store_kind):
                     return min(reverse, len(keys) - 1)
 
             if request_meta is None:
@@ -1935,7 +1935,7 @@ class UCMV41CompatibilityTest(unittest.TestCase):
             }
         )
         methods["UCMFAWAConnectorMetadata"] = (
-            lambda requests, preempted, dump_batch_id=None: types.SimpleNamespace(
+            lambda requests, preempted, dump_batch_id=None, **_: types.SimpleNamespace(
                 request_meta=requests,
                 preempted_req_ids=preempted,
                 dump_batch_id=dump_batch_id,
@@ -1968,6 +1968,7 @@ class UCMV41CompatibilityTest(unittest.TestCase):
             group_metas={0: types.SimpleNamespace(token_block_size=64), 1: object()},
             requests_meta={"req": request},
             wa_dump_block_wise=True,
+            _record_dump_dispatch=lambda plans: 0,
         )
         for name in ("_generate_dispatch_meta", "_slice_group_block_ids"):
             setattr(connector, name, types.MethodType(methods[name], connector))
@@ -2017,7 +2018,7 @@ class UCMV41CompatibilityTest(unittest.TestCase):
             }
         )
         methods["UCMFAWAConnectorMetadata"] = (
-            lambda requests, preempted, dump_batch_id=None: types.SimpleNamespace(
+            lambda requests, preempted, dump_batch_id=None, **_: types.SimpleNamespace(
                 request_meta=requests,
                 preempted_req_ids=preempted,
                 dump_batch_id=dump_batch_id,
@@ -2058,6 +2059,7 @@ class UCMV41CompatibilityTest(unittest.TestCase):
                     },
                     requests_meta={"req": request},
                     wa_dump_block_wise=block_wise,
+                    _record_dump_dispatch=lambda plans: 0,
                 )
                 for name in ("_generate_dispatch_meta", "_slice_group_block_ids"):
                     setattr(connector, name, types.MethodType(methods[name], connector))
