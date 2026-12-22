@@ -14,6 +14,7 @@ import yaml
 from sglang.srt.distributed.parallel_state import get_world_group
 
 from ucm.integration.sglang.metrics import measure_io
+from ucm.integration.sglang.ucm_direct_store_adapter import UcmDirectStoreAdapter
 from ucm.store.factory_v1 import UcmConnectorFactoryV1
 
 if TYPE_CHECKING:
@@ -45,6 +46,33 @@ class UnifiedCacheStoreConfig:
     config: Dict[str, Any]
     launch_config: Optional[Dict[str, Any]] = None
     split_sizes: Optional[tuple[int, ...]] = None
+
+    def split_gc_capacities(self) -> Dict[str, int]:
+        """Share one Posix GC budget across the non-empty segments of a KV page."""
+        total = int(self.config.get("posix_capacity_gb") or 0)
+        if (
+            not self.split_sizes
+            or not total
+            or not self.config.get("posix_gc_enable", True)
+        ):
+            return {}
+        weights = {str(i): size for i, size in enumerate(self.split_sizes) if size}
+        if total < len(weights):
+            raise ValueError(
+                f"Split KV GC requires posix_capacity_gb >= {len(weights)} "
+                "to allocate at least 1 GiB per non-empty segment"
+            )
+        capacities = UcmDirectStoreAdapter._allocate_weighted_budget(
+            total, weights, budget_name="posix_capacity_gb"
+        )
+        # A zero allocation disables Posix GC. Borrow one GiB from the
+        # largest allocation for each segment rounded down to zero.
+        for segment, capacity in capacities.items():
+            if not capacity:
+                largest = max(capacities, key=capacities.get)
+                capacities[largest] -= 1
+                capacities[segment] = 1
+        return capacities
 
     def fixed_size_config(
         self, namespace: str, tensor_size: int, tensors_per_block: int = 1
@@ -233,6 +261,7 @@ class SglangUcmConnector:
         connector.ucm_store_config = ucm_store_config
         if connector.split_sizes is not None:
             connector.registered_pools["kv"] = mem_pool_host
+            capacities = ucm_store_config.split_gc_capacities()
             configs = []
             for index, size in enumerate(connector.split_sizes):
                 if not size:
@@ -242,6 +271,8 @@ class SglangUcmConnector:
                 )
                 # Segment addresses and lengths may not meet O_DIRECT alignment.
                 cfg.setdefault("io_direct", False)
+                if capacities:
+                    cfg["posix_capacity_gb"] = capacities[str(index)]
                 configs.append(cfg)
             connector._register_components(
                 "kv", configs, [size for size in connector.split_sizes if size]

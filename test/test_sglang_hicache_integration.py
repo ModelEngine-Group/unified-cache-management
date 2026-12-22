@@ -142,8 +142,31 @@ def make_v1_connector(*, is_mla=False, tp_rank=0, tp_size=1, pp_rank=0, pp_size=
     return value, store
 
 
-@pytest.mark.parametrize("sizes", [(7, 3, 2), (7, 0, 2), (7, 7, 2)])
-def test_split_mla_v1_multi_store(sizes, monkeypatch, tmp_path):
+def test_split_gc_capacity_limits():
+    config = UnifiedCacheStoreConfig(
+        module_path=None,
+        name="FakePosix",
+        config={"posix_capacity_gb": 2},
+        split_sizes=(7, 7, 2),
+    )
+    with pytest.raises(ValueError, match="posix_capacity_gb >= 3"):
+        config.split_gc_capacities()
+    config.config["posix_gc_enable"] = False
+    assert config.split_gc_capacities() == {}
+    config.config = {"posix_capacity_gb": 0}
+    assert config.split_gc_capacities() == {}
+
+
+@pytest.mark.parametrize(
+    "sizes, budget, expected",
+    [
+        ((7, 3, 2), None, [None, None, None]),
+        ((7, 0, 2), 90, [70, 20]),
+        ((7, 7, 2), 128, [56, 56, 16]),
+        ((100, 1, 1), 10, [8, 1, 1]),
+    ],
+)
+def test_split_mla_v1_multi_store(sizes, budget, expected, monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     pool = FakeHostPool(page_size=2, component_sizes=sizes)
     pool.layout = "page_first_kv_split"
@@ -179,6 +202,9 @@ def test_split_mla_v1_multi_store(sizes, monkeypatch, tmp_path):
             }
         },
     )
+    if budget is not None:
+        cfg = config.extra_config["kv_connector_extra_config"]["ucm_connector_config"]
+        cfg["posix_capacity_gb"] = budget
     stores = []
 
     class SegmentStore(FakeStore):
@@ -220,6 +246,7 @@ def test_split_mla_v1_multi_store(sizes, monkeypatch, tmp_path):
         (store, sizes[i]) for i, store in zip(segments, stores, strict=True)
     ]
     assert len(stores) == len(segments)
+    assert [s.config.get("posix_capacity_gb") for s in stores] == expected
     assert len({s.config["storage_backends"][0] for s in stores}) == len(segments)
     keys = ["page-1", "page-0"]
     encoded = connector._encode_keys(connector._get_physical_keys(keys))
