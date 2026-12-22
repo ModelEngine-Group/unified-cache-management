@@ -1822,6 +1822,8 @@
 
         ## 1. Context Below 1M
 
+        <span id="a5-glm-5-3-w8a8c8-034rc"></span>
+
         Based on **vLLM-Ascend 0.34rc**, this deploys GLM5.2 in the Context Below 1M scenario (`--max-model-len 135000`). Layout, scripts, and parameters follow the 2P1D topology of the [vLLM-Ascend GLM5.2 official tutorial](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/GLM5.2.html#51-context-below-1m).
 
         ### 1.1 Start Containers
@@ -2352,6 +2354,8 @@
         The only difference from the official tutorial is the Prefill `--kv-transfer-config`: the outer layer becomes `MultiConnector`, appending a `UCMConnector` sub-connector next to the original `MooncakeConnectorV2` producer entry; the Decode-side configuration is identical to the official one. Mooncake's `kv_port`, `engine_id`, `use_ascend_direct`, and topology declaration blocks are all kept. The UCM cache provides best-effort prefix reuse and does not participate in per-request P-to-D handoff; see [Combining Transfer Connectors with UCM](../../../capabilities/pd-disaggregation/distributed.md) for verifying reuse.
 
         ## 2. 1M Long-Context Version
+
+        <span id="a5-glm-5-3-w8a8c8-030"></span>
 
         This chapter is based on **vLLM-Ascend 0.30** and deploys the GLM5.3 1M long-context scenario (`--max_model_len 1048576`). Unlike Context Below 1M above (0.34rc): Prefill is **TP8 × PP2** across two nodes without PCP; Decode is **TP8 × DCP8** (`--decode-context-parallel-size 8 --cp-kv-cache-interleave-size 128`). The KV path is still the transfer-connector-plus-UCM combination: the Prefill side combines MooncakeConnectorV2 (P-to-D transfer) and UCMConnector (prefix cache) via `MultiConnector`, while the Decode side runs only the Mooncake consumer and is **unaware of UCM**. Mooncake ports are P:30000 / D:30300; the Prefill-side MultiConnector `engine_id` is filled in per DP rank (the two Prefill instances use `"0"` and `"1"`). The UCM configuration reuses the `/etc/ucm/pd.yaml` from 1.3.
 

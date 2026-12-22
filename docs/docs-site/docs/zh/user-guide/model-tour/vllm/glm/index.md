@@ -1822,6 +1822,8 @@
 
         ## 1. 上下文长度小于1M
 
+        <span id="a5-glm-5-3-w8a8c8-034rc"></span>
+
         基于 **vLLM-Ascend 0.34rc**，部署 GLM5.2 的 Context Below 1M 场景（`--max-model-len 135000`）。布局、脚本与参数对照 [vLLM-Ascend GLM5.2 官方教程](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/GLM5.2.html#51-context-below-1m)的 2P1D 拓扑。
 
         ### 1.1 启动容器
@@ -2352,6 +2354,8 @@
         与官方教程的差异仅在 Prefill 的 `--kv-transfer-config`：外层换成 `MultiConnector`，在原 `MooncakeConnectorV2` 生产者子项之外追加 `UCMConnector` 子项；Decode 侧配置与官方完全一致。Mooncake 的 `kv_port`、`engine_id`、`use_ascend_direct` 与拓扑声明块全部保留。UCM 缓存为 best-effort 前缀复用，不参与请求级 P→D 交接；复用效果验证见[传输连接器与 UCM 组合](../../../capabilities/pd-disaggregation/distributed.md)。
 
         ## 2. 1M 长上下文版本
+
+        <span id="a5-glm-5-3-w8a8c8-030"></span>
 
         本小节基于 **vLLM-Ascend 0.30**，部署 GLM5.3 的 1M 长上下文场景（`--max_model_len 1048576`）。与上文 Context Below 1M（0.34rc）不同：Prefill 为 **TP8 × PP2** 跨两节点、无 PCP；Decode 为 **TP8 × DCP8**（`--decode-context-parallel-size 8 --cp-kv-cache-interleave-size 128`）。KV 路径仍为"传输连接器与 UCM 组合"：Prefill 侧 `MultiConnector` 组合 MooncakeConnectorV2（P→D 传输）与 UCMConnector（前缀缓存），Decode 侧仅 Mooncake consumer，**不感知 UCM**。Mooncake 端口为 P:30000 / D:30300；P 侧 MultiConnector 的 `engine_id` 按所在 DP rank 填写（两个 Prefill 实例分别填 `"0"`、`"1"`）。UCM 配置沿用 1.3 节的 `/etc/ucm/pd.yaml`。
 
