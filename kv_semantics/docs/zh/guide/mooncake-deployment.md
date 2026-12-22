@@ -232,6 +232,12 @@ inference.engine=sglang
 client.namespace_value_sizes=default:4096
 ```
 
+### 4.3 模型布局与偏移对齐
+
+默认关闭模型偏移映射。关闭时，KVClient 忽略 `model.*` 参数，保留调用方传入的偏移，并使用手动配置的命名空间容量。若上游已完成对齐，请保持关闭。
+
+如需启用偏移映射，请设置 `client.enable_offset_mapping=true`，参照 [kv_test_aicpu.conf](../../../kv_test/kv_test_aicpu.conf) 填写与推理引擎一致的模型参数，并将 `model.base_kvns` 设为 Mooncake 租户名。初始化时，KVClient 将每个 Slice 的起始偏移按 512 B 对齐，并据此计算各命名空间的容量。最后一个 Slice 的尾部不额外补齐。更换布局后，请勿复用旧缓存。
+
 ## 5. 启用 ExternalStore 并启动服务
 
 ### 5.1 配置环境变量并启动

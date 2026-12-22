@@ -144,7 +144,6 @@ servingEngineSpec:
             ucm_connector_config:
               io_direct: false
               store_pipeline: "Cache|Posix"
-              cache_buffer_capacity_gb: 64
               use_gdr: false
     storage:
       # 每项从 dynamicPVC、staticPVC、persistentVolumeClaim、hostPath、csi、nfs 中选择一种来源。

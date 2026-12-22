@@ -62,22 +62,15 @@
         ucm_connector_config:
           store_pipeline: "Cache|Posix"
           storage_backends: "/data/ucm/cache"
-          io_direct: false
-          cache_buffer_capacity_gb: 64
-          posix_capacity_gb: 0
-          use_gdr: false
-
-    enable_event_sync: true
-    use_layerwise: true
-    enable_record_traces: false
-    use_lite: false
-    persist_token_threshold: 0
+          posix_capacity_gb: 10240
+          posix_io_engine: "psync"
+          posix_data_trans_concurrency: 32
     EOF
     ```
 
     - `Cache|Posix` 通过主机内存传输 KV 数据，并将其持久化到 `/data/ucm/cache`。
-    - `cache_buffer_capacity_gb: 64` 设置主机缓存缓冲区预算。
-    - `posix_capacity_gb: 0` 关闭基于容量的 Posix 垃圾回收，不会关闭文件系统写入。
+    - `posix_capacity_gb: 10240` 设置 UCM 可使用的文件系统容量（GiB），预计 KV 缓存用量达到约 70% 时开始垃圾回收。
+    - `posix_io_engine: "psync"` 使用同步 I/O 引擎，`posix_data_trans_concurrency: 32` 限制并发传输任务数。
 
     参数定义见[配置参数](../../../reference/config-parameters.md)。
 
@@ -158,18 +151,345 @@
 
     预期返回 HTTP 200，模型列表包含 `MiniMax-M2.7`，Chat Completions 响应包含 `choices` 字段。
 
+=== "A3"
+
+    本教程使用预构建 Docker 镜像，在 Atlas 800I A3 上通过 vLLM-Ascend 部署 [MiniMax-M3.1-Flash-W4A8](https://www.modelscope.cn/models/vllm-ascend/MiniMax-M3.1-Flash-W4A8) 并接入 UCM。
+
+    <h2>1. 启动 Docker 容器</h2>
+
+    将 `MODEL_PATH` 设为本地模型目录，从[快速开始](../../quick_start/index.md#vllm-ascend)复制支持 MiniMax-M3.1-Flash 且适配 Atlas 800I A3 的 **UCM 镜像**地址到 `IMAGE`，在**宿主机**执行：
+
+    ```bash
+    export MODEL_PATH=/data/weights/MiniMax-M3.1-Flash-W4A8
+    export IMAGE='<full A3 UCM image reference from Quickstart>'
+    export CONTAINER_NAME=minimax31flash-ucm-a3
+
+    mkdir -p /data/ucm/cache /data/ucm/log
+    docker pull "$IMAGE"
+
+    docker run --rm -it \
+        --name "$CONTAINER_NAME" \
+        --network host \
+        --ipc=host \
+        --device /dev/davinci0 \
+        --device /dev/davinci1 \
+        --device /dev/davinci2 \
+        --device /dev/davinci3 \
+        --device /dev/davinci4 \
+        --device /dev/davinci5 \
+        --device /dev/davinci6 \
+        --device /dev/davinci7 \
+        --device /dev/davinci8 \
+        --device /dev/davinci9 \
+        --device /dev/davinci10 \
+        --device /dev/davinci11 \
+        --device /dev/davinci12 \
+        --device /dev/davinci13 \
+        --device /dev/davinci14 \
+        --device /dev/davinci15 \
+        --device /dev/davinci_manager \
+        --device /dev/devmm_svm \
+        --device /dev/hisi_hdc \
+        -v /usr/local/dcmi:/usr/local/dcmi:ro \
+        -v /usr/local/Ascend/driver/tools/hccn_tool:/usr/local/Ascend/driver/tools/hccn_tool:ro \
+        -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi:ro \
+        -v /usr/local/Ascend/driver:/usr/local/Ascend/driver:ro \
+        -v /etc/ascend_install.info:/etc/ascend_install.info:ro \
+        -v /etc/hccn.conf:/etc/hccn.conf:ro \
+        -v "$MODEL_PATH:/data/weights/MiniMax-M3.1-Flash-W4A8:ro" \
+        -v /data/ucm:/data/ucm \
+        -e ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15 \
+        -e ENABLE_UCM_PATCH=1 \
+        -e UCM_LOG_PATH=/data/ucm/log \
+        --workdir /workspace \
+        --entrypoint /bin/bash \
+        "$IMAGE"
+    ```
+
+    <h2>2. 配置 UCM</h2>
+
+    在**容器内**执行，创建 `/workspace/ucm_config_example.yaml`：
+
+    ```bash
+    cat > /workspace/ucm_config_example.yaml <<'EOF'
+    ucm_connectors:
+      - ucm_connector_name: "UcmPipelineStore"
+        ucm_connector_config:
+          store_pipeline: "Cache|Posix"
+          storage_backends: "/data/ucm/cache"
+          posix_capacity_gb: 10240
+          posix_io_engine: "psync"
+          posix_data_trans_concurrency: 32
+    EOF
+    ```
+
+    - `Cache|Posix` 通过主机内存传输 KV 数据，并将其持久化到 `/data/ucm/cache`。
+    - `posix_capacity_gb: 10240` 设置 UCM 可使用的文件系统容量（GiB），预计 KV 缓存用量达到约 70% 时开始垃圾回收。
+    - `posix_io_engine: "psync"` 使用同步 I/O 引擎，`posix_data_trans_concurrency: 32` 限制并发传输任务数。
+
+    参数定义见[配置参数](../../../reference/config-parameters.md)。
+
+    <h2>3. 启动在线服务</h2>
+
+    服务参数参考 [vLLM-Ascend 官方指南](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/MiniMax-M3.1-Flash.html)。按官方 A3 示例要求，将 `HCCL_IF_IP` 设为当前节点的主机通信 IP。
+
+    在**容器内**执行：
+
+    ```bash
+    export MODEL_PATH=/data/weights/MiniMax-M3.1-Flash-W4A8
+    export ENABLE_UCM_PATCH=1
+    export UCM_LOG_PATH=/data/ucm/log
+    export UC_LOGGER_LEVEL=info
+
+    export VLLM_USE_V2_MODEL_RUNNER=1
+    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+    export HCCL_BUFFSIZE=1024
+    export HCCL_IF_BASE_PORT=61000
+    export HCCL_OP_EXPANSION_MODE="AIV"
+    export HCCL_IF_IP="<host communication IP>"
+
+    vllm serve "$MODEL_PATH" \
+        --host 0.0.0.0 \
+        --port 7800 \
+        --served-model-name minimax-m3.1-flash \
+        --trust-remote-code \
+        --max-model-len 133000 \
+        --tensor-parallel-size 4 \
+        --data-parallel-size 4 \
+        --enable-expert-parallel \
+        --max-num-seqs 32 \
+        --disable-hybrid-kv-cache-manager \
+        --gpu-memory-utilization 0.92 \
+        --quantization ascend \
+        --reasoning-parser minimax_m3 \
+        --enable-auto-tool-choice \
+        --tool-call-parser minimax_m3 \
+        --limit-mm-per-prompt '{"image":1,"video":0}' \
+        --enable-chunked-prefill \
+        --enable-prefix-caching \
+        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+        --additional-config '{
+            "enable_cpu_binding": true,
+            "enable_flashcomm1": true,
+            "multistream_overlap_shared_expert": true,
+            "enable_shared_expert_dp": true,
+            "weight_nz_mode": 1
+        }' \
+        --speculative-config '{
+            "method":"dspark",
+            "num_speculative_tokens":7,
+            "enforce_eager":false,
+            "kv_cache_dtype":"bfloat16"
+        }' \
+        --safetensors-load-strategy prefetch \
+        --kv-transfer-config '{
+            "kv_connector": "UCMConnector",
+            "kv_connector_module_path": "ucm.integration.vllm.ucm_connector",
+            "kv_role": "kv_both",
+            "kv_connector_extra_config": {
+                "UCM_CONFIG_FILE": "/workspace/ucm_config_example.yaml"
+            }
+        }'
+    ```
+
+    `--kv-transfer-config` 用于将 vLLM 接入 UCM，并指定上一步创建的配置文件：
+
+    | 字段 | 作用 |
+    | --- | --- |
+    | `kv_connector` | 选择 `UCMConnector`。 |
+    | `kv_connector_module_path` | 指定 Connector 模块：`ucm.integration.vllm.ucm_connector`。 |
+    | `kv_role` | `kv_both` 同时启用缓存加载和保存。 |
+    | `kv_connector_extra_config.UCM_CONFIG_FILE` | 指向 `/workspace/ucm_config_example.yaml`。 |
+
+    <h2>4. 调用 API</h2>
+
+    服务就绪后，打开**第二个宿主机终端**：
+
+    ```bash
+    curl --fail http://127.0.0.1:7800/health
+    curl --fail http://127.0.0.1:7800/v1/models
+
+    curl --fail-with-body http://127.0.0.1:7800/v1/chat/completions \
+        -H 'Content-Type: application/json' \
+        -d '{
+            "model": "minimax-m3.1-flash",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": "Explain the role of KV cache in large language model inference."
+                }
+            ],
+            "max_completion_tokens": 1024,
+            "temperature": 0
+        }'
+    ```
+
+    预期返回 HTTP 200，模型列表包含 `minimax-m3.1-flash`，Chat Completions 响应包含 `choices` 字段。
+
+=== "A5"
+
+    本教程使用预构建 Docker 镜像，在 Ascend 950DT 上通过 vLLM-Ascend 部署 [MiniMax-M3.1-Flash-W8A8-MXFP8](https://www.modelscope.cn/models/Eco-Tech/Minimax-M3.1-Flash-w8a8-mxfp8) 并接入 UCM。
+
+    <h2>1. 启动 Docker 容器</h2>
+
+    将 `MODEL_PATH` 设为本地模型目录。[快速开始](../../quick_start/index.md#vllm-ascend)的选择器不列出 A5，因此 `IMAGE` 直接使用 UCM v0.11.0rc1 发布的 A5 **UCM 镜像**，在**宿主机**执行：
+
+    ```bash
+    export MODEL_PATH=/data/weights/MiniMax-M3.1-Flash-W8A8-MXFP8
+    export IMAGE=docker.io/unifiedcachemanager/vllm-ascend:v0.30.0-a5-ucm-0.11.0rc1
+    export CONTAINER_NAME=minimax31flash-ucm-a5
+
+    mkdir -p /data/ucm/cache /data/ucm/log
+    docker pull "$IMAGE"
+
+    docker run --rm -it \
+        --name "$CONTAINER_NAME" \
+        --network host \
+        --shm-size=100g \
+        -e ASCEND_VISIBLE_DEVICES=0-7 \
+        -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
+        -v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json \
+        -v /etc/hixlep/:/etc/hixlep/ \
+        -v /usr/local/sbin:/usr/local/sbin \
+        -v /lib/route.conf:/lib/route.conf \
+        -v "$MODEL_PATH:/data/weights/MiniMax-M3.1-Flash-W8A8-MXFP8:ro" \
+        -v /data/ucm:/data/ucm \
+        -e ENABLE_UCM_PATCH=1 \
+        -e UCM_LOG_PATH=/data/ucm/log \
+        --workdir /workspace \
+        --entrypoint /bin/bash \
+        "$IMAGE"
+    ```
+
+    该命令要求**宿主机**已安装 [Ascend Docker Runtime](https://docs.vllm.ai/projects/vllm-ascend-cn/zh-cn/latest/getting_started/installation.html#installation-ascend-docker-runtime)。它会读取 `ASCEND_VISIBLE_DEVICES`，挂载驱动并将选中的设备绑定到容器，因此无需手动映射 `/dev/davinci*` 设备。
+
+    <h2>2. 配置 UCM</h2>
+
+    在**容器内**执行，创建 `/workspace/ucm_config_example.yaml`：
+
+    ```bash
+    cat > /workspace/ucm_config_example.yaml <<'EOF'
+    ucm_connectors:
+      - ucm_connector_name: "UcmPipelineStore"
+        ucm_connector_config:
+          store_pipeline: "Cache|Posix"
+          storage_backends: "/data/ucm/cache"
+          posix_capacity_gb: 10240
+          posix_io_engine: "psync"
+          posix_data_trans_concurrency: 32
+    EOF
+    ```
+
+    - `Cache|Posix` 通过主机内存传输 KV 数据，并将其持久化到 `/data/ucm/cache`。
+    - `posix_capacity_gb: 10240` 设置 UCM 可使用的文件系统容量（GiB），预计 KV 缓存用量达到约 70% 时开始垃圾回收。
+    - `posix_io_engine: "psync"` 使用同步 I/O 引擎，`posix_data_trans_concurrency: 32` 限制并发传输任务数。
+
+    参数定义见[配置参数](../../../reference/config-parameters.md)。
+
+    <h2>3. 启动在线服务</h2>
+
+    服务参数参考 [vLLM-Ascend 官方指南](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/MiniMax-M3.1-Flash.html)。
+
+    在**容器内**执行：
+
+    ```bash
+    export MODEL_PATH=/data/weights/MiniMax-M3.1-Flash-W8A8-MXFP8
+    export ENABLE_UCM_PATCH=1
+    export UCM_LOG_PATH=/data/ucm/log
+    export UC_LOGGER_LEVEL=info
+
+    export VLLM_USE_V2_MODEL_RUNNER=1
+    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+    export HCCL_BUFFSIZE=1024
+    export HCCL_OP_EXPANSION_MODE="CCU_SCHED"
+
+    vllm serve "$MODEL_PATH" \
+        --host 0.0.0.0 \
+        --port 7800 \
+        --served-model-name minimax-m3.1-flash \
+        --trust-remote-code \
+        --max-model-len 133000 \
+        --tensor-parallel-size 4 \
+        --data-parallel-size 2 \
+        --enable-expert-parallel \
+        --max-num-seqs 32 \
+        --disable-hybrid-kv-cache-manager \
+        --gpu-memory-utilization 0.92 \
+        --quantization ascend \
+        --reasoning-parser minimax_m3 \
+        --limit-mm-per-prompt '{"image":1,"video":0}' \
+        --enable-chunked-prefill \
+        --enable-prefix-caching \
+        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+        --additional-config '{
+            "enable_cpu_binding": true,
+            "enable_flashcomm1": true,
+            "multistream_overlap_shared_expert": false,
+            "enable_shared_expert_dp": true
+        }' \
+        --speculative-config '{
+            "method":"dspark",
+            "num_speculative_tokens":7,
+            "enforce_eager":true,
+            "kv_cache_dtype":"bfloat16"
+        }' \
+        --safetensors-load-strategy prefetch \
+        --kv-transfer-config '{
+            "kv_connector": "UCMConnector",
+            "kv_connector_module_path": "ucm.integration.vllm.ucm_connector",
+            "kv_role": "kv_both",
+            "kv_connector_extra_config": {
+                "UCM_CONFIG_FILE": "/workspace/ucm_config_example.yaml"
+            }
+        }'
+    ```
+
+    `--kv-transfer-config` 用于将 vLLM 接入 UCM，并指定上一步创建的配置文件：
+
+    | 字段 | 作用 |
+    | --- | --- |
+    | `kv_connector` | 选择 `UCMConnector`。 |
+    | `kv_connector_module_path` | 指定 Connector 模块：`ucm.integration.vllm.ucm_connector`。 |
+    | `kv_role` | `kv_both` 同时启用缓存加载和保存。 |
+    | `kv_connector_extra_config.UCM_CONFIG_FILE` | 指向 `/workspace/ucm_config_example.yaml`。 |
+
+    <h2>4. 调用 API</h2>
+
+    服务就绪后，打开**第二个宿主机终端**：
+
+    ```bash
+    curl --fail http://127.0.0.1:7800/health
+    curl --fail http://127.0.0.1:7800/v1/models
+
+    curl --fail-with-body http://127.0.0.1:7800/v1/chat/completions \
+        -H 'Content-Type: application/json' \
+        -d '{
+            "model": "minimax-m3.1-flash",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": "Explain the role of KV cache in large language model inference."
+                }
+            ],
+            "max_completion_tokens": 1024,
+            "temperature": 0
+        }'
+    ```
+
+    预期返回 HTTP 200，模型列表包含 `minimax-m3.1-flash`，Chat Completions 响应包含 `choices` 字段。
+
 === "H100"
 
-    本教程使用预构建 Docker 镜像，在 NVIDIA H100 上通过 vLLM 部署 `MiniMax-M2.7` 并接入 UCM。
+    本教程使用预构建 Docker 镜像，在 NVIDIA H100 上通过 vLLM 部署 `MiniMax-M3` 并接入 UCM。
 
-    ## 1. 启动 Docker 容器
+    <h2>1. 启动 Docker 容器</h2>
 
     将 `MODEL_PATH` 设为本地模型目录，从[快速开始](../../quick_start/index.md#vllm)复制支持该模型和 H100 的 CUDA **UCM 镜像**地址到 `IMAGE`，在**宿主机**执行：
 
     ```bash
-    export MODEL_PATH=/data/weights/MiniMax-M2.7
+    export MODEL_PATH=/data/weights/MiniMax-M3
     export IMAGE='<full CUDA UCM image reference from Quickstart>'
-    export CONTAINER_NAME=minimax27-ucm-h100
+    export CONTAINER_NAME=minimax3-ucm-h100
 
     mkdir -p /data/ucm/cache /data/ucm/log
     docker pull "$IMAGE"
@@ -179,14 +499,14 @@
         --gpus '"device=0,1,2,3,4,5,6,7"' \
         --ipc=host \
         --network=host \
-        -v "$MODEL_PATH:/data/weights/MiniMax-M2.7:ro" \
+        -v "$MODEL_PATH:/data/weights/MiniMax-M3:ro" \
         -v /data/ucm:/data/ucm \
         --workdir /workspace \
         --entrypoint /bin/bash \
         "$IMAGE"
     ```
 
-    ## 2. 配置 UCM
+    <h2>2. 配置 UCM</h2>
 
     在**容器内**执行，创建 `/workspace/ucm_config_example.yaml`：
 
@@ -199,31 +519,24 @@
         ucm_connector_config:
           store_pipeline: "Cache|Posix"
           storage_backends: "/data/ucm/cache"
-          io_direct: false
-          cache_buffer_capacity_gb: 64
-          posix_capacity_gb: 0
-          use_gdr: false
-
-    enable_event_sync: true
-    use_layerwise: true
-    enable_record_traces: false
-    use_lite: false
-    persist_token_threshold: 0
+          posix_capacity_gb: 10240
+          posix_io_engine: "psync"
+          posix_data_trans_concurrency: 32
     EOF
     ```
 
     - `Cache|Posix` 通过主机内存传输 KV 数据，并将其持久化到 `/data/ucm/cache`。
-    - `cache_buffer_capacity_gb: 64` 设置主机缓存缓冲区预算。
-    - `posix_capacity_gb: 0` 关闭基于容量的 Posix 垃圾回收，不会关闭文件系统写入。
+    - `posix_capacity_gb: 10240` 设置 UCM 可使用的文件系统容量（GiB），预计 KV 缓存用量达到约 70% 时开始垃圾回收。
+    - `posix_io_engine: "psync"` 使用同步 I/O 引擎，`posix_data_trans_concurrency: 32` 限制并发传输任务数。
 
     参数定义见[配置参数](../../../reference/config-parameters.md)。
 
-    ## 3. 启动在线服务
+    <h2>3. 启动在线服务</h2>
 
     在**容器内**执行：
 
     ```bash
-    export MODEL_PATH=/data/weights/MiniMax-M2.7
+    export MODEL_PATH=/data/weights/MiniMax-M3
     export ENABLE_UCM_PATCH=1
     export UCM_LOG_PATH=/data/ucm/log
 
@@ -232,7 +545,7 @@
         --port 7800 \
         --data-parallel-size 1 \
         --tensor-parallel-size 4 \
-        --served-model-name minimax-m2.7 \
+        --served-model-name minimax-m3 \
         --trust-remote-code \
         --max-model-len 32768 \
         --max-num-seqs 8 \
@@ -241,8 +554,8 @@
         --enable-prefix-caching \
         --block-size 128 \
         --enable-auto-tool-choice \
-        --tool-call-parser minimax_m2 \
-        --reasoning-parser minimax_m2 \
+        --tool-call-parser minimax_m3 \
+        --reasoning-parser minimax_m3 \
         --enforce-eager \
         --kv-transfer-config '{
             "kv_connector": "UCMConnector",
@@ -263,7 +576,7 @@
     | `kv_role` | `kv_both` 同时启用缓存加载和保存。 |
     | `kv_connector_extra_config.UCM_CONFIG_FILE` | 指向 `/workspace/ucm_config_example.yaml`。 |
 
-    ## 4. 调用 API
+    <h2>4. 调用 API</h2>
 
     服务就绪后，打开**第二个宿主机终端**：
 
@@ -274,7 +587,7 @@
     curl --fail-with-body http://127.0.0.1:7800/v1/chat/completions \
         -H 'Content-Type: application/json' \
         -d '{
-            "model": "minimax-m2.7",
+            "model": "minimax-m3",
             "messages": [
                 {
                     "role": "user",
@@ -286,4 +599,4 @@
         }'
     ```
 
-    预期返回 HTTP 200，模型列表包含 `minimax-m2.7`，Chat Completions 响应包含 `choices` 字段。
+    预期返回 HTTP 200，模型列表包含 `minimax-m3`，Chat Completions 响应包含 `choices` 字段。

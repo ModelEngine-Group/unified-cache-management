@@ -202,6 +202,12 @@ counter:
     documentation: "Number of Posix open failures"
   - name: "posix_io_errors_total"
     documentation: "Number of Posix read, write, or AIO completion failures"
+  - name: "posix_hotness_touched_blocks_total"
+    documentation: "Number of hotness touches (utime) issued by Posix hotness workers"
+  - name: "posix_hotness_dropped_blocks_total"
+    documentation: "Number of hotness touches dropped because the Posix hotness queue was full"
+  - name: "posix_hotness_deduped_blocks_total"
+    documentation: "Number of hotness touches merged into a block already waiting in the Posix hotness queue"
 
   # -- YuanRong stage: successful shard source and resource-log counters ----
   - name: "yuanrong_load_success_shards_total"
@@ -306,6 +312,10 @@ counter:
     documentation: "Number of connector dump submit failures"
   - name: "connector_dump_wait_errors_total"
     documentation: "Number of connector dump wait failures"
+  - name: "connector_dump_pinned_blocks_total"
+    documentation: "Number of vLLM KV cache blocks pinned while async dumps are in flight"
+  - name: "connector_dump_unpinned_blocks_total"
+    documentation: "Number of vLLM KV cache blocks unpinned after async dumps complete"
 
   # -- DramStore client observability -----------------------------------------
   - name: "dramstore_lookup_tasks_submitted_total"
@@ -514,6 +524,12 @@ gauge:
     multiprocess_mode: "livemostrecent"
   - name: "posix_gc_running"
     documentation: "Posix garbage collection state, where 1 is running and 0 is idle"
+    multiprocess_mode: "livemostrecent"
+  - name: "posix_gc_cycle_removed_files"
+    documentation: "Files removed by the Posix GC check of the latest interval, 0 if none ran"
+    multiprocess_mode: "livemostrecent"
+  - name: "posix_hotness_pending_blocks"
+    documentation: "Posix hotness backlog in blocks, summed over all Posix stores in the process: queued touches plus blocks in utime batches not yet finished"
     multiprocess_mode: "livemostrecent"
 
   # -- DramStore client observability -----------------------------------------

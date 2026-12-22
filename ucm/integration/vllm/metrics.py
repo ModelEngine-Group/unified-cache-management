@@ -65,24 +65,29 @@ class UCMConnectorStats(KVConnectorStats):
         histogram_stats: dict[str, Any],
         worker_rank: int | str | None,
         metric_definitions: list[MetricDefinition],
+        *,
+        definitions_by_name: dict[str, MetricDefinition] | None = None,
+        dynamic_bases: list[tuple[str, MetricDefinition]] | None = None,
     ) -> "UCMConnectorStats":
         stats = cls(worker_rank=worker_rank)
+        if not counter_stats and not gauge_stats and not histogram_stats:
+            return stats
         rank = stats._rank_key()
-        definitions_by_name = {
-            definition.name: definition
-            for definition in metric_definitions
-            if definition.vllm_connector_enabled
-        }
-        # Dynamic-label wire names (base_<digits>) resolve to their base
-        # definition for the type check, but stay keyed by the suffixed name so
-        # observe() can decode the label value.
-        dynamic_bases = dynamic_label_bases(
-            [
+        if definitions_by_name is None or dynamic_bases is None:
+            enabled_defs = [
                 definition
                 for definition in metric_definitions
                 if definition.vllm_connector_enabled
             ]
-        )
+            if definitions_by_name is None:
+                definitions_by_name = {
+                    definition.name: definition for definition in enabled_defs
+                }
+            # Dynamic-label wire names (base_<digits>) resolve to their base
+            # definition for the type check, but stay keyed by the suffixed name so
+            # observe() can decode the label value.
+            if dynamic_bases is None:
+                dynamic_bases = dynamic_label_bases(enabled_defs)
 
         def _resolve(metric_name: str) -> MetricDefinition | None:
             definition = definitions_by_name.get(metric_name)
@@ -157,7 +162,7 @@ class UCMConnectorStats(KVConnectorStats):
                 rank_data.setdefault(metric_name, []).append(value_float)
 
     def clone_and_reset(self) -> "UCMConnectorStats":
-        snapshot = copy.deepcopy(self.data)
+        snapshot = self.data
         self.reset()
         return UCMConnectorStats(data=snapshot, worker_rank=self.worker_rank)
 

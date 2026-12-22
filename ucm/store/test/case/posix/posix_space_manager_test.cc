@@ -141,7 +141,7 @@ TEST_F(UCPosixSpaceManagerTest, ShardScansIgnoreSharedFilesystemProbe)
     EXPECT_EQ(layout.CountFilesInShard(Path(), "data"), 1U);
     const auto oldest = layout.GetOldestFiles(Path(), "data", 1.0, 10);
     ASSERT_EQ(oldest.size(), 1U);
-    EXPECT_EQ(oldest.front(), block);
+    EXPECT_EQ(oldest.front().blockId, block);
     const auto candidates = layout.GetColdestCandidates(Path(), "data", 1.0, 10);
     ASSERT_EQ(candidates.size(), 1U);
     EXPECT_EQ(candidates.front().blockId, block);

@@ -235,6 +235,19 @@ _STORE_COUNTER_METRICS = [
         "Number of Posix read, write, or AIO completion failures",
     ),
     (
+        "posix_hotness_touched_blocks_total",
+        "Number of hotness touches (utime) issued by Posix hotness workers",
+    ),
+    (
+        "posix_hotness_dropped_blocks_total",
+        "Number of hotness touches dropped because the Posix hotness queue was full",
+    ),
+    (
+        "posix_hotness_deduped_blocks_total",
+        "Number of hotness touches merged into a block already waiting in the Posix "
+        "hotness queue",
+    ),
+    (
         "posix_handle_cache_hit_total",
         "Number of Posix load handle-cache hits",
     ),
@@ -642,6 +655,14 @@ _CONNECTOR_COUNTER_METRICS = [
         "connector_dump_wait_errors_total",
         "Number of connector dump wait failures",
     ),
+    (
+        "connector_dump_pinned_blocks_total",
+        "Number of vLLM KV cache blocks pinned while async dumps are in flight",
+    ),
+    (
+        "connector_dump_unpinned_blocks_total",
+        "Number of vLLM KV cache blocks unpinned after async dumps complete",
+    ),
     # -- Multimodal Encoder Cache (EC) connector observability ----------------
     # Exported exclusively by UCMECPromMetrics to avoid duplicate registration
     # when UCMConnector (KV) and UCMECConnector (EC) coexist in one process.
@@ -825,6 +846,17 @@ _STORE_GAUGE_METRICS = [
     (
         "posix_gc_running",
         "Posix garbage collection state, where 1 is running and 0 is idle",
+        {"multiprocess_mode": 'livemostrecent'},
+    ),
+    (
+        "posix_gc_cycle_removed_files",
+        "Files removed by the Posix GC check of the latest interval, 0 if none ran",
+        {"multiprocess_mode": 'livemostrecent'},
+    ),
+    (
+        "posix_hotness_pending_blocks",
+        "Posix hotness backlog in blocks, summed over all Posix stores in the process: "
+        "queued touches plus blocks in utime batches not yet finished",
         {"multiprocess_mode": 'livemostrecent'},
     ),
     (
@@ -1895,7 +1927,7 @@ _LINKER_METRIC_DEFINITIONS: dict[str, list[dict[str, Any]]] = {
         ),
         _histogram_metric(
             "linker_interface_lookup_duration_ms",
-            "Synchronous linker.lookup call duration including failures; not asynchronous I/O latency (ms)",
+            "linker.lookup execution time on the scheduler or worker, including failures and excluding queue wait (ms)",
             [0.01, 0.1, 0.5, 1, 5, 10, 50, 100, 500, 1000, 5000, 10000],
         ),
         _histogram_metric(

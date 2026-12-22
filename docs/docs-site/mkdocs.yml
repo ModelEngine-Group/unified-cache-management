@@ -27,6 +27,8 @@ extra_javascript:
   - assets/manifest.js
   - assets/install.js
   - assets/readthedocs.js
+  - assets/tabs-toc.js
+  - assets/model_tour_toc.js
 
 theme:
   name: material
@@ -125,6 +127,7 @@ plugins:
             Benchmark: 基准测试
             AISBench: AISBench
             GLM-5.3 on A2-8 with PD Disaggregation: GLM-5.3 + A2-8机PD分离
+            GLM5.3 1P1D on A5-4 with PD Disaggregation: GLM5.3 + A5四机1P1D
             Toolkit: 工具集
             Precheck: 环境预检
             POSIX AIO: 存储读写测试
@@ -167,6 +170,8 @@ markdown_extensions:
       emoji_generator: !!python/name:material.extensions.emoji.to_svg
 
 extra:
+  version:
+    provider: readthedocs
   social:
     - icon: fontawesome/brands/github
       link: https://github.com/ModelEngine-Group/unified-cache-management
@@ -236,6 +241,7 @@ nav:
   - Benchmark:
       - AISBench: benchmark/aisbench.md
       - GLM-5.3 on A2-8 with PD Disaggregation: benchmark/pd-disaggregation.md
+      - GLM5.3 1P1D on A5-4 with PD Disaggregation: benchmark/glm53-1p1d-a5.md
   - Toolkit:
       - toolkit/index.md
       - Precheck: toolkit/user/precheck.md

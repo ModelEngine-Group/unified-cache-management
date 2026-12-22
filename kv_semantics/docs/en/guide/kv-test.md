@@ -1,6 +1,8 @@
 <!-- Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved. -->
 # kv-test command line tool
 
+[中文](../../zh/guide/kv-test.md) | [KV Client user guide](kv-client-user-guide.md)
+
 `kv-test` is a command line validation tool for the ASU KV client path. The
 current implementation supports local smoke testing, basic request validation,
 consistency checks, and simple benchmark metrics.
@@ -11,14 +13,14 @@ that library, then reads kv-test-specific options from the same file.
 
 ## Build and environment
 
-`kv-test` is built from `ucm/transport/kv/kv-test/CMakeLists.txt`. The
+`kv-test` is built from `kv_semantics/kv_test/CMakeLists.txt`. The
 `kv_client` and `kv_transport` shared libraries are built as separate
 artifacts and loaded by `kv-test` at runtime with `dlopen`.
 
-`kv-test` is included only when ASU support is enabled:
+For a standalone local build with the FAKE provider:
 
 ```bash
-cmake -S . -B build-kv-test -DBUILD_UCM_ASU=ON -DBUILD_UCM_STORE=OFF -DBUILD_UNIT_TESTS=OFF -DRUNTIME_ENVIRONMENT=ascend -DBUILD_KV_CLIENT_PROVIDER_FAKE=ON
+cmake -S kv_semantics -B build-kv-test -DBUILD_UNIT_TESTS=OFF -DRUNTIME_ENVIRONMENT=simu -DBUILD_KV_CLIENT_PROVIDER_FAKE=ON
 cmake --build build-kv-test --target kv_transport kv_client
 cmake --build build-kv-test --target kv-test
 ```
@@ -27,32 +29,44 @@ Provider implementations are selected at build time:
 
 | CMake option | Default | Extra dependency |
 | --- | --- | --- |
-| `BUILD_KV_CLIENT_PROVIDER_AICPU` | `OFF` | Reserved for the AICPU provider library. |
+| `BUILD_KV_CLIENT_PROVIDER_AICPU` | `OFF` | Matching CANN/HCOMM/HIXL environment and `ASU_HCOMM_ROOT`. |
 | `BUILD_KV_CLIENT_PROVIDER_FAKE` | `ON` | None. |
 | `BUILD_KV_CLIENT_PROVIDER_AIV` | `OFF` | `libumc.a`, found through `KV_CLIENT_AIV_PROVIDER_ROOT`. |
+
+`RUNTIME_ENVIRONMENT=cuda` is also implemented and requires the CUDA Toolkit
+(`CUDAToolkit_ROOT`, or `CUDA_ROOT`). It currently requires FAKE enabled and
+AICPU/AIV disabled; CUDA does not provide a real ASU transport provider.
 
 The configured `transport.provider_type` must be built into `kv_transport`.
 For example, real AIV testing needs:
 
 ```bash
-cmake -S . -B build-kv-test -DBUILD_UCM_ASU=ON -DBUILD_UCM_STORE=OFF -DBUILD_UNIT_TESTS=OFF -DRUNTIME_ENVIRONMENT=ascend -DBUILD_KV_CLIENT_PROVIDER_FAKE=ON -DBUILD_KV_CLIENT_PROVIDER_AIV=ON -DKV_CLIENT_AIV_PROVIDER_ROOT=/path/to/aiv/provider
+cmake -S kv_semantics -B build-kv-test -DBUILD_UNIT_TESTS=OFF -DRUNTIME_ENVIRONMENT=ascend -DBUILD_KV_CLIENT_PROVIDER_FAKE=ON -DBUILD_KV_CLIENT_PROVIDER_AIV=ON -DKV_CLIENT_AIV_PROVIDER_ROOT=/path/to/aiv/provider
 ```
 
-The same build can be started from any working directory with:
+For an Ascend build, invoke the helper from the repository root:
 
 ```bash
-bash ucm/transport/kv/kv-test/build.sh
+bash kv_semantics/kv_test/build.sh
 ```
 
 If the shared libraries are not discoverable from the dynamic linker search
-path or from the default build-tree sibling directory, set
+path, set
 `asu.client_library_path` and `asu.transport_library_path` in the config file,
 or export `KV_TEST_ASU_CLIENT_LIB` and `KV_TEST_ASU_TRANSPORT_LIB`.
+
+For the standalone build above, run these commands from the repository root:
+
+```bash
+export KV_TEST_ASU_CLIENT_LIB="$PWD/build-kv-test/src/libkv_client.so"
+export KV_TEST_ASU_TRANSPORT_LIB="$PWD/build-kv-test/src/libkv_transport.so"
+export PATH="$PWD/build-kv-test/kv_test:$PATH"
+```
 
 The example environment script is:
 
 ```bash
-source ucm/transport/kv/kv-test/set_kvtest_env.sh
+source kv_semantics/kv_test/set_kvtest_env.sh
 ```
 
 Use `source` if the exported `KV_TEST_CONFIG` and `PATH` must remain visible in
@@ -62,7 +76,7 @@ script process and does not update the caller's shell.
 The bundled example config is:
 
 ```text
-ucm/transport/kv/kv-test/kv_test.conf
+kv_semantics/kv_test/kv_test.conf
 ```
 
 The bundled example view file is:
@@ -106,8 +120,8 @@ Supported commands:
 | `connect` | Initializes the ASU client and exits. |
 | `config check` | Loads config, validates fixed kv-test behavior constraints, prints selected config values, and exits. |
 | `version` | Prints `kv-test version <value>`, where the value is read from `version.ini`. |
-| `store` | Stores all selected entries in one ASU client call in the current implementation. |
-| `retrieve` | Retrieves all selected entries in one ASU client call in the current implementation. |
+| `store` | Submits one `StoreAsync` call per selected entry and waits before submitting the next. |
+| `retrieve` | Submits one `LoadAsync` call per selected entry and waits before submitting the next. |
 | `delete` | Deletes all selected keys in one ASU client call. |
 | `exist` | Runs a per-key ASU query and prints existence summary. |
 | `batch-store` | Stores all selected entries in one ASU client call. |
@@ -133,6 +147,12 @@ Options can use either `--option value` or `--option=value`.
 ## Key selection
 
 At most one key selector can be used in a command:
+
+The tool converts textual keys directly to eight-byte binary keys with zero
+padding, using `CacheKey::FromBytes()`. Keys, including generated prefixes and
+decimal indices, must fit in eight bytes and must not encode an all-zero key.
+Unlike the C++ string-key API, kv-test does not hash arbitrary-length strings or
+apply engine-specific string-key parsing.
 
 | Selector | Description |
 | --- | --- |
@@ -163,7 +183,7 @@ Consistency digests are CRC64-ECMA hex strings.
 
 For `bench`, data generation is separate:
 
-- key prefix defaults to `bench-key-` when `kv.key_prefix` is empty
+- key prefix defaults to `b` when `kv.key_prefix` is empty
 - value bytes are filled from `(index + byteIndex + seed) & 0xFF`
 - key count is at least `concurrency * entries_per_operation * 16`
 
@@ -177,14 +197,14 @@ Example:
 ```ini
 client.client_id=kv-test-client-0
 wait_timeout_ms=5000
-# Optional when libasu_client.so/libasu_transport.so are not discoverable.
-# asu.client_library_path=/path/to/libasu_client.so
-# asu.transport_library_path=/path/to/libasu_transport.so
+# Optional when libkv_client.so/libkv_transport.so are not discoverable.
+# asu.client_library_path=/path/to/libkv_client.so
+# asu.transport_library_path=/path/to/libkv_transport.so
 
 fake_backend.path=./kv-test-fake-backend-store
 fake_backend.latency_us=1000
 fake_backend.worker_threads=4
-fake_backend.complete_immediately=true
+fake_backend.complete_immediately=false
 
 view.config_path=./kv_semantics/kv_test/kv_client_view.conf
 client.use_batch_io_for_single_key=true
@@ -199,7 +219,7 @@ asu_info.1=protocol=TCP,local.comm_id=127.0.0.1,port=19001
 asu_info.2=protocol=TCP,local.comm_id=127.0.0.1,port=19002
 asu_info.3=protocol=TCP,local.comm_id=127.0.0.1,port=19003
 
-kv.key_prefix=kv-test-key-
+kv.key_prefix=k
 kv.seed=20260530
 kv.value_size=4096
 kv.count=16
@@ -228,10 +248,11 @@ standalone file keys. Compatibility aliases are omitted.
 | Field | Description |
 | --- | --- |
 | `client.client_id` | Client identifier. |
+| `client.namespace_value_sizes` | Optional comma-separated `resolved_namespace:positive_bytes` entries. Supplies Query size metadata; duplicate namespace names are rejected. Does not set Store/Load sizes or offsets. |
 | `client.max_inflight_tasks` | Client submission queue capacity; not the total number of unfinished tasks. |
 | `client.use_batch_io_for_single_key` | Use batch Load/Store protocol for one entry; defaults to true. |
 | `client.asu_shared_provider` | 0: independent provider per transport; 1: shared provider. |
-| `view_service_addrs` | Comma-separated view service addresses. |
+| `view_service_addrs` | Compatibility list: the default implementation treats only the first item as a local view file path, not an HTTP service address. |
 | `view.config_path` | File used by the default ConfigFileViewServer. |
 | `wait_timeout_ms` | Default Client Wait/drain timeout and initial transport timeout, in milliseconds. |
 | `client.hash_table.type` | Router type; documented supported types are RING_HASH and MAGLEV. |
@@ -258,10 +279,11 @@ standalone file keys. Compatibility aliases are omitted.
 | `transport.flag_buffer_slot_num` | Number of response/flag-buffer slots. |
 | `asu_info.<id>` | Endpoint configuration for one ASU; multiple endpoints are separated by semicolons. |
 | `inference.engine` | Key and namespace resolution rules; defaults to `generic`. Recognized values are `generic`, `vllm_ascend`, and `sglang` (case-sensitive). Other values log a warning and use generic handling. |
+| `model.*` | Raw entries retained in `KvClientConfig::attrs` for the internal model layout parser. Not applied by Client initialization or `config check`; see the [model layout configuration](kv-client-user-guide.md#model-layout-configuration) boundary. |
 
 `inference.engine` selects how `CacheKey::FromString` inputs are normalized
-before routing. `CacheKey::FromBytes` preserves the eight encoded bytes and
-uses `IoOptions::kvns` as its namespace without engine-specific parsing.
+before routing. `CacheKey::FromBytes` preserves the eight encoded bytes without engine-specific
+parsing and uses `transport.kv_ns_id` from the first node configuration (0 if absent).
 
 - `generic` hashes the complete string key and uses the supplied namespace.
 - `vllm_ascend` extracts named `@group:<id>` and `@pp_rank:<id>` fields. For
@@ -303,8 +325,8 @@ mean a consumer exists. The following fields have explicit consumers.
 | `transport.dspec` | Store SQE data-specification field (5 bits); must match the server protocol. |
 | `transport.lr` | SQE LR flag for Load/Store, passed through without a Client-level policy. |
 | `transport.sc` | Query seek-control flag; true requests per-key results. |
-| `transport.kernel_count` | Send kernel-count argument passed to the provider; kv-test supplies 1 if absent. AICPU currently ignores this argument. |
-| `transport.quiet_count` | Send quiet-count argument passed to the provider; kv-test supplies 1 if absent. AICPU currently ignores this argument. |
+| `transport.kernel_count` | Send kernel-count argument passed to the provider; kv-test supplies 1 if absent only for FAKE. Otherwise the send path uses 0 if absent. AICPU currently ignores this argument. |
+| `transport.quiet_count` | Send quiet-count argument passed to the provider; kv-test supplies 1 if absent only for FAKE. Otherwise the send path uses 0 if absent. AICPU currently ignores this argument. |
 | `transport.timeout` | Legacy AICPU send-timeout fallback in milliseconds; not TransportConfig.timeoutMs. Use wait_timeout_ms for Client/transport task timeout. |
 
 ### AICPU fields not all shown in the sample
@@ -373,8 +395,8 @@ These fields are parsed by `kv-test` itself:
 
 | Field | Description |
 | --- | --- |
-| `asu.client_library_path` | Optional `libasu_client.so` path used by kv-test's runtime proxy. The environment variable `KV_TEST_ASU_CLIENT_LIB` is also accepted. |
-| `asu.transport_library_path` | Optional `libasu_transport.so` path used by kv-test's runtime proxy. The environment variable `KV_TEST_ASU_TRANSPORT_LIB` is also accepted. |
+| `asu.client_library_path` | Optional `libkv_client.so` path used by kv-test's runtime proxy. The environment variable `KV_TEST_ASU_CLIENT_LIB` is also accepted. |
+| `asu.transport_library_path` | Optional `libkv_transport.so` path used by kv-test's runtime proxy. The environment variable `KV_TEST_ASU_TRANSPORT_LIB` is also accepted. |
 | `fake_backend.path` | FAKE provider storage root. Defaults to `./kv-test-fake-backend-store`. |
 | `fake_backend.latency_us` | Mock backend completion delay in microseconds. Default is `1000`. |
 | `fake_backend.worker_threads` | Number of FAKE provider IO workers. Default is `4`. |
@@ -387,7 +409,7 @@ These fields are parsed by `kv-test` itself:
 | `bench.io_size` | Bench value size for one key. Must not exceed the protocol 24-bit length limit `0xFFFFFF`. |
 | `bench.io_interval_us` | Interval between asynchronous I/O submissions in microseconds. Must be greater than zero. |
 | `bench.concurrency` | Number of completion waiter threads and reusable benchmark buffer slots. |
-| `bench.duration_sec` | Measured benchmark duration. Must be greater than zero. |
+| `bench.duration_sec` | Measured duration; must be positive when not using a positive `bench.io_count`. |
 | `bench.warmup_sec` | Warmup duration. |
 | `bench.read_ratio` | Read ratio used by `bench mix`. |
 | `bench.write_ratio` | Write ratio used by `bench mix`. |
@@ -482,17 +504,17 @@ means delete failed.
 FakeBackend smoke scripts live under:
 
 ```text
-ucm/transport/kv/kv-test/scripts/
+kv_semantics/kv_test/scripts/
 ```
 
 They can be run after `kv-test` is built and discoverable in `PATH`, or by
 setting `KV_TEST_BIN` to the executable path:
 
 ```bash
-export KV_TEST_BIN=./build-kv-test/ucm/transport/kv/kv-test/kv-test
-bash ucm/transport/kv/kv-test/scripts/test_fake_backend_single_asu.sh
-bash ucm/transport/kv/kv-test/scripts/test_fake_backend_multi_asu.sh
-bash ucm/transport/kv/kv-test/scripts/test_fake_backend_protocol_results.sh
+export KV_TEST_BIN=./build-kv-test/kv_test/kv-test
+bash kv_semantics/kv_test/scripts/test_fake_backend_single_asu.sh
+bash kv_semantics/kv_test/scripts/test_fake_backend_multi_asu.sh
+bash kv_semantics/kv_test/scripts/test_fake_backend_protocol_results.sh
 ```
 
 Each script keeps its generated config, command logs, fake store, trace files,
@@ -509,7 +531,7 @@ Set `KV_TEST_SCRIPT_LOG_DIR` to place these artifacts elsewhere.
 ### connect
 
 ```bash
-kv-test connect --configpath ./ucm/transport/kv/kv-test/kv_test.conf
+kv-test connect --configpath ./kv_semantics/kv_test/kv_test.conf
 ```
 
 The tool loads config, creates the ASU client, initializes it, opens the output
@@ -518,7 +540,7 @@ directory, writes a summary, shuts the client down, and exits.
 ### config check
 
 ```bash
-kv-test config check --configpath ./ucm/transport/kv/kv-test/kv_test.conf
+kv-test config check --configpath ./kv_semantics/kv_test/kv_test.conf
 ```
 
 The command validates config loading and fixed kv-test behavior constraints. It
@@ -534,9 +556,10 @@ kv-test store --prefix user- --key-start 100 --key-end 199
 kv-test batch-store --count 16 --batch-size 16 --check
 ```
 
-In the current implementation, both `store` and `batch-store` submit all
-selected entries in one ASU `StoreAsync` call. The command names are kept for
-CLI compatibility while the ASU stack currently exposes the batch path.
+`store` submits one `StoreAsync` call per entry and waits for each result before
+submitting the next. `batch-store` submits all selected entries in one call;
+Client and Transport split protocol sub-batches. For these non-benchmark
+commands, `--batch-size` does not split the selected entries into tool-level batches.
 
 With `--check`, the tool retrieves the same entries and compares the returned
 bytes with generated expected values.
@@ -549,9 +572,10 @@ kv-test retrieve --keys key1,key2,key3 --check
 kv-test batch-retrieve --count 16 --batch-size 16 --check
 ```
 
-In the current implementation, both `retrieve` and `batch-retrieve` submit all
-selected entries in one ASU `LoadAsync` call. The command names are kept for
-CLI compatibility while the ASU stack currently exposes the batch path.
+`retrieve` submits one `LoadAsync` call per entry and waits for each result before
+submitting the next. `batch-retrieve` submits all selected entries in one call;
+Client and Transport split protocol sub-batches. For these non-benchmark
+commands, `--batch-size` does not split the selected entries into tool-level batches.
 
 With `--check`, retrieved bytes are compared with generated expected values.
 
@@ -604,6 +628,7 @@ kv-test bench --op batch-store --batch-size 16 --duration 10 --concurrency 1
 kv-test bench --op batch-retrieve --batch-size 16 --duration 10 --concurrency 1
 kv-test bench mix --read-ratio 70 --write-ratio 30 --duration 10 --concurrency 1
 kv-test bench batch-store --duration 10 --progress
+kv-test bench batch-store --count 17 --batch-size 16 --progress
 ```
 
 Bench operation can be provided as `kv-test bench <op>` or through `--op` /
@@ -611,16 +636,30 @@ Bench operation can be provided as `kv-test bench <op>` or through `--op` /
 
 Requirements:
 
-- `bench.op` must be set by config, positional op, `--op`, or `--bench-op`.
+- Set the operation by positional op, `--op`, or `--bench-op`; the file loader
+  does not read a `bench.op` key.
 - `bench.concurrency` must be greater than zero.
 - `bench.io_interval_us` must be greater than zero.
-- `bench.duration_sec` must be greater than zero.
+- `bench.duration_sec` must be greater than zero unless a positive I/O count is set.
 - `bench.io_size` must be greater than zero.
 - `bench.io_size` must be less than or equal to `0xFFFFFF`.
 - `read_ratio` and `write_ratio` must each be in `0..100`.
 - For `mix`, at least one of `read_ratio` or `write_ratio` must be greater than
   zero.
 - For `mix`, `read_ratio + write_ratio` must equal `100`.
+
+For `bench`, `--count` sets the measured entry count, not generated key count
+or batch count. A positive count overrides duration; the last batch can be
+smaller than `--batch-size`. File option `bench.io_count` selects the same mode.
+`--duration` clears the file's count, and an explicit CLI `--count` takes
+precedence if both CLI options are given. Warmup is excluded from the count.
+Current CLI merging only applies nonzero numeric overrides: for example,
+`--warmup 0` or `--read-ratio 0` does not clear a nonzero file setting. Set those
+values to zero in the file when needed.
+
+Before retrieval or mixed benchmarks, populate the benchmark key range with
+matching prefix and I/O size. Ordinary command values and benchmark values use
+different generation rules.
 
 The benchmark runner submits one asynchronous task every `bench.io_interval_us`.
 Submission does not wait for the preceding task to complete. Completion waiters
@@ -638,7 +677,8 @@ written after the run.
 
 ## Output
 
-For commands other than `config check`, the result writer creates:
+Operation commands that reach the result writer create the following files;
+help, version, and `config check` do not:
 
 ```text
 <output.path or .>/
@@ -715,7 +755,7 @@ so they do not overlap the kv-test layer's exit codes.
 ## Examples
 
 ```bash
-export KV_TEST_CONFIG=./ucm/transport/kv/kv-test/kv_test.conf
+export KV_TEST_CONFIG=./kv_semantics/kv_test/kv_test.conf
 
 kv-test config check
 kv-test connect

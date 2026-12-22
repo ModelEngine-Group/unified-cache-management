@@ -981,6 +981,112 @@ TEST(KvClientImplTest, Dispatch_DefaultsToBatchProtocolForSingleEntry)
               std::vector<AsuOpType>({AsuOpType::BATCH_STORE, AsuOpType::BATCH_LOAD}));
 }
 
+TEST(KvClientImplTest, GlmBulkQueryStoreAndLoadUseTheSameLayout)
+{
+    auto state = std::make_shared<TestState>();
+    auto client = CreateKvClient(MakeFactory(state), MakeProviderFactory(state));
+    auto config = MakeConfig({10});
+    config.keyResolution.engine = InferenceEngine::VLLM_ASCEND;
+    config.enableOffsetMapping = true;
+    config.attrs = {
+        {"model.name",             "glm-5.3"},
+        {"model.base_kvns",        "cache"  },
+        {"model.block_size",       "128"    },
+        {"model.kv_cache_dtype",   "c8"     },
+        {"model.indexer_kv_dtype", "int8"   }
+    };
+    ASSERT_TRUE(client->Init(config).ok());
+
+    IoOptions options;
+    options.kvns = "cache";
+    const auto key = CacheKey::FromString("model@group:0@pp_rank:0@block");
+    TaskId id = kInvalidTaskId;
+    TaskResult result;
+    ASSERT_TRUE(client->QueryAsync({key}, id, options).ok());
+    ASSERT_TRUE(client->Wait(id, 1000, result).ok());
+    ASSERT_TRUE(result.queryResult.has_value());
+    EXPECT_EQ(result.queryResult->valueSizes, std::vector<std::size_t>{6898944U});
+
+    // Start at layer 1. The preceding 256-byte indexer scale needs 256 bytes of padding.
+    std::vector<std::byte> bytes(83968);
+    MemoryRegion region{MemoryType::HOST, reinterpret_cast<uintptr_t>(bytes.data()), bytes.size()};
+    std::vector<RegisteredMemory> memory;
+    ASSERT_TRUE(client->RegisterRegions({region}, memory).ok());
+    ASSERT_EQ(memory.size(), 1U);
+    const Buffer buffer{memory[0].region, memory[0].handle};
+    const KVBuffer slice{key, buffer, 100608};
+    ASSERT_TRUE(client->StoreAsync({slice}, id, options).ok());
+    ASSERT_TRUE(client->Wait(id, 1000, result).ok());
+    ASSERT_EQ(state->submittedEntries.size(), 1U);
+    EXPECT_EQ(state->submittedEntries.front().offset, 100864U);
+    ASSERT_TRUE(client->LoadAsync({slice}, id, options).ok());
+    ASSERT_TRUE(client->Wait(id, 1000, result).ok());
+    ASSERT_EQ(state->submittedEntries.size(), 1U);
+    EXPECT_EQ(state->submittedEntries.front().offset, 100864U);
+    ASSERT_TRUE(client->Shutdown().ok());
+}
+
+TEST(KvClientImplTest, SglangIndexerReadsOnlyAlignWithModelLayout)
+{
+    constexpr std::uint32_t rawOffset = 16896;
+    std::array<std::byte, 8448> data{};
+    const MemoryRegion region{MemoryType::HOST, reinterpret_cast<uintptr_t>(data.data()),
+                              data.size()};
+    const struct {
+        bool enableMapping;
+        std::uint32_t expectedOffset;
+    } cases[] = {
+        {false, rawOffset},
+        {true,  17408U   }
+    };
+    for (const auto& [enableMapping, expectedOffset] : cases) {
+        SCOPED_TRACE(expectedOffset);
+        auto state = std::make_shared<TestState>();
+        auto client = CreateKvClient(MakeFactory(state), MakeProviderFactory(state));
+        auto config = MakeConfig({10});
+        config.keyResolution.engine = InferenceEngine::SGLANG;
+        config.enableOffsetMapping = enableMapping;
+        config.attrs = {
+            {"model.name",             "glm-5.2" },
+            {"model.base_kvns",        "cache"   },
+            {"model.block_size",       "64"      },
+            {"model.kv_cache_dtype",   "fp8_e4m3"},
+            {"model.indexer_kv_dtype", "fp8_e4m3"}
+        };
+        ASSERT_TRUE(client->Init(config).ok());
+
+        std::vector<RegisteredMemory> memory;
+        ASSERT_TRUE(client->RegisterRegions({region}, memory).ok());
+        ASSERT_EQ(memory.size(), 1U);
+        const Buffer buffer{memory[0].region, memory[0].handle};
+        const KVBuffer entry{CacheKey::FromString("model_block_cp0_pp0_indexer"), buffer,
+                             rawOffset};
+        IoOptions options;
+        options.kvns = "cache";
+        TaskId taskId = kInvalidTaskId;
+        TaskResult result;
+        ASSERT_TRUE(client->LoadAsync({entry}, taskId, options).ok());
+        ASSERT_TRUE(client->Wait(taskId, 100, result).ok());
+        ASSERT_EQ(state->submittedEntries.size(), 1U);
+        EXPECT_EQ(state->submittedEntries[0].offset, expectedOffset);
+        EXPECT_EQ(state->submittedEntries[0].buffer.region.size, data.size());
+
+        if (enableMapping) {
+            // Reject the entire batch before enqueueing, even for an identity map.
+            auto invalid = entry;
+            ++invalid.offset;
+            EXPECT_EQ(client->LoadAsync({entry, invalid}, taskId, options).code,
+                      StatusCode::INVALID_ARGUMENT);
+            EXPECT_EQ(taskId, kInvalidTaskId);
+            invalid = entry;
+            --invalid.buffer.region.size;
+            EXPECT_EQ(client->StoreAsync({invalid}, taskId, options).code,
+                      StatusCode::INVALID_ARGUMENT);
+            EXPECT_EQ(taskId, kInvalidTaskId);
+        }
+    }
+}
+
 TEST(KvClientImplTest, Input_EmptyStoreCreatesCompletableEmptyTask)
 {
     auto state = std::make_shared<TestState>();
@@ -1038,6 +1144,7 @@ TEST(KvClientImplTest, Config_LoadFromFileProvidesClientInitConfig)
         std::ofstream configFile{kConfigPath};
         ASSERT_TRUE(configFile.is_open());
         configFile << "client.client_id=file-init-test\n";
+        configFile << "client.namespace_value_sizes=cache:8448\n";
         configFile << "client.asu_shared_provider=1\n";
         configFile << "client.hash_table.type=RING_HASH\n";
         configFile << "client.ring_hash.virtual_node_count=128\n";
@@ -1068,6 +1175,8 @@ TEST(KvClientImplTest, Config_LoadFromFileProvidesClientInitConfig)
 
     ASSERT_TRUE(status.ok()) << status.message;
     EXPECT_EQ(config.clientId, "file-init-test");
+    ASSERT_EQ(config.namespaceValueSizes.count("cache"), 1U);
+    EXPECT_EQ(config.namespaceValueSizes.at("cache"), 8448U);
     EXPECT_EQ(config.sharedProviderMode, SharedProviderMode::SHARED);
     EXPECT_EQ(config.attrs.at("hash_table.type"), "RING_HASH");
     EXPECT_EQ(config.attrs.at("ring_hash.virtual_node_count"), "128");
@@ -2390,17 +2499,22 @@ TEST(KvClientImplTest, StringKeysUseXxh64WithAsuSeedAndLittleEndianEncoding)
     }
 }
 
-TEST(KvClientImplTest, BinaryKeysPreserveBytesAndUseTheConfiguredNamespace)
+TEST(KvClientImplTest, BinaryKeysPreserveBytesAndUseRequestNamespaceOrConfiguredDefault)
 {
     const BinaryKey bytes{std::byte{1}, std::byte{2}, std::byte{3}};
     for (auto engine :
          {InferenceEngine::GENERIC, InferenceEngine::VLLM_ASCEND, InferenceEngine::SGLANG}) {
         auto resolver = CreateDefaultKeyResolver({engine}, 6);
-        for (const auto* kvns : {"", "tenant"}) {
+        for (const auto& [kvns, gnsid] : std::vector<std::pair<std::string, std::uint32_t>>{
+                 {"",       6U         },
+                 {"tenant", 463994117U },
+                 {"100",    3487791290U},
+                 {"0100",   2281143408U}
+        }) {
             ResolvedCacheKey result;
             ASSERT_TRUE(resolver->Resolve(CacheKey::FromBytes(bytes), kvns, result).ok());
             EXPECT_EQ(result.keyBytes, bytes);
-            EXPECT_EQ(result.gnsid, 6U);
+            EXPECT_EQ(result.gnsid, gnsid);
         }
     }
     EXPECT_EQ(BaseNamespaceGnsid(""), 0xa3316a09U);
@@ -2503,6 +2617,12 @@ TEST(KvClientImplTest, BinaryRequestsUseTheNamespaceFromTransportConfig)
     ASSERT_TRUE(client->Wait(task, 100, result).ok());
     ASSERT_EQ(state->submittedNamespaceGroups.size(), 1U);
     EXPECT_EQ(state->submittedNamespaceGroups[0].first, 6U);
+
+    state->submittedNamespaceGroups.clear();
+    ASSERT_TRUE(client->QueryAsync({MakeCacheKey("k1")}, task, IoOptions{"100", {}}).ok());
+    ASSERT_TRUE(client->Wait(task, 100, result).ok());
+    ASSERT_EQ(state->submittedNamespaceGroups.size(), 1U);
+    EXPECT_EQ(state->submittedNamespaceGroups[0].first, 3487791290U);
 }
 
 TEST(KvClientImplTest, EveryOperationUsesPerKeyNamespacesAndPreservesCallerOffsets)
