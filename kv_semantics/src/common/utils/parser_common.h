@@ -45,6 +45,7 @@ bool TryParseConfigInteger(const std::string& text, std::uint64_t& value);
 bool TryParseConfigInteger(const std::string& text, std::uint32_t& value);
 bool TryParseConfigBool(const std::string& text, bool& value);
 
+Status ParseInferenceEngine(const std::string& value, InferenceEngine& engine);
 Protocol ParseConfigProtocol(std::string value);
 TransProviderType ParseConfigTransProviderType(std::string value);
 

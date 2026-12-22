@@ -193,18 +193,11 @@ Status KvClientConfig::LoadFromFile(const std::string& configPath, KvClientConfi
                                      "invalid client.enable_offset_mapping: " + value);
             }
         } else if (key == "inference.engine") {
-            if (value == "vllm_ascend") {
-                config.keyResolution.engine = InferenceEngine::VLLM_ASCEND;
-            } else if (value == "sglang") {
-                config.keyResolution.engine = InferenceEngine::SGLANG;
-            } else {
+            auto status = ParseInferenceEngine(value, config.keyResolution.engine);
+            if (!status.ok()) {
                 config.keyResolution.engine = InferenceEngine::GENERIC;
-                if (value != "generic") {
-                    KV_WARN(
-                        "Unrecognized inference.engine='{}'; using generic key handling "
-                        "without namespace field extraction",
-                        value);
-                }
+                KV_WARN("{}; using generic key handling without namespace field extraction",
+                        status.message);
             }
         } else if (key.rfind("model.", 0) == 0) {
             config.attrs[key] = value;
