@@ -78,7 +78,7 @@ def apply():
                 or memory.disable_radix_cache
             ):
                 raise ValueError("UCM PD requires the external linker and radix cache")
-            is_decode = disagg.disaggregation_mode == DisaggregationMode.DECODE
+            is_decode = disagg.disaggregation_mode == DisaggregationMode.DECODE.value
             if is_decode and (
                 not disagg.disaggregation_decode_enable_radix_cache
                 or memory.enable_hierarchical_cache
@@ -144,7 +144,11 @@ def apply():
     @wraps(original_poll)
     def poll_prefill(pollers, attn_cp_cpu_group, attn_tp_cpu_group):
         polls = original_poll(pollers, attn_cp_cpu_group, attn_tp_cpu_group)
-        if get_disagg().disaggregation_transfer_backend != "ucm" or not polls:
+        if (
+            get_disagg().disaggregation_transfer_backend != "ucm"
+            or not polls
+            or KVPoll.Failed not in polls
+        ):
             return polls
         waiting = torch.zeros(len(polls), dtype=torch.int, device="cpu")
         for i, (poller, poll) in enumerate(zip(pollers, polls, strict=True)):

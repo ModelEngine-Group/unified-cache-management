@@ -51,8 +51,6 @@ class UcmKVArgs(KVArgs):
         if metadata_buffers.bootstrap_room.device.type != "cpu":
             raise ValueError("UCM PD requires host metadata buffers")
         self.device = self.tree_cache.token_to_kv_pool_allocator.device
-        if torch.device(self.device).type != "cuda":
-            raise ValueError("UCM PD requires CUDA KV pools")
         if len(self.tree_cache.components) != 1 or self.tree_cache.tree_core.is_eagle:
             raise ValueError("UCM PD requires an unsharded full-attention radix tree")
 
@@ -136,12 +134,15 @@ class UcmKVManager(CommonKVManager):
             and not self.enable_deferred_decode_kv_release
         ):
             raise ValueError("UCM PD requires deferred Decode KV release")
-        self._kv_replica_factor = 1
         self.prefill_rooms: dict[int, _PrefillRoom] = {}
         self.decode_rooms: dict[int, _DecodeRoom] = {}
         self.room_pointer_index = args.aux_data_ptrs.index(args.bootstrap_room_pointer)
         self._closed = False
         self._prune_after = time.monotonic()
+
+    def get_kv_replica_factor(self) -> int:
+        # Shared-store PD writes one copy regardless of Decode fan-out.
+        return 1
 
     def _send(self, peer, kind, room, payload, aux=()):
         addr = NetworkAddress(*peer)
@@ -156,7 +157,7 @@ class UcmKVManager(CommonKVManager):
             is_ipv6=addr.is_ipv6,
         )
 
-    def pump_control(self):
+    def _pump_control(self):
         # Both sockets and request tables are scheduler-thread owned. The
         # linker workers handle native I/O while the scheduler polls control.
         if self._closed:
@@ -287,11 +288,10 @@ class UcmKVManager(CommonKVManager):
             pointer, size = rows[i]
             ctypes.memmove(pointer, aux[i], size)
 
-    def accept_prefill(self, room):
+    def _accept_prefill(self, room):
         state = self.prefill_rooms.setdefault(room, _PrefillRoom())
         if (
-            self.check_status(room) == KVPoll.Bootstrapping
-            and not state.aborted
+            not state.aborted
             and state.required_controls > 0
             and len(state.controls) >= state.required_controls
             and (
@@ -357,7 +357,7 @@ class UcmKVManager(CommonKVManager):
                     elif not future.result():
                         raise RuntimeError(failure)
                 if pending:
-                    break
+                    return KVPoll.Transferring
                 phase = "chunk publication"
                 aux = (
                     [
@@ -451,14 +451,16 @@ class UcmKVManager(CommonKVManager):
 class _UcmRequest:
     _ucm_failure_reason: str | None = None
 
-    def failure_exception(self):
-        manager = self.kv_mgr
-        self.conclude_state = KVPoll.Failed
-        with manager.failure_lock:
-            reason = manager.failure_records.pop(self.bootstrap_room, None)
+    def _pop_failure_reason(self):
+        with self.kv_mgr.failure_lock:
+            reason = self.kv_mgr.failure_records.pop(self.bootstrap_room, None)
         if self._ucm_failure_reason is None:
             self._ucm_failure_reason = reason
-        reason = self._ucm_failure_reason
+        return self._ucm_failure_reason
+
+    def failure_exception(self):
+        self.conclude_state = KVPoll.Failed
+        reason = self._pop_failure_reason()
         raise KVTransferError(
             self.bootstrap_room,
             reason or "UCM PD failed on another rank",
@@ -467,6 +469,10 @@ class _UcmRequest:
 
 
 class UcmKVSender(_UcmRequest, CommonKVSender):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.init_time = time.time()
+
     def failure_exception(self):
         self.clear()
         super().failure_exception()
@@ -517,8 +523,6 @@ class UcmKVSender(_UcmRequest, CommonKVSender):
             if has_tail and len(kv_indices) and getattr(mgr, "is_dummy_cp_rank", False):
                 dummy_state = mgr.prefill_rooms.setdefault(room, _PrefillRoom())
                 record_tail(dummy_state)
-                if not dummy_state.aborted:
-                    mgr.update_status(room, KVPoll.Transferring)
             return
 
         if state is not None and state.aborted:
@@ -570,10 +574,10 @@ class UcmKVSender(_UcmRequest, CommonKVSender):
         if self.conclude_state is not None:
             return self.conclude_state
         mgr, room = self.kv_mgr, self.bootstrap_room
-        mgr.pump_control()
+        mgr._pump_control()
         status = mgr.check_status(room)
         if status == KVPoll.Bootstrapping:
-            state = mgr.accept_prefill(room)
+            state = mgr._accept_prefill(room)
             if state.aborted:
                 return mgr.poll_prefill(room, state)
             timeout = self._check_bootstrap_timeout()
@@ -588,6 +592,7 @@ class UcmKVSender(_UcmRequest, CommonKVSender):
 
     def clear(self):
         self.kv_mgr.prefill_rooms.pop(self.bootstrap_room, None)
+        self._pop_failure_reason()
         super().clear()
 
 
@@ -670,7 +675,7 @@ class UcmKVReceiver(_UcmRequest, CommonKVReceiver):
         if self.conclude_state is not None:
             return self.conclude_state
         mgr, room = self.kv_mgr, self.bootstrap_room
-        mgr.pump_control()
+        mgr._pump_control()
         status = mgr.poll_decode(room)
         if status not in (KVPoll.Success, KVPoll.Failed) and self.init_time is not None:
             timeout = self._check_waiting_timeout()
@@ -693,6 +698,7 @@ class UcmKVReceiver(_UcmRequest, CommonKVReceiver):
 
     def clear(self):
         self.kv_mgr.decode_rooms.pop(self.bootstrap_room, None)
+        self._pop_failure_reason()
         super().clear()
 
 

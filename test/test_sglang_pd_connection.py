@@ -38,6 +38,18 @@ tracker_module = load_source(
     PoolName=pool_name,
     PoolTransfer=pool_transfer,
 )
+class _KVTransferError(Exception):
+    def __init__(self, room, message, is_from_another_rank=False):
+        super().__init__(message)
+        self.bootstrap_room = room
+        self.is_from_another_rank = is_from_another_rank
+
+
+class _CommonEndpoint:
+    def clear(self):
+        pass
+
+
 pd = load_source(
     "ucm/integration/sglang/patch/v0521/pd_conn.py",
     ctypes=ctypes,
@@ -49,8 +61,9 @@ pd = load_source(
         "CommonKVManager", (), {"__init__": lambda self, *a, **kw: None}
     ),
     CommonKVBootstrapServer=object,
-    CommonKVReceiver=object,
-    CommonKVSender=object,
+    CommonKVReceiver=_CommonEndpoint,
+    CommonKVSender=_CommonEndpoint,
+    KVTransferError=_KVTransferError,
     DisaggregationMode=SimpleNamespace(PREFILL="prefill", DECODE="decode"),
     KVTransferDestination=SimpleNamespace(DEVICE="device"),
     PoolName=pool_name,
@@ -58,6 +71,20 @@ pd = load_source(
     OffloadWriteTracker=tracker_module.OffloadWriteTracker,
     torch=torch_stub,
 )
+
+
+def _monotonic_update_status(request_status, room, status):
+    current = request_status.get(room)
+    if current is None:
+        if status in (poll.Bootstrapping, poll.WaitingForInput):
+            request_status[room] = status
+        return
+    if status == poll.Failed:
+        request_status[room] = poll.Failed
+        return
+    if current == poll.Failed:
+        return
+    request_status[room] = max(current, status)
 
 
 class _PendingNode(NamedTuple):
@@ -126,7 +153,9 @@ class UcmPDTest(unittest.TestCase):
         self.manager.request_status = {self.room: poll.Bootstrapping}
         self.manager.req_to_decode_prefix_len = {}
         self.manager.check_status = self.manager.request_status.__getitem__
-        self.manager.update_status = self.manager.request_status.__setitem__
+        self.manager.update_status = lambda r, s: _monotonic_update_status(
+            self.manager.request_status, r, s
+        )
         self.manager.record_failure = lambda room, reason: None
         self.manager.kv_args = SimpleNamespace(page_size=64)
 
@@ -144,12 +173,12 @@ class UcmPDTest(unittest.TestCase):
             "subscribers": 2,
         }
         mgr._handle_prefill(b"HANDSHAKE", room, handshake)
-        mgr.accept_prefill(room)
+        mgr._accept_prefill(room)
         self.assertEqual(mgr.check_status(room), poll.Bootstrapping)
         mgr._handle_prefill(
             b"HANDSHAKE", room, dict(handshake, port=5001, control=False)
         )
-        mgr.accept_prefill(room)
+        mgr._accept_prefill(room)
         self.assertEqual(mgr.check_status(room), poll.WaitingForInput)
         self.assertEqual(mgr.req_to_decode_prefix_len[room], 64)
 
@@ -327,7 +356,9 @@ class UcmPDTest(unittest.TestCase):
         mgr.decode_rooms = {}
         mgr.request_status = {self.room: poll.WaitingForInput}
         mgr.check_status = mgr.request_status.__getitem__
-        mgr.update_status = mgr.request_status.__setitem__
+        mgr.update_status = lambda r, s: _monotonic_update_status(
+            mgr.request_status, r, s
+        )
         mgr.record_failure = lambda room, reason: reason
         mgr.failure_lock = threading.Lock()
         mgr.failure_records = {}
@@ -566,7 +597,7 @@ class UcmPDTest(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
-        ready_tasks = {"pd_tmp_1_tail"}
+        ready_tasks = set()
         mgr0, sender0, w0, _, _, sent0 = self._make_tp_rank(0, ready_tasks=ready_tasks)
         mgr1, sender1, w1, _, _, sent1 = self._make_tp_rank(
             0, dump_ranks=(0,), ready_tasks=ready_tasks
@@ -588,11 +619,17 @@ class UcmPDTest(unittest.TestCase):
         sender0.send([0, 1], num_kv_tokens=65)
         sender1.send([0, 1], num_kv_tokens=65)
 
-        # Dummy CP rank must revert to Transferring and enqueue tail in lockstep.
-        self.assertEqual(mgr1.check_status(self.room), poll.Transferring)
+        # Monotonic update_status keeps dummy CP rank status at Success, while
+        # poll_prefill() explicitly holds Transferring until the tail settles.
+        self.assertEqual(mgr1.check_status(self.room), poll.Success)
+        self.assertEqual(
+            mgr1.poll_prefill(self.room, mgr1.prefill_rooms[self.room]),
+            poll.Transferring,
+        )
         self.assertEqual(len(w0.pending_offloads), 1)
         self.assertEqual(len(w1.pending_offloads), 1)
 
+        ready_tasks.add("pd_tmp_1_tail")
         mgr0.linker._offload_queue.join()
         mgr1.linker._offload_queue.join()
 
@@ -673,3 +710,33 @@ class UcmPDTest(unittest.TestCase):
         )
         with self.assertRaises(RuntimeError):
             sender.send([0, 1], num_kv_tokens=65)
+
+    def test_sender_init_sets_init_time_for_bootstrap_timeout(self):
+        sender = pd.UcmKVSender()
+        self.assertIsInstance(sender.init_time, float)
+
+    def test_sender_clear_clears_failure_records_and_preserves_failure_exception(self):
+        mgr = object.__new__(pd.UcmKVManager)
+        mgr.prefill_rooms = {}
+        mgr.failure_lock = threading.Lock()
+        mgr.failure_records = {}
+
+        # Case 1: aborted waiting request retired via clear() without failure_exception().
+        sender1 = pd.UcmKVSender()
+        sender1.kv_mgr = mgr
+        sender1.bootstrap_room = 10
+        sender1.abort()
+        self.assertIn(10, mgr.failure_records)
+        sender1.clear()
+        self.assertNotIn(10, mgr.failure_records)
+
+        # Case 2: failure_exception() calls clear() first and still reports the reason.
+        sender2 = pd.UcmKVSender()
+        sender2.kv_mgr = mgr
+        sender2.bootstrap_room = 11
+        sender2.abort()
+        with self.assertRaises(_KVTransferError) as ctx:
+            sender2.failure_exception()
+        self.assertIn("Prefill aborted UCM PD", str(ctx.exception))
+        self.assertFalse(ctx.exception.is_from_another_rank)
+        self.assertNotIn(11, mgr.failure_records)
