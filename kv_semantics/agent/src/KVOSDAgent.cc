@@ -2386,7 +2386,9 @@ private:
     {
         const std::string osd_name = "osd." + std::to_string(osd_id);
         const std::map<std::string, std::string> loc{{"root", root_name}};
-        if (crush.check_item_loc(cct.get(), osd_id, loc, nullptr)) { return 0; }
+        // check_item_loc 同时有 int* 和 float* 两个重载, 传 nullptr 会歧义, 这里显式用 int*.
+        int iweight = 0;
+        if (crush.check_item_loc(cct.get(), osd_id, loc, &iweight)) { return 0; }
         const int32_t ret = crush.update_item(cct.get(), osd_id, 1.0f, osd_name, loc);
         if (ret < 0) {
             AGENT_LOG(logger, ::agent::LogLevel::ERROR,
