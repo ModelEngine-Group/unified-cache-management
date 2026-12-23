@@ -534,11 +534,11 @@
 
         <h3>1. Start the Docker container</h3>
 
-        Set `MODEL_PATH` to the local model directory. The [Quickstart](../../../quick_start/index.md#vllm-ascend) selector does not list A5, so `IMAGE` is set to the A5 **UCM image** published with UCM v0.11.0rc1. Run on the **host**:
+        Set the weights path and a [UCM image](../../../quick_start/index.md) for A5 based on vLLM-Ascend v0.34.0rc1 on the host, then start Docker.
 
         ```bash
         export MODEL_PATH=/data/weights/MiniMax-M3.1-Flash-W8A8-MXFP8
-        export IMAGE=docker.io/unifiedcachemanager/vllm-ascend:v0.30.0-a5-ucm-0.11.0rc1
+        export IMAGE='<A5 UCM image with vLLM-Ascend v0.34.0rc1>'
         export CONTAINER_NAME=minimax31flash-ucm-a5
 
         mkdir -p /data/ucm/cache /data/ucm/log
