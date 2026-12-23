@@ -91,7 +91,10 @@ constexpr int KV_OSD_AGENT_DEFAULT_PORT = 6800;
 constexpr int KV_OSD_AGENT_PG_NUM = 4;
 constexpr int OSDMAP_CHECK_INTERVAL_SEC = 30;
 // crush map 读-改-写: 版本冲突 (mon 返回 -EPERM) 时重新读取并重试的次数上限
-constexpr int CRUSH_UPDATE_RETRY_MAX = 8;
+constexpr int CRUSH_UPDATE_RETRY_MAX = 32;
+// 版本冲突重试退避: 指数增长, 上限与随机抖动范围(毫秒), 降低多节点同时重试的碰撞
+constexpr int CRUSH_UPDATE_RETRY_BASE_MS = 100;
+constexpr int CRUSH_UPDATE_RETRY_MAX_MS = 30000;
 
 std::string make_crush_root_name(std::string_view kv_pool)
 {
@@ -2277,6 +2280,8 @@ private:
     template <typename BuildFn>
     int32_t update_crush_map(BuildFn&& build)
     {
+        // 本地随机源: 不复用成员 rng (它被 asio 线程的心跳抖动并发使用), 避免数据竞争.
+        std::mt19937 retry_rng(std::random_device{}());
         for (int attempt = 1; attempt <= CRUSH_UPDATE_RETRY_MAX; ++attempt) {
             CrushWrapper crush;
             uint32_t version = 0;
@@ -2289,10 +2294,27 @@ private:
             ret = submit_crush_map(&crush, version);
             if (ret == 0) { return 0; }
             if (ret != -EPERM) { return ret; }
-            AGENT_LOG(logger, ::agent::LogLevel::INFO,
-                      "crush map version conflict (prior_version=" + std::to_string(version) +
-                          "), refetch and retry " + std::to_string(attempt) + "/" +
-                          std::to_string(CRUSH_UPDATE_RETRY_MAX));
+
+            // 版本冲突: 指数退避 + 随机抖动, 避免多节点同一时刻重试再次撞车.
+            if (attempt < CRUSH_UPDATE_RETRY_MAX) {
+                const int shift = std::min(attempt - 1, 20);
+                const int base_ms = std::min(CRUSH_UPDATE_RETRY_MAX_MS,
+                                             CRUSH_UPDATE_RETRY_BASE_MS << shift);
+                // 在 [base/2, base] 内随机, 既保证等待又打散各节点的重试时刻.
+                std::uniform_int_distribution<int> jitter(base_ms / 2, base_ms);
+                const int sleep_ms = jitter(retry_rng);
+                AGENT_LOG(logger, ::agent::LogLevel::INFO,
+                          "crush map version conflict (prior_version=" + std::to_string(version) +
+                              "), backoff " + std::to_string(sleep_ms) + "ms and retry " +
+                              std::to_string(attempt) + "/" +
+                              std::to_string(CRUSH_UPDATE_RETRY_MAX));
+                std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms));
+            } else {
+                AGENT_LOG(logger, ::agent::LogLevel::INFO,
+                          "crush map version conflict (prior_version=" + std::to_string(version) +
+                              "), retry " + std::to_string(attempt) + "/" +
+                              std::to_string(CRUSH_UPDATE_RETRY_MAX));
+            }
         }
         AGENT_LOG(logger, ::agent::LogLevel::ERROR,
                   "crush map update failed after " + std::to_string(CRUSH_UPDATE_RETRY_MAX) +
