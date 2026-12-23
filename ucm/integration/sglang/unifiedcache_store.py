@@ -69,11 +69,13 @@ class UnifiedCacheStore(HiCacheStorage):
         )
 
         super().register_mem_pool_host(storage_host_pool)
-        if storage_host_pool.layout not in ("page_first", "page_first_direct"):
+        if storage_host_pool.layout not in (
+            "page_first",
+            "page_first_direct",
+            "page_first_kv_split",
+        ):
             raise ValueError(
-                "UnifiedCacheStore currently requires --hicache-mem-layout "
-                "page_first or page_first_direct, "
-                f"got {storage_host_pool.layout!r}."
+                f"Unsupported host pool layout: {storage_host_pool.layout}"
             )
 
         self.mem_pool_host = storage_host_pool

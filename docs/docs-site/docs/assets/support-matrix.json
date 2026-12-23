@@ -8,8 +8,8 @@
     {"id": "h100", "label": "H100", "platform": "nvidia"},
     {"id": "a2", "label": "A2", "platform": "ascend"},
     {"id": "a3", "label": "A3", "platform": "ascend"},
-    {"id": "950pr", "label": "A5 950PR", "platform": "ascend", "modes": ["vllm-ascend"], "models": ["DeepSeek V4 Flash", "DeepSeek V4.1 Flash", "GLM-5.2", "GLM-5.3", "GLM-5.3-Flash", "MiniMax-M3", "MiniMax-M3.1-Flash"]},
-    {"id": "950dt", "label": "A5 950DT", "platform": "ascend", "modes": ["vllm-ascend"], "models": ["DeepSeek V4 Flash", "DeepSeek V4.1 Flash", "GLM-5.2", "GLM-5.3", "GLM-5.3-Flash", "MiniMax-M3", "MiniMax-M3.1-Flash", "Kimi-K3", "Kimi-K3.1-Pro"]}
+    {"id": "950pr", "label": "A5 950PR", "platform": "ascend", "modes": ["vllm-ascend"], "models": ["DeepSeek V4 Flash", "DeepSeek V4.1 Flash", "GLM-5.2 / GLM-5.3", "GLM-5.3-Flash", "MiniMax-M3", "MiniMax-M3.1-Flash"]},
+    {"id": "950dt", "label": "A5 950DT", "platform": "ascend", "modes": ["vllm-ascend"], "models": ["DeepSeek V4 Flash", "DeepSeek V4.1 Flash", "GLM-5.2 / GLM-5.3", "GLM-5.3-Flash", "MiniMax-M3", "MiniMax-M3.1-Flash", "Kimi-K3", "Kimi-K3.1-Pro"]}
   ],
   "models": {
     "DeepSeek": [
@@ -38,16 +38,16 @@
         "versions": {
           "hicache": [{"version": "0.5.23", "href": "../model-tour/sglang/deepseek/#h100-deepseek-v4-flash-hicache"}, {"version": "1.0.0", "href": "../model-tour/sglang/deepseek/#h100-deepseek-v4-flash-hicache"}],
           "linker": [{"version": "0.5.23", "href": "../model-tour/sglang/deepseek/#h100-deepseek-v4-flash-linker"}, {"version": "1.0.0", "href": "../model-tour/sglang/deepseek/#h100-deepseek-v4-flash-linker"}],
-          "vllm": [{"version": "0.33.0"}, {"version": "0.34.0"}, {"version": "0.35.0", "href": "../model-tour/vllm/deepseek/#h100-deepseek-v4-flash-0731"}],
-          "vllm-ascend": [{"version": "0.30.0"}, {"version": "0.32.0rc1"}, {"version": "0.34.0rc1"}, {"version": "0.34.0rc1", "devices": ["a2"], "href": "../model-tour/vllm/deepseek/#a2-deepseek-v4-flash-0731"}]
+          "vllm": [{"version": "0.33.0", "href": "../model-tour/vllm/deepseek/#h100-deepseek-v4-flash-0731"}, {"version": "0.34.0", "href": "../model-tour/vllm/deepseek/#h100-deepseek-v4-flash-0731"}, {"version": "0.35.0", "href": "../model-tour/vllm/deepseek/#h100-deepseek-v4-flash-0731"}],
+          "vllm-ascend": [{"version": "0.30.0"}, {"version": "0.30.0", "devices": ["a2"], "href": "../model-tour/vllm/deepseek/#a2-deepseek-v4"}, {"version": "0.32.0rc1"}, {"version": "0.32.0rc1", "devices": ["a2"], "href": "../model-tour/vllm/deepseek/#a2-deepseek-v4"}, {"version": "0.34.0rc1"}, {"version": "0.34.0rc1", "devices": ["a2"], "href": "../model-tour/vllm/deepseek/#a2-deepseek-v4"}, {"version": "0.35.0rc1", "devices": ["950pr", "950dt"], "href": "../model-tour/vllm/deepseek/#a5-deepseek-v4-flash-0731-v0350rc1"}]
         }
       },
       {"name": "DeepSeek V4.1 Flash", "status": {"vllm": "supported", "vllm-ascend": "supported", "hicache": "supported", "linker": "supported"}, "parallel": ["dp", "tp", "pcp"],
         "versions": {
           "hicache": [{"version": "0.5.23", "href": "../model-tour/sglang/deepseek/#h100-deepseek-v4-1-flash-hicache"}, {"version": "1.0.0", "href": "../model-tour/sglang/deepseek/#h100-deepseek-v4-1-flash-hicache"}],
           "linker": [{"version": "0.5.23", "href": "../model-tour/sglang/deepseek/#h100-deepseek-v4-1-flash-linker"}, {"version": "1.0.0", "href": "../model-tour/sglang/deepseek/#h100-deepseek-v4-1-flash-linker"}],
-          "vllm": [{"version": "0.33.0"}, {"version": "0.34.0"}, {"version": "0.35.0", "href": "../model-tour/vllm/deepseek/#h100-deepseek-v4-1-flash-1017"}],
-          "vllm-ascend": [{"version": "0.30.0"}, {"version": "0.32.0rc1"}, {"version": "0.34.0rc1"}, {"version": "0.34.0rc1", "devices": ["a2"], "href": "../model-tour/vllm/deepseek/#a2-deepseek-v4-1-flash-1017"}]
+          "vllm": [{"version": "0.33.0", "href": "../model-tour/vllm/deepseek/#h100-deepseek-v4-1-flash"}, {"version": "0.34.0", "href": "../model-tour/vllm/deepseek/#h100-deepseek-v4-1-flash"}, {"version": "0.35.0", "href": "../model-tour/vllm/deepseek/#h100-deepseek-v4-1-flash"}],
+          "vllm-ascend": [{"version": "0.30.0"}, {"version": "0.30.0", "devices": ["950dt"], "href": "../model-tour/vllm/deepseek/#a5-deepseek-v4-1-flash-v0300"}, {"version": "0.30.0", "devices": ["a2"], "href": "../model-tour/vllm/deepseek/#a2-deepseek-v4-1"}, {"version": "0.32.0rc1"}, {"version": "0.32.0rc1", "devices": ["950dt"], "href": "../model-tour/vllm/deepseek/#a5-deepseek-v4-1-flash-v0320rc1"}, {"version": "0.32.0rc1", "devices": ["a2"], "href": "../model-tour/vllm/deepseek/#a2-deepseek-v4-1"}, {"version": "0.34.0rc1"}, {"version": "0.34.0rc1", "devices": ["a2"], "href": "../model-tour/vllm/deepseek/#a2-deepseek-v4-1"}, {"version": "0.34.0rc1", "devices": ["950dt"], "href": "../model-tour/vllm/deepseek/#a5-deepseek-v4-1-flash-v0340rc1"}, {"version": "0.35.0rc1", "devices": ["950pr", "950dt"], "href": "../model-tour/vllm/deepseek/#a5-deepseek-v4-1-flash-v0350rc1"}]
         }
       }
     ],
@@ -94,24 +94,30 @@
           "vllm-ascend": [{"version": "0.23.0", "ucmMax": "0.8.1"}]
         }
       },
-      {"name": "GLM-5.2", "status": {"vllm": "supported", "vllm-ascend": "supported", "hicache": "supported", "linker": "supported"}, "parallel": ["dp", "tp", "pp", "pcp", "dcp"],
-        "versions": {
-          "vllm": [{"version": "0.33.0"}, {"version": "0.34.0"}],
-          "vllm-ascend": [{"version": "0.30.0"}, {"version": "0.32.0rc1"}, {"version": "0.34.0rc1"}, {"version": "0.34.0rc1", "devices": ["a2"], "href": "../model-tour/vllm/glm/#a2-glm-5-2-w4a8c8"}]
-        }
-      },
-      {"name": "GLM-5.3", "status": {"vllm": "supported", "vllm-ascend": "supported", "linker": "supported", "hicache": "supported"}, "parallel": ["dp", "tp", "pp", "pcp", "dcp"],
+      {"name": "GLM-5.2 / GLM-5.3", "status": {"vllm": "supported", "vllm-ascend": "supported", "hicache": "supported", "linker": "supported"}, "parallel": ["dp", "tp", "pp", "pcp", "dcp"],
         "versions": {
           "hicache": [{"version": "0.5.23", "href": "../model-tour/sglang/glm/#h100-glm-5-3-hicache"}, {"version": "1.0.0", "href": "../model-tour/sglang/glm/#h100-glm-5-3-hicache"}],
           "linker": [{"version": "0.5.23", "href": "../model-tour/sglang/glm/#h100-glm-5-3-linker"}, {"version": "1.0.0", "href": "../model-tour/sglang/glm/#h100-glm-5-3-linker"}],
-          "vllm": [{"version": "0.33.0"}, {"version": "0.34.0"}, {"version": "0.35.0", "href": "../model-tour/vllm/glm/#h100-glm-5-3-w4a8"}],
-          "vllm-ascend": [{"version": "0.30.0"}, {"version": "0.32.0rc1"}, {"version": "0.34.0rc1"}]
+          "vllm": [{"version": "0.33.0", "href": "../model-tour/vllm/glm/#h100-glm-5-3-w4a8"}, {"version": "0.34.0", "href": "../model-tour/vllm/glm/#h100-glm-5-3-w4a8"}, {"version": "0.35.0", "href": "../model-tour/vllm/glm/#h100-glm-5-3-w4a8"}],
+          "vllm-ascend": [{"version": "0.30.0"}, {"version": "0.32.0rc1"}, {"version": "0.34.0rc1"}, {"version": "0.34.0rc1", "devices": ["a2"], "href": "../model-tour/vllm/glm/#a2-glm-5-2-w4a8c8"}, {"version": "0.30.0", "devices": ["950pr", "950dt"], "href": "../model-tour/vllm/glm/#a5-glm-5-3-w8a8c8-030"}, {"version": "0.34.0rc1", "devices": ["950pr", "950dt"], "href": "../model-tour/vllm/glm/#a5-glm-5-3-w8a8c8-034rc"}, {"version": "0.35.0rc1", "devices": ["950pr", "950dt"], "href": "../model-tour/vllm/glm/#a5-glm-5-3-w4a4c8-mxfp4-v0350rc1"}]
         }
       },
       {"name": "GLM-5.3-Flash", "status": {"vllm": "supported", "vllm-ascend": "supported", "hicache": "supported"}, "parallel": ["dp", "tp", "pp", "pcp", "dcp"],
         "versions": {
-          "vllm": [{"version": "0.33.0"}, {"version": "0.34.0"}, {"version": "0.35.0", "href": "../model-tour/vllm/glm/#h100-glm-5-3-flash"}],
-          "vllm-ascend": [{"version": "0.30.0"}, {"version": "0.32.0rc1"}, {"version": "0.34.0rc1"}, {"version": "0.34.0rc1", "devices": ["a2"], "href": "../model-tour/vllm/glm/#a2-glm-5-3-flash-w4a8"}]
+          "vllm": [{"version": "0.33.0", "href": "../model-tour/vllm/glm/#h100-glm-5-3-flash"}, {"version": "0.34.0", "href": "../model-tour/vllm/glm/#h100-glm-5-3-flash"}, {"version": "0.35.0", "href": "../model-tour/vllm/glm/#h100-glm-5-3-flash"}],
+          "vllm-ascend": [
+            {"version": "0.30.0", "devices": ["a2"], "href": "../model-tour/vllm/glm/#a2-glm-5-3-flash-w8a8-0-30-0"},
+            {"version": "0.32.0rc1", "devices": ["a2"], "href": "../model-tour/vllm/glm/#a2-glm-5-3-flash-w8a8-0-32-0rc1"},
+            {"version": "0.34.0rc1", "devices": ["a2"], "href": "../model-tour/vllm/glm/#a2-glm-5-3-flash-w8a8-0-34-0rc1"},
+            {"version": "0.35.0rc1", "devices": ["a2"], "href": "../model-tour/vllm/glm/#a2-glm-5-3-flash-0-35-0rc1"},
+            {"version": "0.30.0", "devices": ["a3"], "href": "../model-tour/vllm/glm/#a3-glm-5-3-flash-w8a8-0-30-0"},
+            {"version": "0.32.0rc1", "devices": ["a3"], "href": "../model-tour/vllm/glm/#a3-glm-5-3-flash-w8a8-0-32-0rc1"},
+            {"version": "0.34.0rc1", "devices": ["a3"], "href": "../model-tour/vllm/glm/#a3-glm-5-3-flash-w8a8-0-34-0rc1"},
+            {"version": "0.30.0", "devices": ["950dt"], "href": "../model-tour/vllm/glm/#950dt-glm-5-3-flash-w8a8-mxfp8-0-30-0"},
+            {"version": "0.32.0rc1", "devices": ["950dt"], "href": "../model-tour/vllm/glm/#950dt-glm-5-3-flash-w8a8-mxfp8-0-32-0rc1"},
+            {"version": "0.34.0rc1", "devices": ["950dt"], "href": "../model-tour/vllm/glm/#950dt-glm-5-3-flash-w8a8-mxfp8-0-34-0rc1"},
+            {"version": "0.35.0rc1", "devices": ["950dt"], "href": "../model-tour/vllm/glm/#950dt-glm-5-3-flash-w8a8-mxfp8-0-35-0rc1"}
+          ]
         }
       }
     ],
@@ -123,14 +129,14 @@
       },
       {"name": "MiniMax-M3", "status": {"vllm": "supported", "vllm-ascend": "supported", "hicache": "supported"}, "parallel": ["dp", "tp", "pp", "pcp", "dcp"],
         "versions": {
-          "vllm": [{"version": "0.32.0"}, {"version": "0.34.0"}],
+          "vllm": [{"version": "0.32.0"}, {"version": "0.34.0", "href": "../model-tour/vllm/minimax/#h100-minimax-m3"}],
           "vllm-ascend": [{"version": "0.32.0rc1"}, {"version": "0.34.0rc1"}, {"version": "0.34.0rc1", "devices": ["a3"], "href": "../model-tour/vllm/minimax/#a3-minimax-m3-w8a8"}]
         }
       },
       {"name": "MiniMax-M3.1-Flash", "status": {"vllm": "supported", "hicache": "supported", "vllm-ascend": "supported"}, "parallel": ["dp", "tp", "pp", "pcp", "dcp"],
         "versions": {
-          "vllm": [{"version": "0.32.0"}, {"version": "0.34.0"}],
-          "vllm-ascend": [{"version": "0.32.0rc1"}, {"version": "0.34.0rc1"}]
+          "vllm": [{"version": "0.32.0"}, {"version": "0.34.0", "href": "../model-tour/vllm/minimax/#h100-minimax-m3-1-flash"}],
+          "vllm-ascend": [{"version": "0.32.0rc1"}, {"version": "0.34.0rc1"}, {"version": "0.34.0rc1", "devices": ["a3"], "href": "../model-tour/vllm/minimax/#a3-minimax-m3-1-flash-w4a8"}, {"version": "0.34.0rc1", "devices": ["950pr", "950dt"], "href": "../model-tour/vllm/minimax/#a5-minimax-m3-1-flash"}]
         }
       }
     ],

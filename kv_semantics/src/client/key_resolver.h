@@ -27,6 +27,8 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <vector>
 #include "kv_types.h"
 
 namespace kv {
@@ -47,6 +49,20 @@ struct ResolvedKVBuffer {
     Buffer buffer;
     std::uint32_t offset{0};
     std::optional<std::uint32_t> mrKey;
+};
+
+// Source ranges use logical offsets before ASU alignment.
+class NamespaceRemapper {
+public:
+    struct NamespaceRemapEntry {
+        std::uint32_t targetGnsid;
+        std::uint32_t targetBaseOffset;
+        std::uint32_t sourceValueSize;
+    };
+    std::unordered_map<std::uint32_t, NamespaceRemapEntry> remapBySourceGnsid;
+
+    Status RemapGnsidAndOffset(ResolvedKVBuffer& entry) const;
+    void RemapGnsids(std::vector<ResolvedCacheKey>& keys) const;
 };
 
 // Resolves namespace and storage identity before routing. Input buffers and offsets

@@ -238,6 +238,14 @@ client.namespace_value_sizes=default:4096
 
 如需启用偏移映射，请设置 `client.enable_offset_mapping=true`，参照 [kv_test_aicpu.conf](../../../kv_test/kv_test_aicpu.conf) 填写与推理引擎一致的模型参数，并将 `model.base_kvns` 设为 Mooncake 租户名。初始化时，KVClient 将每个 Slice 的起始偏移按 512 B 对齐，并据此计算各命名空间的容量。最后一个 Slice 的尾部不额外补齐。更换布局后，请勿复用旧缓存。
 
+独立安装 SDK 后，可运行以下命令离线计算命名空间容量。工具读取推理引擎和模型参数，每行输出一条 `namespace:bytes`。计算前无需在客户端开启偏移映射。
+
+```bash
+"$CODE_ROOT/install/bin/kv_ns_size_tool" --config "$SDK_CONFIG"
+```
+
+在 vLLM-Ascend v0.30.0 中，DeepSeek-V4.1-Flash 同一 Block 的所有 SWA 组（包括已启用的 DSpark 层）在 `<base_kvns>_swa_pp0` 命名空间中共用一个 Key。请将 `model.mtp_layers` 设为实际存储的 DSpark 层数，未启用时设为 0，启用全部草稿层时设为 3。ASU 收齐该 Key 对应的所有预期 Slice 后才会返回命中。删除任一组都会使整个 Key 失效。
+
 ## 5. 启用 ExternalStore 并启动服务
 
 ### 5.1 配置环境变量并启动

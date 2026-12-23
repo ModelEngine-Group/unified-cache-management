@@ -48,6 +48,27 @@ class HiCacheConfigTest(unittest.TestCase):
             },
         }
 
+    def test_split_store_configs(self):
+        config = config_module.UnifiedCacheStoreConfig(
+            module_path="custom.store",
+            name="UcmPipelineStore",
+            config={"storage_backends": [str(self.root)], "posix_capacity_gb": 7},
+            split_sizes=(2, 0, 1, 1),
+        )
+        stores = config.split_store_configs()
+        self.assertEqual([s["posix_capacity_gb"] for s in stores], [3, 2, 2])
+        self.assertEqual(
+            [Path(s["storage_backends"][0]).name for s in stores],
+            ["kv_split_0_2", "kv_split_2_1", "kv_split_3_1"],
+        )
+        self.assertTrue(all(s["io_direct"] is False for s in stores))
+        self.assertNotIn("io_direct", config.config)
+
+        config.config.update(posix_capacity_gb=6, io_direct=True)
+        stores = config.split_store_configs()
+        self.assertEqual([s["posix_capacity_gb"] for s in stores], [3, 2, 1])
+        self.assertTrue(all(s["io_direct"] for s in stores))
+
     def write_yaml(self, document, name="ucm_config.yaml"):
         path = self.root / name
         path.write_text(yaml.safe_dump(document), encoding="utf-8")
