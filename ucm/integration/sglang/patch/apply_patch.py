@@ -19,15 +19,11 @@ PATCH_PACKAGE_BY_VERSION = {
 }
 
 
-def normalize_sglang_release(version: str) -> str:
-    """Strip release candidate, post-release, and local build suffixes."""
-    release = version.strip().split("+", 1)[0]
-    return release.split(".post", 1)[0].split("rc", 1)[0]
-
-
 def patch_package_for(version: str) -> str | None:
-    """Select the compatibility patch for the installed SGLang release."""
-    return PATCH_PACKAGE_BY_VERSION.get(normalize_sglang_release(version))
+    """Select a release's patch, normalizing rc/post/build suffixes like vLLM."""
+    release = version.strip().split("+", 1)[0]
+    release = release.split(".post", 1)[0].split("rc", 1)[0]
+    return PATCH_PACKAGE_BY_VERSION.get(release)
 
 
 def _has_native_external_linker() -> bool:
