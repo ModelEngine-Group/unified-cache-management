@@ -3799,11 +3799,13 @@
 
             ## 1. Start the Docker container
 
-            Set `MODEL_PATH` to the local model directory. The [Quickstart](../../../quick_start/index.md#vllm-ascend) selector does not list A5, so `IMAGE` uses the A5 **UCM image** published with UCM v0.11.0rc1 (vLLM-Ascend 0.30.0). Run on the **host** of every node (1 node for 3.1, 2 nodes for 3.2):
+            Set `MODEL_PATH` to the local model directory and `IMAGE` to the A5 UCM image reference for vLLM-Ascend v0.30.0.
+
+            For mixed Prefill/Decode (3.1), run the following commands on one host. For PD disaggregation (3.2), run them on both the Prefill and Decode hosts.
 
             ```bash
             export MODEL_PATH=/data/weights/GLM-5.3-Flash-w8a8-mxfp8
-            export IMAGE=docker.io/unifiedcachemanager/vllm-ascend:v0.30.0-a5-ucm-0.11.0rc1
+            export IMAGE='<A5 UCM image for vLLM-Ascend 0.30.0>'
             export CONTAINER_NAME=glm53flash-ucm-a5
 
             mkdir -p /data/ucm/cache /data/ucm/log
@@ -4122,7 +4124,9 @@
 
             ## 1. Start the Docker container
 
-            Set `MODEL_PATH` to the local model directory. The [Quickstart](../../../quick_start/index.md#vllm-ascend) selector does not list A5, so set `IMAGE` to the A5 **UCM image** built on vLLM-Ascend 0.32.0rc1 (`docker.io/unifiedcachemanager/vllm-ascend:0.32.0rc1-a5-ucm-<ucm-version>`); if none is published yet, start the official A5 image of that version and [install UCM inside the container](../../../quick_start/index.md#vllm-ascend-wheel). Run on the **host** of every node (1 node for 3.1, 2 nodes for 3.2):
+            Set `MODEL_PATH` to the local model directory and `IMAGE` to the A5 UCM image reference for vLLM-Ascend v0.32.0rc1.
+
+            For mixed Prefill/Decode (3.1), run the following commands on one host. For PD disaggregation (3.2), run them on both the Prefill and Decode hosts.
 
             ```bash
             export MODEL_PATH=/data/weights/GLM-5.3-Flash-w8a8-mxfp8
@@ -4469,7 +4473,9 @@
 
             ## 1. Start the Docker container
 
-            Set `MODEL_PATH` to the local model directory. The [Quickstart](../../../quick_start/index.md#vllm-ascend) selector does not list A5, so set `IMAGE` to the A5 **UCM image** built on vLLM-Ascend 0.34.0rc1 (`docker.io/unifiedcachemanager/vllm-ascend:0.34.0rc1-a5-ucm-<ucm-version>`); if none is published yet, start the official A5 image of that version and [install UCM inside the container](../../../quick_start/index.md#vllm-ascend-wheel). Run on the **host** of every node (1 node for 3.1, 2 nodes for 3.2):
+            Set `MODEL_PATH` to the local model directory and `IMAGE` to the A5 UCM image reference for vLLM-Ascend v0.34.0rc1.
+
+            For mixed Prefill/Decode (3.1), run the following commands on one host. For PD disaggregation (3.2), run them on both the Prefill and Decode hosts.
 
             ```bash
             export MODEL_PATH=/data/weights/GLM-5.3-Flash-w8a8-mxfp8
@@ -4811,7 +4817,9 @@
 
             ## 1. Start the Docker container
 
-            Set `MODEL_PATH` to the local model directory. The [Quickstart](../../../quick_start/index.md#vllm-ascend) selector does not list A5, so set `IMAGE` to the A5 **UCM image** built on vLLM-Ascend 0.35.0rc1 (`docker.io/unifiedcachemanager/vllm-ascend:0.35.0rc1-a5-ucm-<ucm-version>`); if none is published yet, start the official A5 image of that version and [install UCM inside the container](../../../quick_start/index.md#vllm-ascend-wheel). Run on the **host** of every node (1 node for 3.1, 2 nodes for 3.2):
+            Set `MODEL_PATH` to the local model directory and `IMAGE` to the A5 UCM image reference for vLLM-Ascend v0.35.0rc1.
+
+            For mixed Prefill/Decode (3.1), run the following commands on one host. For PD disaggregation (3.2), run them on both the Prefill and Decode hosts.
 
             ```bash
             export MODEL_PATH=/data/weights/GLM-5.3-Flash-w8a8-mxfp8

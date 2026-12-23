@@ -3799,11 +3799,13 @@
 
             ## 1. 启动 Docker 容器
 
-            将 `MODEL_PATH` 设为本地模型目录。[快速开始](../../../quick_start/index.md#vllm-ascend)的选择器不列出 A5，因此 `IMAGE` 使用 UCM v0.11.0rc1 发布的 A5 **UCM 镜像**（vLLM-Ascend 0.30.0）。在每个节点的**宿主机**执行（1 个节点（3.1）/ 2 个节点（3.2））：
+            将 `MODEL_PATH` 设为本地模型目录，将 `IMAGE` 设为基于 vLLM-Ascend v0.30.0 的 A5 UCM 镜像地址。
+
+            PD 混合部署（3.1）在一台宿主机上执行以下命令。PD 分离部署（3.2）在 Prefill 和 Decode 两台宿主机上分别执行以下命令。
 
             ```bash
             export MODEL_PATH=/data/weights/GLM-5.3-Flash-w8a8-mxfp8
-            export IMAGE=docker.io/unifiedcachemanager/vllm-ascend:v0.30.0-a5-ucm-0.11.0rc1
+            export IMAGE='<A5 UCM image for vLLM-Ascend 0.30.0>'
             export CONTAINER_NAME=glm53flash-ucm-a5
 
             mkdir -p /data/ucm/cache /data/ucm/log
@@ -4122,7 +4124,9 @@
 
             ## 1. 启动 Docker 容器
 
-            将 `MODEL_PATH` 设为本地模型目录。[快速开始](../../../quick_start/index.md#vllm-ascend)的选择器不列出 A5，因此 `IMAGE` 需使用基于 vLLM-Ascend 0.32.0rc1 的 A5 **UCM 镜像**（`docker.io/unifiedcachemanager/vllm-ascend:0.32.0rc1-a5-ucm-<ucm-version>`）；若尚未发布，请使用该版本的官方 A5 镜像，并在[容器内安装 UCM](../../../quick_start/index.md#vllm-ascend-wheel)。在每个节点的**宿主机**执行（1 个节点（3.1）/ 2 个节点（3.2））：
+            将 `MODEL_PATH` 设为本地模型目录，将 `IMAGE` 设为基于 vLLM-Ascend v0.32.0rc1 的 A5 UCM 镜像地址。
+
+            PD 混合部署（3.1）在一台宿主机上执行以下命令。PD 分离部署（3.2）在 Prefill 和 Decode 两台宿主机上分别执行以下命令。
 
             ```bash
             export MODEL_PATH=/data/weights/GLM-5.3-Flash-w8a8-mxfp8
@@ -4469,7 +4473,9 @@
 
             ## 1. 启动 Docker 容器
 
-            将 `MODEL_PATH` 设为本地模型目录。[快速开始](../../../quick_start/index.md#vllm-ascend)的选择器不列出 A5，因此 `IMAGE` 需使用基于 vLLM-Ascend 0.34.0rc1 的 A5 **UCM 镜像**（`docker.io/unifiedcachemanager/vllm-ascend:0.34.0rc1-a5-ucm-<ucm-version>`）；若尚未发布，请使用该版本的官方 A5 镜像，并在[容器内安装 UCM](../../../quick_start/index.md#vllm-ascend-wheel)。在每个节点的**宿主机**执行（1 个节点（3.1）/ 2 个节点（3.2））：
+            将 `MODEL_PATH` 设为本地模型目录，将 `IMAGE` 设为基于 vLLM-Ascend v0.34.0rc1 的 A5 UCM 镜像地址。
+
+            PD 混合部署（3.1）在一台宿主机上执行以下命令。PD 分离部署（3.2）在 Prefill 和 Decode 两台宿主机上分别执行以下命令。
 
             ```bash
             export MODEL_PATH=/data/weights/GLM-5.3-Flash-w8a8-mxfp8
@@ -4811,7 +4817,9 @@
 
             ## 1. 启动 Docker 容器
 
-            将 `MODEL_PATH` 设为本地模型目录。[快速开始](../../../quick_start/index.md#vllm-ascend)的选择器不列出 A5，因此 `IMAGE` 需使用基于 vLLM-Ascend 0.35.0rc1 的 A5 **UCM 镜像**（`docker.io/unifiedcachemanager/vllm-ascend:0.35.0rc1-a5-ucm-<ucm-version>`）；若尚未发布，请使用该版本的官方 A5 镜像，并在[容器内安装 UCM](../../../quick_start/index.md#vllm-ascend-wheel)。在每个节点的**宿主机**执行（1 个节点（3.1）/ 2 个节点（3.2））：
+            将 `MODEL_PATH` 设为本地模型目录，将 `IMAGE` 设为基于 vLLM-Ascend v0.35.0rc1 的 A5 UCM 镜像地址。
+
+            PD 混合部署（3.1）在一台宿主机上执行以下命令。PD 分离部署（3.2）在 Prefill 和 Decode 两台宿主机上分别执行以下命令。
 
             ```bash
             export MODEL_PATH=/data/weights/GLM-5.3-Flash-w8a8-mxfp8

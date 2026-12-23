@@ -534,11 +534,11 @@
 
         <h3>1. 启动 Docker 容器</h3>
 
-        将 `MODEL_PATH` 设为本地模型目录。[快速开始](../../../quick_start/index.md#vllm-ascend)的选择器不列出 A5，因此 `IMAGE` 直接使用 UCM v0.11.0rc1 发布的 A5 **UCM 镜像**，在**宿主机**执行：
+        在宿主机上设置权重路径和基于 vLLM-Ascend v0.34.0rc1 的 A5 [UCM 镜像](../../../quick_start/index.md)，然后启动容器。
 
         ```bash
         export MODEL_PATH=/data/weights/MiniMax-M3.1-Flash-W8A8-MXFP8
-        export IMAGE=docker.io/unifiedcachemanager/vllm-ascend:v0.30.0-a5-ucm-0.11.0rc1
+        export IMAGE='<A5 UCM image with vLLM-Ascend v0.34.0rc1>'
         export CONTAINER_NAME=minimax31flash-ucm-a5
 
         mkdir -p /data/ucm/cache /data/ucm/log
