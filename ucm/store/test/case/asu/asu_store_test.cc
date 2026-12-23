@@ -108,11 +108,12 @@ public:
         return kv::Status::OK();
     }
 
-    kv::Status QueryAsync(const std::vector<kv::CacheKey>& keys, kv::TaskId& taskId,
-                          const kv::IoOptions& options = {}) override
+    kv::Status QueryAsync(std::string kvns, const std::vector<kv::CacheKey>& keys,
+                          kv::TaskId& taskId, const kv::IoContext& = {},
+                          kv::QueryMode = kv::QueryMode::PREFIX) override
     {
         if (!initialized_) { return NotInitialized(); }
-        state_->queryNamespaces.emplace_back(options.kvns);
+        state_->queryNamespaces.emplace_back(kvns);
         if (!state_->queryStatus.ok()) { return state_->queryStatus; }
         if (state_->queryDelay.count() != 0) { std::this_thread::sleep_for(state_->queryDelay); }
 
@@ -134,27 +135,34 @@ public:
         return kv::Status::OK();
     }
 
-    kv::Status LoadAsync(const std::vector<kv::KVBuffer>& entries, kv::TaskId& taskId,
-                         const kv::IoOptions& options = {}) override
+    kv::Status LoadAsync(std::string kvns, const std::vector<kv::KVBuffer>& entries,
+                         kv::TaskId& taskId, const kv::IoContext& context = {}) override
     {
-        state_->loadNamespaces.emplace_back(options.kvns);
-        state_->lastLoadHasPrerequisite = static_cast<bool>(options.prerequisite);
+        state_->loadNamespaces.emplace_back(kvns);
+        state_->lastLoadHasPrerequisite = static_cast<bool>(context.prerequisite);
         state_->lastLoadEntries = entries;
         return Submit(entries, taskId);
     }
 
-    kv::Status StoreAsync(const std::vector<kv::KVBuffer>& entries, kv::TaskId& taskId,
-                          const kv::IoOptions& options = {}) override
+    kv::Status LoadAsyncWithConsistence(std::string, const std::vector<kv::KVBuffer>&,
+                                        kv::TaskId& taskId, const kv::IoContext& = {}) override
     {
-        state_->storeNamespaces.emplace_back(options.kvns);
-        state_->lastStoreWait = options.prerequisite;
+        taskId = kv::kInvalidTaskId;
+        return kv::Status::Error(kv::StatusCode::UNSUPPORTED, "consistent reads are not supported");
+    }
+
+    kv::Status StoreAsync(std::string kvns, const std::vector<kv::KVBuffer>& entries,
+                          kv::TaskId& taskId, const kv::IoContext& context = {}) override
+    {
+        state_->storeNamespaces.emplace_back(kvns);
+        state_->lastStoreWait = context.prerequisite;
         state_->lastStoreEntries = entries;
         for (const auto& entry : entries) { storedKeys_.emplace(entry.key); }
         return Submit(entries, taskId);
     }
 
-    kv::Status DeleteAsync(const std::vector<kv::CacheKey>& keys, kv::TaskId& taskId,
-                           const kv::IoOptions& = {}) override
+    kv::Status DeleteAsync(std::string, const std::vector<kv::CacheKey>& keys, kv::TaskId& taskId,
+                           const kv::IoContext& = {}) override
     {
         for (const auto& key : keys) { storedKeys_.erase(key); }
         return Submit(keys.size(), taskId);

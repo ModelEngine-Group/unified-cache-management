@@ -168,10 +168,8 @@ int main(int argc, char** argv)
     status = client->Init(config);
     if (!status.ok()) { std::cerr << status.message << '\n'; return 1; }
 
-    kv::IoOptions options;
-    options.kvns = "demo";
     kv::TaskId taskId = kv::kInvalidTaskId;
-    status = client->QueryAsync({kv::CacheKey::FromString("block-1")}, taskId, options);
+    status = client->QueryAsync("demo", {kv::CacheKey::FromString("block-1")}, taskId);
     if (status.ok()) {
         kv::TaskResult result;
         status = client->Wait(taskId, 5000, result);
@@ -205,10 +203,8 @@ entry.buffer.region = registered.front().region;
 entry.buffer.handle = registered.front().handle;
 entry.offset = 0;
 
-kv::IoOptions options;
-options.kvns = "demo";
 kv::TaskId taskId = kv::kInvalidTaskId;
-status = client->StoreAsync({entry}, taskId, options);
+status = client->StoreAsync("demo", {entry}, taskId);
 if (status.ok()) {
     kv::TaskResult result;
     status = client->Wait(taskId, 5000, result);
@@ -259,7 +255,7 @@ Applications allocate and own buffers; registration does not allocate payload me
 
 Multiple business threads can submit to one client. Only one thread should call `Wait()` for a given TaskId. A single lifecycle owner should coordinate initialization, registration, and shutdown to avoid unregistration while tasks reference buffers.
 
-Use `IoOptions.prerequisite` to synchronize unfinished device computation before sending Store data. The callback runs on a client worker; long blocking delays later tasks. Referenced events and resources must remain valid. An error prevents sending I/O; an exception produces `INTERNAL_ERROR`.
+Use `IoContext.prerequisite` to synchronize unfinished device computation before sending Store data. The callback runs on a client worker; long blocking delays later tasks. Referenced events and resources must remain valid. An error prevents sending I/O; an exception produces `INTERNAL_ERROR`.
 
 At shutdown, stop submitting, retrieve required results, then call `Shutdown()`. Shutdown does not replace result retrieval.
 
@@ -331,8 +327,8 @@ Addresses use `asu_info.<id>=protocol=UB,local.comm_id=<address>,port=<port>`. S
 
 | Key type | Namespace handling |
 | --- | --- |
-| `CacheKey::FromString()` | Parse by `inference.engine`, derive the namespace from `IoOptions.kvns`, and generate key and namespace IDs |
-| `CacheKey::FromBytes()` | Use the eight-byte key and `transport.kv_ns_id` from the first node configuration, or 0 if absent |
+| `CacheKey::FromString()` | Parse by `inference.engine`, derive the namespace from `kvns`, and generate key and namespace IDs |
+| `CacheKey::FromBytes()` | Preserve the eight-byte key and hash `kvns` for the namespace ID. If `kvns` is empty, use the first node’s `transport.kv_ns_id` (0 if absent). |
 
 `generic` uses the complete string. `vllm_ascend` extracts `@group:<rank>` and `@pp_rank:<rank>`; `sglang` parses `_cp<rank>_pp<rank>_<pool>`. These fields affect the final namespace. For custom keys in other frameworks, choose `generic` and set the base namespace explicitly.
 

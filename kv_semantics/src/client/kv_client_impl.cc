@@ -244,41 +244,52 @@ Status KvClientImpl::Shutdown()
     return finalStatus;
 }
 
-Status KvClientImpl::QueryAsync(const std::vector<CacheKey>& keys, TaskId& taskId,
-                                const IoOptions& options)
+Status KvClientImpl::QueryAsync(std::string kvns, const std::vector<CacheKey>& keys, TaskId& taskId,
+                                const IoContext& context, QueryMode queryMode)
 {
-    auto status = SubmitAsync(AsuOpType::QUERY, keys, taskId, options);
+    if (queryMode == QueryMode::REVERSED) {
+        taskId = kInvalidTaskId;
+        return Status::Error(StatusCode::UNSUPPORTED, "suffix matching is not supported");
+    }
+    auto status = SubmitAsync(AsuOpType::QUERY, kvns, keys, taskId, context);
     RecordSubmit(AsuOpType::QUERY, keys.size(), status);
     if (IsRefreshNeeded(status)) { RequestBackgroundRefresh(); }
     return status;
 }
 
-Status KvClientImpl::LoadAsync(const std::vector<KVBuffer>& entries, TaskId& taskId,
-                               const IoOptions& options)
+Status KvClientImpl::LoadAsync(std::string kvns, const std::vector<KVBuffer>& entries,
+                               TaskId& taskId, const IoContext& context)
 {
     const auto useBatchIo =
         entries.size() > 1 || (entries.size() == 1 && config_.useBatchIoForSingleKey);
     const auto opType = useBatchIo ? AsuOpType::BATCH_LOAD : AsuOpType::LOAD;
-    auto status = SubmitAsync(opType, entries, taskId, options);
+    auto status = SubmitAsync(opType, kvns, entries, taskId, context);
     RecordSubmit(opType, entries.size(), status);
     return status;
 }
 
-Status KvClientImpl::StoreAsync(const std::vector<KVBuffer>& entries, TaskId& taskId,
-                                const IoOptions& options)
+Status KvClientImpl::LoadAsyncWithConsistence(std::string, const std::vector<KVBuffer>&,
+                                              TaskId& taskId, const IoContext&)
+{
+    taskId = kInvalidTaskId;
+    return Status::Error(StatusCode::UNSUPPORTED, "consistent reads are not supported");
+}
+
+Status KvClientImpl::StoreAsync(std::string kvns, const std::vector<KVBuffer>& entries,
+                                TaskId& taskId, const IoContext& context)
 {
     const auto useBatchIo =
         entries.size() > 1 || (entries.size() == 1 && config_.useBatchIoForSingleKey);
     const auto opType = useBatchIo ? AsuOpType::BATCH_STORE : AsuOpType::STORE;
-    auto status = SubmitAsync(opType, entries, taskId, options);
+    auto status = SubmitAsync(opType, kvns, entries, taskId, context);
     RecordSubmit(opType, entries.size(), status);
     return status;
 }
 
-Status KvClientImpl::DeleteAsync(const std::vector<CacheKey>& keys, TaskId& taskId,
-                                 const IoOptions& options)
+Status KvClientImpl::DeleteAsync(std::string kvns, const std::vector<CacheKey>& keys,
+                                 TaskId& taskId, const IoContext& context)
 {
-    auto status = SubmitAsync(AsuOpType::DELETE, keys, taskId, options);
+    auto status = SubmitAsync(AsuOpType::DELETE, kvns, keys, taskId, context);
     RecordSubmit(AsuOpType::DELETE, keys.size(), status);
     return status;
 }
@@ -412,8 +423,9 @@ Status KvClientImpl::RegisterRegionsOnce(const std::vector<MemoryRegion>& region
     return Status::OK();
 }
 
-Status KvClientImpl::SubmitAsync(AsuOpType opType, const std::vector<KVBuffer>& entries,
-                                 TaskId& taskId, const IoOptions& options)
+Status KvClientImpl::SubmitAsync(AsuOpType opType, const std::string& kvns,
+                                 const std::vector<KVBuffer>& entries, TaskId& taskId,
+                                 const IoContext& context)
 {
     const auto taskStart = std::chrono::steady_clock::now();
     auto snapshot = GetSnapshot();
@@ -432,13 +444,13 @@ Status KvClientImpl::SubmitAsync(AsuOpType opType, const std::vector<KVBuffer>& 
     auto ctx = std::make_unique<ClientTask>();
     ctx->submittedAt = taskStart;
     ctx->opType = opType;
-    ctx->prerequisite = options.prerequisite;
+    ctx->prerequisite = context.prerequisite;
     ctx->viewSnapshot = snapshot;
     ctx->entries.reserve(entries.size());
     OffsetMapAligner aligner{offsetMaps_};
     for (const auto& entry : entries) {
         ResolvedKVBuffer resolvedKVBuffer;
-        auto status = keyResolver_->Resolve(entry.key, options.kvns, resolvedKVBuffer.key);
+        auto status = keyResolver_->Resolve(entry.key, kvns, resolvedKVBuffer.key);
         if (!status.ok()) {
             taskId = kInvalidTaskId;
             return status;
@@ -500,8 +512,9 @@ Status KvClientImpl::SubmitAsync(AsuOpType opType, const std::vector<KVBuffer>& 
     return Status::OK();
 }
 
-Status KvClientImpl::SubmitAsync(AsuOpType opType, const std::vector<CacheKey>& keys,
-                                 TaskId& taskId, const IoOptions& options)
+Status KvClientImpl::SubmitAsync(AsuOpType opType, const std::string& kvns,
+                                 const std::vector<CacheKey>& keys, TaskId& taskId,
+                                 const IoContext& context)
 {
     const auto taskStart = std::chrono::steady_clock::now();
     auto snapshot = GetSnapshot();
@@ -520,11 +533,11 @@ Status KvClientImpl::SubmitAsync(AsuOpType opType, const std::vector<CacheKey>& 
     ctx->submittedAt = taskStart;
     ctx->opType = opType;
     ctx->viewSnapshot = snapshot;
-    ctx->prerequisite = options.prerequisite;
+    ctx->prerequisite = context.prerequisite;
     ctx->keys.reserve(keys.size());
     for (const auto& key : keys) {
         ResolvedCacheKey resolvedKey;
-        auto status = keyResolver_->Resolve(key, options.kvns, resolvedKey);
+        auto status = keyResolver_->Resolve(key, kvns, resolvedKey);
         if (!status.ok()) {
             taskId = kInvalidTaskId;
             return status;

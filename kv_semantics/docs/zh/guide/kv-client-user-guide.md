@@ -168,10 +168,8 @@ int main(int argc, char** argv)
     status = client->Init(config);
     if (!status.ok()) { std::cerr << status.message << '\n'; return 1; }
 
-    kv::IoOptions options;
-    options.kvns = "demo";
     kv::TaskId taskId = kv::kInvalidTaskId;
-    status = client->QueryAsync({kv::CacheKey::FromString("block-1")}, taskId, options);
+    status = client->QueryAsync("demo", {kv::CacheKey::FromString("block-1")}, taskId);
     if (status.ok()) {
         kv::TaskResult result;
         status = client->Wait(taskId, 5000, result);
@@ -205,10 +203,8 @@ entry.buffer.region = registered.front().region;
 entry.buffer.handle = registered.front().handle;
 entry.offset = 0;
 
-kv::IoOptions options;
-options.kvns = "demo";
 kv::TaskId taskId = kv::kInvalidTaskId;
-status = client->StoreAsync({entry}, taskId, options);
+status = client->StoreAsync("demo", {entry}, taskId);
 if (status.ok()) {
     kv::TaskResult result;
     status = client->Wait(taskId, 5000, result);
@@ -253,7 +249,7 @@ return status.ok() ? cleanupStatus : status;
 
 多个业务线程可以向同一客户端提交请求，同一个 TaskId 只由一个线程调用 `Wait()`。由统一的生命周期管理者负责初始化、内存注册和关闭，避免在任务仍引用缓冲区时注销内存。
 
-设备计算尚未完成时，通过 `IoOptions.prerequisite` 设置发送前的同步回调，确保待保存的数据已经就绪。回调在客户端工作线程执行，长时间阻塞会使后续任务等待；回调引用的事件和其他资源必须保持有效。回调返回错误时不发送 IO，抛出异常时任务返回 `INTERNAL_ERROR`。
+设备计算尚未完成时，通过 `IoContext.prerequisite` 设置发送前的同步回调，确保待保存的数据已经就绪。回调在客户端工作线程执行，长时间阻塞会使后续任务等待；回调引用的事件和其他资源必须保持有效。回调返回错误时不发送 IO，抛出异常时任务返回 `INTERNAL_ERROR`。
 
 关闭时先停止提交新请求，等待并取得需要保留的任务结果，再调用 `Shutdown()`。不要将客户端关闭代替正常的结果获取流程。
 
@@ -327,8 +323,8 @@ asu_info.2=protocol=TCP,local.comm_id=10.0.0.12,port=19001
 
 | key 类型 | 处理方式 |
 | --- | --- |
-| `CacheKey::FromString()` | 根据 `inference.engine` 解析字符串，以 `IoOptions.kvns` 为基础确定 namespace，并生成 key 和 namespace ID |
-| `CacheKey::FromBytes()` | 直接使用 8 字节 key，采用首个节点配置中的 `transport.kv_ns_id`，未设置时为 0 |
+| `CacheKey::FromString()` | 根据 `inference.engine` 解析字符串，以 `kvns` 为基础确定 namespace，并生成 key 和 namespace ID |
+| `CacheKey::FromBytes()` | 保留 8 字节 key，使用 `kvns` 的哈希值作为命名空间 ID。若 `kvns` 为空，则使用首个节点配置中的 `transport.kv_ns_id`，未设置时为 0 |
 
 `generic` 使用完整字符串作为 key。`vllm_ascend` 提取 `@group:<rank>` 和 `@pp_rank:<rank>` 字段，`sglang` 解析 `_cp<rank>_pp<rank>_<pool>` 后缀；这些字段会影响最终 namespace。接入其他框架时，如果使用自己定义的字符串 key，可以选择 `generic` 并显式设置基础 namespace。
 

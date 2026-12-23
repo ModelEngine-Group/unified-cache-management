@@ -67,6 +67,8 @@ constexpr std::uint32_t kAlignmentBytes = 512;
 
 constexpr TaskId kInvalidTaskId = 0;
 constexpr MRHandle kInvalidMRHandle = 0;
+// Sentinel for IoContext::epoch meaning "no view epoch supplied".
+constexpr std::uint64_t kInvalidEpoch = static_cast<std::uint64_t>(-1);
 
 enum class StatusCode {
     OK = 0,
@@ -118,17 +120,34 @@ struct Status {
     static Status Error(StatusCode c, std::string msg) { return Status{c, std::move(msg)}; }
 };
 
-// Per-request namespace and work that must finish before IO dispatch.
-struct IoOptions {
-    // Base storage namespace for the request. The client may refine it per engine key
-    // using cache group, pool, or pipeline stage information.
-    std::string kvns;
+// Per-request optional work and settings.
+struct IoContext {
     // Runs once on the client worker; captured resources must remain valid until completion.
     std::function<Status()> prerequisite;
+    // Optional view epoch. kInvalidEpoch (the default) means "not set".
+    // Reserved for now: no operation reads it yet.
+    std::uint64_t epoch{kInvalidEpoch};
+
+    bool HasEpoch() const noexcept { return epoch != kInvalidEpoch; }
+};
+
+// Matching mode for QueryAsync.
+// QueryAsync currently treats EXACT as PREFIX and returns UNSUPPORTED for REVERSED
+// without submitting a task.
+enum class QueryMode : std::uint8_t {
+    // Counts consecutive hits from the beginning of the input.
+    PREFIX = 0,
+    // Counts all hits, including repeated occurrences of the same key.
+    EXACT = 1,
+    // Counts consecutive hits from the end of the input.
+    REVERSED = 2,
 };
 
 struct QueryResult {
+    // One flag per key in input order. A value of 1 indicates a hit.
+    // Keys skipped after a miss in PREFIX mode retain the default value of 0.
     std::vector<std::uint8_t> exists;
+    // Consecutive hits from the first key in input order.
     std::uint32_t prefixHitKeys{0};
     // Logical bytes in input order. Read only for successful hits.
     // Zero for an unconfigured namespace. Empty when no sizes are configured.
@@ -266,5 +285,8 @@ struct KvClientConfig {
     std::unordered_map<std::string, std::size_t> namespaceValueSizes;
     bool enableOffsetMapping{false};
 };
+
+// Initialization from a default file and an override file is currently unsupported.
+Status Init(const std::string& defaultConfig, const std::string& mergeConfig);
 
 }  // namespace kv

@@ -5,6 +5,7 @@
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
+#include <string>
 #include "external_store_plugin.h"
 #include "kv_client.h"
 
@@ -38,7 +39,7 @@ int32_t Code(const kv::Status& status)
 
 struct Backend {
     std::unique_ptr<kv::KvClient> client;
-    kv::IoOptions options;
+    std::string kvns;
     std::shared_mutex mutex;
     std::map<uintptr_t, kv::RegisteredMemory> regions;
 };
@@ -78,7 +79,7 @@ int32_t Create(mc_store_string tenant, const char* configPath, void** instance, 
             if (status.ok()) {
                 auto backend = std::make_unique<Backend>();
                 backend->client = std::move(client);
-                backend->options.kvns.assign(tenant.data, tenant.size);
+                backend->kvns.assign(tenant.data, tenant.size);
                 *instance = backend.release();
                 return MC_STORE_OK;
             }
@@ -197,9 +198,9 @@ int32_t SubmitBatch(void* instance, const mc_store_object* objects, size_t count
     });
 }
 
-template <auto submit>
-int32_t SubmitKeys(void* instance, const mc_store_object* objects, size_t count,
-                   void** handle) noexcept
+template <auto submit, class... Args>
+int32_t SubmitKeys(void* instance, const mc_store_object* objects, size_t count, void** handle,
+                   Args... args) noexcept
 {
     return SubmitBatch(instance, objects, count, handle, [&](Backend& backend, Task& task) {
         std::vector<kv::CacheKey> keys;
@@ -214,7 +215,7 @@ int32_t SubmitKeys(void* instance, const mc_store_object* objects, size_t count,
             task.objectIndices.push_back(i);
         }
         if (keys.empty()) return kv::Status::OK();
-        return (backend.client.get()->*submit)(keys, task.id, backend.options);
+        return (backend.client.get()->*submit)(backend.kvns, keys, task.id, {}, args...);
     });
 }
 
@@ -238,7 +239,7 @@ int32_t SubmitIo(void* instance, const mc_store_object* objects, size_t count, v
             task.objectIndices.insert(task.objectIndices.end(), buffers.size() - start, i);
         }
         if (buffers.empty()) return kv::Status::OK();
-        return (backend.client.get()->*submit)(buffers, task.id, backend.options);
+        return (backend.client.get()->*submit)(backend.kvns, buffers, task.id, {});
     });
 }
 
@@ -283,7 +284,8 @@ int32_t Remove(void* instance, const mc_store_object* objects, size_t count, voi
 
 int32_t Exists(void* instance, const mc_store_object* objects, size_t count, void** handle) noexcept
 {
-    return SubmitKeys<&kv::KvClient::QueryAsync>(instance, objects, count, handle);
+    return SubmitKeys<&kv::KvClient::QueryAsync>(instance, objects, count, handle,
+                                                 kv::QueryMode::PREFIX);
 }
 
 int32_t Wait(void* instance, void* handle, mc_store_result* results, size_t count) noexcept
