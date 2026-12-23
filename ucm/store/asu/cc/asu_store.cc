@@ -673,6 +673,8 @@ private:
         inConfig.GetNumbers("gpu_kv_buffer_sizes", config.gpuKvBufferSizes);
         inConfig.GetNumber("shard_size", config.shardSize);
         inConfig.GetNumber("block_size", config.blockSize);
+        inConfig.GetNumber("tp_rank", config.tpRank);
+        inConfig.GetNumber("tp_size", config.tpSize);
         inConfig.GetNumber("device_id", config.deviceId);
         inConfig.Get("tensor_layout", config.tensorLayout);
         std::string providerBackend;
@@ -894,6 +896,10 @@ private:
                     "asu_completion_poll_spin_limit must be a positive size_t value");
             }
         }
+        if (config.tpRank >= config.tpSize) {
+            return Status::InvalidParam("invalid ASU TP rank({}) or size({})", config.tpRank,
+                                        config.tpSize);
+        }
         // Scheduler config check done
         if (config.deviceId < 0) { return Status::OK(); }
 
@@ -904,7 +910,7 @@ private:
         }
         if (config.shardSize == 0) { return Status::InvalidParam("invalid shard size"); }
         if (config.blockSize == 0) { return Status::InvalidParam("invalid block size"); }
-        if (config.blockSize > std::numeric_limits<std::uint32_t>::max()) {
+        if (config.blockSize > std::numeric_limits<std::uint32_t>::max() / config.tpSize) {
             return Status::InvalidParam("block size exceeds uint32 offset range");
         }
         const auto tensorSum =
@@ -951,16 +957,18 @@ private:
     std::vector<std::size_t> BuildGqaTensorOffsets(std::size_t shardIndex) const
     {
         std::vector<std::size_t> offsets(config_.tensorSizes.size());
+        const auto tpBase = config_.tpRank * config_.blockSize;
         const auto tensorCount = config_.tensorSizes.size();
         if (ShardsPerBlock() > 1) {  // layerwise case
             const auto numLayers = ShardsPerBlock();
-            offsets[0] = shardIndex * config_.tensorSizes[0];
-            offsets[1] = numLayers * config_.tensorSizes[0] + shardIndex * config_.tensorSizes[1];
+            offsets[0] = tpBase + shardIndex * config_.tensorSizes[0];
+            offsets[1] =
+                tpBase + numLayers * config_.tensorSizes[0] + shardIndex * config_.tensorSizes[1];
             return offsets;
         }
 
-        std::size_t keyBase = 0;  // non-layerwise case
-        std::size_t keyPrefix = 0;
+        std::size_t keyBase = tpBase;  // non-layerwise case
+        std::size_t keyPrefix = tpBase;
         std::size_t valuePrefix = 0;
         for (std::size_t index = 0; index < tensorCount; ++index) {
             if (index % 2 == 0) { keyBase += config_.tensorSizes[index]; }

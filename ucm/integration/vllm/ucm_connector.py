@@ -1731,12 +1731,14 @@ class UCMDirectConnector(KVConnectorBase_V1):
 
         self.chunk_size = self.block_size
         self.blocks_per_chunk = self.chunk_size // self.block_size
+        self._share_tp_key = self._should_share_tp_key(store_config)
         self._other_rank_hashers: list[RequestHasher] = []
 
         defer_scheduler_store = getattr(self, "_defer_scheduler_store", False)
         if role == KVConnectorRole.SCHEDULER:
             self.request_hasher = RequestHasher(build_kv_hash_meta(vllm_config, 0))
-            self._other_rank_hashers = self._make_other_rank_hashers(vllm_config)
+            if not self._share_tp_key:
+                self._other_rank_hashers = self._make_other_rank_hashers(vllm_config)
             self._seed = self.request_hasher.seed
             # init scheduler-side connector
             if not defer_scheduler_store:
@@ -1805,6 +1807,24 @@ class UCMDirectConnector(KVConnectorBase_V1):
     @staticmethod
     def _record_counter(name: str, value: float = 1.0) -> None:
         _record_counter(name, value)
+
+    def _should_share_tp_key(self, config: dict) -> bool:
+        if self.tp_size <= 1 or self.is_mla:
+            return False
+
+        connector = self.connector_configs[0]
+        return (
+            type(self) in (UCMDirectConnector, UCMLayerWiseConnector)
+            and not connector.get("ucm_connector_module_path")
+            and config.get("store_pipeline") == "ASU"
+            and self._is_gqa()
+        )
+
+    def _is_gqa(self) -> bool:
+        model = self._vllm_config.model_config
+        num_kv_heads = model.get_total_num_kv_heads()
+        num_attention_heads = model.hf_text_config.num_attention_heads
+        return 1 < num_kv_heads < num_attention_heads
 
     def _make_other_rank_hashers(self, vllm_config) -> list[RequestHasher]:
         if self.is_mla:
@@ -1900,6 +1920,9 @@ class UCMDirectConnector(KVConnectorBase_V1):
         config["tensor_layout"] = "mla" if self.is_mla else "gqa"
         if self._role == KVConnectorRole.WORKER:
             config["device_id"] = self.device_id
+            if self._share_tp_key:
+                config["tp_size"] = self.tp_size
+                config["tp_rank"] = self.tp_rank % self.tp_size
             tensor_size_list = kv_cache_layout.tensor_size_list * self.blocks_per_chunk
             logical_shard_size = kv_cache_layout.shard_size * self.blocks_per_chunk
             logical_block_size = kv_cache_layout.block_size * self.blocks_per_chunk
@@ -2521,7 +2544,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
                         ucm_block_ids
                     )
             store_block_ids = ucm_block_ids
-            if self.tp_rank != 0 and not self.is_mla:
+            if self.tp_rank != 0 and not self.is_mla and not self._share_tp_key:
                 store_block_ids = [
                     self.request_hasher(block_id) for block_id in ucm_block_ids
                 ]
@@ -2779,7 +2802,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
             block_ids_by_request[request_id] = set(ucm_block_ids)
             num_saved_block += len(ucm_block_ids)
             store_block_ids = ucm_block_ids
-            if self.tp_rank != 0 and not self.is_mla:
+            if self.tp_rank != 0 and not self.is_mla and not self._share_tp_key:
                 store_block_ids = [
                     self.request_hasher(block_id) for block_id in ucm_block_ids
                 ]
@@ -3366,7 +3389,11 @@ class UCMLayerWiseConnector(UCMDirectConnector):
             ucm_block_ids = list(request.load_block_ids[0])
             vllm_block_ids = list(request.load_block_ids[1])
             store_block_ids = ucm_block_ids
-            if self.tp_rank % self.tp_size != 0 and not self.is_mla:
+            if (
+                self.tp_rank % self.tp_size != 0
+                and not self.is_mla
+                and not self._share_tp_key
+            ):
                 store_block_ids = [
                     self.request_hasher(block_id) for block_id in ucm_block_ids
                 ]
@@ -3479,7 +3506,11 @@ class UCMLayerWiseConnector(UCMDirectConnector):
                 continue
             dump_request_ids.add(request_id)
             store_block_ids = ucm_block_ids
-            if self.tp_rank % self.tp_size != 0 and not self.is_mla:
+            if (
+                self.tp_rank % self.tp_size != 0
+                and not self.is_mla
+                and not self._share_tp_key
+            ):
                 store_block_ids = [
                     self.request_hasher(block_id) for block_id in ucm_block_ids
                 ]

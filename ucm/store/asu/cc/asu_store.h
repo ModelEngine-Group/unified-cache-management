@@ -47,6 +47,8 @@ struct Config {
     std::vector<std::size_t> gpuKvBufferSizes;
     std::size_t shardSize{0};
     std::size_t blockSize{0};
+    std::size_t tpRank{0};
+    std::size_t tpSize{1};
     std::int32_t deviceId{-1};
     std::string tensorLayout;
     kv::TransProviderType transProviderType{kv::TransProviderType::AICPU};

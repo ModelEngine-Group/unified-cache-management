@@ -1716,6 +1716,99 @@ TEST(UCAsuStoreTest, UsesNonLayerwiseGqaKeyValueOffsets)
     }
 }
 
+UC::Detail::Dictionary MakeSharedGqaConfig(bool layerwise, std::size_t rank)
+{
+    auto config = MakeBaseConfig();
+    config.Set("asu_ids", std::vector<ssize_t>{1001});
+    config.Set("tensor_layout", std::string{"gqa"});
+    config.SetNumber("tensor_size", std::size_t{0});
+    config.Set("tensor_size_list", layerwise ? std::vector<ssize_t>{100, 200}
+                                             : std::vector<ssize_t>{100, 200, 100, 200});
+    config.SetNumber("shard_size", layerwise ? 300 : 600);
+    config.SetNumber("block_size", 600);
+    config.SetNumber("tp_size", 2);
+    config.SetNumber("tp_rank", rank);
+    return config;
+}
+
+TEST(UCAsuStoreTest, SharedGqaUsesOneKeyAndDisjointRankOffsetsForDumpAndLoad)
+{
+    auto block = UC::Test::Detail::TypesHelper::MakeBlockId("c1b2c3d4e5f6789012345678901234ab");
+    std::optional<kv::CacheKey> sharedKey;
+    for (bool layerwise : {false, true}) {
+        SCOPED_TRACE(layerwise);
+        const auto offsets = layerwise ? std::vector<std::size_t>{512, 1536}
+                                       : std::vector<std::size_t>{0, 1024, 512, 1536};
+        for (std::size_t rank = 0; rank < 2; ++rank) {
+            SCOPED_TRACE(rank);
+            std::array<std::array<std::byte, 512>, 4> buffers{};
+            UC::AsuStore::AsuStore store;
+            auto state = UseFakeClient(store);
+            auto config = MakeSharedGqaConfig(layerwise, rank);
+            RegisterPersistentRanges(config, {
+                                                 {buffers.data(), sizeof(buffers)}
+            });
+            auto status = store.Setup(config);
+            ASSERT_TRUE(status.Success()) << status.ToString();
+
+            UC::Detail::TaskDesc task;
+            UC::Detail::Shard shard{block, layerwise ? 1U : 0U, {}};
+            for (std::size_t i = 0; i < offsets.size(); ++i) {
+                shard.addrs.push_back(buffers[i].data());
+            }
+            task.push_back(shard);
+            auto dump = store.Dump(task);
+            ASSERT_TRUE(dump.HasValue()) << dump.Error().ToString();
+            ASSERT_TRUE(store.Wait(dump.Value()).Success());
+            auto load = store.Load(task);
+            ASSERT_TRUE(load.HasValue()) << load.Error().ToString();
+            ASSERT_TRUE(store.Wait(load.Value()).Success());
+            for (const auto* entries : {&state->lastStoreEntries, &state->lastLoadEntries}) {
+                ASSERT_EQ(entries->size(), offsets.size());
+                for (std::size_t i = 0; i < entries->size(); ++i) {
+                    const auto& entry = entries->at(i);
+                    if (!sharedKey) { sharedKey = entry.key; }
+                    EXPECT_EQ(entry.key, *sharedKey);
+                    EXPECT_EQ(entry.offset, rank * 2048 + offsets[i]);
+                    EXPECT_EQ(entry.buffer.region.addr,
+                              reinterpret_cast<std::uint64_t>(buffers[i].data()));
+                    EXPECT_EQ(entry.buffer.region.size, buffers[i].size());
+                    EXPECT_EQ(entry.buffer.handle, MakeTestMrHandle(1));
+                }
+            }
+        }
+    }
+}
+
+TEST(UCAsuStoreTest, SharedGqaChecksRankAndAlignedBlockRange)
+{
+    auto setup = [](std::size_t rank, std::size_t size) {
+        UC::AsuStore::AsuStore store;
+        UseFakeClient(store);
+        auto config = MakeSharedGqaConfig(false, rank);
+        config.SetNumber("tp_size", size);
+        return store.Setup(config);
+    };
+    EXPECT_TRUE(setup(0, 0).Failure());
+    EXPECT_TRUE(setup(2, 2).Failure());
+    // The 600-byte local block occupies 2048 bytes after tensor alignment.
+    constexpr std::size_t maxRanks = UINT32_MAX / 2048;
+    EXPECT_TRUE(setup(0, maxRanks).Success());
+    EXPECT_TRUE(setup(0, maxRanks + 1).Failure());
+}
+
+TEST(UCAsuStoreTest, SharedGqaSchedulerNeedsNoLocalBlock)
+{
+    UC::AsuStore::AsuStore store;
+    UseFakeClient(store);
+    auto config = MakeSharedGqaConfig(false, 1);
+    config.SetNumber("device_id", -1);
+    config.SetNumber("block_size", 0);
+    config.SetNumber("shard_size", 0);
+    auto status = store.Setup(config);
+    EXPECT_TRUE(status.Success()) << status.ToString();
+}
+
 TEST(UCAsuStoreTest, RegistersKvCacheRegions)
 {
     UC::AsuStore::AsuStore store;
