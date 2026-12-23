@@ -136,6 +136,7 @@ def test_disabled_prefetch_loads_on_demand_and_keeps_window_until_all_ranks_fini
     scheduler._expected_worker_ranks = {rank0, rank1}
     scheduler._chunk_hasher = Mock(return_value=(b"a" * 16,))
     scheduler.load_threshold_tokens = 0
+    scheduler.wa_dump_block_wise = True
     scheduler._recompute_tokens = 1
     scheduler.spec = SimpleNamespace(chunk_size=128)
     group = SimpleNamespace(group_id=0, block_token_span=128)
