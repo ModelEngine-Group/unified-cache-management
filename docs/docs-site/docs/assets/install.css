@@ -1,5 +1,6 @@
 .ucm-install,
-.ucm-matrix-filters {
+.ucm-matrix-filters,
+.ucm-model-selector {
   --ucm-install-accent: #00796b;
   --ucm-install-accent-soft: color-mix(in srgb, var(--ucm-install-accent) 10%, transparent);
   --ucm-install-border: var(--md-default-fg-color--lightest);
@@ -9,8 +10,84 @@
   margin-block: 1.25rem 2rem;
 }
 
-[data-md-color-scheme="slate"] :is(.ucm-install, .ucm-matrix-filters) {
+.ucm-model-selector {
+  position: sticky;
+  top: 4.8rem;
+  z-index: 2;
+  margin-block: 1.2rem 1.6rem;
+  background: var(--md-default-bg-color);
+  box-shadow: 0 0.2rem 0.6rem rgba(0, 0, 0, 0.06);
+}
+
+[data-md-color-scheme="slate"] :is(.ucm-install, .ucm-matrix-filters, .ucm-model-selector) {
   --ucm-install-accent: #72d8ca;
+}
+
+[data-md-color-scheme="slate"] .ucm-model-selector {
+  box-shadow: 0 0.25rem 0.8rem rgba(0, 0, 0, 0.35);
+}
+
+.ucm-variant[hidden] {
+  display: none !important;
+}
+
+.ucm-baseline-engines {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.25rem 0.35rem;
+}
+
+.ucm-baseline-group {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.25rem;
+}
+
+.ucm-baseline-engine-name {
+  font-weight: 600;
+}
+
+.ucm-baseline-sep {
+  color: var(--md-default-fg-color--lighter);
+}
+
+.ucm-baseline-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.08rem 0.42rem;
+  border: 0.05rem solid var(--md-default-fg-color--lightest);
+  border-radius: 0.18rem;
+  background: var(--md-code-bg-color);
+  color: var(--md-default-fg-color);
+  font-family: var(--md-code-font-family);
+  font-size: 0.72em;
+  line-height: 1.45;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.ucm-baseline-chip:hover {
+  border-color: #00796b;
+  color: #00796b;
+}
+
+.ucm-baseline-chip--active {
+  border-color: #00796b;
+  background: #00796b;
+  color: var(--md-primary-bg-color) !important;
+}
+
+[data-md-color-scheme="slate"] .ucm-baseline-chip:hover {
+  border-color: #72d8ca;
+  color: #72d8ca;
+}
+
+[data-md-color-scheme="slate"] .ucm-baseline-chip--active {
+  border-color: #72d8ca;
+  background: #72d8ca;
+  color: #08201f !important;
 }
 
 .ucm-install__status {

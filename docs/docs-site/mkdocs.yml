@@ -29,6 +29,7 @@ extra_javascript:
   - assets/readthedocs.js
   - assets/tabs-toc.js
   - assets/model_tour_toc.js
+  - assets/model-tour-selector.js
 
 theme:
   name: material
@@ -190,15 +191,30 @@ nav:
           - user-guide/model-tour/index.md
           - vLLM/vLLM-Ascend:
               - user-guide/model-tour/vllm/index.md
-              - GLM: user-guide/model-tour/vllm/glm/index.md
-              - Qwen: user-guide/model-tour/vllm/qwen3/index.md
-              - DeepSeek: user-guide/model-tour/vllm/deepseek/index.md
-              - MiniMax: user-guide/model-tour/vllm/minimax/index.md
-              - Kimi: user-guide/model-tour/vllm/kimi/index.md
+              - GLM:
+                  - GLM-4.7: user-guide/model-tour/vllm/glm/glm-4.7.md
+                  - GLM-5.2: user-guide/model-tour/vllm/glm/glm-5.2.md
+                  - GLM-5.3: user-guide/model-tour/vllm/glm/glm-5.3.md
+                  - GLM-5.3-Flash: user-guide/model-tour/vllm/glm/glm-5.3-flash.md
+              - Qwen:
+                  - Qwen3.8-27B: user-guide/model-tour/vllm/qwen/qwen3.8-27b.md
+              - DeepSeek:
+                  - DeepSeek-V4-Flash: user-guide/model-tour/vllm/deepseek/deepseek-v4-flash.md
+                  - DeepSeek-V4.1-Flash: user-guide/model-tour/vllm/deepseek/deepseek-v4.1-flash.md
+              - MiniMax:
+                  - MiniMax-M2.7: user-guide/model-tour/vllm/minimax/minimax-m2.7.md
+                  - MiniMax-M3: user-guide/model-tour/vllm/minimax/minimax-m3.md
+                  - MiniMax-M3.1-Flash: user-guide/model-tour/vllm/minimax/minimax-m3.1-flash.md
+              - Kimi:
+                  - Kimi-K3: user-guide/model-tour/vllm/kimi/kimi-k3.md
+                  - Kimi-K3.1-Pro: user-guide/model-tour/vllm/kimi/kimi-k3.1-pro.md
           - SGLang:
               - user-guide/model-tour/sglang/index.md
-              - GLM: user-guide/model-tour/sglang/glm/index.md
-              - DeepSeek: user-guide/model-tour/sglang/deepseek/index.md
+              - GLM:
+                  - GLM-5.3: user-guide/model-tour/sglang/glm/glm-5.3.md
+              - DeepSeek:
+                  - DeepSeek-V4-Flash: user-guide/model-tour/sglang/deepseek/deepseek-v4-flash.md
+                  - DeepSeek-V4.1-Flash: user-guide/model-tour/sglang/deepseek/deepseek-v4.1-flash.md
       - Deployment:
           - user-guide/frameworks/index.md
           - Helm Deployment: user-guide/frameworks/kubernetes/deploy.md
