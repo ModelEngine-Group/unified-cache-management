@@ -28,6 +28,7 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include "key_resolver.h"
 #include "kv_types.h"
 #include "model_layout.h"
 
@@ -49,12 +50,13 @@ struct NamespaceOffsetMap {
 
 // Builds one offset map per namespace, keyed by GNSID.
 Status ComputeKvOffsetMaps(
-    InferenceEngine engine, const KvModelConfig& modelConfig,
+    InferenceEngine engine, const KvModelConfig& modelConfig, const ModelGeometrySpec& spec,
     std::unordered_map<std::uint32_t, NamespaceOffsetMap>& offsetMapsByGnsid);
 
-Status InitModelOffsetMaps(const KvClientConfig& config,
-                           std::unordered_map<std::uint32_t, std::size_t>& valueSizesByGnsid,
-                           std::unordered_map<std::uint32_t, NamespaceOffsetMap>& outOffsetMaps);
+Status InitModelLayout(const KvClientConfig& config,
+                       std::unordered_map<std::uint32_t, std::size_t>& valueSizesByGnsid,
+                       std::unordered_map<std::uint32_t, NamespaceOffsetMap>& outOffsetMaps,
+                       NamespaceRemapper& remapper);
 
 // Caches the last namespace lookup for consecutive entries in the same batch.
 struct OffsetMapAligner {

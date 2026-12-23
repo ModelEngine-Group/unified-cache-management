@@ -240,6 +240,14 @@ When mapping is enabled, KVClient aligns the start of each slice to 512 bytes. I
 
 When enabling offset mapping, match the model settings in [kv_test_aicpu.conf](../../../kv_test/kv_test_aicpu.conf) to your engine configuration and set `model.base_kvns` to the Mooncake tenant name. KVClient computes namespace sizes at initialization. Do not reuse cached data after changing the layout.
 
+To calculate namespace sizes offline, run the following command after installing the standalone SDK. The tool reads the engine and model settings and prints one `namespace:bytes` line per namespace. It can run before you enable offset mapping on the client.
+
+```bash
+"$CODE_ROOT/install/bin/kv_ns_size_tool" --config "$SDK_CONFIG"
+```
+
+For DeepSeek-V4.1-Flash on vLLM-Ascend v0.30.0, all SWA groups for a block, including enabled DSpark layers, share one key in `<base_kvns>_swa_pp0`. Set `model.mtp_layers` to the number of stored DSpark layers (0 when disabled, 3 for the full draft). ASU reports a hit only after receiving all expected slices for that key. Deleting any group invalidates the entire key.
+
 ## 5. Enabling ExternalStore and Starting the Service
 
 ### 5.1 Startup Environment

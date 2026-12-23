@@ -127,7 +127,8 @@ Status KvClientImpl::Init(const KvClientConfig& config)
                                            ? 0U
                                            : ParseConfigUint32(namespaceAttr->second, 0);
 
-    auto layoutStatus = InitModelOffsetMaps(config, valueSizesByGnsid_, offsetMaps_);
+    auto layoutStatus =
+        InitModelLayout(config, valueSizesByGnsid_, offsetMaps_, namespaceRemapper_);
     if (!layoutStatus.ok()) { return layoutStatus; }
     config_ = config;
     keyResolver_ = CreateDefaultKeyResolver(config.keyResolution, configuredNamespaceId);
@@ -206,6 +207,7 @@ Status KvClientImpl::Shutdown()
         retiredTransports = std::move(retiredTransports_);
         config_ = KvClientConfig{};
         valueSizesByGnsid_.clear();
+        namespaceRemapper_.remapBySourceGnsid.clear();
         offsetMaps_.clear();
         viewServer_.reset();
         transportConfigs_.clear();
@@ -443,6 +445,11 @@ Status KvClientImpl::SubmitAsync(AsuOpType opType, const std::vector<KVBuffer>& 
         }
         resolvedKVBuffer.buffer = entry.buffer;
         resolvedKVBuffer.offset = entry.offset;
+        status = namespaceRemapper_.RemapGnsidAndOffset(resolvedKVBuffer);
+        if (!status.ok()) {
+            taskId = kInvalidTaskId;
+            return status;
+        }
         status = aligner.AlignEntry(resolvedKVBuffer.key.gnsid, resolvedKVBuffer.offset,
                                     resolvedKVBuffer.buffer.region.size);
         if (!status.ok()) {
@@ -538,6 +545,9 @@ Status KvClientImpl::SubmitAsync(AsuOpType opType, const std::vector<CacheKey>& 
             }
         }
     }
+
+    // Look up logical sizes before routing query/delete to shared storage.
+    namespaceRemapper_.RemapGnsids(ctx->keys);
 
     auto status = taskManager_.Submit(std::move(ctx), taskId);
     if (!status.ok()) { return status; }

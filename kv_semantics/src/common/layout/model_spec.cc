@@ -47,6 +47,8 @@ ModelGeometrySpec BuildGlmDsaSpec()
     spec.vllm.supportsLayerwise = true;
     spec.vllm.indexerLayerIndices = {0,  1,  2,  6,  10, 14, 18, 22, 26, 30, 34,
                                      38, 42, 46, 50, 54, 58, 62, 66, 70, 74};
+    spec.vllm.int8IndexerLayerIndices = {6,  10, 14, 18, 22, 26, 30, 34,
+                                         38, 42, 46, 50, 54, 58, 62, 66};
 
     spec.sglang.supportsDirectLinker = true;
     return spec;
@@ -194,12 +196,13 @@ Status ValidateVllmOptions(const KvModelConfig& cfg, const ModelGeometrySpec& sp
     if (const auto* dsv4 = std::get_if<Dsv4GeometrySpec>(&spec.geometry)) {
         return ValidateVllmDsv4(cfg, *dsv4, spec.numHiddenLayers);
     }
-    if (cfg.blockSize % kVllmKernelBlockSize != 0) {
+    const auto* hybrid = std::get_if<HybridKdaDsaGeometrySpec>(&spec.geometry);
+    const auto alignment = hybrid ? hybrid->VllmBlockAlignment() : kVllmKernelBlockSize;
+    if (cfg.blockSize % alignment != 0) {
         return Status::Error(StatusCode::INVALID_ARGUMENT,
                              "vllm_ascend requires model.block_size to be a multiple of " +
-                                 std::to_string(kVllmKernelBlockSize) + " for " + cfg.name);
+                                 std::to_string(alignment) + " for " + cfg.name);
     }
-    const auto* hybrid = std::get_if<HybridKdaDsaGeometrySpec>(&spec.geometry);
     const auto main = cfg.kvCacheDtype;
     const bool packed =
         main == CacheDtype::INT8 || main == CacheDtype::C8 || main == CacheDtype::FP8;
@@ -373,6 +376,11 @@ Status ValidateModelOptions(InferenceEngine engine, const KvModelConfig& modelCo
 }
 
 }  // namespace
+
+std::uint32_t HybridKdaDsaGeometrySpec::VllmBlockAlignment() const
+{
+    return std::lcm(kVllmKernelBlockSize, indexKpool * 16U);
+}
 
 Status ResolveModelSpec(InferenceEngine engine, const KvModelConfig& modelConfig,
                         const ModelGeometrySpec*& outSpec)

@@ -178,6 +178,21 @@ bool TryParseConfigBool(const std::string& text, bool& value)
     return false;
 }
 
+Status ParseInferenceEngine(const std::string& value, InferenceEngine& engine)
+{
+    if (value == "vllm_ascend") {
+        engine = InferenceEngine::VLLM_ASCEND;
+    } else if (value == "sglang") {
+        engine = InferenceEngine::SGLANG;
+    } else if (value == "generic") {
+        engine = InferenceEngine::GENERIC;
+    } else {
+        return Status::Error(StatusCode::INVALID_ARGUMENT,
+                             "Unrecognized inference.engine='" + value + "'");
+    }
+    return Status::OK();
+}
+
 Protocol ParseConfigProtocol(std::string value)
 {
     std::transform(value.begin(), value.end(), value.begin(),

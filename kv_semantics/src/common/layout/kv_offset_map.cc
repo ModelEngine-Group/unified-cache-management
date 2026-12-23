@@ -72,21 +72,24 @@ Status BuildOffsetMaps(const std::vector<NamespaceSlicePlan>& plans,
 }  // namespace
 
 Status ComputeKvOffsetMaps(InferenceEngine engine, const KvModelConfig& modelConfig,
+                           const ModelGeometrySpec& spec,
                            std::unordered_map<std::uint32_t, NamespaceOffsetMap>& offsetMapsByGnsid)
 {
     std::vector<NamespaceSlicePlan> plans;
-    auto status = ComputeModelLayout(engine, modelConfig, plans);
+    auto status = ComputeModelLayout(engine, modelConfig, spec, plans);
     if (!status.ok()) { return status; }
     return BuildOffsetMaps(plans, offsetMapsByGnsid);
 }
 
-Status InitModelOffsetMaps(const KvClientConfig& config,
-                           std::unordered_map<std::uint32_t, std::size_t>& valueSizesByGnsid,
-                           std::unordered_map<std::uint32_t, NamespaceOffsetMap>& outOffsetMaps)
+Status InitModelLayout(const KvClientConfig& config,
+                       std::unordered_map<std::uint32_t, std::size_t>& valueSizesByGnsid,
+                       std::unordered_map<std::uint32_t, NamespaceOffsetMap>& outOffsetMaps,
+                       NamespaceRemapper& remapper)
 {
     valueSizesByGnsid.clear();
     outOffsetMaps.clear();
     if (!config.enableOffsetMapping) {
+        remapper.remapBySourceGnsid.clear();
         for (const auto& [namespaceName, bytes] : config.namespaceValueSizes) {
             auto [it, inserted] = valueSizesByGnsid.emplace(HashNamespace(namespaceName), bytes);
             if (!inserted && it->second != bytes) {
@@ -99,12 +102,27 @@ Status InitModelOffsetMaps(const KvClientConfig& config,
     }
 
     KvModelConfig model;
-    auto status = BuildModelConfigFromAttrs(config.attrs, config.keyResolution.engine, model);
+    const auto engine = config.keyResolution.engine;
+    auto status = BuildModelConfigFromAttrs(config.attrs, engine, model);
     if (!status.ok()) { return status; }
-    status = ComputeKvOffsetMaps(config.keyResolution.engine, model, outOffsetMaps);
+    const ModelGeometrySpec* spec = nullptr;
+    status = ResolveModelSpec(engine, model, spec);
+    if (!status.ok()) { return status; }
+
+    status = BuildSwaNamespaceRemaps(engine, model, *spec, remapper);
+    if (!status.ok()) { return status; }
+    status = ComputeKvOffsetMaps(engine, model, *spec, outOffsetMaps);
     if (!status.ok()) { return status; }
     for (const auto& [gnsid, nsMap] : outOffsetMaps) {
         valueSizesByGnsid.emplace(gnsid, nsMap.logicalSizeBytes);
+    }
+    // Query reports the source group size before remapping to the shared object.
+    for (const auto& [gnsid, source] : remapper.remapBySourceGnsid) {
+        if (!valueSizesByGnsid.emplace(gnsid, source.sourceValueSize).second) {
+            return Status::Error(
+                StatusCode::INVALID_ARGUMENT,
+                "source namespace collides with target gnsid=" + std::to_string(gnsid));
+        }
     }
     return Status::OK();
 }
