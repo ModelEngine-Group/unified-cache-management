@@ -1,6 +1,7 @@
-# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+﻿# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 import ctypes
+import enum
 import queue
 import threading
 import unittest
@@ -18,10 +19,27 @@ from common.sglang_utils import linker_module, load_source
 poll = SimpleNamespace(
     Failed=0, Bootstrapping=1, WaitingForInput=2, Transferring=3, Success=4
 )
-pool_name = SimpleNamespace(KV="kv")
+
+
+class _PoolName(str, enum.Enum):
+    KV = "kv"
+    SWA = "swa"
+    MAMBA = "mamba"
+    INDEXER = "indexer"
+
+
+class _StateType(str, enum.Enum):
+    MAMBA = "mamba"
+    SWA = "swa"
+    DSA = "dsa"
+
+
+pool_name = _PoolName
 pool_transfer = lambda name, **kwargs: SimpleNamespace(name=name, **kwargs)
 torch_stub = SimpleNamespace(
-    arange=lambda start, end, device=None: np.arange(start, end, dtype=np.int64)
+    arange=lambda *args, device=None: np.arange(*args, dtype=np.int64),
+    as_tensor=lambda data, device=None, dtype=None: np.asarray(data, dtype=np.int64),
+    int64=np.int64,
 )
 tail_patch = load_source(
     "ucm/integration/sglang/patch/v0521/tail_offload_patch.py",
@@ -38,6 +56,8 @@ tracker_module = load_source(
     PoolName=pool_name,
     PoolTransfer=pool_transfer,
 )
+
+
 class _KVTransferError(Exception):
     def __init__(self, room, message, is_from_another_rank=False):
         super().__init__(message)
@@ -46,6 +66,9 @@ class _KVTransferError(Exception):
 
 
 class _CommonEndpoint:
+    def init(self, prefill_dp_rank):
+        pass
+
     def clear(self):
         pass
 
@@ -58,7 +81,14 @@ pd = load_source(
     KVPoll=poll,
     KVArgs=object,
     CommonKVManager=type(
-        "CommonKVManager", (), {"__init__": lambda self, *a, **kw: None}
+        "CommonKVManager",
+        (),
+        {
+            "__init__": lambda self, *a, **kw: None,
+            "attn_cp_size": 1,
+            "attn_cp_rank": 0,
+            "enable_all_cp_ranks_for_transfer": False,
+        },
     ),
     CommonKVBootstrapServer=object,
     CommonKVReceiver=_CommonEndpoint,
@@ -66,11 +96,18 @@ pd = load_source(
     KVTransferError=_KVTransferError,
     DisaggregationMode=SimpleNamespace(PREFILL="prefill", DECODE="decode"),
     KVTransferDestination=SimpleNamespace(DEVICE="device"),
+    StateType=_StateType,
     PoolName=pool_name,
     PoolTransfer=pool_transfer,
     OffloadWriteTracker=tracker_module.OffloadWriteTracker,
     torch=torch_stub,
 )
+
+
+def _done_future(value=True):
+    fut = Future()
+    fut.set_result(value)
+    return fut
 
 
 def _monotonic_update_status(request_status, room, status):
@@ -147,9 +184,13 @@ def _make_wrapper_cls():
 class UcmPDTest(unittest.TestCase):
     def setUp(self):
         self.room = 1
+        self.aux_buffer = ctypes.create_string_buffer(b"ok", 2)
         self.manager = object.__new__(pd.UcmKVManager)
+        self.manager.pp_size = 1
         self.manager.prefill_rooms = {}
         self.manager.decode_rooms = {}
+        self.manager.failure_lock = threading.Lock()
+        self.manager.failure_records = {}
         self.manager.request_status = {self.room: poll.Bootstrapping}
         self.manager.req_to_decode_prefix_len = {}
         self.manager.check_status = self.manager.request_status.__getitem__
@@ -232,9 +273,13 @@ class UcmPDTest(unittest.TestCase):
         self.assertEqual(mgr.poll_prefill(room, state), poll.Failed)
         self.assertEqual(mgr.check_status(room), poll.Failed)
 
-    def test_prefill_init_attaches_write_tracker_and_registers_manager(self):
+    def _make_manager_init_args(self, *, sources=None, pools=None, state_types=()):
+        sources = sources or {pool_name.KV: pool_name.KV}
+        pools = pools or {pool: object() for pool in sources}
         linker = SimpleNamespace(
             adapter=SimpleNamespace(_store_config={"store_pipeline": "ASU"}),
+            pools=pools,
+            pool_group=SimpleNamespace(sources=sources),
             offload=lambda transfers: True,
             pop_completed_offload=lambda: True,
             reset=lambda: None,
@@ -245,28 +290,152 @@ class UcmPDTest(unittest.TestCase):
             commit_completed_offloads=lambda successes: None,
             pending_offloads=[],
         )
-        tree_cache = SimpleNamespace()
-        args = SimpleNamespace(
+        return SimpleNamespace(
             linker_wrapper=wrapper,
             shared_linker=linker,
             num_draft_entries=0,
-            tree_cache=tree_cache,
+            state_types=state_types,
+            tree_cache=SimpleNamespace(),
             aux_data_ptrs=[123],
             bootstrap_room_pointer=123,
         )
+
+    def _init_manager(
+        self,
+        args,
+        *,
+        mode=None,
+        pp_size=1,
+        pp_rank=0,
+        is_mla=False,
+        deferred_release=True,
+    ):
         mgr = object.__new__(pd.UcmKVManager)
-        mgr.pp_size = 1
+        mgr.pp_size = pp_size
+        mgr.pp_rank = pp_rank
         mgr.dcp_size = 1
         mgr.attn_cp_size = 1
+        mgr.attn_tp_size = 2
+        mgr.is_mla_backend = is_mla
         mgr.enable_all_cp_ranks_for_transfer = False
+        mgr.enable_deferred_decode_kv_release = deferred_release
         mgr.request_status = {}
         mgr.prefill_rooms = {}
         mgr.decode_rooms = {}
         pd.UcmKVManager.__init__(
-            mgr, args, pd.DisaggregationMode.PREFILL, SimpleNamespace()
+            mgr,
+            args,
+            mode or pd.DisaggregationMode.PREFILL,
+            SimpleNamespace(),
+            is_mla,
         )
+        return mgr
+
+    def _make_prefill_sender(
+        self,
+        *,
+        page_hashes,
+        num_kv_indices,
+        prefix_len=0,
+        state_types=(),
+        attn_cp_size=1,
+        attn_cp_rank=0,
+        all_cp=False,
+        write_tracker=None,
+        page_slice=None,
+    ):
+        submitted = []
+        wait_calls = []
+        sent = []
+        if write_tracker is None:
+            write_tracker = SimpleNamespace(
+                submit_offload=lambda transfers: (
+                    submitted.append(list(transfers)) or _done_future(True)
+                ),
+                wait_keys=lambda keys, pool=pool_name.KV: (
+                    wait_calls.append((pool, list(keys))) or _done_future(True)
+                ),
+            )
+        mgr = object.__new__(pd.UcmKVManager)
+        mgr.is_mla_backend = False
+        mgr.attn_tp_rank = 0
+        mgr.attn_cp_size = attn_cp_size
+        mgr.attn_cp_rank = attn_cp_rank
+        mgr.enable_all_cp_ranks_for_transfer = all_cp
+        mgr.kv_args = SimpleNamespace(
+            page_size=64, device="cpu", state_types=state_types
+        )
+        mgr.write_tracker = write_tracker
+        mgr.prefill_rooms = {
+            self.room: pd._PrefillRoom(subscribers={("127.0.0.1", 6000)})
+        }
+        mgr.request_status = {self.room: poll.WaitingForInput}
+        mgr.check_status = mgr.request_status.__getitem__
+        mgr.update_status = lambda r, s: _monotonic_update_status(
+            mgr.request_status, r, s
+        )
+        mgr._aux_rows = lambda idx: [(ctypes.addressof(self.aux_buffer), 2)]
+        mgr._send = lambda peer, kind, room, payload, aux=(): sent.append(
+            (peer, kind, room, payload, aux)
+        )
+        sender = pd.UcmKVSender()
+        sender.kv_mgr = mgr
+        sender.bootstrap_room = self.room
+        sender.prefix_len = prefix_len
+        sender.aux_index = 0
+        sender.num_kv_indices = num_kv_indices
+        sender.page_hashes = list(page_hashes)
+        if page_slice is None:
+            sender._prepare_send_indices = lambda kv_indices: (
+                kv_indices,
+                slice(0, len(kv_indices)),
+                True,
+                False,
+            )
+        else:
+            sender._prepare_send_indices = lambda kv_indices: (
+                kv_indices[page_slice],
+                page_slice,
+                True,
+                False,
+            )
+        return mgr, sender, submitted, wait_calls, sent
+
+    def _patch_linker(self):
+        for name, value in (
+            ("Empty", queue.Empty),
+            ("Future", Future),
+            ("PoolName", pool_name),
+            ("PoolTransfer", pool_transfer),
+            ("deque", deque),
+            ("_OFFLOAD_POLL_INTERVAL_S", 0.001),
+        ):
+            p = patch.object(linker_module, name, value, create=True)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _settle_pair(self, mgr0, w0, mgr1, w1, expected_count):
+        mgr0.linker._offload_queue.join()
+        mgr1.linker._offload_queue.join()
+        count = min(w0.num_completed_offloads(), w1.num_completed_offloads())
+        self.assertEqual(count, expected_count)
+        verdicts = [
+            a and b
+            for a, b in zip(
+                w0.take_completed_offloads(count),
+                w1.take_completed_offloads(count),
+                strict=True,
+            )
+        ]
+        w0.commit_completed_offloads(verdicts)
+        w1.commit_completed_offloads(verdicts)
+        return verdicts
+
+    def test_prefill_init_attaches_write_tracker_and_registers_manager(self):
+        args = self._make_manager_init_args()
+        mgr = self._init_manager(args)
         self.assertTrue(mgr.write_tracker._attached)
-        self.assertIs(tree_cache._ucm_pd_manager, mgr)
+        self.assertIs(args.tree_cache._ucm_pd_manager, mgr)
 
     def _make_tp_rank(
         self, tp_rank, *, dump_ranks=(0,), ready_tasks=None, wait_fail=None
@@ -363,7 +532,7 @@ class UcmPDTest(unittest.TestCase):
         mgr.failure_lock = threading.Lock()
         mgr.failure_records = {}
         mgr._aux_rows = lambda idx: (
-            [(ctypes.addressof(ctypes.create_string_buffer(b"ok", 2)), 2)]
+            [(ctypes.addressof(self.aux_buffer), 2)]
             if idx is not None
             else (_ for _ in ()).throw(AssertionError("unexpected _aux_rows(None)"))
         )
@@ -376,6 +545,7 @@ class UcmPDTest(unittest.TestCase):
         sender.bootstrap_room = self.room
         sender.prefix_len = 0
         sender.aux_index = 0 if tp_rank == 0 else None
+        sender.num_kv_indices = 2
         sender.page_hashes = ["full_page_0"]
         sender._prepare_send_indices = lambda kv_indices: (
             kv_indices,
@@ -386,20 +556,7 @@ class UcmPDTest(unittest.TestCase):
         return mgr, sender, wrapper, submitted, tree_finished, sent_messages
 
     def test_mla_tp2_tail_offload_stays_aligned_with_cross_rank_min_reduction(self):
-        patches = [
-            patch.object(linker_module, name, value, create=True)
-            for name, value in (
-                ("Empty", queue.Empty),
-                ("Future", Future),
-                ("PoolName", pool_name),
-                ("PoolTransfer", pool_transfer),
-                ("deque", deque),
-                ("_OFFLOAD_POLL_INTERVAL_S", 0.001),
-            )
-        ]
-        for p in patches:
-            p.start()
-            self.addCleanup(p.stop)
+        self._patch_linker()
 
         ready_tasks = {"pd_tmp_1_tail", "node_b"}
         wait_fail_r0 = {"node_b"}
@@ -424,23 +581,9 @@ class UcmPDTest(unittest.TestCase):
             w1.offload_node(20, [pool_transfer(pool_name.KV, keys=["node_b"])])
         )
 
-        mgr0.linker._offload_queue.join()
-        mgr1.linker._offload_queue.join()
-
         # Simulate SGLang check_hicache_events() cross-rank MIN reduction.
-        count = min(w0.num_completed_offloads(), w1.num_completed_offloads())
-        self.assertEqual(count, 2)
-        verdicts = [
-            a and b
-            for a, b in zip(
-                w0.take_completed_offloads(count),
-                w1.take_completed_offloads(count),
-                strict=True,
-            )
-        ]
+        verdicts = self._settle_pair(mgr0, w0, mgr1, w1, 2)
         self.assertEqual(verdicts, [True, False])
-        w0.commit_completed_offloads(verdicts)
-        w1.commit_completed_offloads(verdicts)
 
         # Only rank 0 wrote to storage; both ranks agree tail succeeded and node B failed.
         self.assertEqual(sub0, ["pd_tmp_1_tail", "node_b"])
@@ -458,20 +601,7 @@ class UcmPDTest(unittest.TestCase):
         self.assertEqual(sent1, [])
 
     def test_mla_tp2_aborted_room_still_aligns_tail_fifo_and_holds_until_settled(self):
-        patches = [
-            patch.object(linker_module, name, value, create=True)
-            for name, value in (
-                ("Empty", queue.Empty),
-                ("Future", Future),
-                ("PoolName", pool_name),
-                ("PoolTransfer", pool_transfer),
-                ("deque", deque),
-                ("_OFFLOAD_POLL_INTERVAL_S", 0.001),
-            )
-        ]
-        for p in patches:
-            p.start()
-            self.addCleanup(p.stop)
+        self._patch_linker()
 
         ready_tasks = set()
         mgr0, sender0, w0, _, _, _ = self._make_tp_rank(0, ready_tasks=ready_tasks)
@@ -489,21 +619,7 @@ class UcmPDTest(unittest.TestCase):
         )
 
         ready_tasks.add("pd_tmp_1_tail")
-        mgr0.linker._offload_queue.join()
-        mgr1.linker._offload_queue.join()
-
-        count = min(w0.num_completed_offloads(), w1.num_completed_offloads())
-        self.assertEqual(count, 1)
-        verdicts = [
-            a and b
-            for a, b in zip(
-                w0.take_completed_offloads(count),
-                w1.take_completed_offloads(count),
-                strict=True,
-            )
-        ]
-        w0.commit_completed_offloads(verdicts)
-        w1.commit_completed_offloads(verdicts)
+        self._settle_pair(mgr0, w0, mgr1, w1, 1)
 
         self.assertEqual(
             mgr0.poll_prefill(self.room, mgr0.prefill_rooms[self.room]), poll.Failed
@@ -515,20 +631,7 @@ class UcmPDTest(unittest.TestCase):
         self.assertEqual(w1.pending_offloads, [])
 
     def test_mla_tp2_wait_keys_error_still_aligns_tail_fifo(self):
-        patches = [
-            patch.object(linker_module, name, value, create=True)
-            for name, value in (
-                ("Empty", queue.Empty),
-                ("Future", Future),
-                ("PoolName", pool_name),
-                ("PoolTransfer", pool_transfer),
-                ("deque", deque),
-                ("_OFFLOAD_POLL_INTERVAL_S", 0.001),
-            )
-        ]
-        for p in patches:
-            p.start()
-            self.addCleanup(p.stop)
+        self._patch_linker()
 
         ready_tasks = set()
         mgr0, sender0, w0, _, _, _ = self._make_tp_rank(0, ready_tasks=ready_tasks)
@@ -556,21 +659,7 @@ class UcmPDTest(unittest.TestCase):
         )
 
         ready_tasks.add("pd_tmp_1_tail")
-        mgr0.linker._offload_queue.join()
-        mgr1.linker._offload_queue.join()
-
-        count = min(w0.num_completed_offloads(), w1.num_completed_offloads())
-        self.assertEqual(count, 1)
-        verdicts = [
-            a and b
-            for a, b in zip(
-                w0.take_completed_offloads(count),
-                w1.take_completed_offloads(count),
-                strict=True,
-            )
-        ]
-        w0.commit_completed_offloads(verdicts)
-        w1.commit_completed_offloads(verdicts)
+        self._settle_pair(mgr0, w0, mgr1, w1, 1)
 
         self.assertEqual(
             mgr0.poll_prefill(self.room, mgr0.prefill_rooms[self.room]), poll.Failed
@@ -582,20 +671,7 @@ class UcmPDTest(unittest.TestCase):
         self.assertEqual(w1.pending_offloads, [])
 
     def test_dummy_cp_rank_aligns_tail_fifo_with_cross_rank_min_reduction(self):
-        patches = [
-            patch.object(linker_module, name, value, create=True)
-            for name, value in (
-                ("Empty", queue.Empty),
-                ("Future", Future),
-                ("PoolName", pool_name),
-                ("PoolTransfer", pool_transfer),
-                ("deque", deque),
-                ("_OFFLOAD_POLL_INTERVAL_S", 0.001),
-            )
-        ]
-        for p in patches:
-            p.start()
-            self.addCleanup(p.stop)
+        self._patch_linker()
 
         ready_tasks = set()
         mgr0, sender0, w0, _, _, sent0 = self._make_tp_rank(0, ready_tasks=ready_tasks)
@@ -630,21 +706,7 @@ class UcmPDTest(unittest.TestCase):
         self.assertEqual(len(w1.pending_offloads), 1)
 
         ready_tasks.add("pd_tmp_1_tail")
-        mgr0.linker._offload_queue.join()
-        mgr1.linker._offload_queue.join()
-
-        count = min(w0.num_completed_offloads(), w1.num_completed_offloads())
-        self.assertEqual(count, 1)
-        verdicts = [
-            a and b
-            for a, b in zip(
-                w0.take_completed_offloads(count),
-                w1.take_completed_offloads(count),
-                strict=True,
-            )
-        ]
-        w0.commit_completed_offloads(verdicts)
-        w1.commit_completed_offloads(verdicts)
+        self._settle_pair(mgr0, w0, mgr1, w1, 1)
 
         self.assertEqual(
             mgr0.poll_prefill(self.room, mgr0.prefill_rooms[self.room]), poll.Success
@@ -662,8 +724,8 @@ class UcmPDTest(unittest.TestCase):
         mgr, room = self.manager, self.room
         mgr.request_status[room] = poll.WaitingForInput
         state = mgr.decode_rooms[room] = pd._DecodeRoom(np.arange(64).reshape(1, 64), 0)
-        state.total_chunks = 1
-        state.ranges[0] = (0, 1)
+        state.total_chunks = {0: 1}
+        state.ranges[(0, 0)] = (0, 1)
 
         class _RacingFailFuture:
             def __init__(self):
@@ -679,7 +741,7 @@ class UcmPDTest(unittest.TestCase):
             def cancel(self):
                 return False
 
-        state.chunks[0] = _RacingFailFuture()
+        state.chunks[(0, 0)] = _RacingFailFuture()
         # First poll sees done() == False and must NOT re-check done() as Success.
         self.assertEqual(mgr.poll_decode(room), poll.WaitingForInput)
         # Second poll sees done() == True, inspects result() == False, and fails.
@@ -701,6 +763,7 @@ class UcmPDTest(unittest.TestCase):
         sender.bootstrap_room = self.room
         sender.prefix_len = 0
         sender.aux_index = None
+        sender.num_kv_indices = 2
         sender.page_hashes = ["full_page_0"]
         sender._prepare_send_indices = lambda kv_indices: (
             kv_indices,
@@ -740,3 +803,546 @@ class UcmPDTest(unittest.TestCase):
         self.assertIn("Prefill aborted UCM PD", str(ctx.exception))
         self.assertFalse(ctx.exception.is_from_another_rank)
         self.assertNotIn(11, mgr.failure_records)
+
+    def test_bind_scheduler_and_manager_init_validate_eagle_and_linker_pools(self):
+        def make_scheduler(*, is_eagle=False):
+            linker = SimpleNamespace(
+                prefetch=lambda transfers: Future(),
+                offload=lambda transfers: True,
+            )
+            return SimpleNamespace(
+                tree_cache=SimpleNamespace(
+                    linker=SimpleNamespace(cache_linker=linker),
+                    token_to_kv_pool_allocator=SimpleNamespace(
+                        device="cuda:0",
+                        get_kvcache=lambda: SimpleNamespace(
+                            start_layer=20, layer_num=20
+                        ),
+                    ),
+                    tree_core=SimpleNamespace(is_eagle=is_eagle),
+                )
+            )
+
+        metadata_buffers = SimpleNamespace(
+            bootstrap_room=SimpleNamespace(
+                data_ptr=lambda: 1234, device=SimpleNamespace(type="cpu")
+            )
+        )
+        args = pd.UcmKVArgs()
+        args.bind_scheduler(make_scheduler(), metadata_buffers)
+        self.assertEqual((args.device, args.layer_range), ("cuda:0", (20, 40)))
+        with self.assertRaises(ValueError):
+            pd.UcmKVArgs().bind_scheduler(
+                make_scheduler(is_eagle=True), metadata_buffers
+            )
+
+        # Accepts KV + SWA source pools with StateType.SWA.
+        self._init_manager(
+            self._make_manager_init_args(
+                sources={pool_name.KV: pool_name.KV, pool_name.SWA: pool_name.SWA},
+                state_types=[_StateType.SWA],
+            )
+        )
+        # Rejects unsupported linker source pools such as MAMBA.
+        with self.assertRaises(ValueError):
+            self._init_manager(
+                self._make_manager_init_args(
+                    sources={
+                        pool_name.KV: pool_name.KV,
+                        pool_name.MAMBA: pool_name.MAMBA,
+                    }
+                )
+            )
+        # Rejects StateType.SWA when linker does not expose PoolName.SWA.
+        with self.assertRaises(ValueError):
+            self._init_manager(
+                self._make_manager_init_args(state_types=[_StateType.SWA])
+            )
+
+    def test_swa_full_page_wait_and_tail_offload_prefetch_roundtrip(self):
+        submitted, wait_calls = [], []
+        swa_full_future = Future()
+        tracker = SimpleNamespace(
+            submit_offload=lambda transfers: (
+                submitted.append(list(transfers)) or _done_future(True)
+            ),
+            wait_keys=lambda keys, pool=pool_name.KV: (
+                wait_calls.append((pool, list(keys)))
+                or (swa_full_future if pool == pool_name.SWA else _done_future(True))
+            ),
+        )
+        mgr, sender, _, _, sent = self._make_prefill_sender(
+            page_hashes=["full_page_0"],
+            num_kv_indices=2,
+            state_types=[_StateType.SWA],
+            write_tracker=tracker,
+        )
+
+        # Last chunk: 1 full + 1 tail KV page, and 1 full + 1 tail SWA page.
+        sender.send(
+            [0, 1], state_indices=[np.array([2, 3], dtype=np.int64)], num_kv_tokens=65
+        )
+        self.assertEqual(len(submitted), 1)
+        self.assertEqual([t.name for t in submitted[0]], [pool_name.KV, pool_name.SWA])
+        self.assertEqual(submitted[0][0].keys, ["pd_tmp_1_tail"])
+        self.assertEqual(submitted[0][1].keys, ["pd_tmp_1_swa_tail"])
+        self.assertEqual(submitted[0][1].device_indices[0], 192)
+        self.assertEqual(
+            wait_calls,
+            [(pool_name.KV, ["full_page_0"]), (pool_name.SWA, ["full_page_0"])],
+        )
+
+        # Holds Transferring while SWA full-page write confirmation is pending.
+        self.assertEqual(
+            mgr.poll_prefill(self.room, mgr.prefill_rooms[self.room]),
+            poll.Transferring,
+        )
+        swa_full_future.set_result(True)
+        self.assertEqual(
+            mgr.poll_prefill(self.room, mgr.prefill_rooms[self.room]), poll.Success
+        )
+        _, kind, _, payload, _ = sent[0]
+        self.assertEqual(kind, b"KV_DONE")
+        self.assertEqual(payload["keys"], ["full_page_0", "pd_tmp_1_tail"])
+        self.assertEqual(payload["swa_keys"], ["full_page_0", "pd_tmp_1_swa_tail"])
+
+        # Decode side receives KV_DONE and issues one combined KV + SWA prefetch.
+        decode_mgr = self.manager
+        decode_mgr.request_status[self.room] = poll.WaitingForInput
+        decode_mgr.decode_rooms[self.room] = pd._DecodeRoom(
+            np.arange(128).reshape(2, 64),
+            0,
+            swa_slots=pd._pages_to_slots(np.array([10, 11], dtype=np.int64), 64, "cpu"),
+        )
+        decode_mgr._write_aux = lambda idx, aux: None
+        prefetched = []
+        decode_mgr.linker = SimpleNamespace(
+            prefetch=lambda transfers: (
+                prefetched.append(list(transfers)) or _done_future(True)
+            )
+        )
+        decode_mgr._handle_decode(b"KV_DONE", self.room, payload, [b"ok"])
+        self.assertEqual(len(prefetched), 1)
+        self.assertEqual([t.name for t in prefetched[0]], [pool_name.KV, pool_name.SWA])
+        self.assertEqual(prefetched[0][1].device_indices[0], 640)
+        self.assertEqual(decode_mgr.poll_decode(self.room), poll.Success)
+
+    def test_decode_rejects_mismatched_swa_payload(self):
+        mgr, room = self.manager, self.room
+        mgr.request_status[room] = poll.WaitingForInput
+        mgr.decode_rooms[room] = pd._DecodeRoom(
+            np.arange(64).reshape(1, 64),
+            0,
+            swa_slots=pd._pages_to_slots(np.array([10], dtype=np.int64), 64, "cpu"),
+        )
+        mgr._write_aux = lambda idx, aux: None
+        with self.assertRaises(ValueError):
+            mgr._handle_decode(
+                b"KV_DONE", room, {"chunk": 0, "start": 0, "keys": ["a"]}, [b"ok"]
+            )
+
+    def test_swa_full_page_wait_with_real_offload_write_tracker(self):
+        offload_calls = []
+        fake_linker = SimpleNamespace(
+            offload=lambda transfers: offload_calls.append(list(transfers)) or True,
+            reset=lambda: None,
+            close=lambda: None,
+        )
+        fake_cache = SimpleNamespace(
+            tree_core=SimpleNamespace(
+                finish_external_linker_offload=lambda pub, lock_id, ok: None
+            ),
+            dec_lock_ref=lambda lock_id, params: None,
+        )
+        wrapper = _make_wrapper_cls()(fake_cache, fake_linker)
+        tracker = tracker_module.OffloadWriteTracker(wrapper).attach()
+        mgr, sender, _, _, sent = self._make_prefill_sender(
+            page_hashes=["full_page_0"],
+            num_kv_indices=1,
+            state_types=[_StateType.SWA],
+            write_tracker=tracker,
+        )
+
+        # Enqueue KV and SWA in separate PC offloads so each pool has its own receipt.
+        self.assertTrue(
+            wrapper.offload_node(
+                10, [pool_transfer(pool_name.KV, keys=["full_page_0"])]
+            )
+        )
+        self.assertTrue(
+            wrapper.offload_node(
+                11, [pool_transfer(pool_name.SWA, keys=["full_page_0"])]
+            )
+        )
+
+        # Page-aligned last chunk (64 tokens): no tail offload, waits on KV then SWA.
+        sender.send(
+            [0], state_indices=[np.array([2], dtype=np.int64)], num_kv_tokens=64
+        )
+        self.assertEqual(len(offload_calls), 2)
+        wrapper.commit_completed_offloads([True])
+        self.assertEqual(
+            mgr.poll_prefill(self.room, mgr.prefill_rooms[self.room]),
+            poll.Transferring,
+        )
+        self.assertEqual(sent, [])
+
+        wrapper.commit_completed_offloads([True])
+        self.assertEqual(
+            mgr.poll_prefill(self.room, mgr.prefill_rooms[self.room]), poll.Success
+        )
+        _, kind, _, payload, _ = sent[0]
+        self.assertEqual(kind, b"KV_DONE")
+        self.assertEqual(payload["keys"], ["full_page_0"])
+        self.assertEqual(payload["swa_keys"], ["full_page_0"])
+
+    def test_swa_multi_chunk_with_prefix_hit_and_window_suffix_slice(self):
+        mgr, sender, submitted, wait_calls, sent = self._make_prefill_sender(
+            page_hashes=["h0", "h1", "h2", "h3"],
+            num_kv_indices=3,
+            prefix_len=128,
+            state_types=[_StateType.SWA],
+        )
+
+        # Chunk 0 (non-final): 1 full page (h2), no state_indices.
+        sender._prepare_send_indices = lambda kv: (kv, slice(0, 1), False, False)
+        sender.send([2], state_indices=None, num_kv_tokens=64)
+        self.assertEqual(
+            mgr.poll_prefill(self.room, mgr.prefill_rooms[self.room]),
+            poll.Transferring,
+        )
+        _, kind0, _, payload0, _ = sent[0]
+        self.assertEqual((kind0, payload0["keys"]), (b"KV_CHUNK_READY", ["h2"]))
+        self.assertNotIn("swa_keys", payload0)
+
+        # Chunk 1 (final): 1 full page (h3) + 32-token tail, SWA window covers 2 full + 1 tail.
+        sender._prepare_send_indices = lambda kv: (kv, slice(1, 3), True, False)
+        sender.send(
+            [3, 4],
+            state_indices=[np.array([10, 11, 12], dtype=np.int64)],
+            num_kv_tokens=96,
+        )
+        self.assertEqual([t.name for t in submitted[0]], [pool_name.KV, pool_name.SWA])
+        self.assertEqual(
+            wait_calls,
+            [
+                (pool_name.KV, ["h2"]),
+                (pool_name.KV, ["h3"]),
+                (pool_name.SWA, ["h2", "h3"]),
+            ],
+        )
+        self.assertEqual(
+            mgr.poll_prefill(self.room, mgr.prefill_rooms[self.room]), poll.Success
+        )
+        _, kind1, _, payload1, _ = sent[1]
+        self.assertEqual(kind1, b"KV_DONE")
+        self.assertEqual(payload1["keys"], ["h3", "pd_tmp_1_tail"])
+        self.assertEqual(payload1["swa_keys"], ["h2", "h3", "pd_tmp_1_swa_tail"])
+
+    def test_homogeneous_pp_handshake_routing_and_heterogeneous_pp_rejection(self):
+        mgr = self._init_manager(
+            self._make_manager_init_args(),
+            mode=pd.DisaggregationMode.DECODE,
+            pp_size=2,
+            pp_rank=1,
+            is_mla=True,
+        )
+        mgr.local_ip, mgr.rank_port = "127.0.0.1", 7001
+        mgr.kv_args = SimpleNamespace(
+            page_size=64, device="cpu", state_types=(), layer_range=(20, 40)
+        )
+        mgr.request_status = {self.room: poll.Bootstrapping}
+        mgr.check_status = mgr.request_status.__getitem__
+        mgr.update_status = lambda r, s: _monotonic_update_status(
+            mgr.request_status, r, s
+        )
+        mgr.failure_lock, mgr.failure_records = threading.Lock(), {}
+
+        # Receiver accepts matching pp_size=2 and queries MLA write owner with mgr.pp_rank=1.
+        receiver = object.__new__(pd.UcmKVReceiver)
+        receiver.kv_mgr = mgr
+        receiver.bootstrap_room = self.room
+        receiver.conclude_state = None
+        receiver.prefill_dp_rank = 0
+        receiver.target_cp_ranks = [0]
+        receiver.required_dst_info_num = 1
+        receiver.prefill_info = SimpleNamespace(
+            pp_size=2, enable_dsa_cache_layer_split=False, attn_tp_size=2
+        )
+        receiver.init(0)
+        self.assertNotEqual(mgr.check_status(self.room), poll.Failed)
+
+        owner_queries, sent_messages = [], []
+        receiver.bootstrap_infos = [{"rank_ip": "127.0.0.1", "rank_port": 6001}]
+        receiver._get_bootstrap_info_from_server = lambda dp, cp, tp, pp: (
+            owner_queries.append((dp, cp, tp, pp))
+            or {"rank_ip": "127.0.0.1", "rank_port": 6000}
+        )
+        mgr._send = lambda peer, kind, room, payload, aux=(): sent_messages.append(
+            (peer, kind, room, payload)
+        )
+        receiver.send_metadata([0], aux_index=0, decode_prefix_len=0)
+        self.assertEqual(owner_queries, [(0, 0, 0, 1)])
+        self.assertEqual(sent_messages[0][3]["layer_range"], (20, 40))
+
+        # Prefill accepts matching layer_range, rejects mismatch/missing, and sends ABORT.
+        prefill_mgr = self.manager
+        prefill_mgr.pp_size = 2
+        prefill_mgr.kv_args = SimpleNamespace(page_size=64, layer_range=(20, 40))
+        prefill_mgr.record_failure = lambda room, reason: (
+            prefill_mgr.failure_records.setdefault(room, reason)
+        )
+        aborts_sent = []
+        prefill_mgr._send = lambda peer, kind, room, payload, aux=(): (
+            aborts_sent.append((peer, kind, room, payload))
+        )
+        prefill_mgr._handle_prefill(b"HANDSHAKE", self.room, sent_messages[0][3])
+
+        with self.assertRaises(ValueError):
+            prefill_mgr._handle_prefill(
+                b"HANDSHAKE", 3, dict(sent_messages[0][3], layer_range=[22, 42])
+            )
+        prefill_mgr.abort_prefill(3, "layer mismatch")
+        self.assertEqual(
+            (aborts_sent[0][0], aborts_sent[0][1]), (("127.0.0.1", 7001), b"ABORT")
+        )
+        # Late handshake on an already-aborted room also gets ABORT.
+        prefill_mgr._handle_prefill(
+            b"HANDSHAKE", 3, dict(sent_messages[0][3], port=7002)
+        )
+        self.assertEqual(aborts_sent[1][0], ("127.0.0.1", 7002))
+        with self.assertRaises(KeyError):
+            prefill_mgr._handle_prefill(
+                b"HANDSHAKE",
+                4,
+                {k: v for k, v in sent_messages[0][3].items() if k != "layer_range"},
+            )
+
+        # Receiver rejects heterogeneous PP allowed by upstream (prefill pp=4, decode pp=1).
+        decode_pp1_mgr = self._init_manager(
+            self._make_manager_init_args(),
+            mode=pd.DisaggregationMode.DECODE,
+            pp_size=1,
+            is_mla=True,
+        )
+        decode_pp1_mgr.request_status = {2: poll.Bootstrapping}
+        decode_pp1_mgr.check_status = decode_pp1_mgr.request_status.__getitem__
+        decode_pp1_mgr.update_status = lambda r, s: _monotonic_update_status(
+            decode_pp1_mgr.request_status, r, s
+        )
+        decode_pp1_mgr.failure_lock, decode_pp1_mgr.failure_records = (
+            threading.Lock(),
+            {},
+        )
+        receiver_mismatch = object.__new__(pd.UcmKVReceiver)
+        receiver_mismatch.kv_mgr = decode_pp1_mgr
+        receiver_mismatch.bootstrap_room = 2
+        receiver_mismatch.conclude_state = None
+        receiver_mismatch.target_cp_ranks = [0]
+        receiver_mismatch.prefill_info = SimpleNamespace(
+            pp_size=4, enable_dsa_cache_layer_split=False, attn_tp_size=2
+        )
+        receiver_mismatch.init(0)
+        self.assertEqual(decode_pp1_mgr.check_status(2), poll.Failed)
+
+    def test_multi_cp_all_ranks_transfer_out_of_order_single_tail_and_aux(self):
+        # attn_cp_size=2, 3 total pages (h0, h1, tail): CP0 owns [0, 2) + aux, CP1 owns [2, 3) + tail.
+        mgr0, sender0, sub0, _, sent0 = self._make_prefill_sender(
+            page_hashes=["h0", "h1"],
+            num_kv_indices=3,
+            attn_cp_size=2,
+            attn_cp_rank=0,
+            all_cp=True,
+            page_slice=slice(0, 2),
+        )
+        mgr1, sender1, sub1, _, sent1 = self._make_prefill_sender(
+            page_hashes=["h0", "h1"],
+            num_kv_indices=3,
+            attn_cp_size=2,
+            attn_cp_rank=1,
+            all_cp=True,
+            page_slice=slice(2, 3),
+        )
+        sender0.send([10, 11, 12], num_kv_tokens=160)
+        sender1.send([10, 11, 12], num_kv_tokens=160)
+        self.assertEqual((len(sub0), len(sub1)), (1, 1))
+        self.assertEqual(
+            mgr0.poll_prefill(self.room, mgr0.prefill_rooms[self.room]), poll.Success
+        )
+        self.assertEqual(
+            mgr1.poll_prefill(self.room, mgr1.prefill_rooms[self.room]), poll.Success
+        )
+        _, kind0, _, payload0, aux0 = sent0[0]
+        _, kind1, _, payload1, aux1 = sent1[0]
+        self.assertEqual(
+            (kind0, payload0["cp_rank"], payload0["keys"], aux0),
+            (b"KV_DONE", 0, ["h0", "h1"], [b"ok"]),
+        )
+        self.assertEqual(
+            (kind1, payload1["cp_rank"], payload1["keys"], aux1),
+            (b"KV_DONE", 1, ["pd_tmp_1_tail"], []),
+        )
+
+        # Decode receives CP1 first (out of order), then CP0.
+        decode_mgr = self.manager
+        decode_mgr.request_status[self.room] = poll.WaitingForInput
+        decode_mgr.decode_rooms[self.room] = pd._DecodeRoom(
+            np.arange(192).reshape(3, 64), 0, expected_cp_ranks={0, 1}
+        )
+        aux_writes, prefetched = [], []
+        decode_mgr._write_aux = lambda idx, aux: aux_writes.append((idx, aux))
+        decode_mgr.linker = SimpleNamespace(
+            prefetch=lambda transfers: (
+                prefetched.append(list(transfers)) or _done_future(True)
+            )
+        )
+        decode_mgr._handle_decode(kind1, self.room, payload1, aux1)
+        self.assertEqual(aux_writes, [])
+        self.assertEqual(decode_mgr.poll_decode(self.room), poll.WaitingForInput)
+
+        decode_mgr._handle_decode(kind0, self.room, payload0, aux0)
+        self.assertEqual(aux_writes, [(0, [b"ok"])])
+        self.assertEqual(decode_mgr.poll_decode(self.room), poll.Success)
+        self.assertEqual(len(prefetched), 2)
+
+        # Receiver with MLA and multiple target_cp_ranks subscribes to every CP owner.
+        mla_mgr = self._init_manager(
+            self._make_manager_init_args(),
+            mode=pd.DisaggregationMode.DECODE,
+            is_mla=True,
+        )
+        mla_mgr.local_ip, mla_mgr.rank_port = "127.0.0.1", 7000
+        mla_mgr.kv_args = SimpleNamespace(page_size=64, device="cpu", state_types=())
+        mla_mgr.request_status = {9: poll.Bootstrapping}
+        mla_mgr.check_status = mla_mgr.request_status.__getitem__
+        mla_mgr.update_status = lambda r, s: _monotonic_update_status(
+            mla_mgr.request_status, r, s
+        )
+        mla_mgr.failure_lock, mla_mgr.failure_records = threading.Lock(), {}
+        mla_handshakes, owner_queries = [], []
+        mla_mgr._send = lambda peer, kind, room, payload, aux=(): mla_handshakes.append(
+            (peer, kind, room, payload)
+        )
+        receiver = object.__new__(pd.UcmKVReceiver)
+        receiver.kv_mgr = mla_mgr
+        receiver.bootstrap_room = 9
+        receiver.conclude_state = None
+        receiver.prefill_dp_rank = 0
+        receiver.target_cp_ranks = [0, 1]
+        receiver.required_dst_info_num = 2
+        receiver.prefill_info = SimpleNamespace(
+            pp_size=1, enable_dsa_cache_layer_split=False, attn_tp_size=2
+        )
+        receiver.init(0)
+        self.assertNotEqual(mla_mgr.check_status(9), poll.Failed)
+        receiver.bootstrap_infos = [
+            {"rank_ip": "127.0.0.1", "rank_port": 6000},
+            {"rank_ip": "127.0.0.1", "rank_port": 6001},
+        ]
+        receiver._get_bootstrap_info_from_server = lambda dp, cp, tp, pp: (
+            owner_queries.append((dp, cp, tp, pp))
+            or {"rank_ip": "127.0.0.1", "rank_port": 6000 + cp}
+        )
+        receiver.send_metadata([0, 1, 2], aux_index=0, decode_prefix_len=0)
+        self.assertEqual(owner_queries, [(0, 0, 0, 0), (0, 1, 0, 0)])
+        self.assertEqual(mla_mgr.decode_rooms[9].expected_cp_ranks, {0, 1})
+        self.assertEqual(mla_handshakes[0][3]["cp_count"], 2)
+
+    def test_multi_cp_empty_shards_skip_non_final_and_enforce_cp_count_and_aux(self):
+        # R1: Prefill rejects handshake when cp_count mismatches local CP transfer config.
+        self.manager.attn_cp_size = 4
+        self.manager.enable_all_cp_ranks_for_transfer = True
+        with self.assertRaises(ValueError):
+            self.manager._handle_prefill(
+                b"HANDSHAKE",
+                20,
+                {
+                    "ip": "127.0.0.1",
+                    "port": 7000,
+                    "prefix": 0,
+                    "control": True,
+                    "controls": 1,
+                    "subscribe": True,
+                    "subscribers": 1,
+                    "cp_count": 1,
+                },
+            )
+
+        # R3: non-final empty shard on CP2 is skipped without enqueuing a control message.
+        mgr2_nf, sender2_nf, _, _, sent2_nf = self._make_prefill_sender(
+            page_hashes=["h0"],
+            num_kv_indices=2,
+            attn_cp_size=4,
+            attn_cp_rank=2,
+            all_cp=True,
+        )
+        sender2_nf._prepare_send_indices = lambda kv: (
+            kv[:0],
+            slice(0, 0),
+            False,
+            False,
+        )
+        sender2_nf.send([10], num_kv_tokens=64)
+        self.assertEqual((mgr2_nf.prefill_rooms[self.room].chunks, sent2_nf), ([], []))
+
+        # R5: CP=4, Page=2 complete roundtrip with empty KV_DONE on CP2/CP3.
+        ranks = [
+            self._make_prefill_sender(
+                page_hashes=["h0"],
+                num_kv_indices=2,
+                attn_cp_size=4,
+                attn_cp_rank=r,
+                all_cp=True,
+                page_slice=s,
+            )
+            for r, s in (
+                (0, slice(0, 1)),
+                (1, slice(1, 2)),
+                (2, slice(0, 0)),
+                (3, slice(0, 0)),
+            )
+        ]
+        decode_mgr = object.__new__(pd.UcmKVManager)
+        decode_mgr.decode_rooms = {
+            self.room: pd._DecodeRoom(
+                np.arange(128).reshape(2, 64), 0, expected_cp_ranks={0, 1, 2, 3}
+            )
+        }
+        decode_mgr.request_status = {self.room: poll.WaitingForInput}
+        decode_mgr.check_status = decode_mgr.request_status.__getitem__
+        decode_mgr.update_status = lambda r, s: _monotonic_update_status(
+            decode_mgr.request_status, r, s
+        )
+        decode_mgr._write_aux = lambda idx, aux: None
+        decode_mgr.linker = SimpleNamespace(prefetch=lambda t: _done_future(True))
+        for mgr, sender, _, _, sent in ranks:
+            sender.send([10, 11], num_kv_tokens=96)
+            self.assertEqual(
+                mgr.poll_prefill(self.room, mgr.prefill_rooms[self.room]), poll.Success
+            )
+            _, kind, _, payload, aux = sent[0]
+            decode_mgr._handle_decode(kind, self.room, payload, aux)
+        self.assertEqual(decode_mgr.poll_decode(self.room), poll.Success)
+
+        # R4: CP0 missing aux or non-CP0 sending aux must be rejected.
+        bad_mgr = object.__new__(pd.UcmKVManager)
+        bad_mgr.decode_rooms = {
+            30: pd._DecodeRoom(
+                np.arange(64).reshape(1, 64), 0, expected_cp_ranks={0, 1}
+            ),
+            31: pd._DecodeRoom(
+                np.arange(64).reshape(1, 64), 0, expected_cp_ranks={0, 1}
+            ),
+        }
+        bad_mgr._write_aux = lambda idx, aux: None
+        with self.assertRaises(ValueError):
+            bad_mgr._handle_decode(
+                b"KV_DONE", 30, {"cp_rank": 0, "chunk": 0, "start": 0, "keys": []}, []
+            )
+        with self.assertRaises(ValueError):
+            bad_mgr._handle_decode(
+                b"KV_DONE",
+                31,
+                {"cp_rank": 1, "chunk": 0, "start": 0, "keys": []},
+                [b"ok"],
+            )

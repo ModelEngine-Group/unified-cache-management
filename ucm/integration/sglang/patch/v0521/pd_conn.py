@@ -15,7 +15,7 @@ import numpy as np
 import torch
 import zmq
 from sglang.srt.disaggregation.base import KVArgs, KVPoll
-from sglang.srt.disaggregation.base.conn import KVTransferDestination
+from sglang.srt.disaggregation.base.conn import KVTransferDestination, StateType
 from sglang.srt.disaggregation.common.conn import (
     CommonKVBootstrapServer,
     CommonKVManager,
@@ -36,6 +36,26 @@ logger = logging.getLogger(__name__)
 _MAX_CONTROL_MESSAGES_PER_PUMP = 256
 
 
+def _extract_swa_pages(state_types, state_indices):
+    if not state_indices:
+        return None
+    for state_type, raw in zip(state_types, state_indices, strict=True):
+        if state_type != StateType.SWA or raw is None:
+            continue
+        pages = np.asarray(raw, dtype=np.int64).reshape(-1)
+        return pages if pages.size else None
+    return None
+
+
+def _pages_to_slots(pages, page_size, device):
+    tensor = torch.as_tensor(
+        np.asarray(pages, dtype=np.int64).reshape(-1),
+        device=device,
+        dtype=torch.int64,
+    )
+    return tensor[:, None] * page_size + torch.arange(page_size, device=device)
+
+
 class UcmKVArgs(KVArgs):
     def bind_scheduler(self, scheduler, metadata_buffers):
         self.tree_cache = scheduler.tree_cache
@@ -50,9 +70,12 @@ class UcmKVArgs(KVArgs):
         self.bootstrap_room_pointer = metadata_buffers.bootstrap_room.data_ptr()
         if metadata_buffers.bootstrap_room.device.type != "cpu":
             raise ValueError("UCM PD requires host metadata buffers")
-        self.device = self.tree_cache.token_to_kv_pool_allocator.device
-        if len(self.tree_cache.components) != 1 or self.tree_cache.tree_core.is_eagle:
-            raise ValueError("UCM PD requires an unsharded full-attention radix tree")
+        allocator = self.tree_cache.token_to_kv_pool_allocator
+        self.device = allocator.device
+        pool = allocator.get_kvcache()
+        self.layer_range = (pool.start_layer, pool.start_layer + pool.layer_num)
+        if self.tree_cache.tree_core.is_eagle:
+            raise ValueError("UCM PD does not support EAGLE radix trees")
 
 
 @dataclass
@@ -72,6 +95,7 @@ class _PrefillRoom:
         for chunk in self.chunks:
             # The linker still owns the PC writes, which can serve other rooms.
             chunk.full = None
+            chunk.swa_full = None
             if chunk.tail is not None:
                 chunk.tail.cancel()
 
@@ -84,15 +108,19 @@ class _OffloadChunk:
     tail: Future | None
     last: bool
     aux_index: int | None
+    swa_full: Future | None = None
+    swa_keys: list[str] | None = None
 
 
 @dataclass
 class _DecodeRoom:
     slots: torch.Tensor
     aux_index: int
-    chunks: dict[int, Future] = field(default_factory=dict)
-    ranges: dict[int, tuple[int, int]] = field(default_factory=dict)
-    total_chunks: int | None = None
+    swa_slots: torch.Tensor | None = None
+    expected_cp_ranks: set[int] = field(default_factory=lambda: {0})
+    chunks: dict[tuple[int, int], Future] = field(default_factory=dict)
+    ranges: dict[tuple[int, int], tuple[int, int]] = field(default_factory=dict)
+    total_chunks: dict[int, int] = field(default_factory=dict)
     aborted: bool = False
 
     def cancel_handoff(self):
@@ -113,6 +141,24 @@ class UcmKVManager(CommonKVManager):
             raise ValueError("UCM PD requires store_pipeline=ASU")
         if args.num_draft_entries:
             raise ValueError("UCM PD cannot hand off separately allocated draft KV")
+        linker_pools = self.linker.pools
+        linker_sources = set(self.linker.pool_group.sources.values())
+        if PoolName.KV not in linker_sources or not linker_sources <= {
+            PoolName.KV,
+            PoolName.SWA,
+        }:
+            raise ValueError(
+                f"UCM PD does not support linker source pools {linker_sources}"
+            )
+        for state_type in getattr(args, "state_types", ()):
+            if state_type == StateType.DSA:
+                if PoolName.INDEXER not in linker_pools:
+                    raise ValueError("UCM PD DSA requires an indexer linker pool")
+            elif state_type == StateType.SWA:
+                if PoolName.SWA not in linker_sources:
+                    raise ValueError("UCM PD SWA requires an SWA linker pool")
+            else:
+                raise ValueError(f"UCM PD does not support state type {state_type}")
         if disaggregation_mode == DisaggregationMode.PREFILL:
             self.write_tracker: OffloadWriteTracker | None = OffloadWriteTracker(
                 args.linker_wrapper
@@ -121,14 +167,8 @@ class UcmKVManager(CommonKVManager):
             self.write_tracker = None
         args.tree_cache._ucm_pd_manager = self
         super().__init__(args, disaggregation_mode, server_args, is_mla_backend)
-        if (
-            self.pp_size != 1
-            or self.dcp_size != 1
-            or (self.attn_cp_size > 1 and self.enable_all_cp_ranks_for_transfer)
-        ):
-            raise ValueError(
-                "UCM PD requires PP=1, DCP=1 and a single authoritative CP rank"
-            )
+        if self.dcp_size != 1:
+            raise ValueError("UCM PD requires DCP=1")
         if (
             disaggregation_mode == DisaggregationMode.DECODE
             and not self.enable_deferred_decode_kv_release
@@ -205,21 +245,41 @@ class UcmKVManager(CommonKVManager):
         if kind != b"HANDSHAKE":
             return
         state = self.prefill_rooms.setdefault(room, _PrefillRoom())
-        if state.aborted:
-            return
         peer = (message["ip"], message["port"])
-        prefix = message["prefix"]
-        if prefix < 0 or prefix % self.kv_args.page_size:
-            raise ValueError("UCM PD prefix must be page-aligned")
-        if state.prefix is not None and state.prefix != prefix:
-            raise ValueError("Decode ranks reported different UCM prefix lengths")
-        state.prefix = prefix
+        if state.aborted:
+            with self.failure_lock:
+                reason = self.failure_records.get(room) or "Prefill aborted UCM PD"
+            try:
+                self._send(peer, b"ABORT", room, {"reason": reason})
+            except zmq.ZMQError:
+                logger.warning("Could not notify Decode of UCM PD abort: %s", peer)
+            return
         if message["control"]:
             state.controls.add(peer)
             state.required_controls = message["controls"]
         if message["subscribe"]:
             state.subscribers.add(peer)
             state.required_subscribers = message["subscribers"]
+        prefix = message["prefix"]
+        if prefix < 0 or prefix % self.kv_args.page_size:
+            raise ValueError("UCM PD prefix must be page-aligned")
+        if state.prefix is not None and state.prefix != prefix:
+            raise ValueError("Decode ranks reported different UCM prefix lengths")
+        state.prefix = prefix
+        expected_cp_count = (
+            self.attn_cp_size if self.enable_all_cp_ranks_for_transfer else 1
+        )
+        if message.get("cp_count", 1) != expected_cp_count:
+            raise ValueError("Incompatible UCM PD CP transfer counts")
+        if (
+            self.pp_size > 1
+            and tuple(message["layer_range"]) != self.kv_args.layer_range
+        ):
+            raise ValueError(
+                f"UCM PD requires identical PP layer partitions "
+                f"(local={self.kv_args.layer_range}, "
+                f"remote={tuple(message['layer_range'])})"
+            )
 
     def _handle_decode(self, kind, room, message, aux):
         state = self.decode_rooms.get(room)
@@ -230,34 +290,67 @@ class UcmKVManager(CommonKVManager):
             return
         if state.aborted or kind not in (b"KV_CHUNK_READY", b"KV_DONE"):
             return
+        cp_rank = int(message.get("cp_rank", 0))
         chunk, start, keys = message["chunk"], message["start"], message["keys"]
-        if chunk in state.chunks:
+        chunk_key = (cp_rank, chunk)
+        if chunk_key in state.chunks:
             return
+        if cp_rank not in state.expected_cp_ranks:
+            raise ValueError(f"Unexpected UCM PD CP rank {cp_rank}")
         end = start + len(keys)
         if chunk < 0 or start < 0 or end > len(state.slots):
             raise ValueError("UCM PD chunk is outside its allocated page range")
-        if any(start < right and left < end for left, right in state.ranges.values()):
+        if start < end and any(
+            start < right and left < end
+            for left, right in state.ranges.values()
+            if left < right
+        ):
             raise ValueError("Overlapping UCM PD chunks")
+        is_state_owner = cp_rank == 0
         if kind == b"KV_DONE":
-            if state.total_chunks is not None:
+            if cp_rank in state.total_chunks:
                 raise ValueError("Repeated UCM PD final chunk")
-            self._write_aux(state.aux_index, aux)
-            state.total_chunks = chunk + 1
-        state.ranges[chunk] = (start, end)
+            if bool(aux) != is_state_owner:
+                raise ValueError("Missing or unexpected UCM PD metadata")
+            if aux:
+                self._write_aux(state.aux_index, aux)
+            state.total_chunks[cp_rank] = chunk + 1
+        state.ranges[chunk_key] = (start, end)
+        transfers: list[PoolTransfer] = []
         if keys:
-            transfer = PoolTransfer(
-                PoolName.KV,
-                device_indices=state.slots[start:end].reshape(-1),
-                keys=keys,
+            transfers.append(
+                PoolTransfer(
+                    PoolName.KV,
+                    device_indices=state.slots[start:end].reshape(-1),
+                    keys=keys,
+                )
             )
+        if kind == b"KV_DONE":
+            swa_keys = message.get("swa_keys") or []
+            expected_swa = (
+                len(state.swa_slots)
+                if is_state_owner and state.swa_slots is not None
+                else 0
+            )
+            if len(swa_keys) != expected_swa:
+                raise ValueError("Incompatible UCM PD SWA payload length")
+            if swa_keys:
+                transfers.append(
+                    PoolTransfer(
+                        PoolName.SWA,
+                        device_indices=state.swa_slots.reshape(-1),
+                        keys=swa_keys,
+                    )
+                )
+        if transfers:
             try:
-                future = self.linker.prefetch([transfer])
+                future = self.linker.prefetch(transfers)
                 if future is None:
                     raise RuntimeError("read was not queued")
             except Exception as error:
                 reason = (
                     f"UCM PD Decode shared-store read submission failed "
-                    f"room={room} chunk={chunk}: {error}"
+                    f"room={room} chunk={chunk_key}: {error}"
                 )
                 logger.exception("%s", reason)
                 self.abort_decode(room, reason)
@@ -265,7 +358,7 @@ class UcmKVManager(CommonKVManager):
         else:
             future = Future()
             future.set_result(True)
-        state.chunks[chunk] = future
+        state.chunks[chunk_key] = future
 
     def _aux_rows(self, index):
         for ptr, size, row_size in zip(
@@ -348,6 +441,11 @@ class UcmKVManager(CommonKVManager):
                         chunk.full,
                         "PC offload failed or a required page lookup missed",
                     ),
+                    (
+                        "PC SWA full-page confirmation",
+                        chunk.swa_full,
+                        "PC SWA offload failed",
+                    ),
                     ("tail write", chunk.tail, "offload returned failure"),
                 ):
                     if future is None:
@@ -364,14 +462,17 @@ class UcmKVManager(CommonKVManager):
                         ctypes.string_at(ptr, size)
                         for ptr, size in self._aux_rows(chunk.aux_index)
                     ]
-                    if chunk.last and state.subscribers
+                    if chunk.last and state.subscribers and chunk.aux_index is not None
                     else []
                 )
                 payload = {
+                    "cp_rank": self.attn_cp_rank,
                     "chunk": state.published,
                     "start": chunk.start,
                     "keys": chunk.keys,
                 }
+                if chunk.swa_keys:
+                    payload["swa_keys"] = chunk.swa_keys
                 for peer in state.subscribers:
                     self._send(
                         peer,
@@ -418,9 +519,17 @@ class UcmKVManager(CommonKVManager):
                 logger.exception("%s", reason)
                 self.abort_decode(room, reason)
                 return KVPoll.Failed
-        total = state.total_chunks
-        if total is not None and len(state.chunks) == total and not pending:
-            if set(state.chunks) != set(range(total)) or sum(
+        if (
+            not pending
+            and set(state.total_chunks) == state.expected_cp_ranks
+            and len(state.chunks) == sum(state.total_chunks.values())
+        ):
+            expected_keys = {
+                (cp_rank, idx)
+                for cp_rank, total in state.total_chunks.items()
+                for idx in range(total)
+            }
+            if set(state.chunks) != expected_keys or sum(
                 end - start for start, end in state.ranges.values()
             ) != len(state.slots):
                 self.abort_decode(room, "Incomplete UCM PD page coverage")
@@ -492,18 +601,46 @@ class UcmKVSender(_UcmRequest, CommonKVSender):
     def send(self, kv_indices, state_indices=None, num_kv_tokens=None):
         mgr, room = self.kv_mgr, self.bootstrap_room
         state = mgr.prefill_rooms.get(room)
+        raw_kv_indices = kv_indices
         kv_indices, indices, last, skip = self._prepare_send_indices(kv_indices)
         self._early_send_wait_event = None
         page = mgr.kv_args.page_size
-        has_tail = bool(last and num_kv_tokens and num_kv_tokens % page)
+        has_tail = bool(
+            last and num_kv_tokens and num_kv_tokens % page and len(raw_kv_indices)
+        )
+        owns_tail_key = (
+            has_tail and len(kv_indices) > 0 and indices.stop == self.num_kv_indices
+        )
+        owns_aux = not mgr.enable_all_cp_ranks_for_transfer or mgr.attn_cp_rank == 0
+        swa_pages = (
+            _extract_swa_pages(getattr(mgr.kv_args, "state_types", ()), state_indices)
+            if last
+            else None
+        )
+        has_swa_tail = bool(has_tail and swa_pages is not None and len(swa_pages))
 
         def record_tail(target_state):
             tail_key = f"pd_tmp_{room}_tail"
-            start = int(kv_indices[-1]) * page
+            start = int(raw_kv_indices[-1]) * page
             slots = torch.arange(start, start + page, device=mgr.kv_args.device)
-            tail_future = mgr.write_tracker.submit_offload(
-                [PoolTransfer(PoolName.KV, device_indices=slots, keys=[tail_key])]
-            )
+            transfers = [
+                PoolTransfer(PoolName.KV, device_indices=slots, keys=[tail_key])
+            ]
+            swa_tail_keys: list[str] | None = None
+            if has_swa_tail:
+                swa_tail_key = f"pd_tmp_{room}_swa_tail"
+                swa_start = int(swa_pages[-1]) * page
+                swa_slots = torch.arange(
+                    swa_start, swa_start + page, device=mgr.kv_args.device
+                )
+                transfers.append(
+                    PoolTransfer(
+                        PoolName.SWA, device_indices=swa_slots, keys=[swa_tail_key]
+                    )
+                )
+                if owns_aux:
+                    swa_tail_keys = [swa_tail_key]
+            tail_future = mgr.write_tracker.submit_offload(transfers)
             if tail_future is None:
                 # Failing to enqueue breaks cross-rank pending_offloads FIFO alignment;
                 # fail fast instead of aborting a single room with a drifted queue.
@@ -511,7 +648,13 @@ class UcmKVSender(_UcmRequest, CommonKVSender):
                     f"UCM PD tail offload was not queued for room={room}"
                 )
             entry = _OffloadChunk(
-                indices.start, [tail_key], None, tail_future, last, None
+                indices.start,
+                [tail_key] if owns_tail_key else [],
+                None,
+                tail_future,
+                last,
+                None,
+                swa_keys=swa_tail_keys,
             )
             target_state.chunks.append(entry)
             return entry
@@ -520,7 +663,7 @@ class UcmKVSender(_UcmRequest, CommonKVSender):
             # Dummy CP ranks return skip=True on the last chunk in SGLang, but
             # check_hicache_events() still all-reduces pending_offloads across
             # attn_cp_cpu_group. Enqueue the tail in lockstep so CP0 can settle.
-            if has_tail and len(kv_indices) and getattr(mgr, "is_dummy_cp_rank", False):
+            if has_tail and getattr(mgr, "is_dummy_cp_rank", False):
                 dummy_state = mgr.prefill_rooms.setdefault(room, _PrefillRoom())
                 record_tail(dummy_state)
             return
@@ -541,17 +684,36 @@ class UcmKVSender(_UcmRequest, CommonKVSender):
             mgr.update_status(room, KVPoll.Success if last else KVPoll.Transferring)
             return
 
+        if not last and not len(kv_indices):
+            mgr.update_status(room, KVPoll.Transferring)
+            return
         offset = self.prefix_len // page + indices.start
-        keys = self.page_hashes[offset : offset + len(kv_indices) - int(has_tail)]
+        full_count = len(kv_indices) - int(owns_tail_key)
+        keys = self.page_hashes[offset : offset + full_count]
         chunk = len(state.chunks)
         # Enqueue and register tail before validating hashes or calling wait_keys()
         # so cross-rank pending_offloads stays aligned and abort waits for tail I/O.
         entry = record_tail(state) if has_tail else None
-        if len(keys) != len(kv_indices) - int(has_tail):
+        if len(keys) != full_count:
             mgr.abort_prefill(room, "Missing UCM PD content hashes")
             return
+        swa_full_keys: list[str] = []
+        if owns_aux and swa_pages is not None:
+            swa_full_count = len(swa_pages) - int(has_swa_tail)
+            if swa_full_count > len(self.page_hashes):
+                mgr.abort_prefill(room, "Missing UCM PD SWA content hashes")
+                return
+            if swa_full_count:
+                swa_full_keys = self.page_hashes[
+                    len(self.page_hashes) - swa_full_count :
+                ]
         try:
-            full = mgr.write_tracker.wait_keys(keys)
+            full = mgr.write_tracker.wait_keys(keys) if keys else None
+            swa_full = (
+                mgr.write_tracker.wait_keys(swa_full_keys, pool=PoolName.SWA)
+                if swa_full_keys
+                else None
+            )
         except Exception as error:
             reason = (
                 f"UCM PD Prefill PC full-page confirmation submission failed "
@@ -560,13 +722,25 @@ class UcmKVSender(_UcmRequest, CommonKVSender):
             logger.exception("%s", reason)
             mgr.abort_prefill(room, reason)
             return
+        chunk_aux_index = self.aux_index if owns_aux else None
         if entry is not None:
             entry.keys = [*keys, *entry.keys]
             entry.full = full
-            entry.aux_index = self.aux_index
+            entry.swa_full = swa_full
+            entry.swa_keys = [*swa_full_keys, *(entry.swa_keys or ())] or None
+            entry.aux_index = chunk_aux_index
         else:
             state.chunks.append(
-                _OffloadChunk(indices.start, keys, full, None, last, self.aux_index)
+                _OffloadChunk(
+                    indices.start,
+                    keys,
+                    full,
+                    None,
+                    last,
+                    chunk_aux_index,
+                    swa_full=swa_full,
+                    swa_keys=swa_full_keys or None,
+                )
             )
         mgr.update_status(room, KVPoll.Transferring)
 
@@ -606,8 +780,8 @@ class UcmKVReceiver(_UcmRequest, CommonKVReceiver):
             return
         info = self.prefill_info
         if (
-            info.pp_size != 1
-            or len(self.target_cp_ranks) != 1
+            info.pp_size != self.kv_mgr.pp_size
+            or not self.target_cp_ranks
             or info.enable_dsa_cache_layer_split
             or (
                 not self.kv_mgr.is_mla_backend
@@ -632,11 +806,19 @@ class UcmKVReceiver(_UcmRequest, CommonKVReceiver):
             return
         page = mgr.kv_args.page_size
         device = mgr.kv_args.device
-        pages = torch.as_tensor(
-            np.asarray(kv_indices), device=device, dtype=torch.int64
+        slots = _pages_to_slots(kv_indices, page, device)
+        swa_pages = _extract_swa_pages(
+            getattr(mgr.kv_args, "state_types", ()), state_indices
         )
-        slots = pages[:, None] * page + torch.arange(page, device=device)
-        mgr.decode_rooms[room] = _DecodeRoom(slots, aux_index)
+        swa_slots = (
+            _pages_to_slots(swa_pages, page, device) if swa_pages is not None else None
+        )
+        mgr.decode_rooms[room] = _DecodeRoom(
+            slots,
+            aux_index,
+            swa_slots=swa_slots,
+            expected_cp_ranks=set(self.target_cp_ranks),
+        )
         self.init_time = time.time()
         self._ucm_peers = set()
         try:
@@ -645,28 +827,29 @@ class UcmKVReceiver(_UcmRequest, CommonKVReceiver):
             ]
             subscribers = set(controls)
             if mgr.is_mla_backend:
-                owner = self._get_bootstrap_info_from_server(
-                    self.prefill_dp_rank, self.target_cp_ranks[0], 0, 0
-                )
-                if owner is None:
-                    raise RuntimeError("UCM PD write owner could not be located")
-                subscribers = {(owner["rank_ip"], owner["rank_port"])}
+                subscribers = set()
+                for cp_rank in self.target_cp_ranks:
+                    owner = self._get_bootstrap_info_from_server(
+                        self.prefill_dp_rank, cp_rank, 0, mgr.pp_rank
+                    )
+                    if owner is None:
+                        raise RuntimeError("UCM PD write owner could not be located")
+                    subscribers.add((owner["rank_ip"], owner["rank_port"]))
             for peer in set(controls) | subscribers:
                 self._ucm_peers.add(peer)
-                mgr._send(
-                    peer,
-                    b"HANDSHAKE",
-                    room,
-                    {
-                        "ip": mgr.local_ip,
-                        "port": mgr.rank_port,
-                        "prefix": decode_prefix_len or 0,
-                        "control": peer in controls,
-                        "controls": self.required_dst_info_num,
-                        "subscribe": peer in subscribers,
-                        "subscribers": mgr.attn_tp_size if mgr.is_mla_backend else 1,
-                    },
-                )
+                handshake_payload = {
+                    "ip": mgr.local_ip,
+                    "port": mgr.rank_port,
+                    "prefix": decode_prefix_len or 0,
+                    "control": peer in controls,
+                    "controls": self.required_dst_info_num,
+                    "subscribe": peer in subscribers,
+                    "subscribers": mgr.attn_tp_size if mgr.is_mla_backend else 1,
+                    "cp_count": len(self.target_cp_ranks),
+                }
+                if mgr.pp_size > 1:
+                    handshake_payload["layer_range"] = mgr.kv_args.layer_range
+                mgr._send(peer, b"HANDSHAKE", room, handshake_payload)
         except Exception as error:
             logger.exception("UCM PD handshake failed for room %s", room)
             mgr.abort_decode(room, str(error))
