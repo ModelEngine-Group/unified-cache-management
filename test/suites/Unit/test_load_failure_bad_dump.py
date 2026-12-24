@@ -209,3 +209,73 @@ def test_hidden_lookup_keys_detects_skipped_prefix():
     manager.apply_worker_meta(_meta(load_failed_reqs={"bad"}))
     assert manager.hidden_lookup_keys([b"A", b"B"]) is True
     assert manager.hidden_lookup_keys([b"A"]) is False
+
+
+def _completion_counts(manager):
+    tracker = manager._bad_dumps
+    return (
+        len(tracker._owned),
+        len(tracker._succeeded),
+        len(tracker._failed),
+        len(tracker._owned_by_request),
+    )
+
+
+def test_forget_keeps_dump_results_until_finished_release():
+    manager = _types()["RankConsistencyManager"](is_scheduler=True)
+    key = b"K"
+    report = _report(0, "FA", "req", key, 1)
+    manager.remember_dump_keys({("FA", "req", key, 1)})
+    manager.forget_dump_request("req")
+    manager.apply_worker_meta(
+        _meta(dump_owned_records={report}, dump_success_records={report})
+    )
+    assert _completion_counts(manager) == (1, 1, 0, 1)
+
+    manager.release_dump_requests({"req"})
+    assert _completion_counts(manager) == (0, 0, 0, 0)
+
+
+def test_finished_release_keeps_restored_lookup_visible():
+    manager = _types()["RankConsistencyManager"](is_scheduler=True)
+    store = _Store()
+    key = b"K"
+    manager.remember_dump_keys({("FA", "bad", key, 1)})
+    manager.apply_worker_meta(_meta(load_failed_reqs={"bad"}))
+    manager.apply_worker_meta(
+        _meta(
+            dump_owned_records={_report(0, "FA", "good", key, 2)},
+            dump_success_records={_report(0, "FA", "good", key, 2)},
+        )
+    )
+    assert manager.lookup_on_prefix(store, [key]) == 0
+
+    manager.release_dump_requests({"bad", "good"})
+    assert manager.lookup_on_prefix(store, [key]) == 0
+    assert _completion_counts(manager) == (0, 0, 0, 0)
+
+
+def test_release_one_request_keeps_another_writer_claim():
+    manager = _types()["RankConsistencyManager"](is_scheduler=True)
+    store = _Store()
+    key = b"K"
+    manager.remember_dump_keys({("FA", "bad", key, 1)})
+    manager.apply_worker_meta(_meta(load_failed_reqs={"bad"}))
+    manager.apply_worker_meta(
+        _meta(
+            dump_owned_records={
+                _report(0, "FA", "left", key, 2),
+                _report(1, "FA", "right", key, 2),
+            },
+            dump_success_records={_report(0, "FA", "left", key, 2)},
+        )
+    )
+    manager.release_dump_requests({"left"})
+    assert manager.lookup_on_prefix(store, [key]) == -1
+
+    manager.apply_worker_meta(
+        _meta(dump_success_records={_report(1, "FA", "right", key, 2)})
+    )
+    assert manager.lookup_on_prefix(store, [key]) == 0
+    manager.release_dump_requests({"right"})
+    assert _completion_counts(manager) == (0, 0, 0, 0)

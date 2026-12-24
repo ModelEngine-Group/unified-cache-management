@@ -3933,6 +3933,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
                             if on_discard is not None:
                                 on_discard(removed)
         if not isinstance(meta, UCMWorkerMetadata):
+            self._release_finished_dump_records(finished_sending)
             return
         unhealthy_layers = getattr(meta, "unhealthy_layers", None)
         if unhealthy_layers is not None and unhealthy_layers != getattr(
@@ -3998,6 +3999,16 @@ class UCMDirectConnector(KVConnectorBase_V1):
                             )
                         }
                     )
+        self._release_finished_dump_records(finished_sending)
+
+    def _release_finished_dump_records(self, finished_sending: Any) -> None:
+        if not finished_sending:
+            return
+        release = getattr(
+            getattr(self, "_rank_consistency", None), "release_dump_requests", None
+        )
+        if release is not None:
+            release(set(finished_sending))
 
     def request_finished(
         self,

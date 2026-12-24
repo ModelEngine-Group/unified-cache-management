@@ -109,6 +109,10 @@ class BadDumpTracker:
         self._owned: dict[tuple[str, bytes, int], set[int]] = {}
         self._succeeded: dict[tuple[str, bytes, int], set[int]] = {}
         self._failed: dict[tuple[str, bytes, int], set[int]] = {}
+        # Keep request identity so finished dumps can be released later.
+        self._owned_by_request: dict[str, set[tuple[int, str, bytes, int]]] = {}
+        self._succeeded_by_request: dict[str, set[tuple[int, str, bytes, int]]] = {}
+        self._failed_by_request: dict[str, set[tuple[int, str, bytes, int]]] = {}
 
     def remember(self, records: set[DumpDispatch]) -> None:
         for store_kind, request_id, key, generation in records:
@@ -145,21 +149,74 @@ class BadDumpTracker:
             )
         return added
 
+    def _claim(
+        self,
+        by_request: dict[str, set[tuple[int, str, bytes, int]]],
+        writer: int,
+        store_kind: str,
+        request_id: str,
+        key: bytes,
+        generation: int,
+    ) -> None:
+        by_request.setdefault(request_id, set()).add(
+            (writer, store_kind, key, generation)
+        )
+
     def note_owned(self, reports: set[DumpReport]) -> None:
-        for writer, store_kind, _request_id, key, generation in reports:
+        for writer, store_kind, request_id, key, generation in reports:
             self._owned.setdefault((store_kind, key, generation), set()).add(writer)
+            self._claim(
+                self._owned_by_request,
+                writer,
+                store_kind,
+                request_id,
+                key,
+                generation,
+            )
 
     def note_success(self, reports: set[DumpReport]) -> None:
-        for writer, store_kind, _request_id, key, generation in reports:
+        for writer, store_kind, request_id, key, generation in reports:
             block = (store_kind, key, generation)
             self._owned.setdefault(block, set()).add(writer)
             self._succeeded.setdefault(block, set()).add(writer)
+            self._claim(
+                self._owned_by_request,
+                writer,
+                store_kind,
+                request_id,
+                key,
+                generation,
+            )
+            self._claim(
+                self._succeeded_by_request,
+                writer,
+                store_kind,
+                request_id,
+                key,
+                generation,
+            )
 
     def note_failure(self, reports: set[DumpReport]) -> None:
-        for writer, store_kind, _request_id, key, generation in reports:
+        for writer, store_kind, request_id, key, generation in reports:
             block = (store_kind, key, generation)
             self._owned.setdefault(block, set()).add(writer)
             self._failed.setdefault(block, set()).add(writer)
+            self._claim(
+                self._owned_by_request,
+                writer,
+                store_kind,
+                request_id,
+                key,
+                generation,
+            )
+            self._claim(
+                self._failed_by_request,
+                writer,
+                store_kind,
+                request_id,
+                key,
+                generation,
+            )
 
     def restore_completed(self) -> int:
         restored = 0
@@ -182,6 +239,38 @@ class BadDumpTracker:
 
     def forget_request(self, request_id: str) -> None:
         self._dispatch_by_request.pop(request_id, None)
+
+    def release_requests(self, request_ids: set[str]) -> None:
+        """Drop dump completions after a request's final reports are applied."""
+        released = False
+        for request_id in request_ids:
+            owned = self._owned_by_request.pop(request_id, None)
+            succeeded = self._succeeded_by_request.pop(request_id, None)
+            failed = self._failed_by_request.pop(request_id, None)
+            if owned is not None or succeeded is not None or failed is not None:
+                released = True
+        if released:
+            self._rebuild_completions()
+
+    def _rebuild_completions(self) -> None:
+        self._owned = {}
+        self._succeeded = {}
+        self._failed = {}
+        for reports in self._owned_by_request.values():
+            for writer, store_kind, key, generation in reports:
+                self._owned.setdefault((store_kind, key, generation), set()).add(
+                    writer
+                )
+        for reports in self._succeeded_by_request.values():
+            for writer, store_kind, key, generation in reports:
+                self._succeeded.setdefault((store_kind, key, generation), set()).add(
+                    writer
+                )
+        for reports in self._failed_by_request.values():
+            for writer, store_kind, key, generation in reports:
+                self._failed.setdefault((store_kind, key, generation), set()).add(
+                    writer
+                )
 
     def __len__(self) -> int:
         return len(self._bad)
@@ -251,6 +340,10 @@ class RankConsistencyManager:
     def forget_dump_request(self, request_id: str) -> None:
         if self._bad_dumps is not None:
             self._bad_dumps.forget_request(request_id)
+
+    def release_dump_requests(self, request_ids: set[str]) -> None:
+        if self._bad_dumps is not None and request_ids:
+            self._bad_dumps.release_requests(set(request_ids))
 
     def hidden_lookup_keys(
         self, block_ids: list[bytes], store_kind: str = "FA"
