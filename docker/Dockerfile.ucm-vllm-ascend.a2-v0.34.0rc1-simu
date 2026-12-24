@@ -20,7 +20,8 @@ RUN pip config set global.index-url ${PIP_INDEX_URL}
 RUN pip install --no-cache-dir build cmake && \
     cd /workspace/unified-cache-management && \
     env -u PLATFORM python -m build --no-isolation --wheel && \
-    pip install dist/uc_manager-*.whl && \
+    pip install --no-cache-dir --force-reinstall dist/uc_manager-*.whl && \
+    cd / && \
     python -c "from ucm.store.pipeline.connector import ucmpipelinestore as s; \
                assert s.runtime_environment.split('-')[0] == 'simu', s.runtime_environment"
 

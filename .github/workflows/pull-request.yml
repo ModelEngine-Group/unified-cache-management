@@ -375,7 +375,7 @@ jobs:
               -v "${MODEL_ROOT}:/models" \
               --entrypoint /bin/bash \
               ucm-model-check-a2-cpu:${{ steps.version.outputs.version }} \
-              -lc "python -m ucm_toolkit.tools.vllm_model_check.fetch_models --out /models"
+              -lc "cd / && python -m ucm_toolkit.tools.vllm_model_check.fetch_models --out /models"
           fi
           echo "model_root=${MODEL_ROOT}" >>"${GITHUB_OUTPUT}"
 
@@ -412,7 +412,7 @@ jobs:
             -e UCM_V2_MODEL_ROOT=/models \
             --entrypoint /bin/bash \
             ucm-model-check-a2-cpu:${{ steps.version.outputs.version }} \
-            -lc "set -e; cd /workspace/unified-cache-management; python -m pytest -vs toolkit/tests/test_parallel_model_check.py --junitxml=/workspace/test_results/${RESULT_FILE}"
+            -lc "set -e; cd /workspace/unified-cache-management/toolkit; python -m pytest -vs tests/test_parallel_model_check.py --junitxml=/workspace/test_results/${RESULT_FILE}"
           TEST_RC=$?
           ${SUDO} docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
           exit "${TEST_RC}"
@@ -541,7 +541,7 @@ jobs:
               -v "${MODEL_ROOT}:/models" \
               --entrypoint /bin/bash \
               ucm-model-check-a2-npu:${{ steps.version.outputs.version }} \
-              -lc "python -m ucm_toolkit.tools.vllm_model_check.fetch_models --out /models"
+              -lc "cd / && python -m ucm_toolkit.tools.vllm_model_check.fetch_models --out /models"
           fi
           echo "model_root=${MODEL_ROOT}" >>"${GITHUB_OUTPUT}"
 
@@ -585,7 +585,7 @@ jobs:
             -e UCM_V2_MODEL_ROOT=/models \
             --entrypoint /bin/bash \
             ucm-model-check-a2-npu:${{ steps.version.outputs.version }} \
-            -lc "set -e; cd /workspace/unified-cache-management; python -m pytest -vs toolkit/tests/test_parallel_model_check.py --junitxml=/workspace/test_results/${RESULT_FILE}"
+            -lc "set -e; cd /workspace/unified-cache-management/toolkit; python -m pytest -vs tests/test_parallel_model_check.py --junitxml=/workspace/test_results/${RESULT_FILE}"
           TEST_RC=$?
           ${SUDO} docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
           exit "${TEST_RC}"

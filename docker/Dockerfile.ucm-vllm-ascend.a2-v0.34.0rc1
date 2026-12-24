@@ -26,7 +26,8 @@ RUN if [ "${INSTALL_MODE}" != "package" ]; then \
     fi
 
 # Install UCM and fail early when the runtime is not the Ascend one.
-RUN pip install /workspace/package/uc_manager-*.whl && \
+RUN pip install --no-cache-dir --force-reinstall /workspace/package/uc_manager-*.whl && \
+    cd / && \
     python -c "from ucm.store.pipeline.connector import ucmpipelinestore as s; \
                assert s.runtime_environment.split('-')[0] == 'ascend', s.runtime_environment"
 
