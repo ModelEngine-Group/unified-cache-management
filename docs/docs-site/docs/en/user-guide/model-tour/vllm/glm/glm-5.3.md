@@ -232,7 +232,7 @@ docker run --rm -it \
 
 <div class="ucm-variant" data-device="h100" markdown>
 
-Deploy `GLM-5.3-W4A8` with UCM on vLLM 0.35.0 using a prebuilt Docker image on 8 × NVIDIA H100 80GB.
+Deploy `GLM-5.3-W4A8` with UCM on vLLM using a prebuilt Docker image on 8 × NVIDIA H100 80GB.
 
 Set `MODEL_PATH` to the local model directory and copy a CUDA **UCM image** reference supporting this model and H100 from [Quickstart](../../../quick_start/index.md#vllm) into `IMAGE`. Run on the **host**:
 

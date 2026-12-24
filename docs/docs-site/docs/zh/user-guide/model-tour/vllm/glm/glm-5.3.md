@@ -232,7 +232,7 @@ docker run --rm -it \
 
 <div class="ucm-variant" data-device="h100" markdown>
 
-本教程使用预构建 Docker 镜像，在 8 × NVIDIA H100 80GB 上通过 vLLM 0.35.0 部署 `GLM-5.3-W4A8` 并接入 UCM。
+本教程使用预构建 Docker 镜像，在 8 × NVIDIA H100 80GB 上通过 vLLM 部署 `GLM-5.3-W4A8` 并接入 UCM。
 
 将 `MODEL_PATH` 设为本地模型目录，从[快速开始](../../../quick_start/index.md#vllm)复制支持该模型和 H100 的 CUDA **UCM 镜像**地址到 `IMAGE`，在**宿主机**执行：
 
@@ -435,7 +435,7 @@ vllm serve "$MODEL_PATH" \
     }'
 ```
 
-Nodes 1-3 additionally start headless with `--data-parallel-start-rank` set to 1, 2 and 3:
+节点 1–3 以 headless 模式启动，并将 `--data-parallel-start-rank` 分别设为 1、2、3：
 
 ```bash
 nic_name="<NIC_NAME>"

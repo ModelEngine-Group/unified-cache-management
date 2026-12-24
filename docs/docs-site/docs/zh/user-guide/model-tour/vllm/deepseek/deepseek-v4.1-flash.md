@@ -327,7 +327,7 @@ docker run --rm -it \
 
 <div class="ucm-variant" data-device="h100" markdown>
 
-本教程使用预构建 Docker 镜像，在 8 × NVIDIA H100 80GB 上通过 vLLM 0.35.0 部署 `DeepSeek-V4.1-Flash` 并接入 UCM。
+本教程使用预构建 Docker 镜像，在 8 × NVIDIA H100 80GB 上通过 vLLM 部署 `DeepSeek-V4.1-Flash` 并接入 UCM。
 
 将 `MODEL_PATH` 设为本地模型目录，从[快速开始](../../../quick_start/index.md#vllm)复制支持该模型和 H100 的 CUDA **UCM 镜像**地址到 `IMAGE`，在**宿主机**执行：
 
@@ -1643,7 +1643,7 @@ vllm serve /mnt/model/DeepSeek-V4.1-Flash \
 
 <div class="ucm-variant" data-device="a2" markdown>
 
-按你实际启动的部署方式选择 endpoint：4.1 使用端口 7800，4.2 使用 8000，4.3 使用 7000；4.1/4.2 使用模型名 `dsv41`，3.3 使用 `ds`。
+按你实际启动的部署方式选择 endpoint：4.1 使用端口 7800，4.2 使用 8000，4.3 使用 7000；4.1/4.2 使用模型名 `dsv41`，4.3 使用 `ds`。
 
 ```bash
 export SERVICE_URL="http://<HOST_OR_PROXY>:<PORT>"
