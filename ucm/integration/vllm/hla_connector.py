@@ -344,21 +344,28 @@ def npu_flash_next_column_owners(
     linear_gids: list[int],
     ple_gid: Optional[int],
     layerwise: bool,
+    n_linear_slots: Optional[int] = None,
 ) -> dict[int, set[tuple[int, int]]]:
-    """Group id to the ``(type_id, slot)`` columns that group fills."""
+    """Group id to the ``(type_id, slot)`` columns that group fills.
+
+    ``n_slots`` counts every full-attention slot, including MTP draft slots
+    that have no linear counterpart. ``n_linear_slots`` is how many of them
+    the linear groups fill; it defaults to ``n_slots``.
+    """
     owned: dict[int, set[tuple[int, int]]] = {}
+    linear_slots = n_slots if n_linear_slots is None else n_linear_slots
     if layerwise:
         owned[full_gid] = {
             (type_id, slot) for type_id in (0, 1) for slot in range(n_slots)
         }
         for gid in linear_gids:
-            owned[gid] = {(0, slot) for slot in range(n_slots)}
+            owned[gid] = {(0, slot) for slot in range(linear_slots)}
         if ple_gid is not None:
             owned[ple_gid] = {(0, 0)}
         return owned
     owned[full_gid] = {(type_id, 0) for type_id in range(n_slots * 2)}
     for gid in linear_gids:
-        owned[gid] = {(type_id, 0) for type_id in range(n_slots)}
+        owned[gid] = {(type_id, 0) for type_id in range(linear_slots)}
     if ple_gid is not None:
         owned[ple_gid] = {(n_slots * 2, 0)}
     return owned
@@ -1779,7 +1786,30 @@ class HybridLinearAttentionLayout(KVCacheLayout):
                     "NPU flash-next full and compressed layers are not paired: "
                     f"{full_row['name']} vs {compressed_row['name']}."
                 )
-        n_slots = len(full_rows)
+        # MTP draft layers are full-attention layers without a linear
+        # counterpart, so they add slots beyond the layer pattern.
+        specs_by_name = layer_name_to_kv_cache_spec(self.kv_cache_config)
+
+        def is_draft_layer(name: str) -> bool:
+            return any(
+                getattr(spec, "is_draft", False) for spec in specs_by_name.get(name, [])
+            )
+
+        pattern_full: list[dict] = []
+        pattern_compressed: list[dict] = []
+        extra_full: list[dict] = []
+        extra_compressed: list[dict] = []
+        for full_row, compressed_row in zip(full_rows, compressed_rows):
+            if is_draft_layer(full_row["name"]):
+                extra_full.append(full_row)
+                extra_compressed.append(compressed_row)
+            else:
+                pattern_full.append(full_row)
+                pattern_compressed.append(compressed_row)
+        ordered_full = pattern_full + extra_full
+        ordered_compressed = pattern_compressed + extra_compressed
+        n_slots = len(pattern_full)
+        total_slots = len(ordered_full)
         linear_rows: dict[int, list[dict]] = {}
         for gid in linear_gids:
             rows = ordered(gid, "")
@@ -1805,8 +1835,8 @@ class HybridLinearAttentionLayout(KVCacheLayout):
                 f"NPU flash-next expects one PLE layer, found {len(ple_rows)}."
             )
         ple_row = ple_rows[0] if ple_rows else None
-        full_page = self._uniform_page(full_rows, "full attention")
-        compressed_page = self._uniform_page(compressed_rows, "compressed")
+        full_page = self._uniform_page(ordered_full, "full attention")
+        compressed_page = self._uniform_page(ordered_compressed, "compressed")
         ple_page = int(ple_row["block_stride"]) if ple_row else None
         for gid, rows in linear_rows.items():
             self._uniform_page(rows, f"linear group {gid}")
@@ -1817,14 +1847,19 @@ class HybridLinearAttentionLayout(KVCacheLayout):
                 )
 
         columns, shard_size, block_size = npu_flash_next_store_columns(
-            n_slots, full_page, compressed_page, ple_page, self.use_layerwise
+            total_slots, full_page, compressed_page, ple_page, self.use_layerwise
         )
         owners = npu_flash_next_column_owners(
-            n_slots, full_gid, linear_gids, ple_gid, self.use_layerwise
+            total_slots,
+            full_gid,
+            linear_gids,
+            ple_gid,
+            self.use_layerwise,
+            n_linear_slots=n_slots,
         )
         self.page_types = list(columns)
         self.width = len(columns)
-        self.num_slots = n_slots if self.use_layerwise else 1
+        self.num_slots = total_slots if self.use_layerwise else 1
         self.slot_shard_size = shard_size if self.use_layerwise else block_size
         self.tensor_size_lists = np.asarray([columns], dtype=np.uint64)
         self.ple_layer_name = ple_row["name"] if ple_row else None
@@ -1836,15 +1871,15 @@ class HybridLinearAttentionLayout(KVCacheLayout):
             raise ValueError("NPU flash-next PLE layer has no live tensor.")
 
         bases: dict[tuple[int, int, int], int] = {}
-        for slot, row in enumerate(full_rows):
+        for slot, row in enumerate(ordered_full):
             self._npu_anchor(row["name"], row["gid"], slot, row["block0"], full_page)
             if self.use_layerwise:
                 bases[(full_gid, 0, slot)] = int(row["block0"])
-                bases[(full_gid, 1, slot)] = int(compressed_rows[slot]["block0"])
+                bases[(full_gid, 1, slot)] = int(ordered_compressed[slot]["block0"])
             else:
                 bases[(full_gid, slot, 0)] = int(row["block0"])
-                bases[(full_gid, n_slots + slot, 0)] = int(
-                    compressed_rows[slot]["block0"]
+                bases[(full_gid, total_slots + slot, 0)] = int(
+                    ordered_compressed[slot]["block0"]
                 )
             self.layer_column_bytes[row["name"]] = (
                 full_page + compressed_page if self.use_layerwise else full_page
@@ -1870,7 +1905,7 @@ class HybridLinearAttentionLayout(KVCacheLayout):
                 # The base is published when the dump/load blocks are known.
                 self.layer_column_bytes[ple_row["name"]] = full_page
             else:
-                bases[(ple_gid, n_slots * 2, 0)] = ple_base
+                bases[(ple_gid, total_slots * 2, 0)] = ple_base
                 self.layer_column_bytes[ple_row["name"]] = ple_page
         self.group_pair_bases = bases
         self.group_owns_type = {
@@ -1898,9 +1933,10 @@ class HybridLinearAttentionLayout(KVCacheLayout):
         )
         self.block_stride_lists = np.asarray(self.page_types, dtype=np.uint64)
         logger.info(
-            "NPU flash-next %s layout: slots=%s block_size=%s",
+            "NPU flash-next %s layout: slots=%s draft_slots=%s block_size=%s",
             "layerwise" if self.use_layerwise else "whole-store",
             n_slots,
+            total_slots - n_slots,
             block_size,
         )
 
