@@ -364,7 +364,7 @@ jobs:
             ${SUDO} docker run --rm \
               -e http_proxy="${http_proxy:-}" \
               -e https_proxy="${https_proxy:-}" \
-              -e no_proxy="${no_proxy:-}" \
+              -e no_proxy="${no_proxy:-},www.modelscope.cn,.modelscope.cn" \
               -v "${MODEL_ROOT}:/models" \
               --entrypoint /bin/bash \
               ucm-model-check-a2-cpu:${{ steps.version.outputs.version }} \
@@ -530,7 +530,7 @@ jobs:
             ${SUDO} docker run --rm \
               -e http_proxy="${http_proxy:-}" \
               -e https_proxy="${https_proxy:-}" \
-              -e no_proxy="${no_proxy:-}" \
+              -e no_proxy="${no_proxy:-},www.modelscope.cn,.modelscope.cn" \
               -v "${MODEL_ROOT}:/models" \
               --entrypoint /bin/bash \
               ucm-model-check-a2-npu:${{ steps.version.outputs.version }} \
