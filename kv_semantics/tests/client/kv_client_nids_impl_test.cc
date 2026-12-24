@@ -27,7 +27,9 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <sys/wait.h>
 #include <thread>
+#include <unistd.h>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -142,29 +144,56 @@ MemoryRegion MakeRegion(std::uint64_t addr, std::uint64_t size)
     return region;
 }
 
-// Must stay ahead of every other NIDS test: the process-wide context keeps the first
-// successfully loaded library, so a library missing nids_kv_get_batch_integrity can
-// only be observed before anything else loads the normal stub. Unlike the "without
-// check" stub, this one still initializes (the integrity symbol is optional), so only
-// LoadAsyncWithConsistence must refuse, not Init itself.
-TEST(KvClientNidsStandaloneTest, StrongConsistencyReadUnsupportedWithoutIntegritySymbol)
+// Runs the "missing optional integrity symbol" scenario and reports pass/fail as a
+// bool, so a forked child can turn it into an exit status without touching gtest.
+//
+// The process-wide NidsContext keeps the first successfully loaded library for the
+// lifetime of the process: Release() drops the reference count and calls nids_kv_destroy,
+// but it does not dlclose() handle_ nor reset api_/loadedPath_. If this scenario ran
+// in-process, it would poison every later strong-read test, whose LoadAsyncWithConsistence
+// would then observe api_.getBatchIntegrity == nullptr and return UNSUPPORTED. Forking a
+// child gives it a private address space where the without-integrity stub is loaded and
+// used, and the parent learns the result purely through the child's exit status.
+bool RunWithoutIntegrityScenario()
 {
     nids_stub_reset();
     nids_stub_reset_regions();
     auto client = CreateKvClientNids();
-    ASSERT_NE(client, nullptr);
+    if (client == nullptr) { return false; }
+
     auto config = MakeStrongReadConfig(NIDS_STUB_WITHOUT_INTEGRITY_PATH);
-    ASSERT_TRUE(client->Init(config).ok());
+    if (!client->Init(config).ok()) { return false; }
 
     // The unsupported check short-circuits before region validation or enqueue, so an
     // unregistered handle is enough to prove no IO is attempted.
     const std::vector<KVBuffer> entries{MakeBuffer(kInvalidMRHandle, kBaseAddr, kBlockBytes, 0, 1)};
     TaskId taskId = kInvalidTaskId + 17;
     const auto status = client->LoadAsyncWithConsistence("", entries, taskId, IoContext{});
-    EXPECT_EQ(status.code, StatusCode::UNSUPPORTED);
-    EXPECT_EQ(taskId, kInvalidTaskId);
-    EXPECT_EQ(nids_stub_call_count(), 0U);
-    EXPECT_EQ(nids_stub_pending_tasks(), 0U);
+    if (status.code != StatusCode::UNSUPPORTED) { return false; }
+    if (taskId != kInvalidTaskId) { return false; }
+    if (nids_stub_call_count() != 0U) { return false; }
+    if (nids_stub_pending_tasks() != 0U) { return false; }
+    return true;
+}
+
+// Unlike the "without check" stub, the without-integrity stub still initializes (the
+// integrity symbol is optional), so only LoadAsyncWithConsistence must refuse, not Init
+// itself. The scenario runs in a forked child so the parent's process-wide context is
+// left untouched for the strong-read tests that follow.
+TEST(KvClientNidsStandaloneTest, StrongConsistencyReadUnsupportedWithoutIntegritySymbol)
+{
+    const auto pid = ::fork();
+    ASSERT_GE(pid, 0);
+    if (pid == 0) {
+        // Child: never call into gtest or exit(); _exit avoids flushing shared IO
+        // buffers and running global teardown in the process copy.
+        ::_exit(RunWithoutIntegrityScenario() ? 0 : 1);
+    }
+
+    int status = 0;
+    ASSERT_EQ(::waitpid(pid, &status, 0), pid);
+    ASSERT_TRUE(WIFEXITED(status)) << "without-integrity scenario child died abnormally";
+    EXPECT_EQ(WEXITSTATUS(status), 0) << "without-integrity scenario failed in child";
 }
 
 // Records every observation so tests can assert the NIDS backend keeps publishing the
