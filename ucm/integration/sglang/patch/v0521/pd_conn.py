@@ -602,36 +602,41 @@ class UcmKVSender(_UcmRequest, CommonKVSender):
         mgr, room = self.kv_mgr, self.bootstrap_room
         state = mgr.prefill_rooms.get(room)
         raw_kv_indices = kv_indices
-        kv_indices, indices, last, skip = self._prepare_send_indices(kv_indices)
+        kv_indices, index_slice, is_last_chunk, should_skip = (
+            self._prepare_send_indices(kv_indices)
+        )
         self._early_send_wait_event = None
-        page = mgr.kv_args.page_size
+        page_size = mgr.kv_args.page_size
         has_tail = bool(
-            last and num_kv_tokens and num_kv_tokens % page and len(raw_kv_indices)
+            is_last_chunk
+            and num_kv_tokens
+            and num_kv_tokens % page_size
+            and len(raw_kv_indices)
         )
         owns_tail_key = (
-            has_tail and len(kv_indices) > 0 and indices.stop == self.num_kv_indices
+            has_tail and len(kv_indices) > 0 and index_slice.stop == self.num_kv_indices
         )
         owns_aux = not mgr.enable_all_cp_ranks_for_transfer or mgr.attn_cp_rank == 0
         swa_pages = (
             _extract_swa_pages(getattr(mgr.kv_args, "state_types", ()), state_indices)
-            if last
+            if is_last_chunk
             else None
         )
         has_swa_tail = bool(has_tail and swa_pages is not None and len(swa_pages))
 
         def record_tail(target_state):
             tail_key = f"pd_tmp_{room}_tail"
-            start = int(raw_kv_indices[-1]) * page
-            slots = torch.arange(start, start + page, device=mgr.kv_args.device)
+            start = int(raw_kv_indices[-1]) * page_size
+            slots = torch.arange(start, start + page_size, device=mgr.kv_args.device)
             transfers = [
                 PoolTransfer(PoolName.KV, device_indices=slots, keys=[tail_key])
             ]
             swa_tail_keys: list[str] | None = None
             if has_swa_tail:
                 swa_tail_key = f"pd_tmp_{room}_swa_tail"
-                swa_start = int(swa_pages[-1]) * page
+                swa_start = int(swa_pages[-1]) * page_size
                 swa_slots = torch.arange(
-                    swa_start, swa_start + page, device=mgr.kv_args.device
+                    swa_start, swa_start + page_size, device=mgr.kv_args.device
                 )
                 transfers.append(
                     PoolTransfer(
@@ -648,19 +653,19 @@ class UcmKVSender(_UcmRequest, CommonKVSender):
                     f"UCM PD tail offload was not queued for room={room}"
                 )
             entry = _OffloadChunk(
-                indices.start,
+                index_slice.start,
                 [tail_key] if owns_tail_key else [],
                 None,
                 tail_future,
-                last,
+                is_last_chunk,
                 None,
                 swa_keys=swa_tail_keys,
             )
             target_state.chunks.append(entry)
             return entry
 
-        if skip:
-            # Dummy CP ranks return skip=True on the last chunk in SGLang, but
+        if should_skip:
+            # Dummy CP ranks return should_skip=True on the last chunk in SGLang, but
             # check_hicache_events() still all-reduces pending_offloads across
             # attn_cp_cpu_group. Enqueue the tail in lockstep so CP0 can settle.
             if has_tail and getattr(mgr, "is_dummy_cp_rank", False):
@@ -681,13 +686,15 @@ class UcmKVSender(_UcmRequest, CommonKVSender):
                 record_tail(state)
                 mgr.update_status(room, KVPoll.Transferring)
                 return
-            mgr.update_status(room, KVPoll.Success if last else KVPoll.Transferring)
+            mgr.update_status(
+                room, KVPoll.Success if is_last_chunk else KVPoll.Transferring
+            )
             return
 
-        if not last and not len(kv_indices):
+        if not is_last_chunk and not len(kv_indices):
             mgr.update_status(room, KVPoll.Transferring)
             return
-        offset = self.prefix_len // page + indices.start
+        offset = self.prefix_len // page_size + index_slice.start
         full_count = len(kv_indices) - int(owns_tail_key)
         keys = self.page_hashes[offset : offset + full_count]
         chunk = len(state.chunks)
@@ -732,11 +739,11 @@ class UcmKVSender(_UcmRequest, CommonKVSender):
         else:
             state.chunks.append(
                 _OffloadChunk(
-                    indices.start,
+                    index_slice.start,
                     keys,
                     full,
                     None,
-                    last,
+                    is_last_chunk,
                     chunk_aux_index,
                     swa_full=swa_full,
                     swa_keys=swa_full_keys or None,
@@ -804,14 +811,16 @@ class UcmKVReceiver(_UcmRequest, CommonKVReceiver):
         if destination != KVTransferDestination.DEVICE or aux_index is None:
             mgr.abort_decode(room, "UCM PD requires device KV and host metadata")
             return
-        page = mgr.kv_args.page_size
+        page_size = mgr.kv_args.page_size
         device = mgr.kv_args.device
-        slots = _pages_to_slots(kv_indices, page, device)
+        slots = _pages_to_slots(kv_indices, page_size, device)
         swa_pages = _extract_swa_pages(
             getattr(mgr.kv_args, "state_types", ()), state_indices
         )
         swa_slots = (
-            _pages_to_slots(swa_pages, page, device) if swa_pages is not None else None
+            _pages_to_slots(swa_pages, page_size, device)
+            if swa_pages is not None
+            else None
         )
         mgr.decode_rooms[room] = _DecodeRoom(
             slots,
