@@ -404,12 +404,12 @@ private:
             LogAsuStatus("prefix query", status);
             return ConvertStatus(status);
         }
-        if (queryResult.prefixHitKeys > keys.size()) {
+        if (queryResult.matchedKeyCount > keys.size()) {
             return Status::Error("ASU prefix hit keys out of range");
         }
 
-        if (queryResult.prefixHitKeys == 0) { return static_cast<ssize_t>(-1); }
-        return static_cast<ssize_t>(queryResult.prefixHitKeys - 1);
+        if (queryResult.matchedKeyCount == 0) { return static_cast<ssize_t>(-1); }
+        return static_cast<ssize_t>(queryResult.matchedKeyCount - 1);
     }
 
     Expected<ssize_t> QueryReverse(const Detail::BlockId* blocks, size_t num)
@@ -585,9 +585,9 @@ private:
                                                "prerequisite event synchronization failed");
             };
         }
-        const kv::IoOptions options{kvns_, std::move(prerequisite)};
-        auto status = store ? client_->StoreAsync(entries.Value(), taskId, options)
-                            : client_->LoadAsync(entries.Value(), taskId, options);
+        const kv::IoContext context{std::move(prerequisite)};
+        auto status = store ? client_->StoreAsync(kvns_, entries.Value(), taskId, context)
+                            : client_->LoadAsync(kvns_, entries.Value(), taskId, context);
         if (!status.ok()) {
             LogAsuStatus("submit task", status);
             return ConvertStatus(status);
@@ -927,7 +927,7 @@ private:
     AsuStatus Query(const std::vector<kv::CacheKey>& keys, kv::QueryResult& result) const
     {
         kv::TaskId taskId = kv::kInvalidTaskId;
-        auto status = client_->QueryAsync(keys, taskId, kv::IoOptions{kvns_, {}});
+        auto status = client_->QueryAsync(kvns_, keys, taskId);
         if (!status.ok()) { return status; }
 
         kv::TaskResult taskResult;
