@@ -27,7 +27,10 @@ RUN if [ "${INSTALL_MODE}" != "package" ]; then \
 
 # Install UCM; the installed runtime is checked at run time, where the Ascend
 # driver is mounted.
-RUN pip install --no-cache-dir --force-reinstall /workspace/package/uc_manager-*.whl
+RUN SP="$(python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')" && \
+    rm -rf "${SP}/ucm" "${SP}"/uc_manager-*.dist-info \
+           "${SP}"/__editable__.uc_manager-*.pth "${SP}"/__editable___uc_manager*.py && \
+    pip install --no-cache-dir --force-reinstall /workspace/package/uc_manager-*.whl
 
 # Run optional post-install hook
 RUN if [ -f /workspace/package/install.sh ]; then \
