@@ -137,7 +137,10 @@ Status KvClientImpl::Init(const KvClientConfig& config)
         return Status::Error(StatusCode::NOT_INITIALIZED, "view server factory returned null");
     }
     transportConfigs_.clear();
-    for (const auto& transportConfig : config.transportConfigs) {
+    for (auto& transportConfig : config_.transportConfigs) {
+        if (transportConfig.providerType == TransProviderType::FAKE) {
+            transportConfig.valueSizesByGnsid = valueSizesByGnsid_;
+        }
         transportConfigs_[transportConfig.nodeId] = transportConfig;
     }
     const auto queueDepth =
@@ -148,7 +151,7 @@ Status KvClientImpl::Init(const KvClientConfig& config)
     if (!status.ok()) { return status; }
 
     std::shared_ptr<TransProvider> memoryProvider;
-    status = transProviderFactory_(config.transportConfigs.front(), memoryProvider);
+    status = transProviderFactory_(config_.transportConfigs.front(), memoryProvider);
     if (!status.ok()) { return WithContext(status, "create business-memory provider failed"); }
     if (!memoryProvider) {
         return Status::Error(StatusCode::INTERNAL_ERROR,
