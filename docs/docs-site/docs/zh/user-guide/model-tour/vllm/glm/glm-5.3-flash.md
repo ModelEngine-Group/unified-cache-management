@@ -638,7 +638,7 @@ docker run --rm -it \
 
 <div class="ucm-variant" data-device="h100" markdown>
 
-本教程使用预构建 Docker 镜像，在 8 × NVIDIA H100 80GB 上通过 vLLM 0.35.0 部署 `GLM-5.3-Flash` 并接入 UCM。
+本教程使用预构建 Docker 镜像，在 8 × NVIDIA H100 80GB 上通过 vLLM 部署 `GLM-5.3-Flash` 并接入 UCM。
 
 将 `MODEL_PATH` 设为本地模型目录，从[快速开始](../../../quick_start/index.md#vllm)复制支持该模型和 H100 的 CUDA **UCM 镜像**地址到 `IMAGE`，在**宿主机**执行：
 
@@ -1221,6 +1221,17 @@ python /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balanc
   --decoder-ports 9900 9901 9902 9903 9900 9901 9902 9903
 ```
 
+Prefill 侧通过 `MultiConnector` 将 `UCMConnector` 与 `MooncakeConnectorV2` 串联，Decode 侧不感知 UCM。4.2 的请求统一走 `<PROXY_IP>:8081` 的代理。
+
+| 字段 | 作用 |
+| --- | --- |
+| `kv_connector` | Prefill 侧选择 `MultiConnector`；Decode 侧保持 `MooncakeConnectorV2`。 |
+| `kv_connector_extra_config.connectors[0]` | 官方 `MooncakeConnectorV2` 生产者条目，保持不变。 |
+| `kv_connector_extra_config.connectors[1].kv_connector` | 选择 `UCMConnector`。 |
+| `kv_connector_extra_config.connectors[1].kv_connector_module_path` | 指定 Connector 模块：`ucm.integration.vllm.ucm_connector`。 |
+| `kv_connector_extra_config.connectors[1].kv_role` | `kv_both` 同时启用缓存加载和保存。 |
+| `kv_connector_extra_config.connectors[1].kv_connector_extra_config.UCM_CONFIG_FILE` | 指向 `/workspace/ucm_config_example.yaml`。 |
+
 </div>
 
 <div class="ucm-variant" data-device="a2" data-version="0.32.0rc1" markdown>
@@ -1664,6 +1675,17 @@ python /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balanc
   --decoder-hosts "$D0_IP" "$D0_IP" "$D0_IP" "$D0_IP" "$D1_IP" "$D1_IP" "$D1_IP" "$D1_IP" \
   --decoder-ports 9900 9901 9902 9903 9900 9901 9902 9903
 ```
+
+Prefill 侧通过 `MultiConnector` 将 `UCMConnector` 与 `MooncakeConnectorV2` 串联，Decode 侧不感知 UCM。4.2 的请求统一走 `<PROXY_IP>:8081` 的代理。
+
+| 字段 | 作用 |
+| --- | --- |
+| `kv_connector` | Prefill 侧选择 `MultiConnector`；Decode 侧保持 `MooncakeConnectorV2`。 |
+| `kv_connector_extra_config.connectors[0]` | 官方 `MooncakeConnectorV2` 生产者条目，保持不变。 |
+| `kv_connector_extra_config.connectors[1].kv_connector` | 选择 `UCMConnector`。 |
+| `kv_connector_extra_config.connectors[1].kv_connector_module_path` | 指定 Connector 模块：`ucm.integration.vllm.ucm_connector`。 |
+| `kv_connector_extra_config.connectors[1].kv_role` | `kv_both` 同时启用缓存加载和保存。 |
+| `kv_connector_extra_config.connectors[1].kv_connector_extra_config.UCM_CONFIG_FILE` | 指向 `/workspace/ucm_config_example.yaml`。 |
 
 </div>
 
@@ -2109,6 +2131,17 @@ python3 /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balan
   --decoder-ports 9900 9901 9902 9903 9900 9901 9902 9903
 ```
 
+Prefill 侧通过 `MultiConnector` 将 `UCMConnector` 与 `MooncakeConnectorV2` 串联，Decode 侧不感知 UCM。4.2 的请求统一走 `<PROXY_IP>:8081` 的代理。
+
+| 字段 | 作用 |
+| --- | --- |
+| `kv_connector` | Prefill 侧选择 `MultiConnector`；Decode 侧保持 `MooncakeConnectorV2`。 |
+| `kv_connector_extra_config.connectors[0]` | 官方 `MooncakeConnectorV2` 生产者条目，保持不变。 |
+| `kv_connector_extra_config.connectors[1].kv_connector` | 选择 `UCMConnector`。 |
+| `kv_connector_extra_config.connectors[1].kv_connector_module_path` | 指定 Connector 模块：`ucm.integration.vllm.ucm_connector`。 |
+| `kv_connector_extra_config.connectors[1].kv_role` | `kv_both` 同时启用缓存加载和保存。 |
+| `kv_connector_extra_config.connectors[1].kv_connector_extra_config.UCM_CONFIG_FILE` | 指向 `/workspace/ucm_config_example.yaml`。 |
+
 </div>
 
 <div class="ucm-variant" data-device="a2" data-version="0.35.0rc1" markdown>
@@ -2471,6 +2504,17 @@ python /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balanc
   --decoder-ports $(seq "$D_PORT0" $((D_PORT0 + D_N - 1)))
 ```
 
+Prefill 侧通过 `MultiConnector` 将 `UCMConnector` 与 `MooncakeConnectorV2` 串联，Decode 侧不感知 UCM。4.2 的请求统一走 `<PROXY_IP>:8081` 的代理。
+
+| 字段 | 作用 |
+| --- | --- |
+| `kv_connector` | Prefill 侧选择 `MultiConnector`；Decode 侧保持 `MooncakeConnectorV2`。 |
+| `kv_connector_extra_config.connectors[0]` | 官方 `MooncakeConnectorV2` 生产者条目，保持不变。 |
+| `kv_connector_extra_config.connectors[1].kv_connector` | 选择 `UCMConnector`。 |
+| `kv_connector_extra_config.connectors[1].kv_connector_module_path` | 指定 Connector 模块：`ucm.integration.vllm.ucm_connector`。 |
+| `kv_connector_extra_config.connectors[1].kv_role` | `kv_both` 同时启用缓存加载和保存。 |
+| `kv_connector_extra_config.connectors[1].kv_connector_extra_config.UCM_CONFIG_FILE` | 指向 `/workspace/ucm_config_example.yaml`。 |
+
 </div>
 
 <div class="ucm-variant" data-device="a3" data-version="0.32.0rc1" markdown>
@@ -2720,6 +2764,17 @@ python /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balanc
   --decoder-hosts $(printf "$D_IP %.0s" $(seq 1 "$D_N")) \
   --decoder-ports $(seq "$D_PORT0" $((D_PORT0 + D_N - 1)))
 ```
+
+Prefill 侧通过 `MultiConnector` 将 `UCMConnector` 与 `MooncakeConnectorV2` 串联，Decode 侧不感知 UCM。4.2 的请求统一走 `<PROXY_IP>:8081` 的代理。
+
+| 字段 | 作用 |
+| --- | --- |
+| `kv_connector` | Prefill 侧选择 `MultiConnector`；Decode 侧保持 `MooncakeConnectorV2`。 |
+| `kv_connector_extra_config.connectors[0]` | 官方 `MooncakeConnectorV2` 生产者条目，保持不变。 |
+| `kv_connector_extra_config.connectors[1].kv_connector` | 选择 `UCMConnector`。 |
+| `kv_connector_extra_config.connectors[1].kv_connector_module_path` | 指定 Connector 模块：`ucm.integration.vllm.ucm_connector`。 |
+| `kv_connector_extra_config.connectors[1].kv_role` | `kv_both` 同时启用缓存加载和保存。 |
+| `kv_connector_extra_config.connectors[1].kv_connector_extra_config.UCM_CONFIG_FILE` | 指向 `/workspace/ucm_config_example.yaml`。 |
 
 </div>
 
@@ -2983,6 +3038,17 @@ python3 /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balan
   --decoder-ports $(seq "$D_PORT0" $((D_PORT0 + D_N - 1)))
 ```
 
+Prefill 侧通过 `MultiConnector` 将 `UCMConnector` 与 `MooncakeConnectorV2` 串联，Decode 侧不感知 UCM。4.2 的请求统一走 `<PROXY_IP>:8081` 的代理。
+
+| 字段 | 作用 |
+| --- | --- |
+| `kv_connector` | Prefill 侧选择 `MultiConnector`；Decode 侧保持 `MooncakeConnectorV2`。 |
+| `kv_connector_extra_config.connectors[0]` | 官方 `MooncakeConnectorV2` 生产者条目，保持不变。 |
+| `kv_connector_extra_config.connectors[1].kv_connector` | 选择 `UCMConnector`。 |
+| `kv_connector_extra_config.connectors[1].kv_connector_module_path` | 指定 Connector 模块：`ucm.integration.vllm.ucm_connector`。 |
+| `kv_connector_extra_config.connectors[1].kv_role` | `kv_both` 同时启用缓存加载和保存。 |
+| `kv_connector_extra_config.connectors[1].kv_connector_extra_config.UCM_CONFIG_FILE` | 指向 `/workspace/ucm_config_example.yaml`。 |
+
 </div>
 
 <div class="ucm-variant" data-device="a5" data-version="0.30.0" markdown>
@@ -3217,6 +3283,17 @@ python /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balanc
         "$D0_IP" "$D0_IP" "$D0_IP" "$D0_IP" \
     --decoder-ports 8000 8001 8002 8003 8004 8005 8006 8007
 ```
+
+Prefill 侧通过 `MultiConnector` 将 `UCMConnector` 与 `MooncakeConnectorV2` 串联，Decode 侧不感知 UCM。4.2 的请求统一走 `<PROXY_IP>:8000` 的代理。
+
+| 字段 | 作用 |
+| --- | --- |
+| `kv_connector` | Prefill 侧选择 `MultiConnector`；Decode 侧保持 `MooncakeConnectorV2`。 |
+| `kv_connector_extra_config.connectors[0]` | 官方 `MooncakeConnectorV2` 生产者条目，保持不变。 |
+| `kv_connector_extra_config.connectors[1].kv_connector` | 选择 `UCMConnector`。 |
+| `kv_connector_extra_config.connectors[1].kv_connector_module_path` | 指定 Connector 模块：`ucm.integration.vllm.ucm_connector`。 |
+| `kv_connector_extra_config.connectors[1].kv_role` | `kv_both` 同时启用缓存加载和保存。 |
+| `kv_connector_extra_config.connectors[1].kv_connector_extra_config.UCM_CONFIG_FILE` | 指向 `/workspace/ucm_config_example.yaml`。 |
 
 </div>
 
@@ -3478,6 +3555,17 @@ python /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balanc
     --decoder-ports 8000 8001 8002 8003 8004 8005 8006 8007
 ```
 
+Prefill 侧通过 `MultiConnector` 将 `UCMConnector` 与 `MooncakeConnectorV2` 串联，Decode 侧不感知 UCM。4.2 的请求统一走 `<PROXY_IP>:8000` 的代理。
+
+| 字段 | 作用 |
+| --- | --- |
+| `kv_connector` | Prefill 侧选择 `MultiConnector`；Decode 侧保持 `MooncakeConnectorV2`。 |
+| `kv_connector_extra_config.connectors[0]` | 官方 `MooncakeConnectorV2` 生产者条目，保持不变。 |
+| `kv_connector_extra_config.connectors[1].kv_connector` | 选择 `UCMConnector`。 |
+| `kv_connector_extra_config.connectors[1].kv_connector_module_path` | 指定 Connector 模块：`ucm.integration.vllm.ucm_connector`。 |
+| `kv_connector_extra_config.connectors[1].kv_role` | `kv_both` 同时启用缓存加载和保存。 |
+| `kv_connector_extra_config.connectors[1].kv_connector_extra_config.UCM_CONFIG_FILE` | 指向 `/workspace/ucm_config_example.yaml`。 |
+
 </div>
 
 <div class="ucm-variant" data-device="a5" data-version="0.34.0rc1,0.35.0rc1" markdown>
@@ -3733,6 +3821,17 @@ python3 /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balan
     --decoder-ports 8000 8001 8002 8003 8004 8005 8006 8007
 ```
 
+Prefill 侧通过 `MultiConnector` 将 `UCMConnector` 与 `MooncakeConnectorV2` 串联，Decode 侧不感知 UCM。4.2 的请求统一走 `<PROXY_IP>:8000` 的代理。
+
+| 字段 | 作用 |
+| --- | --- |
+| `kv_connector` | Prefill 侧选择 `MultiConnector`；Decode 侧保持 `MooncakeConnectorV2`。 |
+| `kv_connector_extra_config.connectors[0]` | 官方 `MooncakeConnectorV2` 生产者条目，保持不变。 |
+| `kv_connector_extra_config.connectors[1].kv_connector` | 选择 `UCMConnector`。 |
+| `kv_connector_extra_config.connectors[1].kv_connector_module_path` | 指定 Connector 模块：`ucm.integration.vllm.ucm_connector`。 |
+| `kv_connector_extra_config.connectors[1].kv_role` | `kv_both` 同时启用缓存加载和保存。 |
+| `kv_connector_extra_config.connectors[1].kv_connector_extra_config.UCM_CONFIG_FILE` | 指向 `/workspace/ucm_config_example.yaml`。 |
+
 </div>
 
 <div class="ucm-variant" data-device="h100" markdown>
@@ -3805,7 +3904,7 @@ curl --fail-with-body "$SERVICE_URL/v1/chat/completions" \
 
 </div>
 
-<div class="ucm-variant" data-device="a3" data-version="0.30.0,0.32.0rc1" markdown>
+<div class="ucm-variant" data-device="a3" markdown>
 
 服务就绪后，在**第二个宿主机终端**执行。4.1 用节点 API（`<NODE_IP>:7800`），4.2 用 Proxy（`<PROXY_IP>:8081`）：
 
@@ -3870,60 +3969,9 @@ curl --fail-with-body http://127.0.0.1:7800/v1/chat/completions \
 !!! note "v0.35 nightly 实测现象"
     UCM 可能提示尚无针对 vLLM 0.35.0 的专属补丁列表，并且对 `vllm-ascend` 包元数据的版本归一结果可能与源码版本不同。在本组合上 UCM 仍成功初始化 `UCMHybridLinearAttentionLayerWiseConnector`，并完成上述外部缓存复用。HugeTLB 内存不可用时 UCM 会回退到普通页并打印警告；共享缓存缓冲区可能因此需要容器具备足够内存。
 
-Prefill 侧通过 `MultiConnector` 将 `UCMConnector` 与 `MooncakeConnectorV2` 串联，Decode 侧不感知 UCM。3.2 的请求统一走 `<PROXY_IP>:8081` 的代理。
-
-| 字段 | 作用 |
-| --- | --- |
-| `kv_connector` | Prefill 侧选择 `MultiConnector`；Decode 侧保持 `MooncakeConnectorV2`。 |
-| `kv_connector_extra_config.connectors[0]` | 官方 `MooncakeConnectorV2` 生产者条目，保持不变。 |
-| `kv_connector_extra_config.connectors[1].kv_connector` | 选择 `UCMConnector`。 |
-| `kv_connector_extra_config.connectors[1].kv_connector_module_path` | 指定 Connector 模块：`ucm.integration.vllm.ucm_connector`。 |
-| `kv_connector_extra_config.connectors[1].kv_role` | `kv_both` 同时启用缓存加载和保存。 |
-| `kv_connector_extra_config.connectors[1].kv_connector_extra_config.UCM_CONFIG_FILE` | 指向 `/workspace/ucm_config_example.yaml`。 |
-
 </div>
 
-<div class="ucm-variant" data-device="a3" data-version="0.34.0rc1" markdown>
-
-服务就绪后，在**第二个宿主机终端**执行。4.1 用节点 API（`<NODE_IP>:7800`），4.2 用 Proxy（`<PROXY_IP>:8081`）：
-
-```bash
-# 4.1: <NODE_IP>:7800    4.2: <PROXY_IP>:8081
-export SERVICE_URL="http://<HOST>:<PORT>"
-
-curl --fail "$SERVICE_URL/v1/models"
-
-curl --fail-with-body "$SERVICE_URL/v1/chat/completions" \
-    -H 'Content-Type: application/json' \
-    -d '{
-        "model": "glm",
-        "messages": [
-            {
-                "role": "user",
-                "content": "Explain the role of KV cache in large language model inference."
-            }
-        ],
-        "max_completion_tokens": 1024,
-        "temperature": 0
-    }'
-```
-
-返回 HTTP 200，模型列表包含 `glm`，且响应中带有 `choices` 字段。
-
-Prefill 侧通过 `MultiConnector` 将 `UCMConnector` 与 `MooncakeConnectorV2` 串联，Decode 侧不感知 UCM。3.2 的请求统一走 `<PROXY_IP>:8081` 的代理。
-
-| 字段 | 作用 |
-| --- | --- |
-| `kv_connector` | Prefill 侧选择 `MultiConnector`；Decode 侧保持 `MooncakeConnectorV2`。 |
-| `kv_connector_extra_config.connectors[0]` | 官方 `MooncakeConnectorV2` 生产者条目，保持不变。 |
-| `kv_connector_extra_config.connectors[1].kv_connector` | 选择 `UCMConnector`。 |
-| `kv_connector_extra_config.connectors[1].kv_connector_module_path` | 指定 Connector 模块：`ucm.integration.vllm.ucm_connector`。 |
-| `kv_connector_extra_config.connectors[1].kv_role` | `kv_both` 同时启用缓存加载和保存。 |
-| `kv_connector_extra_config.connectors[1].kv_connector_extra_config.UCM_CONFIG_FILE` | 指向 `/workspace/ucm_config_example.yaml`。 |
-
-</div>
-
-<div class="ucm-variant" data-device="a5" data-version="0.30.0,0.32.0rc1,0.34.0rc1" markdown>
+<div class="ucm-variant" data-device="a5" markdown>
 
 服务就绪后，在**第二个宿主机终端**执行。4.1 用节点 API（`<NODE_IP>:7800`），4.2 用 Proxy（`<PROXY_IP>:8000`）：
 
@@ -3949,46 +3997,6 @@ curl --fail-with-body "$SERVICE_URL/v1/chat/completions" \
 ```
 
 返回 HTTP 200，模型列表包含 `glm`，且响应中带有 `choices` 字段。
-
-</div>
-
-<div class="ucm-variant" data-device="a5" data-version="0.35.0rc1" markdown>
-
-服务就绪后，在**第二个宿主机终端**执行。4.1 用节点 API（`<NODE_IP>:7800`），4.2 用 Proxy（`<PROXY_IP>:8000`）：
-
-```bash
-# 4.1: <NODE_IP>:7800    4.2: <PROXY_IP>:8000
-export SERVICE_URL="http://<HOST>:<PORT>"
-
-curl --fail "$SERVICE_URL/v1/models"
-
-curl --fail-with-body "$SERVICE_URL/v1/chat/completions" \
-    -H 'Content-Type: application/json' \
-    -d '{
-        "model": "glm",
-        "messages": [
-            {
-                "role": "user",
-                "content": "Explain the role of KV cache in large language model inference."
-            }
-        ],
-        "max_completion_tokens": 1024,
-        "temperature": 0
-    }'
-```
-
-返回 HTTP 200，模型列表包含 `glm`，且响应中带有 `choices` 字段。
-
-Prefill 侧通过 `MultiConnector` 将 `UCMConnector` 与 `MooncakeConnectorV2` 串联，Decode 侧不感知 UCM。3.2 的请求统一走 `<PROXY_IP>:8000` 的代理。
-
-| 字段 | 作用 |
-| --- | --- |
-| `kv_connector` | Prefill 侧选择 `MultiConnector`；Decode 侧保持 `MooncakeConnectorV2`。 |
-| `kv_connector_extra_config.connectors[0]` | 官方 `MooncakeConnectorV2` 生产者条目，保持不变。 |
-| `kv_connector_extra_config.connectors[1].kv_connector` | 选择 `UCMConnector`。 |
-| `kv_connector_extra_config.connectors[1].kv_connector_module_path` | 指定 Connector 模块：`ucm.integration.vllm.ucm_connector`。 |
-| `kv_connector_extra_config.connectors[1].kv_role` | `kv_both` 同时启用缓存加载和保存。 |
-| `kv_connector_extra_config.connectors[1].kv_connector_extra_config.UCM_CONFIG_FILE` | 指向 `/workspace/ucm_config_example.yaml`。 |
 
 </div>
 

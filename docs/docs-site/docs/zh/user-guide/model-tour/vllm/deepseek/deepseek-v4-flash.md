@@ -245,7 +245,7 @@ docker run --rm -it \
 
 <div class="ucm-variant" data-device="h100" markdown>
 
-本教程使用预构建 Docker 镜像，在 8 × NVIDIA H100 80GB 上通过 vLLM 0.35.0 部署 [DeepSeek-V4-Flash-0731](https://www.modelscope.cn/models/deepseek-ai/DeepSeek-V4-Flash-0731) 并接入 UCM。
+本教程使用预构建 Docker 镜像，在 8 × NVIDIA H100 80GB 上通过 vLLM 部署 [DeepSeek-V4-Flash-0731](https://www.modelscope.cn/models/deepseek-ai/DeepSeek-V4-Flash-0731) 并接入 UCM。
 
 将 `MODEL_PATH` 设为本地模型目录，从[快速开始](../../../quick_start/index.md#vllm)复制支持该模型和 H100 的 CUDA **UCM 镜像**地址到 `IMAGE`，在**宿主机**执行：
 

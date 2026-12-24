@@ -638,7 +638,7 @@ This command requires [Ascend Docker Runtime](https://docs.vllm.ai/projects/asce
 
 <div class="ucm-variant" data-device="h100" markdown>
 
-Deploy `GLM-5.3-Flash` with UCM on vLLM 0.35.0 using a prebuilt Docker image on 8 × NVIDIA H100 80GB.
+Deploy `GLM-5.3-Flash` with UCM on vLLM using a prebuilt Docker image on 8 × NVIDIA H100 80GB.
 
 Set `MODEL_PATH` to the local model directory and copy a CUDA **UCM image** reference supporting this model and H100 from [Quickstart](../../../quick_start/index.md#vllm) into `IMAGE`. Run on the **host**:
 
@@ -793,7 +793,7 @@ For parameter definitions, see [Configuration Parameters](../../../../reference/
 
 <div class="ucm-variant" data-device="a2" data-version="0.30.0" markdown>
 
-The commands below follow the official GLM-5.3-Flash tutorial of that version; UCM only adds the `ENABLE_UCM_PATCH` variables and the `--kv-transfer-config` block. 3.1 is the non-disaggregated deployment, 4.2 is PD disaggregation with UCM chained on the Prefill side only.
+The commands below follow the official GLM-5.3-Flash tutorial of that version; UCM only adds the `ENABLE_UCM_PATCH` variables and the `--kv-transfer-config` block. 4.1 is the non-disaggregated deployment, 4.2 is PD disaggregation with UCM chained on the Prefill side only.
 
 ### 4.1 Mixed Prefill/Decode
 
@@ -1221,11 +1221,22 @@ python /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balanc
   --decoder-ports 9900 9901 9902 9903 9900 9901 9902 9903
 ```
 
+The Prefill `kv-transfer-config` chains `UCMConnector` with `MooncakeConnectorV2` through `MultiConnector`; the Decode side stays unaware of UCM. In 4.2 requests go through the proxy at `<PROXY_IP>:8081`.
+
+| Field | Purpose |
+| --- | --- |
+| `kv_connector` | Selects `MultiConnector` on Prefill; Decode keeps `MooncakeConnectorV2`. |
+| `kv_connector_extra_config.connectors[0]` | The official `MooncakeConnectorV2` producer entry, unchanged. |
+| `kv_connector_extra_config.connectors[1].kv_connector` | Selects `UCMConnector`. |
+| `kv_connector_extra_config.connectors[1].kv_connector_module_path` | Specifies the connector module: `ucm.integration.vllm.ucm_connector`. |
+| `kv_connector_extra_config.connectors[1].kv_role` | `kv_both` enables both cache loading and saving. |
+| `kv_connector_extra_config.connectors[1].kv_connector_extra_config.UCM_CONFIG_FILE` | Points to `/workspace/ucm_config_example.yaml`. |
+
 </div>
 
 <div class="ucm-variant" data-device="a2" data-version="0.32.0rc1" markdown>
 
-The commands below follow the official GLM-5.3-Flash tutorial of that version; UCM only adds the `ENABLE_UCM_PATCH` variables and the `--kv-transfer-config` block. 3.1 is the non-disaggregated deployment, 4.2 is PD disaggregation with UCM chained on the Prefill side only.
+The commands below follow the official GLM-5.3-Flash tutorial of that version; UCM only adds the `ENABLE_UCM_PATCH` variables and the `--kv-transfer-config` block. 4.1 is the non-disaggregated deployment, 4.2 is PD disaggregation with UCM chained on the Prefill side only.
 
 ### 4.1 Mixed Prefill/Decode
 
@@ -1665,11 +1676,22 @@ python /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balanc
   --decoder-ports 9900 9901 9902 9903 9900 9901 9902 9903
 ```
 
+The Prefill `kv-transfer-config` chains `UCMConnector` with `MooncakeConnectorV2` through `MultiConnector`; the Decode side stays unaware of UCM. In 4.2 requests go through the proxy at `<PROXY_IP>:8081`.
+
+| Field | Purpose |
+| --- | --- |
+| `kv_connector` | Selects `MultiConnector` on Prefill; Decode keeps `MooncakeConnectorV2`. |
+| `kv_connector_extra_config.connectors[0]` | The official `MooncakeConnectorV2` producer entry, unchanged. |
+| `kv_connector_extra_config.connectors[1].kv_connector` | Selects `UCMConnector`. |
+| `kv_connector_extra_config.connectors[1].kv_connector_module_path` | Specifies the connector module: `ucm.integration.vllm.ucm_connector`. |
+| `kv_connector_extra_config.connectors[1].kv_role` | `kv_both` enables both cache loading and saving. |
+| `kv_connector_extra_config.connectors[1].kv_connector_extra_config.UCM_CONFIG_FILE` | Points to `/workspace/ucm_config_example.yaml`. |
+
 </div>
 
 <div class="ucm-variant" data-device="a2" data-version="0.34.0rc1" markdown>
 
-The commands below follow the official GLM-5.3-Flash tutorial of that version; UCM only adds the `ENABLE_UCM_PATCH` variables and the `--kv-transfer-config` block. 3.1 is the non-disaggregated deployment, 4.2 is PD disaggregation with UCM chained on the Prefill side only.
+The commands below follow the official GLM-5.3-Flash tutorial of that version; UCM only adds the `ENABLE_UCM_PATCH` variables and the `--kv-transfer-config` block. 4.1 is the non-disaggregated deployment, 4.2 is PD disaggregation with UCM chained on the Prefill side only.
 
 ### 4.1 Mixed Prefill/Decode
 
@@ -2109,6 +2131,17 @@ python3 /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balan
   --decoder-ports 9900 9901 9902 9903 9900 9901 9902 9903
 ```
 
+The Prefill `kv-transfer-config` chains `UCMConnector` with `MooncakeConnectorV2` through `MultiConnector`; the Decode side stays unaware of UCM. In 4.2 requests go through the proxy at `<PROXY_IP>:8081`.
+
+| Field | Purpose |
+| --- | --- |
+| `kv_connector` | Selects `MultiConnector` on Prefill; Decode keeps `MooncakeConnectorV2`. |
+| `kv_connector_extra_config.connectors[0]` | The official `MooncakeConnectorV2` producer entry, unchanged. |
+| `kv_connector_extra_config.connectors[1].kv_connector` | Selects `UCMConnector`. |
+| `kv_connector_extra_config.connectors[1].kv_connector_module_path` | Specifies the connector module: `ucm.integration.vllm.ucm_connector`. |
+| `kv_connector_extra_config.connectors[1].kv_role` | `kv_both` enables both cache loading and saving. |
+| `kv_connector_extra_config.connectors[1].kv_connector_extra_config.UCM_CONFIG_FILE` | Points to `/workspace/ucm_config_example.yaml`. |
+
 </div>
 
 <div class="ucm-variant" data-device="a2" data-version="0.35.0rc1" markdown>
@@ -2229,7 +2262,7 @@ Run **inside the container**:
 
 <div class="ucm-variant" data-device="a3" data-version="0.30.0" markdown>
 
-The commands below follow the official GLM-5.3-Flash tutorial of that version; UCM only adds the `ENABLE_UCM_PATCH` variables and the `--kv-transfer-config` block. 3.1 is the non-disaggregated deployment, 4.2 is PD disaggregation with UCM chained on the Prefill side only.
+The commands below follow the official GLM-5.3-Flash tutorial of that version; UCM only adds the `ENABLE_UCM_PATCH` variables and the `--kv-transfer-config` block. 4.1 is the non-disaggregated deployment, 4.2 is PD disaggregation with UCM chained on the Prefill side only.
 
 ### 4.1 Mixed Prefill/Decode
 
@@ -2471,11 +2504,22 @@ python /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balanc
   --decoder-ports $(seq "$D_PORT0" $((D_PORT0 + D_N - 1)))
 ```
 
+The Prefill `kv-transfer-config` chains `UCMConnector` with `MooncakeConnectorV2` through `MultiConnector`; the Decode side stays unaware of UCM. In 4.2 requests go through the proxy at `<PROXY_IP>:8081`.
+
+| Field | Purpose |
+| --- | --- |
+| `kv_connector` | Selects `MultiConnector` on Prefill; Decode keeps `MooncakeConnectorV2`. |
+| `kv_connector_extra_config.connectors[0]` | The official `MooncakeConnectorV2` producer entry, unchanged. |
+| `kv_connector_extra_config.connectors[1].kv_connector` | Selects `UCMConnector`. |
+| `kv_connector_extra_config.connectors[1].kv_connector_module_path` | Specifies the connector module: `ucm.integration.vllm.ucm_connector`. |
+| `kv_connector_extra_config.connectors[1].kv_role` | `kv_both` enables both cache loading and saving. |
+| `kv_connector_extra_config.connectors[1].kv_connector_extra_config.UCM_CONFIG_FILE` | Points to `/workspace/ucm_config_example.yaml`. |
+
 </div>
 
 <div class="ucm-variant" data-device="a3" data-version="0.32.0rc1" markdown>
 
-The commands below follow the official GLM-5.3-Flash tutorial of that version; UCM only adds the `ENABLE_UCM_PATCH` variables and the `--kv-transfer-config` block. 3.1 is the non-disaggregated deployment, 4.2 is PD disaggregation with UCM chained on the Prefill side only.
+The commands below follow the official GLM-5.3-Flash tutorial of that version; UCM only adds the `ENABLE_UCM_PATCH` variables and the `--kv-transfer-config` block. 4.1 is the non-disaggregated deployment, 4.2 is PD disaggregation with UCM chained on the Prefill side only.
 
 ### 4.1 Mixed Prefill/Decode
 
@@ -2721,11 +2765,22 @@ python /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balanc
   --decoder-ports $(seq "$D_PORT0" $((D_PORT0 + D_N - 1)))
 ```
 
+The Prefill `kv-transfer-config` chains `UCMConnector` with `MooncakeConnectorV2` through `MultiConnector`; the Decode side stays unaware of UCM. In 4.2 requests go through the proxy at `<PROXY_IP>:8081`.
+
+| Field | Purpose |
+| --- | --- |
+| `kv_connector` | Selects `MultiConnector` on Prefill; Decode keeps `MooncakeConnectorV2`. |
+| `kv_connector_extra_config.connectors[0]` | The official `MooncakeConnectorV2` producer entry, unchanged. |
+| `kv_connector_extra_config.connectors[1].kv_connector` | Selects `UCMConnector`. |
+| `kv_connector_extra_config.connectors[1].kv_connector_module_path` | Specifies the connector module: `ucm.integration.vllm.ucm_connector`. |
+| `kv_connector_extra_config.connectors[1].kv_role` | `kv_both` enables both cache loading and saving. |
+| `kv_connector_extra_config.connectors[1].kv_connector_extra_config.UCM_CONFIG_FILE` | Points to `/workspace/ucm_config_example.yaml`. |
+
 </div>
 
 <div class="ucm-variant" data-device="a3" data-version="0.34.0rc1" markdown>
 
-The commands below follow the official GLM-5.3-Flash tutorial of that version; UCM only adds the `ENABLE_UCM_PATCH` variables and the `--kv-transfer-config` block. 3.1 is the non-disaggregated deployment, 4.2 is PD disaggregation with UCM chained on the Prefill side only.
+The commands below follow the official GLM-5.3-Flash tutorial of that version; UCM only adds the `ENABLE_UCM_PATCH` variables and the `--kv-transfer-config` block. 4.1 is the non-disaggregated deployment, 4.2 is PD disaggregation with UCM chained on the Prefill side only.
 
 ### 4.1 Mixed Prefill/Decode
 
@@ -2983,11 +3038,22 @@ python3 /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balan
   --decoder-ports $(seq "$D_PORT0" $((D_PORT0 + D_N - 1)))
 ```
 
+The Prefill `kv-transfer-config` chains `UCMConnector` with `MooncakeConnectorV2` through `MultiConnector`; the Decode side stays unaware of UCM. In 4.2 requests go through the proxy at `<PROXY_IP>:8081`.
+
+| Field | Purpose |
+| --- | --- |
+| `kv_connector` | Selects `MultiConnector` on Prefill; Decode keeps `MooncakeConnectorV2`. |
+| `kv_connector_extra_config.connectors[0]` | The official `MooncakeConnectorV2` producer entry, unchanged. |
+| `kv_connector_extra_config.connectors[1].kv_connector` | Selects `UCMConnector`. |
+| `kv_connector_extra_config.connectors[1].kv_connector_module_path` | Specifies the connector module: `ucm.integration.vllm.ucm_connector`. |
+| `kv_connector_extra_config.connectors[1].kv_role` | `kv_both` enables both cache loading and saving. |
+| `kv_connector_extra_config.connectors[1].kv_connector_extra_config.UCM_CONFIG_FILE` | Points to `/workspace/ucm_config_example.yaml`. |
+
 </div>
 
 <div class="ucm-variant" data-device="a5" data-version="0.30.0" markdown>
 
-The commands below follow the official GLM-5.3-Flash tutorial of that version; UCM only adds the `ENABLE_UCM_PATCH` variables and the `--kv-transfer-config` block. 3.1 is the non-disaggregated deployment, 4.2 is PD disaggregation with UCM chained on the Prefill side only.
+The commands below follow the official GLM-5.3-Flash tutorial of that version; UCM only adds the `ENABLE_UCM_PATCH` variables and the `--kv-transfer-config` block. 4.1 is the non-disaggregated deployment, 4.2 is PD disaggregation with UCM chained on the Prefill side only.
 
 ### 4.1 Mixed Prefill/Decode
 
@@ -3218,11 +3284,22 @@ python /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balanc
     --decoder-ports 8000 8001 8002 8003 8004 8005 8006 8007
 ```
 
+The Prefill `kv-transfer-config` chains `UCMConnector` with `MooncakeConnectorV2` through `MultiConnector`; the Decode side stays unaware of UCM. In 4.2 requests go through the proxy at `<PROXY_IP>:8000`.
+
+| Field | Purpose |
+| --- | --- |
+| `kv_connector` | Selects `MultiConnector` on Prefill; Decode keeps `MooncakeConnectorV2`. |
+| `kv_connector_extra_config.connectors[0]` | The official `MooncakeConnectorV2` producer entry, unchanged. |
+| `kv_connector_extra_config.connectors[1].kv_connector` | Selects `UCMConnector`. |
+| `kv_connector_extra_config.connectors[1].kv_connector_module_path` | Specifies the connector module: `ucm.integration.vllm.ucm_connector`. |
+| `kv_connector_extra_config.connectors[1].kv_role` | `kv_both` enables both cache loading and saving. |
+| `kv_connector_extra_config.connectors[1].kv_connector_extra_config.UCM_CONFIG_FILE` | Points to `/workspace/ucm_config_example.yaml`. |
+
 </div>
 
 <div class="ucm-variant" data-device="a5" data-version="0.32.0rc1" markdown>
 
-The commands below follow the official GLM-5.3-Flash tutorial of that version; UCM only adds the `ENABLE_UCM_PATCH` variables and the `--kv-transfer-config` block. 3.1 is the non-disaggregated deployment, 4.2 is PD disaggregation with UCM chained on the Prefill side only.
+The commands below follow the official GLM-5.3-Flash tutorial of that version; UCM only adds the `ENABLE_UCM_PATCH` variables and the `--kv-transfer-config` block. 4.1 is the non-disaggregated deployment, 4.2 is PD disaggregation with UCM chained on the Prefill side only.
 
 ### 4.1 Mixed Prefill/Decode
 
@@ -3478,11 +3555,22 @@ python /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balanc
     --decoder-ports 8000 8001 8002 8003 8004 8005 8006 8007
 ```
 
+The Prefill `kv-transfer-config` chains `UCMConnector` with `MooncakeConnectorV2` through `MultiConnector`; the Decode side stays unaware of UCM. In 4.2 requests go through the proxy at `<PROXY_IP>:8000`.
+
+| Field | Purpose |
+| --- | --- |
+| `kv_connector` | Selects `MultiConnector` on Prefill; Decode keeps `MooncakeConnectorV2`. |
+| `kv_connector_extra_config.connectors[0]` | The official `MooncakeConnectorV2` producer entry, unchanged. |
+| `kv_connector_extra_config.connectors[1].kv_connector` | Selects `UCMConnector`. |
+| `kv_connector_extra_config.connectors[1].kv_connector_module_path` | Specifies the connector module: `ucm.integration.vllm.ucm_connector`. |
+| `kv_connector_extra_config.connectors[1].kv_role` | `kv_both` enables both cache loading and saving. |
+| `kv_connector_extra_config.connectors[1].kv_connector_extra_config.UCM_CONFIG_FILE` | Points to `/workspace/ucm_config_example.yaml`. |
+
 </div>
 
 <div class="ucm-variant" data-device="a5" data-version="0.34.0rc1,0.35.0rc1" markdown>
 
-The commands below follow the official GLM-5.3-Flash tutorial of that version; UCM only adds the `ENABLE_UCM_PATCH` variables and the `--kv-transfer-config` block. 3.1 is the non-disaggregated deployment, 4.2 is PD disaggregation with UCM chained on the Prefill side only.
+The commands below follow the official GLM-5.3-Flash tutorial of that version; UCM only adds the `ENABLE_UCM_PATCH` variables and the `--kv-transfer-config` block. 4.1 is the non-disaggregated deployment, 4.2 is PD disaggregation with UCM chained on the Prefill side only.
 
 ### 4.1 Mixed Prefill/Decode
 
@@ -3733,6 +3821,17 @@ python3 /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balan
     --decoder-ports 8000 8001 8002 8003 8004 8005 8006 8007
 ```
 
+The Prefill `kv-transfer-config` chains `UCMConnector` with `MooncakeConnectorV2` through `MultiConnector`; the Decode side stays unaware of UCM. In 4.2 requests go through the proxy at `<PROXY_IP>:8000`.
+
+| Field | Purpose |
+| --- | --- |
+| `kv_connector` | Selects `MultiConnector` on Prefill; Decode keeps `MooncakeConnectorV2`. |
+| `kv_connector_extra_config.connectors[0]` | The official `MooncakeConnectorV2` producer entry, unchanged. |
+| `kv_connector_extra_config.connectors[1].kv_connector` | Selects `UCMConnector`. |
+| `kv_connector_extra_config.connectors[1].kv_connector_module_path` | Specifies the connector module: `ucm.integration.vllm.ucm_connector`. |
+| `kv_connector_extra_config.connectors[1].kv_role` | `kv_both` enables both cache loading and saving. |
+| `kv_connector_extra_config.connectors[1].kv_connector_extra_config.UCM_CONFIG_FILE` | Points to `/workspace/ucm_config_example.yaml`. |
+
 </div>
 
 <div class="ucm-variant" data-device="h100" markdown>
@@ -3778,7 +3877,7 @@ vllm serve /mnt/model/GLM-5.3-Flash \
 
 <div class="ucm-variant" data-device="a2" data-version="0.30.0,0.32.0rc1,0.34.0rc1" markdown>
 
-Once the service is ready, open a **second host terminal**. For 3.1 use the node API (`<NODE_IP>:7800`); for 4.2 use the proxy (`<PROXY_IP>:8081`):
+Once the service is ready, open a **second host terminal**. For 4.1 use the node API (`<NODE_IP>:7800`); for 4.2 use the proxy (`<PROXY_IP>:8081`):
 
 ```bash
 # 4.1: <NODE_IP>:7800    4.2: <PROXY_IP>:8081
@@ -3805,9 +3904,9 @@ Expect HTTP 200, `glm` in the model list, and a chat completion response contain
 
 </div>
 
-<div class="ucm-variant" data-device="a3" data-version="0.30.0,0.32.0rc1" markdown>
+<div class="ucm-variant" data-device="a3" markdown>
 
-Once the service is ready, open a **second host terminal**. For 3.1 use the node API (`<NODE_IP>:7800`); for 4.2 use the proxy (`<PROXY_IP>:8081`):
+Once the service is ready, open a **second host terminal**. For 4.1 use the node API (`<NODE_IP>:7800`); for 4.2 use the proxy (`<PROXY_IP>:8081`):
 
 ```bash
 # 4.1: <NODE_IP>:7800    4.2: <PROXY_IP>:8081
@@ -3870,62 +3969,11 @@ The Connector v1 recipe above was verified end-to-end on a single Atlas 800 A2 n
 !!! note "Observed behavior on v0.35 nightly"
     UCM may log that no version-specific patch list exists for vLLM 0.35.0 and may normalize the `vllm-ascend` package metadata differently from the source revision. On this stack, UCM still initialized `UCMHybridLinearAttentionLayerWiseConnector` and completed external cache reuse as reported above. When HugeTLB memory is unavailable, UCM falls back to base pages with non-fatal warnings; ensure the container has sufficient host memory for the shared cache buffer.
 
-The Prefill `kv-transfer-config` chains `UCMConnector` with `MooncakeConnectorV2` through `MultiConnector`; the Decode side stays unaware of UCM. In 3.2 requests go through the proxy at `<PROXY_IP>:8081`.
-
-| Field | Purpose |
-| --- | --- |
-| `kv_connector` | Selects `MultiConnector` on Prefill; Decode keeps `MooncakeConnectorV2`. |
-| `kv_connector_extra_config.connectors[0]` | The official `MooncakeConnectorV2` producer entry, unchanged. |
-| `kv_connector_extra_config.connectors[1].kv_connector` | Selects `UCMConnector`. |
-| `kv_connector_extra_config.connectors[1].kv_connector_module_path` | Specifies the connector module: `ucm.integration.vllm.ucm_connector`. |
-| `kv_connector_extra_config.connectors[1].kv_role` | `kv_both` enables both cache loading and saving. |
-| `kv_connector_extra_config.connectors[1].kv_connector_extra_config.UCM_CONFIG_FILE` | Points to `/workspace/ucm_config_example.yaml`. |
-
 </div>
 
-<div class="ucm-variant" data-device="a3" data-version="0.34.0rc1" markdown>
+<div class="ucm-variant" data-device="a5" markdown>
 
-Once the service is ready, open a **second host terminal**. For 3.1 use the node API (`<NODE_IP>:7800`); for 4.2 use the proxy (`<PROXY_IP>:8081`):
-
-```bash
-# 4.1: <NODE_IP>:7800    4.2: <PROXY_IP>:8081
-export SERVICE_URL="http://<HOST>:<PORT>"
-
-curl --fail "$SERVICE_URL/v1/models"
-
-curl --fail-with-body "$SERVICE_URL/v1/chat/completions" \
-    -H 'Content-Type: application/json' \
-    -d '{
-        "model": "glm",
-        "messages": [
-            {
-                "role": "user",
-                "content": "Explain the role of KV cache in large language model inference."
-            }
-        ],
-        "max_completion_tokens": 1024,
-        "temperature": 0
-    }'
-```
-
-Expect HTTP 200, `glm` in the model list, and a chat completion response containing the `choices` field.
-
-The Prefill `kv-transfer-config` chains `UCMConnector` with `MooncakeConnectorV2` through `MultiConnector`; the Decode side stays unaware of UCM. In 3.2 requests go through the proxy at `<PROXY_IP>:8081`.
-
-| Field | Purpose |
-| --- | --- |
-| `kv_connector` | Selects `MultiConnector` on Prefill; Decode keeps `MooncakeConnectorV2`. |
-| `kv_connector_extra_config.connectors[0]` | The official `MooncakeConnectorV2` producer entry, unchanged. |
-| `kv_connector_extra_config.connectors[1].kv_connector` | Selects `UCMConnector`. |
-| `kv_connector_extra_config.connectors[1].kv_connector_module_path` | Specifies the connector module: `ucm.integration.vllm.ucm_connector`. |
-| `kv_connector_extra_config.connectors[1].kv_role` | `kv_both` enables both cache loading and saving. |
-| `kv_connector_extra_config.connectors[1].kv_connector_extra_config.UCM_CONFIG_FILE` | Points to `/workspace/ucm_config_example.yaml`. |
-
-</div>
-
-<div class="ucm-variant" data-device="a5" data-version="0.30.0,0.32.0rc1,0.34.0rc1" markdown>
-
-Once the service is ready, open a **second host terminal**. For 3.1 use the node API (`<NODE_IP>:7800`); for 4.2 use the proxy (`<PROXY_IP>:8000`):
+Once the service is ready, open a **second host terminal**. For 4.1 use the node API (`<NODE_IP>:7800`); for 4.2 use the proxy (`<PROXY_IP>:8000`):
 
 ```bash
 # 4.1: <NODE_IP>:7800    4.2: <PROXY_IP>:8000
@@ -3949,46 +3997,6 @@ curl --fail-with-body "$SERVICE_URL/v1/chat/completions" \
 ```
 
 Expect HTTP 200, `glm` in the model list, and a chat completion response containing the `choices` field.
-
-</div>
-
-<div class="ucm-variant" data-device="a5" data-version="0.35.0rc1" markdown>
-
-Once the service is ready, open a **second host terminal**. For 3.1 use the node API (`<NODE_IP>:7800`); for 4.2 use the proxy (`<PROXY_IP>:8000`):
-
-```bash
-# 4.1: <NODE_IP>:7800    4.2: <PROXY_IP>:8000
-export SERVICE_URL="http://<HOST>:<PORT>"
-
-curl --fail "$SERVICE_URL/v1/models"
-
-curl --fail-with-body "$SERVICE_URL/v1/chat/completions" \
-    -H 'Content-Type: application/json' \
-    -d '{
-        "model": "glm",
-        "messages": [
-            {
-                "role": "user",
-                "content": "Explain the role of KV cache in large language model inference."
-            }
-        ],
-        "max_completion_tokens": 1024,
-        "temperature": 0
-    }'
-```
-
-Expect HTTP 200, `glm` in the model list, and a chat completion response containing the `choices` field.
-
-The Prefill `kv-transfer-config` chains `UCMConnector` with `MooncakeConnectorV2` through `MultiConnector`; the Decode side stays unaware of UCM. In 3.2 requests go through the proxy at `<PROXY_IP>:8000`.
-
-| Field | Purpose |
-| --- | --- |
-| `kv_connector` | Selects `MultiConnector` on Prefill; Decode keeps `MooncakeConnectorV2`. |
-| `kv_connector_extra_config.connectors[0]` | The official `MooncakeConnectorV2` producer entry, unchanged. |
-| `kv_connector_extra_config.connectors[1].kv_connector` | Selects `UCMConnector`. |
-| `kv_connector_extra_config.connectors[1].kv_connector_module_path` | Specifies the connector module: `ucm.integration.vllm.ucm_connector`. |
-| `kv_connector_extra_config.connectors[1].kv_role` | `kv_both` enables both cache loading and saving. |
-| `kv_connector_extra_config.connectors[1].kv_connector_extra_config.UCM_CONFIG_FILE` | Points to `/workspace/ucm_config_example.yaml`. |
 
 </div>
 

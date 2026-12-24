@@ -24,6 +24,21 @@
   font-size: clamp(0.56rem, 0.85vw, 0.64rem);
 }
 
+body:has(.ucm-model-selector) .md-top {
+  position: fixed !important;
+  inset-block-start: auto !important;
+  top: auto !important;
+  inset-block-end: 1.5rem !important;
+  bottom: 1.5rem !important;
+  inset-inline-start: auto !important;
+  left: auto !important;
+  inset-inline-end: 1.5rem !important;
+  right: 1.5rem !important;
+  margin: 0 !important;
+  height: auto !important;
+  width: auto !important;
+}
+
 [data-md-color-scheme="slate"] :is(.ucm-install, .ucm-matrix-filters, .ucm-model-selector) {
   --ucm-install-accent: #72d8ca;
 }
