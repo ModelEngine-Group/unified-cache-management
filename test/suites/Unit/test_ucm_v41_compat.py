@@ -1630,7 +1630,7 @@ class UCMV41CompatibilityTest(unittest.TestCase):
                     return min(prefix, len(keys) - 1)
 
                 @staticmethod
-                def lookup_on_reverse(_store, keys):
+                def lookup_on_reverse(_store, keys, *_args):
                     return min(reverse, len(keys) - 1)
 
             if request_meta is None:

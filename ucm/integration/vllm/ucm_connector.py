@@ -1734,6 +1734,8 @@ class UCMConnectorMetadata(KVConnectorMetadata):
     # Set when the scheduler holds a block-pool reference on recyclable blocks
     # this step dumps. Each worker reports the id once its dumps finish.
     dump_batch_id: Optional[int] = None
+    # Scheduler dump generation bound to this step's dump plan.
+    dump_generation: int = 0
 
 
 @dataclass
@@ -1791,6 +1793,19 @@ class UCMWorkerMetadata(KVConnectorWorkerMetadata):
     missing_blocks: set[bytes] = field(default_factory=set)
     dump_succeeded_blocks: set[bytes] = field(default_factory=set)
     dump_failed_blocks: set[bytes] = field(default_factory=set)
+    # Bad-dump reports carry writer, store, request, lookup key, and generation.
+    dump_owned_records: set[tuple[int, str, str, bytes, int]] = field(
+        default_factory=set
+    )
+    dump_success_records: set[tuple[int, str, str, bytes, int]] = field(
+        default_factory=set
+    )
+    dump_failure_records: set[tuple[int, str, str, bytes, int]] = field(
+        default_factory=set
+    )
+    load_failed_dump_blocks: set[tuple[int, str, str, bytes, int]] = field(
+        default_factory=set
+    )
     # Per-stage dump success while aggregating: a flat set cannot fold per stage.
     dump_succeeded_by_stage: dict[int, set[bytes]] = field(default_factory=dict)
     # Dump batch id -> number of workers that finished the batch's dumps.
@@ -1821,6 +1836,10 @@ class UCMWorkerMetadata(KVConnectorWorkerMetadata):
                 self.completed_dump_batches.get(dump_batch_id, 0) + num_reports
             )
         self.dump_failed_blocks.update(other.dump_failed_blocks)
+        self.dump_owned_records.update(other.dump_owned_records)
+        self.dump_success_records.update(other.dump_success_records)
+        self.dump_failure_records.update(other.dump_failure_records)
+        self.load_failed_dump_blocks.update(other.load_failed_dump_blocks)
         self.unhealthy_layers.update(other.unhealthy_layers)
         # Every PP stage reports the same keys (data is isolated by directory),
         # so each rule below spans all stages. Stages that dump disjoint keys
@@ -2729,6 +2748,15 @@ class UCMDirectConnector(KVConnectorBase_V1):
             ):
                 lookup_start_block_num = req_meta.total_hit_block_num - 1
                 resume_from_last_hit = True
+                skipped = ucm_block_ids[
+                    hbm_hit_block_num
+                    * self.cp_world_size : lookup_start_block_num
+                    * self.cp_world_size
+                ]
+                hidden = getattr(self._rank_consistency, "hidden_lookup_keys", None)
+                if skipped and hidden is not None and hidden(skipped):
+                    lookup_start_block_num = hbm_hit_block_num
+                    resume_from_last_hit = False
 
         external_block_ids = ucm_block_ids[
             lookup_start_block_num * self.cp_world_size :
@@ -3118,7 +3146,76 @@ class UCMDirectConnector(KVConnectorBase_V1):
             ),
         )
 
-        return UCMConnectorMetadata(requests_dispatch_meta, preempted_req_ids)
+        metadata = UCMConnectorMetadata(requests_dispatch_meta, preempted_req_ids)
+        remember = getattr(self, "_remember_dump_keys", None)
+        metadata.dump_generation = (
+            remember(requests_dispatch_meta) if remember is not None else 0
+        )
+        return metadata
+
+    def _dump_writer_id(self) -> int:
+        pp_rank = int(getattr(self, "pp_rank", 0) or 0)
+        tp_rank = int(
+            getattr(self, "_dump_tp_rank", getattr(self, "tp_rank", 0)) or 0
+        )
+        pcp_rank = int(getattr(self, "pcp_rank", 0) or 0)
+        dcp_rank = int(getattr(self, "dcp_rank", 0) or 0)
+        return (dcp_rank << 24) | (pp_rank << 16) | (pcp_rank << 8) | tp_rank
+
+    def _expand_dump_lookup_keys(
+        self, keys: list[bytes] | tuple[bytes, ...]
+    ) -> list[bytes]:
+        """HLA PP lookup queries each stage's re-keyed ids, so remember those."""
+        stage_hashers = getattr(self, "_stage_hashers", None) or {}
+        if not stage_hashers:
+            return list(keys)
+        expanded: list[bytes] = []
+        seen: set[bytes] = set()
+        for hasher in stage_hashers.values():
+            stage_keys = keys if hasher is None else [hasher(key) for key in keys]
+            for key in stage_keys:
+                if key in seen:
+                    continue
+                seen.add(key)
+                expanded.append(key)
+        return expanded
+
+    def _remember_dump_keys(self, requests_dispatch_meta: dict[str, Any]) -> int:
+        manager = getattr(self, "_rank_consistency", None)
+        generation = int(getattr(self, "_dump_generation", 0) or 0)
+        if manager is None:
+            return generation
+        window_group_ids = getattr(self, "window_group_ids", ())
+        wa_dump_block_wise = getattr(self, "wa_dump_block_wise", True)
+        pending_records: list[tuple[str, str, bytes]] = []
+        for request_id, dispatch_meta in requests_dispatch_meta.items():
+            dump_keys = getattr(dispatch_meta, "dump_keys", None)
+            if dump_keys is None:
+                dump_block_ids = getattr(dispatch_meta, "dump_block_ids", None)
+                dump_keys = dump_block_ids[0] if dump_block_ids else ()
+            if not dump_keys:
+                continue
+            dump_keys = self._expand_dump_lookup_keys(dump_keys)
+            if getattr(dispatch_meta, "dump_fa", True):
+                pending_records.extend(("FA", request_id, key) for key in dump_keys)
+            if window_group_ids and getattr(dispatch_meta, "dump_wa", False):
+                wa_block_wise = wa_dump_block_wise and not getattr(
+                    dispatch_meta, "dump_wa_tail_only", False
+                )
+                wa_keys = dump_keys if wa_block_wise else dump_keys[-1:]
+                pending_records.extend(("WA", request_id, key) for key in wa_keys)
+        if pending_records:
+            generation += 1
+            self._dump_generation = generation
+            remember = getattr(manager, "remember_dump_keys", None)
+            if remember is not None:
+                remember(
+                    {
+                        (store_kind, request_id, key, generation)
+                        for store_kind, request_id, key in pending_records
+                    }
+                )
+        return generation
 
     def _record_meta_preemptions(
         self,
@@ -3143,6 +3240,11 @@ class UCMDirectConnector(KVConnectorBase_V1):
         req_meta = self.requests_meta.pop(request_id, None)
         self._pending_async_load_dispatches.pop(request_id, None)
         self._async_load_req_ids.discard(request_id)
+        forget_dump_request = getattr(
+            getattr(self, "_rank_consistency", None), "forget_dump_request", None
+        )
+        if forget_dump_request is not None:
+            forget_dump_request(request_id)
         resumed_req_ids.discard(request_id)
         return req_meta
 
@@ -3322,6 +3424,14 @@ class UCMDirectConnector(KVConnectorBase_V1):
         self._release_bound_async_load_event()
         self._wait_for_save_called = False
         self._dump_batches_reaped_this_step = False
+        manager = getattr(self, "_rank_consistency", None)
+        if manager is not None:
+            bind_generation = getattr(manager, "bind_dump_generation", None)
+            if bind_generation is not None:
+                bind_generation(getattr(connector_metadata, "dump_generation", 0))
+            set_writer = getattr(manager, "set_dump_writer_id", None)
+            if set_writer is not None:
+                set_writer(self._dump_writer_id())
         super().bind_connector_metadata(connector_metadata)
         if self._needs_async_load_event(connector_metadata) and self.enable_event_sync:
             # Record after KV block initialization, before MRV2 enqueues forward.
@@ -3777,6 +3887,10 @@ class UCMDirectConnector(KVConnectorBase_V1):
             and not self._connector_worker_meta.load_failed_reqs
             and not self._connector_worker_meta.completed_dump_batches
             and not has_health_update
+            and not getattr(self._rank_consistency, "_dump_owned_records", ())
+            and not getattr(self._rank_consistency, "_dump_success_records", ())
+            and not getattr(self._rank_consistency, "_dump_failure_records", ())
+            and not getattr(self._rank_consistency, "_dump_records_since_meta", ())
         ):
             return None
         self._last_reported_unhealthy_layers = set(unhealthy_layers)

@@ -144,6 +144,10 @@ class HLAWorkerMetadata(UCMWorkerMetadata):
                 self.completed_dump_batches.get(dump_batch_id, 0) + num_reports
             )
         self.dump_failed_blocks.update(other.dump_failed_blocks)
+        self.dump_owned_records.update(other.dump_owned_records)
+        self.dump_success_records.update(other.dump_success_records)
+        self.dump_failure_records.update(other.dump_failure_records)
+        self.load_failed_dump_blocks.update(other.load_failed_dump_blocks)
         self.unhealthy_layers.update(other.unhealthy_layers)
         # Stage keys are disjoint, so the MLA union already spans stages.
         # DCP ranks write disjoint shard keys, so they union as well.
@@ -3967,11 +3971,16 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             else None
         )
 
-        return UCMConnectorMetadata(
+        metadata = UCMConnectorMetadata(
             requests_dispatch_meta,
             preempted_req_ids,
             dump_batch_id=dump_batch_id,
         )
+        remember = getattr(self, "_remember_dump_keys", None)
+        metadata.dump_generation = (
+            remember(requests_dispatch_meta) if remember is not None else 0
+        )
+        return metadata
 
     def _scope_blocks(self, ucm_ids, vllm_ids, group_ids, full_attn_count, is_dump):
         """Rank-scope block IDs for dump or load, after the PP stage mapping.
