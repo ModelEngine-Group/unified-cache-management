@@ -101,7 +101,7 @@ public:
     }
 
     kv::Status QueryAsync(std::string, const std::vector<kv::CacheKey>& keys, kv::TaskId& taskId,
-                          const kv::IoContext& = {}, kv::QueryMode = kv::QueryMode::PREFIX) override
+                          const kv::IoContext&, kv::QueryMode) override
     {
         if (!initialized_) { return NotInitialized(); }
         if (!state_->queryStatus.ok()) { return state_->queryStatus; }
@@ -132,11 +132,11 @@ public:
         return Submit(entries, taskId);
     }
 
-    kv::Status LoadAsyncWithConsistence(std::string, const std::vector<kv::KVBuffer>& entries,
+    // The fake backend performs no integrity validation, so this mirrors LoadAsync.
+    kv::Status LoadAsyncWithConsistence(std::string kvns, const std::vector<kv::KVBuffer>& entries,
                                         kv::TaskId& taskId, const kv::IoContext& = {}) override
     {
-        state_->lastLoadEntries = entries;
-        return Submit(entries, taskId);
+        return LoadAsync(std::move(kvns), entries, taskId);
     }
 
     kv::Status StoreAsync(std::string, const std::vector<kv::KVBuffer>& entries, kv::TaskId& taskId,

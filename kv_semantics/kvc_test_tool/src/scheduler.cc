@@ -148,6 +148,7 @@ bool Scheduler::PrepareExecutors(const ConfigUtil &config, std::string &err)
         executors_.back()->SetClient(client_.get());
         executors_.back()->SetAllocator(allocator_.get());
         executors_.back()->SetPerfMode(config.GetPerf());
+        executors_.back()->SetStrongConsistency(config.GetStrongConsistency());
         executors_.back()->SetDetailValueLimit(config.GetDetailValueBytes());
     }
     LOG_INFO("Scheduler: {} executors prepared (startcoreid={})", executors_.size(), startCoreId_);

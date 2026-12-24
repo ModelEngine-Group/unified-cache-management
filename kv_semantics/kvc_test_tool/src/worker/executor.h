@@ -42,6 +42,7 @@ public:
     void SetAllocator(DeviceAllocator *allocator);  // 不拥有；读回缓冲经其 D2H 拷回
     void SetPerfMode(bool perf);                    // on：仅记失败请求明细与每 batch 汇总行
     void SetDetailValueLimit(std::size_t bytes);    // 0 不截断
+    void SetStrongConsistency(bool on);             // on：本进程 load 走 LoadAsyncWithConsistence
 
     /**
      * 提交阶段：异步提交并带出 taskId。提交失败已按任务失败记录（RecordTask）。
@@ -91,6 +92,7 @@ private:
     KvClientUtil *client_{nullptr};        // 不拥有
     DeviceAllocator *allocator_{nullptr};  // 不拥有
     bool perf_{false};
+    bool strongConsistency_{false};
     std::size_t detailValueLimit_{1024};
     MetricsCollector metrics_;
 };

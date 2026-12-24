@@ -33,6 +33,7 @@
 | `metrics_exporter` | off（可配键） | Prometheus 抓取端点开关。on：启动 HTTP /metrics 端点（Prometheus 文本协议，端口 metrics_exporter_port）供 pull 抓取，Grafana 可接数据源；指标含分位 summary、全程精确 histogram（配套大盘模板见 metrics/grafana/kvc_tt_dashboard.json，导入 Grafana 即用） |
 | `metrics_exporter_port` | 9450（可配键） | Prometheus 抓取端点监听端口（metrics_exporter = on 时生效）。同机多实例须各配不同端口，Prometheus 同 job 多 target 抓取后即可在同一 Grafana 大盘按实例过滤或聚合 |
 | `perf` | off | on：压测模式，仅记失败请求（明细与主日志每 batch 汇总行，成功批次不记，未命中属失败）；off：输出全量日志与请求明细（get 读回内容靠明细 value 字段人工核对，需全量明细；长稳大流量压测改 on 减刷盘量） |
+| `strongconsistency` | off（可配键） | load 接口选择（进程级，启动时读取一次）。on：本进程所有 get 走 KvClient::LoadAsyncWithConsistence（强一致性 load，NIDS 后端走 integrity 读真实现；其余后端不支持，get 报 UNSUPPORTED 失败）；off：走普通 LoadAsync。put/exist/delete 不受影响 |
 | `detail_value_bytes` | 1024（可配键） | 请求明细日志 value 字段显示上限（字节）。0：不截断（全量显示，大块日志量大）；>0：首段最多显示该字节数，截断时尾部标记 ...+未显示字节数 |
 | `onlyconnect` | off | on：只建链不下 IO（建链 + region 注册后挂起等 Ctrl+C，不解析 input——真机建链链路单独验证用）；off：建链、下 IO |
 | `autodisconnect` | 0 | 建链后自动断开时长（秒）。0：禁用；>0：建链成功 n 秒后自动断开连接——断开后进程不退出，继续挂起等 Ctrl+C 供观察断链后状态（仅 onlyconnect = on 时生效；断开走优雅断链——先注销 region 再发送断链协议帧并销毁 QP，对端可感知） |
