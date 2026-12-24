@@ -372,7 +372,7 @@ jobs:
           fi
           echo "model_root=${MODEL_ROOT}" >>"${GITHUB_OUTPUT}"
 
-      - name: Run card-less model check
+      - name: Run model check on CPU
         run: |
           RESULT_DIR="${{ github.workspace }}/test_results"
           RESULT_FILE="${{ steps.version.outputs.version }}-model-check-cpu.xml"
