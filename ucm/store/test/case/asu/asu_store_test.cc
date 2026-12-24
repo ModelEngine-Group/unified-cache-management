@@ -100,8 +100,8 @@ public:
         return kv::Status::OK();
     }
 
-    kv::Status QueryAsync(const std::vector<kv::CacheKey>& keys, kv::TaskId& taskId,
-                          const kv::IoContext& = kv::IoContext{""}) override
+    kv::Status QueryAsync(std::string, const std::vector<kv::CacheKey>& keys, kv::TaskId& taskId,
+                          const kv::IoContext& = {}, kv::QueryMode = kv::QueryMode::PREFIX) override
     {
         if (!initialized_) { return NotInitialized(); }
         if (!state_->queryStatus.ok()) { return state_->queryStatus; }
@@ -125,15 +125,22 @@ public:
         return kv::Status::OK();
     }
 
-    kv::Status LoadAsync(const std::vector<kv::KVBuffer>& entries, kv::TaskId& taskId,
-                         const kv::IoContext& = kv::IoContext{""}) override
+    kv::Status LoadAsync(std::string, const std::vector<kv::KVBuffer>& entries, kv::TaskId& taskId,
+                         const kv::IoContext& = {}) override
     {
         state_->lastLoadEntries = entries;
         return Submit(entries, taskId);
     }
 
-    kv::Status StoreAsync(const std::vector<kv::KVBuffer>& entries, kv::TaskId& taskId,
-                          const kv::IoContext& options = kv::IoContext{""}) override
+    kv::Status LoadAsyncWithConsistence(std::string, const std::vector<kv::KVBuffer>& entries,
+                                        kv::TaskId& taskId, const kv::IoContext& = {}) override
+    {
+        state_->lastLoadEntries = entries;
+        return Submit(entries, taskId);
+    }
+
+    kv::Status StoreAsync(std::string, const std::vector<kv::KVBuffer>& entries, kv::TaskId& taskId,
+                          const kv::IoContext& options = {}) override
     {
         state_->lastStoreWait = options.prerequisite;
         state_->lastStoreEntries = entries;
@@ -141,8 +148,8 @@ public:
         return Submit(entries, taskId);
     }
 
-    kv::Status DeleteAsync(const std::vector<kv::CacheKey>& keys, kv::TaskId& taskId,
-                           const kv::IoContext& = kv::IoContext{""}) override
+    kv::Status DeleteAsync(std::string, const std::vector<kv::CacheKey>& keys, kv::TaskId& taskId,
+                           const kv::IoContext& = {}) override
     {
         for (const auto& key : keys) { storedKeys_.erase(key); }
         return Submit(keys.size(), taskId);
@@ -731,7 +738,7 @@ TEST(UCAsuStoreTest, MergesNidsSettingsWhenConfigFileSelectsBackend)
     EXPECT_EQ(clientConfig.attrs.at("nids.main_config_path"), "/tmp/nids-main-from-file.conf");
     ASSERT_EQ(clientConfig.attrs.count("nids.library_path"), 1U);
     EXPECT_EQ(clientConfig.attrs.at("nids.library_path"), "/tmp/librdma-from-yaml.so");
-    // AsuStore does not pass IoContext::kvns yet, so kv_ns_ids supplies the namespace.
+    // AsuStore passes an empty kvns, so kv_ns_ids supplies the namespace.
     ASSERT_EQ(clientConfig.attrs.count("nids.kv_ns_id"), 1U);
     EXPECT_EQ(clientConfig.attrs.at("nids.kv_ns_id"), "100");
 }

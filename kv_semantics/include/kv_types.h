@@ -119,17 +119,15 @@ struct Status {
     static Status Error(StatusCode c, std::string msg) { return Status{c, std::move(msg)}; }
 };
 
-// Per-request namespace and work that must finish before IO dispatch.
+// How a query interprets its keys. Only the NIDS backend consumes this today; the
+// transport backend accepts it for API compatibility but routes all modes the same way.
+enum class QueryMode : std::uint8_t { PREFIX = 0, EXACT = 1, REVERSED = 2 };
+
+// Per-request work that must finish before IO dispatch. The storage namespace moved to
+// the explicit kvns argument on each KvClient method; the query match mode moved to the
+// QueryMode argument on QueryAsync.
 struct IoContext {
-    explicit IoContext(std::string namespaceName) : kvns(std::move(namespaceName)) {}
-    // Base storage namespace for the request. The client may refine it per engine key
-    // using cache group, pool, or pipeline stage information.
-    std::string kvns;
-
     std::uint64_t epoch{kInvalidEpoch};
-
-    // 0 : exact match  1: prefix match  2-255: reserved
-    std::uint8_t queryMatchMode{0};
 
     // Runs once on the client worker; captured resources must remain valid until completion.
     std::function<Status()> prerequisite;

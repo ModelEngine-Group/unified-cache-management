@@ -257,7 +257,7 @@ kv::TransportConfig BuildTransportConfig(const Config& config, std::size_t index
 // only names the backend still gets these. emplace keeps file values authoritative.
 void ApplyNidsAttrs(const Config& config, kv::KvClientConfig& asuConfig)
 {
-    // AsuStore never passes IoContext::kvns, so the namespace comes from kv_ns_ids with
+    // AsuStore passes an empty kvns, so the namespace comes from kv_ns_ids with
     // the same selection rule as the transport path. NIDS does not require one.
     if (!config.kvNsIds.empty()) {
         const std::size_t kvNsIndex = config.uniqueId.find("_fawa_wa") == std::string::npos ? 0 : 1;
@@ -623,10 +623,10 @@ private:
                                                "prerequisite event synchronization failed");
             };
         }
-        kv::IoContext ioContext{""};
+        kv::IoContext ioContext{};
         ioContext.prerequisite = std::move(prerequisite);
-        auto status = store ? client_->StoreAsync(entries.Value(), taskId, ioContext)
-                            : client_->LoadAsync(entries.Value(), taskId);
+        auto status = store ? client_->StoreAsync("", entries.Value(), taskId, ioContext)
+                            : client_->LoadAsync("", entries.Value(), taskId);
         if (!status.ok()) {
             LogAsuStatus("submit task", status);
             return ConvertStatus(status);
@@ -1009,7 +1009,7 @@ private:
     AsuStatus Query(const std::vector<kv::CacheKey>& keys, kv::QueryResult& result) const
     {
         kv::TaskId taskId = kv::kInvalidTaskId;
-        auto status = client_->QueryAsync(keys, taskId);
+        auto status = client_->QueryAsync("", keys, taskId);
         if (!status.ok()) { return status; }
 
         kv::TaskResult taskResult;
