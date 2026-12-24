@@ -242,6 +242,7 @@ class NativePrefill:
 
             group_dcp = _group_dcp_size(spec, self.coords.dcp_size)
             logical_span = spec.block_size * group_dcp
+            entries = []
             for logical_block in range(
                 start // logical_span, (end - 1) // logical_span + 1
             ):
@@ -251,12 +252,43 @@ class NativePrefill:
                     continue
                 lo = max(start - logical_block * logical_span, 0)
                 hi = min(end - logical_block * logical_span, logical_span)
-                for index, (part, key) in enumerate(parts):
-                    page = _slice_block_tensor(
-                        part, self.num_blocks, table[logical_block]
-                    )
+                entries.append((logical_block, int(table[logical_block]), lo, hi))
+            whole = [e for e in entries if e[2] == 0 and e[3] == logical_span]
+            partial = [e for e in entries if not (e[2] == 0 and e[3] == logical_span)]
+            for index, (part, key) in enumerate(parts):
+                # A part that cannot be viewed block-major falls back on its
+                # own; one part's fallback must not widen another part's work.
+                todo = partial
+                if whole and not self._write_whole_blocks(
+                    part, (request_id, key, index), whole
+                ):
+                    todo = partial + whole
+                for logical_block, block, lo, hi in todo:
+                    page = _slice_block_tensor(part, self.num_blocks, block)
                     pattern = _pattern(page, (request_id, key, index, logical_block))
                     self._write_attention(page, pattern, spec, group_dcp, lo, hi)
+
+    def _write_whole_blocks(self, part, key, blocks):
+        """Fill many whole blocks with one RNG chunk and one scatter."""
+        import torch
+
+        rows = int(part.size(0)) // int(self.num_blocks)
+        if rows < 1:
+            # Degenerate tensors keep the per-block path's explicit error.
+            return False
+        try:
+            view = part.view(int(self.num_blocks), rows, *part.shape[1:])
+        except RuntimeError:
+            return False
+        ordered = sorted(blocks)
+        for start in range(0, len(ordered), _BLOCK_CHUNK):
+            chunk = ordered[start : start + _BLOCK_CHUNK]
+            content = _pattern_blocks(part, rows, chunk, key)
+            index = torch.tensor(
+                [block for _, block, _, _ in chunk], device=part.device
+            )
+            view.index_copy_(0, index, content)
+        return True
 
     def _write_attention(self, page, pattern, spec, group_dcp, lo, hi):
         logical_span = spec.block_size * group_dcp
@@ -302,14 +334,63 @@ class NativePrefill:
                 )
 
 
-def _pattern(view, key):
+_BLOCK_CHUNK = 256
+_SNAPSHOT_CHUNK = 512
+
+
+def _pattern_blocks(part, rows, chunk, key):
+    """One device RNG chunk for many blocks, keyed by the first logical block."""
     import torch
 
-    digest = hashlib.sha256(repr(key).encode()).digest()
-    rng = np.random.default_rng(int.from_bytes(digest[:8], "little"))
-    data = rng.integers(1, 255, size=view.numel() * view.element_size(), dtype=np.uint8)
-    data[data == 0xA5] = 0x5A
-    return torch.from_numpy(data).view(view.dtype).reshape(view.shape).to(view.device)
+    count = len(chunk)
+    page_bytes = (
+        int(rows) * (int(part.numel()) // int(part.size(0))) * int(part.element_size())
+    )
+    seed = int.from_bytes(
+        hashlib.sha256(repr((key, chunk[0][0], count)).encode()).digest()[:8],
+        "little",
+    )
+    gen = _pattern_generator(part.device)
+    gen.manual_seed(seed & 0x7FFFFFFFFFFFFFFF)
+    data = torch.randint(
+        1,
+        255,
+        (count * page_bytes,),
+        generator=gen,
+        device=part.device,
+        dtype=torch.uint8,
+    )
+    return data.view(part.dtype).reshape(count, rows, *part.shape[1:])
+
+
+def _pattern_generator(device):
+    """One cached generator per device; manual_seed makes each call exact."""
+    import torch
+
+    gen = _PATTERN_GENERATORS.get(device)
+    if gen is None:
+        gen = torch.Generator(device=device)
+        _PATTERN_GENERATORS[device] = gen
+    return gen
+
+
+_PATTERN_GENERATORS = {}
+
+
+def _pattern(view, key):
+    """Deterministic bytes generated on the view device (no host round-trip)."""
+    import torch
+
+    seed = int.from_bytes(hashlib.sha256(repr(key).encode()).digest()[:8], "little")
+    nbytes = int(view.numel()) * int(view.element_size())
+    gen = _pattern_generator(view.device)
+    gen.manual_seed(seed & 0x7FFFFFFFFFFFFFFF)
+    data = torch.randint(
+        1, 255, (nbytes,), generator=gen, device=view.device, dtype=torch.uint8
+    )
+    # 1..254 keeps 0 out; the poison byte may appear (~0.4%), which only
+    # shifts the untouched-poison diagnostic, never the all-poison check.
+    return data.view(view.dtype).reshape(view.shape)
 
 
 def fill_native_kv(views: dict[str, Any], worker_config, coords) -> None:
@@ -520,6 +601,7 @@ def snapshot_cold_blocks(
     state_blocks: dict[int, int] | None = None,
 ) -> dict[tuple[str, int, int], Any]:
     """Snapshot allocated pages of prefix-cacheable groups and State hand-offs."""
+    import torch
     from vllm.v1.kv_cache_interface import MambaSpec
 
     num_blocks = int(worker_config.num_blocks)
@@ -547,9 +629,24 @@ def snapshot_cold_blocks(
             for part_idx, tensor in enumerate(parts):
                 if not tensor.numel():
                     continue
-                for blk in unique_blocks:
-                    page = _slice_block_tensor(tensor, num_blocks, blk)
-                    snapshots[name, part_idx, blk] = page.detach().cpu().clone()
+                rows = int(tensor.size(0)) // num_blocks
+                try:
+                    view = tensor.view(num_blocks, rows, *tensor.shape[1:])
+                except RuntimeError:
+                    view = None
+                blocks = sorted(unique_blocks)
+                if view is None:
+                    for blk in blocks:
+                        page = _slice_block_tensor(tensor, num_blocks, blk)
+                        snapshots[name, part_idx, blk] = page.detach().cpu().clone()
+                    continue
+                # One gather plus one D2H per chunk instead of one D2H per page.
+                for start in range(0, len(blocks), _SNAPSHOT_CHUNK):
+                    chunk = blocks[start : start + _SNAPSHOT_CHUNK]
+                    index = torch.tensor(chunk, device=tensor.device)
+                    host = view.index_select(0, index).detach().cpu()
+                    for offset, blk in enumerate(chunk):
+                        snapshots[name, part_idx, blk] = host[offset]
     return snapshots
 
 
