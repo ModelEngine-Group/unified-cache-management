@@ -843,15 +843,10 @@ class UcmPDTest(unittest.TestCase):
                 state_types=[_StateType.SWA],
             )
         )
-        # Rejects unsupported linker source pools such as MAMBA.
+        # Rejects unsupported state types (e.g., MAMBA / non-page states).
         with self.assertRaises(ValueError):
             self._init_manager(
-                self._make_manager_init_args(
-                    sources={
-                        pool_name.KV: pool_name.KV,
-                        pool_name.MAMBA: pool_name.MAMBA,
-                    }
-                )
+                self._make_manager_init_args(state_types=[_StateType.MAMBA])
             )
         # Rejects StateType.SWA when linker does not expose PoolName.SWA.
         with self.assertRaises(ValueError):

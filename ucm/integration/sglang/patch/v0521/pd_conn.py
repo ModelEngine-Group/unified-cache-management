@@ -141,24 +141,15 @@ class UcmKVManager(CommonKVManager):
             raise ValueError("UCM PD requires store_pipeline=ASU")
         if args.num_draft_entries:
             raise ValueError("UCM PD cannot hand off separately allocated draft KV")
-        linker_pools = self.linker.pools
         linker_sources = set(self.linker.pool_group.sources.values())
-        if PoolName.KV not in linker_sources or not linker_sources <= {
-            PoolName.KV,
-            PoolName.SWA,
-        }:
-            raise ValueError(
-                f"UCM PD does not support linker source pools {linker_sources}"
-            )
         for state_type in getattr(args, "state_types", ()):
             if state_type == StateType.DSA:
-                if PoolName.INDEXER not in linker_pools:
-                    raise ValueError("UCM PD DSA requires an indexer linker pool")
-            elif state_type == StateType.SWA:
+                continue
+            if state_type == StateType.SWA:
                 if PoolName.SWA not in linker_sources:
                     raise ValueError("UCM PD SWA requires an SWA linker pool")
-            else:
-                raise ValueError(f"UCM PD does not support state type {state_type}")
+                continue
+            raise ValueError(f"UCM PD does not support state type {state_type}")
         if disaggregation_mode == DisaggregationMode.PREFILL:
             self.write_tracker: OffloadWriteTracker | None = OffloadWriteTracker(
                 args.linker_wrapper
