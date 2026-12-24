@@ -96,7 +96,7 @@ the other cases. The A2 tutorial set has no MiniMax-M3 deployment.
 | --- | --- | --- | --- |
 | GLM5.2.md §5.1.4 (GLM-5.3) | 2×4×1 MTP1 | 1×2×4 MTP1 | 1×2×4 MTP1 |
 | GLM5.2.md §5.2 (GLM-5.3 1M) | — | 4×2×1 DCP4 MTP1 | 1×2×4 MTP1 |
-| GLM5.3-Flash.md §5.4 | 1×1×8 MTP3 | 1×1×8 MTP3 | 1×1×8 MTP5 |
+| GLM5.3-Flash.md §5.4 | 2×2×2 MTP3 | 1×1×8 MTP3 | 1×1×8 MTP5 |
 | MiniMax-M3.md §5.3.2 | — | 2×4×1 EAGLE3/3 | 4×1×1 EAGLE3/3 |
 | MiniMax-M3.1-Flash.md §5.2 (A2), §5.4 | 4×1×1 DSpark7 | 2×4×1 DSpark7 | 4×2×1 DSpark7 |
 | DeepSeek-V4-Flash.md §5.3 | 1×1×8 DSpark5 | 1×1×8 DSpark5 | 1×1×4 DSpark5 |
@@ -172,7 +172,9 @@ must agree with the profile. CUDA defaults to capability `9.0`.
 For CUDA hardware the selected capability must match every participating GPU.
 `UCM_MODEL_CHECK_KV_DEVICE` defaults to `npu` on Ascend and `cuda` on CUDA.
 Set it to `cpu` to keep the same platform profile without accelerator cards.
-The matrix always passes `--store native` and requires Connector v1.
+The matrix always passes `--store native` and requires Connector v1:
+`UCM_MODEL_CHECK_CONNECTOR` must stay `v1`, and any other value fails the
+matrix.
 
 ```bash
 # A2 Qwen3.8-27B uses two NPUs and MTP3.
@@ -221,8 +223,14 @@ bytes. Hardware streams, device events and DMA require a separate device run.
 
 A card-less run keeps the host's real SoC: an A2 host cannot simulate the A3 or
 950DT profiles, and the runner refuses the mismatch. MoE models with expert
-parallelism need an HCCL backend when the token dispatcher is built, which pure
-Gloo groups cannot provide, so those cases need real NPUs.
+parallelism still run without cards: while the model is built on meta, the
+token dispatcher asks its process group for an NPU backend and an HCCL comm
+name, and the runner answers those lookups from the host Gloo group with
+feature-detected stubs (`_HostGroupProxy`, `_HostBackendStub`). No MoE forward
+ever runs, so the placeholder comm names are never used. When a vllm-ascend
+layout exposes neither the dispatcher's `ep_group` property nor
+`get_mc2_group`, the stub is skipped and rank 0 prints
+`[rank 0] Note: MoE host stub skipped: ...`, which can fail the case.
 
 ### Native Store settings
 
@@ -242,6 +250,14 @@ shutdown so large Cache mappings can be released. Set
 `VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS` to override this default.
 
 Check each rank's device and pipeline log and the final `verified_bytes`.
+
+### Phase timeouts
+
+A phase fails only when the request stops making progress for
+`UCM_MODEL_CHECK_PHASE_STALL_SECONDS` (default 300 seconds), so a slow real
+card is not mistaken for a hang. `UCM_MODEL_CHECK_PHASE_TIMEOUT` (default 0)
+adds an optional total budget per phase; 0 disables it. The drain loop after a
+phase uses the same stall window.
 
 ### CPU lifetime and fault diagnostics
 
