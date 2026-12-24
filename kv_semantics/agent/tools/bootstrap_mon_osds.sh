@@ -165,8 +165,6 @@ for i in "${!MON_IPS[@]}"; do
     CEPH_MON_HOST+="${CEPH_MON_HOST:+,}$vector"
     MONMAP_ARGS+=(--addv "$id" "$vector")
 done
-# 回显和结果文件使用单个地址数组，Ceph 内部配置按 MON 分组。
-MON_HOST="[$(IFS=,; printf '%s' "${MON_ENDPOINTS[*]}")]"
 
 if [[ -z "$CEPH_BUILD_DIR" ]]; then
     BUILD_DIR=$(pwd -P)
@@ -230,7 +228,7 @@ if [[ -e "$CEPH_CONF" ]]; then
     echo "已有ceph.conf 已备份为：$CONF_BACKUP"
 fi
 
-echo "正在初始化 MON $MEMBERS，地址 $MON_HOST，注册 $OSD_COUNT 个 OSD"
+echo "正在初始化 MON $MEMBERS，地址 $CEPH_MON_HOST，注册 $OSD_COUNT 个 OSD"
 mkdir -p "$STATE_DIR"
 {
     printf '[global]\n'
@@ -404,7 +402,11 @@ done
 {
     printf '\n========================= 生成结果 =========================\n'
     printf 'MON:\n'
-    printf 'mon_host = %s\n' "$MON_HOST"
+    # --mon-host 需要每个 MON 独立分组，单数组仅供查看所有端点。
+    printf 'mon_host = %s\n' "$CEPH_MON_HOST"
+    if ((${#MON_IDS[@]} > 1)); then
+        (IFS=,; printf 'mon_endpoints = [%s]\n' "${MON_ENDPOINTS[*]}")
+    fi
     printf 'mon_osd_report_timeout = %s\n' "$MON_OSD_REPORT_TIMEOUT"
     printf 'mon_osd_down_out_interval = %s\n' "$MON_OSD_DOWN_OUT_INTERVAL"
     printf 'mon_osd_min_up_ratio = %s\n' "$MON_OSD_MIN_UP_RATIO"
