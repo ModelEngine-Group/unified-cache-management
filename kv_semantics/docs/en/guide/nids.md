@@ -45,7 +45,7 @@ Keys in `KvClientConfig::attrs` (a `key=value` file uses the same names):
 | `nids.endpoint_config_path` | no | derived by the library | endpoint/routing config |
 | `nids.agent_config_path` | no | agent disabled | |
 | `nids.device_id` | no | `transportConfigs[0].deviceId`, then `-1` | `-1` keeps the current ACL device |
-| `nids.kv_ns_id` | no | `0` | namespace used when the request has no `IoOptions::kvns` |
+| `nids.kv_ns_id` | no | `0` | namespace used when the request omits the explicit `kvns` argument |
 | `nids.max_io_count` | no | `4096` | IOs allowed in one request; above it the submit fails with `INVALID_ARGUMENT`, never split |
 | `nids.shutdown_waiter_timeout_ms` | no | `5000` | how long `Shutdown` waits for callers still inside `nids_kv_wait`; must be positive |
 | `client.backend` | no | `asu` | `nids` selects this implementation |
@@ -100,7 +100,7 @@ through with each request.
    real error instead of leaving a poll loop spinning. **`nids_kv_check` is required**: when the symbol
    is missing `Init` fails with `UNSUPPORTED` and names it, because a caller that polls for completion
    (a vLLM dump, for example) would otherwise wait forever.
-7. **`IoOptions::prerequisite`** runs once on the thread that consumes the task (the IO or the control
+7. **`IoContext::prerequisite`** runs once on the thread that consumes the task (the IO or the control
    consumer) before dispatch; a failure completes the task without IO.
 8. **Abandoned ABI tasks are reclaimed promptly**: when `Wait` gives up on a task that already reached
    the library, a dedicated reaper thread calls `nids_kv_wait` for it immediately, returning its
@@ -123,7 +123,7 @@ through with each request.
 | `mr_offset` | `buffer.region.addr - registered base address` |
 | `block_length` | `buffer.region.size` (must be 512-byte aligned) |
 | `storage_offset` | `KVBuffer::offset` |
-| `kvnsid` | `XXH32(seed=5381)` of `IoOptions::kvns`, else `nids.kv_ns_id` |
+| `kvnsid` | `XXH32(seed=5381)` of the request `kvns`, else `nids.kv_ns_id` |
 
 ## Status mapping
 

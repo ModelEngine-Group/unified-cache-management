@@ -127,10 +127,10 @@ enum class QueryMode : std::uint8_t { PREFIX = 0, EXACT = 1, REVERSED = 2 };
 // the explicit kvns argument on each KvClient method; the query match mode moved to the
 // QueryMode argument on QueryAsync.
 struct IoContext {
-    std::uint64_t epoch{kInvalidEpoch};
-
     // Runs once on the client worker; captured resources must remain valid until completion.
     std::function<Status()> prerequisite;
+
+    std::uint64_t epoch{kInvalidEpoch};
 
     bool HasEpoch() const noexcept { return epoch != kInvalidEpoch; }
 };
@@ -261,9 +261,6 @@ struct KvClientConfig {
     // Loads client configuration from a key-value file without initializing a client.
     static Status LoadFromFile(const std::string& configPath, KvClientConfig& config);
 
-    // Chooses the implementation created by CreateKvClient(config). The default keeps the
-    // ASU transport path so existing configurations are unaffected.
-    KvClientBackend backend{KvClientBackend::ASU_TRANSPORT};
     KeyResolutionConfig keyResolution;
     std::string clientId;
     std::vector<std::string> viewServiceAddrs;
@@ -277,6 +274,9 @@ struct KvClientConfig {
     bool useBatchIoForSingleKey{true};
     SharedProviderMode sharedProviderMode{SharedProviderMode::INDEPENDENT};
     std::unordered_map<std::string, std::string> attrs;
+    // Chooses the implementation created by CreateKvClient(config). The default keeps the
+    // ASU transport path so existing configurations are unaffected.
+    KvClientBackend backend{KvClientBackend::ASU_TRANSPORT};
     std::unordered_map<std::string, std::size_t> namespaceValueSizes;
 };
 

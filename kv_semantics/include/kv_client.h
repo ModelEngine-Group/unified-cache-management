@@ -38,6 +38,14 @@ public:
 
     // Initializes routing, transports, and workers from the supplied configuration.
     virtual Status Init(const KvClientConfig& config) = 0;
+    // Initialization from a default file and an override file is currently unsupported.
+    virtual Status Init(const std::string& defaultConfig, const std::string& mergeConfig)
+    {
+        (void)defaultConfig;
+        (void)mergeConfig;
+        return Status::Error(StatusCode::UNSUPPORTED,
+                             "initialization from a default and override file is not supported");
+    }
     // Stops accepting requests, drains pending tasks, and releases client resources.
     virtual Status Shutdown() = 0;
 
@@ -48,8 +56,9 @@ public:
     // Submits asynchronous reads into the supplied buffers and returns a task ID.
     virtual Status LoadAsync(std::string kvns, const std::vector<KVBuffer>& entries, TaskId& taskId,
                              const IoContext& options = {}) = 0;
-    // Submits asynchronous strong-consistency reads that also validate value-block integrity.
-    // Backends without an integrity-checked read path report UNSUPPORTED.
+    // Submits asynchronous strong-consistency reads that validate returned value-block
+    // integrity. A backend without an integrity-checked read path reports UNSUPPORTED without
+    // submitting a task and never downgrades to a plain read.
     virtual Status LoadAsyncWithConsistence(std::string kvns, const std::vector<KVBuffer>& entries,
                                             TaskId& taskId, const IoContext& options = {}) = 0;
     // Submits asynchronous writes. The optional prerequisite runs once on the client worker

@@ -457,7 +457,9 @@ private:
 
         auto keys = BuildBlockKeys(blocks, num);
         kv::QueryResult queryResult;
-        auto status = Query(keys, queryResult, kv::QueryMode::PREFIX);
+        // The ASU transport backend reports per-key existence only (it routes every
+        // query mode the same way), so all lookup paths submit EXACT queries.
+        auto status = Query(keys, queryResult, kv::QueryMode::EXACT);
         if (status.code == AsuStatusCode::TIMEOUT) {
             RecordLookupTimeout();
             return static_cast<ssize_t>(-1);

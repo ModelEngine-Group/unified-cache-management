@@ -62,7 +62,7 @@ block_length        = entry.buffer.region.size
 storage_offset      = entry.offset
 key_low             = CacheKey的8字节
 key_high            = 0
-kvnsid              = 由 IoOptions.kvns解析
+kvnsid              = 由请求的 kvns 参数解析
 ```
 
 - `original_base`是注册时传入的`addr`，即KVBuffer所在的MRregion的首地址
