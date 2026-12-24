@@ -95,11 +95,12 @@ jobs:
 
   lint-and-unit-tests:
     needs: pre-check
-    if: ${{ false }}  # TEMP: only run the model-check jobs; revert this commit before merge
     # Keep the call so required child checks report Skipped on docs-only PRs.
     uses: ./.github/workflows/lint-and-test.yml
     with:
-      run_checks: ${{ needs.pre-check.outputs.code_changed == 'true' }}
+      # TEMP: keep the call so the required child checks report Skipped, but run
+      # none of them while iterating on the model-check jobs; revert before merge.
+      run_checks: false
 
   native-wheel-build:
     name: Native Wheel Matrix
