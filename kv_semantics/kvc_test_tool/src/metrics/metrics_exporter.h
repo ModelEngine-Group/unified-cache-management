@@ -32,20 +32,29 @@
 #include <vector>
 #include "metrics/metrics_types.h"
 
-/** 升序排序后取分位时延（nearest-rank 法：rank = ceil(quantile *
- * n)）；样本原地排序复用缓冲，空样本返回 0 */
-std::uint64_t LatencyQuantileUs(std::vector<std::uint32_t> &samples, double quantile);
+struct RollingLatencyStats {
+    double avgNs = 0.0;
+    std::uint64_t quantilesNs[kLatencyQuantileCount] = {};
+};
+
+struct RollingLatencyPair {
+    RollingLatencyStats io;
+    RollingLatencyStats batch;
+};
+
+/** 一次排序计算 IO 加权及 batch 粒度的均值和分位 */
+bool ComputeRollingLatencyStats(std::vector<LatencySample> &samples, RollingLatencyPair &stats);
 
 /** 聚合指标快照（调度器启动以来的累计口径，Prometheus 文本渲染输入） */
 struct MetricsSnapshot {
     MetricsTotals totals;
-    std::vector<std::uint32_t> latencySamplesUs[kOpTypeCount];  // 微秒；分位数渲染侧计算
-    LatencyHistogram histogram;  // 全程直方图（精确分位与 histogram 聚合）
-    std::string clientId;        // kv client 实例标识（conf 键 client.clientId），空串不输出标签
+    LatencySnapshot latencies[kLatencyStageCount];
+    bool latencyBreakdown{false};
+    std::string clientId;  // kv client 实例标识（conf 键 client.clientId），空串不输出标签
     double uptimeSecs = 0.0;
 };
 
-std::string RenderPrometheusText(const MetricsSnapshot &snapshot);
+std::string RenderPrometheusText(MetricsSnapshot snapshot);
 
 /**
  * 极简 Prometheus 抓取端点（HTTP/1.1 GET /metrics，pull 模式）：单线程 accept 循环、

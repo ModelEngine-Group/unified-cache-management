@@ -51,8 +51,7 @@ public:
 private:
     void Loop();
     MetricsTotals AggregateTotals() const;
-    LatencyHistogram AggregateHistogram() const;
-    MetricsSnapshot CollectSnapshot() const;  // 线程安全
+    MetricsSnapshot CollectSnapshot(bool includeSamples = true) const;  // 线程安全
     void OutputWindow(const MetricsTotals &last, const MetricsTotals &current) const;
     void OutputLatencyPercentiles() const;
 

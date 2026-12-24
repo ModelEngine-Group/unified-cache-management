@@ -24,9 +24,12 @@
 
 #pragma once
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 /** 执行操作类型；枚举值即指标分桶下标（kOpNames 与各 ByOp 数组的下标） */
 enum class OpType { QUERY, STORE, LOAD, DELETE };
@@ -35,37 +38,54 @@ constexpr std::size_t kOpTypeCount = 4;
 
 const char *const kOpNames[kOpTypeCount] = {"exist", "put", "get", "delete"};
 
-// 日志与 exporter 共用的分位点集（任务级 submit→completion 口径）
-constexpr double kLatencyQuantiles[] = {0.5, 0.9, 0.95, 0.99, 0.999, 0.9999, 0.99999};
+enum class LatencyStage { E2E, SUBMIT, WAIT };
+constexpr std::size_t kLatencyStageCount = 3;
+const char *const kLatencyStageNames[kLatencyStageCount] = {"e2e", "submit", "wait"};
+
+// 日志与 exporter 共用的分位点集
+constexpr double kLatencyQuantiles[] = {0.5, 0.9, 0.95, 0.99, 0.999, 0.9999, 0.99999, 1.0};
 constexpr std::size_t kLatencyQuantileCount =
     sizeof(kLatencyQuantiles) / sizeof(kLatencyQuantiles[0]);
 const char *const kLatencyQuantileLabels[kLatencyQuantileCount] = {
-    "P50", "P90", "P95", "P99", "P99.9", "P99.99", "P99.999"};
+    "P50", "P90", "P95", "P99", "P99.9", "P99.99", "P99.999", "max"};
 
-// 全程时延直方图（对数分桶，µs 样本）：桶 b 覆盖 [2^(b/4), 2^((b+1)/4)) µs，128 桶覆盖
-// [1µs, 2^32µs)，粒度约 1.19x。供全程精确分位与 Prometheus histogram（多实例 sum 后仍可估分位）
+inline std::uint64_t LatencyQuantileRank(std::uint64_t count, double quantile)
+{
+    // 固定分位点最多五位小数，整数计算避免临界排名的浮点舍入误差。
+    constexpr std::uint64_t scale = 100000;
+    const auto numerator = static_cast<std::uint64_t>(std::llround(quantile * scale));
+    return count / scale * numerator + (count % scale * numerator + scale - 1) / scale;
+}
+
+// 纳秒对数分桶。保留原 128 个微秒以上边界，向下扩展 40 桶并单独统计溢出样本。
 constexpr std::size_t kLatencyBucketsPerOctave = 4;
-constexpr std::size_t kLatencyBucketCount = 128;
+constexpr std::size_t kLatencySubUsBuckets = 40;
+constexpr std::size_t kLatencyFiniteBucketCount = 128 + kLatencySubUsBuckets;
+constexpr std::size_t kLatencyBucketCount = kLatencyFiniteBucketCount + 1;
 
-inline std::size_t LatencyBucketIndex(std::uint32_t us)
+inline const std::array<double, kLatencyFiniteBucketCount> &LatencyBucketBoundsNs()
 {
-    if (us <= 1) { return 0; }
-    const std::size_t idx = static_cast<std::size_t>(static_cast<double>(kLatencyBucketsPerOctave) *
-                                                     std::log2(static_cast<double>(us)));
-    return idx < kLatencyBucketCount ? idx : kLatencyBucketCount - 1;
+    static const auto bounds = [] {
+        std::array<double, kLatencyFiniteBucketCount> result{};
+        for (std::size_t b = 0; b < result.size(); ++b) {
+            result[b] = 1000.0 * std::exp2((static_cast<double>(b + 1) - kLatencySubUsBuckets) /
+                                           kLatencyBucketsPerOctave);
+        }
+        return result;
+    }();
+    return bounds;
 }
 
-/** 桶 b 上界（µs） */
-inline double LatencyBucketUpperBoundUs(std::size_t b)
+inline std::size_t LatencyBucketIndex(std::uint64_t ns)
 {
-    return std::exp2(static_cast<double>(b + 1) / static_cast<double>(kLatencyBucketsPerOctave));
+    const auto &bounds = LatencyBucketBoundsNs();
+    return static_cast<std::size_t>(
+        std::lower_bound(bounds.begin(), bounds.end(), static_cast<double>(ns)) - bounds.begin());
 }
 
-/** 全程时延直方图（自创建起单调累计；写侧在采集器锁内，读侧锁内拷贝聚合） */
+/** 全程时延直方图快照（每桶累计样本权重，最后一桶为 +Inf） */
 struct LatencyHistogram {
     std::uint64_t byOp[kOpTypeCount][kLatencyBucketCount] = {};
-
-    void Add(std::size_t op, std::uint32_t us) { ++byOp[op][LatencyBucketIndex(us)]; }
 
     std::uint64_t SampleCount(std::size_t op) const
     {
@@ -84,42 +104,59 @@ struct LatencyHistogram {
         return *this;
     }
 
-    /** nearest-rank 分位估计（桶内线性插值），返回 µs；空直方图返回 0 */
-    double QuantileUs(std::size_t op, double quantile) const
+    /** nearest-rank 分位估计（桶内线性插值），返回 ns；空直方图返回 0 */
+    double QuantileNs(std::size_t op, double quantile) const
     {
         const std::uint64_t count = SampleCount(op);
         if (count == 0) { return 0.0; }
-        std::uint64_t rank =
-            static_cast<std::uint64_t>(std::ceil(quantile * static_cast<double>(count)));
+        std::uint64_t rank = LatencyQuantileRank(count, quantile);
         if (rank == 0) { rank = 1; }
         std::uint64_t seen = 0;
-        for (std::size_t b = 0; b < kLatencyBucketCount; ++b) {
+        const auto &bounds = LatencyBucketBoundsNs();
+        for (std::size_t b = 0; b < kLatencyFiniteBucketCount; ++b) {
             const std::uint64_t cnt = byOp[op][b];
             if (cnt == 0) { continue; }
             if (seen + cnt >= rank) {
-                const double lo = std::exp2(static_cast<double>(b) /
-                                            static_cast<double>(kLatencyBucketsPerOctave));
-                const double hi = LatencyBucketUpperBoundUs(b);
+                const double lo = b == 0 ? 0.0 : bounds[b - 1];
+                const double hi = bounds[b];
                 const double inBucket = static_cast<double>(rank - seen);
                 return lo + (inBucket / static_cast<double>(cnt)) * (hi - lo);
             }
             seen += cnt;
         }
-        return LatencyBucketUpperBoundUs(kLatencyBucketCount - 1);  // 不可达兜底
+        return bounds.back();  // +Inf 桶只能估计有限桶的最高边界
     }
+};
+
+struct LatencySample {
+    std::uint64_t ns;
+    std::uint64_t ioCount;
+};
+
+struct LatencySnapshot {
+    std::uint64_t batchCountByOp[kOpTypeCount] = {};
+    std::uint64_t ioCountByOp[kOpTypeCount] = {};
+    double weightedSumNsByOp[kOpTypeCount] = {};
+    double batchSumNsByOp[kOpTypeCount] = {};
+    std::uint64_t maxNsByOp[kOpTypeCount] = {};
+    std::vector<LatencySample> samples[kOpTypeCount];
+    LatencyHistogram histogram;
+    LatencyHistogram batchHistogram;
 };
 
 /** 累计指标（自创建起单调递增）：全局标量 + 分接口桶 */
 struct MetricsTotals {
-    std::uint64_t ops = 0;        // key 级操作总数，全量口径（含未命中与失败）
-    std::uint64_t errors = 0;     // 提交/等待失败与 entry 级非 NOT_FOUND 错误
-    std::uint64_t notFound = 0;   // NOT_FOUND 观察（流量注入的正常观察结果，非工具失败）
-    std::uint64_t bytes = 0;      // 写入+读取 value 流量（成功 entry 口径；查询/删除无载荷）
-    std::uint64_t tasks = 0;      // 完成等待的任务数（TTFT 样本数）
-    std::uint64_t latencyNs = 0;  // 任务提交→完成时延累计
+    std::uint64_t ops = 0;             // key 级操作总数，全量口径（含未命中与失败）
+    std::uint64_t errors = 0;          // 提交/等待失败与 entry 级非 NOT_FOUND 错误
+    std::uint64_t notFound = 0;        // NOT_FOUND 观察（流量注入的正常观察结果，非工具失败）
+    std::uint64_t bytes = 0;           // 写入+读取 value 流量（成功 entry 口径；查询/删除无载荷）
+    std::uint64_t tasks = 0;           // 完成等待的 batch 数
+    std::uint64_t latencyIoCount = 0;  // 已取得任务结果的延迟样本 key 数
+    double weightedLatencyNs = 0;      // sum(batch 时延 × key 数)
     std::uint64_t opsByOp[kOpTypeCount] = {};
     std::uint64_t bytesByOp[kOpTypeCount] = {};
-    std::uint64_t latencyNsByOp[kOpTypeCount] = {};
+    double weightedLatencyNsByOp[kOpTypeCount] = {};
+    std::uint64_t latencyIoCountByOp[kOpTypeCount] = {};
     std::uint64_t tasksByOp[kOpTypeCount] = {};
 
     MetricsTotals &operator+=(const MetricsTotals &other)
@@ -129,11 +166,13 @@ struct MetricsTotals {
         notFound += other.notFound;
         bytes += other.bytes;
         tasks += other.tasks;
-        latencyNs += other.latencyNs;
+        latencyIoCount += other.latencyIoCount;
+        weightedLatencyNs += other.weightedLatencyNs;
         for (std::size_t i = 0; i < kOpTypeCount; ++i) {
             opsByOp[i] += other.opsByOp[i];
             bytesByOp[i] += other.bytesByOp[i];
-            latencyNsByOp[i] += other.latencyNsByOp[i];
+            weightedLatencyNsByOp[i] += other.weightedLatencyNsByOp[i];
+            latencyIoCountByOp[i] += other.latencyIoCountByOp[i];
             tasksByOp[i] += other.tasksByOp[i];
         }
         return *this;
@@ -147,11 +186,13 @@ struct MetricsTotals {
         notFound -= other.notFound;
         bytes -= other.bytes;
         tasks -= other.tasks;
-        latencyNs -= other.latencyNs;
+        latencyIoCount -= other.latencyIoCount;
+        weightedLatencyNs -= other.weightedLatencyNs;
         for (std::size_t i = 0; i < kOpTypeCount; ++i) {
             opsByOp[i] -= other.opsByOp[i];
             bytesByOp[i] -= other.bytesByOp[i];
-            latencyNsByOp[i] -= other.latencyNsByOp[i];
+            weightedLatencyNsByOp[i] -= other.weightedLatencyNsByOp[i];
+            latencyIoCountByOp[i] -= other.latencyIoCountByOp[i];
             tasksByOp[i] -= other.tasksByOp[i];
         }
         return *this;

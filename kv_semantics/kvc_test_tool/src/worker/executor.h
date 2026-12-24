@@ -30,6 +30,7 @@
 #include <vector>
 #include "kv_client.h"
 #include "metrics/metrics_collector.h"
+#include "utils/config_util.h"
 
 class KvClientUtil;
 class DeviceAllocator;
@@ -40,14 +41,16 @@ class Executor {
 public:
     void SetClient(KvClientUtil *client);           // 不拥有，生命周期由调用方保证
     void SetAllocator(DeviceAllocator *allocator);  // 不拥有；读回缓冲经其 D2H 拷回
-    void SetPerfMode(bool perf);                    // on：仅记失败请求明细与每 batch 汇总行
-    void SetDetailValueLimit(std::size_t bytes);    // 0 不截断
+    void SetPerfMode(PerfMode mode);
+    void SetLatencyBreakdown(bool enabled);
+    void SetDetailValueLimit(std::size_t bytes);  // 0 不截断
 
     /**
      * 提交阶段：异步提交并带出 taskId。提交失败已按任务失败记录（RecordTask）。
      * 调用方须保证 request（含其引用的 value 缓冲块）存活到 Complete 返回。
      */
-    bool Submit(OpType op, const Request &request, kv::TaskId &taskId, std::string &err);
+    bool Submit(OpType op, const Request &request, kv::TaskId &taskId, std::int64_t &startNs,
+                std::string &err);
     /**
      * 完成阶段：按 taskId 等待结果并做分类记录与明细日志；startNs 取提交前时刻
      * （任务时延含在飞排队时间）。等待失败已按任务失败记录。reqIdx 为请求在 input
@@ -60,15 +63,15 @@ public:
 
 private:
     bool FinishQuery(const Request &request, std::size_t reqIdx, const kv::TaskResult &result,
-                     std::int64_t startNs, std::string &err);
+                     std::int64_t latencyNs, std::string &err);
     bool FinishStore(const Request &request, std::size_t reqIdx, const kv::TaskResult &result,
-                     std::int64_t startNs, std::string &err);
+                     std::int64_t latencyNs, std::string &err);
     bool FinishLoad(const Request &request, std::size_t reqIdx, const kv::TaskResult &result,
-                    std::int64_t startNs, std::string &err);  // 读回内容仅明细日志人工核对
+                    std::int64_t latencyNs, std::string &err);  // 读回内容仅明细日志人工核对
 
     /**
      * put/get 明细日志（每 entry 一行，id(请求序号) + 字段名(值) 形式）：get 无论 entry 状态
-     * 总是读回缓冲（预填哨兵串即"没读到数据"标记），put 仅成功 entry 读回、失败以 "-" 占位
+     * 读回缓冲（预填哨兵串即"没读到数据"标记），put 仅成功 entry 读回；on_high 时 value/tail 为 "-"
      */
     bool WritePutGetLog(const Request &request, std::size_t reqIdx, const kv::TaskResult &result,
                         const char *opcode, std::string &err);
@@ -79,7 +82,7 @@ private:
                         std::uint64_t failed, std::uint64_t deleted,
                         const std::string &deleteResult);
     bool FinishDelete(const Request &request, std::size_t reqIdx, const kv::TaskResult &result,
-                      std::int64_t startNs, std::string &err);
+                      std::int64_t latencyNs, std::string &err);
 
     static bool IsNotFound(const kv::Status &status);  // "目标 key 无数据"观察，非工具失败
     // 任务级失败按全部 entry 计，entryStatus 缺失的差额也按失败计
@@ -90,7 +93,8 @@ private:
 
     KvClientUtil *client_{nullptr};        // 不拥有
     DeviceAllocator *allocator_{nullptr};  // 不拥有
-    bool perf_{false};
+    PerfMode perfMode_{PerfMode::OFF};
+    bool latencyBreakdown_{false};
     std::size_t detailValueLimit_{1024};
     MetricsCollector metrics_;
 };

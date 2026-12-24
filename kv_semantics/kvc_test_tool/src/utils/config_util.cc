@@ -140,6 +140,11 @@ bool ConfigUtil::Load(const std::string &path, std::string &err)
 
 bool ConfigUtil::Check(std::string &err)
 {
+    const auto perf = config_parse::RequireValue(values_, "perf");
+    if (perf != "off" && perf != "on" && perf != "on_high") {
+        err = "invalid perf: " + perf + " (expected off, on or on_high)";
+        return false;
+    }
     const int rt = config_parse::RequireInt(values_, "runtime");
     const int lp = config_parse::RequireInt(values_, "loop");
     if (rt == 0 && lp == 0) {
@@ -191,6 +196,13 @@ bool ConfigUtil::Check(std::string &err)
         return false;
     }
 
+    const auto latencyBreakdown =
+        config_parse::OptionalValue(values_, "metrics_latency_breakdown", "on");
+    if (latencyBreakdown != "on" && latencyBreakdown != "off") {
+        err = "invalid metrics_latency_breakdown: " + latencyBreakdown + " (expected on or off)";
+        return false;
+    }
+
     const int inflightCount = GetInflightCount();
     if (inflightCount < 1) {
         err = "invalid inflightcount: " + std::to_string(inflightCount) +
@@ -219,7 +231,7 @@ void ConfigUtil::Print() const
     LOG_INFO("testmode={}", GetTestMode());
     LOG_INFO("runtime={}", GetRuntime());
     LOG_INFO("loop={}", GetLoop());
-    LOG_INFO("perf={}", GetPerf());
+    LOG_INFO("perf={}", config_parse::RequireValue(values_, "perf"));
     LOG_INFO("detail_value_bytes={}", GetDetailValueBytes());
     LOG_INFO("onlyconnect={}", GetOnlyConnect());
     LOG_INFO("autodisconnect={}", GetAutoDisconnect());
@@ -227,6 +239,7 @@ void ConfigUtil::Print() const
     LOG_INFO("p99_interval_s={}", GetP99IntervalSecs());
     LOG_INFO("inflightcount={}", GetInflightCount());
     LOG_INFO("metrics_exporter={}", GetMetricsExporter() ? "on" : "off");
+    LOG_INFO("metrics_latency_breakdown={}", GetLatencyBreakdown() ? "on" : "off");
     LOG_INFO("metrics_exporter_port={}", GetMetricsExporterPort());
     LOG_INFO("startcoreid={}", GetStartCoreId());
     LOG_INFO("numjobs={}", GetNumJobs());

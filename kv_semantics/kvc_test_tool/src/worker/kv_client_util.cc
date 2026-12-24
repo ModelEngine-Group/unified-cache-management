@@ -23,7 +23,17 @@
  * */
 
 #include "worker/kv_client_util.h"
+#include <chrono>
 #include "log/logger_manager.h"
+
+namespace {
+std::int64_t CurrentNs()
+{
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+}  // namespace
 
 bool KvClientUtil::Init(const std::string &confPath, std::string &err)
 {
@@ -88,13 +98,15 @@ bool KvClientUtil::UnregisterRegions(const std::vector<kv::MRHandle> &handles, s
 }
 
 bool KvClientUtil::StoreAsync(const std::vector<kv::KVBuffer> &entries, kv::TaskId &taskId,
-                              const kv::IoContext &options, std::string &err)
+                              const kv::IoContext &options, ApiCallTiming &timing, std::string &err)
 {
     if (!initialized_) {
         err = "kv client not initialized";
         return false;
     }
+    timing.startNs = CurrentNs();
     kv::Status status = client_->StoreAsync(entries, taskId, options);
+    if (timing.measureRoundTrip) { timing.endNs = CurrentNs(); }
     if (!status.ok()) {
         err = "store task submit failed: " + status.message;
         return false;
@@ -103,13 +115,15 @@ bool KvClientUtil::StoreAsync(const std::vector<kv::KVBuffer> &entries, kv::Task
 }
 
 bool KvClientUtil::LoadAsync(const std::vector<kv::KVBuffer> &entries, kv::TaskId &taskId,
-                             const kv::IoContext &options, std::string &err)
+                             const kv::IoContext &options, ApiCallTiming &timing, std::string &err)
 {
     if (!initialized_) {
         err = "kv client not initialized";
         return false;
     }
+    timing.startNs = CurrentNs();
     kv::Status status = client_->LoadAsync(entries, taskId, options);
+    if (timing.measureRoundTrip) { timing.endNs = CurrentNs(); }
     if (!status.ok()) {
         err = "load task submit failed: " + status.message;
         return false;
@@ -118,13 +132,15 @@ bool KvClientUtil::LoadAsync(const std::vector<kv::KVBuffer> &entries, kv::TaskI
 }
 
 bool KvClientUtil::QueryAsync(const std::vector<kv::CacheKey> &keys, kv::TaskId &taskId,
-                              const kv::IoContext &options, std::string &err)
+                              const kv::IoContext &options, ApiCallTiming &timing, std::string &err)
 {
     if (!initialized_) {
         err = "kv client not initialized";
         return false;
     }
+    timing.startNs = CurrentNs();
     kv::Status status = client_->QueryAsync(keys, taskId, options);
+    if (timing.measureRoundTrip) { timing.endNs = CurrentNs(); }
     if (!status.ok()) {
         err = "query task submit failed: " + status.message;
         return false;
@@ -133,13 +149,16 @@ bool KvClientUtil::QueryAsync(const std::vector<kv::CacheKey> &keys, kv::TaskId 
 }
 
 bool KvClientUtil::DeleteAsync(const std::vector<kv::CacheKey> &keys, kv::TaskId &taskId,
-                               const kv::IoContext &options, std::string &err)
+                               const kv::IoContext &options, ApiCallTiming &timing,
+                               std::string &err)
 {
     if (!initialized_) {
         err = "kv client not initialized";
         return false;
     }
+    timing.startNs = CurrentNs();
     kv::Status status = client_->DeleteAsync(keys, taskId, options);
+    if (timing.measureRoundTrip) { timing.endNs = CurrentNs(); }
     if (!status.ok()) {
         err = "delete task submit failed: " + status.message;
         return false;
@@ -148,13 +167,15 @@ bool KvClientUtil::DeleteAsync(const std::vector<kv::CacheKey> &keys, kv::TaskId
 }
 
 bool KvClientUtil::Wait(kv::TaskId taskId, std::uint64_t timeoutMs, kv::TaskResult &result,
-                        std::string &err)
+                        ApiCallTiming &timing, std::string &err)
 {
     if (!initialized_) {
         err = "kv client not initialized";
         return false;
     }
+    if (timing.measureRoundTrip) { timing.startNs = CurrentNs(); }
     kv::Status status = client_->Wait(taskId, timeoutMs, result);
+    timing.endNs = CurrentNs();
     // 底层 Wait 的返回值即任务级结果状态：等待本身失败仅限超时与任务不存在，
     // 其余非 OK（如 PARTIAL_FAILED）是任务数据结果，交由调用方在 result 中分类观察
     if (status.code == kv::StatusCode::TIMEOUT || status.code == kv::StatusCode::TASK_NOT_FOUND) {

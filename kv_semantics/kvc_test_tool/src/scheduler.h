@@ -103,6 +103,7 @@ private:
     std::vector<std::unique_ptr<Executor>> executors_;
     std::unique_ptr<DeviceAllocator> allocator_;
     std::vector<std::uint64_t> bufferAddrs_;  // 注册后地址不得再变
+    PerfMode perfMode_{PerfMode::OFF};
     std::size_t bufferSize_{0};
     std::vector<kv::RegisteredMemory> registered_;
 

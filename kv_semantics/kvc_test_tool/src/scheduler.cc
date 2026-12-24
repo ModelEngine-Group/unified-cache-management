@@ -89,6 +89,7 @@ bool Scheduler::initializeAndRegister(const std::string &confPath, const ConfigU
     metricsManager_.SetClientId(kvClientId);
     LOG_INFO("Scheduler: metrics client_id=\"{}\"", kvClientId.empty() ? "(unset)" : kvClientId);
 
+    perfMode_ = config.GetPerfMode();
     // 每块整块写 'A' 底色（value 只写前缀不补齐）后组装 MR 注册
     std::vector<kv::MemoryRegion> regions;
     regions.reserve(bufferCount);
@@ -147,7 +148,8 @@ bool Scheduler::PrepareExecutors(const ConfigUtil &config, std::string &err)
         executors_.push_back(std::make_unique<Executor>());
         executors_.back()->SetClient(client_.get());
         executors_.back()->SetAllocator(allocator_.get());
-        executors_.back()->SetPerfMode(config.GetPerf());
+        executors_.back()->SetPerfMode(perfMode_);
+        executors_.back()->SetLatencyBreakdown(config.GetLatencyBreakdown());
         executors_.back()->SetDetailValueLimit(config.GetDetailValueBytes());
     }
     LOG_INFO("Scheduler: {} executors prepared (startcoreid={})", executors_.size(), startCoreId_);
@@ -367,9 +369,7 @@ void Scheduler::WorkerLoop(int workerId, int testmode)
             continue;
         }
         const OpType op = MapOp(task.op);
-        const std::int64_t startNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                         std::chrono::steady_clock::now().time_since_epoch())
-                                         .count();
+        std::int64_t startNs = 0;
         std::string submitErr;
         kv::TaskId taskId = kv::kInvalidTaskId;
         if (StopRequested()) {
@@ -377,7 +377,7 @@ void Scheduler::WorkerLoop(int workerId, int testmode)
             BroadcastExit();
             continue;
         }
-        if (!executor->Submit(op, request, taskId, submitErr)) {
+        if (!executor->Submit(op, request, taskId, startNs, submitErr)) {
             RecordFail("task " + std::to_string(reqSeq) + " submit failed: " + submitErr);
             ReleaseBuffers(owned);
             continue;
@@ -580,9 +580,12 @@ bool Scheduler::buildTaskRequest(const OrcTask &task, int testmode,
     request.entries.reserve(task.entries.size());
 
     // mode1 种子串时间戳（毫秒）batch 内共用，for 外生成一次
-    const std::int64_t seedTimeMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                        std::chrono::system_clock::now().time_since_epoch())
-                                        .count();
+    const std::int64_t seedTimeMs =
+        task.op == OrcOp::PUT && testmode == 1 && perfMode_ != PerfMode::ON_HIGH
+            ? std::chrono::duration_cast<std::chrono::milliseconds>(
+                  std::chrono::system_clock::now().time_since_epoch())
+                  .count()
+            : 0;
 
     for (std::size_t index = 0; index < task.entries.size(); ++index) {
         const RequestOrc &orc = task.entries[index];
@@ -600,14 +603,12 @@ bool Scheduler::buildTaskRequest(const OrcTask &task, int testmode,
             continue;
         }
 
-        // value 只写前缀不补齐（device 语义经分配器 H2D 拷贝）；GET 预填哨兵串（见下）
-        const std::vector<std::uint8_t> block = BuildValueBlock(orc, testmode, seedTimeMs);
         if (orc.length > bufferSize_) {
             err = "entry length " + std::to_string(orc.length) + " exceeds value buffer size " +
                   std::to_string(bufferSize_);
             return false;
         }
-        if (task.op == OrcOp::GET) {
+        if (task.op == OrcOp::GET && perfMode_ != PerfMode::ON_HIGH) {
             // 块起始预填哨兵串：命中被读回数据覆盖，未命中时显示哨兵串即"没读到数据"
             constexpr char kGetSentinel[] = "unknownvaluebeforegetrequest,,,";
             const std::size_t sentinelLen = std::min(bufferSize_, sizeof(kGetSentinel) - 1);
@@ -615,10 +616,17 @@ bool Scheduler::buildTaskRequest(const OrcTask &task, int testmode,
                 err = "get sentinel prefill failed: " + err;
                 return false;
             }
-        } else if (!block.empty() && !allocator_->Write(bufferAddrs_[owned[index]], block.data(),
-                                                        block.size(), err)) {
-            err = "value block write failed: " + err;
-            return false;
+        } else if (task.op == OrcOp::PUT && perfMode_ != PerfMode::ON_HIGH) {
+            // 直接引用输入或种子串，避免为每个 value 另分配和拷贝临时数组。
+            std::string seed;
+            if (testmode == 1) { seed = BuildValueSeed(orc, seedTimeMs); }
+            const auto &value = testmode == 1 ? seed : orc.value;
+            const auto size = std::min(value.size(), static_cast<std::size_t>(orc.length));
+            if (size != 0 &&
+                !allocator_->Write(bufferAddrs_[owned[index]], value.data(), size, err)) {
+                err = "value block write failed: " + err;
+                return false;
+            }
         }
 
         // region.size 改写为本次 IO 长度（orc.length）；offset 为存储侧块内偏移，须 512 对齐

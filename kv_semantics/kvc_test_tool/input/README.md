@@ -14,6 +14,7 @@ value 可省略：
 value 是固定字段（op ns key offset length）之后的剩余全部内容，允许包含空格。
 - 当 testmode=1 时，由系统生成，用户写了也不生效。生成规则：使用 input 原文 key 或生成式 batch 的完整十进制 key，依次以空格拼接 offset、length、当前时间（%Y-%m-%d %H:%M:%S.mmm，毫秒固定 3 位数字、不足补 0，0 毫秒为 .000）。种子串只写一次不补齐（超length截断），后面是'A'或上次残留；同一个batch共用同一时间戳
 - 当 testmode=2 时，由 value 文件中的 value 指定。程序启动时，缓冲区会全部初始化为A，每次只写value前缀，不补齐，后面是啥就是啥
+- `perf=on_high` 时，复用注册缓冲直接下发 PUT/GET，跳过上述 value 前缀生成和写入、GET 哨兵预填与读回回显。
 
 生成式 batch（批量随机 key，key 由参数生成、批内不写 entry 行）：
 - get / put 头行: optype batch ns=x num=N offset=o length=l key_random_id=seed（ns 也可写 nsid=数字，与手工批头同规则）
@@ -52,6 +53,6 @@ get 任务明细写入 log.get_dir 目录下 log.get_file_name 文件，每个en
 - key_high2_low8 按原文 key 的整数值计算 `high = uint16_t(key >> 64)`、`low = uint64_t(key)`，以无符号十进制数按高 2 字节、低 8 字节的顺序输出，作为独立日志字段
 
 put/exist/delete 任务明细写入 log.other_dir 目录下 log.other_file_name 文件：put每个entry一行、格式与get同款（opcode位置为put；value仅成功entry读回，失败以-占位）；exist与delete每任务一行聚合格式，形如 id(任务号), (exist), ns (tenant), prefix (true|false，前缀/精确匹配开关，缺省为false), all_block_ids[key1,key2] key_high[原文key 高16位,原文key 高16位] prefix_hit_len (前缀命中key数)，prefix=false 精确模式时追加 exist_result [逐key命中结果，1=存在/0=不存在，逗号分隔、与all_block_ids位置一一对应] 与 exist_count_from_tool (命中key总数，该值为工具侧从exist_result位图数出的派生值、非接口透传，_from_tool 即此标记，数数在延迟采样之后不影响延迟统计)（prefix=true 前缀模式接口仅返回前缀长度，无逐key位图、不输出exist_result），delete为 delete_result [逐key删除结果，1=删除成功/0=未删除（key不存在或删除失败），逗号分隔、与all_block_ids位置一一对应] delete_count_from_tool (成功删除key数，工具侧数出的派生值、非接口透传)（注：FAKE backend的删除为幂等语义，key不存在也返回成功，故FAKE链路上delete_result恒为1；0仅出现在后端区分存在性或删除真实失败时）。exist/delete 行末统一追加 key_high2_low8[高2字节 低8字节,高2字节 低8字节]，与 all_block_ids 位置一一对应。
-perf=off（缺省）全量记录；perf=on时仅打印失败请求的明细与主日志每batch汇总行（成功批次不打印：get/put为任务级或该entry返回码非0含未命中，exist为任一key未存在，delete为任一key未命中或失败），明细日志文件仍创建，主日志的窗口/P99/总计行与错误告警不受perf影响仍按log.level输出
+perf=off（缺省）全量记录；perf=on 或 on_high 时仅打印失败请求的明细与主日志每 batch 汇总行（get/put 为任务级或该 entry 返回码非 0 含未命中，exist 为任一 key 未存在，delete 为任一 key 未命中或失败）。on 保留 value 的拼接和失败明细回显，on_high 的 PUT/GET 失败明细 value/tail 为 `-`。明细日志文件仍创建，主日志的窗口/P99/总计行与错误告警仍按 log.level 输出。
 
 get 读回不自动比对：读回内容以明细日志 value 字段为准人工核对（首段超过 detail_value_bytes 截断显示）；put 与 get 的 offset 不对称时读回为块中段、与 put 明细显示的块起始内容不对应属正常现象。

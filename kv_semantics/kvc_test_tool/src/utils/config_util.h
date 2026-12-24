@@ -31,6 +31,8 @@
 #include "utils/config_parse.h"
 #include "utils/log_config_util.h"
 
+enum class PerfMode { OFF, ON, ON_HIGH };
+
 /**
  * 全局配置中心（单例）：原始键值以 string 缓存，getter 按需解析；缺 key / 坏值抛
  * std::runtime_error（由 main 统一 catch）；Load/Check 为 bool + err 契约。
@@ -46,7 +48,12 @@ public:
     int GetTestMode() const { return config_parse::RequireInt(values_, "testmode"); }
     int GetRuntime() const { return config_parse::RequireInt(values_, "runtime"); }
     int GetLoop() const { return config_parse::RequireInt(values_, "loop"); }
-    bool GetPerf() const { return config_parse::RequireValue(values_, "perf") == "on"; }
+    PerfMode GetPerfMode() const
+    {
+        const auto value = config_parse::RequireValue(values_, "perf");
+        if (value == "on_high") { return PerfMode::ON_HIGH; }
+        return value == "on" ? PerfMode::ON : PerfMode::OFF;
+    }
     std::size_t GetDetailValueBytes() const  // 0 不截断
     {
         const int bytes = config_parse::OptionalInt(values_, "detail_value_bytes", 1024);
@@ -72,6 +79,10 @@ public:
     bool GetMetricsExporter() const  // on 启动 /metrics HTTP 端点
     {
         return config_parse::OptionalValue(values_, "metrics_exporter", "off") == "on";
+    }
+    bool GetLatencyBreakdown() const
+    {
+        return config_parse::OptionalValue(values_, "metrics_latency_breakdown", "on") == "on";
     }
     int GetMetricsExporterPort() const
     {
