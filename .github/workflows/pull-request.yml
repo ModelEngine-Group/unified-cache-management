@@ -95,6 +95,7 @@ jobs:
 
   lint-and-unit-tests:
     needs: pre-check
+    if: ${{ false }}  # TEMP: only run the model-check jobs; revert this commit before merge
     # Keep the call so required child checks report Skipped on docs-only PRs.
     uses: ./.github/workflows/lint-and-test.yml
     with:
@@ -103,9 +104,7 @@ jobs:
   native-wheel-build:
     name: Native Wheel Matrix
     needs: pre-check
-    if: >-
-      needs.pre-check.outputs.native_wheel_required == 'true' &&
-      github.event.pull_request.draft == false
+    if: ${{ false }}  # TEMP: only run the model-check jobs; revert this commit before merge
     permissions:
       contents: read
       packages: read
@@ -117,7 +116,7 @@ jobs:
   native-wheel-compile:
     name: native-wheel-compile
     needs: [pre-check, native-wheel-build]
-    if: ${{ always() }}
+    if: ${{ false }}  # TEMP: only run the model-check jobs; revert this commit before merge
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -153,14 +152,7 @@ jobs:
     timeout-minutes: 30
     runs-on: [self-hosted, npu, a2]
     needs: [pre-check, lint-and-unit-tests, test-model-check-a2-cpu, test-model-check-a2-npu]
-    if: >-
-      ${{
-        always() &&
-        needs.pre-check.outputs.code_changed == 'true' &&
-        needs.lint-and-unit-tests.result == 'success' &&
-        github.repository == 'ModelEngine-Group/unified-cache-management' &&
-        github.event.pull_request.draft == false
-      }}
+    if: ${{ false }}  # TEMP: only run the model-check jobs; revert this commit before merge
     permissions:
       checks: write
       pull-requests: write
@@ -292,7 +284,7 @@ jobs:
   test-model-check-a2-cpu:
     timeout-minutes: 120
     runs-on: [self-hosted, npu, a2]
-    needs: [pre-check, lint-and-unit-tests]
+    needs: [pre-check]
     if: >-
       needs.pre-check.outputs.code_changed == 'true' &&
       github.repository == 'ModelEngine-Group/unified-cache-management' &&
@@ -457,7 +449,7 @@ jobs:
   test-model-check-a2-npu:
     timeout-minutes: 120
     runs-on: [self-hosted, npu, a2]
-    needs: [pre-check, lint-and-unit-tests, test-model-check-a2-cpu]
+    needs: [pre-check, test-model-check-a2-cpu]
     if: >-
       always() &&
       needs.pre-check.outputs.code_changed == 'true' &&
