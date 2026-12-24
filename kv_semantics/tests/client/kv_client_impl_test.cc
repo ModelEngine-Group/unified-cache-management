@@ -785,13 +785,14 @@ TEST(KvClientImplTest, Lifecycle_ShutdownDrainsFullTaskQueue)
     }
 
     for (std::size_t index = 0; index < 2; ++index) {
-        EXPECT_TRUE(client
-                        ->StoreAsync(
-                            {
-                                KVBuffer{MakeCacheKey("queued-" + std::to_string(index)), {}}
+        EXPECT_TRUE(
+            client
+                ->StoreAsync("",
+                             {
+                                 KVBuffer{MakeCacheKey("queued-" + std::to_string(index)), {}}
         },
-                            taskId)
-                        .ok());
+                             taskId)
+                .ok());
     }
 
     auto shutdown = std::async(std::launch::async, [&] { return client->Shutdown(); });
@@ -852,22 +853,22 @@ TEST(KvClientImplTest, Dispatch_UsesSingleProtocolForSingleEntryOperations)
     ASSERT_TRUE(client->Wait(taskId, 100, result).ok());
 
     ASSERT_TRUE(client
-                    ->StoreAsync(
-                        {
-                            KVBuffer{MakeCacheKey("store-batch-0"), {}},
-                            KVBuffer{MakeCacheKey("store-batch-1"), {}}
+                    ->StoreAsync("",
+                                 {
+                                     KVBuffer{MakeCacheKey("store-batch-0"), {}},
+                                     KVBuffer{MakeCacheKey("store-batch-1"), {}}
     },
-                        taskId)
+                                 taskId)
                     .ok());
     ASSERT_TRUE(client->Wait(taskId, 100, result).ok());
 
     ASSERT_TRUE(client
-                    ->LoadAsync(
-                        {
-                            KVBuffer{MakeCacheKey("load-batch-0"), {}},
-                            KVBuffer{MakeCacheKey("load-batch-1"), {}}
+                    ->LoadAsync("",
+                                {
+                                    KVBuffer{MakeCacheKey("load-batch-0"), {}},
+                                    KVBuffer{MakeCacheKey("load-batch-1"), {}}
     },
-                        taskId)
+                                taskId)
                     .ok());
     ASSERT_TRUE(client->Wait(taskId, 100, result).ok());
 
@@ -924,22 +925,22 @@ TEST(KvClientImplTest, Dispatch_WaitCallbackUsesStoreProtocols)
 
     TaskId taskId = kInvalidTaskId;
     ASSERT_TRUE(client
-                    ->StoreAsync(
-                        {
-                            KVBuffer{MakeCacheKey("store-single"), {}}
+                    ->StoreAsync("",
+                                 {
+                                     KVBuffer{MakeCacheKey("store-single"), {}}
     },
-                        taskId, IoContext{})
+                                 taskId, IoContext{})
                     .ok());
     TaskResult result;
     ASSERT_TRUE(client->Wait(taskId, 100, result).ok());
 
     ASSERT_TRUE(client
-                    ->StoreAsync(
-                        {
-                            KVBuffer{MakeCacheKey("store-batch-0"), {}},
-                            KVBuffer{MakeCacheKey("store-batch-1"), {}}
+                    ->StoreAsync("",
+                                 {
+                                     KVBuffer{MakeCacheKey("store-batch-0"), {}},
+                                     KVBuffer{MakeCacheKey("store-batch-1"), {}}
     },
-                        taskId, IoContext{})
+                                 taskId, IoContext{})
                     .ok());
     ASSERT_TRUE(client->Wait(taskId, 100, result).ok());
 
@@ -1181,12 +1182,12 @@ TEST(KvClientImplTest, Routing_UsesRouterConfigFromClientConfigAttrs)
     ASSERT_TRUE(client->Init(config).ok());
 
     TaskId taskId = kInvalidTaskId;
-    auto status = client->StoreAsync(
-        {
-            KVBuffer{keyForAsu10, {}},
-            KVBuffer{keyForAsu20, {}}
+    auto status = client->StoreAsync("",
+                                     {
+                                         KVBuffer{keyForAsu10, {}},
+                                         KVBuffer{keyForAsu20, {}}
     },
-        taskId);
+                                     taskId);
 
     ASSERT_TRUE(status.ok()) << status.message;
     TaskResult result;
@@ -1935,11 +1936,11 @@ TEST(KvClientImplTest, Task_SubmitReturnsResourceBusyWhenQueueIsFull)
     std::vector<TaskId> taskIds;
     TaskId taskId = kInvalidTaskId;
     ASSERT_TRUE(client
-                    ->StoreAsync(
-                        {
-                            KVBuffer{MakeCacheKey("k05"), {}}
+                    ->StoreAsync("",
+                                 {
+                                     KVBuffer{MakeCacheKey("k05"), {}}
     },
-                        taskId)
+                                 taskId)
                     .ok());
     taskIds.emplace_back(taskId);
 
@@ -1953,11 +1954,12 @@ TEST(KvClientImplTest, Task_SubmitReturnsResourceBusyWhenQueueIsFull)
     std::vector<Status> queuedStatuses;
     for (std::size_t index = 0; index < 2; ++index) {
         taskId = kInvalidTaskId;
-        queuedStatuses.emplace_back(client->StoreAsync(
-            {
-                KVBuffer{MakeCacheKey("queued-" + std::to_string(index)), {}}
+        queuedStatuses.emplace_back(
+            client->StoreAsync("",
+                               {
+                                   KVBuffer{MakeCacheKey("queued-" + std::to_string(index)), {}}
         },
-            taskId));
+                               taskId));
         if (queuedStatuses.back().ok()) { taskIds.emplace_back(taskId); }
     }
 
