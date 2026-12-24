@@ -44,12 +44,13 @@ std::int64_t CurrentNs()
         .count();
 }
 
-/** input 的 ns 直接填 IoContext.kvns：协议帧 namespace id 由 kv client 哈希派生（与对端 view
- * 同口径）；exist 的 prefix 显式下发（缺省 false 精确匹配），工具行为不随 kv client conf 漂移 */
+/** input 的 ns 作为显式 kvns 参数随调用下发：协议帧 namespace id 由 kv client 哈希派生（与对端 view
+ * 同口径）；exist 的 queryMode 经 QueryAsync 尾参显式下发（接口缺省 PREFIX 前缀匹配，工具两态都显式
+ * 声明），工具行为不随 kv client conf 漂移 */
 kv::IoContext MakeIoContext(const Request &request)
 {
-    kv::IoContext options{request.ns};
-    options.queryMatchMode = request.prefix ? 1U : 0U;
+    (void)request;
+    kv::IoContext options;
     return options;
 }
 
@@ -100,6 +101,8 @@ void Executor::SetAllocator(DeviceAllocator *allocator) { allocator_ = allocator
 
 void Executor::SetPerfMode(bool perf) { perf_ = perf; }
 
+void Executor::SetStrongConsistency(bool on) { strongConsistency_ = on; }
+
 void Executor::SetDetailValueLimit(std::size_t bytes) { detailValueLimit_ = bytes; }
 
 bool Executor::Submit(OpType op, const Request &request, kv::TaskId &taskId, std::string &err)
@@ -111,16 +114,26 @@ bool Executor::Submit(OpType op, const Request &request, kv::TaskId &taskId, std
     bool submitted = false;
     switch (op) {
         case OpType::QUERY:
-            submitted = client_->QueryAsync(request.keys, taskId, MakeIoContext(request), err);
+            submitted = client_->QueryAsync(
+                request.ns, request.keys, taskId, MakeIoContext(request),
+                request.prefix ? kv::QueryMode::PREFIX : kv::QueryMode::EXACT, err);
             break;
         case OpType::STORE:
-            submitted = client_->StoreAsync(request.entries, taskId, MakeIoContext(request), err);
+            submitted = client_->StoreAsync(request.ns, request.entries, taskId,
+                                            MakeIoContext(request), err);
             break;
         case OpType::LOAD:
-            submitted = client_->LoadAsync(request.entries, taskId, MakeIoContext(request), err);
+            if (strongConsistency_) {
+                submitted = client_->LoadAsyncWithConsistence(request.ns, request.entries, taskId,
+                                                              MakeIoContext(request), err);
+            } else {
+                submitted = client_->LoadAsync(request.ns, request.entries, taskId,
+                                               MakeIoContext(request), err);
+            }
             break;
         case OpType::DELETE:
-            submitted = client_->DeleteAsync(request.keys, taskId, MakeIoContext(request), err);
+            submitted =
+                client_->DeleteAsync(request.ns, request.keys, taskId, MakeIoContext(request), err);
             break;
     }
     if (!submitted) {
