@@ -776,6 +776,8 @@ def raise_cache_capacity_to_store_minimum(vllm_config, kv_cache_config, label=""
     )
     shard = max(shards)
     per_rank_gib = math.ceil(min_slots * shard / ranks / (1 << 30))
+    # UCM requires at least 2 GiB per rank for the FA/WA Cache store.
+    per_rank_gib = max(per_rank_gib, 2)
     for entry in connectors:
         store_config = (
             entry.get("ucm_connector_config") if isinstance(entry, dict) else None

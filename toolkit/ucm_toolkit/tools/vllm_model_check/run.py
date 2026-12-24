@@ -783,12 +783,6 @@ def main(argv: list[str] | None = None) -> None:
     )
 
 
-if __name__ == "__mp_main__" and "UCM_MODEL_CHECK_LAUNCH" in os.environ:
-    _bootstrap(worker_options())
-elif __name__ == "__main__":
-    main()
-
-
 def _snap_expected_hit(scheduler, core, tokens, batch, alignment, expected_hit, vocab):
     """Lower the expected hit to a boundary the scheduler will actually reach."""
     prompt = [(index * 17 + 3) % vocab for index in range(tokens)]
@@ -828,3 +822,9 @@ def _snap_expected_hit(scheduler, core, tokens, batch, alignment, expected_hit, 
         flush=True,
     )
     return snapped, ends
+
+
+if __name__ == "__mp_main__" and "UCM_MODEL_CHECK_LAUNCH" in os.environ:
+    _bootstrap(worker_options())
+elif __name__ == "__main__":
+    main()
