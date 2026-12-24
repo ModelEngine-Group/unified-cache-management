@@ -105,6 +105,13 @@ through with each request.
 8. **Abandoned ABI tasks are reclaimed promptly**: when `Wait` gives up on a task that already reached
    the library, a dedicated reaper thread calls `nids_kv_wait` for it immediately, returning its
    stripe/flow-control budget instead of leaving it until `nids_kv_destroy`.
+9. **Strong-consistency read (`LoadAsyncWithConsistence`)**: routes to the optional
+   `nids_kv_get_batch_integrity` symbol, which validates the returned value block (the ABI sets
+   `IntegrityCheck=1`, DW11[30]). If the loaded `librdma.so` does not export it, the call returns
+   `UNSUPPORTED` with no task submitted (`taskId == kInvalidTaskId`) and **never** downgrades to a
+   plain `nids_kv_get_batch`. An entry that fails validation reports protocol status `5` ("value
+   block not integrity"), a terminal, non-retryable error mapped to `IO_ERROR`, with the batch
+   surfacing as `PARTIAL_FAILED` (not `NOT_FOUND`).
 
 ## IO argument mapping
 
@@ -127,7 +134,8 @@ Call level: `INVALID_PARAM→INVALID_ARGUMENT`, `NOT_INITIALIZED`, `STRIPE_FULL`
 codes (`[-0x107FF,-0x10000]`) are preserved in the message.
 
 Per-entry 4-bit protocol status: `0→OK`, `1→ENTRY_RETRY_ADVISED`, `2→ENTRY_NO_RETRY_ADVISED`,
-`3→ENTRY_KEY_NOT_FOUND`, `4→ENTRY_DATA_NOT_EXIST`. Existence queries mirror the ASU path
+`3→ENTRY_KEY_NOT_FOUND`, `4→ENTRY_DATA_NOT_EXIST`, `5→IO_ERROR` (value block not integrity, from
+`nids_kv_get_batch_integrity`). Existence queries mirror the ASU path
 (`ENTRY_KEY_EXIST` for hits, `ENTRY_KEY_NOT_EXIST` for misses) and a delete entry with
 `out_deleted=0` reports `ENTRY_DELETE_FAILED`.
 

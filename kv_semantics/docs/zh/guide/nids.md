@@ -89,6 +89,11 @@ UCM `AsuStore` 侧的对应键：`asu_backend: nids`、`asu_nids_main_config_pat
    IO，任务以该错误完成。
 8. **被放弃的 ABI 任务会被尽快回收**：`Wait` 超时放弃任务后，若该任务已提交进库，由一个专用的回收
    线程立即 `nids_kv_wait` 掉它，把 stripe/流控预算还给库，而不是留到 `nids_kv_destroy`。
+9. **强一致读（`LoadAsyncWithConsistence`）**：走可选的 `nids_kv_get_batch_integrity` 符号，该校验
+   返回的 value block（ABI 置 `IntegrityCheck=1`，DW11[30]）。若已加载的 `librdma.so` 未导出该符号，
+   调用直接返回 `UNSUPPORTED` 且不提交任务（`taskId == kInvalidTaskId`），**绝不降级**为普通
+   `nids_kv_get_batch`。未通过校验的 entry 上报协议状态 `5`（"value block not integrity"），为终止态、
+   不可重试，映射为 `IO_ERROR`，整批上报为 `PARTIAL_FAILED`（而非 `NOT_FOUND`）。
 
 ## IO 参数映射
 
@@ -111,7 +116,8 @@ UCM `AsuStore` 侧的对应键：`asu_backend: nids`、`asu_nids_main_config_pat
 服务端 CQE 错误（`[-0x107FF,-0x10000]`）保留在消息中。
 
 每个 entry 的 4bit 协议状态：`0→OK`、`1→ENTRY_RETRY_ADVISED`、`2→ENTRY_NO_RETRY_ADVISED`、
-`3→ENTRY_KEY_NOT_FOUND`、`4→ENTRY_DATA_NOT_EXIST`。存在性查询的 entry 状态与 ASU 路径一致：
+`3→ENTRY_KEY_NOT_FOUND`、`4→ENTRY_DATA_NOT_EXIST`、`5→IO_ERROR`（value block 未通过完整性校验，来自
+`nids_kv_get_batch_integrity`）。存在性查询的 entry 状态与 ASU 路径一致：
 命中 `ENTRY_KEY_EXIST`、未命中 `ENTRY_KEY_NOT_EXIST`；删除操作 `out_deleted=0` 的条目返回
 `ENTRY_DELETE_FAILED`。
 
