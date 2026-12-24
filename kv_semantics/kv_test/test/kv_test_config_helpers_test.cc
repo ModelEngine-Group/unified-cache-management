@@ -41,7 +41,7 @@ TEST(KvTestConfigHelpersTest, FakeDefaultsDoNotModifyAivTransport)
 
     const auto& patchedFake = config.asuClientConfig.transportConfigs[0];
     EXPECT_EQ(patchedFake.providerType, kv::TransProviderType::FAKE);
-    EXPECT_EQ(patchedFake.attrs.at("kv_ns_id"), "1");
+    EXPECT_EQ(patchedFake.attrs.at("kv_ns_id"), "42");
     EXPECT_TRUE(config.asuClientConfig.namespaceValueSizes.empty());
     EXPECT_EQ(patchedFake.attrs.at("sc"), "false");
     EXPECT_EQ(patchedFake.attrs.at("fake_backend.path"), "./kv-test-fake-backend-store");

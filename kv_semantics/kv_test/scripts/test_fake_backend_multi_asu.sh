@@ -21,7 +21,11 @@ assert_contains "${LOG}" "total=64"
 assert_contains "${LOG}" "exists=64"
 assert_contains "${LOG}" "missing=0"
 
-# Both transports address the same target namespace.
+# Both ASUs must store keys in the same namespace.
+namespaces=("${STORE}/asu-1"/ns-*)
+[[ "${#namespaces[@]}" -eq 1 ]]
+assert_dir_has_bins "${namespaces[0]}"
+assert_dir_has_bins "${STORE}/asu-2/${namespaces[0]##*/}"
 bins=$(find "${STORE}" -type f -name '*.bin' | wc -l)
 [[ "$bins" -eq 64 ]]
 
