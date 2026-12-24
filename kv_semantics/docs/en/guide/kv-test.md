@@ -282,8 +282,10 @@ standalone file keys. Compatibility aliases are omitted.
 | `model.*` | Raw entries retained in `KvClientConfig::attrs` for the internal model layout parser. Not applied by Client initialization or `config check`; see the [model layout configuration](kv-client-user-guide.md#model-layout-configuration) boundary. |
 
 `inference.engine` selects how `CacheKey::FromString` inputs are normalized
-before routing. `CacheKey::FromBytes` preserves the eight encoded bytes without engine-specific
-parsing and uses `transport.kv_ns_id` from the first node configuration (0 if absent).
+before routing. The `kvns` argument supplies the base namespace for string keys.
+`CacheKey::FromBytes` preserves the eight encoded bytes without engine-specific
+parsing. The client hashes a nonempty `kvns` to obtain the namespace ID. With an
+empty `kvns`, it uses `transport.kv_ns_id` from the first node configuration (0 if absent).
 
 - `generic` hashes the complete string key and uses the supplied namespace.
 - `vllm_ascend` extracts named `@group:<id>` and `@pp_rank:<id>` fields. For

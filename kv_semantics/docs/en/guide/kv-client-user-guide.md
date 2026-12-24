@@ -147,7 +147,7 @@ Framework adapters use [kv_client.h](../../../include/kv_client.h) and [kv_types
 | Query cache blocks | `QueryAsync()` |
 | Store or load cache blocks | `StoreAsync()` / `LoadAsync()` |
 | Delete cache blocks | `DeleteAsync()` |
-| Check completion and retrieve results | `Check()` / `Wait()` |
+| Check completion and retrieve results | `Check()` / `Wait()` / `GetFinished()` |
 | Register or unregister buffers | `RegisterRegions()` / `UnregisterRegions()` |
 
 ### Query example
@@ -168,15 +168,13 @@ int main(int argc, char** argv)
     status = client->Init(config);
     if (!status.ok()) { std::cerr << status.message << '\n'; return 1; }
 
-    kv::IoOptions options;
-    options.kvns = "demo";
     kv::TaskId taskId = kv::kInvalidTaskId;
-    status = client->QueryAsync({kv::CacheKey::FromString("block-1")}, taskId, options);
+    status = client->QueryAsync("demo", {kv::CacheKey::FromString("block-1")}, taskId);
     if (status.ok()) {
         kv::TaskResult result;
         status = client->Wait(taskId, 5000, result);
         if (status.ok() && result.queryResult) {
-            std::cout << "prefix hits: " << result.queryResult->prefixHitKeys << '\n';
+            std::cout << "prefix hits: " << result.queryResult->matchedKeyCount << '\n';
         }
     }
     if (!status.ok()) { std::cerr << status.message << '\n'; }
@@ -205,16 +203,14 @@ entry.buffer.region = registered.front().region;
 entry.buffer.handle = registered.front().handle;
 entry.offset = 0;
 
-kv::IoOptions options;
-options.kvns = "demo";
 kv::TaskId taskId = kv::kInvalidTaskId;
-status = client->StoreAsync({entry}, taskId, options);
+status = client->StoreAsync("demo", {entry}, taskId);
 if (status.ok()) {
     kv::TaskResult result;
     status = client->Wait(taskId, 5000, result);
     // On PARTIAL_FAILED, inspect result.entryStatus in original input order.
 }
-auto cleanupStatus = client->UnregisterRegions({registered.front().handle});
+auto cleanupStatus = client->UnregisterRegions(registered);
 return status.ok() ? cleanupStatus : status;
 ```
 
@@ -222,7 +218,7 @@ For Load, use the same key, namespace, and remote offset, and provide a sufficie
 
 ### Task status and results
 
-One batch has one TaskId. `Wait()` returns overall status; `TaskResult.entryStatus[i]` describes input entry `i`. For Query, `queryResult.exists[i]` describes key `i`; `prefixHitKeys` counts consecutive hits from the first entry. Check operation status before interpreting hits. A query hit still requires Load completion before using data.
+One batch has one TaskId. `Wait()` returns overall status; `TaskResult.entryStatus[i]` describes input entry `i`. For Query, `queryResult.exists[i]` describes key `i`; `matchedKeyCount` counts consecutive hits from the first entry. Check operation status before interpreting hits. A query hit still requires Load completion before using data.
 
 `QueryResult.valueSizes[i]` optionally supplies configured logical bytes in input
 order. Set `client.namespace_value_sizes` (or `KvClientConfig::namespaceValueSizes`)
@@ -235,7 +231,8 @@ queried from storage, and they do not enforce Store/Load lengths or offsets.
 | API | Contract |
 | --- | --- |
 | `*Async()` | Success means submission was accepted. Do not use the output TaskId after failed submission |
-| `Check()` | False for an existing unfinished task; true for a finished or nonexistent task. Retrieve results through `Wait()` |
+| `Check()` | Returns false for an unfinished task and true for a finished or unknown task. Leaves the task intact |
+| `GetFinished(taskIds, results)` | Polls without waiting. Each `results[i].status` reports the outcome of `taskIds[i]`. Completed tasks are consumed. Pending tasks return `IN_PROGRESS` and remain available. Unknown or consumed IDs return `TASK_NOT_FOUND`. The return status covers only the batch call |
 | `Wait()` | `timeoutMs=0` uses the default timeout. The task record is removed on return; never wait for the same TaskId again, regardless of result |
 
 ### Memory management and concurrency
@@ -244,8 +241,8 @@ Applications allocate and own buffers; registration does not allocate payload me
 
 1. Allocate buffers and call `RegisterRegions()`.
 2. Submit Store or Load using returned handles.
-3. Retrieve results with `Wait()`; confirm Load success before consuming data.
-4. Once all referencing tasks finish or return a timeout, call `UnregisterRegions()` before freeing memory.
+3. Retrieve results with `Wait()` or `GetFinished()`. Confirm Load success before consuming data.
+4. Once all referencing tasks finish or return a timeout, pass the `std::vector<kv::RegisteredMemory>` returned by registration to `UnregisterRegions()`. Free the memory after successful unregistration.
 
 | Resource | Constraint |
 | --- | --- |
@@ -257,9 +254,11 @@ Applications allocate and own buffers; registration does not allocate payload me
 
 **Buffers can be reclaimed or reused after a timeout returns.** The Client/Server protocol guarantees no subsequent remote reads or writes to that task's memory. No extra polling or retention until shutdown is needed. If other tasks reference the same region, finish those tasks before unregistering it.
 
-Multiple business threads can submit to one client. Only one thread should call `Wait()` for a given TaskId. A single lifecycle owner should coordinate initialization, registration, and shutdown to avoid unregistration while tasks reference buffers.
+Multiple threads can submit requests to one client. **Only one thread may call `Wait()` or `GetFinished()` for a given TaskId.** Lists passed to `GetFinished()` by different threads must not share any task IDs. If an entry reports `IN_PROGRESS`, the same thread can poll again or call `Wait()` for that task. Each result can be retrieved only once.
 
-Use `IoOptions.prerequisite` to synchronize unfinished device computation before sending Store data. The callback runs on a client worker; long blocking delays later tasks. Referenced events and resources must remain valid. An error prevents sending I/O; an exception produces `INTERNAL_ERROR`.
+A single lifecycle owner should coordinate initialization, registration, and shutdown to avoid unregistration while tasks reference buffers.
+
+Use `IoContext.prerequisite` to synchronize unfinished device computation before sending Store data. The callback runs on a client worker; long blocking delays later tasks. Referenced events and resources must remain valid. An error prevents sending I/O; an exception produces `INTERNAL_ERROR`.
 
 At shutdown, stop submitting, retrieve required results, then call `Shutdown()`. Shutdown does not replace result retrieval.
 
@@ -331,8 +330,8 @@ Addresses use `asu_info.<id>=protocol=UB,local.comm_id=<address>,port=<port>`. S
 
 | Key type | Namespace handling |
 | --- | --- |
-| `CacheKey::FromString()` | Parse by `inference.engine`, derive the namespace from `IoOptions.kvns`, and generate key and namespace IDs |
-| `CacheKey::FromBytes()` | Use the eight-byte key and `transport.kv_ns_id` from the first node configuration, or 0 if absent |
+| `CacheKey::FromString()` | Parse by `inference.engine`, derive the namespace from `kvns`, and generate key and namespace IDs |
+| `CacheKey::FromBytes()` | Preserve the eight-byte key and hash `kvns` for the namespace ID. If `kvns` is empty, use the first node’s `transport.kv_ns_id` (0 if absent). |
 
 `generic` uses the complete string. `vllm_ascend` extracts `@group:<rank>` and `@pp_rank:<rank>`; `sglang` parses `_cp<rank>_pp<rank>_<pool>`. These fields affect the final namespace. For custom keys in other frameworks, choose `generic` and set the base namespace explicitly.
 
@@ -588,7 +587,7 @@ export UC_LOGGER_LEVEL=debug
 | View changes ineffective | Refresh logs, versions, new-node settings | File edits do not trigger refresh; reinitialize for existing-node address changes |
 | Slow Shutdown | Prerequisites, blocked sends, outstanding tasks | Stop submissions, retrieve results, inspect unfinished stages |
 
-Query initializes `exists` to 0 and updates entries only after valid subtask results. A 0 in a failed request does not prove absence. Check overall and per-entry status first. `prefixHitKeys` counts the contiguous prefix: a first-entry miss makes it 0 regardless of later hits.
+Query initializes `exists` to 0 and updates entries only after valid subtask results. A 0 in a failed request does not prove absence. Check overall and per-entry status first. `matchedKeyCount` counts the contiguous prefix: a first-entry miss makes it 0 regardless of later hits.
 
 ### Inference framework integration failures
 

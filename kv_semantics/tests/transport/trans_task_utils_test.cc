@@ -132,7 +132,7 @@ TEST(TransTaskUtilsTest, QueryOkWithoutResultBufferMarksAllKeysExist)
     EXPECT_EQ(queryResult.exists[0], std::uint8_t{1});
     EXPECT_EQ(queryResult.exists[1], std::uint8_t{1});
     EXPECT_EQ(queryResult.exists[2], std::uint8_t{1});
-    EXPECT_EQ(queryResult.prefixHitKeys, std::uint32_t{3});
+    EXPECT_EQ(queryResult.matchedKeyCount, std::uint32_t{3});
 }
 
 TEST(TransTaskUtilsTest, QueryOkIgnoresExistingKeyNumber)
@@ -154,7 +154,7 @@ TEST(TransTaskUtilsTest, QueryOkIgnoresExistingKeyNumber)
     EXPECT_EQ(queryResult.exists[1], std::uint8_t{1});
     EXPECT_EQ(queryResult.exists[2], std::uint8_t{1});
     EXPECT_EQ(queryResult.exists[3], std::uint8_t{1});
-    EXPECT_EQ(queryResult.prefixHitKeys, std::uint32_t{4});
+    EXPECT_EQ(queryResult.matchedKeyCount, std::uint32_t{4});
 }
 
 TEST(TransTaskUtilsTest, QueryCheckResultBufferWithoutSeekControlUsesExistingKeyNumber)
@@ -177,7 +177,7 @@ TEST(TransTaskUtilsTest, QueryCheckResultBufferWithoutSeekControlUsesExistingKey
     EXPECT_EQ(queryResult.exists[1], std::uint8_t{1});
     EXPECT_EQ(queryResult.exists[2], std::uint8_t{0});
     EXPECT_EQ(queryResult.exists[3], std::uint8_t{0});
-    EXPECT_EQ(queryResult.prefixHitKeys, std::uint32_t{2});
+    EXPECT_EQ(queryResult.matchedKeyCount, std::uint32_t{2});
 }
 
 TEST(TransTaskUtilsTest, QueryCheckResultBufferUsesExistEntryStatuses)
@@ -199,7 +199,7 @@ TEST(TransTaskUtilsTest, QueryCheckResultBufferUsesExistEntryStatuses)
     EXPECT_EQ(queryResult.exists[0], std::uint8_t{1});
     EXPECT_EQ(queryResult.exists[1], std::uint8_t{0});
     EXPECT_EQ(queryResult.exists[2], std::uint8_t{1});
-    EXPECT_EQ(queryResult.prefixHitKeys, std::uint32_t{1});
+    EXPECT_EQ(queryResult.matchedKeyCount, std::uint32_t{1});
 }
 
 TEST(TransTaskUtilsTest, MissingResultBufferPropagatesSubBatchError)
