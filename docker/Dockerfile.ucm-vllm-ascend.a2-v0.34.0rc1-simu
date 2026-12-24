@@ -16,13 +16,11 @@ RUN pip config set global.index-url ${PIP_INDEX_URL}
 
 # Do not set PLATFORM: setup.py then builds RUNTIME_ENVIRONMENT=simu, which is
 # what the model check requires for CPU KV. scripts/build_ascend.sh must not be
-# used here because it exports PLATFORM=ascend.
+# used here because it exports PLATFORM=ascend. The installed runtime is
+# checked at run time, where the Ascend driver is mounted.
 RUN pip install --no-cache-dir build cmake && \
     cd /workspace/unified-cache-management && \
     env -u PLATFORM python -m build --no-isolation --wheel && \
-    pip install --no-cache-dir --force-reinstall dist/uc_manager-*.whl && \
-    cd / && \
-    python -c "from ucm.store.pipeline.connector import ucmpipelinestore as s; \
-               assert s.runtime_environment.split('-')[0] == 'simu', s.runtime_environment"
+    pip install --no-cache-dir --force-reinstall dist/uc_manager-*.whl
 
 CMD ["/bin/bash"]

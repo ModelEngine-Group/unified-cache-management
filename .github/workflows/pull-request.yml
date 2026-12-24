@@ -405,7 +405,7 @@ jobs:
             -e UCM_V2_MODEL_ROOT=/models \
             --entrypoint /bin/bash \
             ucm-model-check-a2-cpu:${{ steps.version.outputs.version }} \
-            -lc "set -e; cd /workspace/unified-cache-management/toolkit; python -m pytest -vs tests/test_parallel_model_check.py --junitxml=/workspace/test_results/${RESULT_FILE}"
+            -lc "set -e; cd /workspace/unified-cache-management/toolkit; python -c \"from ucm.store.pipeline.connector import ucmpipelinestore as s; print('UCM runtime:', s.runtime_environment); assert s.runtime_environment.split('-')[0] == 'simu', s.runtime_environment\"; python -m pytest -vs tests/test_parallel_model_check.py --junitxml=/workspace/test_results/${RESULT_FILE}"
           TEST_RC=$?
           ${SUDO} docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
           exit "${TEST_RC}"
@@ -578,7 +578,7 @@ jobs:
             -e UCM_V2_MODEL_ROOT=/models \
             --entrypoint /bin/bash \
             ucm-model-check-a2-npu:${{ steps.version.outputs.version }} \
-            -lc "set -e; cd /workspace/unified-cache-management/toolkit; python -m pytest -vs tests/test_parallel_model_check.py --junitxml=/workspace/test_results/${RESULT_FILE}"
+            -lc "set -e; cd /workspace/unified-cache-management/toolkit; python -c \"from ucm.store.pipeline.connector import ucmpipelinestore as s; print('UCM runtime:', s.runtime_environment); assert s.runtime_environment.split('-')[0] == 'ascend', s.runtime_environment\"; python -m pytest -vs tests/test_parallel_model_check.py --junitxml=/workspace/test_results/${RESULT_FILE}"
           TEST_RC=$?
           ${SUDO} docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
           exit "${TEST_RC}"
