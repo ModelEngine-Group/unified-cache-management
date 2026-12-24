@@ -39,6 +39,7 @@
 #include <queue>
 #include <random>
 #include <set>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <sys/socket.h>
@@ -57,6 +58,7 @@
 #include "common/common_init.h"
 #include "common/config.h"
 #include "common/errno.h"
+#include "crush/CrushWrapper.h"
 #include "include/ceph_assert.h"
 #include "include/encoding.h"
 #include "messages/MOSDBeacon.h"
@@ -88,6 +90,11 @@ constexpr int KV_OSD_AGENT_DEFAULT_PORT = 6800;
 // 创建 kv 命名空间 pool 时使用的 pg_num 固定值
 constexpr int KV_OSD_AGENT_PG_NUM = 4;
 constexpr int OSDMAP_CHECK_INTERVAL_SEC = 30;
+// crush map 读-改-写: 版本冲突 (mon 返回 -EPERM) 时重新读取并重试的次数上限
+constexpr int CRUSH_UPDATE_RETRY_MAX = 32;
+// 版本冲突重试退避: 指数增长, 上限与随机抖动范围(毫秒), 降低多节点同时重试的碰撞
+constexpr int CRUSH_UPDATE_RETRY_BASE_MS = 100;
+constexpr int CRUSH_UPDATE_RETRY_MAX_MS = 30000;
 
 std::string make_crush_root_name(std::string_view kv_pool)
 {
@@ -858,7 +865,8 @@ public:
     }
 
     // 添加 root
-    // CRUSH root创建含参数校验、OSDMap获取, CrushWrapper操作等完整流程
+    // 所有 crush 修改 (建 root、建 rule、移 OSD) 在本地 CrushWrapper
+    // 上完成, 再通过一次带 prior_version 的 osd crush set 提交; 版本冲突时重试.
     // NOLINTBEGIN(huge_method)
     int32_t kv_agent_create_crush_root_impl(char* kvPoolName, uint32_t nameLen, int32_t* osdIdList,
                                             uint32_t listSize)  // NOLINT(g.STD.02-cpp)
@@ -872,116 +880,37 @@ public:
             return -1;
         }
 
-        // -------- 连接集群 --------
-        // --------使用已认证的 monc --------
-        // 查询集群中所有已存在的 OSD
-        // 打点计时: osd ls 查询集群 OSD 列表耗时
-        const auto t_osd_ls_start = std::chrono::steady_clock::now();
+        // 查询集群中所有已存在的 OSD (保持原校验行为)
         ceph::bufferlist outbl;
         std::string outs;
         int32_t ret = mon_command_sync({R"({"prefix": "osd ls"})"}, &outbl, &outs);
-        const auto t_osd_ls_end = std::chrono::steady_clock::now();
-        AGENT_LOG(logger, ::agent::LogLevel::INFO,
-                  "[TIMING] kv_agent_create_crush_root osd ls elapsed_ms=" +
-                      std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(
-                                         t_osd_ls_end - t_osd_ls_start)
-                                         .count()));
         if (ret < 0) {
             AGENT_LOG(logger, ::agent::LogLevel::ERROR,
                       "Failed to query OSD list: ret=" + std::to_string(ret) + " outs=" + outs);
             return ret;
         }
-        std::string osd_list_str = outbl.to_str();
-        ret = checkOsdInCluster(osd_list_str, osdIdList, listSize);
+        ret = checkOsdInCluster(outbl.to_str(), osdIdList, listSize);
         if (ret < 0) { return -1; }
-        AGENT_LOG(logger, ::agent::LogLevel::INFO,
-                  "All " + std::to_string(listSize) + " OSDs verified to exist in cluster");
 
         const auto rootName = make_crush_root_name(kvPoolName);
         const auto ruleName = make_crush_rule_name(kvPoolName);
 
-        // 打点计时: 创建 root bucket 耗时
-        const auto t_root_start = std::chrono::steady_clock::now();
-        // -------- 1. 创建 root bucket --------
-        ret = mon_command_sync({std::string("{\"prefix\": \"osd crush add-bucket\", \"name\": \"") +
-                                rootName + "\", \"type\": \"root\"}"},
-                               &outbl, &outs);
-        // 已存在判断以 outs 为准, 移出 if (ret < 0):mon 对已存在 bucket 可能返回 0
-        // 但 outs 带 "already exists", 仅凭 ret < 0 会漏判.
-        bool root_exists =
-            (outs.find("already exists") != std::string::npos ||
-             outs.find("桶已存在") != std::string::npos || ret == -17);  // EEXIST 兜底
-
-        if (root_exists) {
-            AGENT_LOG(logger, ::agent::LogLevel::INFO,
-                      "RUSH root already exists, continuing: " + outs);
-        } else if (ret < 0) {
-            AGENT_LOG(logger, ::agent::LogLevel::ERROR, "Failed to create CRUSH bucket: " + outs);
-            return ret;
-        } else {
-            AGENT_LOG(logger, ::agent::LogLevel::INFO, "CRUSH root created: " + outs);
-        }
-        // 打点计时: root bucket 创建耗时
-        AGENT_LOG(logger, ::agent::LogLevel::INFO,
-                  "[TIMING] kv_agent_create_crush_root add-bucket elapsed_ms=" +
-                      std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(
-                                         std::chrono::steady_clock::now() - t_root_start)
-                                         .count()));
-        // 打点计时: 创建 rule 耗时
-        const auto t_rule_start = std::chrono::steady_clock::now();
-        // -------- 2. 创建 rule 并绑定到该 root --------
-        outbl.clear();
-        outs.clear();
-        // 命令格式: ceph osd crush rule create-simple <rule-name> <root> <type>
-        ret = mon_command_sync(
-            {std::string("{\"prefix\": \"osd crush rule create-simple\", \"name\": \"") + ruleName +
-             "\", \"root\": \"" + rootName + "\", \"type\": \"host\"}"},
-            &outbl, &outs);
-        // 已存在判断以 outs 为准, 移出 if (ret < 0), 与 add-bucket 处理保持一致.
-        bool rule_exists =
-            (outs.find("already exists") != std::string::npos ||
-             outs.find("规则已存在") != std::string::npos || ret == -17);  // EEXIST 兜底
-        if (rule_exists) {  // 每次都检查一遍, 避免出现 root 创建了 rule 没创建的情况.
-            AGENT_LOG(logger, ::agent::LogLevel::INFO,
-                      "CRUSH rule already exists, continuing: " + outs);
-        } else if (ret < 0) {
-            AGENT_LOG(logger, ::agent::LogLevel::ERROR, "Failed to create rule: " + outs);
-            return ret;
-        } else {
-            AGENT_LOG(logger, ::agent::LogLevel::INFO, "Rule created: " + outs);
-        }
-        // 打点计时: rule 创建耗时
-        AGENT_LOG(logger, ::agent::LogLevel::INFO,
-                  "[TIMING] kv_agent_create_crush_root rule create-simple elapsed_ms=" +
-                      std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(
-                                         std::chrono::steady_clock::now() - t_rule_start)
-                                         .count()));
-        // 打点计时: moveOsd 将 OSD 移动到 root 耗时
-        const auto t_move_start = std::chrono::steady_clock::now();
-        // -------- 3. 将 OSD 移动到该 root --------
-        ret = moveOsd(rootName, osdIdList, listSize);
-        AGENT_LOG(logger, ::agent::LogLevel::INFO,
-                  "[TIMING] kv_agent_create_crush_root moveOsd elapsed_ms=" +
-                      std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(
-                                         std::chrono::steady_clock::now() - t_move_start)
-                                         .count()));
-        if (ret < 0) {
-            AGENT_LOG(logger, ::agent::LogLevel::ERROR,
-                      "Failed to move OSDs to CRUSH bucket: " + outs);
-            return ret;
-        }
-        AGENT_LOG(logger, ::agent::LogLevel::INFO, "OSDs moved to root: " + rootName);
-        // -------- 清理资源 --------
-        outbl.clear();
-        outs.clear();
-        return 0;
+        return update_crush_map([&](CrushWrapper& crush, uint32_t /*version*/) -> int32_t {
+            int32_t r = local_ensure_crush_root(crush, rootName);
+            if (r < 0) { return r; }
+            r = local_ensure_crush_rule(crush, ruleName, rootName);
+            if (r < 0) { return r; }
+            for (uint32_t i = 0; i < listSize; ++i) {
+                r = local_move_osd_into_root(crush, rootName, osdIdList[i]);
+                if (r < 0) { return r; }
+            }
+            return 0;
+        });
     }
     // NOLINTEND(huge_method)
 
-    // 删除 CRUSH Root 及对应 Rule,  to do: 基于 int32_t* osdIdList, uint32_t listSize 进行缩容,
-    // 只有在root为空的情况进行删除。 CRUSH Root
-    // 删除含多层效验、OSDMap同步、CrushWrapper遍历删除等完整流程 NOLINTBEGIN(huge_method,
-    // huge_cyclomatic_complexity)
+    // 删除 CRUSH Root 及对应 Rule, 并把传入的 OSD 从 crush map 中移除.
+    // 所有 crush 修改在本地 CrushWrapper 上完成, 一次 osd crush set 带 prior_version 提交.
     int32_t kv_agent_delete_crush_root_impl(char* kvPoolName, uint32_t nameLen, int32_t* osdIdList,
                                             uint32_t listSize)  // NOLINT(g.STD.02-cpp)
     {
@@ -998,187 +927,68 @@ public:
         const auto rootName = make_crush_root_name(kvPoolName);
         const auto ruleName = make_crush_rule_name(kvPoolName);
 
-        // -------- 使用已认证的 monc --------
-        ceph::bufferlist outbl;
-        std::string outs;
-
-        // -------- 1. 获取 crush dump, 查找 root 及其下的 OSD --------
-        outbl.clear();
-        outs.clear();
-        int32_t ret = mon_command_sync({R"({"prefix": "osd crush dump"})"}, &outbl, &outs);
-        if (ret < 0) {
-            AGENT_LOG(logger, ::agent::LogLevel::ERROR, "Failed to query crush dump: " + outs);
-            return ret;
-        }
-
-        std::string crush_dump_output = outbl.to_str();
-
-        // -------- 2. 解析 crush dump JSON, 找到目标 root --------
-        // 查找 root bucket
-        size_t root_name_pos = crush_dump_output.find("\"" + rootName + "\"");
-        if (root_name_pos == std::string::npos) {
-            AGENT_LOG(logger, ::agent::LogLevel::WARNING,
-                      "Root " + rootName + " does not exist in crush map");
-            return 0;
-        }
-
-        // 找到 root 下面的 items 数组, 如果上面存在肯定是能看到的
-        size_t items_start = crush_dump_output.find("\"items\"", root_name_pos);
-        if (items_start == std::string::npos) {
-            AGENT_LOG(logger, ::agent::LogLevel::ERROR,
-                      "Failed to find items in crush dump for root " + rootName);
-            return -1;
-        }
-
-        // 提取 items 数组
-        size_t bracket_start = crush_dump_output.find("[", items_start);
-        size_t bracket_end = crush_dump_output.find("]", bracket_start);
-        if (bracket_start == std::string::npos || bracket_end == std::string::npos) {
-            AGENT_LOG(logger, ::agent::LogLevel::ERROR,
-                      "Failed to parse items array for root " + rootName);
-            return -1;
-        }
-        std::string items_str =
-            crush_dump_output.substr(bracket_start + 1, bracket_end - bracket_start - 1);
-
-        // 解析 items 中的 OSD ID
-        std::vector<int32_t> osds_in_root;
-        size_t item_pos = 0;
-        while ((item_pos = items_str.find("\"id\"", item_pos)) != std::string::npos) {
-            size_t colon_pos = items_str.find(":", item_pos);
-            size_t num_start = items_str.find_first_of("0123456789-", colon_pos);
-            size_t num_end = items_str.find_first_of(",}]", num_start);
-            std::string id_str = items_str.substr(num_start, num_end - num_start);
-            try {
-                int32_t osd_id = std::stoi(id_str);
-                osds_in_root.push_back(osd_id);
-            } catch (...) {
-                // 忽略无效 ID
+        return update_crush_map([&](CrushWrapper& crush, uint32_t /*version*/) -> int32_t {
+            // 1. 目标 root 不存在: 与原实现一致, 不移除 OSD;
+            //    但仍提交一次 osd crush set (空改动), 让 crush_version 正常自增.
+            if (!crush.name_exists(rootName)) {
+                AGENT_LOG(logger, ::agent::LogLevel::INFO,
+                          "Root " + rootName + " does not exist in crush map");
+                return 0;
             }
-            item_pos = num_end;
-        }
+            const int root_id = crush.get_item_id(rootName);
+            if (!crush.bucket_exists(root_id)) { return 0; }
 
-        {
-            std::string msg = "OSDs in root " + rootName + ": ";
-            for (size_t i = 0; i < osds_in_root.size(); ++i) {
-                if (i > 0) msg += ", ";
-                msg += "osd." + std::to_string(osds_in_root[i]);
-            }
-            AGENT_LOG(logger, ::agent::LogLevel::DEBUG, msg);
-        }
-
-        // -------- 3. 验证入参中的 OSD 是否都属于该 root --------
-        for (uint32_t i = 0; i < listSize; ++i) {
-            int32_t osd_id = osdIdList[i];
-            bool found = false;
-            for (size_t j = 0; j < osds_in_root.size(); ++j) {
-                if (osds_in_root[j] == osd_id) {
-                    found = true;
-                    break;
-                }
-            }
-            if (!found) {
-                AGENT_LOG(logger, ::agent::LogLevel::WARNING,
-                          "OSD " + std::to_string(osd_id) + " does not belong to root " + rootName +
-                              ", cannot remove");
-            }
-        }
-        AGENT_LOG(logger, ::agent::LogLevel::INFO,
-                  "All " + std::to_string(listSize) + " OSDs verified");
-
-        // -------- 4. 从 crush map 中移除传入的 OSD --------
-        for (uint32_t i = 0; i < listSize; ++i) {
-            outbl.clear();
-            outs.clear();
-            int32_t osd_id = osdIdList[i];
-            std::string osd_name = "osd." + std::to_string(osd_id);
-            ret = mon_command_sync(
-                {std::string("{\"prefix\": \"osd crush remove\", \"name\": \"") + osd_name + "\"}"},
-                &outbl, &outs);
-            if (ret < 0) {
-                AGENT_LOG(logger, ::agent::LogLevel::WARNING,
-                          "Warning when removing osd." + std::to_string(osd_id) + ": " + outs);
-            } else {
-                AGENT_LOG(
-                    logger, ::agent::LogLevel::INFO,
-                    "Try to remove osd." + std::to_string(osd_id) + " from crush map: " + outs);
-            }
-        }
-
-        // -------- 5. 重新获取 crush dump, 检查 root 是否为空 --------
-        outbl.clear();
-        outs.clear();
-        ret = mon_command_sync({R"({"prefix": "osd crush dump"})"}, &outbl, &outs);
-        if (ret < 0) {
-            AGENT_LOG(logger, ::agent::LogLevel::ERROR,
-                      "Failed to query crush dump after removal: " + outs);
-            return ret;
-        }
-
-        crush_dump_output = outbl.to_str();
-        root_name_pos = crush_dump_output.find("\"" + rootName + "\"");
-        if (root_name_pos == std::string::npos) {
-            // root 不存在了, 直接删除 rule
-            AGENT_LOG(logger, ::agent::LogLevel::INFO,
-                      "Root " + rootName + " no longer exists, proceeding to delete rule");
-        } else {
-            // 再次检查 items 是否为空
-            items_start = crush_dump_output.find("\"items\"", root_name_pos);
-            bracket_start = crush_dump_output.find("[", items_start);
-            bracket_end = crush_dump_output.find("]", bracket_start);
-            std::string items_str_after =
-                crush_dump_output.substr(bracket_start + 1, bracket_end - bracket_start - 1);
-
-            // 检查 items 数组是否为空（只有空白）
-            bool root_empty = true;
-            for (size_t i = 0; i < items_str_after.length(); ++i) {
-                if (items_str_after[i] == '{') {
-                    root_empty = false;
-                    break;
+            // 2. 把传入的 OSD 从 crush map 中移除 (对应原 osd crush remove osd.N).
+            for (uint32_t i = 0; i < listSize; ++i) {
+                const int32_t osd_id = osdIdList[i];
+                const std::string osd_name = "osd." + std::to_string(osd_id);
+                if (!crush.name_exists(osd_name)) { continue; }
+                const int32_t r = crush.remove_item(cct.get(), osd_id, false);
+                if (r < 0 && r != -ENOENT) {
+                    AGENT_LOG(logger, ::agent::LogLevel::WARNING,
+                              "Warning when removing " + osd_name + ": " + cpp_strerror(r));
                 }
             }
 
-            if (!root_empty) {
+            // 3. root 非空: 只提交 OSD 移除, 保留 rule/root.
+            if (crush.get_bucket_size(root_id) != 0) {
                 AGENT_LOG(logger, ::agent::LogLevel::INFO,
                           "Root " + rootName +
                               " is not empty after OSD removal, skipping rule and root deletion");
                 return 0;
             }
-            AGENT_LOG(logger, ::agent::LogLevel::INFO,
-                      "Root " + rootName + " is now empty, proceeding to delete rule and root");
-        }
 
-        // -------- 6. 删除 rule --------
-        outbl.clear();
-        outs.clear();
+            // 4. rule 仍被 pool 引用时不能删除 (否则 mon 的 crush 校验失败).
+            bool in_use = false;
+            const int32_t check_ret = rule_in_use(ruleName, &in_use);
+            if (check_ret < 0) { return check_ret; }
+            if (in_use) {
+                AGENT_LOG(logger, ::agent::LogLevel::WARNING,
+                          "Crush rule " + ruleName +
+                              " is still used by pool(s), skipping rule and root deletion");
+                return 0;
+            }
 
-        ret = mon_command_sync(
-            {std::string("{\"prefix\": \"osd crush rule rm\", \"name\": \"") + ruleName + "\"}"},
-            &outbl, &outs);
-        if (ret < 0) {
-            AGENT_LOG(logger, ::agent::LogLevel::ERROR, "Failed to delete rule: " + outs);
-            return ret;
-        } else {
-            AGENT_LOG(logger, ::agent::LogLevel::INFO, "Rule deleted: " + outs);
-        }
-
-        // -------- 7. 删除 root bucket --------
-        outbl.clear();
-        outs.clear();
-
-        ret = mon_command_sync(
-            {std::string("{\"prefix\": \"osd crush remove\", \"name\": \"") + rootName + "\"}"},
-            &outbl, &outs);
-        if (ret < 0) {
-            AGENT_LOG(logger, ::agent::LogLevel::ERROR, "Failed to delete root bucket: " + outs);
-            return ret;
-        }
-        AGENT_LOG(logger, ::agent::LogLevel::INFO, "Root bucket deleted: " + outs);
-
-        // -------- 清理资源 --------
-        return 0;
+            // 5. 删除 rule, 再删除 root.
+            if (crush.rule_exists(ruleName)) {
+                const int rule_id = crush.get_rule_id(ruleName);
+                const int32_t r = crush.remove_rule(rule_id);
+                if (r < 0) {
+                    AGENT_LOG(logger, ::agent::LogLevel::ERROR,
+                              "Failed to delete rule " + ruleName + ": " + cpp_strerror(r));
+                    return r;
+                }
+            }
+            const int32_t r = crush.remove_item(cct.get(), root_id, false);
+            if (r < 0 && r != -ENOENT) {
+                AGENT_LOG(logger, ::agent::LogLevel::ERROR,
+                          "Failed to delete root bucket " + rootName + ": " + cpp_strerror(r));
+                return r;
+            }
+            AGENT_LOG(logger, ::agent::LogLevel::INFO, "Root bucket " + rootName + " deleted");
+            return 0;
+        });
     }
-    // NOLINTEND(huge_method, huge_cyclomatic_complexity)
 
     // 创建cephpool
     int32_t kv_agent_create_ceph_pool_impl(char* kvPoolName, uint32_t kvPoolLen, char* kvnsName,
@@ -1315,20 +1125,19 @@ public:
     int32_t kv_agent_osd_crush_rm_impl()
     {
         const int32_t osd_id = saved_config_.osd_id;
-        ceph::bufferlist outbl;
-        std::string outs;
-        int32_t ret = mon_command_sync(
-            {R"({"prefix": "osd crush rm", "name": "osd.)" + std::to_string(osd_id) + R"("})"},
-            &outbl, &outs);
-        if (ret < 0) {
-            AGENT_LOG(
-                logger, ::agent::LogLevel::ERROR,
-                "Failed to remove osd." + std::to_string(osd_id) + " from crush map: " + outs);
-            return ret;
-        }
-        AGENT_LOG(logger, ::agent::LogLevel::INFO,
-                  "osd." + std::to_string(osd_id) + " removed from crush map: " + outs);
-        return 0;
+        return update_crush_map([&](CrushWrapper& crush, uint32_t /*version*/) -> int32_t {
+            const std::string osd_name = "osd." + std::to_string(osd_id);
+            if (!crush.name_exists(osd_name)) { return 0; }
+            const int32_t r = crush.remove_item(cct.get(), osd_id, false);
+            if (r < 0 && r != -ENOENT) {
+                AGENT_LOG(logger, ::agent::LogLevel::ERROR,
+                          "Failed to remove " + osd_name + " from crush map: " + cpp_strerror(r));
+                return r;
+            }
+            AGENT_LOG(logger, ::agent::LogLevel::INFO,
+                      osd_name + " removed from crush map");
+            return 0;
+        });
     }
 
     void set_timeout_down_callback(KVAgentTimeoutDownCb callback) override
@@ -2393,7 +2202,7 @@ private:
     };
 
     int32_t mon_command_sync(std::vector<std::string> cmd, ceph::bufferlist* outbl,
-                             std::string* outs)
+                             std::string* outs, ceph::bufferlist inbl = ceph::bufferlist())
     {
         std::shared_ptr<MonClient> monc_snapshot;
         {
@@ -2407,7 +2216,6 @@ private:
             return -ESHUTDOWN;
         }
 
-        ceph::bufferlist inbl;
         std::mutex mtx;
         std::condition_variable cv;
         bool done = false;
@@ -2422,101 +2230,217 @@ private:
         return (result < 0) ? result : 0;
     }
 
-    // KV Pool roots directly contain proxy OSDs, with no host or other nested buckets.
-    // ls-tree lists descendant OSDs, which in this layout are also direct children.
-    // Use it for membership checks only: an empty list does not rule out empty child buckets.
-    std::vector<int32_t> getOsdsInRoot(const std::string& rootName)
+    // ---- crush map 读-改-写 (带版本校验) ----
+    // 一次扩缩容请求里的 root/rule/OSD 位置等 crush 修改, 先在本地 CrushWrapper 上完成,
+    // 再通过一次 osd crush set 连同 prior_version 提交给 MON.
+    // MON 侧在版本不匹配时返回 -EPERM, 这里重新读取 crush map 并重试.
+    int32_t fetch_crush_snapshot(CrushWrapper* crush, uint32_t* version)
     {
         ceph::bufferlist outbl;
         std::string outs;
-        int32_t ret = mon_command_sync(
-            {R"({"prefix": "osd ls-tree", "name":")" + rootName + R"(","format":"plain"})"}, &outbl,
-            &outs);
-        if (ret == -ENOENT) { return {}; }
+        const int32_t ret = mon_command_sync({R"({"prefix":"osd getcrushmap"})"}, &outbl, &outs);
         if (ret < 0) {
-            AGENT_LOG(logger, ::agent::LogLevel::WARNING,
-                      "Failed to query osd ls-tree, skip already-in-root check: " + outs);
-            return {};
+            AGENT_LOG(logger, ::agent::LogLevel::ERROR,
+                      "failed to get crush map: " + cpp_strerror(ret) + ", outs=" + outs);
+            return ret;
         }
-        return getOsds(outbl.to_str());
+        uint32_t ver = 0;
+        if (parse_u32_text(outs, &ver) != 0) {
+            AGENT_LOG(logger, ::agent::LogLevel::ERROR,
+                      "failed to parse crush version from getcrushmap: outs='" + outs + "'");
+            return -EIO;
+        }
+        try {
+            auto p = outbl.cbegin();
+            crush->decode(p);
+        } catch (const std::exception& e) {
+            AGENT_LOG(logger, ::agent::LogLevel::ERROR,
+                      std::string("failed to decode crush map: ") + e.what());
+            return -EIO;
+        }
+        *version = ver;
+        return 0;
     }
 
-    int32_t moveOsd(std::string rootName, int32_t* osdIdList, uint32_t listSize)
+    int32_t submit_crush_map(CrushWrapper* crush, uint32_t prior_version,
+                             std::string* outs_out = nullptr)
     {
-        if (listSize > 0 && osdIdList == nullptr) {
-            AGENT_LOG(logger, ::agent::LogLevel::ERROR, "Invalid osdIdList in moveOsd");
-            return -1;
-        }
-
+        ceph::bufferlist inbl;
+        crush->encode(inbl, CEPH_FEATURES_ALL);
+        const std::string cmd = "{\"prefix\": \"osd crush set\", \"prior_version\": " +
+                                std::to_string(prior_version) + "}";
         ceph::bufferlist outbl;
         std::string outs;
-
-        std::vector<int32_t> osds_in_root = getOsdsInRoot(rootName);
-
-        for (uint32_t i = 0; i < listSize; ++i) {
-            int32_t osd_id = osdIdList[i];
-
-            bool already_in_root = false;
-            for (size_t j = 0; j < osds_in_root.size(); ++j) {
-                if (osds_in_root[j] == osd_id) {
-                    already_in_root = true;
-                    break;
-                }
-            }
-            if (already_in_root) {
-                AGENT_LOG(
-                    logger, ::agent::LogLevel::INFO,
-                    "osd." + std::to_string(osd_id) + " already in root " + rootName + ", skip");
-                continue;
-            }
-
-            outbl.clear();
-            outs.clear();
-            std::string osd_name = "osd." + std::to_string(osd_id);
-            int32_t rm_ret = mon_command_sync(
-                {std::string("{\"prefix\": \"osd crush remove\", \"name\": \"") + osd_name + "\"}"},
-                &outbl, &outs);
-            if (rm_ret < 0) {
-                AGENT_LOG(logger, ::agent::LogLevel::WARNING,
-                          "osd." + std::to_string(osd_id) + "remove failed: " + outs);
-            } else {
-                AGENT_LOG(logger, ::agent::LogLevel::INFO,
-                          "Remove osd." + std::to_string(osd_id) + " successfully: " + outs);
-            }
-
-            outbl.clear();
-            outs.clear();
-
-            // 使用 osd crush add 添加 OSD 到 CRUSH map
-            int32_t ret = mon_command_sync(
-                {std::string("{\"prefix\": \"osd crush add\", \"id\": ") + std::to_string(osd_id) +
-                 ", \"weight\": 1.0, \"args\": [\"root=" + rootName + "\"]}"},
-                &outbl, &outs);
-
-            if (ret < 0) {
-                AGENT_LOG(logger, ::agent::LogLevel::ERROR,
-                          "Failed to add osd." + std::to_string(osd_id) + " to root " + rootName +
-                              ": " + outs);
-                return ret;
-            } else {
-                AGENT_LOG(logger, ::agent::LogLevel::INFO,
-                          "Successfully added osd." + std::to_string(osd_id) + " to root " +
-                              rootName + " (via add)");
-            }
-
-            // 清理, 为下一次使用准备
-            outbl.clear();
-            outs.clear();
-        }
-        int clear_ret = ClearRedundantCrushRoot();
-        if (clear_ret < 0) {
-            AGENT_LOG(logger, ::agent::LogLevel::WARNING,
-                      "Failed to clear redundant root, ret:" + std::to_string(clear_ret) +
-                          ", cleanup will be retried on next create");
-        } else {
-            AGENT_LOG(logger, ::agent::LogLevel::INFO, "Successfully clear redundant root.");
+        const int32_t ret = mon_command_sync({cmd}, &outbl, &outs, std::move(inbl));
+        if (outs_out != nullptr) { *outs_out = outs; }
+        if (ret < 0) {
+            AGENT_LOG(logger, ::agent::LogLevel::INFO,
+                      "osd crush set failed (prior_version=" + std::to_string(prior_version) +
+                          "): " + cpp_strerror(ret) + ", outs=" + outs);
+            return ret;
         }
         return 0;
+    }
+
+    template <typename BuildFn>
+    int32_t update_crush_map(BuildFn&& build)
+    {
+        // 本地随机源: 不复用成员 rng (它被 asio 线程的心跳抖动并发使用), 避免数据竞争.
+        std::mt19937 retry_rng(std::random_device{}());
+        int32_t last_ret = -EPERM;
+        for (int attempt = 1; attempt <= CRUSH_UPDATE_RETRY_MAX; ++attempt) {
+            CrushWrapper crush;
+            uint32_t version = 0;
+            int32_t ret = fetch_crush_snapshot(&crush, &version);
+            if (ret < 0) { return ret; }
+
+            ret = build(crush, version);
+            if (ret != 0) { return ret; }
+
+            std::string submit_outs;
+            ret = submit_crush_map(&crush, version, &submit_outs);
+            if (ret == 0) { return 0; }
+            last_ret = ret;
+
+            // 可重试的两类错误:
+            //   -EPERM: crush_version 被其他 agent 更新, 重新取快照后重试;
+            //   -EINVAL 且 outs 提示 "pool X references crush_rule Y but it is not present":
+            //     并发 pool create 撞上 rule 删除, 重新取快照(含新 pool)后再试.
+            const bool pool_rule_race =
+                ret == -EINVAL &&
+                submit_outs.find("references crush_rule") != std::string::npos;
+            if (ret != -EPERM && !pool_rule_race) { return ret; }
+
+            // 指数退避 + 随机抖动, 避免多节点同一时刻重试再次撞车.
+            if (attempt < CRUSH_UPDATE_RETRY_MAX) {
+                const int shift = std::min(attempt - 1, 20);
+                const int base_ms = std::min(CRUSH_UPDATE_RETRY_MAX_MS,
+                                             CRUSH_UPDATE_RETRY_BASE_MS << shift);
+                // 在 [base/2, base] 内随机, 既保证等待又打散各节点的重试时刻.
+                std::uniform_int_distribution<int> jitter(base_ms / 2, base_ms);
+                const int sleep_ms = jitter(retry_rng);
+                AGENT_LOG(logger, ::agent::LogLevel::INFO,
+                          "crush map update conflict (" + cpp_strerror(ret) +
+                              ", prior_version=" + std::to_string(version) + "), backoff " +
+                              std::to_string(sleep_ms) + "ms and retry " +
+                              std::to_string(attempt) + "/" +
+                              std::to_string(CRUSH_UPDATE_RETRY_MAX));
+                std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms));
+            } else {
+                AGENT_LOG(logger, ::agent::LogLevel::INFO,
+                          "crush map update conflict (" + cpp_strerror(ret) +
+                              ", prior_version=" + std::to_string(version) + "), retry " +
+                              std::to_string(attempt) + "/" +
+                              std::to_string(CRUSH_UPDATE_RETRY_MAX));
+            }
+        }
+        AGENT_LOG(logger, ::agent::LogLevel::ERROR,
+                  "crush map update failed after " + std::to_string(CRUSH_UPDATE_RETRY_MAX) +
+                      " retries, last error: " + cpp_strerror(last_ret));
+        return last_ret;
+    }
+
+    // 在本地 crush map 上确保 root bucket 存在 (对应 osd crush add-bucket).
+    int32_t local_ensure_crush_root(CrushWrapper& crush, const std::string& root_name)
+    {
+        if (crush.name_exists(root_name)) { return 0; }
+        const int type = crush.get_type_id("root");
+        if (type < 0) {
+            AGENT_LOG(logger, ::agent::LogLevel::ERROR, "crush type 'root' not found");
+            return -EINVAL;
+        }
+        int bucket_id = 0;
+        int32_t ret = crush.add_bucket(0, 0, CRUSH_HASH_DEFAULT, type, 0, nullptr, nullptr,
+                                       &bucket_id);
+        if (ret < 0) {
+            AGENT_LOG(logger, ::agent::LogLevel::ERROR,
+                      "failed to add crush root " + root_name + ": " + cpp_strerror(ret));
+            return ret;
+        }
+        ret = crush.set_item_name(bucket_id, root_name);
+        if (ret < 0) {
+            AGENT_LOG(logger, ::agent::LogLevel::ERROR,
+                      "failed to name crush root " + root_name + ": " + cpp_strerror(ret));
+            return ret;
+        }
+        return 0;
+    }
+
+    // 在本地 crush map 上确保 rule 存在 (对应 osd crush rule create-simple <name> <root> host).
+    int32_t local_ensure_crush_rule(CrushWrapper& crush, const std::string& rule_name,
+                                    const std::string& root_name)
+    {
+        if (crush.rule_exists(rule_name)) { return 0; }
+        std::ostringstream ss;
+        const int ruleno = crush.add_simple_rule(rule_name, root_name, "host", "", "firstn",
+                                                 pg_pool_t::TYPE_REPLICATED, &ss);
+        if (ruleno < 0) {
+            AGENT_LOG(logger, ::agent::LogLevel::ERROR,
+                      "failed to add crush rule " + rule_name + ": " + cpp_strerror(ruleno) +
+                          ", " + ss.str());
+            return ruleno;
+        }
+        return 0;
+    }
+
+    // 把 OSD 移到指定 root 下 (已在则跳过), 对应原 moveOsd 的单 OSD 操作.
+    int32_t local_move_osd_into_root(CrushWrapper& crush, const std::string& root_name,
+                                     int32_t osd_id)
+    {
+        const std::string osd_name = "osd." + std::to_string(osd_id);
+        const std::map<std::string, std::string> loc{{"root", root_name}};
+        // check_item_loc 同时有 int* 和 float* 两个重载, 传 nullptr 会歧义, 这里显式用 int*.
+        int iweight = 0;
+        if (crush.check_item_loc(cct.get(), osd_id, loc, &iweight)) { return 0; }
+        const int32_t ret = crush.update_item(cct.get(), osd_id, 1.0f, osd_name, loc);
+        if (ret < 0) {
+            AGENT_LOG(logger, ::agent::LogLevel::ERROR,
+                      "failed to move " + osd_name + " to root " + root_name + ": " +
+                          cpp_strerror(ret));
+            return ret;
+        }
+        return 0;
+    }
+
+    // rule 是否被任何 pool 引用 (查 mon 侧 pool 列表).
+    int32_t rule_in_use(const std::string& rule_name, bool* in_use)
+    {
+        *in_use = false;
+        ceph::bufferlist outbl;
+        std::string outs;
+        const int32_t ret = mon_command_sync({R"({"prefix": "osd pool ls"})"}, &outbl, &outs);
+        if (ret < 0) {
+            AGENT_LOG(logger, ::agent::LogLevel::ERROR, "failed to query pool list: " + outs);
+            return ret;
+        }
+        for (const auto& pool : parse_pool_names(outbl.to_str())) {
+            std::string pool_rule;
+            const int32_t gr = query_pool_crush_rule(pool, &pool_rule, &outs);
+            if (gr < 0) { continue; }
+            if (pool_rule == rule_name) {
+                *in_use = true;
+                return 0;
+            }
+        }
+        return 0;
+    }
+
+    static std::vector<std::string> parse_pool_names(const std::string& text)
+    {
+        std::vector<std::string> names;
+        size_t pos = 0;
+        while (pos < text.length()) {
+            size_t nl = text.find('\n', pos);
+            if (nl == std::string::npos) { nl = text.length(); }
+            std::string one = text.substr(pos, nl - pos);
+            const auto lead = one.find_first_not_of(" \t\r\n");
+            if (lead != std::string::npos) {
+                const auto tail = one.find_last_not_of(" \t\r\n");
+                names.push_back(one.substr(lead, tail - lead + 1));
+            }
+            pos = nl + 1;
+        }
+        return names;
     }
 
     // Plain MON output contains one OSD ID per line.
@@ -2593,197 +2517,6 @@ private:
             return -EIO;
         }
         *boundRule = rule->get_data();
-        return 0;
-    }
-
-    int32_t ClearRedundantCrushRoot()
-    {
-        ceph::bufferlist outbl;
-        std::string outs;
-
-        outbl.clear();
-        outs.clear();
-        int32_t ret = mon_command_sync({R"({"prefix": "osd crush dump"})"}, &outbl, &outs);
-        if (ret < 0) {
-            AGENT_LOG(logger, ::agent::LogLevel::ERROR, "Failed to query crush dump: " + outs);
-            return ret;
-        }
-        JSONParser crush_dump;
-        auto* buckets = crush_dump.parse(outbl.c_str(), outbl.length())
-                            ? crush_dump.find_obj("buckets")
-                            : nullptr;
-        if (!buckets || !buckets->is_array()) {
-            AGENT_LOG(logger, ::agent::LogLevel::ERROR, "Invalid CRUSH bucket dump");
-            return -EIO;
-        }
-
-        std::vector<std::string> empty_roots;
-        for (auto it = buckets->find_first(); !it.end(); ++it) {
-            auto* bucket = *it;
-            auto* type = bucket->find_obj("type_name");
-            auto* name = bucket->find_obj("name");
-            auto* items = bucket->find_obj("items");
-            if (!type || type->get_data() != "root" || !name || !name->get_data_val().quoted ||
-                name->get_data().empty() || name->get_data() == "default" || !items ||
-                !items->is_array() || !items->find_first().end()) {
-                continue;
-            }
-            empty_roots.push_back(name->get_data());
-            AGENT_LOG(logger, ::agent::LogLevel::INFO,
-                      "Crush root " + name->get_data() + " is empty, will be cleaned up");
-        }
-
-        if (empty_roots.empty()) {
-            AGENT_LOG(logger, ::agent::LogLevel::INFO,
-                      "No empty crush root found, nothing to clean");
-            return 0;
-        }
-
-        outbl.clear();
-        outs.clear();
-        ret = mon_command_sync({R"({"prefix": "osd crush rule dump"})"}, &outbl, &outs);
-        if (ret < 0) {
-            AGENT_LOG(logger, ::agent::LogLevel::ERROR, "Failed to query crush rule dump: " + outs);
-            return ret;
-        }
-        JSONParser rule_dump;
-        if (!rule_dump.parse(outbl.c_str(), outbl.length())) {
-            AGENT_LOG(logger, ::agent::LogLevel::ERROR, "Invalid CRUSH rule dump");
-            return -EIO;
-        }
-        auto* rules = rule_dump.is_array() ? &rule_dump : rule_dump.find_obj("rules");
-        if (!rules || !rules->is_array()) {
-            AGENT_LOG(logger, ::agent::LogLevel::ERROR, "Missing CRUSH rules in rule dump");
-            return -EIO;
-        }
-
-        outbl.clear();
-        outs.clear();
-        ret = mon_command_sync({R"({"prefix": "osd pool ls"})"}, &outbl, &outs);
-        if (ret < 0) {
-            AGENT_LOG(logger, ::agent::LogLevel::ERROR, "Failed to query pool list: " + outs);
-            return ret;
-        }
-        std::string pool_list_str = outbl.to_str();
-        std::vector<std::string> pool_names;
-        size_t ppos = 0;
-        while (ppos < pool_list_str.length()) {
-            size_t pnl = pool_list_str.find('\n', ppos);
-            if (pnl == std::string::npos) { pnl = pool_list_str.length(); }
-            std::string one = pool_list_str.substr(ppos, pnl - ppos);
-            size_t lead_pos = one.find_first_not_of(" \t\r\n");
-            if (lead_pos != std::string::npos) {
-                size_t tail_pos = one.find_last_not_of(" \t\r\n");
-                pool_names.push_back(one.substr(lead_pos, tail_pos - lead_pos + 1));
-            }
-            ppos = pnl + 1;
-        }
-
-        // 逐个清理空 root
-        for (size_t i = 0; i < empty_roots.size(); ++i) {
-            const std::string& root_name = empty_roots[i];
-            AGENT_LOG(logger, ::agent::LogLevel::INFO,
-                      "Cleaning up redundant crush root: " + root_name);
-
-            std::vector<std::string> bound_rules;
-            for (auto it = rules->find_first(); !it.end(); ++it) {
-                auto* rule = *it;
-                auto* rule_name = rule->find_obj("rule_name");
-                auto* steps = rule->find_obj("steps");
-                if (!rule_name || !rule_name->get_data_val().quoted || !steps ||
-                    !steps->is_array()) {
-                    continue;
-                }
-                for (auto step = steps->find_first(); !step.end(); ++step) {
-                    auto* item_name = (*step)->find_obj("item_name");
-                    if (item_name && item_name->get_data() == root_name) {
-                        bound_rules.push_back(rule_name->get_data());
-                        break;
-                    }
-                }
-            }
-
-            bool pool_delete_failed = false;
-            for (size_t r = 0; r < bound_rules.size(); ++r) {
-                const std::string& bound_rule = bound_rules[r];
-                for (size_t p = 0; p < pool_names.size(); ++p) {
-                    const std::string& pool_name = pool_names[p];
-                    std::string pool_rule;
-                    int32_t get_ret = query_pool_crush_rule(pool_name, &pool_rule, &outs);
-                    if (get_ret < 0) {
-                        AGENT_LOG(logger, ::agent::LogLevel::WARNING,
-                                  "Failed to get crush rule of pool " + pool_name + ": " + outs);
-                        continue;
-                    }
-                    if (pool_rule != bound_rule) { continue; }
-                    // 删除绑定的 ceph pool
-                    outbl.clear();
-                    outs.clear();
-                    int32_t del_ret = mon_command_sync(
-                        {std::string("{\"prefix\": \"osd pool delete\", \"pool\": \"") + pool_name +
-                         "\", \"pool2\": \"" + pool_name +
-                         "\", \"yes_i_really_really_mean_it\": true}"},
-                        &outbl, &outs);
-                    if (del_ret < 0) {
-                        AGENT_LOG(logger, ::agent::LogLevel::ERROR,
-                                  "Failed to delete pool " + pool_name + ": " + outs);
-                        pool_delete_failed = true;
-                    } else {
-                        AGENT_LOG(
-                            logger, ::agent::LogLevel::INFO,
-                            "Deleted ceph pool " + pool_name + " bound to rule " + bound_rule);
-                    }
-                }
-            }
-            if (pool_delete_failed) {
-                AGENT_LOG(logger, ::agent::LogLevel::WARNING,
-                          "Skip deleting crush root " + root_name +
-                              " because bound ceph pool cleanup failed");
-                continue;
-            }
-
-            bool rule_delete_failed = false;
-            for (size_t r = 0; r < bound_rules.size(); ++r) {
-                const std::string& bound_rule = bound_rules[r];
-                outbl.clear();
-                outs.clear();
-                ret = mon_command_sync(
-                    {std::string("{\"prefix\": \"osd crush rule rm\", \"name\": \"") + bound_rule +
-                     "\"}"},
-                    &outbl, &outs);
-                if (ret < 0) {
-                    AGENT_LOG(logger, ::agent::LogLevel::ERROR,
-                              "Failed to delete crush rule " + bound_rule + ": " + outs);
-                    rule_delete_failed = true;
-                    continue;
-                }
-                AGENT_LOG(logger, ::agent::LogLevel::INFO, "Deleted crush rule: " + bound_rule);
-            }
-            if (rule_delete_failed) {
-                AGENT_LOG(logger, ::agent::LogLevel::WARNING,
-                          "Skip deleting crush root " + root_name +
-                              " because bound crush rule cleanup failed");
-                continue;
-            }
-
-            // 删除 root bucket
-            outbl.clear();
-            outs.clear();
-            ret = mon_command_sync({std::string("{\"prefix\": \"osd crush remove\", \"name\": \"") +
-                                    root_name + "\"}"},
-                                   &outbl, &outs);
-            if (ret == -EBUSY) {
-                AGENT_LOG(logger, ::agent::LogLevel::WARNING,
-                          "Crush root " + root_name + " is still in use, skip cleanup: " + outs);
-                continue;
-            }
-            if (ret < 0) {
-                AGENT_LOG(logger, ::agent::LogLevel::ERROR,
-                          "Failed to delete crush root " + root_name + ": " + outs);
-                continue;
-            }
-            AGENT_LOG(logger, ::agent::LogLevel::INFO, "Deleted crush root: " + root_name);
-        }
         return 0;
     }
 
