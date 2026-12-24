@@ -1613,7 +1613,7 @@ private:
         if (!down_out_refresh_inflight_.compare_exchange_strong(expected, true)) {
             // 上一轮还没结束: 周期刷新等下一轮; 强制刷新时把计数顶到阈值,
             // 让下一次 mon_watch 节拍立刻再试一次.
-            if (force) { mon_watch_ticks_ = down_out_refresh_every_; }
+            if (force) { mon_watch_ticks_.store(down_out_refresh_every_.load()); }
             return;
         }
 
