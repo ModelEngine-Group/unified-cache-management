@@ -1,0 +1,27 @@
+# Card-less model check image: the same vLLM / vllm-ascend stack as the NPU
+# image, but UCM is built for the simulation runtime so KV stays on the host.
+ARG IMAGE_SOURCE="quay.io/ascend"
+ARG IMAGE_NAME_VERSION="vllm-ascend:v0.34.0rc1"
+
+FROM ${IMAGE_SOURCE}/${IMAGE_NAME_VERSION}
+
+ARG PIP_INDEX_URL="https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple"
+
+WORKDIR /workspace
+
+# Install unified-cache-management
+COPY . /workspace/unified-cache-management
+
+RUN pip config set global.index-url ${PIP_INDEX_URL}
+
+# Do not set PLATFORM: setup.py then builds RUNTIME_ENVIRONMENT=simu, which is
+# what the model check requires for CPU KV. scripts/build_ascend.sh must not be
+# used here because it exports PLATFORM=ascend.
+RUN pip install --no-cache-dir build cmake && \
+    cd /workspace/unified-cache-management && \
+    env -u PLATFORM python -m build --no-isolation --wheel && \
+    pip install dist/uc_manager-*.whl && \
+    python -c "from ucm.store.pipeline.connector import ucmpipelinestore as s; \
+               assert s.runtime_environment.split('-')[0] == 'simu', s.runtime_environment"
+
+CMD ["/bin/bash"]
