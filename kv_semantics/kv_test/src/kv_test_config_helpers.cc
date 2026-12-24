@@ -18,7 +18,8 @@ bool HasProvider(const KvTestConfig& config, kv::TransProviderType providerType)
 }
 
 void PatchFakeBackendTransportConfig(kv::TransportConfig& config,
-                                     const KvTestFakeBackendConfig& fakeConfig)
+                                     const KvTestFakeBackendConfig& fakeConfig,
+                                     std::uint32_t namespaceId)
 {
     const auto fakeBackendDeviceId =
         config.deviceId < 0 ? kFakeBackendAclDeviceId : config.deviceId;
@@ -26,7 +27,8 @@ void PatchFakeBackendTransportConfig(kv::TransportConfig& config,
     config.providerType = kv::TransProviderType::FAKE;
     config.attrs.try_emplace("kernel_count", "1");
     config.attrs.try_emplace("quiet_count", "1");
-    config.attrs["kv_ns_id"] = std::to_string(config.nodeId);
+    config.attrs["kv_ns_id"] =
+        std::to_string(fakeConfig.completeImmediately ? config.nodeId : namespaceId);
     config.attrs.try_emplace("dtype", "0");
     config.attrs.try_emplace("dspec", "0");
     config.attrs.try_emplace("lr", "false");
@@ -68,7 +70,8 @@ DeviceAllocationPolicy AllocationPolicyForConfig(const KvTestConfig& config)
                                      : DeviceAllocationPolicy::DEFAULT;
 }
 
-void MaybePrepareFakeBackend(KvTestConfig& config)
+void MaybePrepareFakeBackend(KvTestConfig& config, std::uint64_t valueSize,
+                             std::uint32_t namespaceId)
 {
     if (!HasFakeProvider(config)) { return; }
 
@@ -78,9 +81,12 @@ void MaybePrepareFakeBackend(KvTestConfig& config)
 
     config.asuClientConfig.attrs.try_emplace("hash_table.type", "RING_HASH");
     config.asuClientConfig.attrs.try_emplace("ring_hash.virtual_node_count", "128");
+    if (!config.fakeBackend.completeImmediately && valueSize != 0) {
+        config.asuClientConfig.namespaceValueSizes[kFakeNamespace] = valueSize;
+    }
     for (auto& transportConfig : config.asuClientConfig.transportConfigs) {
         if (transportConfig.providerType == kv::TransProviderType::FAKE) {
-            PatchFakeBackendTransportConfig(transportConfig, config.fakeBackend);
+            PatchFakeBackendTransportConfig(transportConfig, config.fakeBackend, namespaceId);
         }
     }
 }

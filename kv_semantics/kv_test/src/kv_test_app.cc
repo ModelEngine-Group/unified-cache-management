@@ -6,6 +6,7 @@
 #include <iostream>
 #include <sstream>
 #include <unordered_map>
+#include "key_resolver.h"
 #include "kv_metrics/metrics.h"
 #include "kv_metrics/standalone_metrics_backend.h"
 #include "kv_runtime_proxy.h"
@@ -436,8 +437,8 @@ int KvTestApp::Run(int argc, char** argv)
         return ToExitCode(status);
     }
 
-    MaybePrepareFakeBackend(config);
     const auto effectiveOptions = BuildEffectiveOptions(options, config);
+    MaybePrepareFakeBackend(config, effectiveOptions.valueSize, kv::HashNamespace(kFakeNamespace));
 
     status = hcommConfigAdapter_.ValidateChannelSource(config);
     if (!status.Ok()) {

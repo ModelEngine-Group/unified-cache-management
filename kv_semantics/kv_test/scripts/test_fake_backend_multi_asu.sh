@@ -21,7 +21,8 @@ assert_contains "${LOG}" "total=64"
 assert_contains "${LOG}" "exists=64"
 assert_contains "${LOG}" "missing=0"
 
-assert_dir_has_bins "${STORE}/asu-1"
-assert_dir_has_bins "${STORE}/asu-2"
+# Both transports address the same target namespace.
+bins=$(find "${STORE}" -type f -name '*.bin' | wc -l)
+[[ "$bins" -eq 64 ]]
 
 print_success "fake_backend multi ASU store namespace passed"

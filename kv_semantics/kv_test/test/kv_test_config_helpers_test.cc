@@ -13,7 +13,7 @@ TEST(KvTestConfigHelpersTest, AivProviderDoesNotEnableFakeBackend)
     config.asuClientConfig.transportConfigs.emplace_back(std::move(transportConfig));
 
     EXPECT_FALSE(HasFakeProvider(config));
-    MaybePrepareFakeBackend(config);
+    MaybePrepareFakeBackend(config, 4096, 42);
     EXPECT_EQ(config.asuClientConfig.transportConfigs.front().providerType,
               kv::TransProviderType::AIV);
     EXPECT_TRUE(config.asuClientConfig.transportConfigs.front().attrs.empty());
@@ -37,10 +37,12 @@ TEST(KvTestConfigHelpersTest, FakeDefaultsDoNotModifyAivTransport)
     config.asuClientConfig.transportConfigs.emplace_back(std::move(aivConfig));
 
     ASSERT_TRUE(HasFakeProvider(config));
-    MaybePrepareFakeBackend(config);
+    MaybePrepareFakeBackend(config, 4096, 42);
 
     const auto& patchedFake = config.asuClientConfig.transportConfigs[0];
     EXPECT_EQ(patchedFake.providerType, kv::TransProviderType::FAKE);
+    EXPECT_EQ(patchedFake.attrs.at("kv_ns_id"), "1");
+    EXPECT_TRUE(config.asuClientConfig.namespaceValueSizes.empty());
     EXPECT_EQ(patchedFake.attrs.at("sc"), "false");
     EXPECT_EQ(patchedFake.attrs.at("fake_backend.path"), "./kv-test-fake-backend-store");
     EXPECT_EQ(patchedFake.attrs.at("fake_backend.latency_us"), "1000");
@@ -52,6 +54,25 @@ TEST(KvTestConfigHelpersTest, FakeDefaultsDoNotModifyAivTransport)
     EXPECT_EQ(unchangedAiv.attrs.size(), 1);
     EXPECT_EQ(unchangedAiv.attrs.at("sentinel"), "unchanged");
     EXPECT_EQ(AllocationPolicyForConfig(config), DeviceAllocationPolicy::AIV_REGISTERABLE);
+}
+
+TEST(KvTestConfigHelpersTest, FakeTransportsShareFixedSizeNamespace)
+{
+    KvTestConfig config;
+    config.fakeBackend.completeImmediately = false;
+    for (auto nodeId : {1U, 2U}) {
+        kv::TransportConfig transport;
+        transport.nodeId = nodeId;
+        transport.providerType = kv::TransProviderType::FAKE;
+        config.asuClientConfig.transportConfigs.emplace_back(std::move(transport));
+    }
+
+    MaybePrepareFakeBackend(config, 4096, 42);
+
+    EXPECT_EQ(config.asuClientConfig.namespaceValueSizes.at("kv_test"), 4096U);
+    for (const auto& transport : config.asuClientConfig.transportConfigs) {
+        EXPECT_EQ(transport.attrs.at("kv_ns_id"), "42");
+    }
 }
 
 TEST(KvTestConfigHelpersTest, FakeProviderUsesDefaultDeviceAllocation)

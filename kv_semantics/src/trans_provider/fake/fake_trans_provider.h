@@ -43,6 +43,7 @@ struct FakeTransProviderConfig {
     bool completeImmediately{false};
     std::int32_t deviceId{0};
     std::size_t workerThreads{4};
+    std::unordered_map<std::uint32_t, std::size_t> valueSizesByGnsid;
 };
 
 class FakeTransProvider : public TransProvider {
