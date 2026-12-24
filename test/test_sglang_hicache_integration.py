@@ -1,6 +1,8 @@
+import hashlib
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 import torch
 
@@ -11,6 +13,15 @@ from ucm.integration.sglang.ucm_connector import (  # noqa: E402
     UnifiedCacheStoreConfig,
 )
 from ucm.integration.sglang.unifiedcache_store import UnifiedCacheStore  # noqa: E402
+
+
+def assert_address_call(calls, expected_keys, expected_pointers):
+    [(keys, shards, addresses)] = calls
+    assert keys == expected_keys
+    assert shards == [0] * len(keys)
+    assert addresses.dtype == np.uint64
+    assert addresses.flags.c_contiguous
+    np.testing.assert_array_equal(addresses, expected_pointers)
 
 
 class FakeStore:
@@ -217,8 +228,8 @@ def test_split_mla_v1_multi_store(sizes, budget, expected, monkeypatch, tmp_path
     for i, store in zip(segments, stores, strict=True):
         assert store.config["tensor_size"] == sizes[i] == store.config["shard_size"]
         pointers = [[source[i]], [source[width + i]]]
-        assert store.dump_calls == [(encoded, [0, 0], pointers)]
-        assert store.load_calls == [(encoded, [0, 0], pointers[::-1])]
+        assert_address_call(store.dump_calls, encoded, pointers)
+        assert_address_call(store.load_calls, encoded, pointers[::-1])
 
     assert connector.batch_exists(keys) == 2
     stores[-1].objects.remove(encoded[1])
@@ -262,10 +273,10 @@ def test_v1_non_mla_round_trip_uses_physical_keys_and_paired_pointers():
     expected_pointers = [[10_000, 10_100], [11_000, 11_100]]
 
     assert value.batch_set_v1(keys, host_indices) == [True, True]
-    assert store.dump_calls == [(expected_keys, [0, 0], expected_pointers)]
+    assert_address_call(store.dump_calls, expected_keys, expected_pointers)
 
     assert value.batch_get_v1(keys, host_indices) == [True, True]
-    assert store.load_calls == [(expected_keys, [0, 0], expected_pointers)]
+    assert_address_call(store.load_calls, expected_keys, expected_pointers)
 
 
 def test_v1_mla_uses_one_buffer_per_page_and_tp_shared_keys():
@@ -276,7 +287,8 @@ def test_v1_mla_uses_one_buffer_per_page_and_tp_shared_keys():
 
     assert tp0._get_physical_keys(keys) == tp3._get_physical_keys(keys)
     assert tp0.batch_set_v1(keys, host_indices) == [True, True]
-    assert store.dump_calls[0][2] == [[10_000], [11_000]]
+    expected_keys = tp0._encode_keys(tp0._get_physical_keys(keys))
+    assert_address_call(store.dump_calls, expected_keys, [[10_000], [11_000]])
 
 
 def test_rejects_invalid_pp_topology():
@@ -504,13 +516,26 @@ def test_mamba_uses_one_flattened_store_and_restores_pages(connector):
     assert [offset for offset, _ in host_pool.restored_pages] == [0, 2]
 
 
+def legacy_component_key(connector, key, pool_name):
+    """Build the on-disk key independently of the new suffix cache."""
+    tp = (
+        ""
+        if connector._pool_is_replicated(pool_name)
+        else f"__v2_tp_{connector.tp_rank}_{connector.tp_size}"
+    )
+    physical = f"{key}{connector.config_suffix}{tp}__pool_{pool_name.value}__component_0"
+    return hashlib.md5(physical.encode()).digest()
+
+
 def test_v2_exists_intersects_all_required_components(connector):
     value, stores = connector
     pool_name = sglang_hicache.PoolName.INDEXER
     value.register_pool_v2(FakeHostPool(1, [64, 64]), pool_name)
     keys = ["page-0", "page-1", "page-2"]
-    stores[0].objects.update(value._component_key(key, pool_name, 0) for key in keys)
-    stores[0].objects.remove(value._component_key("page-1", pool_name, 0))
+    stores[0].objects.update(
+        legacy_component_key(value, key, pool_name) for key in keys
+    )
+    stores[0].objects.remove(legacy_component_key(value, "page-1", pool_name))
     value.mem_pool_host.kv_buffer = None  # logical KV anchor
     transfer = sglang_hicache.PoolTransfer(
         name=pool_name,
@@ -544,16 +569,16 @@ def test_mla_side_pool_keys_follow_native_writer_policy(tmp_path, logical):
     tp0 = make_connector(0)
     tp3 = make_connector(3)
 
-    assert tp0._component_key("page-0", pool_name, 0) == tp3._component_key(
-        "page-0", pool_name, 0
+    assert (
+        tp0._build_pool_key_info(pool_name)[0] == tp3._build_pool_key_info(pool_name)[0]
     )
     pool_name = sglang_hicache.PoolName.INDEXER
-    assert tp0._component_key("page-0", pool_name, 0) == tp3._component_key(
-        "page-0", pool_name, 0
+    assert (
+        tp0._build_pool_key_info(pool_name)[0] == tp3._build_pool_key_info(pool_name)[0]
     )
     pool_name = sglang_hicache.PoolName.MAMBA
-    assert tp0._component_key("page-0", pool_name, 0) != tp3._component_key(
-        "page-0", pool_name, 0
+    assert (
+        tp0._build_pool_key_info(pool_name)[0] != tp3._build_pool_key_info(pool_name)[0]
     )
 
 
@@ -573,6 +598,7 @@ def test_replicated_indexer_write_lookup_and_load_across_tp():
     for rank in ranks:
         rank.registered_pools[pool_name] = FakeHostPool(2, [64])
         rank.pool_components[pool_name] = [(shared, 64)]
+        rank._pool_key_info[pool_name] = rank._build_pool_key_info(pool_name)
         rank.pool_component_sizes[pool_name] = [64]
         rank.batch_exists = lambda keys, extra_info=None: len(keys)
         assert rank.batch_exists_v2(keys, [transfer]).kv_hit_pages == 0
@@ -603,8 +629,8 @@ def test_physical_anchor_v2_keys_remain_isolated_by_tp_rank(tmp_path):
     tp0 = make_connector(0)
     tp3 = make_connector(3)
 
-    assert tp0._component_key("page-0", pool_name, 0) != tp3._component_key(
-        "page-0", pool_name, 0
+    assert (
+        tp0._build_pool_key_info(pool_name)[0] != tp3._build_pool_key_info(pool_name)[0]
     )
 
 
@@ -620,7 +646,7 @@ def test_trailing_pool_restores_prefix_from_persisted_tail_window(connector):
         keys=[tail_key],
         hit_policy=sglang_hicache.PoolHitPolicy.TRAILING_PAGES,
     )
-    stores[0].objects.add(value._component_key(tail_key, pool_name, 0))
+    stores[0].objects.add(legacy_component_key(value, tail_key, pool_name))
 
     result = value.batch_exists_v2(keys, [transfer])
 
@@ -654,7 +680,7 @@ def test_trailing_pool_sparse_lookup_falls_back_to_older_checkpoint(connector):
     value.register_pool_v2(FakeHostPool(1, [64]), pool_name)
     value.mem_pool_host.kv_buffer = None
     keys = ["page-0", "page-1", "page-2", "page-3"]
-    stores[0].objects.add(value._component_key("page-1", pool_name, 0))
+    stores[0].objects.add(legacy_component_key(value, "page-1", pool_name))
     transfer = sglang_hicache.PoolTransfer(
         name=pool_name,
         keys=["__placeholder__"],
@@ -677,7 +703,7 @@ def test_trailing_pool_requires_complete_multi_page_window(connector):
     # Page 3 is a candidate endpoint, but page 2 is absent.  The older
     # two-page window ending at page 1 is the latest complete one.
     for key in ("page-0", "page-1", "page-3"):
-        stores[0].objects.add(value._component_key(key, pool_name, 0))
+        stores[0].objects.add(legacy_component_key(value, key, pool_name))
     transfer = sglang_hicache.PoolTransfer(
         name=pool_name,
         keys=["__placeholder__", "__placeholder__"],
@@ -703,7 +729,7 @@ def test_trailing_pool_placeholders_use_the_candidate_end_checkpoint(connector):
         hit_policy=sglang_hicache.PoolHitPolicy.TRAILING_PAGES,
     )
     for key in keys:
-        stores[0].objects.add(value._component_key(key, pool_name, 0))
+        stores[0].objects.add(legacy_component_key(value, key, pool_name))
 
     result = value.batch_exists_v2(keys, [transfer])
 
@@ -723,10 +749,10 @@ def test_trailing_placeholder_uses_common_all_pages_boundary(connector):
 
     # The C4 pool limits the common primary prefix to two pages.
     for key in keys[:2]:
-        stores[1].objects.add(value._component_key(key, c4, 0))
+        stores[1].objects.add(legacy_component_key(value, key, c4))
     # The two-page SWA window must end at that same common boundary.
     for key in keys[:2]:
-        stores[0].objects.add(value._component_key(key, swa, 0))
+        stores[0].objects.add(legacy_component_key(value, key, swa))
 
     result = value.batch_exists_v2(
         keys,

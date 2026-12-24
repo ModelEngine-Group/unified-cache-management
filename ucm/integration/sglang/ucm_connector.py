@@ -9,6 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence
 
+import numpy as np
 import torch
 import yaml
 from sglang.srt.distributed.parallel_state import get_world_group
@@ -298,6 +299,7 @@ class SglangUcmConnector:
         self.pool_components: Dict[Any, List[tuple[Any, int]]] = {}
         self.pool_component_sizes: Dict[Any, List[int]] = {}
         self.flattened_pools: set[Any] = set()
+        self._pool_key_info: Dict[Any, tuple[str, bool]] = {}
 
     @classmethod
     def from_hicache(
@@ -381,6 +383,7 @@ class SglangUcmConnector:
         ptrs, sizes = host_pool.get_page_buffer_meta(probe_indices)
         _, page_sizes = self._flatten_page_meta(ptrs, sizes, 1)
         pool_value = self._pool_value(pool_name)
+        self._pool_key_info[pool_name] = self._build_pool_key_info(pool_name)
         if pool_value == "mamba":
             # Mamba owns heterogeneous temporal/SSM and convolution buffers.
             # Store one fixed-size flattened page instead of provisioning one
@@ -453,18 +456,15 @@ class SglangUcmConnector:
         )
         return not should_backup(policy, SimpleNamespace(name=pool_name))
 
-    def _component_key(self, logical_key: str, pool_name: Any, index: int) -> bytes:
-        tp_suffix = (
-            ""
-            if self._pool_is_replicated(pool_name)
-            else f"__v2_tp_{self.tp_rank}_{self.tp_size}"
+    def _build_pool_key_info(self, pool_name: Any) -> tuple[str, bool]:
+        # Key scope and writer selection must follow the same TP policy.
+        replicated = self._pool_is_replicated(pool_name)
+        tp_suffix = "" if replicated else f"__v2_tp_{self.tp_rank}_{self.tp_size}"
+        suffix = (
+            f"{self.config_suffix}{tp_suffix}"
+            f"__pool_{self._pool_value(pool_name)}__component_0"
         )
-        physical = (
-            f"{logical_key}{self.config_suffix}"
-            f"{tp_suffix}"
-            f"__pool_{self._pool_value(pool_name)}__component_{index}"
-        )
-        return self._encode_key(physical)
+        return suffix, replicated
 
     def _transfer_meta(self, pool_name, keys, host_indices):
         host_pool = self.registered_pools.get(pool_name)
@@ -506,11 +506,14 @@ class SglangUcmConnector:
             store.wait(task)
             return
 
+        # The native Store reads dense rows without consulting NumPy strides.
+        # Pack once so every segment owns a contiguous run of page addresses.
+        segments = np.ascontiguousarray(page_ptrs.T)
         # Drain all submitted segments even if a later submission or wait fails.
         with ExitStack() as pending:
             for i, store in enumerate(stores):
                 submit = store.dump_data if is_set else store.load_data
-                task = submit(keys, shards, [[page[i]] for page in page_ptrs])
+                task = submit(keys, shards, segments[i].reshape(-1, 1))
                 pending.callback(store.wait, task)
             io.submitted = True
 
@@ -521,11 +524,14 @@ class SglangUcmConnector:
         for transfer in transfers:
             if transfer.name not in self.pool_components:
                 raise ValueError(f"Unregistered UCM hybrid pool: {transfer.name}")
-            if is_set and self.tp_rank != 0 and self._pool_is_replicated(transfer.name):
+            suffix, replicated = self._pool_key_info[transfer.name]
+            if is_set and self.tp_rank != 0 and replicated:
                 results[transfer.name] = [True] * len(transfer.keys or [])
                 continue
             if transfer.name in self.flattened_pools:
-                page_results = self._batch_io_flattened_pool(transfer, is_set)
+                page_results = self._batch_io_flattened_pool(
+                    transfer, is_set, suffix
+                )
                 results[transfer.name] = page_results
                 continue
             keys, page_ptrs, page_sizes = self._transfer_meta(
@@ -533,7 +539,7 @@ class SglangUcmConnector:
             )
             page_results = [True] * len(keys)
             stores = [store for store, _ in self.pool_components[transfer.name]]
-            encoded = [self._component_key(key, transfer.name, 0) for key in keys]
+            encoded = self._encode_keys(keys, suffix)
             try:
                 with measure_io(
                     self.metrics_enabled,
@@ -556,7 +562,7 @@ class SglangUcmConnector:
         return results
 
     def _batch_io_flattened_pool(
-        self, transfer: "PoolTransfer", is_set: bool
+        self, transfer: "PoolTransfer", is_set: bool, suffix: str
     ) -> List[bool]:
         """Transfer a heterogeneous pool as one contiguous page per key."""
         host_pool = self.registered_pools[transfer.name]
@@ -589,8 +595,10 @@ class SglangUcmConnector:
                 f"expected {expected_size}, got {actual_sizes}"
             )
 
-        encoded = [self._component_key(key, transfer.name, 0) for key in keys]
-        pointers = [[page.data_ptr()] for page in staging_pages]
+        encoded = self._encode_keys(keys, suffix)
+        pointers = np.fromiter(
+            (page.data_ptr() for page in staging_pages), dtype=np.uint64, count=len(keys)
+        ).reshape(-1, 1)
         try:
             with measure_io(
                 self.metrics_enabled, is_set, len(keys), lambda: sum(actual_sizes)
@@ -635,12 +643,9 @@ class SglangUcmConnector:
             if components is None:
                 raise ValueError(f"Unregistered UCM hybrid pool: {transfer.name}")
             store, _ = components[0]
-            trailing_keys = list(transfer.keys or [])
+            suffix, _ = self._pool_key_info[transfer.name]
+            encoded = self._encode_keys(keys[:kv_pages], suffix)
             if transfer.hit_policy == PoolHitPolicy.ALL_PAGES:
-                encoded = [
-                    self._component_key(key, transfer.name, 0)
-                    for key in keys[:kv_pages]
-                ]
                 boundary = store.lookup_on_prefix(encoded) + 1
                 pool_restorable = list(range(1, boundary + 1))
             elif transfer.hit_policy == PoolHitPolicy.TRAILING_PAGES:
@@ -650,11 +655,7 @@ class SglangUcmConnector:
                 # candidate, so all legal trailing windows can be validated in
                 # one request. Placeholder values carry only the window size
                 # and are never storage keys.
-                encoded = [
-                    self._component_key(key, transfer.name, 0)
-                    for key in keys[:kv_pages]
-                ]
-                trailing = max(1, len(trailing_keys))
+                trailing = max(1, len(transfer.keys or []))
                 pool_restorable = []
                 boundary = 0
                 page_exists = [bool(value) for value in store.lookup(encoded)]
@@ -692,8 +693,8 @@ class SglangUcmConnector:
     def _encode_key(self, key: str) -> bytes:
         return hashlib.md5(key.encode("utf-8")).digest()
 
-    def _encode_keys(self, keys: List[str]) -> List[bytes]:
-        return [self._encode_key(key) for key in keys]
+    def _encode_keys(self, keys: List[str], suffix: str = "") -> List[bytes]:
+        return [self._encode_key(key + suffix) for key in keys]
 
     def _build_config_suffix(self) -> str:
         model_name = "-".join(self.model.split("/")) if self.model else ""
@@ -728,23 +729,38 @@ class SglangUcmConnector:
         if not encoded_keys:
             return [], [], []
 
-        shard_index_list = [0] * len(encoded_keys)
-        if self.split_sizes is not None:
-            _, ptr_list, page_sizes = self._transfer_meta(
-                "kv", encoded_keys, host_indices
+        page_count = len(encoded_keys)
+        if self.split_sizes is None:
+            ptrs, _ = self.mem_pool_host.get_page_buffer_meta(host_indices)
+            addresses = np.asarray(ptrs, dtype=np.uint64, order="C").reshape(
+                page_count, self.cache_nums
             )
-            if any(tuple(sizes) != self.split_sizes for sizes in page_sizes):
-                raise ValueError("Split MLA page metadata changed after registration")
-            if any(not ptr for page in ptr_list for ptr in page):
-                raise ValueError("Missing buffer for non-empty split MLA segment")
-            return encoded_keys, shard_index_list, ptr_list
-        ptr_list, _ = self.mem_pool_host.get_page_buffer_meta(host_indices)
-        if not self.is_mla:
-            ptr_list = [list(p) for p in zip(ptr_list[::2], ptr_list[1::2])]
         else:
-            ptr_list = [[p] for p in ptr_list]
+            addresses = self._split_mla_addresses(host_indices, page_count)
+        return encoded_keys, [0] * page_count, addresses
 
-        return encoded_keys, shard_index_list, ptr_list
+    def _split_mla_addresses(self, host_indices, page_count: int) -> np.ndarray:
+        expected_indices = page_count * self.mem_pool_host.page_size
+        if host_indices is None or len(host_indices) != expected_indices:
+            raise ValueError(f"Hybrid pool kv expects {expected_indices} host indices")
+
+        ptrs, sizes = self.mem_pool_host.get_page_buffer_meta(host_indices)
+        shape = (page_count, len(self.split_sizes))
+        flat_shape = (page_count * shape[1],)
+        page_sizes = np.asarray(sizes)
+        if page_sizes.shape not in (shape, flat_shape) or not np.all(
+            page_sizes.reshape(shape) == self.split_sizes
+        ):
+            raise ValueError("Split MLA page metadata changed after registration")
+        addresses = np.asarray(ptrs, dtype=np.uint64, order="C")
+        if addresses.shape not in (shape, flat_shape):
+            raise ValueError("Host pool returned mismatched pointer and size metadata")
+        addresses = addresses.reshape(shape)
+        if 0 in self.split_sizes:
+            addresses = addresses[:, np.asarray(self.split_sizes) > 0]
+        if not addresses.all():
+            raise ValueError("Missing buffer for non-empty split MLA segment")
+        return addresses
 
     def batch_get_v1(
         self,
