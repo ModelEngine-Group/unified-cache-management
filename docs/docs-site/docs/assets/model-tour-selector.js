@@ -166,14 +166,23 @@
           var id = decodeURIComponent(href.slice(1));
           var target = id ? document.getElementById(id) : null;
           if (target) {
-            var hiddenAncestor = target.closest(".ucm-variant[hidden]");
-            if (hiddenAncestor) shown = false;
+            if (target.closest(".ucm-variant[hidden]")) {
+              shown = false;
+            }
           }
         }
       }
-      li.querySelectorAll("li.md-nav__item").forEach(function (child) {
-        if (visible.get(child)) shown = true;
+      var hasVisibleChild = false;
+      li.querySelectorAll(":scope > nav > ul > li.md-nav__item").forEach(function (child) {
+        if (visible.get(child)) {
+          hasVisibleChild = true;
+        }
       });
+      var childNav = li.querySelector(":scope > nav.md-nav");
+      if (childNav) {
+        childNav.style.display = hasVisibleChild ? "" : "none";
+      }
+      if (hasVisibleChild) shown = true;
       visible.set(li, shown);
       li.style.display = shown ? "" : "none";
     });
