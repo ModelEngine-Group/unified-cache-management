@@ -457,7 +457,7 @@ private:
 
         auto keys = BuildBlockKeys(blocks, num);
         kv::QueryResult queryResult;
-        auto status = Query(keys, queryResult);
+        auto status = Query(keys, queryResult, kv::QueryMode::PREFIX);
         if (status.code == AsuStatusCode::TIMEOUT) {
             RecordLookupTimeout();
             return static_cast<ssize_t>(-1);
@@ -480,7 +480,7 @@ private:
 
         auto keys = BuildBlockKeys(blocks, num);
         kv::QueryResult queryResult;
-        auto status = Query(keys, queryResult);
+        auto status = Query(keys, queryResult, kv::QueryMode::EXACT);
         if (status.code == AsuStatusCode::TIMEOUT) {
             RecordLookupTimeout();
             return static_cast<ssize_t>(-1);
@@ -1006,10 +1006,11 @@ private:
         throw std::logic_error("unhandled ASU tensor layout");
     }
 
-    AsuStatus Query(const std::vector<kv::CacheKey>& keys, kv::QueryResult& result) const
+    AsuStatus Query(const std::vector<kv::CacheKey>& keys, kv::QueryResult& result,
+                    kv::QueryMode queryMode) const
     {
         kv::TaskId taskId = kv::kInvalidTaskId;
-        auto status = client_->QueryAsync("", keys, taskId);
+        auto status = client_->QueryAsync("", keys, taskId, {}, queryMode);
         if (!status.ok()) { return status; }
 
         kv::TaskResult taskResult;
@@ -1030,7 +1031,7 @@ private:
 
         auto keys = BuildBlockKeys(blocks, num);
         kv::QueryResult queryResult;
-        auto status = Query(keys, queryResult);
+        auto status = Query(keys, queryResult, kv::QueryMode::EXACT);
         if (status.code == AsuStatusCode::TIMEOUT) {
             RecordLookupTimeout();
             return result;
