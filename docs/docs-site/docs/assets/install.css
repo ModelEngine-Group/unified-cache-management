@@ -19,6 +19,11 @@
   box-shadow: 0 0.2rem 0.6rem rgba(0, 0, 0, 0.06);
 }
 
+.ucm-model-selector [data-selector-row="version"] .ucm-selector__option {
+  padding-inline: 0.25rem;
+  font-size: clamp(0.56rem, 0.85vw, 0.64rem);
+}
+
 [data-md-color-scheme="slate"] :is(.ucm-install, .ucm-matrix-filters, .ucm-model-selector) {
   --ucm-install-accent: #72d8ca;
 }
