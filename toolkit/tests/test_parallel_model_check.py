@@ -116,8 +116,9 @@ ASCEND_CASES = {
         ),
         ModelCheckCase(
             "glm-5.3-flash",
-            tp=1,
-            pcp=8,
+            tp=2,
+            pp=2,
+            pcp=2,
             ep=True,
             flags=(
                 "--quantization",
