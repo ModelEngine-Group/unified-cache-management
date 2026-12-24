@@ -425,7 +425,13 @@ def _run_phase(core, args, phase, prompt, expected_hit):
     if delay:
         from .diagnostics.checks import check_overlap
 
-    deadline = time.monotonic() + 300
+    # A slow device step is not a stall: fail only when the request makes no
+    # progress for a while, or when an explicit total budget runs out.
+    stall_seconds = float(os.environ.get("UCM_MODEL_CHECK_PHASE_STALL_SECONDS", "300"))
+    total_seconds = float(os.environ.get("UCM_MODEL_CHECK_PHASE_TIMEOUT", "0") or 0)
+    deadline = time.monotonic() + total_seconds if total_seconds > 0 else None
+    last_progress = time.monotonic()
+    last_computed = -1
     steps = 0
     while True:
         _step(core)
@@ -435,11 +441,19 @@ def _run_phase(core, args, phase, prompt, expected_hit):
         computed = request.num_computed_tokens
         if computed and (not ends or ends[-1] != computed):
             ends.append(computed)
+        if computed != last_computed:
+            last_computed = computed
+            last_progress = time.monotonic()
         # PP can schedule the final chunk several steps before its reply.
         if computed >= len(prompt) and not request.num_in_flight_tokens:
             break
-        if time.monotonic() > deadline or not (
-            core.scheduler.has_requests() or core.batch_queue
+        now = time.monotonic()
+        stalled = now - last_progress > stall_seconds
+        expired = deadline is not None and now > deadline
+        if (
+            stalled
+            or expired
+            or not (core.scheduler.has_requests() or core.batch_queue)
         ):
             raise AssertionError(f"{phase} stopped at {computed}/{len(prompt)} tokens")
         if steps > max(64, len(prompt) // 16 + 16) + delay:
@@ -463,8 +477,9 @@ def _run_phase(core, args, phase, prompt, expected_hit):
         core.abort_requests([request.request_id])
 
     # Drain finished ids, async Store completions and already dispatched batches.
+    drain_deadline = time.monotonic() + stall_seconds
     while core.scheduler.has_requests() or core.batch_queue:
-        if time.monotonic() > deadline:
+        if time.monotonic() > drain_deadline:
             raise AssertionError(f"{phase} did not drain")
         _step(core)
     results = core.collective_rpc("phase_result")
