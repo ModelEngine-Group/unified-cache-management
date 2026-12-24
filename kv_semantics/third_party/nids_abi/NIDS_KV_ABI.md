@@ -10,6 +10,7 @@
 nids_kv_init(config)                # 初始化：device/flag buffer、建链、路由
 nids_kv_register_regions(regions)   # 只注册 cache MR，即业务HBM （可多次追加）
 nids_kv_put_batch / get_batch       # 只提交IO，返回taskId
+nids_kv_get_batch_integrity         # get_batch 的强一致读变体（校验 value block，可选符号）
 nids_kv_check(task_id)              # 非阻塞完成探测（不消费任务）
 nids_kv_wait(task_id)               # 阻塞等待
 nids_kv_exist / delete              # 同步控制操作
@@ -68,6 +69,16 @@ kvnsid              = 由 IoOptions.kvns解析
 - `block_length`是单词IO长度，不是整个MR大小，必须512对其且不超过nids单IO上限
 - `mr_offset + block_length` 不能超过该handle的`size`
 
+## 强一致读
+
+`nids_kv_get_batch_integrity` 是 `nids_kv_get_batch` 的强一致变体，签名完全一致；
+区别仅在于读请求置 `IntegrityCheck=1`（DW11[30]），并在返回时校验 value block。
+
+- 旧版 `librdma.so` 可能不导出该符号，调用方须按**可选符号**处理：`dlsym` 失败时直接返回
+  UNSUPPORTED（不提交任务、`taskId` 保持无效值），**不得降级**为普通 `nids_kv_get_batch`。
+- value block 未通过完整性校验时，对应 entry 的 `out_entry_status` 为 5，是终止态、不可重试；
+  调用方将该 entry 映射为 IO_ERROR（而非 Key/Data 不存在），整批按 PARTIAL_FAILED 上报。
+
 ## 完成检查
 
 `nids_kv_check(task_id, &completed)` 是非阻塞完成探测：
@@ -96,6 +107,7 @@ kvnsid              = 由 IoOptions.kvns解析
 | 2 | 不建议重试 |
 | 3 | Key 不存在 |
 | 4 | data 不存在 |
+| 5 | value block 未通过完整性校验（终止，不可重试） |
 
 容量不足时返回`NIDS_KV_ERR_BUFFER_TOO_SMALL`，并通过`out_entry_count`
 给出所需大小。
