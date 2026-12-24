@@ -79,6 +79,7 @@ const char* EntryStatusName(std::uint8_t status)
         case 2: return "no retry advised";
         case 3: return "key not found";
         case 4: return "data not exist";
+        case 5: return "value block not integrity";
         default: return "unknown";
     }
 }

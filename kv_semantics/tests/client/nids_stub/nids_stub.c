@@ -403,6 +403,34 @@ int32_t nids_kv_get_batch(uint64_t task_id, uint32_t kvnsid, const uint64_t* han
     return NIDS_KV_SUCCESS;
 }
 
+/* Strong-consistency get: identical to nids_kv_get_batch except it records op=5 so
+ * tests can assert the client selected the integrity ABI. Shares the same failure
+ * injection surface (submit_error, submit_gate, entry_status). */
+#ifndef NIDS_STUB_WITHOUT_INTEGRITY
+int32_t nids_kv_get_batch_integrity(uint64_t task_id, uint32_t kvnsid, const uint64_t* handles,
+                                    const NidsKvBlockKey* keys, const uint64_t* mr_offsets,
+                                    const uint64_t* storage_offsets, const uint64_t* block_lengths,
+                                    uint32_t count)
+{
+    int32_t status;
+    if (handles == NULL || keys == NULL || mr_offsets == NULL || storage_offsets == NULL ||
+        block_lengths == NULL) {
+        return NIDS_KV_ERR_INVALID_PARAM;
+    }
+    if (g_submit_error != 0) { return g_submit_error; }
+    status = record_call(5, task_id, kvnsid, handles, keys, mr_offsets, storage_offsets,
+                         block_lengths, count);
+    if (status != NIDS_KV_SUCCESS) { return status; }
+    ++g_submit_entered;
+    while (g_submit_gate != 0) {
+        const struct timespec pause = {0, 1000000L};
+        nanosleep(&pause, NULL);
+    }
+    if (reserve_task(task_id, count) != 0) { return NIDS_KV_ERR_INTERNAL; }
+    return NIDS_KV_SUCCESS;
+}
+#endif /* NIDS_STUB_WITHOUT_INTEGRITY */
+
 /* Non-blocking, non-consuming probe. Unknown task ids count as completed. */
 #ifndef NIDS_STUB_WITHOUT_CHECK
 int32_t nids_kv_check(uint64_t task_id, uint8_t* out_completed)

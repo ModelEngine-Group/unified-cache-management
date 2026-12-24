@@ -70,6 +70,32 @@ KvClientConfig MakeConfig()
     return config;
 }
 
+// New-API config for the strong-consistency/query-mode tests. KvClientConfig no
+// longer carries a backend selector (the upper layer removes it), so these tests
+// build their config directly instead of referring to KvClientBackend.
+KvClientConfig MakeStrongReadConfig(const char* libraryPath = NIDS_STUB_PATH)
+{
+    KvClientConfig config;
+    config.clientId = "nids-strong-read-test";
+    config.maxInflightTasks = 16;
+    config.defaultWaitTimeoutMs = 50;
+    config.attrs["nids.main_config_path"] = kMainConfig;
+    config.attrs["nids.library_path"] = libraryPath;
+    return config;
+}
+
+// Counts recorded stub calls of a given op (1 = get, 5 = get_integrity) so tests can
+// assert which ABI the worker selected.
+std::uint32_t CountCallsWithOp(int32_t op)
+{
+    std::uint32_t count = 0;
+    for (std::uint32_t index = 0; index < nids_stub_call_count(); ++index) {
+        const auto* call = nids_stub_call(index);
+        if (call != nullptr && call->op == op) { ++count; }
+    }
+    return count;
+}
+
 // Clients own a process-wide NIDS context, so every test must reach Shutdown:
 // unique_ptr already guarantees that because ~KvClientNidsImpl calls Shutdown.
 using ClientPtr = std::unique_ptr<KvClient>;
@@ -114,6 +140,31 @@ MemoryRegion MakeRegion(std::uint64_t addr, std::uint64_t size)
     region.size = size;
     region.deviceId = 0;
     return region;
+}
+
+// Must stay ahead of every other NIDS test: the process-wide context keeps the first
+// successfully loaded library, so a library missing nids_kv_get_batch_integrity can
+// only be observed before anything else loads the normal stub. Unlike the "without
+// check" stub, this one still initializes (the integrity symbol is optional), so only
+// LoadAsyncWithConsistence must refuse, not Init itself.
+TEST(KvClientNidsStandaloneTest, StrongConsistencyReadUnsupportedWithoutIntegritySymbol)
+{
+    nids_stub_reset();
+    nids_stub_reset_regions();
+    auto client = CreateKvClientNids();
+    ASSERT_NE(client, nullptr);
+    auto config = MakeStrongReadConfig(NIDS_STUB_WITHOUT_INTEGRITY_PATH);
+    ASSERT_TRUE(client->Init(config).ok());
+
+    // The unsupported check short-circuits before region validation or enqueue, so an
+    // unregistered handle is enough to prove no IO is attempted.
+    const std::vector<KVBuffer> entries{MakeBuffer(kInvalidMRHandle, kBaseAddr, kBlockBytes, 0, 1)};
+    TaskId taskId = kInvalidTaskId + 17;
+    const auto status = client->LoadAsyncWithConsistence("", entries, taskId, IoContext{});
+    EXPECT_EQ(status.code, StatusCode::UNSUPPORTED);
+    EXPECT_EQ(taskId, kInvalidTaskId);
+    EXPECT_EQ(nids_stub_call_count(), 0U);
+    EXPECT_EQ(nids_stub_pending_tasks(), 0U);
 }
 
 // Records every observation so tests can assert the NIDS backend keeps publishing the
@@ -907,6 +958,132 @@ TEST(KvClientNidsStandaloneTest, RejectsInvalidShutdownWaiterTimeout)
     validConfig.attrs["nids.shutdown_waiter_timeout_ms"] = "250";
     ASSERT_TRUE(client->Init(validConfig).ok());
     EXPECT_TRUE(client->Shutdown().ok());
+}
+
+// Exercises the strong-consistency read path and the query-mode routing against the
+// new public API (explicit kvns argument, QueryMode, IoContext without kvns).
+class KvClientNidsStrongReadTest : public ::testing::Test {
+protected:
+    void SetUp() override
+    {
+        nids_stub_reset();
+        nids_stub_reset_regions();
+        client_ = CreateKvClientNids();
+        ASSERT_NE(client_, nullptr);
+        const auto status = client_->Init(MakeStrongReadConfig());
+        ASSERT_TRUE(status.ok()) << status.message;
+        registered_ = RegisterDefaultRegion();
+    }
+
+    void TearDown() override { client_.reset(); }
+
+    RegisteredMemory RegisterDefaultRegion()
+    {
+        std::vector<MemoryRegion> regions{MakeRegion(kBaseAddr, kRegionBytes)};
+        std::vector<RegisteredMemory> registered;
+        const auto status = client_->RegisterRegions(regions, registered);
+        EXPECT_TRUE(status.ok()) << status.message;
+        EXPECT_EQ(registered.size(), 1U);
+        return registered.empty() ? RegisteredMemory{} : registered.front();
+    }
+
+    MRHandle handle() const { return registered_.handle; }
+
+    ClientPtr client_;
+    RegisteredMemory registered_;
+};
+
+TEST_F(KvClientNidsStrongReadTest, StrongConsistencyReadCallsIntegrityAbiOnly)
+{
+    const std::vector<KVBuffer> entries{MakeBuffer(handle(), kBaseAddr, kBlockBytes, 0, 1)};
+    TaskId taskId = kInvalidTaskId;
+    ASSERT_TRUE(client_->LoadAsyncWithConsistence("", entries, taskId).ok());
+    TaskResult result;
+    ASSERT_TRUE(client_->Wait(taskId, 1000, result).ok());
+    EXPECT_EQ(CountCallsWithOp(5), 1U);  // nids_kv_get_batch_integrity
+    EXPECT_EQ(CountCallsWithOp(1), 0U);  // ordinary nids_kv_get_batch never called
+}
+
+TEST_F(KvClientNidsStrongReadTest, LoadCallsOrdinaryGetOnly)
+{
+    const std::vector<KVBuffer> entries{MakeBuffer(handle(), kBaseAddr, kBlockBytes, 0, 1)};
+    TaskId taskId = kInvalidTaskId;
+    ASSERT_TRUE(client_->LoadAsync("", entries, taskId).ok());
+    TaskResult result;
+    ASSERT_TRUE(client_->Wait(taskId, 1000, result).ok());
+    EXPECT_EQ(CountCallsWithOp(1), 1U);
+    EXPECT_EQ(CountCallsWithOp(5), 0U);
+}
+
+TEST_F(KvClientNidsStrongReadTest, StoreStillCallsPutBatch)
+{
+    const std::vector<KVBuffer> entries{MakeBuffer(handle(), kBaseAddr, kBlockBytes, 0, 1)};
+    TaskId taskId = kInvalidTaskId;
+    ASSERT_TRUE(client_->StoreAsync("", entries, taskId).ok());
+    TaskResult result;
+    ASSERT_TRUE(client_->Wait(taskId, 1000, result).ok());
+    ASSERT_EQ(nids_stub_call_count(), 1U);
+    EXPECT_EQ(nids_stub_call(0)->op, 0);  // nids_kv_put_batch
+    EXPECT_EQ(CountCallsWithOp(5), 0U);   // the integrity flag never reaches the write path
+}
+
+TEST_F(KvClientNidsStrongReadTest, IntegrityFailureStatusIsTerminalIoError)
+{
+    // status 5 ("value block not integrity") is terminal: it must surface as a
+    // per-entry IO_ERROR and an overall PARTIAL_FAILED, never as NOT_FOUND/miss.
+    nids_stub_set_entry_status(5);
+    const std::vector<KVBuffer> entries{MakeBuffer(handle(), kBaseAddr, kBlockBytes, 0, 1)};
+    TaskId taskId = kInvalidTaskId;
+    ASSERT_TRUE(client_->LoadAsyncWithConsistence("", entries, taskId).ok());
+    TaskResult result;
+    const auto status = client_->Wait(taskId, 1000, result);
+    EXPECT_EQ(status.code, StatusCode::PARTIAL_FAILED);
+    EXPECT_NE(status.code, StatusCode::NOT_FOUND);
+    ASSERT_EQ(result.entryStatus.size(), 1U);
+    EXPECT_EQ(result.entryStatus[0].code, StatusCode::IO_ERROR);
+    EXPECT_NE(result.entryStatus[0].message.find("value block not integrity"),
+              std::string::npos);
+    EXPECT_EQ(CountCallsWithOp(5), 1U);
+}
+
+TEST_F(KvClientNidsStrongReadTest, QueryExactModeRoutesToPerKeyExist)
+{
+    const std::uint8_t bitmap[] = {1, 0};
+    nids_stub_set_exists_bitmap(bitmap, 2);
+    const std::vector<CacheKey> keys{CacheKey::FromBytes(MakeBinaryKey(1)),
+                                     CacheKey::FromBytes(MakeBinaryKey(2))};
+    TaskId taskId = kInvalidTaskId;
+    ASSERT_TRUE(client_->QueryAsync("", keys, taskId, IoContext{}, QueryMode::EXACT).ok());
+    TaskResult result;
+    ASSERT_TRUE(client_->Wait(taskId, 1000, result).ok());
+    ASSERT_EQ(nids_stub_call_count(), 1U);
+    EXPECT_EQ(nids_stub_call(0)->op, 2);  // nids_kv_exist
+}
+
+TEST_F(KvClientNidsStrongReadTest, QueryPrefixModeRoutesToExistPrefix)
+{
+    const std::uint8_t bitmap[] = {1, 1, 0, 1};
+    nids_stub_set_exists_bitmap(bitmap, 4);
+    std::vector<CacheKey> keys;
+    for (std::uint64_t index = 0; index < 4; ++index) {
+        keys.emplace_back(CacheKey::FromBytes(MakeBinaryKey(index)));
+    }
+    TaskId taskId = kInvalidTaskId;
+    ASSERT_TRUE(client_->QueryAsync("", keys, taskId, IoContext{}, QueryMode::PREFIX).ok());
+    TaskResult result;
+    ASSERT_TRUE(client_->Wait(taskId, 1000, result).ok());
+    ASSERT_EQ(nids_stub_call_count(), 1U);
+    EXPECT_EQ(nids_stub_call(0)->op, 4);  // nids_kv_exist_prefix
+}
+
+TEST_F(KvClientNidsStrongReadTest, QueryReversedModeIsUnsupported)
+{
+    const std::vector<CacheKey> keys{CacheKey::FromBytes(MakeBinaryKey(1))};
+    TaskId taskId = kInvalidTaskId + 17;
+    const auto status = client_->QueryAsync("", keys, taskId, IoContext{}, QueryMode::REVERSED);
+    EXPECT_EQ(status.code, StatusCode::UNSUPPORTED);
+    EXPECT_EQ(taskId, kInvalidTaskId);
+    EXPECT_EQ(nids_stub_call_count(), 0U);
 }
 
 }  // namespace

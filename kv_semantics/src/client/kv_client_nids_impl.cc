@@ -441,6 +441,12 @@ Status KvClientNidsImpl::SubmitKeys(OpType opType, const std::string& kvns,
                              "prefix exist is requested but the loaded library does not export "
                              "nids_kv_exist_prefix");
     }
+    // NIDS exposes no reversed query ABI; reject it up front instead of silently
+    // degrading to a per-key exact query.
+    if (opType == OpType::QUERY && queryMode == QueryMode::REVERSED) {
+        return Status::Error(StatusCode::UNSUPPORTED,
+                             "reversed query mode is not supported by the NIDS backend");
+    }
 
     auto task = std::make_shared<Task>();
     task->opType = opType;
