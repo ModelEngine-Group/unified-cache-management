@@ -1,11 +1,11 @@
 # vLLM/vLLM-Ascend
 
-按模型家族选择教程。GLM、Qwen、DeepSeek 和 MiniMax 提供 UCM 部署与 API 调用示例。Kimi 专页收录了该系列的模型资料。
+从左侧目录或下表选择具体模型。每篇模型文档汇总了该模型在不同硬件平台与推理引擎版本下对应的量化权重与部署步骤。
 
-| 模型家族 | 教程与资料 |
+| 模型家族 | 模型文档 |
 | --- | --- |
-| [GLM](glm/index.md) | GLM-4.7-W8A8-floatmtp：vLLM-Ascend + UCM Docker 部署 |
-| [Qwen](qwen3/index.md) | Qwen3.8-27B-w8a8：vLLM-Ascend + UCM Docker 部署（Atlas 800 A2） |
-| [DeepSeek](deepseek/index.md) | DeepSeek-V4-Flash-w8a8-mtp：vLLM-Ascend + UCM Docker 部署（Atlas 800 A2） |
-| [MiniMax](minimax/index.md) | MiniMax-M2.7 (A2), MiniMax-M3.1-Flash (A3, A5, H100), MiniMax-M3 (H100) |
-| [Kimi](kimi/index.md) | Kimi 系列模型资料 |
+| **GLM** | [GLM-4.7](glm/glm-4.7.md) · [GLM-5.2](glm/glm-5.2.md) · [GLM-5.3](glm/glm-5.3.md) · [GLM-5.3-Flash](glm/glm-5.3-flash.md) |
+| **Qwen** | [Qwen3.8-27B](qwen/qwen3.8-27b.md) |
+| **DeepSeek** | [DeepSeek-V4-Flash](deepseek/deepseek-v4-flash.md) · [DeepSeek-V4.1-Flash](deepseek/deepseek-v4.1-flash.md) |
+| **MiniMax** | [MiniMax-M2.7](minimax/minimax-m2.7.md) · [MiniMax-M3](minimax/minimax-m3.md) · [MiniMax-M3.1-Flash](minimax/minimax-m3.1-flash.md) |
+| **Kimi** | [Kimi-K3](kimi/kimi-k3.md) · [Kimi-K3.1-Pro](kimi/kimi-k3.1-pro.md) |
