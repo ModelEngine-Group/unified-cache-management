@@ -377,6 +377,7 @@ jobs:
           RESULT_DIR="${{ github.workspace }}/test_results"
           RESULT_FILE="${{ steps.version.outputs.version }}-model-check-cpu.xml"
           CONTAINER_NAME="ucm-model-check-a2-cpu-${{ steps.version.outputs.version }}"
+          A2_E2E_HOST_DEVICE="${A2_E2E_HOST_DEVICE:-/dev/vdavinci212}"
           SUDO=""
           if [ "$(id -u)" -ne 0 ] && command -v sudo &> /dev/null; then
             SUDO="sudo"
@@ -386,11 +387,17 @@ jobs:
           ${SUDO} docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
           mkdir -p "${RUNNER_TEMP}/ucm-scratch"
           set +e
+          # The card-less run still imports torch_npu, which links the driver HAL,
+          # so keep the device nodes mounted: without them driver queries return NULL.
           ${SUDO} docker run --name "${CONTAINER_NAME}" \
             --ipc=host \
             --shm-size=32g \
             -v "${RUNNER_TEMP}/ucm-scratch:/scratch" \
             -e TMPDIR=/scratch \
+            --device "${A2_E2E_HOST_DEVICE}:/dev/davinci0" \
+            --device /dev/davinci_manager \
+            --device /dev/devmm_svm \
+            --device /dev/hisi_hdc \
             -v "${{ steps.models.outputs.model_root }}:/models:ro" \
             -v "${RESULT_DIR}:/workspace/test_results" \
             -v /usr/local/Ascend/driver:/usr/local/Ascend/driver:ro \
