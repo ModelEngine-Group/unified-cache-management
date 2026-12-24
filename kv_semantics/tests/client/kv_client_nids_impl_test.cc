@@ -470,7 +470,7 @@ TEST_F(KvClientNidsTest, QueryReportsHitsPrefixAndValueSizes)
     }
     IoContext options{};
     TaskId taskId = kInvalidTaskId;
-    const auto submitStatus = owned->QueryAsync("tenantA", keys, taskId, options);
+    const auto submitStatus = owned->QueryAsync("tenantA", keys, taskId, options, QueryMode::EXACT);
     ASSERT_TRUE(submitStatus.ok()) << submitStatus.message;
     TaskResult result;
     const auto status = owned->Wait(taskId, 1000, result);

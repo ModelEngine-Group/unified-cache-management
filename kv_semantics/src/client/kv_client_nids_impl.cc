@@ -204,6 +204,18 @@ Status KvClientNidsImpl::Init(const KvClientConfig& config)
     maxIoCount_ = maxIoCount;
     shutdownWaiterTimeoutMs_ = shutdownWaiterTimeoutMs;
 
+    valueSizesByKvnsid_.clear();
+    for (const auto& [namespaceName, bytes] : config.namespaceValueSizes) {
+        const auto [iter, inserted] =
+            valueSizesByKvnsid_.emplace(HashNamespace(namespaceName), bytes);
+        if (!inserted && iter->second != bytes) {
+            (void)context.Release();
+            return Status::Error(
+                StatusCode::INVALID_ARGUMENT,
+                "namespace hash collision with conflicting sizes: " + namespaceName);
+        }
+    }
+
     config_ = config;
     const auto queueDepth =
         std::max<std::size_t>(2, static_cast<std::size_t>(config.maxInflightTasks));
@@ -768,6 +780,15 @@ void KvClientNidsImpl::ProcessKeyTask(const TaskPtr& task)
             for (const auto exists : queryResult.exists) {
                 if (exists == 0) { break; }
                 ++queryResult.prefixHitKeys;
+            }
+        }
+        queryResult.valueSizes.clear();
+        if (!valueSizesByKvnsid_.empty()) {
+            queryResult.valueSizes.reserve(total);
+            for (std::size_t index = 0; index < total; ++index) {
+                const auto iter = valueSizesByKvnsid_.find(task->kvnsid);
+                queryResult.valueSizes.emplace_back(
+                    iter == valueSizesByKvnsid_.end() ? 0 : iter->second);
             }
         }
     }

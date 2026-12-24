@@ -249,6 +249,10 @@ private:
 
     mutable std::mutex regionMu_;
     std::unordered_map<MRHandle, Region> regions_;
+
+    // Per-namespace block sizes from config.namespaceValueSizes, keyed by kvns id; used to
+    // fill QueryResult::valueSizes for query requests.
+    std::unordered_map<std::uint32_t, std::size_t> valueSizesByKvnsid_;
 };
 
 }  // namespace kv
