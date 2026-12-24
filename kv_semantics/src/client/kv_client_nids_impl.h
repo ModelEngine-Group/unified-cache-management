@@ -62,7 +62,8 @@ public:
     Status Shutdown() override;
 
     Status QueryAsync(std::string kvns, const std::vector<CacheKey>& keys, TaskId& taskId,
-                      const IoContext& options = {}, QueryMode queryMode = QueryMode::PREFIX) override;
+                      const IoContext& options = {},
+                      QueryMode queryMode = QueryMode::PREFIX) override;
     Status LoadAsync(std::string kvns, const std::vector<KVBuffer>& entries, TaskId& taskId,
                      const IoContext& options = {}) override;
     Status LoadAsyncWithConsistence(std::string kvns, const std::vector<KVBuffer>& entries,

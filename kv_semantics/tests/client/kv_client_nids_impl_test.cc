@@ -1041,8 +1041,7 @@ TEST_F(KvClientNidsStrongReadTest, IntegrityFailureStatusIsTerminalIoError)
     EXPECT_NE(status.code, StatusCode::NOT_FOUND);
     ASSERT_EQ(result.entryStatus.size(), 1U);
     EXPECT_EQ(result.entryStatus[0].code, StatusCode::IO_ERROR);
-    EXPECT_NE(result.entryStatus[0].message.find("value block not integrity"),
-              std::string::npos);
+    EXPECT_NE(result.entryStatus[0].message.find("value block not integrity"), std::string::npos);
     EXPECT_EQ(CountCallsWithOp(5), 1U);
 }
 

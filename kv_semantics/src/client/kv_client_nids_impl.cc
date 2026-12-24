@@ -512,8 +512,7 @@ Status KvClientNidsImpl::Enqueue(const TaskPtr& task)
 }
 
 Status KvClientNidsImpl::QueryAsync(std::string kvns, const std::vector<CacheKey>& keys,
-                                    TaskId& taskId, const IoContext& options,
-                                    QueryMode queryMode)
+                                    TaskId& taskId, const IoContext& options, QueryMode queryMode)
 {
     return SubmitKeys(OpType::QUERY, kvns, keys, taskId, options, queryMode);
 }
@@ -857,10 +856,10 @@ void KvClientNidsImpl::ProcessEntryTask(const TaskPtr& task)
         }
         failure = Status::Error(
             nids::MapNidsError(code),
-            std::string(task->opType == OpType::LOAD
-                            ? (task->integrityCheck ? "nids_kv_get_batch_integrity"
-                                                    : "nids_kv_get_batch")
-                            : "nids_kv_put_batch") +
+            std::string(
+                task->opType == OpType::LOAD
+                    ? (task->integrityCheck ? "nids_kv_get_batch_integrity" : "nids_kv_get_batch")
+                    : "nids_kv_put_batch") +
                 " failed: " + nids::NidsContext::Instance().ErrorString(code) +
                 ", entries=" + std::to_string(count) + " kvnsid=" + std::to_string(task->kvnsid));
     }
