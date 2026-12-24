@@ -147,7 +147,7 @@ kv-test retrieve --count 1 --check
 | 查询缓存块 | `QueryAsync()` |
 | 保存或加载缓存块 | `StoreAsync()` / `LoadAsync()` |
 | 删除缓存块 | `DeleteAsync()` |
-| 检查完成状态、获取任务结果 | `Check()` / `Wait()` |
+| 检查完成状态、获取任务结果 | `Check()` / `Wait()` / `GetFinished()` |
 | 注册或注销数据缓冲区 | `RegisterRegions()` / `UnregisterRegions()` |
 
 ### 查询示例
@@ -174,7 +174,7 @@ int main(int argc, char** argv)
         kv::TaskResult result;
         status = client->Wait(taskId, 5000, result);
         if (status.ok() && result.queryResult) {
-            std::cout << "prefix hits: " << result.queryResult->prefixHitKeys << '\n';
+            std::cout << "prefix hits: " << result.queryResult->matchedKeyCount << '\n';
         }
     }
     if (!status.ok()) { std::cerr << status.message << '\n'; }
@@ -210,7 +210,7 @@ if (status.ok()) {
     status = client->Wait(taskId, 5000, result);
     // PARTIAL_FAILED 时按原输入下标检查 result.entryStatus。
 }
-auto cleanupStatus = client->UnregisterRegions({registered.front().handle});
+auto cleanupStatus = client->UnregisterRegions(registered);
 return status.ok() ? cleanupStatus : status;
 ```
 
@@ -218,14 +218,15 @@ return status.ok() ? cleanupStatus : status;
 
 ### 任务状态与结果处理
 
-一次批量操作对应一个 TaskId。`Wait()` 返回总体状态，`TaskResult.entryStatus[i]` 对应原输入的第 `i` 项。Query 的 `queryResult.exists[i]` 对应第 `i` 个 key，`prefixHitKeys` 表示从第一项开始的连续命中数。先检查操作状态，再解释命中信息；查询命中后，还需等待 Load 完成才能使用数据。
+一次批量操作对应一个 TaskId。`Wait()` 返回总体状态，`TaskResult.entryStatus[i]` 对应原输入的第 `i` 项。Query 的 `queryResult.exists[i]` 对应第 `i` 个 key，`matchedKeyCount` 表示从第一项开始的连续命中数。先检查操作状态，再解释命中信息；查询命中后，还需等待 Load 完成才能使用数据。
 
 `QueryResult.valueSizes[i]` 可选地按输入顺序提供配置的逻辑字节数。通过 `client.namespace_value_sizes`（或 `KvClientConfig::namespaceValueSizes`）配置解析后的完整 namespace，例如 `demo:4096,tenant_group0_pp0:8192`；namespace 名求哈希生成 GNSID，再匹配解析后的 key。未配置任何长度时，该向量为空；配置后，未匹配的 namespace 对应 0。只在成功命中时读取长度。这是本地配置元数据，不是服务端查询出的实际长度，也不约束 Store/Load 长度或 offset。
 
 | 接口或资源 | 约定 |
 | --- | --- |
 | `*Async()` | 成功只代表提交成功；失败后不使用输出 TaskId |
-| `Check()` | 任务存在且未完成时返回 false；任务已完成或 TaskId 不存在时返回 true。操作结果需通过 `Wait()` 获取 |
+| `Check()` | 任务存在且未完成时返回 false。任务已完成或 TaskId 不存在时返回 true。此调用不消费任务 |
+| `GetFinished(taskIds, results)` | 按输入顺序非阻塞检查，`results[i].status` 对应 `taskIds[i]`。已完成的任务返回实际结果并移除，未完成的返回 `IN_PROGRESS` 并保留，未知或已消费的 ID 返回 `TASK_NOT_FOUND`。函数返回值仅表示批量检查是否成功 |
 | `Wait()` | `timeoutMs=0` 使用默认超时；返回后移除任务记录，无论结果如何都不能再次等待同一 TaskId |
 
 ### 内存管理与并发约束
@@ -234,8 +235,8 @@ return status.ok() ? cleanupStatus : status;
 
 1. 分配缓冲区并调用 `RegisterRegions()`。
 2. 使用返回的注册句柄提交 Store 或 Load。
-3. 调用 `Wait()` 获取结果，读取加载的数据前确认加载成功。
-4. 所有引用任务完成或已超时返回后，调用 `UnregisterRegions()`，再释放内存。
+3. 调用 `Wait()` 或 `GetFinished()` 获取结果，读取加载的数据前确认加载成功。
+4. 所有引用任务完成或已超时返回后，将注册时返回的 `std::vector<kv::RegisteredMemory>` 传给 `UnregisterRegions()`，注销成功后再释放内存。
 
 | 接口或资源 | 约束 |
 | --- | --- |
@@ -247,7 +248,9 @@ return status.ok() ? cleanupStatus : status;
 
 **超时返回后的缓冲区可以回收或复用。** Client/Server 协议保证底层不再对该任务内存进行远端读写，无需额外轮询，也无需保留到客户端关闭。如果同一内存区域还被其他任务引用，仍须等待那些任务结束后才能注销。
 
-多个业务线程可以向同一客户端提交请求，同一个 TaskId 只由一个线程调用 `Wait()`。由统一的生命周期管理者负责初始化、内存注册和关闭，避免在任务仍引用缓冲区时注销内存。
+多个业务线程可以向同一客户端提交请求。**同一个 TaskId 只能由一个线程调用 `Wait()` 或 `GetFinished()`。** 不同线程传给 `GetFinished()` 的任务列表不能包含相同的 TaskId。`GetFinished()` 返回的某项状态为 `IN_PROGRESS` 时，同一线程可以继续轮询该任务，也可以改用 `Wait()` 等待结果。任务结果只能取一次。
+
+由统一的生命周期管理者负责初始化、内存注册和关闭，避免在任务仍引用缓冲区时注销内存。
 
 设备计算尚未完成时，通过 `IoContext.prerequisite` 设置发送前的同步回调，确保待保存的数据已经就绪。回调在客户端工作线程执行，长时间阻塞会使后续任务等待；回调引用的事件和其他资源必须保持有效。回调返回错误时不发送 IO，抛出异常时任务返回 `INTERNAL_ERROR`。
 
@@ -563,7 +566,7 @@ export UC_LOGGER_LEVEL=debug
 | 视图未生效 | 刷新日志、版本号和新节点配置 | 编辑视图文件不会主动触发刷新；同一节点 ID 的地址变化需重新初始化客户端 |
 | Shutdown 耗时长 | 前置回调、发送阻塞和积压请求 | 停止提交新请求，获取任务结果，再检查尚未返回的阶段 |
 
-Query 的 `exists` 在任务创建时全部初始化为 0，子任务返回有效查询结果后才更新对应位置。子任务未返回有效查询结果时，其对应位置保留 0，因此不能将失败请求中的 0 直接解释为 key 不存在。应先检查总体状态和逐项状态，再使用命中结果。`prefixHitKeys` 是连续前缀长度，首项未命中时即为 0，与后续命中数量无关。
+Query 的 `exists` 在任务创建时全部初始化为 0，子任务返回有效查询结果后才更新对应位置。子任务未返回有效查询结果时，其对应位置保留 0，因此不能将失败请求中的 0 直接解释为 key 不存在。应先检查总体状态和逐项状态，再使用命中结果。`matchedKeyCount` 是连续前缀长度，首项未命中时即为 0，与后续命中数量无关。
 
 ### 推理框架集成故障
 

@@ -148,7 +148,7 @@ struct QueryResult {
     // Keys skipped after a miss in PREFIX mode retain the default value of 0.
     std::vector<std::uint8_t> exists;
     // Consecutive hits from the first key in input order.
-    std::uint32_t prefixHitKeys{0};
+    std::uint32_t matchedKeyCount{0};
     // Logical bytes in input order. Read only for successful hits.
     // Zero for an unconfigured namespace. Empty when no sizes are configured.
     std::vector<std::size_t> valueSizes{};

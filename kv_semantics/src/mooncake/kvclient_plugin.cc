@@ -139,7 +139,7 @@ int32_t Unregister(void* instance, void* addr) noexcept
         std::lock_guard lock(backend.mutex);
         const auto it = backend.regions.find(reinterpret_cast<uintptr_t>(addr));
         if (it == backend.regions.end()) return MC_STORE_OK;
-        auto status = backend.client->UnregisterRegions({it->second.handle});
+        auto status = backend.client->UnregisterRegions({it->second});
         if (status.ok()) backend.regions.erase(it);
         return Code(status);
     });

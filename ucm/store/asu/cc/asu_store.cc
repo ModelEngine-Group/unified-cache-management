@@ -404,12 +404,12 @@ private:
             LogAsuStatus("prefix query", status);
             return ConvertStatus(status);
         }
-        if (queryResult.prefixHitKeys > keys.size()) {
+        if (queryResult.matchedKeyCount > keys.size()) {
             return Status::Error("ASU prefix hit keys out of range");
         }
 
-        if (queryResult.prefixHitKeys == 0) { return static_cast<ssize_t>(-1); }
-        return static_cast<ssize_t>(queryResult.prefixHitKeys - 1);
+        if (queryResult.matchedKeyCount == 0) { return static_cast<ssize_t>(-1); }
+        return static_cast<ssize_t>(queryResult.matchedKeyCount - 1);
     }
 
     Expected<ssize_t> QueryReverse(const Detail::BlockId* blocks, size_t num)

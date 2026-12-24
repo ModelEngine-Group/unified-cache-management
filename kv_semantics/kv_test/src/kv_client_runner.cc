@@ -206,18 +206,18 @@ Status KvClientRunner::UnregisterBuffers(const BufferSet& buffers)
 {
     if (client_ == nullptr) { return Status::Success(); }
 
-    std::vector<kv::MRHandle> handles;
-    handles.reserve(buffers.registeredRegions.size());
+    std::vector<kv::RegisteredMemory> registeredRegions;
+    registeredRegions.reserve(buffers.registeredRegions.size());
     std::unordered_set<kv::MRHandle> seen;
     for (const auto& registeredRegion : buffers.registeredRegions) {
         if (registeredRegion.handle != kv::kInvalidMRHandle &&
             seen.insert(registeredRegion.handle).second) {
-            handles.push_back(registeredRegion.handle);
+            registeredRegions.push_back(registeredRegion);
         }
     }
-    if (handles.empty()) { return Status::Success(); }
+    if (registeredRegions.empty()) { return Status::Success(); }
 
-    auto status = client_->UnregisterRegions(handles);
+    auto status = client_->UnregisterRegions(registeredRegions);
     return ToKvTestStatus(status, "unregister buffers");
 }
 

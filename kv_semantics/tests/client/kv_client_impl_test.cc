@@ -245,7 +245,7 @@ public:
                 keys[index].keyBytes == *MakeCacheKey("k15").TryGetBinaryKey() ||
                 keys[index].keyBytes == *MakeCacheKey("k25").TryGetBinaryKey());
         }
-        result.prefixHitKeys = 0;
+        result.matchedKeyCount = 0;
         return Status::OK();
     }
 
@@ -820,7 +820,7 @@ TEST(KvClientImplTest, Input_EmptyQueryReturnsEmptyResult)
 
     EXPECT_TRUE(status.ok()) << status.message;
     EXPECT_TRUE(result.exists.empty());
-    EXPECT_EQ(result.prefixHitKeys, std::uint32_t{0});
+    EXPECT_EQ(result.matchedKeyCount, std::uint32_t{0});
     EXPECT_TRUE(state->queryCalls.empty());
 }
 
@@ -1395,7 +1395,7 @@ TEST(KvClientImplTest, Query_PerKeyKeepsOriginalOrder)
 
     EXPECT_TRUE(status.ok()) << status.message;
     EXPECT_EQ(result.exists, std::vector<std::uint8_t>({0, 1, 1}));
-    EXPECT_EQ(result.prefixHitKeys, std::uint32_t{0});
+    EXPECT_EQ(result.matchedKeyCount, std::uint32_t{0});
     ExpectSameAsuSet(state->queryCalls, {10, 20});
 }
 
@@ -1414,17 +1414,24 @@ TEST(KvClientImplTest, QueryAsync_CompletesThroughTransportCallback)
     EXPECT_FALSE(client->Check(taskId));
 
     ASSERT_TRUE(WaitForPendingCompletion(state, 10));
+    std::vector<TaskResult> results;
+    ASSERT_TRUE(client->GetFinished({taskId, kInvalidTaskId}, results).ok());
+    ASSERT_EQ(results.size(), 2U);
+    EXPECT_EQ(results[0].status.code, StatusCode::IN_PROGRESS);
+    EXPECT_EQ(results[1].status.code, StatusCode::TASK_NOT_FOUND);
+
     TaskResult completionResult;
     completionResult.status = Status::OK();
     completionResult.entryStatus = {Status::OK()};
     completionResult.queryResult = QueryResult{{1}, 0};
     ASSERT_TRUE(InvokePendingCompletion(state, 10, std::move(completionResult)));
 
-    TaskResult result;
-    status = client->Wait(taskId, 100, result);
-    ASSERT_TRUE(status.ok()) << status.message;
-    ASSERT_TRUE(result.queryResult.has_value());
-    EXPECT_EQ(result.queryResult->exists, std::vector<std::uint8_t>({1}));
+    ASSERT_TRUE(client->GetFinished({taskId, taskId}, results).ok());
+    ASSERT_EQ(results.size(), 2U);
+    ASSERT_TRUE(results[0].status.ok());
+    ASSERT_TRUE(results[0].queryResult.has_value());
+    EXPECT_EQ(results[0].queryResult->exists, std::vector<std::uint8_t>({1}));
+    EXPECT_EQ(results[1].status.code, StatusCode::TASK_NOT_FOUND);
 }
 
 TEST(KvClientImplTest, Query_PerKeyDispatchFailureCancelsOtherTransports)
@@ -1454,7 +1461,7 @@ TEST(KvClientImplTest, Query_PerKeyResultSizeMismatchReturnsPartialFailed)
         Status RunQuery(BatchView<ResolvedCacheKey>, QueryResult& result) override
         {
             result.exists.clear();
-            result.prefixHitKeys = 0;
+            result.matchedKeyCount = 0;
             return Status::OK();
         }
     };
@@ -1484,7 +1491,7 @@ TEST(KvClientImplTest, Query_ComputesPrefixInOriginalKeyOrder)
 
     EXPECT_TRUE(status.ok()) << status.message;
     EXPECT_EQ(result.exists, std::vector<std::uint8_t>({1, 1, 0}));
-    EXPECT_EQ(result.prefixHitKeys, std::uint32_t{2});
+    EXPECT_EQ(result.matchedKeyCount, std::uint32_t{2});
     ExpectSameAsuSet(state->queryCalls, {10, 20});
 }
 
@@ -1499,7 +1506,7 @@ TEST(KvClientImplTest, Query_PrefixAndExactCountHitsFromFirstKey)
     QueryResult expected;
     ASSERT_TRUE(QueryAndWait(*client, keys, expected).ok());
     EXPECT_EQ(expected.exists, std::vector<std::uint8_t>({1, 1, 0, 1}));
-    EXPECT_EQ(expected.prefixHitKeys, 2U);
+    EXPECT_EQ(expected.matchedKeyCount, 2U);
     for (auto mode : {QueryMode::PREFIX, QueryMode::EXACT}) {
         TaskId taskId = kInvalidTaskId;
         ASSERT_TRUE(client->QueryAsync("", keys, taskId, {}, mode).ok());
@@ -1507,7 +1514,7 @@ TEST(KvClientImplTest, Query_PrefixAndExactCountHitsFromFirstKey)
         ASSERT_TRUE(client->Wait(taskId, 1000, result).ok());
         ASSERT_TRUE(result.queryResult.has_value());
         EXPECT_EQ(result.queryResult->exists, expected.exists);
-        EXPECT_EQ(result.queryResult->prefixHitKeys, expected.prefixHitKeys);
+        EXPECT_EQ(result.queryResult->matchedKeyCount, expected.matchedKeyCount);
     }
 }
 
@@ -1961,7 +1968,7 @@ TEST(KvClientImplTest, MemoryRegister_UnregisterFailureIncludesAsuContext)
     ASSERT_EQ(registeredRegions.size(), std::size_t{1});
     state->failUnregister = true;
 
-    auto status = client->UnregisterRegions({registeredRegions[0].handle});
+    auto status = client->UnregisterRegions(registeredRegions);
 
     EXPECT_EQ(status.code, StatusCode::IO_ERROR);
     EXPECT_NE(status.message.find("handle_count=1"), std::string::npos);
@@ -1977,7 +1984,7 @@ TEST(KvClientImplTest, MemoryRegister_UnregisterReleasesBoundProvidersBeforeOwne
     ASSERT_TRUE(client->RegisterRegions({MemoryRegion{}}, registeredRegions).ok());
     state->unregisterCalls.clear();
 
-    const auto status = client->UnregisterRegions({registeredRegions[0].handle});
+    const auto status = client->UnregisterRegions(registeredRegions);
 
     EXPECT_TRUE(status.ok()) << status.message;
     EXPECT_EQ(state->unregisterCalls, std::vector<NodeId>({30, 20, 10, 10}));
@@ -2002,7 +2009,7 @@ TEST(KvClientImplTest, MemoryRegister_UnregisterRemovesCachedResourceBeforeFutur
     ASSERT_TRUE(status.ok()) << status.message;
     ASSERT_EQ(results.size(), std::size_t{1});
 
-    status = client->UnregisterRegions({results[0].handle});
+    status = client->UnregisterRegions(results);
     ASSERT_TRUE(status.ok()) << status.message;
     state->providerBindCalls.clear();
 
