@@ -28,4 +28,5 @@ permissions:
 
 jobs:
   lint-and-unit-tests:
+    if: ${{ false }}  # TEMP: only run the model-check jobs; revert this commit before merge
     uses: ./.github/workflows/lint-and-test.yml

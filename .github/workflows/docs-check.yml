@@ -64,6 +64,7 @@ jobs:
   release:
     name: Release · Contracts
     runs-on: ubuntu-24.04
+    if: ${{ false }}  # TEMP: only run the model-check jobs; revert this commit before merge
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4.2.2
@@ -93,6 +94,7 @@ jobs:
   check:
     name: Docs · Build and contracts
     runs-on: ubuntu-24.04
+    if: ${{ false }}  # TEMP: only run the model-check jobs; revert this commit before merge
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4.2.2
