@@ -836,3 +836,21 @@ def test_hla_layerwise_mid_layer_failure_preserves_unpinned_state_flag():
     assert worker._dump_batches[0].request_ids == ("bad",)
     assert worker._dump_batches[0].has_unpinned_recyclable_blocks is True
     assert worker._step_dumped_state is False
+
+
+def test_consistency_manager_enabled_by_default_for_mla():
+    direct_cls, _ = _load_class_methods(
+        UCM_SOURCE,
+        "UCMDirectConnector",
+        {"_consistency_manager_enabled"},
+    )
+    cp_cls, _ = _load_class_methods(
+        UCM_SOURCE,
+        "UCMCPConnector",
+        {"_consistency_manager_enabled"},
+    )
+    assert direct_cls._consistency_manager_enabled({}, is_mla=True) is True
+    assert direct_cls._consistency_manager_enabled({}, is_mla=False) is True
+    disabled = {"use_consistency_manager": False}
+    assert direct_cls._consistency_manager_enabled(disabled, is_mla=True) is False
+    assert cp_cls._consistency_manager_enabled({}, is_mla=True) is False
