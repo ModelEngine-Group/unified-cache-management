@@ -17,7 +17,7 @@ import pytest
 SOURCE = Path(__file__).resolve().parents[3] / "ucm/integration/vllm/ucm_connector.py"
 
 
-def connector():
+def connector(layerwise=False):
     tree = ast.parse(SOURCE.read_text(encoding="utf-8-sig"))
     cls = next(
         n
@@ -48,6 +48,17 @@ def connector():
     cls.body = [
         n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in methods
     ]
+    if layerwise:
+        layer = next(
+            n for n in tree.body if getattr(n, "name", None) == "UCMLayerWiseConnector"
+        )
+        cls.body = [n for n in cls.body if n.name != "wait_for_save"]
+        cls.body.extend(
+            n
+            for n in layer.body
+            if isinstance(n, ast.FunctionDef)
+            and n.name in {"wait_for_save", "_get_step_dump_plan"}
+        )
     cls.bases = []
     cls.decorator_list = []
     iter_cached = next(
@@ -189,9 +200,9 @@ class Store:
             raise task.error
 
 
-def real_worker(enabled=True):
+def real_worker(enabled=True, layerwise=False):
     types = consistency_types()
-    w = connector()
+    w = connector(layerwise=layerwise)
     # Use the real wait/poll/accounting path instead of the original helper stub.
     del w._wait_pending_dump_task
     w._rank_consistency = types["RankConsistencyManager"](
@@ -332,6 +343,30 @@ def test_queued_old_steps_then_preemption_and_resumed_save(same_step_resume):
     assert all(t.waits == 1 for t in w.store.tasks)
     assert not w._pending_dump_tasks
     assert not w._async_dump_req_ids
+
+
+def test_layerwise_failed_load_acknowledges_only_planned_dump_once():
+    s = connector()
+    s._async_dump_req_ids.clear()
+    w, _ = real_worker(layerwise=True)
+    plans = {
+        "tail": NS(dump_block_ids=([b"tail"], [1])),
+        "load_only": NS(dump_block_ids=([], [])),
+    }
+    s._track_async_dump_requests(plans)
+    w._connector_metadata = w.metadata = Metadata(plans, set())
+    w._failure_req_ids = set(plans)
+    w.use_decode_offload = False
+    w._dspark_draft_layers = lambda: {}
+    w._layerwise_save_bytes = 0
+    w._poll_pending_load_tasks.return_value = set()
+    assert not w._get_step_dump_plan(w.metadata)
+    w.wait_for_save()
+    assert s.request_finished(NS(request_id="tail"), [1]) == (True, None)
+    assert s.request_finished(NS(request_id="load_only"), [2]) == (False, None)
+    assert w.get_finished(set(plans)) == ({"tail"}, None)
+    assert w.get_finished(set(plans)) == (None, None)
+    assert not report(w._rank_consistency).dump_succeeded_blocks
 
 
 def test_old_dump_success_does_not_clear_new_load_miss():
