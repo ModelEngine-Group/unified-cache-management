@@ -203,6 +203,7 @@ cases:
         enforce_eager: true
       enable_expert_parallel: true
       pp_partition: "24,24,24,21"
+      trust_remote_code: true
     ucm:
       ucm_connectors:
         - ucm_connector_name: UcmPipelineStore

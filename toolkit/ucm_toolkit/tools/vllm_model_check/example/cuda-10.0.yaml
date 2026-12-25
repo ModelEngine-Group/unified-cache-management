@@ -102,6 +102,7 @@ cases:
       tp: 4
       pp: 2
       kv_cache_dtype: fp8
+      trust_remote_code: true
     ucm:
       ucm_connectors:
         - ucm_connector_name: UcmPipelineStore
