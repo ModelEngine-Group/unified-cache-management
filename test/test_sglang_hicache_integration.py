@@ -196,6 +196,7 @@ def test_split_mla_v1_multi_store(sizes, budget, expected, monkeypatch, tmp_path
     monkeypatch.setattr(
         f"{module}.get_world_group", lambda: SimpleNamespace(local_rank=0)
     )
+    monkeypatch.setattr(f"{module}.get_parallel", lambda: SimpleNamespace(tp_rank=0))
     factory = f"{module}.UcmConnectorFactoryV1.create_connector"
     monkeypatch.setattr(factory, create_store)
     connector = SglangUcmConnector.from_hicache(config, pool)
@@ -288,6 +289,10 @@ def test_pp_scopes_storage_backend_root(monkeypatch, tmp_path):
         "ucm.integration.sglang.ucm_connector.get_world_group",
         lambda: SimpleNamespace(local_rank=0),
     )
+    monkeypatch.setattr(
+        "ucm.integration.sglang.ucm_connector.get_parallel",
+        lambda: SimpleNamespace(tp_rank=0),
+    )
     storage_config = SimpleNamespace(
         is_mla_model=False,
         pp_rank=1,
@@ -305,6 +310,7 @@ def test_pp_scopes_storage_backend_root(monkeypatch, tmp_path):
 
     config = UnifiedCacheStoreConfig.load_from_config(storage_config, logical_pool)
 
+    assert config.config["posix_gc_enable"] is True
     assert config.config["storage_backends"] == [str(tmp_path / "sglang_pp" / "pp_1_2")]
 
 
