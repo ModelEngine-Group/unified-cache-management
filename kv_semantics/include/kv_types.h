@@ -67,7 +67,7 @@ constexpr std::uint32_t kAlignmentBytes = 512;
 
 constexpr TaskId kInvalidTaskId = 0;
 constexpr MRHandle kInvalidMRHandle = 0;
-// Sentinel for IoContext::epoch meaning "no view epoch supplied".
+// Sentinel for an unspecified view epoch.
 constexpr std::uint64_t kInvalidEpoch = static_cast<std::uint64_t>(-1);
 
 enum class StatusCode {
@@ -192,6 +192,8 @@ struct TaskResult {
     Status status;
     std::vector<Status> entryStatus;
     std::optional<QueryResult> queryResult;
+    // View epoch used by the task. Reserved for now and defaults to kInvalidEpoch.
+    std::uint64_t epoch{kInvalidEpoch};
 };
 
 enum class Protocol {
