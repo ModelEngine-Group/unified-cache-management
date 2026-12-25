@@ -69,7 +69,12 @@ docker run --rm -it \
         ucm_connector_config:
           store_pipeline: "Posix"
           storage_backends: "/data/ucm/cache"
+          # 填写 UCM 可使用的最大文件系统容量（GiB）。
+          # 默认在 KV cache 估算用量达到配置容量的 70% 时开始回收。
+          # 远端文件系统建议专供 UCM KV cache 使用，并按其可用总容量填写。
+          #posix_capacity_gb:
           posix_io_engine: "psync"
+          posix_data_trans_concurrency: 128
     EOF
     ```
 
@@ -87,7 +92,12 @@ docker run --rm -it \
         ucm_connector_config:
           store_pipeline: "Cache|Posix"
           storage_backends: "/data/ucm/cache"
+          # 填写 UCM 可使用的最大文件系统容量（GiB）。
+          # 默认在 KV cache 估算用量达到配置容量的 70% 时开始回收。
+          # 远端文件系统建议专供 UCM KV cache 使用，并按其可用总容量填写。
+          #posix_capacity_gb:
           posix_io_engine: "psync"
+          posix_data_trans_concurrency: 128
     EOF
     ```
 
@@ -105,12 +115,16 @@ docker run --rm -it \
     ```bash
     export UCM_LOG_PATH=/data/ucm/DeepSeek-V4.1-Flash-1017/log
     export UC_LOGGER_LEVEL=info
+    export ENABLE_UCM_PATCH=1
 
     sglang serve \
       --trust-remote-code \
       --model-path /mnt/model/DeepSeek-V4.1-Flash-1017 \
       --served-model-name deepseek-ai/DeepSeek-V4.1-Flash-1017 \
       --tp 8 \
+      --ep-size 8 \
+      --cuda-graph-max-bs-decode 64 \
+      --max-running-requests 64 \
       --host 0.0.0.0 \
       --port 7800 \
       --mem-fraction-static 0.85 \
@@ -144,6 +158,7 @@ docker run --rm -it \
     ```bash
     export UCM_LOG_PATH=/data/ucm/DeepSeek-V4.1-Flash-1017/log
     export UC_LOGGER_LEVEL=info
+    export ENABLE_UCM_PATCH=1
 
     sglang serve \
       --trust-remote-code \
