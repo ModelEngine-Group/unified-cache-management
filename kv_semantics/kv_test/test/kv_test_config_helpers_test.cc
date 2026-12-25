@@ -13,7 +13,7 @@ TEST(KvTestConfigHelpersTest, AivProviderDoesNotEnableFakeBackend)
     config.asuClientConfig.transportConfigs.emplace_back(std::move(transportConfig));
 
     EXPECT_FALSE(HasFakeProvider(config));
-    MaybePrepareFakeBackend(config, 4096, 42);
+    MaybePrepareFakeBackend(config, 42);
     EXPECT_EQ(config.asuClientConfig.transportConfigs.front().providerType,
               kv::TransProviderType::AIV);
     EXPECT_TRUE(config.asuClientConfig.transportConfigs.front().attrs.empty());
@@ -37,7 +37,7 @@ TEST(KvTestConfigHelpersTest, FakeDefaultsDoNotModifyAivTransport)
     config.asuClientConfig.transportConfigs.emplace_back(std::move(aivConfig));
 
     ASSERT_TRUE(HasFakeProvider(config));
-    MaybePrepareFakeBackend(config, 4096, 42);
+    MaybePrepareFakeBackend(config, 42);
 
     const auto& patchedFake = config.asuClientConfig.transportConfigs[0];
     EXPECT_EQ(patchedFake.providerType, kv::TransProviderType::FAKE);
@@ -59,7 +59,7 @@ TEST(KvTestConfigHelpersTest, FakeDefaultsDoNotModifyAivTransport)
 TEST(KvTestConfigHelpersTest, FakeTransportsShareFixedSizeNamespace)
 {
     KvTestConfig config;
-    config.fakeBackend.completeImmediately = false;
+    config.fakeBackend.namespaceValueSizes = "kv_test:4096";
     for (auto nodeId : {1U, 2U}) {
         kv::TransportConfig transport;
         transport.nodeId = nodeId;
@@ -67,11 +67,12 @@ TEST(KvTestConfigHelpersTest, FakeTransportsShareFixedSizeNamespace)
         config.asuClientConfig.transportConfigs.emplace_back(std::move(transport));
     }
 
-    MaybePrepareFakeBackend(config, 4096, 42);
+    MaybePrepareFakeBackend(config, 42);
 
-    EXPECT_EQ(config.asuClientConfig.namespaceValueSizes.at("kv_test"), 4096U);
+    EXPECT_TRUE(config.asuClientConfig.namespaceValueSizes.empty());
     for (const auto& transport : config.asuClientConfig.transportConfigs) {
         EXPECT_EQ(transport.attrs.at("kv_ns_id"), "42");
+        EXPECT_EQ(transport.attrs.at("fake_backend.namespace_value_sizes"), "kv_test:4096");
     }
 }
 

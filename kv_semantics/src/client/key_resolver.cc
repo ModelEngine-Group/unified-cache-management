@@ -42,11 +42,6 @@ std::string FormatNamespaceName(std::string_view baseKvns, std::string_view comp
     return kvns;
 }
 
-std::uint32_t HashNamespace(std::string_view kvns)
-{
-    return XXH32(kvns.data(), kvns.size(), HASH_SEED_VALUE);
-}
-
 Status NamespaceRemapper::RemapGnsidAndOffset(ResolvedKVBuffer& entry) const
 {
     if (remapBySourceGnsid.empty()) { return Status::OK(); }

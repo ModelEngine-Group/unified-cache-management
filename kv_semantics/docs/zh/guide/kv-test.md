@@ -163,6 +163,7 @@ fake_backend.path=./kv-test-fake-backend-store
 fake_backend.latency_us=1000
 fake_backend.worker_threads=4
 fake_backend.complete_immediately=false
+fake_backend.namespace_value_sizes=kv_test:4096
 
 view.config_path=./kv_semantics/kv_test/kv_client_view.conf
 client.use_batch_io_for_single_key=true
@@ -323,6 +324,7 @@ AICPU 兼容以下去掉 `aicpu_` 的别名（仍保留 `transport.` 前缀）�
 | `fake_backend.path` | FAKE 存储根目录，默认 `./kv-test-fake-backend-store` |
 | `fake_backend.latency_us` | 模拟完成延迟，默认 1000 微秒 |
 | `fake_backend.worker_threads` | FAKE IO 工作线程数，默认 4 |
+| `fake_backend.namespace_value_sizes` | 文件模式必填。将 `kv_test` 的大小设为实际写入的字节数，bench 使用实际 IO 大小。 |
 | `fake_backend.complete_immediately` | 不执行后端 IO 直接完成，默认 false |
 | `kv.key_prefix` | 按数量生成 key 时的前缀 |
 | `kv.seed` | 确定性数据生成种子 |
@@ -378,12 +380,12 @@ AICPU 兼容以下去掉 `aicpu_` 的别名（仍保留 `transport.` 前缀）�
 - 真实 RDMA 内存注册、rkey、lkey 语义。
 - 真实连接故障、drain 和恢复行为。
 
-工具为每个 FAKE Transport 补充必要的 SQE/发送属性，并通过 `TransportConfig.attrs` 传入 `fake_backend.path`、`fake_backend.latency_us`、`fake_backend.worker_threads`、`fake_backend.complete_immediately` 和 `fake_backend.device_id`，其他 Provider 配置保持不变。`FakeTransProvider::CreateConnection` 返回占位连接句柄，使 ConnectionManager 能在纯软件集成阶段建立通道。
+工具为每个 FAKE Transport 补充必要的 SQE/发送属性，并通过 `TransportConfig.attrs` 传入 `fake_backend.path`、`fake_backend.namespace_value_sizes`、`fake_backend.latency_us`、`fake_backend.worker_threads`、`fake_backend.complete_immediately` 和 `fake_backend.device_id`，其他 Provider 配置保持不变。`FakeTransProvider::CreateConnection` 返回占位连接句柄，使 ConnectionManager 能在纯软件集成阶段建立通道。
 
 每个 key 的文件路径：
 
 ```text
-<fake_backend.path>/asu-<kv_ns_id>/<fnv64-key-hash>.bin
+<fake_backend.path>/asu-<nodeId>/ns-<gnsid>/<fnv64-key-hash>.bin
 ```
 
 `fake_backend.path` 为空时使用：

@@ -255,9 +255,6 @@ struct TransportConfig {
     // Transport attrs loaded from config, including SQE request attrs
     // (kv_ns_id, dtype, dspec, lr, sc) and send attrs (kernel_count, quiet_count).
     std::unordered_map<std::string, std::string> attrs;
-
-    // Logical object sizes by target namespace, in bytes.
-    std::unordered_map<std::uint32_t, std::size_t> valueSizesByGnsid;
 };
 
 enum class SharedProviderMode : std::uint8_t { INDEPENDENT = 0, SHARED = 1 };

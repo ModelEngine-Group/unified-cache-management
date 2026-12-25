@@ -203,6 +203,8 @@ Status KvTestConfigLoader::Load(const std::string& configPath, KvTestConfig& con
 
         GetStringAny(values, {"fake_backend.path", "fakebackend.path"},
                      config.fakeBackend.storePath);
+        GetStringAny(values, {"fake_backend.namespace_value_sizes"},
+                     config.fakeBackend.namespaceValueSizes);
         GetUint64Any(values,
                      {"fake_backend.latency_us", "fakebackend.latency_us", "fake_backend.latencyus",
                       "fakebackend.latencyus"},

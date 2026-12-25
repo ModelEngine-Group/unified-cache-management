@@ -32,6 +32,7 @@ void PatchFakeBackendTransportConfig(kv::TransportConfig& config,
     config.attrs.try_emplace("dspec", "0");
     config.attrs.try_emplace("lr", "false");
     config.attrs["fake_backend.path"] = fakeConfig.storePath;
+    config.attrs["fake_backend.namespace_value_sizes"] = fakeConfig.namespaceValueSizes;
     config.attrs["fake_backend.latency_us"] = std::to_string(fakeConfig.latencyUs);
     config.attrs["fake_backend.worker_threads"] = std::to_string(fakeConfig.workerThreads);
     config.attrs["fake_backend.complete_immediately"] =
@@ -69,8 +70,7 @@ DeviceAllocationPolicy AllocationPolicyForConfig(const KvTestConfig& config)
                                      : DeviceAllocationPolicy::DEFAULT;
 }
 
-void MaybePrepareFakeBackend(KvTestConfig& config, std::uint64_t valueSize,
-                             std::uint32_t namespaceId)
+void MaybePrepareFakeBackend(KvTestConfig& config, std::uint32_t namespaceId)
 {
     if (!HasFakeProvider(config)) { return; }
 
@@ -80,9 +80,6 @@ void MaybePrepareFakeBackend(KvTestConfig& config, std::uint64_t valueSize,
 
     config.asuClientConfig.attrs.try_emplace("hash_table.type", "RING_HASH");
     config.asuClientConfig.attrs.try_emplace("ring_hash.virtual_node_count", "128");
-    if (!config.fakeBackend.completeImmediately && valueSize != 0) {
-        config.asuClientConfig.namespaceValueSizes[kFakeNamespace] = valueSize;
-    }
     for (auto& transportConfig : config.asuClientConfig.transportConfigs) {
         if (transportConfig.providerType == kv::TransProviderType::FAKE) {
             PatchFakeBackendTransportConfig(transportConfig, config.fakeBackend, namespaceId);

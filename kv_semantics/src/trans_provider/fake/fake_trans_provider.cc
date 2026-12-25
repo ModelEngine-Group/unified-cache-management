@@ -40,7 +40,9 @@
 #include <thread>
 #include <utility>
 #include <vector>
+#include "key_resolver.h"
 #include "logger.h"
+#include "parser_common.h"
 #include "proto/kv_protocol.h"
 
 namespace kv {
@@ -363,7 +365,6 @@ private:
 FakeTransProviderConfig MakeFakeTransProviderConfig(const TransportConfig& config)
 {
     FakeTransProviderConfig fakeConfig;
-    fakeConfig.valueSizesByGnsid = config.valueSizesByGnsid;
     fakeConfig.deviceId = config.deviceId < 0 ? 0 : config.deviceId;
     auto pathIter = config.attrs.find("fake_backend.path");
     if (pathIter != config.attrs.end() && !pathIter->second.empty()) {
@@ -385,6 +386,22 @@ FakeTransProviderConfig MakeFakeTransProviderConfig(const TransportConfig& confi
     auto workerIter = config.attrs.find("fake_backend.worker_threads");
     if (workerIter != config.attrs.end()) {
         fakeConfig.workerThreads = static_cast<std::size_t>(std::stoull(workerIter->second));
+    }
+    if (fakeConfig.completeImmediately) { return fakeConfig; }
+
+    std::unordered_map<std::string, std::size_t> sizes;
+    auto it = config.attrs.find("fake_backend.namespace_value_sizes");
+    if (it != config.attrs.end()) {
+        auto status = ParseNamespaceValueSizes(it->second, sizes);
+        if (!status.ok()) { throw std::invalid_argument(status.message); }
+    }
+    if (sizes.empty()) {
+        throw std::invalid_argument("file-backed FAKE requires fake_backend.namespace_value_sizes");
+    }
+    for (const auto& [name, bytes] : sizes) {
+        if (!fakeConfig.valueSizesByGnsid.emplace(HashNamespace(name), bytes).second) {
+            throw std::invalid_argument("FAKE namespace hash collision: " + name);
+        }
     }
     return fakeConfig;
 }

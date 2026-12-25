@@ -157,6 +157,7 @@ struct OutputConfig {
 
 struct KvTestFakeBackendConfig {
     std::string storePath;
+    std::string namespaceValueSizes;
     std::uint64_t latencyUs{1000};
     std::uint64_t workerThreads{4};
     bool completeImmediately{false};

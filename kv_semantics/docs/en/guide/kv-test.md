@@ -205,6 +205,7 @@ fake_backend.path=./kv-test-fake-backend-store
 fake_backend.latency_us=1000
 fake_backend.worker_threads=4
 fake_backend.complete_immediately=false
+fake_backend.namespace_value_sizes=kv_test:4096
 
 view.config_path=./kv_semantics/kv_test/kv_client_view.conf
 client.use_batch_io_for_single_key=true
@@ -402,6 +403,7 @@ These fields are parsed by `kv-test` itself:
 | `fake_backend.path` | FAKE provider storage root. Defaults to `./kv-test-fake-backend-store`. |
 | `fake_backend.latency_us` | Mock backend completion delay in microseconds. Default is `1000`. |
 | `fake_backend.worker_threads` | Number of FAKE provider IO workers. Default is `4`. |
+| `fake_backend.namespace_value_sizes` | Required for file-backed FAKE. Set `kv_test` to the effective value size in bytes, or the IO size for bench. |
 | `fake_backend.complete_immediately` | Complete FAKE provider requests without backend IO. Default is `false`. |
 | `kv.key_prefix` | Prefix for count-based key generation. |
 | `kv.seed` | Seed for deterministic value generation. |
@@ -469,7 +471,7 @@ Mocked or not covered in this mode:
 - real connection failure, drain, and recovery behavior
 
 For every transport configured with the FAKE provider, kv-test fills required
-SQE/send attrs and passes `fake_backend.path`, `fake_backend.latency_us`,
+SQE/send attrs and passes `fake_backend.path`, `fake_backend.namespace_value_sizes`, `fake_backend.latency_us`,
 `fake_backend.worker_threads`, `fake_backend.complete_immediately`, and `fake_backend.device_id` through
 `TransportConfig.attrs`. Other provider entries are left unchanged.
 `FakeTransProvider::CreateConnection` returns placeholder connection handles so
@@ -479,7 +481,7 @@ phase.
 The fake backend stores each key under:
 
 ```text
-<fake_backend.path>/asu-<kv_ns_id>/<fnv64-key-hash>.bin
+<fake_backend.path>/asu-<nodeId>/ns-<gnsid>/<fnv64-key-hash>.bin
 ```
 
 If `fake_backend.path` is empty, fake backend uses:

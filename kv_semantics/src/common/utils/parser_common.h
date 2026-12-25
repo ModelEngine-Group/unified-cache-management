@@ -34,6 +34,8 @@ namespace kv {
 
 std::string TrimConfigValue(const std::string& value);
 std::vector<std::string> SplitConfigValue(const std::string& value, char delimiter);
+Status ParseNamespaceValueSizes(const std::string& value,
+                                std::unordered_map<std::string, std::size_t>& sizes);
 std::uint64_t ParseConfigUint64(const std::string& value);
 // Fallback overloads preserve the AICPU configuration's full-value/range checks.
 std::uint64_t ParseConfigUint64(const std::string& value, std::uint64_t fallback);

@@ -133,6 +133,7 @@ KvClientConfig MakeClientConfig()
     first.nodeName = "asu-smoke-0";
     first.nodeId = 1001;
     first.providerType = TransProviderType::FAKE;
+    first.attrs["fake_backend.namespace_value_sizes"] = "cache:512";
     first.maxInflightTasks = 64;
     first.timeoutMs = 100;
 
@@ -140,6 +141,7 @@ KvClientConfig MakeClientConfig()
     second.nodeName = "asu-smoke-1";
     second.nodeId = 1002;
     second.providerType = TransProviderType::FAKE;
+    second.attrs["fake_backend.namespace_value_sizes"] = "cache:512";
     second.maxInflightTasks = 64;
     second.timeoutMs = 100;
 
