@@ -112,7 +112,7 @@ vLLM 与 SGLang Direct Linker 检测到旧键 `cache_buffer_capacity_gb` 时，�
 | 其他或未识别设备 | 20 GiB | 按本机实际 worker 数计算 |
 
 - **vLLM**：每个 store 的本机预算等于它的每 rank 容量乘以该域的本机 worker 数。内置和外部 DP、Dense 和 MoE 都使用这个公式。普通 Cache 仍按 DP 副本与主机组成共享域；PP 每个 stage 按自身的本机 worker 数计算；FA/WA 在同一批卡上各建一个 store，容量为奇数时 FA 多分 1 GiB（例如每 rank 15 GiB 时，FA 分到 8 GiB，WA 分到 7 GiB）。
-- **SGLang Direct Linker**：共享域本机总预算 `B = 单卡预算 × N`（`rank_replicated=true` 时 `N` 为本域 `local_rank_size`，否则 `N = 1`）。当 worker 创建多个 `store_group` 时，先按单层字节数与 Cache2 槽位校验为每组保留最低容量（总和 `M`），若 `B < M` 在建任何 Store 前直接报错并提示至少需要 `ceil(M / N)` GiB/rank；剩余 `B - M` 按各组 `capacity_pages × page_block_bytes` 权重分配并按最大余数补齐。SGLang HiCache 与纯 `Posix` / 自定义后端不受此配置影响。
+- **SGLang Direct Linker** 的本机共享域预算为单卡预算乘以本域本机 rank 数（`rank_replicated=false` 时按 1 计算）。每个 `store_group` 的基本容量按显式预留和每个 rank 至少一个公共槽位计算，向上取整到 GiB。总预算不足以覆盖各组基本容量时，启动报错。若预算足够各组处理最长 Load，则优先满足各组的 Load 需求，否则仅保留各组基本容量。剩余预算按 `capacity_pages × page_block_bytes` 权重分配，按最大余数补齐。分配后容量不足以处理最长 Load 的组只告警。SGLang HiCache、纯 `Posix` 和自定义后端不受此配置影响。
 
 ## Posix 容量回收
 

@@ -16,7 +16,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from functools import wraps
 from pathlib import Path
-from typing import Any, List
+from typing import Any, List, NamedTuple
 
 import numpy as np
 from common.path_utils import get_test_root
@@ -74,7 +74,9 @@ def load_source(relative_path, definitions=None, **dependencies):
 metrics_module = load_source(
     "ucm/integration/sglang/metrics.py", contextmanager=contextmanager, time=time
 )
-cache_slots_module = load_source("ucm/integration/cache_slots.py")
+cache_slots_module = load_source(
+    "ucm/integration/cache_slots.py", NamedTuple=NamedTuple
+)
 adapter_module = load_source(
     "ucm/integration/sglang/ucm_direct_store_adapter.py",
     CacheSlots=cache_slots_module.CacheSlots,

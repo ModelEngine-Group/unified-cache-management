@@ -81,7 +81,7 @@ def validate_cache_slots(
     ranks = config["local_rank_size"]
     shard = config["shard_size"]
     available = config["cache_buffer_capacity_gb"] * GIB // shard // ranks
-    required, recommended = slots.bounds(config, ranks, config["block_size"] // shard)
+    bounds = slots.bounds(config, ranks, config["block_size"] // shard)
 
     def per_rank_gib(count: int) -> int:
         gib = ceil_div(count * shard, GIB)
@@ -90,26 +90,37 @@ def validate_cache_slots(
             return max(2, 2 * gib - (1 if store == "FA" else 0))
         return gib
 
-    if available < required:
+    if available < bounds.minimum:
         raise ValueError(
             f"Cache2 {store} capacity too small: slots_per_rank={available}, "
-            f"min_slots_per_rank={required}, max_model_len={max_model_len}, "
-            f"shard_size={shard}, local_rank_size={ranks}. "
-            f"Set cache_rank_capacity_gb to at least {per_rank_gib(required)} GiB "
+            f"min_slots_per_rank={bounds.minimum}, shard_size={shard}, "
+            f"local_rank_size={ranks}. Each rank needs at least one non-exclusive slot. "
+            f"Set cache_rank_capacity_gb to at least {per_rank_gib(bounds.minimum)} GiB "
             f"for this store."
         )
-    if step_tokens > 0 and available < recommended:
+    if available < bounds.load:
+        logger.warning_once(
+            "Cache2 %s has %d slots/rank, below the estimated %d for a single Load "
+            "at max_model_len=%d. Long cache-hit requests may time out waiting for slots. "
+            "Consider cache_rank_capacity_gb=%d GiB or higher.",
+            store,
+            available,
+            bounds.load,
+            max_model_len,
+            per_rank_gib(bounds.recommended),
+        )
+    elif step_tokens > 0 and available < bounds.recommended:
         logger.warning_once(
             "Cache2 %s has %d slots/rank, below the recommended %d for Load plus "
             "8 Dump steps (max_num_batched_tokens=%d). Slow writes may delay Load. "
             "Consider cache_rank_capacity_gb=%d GiB or higher.",
             store,
             available,
-            recommended,
+            bounds.recommended,
             step_tokens,
-            per_rank_gib(recommended),
+            per_rank_gib(bounds.recommended),
         )
-    return available, required
+    return available, bounds.minimum
 
 
 def cache_dp_index(parallel: Any) -> int:
