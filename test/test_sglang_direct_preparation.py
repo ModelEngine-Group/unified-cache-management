@@ -1178,6 +1178,11 @@ class DirectCacheCapacityTest(unittest.TestCase):
             "Cache capacity: platform=A3 per_rank=10GiB(configured) local_ranks=4 store=g3 capacity=6GiB",
         ):
             self.assertIn(line, joined)
+        self.assertIn(
+            "store=g0 capacity=18GiB slots_per_rank=4608 slots_for_max_len_request=512",
+            joined,
+        )
+        self.assertNotIn("min_slots_per_rank=", joined)
         self.assertNotIn("deprecated", joined)
 
         # Repeated registration reuses existing stores without calling factory again.
@@ -1310,7 +1315,7 @@ class DirectCacheCapacityTest(unittest.TestCase):
         )
         self.assertEqual(sum("single Load" in line for line in logs.output), 4)
         self.assertNotIn("8 Dump steps", " ".join(logs.output))
-        self.assertIn("cache_rank_capacity_gb=2 GiB", " ".join(logs.output))
+        self.assertIn("longest Load=2 GiB/rank", " ".join(logs.output))
 
         # With an explicit reserve of 256 slots/rank, 1 GiB/group has no public slot.
         factory_fail = Mock()
@@ -1442,6 +1447,10 @@ class DirectCacheCapacityTest(unittest.TestCase):
             {"g0": 3, "g1": 1},
         )
         self.assertEqual(sum("single Load" in line for line in logs.output), 2)
+        hint = stores["g0"]["cache_registration_hint"]
+        self.assertIn("longest Load=2 GiB/rank", hint)
+        self.assertIn("recommended (Load + 8 Dump steps)=4 GiB/rank", hint)
+        self.assertEqual(sum(line.endswith(hint) for line in logs.output), 2)
 
     def test_slot_bounds_load_and_dump_are_advisory(self):
         pool = self._pool("kv", layers=(0, 1, 2, 3))
@@ -1464,11 +1473,17 @@ class DirectCacheCapacityTest(unittest.TestCase):
             adapter._cache_slot_bounds(replace(pool, source_pool="swa"), 4).load, 8
         )
         for pipeline in ("Cache", "Cache|Empty"):
-            _, stores, _ = self._register(
-                [pool],
-                identity={"context_tokens": 1048576},
-                store_config={"cache_rank_capacity_gb": 1, "store_pipeline": pipeline},
-            )
+            with self.assertLogs(adapter_module.logger, level="INFO") as logs:
+                _, stores, _ = self._register(
+                    [pool],
+                    identity={"context_tokens": 1048576},
+                    store_config={
+                        "cache_rank_capacity_gb": 1,
+                        "store_pipeline": pipeline,
+                    },
+                )
+            self.assertIn("slots_per_rank=1024", " ".join(logs.output))
+            self.assertNotIn("slots_for_max_len_request=", " ".join(logs.output))
             self.assertEqual(stores["kv"]["cache_buffer_capacity_gb"], 4)
             self.assertNotIn("cache_registration_hint", stores["kv"])
 

@@ -38,6 +38,7 @@ cache_config = load_cpu_module(
     get_cache_device_family=lambda: "unknown",
     GIB=slot_module.GIB,
     CacheSlots=slot_module.CacheSlots,
+    SlotBounds=slot_module.SlotBounds,
     ceil_div=slot_module.ceil_div,
 )
 
@@ -282,8 +283,8 @@ def slot_connector():
 @pytest.mark.parametrize(
     "capacity,step,warning,suggested",
     [
-        (10, 8192, "single Load", 24),
-        (20, 8192, "single Load", 24),
+        (10, 8192, "single Load", 23),
+        (20, 8192, "single Load", 23),
         (23, 8192, "8 Dump steps", 24),
         (24, 8192, None, None),
         (24, 16384, "8 Dump steps", 26),
@@ -321,7 +322,7 @@ def test_minimax_slot_thresholds(slot_connector, capacity, step, warning, sugges
     assert fmt % tuple(args) == (
         f"Cache capacity: platform=unknown per_rank={capacity}GiB(configured) "
         f"local_ranks=8 store=KV capacity={capacity * 8}GiB "
-        f"slots_per_rank={capacity * (1 << 30) // 2949120} min_slots_per_rank=1"
+        f"slots_per_rank={capacity * (1 << 30) // 2949120} slots_for_max_len_request=8192"
     )
     if warning is None:
         cache_config.logger.warning_once.assert_not_called()
@@ -330,9 +331,35 @@ def test_minimax_slot_thresholds(slot_connector, capacity, step, warning, sugges
         fmt, *args = cache_config.logger.warning_once.call_args.args
         message = fmt % tuple(args)
         assert warning in message
-        assert f"cache_rank_capacity_gb={suggested} GiB" in message
         if warning == "single Load":
             assert "8192" in message and "max_model_len=1048576" in message
+            assert message.endswith(hint)
+            assert f"longest Load={suggested} GiB/rank" in message
+        else:
+            assert f"cache_rank_capacity_gb={suggested} GiB" in message
+
+
+def test_slot_layerwise_warning_distinguishes_load_from_write_headroom():
+    config = dict(
+        store_pipeline="Cache|Posix",
+        local_rank_size=1,
+        cache_buffer_capacity_gb=3,
+        shard_size=1 << 20,
+        block_size=64 << 20,
+    )
+    cache_config.validate_cache_slots(
+        config,
+        slot_module.CacheSlots(4096, 32),
+        store="KV",
+        max_model_len=524288,
+        step_tokens=4096,
+    )
+    cache_config.logger.warning_once.assert_called_once()
+    fmt, *args = cache_config.logger.warning_once.call_args.args
+    message = fmt % tuple(args)
+    assert "4096 for a single Load" in message
+    assert "longest Load=4 GiB/rank" in message
+    assert "recommended (Load + 8 Dump steps)=20 GiB/rank" in message
 
 
 @pytest.mark.parametrize("pipeline", ["Cache", "Cache|Empty", "Cache|Posix"])
@@ -350,7 +377,11 @@ def test_slot_physical_floor_is_independent_of_context(pipeline):
     with pytest.raises(ValueError, match="min_slots_per_rank=1025.*at least 2 GiB"):
         cache_config.validate_cache_slots(config, slots, **kwargs)
     config["cache_load_exclusive_buffer_number"] = 4092
-    assert cache_config.validate_cache_slots(config, slots, **kwargs) == (1024, 1024)
+    available, bounds = cache_config.validate_cache_slots(config, slots, **kwargs)
+    assert available == bounds.minimum == 1024
+    fields = bounds.log_fields(available)
+    assert "min_slots_per_rank=1024" in fields
+    assert ("slots_for_max_len_request=8192" in fields) is (pipeline == "Cache|Posix")
     assert cache_config.logger.warning_once.called is (pipeline == "Cache|Posix")
     assert ("cache_registration_hint" in config) is (pipeline == "Cache|Posix")
 

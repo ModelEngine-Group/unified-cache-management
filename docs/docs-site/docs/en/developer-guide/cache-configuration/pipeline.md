@@ -51,11 +51,17 @@ a Store task timeout, not an HTTP request timeout.
 ## Budget host memory
 
 For pipelines that read from a backend, such as `Cache|Posix`, the vLLM KV
-connector and SGLang linker estimate how many slots each store would need
-to load a maximum-length request. If the store has fewer slots, startup
-continues with a warning. Requests with many backend hits may time out
-waiting for slots. Consider increasing `cache_rank_capacity_gb` as suggested
-in the log. Standalone `Cache` and `Cache|Empty` skip this estimate.
+connector and SGLang linker log slot counts for each store at startup.
+For example, `slots_per_rank=8738 slots_for_max_len_request=8192` means
+each rank has 8,738 slots and a single load for one maximum-length request
+would use an estimated 8,192 of them. The log omits `slots_for_max_len_request`
+for `Cache`, `Cache|Empty`, or when the estimate is unavailable.
+
+If the load exceeds the available slots, startup continues with a warning.
+Requests with many backend hits may time out waiting for slots. The warning
+labels the single-load estimate as `longest Load`. When scheduling details
+are available, `recommended` also includes eight steps of write headroom.
+Both estimates use GiB per rank for `cache_rank_capacity_gb`.
 
 If the load fits, the connectors check for eight steps of write headroom
 using `max_num_batched_tokens` for vLLM and `max_prefill_tokens` for
@@ -66,7 +72,8 @@ requests can still cause delays.
 `cache_load_exclusive_buffer_number` defaults to zero. Cache2 divides an
 explicit reserve across local ranks, rounding up. Each rank must retain
 at least one shared slot for writes in each store, or startup fails. The
-logged `min_slots_per_rank` includes the reserve and this shared slot.
+startup INFO log shows `min_slots_per_rank` only if this physical minimum
+exceeds one. It includes the reserve plus one shared slot.
 
 If `memfd host register failed` includes per-rank estimates, use them to
 adjust `cache_rank_capacity_gb`. If the current value is higher, try

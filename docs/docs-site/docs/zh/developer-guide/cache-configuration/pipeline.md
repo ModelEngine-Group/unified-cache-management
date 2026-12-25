@@ -34,11 +34,13 @@ persist_token_threshold: 0
 
 ## 规划主机内存 { #budget-host-memory }
 
-使用 `Cache|Posix` 等需要从后端读取数据的流水线时，vLLM KV 和 SGLang Linker 在启动时估算每个 Store 处理一条最长请求所需的 Load 槽位。容量低于估算值时只告警，服务可继续启动。实际请求命中大量后端数据时，可能在等待槽位时超时。可根据日志建议调大 `cache_rank_capacity_gb`。纯 `Cache` 和 `Cache|Empty` 跳过这项估算。
+使用 `Cache|Posix` 等需要从后端读取数据的流水线时，vLLM KV 和 SGLang Linker 在启动日志中给出每个 Store 的槽位数。例如，`slots_per_rank=8738 slots_for_max_len_request=8192` 表示每个 rank 实际有 8738 个槽位，预计一条最长请求的单次 Load 会用到其中 8192 个。纯 `Cache`、`Cache|Empty` 或无法估算时省略 `slots_for_max_len_request`。
+
+实际槽位少于单次 Load 的估算值时，服务可继续启动，但长请求大量命中后端时可能等待槽位超时。告警中的 `longest Load` 是满足单次 Load 的单卡容量估算值。调度参数可用时，`recommended` 还包含额外 8 个调度步的 Dump 余量。两项均以 GiB/卡计，可用于调整 `cache_rank_capacity_gb`。
 
 如果容量足够一次最长 Load，系统会检查能否额外容纳 8 个调度步的 Dump。vLLM 使用 `max_num_batched_tokens`，SGLang 使用 `max_prefill_tokens`。余量不足只告警，不阻止启动。分层传输时，告警估算考虑各层写入重叠。慢盘和高并发仍可能导致等待。
 
-`cache_load_exclusive_buffer_number` 默认为 0。显式设置后，Cache2 将该域的预留数按本机 rank 数向上取整分摊，每个 Store 的每个 rank 必须至少保留一个可供 Dump 使用的公共槽位，否则启动报错。日志中的 `min_slots_per_rank` 表示包含预留在内的这个物理下限。
+`cache_load_exclusive_buffer_number` 默认为 0。显式设置后，Cache2 将该域的预留数按本机 rank 数向上取整分摊，每个 Store 的每个 rank 必须至少保留一个可供 Dump 使用的公共槽位，否则启动报错。仅当物理下限大于 1 时，启动 INFO 日志才显示 `min_slots_per_rank`，其值为每个 rank 的预留槽位数加 1。
 
 遇到 `memfd host register failed` 时，可参考日志中的单卡容量估算值调整 `cache_rank_capacity_gb`。若当前值较大，可先降到 `recommended`（一次最长 Load 加 8 步 Dump），再根据长请求需求决定是否继续降到 `longest Load`。估算值取决于模型和调度参数，不能保证设备注册成功。FA 和 WA 各自给出满足本 Store 需求的单卡总预算，两个 Store 都要满足时取较大值。
 
