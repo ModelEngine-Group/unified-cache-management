@@ -133,6 +133,7 @@ cases:
       dtype: bfloat16
       language_model_only: true
       enable_expert_parallel: true
+      trust_remote_code: true
     ucm:
       ucm_connectors:
         - ucm_connector_name: UcmPipelineStore
