@@ -1,6 +1,7 @@
 #include "trans_provider.h"
 #include <exception>
 #include <memory>
+#include <stdexcept>
 #ifdef UCM_ASU_ENABLE_AICPU_PROVIDER
 #include "aicpu/aicpu_trans_provider.h"
 #endif
@@ -34,6 +35,8 @@ Status CreateTransProvider(const TransportConfig& config,
                 transProvider =
                     std::make_shared<FakeTransProvider>(MakeFakeTransProviderConfig(config));
                 return Status::OK();
+            } catch (const std::invalid_argument& error) {
+                return Status::Error(StatusCode::INVALID_ARGUMENT, error.what());
             } catch (const std::exception& error) {
                 return Status::Error(
                     StatusCode::INTERNAL_ERROR,

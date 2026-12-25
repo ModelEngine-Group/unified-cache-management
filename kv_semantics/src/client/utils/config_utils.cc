@@ -24,9 +24,7 @@
 #include "config_utils.h"
 #include <algorithm>
 #include <cctype>
-#include <charconv>
 #include <fstream>
-#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -41,13 +39,6 @@ bool ParseClientBool(const std::string& value)
 {
     const auto normalized = ToLower(value);
     return normalized == "1" || normalized == "true";
-}
-
-bool ParseValueSize(std::string_view text, std::size_t& value)
-{
-    const auto end = text.data() + text.size();
-    const auto [rest, error] = std::from_chars(text.data(), end, value);
-    return error == std::errc{} && rest == end && value != 0;
 }
 
 void ApplyClientViewEndpointField(NodeEndpoint& endpoint, const std::string& key,
@@ -178,20 +169,8 @@ Status KvClientConfig::LoadFromFile(const std::string& configPath, KvClientConfi
             config.defaultWaitTimeoutMs = waitTimeoutMs;
             config.timeoutMs = waitTimeoutMs;
         } else if (key == "client.namespace_value_sizes") {
-            for (const auto& entry : SplitConfigValue(value, ',')) {
-                const auto pos = entry.rfind(':');
-                const auto namespaceName = TrimConfigValue(entry.substr(0, pos));
-                std::size_t bytes;
-                if (pos == std::string::npos || namespaceName.empty() ||
-                    !ParseValueSize(TrimConfigValue(entry.substr(pos + 1)), bytes)) {
-                    return Status::Error(StatusCode::INVALID_ARGUMENT,
-                                         "invalid namespace size: " + entry);
-                }
-                if (!config.namespaceValueSizes.emplace(namespaceName, bytes).second) {
-                    return Status::Error(StatusCode::INVALID_ARGUMENT,
-                                         "duplicate namespace: " + namespaceName);
-                }
-            }
+            auto status = ParseNamespaceValueSizes(value, config.namespaceValueSizes);
+            if (!status.ok()) { return status; }
         } else if (key == "client.enable_offset_mapping") {
             if (!TryParseConfigBool(value, config.enableOffsetMapping)) {
                 return Status::Error(StatusCode::INVALID_ARGUMENT,

@@ -769,12 +769,14 @@ TEST(UCAsuStoreTest, PropagatesFakeBackendWorkerThreads)
     config.Set("asu_ids", std::vector<ssize_t>{1001});
     config.Set("asu_trans_provider_backend", std::string{"fake"});
     config.SetNumber("asu_fake_backend_worker_threads", std::uint64_t{8});
+    config.Set("asu_fake_backend_namespace_value_sizes", std::string{"cache:512"});
 
     ASSERT_TRUE(store.Setup(config).Success());
     ASSERT_FALSE(state->initConfigs.empty());
 
     const auto transportConfig = UC::AsuStore::BuildTransportConfig(state->initConfigs.back(), 0);
     EXPECT_EQ(transportConfig.attrs.at("fake_backend.worker_threads"), "8");
+    EXPECT_EQ(transportConfig.attrs.at("fake_backend.namespace_value_sizes"), "cache:512");
     EXPECT_EQ(transportConfig.attrs.at("fake_backend.complete_immediately"), "false");
 }
 

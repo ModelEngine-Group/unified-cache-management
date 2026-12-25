@@ -49,6 +49,9 @@ ucm_connectors:
       # asu_fake_backend_worker_threads: 4
       # Set true to bypass fake-backend IO; lookups miss while other requests complete successfully.
       asu_fake_backend_complete_immediately: false
+      # File-backed FAKE requires the logical bytes per key for all names in kv_ns_ids.
+      # asu_fake_backend_namespace_value_sizes: "100:4096"
+      # For kv_ns_ids: {fa: cache_fa, wa: cache_wa}, use "cache_fa:4096,cache_wa:8192".
 
       # ASU wait/task timeout and connection recovery.
       asu_wait_timeout_ms: 5000

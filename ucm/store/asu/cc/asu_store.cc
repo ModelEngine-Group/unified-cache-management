@@ -263,6 +263,8 @@ kv::TransportConfig BuildTransportConfig(const Config& config, std::size_t index
         transportConfig.attrs.try_emplace("dspec", "0");
         transportConfig.attrs.try_emplace("lr", "false");
         transportConfig.attrs["fake_backend.path"] = config.fakeBackendPath;
+        transportConfig.attrs["fake_backend.namespace_value_sizes"] =
+            config.fakeBackendNamespaceValueSizes;
         transportConfig.attrs["fake_backend.latency_us"] =
             std::to_string(config.fakeBackendLatencyMs * 1000);
         transportConfig.attrs["fake_backend.worker_threads"] =
@@ -647,6 +649,8 @@ private:
             }
         }
         inConfig.Get("asu_fake_backend_path", config.fakeBackendPath);
+        inConfig.Get("asu_fake_backend_namespace_value_sizes",
+                     config.fakeBackendNamespaceValueSizes);
         inConfig.GetNumber("asu_fake_backend_latency_ms", config.fakeBackendLatencyMs);
         inConfig.GetNumber("asu_fake_backend_worker_threads", config.fakeBackendWorkerThreads);
         inConfig.Get("asu_fake_backend_complete_immediately",

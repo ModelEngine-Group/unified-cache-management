@@ -46,6 +46,7 @@ struct Config {
     std::vector<std::string> aicpuLocalAddrs;
     std::optional<std::uint64_t> aicpuSendTimeoutMs;
     std::string fakeBackendPath;
+    std::string fakeBackendNamespaceValueSizes;
     std::uint64_t fakeBackendLatencyMs{1};
     std::uint64_t fakeBackendWorkerThreads{4};
     bool fakeBackendCompleteImmediately{false};

@@ -82,6 +82,7 @@ write_fake_backend_config() {
         echo "wait_timeout_ms=5000"
         echo
         echo "fake_backend.path=${store_path}"
+        echo "fake_backend.namespace_value_sizes=kv_test:4096"
         echo "fake_backend.latency_us=1000"
         echo
         echo "view.config_path=${view_path}"

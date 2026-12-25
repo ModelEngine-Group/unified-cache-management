@@ -12,6 +12,7 @@
 #include <sstream>
 #include <thread>
 #include <unordered_set>
+#include "key_resolver.h"
 #include "proto/kv_protocol.h"
 
 namespace kv::test {
@@ -134,9 +135,30 @@ TEST(FakeTransProviderTest, SendQueuesCompletionForWorker)
     EXPECT_EQ(__atomic_load_n(completion.data() + 3, __ATOMIC_ACQUIRE) & 0xFFFF, cid);
 }
 
+TEST(FakeTransProviderTest, ParsesFileBackendNamespaceSizes)
+{
+    TransportConfig config;
+    config.attrs["fake_backend.namespace_value_sizes"] = "tenant-a:4096, tenant-b:8192";
+    const auto parsed = MakeFakeTransProviderConfig(config);
+    EXPECT_EQ(parsed.valueSizesByGnsid.at(HashNamespace("tenant-a")), 4096U);
+    EXPECT_EQ(parsed.valueSizesByGnsid.at(HashNamespace("tenant-b")), 8192U);
+}
+
+TEST(FakeTransProviderTest, FileBackendRequiresValidNamespaceSizes)
+{
+    TransportConfig config;
+    EXPECT_THROW(MakeFakeTransProviderConfig(config), std::invalid_argument);
+    for (const auto* value :
+         {"", "cache", ":512", "cache:0", "cache:512B", "cache:512,cache:1024"}) {
+        config.attrs["fake_backend.namespace_value_sizes"] = value;
+        EXPECT_THROW(MakeFakeTransProviderConfig(config), std::invalid_argument);
+    }
+}
+
 TEST(FakeTransProviderTest, ParsesWorkerThreadCount)
 {
     TransportConfig config;
+    config.attrs["fake_backend.namespace_value_sizes"] = "cache:512";
     config.attrs["fake_backend.worker_threads"] = "6";
     EXPECT_EQ(MakeFakeTransProviderConfig(config).workerThreads, 6U);
 }
@@ -151,6 +173,7 @@ TEST(FakeTransProviderTest, ParsesImmediateCompletionMode)
 TEST(FakeTransProviderTest, ParsesLatencyInMicroseconds)
 {
     TransportConfig config;
+    config.attrs["fake_backend.namespace_value_sizes"] = "cache:512";
     config.attrs["fake_backend.latency_us"] = "250";
     EXPECT_EQ(MakeFakeTransProviderConfig(config).latencyUs, 250U);
 }

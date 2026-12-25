@@ -437,8 +437,8 @@ int KvTestApp::Run(int argc, char** argv)
         return ToExitCode(status);
     }
 
+    MaybePrepareFakeBackend(config, kv::HashNamespace(kFakeNamespace));
     const auto effectiveOptions = BuildEffectiveOptions(options, config);
-    MaybePrepareFakeBackend(config, effectiveOptions.valueSize, kv::HashNamespace(kFakeNamespace));
 
     status = hcommConfigAdapter_.ValidateChannelSource(config);
     if (!status.Ok()) {

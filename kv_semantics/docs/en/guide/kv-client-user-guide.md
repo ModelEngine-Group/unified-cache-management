@@ -66,6 +66,7 @@ fake_backend.path=./build/kv-local-data
 fake_backend.latency_us=1000
 fake_backend.worker_threads=4
 fake_backend.complete_immediately=false
+fake_backend.namespace_value_sizes=kv_test:4096
 kv.key_prefix=demo-
 kv.seed=20260530
 kv.value_size=4096

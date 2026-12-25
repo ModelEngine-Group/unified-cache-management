@@ -209,6 +209,8 @@ transport.fake_backend.path=$FAKE_STORE_DIR
 transport.fake_backend.latency_us=1000
 transport.fake_backend.worker_threads=8
 transport.fake_backend.complete_immediately=false
+# Set the logical bytes per key for every resolved target namespace. Replace the sample names and sizes.
+transport.fake_backend.namespace_value_sizes=tenant-a:4096,tenant-b:8192
 EOF
 ```
 
@@ -222,7 +224,7 @@ EOF
 | `transport.provider_type` | Selects the transport provider enabled at build time (`FAKE`, `AICPU`, or `AIV`). |
 | `view.config_path`, `transport.asu_ids`, `asu_info.<id>` | Configures ASU membership and endpoints; node IDs must match between the client and view files. The `FAKE` example uses ID `1` and a placeholder TCP endpoint to construct its view, while Mooncake's own configuration still governs Mooncake's transport protocol. |
 | `transport.device_id` | Local ACL logical device ID (providers such as `AICPU` and `FAKE` prefer the device already bound to the calling thread and fall back to this value when unbound). On multi-NPU nodes, bind each worker to its local NPU before initializing its Mooncake client. |
-| `transport.fake_backend.*` | Used only by the `FAKE` provider (fields must carry the `transport.` prefix when loaded directly by the SDK). With `complete_immediately=false`, `FAKE` reads and writes files under `path` as `asu-<gnsid>/<key-hash>.bin`, where `<gnsid>` is the decimal `XXH32` hash of the resolved namespace, `latency_us` is the simulated delay in microseconds, and `worker_threads` is the background file I/O thread count. Setting `true` skips file I/O and reports misses for all lookups. |
+| `transport.fake_backend.*` | Used only by the `FAKE` provider (fields must carry the `transport.` prefix when loaded directly by the SDK). With `complete_immediately=false`, `FAKE` reads and writes files under `path` as `asu-<nodeId>/ns-<gnsid>/<key-hash>.bin`, where `<gnsid>` is the decimal `XXH32` hash of the resolved namespace, `latency_us` is the simulated delay in microseconds, and `worker_threads` is the background file I/O thread count. Setting `true` skips file I/O and reports misses for all lookups. |
 | `client.namespace_value_sizes` | Optional fixed object byte sizes (`namespace:bytes`, comma-separated) for single-object reads that automatically allocate destination buffers. Standard inference engine KV cache transfers supply target lengths and do not need this setting. |
 
 For **SGLang**, change `inference.engine` to `sglang` in `$SDK_CONFIG`. Some SGLang versions write and read back a 4096-byte warmup object during startup; if the Mooncake memory pool is disabled (for example, `global_segment_size=0`), also configure the fixed size for the tenant's default namespace (`default` for the default tenant, or substitute `tenant_id` from the Mooncake configuration):
@@ -230,6 +232,7 @@ For **SGLang**, change `inference.engine` to `sglang` in `$SDK_CONFIG`. Some SGL
 ```ini
 inference.engine=sglang
 client.namespace_value_sizes=default:4096
+# For file-backed FAKE, also add default:4096 to transport.fake_backend.namespace_value_sizes.
 ```
 
 ### 4.3 Model Layout and Offset Alignment

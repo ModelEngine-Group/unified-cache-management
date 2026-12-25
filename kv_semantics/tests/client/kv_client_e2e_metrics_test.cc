@@ -580,6 +580,7 @@ KvClientConfig MakeClientConfig(const std::vector<NodeId>& allAsuIds)
         transportConfig.nodeId = nodeId;
         transportConfig.nodeName = "fake-asu-" + std::to_string(nodeId);
         transportConfig.providerType = TransProviderType::FAKE;
+        transportConfig.attrs["fake_backend.namespace_value_sizes"] = "cache:512";
         transportConfig.maxInflightTasks = 1024;
         config.transportConfigs.emplace_back(std::move(transportConfig));
     }
