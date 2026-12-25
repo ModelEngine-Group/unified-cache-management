@@ -71,7 +71,12 @@ Select the same integration as in step 4 and create its configuration file **ins
         ucm_connector_config:
           store_pipeline: "Posix"
           storage_backends: "/data/ucm/cache"
+          # Specify the maximum filesystem capacity available to UCM (GiB).
+          # By default, eviction starts when the estimated KV cache usage reaches 70% of the configured capacity.
+          # For remote filesystems, we recommend dedicating the filesystem to the UCM KV cache and specifying its total available capacity.
+          #posix_capacity_gb:
           posix_io_engine: "psync"
+          posix_data_trans_concurrency: 128
     EOF
     ```
 
@@ -89,7 +94,12 @@ Select the same integration as in step 4 and create its configuration file **ins
         ucm_connector_config:
           store_pipeline: "Cache|Posix"
           storage_backends: "/data/ucm/cache"
+          # Specify the maximum filesystem capacity available to UCM (GiB).
+          # By default, eviction starts when the estimated KV cache usage reaches 70% of the configured capacity.
+          # For remote filesystems, we recommend dedicating the filesystem to the UCM KV cache and specifying its total available capacity.
+          #posix_capacity_gb:
           posix_io_engine: "psync"
+          posix_data_trans_concurrency: 128
     EOF
     ```
 
