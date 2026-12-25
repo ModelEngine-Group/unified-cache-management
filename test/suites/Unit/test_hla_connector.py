@@ -1620,7 +1620,7 @@ def test_cuda_blhnc_store_aligns_io_without_padding_copy_lengths(hla):
     connector.is_mla = True
     connector._get_world_size = lambda: 1
     connector._configure_numa_placement = MagicMock()
-    connector._set_default_shm_buffer_capacity = MagicMock()
+    connector._set_default_shm_buffer_capacity = MagicMock(return_value="capacity")
     connector._validate_cache_capacity = MagicMock()
     connector._publish_block_size = MagicMock()
     connector._gc_owner = False
@@ -1637,7 +1637,7 @@ def test_cuda_blhnc_store_aligns_io_without_padding_copy_lengths(hla):
 
     config = connector._create_store(layout)
     connector._validate_cache_capacity.assert_called_once_with(
-        "UcmPipelineStore", config, None
+        "UcmPipelineStore", config, None, "capacity"
     )
     hla.export_kv_cache_metadata.assert_called_once_with(
         connector, "HLA", config, layout

@@ -100,6 +100,39 @@ class LayoutPreparationTest(unittest.TestCase):
         adapter.register_device_pools.assert_called_once_with([])
         distributed.all_gather_object.assert_not_called()
 
+    def test_schedule_not_ready_keeps_context_for_load_validation(self):
+        linker = object.__new__(linker_module.UcmDirectLinker)
+        linker._tp_rank = linker._dp_rank = linker._attn_dp_rank = 0
+        linker._tp_size = 1
+        linker.pool_group = types.SimpleNamespace(rank_replicated=False)
+        params = types.SimpleNamespace(
+            pp_rank=0, pp_size=1, attn_cp_rank=0, attn_cp_size=1
+        )
+        for error in (RuntimeError, AssertionError):
+            with (
+                self.subTest(error=error),
+                patch.multiple(
+                    linker_module,
+                    create=True,
+                    get_parallel=lambda: types.SimpleNamespace(
+                        tp_size=1, pp_size=1, nnodes=1
+                    ),
+                    get_model=lambda: types.SimpleNamespace(context_length=32768),
+                    device_module=types.SimpleNamespace(current_device=lambda: 0),
+                    runtime_context=types.SimpleNamespace(
+                        get_schedule=Mock(side_effect=error)
+                    ),
+                ),
+                patch.object(
+                    adapter_module.UcmDirectStoreAdapter,
+                    "from_config",
+                    side_effect=lambda config, identity: identity,
+                ),
+            ):
+                identity = linker._create_adapter(params, {})
+                self.assertEqual(identity["context_tokens"], 32768)
+                self.assertEqual(identity["step_tokens"], 0)
+
     def test_cache_geometry_follows_node_placement_and_attention_subgroups(self):
         # TP size, PP size, nodes, Cache group size, replicated KV.
         topologies = (
@@ -1394,6 +1427,29 @@ class DirectCacheCapacityTest(unittest.TestCase):
                 store_config={"cache_rank_capacity_gb": 1, "store_pipeline": pipeline},
             )
             self.assertEqual(stores["kv"]["cache_buffer_capacity_gb"], 4)
+
+    def test_memory_only_skips_missing_sizing_hints_and_swa_window_warnings(self):
+        pool = replace(self._pool("swa"), source_pool="swa")
+        for pipeline in ("Cache", "Cache|Empty", "Cache|Posix"):
+            with (
+                self.subTest(pipeline=pipeline),
+                patch.object(adapter_module.logger, "warning") as warning,
+            ):
+                adapter, _, _ = self._register(
+                    [pool],
+                    identity={"context_tokens": 0, "step_tokens": 0},
+                    store_config={
+                        "store_pipeline": pipeline,
+                        "cache_load_exclusive_buffer_number": 5,
+                    },
+                )
+                if pipeline == "Cache|Posix":
+                    messages = " ".join(call.args[0] for call in warning.call_args_list)
+                    self.assertIn("Incomplete SGLang", messages)
+                    self.assertIn("unknown SWA window", messages)
+                else:
+                    self.assertEqual(adapter._cache_slot_bounds(pool, 4), (3, 3))
+                    warning.assert_not_called()
 
     def test_platform_defaults_legacy_keys_and_invalid_values(self):
         pool = [self._pool("kv", shard_bytes=4096, capacity_pages=100)]

@@ -1842,7 +1842,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         config["device_id"] = (
             self.device_id if self._role == KVConnectorRole.WORKER else -1
         )
-        configure_cache_capacity(
+        capacity_log = configure_cache_capacity(
             config, store=label, wa_store=bool(self.window_group_ids)
         )
         if label == "FA":
@@ -1866,7 +1866,9 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             padded_size = round_up(sum(tensor_size_list), aligned_size)
             config["shard_size"] = padded_size
             config["block_size"] = padded_size
-            self._validate_cache_capacity(name, config, module_path, label)
+            self._validate_cache_capacity(
+                name, config, module_path, capacity_log, label
+            )
             if self.file_size[label] != padded_size and self.is_v41_layout:
                 raise ValueError(
                     f"V4.1 FAWA {label} payload mismatch: scheduler derived "

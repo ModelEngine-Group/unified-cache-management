@@ -4278,9 +4278,9 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             self.device_id if self._role == KVConnectorRole.WORKER else -1
         )
         if self._role == KVConnectorRole.WORKER and getattr(self, "_is_pp", False):
-            self._configure_host_cache_for_stage(config)
+            capacity_log = self._configure_host_cache_for_stage(config)
         else:
-            self._set_default_shm_buffer_capacity(config)
+            capacity_log = self._set_default_shm_buffer_capacity(config)
         if "storage_backends" in config:
             backends = [path for path in config["storage_backends"].split(":")]
             config["storage_backends"] = backends
@@ -4314,7 +4314,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                     config["shard_size"],
                     config["block_size"],
                 )
-            self._validate_cache_capacity(name, config, module_path)
+            self._validate_cache_capacity(name, config, module_path, capacity_log)
             self._store_block_size = gc_block_size
             if not getattr(self, "_is_pp", False):
                 self._publish_block_size(gc_block_size)
@@ -4360,7 +4360,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             export_kv_cache_metadata(self, "HLA", config, kv_cache_layout)
         return store
 
-    def _configure_host_cache_for_stage(self, config: dict) -> None:
+    def _configure_host_cache_for_stage(self, config: dict) -> str:
         """Give this PP stage its own host-cache domain.
 
         Stages share one storage directory and differ by key, but their host
@@ -4372,7 +4372,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         config["local_rank_size"] = cache_stage_rank_count(
             self._vllm_config.parallel_config, self.pp_rank
         )
-        configure_cache_capacity(config)
+        return configure_cache_capacity(config)
 
     def _register_common(
         self, kv_caches: dict[str, torch.Tensor]

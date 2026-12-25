@@ -258,6 +258,7 @@ def slot_connector():
             CacheSlots=slot_module.CacheSlots,
             ceil_div=slot_module.ceil_div,
             validate_cache_slots=cache_config.validate_cache_slots,
+            logger=cache_config.logger,
             block_size_from_kv_cache_spec=lambda spec, _: spec.block_size,
         )
         exec(
@@ -285,6 +286,8 @@ def slot_connector():
         (23, 8192, False, True),
         (24, 8192, False, False),
         (24, 16384, False, True),
+        (20, None, True, False),
+        (23, None, False, False),
     ],
 )
 def test_minimax_slot_thresholds(slot_connector, capacity, step, error, warning):
@@ -303,12 +306,19 @@ def test_minimax_slot_thresholds(slot_connector, capacity, step, error, warning)
         shard_size=2949120,
         block_size=2949120,
     )
-    cache_config.configure_cache_capacity(config)
+    prefix = cache_config.configure_cache_capacity(config)
     if error:
         with pytest.raises(ValueError, match="7281.*8192.*at least 23 GiB"):
-            worker._validate_cache_capacity("UcmPipelineStore", config, None)
+            worker._validate_cache_capacity("UcmPipelineStore", config, None, prefix)
     else:
-        worker._validate_cache_capacity("UcmPipelineStore", config, None)
+        worker._validate_cache_capacity("UcmPipelineStore", config, None, prefix)
+        cache_config.logger.info.assert_called_once()
+        fmt, *args = cache_config.logger.info.call_args.args
+        assert fmt % tuple(args) == (
+            f"Cache capacity: platform=unknown per_rank={capacity}GiB(configured) "
+            f"local_ranks=8 store=KV capacity={capacity * 8}GiB "
+            f"slots_per_rank={capacity * (1 << 30) // 2949120} min_slots_per_rank=8192"
+        )
     assert cache_config.logger.warning_once.called is warning
 
 
@@ -384,11 +394,9 @@ def test_ec_capacity_defaults_to_three_gib_on_all_devices(
     }
     if explicit_none:
         config["cache_rank_capacity_gb"] = None
-    cache_config.configure_cache_capacity(config, store="EC")
+    message = cache_config.configure_cache_capacity(config, store="EC")
 
     assert config["cache_buffer_capacity_gb"] == 12
-    fmt, *args = cache_config.logger.info.call_args.args
-    message = fmt % tuple(args)
     assert message == (
         f"Cache capacity: platform={family} per_rank=3GiB(default) "
         "local_ranks=4 store=EC capacity=12GiB"
@@ -423,15 +431,14 @@ def test_cache_capacity_logs_worker_identity_and_domain_budget(
         "device_id": device_id,
         "store_pipeline": pipeline,
     }
-    cache_config.configure_cache_capacity(config, store="WA")
+    message = cache_config.configure_cache_capacity(config, store="WA")
     if logged:
-        fmt, *args = cache_config.logger.info.call_args.args
-        assert fmt % tuple(args) == (
+        assert message == (
             "Cache capacity: platform=unknown per_rank=15GiB(configured) "
             "local_ranks=4 store=WA capacity=28GiB"
         )
     else:
-        cache_config.logger.info.assert_not_called()
+        assert not message
 
 
 @pytest.mark.parametrize(
@@ -759,7 +766,12 @@ def test_ec_store_configures_capacity_and_local_geometry(
         device_id=5 if worker else -1,
     )
     assert config["cache_buffer_capacity_gb"] == expected
-    assert cache_config.logger.info.called is worker
+    capacity_logs = [
+        call
+        for call in namespace["logger"].info.call_args_list
+        if call.args[0].startswith("Cache capacity:")
+    ]
+    assert len(capacity_logs) == int(worker)
     assert config["local_rank_size"] == 4
     gc_owner = not worker and dp_index == 0
     assert config["posix_gc_enable"] is gc_owner

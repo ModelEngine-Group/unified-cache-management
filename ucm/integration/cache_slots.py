@@ -32,6 +32,10 @@ class CacheSlots:
             ceil_div(step_pages, dump_ranks if dump_ranks is not None else fill_ranks),
         )
 
+    @staticmethod
+    def is_memory_only(config: dict) -> bool:
+        return (config.get("store_pipeline") or "Cache") in ("Cache", "Cache|Empty")
+
     def bounds(self, config: dict, ranks: int, dump_layers: int = 1) -> tuple[int, int]:
         """Return the hard per-rank minimum and advisory eight-step budget."""
         reserve = config.get("cache_load_exclusive_buffer_number")
@@ -45,7 +49,7 @@ class CacheSlots:
         # Cache2 always requires at least one non-exclusive slot. Load can
         # use the entire partition, including any explicitly reserved slots.
         floor = reserved + 1
-        if (config.get("store_pipeline") or "Cache") in ("Cache", "Cache|Empty"):
+        if self.is_memory_only(config):
             return floor, floor
         minimum = max(self.load, floor)
         # Layers can overlap but each completed transfer releases its pins.
