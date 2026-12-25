@@ -239,6 +239,7 @@ jobs:
             npu-smi info || true
           fi
           set +e
+          trap '${SUDO} docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true' EXIT INT TERM
           ${SUDO} docker run --name "${CONTAINER_NAME}" \
             --privileged \
             --network=host \
@@ -386,6 +387,7 @@ jobs:
           ${SUDO} docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
           mkdir -p "${RUNNER_TEMP}/ucm-scratch"
           set +e
+          trap '${SUDO} docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true' EXIT INT TERM
           ${SUDO} docker run --name "${CONTAINER_NAME}" \
             --ipc=host \
             --shm-size=32g \
@@ -550,6 +552,7 @@ jobs:
           set +e
           # The CPU KV run still imports torch_npu, which links the driver HAL,
           # so keep the device nodes mounted: without them driver queries return NULL.
+          trap '${SUDO} docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true' EXIT INT TERM
           ${SUDO} docker run --name "${CONTAINER_NAME}" \
             --ipc=host \
             --shm-size=32g \
@@ -711,18 +714,27 @@ jobs:
           if [ "$(id -u)" -ne 0 ] && command -v sudo &> /dev/null; then
             SUDO="sudo"
           fi
-          A2_E2E_HOST_DEVICE="${A2_E2E_HOST_DEVICE:-/dev/vdavinci212}"
           mkdir -p "${RESULT_DIR}"
           rm -f "${RESULT_DIR}/${RESULT_FILE}"
           ${SUDO} docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
           mkdir -p "${RUNNER_TEMP}/ucm-scratch"
           set +e
+          trap '${SUDO} docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true' EXIT INT TERM
           ${SUDO} docker run --name "${CONTAINER_NAME}" \
+            --privileged \
             --ipc=host \
             --shm-size=32g \
             -v "${RUNNER_TEMP}/ucm-scratch:/scratch" \
             -e TMPDIR=/scratch \
-            --device "${A2_E2E_HOST_DEVICE}:/dev/davinci0" \
+            -e ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 \
+            --device /dev/davinci0 \
+            --device /dev/davinci1 \
+            --device /dev/davinci2 \
+            --device /dev/davinci3 \
+            --device /dev/davinci4 \
+            --device /dev/davinci5 \
+            --device /dev/davinci6 \
+            --device /dev/davinci7 \
             --device /dev/davinci_manager \
             --device /dev/devmm_svm \
             --device /dev/hisi_hdc \
