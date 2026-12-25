@@ -360,7 +360,7 @@ def test_hybrid_load_failure_keeps_result_and_clears_request(
 
     def read():
         try:
-            raise RuntimeError("wait failed")
+            raise RuntimeError("wait failed: -50011")
         except RuntimeError:
             assert controller.storage_backend.connector._log_hicache_load_failure("kv")
             if propagate:
@@ -376,6 +376,7 @@ def test_hybrid_load_failure_keeps_result_and_clears_request(
     assert not controller.storage_backend.connector._log_hicache_load_failure("kv")
     assert len(caplog.records) == 1
     assert "[CacheLoad] load_failed request_id=a pool=kv" in caplog.messages[0]
+    assert "error=RuntimeError('wait failed: -50011')" in caplog.messages[0]
     assert caplog.records[0].exc_info
 
 
@@ -388,6 +389,7 @@ def test_lookup_preserves_version_specific_arguments_and_errors(hicache_hooks, c
         controller._storage_hit_query(op, pp_rank=3)
     op.lookup.assert_called_once_with(3)
     assert "[CacheLookup] lookup_failed request_id=b" in caplog.messages[0]
+    assert "error=RuntimeError('lookup')" in caplog.messages[0]
 
 
 def test_skip_other_ranks_and_backends(hicache_hooks, caplog):

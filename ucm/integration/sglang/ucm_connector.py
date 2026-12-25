@@ -550,8 +550,8 @@ class SglangUcmConnector:
                     )
             except RuntimeError as exc:
                 if is_set or not self._log_load_failure(transfer.name):
-                    logger.error(
-                        "UnifiedCache %s failed for pool %s: %s",
+                    logger.exception(
+                        "UnifiedCache %s failed for pool %s error=%r",
                         "dump" if is_set else "load",
                         transfer.name,
                         exc,
@@ -603,8 +603,8 @@ class SglangUcmConnector:
                 self._pool_io([store], encoded, [0] * len(keys), pointers, is_set, io)
         except RuntimeError as exc:
             if is_set or not self._log_load_failure(transfer.name):
-                logger.error(
-                    "UnifiedCache %s failed for flattened pool %s: %s",
+                logger.exception(
+                    "UnifiedCache %s failed for flattened pool %s error=%r",
                     "dump" if is_set else "load",
                     transfer.name,
                     exc,
@@ -791,7 +791,7 @@ class SglangUcmConnector:
                     raise
                 io.failed = True
                 if not logged:
-                    logger.error(f"UnifiedCache load KVCache failed: {e}")
+                    logger.exception("UnifiedCache load KVCache failed error=%r", e)
                 return [False] * len(keys)
 
         return [True] * len(keys)
@@ -833,7 +833,7 @@ class SglangUcmConnector:
                 if not io.submitted and self.split_sizes is None:
                     raise
                 io.failed = True
-                logger.error(f"UnifiedCache dump KVCache failed: {e}")
+                logger.exception("UnifiedCache dump KVCache failed error=%r", e)
                 return [False] * len(keys)
 
         return [True] * len(keys)

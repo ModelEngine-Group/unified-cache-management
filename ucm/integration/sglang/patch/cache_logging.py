@@ -204,16 +204,18 @@ def _log_load_failure(pool):
     if current is None:
         return False
     ranks, rid, _ = current
+    error = sys.exc_info()[1]
     logger.exception(
         "[dp_rank=%d attn_dp_rank=%d tp_rank=%d] [CacheLoad] "
-        "load_failed request_id=%s pool=%s",
+        "load_failed request_id=%s pool=%s error=%r",
         *ranks,
         rid,
         pool,
+        error,
     )
     # Some releases catch submit errors inside the controller. Others let
     # the same error escape the transfer, where it must not be logged twice.
-    _current_load.set((ranks, rid, sys.exc_info()[1]))
+    _current_load.set((ranks, rid, error))
     return True
 
 
@@ -232,10 +234,11 @@ def _wrap_hicache_prefetch(original, *, lookup):
             if not lookup and _current_load.get()[2] is error:
                 raise
             logger.exception(
-                "[dp_rank=%d attn_dp_rank=%d tp_rank=%d] %s request_id=%s",
+                "[dp_rank=%d attn_dp_rank=%d tp_rank=%d] %s request_id=%s error=%r",
                 *ranks,
                 "[CacheLookup] lookup_failed" if lookup else "[CacheLoad] load_failed",
                 rid,
+                error,
             )
             raise
         finally:
