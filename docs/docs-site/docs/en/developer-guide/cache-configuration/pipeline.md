@@ -51,20 +51,22 @@ a Store task timeout, not an HTTP request timeout.
 ## Budget host memory
 
 For pipelines that read from a backend, such as `Cache|Posix`, the vLLM KV
-connector and SGLang linker check whether each store can hold a single load
-for a maximum-length request. If the check fails, the error reports the
-minimum `cache_rank_capacity_gb`. Standalone `Cache` and `Cache|Empty` skip
-this check.
+connector and SGLang linker estimate how many slots each store would need
+to load a maximum-length request. If the store has fewer slots, startup
+continues with a warning. Requests with many backend hits may time out
+waiting for slots. Consider increasing `cache_rank_capacity_gb` as suggested
+in the log. Standalone `Cache` and `Cache|Empty` skip this estimate.
 
-The connectors also estimate space for eight steps of writes alongside the
-load, using `max_num_batched_tokens` for vLLM and `max_prefill_tokens` for
+If the load fits, the connectors check for eight steps of write headroom
+using `max_num_batched_tokens` for vLLM and `max_prefill_tokens` for
 SGLang. Insufficient headroom triggers a warning and startup continues. The
 estimate accounts for overlapping layer writes. Slow storage or concurrent
 requests can still cause delays.
 
 `cache_load_exclusive_buffer_number` defaults to zero. Cache2 divides an
 explicit reserve across local ranks, rounding up. Each rank must retain
-at least one slot for writes.
+at least one shared slot for writes in each store, or startup fails. The
+logged `min_slots_per_rank` includes the reserve and this shared slot.
 
 vLLM computes the Cache2 budget from the per-rank capacity and the number of
 local workers in the store domain. Use `cache_rank_capacity_gb`

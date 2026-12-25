@@ -280,17 +280,18 @@ def slot_connector():
 
 
 @pytest.mark.parametrize(
-    "capacity,step,error,warning",
+    "capacity,step,warning,suggested",
     [
-        (20, 8192, True, False),
-        (23, 8192, False, True),
-        (24, 8192, False, False),
-        (24, 16384, False, True),
-        (20, None, True, False),
-        (23, None, False, False),
+        (10, 8192, "single Load", 24),
+        (20, 8192, "single Load", 24),
+        (23, 8192, "8 Dump steps", 24),
+        (24, 8192, None, None),
+        (24, 16384, "8 Dump steps", 26),
+        (20, None, "single Load", 23),
+        (23, None, None, None),
     ],
 )
-def test_minimax_slot_thresholds(slot_connector, capacity, step, error, warning):
+def test_minimax_slot_thresholds(slot_connector, capacity, step, warning, suggested):
     worker = slot_connector()
     worker.is_mla = worker._is_kv_consumer = False
     worker.block_size, worker.blocks_per_chunk = 128, 1
@@ -307,19 +308,43 @@ def test_minimax_slot_thresholds(slot_connector, capacity, step, error, warning)
         block_size=2949120,
     )
     prefix = cache_config.configure_cache_capacity(config)
-    if error:
-        with pytest.raises(ValueError, match="7281.*8192.*at least 23 GiB"):
-            worker._validate_cache_capacity("UcmPipelineStore", config, None, prefix)
+    worker._validate_cache_capacity("UcmPipelineStore", config, None, prefix)
+    cache_config.logger.info.assert_called_once()
+    fmt, *args = cache_config.logger.info.call_args.args
+    assert fmt % tuple(args) == (
+        f"Cache capacity: platform=unknown per_rank={capacity}GiB(configured) "
+        f"local_ranks=8 store=KV capacity={capacity * 8}GiB "
+        f"slots_per_rank={capacity * (1 << 30) // 2949120} min_slots_per_rank=1"
+    )
+    if warning is None:
+        cache_config.logger.warning_once.assert_not_called()
     else:
-        worker._validate_cache_capacity("UcmPipelineStore", config, None, prefix)
-        cache_config.logger.info.assert_called_once()
-        fmt, *args = cache_config.logger.info.call_args.args
-        assert fmt % tuple(args) == (
-            f"Cache capacity: platform=unknown per_rank={capacity}GiB(configured) "
-            f"local_ranks=8 store=KV capacity={capacity * 8}GiB "
-            f"slots_per_rank={capacity * (1 << 30) // 2949120} min_slots_per_rank=8192"
-        )
-    assert cache_config.logger.warning_once.called is warning
+        cache_config.logger.warning_once.assert_called_once()
+        fmt, *args = cache_config.logger.warning_once.call_args.args
+        message = fmt % tuple(args)
+        assert warning in message
+        assert f"cache_rank_capacity_gb={suggested} GiB" in message
+        if warning == "single Load":
+            assert "8192" in message and "max_model_len=1048576" in message
+
+
+@pytest.mark.parametrize("pipeline", ["Cache", "Cache|Empty", "Cache|Posix"])
+def test_slot_physical_floor_is_independent_of_context(pipeline):
+    config = dict(
+        store_pipeline=pipeline,
+        local_rank_size=4,
+        cache_buffer_capacity_gb=4,
+        shard_size=1 << 20,
+        block_size=1 << 20,
+        cache_load_exclusive_buffer_number=4093,
+    )
+    slots = slot_module.CacheSlots(8192, 64)
+    kwargs = dict(store="KV", max_model_len=1048576, step_tokens=8192)
+    with pytest.raises(ValueError, match="min_slots_per_rank=1025.*at least 2 GiB"):
+        cache_config.validate_cache_slots(config, slots, **kwargs)
+    config["cache_load_exclusive_buffer_number"] = 4092
+    assert cache_config.validate_cache_slots(config, slots, **kwargs) == (1024, 1024)
+    assert cache_config.logger.warning_once.called is (pipeline == "Cache|Posix")
 
 
 def test_slot_load_sharing_and_state_groups(slot_connector):
@@ -352,12 +377,12 @@ def test_slot_load_sharing_and_state_groups(slot_connector):
 def test_slot_budget_reserve_memory_only_and_layerwise():
     slots = slot_module.CacheSlots(256, 256)
     cfg = {"store_pipeline": "Cache|Posix"}
-    assert slots.bounds(cfg, 4) == (256, 2304)
-    assert slots.bounds(cfg, 4, 64) == (256, 256 + 2048 * 64)
+    assert slots.bounds(cfg, 4) == (1, 256, 2304)
+    assert slots.bounds(cfg, 4, 64) == (1, 256, 256 + 2048 * 64)
     cfg["cache_load_exclusive_buffer_number"] = 1025
-    assert slots.bounds(cfg, 4)[0] == 258
+    assert slots.bounds(cfg, 4).minimum == 258
     for pipeline in ("Cache", "Cache|Empty"):
-        assert slots.bounds({"store_pipeline": pipeline}, 4) == (1, 1)
+        assert slots.bounds({"store_pipeline": pipeline}, 4) == (1, 0, 1)
 
 
 def test_cache_capacity_depends_on_domain_workers():

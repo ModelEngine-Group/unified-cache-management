@@ -17,7 +17,7 @@ from typing import Any, Callable, Iterable
 import numpy as np
 import yaml
 
-from ucm.integration.cache_slots import CacheSlots
+from ucm.integration.cache_slots import CacheSlots, SlotBounds
 from ucm.integration.sglang.metrics import (
     _record_interface_duration,
     record_metrics,
@@ -466,7 +466,7 @@ class UcmDirectStoreAdapter:
             return "c2"
         return None
 
-    def _cache_slot_bounds(self, pool: UcmPoolMetadata, ranks: int) -> tuple[int, int]:
+    def _cache_slot_bounds(self, pool: UcmPoolMetadata, ranks: int) -> SlotBounds:
         if CacheSlots.is_memory_only(self._store_config):
             return CacheSlots(0, 0).bounds(self._store_config, ranks)
 
@@ -524,17 +524,20 @@ class UcmDirectStoreAdapter:
                 self._identity.get("context_tokens"),
                 self._identity.get("step_tokens"),
             )
-        slots_by_group = {}
-        recommended_by_group = {}
+        bounds_by_group = {}
         min_by_group: dict[str, int] = {}
+        load_by_group: dict[str, int] = {}
         for group in sorted(by_group):
             shard_size = shard_sizes_by_group[group]
             if shard_size <= 0:
                 raise ValueError(f"UCM store group {group} has no valid fragments.")
-            slots, recommended = self._cache_slot_bounds(by_group[group][0], rank_count)
-            recommended_by_group[group] = recommended
-            slots_by_group[group] = slots
-            min_by_group[group] = _ceil_div(slots * rank_count * shard_size, _GIB)
+            bounds = self._cache_slot_bounds(by_group[group][0], rank_count)
+            bounds_by_group[group] = bounds
+            slot_bytes = rank_count * shard_size
+            min_by_group[group] = _ceil_div(bounds.minimum * slot_bytes, _GIB)
+            load_by_group[group] = _ceil_div(
+                max(bounds.minimum, bounds.load) * slot_bytes, _GIB
+            )
 
         min_total = sum(min_by_group.values())
         if domain_budget < min_total:
@@ -551,9 +554,13 @@ class UcmDirectStoreAdapter:
                 f"least {required_per_rank} GiB."
             )
 
-        remaining = domain_budget - min_total
+        # Preserve the existing split when every group can fit its longest Load.
+        # Otherwise reserve only the physical floors before weighting the rest.
+        load_total = sum(load_by_group.values())
+        base = load_by_group if domain_budget >= load_total else min_by_group
+        remaining = domain_budget - sum(base.values())
         if remaining == 0:
-            capacities = dict(min_by_group)
+            capacities = dict(base)
         else:
             weights = self._group_weights(by_group)
             extra = self._allocate_weighted_budget(
@@ -561,20 +568,28 @@ class UcmDirectStoreAdapter:
                 weights,
                 budget_name="cache_rank_capacity_gb",
             )
-            capacities = {
-                group: min_by_group[group] + extra[group] for group in min_by_group
-            }
+            capacities = {group: base[group] + extra[group] for group in base}
 
-        for group, recommended in recommended_by_group.items():
+        for group, bounds in bounds_by_group.items():
             shard_size = shard_sizes_by_group[group]
             available = capacities[group] * _GIB // rank_count // shard_size
-            if available < recommended:
+            if available < bounds.load:
+                logger.warning(
+                    "Cache2 %s has %d slots/rank, below the estimated %d for a single Load. "
+                    "Long cache-hit requests may time out waiting for slots. "
+                    "Consider cache_rank_capacity_gb=%d GiB or higher for all Store groups.",
+                    group,
+                    available,
+                    bounds.load,
+                    _ceil_div(load_total, rank_count),
+                )
+            elif available < bounds.recommended:
                 logger.warning(
                     "Cache2 %s has %d slots/rank, below the recommended %d for Load plus "
                     "8 Dump steps (max_prefill_tokens=%s). Slow writes may delay Load.",
                     group,
                     available,
-                    recommended,
+                    bounds.recommended,
                     self._identity.get("step_tokens"),
                 )
 
@@ -585,7 +600,7 @@ class UcmDirectStoreAdapter:
                 per_rank_gib=per_rank_gib,
                 local_rank_size=rank_count,
                 capacity_gib=capacities[group],
-                min_slots=slots_by_group[group],
+                min_slots=bounds_by_group[group].minimum,
             )
             for group in min_by_group
         }

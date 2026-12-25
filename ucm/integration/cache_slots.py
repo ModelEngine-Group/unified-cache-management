@@ -3,6 +3,7 @@
 """Cache2 per-rank sizing. A slot holds one physical Store shard."""
 
 from dataclasses import dataclass
+from typing import NamedTuple
 
 GIB = 1 << 30
 DUMP_STEPS = 8
@@ -10,6 +11,14 @@ DUMP_STEPS = 8
 
 def ceil_div(n: int, d: int) -> int:
     return (n + d - 1) // d
+
+
+class SlotBounds(NamedTuple):
+    """Only minimum is mandatory. Load and eight-step estimates are advisory."""
+
+    minimum: int
+    load: int
+    recommended: int
 
 
 @dataclass(frozen=True)
@@ -36,8 +45,8 @@ class CacheSlots:
     def is_memory_only(config: dict) -> bool:
         return (config.get("store_pipeline") or "Cache") in ("Cache", "Cache|Empty")
 
-    def bounds(self, config: dict, ranks: int, dump_layers: int = 1) -> tuple[int, int]:
-        """Return the hard per-rank minimum and advisory eight-step budget."""
+    def bounds(self, config: dict, ranks: int, dump_layers: int = 1) -> SlotBounds:
+        """Keep the physical minimum independent of the model's context length."""
         reserve = config.get("cache_load_exclusive_buffer_number")
         if reserve is None:
             reserve = 0
@@ -50,11 +59,10 @@ class CacheSlots:
         # use the entire partition, including any explicitly reserved slots.
         floor = reserved + 1
         if self.is_memory_only(config):
-            return floor, floor
-        minimum = max(self.load, floor)
+            return SlotBounds(floor, 0, floor)
         # Layers can overlap but each completed transfer releases its pins.
         # Neither the overlap nor a slow backend is a startup constraint.
         recommended = (
             max(self.load, reserved) + DUMP_STEPS * self.dump_step * dump_layers
         )
-        return minimum, max(minimum, recommended)
+        return SlotBounds(floor, self.load, max(floor, recommended))

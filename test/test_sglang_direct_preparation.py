@@ -1254,8 +1254,8 @@ class DirectCacheCapacityTest(unittest.TestCase):
             {g: cfg["cache_buffer_capacity_gb"] for g, cfg in rank3.items()},
         )
 
-    def test_dynamic_single_layer_minimum_and_budget_bounds(self):
-        # Direct Dump overlaps 16 layers, but only a single Load sets the floor.
+    def test_load_target_and_physical_budget_bounds(self):
+        # Direct Dump overlaps 16 layers. The preferred split covers one Load.
         pools = [
             self._pool(
                 f"g{i}",
@@ -1277,7 +1277,7 @@ class DirectCacheCapacityTest(unittest.TestCase):
             {"g0": 2, "g1": 2, "g2": 2, "g3": 2},
         )
 
-        # Halving context halves the minimum even with larger prefill steps.
+        # Halving context halves the Load target even with larger prefill steps.
         _, smaller, _ = self._register(
             pools,
             store_config={
@@ -1293,7 +1293,20 @@ class DirectCacheCapacityTest(unittest.TestCase):
         for cfg in smaller.values():
             self.assertEqual(cfg["cache_load_exclusive_buffer_number"], 256)
 
-        # B < M (1 GiB/rank * 4 = 4 GiB < 8 GiB): fails before any Store is created.
+        # A long context alone cannot block Store creation.
+        with self.assertLogs(adapter_module.logger, level="WARNING") as logs:
+            _, small, factory = self._register(
+                pools, store_config={"cache_rank_capacity_gb": 1}
+            )
+        self.assertEqual(factory.create_connector.call_count, 4)
+        self.assertTrue(
+            all(cfg["cache_buffer_capacity_gb"] == 1 for cfg in small.values())
+        )
+        self.assertEqual(sum("single Load" in line for line in logs.output), 4)
+        self.assertNotIn("8 Dump steps", " ".join(logs.output))
+        self.assertIn("cache_rank_capacity_gb=2 GiB", " ".join(logs.output))
+
+        # With an explicit reserve of 256 slots/rank, 1 GiB/group has no public slot.
         factory_fail = Mock()
         adapter = adapter_module.UcmDirectStoreAdapter(
             connector_name="UcmPipelineStore",
@@ -1302,6 +1315,7 @@ class DirectCacheCapacityTest(unittest.TestCase):
                 "store_pipeline": "Cache|Posix",
                 "storage_backends": ["/cache"],
                 "cache_rank_capacity_gb": 1,
+                "cache_load_exclusive_buffer_number": 1024,
             },
             identity={
                 "rank_replicated": True,
@@ -1404,7 +1418,26 @@ class DirectCacheCapacityTest(unittest.TestCase):
                 adapter_zero.register_device_pools(pools)
         self.assertEqual(factory_fail.create_connector.call_count, 0)
 
-    def test_slot_bounds_only_load_is_mandatory(self):
+    def test_load_shortfall_falls_back_to_weighted_split(self):
+        pools = [
+            self._pool("g0", capacity_pages=300),
+            self._pool("g1", capacity_pages=100),
+        ]
+        # Two 4 GiB Load targets exceed the 4 GiB budget. Reserve 1 GiB each,
+        # then split the remaining 2 GiB by weight with deterministic rounding.
+        with self.assertLogs(adapter_module.logger, level="WARNING") as logs:
+            _, stores, _ = self._register(
+                pools,
+                identity={"context_tokens": 16384},
+                store_config={"cache_rank_capacity_gb": 1},
+            )
+        self.assertEqual(
+            {name: cfg["cache_buffer_capacity_gb"] for name, cfg in stores.items()},
+            {"g0": 3, "g1": 1},
+        )
+        self.assertEqual(sum("single Load" in line for line in logs.output), 2)
+
+    def test_slot_bounds_load_and_dump_are_advisory(self):
         pool = self._pool("kv", layers=(0, 1, 2, 3))
         with self.assertLogs(adapter_module.logger, level="WARNING") as logs:
             adapter, _, _ = self._register(
@@ -1413,12 +1446,16 @@ class DirectCacheCapacityTest(unittest.TestCase):
                 store_config={"cache_rank_capacity_gb": 1},
             )
         self.assertIn("8 Dump steps", " ".join(logs.output))
-        self.assertEqual(adapter._cache_slot_bounds(pool, 4), (512, 512 + 8 * 2048 * 4))
+        self.assertEqual(
+            adapter._cache_slot_bounds(pool, 4), (1, 512, 512 + 8 * 2048 * 4)
+        )
         adapter._identity["layerwise_save"] = True
-        self.assertEqual(adapter._cache_slot_bounds(pool, 4), (512, 512 + 8 * 8192 * 4))
+        self.assertEqual(
+            adapter._cache_slot_bounds(pool, 4), (1, 512, 512 + 8 * 8192 * 4)
+        )
         adapter._identity["window_tokens"] = 128
         self.assertEqual(
-            adapter._cache_slot_bounds(replace(pool, source_pool="swa"), 4)[0], 8
+            adapter._cache_slot_bounds(replace(pool, source_pool="swa"), 4).load, 8
         )
         for pipeline in ("Cache", "Cache|Empty"):
             _, stores, _ = self._register(
@@ -1448,7 +1485,7 @@ class DirectCacheCapacityTest(unittest.TestCase):
                     self.assertIn("Incomplete SGLang", messages)
                     self.assertIn("unknown SWA window", messages)
                 else:
-                    self.assertEqual(adapter._cache_slot_bounds(pool, 4), (3, 3))
+                    self.assertEqual(adapter._cache_slot_bounds(pool, 4), (3, 0, 3))
                     warning.assert_not_called()
 
     def test_platform_defaults_legacy_keys_and_invalid_values(self):

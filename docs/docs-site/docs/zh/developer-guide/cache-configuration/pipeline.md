@@ -34,11 +34,11 @@ persist_token_threshold: 0
 
 ## 规划主机内存 { #budget-host-memory }
 
-使用 `Cache|Posix` 等需要从后端读取数据的流水线时，vLLM KV 和 SGLang Linker 在启动时检查每个 Store 是否能容纳一条最长请求的单次 Load。容量不足时，错误日志会给出 `cache_rank_capacity_gb` 的最低值。纯 `Cache` 和 `Cache|Empty` 跳过最长请求校验。
+使用 `Cache|Posix` 等需要从后端读取数据的流水线时，vLLM KV 和 SGLang Linker 在启动时估算每个 Store 处理一条最长请求所需的 Load 槽位。容量低于估算值时只告警，服务可继续启动。实际请求命中大量后端数据时，可能在等待槽位时超时。可根据日志建议调大 `cache_rank_capacity_gb`。纯 `Cache` 和 `Cache|Empty` 跳过这项估算。
 
-在 Load 需求之上，系统还会估算 8 个调度步的 Dump 余量。vLLM 使用 `max_num_batched_tokens`，SGLang 使用 `max_prefill_tokens`。余量不足只告警，不阻止启动。分层传输时，告警估算考虑各层写入重叠。慢盘和高并发仍可能导致等待。
+如果容量足够一次最长 Load，系统会检查能否额外容纳 8 个调度步的 Dump。vLLM 使用 `max_num_batched_tokens`，SGLang 使用 `max_prefill_tokens`。余量不足只告警，不阻止启动。分层传输时，告警估算考虑各层写入重叠。慢盘和高并发仍可能导致等待。
 
-`cache_load_exclusive_buffer_number` 默认为 0。显式设置后，Cache2 将该域的预留数按本机 rank 数向上取整分摊，每个 rank 必须至少保留一个可供 Dump 使用的槽位。
+`cache_load_exclusive_buffer_number` 默认为 0。显式设置后，Cache2 将该域的预留数按本机 rank 数向上取整分摊，每个 Store 的每个 rank 必须至少保留一个可供 Dump 使用的公共槽位，否则启动报错。日志中的 `min_slots_per_rank` 表示包含预留在内的这个物理下限。
 
 vLLM 按每 rank 容量和本机 store 域的 worker 数计算 Cache2 预算。可通过 `cache_rank_capacity_gb` 覆盖设备默认值。为 Cache2 memfd 缓冲及模型分配预留足够的主机内存。
 
