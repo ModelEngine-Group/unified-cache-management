@@ -1857,7 +1857,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
 
     @staticmethod
     def _consistency_manager_enabled(launch_config: dict, is_mla: bool) -> bool:
-        return launch_config.get("use_consistency_manager", not is_mla)
+        return launch_config.get("use_consistency_manager", True)
 
     @staticmethod
     def _resolve_use_prefetch(launch_config: dict, connector_cls: type) -> bool:
@@ -2054,6 +2054,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
 
         # invalid block ids due to load errors
         self._invalid_block_ids: set[int] = set()
+        self._failure_req_ids: set[str] = set()
         self._async_dump_req_ids: set[str] = set()
         self._delay_free_req_ids: set[str] = set()
         self._pending_dump_tasks: list[PendingDumpTask] = []
@@ -3270,6 +3271,9 @@ class UCMDirectConnector(KVConnectorBase_V1):
                     + metadata.request_meta[request_id].dump_block_ids[1],
                 )
                 self._connector_worker_meta.mark_failed(request_id)
+                failure_req_ids = getattr(self, "_failure_req_ids", None)
+                if failure_req_ids is not None:
+                    failure_req_ids.add(request_id)
                 if sync_load:
                     num_loaded_block -= len(ucm_block_ids)
                 if request.load_async:
@@ -3289,6 +3293,9 @@ class UCMDirectConnector(KVConnectorBase_V1):
                     + metadata.request_meta[request_id].dump_block_ids[1],
                 )
                 self._connector_worker_meta.mark_failed(request_id)
+                failure_req_ids = getattr(self, "_failure_req_ids", None)
+                if failure_req_ids is not None:
+                    failure_req_ids.add(request_id)
                 num_loaded_block -= request_to_load_blocks.get(request_id, 0)
 
         load_bytes = num_loaded_block * self.block_data_size
@@ -3322,6 +3329,8 @@ class UCMDirectConnector(KVConnectorBase_V1):
         self._release_bound_async_load_event()
         self._wait_for_save_called = False
         self._dump_batches_reaped_this_step = False
+        if getattr(self, "_failure_req_ids", None):
+            self._failure_req_ids.clear()
         super().bind_connector_metadata(connector_metadata)
         if self._needs_async_load_event(connector_metadata) and self.enable_event_sync:
             # Record after KV block initialization, before MRV2 enqueues forward.
@@ -3472,8 +3481,9 @@ class UCMDirectConnector(KVConnectorBase_V1):
         total_ucm_block_ids, total_vllm_block_ids = [], []
         dump_request_ids: set[str] = set()
         block_ids_by_request: dict[str, set[bytes]] = {}
+        failed_reqs = getattr(self, "_failure_req_ids", ())
         for request_id, request in metadata.request_meta.items():
-            if len(request.dump_block_ids[0]) == 0:
+            if request_id in failed_reqs or len(request.dump_block_ids[0]) == 0:
                 continue
 
             ucm_block_ids, vllm_block_ids = self._get_rank_dump_blocks(request)
@@ -3627,23 +3637,26 @@ class UCMDirectConnector(KVConnectorBase_V1):
     ) -> None:
         """Track a step's submitted async dump tasks on the worker.
 
-        A batch with an id is tracked even without tasks: the scheduler waits
-        for a report from every worker, including a rank whose slice is empty.
+        A batch with an id is reported immediately when no tasks were submitted
+        so the scheduler does not wait an extra step to unpin recyclable blocks.
         """
-        if tasks or dump_batch_id is not None:
-            unpinned_recyclable = (
-                dump_batch_id is None
-                if has_unpinned_recyclable_blocks is None
-                else has_unpinned_recyclable_blocks
+        if not tasks:
+            if dump_batch_id is not None:
+                self._connector_worker_meta.completed_dump_batches[dump_batch_id] = 1
+            return
+        unpinned_recyclable = (
+            dump_batch_id is None
+            if has_unpinned_recyclable_blocks is None
+            else has_unpinned_recyclable_blocks
+        )
+        self._dump_batches.append(
+            DumpBatch(
+                request_ids,
+                tasks,
+                dump_batch_id,
+                unpinned_recyclable,
             )
-            self._dump_batches.append(
-                DumpBatch(
-                    request_ids,
-                    tasks,
-                    dump_batch_id,
-                    unpinned_recyclable,
-                )
-            )
+        )
 
     def _reap_dump_batches(
         self,
@@ -4104,7 +4117,6 @@ class UCMLayerWiseConnector(UCMDirectConnector):
         self.need_load = False
         self.dump_total_ptrs: np.ndarray | None = None
         self.request_data: list[tuple[str, list, list, np.ndarray]] = []
-        self._failure_req_ids: set[str] = set()
         # A layer can be visited more than once in one model-runner batch
         # (for example by speculative decoding). Persist the first visit only.
         # This state is reset at the start of every connector batch.
@@ -4322,8 +4334,6 @@ class UCMLayerWiseConnector(UCMDirectConnector):
             self.load_tasks.clear()
         if self.request_data:
             self.request_data.clear()
-        if self._failure_req_ids:
-            self._failure_req_ids.clear()
         self.need_load = False
         if self._layerwise_load_start_by_layer:
             self._layerwise_load_start_by_layer.clear()

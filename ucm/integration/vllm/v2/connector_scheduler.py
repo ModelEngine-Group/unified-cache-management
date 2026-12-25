@@ -163,6 +163,9 @@ class UCMConnectorScheduler:
         self.load_threshold_tokens = max(
             int(context.launch_config.get("load_tokens_threshold", 0)), 0
         )
+        self.wa_dump_block_wise = bool(
+            context.launch_config.get("wa_dump_block_wise", True)
+        )
         self._request_states: dict[str, RequestState] = {}
         self._expected_worker_ranks = {
             ParallelRank(tp_rank, pp_rank, pcp_rank)
@@ -840,4 +843,5 @@ class UCMConnectorScheduler:
             shards_by_group=self.shards_by_group,
             is_load=is_load,
             scheduled_tokens=scheduled_tokens,
+            wa_dump_block_wise=self.wa_dump_block_wise,
         )
