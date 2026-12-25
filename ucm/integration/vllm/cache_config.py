@@ -4,7 +4,7 @@
 
 from typing import Any
 
-from ucm.integration.cache_slots import GIB, CacheSlots, ceil_div
+from ucm.integration.cache_slots import GIB, CacheSlots, SlotBounds, ceil_div
 from ucm.integration.vllm.device import get_cache_device_family
 from ucm.logger import init_logger
 
@@ -76,8 +76,8 @@ def validate_cache_slots(
     max_model_len: int,
     step_tokens: int,
     split_fa: bool = False,
-) -> tuple[int, int]:
-    """Validate the final geometry and return available and required slots per rank."""
+) -> tuple[int, SlotBounds]:
+    """Return the available slots, physical minimum and advisory estimates."""
     ranks = config["local_rank_size"]
     shard = config["shard_size"]
     available = config["cache_buffer_capacity_gb"] * GIB // shard // ranks
@@ -99,7 +99,7 @@ def validate_cache_slots(
             f"for this store."
         )
     if bounds.load:
-        config["cache_registration_hint"] = slots.registration_hint(
+        config["cache_registration_hint"] = slots.capacity_hint(
             f"{store} only" if split_fa else store,
             per_rank_gib(max(bounds.minimum, bounds.load)),
             per_rank_gib(bounds.recommended) if step_tokens > 0 else None,
@@ -107,13 +107,12 @@ def validate_cache_slots(
     if available < bounds.load:
         logger.warning_once(
             "Cache2 %s has %d slots/rank, below the estimated %d for a single Load "
-            "at max_model_len=%d. Long cache-hit requests may time out waiting for slots. "
-            "Consider cache_rank_capacity_gb=%d GiB or higher.",
+            "at max_model_len=%d. Long cache-hit requests may time out waiting for slots.%s",
             store,
             available,
             bounds.load,
             max_model_len,
-            per_rank_gib(bounds.recommended),
+            config["cache_registration_hint"],
         )
     elif step_tokens > 0 and available < bounds.recommended:
         logger.warning_once(
@@ -126,7 +125,7 @@ def validate_cache_slots(
             step_tokens,
             per_rank_gib(bounds.recommended),
         )
-    return available, bounds.minimum
+    return available, bounds
 
 
 def cache_dp_index(parallel: Any) -> int:

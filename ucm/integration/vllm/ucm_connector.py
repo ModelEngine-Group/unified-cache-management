@@ -2177,7 +2177,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
         scheduler = getattr(self._vllm_config, "scheduler_config", None)
         step = int(getattr(scheduler, "max_num_batched_tokens", None) or 0)
         slots = self._cache_slots(length, step, config["local_rank_size"], store)
-        available, required = validate_cache_slots(
+        available, bounds = validate_cache_slots(
             config,
             slots,
             store=store,
@@ -2187,12 +2187,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
         )
 
         if capacity_log:
-            logger.info(
-                "%s slots_per_rank=%d min_slots_per_rank=%d",
-                capacity_log,
-                available,
-                required,
-            )
+            logger.info("%s %s", capacity_log, bounds.log_fields(available))
 
     def _set_default_shm_buffer_capacity(self, config: dict[str, Any]) -> str:
         return configure_cache_capacity(config)

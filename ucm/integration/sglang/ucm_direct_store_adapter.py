@@ -146,7 +146,7 @@ class _GroupCachePlan:
     per_rank_gib: int
     local_rank_size: int
     capacity_gib: int
-    min_slots: int
+    slot_bounds: SlotBounds
     registration_hint: str
 
 
@@ -595,7 +595,7 @@ class UcmDirectStoreAdapter:
                         ),
                     )
                 recommended_gib = _ceil_div(load_total + extra_needed, rank_count)
-            hint = CacheSlots.registration_hint(
+            hint = CacheSlots.capacity_hint(
                 "all Store groups", _ceil_div(load_total, rank_count), recommended_gib
             )
 
@@ -605,12 +605,11 @@ class UcmDirectStoreAdapter:
             if available < bounds.load:
                 logger.warning(
                     "Cache2 %s has %d slots/rank, below the estimated %d for a single Load. "
-                    "Long cache-hit requests may time out waiting for slots. "
-                    "Consider cache_rank_capacity_gb=%d GiB or higher for all Store groups.",
+                    "Long cache-hit requests may time out waiting for slots.%s",
                     group,
                     available,
                     bounds.load,
-                    _ceil_div(load_total, rank_count),
+                    hint or " Consider increasing cache_rank_capacity_gb.",
                 )
             elif available < bounds.recommended:
                 logger.warning(
@@ -629,7 +628,7 @@ class UcmDirectStoreAdapter:
                 per_rank_gib=per_rank_gib,
                 local_rank_size=rank_count,
                 capacity_gib=capacities[group],
-                min_slots=bounds_by_group[group].minimum,
+                slot_bounds=bounds_by_group[group],
                 registration_hint=hint,
             )
             for group in min_by_group
@@ -969,18 +968,19 @@ class UcmDirectStoreAdapter:
                     )
                 logger.info(
                     "Cache capacity: platform=%s per_rank=%dGiB(%s) local_ranks=%d "
-                    "store=%s capacity=%dGiB slots_per_rank=%d min_slots_per_rank=%d",
+                    "store=%s capacity=%dGiB %s",
                     cache_plan.device_family,
                     cache_plan.per_rank_gib,
                     cache_plan.source,
                     cache_plan.local_rank_size,
                     store_group,
                     cache_plan.capacity_gib,
-                    cache_plan.capacity_gib
-                    * _GIB
-                    // shard_size
-                    // cache_plan.local_rank_size,
-                    cache_plan.min_slots,
+                    cache_plan.slot_bounds.log_fields(
+                        cache_plan.capacity_gib
+                        * _GIB
+                        // shard_size
+                        // cache_plan.local_rank_size
+                    ),
                 )
             logger.info(
                 "Creating SGLang UCM Store group=%s fragments=%d "

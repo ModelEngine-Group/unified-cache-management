@@ -20,6 +20,15 @@ class SlotBounds(NamedTuple):
     load: int
     recommended: int
 
+    def log_fields(self, available: int) -> str:
+        """Show the workload estimate separately from any explicit reserve."""
+        fields = f"slots_per_rank={available}"
+        if self.load:
+            fields += f" slots_for_max_len_request={self.load}"
+        if self.minimum > 1:
+            fields += f" min_slots_per_rank={self.minimum}"
+        return fields
+
 
 @dataclass(frozen=True)
 class CacheSlots:
@@ -46,10 +55,8 @@ class CacheSlots:
         return (config.get("store_pipeline") or "Cache") in ("Cache", "Cache|Empty")
 
     @staticmethod
-    def registration_hint(
-        scope: str, load_gib: int, recommended_gib: int | None
-    ) -> str:
-        """Format workload estimates for the host registration error log."""
+    def capacity_hint(scope: str, load_gib: int, recommended_gib: int | None) -> str:
+        """Format the per-rank estimates shared by startup and registration diagnostics."""
         hint = (
             f" Estimated cache_rank_capacity_gb for {scope}: "
             f"longest Load={load_gib} GiB/rank"
