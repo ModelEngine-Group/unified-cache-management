@@ -850,6 +850,7 @@ module("torch")
 for name in ("sglang", "sglang.srt", "sglang.srt.distributed"):
     module(name, __path__=[])
 module("sglang.srt.distributed.parallel_state",
+       get_tensor_model_parallel_rank=lambda: 0,
        get_world_group=lambda: types.SimpleNamespace(local_rank=0))
 class Store:
     def close(self):
