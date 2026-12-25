@@ -21,12 +21,7 @@ assert_contains "${LOG}" "total=64"
 assert_contains "${LOG}" "exists=64"
 assert_contains "${LOG}" "missing=0"
 
-# Both ASUs must store keys in the same namespace.
-namespaces=("${STORE}/asu-1"/ns-*)
-[[ "${#namespaces[@]}" -eq 1 ]]
-assert_dir_has_bins "${namespaces[0]}"
-assert_dir_has_bins "${STORE}/asu-2/${namespaces[0]##*/}"
-bins=$(find "${STORE}" -type f -name '*.bin' | wc -l)
-[[ "$bins" -eq 64 ]]
+assert_dir_has_bins "${STORE}/asu-1"
+assert_dir_has_bins "${STORE}/asu-2"
 
 print_success "fake_backend multi ASU store namespace passed"

@@ -180,7 +180,7 @@ assert_dir_has_bins() {
         return 1
     fi
 
-    if ! find "${dir}" -maxdepth 1 -type f -name '*.bin' | grep -q .; then
+    if ! find "${dir}" -mindepth 2 -maxdepth 2 -type f -name '*.bin' | grep -q .; then
         print_error "directory has no .bin files: ${dir}"
         return 1
     fi
