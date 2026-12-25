@@ -387,7 +387,7 @@ jobs:
           ${SUDO} docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
           mkdir -p "${RUNNER_TEMP}/ucm-scratch"
           set +e
-          # The card-less run still imports torch_npu, which links the driver HAL,
+          # The CPU KV run still imports torch_npu, which links the driver HAL,
           # so keep the device nodes mounted: without them driver queries return NULL.
           ${SUDO} docker run --name "${CONTAINER_NAME}" \
             --ipc=host \

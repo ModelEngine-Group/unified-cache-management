@@ -86,7 +86,7 @@ def _install_metadata_only_dspark_header_fallback(stack: ExitStack) -> None:
 
     vllm-ascend's MiniMax-M3.1-Flash DSpark adapter reads the JSON header of
     ``<model>/dspark/*.safetensors`` only to validate tensor shapes and check
-    BF16 vs MXFP8 weights. Card-less snapshots omit weight shards; fall back
+    BF16 vs MXFP8 weights. Metadata-only snapshots omit weight shards; fall back
     to the canonical BF16 schema derived from ``dspark/config.json`` only when
     no shard files are present.
     """
