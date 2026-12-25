@@ -165,6 +165,9 @@ docker run --rm -it \
       --model-path /mnt/model/DeepSeek-V4.1-Flash-1017 \
       --served-model-name deepseek-ai/DeepSeek-V4.1-Flash-1017 \
       --tp 8 \
+      --ep-size 8 \
+      --cuda-graph-max-bs-decode 64 \
+      --max-running-requests 64 \
       --host 0.0.0.0 \
       --port 7800 \
       --mem-fraction-static 0.85 \
