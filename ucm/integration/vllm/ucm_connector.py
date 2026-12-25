@@ -3155,9 +3155,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
 
     def _dump_writer_id(self) -> int:
         pp_rank = int(getattr(self, "pp_rank", 0) or 0)
-        tp_rank = int(
-            getattr(self, "_dump_tp_rank", getattr(self, "tp_rank", 0)) or 0
-        )
+        tp_rank = int(getattr(self, "_dump_tp_rank", getattr(self, "tp_rank", 0)) or 0)
         pcp_rank = int(getattr(self, "pcp_rank", 0) or 0)
         dcp_rank = int(getattr(self, "dcp_rank", 0) or 0)
         return (dcp_rank << 24) | (pp_rank << 16) | (pcp_rank << 8) | tp_rank

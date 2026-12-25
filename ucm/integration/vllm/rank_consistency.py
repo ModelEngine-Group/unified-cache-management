@@ -258,9 +258,7 @@ class BadDumpTracker:
         self._failed = {}
         for reports in self._owned_by_request.values():
             for writer, store_kind, key, generation in reports:
-                self._owned.setdefault((store_kind, key, generation), set()).add(
-                    writer
-                )
+                self._owned.setdefault((store_kind, key, generation), set()).add(writer)
         for reports in self._succeeded_by_request.values():
             for writer, store_kind, key, generation in reports:
                 self._succeeded.setdefault((store_kind, key, generation), set()).add(
@@ -278,7 +276,9 @@ class BadDumpTracker:
     def __contains__(self, block_id: tuple[str, bytes]) -> bool:
         return block_id in self._bad
 
-    def valid_prefix(self, block_ids: list[bytes], store_kind: str = "FA") -> list[bytes]:
+    def valid_prefix(
+        self, block_ids: list[bytes], store_kind: str = "FA"
+    ) -> list[bytes]:
         for index, block_id in enumerate(block_ids):
             if (store_kind, block_id) in self._bad:
                 return block_ids[:index]
@@ -502,8 +502,7 @@ class RankConsistencyManager:
         generation = self._dump_generation
         request_context = {
             request_id: {
-                (store_kind, request_id, key, generation)
-                for key in request_block_ids
+                (store_kind, request_id, key, generation) for key in request_block_ids
             }
             for request_id, request_block_ids in block_ids_by_request.items()
         }
@@ -554,9 +553,7 @@ class RankConsistencyManager:
             )
         for request_id in request_ids:
             records = self._dump_records_by_request.pop(request_id, set())
-            failed_records = self._dump_failed_records_by_request.pop(
-                request_id, set()
-            )
+            failed_records = self._dump_failed_records_by_request.pop(request_id, set())
             succeeded = records - failed_records
             self._dump_success_records.update(
                 (self.dump_writer_id, *record) for record in succeeded
@@ -640,9 +637,7 @@ class RankConsistencyManager:
                     added_bad,
                     cleared_bad,
                     len(self._bad_dumps),
-                    self._hash_samples(
-                        sorted({record[2] for record in newly_bad})
-                    ),
+                    self._hash_samples(sorted({record[2] for record in newly_bad})),
                 )
         if self._tracker is None:
             return
