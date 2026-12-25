@@ -1,0 +1,143 @@
+name: KV Agent Validation
+
+# Runs on pushes to pr/agent-sync and on pull requests that target it.
+# The detect job always starts, so a required check never stays pending; the
+# validation job runs only when an Agent, test or script file changed and the
+# pull request is not a draft.
+
+on:
+  workflow_dispatch:
+    inputs:
+      concurrency:
+        description: Run the concurrency probes after the ordinary suites
+        type: boolean
+        default: false
+      repeats:
+        description: >-
+          Iterations per concurrency case on a fresh MON. Only the cases with a
+          random jitter schedule repeat; forced interleavings always run once.
+        default: '3'
+        required: true
+  push:
+    branches: [pr/agent-sync]
+    paths:
+      - '.github/workflows/kv-agent-validation.yml'
+      - 'kv_semantics/agent/**'
+      - 'kv_semantics/scripts/**'
+      - 'kv_semantics/tests/**'
+  pull_request:
+    branches: [pr/agent-sync]
+    types: [opened, synchronize, reopened, ready_for_review]
+
+concurrency:
+  group: kv-agent-validation-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: read
+
+env:
+  IMAGE: ghcr.io/zenvior88/kv-ceph-dev@sha256:f54a5628a871de4915c35381bf7a33e6f16fd37da3d4c41f6dc2d2b7b7aa4bd0
+
+jobs:
+  detect:
+    name: detect relevant changes
+    runs-on: ubuntu-24.04
+    outputs:
+      run: ${{ steps.detect.outputs.run }}
+    steps:
+      - id: detect
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          DRAFT: ${{ github.event.pull_request.draft }}
+        run: |
+          if [[ -z "$PR_NUMBER" ]]; then
+            # push and workflow_dispatch: the push paths filter already decided.
+            echo "run=true" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          files=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files" --paginate --jq '.[].filename')
+          echo "Changed files:"
+          echo "$files"
+          if [[ "$DRAFT" == "true" ]]; then
+            echo "Draft pull request, skipping the suites"
+            echo "run=false" >>"$GITHUB_OUTPUT"
+          elif grep -qE '^(\.github/workflows/kv-agent-validation\.yml|kv_semantics/agent/|kv_semantics/scripts/|kv_semantics/tests/)' <<<"$files"; then
+            echo "run=true" >>"$GITHUB_OUTPUT"
+          else
+            echo "No Agent, test or script change, skipping the suites"
+            echo "run=false" >>"$GITHUB_OUTPUT"
+          fi
+
+  validation:
+    name: unit, smoke, functional, recovery, network and concurrency probes
+    needs: detect
+    if: needs.detect.outputs.run == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Pull Ceph development image
+        run: |
+          docker pull "$IMAGE"
+          mkdir -p "$RUNNER_TEMP/kv-build"
+
+      - name: Check Ceph image
+        run: |
+          docker run --rm --network none "$IMAGE" bash -ec '
+            export PATH="${CEPH_BUILD_DIR:-${CEPH_SOURCE_DIR:-/ceph}/build}/bin:$PATH"
+            for tool in cmake ctest jq timeout ceph ceph-mon monmaptool ceph-authtool; do
+              command -v "$tool" || { echo "Missing $tool in Ceph image" >&2; exit 1; }
+            done
+            cmake --version
+          '
+
+      - name: Build Agent and smoke tools
+        run: |
+          docker run --rm --network none \
+            -v "$GITHUB_WORKSPACE:/work:ro" -w /work \
+            -v "$RUNNER_TEMP/kv-build:/build" \
+            "$IMAGE" kv_semantics/scripts/build-kv-agent.sh /build/agent
+
+      - name: Build simulator and control-plane tests
+        run: |
+          docker run --rm --network none \
+            -v "$GITHUB_WORKSPACE:/work:ro" -w /work \
+            -v "$RUNNER_TEMP/kv-build:/build" \
+            "$IMAGE" kv_semantics/scripts/build-kv-simulator.sh /build/agent /build/simulator
+
+      - name: Run simulator unit tests
+        run: |
+          docker run --rm --network none \
+            -v "$GITHUB_WORKSPACE:/work:ro" -w /work \
+            -v "$RUNNER_TEMP/kv-build:/build" \
+            "$IMAGE" ctest --test-dir /build/simulator \
+              --no-tests=error --output-on-failure -R '^kv_cluster_simulator_test$'
+
+      - name: Run smoke, functional, recovery and network suites in parallel
+        timeout-minutes: 25
+        run: |
+          kv_semantics/scripts/run-kv-agent-parallel.sh "$IMAGE" \
+            "$RUNNER_TEMP/kv-build" "$RUNNER_TEMP/kv-reports"
+
+      - name: Run concurrency suite
+        if: >-
+          !cancelled() &&
+          (inputs.concurrency == true ||
+           contains(github.event.head_commit.message, '[concurrency]') ||
+           contains(github.event.pull_request.title, '[concurrency]'))
+        timeout-minutes: 30
+        env:
+          KV_CASE_REPEATS: ${{ inputs.repeats || '1' }}
+        run: |
+          docker run --rm --init --network none \
+            -e KV_CEPH_PROFILE=fast -e KV_RESULTS_DIR=/tmp/results \
+            -e KV_CASE_REPEATS="$KV_CASE_REPEATS" \
+            -v "$GITHUB_WORKSPACE:/work:ro" -w /work \
+            -v "$RUNNER_TEMP/kv-build:/build:ro" "$IMAGE" \
+            kv_semantics/scripts/run-kv-agent-integration.sh /build/agent /build/simulator concurrency
