@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: MIT
-"""Provision offline metadata-only snapshots for Ascend ModelScope checkpoints.
+"""Provision offline metadata-only snapshots for the models a case spec names.
 
 Downloads only lightweight metadata files (config.json, quant_model_description.json,
 tokenizer/processor configs, and custom modeling *.py files) -- never weight shards --
-and writes a SHA256 manifest.json consumed by test_parallel_model_check.py.
+and writes a SHA256 manifest.json consumed by the model-check runs. Every model and
+draft repository comes from the spec, so adding a model never touches this file.
 """
 
 from __future__ import annotations
@@ -15,102 +16,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-# Official Ascend A2/A3 ModelScope quantized checkpoints from
-# vllm-ascend/docs/source/tutorials/models/ (v0.34.0).
-ASCEND_A2_MODELSCOPE_CATALOG: dict[str, dict[str, str]] = {
-    "deepseek-v4-flash": {
-        "repo_id": "Eco-Tech/DeepSeek-V4-Flash-0731-w8a8",
-        "quant_note": "A2/A3 W8A8 (ModelSlim)",
-    },
-    "deepseek-v4.1-flash": {
-        "repo_id": "Eco-Tech/DeepSeek-V4.1-Flash-1017-w8a8",
-        "quant_note": "A2/A3 W8A8 (ModelSlim)",
-    },
-    "deepseek-v4.1-flash-w4a8": {
-        "repo_id": "Eco-Tech/DeepSeek-V4.1-Flash-1017-w4a8",
-        "quant_note": "A2/A3 Prefill W4A8 (ModelSlim)",
-    },
-    "glm-5.3": {
-        "repo_id": "Eco-Tech/GLM-5.3-w8a8c8",
-        "quant_note": "A2/A3 W8A8C8 (ModelSlim)",
-    },
-    "glm-5.3-flash": {
-        "repo_id": "Eco-Tech/GLM-5.3-Flash-w8a8",
-        "quant_note": "A2/A3 W8A8 (ModelSlim, dynamic INT8 KV)",
-    },
-    "kimi-k3": {
-        "repo_id": "Eco-Tech/Kimi-K3-w4a8",
-        "quant_note": "A2/A3 W4A8 (ModelSlim)",
-    },
-    "qwen3.8-flash-next": {
-        "repo_id": "Eco-Tech/Qwen3.8-Flash-Next-w4a8",
-        "quant_note": "A2/A3 W4A8 (ModelSlim)",
-    },
-    "qwen3.8-27b": {
-        "repo_id": "Eco-Tech/Qwen3.8-27B-w8a8",
-        "quant_note": "A2/A3 W8A8 (ModelSlim)",
-    },
-    "minimax-m3": {
-        "repo_id": "Eco-Tech/MiniMax-M3-w8a8-0626",
-        "quant_note": "A2/A3 W8A8 (ModelSlim)",
-    },
-    "minimax-m3.1-flash": {
-        "repo_id": "Eco-Tech/Minimax-M3.1-Flash-w8a8",
-        "quant_note": "A2/A3 W8A8 (ModelSlim)",
-    },
-}
-
-ASCEND_MODELSCOPE_CATALOG = {
-    **ASCEND_A2_MODELSCOPE_CATALOG,
-    "minimax-m3-eagle3-gqa": {
-        "repo_id": "Inferact/MiniMax-M3-EAGLE3-GQA",
-        "quant_note": "MiniMax-M3 EAGLE3 draft",
-    },
-    "kimi-k3-dspark-mla": {
-        "repo_id": "Eco-Tech/Kimi-K3-DSpark-MLA-NPU",
-        "quant_note": "A3 Kimi-K3 DSpark draft",
-    },
-    "glm-5.3-950dt": {
-        "repo_id": "Eco-Tech/GLM-5.3-W8A8C8-mxfp8",
-        "quant_note": "950DT Prefill W8A8C8 MXFP8",
-    },
-    "glm-5.3-flash-950dt": {
-        "repo_id": "Eco-Tech/GLM-5.3-Flash-w8a8-mxfp8",
-        "quant_note": "950DT Prefill W8A8 MXFP8, FP8 KV",
-    },
-    "minimax-m3-950dt": {
-        "repo_id": "MiniMax/MiniMax-M3-MXFP8",
-        "quant_note": "950DT Prefill MXFP8, FP8 KV",
-    },
-    "minimax-m3.1-flash-950dt": {
-        "repo_id": "Eco-Tech/Minimax-M3.1-Flash-w8a8-mxfp8",
-        "quant_note": "950DT Prefill W8A8 MXFP8, FP8 KV",
-    },
-    "deepseek-v4-flash-950dt": {
-        "repo_id": "deepseek-ai/DeepSeek-V4-Flash-0731",
-        "quant_note": "950DT Prefill, FP8 KV",
-    },
-    "deepseek-v4.1-flash-950dt": {
-        "repo_id": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
-        "quant_note": "950DT Prefill, DeepSeek V4 FP8",
-    },
-    "kimi-k3-950dt": {
-        "repo_id": "Eco-Tech/Kimi-K3-w4a8-mxfp-QuaRot",
-        "quant_note": "950DT Prefill W4A8 MXFP QuaRot",
-    },
-    "kimi-k3-dspark-950dt": {
-        "repo_id": "Inferact/Kimi-K3-DSpark-Block5",
-        "quant_note": "950DT Kimi-K3 DSpark draft",
-    },
-    "qwen3.8-27b-950dt": {
-        "repo_id": "Eco-Tech/Qwen3.8-27B-w8a8c8-mxfp8",
-        "quant_note": "950DT Prefill W8A8C8 MXFP8",
-    },
-    "qwen3.8-flash-next-950dt": {
-        "repo_id": "Eco-Tech/Qwen3.8-Flash-Next-w4a8-mxfp",
-        "quant_note": "950DT Prefill W4A8 MXFP",
-    },
-}
+from .spec import SpecError, load_cases_spec
 
 METADATA_ALLOW_PATTERNS = [
     "*.json",
@@ -250,22 +156,55 @@ def fetch_one(
     }
 
 
+_MODELSCOPE_PREFIXES = (
+    "https://www.modelscope.cn/models/",
+    "http://www.modelscope.cn/models/",
+    "www.modelscope.cn/models/",
+)
+
+
+def _repo_id(value: str) -> str:
+    """Accept a ModelScope repo id or a full model page URL."""
+    text = value.strip().rstrip("/")
+    for prefix in _MODELSCOPE_PREFIXES:
+        if text.startswith(prefix):
+            return text[len(prefix) :]
+    return text
+
+
+def _plan(spec) -> dict[tuple[str, str], tuple[str, str]]:
+    """Map (platform, name) -> (repo, revision) for every model the spec needs."""
+    plan: dict[tuple[str, str], tuple[str, str]] = {}
+
+    def add(name: str, repo: str, revision: str) -> None:
+        key = (spec.platform, name)
+        entry = (_repo_id(repo), revision)
+        if key in plan and plan[key] != entry:
+            raise SpecError(
+                f"{spec.path}: {spec.platform}/{name} maps to both "
+                f"{plan[key]} and {entry}"
+            )
+        plan[key] = entry
+
+    for case in spec.cases:
+        add(case["model"], case["model_repo"], case["model_revision"])
+        draft = case.get("model_draft")
+        if draft:
+            add(draft["name"], draft["repo"], draft["revision"])
+    return plan
+
+
 def parse_args(argv: list[str] | None = None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--cases", required=True, type=Path, help="YAML case spec to provision"
+    )
     parser.add_argument(
         "--out",
         required=True,
         type=Path,
-        help="output root directory (will hold ascend/<model_id>/ and manifest.json)",
+        help="output root directory (holds <platform>/<model>/ and manifest.json)",
     )
-    parser.add_argument(
-        "--models",
-        nargs="+",
-        choices=sorted(ASCEND_MODELSCOPE_CATALOG),
-        default=sorted(ASCEND_A2_MODELSCOPE_CATALOG),
-        help="metadata aliases to fetch (defaults to the A2/A3 target models)",
-    )
-    parser.add_argument("--revision", default="master", help="ModelScope revision")
     parser.add_argument(
         "--http-only",
         action="store_true",
@@ -276,6 +215,18 @@ def parse_args(argv: list[str] | None = None):
 
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
+    spec = load_cases_spec(args.cases)
+    plan = _plan(spec)
+    missing = sorted(
+        f"{platform}/{name}"
+        for (platform, name), (repo, _) in plan.items()
+        if not repo or repo.upper() == "TODO"
+    )
+    if missing:
+        raise SystemExit(
+            "These models have no repository configured (repo: TODO): "
+            + ", ".join(missing)
+        )
     out_root = args.out.resolve()
     out_root.mkdir(parents=True, exist_ok=True)
     manifest_path = out_root / "manifest.json"
@@ -286,20 +237,17 @@ def main(argv: list[str] | None = None) -> None:
     )
 
     failures: list[tuple[str, str]] = []
-    for model_id in args.models:
-        entry = ASCEND_MODELSCOPE_CATALOG[model_id]
-        repo_id = entry["repo_id"]
+    for (platform, model_id), (repo_id, revision) in sorted(plan.items()):
         print(
-            f"Fetching ascend/{model_id} <- {repo_id} ({entry['quant_note']})...",
-            flush=True,
+            f"Fetching {platform}/{model_id} <- {repo_id} ({revision})...", flush=True
         )
         try:
-            manifest[f"ascend/{model_id}"] = fetch_one(
+            manifest[f"{platform}/{model_id}"] = fetch_one(
                 model_id,
                 repo_id,
                 out_root,
-                platform="ascend",
-                revision=args.revision,
+                platform=platform,
+                revision=revision,
                 use_http_only=args.http_only,
             )
             manifest_path.write_text(
@@ -307,12 +255,12 @@ def main(argv: list[str] | None = None) -> None:
                 encoding="utf-8",
             )
             print(
-                f"  OK: {len(manifest[f'ascend/{model_id}']['files_sha256'])} metadata files",
+                f"  OK: {len(manifest[f'{platform}/{model_id}']['files_sha256'])} metadata files",
                 flush=True,
             )
         except Exception as exc:
-            failures.append((model_id, f"{type(exc).__name__}: {exc}"))
-            print(f"  FAIL: {model_id} ({repo_id}): {exc}", flush=True)
+            failures.append((f"{platform}/{model_id}", f"{type(exc).__name__}: {exc}"))
+            print(f"  FAIL: {platform}/{model_id} ({repo_id}): {exc}", flush=True)
 
     print(f"\nManifest written to: {manifest_path}", flush=True)
     if failures:

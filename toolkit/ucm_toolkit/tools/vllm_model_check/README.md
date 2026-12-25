@@ -58,7 +58,7 @@ python -m pytest -q toolkit/tests/test_vllm_model_check_verifier.py
 
 ## Deployment cases
 
-Each entry in [test_parallel_model_check.py](../../../tests/test_parallel_model_check.py)
+Each entry in [test_parallel_model_check.py](example/test_parallel_model_check.py)
 represents one selected deployment command. Read its parallel sizes, EP flag,
 PP partition, layout, KV options and optional `speculative_config` together.
 An omitted `speculative_config` runs only the target. The `speculative` marker
@@ -133,65 +133,46 @@ command stay disabled.
 ## Provision metadata (no weights)
 
 ```bash
-export UCM_V2_MODEL_ROOT=/home/qyh/ucm-a2-quant-models
+export MODEL_ROOT=/home/qyh/ucm-a2-quant-models
 python -m ucm_toolkit.tools.vllm_model_check.fetch_models \
-  --out "$UCM_V2_MODEL_ROOT"
+  --cases toolkit/ucm_toolkit/tools/vllm_model_check/example/ascend-a2.yaml \
+  --out "$MODEL_ROOT"
 ```
 
-This fetches A2/A3 target metadata and writes `<out>/manifest.json`.
-Use `--models` with the following extra aliases for each Ascend profile. Reuse
-the same output directory to add them to the existing manifest.
+`fetch_models` reads the spec: every case's `model` (and its `draft`) names the
+ModelScope repository to download, so adding a model is a YAML edit and never a
+code change. It writes `<out>/<platform>/<name>/` and merges
+`<out>/manifest.json`; reuse the same output directory to add another spec's
+models. A model whose `repo` is `TODO` fails the fetch with a clear error.
 
-```bash
-# A3 external drafts
-python -m ucm_toolkit.tools.vllm_model_check.fetch_models --out "$UCM_V2_MODEL_ROOT" \
-  --models minimax-m3-eagle3-gqa kimi-k3-dspark-mla
-
-# Aliases for 950DT
-python -m ucm_toolkit.tools.vllm_model_check.fetch_models --out "$UCM_V2_MODEL_ROOT" \
-  --models glm-5.3-950dt glm-5.3-flash-950dt minimax-m3-950dt minimax-m3-eagle3-gqa \
-  deepseek-v4-flash-950dt deepseek-v4.1-flash-950dt kimi-k3-950dt kimi-k3-dspark-950dt \
-  minimax-m3.1-flash-950dt qwen3.8-27b-950dt qwen3.8-flash-next-950dt
-```
-
-For CUDA, provision metadata separately under
-`$UCM_V2_MODEL_ROOT/cuda/<model_id>/`. Each `manifest.json` entry uses
-`<platform>/<model_id>` as its key and stores a `files_sha256` mapping,
-including `config.json`. External draft aliases use the same lookup.
-A missing alias skips the affected case. Missing files and checksum
-mismatches fail it.
+Each `manifest.json` entry uses `<platform>/<model_id>` as its key and stores a
+`files_sha256` mapping, including `config.json`. A model or draft missing from the
+manifest skips the affected case. Missing files and checksum mismatches fail it.
 
 ## Run the deployment matrix
 
 Install UCM with native Cache and Posix support for the target platform.
 For hardware runs make one accelerator visible per local rank (`TP × PP × PCP`).
-On Ascend, set `TRITON_ASCEND_ARCH` for the installed vLLM-Ascend build. Ascend profiles
-`a2`, `a3` (default) and `950dt` select A2, A3 and A5 respectively.
-The legacy `smoke` name selects A2. If set, `UCM_MODEL_CHECK_ASCEND_SOC`
-must agree with the profile. CUDA defaults to capability `9.0`.
-For CUDA hardware the selected capability must match every participating GPU.
-`UCM_MODEL_CHECK_KV_DEVICE` defaults to `npu` on Ascend and `cuda` on CUDA.
-Set it to `cpu` to keep the same platform profile without accelerator cards.
-The matrix always passes `--store native` and requires Connector v1:
-`UCM_MODEL_CHECK_CONNECTOR` must stay `v1`, and any other value fails the
-matrix.
+On Ascend, set `TRITON_ASCEND_ARCH` for the installed vLLM-Ascend build.
+
+The matrix reads its cases from a YAML spec. `toolkit/ucm_toolkit/tools/vllm_model_check/example/` ships one
+spec per platform profile: `ascend-a2.yaml`, `ascend-a3.yaml`,
+`ascend-950dt.yaml`, `cuda-9.0.yaml`, `cuda-10.0.yaml` and `cuda-10.3.yaml`.
+The matrix always uses the native Store and Connector v1.
+`--kv-device cpu` keeps the same cases without accelerator cards.
 
 ```bash
-# A2 Qwen3.8-27B uses two NPUs and MTP3.
-export UCM_MODEL_CHECK_PLATFORM=ascend
-export UCM_MODEL_CHECK_ASCEND_PROFILE=a2
-python -m pytest -vs toolkit/tests/test_parallel_model_check.py -k a2-qwen3.8-27b
-python -m pytest -vs toolkit/tests/test_parallel_model_check.py -m speculative
-
-# On a CUDA stack
-export UCM_MODEL_CHECK_PLATFORM=cuda
-export UCM_MODEL_CHECK_CUDA_CAPABILITY=10.0
-python -m pytest -vs toolkit/tests/test_parallel_model_check.py -k minimax
+python -m ucm_toolkit.tools.vllm_model_check \
+  --cases toolkit/ucm_toolkit/tools/vllm_model_check/example/ascend-a2.yaml \
+  --model-root /path/to/models
 ```
 
-The defaults are 32783 tokens (`32K + 15`, capped to `max_position_embeddings - 16`)
-and an 8192-token batch budget. Override them with `UCM_MODEL_CHECK_TOKENS` and
-`UCM_MODEL_CHECK_BATCH_TOKENS`.
+Add `-k <substring>` to run a subset and `--junitxml <path>` to write a
+JUnit report. The same entry is available as
+`ucm-toolkit run vllm-model-check --cases ...`.
+
+A spec sets `tokens` and `max_num_batched_tokens` itself; the defaults are
+32783 (`32K + 15`, capped to `max_position_embeddings - 16`) and 8192.
 
 ### CPU KV with the native Store
 
@@ -207,13 +188,12 @@ CUDA profile use a CUDA build of PyTorch and vLLM. No accelerator is required
 for this run.
 
 ```bash
-UCM_MODEL_CHECK_PLATFORM=ascend UCM_MODEL_CHECK_ASCEND_PROFILE=a2 \
-UCM_MODEL_CHECK_KV_DEVICE=cpu \
-python -m pytest -vs toolkit/tests/test_parallel_model_check.py -k a2-qwen3.8-27b
+python -m ucm_toolkit.tools.vllm_model_check \
+  --cases toolkit/ucm_toolkit/tools/vllm_model_check/example/ascend-a2.yaml \
+  --model-root /path/to/models --kv-device cpu -k a2-qwen3.8-27b
 ```
 
-For the CLI, use `--platform ascend --ascend-soc A2 --kv-device cpu --store native`
-or `--platform cuda --cuda-capability 9.0 --kv-device cpu --store native`.
+For the CLI, add `--kv-device cpu` to the `--cases` / `--model-root` invocation above.
 The runner simulates the target platform for model discovery, allocates KV
 on the host and uses a CPU device adapter. The native Cache queues transfer
 bytes using `SimuStream` and host memcpy. This covers Store IO and restored
@@ -235,15 +215,20 @@ layout exposes neither the dispatcher's `ep_group` property nor
 ### Native Store settings
 
 The default pipeline is `Cache` for PP1 and `Cache|Posix` for PP>1, where the Scheduler queries
-other stages through shared Posix storage. Set
-`UCM_MODEL_CHECK_STORE_PIPELINE='Cache|Posix'` or pass
-`--store-pipeline 'Cache|Posix'` to include Posix on PP1. The generated config
-uses a per-run temporary directory and a Cache budget raised automatically to the minimum Cache2 accepts for the model's shard size (2048 slots; override with `UCM_MODEL_CHECK_CACHE_MIN_SLOTS`)
-(160 GiB per node in this checkout). Set `TMPDIR` to choose a filesystem with
-enough space. To change the budget, set `cache_rank_capacity_gb` in a custom
-`--ucm-config` with the same supported pipelines (`cache_buffer_capacity_gb` is deprecated and ignored). Each store must still fit
+other stages through shared Posix storage. Set `store_pipeline: Cache|Posix` in the
+case spec to include Posix on PP1. `storage_backends` in
+`ucm_connectors[].ucm_connector_config` picks the storage root: the shipped
+specs use `/var/tmp/ucm-model-check`, and a case that leaves it out gets a
+per-run temporary directory (set `TMPDIR` to choose a filesystem with
+enough space). A configured root is shared by every run on the host, so each
+run gets its own subdirectory under it.
+`cache_rank_capacity_gb` in the same block sets the Cache budget: the
+shipped specs use 16 GiB per rank, 32 GiB for the qwen cases, and a case that
+leaves it out gets a 16 GiB per-rank floor (`cache_buffer_capacity_gb` is
+deprecated and ignored). When the spec leaves `posix_capacity_gb` out, the Posix stage is sized at least 10240 GiB so Cache2's GC check passes; a run only dumps a few GiB. Each store must still fit
 its minimum shard count after the budget is split across stages. Enable event
-sync for hardware KV. Use isolated storage for a cold start.
+sync for hardware KV. Each run's subdirectory keeps a cold start cold; a
+reused path would serve one run's blocks to the next.
 
 For CPU KV with a native Store, the runner allows 60 seconds for worker
 shutdown so large Cache mappings can be released. Set
@@ -254,61 +239,110 @@ Check each rank's device and pipeline log and the final `verified_bytes`.
 ### Phase timeouts
 
 A phase fails only when the request stops making progress for
-`UCM_MODEL_CHECK_PHASE_STALL_SECONDS` (default 300 seconds), so a slow real
-card is not mistaken for a hang. `UCM_MODEL_CHECK_PHASE_TIMEOUT` (default 0)
-adds an optional total budget per phase; 0 disables it. The drain loop after a
-phase uses the same stall window.
+`--phase-stall-seconds` (default 300), so a slow real card is not mistaken for
+a hang. `--phase-timeout` (default 0) adds an optional total budget per phase;
+0 disables it. The drain loop after a phase uses the same stall window.
 
-### CPU lifetime and fault diagnostics
+For a run with UCM runtime patches disabled, set `enable_ucm_patch: false` on
+the case or `ENABLE_UCM_PATCH=0` in the environment. The case field takes
+precedence over the environment variable.
 
-The fixed cases never load the mock Store. To run one diagnostic, use
-`--platform ascend-sim --ascend-soc A2` or
-`--platform cuda-sim --cuda-capability 9.0` with a matching software stack.
-Use `--store mock` with at least one diagnostic flag below. For compatibility,
-CPU commands with a diagnostic flag and no explicit Store still select the
-mock Store. Use `--store native` for native load guards or startup checks.
-The mock Store and injected faults live in [diagnostics/](diagnostics/).
 
-| Flag | What it checks |
+## CLI flags
+
+`python -m ucm_toolkit.tools.vllm_model_check`, also reachable as
+`ucm-toolkit run vllm-model-check`:
+
+| Flag | Purpose |
 | --- | --- |
-| `--dump-delay-polls 64` | Source blocks survive abort until Dump completes |
-| `--load-delay-polls 4` | Pending Load destinations stay reserved during another prefill |
-| `--partial-miss pp-stage` | A missing stage truncates the hit (PP>1, DCP1) |
-| `--partial-miss dcp-shard` | A missing shard truncates the hit (DCP>1, PP1) |
-| `--verify-load-guards` | Pages outside the Load remain poisoned |
-| `--audit-writes` | Pointer ranges, missing shards, conflicting or duplicate writes |
-| `--expect-reject REGEX` | Startup fails for the expected reason |
+| `--cases <yaml>` | Run every case of a YAML spec, one process per case |
+| `--model-root <dir>` | Required: provisioned model metadata root |
+| `--kv-device <cpu/npu/cuda>` | KV device for the run; defaults to the platform device |
+| `--phase-stall-seconds <s>` | Fail a phase after this long without progress (default 300) |
+| `--phase-timeout <s>` | Optional total budget per phase; 0 disables it (default 0) |
+| `--junitxml <path>` | Write a JUnit report |
+| `--only <id>` | Run exactly this case id |
 
-For example, run an async Load diagnostic with local A2 metadata.
+There are no per-case flags: every case attribute lives in the spec.
 
-```bash
-python -m ucm_toolkit.tools.vllm_model_check.run \
-  --platform ascend-sim --ascend-soc A2 --connector v1 --store mock \
-  --model "$UCM_V2_MODEL_ROOT/ascend/qwen3.8-27b" --trust-remote-code \
-  --tp 2 --quantization ascend --dtype bfloat16 \
-  --no-use-layerwise --load-delay-polls 4
+## Environment variables
+
+The tool itself reads none: everything it needs comes from the flags above
+and the spec. These two belong to the stack it runs on.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `TRITON_ASCEND_ARCH` / `SOC_VERSION` | - | The installed vLLM-Ascend arch; the runner declares it for the simulated platform |
+| `VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS` | `60` | vLLM worker shutdown grace for large Cache mappings |
+
+## YAML case spec
+
+Pass `--cases <yaml>` to run a spec. Unknown keys and wrong types are
+rejected, so a typo cannot silently fall back to a default. The top level
+declares the platform; every case names its `model` and every other parameter
+belongs to the subsystem that owns it: `vllm`, `ucm` or `model_check`.
+
+```yaml
+platform: ascend
+profile: a2
+ascend_soc: A2
+cases:
+  - model:
+      name: glm-5.3
+      repo: Eco-Tech/GLM-5.3-w8a8c8
+    vllm:
+      tp: 2
+      pp: 4
+      quantization: ascend
+      kv_cache_dtype: int8
+      indexer_kv_dtype: int8
+      speculative_config:
+        method: deepseek_mtp
+        num_speculative_tokens: 1
+        enforce_eager: true
+      enable_expert_parallel: true
+      pp_partition: "20,20,20,18"
+    ucm:
+      ucm_connectors:
+        - ucm_connector_name: UcmPipelineStore
+          ucm_connector_config:
+            store_pipeline: "Cache|Posix"
+            storage_backends: "/var/tmp/ucm-model-check"
+            cache_rank_capacity_gb: 16
+            posix_capacity_gb: 40960
+            posix_io_engine: psync
+            posix_data_trans_concurrency: 128
+      use_layerwise: false
 ```
 
-Alternatively, pass these runner arguments through `UCM_MODEL_CHECK_ARGS`
-and select `-k test_custom_parallel_model_check`. Mock runs audit writes
-automatically after cold prefill. The v2 adapter requires an external v2
-Connector installation and supports write audits and startup rejection.
+- `model`: `name`, `repo`, optional `revision` (default `master`) and optional
+  `draft` (`name` + `repo`). `name` is the alias used for
+  `<model-root>/<platform>/<name>` and the case id; `repo` is the ModelScope
+  repository (`org/name` or a full model page URL) that `fetch_models` downloads.
+  `draft` declares the external draft model a case's `speculative_config` needs: the
+  run resolves it and fills `speculative_config.model`, so a spec must not set
+  that key itself
+- `vllm`: `tp`, `pp`, `pcp`, `dcp`, `cp_kv_cache_interleave_size`, `block_size`,
+  `kv_mib`, `max_num_batched_tokens`, `dtype`, `quantization`, `kv_cache_dtype`,
+  `indexer_kv_dtype`, `use_prefill_query_quantization`, `language_model_only`,
+  `disable_hybrid_kv_cache_manager`, `mamba_ssm_cache_dtype`, `mamba_cache_mode`,
+  `use_replayssm`, `speculative_config`, `trust_remote_code`,
+  `enable_expert_parallel`, `pp_partition`, `kv_layout`, `ssm_layout`
+- `ucm`: UCM's own `kv_connector_extra_config`, hierarchy included. `connector`,
+  `ucm_config` and `enable_ucm_patch` pick what the run builds;
+  everything else (`ucm_connectors`, `use_layerwise`, `enable_event_sync`,
+  `load_tokens_threshold`, ...) is passed through untouched. The run fills in
+  only what the spec leaves out: `store_pipeline`, `posix_capacity_gb` and
+  `cache_rank_capacity_gb`; a configured `storage_backends` gets a
+  per-run subdirectory
+- `model_check`: `tokens` and `prefix_percent` shape the synthetic workload.
+  `tokens` is the hot request's prompt length (default 32783, `32K + 15`, capped
+  to `max_position_embeddings - 16`; it also sets `max_model_len = tokens + 16`).
+  `prefix_percent` is the share of that prompt the cold request covers (default
+  75): the cold request stops at `tokens * prefix_percent / 100` and the hot request
+  appends its own suffix, so the expected hit is the cold request's reusable
+  boundary. Set them per case when a model needs another length or ratio; the
+  KV device comes from `--kv-device`, not from the spec.
 
-For an asynchronous v1 Dump path, add `--dump-delay-polls 64` to a GLM-5.3
-runner command. The harness requires a pending Dump when it schedules a
-second prefill request and checks that the source bytes remain intact until the
-Store consumes them. It also resolves the pending source addresses back to
-native block IDs and checks that aborting the first request leaves those blocks
-referenced and that the second request allocates none of them.
-
-For request-async v1 Load verification, pass `--no-use-layerwise` (or run a
-FAWA model, which always loads asynchronously) with `--load-delay-polls 4`. The
-harness asserts the hot request stays in `WAITING_FOR_REMOTE_KVS` across steps,
-verifies its destination blocks stay referenced and untouched while an
-overlapping prefill request executes, and simulates MRV2's align-mode Mamba
-state pre-copy (`checkpoint -> running`) on the promotion step before running
-the byte-for-byte oracle.
-
-For a run with UCM runtime patches disabled, pass `--no-enable-ucm-patch` to
-the runner or set `ENABLE_UCM_PATCH=0` in the environment. The command-line
-option takes precedence over the environment variable.
+A case also takes `variant`, appended to its id. `--kv-device` and
+`--model-root` apply on top of the spec.

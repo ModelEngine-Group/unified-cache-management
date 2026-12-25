@@ -358,7 +358,7 @@ jobs:
           if [ "$(id -u)" -ne 0 ] && command -v sudo &> /dev/null; then
             SUDO="sudo"
           fi
-          MODEL_ROOT="${UCM_MODEL_CHECK_MODEL_ROOT:-${RUNNER_TEMP}/ucm-a2-models}"
+          MODEL_ROOT="${A2_MODEL_ROOT:-${RUNNER_TEMP}/ucm-a2-models}"
           mkdir -p "${MODEL_ROOT}"
           if [ ! -f "${MODEL_ROOT}/manifest.json" ]; then
             ${SUDO} docker run --rm \
@@ -368,7 +368,7 @@ jobs:
               -v "${MODEL_ROOT}:/models" \
               --entrypoint /bin/bash \
               ucm-model-check-a2-cpu:${{ steps.version.outputs.version }} \
-              -lc "cd /workspace/unified-cache-management/toolkit && python -m ucm_toolkit.tools.vllm_model_check.fetch_models --out /models"
+              -lc "cd /workspace/unified-cache-management/toolkit && python -m ucm_toolkit.tools.vllm_model_check.fetch_models --cases ucm_toolkit/tools/vllm_model_check/example/ascend-a2.yaml --out /models"
           fi
           echo "model_root=${MODEL_ROOT}" >>"${GITHUB_OUTPUT}"
 
@@ -406,13 +406,9 @@ jobs:
             -e https_proxy="${https_proxy:-}" \
             -e no_proxy="${no_proxy:-}" \
             -e TRITON_ASCEND_ARCH="${TRITON_ASCEND_ARCH:-Ascend910B3}" \
-            -e UCM_MODEL_CHECK_PLATFORM=ascend \
-            -e UCM_MODEL_CHECK_ASCEND_PROFILE=a2 \
-            -e UCM_MODEL_CHECK_KV_DEVICE=cpu \
-            -e UCM_V2_MODEL_ROOT=/models \
             --entrypoint /bin/bash \
             ucm-model-check-a2-cpu:${{ steps.version.outputs.version }} \
-            -lc "set -e; cd /workspace/unified-cache-management/toolkit; python -c \"import ucm; from ucm.store.pipeline.connector import ucmpipelinestore as s; print('ucm package:', ucm.__file__); print('UCM runtime:', s.runtime_environment); assert s.runtime_environment.split('-')[0] == 'simu', s.runtime_environment\"; python -m pytest -vs tests/test_parallel_model_check.py --junitxml=/workspace/test_results/${RESULT_FILE}"
+            -lc "set -e; cd /workspace/unified-cache-management/toolkit; python -c \"import ucm; from ucm.store.pipeline.connector import ucmpipelinestore as s; print('ucm package:', ucm.__file__); print('UCM runtime:', s.runtime_environment); assert s.runtime_environment.split('-')[0] == 'simu', s.runtime_environment\"; python -m ucm_toolkit.tools.vllm_model_check --cases ucm_toolkit/tools/vllm_model_check/example/ascend-a2.yaml --model-root /models --kv-device cpu --junitxml=/workspace/test_results/${RESULT_FILE}"
           TEST_RC=$?
           ${SUDO} docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
           exit "${TEST_RC}"
@@ -531,7 +527,7 @@ jobs:
           if [ "$(id -u)" -ne 0 ] && command -v sudo &> /dev/null; then
             SUDO="sudo"
           fi
-          MODEL_ROOT="${UCM_MODEL_CHECK_MODEL_ROOT:-${RUNNER_TEMP}/ucm-a2-models}"
+          MODEL_ROOT="${A2_MODEL_ROOT:-${RUNNER_TEMP}/ucm-a2-models}"
           mkdir -p "${MODEL_ROOT}"
           if [ ! -f "${MODEL_ROOT}/manifest.json" ]; then
             ${SUDO} docker run --rm \
@@ -541,7 +537,7 @@ jobs:
               -v "${MODEL_ROOT}:/models" \
               --entrypoint /bin/bash \
               ucm-model-check-a2-npu:${{ steps.version.outputs.version }} \
-              -lc "cd /workspace/unified-cache-management/toolkit && python -m ucm_toolkit.tools.vllm_model_check.fetch_models --out /models"
+              -lc "cd /workspace/unified-cache-management/toolkit && python -m ucm_toolkit.tools.vllm_model_check.fetch_models --cases ucm_toolkit/tools/vllm_model_check/example/ascend-a2.yaml --out /models"
           fi
           echo "model_root=${MODEL_ROOT}" >>"${GITHUB_OUTPUT}"
 
@@ -579,13 +575,9 @@ jobs:
             -e http_proxy="${http_proxy:-}" \
             -e https_proxy="${https_proxy:-}" \
             -e no_proxy="${no_proxy:-}" \
-            -e UCM_MODEL_CHECK_PLATFORM=ascend \
-            -e UCM_MODEL_CHECK_ASCEND_PROFILE=a2 \
-            -e UCM_MODEL_CHECK_KV_DEVICE=npu \
-            -e UCM_V2_MODEL_ROOT=/models \
             --entrypoint /bin/bash \
             ucm-model-check-a2-npu:${{ steps.version.outputs.version }} \
-            -lc "set -e; cd /workspace/unified-cache-management/toolkit; python -c \"import ucm; from ucm.store.pipeline.connector import ucmpipelinestore as s; print('ucm package:', ucm.__file__); print('UCM runtime:', s.runtime_environment); assert s.runtime_environment.split('-')[0] == 'ascend', s.runtime_environment\"; python -m pytest -vs tests/test_parallel_model_check.py --junitxml=/workspace/test_results/${RESULT_FILE}"
+            -lc "set -e; cd /workspace/unified-cache-management/toolkit; python -c \"import ucm; from ucm.store.pipeline.connector import ucmpipelinestore as s; print('ucm package:', ucm.__file__); print('UCM runtime:', s.runtime_environment); assert s.runtime_environment.split('-')[0] == 'ascend', s.runtime_environment\"; python -m ucm_toolkit.tools.vllm_model_check --cases ucm_toolkit/tools/vllm_model_check/example/ascend-a2.yaml --model-root /models --junitxml=/workspace/test_results/${RESULT_FILE}"
           TEST_RC=$?
           ${SUDO} docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
           exit "${TEST_RC}"

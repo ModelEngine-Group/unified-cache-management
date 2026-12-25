@@ -7,36 +7,14 @@ import argparse
 import gc
 import json
 import os
-import re
+import sys
 from contextlib import ExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 from uuid import uuid4
 
-DEFAULT_TOKENS = 32 * 1024 + 15
-DEFAULT_BATCH_TOKENS = 8 * 1024
-
-
-class _ExpectedRejectNotTriggeredError(AssertionError):
-    """Raised when --expect-reject succeeded unexpectedly; never self-matched."""
-
-
-def token_count(value: str) -> int:
-    if value.lower().endswith("k"):
-        return int(value[:-1]) * 1024
-    return int(value)
-
-
-def interleave_size_arg(value: str) -> int | str:
-    if value.lower() == "auto":
-        return "auto"
-    parsed = int(value)
-    if parsed <= 0:
-        raise argparse.ArgumentTypeError(
-            "cp-kv-cache-interleave-size must be a positive integer or 'auto'"
-        )
-    return parsed
+from .spec import SkipCase, SpecError, build_args, load_cases_spec
 
 
 def resolve_schedule_plan(
@@ -44,18 +22,22 @@ def resolve_schedule_plan(
     requested_tokens: int,
     requested_batch: int,
     hit_alignment: int,
-    prefix_percent: int | None,
+    prefix_percent: int,
     max_model_len: int,
     num_hash_lookahead_tokens: int = 0,
     drop_eagle_block: bool = False,
-) -> tuple[int, int, int]:
-    """Resolve (effective_tokens, effective_batch, expected_hit).
+) -> tuple[int, int, int, int]:
+    """Resolve (effective_tokens, effective_batch, shared_tokens, expected_hit).
+
+    The cold request is the shared prefix of the hot request: it stops at
+    shared_tokens and the hot request appends its own suffix, so the cold
+    request leaves no private tail and its reusable boundary stays inside the
+    hot request's prefix. The expected hit is that boundary, mirroring
+    vllm.v1.kv_cache_interface.get_mamba_prefill_checkpoint_position.
 
     Caps the prompt to max_model_len - 16 so decode and lookahead tokens fit
     even when a model's max_position_embeddings is smaller than the default
-    32K + tail workload. A null prefix_percent selects the replay boundary the
-    engine itself can reuse, mirroring
-    vllm.v1.kv_cache_interface.get_mamba_prefill_checkpoint_position.
+    32K + tail workload.
     """
     max_prompt_tokens = max_model_len - 16
     if max_prompt_tokens <= hit_alignment:
@@ -65,26 +47,26 @@ def resolve_schedule_plan(
         )
     effective_tokens = min(requested_tokens, max_prompt_tokens)
     effective_batch = min(requested_batch, max_model_len)
-    if prefix_percent is None:
-        proof_limit = (
-            effective_tokens
-            if drop_eagle_block
-            else effective_tokens - max(1, num_hash_lookahead_tokens)
+    shared_tokens = max(hit_alignment, effective_tokens * prefix_percent // 100)
+    if shared_tokens >= effective_tokens:
+        raise ValueError(
+            f"prefix_percent={prefix_percent} leaves no suffix for the hot "
+            f"request at {effective_tokens} tokens"
         )
-        prefix_len = max(proof_limit // hit_alignment * hit_alignment, 0)
-        if drop_eagle_block:
-            prefix_len = max(prefix_len - hit_alignment, 0)
-    else:
-        prefix_len = max(hit_alignment, effective_tokens * prefix_percent // 100)
-    expected_hit = (
-        min(prefix_len, effective_tokens - 1) // hit_alignment
-    ) * hit_alignment
+    proof_limit = (
+        shared_tokens
+        if drop_eagle_block
+        else shared_tokens - max(1, num_hash_lookahead_tokens)
+    )
+    expected_hit = max(proof_limit // hit_alignment * hit_alignment, 0)
+    if drop_eagle_block:
+        expected_hit = max(expected_hit - hit_alignment, 0)
     if expected_hit <= 0:
         raise ValueError(
             f"Prompt tokens={effective_tokens} too short for "
             f"hit_alignment={hit_alignment}; increase --tokens"
         )
-    return effective_tokens, effective_batch, expected_hit
+    return effective_tokens, effective_batch, shared_tokens, expected_hit
 
 
 def verify_prefill_steps(
@@ -121,229 +103,42 @@ def verify_prefill_steps(
 
 
 def parse_args(argv: list[str] | None = None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--connector",
-        choices=("v1", "v2"),
-        default="v1",
-        help="UCM connector generation to test (default: v1)",
+    """Build one model-check run from a case spec: --cases SPEC --only ID."""
+    parser = argparse.ArgumentParser(
+        prog="python -m ucm_toolkit.tools.vllm_model_check.run",
+        description="Run one case of a model-check spec.",
     )
+    parser.add_argument("--cases", required=True, type=Path, help="YAML case spec")
+    parser.add_argument("--only", required=True, help="case id to run")
     parser.add_argument(
-        "--model",
+        "--model-root",
         required=True,
         type=Path,
-        help="local model directory or its config.json",
-    )
-    parser.add_argument(
-        "--platform",
-        choices=("cuda-sim", "ascend-sim", "cuda", "ascend"),
-        required=True,
+        help="provisioned model metadata root",
     )
     parser.add_argument(
         "--kv-device",
         choices=("cpu", "npu", "cuda"),
-        help="use cpu for host KV, or the platform's accelerator by default",
+        help="KV device for the run; defaults to the platform device",
     )
     parser.add_argument(
-        "--store",
-        choices=("native", "mock"),
-        help="use UcmPipelineStore by default, or mock for CPU diagnostics",
+        "--phase-stall-seconds",
+        type=float,
+        default=300.0,
+        help="fail a phase after this long without progress (default: 300)",
     )
     parser.add_argument(
-        "--store-pipeline",
-        choices=("Cache", "Cache|Posix"),
-        help="native Store pipeline (defaults to Cache|Posix for PP, Cache otherwise)",
+        "--phase-timeout",
+        type=float,
+        default=0.0,
+        help="optional total budget per phase; 0 disables it (default: 0)",
     )
-    parser.add_argument(
-        "--cuda-capability",
-        metavar="MAJOR.MINOR",
-        help="required capability of each CUDA worker, or simulated capability for diagnostics",
-    )
-    parser.add_argument(
-        "--ascend-soc", help="installed vllm-ascend SoC family, e.g. A2"
-    )
-    parser.add_argument(
-        "--tokens",
-        type=token_count,
-        default=DEFAULT_TOKENS,
-        help=f"prompt length in tokens (default: {DEFAULT_TOKENS}, 32K + 15; supports K suffix)",
-    )
-    parser.add_argument(
-        "--max-num-batched-tokens",
-        type=token_count,
-        default=DEFAULT_BATCH_TOKENS,
-        help=f"scheduler token budget per step (default: {DEFAULT_BATCH_TOKENS})",
-    )
-    prefix = parser.add_mutually_exclusive_group()
-    prefix.add_argument(
-        "--prefix-percent",
-        type=int,
-        default=75,
-        metavar="1..99",
-        help="shared prefix percentage for hot-load verification (default: 75)",
-    )
-    prefix.add_argument(
-        "--prefix-at-replay-boundary",
-        dest="prefix_percent",
-        action="store_const",
-        const=None,
-        help="share the last aligned prefix before the final prompt token",
-    )
-    parser.add_argument("--block-size", type=int, help="native vLLM block size")
-    parser.add_argument("--kv-mib", type=int, help="per-rank KV pool budget in MiB")
-    parser.add_argument("--tp", type=int, default=1, help="tensor parallel size")
-    parser.add_argument("--enable-expert-parallel", action="store_true")
-    parser.add_argument("--pp", type=int, default=1, help="pipeline parallel size")
-    parser.add_argument(
-        "--pcp", type=int, default=1, help="prefill context parallel size"
-    )
-    parser.add_argument(
-        "--dcp", type=int, default=1, help="decode context parallel size"
-    )
-    parser.add_argument(
-        "--cp-kv-cache-interleave-size",
-        type=interleave_size_arg,
-        default=None,
-        help="optional vLLM cp_kv_cache_interleave_size override (positive int or 'auto')",
-    )
-    parser.add_argument(
-        "--use-layerwise",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="enable or disable UCM layerwise mode (default: True)",
-    )
-    parser.add_argument("--chunk-size", type=int, help="optional v2 UCM chunk size")
-    parser.add_argument("--ucm-config", type=Path, help="optional custom UCM YAML")
-    parser.add_argument("--dtype", default="auto")
-    parser.add_argument("--quantization", help="model weight quantization")
-    parser.add_argument("--kv-cache-dtype", default="auto")
-    parser.add_argument("--indexer-kv-dtype", default="auto")
-    parser.add_argument("--use-prefill-query-quantization", action="store_true")
-    parser.add_argument("--language-model-only", action="store_true")
-    parser.add_argument("--mamba-ssm-cache-dtype", default="auto")
-    parser.add_argument("--mamba-cache-mode", choices=("align", "all", "none"))
-    parser.add_argument("--use-replayssm", action="store_true")
-    parser.add_argument("--disable-hybrid-kv-cache-manager", action="store_true")
-    parser.add_argument("--speculative-config", type=json.loads)
-    parser.add_argument("--trust-remote-code", action="store_true")
-    parser.add_argument(
-        "--audit-writes",
-        action="store_true",
-        help="run a CPU diagnostic for missing shards, conflicts and duplicate writes",
-    )
-    parser.add_argument(
-        "--allow-duplicate-writes",
-        action="store_true",
-        help="allow identical duplicate cross-rank writes instead of failing audit",
-    )
-    parser.add_argument(
-        "--partial-miss",
-        choices=("pp-stage", "dcp-shard"),
-        help="after a successful v1 reload, hide one committed key and check hit truncation",
-    )
-    parser.add_argument(
-        "--dump-delay-polls",
-        type=int,
-        default=0,
-        help="hold v1 Dump tasks for N polls and schedule a second request before draining",
-    )
-    parser.add_argument(
-        "--load-delay-polls",
-        type=int,
-        default=0,
-        help=(
-            "hold v1 async Load tasks for N polls and run an overlapping prefill "
-            "request while the hot request waits in WAITING_FOR_REMOTE_KVS"
-        ),
-    )
-    parser.add_argument(
-        "--enable-ucm-patch",
-        action=argparse.BooleanOptionalAction,
-        default=None,
-        help=(
-            "enable or disable UCM runtime monkey-patches (ENABLE_UCM_PATCH) "
-            "before importing vLLM; enabled by default unless overridden by "
-            "ENABLE_UCM_PATCH or this option"
-        ),
-    )
-    parser.add_argument(
-        "--verify-load-guards",
-        action="store_true",
-        help="verify unallocated native KV guard pages after the v1 hot load",
-    )
-    parser.add_argument(
-        "--expect-reject",
-        metavar="REGEX",
-        help="expect startup/connector construction to fail with a matching error",
-    )
-
-    args = parser.parse_args(argv)
-    if args.model.name == "config.json":
-        args.model = args.model.parent
-    if not (args.model / "config.json").is_file():
-        parser.error("--model must point to a local model directory with config.json")
-    if args.prefix_percent is not None and not 1 <= args.prefix_percent <= 99:
-        parser.error("--prefix-percent must be in [1, 99]")
-    if args.partial_miss:
-        if args.connector != "v1" or args.ucm_config or args.expect_reject:
-            parser.error("--partial-miss requires the default v1 mock Store")
-        if args.partial_miss == "pp-stage" and (args.pp < 2 or args.dcp != 1):
-            parser.error("--partial-miss pp-stage requires PP > 1 and DCP = 1")
-        if args.partial_miss == "dcp-shard" and (args.dcp < 2 or args.pp != 1):
-            parser.error("--partial-miss dcp-shard requires DCP > 1 and PP = 1")
-    if args.dump_delay_polls < 0 or args.dump_delay_polls and args.connector != "v1":
-        parser.error("--dump-delay-polls requires a nonnegative v1 poll count")
-    if args.load_delay_polls < 0 or args.load_delay_polls and args.connector != "v1":
-        parser.error("--load-delay-polls requires a nonnegative v1 poll count")
-    if args.verify_load_guards and args.connector != "v1":
-        parser.error("--verify-load-guards requires v1")
-    if args.kv_device == "cpu" and not args.platform.endswith("-sim"):
-        args.platform += "-sim"
-    if args.platform == "cuda-sim" and not args.cuda_capability:
-        parser.error("cuda-sim requires --cuda-capability, e.g. 9.0")
-    if args.platform == "ascend-sim" and not args.ascend_soc:
-        parser.error("ascend-sim requires --ascend-soc, e.g. A2")
-    if args.cuda_capability and not args.platform.startswith("cuda"):
-        parser.error("--cuda-capability requires cuda or cuda-sim")
-    if args.ascend_soc and not args.platform.startswith("ascend"):
-        parser.error("--ascend-soc requires ascend or ascend-sim")
-    device = {"ascend": "npu", "cuda": "cuda"}.get(args.platform, "cpu")
-    if args.kv_device and args.kv_device != device:
-        parser.error(f"--platform {args.platform} requires --kv-device {device}")
-    args.kv_device = device
-    mock_only = bool(
-        args.partial_miss
-        or args.dump_delay_polls
-        or args.load_delay_polls
-        or args.audit_writes
-    )
-    diagnostic = mock_only or args.verify_load_guards or bool(args.expect_reject)
-    if args.store is None:
-        # Retain existing CPU diagnostic commands. Ordinary -sim runs use
-        # the native Store compiled with the simu transfer runtime.
-        args.store = "mock" if device == "cpu" and diagnostic else "native"
-    if args.store == "mock":
-        if device != "cpu" or not diagnostic:
-            parser.error("--store mock requires CPU KV and an explicit diagnostic")
-        if args.store_pipeline:
-            parser.error("--store-pipeline requires --store native")
-    else:
-        if args.connector != "v1":
-            parser.error("Native Store transfers require --connector v1")
-        if mock_only or args.allow_duplicate_writes:
-            parser.error(
-                "Fault injection and write audits require CPU KV and --store mock"
-            )
-        if args.store_pipeline and args.ucm_config:
-            parser.error("Choose either --ucm-config or --store-pipeline")
-        if not args.ucm_config:
-            if args.pp > 1 and args.store_pipeline == "Cache":
-                parser.error(
-                    "PP requires a shared Posix backend. Use --store-pipeline 'Cache|Posix'"
-                )
-            args.store_pipeline = args.store_pipeline or (
-                "Cache|Posix" if args.pp > 1 else "Cache"
-            )
+    entry = parser.parse_args(argv)
+    spec = load_cases_spec(entry.cases)
+    case = spec.case_by_id(entry.only)
+    args = build_args(spec.platform, case, entry.model_root, entry.kv_device)
+    args.phase_stall_seconds = entry.phase_stall_seconds
+    args.phase_timeout = entry.phase_timeout
     return args
 
 
@@ -421,14 +216,11 @@ def _run_phase(core, args, phase, prompt, expected_hit):
     request = _make_request(core, phase, prompt)
     core.add_request(request)
     ends = []
-    delay = args.load_delay_polls + args.dump_delay_polls
-    if delay:
-        from .diagnostics.checks import check_overlap
 
     # A slow device step is not a stall: fail only when the request makes no
     # progress for a while, or when an explicit total budget runs out.
-    stall_seconds = float(os.environ.get("UCM_MODEL_CHECK_PHASE_STALL_SECONDS", "300"))
-    total_seconds = float(os.environ.get("UCM_MODEL_CHECK_PHASE_TIMEOUT", "0") or 0)
+    stall_seconds = float(args.phase_stall_seconds)
+    total_seconds = float(args.phase_timeout)
     deadline = time.monotonic() + total_seconds if total_seconds > 0 else None
     last_progress = time.monotonic()
     last_computed = -1
@@ -436,8 +228,6 @@ def _run_phase(core, args, phase, prompt, expected_hit):
     while True:
         _step(core)
         steps += 1
-        if steps == 1 and phase == "hot" and args.load_delay_polls:
-            check_overlap(core, request, prompt, load=True)
         computed = request.num_computed_tokens
         if computed and (not ends or ends[-1] != computed):
             ends.append(computed)
@@ -456,9 +246,7 @@ def _run_phase(core, args, phase, prompt, expected_hit):
             or not (core.scheduler.has_requests() or core.batch_queue)
         ):
             raise AssertionError(f"{phase} stopped at {computed}/{len(prompt)} tokens")
-        if steps > max(64, len(prompt) // 16 + 16) + delay:
-            if args.store == "mock":
-                raise AssertionError(f"{phase} exceeded the mock IO step budget")
+        if steps > max(64, len(prompt) // 16 + 16):
             time.sleep(0.001)
 
     stats = request.prefill_stats
@@ -471,10 +259,7 @@ def _run_phase(core, args, phase, prompt, expected_hit):
         raise AssertionError(
             f"{phase} hit mismatch: local={local}, external={external}, expected={expected}"
         )
-    if phase == "cold" and args.dump_delay_polls:
-        check_overlap(core, request, prompt, load=False)
-    else:
-        core.abort_requests([request.request_id])
+    core.abort_requests([request.request_id])
 
     # Drain finished ids, async Store completions and already dispatched batches.
     drain_deadline = time.monotonic() + stall_seconds
@@ -501,7 +286,7 @@ def _scheduler_drops_eagle_checkpoint(scheduler) -> bool:
     return bool(getattr(scheduler, "use_eagle_block_drop", False))
 
 
-def _roundtrip(core, args, cleanup, backing):
+def _roundtrip(core, args, cleanup):
     from math import lcm
 
     engine = core.vllm_config
@@ -525,7 +310,7 @@ def _roundtrip(core, args, cleanup, backing):
         config.cache_hit_alignment_tokens or 1,
         int(connector_block),
     )
-    tokens, batch, expected_hit = resolve_schedule_plan(
+    tokens, batch, shared, expected_hit = resolve_schedule_plan(
         requested_tokens=args.tokens,
         requested_batch=args.max_num_batched_tokens,
         hit_alignment=alignment,
@@ -538,7 +323,7 @@ def _roundtrip(core, args, cleanup, backing):
     expected_hit, _predicted_ends = _snap_expected_hit(
         scheduler,
         core,
-        tokens,
+        shared,
         batch,
         alignment,
         expected_hit,
@@ -551,69 +336,36 @@ def _roundtrip(core, args, cleanup, backing):
         )
     world_size = engine.parallel_config.world_size
 
-    dcp_dump_ranks = None
-    if backing is not None and args.connector == "v1" and args.dcp > 1:
-        from ucm.integration.vllm.ucm_connector import UCMCPConnector
-
-        if (
-            isinstance(connector.connector, UCMCPConnector)
-            and connector.connector.is_mla
-        ):
-            dcp_dump_ranks = {}
-    _observe_schedule(core, cleanup, dcp_dump_ranks)
+    _observe_schedule(core, cleanup, None)
     print(
         f"EngineCore: ranks={world_size}, groups=gloo, tokens={tokens}, batch={batch}, "
         f"expected_hit={expected_hit}, alignment={alignment}",
         flush=True,
     )
     vocab = engine.model_config.get_vocab_size()
-    cold = [(index * 17 + 3) % vocab for index in range(tokens)]
+    cold = [(index * 17 + 3) % vocab for index in range(shared)]
     ends, results = _run_phase(core, args, "cold", cold, expected_hit)
     verify_prefill_steps(
         ends,
-        total_tokens=tokens,
+        total_tokens=shared,
         batch_tokens=batch,
         expected_hit=expected_hit,
         has_mamba_layers=config.has_mamba_layers,
         has_state_checkpoint=any(item["state_checkpoint"] for item in results),
     )
 
-    audit = None
-    if backing is not None:
-        from .diagnostics.checks import audit_writes
-
-        audit = audit_writes(
-            backing.audit_dir,
-            allow_duplicate_writes=args.allow_duplicate_writes,
-            dcp_dump_ranks=dcp_dump_ranks,
-            dcp_rank_by_worker=[item["dcp_rank"] for item in results],
-            pp_size=args.pp,
-        )
     negative = list(cold)
     negative[0] = (negative[0] + 1) % vocab
     _run_phase(core, args, "negative", negative, expected_hit)
 
-    # A lookahead hash also covers the draft's following tokens.
-    shared = expected_hit + engine.num_hash_lookahead_tokens
-    if shared >= tokens:
-        raise ValueError("The shared prefix and draft lookahead leave no suffix")
-    hot = cold[:shared] + [
-        (index * 31 + 11) % vocab for index in range(tokens - shared)
-    ]
-    if args.partial_miss:
-        backing.prefix_lookups = []
+    hot = cold + [(index * 31 + 11) % vocab for index in range(tokens - shared)]
     hot_ends, results = _run_phase(core, args, "hot", hot, expected_hit)
-    if args.partial_miss:
-        if expected_hit <= alignment:
-            raise ValueError("--partial-miss requires two warm chunks")
-        from .diagnostics.checks import check_partial_miss
-
-        check_partial_miss(args, backing, core, hot, alignment, connector_block)
     verified = sum(item["verified_bytes"] for item in results)
     if not verified:
         raise AssertionError("No KV bytes were verified")
     return {
         "tokens": tokens,
+        "shared_tokens": shared,
         "batch_tokens": batch,
         "external_hit_tokens": expected_hit,
         "hit_alignment": alignment,
@@ -621,8 +373,6 @@ def _roundtrip(core, args, cleanup, backing):
         "steps_hot": len(hot_ends),
         "verified_bytes": verified,
         "verified_slices": sum(item["verified_slices"] for item in results),
-        "guard_pages": sum(item["guard_pages"] for item in results),
-        "audit": audit,
     }
 
 
@@ -725,30 +475,38 @@ def run(args, cleanup):
 
     from .executor import ModelCheckExecutor
 
-    backing = None
-    if args.store == "mock":
-        from .diagnostics.mock_store import BufferRegistry, open_mock_store
-
-        backing = open_mock_store(args, cleanup, -1, BufferRegistry())
-    else:
-        # Collect EngineCore cycles after shutdown, before removing the Store's
-        # temporary directory. Posix keeps its GC heartbeat alive until destruction.
-        cleanup.callback(gc.collect)
+    # Collect EngineCore cycles after shutdown, before removing the Store's
+    # temporary directory. Posix keeps its GC heartbeat alive until destruction.
+    cleanup.callback(gc.collect)
     core = EngineCore(config, executor_class=ModelCheckExecutor, log_stats=False)
     cleanup.callback(core.shutdown)
-    if args.expect_reject:
-        raise _ExpectedRejectNotTriggeredError(
-            f"Expected startup rejection matching {args.expect_reject!r}"
-        )
-    return _roundtrip(core, args, cleanup, backing)
+    return _roundtrip(core, args, cleanup)
+
+
+def _store_label(args) -> str:
+    """Name the Store this run built, for the PASS line."""
+    if args.ucm_config:
+        return str(args.ucm_config)
+    for entry in args.ucm_extra.get("ucm_connectors") or ():
+        pipeline = (entry.get("ucm_connector_config") or {}).get("store_pipeline")
+        if pipeline:
+            return str(pipeline)
+    return "Cache|Posix" if args.pp > 1 else "Cache"
 
 
 def main(argv: list[str] | None = None) -> None:
-    args = parse_args(argv)
+    try:
+        args = parse_args(argv)
+    except SkipCase as exc:
+        print(f"skip: {exc}", flush=True)
+        raise SystemExit(3)
+    except SpecError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        raise SystemExit(2)
     if args.enable_ucm_patch is not None:
         os.environ["ENABLE_UCM_PATCH"] = "1" if args.enable_ucm_patch else "0"
     os.environ.setdefault("ENABLE_UCM_PATCH", "1")
-    if args.store == "native" and args.kv_device == "cpu":
+    if args.kv_device == "cpu":
         # Releasing a large CPU Cache can exceed vLLM's five-second grace period.
         os.environ.setdefault("VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS", "60")
     os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
@@ -763,18 +521,9 @@ def main(argv: list[str] | None = None) -> None:
         args.scratch = scratch
         os.environ["UCM_MODEL_CHECK_LAUNCH"] = json.dumps(vars(args), default=str)
         _bootstrap(args)
-        if args.store == "native":
-            _check_store_runtime(args.kv_device)
-        try:
-            summary = run(args, cleanup)
-        except _ExpectedRejectNotTriggeredError:
-            raise
-        except Exception as exc:
-            if args.expect_reject and re.search(args.expect_reject, str(exc)):
-                print(f"PASS (expected reject): {exc}", flush=True)
-                return
-            raise
-    store = "mock" if args.store == "mock" else args.store_pipeline or args.ucm_config
+        _check_store_runtime(args.kv_device)
+        summary = run(args, cleanup)
+    store = _store_label(args)
     print(
         f"PASS: connector={args.connector}, TP={args.tp} PP={args.pp} "
         f"PCP={args.pcp} DCP={args.dcp}, kv={args.kv_device}, store={store}, "

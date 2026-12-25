@@ -19,7 +19,7 @@ class VllmModelCheckTool(ToolAdapter):
     )
 
     def run(self, tool_args: list[str]) -> int:
-        return run_command([sys.executable, "-m", f"{__package__}.run", *tool_args])
+        return run_command([sys.executable, "-m", __package__, *tool_args])
 
     def doctor(self, args: argparse.Namespace | None = None) -> int:
         missing = [
