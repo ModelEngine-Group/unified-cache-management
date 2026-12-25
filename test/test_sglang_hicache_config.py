@@ -116,7 +116,9 @@ class HiCacheConfigTest(unittest.TestCase):
         with patch.object(config_module, "get_parallel") as parallel:
             for tp, dp in ((0, None), (0, 0), (1, None), (0, 1)):
                 with self.subTest(tp=tp, dp=dp):
-                    parallel.return_value = types.SimpleNamespace(tp_rank=tp, dp_rank=dp)
+                    parallel.return_value = types.SimpleNamespace(
+                        tp_rank=tp, dp_rank=dp
+                    )
                     store = self.load(extra).config
                     self.assertIs(store["posix_gc_enable"], tp == 0 and not dp)
                     self.assertFalse(store["posix_hotness_enable"])
