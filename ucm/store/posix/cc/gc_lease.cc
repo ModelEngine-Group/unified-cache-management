@@ -225,20 +225,18 @@ Expected<GcLease::Paths> GcLease::SelectPaths() const
     auto attempt = backendMgr_->SelectNextBackend({}, attempted);
     if (!attempt) { return attempt.Error(); }
     const auto& backend = backendMgr_->Backends()[attempt.Value().index];
-    return Paths{attempt.Value(), backend, backend + kLockDirName, backend + kCheckTimeName};
+    return Paths{backend, backend + kLockDirName, backend + kCheckTimeName};
 }
 
-Status GcLease::Run(const Paths& paths, std::function<Status()> op) const
+Status GcLease::Run(std::function<Status()> op) const
 {
-    auto s = backendMgr_->RunGcOp(std::move(op));
-    backendMgr_->RecordResult(paths.attempt, s);
-    return s;
+    return backendMgr_->RunGcOp(std::move(op));
 }
 
 Status GcLease::Claim(const Paths& paths)
 {
     auto name = fmt::format("{}.{:08x}", identity_, GcClock::Nonce());
-    auto s = Run(paths, [backend = paths.backend, lockDir = paths.lockDir, name] {
+    auto s = Run([backend = paths.backend, lockDir = paths.lockDir, name] {
         return ClaimLock(backend, lockDir, name);
     });
     if (s.Failure()) { return s; }
@@ -256,7 +254,7 @@ Status GcLease::Claim(const Paths& paths)
     if (started.Failure()) {
         UC_ERROR("Failed({}) to start GC heartbeat thread; releasing lock.", started);
         held_.store(false, std::memory_order_release);
-        Run(paths, [lockDir = paths.lockDir, heartbeat = paths.lockDir + "/" + heartbeatName_] {
+        Run([lockDir = paths.lockDir, heartbeat = paths.lockDir + "/" + heartbeatName_] {
             return ReleaseLock(lockDir, heartbeat);
         });
         return started;
@@ -275,13 +273,12 @@ GcLease::Acquisition GcLease::TryAcquire()
     if (s != Status::DuplicateKey()) { return Acquisition::Unavailable; }
 
     auto holder = std::make_shared<Holder>();
-    s = Run(paths, [lockDir = paths.lockDir, checkTime = paths.checkTime, holder] {
+    s = Run([lockDir = paths.lockDir, checkTime = paths.checkTime, holder] {
         return ProbeLock(lockDir, checkTime, holder);
     });
     if (s.Failure() || !holder->locked) { return Acquisition::HeldByPeer; }
     if (!IsStale(paths, *holder)) { return Acquisition::HeldByPeer; }
-    s = Run(paths,
-            [lockDir = paths.lockDir, name = holder->name] { return TakeOverLock(lockDir, name); });
+    s = Run([lockDir = paths.lockDir, name = holder->name] { return TakeOverLock(lockDir, name); });
     if (s.Failure()) {
         UC_INFO("Failed({}) to claim stale GC lock({}); another instance won.", s, paths.lockDir);
         return Acquisition::HeldByPeer;
@@ -329,7 +326,7 @@ bool GcLease::IsStale(const Paths& paths, const Holder& holder)
 bool GcLease::EntryPresent(const Paths& paths) const
 {
     auto found = std::make_shared<bool>(false);
-    auto s = Run(paths, [lockDir = paths.lockDir, name = heartbeatName_, found] {
+    auto s = Run([lockDir = paths.lockDir, name = heartbeatName_, found] {
         return FindEntry(lockDir, name, found);
     });
     return s.Success() && *found;
@@ -357,10 +354,9 @@ void GcLease::Release()
         UC_WARN("GC lock({}) is no longer ours; leaving it to its current holder.", paths.lockDir);
         return;
     }
-    auto s =
-        Run(paths, [lockDir = paths.lockDir, heartbeat = paths.lockDir + "/" + heartbeatName_] {
-            return ReleaseLock(lockDir, heartbeat);
-        });
+    auto s = Run([lockDir = paths.lockDir, heartbeat = paths.lockDir + "/" + heartbeatName_] {
+        return ReleaseLock(lockDir, heartbeat);
+    });
     if (s.Failure()) {
         UC_WARN("Failed({}) to remove GC lock dir({}) on release.", s, paths.lockDir);
         return;
