@@ -104,7 +104,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--kv-device",
-        help="KV device for the run; cpu runs card-less",
+        help="KV device for the run; cpu keeps KV on the host",
     )
     parser.add_argument("--junitxml", type=Path, help="write a JUnit XML report")
     parser.add_argument("--only", help="run exactly this case id")

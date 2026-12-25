@@ -9,8 +9,7 @@ the same parallel and speculative settings for the chosen model.
 | --- | --- | --- | --- |
 | Ascend hardware | `npu` | Matching Ascend runtime | Cache or Cache\|Posix |
 | CUDA hardware | `cuda` | `cuda` | Cache or Cache\|Posix |
-| Card-less Ascend or CUDA layout | `cpu` | `simu` | Cache or Cache\|Posix |
-| CPU fault injection and lifetime checks | `cpu` | Matching software stack | File-backed mock Store |
+| CPU KV with an Ascend or CUDA layout | `cpu` | `simu` | Cache or Cache\|Posix |
 
 Use `ucm-toolkit run vllm-model-check --help` after installing the toolkit.
 For the source commands below, run from the repository root and set:
@@ -159,7 +158,7 @@ The matrix reads its cases from a YAML spec. `toolkit/ucm_toolkit/tools/vllm_mod
 spec per platform profile: `ascend-a2.yaml`, `ascend-a3.yaml`,
 `ascend-950dt.yaml`, `cuda-9.0.yaml`, `cuda-10.0.yaml` and `cuda-10.3.yaml`.
 The matrix always uses the native Store and Connector v1.
-`--kv-device cpu` keeps the same cases without accelerator cards.
+`--kv-device cpu` keeps the same cases with KV on the host.
 
 ```bash
 python -m ucm_toolkit.tools.vllm_model_check \
@@ -199,11 +198,11 @@ on the host and uses a CPU device adapter. The native Cache queues transfer
 bytes using `SimuStream` and host memcpy. This covers Store IO and restored
 bytes. Hardware streams, device events and DMA require a separate device run.
 
-### Card-less limits
+### CPU KV limits
 
-A card-less run keeps the host's real SoC: an A2 host cannot simulate the A3 or
+A CPU KV run keeps the host's real SoC: an A2 host cannot simulate the A3 or
 950DT profiles, and the runner refuses the mismatch. MoE models with expert
-parallelism still run without cards: while the model is built on meta, the
+parallelism still run on CPU KV: while the model is built on meta, the
 token dispatcher asks its process group for an NPU backend and an HCCL comm
 name, and the runner answers those lookups from the host Gloo group with
 feature-detected stubs (`_HostGroupProxy`, `_HostBackendStub`). No MoE forward

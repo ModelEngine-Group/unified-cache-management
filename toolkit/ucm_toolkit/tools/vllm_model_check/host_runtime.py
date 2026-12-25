@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Declare accelerator metadata for card-less MRV2 model discovery and CPU stubs.
+"""Declare accelerator metadata for CPU KV MRV2 model discovery and host stubs.
 
 The model-inspection child process uses the same module as its entry point so
 both parent and child discover the target CUDA or Ascend platform without
