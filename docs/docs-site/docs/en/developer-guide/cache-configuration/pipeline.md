@@ -60,7 +60,8 @@ for `Cache`, `Cache|Empty`, or when the estimate is unavailable.
 If the load exceeds the available slots, startup continues with a warning.
 Requests with many backend hits may time out waiting for slots. The warning
 labels the single-load estimate as `longest Load`. When scheduling details
-are available, `recommended` also includes eight steps of write headroom.
+are available, `recommended minimum` gives the estimated minimum capacity
+for that load plus eight steps of write headroom.
 Both estimates use GiB per rank for `cache_rank_capacity_gb`.
 
 If the load fits, the connectors check for eight steps of write headroom
@@ -76,11 +77,11 @@ startup INFO log shows `min_slots_per_rank` only if this physical minimum
 exceeds one. It includes the reserve plus one shared slot.
 
 If `memfd host register failed` includes per-rank estimates, use them to
-adjust `cache_rank_capacity_gb`. If the current value is higher, try
-`recommended` (one maximum-length load plus eight write steps) first.
-Reducing it further to `longest Load` leaves less room for concurrent writes.
-These estimates depend on the workload and cannot guarantee successful
-registration. FA and WA each report the total per-rank budget needed for
+adjust `cache_rank_capacity_gb` gradually and retry. A `recommended minimum`
+of 1 GiB per rank does not mean you should reduce the budget to 1 GiB.
+Concurrent requests and slow writes may require more capacity. These
+estimates cannot guarantee successful registration.
+FA and WA each report the total per-rank budget needed for
 that store. Use the larger estimate to cover both.
 
 vLLM computes the Cache2 budget from the per-rank capacity and the number of
