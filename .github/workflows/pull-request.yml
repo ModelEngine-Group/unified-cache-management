@@ -284,12 +284,173 @@ jobs:
 
   test-model-check-a2-cpu:
     timeout-minutes: 120
-    runs-on: [self-hosted, npu, a2]
+    runs-on: ubuntu-24.04
     needs: [pre-check]
     if: >-
       needs.pre-check.outputs.code_changed == 'true' &&
       github.repository == 'ModelEngine-Group/unified-cache-management' &&
       github.event.pull_request.draft == false
+    permissions:
+      checks: write
+      pull-requests: write
+    steps:
+      - name: Clean repo
+        run: |
+          if [ -d "${{ github.workspace }}" ]; then
+            cd ${{ github.workspace }}
+            rm -rf ./*
+            rm -rf .[!.]*
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          show-progress: false
+
+      - name: Install Docker CLI
+        run: |
+          SUDO=""
+          if [ "$(id -u)" -ne 0 ]; then
+            if command -v sudo &> /dev/null; then
+              SUDO="sudo"
+            else
+              echo "Docker CLI installation requires root or sudo"
+              exit 1
+            fi
+          fi
+          if ! command -v docker &> /dev/null; then
+            ${SUDO} apt-get update
+            ${SUDO} apt-get install -y docker.io
+          fi
+          if ! ${SUDO} docker info >/dev/null 2>&1; then
+            echo "Docker daemon is not reachable from the runner."
+            exit 1
+          fi
+
+      - name: Generate Docker Image Version
+        id: version
+        run: |
+          DATE=$(date +%Y%m%d)
+          SHORT_SHA=$(echo '${{ github.sha }}' | cut -c1-7)
+          REF_NAME=$(echo '${{ github.ref_name }}' | tr '/' '-')
+          VERSION="${REF_NAME}-${DATE}-${{ github.run_number }}-${SHORT_SHA}"
+          echo "version=${VERSION}" >>"${GITHUB_OUTPUT}"
+
+      - name: Build
+        run: |
+          SUDO=""
+          if [ "$(id -u)" -ne 0 ] && command -v sudo &> /dev/null; then
+            SUDO="sudo"
+          fi
+          cd ${{ github.workspace }}
+          ${SUDO} docker build \
+            --build-arg http_proxy="${http_proxy:-}" \
+            --build-arg https_proxy="${https_proxy:-}" \
+            --build-arg no_proxy="repo.huaweicloud.com,${no_proxy:-}" \
+            --build-arg PIP_INDEX_URL=https://repo.huaweicloud.com/repository/pypi/simple \
+            -t ucm-model-check-a2-cpu:${{ steps.version.outputs.version }} \
+            -f ./docker/Dockerfile.ucm-vllm-ascend.a2-v0.34.0rc1-simu ./
+
+      - name: Prepare model metadata
+        id: models
+        run: |
+          SUDO=""
+          if [ "$(id -u)" -ne 0 ] && command -v sudo &> /dev/null; then
+            SUDO="sudo"
+          fi
+          MODEL_ROOT="${A2_MODEL_ROOT:-${RUNNER_TEMP}/ucm-a2-models}"
+          mkdir -p "${MODEL_ROOT}"
+          if [ ! -f "${MODEL_ROOT}/manifest.json" ]; then
+            ${SUDO} docker run --rm \
+              -e http_proxy="${http_proxy:-}" \
+              -e https_proxy="${https_proxy:-}" \
+              -e no_proxy="${no_proxy:-},www.modelscope.cn,.modelscope.cn" \
+              -v "${MODEL_ROOT}:/models" \
+              --entrypoint /bin/bash \
+              ucm-model-check-a2-cpu:${{ steps.version.outputs.version }} \
+              -lc "cd /workspace/unified-cache-management/toolkit && python -m ucm_toolkit.tools.vllm_model_check.fetch_models --cases ucm_toolkit/tools/vllm_model_check/example/ascend-a2.yaml --out /models"
+          fi
+          echo "model_root=${MODEL_ROOT}" >>"${GITHUB_OUTPUT}"
+
+      - name: Run model check on CPU
+        run: |
+          RESULT_DIR="${{ github.workspace }}/test_results"
+          RESULT_FILE="${{ steps.version.outputs.version }}-model-check-cpu.xml"
+          CONTAINER_NAME="ucm-model-check-a2-cpu-${{ steps.version.outputs.version }}"
+          SUDO=""
+          if [ "$(id -u)" -ne 0 ] && command -v sudo &> /dev/null; then
+            SUDO="sudo"
+          fi
+          mkdir -p "${RESULT_DIR}"
+          rm -f "${RESULT_DIR}/${RESULT_FILE}"
+          ${SUDO} docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
+          mkdir -p "${RUNNER_TEMP}/ucm-scratch"
+          set +e
+          ${SUDO} docker run --name "${CONTAINER_NAME}" \
+            --ipc=host \
+            --shm-size=32g \
+            -v "${RUNNER_TEMP}/ucm-scratch:/scratch" \
+            -e TMPDIR=/scratch \
+            -v "${{ steps.models.outputs.model_root }}:/models:ro" \
+            -v "${RESULT_DIR}:/workspace/test_results" \
+            -e http_proxy="${http_proxy:-}" \
+            -e https_proxy="${https_proxy:-}" \
+            -e no_proxy="${no_proxy:-}" \
+            -e TRITON_ASCEND_ARCH="${TRITON_ASCEND_ARCH:-Ascend910B3}" \
+            --entrypoint /bin/bash \
+            ucm-model-check-a2-cpu:${{ steps.version.outputs.version }} \
+            -lc "set -e; cd /workspace/unified-cache-management/toolkit; python -c \"import ucm; from ucm.store.pipeline.connector import ucmpipelinestore as s; print('ucm package:', ucm.__file__); print('UCM runtime:', s.runtime_environment); assert s.runtime_environment.split('-')[0] == 'simu', s.runtime_environment\"; python -m ucm_toolkit.tools.vllm_model_check --cases ucm_toolkit/tools/vllm_model_check/example/ascend-a2.yaml --model-root /models --kv-device cpu --junitxml=/workspace/test_results/${RESULT_FILE}"
+          TEST_RC=$?
+          ${SUDO} docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
+          exit "${TEST_RC}"
+
+      - name: Verify all A2 cases ran
+        run: |
+          SUDO=""
+          if [ "$(id -u)" -ne 0 ] && command -v sudo &> /dev/null; then
+            SUDO="sudo"
+          fi
+          ${SUDO} docker run --rm \
+            -v "${{ github.workspace }}/test_results:/workspace/test_results" \
+            --entrypoint /bin/bash \
+            ucm-model-check-a2-cpu:${{ steps.version.outputs.version }} \
+            -lc "python -c \"import xml.etree.ElementTree as ET; root = ET.parse('/workspace/test_results/${{ steps.version.outputs.version }}-model-check-cpu.xml').getroot(); cases = [c for c in root.iter('testcase') if 'ascend-a2-' in c.get('name', '')]; bad = [c.get('name') for c in cases if any(c.find(t) is not None for t in ('skipped', 'failure', 'error'))]; assert len(cases) == 8, ('expected 8 A2 cases', len(cases)); assert not bad, bad; print('all 8 A2 cases ran and passed')\""
+
+      - name: Upload results
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: model-check-a2-cpu-${{ steps.version.outputs.version }}
+          path: ${{ github.workspace }}/test_results/
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Cleanup Docker Image
+        if: ${{ always() && steps.version.outputs.version != '' }}
+        run: |
+          SUDO=""
+          if [ "$(id -u)" -ne 0 ] && command -v sudo &> /dev/null; then
+            SUDO="sudo"
+          fi
+          ${SUDO} docker rm -f "ucm-model-check-a2-cpu-${{ steps.version.outputs.version }}" >/dev/null 2>&1 || true
+          ${SUDO} docker rmi ucm-model-check-a2-cpu:${{ steps.version.outputs.version }} || true
+
+      - name: Cleanup Test Results
+        if: ${{ always() && steps.version.outputs.version != '' }}
+        run: |
+          rm -rf "${{ github.workspace }}/test_results" || true
+          rm -rf "${RUNNER_TEMP}/ucm-scratch" || true
+
+
+  # TEMP: the CPU run moves to a GitHub-hosted runner on trial. The
+  # self-hosted job stays here, disabled, so it can be restored as is.
+  test-model-check-a2-cpu-selfhosted:
+    timeout-minutes: 120
+    runs-on: [self-hosted, npu, a2]
+    needs: [pre-check]
+    if: false  # TEMP: keep the self-hosted CPU run while the
+    # GitHub-hosted variant is on trial; restore the original condition
+    # to run it again.
     permissions:
       checks: write
       pull-requests: write
