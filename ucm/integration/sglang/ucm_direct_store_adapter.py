@@ -147,6 +147,7 @@ class _GroupCachePlan:
     local_rank_size: int
     capacity_gib: int
     min_slots: int
+    registration_hint: str
 
 
 @dataclass(frozen=True)
@@ -558,17 +559,45 @@ class UcmDirectStoreAdapter:
         # Otherwise reserve only the physical floors before weighting the rest.
         load_total = sum(load_by_group.values())
         base = load_by_group if domain_budget >= load_total else min_by_group
+        weights = self._group_weights(by_group)
         remaining = domain_budget - sum(base.values())
         if remaining == 0:
             capacities = dict(base)
         else:
-            weights = self._group_weights(by_group)
             extra = self._allocate_weighted_budget(
                 remaining,
                 weights,
                 budget_name="cache_rank_capacity_gb",
             )
             capacities = {group: base[group] + extra[group] for group in base}
+
+        # Express both estimates in the user's single per-rank budget. After
+        # funding Loads, each group gets its weighted share of the remainder.
+        # Round up so the estimate does not depend on winning a remainder tie.
+        hint = ""
+        if all(bounds.load for bounds in bounds_by_group.values()):
+            recommended_gib = None
+            if self._identity.get("step_tokens") and all(
+                w > 0 for w in weights.values()
+            ):
+                total_weight = sum(weights.values())
+                extra_needed = 0
+                for group, bounds in bounds_by_group.items():
+                    target = _ceil_div(
+                        bounds.recommended * rank_count * shard_sizes_by_group[group],
+                        _GIB,
+                    )
+                    extra_needed = max(
+                        extra_needed,
+                        _ceil_div(
+                            (target - load_by_group[group]) * total_weight,
+                            weights[group],
+                        ),
+                    )
+                recommended_gib = _ceil_div(load_total + extra_needed, rank_count)
+            hint = CacheSlots.registration_hint(
+                "all Store groups", _ceil_div(load_total, rank_count), recommended_gib
+            )
 
         for group, bounds in bounds_by_group.items():
             shard_size = shard_sizes_by_group[group]
@@ -601,6 +630,7 @@ class UcmDirectStoreAdapter:
                 local_rank_size=rank_count,
                 capacity_gib=capacities[group],
                 min_slots=bounds_by_group[group].minimum,
+                registration_hint=hint,
             )
             for group in min_by_group
         }
@@ -933,6 +963,10 @@ class UcmDirectStoreAdapter:
                 else self._cache_local_rank_size()
             )
             if cache_plan is not None:
+                if cache_plan.registration_hint:
+                    store_config["cache_registration_hint"] = (
+                        cache_plan.registration_hint
+                    )
                 logger.info(
                     "Cache capacity: platform=%s per_rank=%dGiB(%s) local_ranks=%d "
                     "store=%s capacity=%dGiB slots_per_rank=%d min_slots_per_rank=%d",

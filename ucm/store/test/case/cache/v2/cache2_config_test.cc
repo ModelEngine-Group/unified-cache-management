@@ -49,6 +49,18 @@ TEST(UCCache2CopyConfigTest, DefaultsFollowRuntime)
     EXPECT_TRUE(config.Validate().Success());
 }
 
+TEST(UCCache2CopyConfigTest, RegistrationHintIsOptionalAndDiagnosticOnly)
+{
+    auto dict = MakeWorkerConfig();
+    EXPECT_TRUE(UC::Cache2::Config::From(dict).registrationHint.empty());
+    const std::string hint{" Estimated longest Load=23 GiB, recommended=24 GiB."};
+    dict.Set("cache_registration_hint", hint);
+    const auto config = UC::Cache2::Config::From(dict);
+    EXPECT_EQ(config.registrationHint, hint);
+    EXPECT_EQ(config.bufferCapacity, 160ULL << 30);
+    EXPECT_TRUE(config.Validate().Success());
+}
+
 TEST(UCCache2CopyConfigTest, AllowsSmallStoresWithoutExclusiveLoadSlots)
 {
     auto dict = MakeWorkerConfig();

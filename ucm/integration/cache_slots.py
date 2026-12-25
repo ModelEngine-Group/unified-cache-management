@@ -45,6 +45,19 @@ class CacheSlots:
     def is_memory_only(config: dict) -> bool:
         return (config.get("store_pipeline") or "Cache") in ("Cache", "Cache|Empty")
 
+    @staticmethod
+    def registration_hint(
+        scope: str, load_gib: int, recommended_gib: int | None
+    ) -> str:
+        """Format workload estimates for the host registration error log."""
+        hint = (
+            f" Estimated cache_rank_capacity_gb for {scope}: "
+            f"longest Load={load_gib} GiB/rank"
+        )
+        if recommended_gib is not None:
+            hint += f", recommended (Load + {DUMP_STEPS} Dump steps)={recommended_gib} GiB/rank"
+        return hint + "."
+
     def bounds(self, config: dict, ranks: int, dump_layers: int = 1) -> SlotBounds:
         """Keep the physical minimum independent of the model's context length."""
         reserve = config.get("cache_load_exclusive_buffer_number")

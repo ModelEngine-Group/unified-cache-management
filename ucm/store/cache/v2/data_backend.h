@@ -26,6 +26,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include "numa/numa_policy.h"
 #include "status/status.h"
 
@@ -41,6 +42,7 @@ struct BackendOptions {
     Numa::Plan localPlacement{}; /* Negative node leaves allocation to the kernel. */
     bool requireHostDeviceAddress{false};
     std::chrono::steady_clock::time_point deadline{};
+    std::string registrationHint{};
 };
 
 /* One shared segment per rank. A backend creates the local rank's segment,
