@@ -31,6 +31,8 @@ class LayoutPreparationTest(unittest.TestCase):
 
         def register(pools):
             self.assertEqual(adapter._identity["cache_local_rank_size"], 8)
+            self.assertEqual(adapter._identity["context_tokens"], 32768)
+            self.assertEqual(adapter._identity["step_tokens"], 8192)
 
         adapter.register_device_pools = Mock(side_effect=register)
         distributed = types.SimpleNamespace(
@@ -46,6 +48,7 @@ class LayoutPreparationTest(unittest.TestCase):
         pools = types.SimpleNamespace(entry_map={}, num_layers=1, rank_replicated=True)
         params = types.SimpleNamespace(
             page_size=4,
+            chunked_prefill_size=1024,
             token_to_kv_pool_allocator=types.SimpleNamespace(
                 get_kvcache=lambda: object()
             ),
@@ -62,7 +65,12 @@ class LayoutPreparationTest(unittest.TestCase):
                 Queue=queue.Queue,
                 OrderedDict=OrderedDict,
                 get_parallel=lambda: parallel,
-                get_model=lambda: types.SimpleNamespace(model_path="model"),
+                get_model=lambda: types.SimpleNamespace(
+                    model_path="model", context_length=32768
+                ),
+                runtime_context=types.SimpleNamespace(
+                    get_schedule=lambda: types.SimpleNamespace(max_prefill_tokens=8192)
+                ),
                 device_module=types.SimpleNamespace(current_device=lambda: 0),
                 resolve_hybrid_device_pool_group=lambda **kwargs: pools,
                 LayerWiseLoadCounter=Mock(),
@@ -1051,6 +1059,8 @@ class DirectCacheCapacityTest(unittest.TestCase):
             cfg.update(store_config)
         ident = {
             "model": "deepseek-v4.1",
+            "context_tokens": 8192,
+            "step_tokens": 512,
             "rank_replicated": True,
             "cache_local_rank_size": 4,
             "tp_size": 4,
@@ -1211,18 +1221,18 @@ class DirectCacheCapacityTest(unittest.TestCase):
             {g: cfg["cache_buffer_capacity_gb"] for g, cfg in rank3.items()},
         )
 
-    def test_load_reserve_and_single_layer_shard_minimum_and_budget_bounds(self):
-        # Multi-layer block (32 layers * 1 MiB = 32 MiB) still uses single-layer 1 MiB.
+    def test_dynamic_single_layer_minimum_and_budget_bounds(self):
+        # Direct Dump overlaps 16 layers, but only a single Load sets the floor.
         pools = [
             self._pool(
                 f"g{i}",
                 shard_bytes=1 << 20,
-                layers=tuple(range(32)),
+                layers=tuple(range(16)),
                 capacity_pages=0,
             )
             for i in range(4)
         ]
-        # Default L=1024 -> 2048 * 1 MiB = 2 GiB/group -> M = 8 GiB.
+        # 8192 tokens / 4 tokens per page at 1 MiB each = 2 GiB per group.
         # B == M (2 GiB/rank * 4 = 8 GiB) succeeds directly even with 0 capacity_pages.
         _, exact, factory = self._register(
             pools,
@@ -1234,19 +1244,21 @@ class DirectCacheCapacityTest(unittest.TestCase):
             {"g0": 2, "g1": 2, "g2": 2, "g3": 2},
         )
 
-        # Explicit L=512 -> 1024 * 1 MiB = 1 GiB/group -> M = 4 GiB.
-        # B == M (1 GiB/rank * 4 = 4 GiB) succeeds.
-        _, half_reserve, _ = self._register(
+        # Halving context halves the minimum even with larger prefill steps.
+        _, smaller, _ = self._register(
             pools,
             store_config={
                 "cache_rank_capacity_gb": 1,
-                "cache_load_exclusive_buffer_number": 512,
+                "cache_load_exclusive_buffer_number": 256,
             },
+            identity={"context_tokens": 4096, "step_tokens": 4096},
         )
         self.assertEqual(
-            {g: cfg["cache_buffer_capacity_gb"] for g, cfg in half_reserve.items()},
+            {g: cfg["cache_buffer_capacity_gb"] for g, cfg in smaller.items()},
             {"g0": 1, "g1": 1, "g2": 1, "g3": 1},
         )
+        for cfg in smaller.values():
+            self.assertEqual(cfg["cache_load_exclusive_buffer_number"], 256)
 
         # B < M (1 GiB/rank * 4 = 4 GiB < 8 GiB): fails before any Store is created.
         factory_fail = Mock()
@@ -1262,6 +1274,8 @@ class DirectCacheCapacityTest(unittest.TestCase):
                 "rank_replicated": True,
                 "cache_local_rank_size": 4,
                 "tp_size": 4,
+                "context_tokens": 8192,
+                "step_tokens": 512,
             },
         )
         with (
@@ -1278,13 +1292,11 @@ class DirectCacheCapacityTest(unittest.TestCase):
                 adapter.register_device_pools(pools)
         self.assertEqual(factory_fail.create_connector.call_count, 0)
 
-        # High-N boundary where N * (ceil(L / N) + 1) exceeds max(1024, 2 * L):
-        # L=0, N=2048 -> min_slots=max(1024, 2048*1)=2048 -> 1 MiB shard needs 2 GiB.
+        # A high rank count still preserves the complete domain budget.
         _, high_n, _ = self._register(
             [self._pool("kv", shard_bytes=1 << 20, capacity_pages=10)],
             store_config={
                 "cache_rank_capacity_gb": 1,
-                "cache_load_exclusive_buffer_number": 0,
             },
             identity={
                 "rank_replicated": True,
@@ -1342,6 +1354,8 @@ class DirectCacheCapacityTest(unittest.TestCase):
                 "rank_replicated": True,
                 "cache_local_rank_size": 4,
                 "tp_size": 4,
+                "context_tokens": 8192,
+                "step_tokens": 512,
             },
         )
         with (
@@ -1357,13 +1371,37 @@ class DirectCacheCapacityTest(unittest.TestCase):
                 adapter_zero.register_device_pools(pools)
         self.assertEqual(factory_fail.create_connector.call_count, 0)
 
+    def test_slot_bounds_only_load_is_mandatory(self):
+        pool = self._pool("kv", layers=(0, 1, 2, 3))
+        with self.assertLogs(adapter_module.logger, level="WARNING") as logs:
+            adapter, _, _ = self._register(
+                [pool],
+                identity={"step_tokens": 32768},
+                store_config={"cache_rank_capacity_gb": 1},
+            )
+        self.assertIn("8 Dump steps", " ".join(logs.output))
+        self.assertEqual(adapter._cache_slot_bounds(pool, 4), (512, 512 + 8 * 2048 * 4))
+        adapter._identity["layerwise_save"] = True
+        self.assertEqual(adapter._cache_slot_bounds(pool, 4), (512, 512 + 8 * 8192 * 4))
+        adapter._identity["window_tokens"] = 128
+        self.assertEqual(
+            adapter._cache_slot_bounds(replace(pool, source_pool="swa"), 4)[0], 8
+        )
+        for pipeline in ("Cache", "Cache|Empty"):
+            _, stores, _ = self._register(
+                [pool],
+                identity={"context_tokens": 1048576},
+                store_config={"cache_rank_capacity_gb": 1, "store_pipeline": pipeline},
+            )
+            self.assertEqual(stores["kv"]["cache_buffer_capacity_gb"], 4)
+
     def test_platform_defaults_legacy_keys_and_invalid_values(self):
         pool = [self._pool("kv", shard_bytes=4096, capacity_pages=100)]
         for family, expected_per_rank in (
             ("A2", 20),
             ("A3", 10),
             ("A5", 40),
-            ("CUDA", 20),
+            ("CUDA", 24),
             ("unknown", 20),
         ):
             for explicit_none in (False, True):

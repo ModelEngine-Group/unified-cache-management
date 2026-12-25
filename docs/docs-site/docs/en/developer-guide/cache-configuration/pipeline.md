@@ -50,10 +50,21 @@ a Store task timeout, not an HTTP request timeout.
 
 ## Budget host memory
 
-Cache Store requires enough space for at least
-`max(1024, 2 * cache_load_exclusive_buffer_number)` shards; the default exclusive
-buffer count is 1024. Initialization reports the minimum required GiB when the
-chosen capacity is too small.
+For pipelines that read from a backend, such as `Cache|Posix`, the vLLM KV
+connector and SGLang linker check whether each store can hold a single load
+for a maximum-length request. If the check fails, the error reports the
+minimum `cache_rank_capacity_gb`. Standalone `Cache` and `Cache|Empty` skip
+this check.
+
+The connectors also estimate space for eight steps of writes alongside the
+load, using `max_num_batched_tokens` for vLLM and `max_prefill_tokens` for
+SGLang. Insufficient headroom triggers a warning and startup continues. The
+estimate accounts for overlapping layer writes. Slow storage or concurrent
+requests can still cause delays.
+
+`cache_load_exclusive_buffer_number` defaults to zero. Cache2 divides an
+explicit reserve across local ranks, rounding up. Each rank must retain
+at least one slot for writes.
 
 vLLM computes the Cache2 budget from the per-rank capacity and the number of
 local workers in the store domain. Use `cache_rank_capacity_gb`

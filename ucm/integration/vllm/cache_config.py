@@ -4,13 +4,14 @@
 
 from typing import Any
 
+from ucm.integration.cache_slots import GIB, CacheSlots, ceil_div
 from ucm.integration.vllm.device import get_cache_device_family
 from ucm.logger import init_logger
 
 logger = init_logger(__name__)
 
 _EC_DEFAULT_GIB_PER_RANK = 3
-_DEFAULT_CAPACITY_GIB_PER_RANK = {"A2": 20, "A3": 10, "A5": 40, "CUDA": 20}
+_DEFAULT_CAPACITY_GIB_PER_RANK = {"A2": 20, "A3": 10, "A5": 40, "CUDA": 24}
 
 
 def configure_cache_capacity(
@@ -69,6 +70,49 @@ def configure_cache_capacity(
             rank_count,
             store,
             domain_capacity,
+        )
+
+
+def validate_cache_slots(
+    config: dict[str, Any],
+    slots: CacheSlots,
+    *,
+    store: str,
+    max_model_len: int,
+    step_tokens: int,
+    split_fa: bool = False,
+) -> None:
+    """Validate the final worker geometry, after alignment and store splitting."""
+    ranks = config["local_rank_size"]
+    shard = config["shard_size"]
+    available = config["cache_buffer_capacity_gb"] * GIB // shard // ranks
+    required, recommended = slots.bounds(config, ranks, config["block_size"] // shard)
+
+    def per_rank_gib(count: int) -> int:
+        gib = ceil_div(count * shard, GIB)
+        if split_fa:
+            # FA receives ceil(budget / 2), WA receives floor(budget / 2).
+            return max(2, 2 * gib - (1 if store == "FA" else 0))
+        return gib
+
+    if available < required:
+        raise ValueError(
+            f"Cache2 {store} capacity too small: slots_per_rank={available}, "
+            f"min_slots_per_rank={required}, max_model_len={max_model_len}, "
+            f"shard_size={shard}, local_rank_size={ranks}. "
+            f"Set cache_rank_capacity_gb to at least {per_rank_gib(required)} GiB "
+            f"for this store."
+        )
+    if available < recommended:
+        logger.warning_once(
+            "Cache2 %s has %d slots/rank, below the recommended %d for Load plus "
+            "8 Dump steps (max_num_batched_tokens=%d). Slow writes may delay Load. "
+            "Consider cache_rank_capacity_gb=%d GiB or higher.",
+            store,
+            available,
+            recommended,
+            step_tokens,
+            per_rank_gib(recommended),
         )
 
 

@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 from types import ModuleType
 from types import SimpleNamespace as NS
-from typing import Optional
+from typing import Any, Optional
 from unittest.mock import Mock
 
 import pytest
@@ -32,8 +32,13 @@ def load_cpu_module(relative_path, **bindings):
     return module
 
 
+slot_module = load_cpu_module("ucm/integration/cache_slots.py")
 cache_config = load_cpu_module(
-    "ucm/integration/vllm/cache_config.py", get_cache_device_family=lambda: "unknown"
+    "ucm/integration/vllm/cache_config.py",
+    get_cache_device_family=lambda: "unknown",
+    GIB=slot_module.GIB,
+    CacheSlots=slot_module.CacheSlots,
+    ceil_div=slot_module.ceil_div,
 )
 
 
@@ -206,7 +211,7 @@ def vllm_config(*, is_moe=True, **parallel_kwargs):
         ("A2", 8, 160),
         ("A3", 16, 160),
         ("A5", 8, 320),
-        ("CUDA", 8, 160),
+        ("CUDA", 8, 192),
         ("unknown", 4, 80),
     ],
 )
@@ -238,6 +243,111 @@ def test_cache_capacity_uses_device_default_and_warns_on_old_key(
     cache_config.configure_cache_capacity(clean_config)
     assert clean_config["cache_buffer_capacity_gb"] == capacity
     cache_config.logger.warning_once.assert_not_called()
+
+
+@pytest.fixture(scope="module")
+def slot_connector():
+    def methods(file, cls_name, names):
+        path = ROOT / "ucm/integration/vllm" / file
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        cls = next(n for n in tree.body if getattr(n, "name", "") == cls_name)
+        selected = [n for n in cls.body if getattr(n, "name", "") in names]
+        namespace = dict(
+            Any=Any,
+            Optional=Optional,
+            CacheSlots=slot_module.CacheSlots,
+            ceil_div=slot_module.ceil_div,
+            validate_cache_slots=cache_config.validate_cache_slots,
+            block_size_from_kv_cache_spec=lambda spec, _: spec.block_size,
+        )
+        exec(
+            compile(ast.Module(body=selected, type_ignores=[]), str(path), "exec"),
+            namespace,
+        )
+        return {name: namespace[name] for name in names}
+
+    direct = methods(
+        "ucm_connector.py",
+        "UCMDirectConnector",
+        {"_cache_slots", "_validate_cache_capacity", "get_block_size"},
+    )
+    hla = methods(
+        "hla_connector.py", "UCMHybridLinearAttentionConnector", {"_cache_slots"}
+    )
+    direct["hla_slots"] = hla["_cache_slots"]
+    return type("SlotConnector", (), direct)
+
+
+@pytest.mark.parametrize(
+    "capacity,step,error,warning",
+    [
+        (20, 8192, True, False),
+        (23, 8192, False, True),
+        (24, 8192, False, False),
+        (24, 16384, False, True),
+    ],
+)
+def test_minimax_slot_thresholds(slot_connector, capacity, step, error, warning):
+    worker = slot_connector()
+    worker.is_mla = worker._is_kv_consumer = False
+    worker.block_size, worker.blocks_per_chunk = 128, 1
+    worker._vllm_config = NS(
+        model_config=NS(max_model_len=1048576),
+        scheduler_config=NS(max_num_batched_tokens=step),
+    )
+    config = dict(
+        store_pipeline="Cache|Posix",
+        device_id=0,
+        local_rank_size=8,
+        cache_rank_capacity_gb=capacity,
+        shard_size=2949120,
+        block_size=2949120,
+    )
+    cache_config.configure_cache_capacity(config)
+    if error:
+        with pytest.raises(ValueError, match="7281.*8192.*at least 23 GiB"):
+            worker._validate_cache_capacity("UcmPipelineStore", config, None)
+    else:
+        worker._validate_cache_capacity("UcmPipelineStore", config, None)
+    assert cache_config.logger.warning_once.called is warning
+
+
+def test_slot_load_sharing_and_state_groups(slot_connector):
+    worker = slot_connector()
+    worker.is_mla = True
+    worker.block_size, worker.blocks_per_chunk, worker.cp_world_size = 128, 1, 1
+    assert worker._cache_slots(1048576, 8192, 8, "KV").load == 1024
+    assert worker._cache_slots(1048576, 8192, 8, "FA").load == 1024
+    assert worker._cache_slots(1048576, 8192, 8, "WA").load == 1
+    worker.cp_world_size = 2
+    worker.block_size = 256
+    assert worker._cache_slots(1048576, 8192, 8, "KV").load == 4096
+    worker.blocks_per_chunk = 2
+    assert worker._cache_slots(1048577, 8192, 8, "KV").load == 2049
+
+    worker.dcp_world_size = worker.blocks_per_chunk = 1
+    worker._vllm_config = NS()
+    worker._kv_cache_config = NS(
+        kv_cache_groups=[NS(kv_cache_spec=NS(block_size=128))] * 4
+    )
+    worker._owned_group_ids, worker._state_group_ids = {0, 1, 2}, {2, 3}
+    worker.use_layerwise = False
+    assert worker.hla_slots(1048576, 8192, 8, "KV").load == 2048
+    worker.is_mla = False
+    assert worker.hla_slots(1048576, 8192, 8, "KV").load == 16385
+    worker.use_layerwise = True
+    assert worker.hla_slots(1048576, 8192, 8, "KV").load == 8192
+
+
+def test_slot_budget_reserve_memory_only_and_layerwise():
+    slots = slot_module.CacheSlots(256, 256)
+    cfg = {"store_pipeline": "Cache|Posix"}
+    assert slots.bounds(cfg, 4) == (256, 2304)
+    assert slots.bounds(cfg, 4, 64) == (256, 256 + 2048 * 64)
+    cfg["cache_load_exclusive_buffer_number"] = 1025
+    assert slots.bounds(cfg, 4)[0] == 258
+    for pipeline in ("Cache", "Cache|Empty"):
+        assert slots.bounds({"store_pipeline": pipeline}, 4) == (1, 1)
 
 
 def test_cache_capacity_depends_on_domain_workers():

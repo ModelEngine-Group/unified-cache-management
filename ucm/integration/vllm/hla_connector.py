@@ -24,6 +24,7 @@ from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
 from vllm.v1.request import RequestStatus
 
+from ucm.integration.cache_slots import CacheSlots, ceil_div
 from ucm.integration.vllm.cache_config import (
     cache_stage_rank_count,
     configure_cache_capacity,
@@ -4220,6 +4221,36 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             mla_groups + kda_groups,
         )
 
+    def _cache_slots(
+        self, length: int, step: int, ranks: int, store: str
+    ) -> CacheSlots:
+        # Direct combines local attention groups. Layerwise submits one group
+        # per transfer. Two HBM destinations for a checkpoint share one key.
+        groups = self._kv_cache_config.kv_cache_groups
+        states = self._owned_group_ids & self._state_group_ids
+        blocks = [
+            block_size_from_kv_cache_spec(groups[gid].kv_cache_spec, self._vllm_config)
+            * self.blocks_per_chunk
+            for gid in self._owned_group_ids - states
+        ]
+        fillers = ranks if self.is_mla and self.dcp_world_size == 1 else 1
+
+        def attention(tokens: int) -> int:
+            pages = [ceil_div(tokens, block) for block in blocks]
+            count = max(pages, default=0) if self.use_layerwise else sum(pages)
+            return ceil_div(count, fillers)
+
+        # MLA state and attention are separate tasks, as are layerwise groups.
+        # Only Direct non-MLA combines them in one Load.
+        load = attention(length)
+        if self.use_layerwise:
+            load = max(load, int(bool(states)))
+        elif self.is_mla:
+            load = max(load, len(states))
+        else:
+            load += len(states)
+        return CacheSlots(load, attention(step) + len(states))
+
     def _create_store(
         self,
         kv_cache_layout: Optional[KVCacheLayout],
@@ -4283,6 +4314,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                     config["shard_size"],
                     config["block_size"],
                 )
+            self._validate_cache_capacity(name, config, module_path)
             self._store_block_size = gc_block_size
             if not getattr(self, "_is_pp", False):
                 self._publish_block_size(gc_block_size)
