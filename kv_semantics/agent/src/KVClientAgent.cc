@@ -119,4 +119,10 @@ int KVClientAgent::stop_view_refresh()
     return private_impl->impl->stop_view_refresh();
 }
 
+void KVClientAgent::shutdown()
+{
+    if (!private_impl || !private_impl->impl) { return; }
+    private_impl->impl->shutdown();
+}
+
 }  // namespace agent
