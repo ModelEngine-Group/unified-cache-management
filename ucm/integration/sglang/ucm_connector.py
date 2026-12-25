@@ -514,6 +514,10 @@ class SglangUcmConnector:
                 pending.callback(store.wait, task)
             io.submitted = True
 
+    def _log_load_failure(self, pool):
+        log = getattr(self, "_log_hicache_load_failure", None)
+        return log is not None and log(pool)
+
     def batch_io_v2(
         self, transfers: List["PoolTransfer"], is_set: bool
     ) -> Dict[str, List[bool]]:
@@ -545,12 +549,13 @@ class SglangUcmConnector:
                         stores, encoded, [0] * len(keys), page_ptrs, is_set, io
                     )
             except RuntimeError as exc:
-                logger.error(
-                    "UnifiedCache %s failed for pool %s: %s",
-                    "dump" if is_set else "load",
-                    transfer.name,
-                    exc,
-                )
+                if is_set or not self._log_load_failure(transfer.name):
+                    logger.error(
+                        "UnifiedCache %s failed for pool %s: %s",
+                        "dump" if is_set else "load",
+                        transfer.name,
+                        exc,
+                    )
                 page_results = [False] * len(keys)
             results[transfer.name] = page_results
         return results
@@ -597,12 +602,13 @@ class SglangUcmConnector:
             ) as io:
                 self._pool_io([store], encoded, [0] * len(keys), pointers, is_set, io)
         except RuntimeError as exc:
-            logger.error(
-                "UnifiedCache %s failed for flattened pool %s: %s",
-                "dump" if is_set else "load",
-                transfer.name,
-                exc,
-            )
+            if is_set or not self._log_load_failure(transfer.name):
+                logger.error(
+                    "UnifiedCache %s failed for flattened pool %s: %s",
+                    "dump" if is_set else "load",
+                    transfer.name,
+                    exc,
+                )
             return [False] * len(keys)
 
         if not is_set:
@@ -780,10 +786,12 @@ class SglangUcmConnector:
             try:
                 self._pool_io(stores, key_list, shard_index_list, ptr_list, False, io)
             except RuntimeError as e:
+                logged = self._log_load_failure("kv")
                 if not io.submitted and self.split_sizes is None:
                     raise
                 io.failed = True
-                logger.error(f"UnifiedCache load KVCache failed: {e}")
+                if not logged:
+                    logger.error(f"UnifiedCache load KVCache failed: {e}")
                 return [False] * len(keys)
 
         return [True] * len(keys)

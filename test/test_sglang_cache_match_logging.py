@@ -1,7 +1,9 @@
 """Post-match logging preserves results and observes synchronized token counts."""
 
 import logging
+import sys
 import types
+from contextvars import ContextVar
 from functools import wraps
 from unittest.mock import Mock
 
@@ -34,9 +36,10 @@ def setup_patch(caplog):
         )
     )
     module = load_source(
-        "ucm/integration/sglang/patch/cache_match_logging.py",
+        "ucm/integration/sglang/patch/cache_logging.py",
         importlib=types.SimpleNamespace(import_module=importer),
         wraps=wraps,
+        ContextVar=ContextVar,
     )
     module.logger.warning_once = Mock()
     caplog.set_level(logging.INFO, logger=module.logger.name)
@@ -254,3 +257,155 @@ def test_missing_wrapper_skips_install(setup_patch, caplog):
     module.importlib.import_module.return_value = types.SimpleNamespace()
     module.install_cache_match_logging()
     assert "cache-match logging skipped" in caplog.text
+
+
+@pytest.fixture
+def hicache_hooks(caplog, monkeypatch):
+    class Batch:
+        def prepare_for_extend(self):
+            return self.reqs
+
+    class Controller:
+        dp_rank = 2
+
+        def _page_transfer(self, operation):
+            return operation.read()
+
+        def _storage_hit_query(self, operation):
+            return operation.lookup()
+
+    class Hybrid(Controller):
+        def _page_transfer(self, operation):
+            return super()._page_transfer(operation)
+
+        def _storage_hit_query(self, operation, pp_rank=None):
+            return operation.lookup(pp_rank)
+
+    modules = {
+        "sglang.srt.managers.schedule_batch": types.SimpleNamespace(
+            ScheduleBatch=Batch
+        ),
+        "sglang.srt.managers.cache_controller": types.SimpleNamespace(
+            HiCacheController=Controller
+        ),
+        "sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller": types.SimpleNamespace(
+            HybridCacheController=Hybrid
+        ),
+    }
+
+    class Connector:
+        @classmethod
+        def from_hicache(cls, storage_config, pool):
+            connector = cls()
+            connector.tp_rank = storage_config.tp_rank
+            connector.pp_rank = 0
+            return connector
+
+    module = types.SimpleNamespace(
+        SglangUcmConnector=Connector,
+        get_parallel=lambda: types.SimpleNamespace(dp_rank=1),
+    )
+    mod = load_source(
+        "ucm/integration/sglang/patch/cache_logging.py",
+        sys=sys,
+        importlib=types.SimpleNamespace(import_module=Mock(return_value=module)),
+        ContextVar=ContextVar,
+    )
+    caplog.set_level(logging.INFO, logger=mod.logger.name)
+    mod.install_hicache_logging()
+    installed = Connector.from_hicache.__func__
+    mod.install_hicache_logging()
+    assert Connector.from_hicache.__func__ is installed
+    # The scheduler and controller may load after the patch entry point runs.
+    for name, target in modules.items():
+        monkeypatch.setitem(sys.modules, name, target)
+    connector = Connector.from_hicache(
+        storage_config=types.SimpleNamespace(tp_rank=0), pool=None
+    )
+    controller = Hybrid()
+    controller.storage_backend = types.SimpleNamespace(connector=connector)
+    batch = Batch()
+    batch.tree_cache = types.SimpleNamespace(cache_controller=controller)
+    return mod, controller, batch
+
+
+def test_match_once_per_request_after_breakdown(hicache_hooks, caplog):
+    _, _, batch = hicache_hooks
+    req = types.SimpleNamespace(
+        rid="r",
+        origin_input_ids=range(200),
+        cached_tokens_device=64,
+        cached_tokens_host=32,
+        cached_tokens_storage=16,
+        _cache_breakdown_computed=False,
+    )
+    batch.reqs = [req]
+    batch.prepare_for_extend()
+    assert not caplog.records
+    req._cache_breakdown_computed = True
+    assert batch.prepare_for_extend() is batch.reqs
+    req.cached_tokens_device = 112
+    batch.prepare_for_extend()
+    assert caplog.messages == [
+        "[dp_rank=1 attn_dp_rank=2 tp_rank=0] [CacheMatch] request_id=r "
+        "total_tokens=200 hit_hbm_tokens=64 hit_external_tokens=16 hit_host_tokens=32"
+    ]
+
+
+@pytest.mark.parametrize("propagate", [True, False])
+def test_hybrid_load_failure_keeps_result_and_clears_request(
+    hicache_hooks, caplog, propagate
+):
+    _, controller, _ = hicache_hooks
+
+    def read():
+        try:
+            raise RuntimeError("wait failed")
+        except RuntimeError:
+            assert controller.storage_backend.connector._log_hicache_load_failure("kv")
+            if propagate:
+                raise
+            return [False]
+
+    op = types.SimpleNamespace(request_id="a", read=read)
+    if propagate:
+        with pytest.raises(RuntimeError, match="wait failed"):
+            controller._page_transfer(op)
+    else:
+        assert controller._page_transfer(op) == [False]
+    assert not controller.storage_backend.connector._log_hicache_load_failure("kv")
+    assert len(caplog.records) == 1
+    assert "[CacheLoad] load_failed request_id=a pool=kv" in caplog.messages[0]
+    assert caplog.records[0].exc_info
+
+
+def test_lookup_preserves_version_specific_arguments_and_errors(hicache_hooks, caplog):
+    _, controller, _ = hicache_hooks
+    op = types.SimpleNamespace(
+        request_id="b", lookup=Mock(side_effect=RuntimeError("lookup"))
+    )
+    with pytest.raises(RuntimeError, match="lookup"):
+        controller._storage_hit_query(op, pp_rank=3)
+    op.lookup.assert_called_once_with(3)
+    assert "[CacheLookup] lookup_failed request_id=b" in caplog.messages[0]
+
+
+def test_skip_other_ranks_and_backends(hicache_hooks, caplog):
+    _, controller, batch = hicache_hooks
+    connector_cls = type(controller.storage_backend.connector)
+    controller.storage_backend.connector = connector_cls.from_hicache(
+        types.SimpleNamespace(tp_rank=1, dp_rank=1), None
+    )
+    batch.reqs = [
+        types.SimpleNamespace(
+            rid="r",
+            origin_input_ids=[],
+            cached_tokens_device=0,
+            cached_tokens_host=0,
+            cached_tokens_storage=0,
+        )
+    ]
+    batch.prepare_for_extend()
+    controller.storage_backend = object()
+    batch.prepare_for_extend()
+    assert not caplog.records
