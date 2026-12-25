@@ -2612,6 +2612,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         ] = None
         self._dump_tasks: list[DumpBatchTask] = []
         self._step_dumped_req_ids: set[str] = set()
+        self._step_dumped_state: bool = False
         self._dumped_layers: set[str] = set()
         # One submission per (group, pair): e.g. GLM's MLA layer and indexer
         # layer share a repeating-unit pair and would dump identical bytes.
@@ -4496,6 +4497,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         step_dumped = getattr(self, "_step_dumped_req_ids", None)
         if step_dumped is not None:
             step_dumped.clear()
+        self._step_dumped_state = False
         self._dump_plan = None
         self._dumped_layers.clear()
         self._dumped_group_slots.clear()
@@ -5635,6 +5637,9 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
             step_dumped = getattr(self, "_step_dumped_req_ids", None)
             if step_dumped is not None:
                 step_dumped.update(dump_request_ids)
+            state_gids = getattr(self, "_state_group_ids", None)
+            if state_gids is None or gid in state_gids:
+                self._step_dumped_state = True
             self._dumped_group_slots.add(pair_key)
         except Exception as e:
             if event_handle and not is_shared_event and self.device is not None:
@@ -5952,6 +5957,10 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
                 self._save_bytes_total = 0
             if getattr(self, "_dump_tasks", None):
                 self._dump_tasks.clear()
+            step_dumped = getattr(self, "_step_dumped_req_ids", None)
+            if step_dumped is not None:
+                step_dumped.clear()
+            self._step_dumped_state = False
             self._dump_plan = None
             if getattr(self, "_dumped_layers", None):
                 self._dumped_layers.clear()
@@ -6013,7 +6022,7 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
             dump_request_ids = ()
         state_gids = getattr(self, "_state_group_ids", None)
         scoped_group_ids = self._dump_plan[2] if self._dump_plan is not None else ()
-        has_state_dumps = (
+        has_state_dumps = getattr(self, "_step_dumped_state", False) or (
             any(gid in state_gids for gid in scoped_group_ids)
             if state_gids is not None
             else True
@@ -6041,6 +6050,7 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
         self._dump_tasks.clear()
         if step_dumped is not None:
             step_dumped.clear()
+        self._step_dumped_state = False
         self._dump_plan = None
         self._dumped_layers.clear()
         self._dumped_group_slots.clear()
