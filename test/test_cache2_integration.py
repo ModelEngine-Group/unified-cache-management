@@ -309,6 +309,13 @@ def test_minimax_slot_thresholds(slot_connector, capacity, step, warning, sugges
     )
     prefix = cache_config.configure_cache_capacity(config)
     worker._validate_cache_capacity("UcmPipelineStore", config, None, prefix)
+    hint = config["cache_registration_hint"]
+    assert "longest Load=23 GiB/rank" in hint
+    if step is None:
+        assert "recommended" not in hint
+    else:
+        target = 26 if step == 16384 else 24
+        assert f"recommended (Load + 8 Dump steps)={target} GiB/rank" in hint
     cache_config.logger.info.assert_called_once()
     fmt, *args = cache_config.logger.info.call_args.args
     assert fmt % tuple(args) == (
@@ -345,6 +352,30 @@ def test_slot_physical_floor_is_independent_of_context(pipeline):
     config["cache_load_exclusive_buffer_number"] = 4092
     assert cache_config.validate_cache_slots(config, slots, **kwargs) == (1024, 1024)
     assert cache_config.logger.warning_once.called is (pipeline == "Cache|Posix")
+    assert ("cache_registration_hint" in config) is (pipeline == "Cache|Posix")
+
+
+@pytest.mark.parametrize("store,load,target", [("FA", 5, 7), ("WA", 6, 8)])
+def test_slot_registration_hint_uses_unsplit_rank_budget(store, load, target):
+    config = dict(
+        store_pipeline="Cache|Posix",
+        local_rank_size=4,
+        cache_buffer_capacity_gb=32,
+        shard_size=1 << 20,
+        block_size=1 << 20,
+    )
+    cache_config.validate_cache_slots(
+        config,
+        slot_module.CacheSlots(3072, 128),
+        store=store,
+        max_model_len=393216,
+        step_tokens=16384,
+        split_fa=True,
+    )
+    hint = config["cache_registration_hint"]
+    assert f"{store} only" in hint
+    assert f"longest Load={load} GiB/rank" in hint
+    assert f"recommended (Load + 8 Dump steps)={target} GiB/rank" in hint
 
 
 def test_slot_load_sharing_and_state_groups(slot_connector):

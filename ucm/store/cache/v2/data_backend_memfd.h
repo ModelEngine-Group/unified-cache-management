@@ -61,6 +61,7 @@ class MemfdDataBackend : public DataBackend {
     };
 
     std::string domainId_{};
+    std::string registrationHint_{};
     std::vector<Segment> segments_{};
     size_t rankStride_{0}; /* base-page minimum; each MemFd stores its actual mapped size */
     size_t ownerRank_{0};

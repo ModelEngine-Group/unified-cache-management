@@ -57,6 +57,7 @@ struct Config {
     size_t blockSize{0};
     size_t bufferCapacity{160ULL << 30};
     size_t loadExclusiveBufferNumber{0};
+    std::string registrationHint{};  // Connector estimates for diagnostics only.
     size_t waitingQueueDepth{8192};
     size_t runningQueueDepth{524288};
     size_t timeoutMs{30000};
@@ -114,6 +115,7 @@ struct Config {
         dict.GetNumber("cache_buffer_capacity_gb", bufferCapacityGb);
         if (bufferCapacityGb != 0) { config.bufferCapacity = bufferCapacityGb << 30; }
         dict.GetNumber("cache_load_exclusive_buffer_number", config.loadExclusiveBufferNumber);
+        dict.Get("cache_registration_hint", config.registrationHint);
         dict.GetNumber("waiting_queue_depth", config.waitingQueueDepth);
         dict.GetNumber("running_queue_depth", config.runningQueueDepth);
         dict.GetNumber("timeout_ms", config.timeoutMs);

@@ -1163,6 +1163,12 @@ class DirectCacheCapacityTest(unittest.TestCase):
             self.assertEqual(cfg["local_rank_size"], 4)
             self.assertNotIn("cache_rank_capacity_gb", cfg)
             self.assertGreater(cfg["cache_buffer_capacity_gb"], 0)
+            # 2 GiB/group for Load, plus 2 GiB/group for eight Dump steps.
+            # The smallest groups get 1/8 of the extra budget, so 16 GiB
+            # extra covers all groups. (8 + 16) / 4 = 6 GiB per rank.
+            hint = cfg["cache_registration_hint"]
+            self.assertIn("longest Load=2 GiB/rank", hint)
+            self.assertIn("recommended (Load + 8 Dump steps)=6 GiB/rank", hint)
 
         joined = "\n".join(logs.output)
         for line in (
@@ -1464,6 +1470,7 @@ class DirectCacheCapacityTest(unittest.TestCase):
                 store_config={"cache_rank_capacity_gb": 1, "store_pipeline": pipeline},
             )
             self.assertEqual(stores["kv"]["cache_buffer_capacity_gb"], 4)
+            self.assertNotIn("cache_registration_hint", stores["kv"])
 
     def test_memory_only_skips_missing_sizing_hints_and_swa_window_warnings(self):
         pool = replace(self._pool("swa"), source_pool="swa")

@@ -40,6 +40,8 @@ persist_token_threshold: 0
 
 `cache_load_exclusive_buffer_number` 默认为 0。显式设置后，Cache2 将该域的预留数按本机 rank 数向上取整分摊，每个 Store 的每个 rank 必须至少保留一个可供 Dump 使用的公共槽位，否则启动报错。日志中的 `min_slots_per_rank` 表示包含预留在内的这个物理下限。
 
+遇到 `memfd host register failed` 时，可参考日志中的单卡容量估算值调整 `cache_rank_capacity_gb`。若当前值较大，可先降到 `recommended`（一次最长 Load 加 8 步 Dump），再根据长请求需求决定是否继续降到 `longest Load`。估算值取决于模型和调度参数，不能保证设备注册成功。FA 和 WA 各自给出满足本 Store 需求的单卡总预算，两个 Store 都要满足时取较大值。
+
 vLLM 按每 rank 容量和本机 store 域的 worker 数计算 Cache2 预算。可通过 `cache_rank_capacity_gb` 覆盖设备默认值。为 Cache2 memfd 缓冲及模型分配预留足够的主机内存。
 
 ## 存储容量与健康检查

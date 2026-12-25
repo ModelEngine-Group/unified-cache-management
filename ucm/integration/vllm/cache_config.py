@@ -98,6 +98,12 @@ def validate_cache_slots(
             f"Set cache_rank_capacity_gb to at least {per_rank_gib(bounds.minimum)} GiB "
             f"for this store."
         )
+    if bounds.load:
+        config["cache_registration_hint"] = slots.registration_hint(
+            f"{store} only" if split_fa else store,
+            per_rank_gib(max(bounds.minimum, bounds.load)),
+            per_rank_gib(bounds.recommended) if step_tokens > 0 else None,
+        )
     if available < bounds.load:
         logger.warning_once(
             "Cache2 %s has %d slots/rank, below the estimated %d for a single Load "

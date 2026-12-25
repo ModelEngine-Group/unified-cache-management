@@ -68,6 +68,14 @@ explicit reserve across local ranks, rounding up. Each rank must retain
 at least one shared slot for writes in each store, or startup fails. The
 logged `min_slots_per_rank` includes the reserve and this shared slot.
 
+If `memfd host register failed` includes per-rank estimates, use them to
+adjust `cache_rank_capacity_gb`. If the current value is higher, try
+`recommended` (one maximum-length load plus eight write steps) first.
+Reducing it further to `longest Load` leaves less room for concurrent writes.
+These estimates depend on the workload and cannot guarantee successful
+registration. FA and WA each report the total per-rank budget needed for
+that store. Use the larger estimate to cover both.
+
 vLLM computes the Cache2 budget from the per-rank capacity and the number of
 local workers in the store domain. Use `cache_rank_capacity_gb`
 to override the device default. Allow host memory for the Cache2 memfd buffer
