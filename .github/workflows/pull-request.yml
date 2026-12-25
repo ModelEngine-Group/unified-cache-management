@@ -617,7 +617,7 @@ jobs:
   test-model-check-a2-npu:
     timeout-minutes: 120
     runs-on: [self-hosted, npu, a2]
-    needs: [pre-check, test-model-check-a2-cpu]
+    needs: [pre-check]
     if: >-
       always() &&
       needs.pre-check.outputs.code_changed == 'true' &&
