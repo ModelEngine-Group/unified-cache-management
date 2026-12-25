@@ -545,10 +545,7 @@ void Scheduler::Shutdown()
     // 全部任务已等待完成，先注销请求内存再关闭 kv client
     if (client_ != nullptr) {
         std::string err;
-        std::vector<kv::MRHandle> handles;
-        handles.reserve(registered_.size());
-        for (const auto &item : registered_) { handles.emplace_back(item.handle); }
-        if (!client_->UnregisterRegions(handles, err)) {
+        if (!client_->UnregisterRegions(registered_, err)) {
             LOG_WARN("Scheduler: request memory unregister failed: {}", err);
         } else {
             registered_.clear();  // 凭证已失效，清空防误用

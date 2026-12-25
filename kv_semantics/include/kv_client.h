@@ -38,14 +38,6 @@ public:
 
     // Initializes routing, transports, and workers from the supplied configuration.
     virtual Status Init(const KvClientConfig& config) = 0;
-    // Initialization from a default file and an override file is currently unsupported.
-    virtual Status Init(const std::string& defaultConfig, const std::string& mergeConfig)
-    {
-        (void)defaultConfig;
-        (void)mergeConfig;
-        return Status::Error(StatusCode::UNSUPPORTED,
-                             "initialization from a default and override file is not supported");
-    }
     // Stops accepting requests, drains pending tasks, and releases client resources.
     virtual Status Shutdown() = 0;
 
@@ -73,14 +65,18 @@ public:
     virtual bool Check(TaskId taskId) = 0;
     // Waits for the result and consumes the task even on timeout; zero uses the default timeout.
     virtual Status Wait(TaskId taskId, std::uint64_t timeoutMs, TaskResult& result) = 0;
+    // Retrieves results in input order without waiting and consumes only completed tasks.
+    // Only one thread may call Wait or GetFinished for a given task ID.
+    virtual Status GetFinished(const std::vector<TaskId>& taskIds,
+                               std::vector<TaskResult>& results) = 0;
 
     // Registers memory regions and returns the handles and tokens needed for IO.
     virtual Status RegisterRegions(const std::vector<MemoryRegion>& regions,
                                    std::vector<RegisteredMemory>& registeredRegions) = 0;
-    // Unregisters the supplied memory handles without waiting for tasks that reference them.
-    // Handles referenced by queued or in-flight tasks must remain registered until those tasks
+    // Unregisters the regions returned by RegisterRegions without waiting for pending IO.
+    // Regions referenced by queued or in-flight tasks must remain registered until those tasks
     // complete.
-    virtual Status UnregisterRegions(const std::vector<MRHandle>& handles) = 0;
+    virtual Status UnregisterRegions(const std::vector<RegisteredMemory>& registeredRegions) = 0;
 };
 
 // Creates a client wired to the default transport and provider factories.

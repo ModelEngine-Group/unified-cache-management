@@ -72,14 +72,15 @@ bool KvClientUtil::RegisterRegions(const std::vector<kv::MemoryRegion> &regions,
     return true;
 }
 
-bool KvClientUtil::UnregisterRegions(const std::vector<kv::MRHandle> &handles, std::string &err)
+bool KvClientUtil::UnregisterRegions(const std::vector<kv::RegisteredMemory> &regions,
+                                     std::string &err)
 {
-    if (handles.empty()) { return true; }
+    if (regions.empty()) { return true; }
     if (!initialized_) {
         err = "kv client not initialized";
         return false;
     }
-    kv::Status status = client_->UnregisterRegions(handles);
+    kv::Status status = client_->UnregisterRegions(regions);
     if (!status.ok()) {
         err = "unregister memory regions failed: " + status.message;
         return false;

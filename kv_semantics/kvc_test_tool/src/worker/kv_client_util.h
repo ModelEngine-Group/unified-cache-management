@@ -39,7 +39,7 @@ public:
     bool RegisterRegions(const std::vector<kv::MemoryRegion> &regions,
                          std::vector<kv::RegisteredMemory> &registered,
                          std::string &err);  // 成功后逐项对应
-    bool UnregisterRegions(const std::vector<kv::MRHandle> &handles,
+    bool UnregisterRegions(const std::vector<kv::RegisteredMemory> &regions,
                            std::string &err);  // 在途任务引用的区域须先等任务完成
 
     bool StoreAsync(const std::string &kvns, const std::vector<kv::KVBuffer> &entries,

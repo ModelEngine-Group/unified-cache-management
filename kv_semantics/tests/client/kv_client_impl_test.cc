@@ -245,7 +245,7 @@ public:
                 keys[index].keyBytes == *MakeCacheKey("k15").TryGetBinaryKey() ||
                 keys[index].keyBytes == *MakeCacheKey("k25").TryGetBinaryKey());
         }
-        result.prefixHitKeys = 0;
+        result.matchedKeyCount = 0;
         return Status::OK();
     }
 
@@ -820,7 +820,7 @@ TEST(KvClientImplTest, Input_EmptyQueryReturnsEmptyResult)
 
     EXPECT_TRUE(status.ok()) << status.message;
     EXPECT_TRUE(result.exists.empty());
-    EXPECT_EQ(result.prefixHitKeys, std::uint32_t{0});
+    EXPECT_EQ(result.matchedKeyCount, std::uint32_t{0});
     EXPECT_TRUE(state->queryCalls.empty());
 }
 
@@ -1225,7 +1225,7 @@ TEST(KvClientImplTest, Query_PerKeyKeepsOriginalOrder)
 
     EXPECT_TRUE(status.ok()) << status.message;
     EXPECT_EQ(result.exists, std::vector<std::uint8_t>({0, 1, 1}));
-    EXPECT_EQ(result.prefixHitKeys, std::uint32_t{0});
+    EXPECT_EQ(result.matchedKeyCount, std::uint32_t{0});
     ExpectSameAsuSet(state->queryCalls, {10, 20});
 }
 
@@ -1284,7 +1284,7 @@ TEST(KvClientImplTest, Query_PerKeyResultSizeMismatchReturnsPartialFailed)
         Status RunQuery(BatchView<ResolvedCacheKey>, QueryResult& result) override
         {
             result.exists.clear();
-            result.prefixHitKeys = 0;
+            result.matchedKeyCount = 0;
             return Status::OK();
         }
     };
@@ -1314,7 +1314,7 @@ TEST(KvClientImplTest, Query_ComputesPrefixInOriginalKeyOrder)
 
     EXPECT_TRUE(status.ok()) << status.message;
     EXPECT_EQ(result.exists, std::vector<std::uint8_t>({1, 1, 0}));
-    EXPECT_EQ(result.prefixHitKeys, std::uint32_t{2});
+    EXPECT_EQ(result.matchedKeyCount, std::uint32_t{2});
     ExpectSameAsuSet(state->queryCalls, {10, 20});
 }
 
@@ -1768,7 +1768,7 @@ TEST(KvClientImplTest, MemoryRegister_UnregisterFailureIncludesAsuContext)
     ASSERT_EQ(registeredRegions.size(), std::size_t{1});
     state->failUnregister = true;
 
-    auto status = client->UnregisterRegions({registeredRegions[0].handle});
+    auto status = client->UnregisterRegions({registeredRegions[0]});
 
     EXPECT_EQ(status.code, StatusCode::IO_ERROR);
     EXPECT_NE(status.message.find("handle_count=1"), std::string::npos);
@@ -1784,7 +1784,7 @@ TEST(KvClientImplTest, MemoryRegister_UnregisterReleasesBoundProvidersBeforeOwne
     ASSERT_TRUE(client->RegisterRegions({MemoryRegion{}}, registeredRegions).ok());
     state->unregisterCalls.clear();
 
-    const auto status = client->UnregisterRegions({registeredRegions[0].handle});
+    const auto status = client->UnregisterRegions({registeredRegions[0]});
 
     EXPECT_TRUE(status.ok()) << status.message;
     EXPECT_EQ(state->unregisterCalls, std::vector<NodeId>({30, 20, 10, 10}));
@@ -1809,7 +1809,7 @@ TEST(KvClientImplTest, MemoryRegister_UnregisterRemovesCachedResourceBeforeFutur
     ASSERT_TRUE(status.ok()) << status.message;
     ASSERT_EQ(results.size(), std::size_t{1});
 
-    status = client->UnregisterRegions({results[0].handle});
+    status = client->UnregisterRegions({results[0]});
     ASSERT_TRUE(status.ok()) << status.message;
     state->providerBindCalls.clear();
 

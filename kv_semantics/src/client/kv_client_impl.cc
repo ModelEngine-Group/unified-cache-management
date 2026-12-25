@@ -250,7 +250,10 @@ Status KvClientImpl::Shutdown()
 Status KvClientImpl::QueryAsync(std::string kvns, const std::vector<CacheKey>& keys, TaskId& taskId,
                                 const IoContext& options, QueryMode queryMode)
 {
-    (void)queryMode;  // ASU transport routes every query mode the same way today.
+    if (queryMode == QueryMode::REVERSED) {
+        taskId = kInvalidTaskId;
+        return Status::Error(StatusCode::UNSUPPORTED, "suffix matching is not supported");
+    }
     auto status = SubmitAsync(AsuOpType::QUERY, kvns, keys, taskId, options);
     RecordSubmit(AsuOpType::QUERY, keys.size(), status);
     if (IsRefreshNeeded(status)) { RequestBackgroundRefresh(); }
@@ -319,6 +322,22 @@ Status KvClientImpl::Wait(TaskId taskId, std::uint64_t timeoutMs, TaskResult& re
         RequestBackgroundRefresh();
     }
     return status;
+}
+
+Status KvClientImpl::GetFinished(const std::vector<TaskId>& taskIds,
+                                 std::vector<TaskResult>& results)
+{
+    results.clear();
+    results.reserve(taskIds.size());
+    for (auto taskId : taskIds) {
+        auto& result = results.emplace_back();
+        if (!Check(taskId)) {
+            result.status.code = StatusCode::IN_PROGRESS;
+        } else if (auto status = Wait(taskId, 0, result); !status.ok()) {
+            result.status = status;
+        }
+    }
+    return Status::OK();
 }
 
 Status KvClientImpl::RegisterRegions(const std::vector<MemoryRegion>& regions,
@@ -616,12 +635,13 @@ void KvClientImpl::WorkerLoop()
     while (taskQueue_.TryPop(ctx)) { processTask(std::move(ctx)); }
 }
 
-Status KvClientImpl::UnregisterRegions(const std::vector<MRHandle>& handles)
+Status KvClientImpl::UnregisterRegions(const std::vector<RegisteredMemory>& registeredRegions)
 {
     std::lock_guard<std::mutex> memoryLock{memoryMu_};
     std::vector<MRHandle> canonicalHandles;
-    canonicalHandles.reserve(handles.size());
-    for (auto handle : handles) {
+    canonicalHandles.reserve(registeredRegions.size());
+    for (const auto& region : registeredRegions) {
+        const auto handle = region.handle;
         if (handle == kInvalidMRHandle) { continue; }
         if (registeredRegions_.count(handle) != 0) { canonicalHandles.emplace_back(handle); }
     }

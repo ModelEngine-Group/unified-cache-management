@@ -76,10 +76,12 @@ public:
     // Probes nids_kv_check for submitted tasks; never consumes the task.
     bool Check(TaskId taskId) override;
     Status Wait(TaskId taskId, std::uint64_t timeoutMs, TaskResult& result) override;
+    Status GetFinished(const std::vector<TaskId>& taskIds,
+                       std::vector<TaskResult>& results) override;
 
     Status RegisterRegions(const std::vector<MemoryRegion>& regions,
                            std::vector<RegisteredMemory>& registeredRegions) override;
-    Status UnregisterRegions(const std::vector<MRHandle>& handles) override;
+    Status UnregisterRegions(const std::vector<RegisteredMemory>& registeredRegions) override;
 
 private:
     enum class OpType : std::uint8_t { QUERY = 0, LOAD = 1, STORE = 2, DELETE = 3 };

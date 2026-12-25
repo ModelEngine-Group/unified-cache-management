@@ -314,7 +314,7 @@ TEST(ClientTaskManagerTest, QueryTaskCompletesWithPrefixHits)
     EXPECT_EQ(result.queryResult->exists[1], 1);
     EXPECT_EQ(result.queryResult->exists[2], 0);
     // 只统计从头开始连续命中的 key
-    EXPECT_EQ(result.queryResult->prefixHitKeys, 2U);
+    EXPECT_EQ(result.queryResult->matchedKeyCount, 2U);
     EXPECT_EQ(result.entryStatus.size(), 3U);
     // Wait 之后任务已从管理器移除
     EXPECT_TRUE(manager.Check(taskId));
@@ -377,7 +377,7 @@ TEST(ClientTaskManagerTest, RoutesKeysToOwningTransports)
     EXPECT_EQ(result.queryResult->exists[0], 1);
     EXPECT_EQ(result.queryResult->exists[1], 0);
     EXPECT_EQ(result.queryResult->exists[2], 1);
-    EXPECT_EQ(result.queryResult->prefixHitKeys, 1U);
+    EXPECT_EQ(result.queryResult->matchedKeyCount, 1U);
 }
 
 TEST(ClientTaskManagerTest, UnroutedKeysFinishTaskImmediately)
@@ -926,7 +926,7 @@ TEST(ClientTaskManagerTest, QueryResultBackfillsOriginalIndices)
     EXPECT_EQ(task->queryResult.exists[0], 0);
     // 未参与本次分片的 key 保持初始值
     EXPECT_EQ(task->queryResult.exists[1], 0);
-    EXPECT_EQ(task->queryResult.prefixHitKeys, 0U);
+    EXPECT_EQ(task->queryResult.matchedKeyCount, 0U);
     EXPECT_EQ(CountEntriesWithCode(task->entryStatus, StatusCode::OK), 3U);
 }
 
@@ -1025,7 +1025,7 @@ TEST(ClientTaskManagerTest, QueryPrefixHitKeysCountsLeadingHits)
         ASSERT_TRUE(manager.Wait(taskId, kWaitTimeoutMs, result).ok());
         ASSERT_TRUE(result.queryResult.has_value());
         EXPECT_EQ(result.queryResult->exists, existsCases[caseIndex]);
-        EXPECT_EQ(result.queryResult->prefixHitKeys, expectedPrefixHits[caseIndex]);
+        EXPECT_EQ(result.queryResult->matchedKeyCount, expectedPrefixHits[caseIndex]);
     }
 }
 

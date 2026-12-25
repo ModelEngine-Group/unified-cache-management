@@ -99,12 +99,15 @@ public:
     bool Check(TaskId taskId) override;
     // Waits for an aggregate task.
     Status Wait(TaskId taskId, std::uint64_t timeoutMs, TaskResult& result) override;
+    // Retrieves results for completed aggregate tasks.
+    Status GetFinished(const std::vector<TaskId>& taskIds,
+                       std::vector<TaskResult>& results) override;
 
     // Registers regions and remembers successful resources for future views.
     Status RegisterRegions(const std::vector<MemoryRegion>& regions,
                            std::vector<RegisteredMemory>& registeredRegions) override;
     // Unregisters regions and forgets successful resources.
-    Status UnregisterRegions(const std::vector<MRHandle>& handles) override;
+    Status UnregisterRegions(const std::vector<RegisteredMemory>& registeredRegions) override;
 
 private:
     struct ProviderMemoryState {

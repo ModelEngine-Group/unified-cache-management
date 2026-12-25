@@ -74,12 +74,19 @@ public:
     }
     bool Check(TaskId) override { return true; }
     Status Wait(TaskId, std::uint64_t, TaskResult&) override { return Unsupported(); }
+    Status GetFinished(const std::vector<TaskId>&, std::vector<TaskResult>&) override
+    {
+        return Unsupported();
+    }
     Status RegisterRegions(const std::vector<MemoryRegion>&,
                            std::vector<RegisteredMemory>&) override
     {
         return Unsupported();
     }
-    Status UnregisterRegions(const std::vector<MRHandle>&) override { return Unsupported(); }
+    Status UnregisterRegions(const std::vector<RegisteredMemory>&) override
+    {
+        return Unsupported();
+    }
 
 private:
     Status Unsupported() const { return Status::Error(StatusCode::UNSUPPORTED, message_); }

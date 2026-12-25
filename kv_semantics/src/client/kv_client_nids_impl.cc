@@ -722,7 +722,7 @@ void KvClientNidsImpl::ProcessKeyTask(const TaskPtr& task)
                     // without expanding a per-key bitmap (nothing downstream consumes one).
                     // Out-of-range lengths surface as invalid at the consumers, not clamped
                     // here.
-                    queryResult.prefixHitKeys = static_cast<std::uint32_t>(hitCount);
+                    queryResult.matchedKeyCount = static_cast<std::uint32_t>(hitCount);
                 }
             } else {
                 code = api_.exist(task->kvnsid, blockKeys.data(), count, flags.data());
@@ -775,11 +775,11 @@ void KvClientNidsImpl::ProcessKeyTask(const TaskPtr& task)
     if (isQuery) {
         if (!task->usePrefixExist) {
             // Exact mode counts leading hits from the bitmap; the prefix path assigned
-            // prefixHitKeys straight from the backend-reported length above.
-            queryResult.prefixHitKeys = 0;
+            // matchedKeyCount straight from the backend-reported length above.
+            queryResult.matchedKeyCount = 0;
             for (const auto exists : queryResult.exists) {
                 if (exists == 0) { break; }
-                ++queryResult.prefixHitKeys;
+                ++queryResult.matchedKeyCount;
             }
         }
         queryResult.valueSizes.clear();
@@ -1026,6 +1026,22 @@ Status KvClientNidsImpl::Wait(TaskId taskId, std::uint64_t timeoutMs, TaskResult
     RemoveTask(taskId);
     RecordWaitMetrics(status, result.status);
     return status;
+}
+
+Status KvClientNidsImpl::GetFinished(const std::vector<TaskId>& taskIds,
+                                     std::vector<TaskResult>& results)
+{
+    results.clear();
+    results.reserve(taskIds.size());
+    for (auto taskId : taskIds) {
+        auto& result = results.emplace_back();
+        if (!Check(taskId)) {
+            result.status.code = StatusCode::IN_PROGRESS;
+        } else if (auto status = Wait(taskId, 0, result); !status.ok()) {
+            result.status = status;
+        }
+    }
+    return Status::OK();
 }
 
 Status KvClientNidsImpl::WaitTask(const TaskPtr& task, Status& resultStatus)
@@ -1317,7 +1333,7 @@ Status KvClientNidsImpl::RegisterRegions(const std::vector<MemoryRegion>& region
     return Status::OK();
 }
 
-Status KvClientNidsImpl::UnregisterRegions(const std::vector<MRHandle>& handles)
+Status KvClientNidsImpl::UnregisterRegions(const std::vector<RegisteredMemory>& registeredRegions)
 {
     // A shut-down client already released every region with nids_kv_destroy, so this
     // is a no-op rather than an error: teardown paths call it unconditionally.
@@ -1325,7 +1341,8 @@ Status KvClientNidsImpl::UnregisterRegions(const std::vector<MRHandle>& handles)
     std::size_t retired = 0;
     {
         std::lock_guard<std::mutex> lock{regionMu_};
-        for (const auto handle : handles) {
+        for (const auto& region : registeredRegions) {
+            const auto handle = region.handle;
             if (handle == kInvalidMRHandle) { continue; }
             retired += regions_.erase(handle);
         }

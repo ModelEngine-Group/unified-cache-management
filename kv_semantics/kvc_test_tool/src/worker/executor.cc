@@ -180,7 +180,7 @@ bool Executor::FinishQuery(const Request &request, std::size_t reqIdx, const kv:
     // 精确模式校验位图完整性；前缀模式校验长度值域（超范围判 invalid，防 found 下溢，
     // 后端异常值显式暴露而非静默截断）
     if (!result.status.ok() || !result.queryResult.has_value() ||
-        (request.prefix ? result.queryResult->prefixHitKeys > keys.size()
+        (request.prefix ? result.queryResult->matchedKeyCount > keys.size()
                         : result.queryResult->exists.size() != keys.size())) {
         LOG_ERROR("Executor: query result invalid, task status code={}",
                   static_cast<int>(result.status.code));
@@ -191,7 +191,7 @@ bool Executor::FinishQuery(const Request &request, std::size_t reqIdx, const kv:
     // found 口径两模式等值：前缀取接口返回的前缀命中数（无位图可数）
     std::uint64_t found = 0;
     if (request.prefix) {
-        found = result.queryResult->prefixHitKeys;
+        found = result.queryResult->matchedKeyCount;
     } else {
         for (std::size_t i = 0; i < keys.size(); ++i) {
             if (result.queryResult->exists[i] != 0) { ++found; }
@@ -373,7 +373,7 @@ void Executor::WriteExistLog(const Request &request, std::size_t reqIdx,
     if (perf_) {
         const bool allHit =
             request.prefix
-                ? result.queryResult->prefixHitKeys >= request.keys.size()
+                ? result.queryResult->matchedKeyCount >= request.keys.size()
                 : std::all_of(result.queryResult->exists.begin(), result.queryResult->exists.end(),
                               [](std::uint8_t hit) { return hit != 0; });
         if (allHit) { return; }
@@ -403,7 +403,7 @@ void Executor::WriteExistLog(const Request &request, std::size_t reqIdx,
     const std::string line =
         "id(" + std::to_string(reqIdx) + "), (exist), ns (" + NsDisplay(request) + "), prefix (" +
         (request.prefix ? "true" : "false") + "), all_block_ids[" + rawKeys + "] key_high[" +
-        highs + "] prefix_hit_len (" + std::to_string(result.queryResult->prefixHitKeys) + ")" +
+        highs + "] prefix_hit_len (" + std::to_string(result.queryResult->matchedKeyCount) + ")" +
         tail + " key_high2_low8[" + highLows + "]";
     LOG_INFO_OTHER("{}", line);
 }

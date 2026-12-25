@@ -83,6 +83,16 @@ inline bool IsKeyBatchOp(AsuOpType opType)
 
 inline bool IsKeepAliveOp(AsuOpType opType) { return opType == AsuOpType::KEEP_ALIVE; }
 
+// Counts consecutive hits from the first key in input order.
+inline void UpdateMatchedKeyCount(QueryResult& result)
+{
+    result.matchedKeyCount = 0;
+    for (auto exists : result.exists) {
+        if (exists == 0) { break; }
+        ++result.matchedKeyCount;
+    }
+}
+
 using TransportSubBatchList = std::vector<TransportSubBatchContext>;
 
 struct TransportTask {

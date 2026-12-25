@@ -477,7 +477,7 @@ TEST_F(KvClientNidsTest, QueryReportsHitsPrefixAndValueSizes)
     ASSERT_TRUE(status.ok()) << status.message;
     ASSERT_TRUE(result.queryResult.has_value());
     EXPECT_EQ(result.queryResult->exists, (std::vector<std::uint8_t>{1, 1, 0, 1}));
-    EXPECT_EQ(result.queryResult->prefixHitKeys, 2U);
+    EXPECT_EQ(result.queryResult->matchedKeyCount, 2U);
     ASSERT_EQ(result.queryResult->valueSizes.size(), 4U);
     EXPECT_EQ(result.queryResult->valueSizes[0], 4096U);
     ASSERT_EQ(result.entryStatus.size(), 4U);
@@ -513,7 +513,7 @@ TEST_F(KvClientNidsTest, QueryPrefixMatchModeRoutesToExistPrefix)
     ASSERT_TRUE(status.ok()) << status.message;
     ASSERT_TRUE(result.queryResult.has_value());
     EXPECT_TRUE(result.queryResult->exists.empty());
-    EXPECT_EQ(result.queryResult->prefixHitKeys, 2U);
+    EXPECT_EQ(result.queryResult->matchedKeyCount, 2U);
     ASSERT_EQ(result.entryStatus.size(), 4U);
     for (const auto& entry : result.entryStatus) { EXPECT_TRUE(entry.ok()); }
 
@@ -542,7 +542,7 @@ TEST_F(KvClientNidsTest, DeleteMapsBitmapToEntryStatuses)
 
 TEST_F(KvClientNidsTest, UnregisterRetiresHandle)
 {
-    ASSERT_TRUE(client_->UnregisterRegions({handle()}).ok());
+    ASSERT_TRUE(client_->UnregisterRegions({registered_}).ok());
     const auto entries = std::vector<KVBuffer>{MakeBuffer(handle(), kBaseAddr, kBlockBytes, 0, 1)};
     TaskId taskId = kInvalidTaskId;
     const auto status = client_->StoreAsync("", entries, taskId);

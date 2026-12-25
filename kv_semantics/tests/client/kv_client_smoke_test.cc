@@ -67,7 +67,7 @@ public:
     Status RunQuery(BatchView<ResolvedCacheKey> keys, QueryResult& result)
     {
         result.exists.assign(keys.size, true);
-        result.prefixHitKeys = 0;
+        result.matchedKeyCount = 0;
         return Status::OK();
     }
 

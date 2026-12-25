@@ -231,13 +231,7 @@ void ClientTaskManager::CompleteUndispatchedTransportTasks(const ClientTaskPtr& 
 
 void ClientTaskManager::Finalize(const ClientTaskPtr& task)
 {
-    if (task->opType == AsuOpType::QUERY) {
-        task->queryResult.prefixHitKeys = 0;
-        for (auto exists : task->queryResult.exists) {
-            if (exists == 0) { break; }
-            ++task->queryResult.prefixHitKeys;
-        }
-    }
+    if (task->opType == AsuOpType::QUERY) { UpdateMatchedKeyCount(task->queryResult); }
 
     std::size_t failedTransportTasks = 0;
     for (const auto& transportTask : task->transportTasks) {

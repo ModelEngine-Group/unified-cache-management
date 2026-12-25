@@ -346,7 +346,7 @@ public:
         ++state_->queryCalls[config_.nodeId];
         const auto& store = state_->stores[config_.nodeId];
         result.exists.assign(keys.size, 0);
-        result.prefixHitKeys = 0;
+        result.matchedKeyCount = 0;
         for (std::size_t index = 0; index < keys.size; ++index) {
             result.exists[index] =
                 store.find(CacheKey::FromBytes(keys[index].keyBytes)) == store.end() ? 0 : 1;

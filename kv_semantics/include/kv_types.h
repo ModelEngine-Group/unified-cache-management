@@ -137,7 +137,7 @@ struct IoContext {
 
 struct QueryResult {
     std::vector<std::uint8_t> exists;
-    std::uint32_t prefixHitKeys{0};
+    std::uint32_t matchedKeyCount{0};
     // Logical bytes in input order. Read only for successful hits.
     // Zero for an unconfigured namespace. Empty when no sizes are configured.
     std::vector<std::size_t> valueSizes{};
@@ -278,6 +278,10 @@ struct KvClientConfig {
     // ASU transport path so existing configurations are unaffected.
     KvClientBackend backend{KvClientBackend::ASU_TRANSPORT};
     std::unordered_map<std::string, std::size_t> namespaceValueSizes;
+    bool enableOffsetMapping{false};
 };
+
+// Initialization from a default file and an override file is currently unsupported.
+Status Init(const std::string& defaultConfig, const std::string& mergeConfig);
 
 }  // namespace kv
