@@ -317,7 +317,7 @@ def test_minimax_slot_thresholds(slot_connector, capacity, step, warning, sugges
         assert "recommended" not in hint
     else:
         target = 26 if step == 16384 else 24
-        assert f"recommended (Load + 8 Dump steps)={target} GiB/rank" in hint
+        assert f"recommended minimum (Load + 8 Dump steps)={target} GiB/rank" in hint
     cache_config.logger.info.assert_called_once()
     fmt, *args = cache_config.logger.info.call_args.args
     assert fmt % tuple(args) == (
@@ -340,6 +340,29 @@ def test_minimax_slot_thresholds(slot_connector, capacity, step, warning, sugges
             assert f"cache_rank_capacity_gb={suggested} GiB" in message
 
 
+def test_slot_a5_registration_hint_is_a_minimum_not_a_new_default(monkeypatch):
+    monkeypatch.setattr(cache_config, "get_cache_device_family", lambda: "A5")
+    config = dict(
+        store_pipeline="Cache|Posix",
+        local_rank_size=8,
+        shard_size=65536,
+        block_size=65536,
+    )
+    cache_config.configure_cache_capacity(config)
+    cache_config.validate_cache_slots(
+        config,
+        cache_config.CacheSlots(1024, 64),
+        store="KV",
+        max_model_len=131072,
+        step_tokens=8192,
+    )
+    assert config["cache_buffer_capacity_gb"] == 8 * 40
+    assert (
+        "recommended minimum (Load + 8 Dump steps)=1 GiB/rank"
+        in config["cache_registration_hint"]
+    )
+
+
 def test_slot_layerwise_warning_distinguishes_load_from_write_headroom():
     config = dict(
         store_pipeline="Cache|Posix",
@@ -360,7 +383,7 @@ def test_slot_layerwise_warning_distinguishes_load_from_write_headroom():
     message = fmt % tuple(args)
     assert "4096 for a single Load" in message
     assert "longest Load=4 GiB/rank" in message
-    assert "recommended (Load + 8 Dump steps)=20 GiB/rank" in message
+    assert "recommended minimum (Load + 8 Dump steps)=20 GiB/rank" in message
 
 
 @pytest.mark.parametrize("pipeline", ["Cache", "Cache|Empty", "Cache|Posix"])
@@ -407,7 +430,7 @@ def test_slot_registration_hint_uses_unsplit_rank_budget(store, load, target):
     hint = config["cache_registration_hint"]
     assert f"{store} only" in hint
     assert f"longest Load={load} GiB/rank" in hint
-    assert f"recommended (Load + 8 Dump steps)={target} GiB/rank" in hint
+    assert f"recommended minimum (Load + 8 Dump steps)={target} GiB/rank" in hint
 
 
 def test_slot_load_sharing_and_state_groups(slot_connector):

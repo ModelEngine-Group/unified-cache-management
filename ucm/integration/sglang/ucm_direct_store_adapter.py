@@ -613,8 +613,9 @@ class UcmDirectStoreAdapter:
                 )
             elif available < bounds.recommended:
                 logger.warning(
-                    "Cache2 %s has %d slots/rank, below the recommended %d for Load plus "
-                    "8 Dump steps (max_prefill_tokens=%s). Slow writes may delay Load.",
+                    "Cache2 %s has %d slots/rank, below the recommended minimum of %d "
+                    "for Load plus 8 Dump steps (max_prefill_tokens=%s). "
+                    "Slow writes may delay Load.",
                     group,
                     available,
                     bounds.recommended,

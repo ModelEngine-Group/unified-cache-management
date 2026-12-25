@@ -1168,7 +1168,7 @@ class DirectCacheCapacityTest(unittest.TestCase):
             # extra covers all groups. (8 + 16) / 4 = 6 GiB per rank.
             hint = cfg["cache_registration_hint"]
             self.assertIn("longest Load=2 GiB/rank", hint)
-            self.assertIn("recommended (Load + 8 Dump steps)=6 GiB/rank", hint)
+            self.assertIn("recommended minimum (Load + 8 Dump steps)=6 GiB/rank", hint)
 
         joined = "\n".join(logs.output)
         for line in (
@@ -1449,7 +1449,7 @@ class DirectCacheCapacityTest(unittest.TestCase):
         self.assertEqual(sum("single Load" in line for line in logs.output), 2)
         hint = stores["g0"]["cache_registration_hint"]
         self.assertIn("longest Load=2 GiB/rank", hint)
-        self.assertIn("recommended (Load + 8 Dump steps)=4 GiB/rank", hint)
+        self.assertIn("recommended minimum (Load + 8 Dump steps)=4 GiB/rank", hint)
         self.assertEqual(sum(line.endswith(hint) for line in logs.output), 2)
 
     def test_slot_bounds_load_and_dump_are_advisory(self):

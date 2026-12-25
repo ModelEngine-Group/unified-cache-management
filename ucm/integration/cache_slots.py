@@ -62,7 +62,10 @@ class CacheSlots:
             f"longest Load={load_gib} GiB/rank"
         )
         if recommended_gib is not None:
-            hint += f", recommended (Load + {DUMP_STEPS} Dump steps)={recommended_gib} GiB/rank"
+            hint += (
+                f", recommended minimum (Load + {DUMP_STEPS} Dump steps)="
+                f"{recommended_gib} GiB/rank"
+            )
         return hint + "."
 
     def bounds(self, config: dict, ranks: int, dump_layers: int = 1) -> SlotBounds:

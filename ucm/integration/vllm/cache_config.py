@@ -116,8 +116,9 @@ def validate_cache_slots(
         )
     elif step_tokens > 0 and available < bounds.recommended:
         logger.warning_once(
-            "Cache2 %s has %d slots/rank, below the recommended %d for Load plus "
-            "8 Dump steps (max_num_batched_tokens=%d). Slow writes may delay Load. "
+            "Cache2 %s has %d slots/rank, below the recommended minimum of %d "
+            "for Load plus 8 Dump steps (max_num_batched_tokens=%d). "
+            "Slow writes may delay Load. "
             "Consider cache_rank_capacity_gb=%d GiB or higher.",
             store,
             available,
