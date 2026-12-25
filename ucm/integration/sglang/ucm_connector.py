@@ -16,6 +16,13 @@ from sglang.srt.distributed.parallel_state import get_world_group
 from ucm.integration.sglang.metrics import measure_io
 from ucm.store.factory_v1 import UcmConnectorFactoryV1
 
+try:
+    from sglang.srt.runtime_context import get_parallel
+except ImportError:  # Older SGLang releases have no runtime context.
+    from sglang.srt.distributed.parallel_state import get_tensor_model_parallel_rank
+
+    get_parallel = None
+
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.hicache_storage import (
         HiCacheStorageConfig,
@@ -212,6 +219,30 @@ class UnifiedCacheStoreConfig:
         cfg["shard_size"] = block_size
         cfg["block_size"] = block_size
         cfg["stream_number"] = 8
+
+        # Each PP stage has its own storage root. Runtime TP spans attention
+        # TP/CP/DP, while HiCache's dp_rank only identifies attention DP.
+        if get_parallel is None:
+            tp_rank = get_tensor_model_parallel_rank()
+            dp_rank = getattr(storage_config, "dp_rank", 0) or 0
+        else:
+            parallel = get_parallel()
+            tp_rank = parallel.tp_rank
+            dp_rank = getattr(parallel, "dp_rank", None) or 0
+        gc_enabled = cfg.get("posix_gc_enable", True)
+        if not isinstance(gc_enabled, bool):
+            raise ValueError("posix_gc_enable must be a boolean")
+        cfg["posix_gc_enable"] = gc_enabled and tp_rank == 0 and dp_rank == 0
+        cfg["posix_hotness_enable"] = (
+            cfg["posix_gc_enable"] and int(cfg.get("posix_capacity_gb") or 0) > 0
+        )
+        logger.info(
+            "SGLang HiCache Posix GC enabled=%s tp_rank=%d dp_rank=%d pp_rank=%d",
+            cfg["posix_gc_enable"],
+            tp_rank,
+            dp_rank,
+            pp_rank,
+        )
 
         # Honor legacy metrics options inside the Store when the launch config omits them.
         launch_config = dict(launch_config)
