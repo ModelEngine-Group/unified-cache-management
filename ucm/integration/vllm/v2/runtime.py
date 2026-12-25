@@ -47,6 +47,7 @@ _CONNECTOR_LAUNCH_KEYS = (
     "use_prefetch",
     "use_layerwise",
     "load_tokens_threshold",
+    "metrics_flush_interval_s",
     "store_module",
 )
 
@@ -331,6 +332,7 @@ class UCMRuntimeContext:
     shared_kv_cache_layers: frozenset[str] = field(default_factory=frozenset)
     num_hash_lookahead_tokens: int = 0
     drop_eagle_block: bool = False
+    hash_block_size: int = 1
 
     def store_runtime(self, block_size: int, *, device_id: int = 0) -> dict[str, Any]:
         # CacheRegion derives its abstract socket name from unique_id (at most
@@ -367,7 +369,7 @@ class UCMRuntimeContext:
         # the LCM of effective group block sizes across multiple groups.
         from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
 
-        scheduler_block_size, _ = resolve_kv_cache_block_sizes(
+        scheduler_block_size, hash_block_size = resolve_kv_cache_block_sizes(
             kv_cache_config, vllm_config
         )
         chunk_size = launch_config.get("chunk_size")
@@ -473,4 +475,5 @@ class UCMRuntimeContext:
             shared_kv_cache_layers=shared_layers,
             num_hash_lookahead_tokens=num_hash_lookahead_tokens,
             drop_eagle_block=drop_eagle_block,
+            hash_block_size=hash_block_size,
         )

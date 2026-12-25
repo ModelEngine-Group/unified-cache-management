@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from itertools import chain, product
@@ -38,6 +39,7 @@ if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
 
     from .runtime import UCMRuntimeContext
+    from .store_metrics import StoreMetrics
 
 logger = init_logger(__name__)
 
@@ -63,13 +65,24 @@ def _group_transfer_batches(
 class UCMConnectorWorker:
     """Own local KV registration and all per-step transfer lifetimes."""
 
+    _metrics: StoreMetrics | None = None
+    _load_bytes: int | None = None
+    _save_bytes: int | None = None
+    _load_start: float | None = None
+    _wait_s = 0.0
+    _track_span = False
+    _track_wait = False
+
     def __init__(
         self,
         context: "UCMRuntimeContext",
         kv_cache_config: KVCacheConfig,
         *,
         num_hidden_layers: int,
+        metrics: StoreMetrics | None = None,
     ) -> None:
+        self._metrics = metrics
+        self._bytes_per_key: dict[tuple[int, int | None], int] = {}
         self.context = context
         self.spec = context.spec
         self.parallel_topology = context.parallel_topology
@@ -174,6 +187,7 @@ class UCMConnectorWorker:
                 self._device.destroy_event_handles()
 
     def register_kv_caches(self, kv_caches: dict[str, "torch.Tensor"]) -> None:
+        self._bytes_per_key = {}
         self.layout = UCMKVCacheLayout(
             self.spec,
             kv_caches,
@@ -249,6 +263,18 @@ class UCMConnectorWorker:
         self._failed_dump_jobs.clear()
         self._step_failed_loads().clear()
         self._sync_loads_finished = False
+        self._load_start = None
+        self._wait_s = 0.0
+        enabled = self._metrics.enabled if self._metrics is not None else ()
+        self._load_bytes = 0 if "load_bytes_total" in enabled else None
+        self._save_bytes = 0 if "save_bytes_total" in enabled else None
+        self._track_span = (
+            self.use_layerwise and "layerwise_batch_load_span_ms" in enabled
+        )
+        self._track_wait = (
+            self.use_layerwise
+            and "layerwise_batch_load_wait_duration_sum_ms" in enabled
+        )
         for request_metadata in connector_metadata.requests.values():
             if request_metadata.prepare_load_failed:
                 self._mark_load_failed(request_metadata)
@@ -309,6 +335,11 @@ class UCMConnectorWorker:
         use_sub_job = layer_id is not None or len(batch_groups) > 1
         for group_batches in batch_groups:
             event_handle = self._acquire_transfer_event()
+            started = (
+                time.perf_counter()
+                if self._track_span and self._load_start is None
+                else None
+            )
             try:
                 load_task = self._store_worker.load(
                     load_job,
@@ -323,6 +354,13 @@ class UCMConnectorWorker:
             self._layer_load_tasks.setdefault(layer_id, []).append(
                 (request_metadata, load_task)
             )
+            if started is not None:
+                # Rejected submissions do not start a batch.
+                self._load_start = started
+            if self._load_bytes is not None:
+                load_task.load_bytes = sum(
+                    batch.payload_bytes for batch in group_batches
+                )
 
     def start_load_kv(
         self,
@@ -348,6 +386,8 @@ class UCMConnectorWorker:
                     try:
                         self._submit_load(request_metadata, load_plan, layer_id)
                     except Exception as exc:
+                        if self._metrics is not None:
+                            self._metrics.record("connector_load_submit_errors_total")
                         job_id = (
                             load_plan.prepared_job.job_id
                             if load_plan.prepared_job is not None
@@ -369,10 +409,17 @@ class UCMConnectorWorker:
             self._wait_layer_load(None)
 
     def _wait_layer_load(self, layer_id: int | None) -> None:
-        for request_metadata, task in self._layer_load_tasks.pop(layer_id, ()):
+        tasks = self._layer_load_tasks.pop(layer_id, ())
+        if not tasks:
+            return
+        if self._track_wait:
+            wait_start = time.perf_counter()
+        for request_metadata, task in tasks:
             try:
                 self._wait_transfer(task)
             except Exception as exc:
+                if self._metrics is not None:
+                    self._metrics.record("connector_load_wait_errors_total")
                 log_store_failure(
                     logger,
                     exc,
@@ -384,6 +431,29 @@ class UCMConnectorWorker:
                     client=self._store_worker,
                 )
                 self._mark_load_failed(request_metadata)
+            else:
+                if self._load_bytes is not None:
+                    self._load_bytes += task.load_bytes
+        # The last wait may run in finish_forward for an unhooked layer.
+        last_wait = not self._layer_load_tasks
+        if not self._track_wait and (not last_wait or self._load_start is None):
+            return
+        end = time.perf_counter()
+        if self._track_wait:
+            self._wait_s += end - wait_start
+        if last_wait:
+            if self._load_start is not None:
+                self._metrics.record_duration(
+                    "layerwise_batch_load_span_ms", end - self._load_start
+                )
+            if self._track_wait:
+                self._metrics.record_duration(
+                    "layerwise_batch_load_wait_duration_sum_ms", self._wait_s
+                )
+
+    @property
+    def has_layer_loads(self) -> bool:
+        return self.use_layerwise and bool(self._layer_load_tasks)
 
     def _resolve_callback_layer_id(self, layer_name: str) -> int | None:
         if not layer_name:
@@ -431,6 +501,9 @@ class UCMConnectorWorker:
         if getattr(self, "_sync_loads_finished", False):
             return
         self._drain_load_tasks()
+        if self._load_bytes:
+            self._metrics.record("load_bytes_total", self._load_bytes)
+            self._load_bytes = 0
         failed_loads = self._step_failed_loads()
         for request_metadata in connector_metadata.requests.values():
             load_succeeded = request_metadata.request_id not in failed_loads
@@ -474,6 +547,8 @@ class UCMConnectorWorker:
                 for group_batches in batch_groups:
                     self._submit_dump(dump_job, group_batches, is_layerwise=use_sub_job)
             except Exception as exc:
+                if self._metrics is not None:
+                    self._metrics.record("connector_dump_submit_errors_total")
                 self._failed_dump_jobs.add(dump_job.job_id)
                 if layer_id is not None:
                     log_store_failure(
@@ -518,6 +593,8 @@ class UCMConnectorWorker:
         self._step_dumps.setdefault(dump_job.job_id, AsyncDump()).tasks.append(
             dump_task
         )
+        if self._save_bytes is not None:
+            self._save_bytes += sum(batch.payload_bytes for batch in transfer_batches)
 
     def save_kv_layer(
         self,
@@ -545,6 +622,9 @@ class UCMConnectorWorker:
             else:
                 for request_metadata in connector_metadata.requests.values():
                     self._submit_request_dumps(request_metadata)
+        if self._save_bytes:
+            self._metrics.record("save_bytes_total", self._save_bytes)
+            self._save_bytes = 0
         failed_loads = self._step_failed_loads()
         for request_metadata in connector_metadata.requests.values():
             load_succeeded = request_metadata.request_id not in failed_loads
@@ -578,6 +658,8 @@ class UCMConnectorWorker:
             success = not dump.failed and all(task.success for task in dump.tasks)
             for task in dump.tasks:
                 self._release_transfer_event(task)
+                if task.success is False and self._metrics is not None:
+                    self._metrics.record("connector_dump_wait_errors_total")
             if not success:
                 logger.error("UCM async dump failed for job %d", job_id)
             self._report_job_result(job_id, success)
@@ -615,6 +697,7 @@ class UCMConnectorWorker:
             for p in dispatch_plan.shard_plans
         }
         transfer_batches = []
+        count_bytes = (self._save_bytes if is_dump else self._load_bytes) is not None
         # A State plan restores the same source ranges to running and checkpoint
         # targets in one Submit. Both targets stay under this plan's single job.
         for group_id, group_block_ids in chain(
@@ -667,11 +750,22 @@ class UCMConnectorWorker:
                     segment_mask=segment_mask,
                 )
             )
+            payload_bytes = 0
+            if count_bytes and len(byte_sizes):
+                # Each key uses the same segment sizes for a registered group
+                # and layer. Only the number of selected keys varies by request.
+                layout_key = (group_id, layer_id)
+                per_key = self._bytes_per_key.get(layout_key)
+                if per_key is None:
+                    per_key = int(byte_sizes[0].sum())
+                    self._bytes_per_key[layout_key] = per_key
+                payload_bytes = per_key * len(byte_sizes)
             transfer_batches.append(
                 TransferBatch(
                     ucm_keys=batch_keys,
                     device_ptrs=device_ptrs,
                     byte_sizes=byte_sizes,
+                    payload_bytes=payload_bytes,
                     store_offsets=store_offsets,
                 )
             )
