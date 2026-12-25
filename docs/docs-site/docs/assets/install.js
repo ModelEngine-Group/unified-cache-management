@@ -64,10 +64,11 @@
   }
 
   function selectableProduct(artifact) {
-    return ["vllm", "vllm-ascend", "sglang"].includes(artifact.product) &&
-      ![artifact.accelerator.variant, artifact.accelerator.soc_version].some(function (value) {
-        return /(^|[-_.])a5($|[-_.])/i.test(String(value));
-      });
+    // Every product published in the manifest is selectable. Chip variants such
+    // as A2/A3/A5 are real choices: the release pipeline builds and publishes
+    // their Wheels and images, so hiding one here desynchronizes the site from
+    // the artifacts it is supposed to install.
+    return ["vllm", "vllm-ascend", "sglang"].includes(artifact.product);
   }
 
   function wheelInstallCommand(wheel, manifest) {

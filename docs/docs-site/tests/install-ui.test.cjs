@@ -416,3 +416,88 @@ test("releases without a Chart retain Wheel commands and omit Helm downloads", (
     'pip install "uc-manager[cu130]==0.9.3"');
   assert.equal(Selector.chartDownloadCommand(manifest), null);
 });
+
+// Build one Ascend environment per requested chip so a test can state which
+// chips a release "published" and then assert the selector agrees with it.
+function ascendChips(chips) {
+  const manifest = fixture();
+  manifest.wheels = [];
+  manifest.images = [];
+  for (const {variant, soc, runtime} of chips) {
+    const extra = "cann-" + variant;
+    for (const architecture of ["amd64", "arm64"]) {
+      manifest.wheels.push(wheel({
+        id: extra + architecture, product: "vllm-ascend", extra, runtime,
+        variant, soc, architecture,
+      }));
+    }
+    manifest.images.push(image({
+      id: "vllm-ascend-v0.32.0rc1-" + variant, product: "vllm-ascend",
+      version: "0.32.0rc1", channel: "rc", runtime, variant, soc,
+      architectures: ["amd64", "arm64"], osId: "linux", osVersion: "unreported",
+    }));
+  }
+  return refreshPythonAssets(manifest);
+}
+
+test("every Ascend chip the release publishes stays selectable", () => {
+  // The contract is "whatever the manifest publishes is selectable", not a
+  // fixed chip list: a future release may add or drop chips, and this test
+  // must only fail when the selector disagrees with its own manifest.
+  const chips = [
+    {variant: "a2", soc: "ascend910b1", runtime: "cann-9.2.1"},
+    {variant: "a3", soc: "ascend910_9391", runtime: "cann-9.2.1"},
+    {variant: "a5", soc: "ascend950dt_9582", runtime: "cann-9.2.1"},
+  ];
+  const manifest = ascendChips(chips);
+
+  // The full published set -- including a5 -- must survive into the rows.
+  const model = Selector.buildSelectorModel(manifest);
+  const result = select(manifest, {engine: "vllm-ascend"});
+  assert.deepEqual(
+    result.rows.variant.options.map(o => o.value).sort(),
+    chips.map(c => c.variant).sort()
+  );
+
+  // Each published chip must resolve to its own Wheel and image, never fall
+  // back to another chip.
+  for (const {variant} of chips) {
+    for (const architecture of ["amd64", "arm64"]) {
+      const selected = Selector.deriveSelection(model, {
+        engine: "vllm-ascend", variant, architecture,
+      });
+      assert.equal(selected.state.variant, variant);
+      assert.equal(selected.combination.variant, variant);
+      assert.equal(selected.wheel.extra, "cann-" + variant);
+      assert.equal(selected.wheel.architecture, architecture);
+      assert.ok(selected.pipCommand.includes("uc-manager[cann-" + variant + "]=="));
+      assert.ok(new RegExp("-" + variant + "[-:]").test(selected.imageReference));
+    }
+  }
+});
+
+test("a later chip addition needs no selector change", () => {
+  // Guards the regression above from the opposite direction: the selector is
+  // manifest-driven, so a new chip must appear without touching install.js.
+  // A hard-coded exclusion or a stale allow-list breaks this test, not the
+  // previous one.
+  const chips = [
+    {variant: "a2", soc: "ascend910b1", runtime: "cann-9.2.1"},
+    {variant: "a3", soc: "ascend910_9391", runtime: "cann-9.2.1"},
+    {variant: "a5", soc: "ascend950dt_9582", runtime: "cann-9.2.1"},
+    {variant: "a6", soc: "ascend960dt_1", runtime: "cann-9.4.0"},
+  ];
+  const manifest = ascendChips(chips);
+  const model = Selector.buildSelectorModel(manifest);
+  const result = select(manifest, {engine: "vllm-ascend"});
+
+  assert.deepEqual(
+    result.rows.variant.options.map(o => o.value).sort(),
+    chips.map(c => c.variant).sort()
+  );
+  const selected = Selector.deriveSelection(model, {
+    engine: "vllm-ascend", variant: "a6", runtime: "cann-9.4.0", architecture: "amd64",
+  });
+  assert.equal(selected.wheel.extra, "cann-a6");
+  assert.ok(selected.pipCommand.includes("uc-manager[cann-a6]=="));
+});
