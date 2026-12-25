@@ -138,9 +138,7 @@ Status KvClientImpl::Init(const KvClientConfig& config)
     }
     transportConfigs_.clear();
     for (auto& transportConfig : config_.transportConfigs) {
-        if (transportConfig.providerType == TransProviderType::FAKE) {
-            transportConfig.valueSizesByGnsid = valueSizesByGnsid_;
-        }
+        transportConfig.valueSizesByGnsid = valueSizesByGnsid_;
         transportConfigs_[transportConfig.nodeId] = transportConfig;
     }
     const auto queueDepth =

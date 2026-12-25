@@ -256,7 +256,7 @@ struct TransportConfig {
     // (kv_ns_id, dtype, dspec, lr, sc) and send attrs (kernel_count, quiet_count).
     std::unordered_map<std::string, std::string> attrs;
 
-    // Logical object sizes supplied by the client to file-backed FAKE providers.
+    // Logical object sizes by target namespace, in bytes.
     std::unordered_map<std::uint32_t, std::size_t> valueSizesByGnsid;
 };
 
