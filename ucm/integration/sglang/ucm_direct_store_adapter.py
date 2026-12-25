@@ -467,6 +467,9 @@ class UcmDirectStoreAdapter:
         return None
 
     def _cache_slot_bounds(self, pool: UcmPoolMetadata, ranks: int) -> tuple[int, int]:
+        if CacheSlots.is_memory_only(self._store_config):
+            return CacheSlots(0, 0).bounds(self._store_config, ranks)
+
         # Load submits one task per layer shard. Direct save batches the local
         # layer shards of a page, including the auxiliary pools of a tail owner.
         page = pool.page_size
@@ -511,8 +514,9 @@ class UcmDirectStoreAdapter:
             )
         rank_count = self._cache_local_rank_size()
         domain_budget = per_rank_gib * rank_count
-        if not self._identity.get("context_tokens") or not self._identity.get(
-            "step_tokens"
+        if not CacheSlots.is_memory_only(self._store_config) and (
+            not self._identity.get("context_tokens")
+            or not self._identity.get("step_tokens")
         ):
             logger.warning(
                 "Incomplete SGLang Cache2 sizing hints: context_tokens=%s step_tokens=%s. "

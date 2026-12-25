@@ -429,7 +429,12 @@ class UcmDirectLinker(UnifiedCacheLinker):
         local_count = min(world_size, local_world_size)
         model = get_model()
         get_schedule = getattr(runtime_context, "get_schedule", None)
-        schedule = get_schedule() if get_schedule else None
+        try:
+            schedule = get_schedule() if get_schedule else None
+        except Exception:
+            # Some versions expose the getter before the schedule is initialized.
+            # Its token budget is advisory and must not block Store creation.
+            schedule = None
         context = (
             getattr(getattr(params, "model_config", None), "context_len", None)
             or getattr(model, "context_length", None)

@@ -19,8 +19,8 @@ def configure_cache_capacity(
     *,
     store: str = "KV",
     wa_store: bool = True,
-) -> None:
-    """Translate a worker's budget into the native store's local domain budget."""
+) -> str:
+    """Set the native Store budget and return the worker's capacity log prefix."""
     device_family = get_cache_device_family()
     capacity = config.pop("cache_rank_capacity_gb", None)
     source = "configured"
@@ -60,17 +60,12 @@ def configure_cache_capacity(
     domain_capacity = per_rank * rank_count
     config["cache_buffer_capacity_gb"] = domain_capacity
     device_id = config.get("device_id", -1)
-    if device_id >= 0 and uses_cache:
-        logger.info(
-            "Cache capacity: platform=%s per_rank=%dGiB(%s) local_ranks=%d "
-            "store=%s capacity=%dGiB",
-            device_family,
-            capacity,
-            source,
-            rank_count,
-            store,
-            domain_capacity,
-        )
+    if device_id < 0 or not uses_cache:
+        return ""
+    return (
+        f"Cache capacity: platform={device_family} per_rank={capacity}GiB({source}) "
+        f"local_ranks={rank_count} store={store} capacity={domain_capacity}GiB"
+    )
 
 
 def validate_cache_slots(
@@ -81,8 +76,8 @@ def validate_cache_slots(
     max_model_len: int,
     step_tokens: int,
     split_fa: bool = False,
-) -> None:
-    """Validate the final worker geometry, after alignment and store splitting."""
+) -> tuple[int, int]:
+    """Validate the final geometry and return available and required slots per rank."""
     ranks = config["local_rank_size"]
     shard = config["shard_size"]
     available = config["cache_buffer_capacity_gb"] * GIB // shard // ranks
@@ -103,7 +98,7 @@ def validate_cache_slots(
             f"Set cache_rank_capacity_gb to at least {per_rank_gib(required)} GiB "
             f"for this store."
         )
-    if available < recommended:
+    if step_tokens > 0 and available < recommended:
         logger.warning_once(
             "Cache2 %s has %d slots/rank, below the recommended %d for Load plus "
             "8 Dump steps (max_num_batched_tokens=%d). Slow writes may delay Load. "
@@ -114,6 +109,7 @@ def validate_cache_slots(
             step_tokens,
             per_rank_gib(recommended),
         )
+    return available, required
 
 
 def cache_dp_index(parallel: Any) -> int:
