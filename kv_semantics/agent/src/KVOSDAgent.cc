@@ -799,6 +799,8 @@ public:
         down_out_refresh_every_ =
             std::max(1, DOWN_OUT_REFRESH_PERIOD_SEC / std::max(1, heartbeat_interval));
         mon_watch_ticks_ = 0;
+        // 首次启动/重启(重新加入集群)后立刻查询一次被动缩容阈值, 不必等满一个刷新周期.
+        refresh_down_out_interval(true);
         // 首次启动 / IP 切换后重启: 都要尽快发 boot.
         // boot_beacon_delay 在切换时被置 0, 保证重新 boot 无 delay.
         if (boot_beacon_delay.count() > 0 && !self_healing_) {
@@ -1598,9 +1600,10 @@ private:
                       "s (mon value=" + std::to_string(value) + "s)");
     }
 
-    void refresh_down_out_interval()
+    // force=true: 忽略周期计数立即查询一次 (start_heartbeat/新加入集群时使用).
+    void refresh_down_out_interval(bool force = false)
     {
-        if (mon_watch_ticks_ < down_out_refresh_every_) {
+        if (!force && mon_watch_ticks_ < down_out_refresh_every_) {
             ++mon_watch_ticks_;
             return;
         }
@@ -1608,7 +1611,10 @@ private:
 
         bool expected = false;
         if (!down_out_refresh_inflight_.compare_exchange_strong(expected, true)) {
-            return;  // 上一轮还没结束, 跳过本次
+            // 上一轮还没结束: 周期刷新等下一轮; 强制刷新时把计数顶到阈值,
+            // 让下一次 mon_watch 节拍立刻再试一次.
+            if (force) { mon_watch_ticks_.store(down_out_refresh_every_.load()); }
+            return;
         }
 
         const int32_t dispatched = async_dispatch(
