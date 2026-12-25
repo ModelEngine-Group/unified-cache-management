@@ -577,6 +577,7 @@ jobs:
           exit "${TEST_RC}"
 
       - name: Verify all A2 cases ran
+        if: ${{ !cancelled() }}
         run: |
           SUDO=""
           if [ "$(id -u)" -ne 0 ] && command -v sudo &> /dev/null; then
@@ -755,6 +756,7 @@ jobs:
           exit "${TEST_RC}"
 
       - name: Verify all A2 cases ran
+        if: ${{ !cancelled() }}
         run: |
           SUDO=""
           if [ "$(id -u)" -ne 0 ] && command -v sudo &> /dev/null; then
