@@ -3,15 +3,17 @@
 import ctypes
 import enum
 import queue
+import sys
 import threading
 import unittest
 from collections import OrderedDict, deque
 from concurrent.futures import Future
+from contextvars import ContextVar
 from dataclasses import field
 from functools import wraps
 from types import SimpleNamespace
 from typing import NamedTuple, Sequence
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 from common.sglang_utils import linker_module, load_source
@@ -437,6 +439,28 @@ class UcmPDTest(unittest.TestCase):
         self.assertTrue(mgr.write_tracker._attached)
         self.assertIs(args.tree_cache._ucm_pd_manager, mgr)
 
+    def _offload_tail(self, sender, length, kv_page, swa_page=None):
+        page_size = sender.kv_mgr.kv_args.page_size
+        offset = (length - 1) // page_size
+        slots = np.arange(length)[None, :]
+        scheduler = SimpleNamespace(
+            req_to_token_pool=SimpleNamespace(req_to_token=slots),
+            token_to_kv_pool_allocator=SimpleNamespace(
+                translate_kv_indices_for_transfer=lambda raw: (
+                    raw + (kv_page - offset) * page_size
+                ),
+                translate_swa_indices_for_transfer=lambda raw: (
+                    raw + (swa_page - offset) * page_size
+                ),
+            ),
+        )
+        req = SimpleNamespace(
+            disagg_kv_sender=sender,
+            origin_input_ids=range(length),
+            kv=SimpleNamespace(req_pool_idx=0),
+        )
+        pd.maybe_offload_tail(scheduler, req)
+
     def _make_tp_rank(
         self, tp_rank, *, dump_ranks=(0,), ready_tasks=None, wait_fail=None
     ):
@@ -520,7 +544,7 @@ class UcmPDTest(unittest.TestCase):
         mgr.attn_tp_rank = tp_rank
         mgr.linker = linker
         mgr.write_tracker = tracker
-        mgr.kv_args = SimpleNamespace(page_size=64, device="cpu")
+        mgr.kv_args = SimpleNamespace(page_size=64, device="cpu", state_types=())
         mgr.prefill_rooms = {}
         mgr.decode_rooms = {}
         mgr.request_status = {self.room: poll.WaitingForInput}
@@ -540,7 +564,7 @@ class UcmPDTest(unittest.TestCase):
             (peer, kind, room, payload, aux)
         )
 
-        sender = object.__new__(pd.UcmKVSender)
+        sender = pd.UcmKVSender()
         sender.kv_mgr = mgr
         sender.bootstrap_room = self.room
         sender.prefix_len = 0
@@ -572,6 +596,8 @@ class UcmPDTest(unittest.TestCase):
         mgr1.prefill_rooms[self.room] = pd._PrefillRoom()
 
         # Both ranks send 65 tokens (1 full page + 1 tail page) and then offload tree node B.
+        self._offload_tail(sender0, 65, 1)
+        self._offload_tail(sender1, 65, 1)
         sender0.send([0, 1], num_kv_tokens=65)
         sender1.send([0, 1], num_kv_tokens=65)
         self.assertTrue(
@@ -609,6 +635,8 @@ class UcmPDTest(unittest.TestCase):
         mgr0.prefill_rooms[self.room] = pd._PrefillRoom(aborted=True)
         mgr1.prefill_rooms[self.room] = pd._PrefillRoom()
 
+        self._offload_tail(sender0, 65, 1)
+        self._offload_tail(sender1, 65, 1)
         sender0.send([0, 1], num_kv_tokens=65)
         sender1.send([0, 1], num_kv_tokens=65)
 
@@ -646,6 +674,8 @@ class UcmPDTest(unittest.TestCase):
 
         mgr0.write_tracker.wait_keys = fail_wait_keys
 
+        self._offload_tail(sender0, 65, 1)
+        self._offload_tail(sender1, 65, 1)
         sender0.send([0, 1], num_kv_tokens=65)
         sender1.send([0, 1], num_kv_tokens=65)
 
@@ -692,6 +722,8 @@ class UcmPDTest(unittest.TestCase):
 
         sender1._prepare_send_indices = dummy_prepare
 
+        self._offload_tail(sender0, 65, 1)
+        self._offload_tail(sender1, 65, 1)
         sender0.send([0, 1], num_kv_tokens=65)
         sender1.send([0, 1], num_kv_tokens=65)
 
@@ -748,31 +780,24 @@ class UcmPDTest(unittest.TestCase):
         self.assertEqual(mgr.poll_decode(room), poll.Failed)
 
     def test_tail_enqueue_failure_raises_instead_of_silently_drifting_fifo(self):
-        mgr = object.__new__(pd.UcmKVManager)
-        mgr.is_mla_backend = True
-        mgr.attn_tp_rank = 1
-        mgr.kv_args = SimpleNamespace(page_size=64, device="cpu")
-        mgr.write_tracker = SimpleNamespace(submit_offload=lambda transfers: None)
-        mgr.prefill_rooms = {
-            self.room: pd._PrefillRoom(
-                prefix=0, required_controls=1, required_subscribers=1
-            )
-        }
-        sender = object.__new__(pd.UcmKVSender)
-        sender.kv_mgr = mgr
-        sender.bootstrap_room = self.room
-        sender.prefix_len = 0
-        sender.aux_index = None
-        sender.num_kv_indices = 2
-        sender.page_hashes = ["full_page_0"]
-        sender._prepare_send_indices = lambda kv_indices: (
-            kv_indices,
-            slice(0, len(kv_indices)),
-            True,
-            False,
+        mgr, sender, *_ = self._make_prefill_sender(
+            page_hashes=["h0"], num_kv_indices=2
         )
-        with self.assertRaises(RuntimeError):
+        mgr.write_tracker.submit_offload = lambda transfers: None
+        with self.assertRaisesRegex(RuntimeError, "tail offload was not queued"):
+            self._offload_tail(sender, 65, 1)
+        self.assertIsNone(mgr.prefill_rooms[self.room].tail_offload_future)
+
+    def test_send_requires_tail_offload_future_without_resubmitting(self):
+        mgr, sender, submitted, waits, sent = self._make_prefill_sender(
+            page_hashes=["h0"], num_kv_indices=2
+        )
+        self.assertIsNone(mgr.prefill_rooms[self.room].tail_offload_future)
+        with self.assertRaisesRegex(RuntimeError, "Missing early tail offload"):
             sender.send([0, 1], num_kv_tokens=65)
+        self.assertFalse(
+            submitted or waits or sent or mgr.prefill_rooms[self.room].chunks
+        )
 
     def test_sender_init_sets_init_time_for_bootstrap_timeout(self):
         sender = pd.UcmKVSender()
@@ -854,6 +879,144 @@ class UcmPDTest(unittest.TestCase):
                 self._make_manager_init_args(state_types=[_StateType.SWA])
             )
 
+    def test_tail_offload_follows_cache_and_holds_failed_bootstrap(self):
+        class TransferBackend(enum.Enum):
+            DEFAULT = "default"
+
+        backend = load_source(
+            "ucm/integration/sglang/patch/v0521/pd_backend_patch.py",
+            ContextVar=ContextVar,
+        )
+        backend.__package__ = "_test_pd"
+        cache = Mock()
+        mixin = SimpleNamespace(
+            cache_unfinished_disagg_prefill=cache,
+            release_aborted_prefill_waiting_req=Mock(),
+            _retire_aborted_prefill_result=Mock(),
+        )
+        prefill = SimpleNamespace(
+            PrefillBootstrapQueue=Mock(),
+            SchedulerDisaggregationPrefillMixin=mixin,
+            poll_and_all_reduce_attn_cp_tp_group=Mock(return_value=[poll.Failed]),
+        )
+        utils = SimpleNamespace(
+            TransferBackend=TransferBackend,
+            KVClassType=Mock(),
+            get_kv_class=Mock(_ucm_pd=False),
+            DisaggregationMode=pd.DisaggregationMode,
+        )
+        modules = {
+            "_test_pd": SimpleNamespace(pd_conn=pd, tail_offload_patch=tail_patch),
+            "torch": SimpleNamespace(
+                zeros=lambda n, **_: np.zeros(n, dtype=int),
+                int=int,
+                distributed=SimpleNamespace(get_world_size=lambda group: 1),
+            ),
+            "sglang.srt.arg_groups": SimpleNamespace(choices=Mock()),
+            "sglang.srt.disaggregation": SimpleNamespace(
+                decode=Mock(), prefill=prefill, utils=utils
+            ),
+            "sglang.srt.disaggregation.base": SimpleNamespace(KVPoll=poll),
+            "sglang.srt.disaggregation.utils": utils,
+            "sglang.srt.managers": SimpleNamespace(disagg_service=Mock()),
+            "sglang.srt.runtime_context": SimpleNamespace(
+                get_disagg=lambda: SimpleNamespace(
+                    disaggregation_transfer_backend="ucm"
+                ),
+                get_memory=Mock(),
+            ),
+        }
+        with patch.dict(sys.modules, modules):
+            backend.apply()
+
+        sender = pd.UcmKVSender()
+        sender.kv_mgr = self.manager
+        sender.bootstrap_room = self.room
+        req = SimpleNamespace(disagg_kv_sender=sender, output_ids=[7])
+        order = []
+        cache.side_effect = lambda *a, **kw: order.append("cache")
+        with patch.object(
+            pd, "maybe_offload_tail", side_effect=lambda *a: order.append("tail")
+        ):
+            mixin.cache_unfinished_disagg_prefill(mixin, req, chunked=True)
+            cache.assert_called_once_with(mixin, req, chunked=False)
+            mixin.cache_unfinished_disagg_prefill(mixin, req)
+        self.assertEqual(order, ["cache", "cache", "tail"])
+
+        check = prefill.poll_and_all_reduce_attn_cp_tp_group
+        future = Future()
+        future.set_running_or_notify_cancel()
+        self.manager.prefill_rooms[self.room] = pd._PrefillRoom(
+            tail_offload_future=future
+        )
+        self.assertEqual(check([sender], None, None), [poll.Bootstrapping])
+        future.set_result(True)
+        self.assertEqual(check([sender], None, None), [poll.Failed])
+
+    def test_sender_drains_registered_tail_after_peer_failure(self):
+        sender = pd.UcmKVSender()
+        sender.kv_mgr = self.manager
+        sender.bootstrap_room = self.room
+        tail = Future()
+        tail.set_running_or_notify_cancel()
+        chunk = pd._OffloadChunk(0, ["tail"], None, tail, True, 0)
+        state = pd._PrefillRoom(chunks=[chunk])
+        self.manager.prefill_rooms[self.room] = state
+
+        self.assertEqual(sender.poll_after_failure(), poll.Transferring)
+        self.assertTrue(state.aborted)
+        tail.set_result(True)
+        self.assertEqual(sender.poll_after_failure(), poll.Failed)
+
+    def test_tail_offload_future_reused_after_bootstrap_and_held_until_done(self):
+        mgr, sender, submitted, waits, sent = self._make_prefill_sender(
+            page_hashes=["full_page_0"], num_kv_indices=2, state_types=[_StateType.SWA]
+        )
+        future = Future()
+        mgr.write_tracker.submit_offload = lambda ts: submitted.append(ts) or future
+        mgr.prefill_rooms.clear()
+        mgr.request_status[self.room] = poll.Bootstrapping
+        mgr.req_to_decode_prefix_len = {}
+        mgr.pp_size = 1
+        self._offload_tail(sender, 64, 1, 2)
+        self.assertFalse(submitted)
+        self.assertNotIn(self.room, mgr.prefill_rooms)
+        self._offload_tail(sender, 65, 2, 3)
+        state = mgr.prefill_rooms[self.room]
+        self.assertIs(state.tail_offload_future, future)
+        mgr._accept_prefill(self.room)
+        self.assertEqual(mgr.check_status(self.room), poll.Bootstrapping)
+        self.assertNotIn(self.room, mgr.req_to_decode_prefix_len)
+
+        handshake = {
+            "ip": "127.0.0.1",
+            "port": 6000,
+            "prefix": 0,
+            "control": True,
+            "controls": 1,
+            "subscribe": True,
+            "subscribers": 1,
+        }
+        mgr._handle_prefill(b"HANDSHAKE", self.room, handshake)
+        self.assertIs(mgr._accept_prefill(self.room), state)
+        self.assertEqual(mgr.check_status(self.room), poll.WaitingForInput)
+        self.assertEqual(mgr.req_to_decode_prefix_len[self.room], 0)
+        self._offload_tail(sender, 65, 2, 3)
+        self.assertEqual(len(submitted), 1)
+        kv, swa = submitted[0]
+        np.testing.assert_array_equal(kv.device_indices, np.arange(128, 192))
+        np.testing.assert_array_equal(swa.device_indices, np.arange(192, 256))
+        self.assertFalse(state.chunks or waits or sent)
+        sender.send([1, 2], state_indices=[[2, 3]], num_kv_tokens=65)
+        self.assertIsNone(state.tail_offload_future)
+        self.assertEqual(len(submitted), 1)
+        self.assertIs(state.chunks[0].tail, future)
+        self.assertEqual(mgr.poll_prefill(self.room, state), poll.Transferring)
+        self.assertFalse(sent)
+        future.set_result(True)
+        self.assertEqual(mgr.poll_prefill(self.room, state), poll.Success)
+        self.assertEqual(len(sent), 1)
+
     def test_swa_full_page_wait_and_tail_offload_prefetch_roundtrip(self):
         submitted, wait_calls = [], []
         swa_full_future = Future()
@@ -874,6 +1037,7 @@ class UcmPDTest(unittest.TestCase):
         )
 
         # Last chunk: 1 full + 1 tail KV page, and 1 full + 1 tail SWA page.
+        self._offload_tail(sender, 65, 1, 3)
         sender.send(
             [0, 1], state_indices=[np.array([2, 3], dtype=np.int64)], num_kv_tokens=65
         )
@@ -1012,6 +1176,7 @@ class UcmPDTest(unittest.TestCase):
 
         # Chunk 1 (final): 1 full page (h3) + 32-token tail, SWA window covers 2 full + 1 tail.
         sender._prepare_send_indices = lambda kv: (kv, slice(1, 3), True, False)
+        self._offload_tail(sender, 288, 4, 12)
         sender.send(
             [3, 4],
             state_indices=[np.array([10, 11, 12], dtype=np.int64)],
@@ -1158,6 +1323,8 @@ class UcmPDTest(unittest.TestCase):
             all_cp=True,
             page_slice=slice(2, 3),
         )
+        self._offload_tail(sender0, 160, 12)
+        self._offload_tail(sender1, 160, 12)
         sender0.send([10, 11, 12], num_kv_tokens=160)
         sender1.send([10, 11, 12], num_kv_tokens=160)
         self.assertEqual((len(sub0), len(sub1)), (1, 1))
@@ -1311,6 +1478,7 @@ class UcmPDTest(unittest.TestCase):
         decode_mgr._write_aux = lambda idx, aux: None
         decode_mgr.linker = SimpleNamespace(prefetch=lambda t: _done_future(True))
         for mgr, sender, _, _, sent in ranks:
+            self._offload_tail(sender, 96, 11)
             sender.send([10, 11], num_kv_tokens=96)
             self.assertEqual(
                 mgr.poll_prefill(self.room, mgr.prefill_rooms[self.room]), poll.Success
@@ -1341,3 +1509,42 @@ class UcmPDTest(unittest.TestCase):
                 {"cp_rank": 1, "chunk": 0, "start": 0, "keys": []},
                 [b"ok"],
             )
+
+    def test_aborted_room_cancels_and_holds_early_tail_future_before_send(self):
+        tail_future = Future()
+        tail_future.set_running_or_notify_cancel()
+        cancelled = []
+        orig_cancel = tail_future.cancel
+
+        def track_cancel():
+            cancelled.append(True)
+            return orig_cancel()
+
+        tail_future.cancel = track_cancel
+        tracker = SimpleNamespace(
+            submit_offload=lambda transfers: tail_future,
+            wait_keys=lambda keys, pool=pool_name.KV: _done_future(True),
+        )
+        mgr, sender, _, _, _ = self._make_prefill_sender(
+            page_hashes=["h0"],
+            num_kv_indices=2,
+            write_tracker=tracker,
+        )
+        mgr.failure_lock = self.manager.failure_lock
+        mgr.failure_records = {}
+        mgr.request_status[self.room] = poll.Bootstrapping
+        self._offload_tail(sender, 96, 11)
+        mgr.abort_prefill(self.room, "Decode aborted early")
+        self.assertEqual(cancelled, [True])
+        # poll_prefill holds Bootstrapping without prematurely flipping status to Failed.
+        self.assertEqual(
+            mgr.poll_prefill(self.room, mgr.prefill_rooms[self.room]),
+            poll.Bootstrapping,
+        )
+        self.assertEqual(mgr.request_status[self.room], poll.Bootstrapping)
+        tail_future.set_result(False)
+        self.assertEqual(
+            mgr.poll_prefill(self.room, mgr.prefill_rooms[self.room]),
+            poll.Failed,
+        )
+        self.assertEqual(mgr.request_status[self.room], poll.Failed)

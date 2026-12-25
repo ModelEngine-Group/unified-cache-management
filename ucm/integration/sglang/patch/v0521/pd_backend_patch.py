@@ -15,14 +15,7 @@ def apply():
     from sglang.srt.managers import disagg_service
     from sglang.srt.runtime_context import get_disagg, get_memory
 
-    from . import tail_offload_patch
-    from .pd_conn import (
-        UcmKVArgs,
-        UcmKVBootstrapServer,
-        UcmKVManager,
-        UcmKVReceiver,
-        UcmKVSender,
-    )
+    from . import pd_conn, tail_offload_patch
 
     original_lookup = utils.get_kv_class
     if getattr(original_lookup, "_ucm_pd", False):
@@ -44,16 +37,16 @@ def apply():
         queue = constructing_queue.get()
         if queue is None:
             raise RuntimeError("UCM KVArgs construction requires a PD queue")
-        args = UcmKVArgs()
+        args = pd_conn.UcmKVArgs()
         args.bind_scheduler(queue.scheduler, queue.metadata_buffers)
         return args
 
     classes = {
         utils.KVClassType.KVARGS: make_args,
-        utils.KVClassType.MANAGER: UcmKVManager,
-        utils.KVClassType.SENDER: UcmKVSender,
-        utils.KVClassType.RECEIVER: UcmKVReceiver,
-        utils.KVClassType.BOOTSTRAP_SERVER: UcmKVBootstrapServer,
+        utils.KVClassType.MANAGER: pd_conn.UcmKVManager,
+        utils.KVClassType.SENDER: pd_conn.UcmKVSender,
+        utils.KVClassType.RECEIVER: pd_conn.UcmKVReceiver,
+        utils.KVClassType.BOOTSTRAP_SERVER: pd_conn.UcmKVBootstrapServer,
     }
 
     @wraps(original_lookup)
@@ -103,7 +96,7 @@ def apply():
     @wraps(original_create_sender)
     def create_sender(queue, req, num_kv_heads):
         created = original_create_sender(queue, req, num_kv_heads)
-        if created and isinstance(req.disagg_kv_sender, UcmKVSender):
+        if created and isinstance(req.disagg_kv_sender, pd_conn.UcmKVSender):
             req.disagg_kv_sender.set_request(req)
         return created
 
@@ -114,11 +107,15 @@ def apply():
 
     @wraps(original_cache_prefill)
     def cache_unfinished_disagg_prefill(scheduler, req, *, chunked=False):
-        if chunked and isinstance(req.disagg_kv_sender, UcmKVSender):
-            # UCM sends full pages from the store. Enqueue the normal radix
-            # write-through before sending this chunk, even during prefill.
-            chunked = False
-        return original_cache_prefill(scheduler, req, chunked=chunked)
+        sender = req.disagg_kv_sender
+        if not isinstance(sender, pd_conn.UcmKVSender):
+            return original_cache_prefill(scheduler, req, chunked=chunked)
+
+        # UCM needs radix write-through even for intermediate chunks.
+        result = original_cache_prefill(scheduler, req, chunked=False)
+        if not chunked and req.output_ids:
+            pd_conn.maybe_offload_tail(scheduler, req)
+        return result
 
     mixin.cache_unfinished_disagg_prefill = cache_unfinished_disagg_prefill
 
@@ -127,7 +124,7 @@ def apply():
         def retire(scheduler, req):
             result = original(scheduler, req)
             sender = getattr(req, "disagg_kv_sender", None)
-            if isinstance(sender, UcmKVSender):
+            if isinstance(sender, pd_conn.UcmKVSender):
                 sender.clear()
             return result
 
@@ -152,20 +149,15 @@ def apply():
             return polls
         waiting = torch.zeros(len(polls), dtype=torch.int, device="cpu")
         for i, (poller, poll) in enumerate(zip(pollers, polls, strict=True)):
-            if poll == KVPoll.Failed and isinstance(poller, UcmKVSender):
-                mgr, room = poller.kv_mgr, poller.bootstrap_room
-                mgr.abort_prefill(room, reason=None)
-                state = mgr.prefill_rooms.get(room)
-                if state is not None:
-                    waiting[i] = mgr.poll_prefill(room, state) == KVPoll.Transferring
+            if poll == KVPoll.Failed and isinstance(poller, pd_conn.UcmKVSender):
+                waiting[i] = poller.poll_after_failure()
         for group in (attn_tp_cpu_group, attn_cp_cpu_group):
             if torch.distributed.get_world_size(group) > 1:
                 torch.distributed.all_reduce(
                     waiting, torch.distributed.ReduceOp.MAX, group
                 )
         return [
-            KVPoll.Transferring if held else poll
-            for poll, held in zip(polls, waiting.tolist(), strict=True)
+            held or poll for poll, held in zip(polls, waiting.tolist(), strict=True)
         ]
 
     prefill.poll_and_all_reduce_attn_cp_tp_group = poll_prefill

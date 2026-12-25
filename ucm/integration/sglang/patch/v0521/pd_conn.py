@@ -47,6 +47,51 @@ def _extract_swa_pages(state_types, state_indices):
     return None
 
 
+def maybe_offload_tail(scheduler, req) -> None:
+    sender = req.disagg_kv_sender
+    mgr = sender.kv_mgr
+    page_size = mgr.kv_args.page_size
+    end = len(req.origin_input_ids)
+    if end % page_size == 0:
+        return
+    room = sender.bootstrap_room
+    state = mgr.prefill_rooms.get(room)
+    if state is None:
+        state = mgr.prefill_rooms[room] = _PrefillRoom()
+    # Bootstrap completion can revisit the same final prefill result.
+    if state.tail_offload_future is not None:
+        return
+    start = end - end % page_size
+    raw = scheduler.req_to_token_pool.req_to_token[
+        req.kv.req_pool_idx, start : start + 1
+    ]
+    allocator = scheduler.token_to_kv_pool_allocator
+    # Keep the page base on device to avoid a host synchronization.
+    base = allocator.translate_kv_indices_for_transfer(raw)
+    swa_base = None
+    if StateType.SWA in mgr.kv_args.state_types:
+        swa_base = allocator.translate_swa_indices_for_transfer(raw)
+    offsets = torch.arange(page_size, device=mgr.kv_args.device)
+    transfers = [
+        PoolTransfer(
+            PoolName.KV, device_indices=offsets + base, keys=[f"pd_tmp_{room}_tail"]
+        )
+    ]
+    if swa_base is not None:
+        transfers.append(
+            PoolTransfer(
+                PoolName.SWA,
+                device_indices=offsets + swa_base,
+                keys=[f"pd_tmp_{room}_swa_tail"],
+            )
+        )
+    future = mgr.write_tracker.submit_offload(transfers)
+    if future is None:
+        # A missing FIFO entry breaks cross-rank completion alignment.
+        raise RuntimeError(f"UCM PD tail offload was not queued for room={room}")
+    state.tail_offload_future = future
+
+
 def _pages_to_slots(pages, page_size, device):
     tensor = torch.as_tensor(
         np.asarray(pages, dtype=np.int64).reshape(-1),
@@ -89,9 +134,13 @@ class _PrefillRoom:
     required_subscribers: int = 0
     published: int = 0
     aborted: bool = False
+    # Held here until send() transfers ownership to the final chunk.
+    tail_offload_future: Future | None = None
 
     def cancel_handoff(self):
         self.aborted = True
+        if self.tail_offload_future is not None:
+            self.tail_offload_future.cancel()
         for chunk in self.chunks:
             # The linker still owns the PC writes, which can serve other rooms.
             chunk.full = None
@@ -414,6 +463,10 @@ class UcmKVManager(CommonKVManager):
 
     def poll_prefill(self, room, state):
         if state.aborted:
+            future = state.tail_offload_future
+            if future is not None and not future.done():
+                # Before send(), the scheduler cannot accept Transferring.
+                return KVPoll.Bootstrapping
             for chunk in state.chunks:
                 if chunk.tail and not chunk.tail.done():
                     return KVPoll.Transferring
@@ -614,33 +667,14 @@ class UcmKVSender(_UcmRequest, CommonKVSender):
         has_swa_tail = bool(has_tail and swa_pages is not None and len(swa_pages))
 
         def record_tail(target_state):
-            tail_key = f"pd_tmp_{room}_tail"
-            start = int(raw_kv_indices[-1]) * page_size
-            slots = torch.arange(start, start + page_size, device=mgr.kv_args.device)
-            transfers = [
-                PoolTransfer(PoolName.KV, device_indices=slots, keys=[tail_key])
-            ]
-            swa_tail_keys: list[str] | None = None
-            if has_swa_tail:
-                swa_tail_key = f"pd_tmp_{room}_swa_tail"
-                swa_start = int(swa_pages[-1]) * page_size
-                swa_slots = torch.arange(
-                    swa_start, swa_start + page_size, device=mgr.kv_args.device
-                )
-                transfers.append(
-                    PoolTransfer(
-                        PoolName.SWA, device_indices=swa_slots, keys=[swa_tail_key]
-                    )
-                )
-                if owns_aux:
-                    swa_tail_keys = [swa_tail_key]
-            tail_future = mgr.write_tracker.submit_offload(transfers)
+            tail_future = target_state.tail_offload_future
             if tail_future is None:
-                # Failing to enqueue breaks cross-rank pending_offloads FIFO alignment;
-                # fail fast instead of aborting a single room with a drifted queue.
-                raise RuntimeError(
-                    f"UCM PD tail offload was not queued for room={room}"
-                )
+                raise RuntimeError(f"Missing early tail offload for room={room}")
+            target_state.tail_offload_future = None
+            tail_key = f"pd_tmp_{room}_tail"
+            swa_tail_keys = (
+                [f"pd_tmp_{room}_swa_tail"] if has_swa_tail and owns_aux else None
+            )
             entry = _OffloadChunk(
                 index_slice.start,
                 [tail_key] if owns_tail_key else [],
@@ -654,17 +688,14 @@ class UcmKVSender(_UcmRequest, CommonKVSender):
             return entry
 
         if should_skip:
-            # Dummy CP ranks return should_skip=True on the last chunk in SGLang, but
-            # check_hicache_events() still all-reduces pending_offloads across
-            # attn_cp_cpu_group. Enqueue the tail in lockstep so CP0 can settle.
+            # Dummy CP ranks must also drain their early write before release.
             if has_tail and getattr(mgr, "is_dummy_cp_rank", False):
                 dummy_state = mgr.prefill_rooms.setdefault(room, _PrefillRoom())
                 record_tail(dummy_state)
             return
 
         if state is not None and state.aborted:
-            # Keep wrapper.pending_offloads aligned across TP ranks even when an
-            # asynchronous ABORT arrived locally before this send().
+            # An asynchronous abort can arrive between early offload and send().
             if has_tail:
                 record_tail(state)
             return
@@ -687,8 +718,7 @@ class UcmKVSender(_UcmRequest, CommonKVSender):
         full_count = len(kv_indices) - int(owns_tail_key)
         keys = self.page_hashes[offset : offset + full_count]
         chunk = len(state.chunks)
-        # Enqueue and register tail before validating hashes or calling wait_keys()
-        # so cross-rank pending_offloads stays aligned and abort waits for tail I/O.
+        # Register the running write before any validation can abort the room.
         entry = record_tail(state) if has_tail else None
         if len(keys) != full_count:
             mgr.abort_prefill(room, "Missing UCM PD content hashes")
@@ -754,6 +784,15 @@ class UcmKVSender(_UcmRequest, CommonKVSender):
             return mgr.check_status(room) if timeout is None else timeout
         state = mgr.prefill_rooms.get(room)
         return mgr.poll_prefill(room, state) if state is not None else status
+
+    def poll_after_failure(self):
+        """Drain local writes after a rank reports a failed transfer."""
+        mgr, room = self.kv_mgr, self.bootstrap_room
+        mgr.abort_prefill(room, reason=None)
+        state = mgr.prefill_rooms.get(room)
+        if state is None:
+            return KVPoll.Failed
+        return mgr.poll_prefill(room, state)
 
     def abort(self):
         mgr, room = self.kv_mgr, self.bootstrap_room
