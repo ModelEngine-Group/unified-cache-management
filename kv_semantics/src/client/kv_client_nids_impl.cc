@@ -339,10 +339,10 @@ KvClientNidsImpl::WaiterScope::~WaiterScope()
     cv_.notify_all();
 }
 
-std::uint32_t KvClientNidsImpl::ResolveKvnsid(const IoContext& options) const
+std::uint32_t KvClientNidsImpl::ResolveKvnsid(const std::string& kvns) const
 {
-    if (options.kvns.empty()) { return configuredNamespaceId_; }
-    return HashNamespace(options.kvns);
+    if (kvns.empty()) { return configuredNamespaceId_; }
+    return HashNamespace(kvns);
 }
 
 Status KvClientNidsImpl::CheckIoCount(std::size_t count, const char* opName) const
@@ -403,8 +403,9 @@ Status KvClientNidsImpl::BuildEntry(const KVBuffer& buffer, std::uint64_t keyLow
     return Status::OK();
 }
 
-Status KvClientNidsImpl::SubmitEntries(OpType opType, const std::vector<KVBuffer>& entries,
-                                       TaskId& taskId, const IoContext& options)
+Status KvClientNidsImpl::SubmitEntries(OpType opType, const std::string& kvns,
+                                       const std::vector<KVBuffer>& entries, TaskId& taskId,
+                                       const IoContext& options, bool integrityCheck)
 {
     taskId = kInvalidTaskId;
     if (!initialized_.load()) { return NotInitialized(); }
@@ -413,13 +414,14 @@ Status KvClientNidsImpl::SubmitEntries(OpType opType, const std::vector<KVBuffer
 
     auto task = std::make_shared<Task>();
     task->opType = opType;
+    task->integrityCheck = integrityCheck;
     task->submittedAt = std::chrono::steady_clock::now();
-    task->kvnsid = ResolveKvnsid(options);
+    task->kvnsid = ResolveKvnsid(kvns);
     task->prerequisite = options.prerequisite;
     task->entries.reserve(entries.size());
     for (const auto& buffer : entries) {
         ResolvedCacheKey resolved;
-        auto status = keyResolver_->Resolve(buffer.key, options.kvns, resolved);
+        auto status = keyResolver_->Resolve(buffer.key, kvns, resolved);
         if (!status.ok()) { return status; }
         Entry entry;
         status = BuildEntry(buffer, KeyLow(resolved.keyBytes), entry);
@@ -436,8 +438,9 @@ Status KvClientNidsImpl::SubmitEntries(OpType opType, const std::vector<KVBuffer
     return Status::OK();
 }
 
-Status KvClientNidsImpl::SubmitKeys(OpType opType, const std::vector<CacheKey>& keys,
-                                    TaskId& taskId, const IoContext& options)
+Status KvClientNidsImpl::SubmitKeys(OpType opType, const std::string& kvns,
+                                    const std::vector<CacheKey>& keys, TaskId& taskId,
+                                    const IoContext& options, QueryMode queryMode)
 {
     taskId = kInvalidTaskId;
     if (!initialized_.load()) { return NotInitialized(); }
@@ -445,22 +448,28 @@ Status KvClientNidsImpl::SubmitKeys(OpType opType, const std::vector<CacheKey>& 
     if (!countStatus.ok()) { return countStatus; }
     // existPrefix is an optional library symbol; reject prefix queries up front so a
     // request can never enqueue into a worker that would have to fail without a code.
-    if (opType == OpType::QUERY && options.queryMatchMode == 1U && api_.existPrefix == nullptr) {
+    if (opType == OpType::QUERY && queryMode == QueryMode::PREFIX && api_.existPrefix == nullptr) {
         return Status::Error(StatusCode::UNSUPPORTED,
                              "prefix exist is requested but the loaded library does not export "
                              "nids_kv_exist_prefix");
     }
+    // NIDS exposes no reversed query ABI; reject it up front instead of silently
+    // degrading to a per-key exact query.
+    if (opType == OpType::QUERY && queryMode == QueryMode::REVERSED) {
+        return Status::Error(StatusCode::UNSUPPORTED,
+                             "reversed query mode is not supported by the NIDS backend");
+    }
 
     auto task = std::make_shared<Task>();
     task->opType = opType;
-    task->usePrefixExist = opType == OpType::QUERY && options.queryMatchMode == 1U;
+    task->usePrefixExist = opType == OpType::QUERY && queryMode == QueryMode::PREFIX;
     task->submittedAt = std::chrono::steady_clock::now();
-    task->kvnsid = ResolveKvnsid(options);
+    task->kvnsid = ResolveKvnsid(kvns);
     task->prerequisite = options.prerequisite;
     task->keys.reserve(keys.size());
     for (const auto& key : keys) {
         ResolvedCacheKey resolved;
-        auto status = keyResolver_->Resolve(key, options.kvns, resolved);
+        auto status = keyResolver_->Resolve(key, kvns, resolved);
         if (!status.ok()) { return status; }
         task->keys.emplace_back(KeyLow(resolved.keyBytes));
     }
@@ -514,28 +523,42 @@ Status KvClientNidsImpl::Enqueue(const TaskPtr& task)
     return Status::OK();
 }
 
-Status KvClientNidsImpl::QueryAsync(const std::vector<CacheKey>& keys, TaskId& taskId,
-                                    const IoContext& options)
+Status KvClientNidsImpl::QueryAsync(std::string kvns, const std::vector<CacheKey>& keys,
+                                    TaskId& taskId, const IoContext& options, QueryMode queryMode)
 {
-    return SubmitKeys(OpType::QUERY, keys, taskId, options);
+    return SubmitKeys(OpType::QUERY, kvns, keys, taskId, options, queryMode);
 }
 
-Status KvClientNidsImpl::DeleteAsync(const std::vector<CacheKey>& keys, TaskId& taskId,
-                                     const IoContext& options)
+Status KvClientNidsImpl::DeleteAsync(std::string kvns, const std::vector<CacheKey>& keys,
+                                     TaskId& taskId, const IoContext& options)
 {
-    return SubmitKeys(OpType::DELETE, keys, taskId, options);
+    return SubmitKeys(OpType::DELETE, kvns, keys, taskId, options, QueryMode::EXACT);
 }
 
-Status KvClientNidsImpl::LoadAsync(const std::vector<KVBuffer>& entries, TaskId& taskId,
-                                   const IoContext& options)
+Status KvClientNidsImpl::LoadAsync(std::string kvns, const std::vector<KVBuffer>& entries,
+                                   TaskId& taskId, const IoContext& options)
 {
-    return SubmitEntries(OpType::LOAD, entries, taskId, options);
+    return SubmitEntries(OpType::LOAD, kvns, entries, taskId, options, false);
 }
 
-Status KvClientNidsImpl::StoreAsync(const std::vector<KVBuffer>& entries, TaskId& taskId,
-                                    const IoContext& options)
+Status KvClientNidsImpl::LoadAsyncWithConsistence(std::string kvns,
+                                                  const std::vector<KVBuffer>& entries,
+                                                  TaskId& taskId, const IoContext& options)
 {
-    return SubmitEntries(OpType::STORE, entries, taskId, options);
+    taskId = kInvalidTaskId;
+    if (api_.getBatchIntegrity == nullptr) {
+        return Status::Error(
+            StatusCode::UNSUPPORTED,
+            "strong-consistency read is requested but the loaded librdma does not export "
+            "nids_kv_get_batch_integrity");
+    }
+    return SubmitEntries(OpType::LOAD, kvns, entries, taskId, options, true);
+}
+
+Status KvClientNidsImpl::StoreAsync(std::string kvns, const std::vector<KVBuffer>& entries,
+                                    TaskId& taskId, const IoContext& options)
+{
+    return SubmitEntries(OpType::STORE, kvns, entries, taskId, options, false);
 }
 
 void KvClientNidsImpl::WorkerLoop()
@@ -699,7 +722,7 @@ void KvClientNidsImpl::ProcessKeyTask(const TaskPtr& task)
                     // without expanding a per-key bitmap (nothing downstream consumes one).
                     // Out-of-range lengths surface as invalid at the consumers, not clamped
                     // here.
-                    queryResult.prefixHitKeys = static_cast<std::uint32_t>(hitCount);
+                    queryResult.matchedKeyCount = static_cast<std::uint32_t>(hitCount);
                 }
             } else {
                 code = api_.exist(task->kvnsid, blockKeys.data(), count, flags.data());
@@ -752,11 +775,11 @@ void KvClientNidsImpl::ProcessKeyTask(const TaskPtr& task)
     if (isQuery) {
         if (!task->usePrefixExist) {
             // Exact mode counts leading hits from the bitmap; the prefix path assigned
-            // prefixHitKeys straight from the backend-reported length above.
-            queryResult.prefixHitKeys = 0;
+            // matchedKeyCount straight from the backend-reported length above.
+            queryResult.matchedKeyCount = 0;
             for (const auto exists : queryResult.exists) {
                 if (exists == 0) { break; }
-                ++queryResult.prefixHitKeys;
+                ++queryResult.matchedKeyCount;
             }
         }
         queryResult.valueSizes.clear();
@@ -818,10 +841,11 @@ void KvClientNidsImpl::ProcessEntryTask(const TaskPtr& task)
                 KV_METRIC("kv_client_task_process_duration_seconds"),
                 std::chrono::duration<double>(sendStartedAt - task->processingStartedAt).count());
         }
+        const auto getFn = task->integrityCheck ? api_.getBatchIntegrity : api_.getBatch;
         const auto code =
             task->opType == OpType::LOAD
-                ? api_.getBatch(nidsTaskId, task->kvnsid, handles.data(), blockKeys.data(),
-                                mrOffsets.data(), storageOffsets.data(), blockLengths.data(), count)
+                ? getFn(nidsTaskId, task->kvnsid, handles.data(), blockKeys.data(),
+                        mrOffsets.data(), storageOffsets.data(), blockLengths.data(), count)
                 : api_.putBatch(nidsTaskId, task->kvnsid, handles.data(), blockKeys.data(),
                                 mrOffsets.data(), storageOffsets.data(), blockLengths.data(),
                                 count);
@@ -853,7 +877,10 @@ void KvClientNidsImpl::ProcessEntryTask(const TaskPtr& task)
         }
         failure = Status::Error(
             nids::MapNidsError(code),
-            std::string(task->opType == OpType::LOAD ? "nids_kv_get_batch" : "nids_kv_put_batch") +
+            std::string(
+                task->opType == OpType::LOAD
+                    ? (task->integrityCheck ? "nids_kv_get_batch_integrity" : "nids_kv_get_batch")
+                    : "nids_kv_put_batch") +
                 " failed: " + nids::NidsContext::Instance().ErrorString(code) +
                 ", entries=" + std::to_string(count) + " kvnsid=" + std::to_string(task->kvnsid));
     }
@@ -999,6 +1026,22 @@ Status KvClientNidsImpl::Wait(TaskId taskId, std::uint64_t timeoutMs, TaskResult
     RemoveTask(taskId);
     RecordWaitMetrics(status, result.status);
     return status;
+}
+
+Status KvClientNidsImpl::GetFinished(const std::vector<TaskId>& taskIds,
+                                     std::vector<TaskResult>& results)
+{
+    results.clear();
+    results.reserve(taskIds.size());
+    for (auto taskId : taskIds) {
+        auto& result = results.emplace_back();
+        if (!Check(taskId)) {
+            result.status.code = StatusCode::IN_PROGRESS;
+        } else if (auto status = Wait(taskId, 0, result); !status.ok()) {
+            result.status = status;
+        }
+    }
+    return Status::OK();
 }
 
 Status KvClientNidsImpl::WaitTask(const TaskPtr& task, Status& resultStatus)
@@ -1290,7 +1333,7 @@ Status KvClientNidsImpl::RegisterRegions(const std::vector<MemoryRegion>& region
     return Status::OK();
 }
 
-Status KvClientNidsImpl::UnregisterRegions(const std::vector<MRHandle>& handles)
+Status KvClientNidsImpl::UnregisterRegions(const std::vector<RegisteredMemory>& registeredRegions)
 {
     // A shut-down client already released every region with nids_kv_destroy, so this
     // is a no-op rather than an error: teardown paths call it unconditionally.
@@ -1298,7 +1341,8 @@ Status KvClientNidsImpl::UnregisterRegions(const std::vector<MRHandle>& handles)
     std::size_t retired = 0;
     {
         std::lock_guard<std::mutex> lock{regionMu_};
-        for (const auto handle : handles) {
+        for (const auto& region : registeredRegions) {
+            const auto handle = region.handle;
             if (handle == kInvalidMRHandle) { continue; }
             retired += regions_.erase(handle);
         }

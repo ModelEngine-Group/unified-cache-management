@@ -11,6 +11,7 @@
  *  nids_kv_register_regions()      -> register cache MRs only (may be called more 
  *                                     than once; regions are appended)
  *  nids_kv_put_batch()/get_batch() -> submit IO, returns a task id
+ *  nids_kv_get_batch_integrity()   -> strong-consistency read, validates value blocks
  *  nids_kv_check()                 -> non-blocking completion probe (non-consuming)
  *  nids_kv_wait()                  -> blocking wait for one task
  *  nids_kv_exist()/delete()        -> synchronous control operations
@@ -117,11 +118,22 @@ RDMA_API int32_t nids_kv_get_batch(uint64_t task_id, uint32_t kvnsid,
                                     const uint64_t* block_lengths,
                                     uint32_t count);
 
+/* Strong-consistency read: same signature as nids_kv_get_batch, sets
+ * IntegrityCheck=1 (DW11[30]) and validates the returned value blocks. */
+RDMA_API int32_t nids_kv_get_batch_integrity(uint64_t task_id, uint32_t kvnsid,
+                                              const uint64_t* handles,
+                                              const NidsKvBlockKey* keys,
+                                              const uint64_t* mr_offsets,
+                                              const uint64_t* storage_offsets,
+                                              const uint64_t* block_lengths,
+                                              uint32_t count);
+
 /* Blocking wait. wait_mode is NIDS_KV_WAIT_BLOCK or NIDS_KV_WAIT_NONBLOCK.
  * out_entry_status receives one 4 bit protocol status per submitted entry
  * (0 success, 1 retry advised, 2 no retry advised, 3 key not found, 4 data not
- * exist). If inout_capacity is too small, out_entry_count is set to the
- * required size and NIDS_KV_ERR_BUFFER_TOO_SMALL is returned */
+ * exist, 5 value block not integrity). If inout_capacity is too small,
+ * out_entry_count is set to the required size and NIDS_KV_ERR_BUFFER_TOO_SMALL
+ * is returned */
 RDMA_API int32_t nids_kv_wait(uint64_t task_id, uint32_t wait_mode,
                                 uint8_t* out_entry_status, uint32_t inout_capacity,
                                 uint32_t* out_entry_count);

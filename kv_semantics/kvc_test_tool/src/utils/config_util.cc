@@ -220,6 +220,7 @@ void ConfigUtil::Print() const
     LOG_INFO("runtime={}", GetRuntime());
     LOG_INFO("loop={}", GetLoop());
     LOG_INFO("perf={}", GetPerf());
+    LOG_INFO("strongconsistency={}", GetStrongConsistency() ? "on" : "off");
     LOG_INFO("detail_value_bytes={}", GetDetailValueBytes());
     LOG_INFO("onlyconnect={}", GetOnlyConnect());
     LOG_INFO("autodisconnect={}", GetAutoDisconnect());

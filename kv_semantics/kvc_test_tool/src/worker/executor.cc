@@ -44,12 +44,13 @@ std::int64_t CurrentNs()
         .count();
 }
 
-/** input 的 ns 直接填 IoContext.kvns：协议帧 namespace id 由 kv client 哈希派生（与对端 view
- * 同口径）；exist 的 prefix 显式下发（缺省 false 精确匹配），工具行为不随 kv client conf 漂移 */
+/** input 的 ns 作为显式 kvns 参数随调用下发：协议帧 namespace id 由 kv client 哈希派生（与对端 view
+ * 同口径）；exist 的 queryMode 经 QueryAsync 尾参显式下发（接口缺省 PREFIX 前缀匹配，工具两态都显式
+ * 声明），工具行为不随 kv client conf 漂移 */
 kv::IoContext MakeIoContext(const Request &request)
 {
-    kv::IoContext options{request.ns};
-    options.queryMatchMode = request.prefix ? 1U : 0U;
+    (void)request;
+    kv::IoContext options;
     return options;
 }
 
@@ -100,6 +101,8 @@ void Executor::SetAllocator(DeviceAllocator *allocator) { allocator_ = allocator
 
 void Executor::SetPerfMode(bool perf) { perf_ = perf; }
 
+void Executor::SetStrongConsistency(bool on) { strongConsistency_ = on; }
+
 void Executor::SetDetailValueLimit(std::size_t bytes) { detailValueLimit_ = bytes; }
 
 bool Executor::Submit(OpType op, const Request &request, kv::TaskId &taskId, std::string &err)
@@ -111,16 +114,26 @@ bool Executor::Submit(OpType op, const Request &request, kv::TaskId &taskId, std
     bool submitted = false;
     switch (op) {
         case OpType::QUERY:
-            submitted = client_->QueryAsync(request.keys, taskId, MakeIoContext(request), err);
+            submitted = client_->QueryAsync(
+                request.ns, request.keys, taskId, MakeIoContext(request),
+                request.prefix ? kv::QueryMode::PREFIX : kv::QueryMode::EXACT, err);
             break;
         case OpType::STORE:
-            submitted = client_->StoreAsync(request.entries, taskId, MakeIoContext(request), err);
+            submitted = client_->StoreAsync(request.ns, request.entries, taskId,
+                                            MakeIoContext(request), err);
             break;
         case OpType::LOAD:
-            submitted = client_->LoadAsync(request.entries, taskId, MakeIoContext(request), err);
+            if (strongConsistency_) {
+                submitted = client_->LoadAsyncWithConsistence(request.ns, request.entries, taskId,
+                                                              MakeIoContext(request), err);
+            } else {
+                submitted = client_->LoadAsync(request.ns, request.entries, taskId,
+                                               MakeIoContext(request), err);
+            }
             break;
         case OpType::DELETE:
-            submitted = client_->DeleteAsync(request.keys, taskId, MakeIoContext(request), err);
+            submitted =
+                client_->DeleteAsync(request.ns, request.keys, taskId, MakeIoContext(request), err);
             break;
     }
     if (!submitted) {
@@ -167,7 +180,7 @@ bool Executor::FinishQuery(const Request &request, std::size_t reqIdx, const kv:
     // 精确模式校验位图完整性；前缀模式校验长度值域（超范围判 invalid，防 found 下溢，
     // 后端异常值显式暴露而非静默截断）
     if (!result.status.ok() || !result.queryResult.has_value() ||
-        (request.prefix ? result.queryResult->prefixHitKeys > keys.size()
+        (request.prefix ? result.queryResult->matchedKeyCount > keys.size()
                         : result.queryResult->exists.size() != keys.size())) {
         LOG_ERROR("Executor: query result invalid, task status code={}",
                   static_cast<int>(result.status.code));
@@ -178,7 +191,7 @@ bool Executor::FinishQuery(const Request &request, std::size_t reqIdx, const kv:
     // found 口径两模式等值：前缀取接口返回的前缀命中数（无位图可数）
     std::uint64_t found = 0;
     if (request.prefix) {
-        found = result.queryResult->prefixHitKeys;
+        found = result.queryResult->matchedKeyCount;
     } else {
         for (std::size_t i = 0; i < keys.size(); ++i) {
             if (result.queryResult->exists[i] != 0) { ++found; }
@@ -360,7 +373,7 @@ void Executor::WriteExistLog(const Request &request, std::size_t reqIdx,
     if (perf_) {
         const bool allHit =
             request.prefix
-                ? result.queryResult->prefixHitKeys >= request.keys.size()
+                ? result.queryResult->matchedKeyCount >= request.keys.size()
                 : std::all_of(result.queryResult->exists.begin(), result.queryResult->exists.end(),
                               [](std::uint8_t hit) { return hit != 0; });
         if (allHit) { return; }
@@ -390,7 +403,7 @@ void Executor::WriteExistLog(const Request &request, std::size_t reqIdx,
     const std::string line =
         "id(" + std::to_string(reqIdx) + "), (exist), ns (" + NsDisplay(request) + "), prefix (" +
         (request.prefix ? "true" : "false") + "), all_block_ids[" + rawKeys + "] key_high[" +
-        highs + "] prefix_hit_len (" + std::to_string(result.queryResult->prefixHitKeys) + ")" +
+        highs + "] prefix_hit_len (" + std::to_string(result.queryResult->matchedKeyCount) + ")" +
         tail + " key_high2_low8[" + highLows + "]";
     LOG_INFO_OTHER("{}", line);
 }

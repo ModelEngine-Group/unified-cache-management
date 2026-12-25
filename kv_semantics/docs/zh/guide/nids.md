@@ -40,7 +40,7 @@ std::unique_ptr<kv::KvClient> UcmAsuCreateKvClientNids();  // dlopen 消费方�
 | `nids.endpoint_config_path` | 否 | 库内推导 | endpoint/路由配置 |
 | `nids.agent_config_path` | 否 | 不启用 agent | |
 | `nids.device_id` | 否 | `transportConfigs[0].deviceId`，再退 `-1` | `-1` 表示使用当前 ACL device |
-| `nids.kv_ns_id` | 否 | `0` | 请求未提供 `IoOptions::kvns` 时使用的命名空间 |
+| `nids.kv_ns_id` | 否 | `0` | 请求未显式提供 `kvns` 参数时使用的命名空间 |
 | `nids.max_io_count` | 否 | `4096` | 单次请求允许的最大 IO 数；超过直接返回 `INVALID_ARGUMENT`，客户端不做分批 |
 | `nids.shutdown_waiter_timeout_ms` | 否 | `5000` | `Shutdown` 等待仍在 `nids_kv_wait` 中的调用方退出的时长，必须为正数 |
 | `client.backend` | 否 | `asu` | `nids` 选择本实现 |
@@ -85,10 +85,15 @@ UCM `AsuStore` 侧的对应键：`asu_backend: nids`、`asu_nids_main_config_pat
    约定一致。探测本身失败时返回"已完成"，把错误留给随后的 `Wait` 上报，避免调用方在轮询里死等。
    **`nids_kv_check` 是必需符号**：缺失时 `Init` 直接返回 `UNSUPPORTED` 并指出缺哪个符号——否则
    轮询完成状态的调用方（如 vLLM 的 dump）会永远等不到完成。
-7. **`IoOptions::prerequisite`** 在消费该任务的线程（IO 线程或控制线程）上执行一次，失败则不产生
+7. **`IoContext::prerequisite`** 在消费该任务的线程（IO 线程或控制线程）上执行一次，失败则不产生
    IO，任务以该错误完成。
 8. **被放弃的 ABI 任务会被尽快回收**：`Wait` 超时放弃任务后，若该任务已提交进库，由一个专用的回收
    线程立即 `nids_kv_wait` 掉它，把 stripe/流控预算还给库，而不是留到 `nids_kv_destroy`。
+9. **强一致读（`LoadAsyncWithConsistence`）**：走可选的 `nids_kv_get_batch_integrity` 符号，该校验
+   返回的 value block（ABI 置 `IntegrityCheck=1`，DW11[30]）。若已加载的 `librdma.so` 未导出该符号，
+   调用直接返回 `UNSUPPORTED` 且不提交任务（`taskId == kInvalidTaskId`），**绝不降级**为普通
+   `nids_kv_get_batch`。未通过校验的 entry 上报协议状态 `5`（"value block not integrity"），为终止态、
+   不可重试，映射为 `IO_ERROR`，整批上报为 `PARTIAL_FAILED`（而非 `NOT_FOUND`）。
 
 ## IO 参数映射
 
@@ -100,7 +105,7 @@ UCM `AsuStore` 侧的对应键：`asu_backend: nids`、`asu_nids_main_config_pat
 | `mr_offset` | `buffer.region.addr - 注册时的基址` |
 | `block_length` | `buffer.region.size`（必须 512 对齐） |
 | `storage_offset` | `KVBuffer::offset` |
-| `kvnsid` | `IoOptions::kvns` 的 `XXH32(seed=5381)`；为空时用 `nids.kv_ns_id` |
+| `kvnsid` | 请求 `kvns` 的 `XXH32(seed=5381)`；为空时用 `nids.kv_ns_id` |
 
 ## 状态映射
 
@@ -111,7 +116,8 @@ UCM `AsuStore` 侧的对应键：`asu_backend: nids`、`asu_nids_main_config_pat
 服务端 CQE 错误（`[-0x107FF,-0x10000]`）保留在消息中。
 
 每个 entry 的 4bit 协议状态：`0→OK`、`1→ENTRY_RETRY_ADVISED`、`2→ENTRY_NO_RETRY_ADVISED`、
-`3→ENTRY_KEY_NOT_FOUND`、`4→ENTRY_DATA_NOT_EXIST`。存在性查询的 entry 状态与 ASU 路径一致：
+`3→ENTRY_KEY_NOT_FOUND`、`4→ENTRY_DATA_NOT_EXIST`、`5→IO_ERROR`（value block 未通过完整性校验，来自
+`nids_kv_get_batch_integrity`）。存在性查询的 entry 状态与 ASU 路径一致：
 命中 `ENTRY_KEY_EXIST`、未命中 `ENTRY_KEY_NOT_EXIST`；删除操作 `out_deleted=0` 的条目返回
 `ENTRY_DELETE_FAILED`。
 

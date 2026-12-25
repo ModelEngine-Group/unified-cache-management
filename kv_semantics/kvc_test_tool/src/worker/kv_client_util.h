@@ -39,17 +39,21 @@ public:
     bool RegisterRegions(const std::vector<kv::MemoryRegion> &regions,
                          std::vector<kv::RegisteredMemory> &registered,
                          std::string &err);  // 成功后逐项对应
-    bool UnregisterRegions(const std::vector<kv::MRHandle> &handles,
+    bool UnregisterRegions(const std::vector<kv::RegisteredMemory> &regions,
                            std::string &err);  // 在途任务引用的区域须先等任务完成
 
-    bool StoreAsync(const std::vector<kv::KVBuffer> &entries, kv::TaskId &taskId,
-                    const kv::IoContext &options, std::string &err);
-    bool LoadAsync(const std::vector<kv::KVBuffer> &entries, kv::TaskId &taskId,
-                   const kv::IoContext &options, std::string &err);
-    bool QueryAsync(const std::vector<kv::CacheKey> &keys, kv::TaskId &taskId,
-                    const kv::IoContext &options, std::string &err);
-    bool DeleteAsync(const std::vector<kv::CacheKey> &keys, kv::TaskId &taskId,
-                     const kv::IoContext &options, std::string &err);
+    bool StoreAsync(const std::string &kvns, const std::vector<kv::KVBuffer> &entries,
+                    kv::TaskId &taskId, const kv::IoContext &options, std::string &err);
+    bool LoadAsync(const std::string &kvns, const std::vector<kv::KVBuffer> &entries,
+                   kv::TaskId &taskId, const kv::IoContext &options, std::string &err);
+    bool LoadAsyncWithConsistence(const std::string &kvns, const std::vector<kv::KVBuffer> &entries,
+                                  kv::TaskId &taskId, const kv::IoContext &options,
+                                  std::string &err);
+    bool QueryAsync(const std::string &kvns, const std::vector<kv::CacheKey> &keys,
+                    kv::TaskId &taskId, const kv::IoContext &options, kv::QueryMode queryMode,
+                    std::string &err);
+    bool DeleteAsync(const std::string &kvns, const std::vector<kv::CacheKey> &keys,
+                     kv::TaskId &taskId, const kv::IoContext &options, std::string &err);
 
     /**
      * 阻塞等待任务完成（全链路唯一阻塞点），超时也会消费任务

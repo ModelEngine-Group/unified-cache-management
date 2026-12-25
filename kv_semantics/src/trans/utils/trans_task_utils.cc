@@ -172,10 +172,8 @@ QueryResult BuildQueryResultFromEntryStatus(const std::vector<Status>& entryStat
     queryResult.exists.assign(entryStatus.size(), 0);
     for (std::size_t index = 0; index < entryStatus.size(); ++index) {
         queryResult.exists[index] = entryStatus[index].code == StatusCode::ENTRY_KEY_EXIST;
-        if (queryResult.prefixHitKeys == index && queryResult.exists[index] != 0) {
-            ++queryResult.prefixHitKeys;
-        }
     }
+    UpdateMatchedKeyCount(queryResult);
     return queryResult;
 }
 

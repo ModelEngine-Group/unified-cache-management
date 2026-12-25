@@ -42,34 +42,51 @@ public:
 
     Status Init(const KvClientConfig&) override { return Unsupported(); }
     Status Shutdown() override { return Status::OK(); }
-    Status QueryAsync(const std::vector<CacheKey>&, TaskId& taskId, const IoContext&) override
+    Status QueryAsync(std::string, const std::vector<CacheKey>&, TaskId& taskId, const IoContext&,
+                      QueryMode) override
     {
         taskId = kInvalidTaskId;
         return Unsupported();
     }
-    Status LoadAsync(const std::vector<KVBuffer>&, TaskId& taskId, const IoContext&) override
+    Status LoadAsync(std::string, const std::vector<KVBuffer>&, TaskId& taskId,
+                     const IoContext&) override
     {
         taskId = kInvalidTaskId;
         return Unsupported();
     }
-    Status StoreAsync(const std::vector<KVBuffer>&, TaskId& taskId, const IoContext&) override
+    Status LoadAsyncWithConsistence(std::string, const std::vector<KVBuffer>&, TaskId& taskId,
+                                    const IoContext&) override
     {
         taskId = kInvalidTaskId;
         return Unsupported();
     }
-    Status DeleteAsync(const std::vector<CacheKey>&, TaskId& taskId, const IoContext&) override
+    Status StoreAsync(std::string, const std::vector<KVBuffer>&, TaskId& taskId,
+                      const IoContext&) override
+    {
+        taskId = kInvalidTaskId;
+        return Unsupported();
+    }
+    Status DeleteAsync(std::string, const std::vector<CacheKey>&, TaskId& taskId,
+                       const IoContext&) override
     {
         taskId = kInvalidTaskId;
         return Unsupported();
     }
     bool Check(TaskId) override { return true; }
     Status Wait(TaskId, std::uint64_t, TaskResult&) override { return Unsupported(); }
+    Status GetFinished(const std::vector<TaskId>&, std::vector<TaskResult>&) override
+    {
+        return Unsupported();
+    }
     Status RegisterRegions(const std::vector<MemoryRegion>&,
                            std::vector<RegisteredMemory>&) override
     {
         return Unsupported();
     }
-    Status UnregisterRegions(const std::vector<MRHandle>&) override { return Unsupported(); }
+    Status UnregisterRegions(const std::vector<RegisteredMemory>&) override
+    {
+        return Unsupported();
+    }
 
 private:
     Status Unsupported() const { return Status::Error(StatusCode::UNSUPPORTED, message_); }

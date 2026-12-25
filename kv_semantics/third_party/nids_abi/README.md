@@ -48,6 +48,10 @@ Anything not listed below must match the delivery byte for byte.
 - `nids_kv_check` was added without bumping `NID_KV_ABI_VERSION`, so a client cannot tell an old
   library from a new one and has to treat the probe as optional. Any client that relies on
   non-blocking completion polling then stalls silently against an older library.
+- `nids_kv_get_batch_integrity` (the strong-consistency read) was added without bumping
+  `NID_KV_ABI_VERSION`, so the client cannot tell an old library from a new one by version and still
+  resolves the symbol as optional. `LoadAsyncWithConsistence` returns UNSUPPORTED — never downgrading
+  to a plain `nids_kv_get_batch` — when it is missing.
 - `NIDS_KV_ABI.md` says "位置 `task_id` 视为已完成" in the completion-check section; the intended
   contract (and the header comment) is that an **unknown** task id is reported as completed.
 - The ABI has no way to query the maximum number of IOs per call, so the client can only guard with

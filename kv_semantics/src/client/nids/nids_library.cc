@@ -79,6 +79,7 @@ const char* EntryStatusName(std::uint8_t status)
         case 2: return "no retry advised";
         case 3: return "key not found";
         case 4: return "data not exist";
+        case 5: return "value block not integrity";
         default: return "unknown";
     }
 }
@@ -210,6 +211,7 @@ Status NidsContext::EnsureLoaded(const std::string& libraryPath, std::string& er
     // completion and callers that poll it (vLLM dumps) would stall silently.
     track(ResolveSymbol(handle_, "nids_kv_check", api_.check), "nids_kv_check");
     // Optional helpers: present in the reference ABI, not required to operate.
+    (void)ResolveSymbol(handle_, "nids_kv_get_batch_integrity", api_.getBatchIntegrity);
     (void)ResolveSymbol(handle_, "nids_kv_exist_prefix", api_.existPrefix);
     (void)ResolveSymbol(handle_, "nids_kv_get_cache_addrs", api_.getCacheAddrs);
     (void)ResolveSymbol(handle_, "nids_kv_qp_count", api_.qpCount);

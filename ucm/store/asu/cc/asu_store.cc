@@ -257,7 +257,7 @@ kv::TransportConfig BuildTransportConfig(const Config& config, std::size_t index
 // only names the backend still gets these. emplace keeps file values authoritative.
 void ApplyNidsAttrs(const Config& config, kv::KvClientConfig& asuConfig)
 {
-    // AsuStore never passes IoContext::kvns, so the namespace comes from kv_ns_ids with
+    // AsuStore passes an empty kvns, so the namespace comes from kv_ns_ids with
     // the same selection rule as the transport path. NIDS does not require one.
     if (!config.kvNsIds.empty()) {
         const std::size_t kvNsIndex = config.uniqueId.find("_fawa_wa") == std::string::npos ? 0 : 1;
@@ -457,7 +457,9 @@ private:
 
         auto keys = BuildBlockKeys(blocks, num);
         kv::QueryResult queryResult;
-        auto status = Query(keys, queryResult);
+        // The ASU transport backend reports per-key existence only (it routes every
+        // query mode the same way), so all lookup paths submit EXACT queries.
+        auto status = Query(keys, queryResult, kv::QueryMode::EXACT);
         if (status.code == AsuStatusCode::TIMEOUT) {
             RecordLookupTimeout();
             return static_cast<ssize_t>(-1);
@@ -466,12 +468,12 @@ private:
             LogAsuStatus("prefix query", status);
             return ConvertStatus(status);
         }
-        if (queryResult.prefixHitKeys > keys.size()) {
+        if (queryResult.matchedKeyCount > keys.size()) {
             return Status::Error("ASU prefix hit keys out of range");
         }
 
-        if (queryResult.prefixHitKeys == 0) { return static_cast<ssize_t>(-1); }
-        return static_cast<ssize_t>(queryResult.prefixHitKeys - 1);
+        if (queryResult.matchedKeyCount == 0) { return static_cast<ssize_t>(-1); }
+        return static_cast<ssize_t>(queryResult.matchedKeyCount - 1);
     }
 
     Expected<ssize_t> QueryReverse(const Detail::BlockId* blocks, size_t num)
@@ -480,7 +482,7 @@ private:
 
         auto keys = BuildBlockKeys(blocks, num);
         kv::QueryResult queryResult;
-        auto status = Query(keys, queryResult);
+        auto status = Query(keys, queryResult, kv::QueryMode::EXACT);
         if (status.code == AsuStatusCode::TIMEOUT) {
             RecordLookupTimeout();
             return static_cast<ssize_t>(-1);
@@ -623,10 +625,10 @@ private:
                                                "prerequisite event synchronization failed");
             };
         }
-        kv::IoContext ioContext{""};
+        kv::IoContext ioContext{};
         ioContext.prerequisite = std::move(prerequisite);
-        auto status = store ? client_->StoreAsync(entries.Value(), taskId, ioContext)
-                            : client_->LoadAsync(entries.Value(), taskId);
+        auto status = store ? client_->StoreAsync("", entries.Value(), taskId, ioContext)
+                            : client_->LoadAsync("", entries.Value(), taskId);
         if (!status.ok()) {
             LogAsuStatus("submit task", status);
             return ConvertStatus(status);
@@ -1006,10 +1008,11 @@ private:
         throw std::logic_error("unhandled ASU tensor layout");
     }
 
-    AsuStatus Query(const std::vector<kv::CacheKey>& keys, kv::QueryResult& result) const
+    AsuStatus Query(const std::vector<kv::CacheKey>& keys, kv::QueryResult& result,
+                    kv::QueryMode queryMode) const
     {
         kv::TaskId taskId = kv::kInvalidTaskId;
-        auto status = client_->QueryAsync(keys, taskId);
+        auto status = client_->QueryAsync("", keys, taskId, {}, queryMode);
         if (!status.ok()) { return status; }
 
         kv::TaskResult taskResult;
@@ -1030,7 +1033,7 @@ private:
 
         auto keys = BuildBlockKeys(blocks, num);
         kv::QueryResult queryResult;
-        auto status = Query(keys, queryResult);
+        auto status = Query(keys, queryResult, kv::QueryMode::EXACT);
         if (status.code == AsuStatusCode::TIMEOUT) {
             RecordLookupTimeout();
             return result;

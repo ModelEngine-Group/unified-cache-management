@@ -35,7 +35,7 @@ inline bool IsKeyOnlyOp(OrcOp op) { return op == OrcOp::EXIST || op == OrcOp::DE
 /** input.txt 单条指令的解析结果 */
 struct RequestOrc {
     OrcOp op{OrcOp::GET};
-    std::string ns;  // 经 IoContext.kvns 传递，须与对端 namespace 名一致
+    std::string ns;  // 经显式 kvns 参数传递，须与对端 namespace 名一致
     std::uint64_t keyLow64{0};
     std::uint16_t keyHigh16{0};
     std::string rawKey;       // 原文 key 或生成的完整十进制 key，用于 value 种子和明细日志

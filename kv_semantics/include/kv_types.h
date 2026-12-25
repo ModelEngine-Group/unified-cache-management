@@ -119,27 +119,25 @@ struct Status {
     static Status Error(StatusCode c, std::string msg) { return Status{c, std::move(msg)}; }
 };
 
-// Per-request namespace and work that must finish before IO dispatch.
+// How a query interprets its keys. Only the NIDS backend consumes this today; the
+// transport backend accepts it for API compatibility but routes all modes the same way.
+enum class QueryMode : std::uint8_t { PREFIX = 0, EXACT = 1, REVERSED = 2 };
+
+// Per-request work that must finish before IO dispatch. The storage namespace moved to
+// the explicit kvns argument on each KvClient method; the query match mode moved to the
+// QueryMode argument on QueryAsync.
 struct IoContext {
-    explicit IoContext(std::string namespaceName) : kvns(std::move(namespaceName)) {}
-    // Base storage namespace for the request. The client may refine it per engine key
-    // using cache group, pool, or pipeline stage information.
-    std::string kvns;
-
-    std::uint64_t epoch{kInvalidEpoch};
-
-    // 0 : exact match  1: prefix match  2-255: reserved
-    std::uint8_t queryMatchMode{0};
-
     // Runs once on the client worker; captured resources must remain valid until completion.
     std::function<Status()> prerequisite;
+
+    std::uint64_t epoch{kInvalidEpoch};
 
     bool HasEpoch() const noexcept { return epoch != kInvalidEpoch; }
 };
 
 struct QueryResult {
     std::vector<std::uint8_t> exists;
-    std::uint32_t prefixHitKeys{0};
+    std::uint32_t matchedKeyCount{0};
     // Logical bytes in input order. Read only for successful hits.
     // Zero for an unconfigured namespace. Empty when no sizes are configured.
     std::vector<std::size_t> valueSizes{};
@@ -263,9 +261,6 @@ struct KvClientConfig {
     // Loads client configuration from a key-value file without initializing a client.
     static Status LoadFromFile(const std::string& configPath, KvClientConfig& config);
 
-    // Chooses the implementation created by CreateKvClient(config). The default keeps the
-    // ASU transport path so existing configurations are unaffected.
-    KvClientBackend backend{KvClientBackend::ASU_TRANSPORT};
     KeyResolutionConfig keyResolution;
     std::string clientId;
     std::vector<std::string> viewServiceAddrs;
@@ -279,7 +274,14 @@ struct KvClientConfig {
     bool useBatchIoForSingleKey{true};
     SharedProviderMode sharedProviderMode{SharedProviderMode::INDEPENDENT};
     std::unordered_map<std::string, std::string> attrs;
+    // Chooses the implementation created by CreateKvClient(config). The default keeps the
+    // ASU transport path so existing configurations are unaffected.
+    KvClientBackend backend{KvClientBackend::ASU_TRANSPORT};
     std::unordered_map<std::string, std::size_t> namespaceValueSizes;
+    bool enableOffsetMapping{false};
 };
+
+// Initialization from a default file and an override file is currently unsupported.
+Status Init(const std::string& defaultConfig, const std::string& mergeConfig);
 
 }  // namespace kv

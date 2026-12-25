@@ -20,7 +20,7 @@ extern "C" {
 
 /* One recorded put/get/exist/delete call. */
 typedef struct NidsStubCall {
-    int32_t op; /* 0 = put, 1 = get, 2 = exist, 3 = delete, 4 = exist_prefix */
+    int32_t op; /* 0 = put, 1 = get, 2 = exist, 3 = delete, 4 = exist_prefix, 5 = get_integrity */
     uint64_t task_id;
     uint32_t kvnsid;
     uint32_t count;

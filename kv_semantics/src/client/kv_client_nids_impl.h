@@ -61,22 +61,27 @@ public:
     Status Init(const KvClientConfig& config) override;
     Status Shutdown() override;
 
-    Status QueryAsync(const std::vector<CacheKey>& keys, TaskId& taskId,
-                      const IoContext& options = IoContext{""}) override;
-    Status LoadAsync(const std::vector<KVBuffer>& entries, TaskId& taskId,
-                     const IoContext& options = IoContext{""}) override;
-    Status StoreAsync(const std::vector<KVBuffer>& entries, TaskId& taskId,
-                      const IoContext& options = IoContext{""}) override;
-    Status DeleteAsync(const std::vector<CacheKey>& keys, TaskId& taskId,
-                       const IoContext& options = IoContext{""}) override;
+    Status QueryAsync(std::string kvns, const std::vector<CacheKey>& keys, TaskId& taskId,
+                      const IoContext& options = {},
+                      QueryMode queryMode = QueryMode::PREFIX) override;
+    Status LoadAsync(std::string kvns, const std::vector<KVBuffer>& entries, TaskId& taskId,
+                     const IoContext& options = {}) override;
+    Status LoadAsyncWithConsistence(std::string kvns, const std::vector<KVBuffer>& entries,
+                                    TaskId& taskId, const IoContext& options = {}) override;
+    Status StoreAsync(std::string kvns, const std::vector<KVBuffer>& entries, TaskId& taskId,
+                      const IoContext& options = {}) override;
+    Status DeleteAsync(std::string kvns, const std::vector<CacheKey>& keys, TaskId& taskId,
+                       const IoContext& options = {}) override;
 
     // Probes nids_kv_check for submitted tasks; never consumes the task.
     bool Check(TaskId taskId) override;
     Status Wait(TaskId taskId, std::uint64_t timeoutMs, TaskResult& result) override;
+    Status GetFinished(const std::vector<TaskId>& taskIds,
+                       std::vector<TaskResult>& results) override;
 
     Status RegisterRegions(const std::vector<MemoryRegion>& regions,
                            std::vector<RegisteredMemory>& registeredRegions) override;
-    Status UnregisterRegions(const std::vector<MRHandle>& handles) override;
+    Status UnregisterRegions(const std::vector<RegisteredMemory>& registeredRegions) override;
 
 private:
     enum class OpType : std::uint8_t { QUERY = 0, LOAD = 1, STORE = 2, DELETE = 3 };
@@ -95,9 +100,11 @@ private:
         TaskId taskId{kInvalidTaskId};
         OpType opType{OpType::LOAD};
         std::uint32_t kvnsid{0};
-        // QUERY with IoContext::queryMatchMode == 1: report the longest existing
-        // key prefix (nids_kv_exist_prefix) instead of per-key flags.
+        // QUERY with QueryMode::PREFIX: report the longest existing key prefix
+        // (nids_kv_exist_prefix) instead of per-key flags.
         bool usePrefixExist{false};
+        // LOAD 且为强一致读时置 true；决定 worker 选择哪个 ABI。
+        bool integrityCheck{false};
         std::function<Status()> prerequisite;
         std::vector<Entry> entries;
         std::vector<std::uint64_t> keys;
@@ -157,12 +164,13 @@ private:
         std::size_t& count_;
     };
 
-    Status SubmitKeys(OpType opType, const std::vector<CacheKey>& keys, TaskId& taskId,
-                      const IoContext& options);
-    Status SubmitEntries(OpType opType, const std::vector<KVBuffer>& entries, TaskId& taskId,
-                         const IoContext& options);
-    // Resolves the request namespace; empty options.kvns falls back to the configured id.
-    std::uint32_t ResolveKvnsid(const IoContext& options) const;
+    Status SubmitKeys(OpType opType, const std::string& kvns, const std::vector<CacheKey>& keys,
+                      TaskId& taskId, const IoContext& options, QueryMode queryMode);
+    Status SubmitEntries(OpType opType, const std::string& kvns,
+                         const std::vector<KVBuffer>& entries, TaskId& taskId,
+                         const IoContext& options, bool integrityCheck);
+    // Resolves the request namespace; empty kvns falls back to the configured id.
+    std::uint32_t ResolveKvnsid(const std::string& kvns) const;
     // Rejects requests above maxIoCount_; the client never splits a request.
     Status CheckIoCount(std::size_t count, const char* opName) const;
     // Translates one buffer into NIDS arguments, validating the registered region.
@@ -244,6 +252,8 @@ private:
     mutable std::mutex regionMu_;
     std::unordered_map<MRHandle, Region> regions_;
 
+    // Per-namespace block sizes from config.namespaceValueSizes, keyed by kvns id; used to
+    // fill QueryResult::valueSizes for query requests.
     std::unordered_map<std::uint32_t, std::size_t> valueSizesByKvnsid_;
 };
 

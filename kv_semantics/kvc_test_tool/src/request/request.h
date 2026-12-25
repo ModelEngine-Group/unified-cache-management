@@ -38,7 +38,7 @@ struct KeyParts {
 
 /** 单个测试任务的执行数据包（由单 key 行或一个 batch 组装，组装在 Scheduler） */
 struct Request {
-    std::string ns;                     // 经 IoContext.kvns 传递，须与对端 namespace 名一致
+    std::string ns;                     // 经显式 kvns 参数传递，须与对端 namespace 名一致
     std::string nsId;                   // input 原始数字 nsid（经 test conf ns_id_to_name 置换
                                         // 来源时非空，ns 为文字时为空），仅用于逐行日志回显
     std::vector<kv::CacheKey> keys;     // 完整 80 位 key 的十进制串构造

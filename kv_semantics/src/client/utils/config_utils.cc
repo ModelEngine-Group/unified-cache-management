@@ -162,6 +162,11 @@ NodeEndpoint ParseClientViewEndpoint(const std::string& value)
     return endpoint;
 }
 
+Status Init(const std::string&, const std::string&)
+{
+    return Status::Error(StatusCode::UNSUPPORTED, "merging client config files is not supported");
+}
+
 Status KvClientConfig::LoadFromFile(const std::string& configPath, KvClientConfig& config)
 {
     std::ifstream configFile{configPath};

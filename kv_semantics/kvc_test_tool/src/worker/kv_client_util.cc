@@ -72,14 +72,15 @@ bool KvClientUtil::RegisterRegions(const std::vector<kv::MemoryRegion> &regions,
     return true;
 }
 
-bool KvClientUtil::UnregisterRegions(const std::vector<kv::MRHandle> &handles, std::string &err)
+bool KvClientUtil::UnregisterRegions(const std::vector<kv::RegisteredMemory> &regions,
+                                     std::string &err)
 {
-    if (handles.empty()) { return true; }
+    if (regions.empty()) { return true; }
     if (!initialized_) {
         err = "kv client not initialized";
         return false;
     }
-    kv::Status status = client_->UnregisterRegions(handles);
+    kv::Status status = client_->UnregisterRegions(regions);
     if (!status.ok()) {
         err = "unregister memory regions failed: " + status.message;
         return false;
@@ -87,14 +88,14 @@ bool KvClientUtil::UnregisterRegions(const std::vector<kv::MRHandle> &handles, s
     return true;
 }
 
-bool KvClientUtil::StoreAsync(const std::vector<kv::KVBuffer> &entries, kv::TaskId &taskId,
-                              const kv::IoContext &options, std::string &err)
+bool KvClientUtil::StoreAsync(const std::string &kvns, const std::vector<kv::KVBuffer> &entries,
+                              kv::TaskId &taskId, const kv::IoContext &options, std::string &err)
 {
     if (!initialized_) {
         err = "kv client not initialized";
         return false;
     }
-    kv::Status status = client_->StoreAsync(entries, taskId, options);
+    kv::Status status = client_->StoreAsync(kvns, entries, taskId, options);
     if (!status.ok()) {
         err = "store task submit failed: " + status.message;
         return false;
@@ -102,14 +103,14 @@ bool KvClientUtil::StoreAsync(const std::vector<kv::KVBuffer> &entries, kv::Task
     return true;
 }
 
-bool KvClientUtil::LoadAsync(const std::vector<kv::KVBuffer> &entries, kv::TaskId &taskId,
-                             const kv::IoContext &options, std::string &err)
+bool KvClientUtil::LoadAsync(const std::string &kvns, const std::vector<kv::KVBuffer> &entries,
+                             kv::TaskId &taskId, const kv::IoContext &options, std::string &err)
 {
     if (!initialized_) {
         err = "kv client not initialized";
         return false;
     }
-    kv::Status status = client_->LoadAsync(entries, taskId, options);
+    kv::Status status = client_->LoadAsync(kvns, entries, taskId, options);
     if (!status.ok()) {
         err = "load task submit failed: " + status.message;
         return false;
@@ -117,14 +118,32 @@ bool KvClientUtil::LoadAsync(const std::vector<kv::KVBuffer> &entries, kv::TaskI
     return true;
 }
 
-bool KvClientUtil::QueryAsync(const std::vector<kv::CacheKey> &keys, kv::TaskId &taskId,
-                              const kv::IoContext &options, std::string &err)
+bool KvClientUtil::LoadAsyncWithConsistence(const std::string &kvns,
+                                            const std::vector<kv::KVBuffer> &entries,
+                                            kv::TaskId &taskId, const kv::IoContext &options,
+                                            std::string &err)
 {
     if (!initialized_) {
         err = "kv client not initialized";
         return false;
     }
-    kv::Status status = client_->QueryAsync(keys, taskId, options);
+    kv::Status status = client_->LoadAsyncWithConsistence(kvns, entries, taskId, options);
+    if (!status.ok()) {
+        err = "consistence load task submit failed: " + status.message;
+        return false;
+    }
+    return true;
+}
+
+bool KvClientUtil::QueryAsync(const std::string &kvns, const std::vector<kv::CacheKey> &keys,
+                              kv::TaskId &taskId, const kv::IoContext &options,
+                              kv::QueryMode queryMode, std::string &err)
+{
+    if (!initialized_) {
+        err = "kv client not initialized";
+        return false;
+    }
+    kv::Status status = client_->QueryAsync(kvns, keys, taskId, options, queryMode);
     if (!status.ok()) {
         err = "query task submit failed: " + status.message;
         return false;
@@ -132,14 +151,14 @@ bool KvClientUtil::QueryAsync(const std::vector<kv::CacheKey> &keys, kv::TaskId 
     return true;
 }
 
-bool KvClientUtil::DeleteAsync(const std::vector<kv::CacheKey> &keys, kv::TaskId &taskId,
-                               const kv::IoContext &options, std::string &err)
+bool KvClientUtil::DeleteAsync(const std::string &kvns, const std::vector<kv::CacheKey> &keys,
+                               kv::TaskId &taskId, const kv::IoContext &options, std::string &err)
 {
     if (!initialized_) {
         err = "kv client not initialized";
         return false;
     }
-    kv::Status status = client_->DeleteAsync(keys, taskId, options);
+    kv::Status status = client_->DeleteAsync(kvns, keys, taskId, options);
     if (!status.ok()) {
         err = "delete task submit failed: " + status.message;
         return false;

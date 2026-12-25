@@ -1,7 +1,7 @@
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     # 独立编译模式：作为顶层 project 处理
     cmake_minimum_required(VERSION 3.18)
-    project(kv_semantics LANGUAGES CXX VERSION 1.0.0)
+    project(kv_semantics LANGUAGES C CXX VERSION 1.0.0)
 
     set(CMAKE_CXX_STANDARD 17)
     set(CMAKE_CXX_STANDARD_REQUIRED ON)

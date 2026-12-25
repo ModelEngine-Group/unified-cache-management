@@ -35,7 +35,7 @@
 /** 一个 kv 执行任务：单 key 行（1 条）或一个 batch（多行聚合为一次 kv 任务） */
 struct OrcTask {
     OrcOp op{OrcOp::GET};
-    std::string ns;      // 经 IoContext.kvns 传给 kv client
+    std::string ns;      // 经显式 kvns 参数传给 kv client
     std::string nsId;    // input 原始数字 nsid（置换来源时非空），传递至 Request 供逐行日志回显
     bool prefix{false};  // exist 批头前缀开关：true 前缀匹配，false 精确匹配（缺省）
     std::vector<RequestOrc> entries;
