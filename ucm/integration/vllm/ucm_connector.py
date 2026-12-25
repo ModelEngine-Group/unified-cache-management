@@ -4544,12 +4544,10 @@ class UCMLayerWiseConnector(UCMDirectConnector):
             ucmmetrics.update_stats({"save_bytes_total": self._layerwise_save_bytes})
             self._layerwise_save_bytes = 0
         if has_request_meta:
-            self._async_dump_req_ids.update(
-                request_id
-                for request_id, request in metadata.request_meta.items()
-                if request_id not in self._failure_req_ids
-                and len(request.dump_block_ids[0]) > 0
-            )
+            # Mirror the scheduler's completion tracking even when a load failed.
+            # _get_step_dump_plan skips failed writes; get_finished still drains
+            # any earlier layer writes before acknowledging the request.
+            self._track_async_dump_requests(metadata.request_meta)
 
         self.dump_total_ptrs = None
 
