@@ -12,7 +12,7 @@ cases:
       ucm_connectors:
         - ucm_connector_name: UcmPipelineStore
           ucm_connector_config:
-            store_pipeline: Cache
+            store_pipeline: "Cache|Posix"
             storage_backends: "/var/tmp/ucm-model-check"
             cache_rank_capacity_gb: 32
             posix_capacity_gb: 40960
@@ -34,7 +34,7 @@ cases:
       ucm_connectors:
         - ucm_connector_name: UcmPipelineStore
           ucm_connector_config:
-            store_pipeline: Cache
+            store_pipeline: "Cache|Posix"
             storage_backends: "/var/tmp/ucm-model-check"
             cache_rank_capacity_gb: 32
             posix_capacity_gb: 40960
