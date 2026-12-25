@@ -62,7 +62,10 @@ def _load_class_methods(
         )
     ]
     for node in tree.body:
-        if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in extra_defs:
+        if (
+            isinstance(node, (ast.FunctionDef, ast.ClassDef))
+            and node.name in extra_defs
+        ):
             body.append(node)
     cls = next(
         n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == class_name
