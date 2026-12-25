@@ -2611,6 +2611,8 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             ]
         ] = None
         self._dump_tasks: list[DumpBatchTask] = []
+        self._step_dumped_req_ids: set[str] = set()
+        self._step_dumped_state: bool = False
         self._dumped_layers: set[str] = set()
         # One submission per (group, pair): e.g. GLM's MLA layer and indexer
         # layer share a repeating-unit pair and would dump identical bytes.
@@ -4456,6 +4458,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         if request_meta is not None:
             self._invalid_block_ids.update(request_meta.load_block_ids[1])
         self._failure_req_ids.add(request_id)
+        self._dump_plan = None
         self._connector_worker_meta.mark_failed(request_id)
 
     def _reset_transfer_state(self) -> None:
@@ -4491,6 +4494,10 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             )
             return
         self._dump_tasks.clear()
+        step_dumped = getattr(self, "_step_dumped_req_ids", None)
+        if step_dumped is not None:
+            step_dumped.clear()
+        self._step_dumped_state = False
         self._dump_plan = None
         self._dumped_layers.clear()
         self._dumped_group_slots.clear()
@@ -4565,8 +4572,9 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         scoped_group_ids: list[int] = []
         dump_request_ids: set[str] = set()
         block_ids_by_request: dict[str, set[bytes]] = {}
+        failed_reqs = getattr(self, "_failure_req_ids", ())
         for request_id, request in metadata.request_meta.items():
-            if len(request.dump_block_ids[0]) == 0:
+            if request_id in failed_reqs or len(request.dump_block_ids[0]) == 0:
                 continue
             dump_request_ids.add(request_id)
             n = getattr(request, "dump_full_attn_count", 0)
@@ -4954,6 +4962,12 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         try:
             metadata = self._get_connector_metadata()
             dump_batch_id = getattr(metadata, "dump_batch_id", None)
+            scheduled_dump_req_ids = {
+                request_id
+                for request_id, request in metadata.request_meta.items()
+                if len(request.dump_block_ids[0]) > 0
+            }
+            self._async_dump_req_ids.update(scheduled_dump_req_ids)
             plan = self._ensure_dump_plan()
             (
                 scoped_ucm_ids,
@@ -4962,7 +4976,6 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 dump_request_ids,
                 block_ids_by_request,
             ) = plan
-            self._async_dump_req_ids.update(dump_request_ids)
 
             dump_tasks: list[DumpBatchTask] = []
             if scoped_ucm_ids:
@@ -5621,6 +5634,12 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
                 len(sel_ucm) * layout.layer_column_bytes[layer_name]
             )
             self.is_save = True
+            step_dumped = getattr(self, "_step_dumped_req_ids", None)
+            if step_dumped is not None:
+                step_dumped.update(dump_request_ids)
+            state_gids = getattr(self, "_state_group_ids", None)
+            if state_gids is None or gid in state_gids:
+                self._step_dumped_state = True
             self._dumped_group_slots.add(pair_key)
         except Exception as e:
             if event_handle and not is_shared_event and self.device is not None:
@@ -5938,6 +5957,10 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
                 self._save_bytes_total = 0
             if getattr(self, "_dump_tasks", None):
                 self._dump_tasks.clear()
+            step_dumped = getattr(self, "_step_dumped_req_ids", None)
+            if step_dumped is not None:
+                step_dumped.clear()
+            self._step_dumped_state = False
             self._dump_plan = None
             if getattr(self, "_dumped_layers", None):
                 self._dumped_layers.clear()
@@ -5984,17 +6007,26 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
             if self._connector_metadata is not None
             else None
         )
-        dump_request_ids = (
-            tuple(self._dump_plan[3]) if self._dump_plan is not None else ()
-        )
+        if hasattr(metadata, "request_meta"):
+            self._async_dump_req_ids.update(
+                request_id
+                for request_id, request in metadata.request_meta.items()
+                if len(request.dump_block_ids[0]) > 0
+            )
+        step_dumped = getattr(self, "_step_dumped_req_ids", None)
+        if step_dumped:
+            dump_request_ids = tuple(step_dumped)
+        elif self._dump_tasks and self._dump_plan is not None:
+            dump_request_ids = tuple(self._dump_plan[3])
+        else:
+            dump_request_ids = ()
         state_gids = getattr(self, "_state_group_ids", None)
         scoped_group_ids = self._dump_plan[2] if self._dump_plan is not None else ()
-        has_state_dumps = (
+        has_state_dumps = getattr(self, "_step_dumped_state", False) or (
             any(gid in state_gids for gid in scoped_group_ids)
             if state_gids is not None
             else True
         )
-        self._async_dump_req_ids.update(dump_request_ids)
         if self._dump_tasks and dump_batch_id is None and not has_state_dumps:
             self._register_dump_batch(
                 dump_request_ids,
@@ -6016,6 +6048,9 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
         # the post-forward load order, start_load_kv no longer clears them
         # between steps.
         self._dump_tasks.clear()
+        if step_dumped is not None:
+            step_dumped.clear()
+        self._step_dumped_state = False
         self._dump_plan = None
         self._dumped_layers.clear()
         self._dumped_group_slots.clear()
