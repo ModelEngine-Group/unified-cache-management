@@ -58,6 +58,7 @@ class TransferBatch:
     device_ptrs: np.ndarray
     byte_sizes: np.ndarray
     store_offsets: np.ndarray
+    payload_bytes: int = 0
 
 
 @dataclass
@@ -67,6 +68,7 @@ class TransferTask:
     # The Worker owns this event until the native IO is terminal.
     prerequisite_handle: int = 0
     success: bool | None = None
+    load_bytes: int = 0
 
     @property
     def io_job_id(self) -> int:
