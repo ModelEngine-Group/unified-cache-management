@@ -3301,16 +3301,9 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         # no keys for a given request or skipped dumping after a load error.
         self._async_dump_req_ids.update(dump_plans)
         failed_reqs = getattr(self, "_failure_req_ids", ())
-        active_dump_plans = (
-            {
-                request_id: request
-                for request_id, request in dump_plans.items()
-                if request_id not in failed_reqs
-            }
-            if failed_reqs
-            else dump_plans
+        dump_request_ids = tuple(
+            request_id for request_id in dump_plans if request_id not in failed_reqs
         )
-        dump_request_ids = tuple(active_dump_plans)
         fa_dump_keys: list[bytes] = []
         wa_dump_keys: list[bytes] = []
         fa_ptr_rows: list[np.ndarray] = []
@@ -3322,7 +3315,11 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         try:
             multi_owner = self.dump_owner_size > 1
             wa_dump_ring_idx = 0
-            for request_id, request in active_dump_plans.items():
+            for request_id, request in dump_plans.items():
+                if request_id in failed_reqs:
+                    if self.window_group_ids and getattr(request, "dump_wa", True):
+                        wa_dump_ring_idx += 1
+                    continue
                 key_slice = (
                     self._get_mla_dump_slice(request.dump_hash_start)
                     if multi_owner

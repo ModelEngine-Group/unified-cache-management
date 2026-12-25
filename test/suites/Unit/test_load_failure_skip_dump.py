@@ -267,6 +267,7 @@ def _make_hla_connector(layerwise: bool):
     obj._dump_plan = None
     obj._dump_tasks = []
     obj._step_dumped_req_ids = set()
+    obj._step_dumped_state = False
     obj._dumped_layers = set()
     obj._dumped_group_slots = set()
     obj._submitted_group_slots = set()
@@ -746,3 +747,92 @@ def test_partial_rank_load_failure_unpins_only_after_all_ranks_and_acks_sending(
     sched._gpu_block_pool.free_blocks.assert_called_once_with([pinned_block])
     assert 31 not in sched._pinned_dump_batches
     assert "req" not in sched._delay_free_req_ids
+
+
+@pytest.mark.parametrize("failing_rank", [0, 1])
+def test_fawa_partial_rank_failure_preserves_wa_ring_idx(failing_rank):
+    rank0, ns = _make_fawa_worker()
+    rank1, _ = _make_fawa_worker()
+    for rank_idx, worker in enumerate((rank0, rank1)):
+        worker.dump_owner_size = 2
+        worker.dump_owner_rank = rank_idx
+        worker._get_mla_dump_slice = lambda _start: slice(None)
+
+    meta = ns["UCMFAWAConnectorMetadata"](
+        {
+            "bad": NS(
+                load_keys=[b"lb"],
+                load_vllm_block_ids=([1], [2]),
+                dump_keys=[b"db"],
+                dump_hash_start=0,
+                dump_hash_end=1,
+                dump_vllm_block_ids=([3], [4]),
+                dump_fa=False,
+                dump_wa=True,
+                dump_wa_tail_only=True,
+            ),
+            "good": NS(
+                load_keys=[b"lg"],
+                load_vllm_block_ids=([5], [6]),
+                dump_keys=[b"dg"],
+                dump_hash_start=0,
+                dump_hash_end=1,
+                dump_vllm_block_ids=([7], [8]),
+                dump_fa=False,
+                dump_wa=True,
+                dump_wa_tail_only=True,
+            ),
+        },
+        dump_batch_id=41,
+    )
+    rank0._get_connector_metadata = lambda: meta
+    rank1._get_connector_metadata = lambda: meta
+
+    failing_worker = rank0 if failing_rank == 0 else rank1
+    failing_worker._handle_load_err("bad")
+    rank0.wait_for_save()
+    rank1.wait_for_save()
+
+    rank0_wa_keys = [c.args[2] for c in rank0._submit_dump_task.call_args_list]
+    rank1_wa_keys = [c.args[2] for c in rank1._submit_dump_task.call_args_list]
+    if failing_rank == 1:
+        assert rank0_wa_keys == [[b"db"]]
+        assert rank1_wa_keys == [[b"dg"]]
+    else:
+        assert rank0_wa_keys == []
+        assert rank1_wa_keys == [[b"dg"]]
+
+
+def test_hla_layerwise_mid_layer_failure_preserves_unpinned_state_flag():
+    worker, ns = _make_hla_connector(layerwise=True)
+    worker.layer_order = ["l0", "l1"]
+    worker.layer_to_group = {"l0": 1, "l1": 0}
+    worker.layer_to_slot = {"l0": 0, "l1": 1}
+    worker._submit_unowned_slot_dumps = Mock()
+    worker._submit_commit_dump = Mock()
+
+    meta = ns["UCMConnectorMetadata"](
+        {
+            "bad": NS(
+                load_block_ids=([b"lb"], [1]),
+                dump_block_ids=([b"db"], [2]),
+                dump_group_ids=[1],
+                dump_full_attn_count=0,
+            ),
+        },
+        dump_batch_id=None,
+    )
+    worker._connector_metadata = meta
+    worker._get_connector_metadata = lambda: meta
+
+    worker._submit_layer_dump("l0")
+    assert worker._step_dumped_state is True
+
+    worker._mark_load_failed(meta, "bad")
+    assert worker._dump_plan is None
+
+    worker.wait_for_save()
+    assert len(worker._dump_batches) == 1
+    assert worker._dump_batches[0].request_ids == ("bad",)
+    assert worker._dump_batches[0].has_unpinned_recyclable_blocks is True
+    assert worker._step_dumped_state is False
