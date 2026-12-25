@@ -1857,7 +1857,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
 
     @staticmethod
     def _consistency_manager_enabled(launch_config: dict, is_mla: bool) -> bool:
-        return launch_config.get("use_consistency_manager", not is_mla)
+        return launch_config.get("use_consistency_manager", True)
 
     @staticmethod
     def _resolve_use_prefetch(launch_config: dict, connector_cls: type) -> bool:
