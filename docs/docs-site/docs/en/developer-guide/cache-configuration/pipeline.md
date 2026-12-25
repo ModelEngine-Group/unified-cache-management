@@ -52,8 +52,8 @@ a Store task timeout, not an HTTP request timeout.
 
 For pipelines that read from a backend, such as `Cache|Posix`, the vLLM KV
 connector and SGLang linker log slot counts for each store at startup.
-For example, `slots_per_rank=8738 slots_for_max_len_request=8192` means
-each rank has 8,738 slots and a single load for one maximum-length request
+For example, `slots_per_rank=10922 slots_for_max_len_request=8192` means
+each rank has 10,922 slots and a single load for one maximum-length request
 would use an estimated 8,192 of them. The log omits `slots_for_max_len_request`
 for `Cache`, `Cache|Empty`, or when the estimate is unavailable.
 

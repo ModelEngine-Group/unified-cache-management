@@ -34,7 +34,7 @@ persist_token_threshold: 0
 
 ## 规划主机内存 { #budget-host-memory }
 
-使用 `Cache|Posix` 等需要从后端读取数据的流水线时，vLLM KV 和 SGLang Linker 在启动日志中给出每个 Store 的槽位数。例如，`slots_per_rank=8738 slots_for_max_len_request=8192` 表示每个 rank 实际有 8738 个槽位，预计一条最长请求的单次 Load 会用到其中 8192 个。纯 `Cache`、`Cache|Empty` 或无法估算时省略 `slots_for_max_len_request`。
+使用 `Cache|Posix` 等需要从后端读取数据的流水线时，vLLM KV 和 SGLang Linker 在启动日志中给出每个 Store 的槽位数。例如，`slots_per_rank=10922 slots_for_max_len_request=8192` 表示每个 rank 实际有 10922 个槽位，预计一条最长请求的单次 Load 会用到其中 8192 个。纯 `Cache`、`Cache|Empty` 或无法估算时省略 `slots_for_max_len_request`。
 
 实际槽位少于单次 Load 的估算值时，服务可继续启动，但长请求大量命中后端时可能等待槽位超时。告警中的 `longest Load` 是满足单次 Load 的单卡容量估算值。调度参数可用时，`recommended` 还包含额外 8 个调度步的 Dump 余量。两项均以 GiB/卡计，可用于调整 `cache_rank_capacity_gb`。
 

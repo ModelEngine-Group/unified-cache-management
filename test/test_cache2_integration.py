@@ -212,7 +212,7 @@ def vllm_config(*, is_moe=True, **parallel_kwargs):
         ("A2", 8, 160),
         ("A3", 16, 160),
         ("A5", 8, 320),
-        ("CUDA", 8, 192),
+        ("CUDA", 8, 240),
         ("unknown", 4, 80),
     ],
 )
@@ -288,6 +288,7 @@ def slot_connector():
         (23, 8192, "8 Dump steps", 24),
         (24, 8192, None, None),
         (24, 16384, "8 Dump steps", 26),
+        (30, 16384, None, None),
         (20, None, "single Load", 23),
         (23, None, None, None),
     ],

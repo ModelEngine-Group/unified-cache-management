@@ -32,7 +32,7 @@ _DEFAULT_CACHE_CAPACITY_GIB_PER_RANK = {
     "A2": 20,
     "A3": 10,
     "A5": 40,
-    "CUDA": 24,
+    "CUDA": 30,
 }
 _DEFAULT_CACHE_FALLBACK_GIB_PER_RANK = 20
 
