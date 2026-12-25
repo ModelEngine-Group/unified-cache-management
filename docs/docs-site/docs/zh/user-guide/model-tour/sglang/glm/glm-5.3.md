@@ -71,7 +71,12 @@ docker run --rm -it \
         ucm_connector_config:
           store_pipeline: "Posix"
           storage_backends: "/data/ucm/cache"
+          # 填写 UCM 可使用的最大文件系统容量（GiB）。
+          # 默认在 KV cache 估算用量达到配置容量的 70% 时开始回收。
+          # 远端文件系统建议专供 UCM KV cache 使用，并按其可用总容量填写。
+          #posix_capacity_gb:
           posix_io_engine: "psync"
+          posix_data_trans_concurrency: 128
     EOF
     ```
 
@@ -89,7 +94,12 @@ docker run --rm -it \
         ucm_connector_config:
           store_pipeline: "Cache|Posix"
           storage_backends: "/data/ucm/cache"
+          # 填写 UCM 可使用的最大文件系统容量（GiB）。
+          # 默认在 KV cache 估算用量达到配置容量的 70% 时开始回收。
+          # 远端文件系统建议专供 UCM KV cache 使用，并按其可用总容量填写。
+          #posix_capacity_gb:
           posix_io_engine: "psync"
+          posix_data_trans_concurrency: 128
     EOF
     ```
 
