@@ -30,7 +30,7 @@ def test_connector_sets_recompute_tokens_from_graph_mode(
 
     from ucm.integration.vllm.v2 import ucm_connector
 
-    context = Mock()
+    context = Mock(launch_config={"enable_metrics": False}, worker_rank=None)
     monkeypatch.setattr(
         ucm_connector.UCMRuntimeContext, "from_vllm_config", Mock(return_value=context)
     )
@@ -46,8 +46,12 @@ def test_connector_sets_recompute_tokens_from_graph_mode(
         kv_transfer_config=NS(),
     )
 
-    ucm_connector.UCMConnector(config, KVConnectorRole.SCHEDULER, kv_cache_config)
-    scheduler.assert_called_once_with(context, recompute_tokens=expected)
+    connector = ucm_connector.UCMConnector(
+        config, KVConnectorRole.SCHEDULER, kv_cache_config
+    )
+    scheduler.assert_called_once_with(
+        context, recompute_tokens=expected, metrics=connector._store_metrics
+    )
     assert not ucm_connector.UCMConnector.requires_piecewise_for_cudagraph({})
 
 
@@ -73,7 +77,7 @@ def test_runtime_resolves_layerwise_mode(
     monkeypatch.setattr(runtime, "_load_launch_config", lambda _: launch_config)
     monkeypatch.setattr(runtime, "_dump_raw_kv_cache_config", Mock())
     monkeypatch.setattr(
-        kv_cache_utils, "resolve_kv_cache_block_sizes", lambda *_: (128, 128)
+        kv_cache_utils, "resolve_kv_cache_block_sizes", lambda *_: (128, 32)
     )
     monkeypatch.setattr(
         runtime.ParallelTopology,
@@ -109,6 +113,7 @@ def test_runtime_resolves_layerwise_mode(
     context = runtime.UCMRuntimeContext.from_vllm_config(
         config, KVConnectorRole.SCHEDULER, NS(kv_cache_layout="LBHNC")
     )
+    assert context.hash_block_size == 32
     assert context.use_prefetch is launch_config.get("use_prefetch", True)
     assert context.use_layerwise is expected
     assert logger.warning.call_count == int(warn)
