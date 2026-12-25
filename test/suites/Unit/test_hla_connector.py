@@ -3412,6 +3412,25 @@ def test_worker_metadata_unions_dump_failures(hla):
     assert merged.dump_succeeded_blocks == {b"K"}
     assert merged.dump_failed_blocks == {b"K"}
 
+    owned = (0, "FA", "r", b"K", 3)
+    other = (1, "FA", "r", b"K", 3)
+    left = hla.HLAWorkerMetadata(
+        is_mla=False, dcp_world_size=2, dump_owned_records={owned}
+    )
+    right = hla.HLAWorkerMetadata(
+        is_mla=False,
+        dcp_world_size=2,
+        dump_owned_records={other},
+        dump_success_records={other},
+        dump_failure_records={owned},
+        load_failed_dump_blocks={owned},
+    )
+    merged = left.aggregate(right)
+    assert merged.dump_owned_records == {owned, other}
+    assert merged.dump_success_records == {other}
+    assert merged.dump_failure_records == {owned}
+    assert merged.load_failed_dump_blocks == {owned}
+
 
 @pytest.fixture
 def cuda_blhnc_layout(hla):

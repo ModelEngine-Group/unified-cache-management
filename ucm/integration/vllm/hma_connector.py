@@ -903,6 +903,8 @@ class UCMFAWAConnectorMetadata(KVConnectorMetadata):
     # Set when the scheduler holds a block-pool reference on the window blocks
     # this step dumps. Each worker must report the id once its dumps finish.
     dump_batch_id: Optional[int] = None
+    # Scheduler dump generation bound to this step's dump plan.
+    dump_generation: int = 0
 
 
 @dataclass
@@ -2067,7 +2069,9 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         # form a prefix. Search only inside the FA-contiguous hit range and use
         # the latest boundary that exists.
         wa_keys = external_keys[:fa_hit_blocks]
-        reverse_idx = self._rank_consistency.lookup_on_reverse(self.wa_store, wa_keys)
+        reverse_idx = self._rank_consistency.lookup_on_reverse(
+            self.wa_store, wa_keys, "WA"
+        )
         if reverse_idx < 0:
             return 0
         return reverse_idx + 1
@@ -2726,11 +2730,16 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                 for block_id in group_block_ids
             )
             dump_batch_id = self._pin_dump_blocks(window_block_ids)
-        return UCMFAWAConnectorMetadata(
+        metadata = UCMFAWAConnectorMetadata(
             requests_dispatch_meta,
             preempted_req_ids,
             dump_batch_id=dump_batch_id,
         )
+        remember = getattr(self, "_remember_dump_keys", None)
+        metadata.dump_generation = (
+            remember(requests_dispatch_meta) if remember is not None else 0
+        )
+        return metadata
 
     def request_finished_all_groups(
         self,
@@ -2996,6 +3005,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             shard_indices,
             ptrs,
             event_handle,
+            store_kind=label,
         )
         return FAWADumpTask(
             label=label,
