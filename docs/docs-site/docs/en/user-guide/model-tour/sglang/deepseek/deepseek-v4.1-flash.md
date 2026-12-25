@@ -69,7 +69,12 @@ Select the same integration as in step 4 and create its configuration file **ins
         ucm_connector_config:
           store_pipeline: "Posix"
           storage_backends: "/data/ucm/cache"
+          # Specify the maximum filesystem capacity available to UCM (GiB).
+          # By default, eviction starts when the estimated KV cache usage reaches 70% of the configured capacity.
+          # For remote filesystems, we recommend dedicating the filesystem to the UCM KV cache and specifying its total available capacity.
+          #posix_capacity_gb:
           posix_io_engine: "psync"
+          posix_data_trans_concurrency: 128
     EOF
     ```
 
@@ -87,7 +92,12 @@ Select the same integration as in step 4 and create its configuration file **ins
         ucm_connector_config:
           store_pipeline: "Cache|Posix"
           storage_backends: "/data/ucm/cache"
+          # Specify the maximum filesystem capacity available to UCM (GiB).
+          # By default, eviction starts when the estimated KV cache usage reaches 70% of the configured capacity.
+          # For remote filesystems, we recommend dedicating the filesystem to the UCM KV cache and specifying its total available capacity.
+          #posix_capacity_gb:
           posix_io_engine: "psync"
+          posix_data_trans_concurrency: 128
     EOF
     ```
 
@@ -105,12 +115,16 @@ Choose an integration and run the corresponding command **inside the container**
     ```bash
     export UCM_LOG_PATH=/data/ucm/DeepSeek-V4.1-Flash-1017/log
     export UC_LOGGER_LEVEL=info
+    export ENABLE_UCM_PATCH=1
 
     sglang serve \
       --trust-remote-code \
       --model-path /mnt/model/DeepSeek-V4.1-Flash-1017 \
       --served-model-name deepseek-ai/DeepSeek-V4.1-Flash-1017 \
       --tp 8 \
+      --ep-size 8 \
+      --cuda-graph-max-bs-decode 64 \
+      --max-running-requests 64 \
       --host 0.0.0.0 \
       --port 7800 \
       --mem-fraction-static 0.85 \
@@ -144,12 +158,16 @@ Choose an integration and run the corresponding command **inside the container**
     ```bash
     export UCM_LOG_PATH=/data/ucm/DeepSeek-V4.1-Flash-1017/log
     export UC_LOGGER_LEVEL=info
+    export ENABLE_UCM_PATCH=1
 
     sglang serve \
       --trust-remote-code \
       --model-path /mnt/model/DeepSeek-V4.1-Flash-1017 \
       --served-model-name deepseek-ai/DeepSeek-V4.1-Flash-1017 \
       --tp 8 \
+      --ep-size 8 \
+      --cuda-graph-max-bs-decode 64 \
+      --max-running-requests 64 \
       --host 0.0.0.0 \
       --port 7800 \
       --mem-fraction-static 0.85 \
