@@ -1,0 +1,260 @@
+platform: ascend
+profile: 950dt
+ascend_soc: A5
+cases:
+  - model:
+      name: glm-5.3-950dt
+      repo: Eco-Tech/GLM-5.3-W8A8C8-mxfp8
+    vllm:
+      tp: 1
+      pp: 2
+      pcp: 4
+      quantization: ascend
+      kv_cache_dtype: fp8
+      indexer_kv_dtype: fp8
+      speculative_config:
+        method: deepseek_mtp
+        num_speculative_tokens: 1
+        enforce_eager: true
+      enable_expert_parallel: true
+      pp_partition: "42,36"
+      kv_layout: HND
+    ucm:
+      ucm_connectors:
+        - ucm_connector_name: UcmPipelineStore
+          ucm_connector_config:
+            store_pipeline: "Cache|Posix"
+            storage_backends: "/var/tmp/ucm-model-check"
+            cache_rank_capacity_gb: 16
+            posix_capacity_gb: 40960
+            posix_io_engine: psync
+            posix_data_trans_concurrency: 128
+      use_layerwise: false
+  - model:
+      name: glm-5.3-950dt
+      repo: Eco-Tech/GLM-5.3-W8A8C8-mxfp8
+    vllm:
+      tp: 1
+      pp: 2
+      pcp: 4
+      quantization: ascend
+      kv_cache_dtype: fp8
+      indexer_kv_dtype: fp8
+      speculative_config:
+        method: deepseek_mtp
+        num_speculative_tokens: 1
+        enforce_eager: true
+      enable_expert_parallel: true
+      pp_partition: "42,36"
+      kv_layout: HND
+    ucm:
+      ucm_connectors:
+        - ucm_connector_name: UcmPipelineStore
+          ucm_connector_config:
+            store_pipeline: "Cache|Posix"
+            storage_backends: "/var/tmp/ucm-model-check"
+            cache_rank_capacity_gb: 16
+            posix_capacity_gb: 40960
+            posix_io_engine: psync
+            posix_data_trans_concurrency: 128
+      use_layerwise: false
+    variant: 1m
+  - model:
+      name: glm-5.3-flash-950dt
+      repo: Eco-Tech/GLM-5.3-Flash-w8a8-mxfp8
+    vllm:
+      tp: 1
+      pcp: 8
+      quantization: ascend
+      kv_cache_dtype: fp8
+      indexer_kv_dtype: fp8
+      speculative_config:
+        method: deepseek_mtp
+        num_speculative_tokens: 5
+      enable_expert_parallel: true
+    ucm:
+      ucm_connectors:
+        - ucm_connector_name: UcmPipelineStore
+          ucm_connector_config:
+            store_pipeline: Cache
+            storage_backends: "/var/tmp/ucm-model-check"
+            cache_rank_capacity_gb: 16
+            posix_capacity_gb: 40960
+            posix_io_engine: psync
+            posix_data_trans_concurrency: 128
+      use_layerwise: false
+  - model:
+      name: minimax-m3-950dt
+      repo: MiniMax/MiniMax-M3-MXFP8
+      draft:
+        name: minimax-m3-eagle3-gqa
+        repo: Inferact/MiniMax-M3-EAGLE3-GQA
+    vllm:
+      tp: 4
+      quantization: mxfp8
+      dtype: bfloat16
+      kv_cache_dtype: fp8
+      speculative_config:
+        method: eagle3
+        num_speculative_tokens: 3
+        kv_cache_dtype: bfloat16
+      enable_expert_parallel: true
+    ucm:
+      ucm_connectors:
+        - ucm_connector_name: UcmPipelineStore
+          ucm_connector_config:
+            store_pipeline: Cache
+            storage_backends: "/var/tmp/ucm-model-check"
+            cache_rank_capacity_gb: 16
+            posix_capacity_gb: 40960
+            posix_io_engine: psync
+            posix_data_trans_concurrency: 128
+      use_layerwise: false
+  - model:
+      name: minimax-m3.1-flash-950dt
+      repo: Eco-Tech/Minimax-M3.1-Flash-w8a8-mxfp8
+    vllm:
+      tp: 4
+      pp: 2
+      quantization: ascend
+      dtype: bfloat16
+      kv_cache_dtype: fp8
+      language_model_only: true
+      disable_hybrid_kv_cache_manager: true
+      speculative_config:
+        method: dspark
+        num_speculative_tokens: 7
+        enforce_eager: true
+        kv_cache_dtype: bfloat16
+      enable_expert_parallel: true
+    ucm:
+      ucm_connectors:
+        - ucm_connector_name: UcmPipelineStore
+          ucm_connector_config:
+            store_pipeline: "Cache|Posix"
+            storage_backends: "/var/tmp/ucm-model-check"
+            cache_rank_capacity_gb: 16
+            posix_capacity_gb: 40960
+            posix_io_engine: psync
+            posix_data_trans_concurrency: 128
+      use_layerwise: false
+  - model:
+      name: deepseek-v4-flash-950dt
+      repo: deepseek-ai/DeepSeek-V4-Flash-0731
+    vllm:
+      tp: 1
+      pcp: 4
+      block_size: 32
+      kv_cache_dtype: fp8
+      indexer_kv_dtype: fp8
+      speculative_config:
+        method: dspark
+        num_speculative_tokens: 5
+        enforce_eager: true
+      enable_expert_parallel: true
+    ucm:
+      ucm_connectors:
+        - ucm_connector_name: UcmPipelineStore
+          ucm_connector_config:
+            store_pipeline: Cache
+            storage_backends: "/var/tmp/ucm-model-check"
+            cache_rank_capacity_gb: 16
+            posix_capacity_gb: 40960
+            posix_io_engine: psync
+            posix_data_trans_concurrency: 128
+      use_layerwise: false
+  - model:
+      name: deepseek-v4.1-flash-950dt
+      repo: deepseek-ai/DeepSeek-V4.1-Flash-1017
+    vllm:
+      tp: 1
+      block_size: 128
+      quantization: deepseek_v4_fp8
+      speculative_config:
+        method: dspark
+        num_speculative_tokens: 5
+        enforce_eager: true
+      enable_expert_parallel: true
+    ucm:
+      ucm_connectors:
+        - ucm_connector_name: UcmPipelineStore
+          ucm_connector_config:
+            store_pipeline: Cache
+            storage_backends: "/var/tmp/ucm-model-check"
+            cache_rank_capacity_gb: 16
+            posix_capacity_gb: 40960
+            posix_io_engine: psync
+            posix_data_trans_concurrency: 128
+      use_layerwise: false
+  - model:
+      name: kimi-k3-950dt
+      repo: Eco-Tech/Kimi-K3-w4a8-mxfp-QuaRot
+      draft:
+        name: kimi-k3-dspark-950dt
+        repo: Inferact/Kimi-K3-DSpark-Block5
+    vllm:
+      tp: 2
+      pp: 4
+      speculative_config:
+        method: dspark
+        num_speculative_tokens: 7
+        draft_tensor_parallel_size: 2
+        draft_sample_method: greedy
+        enforce_eager: true
+      enable_expert_parallel: true
+      pp_partition: "24,24,24,21"
+    ucm:
+      ucm_connectors:
+        - ucm_connector_name: UcmPipelineStore
+          ucm_connector_config:
+            store_pipeline: "Cache|Posix"
+            storage_backends: "/var/tmp/ucm-model-check"
+            cache_rank_capacity_gb: 16
+            posix_capacity_gb: 40960
+            posix_io_engine: psync
+            posix_data_trans_concurrency: 128
+      use_layerwise: false
+  - model:
+      name: qwen3.8-27b-950dt
+      repo: Eco-Tech/Qwen3.8-27B-w8a8c8-mxfp8
+    vllm:
+      tp: 1
+      quantization: ascend
+      kv_cache_dtype: mxfp8
+      speculative_config:
+        method: qwen3_5_mtp
+        num_speculative_tokens: 3
+    ucm:
+      ucm_connectors:
+        - ucm_connector_name: UcmPipelineStore
+          ucm_connector_config:
+            store_pipeline: Cache
+            storage_backends: "/var/tmp/ucm-model-check"
+            cache_rank_capacity_gb: 32
+            posix_capacity_gb: 40960
+            posix_io_engine: psync
+            posix_data_trans_concurrency: 128
+      use_layerwise: false
+  - model:
+      name: qwen3.8-flash-next-950dt
+      repo: Eco-Tech/Qwen3.8-Flash-Next-w4a8-mxfp
+    vllm:
+      tp: 2
+      quantization: ascend
+      mamba_ssm_cache_dtype: bfloat16
+      mamba_cache_mode: align
+      speculative_config:
+        method: qwen3_5_mtp
+        num_speculative_tokens: 3
+      enable_expert_parallel: true
+    ucm:
+      ucm_connectors:
+        - ucm_connector_name: UcmPipelineStore
+          ucm_connector_config:
+            store_pipeline: Cache
+            storage_backends: "/var/tmp/ucm-model-check"
+            cache_rank_capacity_gb: 32
+            posix_capacity_gb: 40960
+            posix_io_engine: psync
+            posix_data_trans_concurrency: 128
+      use_layerwise: false

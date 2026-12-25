@@ -207,7 +207,7 @@ def test_worker_checks_before_next_wait_even_after_spec_merge(restore, monkeypat
     spec.loader.exec_module(module)
     worker = object.__new__(module.ModelCheckWorker)
     worker.rank = 1
-    worker.args = NS(connector="v1", dcp=1, verify_load_guards=False)
+    worker.args = NS(connector="v1", dcp=1)
     worker.vllm_config = worker.model = None
     worker.model_config = NS(hf_text_config=NS())
     worker.device_config = NS(device_type="cuda")
@@ -240,52 +240,27 @@ def test_worker_checks_before_next_wait_even_after_spec_merge(restore, monkeypat
     assert (worker.verified_slices, worker.verified_bytes) == (5, 18)
 
 
-def test_mock_store_implements_the_v1_store_interface():
-    """The mock Store must stay a drop-in for the connector's Store calls."""
-    from ucm_toolkit.tools.vllm_model_check.diagnostics import mock_store
-
-    from ucm.store.ucmstore_v1 import UcmKVStoreBaseV1
-
-    assert issubclass(mock_store.MockStoreV1, UcmKVStoreBaseV1)
-    missing = sorted(
-        name
-        for name in UcmKVStoreBaseV1.__abstractmethods__
-        if not callable(getattr(mock_store.MockStoreV1, name, None))
-    )
-    assert not missing, f"MockStoreV1 does not implement: {missing}"
-    for name in ("get_unhealthy_layers", "set_bypassed_layers"):
-        assert callable(getattr(mock_store.MockStoreV1, name, None))
-
-
 def test_default_32k_tail_schedule_and_max_model_len_cap():
-    from ucm_toolkit.tools.vllm_model_check import run
+    from ucm_toolkit.tools.vllm_model_check import run, spec
 
     for alignment in (16, 128, 1024, 8192):
-        tokens, batch, hit = run.resolve_schedule_plan(
-            requested_tokens=run.DEFAULT_TOKENS,
-            requested_batch=run.DEFAULT_BATCH_TOKENS,
+        plan = run.resolve_schedule_plan(
+            requested_tokens=spec.DEFAULT_TOKENS,
+            requested_batch=spec.DEFAULT_BATCH_TOKENS,
             hit_alignment=alignment,
             prefix_percent=75,
-            max_model_len=run.DEFAULT_TOKENS + 16,
+            max_model_len=spec.DEFAULT_TOKENS + 16,
         )
-        assert (tokens, batch, hit) == (32783, 8192, 24576)
-
-    assert run.resolve_schedule_plan(
-        requested_tokens=run.DEFAULT_TOKENS,
-        requested_batch=run.DEFAULT_BATCH_TOKENS,
-        hit_alignment=8192,
-        prefix_percent=None,
-        max_model_len=run.DEFAULT_TOKENS + 16,
-    ) == (32783, 8192, 32768)
+        assert plan == (32783, 8192, 24587, 24576)
 
     # Cap to max_position_embeddings - 16 when the model context is smaller than 32K.
     assert run.resolve_schedule_plan(
-        requested_tokens=run.DEFAULT_TOKENS,
-        requested_batch=run.DEFAULT_BATCH_TOKENS,
+        requested_tokens=spec.DEFAULT_TOKENS,
+        requested_batch=spec.DEFAULT_BATCH_TOKENS,
         hit_alignment=128,
         prefix_percent=75,
         max_model_len=16384,
-    ) == (16368, 8192, 12160)
+    ) == (16368, 8192, 12276, 12160)
 
     run.verify_prefill_steps(
         [8192, 16384, 24576, 32768, 32783],

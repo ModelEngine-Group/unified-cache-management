@@ -105,7 +105,6 @@ class ModelCheckWorker(WorkerBase):
             native_cache.install_ascend_worker(vllm_config)
         super().__init__(vllm_config, local_rank, rank, **kwargs)
         self.native_v1 = self.args.connector == "v1"
-        self.backing = None
         self.pending_step = None
 
     def init_device(self):
@@ -164,25 +163,16 @@ class ModelCheckWorker(WorkerBase):
         self.cache_config.num_gpu_blocks = config.num_blocks
         self.cache_config.hash_block_size = config.hash_block_size
         self.cache_config.cache_hit_alignment_tokens = config.cache_hit_alignment_tokens
-        buffers = None
         if self.device.type == "cpu" and self.native_v1:
             from .host_runtime import install_connector_device
 
             install_connector_device(self.cleanup)
-        if self.args.store == "mock":
-            from .diagnostics.mock_store import BufferRegistry, open_mock_store
-
-            buffers = BufferRegistry()
-            self.backing = open_mock_store(self.args, self.cleanup, self.rank, buffers)
-        else:
-            native_cache.raise_cache_capacity_to_store_minimum(
-                self.vllm_config, config, label=f"rank {self.rank}"
-            )
+        native_cache.raise_cache_capacity_to_store_minimum(
+            self.vllm_config, config, label=f"rank {self.rank}"
+        )
         ensure_kv_transfer_initialized(self.vllm_config, config)
         self.cleanup.callback(ensure_kv_transfer_shutdown)
         self.views = native_cache.allocate_views(self.vllm_config, config, self.device)
-        if buffers is not None:
-            buffers.register_views(self.views)
         for name, target in attn_utils.get_shared_kv_cache_layers(
             self.vllm_config
         ).items():
@@ -195,33 +185,26 @@ class ModelCheckWorker(WorkerBase):
             self.views,
             connector_version=self.args.connector,
         )
-        if buffers is not None:
-            buffers.register_staging(self.runtime.worker)
-        else:
-            from ucm.store.pipeline.connector import UcmPipelineStore
+        from ucm.store.pipeline.connector import UcmPipelineStore
 
-            inner = self.runtime.worker.connector
-            if not isinstance(inner.store, UcmPipelineStore):
-                raise RuntimeError("Native mode requires a real UcmPipelineStore")
-            pipeline = inner.connector_configs[0]["ucm_connector_config"][
-                "store_pipeline"
-            ]
-            if pipeline not in ("Cache", "Cache|Posix"):
-                raise RuntimeError("Native Store requires Cache or Cache|Posix")
-            if self.device.type != "cpu" and not inner.enable_event_sync:
-                raise RuntimeError(
-                    "Accelerator KV requires device event synchronization"
-                )
-            if self.args.pp > 1 and pipeline != "Cache|Posix":
-                raise RuntimeError("PP requires Cache|Posix")
-            if inner.device_id != self.local_rank:
-                raise RuntimeError(
-                    f"Unexpected Store device {inner.device_id} for {self.device}"
-                )
-            print(
-                f"[rank {self.rank}] KV={self.device}, groups=gloo, Store=UcmPipelineStore({pipeline})",
-                flush=True,
+        inner = self.runtime.worker.connector
+        if not isinstance(inner.store, UcmPipelineStore):
+            raise RuntimeError("Native mode requires a real UcmPipelineStore")
+        pipeline = inner.connector_configs[0]["ucm_connector_config"]["store_pipeline"]
+        if pipeline not in ("Cache", "Cache|Posix"):
+            raise RuntimeError("Native Store requires Cache or Cache|Posix")
+        if self.device.type != "cpu" and not inner.enable_event_sync:
+            raise RuntimeError("Accelerator KV requires device event synchronization")
+        if self.args.pp > 1 and pipeline != "Cache|Posix":
+            raise RuntimeError("PP requires Cache|Posix")
+        if inner.device_id != self.local_rank:
+            raise RuntimeError(
+                f"Unexpected Store device {inner.device_id} for {self.device}"
             )
+        print(
+            f"[rank {self.rank}] KV={self.device}, groups=gloo, Store=UcmPipelineStore({pipeline})",
+            flush=True,
+        )
         self.prefill = None
         if self.native_v1:
             self.prefill = verifier.NativePrefill(
@@ -230,7 +213,7 @@ class ModelCheckWorker(WorkerBase):
         self.cold_snapshots = None
         self.state_blocks = {}
         self.checked = set()
-        self.verified_bytes = self.verified_slices = self.guards = 0
+        self.verified_bytes = self.verified_slices = 0
 
     def compile_or_warm_up_model(self):
         return CompilationTimes(0.0, 0.0)
@@ -251,15 +234,6 @@ class ModelCheckWorker(WorkerBase):
             # A Store copy stream must never race the initial poison fill.
             if self.device.type != "cpu":
                 torch.get_device_module(self.device).synchronize(self.device)
-
-    def pending_blocks(self, tables, load):
-        if load:
-            sources = self.backing.pending_load_targets
-            label = "async Load targets"
-        else:
-            sources = self.backing.pending_dump_sources
-            label = "Dump sources"
-        return self.prefill.pending_source_blocks(sources.values(), tables, label=label)
 
     def _snapshot(self, requests):
         if self.cold_snapshots is not None:
@@ -306,13 +280,6 @@ class ModelCheckWorker(WorkerBase):
         slices, size = plan.finish()
         self.verified_slices += slices
         self.verified_bytes += size
-        if self.args.verify_load_guards:
-            self.guards = verifier.verify_unallocated_kv_is_poisoned(
-                self.config,
-                self.views,
-                tables,
-                device_type=self.device_config.device_type,
-            )
         self.checked.add(draft)
 
     def _run_layers(self, output, *, draft):
@@ -402,11 +369,6 @@ class ModelCheckWorker(WorkerBase):
         return None
 
     def phase_result(self):
-        if self.backing is not None:
-            if self.backing.io_errors:
-                raise self.backing.io_errors[0]
-            if self.backing.pending_dumps or self.backing.pending_loads:
-                raise AssertionError(f"Outstanding mock IO on worker {self.rank}")
         if self.cold_snapshots is None:
             raise AssertionError(f"No cold snapshot on worker {self.rank}")
         if self.phase == "hot":
@@ -421,7 +383,6 @@ class ModelCheckWorker(WorkerBase):
             state_checkpoint=bool(self.state_blocks),
             verified_slices=self.verified_slices,
             verified_bytes=self.verified_bytes,
-            guard_pages=self.guards,
         )
 
     def shutdown(self):

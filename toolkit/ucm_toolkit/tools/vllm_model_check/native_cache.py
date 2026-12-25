@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import importlib.util
 import json
-import math
 import os
 import sys
 from contextlib import ExitStack
@@ -16,43 +15,61 @@ from pathlib import Path
 from unittest.mock import patch
 
 
+def _storage_root(args, config: dict, store_root: Path) -> Path:
+    """Resolve the storage root of one run.
+
+    A storage_backends set in the spec names a directory that every run on
+    the host shares, so each run gets its own subdirectory under it: a reused
+    path would serve one run's blocks to the next and break the cold-start
+    expectation. Without a configured path the run keeps its own temporary
+    directory.
+    """
+    configured = config.get("storage_backends")
+    if not configured:
+        return store_root.resolve()
+    scratch = getattr(args, "scratch", None)
+    run_name = Path(str(scratch)).name if scratch else store_root.parent.name
+    root = Path(str(configured)).expanduser() / run_name
+    root.mkdir(parents=True, exist_ok=True)
+    return root.resolve()
+
+
 def build_kv_transfer_config(args, store_root: Path):
     from vllm.config import KVTransferConfig
 
     if args.connector == "v1":
         module_path = "ucm.integration.vllm.ucm_connector"
-        if args.ucm_config:
-            extra = {"UCM_CONFIG_FILE": str(args.ucm_config.resolve())}
-        else:
-            real_store = args.store == "native"
-            extra = {
-                "use_layerwise": args.use_layerwise,
-                "enable_event_sync": args.kv_device != "cpu",
-                "load_tokens_threshold": 0,
-                "ucm_connectors": [
-                    {
-                        "ucm_connector_name": (
-                            "UcmPipelineStore" if real_store else "UcmMockPosixStore"
-                        ),
-                        "ucm_connector_config": {
-                            "storage_backends": str(store_root.resolve()),
-                            "store_pipeline": (
-                                args.store_pipeline if real_store else "Posix"
-                            ),
-                        },
-                    }
-                ],
-            }
     elif args.connector == "v2":
         module_path = "ucm.integration.vllm.v2.ucm_connector"
-        if args.ucm_config:
-            extra = {"UCM_CONFIG_FILE": str(args.ucm_config.resolve())}
-        else:
-            extra = {"use_layerwise": args.use_layerwise}
-            if args.chunk_size:
-                extra["chunk_size"] = args.chunk_size
     else:
         raise ValueError(f"Unsupported connector version: {args.connector}")
+
+    if args.ucm_config:
+        extra = {"UCM_CONFIG_FILE": str(args.ucm_config.resolve())}
+    else:
+        # The spec's ucm block is UCM's own kv_connector_extra_config; only the
+        # pieces the run owns are filled in when the spec leaves them out.
+        extra = dict(args.ucm_extra)
+        if args.connector == "v1":
+            connectors = extra.get("ucm_connectors")
+            if not connectors:
+                connectors = [
+                    {
+                        "ucm_connector_name": "UcmPipelineStore",
+                        "ucm_connector_config": {},
+                    }
+                ]
+                extra["ucm_connectors"] = connectors
+            for entry in connectors:
+                config = entry.setdefault("ucm_connector_config", {})
+                config["storage_backends"] = str(
+                    _storage_root(args, config, store_root)
+                )
+                config.setdefault(
+                    "store_pipeline", "Cache|Posix" if args.pp > 1 else "Cache"
+                )
+            extra.setdefault("enable_event_sync", args.kv_device != "cpu")
+            extra.setdefault("load_tokens_threshold", 0)
 
     _apply_posix_capacity(extra, store_root, getattr(args, "pp", 1))
     return KVTransferConfig(
@@ -740,44 +757,27 @@ def allocate_views(engine, worker_config, kv_device):
     return views
 
 
-def raise_cache_capacity_to_store_minimum(vllm_config, kv_cache_config, label=""):
-    """Lift the generated Cache budget to what Cache2 accepts.
+_CACHE_FLOOR_GIB_PER_RANK = 16
+_POSIX_FLOOR_CAPACITY_GB = 10240
 
-    Cache2 needs at least UCM_MODEL_CHECK_CACHE_MIN_SLOTS (default 2048) slots
-    of the largest per-rank block shard in the node's shared buffer. The UCM
-    default budget is per platform family and does not look at the model, so
-    large shards are rejected at Store setup. Every participant in the domain
-    must agree, so the scheduler-side executor applies the same floor before
-    the Scheduler builds its own Store. Only the generated launch config is
-    adjusted; a custom --ucm-config is left untouched.
+
+def raise_cache_capacity_to_store_minimum(vllm_config, kv_cache_config, label=""):
+    """Give the generated Cache budget a generous per-rank floor.
+
+    Cache2 rejects a store whose domain buffer cannot hold 2048 blocks of its
+    largest shard, and its shard accounting does not match vLLM's KV cache
+    groups, so predicting that minimum from the model is unreliable. The
+    model-check runs on a dedicated host with plenty of memory, so budget
+    generously instead: at least
+    16 GiB per rank, which also leaves room for the FA/WA split of
+    DeepSeek-style layouts. A value set in the spec or through ucm_config is
+    never lowered.
     """
     transfer = getattr(vllm_config, "kv_transfer_config", None)
     extra = getattr(transfer, "kv_connector_extra_config", None)
     connectors = extra.get("ucm_connectors") if isinstance(extra, dict) else None
     if not connectors:
         return
-    num_blocks = int(getattr(kv_cache_config, "num_blocks", 0) or 0)
-    if num_blocks <= 0:
-        return
-    shards = [
-        int(tensor.size) // num_blocks
-        for tensor in getattr(kv_cache_config, "kv_cache_tensors", ())
-        if not getattr(tensor, "host_resident", False)
-    ]
-    if not shards:
-        return
-    min_slots = int(os.environ.get("UCM_MODEL_CHECK_CACHE_MIN_SLOTS", "2048"))
-    parallel = vllm_config.parallel_config
-    ranks = max(
-        1,
-        int(parallel.tensor_parallel_size)
-        * int(parallel.pipeline_parallel_size)
-        * int(getattr(parallel, "prefill_context_parallel_size", 1) or 1),
-    )
-    shard = max(shards)
-    per_rank_gib = math.ceil(min_slots * shard / ranks / (1 << 30))
-    # UCM requires at least 2 GiB per rank for the FA/WA Cache store.
-    per_rank_gib = max(per_rank_gib, 2)
     for entry in connectors:
         store_config = (
             entry.get("ucm_connector_config") if isinstance(entry, dict) else None
@@ -787,18 +787,25 @@ def raise_cache_capacity_to_store_minimum(vllm_config, kv_cache_config, label=""
         pipeline = str(store_config.get("store_pipeline", "Cache")).split("|")
         if "Cache" not in pipeline:
             continue
-        current = store_config.get("cache_rank_capacity_gb")
-        if not isinstance(current, int) or current < per_rank_gib:
-            store_config["cache_rank_capacity_gb"] = per_rank_gib
-            print(
-                f"[{label}] Cache capacity set to {per_rank_gib} GiB per rank "
-                f"(shard={shard} bytes, min_slots={min_slots}, ranks={ranks})",
-                flush=True,
-            )
+        if isinstance(store_config.get("cache_rank_capacity_gb"), int):
+            continue
+        store_config["cache_rank_capacity_gb"] = _CACHE_FLOOR_GIB_PER_RANK
+        print(
+            f"[{label}] Cache capacity set to {_CACHE_FLOOR_GIB_PER_RANK} GiB "
+            "per rank (floor)",
+            flush=True,
+        )
 
 
 def _apply_posix_capacity(extra, store_root, pp_size):
-    """Size the Posix stage so UCM can run its garbage collection."""
+    """Size the Posix stage so UCM can run its garbage collection.
+
+    Cache2 refuses a Posix stage that cannot recycle anything, and its minimum
+    grows with the Cache budget, so the free space alone is usually below what
+    the generous Cache floor needs. A model-check run dumps a few GiB at most,
+    so configure at least 10240 GiB and never go below the free space. A
+    posix_capacity_gb set in the spec is left alone.
+    """
     connectors = extra.get("ucm_connectors") if isinstance(extra, dict) else None
     if not connectors:
         return
@@ -810,6 +817,10 @@ def _apply_posix_capacity(extra, store_root, pp_size):
         return
     import shutil
 
-    store_root.mkdir(parents=True, exist_ok=True)
-    free_gib = int(shutil.disk_usage(store_root).free // (1 << 30))
-    config["posix_capacity_gb"] = max(free_gib, max(int(pp_size), 1))
+    if "posix_capacity_gb" in config:
+        return
+    root = Path(str(config.get("storage_backends") or store_root))
+    root.mkdir(parents=True, exist_ok=True)
+    free_gib = int(shutil.disk_usage(root).free // (1 << 30))
+    floor_gib = _POSIX_FLOOR_CAPACITY_GB
+    config["posix_capacity_gb"] = max(free_gib, floor_gib, max(int(pp_size), 1))

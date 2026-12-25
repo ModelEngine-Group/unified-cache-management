@@ -1,0 +1,115 @@
+platform: cuda
+profile: "10.0"
+cuda_capability: "10.0"
+cases:
+  - model:
+      name: glm-5.3
+      repo: TODO
+    vllm:
+      tp: 8
+      kv_cache_dtype: fp8_e4m3
+      speculative_config:
+        method: mtp
+        num_speculative_tokens: 5
+    ucm:
+      ucm_connectors:
+        - ucm_connector_name: UcmPipelineStore
+          ucm_connector_config:
+            store_pipeline: Cache
+            storage_backends: "/var/tmp/ucm-model-check"
+            cache_rank_capacity_gb: 16
+            posix_capacity_gb: 40960
+            posix_io_engine: psync
+            posix_data_trans_concurrency: 128
+      use_layerwise: false
+  - model:
+      name: glm-5.3-flash
+      repo: TODO
+    vllm:
+      tp: 4
+      kv_cache_dtype: fp8
+      speculative_config:
+        method: mtp
+        num_speculative_tokens: 5
+    ucm:
+      ucm_connectors:
+        - ucm_connector_name: UcmPipelineStore
+          ucm_connector_config:
+            store_pipeline: Cache
+            storage_backends: "/var/tmp/ucm-model-check"
+            cache_rank_capacity_gb: 16
+            posix_capacity_gb: 40960
+            posix_io_engine: psync
+            posix_data_trans_concurrency: 128
+      use_layerwise: false
+  - model:
+      name: minimax-m3-nvfp4
+      repo: TODO
+      draft:
+        name: minimax-m3-eagle3-gqa
+        repo: TODO
+    vllm:
+      tp: 8
+      block_size: 128
+      language_model_only: true
+      speculative_config:
+        method: eagle3
+        num_speculative_tokens: 3
+        attention_backend: FLASH_ATTN
+    ucm:
+      ucm_connectors:
+        - ucm_connector_name: UcmPipelineStore
+          ucm_connector_config:
+            store_pipeline: Cache
+            storage_backends: "/var/tmp/ucm-model-check"
+            cache_rank_capacity_gb: 16
+            posix_capacity_gb: 40960
+            posix_io_engine: psync
+            posix_data_trans_concurrency: 128
+      use_layerwise: false
+  - model:
+      name: minimax-m3.1-flash
+      repo: TODO
+    vllm:
+      tp: 4
+      block_size: 128
+      kv_cache_dtype: nvfp4
+      indexer_kv_dtype: nvfp4
+      disable_hybrid_kv_cache_manager: true
+      use_prefill_query_quantization: true
+      speculative_config:
+        method: dspark
+        num_speculative_tokens: 7
+        attention_backend: FLASHINFER_TS
+        kv_cache_dtype: fp8
+        draft_sample_method: probabilistic
+        rejection_sample_method: block
+    ucm:
+      ucm_connectors:
+        - ucm_connector_name: UcmPipelineStore
+          ucm_connector_config:
+            store_pipeline: Cache
+            storage_backends: "/var/tmp/ucm-model-check"
+            cache_rank_capacity_gb: 16
+            posix_capacity_gb: 40960
+            posix_io_engine: psync
+            posix_data_trans_concurrency: 128
+      use_layerwise: false
+  - model:
+      name: kimi-k3
+      repo: TODO
+    vllm:
+      tp: 4
+      pp: 2
+      kv_cache_dtype: fp8
+    ucm:
+      ucm_connectors:
+        - ucm_connector_name: UcmPipelineStore
+          ucm_connector_config:
+            store_pipeline: "Cache|Posix"
+            storage_backends: "/var/tmp/ucm-model-check"
+            cache_rank_capacity_gb: 16
+            posix_capacity_gb: 40960
+            posix_io_engine: psync
+            posix_data_trans_concurrency: 128
+      use_layerwise: false

@@ -1,0 +1,192 @@
+platform: ascend
+profile: a2
+ascend_soc: A2
+cases:
+  - model:
+      name: glm-5.3
+      repo: Eco-Tech/GLM-5.3-w8a8c8
+    vllm:
+      tp: 2
+      pp: 4
+      quantization: ascend
+      kv_cache_dtype: int8
+      indexer_kv_dtype: int8
+      speculative_config:
+        method: deepseek_mtp
+        num_speculative_tokens: 1
+        enforce_eager: true
+      enable_expert_parallel: true
+      pp_partition: "20,20,20,18"
+    ucm:
+      ucm_connectors:
+        - ucm_connector_name: UcmPipelineStore
+          ucm_connector_config:
+            store_pipeline: "Cache|Posix"
+            storage_backends: "/var/tmp/ucm-model-check"
+            cache_rank_capacity_gb: 16
+            posix_capacity_gb: 40960
+            posix_io_engine: psync
+            posix_data_trans_concurrency: 128
+      use_layerwise: false
+  - model:
+      name: glm-5.3-flash
+      repo: Eco-Tech/GLM-5.3-Flash-w8a8
+    vllm:
+      tp: 2
+      pp: 2
+      pcp: 2
+      quantization: ascend
+      kv_cache_dtype: int8
+      indexer_kv_dtype: int8
+      speculative_config:
+        method: deepseek_mtp
+        num_speculative_tokens: 3
+        enforce_eager: true
+      enable_expert_parallel: true
+    ucm:
+      ucm_connectors:
+        - ucm_connector_name: UcmPipelineStore
+          ucm_connector_config:
+            store_pipeline: "Cache|Posix"
+            storage_backends: "/var/tmp/ucm-model-check"
+            cache_rank_capacity_gb: 16
+            posix_capacity_gb: 40960
+            posix_io_engine: psync
+            posix_data_trans_concurrency: 128
+      use_layerwise: false
+  - model:
+      name: minimax-m3.1-flash
+      repo: Eco-Tech/Minimax-M3.1-Flash-w8a8
+    vllm:
+      tp: 4
+      quantization: ascend
+      disable_hybrid_kv_cache_manager: true
+      speculative_config:
+        method: dspark
+        num_speculative_tokens: 7
+        enforce_eager: true
+      enable_expert_parallel: true
+    ucm:
+      ucm_connectors:
+        - ucm_connector_name: UcmPipelineStore
+          ucm_connector_config:
+            store_pipeline: Cache
+            storage_backends: "/var/tmp/ucm-model-check"
+            cache_rank_capacity_gb: 16
+            posix_capacity_gb: 40960
+            posix_io_engine: psync
+            posix_data_trans_concurrency: 128
+      use_layerwise: false
+  - model:
+      name: deepseek-v4-flash
+      repo: Eco-Tech/DeepSeek-V4-Flash-0731-w8a8
+    vllm:
+      tp: 1
+      pcp: 8
+      block_size: 32
+      quantization: ascend
+      indexer_kv_dtype: int8
+      speculative_config:
+        method: dspark
+        num_speculative_tokens: 5
+        enforce_eager: true
+      enable_expert_parallel: true
+    ucm:
+      ucm_connectors:
+        - ucm_connector_name: UcmPipelineStore
+          ucm_connector_config:
+            store_pipeline: Cache
+            storage_backends: "/var/tmp/ucm-model-check"
+            cache_rank_capacity_gb: 16
+            posix_capacity_gb: 40960
+            posix_io_engine: psync
+            posix_data_trans_concurrency: 128
+      use_layerwise: false
+  - model:
+      name: deepseek-v4.1-flash-w4a8
+      repo: Eco-Tech/DeepSeek-V4.1-Flash-1017-w4a8
+    vllm:
+      tp: 1
+      pcp: 4
+      block_size: 128
+      quantization: ascend
+      speculative_config:
+        method: dspark
+        num_speculative_tokens: 5
+      enable_expert_parallel: true
+    ucm:
+      ucm_connectors:
+        - ucm_connector_name: UcmPipelineStore
+          ucm_connector_config:
+            store_pipeline: Cache
+            storage_backends: "/var/tmp/ucm-model-check"
+            cache_rank_capacity_gb: 16
+            posix_capacity_gb: 40960
+            posix_io_engine: psync
+            posix_data_trans_concurrency: 128
+      use_layerwise: false
+  - model:
+      name: kimi-k3
+      repo: Eco-Tech/Kimi-K3-w4a8
+    vllm:
+      tp: 8
+      dtype: bfloat16
+      language_model_only: true
+      enable_expert_parallel: true
+    ucm:
+      ucm_connectors:
+        - ucm_connector_name: UcmPipelineStore
+          ucm_connector_config:
+            store_pipeline: Cache
+            storage_backends: "/var/tmp/ucm-model-check"
+            cache_rank_capacity_gb: 16
+            posix_capacity_gb: 40960
+            posix_io_engine: psync
+            posix_data_trans_concurrency: 128
+      use_layerwise: false
+  - model:
+      name: qwen3.8-27b
+      repo: Eco-Tech/Qwen3.8-27B-w8a8
+    vllm:
+      tp: 2
+      quantization: ascend
+      dtype: bfloat16
+      speculative_config:
+        method: qwen3_5_mtp
+        num_speculative_tokens: 3
+    ucm:
+      ucm_connectors:
+        - ucm_connector_name: UcmPipelineStore
+          ucm_connector_config:
+            store_pipeline: Cache
+            storage_backends: "/var/tmp/ucm-model-check"
+            cache_rank_capacity_gb: 32
+            posix_capacity_gb: 40960
+            posix_io_engine: psync
+            posix_data_trans_concurrency: 128
+      use_layerwise: false
+  - model:
+      name: qwen3.8-flash-next
+      repo: Eco-Tech/Qwen3.8-Flash-Next-w4a8
+    vllm:
+      tp: 4
+      pp: 2
+      quantization: ascend
+      mamba_ssm_cache_dtype: bfloat16
+      mamba_cache_mode: align
+      speculative_config:
+        method: qwen3_5_mtp
+        num_speculative_tokens: 3
+        enforce_eager: true
+      enable_expert_parallel: true
+    ucm:
+      ucm_connectors:
+        - ucm_connector_name: UcmPipelineStore
+          ucm_connector_config:
+            store_pipeline: "Cache|Posix"
+            storage_backends: "/var/tmp/ucm-model-check"
+            cache_rank_capacity_gb: 32
+            posix_capacity_gb: 40960
+            posix_io_engine: psync
+            posix_data_trans_concurrency: 128
+      use_layerwise: false
