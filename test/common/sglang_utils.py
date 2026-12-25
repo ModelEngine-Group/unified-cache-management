@@ -74,13 +74,16 @@ def load_source(relative_path, definitions=None, **dependencies):
 metrics_module = load_source(
     "ucm/integration/sglang/metrics.py", contextmanager=contextmanager, time=time
 )
+cache_slots_module = load_source("ucm/integration/cache_slots.py")
 adapter_module = load_source(
     "ucm/integration/sglang/ucm_direct_store_adapter.py",
+    CacheSlots=cache_slots_module.CacheSlots,
     _record_interface_duration=metrics_module._record_interface_duration,
     record_metrics=metrics_module.record_metrics,
 )
 linker_module = load_source(
     "ucm/integration/sglang/ucm_direct_linker.py",
+    runtime_context=types.SimpleNamespace(),
     LinkerOperation=metrics_module.LinkerOperation,
     _record_interface_duration=metrics_module._record_interface_duration,
     start_timing=metrics_module.start_timing,

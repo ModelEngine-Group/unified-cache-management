@@ -56,7 +56,7 @@ struct Config {
     size_t shardSize{0};
     size_t blockSize{0};
     size_t bufferCapacity{160ULL << 30};
-    size_t loadExclusiveBufferNumber{1024};
+    size_t loadExclusiveBufferNumber{0};
     size_t waitingQueueDepth{8192};
     size_t runningQueueDepth{524288};
     size_t timeoutMs{30000};
@@ -160,18 +160,6 @@ struct Config {
         }
         if (blockSize % shardSize != 0) {
             return Status::InvalidParam("invalid block size({})", blockSize);
-        }
-        const auto bufferNumber = bufferCapacity / shardSize;
-        const size_t minBufferNumber = std::max(size_t(1024), loadExclusiveBufferNumber * 2);
-        if (bufferNumber < minBufferNumber) {
-            const size_t minBufferCapacityGb =
-                (minBufferNumber * shardSize + (size_t(1) << 30) - 1) >> 30;
-            return Status::InvalidParam(
-                "Cache2 store buffer of {} bytes is too small for shard size {} bytes. "
-                "Minimum store capacity is {} GiB (local_rank_size={}, min_slots={}). "
-                "In the UCM config, increase cache_rank_capacity_gb. "
-                "For HMA, FA and WA share this per-rank budget.",
-                bufferCapacity, shardSize, minBufferCapacityGb, localRankSize, minBufferNumber);
         }
         if (waitingQueueDepth <= 1 || runningQueueDepth <= 1) {
             return Status::InvalidParam("invalid queue depth({},{})", waitingQueueDepth,
