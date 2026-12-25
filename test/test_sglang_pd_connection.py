@@ -367,6 +367,7 @@ class UcmPDTest(unittest.TestCase):
         mgr.kv_args = SimpleNamespace(
             page_size=64, device="cpu", state_types=state_types
         )
+        mgr.state_sources = [pd._STATE_SOURCES[t] for t in state_types]
         mgr.write_tracker = write_tracker
         mgr.prefill_rooms = {
             self.room: pd._PrefillRoom(subscribers={("127.0.0.1", 6000)})
@@ -544,6 +545,7 @@ class UcmPDTest(unittest.TestCase):
         mgr.attn_tp_rank = tp_rank
         mgr.linker = linker
         mgr.write_tracker = tracker
+        mgr.state_sources = []
         mgr.kv_args = SimpleNamespace(page_size=64, device="cpu", state_types=())
         mgr.prefill_rooms = {}
         mgr.decode_rooms = {}
@@ -788,6 +790,31 @@ class UcmPDTest(unittest.TestCase):
             self._offload_tail(sender, 65, 1)
         self.assertIsNone(mgr.prefill_rooms[self.room].tail_offload_future)
 
+    def test_sender_delegates_filtered_shard_before_registering_writes(self):
+        mgr, sender, submitted, waits, sent = self._make_prefill_sender(
+            page_hashes=["cached", "full"],
+            prefix_len=64,
+            num_kv_indices=2,
+            page_slice=slice(0, 1),
+        )
+        with patch.object(mgr, "add_transfer_request") as register:
+            sender.send([7, 8], num_kv_tokens=65)
+        register.assert_called_once_with(
+            self.room,
+            [7],
+            slice(0, 1),
+            True,
+            page_hashes=sender.page_hashes,
+            prefix_len=64,
+            aux_index=sender.aux_index,
+            state_indices=None,
+            tail_page=1,
+            drain_only=False,
+        )
+        self.assertFalse(
+            submitted or waits or sent or mgr.prefill_rooms[self.room].chunks
+        )
+
     def test_send_requires_tail_offload_future_without_resubmitting(self):
         mgr, sender, submitted, waits, sent = self._make_prefill_sender(
             page_hashes=["h0"], num_kv_indices=2
@@ -878,6 +905,47 @@ class UcmPDTest(unittest.TestCase):
             self._init_manager(
                 self._make_manager_init_args(state_types=[_StateType.SWA])
             )
+
+    def test_kv_alias_preserves_window_position_without_duplicate_transfer(self):
+        sources = {
+            pool_name.KV: pool_name.KV,
+            pool_name.INDEXER: pool_name.KV,
+            pool_name.SWA: pool_name.SWA,
+        }
+        types = [_StateType.DSA, _StateType.SWA]
+        resolved = pd._resolve_state_sources(types, sources)
+        pages = pd._extract_state_pages(resolved, [[0, 1], [8]])
+        self.assertEqual(list(pages), [pool_name.SWA])
+        np.testing.assert_array_equal(pages[pool_name.SWA], [8])
+        with self.assertRaises(ValueError):
+            pd._extract_state_pages(resolved, [[8]])
+        with self.assertRaisesRegex(ValueError, "Duplicate"):
+            pd._resolve_state_sources(types * 2, sources)
+
+    def test_window_tail_only_does_not_wait_on_prompt_hashes(self):
+        mgr, sender, submitted, waits, sent = self._make_prefill_sender(
+            page_hashes=["h0"], num_kv_indices=2, state_types=[_StateType.SWA]
+        )
+        self._offload_tail(sender, 65, 1, 8)
+        sender.send([0, 1], state_indices=[[8]], num_kv_tokens=65)
+        self.assertEqual(len(submitted), 1)
+        self.assertEqual(waits, [(pool_name.KV, ["h0"])])
+        state = mgr.prefill_rooms[self.room]
+        self.assertEqual(mgr.poll_prefill(self.room, state), poll.Success)
+        self.assertEqual(sent[0][3]["swa_keys"], ["pd_tmp_1_swa_tail"])
+
+    def test_abort_detaches_shared_state_writes_and_drains_tail(self):
+        shared, tail = Future(), Future()
+        tail.set_running_or_notify_cancel()
+        chunk = pd._OffloadChunk(0, [], None, tail, True, 0)
+        chunk.state_futures[pool_name.SWA] = shared
+        room = pd._PrefillRoom(chunks=[chunk])
+        room.cancel_handoff()
+        self.assertFalse(chunk.state_futures)
+        self.assertFalse(shared.done())
+        self.assertEqual(self.manager.poll_prefill(self.room, room), poll.Transferring)
+        tail.set_result(True)
+        self.assertEqual(self.manager.poll_prefill(self.room, room), poll.Failed)
 
     def test_tail_offload_follows_cache_and_holds_failed_bootstrap(self):
         class TransferBackend(enum.Enum):
@@ -1071,7 +1139,7 @@ class UcmPDTest(unittest.TestCase):
         decode_mgr.decode_rooms[self.room] = pd._DecodeRoom(
             np.arange(128).reshape(2, 64),
             0,
-            swa_slots=pd._pages_to_slots(np.array([10, 11], dtype=np.int64), 64, "cpu"),
+            state_slots={pool_name.SWA: pd._pages_to_slots([10, 11], 64, "cpu")},
         )
         decode_mgr._write_aux = lambda idx, aux: None
         prefetched = []
@@ -1089,16 +1157,17 @@ class UcmPDTest(unittest.TestCase):
     def test_decode_rejects_mismatched_swa_payload(self):
         mgr, room = self.manager, self.room
         mgr.request_status[room] = poll.WaitingForInput
-        mgr.decode_rooms[room] = pd._DecodeRoom(
-            np.arange(64).reshape(1, 64),
-            0,
-            swa_slots=pd._pages_to_slots(np.array([10], dtype=np.int64), 64, "cpu"),
-        )
         mgr._write_aux = lambda idx, aux: None
-        with self.assertRaises(ValueError):
-            mgr._handle_decode(
-                b"KV_DONE", room, {"chunk": 0, "start": 0, "keys": ["a"]}, [b"ok"]
-            )
+        for extra in ({}, {"swa_keys": ["a", "b"]}, {"other_keys": ["a"]}):
+            with self.subTest(extra=extra):
+                mgr.decode_rooms[room] = pd._DecodeRoom(
+                    np.arange(64).reshape(1, 64),
+                    0,
+                    state_slots={pool_name.SWA: pd._pages_to_slots([10], 64, "cpu")},
+                )
+                message = {"chunk": 0, "start": 0, "keys": ["a"], **extra}
+                with self.assertRaisesRegex(ValueError, "Incompatible UCM PD"):
+                    mgr._handle_decode(b"KV_DONE", room, message, [b"ok"])
 
     def test_swa_full_page_wait_with_real_offload_write_tracker(self):
         offload_calls = []
