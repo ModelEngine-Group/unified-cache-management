@@ -206,6 +206,7 @@ struct KvTestConfig {
     KvTestFakeBackendConfig fakeBackend;
     AsuRuntimeLibraryConfig asuRuntime;
     MetricsServerConfig metrics;
+    std::string kvns;
     std::string keyPrefix;
     std::uint64_t seed{0};
     std::uint64_t valueSize{0};

@@ -163,9 +163,10 @@ fake_backend.path=./kv-test-fake-backend-store
 fake_backend.latency_us=1000
 fake_backend.worker_threads=4
 fake_backend.complete_immediately=false
-fake_backend.namespace_value_sizes=kv_test:4096
+fake_backend.namespace_value_sizes=tenant-a:4096,tenant-b:8192
 
 view.config_path=./kv_semantics/kv_test/kv_client_view.conf
+client.namespace_value_sizes=tenant-a:4096,tenant-b:8192
 client.use_batch_io_for_single_key=true
 client.hash_table.type=RING_HASH
 client.ring_hash.virtual_node_count=128
@@ -205,7 +206,7 @@ output.realtime_file_max_bytes=104857600
 | 字段 | 说明 |
 | --- | --- |
 | `client.client_id` | 客户端标识 |
-| `client.namespace_value_sizes` | 可选的逗号分隔 `解析后namespace:正整数字节数`，提供 Query 长度元数据；重复 namespace 名报错，不设置 Store/Load 长度或 offset |
+| `client.namespace_value_sizes` | 逗号分隔的 `命名空间:字节数` 列表，提供 Query 长度元数据。文件模式 FAKE 必填，按 `kv.value_size`（压测用 `bench.io_size`）选择唯一匹配的命名空间。查询、删除时使用与写入相同的大小。 |
 | `client.max_inflight_tasks` | 客户端提交队列容量，并非全部未完成任务总数 |
 | `client.use_batch_io_for_single_key` | 单条 Load/Store 使用 batch 协议，默认 true |
 | `client.asu_shared_provider` | 0：每个 Transport 独立 Provider；1：共享 Provider |
@@ -324,7 +325,7 @@ AICPU 兼容以下去掉 `aicpu_` 的别名（仍保留 `transport.` 前缀）�
 | `fake_backend.path` | FAKE 存储根目录，默认 `./kv-test-fake-backend-store` |
 | `fake_backend.latency_us` | 模拟完成延迟，默认 1000 微秒 |
 | `fake_backend.worker_threads` | FAKE IO 工作线程数，默认 4 |
-| `fake_backend.namespace_value_sizes` | 文件模式必填。将 `kv_test` 的大小设为实际写入的字节数，bench 使用实际 IO 大小。 |
+| `fake_backend.namespace_value_sizes` | 文件模式必填。FAKE 按各命名空间的字节数判断写入是否完整。 |
 | `fake_backend.complete_immediately` | 不执行后端 IO 直接完成，默认 false |
 | `kv.key_prefix` | 按数量生成 key 时的前缀 |
 | `kv.seed` | 确定性数据生成种子 |
@@ -355,7 +356,7 @@ AICPU 兼容以下去掉 `aicpu_` 的别名（仍保留 `transport.` 前缀）�
 | `metrics.aggregation_interval_ms` | 指标聚合间隔，启用时必须为正值 |
 | `metrics.shutdown_grace_ms` | 独立指标 HTTP 服务关闭宽限期，单位毫秒 |
 
-对于 FAKE，工具从顶层 `fake_backend.*` 填充 Provider 属性。`transport.fake_backend.path`、`transport.fake_backend.latency_us`、`transport.fake_backend.worker_threads`、`transport.fake_backend.complete_immediately`、`transport.fake_backend.device_id` 是直接 Provider 属性，会被工具运行准备逻辑覆盖，因此应配置顶层字段。设备 ID 在运行时派生，不存在单独的工具配置键 `fake_backend.device_id`。
+对于 FAKE，工具从顶层 `fake_backend.*` 填充 Provider 属性。`transport.fake_backend.path`、`transport.fake_backend.namespace_value_sizes`、`transport.fake_backend.latency_us`、`transport.fake_backend.worker_threads`、`transport.fake_backend.complete_immediately`、`transport.fake_backend.device_id` 是直接 Provider 属性，会被工具运行准备逻辑覆盖，因此应配置顶层字段。设备 ID 在运行时派生，不存在单独的工具配置键 `fake_backend.device_id`。
 
 批次和子批次上限由 Client、Transport 负责。新配置不应继续包含旧字段 `limits.batch_store_max`、`limits.batch_retrieve_max`、`limits.delete_max`、`limits.exist_max`。
 
@@ -394,7 +395,7 @@ AICPU 兼容以下去掉 `aicpu_` 的别名（仍保留 `transport.` 前缀）�
 ./kv-test-fake-backend-store
 ```
 
-当前临时集成阶段，工具在 `Transport::Init` 前将 `TransportConfig.nodeId` 映射到 `TransportConfig.attrs["kv_ns_id"]`。SQE 携带 kv_ns_id，使模拟后端无需修改 Send 接口即可从发送缓冲区恢复逐 ASU namespace。这只是工具的临时语义映射，不表示长期协议中 KVNS_ID 等于 ASU ID。
+FAKE 从 `SendIoBatch.nodeId` 读取路由选中的 ASU ID，从 SQE 的 `kv_ns_id` 字段读取请求的全局命名空间 ID（GNSID）。
 
 模拟后端在 Send 返回前复制 SQE 并入队。专用 IO 线程并行处理队列，在文件操作完成后发布 CQE/flag。全部 key 存在时 Query 返回 CQE 状态 0；部分存在时返回 `0x732` 和结果缓冲区。Delete 将不存在的 key 视为成功；结果字节 0 表示成功，1 表示删除失败。
 

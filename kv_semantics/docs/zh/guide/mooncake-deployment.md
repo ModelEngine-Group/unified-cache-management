@@ -209,7 +209,6 @@ transport.fake_backend.path=$FAKE_STORE_DIR
 transport.fake_backend.latency_us=1000
 transport.fake_backend.worker_threads=8
 transport.fake_backend.complete_immediately=false
-# 为每个解析后的目标命名空间配置单个 Key 的有效字节数。请替换示例名称和大小。
 transport.fake_backend.namespace_value_sizes=tenant-a:4096,tenant-b:8192
 EOF
 ```
@@ -285,5 +284,5 @@ fi
    Initialized external store: .../libkvclient_mooncake_plugin.so
    ```
 2. **验证缓存卸载与读回**：
-   - 发送推理请求触发 KV Cache 写入；若采用第 4 节的 `FAKE` 示例，可执行 `find "$FAKE_STORE_DIR" -type f -name '*.bin'`，确认在 `asu-<gnsid>/` 子目录下生成了以 `<16位十六进制哈希>.bin` 命名的缓存对象文件。
+   - 发送推理请求触发 KV Cache 写入；若采用第 4 节的 `FAKE` 示例，可执行 `find "$FAKE_STORE_DIR" -type f -name '*.bin'`，确认在 `asu-<nodeId>/ns-<gnsid>/` 子目录下生成了以 `<16位十六进制哈希>.bin` 命名的缓存对象文件。
    - 在 `global_segment_size=0` 配置下使用相同前缀再次发起请求，确认引擎记录了外部缓存加载、推理结果正常，且日志中无 `KVClient load`、`KVClient store` 或 `KVClient entry failed` 告警。

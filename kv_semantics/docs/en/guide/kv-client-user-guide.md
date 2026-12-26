@@ -56,6 +56,7 @@ Save the following as `build/kv-local.conf`. It configures one simulated node wi
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 client.client_id=local-demo
 wait_timeout_ms=5000
+client.namespace_value_sizes=kv_test:4096
 client.hash_table.type=RING_HASH
 client.asu_shared_provider=0
 transport.asu_ids=1
@@ -379,9 +380,10 @@ model I/O support.
 
 | Field | Default or purpose |
 | --- | --- |
-| `fake_backend.path` | Default `./kv-test-fake-backend-store`, separated by ASU ID |
+| `fake_backend.path` | Default `./kv-test-fake-backend-store`, with files under `asu-<nodeId>/ns-<gnsid>/` |
 | `fake_backend.latency_us` | Default 1000 microseconds |
 | `fake_backend.worker_threads` | Default 4; positive |
+| `fake_backend.namespace_value_sizes` | Required for file-backed FAKE. Sets the expected bytes per key in each namespace so FAKE can detect complete writes. |
 | `fake_backend.complete_immediately` | Default false; true skips file I/O and treats reads and queries as misses |
 | `kv.key_prefix` / `kv.count` | Prefix and number of generated keys |
 | `kv.seed` / `kv.value_size` | Deterministic seed and entry size; keep identical for consistency checks |

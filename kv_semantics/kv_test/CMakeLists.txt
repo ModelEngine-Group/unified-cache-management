@@ -56,9 +56,8 @@ if(BUILD_UNIT_TESTS)
             include
             ../include
             ../src/trans
-            ../src/common/utils
     )
-    target_link_libraries(kv-test-config.test PRIVATE gtest_main gtest kv_transport)
+    target_link_libraries(kv-test-config.test PRIVATE gtest_main gtest)
     gtest_discover_tests(kv-test-config.test)
 
     add_executable(kv-test-arg-parser.test

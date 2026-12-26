@@ -209,7 +209,6 @@ transport.fake_backend.path=$FAKE_STORE_DIR
 transport.fake_backend.latency_us=1000
 transport.fake_backend.worker_threads=8
 transport.fake_backend.complete_immediately=false
-# Set the logical bytes per key for every resolved target namespace. Replace the sample names and sizes.
 transport.fake_backend.namespace_value_sizes=tenant-a:4096,tenant-b:8192
 EOF
 ```
@@ -287,5 +286,5 @@ fi
    Initialized external store: .../libkvclient_mooncake_plugin.so
    ```
 2. **Verify KV cache offload and retrieval.**
-   - Send an inference request that triggers KV cache writes. When using the `FAKE` example from Chapter 4, run `find "$FAKE_STORE_DIR" -type f -name '*.bin'` to confirm that cached object files (`<16-digit-hex-hash>.bin`) are created under `asu-<gnsid>/`.
+   - Send an inference request that triggers KV cache writes. When using the `FAKE` example from Chapter 4, run `find "$FAKE_STORE_DIR" -type f -name '*.bin'` to confirm that cached object files (`<16-digit-hex-hash>.bin`) are created under `asu-<nodeId>/ns-<gnsid>/`.
    - With `global_segment_size=0`, send another request sharing the same prefix and confirm that the engine records an external cache load, produces valid outputs, and logs no `KVClient load`, `KVClient store`, or `KVClient entry failed` warnings.

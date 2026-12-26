@@ -27,8 +27,8 @@ ucm_connectors:
       # For FAWA, replace the scalar above with distinct names. A single
       # name or repeated names give FA and WA no namespace isolation.
       # kv_ns_ids:
-      #   fa: cache_fa
-      #   wa: cache_wa
+      #   fa: "100"
+      #   wa: "101"
       # Keys match the nonempty text after the last '_' in unique_id
       # exactly (case-sensitive, no wildcards or '_' in the suffix).
       # Omitting kv_ns_ids uses the transport's configured kv_ns_id or 0.
@@ -49,7 +49,7 @@ ucm_connectors:
       # asu_fake_backend_worker_threads: 4
       # Set true to bypass fake-backend IO; lookups miss while other requests complete successfully.
       asu_fake_backend_complete_immediately: false
-      # asu_fake_backend_namespace_value_sizes: cache_fa:4096,cache_wa:8192
+      asu_fake_backend_namespace_value_sizes: 100:4096,101:8192
 
       # ASU wait/task timeout and connection recovery.
       asu_wait_timeout_ms: 5000
