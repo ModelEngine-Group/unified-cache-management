@@ -46,12 +46,14 @@ from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import RequestStatus
 
 import ucm.integration.vllm.request_hasher as request_hasher_module
+from ucm.integration.cache_slots import CacheSlots, ceil_div
 from ucm.integration.vllm.cache_config import (
     cache_dp_index,
     cache_rank_count,
     cache_stage_rank_count,
     configure_cache_capacity,
     configure_cache_numa,
+    validate_cache_slots,
 )
 from ucm.integration.vllm.device import (
     create_device,
@@ -2139,8 +2141,56 @@ class UCMDirectConnector(KVConnectorBase_V1):
                 cache_size=getattr(self, "block_hash_cache_size", 0),
             )
 
-    def _set_default_shm_buffer_capacity(self, config: dict[str, Any]) -> None:
-        configure_cache_capacity(config)
+    def _cache_slots(
+        self, length: int, step: int, ranks: int, store: str
+    ) -> CacheSlots:
+        # Mirror the filler selection in start_load_kv. DCP already enlarges
+        # the logical block size. FA/WA use their own hash block size.
+        distributed = self.is_mla and (store in ("FA", "WA") or self.cp_world_size == 1)
+        block = self.get_block_size()
+        if store == "KV":
+            block *= self.blocks_per_chunk
+        return CacheSlots.estimate(
+            1 if store == "WA" else ceil_div(length, block),
+            ceil_div(step, block),
+            ranks if distributed else 1,
+        )
+
+    def _validate_cache_capacity(
+        self,
+        name: str,
+        config: dict[str, Any],
+        module_path: Optional[str],
+        capacity_log: str,
+        store: str = "KV",
+    ) -> None:
+        if (
+            name != "UcmPipelineStore"
+            or (module_path and module_path != "ucm.store.pipeline.connector")
+            or "Cache" not in (config.get("store_pipeline") or "Cache").split("|")
+            or self._is_kv_consumer
+        ):
+            if capacity_log:
+                logger.info(capacity_log)
+            return
+        length = self._vllm_config.model_config.max_model_len
+        scheduler = getattr(self._vllm_config, "scheduler_config", None)
+        step = int(getattr(scheduler, "max_num_batched_tokens", None) or 0)
+        slots = self._cache_slots(length, step, config["local_rank_size"], store)
+        available, bounds = validate_cache_slots(
+            config,
+            slots,
+            store=store,
+            max_model_len=length,
+            step_tokens=step,
+            split_fa=store in ("FA", "WA") and bool(self.window_group_ids),
+        )
+
+        if capacity_log:
+            logger.info("%s %s", capacity_log, bounds.log_fields(available))
+
+    def _set_default_shm_buffer_capacity(self, config: dict[str, Any]) -> str:
+        return configure_cache_capacity(config)
 
     def _get_world_size(self) -> int:
         return cache_rank_count(self._vllm_config.parallel_config)
@@ -2268,7 +2318,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
         if getattr(self, "_is_pp", False):
             layer_start = self.first_layer_id
             layer_count = len(self.layer_ids)
-            self._configure_pp_store(
+            capacity_log = self._configure_pp_store(
                 config, get_pp_group().rank_in_group, layer_start, layer_count
             )
             # The scheduler has no KV cache layout, so publish the layer
@@ -2280,7 +2330,9 @@ class UCMDirectConnector(KVConnectorBase_V1):
                 "layer_count": layer_count,
             }
         else:
-            self._set_default_shm_buffer_capacity(config)
+            capacity_log = self._set_default_shm_buffer_capacity(config)
+        if self._role == KVConnectorRole.WORKER:
+            self._validate_cache_capacity(name, config, module_path, capacity_log)
         logger.info(f"create {name} with config: {config}")
         store = UcmConnectorFactoryV1.create_connector(name, config, module_path)
         if self._role == KVConnectorRole.WORKER and kv_cache_layout is not None:
@@ -2402,7 +2454,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
         pp_rank: int,
         layer_start: int,
         layer_count: int,
-    ) -> None:
+    ) -> str:
         parallel = self._vllm_config.parallel_config
         pp_size = parallel.pipeline_parallel_size
         if "storage_backends" not in config:
@@ -2418,7 +2470,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
         # host buffers of the previous layer set.
         config["unique_id"] = f"{self.unique_id}_{stage_name}"
         config["local_rank_size"] = cache_stage_rank_count(parallel, pp_rank)
-        configure_cache_capacity(config)
+        capacity_log = configure_cache_capacity(config)
         if config.get("posix_capacity_gb", 0):
             capacity = int(config["posix_capacity_gb"]) // pp_size
             if capacity < 1:
@@ -2427,6 +2479,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
                     f"for pipeline_parallel_size={pp_size}; set at least {pp_size}GB."
                 )
             config["posix_capacity_gb"] = capacity
+        return capacity_log
 
     def get_handshake_metadata(self) -> Optional[dict]:
         if getattr(self, "_is_pp", False):

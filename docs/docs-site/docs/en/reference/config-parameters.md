@@ -110,8 +110,9 @@ When the legacy YAML key `cache_buffer_capacity_gb` is present, both vLLM and SG
 | CUDA | 30 GiB | 8 cards × 30 GiB = 240 GiB |
 | Other or unrecognized | 20 GiB | Depends on the local worker count |
 
-- **vLLM**: A store's local budget is its per-rank budget multiplied by its local worker count across built-in and external DP, Dense and MoE. Workers in a DP replica share their local Cache domain; with PP, each stage gets the capacity of its own local workers. FA and WA share each worker's budget, with FA receiving the extra GiB for odd values (for example, 15 GiB per rank gives FA 8 GiB and WA 7 GiB).
-- **SGLang Direct Linker**: The shared domain budget is `B = per_rank × N` (`N` is the local rank count when `rank_replicated=true`, otherwise `1`). Across a worker's `store_group`s, each group first receives its minimum GiB derived from single-layer shard bytes and Cache2's slot requirements (sum `M`). If `B < M`, startup raises `ValueError` before creating any store and reports the minimum required `ceil(M / N)` GiB/rank. The remaining `B - M` GiB is distributed proportionally by `capacity_pages × page_block_bytes` with largest-remainder tie-breaking by group name. SGLang HiCache, pure `Posix`, and custom backends are unaffected.
+- **vLLM**: Each store's local budget is the per-rank budget multiplied by the domain's local worker count (across DP, PP, Dense, and MoE). When FA and WA stores are both enabled, they split each rank's budget, with FA receiving the extra GiB for odd values (for example, `15 GiB` per rank gives FA `8 GiB` and WA `7 GiB`).
+- **SGLang Direct Linker**: Multiplies the per-rank budget by the domain's local rank count and automatically splits it across stores when multiple stores exist; stores below the estimated load log a warning without blocking startup. SGLang HiCache, pure `Posix`, and custom backends are unaffected.
+- **Tuning**: Device defaults are sized for single-DP, multi-TP/PCP deployments. Under multi-DP, you can raise `cache_rank_capacity_gb` above the default if you need a larger host cache. If the default triggers `memfd host register failed` on your host, use the estimate in the error log to reduce `cache_rank_capacity_gb` gradually between `recommended minimum` and the default and retry (or reserve HugeTLB pages).
 
 ## Posix capacity reclamation
 

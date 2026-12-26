@@ -111,8 +111,9 @@ vLLM 与 SGLang Direct Linker 检测到旧键 `cache_buffer_capacity_gb` 时，�
 | CUDA | 30 GiB | 8 卡 × 30 GiB = 240 GiB |
 | 其他或未识别设备 | 20 GiB | 按本机实际 worker 数计算 |
 
-- **vLLM**：每个 store 的本机预算等于它的每 rank 容量乘以该域的本机 worker 数。内置和外部 DP、Dense 和 MoE 都使用这个公式。普通 Cache 仍按 DP 副本与主机组成共享域；PP 每个 stage 按自身的本机 worker 数计算；FA/WA 在同一批卡上各建一个 store，容量为奇数时 FA 多分 1 GiB（例如每 rank 15 GiB 时，FA 分到 8 GiB，WA 分到 7 GiB）。
-- **SGLang Direct Linker**：共享域本机总预算 `B = 单卡预算 × N`（`rank_replicated=true` 时 `N` 为本域 `local_rank_size`，否则 `N = 1`）。当 worker 创建多个 `store_group` 时，先按单层字节数与 Cache2 槽位校验为每组保留最低容量（总和 `M`），若 `B < M` 在建任何 Store 前直接报错并提示至少需要 `ceil(M / N)` GiB/rank；剩余 `B - M` 按各组 `capacity_pages × page_block_bytes` 权重分配并按最大余数补齐。SGLang HiCache 与纯 `Posix` / 自定义后端不受此配置影响。
+- **vLLM**：每个 Store 的本机预算等于单卡预算乘以该域的本机 worker 数（支持 DP、PP、Dense 和 MoE）。启用 FA/WA 双 Store 时由两者分摊单卡预算，奇数时 FA 多分 1 GiB（例如每卡 `15 GiB` 时，FA 分到 `8 GiB`，WA 分到 `7 GiB`）。
+- **SGLang Direct Linker**：按单卡预算乘以本域本机 rank 数计算总预算，多 Store 时自动按各 Store 的需求与大小分配；容量低于估算需求时仅告警不阻塞启动。SGLang HiCache、纯 `Posix` 和自定义后端不受此配置影响。
+- **容量调优**：设备默认值按单 DP 多 TP/PCP 场景设定。多 DP 部署下如需更大的主机缓存，可适当调高 `cache_rank_capacity_gb` 超过默认值；若部分环境使用默认值时出现 `memfd host register failed`，可参考报错日志中的估算值，在 `recommended minimum` 与默认值之间逐步调小并重试（或预留 HugeTLB 大页）。
 
 ## Posix 容量回收
 
