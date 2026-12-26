@@ -152,7 +152,7 @@ jobs:
   test-e2e-sglang-a2:
     timeout-minutes: 30
     runs-on: [self-hosted, npu, a2]
-    needs: [pre-check, lint-and-unit-tests]
+    needs: [pre-check, lint-and-unit-tests, test-model-check-a2-cpu, test-model-check-a2-npu]
     if: >-
       ${{
         always() &&
