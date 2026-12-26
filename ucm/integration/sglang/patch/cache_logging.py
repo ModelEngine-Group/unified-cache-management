@@ -257,14 +257,20 @@ def install_hicache_logging(version: str) -> None:
         setattr(cls, method, wrapped)
 
     def on_import(module):
-        for name in ("HiCacheController", "HybridCacheController"):
-            cls = getattr(module, name, None)
-            if cls is not None:
-                patch(cls, "_storage_hit_query", "[CacheLookup] lookup_failed")
-                patch(cls, "_page_transfer", "[CacheLoad] load_failed")
-        batch = getattr(module, "ScheduleBatch", None)
-        if batch is not None:
-            patch(batch, "prepare_for_extend")
+        try:
+            for name in ("HiCacheController", "HybridCacheController"):
+                cls = getattr(module, name, None)
+                if cls is not None:
+                    patch(cls, "_storage_hit_query", "[CacheLookup] lookup_failed")
+                    patch(cls, "_page_transfer", "[CacheLoad] load_failed")
+            batch = getattr(module, "ScheduleBatch", None)
+            if batch is not None:
+                patch(batch, "prepare_for_extend")
+        except Exception:
+            logger.exception(
+                "Failed to install UCM HiCache logging in %s; continuing.",
+                module.__name__,
+            )
 
     # The opt-in entry point may run before the scheduler is imported.
     for path in (

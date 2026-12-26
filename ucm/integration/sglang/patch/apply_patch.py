@@ -73,7 +73,12 @@ def apply_all_patches() -> None:
             f"SGLang version mismatch: expected {expected}, installed {version}."
         )
     # HiCache predates the external linker and does not require its backports.
-    install_hicache_logging(version)
+    try:
+        install_hicache_logging(version)
+    except Exception:
+        logger.exception(
+            "Failed to install UCM HiCache logging for SGLang %s; continuing.", version
+        )
     if _has_native_external_linker():
         logger.info(
             "SGLang %s has native out-of-tree linker support; "

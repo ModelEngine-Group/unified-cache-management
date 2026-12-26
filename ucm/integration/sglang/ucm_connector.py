@@ -940,7 +940,12 @@ class SglangUcmConnector:
             try:
                 self._pool_io(stores, key_list, shard_index_list, ptr_list, True, io)
             except RuntimeError as exc:
-                logger.exception("UnifiedCache dump KVCache failed error=%r", exc)
+                # Backup operations have no prefetch request context.
+                logger.exception(
+                    "UnifiedCache dump failed pool=kv stage=%s error=%r",
+                    "wait" if io.submitted else "submit",
+                    exc,
+                )
                 if not io.submitted and self.split_sizes is None:
                     raise
                 io.failed = True
