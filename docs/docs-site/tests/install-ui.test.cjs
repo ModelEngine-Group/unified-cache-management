@@ -416,3 +416,90 @@ test("releases without a Chart retain Wheel commands and omit Helm downloads", (
     'pip install "uc-manager[cu130]==0.9.3"');
   assert.equal(Selector.chartDownloadCommand(manifest), null);
 });
+
+test("vLLM-Ascend exposes A5 devices while non-vLLM-Ascend products still filter A5", () => {
+  const manifest = ascendFixture();
+  manifest.wheels.push(
+    wheel({
+      id: "cann901-a5-arm64",
+      product: "vllm-ascend",
+      extra: "cann-a5",
+      runtime: "cann-9.0.1",
+      variant: "a5",
+      soc: "ascend950dt_9582",
+      architecture: "arm64",
+    })
+  );
+  manifest.images.push(
+    image({
+      id: "vllm-ascend-v0.34.0rc1-a5-openeuler",
+      product: "vllm-ascend",
+      version: "0.34.0rc1",
+      channel: "rc",
+      runtime: "cann-9.0.1",
+      variant: "a5",
+      soc: "ascend950dt_9582",
+      architectures: ["arm64"],
+      osId: "openeuler",
+      osVersion: "unreported",
+    }),
+    image({
+      id: "sglang-v1.0.0-a5",
+      product: "sglang",
+      version: "1.0.0",
+      channel: "stable",
+      runtime: "cann-9.0.1",
+      variant: "a5",
+      soc: "ascend950dt_9582",
+      architectures: ["arm64"],
+      osId: "linux",
+      osVersion: "unreported",
+    })
+  );
+  refreshPythonAssets(manifest);
+
+  const model = Selector.buildSelectorModel(manifest, {
+    "vllm-ascend": "quay.io/ascend/vllm-ascend",
+  });
+  const ascendA5 = Selector.deriveSelection(model, {
+    engine: "vllm-ascend",
+    engineVersion: "0.34.0rc1|rc",
+    variant: "a5",
+  });
+  assert.deepEqual(
+    ascendA5.rows.variant.options.map((o) => o.label),
+    ["A2", "A3", "A5"]
+  );
+  assert.equal(ascendA5.state.variant, "a5");
+  assert.equal(ascendA5.standardImage, true);
+  assert.equal(ascendA5.standard, true);
+  assert.equal(ascendA5.standardImageReference, "quay.io/ascend/vllm-ascend:v0.34.0rc1-a5-openeuler");
+  assert.equal(ascendA5.pipCommand, 'pip install "uc-manager[cann-a5]==0.9.3"');
+  assert.equal(ascendA5.sourcePlatform, "ascend-a5");
+
+  const sglangResult = Selector.deriveSelection(model, { engine: "sglang" });
+  assert.equal(sglangResult.combination, null);
+});
+
+test("standardImage and sourcePlatform remain usable even when no matching Wheel exists", () => {
+  const manifest = fixture();
+  manifest.images[0].id = "vllm-v0.10.2";
+  const model = Selector.buildSelectorModel(manifest, {
+    vllm: "docker.io/vllm/vllm-openai",
+  });
+  const missingWheel = Selector.deriveSelection(model, { architecture: "arm64" });
+  assert.equal(missingWheel.standardImage, true);
+  assert.equal(missingWheel.standard, false);
+  assert.equal(missingWheel.sourcePlatform, "cuda");
+
+  const ascend = ascendFixture();
+  const ascendModel = Selector.buildSelectorModel(ascend);
+  assert.equal(
+    Selector.deriveSelection(ascendModel, { engine: "vllm-ascend", variant: "a2" }).sourcePlatform,
+    "ascend"
+  );
+  assert.equal(
+    Selector.deriveSelection(ascendModel, { engine: "vllm-ascend", variant: "a3" }).sourcePlatform,
+    "ascend-a3"
+  );
+});

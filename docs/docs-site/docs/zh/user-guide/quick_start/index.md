@@ -40,7 +40,7 @@ hide:
 
     在宿主机执行。这里使用与上方环境一致的标准引擎镜像，容器内尚未安装 UCM。
 
-    <div data-requires="standard" hidden markdown="1">
+    <div data-requires="standardImage" hidden markdown="1">
 
     <div data-command-template markdown="1">
 
@@ -62,26 +62,58 @@ hide:
 
     </div>
 
+    </div>
+
+    <div data-artifact-missing="standardImage" markdown="1">
+
+    当前环境没有可确定的标准镜像。请准备匹配的 vLLM 容器或环境后，按下方**从源码安装**或[源码构建](../../developer-guide/build_from_source.md)继续。
+
+    </div>
+
     #### 在容器内安装 UCM {#vllm-wheel}
 
-    上一步进入容器后，执行以下命令安装对应的 UCM 后端<span data-requires="toolkit" hidden>及 Toolkit</span>。工具用法见 [Toolkit 指南](../../toolkit/index.md)。
+    === "从 PyPI 安装"
 
-    <div data-command-template markdown="1">
+        <div data-requires="standard" hidden markdown="1">
 
-    ```bash
-    {{ pip_install }}
-    python{{ python_version }} -c "import ucm; print(ucm.__file__)"
-    ```
+        上一步进入容器后，执行以下命令安装对应的 UCM 后端<span data-requires="toolkit" hidden>及 Toolkit</span>。工具用法见 [Toolkit 指南](../../toolkit/index.md)。
 
-    </div>
+        <div data-command-template markdown="1">
 
-    </div>
+        ```bash
+        {{ pip_install }}
+        python{{ python_version }} -c "import ucm; print(ucm.__file__)"
+        ```
 
-    <div data-artifact-missing="standard" markdown="1">
+        </div>
 
-    当前环境没有可确定的标准镜像与 UCM Wheel 组合。请使用[源码构建](../../developer-guide/build_from_source.md)。
+        </div>
 
-    </div>
+        <div data-artifact-missing="standard" markdown="1">
+
+        当前环境没有可匹配的预编译 UCM Wheel。请切换到**从源码安装**标签页，或参见[源码构建](../../developer-guide/build_from_source.md)。
+
+        </div>
+
+    === "从源码安装"
+
+        进入容器后，拉取 UCM 源码并在容器环境中编译安装（`--no-build-isolation` 会复用容器内已安装的 PyTorch 与引擎工具链）：
+
+        <div data-command-template markdown="1">
+
+        ```bash
+        git clone https://github.com/ModelEngine-Group/unified-cache-management.git
+        cd unified-cache-management
+        # 可选：切换到指定标签或分支 git checkout <tag-or-branch>
+        {{ python_cmd }} -m pip install "setuptools>=64" wheel "cmake>=3.18"
+        export PLATFORM={{ source_platform }}
+        {{ python_cmd }} -m pip install -v -e . --no-build-isolation
+        {{ python_cmd }} -c "import ucm; print(ucm.__file__)"
+        ```
+
+        </div>
+
+        如需自定义编译参数或从源码构建 Docker 镜像，参见[源码构建](../../developer-guide/build_from_source.md)。
 
 === "UCM 镜像"
 
@@ -235,7 +267,9 @@ curl --fail http://127.0.0.1:7800/metrics | grep '^ucm:'
 
     在宿主机执行。这里使用与上方环境一致的标准引擎镜像，容器内尚未安装 UCM。
 
-    <div data-requires="standard" hidden markdown="1">
+    <div data-requires="standardImage" hidden markdown="1">
+
+    <div data-device-family="a2-a3" hidden markdown="1">
 
     <div data-command-template markdown="1">
 
@@ -265,28 +299,92 @@ curl --fail http://127.0.0.1:7800/metrics | grep '^ucm:'
 
     </div>
 
-    #### 在容器内安装 UCM {#vllm-ascend-wheel}
+    </div>
 
-    提供 `cann-a2`、`cann-a3`、`cann-a5` 的版本按芯片安装。例如，原先使用 `uc-manager[cann910-a3]` 或 `uc-manager[cann921-a3]` 的脚本，升级时统一改为 `uc-manager[cann-a3]`。新旧后端都向 `ucm/` 写入文件，请在新的虚拟环境中安装。固定旧版本时继续使用对应发布页的命令。
-
-    上一步进入容器后，执行以下命令安装对应的 UCM 后端<span data-requires="toolkit" hidden>及 Toolkit</span>。工具用法见 [Toolkit 指南](../../toolkit/index.md)。
+    <div data-device-family="a5" hidden markdown="1">
 
     <div data-command-template markdown="1">
 
     ```bash
-    {{ pip_install }}
-    python{{ python_version }} -c "import ucm; print(ucm.__file__)"
+    docker pull --platform {{ docker_platform }} "{{ standard_image }}"
+    docker run --rm -it \
+        --platform {{ docker_platform }} \
+        --entrypoint /bin/bash \
+        --workdir /workspace \
+        --network=host \
+        --shm-size=1g \
+        -e ASCEND_VISIBLE_DEVICES=0-1 \
+        -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
+        -v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json \
+        -v /etc/hixlep/:/etc/hixlep/ \
+        -v /usr/local/sbin:/usr/local/sbin \
+        -v /lib/route.conf:/lib/route.conf \
+        -v "<path_to_your_models>:/workspace/model" \
+        -v "<path_to_your_storage>:/workspace/storage" \
+        --name ucm-quickstart \
+        "{{ standard_image }}"
     ```
 
     </div>
 
-    </div>
-
-    <div data-artifact-missing="standard" markdown="1">
-
-    当前环境没有可确定的标准镜像与 UCM Wheel 组合。请使用[源码构建](../../developer-guide/build_from_source.md)。
+    此命令需要宿主机已安装 [Ascend Docker Runtime](https://docs.vllm.ai/projects/ascend/en/latest/getting_started/installation.html#installation-ascend-docker-runtime)。它会读取 `ASCEND_VISIBLE_DEVICES` 自动挂载驱动并绑定所选设备，无需手动映射 `/dev/davinci*`。
 
     </div>
+
+    </div>
+
+    <div data-artifact-missing="standardImage" markdown="1">
+
+    当前环境没有可确定的标准镜像。请准备匹配的 vLLM-Ascend 容器或环境后，按下方**从源码安装**或[源码构建](../../developer-guide/build_from_source.md)继续。
+
+    </div>
+
+    #### 在容器内安装 UCM {#vllm-ascend-wheel}
+
+    === "从 PyPI 安装"
+
+        <div data-requires="standard" hidden markdown="1">
+
+        提供 `cann-a2`、`cann-a3`、`cann-a5` 的版本按芯片安装。例如，原先使用 `uc-manager[cann910-a3]` 或 `uc-manager[cann921-a3]` 的脚本，升级时统一改为 `uc-manager[cann-a3]`。新旧后端都向 `ucm/` 写入文件，请在新的虚拟环境中安装。固定旧版本时继续使用对应发布页的命令。
+
+        上一步进入容器后，执行以下命令安装对应的 UCM 后端<span data-requires="toolkit" hidden>及 Toolkit</span>。工具用法见 [Toolkit 指南](../../toolkit/index.md)。
+
+        <div data-command-template markdown="1">
+
+        ```bash
+        {{ pip_install }}
+        python{{ python_version }} -c "import ucm; print(ucm.__file__)"
+        ```
+
+        </div>
+
+        </div>
+
+        <div data-artifact-missing="standard" markdown="1">
+
+        当前环境没有可匹配的预编译 UCM Wheel。请切换到**从源码安装**标签页，或参见[源码构建](../../developer-guide/build_from_source.md)。
+
+        </div>
+
+    === "从源码安装"
+
+        进入容器后，拉取 UCM 源码并按所选昇腾机型编译安装（A2 使用 `ascend`，A3 使用 `ascend-a3`，A5 使用 `ascend-a5`；`--no-build-isolation` 会复用容器内已安装的 PyTorch、CANN 与引擎工具链）：
+
+        <div data-command-template markdown="1">
+
+        ```bash
+        git clone https://github.com/ModelEngine-Group/unified-cache-management.git
+        cd unified-cache-management
+        # 可选：切换到指定标签或分支 git checkout <tag-or-branch>
+        {{ python_cmd }} -m pip install "setuptools>=64" wheel "cmake>=3.18"
+        export PLATFORM={{ source_platform }}
+        {{ python_cmd }} -m pip install -v -e . --no-build-isolation
+        {{ python_cmd }} -c "import ucm; print(ucm.__file__)"
+        ```
+
+        </div>
+
+        如需自定义编译参数或从源码构建 Docker 镜像，参见[源码构建](../../developer-guide/build_from_source.md)。
 
 === "UCM 镜像"
 
@@ -295,6 +393,8 @@ curl --fail http://127.0.0.1:7800/metrics | grep '^ucm:'
     在宿主机执行。这个镜像基于同一标准引擎镜像构建，并已安装 UCM；进入容器后直接继续下方配置。
 
     <div data-requires="image" hidden markdown="1">
+
+    <div data-device-family="a2-a3" hidden markdown="1">
 
     <div data-command-template markdown="1">
 
@@ -321,6 +421,38 @@ curl --fail http://127.0.0.1:7800/metrics | grep '^ucm:'
         --name ucm-quickstart \
         "{{ image }}"
     ```
+
+    </div>
+
+    </div>
+
+    <div data-device-family="a5" hidden markdown="1">
+
+    <div data-command-template markdown="1">
+
+    ```bash
+    docker pull --platform {{ docker_platform }} "{{ image }}"
+    docker run --rm -it \
+        --platform {{ docker_platform }} \
+        --entrypoint /bin/bash \
+        --workdir /workspace \
+        --network=host \
+        --shm-size=1g \
+        -e ASCEND_VISIBLE_DEVICES=0-1 \
+        -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
+        -v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json \
+        -v /etc/hixlep/:/etc/hixlep/ \
+        -v /usr/local/sbin:/usr/local/sbin \
+        -v /lib/route.conf:/lib/route.conf \
+        -v "<path_to_your_models>:/workspace/model" \
+        -v "<path_to_your_storage>:/workspace/storage" \
+        --name ucm-quickstart \
+        "{{ image }}"
+    ```
+
+    </div>
+
+    此命令需要宿主机已安装 [Ascend Docker Runtime](https://docs.vllm.ai/projects/ascend/en/latest/getting_started/installation.html#installation-ascend-docker-runtime)。它会读取 `ASCEND_VISIBLE_DEVICES` 自动挂载驱动并绑定所选设备，无需手动映射 `/dev/davinci*`。
 
     </div>
 
@@ -451,7 +583,8 @@ curl --fail http://127.0.0.1:7800/metrics | grep '^ucm:'
 
     在宿主机执行。这里使用与上方环境一致的标准 SGLang 镜像，容器内尚未安装 UCM。
 
-    <div data-requires="standard" hidden markdown="1">
+    <div data-requires="standardImage" hidden markdown="1">
+
     <div data-runtime="cuda" hidden markdown="1">
     <div data-command-template markdown="1">
 
@@ -468,6 +601,7 @@ curl --fail http://127.0.0.1:7800/metrics | grep '^ucm:'
         --name ucm-quickstart "{{ standard_image }}"
     ```
 
+    </div>
     </div>
 
     <div data-runtime="cann" hidden markdown="1">
@@ -497,24 +631,58 @@ curl --fail http://127.0.0.1:7800/metrics | grep '^ucm:'
     </div>
     </div>
 
+    </div>
+
+    <div data-artifact-missing="standardImage" markdown="1">
+
+    当前环境没有可确定的标准镜像。请准备匹配的 SGLang 容器或环境后，按下方**从源码安装**或[源码构建](../../developer-guide/build_from_source.md)继续。
+
+    </div>
+
     #### 在容器内安装 UCM {#sglang-wheel}
 
-    进入容器后安装匹配的 UCM backend：
+    === "从 PyPI 安装"
 
-    <div data-command-template markdown="1">
-    ```bash
-    {{ pip_install }}
-    python{{ python_version }} -c "import ucm; print(ucm.__file__)"
-    ```
-    </div>
+        <div data-requires="standard" hidden markdown="1">
 
-    </div>
+        进入容器后安装匹配的 UCM backend：
 
-    <div data-artifact-missing="standard" markdown="1">
-    当前环境没有匹配的标准镜像和 UCM Wheel，请使用[源码构建](../../developer-guide/build_from_source.md)。
-    </div>
+        <div data-command-template markdown="1">
 
-    </div>
+        ```bash
+        {{ pip_install }}
+        python{{ python_version }} -c "import ucm; print(ucm.__file__)"
+        ```
+
+        </div>
+
+        </div>
+
+        <div data-artifact-missing="standard" markdown="1">
+
+        当前环境没有可匹配的预编译 UCM Wheel。请切换到**从源码安装**标签页，或参见[源码构建](../../developer-guide/build_from_source.md)。
+
+        </div>
+
+    === "从源码安装"
+
+        进入容器后，拉取 UCM 源码并在容器环境中编译安装（`--no-build-isolation` 会复用容器内已安装的 PyTorch 与引擎工具链）：
+
+        <div data-command-template markdown="1">
+
+        ```bash
+        git clone https://github.com/ModelEngine-Group/unified-cache-management.git
+        cd unified-cache-management
+        # 可选：切换到指定标签或分支 git checkout <tag-or-branch>
+        {{ python_cmd }} -m pip install "setuptools>=64" wheel "cmake>=3.18"
+        export PLATFORM={{ source_platform }}
+        {{ python_cmd }} -m pip install -v -e . --no-build-isolation
+        {{ python_cmd }} -c "import ucm; print(ucm.__file__)"
+        ```
+
+        </div>
+
+        如需自定义编译参数或从源码构建 Docker 镜像，参见[源码构建](../../developer-guide/build_from_source.md)。
 
 === "UCM 镜像"
 
