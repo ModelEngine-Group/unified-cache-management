@@ -69,7 +69,11 @@ from ucm.integration.vllm.pd_compat import (
     validate_pd_peer_topology,
 )
 from ucm.integration.vllm.rank_consistency import RankConsistencyManager
-from ucm.integration.vllm.request_hasher import RequestHasher
+from ucm.integration.vllm.request_hasher import (
+    RequestHasher,
+    build_prompt_hash_transfer_params,
+    restore_prompt_hashes_from_transfer_params,
+)
 from ucm.logger import init_logger
 from ucm.metrics_config import (
     MULTIPROC_CONSUMER,
@@ -2628,8 +2632,25 @@ class UCMDirectConnector(KVConnectorBase_V1):
                 return 0, False
             if request.request_id not in self.requests_meta:
                 assert self.request_block_hasher is not None
+                ucm_block_ids = (
+                    restore_prompt_hashes_from_transfer_params(
+                        request,
+                        self.block_size,
+                        getattr(self, "request_hasher", None),
+                    )
+                    if getattr(self, "cp_world_size", 1) == 1
+                    else None
+                )
                 try:
-                    ucm_block_ids = self.request_block_hasher(request)
+                    if ucm_block_ids is None:
+                        ucm_block_ids = self.request_block_hasher(request)
+                    elif (
+                        len(request.all_token_ids)
+                        >= (len(ucm_block_ids) + 1) * self.block_size
+                    ):
+                        ucm_block_ids.extend(
+                            self.request_block_hasher(request, ucm_block_ids)
+                        )
                 except Exception as e:
                     logger.error(
                         f"request {request.request_id} hash error. "
@@ -3908,6 +3929,20 @@ class UCMDirectConnector(KVConnectorBase_V1):
         if already_async:
             self._async_dump_req_ids.discard(request.request_id)
 
+        kv_transfer_params = None
+        if (
+            not getattr(self, "_is_kv_consumer", False)
+            and getattr(self, "cp_world_size", 1) == 1
+        ):
+            req_meta_for_handoff = self.requests_meta.get(request.request_id)
+            if req_meta_for_handoff is not None:
+                kv_transfer_params = build_prompt_hash_transfer_params(
+                    request,
+                    req_meta_for_handoff.ucm_block_ids,
+                    self.block_size,
+                    getattr(self, "request_hasher", None),
+                )
+
         if getattr(self, "use_decode_offload", False):
             req_meta = self.requests_meta.get(request.request_id)
             if req_meta is not None and req_meta.request is not None:
@@ -3959,12 +3994,12 @@ class UCMDirectConnector(KVConnectorBase_V1):
                                 dump_block_start=start_idx,
                             ),
                         )
-                        return True, None
+                        return True, kv_transfer_params
 
         if already_async:
             self._queue_final_dump_dispatch(request.request_id)
-            return True, None
-        return False, None
+            return True, kv_transfer_params
+        return False, kv_transfer_params
 
     def request_finished_all_groups(
         self,
