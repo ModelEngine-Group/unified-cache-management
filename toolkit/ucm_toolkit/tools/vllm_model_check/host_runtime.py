@@ -12,6 +12,12 @@ import os
 import sys
 from types import SimpleNamespace
 
+# Every UCM module whose device factory this tool replaces on CPU KV, and the
+# modules whose worker device it pins to the host. One list each, so an upstream
+# rename fails here instead of at a call site.
+UCM_DEVICE_MODULES = ("device", "ucm_connector", "hla_connector", "hma_connector")
+UCM_WORKER_DEVICE_MODULES = ("device", "ucm_connector")
+
 
 class HostDeviceStub:
     """No-op device adapter used when v1 connectors run on CPU KV tensors."""
@@ -47,47 +53,75 @@ class HostDeviceStub:
 
 def install_connector_device(cleanup):
     """Keep UCM's rank and Store intact while using host-backed KV tensors."""
+    import importlib
     from unittest.mock import patch
 
     import torch
 
-    from ucm.integration.vllm import device, hla_connector, hma_connector, ucm_connector
-
-    for module in (device, ucm_connector, hla_connector, hma_connector):
-        cleanup.enter_context(patch.object(module, "create_device", HostDeviceStub))
-    for module in (device, ucm_connector):
+    modules = {
+        name: importlib.import_module(f"ucm.integration.vllm.{name}")
+        for name in set(UCM_DEVICE_MODULES) | set(UCM_WORKER_DEVICE_MODULES)
+    }
+    for name in UCM_DEVICE_MODULES:
+        cleanup.enter_context(
+            patch.object(modules[name], "create_device", HostDeviceStub)
+        )
+    for name in UCM_WORKER_DEVICE_MODULES:
         cleanup.enter_context(
             patch.object(
-                module,
+                modules[name],
                 "get_ucm_worker_torch_device",
                 lambda local_rank: torch.device("cpu"),
             )
         )
 
 
-def declare(platform: str, identity: str) -> None:
-    import torch
-    import wrapt
+class PlatformSimulator:
+    """Declare one accelerator platform without touching real hardware."""
 
-    if "vllm.platforms" in sys.modules:
-        raise RuntimeError(
-            "Start model-check in a fresh interpreter, before importing vLLM"
-        )
+    platform = ""
 
+    def __init__(self, identity: str, world_size: int):
+        self.identity = identity
+        self.world_size = world_size
+
+    @staticmethod
+    def local_rank() -> int:
+        """WorkerProc assigns the local rank after the spawn bootstrap imports vLLM."""
+        return int(os.environ.get("LOCAL_RANK", "0"))
+
+    @staticmethod
     def refuse_device_init(*args, **kwargs):
         raise RuntimeError("Model-check attempted real accelerator initialization")
 
-    world_size = int(os.environ.get("LOCAL_WORLD_SIZE", "1"))
+    def declare(self) -> None:
+        """Patch torch and the vLLM platform so discovery sees this platform."""
+        raise NotImplementedError
 
-    # WorkerProc assigns the local rank after the spawn bootstrap imports vLLM.
-    def local_rank():
-        return int(os.environ.get("LOCAL_RANK", "0"))
+    def verify(self) -> None:
+        """Check that vLLM selected the platform this simulator declared."""
+        from vllm.platforms import current_platform
 
-    if platform == "cuda":
-        major, minor = map(int, identity.split("."))
+        if current_platform.device_type != self.platform:
+            raise RuntimeError(
+                f"Expected {self.platform}, vLLM selected "
+                f"{current_platform.device_type}"
+            )
+
+
+class CudaSimulator(PlatformSimulator):
+    """A CUDA device of one compute capability, without a driver."""
+
+    platform = "cuda"
+
+    def declare(self) -> None:
+        import torch
+        import wrapt
+
+        major, minor = map(int, self.identity.split("."))
         if not torch.version.cuda:
             raise RuntimeError("cuda-sim requires a CUDA build of PyTorch and vLLM")
-        torch.cuda._lazy_init = refuse_device_init
+        torch.cuda._lazy_init = self.refuse_device_init
         name = f"cuda-sim SM{major}{minor}"
         properties = SimpleNamespace(
             major=major,
@@ -100,8 +134,8 @@ def declare(platform: str, identity: str) -> None:
         )
         torch.cuda.get_device_properties = lambda *args, **kwargs: properties
         torch.cuda.get_device_name = lambda *args, **kwargs: name
-        torch.cuda.current_device = local_rank
-        torch.cuda.device_count = lambda: world_size
+        torch.cuda.current_device = self.local_rank
+        torch.cuda.device_count = lambda: self.world_size
         torch.cuda.get_device_capability = lambda *args, **kwargs: (major, minor)
         torch.cuda.is_available = lambda: True
         torch.cuda.is_bf16_supported = lambda *args, **kwargs: major >= 8
@@ -125,14 +159,23 @@ def declare(platform: str, identity: str) -> None:
             cls.get_device_total_memory = classmethod(
                 lambda cls, device_id=0: properties.total_memory
             )
-            cls.device_count = classmethod(lambda cls: world_size)
+            cls.device_count = classmethod(lambda cls: self.world_size)
             cls.logical_device_id_to_visible_device_id = classmethod(
                 lambda cls, device_id: device_id
             )
             cls.is_pin_memory_available = classmethod(lambda cls: False)
 
-    elif platform == "npu":
+
+class AscendSimulator(PlatformSimulator):
+    """One Ascend SoC, declared through Triton and the vllm-ascend platform."""
+
+    platform = "npu"
+
+    def declare(self) -> None:
         import importlib
+
+        import torch
+        import wrapt
 
         arch = os.environ.get("TRITON_ASCEND_ARCH") or os.environ.get("SOC_VERSION")
         if not arch or not arch.lower().startswith("ascend"):
@@ -141,6 +184,7 @@ def declare(platform: str, identity: str) -> None:
             )
         arch = "Ascend" + arch[6:].upper()
         os.environ["TRITON_ASCEND_ARCH"] = arch
+        self.arch = arch
         driver = importlib.import_module("triton.backends.ascend.driver")
         for owner in vars(driver).values():
             if isinstance(owner, type) and hasattr(owner, "get_arch"):
@@ -150,10 +194,10 @@ def declare(platform: str, identity: str) -> None:
 
         import torch_npu  # noqa: F401
 
-        torch.npu._lazy_init = refuse_device_init
+        torch.npu._lazy_init = self.refuse_device_init
         torch.npu.get_device_name = lambda *args, **kwargs: arch
-        torch.npu.current_device = local_rank
-        torch.npu.device_count = lambda: world_size
+        torch.npu.current_device = self.local_rank
+        torch.npu.device_count = lambda: self.world_size
 
         @wrapt.when_imported("vllm_ascend.utils")
         def disable_device_kernels(module):
@@ -161,31 +205,39 @@ def declare(platform: str, identity: str) -> None:
 
         @wrapt.when_imported("vllm_ascend.platform")
         def disable_pinning(module):
-            module.NPUPlatform.device_count = classmethod(lambda cls: world_size)
+            module.NPUPlatform.device_count = classmethod(lambda cls: self.world_size)
             module.NPUPlatform.is_pin_memory_available = classmethod(lambda cls: False)
 
-    else:
-        raise ValueError(f"Unsupported simulated platform: {platform}")
-
-    from vllm.platforms import current_platform
-
-    if current_platform.device_type != platform:
-        raise RuntimeError(
-            f"Expected {platform}, vLLM selected {current_platform.device_type}"
-        )
-    if platform == "npu":
+    def verify(self) -> None:
+        super().verify()
         from vllm_ascend.device.device_config import get_ascend_device_type
         from vllm_ascend.device.hardware import device_type_from_soc_version
 
-        if device_type_from_soc_version(arch).name != identity:
+        if device_type_from_soc_version(self.arch).name != self.identity:
             raise ValueError(
-                f"Triton arch {arch} does not match --ascend-soc {identity}"
+                f"Triton arch {self.arch} does not match --ascend-soc {self.identity}"
             )
-        if get_ascend_device_type().name != identity:
+        if get_ascend_device_type().name != self.identity:
             raise ValueError(
                 f"Installed vllm-ascend is built for {get_ascend_device_type().name}, "
-                f"requested {identity}"
+                f"requested {self.identity}"
             )
+
+
+SIMULATORS = {"cuda": CudaSimulator, "npu": AscendSimulator}
+
+
+def declare(platform: str, identity: str) -> None:
+    if "vllm.platforms" in sys.modules:
+        raise RuntimeError(
+            "Start model-check in a fresh interpreter, before importing vLLM"
+        )
+    simulator_cls = SIMULATORS.get(platform)
+    if simulator_cls is None:
+        raise ValueError(f"Unsupported simulated platform: {platform}")
+    simulator = simulator_cls(identity, int(os.environ.get("LOCAL_WORLD_SIZE", "1")))
+    simulator.declare()
+    simulator.verify()
 
 
 def install(platform: str, identity: str) -> None:

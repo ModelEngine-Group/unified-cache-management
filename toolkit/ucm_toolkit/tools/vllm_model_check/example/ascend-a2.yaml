@@ -23,11 +23,11 @@ cases:
           ucm_connector_config:
             store_pipeline: "Cache|Posix"
             storage_backends: "/var/tmp/ucm-model-check"
-            cache_rank_capacity_gb: 16
+            cache_rank_capacity_gb: 4
             posix_capacity_gb: 40960
             posix_io_engine: psync
             posix_data_trans_concurrency: 128
-      use_layerwise: false
+      use_layerwise: true
   - model:
       name: glm-5.3-flash
       repo: Eco-Tech/GLM-5.3-Flash-w8a8
@@ -53,7 +53,7 @@ cases:
             posix_capacity_gb: 40960
             posix_io_engine: psync
             posix_data_trans_concurrency: 128
-      use_layerwise: false
+      use_layerwise: true
   - model:
       name: minimax-m3.1-flash
       repo: Eco-Tech/Minimax-M3.1-Flash-w8a8
@@ -72,11 +72,11 @@ cases:
           ucm_connector_config:
             store_pipeline: "Cache|Posix"
             storage_backends: "/var/tmp/ucm-model-check"
-            cache_rank_capacity_gb: 16
+            cache_rank_capacity_gb: 4
             posix_capacity_gb: 40960
             posix_io_engine: psync
             posix_data_trans_concurrency: 128
-      use_layerwise: false
+      use_layerwise: true
   - model:
       name: deepseek-v4-flash
       repo: Eco-Tech/DeepSeek-V4-Flash-0731-w8a8
@@ -97,7 +97,7 @@ cases:
           ucm_connector_config:
             store_pipeline: "Cache|Posix"
             storage_backends: "/var/tmp/ucm-model-check"
-            cache_rank_capacity_gb: 16
+            cache_rank_capacity_gb: 4
             posix_capacity_gb: 40960
             posix_io_engine: psync
             posix_data_trans_concurrency: 128
@@ -120,7 +120,7 @@ cases:
           ucm_connector_config:
             store_pipeline: "Cache|Posix"
             storage_backends: "/var/tmp/ucm-model-check"
-            cache_rank_capacity_gb: 16
+            cache_rank_capacity_gb: 4
             posix_capacity_gb: 40960
             posix_io_engine: psync
             posix_data_trans_concurrency: 128
@@ -140,11 +140,11 @@ cases:
           ucm_connector_config:
             store_pipeline: "Cache|Posix"
             storage_backends: "/var/tmp/ucm-model-check"
-            cache_rank_capacity_gb: 16
+            cache_rank_capacity_gb: 4
             posix_capacity_gb: 40960
             posix_io_engine: psync
             posix_data_trans_concurrency: 128
-      use_layerwise: false
+      use_layerwise: true
   - model:
       name: qwen3.8-27b
       repo: Eco-Tech/Qwen3.8-27B-w8a8
@@ -161,11 +161,11 @@ cases:
           ucm_connector_config:
             store_pipeline: "Cache|Posix"
             storage_backends: "/var/tmp/ucm-model-check"
-            cache_rank_capacity_gb: 32
+            cache_rank_capacity_gb: 4
             posix_capacity_gb: 40960
             posix_io_engine: psync
             posix_data_trans_concurrency: 128
-      use_layerwise: false
+      use_layerwise: true
   - model:
       name: qwen3.8-flash-next
       repo: Eco-Tech/Qwen3.8-Flash-Next-w4a8
@@ -186,8 +186,8 @@ cases:
           ucm_connector_config:
             store_pipeline: "Cache|Posix"
             storage_backends: "/var/tmp/ucm-model-check"
-            cache_rank_capacity_gb: 32
+            cache_rank_capacity_gb: 4
             posix_capacity_gb: 40960
             posix_io_engine: psync
             posix_data_trans_concurrency: 128
-      use_layerwise: false
+      use_layerwise: true

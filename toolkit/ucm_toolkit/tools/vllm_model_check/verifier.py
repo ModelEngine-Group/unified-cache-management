@@ -9,54 +9,13 @@ layout or topology helpers.
 from __future__ import annotations
 
 import hashlib
-import re
 from collections import defaultdict
 from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
 
-
-def _unwrap_layer_spec(spec, layer_name: str | None = None):
-    """Unwrap UniformTypeKVCacheSpecs to the concrete per-layer KVCacheSpec."""
-    nested = getattr(spec, "kv_cache_specs", None)
-    if isinstance(nested, dict) and nested:
-        if layer_name is not None and layer_name in nested:
-            return nested[layer_name]
-        return next(iter(nested.values()))
-    return spec
-
-
-def _extract_layer_index(layer_name: str) -> int | None:
-    match = re.search(r"\.layers\.(\d+)\.", layer_name)
-    return int(match.group(1)) if match else None
-
-
-def _effective_sliding_window(
-    name: str,
-    sliding_window: int,
-    compress_ratios: list[int] | tuple[int, ...] | None,
-) -> int:
-    """DeepSeek-V4 only persists the overlap left by this layer's compressor."""
-    if not compress_ratios or not name.endswith(".compressor.state_cache"):
-        return sliding_window
-    idx = _extract_layer_index(name)
-    if idx is None or not 0 <= idx < len(compress_ratios):
-        return sliding_window
-    return max(0, sliding_window - max(1, int(compress_ratios[idx])))
-
-
-def _safe_tokens_per_state(spec) -> int:
-    """Read concrete tokens_per_state/compress_ratio without hitting abstract stubs."""
-    concrete = _unwrap_layer_spec(spec)
-    for attr in ("tokens_per_state", "compress_ratio"):
-        try:
-            value = getattr(concrete, attr, None)
-        except NotImplementedError:
-            continue
-        if value is not None and int(value) > 0:
-            return int(value)
-    return 1
+from . import kv_family
 
 
 def view_components(view) -> tuple:
@@ -74,78 +33,10 @@ def _prefix_cacheable_group_ids(worker_config):
     )
 
 
-def _native_layer_content_key(
-    worker_config,
-    layer_name: str,
-    coords,
-    *,
-    num_blocks: int,
-    leading_dim: int,
-    head_partitions: dict[str, int] | None = None,
-) -> tuple[int, int, int, str]:
-    """Return a seed key shared ONLY by workers whose native KV bytes must match.
-
-    Two workers share the same key if and only if they belong to the same PP
-    stage, hold the same KV head partition, and hold the same sequence shard
-    for this layer. Replicas therefore start with identical bytes (so whichever
-    replica UCM picks as dump writer, every replica loads back exact bytes),
-    while distinct shards start with distinct bytes (catching cross-rank mixups).
-    """
-    from vllm.v1.kv_cache_interface import (
-        MambaSpec,
-        MLAAttentionSpec,
-        SlidingWindowMLASpec,
-        UniformTypeKVCacheSpecs,
-    )
-
-    spec = None
-    for group in worker_config.kv_cache_groups:
-        if layer_name in group.layer_names:
-            spec = _unwrap_layer_spec(group.kv_cache_spec, layer_name)
-            break
-
-    is_state = isinstance(spec, MambaSpec)
-    is_mla = (
-        isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec))
-        or type(spec).__name__.endswith("MLASpec")
-        or bool(getattr(spec, "tp_replicated", False))
-    )
-
-    if is_mla:
-        tp_shard = 0
-    else:
-        max_tp_shards = (head_partitions or {}).get(layer_name)
-        if max_tp_shards is None:
-            max_tp_shards = getattr(spec, "max_tp_shards", None) or coords.tp_size
-        tp_shards = min(coords.tp_size, int(max_tp_shards))
-        tp_shard = coords.tp_rank * tp_shards // coords.tp_size
-
-    # DCP-replicated tensors allocate num_blocks * dcp_size rows per rank,
-    # holding the same full logical block across all DCP peers.
-    rows_per_block = leading_dim // max(1, num_blocks)
-    dcp_replicated = (
-        getattr(spec, "sfa_dcp_replicated_indexer_size", 1) > 1
-        if head_partitions is not None
-        else rows_per_block > 1 and rows_per_block == coords.dcp_size
-    )
-    if is_state:
-        # At TP=1 with PCP>1, HLA scopes state per PCP rank.
-        seq_shard = coords.pcp_rank if coords.tp_size == 1 else 0
-    elif dcp_replicated:
-        seq_shard = 0
-    else:
-        group_dcp = _group_dcp_size(spec, coords.dcp_size) if spec is not None else 1
-        seq_shard = coords.dcp_rank if group_dcp > 1 else 0
-
-    return (coords.pp_rank, tp_shard, seq_shard, layer_name)
-
-
 class NativePrefill:
     """Generate KV at the native block-table locations written by each cold step."""
 
     def __init__(self, views, config, coords, engine, head_partitions):
-        from vllm.v1.kv_cache_interface import MambaSpec
-
         self.num_blocks = int(config.num_blocks)
         self.coords = coords
         self.interleave = int(engine.parallel_config.cp_kv_cache_interleave_size)
@@ -157,8 +48,8 @@ class NativePrefill:
                     if group.kv_cache_spec.has_layer_views:
                         raise AssertionError(f"Missing native view for g{gid}:{name}")
                     continue
-                spec = _unwrap_layer_spec(group.kv_cache_spec, name)
-                is_state = isinstance(spec, MambaSpec)
+                spec = kv_family.unwrap_layer_spec(group.kv_cache_spec, name)
+                is_state = kv_family.classify(spec).is_state
                 parts = _unwrap_parts(
                     views[name],
                     is_state=is_state,
@@ -171,7 +62,7 @@ class NativePrefill:
                     tuple(
                         (
                             part,
-                            _native_layer_content_key(
+                            kv_family.content_key(
                                 config,
                                 name,
                                 coords,
@@ -240,7 +131,7 @@ class NativePrefill:
                         )
                 continue
 
-            group_dcp = _group_dcp_size(spec, self.coords.dcp_size)
+            group_dcp = kv_family.group_dcp_size(spec, self.coords.dcp_size)
             logical_span = spec.block_size * group_dcp
             entries = []
             for logical_block in range(
@@ -420,7 +311,7 @@ def fill_native_kv(views: dict[str, Any], worker_config, coords) -> None:
             for part_idx, tensor in enumerate(view_components(views[layer_name])):
                 if not tensor.numel():
                     continue
-                key_tuple = _native_layer_content_key(
+                key_tuple = kv_family.content_key(
                     worker_config,
                     layer_name,
                     coords,
@@ -482,18 +373,14 @@ def apply_mamba_align_precopy(
     """
     if not scheduled_requests:
         return
-    from vllm.v1.kv_cache_interface import MambaSpec
 
     num_blocks = int(worker_config.num_blocks)
     for gid in _prefix_cacheable_group_ids(worker_config):
         group = worker_config.kv_cache_groups[gid]
         if not group.layer_names:
             continue
-        spec = _unwrap_layer_spec(group.kv_cache_spec, group.layer_names[0])
-        if (
-            not isinstance(spec, MambaSpec)
-            or getattr(spec, "mamba_cache_mode", None) != "align"
-        ):
+        spec = kv_family.unwrap_layer_spec(group.kv_cache_spec, group.layer_names[0])
+        if not kv_family.align_precopy_needed(spec):
             continue
         block_size = int(spec.block_size)
         copy_pairs: list[tuple[int, int]] = []
@@ -559,26 +446,6 @@ def _unwrap_parts(view, *, is_state: bool, device_type: str) -> tuple:
     return parts
 
 
-def _group_dcp_size(spec, global_dcp_size: int) -> int:
-    if global_dcp_size <= 1:
-        return 1
-    try:
-        from vllm.v1.core.kv_cache_utils import resolve_dcp_kv_block_size
-
-        if hasattr(spec, "dcp_sharded"):
-            return max(
-                1, resolve_dcp_kv_block_size(spec, global_dcp_size) // spec.block_size
-            )
-    except ImportError:
-        pass
-    try:
-        from vllm.v1.core.kv_cache_utils import dcp_world_size_for_kv_cache_spec
-
-        return max(1, int(dcp_world_size_for_kv_cache_spec(spec, global_dcp_size)))
-    except ImportError:
-        return global_dcp_size
-
-
 def _slice_block_tensor(tensor, num_blocks: int, block_id: int):
     """Index one logical block in a native tensor view."""
     rows_per_block, remainder = divmod(int(tensor.size(0)), int(num_blocks))
@@ -602,7 +469,6 @@ def snapshot_cold_blocks(
 ) -> dict[tuple[str, int, int], Any]:
     """Snapshot allocated pages of prefix-cacheable groups and State hand-offs."""
     import torch
-    from vllm.v1.kv_cache_interface import MambaSpec
 
     num_blocks = int(worker_config.num_blocks)
     snapshots: dict[tuple[str, int, int], Any] = {}
@@ -616,14 +482,14 @@ def snapshot_cold_blocks(
         if state_blocks and gid in state_blocks:
             unique_blocks.add(state_blocks[gid])
         for name in group.layer_names:
-            spec = _unwrap_layer_spec(group.kv_cache_spec, name)
+            spec = kv_family.unwrap_layer_spec(group.kv_cache_spec, name)
             if not spec.has_layer_views and name not in views:
                 continue
             if name not in views:
                 raise AssertionError(f"Missing cold view for g{gid}:{name}")
             parts = _unwrap_parts(
                 views[name],
-                is_state=isinstance(spec, MambaSpec),
+                is_state=kv_family.classify(spec).is_state,
                 device_type=device_type,
             )
             for part_idx, tensor in enumerate(parts):
@@ -814,7 +680,7 @@ def _attention_pairs(
         ):
             start = (first + 1) * span
     kind = "fa" if window is None else "wa"
-    partial = group_dcp == 1 and _safe_tokens_per_state(spec) == 1
+    partial = group_dcp == 1 and kv_family.tokens_per_state(spec) == 1
     seen_cold, seen_hot = set(), set()
     for idx in range(start // span, (hit_tokens + span - 1) // span):
         for side, table, seen in (
@@ -858,8 +724,6 @@ def plan_hot_load(
     layer_windows: dict[str, int | None] | None = None,
 ) -> HotLoadCheck:
     """Build live tensor views without reading hot bytes before the layer wait."""
-    from vllm.v1.kv_cache_interface import MambaSpec
-
     plan = HotLoadCheck(world_rank, poison_byte, require_state_targets)
     cold_parts = defaultdict(set)
     for name, part_idx, _ in cold_block_snapshots:
@@ -870,13 +734,13 @@ def plan_hot_load(
         for name in group.layer_names:
             if (name in draft_layer_names) != draft:
                 continue
-            spec = _unwrap_layer_spec(group.kv_cache_spec, name)
+            spec = kv_family.unwrap_layer_spec(group.kv_cache_spec, name)
             if not spec.has_layer_views and name not in hot_views:
                 continue
             label = f"g{gid}:{name}"
             context = f"[rank {world_rank}] {label}"
-            is_state = isinstance(spec, MambaSpec)
-            group_dcp = 1 if is_state else _group_dcp_size(spec, dcp_size)
+            is_state = kv_family.classify(spec).is_state
+            group_dcp = 1 if is_state else kv_family.group_dcp_size(spec, dcp_size)
             span = int(spec.block_size) * group_dcp
             if gid >= len(cold_tables) or gid >= len(hot_tables):
                 raise AssertionError(f"{context}: Missing native block table")
@@ -898,7 +762,9 @@ def plan_hot_load(
                     name, getattr(spec, "sliding_window", None)
                 )
                 if window is not None:
-                    window = _effective_sliding_window(name, window, compress_ratios)
+                    window = kv_family.effective_sliding_window(
+                        name, window, compress_ratios
+                    )
                     if window <= 0:
                         continue
                 pairs = _attention_pairs(

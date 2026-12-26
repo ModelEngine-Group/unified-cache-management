@@ -241,10 +241,10 @@ def test_worker_checks_before_next_wait_even_after_spec_merge(restore, monkeypat
 
 
 def test_default_32k_tail_schedule_and_max_model_len_cap():
-    from ucm_toolkit.tools.vllm_model_check import run, spec
+    from ucm_toolkit.tools.vllm_model_check import case, spec
 
     for alignment in (16, 128, 1024, 8192):
-        plan = run.resolve_schedule_plan(
+        plan = case.resolve_schedule_plan(
             requested_tokens=spec.DEFAULT_TOKENS,
             requested_batch=spec.DEFAULT_BATCH_TOKENS,
             hit_alignment=alignment,
@@ -254,7 +254,7 @@ def test_default_32k_tail_schedule_and_max_model_len_cap():
         assert plan == (32783, 8192, 24587, 24576)
 
     # Cap to max_position_embeddings - 16 when the model context is smaller than 32K.
-    assert run.resolve_schedule_plan(
+    assert case.resolve_schedule_plan(
         requested_tokens=spec.DEFAULT_TOKENS,
         requested_batch=spec.DEFAULT_BATCH_TOKENS,
         hit_alignment=128,
@@ -262,7 +262,7 @@ def test_default_32k_tail_schedule_and_max_model_len_cap():
         max_model_len=16384,
     ) == (16368, 8192, 12276, 12160)
 
-    run.verify_prefill_steps(
+    case.verify_prefill_steps(
         [8192, 16384, 24576, 32768, 32783],
         total_tokens=32783,
         batch_tokens=8192,
@@ -271,7 +271,7 @@ def test_default_32k_tail_schedule_and_max_model_len_cap():
         has_state_checkpoint=False,
     )
     with pytest.raises(AssertionError, match="missed checkpoint"):
-        run.verify_prefill_steps(
+        case.verify_prefill_steps(
             [8192, 16384, 24000, 32192, 32783],
             total_tokens=32783,
             batch_tokens=8192,

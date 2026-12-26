@@ -6,9 +6,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from types import SimpleNamespace
 
 DEFAULT_TOKENS = 32 * 1024 + 15
 DEFAULT_BATCH_TOKENS = 8 * 1024
@@ -23,90 +22,135 @@ class SkipCase(Exception):
     """This case cannot run here, for example a missing model alias."""
 
 
-# name -> (kind, default, choices). The names are the model-check run fields.
-FIELDS = {
-    "connector": ("choice", "v1", ("v1", "v2")),
-    "cuda_capability": ("str", None, ()),
-    "ascend_soc": ("str", None, ()),
-    "tokens": ("tokens", DEFAULT_TOKENS, ()),
-    "max_num_batched_tokens": ("tokens", DEFAULT_BATCH_TOKENS, ()),
-    "prefix_percent": ("int", 75, ()),
-    "block_size": ("int", None, ()),
-    "kv_mib": ("int", None, ()),
-    "tp": ("int", 1, ()),
-    "enable_expert_parallel": ("bool", False, ()),
-    "pp": ("int", 1, ()),
-    "pcp": ("int", 1, ()),
-    "dcp": ("int", 1, ()),
-    "cp_kv_cache_interleave_size": ("interleave", None, ()),
-    "ucm_config": ("path", None, ()),
-    "dtype": ("str", "auto", ()),
-    "quantization": ("str", None, ()),
-    "kv_cache_dtype": ("str", "auto", ()),
-    "indexer_kv_dtype": ("str", "auto", ()),
-    "use_prefill_query_quantization": ("bool", False, ()),
-    "language_model_only": ("bool", False, ()),
-    "mamba_ssm_cache_dtype": ("str", "auto", ()),
-    "mamba_cache_mode": ("choice", None, ("align", "all", "none")),
-    "use_replayssm": ("bool", False, ()),
-    "disable_hybrid_kv_cache_manager": ("bool", False, ()),
-    "speculative_config": ("json", None, ()),
-    "trust_remote_code": ("bool", False, ()),
-    "enable_ucm_patch": ("optbool", None, ()),
-    # vLLM environment overrides for this case; they never reach the run.
-    "pp_partition": ("str", None, ()),
-    "kv_layout": ("str", None, ()),
-    "ssm_layout": ("str", None, ()),
-}
+def _spec(kind: str, default=None, choices: tuple = ()):
+    """Declare one field of a config block: how a YAML value becomes a value.
 
-# Declared once for the whole spec, next to platform and profile.
-PLATFORM_FIELDS = {"ascend_soc", "cuda_capability"}
+    The default lives in the field and the kind and choices in its metadata, so
+    spec_fields() reads both back from this one declaration.
+    """
+    return field(default=default, metadata={"spec": (kind, choices)})
 
-# Every case parameter belongs to the subsystem that owns it.
-VLLM_FIELDS = {
-    "tp",
-    "pp",
-    "pcp",
-    "dcp",
-    "cp_kv_cache_interleave_size",
-    "block_size",
-    "kv_mib",
-    "max_num_batched_tokens",
-    "dtype",
-    "quantization",
-    "kv_cache_dtype",
-    "indexer_kv_dtype",
-    "use_prefill_query_quantization",
-    "language_model_only",
-    "disable_hybrid_kv_cache_manager",
-    "mamba_ssm_cache_dtype",
-    "mamba_cache_mode",
-    "use_replayssm",
-    "speculative_config",
-    "trust_remote_code",
-    "enable_expert_parallel",
-    "pp_partition",
-    "kv_layout",
-    "ssm_layout",
-}
-# The ucm group is UCM's own kv_connector_extra_config: anything beyond these
-# few model-check keys is passed through untouched, hierarchy included.
-UCM_FIELDS = {
-    "connector",
-    "ucm_config",
-    "enable_ucm_patch",
-}
-MODEL_CHECK_FIELDS = {
-    "tokens",
-    "prefix_percent",
-}
-GROUPS = {"vllm": VLLM_FIELDS, "ucm": UCM_FIELDS, "model_check": MODEL_CHECK_FIELDS}
-CASE_KEYS = {"model", "variant", *GROUPS}
-SPEC_KEYS = {"platform", "profile", "cases", *PLATFORM_FIELDS}
-RUN_FIELDS = set(FIELDS) - {"pp_partition", "kv_layout", "ssm_layout"}
 
-if set(FIELDS) - PLATFORM_FIELDS != VLLM_FIELDS | UCM_FIELDS | MODEL_CHECK_FIELDS:
-    raise AssertionError("every case field must belong to exactly one group")
+def _passthrough():
+    """Declare a block field that carries keys this tool does not own."""
+    return field(default_factory=dict, metadata={"passthrough": True})
+
+
+def spec_fields(cls) -> dict[str, tuple[str, object, tuple]]:
+    """name -> (kind, default, choices) for the spec fields of one config."""
+    return {
+        name: (info.metadata["spec"][0], info.default, info.metadata["spec"][1])
+        for name, info in cls.__dataclass_fields__.items()
+        if "spec" in info.metadata
+    }
+
+
+@dataclass
+class ModelCaseConfig:
+    """The case's model block: the target snapshot and its optional draft."""
+
+    name: str
+    repo: str
+    revision: str
+    draft: dict | None
+
+
+@dataclass
+class VllmCaseConfig:
+    """The case's vllm block: the knobs handed to vLLM's EngineArgs."""
+
+    tp: int = _spec("int", 1)
+    pp: int = _spec("int", 1)
+    pcp: int = _spec("int", 1)
+    dcp: int = _spec("int", 1)
+    cp_kv_cache_interleave_size: int | str | None = _spec("interleave")
+    block_size: int | None = _spec("int")
+    kv_mib: int | None = _spec("int")
+    max_num_batched_tokens: int = _spec("tokens", DEFAULT_BATCH_TOKENS)
+    dtype: str | None = _spec("str", "auto")
+    quantization: str | None = _spec("str")
+    kv_cache_dtype: str | None = _spec("str", "auto")
+    indexer_kv_dtype: str | None = _spec("str", "auto")
+    use_prefill_query_quantization: bool = _spec("bool", False)
+    language_model_only: bool = _spec("bool", False)
+    disable_hybrid_kv_cache_manager: bool = _spec("bool", False)
+    mamba_ssm_cache_dtype: str | None = _spec("str", "auto")
+    mamba_cache_mode: str | None = _spec("choice", None, ("align", "all", "none"))
+    use_replayssm: bool = _spec("bool", False)
+    speculative_config: dict | None = _spec("json")
+    trust_remote_code: bool = _spec("bool", False)
+    enable_expert_parallel: bool = _spec("bool", False)
+    # vLLM environment overrides for this case; only case_env reads them.
+    pp_partition: str | None = _spec("str")
+    kv_layout: str | None = _spec("str")
+    ssm_layout: str | None = _spec("str")
+
+
+@dataclass
+class UcmCaseConfig:
+    """The case's ucm block: UCM's own kv_connector_extra_config.
+
+    The three model-check keys are typed; every other key is UCM's and passes
+    through untouched in extra, hierarchy included.
+    """
+
+    connector: str = _spec("choice", "v1", ("v1", "v2"))
+    ucm_config: Path | None = _spec("path")
+    enable_ucm_patch: bool | None = _spec("optbool")
+    extra: dict = _passthrough()
+
+
+@dataclass
+class ModelCheckCaseConfig:
+    """The case's model_check block: the synthetic workload."""
+
+    tokens: int = _spec("tokens", DEFAULT_TOKENS)
+    prefix_percent: int = _spec("int", 75)
+
+
+@dataclass
+class ModelCheckConfig:
+    """One case as its process and its workers see it.
+
+    vLLM hands one VllmConfig from the client process to every worker; the model
+    check does the same with this object: the spec loader fills the four blocks,
+    build_args resolves the model snapshot and the KV device, the CLI adds its
+    own knobs, and the case process serialises the result into
+    UCM_MODEL_CHECK_LAUNCH for the MP workers.
+    """
+
+    model: ModelCaseConfig
+    variant: str
+    vllm: VllmCaseConfig = field(default_factory=VllmCaseConfig)
+    ucm: UcmCaseConfig = field(default_factory=UcmCaseConfig)
+    model_check: ModelCheckCaseConfig = field(default_factory=ModelCheckCaseConfig)
+    # Declared once for the whole spec, next to platform and profile.
+    ascend_soc: str | None = _spec("str")
+    cuda_capability: str | None = _spec("str")
+
+    # Resolved by build_args and the CLI, then handed to the workers.
+    platform: str | None = None
+    model_path: Path | None = None
+    kv_device: str | None = None
+    phase_stall_seconds: float = 300.0
+    phase_timeout: float = 0.0
+    scratch: str | None = None
+
+
+GROUP_CONFIGS = {
+    "vllm": VllmCaseConfig,
+    "ucm": UcmCaseConfig,
+    "model_check": ModelCheckCaseConfig,
+}
+CASE_KEYS = {"model", "variant", *GROUP_CONFIGS}
+SPEC_KEYS = {"platform", "profile", "cases", *spec_fields(ModelCheckConfig)}
+
+for _group_cls in GROUP_CONFIGS.values():
+    for _name, _info in _group_cls.__dataclass_fields__.items():
+        if "spec" not in _info.metadata and "passthrough" not in _info.metadata:
+            raise AssertionError(
+                f"{_group_cls.__name__}.{_name} must declare _spec or _passthrough"
+            )
 
 
 def _token_count(name: str, value) -> int:
@@ -172,24 +216,22 @@ def _coerce(name: str, kind: str, value, choices):
     return None if value is None else str(value)
 
 
-def _case_values(entry: dict, path: Path, index: int) -> tuple[dict, dict]:
-    """Flatten one case: known group fields plus the UCM passthrough keys."""
-    values: dict = {}
-    passthrough: dict = {}
-    for group, allowed in GROUPS.items():
-        block = entry.get(group)
-        if block is None:
-            continue
-        if not isinstance(block, dict):
-            raise SpecError(f"{path}: case {index} {group} must be a mapping")
-        if group == "ucm":
-            values.update({k: v for k, v in block.items() if k in allowed})
-            passthrough.update({k: v for k, v in block.items() if k not in allowed})
-            continue
-        unknown = sorted(set(block) - allowed)
-        if unknown:
-            raise SpecError(f"{path}: case {index} {group} has unknown keys {unknown}")
-        values.update(block)
+def _coerce_block(cls, raw: dict, path: Path, where: str) -> tuple[dict, dict]:
+    """Coerce the keys of one YAML block into the fields of its config class.
+
+    An unknown key is an error, except in the ucm block, whose unknown keys are
+    UCM's own and pass through untouched.
+    """
+    rules = spec_fields(cls)
+    unknown = sorted(set(raw) - set(rules))
+    if unknown and cls is not UcmCaseConfig:
+        raise SpecError(f"{path}: {where} has unknown keys {unknown}")
+    values = {
+        name: _coerce(name, kind, raw[name], choices)
+        for name, (kind, _default, choices) in rules.items()
+        if name in raw
+    }
+    passthrough = {name: value for name, value in raw.items() if name not in rules}
     return values, passthrough
 
 
@@ -200,9 +242,9 @@ class CasesSpec:
     path: Path
     platform: str
     profile: str
-    cases: tuple[dict, ...]
+    cases: tuple[ModelCheckConfig, ...]
 
-    def case_by_id(self, case_id: str) -> dict:
+    def case_by_id(self, case_id: str) -> ModelCheckConfig:
         """Return the case with this id."""
         for case in self.cases:
             if case_id_of(self.platform, self.profile, case) == case_id:
@@ -210,17 +252,15 @@ class CasesSpec:
         raise SpecError(f"{self.path}: no case with id {case_id!r}")
 
 
-def case_id_of(platform: str, profile: str, case: dict) -> str:
+def case_id_of(platform: str, profile: str, case: ModelCheckConfig) -> str:
     """The junit test id of one case."""
-    return "-".join(
-        filter(None, (platform, profile, str(case["model"]), case["variant"]))
-    )
+    return "-".join(filter(None, (platform, profile, case.model.name, case.variant)))
 
 
 MODEL_KEYS = {"name", "repo", "revision", "draft"}
 
 
-def _model_block(block, path: Path, index: int) -> tuple[str, str, str, dict | None]:
+def _model_block(block, path: Path, index: int) -> ModelCaseConfig:
     """Read one case's model group: the target and its optional draft."""
     if not isinstance(block, dict):
         raise SpecError(f"{path}: case {index} model must be a mapping")
@@ -253,7 +293,7 @@ def _model_block(block, path: Path, index: int) -> tuple[str, str, str, dict | N
             "repo": draft_repo,
             "revision": str(draft_block.get("revision") or "master"),
         }
-    return name, repo, revision, draft
+    return ModelCaseConfig(name=name, repo=repo, revision=revision, draft=draft)
 
 
 def load_cases_spec(path: Path) -> CasesSpec:
@@ -269,8 +309,10 @@ def load_cases_spec(path: Path) -> CasesSpec:
     platform = document.get("platform")
     if platform not in ("ascend", "cuda"):
         raise SpecError(f"{path}: platform must be ascend or cuda")
-    platform_values = {
-        name: document[name] for name in PLATFORM_FIELDS if name in document
+    file_values = {
+        name: _coerce(name, kind, document[name], choices)
+        for name, (kind, _default, choices) in spec_fields(ModelCheckConfig).items()
+        if name in document
     }
     raw_cases = document.get("cases")
     if not isinstance(raw_cases, list) or not raw_cases:
@@ -282,21 +324,25 @@ def load_cases_spec(path: Path) -> CasesSpec:
         unknown = sorted(set(entry) - CASE_KEYS)
         if unknown:
             raise SpecError(f"{path}: case {index} has unknown keys {unknown}")
-        values, passthrough = _case_values(entry, path, index)
-        merged = {**platform_values, **values}
-        case = {
-            name: _coerce(name, kind, merged.get(name, default), choices)
-            for name, (kind, default, choices) in FIELDS.items()
-        }
-        (
-            case["model"],
-            case["model_repo"],
-            case["model_revision"],
-            case["model_draft"],
-        ) = _model_block(entry.get("model"), path, index)
-        case["variant"] = str(entry.get("variant") or "")
-        case["ucm_extra"] = passthrough
-        cases.append(case)
+        blocks = {}
+        for group, cls in GROUP_CONFIGS.items():
+            raw = entry.get(group)
+            if raw is None:
+                continue
+            if not isinstance(raw, dict):
+                raise SpecError(f"{path}: case {index} {group} must be a mapping")
+            values, passthrough = _coerce_block(cls, raw, path, f"case {index} {group}")
+            if passthrough:
+                values["extra"] = passthrough
+            blocks[group] = cls(**values)
+        cases.append(
+            ModelCheckConfig(
+                model=_model_block(entry.get("model"), path, index),
+                variant=str(entry.get("variant") or ""),
+                **file_values,
+                **blocks,
+            )
+        )
     return CasesSpec(
         path=Path(path),
         platform=platform,
@@ -329,7 +375,7 @@ def resolve_local_model(root: Path, platform: str, model_id: str) -> Path:
     return model_dir
 
 
-def case_env(case: dict) -> dict[str, str]:
+def case_env(case: ModelCheckConfig) -> dict[str, str]:
     """Offline environment plus the per-case vLLM layout overrides."""
     pythonpath = [str(TOOLKIT_ROOT)]
     inherited = os.environ.get("PYTHONPATH")
@@ -342,72 +388,77 @@ def case_env(case: dict) -> dict[str, str]:
         "TRANSFORMERS_OFFLINE": "1",
         "MODELSCOPE_OFFLINE": "1",
     }
-    for name, key in (
-        ("VLLM_PP_LAYER_PARTITION", "pp_partition"),
-        ("VLLM_KV_CACHE_LAYOUT", "kv_layout"),
-        ("VLLM_SSM_CONV_STATE_LAYOUT", "ssm_layout"),
+    for name, value in (
+        ("VLLM_PP_LAYER_PARTITION", case.vllm.pp_partition),
+        ("VLLM_KV_CACHE_LAYOUT", case.vllm.kv_layout),
+        ("VLLM_SSM_CONV_STATE_LAYOUT", case.vllm.ssm_layout),
     ):
-        if case[key] is None:
+        if value is None:
             env.pop(name, None)
         else:
-            env[name] = case[key]
+            env[name] = value
     return env
 
 
-def build_args(platform: str, case: dict, model_root: Path, kv_device: str | None):
-    """Build the model-check run arguments for one case."""
-    args = SimpleNamespace(**{name: case[name] for name in RUN_FIELDS})
-    args.ucm_extra = dict(case.get("ucm_extra") or {})
-    args.platform = platform
-    args.model = resolve_local_model(model_root, platform, str(case["model"]))
-    if not (args.model / "config.json").is_file():
-        raise SpecError(f"model {args.model} has no config.json")
-    draft = case.get("model_draft")
-    if draft:
-        if not args.speculative_config:
+def build_args(
+    platform: str, case: ModelCheckConfig, model_root: Path, kv_device: str | None
+) -> ModelCheckConfig:
+    """Resolve one case into the config its process and workers run with."""
+    model_path = resolve_local_model(model_root, platform, case.model.name)
+    if not (model_path / "config.json").is_file():
+        raise SpecError(f"model {model_path} has no config.json")
+    vllm = case.vllm
+    if case.model.draft:
+        if not vllm.speculative_config:
             raise SpecError("model.draft requires vllm.speculative_config")
-        if "model" in args.speculative_config:
+        if "model" in vllm.speculative_config:
             raise SpecError(
                 "declare the draft under model.draft; speculative_config.model is "
                 "filled from it"
             )
-        draft_path = resolve_local_model(model_root, platform, draft["name"])
-        args.speculative_config = {
-            **args.speculative_config,
-            "model": str(draft_path),
-        }
-    elif args.speculative_config and "model" in args.speculative_config:
+        draft_path = resolve_local_model(model_root, platform, case.model.draft["name"])
+        vllm = replace(
+            vllm,
+            speculative_config={**vllm.speculative_config, "model": str(draft_path)},
+        )
+    elif vllm.speculative_config and "model" in vllm.speculative_config:
         raise SpecError(
             "speculative_config.model is resolved from model.draft; declare the "
             "draft there"
         )
-    if not 1 <= args.prefix_percent <= 99:
+    if not 1 <= case.model_check.prefix_percent <= 99:
         raise SpecError("prefix_percent must be in [1, 99]")
-    device_override = kv_device
-    if device_override == "cpu" and not args.platform.endswith("-sim"):
-        args.platform += "-sim"
-    if args.platform == "cuda-sim" and not args.cuda_capability:
+    if kv_device == "cpu" and not platform.endswith("-sim"):
+        platform = f"{platform}-sim"
+    if platform == "cuda-sim" and not case.cuda_capability:
         raise SpecError("cuda-sim requires cuda_capability, e.g. 9.0")
-    if args.platform == "ascend-sim" and not args.ascend_soc:
+    if platform == "ascend-sim" and not case.ascend_soc:
         raise SpecError("ascend-sim requires ascend_soc, e.g. A2")
-    if args.cuda_capability and not args.platform.startswith("cuda"):
+    if case.cuda_capability and not platform.startswith("cuda"):
         raise SpecError("cuda_capability requires cuda or cuda-sim")
-    if args.ascend_soc and not args.platform.startswith("ascend"):
+    if case.ascend_soc and not platform.startswith("ascend"):
         raise SpecError("ascend_soc requires ascend or ascend-sim")
-    device = {"ascend": "npu", "cuda": "cuda"}.get(args.platform, "cpu")
-    if device_override and device_override != device:
-        raise SpecError(f"platform {args.platform} requires kv_device {device}")
-    args.kv_device = device
-    if args.ucm_config and args.ucm_extra:
+    device = {"ascend": "npu", "cuda": "cuda"}.get(platform, "cpu")
+    if kv_device and kv_device != device:
+        raise SpecError(f"platform {platform} requires kv_device {device}")
+    ucm = case.ucm
+    if ucm.ucm_config and ucm.extra:
         raise SpecError("Choose either ucm_config or inline ucm settings")
-    if args.connector != "v1":
+    if ucm.connector != "v1":
         raise SpecError("Store transfers require connector: v1")
-    if args.pp > 1:
-        for entry in args.ucm_extra.get("ucm_connectors") or ():
+    if vllm.pp > 1:
+        for entry in ucm.extra.get("ucm_connectors") or ():
             config = entry.get("ucm_connector_config") or {}
             if config.get("store_pipeline") == "Cache":
                 raise SpecError(
                     "PP requires a shared Posix backend; use "
                     "store_pipeline: Cache|Posix"
                 )
-    return args
+    return replace(
+        case,
+        vllm=vllm,
+        ucm=replace(ucm, extra=dict(ucm.extra)),
+        platform=platform,
+        model_path=model_path,
+        kv_device=device,
+    )
