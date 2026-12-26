@@ -4,12 +4,10 @@
 
 namespace kv::bench {
 
-constexpr auto kFakeNamespace = "kv_test";
-
 bool HasFakeProvider(const KvTestConfig& config);
 bool IsAivProviderMode(const KvTestConfig& config);
 bool IsAicpuProviderMode(const KvTestConfig& config);
 DeviceAllocationPolicy AllocationPolicyForConfig(const KvTestConfig& config);
-void MaybePrepareFakeBackend(KvTestConfig& config, std::uint32_t namespaceId);
+void MaybePrepareFakeBackend(KvTestConfig& config);
 
 }  // namespace kv::bench

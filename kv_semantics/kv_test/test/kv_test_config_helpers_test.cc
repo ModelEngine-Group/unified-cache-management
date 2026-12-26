@@ -1,6 +1,7 @@
 #include "kv_test_config_helpers.h"
 #include <gtest/gtest.h>
 #include <utility>
+#include "parser_common.h"
 
 namespace kv::bench {
 namespace {
@@ -13,7 +14,7 @@ TEST(KvTestConfigHelpersTest, AivProviderDoesNotEnableFakeBackend)
     config.asuClientConfig.transportConfigs.emplace_back(std::move(transportConfig));
 
     EXPECT_FALSE(HasFakeProvider(config));
-    MaybePrepareFakeBackend(config, 42);
+    MaybePrepareFakeBackend(config);
     EXPECT_EQ(config.asuClientConfig.transportConfigs.front().providerType,
               kv::TransProviderType::AIV);
     EXPECT_TRUE(config.asuClientConfig.transportConfigs.front().attrs.empty());
@@ -37,11 +38,11 @@ TEST(KvTestConfigHelpersTest, FakeDefaultsDoNotModifyAivTransport)
     config.asuClientConfig.transportConfigs.emplace_back(std::move(aivConfig));
 
     ASSERT_TRUE(HasFakeProvider(config));
-    MaybePrepareFakeBackend(config, 42);
+    MaybePrepareFakeBackend(config);
 
     const auto& patchedFake = config.asuClientConfig.transportConfigs[0];
     EXPECT_EQ(patchedFake.providerType, kv::TransProviderType::FAKE);
-    EXPECT_EQ(patchedFake.attrs.at("kv_ns_id"), "42");
+    EXPECT_EQ(patchedFake.attrs.at("kv_ns_id"), std::to_string(kv::HashNamespace("kv_test")));
     EXPECT_TRUE(config.asuClientConfig.namespaceValueSizes.empty());
     EXPECT_EQ(patchedFake.attrs.at("sc"), "false");
     EXPECT_EQ(patchedFake.attrs.at("fake_backend.path"), "./kv-test-fake-backend-store");
@@ -67,11 +68,11 @@ TEST(KvTestConfigHelpersTest, FakeTransportsShareFixedSizeNamespace)
         config.asuClientConfig.transportConfigs.emplace_back(std::move(transport));
     }
 
-    MaybePrepareFakeBackend(config, 42);
+    MaybePrepareFakeBackend(config);
 
     EXPECT_TRUE(config.asuClientConfig.namespaceValueSizes.empty());
     for (const auto& transport : config.asuClientConfig.transportConfigs) {
-        EXPECT_EQ(transport.attrs.at("kv_ns_id"), "42");
+        EXPECT_EQ(transport.attrs.at("kv_ns_id"), std::to_string(kv::HashNamespace("kv_test")));
         EXPECT_EQ(transport.attrs.at("fake_backend.namespace_value_sizes"), "kv_test:4096");
     }
 }

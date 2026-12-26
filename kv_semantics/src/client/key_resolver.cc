@@ -23,10 +23,9 @@
  * */
 #include "key_resolver.h"
 #include <charconv>
+#include "parser_common.h"
 #define XXH_INLINE_ALL
 #include "xxhash.h"
-
-#define HASH_SEED_VALUE (5381)
 
 namespace kv {
 

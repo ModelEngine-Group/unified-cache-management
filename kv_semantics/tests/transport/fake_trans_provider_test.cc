@@ -12,7 +12,7 @@
 #include <sstream>
 #include <thread>
 #include <unordered_set>
-#include "key_resolver.h"
+#include "parser_common.h"
 #include "proto/kv_protocol.h"
 
 namespace kv::test {
