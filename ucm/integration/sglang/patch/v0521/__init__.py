@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.metadata
 import inspect
+import os
 
 from ucm.integration.sglang.patch.apply_patch import patch_package_for
 from ucm.integration.sglang.patch.v0520 import server_args_patch
@@ -52,4 +53,8 @@ def apply() -> None:
         unified_cache_linker.LayerWiseLoadCounter = LayerWiseLoadCounter
     server_args_patch.apply()
     registry_patch.apply()
+    if os.environ.get("ENABLE_UCM_PD_PATCH") == "1":
+        from . import pd_backend_patch
+
+        pd_backend_patch.apply()
     logger.info("Applied UCM SGLang dynamic linker patch for %s.", version)
