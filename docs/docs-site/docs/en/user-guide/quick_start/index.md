@@ -40,7 +40,7 @@ Both Docker commands below set the soft and hard limits for open file descriptor
 
     Run these commands on the host. The standard engine image matches the environment selected above and does not yet include UCM.
 
-    <div data-requires="standard" hidden markdown="1">
+    <div data-requires="standardImage" hidden markdown="1">
 
     <div data-command-template markdown="1">
 
@@ -62,26 +62,58 @@ Both Docker commands below set the soft and hard limits for open file descriptor
 
     </div>
 
+    </div>
+
+    <div data-artifact-missing="standardImage" markdown="1">
+
+    No matching standard image can be determined for this environment. Prepare a matching vLLM container or environment, then follow **From source** below or [Build from source](../../developer-guide/build_from_source.md).
+
+    </div>
+
     #### Install UCM inside the container {#vllm-wheel}
 
-    After entering the container, install the matching UCM backend<span data-requires="toolkit" hidden> and Toolkit</span> with the following commands. See the [Toolkit guide](../../toolkit/index.md) for tool usage.
+    === "From PyPI"
 
-    <div data-command-template markdown="1">
+        <div data-requires="standard" hidden markdown="1">
 
-    ```bash
-    {{ pip_install }}
-    python{{ python_version }} -c "import ucm; print(ucm.__file__)"
-    ```
+        After entering the container, install the matching UCM backend<span data-requires="toolkit" hidden> and Toolkit</span> with the following commands. See the [Toolkit guide](../../toolkit/index.md) for tool usage.
 
-    </div>
+        <div data-command-template markdown="1">
 
-    </div>
+        ```bash
+        {{ pip_install }}
+        python{{ python_version }} -c "import ucm; print(ucm.__file__)"
+        ```
 
-    <div data-artifact-missing="standard" markdown="1">
+        </div>
 
-    No matching standard image and UCM Wheel can be determined for this environment. Use a [source build](../../developer-guide/build_from_source.md).
+        </div>
 
-    </div>
+        <div data-artifact-missing="standard" markdown="1">
+
+        No matching prebuilt UCM Wheel is available for this environment. Switch to the **From source** tab or see [Build from source](../../developer-guide/build_from_source.md).
+
+        </div>
+
+    === "From source"
+
+        After entering the container, clone UCM and build it inside the container environment (`--no-build-isolation` reuses the installed PyTorch and engine toolchain):
+
+        <div data-command-template markdown="1">
+
+        ```bash
+        git clone https://github.com/ModelEngine-Group/unified-cache-management.git
+        cd unified-cache-management
+        # Optional: git checkout <tag-or-branch>
+        {{ python_cmd }} -m pip install "setuptools>=64" wheel "cmake>=3.18"
+        export PLATFORM={{ source_platform }}
+        {{ python_cmd }} -m pip install -v -e . --no-build-isolation
+        {{ python_cmd }} -c "import ucm; print(ucm.__file__)"
+        ```
+
+        </div>
+
+        For custom build options or building a Docker image from source, see [Build from source](../../developer-guide/build_from_source.md).
 
 === "UCM image"
 
@@ -239,7 +271,9 @@ Prepare two available devices for `--tensor-parallel-size 2` and a matching host
 
     Run these commands on the host. The standard engine image matches the environment selected above and does not yet include UCM.
 
-    <div data-requires="standard" hidden markdown="1">
+    <div data-requires="standardImage" hidden markdown="1">
+
+    <div data-device-family="a2-a3" hidden markdown="1">
 
     <div data-command-template markdown="1">
 
@@ -269,28 +303,92 @@ Prepare two available devices for `--tensor-parallel-size 2` and a matching host
 
     </div>
 
-    #### Install UCM inside the container {#vllm-ascend-wheel}
+    </div>
 
-    For releases offering `cann-a2`, `cann-a3` and `cann-a5`, choose the extra for your chip. For example, replace either `uc-manager[cann910-a3]` or `uc-manager[cann921-a3]` with `uc-manager[cann-a3]`. Upgrade in a fresh virtual environment because both backend packages install files under `ucm/`. For older pinned releases, use the command shown for that release.
-
-    After entering the container, install the matching UCM backend<span data-requires="toolkit" hidden> and Toolkit</span> with the following commands. See the [Toolkit guide](../../toolkit/index.md) for tool usage.
+    <div data-device-family="a5" hidden markdown="1">
 
     <div data-command-template markdown="1">
 
     ```bash
-    {{ pip_install }}
-    python{{ python_version }} -c "import ucm; print(ucm.__file__)"
+    docker pull --platform {{ docker_platform }} "{{ standard_image }}"
+    docker run --rm -it \
+        --platform {{ docker_platform }} \
+        --entrypoint /bin/bash \
+        --workdir /workspace \
+        --network=host \
+        --shm-size=1g \
+        -e ASCEND_VISIBLE_DEVICES=0-1 \
+        -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
+        -v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json \
+        -v /etc/hixlep/:/etc/hixlep/ \
+        -v /usr/local/sbin:/usr/local/sbin \
+        -v /lib/route.conf:/lib/route.conf \
+        -v "<path_to_your_models>:/workspace/model" \
+        -v "<path_to_your_storage>:/workspace/storage" \
+        --name ucm-quickstart \
+        "{{ standard_image }}"
     ```
 
     </div>
 
-    </div>
-
-    <div data-artifact-missing="standard" markdown="1">
-
-    No matching standard image and UCM Wheel can be determined for this environment. Use a [source build](../../developer-guide/build_from_source.md).
+    This command requires [Ascend Docker Runtime](https://docs.vllm.ai/projects/ascend/en/latest/getting_started/installation.html#installation-ascend-docker-runtime) on the host. It reads `ASCEND_VISIBLE_DEVICES`, mounts the driver, and binds the selected devices automatically, so no `/dev/davinci*` device is mapped manually.
 
     </div>
+
+    </div>
+
+    <div data-artifact-missing="standardImage" markdown="1">
+
+    No matching standard image can be determined for this environment. Prepare a matching vLLM-Ascend container or environment, then follow **From source** below or [Build from source](../../developer-guide/build_from_source.md).
+
+    </div>
+
+    #### Install UCM inside the container {#vllm-ascend-wheel}
+
+    === "From PyPI"
+
+        <div data-requires="standard" hidden markdown="1">
+
+        For releases offering `cann-a2`, `cann-a3` and `cann-a5`, choose the extra for your chip. For example, replace either `uc-manager[cann910-a3]` or `uc-manager[cann921-a3]` with `uc-manager[cann-a3]`. Upgrade in a fresh virtual environment because both backend packages install files under `ucm/`. For older pinned releases, use the command shown for that release.
+
+        After entering the container, install the matching UCM backend<span data-requires="toolkit" hidden> and Toolkit</span> with the following commands. See the [Toolkit guide](../../toolkit/index.md) for tool usage.
+
+        <div data-command-template markdown="1">
+
+        ```bash
+        {{ pip_install }}
+        python{{ python_version }} -c "import ucm; print(ucm.__file__)"
+        ```
+
+        </div>
+
+        </div>
+
+        <div data-artifact-missing="standard" markdown="1">
+
+        No matching prebuilt UCM Wheel is available for this environment. Switch to the **From source** tab or see [Build from source](../../developer-guide/build_from_source.md).
+
+        </div>
+
+    === "From source"
+
+        After entering the container, clone UCM and build it for the selected Ascend device (`ascend` for A2, `ascend-a3` for A3, `ascend-a5` for A5; `--no-build-isolation` reuses the installed PyTorch, CANN, and engine toolchain):
+
+        <div data-command-template markdown="1">
+
+        ```bash
+        git clone https://github.com/ModelEngine-Group/unified-cache-management.git
+        cd unified-cache-management
+        # Optional: git checkout <tag-or-branch>
+        {{ python_cmd }} -m pip install "setuptools>=64" wheel "cmake>=3.18"
+        export PLATFORM={{ source_platform }}
+        {{ python_cmd }} -m pip install -v -e . --no-build-isolation
+        {{ python_cmd }} -c "import ucm; print(ucm.__file__)"
+        ```
+
+        </div>
+
+        For custom build options or building a Docker image from source, see [Build from source](../../developer-guide/build_from_source.md).
 
 === "UCM image"
 
@@ -299,6 +397,8 @@ Prepare two available devices for `--tensor-parallel-size 2` and a matching host
     Run these commands on the host. This image builds on the same standard engine image and already includes UCM. After entering the container, continue directly with the configuration below.
 
     <div data-requires="image" hidden markdown="1">
+
+    <div data-device-family="a2-a3" hidden markdown="1">
 
     <div data-command-template markdown="1">
 
@@ -325,6 +425,38 @@ Prepare two available devices for `--tensor-parallel-size 2` and a matching host
         --name ucm-quickstart \
         "{{ image }}"
     ```
+
+    </div>
+
+    </div>
+
+    <div data-device-family="a5" hidden markdown="1">
+
+    <div data-command-template markdown="1">
+
+    ```bash
+    docker pull --platform {{ docker_platform }} "{{ image }}"
+    docker run --rm -it \
+        --platform {{ docker_platform }} \
+        --entrypoint /bin/bash \
+        --workdir /workspace \
+        --network=host \
+        --shm-size=1g \
+        -e ASCEND_VISIBLE_DEVICES=0-1 \
+        -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
+        -v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json \
+        -v /etc/hixlep/:/etc/hixlep/ \
+        -v /usr/local/sbin:/usr/local/sbin \
+        -v /lib/route.conf:/lib/route.conf \
+        -v "<path_to_your_models>:/workspace/model" \
+        -v "<path_to_your_storage>:/workspace/storage" \
+        --name ucm-quickstart \
+        "{{ image }}"
+    ```
+
+    </div>
+
+    This command requires [Ascend Docker Runtime](https://docs.vllm.ai/projects/ascend/en/latest/getting_started/installation.html#installation-ascend-docker-runtime) on the host. It reads `ASCEND_VISIBLE_DEVICES`, mounts the driver, and binds the selected devices automatically, so no `/dev/davinci*` device is mapped manually.
 
     </div>
 
@@ -456,7 +588,7 @@ Prepare two available devices for `--tensor-parallel-size 2` and a matching host
 
     Run these commands on the host. The standard SGLang image matches the environment selected above and does not yet include UCM.
 
-    <div data-requires="standard" hidden markdown="1">
+    <div data-requires="standardImage" hidden markdown="1">
 
     <div data-runtime="cuda" hidden markdown="1">
     <div data-command-template markdown="1">
@@ -505,24 +637,58 @@ Prepare two available devices for `--tensor-parallel-size 2` and a matching host
     </div>
     </div>
 
+    </div>
+
+    <div data-artifact-missing="standardImage" markdown="1">
+
+    No matching standard image can be determined for this environment. Prepare a matching SGLang container or environment, then follow **From source** below or [Build from source](../../developer-guide/build_from_source.md).
+
+    </div>
+
     #### Install UCM inside the container {#sglang-wheel}
 
-    After entering the container, install the matching UCM backend:
+    === "From PyPI"
 
-    <div data-command-template markdown="1">
+        <div data-requires="standard" hidden markdown="1">
 
-    ```bash
-    {{ pip_install }}
-    python{{ python_version }} -c "import ucm; print(ucm.__file__)"
-    ```
+        After entering the container, install the matching UCM backend:
 
-    </div>
+        <div data-command-template markdown="1">
 
-    <div data-artifact-missing="standard" markdown="1">
-    No matching standard image and UCM Wheel can be determined for this environment. Use a [source build](../../developer-guide/build_from_source.md).
-    </div>
+        ```bash
+        {{ pip_install }}
+        python{{ python_version }} -c "import ucm; print(ucm.__file__)"
+        ```
 
-    </div>
+        </div>
+
+        </div>
+
+        <div data-artifact-missing="standard" markdown="1">
+
+        No matching prebuilt UCM Wheel is available for this environment. Switch to the **From source** tab or see [Build from source](../../developer-guide/build_from_source.md).
+
+        </div>
+
+    === "From source"
+
+        After entering the container, clone UCM and build it inside the container environment (`--no-build-isolation` reuses the installed PyTorch and engine toolchain):
+
+        <div data-command-template markdown="1">
+
+        ```bash
+        git clone https://github.com/ModelEngine-Group/unified-cache-management.git
+        cd unified-cache-management
+        # Optional: git checkout <tag-or-branch>
+        {{ python_cmd }} -m pip install "setuptools>=64" wheel "cmake>=3.18"
+        export PLATFORM={{ source_platform }}
+        {{ python_cmd }} -m pip install -v -e . --no-build-isolation
+        {{ python_cmd }} -c "import ucm; print(ucm.__file__)"
+        ```
+
+        </div>
+
+        For custom build options or building a Docker image from source, see [Build from source](../../developer-guide/build_from_source.md).
 
 === "UCM image"
 
