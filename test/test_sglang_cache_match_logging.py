@@ -454,3 +454,40 @@ def test_lookup_preserves_version_specific_arguments_and_errors(hicache_hooks, c
     assert "error=RuntimeError('lookup')" in caplog.messages[0]
     assert not caplog.records[0].exc_info
     assert connector.request_log_context.get() is None
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+def test_hicache_logging_callback_failure_is_nonfatal(caplog, deferred):
+    class ReadOnly(type):
+        def __setattr__(cls, name, value):
+            raise TypeError("read-only class")
+
+    class Batch(metaclass=ReadOnly):
+        def prepare_for_extend(self):
+            return "original"
+
+    target = types.ModuleType("sglang.srt.managers.schedule_batch")
+    target.ScheduleBatch = Batch
+    hooks = []
+
+    def register(hook, path):
+        module = target if path == target.__name__ else types.ModuleType(path)
+        if deferred:
+            hooks.append((hook, module))
+        else:
+            hook(module)
+
+    module = load_source(
+        "ucm/integration/sglang/patch/cache_logging.py",
+        register_post_import_hook=register,
+    )
+    caplog.set_level(logging.ERROR, logger=module.logger.name)
+    module.install_hicache_logging("1.0.0")
+    if deferred:
+        assert not caplog.records
+        for hook, target in hooks:
+            hook(target)
+    assert Batch().prepare_for_extend() == "original"
+    assert len(caplog.records) == 1
+    assert isinstance(caplog.records[0].exc_info[1], TypeError)
+    assert "continuing" in caplog.messages[0]

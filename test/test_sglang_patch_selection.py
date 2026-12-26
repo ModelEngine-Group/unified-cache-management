@@ -157,6 +157,32 @@ class PatchSelectionTest(unittest.TestCase):
             patch_module.install_hicache_logging.assert_called_once_with("0.5.99")
             patch_module.install_cache_match_logging.assert_called_once_with()
 
+    def test_hicache_logging_failure_does_not_break_import(self):
+        with (
+            patch.object(importlib.metadata, "version", return_value="1.0.0"),
+            patch.object(
+                patch_module, "_has_native_external_linker", return_value=True
+            ),
+            patch.object(
+                patch_module,
+                "install_hicache_logging",
+                side_effect=RuntimeError("logging installation failed"),
+            ),
+            patch.dict(
+                sys.modules, {"ucm.integration.sglang.patch.apply_patch": patch_module}
+            ),
+            self.assertLogs(patch_module.logger, level="ERROR") as logs,
+        ):
+            loader = Mock()
+            boot_module._SGLangPatchLoader(loader).exec_module(
+                types.ModuleType("sglang")
+            )
+            loader.exec_module.assert_called_once()
+            patch_module.install_cache_match_logging.assert_called_once()
+        self.assertEqual(len(logs.records), 1)
+        self.assertIsNotNone(logs.records[0].exc_info)
+        self.assertIn("continuing", logs.output[0])
+
     def test_supported_patch_failure_is_not_hidden(self):
         with (
             patch.object(importlib.metadata, "version", return_value="0.5.22"),
