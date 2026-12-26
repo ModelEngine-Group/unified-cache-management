@@ -27,7 +27,11 @@ except ImportError:  # Older vLLM versions do not expose this helper.
 from ucm.integration.vllm.cache_config import configure_cache_capacity
 from ucm.integration.vllm.device import create_device
 from ucm.integration.vllm.kv_cache_metadata import export_kv_cache_metadata
-from ucm.integration.vllm.request_hasher import RequestHasher
+from ucm.integration.vllm.request_hasher import (
+    RequestHasher,
+    build_prompt_hash_transfer_params,
+    restore_prompt_hashes_from_transfer_params,
+)
 from ucm.integration.vllm.ucm_connector import (
     KVConnectorTransferResults,
     UCMDirectConnector,
@@ -1013,7 +1017,6 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
 
         # The maximum token block size across all groups, used for aligning the number of computed tokens in the scheduler.
         self.max_token_block_size = 0
-        self.skip_wa_dump = False
         self._init_group_metas()
         self._init_fawa_request_hasher(vllm_config, role)
         self._bind_request_block_hasher()
@@ -1091,7 +1094,6 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             f"window_groups={self.window_group_ids}, "
             f"hash_block_size={self.hash_block_size}, "
             f"transient_group_ids={sorted(self.transient_group_ids)}, "
-            f"skip_wa_dump={self.skip_wa_dump}, "
             f"decode_dump_step_interval={self.decode_dump_step_interval}, "
             f"block_hash_cache_size={self.block_hash_cache_size}, "
             f"is_v41_layout={self.is_v41_layout}, "
@@ -1352,19 +1354,6 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         self.is_v41_layout |= compressed_ratios.issubset({0, 1, 2}) and bool(
             compressed_ratios & {1, 2}
         )
-        launch_config = getattr(self, "launch_config", None) or {}
-        is_kv_consumer = getattr(self, "_is_kv_consumer", False)
-        raw_skip_wa = launch_config.get("skip_wa_dump")
-        self.skip_wa_dump = (
-            bool(is_kv_consumer and self.is_v41_layout)
-            if raw_skip_wa is None
-            else bool(raw_skip_wa)
-        )
-        if self.skip_wa_dump and not is_kv_consumer:
-            raise ValueError(
-                "skip_wa_dump=True is only supported on kv_consumer (decode) "
-                "nodes when prefill uses SWA bounded replay."
-            )
         if self.is_ascend_v41_layout:
             parallel = getattr(self._vllm_config, "parallel_config", None)
             if any(
@@ -1482,15 +1471,6 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                 tail_tokens = self.hash_block_size
                 self.fa_group_ids.append(group_id)
             else:
-                if getattr(self, "skip_wa_dump", False):
-                    # Static decode-side WA opt-out (e.g. V4.1 P uses bounded
-                    # replay behind a proxy that does not forward P->D metadata):
-                    # omit WA groups so no WA store, pin, or dump is created.
-                    self.transient_group_ids.add(group_id)
-                    self.group_metas[group_id] = KVCacheGroupMeta(
-                        group_id, kv_cache_spec.block_size, 0, 0
-                    )
-                    continue
                 tensor_name = group.layer_names[0]
                 if self.is_ascend_v41_layout or tensor_name.split(".")[-1] in [
                     "swa_cache"
@@ -2119,8 +2099,12 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         self._async_load_req_ids.discard(request.request_id)
         if getattr(self, "_is_kv_consumer", False):
             prev_meta = self.requests_meta.pop(request.request_id, None)
-            dump_wa = bool(self.window_group_ids) and not getattr(
-                self, "skip_wa_dump", False
+            kv_params = getattr(request, "kv_transfer_params", None)
+            peer_dump_wa = (
+                kv_params.get("ucm_dump_wa") if isinstance(kv_params, dict) else None
+            )
+            dump_wa = bool(self.window_group_ids) and (
+                bool(peer_dump_wa) if peer_dump_wa is not None else True
             )
             if request.status == RequestStatus.PREEMPTED:
                 resumed_req_ids = getattr(self, "_resumed_req_ids", None)
@@ -2133,8 +2117,21 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             ):
                 return 0, False
             assert self.request_block_hasher is not None
+            canonical_hashes = restore_prompt_hashes_from_transfer_params(
+                request,
+                self.hash_block_size,
+                getattr(self, "request_hasher", None),
+            )
             try:
-                canonical_hashes = self.request_block_hasher(request)
+                if canonical_hashes is None:
+                    canonical_hashes = self.request_block_hasher(request)
+                elif (
+                    len(request.all_token_ids)
+                    >= (len(canonical_hashes) + 1) * self.hash_block_size
+                ):
+                    canonical_hashes.extend(
+                        self.request_block_hasher(request, canonical_hashes)
+                    )
             except Exception as e:
                 logger.error(
                     f"request {request.request_id} hash error. "
@@ -2169,10 +2166,9 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             )
             logger.info_once(
                 "FAWA kv_consumer decode offload active: dump_wa=%s, "
-                "skip_wa_dump=%s, window_groups=%s, decode_dump_step_interval=%s, "
+                "window_groups=%s, decode_dump_step_interval=%s, "
                 "block_hash_cache_size=%s",
                 dump_wa,
-                getattr(self, "skip_wa_dump", False),
                 tuple(self.window_group_ids),
                 getattr(self, "decode_dump_step_interval", 1),
                 getattr(self, "block_hash_cache_size", 0),
@@ -2405,6 +2401,20 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             window_boundary_token_idx // group_meta.token_block_size
         ].tolist()
 
+    def _wa_tail_is_live(self, dump_end: int, computed_end_token: int) -> bool:
+        """Whether SlidingWindowManager still retains the oldest WA tail block of dump_end."""
+        min_wa_block = min(
+            (
+                self.group_metas[gid].token_block_size
+                for gid in self.window_group_ids
+                if self.group_metas[gid].tail_tokens > 0
+            ),
+            default=0,
+        )
+        if min_wa_block <= 0:
+            return True
+        return computed_end_token < dump_end * self.hash_block_size + min_wa_block - 1
+
     def _generate_dispatch_meta(
         self,
         req_meta: FAWARequestMeta,
@@ -2511,20 +2521,44 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         dump_block_keys: list[bytes] = []
         dump_vllm_block_ids: list[list[int]] = []
         is_decode_step = computed_start_token >= req_meta.num_token_ids
-        defer_wa_to_finish = (
-            use_decode_offload
-            and getattr(self, "decode_dump_state_on_finish_only", True)
-            and is_decode_step
-        )
-        step_dump_wa = getattr(req_meta, "dump_wa", True) and not defer_wa_to_finish
+        step_dump_wa = getattr(req_meta, "dump_wa", True)
+        step_dump_wa_tail_only = False
         if dump_end > dump_start:
+            if step_dump_wa and is_decode_step and self.window_group_ids:
+                # Dump one WA tail alongside each completed FA decode block while
+                # the sliding window is still live (before SlidingWindowManager
+                # evicts the oldest tail block ahead of request_finished).
+                if not self._wa_tail_is_live(dump_end, computed_end_token):
+                    step_dump_wa = False
+                else:
+                    step_dump_wa_tail_only = True
             dump_block_keys = req_meta.ucm_block_ids[dump_start:dump_end]
             window_boundary_token_idx = (
                 np.arange(dump_start + 1, dump_end + 1) * self.hash_block_size - 1
             )
+            wa_slices: dict[int, list[int]] = {}
+            if step_dump_wa and self.window_group_ids:
+                for group_id in self.window_group_ids:
+                    sliced = self._slice_group_block_ids(
+                        group_id,
+                        all_group_block_ids[group_id],
+                        window_boundary_token_idx,
+                        fetch_wa_block_wise=(
+                            self.wa_dump_block_wise and not step_dump_wa_tail_only
+                        ),
+                    )
+                    if self.group_metas[group_id].tail_tokens > 0 and (
+                        not sliced or any(bid == 0 for bid in sliced)
+                    ):
+                        step_dump_wa = False
+                        wa_slices.clear()
+                        break
+                    wa_slices[group_id] = sliced
             for group_id, group_block_ids in enumerate(all_group_block_ids):
-                if not step_dump_wa and group_id in self.window_group_ids:
-                    dump_vllm_block_ids.append([])
+                if group_id in self.window_group_ids:
+                    dump_vllm_block_ids.append(
+                        wa_slices[group_id] if step_dump_wa else []
+                    )
                     continue
                 dump_vllm_block_ids.append(
                     self._slice_group_block_ids(
@@ -2548,6 +2582,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             dump_hash_end=dump_end,
             dump_vllm_block_ids=tuple(dump_vllm_block_ids),
             dump_wa=step_dump_wa,
+            dump_wa_tail_only=step_dump_wa and step_dump_wa_tail_only,
         )
 
     def build_connector_meta(
@@ -2741,6 +2776,26 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         if already_async:
             self._async_dump_req_ids.discard(request.request_id)
 
+        kv_transfer_params: Optional[dict[str, object]] = None
+        if not getattr(self, "_is_kv_consumer", False):
+            req_kv_params = getattr(request, "kv_transfer_params", None)
+            if isinstance(req_kv_params, dict) and req_kv_params.get(
+                "do_remote_decode"
+            ):
+                req_meta_for_handoff = self.requests_meta.get(request.request_id)
+                handoff = (
+                    build_prompt_hash_transfer_params(
+                        request,
+                        req_meta_for_handoff.ucm_block_ids,
+                        self.hash_block_size,
+                        getattr(self, "request_hasher", None),
+                    )
+                    if req_meta_for_handoff is not None
+                    else None
+                )
+                kv_transfer_params = dict(handoff) if handoff is not None else {}
+                kv_transfer_params["ucm_dump_wa"] = bool(self.window_group_ids)
+
         if getattr(self, "use_decode_offload", False):
             req_meta = self.requests_meta.get(request.request_id)
             if req_meta is not None and req_meta.request is not None:
@@ -2773,14 +2828,14 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                 wa_on_finish_only = getattr(
                     self, "decode_dump_state_on_finish_only", True
                 )
+                wa_min_block = max(
+                    req_meta.total_hit_block_num,
+                    getattr(req_meta, "last_wa_dump_block", 0),
+                )
                 need_final_wa = (
                     bool(self.window_group_ids)
                     and getattr(req_meta, "dump_wa", True)
-                    and dump_end
-                    > max(
-                        req_meta.total_hit_block_num,
-                        getattr(req_meta, "last_wa_dump_block", 0),
-                    )
+                    and dump_end > wa_min_block
                 )
                 if has_fa_dump or need_final_wa:
                     dispatch_start = dump_start if has_fa_dump else dump_end - 1
@@ -2900,12 +2955,12 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                                     and use_wa_tail_only,
                                 ),
                             )
-                            return True, None
+                            return True, kv_transfer_params
 
         if already_async:
             self._queue_final_dump_dispatch(request.request_id)
-            return True, None
-        return False, None
+            return True, kv_transfer_params
+        return False, kv_transfer_params
 
     def _submit_load_task(
         self,

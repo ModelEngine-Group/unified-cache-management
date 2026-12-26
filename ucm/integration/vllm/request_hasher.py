@@ -5,7 +5,7 @@ import hashlib
 import inspect
 import pickle
 import textwrap
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -310,4 +310,84 @@ class RequestHasher:
         return hash_request
 
 
-__all__ = ["RequestHashError", "RequestHasher"]
+def build_prompt_hash_transfer_params(
+    request: Any,
+    block_hashes: Sequence[bytes],
+    block_size: int,
+    request_hasher: RequestHasher | None,
+) -> dict[str, object] | None:
+    """Export the last prompt block hash for PD remote decode handoff."""
+    kv_params = getattr(request, "kv_transfer_params", None)
+    if not isinstance(kv_params, dict) or not kv_params.get("do_remote_decode"):
+        return None
+    if block_size <= 0:
+        return None
+    if getattr(request_hasher, "num_hash_lookahead_tokens", 0) != 0:
+        return None
+    prompt_tokens = getattr(request, "num_prompt_tokens", None)
+    if prompt_tokens is None:
+        prompt_tokens = getattr(request, "num_tokens", 0)
+    prompt_full_blocks = prompt_tokens // block_size
+    if prompt_full_blocks <= 0 or len(block_hashes) < prompt_full_blocks:
+        return None
+    last_hash = block_hashes[prompt_full_blocks - 1]
+    if not isinstance(last_hash, (bytes, bytearray)) or not last_hash:
+        return None
+    return {
+        "ucm_prompt_last_hash": bytes(last_hash).hex(),
+        "ucm_prompt_num_blocks": prompt_full_blocks,
+        "ucm_hash_block_size": block_size,
+        "ucm_hash_algo": getattr(request_hasher, "block_hash_algo", None),
+    }
+
+
+def restore_prompt_hashes_from_transfer_params(
+    request: Any,
+    block_size: int,
+    request_hasher: RequestHasher | None,
+) -> list[bytes] | None:
+    """Reconstruct a prompt-prefix hash list from P-side kv_transfer_params.
+
+    Only the tail hash is needed to continue the decode block hash chain on D;
+    earlier prompt slots are never dumped on D and stay empty placeholders.
+    """
+    if block_size <= 0:
+        return None
+    if getattr(request_hasher, "num_hash_lookahead_tokens", 0) != 0:
+        return None
+    kv_params = getattr(request, "kv_transfer_params", None)
+    if not isinstance(kv_params, dict):
+        return None
+    if kv_params.get("ucm_hash_block_size") != block_size:
+        return None
+    if kv_params.get("ucm_hash_algo") != getattr(
+        request_hasher, "block_hash_algo", None
+    ):
+        return None
+    prompt_tokens = getattr(request, "num_prompt_tokens", None)
+    if prompt_tokens is None:
+        prompt_tokens = getattr(request, "num_tokens", 0)
+    prompt_full_blocks = prompt_tokens // block_size
+    if (
+        prompt_full_blocks <= 0
+        or kv_params.get("ucm_prompt_num_blocks") != prompt_full_blocks
+    ):
+        return None
+    raw_hex = kv_params.get("ucm_prompt_last_hash")
+    if not isinstance(raw_hex, str) or not raw_hex:
+        return None
+    try:
+        last_hash = bytes.fromhex(raw_hex)
+    except ValueError:
+        return None
+    if not last_hash:
+        return None
+    return [b""] * (prompt_full_blocks - 1) + [last_hash]
+
+
+__all__ = [
+    "RequestHashError",
+    "RequestHasher",
+    "build_prompt_hash_transfer_params",
+    "restore_prompt_hashes_from_transfer_params",
+]
