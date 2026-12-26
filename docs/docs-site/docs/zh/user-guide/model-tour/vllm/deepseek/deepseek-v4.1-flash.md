@@ -442,6 +442,7 @@ EOF
 - `Cache|Posix` 通过主机内存传输 KV 数据，并将其持久化到 `/data/ucm/cache`。
 - `posix_capacity_gb: 10240` 设置 UCM 可使用的文件系统容量（GiB），预计 KV 缓存用量达到约 70% 时开始垃圾回收。
 - `posix_io_engine: "psync"` 使用同步 I/O 引擎，`posix_data_trans_concurrency: 32` 限制并发传输任务数。
+- 若使用 PCP8 拉起服务，请在 `ucm_connector_config` 中添加 `cache_rank_capacity_gb: 20`，避免 A5 默认值（`40 GiB/卡`）在 PCP8 下触发主机内存注册失败。
 
 参数定义见[配置参数](../../../../reference/config-parameters.md)。
 
@@ -467,6 +468,7 @@ EOF
 - `Cache|Posix` 通过主机内存传输 KV 数据，并将其持久化到 `/data/ucm/cache`。
 - `posix_capacity_gb: 10240` 设置 UCM 可使用的文件系统容量（GiB）；预计 KV 缓存用量达到约 70% 时开始垃圾回收。
 - `posix_io_engine: "psync"` 使用同步 I/O 引擎，`posix_data_trans_concurrency: 32` 限制并发 Posix 传输任务数。
+- 若使用 PCP8 拉起服务，请在 `ucm_connector_config` 中添加 `cache_rank_capacity_gb: 20`，避免 A5 默认值（`40 GiB/卡`）在 PCP8 下触发主机内存注册失败。
 
 参数定义见[配置参数](../../../../reference/config-parameters.md)。
 
@@ -488,6 +490,8 @@ ucm_connectors:
       posix_data_trans_concurrency: 32
 EOF
 ```
+
+- 若使用 PCP8 拉起服务，请在 `ucm_connector_config` 中添加 `cache_rank_capacity_gb: 20`，避免 A5 默认值（`40 GiB/卡`）在 PCP8 下触发主机内存注册失败。
 
 </div>
 
