@@ -113,7 +113,7 @@ vLLM 与 SGLang Direct Linker 检测到旧键 `cache_buffer_capacity_gb` 时，�
 
 - **vLLM**：每个 Store 的本机预算等于单卡预算乘以该域的本机 worker 数（支持 DP、PP、Dense 和 MoE）。启用 FA/WA 双 Store 时由两者分摊单卡预算，奇数时 FA 多分 1 GiB（例如每卡 `15 GiB` 时，FA 分到 `8 GiB`，WA 分到 `7 GiB`）。
 - **SGLang Direct Linker**：按单卡预算乘以本域本机 rank 数计算总预算，多 Store 时自动按各 Store 的需求与大小分配；容量低于估算需求时仅告警不阻塞启动。SGLang HiCache、纯 `Posix` 和自定义后端不受此配置影响。
-- **容量调优**：设备默认值按单 DP 多 TP/PCP 场景设定。多 DP 部署下如需更大的主机缓存，可适当调高 `cache_rank_capacity_gb` 超过默认值；若部分环境使用默认值时出现 `memfd host register failed`，可参考报错日志中的估算值，在 `recommended minimum` 与默认值之间逐步调小并重试（或预留 HugeTLB 巨页）。
+- **容量调优**：设备默认值按单 DP 多 TP/PCP 场景设定。多 DP 部署下如需更大的主机缓存，可适当调高 `cache_rank_capacity_gb` 超过默认值；若部分环境使用默认值时出现 `memfd host register failed`，可参考报错日志中的估算值，在 `recommended minimum` 与默认值之间逐步调小并重试（或预留 HugeTLB 大页）。
 
 ## Posix 容量回收
 
