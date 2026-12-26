@@ -6,7 +6,10 @@ import importlib
 import importlib.metadata
 import os
 
-from ucm.integration.sglang.patch.cache_match_logging import install_cache_match_logging
+from ucm.integration.sglang.patch.cache_logging import (
+    install_cache_match_logging,
+    install_hicache_logging,
+)
 from ucm.logger import init_logger
 
 logger = init_logger(__name__)
@@ -69,6 +72,8 @@ def apply_all_patches() -> None:
         raise RuntimeError(
             f"SGLang version mismatch: expected {expected}, installed {version}."
         )
+    # HiCache predates the external linker and does not require its backports.
+    install_hicache_logging(version)
     if _has_native_external_linker():
         logger.info(
             "SGLang %s has native out-of-tree linker support; "
@@ -80,8 +85,8 @@ def apply_all_patches() -> None:
     package_suffix = patch_package_for(version)
     if package_suffix is None:
         logger.warning(
-            "No UCM compatibility patch or native external linker support for "
-            "SGLang %s; skipping UCM patch. Existing SGLang backends remain available.",
+            "No UCM linker patch or native external linker support for "
+            "SGLang %s; skipping linker patches.",
             version,
         )
         return
