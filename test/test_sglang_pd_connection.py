@@ -243,15 +243,15 @@ class UcmPDTest(unittest.TestCase):
             b"KV_DONE", room, {"chunk": 1, "start": 1, "keys": ["b"]}, [b"aux"]
         )
         loads[0][1].set_result(True)
-        self.assertEqual(mgr.poll_decode(room), poll.WaitingForInput)
+        self.assertEqual(mgr._poll_decode(room), poll.WaitingForInput)
         mgr._handle_decode(
             b"KV_CHUNK_READY", room, {"chunk": 0, "start": 0, "keys": ["a"]}, []
         )
-        self.assertEqual(mgr.poll_decode(room), poll.WaitingForInput)
+        self.assertEqual(mgr._poll_decode(room), poll.WaitingForInput)
         self.assertEqual(loads[0][0].device_indices[0], 64)
         self.assertEqual(metadata, [(0, [b"aux"])])
         loads[1][1].set_result(True)
-        self.assertEqual(mgr.poll_decode(room), poll.Success)
+        self.assertEqual(mgr._poll_decode(room), poll.Success)
 
     def test_abort_cancels_queued_io_and_releases_once_done(self):
         mgr, room = self.manager, self.room
@@ -259,7 +259,7 @@ class UcmPDTest(unittest.TestCase):
         running, queued = Future(), Future()
         running.set_running_or_notify_cancel()
         state.chunks = {0: running, 1: queued}
-        mgr.abort_decode(room, "test")
+        mgr._abort_decode(room, "test")
         self.assertTrue(queued.cancelled())
         self.assertFalse(mgr.is_abort_release_safe(room, 0))
         running.set_result(False)
@@ -270,9 +270,9 @@ class UcmPDTest(unittest.TestCase):
         tail = Future()
         chunk = pd._OffloadChunk(0, ["tail"], None, tail, True, 0)
         state = pd._PrefillRoom(chunks=[chunk], aborted=True)
-        self.assertEqual(mgr.poll_prefill(room, state), poll.Transferring)
+        self.assertEqual(mgr._poll_prefill(room, state), poll.Transferring)
         tail.set_result(False)
-        self.assertEqual(mgr.poll_prefill(room, state), poll.Failed)
+        self.assertEqual(mgr._poll_prefill(room, state), poll.Failed)
         self.assertEqual(mgr.check_status(room), poll.Failed)
 
     def _make_manager_init_args(self, *, sources=None, pools=None, state_types=()):
@@ -619,10 +619,10 @@ class UcmPDTest(unittest.TestCase):
         self.assertEqual(tree0, [([20], 20, False)])
         self.assertEqual(tree1, [([20], 20, False)])
         self.assertEqual(
-            mgr0.poll_prefill(self.room, mgr0.prefill_rooms[self.room]), poll.Success
+            mgr0._poll_prefill(self.room, mgr0.prefill_rooms[self.room]), poll.Success
         )
         self.assertEqual(
-            mgr1.poll_prefill(self.room, mgr1.prefill_rooms[self.room]), poll.Success
+            mgr1._poll_prefill(self.room, mgr1.prefill_rooms[self.room]), poll.Success
         )
         self.assertEqual(len(sent0), 1)
         self.assertEqual(sent0[0][1], b"KV_DONE")
@@ -644,7 +644,7 @@ class UcmPDTest(unittest.TestCase):
 
         # Rank 0 holds Transferring until the enqueued tail completes.
         self.assertEqual(
-            mgr0.poll_prefill(self.room, mgr0.prefill_rooms[self.room]),
+            mgr0._poll_prefill(self.room, mgr0.prefill_rooms[self.room]),
             poll.Transferring,
         )
 
@@ -652,10 +652,10 @@ class UcmPDTest(unittest.TestCase):
         self._settle_pair(mgr0, w0, mgr1, w1, 1)
 
         self.assertEqual(
-            mgr0.poll_prefill(self.room, mgr0.prefill_rooms[self.room]), poll.Failed
+            mgr0._poll_prefill(self.room, mgr0.prefill_rooms[self.room]), poll.Failed
         )
         self.assertEqual(
-            mgr1.poll_prefill(self.room, mgr1.prefill_rooms[self.room]), poll.Success
+            mgr1._poll_prefill(self.room, mgr1.prefill_rooms[self.room]), poll.Success
         )
         self.assertEqual(w0.pending_offloads, [])
         self.assertEqual(w1.pending_offloads, [])
@@ -686,7 +686,7 @@ class UcmPDTest(unittest.TestCase):
         self.assertEqual(len(w0.pending_offloads), 1)
         self.assertEqual(len(w1.pending_offloads), 1)
         self.assertEqual(
-            mgr0.poll_prefill(self.room, mgr0.prefill_rooms[self.room]),
+            mgr0._poll_prefill(self.room, mgr0.prefill_rooms[self.room]),
             poll.Transferring,
         )
 
@@ -694,10 +694,10 @@ class UcmPDTest(unittest.TestCase):
         self._settle_pair(mgr0, w0, mgr1, w1, 1)
 
         self.assertEqual(
-            mgr0.poll_prefill(self.room, mgr0.prefill_rooms[self.room]), poll.Failed
+            mgr0._poll_prefill(self.room, mgr0.prefill_rooms[self.room]), poll.Failed
         )
         self.assertEqual(
-            mgr1.poll_prefill(self.room, mgr1.prefill_rooms[self.room]), poll.Success
+            mgr1._poll_prefill(self.room, mgr1.prefill_rooms[self.room]), poll.Success
         )
         self.assertEqual(w0.pending_offloads, [])
         self.assertEqual(w1.pending_offloads, [])
@@ -730,10 +730,10 @@ class UcmPDTest(unittest.TestCase):
         sender1.send([0, 1], num_kv_tokens=65)
 
         # Monotonic update_status keeps dummy CP rank status at Success, while
-        # poll_prefill() explicitly holds Transferring until the tail settles.
+        # _poll_prefill() explicitly holds Transferring until the tail settles.
         self.assertEqual(mgr1.check_status(self.room), poll.Success)
         self.assertEqual(
-            mgr1.poll_prefill(self.room, mgr1.prefill_rooms[self.room]),
+            mgr1._poll_prefill(self.room, mgr1.prefill_rooms[self.room]),
             poll.Transferring,
         )
         self.assertEqual(len(w0.pending_offloads), 1)
@@ -743,10 +743,10 @@ class UcmPDTest(unittest.TestCase):
         self._settle_pair(mgr0, w0, mgr1, w1, 1)
 
         self.assertEqual(
-            mgr0.poll_prefill(self.room, mgr0.prefill_rooms[self.room]), poll.Success
+            mgr0._poll_prefill(self.room, mgr0.prefill_rooms[self.room]), poll.Success
         )
         self.assertEqual(
-            mgr1.poll_prefill(self.room, mgr1.prefill_rooms[self.room]), poll.Success
+            mgr1._poll_prefill(self.room, mgr1.prefill_rooms[self.room]), poll.Success
         )
         self.assertEqual(len(sent0), 1)
         self.assertEqual(sent0[0][1], b"KV_DONE")
@@ -777,9 +777,9 @@ class UcmPDTest(unittest.TestCase):
 
         state.chunks[(0, 0)] = _RacingFailFuture()
         # First poll sees done() == False and must NOT re-check done() as Success.
-        self.assertEqual(mgr.poll_decode(room), poll.WaitingForInput)
+        self.assertEqual(mgr._poll_decode(room), poll.WaitingForInput)
         # Second poll sees done() == True, inspects result() == False, and fails.
-        self.assertEqual(mgr.poll_decode(room), poll.Failed)
+        self.assertEqual(mgr._poll_decode(room), poll.Failed)
 
     def test_tail_enqueue_failure_raises_instead_of_silently_drifting_fifo(self):
         mgr, sender, *_ = self._make_prefill_sender(
@@ -931,7 +931,7 @@ class UcmPDTest(unittest.TestCase):
         self.assertEqual(len(submitted), 1)
         self.assertEqual(waits, [(pool_name.KV, ["h0"])])
         state = mgr.prefill_rooms[self.room]
-        self.assertEqual(mgr.poll_prefill(self.room, state), poll.Success)
+        self.assertEqual(mgr._poll_prefill(self.room, state), poll.Success)
         self.assertEqual(sent[0][3]["swa_keys"], ["pd_tmp_1_swa_tail"])
 
     def test_abort_detaches_shared_state_writes_and_drains_tail(self):
@@ -943,9 +943,9 @@ class UcmPDTest(unittest.TestCase):
         room.cancel_handoff()
         self.assertFalse(chunk.state_futures)
         self.assertFalse(shared.done())
-        self.assertEqual(self.manager.poll_prefill(self.room, room), poll.Transferring)
+        self.assertEqual(self.manager._poll_prefill(self.room, room), poll.Transferring)
         tail.set_result(True)
-        self.assertEqual(self.manager.poll_prefill(self.room, room), poll.Failed)
+        self.assertEqual(self.manager._poll_prefill(self.room, room), poll.Failed)
 
     def test_tail_offload_follows_cache_and_holds_failed_bootstrap(self):
         class TransferBackend(enum.Enum):
@@ -1079,10 +1079,10 @@ class UcmPDTest(unittest.TestCase):
         self.assertIsNone(state.tail_offload_future)
         self.assertEqual(len(submitted), 1)
         self.assertIs(state.chunks[0].tail, future)
-        self.assertEqual(mgr.poll_prefill(self.room, state), poll.Transferring)
+        self.assertEqual(mgr._poll_prefill(self.room, state), poll.Transferring)
         self.assertFalse(sent)
         future.set_result(True)
-        self.assertEqual(mgr.poll_prefill(self.room, state), poll.Success)
+        self.assertEqual(mgr._poll_prefill(self.room, state), poll.Success)
         self.assertEqual(len(sent), 1)
 
     def test_swa_full_page_wait_and_tail_offload_prefetch_roundtrip(self):
@@ -1121,12 +1121,12 @@ class UcmPDTest(unittest.TestCase):
 
         # Holds Transferring while SWA full-page write confirmation is pending.
         self.assertEqual(
-            mgr.poll_prefill(self.room, mgr.prefill_rooms[self.room]),
+            mgr._poll_prefill(self.room, mgr.prefill_rooms[self.room]),
             poll.Transferring,
         )
         swa_full_future.set_result(True)
         self.assertEqual(
-            mgr.poll_prefill(self.room, mgr.prefill_rooms[self.room]), poll.Success
+            mgr._poll_prefill(self.room, mgr.prefill_rooms[self.room]), poll.Success
         )
         _, kind, _, payload, _ = sent[0]
         self.assertEqual(kind, b"KV_DONE")
@@ -1152,7 +1152,7 @@ class UcmPDTest(unittest.TestCase):
         self.assertEqual(len(prefetched), 1)
         self.assertEqual([t.name for t in prefetched[0]], [pool_name.KV, pool_name.SWA])
         self.assertEqual(prefetched[0][1].device_indices[0], 640)
-        self.assertEqual(decode_mgr.poll_decode(self.room), poll.Success)
+        self.assertEqual(decode_mgr._poll_decode(self.room), poll.Success)
 
     def test_decode_rejects_mismatched_swa_payload(self):
         mgr, room = self.manager, self.room
@@ -1210,14 +1210,14 @@ class UcmPDTest(unittest.TestCase):
         self.assertEqual(len(offload_calls), 2)
         wrapper.commit_completed_offloads([True])
         self.assertEqual(
-            mgr.poll_prefill(self.room, mgr.prefill_rooms[self.room]),
+            mgr._poll_prefill(self.room, mgr.prefill_rooms[self.room]),
             poll.Transferring,
         )
         self.assertEqual(sent, [])
 
         wrapper.commit_completed_offloads([True])
         self.assertEqual(
-            mgr.poll_prefill(self.room, mgr.prefill_rooms[self.room]), poll.Success
+            mgr._poll_prefill(self.room, mgr.prefill_rooms[self.room]), poll.Success
         )
         _, kind, _, payload, _ = sent[0]
         self.assertEqual(kind, b"KV_DONE")
@@ -1236,7 +1236,7 @@ class UcmPDTest(unittest.TestCase):
         sender._prepare_send_indices = lambda kv: (kv, slice(0, 1), False, False)
         sender.send([2], state_indices=None, num_kv_tokens=64)
         self.assertEqual(
-            mgr.poll_prefill(self.room, mgr.prefill_rooms[self.room]),
+            mgr._poll_prefill(self.room, mgr.prefill_rooms[self.room]),
             poll.Transferring,
         )
         _, kind0, _, payload0, _ = sent[0]
@@ -1261,7 +1261,7 @@ class UcmPDTest(unittest.TestCase):
             ],
         )
         self.assertEqual(
-            mgr.poll_prefill(self.room, mgr.prefill_rooms[self.room]), poll.Success
+            mgr._poll_prefill(self.room, mgr.prefill_rooms[self.room]), poll.Success
         )
         _, kind1, _, payload1, _ = sent[1]
         self.assertEqual(kind1, b"KV_DONE")
@@ -1331,7 +1331,7 @@ class UcmPDTest(unittest.TestCase):
             prefill_mgr._handle_prefill(
                 b"HANDSHAKE", 3, dict(sent_messages[0][3], layer_range=[22, 42])
             )
-        prefill_mgr.abort_prefill(3, "layer mismatch")
+        prefill_mgr._abort_prefill(3, "layer mismatch")
         self.assertEqual(
             (aborts_sent[0][0], aborts_sent[0][1]), (("127.0.0.1", 7001), b"ABORT")
         )
@@ -1398,10 +1398,10 @@ class UcmPDTest(unittest.TestCase):
         sender1.send([10, 11, 12], num_kv_tokens=160)
         self.assertEqual((len(sub0), len(sub1)), (1, 1))
         self.assertEqual(
-            mgr0.poll_prefill(self.room, mgr0.prefill_rooms[self.room]), poll.Success
+            mgr0._poll_prefill(self.room, mgr0.prefill_rooms[self.room]), poll.Success
         )
         self.assertEqual(
-            mgr1.poll_prefill(self.room, mgr1.prefill_rooms[self.room]), poll.Success
+            mgr1._poll_prefill(self.room, mgr1.prefill_rooms[self.room]), poll.Success
         )
         _, kind0, _, payload0, aux0 = sent0[0]
         _, kind1, _, payload1, aux1 = sent1[0]
@@ -1429,11 +1429,11 @@ class UcmPDTest(unittest.TestCase):
         )
         decode_mgr._handle_decode(kind1, self.room, payload1, aux1)
         self.assertEqual(aux_writes, [])
-        self.assertEqual(decode_mgr.poll_decode(self.room), poll.WaitingForInput)
+        self.assertEqual(decode_mgr._poll_decode(self.room), poll.WaitingForInput)
 
         decode_mgr._handle_decode(kind0, self.room, payload0, aux0)
         self.assertEqual(aux_writes, [(0, [b"ok"])])
-        self.assertEqual(decode_mgr.poll_decode(self.room), poll.Success)
+        self.assertEqual(decode_mgr._poll_decode(self.room), poll.Success)
         self.assertEqual(len(prefetched), 2)
 
         # Receiver with MLA and multiple target_cp_ranks subscribes to every CP owner.
@@ -1550,11 +1550,11 @@ class UcmPDTest(unittest.TestCase):
             self._offload_tail(sender, 96, 11)
             sender.send([10, 11], num_kv_tokens=96)
             self.assertEqual(
-                mgr.poll_prefill(self.room, mgr.prefill_rooms[self.room]), poll.Success
+                mgr._poll_prefill(self.room, mgr.prefill_rooms[self.room]), poll.Success
             )
             _, kind, _, payload, aux = sent[0]
             decode_mgr._handle_decode(kind, self.room, payload, aux)
-        self.assertEqual(decode_mgr.poll_decode(self.room), poll.Success)
+        self.assertEqual(decode_mgr._poll_decode(self.room), poll.Success)
 
         # R4: CP0 missing aux or non-CP0 sending aux must be rejected.
         bad_mgr = object.__new__(pd.UcmKVManager)
@@ -1579,7 +1579,7 @@ class UcmPDTest(unittest.TestCase):
                 [b"ok"],
             )
 
-    def test_aborted_room_cancels_and_holds_early_tail_future_before_send(self):
+    def test_aborted_room_cancels_and_holds_tail_offload_future_before_send(self):
         tail_future = Future()
         tail_future.set_running_or_notify_cancel()
         cancelled = []
@@ -1603,17 +1603,17 @@ class UcmPDTest(unittest.TestCase):
         mgr.failure_records = {}
         mgr.request_status[self.room] = poll.Bootstrapping
         self._offload_tail(sender, 96, 11)
-        mgr.abort_prefill(self.room, "Decode aborted early")
+        mgr._abort_prefill(self.room, "Decode aborted early")
         self.assertEqual(cancelled, [True])
-        # poll_prefill holds Bootstrapping without prematurely flipping status to Failed.
+        # _poll_prefill holds Bootstrapping without prematurely flipping status to Failed.
         self.assertEqual(
-            mgr.poll_prefill(self.room, mgr.prefill_rooms[self.room]),
+            mgr._poll_prefill(self.room, mgr.prefill_rooms[self.room]),
             poll.Bootstrapping,
         )
         self.assertEqual(mgr.request_status[self.room], poll.Bootstrapping)
         tail_future.set_result(False)
         self.assertEqual(
-            mgr.poll_prefill(self.room, mgr.prefill_rooms[self.room]),
+            mgr._poll_prefill(self.room, mgr.prefill_rooms[self.room]),
             poll.Failed,
         )
         self.assertEqual(mgr.request_status[self.room], poll.Failed)

@@ -69,10 +69,14 @@ def _extract_state_pages(sources, state_indices):
     return pages
 
 
-def _get_tail_bases(allocator, raw, sources):
-    bases = {PoolName.KV: allocator.translate_kv_indices_for_transfer(raw)}
+def _get_tail_bases(allocator, tail_start_indices, sources):
+    bases = {
+        PoolName.KV: allocator.translate_kv_indices_for_transfer(tail_start_indices)
+    }
     if PoolName.SWA in sources:
-        bases[PoolName.SWA] = allocator.translate_swa_indices_for_transfer(raw)
+        bases[PoolName.SWA] = allocator.translate_swa_indices_for_transfer(
+            tail_start_indices
+        )
     return bases
 
 
@@ -96,12 +100,12 @@ def maybe_offload_tail(scheduler, req) -> None:
     if state.tail_offload_future is not None:
         return
     start = end - end % page_size
-    raw = scheduler.req_to_token_pool.req_to_token[
+    tail_start_indices = scheduler.req_to_token_pool.req_to_token[
         req.kv.req_pool_idx, start : start + 1
     ]
     allocator = scheduler.token_to_kv_pool_allocator
     # Keep the page base on device to avoid a host synchronization.
-    bases = _get_tail_bases(allocator, raw, mgr.state_sources)
+    bases = _get_tail_bases(allocator, tail_start_indices, mgr.state_sources)
     offsets = torch.arange(page_size, device=mgr.kv_args.device)
     transfers = [
         PoolTransfer(pool, device_indices=offsets + base, keys=[_tail_key(room, pool)])
@@ -300,13 +304,13 @@ class UcmKVManager(CommonKVManager):
                 reason = f"UCM PD control handling failed: {error}"
                 logger.exception("%s room=%s", reason, room_id)
                 if self.disaggregation_mode == DisaggregationMode.PREFILL:
-                    self.abort_prefill(room_id, reason)
+                    self._abort_prefill(room_id, reason)
                 elif room_id in self.decode_rooms:
-                    self.abort_decode(room_id, reason)
+                    self._abort_decode(room_id, reason)
 
     def _handle_prefill(self, kind, room, message):
         if kind == b"ABORT":
-            self.abort_prefill(room, message.get("reason") or "Decode aborted UCM PD")
+            self._abort_prefill(room, message.get("reason") or "Decode aborted UCM PD")
             return
         if kind != b"HANDSHAKE":
             return
@@ -352,7 +356,7 @@ class UcmKVManager(CommonKVManager):
         if state is None:
             return
         if kind == b"ABORT":
-            self.abort_decode(room, message.get("reason") or "Prefill aborted UCM PD")
+            self._abort_decode(room, message.get("reason") or "Prefill aborted UCM PD")
             return
         if state.aborted or kind not in (b"KV_CHUNK_READY", b"KV_DONE"):
             return
@@ -415,7 +419,7 @@ class UcmKVManager(CommonKVManager):
                     f"room={room} chunk={chunk_key}: {error}"
                 )
                 logger.exception("%s", reason)
-                self.abort_decode(room, reason)
+                self._abort_decode(room, reason)
                 return
         else:
             future = Future()
@@ -466,7 +470,7 @@ class UcmKVManager(CommonKVManager):
         with self.failure_lock:
             return self.failure_records.setdefault(bootstrap_room, failure_reason)
 
-    def abort_prefill(self, room, reason):
+    def _abort_prefill(self, room, reason):
         state = self.prefill_rooms.get(room)
         if state is None or state.aborted:
             return
@@ -509,7 +513,7 @@ class UcmKVManager(CommonKVManager):
             if is_last_chunk
             else {}
         )
-        chunk = len(state.chunks)
+        chunk_id = len(state.chunks)
         has_tail = tail_page is not None
         owns_tail_key = has_tail and index_slice.start <= tail_page < index_slice.stop
         entry = None
@@ -550,7 +554,7 @@ class UcmKVManager(CommonKVManager):
         full_count = len(kv_indices) - int(owns_tail_key)
         keys = page_hashes[offset : offset + full_count]
         if len(keys) != full_count:
-            self.abort_prefill(room, "Missing UCM PD content hashes")
+            self._abort_prefill(room, "Missing UCM PD content hashes")
             return
         if entry is None:
             entry = _OffloadChunk(
@@ -564,7 +568,7 @@ class UcmKVManager(CommonKVManager):
             for pool, pages in state_pages.items():
                 count = len(pages) - int(has_tail)
                 if count > len(page_hashes):
-                    self.abort_prefill(
+                    self._abort_prefill(
                         room, f"Missing UCM PD {pool.value} content hashes"
                     )
                     return
@@ -581,16 +585,16 @@ class UcmKVManager(CommonKVManager):
         except Exception as error:
             reason = (
                 f"UCM PD Prefill PC full-page confirmation submission failed "
-                f"room={room} chunk={chunk}: {error}"
+                f"room={room} chunk={chunk_id}: {error}"
             )
             logger.exception("%s", reason)
-            self.abort_prefill(room, reason)
+            self._abort_prefill(room, reason)
             return
         if not has_tail:
             state.chunks.append(entry)
         self.update_status(room, KVPoll.Transferring)
 
-    def poll_prefill(self, room, state):
+    def _poll_prefill(self, room, state):
         if state.aborted:
             future = state.tail_offload_future
             if future is not None and not future.done():
@@ -646,21 +650,21 @@ class UcmKVManager(CommonKVManager):
                     f"room={room} chunk={state.published}: {error}"
                 )
                 logger.exception("%s", reason)
-                self.abort_prefill(room, reason)
-                return self.poll_prefill(room, state)
+                self._abort_prefill(room, reason)
+                return self._poll_prefill(room, state)
             state.published += 1
             if chunk.last:
                 self.update_status(room, KVPoll.Success)
         return self.check_status(room)
 
-    def abort_decode(self, room, reason):
+    def _abort_decode(self, room, reason):
         state = self.decode_rooms.get(room)
         if state is not None:
             state.cancel_handoff()
         self.record_failure(room, reason)
         self.update_status(room, KVPoll.Failed)
 
-    def poll_decode(self, room):
+    def _poll_decode(self, room):
         state = self.decode_rooms.get(room)
         status = self.check_status(room)
         if state is None or state.aborted or status == KVPoll.Failed:
@@ -676,7 +680,7 @@ class UcmKVManager(CommonKVManager):
             except Exception as error:
                 reason = f"UCM PD Decode shared-store read failed room={room} chunk={chunk}: {error}"
                 logger.exception("%s", reason)
-                self.abort_decode(room, reason)
+                self._abort_decode(room, reason)
                 return KVPoll.Failed
         if (
             not pending
@@ -691,7 +695,7 @@ class UcmKVManager(CommonKVManager):
             if set(state.chunks) != expected_keys or sum(
                 end - start for start, end in state.ranges.values()
             ) != len(state.slots):
-                self.abort_decode(room, "Incomplete UCM PD page coverage")
+                self._abort_decode(room, "Incomplete UCM PD page coverage")
             else:
                 self.update_status(room, KVPoll.Success)
         return self.check_status(room)
@@ -795,25 +799,25 @@ class UcmKVSender(_UcmRequest, CommonKVSender):
         if status == KVPoll.Bootstrapping:
             state = mgr._accept_prefill(room)
             if state.aborted:
-                return mgr.poll_prefill(room, state)
+                return mgr._poll_prefill(room, state)
             timeout = self._check_bootstrap_timeout()
             return mgr.check_status(room) if timeout is None else timeout
         state = mgr.prefill_rooms.get(room)
-        return mgr.poll_prefill(room, state) if state is not None else status
+        return mgr._poll_prefill(room, state) if state is not None else status
 
     def poll_after_failure(self):
         """Drain local writes after a rank reports a failed transfer."""
         mgr, room = self.kv_mgr, self.bootstrap_room
-        mgr.abort_prefill(room, reason=None)
+        mgr._abort_prefill(room, reason=None)
         state = mgr.prefill_rooms.get(room)
         if state is None:
             return KVPoll.Failed
-        return mgr.poll_prefill(room, state)
+        return mgr._poll_prefill(room, state)
 
     def abort(self):
         mgr, room = self.kv_mgr, self.bootstrap_room
         mgr.prefill_rooms.setdefault(room, _PrefillRoom())
-        mgr.abort_prefill(room, "Prefill aborted UCM PD")
+        mgr._abort_prefill(room, "Prefill aborted UCM PD")
 
     def clear(self):
         self.kv_mgr.prefill_rooms.pop(self.bootstrap_room, None)
@@ -839,7 +843,7 @@ class UcmKVReceiver(_UcmRequest, CommonKVReceiver):
                 and info.attn_tp_size != self.kv_mgr.attn_tp_size
             )
         ):
-            self.kv_mgr.abort_decode(
+            self.kv_mgr._abort_decode(
                 self.bootstrap_room, "Unsupported UCM PD rank mapping"
             )
 
@@ -853,7 +857,7 @@ class UcmKVReceiver(_UcmRequest, CommonKVReceiver):
     ):
         mgr, room = self.kv_mgr, self.bootstrap_room
         if destination != KVTransferDestination.DEVICE or aux_index is None:
-            mgr.abort_decode(room, "UCM PD requires device KV and host metadata")
+            mgr._abort_decode(room, "UCM PD requires device KV and host metadata")
             return
         page_size = mgr.kv_args.page_size
         device = mgr.kv_args.device
@@ -901,14 +905,14 @@ class UcmKVReceiver(_UcmRequest, CommonKVReceiver):
                 mgr._send(peer, b"HANDSHAKE", room, handshake_payload)
         except Exception as error:
             logger.exception("UCM PD handshake failed for room %s", room)
-            mgr.abort_decode(room, str(error))
+            mgr._abort_decode(room, str(error))
 
     def poll(self):
         if self.conclude_state is not None:
             return self.conclude_state
         mgr, room = self.kv_mgr, self.bootstrap_room
         mgr._pump_control()
-        status = mgr.poll_decode(room)
+        status = mgr._poll_decode(room)
         if status not in (KVPoll.Success, KVPoll.Failed) and self.init_time is not None:
             timeout = self._check_waiting_timeout()
             return KVPoll.Transferring if timeout is None else timeout
