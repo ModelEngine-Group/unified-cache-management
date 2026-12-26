@@ -260,20 +260,15 @@ def test_missing_wrapper_skips_install(setup_patch, caplog):
 
 @pytest.fixture
 def hicache_hooks(caplog, monkeypatch, request):
-    class Batch:
+    class Batch(types.SimpleNamespace):
         def prepare_for_extend(self):
             return self.reqs
 
-    class Controller:
-        dp_rank = 2
-
+    class Controller(types.SimpleNamespace):
         def _page_transfer(self, operation):
             return operation.read()
 
     class Hybrid(Controller):
-        def _page_transfer(self, operation):
-            return super()._page_transfer(operation)
-
         def _storage_hit_query(self, operation, pp_rank=None):
             return operation.lookup(pp_rank)
 
@@ -288,12 +283,10 @@ def hicache_hooks(caplog, monkeypatch, request):
             HybridCacheController=Hybrid
         ),
     }
-
-    hooks = []
     mod = load_source(
         "ucm/integration/sglang/patch/cache_logging.py",
         sys=sys,
-        register_post_import_hook=lambda hook, path: hooks.append((hook, path)),
+        register_post_import_hook=lambda hook, path: hook(modules[path]),
     )
     caplog.set_level(logging.INFO, logger=mod.logger.name)
     module = load_source(
@@ -309,8 +302,6 @@ def hicache_hooks(caplog, monkeypatch, request):
     if version is not None:
         for _ in range(2):
             mod.install_hicache_logging(version)
-        for hook, path in hooks:
-            hook(modules[path])
 
     config = types.SimpleNamespace(
         tp_rank=0, tp_size=2, model_name="m", is_mla_model=False
@@ -318,11 +309,12 @@ def hicache_hooks(caplog, monkeypatch, request):
     pool = Mock(page_size=1)
     pool.get_page_buffer_meta.return_value = ([123, 456], [16, 16])
     connector = module.SglangUcmConnector(Mock(), pool, config, [])
-    controller = Hybrid()
-    controller.storage_config = config
-    controller.storage_backend = types.SimpleNamespace(connector=connector)
-    batch = Batch()
-    batch.tree_cache = types.SimpleNamespace(cache_controller=controller)
+    controller = Hybrid(
+        dp_rank=2,
+        storage_config=config,
+        storage_backend=types.SimpleNamespace(connector=connector),
+    )
+    batch = Batch(tree_cache=types.SimpleNamespace(cache_controller=controller))
     return version, controller, batch
 
 
@@ -402,63 +394,47 @@ def test_load_error_at_storage_boundary(hicache_hooks, caplog, stage, traceback)
     assert bool(caplog.records[0].exc_info) == traceback
 
 
-@pytest.mark.parametrize("layout", ["unregistered", "regular", "flattened"])
-def test_hybrid_preparation_failure_before_io(hicache_hooks, caplog, layout):
+@pytest.mark.parametrize(
+    "name, stage, message",
+    [
+        ("missing", "prepare", "Unregistered UCM hybrid pool: missing"),
+        ("swa", "prepare", "host indices"),
+        ("mamba", "prepare", "host indices"),
+        ("mamba", "wait", "wait"),
+        ("mamba", "restore", "restore"),
+    ],
+)
+def test_hicache_v2_load_failure(hicache_hooks, caplog, name, stage, message):
     _, controller, _ = hicache_hooks
     connector = controller.storage_backend.connector
-    if layout != "unregistered":
-        connector.pool_components["swa"] = [(Mock(), 16)]
-        connector.registered_pools["swa"] = types.SimpleNamespace(page_size=1)
-    if layout == "flattened":
-        connector.flattened_pools.add("swa")
-    transfer = types.SimpleNamespace(name="swa", keys=["k"], host_indices=[])
-    op = types.SimpleNamespace(
-        request_id="a", read=lambda: connector.batch_io_v2([transfer], False)
-    )
-    expected = (
-        "Unregistered UCM hybrid pool: swa"
-        if layout == "unregistered"
-        else "host indices"
-    )
-    with pytest.raises(ValueError, match=expected) as caught:
-        controller._page_transfer(op)
-    assert len(caplog.records) == 1
-    assert (
-        "[CacheLoad] load_failed request_id=a pool=swa stage=prepare"
-        in caplog.messages[0]
-    )
-    assert f"error={caught.value!r}" in caplog.messages[0]
-    assert not caplog.records[0].exc_info
-
-
-@pytest.mark.parametrize("stage", ["wait", "restore"])
-def test_flattened_load_only_restores_completed_pages(hicache_hooks, caplog, stage):
-    _, controller, _ = hicache_hooks
-    connector = controller.storage_backend.connector
-    pool = Mock(page_size=1)
-    page = pool.get_dummy_flat_data_page.return_value
-    page.numel.return_value = 4
-    page.element_size.return_value = 4
-    store = Mock()
-    connector.registered_pools["mamba"] = pool
-    connector.pool_components["mamba"] = [(store, 16)]
+    pool, store = connector.mem_pool_host, connector.store
+    if name != "missing":
+        connector.registered_pools[name] = pool
+        connector.pool_components[name] = [(store, 16)]
     connector.flattened_pools.add("mamba")
-    transfer = types.SimpleNamespace(
-        name="mamba", keys=["k"], host_indices=[types.SimpleNamespace(item=lambda: 0)]
-    )
+    transfer = types.SimpleNamespace(name=name, keys=["k"], host_indices=[])
+    if stage != "prepare":
+        transfer.host_indices = [types.SimpleNamespace(item=lambda: 0)]
+        page = pool.get_dummy_flat_data_page.return_value
+        page.numel.return_value = 4
+        page.element_size.return_value = 4
+        failure = store.wait if stage == "wait" else pool.set_from_flat_data_page
+        failure.side_effect = RuntimeError(message)
     op = types.SimpleNamespace(
         request_id="a", read=lambda: connector.batch_io_v2([transfer], False)
     )
     if stage == "wait":
-        store.wait.side_effect = RuntimeError("wait")
-        assert controller._page_transfer(op) == {"mamba": [False]}
+        error = store.wait.side_effect
+        assert controller._page_transfer(op) == {name: [False]}
         pool.set_from_flat_data_page.assert_not_called()
     else:
-        pool.set_from_flat_data_page.side_effect = RuntimeError("restore")
-        with pytest.raises(RuntimeError, match="restore"):
+        error_type = ValueError if stage == "prepare" else RuntimeError
+        with pytest.raises(error_type, match=message) as caught:
             controller._page_transfer(op)
+        error = caught.value
     assert len(caplog.records) == 1
-    assert f"pool=mamba stage={stage}" in caplog.messages[0]
+    expected = f"request_id=a pool={name} stage={stage} error={error!r}"
+    assert f"[CacheLoad] load_failed {expected}" in caplog.messages[0]
     assert bool(caplog.records[0].exc_info) == (stage == "wait")
 
 
