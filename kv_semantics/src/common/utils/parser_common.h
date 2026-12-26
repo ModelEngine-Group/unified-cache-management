@@ -26,11 +26,16 @@
 #include <cstdint>
 #include <initializer_list>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
-#include "kv_transport.h"
+#include "kv_types.h"
 
 namespace kv {
+
+inline constexpr std::uint32_t HASH_SEED_VALUE = 5381;
+
+std::uint32_t HashNamespace(std::string_view kvns);
 
 std::string TrimConfigValue(const std::string& value);
 std::vector<std::string> SplitConfigValue(const std::string& value, char delimiter);

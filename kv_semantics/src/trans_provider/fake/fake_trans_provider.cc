@@ -40,7 +40,6 @@
 #include <thread>
 #include <utility>
 #include <vector>
-#include "key_resolver.h"
 #include "logger.h"
 #include "parser_common.h"
 #include "proto/kv_protocol.h"

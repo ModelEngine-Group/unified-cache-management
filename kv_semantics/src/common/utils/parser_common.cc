@@ -29,7 +29,6 @@
 #include <sstream>
 #include <stdexcept>
 #include <utility>
-#include "key_resolver.h"
 #define XXH_INLINE_ALL
 #include "../third_party/xxhash/xxhash.h"
 
@@ -95,7 +94,10 @@ std::vector<std::string> SplitConfigValue(const std::string& value, char delimit
     return parts;
 }
 
-std::uint32_t HashNamespace(std::string_view kvns) { return XXH32(kvns.data(), kvns.size(), 5381); }
+std::uint32_t HashNamespace(std::string_view kvns)
+{
+    return XXH32(kvns.data(), kvns.size(), HASH_SEED_VALUE);
+}
 
 Status ParseNamespaceValueSizes(const std::string& value,
                                 std::unordered_map<std::string, std::size_t>& sizes)

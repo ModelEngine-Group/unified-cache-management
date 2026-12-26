@@ -21,6 +21,7 @@
 #include <utility>
 #include <vector>
 #include "kv_metrics/metrics.h"
+#include "parser_common.h"
 #include "router/router.h"
 #include "utils/config_utils.h"
 

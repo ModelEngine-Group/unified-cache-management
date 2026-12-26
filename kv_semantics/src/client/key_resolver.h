@@ -36,8 +36,6 @@ namespace kv {
 std::string FormatNamespaceName(std::string_view baseKvns, std::string_view component,
                                 std::optional<std::uint32_t> ppRank);
 
-std::uint32_t HashNamespace(std::string_view kvns);
-
 // Internal storage identity, normalized before routing.
 struct ResolvedCacheKey {
     BinaryKey keyBytes{};
