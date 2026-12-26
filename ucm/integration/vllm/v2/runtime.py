@@ -46,6 +46,7 @@ _CONNECTOR_LAUNCH_KEYS = (
     "chunk_size",
     "use_prefetch",
     "use_layerwise",
+    "wa_dump_block_wise",
     "load_tokens_threshold",
     "metrics_flush_interval_s",
     "store_module",
