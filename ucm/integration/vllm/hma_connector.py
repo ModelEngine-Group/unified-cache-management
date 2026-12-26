@@ -1915,6 +1915,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             f"{self._summarize_store_config(config)}"
         )
         store = UcmConnectorFactoryV1.create_connector(name, config, module_path)
+        self._record_cache_capacity(label, config)
         if self._role == KVConnectorRole.WORKER:
             export_kv_cache_metadata(self, label, config)
         return store
@@ -2193,13 +2194,29 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         wa_hbm_hit_block_num = num_computed_tokens // self.hash_block_size
         wa_computed_tokens = wa_hbm_hit_block_num * self.hash_block_size
 
+        def _log_hit(
+            external_hit_tokens: int,
+            load_blocks: int,
+            dump_blocks: int,
+        ) -> None:
+            logger.info(
+                f"FAWA request_id: {request.request_id}, "
+                f"total tokens: {request.num_tokens}, "
+                f"hit hbm tokens: {num_computed_tokens}, "
+                f"hit external tokens: {external_hit_tokens}, "
+                f"load blocks: {load_blocks}, "
+                f"dump blocks: {dump_blocks}, "
+            )
+
         if request.num_tokens <= self.persist_token_threshold:
+            _log_hit(0, 0, 0)
             return 0, False
         skip_external_load = request.num_tokens <= (
             wa_computed_tokens + self.load_tokens_threshold
         )
         use_decode_offload = getattr(self, "use_decode_offload", False)
         if skip_external_load and not use_decode_offload and wa_hbm_hit_block_num <= 0:
+            _log_hit(0, 0, 0)
             return 0, False
 
         assert self.request_block_hasher is not None
@@ -2232,7 +2249,8 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         # cache hit and should remain hot in both FAWA backing stores.
         if not external_keys:
             self._prefetch_hit_key_hotness(fa_hbm_hit_keys, fa_hbm_hit_keys)
-            if self.use_decode_offload:
+            dump_blocks = 0
+            if use_decode_offload:
                 self.requests_meta[request.request_id] = FAWARequestMeta(
                     ucm_block_ids=canonical_hashes,
                     hbm_hit_block_num=wa_hbm_hit_block_num,
@@ -2243,6 +2261,8 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                     next_dump_block=wa_hbm_hit_block_num,
                     last_wa_dump_block=wa_hbm_hit_block_num,
                 )
+                dump_blocks = len(canonical_hashes) - wa_hbm_hit_block_num
+            _log_hit(0, 0, dump_blocks)
             return 0, False
 
         external_hit_blocks = 0
@@ -2292,13 +2312,10 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             next_dump_block=total_hit_block_num,
             last_wa_dump_block=total_hit_block_num,
         )
-        logger.info_once(
-            f"FAWA request_id: {request.request_id}, "
-            f"total tokens: {request.num_tokens}, "
-            f"hit hbm tokens: {num_computed_tokens}, "
-            f"hit external tokens: {external_hit_tokens}, "
-            f"load blocks: {total_hit_block_num - wa_hbm_hit_block_num}, "
-            f"dump blocks: {len(canonical_hashes) - total_hit_block_num}, "
+        _log_hit(
+            external_hit_tokens,
+            total_hit_block_num - wa_hbm_hit_block_num,
+            len(canonical_hashes) - total_hit_block_num,
         )
         return external_hit_tokens, self.use_prefetch and external_hit_tokens > 0
 

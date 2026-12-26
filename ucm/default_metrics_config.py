@@ -779,6 +779,11 @@ _CONNECTOR_COUNTER_METRICS = [
 ]
 _STORE_GAUGE_METRICS = [
     (
+        "cache_store_capacity_bytes",
+        "Configured Cache Store partition capacity in bytes for this worker",
+        {"multiprocess_mode": "livemostrecent"},
+    ),
+    (
         "yuanrong_dram_used_bytes",
         "YuanRong physical shared-memory usage in bytes",
         {"multiprocess_mode": 'livemostrecent'},

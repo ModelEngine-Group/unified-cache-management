@@ -345,3 +345,171 @@ def test_recompute_requires_async_connector(
     else:
         with pytest.raises(RuntimeError, match="async"):
             create()
+
+
+@pytest.mark.parametrize(
+    "case,num_tokens,num_computed,persist_threshold,load_threshold,use_decode_offload,hit_blocks,expected_result,expected_fields",
+    [
+        (
+            "below_persist_threshold",
+            16,
+            0,
+            32,
+            0,
+            False,
+            0,
+            (0, False),
+            (
+                "hit hbm tokens: 0",
+                "hit external tokens: 0",
+                "load blocks: 0",
+                "dump blocks: 0",
+            ),
+        ),
+        (
+            "skip_external_load_no_hbm",
+            32,
+            0,
+            0,
+            64,
+            False,
+            0,
+            (0, False),
+            (
+                "hit hbm tokens: 0",
+                "hit external tokens: 0",
+                "load blocks: 0",
+                "dump blocks: 0",
+            ),
+        ),
+        (
+            "no_external_keys_no_decode_offload",
+            64,
+            64,
+            0,
+            0,
+            False,
+            0,
+            (0, False),
+            (
+                "hit hbm tokens: 64",
+                "hit external tokens: 0",
+                "load blocks: 0",
+                "dump blocks: 0",
+            ),
+        ),
+        (
+            "no_external_keys_decode_offload",
+            64,
+            32,
+            0,
+            64,
+            True,
+            0,
+            (0, False),
+            (
+                "hit hbm tokens: 32",
+                "hit external tokens: 0",
+                "load blocks: 0",
+                "dump blocks: 2",
+            ),
+        ),
+        (
+            "zero_external_hits",
+            64,
+            0,
+            0,
+            0,
+            False,
+            0,
+            (0, False),
+            (
+                "hit hbm tokens: 0",
+                "hit external tokens: 0",
+                "load blocks: 0",
+                "dump blocks: 4",
+            ),
+        ),
+        (
+            "below_load_threshold",
+            96,
+            0,
+            0,
+            32,
+            False,
+            2,
+            (0, False),
+            (
+                "hit hbm tokens: 0",
+                "hit external tokens: 0",
+                "load blocks: 0",
+                "dump blocks: 4",
+            ),
+        ),
+        (
+            "above_load_threshold",
+            96,
+            0,
+            0,
+            16,
+            False,
+            2,
+            (32, True),
+            (
+                "hit hbm tokens: 0",
+                "hit external tokens: 32",
+                "load blocks: 2",
+                "dump blocks: 4",
+            ),
+        ),
+    ],
+)
+def test_fawa_get_num_new_matched_tokens_always_logs_hit(
+    monkeypatch,
+    case,
+    num_tokens,
+    num_computed,
+    persist_threshold,
+    load_threshold,
+    use_decode_offload,
+    hit_blocks,
+    expected_result,
+    expected_fields,
+):
+    from ucm.integration.vllm import hma_connector
+
+    logged = []
+    monkeypatch.setattr(hma_connector.logger, "info", logged.append)
+    monkeypatch.setattr(
+        hma_connector.logger,
+        "info_once",
+        lambda *_args: pytest.fail("hit log must use logger.info, not info_once"),
+    )
+
+    obj = connector(UCMFAWAConnector)
+    obj.hash_block_size = 16
+    obj.persist_token_threshold = persist_threshold
+    obj.load_tokens_threshold = load_threshold
+    obj.is_v41_layout = False
+    obj.use_decode_offload = use_decode_offload
+    obj.requests_meta = {}
+    obj._prefetch_hit_key_hotness = lambda *_args: None
+    obj.request_block_hasher = lambda req: [
+        bytes([i]) for i in range(req.num_tokens // 16)
+    ]
+    obj._lookup_external_hit_blocks = lambda _keys: hit_blocks
+
+    req = SimpleNamespace(
+        request_id=f"req-{case}",
+        status="waiting",
+        num_tokens=num_tokens,
+        all_token_ids=list(range(num_tokens)),
+    )
+    assert obj.get_num_new_matched_tokens(req, num_computed) == expected_result
+    assert obj.get_num_new_matched_tokens(req, num_computed) == expected_result
+    assert len(logged) == 2
+    for msg in logged:
+        assert f"FAWA request_id: req-{case}" in msg
+        assert f"total tokens: {num_tokens}" in msg
+        for field in expected_fields:
+            assert field in msg

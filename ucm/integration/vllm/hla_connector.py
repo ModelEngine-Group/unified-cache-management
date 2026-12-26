@@ -4324,6 +4324,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         config["posix_gc_enable"] = self._gc_owner
         logger.info(f"create {name} with config: {config}")
         store = UcmConnectorFactoryV1.create_connector(name, config, module_path)
+        self._record_cache_capacity("KV", config)
         if self._role == KVConnectorRole.WORKER and kv_cache_layout is not None:
             export_kv_cache_metadata(self, "HLA", config, kv_cache_layout)
         return store
