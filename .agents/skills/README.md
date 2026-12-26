@@ -28,19 +28,35 @@ when referenced. Keep references one level deep from `SKILL.md`.
 
 `SKILL.md` starts with YAML frontmatter between `---` markers:
 
-```yaml
+```markdown
 ---
-name: example-skill
-description: Template for a UCM task skill. Use when creating a new skill under .agents/skills/.
+name: skill-name
+description: What the skill does and when to use it.
 ---
+
+# Skill title
+
+## When to use
+
+State the trigger condition and scope.
+
+## Steps
+
+1. Give ordered steps with exact commands or file references.
+2. Link to the relevant guide instead of copying it.
+
+## Checks
+
+- [ ] State the checks that prove the task is complete.
 ```
+
+Frontmatter rules:
 
 - `name` (required): 1–64 lowercase letters, digits, and hyphens; no leading,
   trailing, or consecutive hyphens; must match the directory name.
 - `description` (required): 1–1024 characters; state what the skill does and when
   to use it.
-
-Optional fields: `license`, `compatibility`, `metadata`, `allowed-tools`.
+- Optional fields: `license`, `compatibility`, `metadata`, `allowed-tools`.
 
 Keep the body concise and operational (repository target ≤150 lines; the standard
 guideline is under 500 lines):
@@ -71,4 +87,3 @@ defined in the sub-issue before implementation starts. Each skill has an owner
 | Skill | Owner | Purpose |
 | --- | --- | --- |
 | [pr-review](pr-review/SKILL.md) | #1902 framework | architecture-level PR and local-diff review workflow, including the GitHub PR batch protocol |
-| [example-skill](example-skill/SKILL.md) | — | template showing the standard folder layout, frontmatter, body structure, and link style |
