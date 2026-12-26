@@ -99,42 +99,65 @@ capture decorator must be the innermost decorator and return the following struc
 
 ## Connector and KV layout verification
 
-Without a device, `ucm-toolkit run model-check` can verify the connector and the KV layout first.
-It builds the engine configuration, `KVCacheSpec`, grouping and block table, and performs
-dump/load in host memory.
+### SGLang: `sglang-model-check`
 
-> **Availability:** `ucm-toolkit run model-check` lands with the `dev_connector` work
-> ([PR #1579](https://github.com/ModelEngine-Group/unified-cache-management/pull/1579), open at
-> the time of writing). It is not registered on `develop` yet
-> (`toolkit/ucm_toolkit/registry.py`), so running these commands on current `develop` fails with
-> an unknown-tool error — none of the three modes, including `cpu`, is available there today.
+`ucm-toolkit run sglang-model-check` checks model structure and UCM host-cache storage contracts
+without starting a service or loading checkpoint weights. See
+`toolkit/ucm_toolkit/tools/sglang_model_check/README.md` for options and scope.
 
 ```bash
-# Ascend layout simulation: needs vLLM-Ascend and a read-only mount of the CANN driver libraries;
-# no /dev/davinci* is required
-ucm-toolkit run model-check --platform ascend-sim --ascend-soc A2 --layout-only \
-  --model /path/to/model --storage-backends /path/to/ucm_store
+# Structure and overridden storage methods (default mode is inspect)
+ucm-toolkit run sglang-model-check --model /models/Qwen2.5-14B-Instruct --mode inspect
 
-# CUDA layout simulation: needs a CUDA build of vLLM
-ucm-toolkit run model-check --platform cuda-sim --cuda-capability 9.0 \
-  --model /path/to/model
+# UCM dump/load roundtrip through the SGLang host-pool layout; use a dedicated test directory
+ucm-toolkit run sglang-model-check --model /models/Qwen2.5-14B-Instruct \
+  --mode roundtrip --storage-backends /mnt/test --output result.json
 
-# CPU environment: needs an official vLLM CPU build
-ucm-toolkit run model-check --platform cpu --model /path/to/model
+# External-linker compatibility check; needs matching UCM native binaries and SGLang support
+ucm-toolkit run sglang-model-check --model /models/GLM-5.2 \
+  --integration linker --mode inspect
 ```
 
-These modes require UCM to be built with `PLATFORM=simu`. Dropping `--layout-only` runs the full
-dump/load comparison. `ascend-sim` and `cuda-sim` come from `dev_connector` (PR #1579); the `cpu`
-mode predates them on that branch.
+The checker does not establish that a model can serve requests on the selected hardware. It does
+not cover device transfers, inference kernels, TP/PP rank consensus or cache-controller
+scheduling; `inspect` mode validates structure only, while `roundtrip` validates the tested
+host-storage IO contract.
 
-The check verifies layout, grouping, block ids and the data round trip, and cannot replace
-verification on real devices. It does not cover device copy kernels, stream/event ordering,
-concurrency races, performance, or the TP/PP greater than 1 case. When reporting test results,
-list the parts that were not verified.
+### vLLM: `vllm-model-check`
+
+`ucm-toolkit run vllm-model-check` runs vLLM EngineCore with the UCM connector and local model
+metadata for a fixed deployment matrix, without loading weights or running a forward pass. It
+simulates layer writes and checks the real connector hooks and restored KV bytes. See
+`toolkit/ucm_toolkit/tools/vllm_model_check/README.md` for the deployment matrix, YAML case
+spec and flags.
+
+```bash
+# 1. Provision model metadata only (config, tokenizer, custom modeling; no weights)
+python -m ucm_toolkit.tools.vllm_model_check.fetch_models \
+  --cases toolkit/ucm_toolkit/tools/vllm_model_check/example/ascend-a2.yaml \
+  --out "$MODEL_ROOT"
+
+# 2. Run the matrix (default: platform KV device)
+ucm-toolkit run vllm-model-check \
+  --cases toolkit/ucm_toolkit/tools/vllm_model_check/example/ascend-a2.yaml \
+  --model-root "$MODEL_ROOT"
+
+# CPU KV with the native Store requires a UCM build with RUNTIME_ENVIRONMENT=simu
+ucm-toolkit run vllm-model-check \
+  --cases toolkit/ucm_toolkit/tools/vllm_model_check/example/ascend-a2.yaml \
+  --model-root "$MODEL_ROOT" --kv-device cpu -k a2-qwen3.8-27b
+```
+
+Shipped specs cover `ascend-a2`, `ascend-a3`, `ascend-950dt`, `cuda-9.0`, `cuda-10.0` and
+`cuda-10.3`. `--junitxml` writes a JUnit report; `--only <id>` selects one case and `-k` filters
+by substring. For source runs, set `PYTHONPATH="$PWD/toolkit:$PWD"`. CPU KV keeps the host's
+real SoC (an A2 host cannot simulate A3/950DT) and does not cover hardware streams, device
+events or DMA; token sampling, proposal acceptance and State rollback are also outside the
+simulation.
 
 E2E tests currently run on upstream self-hosted NPU runners. A fork PR does not run them. Without
-hardware, state which simulated checks actually ran and which behaviors remain unverified, and do
-not describe an unrun test as passing.
+hardware, state which checks actually ran and which behaviors remain unverified, and do not
+describe an unrun test as passing.
 
 ## Documentation tests
 

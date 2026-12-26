@@ -6,7 +6,7 @@ cycle and persistence of KV Cache. This file is the entry point for coding agent
 its area, and do not duplicate it here:
 
 - [.agents/CONTRIBUTING.md](.agents/CONTRIBUTING.md) — coding conventions, commits and PRs, issues, code review, attribution
-- [.agents/TEST.md](.agents/TEST.md) — verification recipes: native build, pytest markers, model-check, docs tests
+- [.agents/TEST.md](.agents/TEST.md) — verification recipes: native build, pytest markers, SGLang/vLLM model-check, docs tests
 - [.agents/RELEASE.md](.agents/RELEASE.md) — release automation and how to verify changes to it
 
 Installation, deployment and user configuration are documented under `docs/` and are not repeated here.
@@ -38,7 +38,7 @@ suite by default. The recipe for each row is in [.agents/TEST.md](.agents/TEST.m
 | `test/**` | no | run the tests involved in this change |
 | `docs/**`, `*.md` | no | `python -m pytest -q docs/docs-site/tests` |
 | `**/*.cc`, `**/*.cpp`, `**/*.h`, `**/*.cu`, `**/CMakeLists.txt`, `cmake/**`, `setup.py`, `version.ini` | yes | build and run CTest |
-| connector or KV layout behavior in `ucm/integration/**` | usually not | run `ucm-toolkit run model-check` first (not yet on `develop`; see [.agents/TEST.md](.agents/TEST.md)), then verify on a device as the change requires |
+| connector or KV layout behavior in `ucm/integration/**` | usually not | run `ucm-toolkit run sglang-model-check` (SGLang) or `ucm-toolkit run vllm-model-check` (vLLM) first (see [.agents/TEST.md](.agents/TEST.md)), then verify on a device as the change requires |
 | `.github/release/**` | no | `python -m pytest -q .github/release/tests` |
 
 CI triggers the native Wheel build matrix when a change touches `ucm/*`, `CMakeLists.txt`,
@@ -82,8 +82,8 @@ does not trigger it; the authoritative list is the `build-impact` step in
 | Read | For |
 | --- | --- |
 | [.agents/CONTRIBUTING.md](.agents/CONTRIBUTING.md) | coding style, commit/PR prefixes, issue types, review discipline, attribution |
-| [.agents/TEST.md](.agents/TEST.md) | CTest build recipe, pytest markers and pitfalls, model-check, docs tests |
-| [.agents/RELEASE.md](.agents/RELEASE.md) | release pipeline ownership, tag modes, verification commands |
+| [.agents/TEST.md](.agents/TEST.md) | CTest build recipe, pytest markers and pitfalls, SGLang/vLLM model-check, docs tests |
+| [.agents/RELEASE.md](.agents/RELEASE.md) | release checklist/milestones, tag modes, pipeline ownership, verification commands |
 | [.agents/skills/README.md](.agents/skills/README.md) | task-oriented skill conventions and example template |
 | [test/README.md](test/README.md) | pytest framework guide (fixtures, configuration, data collection) |
 | [developer guide](docs/docs-site/docs/en/developer-guide/contribute.md) | human contribution flow, architecture, request lifecycle, extending store, build from source |

@@ -8,8 +8,8 @@ the guides here are referenced from `AGENTS.md` and read on demand.
 | Path | Content |
 | --- | --- |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | coding conventions, commits and PRs, issues, code review, attribution |
-| [TEST.md](TEST.md) | verification recipes: native build, pytest markers, model-check, docs tests |
-| [RELEASE.md](RELEASE.md) | release automation ownership, tag modes, verification commands |
+| [TEST.md](TEST.md) | verification recipes: native build, pytest markers, SGLang/vLLM model-check, docs tests |
+| [RELEASE.md](RELEASE.md) | release checklist/milestones, tag modes, verification commands |
 | [skills/README.md](skills/README.md) | task-oriented skill conventions and the [example skill](skills/example-skill/SKILL.md) |
 
 Task-oriented skills live under `skills/<name>/SKILL.md`; the
