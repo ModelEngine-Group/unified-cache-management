@@ -125,35 +125,19 @@ host-storage IO contract.
 
 ### vLLM: `vllm-model-check`
 
-`ucm-toolkit run vllm-model-check` runs vLLM EngineCore with the UCM connector and local model
-metadata for a fixed deployment matrix, without loading weights or running a forward pass. It
-simulates layer writes and checks the real connector hooks and restored KV bytes. See
-`toolkit/ucm_toolkit/tools/vllm_model_check/README.md` for the deployment matrix, YAML case
-spec and flags.
+> **Availability:** the vLLM `vllm-model-check` tool lands with
+> [PR #2014](https://github.com/ModelEngine-Group/unified-cache-management/pull/2014),
+> which is not merged on `develop` yet. Until it lands, verify vLLM connector and KV layout
+> changes with targeted tests or on a device; see that PR for the deployment matrix, YAML case
+> spec and metadata preparation commands.
 
-```bash
-# 1. Provision model metadata only (config, tokenizer, custom modeling; no weights)
-python -m ucm_toolkit.tools.vllm_model_check.fetch_models \
-  --cases toolkit/ucm_toolkit/tools/vllm_model_check/example/ascend-a2.yaml \
-  --out "$MODEL_ROOT"
-
-# 2. Run the matrix (default: platform KV device)
-ucm-toolkit run vllm-model-check \
-  --cases toolkit/ucm_toolkit/tools/vllm_model_check/example/ascend-a2.yaml \
-  --model-root "$MODEL_ROOT"
-
-# CPU KV with the native Store requires a UCM build with RUNTIME_ENVIRONMENT=simu
-ucm-toolkit run vllm-model-check \
-  --cases toolkit/ucm_toolkit/tools/vllm_model_check/example/ascend-a2.yaml \
-  --model-root "$MODEL_ROOT" --kv-device cpu -k a2-qwen3.8-27b
-```
-
-Shipped specs cover `ascend-a2`, `ascend-a3`, `ascend-950dt`, `cuda-9.0`, `cuda-10.0` and
-`cuda-10.3`. `--junitxml` writes a JUnit report; `--only <id>` selects one case and `-k` filters
-by substring. For source runs, set `PYTHONPATH="$PWD/toolkit:$PWD"`. CPU KV keeps the host's
-real SoC (an A2 host cannot simulate A3/950DT) and does not cover hardware streams, device
-events or DMA; token sampling, proposal acceptance and State rollback are also outside the
-simulation.
+The tool runs vLLM EngineCore with the UCM connector and local model metadata for a fixed
+deployment matrix, without loading weights or running a forward pass. It simulates layer writes
+and checks the real connector hooks and restored KV bytes. Once merged, its README documents
+the shipped `ascend-*` / `cuda-*` specs, `--kv-device cpu` (requires a `RUNTIME_ENVIRONMENT=simu`
+UCM build), `--junitxml`, `--only` and `-k`. CPU KV keeps the host's real SoC and does not cover
+hardware streams, device events or DMA; token sampling, proposal acceptance and State rollback
+are also outside the simulation.
 
 E2E tests currently run on upstream self-hosted NPU runners. A fork PR does not run them. Without
 hardware, state which checks actually ran and which behaviors remain unverified, and do not

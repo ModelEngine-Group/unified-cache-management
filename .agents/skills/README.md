@@ -2,6 +2,9 @@
 
 Task-oriented skills for coding agents. Each skill is a short, repeatable
 workflow that links back to the root guides instead of duplicating them.
+`.agents/skills/` is the repository source layout; agents do not auto-discover
+skills under `.agents/`. Skills are indexed from [AGENTS.md](../../AGENTS.md)
+and this directory and read on demand (no `.claude/skills` symlink is tracked).
 
 ## Layout
 
@@ -59,10 +62,13 @@ Skills are tracked as sub-issues of
 [#1902](https://github.com/ModelEngine-Group/unified-cache-management/issues/1902).
 Self-assign the sub-issue, comment the planned scope, and deliver the skill in a
 small PR referencing that sub-issue. Skills whose scope is still TBD should be
-defined in the sub-issue before implementation starts.
+defined in the sub-issue before implementation starts. Each skill has an owner
+(its sub-issue), a clear trigger condition, and cannot grant permissions beyond
+[AGENTS.md](../../AGENTS.md).
 
 ## Skills
 
-| Skill | Purpose |
-| --- | --- |
-| [example-skill](example-skill/SKILL.md) | template showing the standard folder layout, frontmatter, body structure, and link style |
+| Skill | Owner | Purpose |
+| --- | --- | --- |
+| [pr-review](pr-review/SKILL.md) | #1902 framework | architecture-level PR and local-diff review workflow, including the GitHub PR batch protocol |
+| [example-skill](example-skill/SKILL.md) | — | template showing the standard folder layout, frontmatter, body structure, and link style |
