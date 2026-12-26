@@ -34,17 +34,11 @@ persist_token_threshold: 0
 
 ## 规划主机内存 { #budget-host-memory }
 
-使用 `Cache|Posix` 等需要从后端读取数据的流水线时，vLLM KV 和 SGLang Linker 在启动日志中给出每个 Store 的槽位数。例如，`slots_per_rank=10922 slots_for_max_len_request=8192` 表示每个 rank 实际有 10922 个槽位，预计一条最长请求的单次 Load 会用到其中 8192 个。纯 `Cache`、`Cache|Empty` 或无法估算时省略 `slots_for_max_len_request`。
+默认无需手动配置主机缓存大小，UCM 会按设备自动选择每卡主机内存预算（Ascend A2 `20 GiB`、A3 `10 GiB`、A5 `40 GiB`、CUDA `30 GiB`，详见[配置参考](../../reference/config-parameters.md)）。如需调整，可在 `ucm_connector_config` 中设置 `cache_rank_capacity_gb`（单位 GiB），并为主机缓存与模型加载预留充足的主机内存。默认值按单 DP 多 TP/PCP 场景设定；在多 DP 部署下，如果需要更大的主机缓存，可适当将 `cache_rank_capacity_gb` 调高至超过默认值。
 
-实际槽位少于单次 Load 的估算值时，服务可继续启动，但长请求大量命中后端时可能等待槽位超时。告警中的 `longest Load` 是满足单次 Load 的单卡容量估算值。调度参数可用时，`recommended minimum` 表示在单次 Load 之外再留出 8 个调度步 Dump 余量所需的建议最小容量。两项均以 GiB/卡计，可用于调整 `cache_rank_capacity_gb`。
+在主机内存或锁定内存受限的环境中，使用默认值可能出现 `memfd host register failed` 错误。此时可参考报错日志中的单卡容量估算值，将 `cache_rank_capacity_gb` 在 **`recommended minimum` 与默认值之间逐步调小**并重试，或提前预留 HugeTLB 巨页。高并发或慢盘场景建议尽量保留更高余量，不必一步降到 `recommended minimum`（例如提示 `1 GiB/rank` 时也无需直接设为 `1`）；使用 FA/WA 双 Store 时，参考两者中的较大值即可。
 
-如果容量足够一次最长 Load，系统会检查能否额外容纳 8 个调度步的 Dump。vLLM 使用 `max_num_batched_tokens`，SGLang 使用 `max_prefill_tokens`。余量不足只告警，不阻止启动。分层传输时，告警估算考虑各层写入重叠。慢盘和高并发仍可能导致等待。
-
-`cache_load_exclusive_buffer_number` 默认为 0。显式设置后，Cache2 将该域的预留数按本机 rank 数向上取整分摊，每个 Store 的每个 rank 必须至少保留一个可供 Dump 使用的公共槽位，否则启动报错。仅当物理下限大于 1 时，启动 INFO 日志才显示 `min_slots_per_rank`，其值为每个 rank 的预留槽位数加 1。
-
-遇到 `memfd host register failed` 时，可参考日志中的单卡容量估算值调整 `cache_rank_capacity_gb`。若当前值较大，可逐步调低并重试。即使 `recommended minimum` 仅为 1 GiB/卡，也无需直接降到 1 GiB/卡。这个值仅反映槽位需求，高并发或慢盘可能需要更多容量。估算值不能保证设备注册成功。FA 和 WA 各自给出满足本 Store 需求的单卡总预算，两个 Store 都要满足时取较大值。
-
-vLLM 按每 rank 容量和本机 store 域的 worker 数计算 Cache2 预算。可通过 `cache_rank_capacity_gb` 覆盖设备默认值。为 Cache2 memfd 缓冲及模型分配预留足够的主机内存。
+如果手动将 `cache_rank_capacity_gb` 设得低于当前模型长度或写入负载的估算值，服务仍可正常启动，但日志会打印告警提示长上下文命中后端或并发写入可能出现等待；仅当容量小到无法满足 Store 最基本运行下限时才会报错拦截启动。
 
 ## 存储容量与健康检查
 
