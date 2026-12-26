@@ -98,14 +98,14 @@ jobs:
     # Keep the call so required child checks report Skipped on docs-only PRs.
     uses: ./.github/workflows/lint-and-test.yml
     with:
-      # TEMP: keep the call so the required child checks report Skipped, but run
-      # none of them while iterating on the model-check jobs; revert before merge.
-      run_checks: false
+      run_checks: ${{ needs.pre-check.outputs.code_changed == 'true' }}
 
   native-wheel-build:
     name: Native Wheel Matrix
     needs: pre-check
-    if: ${{ false }}  # TEMP: only run the model-check jobs; revert this commit before merge
+    if: >-
+      needs.pre-check.outputs.native_wheel_required == 'true' &&
+      github.event.pull_request.draft == false
     permissions:
       contents: read
       packages: read
@@ -117,7 +117,7 @@ jobs:
   native-wheel-compile:
     name: native-wheel-compile
     needs: [pre-check, native-wheel-build]
-    if: ${{ false }}  # TEMP: only run the model-check jobs; revert this commit before merge
+    if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -152,8 +152,15 @@ jobs:
   test-e2e-sglang-a2:
     timeout-minutes: 30
     runs-on: [self-hosted, npu, a2]
-    needs: [pre-check, lint-and-unit-tests, test-model-check-a2-cpu, test-model-check-a2-npu]
-    if: ${{ false }}  # TEMP: only run the model-check jobs; revert this commit before merge
+    needs: [pre-check, lint-and-unit-tests]
+    if: >-
+      ${{
+        always() &&
+        needs.pre-check.outputs.code_changed == 'true' &&
+        needs.lint-and-unit-tests.result == 'success' &&
+        github.repository == 'ModelEngine-Group/unified-cache-management' &&
+        github.event.pull_request.draft == false
+      }}
     permissions:
       checks: write
       pull-requests: write
@@ -447,7 +454,7 @@ jobs:
   test-model-check-a2-cpu:
     timeout-minutes: 120
     runs-on: [self-hosted, npu, a2]
-    needs: [pre-check]
+    needs: [pre-check, lint-and-unit-tests]
     if: >-
       needs.pre-check.outputs.code_changed == 'true' &&
       github.repository == 'ModelEngine-Group/unified-cache-management' &&
@@ -617,7 +624,7 @@ jobs:
   test-model-check-a2-npu:
     timeout-minutes: 120
     runs-on: [self-hosted, npu, a2]
-    needs: [pre-check]
+    needs: [pre-check, lint-and-unit-tests]
     if: >-
       always() &&
       needs.pre-check.outputs.code_changed == 'true' &&
