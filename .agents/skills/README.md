@@ -1,0 +1,68 @@
+# .agents/skills
+
+Task-oriented skills for coding agents. Each skill is a short, repeatable
+workflow that links back to the root guides instead of duplicating them.
+
+## Layout
+
+Skills follow the [Agent Skills specification](https://agentskills.io/specification)
+and the [Claude Code skills format](https://code.claude.com/docs/en/skills):
+
+```text
+.agents/skills/
+├── README.md
+└── <name>/
+    ├── SKILL.md          # required: metadata + instructions
+    ├── scripts/          # optional: executable code
+    ├── references/       # optional: documentation loaded on demand
+    └── assets/           # optional: templates and static resources
+```
+
+`SKILL.md` is required; supporting directories are optional and are loaded only
+when referenced. Keep references one level deep from `SKILL.md`.
+
+## SKILL.md format
+
+`SKILL.md` starts with YAML frontmatter between `---` markers:
+
+```yaml
+---
+name: example-skill
+description: Template for a UCM task skill. Use when creating a new skill under .agents/skills/.
+---
+```
+
+- `name` (required): 1–64 lowercase letters, digits, and hyphens; no leading,
+  trailing, or consecutive hyphens; must match the directory name.
+- `description` (required): 1–1024 characters; state what the skill does and when
+  to use it.
+
+Optional fields: `license`, `compatibility`, `metadata`, `allowed-tools`.
+
+Keep the body concise and operational (repository target ≤150 lines; the standard
+guideline is under 500 lines):
+
+1. State when to use the skill.
+2. Give ordered steps with the exact commands to run.
+3. End with the checks that prove the task is complete.
+4. Link to the relevant guide — [AGENTS.md](../../AGENTS.md),
+   [.agents/CONTRIBUTING.md](../CONTRIBUTING.md), [.agents/TEST.md](../TEST.md),
+   [.agents/RELEASE.md](../RELEASE.md) — rather than copying their content.
+
+Relative links resolve from the skill's own directory, so files under
+`.agents/skills/<name>/` need `../../../` to reach the repository root and `../../`
+to reach `.agents/`.
+
+## Adding a skill
+
+Skills are tracked as sub-issues of
+[#1902](https://github.com/ModelEngine-Group/unified-cache-management/issues/1902).
+Self-assign the sub-issue, comment the planned scope, and deliver the skill in a
+small PR referencing that sub-issue. Skills whose scope is still TBD should be
+defined in the sub-issue before implementation starts.
+
+## Skills
+
+| Skill | Purpose |
+| --- | --- |
+| [example-skill](example-skill/SKILL.md) | template showing the standard folder layout, frontmatter, body structure, and link style |

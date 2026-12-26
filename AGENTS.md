@@ -2,7 +2,8 @@
 
 UCM (Unified Cache Manager) sits between LLM inference engines and storage and manages the life
 cycle and persistence of KV Cache. This file is the entry point for coding agents and stays under
-100 lines. Per-topic detail lives in dedicated guides — do not duplicate it here:
+100 lines. Per-topic detail lives in dedicated guides — read the relevant guide before acting in
+its area, and do not duplicate it here:
 
 - [.agents/CONTRIBUTING.md](.agents/CONTRIBUTING.md) — coding conventions, commits and PRs, issues, code review, attribution
 - [.agents/TEST.md](.agents/TEST.md) — verification recipes: native build, pytest markers, model-check, docs tests
@@ -83,9 +84,10 @@ does not trigger it; the authoritative list is the `build-impact` step in
 | [.agents/CONTRIBUTING.md](.agents/CONTRIBUTING.md) | coding style, commit/PR prefixes, issue types, review discipline, attribution |
 | [.agents/TEST.md](.agents/TEST.md) | CTest build recipe, pytest markers and pitfalls, model-check, docs tests |
 | [.agents/RELEASE.md](.agents/RELEASE.md) | release pipeline ownership, tag modes, verification commands |
+| [.agents/skills/README.md](.agents/skills/README.md) | task-oriented skill conventions and example template |
 | [test/README.md](test/README.md) | pytest framework guide (fixtures, configuration, data collection) |
 | [developer guide](docs/docs-site/docs/en/developer-guide/contribute.md) | human contribution flow, architecture, request lifecycle, extending store, build from source |
-| [toolkit/src/dev-sandbox/AGENTS.md](toolkit/src/dev-sandbox/AGENTS.md) | dev-sandbox subproject; nested AGENTS.md files take precedence for files under them |
+| [toolkit/src/dev-sandbox/AGENTS.md](toolkit/src/dev-sandbox/AGENTS.md) | dev-sandbox subproject; nested AGENTS.md files also apply to files under them |
 
 ## Keeping this file lean
 
