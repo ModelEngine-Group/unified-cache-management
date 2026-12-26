@@ -320,7 +320,7 @@ Task capacities, batch limits, and buffer pools below apply per ASU node.
 | `transport.delete_io_num` / `transport.query_io_num` | 254 / 256 | Delete / Query sub-batch limits |
 | `transport.send_buffer_slot_size` / `transport.send_buffer_slot_num` | 4160 B / 128 | Send slot capacity and count |
 | `transport.flag_buffer_slot_size` / `transport.flag_buffer_slot_num` | 71 B / 4096 | Flag slot capacity and count |
-| `transport.kv_ns_id` | 0 | Namespace ID source for binary keys; string keys derive IDs from parsing rules |
+| `transport.kv_ns_id` | 0 | KV namespace ID. Keep it consistent with the server configuration. |
 
 Protocol pools send requests and receive completion results; they differ from registered application buffers. Keep defaults initially. When adjusting batch sizes, check server limits and `effective batch limits` logs.
 
@@ -331,7 +331,7 @@ Addresses use `asu_info.<id>=protocol=UB,local.comm_id=<address>,port=<port>`. S
 | Key type | Namespace handling |
 | --- | --- |
 | `CacheKey::FromString()` | Parse by `inference.engine`, derive the namespace from `kvns`, and generate key and namespace IDs |
-| `CacheKey::FromBytes()` | Preserve the eight-byte key and hash `kvns` for the namespace ID. If `kvns` is empty, use the first node’s `transport.kv_ns_id` (0 if absent). |
+| `CacheKey::FromBytes()` | Preserve the eight-byte key and hash `kvns` for the namespace ID. |
 
 `generic` uses the complete string. `vllm_ascend` extracts `@group:<rank>` and `@pp_rank:<rank>`; `sglang` parses `_cp<rank>_pp<rank>_<pool>`. These fields affect the final namespace. For custom keys in other frameworks, choose `generic` and set the base namespace explicitly.
 
