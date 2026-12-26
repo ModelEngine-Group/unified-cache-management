@@ -161,6 +161,7 @@ public:
         layout.InitSlotRange(myRank_);
         DataOptions dataOptions;
         dataOptions.domainId = cfg.uniqueId;
+        dataOptions.registrationHint = cfg.registrationHint;
         dataOptions.deviceId = cfg.deviceId;
         dataOptions.myRank = myRank_;
         dataOptions.slotSize = slotSize_;

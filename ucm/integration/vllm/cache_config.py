@@ -4,6 +4,7 @@
 
 from typing import Any
 
+from ucm.integration.cache_slots import GIB, CacheSlots, SlotBounds, ceil_div
 from ucm.integration.vllm.device import get_cache_device_family
 from ucm.logger import init_logger
 
@@ -18,8 +19,8 @@ def configure_cache_capacity(
     *,
     store: str = "KV",
     wa_store: bool = True,
-) -> None:
-    """Translate a worker's budget into the native store's local domain budget."""
+) -> str:
+    """Set the native Store budget and return the worker's capacity log prefix."""
     device_family = get_cache_device_family()
     capacity = config.pop("cache_rank_capacity_gb", None)
     source = "configured"
@@ -59,17 +60,73 @@ def configure_cache_capacity(
     domain_capacity = per_rank * rank_count
     config["cache_buffer_capacity_gb"] = domain_capacity
     device_id = config.get("device_id", -1)
-    if device_id >= 0 and uses_cache:
-        logger.info(
-            "Cache capacity: platform=%s per_rank=%dGiB(%s) local_ranks=%d "
-            "store=%s capacity=%dGiB",
-            device_family,
-            capacity,
-            source,
-            rank_count,
-            store,
-            domain_capacity,
+    if device_id < 0 or not uses_cache:
+        return ""
+    return (
+        f"Cache capacity: platform={device_family} per_rank={capacity}GiB({source}) "
+        f"local_ranks={rank_count} store={store} capacity={domain_capacity}GiB"
+    )
+
+
+def validate_cache_slots(
+    config: dict[str, Any],
+    slots: CacheSlots,
+    *,
+    store: str,
+    max_model_len: int,
+    step_tokens: int,
+    split_fa: bool = False,
+) -> tuple[int, SlotBounds]:
+    """Return the available slots, physical minimum and advisory estimates."""
+    ranks = config["local_rank_size"]
+    shard = config["shard_size"]
+    available = config["cache_buffer_capacity_gb"] * GIB // shard // ranks
+    bounds = slots.bounds(config, ranks, config["block_size"] // shard)
+
+    def per_rank_gib(count: int) -> int:
+        gib = ceil_div(count * shard, GIB)
+        if split_fa:
+            # FA receives ceil(budget / 2), WA receives floor(budget / 2).
+            return max(2, 2 * gib - (1 if store == "FA" else 0))
+        return gib
+
+    if available < bounds.minimum:
+        raise ValueError(
+            f"Cache2 {store} capacity too small: slots_per_rank={available}, "
+            f"min_slots_per_rank={bounds.minimum}, shard_size={shard}, "
+            f"local_rank_size={ranks}. Each rank needs at least one non-exclusive slot. "
+            f"Set cache_rank_capacity_gb to at least {per_rank_gib(bounds.minimum)} GiB "
+            f"for this store."
         )
+    if bounds.load:
+        config["cache_registration_hint"] = slots.capacity_hint(
+            f"{store} only" if split_fa else store,
+            per_rank_gib(max(bounds.minimum, bounds.load)),
+            per_rank_gib(bounds.recommended) if step_tokens > 0 else None,
+        )
+    if available < bounds.load:
+        logger.warning_once(
+            "Cache2 %s has %d slots/rank, below the estimated %d for a single Load "
+            "at max_model_len=%d. Long cache-hit requests may time out waiting for slots.%s",
+            store,
+            available,
+            bounds.load,
+            max_model_len,
+            config["cache_registration_hint"],
+        )
+    elif step_tokens > 0 and available < bounds.recommended:
+        logger.warning_once(
+            "Cache2 %s has %d slots/rank, below the recommended minimum of %d "
+            "for Load plus 8 Dump steps (max_num_batched_tokens=%d). "
+            "Slow writes may delay Load. "
+            "Consider cache_rank_capacity_gb=%d GiB or higher.",
+            store,
+            available,
+            bounds.recommended,
+            step_tokens,
+            per_rank_gib(bounds.recommended),
+        )
+    return available, bounds
 
 
 def cache_dp_index(parallel: Any) -> int:

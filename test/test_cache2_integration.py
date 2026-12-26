@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 from types import ModuleType
 from types import SimpleNamespace as NS
-from typing import Optional
+from typing import Any, Optional
 from unittest.mock import Mock
 
 import pytest
@@ -32,8 +32,14 @@ def load_cpu_module(relative_path, **bindings):
     return module
 
 
+slot_module = load_cpu_module("ucm/integration/cache_slots.py")
 cache_config = load_cpu_module(
-    "ucm/integration/vllm/cache_config.py", get_cache_device_family=lambda: "unknown"
+    "ucm/integration/vllm/cache_config.py",
+    get_cache_device_family=lambda: "unknown",
+    GIB=slot_module.GIB,
+    CacheSlots=slot_module.CacheSlots,
+    SlotBounds=slot_module.SlotBounds,
+    ceil_div=slot_module.ceil_div,
 )
 
 
@@ -240,6 +246,231 @@ def test_cache_capacity_uses_device_default_and_warns_on_old_key(
     cache_config.logger.warning_once.assert_not_called()
 
 
+@pytest.fixture(scope="module")
+def slot_connector():
+    def methods(file, cls_name, names):
+        path = ROOT / "ucm/integration/vllm" / file
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        cls = next(n for n in tree.body if getattr(n, "name", "") == cls_name)
+        selected = [n for n in cls.body if getattr(n, "name", "") in names]
+        namespace = dict(
+            Any=Any,
+            Optional=Optional,
+            CacheSlots=slot_module.CacheSlots,
+            ceil_div=slot_module.ceil_div,
+            validate_cache_slots=cache_config.validate_cache_slots,
+            logger=cache_config.logger,
+            block_size_from_kv_cache_spec=lambda spec, _: spec.block_size,
+        )
+        exec(
+            compile(ast.Module(body=selected, type_ignores=[]), str(path), "exec"),
+            namespace,
+        )
+        return {name: namespace[name] for name in names}
+
+    direct = methods(
+        "ucm_connector.py",
+        "UCMDirectConnector",
+        {"_cache_slots", "_validate_cache_capacity", "get_block_size"},
+    )
+    hla = methods(
+        "hla_connector.py", "UCMHybridLinearAttentionConnector", {"_cache_slots"}
+    )
+    direct["hla_slots"] = hla["_cache_slots"]
+    return type("SlotConnector", (), direct)
+
+
+@pytest.mark.parametrize(
+    "capacity,step,warning,suggested",
+    [
+        (10, 8192, "single Load", 23),
+        (20, 8192, "single Load", 23),
+        (23, 8192, "8 Dump steps", 24),
+        (24, 8192, None, None),
+        (24, 16384, "8 Dump steps", 26),
+        (30, 16384, None, None),
+        (20, None, "single Load", 23),
+        (23, None, None, None),
+    ],
+)
+def test_minimax_slot_thresholds(slot_connector, capacity, step, warning, suggested):
+    worker = slot_connector()
+    worker.is_mla = worker._is_kv_consumer = False
+    worker.block_size, worker.blocks_per_chunk = 128, 1
+    worker._vllm_config = NS(
+        model_config=NS(max_model_len=1048576),
+        scheduler_config=NS(max_num_batched_tokens=step),
+    )
+    config = dict(
+        store_pipeline="Cache|Posix",
+        device_id=0,
+        local_rank_size=8,
+        cache_rank_capacity_gb=capacity,
+        shard_size=2949120,
+        block_size=2949120,
+    )
+    prefix = cache_config.configure_cache_capacity(config)
+    worker._validate_cache_capacity("UcmPipelineStore", config, None, prefix)
+    hint = config["cache_registration_hint"]
+    assert "longest Load=23 GiB/rank" in hint
+    if step is None:
+        assert "recommended" not in hint
+    else:
+        target = 26 if step == 16384 else 24
+        assert f"recommended minimum (Load + 8 Dump steps)={target} GiB/rank" in hint
+    cache_config.logger.info.assert_called_once()
+    fmt, *args = cache_config.logger.info.call_args.args
+    assert fmt % tuple(args) == (
+        f"Cache capacity: platform=unknown per_rank={capacity}GiB(configured) "
+        f"local_ranks=8 store=KV capacity={capacity * 8}GiB "
+        f"slots_per_rank={capacity * (1 << 30) // 2949120} slots_for_max_len_request=8192"
+    )
+    if warning is None:
+        cache_config.logger.warning_once.assert_not_called()
+    else:
+        cache_config.logger.warning_once.assert_called_once()
+        fmt, *args = cache_config.logger.warning_once.call_args.args
+        message = fmt % tuple(args)
+        assert warning in message
+        if warning == "single Load":
+            assert "8192" in message and "max_model_len=1048576" in message
+            assert message.endswith(hint)
+            assert f"longest Load={suggested} GiB/rank" in message
+        else:
+            assert f"cache_rank_capacity_gb={suggested} GiB" in message
+
+
+def test_slot_a5_registration_hint_is_a_minimum_not_a_new_default(monkeypatch):
+    monkeypatch.setattr(cache_config, "get_cache_device_family", lambda: "A5")
+    config = dict(
+        store_pipeline="Cache|Posix",
+        local_rank_size=8,
+        shard_size=65536,
+        block_size=65536,
+    )
+    cache_config.configure_cache_capacity(config)
+    cache_config.validate_cache_slots(
+        config,
+        cache_config.CacheSlots(1024, 64),
+        store="KV",
+        max_model_len=131072,
+        step_tokens=8192,
+    )
+    assert config["cache_buffer_capacity_gb"] == 8 * 40
+    assert (
+        "recommended minimum (Load + 8 Dump steps)=1 GiB/rank"
+        in config["cache_registration_hint"]
+    )
+
+
+def test_slot_layerwise_warning_distinguishes_load_from_write_headroom():
+    config = dict(
+        store_pipeline="Cache|Posix",
+        local_rank_size=1,
+        cache_buffer_capacity_gb=3,
+        shard_size=1 << 20,
+        block_size=64 << 20,
+    )
+    cache_config.validate_cache_slots(
+        config,
+        slot_module.CacheSlots(4096, 32),
+        store="KV",
+        max_model_len=524288,
+        step_tokens=4096,
+    )
+    cache_config.logger.warning_once.assert_called_once()
+    fmt, *args = cache_config.logger.warning_once.call_args.args
+    message = fmt % tuple(args)
+    assert "4096 for a single Load" in message
+    assert "longest Load=4 GiB/rank" in message
+    assert "recommended minimum (Load + 8 Dump steps)=20 GiB/rank" in message
+
+
+@pytest.mark.parametrize("pipeline", ["Cache", "Cache|Empty", "Cache|Posix"])
+def test_slot_physical_floor_is_independent_of_context(pipeline):
+    config = dict(
+        store_pipeline=pipeline,
+        local_rank_size=4,
+        cache_buffer_capacity_gb=4,
+        shard_size=1 << 20,
+        block_size=1 << 20,
+        cache_load_exclusive_buffer_number=4093,
+    )
+    slots = slot_module.CacheSlots(8192, 64)
+    kwargs = dict(store="KV", max_model_len=1048576, step_tokens=8192)
+    with pytest.raises(ValueError, match="min_slots_per_rank=1025.*at least 2 GiB"):
+        cache_config.validate_cache_slots(config, slots, **kwargs)
+    config["cache_load_exclusive_buffer_number"] = 4092
+    available, bounds = cache_config.validate_cache_slots(config, slots, **kwargs)
+    assert available == bounds.minimum == 1024
+    fields = bounds.log_fields(available)
+    assert "min_slots_per_rank=1024" in fields
+    assert ("slots_for_max_len_request=8192" in fields) is (pipeline == "Cache|Posix")
+    assert cache_config.logger.warning_once.called is (pipeline == "Cache|Posix")
+    assert ("cache_registration_hint" in config) is (pipeline == "Cache|Posix")
+
+
+@pytest.mark.parametrize("store,load,target", [("FA", 5, 7), ("WA", 6, 8)])
+def test_slot_registration_hint_uses_unsplit_rank_budget(store, load, target):
+    config = dict(
+        store_pipeline="Cache|Posix",
+        local_rank_size=4,
+        cache_buffer_capacity_gb=32,
+        shard_size=1 << 20,
+        block_size=1 << 20,
+    )
+    cache_config.validate_cache_slots(
+        config,
+        slot_module.CacheSlots(3072, 128),
+        store=store,
+        max_model_len=393216,
+        step_tokens=16384,
+        split_fa=True,
+    )
+    hint = config["cache_registration_hint"]
+    assert f"{store} only" in hint
+    assert f"longest Load={load} GiB/rank" in hint
+    assert f"recommended minimum (Load + 8 Dump steps)={target} GiB/rank" in hint
+
+
+def test_slot_load_sharing_and_state_groups(slot_connector):
+    worker = slot_connector()
+    worker.is_mla = True
+    worker.block_size, worker.blocks_per_chunk, worker.cp_world_size = 128, 1, 1
+    assert worker._cache_slots(1048576, 8192, 8, "KV").load == 1024
+    assert worker._cache_slots(1048576, 8192, 8, "FA").load == 1024
+    assert worker._cache_slots(1048576, 8192, 8, "WA").load == 1
+    worker.cp_world_size = 2
+    worker.block_size = 256
+    assert worker._cache_slots(1048576, 8192, 8, "KV").load == 4096
+    worker.blocks_per_chunk = 2
+    assert worker._cache_slots(1048577, 8192, 8, "KV").load == 2049
+
+    worker.dcp_world_size = worker.blocks_per_chunk = 1
+    worker._vllm_config = NS()
+    worker._kv_cache_config = NS(
+        kv_cache_groups=[NS(kv_cache_spec=NS(block_size=128))] * 4
+    )
+    worker._owned_group_ids, worker._state_group_ids = {0, 1, 2}, {2, 3}
+    worker.use_layerwise = False
+    assert worker.hla_slots(1048576, 8192, 8, "KV").load == 2048
+    worker.is_mla = False
+    assert worker.hla_slots(1048576, 8192, 8, "KV").load == 16385
+    worker.use_layerwise = True
+    assert worker.hla_slots(1048576, 8192, 8, "KV").load == 8192
+
+
+def test_slot_budget_reserve_memory_only_and_layerwise():
+    slots = slot_module.CacheSlots(256, 256)
+    cfg = {"store_pipeline": "Cache|Posix"}
+    assert slots.bounds(cfg, 4) == (1, 256, 2304)
+    assert slots.bounds(cfg, 4, 64) == (1, 256, 256 + 2048 * 64)
+    cfg["cache_load_exclusive_buffer_number"] = 1025
+    assert slots.bounds(cfg, 4).minimum == 258
+    for pipeline in ("Cache", "Cache|Empty"):
+        assert slots.bounds({"store_pipeline": pipeline}, 4) == (1, 0, 1)
+
+
 def test_cache_capacity_depends_on_domain_workers():
     config = {"local_rank_size": 2, "cache_rank_capacity_gb": 10}
     cache_config.configure_cache_capacity(config)
@@ -274,11 +505,9 @@ def test_ec_capacity_defaults_to_three_gib_on_all_devices(
     }
     if explicit_none:
         config["cache_rank_capacity_gb"] = None
-    cache_config.configure_cache_capacity(config, store="EC")
+    message = cache_config.configure_cache_capacity(config, store="EC")
 
     assert config["cache_buffer_capacity_gb"] == 12
-    fmt, *args = cache_config.logger.info.call_args.args
-    message = fmt % tuple(args)
     assert message == (
         f"Cache capacity: platform={family} per_rank=3GiB(default) "
         "local_ranks=4 store=EC capacity=12GiB"
@@ -313,15 +542,14 @@ def test_cache_capacity_logs_worker_identity_and_domain_budget(
         "device_id": device_id,
         "store_pipeline": pipeline,
     }
-    cache_config.configure_cache_capacity(config, store="WA")
+    message = cache_config.configure_cache_capacity(config, store="WA")
     if logged:
-        fmt, *args = cache_config.logger.info.call_args.args
-        assert fmt % tuple(args) == (
+        assert message == (
             "Cache capacity: platform=unknown per_rank=15GiB(configured) "
             "local_ranks=4 store=WA capacity=28GiB"
         )
     else:
-        cache_config.logger.info.assert_not_called()
+        assert not message
 
 
 @pytest.mark.parametrize(
@@ -649,7 +877,12 @@ def test_ec_store_configures_capacity_and_local_geometry(
         device_id=5 if worker else -1,
     )
     assert config["cache_buffer_capacity_gb"] == expected
-    assert cache_config.logger.info.called is worker
+    capacity_logs = [
+        call
+        for call in namespace["logger"].info.call_args_list
+        if call.args[0].startswith("Cache capacity:")
+    ]
+    assert len(capacity_logs) == int(worker)
     assert config["local_rank_size"] == 4
     gc_owner = not worker and dp_index == 0
     assert config["posix_gc_enable"] is gc_owner
