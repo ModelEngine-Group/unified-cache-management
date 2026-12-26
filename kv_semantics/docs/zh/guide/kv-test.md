@@ -237,7 +237,7 @@ output.realtime_file_max_bytes=104857600
 | `inference.engine` | key 和 namespace 解析规则，默认 `generic`；支持区分大小写的 `generic`、`vllm_ascend`、`sglang`，其他值打印警告并采用 generic |
 | `model.*` | 原样保存在 KvClientConfig::attrs 中，供内部模型布局解析器使用；Client 初始化和 config check 尚未应用，见[模型布局配置](kv-client-user-guide.md#模型布局配置) |
 
-`inference.engine` 控制 `CacheKey::FromString` 在路由前如何规范化，`kvns` 参数指定基础命名空间。`CacheKey::FromBytes` 保留原始八字节，不执行引擎解析。对于二进制 key，客户端使用非空 `kvns` 的哈希值作为命名空间 ID。如果 `kvns` 为空，则使用首个节点配置中的 `transport.kv_ns_id`（未配置时为 0）。
+`inference.engine` 控制 `CacheKey::FromString` 在路由前如何规范化，`kvns` 参数指定基础命名空间。`CacheKey::FromBytes` 保留原始八字节，不执行引擎解析。对于二进制 key，客户端使用 `kvns` 的哈希值作为命名空间 ID。
 
 - `generic` 对完整字符串求哈希，并使用传入的 namespace。
 - `vllm_ascend` 提取 `@group:<id>` 和 `@pp_rank:<id>`。例如基础 namespace `tenant` 和 `model@group:2@pp_rank:1@hash` 生成 namespace `tenant_group2_pp1` 和 key 身份 `model@hash`。其他字段（包括 layer 后缀）保留在身份中，不增加 layer offset。

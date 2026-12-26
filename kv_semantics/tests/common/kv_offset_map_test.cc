@@ -361,7 +361,7 @@ TEST(KvOffsetMapTest, QuantizedGlmSeparatesMainAndIndexerFormats)
 TEST(KvOffsetMapTest, VllmDsaConnectorKeysResolveToPlannedNamespaces)
 {
     constexpr auto engine = InferenceEngine::VLLM_ASCEND;
-    auto resolver = CreateDefaultKeyResolver({engine}, 0U);
+    auto resolver = CreateDefaultKeyResolver({engine});
     auto check = [&](bool layerwise, const std::vector<std::string>& keys) {
         auto cfg = MakeGlm52VllmConfig(layerwise);
         if (keys.size() == 2) {
@@ -668,7 +668,7 @@ TEST(KvOffsetMapTest, VllmSwaGroupsShareOneKeyAndKeepRawOffsetsUntilAlignment)
         {"model.vllm.device_type", "a5"                 },
         {"model.mtp_layers",       "3"                  }
     };
-    auto resolver = CreateDefaultKeyResolver(cfg.keyResolution, 0);
+    auto resolver = CreateDefaultKeyResolver(cfg.keyResolution);
     constexpr std::uint32_t sliceBytes = 69632;
     const auto target = HashNamespace("tenant-a_swa_pp0");
     NamespaceRemapper remapper;
@@ -1179,7 +1179,7 @@ TEST(KvOffsetMapTest, ConnectorKeysSelectTheComputedNamespaces)
 {
     KeyResolutionConfig cfg;
     cfg.engine = InferenceEngine::SGLANG;
-    auto resolver = CreateDefaultKeyResolver(cfg, 0U);
+    auto resolver = CreateDefaultKeyResolver(cfg);
     ResolvedCacheKey resolved;
     const std::vector<std::string> pools{"k",
                                          "indexer",
@@ -1201,7 +1201,7 @@ TEST(KvOffsetMapTest, ConnectorKeysSelectTheComputedNamespaces)
     EXPECT_EQ(resolved.gnsid, HashNamespace("tenant-a"));
 
     cfg.engine = InferenceEngine::VLLM_ASCEND;
-    resolver = CreateDefaultKeyResolver(cfg, 0U);
+    resolver = CreateDefaultKeyResolver(cfg);
     // vLLM-Ascend v0.30.0 _get_key_prefix keeps group and PP in each bulk key.
     for (const auto group : {0, 2, 11}) {
         const auto key =
