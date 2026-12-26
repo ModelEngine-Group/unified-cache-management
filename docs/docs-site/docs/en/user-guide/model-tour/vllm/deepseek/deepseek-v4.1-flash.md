@@ -10,7 +10,8 @@
 | --- | --- | --- |
 | A2 | `vLLM-Ascend 0.30.0 / 0.32.0rc1 / 0.34.0rc1` | `DeepSeek-V4.1-Flash-w4a8` / `DeepSeek-V4.1-Flash-w8a8` |
 | A3 | `vLLM-Ascend 0.34.0rc1` | [DeepSeek-V4.1-Flash-w4a8](https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4.1-Flash-1017-w4a8) |
-| A5 | `vLLM-Ascend 0.30.0 / 0.32.0rc1 / 0.34.0rc1 / 0.35.0rc1` | [DeepSeek-V4.1-Flash](https://www.modelscope.cn/models/deepseek-ai/DeepSeek-V4.1-Flash) |
+| A5 | `vLLM-Ascend 0.30.0 / 0.32.0rc1 / 0.34.0rc1` | [DeepSeek-V4.1-Flash-1017](https://www.modelscope.cn/models/deepseek-ai/DeepSeek-V4.1-Flash-1017) |
+| A5 | `vLLM-Ascend 0.35.0rc1` | [DeepSeek-V4.1-Flash-1214](https://www.modelscope.cn/models/deepseek-ai/DeepSeek-V4.1-Flash-1214) |
 | H100 | `vLLM 0.33.0 / 0.34.0 / 0.35.0` | `DeepSeek-V4.1-Flash` |
 
 <div class="ucm-model-selector" data-ucm-model-selector data-catalog='[{"device": "a2", "versions": ["0.30.0", "0.32.0rc1", "0.34.0rc1"]}, {"device": "a3", "versions": ["0.34.0rc1"]}, {"device": "a5", "versions": ["0.30.0", "0.32.0rc1", "0.34.0rc1", "0.35.0rc1"]}, {"device": "h100", "versions": ["0.33.0", "0.34.0", "0.35.0"]}]'></div>
@@ -187,12 +188,12 @@ docker run --rm -it \
 
 <div class="ucm-variant" data-device="a5" data-version="0.30.0" markdown>
 
-Deploy [DeepSeek-V4.1-Flash](https://www.modelscope.cn/models/deepseek-ai/DeepSeek-V4.1-Flash) with UCM on vLLM-Ascend using a prebuilt Docker image on Ascend 950DT. The service runs as a 1P1D PD-disaggregated deployment on two 950DT nodes.
+Deploy [DeepSeek-V4.1-Flash-1017](https://www.modelscope.cn/models/deepseek-ai/DeepSeek-V4.1-Flash-1017) with UCM on vLLM-Ascend using a prebuilt Docker image on Ascend 950DT. The service runs as a 1P1D PD-disaggregated deployment on two 950DT nodes.
 
 Set `MODEL_PATH` to the local model directory. `IMAGE` is the A5 **UCM image** published with UCM v0.11.0rc1. Run on **every node**:
 
 ```bash
-export MODEL_PATH=/data/weights/DeepSeek-V4.1-Flash
+export MODEL_PATH=/data/weights/DeepSeek-V4.1-Flash-1017
 export IMAGE=docker.io/unifiedcachemanager/vllm-ascend:v0.30.0-a5-ucm-0.11.0rc1
 export CONTAINER_NAME=deepseekv41flash-ucm-a5
 
@@ -207,7 +208,7 @@ docker run --rm -it \
     -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
     -v /usr/local/sbin:/usr/local/sbin \
     -v /usr/local/sbin/npu-smi:/usr/local/sbin/npu-smi \
-    -v "$MODEL_PATH:/data/weights/DeepSeek-V4.1-Flash:ro" \
+    -v "$MODEL_PATH:/data/weights/DeepSeek-V4.1-Flash-1017:ro" \
     -v /data/ucm:/data/ucm \
     -e ENABLE_UCM_PATCH=1 \
     -e UCM_LOG_PATH=/data/ucm/log \
@@ -222,12 +223,12 @@ This command requires [Ascend Docker Runtime](https://docs.vllm.ai/projects/asce
 
 <div class="ucm-variant" data-device="a5" data-version="0.32.0rc1" markdown>
 
-Deploy DeepSeek-V4.1-Flash with UCM on vLLM-Ascend 0.34.0rc1 using an A5 UCM image on Ascend 950DT. Both single-node (DP8/EP8) and 1P1D PD-disaggregated deployments on two 950DT nodes are provided; serving parameters follow the [official vLLM-Ascend guide](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/DeepSeek-V4.1-Flash.html).
+Deploy [DeepSeek-V4.1-Flash-1017](https://www.modelscope.cn/models/deepseek-ai/DeepSeek-V4.1-Flash-1017) with UCM on vLLM-Ascend 0.32.0rc1 using an A5 UCM image on Ascend 950DT. Both single-node (DP8/EP8) and 1P1D PD-disaggregated deployments on two 950DT nodes are provided; serving parameters follow the [official vLLM-Ascend guide](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/DeepSeek-V4.1-Flash.html).
 
 On the host, set `MODEL_PATH` to the local weights directory and `IMAGE` to an A5 image containing UCM and vLLM-Ascend v0.32.0rc1. Run on **every node**:
 
 ```bash
-export MODEL_PATH=/data/weights/DeepSeek-V4.1-Flash
+export MODEL_PATH=/data/weights/DeepSeek-V4.1-Flash-1017
 export IMAGE='<A5 UCM image with vLLM-Ascend v0.32.0rc1>'
 export CONTAINER_NAME=deepseekv41flash-ucm-a5-v0320rc1
 
@@ -242,7 +243,7 @@ docker run --rm -it \
     -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
     -v /usr/local/sbin:/usr/local/sbin \
     -v /usr/local/sbin/npu-smi:/usr/local/sbin/npu-smi \
-    -v "$MODEL_PATH:/data/weights/DeepSeek-V4.1-Flash:ro" \
+    -v "$MODEL_PATH:/data/weights/DeepSeek-V4.1-Flash-1017:ro" \
     -v /data/ucm:/data/ucm \
     -e ENABLE_UCM_PATCH=1 \
     -e UCM_LOG_PATH=/data/ucm/log \
@@ -257,12 +258,12 @@ This command requires [Ascend Docker Runtime](https://docs.vllm.ai/projects/asce
 
 <div class="ucm-variant" data-device="a5" data-version="0.34.0rc1" markdown>
 
-Deploy DeepSeek-V4.1-Flash with UCM on vLLM-Ascend 0.34.0rc1 using an A5 UCM image on Ascend 950DT. Both single-node (DP8/EP8) and 1P1D PD-disaggregated deployments on two 950DT nodes are provided; serving parameters follow the [official vLLM-Ascend guide](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/DeepSeek-V4.1-Flash.html).
+Deploy [DeepSeek-V4.1-Flash-1017](https://www.modelscope.cn/models/deepseek-ai/DeepSeek-V4.1-Flash-1017) with UCM on vLLM-Ascend 0.34.0rc1 using an A5 UCM image on Ascend 950DT. Both single-node (DP8/EP8) and 1P1D PD-disaggregated deployments on two 950DT nodes are provided; serving parameters follow the [official vLLM-Ascend guide](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/DeepSeek-V4.1-Flash.html).
 
 On the host, set `MODEL_PATH` to the local weights directory and `IMAGE` to an A5 image containing UCM and vLLM-Ascend v0.34.0rc1. Run on **every node**:
 
 ```bash
-export MODEL_PATH=/data/weights/DeepSeek-V4.1-Flash
+export MODEL_PATH=/data/weights/DeepSeek-V4.1-Flash-1017
 export IMAGE='<A5 UCM image with vLLM-Ascend v0.34.0rc1>'
 export CONTAINER_NAME=deepseekv41flash-ucm-a5-v0340rc1
 
@@ -277,7 +278,7 @@ docker run --rm -it \
     -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
     -v /usr/local/sbin:/usr/local/sbin \
     -v /usr/local/sbin/npu-smi:/usr/local/sbin/npu-smi \
-    -v "$MODEL_PATH:/data/weights/DeepSeek-V4.1-Flash:ro" \
+    -v "$MODEL_PATH:/data/weights/DeepSeek-V4.1-Flash-1017:ro" \
     -v /data/ucm:/data/ucm \
     -e ENABLE_UCM_PATCH=1 \
     -e UCM_LOG_PATH=/data/ucm/log \
@@ -292,12 +293,12 @@ This command requires [Ascend Docker Runtime](https://docs.vllm.ai/projects/asce
 
 <div class="ucm-variant" data-device="a5" data-version="0.35.0rc1" markdown>
 
-Deploy `DeepSeek-V4.1-Flash` on a single Ascend A5 host (eight 950PR or 950DT devices) using DP8 + EP. The service name is `dsv41`.
+Deploy [DeepSeek-V4.1-Flash-1214](https://www.modelscope.cn/models/deepseek-ai/DeepSeek-V4.1-Flash-1214) on a single Ascend A5 host (eight 950PR or 950DT devices) using DP8 + EP. The service name is `dsv41`.
 
 On a host with Ascend Docker Runtime, set `MODEL_PATH` to the local weights directory and `IMAGE` to an A5 image containing UCM and vLLM-Ascend v0.35.0rc1.
 
 ```bash
-export MODEL_PATH=/data/weights/DeepSeek-V4.1-Flash
+export MODEL_PATH=/data/weights/DeepSeek-V4.1-Flash-1214
 export IMAGE='<A5 UCM image with vLLM-Ascend v0.35.0rc1>'
 export CONTAINER_NAME=a5-deepseek-v4-1-flash-v0350rc1
 
@@ -312,7 +313,7 @@ docker run --rm -it \
     -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
     -v /usr/local/sbin:/usr/local/sbin \
     -v /usr/local/sbin/npu-smi:/usr/local/sbin/npu-smi \
-    -v "$MODEL_PATH:/share/models/DeepSeek-V4.1-Flash:ro" \
+    -v "$MODEL_PATH:/share/models/DeepSeek-V4.1-Flash-1214:ro" \
     -v /data/ucm:/data/ucm \
     -e ENABLE_UCM_PATCH=1 \
     -e UCM_LOG_PATH=/data/ucm/log \
@@ -916,7 +917,7 @@ This is a 1P1D PD-disaggregated deployment on two 950DT nodes: the Prefill node 
 set -e
 nic_name="<NIC_NAME>"
 local_ip="<PREFILL_NODE_IP>"
-model_path=/data/weights/DeepSeek-V4.1-Flash
+model_path=/data/weights/DeepSeek-V4.1-Flash-1017
 
 export VLLM_USE_V2_MODEL_RUNNER=1
 export VLLM_USE_FASTOKENS=1
@@ -1001,7 +1002,7 @@ wait
 set -e
 nic_name="<NIC_NAME>"
 local_ip="<DECODE_NODE_IP>"
-model_path=/data/weights/DeepSeek-V4.1-Flash
+model_path=/data/weights/DeepSeek-V4.1-Flash-1017
 
 export VLLM_USE_V2_MODEL_RUNNER=1
 export VLLM_USE_FASTOKENS=1
@@ -1097,7 +1098,7 @@ This is a 1P1D PD-disaggregated deployment on two 950DT nodes. Each node runs DP
 set -e
 nic_name="<NIC_NAME>"
 local_ip="<PREFILL_NODE_IP>"
-model_path=/data/weights/DeepSeek-V4.1-Flash
+model_path=/data/weights/DeepSeek-V4.1-Flash-1017
 
 export VLLM_USE_V2_MODEL_RUNNER=1
 export VLLM_USE_FASTOKENS=1
@@ -1186,7 +1187,7 @@ wait
 set -e
 nic_name="<NIC_NAME>"
 local_ip="<DECODE_NODE_IP>"
-model_path=/data/weights/DeepSeek-V4.1-Flash
+model_path=/data/weights/DeepSeek-V4.1-Flash-1017
 
 export VLLM_USE_V2_MODEL_RUNNER=1
 export VLLM_USE_FASTOKENS=1
@@ -1274,7 +1275,7 @@ The Prefill `--kv-transfer-config` chains `UCMConnector` with `MooncakeConnector
 Run **inside the container** on one 950DT host (eight devices):
 
 ```bash
-export MODEL_PATH=/data/weights/DeepSeek-V4.1-Flash
+export MODEL_PATH=/data/weights/DeepSeek-V4.1-Flash-1017
 export ENABLE_UCM_PATCH=1
 export UCM_LOG_PATH=/data/ucm/log
 export UC_LOGGER_LEVEL=info
@@ -1337,7 +1338,7 @@ This is a 1P1D PD-disaggregated deployment on two 950DT nodes. Each node runs DP
 set -e
 nic_name="<NIC_NAME>"
 local_ip="<PREFILL_NODE_IP>"
-model_path=/data/weights/DeepSeek-V4.1-Flash
+model_path=/data/weights/DeepSeek-V4.1-Flash-1017
 
 export VLLM_USE_V2_MODEL_RUNNER=1
 export VLLM_USE_FASTOKENS=1
@@ -1426,7 +1427,7 @@ wait
 set -e
 nic_name="<NIC_NAME>"
 local_ip="<DECODE_NODE_IP>"
-model_path=/data/weights/DeepSeek-V4.1-Flash
+model_path=/data/weights/DeepSeek-V4.1-Flash-1017
 
 export VLLM_USE_V2_MODEL_RUNNER=1
 export VLLM_USE_FASTOKENS=1
@@ -1512,7 +1513,7 @@ The Prefill `--kv-transfer-config` chains `UCMConnector` with `MooncakeConnector
 Run the following command in the same container.
 
 ```bash
-MODEL_PATH=/share/models/DeepSeek-V4.1-Flash
+MODEL_PATH=/share/models/DeepSeek-V4.1-Flash-1214
 LOG_FILE="/workspace/vllm_dsv41_$(date +%Y%m%d_%H%M%S).log"
 
 export ENABLE_UCM_PATCH=1
