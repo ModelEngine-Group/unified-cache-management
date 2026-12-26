@@ -440,6 +440,7 @@ EOF
 - `Cache|Posix` transfers KV data through host memory and persists it under `/data/ucm/cache`.
 - `posix_capacity_gb: 10240` sets the UCM-visible filesystem capacity in GiB; garbage collection starts when estimated KV cache usage reaches about 70% of it.
 - `posix_io_engine: "psync"` selects synchronous I/O; `posix_data_trans_concurrency: 32` limits concurrent Posix transfer tasks.
+- When launching with PCP8, add `cache_rank_capacity_gb: 20` under `ucm_connector_config` to avoid host memory registration failures with the A5 default (`40 GiB/rank`).
 
 For parameter definitions, see [Configuration Parameters](../../../../reference/config-parameters.md).
 
@@ -461,6 +462,8 @@ ucm_connectors:
       posix_data_trans_concurrency: 32
 EOF
 ```
+
+- When launching with PCP8, add `cache_rank_capacity_gb: 20` under `ucm_connector_config` to avoid host memory registration failures with the A5 default (`40 GiB/rank`).
 
 </div>
 
