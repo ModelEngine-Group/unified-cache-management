@@ -49,8 +49,5 @@ struct Request {
                                         // 仅 QUERY 提交时经 IoContext 下发
 };
 
-/** 按 testmode 生成待写入的 value 前缀（不补齐，尺寸 ≤ entry.length）：mode1 以原文 key、
- *  offset/length/毫秒时间戳拼种子串只写一次；mode2 用行尾 value 字段（超长截断，空则不写保持底色）
- */
-std::vector<std::uint8_t> BuildValueBlock(const RequestOrc &entry, int testmode,
-                                          std::int64_t seedTimeMs);
+/** testmode=1 的 PUT 种子串（原文 key、offset、length、毫秒时间戳），调用方按 IO 长度截断。 */
+std::string BuildValueSeed(const RequestOrc &entry, std::int64_t seedTimeMs);

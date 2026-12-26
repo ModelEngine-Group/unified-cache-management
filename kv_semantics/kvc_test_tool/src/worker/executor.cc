@@ -24,7 +24,6 @@
 
 #include "worker/executor.h"
 #include <algorithm>
-#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <fmt/format.h>
@@ -36,23 +35,6 @@
 #include "worker/kv_client_util.h"
 
 namespace {
-
-std::int64_t CurrentNs()
-{
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(
-               std::chrono::steady_clock::now().time_since_epoch())
-        .count();
-}
-
-/** input 的 ns 作为显式 kvns 参数随调用下发：协议帧 namespace id 由 kv client 哈希派生（与对端 view
- * 同口径）；exist 的 queryMode 经 QueryAsync 尾参显式下发（接口缺省 PREFIX 前缀匹配，工具两态都显式
- * 声明），工具行为不随 kv client conf 漂移 */
-kv::IoContext MakeIoContext(const Request &request)
-{
-    (void)request;
-    kv::IoContext options;
-    return options;
-}
 
 /** 逐行日志的 ns 回显：数字 nsid 来源时附原始 id，便于与对端/映射表对账 */
 std::string NsDisplay(const Request &request)
@@ -99,49 +81,58 @@ void Executor::SetClient(KvClientUtil *client) { client_ = client; }
 
 void Executor::SetAllocator(DeviceAllocator *allocator) { allocator_ = allocator; }
 
-void Executor::SetPerfMode(bool perf) { perf_ = perf; }
+void Executor::SetPerfMode(PerfMode mode) { perfMode_ = mode; }
 
 void Executor::SetStrongConsistency(bool on) { strongConsistency_ = on; }
 
 void Executor::SetDetailValueLimit(std::size_t bytes) { detailValueLimit_ = bytes; }
 
-bool Executor::Submit(OpType op, const Request &request, kv::TaskId &taskId, std::string &err)
+bool Executor::Submit(OpType op, const Request &request, kv::TaskId &taskId, std::int64_t &startNs,
+                      std::string &err)
 {
     if (client_ == nullptr) {
         err = "executor has no kv client bound";
         return false;
     }
     bool submitted = false;
+    ApiCallTiming timing(metrics_);
+    const kv::IoContext options;
     switch (op) {
         case OpType::QUERY:
             submitted = client_->QueryAsync(
-                request.ns, request.keys, taskId, MakeIoContext(request),
-                request.prefix ? kv::QueryMode::PREFIX : kv::QueryMode::EXACT, err);
+                request.ns, request.keys, taskId, options,
+                request.prefix ? kv::QueryMode::PREFIX : kv::QueryMode::EXACT, timing, err);
             break;
         case OpType::STORE:
-            submitted = client_->StoreAsync(request.ns, request.entries, taskId,
-                                            MakeIoContext(request), err);
+            submitted =
+                client_->StoreAsync(request.ns, request.entries, taskId, options, timing, err);
             break;
         case OpType::LOAD:
             if (strongConsistency_) {
                 submitted = client_->LoadAsyncWithConsistence(request.ns, request.entries, taskId,
-                                                              MakeIoContext(request), err);
+                                                              options, timing, err);
             } else {
-                submitted = client_->LoadAsync(request.ns, request.entries, taskId,
-                                               MakeIoContext(request), err);
+                submitted =
+                    client_->LoadAsync(request.ns, request.entries, taskId, options, timing, err);
             }
             break;
         case OpType::DELETE:
             submitted =
-                client_->DeleteAsync(request.ns, request.keys, taskId, MakeIoContext(request), err);
+                client_->DeleteAsync(request.ns, request.keys, taskId, options, timing, err);
             break;
     }
+    startNs = timing.startNs;
+    const std::size_t entryCount = (op == OpType::QUERY || op == OpType::DELETE)
+                                       ? request.keys.size()
+                                       : request.entries.size();
+    if (timing.endNs != 0) {
+        metrics_.RecordStageLatency(op, LatencyStage::SUBMIT, timing.endNs - startNs, entryCount);
+    }
     if (!submitted) {
-        LOG_ERROR("Executor: task submit failed: {}", err);
-        const std::size_t entryCount = (op == OpType::QUERY || op == OpType::DELETE)
-                                           ? request.keys.size()
-                                           : request.entries.size();
         metrics_.RecordTask(op, entryCount, 0, false, 0);
+        metrics_.RecordOutcome(entryCount, 0);
+        timing.FinishRecording();
+        LOG_ERROR("Executor: task submit failed: {}", err);
         return false;
     }
     return true;
@@ -151,30 +142,39 @@ bool Executor::Complete(OpType op, const Request &request, kv::TaskId taskId, st
                         std::int64_t startNs, std::string &err)
 {
     kv::TaskResult result;
-    if (!client_->Wait(taskId, 0, result, err)) {
-        LOG_ERROR("Executor: task wait failed: {}", err);
-        const std::size_t entryCount = (op == OpType::QUERY || op == OpType::DELETE)
-                                           ? request.keys.size()
-                                           : request.entries.size();
+    ApiCallTiming timing(metrics_);
+    const bool waited = client_->Wait(taskId, 0, result, timing, err);
+    const std::size_t entryCount = (op == OpType::QUERY || op == OpType::DELETE)
+                                       ? request.keys.size()
+                                       : request.entries.size();
+    if (timing.endNs != 0) {
+        metrics_.RecordStageLatency(op, LatencyStage::WAIT, timing.endNs - timing.startNs,
+                                    entryCount);
+    }
+    if (!waited) {
         metrics_.RecordTask(op, entryCount, 0, false, 0);
+        metrics_.RecordOutcome(entryCount, 0);
+        timing.FinishRecording();
+        LOG_ERROR("Executor: task wait failed: {}", err);
         return false;
     }
+    const std::int64_t latencyNs = timing.endNs - startNs;
     switch (op) {
-        case OpType::QUERY: return FinishQuery(request, reqIdx, result, startNs, err);
-        case OpType::STORE: return FinishStore(request, reqIdx, result, startNs, err);
-        case OpType::LOAD: return FinishLoad(request, reqIdx, result, startNs, err);
-        case OpType::DELETE: return FinishDelete(request, reqIdx, result, startNs, err);
+        case OpType::QUERY: return FinishQuery(request, reqIdx, result, latencyNs, timing, err);
+        case OpType::STORE: return FinishStore(request, reqIdx, result, latencyNs, timing, err);
+        case OpType::LOAD: return FinishLoad(request, reqIdx, result, latencyNs, timing, err);
+        case OpType::DELETE: return FinishDelete(request, reqIdx, result, latencyNs, timing, err);
     }
     err = "unknown op type";
     return false;
 }
 
 bool Executor::FinishQuery(const Request &request, std::size_t reqIdx, const kv::TaskResult &result,
-                           std::int64_t startNs, std::string &err)
+                           std::int64_t latencyNs, ApiCallTiming &timing, std::string &err)
 {
     (void)err;  // 签名与其余 Finish 统一；query 完成路径无工具链失败场景
     const std::vector<kv::CacheKey> &keys = request.keys;
-    metrics_.RecordTask(OpType::QUERY, keys.size(), 0, true, CurrentNs() - startNs);
+    metrics_.RecordTask(OpType::QUERY, keys.size(), 0, true, latencyNs);
 
     // 任务级失败或结果缺失：观察记录，不算工具链失败（无可信逐 key 数据，不写明细）。
     // 精确模式校验位图完整性；前缀模式校验长度值域（超范围判 invalid，防 found 下溢，
@@ -182,9 +182,10 @@ bool Executor::FinishQuery(const Request &request, std::size_t reqIdx, const kv:
     if (!result.status.ok() || !result.queryResult.has_value() ||
         (request.prefix ? result.queryResult->matchedKeyCount > keys.size()
                         : result.queryResult->exists.size() != keys.size())) {
+        metrics_.RecordOutcome(keys.size(), 0);
+        timing.FinishRecording();
         LOG_ERROR("Executor: query result invalid, task status code={}",
                   static_cast<int>(result.status.code));
-        metrics_.RecordOutcome(keys.size(), 0);
         return true;
     }
 
@@ -198,6 +199,7 @@ bool Executor::FinishQuery(const Request &request, std::size_t reqIdx, const kv:
         }
     }
     metrics_.RecordOutcome(0, keys.size() - found);
+    timing.FinishRecording();
 
     WriteExistLog(request, reqIdx, result);
     const std::uint64_t notFound = keys.size() - found;
@@ -211,16 +213,17 @@ bool Executor::FinishQuery(const Request &request, std::size_t reqIdx, const kv:
 }
 
 bool Executor::FinishStore(const Request &request, std::size_t reqIdx, const kv::TaskResult &result,
-                           std::int64_t startNs, std::string &err)
+                           std::int64_t latencyNs, ApiCallTiming &timing, std::string &err)
 {
     const std::vector<kv::KVBuffer> &entries = request.entries;
 
     // entry 级失败计数为观察口径；流量只计成功 entry 字节
     const std::size_t failed = CountFailed(result, entries.size());
     const std::uint64_t successBytes = SumOkBytes(result, entries);
-    metrics_.RecordTask(OpType::STORE, entries.size(), successBytes, true, CurrentNs() - startNs);
-    if (failed != 0) { LogTaskResult(result, "store"); }
+    metrics_.RecordTask(OpType::STORE, entries.size(), successBytes, true, latencyNs);
     metrics_.RecordOutcome(failed, 0);
+    timing.FinishRecording();
+    if (failed != 0) { LogTaskResult(result, "store"); }
 
     if (!WritePutGetLog(request, reqIdx, result, "put", err)) {
         return false;
@@ -230,7 +233,7 @@ bool Executor::FinishStore(const Request &request, std::size_t reqIdx, const kv:
 }
 
 bool Executor::FinishLoad(const Request &request, std::size_t reqIdx, const kv::TaskResult &result,
-                          std::int64_t startNs, std::string &err)
+                          std::int64_t latencyNs, ApiCallTiming &timing, std::string &err)
 {
     const std::vector<kv::KVBuffer> &entries = request.entries;
 
@@ -261,13 +264,13 @@ bool Executor::FinishLoad(const Request &request, std::size_t reqIdx, const kv::
             notFound = entries.size();
         } else {
             failed = entries.size();
-            LogTaskResult(result, "load");
         }
     } else {
         successBytes = SumBytes(entries);
     }
-    metrics_.RecordTask(OpType::LOAD, entries.size(), successBytes, true, CurrentNs() - startNs);
+    metrics_.RecordTask(OpType::LOAD, entries.size(), successBytes, true, latencyNs);
     metrics_.RecordOutcome(failed, notFound);
+    timing.FinishRecording();
     if (failed != 0) { LogTaskResult(result, "load"); }
 
     if (!WritePutGetLog(request, reqIdx, result, "get", err)) { return false; }
@@ -302,7 +305,7 @@ bool Executor::WritePutGetLog(const Request &request, std::size_t reqIdx,
                                   : batchCode;
 
         // perf 模式仅打印失败请求（含未命中），成功跳过
-        if (perf_ && batchCode == 0 && entryCode == 0) { continue; }
+        if (perfMode_ != PerfMode::OFF && batchCode == 0 && entryCode == 0) { continue; }
 
         const KeyParts parts = (i < request.keyParts.size()) ? request.keyParts[i] : KeyParts{};
         const std::string rawKey =
@@ -314,7 +317,7 @@ bool Executor::WritePutGetLog(const Request &request, std::size_t reqIdx,
         const bool entryOk =
             (i < result.entryStatus.size()) ? result.entryStatus[i].ok() : result.status.ok();
 
-        // get 总是读回缓冲（哨兵串即"没读到数据"），put 仅成功 entry 读回；均经分配器 D2H
+        // on_high 跳过数据读回；其余模式的已打印明细沿用缓冲读回逻辑。
         std::string value = "-";
         std::string tail = "-";
         const kv::MemoryRegion &region = entries[i].buffer.region;
@@ -323,7 +326,8 @@ bool Executor::WritePutGetLog(const Request &request, std::size_t reqIdx,
         std::size_t headLen = valueBytes;
         if (detailValueLimit_ != 0) { headLen = std::min(headLen, detailValueLimit_); }
         const std::size_t tailLen = std::min<std::size_t>(8, blockLen);
-        if ((isGet || entryOk) && (headLen != 0 || tailLen != 0)) {
+        if (perfMode_ != PerfMode::ON_HIGH && (isGet || entryOk) &&
+            (headLen != 0 || tailLen != 0)) {
             if (allocator_ == nullptr) {
                 err = "req log readback requires a device allocator bound";
                 return false;
@@ -370,7 +374,7 @@ void Executor::WriteExistLog(const Request &request, std::size_t reqIdx,
                              const kv::TaskResult &result)
 {
     // perf 模式仅打印失败请求（精确模式：任一 key 未存在；前缀模式：前缀断点）
-    if (perf_) {
+    if (perfMode_ != PerfMode::OFF) {
         const bool allHit =
             request.prefix
                 ? result.queryResult->matchedKeyCount >= request.keys.size()
@@ -413,7 +417,7 @@ void Executor::WriteDeleteLog(const Request &request, std::size_t reqIdx, std::u
                               const std::string &deleteResult)
 {
     // perf 模式仅打印失败请求
-    if (perf_ && notFound == 0 && failed == 0) { return; }
+    if (perfMode_ != PerfMode::OFF && notFound == 0 && failed == 0) { return; }
 
     std::string rawKeys;
     std::string highs;
@@ -428,11 +432,12 @@ void Executor::WriteDeleteLog(const Request &request, std::size_t reqIdx, std::u
 }
 
 bool Executor::FinishDelete(const Request &request, std::size_t reqIdx,
-                            const kv::TaskResult &result, std::int64_t startNs, std::string &err)
+                            const kv::TaskResult &result, std::int64_t latencyNs,
+                            ApiCallTiming &timing, std::string &err)
 {
     (void)err;  // 签名与其余 Finish 统一；delete 完成路径无工具链失败场景
     const std::vector<kv::CacheKey> &keys = request.keys;
-    metrics_.RecordTask(OpType::DELETE, keys.size(), 0, true, CurrentNs() - startNs);
+    metrics_.RecordTask(OpType::DELETE, keys.size(), 0, true, latencyNs);
 
     // entry 级分类优先；entryStatus 为空（任务未到 entry 层）时按任务级整体归类
     std::uint64_t notFound = 0;
@@ -474,6 +479,7 @@ bool Executor::FinishDelete(const Request &request, std::size_t reqIdx,
         for (std::size_t i = 0; i < keys.size(); ++i) { appendResult(true); }
     }
     metrics_.RecordOutcome(failed, notFound);
+    timing.FinishRecording();
     if (failed != 0) { LogTaskResult(result, "delete"); }
 
     WriteDeleteLog(request, reqIdx, notFound, failed, deleted, deleteResult);

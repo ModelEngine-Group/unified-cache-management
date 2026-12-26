@@ -23,25 +23,14 @@
  * */
 
 #include "request/request.h"
-#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
 #include <ctime>
 #include <string>
-#include <vector>
 
-std::vector<std::uint8_t> BuildValueBlock(const RequestOrc &entry, int testmode,
-                                          std::int64_t seedTimeMs)
+std::string BuildValueSeed(const RequestOrc &entry, std::int64_t seedTimeMs)
 {
-    // 只写前缀不补齐：后续内容保持启动 memset 的 'A' 底色或上次写入残留（缓冲复用）；
-    // IO 长度由 entry.length 决定，与此处无关
-    if (testmode == 2) {
-        const std::size_t prefix =
-            std::min(entry.value.size(), static_cast<std::size_t>(entry.length));
-        return std::vector<std::uint8_t>(entry.value.begin(), entry.value.begin() + prefix);
-    }
-
     std::array<char, 32> timeBuf{};
     std::tm tmNow{};
     // 毫秒固定 3 位数字 0 补齐（0 毫秒输出 ".000"），保证种子串长度稳定
@@ -56,8 +45,6 @@ std::vector<std::uint8_t> BuildValueBlock(const RequestOrc &entry, int testmode,
             std::snprintf(timeBuf.data() + secLen, timeBuf.size() - secLen, ".%03d", millis);
         }
     }
-    const std::string seed = entry.rawKey + " " + std::to_string(entry.offset) + " " +
-                             std::to_string(entry.length) + " " + timeBuf.data();
-    const std::size_t prefix = std::min(seed.size(), static_cast<std::size_t>(entry.length));
-    return std::vector<std::uint8_t>(seed.begin(), seed.begin() + prefix);
+    return entry.rawKey + " " + std::to_string(entry.offset) + " " + std::to_string(entry.length) +
+           " " + timeBuf.data();
 }
