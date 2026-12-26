@@ -16,9 +16,13 @@
 // 使盘框分盘/分链均匀；读写查经同一变换，语义一致。
 namespace NDS {
 API_EXPORT int32_t init(void *memAddr, uint64_t length, const char *path_nds_config = nullptr);
+API_EXPORT int32_t init(void *memAddr, uint64_t length, const char *path_nds_config,
+                        const char *path_agent_config);
 
 API_EXPORT int32_t initMulti(std::vector<void *> memAddrs, std::vector<uint64_t> lengths,
                              const char *path_nds_config = nullptr);
+API_EXPORT int32_t initMulti(std::vector<void *> memAddrs, std::vector<uint64_t> lengths,
+                             const char *path_nds_config, const char *path_agent_config);
 
 API_EXPORT int32_t isExists(std::vector<uint64_t> blockIdLows, std::vector<uint16_t> blockIdHighs,
                             uint32_t nsid = 0);

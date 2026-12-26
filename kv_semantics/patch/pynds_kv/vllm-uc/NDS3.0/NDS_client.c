@@ -54,6 +54,7 @@ static int cid_tail = 0;
 static int cid_count = 0;
 
 const char *global_path_nds_config;
+const char *global_path_agent_config;
 uint32_t g_io_request_timeout = 10000;  // 10 秒超时
 uint32_t g_io_max_retry_count = 1;
 
@@ -2988,6 +2989,11 @@ void nds_kv_get_nds_config(const char *path_nds_config)
     global_path_nds_config = path_nds_config;
 }
 
+void nds_kv_get_agent_config(const char *path_agent_config)
+{
+    global_path_agent_config = path_agent_config;
+}
+
 static NDS_ERROR_T nds_init_bind_thread(int base_core)
 {
     cpu_set_t cpuset;
@@ -3164,7 +3170,11 @@ NDS_ERROR_T nds_init(void **kv_cache, int mr_num)
 
     g_cfg.sceneMode = SceneMode(global_path_nds_config);
     if (g_cfg.sceneMode == 1) {
-        if (AgentInit("conf/agent.conf")) {
+        const char *path_agent_config = global_path_agent_config;
+        if (path_agent_config == NULL || path_agent_config[0] == '\0') {
+            path_agent_config = "conf/agent.conf";
+        }
+        if (AgentInit(path_agent_config)) {
             LOG_E("ClusterAgentInit field.");
             return NDS_FAILED;
         }

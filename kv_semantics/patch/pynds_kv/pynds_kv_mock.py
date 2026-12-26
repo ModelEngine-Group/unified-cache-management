@@ -16,11 +16,11 @@ def _is_valid_registration(buffer, length):
     return address % _PAGE_SIZE == 0
 
 
-def init(buffer, length, nds_config_path=None):
-    return init_multi([buffer], [length], nds_config_path)
+def init(buffer, length, nds_config_path=None, agent_config_path=None):
+    return init_multi([buffer], [length], nds_config_path, agent_config_path)
 
 
-def init_multi(buffers, lengths, nds_config_path=None):
+def init_multi(buffers, lengths, nds_config_path=None, agent_config_path=None):
     if not buffers or len(buffers) != len(lengths):
         raise ValueError("buffers and lengths must be non-empty and have equal length")
     if not all(
