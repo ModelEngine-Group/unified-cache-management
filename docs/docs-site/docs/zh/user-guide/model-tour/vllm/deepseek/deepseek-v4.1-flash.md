@@ -10,7 +10,8 @@
 | --- | --- | --- |
 | A2 | `vLLM-Ascend 0.30.0 / 0.32.0rc1 / 0.34.0rc1` | `DeepSeek-V4.1-Flash-w4a8` / `DeepSeek-V4.1-Flash-w8a8` |
 | A3 | `vLLM-Ascend 0.34.0rc1` | [DeepSeek-V4.1-Flash-w4a8](https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4.1-Flash-1017-w4a8) |
-| A5 | `vLLM-Ascend 0.30.0 / 0.32.0rc1 / 0.34.0rc1 / 0.35.0rc1` | [DeepSeek-V4.1-Flash](https://www.modelscope.cn/models/deepseek-ai/DeepSeek-V4.1-Flash) |
+| A5 | `vLLM-Ascend 0.30.0 / 0.32.0rc1 / 0.34.0rc1` | [DeepSeek-V4.1-Flash-1017](https://www.modelscope.cn/models/deepseek-ai/DeepSeek-V4.1-Flash-1017) |
+| A5 | `vLLM-Ascend 0.35.0rc1` | [DeepSeek-V4.1-Flash-1214](https://www.modelscope.cn/models/deepseek-ai/DeepSeek-V4.1-Flash-1214) |
 | H100 | `vLLM 0.33.0 / 0.34.0 / 0.35.0` | `DeepSeek-V4.1-Flash` |
 
 <div class="ucm-model-selector" data-ucm-model-selector data-catalog='[{"device": "a2", "versions": ["0.30.0", "0.32.0rc1", "0.34.0rc1"]}, {"device": "a3", "versions": ["0.34.0rc1"]}, {"device": "a5", "versions": ["0.30.0", "0.32.0rc1", "0.34.0rc1", "0.35.0rc1"]}, {"device": "h100", "versions": ["0.33.0", "0.34.0", "0.35.0"]}]'></div>
@@ -189,12 +190,12 @@ docker run --rm -it \
 
 <div class="ucm-variant" data-device="a5" data-version="0.30.0" markdown>
 
-本节使用预构建 Docker 镜像，在 Ascend 950DT 上通过 vLLM-Ascend 部署 [DeepSeek-V4.1-Flash](https://www.modelscope.cn/models/deepseek-ai/DeepSeek-V4.1-Flash) 并接入 UCM。服务以 1P1D PD 分离架构部署在两个 950DT 节点。
+本节使用预构建 Docker 镜像，在 Ascend 950DT 上通过 vLLM-Ascend 部署 [DeepSeek-V4.1-Flash-1017](https://www.modelscope.cn/models/deepseek-ai/DeepSeek-V4.1-Flash-1017) 并接入 UCM。服务以 1P1D PD 分离架构部署在两个 950DT 节点。
 
 将 `MODEL_PATH` 设为本地模型目录。`IMAGE` 使用 UCM v0.11.0rc1 发布的 A5 **UCM 镜像**。在**每个节点**的宿主机执行：
 
 ```bash
-export MODEL_PATH=/data/weights/DeepSeek-V4.1-Flash
+export MODEL_PATH=/data/weights/DeepSeek-V4.1-Flash-1017
 export IMAGE=docker.io/unifiedcachemanager/vllm-ascend:v0.30.0-a5-ucm-0.11.0rc1
 export CONTAINER_NAME=deepseekv41flash-ucm-a5
 
@@ -209,7 +210,7 @@ docker run --rm -it \
     -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
     -v /usr/local/sbin:/usr/local/sbin \
     -v /usr/local/sbin/npu-smi:/usr/local/sbin/npu-smi \
-    -v "$MODEL_PATH:/data/weights/DeepSeek-V4.1-Flash:ro" \
+    -v "$MODEL_PATH:/data/weights/DeepSeek-V4.1-Flash-1017:ro" \
     -v /data/ucm:/data/ucm \
     -e ENABLE_UCM_PATCH=1 \
     -e UCM_LOG_PATH=/data/ucm/log \
@@ -224,12 +225,12 @@ docker run --rm -it \
 
 <div class="ucm-variant" data-device="a5" data-version="0.32.0rc1" markdown>
 
-使用 A5 UCM 镜像在 Ascend 950DT 上通过 vLLM-Ascend 0.34.0rc1 部署 DeepSeek-V4.1-Flash 并接入 UCM。提供单机（DP8/EP8）和两个 950DT 节点的 1P1D PD 分离两种部署方式；服务参数参考 [vLLM-Ascend 官方指南](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/DeepSeek-V4.1-Flash.html)。
+使用 A5 UCM 镜像在 Ascend 950DT 上通过 vLLM-Ascend 0.32.0rc1 部署 [DeepSeek-V4.1-Flash-1017](https://www.modelscope.cn/models/deepseek-ai/DeepSeek-V4.1-Flash-1017) 并接入 UCM。提供单机（DP8/EP8）和两个 950DT 节点的 1P1D PD 分离两种部署方式；服务参数参考 [vLLM-Ascend 官方指南](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/DeepSeek-V4.1-Flash.html)。
 
 在宿主机上将 `MODEL_PATH` 设为本地权重目录，将 `IMAGE` 设为包含 UCM 和 vLLM-Ascend v0.32.0rc1 的 A5 镜像。每个节点都执行：
 
 ```bash
-export MODEL_PATH=/data/weights/DeepSeek-V4.1-Flash
+export MODEL_PATH=/data/weights/DeepSeek-V4.1-Flash-1017
 export IMAGE='<A5 UCM image with vLLM-Ascend v0.32.0rc1>'
 export CONTAINER_NAME=deepseekv41flash-ucm-a5-v0320rc1
 
@@ -244,7 +245,7 @@ docker run --rm -it \
     -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
     -v /usr/local/sbin:/usr/local/sbin \
     -v /usr/local/sbin/npu-smi:/usr/local/sbin/npu-smi \
-    -v "$MODEL_PATH:/data/weights/DeepSeek-V4.1-Flash:ro" \
+    -v "$MODEL_PATH:/data/weights/DeepSeek-V4.1-Flash-1017:ro" \
     -v /data/ucm:/data/ucm \
     -e ENABLE_UCM_PATCH=1 \
     -e UCM_LOG_PATH=/data/ucm/log \
@@ -259,12 +260,12 @@ docker run --rm -it \
 
 <div class="ucm-variant" data-device="a5" data-version="0.34.0rc1" markdown>
 
-使用 A5 UCM 镜像在 Ascend 950DT 上通过 vLLM-Ascend 0.34.0rc1 部署 DeepSeek-V4.1-Flash 并接入 UCM。提供单机（DP8/EP8）和两个 950DT 节点的 1P1D PD 分离两种部署方式；服务参数参考 [vLLM-Ascend 官方指南](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/DeepSeek-V4.1-Flash.html)。
+使用 A5 UCM 镜像在 Ascend 950DT 上通过 vLLM-Ascend 0.34.0rc1 部署 [DeepSeek-V4.1-Flash-1017](https://www.modelscope.cn/models/deepseek-ai/DeepSeek-V4.1-Flash-1017) 并接入 UCM。提供单机（DP8/EP8）和两个 950DT 节点的 1P1D PD 分离两种部署方式；服务参数参考 [vLLM-Ascend 官方指南](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/DeepSeek-V4.1-Flash.html)。
 
 在宿主机上将 `MODEL_PATH` 设为本地权重目录，将 `IMAGE` 设为包含 UCM 和 vLLM-Ascend v0.34.0rc1 的 A5 镜像。每个节点都执行：
 
 ```bash
-export MODEL_PATH=/data/weights/DeepSeek-V4.1-Flash
+export MODEL_PATH=/data/weights/DeepSeek-V4.1-Flash-1017
 export IMAGE='<A5 UCM image with vLLM-Ascend v0.34.0rc1>'
 export CONTAINER_NAME=deepseekv41flash-ucm-a5-v0340rc1
 
@@ -279,7 +280,7 @@ docker run --rm -it \
     -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
     -v /usr/local/sbin:/usr/local/sbin \
     -v /usr/local/sbin/npu-smi:/usr/local/sbin/npu-smi \
-    -v "$MODEL_PATH:/data/weights/DeepSeek-V4.1-Flash:ro" \
+    -v "$MODEL_PATH:/data/weights/DeepSeek-V4.1-Flash-1017:ro" \
     -v /data/ucm:/data/ucm \
     -e ENABLE_UCM_PATCH=1 \
     -e UCM_LOG_PATH=/data/ucm/log \
@@ -294,12 +295,12 @@ docker run --rm -it \
 
 <div class="ucm-variant" data-device="a5" data-version="0.35.0rc1" markdown>
 
-在单机 8 卡 Ascend A5（950PR 或 950DT）上部署 `DeepSeek-V4.1-Flash`，采用 DP8 + EP。服务名为 `dsv41`。
+在单机 8 卡 Ascend A5（950PR 或 950DT）上部署 [DeepSeek-V4.1-Flash-1214](https://www.modelscope.cn/models/deepseek-ai/DeepSeek-V4.1-Flash-1214)，采用 DP8 + EP。服务名为 `dsv41`。
 
 在安装了 Ascend Docker Runtime 的宿主机上，将 `MODEL_PATH` 设为本地权重目录，将 `IMAGE` 替换为包含 UCM 和 vLLM-Ascend v0.35.0rc1 的 A5 镜像地址。
 
 ```bash
-export MODEL_PATH=/data/weights/DeepSeek-V4.1-Flash
+export MODEL_PATH=/data/weights/DeepSeek-V4.1-Flash-1214
 export IMAGE='<A5 UCM image with vLLM-Ascend v0.35.0rc1>'
 export CONTAINER_NAME=a5-deepseek-v4-1-flash-v0350rc1
 
@@ -314,7 +315,7 @@ docker run --rm -it \
     -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
     -v /usr/local/sbin:/usr/local/sbin \
     -v /usr/local/sbin/npu-smi:/usr/local/sbin/npu-smi \
-    -v "$MODEL_PATH:/share/models/DeepSeek-V4.1-Flash:ro" \
+    -v "$MODEL_PATH:/share/models/DeepSeek-V4.1-Flash-1214:ro" \
     -v /data/ucm:/data/ucm \
     -e ENABLE_UCM_PATCH=1 \
     -e UCM_LOG_PATH=/data/ucm/log \
@@ -944,7 +945,7 @@ vllm serve "$MODEL_PATH" \
 set -e
 nic_name="<NIC_NAME>"
 local_ip="<PREFILL_NODE_IP>"
-model_path=/data/weights/DeepSeek-V4.1-Flash
+model_path=/data/weights/DeepSeek-V4.1-Flash-1017
 
 export VLLM_USE_V2_MODEL_RUNNER=1
 export VLLM_USE_FASTOKENS=1
@@ -1029,7 +1030,7 @@ wait
 set -e
 nic_name="<NIC_NAME>"
 local_ip="<DECODE_NODE_IP>"
-model_path=/data/weights/DeepSeek-V4.1-Flash
+model_path=/data/weights/DeepSeek-V4.1-Flash-1017
 
 export VLLM_USE_V2_MODEL_RUNNER=1
 export VLLM_USE_FASTOKENS=1
@@ -1125,7 +1126,7 @@ Prefill 侧通过 `MultiConnector` 将 `UCMConnector` 与 `MooncakeConnectorV2` 
 set -e
 nic_name="<NIC_NAME>"
 local_ip="<PREFILL_NODE_IP>"
-model_path=/data/weights/DeepSeek-V4.1-Flash
+model_path=/data/weights/DeepSeek-V4.1-Flash-1017
 
 export VLLM_USE_V2_MODEL_RUNNER=1
 export VLLM_USE_FASTOKENS=1
@@ -1214,7 +1215,7 @@ wait
 set -e
 nic_name="<NIC_NAME>"
 local_ip="<DECODE_NODE_IP>"
-model_path=/data/weights/DeepSeek-V4.1-Flash
+model_path=/data/weights/DeepSeek-V4.1-Flash-1017
 
 export VLLM_USE_V2_MODEL_RUNNER=1
 export VLLM_USE_FASTOKENS=1
@@ -1302,7 +1303,7 @@ Prefill 的 `--kv-transfer-config` 通过 `MultiConnector` 串联 `UCMConnector`
 在单个 950DT 节点（8 卡）的容器内执行：
 
 ```bash
-export MODEL_PATH=/data/weights/DeepSeek-V4.1-Flash
+export MODEL_PATH=/data/weights/DeepSeek-V4.1-Flash-1017
 export ENABLE_UCM_PATCH=1
 export UCM_LOG_PATH=/data/ucm/log
 export UC_LOGGER_LEVEL=info
@@ -1365,7 +1366,7 @@ vllm serve "$MODEL_PATH" \
 set -e
 nic_name="<NIC_NAME>"
 local_ip="<PREFILL_NODE_IP>"
-model_path=/data/weights/DeepSeek-V4.1-Flash
+model_path=/data/weights/DeepSeek-V4.1-Flash-1017
 
 export VLLM_USE_V2_MODEL_RUNNER=1
 export VLLM_USE_FASTOKENS=1
@@ -1454,7 +1455,7 @@ wait
 set -e
 nic_name="<NIC_NAME>"
 local_ip="<DECODE_NODE_IP>"
-model_path=/data/weights/DeepSeek-V4.1-Flash
+model_path=/data/weights/DeepSeek-V4.1-Flash-1017
 
 export VLLM_USE_V2_MODEL_RUNNER=1
 export VLLM_USE_FASTOKENS=1
@@ -1540,7 +1541,7 @@ Prefill 的 `--kv-transfer-config` 通过 `MultiConnector` 串联 `UCMConnector`
 在同一容器内执行以下命令。
 
 ```bash
-MODEL_PATH=/share/models/DeepSeek-V4.1-Flash
+MODEL_PATH=/share/models/DeepSeek-V4.1-Flash-1214
 LOG_FILE="/workspace/vllm_dsv41_$(date +%Y%m%d_%H%M%S).log"
 
 export ENABLE_UCM_PATCH=1
