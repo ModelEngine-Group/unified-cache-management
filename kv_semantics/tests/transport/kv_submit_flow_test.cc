@@ -341,7 +341,7 @@ TEST(AsuSubmitFlowTest, SendSubBatchBuffersReadsSendCountsFromAttrs)
     };
     CreateTaskExecutor(transport);
 
-    TransProvider::SendIoBatch ioBatch{nullptr, nullptr, nullptr, 0};
+    TransProvider::SendIoBatch ioBatch{nullptr, nullptr, nullptr, 0, 1};
     std::vector<TransProvider::SendIoBatch> ioBatches = {ioBatch};
 
     std::vector<TransportSubBatchContext> subBatchContexts(1);
@@ -411,8 +411,8 @@ TEST(AsuSubmitFlowTest, SendSubBatchBuffersReportsSendFailures)
     ASSERT_EQ(channel0, channel1);
 
     std::vector<TransProvider::SendIoBatch> ioBatches = {
-        TransProvider::SendIoBatch{channel0->GetConnection(), nullptr, nullptr, 0},
-        TransProvider::SendIoBatch{channel1->GetConnection(), nullptr, nullptr, 0},
+        TransProvider::SendIoBatch{channel0->GetConnection(), nullptr, nullptr, 0, 1},
+        TransProvider::SendIoBatch{channel1->GetConnection(), nullptr, nullptr, 0, 1},
     };
     std::vector<TransportSubBatchContext> subBatchContexts(2);
     subBatchContexts[0].state = TransportSubBatchState::PENDING;
@@ -485,8 +485,8 @@ TEST(AsuSubmitFlowTest, SendSubBatchBuffersFailsAllSentSubBatchesWhenStatusCount
     CreateTaskExecutor(transport);
 
     std::vector<TransProvider::SendIoBatch> ioBatches = {
-        TransProvider::SendIoBatch{nullptr, nullptr, nullptr, 0},
-        TransProvider::SendIoBatch{nullptr, nullptr, nullptr, 0},
+        TransProvider::SendIoBatch{nullptr, nullptr, nullptr, 0, 1},
+        TransProvider::SendIoBatch{nullptr, nullptr, nullptr, 0, 1},
     };
     std::vector<TransportSubBatchContext> subBatchContexts(2);
     subBatchContexts[0].state = TransportSubBatchState::PENDING;

@@ -26,11 +26,11 @@ void PatchFakeBackendTransportConfig(kv::TransportConfig& config,
     config.providerType = kv::TransProviderType::FAKE;
     config.attrs.try_emplace("kernel_count", "1");
     config.attrs.try_emplace("quiet_count", "1");
-    config.attrs["kv_ns_id"] = std::to_string(config.nodeId);
     config.attrs.try_emplace("dtype", "0");
     config.attrs.try_emplace("dspec", "0");
     config.attrs.try_emplace("lr", "false");
     config.attrs["fake_backend.path"] = fakeConfig.storePath;
+    config.attrs["fake_backend.namespace_value_sizes"] = fakeConfig.namespaceValueSizes;
     config.attrs["fake_backend.latency_us"] = std::to_string(fakeConfig.latencyUs);
     config.attrs["fake_backend.worker_threads"] = std::to_string(fakeConfig.workerThreads);
     config.attrs["fake_backend.complete_immediately"] =

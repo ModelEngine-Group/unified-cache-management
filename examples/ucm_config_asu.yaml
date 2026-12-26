@@ -49,6 +49,7 @@ ucm_connectors:
       # asu_fake_backend_worker_threads: 4
       # Set true to bypass fake-backend IO; lookups miss while other requests complete successfully.
       asu_fake_backend_complete_immediately: false
+      asu_fake_backend_namespace_value_sizes: 100:4096,101:8192
 
       # ASU wait/task timeout and connection recovery.
       asu_wait_timeout_ms: 5000

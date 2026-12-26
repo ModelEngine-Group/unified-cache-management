@@ -5,3 +5,4 @@ transport.asu_ids=1
 transport.provider_type=FAKE
 transport.fake_backend.path=@CMAKE_CURRENT_BINARY_DIR@/objects
 transport.fake_backend.complete_immediately=false
+transport.fake_backend.namespace_value_sizes=tenant:1024

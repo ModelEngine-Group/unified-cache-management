@@ -56,6 +56,7 @@ KVClient 通过 Provider 适配不同的通信后端。`FAKE` 使用本地文件
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 client.client_id=local-demo
 wait_timeout_ms=5000
+client.namespace_value_sizes=kv_test:4096
 client.hash_table.type=RING_HASH
 client.asu_shared_provider=0
 transport.asu_ids=1
@@ -66,6 +67,7 @@ fake_backend.path=./build/kv-local-data
 fake_backend.latency_us=1000
 fake_backend.worker_threads=4
 fake_backend.complete_immediately=false
+fake_backend.namespace_value_sizes=kv_test:4096
 kv.key_prefix=demo-
 kv.seed=20260530
 kv.value_size=4096
@@ -360,9 +362,10 @@ asu_info.2=protocol=TCP,local.comm_id=10.0.0.12,port=19001
 
 | 字段 | 默认值或用途 |
 | --- | --- |
-| `fake_backend.path` | 默认 `./kv-test-fake-backend-store`，按 ASU ID 分目录 |
+| `fake_backend.path` | 默认 `./kv-test-fake-backend-store`，按 `asu-<nodeId>/ns-<gnsid>/` 分目录 |
 | `fake_backend.latency_us` | 默认 1000，模拟延迟，单位微秒 |
 | `fake_backend.worker_threads` | 默认 4，必须大于 0 |
+| `fake_backend.namespace_value_sizes` | 文件模式必填。按命名空间指定每个 Key 的完整字节数，用于判断写入是否完成 |
 | `fake_backend.complete_immediately` | 默认 false；true 跳过文件 IO，读取和查询按 miss 处理 |
 | `kv.key_prefix` / `kv.count` | 自动生成 key 的前缀和数量 |
 | `kv.seed` / `kv.value_size` | 确定性数据种子和单项字节数；写读一致性验证需保持相同 |

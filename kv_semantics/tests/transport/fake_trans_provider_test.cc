@@ -1,6 +1,7 @@
 #define private public
 #include "fake/fake_trans_provider.h"
 #undef private
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstring>
@@ -11,6 +12,7 @@
 #include <sstream>
 #include <thread>
 #include <unordered_set>
+#include "parser_common.h"
 #include "proto/kv_protocol.h"
 
 namespace kv::test {
@@ -118,7 +120,7 @@ TEST(FakeTransProviderTest, SendQueuesCompletionForWorker)
 
     const auto statuses = provider.Send(
         {
-            {nullptr, request.data(), completion.data(), sizeof(request)}
+            {nullptr, request.data(), completion.data(), sizeof(request), 2}
     },
         0, 0);
     ASSERT_EQ(statuses.size(), 1U);
@@ -133,9 +135,30 @@ TEST(FakeTransProviderTest, SendQueuesCompletionForWorker)
     EXPECT_EQ(__atomic_load_n(completion.data() + 3, __ATOMIC_ACQUIRE) & 0xFFFF, cid);
 }
 
+TEST(FakeTransProviderTest, ParsesFileBackendNamespaceSizes)
+{
+    TransportConfig config;
+    config.attrs["fake_backend.namespace_value_sizes"] = "tenant-a:4096, tenant-b:8192";
+    const auto parsed = MakeFakeTransProviderConfig(config);
+    EXPECT_EQ(parsed.valueSizesByGnsid.at(HashNamespace("tenant-a")), 4096U);
+    EXPECT_EQ(parsed.valueSizesByGnsid.at(HashNamespace("tenant-b")), 8192U);
+}
+
+TEST(FakeTransProviderTest, FileBackendRequiresValidNamespaceSizes)
+{
+    TransportConfig config;
+    EXPECT_THROW(MakeFakeTransProviderConfig(config), std::invalid_argument);
+    for (const auto* value :
+         {"", "cache", ":512", "cache:0", "cache:512B", "cache:512,cache:1024"}) {
+        config.attrs["fake_backend.namespace_value_sizes"] = value;
+        EXPECT_THROW(MakeFakeTransProviderConfig(config), std::invalid_argument);
+    }
+}
+
 TEST(FakeTransProviderTest, ParsesWorkerThreadCount)
 {
     TransportConfig config;
+    config.attrs["fake_backend.namespace_value_sizes"] = "cache:512";
     config.attrs["fake_backend.worker_threads"] = "6";
     EXPECT_EQ(MakeFakeTransProviderConfig(config).workerThreads, 6U);
 }
@@ -150,6 +173,7 @@ TEST(FakeTransProviderTest, ParsesImmediateCompletionMode)
 TEST(FakeTransProviderTest, ParsesLatencyInMicroseconds)
 {
     TransportConfig config;
+    config.attrs["fake_backend.namespace_value_sizes"] = "cache:512";
     config.attrs["fake_backend.latency_us"] = "250";
     EXPECT_EQ(MakeFakeTransProviderConfig(config).latencyUs, 250U);
 }
@@ -167,7 +191,7 @@ TEST(FakeTransProviderTest, ImmediateCompletionBypassesBackendExecution)
     std::vector<std::uint32_t> completion;
 
     const auto status = provider.CompleteFakeBackendRequest(
-        request.data(), request.size() * sizeof(std::uint32_t), completion);
+        2, request.data(), request.size() * sizeof(std::uint32_t), completion);
 
     EXPECT_TRUE(status.ok()) << status.message;
     ASSERT_EQ(completion.size(), kCqeDwordCount);
@@ -190,7 +214,7 @@ TEST(FakeTransProviderTest, ImmediateCompletionReportsAllQueriedKeysMissing)
         std::vector<std::uint32_t> completion;
 
         const auto status = provider.CompleteFakeBackendRequest(
-            request.data(), request.size() * sizeof(std::uint32_t), completion);
+            2, request.data(), request.size() * sizeof(std::uint32_t), completion);
 
         EXPECT_TRUE(status.ok()) << status.message;
         ASSERT_EQ(completion.size(), kCqeDwordCount + 1);
@@ -207,6 +231,8 @@ TEST(FakeTransProviderTest, NamespaceIsolatesStoreLoadQueryAndDeleteForTheSameKe
                        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     FakeTransProviderConfig config;
     config.storePath = path.string();
+    config.valueSizesByGnsid.emplace(7, 512);
+    config.valueSizesByGnsid.emplace(9, 512);
     config.latencyUs = 0;
     FakeTransProvider provider(config);
     BinaryKey bytes{};
@@ -225,7 +251,7 @@ TEST(FakeTransProviderTest, NamespaceIsolatesStoreLoadQueryAndDeleteForTheSameKe
         std::vector<std::uint32_t> completion;
         ASSERT_TRUE(provider
                         .CompleteFakeBackendRequest(
-                            buffer.data(), buffer.size() * sizeof(std::uint32_t), completion)
+                            2, buffer.data(), buffer.size() * sizeof(std::uint32_t), completion)
                         .ok());
         ASSERT_GE(completion.size(), kCqeDwordCount);
         EXPECT_EQ((completion[3] >> 17) & 0x7ff, kCqeSuccess);
@@ -265,7 +291,7 @@ TEST(FakeTransProviderTest, NamespaceIsolatesStoreLoadQueryAndDeleteForTheSameKe
         std::vector<std::uint32_t> completion;
         ASSERT_TRUE(provider
                         .CompleteFakeBackendRequest(
-                            query.data(), query.size() * sizeof(std::uint32_t), completion)
+                            2, query.data(), query.size() * sizeof(std::uint32_t), completion)
                         .ok());
         EXPECT_EQ(completion[0] & 0xffff, id == 7 ? 0U : 1U);
     }
@@ -276,13 +302,156 @@ TEST(FakeTransProviderTest, NamespaceIsolatesStoreLoadQueryAndDeleteForTheSameKe
     std::filesystem::remove_all(path, errorCode);
 }
 
+TEST(FakeTransProviderTest, PublishesOnlyAfterAllDisjointPayloadBytesAcrossProviders)
+{
+    const auto root = std::filesystem::temp_directory_path() /
+                      ("asu-fake-fragments-" +
+                       std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    FakeTransProviderConfig config;
+    config.storePath = root.string();
+    config.valueSizesByGnsid.emplace(7, 1024);
+    config.valueSizesByGnsid.emplace(9, 512);
+    FakeTransProvider first(config);
+    FakeTransProvider second(config);
+    BinaryKey key{std::byte{1}};
+    const auto path = root / "asu-2" / "ns-7" / FakeBackendKeyFileName(key);
+    alignas(512) std::array<char, 513> source{};
+    alignas(512) std::array<char, 512> target{};
+    const auto src = reinterpret_cast<std::uint64_t>(source.data());
+    const auto dst = reinterpret_cast<std::uint64_t>(target.data());
+
+    EXPECT_FALSE(first.StoreBytes(2, 8, key, 0, src, 512));
+
+    // The tail succeeds. The next fragment would exceed the logical size.
+    KvBatchStoreRequest batch;
+    batch.kv_ns_id = 7;
+    batch.entries = {
+        {1024, key, src, 1, 512},
+        {2048, key, src, 1, 513}
+    };
+    batch.batch_number = batch.entries.size();
+    std::vector<std::uint32_t> request(kSqeDwordCount +
+                                       batch.entries.size() * kBatchEntryDwordCount);
+    ASSERT_TRUE(KvBatchStoreProtocol{}.PackSqe(batch, request.data()).ok());
+    std::vector<std::uint32_t> completion;
+    ASSERT_TRUE(first
+                    .CompleteFakeBackendRequest(2, request.data(),
+                                                request.size() * sizeof(std::uint32_t), completion)
+                    .ok());
+    ASSERT_GT(completion.size(), kCqeDwordCount);
+    EXPECT_EQ((completion[3] >> 17) & 0x7ff, kCqeCheckResultBuffer);
+    EXPECT_EQ(completion[kCqeDwordCount] & 0xff, 0x30U);
+    EXPECT_EQ(std::filesystem::file_size(path), 4 + 1024 + 512);
+    EXPECT_FALSE(second.ExistsKey(2, 7, key));
+    EXPECT_FALSE(second.LoadBytes(2, 7, key, 1024, dst, 512));
+    ASSERT_TRUE(second.StoreBytes(2, 9, key, 0, src, 512));
+    EXPECT_FALSE(first.ExistsKey(2, 7, key));
+
+    source.fill('a');
+    ASSERT_TRUE(second.StoreBytes(2, 7, key, 0, src, 512));
+    EXPECT_TRUE(first.ExistsKey(2, 7, key));
+    ASSERT_TRUE(first.LoadBytes(2, 7, key, 0, dst, 512));
+    EXPECT_TRUE(std::equal(target.begin(), target.end(), source.begin()));
+    ASSERT_TRUE(first.LoadBytes(2, 7, key, 1024, dst, 512));
+    EXPECT_EQ(target, (std::array<char, 512>{}));
+    source.fill('b');
+    ASSERT_TRUE(first.StoreBytes(2, 7, key, 0, src, 512));
+    EXPECT_TRUE(second.ExistsKey(2, 7, key));
+    ASSERT_TRUE(second.LoadBytes(2, 7, key, 0, dst, 512));
+    EXPECT_TRUE(std::equal(target.begin(), target.end(), source.begin()));
+    ASSERT_TRUE(second.LoadBytes(2, 7, key, 1024, dst, 512));
+    EXPECT_EQ(target, (std::array<char, 512>{}));
+    std::filesystem::resize_file(path, 4 + 511);
+    ASSERT_TRUE(first.LoadBytes(2, 7, key, 0, dst, 512));
+    EXPECT_EQ(target[510], 'b');
+    EXPECT_EQ(target[511], 0);
+    std::filesystem::remove_all(root);
+}
+
+TEST(FakeTransProviderTest, CountsAlignedSlicesWithoutWritingPadding)
+{
+    const auto root = std::filesystem::temp_directory_path() /
+                      ("asu-fake-alignment-" +
+                       std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    FakeTransProviderConfig config;
+    config.storePath = root.string();
+    config.valueSizesByGnsid.emplace(7, 512 + 128);
+    FakeTransProvider provider(config);
+    BinaryKey key{std::byte{1}};
+    alignas(512) std::array<char, 256> source{};
+    const auto src = reinterpret_cast<std::uint64_t>(source.data());
+
+    ASSERT_TRUE(provider.StoreBytes(2, 7, key, 0, src, 256));
+    EXPECT_FALSE(provider.ExistsKey(2, 7, key));
+    ASSERT_TRUE(provider.StoreBytes(2, 7, key, 512, src, 128));
+    EXPECT_TRUE(provider.ExistsKey(2, 7, key));
+    const auto path = root / "asu-2" / "ns-7" / FakeBackendKeyFileName(key);
+    EXPECT_EQ(std::filesystem::file_size(path), 4 + 512 + 128);
+    std::filesystem::remove_all(root);
+}
+
+TEST(FakeTransProviderTest, SharedProviderIsolatesTheSameKeyAcrossNodes)
+{
+    const auto root = std::filesystem::temp_directory_path() /
+                      ("fake-nodes-" +
+                       std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    FakeTransProviderConfig config;
+    config.storePath = root.string();
+    config.valueSizesByGnsid.emplace(7, 1024);
+    FakeTransProvider provider(config);
+    BinaryKey key{std::byte{1}};
+    alignas(512) std::array<char, 512> source{};
+    const auto addr = reinterpret_cast<std::uint64_t>(source.data());
+
+    ASSERT_TRUE(provider.StoreBytes(1, 7, key, 0, addr, 512));
+    ASSERT_TRUE(provider.StoreBytes(2, 7, key, 512, addr, 512));
+    EXPECT_FALSE(provider.ExistsKey(1, 7, key));
+    EXPECT_FALSE(provider.ExistsKey(2, 7, key));
+    ASSERT_TRUE(provider.StoreBytes(1, 7, key, 512, addr, 512));
+    EXPECT_TRUE(provider.ExistsKey(1, 7, key));
+    EXPECT_FALSE(provider.ExistsKey(2, 7, key));
+    ASSERT_TRUE(provider.DeleteKey(1, 7, key));
+    ASSERT_TRUE(provider.StoreBytes(2, 7, key, 0, addr, 512));
+    EXPECT_TRUE(provider.ExistsKey(2, 7, key));
+    EXPECT_FALSE(provider.ExistsKey(1, 7, key));
+    std::filesystem::remove_all(root);
+}
+
+TEST(FakeTransProviderTest, DeleteAndRestartDiscardPartialProgress)
+{
+    const auto root = std::filesystem::temp_directory_path() /
+                      ("asu-fake-restart-" +
+                       std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    FakeTransProviderConfig config;
+    config.storePath = root.string();
+    config.valueSizesByGnsid.emplace(1, 1024);
+    FakeTransProvider provider(config);
+    BinaryKey key{std::byte{1}};
+    const auto path = root / "asu-2" / "ns-1" / FakeBackendKeyFileName(key);
+    std::filesystem::create_directories(path.parent_path());
+    // Simulate a partial file from another process lifetime.
+    std::ofstream(path, std::ios::binary).write(std::string(1028, 0).data(), 1028);
+    EXPECT_FALSE(provider.ExistsKey(2, 1, key));
+    alignas(512) std::array<char, 512> source{};
+    const auto addr = reinterpret_cast<std::uint64_t>(source.data());
+    ASSERT_TRUE(provider.StoreBytes(2, 1, key, 0, addr, 512));
+    EXPECT_EQ(std::filesystem::file_size(path), 4 + 1024);
+    EXPECT_FALSE(provider.ExistsKey(2, 1, key));
+    ASSERT_TRUE(provider.DeleteKey(2, 1, key));
+    ASSERT_TRUE(provider.StoreBytes(2, 1, key, 512, addr, 512));
+    EXPECT_FALSE(provider.ExistsKey(2, 1, key));
+    ASSERT_TRUE(provider.StoreBytes(2, 1, key, 0, addr, 512));
+    EXPECT_TRUE(provider.ExistsKey(2, 1, key));
+    std::filesystem::remove_all(root);
+}
+
 TEST(FakeTransProviderTest, ExistHonorsSeekControl)
 {
     const auto storePath =
         std::filesystem::temp_directory_path() /
         ("asu-fake-sc-test-" +
          std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    const auto asuPath = storePath / "asu-1";
+    const auto asuPath = storePath / "asu-2" / "ns-1";
     std::filesystem::create_directories(asuPath);
 
     BinaryKey first{};
@@ -291,8 +460,11 @@ TEST(FakeTransProviderTest, ExistHonorsSeekControl)
     missing[0] = std::byte{2};
     BinaryKey third{};
     third[0] = std::byte{3};
-    std::ofstream{asuPath / FakeBackendKeyFileName(first)}.put('\0');
-    std::ofstream{asuPath / FakeBackendKeyFileName(third)}.put('\0');
+    const std::uint32_t complete = 1;
+    for (const auto& key : {first, third}) {
+        std::ofstream output(asuPath / FakeBackendKeyFileName(key), std::ios::binary);
+        output.write(reinterpret_cast<const char*>(&complete), sizeof(complete));
+    }
 
     FakeTransProviderConfig config;
     config.storePath = storePath.string();
@@ -303,14 +475,14 @@ TEST(FakeTransProviderTest, ExistHonorsSeekControl)
     auto request = BuildExistRequest(keys, false);
     std::vector<std::uint32_t> completion;
     auto status = provider.CompleteFakeBackendRequest(
-        request.data(), request.size() * sizeof(std::uint32_t), completion);
+        2, request.data(), request.size() * sizeof(std::uint32_t), completion);
     EXPECT_TRUE(status.ok()) << status.message;
     ASSERT_GT(completion.size(), kCqeDwordCount);
     EXPECT_EQ(completion[0] & 0xFFFF, 1U);
 
     request = BuildExistRequest(keys, true);
     status = provider.CompleteFakeBackendRequest(
-        request.data(), request.size() * sizeof(std::uint32_t), completion);
+        2, request.data(), request.size() * sizeof(std::uint32_t), completion);
     EXPECT_TRUE(status.ok()) << status.message;
     ASSERT_GT(completion.size(), kCqeDwordCount);
     EXPECT_EQ(completion[0] & 0xFFFF, 2U);

@@ -24,6 +24,7 @@
 #include "kv_offset_map.h"
 #include <utility>
 #include "key_resolver.h"
+#include "parser_common.h"
 
 namespace kv {
 

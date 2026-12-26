@@ -205,8 +205,10 @@ fake_backend.path=./kv-test-fake-backend-store
 fake_backend.latency_us=1000
 fake_backend.worker_threads=4
 fake_backend.complete_immediately=false
+fake_backend.namespace_value_sizes=tenant-a:4096,tenant-b:8192
 
 view.config_path=./kv_semantics/kv_test/kv_client_view.conf
+client.namespace_value_sizes=tenant-a:4096,tenant-b:8192
 client.use_batch_io_for_single_key=true
 client.hash_table.type=RING_HASH
 client.ring_hash.virtual_node_count=128
@@ -248,7 +250,7 @@ standalone file keys. Compatibility aliases are omitted.
 | Field | Description |
 | --- | --- |
 | `client.client_id` | Client identifier. |
-| `client.namespace_value_sizes` | Optional comma-separated `resolved_namespace:positive_bytes` entries. Supplies Query size metadata; duplicate namespace names are rejected. Does not set Store/Load sizes or offsets. |
+| `client.namespace_value_sizes` | Comma-separated `namespace:bytes` entries for Query size metadata. Required for file-backed FAKE. Exactly one namespace must match `kv.value_size` (`bench.io_size` for benchmarks). Use the write size for queries and deletes. |
 | `client.max_inflight_tasks` | Client submission queue capacity; not the total number of unfinished tasks. |
 | `client.use_batch_io_for_single_key` | Use batch Load/Store protocol for one entry; defaults to true. |
 | `client.asu_shared_provider` | 0: independent provider per transport; 1: shared provider. |
@@ -402,6 +404,7 @@ These fields are parsed by `kv-test` itself:
 | `fake_backend.path` | FAKE provider storage root. Defaults to `./kv-test-fake-backend-store`. |
 | `fake_backend.latency_us` | Mock backend completion delay in microseconds. Default is `1000`. |
 | `fake_backend.worker_threads` | Number of FAKE provider IO workers. Default is `4`. |
+| `fake_backend.namespace_value_sizes` | Required for file-backed FAKE. The provider uses each namespace’s size to determine when a write is complete. |
 | `fake_backend.complete_immediately` | Complete FAKE provider requests without backend IO. Default is `false`. |
 | `kv.key_prefix` | Prefix for count-based key generation. |
 | `kv.seed` | Seed for deterministic value generation. |
@@ -433,7 +436,7 @@ Additional kv-test keys supported even when absent from the sample:
 | `metrics.shutdown_grace_ms` | Standalone metrics HTTP-server shutdown grace period in milliseconds. |
 
 For FAKE, kv-test fills provider attrs from the top-level fake_backend keys above.
-`transport.fake_backend.path`, `transport.fake_backend.latency_us`,
+`transport.fake_backend.path`, `transport.fake_backend.namespace_value_sizes`, `transport.fake_backend.latency_us`,
 `transport.fake_backend.worker_threads`, `transport.fake_backend.complete_immediately`,
 and `transport.fake_backend.device_id` are direct-provider attrs, overwritten by
 kv-test runtime preparation; configure the top-level fields instead. The provider
@@ -469,7 +472,7 @@ Mocked or not covered in this mode:
 - real connection failure, drain, and recovery behavior
 
 For every transport configured with the FAKE provider, kv-test fills required
-SQE/send attrs and passes `fake_backend.path`, `fake_backend.latency_us`,
+SQE/send attrs and passes `fake_backend.path`, `fake_backend.namespace_value_sizes`, `fake_backend.latency_us`,
 `fake_backend.worker_threads`, `fake_backend.complete_immediately`, and `fake_backend.device_id` through
 `TransportConfig.attrs`. Other provider entries are left unchanged.
 `FakeTransProvider::CreateConnection` returns placeholder connection handles so
@@ -479,7 +482,7 @@ phase.
 The fake backend stores each key under:
 
 ```text
-<fake_backend.path>/asu-<kv_ns_id>/<fnv64-key-hash>.bin
+<fake_backend.path>/asu-<nodeId>/ns-<gnsid>/<fnv64-key-hash>.bin
 ```
 
 If `fake_backend.path` is empty, fake backend uses:
@@ -488,12 +491,8 @@ If `fake_backend.path` is empty, fake backend uses:
 ./kv-test-fake-backend-store
 ```
 
-During this temporary integration stage, fake backend maps each
-`TransportConfig.nodeId` into `TransportConfig.attrs["kv_ns_id"]` before
-`Transport::Init`. The packed SQE carries `kv_ns_id`, so the mock backend can
-recover a per-ASU namespace from the send buffer without changing the Transport
-`Send` interface. This is a kv-test-only temporary semantic mapping, not a
-long-term protocol statement that KVNS_ID is ASU ID.
+FAKE reads the routed ASU ID from `SendIoBatch.nodeId` and the global namespace ID
+(GNSID) from the `kv_ns_id` field in the SQE.
 
 The fake backend copies and queues each SQE before `Send` returns. Dedicated IO
 workers process queued requests in parallel and publish the CQE/flag buffer when

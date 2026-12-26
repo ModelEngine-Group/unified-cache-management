@@ -21,6 +21,7 @@
 #include <utility>
 #include <vector>
 #include "kv_metrics/metrics.h"
+#include "parser_common.h"
 #include "router/router.h"
 #include "utils/config_utils.h"
 
@@ -501,6 +502,7 @@ KvClientConfig MakeConfig(const std::vector<NodeId>& asuIds)
         TransportConfig transportConfig;
         transportConfig.nodeId = nodeId;
         transportConfig.providerType = TransProviderType::FAKE;
+        transportConfig.attrs["fake_backend.namespace_value_sizes"] = "cache:512";
         config.transportConfigs.emplace_back(std::move(transportConfig));
     }
     return config;

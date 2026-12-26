@@ -157,6 +157,7 @@ struct OutputConfig {
 
 struct KvTestFakeBackendConfig {
     std::string storePath;
+    std::string namespaceValueSizes;
     std::uint64_t latencyUs{1000};
     std::uint64_t workerThreads{4};
     bool completeImmediately{false};
@@ -205,6 +206,7 @@ struct KvTestConfig {
     KvTestFakeBackendConfig fakeBackend;
     AsuRuntimeLibraryConfig asuRuntime;
     MetricsServerConfig metrics;
+    std::string kvns;
     std::string keyPrefix;
     std::uint64_t seed{0};
     std::uint64_t valueSize{0};
