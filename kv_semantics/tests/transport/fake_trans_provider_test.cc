@@ -365,6 +365,28 @@ TEST(FakeTransProviderTest, PublishesOnlyAfterAllDisjointPayloadBytesAcrossProvi
     std::filesystem::remove_all(root);
 }
 
+TEST(FakeTransProviderTest, CountsAlignedSlicesWithoutWritingPadding)
+{
+    const auto root = std::filesystem::temp_directory_path() /
+                      ("asu-fake-alignment-" +
+                       std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    FakeTransProviderConfig config;
+    config.storePath = root.string();
+    config.valueSizesByGnsid.emplace(7, 512 + 128);
+    FakeTransProvider provider(config);
+    BinaryKey key{std::byte{1}};
+    alignas(512) std::array<char, 256> source{};
+    const auto src = reinterpret_cast<std::uint64_t>(source.data());
+
+    ASSERT_TRUE(provider.StoreBytes(2, 7, key, 0, src, 256));
+    EXPECT_FALSE(provider.ExistsKey(2, 7, key));
+    ASSERT_TRUE(provider.StoreBytes(2, 7, key, 512, src, 128));
+    EXPECT_TRUE(provider.ExistsKey(2, 7, key));
+    const auto path = root / "asu-2" / "ns-7" / FakeBackendKeyFileName(key);
+    EXPECT_EQ(std::filesystem::file_size(path), 4 + 512 + 128);
+    std::filesystem::remove_all(root);
+}
+
 TEST(FakeTransProviderTest, SharedProviderIsolatesTheSameKeyAcrossNodes)
 {
     const auto root = std::filesystem::temp_directory_path() /

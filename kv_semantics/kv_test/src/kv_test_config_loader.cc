@@ -7,6 +7,7 @@
 #include <stdexcept>
 #include <unordered_map>
 #include "kv_runtime_proxy.h"
+#include "kv_test_config_helpers.h"
 
 namespace kv::bench {
 
@@ -173,6 +174,7 @@ Status KvTestConfigLoader::Load(const std::string& configPath, KvTestConfig& con
     config.output = OutputConfig{};
     config.fakeBackend = KvTestFakeBackendConfig{};
     config.asuRuntime = AsuRuntimeLibraryConfig{};
+    config.kvns.clear();
     config.keyPrefix.clear();
     config.seed = 0;
     config.valueSize = 0;
@@ -326,6 +328,24 @@ Status KvTestConfigLoader::MergeCommandOptions(const CommandOptions& options,
                              "bench.io_size exceeds protocol 24-bit length limit");
     }
 
+    if (HasFakeProvider(config) && !config.fakeBackend.completeImmediately) {
+        const auto size =
+            options.command == CommandType::BENCH ? config.bench.ioSize : config.valueSize;
+        std::string kvns;
+        for (const auto& [name, bytes] : config.asuClientConfig.namespaceValueSizes) {
+            if (bytes != size) { continue; }
+            if (!kvns.empty()) {
+                return Status::Error(kExitInvalidArgument,
+                                     "multiple namespaces match " + std::to_string(size));
+            }
+            kvns = name;
+        }
+        if (kvns.empty()) {
+            return Status::Error(kExitInvalidArgument,
+                                 "no matching namespace for " + std::to_string(size));
+        }
+        config.kvns = kvns;
+    }
     return Status::Success();
 }
 

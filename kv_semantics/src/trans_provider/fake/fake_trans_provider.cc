@@ -139,12 +139,18 @@ std::streamoff DataOffset(std::uint32_t offset)
 
 KeyBucket& GetKeyBucket(const BinaryKey& key) { return g_keyBuckets[KeyHash(key) % kKeyLockCount]; }
 
+// Count aligned slice spans without copying padding from the caller's buffer.
+std::size_t AlignedSize(std::size_t size)
+{
+    return (size + kAlignmentBytes - 1) / kAlignmentBytes * kAlignmentBytes;
+}
+
 enum class StoreDecision { Write, Skip, Error };
 
 // The caller holds bucket.mutex through the write and progress update.
 StoreDecision PrepareStore(const FakeTransProviderConfig& config, std::uint32_t gnsid,
                            const std::filesystem::path& path, const KeyBucket& bucket,
-                           std::uint32_t length, std::size_t& namespaceValueSize,
+                           std::size_t alignedLength, std::size_t& namespaceValueSize,
                            std::uint64_t& writtenBytes)
 {
     const auto namespaceSizeIt = config.valueSizesByGnsid.find(gnsid);
@@ -152,14 +158,14 @@ StoreDecision PrepareStore(const FakeTransProviderConfig& config, std::uint32_t 
         KV_ERROR("Missing fake backend value size for gnsid={}.", gnsid);
         return StoreDecision::Error;
     }
-    namespaceValueSize = namespaceSizeIt->second;
+    namespaceValueSize = AlignedSize(namespaceSizeIt->second);
 
     const auto progress = bucket.writtenBytes.find(path);
     writtenBytes = progress == bucket.writtenBytes.end() ? 0 : progress->second;
-    if (writtenBytes > namespaceValueSize || length > namespaceValueSize - writtenBytes) {
+    if (writtenBytes > namespaceValueSize || alignedLength > namespaceValueSize - writtenBytes) {
         KV_ERROR(
-            "FAKE store exceeds value size: gnsid={} written={} length={} namespaceValueSize={}.",
-            gnsid, writtenBytes, length, namespaceValueSize);
+            "FAKE store exceeds value size: gnsid={} written={} alignedLength={} namespaceValueSize={}.",
+            gnsid, writtenBytes, alignedLength, namespaceValueSize);
         return StoreDecision::Error;
     }
 
@@ -470,10 +476,11 @@ bool FakeTransProvider::StoreBytes(NodeId nodeId, std::uint32_t gnsid, const Bin
     const auto path = KeyPath(config_.storePath, nodeId, gnsid, key);
     auto& bucket = GetKeyBucket(key);
     std::unique_lock<std::shared_mutex> keyLock(bucket.mutex);
+    const auto alignedLength = AlignedSize(length);
     std::size_t namespaceValueSize;
     std::uint64_t writtenBytes;
     const auto decision =
-        PrepareStore(config_, gnsid, path, bucket, length, namespaceValueSize, writtenBytes);
+        PrepareStore(config_, gnsid, path, bucket, alignedLength, namespaceValueSize, writtenBytes);
     if (decision == StoreDecision::Error) { return false; }
     if (decision == StoreDecision::Skip) { return true; }
 
@@ -516,8 +523,7 @@ bool FakeTransProvider::StoreBytes(NodeId nodeId, std::uint32_t gnsid, const Bin
     output.write(buffer.data(), static_cast<std::streamsize>(buffer.size()));
     if (!output.flush()) { return false; }
 
-    // Count disjoint payload bytes only, excluding alignment gaps.
-    const auto totalWrittenBytes = writtenBytes + length;
+    const auto totalWrittenBytes = writtenBytes + alignedLength;
     if (totalWrittenBytes < namespaceValueSize) {
         bucket.writtenBytes[path] = totalWrittenBytes;
         return true;

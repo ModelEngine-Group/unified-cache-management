@@ -45,35 +45,36 @@ Status FinalizeQueryResult(CommandResult& result)
     return result.status;
 }
 
-using EntrySubmitMethod = kv::Status (*)(kv::KvClient&, const std::vector<kv::KVBuffer>&,
-                                         kv::TaskId&);
+using EntrySubmitMethod = kv::Status (*)(kv::KvClient&, const std::string&,
+                                         const std::vector<kv::KVBuffer>&, kv::TaskId&);
 
-kv::Status SubmitStore(kv::KvClient& client, const std::vector<kv::KVBuffer>& entries,
-                       kv::TaskId& taskId)
+kv::Status SubmitStore(kv::KvClient& client, const std::string& kvns,
+                       const std::vector<kv::KVBuffer>& entries, kv::TaskId& taskId)
 {
-    return client.StoreAsync("", entries, taskId);
+    return client.StoreAsync(kvns, entries, taskId);
 }
 
-kv::Status SubmitLoad(kv::KvClient& client, const std::vector<kv::KVBuffer>& entries,
-                      kv::TaskId& taskId)
+kv::Status SubmitLoad(kv::KvClient& client, const std::string& kvns,
+                      const std::vector<kv::KVBuffer>& entries, kv::TaskId& taskId)
 {
-    return client.LoadAsync("", entries, taskId);
+    return client.LoadAsync(kvns, entries, taskId);
 }
 
-Status SubmitEntriesAsync(kv::KvClient& client, const std::vector<kv::KVBuffer>& entries,
-                          EntrySubmitMethod submitMethod, const std::string& operation,
-                          kv::TaskId& taskId)
+Status SubmitEntriesAsync(kv::KvClient& client, const std::string& kvns,
+                          const std::vector<kv::KVBuffer>& entries, EntrySubmitMethod submitMethod,
+                          const std::string& operation, kv::TaskId& taskId)
 {
-    auto status = submitMethod(client, entries, taskId);
+    auto status = submitMethod(client, kvns, entries, taskId);
     return ToKvTestStatus(status, operation);
 }
 
-Status SubmitAndWaitEntries(kv::KvClient& client, const std::vector<kv::KVBuffer>& entries,
+Status SubmitAndWaitEntries(kv::KvClient& client, const std::string& kvns,
+                            const std::vector<kv::KVBuffer>& entries,
                             EntrySubmitMethod submitMethod, std::uint64_t timeoutMs,
                             const std::string& operation, CommandResult& result)
 {
     kv::TaskId taskId{kv::kInvalidTaskId};
-    auto status = submitMethod(client, entries, taskId);
+    auto status = submitMethod(client, kvns, entries, taskId);
     if (!status.ok()) {
         result.taskResult = BuildFailedTaskResult(status, entries.size());
         return FinalizeTaskResult(result);
@@ -89,11 +90,12 @@ Status SubmitAndWaitEntries(kv::KvClient& client, const std::vector<kv::KVBuffer
     return FinalizeTaskResult(result);
 }
 
-Status SubmitAndWaitKeys(kv::KvClient& client, const std::vector<kv::CacheKey>& keys,
-                         std::uint64_t timeoutMs, CommandResult& result)
+Status SubmitAndWaitKeys(kv::KvClient& client, const std::string& kvns,
+                         const std::vector<kv::CacheKey>& keys, std::uint64_t timeoutMs,
+                         CommandResult& result)
 {
     kv::TaskId taskId{kv::kInvalidTaskId};
-    auto status = client.DeleteAsync("", keys, taskId);
+    auto status = client.DeleteAsync(kvns, keys, taskId);
     if (!status.ok()) {
         result.taskResult = BuildFailedTaskResult(status, keys.size());
         return FinalizeTaskResult(result);
@@ -109,7 +111,8 @@ Status SubmitAndWaitKeys(kv::KvClient& client, const std::vector<kv::CacheKey>& 
     return FinalizeTaskResult(result);
 }
 
-Status SubmitEntriesOneByOne(kv::KvClient& client, const std::vector<kv::KVBuffer>& entries,
+Status SubmitEntriesOneByOne(kv::KvClient& client, const std::string& kvns,
+                             const std::vector<kv::KVBuffer>& entries,
                              EntrySubmitMethod submitMethod, std::uint64_t timeoutMs,
                              const std::string& operation, CommandResult& result)
 {
@@ -120,8 +123,8 @@ Status SubmitEntriesOneByOne(kv::KvClient& client, const std::vector<kv::KVBuffe
     for (const auto& entry : entries) {
         std::vector<kv::KVBuffer> singleEntry{entry};
         CommandResult singleResult;
-        auto status = SubmitAndWaitEntries(client, singleEntry, submitMethod, timeoutMs, operation,
-                                           singleResult);
+        auto status = SubmitAndWaitEntries(client, kvns, singleEntry, submitMethod, timeoutMs,
+                                           operation, singleResult);
         if (singleResult.taskResult.entryStatus.empty()) {
             result.taskResult.entryStatus.push_back(singleResult.taskResult.status);
         } else {
@@ -154,6 +157,7 @@ Status KvClientRunner::Init(const KvTestConfig& config)
 {
     if (client_ == nullptr) { return Status::Error(kExitInvalidArgument, "asu client is null"); }
 
+    kvns_ = config.kvns;
     auto status = client_->Init(config.asuClientConfig);
     return ToKvTestStatus(status, "asu client init");
 }
@@ -231,11 +235,12 @@ Status KvClientRunner::Store(const BufferSet& buffers, SubmitMode submitMode,
     }
 
     if (submitMode == SubmitMode::SINGLE_ENTRY_PER_CALL) {
-        return SubmitEntriesOneByOne(*client_, buffers.entries, SubmitStore, timeoutMs, "store",
-                                     result);
+        return SubmitEntriesOneByOne(*client_, kvns_, buffers.entries, SubmitStore, timeoutMs,
+                                     "store", result);
     }
 
-    return SubmitAndWaitEntries(*client_, buffers.entries, SubmitStore, timeoutMs, "store", result);
+    return SubmitAndWaitEntries(*client_, kvns_, buffers.entries, SubmitStore, timeoutMs, "store",
+                                result);
 }
 
 Status KvClientRunner::Retrieve(const BufferSet& buffers, SubmitMode submitMode,
@@ -248,11 +253,11 @@ Status KvClientRunner::Retrieve(const BufferSet& buffers, SubmitMode submitMode,
     }
 
     if (submitMode == SubmitMode::SINGLE_ENTRY_PER_CALL) {
-        return SubmitEntriesOneByOne(*client_, buffers.entries, SubmitLoad, timeoutMs, "retrieve",
-                                     result);
+        return SubmitEntriesOneByOne(*client_, kvns_, buffers.entries, SubmitLoad, timeoutMs,
+                                     "retrieve", result);
     }
 
-    return SubmitAndWaitEntries(*client_, buffers.entries, SubmitLoad, timeoutMs, "retrieve",
+    return SubmitAndWaitEntries(*client_, kvns_, buffers.entries, SubmitLoad, timeoutMs, "retrieve",
                                 result);
 }
 
@@ -261,7 +266,7 @@ Status KvClientRunner::StoreAsync(const BufferSet& buffers, SubmitMode submitMod
 {
     if (client_ == nullptr) { return Status::Error(kExitInvalidArgument, "asu client is null"); }
     (void)submitMode;
-    return SubmitEntriesAsync(*client_, buffers.entries, SubmitStore, "store", taskId);
+    return SubmitEntriesAsync(*client_, kvns_, buffers.entries, SubmitStore, "store", taskId);
 }
 
 Status KvClientRunner::RetrieveAsync(const BufferSet& buffers, SubmitMode submitMode,
@@ -269,7 +274,7 @@ Status KvClientRunner::RetrieveAsync(const BufferSet& buffers, SubmitMode submit
 {
     if (client_ == nullptr) { return Status::Error(kExitInvalidArgument, "asu client is null"); }
     (void)submitMode;
-    return SubmitEntriesAsync(*client_, buffers.entries, SubmitLoad, "retrieve", taskId);
+    return SubmitEntriesAsync(*client_, kvns_, buffers.entries, SubmitLoad, "retrieve", taskId);
 }
 
 Status KvClientRunner::Wait(kv::TaskId taskId, std::uint64_t timeoutMs, CommandResult& result)
@@ -294,7 +299,7 @@ Status KvClientRunner::Delete(const std::vector<kv::CacheKey>& keys, std::uint64
         return FinalizeTaskResult(result);
     }
 
-    return SubmitAndWaitKeys(*client_, keys, timeoutMs, result);
+    return SubmitAndWaitKeys(*client_, kvns_, keys, timeoutMs, result);
 }
 
 Status KvClientRunner::Exist(const std::vector<kv::CacheKey>& keys, std::uint64_t timeoutMs,
@@ -303,7 +308,7 @@ Status KvClientRunner::Exist(const std::vector<kv::CacheKey>& keys, std::uint64_
     if (client_ == nullptr) { return Status::Error(kExitInvalidArgument, "asu client is null"); }
 
     kv::TaskId taskId = kv::kInvalidTaskId;
-    auto status = client_->QueryAsync("", keys, taskId);
+    auto status = client_->QueryAsync(kvns_, keys, taskId);
     if (status.ok()) {
         kv::TaskResult taskResult;
         status = client_->Wait(taskId, timeoutMs, taskResult);

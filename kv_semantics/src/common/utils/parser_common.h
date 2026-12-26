@@ -39,8 +39,6 @@ std::uint32_t HashNamespace(std::string_view kvns);
 
 std::string TrimConfigValue(const std::string& value);
 std::vector<std::string> SplitConfigValue(const std::string& value, char delimiter);
-Status ParseNamespaceValueSizes(const std::string& value,
-                                std::unordered_map<std::string, std::size_t>& sizes);
 std::uint64_t ParseConfigUint64(const std::string& value);
 // Fallback overloads preserve the AICPU configuration's full-value/range checks.
 std::uint64_t ParseConfigUint64(const std::string& value, std::uint64_t fallback);
@@ -52,6 +50,8 @@ bool TryParseConfigInteger(const std::string& text, std::uint64_t& value);
 bool TryParseConfigInteger(const std::string& text, std::uint32_t& value);
 bool TryParseConfigBool(const std::string& text, bool& value);
 
+Status ParseNamespaceValueSizes(const std::string& value,
+                                std::unordered_map<std::string, std::size_t>& sizes);
 Status ParseInferenceEngine(const std::string& value, InferenceEngine& engine);
 Protocol ParseConfigProtocol(std::string value);
 TransProviderType ParseConfigTransProviderType(std::string value);
