@@ -314,7 +314,7 @@ asu_info.2=protocol=TCP,local.comm_id=10.0.0.12,port=19001
 | `transport.delete_io_num` / `transport.query_io_num` | 254 / 256 | Delete / Query 子批次上限 |
 | `transport.send_buffer_slot_size` / `transport.send_buffer_slot_num` | 4160 B / 128 | send slot 可用容量与数量 |
 | `transport.flag_buffer_slot_size` / `transport.flag_buffer_slot_num` | 71 B / 4096 | flag slot 可用容量与数量 |
-| `transport.kv_ns_id` | 0 | 二进制 key 的 namespace ID 来源；字符串 key 由解析规则生成 ID |
+| `transport.kv_ns_id` | 0 | KV 命名空间 ID，与服务端配置保持一致 |
 
 缓冲池用于发送请求和接收完成结果，与应用注册的数据缓冲区不同。首次接入可保留默认值；调整批量大小时，应同时检查服务端限制及日志中的 `effective batch limits`。
 
@@ -327,7 +327,7 @@ asu_info.2=protocol=TCP,local.comm_id=10.0.0.12,port=19001
 | key 类型 | 处理方式 |
 | --- | --- |
 | `CacheKey::FromString()` | 根据 `inference.engine` 解析字符串，以 `kvns` 为基础确定 namespace，并生成 key 和 namespace ID |
-| `CacheKey::FromBytes()` | 保留 8 字节 key，使用 `kvns` 的哈希值作为命名空间 ID。若 `kvns` 为空，则使用首个节点配置中的 `transport.kv_ns_id`，未设置时为 0 |
+| `CacheKey::FromBytes()` | 保留 8 字节 key，使用 `kvns` 的哈希值作为命名空间 ID。 |
 
 `generic` 使用完整字符串作为 key。`vllm_ascend` 提取 `@group:<rank>` 和 `@pp_rank:<rank>` 字段，`sglang` 解析 `_cp<rank>_pp<rank>_<pool>` 后缀；这些字段会影响最终 namespace。接入其他框架时，如果使用自己定义的字符串 key，可以选择 `generic` 并显式设置基础 namespace。
 

@@ -284,8 +284,7 @@ standalone file keys. Compatibility aliases are omitted.
 `inference.engine` selects how `CacheKey::FromString` inputs are normalized
 before routing. The `kvns` argument supplies the base namespace for string keys.
 `CacheKey::FromBytes` preserves the eight encoded bytes without engine-specific
-parsing. The client hashes a nonempty `kvns` to obtain the namespace ID. With an
-empty `kvns`, it uses `transport.kv_ns_id` from the first node configuration (0 if absent).
+parsing. The client hashes `kvns` to obtain the namespace ID.
 
 - `generic` hashes the complete string key and uses the supplied namespace.
 - `vllm_ascend` extracts named `@group:<id>` and `@pp_rank:<id>` fields. For
