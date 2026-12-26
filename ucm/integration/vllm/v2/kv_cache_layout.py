@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 """Bind parsed layer declarations to tensors and collect registered layouts.
 
 Native configuration interpretation belongs to kv_cache_spec. This module

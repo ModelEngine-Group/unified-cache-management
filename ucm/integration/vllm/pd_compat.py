@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 """P/D disaggregation role resolution and Mooncake peer topology validation."""
 
 from __future__ import annotations

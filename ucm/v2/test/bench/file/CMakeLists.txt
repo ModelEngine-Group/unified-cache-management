@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 add_executable(bench_file_io bench_file_io.cc)
 target_link_libraries(bench_file_io
     PRIVATE
