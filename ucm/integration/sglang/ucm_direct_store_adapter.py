@@ -619,12 +619,13 @@ class UcmDirectStoreAdapter:
         for group, members in by_group.items():
             try:
                 prepared = self._prepare_group_registration(group, members)
-            except Exception:
+            except Exception as exc:
                 logger.exception(
-                    "Failed to register UCM pool group=%s source=%s pools=%s.",
+                    "Failed to register UCM pool group=%s source=%s pools=%s error=%r",
                     group,
                     members[0].source_pool,
                     [member.pool_name for member in members],
+                    exc,
                 )
                 raise
             prepared_groups.append(prepared)
@@ -667,12 +668,13 @@ class UcmDirectStoreAdapter:
                     tensor_size_list=prepared.layer_tensor_size_list,
                     suffix=suffix,
                 )
-            except Exception:
+            except Exception as exc:
                 logger.exception(
-                    "Failed to register UCM pool group=%s source=%s pools=%s.",
+                    "Failed to register UCM pool group=%s source=%s pools=%s error=%r",
                     group,
                     members[0].source_pool,
                     [member.pool_name for member in members],
+                    exc,
                 )
                 raise
 
@@ -1017,15 +1019,16 @@ class UcmDirectStoreAdapter:
                     candidates = [end for end in candidates if end <= boundary]
                 if not candidates:
                     return []
-            except Exception:
+            except Exception as exc:
                 logger.exception(
                     "UCM lookup failed: group=%s source=%s layers=%s pools=%s "
-                    "pages=%d.",
+                    "pages=%d error=%r",
                     transfer.store_group,
                     transfer.source_pool,
                     transfer.layers,
                     transfer.pools,
                     len(page_keys),
+                    exc,
                 )
                 raise
         return candidates
@@ -1143,16 +1146,17 @@ class UcmDirectStoreAdapter:
                         prepared_io=self._prepare_pipeline_io(layout.store, block_ids),
                     )
                 )
-            except Exception:
+            except Exception as exc:
                 logger.exception(
                     "UCM %s prepare failed: group=%s source=%s layers=%s pools=%s "
-                    "pages=%d.",
+                    "pages=%d error=%r",
                     "offload" if is_offload else "load",
                     transfer.store_group,
                     transfer.source_pool,
                     transfer.layers,
                     transfer.pools,
                     len(transfer.page_keys),
+                    exc,
                 )
                 raise
         return prepared
@@ -1317,25 +1321,27 @@ class UcmDirectStoreAdapter:
                         self._finish_io_stats(stats, "submit")
                         raise
                     tasks.append(_StoreTask(item.store, task, addresses, stats))
-            except BaseException:
+            except BaseException as exc:
                 # A later layer, batch or group can fail after earlier tasks
                 # started. Reap those handles before their device buffers can
                 # be reused by the caller.
                 try:
                     self.wait(tasks)
-                except Exception:
+                except Exception as drain_error:
                     logger.exception(
-                        "UCM partially submitted transfer failed while draining"
+                        "UCM partially submitted transfer failed while draining error=%r",
+                        drain_error,
                     )
                 logger.exception(
                     "UCM %s submit failed: group=%s source=%s layers=%s pools=%s "
-                    "pages=%d.",
+                    "pages=%d error=%r",
                     "offload" if is_offload else "load",
                     transfer.store_group,
                     transfer.source_pool,
                     transfer.layers,
                     transfer.pools,
                     len(transfer.page_keys),
+                    exc,
                 )
                 raise
         return tasks
