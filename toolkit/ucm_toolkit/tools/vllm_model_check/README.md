@@ -27,7 +27,7 @@ export PYTHONPATH="$PWD/toolkit:$PWD${PYTHONPATH:+:$PYTHONPATH}"
 2. `executor.py` supplies a KV budget for the synthetic workload. vLLM's
    MultiprocExecutor starts one Worker per rank, sends steps over its message
    queues, and aggregates Worker replies. EngineCore handles the PP batch queue.
-   `parallel.py` uses Gloo for TP, PP, PCP and DCP groups on all platforms.
+   `groups.py` uses Gloo for TP, PP, PCP and DCP groups on all platforms.
    The harness sends no model activations and uses neither HCCL nor NCCL.
 3. `worker.py` builds each PP stage on meta and allocates MRV2 KV views via
    `native_cache.py`. It simulates the layer writes and calls the real KV
@@ -154,10 +154,10 @@ Install UCM with native Cache and Posix support for the target platform.
 For hardware runs make one accelerator visible per local rank (`TP × PP × PCP`).
 On Ascend, set `TRITON_ASCEND_ARCH` for the installed vLLM-Ascend build.
 
-The matrix reads its cases from a YAML spec. `toolkit/ucm_toolkit/tools/vllm_model_check/example/` ships one
+The tool reads its cases from a YAML spec. `toolkit/ucm_toolkit/tools/vllm_model_check/example/` ships one
 spec per platform profile: `ascend-a2.yaml`, `ascend-a3.yaml`,
 `ascend-950dt.yaml`, `cuda-9.0.yaml`, `cuda-10.0.yaml` and `cuda-10.3.yaml`.
-The matrix always uses the native Store and Connector v1.
+It always uses the native Store and Connector v1.
 `--kv-device cpu` keeps the same cases with KV on the host.
 
 ```bash
@@ -221,11 +221,13 @@ specs use `/var/tmp/ucm-model-check`, and a case that leaves it out gets a
 per-run temporary directory (set `TMPDIR` to choose a filesystem with
 enough space). A configured root is shared by every run on the host, so each
 run gets its own subdirectory under it.
-`cache_rank_capacity_gb` in the same block sets the Cache budget: the
-shipped specs use 16 GiB per rank, 32 GiB for the qwen cases, and a case that
-leaves it out gets a 16 GiB per-rank floor (`cache_buffer_capacity_gb` is
-deprecated and ignored). When the spec leaves `posix_capacity_gb` out, the Posix stage is sized at least 10240 GiB so Cache2's GC check passes; a run only dumps a few GiB. Each store must still fit
-its minimum shard count after the budget is split across stages. Enable event
+`cache_rank_capacity_gb` in the same block sets the Cache budget per rank: a
+case that leaves it out gets UCM's own per-device default
+(`cache_buffer_capacity_gb` is deprecated and ignored). Cache2 rejects a budget
+that cannot hold its minimum shard count, and the run then fails with that
+message: raise `cache_rank_capacity_gb` in the case. When the spec leaves
+`posix_capacity_gb` out, the Posix stage is sized at least 10240 GiB so Cache2's
+GC check passes; a run only dumps a few GiB. Enable event
 sync for hardware KV. Each run's subdirectory keeps a cold start cold; a
 reused path would serve one run's blocks to the next.
 
@@ -257,12 +259,21 @@ precedence over the environment variable.
 | `--cases <yaml>` | Run every case of a YAML spec, one process per case |
 | `--model-root <dir>` | Required: provisioned model metadata root |
 | `--kv-device <cpu/npu/cuda>` | KV device for the run; defaults to the platform device |
+| `--concurrency <n>` | Run at most this many cases at once (default 4) |
+| `--only <id>` | Run exactly this case id |
 | `--phase-stall-seconds <s>` | Fail a phase after this long without progress (default 300) |
 | `--phase-timeout <s>` | Optional total budget per phase; 0 disables it (default 0) |
 | `--junitxml <path>` | Write a JUnit report |
-| `--only <id>` | Run exactly this case id |
+| `--log-dir <dir>` | Directory for the per-case logs (default `model-check-logs`) |
 
 There are no per-case flags: every case attribute lives in the spec.
+
+Cases run concurrently, at most `--concurrency` at a time; `--concurrency 1`
+runs them one after another. Every case writes its own log to
+`<log-dir>/<case-id>.log` and mirrors it to stdout with a `[case-id]` prefix,
+and a failed case prints the tail of its log. Cards are shared rather than
+partitioned, so on a host whose cards are already busy lower
+`--concurrency` to stay inside the free HBM.
 
 ## Environment variables
 
@@ -331,9 +342,8 @@ cases:
   `ucm_config` and `enable_ucm_patch` pick what the run builds;
   everything else (`ucm_connectors`, `use_layerwise`, `enable_event_sync`,
   `load_tokens_threshold`, ...) is passed through untouched. The run fills in
-  only what the spec leaves out: `store_pipeline`, `posix_capacity_gb` and
-  `cache_rank_capacity_gb`; a configured `storage_backends` gets a
-  per-run subdirectory
+  only what the spec leaves out: `store_pipeline` and `posix_capacity_gb`; a
+  configured `storage_backends` gets a per-run subdirectory
 - `model_check`: `tokens` and `prefix_percent` shape the synthetic workload.
   `tokens` is the hot request's prompt length (default 32783, `32K + 15`, capped
   to `max_position_embeddings - 16`; it also sets `max_model_len = tokens + 16`).

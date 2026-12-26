@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import sys
 
-from .matrix import main
+from .run import main
 
 if __name__ == "__main__":
     raise SystemExit(main())

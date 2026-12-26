@@ -187,8 +187,8 @@ def _plan(spec) -> dict[tuple[str, str], tuple[str, str]]:
         plan[key] = entry
 
     for case in spec.cases:
-        add(case["model"], case["model_repo"], case["model_revision"])
-        draft = case.get("model_draft")
+        add(case.model.name, case.model.repo, case.model.revision)
+        draft = case.model.draft
         if draft:
             add(draft["name"], draft["repo"], draft["revision"])
     return plan

@@ -14,8 +14,10 @@ from inspect import signature
 from pathlib import Path
 from unittest.mock import patch
 
+from .spec import ModelCheckConfig
 
-def _storage_root(args, config: dict, store_root: Path) -> Path:
+
+def _storage_root(args: ModelCheckConfig, config: dict, store_root: Path) -> Path:
     """Resolve the storage root of one run.
 
     A storage_backends set in the spec names a directory that every run on
@@ -27,30 +29,30 @@ def _storage_root(args, config: dict, store_root: Path) -> Path:
     configured = config.get("storage_backends")
     if not configured:
         return store_root.resolve()
-    scratch = getattr(args, "scratch", None)
+    scratch = args.scratch
     run_name = Path(str(scratch)).name if scratch else store_root.parent.name
     root = Path(str(configured)).expanduser() / run_name
     root.mkdir(parents=True, exist_ok=True)
     return root.resolve()
 
 
-def build_kv_transfer_config(args, store_root: Path):
+def build_kv_transfer_config(args: ModelCheckConfig, store_root: Path):
     from vllm.config import KVTransferConfig
 
-    if args.connector == "v1":
+    if args.ucm.connector == "v1":
         module_path = "ucm.integration.vllm.ucm_connector"
-    elif args.connector == "v2":
+    elif args.ucm.connector == "v2":
         module_path = "ucm.integration.vllm.v2.ucm_connector"
     else:
-        raise ValueError(f"Unsupported connector version: {args.connector}")
+        raise ValueError(f"Unsupported connector version: {args.ucm.connector}")
 
-    if args.ucm_config:
-        extra = {"UCM_CONFIG_FILE": str(args.ucm_config.resolve())}
+    if args.ucm.ucm_config:
+        extra = {"UCM_CONFIG_FILE": str(args.ucm.ucm_config.resolve())}
     else:
         # The spec's ucm block is UCM's own kv_connector_extra_config; only the
         # pieces the run owns are filled in when the spec leaves them out.
-        extra = dict(args.ucm_extra)
-        if args.connector == "v1":
+        extra = dict(args.ucm.extra)
+        if args.ucm.connector == "v1":
             connectors = extra.get("ucm_connectors")
             if not connectors:
                 connectors = [
@@ -66,12 +68,12 @@ def build_kv_transfer_config(args, store_root: Path):
                     _storage_root(args, config, store_root)
                 )
                 config.setdefault(
-                    "store_pipeline", "Cache|Posix" if args.pp > 1 else "Cache"
+                    "store_pipeline", "Cache|Posix" if args.vllm.pp > 1 else "Cache"
                 )
             extra.setdefault("enable_event_sync", args.kv_device != "cpu")
             extra.setdefault("load_tokens_threshold", 0)
 
-    _apply_posix_capacity(extra, store_root, getattr(args, "pp", 1))
+    _apply_posix_capacity(extra, store_root, args.vllm.pp)
     return KVTransferConfig(
         kv_connector="UCMConnector",
         kv_connector_module_path=module_path,
@@ -116,11 +118,11 @@ def _install_metadata_only_dspark_header_fallback(stack: ExitStack) -> None:
     )
 
 
-def make_engine(args, store_root: Path):
+def make_engine(args: ModelCheckConfig, store_root: Path):
     from vllm.config import AttentionConfig
     from vllm.engine.arg_utils import EngineArgs
 
-    model_config = json.loads((args.model / "config.json").read_text())
+    model_config = json.loads((args.model_path / "config.json").read_text())
     architectures = model_config.get("architectures", ())
     needs_tokenizer = bool(model_config.get("vision_config")) or any(
         name.startswith(("DeepseekV41", "Glm5Next", "MiniMaxM3", "Qwen3_5", "Qwen4Exp"))
@@ -129,58 +131,56 @@ def make_engine(args, store_root: Path):
     model_max_pos = model_config.get("max_position_embeddings") or model_config.get(
         "text_config", {}
     ).get("max_position_embeddings")
-    max_model_len = args.tokens + 16
+    max_model_len = args.model_check.tokens + 16
     if model_max_pos is not None:
         max_model_len = min(int(model_max_pos), max_model_len)
-    max_num_batched_tokens = min(args.max_num_batched_tokens, max_model_len)
+    max_num_batched_tokens = min(args.vllm.max_num_batched_tokens, max_model_len)
     engine_kwargs = dict(
-        model=str(args.model.resolve()),
+        model=str(args.model_path.resolve()),
         skip_tokenizer_init=not needs_tokenizer,
-        trust_remote_code=args.trust_remote_code,
+        trust_remote_code=args.vllm.trust_remote_code,
         load_format="dummy",
         max_model_len=max_model_len,
         max_num_batched_tokens=max_num_batched_tokens,
         enable_chunked_prefill=True,
         max_num_seqs=2,
-        tensor_parallel_size=args.tp,
-        enable_expert_parallel=args.enable_expert_parallel,
-        language_model_only=args.language_model_only,
-        pipeline_parallel_size=args.pp,
-        prefill_context_parallel_size=args.pcp,
-        decode_context_parallel_size=args.dcp,
+        tensor_parallel_size=args.vllm.tp,
+        enable_expert_parallel=args.vllm.enable_expert_parallel,
+        language_model_only=args.vllm.language_model_only,
+        pipeline_parallel_size=args.vllm.pp,
+        prefill_context_parallel_size=args.vllm.pcp,
+        decode_context_parallel_size=args.vllm.dcp,
         distributed_executor_backend="mp",
         worker_cls=f"{__package__}.worker.ModelCheckWorker",
         enable_extensible_kv_cache=False,
-        dtype=args.dtype,
-        quantization=args.quantization,
-        speculative_config=args.speculative_config,
-        kv_cache_dtype=args.kv_cache_dtype,
-        mamba_ssm_cache_dtype=args.mamba_ssm_cache_dtype,
+        dtype=args.vllm.dtype,
+        quantization=args.vllm.quantization,
+        speculative_config=args.vllm.speculative_config,
+        kv_cache_dtype=args.vllm.kv_cache_dtype,
+        mamba_ssm_cache_dtype=args.vllm.mamba_ssm_cache_dtype,
         attention_config=AttentionConfig(
-            indexer_kv_dtype=args.indexer_kv_dtype,
-            use_prefill_query_quantization=args.use_prefill_query_quantization,
+            indexer_kv_dtype=args.vllm.indexer_kv_dtype,
+            use_prefill_query_quantization=args.vllm.use_prefill_query_quantization,
         ),
         enforce_eager=True,
         enable_prefix_caching=True,
         async_scheduling=False,
-        disable_hybrid_kv_cache_manager=getattr(
-            args, "disable_hybrid_kv_cache_manager", False
-        ),
-        block_size=args.block_size,
+        disable_hybrid_kv_cache_manager=args.vllm.disable_hybrid_kv_cache_manager,
+        block_size=args.vllm.block_size,
         kv_transfer_config=build_kv_transfer_config(args, store_root),
     )
-    if getattr(args, "mamba_cache_mode", None) is not None:
-        engine_kwargs["mamba_cache_mode"] = args.mamba_cache_mode
-    if getattr(args, "use_replayssm", False):
+    if args.vllm.mamba_cache_mode is not None:
+        engine_kwargs["mamba_cache_mode"] = args.vllm.mamba_cache_mode
+    if args.vllm.use_replayssm:
         engine_kwargs["use_replayssm"] = True
     with ExitStack() as engine_patches:
         if (
             args.platform in ("ascend-sim", "ascend")
-            and args.speculative_config is not None
+            and args.vllm.speculative_config is not None
         ):
             _install_metadata_only_dspark_header_fallback(engine_patches)
-        if args.cp_kv_cache_interleave_size == "auto":
-            if args.dcp > 1:
+        if args.vllm.cp_kv_cache_interleave_size == "auto":
+            if args.vllm.dcp > 1:
                 # Probe the platform-resolved block_size without kv_transfer_config
                 # so Ascend's DCP interleave equality check sees the model's real
                 # padded block_size (e.g. Mamba/KDA or DeepSeek-V4) instead of 1.
@@ -189,9 +189,9 @@ def make_engine(args, store_root: Path):
                 engine_kwargs["cp_kv_cache_interleave_size"] = int(
                     probe_engine.cache_config.block_size
                 )
-        elif args.cp_kv_cache_interleave_size is not None:
+        elif args.vllm.cp_kv_cache_interleave_size is not None:
             engine_kwargs["cp_kv_cache_interleave_size"] = (
-                args.cp_kv_cache_interleave_size
+                args.vllm.cp_kv_cache_interleave_size
             )
 
         engine = EngineArgs(**engine_kwargs).create_engine_config()
@@ -757,44 +757,7 @@ def allocate_views(engine, worker_config, kv_device):
     return views
 
 
-_CACHE_FLOOR_GIB_PER_RANK = 16
 _POSIX_FLOOR_CAPACITY_GB = 10240
-
-
-def raise_cache_capacity_to_store_minimum(vllm_config, kv_cache_config, label=""):
-    """Give the generated Cache budget a generous per-rank floor.
-
-    Cache2 rejects a store whose domain buffer cannot hold 2048 blocks of its
-    largest shard, and its shard accounting does not match vLLM's KV cache
-    groups, so predicting that minimum from the model is unreliable. The
-    model-check runs on a dedicated host with plenty of memory, so budget
-    generously instead: at least
-    16 GiB per rank, which also leaves room for the FA/WA split of
-    DeepSeek-style layouts. A value set in the spec or through ucm_config is
-    never lowered.
-    """
-    transfer = getattr(vllm_config, "kv_transfer_config", None)
-    extra = getattr(transfer, "kv_connector_extra_config", None)
-    connectors = extra.get("ucm_connectors") if isinstance(extra, dict) else None
-    if not connectors:
-        return
-    for entry in connectors:
-        store_config = (
-            entry.get("ucm_connector_config") if isinstance(entry, dict) else None
-        )
-        if not isinstance(store_config, dict):
-            continue
-        pipeline = str(store_config.get("store_pipeline", "Cache")).split("|")
-        if "Cache" not in pipeline:
-            continue
-        if isinstance(store_config.get("cache_rank_capacity_gb"), int):
-            continue
-        store_config["cache_rank_capacity_gb"] = _CACHE_FLOOR_GIB_PER_RANK
-        print(
-            f"[{label}] Cache capacity set to {_CACHE_FLOOR_GIB_PER_RANK} GiB "
-            "per rank (floor)",
-            flush=True,
-        )
 
 
 def _apply_posix_capacity(extra, store_root, pp_size):

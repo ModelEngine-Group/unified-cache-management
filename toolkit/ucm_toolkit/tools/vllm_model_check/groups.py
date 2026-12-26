@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from datetime import timedelta
 from unittest.mock import patch
 
+from .spec import ModelCheckConfig
+
 
 @dataclass(frozen=True)
 class RankCoords:
@@ -93,7 +95,7 @@ def expected_rank_coords(
     return pp_rank, pcp_rank, tp_rank
 
 
-def inspect_local_coords(args) -> RankCoords:
+def inspect_local_coords(args: ModelCheckConfig) -> RankCoords:
     """Read and verify this worker's native PP/PCP/TP/DCP group coordinates."""
     import torch.distributed as dist
     from vllm.distributed.parallel_state import (
@@ -121,7 +123,7 @@ def inspect_local_coords(args) -> RankCoords:
         pcp_group.world_size,
         dcp_group.world_size,
     )
-    requested_sizes = (args.tp, args.pp, args.pcp, args.dcp)
+    requested_sizes = (args.vllm.tp, args.vllm.pp, args.vllm.pcp, args.vllm.dcp)
     if actual_sizes != requested_sizes:
         raise AssertionError(
             f"Native group sizes (TP, PP, PCP, DCP)={actual_sizes} "
@@ -129,7 +131,7 @@ def inspect_local_coords(args) -> RankCoords:
         )
 
     expected_pp, expected_pcp, expected_tp = expected_rank_coords(
-        world_rank, args.tp, args.pcp, args.pp
+        world_rank, args.vllm.tp, args.vllm.pcp, args.vllm.pp
     )
     actual_tuple = (
         pp_group.rank_in_group,
@@ -155,18 +157,18 @@ def inspect_local_coords(args) -> RankCoords:
     )
 
 
-def worker_handshake(worker, coords, args):
+def worker_handshake(worker, coords, args: ModelCheckConfig):
     """EngineCore merges these dicts across PP stages and PCP ranks."""
     metadata = worker.get_handshake_metadata()
     if metadata is None:
-        if args.connector == "v1" and args.pp > 1:
+        if args.ucm.connector == "v1" and args.vllm.pp > 1:
             raise AssertionError(f"Missing handshake from rank {coords.world_rank}")
         return None
     if getattr(metadata, "world_rank", coords.world_rank) != coords.world_rank:
         raise AssertionError(f"Wrong handshake rank for worker {coords.world_rank}")
 
     if coords.pcp_size > 1 and (
-        args.platform.startswith("ascend") or args.connector == "v2"
+        args.platform.startswith("ascend") or args.ucm.connector == "v2"
     ):
         key = (coords.pp_rank, coords.pcp_rank, coords.tp_rank)
     else:

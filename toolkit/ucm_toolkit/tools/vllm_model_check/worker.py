@@ -14,9 +14,9 @@ from vllm.config import set_current_vllm_config
 from vllm.v1.outputs import make_empty_encoder_model_runner_output
 from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 
-from . import native_cache, verifier
-from .parallel import init_groups, inspect_local_coords, worker_handshake
-from .run import worker_options
+from . import native_cache, protocol, verifier
+from .case import worker_options
+from .groups import init_groups, inspect_local_coords, worker_handshake
 
 
 @dataclass
@@ -104,7 +104,7 @@ class ModelCheckWorker(WorkerBase):
         if vllm_config.device_config.device_type == "npu":
             native_cache.install_ascend_worker(vllm_config)
         super().__init__(vllm_config, local_rank, rank, **kwargs)
-        self.native_v1 = self.args.connector == "v1"
+        self.native_v1 = self.args.ucm.connector == "v1"
         self.pending_step = None
 
     def init_device(self):
@@ -143,7 +143,7 @@ class ModelCheckWorker(WorkerBase):
                 flush=True,
             )
         specs, self.head_partitions, self.draft_names = native_cache.collect_specs(
-            self.vllm_config, self.model, self.args.connector
+            self.vllm_config, self.model, self.args.ucm.connector
         )
         # vLLM can merge full and windowed layers into one FullAttentionSpec.
         # A stored None explicitly marks a full-attention layer.
@@ -167,9 +167,6 @@ class ModelCheckWorker(WorkerBase):
             from .host_runtime import install_connector_device
 
             install_connector_device(self.cleanup)
-        native_cache.raise_cache_capacity_to_store_minimum(
-            self.vllm_config, config, label=f"rank {self.rank}"
-        )
         ensure_kv_transfer_initialized(self.vllm_config, config)
         self.cleanup.callback(ensure_kv_transfer_shutdown)
         self.views = native_cache.allocate_views(self.vllm_config, config, self.device)
@@ -183,7 +180,7 @@ class ModelCheckWorker(WorkerBase):
             self.vllm_config,
             config,
             self.views,
-            connector_version=self.args.connector,
+            connector_version=self.args.ucm.connector,
         )
         from ucm.store.pipeline.connector import UcmPipelineStore
 
@@ -195,7 +192,7 @@ class ModelCheckWorker(WorkerBase):
             raise RuntimeError("Native Store requires Cache or Cache|Posix")
         if self.device.type != "cpu" and not inner.enable_event_sync:
             raise RuntimeError("Accelerator KV requires device event synchronization")
-        if self.args.pp > 1 and pipeline != "Cache|Posix":
+        if self.args.vllm.pp > 1 and pipeline != "Cache|Posix":
             raise RuntimeError("PP requires Cache|Posix")
         if inner.device_id != self.local_rank:
             raise RuntimeError(
@@ -227,9 +224,9 @@ class ModelCheckWorker(WorkerBase):
     def begin_phase(self, phase, expected_hit):
         self.phase = phase
         self.expected_hit = expected_hit
-        if phase == "cold" and not self.native_v1:
+        if phase == protocol.Phase.COLD and not self.native_v1:
             verifier.fill_native_kv(self.views, self.config, self.coords)
-        elif phase in ("cold", "hot"):
+        elif phase in (protocol.Phase.COLD, protocol.Phase.HOT):
             verifier.poison_native_kv(self.views)
             # A Store copy stream must never race the initial poison fill.
             if self.device.type != "cpu":
@@ -262,7 +259,7 @@ class ModelCheckWorker(WorkerBase):
             tables,
             self.expected_hit,
             hot_load_step_end=end,
-            dcp_size=self.args.dcp,
+            dcp_size=self.args.vllm.dcp,
             device_type=self.device_config.device_type,
             world_rank=self.rank,
             poison_byte=0xA5,
@@ -288,7 +285,7 @@ class ModelCheckWorker(WorkerBase):
         connector = get_kv_transfer_group()
         requests = output.model_check_requests
         plan = None
-        if self.phase == "hot" and draft not in self.checked:
+        if self.phase == protocol.Phase.HOT and draft not in self.checked:
             for req_id, start, end, tables, _ in requests:
                 if req_id.startswith("hot-") and start <= self.expected_hit < end:
                     plan = self._plan_hot_load(tables, end, draft)
@@ -301,7 +298,7 @@ class ModelCheckWorker(WorkerBase):
                 if plan is not None:
                     # Real attention consumes KV here, before another hook can fix it.
                     plan.verify_layer(name)
-                elif self.prefill is not None and self.phase != "hot":
+                elif self.prefill is not None and self.phase != protocol.Phase.HOT:
                     self.prefill.write_layer(name, requests)
             for name in group:
                 connector.save_kv_layer(name, self.views[name], None)
@@ -360,7 +357,7 @@ class ModelCheckWorker(WorkerBase):
             ):
                 self._run_layers(output, draft=True)
             runner.finalize_step()
-        if self.phase == "cold":
+        if self.phase == protocol.Phase.COLD:
             self._snapshot(output.model_check_requests)
         return result
 
@@ -371,7 +368,7 @@ class ModelCheckWorker(WorkerBase):
     def phase_result(self):
         if self.cold_snapshots is None:
             raise AssertionError(f"No cold snapshot on worker {self.rank}")
-        if self.phase == "hot":
+        if self.phase == protocol.Phase.HOT:
             expected = {False, True} if self.draft_names else {False}
             if self.checked != expected:
                 raise AssertionError(
@@ -387,3 +384,8 @@ class ModelCheckWorker(WorkerBase):
 
     def shutdown(self):
         self.cleanup.close()
+
+
+for _rpc in protocol.WORKER_RPCS:
+    if not callable(getattr(ModelCheckWorker, _rpc, None)):
+        raise AssertionError(f"ModelCheckWorker must implement the {_rpc} RPC")
