@@ -26,7 +26,6 @@
     function render() {
       var selection = Selector.deriveSelection(model, requested);
       requested = selection.state;
-      status.hidden = requested.engine === "sglang";
       Selector.renderSelector(app, selection, messages, function (name, value) {
         requested = Object.assign({}, requested);
         requested[name] = value;
@@ -41,7 +40,11 @@
       var combination = selection.combination;
       var pythonVersion = selection.wheel
         ? selection.wheel.python_abi.replace(/^cp(\d)(\d+)$/, "$1.$2") : "";
-      var values = combination ? {
+      var pythonCmd = pythonVersion ? "python" + pythonVersion : "python3";
+      var values = Object.assign({
+        python_cmd: pythonCmd,
+        source_platform: selection.sourcePlatform,
+      }, combination ? {
         image: selection.imageReference,
         standard_image: selection.standardImageReference,
         docker_platform: "linux/" + requested.architecture,
@@ -54,13 +57,17 @@
         python_version: pythonVersion || "—",
         pip_install: selection.pipCommand
           ? selection.pipCommand.replace(/^pip /, "python" + pythonVersion + " -m pip ") : "",
-      } : {};
+      } : {});
       guides.forEach(function (guide) {
         guide.hidden = guide.dataset.quickstartGuide !== requested.engine;
         if (guide.hidden) return;
         var runtimeClass = combination && combination.runtime.indexOf("cann-") === 0 ? "cann" : "cuda";
         guide.querySelectorAll("[data-runtime]").forEach(function (node) {
           node.hidden = node.dataset.runtime !== runtimeClass;
+        });
+        var deviceFamily = combination && combination.variant === "a5" ? "a5" : "a2-a3";
+        guide.querySelectorAll("[data-device-family]").forEach(function (node) {
+          node.hidden = node.dataset.deviceFamily !== deviceFamily;
         });
         guide.querySelector("[data-environment-summary]").hidden = !combination;
         guide.querySelectorAll("[data-env-value]").forEach(function (node) {
@@ -75,11 +82,13 @@
         guide.querySelectorAll("[data-command-template]").forEach(function (container) {
           // Missing artifacts keep their command sections hidden, including stale commands.
           var requirement = container.closest("[data-requires]");
-          var available = !!selection[requirement.dataset.requires];
-          requirement.hidden = !available;
-          if (!available) return;
+          if (requirement) {
+            var available = !!selection[requirement.dataset.requires];
+            requirement.hidden = !available;
+            if (!available) return;
+          }
           var command = templates.get(container).replace(/\{\{ (\w+) \}\}/g, function (_, key) {
-            return values[key];
+            return values[key] !== undefined ? values[key] : "";
           });
           container.replaceChildren(Selector.commandBlock(command, messages));
         });
@@ -121,11 +130,12 @@
         target.click();
       }
       var block = target.closest(".tabbed-block");
-      if (block) {
+      while (block) {
         var tabs = block.closest(".tabbed-set");
         var index = Array.from(block.parentElement.children).indexOf(block);
         var input = tabs.querySelectorAll(":scope > input")[index];
         if (!input.checked) input.click();
+        block = tabs.parentElement ? tabs.parentElement.closest(".tabbed-block") : null;
       }
       target.scrollIntoView();
     }

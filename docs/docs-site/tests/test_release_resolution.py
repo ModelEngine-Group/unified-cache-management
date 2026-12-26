@@ -49,23 +49,32 @@ def test_exact_tag_uses_its_own_completed_stable_or_rc_manifest(
     ]
 
 
-def test_latest_selects_highest_completed_schema9_stable_not_api_order(monkeypatch):
-    newest_legacy = published_release("0.9.5")
+def test_latest_selects_highest_completed_release_including_rc_not_api_order(monkeypatch):
+    newest_legacy = published_release("0.9.7")
     newest_legacy[1]["schema_version"] = 6
-    newer_legacy = published_release("0.9.4")
+    newer_legacy = published_release("0.9.6rc2", prerelease=True)
     newer_legacy[1]["schema_version"] = 7
-    selected = published_release("0.9.3")
-    rc = published_release("0.9.6rc1", prerelease=True)
+    selected = published_release("0.9.6rc1", prerelease=True)
+    stable = published_release("0.9.3")
     old = published_release("0.9.2")
     called = install_responses(
-        monkeypatch, [old, rc, newer_legacy, selected, newest_legacy]
+        monkeypatch, [old, stable, newer_legacy, selected, newest_legacy]
     )
     assert releases.resolve_manifest(REPOSITORY) == selected[1]
-    assert not any("v0.9.6rc1/release-manifest" in url for url in called)
+    assert not any("v0.9.3/release-manifest" in url for url in called)
     assert not any("v0.9.2/release-manifest" in url for url in called)
 
 
-def test_latest_uses_highest_completed_rc_when_no_stable_is_available(monkeypatch):
+def test_latest_prefers_stable_over_rc_for_the_same_version(monkeypatch):
+    rc = published_release("0.9.6rc1", prerelease=True)
+    stable = published_release("0.9.6")
+    called = install_responses(monkeypatch, [rc, stable])
+
+    assert releases.resolve_manifest(REPOSITORY) == stable[1]
+    assert not any("v0.9.6rc1/release-manifest" in url for url in called)
+
+
+def test_latest_skips_incomplete_rc_and_falls_back_to_next_highest_release(monkeypatch):
     old = published_release("0.7.0rc15", prerelease=True)
     selected = published_release("0.7.0rc16", prerelease=True)
     incomplete = published_release("0.7.0rc17", prerelease=True)

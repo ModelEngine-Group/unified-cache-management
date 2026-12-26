@@ -64,10 +64,23 @@
   }
 
   function selectableProduct(artifact) {
-    return ["vllm", "vllm-ascend", "sglang"].includes(artifact.product) &&
-      ![artifact.accelerator.variant, artifact.accelerator.soc_version].some(function (value) {
-        return /(^|[-_.])a5($|[-_.])/i.test(String(value));
-      });
+    if (!["vllm", "vllm-ascend", "sglang"].includes(artifact.product)) return false;
+    if (artifact.product === "vllm-ascend") return true;
+    return ![artifact.accelerator.variant, artifact.accelerator.soc_version].some(function (value) {
+      return /(^|[-_.])a5($|[-_.])/i.test(String(value));
+    });
+  }
+
+  function sourcePlatform(combination, engine) {
+    if (combination) {
+      if (combination.runtime.indexOf("cann-") === 0) {
+        if (combination.variant === "a5") return "ascend-a5";
+        if (combination.variant === "a3") return "ascend-a3";
+        return "ascend";
+      }
+      return "cuda";
+    }
+    return engine === "vllm-ascend" ? "ascend" : "cuda";
   }
 
   function wheelInstallCommand(wheel, manifest) {
@@ -198,7 +211,9 @@
       wheel: combination ? combination.wheel : null,
       imageReference: combination ? combination.imageReference : null,
       standardImageReference: combination ? combination.standardImageReference : null,
+      standardImage: !!(combination && combination.standardImageReference),
       standard: !!(combination && combination.standardImageReference && combination.wheel),
+      sourcePlatform: sourcePlatform(combination, state.engine),
       toolkit: !!(combination && model.manifest.toolkit),
       pipCommand: combination ? wheelInstallCommand(combination.wheel, model.manifest) : null,
     };
@@ -349,6 +364,7 @@
     TEXT: TEXT,
     ROW_ORDER: ROW_ORDER.slice(),
     architectureLabel: architectureLabel,
+    sourcePlatform: sourcePlatform,
     toolkitInstallCommands: toolkitInstallCommands,
     chartDownloadCommand: chartDownloadCommand,
     buildSelectorModel: buildSelectorModel,
