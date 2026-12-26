@@ -140,6 +140,11 @@ bool ConfigUtil::Load(const std::string &path, std::string &err)
 
 bool ConfigUtil::Check(std::string &err)
 {
+    const auto perf = config_parse::RequireValue(values_, "perf");
+    if (perf != "off" && perf != "on" && perf != "on_high") {
+        err = "invalid perf: " + perf + " (expected off, on or on_high)";
+        return false;
+    }
     const int rt = config_parse::RequireInt(values_, "runtime");
     const int lp = config_parse::RequireInt(values_, "loop");
     if (rt == 0 && lp == 0) {
@@ -219,7 +224,7 @@ void ConfigUtil::Print() const
     LOG_INFO("testmode={}", GetTestMode());
     LOG_INFO("runtime={}", GetRuntime());
     LOG_INFO("loop={}", GetLoop());
-    LOG_INFO("perf={}", GetPerf());
+    LOG_INFO("perf={}", config_parse::RequireValue(values_, "perf"));
     LOG_INFO("strongconsistency={}", GetStrongConsistency() ? "on" : "off");
     LOG_INFO("detail_value_bytes={}", GetDetailValueBytes());
     LOG_INFO("onlyconnect={}", GetOnlyConnect());
