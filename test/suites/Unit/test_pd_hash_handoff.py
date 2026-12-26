@@ -156,9 +156,7 @@ def _build_fawa_stub(gpu_pool=None, window_group_ids=(1,), is_kv_consumer=False)
         n for n in hma_tree.body if getattr(n, "name", None) == "UCMFAWAConnector"
     )
     hma_method_names = {
-        "_release_pinned_wa_tail",
         "_wa_tail_is_live",
-        "_roll_pinned_wa_tail",
         "_slice_group_block_ids",
         "_generate_dispatch_meta",
         "build_connector_meta",
@@ -272,12 +270,8 @@ def _build_fawa_stub(gpu_pool=None, window_group_ids=(1,), is_kv_consumer=False)
     return stub, ns
 
 
-def test_rolling_wa_pin_survives_sliding_window_eviction_and_frees_cleanly():
-    pool = _FakeBlockPool(64)
-    stub, ns = _build_fawa_stub(gpu_pool=pool, window_group_ids=(1,))
-    # Prompt = 12 tokens (3 blocks), decode advances to 16 tokens (4 blocks) then
-    # finishes at 19 computed tokens (k*4 + 3) where SlidingWindowManager zeroes
-    # oldest tail block of dump_end=4 (block index 2 -> physical block 12).
+def test_swa_decode_dumps_tail_wa_alongside_fa_before_eviction():
+    stub, ns = _build_fawa_stub(gpu_pool=None, window_group_ids=(1,))
     tokens = list(range(20))
     req = _make_request(
         tokens,
@@ -302,7 +296,7 @@ def test_rolling_wa_pin_survives_sliding_window_eviction_and_frees_cleanly():
     stub.requests_meta["req-swa"] = meta
 
     # Decode step completes block 4 (computed_end_token=16 < 4*4 + 4 - 1 = 19):
-    # WA is deferred to finish, so step_dump_wa is False, but blocks [12, 13] are pinned.
+    # dumps one WA tail alongside FA while the sliding window is still live.
     dispatch = stub._generate_dispatch_meta(
         meta,
         new_tokens=4,
@@ -310,48 +304,19 @@ def test_rolling_wa_pin_survives_sliding_window_eviction_and_frees_cleanly():
         need_load=False,
         computed_tokens=12,
     )
-    assert dispatch.dump_wa is False
+    assert dispatch.dump_wa is True
+    assert dispatch.dump_wa_tail_only is True
     assert dispatch.dump_hash_end == 4
-    assert meta.pinned_wa_block_end == 4
-    assert meta.pinned_wa_slices == {1: [12, 13]}
-    assert pool.blocks[12].ref_cnt == 2
-    assert pool.blocks[13].ref_cnt == 2
+    assert dispatch.dump_vllm_block_ids[1] == [12, 13]
+    assert meta.last_wa_dump_block == 4
 
-    # SlidingWindowManager evicts block 12 at token 19 (ref_cnt 2 -> 1, block stays live)
-    # and zeroes slot 2 in fin_blocks.
-    pool.free_blocks([pool.blocks[12]])
-    assert pool.blocks[12].ref_cnt == 1
+    # When request finishes at token 19 with block 12 evicted to 0, block 4's WA
+    # was already dumped so request_finished_all_groups does not duplicate or fail.
     meta.token_processed = 19
     delay_free, _ = stub.request_finished_all_groups(
         req, ([1, 2, 3, 4, 5], [0, 0, 0, 13, 14])
     )
-    assert delay_free is True
-    assert meta.last_wa_dump_block == 4
-    assert meta.pinned_wa_blocks == []
-
-    # Next build_connector_meta adopts pre_pinned_blocks without touching them twice.
-    out_meta = stub.build_connector_meta(
-        SimpleNamespace(
-            scheduled_new_reqs=[],
-            scheduled_cached_reqs=SimpleNamespace(req_ids=[]),
-            finished_req_ids={"req-swa"},
-            preempted_req_ids=set(),
-            num_scheduled_tokens={},
-        )
-    )
-    assert out_meta.dump_batch_id is not None
-    final_dispatch = out_meta.request_meta["req-swa"]
-    assert final_dispatch.dump_wa is True
-    assert final_dispatch.dump_wa_tail_only is True
-    assert final_dispatch.dump_vllm_block_ids[1] == [12, 13]
-    assert pool.blocks[12].ref_cnt == 1  # adopted without double touch
-    assert pool.blocks[13].ref_cnt == 2  # vllm(1) + adopted(1)
-
-    # Worker finishes dump -> release batch frees pinned blocks cleanly.
-    pinned_blocks, _ = stub._pinned_dump_batches.pop(out_meta.dump_batch_id)
-    pool.free_blocks(pinned_blocks)
-    assert pool.blocks[12].ref_cnt == 0
-    assert pool.blocks[13].ref_cnt == 1
+    assert delay_free is False
 
 
 def test_auto_ucm_dump_wa_handoff_from_p_to_d():
