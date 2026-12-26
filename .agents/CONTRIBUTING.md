@@ -21,8 +21,11 @@ imperative, without a trailing period, and within 72 characters where possible.
 - Do not add `Signed-off-by`; the project does not require a DCO.
 - `Co-authored-by:` is for real human co-authors, not for marking a tool.
 - Fill in the `Purpose`, `Modifications`, `Test` and `Documentation` sections of the PR template.
-- State the linked issue and the tests actually run, with their results. When a problem cannot be
-  reproduced, describe what was observed instead of claiming a reproduction.
+- Link requirement or bug Issues through GitHub's native Development relationships: add them in
+  the PR's Development sidebar or use GitHub closing keywords (`Fixes #...`, `Closes #...`) in the
+  description. Ordinary mentions do not create release associations.
+- State the tests actually run, with their results. When a problem cannot be reproduced, describe
+  what was observed instead of claiming a reproduction.
 - The PR branch must contain the latest target branch; CI checks whether `origin/<base>` is an
   ancestor of the current branch.
 - `develop` and `release` are protected: at least one CODEOWNERS approval is required, the author
@@ -33,13 +36,17 @@ imperative, without a trailing period, and within 72 characters where possible.
 
 ## Issues
 
-Issues use the repository templates. The type numbers are: `100` documentation, `110` user story,
-`200` installation, `300` usage question, `400` bug, `500` feature request, `600` new model, `700`
-performance discussion, `800` other, `900` release checklist.
+Issues use the repository templates (blank issues are disabled). The type numbers are: `100`
+documentation, `110` user story, `200` installation, `300` usage question, `400` bug, `500`
+feature request, `600` new model, `700` performance discussion, `800` other, `900` release
+checklist.
 
-A bug report includes environment information, reproduction steps, expected result, actual result
-and relevant logs. New backend, engine or model support, and design-level changes, are discussed
-in an issue first.
+A bug report includes environment information, tested commit or image, reproduction steps,
+expected result, actual result, relevant logs, and the related requirement Issue when applicable.
+For a version test bug, create the Issue under that version's Bug Archive; its parent
+relationship identifies the source version. New backend, engine or model support, and design-level
+changes, are discussed in an issue first. Release scope, requirements and milestones are managed
+through the Release Checklist — see [RELEASE.md](RELEASE.md).
 
 ## Code review
 
