@@ -99,7 +99,7 @@ def _release_manifest(
 def resolve_manifest(
     repository: str, *, tag: str | None = None
 ) -> dict[str, Any] | None:
-    """Resolve an exact release, or prefer a completed stable release over prereleases."""
+    """Resolve an exact release, or the highest completed release including prereleases."""
     if re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository) is None:
         raise ManifestError("repository must be OWNER/REPO")
     base = f"https://api.github.com/repos/{repository}/releases"
@@ -117,8 +117,7 @@ def resolve_manifest(
             raise ReleasePending(f"Release {tag} has no completed supported manifest")
         return manifest
 
-    stable_releases = []
-    prereleases = []
+    candidates = []
     page = 1
     while True:
         batch = fetch_json(f"{base}?per_page=100&page={page}")
@@ -133,21 +132,17 @@ def resolve_manifest(
                 continue
             if version.is_devrelease or version.local:
                 continue
-            if release.get("prerelease"):
-                prereleases.append((version, release))
-            elif not version.is_prerelease:
-                stable_releases.append((version, release))
+            if release.get("prerelease") or not version.is_prerelease:
+                candidates.append((version, release))
         if len(batch) < 100:
             break
         page += 1
-    # Development docs still need installation data before the first stable release.
-    for candidates in (stable_releases, prereleases):
-        for _, release in sorted(candidates, key=lambda item: item[0], reverse=True):
-            manifest = _release_manifest(repository, release, skip_unsupported=True)
-            if manifest is not None:
-                if not release.get("prerelease"):
-                    require_stable_manifest(manifest)
-                return manifest
+    for _, release in sorted(candidates, key=lambda item: item[0], reverse=True):
+        manifest = _release_manifest(repository, release, skip_unsupported=True)
+        if manifest is not None:
+            if not release.get("prerelease"):
+                require_stable_manifest(manifest)
+            return manifest
     return None
 
 
