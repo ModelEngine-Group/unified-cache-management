@@ -4,6 +4,7 @@ import hashlib
 import logging
 import re
 from contextlib import ExitStack
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -268,6 +269,8 @@ class SglangUcmConnector:
         split_sizes: Optional[tuple[int, ...]] = None,
     ):
         self.store = store
+        # A connector may serve concurrent prefetch operations.
+        self.request_log_context = ContextVar("hicache_request", default=None)
         self.metrics_enabled = False
         self.mem_pool_host = mem_pool_host
         self.storage_backends = storage_backends
@@ -518,22 +521,55 @@ class SglangUcmConnector:
         self, transfers: List["PoolTransfer"], is_set: bool
     ) -> Dict[str, List[bool]]:
         results: Dict[str, List[bool]] = {}
+        if is_set:
+            prefix, controller_logs_traceback = "UnifiedCache dump failed", False
+        else:
+            prefix, controller_logs_traceback = self.request_log_context.get(
+                ("UnifiedCache load failed", False)
+            )
         for transfer in transfers:
-            if transfer.name not in self.pool_components:
-                raise ValueError(f"Unregistered UCM hybrid pool: {transfer.name}")
-            if is_set and self.tp_rank != 0 and self._pool_is_replicated(transfer.name):
-                results[transfer.name] = [True] * len(transfer.keys or [])
-                continue
+            try:
+                if transfer.name not in self.pool_components:
+                    raise ValueError(f"Unregistered UCM hybrid pool: {transfer.name}")
+                if (
+                    is_set
+                    and self.tp_rank != 0
+                    and self._pool_is_replicated(transfer.name)
+                ):
+                    results[transfer.name] = [True] * len(transfer.keys or [])
+                    continue
+            except Exception as exc:
+                logger.exception(
+                    "%s pool=%s stage=prepare error=%r",
+                    prefix,
+                    transfer.name,
+                    exc,
+                    exc_info=not controller_logs_traceback,
+                )
+                raise
+
             if transfer.name in self.flattened_pools:
                 page_results = self._batch_io_flattened_pool(transfer, is_set)
                 results[transfer.name] = page_results
                 continue
-            keys, page_ptrs, page_sizes = self._transfer_meta(
-                transfer.name, transfer.keys, transfer.host_indices
-            )
-            page_results = [True] * len(keys)
-            stores = [store for store, _ in self.pool_components[transfer.name]]
-            encoded = [self._component_key(key, transfer.name, 0) for key in keys]
+            try:
+                keys, page_ptrs, page_sizes = self._transfer_meta(
+                    transfer.name, transfer.keys, transfer.host_indices
+                )
+                page_results = [True] * len(keys)
+                stores = [store for store, _ in self.pool_components[transfer.name]]
+                encoded = [self._component_key(key, transfer.name, 0) for key in keys]
+            except Exception as exc:
+                logger.exception(
+                    "%s pool=%s stage=prepare error=%r",
+                    prefix,
+                    transfer.name,
+                    exc,
+                    exc_info=not controller_logs_traceback,
+                )
+                raise
+
+            io = None
             try:
                 with measure_io(
                     self.metrics_enabled,
@@ -544,13 +580,18 @@ class SglangUcmConnector:
                     self._pool_io(
                         stores, encoded, [0] * len(keys), page_ptrs, is_set, io
                     )
-            except RuntimeError as exc:
-                logger.error(
-                    "UnifiedCache %s failed for pool %s: %s",
-                    "dump" if is_set else "load",
+            except Exception as exc:
+                handled = isinstance(exc, RuntimeError)
+                logger.exception(
+                    "%s pool=%s stage=%s error=%r",
+                    prefix,
                     transfer.name,
+                    "wait" if io and io.submitted else "submit",
                     exc,
+                    exc_info=handled or not controller_logs_traceback,
                 )
+                if not handled:
+                    raise
                 page_results = [False] * len(keys)
             results[transfer.name] = page_results
         return results
@@ -559,55 +600,95 @@ class SglangUcmConnector:
         self, transfer: "PoolTransfer", is_set: bool
     ) -> List[bool]:
         """Transfer a heterogeneous pool as one contiguous page per key."""
-        host_pool = self.registered_pools[transfer.name]
-        keys = list(transfer.keys or [])
-        if not keys:
-            return []
-        page_size = int(getattr(host_pool, "page_size", 1) or 1)
-        host_indices = transfer.host_indices
-        if host_indices is None or len(host_indices) != len(keys) * page_size:
-            raise ValueError(
-                f"Hybrid pool {transfer.name} expects "
-                f"{len(keys) * page_size} host indices"
-            )
-
-        page_offsets = [
-            int(host_indices[index * page_size].item()) for index in range(len(keys))
-        ]
         if is_set:
-            staging_pages = [
-                host_pool.get_data_page(offset, flat=True) for offset in page_offsets
-            ]
+            prefix, controller_logs_traceback = "UnifiedCache dump failed", False
         else:
-            staging_pages = [host_pool.get_dummy_flat_data_page() for _ in page_offsets]
-
-        store, expected_size = self.pool_components[transfer.name][0]
-        actual_sizes = [page.numel() * page.element_size() for page in staging_pages]
-        if any(size != expected_size for size in actual_sizes):
-            raise ValueError(
-                f"Hybrid pool {transfer.name} flattened page size changed: "
-                f"expected {expected_size}, got {actual_sizes}"
+            prefix, controller_logs_traceback = self.request_log_context.get(
+                ("UnifiedCache load failed", False)
             )
+        try:
+            host_pool = self.registered_pools[transfer.name]
+            keys = list(transfer.keys or [])
+            if not keys:
+                return []
+            page_size = int(getattr(host_pool, "page_size", 1) or 1)
+            host_indices = transfer.host_indices
+            if host_indices is None or len(host_indices) != len(keys) * page_size:
+                raise ValueError(
+                    f"Hybrid pool {transfer.name} expects "
+                    f"{len(keys) * page_size} host indices"
+                )
 
-        encoded = [self._component_key(key, transfer.name, 0) for key in keys]
-        pointers = [[page.data_ptr()] for page in staging_pages]
+            page_offsets = [
+                int(host_indices[index * page_size].item())
+                for index in range(len(keys))
+            ]
+            if is_set:
+                staging_pages = [
+                    host_pool.get_data_page(offset, flat=True)
+                    for offset in page_offsets
+                ]
+            else:
+                staging_pages = [
+                    host_pool.get_dummy_flat_data_page() for _ in page_offsets
+                ]
+
+            store, expected_size = self.pool_components[transfer.name][0]
+            actual_sizes = [
+                page.numel() * page.element_size() for page in staging_pages
+            ]
+            if any(size != expected_size for size in actual_sizes):
+                raise ValueError(
+                    f"Hybrid pool {transfer.name} flattened page size changed: "
+                    f"expected {expected_size}, got {actual_sizes}"
+                )
+
+            encoded = [self._component_key(key, transfer.name, 0) for key in keys]
+            pointers = [[page.data_ptr()] for page in staging_pages]
+        except Exception as exc:
+            logger.exception(
+                "%s pool=%s stage=prepare error=%r",
+                prefix,
+                transfer.name,
+                exc,
+                exc_info=not controller_logs_traceback,
+            )
+            raise
+
+        io = None
         try:
             with measure_io(
                 self.metrics_enabled, is_set, len(keys), lambda: sum(actual_sizes)
             ) as io:
                 self._pool_io([store], encoded, [0] * len(keys), pointers, is_set, io)
-        except RuntimeError as exc:
-            logger.error(
-                "UnifiedCache %s failed for flattened pool %s: %s",
-                "dump" if is_set else "load",
+        except Exception as exc:
+            handled = isinstance(exc, RuntimeError)
+            logger.exception(
+                "%s pool=%s stage=%s error=%r",
+                prefix,
                 transfer.name,
+                "wait" if io and io.submitted else "submit",
                 exc,
+                exc_info=handled or not controller_logs_traceback,
             )
+            if not handled:
+                raise
             return [False] * len(keys)
 
         if not is_set:
-            for offset, page in zip(page_offsets, staging_pages):
-                host_pool.set_from_flat_data_page(offset, page)
+            try:
+                for offset, page in zip(page_offsets, staging_pages):
+                    host_pool.set_from_flat_data_page(offset, page)
+            except Exception as exc:
+                logger.exception(
+                    "%s pool=%s stage=restore error=%r",
+                    prefix,
+                    transfer.name,
+                    exc,
+                    exc_info=not controller_logs_traceback,
+                )
+                raise
+
         return [True] * len(keys)
 
     def batch_exists_v2(self, keys, pool_transfers=None, extra_info=None):
@@ -631,42 +712,57 @@ class SglangUcmConnector:
         for transfer in pool_transfers or []:
             if not restorable:
                 break
-            components = self.pool_components.get(transfer.name)
-            if components is None:
-                raise ValueError(f"Unregistered UCM hybrid pool: {transfer.name}")
-            store, _ = components[0]
-            trailing_keys = list(transfer.keys or [])
-            if transfer.hit_policy == PoolHitPolicy.ALL_PAGES:
-                encoded = [
-                    self._component_key(key, transfer.name, 0)
-                    for key in keys[:kv_pages]
-                ]
-                boundary = store.lookup_on_prefix(encoded) + 1
-                pool_restorable = list(range(1, boundary + 1))
-            elif transfer.hit_policy == PoolHitPolicy.TRAILING_PAGES:
-                # Trailing pools are sparse: an object marks a candidate
-                # prefix end instead of contributing to a contiguous prefix.
-                # Lookup returns an independent existence bit for every
-                # candidate, so all legal trailing windows can be validated in
-                # one request. Placeholder values carry only the window size
-                # and are never storage keys.
-                encoded = [
-                    self._component_key(key, transfer.name, 0)
-                    for key in keys[:kv_pages]
-                ]
-                trailing = max(1, len(trailing_keys))
-                pool_restorable = []
-                boundary = 0
-                page_exists = [bool(value) for value in store.lookup(encoded)]
-                for prefix_len in range(kv_pages, 0, -1):
-                    window_start = max(0, prefix_len - trailing)
-                    if not all(page_exists[window_start:prefix_len]):
-                        continue
-                    pool_restorable.append(prefix_len)
-                    if boundary == 0:
-                        boundary = prefix_len
-            else:
-                raise ValueError(f"Unsupported pool hit policy: {transfer.hit_policy}")
+            try:
+                components = self.pool_components.get(transfer.name)
+                if components is None:
+                    raise ValueError(f"Unregistered UCM hybrid pool: {transfer.name}")
+                store, _ = components[0]
+                trailing_keys = list(transfer.keys or [])
+                if transfer.hit_policy == PoolHitPolicy.ALL_PAGES:
+                    encoded = [
+                        self._component_key(key, transfer.name, 0)
+                        for key in keys[:kv_pages]
+                    ]
+                    boundary = store.lookup_on_prefix(encoded) + 1
+                    pool_restorable = list(range(1, boundary + 1))
+                elif transfer.hit_policy == PoolHitPolicy.TRAILING_PAGES:
+                    # Trailing pools are sparse: an object marks a candidate
+                    # prefix end instead of contributing to a contiguous prefix.
+                    # Lookup returns an independent existence bit for every
+                    # candidate, so all legal trailing windows can be validated in
+                    # one request. Placeholder values carry only the window size
+                    # and are never storage keys.
+                    encoded = [
+                        self._component_key(key, transfer.name, 0)
+                        for key in keys[:kv_pages]
+                    ]
+                    trailing = max(1, len(trailing_keys))
+                    pool_restorable = []
+                    boundary = 0
+                    page_exists = [bool(value) for value in store.lookup(encoded)]
+                    for prefix_len in range(kv_pages, 0, -1):
+                        window_start = max(0, prefix_len - trailing)
+                        if not all(page_exists[window_start:prefix_len]):
+                            continue
+                        pool_restorable.append(prefix_len)
+                        if boundary == 0:
+                            boundary = prefix_len
+                else:
+                    raise ValueError(
+                        f"Unsupported pool hit policy: {transfer.hit_policy}"
+                    )
+            except Exception as exc:
+                prefix, controller_logs_traceback = self.request_log_context.get(
+                    ("UnifiedCache lookup failed", False)
+                )
+                logger.exception(
+                    "%s pool=%s stage=lookup error=%r",
+                    prefix,
+                    transfer.name,
+                    exc,
+                    exc_info=not controller_logs_traceback,
+                )
+                raise
 
             if boundary:
                 hit_counts[transfer.name] = boundary
@@ -759,12 +855,25 @@ class SglangUcmConnector:
             # are restored by the accompanying batch_get_v2() transfers.
             return [True] * len(keys)
 
-        encoded_keys = self._encode_keys(self._get_physical_keys(keys))
-        key_list, shard_index_list, ptr_list = self._generate_task(
-            encoded_keys, host_indices
+        prefix, controller_logs_traceback = self.request_log_context.get(
+            ("UnifiedCache load failed", False)
         )
+        try:
+            encoded_keys = self._encode_keys(self._get_physical_keys(keys))
+            key_list, shard_index_list, ptr_list = self._generate_task(
+                encoded_keys, host_indices
+            )
 
-        stores = self._primary_stores()
+            stores = self._primary_stores()
+        except Exception as exc:
+            logger.exception(
+                "%s pool=kv stage=prepare error=%r",
+                prefix,
+                exc,
+                exc_info=not controller_logs_traceback,
+            )
+            raise
+
         with measure_io(
             self.metrics_enabled,
             False,
@@ -779,11 +888,20 @@ class SglangUcmConnector:
         ) as io:
             try:
                 self._pool_io(stores, key_list, shard_index_list, ptr_list, False, io)
-            except RuntimeError as e:
-                if not io.submitted and self.split_sizes is None:
+            except Exception as exc:
+                handled = isinstance(exc, RuntimeError) and (
+                    io.submitted or self.split_sizes is not None
+                )
+                logger.exception(
+                    "%s pool=kv stage=%s error=%r",
+                    prefix,
+                    "wait" if io.submitted else "submit",
+                    exc,
+                    exc_info=handled or not controller_logs_traceback,
+                )
+                if not handled:
                     raise
                 io.failed = True
-                logger.error(f"UnifiedCache load KVCache failed: {e}")
                 return [False] * len(keys)
 
         return [True] * len(keys)
@@ -821,11 +939,11 @@ class SglangUcmConnector:
         ) as io:
             try:
                 self._pool_io(stores, key_list, shard_index_list, ptr_list, True, io)
-            except RuntimeError as e:
+            except RuntimeError as exc:
+                logger.exception("UnifiedCache dump KVCache failed error=%r", exc)
                 if not io.submitted and self.split_sizes is None:
                     raise
                 io.failed = True
-                logger.error(f"UnifiedCache dump KVCache failed: {e}")
                 return [False] * len(keys)
 
         return [True] * len(keys)
@@ -849,13 +967,26 @@ class SglangUcmConnector:
         if self.is_mla and self.tp_rank != 0:
             return len(keys)
 
-        encoded_keys = self._encode_keys(self._get_physical_keys(keys))
-        return (
-            min(
-                store.lookup_on_prefix(encoded_keys) for store in self._primary_stores()
+        try:
+            encoded_keys = self._encode_keys(self._get_physical_keys(keys))
+            return (
+                min(
+                    store.lookup_on_prefix(encoded_keys)
+                    for store in self._primary_stores()
+                )
+                + 1
             )
-            + 1
-        )
+        except Exception as exc:
+            prefix, controller_logs_traceback = self.request_log_context.get(
+                ("UnifiedCache lookup failed", False)
+            )
+            logger.exception(
+                "%s pool=kv stage=lookup error=%r",
+                prefix,
+                exc,
+                exc_info=not controller_logs_traceback,
+            )
+            raise
 
     def get_stats(self):
         return None
