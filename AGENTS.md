@@ -86,7 +86,7 @@ does not trigger it; the authoritative list is the `build-impact` step in
 | [.agents/CONTRIBUTING.md](.agents/CONTRIBUTING.md) | coding style, commit/PR prefixes, issue types, review discipline, attribution |
 | [.agents/TEST.md](.agents/TEST.md) | CTest build recipe, pytest markers and pitfalls, SGLang/vLLM model-check, docs tests |
 | [.agents/RELEASE.md](.agents/RELEASE.md) | release checklist/milestones, tag modes, pipeline ownership, verification commands |
-| [.agents/skills/README.md](.agents/skills/README.md) | task-oriented skill conventions and example template |
+| [.agents/skills/README.md](.agents/skills/README.md) | task-oriented skill format and the pr-review workflow |
 | [test/README.md](test/README.md) | pytest framework guide (fixtures, configuration, data collection) |
 | [developer guide](docs/docs-site/docs/en/developer-guide/contribute.md) | human contribution flow, architecture, request lifecycle, extending store, build from source |
 | [toolkit/src/dev-sandbox/AGENTS.md](toolkit/src/dev-sandbox/AGENTS.md) | dev-sandbox subproject; nested AGENTS.md files also apply to files under them |
