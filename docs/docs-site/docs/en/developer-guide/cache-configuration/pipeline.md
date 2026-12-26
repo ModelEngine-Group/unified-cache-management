@@ -50,44 +50,29 @@ a Store task timeout, not an HTTP request timeout.
 
 ## Budget host memory
 
-For pipelines that read from a backend, such as `Cache|Posix`, the vLLM KV
-connector and SGLang linker log slot counts for each store at startup.
-For example, `slots_per_rank=10922 slots_for_max_len_request=8192` means
-each rank has 10,922 slots and a single load for one maximum-length request
-would use an estimated 8,192 of them. The log omits `slots_for_max_len_request`
-for `Cache`, `Cache|Empty`, or when the estimate is unavailable.
+By default, you do not need to configure the host cache size manually. UCM
+chooses a per-rank host-memory budget by device (Ascend A2 `20 GiB`, A3
+`10 GiB`, A5 `40 GiB`, CUDA `30 GiB`; see the
+[configuration reference](../../reference/config-parameters.md)). Set
+`cache_rank_capacity_gb` (in GiB) inside `ucm_connector_config` to override it,
+and leave enough host memory for both the cache buffer and model loading.
+Device defaults are sized for single-DP, multi-TP/PCP deployments; under
+multi-DP, you can raise `cache_rank_capacity_gb` above the default if you need
+a larger host cache.
 
-If the load exceeds the available slots, startup continues with a warning.
-Requests with many backend hits may time out waiting for slots. The warning
-labels the single-load estimate as `longest Load`. When scheduling details
-are available, `recommended minimum` gives the estimated minimum capacity
-for that load plus eight steps of write headroom.
-Both estimates use GiB per rank for `cache_rank_capacity_gb`.
+On hosts with limited memory or pinned-memory limits, the default budget may
+trigger `memfd host register failed`. Use the per-rank estimate in the error
+log to reduce `cache_rank_capacity_gb` gradually between `recommended minimum`
+and the default and retry, or reserve HugeTLB pages first. Under high
+concurrency or slow storage, keep extra headroom rather than dropping straight
+to `recommended minimum` (for example, a hint of `1 GiB/rank` does not mean you
+should set it to `1`). When using both FA and WA stores, use the larger
+estimate.
 
-If the load fits, the connectors check for eight steps of write headroom
-using `max_num_batched_tokens` for vLLM and `max_prefill_tokens` for
-SGLang. Insufficient headroom triggers a warning and startup continues. The
-estimate accounts for overlapping layer writes. Slow storage or concurrent
-requests can still cause delays.
-
-`cache_load_exclusive_buffer_number` defaults to zero. Cache2 divides an
-explicit reserve across local ranks, rounding up. Each rank must retain
-at least one shared slot for writes in each store, or startup fails. The
-startup INFO log shows `min_slots_per_rank` only if this physical minimum
-exceeds one. It includes the reserve plus one shared slot.
-
-If `memfd host register failed` includes per-rank estimates, use them to
-adjust `cache_rank_capacity_gb` gradually and retry. A `recommended minimum`
-of 1 GiB per rank does not mean you should reduce the budget to 1 GiB.
-Concurrent requests and slow writes may require more capacity. These
-estimates cannot guarantee successful registration.
-FA and WA each report the total per-rank budget needed for
-that store. Use the larger estimate to cover both.
-
-vLLM computes the Cache2 budget from the per-rank capacity and the number of
-local workers in the store domain. Use `cache_rank_capacity_gb`
-to override the device default. Allow host memory for the Cache2 memfd buffer
-and the model's other allocations.
+If you manually set `cache_rank_capacity_gb` below the estimated requirement
+for long requests or concurrent writes, startup continues with a warning that
+backend hits or writes may wait for slots. Startup fails only when the budget
+cannot cover a store's minimum runnable floor.
 
 ## Storage capacity and health
 
