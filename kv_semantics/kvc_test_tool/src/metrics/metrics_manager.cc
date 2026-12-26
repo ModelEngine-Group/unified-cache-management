@@ -137,8 +137,9 @@ void MetricsManager::Loop()
     while (true) {
         const bool running = running_.load(std::memory_order_acquire);
         const auto now = SteadyClock::now();
-        const auto nowNs = running ? ToNs(now) : stopTimeNs_.load(std::memory_order_relaxed);
-        if (p99IntervalSecs_ > 0 && nowNs >= ToNs(nextWindow)) {
+        const auto observedTimeNs =
+            running ? ToNs(now) : stopTimeNs_.load(std::memory_order_relaxed);
+        if (p99IntervalSecs_ > 0 && observedTimeNs >= ToNs(nextWindow)) {
             if (!closing) {
                 for (std::size_t i = 0; i < collectors_.size(); ++i) {
                     pending[i] = collectors_[i]->ReturnSequence();
