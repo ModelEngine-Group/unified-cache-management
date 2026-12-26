@@ -356,11 +356,14 @@ TEST(FakeTransProviderTest, PublishesOnlyAfterAllDisjointPayloadBytesAcrossProvi
     EXPECT_EQ(target, (std::array<char, 512>{}));
     source.fill('b');
     ASSERT_TRUE(first.StoreBytes(2, 7, key, 0, src, 512));
+    EXPECT_TRUE(second.ExistsKey(2, 7, key));
     ASSERT_TRUE(second.LoadBytes(2, 7, key, 0, dst, 512));
-    EXPECT_EQ(target.front(), 'a');
+    EXPECT_TRUE(std::equal(target.begin(), target.end(), source.begin()));
+    ASSERT_TRUE(second.LoadBytes(2, 7, key, 1024, dst, 512));
+    EXPECT_EQ(target, (std::array<char, 512>{}));
     std::filesystem::resize_file(path, 4 + 511);
     ASSERT_TRUE(first.LoadBytes(2, 7, key, 0, dst, 512));
-    EXPECT_EQ(target[510], 'a');
+    EXPECT_EQ(target[510], 'b');
     EXPECT_EQ(target[511], 0);
     std::filesystem::remove_all(root);
 }

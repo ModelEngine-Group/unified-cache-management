@@ -59,7 +59,6 @@ constexpr std::uint8_t kExistEntryExist = 0x1;
 constexpr std::uint32_t kExistSeekControlMask = 1U << 16;
 constexpr std::size_t kKeyLockCount = 256;
 
-constexpr std::uint32_t kKeyWriteIncomplete = 0;
 constexpr std::uint32_t kKeyWriteComplete = 1;
 
 struct KeyBucket {
@@ -145,7 +144,7 @@ std::size_t AlignedSize(std::size_t size)
     return (size + kAlignmentBytes - 1) / kAlignmentBytes * kAlignmentBytes;
 }
 
-enum class StoreDecision { Write, Skip, Error };
+enum class StoreDecision { Write, Overwrite, Error };
 
 // The caller holds bucket.mutex through the write and progress update.
 StoreDecision PrepareStore(const FakeTransProviderConfig& config, std::uint32_t gnsid,
@@ -164,17 +163,15 @@ StoreDecision PrepareStore(const FakeTransProviderConfig& config, std::uint32_t 
     writtenBytes = progress == bucket.writtenBytes.end() ? 0 : progress->second;
     if (writtenBytes > namespaceValueSize || alignedLength > namespaceValueSize - writtenBytes) {
         KV_ERROR(
-            "FAKE store exceeds value size: gnsid={} written={} alignedLength={} namespaceValueSize={}.",
+            "FAKE store exceeds value size: gnsid={} written={} alignedLength={} "
+            "namespaceValueSize={}.",
             gnsid, writtenBytes, alignedLength, namespaceValueSize);
         return StoreDecision::Error;
     }
 
     if (writtenBytes == 0) {
         std::ifstream input(path, std::ios::binary);
-        if (IsKeyWriteComplete(input)) {
-            KV_DEBUG("Skip store for complete FAKE key: path={}.", path.string());
-            return StoreDecision::Skip;
-        }
+        if (IsKeyWriteComplete(input)) { return StoreDecision::Overwrite; }
         if (input.bad()) { return StoreDecision::Error; }
     }
     return StoreDecision::Write;
@@ -482,7 +479,6 @@ bool FakeTransProvider::StoreBytes(NodeId nodeId, std::uint32_t gnsid, const Bin
     const auto decision =
         PrepareStore(config_, gnsid, path, bucket, alignedLength, namespaceValueSize, writtenBytes);
     if (decision == StoreDecision::Error) { return false; }
-    if (decision == StoreDecision::Skip) { return true; }
 
     if (trans_ == nullptr) {
         KV_ERROR("ASU fake backend trans not initialized nodeId={} key={} addr={} length={}.",
@@ -513,7 +509,7 @@ bool FakeTransProvider::StoreBytes(NodeId nodeId, std::uint32_t gnsid, const Bin
                  CacheKeyToHex(key), path.string());
         return false;
     }
-    if (writtenBytes == 0 && !SetKeyWriteState(output, kKeyWriteIncomplete)) { return false; }
+    // On a new file the gap before the first payload reads as a zero header.
     output.seekp(DataOffset(offset), std::ios::beg);
     if (!output) {
         KV_ERROR("ASU fake backend failed to seek store file nodeId={} key={} path={} offset={}.",
@@ -523,6 +519,7 @@ bool FakeTransProvider::StoreBytes(NodeId nodeId, std::uint32_t gnsid, const Bin
     output.write(buffer.data(), static_cast<std::streamsize>(buffer.size()));
     if (!output.flush()) { return false; }
 
+    if (decision == StoreDecision::Overwrite) { return true; }
     const auto totalWrittenBytes = writtenBytes + alignedLength;
     if (totalWrittenBytes < namespaceValueSize) {
         bucket.writtenBytes[path] = totalWrittenBytes;
