@@ -332,7 +332,7 @@ class UCMConnectorScheduler:
                     )
                     request_state.prefetch_job_id = job_id
                     logger.info(
-                        "UCM request %s prefetch scheduled: job=%d, chunks=%d, "
+                        "UCM request %s prefetch scheduled: job=%d, keys=%d, "
                         "external_hit_tokens=%d",
                         request_id,
                         job_id,
@@ -340,6 +340,13 @@ class UCMConnectorScheduler:
                         external_hit_tokens,
                     )
                     return None, False
+                logger.info(
+                    "UCM request %s prefetch accepted no keys, using demand load "
+                    "(requested_keys=%d, external_hit_tokens=%d)",
+                    request_id,
+                    len(prefetch_keys),
+                    external_hit_tokens,
+                )
         return external_hit_tokens, False
 
     def update_state_after_alloc(
@@ -597,7 +604,7 @@ class UCMConnectorScheduler:
             log_store_failure(
                 logger,
                 exc,
-                "UCM PrepareOffload failed; will retry later",
+                "UCM PrepareOffload failed, skipping this step",
                 client=self._store_scheduler,
                 level=logging.WARNING,
             )
@@ -689,8 +696,6 @@ class UCMConnectorScheduler:
                 # Every worker claims its subset of this broadcast plan. The
                 # shared source pins stay held until all workers reach terminal IO.
                 self._store_scheduler.finish_offload(prepared_job.ucm_keys, success)
-                if not success:
-                    logger.error("UCM offload job %d failed", job_id)
             del self._pending_jobs[job_id]
             if request_id is not None:
                 request_state = self._request_states[request_id]
@@ -723,7 +728,23 @@ class UCMConnectorScheduler:
             if pending_job is None:
                 continue
             pending_job.completed_ranks.add(job_result.rank)
-            pending_job.failed |= not job_result.success
+            if not job_result.success and not pending_job.failed:
+                pending_job.failed = True
+                if pending_job.operation is JobOperation.PREFETCH:
+                    logger.warning(
+                        "UCM prefetch failed for request %s, job %d, rank %s, keys=%d",
+                        pending_job.request_id,
+                        job_result.job_id,
+                        job_result.rank,
+                        len(pending_job.prepared_job.ucm_keys),
+                    )
+                elif pending_job.operation is JobOperation.OFFLOAD:
+                    logger.error(
+                        "UCM offload failed for job %d, rank %s, keys=%d",
+                        job_result.job_id,
+                        job_result.rank,
+                        len(pending_job.prepared_job.ucm_keys),
+                    )
             # KV derived from a failed load must not be published. Scope this
             # to the saves reported in this step, including other ranks' saves.
             if (
