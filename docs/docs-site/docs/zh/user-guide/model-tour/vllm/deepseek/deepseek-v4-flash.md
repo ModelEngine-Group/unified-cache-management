@@ -45,11 +45,15 @@
 
 *待补充 — **A5 / vLLM-Ascend 0.34.0rc1** 的支持特性与限制将在此补充。*
 
+- 单节点内 DP 数为 1 时，建议在 UCM YAML 根节点打开 `use_prefetch: true` 以获得更好的性能；单节点内多 DP 保持默认。
+
 </div>
 
 <div class="ucm-variant" data-device="a5" data-version="0.35.0rc1" markdown>
 
 *待补充 — **A5 / vLLM-Ascend 0.35.0rc1** 的支持特性与限制将在此补充。*
+
+- 单节点内 DP 数为 1 时，建议在 UCM YAML 根节点打开 `use_prefetch: true` 以获得更好的性能；单节点内多 DP 保持默认。
 
 </div>
 
@@ -232,7 +236,7 @@ docker run --rm -it \
     -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
     -v /usr/local/sbin:/usr/local/sbin \
     -v /usr/local/sbin/npu-smi:/usr/local/sbin/npu-smi \
-    -v "$MODEL_PATH:/share/models/DeepSeek-V4-Flash-0731:ro" \
+    -v "$MODEL_PATH:/data/weights/DeepSeek-V4-Flash-0731:ro" \
     -v /data/ucm:/data/ucm \
     -e ENABLE_UCM_PATCH=1 \
     -e UCM_LOG_PATH=/data/ucm/log \
@@ -340,7 +344,7 @@ EOF
 
 </div>
 
-<div class="ucm-variant" data-device="a5" data-version="0.34.0rc1" markdown>
+<div class="ucm-variant" data-device="a5" data-version="0.34.0rc1,0.35.0rc1" markdown>
 
 在**容器内**执行，创建 `/workspace/ucm_config_example.yaml`：
 
@@ -361,16 +365,11 @@ EOF
 - `posix_capacity_gb: 10240` 设置 UCM 可使用的文件系统容量（GiB），预计 KV 缓存用量达到约 70% 时开始垃圾回收。
 - `posix_io_engine: "psync"` 使用同步 I/O 引擎，`posix_data_trans_concurrency: 32` 限制并发传输任务数。
 
-参数定义见[配置参数](../../../../reference/config-parameters.md)。
-
-</div>
-
-<div class="ucm-variant" data-device="a5" data-version="0.35.0rc1" markdown>
-
-在容器内创建配置文件，按缓存盘可用空间调整 `posix_capacity_gb`。
+单节点内 DP 数为 1 时，建议在 YAML 根节点打开 `use_prefetch: true` 以获得更好的性能；单节点内多 DP 保持默认。4.2 的 Prefill 实例为单 DP，按下面这份创建配置文件：
 
 ```bash
-cat > /workspace/ucm_config.yaml <<'EOF'
+cat > /workspace/ucm_config_example.yaml <<'EOF'
+use_prefetch: true
 ucm_connectors:
   - ucm_connector_name: "UcmPipelineStore"
     ucm_connector_config:
@@ -381,6 +380,8 @@ ucm_connectors:
       posix_data_trans_concurrency: 32
 EOF
 ```
+
+参数定义见[配置参数](../../../../reference/config-parameters.md)。
 
 </div>
 
@@ -883,6 +884,8 @@ vllm serve "$MODEL_PATH" \
 
 <div class="ucm-variant" data-device="a5" data-version="0.34.0rc1" markdown>
 
+### 4.1 单机部署
+
 服务参数参考 [vLLM-Ascend 官方指南](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/DeepSeek-V4-Flash.html)。
 
 在**容器内**执行：
@@ -950,6 +953,8 @@ vllm serve "$MODEL_PATH" \
 
 <div class="ucm-variant" data-device="a5" data-version="0.35.0rc1" markdown>
 
+### 4.1 单机部署
+
 在同一容器内执行以下命令。
 
 ```bash
@@ -967,7 +972,7 @@ export HCCL_OP_EXPANSION_MODE=CCU_SCHED
 export HCCL_BUFFSIZE=1024
 export VLLM_USE_FASTOKENS=1
 
-vllm serve /share/models/DeepSeek-V4-Flash-0731 \
+vllm serve /data/weights/DeepSeek-V4-Flash-0731 \
     --port 8000 \
     --served-model-name dsv4 \
     --data-parallel-size 8 \
@@ -996,11 +1001,232 @@ vllm serve /share/models/DeepSeek-V4-Flash-0731 \
         "kv_connector_module_path": "ucm.integration.vllm.ucm_connector",
         "kv_role": "kv_both",
         "kv_connector_extra_config": {
-                "UCM_CONFIG_FILE":"/workspace/ucm_config.yaml"
+                "UCM_CONFIG_FILE":"/workspace/ucm_config_example.yaml"
         }
     }' \
     2>&1 | tee "$LOG_FILE"
 ```
+
+</div>
+
+<div class="ucm-variant" data-device="a5" data-version="0.34.0rc1,0.35.0rc1" markdown>
+
+### 4.2 单机 PD 分离部署
+
+单台 950DT：Prefill 在 NPU 0-3 上以 DP1/TP1 + PCP4 运行，Decode 在 NPU 4-7 上以 DP4/TP1 + PCP1 运行。两个角色都在第 2 节启动的容器内、分终端执行，使用同一个节点 IP、不同的 DP RPC 端口（Prefill `12321`，Decode `12325`）。脚本沿用[官方 950DT PD 分离示例](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/DeepSeek-V4-Flash.html#524-950dt-series-pd-separation-deployment)，UCM 只额外加入 `ENABLE_UCM_PATCH` 相关环境变量，并在 Prefill 的 `kv-transfer-config` 中串联 `UCMConnector`。
+
+将官方示例中的公共启动器 `launch_online_dp.py` 与下方两个模板放在同一目录。两个模板都使用第 2 节的容器内权重路径 `/data/weights/DeepSeek-V4-Flash-0731` 和第 3 节的 UCM 配置文件 `/workspace/ucm_config_example.yaml`；Prefill 实例在本节点内为单 DP，该文件按第 3 节在 YAML 根节点带 `use_prefetch: true`。
+
+**Prefill 模板** - 保存为 `run_prefill.sh`：
+
+```bash
+#!/usr/bin/env bash
+nic_name="<NIC_NAME>"
+local_ip="<NODE_IP>"
+
+export MODEL_PATH=/data/weights/DeepSeek-V4-Flash-0731
+
+export HCCL_IF_IP=$local_ip
+export GLOO_SOCKET_IFNAME=$nic_name
+export TP_SOCKET_IFNAME=$nic_name
+export HCCL_SOCKET_IFNAME=$nic_name
+
+export VLLM_USE_V2_MODEL_RUNNER=1
+export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
+export HCCL_EXEC_TIMEOUT=3600
+export HCCL_CONNECT_TIMEOUT=120
+export OMP_PROC_BIND=false
+export OMP_NUM_THREADS=10
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+export HCCL_BUFFSIZE=1024
+export TASK_QUEUE_ENABLE=1
+export HCCL_OP_EXPANSION_MODE=CCU_SCHED
+export VLLM_USE_FASTOKENS=1
+export ENABLE_UCM_PATCH=1
+export UCM_LOG_PATH=/data/ucm/log
+export UC_LOGGER_LEVEL=info
+
+# With --pcp-size 4, the launcher passes 0,1,2,3 for this Prefill instance.
+export ASCEND_RT_VISIBLE_DEVICES="$1"
+export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
+
+vllm serve "$MODEL_PATH" \
+    --host "$local_ip" \
+    --port "$2" \
+    --served-model-name dsv4 \
+    --data-parallel-size "$3" \
+    --data-parallel-rank "$4" \
+    --data-parallel-address "$5" \
+    --data-parallel-rpc-port "$6" \
+    --tensor-parallel-size "$7" \
+    --prefill-context-parallel-size "$8" \
+    --enable-expert-parallel \
+    --seed 1024 \
+    --max-model-len 1048576 \
+    --max-num-batched-tokens 8192 \
+    --max-num-seqs 16 \
+    --no-disable-hybrid-kv-cache-manager \
+    --model-loader-extra-config '{"enable_multithread_load":true,"num_threads":128}' \
+    --speculative-config '{"num_speculative_tokens":5,"method":"dspark","enforce_eager":true}' \
+    --trust-remote-code \
+    --block-size 32 \
+    --kv-cache-dtype fp8 \
+    --attention_config.indexer_kv_dtype fp8 \
+    --tokenizer-mode deepseek_v4 \
+    --tool-call-parser deepseek_v4 \
+    --enable-auto-tool-choice \
+    --reasoning-parser deepseek_v4 \
+    --gpu-memory-utilization 0.9 \
+    --enforce-eager \
+    --additional-config '{"enable_cpu_binding":true,"enable_fused_mc2":0,"multistream_overlap_shared_expert":true,"enable_shared_expert_dp":true}' \
+    --kv-transfer-config '{
+        "kv_connector": "MultiConnector",
+        "kv_role": "kv_producer",
+        "kv_connector_extra_config": {
+            "connectors": [
+                {
+                    "kv_connector": "MooncakeConnectorV2",
+                    "kv_role": "kv_producer",
+                    "kv_port": "30000",
+                    "kv_connector_extra_config": {
+                        "prefill": {
+                            "dp_size": 1,
+                            "tp_size": 1
+                        },
+                        "decode": {
+                            "dp_size": 4,
+                            "tp_size": 1
+                        }
+                    }
+                },
+                {
+                    "kv_connector": "UCMConnector",
+                    "kv_role": "kv_both",
+                    "kv_connector_module_path": "ucm.integration.vllm.ucm_connector",
+                    "kv_connector_extra_config": {
+                        "UCM_CONFIG_FILE": "/workspace/ucm_config_example.yaml"
+                    }
+                }
+            ]
+        }
+    }' \
+    2>&1 | tee v4_flash_p.log
+```
+
+**Decode 模板** - 保存为 `run_decode.sh`：
+
+```bash
+#!/usr/bin/env bash
+nic_name="<NIC_NAME>"
+local_ip="<NODE_IP>"
+
+export MODEL_PATH=/data/weights/DeepSeek-V4-Flash-0731
+
+export HCCL_IF_IP=$local_ip
+export GLOO_SOCKET_IFNAME=$nic_name
+export TP_SOCKET_IFNAME=$nic_name
+export HCCL_SOCKET_IFNAME=$nic_name
+
+export VLLM_USE_V2_MODEL_RUNNER=1
+export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
+export HCCL_EXEC_TIMEOUT=3600
+export HCCL_CONNECT_TIMEOUT=120
+export OMP_PROC_BIND=false
+export OMP_NUM_THREADS=10
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+export HCCL_BUFFSIZE=1024
+export TASK_QUEUE_ENABLE=1
+export VLLM_USE_FASTOKENS=1
+
+# The Decode group uses NPUs 4-7; each DP rank sees one of those NPUs.
+export ASCEND_RT_VISIBLE_DEVICES="$(( $1 + 4 ))"
+export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
+
+vllm serve "$MODEL_PATH" \
+    --host "$local_ip" \
+    --served-model-name dsv4 \
+    --port "$2" \
+    --data-parallel-size "$3" \
+    --data-parallel-rank "$4" \
+    --data-parallel-address "$5" \
+    --data-parallel-rpc-port "$6" \
+    --tensor-parallel-size "$7" \
+    --prefill-context-parallel-size "$8" \
+    --enable-expert-parallel \
+    --seed 1024 \
+    --max-model-len 1048576 \
+    --max-num-batched-tokens 1024 \
+    --max-num-seqs 56 \
+    --async-scheduling \
+    --block-size 32 \
+    --kv-cache-dtype fp8 \
+    --attention_config.indexer_kv_dtype fp8 \
+    --no-enable-prefix-caching \
+    --no-disable-hybrid-kv-cache-manager \
+    --model-loader-extra-config '{"enable_multithread_load":true,"num_threads":128}' \
+    --trust-remote-code \
+    --tokenizer-mode deepseek_v4 \
+    --tool-call-parser deepseek_v4 \
+    --enable-auto-tool-choice \
+    --reasoning-parser deepseek_v4 \
+    --gpu-memory-utilization 0.9 \
+    --speculative-config '{"num_speculative_tokens":5,"method":"dspark","enforce_eager":false}' \
+    --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+    --kv-transfer-config '{
+        "kv_connector": "MooncakeConnectorV2",
+        "kv_role": "kv_consumer",
+        "kv_port": "30100",
+        "kv_connector_extra_config": {
+            "prefill": {
+                "dp_size": 1,
+                "tp_size": 1
+            },
+            "decode": {
+                "dp_size": 4,
+                "tp_size": 1
+            }
+        }
+    }' \
+    --additional-config '{
+        "ascend_compilation_config": {"enable_npugraph_ex": true,"enable_static_kernel": false},
+        "enable_cpu_binding": true,"multistream_overlap_shared_expert": true,"scheduler_config": {"recompute_scheduler_enable": true},"enable_shared_expert_dp": true,"combine_quant_mode": 4
+    }' \
+    2>&1 | tee "v4_flash_d_dp${4}.log"
+```
+
+**启动 Decode 与 Prefill** - 在同一容器内分终端执行，工作目录为启动器与模板所在目录：
+
+```bash
+# Decode (NPUs 4-7)
+python ./launch_online_dp.py --script ./run_decode.sh --dp-size 4 --tp-size 1 --pcp-size 1 --dp-size-local 4 --dp-rank-start 0 --dp-address "<NODE_IP>" --dp-rpc-port 12325 --vllm-start-port 7200
+
+# Prefill (NPUs 0-3)
+python ./launch_online_dp.py --script ./run_prefill.sh --dp-size 1 --tp-size 1 --pcp-size 4 --dp-size-local 1 --dp-rank-start 0 --dp-address "<NODE_IP>" --dp-rpc-port 12321 --vllm-start-port 7100
+```
+
+**PD proxy** - 待 Prefill 端点与四个 Decode 端点全部健康后启动 proxy：
+
+```bash
+python3 /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py \
+  --host 0.0.0.0 \
+  --port 1999 \
+  --workers 4 \
+  --prefiller-hosts "<NODE_IP>" \
+  --prefiller-ports 7100 \
+  --decoder-hosts "<NODE_IP>" "<NODE_IP>" "<NODE_IP>" "<NODE_IP>" \
+  --decoder-ports 7200 7201 7202 7203
+```
+
+Prefill 的 `--kv-transfer-config` 通过 `MultiConnector` 串联 `UCMConnector` 和 `MooncakeConnectorV2`；Decode 脚本只保留 Mooncake consumer，不读取 UCM 存储。请求通过 `<NODE_IP>:1999` 访问。
+
+| 字段 | 作用 |
+| --- | --- |
+| `kv_connector` | Prefill 选择 `MultiConnector`；Decode 保持 `MooncakeConnectorV2`。 |
+| `kv_connector_extra_config.connectors[0]` | 官方 `MooncakeConnectorV2` producer 条目，保持不变。 |
+| `kv_connector_extra_config.connectors[1].kv_connector` | 选择 `UCMConnector`。 |
+| `kv_connector_extra_config.connectors[1].kv_connector_module_path` | 指定 Connector 模块：`ucm.integration.vllm.ucm_connector`。 |
+| `kv_connector_extra_config.connectors[1].kv_role` | `kv_both` 同时启用缓存加载和保存。 |
+| `kv_connector_extra_config.connectors[1].kv_connector_extra_config.UCM_CONFIG_FILE` | 指向 `/workspace/ucm_config_example.yaml`。 |
 
 </div>
 
@@ -1129,6 +1355,8 @@ curl --fail-with-body http://127.0.0.1:7800/v1/chat/completions     -H 'Content-
 
 预期返回 HTTP 200，模型列表包含 `dsv4`，Chat Completions 响应包含 `choices` 字段。
 
+4.2 请向 `http://127.0.0.1:1999` 的 proxy 发送同样的请求。
+
 </div>
 
 <div class="ucm-variant" data-device="a5" data-version="0.35.0rc1" markdown>
@@ -1148,6 +1376,8 @@ curl --fail-with-body http://127.0.0.1:8000/v1/chat/completions \
 ```
 
 响应应包含 `choices`。按[验证外部缓存](../../../observability/verify-cache.md)检查 UCM 命中。
+
+4.2 请向 `http://127.0.0.1:1999` 的 proxy 发送同样的请求。
 
 </div>
 
