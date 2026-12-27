@@ -13,26 +13,26 @@ from enum import Enum
 from math import lcm
 from typing import TYPE_CHECKING, Any, Literal
 
-from vllm.v1.kv_cache_interface import (
-    KVCacheSpecKind,
-    UniformTypeKVCacheSpecs,
-    get_kv_cache_spec_kind,
-)
+from vllm.v1.kv_cache_interface import KVCacheSpecKind
 
 from ucm.logger import init_logger
 
 from .engine_compat import (
+    GroupPolicy,
     attention_view_order,
-    group_dcp_world_size,
+    layer_storage,
+    local_layer_specs,
+    max_tp_shards,
+    member_specs,
+    read_group_policy,
     resolve_layer_index,
     sliding_tail_tokens,
-    storage_block_size,
 )
 
 logger = init_logger(__name__)
 
 if TYPE_CHECKING:
-    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupSpec, KVCacheSpec
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
 
 
 class RestorePolicy(Enum):
@@ -55,9 +55,6 @@ _SUPPORTED_KINDS = frozenset(
         KVCacheSpecKind.SLIDING_WINDOW_MLA,
         KVCacheSpecKind.MAMBA,
     )
-)
-_MLA_KINDS = frozenset(
-    (KVCacheSpecKind.MLA_ATTENTION, KVCacheSpecKind.SLIDING_WINDOW_MLA)
 )
 
 
@@ -88,6 +85,9 @@ class UCMLayerSpec:
     descriptor: "TensorDescriptor | None" = None
     # The worker backend's logical attention axes, before view normalization.
     attention_view_order: Literal["BHNC", "BNHC"] = "BHNC"
+    max_tp_shards: int | None = None
+    # State checkpoints and TP-striped indexer pages cannot be sliced by token.
+    whole_block_only: bool = False
 
 
 def _parse_descriptors(
@@ -129,37 +129,38 @@ def parse_layer_specs(
     shared_layers = set(shared_layer_names)
     layer_specs_by_group = {}
     for group in spec.groups:
+        if group.restore_policy is None:
+            continue
         native_group = kv_cache_config.kv_cache_groups[group.group_id]
-        if group.restore_policy is not None and native_group.layer_names:
-            layer_specs = []
-            for layer_name, native_spec in _concrete_specs(native_group):
-                if layer_name in shared_layers:
-                    continue
-                layer_storage_block_size = (
-                    1  # State is one indivisible checkpoint, not a token-row array.
-                    if group.is_state_snapshot
-                    else storage_block_size(native_spec, spec.device_type)
+        layer_specs = []
+        for layer_name, native_spec in local_layer_specs(native_group).items():
+            if layer_name in shared_layers:
+                continue
+            layer_storage_block_size, whole_block_only = layer_storage(
+                native_spec, spec.device_type
+            )
+            layer_specs.append(
+                UCMLayerSpec(
+                    layer_name=layer_name,
+                    layer_index=resolve_layer_index(
+                        layer_name,
+                        spec.device_type,
+                        num_hidden_layers,
+                        spec.num_attn_module,
+                    ),
+                    kv_cache_spec=native_spec,
+                    max_tp_shards=max_tp_shards(native_spec, spec.device_type),
+                    whole_block_only=whole_block_only,
+                    storage_block_size=layer_storage_block_size,
+                    num_blocks=kv_cache_config.num_blocks,
+                    descriptor=descriptor_by_layer_name.get(layer_name),
+                    attention_view_order=attention_view_order(
+                        native_spec, spec.device_type, layer_name, kv_cache_config
+                    ),
                 )
-                layer_specs.append(
-                    UCMLayerSpec(
-                        layer_name=layer_name,
-                        layer_index=resolve_layer_index(
-                            layer_name,
-                            spec.device_type,
-                            num_hidden_layers,
-                            spec.num_attn_module,
-                        ),
-                        kv_cache_spec=native_spec,
-                        storage_block_size=layer_storage_block_size,
-                        num_blocks=kv_cache_config.num_blocks,
-                        descriptor=descriptor_by_layer_name.get(layer_name),
-                        attention_view_order=attention_view_order(
-                            native_spec, spec.device_type, layer_name
-                        ),
-                    )
-                )
-            if layer_specs:
-                layer_specs_by_group[group.group_id] = tuple(layer_specs)
+            )
+        if layer_specs:
+            layer_specs_by_group[group.group_id] = tuple(layer_specs)
     return layer_specs_by_group
 
 
@@ -251,74 +252,36 @@ def _group_blocks_per_chunk(group: UCMKVCacheGroupSpec, chunk_size: int) -> int:
     return (span + tokens_per_block - 1) // tokens_per_block
 
 
-def _concrete_specs(
-    group: "KVCacheGroupSpec",
-) -> tuple[tuple[str, "KVCacheSpec"], ...]:
-    """Expand a native group into ordered (layer_name, per-layer spec) pairs.
-
-    vLLM keeps only this worker's layers in a UniformType map, but an empty
-    PP group keeps the map of all stages.
-    """
-    group_spec = group.kv_cache_spec
-    if isinstance(group_spec, UniformTypeKVCacheSpecs):
-        return tuple(group_spec.kv_cache_specs.items())
-    else:
-        return tuple((layer_name, group_spec) for layer_name in group.layer_names)
-
-
-def _member_specs(group_spec: "KVCacheSpec") -> tuple["KVCacheSpec", ...]:
-    """Declared members remain available even on an empty PP worker group."""
-    if isinstance(group_spec, UniformTypeKVCacheSpecs):
-        return tuple(group_spec.kv_cache_specs.values())
-    return (group_spec,)
-
-
-def _spec_tp_shards(spec: KVCacheSpec, tp_size: int) -> int:
-    """Resolve the native TP declaration to an actual shard count."""
-    if (
-        getattr(spec, "tp_replicated", False)
-        or get_kv_cache_spec_kind(spec) in _MLA_KINDS
-    ):
-        return 1
-    max_tp_shards = getattr(spec, "max_tp_shards", None)
-    return tp_size if max_tp_shards is None else min(max_tp_shards, tp_size)
-
-
-def _classify(specs: Sequence["KVCacheSpec"]) -> frozenset[KVCacheSpecKind]:
-    spec_kinds = tuple(get_kv_cache_spec_kind(spec) for spec in specs)
-    unknown_spec_types = tuple(
-        type(spec).__qualname__
-        for spec, kind in zip(specs, spec_kinds)
-        if kind not in _SUPPORTED_KINDS
-    )
-    if unknown_spec_types:
+def _validate_group_policy(group_id: int, policy: GroupPolicy) -> None:
+    unsupported = policy.kinds - _SUPPORTED_KINDS
+    if unsupported:
         raise TypeError(
-            f"Unsupported KV cache spec types: {sorted(set(unknown_spec_types))}"
+            f"Unsupported KV cache kinds in group {group_id}: {unsupported}"
         )
-
-    kinds = frozenset(spec_kinds)
-    if KVCacheSpecKind.MAMBA in kinds and len(kinds) != 1:
-        raise TypeError(f"Mamba and attention specs cannot share a KV group: {kinds}")
-    return kinds
+    if KVCacheSpecKind.MAMBA in policy.kinds:
+        if len(policy.kinds) != 1:
+            raise TypeError(f"Mamba and attention specs cannot share group {group_id}")
+        if not policy.state_checkpoints:
+            raise ValueError("connector v2 requires Mamba prefix checkpoints")
+    if not policy.kinds.isdisjoint(_SLIDING_KINDS) and policy.sliding_window is None:
+        raise ValueError(f"Group {group_id} has no common sliding window")
 
 
 def _group_sliding_tail_tokens(
-    group: "KVCacheGroupSpec",
+    layer_names: Collection[str],
+    sliding_window: int,
     hf_text_config: Any,
     device_type: str,
     num_attn_module: int,
 ) -> int | None:
-    """Resolve consistent logical history retention across a sliding group."""
-    layer_specs = _concrete_specs(group)
-    if not layer_specs:
-        # An empty projection can lose the layer names needed to distinguish
-        # compressor caches. Its owning PP stage supplies the tail at handshake.
+    """Empty PP stages learn the tail from the owning stage at handshake."""
+    if not layer_names:
         return None
     tail_sizes = {
         sliding_tail_tokens(
-            layer_name, spec, hf_text_config, device_type, num_attn_module
+            name, sliding_window, hf_text_config, device_type, num_attn_module
         )
-        for layer_name, spec in layer_specs
+        for name in layer_names
     }
     if len(tail_sizes) != 1:
         raise ValueError(f"Group has inconsistent tail sizes {sorted(tail_sizes)}")
@@ -406,40 +369,35 @@ def parse_kv_cache_config(
     # A slice of a vLLM block must hold whole rows.
     tokens_per_state: dict[int, int] = {}
     for group_id, native_group in enumerate(native_groups):
-        member_specs = _member_specs(native_group.kv_cache_spec)
-        tokens_per_state[group_id] = lcm(
-            *(
-                max(int(getattr(spec, "tokens_per_state", 1)), 1)
-                for spec in member_specs
-            )
-        )
         is_persistent = group_id in stored_group_ids
-        # Groups that are not stored get no kind.
-        if is_persistent:
-            spec_kinds = _classify(member_specs)
-        else:
-            spec_kinds = frozenset()
-        if KVCacheSpecKind.MAMBA in spec_kinds and any(
-            spec.mamba_cache_mode != "align" for spec in member_specs
-        ):
-            raise ValueError("connector v2 requires mamba_cache_mode='align'")
-        is_sliding_window = not spec_kinds.isdisjoint(_SLIDING_KINDS)
-        if is_sliding_window:
+        policy = read_group_policy(native_group, persistent=is_persistent)
+        _validate_group_policy(group_id, policy)
+        tail_tokens = None
+        if policy.sliding_window is not None:
             tail_tokens = _group_sliding_tail_tokens(
-                native_group, hf_text_config, device_type, num_attn_module
+                local_layer_specs(native_group).keys(),
+                policy.sliding_window,
+                hf_text_config,
+                device_type,
+                num_attn_module,
             )
-        else:
-            tail_tokens = None
-        group_dcp_size = group_dcp_world_size(native_group.kv_cache_spec, dcp_size)
+        if is_persistent and not defer_chunk_size and chunk_size is not None:
+            tokens_per_state[group_id] = lcm(
+                *(
+                    max(int(spec.tokens_per_state), 1)
+                    for spec in member_specs(native_group)
+                )
+            )
+        group_dcp_size = dcp_size if is_persistent and policy.dcp_sharded else 1
         group_specs.append(
             UCMKVCacheGroupSpec(
                 group_id=group_id,
-                block_size=native_group.kv_cache_spec.block_size,
-                kinds=spec_kinds,
+                block_size=policy.block_size,
+                kinds=policy.kinds,
                 tail_tokens=tail_tokens,
                 is_persistent=is_persistent,
-                dcp_sharded=is_persistent and group_dcp_size > 1,
-                dcp_size=group_dcp_size if is_persistent else 1,
+                dcp_sharded=group_dcp_size > 1,
+                dcp_size=group_dcp_size,
             )
         )
     selected_chunk_size = (

@@ -131,11 +131,9 @@ class KVCacheGroupLayout:
         self, tp_size: int, *, state_shard_ranks: tuple[int, ...] | None = None
     ) -> GroupLayoutMetadata:
         """Export this stage's segment geometry for the shared Store layout."""
-        from .kv_cache_spec import _spec_tp_shards
-
         tp_shards = lcm(
             *(
-                _spec_tp_shards(layer.kv_cache_spec, tp_size)
+                min(layer.max_tp_shards or tp_size, tp_size)
                 for layer in self.layer_specs
             )
         )

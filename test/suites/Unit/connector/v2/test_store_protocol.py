@@ -89,7 +89,7 @@ def test_runtime_resolves_layerwise_mode(
         "parse_kv_cache_config",
         Mock(return_value=NS(chunk_size=128, groups=())),
     )
-    monkeypatch.setattr(runtime.envs, "VLLM_KV_CACHE_LAYOUT", "LBHNC")
+    monkeypatch.setattr("vllm.envs.VLLM_KV_CACHE_LAYOUT", "LBHNC")
     logger = Mock()
     monkeypatch.setattr(runtime, "logger", logger)
     config = NS(
@@ -1740,82 +1740,137 @@ def test_connector_always_loads_synchronously():
     assert connector.may_load_async(NS(skip_reading_external_kv=False)) is False
 
 
-def test_ascend_pcp_mamba_sharding_and_shared_layer_filtering():
+@pytest.fixture
+def hybrid_cache():
+    import torch
+    from vllm.v1 import kv_cache_interface as kvi
+    from vllm.v1.worker.utils import add_kv_sharing_layers_to_kv_cache_groups
+
+    from ucm.integration.vllm.v2.kv_cache_spec import parse_kv_cache_config
+
+    owner, alias = "model.layers.0.attn", "model.layers.1.attn"
+    window, replay = "model.layers.2.attn", "model.layers.3.attn"
+    attention = dict(block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16)
+    mla = kvi.MLAAttentionSpec(**attention, tokens_per_state=2)
+    state = dict(block_size=64, shapes=((16,),), dtypes=(torch.float32,))
+
+    if hasattr(kvi, "KVCacheGroup"):
+        from vllm.v1.core.single_type_kv_cache_manager import (
+            FullAttentionManager,
+            MambaManager,
+            SlidingWindowManager,
+        )
+
+        full = FullAttentionManager.config()
+        checkpoint = MambaManager.config(enable_prefix_caching=True)
+        # One physical spec can be shared by distinct manager policies.
+        groups = [
+            kvi.KVCacheGroup({owner: mla}, full, 16, dcp_sharded=True),
+            kvi.KVCacheGroup(
+                {replay: mla},
+                SlidingWindowManager.config(sliding_window=32, bounded_replay=True),
+                16,
+                dcp_sharded=True,
+            ),
+            kvi.KVCacheGroup(
+                {window: mla},
+                SlidingWindowManager.config(sliding_window=20),
+                16,
+                dcp_sharded=True,
+            ),
+            kvi.KVCacheGroup(
+                {}, checkpoint, 64, unprojected_specs=(kvi.MambaSpec(**state),)
+            ),
+            kvi.KVCacheGroup(
+                {"model.layers.4.state": kvi.MambaSpec(**state, tp_replicated=True)},
+                checkpoint,
+                64,
+            ),
+        ]
+    else:
+        sharded = kvi.MambaSpec(**state, mamba_cache_mode="align")
+        replicated = kvi.MambaSpec(
+            **state, mamba_cache_mode="align", tp_replicated=True
+        )
+        # An empty PP group still carries the remote stage's specs.
+        remote = kvi.UniformTypeKVCacheSpecs(
+            block_size=64, kv_cache_specs={"model.layers.5.state": sharded}
+        )
+        groups = [
+            kvi.KVCacheGroupSpec(
+                [owner],
+                kvi.UniformTypeKVCacheSpecs(block_size=16, kv_cache_specs={owner: mla}),
+            ),
+            kvi.KVCacheGroupSpec(
+                [replay],
+                kvi.SlidingWindowMLASpec(
+                    **attention, sliding_window=32, bounded_replay=True
+                ),
+            ),
+            kvi.KVCacheGroupSpec(
+                [window], kvi.SlidingWindowMLASpec(**attention, sliding_window=20)
+            ),
+            kvi.KVCacheGroupSpec([], remote),
+            kvi.KVCacheGroupSpec(["model.layers.4.state"], replicated),
+        ]
+
+    add_kv_sharing_layers_to_kv_cache_groups({alias: owner}, groups)
+    config = kvi.KVCacheConfig(
+        num_blocks=4, kv_cache_tensors=[], kv_cache_groups=groups
+    )
+    spec = parse_kv_cache_config(
+        config,
+        scheduler_block_size=64,
+        hf_text_config=None,
+        device_type="cpu",
+        dcp_size=2,
+    )
+    return config, spec
+
+
+def test_hybrid_group_policies(hybrid_cache):
+    from ucm.integration.vllm.v2.kv_cache_spec import RestorePolicy
+
+    _, spec = hybrid_cache
+    assert [g.restore_policy for g in spec.groups] == [
+        RestorePolicy.FA,
+        None,
+        RestorePolicy.WA,
+        RestorePolicy.STATE,
+        RestorePolicy.STATE,
+    ]
+    assert spec.groups[2].tail_tokens == 20
+    assert spec.blocks_per_chunk == (2, 0, 1, 1, 1)
+
+
+def test_ascend_pcp_mamba_sharding_and_shared_layer_filtering(hybrid_cache):
     from ucm.integration.vllm.v2.engine_compat import (
         resolve_state_shard_ranks,
         shared_kv_cache_layers,
     )
-    from ucm.integration.vllm.v2.kv_cache_spec import (
-        KVCacheSpecKind,
-        UCMKVCacheGroupSpec,
-        UCMKVCacheSpec,
-        parse_layer_specs,
-    )
+    from ucm.integration.vllm.v2.kv_cache_spec import parse_layer_specs
     from ucm.integration.vllm.v2.runtime import ParallelTopology
 
-    spec = UCMKVCacheSpec(
-        groups=(
-            UCMKVCacheGroupSpec(0, 128, frozenset({KVCacheSpecKind.MAMBA})),
-            UCMKVCacheGroupSpec(1, 128, frozenset({KVCacheSpecKind.MAMBA})),
-        ),
-        chunk_size=128,
-        device_type="npu",
-    )
-    kv_cache_config = NS(
-        kv_cache_groups=(
-            NS(kv_cache_spec=NS(tp_replicated=False)),
-            NS(kv_cache_spec=NS(tp_replicated=True)),
-        )
-    )
-    shard_ranks = resolve_state_shard_ranks(
-        kv_cache_config,
-        spec,
-        ParallelTopology(tp_size=2, pcp_size=2),
-        device_type="npu",
-    )
-    assert shard_ranks == {0: (0, 2, 1, 3)}
+    config, spec = hybrid_cache
+    owner, alias = "model.layers.0.attn", "model.layers.1.attn"
+    assert resolve_state_shard_ranks(
+        config, spec, ParallelTopology(tp_size=2, pcp_size=2), device_type="npu"
+    ) == {3: (0, 2, 1, 3)}
 
-    vllm_config = NS(
-        compilation_config=NS(
-            static_forward_context={
-                "model.layers.0.self_attn.attn": NS(kv_sharing_target_layer_name=None),
-                "model.layers.1.self_attn.attn": NS(
-                    kv_sharing_target_layer_name="model.layers.0.self_attn.attn"
-                ),
-            }
-        )
+    context = {
+        owner: NS(kv_sharing_target_layer_name=None),
+        alias: NS(kv_sharing_target_layer_name=owner),
+    }
+    shared = shared_kv_cache_layers(
+        NS(compilation_config=NS(static_forward_context=context))
     )
-    shared = shared_kv_cache_layers(vllm_config)
-    assert shared == frozenset({"model.layers.1.self_attn.attn"})
-
-    fa_spec = UCMKVCacheSpec(
-        groups=(
-            UCMKVCacheGroupSpec(0, 16, frozenset({KVCacheSpecKind.FULL_ATTENTION})),
-        ),
-        chunk_size=16,
-        device_type="cpu",
+    assert shared == frozenset({alias})
+    layers = parse_layer_specs(
+        spec, config, num_hidden_layers=6, shared_layer_names=shared
     )
-    native_fa_spec = NS(num_states=8, block_size=16, tokens_per_state=2)
-    fa_config = NS(
-        num_blocks=4,
-        kv_cache_tensors=(),
-        kv_cache_groups=(
-            NS(
-                layer_names=[
-                    "model.layers.0.self_attn.attn",
-                    "model.layers.1.self_attn.attn",
-                ],
-                kv_cache_spec=native_fa_spec,
-            ),
-        ),
-    )
-    parsed = parse_layer_specs(
-        fa_spec, fa_config, num_hidden_layers=2, shared_layer_names=shared
-    )
-    assert [layer.layer_name for layer in parsed[0]] == [
-        "model.layers.0.self_attn.attn"
-    ]
-    assert parsed[0][0].storage_block_size == 8
+    assert list(layers) == [0, 2, 4]
+    assert [layer.layer_name for layer in layers[0]] == [owner]
+    assert layers[0][0].storage_block_size == 8
 
 
 def test_request_hasher_lookahead_tokens(monkeypatch):
@@ -1893,7 +1948,7 @@ def test_connector_supports_lookahead_and_runtime_fingerprint(monkeypatch):
         "parse_kv_cache_config",
         Mock(return_value=NS(chunk_size=128, groups=())),
     )
-    monkeypatch.setattr(runtime.envs, "VLLM_KV_CACHE_LAYOUT", "LBHNC")
+    monkeypatch.setattr("vllm.envs.VLLM_KV_CACHE_LAYOUT", "LBHNC")
 
     def make_config(num_hash_lookahead_tokens):
         return NS(
@@ -1933,6 +1988,14 @@ def test_connector_supports_lookahead_and_runtime_fingerprint(monkeypatch):
     assert fallback_ctx.num_hash_lookahead_tokens == 0
     assert fallback_ctx.drop_eagle_block is True
     assert lookahead_ctx.fingerprint != fallback_ctx.fingerprint
+
+    # 0.35 has zero-lookahead drafts but no EAGLE block-drop API.
+    config = make_config(0)
+    config.speculative_config = NS(method="dspark", num_speculative_tokens=1)
+    context = runtime.UCMRuntimeContext.from_vllm_config(
+        config, KVConnectorRole.SCHEDULER, NS(kv_cache_layout="LBHNC")
+    )
+    assert not context.drop_eagle_block
 
 
 def test_scheduler_lookahead_bounds_lookup_dump_and_eagle_drop_fallback():
