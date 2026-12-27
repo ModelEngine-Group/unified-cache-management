@@ -6,12 +6,11 @@
 
 ## 概览
 
-在下方选择目标硬件平台与推理引擎版本。在 Atlas 800 A2 上，`0.30.0`、`0.32.0rc1` 与 `0.34.0rc1` 使用 `GLM-5.3-Flash-w8a8`（两节点 DP2/TP8）；`0.35.0rc1` 使用 `GLM-5.3-Flash-w4a8`（单机 8 卡 TP8）。
+在下方选择目标硬件平台与推理引擎版本。在 Atlas 800 A2 上，`0.30.0`、`0.32.0rc1`、`0.34.0rc1` 与 `0.35.0rc1` 使用 `GLM-5.3-Flash-w8a8`（两节点 DP2/TP8）。
 
 | 硬件平台 | 推理引擎镜像版本 | 权重 / 量化版本 |
 | --- | --- | --- |
-| A2 | `vLLM-Ascend 0.30.0 / 0.32.0rc1 / 0.34.0rc1` | [GLM-5.3-Flash-w8a8](https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-Flash-w8a8) |
-| A2 | `vLLM-Ascend 0.35.0rc1` | [GLM-5.3-Flash-w4a8](https://www.modelscope.cn/models/macdoor/GLM-5.3-Flash-w4a8) |
+| A2 | `vLLM-Ascend 0.30.0 / 0.32.0rc1 / 0.34.0rc1 / 0.35.0rc1` | [GLM-5.3-Flash-w8a8](https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-Flash-w8a8) |
 | A3 | `vLLM-Ascend 0.30.0 / 0.32.0rc1 / 0.34.0rc1` | [GLM-5.3-Flash-w8a8](https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-Flash-w8a8) |
 | A5 | `vLLM-Ascend 0.30.0 / 0.32.0rc1 / 0.34.0rc1 / 0.35.0rc1` | [GLM-5.3-Flash-w8a8-mxfp8](https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-Flash-w8a8-mxfp8) |
 | H100 | `vLLM 0.33.0 / 0.34.0 / 0.35.0` | `GLM-5.3-Flash` |
@@ -40,7 +39,7 @@
 
 <div class="ucm-variant" data-device="a2" data-version="0.35.0rc1" markdown>
 
-*待补充 — **A2 / vLLM-Ascend 0.35.0rc1** 的支持特性与限制将在此补充。*
+*待补充 — **A2 / vLLM-Ascend 0.35.0rc1 / GLM-5.3-Flash-w8a8** 的支持特性与限制将在此补充。*
 
 </div>
 
@@ -249,15 +248,12 @@ docker run --rm -it \
 
 <div class="ucm-variant" data-device="a2" data-version="0.35.0rc1" markdown>
 
-本节在单个 Atlas 800 A2 节点（8 卡 TP8）上部署 [`GLM-5.3-Flash-w4a8`](https://www.modelscope.cn/models/macdoor/GLM-5.3-Flash-w4a8) 并接入 UCM。该权重是面向昇腾 910B 的 GLM-5.3-Flash W4A8 量化版本。下方 Connector v1 方案已在 **vLLM-Ascend nightly v0.35.0rc** 与**源码编译的 UCM `develop`** 上验证；同时列出 Connector v2 配置，但本次验证仅覆盖 Connector v1。
-
-验证用方案以标准 vLLM-Ascend nightly v0.35.0rc 容器为基础，在容器内从官方 `develop` 源码编译安装 UCM。将 `MODEL_PATH` 设为本地 W4A8 权重目录，`UCM_SOURCE` 设为本地 UCM 源码检出目录，`IMAGE` 设为镜像仓库中适用于 Atlas 800 A2 的 vLLM-Ascend nightly v0.35.0rc 镜像完整引用。在**宿主机**执行：
+将 `MODEL_PATH` 设为本地模型目录，从[快速开始](../../../quick_start/index.md#vllm-ascend)复制与 vLLM-Ascend 0.35.0rc1 匹配的 A2 兼容 **UCM 镜像**引用填入 `IMAGE`。在**每个节点**执行（4.1 使用 2 个节点）：
 
 ```bash
-export MODEL_PATH=/data/weights/GLM-5.3-Flash-w4a8
-export UCM_SOURCE=/path/to/unified-cache-management
-export IMAGE='<适用于 Atlas 800 A2 的 vLLM-Ascend nightly v0.35.0rc 镜像完整引用>'
-export CONTAINER_NAME=glm53flashw4a8-ucm-a2
+export MODEL_PATH=/data/weights/GLM-5.3-Flash-w8a8
+export IMAGE='<A2 UCM 镜像完整引用，来自快速开始>'
+export CONTAINER_NAME=glm53flashw8a8-ucm-a2
 
 mkdir -p /data/ucm/cache /data/ucm/log
 docker pull "$IMAGE"
@@ -283,8 +279,7 @@ docker run --rm -it \
     -v /usr/local/Ascend/driver:/usr/local/Ascend/driver:ro \
     -v /etc/ascend_install.info:/etc/ascend_install.info:ro \
     -v /etc/hccn.conf:/etc/hccn.conf:ro \
-    -v "$MODEL_PATH:/data/weights/GLM-5.3-Flash-w4a8:ro" \
-    -v "$UCM_SOURCE:/workspace/unified-cache-management" \
+    -v "$MODEL_PATH:/data/weights/GLM-5.3-Flash-w8a8:ro" \
     -v /data/ucm:/data/ucm \
     -e ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 \
     -e ENABLE_UCM_PATCH=1 \
@@ -293,17 +288,6 @@ docker run --rm -it \
     --entrypoint /bin/bash \
     "$IMAGE"
 ```
-
-随后在**容器内**从源码安装 UCM：
-
-```bash
-cd /workspace/unified-cache-management
-export PLATFORM=ascend
-python -m pip install -v -e . --no-build-isolation
-python -c 'import ucm; print(ucm.__file__)'
-```
-
-`PLATFORM=ascend` 选择 Atlas A2 构建目标。请使用包含混合线性注意力连接器的 UCM `develop` 版本。构建依赖和网络要求见[从源码构建和安装 UCM](../../../../developer-guide/build_from_source.md)。该 editable 安装仅在当前容器生命周期内有效；`/data/ucm` 下的缓存数据独立持久化。
 
 </div>
 
@@ -719,44 +703,27 @@ EOF
 
 <div class="ucm-variant" data-device="a2" data-version="0.35.0rc1" markdown>
 
-在**容器内**执行，按所用连接器版本创建 UCM 配置文件：
+在每个节点的**容器内**执行，创建 `/workspace/ucm_config_example.yaml`：
 
-=== "Connector v1"
-
-    ```bash
-    cat > /workspace/ucm_config_example.yaml <<'EOF'
-    ucm_connectors:
-      - ucm_connector_name: "UcmPipelineStore"
-        ucm_connector_config:
-          store_pipeline: "Cache|Posix"
-          storage_backends: "/data/ucm/cache"
-          posix_capacity_gb: 10240
-          posix_io_engine: "psync"
-          posix_data_trans_concurrency: 32
-    EOF
-    ```
-
-=== "Connector v2"
-
-    ```bash
-    cat > /workspace/ucm_config_v2.yaml <<'EOF'
-    ucm_connectors:
-      - ucm_connector_name: "UCMConnectorV2"
-        ucm_connector_config:
-          store_pipeline: "Cache|Posix"
-          cache_buffer_capacity_gb: 128
-          storage_backends: "/data/ucm/cache"
-          posix_capacity_gb: 10240
-          posix_io_engine: "psync"
-    EOF
-    ```
+```bash
+cat > /workspace/ucm_config_example.yaml <<'EOF'
+ucm_connectors:
+  - ucm_connector_name: "UcmPipelineStore"
+    ucm_connector_config:
+      store_pipeline: "Cache|Posix"
+      storage_backends: "/data/ucm/cache"
+      posix_capacity_gb: 10240
+      posix_io_engine: "psync"
+      posix_data_trans_concurrency: 32
+EOF
+```
 
 - `Cache|Posix` 通过主机内存传输 KV 数据，并将其持久化到 `/data/ucm/cache`。
 - `posix_capacity_gb: 10240` 设置 UCM 可使用的文件系统容量（GiB），预计 KV 缓存用量达到约 70% 时开始垃圾回收。
-- `posix_io_engine: "psync"` 使用同步 I/O 引擎；Connector v1 使用 `posix_data_trans_concurrency: 32` 限制并发传输任务数，Connector v2 使用 `cache_buffer_capacity_gb: 128` 配置主机内存缓存容量（GiB）。
+- `posix_io_engine: "psync"` 使用同步 I/O 引擎，`posix_data_trans_concurrency: 32` 限制并发 Posix 传输任务数。
 
 !!! note "按实际文件系统容量设置 `posix_capacity_gb`"
-    `posix_capacity_gb` 既要能放入实际可用的 POSIX 文件系统，也要足以让 UCM 垃圾回收正常工作。使用 `--max-model-len 65536` 验证本模型时，`128` GiB 被拒绝并提示 `Minimum recommended: 479GB`；在 2 TiB 文件系统上预留 `1024` GiB 可正常运行。示例中的 `10240` GiB 以具有相应可用空间为前提，请勿直接照搬到更小的磁盘。
+    `posix_capacity_gb` 既要能放入实际可用的 POSIX 文件系统，也要足以让 UCM 垃圾回收正常工作。示例中的 `10240` GiB 以具有相应可用空间为前提，请勿直接照搬到更小的磁盘。
 
 参数定义见[配置参数](../../../../reference/config-parameters.md)。
 
@@ -2146,117 +2113,137 @@ Prefill 侧通过 `MultiConnector` 将 `UCMConnector` 与 `MooncakeConnectorV2` 
 
 <div class="ucm-variant" data-device="a2" data-version="0.35.0rc1" markdown>
 
-在**容器内**执行：
+以下命令按官方 GLM-5.3-Flash 教程编写，UCM 只额外加入 `ENABLE_UCM_PATCH` 环境变量与 `--kv-transfer-config` 配置块。
 
-=== "Connector v1"
+### 4.1 PD 混合（Mixed Prefill/Decode）
 
-    ```bash
-    export MODEL_PATH=/data/weights/GLM-5.3-Flash-w4a8
-    export ENABLE_UCM_PATCH=1
-    export UCM_LOG_PATH=/data/ucm/log
-    export UC_LOGGER_LEVEL=info
+两个 A2 节点跨节点 DP2（每节点 1 个 DP rank、节点内 TP8）。在**每个节点**的容器内执行；节点 1 以 `--data-parallel-start-rank 1` 无头启动。
 
-    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-    export HCCL_BUFFSIZE=1024
-    export TASK_QUEUE_ENABLE=1
-    export HCCL_OP_EXPANSION_MODE=AIV
-    export OMP_NUM_THREADS=10
-    export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
-    export VLLM_RPC_TIMEOUT=3600000
-    export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
-    export HCCL_EXEC_TIMEOUT=3600
-    export HCCL_CONNECT_TIMEOUT=1200
-    export VLLM_ENGINE_READY_TIMEOUT_S=3600
+节点 0（API 服务节点）：
 
-    vllm serve "$MODEL_PATH" \
-        --host 0.0.0.0 \
-        --port 7800 \
-        --served-model-name glm53 \
-        --max-model-len 65536 \
-        --max-num-batched-tokens 8192 \
-        --max-num-seqs 64 \
-        --gpu-memory-utilization 0.85 \
-        --data-parallel-size 1 \
-        --tensor-parallel-size 8 \
-        --enable-expert-parallel \
-        --seed 1024 \
-        --safetensors-load-strategy prefetch \
-        --trust-remote-code \
-        --quantization ascend \
-        --limit-mm-per-prompt '{"image":1,"video":0}' \
-        --speculative-config '{"num_speculative_tokens":3,"method":"deepseek_mtp","enforce_eager":true}' \
-        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[4,8,16,32,64,96,128]}' \
-        --api-server-count 1 \
-        --enable-prefix-caching \
-        --kv-transfer-config '{
-            "kv_connector": "UCMConnector",
-            "kv_connector_module_path": "ucm.integration.vllm.ucm_connector",
-            "kv_role": "kv_both",
-            "kv_connector_extra_config": {
-                "UCM_CONFIG_FILE": "/workspace/ucm_config_example.yaml"
-            }
-        }'
-    ```
+```bash
+# Obtain the current node IP and its network interface using ifconfig.
+# Set nic_name to the network interface corresponding to local_ip on this node.
+nic_name="<NIC_NAME>"
+local_ip="<LOCAL_IP>"
 
-=== "Connector v2"
+# The value of node0_ip must be consistent with the value of local_ip set in node0 (master node)
+node0_ip="<NODE0_IP>"
 
-    ```bash
-    export MODEL_PATH=/data/weights/GLM-5.3-Flash-w4a8
-    export ENABLE_UCM_PATCH=1
-    export UCM_LOG_PATH=/data/ucm/log
-    export UC_LOGGER_LEVEL=info
+export MODEL_PATH=/data/weights/GLM-5.3-Flash-w8a8
+export VLLM_USE_V2_MODEL_RUNNER=1
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+export HCCL_OP_EXPANSION_MODE=AIV
+export HCCL_BUFFSIZE=1024
+export VLLM_RPC_TIMEOUT=3600000
+export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
+export HCCL_EXEC_TIMEOUT=3600
+export HCCL_CONNECT_TIMEOUT=1200
+export GLOO_SOCKET_IFNAME=$nic_name
+export TP_SOCKET_IFNAME=$nic_name
+export HCCL_SOCKET_IFNAME=$nic_name
+export HCCL_IF_IP=$local_ip
+export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+export ENABLE_UCM_PATCH=1
+export UCM_LOG_PATH=/data/ucm/log
+export UC_LOGGER_LEVEL=info
 
-    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-    export HCCL_BUFFSIZE=1024
-    export TASK_QUEUE_ENABLE=1
-    export HCCL_OP_EXPANSION_MODE=AIV
-    export OMP_NUM_THREADS=10
-    export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
-    export VLLM_RPC_TIMEOUT=3600000
-    export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
-    export HCCL_EXEC_TIMEOUT=3600
-    export HCCL_CONNECT_TIMEOUT=1200
-    export VLLM_ENGINE_READY_TIMEOUT_S=3600
+vllm serve "$MODEL_PATH" \
+    --host 0.0.0.0 \
+    --port 7800 \
+    --max-model-len 133120 \
+    --data-parallel-size 2 \
+    --data-parallel-size-local 1 \
+    --data-parallel-address $node0_ip \
+    --data-parallel-rpc-port 12321 \
+    --tensor-parallel-size 8 \
+    --enable-expert-parallel \
+    --seed 1024 \
+    --served-model-name glm \
+    --safetensors-load-strategy prefetch \
+    --max-num-seqs 32 \
+    --max-num-batched-tokens 8192 \
+    --trust-remote-code \
+    --quantization ascend \
+    --limit-mm-per-prompt '{"image":1,"video":0}' \
+    --gpu-memory-utilization 0.85 \
+    --speculative-config '{"num_speculative_tokens":3,"method":"deepseek_mtp","enforce_eager":true}' \
+    --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[4,8,16,32,64,96,128]}' \
+    --api-server-count 1 \
+    --kv-transfer-config '{
+        "kv_connector": "UCMConnector",
+        "kv_connector_module_path": "ucm.integration.vllm.ucm_connector",
+        "kv_role": "kv_both",
+        "kv_connector_extra_config": {
+          "UCM_CONFIG_FILE": "/workspace/ucm_config_example.yaml"
+        }
+    }'
+```
 
-    vllm serve "$MODEL_PATH" \
-        --host 0.0.0.0 \
-        --port 7800 \
-        --served-model-name glm53 \
-        --max-model-len 65536 \
-        --max-num-batched-tokens 8192 \
-        --max-num-seqs 64 \
-        --gpu-memory-utilization 0.85 \
-        --data-parallel-size 1 \
-        --tensor-parallel-size 8 \
-        --enable-expert-parallel \
-        --seed 1024 \
-        --safetensors-load-strategy prefetch \
-        --trust-remote-code \
-        --quantization ascend \
-        --limit-mm-per-prompt '{"image":1,"video":0}' \
-        --speculative-config '{"num_speculative_tokens":3,"method":"deepseek_mtp","enforce_eager":true}' \
-        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[4,8,16,32,64,96,128]}' \
-        --api-server-count 1 \
-        --enable-prefix-caching \
-        --kv-transfer-config '{
-            "kv_connector": "UCMConnector",
-            "kv_connector_module_path": "ucm.integration.vllm.v2.ucm_connector",
-            "kv_role": "kv_both",
-            "kv_load_failure_policy": "fail",
-            "kv_connector_extra_config": {
-                "UCM_CONFIG_FILE": "/workspace/ucm_config_v2.yaml"
-            }
-        }'
-    ```
+节点 1 以 `--data-parallel-start-rank 1` 无头启动：
 
-`--kv-transfer-config` 用于将 vLLM 接入 UCM，并指定上一步创建的配置文件：
+```bash
+# Obtain the current node IP and its network interface using ifconfig.
+# Set nic_name to the network interface corresponding to local_ip on this node.
+nic_name="<NIC_NAME>"
+local_ip="<LOCAL_IP>"
 
-| 字段 | 作用 |
-| --- | --- |
-| `kv_connector` | 选择 `UCMConnector`。 |
-| `kv_connector_module_path` | Connector v1 使用 `ucm.integration.vllm.ucm_connector`，Connector v2 使用 `ucm.integration.vllm.v2.ucm_connector`。 |
-| `kv_role` | `kv_both` 同时启用缓存加载和保存。 |
-| `kv_connector_extra_config.UCM_CONFIG_FILE` | 指向 `/workspace/ucm_config_example.yaml`（v1）或 `/workspace/ucm_config_v2.yaml`（v2）。 |
+# The value of node0_ip must be consistent with the value of local_ip set in node0 (master node)
+node0_ip="<NODE0_IP>"
+
+export MODEL_PATH=/data/weights/GLM-5.3-Flash-w8a8
+export VLLM_USE_V2_MODEL_RUNNER=1
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+export HCCL_OP_EXPANSION_MODE=AIV
+export HCCL_BUFFSIZE=1024
+export VLLM_RPC_TIMEOUT=3600000
+export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
+export HCCL_EXEC_TIMEOUT=3600
+export HCCL_CONNECT_TIMEOUT=1200
+export GLOO_SOCKET_IFNAME=$nic_name
+export TP_SOCKET_IFNAME=$nic_name
+export HCCL_SOCKET_IFNAME=$nic_name
+export HCCL_IF_IP=$local_ip
+export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+export ENABLE_UCM_PATCH=1
+export UCM_LOG_PATH=/data/ucm/log
+export UC_LOGGER_LEVEL=info
+
+vllm serve "$MODEL_PATH" \
+    --host 0.0.0.0 \
+    --port 7800 \
+    --headless \
+    --max-model-len 133120 \
+    --data-parallel-size 2 \
+    --data-parallel-size-local 1 \
+    --data-parallel-start-rank 1 \
+    --data-parallel-address $node0_ip \
+    --data-parallel-rpc-port 12321 \
+    --tensor-parallel-size 8 \
+    --enable-expert-parallel \
+    --seed 1024 \
+    --served-model-name glm \
+    --safetensors-load-strategy prefetch \
+    --max-num-seqs 32 \
+    --max-num-batched-tokens 8192 \
+    --trust-remote-code \
+    --quantization ascend \
+    --limit-mm-per-prompt '{"image":1,"video":0}' \
+    --gpu-memory-utilization 0.85 \
+    --speculative-config '{"num_speculative_tokens":3,"method":"deepseek_mtp","enforce_eager":true}' \
+    --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[4,8,16,32,64,96,128]}' \
+    --kv-transfer-config '{
+        "kv_connector": "UCMConnector",
+        "kv_connector_module_path": "ucm.integration.vllm.ucm_connector",
+        "kv_role": "kv_both",
+        "kv_connector_extra_config": {
+          "UCM_CONFIG_FILE": "/workspace/ucm_config_example.yaml"
+        }
+    }'
+```
+
+!!! note "适用范围"
+    本双节点文档仅覆盖 4.1 PD 混合。PD 分离（4.2）使用不同的多节点拓扑，不属于本次验证方案。
 
 </div>
 
@@ -3938,13 +3925,14 @@ curl --fail-with-body "$SERVICE_URL/v1/chat/completions" \
 服务就绪后，打开**第二个宿主机终端**：
 
 ```bash
-curl --fail http://127.0.0.1:7800/health
-curl --fail http://127.0.0.1:7800/v1/models
+export SERVICE_URL="http://<NODE0_IP>:7800"
 
-curl --fail-with-body http://127.0.0.1:7800/v1/chat/completions \
+curl --fail "$SERVICE_URL/v1/models"
+
+curl --fail-with-body "$SERVICE_URL/v1/chat/completions" \
     -H 'Content-Type: application/json' \
     -d '{
-        "model": "glm53",
+        "model": "glm",
         "messages": [
             {
                 "role": "user",
@@ -3956,18 +3944,18 @@ curl --fail-with-body http://127.0.0.1:7800/v1/chat/completions \
     }'
 ```
 
-预期返回 HTTP 200，模型列表包含 `glm53`，Chat Completions 响应包含 `choices` 字段。
+预期返回 HTTP 200，模型列表包含 `glm`，Chat Completions 响应包含 `choices` 字段。
 
 **验证记录**
 
-上述 Connector v1 方案已在单台 Atlas 800 A2 节点（8×Ascend 910B3，每 NPU 64 GiB HBM）上，使用 vLLM-Ascend nightly v0.35.0rc 和 UCM `develop` 提交 `73d05e0255a99caf8f117a09089b86b3b28ca07a` 完成端到端验证：
+双节点 GLM-5.3-Flash-w8a8 方案已在两台 Atlas 800 A2 节点（每节点 8 张 NPU）上，使用 vLLM-Ascend 0.35.0rc1 和预构建的 A2 UCM 镜像完成验证：
 
-- 6297 tokens 的冷请求返回 HTTP 200，UCM 在 HBM 与外部缓存中均未命中；随后异步持久化 9 个逻辑块（396 个分片）到 Posix，`save_bytes_total` 增加 253,460,480 字节。
-- 用 `SIGKILL` 结束全部 vLLM 进程并保留同一外部缓存目录，重新启动后复放完全相同的请求，返回 HTTP 200。`ucm_hit_tokens_total` 增加 5760（占 6297 的 91.47%），`posix_s2h_bytes_total` 增加 264,601,600 字节，`cache_posix_load_success_shards_total` 增加 915；最终回答与冷请求一致。
-- UCM 指标通过 `/metrics` 暴露。上述数据仅用于单次功能性的缓存复用验证，不代表性能评测或全量基准结果。该启动配置下最终回答一致，但不同重启间的自由推理轨迹不保证逐位一致。
+- 两个节点均达到就绪状态；流式 `/v1/chat/completions` 请求（`max_tokens=1`）探测返回 HTTP 200。
+- 两个节点上 UCM 均初始化了 `UCMHybridLinearAttentionLayerWiseConnector`，确认走的是 layerwise 路径。
+- UCM 日志可能提示尚无针对 vLLM 0.35.0 的专属补丁；通用补丁已生效，服务正常启动。
+- 在该验证镜像上，`cache_buffer_capacity_gb` 被 UCM 报告为已废弃并忽略；如需显式配置每个 rank 的缓存缓冲区预算，请使用 `cache_rank_capacity_gb`。
 
-!!! note "v0.35 nightly 实测现象"
-    UCM 可能提示尚无针对 vLLM 0.35.0 的专属补丁列表，并且对 `vllm-ascend` 包元数据的版本归一结果可能与源码版本不同。在本组合上 UCM 仍成功初始化 `UCMHybridLinearAttentionLayerWiseConnector`，并完成上述外部缓存复用。HugeTLB 内存不可用时 UCM 会回退到普通页并打印警告；共享缓存缓冲区可能因此需要容器具备足够内存。
+本次验证仅覆盖服务启动与最小流式对话探测，未覆盖 PD 分离、前缀缓存复用指标、精度或性能。
 
 </div>
 
