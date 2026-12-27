@@ -21,18 +21,12 @@ LAYER_NAMES = ("model.layers.0.self_attn", "model.layers.1.self_attn")
 )
 def fa_cache(request):
     import torch
-    from vllm.v1.kv_cache_interface import (
-        FullAttentionSpec,
-        KVCacheConfig,
-        KVCacheGroupSpec,
-        KVCacheTensor,
-        compute_layout_strides,
-    )
+    from vllm.v1 import kv_cache_interface as kvi
     from vllm.v1.kv_cache_layout import KVCacheLayout
     from vllm.v1.worker.utils import allocate_kv_cache
 
     layout_name, reverse_layers, padded = request.param
-    fa = FullAttentionSpec(
+    spec_kwargs = dict(
         block_size=BLOCK_TOKENS,
         num_kv_heads=2,
         head_size=64,
@@ -43,13 +37,23 @@ def fa_cache(request):
     num_blocks = 16
     # Layer First keeps model order. Block First preserves physical placement.
     layers = list(reversed(LAYER_NAMES)) if reverse_layers else list(LAYER_NAMES)
-    layer_stride, block_stride, *_ = compute_layout_strides(
+    if hasattr(kvi, "KVCacheGroup"):
+        from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+
+        fa = kvi.AttentionSpec(**spec_kwargs)
+        group = kvi.KVCacheGroup.from_layers(
+            {name: FullAttentionManager.layer_config(fa) for name in layers}
+        )
+    else:
+        fa = kvi.FullAttentionSpec(**spec_kwargs)
+        group = kvi.KVCacheGroupSpec(layer_names=layers, kv_cache_spec=fa)
+    layer_stride, block_stride, *_ = kvi.compute_layout_strides(
         fa, num_blocks, len(layers), packing
     )
     if padded and layout_name == "BLHNC":
         # Also leave unused space after this group's last physical page.
         block_stride += 4096
-    tensor = KVCacheTensor(
+    tensor = kvi.KVCacheTensor(
         size=(
             num_blocks * block_stride
             if layout_name == "BLHNC"
@@ -59,10 +63,10 @@ def fa_cache(request):
         layer_stride=layer_stride,
         block_stride=block_stride,
     )
-    config = KVCacheConfig(
+    config = kvi.KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=[tensor],
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=layers, kv_cache_spec=fa)],
+        kv_cache_groups=[group],
         kv_cache_layout=packing.name,
     )
     return config, allocate_kv_cache(config, torch.device("cpu"), packing)

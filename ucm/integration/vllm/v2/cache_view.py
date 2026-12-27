@@ -12,6 +12,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
+from .engine_compat import ascend_attention_component
+
 if TYPE_CHECKING:
     import torch
 
@@ -128,18 +130,16 @@ def build_layer_view(
             raise ValueError("Ascend combined KV views must have a leading K/V axis")
         tensors = tuple(combined.unbind(0))
     components = []
-    for tensor in tensors:
+    for component_index, tensor in enumerate(tensors):
         # Empty components (e.g. MLA head_size_v=0) contribute no IO bytes.
         if tensor.numel() == 0:
             continue
         if state_snapshot and device_type == "npu":
             tensor = _as_byte_page(tensor)
-        elif (
-            not state_snapshot
-            and tensor.ndim == 4
-            and layer.attention_view_order == "BNHC"
-        ):
-            tensor = tensor.permute(0, 2, 1, 3)
+        elif not state_snapshot and layer.attention_view_order == "BNHC":
+            tensor = ascend_attention_component(
+                tensor, layer.kv_cache_spec, component_index
+            )
         shape = tuple(tensor.shape)
         if len(shape) != 4:
             raise ValueError(
@@ -156,7 +156,8 @@ def build_layer_view(
         layer_id=layer.layer_index,
         components=tuple(components),
         segments=segments,
-        supports_partial_tokens=not whole_block_only
+        supports_partial_tokens=not layer.whole_block_only
+        and not whole_block_only
         and all(component.supports_partial_tokens for component in components),
     )
 
