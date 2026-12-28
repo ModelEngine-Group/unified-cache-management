@@ -101,6 +101,8 @@ def _make_direct_worker():
         "UCMDirectConnector",
         {
             "start_load_kv",
+            "_submit_dump_requests",
+            "_flush_finished_req_dumps",
             "wait_for_save",
             "get_finished",
             "_poll_pending_dump_tasks",
@@ -122,6 +124,7 @@ def _make_direct_worker():
     obj._failure_req_ids = set()
     obj._invalid_block_ids = set()
     obj._async_dump_req_ids = set()
+    obj._flushed_final_dump_req_ids = set()
     obj._pending_dump_tasks = []
     obj._pending_load_tasks = {}
     obj._finished_async_load_req_ids = set()
@@ -200,6 +203,7 @@ def _make_fawa_worker():
     obj._failure_req_ids = set()
     obj._invalid_block_ids = set()
     obj._async_dump_req_ids = set()
+    obj._flushed_final_dump_req_ids = set()
     obj._dump_batches = []
     obj._finished_dumping_req_ids = set()
     obj._rank_consistency = Mock()
@@ -262,6 +266,7 @@ def _make_hla_connector(layerwise: bool):
     obj._failure_req_ids = set()
     obj._invalid_block_ids = set()
     obj._async_dump_req_ids = set()
+    obj._flushed_final_dump_req_ids = set()
     obj._dump_batches = []
     obj._finished_dumping_req_ids = set()
     obj._dump_plan = None
@@ -399,6 +404,8 @@ def test_layerwise_load_failure_registers_async_dump_req_for_hbm_release():
         UCM_SOURCE,
         "UCMLayerWiseConnector",
         {
+            "_flush_undumped_layers",
+            "_flush_finished_req_dumps",
             "wait_for_save",
             "_get_step_dump_plan",
             "_dspark_draft_layers",
@@ -436,6 +443,7 @@ def test_layerwise_load_failure_registers_async_dump_req_for_hbm_release():
     obj._dumped_layer_ids = set()
     obj._failure_req_ids = set()
     obj._async_dump_req_ids = set()
+    obj._flushed_final_dump_req_ids = set()
     meta = ns["UCMConnectorMetadata"](
         {
             "bad": NS(
