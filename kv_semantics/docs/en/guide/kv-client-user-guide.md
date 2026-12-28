@@ -67,7 +67,6 @@ fake_backend.path=./build/kv-local-data
 fake_backend.latency_us=1000
 fake_backend.worker_threads=4
 fake_backend.complete_immediately=false
-fake_backend.namespace_value_sizes=kv_test:4096
 kv.key_prefix=demo-
 kv.seed=20260530
 kv.value_size=4096
@@ -279,7 +278,7 @@ Client and connection parameters do not reload after initialization. View files 
 | Field | Default | Description |
 | --- | --- | --- |
 | `client.client_id` | Empty | Client identifier |
-| `client.namespace_value_sizes` | Empty | Comma-separated `resolved_namespace:positive_bytes`; duplicate names and invalid sizes are rejected; optional Query size metadata |
+| `client.namespace_value_sizes` | Empty | Comma-separated `resolved_namespace:positive_bytes`; duplicate names and invalid sizes are rejected; optional Query size metadata. File-backed FAKE uses these sizes to detect complete writes. |
 | `client.max_inflight_tasks` | 1024 | Client submission queue capacity |
 | `wait_timeout_ms` | 100 ms | Default task wait and transport timeout; also used for remaining tasks at shutdown |
 | `client.use_batch_io_for_single_key` | true | Batch protocol even for one Load/Store entry |
@@ -383,7 +382,6 @@ model I/O support.
 | `fake_backend.path` | Default `./kv-test-fake-backend-store`, with files under `asu-<nodeId>/ns-<gnsid>/` |
 | `fake_backend.latency_us` | Default 1000 microseconds |
 | `fake_backend.worker_threads` | Default 4; positive |
-| `fake_backend.namespace_value_sizes` | Required for file-backed FAKE. Sets the expected bytes per key in each namespace so FAKE can detect complete writes. |
 | `fake_backend.complete_immediately` | Default false; true skips file I/O and treats reads and queries as misses |
 | `kv.key_prefix` / `kv.count` | Prefix and number of generated keys |
 | `kv.seed` / `kv.value_size` | Deterministic seed and entry size; keep identical for consistency checks |

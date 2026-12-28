@@ -205,7 +205,6 @@ fake_backend.path=./kv-test-fake-backend-store
 fake_backend.latency_us=1000
 fake_backend.worker_threads=4
 fake_backend.complete_immediately=false
-fake_backend.namespace_value_sizes=tenant-a:4096,tenant-b:8192
 
 view.config_path=./kv_semantics/kv_test/kv_client_view.conf
 client.namespace_value_sizes=tenant-a:4096,tenant-b:8192
@@ -403,7 +402,6 @@ These fields are parsed by `kv-test` itself:
 | `fake_backend.path` | FAKE provider storage root. Defaults to `./kv-test-fake-backend-store`. |
 | `fake_backend.latency_us` | Mock backend completion delay in microseconds. Default is `1000`. |
 | `fake_backend.worker_threads` | Number of FAKE provider IO workers. Default is `4`. |
-| `fake_backend.namespace_value_sizes` | Required for file-backed FAKE. The provider uses each namespace’s size to determine when a write is complete. |
 | `fake_backend.complete_immediately` | Complete FAKE provider requests without backend IO. Default is `false`. |
 | `kv.key_prefix` | Prefix for count-based key generation. |
 | `kv.seed` | Seed for deterministic value generation. |
@@ -435,7 +433,7 @@ Additional kv-test keys supported even when absent from the sample:
 | `metrics.shutdown_grace_ms` | Standalone metrics HTTP-server shutdown grace period in milliseconds. |
 
 For FAKE, kv-test fills provider attrs from the top-level fake_backend keys above.
-`transport.fake_backend.path`, `transport.fake_backend.namespace_value_sizes`, `transport.fake_backend.latency_us`,
+`transport.fake_backend.path`, `transport.fake_backend.latency_us`,
 `transport.fake_backend.worker_threads`, `transport.fake_backend.complete_immediately`,
 and `transport.fake_backend.device_id` are direct-provider attrs, overwritten by
 kv-test runtime preparation; configure the top-level fields instead. The provider
@@ -471,7 +469,7 @@ Mocked or not covered in this mode:
 - real connection failure, drain, and recovery behavior
 
 For every transport configured with the FAKE provider, kv-test fills required
-SQE/send attrs and passes `fake_backend.path`, `fake_backend.namespace_value_sizes`, `fake_backend.latency_us`,
+SQE/send attrs and passes `fake_backend.path`, `fake_backend.latency_us`,
 `fake_backend.worker_threads`, `fake_backend.complete_immediately`, and `fake_backend.device_id` through
 `TransportConfig.attrs`. Other provider entries are left unchanged.
 `FakeTransProvider::CreateConnection` returns placeholder connection handles so

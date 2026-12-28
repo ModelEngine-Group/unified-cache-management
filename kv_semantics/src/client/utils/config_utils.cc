@@ -171,6 +171,7 @@ Status KvClientConfig::LoadFromFile(const std::string& configPath, KvClientConfi
         } else if (key == "client.namespace_value_sizes") {
             auto status = ParseNamespaceValueSizes(value, config.namespaceValueSizes);
             if (!status.ok()) { return status; }
+            transportFields.emplace_back("namespace_value_sizes", value);
         } else if (key == "client.enable_offset_mapping") {
             if (!TryParseConfigBool(value, config.enableOffsetMapping)) {
                 return Status::Error(StatusCode::INVALID_ARGUMENT,

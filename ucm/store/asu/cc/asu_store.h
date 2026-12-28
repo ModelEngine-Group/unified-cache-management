@@ -20,6 +20,7 @@ struct Config {
     std::string configPath;
     std::string clientId{"ucm-asu-store"};
     std::string uniqueId;
+    std::string namespaceValueSizes;
     std::vector<std::string> viewServiceAddrs;
     std::vector<ssize_t> asuIds;
     std::vector<std::string> asuIps;
@@ -46,7 +47,6 @@ struct Config {
     std::vector<std::string> aicpuLocalAddrs;
     std::optional<std::uint64_t> aicpuSendTimeoutMs;
     std::string fakeBackendPath;
-    std::string fakeBackendNamespaceValueSizes;
     std::uint64_t fakeBackendLatencyMs{1};
     std::uint64_t fakeBackendWorkerThreads{4};
     bool fakeBackendCompleteImmediately{false};

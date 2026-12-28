@@ -392,13 +392,13 @@ FakeTransProviderConfig MakeFakeTransProviderConfig(const TransportConfig& confi
     if (fakeConfig.completeImmediately) { return fakeConfig; }
 
     std::unordered_map<std::string, std::size_t> sizes;
-    auto it = config.attrs.find("fake_backend.namespace_value_sizes");
+    auto it = config.attrs.find("namespace_value_sizes");
     if (it != config.attrs.end()) {
         auto status = ParseNamespaceValueSizes(it->second, sizes);
         if (!status.ok()) { throw std::invalid_argument(status.message); }
     }
     if (sizes.empty()) {
-        throw std::invalid_argument("file-backed FAKE requires fake_backend.namespace_value_sizes");
+        throw std::invalid_argument("file-backed FAKE requires namespace value sizes");
     }
     for (const auto& [name, bytes] : sizes) {
         if (!fakeConfig.valueSizesByGnsid.emplace(HashNamespace(name), bytes).second) {

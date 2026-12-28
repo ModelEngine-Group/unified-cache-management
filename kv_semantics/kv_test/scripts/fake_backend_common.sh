@@ -83,7 +83,6 @@ write_fake_backend_config() {
         echo "client.namespace_value_sizes=tenant-a:4096,tenant-b:8192"
         echo
         echo "fake_backend.path=${store_path}"
-        echo "fake_backend.namespace_value_sizes=tenant-a:4096,tenant-b:8192"
         echo "fake_backend.latency_us=1000"
         echo
         echo "view.config_path=${view_path}"

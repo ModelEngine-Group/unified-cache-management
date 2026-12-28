@@ -32,6 +32,7 @@ ucm_connectors:
       # Keys match the nonempty text after the last '_' in unique_id
       # exactly (case-sensitive, no wildcards or '_' in the suffix).
       # Omitting kv_ns_ids uses the transport's configured kv_ns_id or 0.
+      namespace_value_sizes: 100:4096,101:8192
 
       # cpu ip where mock server runs
       # Multi-ASU example: asu_ips: ["223.223.8.11", "223.223.8.12"]
@@ -49,7 +50,6 @@ ucm_connectors:
       # asu_fake_backend_worker_threads: 4
       # Set true to bypass fake-backend IO; lookups miss while other requests complete successfully.
       asu_fake_backend_complete_immediately: false
-      asu_fake_backend_namespace_value_sizes: 100:4096,101:8192
 
       # ASU wait/task timeout and connection recovery.
       asu_wait_timeout_ms: 5000

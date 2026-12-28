@@ -67,7 +67,6 @@ fake_backend.path=./build/kv-local-data
 fake_backend.latency_us=1000
 fake_backend.worker_threads=4
 fake_backend.complete_immediately=false
-fake_backend.namespace_value_sizes=kv_test:4096
 kv.key_prefix=demo-
 kv.seed=20260530
 kv.value_size=4096
@@ -273,7 +272,7 @@ return status.ok() ? cleanupStatus : status;
 | 字段 | 默认值 | 说明 |
 | --- | --- | --- |
 | `client.client_id` | 空 | 客户端标识 |
-| `client.namespace_value_sizes` | 空 | 逗号分隔的 `解析后namespace:正整数字节数`；重复名称或无效长度报错，提供可选 Query 长度元数据 |
+| `client.namespace_value_sizes` | 空 | 逗号分隔的 `解析后namespace:正整数字节数`；重复名称或无效长度报错，提供可选 Query 长度元数据。文件模式 FAKE 使用该配置判断写入是否完整。 |
 | `client.max_inflight_tasks` | 1024 | Client 提交队列容量 |
 | `wait_timeout_ms` | 100 ms | 默认任务等待和传输超时；关闭时等待剩余任务也使用此值 |
 | `client.use_batch_io_for_single_key` | true | 单条 Load/Store 仍走 batch 协议 |
@@ -365,7 +364,6 @@ asu_info.2=protocol=TCP,local.comm_id=10.0.0.12,port=19001
 | `fake_backend.path` | 默认 `./kv-test-fake-backend-store`，按 `asu-<nodeId>/ns-<gnsid>/` 分目录 |
 | `fake_backend.latency_us` | 默认 1000，模拟延迟，单位微秒 |
 | `fake_backend.worker_threads` | 默认 4，必须大于 0 |
-| `fake_backend.namespace_value_sizes` | 文件模式必填。按命名空间指定每个 Key 的完整字节数，用于判断写入是否完成 |
 | `fake_backend.complete_immediately` | 默认 false；true 跳过文件 IO，读取和查询按 miss 处理 |
 | `kv.key_prefix` / `kv.count` | 自动生成 key 的前缀和数量 |
 | `kv.seed` / `kv.value_size` | 确定性数据种子和单项字节数；写读一致性验证需保持相同 |

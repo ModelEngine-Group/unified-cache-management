@@ -163,7 +163,6 @@ fake_backend.path=./kv-test-fake-backend-store
 fake_backend.latency_us=1000
 fake_backend.worker_threads=4
 fake_backend.complete_immediately=false
-fake_backend.namespace_value_sizes=tenant-a:4096,tenant-b:8192
 
 view.config_path=./kv_semantics/kv_test/kv_client_view.conf
 client.namespace_value_sizes=tenant-a:4096,tenant-b:8192
@@ -325,7 +324,6 @@ AICPU 兼容以下去掉 `aicpu_` 的别名（仍保留 `transport.` 前缀）�
 | `fake_backend.path` | FAKE 存储根目录，默认 `./kv-test-fake-backend-store` |
 | `fake_backend.latency_us` | 模拟完成延迟，默认 1000 微秒 |
 | `fake_backend.worker_threads` | FAKE IO 工作线程数，默认 4 |
-| `fake_backend.namespace_value_sizes` | 文件模式必填。FAKE 按各命名空间的字节数判断写入是否完整。 |
 | `fake_backend.complete_immediately` | 不执行后端 IO 直接完成，默认 false |
 | `kv.key_prefix` | 按数量生成 key 时的前缀 |
 | `kv.seed` | 确定性数据生成种子 |
@@ -356,7 +354,7 @@ AICPU 兼容以下去掉 `aicpu_` 的别名（仍保留 `transport.` 前缀）�
 | `metrics.aggregation_interval_ms` | 指标聚合间隔，启用时必须为正值 |
 | `metrics.shutdown_grace_ms` | 独立指标 HTTP 服务关闭宽限期，单位毫秒 |
 
-对于 FAKE，工具从顶层 `fake_backend.*` 填充 Provider 属性。`transport.fake_backend.path`、`transport.fake_backend.namespace_value_sizes`、`transport.fake_backend.latency_us`、`transport.fake_backend.worker_threads`、`transport.fake_backend.complete_immediately`、`transport.fake_backend.device_id` 是直接 Provider 属性，会被工具运行准备逻辑覆盖，因此应配置顶层字段。设备 ID 在运行时派生，不存在单独的工具配置键 `fake_backend.device_id`。
+对于 FAKE，工具从顶层 `fake_backend.*` 填充 Provider 属性。`transport.fake_backend.path`、`transport.fake_backend.latency_us`、`transport.fake_backend.worker_threads`、`transport.fake_backend.complete_immediately`、`transport.fake_backend.device_id` 是直接 Provider 属性，会被工具运行准备逻辑覆盖，因此应配置顶层字段。设备 ID 在运行时派生，不存在单独的工具配置键 `fake_backend.device_id`。
 
 批次和子批次上限由 Client、Transport 负责。新配置不应继续包含旧字段 `limits.batch_store_max`、`limits.batch_retrieve_max`、`limits.delete_max`、`limits.exist_max`。
 
@@ -381,7 +379,7 @@ AICPU 兼容以下去掉 `aicpu_` 的别名（仍保留 `transport.` 前缀）�
 - 真实 RDMA 内存注册、rkey、lkey 语义。
 - 真实连接故障、drain 和恢复行为。
 
-工具为每个 FAKE Transport 补充必要的 SQE/发送属性，并通过 `TransportConfig.attrs` 传入 `fake_backend.path`、`fake_backend.namespace_value_sizes`、`fake_backend.latency_us`、`fake_backend.worker_threads`、`fake_backend.complete_immediately` 和 `fake_backend.device_id`，其他 Provider 配置保持不变。`FakeTransProvider::CreateConnection` 返回占位连接句柄，使 ConnectionManager 能在纯软件集成阶段建立通道。
+工具为每个 FAKE Transport 补充必要的 SQE/发送属性，并通过 `TransportConfig.attrs` 传入 `fake_backend.path`、`fake_backend.latency_us`、`fake_backend.worker_threads`、`fake_backend.complete_immediately` 和 `fake_backend.device_id`，其他 Provider 配置保持不变。`FakeTransProvider::CreateConnection` 返回占位连接句柄，使 ConnectionManager 能在纯软件集成阶段建立通道。
 
 每个 key 的文件路径：
 

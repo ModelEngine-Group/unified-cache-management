@@ -502,7 +502,7 @@ KvClientConfig MakeConfig(const std::vector<NodeId>& asuIds)
         TransportConfig transportConfig;
         transportConfig.nodeId = nodeId;
         transportConfig.providerType = TransProviderType::FAKE;
-        transportConfig.attrs["fake_backend.namespace_value_sizes"] = "cache:512";
+        transportConfig.attrs["namespace_value_sizes"] = "cache:512";
         config.transportConfigs.emplace_back(std::move(transportConfig));
     }
     return config;
@@ -1258,6 +1258,7 @@ TEST(KvClientImplTest, Config_LoadFromFileProvidesClientInitConfig)
         EXPECT_EQ(state->initConfigs[nodeId].queryIoNum, std::size_t{14});
         EXPECT_EQ(state->initConfigs[nodeId].maxErrorCount, std::uint32_t{5});
         EXPECT_EQ(state->initConfigs[nodeId].completionPollSpinLimit, std::size_t{23});
+        EXPECT_EQ(state->initConfigs[nodeId].attrs.at("namespace_value_sizes"), "cache:8448");
     }
 }
 

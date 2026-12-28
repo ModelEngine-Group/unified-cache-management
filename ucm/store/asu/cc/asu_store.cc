@@ -232,6 +232,9 @@ kv::TransportConfig BuildTransportConfig(const Config& config, std::size_t index
     transportConfig.providerType = config.transProviderType;
 
     if (!config.localIp.empty()) { transportConfig.attrs["localIp"] = config.localIp; }
+    if (!config.namespaceValueSizes.empty()) {
+        transportConfig.attrs["namespace_value_sizes"] = config.namespaceValueSizes;
+    }
     transportConfig.attrs["sc"] = config.sc ? "true" : "false";
 
     if (config.transProviderType == kv::TransProviderType::AICPU) {
@@ -263,8 +266,6 @@ kv::TransportConfig BuildTransportConfig(const Config& config, std::size_t index
         transportConfig.attrs.try_emplace("dspec", "0");
         transportConfig.attrs.try_emplace("lr", "false");
         transportConfig.attrs["fake_backend.path"] = config.fakeBackendPath;
-        transportConfig.attrs["fake_backend.namespace_value_sizes"] =
-            config.fakeBackendNamespaceValueSizes;
         transportConfig.attrs["fake_backend.latency_us"] =
             std::to_string(config.fakeBackendLatencyMs * 1000);
         transportConfig.attrs["fake_backend.worker_threads"] =
@@ -612,6 +613,7 @@ private:
         inConfig.Get("asu_config_path", config.configPath);
         inConfig.Get("asu_client_id", config.clientId);
         inConfig.Get("unique_id", config.uniqueId);
+        inConfig.Get("namespace_value_sizes", config.namespaceValueSizes);
         inConfig.Get("asu_view_service_addrs", config.viewServiceAddrs);
         inConfig.GetNumbers("asu_ids", config.asuIds);
         inConfig.Get("asu_ips", config.asuIps);
@@ -649,8 +651,6 @@ private:
             }
         }
         inConfig.Get("asu_fake_backend_path", config.fakeBackendPath);
-        inConfig.Get("asu_fake_backend_namespace_value_sizes",
-                     config.fakeBackendNamespaceValueSizes);
         inConfig.GetNumber("asu_fake_backend_latency_ms", config.fakeBackendLatencyMs);
         inConfig.GetNumber("asu_fake_backend_worker_threads", config.fakeBackendWorkerThreads);
         inConfig.Get("asu_fake_backend_complete_immediately",
