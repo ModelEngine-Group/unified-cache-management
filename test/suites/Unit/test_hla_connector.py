@@ -4986,6 +4986,39 @@ def test_v034_dumps_each_crossed_decode_mamba_boundary(hla, async_sched, step_to
     assert res.hit_blocks == 4
 
 
+def test_v034_finish_dumps_pending_crossed_boundary_on_multitoken_step(hla):
+    # Last multi-token decode step (1279 -> 1281) crosses 1280 and finishes
+    # immediately; request_finished_all_groups must dump pending boundary 1280.
+    res = _run_hla_decode_lifecycle(
+        hla,
+        block_size=640,
+        prompt_len=640,
+        output_len=642,
+        use_boundary_offloads=True,
+        engine_keeps_decode_state=False,
+        step_tokens=3,
+    )
+    assert res.decode_state_dumps == 0
+    assert res.final_state_dumps == 1
+    assert res.delay_free is True
+    assert res.hit_blocks == 2
+
+    # If the final block table already zeroed the slot, skip safely.
+    res_zero = _run_hla_decode_lifecycle(
+        hla,
+        block_size=640,
+        prompt_len=640,
+        output_len=642,
+        use_boundary_offloads=True,
+        engine_keeps_decode_state=False,
+        step_tokens=3,
+        zero_final_mamba=True,
+    )
+    assert res_zero.decode_state_dumps == 0
+    assert res_zero.final_state_dumps == 0
+    assert res_zero.hit_blocks == 0
+
+
 def test_v034_skips_freed_zero_mamba_block_from_resolve_block_ids(hla):
     res = _run_hla_decode_lifecycle(
         hla,
