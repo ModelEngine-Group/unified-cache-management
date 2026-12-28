@@ -84,6 +84,7 @@ def connector(layerwise=False):
             load_block_ids=load, dump_block_ids=dump, **kw
         ),
         "UCMConnectorMetadata": Metadata,
+        "build_prompt_hash_transfer_params": lambda *args, **kwargs: None,
     }
     exec(compile(ast.fix_missing_locations(module), str(SOURCE), "exec"), ns)
     obj = ns["UCMDirectConnector"]()
