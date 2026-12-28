@@ -48,13 +48,6 @@ export PYTHONPATH="$PWD/toolkit:$PWD${PYTHONPATH:+:$PYTHONPATH}"
    catch later overwrites. The reported slice and byte counts include each
    planned slice once.
 
-Run the CPU verifier regressions with PyTorch, NumPy and pytest. They use
-small synthetic block tables and require no vLLM installation or model files.
-
-```bash
-python -m pytest -q toolkit/tests/test_vllm_model_check_verifier.py
-```
-
 ## Deployment cases
 
 Each entry in [test_parallel_model_check.py](example/test_parallel_model_check.py)
