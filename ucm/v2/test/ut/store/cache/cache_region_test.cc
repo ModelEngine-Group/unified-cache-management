@@ -57,12 +57,22 @@
 
 namespace UC::Store {
 
-/* The one seam the implementation exposes: a private attach deadline. */
+/* The seams the implementation exposes: private bootstrap deadlines. */
 class CacheRegionTestPeer {
 public:
     static void SetConnectTimeout(CacheRegion& region, std::chrono::milliseconds timeout)
     {
         region.connectTimeout_ = timeout;
+    }
+
+    static void SetTouchTimeout(CacheRegion& region, std::chrono::milliseconds timeout)
+    {
+        region.touchTimeout_ = timeout;
+    }
+
+    static void SetHandshakeTimeout(CacheRegion& region, std::chrono::milliseconds timeout)
+    {
+        region.handshakeTimeout_ = timeout;
     }
 };
 
@@ -483,6 +493,60 @@ TEST(CacheRegionTest, AttachTimesOutWhenNobodyHoldsTheName)
     EXPECT_EQ(st, Status::Timeout());
     EXPECT_GE(elapsed, std::chrono::milliseconds{150}); /* it retried, not failed fast */
     EXPECT_LT(elapsed, std::chrono::milliseconds{5000});
+}
+
+TEST(CacheRegionTest, CreateTimesOutWhenFirstTouchExceedsDeadline)
+{
+    const std::string id = UniqueTestId();
+    const std::size_t fdBaseline = CountOpenFds();
+
+    CacheRegion region;
+    ASSERT_EQ(region.Setup(id, 2, 4096, 16 * 1024 * 1024, false), Status::Ok());
+    CacheRegionTestPeer::SetTouchTimeout(region, std::chrono::milliseconds{0});
+
+    EXPECT_EQ(region.Create(), Status::Timeout());
+    EXPECT_FALSE(region.Creator());
+    EXPECT_EQ(region.MetaRegion(), nullptr);
+    EXPECT_EQ(region.DataRegion(), nullptr);
+    EXPECT_EQ(CountOpenFds(), fdBaseline);
+
+    /* Unwinding left the instance in the post-Setup state and released the domain name. */
+    CacheRegionTestPeer::SetTouchTimeout(region, std::chrono::milliseconds{30000});
+    EXPECT_EQ(region.Create(), Status::Ok());
+    EXPECT_TRUE(region.Creator());
+}
+
+TEST(CacheRegionTest, AttachTimesOutWhenHandshakeStalls)
+{
+    const std::string id = UniqueTestId();
+    const std::size_t fdBaseline = CountOpenFds();
+    const std::int32_t listener = BindRawListener(id);
+    ASSERT_GE(listener, 0);
+
+    CacheRegion region;
+    ASSERT_EQ(region.Setup(id, 2, 4096, 8192, false), Status::Ok());
+    CacheRegionTestPeer::SetHandshakeTimeout(region, std::chrono::milliseconds{300});
+
+    std::promise<Status> done;
+    const auto t0 = std::chrono::steady_clock::now();
+    std::thread attacher([&region, &done]() mutable { done.set_value(region.Attach()); });
+
+    const std::int32_t conn = ::accept4(listener, nullptr, nullptr, SOCK_CLOEXEC);
+    ASSERT_GE(conn, 0);
+    /* Keep conn open without sending the handshake byte to simulate a stalled creator. */
+    const Status st = done.get_future().get();
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0);
+    attacher.join();
+    ::close(conn);
+    ::close(listener);
+
+    EXPECT_EQ(st, Status::Timeout());
+    EXPECT_GE(elapsed, std::chrono::milliseconds{150});
+    EXPECT_LT(elapsed, std::chrono::milliseconds{5000});
+    EXPECT_EQ(region.MetaRegion(), nullptr);
+    EXPECT_EQ(region.DataRegion(), nullptr);
+    EXPECT_EQ(CountOpenFds(), fdBaseline);
 }
 
 TEST(CacheRegionTest, AttachRetriesAfterAFailedJoin)
