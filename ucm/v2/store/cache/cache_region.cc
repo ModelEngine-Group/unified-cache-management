@@ -30,12 +30,15 @@
 #include "cache_region.h"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <charconv>
 #include <chrono>
 #include <cstddef>
 #include <cstring>
 #include <fcntl.h>
+#include <functional>
+#include <limits>
 #include <linux/memfd.h>
 #include <linux/mempolicy.h>
 #include <poll.h>
@@ -56,6 +59,8 @@ namespace {
 
 constexpr std::size_t kMaxUniqueIdLen = 96;  // keeps the derived names inside their budgets
 constexpr std::chrono::milliseconds kConnectTimeout{30000};
+constexpr std::chrono::milliseconds kTouchTimeout{300000};
+constexpr std::chrono::milliseconds kHandshakeTimeout{300000};
 constexpr std::chrono::milliseconds kConnectRetryInterval{200};
 constexpr std::chrono::milliseconds kServePollSlice{100};  // stop-flag check rhythm, not a deadline
 constexpr std::size_t kListenBacklogSlack = 8;
@@ -352,35 +357,48 @@ Expected<NodeMask> GetAllowedNodes()
 }
 
 /**
- * @brief First-touch pass over one region: one zero write per page.
+ * @brief First-touch pass over one region: one zero write per page, bounded by
+ *        a shared deadline and abort flag.
  * @note  A fresh mapping reads as zeros, so the write keeps the content and
  *       only forces the fault; running it before Create returns is what
  *       keeps that premise true against the caller's own writes.
+ * @return True if every page was touched before the deadline, false on timeout.
  */
-void TouchRegion(volatile char* base, std::size_t len, std::size_t stride) noexcept
+bool TouchRegion(volatile char* base, std::size_t len, std::size_t stride,
+                 std::chrono::steady_clock::time_point deadline,
+                 std::atomic<bool>& timedOut) noexcept
 {
-    for (std::size_t off = 0; off < len; off += stride) { base[off] = 0; }
+    constexpr std::size_t kTouchCheckInterval = 1024;
+    std::size_t touched = 0;
+    for (std::size_t off = 0; off < len; off += stride) {
+        if ((touched % kTouchCheckInterval) == 0) {
+            if (timedOut.load(std::memory_order_relaxed)) { return false; }
+            if (std::chrono::steady_clock::now() >= deadline) {
+                timedOut.store(true, std::memory_order_relaxed);
+                return false;
+            }
+        }
+        base[off] = 0;
+        ++touched;
+    }
+    return !timedOut.load(std::memory_order_relaxed);
 }
 
-void TouchRegionParallel(volatile char* base, std::size_t len, std::size_t stride)
+bool TouchRegionParallel(volatile char* base, std::size_t len, std::size_t stride,
+                         std::chrono::steady_clock::time_point deadline,
+                         std::atomic<bool>& timedOut)
 {
     constexpr std::size_t kMinTouchPages = 2048;
     constexpr std::size_t kTouchPagesPerLane = 1024;
     constexpr std::size_t kMaxTouchLanes = 8;
     constexpr std::size_t kTouchChunkAlign = 2 * 1024 * 1024;
     const std::size_t pages = len / stride;
-    if (pages < kMinTouchPages) {
-        TouchRegion(base, len, stride);
-        return;
-    }
+    if (pages < kMinTouchPages) { return TouchRegion(base, len, stride, deadline, timedOut); }
     std::size_t lanes = std::min(pages / kTouchPagesPerLane, kMaxTouchLanes);
     if (const unsigned carrying = std::thread::hardware_concurrency(); carrying != 0) {
         lanes = std::min<std::size_t>(lanes, carrying);
     }
-    if (lanes < 2) {
-        TouchRegion(base, len, stride);
-        return;
-    }
+    if (lanes < 2) { return TouchRegion(base, len, stride, deadline, timedOut); }
     // The chunks stay on huge-page boundaries, equal in span, with only
     // the remainder riding the last lane -- the caller's own share.
     const std::size_t quantum = std::max(stride, kTouchChunkAlign);
@@ -389,20 +407,26 @@ void TouchRegionParallel(volatile char* base, std::size_t len, std::size_t strid
     std::size_t spawned = 0;
     std::size_t lane = 0;
     for (; lane + 1 < lanes; ++lane) {  // the last lane is the caller's
+        if (timedOut.load(std::memory_order_relaxed)) { break; }
         const std::size_t off = lane * chunk;
         if (off >= len) { break; }
         try {
-            std::thread started(TouchRegion, base + off, std::min(chunk, len - off), stride);
+            std::thread started(TouchRegion, base + off, std::min(chunk, len - off), stride,
+                                deadline, std::ref(timedOut));
             workforce[spawned++] = std::move(started);
         } catch (...) {
             break;  // the caller walks the lanes that never started
         }
     }
     for (; lane < lanes; ++lane) {
+        if (timedOut.load(std::memory_order_relaxed)) { break; }
         const std::size_t off = lane * chunk;
-        if (off < len) { TouchRegion(base + off, std::min(chunk, len - off), stride); }
+        if (off < len) {
+            TouchRegion(base + off, std::min(chunk, len - off), stride, deadline, timedOut);
+        }
     }
     for (std::size_t touched = 0; touched < spawned; ++touched) { workforce[touched].join(); }
+    return !timedOut.load(std::memory_order_relaxed);
 }
 
 /**
@@ -465,14 +489,46 @@ void CollectHandshakeFds(msghdr& msg, std::array<std::int32_t, kMaxHandshakeFds>
 }
 
 /**
+ * @brief Waits until the handshake socket is readable or closed, bounded by timeout.
+ */
+Status WaitHandshakeReadable(std::int32_t conn, std::chrono::milliseconds timeout)
+{
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    for (;;) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+            return Status::Timeout(
+                "handshake recvmsg timed out after {} ms; the creator may be out of host memory, "
+                "try reducing cache_buffer_capacity_gb (recommended <= 160 / local_dp_size)",
+                timeout.count());
+        }
+        const auto leftMs =
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+        const int pollMs = static_cast<int>(std::min<std::chrono::milliseconds::rep>(
+            std::max<std::chrono::milliseconds::rep>(leftMs, 1), std::numeric_limits<int>::max()));
+        pollfd pfd{};
+        pfd.fd = conn;
+        pfd.events = POLLIN;
+        const int ready = ::poll(&pfd, 1, pollMs);
+        if (ready > 0) { return Status::Ok(); }
+        if (ready == 0) { continue; }
+        if (errno == EINTR) { continue; }
+        return Status::OsApiError("handshake poll failed: {}", std::strerror(errno));
+    }
+}
+
+/**
  * @brief Receives the handshake: exactly one byte carrying exactly the two
  *        region descriptors.
  * @note  Descriptors may legally ride a zero-length message, so they are
  *       collected on every non-error path before the message itself is
  *       judged; every rejection path closes what arrived.
  */
-Status ReceiveHandshake(std::int32_t conn, std::int32_t& metaFdOut, std::int32_t& dataFdOut)
+Status ReceiveHandshake(std::int32_t conn, std::chrono::milliseconds timeout,
+                        std::int32_t& metaFdOut, std::int32_t& dataFdOut)
 {
+    if (Status st = WaitHandshakeReadable(conn, timeout); st.Failure()) { return st; }
+
     char byte = 0;
     iovec iov{};
     iov.iov_base = &byte;
@@ -585,10 +641,21 @@ void AdviseInterleave(const ServeCtx& ctx)
  *       faults exactly once, on this process, before any descriptor
  *       leaves it.
  */
-void TouchPages(const ServeCtx& ctx)
+Status TouchPages(const ServeCtx& ctx, std::chrono::milliseconds timeout)
 {
-    TouchRegionParallel(static_cast<volatile char*>(ctx.metaMap), ctx.metaLen, ctx.metaStride);
-    TouchRegionParallel(static_cast<volatile char*>(ctx.dataMap), ctx.dataLen, ctx.dataStride);
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    std::atomic<bool> timedOut{false};
+    if (!TouchRegionParallel(static_cast<volatile char*>(ctx.metaMap), ctx.metaLen, ctx.metaStride,
+                             deadline, timedOut) ||
+        !TouchRegionParallel(static_cast<volatile char*>(ctx.dataMap), ctx.dataLen, ctx.dataStride,
+                             deadline, timedOut)) {
+        return Status::Timeout(
+            "CacheRegion '{}': touching pages ({} bytes) timed out after {} ms; host memory may "
+            "be insufficient, try reducing cache_buffer_capacity_gb (recommended <= 160 / "
+            "local_dp_size)",
+            ctx.uniqueId, ctx.metaLen + ctx.dataLen, timeout.count());
+    }
+    return Status::Ok();
 }
 
 /**
@@ -709,7 +776,7 @@ Expected<std::int32_t> ConnectWithRetry(const sockaddr_un& addr, socklen_t addrL
  */
 Status AttachDomain(const std::string& uniqueId, std::size_t metaSize, std::size_t dataSize,
                     bool forceHugePage, const std::chrono::milliseconds& connectTimeout,
-                    RegionGuard& regions)
+                    const std::chrono::milliseconds& handshakeTimeout, RegionGuard& regions)
 {
     sockaddr_un addr{};
     socklen_t addrLen = 0;
@@ -718,7 +785,7 @@ Status AttachDomain(const std::string& uniqueId, std::size_t metaSize, std::size
     auto conn = ConnectWithRetry(addr, addrLen, connectTimeout);
     if (!conn) { return conn.Error(); }
 
-    Status st = ReceiveHandshake(conn.Value(), regions.metaFd, regions.dataFd);
+    Status st = ReceiveHandshake(conn.Value(), handshakeTimeout, regions.metaFd, regions.dataFd);
     ::close(conn.Value());  // the handshake is the only traffic of a join
     if (st.Failure()) { return st; }
 
@@ -758,6 +825,8 @@ CacheRegion& CacheRegion::operator=(CacheRegion&& other) noexcept
         mapMetaSize_ = other.mapMetaSize_;
         mapDataSize_ = other.mapDataSize_;
         connectTimeout_ = other.connectTimeout_;
+        touchTimeout_ = other.touchTimeout_;
+        handshakeTimeout_ = other.handshakeTimeout_;
         metaFd_ = std::exchange(other.metaFd_, -1);
         dataFd_ = std::exchange(other.dataFd_, -1);
         metaMap_ = std::exchange(other.metaMap_, nullptr);
@@ -773,6 +842,8 @@ CacheRegion& CacheRegion::operator=(CacheRegion&& other) noexcept
         other.mapMetaSize_ = 0;
         other.mapDataSize_ = 0;
         other.connectTimeout_ = {};
+        other.touchTimeout_ = {};
+        other.handshakeTimeout_ = {};
     }
     return *this;
 }
@@ -804,6 +875,8 @@ Status CacheRegion::Setup(const std::string& uniqueId, std::size_t nSharer, std:
     dataSize_ = dataSize;
     forceHugePage_ = forceHugePage;
     connectTimeout_ = kConnectTimeout;
+    touchTimeout_ = kTouchTimeout;
+    handshakeTimeout_ = kHandshakeTimeout;
     creator_ = false;
     phase_ = Phase::kReady;
     return Status::Ok();
@@ -874,7 +947,7 @@ Status CacheRegion::Create()
     ctx.stop = stop;
 
     AdviseInterleave(ctx);
-    TouchPages(ctx);
+    if (Status st = TouchPages(ctx, touchTimeout_); st.Failure()) { return st; }
 
     try {
         serveThread_ = std::thread(ServeLoop, std::move(ctx));
@@ -902,8 +975,8 @@ Status CacheRegion::Attach()
     }
 
     RegionGuard regions;
-    Status st =
-        AttachDomain(uniqueId_, metaSize_, dataSize_, forceHugePage_, connectTimeout_, regions);
+    Status st = AttachDomain(uniqueId_, metaSize_, dataSize_, forceHugePage_, connectTimeout_,
+                             handshakeTimeout_, regions);
     if (st.Failure()) { return st; }
 
     metaFd_ = regions.metaFd;
