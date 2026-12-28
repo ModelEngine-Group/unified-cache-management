@@ -46,6 +46,12 @@ def _timed(callback):
 
 
 class UCMConnector(KVConnectorBase_V1, SupportsHMA):
+    # vLLM-Ascend gates layerwise hooks on composite KV layers (e.g.
+    # DeepSeek-V4.1's v41_attn, which declares kv_transfer_cache_names) behind
+    # these flags; UCMConnectorWorker resolves composite layer names to their
+    # registered persistent layer IDs.
+    supports_composite_kv_loads = True
+    supports_composite_kv_saves = True
     _store_metrics = None
     _has_layer_dumps = False
 
