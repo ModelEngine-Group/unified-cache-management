@@ -22,6 +22,7 @@ def test_interleaved_kernel_rows(with_value):
         num_blocks=blocks,
         storage_block_size=rows * tokens,
         attention_view_order="BHNC",
+        whole_block_only=False,
         layer_name="layer.3.attn",
         layer_index=3,
     )

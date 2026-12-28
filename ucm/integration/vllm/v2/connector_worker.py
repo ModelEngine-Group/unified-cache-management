@@ -420,17 +420,19 @@ class UCMConnectorWorker:
             except Exception as exc:
                 if self._metrics is not None:
                     self._metrics.record("connector_load_wait_errors_total")
-                log_store_failure(
-                    logger,
-                    exc,
-                    "UCM load wait failed for request %s, job %d, io_job %d, layer %s",
-                    request_metadata.request_id,
-                    task.job_id,
-                    task.io_job_id,
-                    layer_id,
-                    client=self._store_worker,
-                )
-                self._mark_load_failed(request_metadata)
+                request_id = request_metadata.request_id
+                if request_id not in self._step_failed_loads():
+                    log_store_failure(
+                        logger,
+                        exc,
+                        "UCM load wait failed for request %s, job %d, io_job %d, layer %s",
+                        request_id,
+                        task.job_id,
+                        task.io_job_id,
+                        layer_id,
+                        client=self._store_worker,
+                    )
+                    self._mark_load_failed(request_metadata)
             else:
                 if self._load_bytes is not None:
                     self._load_bytes += task.load_bytes
@@ -655,14 +657,21 @@ class UCMConnectorWorker:
         for job_id, dump in tuple(self._async_dumps.items()):
             if any(task.success is None for task in dump.tasks):
                 continue
-            success = not dump.failed and all(task.success for task in dump.tasks)
+            failed_task = None
             for task in dump.tasks:
                 self._release_transfer_event(task)
-                if task.success is False and self._metrics is not None:
-                    self._metrics.record("connector_dump_wait_errors_total")
-            if not success:
-                logger.error("UCM async dump failed for job %d", job_id)
-            self._report_job_result(job_id, success)
+                if task.success is False:
+                    failed_task = task
+                    if self._metrics is not None:
+                        self._metrics.record("connector_dump_wait_errors_total")
+            if failed_task is not None:
+                logger.error(
+                    "UCM async dump failed for job %d, io_job %d, rank %s",
+                    job_id,
+                    failed_task.io_job_id,
+                    self._parallel_rank,
+                )
+            self._report_job_result(job_id, not dump.failed and failed_task is None)
             del self._async_dumps[job_id]
         for job_id, task in tuple(self._prefetch_offload_tasks.items()):
             if task.success is not None:
