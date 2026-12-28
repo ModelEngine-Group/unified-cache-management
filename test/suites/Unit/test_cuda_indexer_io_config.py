@@ -210,6 +210,7 @@ def connector_selection(policy, monkeypatch):
         "KVConnectorRole": SimpleNamespace(SCHEDULER="scheduler", WORKER="worker"),
         "Config": lambda transfer: SimpleNamespace(get_config=lambda: transfer.config),
         "_apply_cuda_indexer_io_config": apply,
+        "_reject_unsupported_prefix_cache_config": lambda *args: None,
         "current_platform": platform,
         "os": os,
         "logger": Mock(),
