@@ -39,8 +39,18 @@ def _make_request(token_ids, **extra):
     return SimpleNamespace(**attrs)
 
 
+def _record_warnings(mod):
+    warnings = []
+    mod["logger"] = SimpleNamespace(
+        warning_limit=lambda msg, *args: warnings.append(msg % args if args else msg),
+        warning=lambda msg, *args: warnings.append(msg % args if args else msg),
+    )
+    return warnings
+
+
 def test_pd_prompt_hash_handoff_continues_exact_decode_chain():
     mod = _load_hasher_module()
+    warnings = _record_warnings(mod)
     cls = mod["RequestHasher"]
     cls.configure(0)
     hasher = cls("meta:pd-handoff")
@@ -66,7 +76,7 @@ def test_pd_prompt_hash_handoff_continues_exact_decode_chain():
         "ucm_prompt_last_hash": p_hashes[2].hex(),
         "ucm_prompt_num_blocks": 3,
         "ucm_hash_block_size": 4,
-        "ucm_hash_algo": None,
+        "ucm_hash_seed": hasher.seed.hex(),
     }
 
     d_req = _make_request(
@@ -77,6 +87,7 @@ def test_pd_prompt_hash_handoff_continues_exact_decode_chain():
     )
     restored = restore_hashes(d_req, 4, hasher)
     assert restored == [b"", b"", p_hashes[2]]
+    assert warnings == []
     restored.extend(block_hasher(d_req, restored))
 
     expected_full = block_hasher(_make_request(full_tokens))
@@ -86,9 +97,11 @@ def test_pd_prompt_hash_handoff_continues_exact_decode_chain():
 
 def test_pd_prompt_hash_handoff_guards():
     mod = _load_hasher_module()
+    warnings = _record_warnings(mod)
     cls = mod["RequestHasher"]
     cls.configure(0)
     hasher = cls("meta:pd-guards")
+    other_hasher = cls("meta:other-ns")
     build_params = mod["build_prompt_hash_transfer_params"]
     restore_hashes = mod["restore_prompt_hashes_from_transfer_params"]
 
@@ -97,12 +110,19 @@ def test_pd_prompt_hash_handoff_guards():
         list(range(8)), num_prompt_tokens=8, num_tokens=8, kv_transfer_params=None
     )
     assert build_params(local_req, hashes, 4, hasher) is None
+    remote_req = _make_request(
+        list(range(8)),
+        num_prompt_tokens=8,
+        num_tokens=8,
+        kv_transfer_params={"do_remote_decode": True},
+    )
+    assert build_params(remote_req, hashes, 4, None) is None
 
     good_txfer = {
         "ucm_prompt_last_hash": hashes[1].hex(),
         "ucm_prompt_num_blocks": 2,
         "ucm_hash_block_size": 4,
-        "ucm_hash_algo": None,
+        "ucm_hash_seed": hasher.seed.hex(),
     }
     d_req = _make_request(
         list(range(8)),
@@ -111,11 +131,57 @@ def test_pd_prompt_hash_handoff_guards():
         kv_transfer_params=good_txfer,
     )
     assert restore_hashes(d_req, 4, hasher) == [b"", hashes[1]]
-    assert restore_hashes(d_req, 8, hasher) is None
+    assert warnings == []
 
+    # Short prompt (< 1 full block) falls back silently without warning.
+    short_req = _make_request(
+        list(range(3)),
+        num_prompt_tokens=3,
+        num_tokens=3,
+        kv_transfer_params=None,
+    )
+    assert restore_hashes(short_req, 4, hasher) is None
+    assert warnings == []
+
+    # Mismatched P/D RequestHasher namespace seed.
+    assert restore_hashes(d_req, 4, other_hasher) is None
+    assert "ucm_hash_seed mismatch" in warnings[-1]
+
+    # Missing ucm_hash_seed.
+    missing_seed_req = _make_request(
+        list(range(8)),
+        num_prompt_tokens=8,
+        num_tokens=8,
+        kv_transfer_params={
+            k: v for k, v in good_txfer.items() if k != "ucm_hash_seed"
+        },
+    )
+    assert restore_hashes(missing_seed_req, 4, hasher) is None
+    assert "ucm_hash_seed mismatch" in warnings[-1]
+
+    # Missing handoff fields (e.g. proxy dropped custom kv_transfer_params).
+    missing_handoff_req = _make_request(
+        list(range(8)),
+        num_prompt_tokens=8,
+        num_tokens=8,
+        kv_transfer_params={},
+    )
+    assert restore_hashes(missing_handoff_req, 4, hasher) is None
+    assert "missing ucm_prompt_last_hash" in warnings[-1]
+
+    # Missing local request_hasher.
+    assert restore_hashes(d_req, 4, None) is None
+    assert "unavailable" in warnings[-1]
+
+    # Block size mismatch.
+    assert restore_hashes(d_req, 8, hasher) is None
+    assert "ucm_hash_block_size mismatch" in warnings[-1]
+
+    # Non-zero lookahead tokens.
     cls.configure(1)
     lookahead_hasher = cls("meta:pd-guards")
     assert restore_hashes(d_req, 4, lookahead_hasher) is None
+    assert "num_hash_lookahead_tokens" in warnings[-1]
     cls.configure(0)
 
 
@@ -641,3 +707,28 @@ def test_auto_ucm_dump_wa_handoff_from_p_to_d():
     )
     d_stub.get_num_new_matched_tokens(d_req2, 0)
     assert d_stub.requests_meta["req-pd-2"].dump_wa is True
+
+    # When D uses a different RequestHasher namespace, D falls back to full hashing.
+    d_stub_other, _ = _build_fawa_stub(
+        gpu_pool=None, window_group_ids=(1,), is_kv_consumer=True
+    )
+    d_stub_other.request_hasher = type(d_stub_other.request_hasher)("meta:different-ns")
+    fallback_calls = []
+    d_stub_other.request_block_hasher = lambda *a, **k: fallback_calls.append(a) or [
+        b"\x01",
+        b"\x02",
+        b"\x03",
+    ]
+    d_req3 = _make_request(
+        tokens,
+        request_id="req-pd-3",
+        kv_transfer_params=dict(txfer),
+        status="RUNNING",
+    )
+    d_stub_other.get_num_new_matched_tokens(d_req3, 0)
+    assert len(fallback_calls) == 1
+    assert d_stub_other.requests_meta["req-pd-3"].ucm_block_ids == [
+        b"\x01",
+        b"\x02",
+        b"\x03",
+    ]
