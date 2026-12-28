@@ -3604,29 +3604,18 @@ class UCMDirectConnector(KVConnectorBase_V1):
             or bool(getattr(self, "_pending_final_dump_dispatches", None))
         )
 
-    def _pin_dump_blocks(
-        self,
-        block_ids: Iterable[int],
-        *,
-        pre_pinned_blocks: Iterable["KVCacheBlock"] = (),
-    ) -> Optional[int]:
+    def _pin_dump_blocks(self, block_ids: Iterable[int]) -> Optional[int]:
         """Pin recyclable vLLM blocks for one step's async dumps.
 
         Returns a batch id even when ``block_ids`` has no pinnable blocks so
         workers know pinning is active for this step and do not host-wait
-        non-preempted dumps. ``pre_pinned_blocks`` adopts already-touched
-        blocks into the batch without touching them a second time.
+        non-preempted dumps.
         """
         if self._gpu_block_pool is None:
             return None
         newly_pinned: list["KVCacheBlock"] = []
         pinned_blocks: list["KVCacheBlock"] = []
         seen: set[int] = set()
-        for block in pre_pinned_blocks:
-            if block.is_null or block.block_id in seen:
-                continue
-            seen.add(block.block_id)
-            pinned_blocks.append(block)
         for block_id in block_ids:
             if block_id in seen:
                 continue
@@ -3847,11 +3836,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
                         or not isinstance(meta, UCMWorkerMetadata)
                         or req_id not in meta.load_failed_reqs
                     ):
-                        removed = self.requests_meta.pop(req_id, None)
-                        if removed is not None:
-                            on_discard = getattr(self, "_on_req_meta_discarded", None)
-                            if on_discard is not None:
-                                on_discard(removed)
+                        self.requests_meta.pop(req_id, None)
         if not isinstance(meta, UCMWorkerMetadata):
             return
         unhealthy_layers = getattr(meta, "unhealthy_layers", None)
@@ -3891,11 +3876,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
             else:
                 # for other failure, pop metadata so won't dump for the request
                 logger.info(f"Request {req_id} failed to load, skip caching.")
-                removed = self.requests_meta.pop(req_id, None)
-                if removed is not None:
-                    on_discard = getattr(self, "_on_req_meta_discarded", None)
-                    if on_discard is not None:
-                        on_discard(removed)
+                self.requests_meta.pop(req_id, None)
         for dump_batch_id, num_reports in meta.completed_dump_batches.items():
             batch = self._pinned_dump_batches.get(dump_batch_id)
             if batch is None:
