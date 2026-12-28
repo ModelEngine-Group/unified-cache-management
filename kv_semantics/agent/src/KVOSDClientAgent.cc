@@ -93,7 +93,6 @@ public:
         if (quiesced) { return -ESHUTDOWN; }
         if (initialized) { return -EALREADY; }
         logger = agent_logger;
-        enable_mon_subscription = config.enable_mon_subscription;
 
         CephInitParameters params(CEPH_ENTITY_TYPE_CLIENT);
         if (!params.name.from_str(config.client_name)) { return -EINVAL; }

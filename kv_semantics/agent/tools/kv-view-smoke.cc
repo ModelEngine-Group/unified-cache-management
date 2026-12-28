@@ -64,14 +64,6 @@ bool parse_options(int argc, char** argv, Options& opts)
             opts.config.client_key = value;
         } else if (key == "--ns") {
             opts.ns = value;
-        } else if (key == "--enable-mon-subscription") {
-            if (value == "1" || value == "true") {
-                opts.config.enable_mon_subscription = true;
-            } else if (value == "0" || value == "false") {
-                opts.config.enable_mon_subscription = false;
-            } else {
-                return false;
-            }
         } else if (key == "--log-dir") {
             opts.log_dir = argv[i];
         } else {
@@ -159,7 +151,6 @@ int main(int argc, char** argv)
         std::cerr << "Usage: kv-view-smoke --mon-host <hosts> --client-name <name> "
                      "--client-key <key> --ns <name> [--runtime <seconds; 0=continuous>] "
                      "[--print-interval-ms <positive milliseconds; default 250>] "
-                     "[--enable-mon-subscription <1|0|true|false; default 1>] "
                      "[--view-refresh-interval <seconds>] [--view-fetch-timeout <seconds>] "
                      "[--view-fallback-delay <seconds>] [--log-dir <directory>]\n";
         return EXIT_FAILURE;
@@ -175,16 +166,8 @@ int main(int argc, char** argv)
     }
     const auto interval = config.view_refresh_interval ? config.view_refresh_interval
                                                        : KV_VIEW_REFRESH_INTERVAL_DEFAULT;
-    if (config.enable_mon_subscription) {
-        std::cout << " mode=mon_subscription version_check_interval=" << interval << 's';
-    } else {
-        std::cout << " mode=dpu_polling poll_interval=" << interval << "s fetch_timeout="
-                  << (config.view_fetch_timeout ? config.view_fetch_timeout
-                                                : KV_VIEW_FETCH_TIMEOUT_DEFAULT)
-                  << "s fallback_delay="
-                  << (config.view_fallback_delay ? config.view_fallback_delay
-                                                 : KV_VIEW_FALLBACK_DELAY_DEFAULT) << 's';
-    }
+    // MON subscription is always on; polling DPUs stays an internal fallback.
+    std::cout << " mode=mon_subscription version_check_interval=" << interval << 's';
     std::cout << " print_interval=" << opts.print_interval_ms << "ms" << std::endl;
 
     agent::KVClientAgent client;
