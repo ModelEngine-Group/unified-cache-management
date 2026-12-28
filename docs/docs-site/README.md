@@ -68,7 +68,7 @@ node --test tests/install-ui.test.cjs
 | 构建类型 | 清单来源 |
 | --- | --- |
 | Tag / Stable | 同仓库、对应 Git 标签的完整发布清单；支持正式版和 RC |
-| Latest | 优先使用同仓库最高版本、已完成且具有有效发布清单的 Stable Release；没有合格正式版时，使用最高版本的已完成预发布 Release |
+| Latest | 使用同仓库最高版本、已完成且具有有效发布清单的 Release（包含正式版与 RC 预发布；同版本优先正式版） |
 | 没有合格 Release | 页面明确显示安装数据不可用，提供源码构建入口 |
 
 公开清单的生成和校验由 `.github/release/ucm_release/manifest.py` 统一负责。Schema 10 支持一个 Wheel 声明多个 Runtime 能力；仍兼容已发布的 Schema 9 清单。枚举时跳过不支持的格式；精确指定不支持的 Release 时直接报错，不作为待发布重试。已有清单损坏、标签/仓库不匹配、文件集合或下载 URL 与 Release 不一致时构建失败。Latest 页面显示实际安装制品的版本，避免把开发文档版本当作发布版本。

@@ -69,7 +69,11 @@ from ucm.integration.vllm.pd_compat import (
     validate_pd_peer_topology,
 )
 from ucm.integration.vllm.rank_consistency import RankConsistencyManager
-from ucm.integration.vllm.request_hasher import RequestHasher
+from ucm.integration.vllm.request_hasher import (
+    RequestHasher,
+    build_prompt_hash_transfer_params,
+    restore_prompt_hashes_from_transfer_params,
+)
 from ucm.logger import init_logger
 from ucm.metrics_config import (
     MULTIPROC_CONSUMER,
@@ -2628,8 +2632,25 @@ class UCMDirectConnector(KVConnectorBase_V1):
                 return 0, False
             if request.request_id not in self.requests_meta:
                 assert self.request_block_hasher is not None
+                ucm_block_ids = (
+                    restore_prompt_hashes_from_transfer_params(
+                        request,
+                        self.block_size,
+                        getattr(self, "request_hasher", None),
+                    )
+                    if getattr(self, "cp_world_size", 1) == 1
+                    else None
+                )
                 try:
-                    ucm_block_ids = self.request_block_hasher(request)
+                    if ucm_block_ids is None:
+                        ucm_block_ids = self.request_block_hasher(request)
+                    elif (
+                        len(request.all_token_ids)
+                        >= (len(ucm_block_ids) + 1) * self.block_size
+                    ):
+                        ucm_block_ids.extend(
+                            self.request_block_hasher(request, ucm_block_ids)
+                        )
                 except Exception as e:
                     logger.error(
                         f"request {request.request_id} hash error. "
@@ -3583,29 +3604,18 @@ class UCMDirectConnector(KVConnectorBase_V1):
             or bool(getattr(self, "_pending_final_dump_dispatches", None))
         )
 
-    def _pin_dump_blocks(
-        self,
-        block_ids: Iterable[int],
-        *,
-        pre_pinned_blocks: Iterable["KVCacheBlock"] = (),
-    ) -> Optional[int]:
+    def _pin_dump_blocks(self, block_ids: Iterable[int]) -> Optional[int]:
         """Pin recyclable vLLM blocks for one step's async dumps.
 
         Returns a batch id even when ``block_ids`` has no pinnable blocks so
         workers know pinning is active for this step and do not host-wait
-        non-preempted dumps. ``pre_pinned_blocks`` adopts already-touched
-        blocks into the batch without touching them a second time.
+        non-preempted dumps.
         """
         if self._gpu_block_pool is None:
             return None
         newly_pinned: list["KVCacheBlock"] = []
         pinned_blocks: list["KVCacheBlock"] = []
         seen: set[int] = set()
-        for block in pre_pinned_blocks:
-            if block.is_null or block.block_id in seen:
-                continue
-            seen.add(block.block_id)
-            pinned_blocks.append(block)
         for block_id in block_ids:
             if block_id in seen:
                 continue
@@ -3826,11 +3836,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
                         or not isinstance(meta, UCMWorkerMetadata)
                         or req_id not in meta.load_failed_reqs
                     ):
-                        removed = self.requests_meta.pop(req_id, None)
-                        if removed is not None:
-                            on_discard = getattr(self, "_on_req_meta_discarded", None)
-                            if on_discard is not None:
-                                on_discard(removed)
+                        self.requests_meta.pop(req_id, None)
         if not isinstance(meta, UCMWorkerMetadata):
             return
         unhealthy_layers = getattr(meta, "unhealthy_layers", None)
@@ -3870,11 +3876,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
             else:
                 # for other failure, pop metadata so won't dump for the request
                 logger.info(f"Request {req_id} failed to load, skip caching.")
-                removed = self.requests_meta.pop(req_id, None)
-                if removed is not None:
-                    on_discard = getattr(self, "_on_req_meta_discarded", None)
-                    if on_discard is not None:
-                        on_discard(removed)
+                self.requests_meta.pop(req_id, None)
         for dump_batch_id, num_reports in meta.completed_dump_batches.items():
             batch = self._pinned_dump_batches.get(dump_batch_id)
             if batch is None:
@@ -3907,6 +3909,20 @@ class UCMDirectConnector(KVConnectorBase_V1):
         already_async = request.request_id in self._async_dump_req_ids
         if already_async:
             self._async_dump_req_ids.discard(request.request_id)
+
+        kv_transfer_params = None
+        if (
+            not getattr(self, "_is_kv_consumer", False)
+            and getattr(self, "cp_world_size", 1) == 1
+        ):
+            req_meta_for_handoff = self.requests_meta.get(request.request_id)
+            if req_meta_for_handoff is not None:
+                kv_transfer_params = build_prompt_hash_transfer_params(
+                    request,
+                    req_meta_for_handoff.ucm_block_ids,
+                    self.block_size,
+                    getattr(self, "request_hasher", None),
+                )
 
         if getattr(self, "use_decode_offload", False):
             req_meta = self.requests_meta.get(request.request_id)
@@ -3959,12 +3975,12 @@ class UCMDirectConnector(KVConnectorBase_V1):
                                 dump_block_start=start_idx,
                             ),
                         )
-                        return True, None
+                        return True, kv_transfer_params
 
         if already_async:
             self._queue_final_dump_dispatch(request.request_id)
-            return True, None
-        return False, None
+            return True, kv_transfer_params
+        return False, kv_transfer_params
 
     def request_finished_all_groups(
         self,

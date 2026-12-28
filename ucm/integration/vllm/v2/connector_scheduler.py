@@ -309,6 +309,9 @@ class UCMConnectorScheduler:
             request_state.num_tokens,
             num_computed_tokens,
         )
+        self._touch_hit_keys(
+            request_state.chunk_hashes, num_computed_tokens + hit_tokens
+        )
         external_hit_tokens = (
             hit_tokens if hit_tokens > self.load_threshold_tokens else 0
         )
@@ -386,6 +389,30 @@ class UCMConnectorScheduler:
             for group, head, dcp in self.shards_by_policy[policy]
         ]
         return tuple(key for row in zip(*columns) for key in row)
+
+    def _touch_hit_keys(
+        self, chunk_hashes: Sequence[bytes], total_hit_tokens: int
+    ) -> None:
+        if not total_hit_tokens or not chunk_hashes:
+            return
+        hashes = chunk_hashes[: total_hit_tokens // self.spec.chunk_size]
+        if not hashes:
+            return
+        keys: list[bytes] = []
+        for policy in self.shards_by_policy:
+            keys.extend(self._lookup_keys(hashes, policy))
+        if not keys:
+            return
+        try:
+            self._store_scheduler.touch(tuple(keys))
+        except Exception as exc:
+            log_store_failure(
+                logger,
+                exc,
+                "UCM hit key hotness update failed",
+                client=self._store_scheduler,
+                level=logging.WARNING,
+            )
 
     def _lookup_boundary_end(
         self, hashes: Sequence[bytes], policy: RestorePolicy, end: int
