@@ -9,288 +9,939 @@
       "pluginName": "Prometheus"
     }
   ],
-  "title": "kvc_test_tool",
+  "title": "KV 客户端测试工具指标",
   "uid": "kvc-tt-metrics",
   "schemaVersion": 39,
-  "version": 6,
-  "refresh": "10s",
-  "time": { "from": "now-30m", "to": "now" },
+  "version": 15,
+  "refresh": "5s",
+  "time": {
+    "from": "now-5m",
+    "to": "now"
+  },
   "templating": {
     "list": [
       {
         "name": "client_id",
-        "label": "Client instance",
+        "label": "客户端实例",
         "type": "query",
-        "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-        "query": { "query": "label_values(kvc_tt_uptime_seconds, client_id)", "refId": "var" },
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${DS_PROMETHEUS}"
+        },
+        "query": {
+          "query": "label_values(kvc_tt_snapshot_end_seconds, client_id)",
+          "refId": "var"
+        },
         "includeAll": true,
         "multi": true,
-        "current": { "selected": true, "text": ["All"], "value": ["$__all"] }
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        }
       },
       {
         "name": "op",
-        "label": "Operation",
+        "label": "接口类型",
         "type": "query",
-        "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-        "query": { "query": "label_values(kvc_tt_ops_total, op)", "refId": "var" },
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${DS_PROMETHEUS}"
+        },
+        "query": {
+          "query": "label_values(kvc_tt_snapshot_iops, op)",
+          "refId": "var"
+        },
         "includeAll": true,
         "multi": true,
-        "current": { "selected": true, "text": ["All"], "value": ["$__all"] }
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        }
+      },
+      {
+        "name": "latency_stat",
+        "label": "延迟统计项",
+        "type": "custom",
+        "query": "P50 : 0.5, P90 : 0.9, P95 : 0.95, P99 : 0.99, P99.9 : 0.999, P99.99 : 0.9999, P99.999 : 0.99999, 平均值 : avg, 窗口最大值 : 1",
+        "multi": true,
+        "includeAll": true,
+        "allValue": ".*",
+        "current": {
+          "selected": true,
+          "text": [
+            "P99",
+            "平均值",
+            "窗口最大值"
+          ],
+          "value": [
+            "0.99",
+            "avg",
+            "1"
+          ]
+        },
+        "options": [
+          {
+            "text": "P50",
+            "value": "0.5",
+            "selected": false
+          },
+          {
+            "text": "P90",
+            "value": "0.9",
+            "selected": false
+          },
+          {
+            "text": "P95",
+            "value": "0.95",
+            "selected": false
+          },
+          {
+            "text": "P99",
+            "value": "0.99",
+            "selected": true
+          },
+          {
+            "text": "P99.9",
+            "value": "0.999",
+            "selected": false
+          },
+          {
+            "text": "P99.99",
+            "value": "0.9999",
+            "selected": false
+          },
+          {
+            "text": "P99.999",
+            "value": "0.99999",
+            "selected": false
+          },
+          {
+            "text": "平均值",
+            "value": "avg",
+            "selected": true
+          },
+          {
+            "text": "窗口最大值",
+            "value": "1",
+            "selected": true
+          }
+        ]
+      },
+      {
+        "name": "latency_basis",
+        "label": "延迟统计口径",
+        "type": "custom",
+        "query": "IO 加权 : io, 批请求 : batch",
+        "multi": true,
+        "includeAll": true,
+        "allValue": ".*",
+        "current": {
+          "selected": true,
+          "text": [
+            "IO 加权"
+          ],
+          "value": [
+            "io"
+          ]
+        },
+        "options": [
+          {
+            "text": "IO 加权",
+            "value": "io",
+            "selected": true
+          },
+          {
+            "text": "批请求",
+            "value": "batch",
+            "selected": false
+          }
+        ]
+      },
+      {
+        "name": "latency_stage",
+        "label": "延迟阶段",
+        "type": "custom",
+        "query": "端到端（E2E） : e2e, 提交（Submit） : submit, 等待（Wait） : wait",
+        "multi": true,
+        "includeAll": true,
+        "allValue": ".*",
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "options": [
+          {
+            "text": "端到端（E2E）",
+            "value": "e2e",
+            "selected": false
+          },
+          {
+            "text": "提交（Submit）",
+            "value": "submit",
+            "selected": false
+          },
+          {
+            "text": "等待（Wait）",
+            "value": "wait",
+            "selected": false
+          }
+        ]
       }
     ]
   },
   "panels": [
     {
       "id": 1,
-      "title": "IOPS by operation (key level)",
+      "title": "各接口 Key IOPS（全部结果）",
       "type": "timeseries",
-      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
-      "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 0
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": {
+            "lineWidth": 0,
+            "showPoints": "always",
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
       "options": {
-        "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max", "min", "mean"] },
-        "tooltip": { "mode": "multi" }
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max",
+            "min",
+            "mean"
+          ],
+          "sortBy": "Last *",
+          "sortDesc": true
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
       },
       "targets": [
         {
-          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-          "expr": "sum by (op, client_id) (rate(kvc_tt_ops_total{client_id=~\"$client_id\", op=~\"$op\"}[$__rate_interval]))",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "last_over_time(kvc_tt_snapshot_iops{client_id=~\"$client_id\",op=~\"$op\"}[$__interval])",
           "legendFormat": "{{op}} [{{client_id}}]",
           "refId": "A"
         }
-      ]
+      ],
+      "interval": "1s",
+      "maxDataPoints": 600
     },
     {
       "id": 2,
-      "title": "Total IOPS per instance",
+      "title": "各实例总 Key IOPS（全部结果）",
       "type": "timeseries",
-      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
-      "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 0
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": {
+            "lineWidth": 0,
+            "showPoints": "always",
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
       "options": {
-        "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max", "min", "mean"] },
-        "tooltip": { "mode": "multi" }
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max",
+            "min",
+            "mean"
+          ],
+          "sortBy": "Last *",
+          "sortDesc": true
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
       },
       "targets": [
         {
-          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-          "expr": "sum by (client_id) (rate(kvc_tt_ops_total{client_id=~\"$client_id\", op=~\"$op\"}[$__rate_interval]))",
-          "legendFormat": "{{client_id}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "sum by (instance, client_id) (last_over_time(kvc_tt_snapshot_iops{client_id=~\"$client_id\",op=~\"$op\"}[$__interval]))",
+          "legendFormat": "[{{client_id}}]",
           "refId": "A"
         }
-      ]
+      ],
+      "interval": "1s",
+      "maxDataPoints": 600
     },
     {
-      "id": 20,
-      "title": "Latency - put (quantiles + avg)",
+      "id": 11,
+      "title": "批请求 QPS / 接口调用次数每秒",
       "type": "timeseries",
-      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-      "gridPos": { "h": 10, "w": 6, "x": 0, "y": 8 },
-      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": {
+            "lineWidth": 0,
+            "showPoints": "always",
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
       "options": {
-        "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max", "min", "mean"] },
-        "tooltip": { "mode": "multi" }
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max",
+            "min",
+            "mean"
+          ],
+          "sortBy": "Last *",
+          "sortDesc": true
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
       },
       "targets": [
         {
-          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-          "expr": "kvc_tt_io_duration_seconds{client_id=~\"$client_id\", op=\"put\"}",
-          "legendFormat": "q{{quantile}} [{{client_id}}]",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "last_over_time(kvc_tt_snapshot_latency_samples{client_id=~\"$client_id\",op=~\"$op\",basis=\"batch\",stage=~\"${latency_stage:regex}\"}[$__interval])",
+          "legendFormat": "{{op}} {{stage}} [{{client_id}}]",
           "refId": "A"
-        },
-        {
-          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-          "expr": "sum by (client_id) (rate(kvc_tt_io_duration_seconds_sum{client_id=~\"$client_id\", op=\"put\"}[$__rate_interval])) / sum by (client_id) (rate(kvc_tt_io_duration_seconds_count{client_id=~\"$client_id\", op=\"put\"}[$__rate_interval]))",
-          "legendFormat": "avg [{{client_id}}]",
-          "refId": "B"
         }
-      ]
+      ],
+      "interval": "1s",
+      "maxDataPoints": 600
     },
     {
-      "id": 21,
-      "title": "Latency - get (quantiles + avg)",
+      "id": 12,
+      "title": "各接口及阶段的延迟样本 IOPS",
       "type": "timeseries",
-      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-      "gridPos": { "h": 10, "w": 6, "x": 6, "y": 8 },
-      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": {
+            "lineWidth": 0,
+            "showPoints": "always",
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
       "options": {
-        "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max", "min", "mean"] },
-        "tooltip": { "mode": "multi" }
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max",
+            "min",
+            "mean"
+          ],
+          "sortBy": "Last *",
+          "sortDesc": true
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
       },
       "targets": [
         {
-          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-          "expr": "kvc_tt_io_duration_seconds{client_id=~\"$client_id\", op=\"get\"}",
-          "legendFormat": "q{{quantile}} [{{client_id}}]",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "last_over_time(kvc_tt_snapshot_latency_samples{client_id=~\"$client_id\",op=~\"$op\",basis=\"io\",stage=~\"${latency_stage:regex}\"}[$__interval])",
+          "legendFormat": "{{op}} {{stage}} [{{client_id}}]",
           "refId": "A"
-        },
-        {
-          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-          "expr": "sum by (client_id) (rate(kvc_tt_io_duration_seconds_sum{client_id=~\"$client_id\", op=\"get\"}[$__rate_interval])) / sum by (client_id) (rate(kvc_tt_io_duration_seconds_count{client_id=~\"$client_id\", op=\"get\"}[$__rate_interval]))",
-          "legendFormat": "avg [{{client_id}}]",
-          "refId": "B"
         }
-      ]
-    },
-    {
-      "id": 22,
-      "title": "Latency - delete (quantiles + avg)",
-      "type": "timeseries",
-      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-      "gridPos": { "h": 10, "w": 6, "x": 12, "y": 8 },
-      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
-      "options": {
-        "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max", "min", "mean"] },
-        "tooltip": { "mode": "multi" }
-      },
-      "targets": [
-        {
-          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-          "expr": "kvc_tt_io_duration_seconds{client_id=~\"$client_id\", op=\"delete\"}",
-          "legendFormat": "q{{quantile}} [{{client_id}}]",
-          "refId": "A"
-        },
-        {
-          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-          "expr": "sum by (client_id) (rate(kvc_tt_io_duration_seconds_sum{client_id=~\"$client_id\", op=\"delete\"}[$__rate_interval])) / sum by (client_id) (rate(kvc_tt_io_duration_seconds_count{client_id=~\"$client_id\", op=\"delete\"}[$__rate_interval]))",
-          "legendFormat": "avg [{{client_id}}]",
-          "refId": "B"
-        }
-      ]
-    },
-    {
-      "id": 23,
-      "title": "Latency - exist (quantiles + avg)",
-      "type": "timeseries",
-      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-      "gridPos": { "h": 10, "w": 6, "x": 18, "y": 8 },
-      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
-      "options": {
-        "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max", "min", "mean"] },
-        "tooltip": { "mode": "multi" }
-      },
-      "targets": [
-        {
-          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-          "expr": "kvc_tt_io_duration_seconds{client_id=~\"$client_id\", op=\"exist\"}",
-          "legendFormat": "q{{quantile}} [{{client_id}}]",
-          "refId": "A"
-        },
-        {
-          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-          "expr": "sum by (client_id) (rate(kvc_tt_io_duration_seconds_sum{client_id=~\"$client_id\", op=\"exist\"}[$__rate_interval])) / sum by (client_id) (rate(kvc_tt_io_duration_seconds_count{client_id=~\"$client_id\", op=\"exist\"}[$__rate_interval]))",
-          "legendFormat": "avg [{{client_id}}]",
-          "refId": "B"
-        }
-      ]
-    },
-    {
-      "id": 4,
-      "title": "Latency quantiles + avg, full-run exact (per instance, all ops)",
-      "type": "timeseries",
-      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 18 },
-      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
-      "options": {
-        "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max", "min", "mean"] },
-        "tooltip": { "mode": "multi" }
-      },
-      "targets": [
-        {
-          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-          "expr": "histogram_quantile(0.50, sum by (le, client_id) (rate(kvc_tt_io_duration_full_seconds_bucket{client_id=~\"$client_id\"}[$__rate_interval])))",
-          "legendFormat": "P50 [{{client_id}}]",
-          "refId": "A"
-        },
-        {
-          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-          "expr": "histogram_quantile(0.90, sum by (le, client_id) (rate(kvc_tt_io_duration_full_seconds_bucket{client_id=~\"$client_id\"}[$__rate_interval])))",
-          "legendFormat": "P90 [{{client_id}}]",
-          "refId": "B"
-        },
-        {
-          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-          "expr": "histogram_quantile(0.95, sum by (le, client_id) (rate(kvc_tt_io_duration_full_seconds_bucket{client_id=~\"$client_id\"}[$__rate_interval])))",
-          "legendFormat": "P95 [{{client_id}}]",
-          "refId": "C"
-        },
-        {
-          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-          "expr": "histogram_quantile(0.99, sum by (le, client_id) (rate(kvc_tt_io_duration_full_seconds_bucket{client_id=~\"$client_id\"}[$__rate_interval])))",
-          "legendFormat": "P99 [{{client_id}}]",
-          "refId": "D"
-        },
-        {
-          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-          "expr": "histogram_quantile(0.999, sum by (le, client_id) (rate(kvc_tt_io_duration_full_seconds_bucket{client_id=~\"$client_id\"}[$__rate_interval])))",
-          "legendFormat": "P99.9 [{{client_id}}]",
-          "refId": "E"
-        },
-        {
-          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-          "expr": "histogram_quantile(0.9999, sum by (le, client_id) (rate(kvc_tt_io_duration_full_seconds_bucket{client_id=~\"$client_id\"}[$__rate_interval])))",
-          "legendFormat": "P99.99 [{{client_id}}]",
-          "refId": "F"
-        },
-        {
-          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-          "expr": "histogram_quantile(0.99999, sum by (le, client_id) (rate(kvc_tt_io_duration_full_seconds_bucket{client_id=~\"$client_id\"}[$__rate_interval])))",
-          "legendFormat": "P99.999 [{{client_id}}]",
-          "refId": "G"
-        },
-        {
-          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-          "expr": "sum by (client_id) (kvc_tt_io_duration_full_seconds_sum{client_id=~\"$client_id\"}) / sum by (client_id) (kvc_tt_io_duration_full_seconds_count{client_id=~\"$client_id\"})",
-          "legendFormat": "avg [{{client_id}}]",
-          "refId": "H"
-        }
-      ]
+      ],
+      "interval": "1s",
+      "maxDataPoints": 600
     },
     {
       "id": 6,
-      "title": "Value payload traffic (successful entries)",
+      "title": "Value 数据吞吐量（成功项）",
       "type": "timeseries",
-      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 26 },
-      "fieldConfig": { "defaults": { "unit": "Bps" }, "overrides": [] },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 16
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "Bps",
+          "custom": {
+            "lineWidth": 0,
+            "showPoints": "always",
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
       "options": {
-        "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max", "min", "mean"] },
-        "tooltip": { "mode": "multi" }
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max",
+            "min",
+            "mean"
+          ],
+          "sortBy": "Last *",
+          "sortDesc": true
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
       },
       "targets": [
         {
-          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-          "expr": "sum by (op, client_id) (rate(kvc_tt_io_bytes_total{client_id=~\"$client_id\"}[$__rate_interval]))",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "last_over_time(kvc_tt_snapshot_bytes_per_second{client_id=~\"$client_id\",op=~\"$op\",op=~\"put|get\"}[$__interval])",
           "legendFormat": "{{op}} [{{client_id}}]",
           "refId": "A"
         }
-      ]
+      ],
+      "interval": "1s",
+      "maxDataPoints": 600
     },
     {
       "id": 8,
-      "title": "Error / not-found rate per instance",
+      "title": "各实例错误与未命中速率（全部接口）",
       "type": "timeseries",
-      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 34 },
-      "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 24
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": {
+            "lineWidth": 0,
+            "showPoints": "always",
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
       "options": {
-        "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max", "min", "mean"] },
-        "tooltip": { "mode": "multi" }
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max",
+            "min",
+            "mean"
+          ],
+          "sortBy": "Last *",
+          "sortDesc": true
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
       },
       "targets": [
         {
-          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-          "expr": "sum by (client_id) (rate(kvc_tt_errors_total{client_id=~\"$client_id\"}[$__rate_interval]))",
-          "legendFormat": "errors [{{client_id}}]",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "last_over_time(kvc_tt_snapshot_errors_per_second{client_id=~\"$client_id\"}[$__interval])",
+          "legendFormat": "错误 [{{client_id}}]",
           "refId": "A"
         },
         {
-          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-          "expr": "sum by (client_id) (rate(kvc_tt_notfound_total{client_id=~\"$client_id\"}[$__rate_interval]))",
-          "legendFormat": "notfound [{{client_id}}]",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "last_over_time(kvc_tt_snapshot_notfound_per_second{client_id=~\"$client_id\"}[$__interval])",
+          "legendFormat": "未命中 [{{client_id}}]",
           "refId": "B"
         }
-      ]
+      ],
+      "interval": "1s",
+      "maxDataPoints": 600
+    },
+    {
+      "id": 9,
+      "title": "端到端延迟 P99（1 秒快照）",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 32
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {
+            "lineWidth": 0,
+            "showPoints": "always",
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max",
+            "min",
+            "mean"
+          ],
+          "sortBy": "Last *",
+          "sortDesc": true
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "last_over_time(kvc_tt_snapshot_latency_seconds{client_id=~\"$client_id\",op=\"all\",stage=\"e2e\",stat=\"0.99\",basis=~\"${latency_basis:regex}\"}[$__interval])",
+          "legendFormat": "{{basis}} [{{client_id}}]",
+          "refId": "A"
+        }
+      ],
+      "interval": "1s",
+      "maxDataPoints": 600
+    },
+    {
+      "id": 10,
+      "title": "端到端延迟 P50（1 秒快照）",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 40
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {
+            "lineWidth": 0,
+            "showPoints": "always",
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max",
+            "min",
+            "mean"
+          ],
+          "sortBy": "Last *",
+          "sortDesc": true
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "last_over_time(kvc_tt_snapshot_latency_seconds{client_id=~\"$client_id\",op=\"all\",stage=\"e2e\",stat=\"0.5\",basis=~\"${latency_basis:regex}\"}[$__interval])",
+          "legendFormat": "{{basis}} [{{client_id}}]",
+          "refId": "A"
+        }
+      ],
+      "interval": "1s",
+      "maxDataPoints": 600
+    },
+    {
+      "id": 4,
+      "title": "各实例端到端延迟（1 秒快照）",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 48
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {
+            "lineWidth": 0,
+            "showPoints": "always",
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max",
+            "min",
+            "mean"
+          ],
+          "sortBy": "Last *",
+          "sortDesc": true
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "last_over_time(kvc_tt_snapshot_latency_seconds{client_id=~\"$client_id\",op=\"all\",stage=\"e2e\",basis=~\"${latency_basis:regex}\",stat=~\"${latency_stat:regex}\"}[$__interval])",
+          "legendFormat": "{{stage}} {{stat}} {{basis}} [{{client_id}}]",
+          "refId": "A"
+        }
+      ],
+      "interval": "1s",
+      "maxDataPoints": 600
+    },
+    {
+      "id": 20,
+      "title": "写入（PUT）延迟（1 秒快照）",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 10,
+        "w": 12,
+        "x": 0,
+        "y": 56
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {
+            "lineWidth": 0,
+            "showPoints": "always",
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max",
+            "min",
+            "mean"
+          ],
+          "sortBy": "Last *",
+          "sortDesc": true
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "last_over_time(kvc_tt_snapshot_latency_seconds{client_id=~\"$client_id\",op=~\"$op\",op=\"put\",stage=~\"${latency_stage:regex}\",basis=~\"${latency_basis:regex}\",stat=~\"${latency_stat:regex}\"}[$__interval])",
+          "legendFormat": "{{stage}} {{stat}} {{basis}} [{{client_id}}]",
+          "refId": "A"
+        }
+      ],
+      "interval": "1s",
+      "maxDataPoints": 600
+    },
+    {
+      "id": 21,
+      "title": "读取（GET）延迟（1 秒快照）",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 10,
+        "w": 12,
+        "x": 12,
+        "y": 56
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {
+            "lineWidth": 0,
+            "showPoints": "always",
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max",
+            "min",
+            "mean"
+          ],
+          "sortBy": "Last *",
+          "sortDesc": true
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "last_over_time(kvc_tt_snapshot_latency_seconds{client_id=~\"$client_id\",op=~\"$op\",op=\"get\",stage=~\"${latency_stage:regex}\",basis=~\"${latency_basis:regex}\",stat=~\"${latency_stat:regex}\"}[$__interval])",
+          "legendFormat": "{{stage}} {{stat}} {{basis}} [{{client_id}}]",
+          "refId": "A"
+        }
+      ],
+      "interval": "1s",
+      "maxDataPoints": 600
+    },
+    {
+      "id": 22,
+      "title": "删除（DELETE）延迟（1 秒快照）",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 10,
+        "w": 12,
+        "x": 0,
+        "y": 66
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {
+            "lineWidth": 0,
+            "showPoints": "always",
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max",
+            "min",
+            "mean"
+          ],
+          "sortBy": "Last *",
+          "sortDesc": true
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "last_over_time(kvc_tt_snapshot_latency_seconds{client_id=~\"$client_id\",op=~\"$op\",op=\"delete\",stage=~\"${latency_stage:regex}\",basis=~\"${latency_basis:regex}\",stat=~\"${latency_stat:regex}\"}[$__interval])",
+          "legendFormat": "{{stage}} {{stat}} {{basis}} [{{client_id}}]",
+          "refId": "A"
+        }
+      ],
+      "interval": "1s",
+      "maxDataPoints": 600
+    },
+    {
+      "id": 23,
+      "title": "存在查询（EXIST）延迟（1 秒快照）",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 10,
+        "w": 12,
+        "x": 12,
+        "y": 66
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {
+            "lineWidth": 0,
+            "showPoints": "always",
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max",
+            "min",
+            "mean"
+          ],
+          "sortBy": "Last *",
+          "sortDesc": true
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "last_over_time(kvc_tt_snapshot_latency_seconds{client_id=~\"$client_id\",op=~\"$op\",op=\"exist\",stage=~\"${latency_stage:regex}\",basis=~\"${latency_basis:regex}\",stat=~\"${latency_stat:regex}\"}[$__interval])",
+          "legendFormat": "{{stage}} {{stat}} {{basis}} [{{client_id}}]",
+          "refId": "A"
+        }
+      ],
+      "interval": "1s",
+      "maxDataPoints": 600
     }
-  ]
+  ],
+  "description": "每个点对应一个完整 1 秒快照，默认每 10 秒发布一次。没有快照的时间段显示为空。"
 }

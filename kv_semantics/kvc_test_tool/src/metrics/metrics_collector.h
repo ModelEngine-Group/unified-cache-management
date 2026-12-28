@@ -34,7 +34,15 @@
 /** 单执行器的指标采集器：任务埋点与快照导出；计数为原子量，采集与采样线程并发安全 */
 class MetricsCollector {
 public:
-    MetricsCollector();  // 分接口 atomic 数组不能就地默认初始化，构造内清零
+    MetricsCollector();
+    void StartWindows(std::int64_t startNs, std::int64_t periodNs);
+    void BeginApiReturn();
+    void SelectWindow(std::int64_t completedNs);
+    void EndApiReturn();
+    std::uint64_t ReturnSequence() const;
+    bool AppendWindow(std::uint64_t window, WindowMetrics &out);
+    void RecordStageLatency(OpType op, LatencyStage stage, std::int64_t latencyNs,
+                            std::size_t entryCount);
 
     /** entryCount 为全量口径（含未命中与失败）；bytes 仅成功 entry；taskCompleted=true 时 latencyNs
      * 计入样本 */
@@ -43,27 +51,55 @@ public:
 
     void RecordOutcome(std::size_t errors, std::size_t notFound);
     MetricsTotals GetTotals() const;
-    void AppendLatencySamplesUs(
-        std::vector<std::uint32_t> (&out)[kOpTypeCount]) const;  // 滚动最近样本
-    void AppendHistogram(LatencyHistogram &out) const;           // 全程直方图（自创建累计）
+    void AppendLatencySnapshot(LatencyStage stage, LatencySnapshot &out, bool includeSamples) const;
 
 private:
+    // 单 worker 写入、后台线程原子读取；运行中快照近似，结束后累计数据完整。
+    class LatencyRecorder {
+    public:
+        LatencyRecorder();
+        void Record(std::size_t op, std::uint64_t ns, std::uint64_t ioCount, std::size_t bucket);
+        std::uint64_t BatchCount(std::size_t op) const;
+        std::uint64_t IoCount(std::size_t op) const;
+        double WeightedSumNs(std::size_t op) const;
+        void AppendSnapshot(LatencySnapshot &out, bool includeSamples) const;
+
+    private:
+        struct AtomicSample {
+            std::atomic<std::uint64_t> ns{0};
+            std::atomic<std::uint64_t> ioCount{0};
+        };
+        std::vector<AtomicSample> samples_[kOpTypeCount];
+        std::atomic<std::uint64_t> started_[kOpTypeCount];
+        std::atomic<std::uint64_t> count_[kOpTypeCount];
+        std::atomic<std::uint64_t> ioCount_[kOpTypeCount];
+        std::atomic<double> weightedSumNs_[kOpTypeCount];
+        std::atomic<double> batchSumNs_[kOpTypeCount];
+        std::atomic<std::uint64_t> maxNs_[kOpTypeCount];
+        std::atomic<std::uint64_t> buckets_[kOpTypeCount][kLatencyBucketCount];
+        std::atomic<std::uint64_t> batchBuckets_[kOpTypeCount][kLatencyBucketCount];
+    };
+
+    struct WindowSlot {
+        std::mutex reuseMutex;
+        std::uint64_t number{0};
+        WindowMetrics data;
+    };
+
+    std::int64_t windowPeriodNs_{0};
+    std::int64_t nextWindowEndNs_{0};
+    std::uint64_t windowNumber_{1};
+    WindowSlot windows_[2];
+    WindowMetrics *activeWindow_{nullptr};
+    std::uint64_t localReturnSequence_{0};
+    std::atomic<std::uint64_t> returnSequence_{0};
+
     std::atomic<std::uint64_t> ops_{0};
     std::atomic<std::uint64_t> errors_{0};
     std::atomic<std::uint64_t> notFound_{0};
     std::atomic<std::uint64_t> bytes_{0};
-    std::atomic<std::uint64_t> tasks_{0};
-    std::atomic<std::uint64_t> latencyNs_{0};
     // 分接口桶；数组 of atomic 不可拷贝，故用逐成员数组
     std::atomic<std::uint64_t> opsByOp_[kOpTypeCount];
     std::atomic<std::uint64_t> bytesByOp_[kOpTypeCount];
-    std::atomic<std::uint64_t> latencyNsByOp_[kOpTypeCount];
-    std::atomic<std::uint64_t> tasksByOp_[kOpTypeCount];
-    // 分接口时延样本环形（微秒，只保留最近样本）；写侧 worker 线程，读侧经 samplesMutex_
-    std::vector<std::uint32_t> latencySamples_[kOpTypeCount];
-    std::size_t latencySamplePos_[kOpTypeCount] = {0};
-    std::size_t latencySampleCount_[kOpTypeCount] = {0};
-    // 全程直方图与环形样本同锁同临界区（写侧零新增同步；快照读侧锁内拷贝）
-    LatencyHistogram histogram_;
-    mutable std::mutex samplesMutex_;
+    LatencyRecorder latencies_[kLatencyStageCount];
 };

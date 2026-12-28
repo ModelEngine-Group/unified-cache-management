@@ -27,6 +27,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -39,8 +40,8 @@
 class MetricsManager {
 public:
     void AddCollector(MetricsCollector *collector);  // 不拥有；须先于 Start/StartExporter 完成
-    /** p99IntervalSecs 秒打一次分位行，0 禁用 */
-    void Start(int p99IntervalSecs);
+    /** p99IntervalSecs 秒发布一次完整的 1s 快照，0 禁用 */
+    void Start(int p99IntervalSecs, std::chrono::steady_clock::time_point startTime);
     void SetClientId(
         const std::string &clientId);  // exporter 全部指标追加 client_id 标签；空串不输出
     void Stop();                       // 幂等
@@ -51,17 +52,21 @@ public:
 private:
     void Loop();
     MetricsTotals AggregateTotals() const;
-    LatencyHistogram AggregateHistogram() const;
-    MetricsSnapshot CollectSnapshot() const;  // 线程安全
+    MetricsSnapshot CollectSnapshot(bool includeSamples = true) const;  // 线程安全
     void OutputWindow(const MetricsTotals &last, const MetricsTotals &current) const;
-    void OutputLatencyPercentiles() const;
+    void PublishWindow(std::uint64_t window, std::int64_t endMs);
 
     std::vector<MetricsCollector *> collectors_;  // 不拥有
     std::string clientId_;                        // StartExporter 前设置；空串时输出不带标签
     std::chrono::steady_clock::time_point startTime_{std::chrono::steady_clock::now()};
+    std::atomic<std::int64_t> startTimeNs_{0};
+    std::atomic<std::int64_t> stopTimeNs_{0};
+    std::int64_t startUnixMs_{0};
     int p99IntervalSecs_{0};          // 0 禁用
     std::uint64_t peakWindowOps_{0};  // 1s 窗口最大 key 级操作数
     std::thread loopThread_;
     std::atomic<bool> running_{false};
+    std::mutex publishedMutex_;
+    std::string publishedWindow_;
     MetricsExporter exporter_;
 };

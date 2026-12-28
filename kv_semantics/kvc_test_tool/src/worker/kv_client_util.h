@@ -30,6 +30,25 @@
 #include <vector>
 #include "kv_client.h"
 
+class MetricsCollector;
+
+struct ApiCallTiming {
+    explicit ApiCallTiming(MetricsCollector &collector) : collector_(collector) {}
+    ~ApiCallTiming() { FinishRecording(); }
+    ApiCallTiming(const ApiCallTiming &) = delete;
+    ApiCallTiming &operator=(const ApiCallTiming &) = delete;
+
+    void MarkReturn();
+    void FinishRecording();
+
+    std::int64_t startNs{0};
+    std::int64_t endNs{0};
+
+private:
+    MetricsCollector &collector_;
+    bool recording_{false};
+};
+
 /** kv client 工具封装：配置加载、客户端生命周期、内存区域注册与异步 IO 提交/等待 */
 class KvClientUtil {
 public:
@@ -43,24 +62,28 @@ public:
                            std::string &err);  // 在途任务引用的区域须先等任务完成
 
     bool StoreAsync(const std::string &kvns, const std::vector<kv::KVBuffer> &entries,
-                    kv::TaskId &taskId, const kv::IoContext &options, std::string &err);
+                    kv::TaskId &taskId, const kv::IoContext &options, ApiCallTiming &timing,
+                    std::string &err);
     bool LoadAsync(const std::string &kvns, const std::vector<kv::KVBuffer> &entries,
-                   kv::TaskId &taskId, const kv::IoContext &options, std::string &err);
+                   kv::TaskId &taskId, const kv::IoContext &options, ApiCallTiming &timing,
+                   std::string &err);
     bool LoadAsyncWithConsistence(const std::string &kvns, const std::vector<kv::KVBuffer> &entries,
                                   kv::TaskId &taskId, const kv::IoContext &options,
-                                  std::string &err);
+                                  ApiCallTiming &timing, std::string &err);
     bool QueryAsync(const std::string &kvns, const std::vector<kv::CacheKey> &keys,
                     kv::TaskId &taskId, const kv::IoContext &options, kv::QueryMode queryMode,
-                    std::string &err);
+                    ApiCallTiming &timing, std::string &err);
     bool DeleteAsync(const std::string &kvns, const std::vector<kv::CacheKey> &keys,
-                     kv::TaskId &taskId, const kv::IoContext &options, std::string &err);
+                     kv::TaskId &taskId, const kv::IoContext &options, ApiCallTiming &timing,
+                     std::string &err);
 
     /**
      * 阻塞等待任务完成（全链路唯一阻塞点），超时也会消费任务
      * @return false 仅当等待本身失败（超时/任务不存在）；PARTIAL_FAILED 等数据结果随
      *         result 带出且返回 true，由调用方分类观察
      */
-    bool Wait(kv::TaskId taskId, std::uint64_t timeoutMs, kv::TaskResult &result, std::string &err);
+    bool Wait(kv::TaskId taskId, std::uint64_t timeoutMs, kv::TaskResult &result,
+              ApiCallTiming &timing, std::string &err);
 
     kv::KvClient *Get() const { return client_.get(); }  // 未初始化时为 nullptr
 
