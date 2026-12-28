@@ -9,12 +9,13 @@
 | 硬件平台 | 推理引擎镜像版本 | 权重 / 量化版本 |
 | --- | --- | --- |
 | A2 | `vLLM-Ascend 0.30.0 / 0.32.0rc1 / 0.34.0rc1` | `DeepSeek-V4.1-Flash-w4a8` / `DeepSeek-V4.1-Flash-w8a8` |
+| A2 | `vLLM-Ascend 0.35.0rc1` | `DeepSeek-V4.1-Flash-1214-w4a8` |
 | A3 | `vLLM-Ascend 0.34.0rc1` | [DeepSeek-V4.1-Flash-w4a8](https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4.1-Flash-1017-w4a8) |
 | A5 | `vLLM-Ascend 0.30.0 / 0.32.0rc1 / 0.34.0rc1` | [DeepSeek-V4.1-Flash-1017](https://www.modelscope.cn/models/deepseek-ai/DeepSeek-V4.1-Flash-1017) |
 | A5 | `vLLM-Ascend 0.35.0rc1` | [DeepSeek-V4.1-Flash-1214](https://www.modelscope.cn/models/deepseek-ai/DeepSeek-V4.1-Flash-1214) |
 | H100 | `vLLM 0.33.0 / 0.34.0 / 0.35.0` | `DeepSeek-V4.1-Flash` |
 
-<div class="ucm-model-selector" data-ucm-model-selector data-catalog='[{"device": "a2", "versions": ["0.30.0", "0.32.0rc1", "0.34.0rc1"]}, {"device": "a3", "versions": ["0.34.0rc1"]}, {"device": "a5", "versions": ["0.30.0", "0.32.0rc1", "0.34.0rc1", "0.35.0rc1"]}, {"device": "h100", "versions": ["0.33.0", "0.34.0", "0.35.0"]}]'></div>
+<div class="ucm-model-selector" data-ucm-model-selector data-catalog='[{"device": "a2", "versions": ["0.30.0", "0.32.0rc1", "0.34.0rc1", "0.35.0rc1"]}, {"device": "a3", "versions": ["0.34.0rc1"]}, {"device": "a5", "versions": ["0.30.0", "0.32.0rc1", "0.34.0rc1", "0.35.0rc1"]}, {"device": "h100", "versions": ["0.33.0", "0.34.0", "0.35.0"]}]'></div>
 
 ## 1. 支持特性与限制
 
@@ -33,6 +34,12 @@
 <div class="ucm-variant" data-device="a2" data-version="0.34.0rc1" markdown>
 
 *待补充 — **A2 / vLLM-Ascend 0.34.0rc1** 的支持特性与限制将在此补充。*
+
+</div>
+
+<div class="ucm-variant" data-device="a2" data-version="0.35.0rc1" markdown>
+
+*待补充 — **A2 / vLLM-Ascend 0.35.0rc1** 的支持特性与限制将在此补充。*
 
 </div>
 
@@ -356,7 +363,7 @@ docker run --rm -it \
 
 ## 3. 配置 UCM
 
-<div class="ucm-variant" data-device="a2" markdown>
+<div class="ucm-variant" data-device="a2" data-version="0.30.0,0.32.0rc1,0.34.0rc1" markdown>
 
 在**容器内**执行，按所选 Connector 版本创建 UCM 配置文件：
 
@@ -393,6 +400,35 @@ docker run --rm -it \
 - `Cache|Posix` 通过主机内存传输 KV 数据，并将其持久化到 `/data/ucm/cache`。
 - `posix_capacity_gb: 10240` 设置 UCM 可使用的文件系统容量（GiB）；预计 KV 缓存用量达到约 70% 时开始垃圾回收。
 - `posix_io_engine: "psync"` 使用同步 I/O。Connector v1 通过 `posix_data_trans_concurrency: 32` 限制并发 Posix 传输任务；Connector v2 通过 `cache_buffer_capacity_gb: 128` 配置主机内存缓存容量（GiB）。
+
+参数定义见[配置参数](../../../../reference/config-parameters.md)。
+
+</div>
+
+<div class="ucm-variant" data-device="a2" data-version="0.35.0rc1" markdown>
+
+在 **Prefill 容器内**执行，创建 `/workspace/ucm_config_prefill.yaml`（Decode 节点不加载 UCM）：
+
+```bash
+cat > /workspace/ucm_config_prefill.yaml <<'EOF'
+ucm_connectors:
+  - ucm_connector_name: "UcmPipelineStore"
+    ucm_connector_config:
+      store_pipeline: "Cache|Posix"
+      storage_backends: "/data/ucm/cache"
+      posix_capacity_gb: 1024
+      posix_io_engine: "psync"
+      posix_data_trans_concurrency: 32
+      cache_rank_capacity_gb: 2
+enable_metrics: true
+use_layerwise: false
+EOF
+```
+
+- `Cache|Posix` 通过主机内存传输 KV 数据，并将其持久化到 `/data/ucm/cache`。
+- `posix_capacity_gb: 1024` 设置 UCM 可使用的文件系统容量（GiB），可按缓存盘可用空间调整。
+- `posix_io_engine: "psync"` 使用同步 I/O 引擎，`posix_data_trans_concurrency: 32` 限制并发 Posix 传输任务数，`cache_rank_capacity_gb: 2` 限制每张卡的主机缓存容量（GiB）。
+- `enable_metrics: true` 开启 UCM 指标上报，`use_layerwise: false` 关闭按层传输。
 
 参数定义见[配置参数](../../../../reference/config-parameters.md)。
 
@@ -525,7 +561,7 @@ EOF
 
 ## 4. 启动推理服务
 
-<div class="ucm-variant" data-device="a2" markdown>
+<div class="ucm-variant" data-device="a2" data-version="0.30.0,0.32.0rc1,0.34.0rc1" markdown>
 
 ### 4.1 单机部署（W4A8，TP8）
 
@@ -858,6 +894,245 @@ vllm serve "$MODEL_PATH" \
         }
     }'
 ```
+
+</div>
+
+<div class="ucm-variant" data-device="a2" data-version="0.35.0rc1" markdown>
+
+采用两台 Atlas 800 A2 节点的 1P1D PD 分离部署：Prefill 节点运行 W4A8（DP2/TP1/PCP4/EP8）并通过 `MultiConnector` 挂载 UCM，Decode 节点运行 W4A8（DP8/TP1/EP8）。
+
+### 4.1 Prefill 节点（W4A8，DP2/PCP4 + UCM）
+
+在 **Prefill 容器内**，将以下按 rank 拉起的模板脚本保存为 `run_dp_template.sh`（由 `launch_online_dp.py` 按每个 DP rank 传参调用）：
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+unset https_proxy
+unset http_proxy
+export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}/usr/local/lib/"
+
+NIC_NAME="<NIC_NAME>"
+LOCAL_IP="<PREFILL_NODE_IP>"
+MODEL_PATH="/data/weights/DeepSeek-V4.1-Flash-1214-w4a8"
+
+export ENABLE_UCM_PATCH=1
+export UCM_LOG_PATH="/data/ucm/log"
+export UC_LOGGER_LEVEL=info
+
+export no_proxy="127.0.0.1,localhost,<PREFILL_NODE_IP>,<DECODE_NODE_IP>"
+export HCCL_IF_IP="$LOCAL_IP"
+export GLOO_SOCKET_IFNAME="$NIC_NAME"
+export TP_SOCKET_IFNAME="$NIC_NAME"
+export HCCL_SOCKET_IFNAME="$NIC_NAME"
+export VLLM_USE_V2_MODEL_RUNNER=1
+export VLLM_ENGINE_READY_TIMEOUT_S=36000
+export HCCL_BUFFSIZE=1024
+export HCCL_CONNECT_TIMEOUT=1200
+export HCCL_INTRA_ROCE_ENABLE=1
+export HCCL_OP_EXPANSION_MODE="AIV"
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+export ASCEND_RT_VISIBLE_DEVICES=$1
+
+vllm serve "$MODEL_PATH" \
+    --host 0.0.0.0 \
+    --port $2 \
+    --data-parallel-size $3 \
+    --data-parallel-rank $4 \
+    --data-parallel-address $5 \
+    --data-parallel-rpc-port $6 \
+    --tensor-parallel-size $7 \
+    --prefill-context-parallel-size $8 \
+    --pipeline-parallel-size ${9:-1} \
+    --enable-expert-parallel \
+    --seed 1024 \
+    --served-model-name dsv41 \
+    --max-model-len 1048576 \
+    --max-num-batched-tokens 4096 \
+    --max-num-seqs 16 \
+    --speculative-config '{"num_speculative_tokens":5,"method":"dspark"}' \
+    --trust-remote-code \
+    --block-size 128 \
+    --tokenizer-mode deepseek_v41 \
+    --reasoning-parser deepseek_v41 \
+    --tool-call-parser deepseek_v41 \
+    --enable-auto-tool-choice \
+    --safetensors-load-strategy lazy \
+    --gpu-memory-utilization 0.97 \
+    --kv-cache-memory-bytes 4900000000 \
+    --quantization ascend \
+    --enforce-eager \
+    --swa-bounded-replay \
+    --enable-prefix-caching \
+    --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
+    --additional-config '{
+        "enable_cpu_binding":true,
+        "enable_flashcomm1":false,
+        "enable_shared_expert_dp":true
+    }' \
+    --kv-transfer-config '{
+        "kv_connector":"MultiConnector",
+        "kv_role":"kv_producer",
+        "kv_connector_extra_config":{
+            "connectors":[
+                {
+                    "kv_connector":"MooncakeConnectorV2",
+                    "kv_role":"kv_producer",
+                    "kv_port":"30000",
+                    "kv_connector_extra_config":{
+                        "pull_transfer_mode":"batch"
+                    }
+                },
+                {
+                    "kv_connector":"UCMConnector",
+                    "kv_role":"kv_both",
+                    "kv_connector_module_path":"ucm.integration.vllm.ucm_connector",
+                    "kv_connector_extra_config":{
+                        "UCM_CONFIG_FILE":"/workspace/ucm_config_prefill.yaml"
+                    }
+                }
+            ]
+        }
+    }'
+```
+
+在包含 `run_dp_template.sh` 与 `launch_online_dp.py` 的目录下拉起两个 Prefill DP rank（API 端口 `7100`–`7101`）：
+
+```bash
+PREFILL_NODE_IP="<PREFILL_NODE_IP>"
+
+python launch_online_dp.py \
+    --dp-size 2 \
+    --tp-size 1 \
+    --pcp-size 4 \
+    --dp-size-local 2 \
+    --dp-rank-start 0 \
+    --dp-address "$PREFILL_NODE_IP" \
+    --dp-rpc-port 12321 \
+    --vllm-start-port 7100
+```
+
+### 4.2 Decode 节点（W4A8，DP8）
+
+在 **Decode 容器内**，将以下模板脚本保存为 `run_dp_template.sh`：
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+unset https_proxy
+unset http_proxy
+export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}/usr/local/lib/"
+
+NIC_NAME="<NIC_NAME>"
+LOCAL_IP="<DECODE_NODE_IP>"
+MODEL_PATH="/data/weights/DeepSeek-V4.1-Flash-1214-w4a8"
+
+export no_proxy="127.0.0.1,localhost,<PREFILL_NODE_IP>,<DECODE_NODE_IP>"
+export HCCL_IF_IP="$LOCAL_IP"
+export GLOO_SOCKET_IFNAME="$NIC_NAME"
+export TP_SOCKET_IFNAME="$NIC_NAME"
+export HCCL_SOCKET_IFNAME="$NIC_NAME"
+export VLLM_USE_V2_MODEL_RUNNER=1
+export VLLM_ENGINE_READY_TIMEOUT_S=36000
+export HCCL_BUFFSIZE=1800
+export HCCL_CONNECT_TIMEOUT=1200
+export HCCL_INTRA_ROCE_ENABLE=1
+export HCCL_OP_EXPANSION_MODE="AIV"
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+export ASCEND_RT_VISIBLE_DEVICES=$1
+
+vllm serve "$MODEL_PATH" \
+    --host 0.0.0.0 \
+    --port $2 \
+    --data-parallel-size $3 \
+    --data-parallel-rank $4 \
+    --data-parallel-address $5 \
+    --data-parallel-rpc-port $6 \
+    --tensor-parallel-size $7 \
+    --prefill-context-parallel-size $8 \
+    --pipeline-parallel-size ${9:-1} \
+    --enable-expert-parallel \
+    --seed 1024 \
+    --served-model-name dsv41 \
+    --max-model-len 1048576 \
+    --max-num-batched-tokens 512 \
+    --max-num-seqs 72 \
+    --async-scheduling \
+    --block-size 128 \
+    --no-enable-prefix-caching \
+    --no-swa-bounded-replay \
+    --trust-remote-code \
+    --tokenizer-mode deepseek_v41 \
+    --reasoning-parser deepseek_v41 \
+    --tool-call-parser deepseek_v41 \
+    --enable-auto-tool-choice \
+    --safetensors-load-strategy lazy \
+    --gpu-memory-utilization 0.97 \
+    --kv-cache-memory-bytes 4600000000 \
+    --quantization ascend \
+    --speculative-config '{"num_speculative_tokens":5,"method":"dspark","enforce_eager":true}' \
+    --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+    --kv-transfer-config '{
+        "kv_connector":"MooncakeConnectorV2",
+        "kv_role":"kv_consumer",
+        "kv_port":"30100",
+        "kv_connector_extra_config":{
+            "pull_transfer_mode":"batch"
+        }
+    }' \
+    --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
+    --additional-config '{
+        "ascend_compilation_config":{
+            "enable_npugraph_ex":true,
+            "enable_static_kernel":false
+        },
+        "enable_cpu_binding":true,
+        "enable_flashcomm1":false,
+        "multistream_overlap_shared_expert":true,
+        "recompute_scheduler_enable":true
+    }'
+```
+
+拉起全部 8 个 Decode DP rank（API 端口 `7100`–`7107`）：
+
+```bash
+DECODE_NODE_IP="<DECODE_NODE_IP>"
+
+python launch_online_dp.py \
+    --dp-size 8 \
+    --tp-size 1 \
+    --pcp-size 1 \
+    --dp-size-local 8 \
+    --dp-rank-start 0 \
+    --dp-address "$DECODE_NODE_IP" \
+    --dp-rpc-port 12321 \
+    --vllm-start-port 7100
+```
+
+### 4.3 启动代理
+
+待所有 Prefill 与 Decode 节点就绪后，启动负载均衡代理（例如在 Prefill 容器内执行）：
+
+```bash
+PREFILL_NODE_IP="<PREFILL_NODE_IP>"
+DECODE_NODE_IP="<DECODE_NODE_IP>"
+
+cd "/vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1"
+
+python3 load_balance_proxy_server_example.py \
+    --host 0.0.0.0 --port 2999 \
+    --prefiller-hosts "$PREFILL_NODE_IP" "$PREFILL_NODE_IP" \
+    --prefiller-ports 7100 7101 \
+    --decoder-hosts "$DECODE_NODE_IP" "$DECODE_NODE_IP" "$DECODE_NODE_IP" "$DECODE_NODE_IP" "$DECODE_NODE_IP" "$DECODE_NODE_IP" "$DECODE_NODE_IP" "$DECODE_NODE_IP" \
+    --decoder-ports 7100 7101 7102 7103 7104 7105 7106 7107
+```
+
+| 字段 | 作用 |
+| --- | --- |
+| `kv_connector: MultiConnector` | 仅 Prefill 侧使用，串联 `MooncakeConnectorV2` 与 `UCMConnector`。 |
+| 子连接器 `MooncakeConnectorV2`（`kv_producer`，`kv_port: 30000`） | 以 `batch` pull 模式将 KV Cache 从 Prefill 传输至 Decode。 |
+| 子连接器 `UCMConnector`（`kv_both` + `UCM_CONFIG_FILE`） | Prefill 侧外部 KV 缓存，读取 `/workspace/ucm_config_prefill.yaml`。 |
+| Decode 侧 `MooncakeConnectorV2`（`kv_consumer`，`kv_port: 30100`） | 仅接收来自 Prefill 的 KV 传输，不加载 UCM。 |
 
 </div>
 
@@ -1646,12 +1921,40 @@ vllm serve /mnt/model/DeepSeek-V4.1-Flash \
 
 ## 5. 调用 API
 
-<div class="ucm-variant" data-device="a2" markdown>
+<div class="ucm-variant" data-device="a2" data-version="0.30.0,0.32.0rc1,0.34.0rc1" markdown>
 
 按你实际启动的部署方式选择 endpoint：4.1 使用端口 7800，4.2 使用 8000，4.3 使用 7000；4.1/4.2 使用模型名 `dsv41`，4.3 使用 `ds`。
 
 ```bash
 export SERVICE_URL="http://<HOST_OR_PROXY>:<PORT>"
+
+curl --fail "$SERVICE_URL/v1/models"
+
+curl --fail-with-body "$SERVICE_URL/v1/chat/completions" \
+    -H 'Content-Type: application/json' \
+    -d '{
+        "model": "dsv41",
+        "messages": [
+            {
+                "role": "user",
+                "content": "Explain the role of KV cache in large language model inference."
+            }
+        ],
+        "max_completion_tokens": 1024,
+        "temperature": 0
+    }'
+```
+
+预期返回 HTTP 200，模型列表包含 `dsv41`，Chat Completions 响应包含 `choices` 字段。
+
+</div>
+
+<div class="ucm-variant" data-device="a2" data-version="0.35.0rc1" markdown>
+
+待 Prefill、Decode 与代理就绪后，打开**第二个宿主机终端**：
+
+```bash
+export SERVICE_URL="http://<PROXY_IP>:2999"
 
 curl --fail "$SERVICE_URL/v1/models"
 
