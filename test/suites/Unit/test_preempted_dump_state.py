@@ -40,6 +40,8 @@ def connector(layerwise=False):
         "_release_dump_event_handle",
         "_poll_pending_dump_tasks",
         "_non_negative_ms",
+        "_submit_dump_requests",
+        "_flush_finished_req_dumps",
         "wait_for_save",
         "_rank_store_block_ids",
         "_generate_dispatch_meta",
@@ -57,7 +59,13 @@ def connector(layerwise=False):
             n
             for n in layer.body
             if isinstance(n, ast.FunctionDef)
-            and n.name in {"wait_for_save", "_get_step_dump_plan"}
+            and n.name
+            in {
+                "_flush_undumped_layers",
+                "_flush_finished_req_dumps",
+                "wait_for_save",
+                "_get_step_dump_plan",
+            }
         )
     cls.bases = []
     cls.decorator_list = []
@@ -89,6 +97,7 @@ def connector(layerwise=False):
     exec(compile(ast.fix_missing_locations(module), str(SOURCE), "exec"), ns)
     obj = ns["UCMDirectConnector"]()
     obj._async_dump_req_ids = {"r", "other"}
+    obj._flushed_final_dump_req_ids = set()
     obj._pending_dump_tasks = []
     obj._rank_consistency = Mock()
     obj._poll_pending_load_tasks = Mock(return_value={"r"})
