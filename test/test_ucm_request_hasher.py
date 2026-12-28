@@ -4,6 +4,7 @@ import pickle
 import subprocess
 import sys
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -37,6 +38,42 @@ def test_caller_meta_preserves_hash_and_seed_encoding(meta):
         assert hasher(value) == expected
         if value == "UCM_HASH_SEED":
             assert hasher.seed == expected
+
+
+def test_repeated_hashes_with_long_meta_match_single_shot_md5():
+    meta = "m" * 2800
+    hasher = RequestHasher(meta)
+    for size in (0, 1573, 2047, 2048, 2049, 4094, 7717, 1573):
+        payload = bytes(i % 256 for i in range(size))
+        assert hasher(payload) == hashlib.md5(meta.encode("utf-8") + payload).digest()
+
+
+@pytest.mark.parametrize(
+    "size,expected_sizes", [(2047, [2047]), (2048, [2047, 1]), (4095, [2047, 2047, 1])]
+)
+def test_hash_updates_stay_below_gil_threshold(size, expected_sizes):
+    hasher = RequestHasher(_META)
+    state = Mock(wraps=hasher._meta_md5_state.copy())
+    hasher._meta_md5_state = SimpleNamespace(copy=lambda: state)
+
+    payload = b"x" * size
+    assert hasher(payload) == hashlib.md5(hasher.meta_bytes + payload).digest()
+    assert [len(call.args[0]) for call in state.update.call_args_list] == expected_sizes
+
+
+@pytest.mark.parametrize(
+    "block_size,token_start", [(512, 100000), (768, 1000), (1536, 100000)]
+)
+def test_large_block_hash_matches_single_shot_md5(block_size, token_start):
+    hasher = RequestHasher("m" * 2800)
+    tokens = tuple(range(token_start, token_start + block_size))
+    payload = pickle.dumps(
+        (hasher.seed, tokens, None), protocol=pickle.HIGHEST_PROTOCOL
+    )
+    assert len(payload) >= 2048
+    expected = hashlib.md5(hasher.meta_bytes + payload).digest()
+    block_hasher = hasher.make_request_block_hasher(block_size)
+    assert block_hasher(_request(tokens)) == [expected]
 
 
 @pytest.mark.parametrize(

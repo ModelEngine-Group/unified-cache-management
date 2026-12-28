@@ -143,6 +143,9 @@ def _layout_source_digest() -> str:
 class RequestHasher:
     """Generate stable identifiers using caller-provided namespace metadata."""
 
+    # CPython releases the GIL for hashlib updates of 2048 bytes or more.
+    _HASH_UPDATE_MAX_BYTES = 2047
+
     # Process-wide: `vllm_config.num_hash_lookahead_tokens` is fixed once the
     # engine is configured and every connector builds its hashers from that one
     # config, so a class default keeps the construction sites unchanged.
@@ -155,6 +158,8 @@ class RequestHasher:
 
     def __init__(self, meta: str):
         self.meta_bytes = meta.encode("utf-8")
+        # MD5 state after the fixed prefix; copy it before updating.
+        self._meta_md5_state = hashlib.md5(self.meta_bytes)
         self.seed = self("UCM_HASH_SEED")
 
     def __call__(self, input_data) -> bytes:
@@ -163,7 +168,14 @@ class RequestHasher:
         else:
             input_bytes = pickle.dumps(input_data, protocol=pickle.HIGHEST_PROTOCOL)
 
-        h = hashlib.md5(self.meta_bytes + input_bytes)
+        h = self._meta_md5_state.copy()
+        chunk_size = self._HASH_UPDATE_MAX_BYTES
+        if len(input_bytes) <= chunk_size:
+            h.update(input_bytes)
+        else:
+            view = memoryview(input_bytes)
+            for start in range(0, len(view), chunk_size):
+                h.update(view[start : start + chunk_size])
         return h.digest()
 
     def compute_partial_block_hash_chain(
