@@ -424,7 +424,7 @@ jobs:
 #             -v "${{ github.workspace }}/test_results:/workspace/test_results" \
 #             --entrypoint /bin/bash \
 #             ucm-model-check-a2-cpu:${{ steps.version.outputs.version }} \
-#             -lc "python -c \"import xml.etree.ElementTree as ET; root = ET.parse('/workspace/test_results/${{ steps.version.outputs.version }}-model-check-cpu.xml').getroot(); cases = [c for c in root.iter('testcase') if 'ascend-a2-' in c.get('name', '')]; bad = [c.get('name') for c in cases if any(c.find(t) is not None for t in ('skipped', 'failure', 'error'))]; assert len(cases) == 4, ('expected 4 A2 cases', len(cases)); assert not bad, bad; print('all 4 A2 cases ran and passed')\""
+#             -lc "cd /workspace/unified-cache-management/toolkit && python -c \"import xml.etree.ElementTree as ET; from pathlib import Path; from ucm_toolkit.tools.vllm_model_check.spec import case_id_of, load_cases_spec; spec = load_cases_spec(Path('ucm_toolkit/tools/vllm_model_check/example/ascend-a2.yaml')); expected = {case_id_of(spec.platform, spec.profile, case) for case in spec.cases}; cases = list(ET.parse('/workspace/test_results/${{ steps.version.outputs.version }}-model-check-cpu.xml').getroot().iter('testcase')); ran = {case.get('name') for case in cases}; bad = sorted(case.get('name') for case in cases if any(case.find(tag) is not None for tag in ('skipped', 'failure', 'error'))); assert ran == expected, ('junit does not match the spec', sorted(expected - ran), sorted(ran - expected)); assert not bad, bad; print('all', len(expected), 'cases from the spec ran and passed')\""
 #
 #       - name: Upload results
 #         if: ${{ always() }}
@@ -570,7 +570,7 @@ jobs:
             -e TRITON_ASCEND_ARCH="${TRITON_ASCEND_ARCH:-Ascend910B3}" \
             --entrypoint /bin/bash \
             ucm-model-check-a2-cpu:${{ steps.version.outputs.version }} \
-            -lc "set -e; cd /workspace/unified-cache-management/toolkit; python -c \"import ucm; from ucm.store.pipeline.connector import ucmpipelinestore as s; print('ucm package:', ucm.__file__); print('UCM runtime:', s.runtime_environment); assert s.runtime_environment.split('-')[0] == 'simu', s.runtime_environment\"; python -m ucm_toolkit.tools.vllm_model_check --cases ucm_toolkit/tools/vllm_model_check/example/ascend-a2.yaml --model-root /models --kv-device cpu --junitxml=/workspace/test_results/${RESULT_FILE}"
+            -lc "set -e; cd /workspace/unified-cache-management/toolkit; python -c \"import ucm; from ucm.store.pipeline.connector import ucmpipelinestore as s; print('ucm package:', ucm.__file__); print('UCM runtime:', s.runtime_environment); assert s.runtime_environment.split('-')[0] == 'simu', s.runtime_environment\"; python -m ucm_toolkit.tools.vllm_model_check --cases ucm_toolkit/tools/vllm_model_check/example/ascend-a2.yaml --model-root /models --kv-device cpu --concurrency 8 --junitxml=/workspace/test_results/${RESULT_FILE}"
           TEST_RC=$?
           ${SUDO} docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
           exit "${TEST_RC}"
@@ -586,7 +586,7 @@ jobs:
             -v "${{ github.workspace }}/test_results:/workspace/test_results" \
             --entrypoint /bin/bash \
             ucm-model-check-a2-cpu:${{ steps.version.outputs.version }} \
-            -lc "python -c \"import xml.etree.ElementTree as ET; root = ET.parse('/workspace/test_results/${{ steps.version.outputs.version }}-model-check-cpu.xml').getroot(); cases = [c for c in root.iter('testcase') if 'ascend-a2-' in c.get('name', '')]; bad = [c.get('name') for c in cases if any(c.find(t) is not None for t in ('skipped', 'failure', 'error'))]; assert len(cases) == 8, ('expected 8 A2 cases', len(cases)); assert not bad, bad; print('all 8 A2 cases ran and passed')\""
+            -lc "cd /workspace/unified-cache-management/toolkit && python -c \"import xml.etree.ElementTree as ET; from pathlib import Path; from ucm_toolkit.tools.vllm_model_check.spec import case_id_of, load_cases_spec; spec = load_cases_spec(Path('ucm_toolkit/tools/vllm_model_check/example/ascend-a2.yaml')); expected = {case_id_of(spec.platform, spec.profile, case) for case in spec.cases}; cases = list(ET.parse('/workspace/test_results/${RESULT_FILE}').getroot().iter('testcase')); ran = {case.get('name') for case in cases}; bad = sorted(case.get('name') for case in cases if any(case.find(tag) is not None for tag in ('skipped', 'failure', 'error'))); assert ran == expected, ('junit does not match the spec', sorted(expected - ran), sorted(ran - expected)); assert not bad, bad; print('all', len(expected), 'cases from the spec ran and passed')\""
 
       - name: Upload results
         if: ${{ always() }}
@@ -766,7 +766,7 @@ jobs:
 #             -v "${{ github.workspace }}/test_results:/workspace/test_results" \
 #             --entrypoint /bin/bash \
 #             ucm-model-check-a2-npu:${{ steps.version.outputs.version }} \
-#             -lc "python -c \"import xml.etree.ElementTree as ET; root = ET.parse('/workspace/test_results/${{ steps.version.outputs.version }}-model-check-npu.xml').getroot(); cases = [c for c in root.iter('testcase') if 'ascend-a2-' in c.get('name', '')]; bad = [c.get('name') for c in cases if any(c.find(t) is not None for t in ('skipped', 'failure', 'error'))]; assert len(cases) == 8, ('expected 8 A2 cases', len(cases)); assert not bad, bad; print('all 8 A2 cases ran and passed')\""
+#             -lc "cd /workspace/unified-cache-management/toolkit && python -c \"import xml.etree.ElementTree as ET; from pathlib import Path; from ucm_toolkit.tools.vllm_model_check.spec import case_id_of, load_cases_spec; spec = load_cases_spec(Path('ucm_toolkit/tools/vllm_model_check/example/ascend-a2.yaml')); expected = {case_id_of(spec.platform, spec.profile, case) for case in spec.cases}; cases = list(ET.parse('/workspace/test_results/${{ steps.version.outputs.version }}-model-check-npu.xml').getroot().iter('testcase')); ran = {case.get('name') for case in cases}; bad = sorted(case.get('name') for case in cases if any(case.find(tag) is not None for tag in ('skipped', 'failure', 'error'))); assert ran == expected, ('junit does not match the spec', sorted(expected - ran), sorted(ran - expected)); assert not bad, bad; print('all', len(expected), 'cases from the spec ran and passed')\""
 #
 #       - name: Upload results
 #         if: ${{ always() }}
