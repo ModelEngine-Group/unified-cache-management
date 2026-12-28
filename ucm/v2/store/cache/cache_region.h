@@ -133,7 +133,8 @@ public:
      * @note The first-touch pass writes one zero per page, so every page
      *       is resident -- and spread over the allowed NUMA nodes where
      *       the policy call survives -- before any descriptor leaves the
-     *       process; no bulk memset is performed.
+     *       process; no bulk memset is performed. Exceeding the internal
+     *       first-touch deadline aborts the pass and yields Timeout.
      * @note A handshake failure is logged and not counted; the thread
      *       keeps waiting until its quota completes.
      * @note A failed call unwinds everything it opened and leaves the
@@ -150,8 +151,9 @@ public:
      * @note The connect is retried until an internal deadline; a name
      *       nobody holds yields Timeout at the deadline.
      * @note Handshake: one byte carrying the two descriptors over
-     *       SCM_RIGHTS. Fewer or more descriptors yield Unhealthy; a
-     *       peer closed mid-handshake yields General.
+     *       SCM_RIGHTS, bounded by an internal handshake deadline (yielding
+     *       Timeout if the creator stalls). Fewer or more descriptors yield
+     *       Unhealthy; a peer closed mid-handshake yields General.
      * @note Both descriptors are validated before mapping (regular file;
      *       meta size exact; data size exact, or rounded up to the huge
      *       page size when force-huge); a mismatch yields Unhealthy.
@@ -198,12 +200,14 @@ private:
     bool forceHugePage_ = false;
     std::size_t nSharer_ = 0;
     std::string uniqueId_;
-    std::size_t metaSize_ = 0;                    // Setup value (validation expectation)
-    std::size_t dataSize_ = 0;                    // Setup value, unrounded
-    std::size_t mapMetaSize_ = 0;                 // mapped meta length; 0 before activation
-    std::size_t mapDataSize_ = 0;                 // mapped data length; 0 before activation
-    std::chrono::milliseconds connectTimeout_{};  // attach deadline; .cc constant by default
-    std::int32_t metaFd_ = -1;                    // owned while active
+    std::size_t metaSize_ = 0;                      // Setup value (validation expectation)
+    std::size_t dataSize_ = 0;                      // Setup value, unrounded
+    std::size_t mapMetaSize_ = 0;                   // mapped meta length; 0 before activation
+    std::size_t mapDataSize_ = 0;                   // mapped data length; 0 before activation
+    std::chrono::milliseconds connectTimeout_{};    // attach deadline; .cc constant by default
+    std::chrono::milliseconds touchTimeout_{};      // first-touch deadline; .cc constant by default
+    std::chrono::milliseconds handshakeTimeout_{};  // recvmsg deadline; .cc constant by default
+    std::int32_t metaFd_ = -1;                      // owned while active
     std::int32_t dataFd_ = -1;
     void* metaMap_ = nullptr;
     void* dataMap_ = nullptr;
